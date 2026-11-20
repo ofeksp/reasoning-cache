@@ -14,11 +14,13 @@
 //! memory [`Layer`] (§2.1; D11), and the [`DescriptionRegistry`] for function
 //! and entry-point descriptions (§2.1, §2.2.2; D13).
 
+mod context;
 mod error;
 mod layer;
 mod registry;
 mod value;
 
+pub use context::{Context, ContextConfig, Loaded};
 pub use error::ContextError;
 pub use layer::{Layer, LoadHit};
 pub use registry::{DescriptionRegistry, RegistryError, Resolved};
