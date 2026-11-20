@@ -56,3 +56,16 @@ the orchestration. Sources for that review:
   several slices of full reviewer reports and diffs. Changes: one lead session per slice with
   rotation from the handoff, reviewers post full reports as PR comments and return short
   summaries, implementers return short summaries (`docs/ORCHESTRATION.md`, agent files).
+- **(M3 lead, 01b) Platform-specific tests can only run on CI.** The Linux-only memory-limit and
+  SIGXCPU tests had never run when the PR first went up (all local runs are macOS). The first CI run
+  failed: Linux sends SIGKILL when the soft and hard CPU limits are equal. A cancelled run also hid
+  whether the memory test passed, so approval required a CI run in which that test was shown to run.
+  For security slices, the brief should name platform-specific tests and require CI evidence of each.
+- **(M3 lead, 01b) A security round 2 that re-runs its own reproductions is worth it.** It confirmed
+  both round-1 mediums were fixed. It also found a public extension API (`with_attribute`) that
+  would accept `cfg_attr`; that was fixed after the security round with a refusal and a test, and the
+  manager accepted it without a third look because it only tightens the API. Mutation-based test
+  review found two more gaps that no reviewer had flagged.
+- **(M3 lead, 01b) Short reviewer summaries kept the lead small.** Reviewers posted full reports as PR
+  comments and returned summaries of about 15 lines. The whole slice (2 rounds, 4 reviewers, 3 CI
+  fixes) stayed well within one lead session.
