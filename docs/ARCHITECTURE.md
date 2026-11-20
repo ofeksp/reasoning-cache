@@ -42,6 +42,12 @@ invocation cost.
 | D7 | Async: `tokio`; HTTP: `reqwest` + rustls | proposed |
 | D8 | IS1 similarity threshold, extraction round-trips N, granularity default: the paper does not give these, so they are configurable and calibrated on a dev split | proposed |
 | D9 | Thinking/sampling: the paper gives S and B a 4096-token thinking budget and runs T at temperature 0 (§3.4). Neither is expressible on our models: `budget_tokens` and non-default `temperature` return HTTP 400 on Opus 5.5 / Haiku 5.5. We use adaptive thinking with a configurable `effort` per role (default S/B/G/J `high`, T `low`) and get determinism from record/replay, not temperature. | proposed (deviation from paper) |
+| D14 | Budget guard max-cost estimate (M2): prompt tokens bounded by the request's UTF-8 byte length (no network call), priced at the model's highest tier, input at max(input, 1h cache-write) rate, plus `max_tokens` × output; summed over the fallback chain. Over-estimates on purpose; `count_tokens` for tighter bounds is a later option | proposed |
+| D15 | Tiered prices (Haiku 5.5): the tier is chosen by total prompt tokens = `input + cache_creation + cache_read`; the whole call is billed at that tier; threshold and rates live in `config/prices.toml` | proposed |
+| D16 | Actual cost is computed per attempt from `usage.iterations`, each at the price of the model that ran it (refusals and server-side fallbacks). Pre-output refusals are counted even in categories the API does not bill (conservative) | proposed |
+| D17 | Server-side refusal fallbacks (`fallbacks` array, beta `server-side-fallback-2026-07-01`) are supported per role but **off by default**: each fallback attempt can be billed and the allowed targets for Opus 5.5 can only be confirmed from `/v1/models` (a live call). Haiku 5.5 has no server-side fallback | proposed (needs user OK to enable) |
+| D18 | Budget ledger is append-only JSONL with reserve → settle/release entries under an OS file lock; an unsettled reservation counts at its estimate, a corrupt ledger fails closed. `ARC_BUDGET_USD` has no library default: live clients refuse to start without it | proposed |
+| D19 | M2 client is non-streaming (default `max_tokens` 16000 for S/B/G/J, 2048 for T, 600 s timeout); streaming is a follow-up if B needs larger outputs | proposed |
 
 ### D5: executing LLM-generated Rust
 The paper's caches are Python, loaded and run dynamically. With Rust there are three
