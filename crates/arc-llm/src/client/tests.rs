@@ -2,13 +2,17 @@ use super::*;
 use crate::RoleConfig;
 use crate::budget::{BudgetConfig, Cap, Clock};
 use crate::http::HttpTransport;
+use crate::http::tests::{dead_port, raw_server};
 use crate::pricing::{MicroUsd, PriceTable};
+use crate::transport::{SendFuture, sealed};
 use crate::wire::Message;
 use jiff::Timestamp;
 use secrecy::SecretString;
 use serde_json::{Value, json};
+use std::collections::{BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -32,13 +36,25 @@ fn ledger() -> (tempfile::TempDir, PathBuf) {
     (dir, path)
 }
 
+/// A guard on `path`. Run ids are made unique per ledger, because stop latches are
+/// process-wide per run id and tests may share a process.
 fn guard(path: &Path, run_id: &str, run_cap: u64, monthly_cap: u64) -> BudgetGuard {
+    guard_with_lock(path, run_id, run_cap, monthly_cap, Duration::from_secs(5))
+}
+
+fn guard_with_lock(
+    path: &Path,
+    run_id: &str,
+    run_cap: u64,
+    monthly_cap: u64,
+    lock_timeout: Duration,
+) -> BudgetGuard {
     let config = BudgetConfig {
         run_cap: MicroUsd(run_cap),
         monthly_cap: MicroUsd(monthly_cap),
         ledger_path: path.to_owned(),
-        run_id: run_id.to_owned(),
-        lock_timeout: Duration::from_secs(5),
+        run_id: format!("{}:{run_id}", path.display()),
+        lock_timeout,
     };
     BudgetGuard::new(
         config,
@@ -416,8 +432,11 @@ async fn overloaded_retried_up_to_max_retries() {
             LlmError::Transport(TransportError::Api { .. })
         ));
         assert_eq!(received(&server).await.len(), 1 + DEFAULT_MAX_RETRIES);
+        // Exponential from 1 s with jitter: [1, 2) then [2, 4).
         let sleeps = sleeps.lock().unwrap().clone();
-        assert_eq!(sleeps, [Duration::from_secs(1), Duration::from_secs(2)]);
+        assert_eq!(sleeps.len(), 2);
+        assert!((1..2).contains(&sleeps[0].as_secs()), "{sleeps:?}");
+        assert!((2..4).contains(&sleeps[1].as_secs()), "{sleeps:?}");
         assert_eq!(kinds(&path), ["reserve", "release"], "one reservation");
     }
     // max_retries is configurable; 0 disables retries.
@@ -469,12 +488,9 @@ async fn timeout_keeps_reservation() {
 
 #[tokio::test]
 async fn connect_failure_releases_reservation() {
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
     let (_d, path) = ledger();
-    let (client, sleeps) = live(&format!("http://127.0.0.1:{port}"), roomy(&path));
+    let base = format!("http://127.0.0.1:{}", dead_port());
+    let (client, sleeps) = live(&base, roomy(&path));
     let err = client
         .complete(Role::Target, req(Role::Target))
         .await
@@ -519,7 +535,7 @@ async fn latched_stop_after_flagged_settle() {
         let LlmError::RunStopped { reason } = err else {
             panic!("expected RunStopped, got {err:?}");
         };
-        assert!(reason.contains("flagged"), "{reason}");
+        assert!(reason.to_string().contains("flagged"), "{reason}");
     }
     assert_eq!(fake.calls(), 1, "nothing sent after the latch");
     assert_eq!(
@@ -551,7 +567,14 @@ fn stop_errors_latch_others_do_not() {
             path: path.clone(),
             waited: Duration::ZERO,
         },
-        BudgetError::UnsafeLedger { path, reason: "x" },
+        BudgetError::UnsafeLedger {
+            path: path.clone(),
+            reason: "x",
+        },
+        BudgetError::Io {
+            path,
+            source: std::io::Error::other("disk"),
+        },
     ];
     assert!(stops.iter().all(stops_run));
     let nested = BudgetError::Undecodable {
@@ -593,7 +616,10 @@ async fn free_clients_skip_the_guard_and_refuse_paid_transports() {
         .complete(Role::Target, req(Role::Target))
         .await
         .unwrap_err();
-    assert!(matches!(err, LlmError::Setup(_)), "{err:?}");
+    assert!(
+        matches!(err, LlmError::Setup(SetupError::PaidWithoutGuard)),
+        "{err:?}"
+    );
     assert_eq!(paid.calls(), 0);
 
     // Replay: free, and a miss is an error.
@@ -631,15 +657,31 @@ async fn record_errors_fail_the_run() {
         .await
         .unwrap();
     assert_eq!(std::fs::read_dir(fixtures.path()).unwrap().count(), 0);
+
+    // Fails early: the next call stops without reserving or sending.
+    let err = client
+        .complete(Role::Target, req(Role::Target))
+        .await
+        .unwrap_err();
+    let LlmError::RunStopped { reason } = &err else {
+        panic!("expected RunStopped, got {err:?}");
+    };
+    assert!(reason.to_string().contains("secret detected"), "{reason}");
+    assert_eq!(received(&server).await.len(), 1);
+    assert_eq!(kinds(&path), ["reserve", "settle"]);
+
+    // finish still reports the errors, with the spend report.
     let err = client.finish().await.unwrap_err();
-    assert!(
-        matches!(&err, LlmError::Record(e) if e.len() == 1),
-        "{err:?}"
-    );
+    let LlmError::Record { errors, report } = &err else {
+        panic!("expected Record, got {err:?}");
+    };
+    assert_eq!(errors.len(), 1);
+    assert_eq!(report.as_ref().unwrap().role(Role::Target).calls, 1);
     assert!(!format!("{err} {err:?}").contains(SENTINEL));
 
     // A clean recording finishes with the run report.
     let server = server_answering(ResponseTemplate::new(200).set_body_json(ok_body(HAIKU))).await;
+    let (_d2, path) = ledger();
     let t = http(&server.uri(), Duration::from_secs(10));
     let client = LlmClient::live(
         RoleConfigs::defaults(),
@@ -654,7 +696,7 @@ async fn record_errors_fail_the_run() {
         .unwrap();
     assert_eq!(std::fs::read_dir(fixtures.path()).unwrap().count(), 1);
     let report = client.finish().await.unwrap().unwrap();
-    assert_eq!(report.role(Role::Target).calls, 2);
+    assert_eq!(report.role(Role::Target).calls, 1);
 }
 
 fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
@@ -679,14 +721,16 @@ fn live_requires_explicit_opt_in() {
         &[("ARC_LIVE", "yes"), key, budget],
     ] {
         let e = setup(vars);
-        assert!(
-            matches!(&e, LlmError::Setup(m) if m.contains("ARC_LIVE")),
-            "{e:?}"
-        );
+        assert!(matches!(e, LlmError::Setup(SetupError::NotLive)), "{e:?}");
     }
     let e = setup(&[("ARC_LIVE", "1"), budget]);
     assert!(
-        matches!(&e, LlmError::Setup(m) if m.contains("ANTHROPIC_API_KEY")),
+        matches!(e, LlmError::Setup(SetupError::MissingKey)),
+        "{e:?}"
+    );
+    let e = setup(&[("ARC_LIVE", "1"), ("ANTHROPIC_API_KEY", " "), budget]);
+    assert!(
+        matches!(e, LlmError::Setup(SetupError::MissingKey)),
         "{e:?}"
     );
     let e = setup(&[("ARC_LIVE", "1"), key]);
@@ -696,7 +740,12 @@ fn live_requires_explicit_opt_in() {
     );
     let e = setup(&[("ARC_LIVE", "1"), key, budget, ("ARC_RECORD", "1")]);
     assert!(
-        matches!(&e, LlmError::Setup(m) if m.contains("ARC_FIXTURES_DIR")),
+        matches!(e, LlmError::Setup(SetupError::NoFixturesDir)),
+        "{e:?}"
+    );
+    let e = setup(&[("ARC_LIVE", "1"), key, budget, ("ARC_RECORD", "yes")]);
+    assert!(
+        matches!(e, LlmError::Setup(SetupError::BadRecordFlag { .. })),
         "{e:?}"
     );
     let e = setup(&[
@@ -711,4 +760,495 @@ fn live_requires_explicit_opt_in() {
     let c = LlmClient::live_from_env(env(&[("ARC_LIVE", "1"), key, budget])).unwrap();
     assert!(c.is_paid());
     assert!(!format!("{c:?}").contains(SENTINEL));
+}
+
+/// A paid in-crate transport: scripted replies, and it records whether its run was already
+/// latched when a send arrived. With `latch_on_send` it latches the run while sending.
+#[derive(Debug)]
+struct Probe {
+    run_id: String,
+    latch_on_send: bool,
+    replies: Mutex<VecDeque<Result<RawReply, TransportError>>>,
+    calls: AtomicUsize,
+    sent_while_latched: AtomicUsize,
+}
+
+impl Probe {
+    fn new(guard: &BudgetGuard, latch_on_send: bool) -> Arc<Self> {
+        Arc::new(Self {
+            run_id: guard.config().run_id.clone(),
+            latch_on_send,
+            replies: Mutex::default(),
+            calls: AtomicUsize::new(0),
+            sent_while_latched: AtomicUsize::new(0),
+        })
+    }
+
+    fn push(&self, reply: Result<RawReply, TransportError>) {
+        self.replies.lock().unwrap().push_back(reply);
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl sealed::Sealed for Probe {}
+
+impl Transport for Probe {
+    fn is_paid(&self) -> bool {
+        true
+    }
+
+    fn send<'a>(&'a self, _req: &'a MessagesRequest) -> SendFuture<'a> {
+        Box::pin(async move {
+            let latch = latch_for(&self.run_id);
+            if latch.get().is_some() {
+                self.sent_while_latched.fetch_add(1, Ordering::SeqCst);
+            }
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.latch_on_send {
+                latch.set(reason("latched by the probe".into()));
+            }
+            let next = self.replies.lock().unwrap().pop_front();
+            next.unwrap_or_else(|| Err(TransportError::Io("probe: no reply".into())))
+        })
+    }
+}
+
+fn raw(body: &Value) -> RawReply {
+    RawReply {
+        body: body.to_string(),
+    }
+}
+
+fn stopped(err: &LlmError) -> String {
+    match err {
+        LlmError::RunStopped { reason } => reason.to_string(),
+        other => panic!("expected RunStopped, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn monthly_cap_refusal_makes_zero_transport_calls() {
+    let (_d, path) = ledger();
+    let r = req(Role::Source);
+    let other = guard(&path, "other-run", u64::MAX, u64::MAX);
+    drop(other.reserve(Role::Source, &r).unwrap());
+    let fake = Arc::new(FakeTransport::paid_for_test());
+    let g = guard(&path, "run", u64::MAX, 2 * estimate(&r) - 1);
+    let client = LlmClient::guarded(RoleConfigs::defaults(), fake.clone(), g);
+    let err = client.complete(Role::Source, r).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            LlmError::Budget(BudgetError::WouldExceed {
+                cap: Cap::Monthly,
+                ..
+            })
+        ),
+        "{err:?}"
+    );
+    assert_eq!(fake.calls(), 0);
+}
+
+#[tokio::test]
+async fn truncated_body_keeps_reservation() {
+    let resp = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 1000\r\n\r\n{\"id\":".to_vec();
+    let (_d, path) = ledger();
+    let (client, sleeps) = live(&raw_server(resp), roomy(&path));
+    let err = client
+        .complete(Role::Target, req(Role::Target))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            LlmError::Transport(TransportError::Network { sent: true, .. })
+        ),
+        "{err:?}"
+    );
+    assert_eq!(kinds(&path), ["reserve"], "held open at its estimate");
+    assert!(sleeps.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn redirect_not_followed() {
+    let target = server_answering(ResponseTemplate::new(200).set_body_json(ok_body(HAIKU))).await;
+    let location = format!("{}/v1/messages", target.uri());
+    let server =
+        server_answering(ResponseTemplate::new(307).insert_header("location", location.as_str()))
+            .await;
+    let (_d, path) = ledger();
+    let (client, _) = live(&server.uri(), roomy(&path));
+    let err = client
+        .complete(Role::Target, req(Role::Target))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), Some(307), "{err:?}");
+    assert!(!err.is_retryable());
+    assert!(received(&target).await.is_empty(), "the key never left");
+    assert_eq!(received(&server).await.len(), 1);
+    assert_eq!(kinds(&path), ["reserve", "release"]);
+}
+
+#[tokio::test]
+async fn gateway_error_keeps_reservation_and_is_not_retried() {
+    let tpl = ResponseTemplate::new(502).set_body_string("<html>bad gateway</html>");
+    let server = server_answering(tpl).await;
+    let (_d, path) = ledger();
+    let (client, sleeps) = live(&server.uri(), roomy(&path));
+    let err = client
+        .complete(Role::Target, req(Role::Target))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, LlmError::Transport(TransportError::Network { sent: true, message }) if message == "HTTP 502 with non-JSON body"),
+        "{err:?}"
+    );
+    assert_eq!(received(&server).await.len(), 1);
+    assert!(sleeps.lock().unwrap().is_empty());
+    assert_eq!(kinds(&path), ["reserve"]);
+}
+
+#[tokio::test]
+async fn retry_after_of_exactly_the_cap_is_retried() {
+    let server = MockServer::start().await;
+    let limited = ResponseTemplate::new(429)
+        .insert_header("retry-after", "60")
+        .set_body_json(api_error("rate_limit_error"));
+    Mock::given(method("POST"))
+        .respond_with(limited)
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(ok_body(HAIKU)))
+        .mount(&server)
+        .await;
+    let (_d, path) = ledger();
+    let (client, sleeps) = live(&server.uri(), roomy(&path));
+    client
+        .complete(Role::Target, req(Role::Target))
+        .await
+        .unwrap();
+    assert_eq!(*sleeps.lock().unwrap(), [MAX_BACKOFF]);
+}
+
+#[test]
+fn backoff_floor_is_retry_after_and_cap_is_60s() {
+    let limited = |s: u64| TransportError::Api {
+        status: 429,
+        error_type: "rate_limit_error".into(),
+        message: String::new(),
+        request_id: None,
+        retry_after: Some(Duration::from_secs(s)),
+    };
+    let secs = Duration::from_secs;
+    // retry-after below the exponential delay: the exponential delay wins.
+    assert_eq!(backoff_for(&limited(1), secs(4)), Some(secs(4)));
+    assert_eq!(backoff_for(&limited(7), secs(1)), Some(secs(7)));
+    assert_eq!(backoff_for(&limited(60), secs(1)), Some(secs(60)));
+    assert_eq!(backoff_for(&limited(61), secs(1)), None);
+    // Jitter can push the delay past the cap; it is clamped.
+    let overloaded = TransportError::Api {
+        status: 529,
+        error_type: "overloaded_error".into(),
+        message: String::new(),
+        request_id: None,
+        retry_after: None,
+    };
+    assert_eq!(backoff_for(&overloaded, secs(90)), Some(MAX_BACKOFF));
+    assert!(retryable(&overloaded));
+    assert!(!retryable(&TransportError::Network {
+        message: String::new(),
+        sent: true
+    }));
+}
+
+#[tokio::test]
+async fn latch_rechecked_before_a_retry_releases_unbilled_reservation() {
+    let (_d, path) = ledger();
+    let g = roomy(&path);
+    let probe = Probe::new(&g, true);
+    // Overloaded (an API answer: not billed, retryable). The run latches meanwhile.
+    probe.push(Err(TransportError::Api {
+        status: 529,
+        error_type: "overloaded_error".into(),
+        message: String::new(),
+        request_id: None,
+        retry_after: None,
+    }));
+    probe.push(Ok(raw(&ok_body(HAIKU))));
+    let (sleep, _) = recorded_sleep();
+    let client = LlmClient::guarded(RoleConfigs::defaults(), probe.clone(), g).with_sleep(sleep);
+    let err = client
+        .complete(Role::Target, req(Role::Target))
+        .await
+        .unwrap_err();
+    assert!(stopped(&err).contains("probe"));
+    assert_eq!(probe.calls(), 1, "the retry was not sent");
+    assert_eq!(kinds(&path), ["reserve", "release"]);
+}
+
+#[tokio::test]
+async fn sent_attempt_keeps_reservation_open_when_latched() {
+    let (_d, path) = ledger();
+    let g = roomy(&path);
+    let probe = Probe::new(&g, true);
+    // Sent, then timed out (may be billed). Not retried today; the reservation stays open.
+    probe.push(Err(TransportError::Network {
+        message: "timed out".into(),
+        sent: true,
+    }));
+    let (sleep, sleeps) = recorded_sleep();
+    let client = LlmClient::guarded(RoleConfigs::defaults(), probe.clone(), g).with_sleep(sleep);
+    let err = client
+        .complete(Role::Target, req(Role::Target))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            LlmError::Transport(TransportError::Network { sent: true, .. })
+        ),
+        "{err:?}"
+    );
+    assert!(sleeps.lock().unwrap().is_empty());
+    assert_eq!(kinds(&path), ["reserve"], "never released");
+    let err = client
+        .complete(Role::Target, req(Role::Target))
+        .await
+        .unwrap_err();
+    stopped(&err);
+    assert_eq!(probe.calls(), 1);
+    assert_eq!(kinds(&path), ["reserve"]);
+}
+
+#[tokio::test]
+async fn concurrent_calls_never_send_after_the_latch() {
+    let (_d, path) = ledger();
+    let g = roomy(&path);
+    let probe = Probe::new(&g, false);
+    probe.push(Ok(raw(&ok_body("claude-mystery-1"))));
+    for _ in 0..7 {
+        probe.push(Ok(raw(&ok_body(HAIKU))));
+    }
+    let client = Arc::new(LlmClient::guarded(
+        RoleConfigs::defaults(),
+        probe.clone(),
+        g,
+    ));
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let c = Arc::clone(&client);
+        set.spawn(async move { c.complete(Role::Target, req(Role::Target)).await });
+    }
+    let mut outcomes = Vec::new();
+    while let Some(r) = set.join_next().await {
+        outcomes.push(r.unwrap());
+    }
+    assert!(
+        outcomes
+            .iter()
+            .any(|o| matches!(o, Err(LlmError::Budget(BudgetError::Flagged { .. })))),
+        "{outcomes:?}"
+    );
+    assert_eq!(probe.sent_while_latched.load(Ordering::SeqCst), 0);
+
+    // Every reservation was closed exactly once: settled (sent) or released (stopped).
+    let l = lines(&path);
+    let ids = |kind: &[&str]| -> Vec<String> {
+        l.iter()
+            .filter(|x| kind.contains(&x["kind"].as_str().unwrap()))
+            .map(|x| x["reservation_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let reserved: BTreeSet<_> = ids(&["reserve"]).into_iter().collect();
+    let closed = ids(&["settle", "release"]);
+    assert_eq!(closed.len(), reserved.len());
+    assert_eq!(closed.into_iter().collect::<BTreeSet<_>>(), reserved);
+    assert_eq!(ids(&["settle"]).len(), probe.calls());
+
+    let calls = probe.calls();
+    stopped(
+        &client
+            .complete(Role::Target, req(Role::Target))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(probe.calls(), calls);
+}
+
+#[tokio::test]
+async fn latch_is_process_wide_per_run() {
+    let (_d, path) = ledger();
+    let fake = Arc::new(FakeTransport::paid_for_test());
+    fake.push_raw(ok_body("claude-mystery-1").to_string());
+    let client = LlmClient::guarded(RoleConfigs::defaults(), fake.clone(), roomy(&path));
+    assert!(
+        client
+            .complete(Role::Target, req(Role::Target))
+            .await
+            .is_err()
+    );
+    drop(client);
+    // A rebuilt client for the same run is still stopped.
+    let rebuilt = LlmClient::guarded(RoleConfigs::defaults(), fake.clone(), roomy(&path));
+    let err = rebuilt
+        .complete(Role::Target, req(Role::Target))
+        .await
+        .unwrap_err();
+    assert!(stopped(&err).contains("flagged"));
+    assert_eq!(fake.calls(), 1);
+    // Another run is not.
+    fake.push_raw(ok_body(HAIKU).to_string());
+    let other = guard(&path, "another-run", 100_000_000, 100_000_000);
+    let client = LlmClient::guarded(RoleConfigs::defaults(), fake.clone(), other);
+    client
+        .complete(Role::Target, req(Role::Target))
+        .await
+        .unwrap();
+}
+
+/// After `break_it`, the next call fails with a guard error that latches; the one after
+/// is stopped without touching the ledger or the transport.
+async fn assert_latches(
+    path: &Path,
+    client: &LlmClient,
+    fake: &FakeTransport,
+    break_it: impl FnOnce(),
+    expect: fn(&BudgetError) -> bool,
+) {
+    break_it();
+    let err = client
+        .complete(Role::Target, req(Role::Target))
+        .await
+        .unwrap_err();
+    assert!(matches!(&err, LlmError::Budget(e) if expect(e)), "{err:?}");
+    let calls = fake.calls();
+    let before = std::fs::read(path).unwrap();
+    stopped(
+        &client
+            .complete(Role::Target, req(Role::Target))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(fake.calls(), calls);
+    assert_eq!(std::fs::read(path).unwrap(), before, "nothing written");
+}
+
+/// A paid fake client whose first call succeeded (so the ledger exists).
+async fn warmed(path: &Path, fake: &Arc<FakeTransport>) -> LlmClient {
+    let lock = Duration::from_millis(200);
+    let g = guard_with_lock(path, "run", 100_000_000, 100_000_000, lock);
+    let client = LlmClient::guarded(RoleConfigs::defaults(), fake.clone(), g);
+    fake.push_raw(ok_body(HAIKU).to_string());
+    client
+        .complete(Role::Target, req(Role::Target))
+        .await
+        .unwrap();
+    client
+}
+
+#[tokio::test]
+async fn guard_errors_latch_end_to_end() {
+    use std::io::Write as _;
+
+    // EstimateExceeded (settle).
+    let (_d, path) = ledger();
+    let fake = Arc::new(FakeTransport::paid_for_test());
+    let client = warmed(&path, &fake).await;
+    let huge = response(
+        HAIKU,
+        "end_turn",
+        &json!({"input_tokens": 1, "output_tokens": 50_000_000}),
+    );
+    let push = || {
+        fake.push_raw(huge.to_string());
+    };
+    assert_latches(&path, &client, &fake, push, |e| {
+        matches!(e, BudgetError::EstimateExceeded { .. })
+    })
+    .await;
+
+    // Ledger (corrupt line, at reserve).
+    let (_d, path) = ledger();
+    let fake = Arc::new(FakeTransport::paid_for_test());
+    let client = warmed(&path, &fake).await;
+    let corrupt = || {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(b"not json\n").unwrap();
+    };
+    assert_latches(&path, &client, &fake, corrupt, |e| {
+        matches!(e, BudgetError::Ledger { .. })
+    })
+    .await;
+
+    // LockTimeout (another holder, at reserve).
+    let (_d, path) = ledger();
+    let fake = Arc::new(FakeTransport::paid_for_test());
+    let client = warmed(&path, &fake).await;
+    let holder = std::fs::File::open(&path).unwrap();
+    let hold = || holder.lock().unwrap();
+    assert_latches(&path, &client, &fake, hold, |e| {
+        matches!(e, BudgetError::LockTimeout { .. })
+    })
+    .await;
+    drop(holder);
+
+    // UnsafeLedger (world-writable, at reserve).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_d, path) = ledger();
+        let fake = Arc::new(FakeTransport::paid_for_test());
+        let client = warmed(&path, &fake).await;
+        let loosen = || {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        };
+        assert_latches(&path, &client, &fake, loosen, |e| {
+            matches!(e, BudgetError::UnsafeLedger { .. })
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn failed_guard_task_latches() {
+    let (_d, path) = ledger();
+    let fake = Arc::new(FakeTransport::paid_for_test());
+    fake.push_raw(ok_body(HAIKU).to_string());
+    let client = LlmClient::guarded(RoleConfigs::defaults(), fake.clone(), roomy(&path));
+    client.fail_next_blocking();
+    let err = client
+        .complete(Role::Target, req(Role::Target))
+        .await
+        .unwrap_err();
+    assert!(stopped(&err).contains("budget task failed"));
+    assert!(Error::source(&err).is_some(), "keeps the reason");
+    stopped(
+        &client
+            .complete(Role::Target, req(Role::Target))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(fake.calls(), 0);
+    assert_eq!(kinds(&path), [""; 0]);
+}
+
+#[test]
+fn complete_without_a_runtime_is_a_setup_error() {
+    let fake = Arc::new(FakeTransport::new());
+    fake.push_raw(ok_body(HAIKU).to_string());
+    let client = LlmClient::fake(RoleConfigs::defaults(), fake.clone());
+    let err = pollster::block_on(client.complete(Role::Target, req(Role::Target))).unwrap_err();
+    assert!(
+        matches!(err, LlmError::Setup(SetupError::NoRuntime)),
+        "{err:?}"
+    );
+    assert_eq!(fake.calls(), 0);
 }

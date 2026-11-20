@@ -24,22 +24,27 @@ B's repeated context (`docs/ARCHITECTURE.md#budget-guard-m2`).
 - `reqwest` 0.13 with `default-features = false, features = ["json", "rustls"]` (rustls with
   the aws-lc-rs provider and the platform verifier; no OpenSSL, no system-proxy lookup, no
   HTTP/2; `cargo deny` 0.21 passes). `tokio` (`rt`, `time`; `macros` for tests) (D7).
-- `POST {base}/v1/messages`, headers: `x-api-key` (marked sensitive), `anthropic-version:
-  2026-10-21`, `content-type: application/json`; `anthropic-beta:
-  server-side-fallback-2026-07-01` only when `fallbacks` is non-empty. Non-streaming.
-  Whole-request timeout `ARC_HTTP_TIMEOUT_SECS`, default 600 s (D19). Redirects are not
-  followed (the key goes only to the configured host).
+- `POST {base}/v1/messages`, headers: `x-api-key` (validated once in `new`, marked
+  sensitive), `anthropic-version: 2026-10-21`, `content-type: application/json`;
+  `anthropic-beta: server-side-fallback-2026-07-01` only when `fallbacks` is non-empty.
+  Non-streaming. Whole-request timeout `ARC_HTTP_TIMEOUT_SECS`, default 600 s (D19); connect
+  timeout 10 s. Redirects are not followed and no proxy is used (the key goes only to the
+  configured host). Bodies over 32 MiB (declared or read) → `Network { sent: true }`.
 - Base URL default `https://api.anthropic.com`; override `ANTHROPIC_BASE_URL` only accepted if
-  `https://`, or `http://` with host `127.0.0.1`/`localhost` (tests; no proxy for those).
-  Anything else, or a URL with credentials → error.
+  `https://`, or `http://` to a loopback IP (`url.host()` + `is_loopback()`) or `localhost`
+  (pinned to 127.0.0.1 with `ClientBuilder::resolve`). Anything else, or a URL with
+  credentials → `SetupError::BadBaseUrl`, which shows only scheme and host.
 - API key: `secrecy::SecretString`, read from `ANTHROPIC_API_KEY` via the injected lookup;
   exposed only when building the header. Manual `Debug` shows `[redacted]`. The key never
   appears in errors, `Display`, logs or the ledger.
 - 2xx → `RawReply { body }`. Non-2xx → `TransportError::from_error_body(status, body,
-  retry_after)` (`retry-after` in whole seconds).
+  retry_after)` (`retry-after` in whole seconds); if the body is not the API error shape
+  (e.g. a gateway 502/504) → `Network { message: "HTTP <status> with non-JSON body", sent:
+  true }` (may be billed: not retried, held open). A 3xx → `Api` (released, not followed).
 - reqwest errors → `Network { message, sent }`: `sent: false` only if `is_connect()` (DNS,
-  TCP connect or TLS handshake: the connector failed, nothing was written) or
-  `is_builder()`; everything else, including every timeout, is `sent: true`.
+  TCP connect incl. the connect timeout, TLS handshake: nothing was written) or
+  `is_builder()`; everything else, including other timeouts and body read errors (a
+  truncated body), is `sent: true`.
 
 **`LlmClient`** — the public entry point and the single paid path:
 ```rust
@@ -56,31 +61,40 @@ impl LlmClient {
     pub fn is_paid(&self) -> bool;
     pub async fn complete(&self, role: Role, req: MessagesRequest) -> Result<MessagesResponse, LlmError>;
     pub async fn budget_report(&self) -> Result<Option<RunReport>, LlmError>;
-    /// Record mode: any `take_record_errors()` → `LlmError::Record`. Else the run report.
+    /// Record mode: any `take_record_errors()` → `LlmError::Record { errors, report }`.
     pub async fn finish(self) -> Result<Option<RunReport>, LlmError>;
 }
 ```
+- `complete` needs a tokio runtime with `time` (else `SetupError::NoRuntime`, never a
+  panic); its future is `Send` (compile-time check).
 - `complete` (paid): latched stop? → `RunStopped`. `guard.reserve` in `spawn_blocking` (it
   blocks on a file lock and fsync), **then** send with retries on that one reservation,
-  then settle the final outcome in `spawn_blocking`: `settle_reply(&raw)` on 2xx,
-  `settle_failed(&err)` on a transport error (released for `Api` and `Network { sent: false
-  }`, held open at the estimate otherwise).
+  re-checking the latch before every attempt, then settle the final outcome in
+  `spawn_blocking`: `settle_reply(&raw)` on 2xx, `settle_failed(&err)` on a transport error
+  (released for `Api` and `Network { sent: false }`, held open otherwise). If any attempt
+  may have been billed (`maybe_billed`), the reservation is never released. Cancelling,
+  including during a backoff sleep, leaves the estimate reserved.
 - Free (`replay`/`fake`) skip the guard. A paid transport without a guard is unrepresentable:
   the guard lives inside the `Paid` variant, the only paid transport is crate-private, and a
   `Free` client refuses any transport reporting `is_paid()`. `Transport` stays sealed.
-- **Latched stop:** a settle error `Flagged`, `EstimateExceeded`, `Ledger`, `LockTimeout`,
-  `UnsafeLedger` or `Io` (also nested in `Undecodable`), or a failed blocking task, latches;
-  every later `complete` returns `LlmError::RunStopped { reason }` without reserving or
-  sending.
+- **Latched stop** (process-wide per run id, D34; rebuilding the client cannot clear it): a
+  guard error `Flagged`, `EstimateExceeded`, `Ledger`, `LockTimeout`, `UnsafeLedger` or `Io`
+  (at reserve or settle; also nested in `Undecodable`), a failed blocking task, or (record
+  mode) an unwritten fixture (checked without draining before each call) latches. Checked
+  before reserving and before every attempt: if no attempt may have been billed, the
+  reservation is released (`settle_failed(Network { sent: false })`); then
+  `LlmError::RunStopped { reason }` (`#[source]` kept) without reserving or sending.
 - **Refusal** (`stop_reason: refusal`): settled first, then
   `LlmError::Refused { category, explanation, served_model, cost }` (D17).
 - **Retries:** 429 with `retry-after`, 500, 529 and `Network { sent: false }`, up to
-  `max_retries` (default 2), `backon` exponential backoff from 1 s, at least `retry-after`,
-  capped at 60 s; a `retry-after` above 60 s is not retried, nor is a 429 without it (spend
-  cap). The sleep is injectable (tests record it).
-- `LlmError` (thiserror): `Budget`, `Transport`, `Config`, `Setup`, `Refused`,
-  `RunStopped`, `Record`. (No separate `Pricing`: pricing errors arrive as
-  `Budget(Pricing)`.)
+  `max_retries` (default 2), `backon` exponential backoff from 1 s with jitter, at least
+  `retry-after`, capped at 60 s (exactly 60 s is retried); a `retry-after` above 60 s is not
+  retried, nor is a 429 without it (spend cap), nor 502/503. The sleep is injectable.
+- `LlmError` (thiserror): `Budget`, `Transport`, `Config`, `Setup(SetupError)`, `Refused`,
+  `RunStopped { reason }`, `Record { errors, report }`; helpers `status()`, `is_retryable()`.
+  `SetupError`: `NotLive`, `MissingKey`, `InvalidKey`, `BadBaseUrl`, `BadTimeout`,
+  `BadRecordFlag`, `NoFixturesDir`, `Recorder`, `HttpClient`, `NoRuntime`,
+  `PaidWithoutGuard`. (No separate `Pricing`: pricing errors arrive as `Budget(Pricing)`.)
 - Prompt caching: `RoleConfig::cache_ttl` sets top-level `cache_control` (B defaults to
   `5m`; others none). A stable system prefix is marked with
   `SystemBlock::with_cache_control` on its last block (module docs of `client`).
@@ -104,8 +118,13 @@ impl LlmClient {
       `RecordingTransport<HttpTransport>`), errors and the ledger never contain the key
       (sentinel key value).
 - [x] `live_from_env` without `ARC_LIVE=1`, without key, or without `ARC_BUDGET_USD` → error.
-- [x] Latched stop after a `Flagged` settle.
-- [x] Record mode: a fixture that could not be written fails `finish`.
+- [x] Latched stop after a `Flagged` settle, and end to end for `EstimateExceeded`, `Ledger`,
+      `LockTimeout`, `UnsafeLedger` and a failed guard task; re-checked before retries;
+      process-wide per run id; concurrent calls never send after the latch.
+- [x] Record mode: a fixture that could not be written stops the next call and fails
+      `finish` (with the spend report).
+- [x] Truncated body, gateway non-JSON error, oversized body → `sent: true`, held open;
+      redirect not followed, released; no runtime → `SetupError::NoRuntime`.
 - [x] `HttpTransport` is not reachable from outside the crate (`compile_fail` doctests).
 - [x] Tests use the crate-private guard constructor with a temp ledger; none touches the
       real per-user ledger.
@@ -123,11 +142,23 @@ impl LlmClient {
 - `client::tests::timeout_keeps_reservation`
 - `client::tests::connect_failure_releases_reservation`
 - `client::tests::latched_stop_after_flagged_settle`, `stop_errors_latch_others_do_not`
+- `client::tests::latch_rechecked_before_a_retry_releases_unbilled_reservation`,
+  `sent_attempt_keeps_reservation_open_when_latched`,
+  `concurrent_calls_never_send_after_the_latch`, `latch_is_process_wide_per_run`,
+  `guard_errors_latch_end_to_end`, `failed_guard_task_latches`
+- `client::tests::monthly_cap_refusal_makes_zero_transport_calls`,
+  `truncated_body_keeps_reservation`, `redirect_not_followed`,
+  `gateway_error_keeps_reservation_and_is_not_retried`,
+  `retry_after_of_exactly_the_cap_is_retried`, `backoff_floor_is_retry_after_and_cap_is_60s`,
+  `complete_without_a_runtime_is_a_setup_error`
 - `client::tests::free_clients_skip_the_guard_and_refuse_paid_transports`
 - `client::tests::record_errors_fail_the_run`
 - `client::tests::live_requires_explicit_opt_in`
-- `http::tests::insecure_base_url_rejected`, `from_env_reads_key_base_and_timeout`
-- `http::tests::key_never_in_debug_or_errors`, `connect_failure_is_not_sent_and_hides_the_key`
+- `http::tests::insecure_base_url_rejected`, `base_url_errors_show_only_scheme_and_host`,
+  `from_env_reads_key_base_and_timeout`
+- `http::tests::key_never_in_debug_or_errors`, `connect_failure_is_not_sent_and_hides_the_key`,
+  `gateway_error_without_json_counts_as_sent`, `oversized_bodies_are_cut_off`,
+  `truncated_body_counts_as_sent`
 
 ## Out of scope
 - Streaming (follow-up), Batch API, tool use, live tests (none are added; the first live

@@ -1,16 +1,18 @@
-//! The real Anthropic Messages API transport (spec M2/04; D7, D17, D19).
+//! The real Anthropic Messages API transport (spec M2/04; D7, D17, D19, D34).
 //!
 //! Crate-private on purpose: the only way to use it is [`crate::LlmClient::live_from_env`],
 //! which always puts the budget guard in front of it.
 
 use std::fmt;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use reqwest::header::{CONTENT_TYPE, HeaderValue, RETRY_AFTER};
-use reqwest::{Client, Url, redirect};
+use reqwest::{Client, Response, Url, redirect};
 use secrecy::{ExposeSecret, SecretString};
+use url::Host;
 
-use crate::client::LlmError;
+use crate::client::SetupError;
 use crate::transport::{RawReply, SendFuture, Transport, TransportError, sealed};
 use crate::wire::MessagesRequest;
 
@@ -25,14 +27,22 @@ const API_VERSION: &str = "2026-10-21";
 /// Sent only when the request has server-side fallbacks (D17).
 const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
+/// A connect that takes longer fails as `sent: false` (released), not as a whole-request
+/// timeout (held open).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Largest response body read (2xx or error); larger is `Network { sent: true }`.
+pub(crate) const MAX_BODY: usize = 32 * 1024 * 1024;
 
-/// `POST {base}/v1/messages`, non-streaming. The key is added per request (never as a
-/// default header) and marked sensitive; redirects are not followed, so the key is only
-/// ever sent to the configured host.
+/// `POST {base}/v1/messages`, non-streaming. The key header is validated once, marked
+/// sensitive and added per request (never a default header). Redirects are not followed
+/// and no proxy is used, so the key only ever goes to the configured host.
 pub(crate) struct HttpTransport {
     client: Client,
     url: Url,
     key: SecretString,
+    key_header: HeaderValue,
+    pub(crate) timeout: Duration,
+    pub(crate) max_body: usize,
 }
 
 impl fmt::Debug for HttpTransport {
@@ -40,6 +50,7 @@ impl fmt::Debug for HttpTransport {
         f.debug_struct("HttpTransport")
             .field("url", &self.url.as_str())
             .field("key", &"[redacted]")
+            .field("timeout", &self.timeout)
             .finish_non_exhaustive()
     }
 }
@@ -47,45 +58,53 @@ impl fmt::Debug for HttpTransport {
 impl HttpTransport {
     /// `ANTHROPIC_API_KEY` (required), `ANTHROPIC_BASE_URL` and `ARC_HTTP_TIMEOUT_SECS` via
     /// `lookup`. Blank values count as unset.
-    pub(crate) fn from_env(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, LlmError> {
+    pub(crate) fn from_env(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, SetupError> {
         let get = |k: &str| lookup(k).filter(|v| !v.trim().is_empty());
-        let key =
-            get(API_KEY_ENV).ok_or_else(|| LlmError::Setup(format!("{API_KEY_ENV} is not set")))?;
+        let key = get(API_KEY_ENV).ok_or(SetupError::MissingKey)?;
         let base = get(BASE_URL_ENV).unwrap_or_else(|| DEFAULT_BASE.to_owned());
         let timeout = match get(TIMEOUT_ENV) {
             None => DEFAULT_TIMEOUT,
             Some(v) => match v.trim().parse::<u64>() {
                 Ok(s) if s > 0 => Duration::from_secs(s),
-                _ => {
-                    let msg = format!("{TIMEOUT_ENV}={v:?}: expected whole seconds > 0");
-                    return Err(LlmError::Setup(msg));
-                }
+                _ => return Err(SetupError::BadTimeout { value: v }),
             },
         };
         Self::new(&base, SecretString::from(key), timeout)
     }
 
     /// Validate `base` and the key, and build the client.
-    pub(crate) fn new(base: &str, key: SecretString, timeout: Duration) -> Result<Self, LlmError> {
+    pub(crate) fn new(
+        base: &str,
+        key: SecretString,
+        timeout: Duration,
+    ) -> Result<Self, SetupError> {
         let base = check_base(base)?;
-        if HeaderValue::from_str(key.expose_secret()).is_err() {
-            let msg = format!("{API_KEY_ENV} is not a valid HTTP header value");
-            return Err(LlmError::Setup(msg));
-        }
-        let mut builder = Client::builder()
+        let mut key_header =
+            HeaderValue::from_str(key.expose_secret()).map_err(|_| SetupError::InvalidKey)?;
+        key_header.set_sensitive(true);
+        let client = Client::builder()
             .timeout(timeout)
-            .redirect(redirect::Policy::none());
-        if base.scheme() == "http" {
-            // Loopback test server: never route it (or the key) through a proxy.
-            builder = builder.no_proxy();
-        }
-        let client = builder
+            .connect_timeout(CONNECT_TIMEOUT)
+            .redirect(redirect::Policy::none())
+            // Neither the API nor the loopback test servers need a proxy.
+            .no_proxy()
+            // `localhost` always means this machine, whatever the resolver says.
+            .resolve("localhost", SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .build()
-            .map_err(|e| LlmError::Setup(format!("building the HTTP client: {e}")))?;
+            .map_err(|e| SetupError::HttpClient(e.to_string()))?;
         let url = base
             .join("v1/messages")
-            .map_err(|e| LlmError::Setup(format!("{BASE_URL_ENV}: {e}")))?;
-        Ok(Self { client, url, key })
+            .map_err(|_| SetupError::BadBaseUrl {
+                reason: "cannot append v1/messages".to_owned(),
+            })?;
+        Ok(Self {
+            client,
+            url,
+            key,
+            key_header,
+            timeout,
+            max_body: MAX_BODY,
+        })
     }
 
     /// The API key, for [`crate::RecordingTransport`]'s secret scan.
@@ -93,18 +112,16 @@ impl HttpTransport {
         &self.key
     }
 
+    #[cfg(test)]
+    pub(crate) fn key_header(&self) -> &HeaderValue {
+        &self.key_header
+    }
+
     async fn post(&self, req: &MessagesRequest) -> Result<RawReply, TransportError> {
-        let mut key = HeaderValue::from_str(self.key.expose_secret()).map_err(|_| {
-            TransportError::Network {
-                message: format!("{API_KEY_ENV} is not a valid HTTP header value"),
-                sent: false,
-            }
-        })?;
-        key.set_sensitive(true);
         let mut builder = self
             .client
             .post(self.url.clone())
-            .header("x-api-key", key)
+            .header("x-api-key", self.key_header.clone())
             .header("anthropic-version", API_VERSION)
             .header(CONTENT_TYPE, "application/json")
             .json(req);
@@ -119,36 +136,94 @@ impl HttpTransport {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok())
             .map(Duration::from_secs);
-        let body = resp.text().await.map_err(|e| network(&e))?;
+        let body = read_body(resp, self.max_body).await?;
         if status.is_success() {
-            Ok(RawReply { body })
-        } else {
-            Err(TransportError::from_error_body(
-                status.as_u16(),
-                &body,
-                retry_after,
-            ))
+            return Ok(RawReply { body });
+        }
+        let code = status.as_u16();
+        if status.is_redirection() {
+            // Answered without processing: released like an API error, never followed.
+            return Err(TransportError::Api {
+                status: code,
+                error_type: "redirect".to_owned(),
+                message: "redirect not followed".to_owned(),
+                request_id: None,
+                retry_after: None,
+            });
+        }
+        match TransportError::from_error_body(code, &body, retry_after) {
+            // Not the API's error shape (e.g. a gateway 502/504): the API may already have
+            // processed and billed the call, so it counts as sent and is not retried.
+            TransportError::Decode { .. } => Err(TransportError::Network {
+                message: format!("HTTP {code} with non-JSON body"),
+                sent: true,
+            }),
+            e => Err(e),
         }
     }
 }
 
-/// `https://` anywhere, or `http://` only to `127.0.0.1` / `localhost` (test servers), so
-/// the key is never sent in clear text over a network.
-fn check_base(base: &str) -> Result<Url, LlmError> {
-    let bad = |why: &str| LlmError::Setup(format!("{BASE_URL_ENV}={base:?}: {why}"));
-    let mut url = Url::parse(base).map_err(|e| bad(&e.to_string()))?;
-    let loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost"));
+/// Read at most `max` bytes of body. Any failure here comes after the request was sent.
+async fn read_body(mut resp: Response, max: usize) -> Result<String, TransportError> {
+    let too_big = || TransportError::Network {
+        message: format!("response body larger than {max} bytes"),
+        sent: true,
+    };
+    if resp
+        .content_length()
+        .is_some_and(|n| usize::try_from(n).map_or(true, |n| n > max))
+    {
+        return Err(too_big());
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| sent(network(&e)))? {
+        if buf.len() + chunk.len() > max {
+            return Err(too_big());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Force `sent: true` (errors after the response started).
+fn sent(e: TransportError) -> TransportError {
+    match e {
+        TransportError::Network { message, .. } => TransportError::Network {
+            message,
+            sent: true,
+        },
+        e => e,
+    }
+}
+
+/// `https://` anywhere, or `http://` only to a loopback IP or `localhost` (test servers;
+/// `localhost` is pinned to 127.0.0.1), so the key is never sent in clear text over a
+/// network. Errors show only the scheme and host, never credentials or the path.
+fn check_base(base: &str) -> Result<Url, SetupError> {
+    let mut url = Url::parse(base).map_err(|_| SetupError::BadBaseUrl {
+        reason: "not a valid URL".to_owned(),
+    })?;
+    let shown = format!("{}://{}", url.scheme(), url.host_str().unwrap_or(""));
+    let bad = |why: &str| SetupError::BadBaseUrl {
+        reason: format!("{shown}: {why}"),
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(bad("must not contain credentials"));
+    }
+    let loopback = match url.host() {
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(Host::Domain(d)) => d == "localhost",
+        None => false,
+    };
     match url.scheme() {
-        "https" => {}
+        "https" if url.host().is_some() => {}
         "http" if loopback => {}
         _ => {
             return Err(bad(
-                "must be https:// (http:// only for 127.0.0.1 or localhost)",
+                "must be https:// (http:// only for a loopback address or localhost)",
             ));
         }
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(bad("must not contain credentials"));
     }
     if !url.path().ends_with('/') {
         let path = format!("{}/", url.path());
@@ -158,9 +233,10 @@ fn check_base(base: &str) -> Result<Url, LlmError> {
 }
 
 /// A reqwest failure as [`TransportError::Network`]. `sent: false` only when the request
-/// provably never left: a connector failure (DNS, TCP connect, TLS handshake: reqwest's
-/// `is_connect()`), or a request that could not be built. Everything else, including any
-/// timeout and a connection dropped after writing, is `sent: true` (may be billed).
+/// provably never left: a connector failure (DNS, TCP connect incl. the 10 s connect
+/// timeout, TLS handshake: reqwest's `is_connect()`), or a request that could not be
+/// built. Everything else, including any other timeout and a drop after writing, is
+/// `sent: true` (may be billed).
 fn network(e: &reqwest::Error) -> TransportError {
     let mut message = e.to_string();
     let mut source = std::error::Error::source(e);
@@ -186,4 +262,4 @@ impl Transport for HttpTransport {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

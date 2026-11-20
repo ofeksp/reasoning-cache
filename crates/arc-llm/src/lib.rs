@@ -15,7 +15,7 @@ pub mod transport;
 pub mod wire;
 
 pub use budget::{BudgetConfig, BudgetError, BudgetGuard, RunReport};
-pub use client::{LlmClient, LlmError};
+pub use client::{LlmClient, LlmError, SetupError, StopReason};
 pub use config::{ConfigError, RoleConfig, RoleConfigs};
 pub use fake::FakeTransport;
 pub use pricing::{CallCost, MicroUsd, PriceTable, PricingError};
