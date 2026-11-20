@@ -4,7 +4,7 @@ Living handoff for the **manager** session (see `docs/ORCHESTRATION.md`). It rec
 in flight and not yet captured by `PLAN.md`, `ARCHITECTURE.md` or the milestone handoffs, so the
 manager can be compacted or respawned without losing state. Update it at every natural pause.
 
-Last updated: 2026-11-20 (main at `bff6303`).
+Last updated: 2026-11-20 (main at `6513513`).
 
 ## How this project is run (beyond CLAUDE.md / ORCHESTRATION.md)
 - In the Claude desktop app, leads are **separate app sessions** (one per milestone, own
@@ -23,13 +23,13 @@ Last updated: 2026-11-20 (main at `bff6303`).
 ## In flight
 | Item | State | Manager's open conditions |
 |---|---|---|
-| M2 | **done** 2026-11-20 (PRs #27 #36, handoff `docs/handoffs/M2-end.md`) | archive the M2 lead session (it was mid-turn when M2 finished) |
+| M2 | **done** 2026-11-20 (PRs #27 #36, handoff `docs/handoffs/M2-end.md`) | none (M2 lead session archived) |
 | M3 slices 01 → 01b → 02 → 03 → 04 → 05 → 06 | 01 merged (PR #29); 01b in progress with a fresh lead session `m3-lead-01b` | 01b hard criteria: cargo isolation (parent dir and `$CARGO_HOME` planted configs), `include_str!` tests; `reviewer-security` every slice; `reviewer-spec` on a different model |
 | Embedding-model evaluation | done 2026-11-20; recommended candle + EmbeddingGemma v1, runner-up Qwen3-Embedding-0.6B; the user picked EmbeddingGemma v1 + candle (D33). Implementation is an M5 slice | compare EmbeddingGemma 2 / EmbeddingGemma v1 (the paper's) / 3–4 small alternatives, plus `candle` (pure Rust, safetensors) vs the current ONNX backend. The user prefers the latest model but is open to others. Verify key claims, then give the user a recommendation and a runner-up. If the result was lost, re-run it |
 
 ## Lead rotation
 One lead session per slice (`docs/ORCHESTRATION.md`, PR #37). M3 rotated to `m3-lead-01b` after
-slice 01. The M2 lead is finished; archive it.
+slice 01. The M2 lead session is archived.
 
 ## Next after M3 (agreed with the user 2026-11-20)
 1. **Orchestration review**, before M4. One lead runs the history review: `docs/orchestration-notes.md`,
