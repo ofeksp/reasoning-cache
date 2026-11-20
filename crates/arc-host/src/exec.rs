@@ -1,0 +1,386 @@
+//! Running one cache function against a `Context` (§2.1; D25, D27, D29, D31).
+//!
+//! [`Executor::invoke`] does what §2.1's `do` does for a callee: it pushes a layer
+//! "pre-populated with the given payloads", runs the function, which "accesses its inputs via
+//! `load()`" and "stores its outputs into the same layer", and pops the layer "upon completion".
+//! The outputs are the function's written set (D27). The run is bounded by fuel, a guest-time
+//! budget, store limits and size limits (D29), and every failure aborts the invocation with the
+//! caller's `Context` back as it was (D31).
+
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Weak;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread::JoinHandle;
+
+use arc_core::{Context, ContextError, Layer, Outputs};
+use wasmtime::component::types::ComponentItem;
+use wasmtime::component::{HasSelf, Linker, ResourceType};
+use wasmtime::{Engine, Store, Trap, UpdateDeadline};
+
+use crate::bindings::SemanticFunction;
+use crate::bindings::arc::cache::host::add_to_linker;
+use crate::error::cap_name;
+#[cfg(test)]
+use crate::imports::TestHooks;
+use crate::imports::{
+    ENTRY_FUNCTION, GuestTimeout, HostFault, HostState, LimitExceeded, NarrationEntry,
+    WasiStubCalled, truncate_text,
+};
+use crate::module::{HOST_INTERFACE, import_allowed};
+use crate::{CacheModule, ExecError, HostConfig, HostEngine, HostError};
+
+/// The result of a successful [`Executor::invoke`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct Invocation {
+    /// The function's written set (D27): every description it `store`d into its layer (last
+    /// write wins), including overwritten payload entries (D11). Payload entries it did not
+    /// write are inputs, not outputs.
+    pub outputs: Outputs,
+    /// What the function narrated, in order, bounded by `HostConfig::max_narration_entries`
+    /// and `max_narration_bytes` (D29).
+    pub narration: Vec<NarrationEntry>,
+}
+
+/// Runs cache functions (D25): owns the [`HostEngine`], its epoch ticker and the limits.
+///
+/// Synchronous (D25): [`Executor::invoke`] blocks the calling thread; async callers use
+/// `spawn_blocking`. Each top-level invocation gets a fresh `Store`.
+///
+/// The ticker is one background thread that advances the engine's epoch every
+/// `HostConfig::epoch_tick`, so a running guest checks its guest-time budget (D29). Dropping
+/// the executor stops and joins it.
+#[derive(Debug)]
+pub struct Executor {
+    engine: HostEngine,
+    stop: Option<mpsc::Sender<()>>,
+    ticker: Option<JoinHandle<()>>,
+    /// Released by the ticker thread when it exits.
+    #[cfg(test)]
+    ticker_alive: Weak<()>,
+    /// Test hooks copied into each invocation's state.
+    #[cfg(test)]
+    pub(crate) hooks: TestHooks,
+}
+
+impl Executor {
+    /// Creates the engine and starts the epoch ticker.
+    ///
+    /// # Errors
+    /// [`HostError::InvalidConfig`] if `config` fails [`HostConfig::validate`];
+    /// [`HostError::Engine`] if `wasmtime` rejects the engine; [`HostError::Ticker`] if the
+    /// ticker thread cannot be spawned.
+    pub fn new(config: &HostConfig) -> Result<Self, HostError> {
+        let engine = HostEngine::new(config)?;
+        let (stop, stopped) = mpsc::channel::<()>();
+        let ticking = engine.engine().clone();
+        let tick = config.epoch_tick;
+        let alive = Arc::new(());
+        #[cfg(test)]
+        let ticker_alive = Arc::downgrade(&alive);
+        let ticker = std::thread::Builder::new()
+            .name("arc-epoch-ticker".into())
+            .spawn(move || {
+                // Wakes every tick; a message or a dropped sender stops it.
+                while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(tick) {
+                    ticking.increment_epoch();
+                }
+                drop(alive);
+            })
+            .map_err(HostError::Ticker)?;
+        Ok(Self {
+            engine,
+            stop: Some(stop),
+            ticker: Some(ticker),
+            #[cfg(test)]
+            ticker_alive,
+            #[cfg(test)]
+            hooks: TestHooks::default(),
+        })
+    }
+
+    /// The engine to compile modules with ([`CacheModule::compile`]).
+    pub fn engine(&self) -> &HostEngine {
+        &self.engine
+    }
+
+    /// The limits this executor runs with (D29).
+    pub fn config(&self) -> &HostConfig {
+        self.engine.config()
+    }
+
+    /// A handle that dies when the ticker thread exits.
+    #[cfg(test)]
+    pub(crate) fn ticker_alive(&self) -> Weak<()> {
+        self.ticker_alive.clone()
+    }
+
+    /// Runs `module` as the entry function: [`Executor::invoke_named`] with the description
+    /// [`ENTRY_FUNCTION`].
+    ///
+    /// # Errors
+    /// As [`Executor::invoke_named`].
+    pub fn invoke(
+        &self,
+        ctx: &mut Context,
+        module: &CacheModule,
+        payload: &Outputs,
+    ) -> Result<Invocation, ExecError> {
+        self.invoke_named(ctx, module, payload, ENTRY_FUNCTION)
+    }
+
+    /// Runs `module` in a new layer of `ctx` pre-populated with `payload` (§2.1 `do`; D11)
+    /// and returns its written set plus its narration (D27). `description` is what the
+    /// narration names the function by.
+    ///
+    /// The guest's `load` searches `ctx` top-down from its payload layer (§2.1; D12), so it
+    /// also sees the caller's layers; its `store`s go to its own layer, which is popped on
+    /// every path, so nothing it wrote stays in `ctx`. On success and on failure `ctx` has the
+    /// same depth and the same entries in every layer as before.
+    ///
+    /// The guest runs in a fresh `Store` with `HostConfig::fuel_per_invocation` fuel, the
+    /// guest-time budget, and the memory, instance and table limits (D29). It can reach only
+    /// `arc:cache/host`; the std-baseline WASI interfaces it imports are bound to traps (D28).
+    ///
+    /// # Blocking
+    /// Runs the guest on the calling thread; `load` and `store` embed on the CPU (D10).
+    ///
+    /// # Errors
+    /// Every error aborts the invocation (D31): [`ExecError::Guest`] if `run` returned `Err`;
+    /// [`ExecError::OutOfFuel`], [`ExecError::Timeout`], [`ExecError::ResourceLimit`] or
+    /// [`ExecError::Trap`] if the guest trapped; [`ExecError::Instantiate`] if the component
+    /// does not link against this host; [`ExecError::Host`] for a host-side fault.
+    /// [`ExecError::WrongEngine`] and [`ExecError::DescriptionTooLong`] (over
+    /// `HostConfig::max_text_bytes`, since every narration entry carries it) are caller errors
+    /// found before anything runs.
+    ///
+    /// If restoring `ctx` fails (a broken invariant), that is [`ExecError::Host`] even when the
+    /// guest also failed: the message then carries both errors, and `ctx` may still hold the
+    /// payload layer.
+    pub fn invoke_named(
+        &self,
+        ctx: &mut Context,
+        module: &CacheModule,
+        payload: &Outputs,
+        description: &str,
+    ) -> Result<Invocation, ExecError> {
+        let engine = self.engine.engine();
+        if !Engine::same(engine, module.component().engine()) {
+            return Err(ExecError::WrongEngine);
+        }
+        let max = self.config().max_text_bytes;
+        if description.len() > max {
+            return Err(ExecError::DescriptionTooLong {
+                len: description.len(),
+                max,
+            });
+        }
+        let linker = linker(engine, module)?;
+        // A placeholder that stands in the caller's slot while its `Context` is inside the
+        // store (`Store<T>` needs `T: 'static`). It has an empty root layer and is never used.
+        let placeholder =
+            Context::new(Arc::clone(ctx.embedder()), ctx.config()).map_err(|e| host_fault(&e))?;
+        let frame = ctx.enter(payload).map_err(|e| host_fault(&e))?;
+        let original = std::mem::replace(ctx, placeholder);
+        #[cfg_attr(not(test), expect(unused_mut, reason = "test hooks only"))]
+        let mut state = HostState::new(original, frame, description, self.config());
+        #[cfg(test)]
+        {
+            state.hooks = self.hooks.clone();
+        }
+        let mut guard = Restore {
+            slot: ctx,
+            store: Store::new(engine, state),
+            restored: false,
+        };
+
+        let run = run(&mut guard.store, &linker, module, self.config());
+        let layer = guard.restore();
+        let state = guard.store.data_mut();
+        let written = std::mem::take(&mut state.written);
+        let narration = std::mem::take(&mut state.narration);
+
+        // A failed restore wins over the guest's outcome: the caller must learn that `ctx`
+        // may not be as it was (D31).
+        let mut layer = match (run, layer) {
+            (Ok(()), Ok(layer)) => layer,
+            (Err(run), Ok(_)) => return Err(run),
+            (Ok(()), Err(restore)) => return Err(host_fault(&restore)),
+            (Err(run), Err(restore)) => {
+                return Err(ExecError::Host(format!(
+                    "{restore} (restoring the context after: {run})"
+                )));
+            }
+        };
+        layer.retain(|d| written.contains_key(d));
+        Ok(Invocation {
+            outputs: layer.into_outputs(),
+            narration,
+        })
+    }
+}
+
+impl Drop for Executor {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(ticker) = self.ticker.take() {
+            // The thread only loops on `recv_timeout`; a panic there would already be gone.
+            let _ = ticker.join();
+        }
+    }
+}
+
+/// Puts the caller's `Context` back and pops the payload layer. [`Restore::restore`] does it
+/// on the normal path; `Drop` does it if the executor unwinds first.
+struct Restore<'a> {
+    slot: &'a mut Context,
+    store: Store<HostState>,
+    restored: bool,
+}
+
+impl Restore<'_> {
+    /// Swaps the caller's `Context` back into its slot and exits the payload frame, returning
+    /// the popped layer (D23).
+    fn restore(&mut self) -> Result<Layer, ContextError> {
+        self.restored = true;
+        let state = self.store.data_mut();
+        std::mem::swap(self.slot, &mut state.ctx);
+        #[cfg(test)]
+        if state.hooks.lose_frame {
+            state.frame = None;
+        }
+        let frame = state
+            .frame
+            .take()
+            .ok_or(ContextError::Internal("payload frame already exited"))?;
+        self.slot.exit(frame)
+    }
+}
+
+impl Drop for Restore<'_> {
+    fn drop(&mut self) {
+        if !self.restored {
+            let _ = self.restore();
+        }
+    }
+}
+
+/// Configures the store's limits, instantiates the component and calls `run`.
+fn run(
+    store: &mut Store<HostState>,
+    linker: &Linker<HostState>,
+    module: &CacheModule,
+    config: &HostConfig,
+) -> Result<(), ExecError> {
+    store.limiter(|s| &mut s.limiter);
+    store
+        .set_fuel(config.fuel_per_invocation)
+        .map_err(|e| ExecError::Host(cap_name(&e.to_string())))?;
+    // Guest-time budget (D29): every epoch tick, compare the time spent outside host imports
+    // with the budget. A slow host import alone never trips it.
+    let budget = config.guest_time_budget;
+    store.set_epoch_deadline(1);
+    store.epoch_deadline_callback(move |ctx| {
+        if ctx.data().guest_time() >= budget {
+            Err(wasmtime::Error::new(GuestTimeout))
+        } else {
+            Ok(UpdateDeadline::Continue(1))
+        }
+    });
+
+    let module =
+        SemanticFunction::instantiate(&mut *store, module.component(), linker).map_err(|e| {
+            classify(&e).unwrap_or_else(|| ExecError::Instantiate(cap_name(&e.to_string())))
+        })?;
+    match module.call_run(&mut *store) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(msg)) => Err(ExecError::Guest(truncate_text(msg, config.max_text_bytes))),
+        Err(e) => Err(classify(&e).unwrap_or_else(|| ExecError::Trap(cap_name(&e.to_string())))),
+    }
+}
+
+/// Maps the typed errors a run can end with to [`ExecError`] by downcasting, never by message
+/// text (D31). `None` for anything else.
+fn classify(e: &wasmtime::Error) -> Option<ExecError> {
+    if let Some(trap) = e.downcast_ref::<Trap>() {
+        return Some(match trap {
+            Trap::OutOfFuel => ExecError::OutOfFuel,
+            Trap::Interrupt => ExecError::Timeout,
+            other => ExecError::Trap(other.to_string()),
+        });
+    }
+    if e.is::<GuestTimeout>() {
+        return Some(ExecError::Timeout);
+    }
+    if let Some(LimitExceeded(what)) = e.downcast_ref::<LimitExceeded>() {
+        return Some(ExecError::ResourceLimit(what));
+    }
+    if let Some(stub) = e.downcast_ref::<WasiStubCalled>() {
+        return Some(ExecError::Trap(cap_name(&stub.to_string())));
+    }
+    if let Some(HostFault(msg)) = e.downcast_ref::<HostFault>() {
+        return Some(ExecError::Host(msg.clone()));
+    }
+    None
+}
+
+fn host_fault(e: &ContextError) -> ExecError {
+    ExecError::Host(e.to_string())
+}
+
+/// A linker with `arc:cache/host` and, for each std-baseline WASI interface the component
+/// imports, a stub instance whose functions trap with [`WasiStubCalled`] (D28).
+///
+/// The stubs are bound only under allow-listed names, never a real implementation:
+/// [`CacheModule::compile`] checks import names, not instance contents, so an allowed WASI
+/// name is safe only because everything under it traps. Stub resources use
+/// `ResourceType::host::<()>`, a type no real resource uses. Anything else under an allowed
+/// WASI name (a core module, a component, a nested instance) is [`ExecError::Instantiate`].
+fn linker(engine: &Engine, module: &CacheModule) -> Result<Linker<HostState>, ExecError> {
+    let instantiate = |e: wasmtime::Error| ExecError::Instantiate(cap_name(&e.to_string()));
+    let mut linker = Linker::<HostState>::new(engine);
+    add_to_linker::<HostState, HasSelf<HostState>>(&mut linker, |s| s).map_err(instantiate)?;
+    for (name, import) in module.component().component_type().imports(engine) {
+        if name == HOST_INTERFACE {
+            continue;
+        }
+        // `compile` admitted only allow-listed instances; re-checked so this function never
+        // binds anything under another name.
+        let ComponentItem::ComponentInstance(instance) = import.ty else {
+            return Err(ExecError::Host(cap_name(&format!(
+                "unexpected import {name}"
+            ))));
+        };
+        if !import_allowed(name) {
+            return Err(ExecError::Host(cap_name(&format!(
+                "unexpected import {name}"
+            ))));
+        }
+        let mut stubs = linker.instance(name).map_err(instantiate)?;
+        for (export, item) in instance.exports(engine) {
+            match item.ty {
+                ComponentItem::ComponentFunc(_) => {
+                    let called = format!("{name}#{export}");
+                    stubs
+                        .func_new(export, move |_, _, _, _| {
+                            Err(wasmtime::Error::new(WasiStubCalled(called.clone())))
+                        })
+                        .map_err(instantiate)?;
+                }
+                ComponentItem::Resource(_) => {
+                    stubs
+                        .resource(export, ResourceType::host::<()>(), |_, _| Ok(()))
+                        .map_err(instantiate)?;
+                }
+                ComponentItem::Type(_) => {}
+                _ => {
+                    return Err(ExecError::Instantiate(cap_name(&format!(
+                        "{name} declares {export}, which is not a function, resource or type"
+                    ))));
+                }
+            }
+        }
+    }
+    Ok(linker)
+}

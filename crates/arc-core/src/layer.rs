@@ -31,7 +31,7 @@ use crate::value::{Outputs, Value};
 #[derive(Clone)]
 pub struct Layer {
     /// One index row per entry, in the same order (`Hit::position` = entry index;
-    /// entries are never removed).
+    /// entries are removed only by [`Layer::retain`], which removes the rows too).
     index: FlatIndex<()>,
     entries: Vec<Entry>,
 }
@@ -214,6 +214,24 @@ impl Layer {
         self.entries
             .iter()
             .map(|e| (e.description.as_str(), &e.value))
+    }
+
+    /// Keeps only the entries whose description satisfies `keep`, in their order, with
+    /// their embeddings (no embedder call). `keep` is called once per entry, in order.
+    ///
+    /// The host uses it to cut a popped callee layer down to its written set before
+    /// returning it as outputs (D27), so the caller can `load` from them without
+    /// re-embedding (§2.1, Figure 2).
+    pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        let mask: Vec<bool> = self.entries.iter().map(|e| keep(&e.description)).collect();
+        // Index rows and entries are in the same order, and `Vec::retain` visits each
+        // element once, in order, so the mask lines up with both.
+        let mut rows = mask.iter();
+        self.index
+            .remove_where(|()| !rows.next().copied().unwrap_or(false));
+        let mut entries = mask.iter();
+        self.entries
+            .retain(|_| entries.next().copied().unwrap_or(false));
     }
 
     /// Consumes the layer and returns its entries as an output dict (§2.1), e.g. the
@@ -696,5 +714,66 @@ mod tests {
         assert_eq!(layer.into_outputs(), want);
 
         assert_eq!(Layer::new(DIM).into_outputs(), Outputs::new());
+    }
+
+    #[test]
+    fn retain_keeps_embeddings() {
+        let e = CountingEmbedder::new(DIM);
+        let map = outputs(&[
+            ("the width of the rectangle", json!(3)),
+            ("the height of the rectangle", json!(4)),
+            ("a list of apple colours", json!(["red"])),
+        ]);
+        let mut layer = Layer::from_map(&e, &map).unwrap();
+        layer
+            .store(&e, "the area of the rectangle", json!(12))
+            .unwrap();
+        let calls = e.calls();
+
+        let mut seen = Vec::new();
+        layer.retain(|d| {
+            seen.push(d.to_owned());
+            d.contains("area") || d.contains("apple")
+        });
+
+        assert_eq!(e.calls(), calls, "retain must not embed");
+        assert_eq!(seen.len(), 4, "each description is offered once");
+        assert_eq!(
+            descriptions(&layer),
+            ["a list of apple colours", "the area of the rectangle"],
+            "kept entries keep their relative order"
+        );
+        // Index rows follow their entries: each kept entry is still found by its own
+        // description, and a removed one no longer is.
+        for (query, want) in [
+            ("the area of the rectangle", json!(12)),
+            ("a list of apple colours", json!(["red"])),
+        ] {
+            let hit = layer
+                .load(&e.inner.embed_one(query).unwrap(), 0.99)
+                .unwrap();
+            let hit = hit.expect("kept entry is found");
+            assert_eq!((hit.description, hit.value), (query, &want));
+        }
+        let gone = e.inner.embed_one("the width of the rectangle").unwrap();
+        let hit = layer.load(&gone, 0.0).unwrap().expect("non-empty layer");
+        assert_ne!(hit.description, "the width of the rectangle");
+        assert!(hit.score < 0.99);
+
+        // Stores after retain stay in sync (overwrite in place, append embeds once).
+        layer
+            .store(&e, "the area of the rectangle", json!(13))
+            .unwrap();
+        layer.store(&e, "the perimeter", json!(14)).unwrap();
+        assert_eq!(e.calls(), calls + 1);
+        assert_eq!(load_own(&layer, &e, "the perimeter").1, json!(14));
+        assert_eq!(
+            load_own(&layer, &e, "the area of the rectangle").1,
+            json!(13)
+        );
+
+        layer.retain(|_| false);
+        assert!(layer.is_empty());
+        assert!(layer.load(&gone, -1.0).unwrap().is_none());
     }
 }

@@ -107,6 +107,17 @@ pub enum HostError {
         /// The configured limit.
         max: u64,
     },
+    /// A [`crate::HostConfig`] limit is out of range (see `HostConfig::validate`).
+    #[error("invalid host config: {field} {problem}")]
+    InvalidConfig {
+        /// The field.
+        field: &'static str,
+        /// What is wrong.
+        problem: &'static str,
+    },
+    /// The epoch ticker thread of an [`crate::Executor`] could not be started.
+    #[error("cannot start the epoch ticker thread")]
+    Ticker(#[source] std::io::Error),
     /// The work or target directory of `build_function` is not a directory owned by this user
     /// without group or world write access (D35). Embeds the host path.
     #[error("unsafe build directory {}: {problem}", path.display())]
@@ -115,6 +126,62 @@ pub enum HostError {
         path: PathBuf,
         /// What is wrong.
         problem: &'static str,
+    },
+}
+
+/// An error from [`crate::Executor::invoke`]: the invocation was aborted and the caller's
+/// `Context` has the same layers and entries as before the call (D31).
+///
+/// A guest is untrusted. Variants that carry text say where it comes from; none carries a
+/// value the guest stored.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ExecError {
+    /// The guest's `run` returned `Err` (D31). Embeds the guest's message, cut to
+    /// `HostConfig::max_text_bytes`; treat it as untrusted text.
+    #[error("guest returned an error: {0}")]
+    Guest(String),
+    /// The invocation used up `HostConfig::fuel_per_invocation` (D29).
+    #[error("guest ran out of fuel")]
+    OutOfFuel,
+    /// The guest ran its own code for longer than `HostConfig::guest_time_budget`, time spent
+    /// inside host imports excluded (D29).
+    #[error("guest exceeded its time budget")]
+    Timeout,
+    /// The guest hit a store limit (D29): memory or table growth. Embeds a fixed description.
+    #[error("guest exceeded a resource limit: {0}")]
+    ResourceLimit(&'static str),
+    /// The guest trapped (D31): `unreachable` (where a Rust panic ends with
+    /// `panic = "abort"`), a call to a trapped WASI stub (D28), or another runtime fault.
+    /// Embeds `wasmtime`'s fixed trap description, the stub's interface and function name, or
+    /// another runtime message capped at 256 bytes.
+    #[error("guest trapped: {0}")]
+    Trap(String),
+    /// The component could not be linked or instantiated against this host: it imports a host
+    /// function with the wrong type, declares something other than functions, resources and
+    /// types under an allowed WASI interface, or exceeds `HostConfig::max_instances` /
+    /// `max_tables` while instantiating. Embeds `wasmtime`'s message, capped at 256 bytes (it
+    /// can quote import names from the component).
+    #[error("cannot instantiate the component: {0}")]
+    Instantiate(String),
+    /// A fault on the host side (an embedding error, a broken invariant), which also aborts
+    /// the invocation (D31). Embeds the host's message, which never quotes stored values. If
+    /// the guest had already failed when restoring the `Context` failed too, both messages are
+    /// embedded, and the `Context` may then hold the payload layer.
+    #[error("host fault: {0}")]
+    Host(String),
+    /// The module was compiled by a different [`crate::HostEngine`] than the executor's
+    /// (caller error); nothing ran.
+    #[error("the module was compiled by a different engine")]
+    WrongEngine,
+    /// The description passed to `Executor::invoke_named` is longer than
+    /// `HostConfig::max_text_bytes` (caller error); nothing ran. Embeds the two sizes.
+    #[error("function description is {len} bytes, limit is {max}")]
+    DescriptionTooLong {
+        /// Length of the description.
+        len: usize,
+        /// The configured limit.
+        max: usize,
     },
 }
 

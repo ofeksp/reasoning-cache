@@ -2,7 +2,25 @@
 # Not part of the root workspace; the gates run fmt, clippy and cargo-deny on it.
 [workspace]
 resolver = "3"
-members = ["arc-guest", "echo", "forbidden-*"]
+members = [
+    "arc-guest",
+    "echo",
+    "forbidden-*",
+    # Invocation fixtures (M3/02).
+    "bad-json",
+    "deep-json",
+    "env-read",
+    "grow",
+    "guest-err",
+    "host-flood",
+    "instant",
+    "load-below",
+    "narrate-flood",
+    "overwrite-input",
+    "panic",
+    "spin",
+    "sum",
+]
 # `template` is its own host-owned workspace (D30), built only through `build_function`.
 exclude = ["template"]
 
