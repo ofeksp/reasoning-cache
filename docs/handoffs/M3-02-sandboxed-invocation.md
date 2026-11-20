@@ -4,7 +4,7 @@
 Read this with `docs/handoffs/M3-01-wit-and-toolchain.md` and `docs/handoffs/M3-01b-source-gate.md` (still valid), `docs/slices/M3/03-do-and-registry.md` and ARCHITECTURE D25–D31.
 
 ## Done
-- **Slice 02:** sandboxed invocation with `load`/`store`/`narrate`, fuel, epoch guest-time budget and store limits. PR #50, merged after manager approval.
+- **Slice 02:** sandboxed invocation with `load`/`store`/`narrate`, fuel, epoch guest-time budget and store limits. PR #50, merged at `85fdd41` after manager approval.
   - **Reviews:** two rounds. Spec ran on Sonnet (the implementer on Opus); rust, tests and security also reviewed. Security signed off in round 2.
   - **Round 1:** found host-import DoS that the spec didn't cover. A `load`/`store` loop evaded the guest-time budget (host time is excluded and fuel per call is tiny), and `store` grew host memory without bound (6.77 GB reproduced). Fixed with the new caps below.
 
@@ -22,12 +22,12 @@ Read this with `docs/handoffs/M3-01-wit-and-toolchain.md` and `docs/handoffs/M3-
 - None.
 
 ## Next
-1. **`docs/slices/M3/03-do-and-registry.md`.** Carry these into its brief:
+1. **`docs/slices/M3/03-do-and-registry.md`.** The first two bullets are **binding acceptance criteria for slice 03** (manager); carry all of them into its brief:
    - Nested `do` must share **one** set of per-invocation counters (fuel, embed calls, parsed bytes, stored entries/bytes, narration), or every cap multiplies with each callee (security R2).
    - `max_memories = 1` is per store, and a `do` tree shares one store, so the first nested instantiation will fail. Raise it to track `max_instances`, or count per instance (rust R2).
    - The `outputs` resource needs its own host resource type, never `()` (carried caveat).
    - Narration `function` = the description invoked under; it is already counted in `max_narration_bytes`.
-2. **D29 calibration follow-ups (security R2 minors, not fixed):**
+2. **D29 calibration follow-ups, part of slice 05's D29 calibration** (manager; security R2 minors, not fixed here):
    - The embed cap counts calls, not text. Worst case at defaults is 4096 full-length embeddings: an estimated 1–11 h of host CPU with real EmbeddingGemma (unmeasured, no local model). Proposed fix: `max_embed_bytes`.
    - Each `load` copies and re-serialises the value outside the guest-time budget (4092 × 1 MiB = 10.5 s, release). Proposed fix: a returned-bytes budget.
 3. **Other follow-ups from PR #50:**

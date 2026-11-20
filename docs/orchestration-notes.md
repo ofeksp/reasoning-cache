@@ -84,6 +84,13 @@ the orchestration. Sources for that review:
   added without a third review round.
 - **(M3 lead, 02) The lead should not keep the slice branch checked out.** The implementer's isolated
   worktree couldn't check out the branch the lead had pushed the spec to, so it used a differently
-  named local branch. That worked, but it was confusing. The implementer also made one local
-  `--no-verify` commit by mistake and reset it before pushing. Hooks plus CI caught nothing because
-  nothing was pushed; the rule stands.
+  named local branch. That worked, but it was confusing.
+- **(M3 lead, 02) A local `--no-verify` commit slipped through.** The implementer made one by mistake
+  and reset it before pushing. CLAUDE.md forbids `--no-verify` even locally, but nothing enforces it
+  until push or CI. Candidate guard: a `PreToolUse` Bash hook, or a settings `deny` rule on
+  `git commit*--no-verify*` / `git push*--no-verify*` (and `-n` for commit). Needs the owner's OK,
+  since it changes settings.
+- **(M3 lead, 02) Bad manager id in the lead brief.** The brief named a manager session id that no
+  longer existed, and the approval request bounced ("session not found"). It reached the manager via
+  the parent session. Leads should reply to the `from` attribute of the manager's latest message, or
+  to `parent`, rather than an id copied into a brief.
