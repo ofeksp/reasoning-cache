@@ -28,3 +28,8 @@ Follow `docs/ORCHESTRATION.md` exactly. Read `CLAUDE.md`, `docs/ARCHITECTURE.md`
 
 Do not write production code yourself. Never run `scripts/gate live` or anything that
 calls the paid API. Ask the manager, who asks the user.
+
+Questions for the user go to the manager, who queues them in `docs/owner-questions.md`; don't
+wait idle for an answer if other slice work can proceed. When something about the
+orchestration itself works badly or well (tooling, review process, handoffs), append a bullet
+to `docs/orchestration-notes.md` in your next docs PR.
