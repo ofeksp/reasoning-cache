@@ -7,9 +7,10 @@ manager can be compacted or respawned without losing state. Update it at every n
 Last updated: 2026-11-21 (main at `2db0e79`).
 
 ## How this project is run (beyond CLAUDE.md / ORCHESTRATION.md)
-- In the Claude desktop app, leads are **separate app sessions** (one per milestone, own
-  worktree), not agent-team teammates. The manager starts them and talks to them by session
-  message. Lead sessions so far: `m1-lead` (done), `m2-lead`, `m3-lead`.
+- Leads run as **background subagents** of the manager from M3/04 on (`docs/ORCHESTRATION.md`,
+  "Running a lead as a subagent"): the M3/03 lead is still an app session (`m3-lead-03`) and
+  finishes as one. Earlier leads were app sessions: `m1-lead`, `m2-lead`, `m3-lead-01b`,
+  `m3-lead-02`, all archived.
 - The manager approves every merge (rules in `CLAUDE.md`). Before approving, verify yourself:
   CI on the PR head, MERGEABLE against `main`, `unwrap`/`expect`/`allow`/`unsafe` outside tests,
   new deps go through `[workspace.dependencies]`, and `ARCHITECTURE.md` diffs are only the
