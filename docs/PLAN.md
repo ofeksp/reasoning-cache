@@ -30,8 +30,8 @@ fixtures for $0. The M2 budget guard enforces it.
 | # | Milestone | Outcome | Status |
 |---|---|---|---|
 | M0 | Initial setup | Workspace, lints, gates, hooks, CI, docs | done |
-| M1 | Runtime core | `Value` type, Context layer stack, description registry, `Embedder` trait + fake, flat cosine index | todo |
-| M2 | Model clients + budget | Anthropic client (Messages API, extended thinking, prompt caching), record/replay fixtures, **budget guard** (per-run cap + monthly ledger, hard fail before a call would exceed it), role config; EmbeddingGemma 2 ONNX backend | todo |
+| M1 | Runtime core | `Value` type, Context layer stack, description registry, `Embedder` trait + fake, flat cosine index | in-progress (lead: m1-lead session) |
+| M2 | Model clients + budget | Anthropic client (Messages API, extended thinking, prompt caching), record/replay fixtures, **budget guard** (per-run cap + monthly ledger, hard fail before a call would exceed it), role config; EmbeddingGemma 2 ONNX backend | in-progress (lead: m2-lead session) |
 | M3 | Cache execution host | Decide D5 (recommended: wasm); host primitives; run a hand-written cache end-to-end | todo |
 | M4 | Builder pipeline | B's 5 construction steps (§2.2.1) with the implement → run → judge (J) → fix loop (max-iteration and cost caps) and the static narration check; root-level validation Stage 1 (correctness) + Stage 2 (N extraction round-trips); entry-point registration of template + original input | todo |
 | M5 | Invocation + MVP | IS1–IS4, gated `serve()` with S fallback; **MVP e2e** (above) as an `e2e_mvp` test on replayed fixtures | todo |

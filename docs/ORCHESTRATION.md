@@ -17,6 +17,11 @@ maps one tier per primitive. Agent teams are experimental. They're enabled in
 `/resume`**. That's why all state lives in files (below), so a lost teammate costs one
 respawn, not lost work.
 
+> **In the Claude desktop app** there is no agent-team tool, so each lead runs as a separate
+> app session started by the manager (own worktree), not as a teammate. Everything else is the
+> same: leads spawn `implementer`/`reviewer-*` subagents, and state lives in files.
+> Spawn implementers with worktree isolation so the `SubagentStop` gate hook runs in their tree.
+
 ## Principles
 1. **Files are the memory.** `docs/PLAN.md` (milestones), `docs/slices/<milestone>/<nn>-*.md`
    (specs), `docs/handoffs/` (handoffs), branches/PRs and CI. Any agent must be replaceable
