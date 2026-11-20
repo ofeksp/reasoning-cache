@@ -58,6 +58,12 @@ impl FakeTransport {
         self.push(Err(err))
     }
 
+    /// Script a non-2xx reply, parsed like the HTTP transport does
+    /// ([`TransportError::from_error_body`]; no `retry-after`).
+    pub fn push_api_error(&self, status: u16, body: &str) -> &Self {
+        self.push_error(TransportError::from_error_body(status, body, None))
+    }
+
     fn push(&self, item: Scripted) -> &Self {
         lock(&self.script).push_back(item);
         self
@@ -66,6 +72,11 @@ impl FakeTransport {
     /// Requests seen so far, in order.
     pub fn requests(&self) -> Vec<MessagesRequest> {
         lock(&self.seen).clone()
+    }
+
+    /// The most recent request, if any.
+    pub fn last_request(&self) -> Option<MessagesRequest> {
+        lock(&self.seen).last().cloned()
     }
 
     /// Number of `send` calls so far.
@@ -81,18 +92,21 @@ impl Transport for FakeTransport {
         self.paid
     }
 
+    /// Work happens when the future is polled: a dropped, unpolled future neither counts as
+    /// a call nor consumes a scripted reply.
     fn send<'a>(&'a self, req: &'a MessagesRequest) -> SendFuture<'a> {
-        let calls = {
-            let mut seen = lock(&self.seen);
-            seen.push(req.clone());
-            seen.len()
-        };
-        let next = lock(&self.script).pop_front().unwrap_or_else(|| {
-            Err(TransportError::Io(format!(
-                "FakeTransport: no scripted reply left for call {calls}"
-            )))
-        });
-        Box::pin(async move { next })
+        Box::pin(async move {
+            let calls = {
+                let mut seen = lock(&self.seen);
+                seen.push(req.clone());
+                seen.len()
+            };
+            lock(&self.script).pop_front().unwrap_or_else(|| {
+                Err(TransportError::Io(format!(
+                    "FakeTransport: no scripted reply left for call {calls}"
+                )))
+            })
+        })
     }
 }
 

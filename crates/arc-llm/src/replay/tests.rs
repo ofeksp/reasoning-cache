@@ -1,12 +1,13 @@
 use super::*;
 use crate::fake::FakeTransport;
-use crate::wire::{Message, SystemBlock};
+use crate::wire::{CacheTtl, Effort, Message, SystemBlock, ThinkingDisplay};
 use crate::{Role, RoleConfig};
 use pollster::block_on;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/replay");
+const SECRET: &str = "test-secret-value-42";
 
 fn t_request(text: &str) -> MessagesRequest {
     RoleConfig::default_for(Role::Target)
@@ -14,10 +15,14 @@ fn t_request(text: &str) -> MessagesRequest {
         .unwrap()
 }
 
+/// A 2xx body whose text block is `text`, JSON-escaped as the API would send it.
 fn ok_body(text: &str) -> String {
-    format!(
-        r#"{{"id":"msg_1","type":"message","role":"assistant","model":"claude-haiku-5-5","content":[{{"type":"text","text":"{text}"}}],"stop_reason":"end_turn","usage":{{"input_tokens":3,"output_tokens":2}}}}"#
-    )
+    json!({
+        "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-haiku-5-5",
+        "content": [{"type": "text", "text": text}],
+        "stop_reason": "end_turn", "usage": {"input_tokens": 3, "output_tokens": 2},
+    })
+    .to_string()
 }
 
 fn api_429() -> TransportError {
@@ -30,6 +35,18 @@ fn api_429() -> TransportError {
     }
 }
 
+fn recorder(fake: FakeTransport, dir: &Path) -> RecordingTransport<FakeTransport> {
+    recorder_with(fake, dir, SECRET)
+}
+
+fn recorder_with(
+    fake: FakeTransport,
+    dir: &Path,
+    secret: &str,
+) -> RecordingTransport<FakeTransport> {
+    RecordingTransport::new(fake, dir, vec![SecretString::from(secret)]).unwrap()
+}
+
 fn files_in(dir: &Path) -> Vec<PathBuf> {
     let mut v: Vec<_> = fs::read_dir(dir)
         .unwrap()
@@ -39,14 +56,26 @@ fn files_in(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
+fn write_fixture(dir: &Path, key: &str, fx: &Fixture) {
+    fs::write(fixture_path(dir, key), serde_json::to_string(fx).unwrap()).unwrap();
+}
+
 /// Golden canonical form: if this changes, every recorded fixture's key changes.
 const GOLDEN_JSON: &str = r#"{"max_tokens":2048,"messages":[{"content":[{"text":"hi","type":"text"}],"role":"user"}],"model":"claude-haiku-5-5","output_config":{"effort":"low"},"thinking":{"display":"omitted","type":"adaptive"}}"#;
 /// `shasum -a 256` of `GOLDEN_JSON`, computed outside Rust.
 const GOLDEN_KEY: &str = "411c3ee1854a3422b0d3411df7788bf0facb07562aefccc27b369a4119df7f0f";
 
 #[test]
+fn serde_json_sorts_maps() {
+    // D6 guard: `preserve_order` must stay off workspace-wide, or every key changes.
+    assert_eq!(
+        serde_json::to_string(&json!({"b": 1, "a": 2})).unwrap(),
+        r#"{"a":2,"b":1}"#
+    );
+}
+
+#[test]
 fn key_is_order_independent_and_change_sensitive() {
-    // `preserve_order` must be off (D6): maps serialise sorted whatever the input order.
     let a: Value = serde_json::from_str(r#"{"b":1,"a":{"d":2,"c":3}}"#).unwrap();
     let b: Value = serde_json::from_str(r#"{"a":{"c":3,"d":2},"b":1}"#).unwrap();
     assert_eq!(a.to_string(), r#"{"a":{"c":3,"d":2},"b":1}"#);
@@ -57,28 +86,31 @@ fn key_is_order_independent_and_change_sensitive() {
     assert_eq!(serde_json::to_value(&req).unwrap().to_string(), GOLDEN_JSON);
     let key = request_key(&req).unwrap();
     assert_eq!(key, GOLDEN_KEY);
-    assert_eq!(key.len(), 64);
-    assert!(
-        key.bytes()
-            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-    );
     let from_golden: Value = serde_json::from_str(GOLDEN_JSON).unwrap();
     assert_eq!(key_of(&from_golden), key);
 
     // Any field change → a different key.
-    let mut changed = Vec::new();
-    changed.push(t_request("hi!"));
+    let hi = || vec![Message::user("hi")];
+    let base = || RoleConfig::default_for(Role::Target);
+    let mut changed = vec![t_request("hi!")];
     let mut r = req.clone();
     r.model = "claude-haiku-5".into();
     changed.push(r);
-    let mut cfg = RoleConfig::default_for(Role::Target);
+    let mut cfg = base();
     cfg.max_tokens = std::num::NonZeroU32::new(2049).unwrap();
-    changed.push(cfg.request(vec![], vec![Message::user("hi")]).unwrap());
-    let cfg = RoleConfig::default_for(Role::Target);
-    changed.push(
-        cfg.request(vec![SystemBlock::text("")], vec![Message::user("hi")])
-            .unwrap(),
-    );
+    changed.push(cfg.request(vec![], hi()).unwrap());
+    changed.push(base().request(vec![SystemBlock::text("")], hi()).unwrap());
+    for ttl in [CacheTtl::FiveMinutes, CacheTtl::OneHour] {
+        let mut cfg = base();
+        cfg.cache_ttl = Some(ttl);
+        changed.push(cfg.request(vec![], hi()).unwrap());
+    }
+    let mut cfg = base();
+    cfg.thinking_display = ThinkingDisplay::Summarized;
+    changed.push(cfg.request(vec![], hi()).unwrap());
+    let mut cfg = base();
+    cfg.effort = Effort::Medium;
+    changed.push(cfg.request(vec![], hi()).unwrap());
     let mut keys: BTreeSet<_> = changed.iter().map(|r| request_key(r).unwrap()).collect();
     assert_eq!(keys.len(), changed.len());
     assert!(keys.insert(key), "every change must alter the key");
@@ -89,11 +121,21 @@ fn replays_success_and_error() {
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeTransport::new();
     fake.push_raw(ok_body("hello")).push_error(api_429());
-    let rec = RecordingTransport::new(fake, dir.path(), vec![]);
+    let rec = recorder(fake, dir.path());
     let (ok_req, err_req) = (t_request("ok"), t_request("limited"));
     let recorded_ok = block_on(rec.send(&ok_req)).unwrap();
     assert_eq!(block_on(rec.send(&err_req)), Err(api_429()));
+    assert_eq!(rec.take_record_errors(), []);
     assert_eq!(files_in(dir.path()).len(), 2);
+
+    // The stored error body has exactly the documented keys; nothing about retry.
+    let text = fs::read_to_string(fixture_path(dir.path(), &request_key(&err_req).unwrap()));
+    let fx: Fixture = serde_json::from_str(&text.unwrap()).unwrap();
+    assert_eq!(fx.status, 429);
+    let body: Value = serde_json::from_str(&fx.body).unwrap();
+    let keys: Vec<_> = body.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["error", "request_id", "type"]);
+    assert!(!fx.body.to_ascii_lowercase().contains("retry"));
 
     let replay = ReplayTransport::new(dir.path());
     assert!(!replay.is_paid());
@@ -119,27 +161,71 @@ fn replays_success_and_error() {
 }
 
 #[test]
-fn replay_rejects_a_fixture_whose_request_differs() {
+fn replay_looks_up_when_polled() {
     let dir = tempfile::tempdir().unwrap();
-    let req = t_request("x");
+    let replay = ReplayTransport::new(dir.path());
+    let req = t_request("late");
+    let fut = replay.send(&req);
     let key = request_key(&req).unwrap();
-    let other = serde_json::to_value(t_request("y")).unwrap();
     let fx = Fixture {
         v: FIXTURE_VERSION,
-        request: other,
+        request: serde_json::to_value(&req).unwrap(),
         status: 200,
+        body: ok_body("late"),
+    };
+    write_fixture(dir.path(), &key, &fx);
+    assert_eq!(block_on(fut).unwrap().body, ok_body("late"));
+}
+
+#[test]
+fn replay_rejects_bad_fixtures() {
+    let dir = tempfile::tempdir().unwrap();
+    let replay = ReplayTransport::new(dir.path());
+    let io_containing = |req: &MessagesRequest, needle: &str| {
+        let err = block_on(replay.send(req)).unwrap_err();
+        assert!(
+            matches!(&err, TransportError::Io(m) if m.contains(needle)),
+            "{needle}: {err:?}"
+        );
+    };
+    let good = |req: &MessagesRequest, status: u16| Fixture {
+        v: FIXTURE_VERSION,
+        request: serde_json::to_value(req).unwrap(),
+        status,
         body: ok_body("x"),
     };
-    fs::write(
-        dir.path().join(format!("{key}.json")),
-        serde_json::to_string(&fx).unwrap(),
-    )
-    .unwrap();
-    let err = block_on(ReplayTransport::new(dir.path()).send(&req)).unwrap_err();
-    assert!(
-        matches!(&err, TransportError::Io(m) if m.contains("does not match")),
-        "{err:?}"
-    );
+
+    // Stored request differs from the incoming one.
+    let req = t_request("mismatch");
+    let mut fx = good(&req, 200);
+    fx.request = serde_json::to_value(t_request("other")).unwrap();
+    write_fixture(dir.path(), &request_key(&req).unwrap(), &fx);
+    io_containing(&req, "does not match");
+
+    // Unknown version.
+    let req = t_request("v2");
+    let mut fx = good(&req, 200);
+    fx.v = 2;
+    write_fixture(dir.path(), &request_key(&req).unwrap(), &fx);
+    io_containing(&req, "version 2");
+
+    // Corrupt JSON is Io, not a miss.
+    let req = t_request("corrupt");
+    fs::write(fixture_path(dir.path(), &request_key(&req).unwrap()), "{").unwrap();
+    io_containing(&req, "EOF");
+
+    // A directory where the file should be is Io, not a miss.
+    let req = t_request("dir");
+    fs::create_dir(fixture_path(dir.path(), &request_key(&req).unwrap())).unwrap();
+    io_containing(&req, &request_key(&req).unwrap());
+
+    // A status outside 200..=299 never replays as success.
+    for status in [199, 300] {
+        let req = t_request(&format!("status {status}"));
+        write_fixture(dir.path(), &request_key(&req).unwrap(), &good(&req, status));
+        let got = block_on(replay.send(&req));
+        assert!(got.is_err(), "status {status} replayed as {got:?}");
+    }
 }
 
 #[test]
@@ -157,36 +243,114 @@ fn miss_is_an_error() {
 }
 
 #[test]
+fn recording_requires_a_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    for secrets in [vec![], vec![SecretString::from("")]] {
+        let got = RecordingTransport::new(FakeTransport::new(), dir.path(), secrets);
+        assert_eq!(got.err(), Some(RecordError::NoSecrets));
+    }
+    let got = RecordingTransport::new(
+        FakeTransport::new(),
+        dir.path(),
+        vec![SecretString::from("k"), SecretString::from("")],
+    );
+    assert_eq!(got.err(), Some(RecordError::NoSecrets));
+}
+
+#[test]
 fn recording_refuses_secrets() {
-    let secret = "s3cr3t-value-42";
-    let cases: [(&str, String); 4] = [
-        ("prefix in body", ok_body("key sk-ant-api03-abc")),
-        ("header name in body", ok_body("X-Api-Key: abc")),
-        ("given secret in body", ok_body(secret)),
-        ("given secret in request", ok_body("fine")),
+    let quote = "has\"quote-secret";
+    let newline = "line1\nline2-secret";
+    // (case, configured secret, request text, 2xx body)
+    let cases = [
+        (
+            "prefix in body",
+            SECRET,
+            "q",
+            ok_body("key sk-ant-api03-abc"),
+        ),
+        (
+            "escaped prefix in body",
+            SECRET,
+            "q",
+            ok_body("key sk-ant-api03-abc").replace("sk-ant-", "sk\\u002dant-"),
+        ),
+        (
+            "header name in body",
+            SECRET,
+            "q",
+            ok_body("X-Api-Key: abc"),
+        ),
+        ("secret in body", SECRET, "q", ok_body(SECRET)),
+        (
+            "secret in raw non-JSON body",
+            SECRET,
+            "q",
+            format!("oops {SECRET}"),
+        ),
+        (
+            "secret in request",
+            SECRET,
+            &format!("my key is {SECRET}"),
+            ok_body("fine"),
+        ),
+        (
+            "secret with a quote",
+            quote,
+            "q",
+            ok_body(&format!("k={quote}")),
+        ),
+        (
+            "secret with a newline",
+            newline,
+            "q",
+            ok_body(&format!("k={newline}")),
+        ),
     ];
-    for (name, body) in cases {
+    for (name, secret, text, body) in cases {
         let dir = tempfile::tempdir().unwrap();
         let fake = FakeTransport::new();
-        fake.push_raw(body);
-        let rec = RecordingTransport::new(fake, dir.path(), vec![SecretString::from(secret)]);
-        let text = if name.ends_with("request") {
-            format!("my key is {secret}")
-        } else {
-            "q".to_owned()
-        };
-        let err = block_on(rec.send(&t_request(&text))).unwrap_err();
+        fake.push_raw(body.clone());
+        let rec = recorder_with(fake, dir.path(), secret);
+        let req = t_request(text);
+        // The paid reply is returned unchanged; only the write is refused.
+        assert_eq!(block_on(rec.send(&req)).unwrap().body, body, "{name}");
         assert_eq!(
-            err,
-            TransportError::Io("refusing to write fixture: secret detected".into()),
+            files_in(dir.path()),
+            Vec::<PathBuf>::new(),
+            "{name}: wrote a file"
+        );
+        let key = request_key(&req).unwrap();
+        assert_eq!(
+            rec.take_record_errors(),
+            [RecordError::SecretDetected { key }],
             "{name}"
         );
-        assert!(files_in(dir.path()).is_empty(), "{name}: wrote a file");
+        assert_eq!(rec.take_record_errors(), [], "{name}: take drains");
         // The fake's Debug lists the requests it saw, so check only when none held the secret.
-        if !name.ends_with("request") {
+        if name != "secret in request" {
             assert!(!format!("{rec:?}").contains(secret), "{name}: Debug leaks");
         }
     }
+}
+
+#[test]
+fn recording_returns_a_401_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeTransport::new();
+    fake.push_api_error(
+        401,
+        r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"},"request_id":"req_2"}"#,
+    );
+    let rec = recorder(fake, dir.path());
+    let err = block_on(rec.send(&t_request("auth"))).unwrap_err();
+    assert!(
+        matches!(&err, TransportError::Api { status: 401, error_type, .. } if error_type == "authentication_error"),
+        "{err:?}"
+    );
+    // Its body names the header, so it is not written.
+    assert_eq!(files_in(dir.path()), Vec::<PathBuf>::new());
+    assert_eq!(rec.take_record_errors().len(), 1);
 }
 
 #[test]
@@ -198,33 +362,51 @@ fn recording_passes_through_unrecordable_errors_and_is_paid_like_inner() {
         sent: false,
     };
     fake.push_error(net.clone());
-    let rec = RecordingTransport::new(fake, dir.path(), vec![]);
+    let rec = recorder(fake, dir.path());
     assert!(!rec.is_paid());
     assert_eq!(block_on(rec.send(&t_request("n"))), Err(net));
     assert_eq!(files_in(dir.path()), Vec::<PathBuf>::new());
-    assert!(RecordingTransport::new(FakeTransport::paid_for_test(), dir.path(), vec![]).is_paid());
+    assert_eq!(rec.take_record_errors(), []);
+    assert!(recorder(FakeTransport::paid_for_test(), dir.path()).is_paid());
 }
 
 #[test]
 fn recording_overwrites_atomically_and_leaves_no_temp_files() {
     let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("nested");
     let fake = FakeTransport::new();
     fake.push_raw(ok_body("one")).push_raw(ok_body("two"));
-    let rec = RecordingTransport::new(fake, dir.path().join("nested"), vec![]);
+    let rec = recorder(fake, &nested);
     let req = t_request("same");
     block_on(rec.send(&req)).unwrap();
     block_on(rec.send(&req)).unwrap();
-    let files = files_in(&dir.path().join("nested"));
     let key = request_key(&req).unwrap();
-    assert_eq!(
-        files,
-        [dir.path().join("nested").join(format!("{key}.json"))]
-    );
-    let replayed = block_on(ReplayTransport::new(dir.path().join("nested")).send(&req));
+    assert_eq!(files_in(&nested), [fixture_path(&nested, &key)]);
+    let replayed = block_on(ReplayTransport::new(&nested).send(&req));
     assert_eq!(replayed.unwrap().body, ok_body("two"));
 }
 
-/// Every key anywhere in `v` (lower-cased), recursing into a JSON-string `body` too.
+#[test]
+fn failed_persist_is_a_record_error_and_cleans_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let req = t_request("blocked");
+    let key = request_key(&req).unwrap();
+    // A directory at the target path makes the rename fail.
+    let target = fixture_path(dir.path(), &key);
+    fs::create_dir(&target).unwrap();
+    let fake = FakeTransport::new();
+    fake.push_raw(ok_body("paid for"));
+    let rec = recorder(fake, dir.path());
+    assert_eq!(block_on(rec.send(&req)).unwrap().body, ok_body("paid for"));
+    let errors = rec.take_record_errors();
+    assert!(
+        matches!(errors.as_slice(), [RecordError::Io { key: k, .. }] if *k == key),
+        "{errors:?}"
+    );
+    assert_eq!(files_in(dir.path()), [target], "temp file left behind");
+}
+
+/// Every key anywhere in `v` (lower-cased).
 fn all_keys(v: &Value, out: &mut BTreeSet<String>) {
     match v {
         Value::Object(m) => {
@@ -252,8 +434,8 @@ fn assert_no_headers(text: &str, what: &str) {
             !(k.contains("header")
                 || k.contains("api-key")
                 || k.contains("authorization")
-                || k.starts_with("anthropic-")
-                || k == "retry-after"),
+                || k.contains("retry")
+                || k.starts_with("anthropic-")),
             "{what}: header-like key {k:?}"
         );
     }
@@ -275,9 +457,10 @@ fn fixtures_have_no_headers() {
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeTransport::new();
     fake.push_raw(ok_body("a")).push_error(api_429());
-    let rec = RecordingTransport::new(fake, dir.path(), vec![]);
+    let rec = recorder(fake, dir.path());
     block_on(rec.send(&t_request("a"))).unwrap();
     block_on(rec.send(&t_request("b"))).unwrap_err();
+    assert_eq!(files_in(dir.path()).len(), 2);
     for path in files_in(dir.path()) {
         assert_no_headers(&fs::read_to_string(&path).unwrap(), "recorded");
     }

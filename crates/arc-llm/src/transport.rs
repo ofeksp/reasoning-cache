@@ -90,24 +90,18 @@ pub enum TransportError {
 
 impl TransportError {
     /// A [`TransportError::Api`] from a non-2xx `status` and its error `body`. A body that is
-    /// not the documented error shape becomes `error_type` `unparseable_error_body` with the
-    /// body (truncated to [`MAX_DECODE_BODY`]) as the message.
+    /// not the documented error shape is a [`TransportError::Decode`] (body truncated to
+    /// [`MAX_DECODE_BODY`]).
     pub fn from_error_body(status: u16, body: &str, retry_after: Option<Duration>) -> Self {
-        let (error_type, message, request_id) =
-            match serde_json::from_str::<crate::wire::ApiErrorBody>(body) {
-                Ok(b) => (b.error.kind, b.error.message, b.request_id),
-                Err(_) => (
-                    "unparseable_error_body".to_owned(),
-                    body[..body.floor_char_boundary(MAX_DECODE_BODY)].to_owned(),
-                    None,
-                ),
-            };
-        TransportError::Api {
-            status,
-            error_type,
-            message,
-            request_id,
-            retry_after,
+        match serde_json::from_str::<crate::wire::ApiErrorBody>(body) {
+            Ok(b) => TransportError::Api {
+                status,
+                error_type: b.error.kind,
+                message: b.error.message,
+                request_id: b.request_id,
+                retry_after,
+            },
+            Err(e) => TransportError::decode(&e, body),
         }
     }
 
@@ -213,16 +207,14 @@ mod tests {
                 retry_after: Some(Duration::from_secs(2)),
             }
         );
-        let TransportError::Api {
-            error_type,
-            message,
-            ..
-        } = TransportError::from_error_body(502, "<html>bad gateway</html>", None)
+        let html = "<html>502 bad gateway</html>";
+        let TransportError::Decode { message, body } =
+            TransportError::from_error_body(502, html, None)
         else {
             unreachable!()
         };
-        assert_eq!(error_type, "unparseable_error_body");
-        assert_eq!(message, "<html>bad gateway</html>");
+        assert_eq!(body, html);
+        assert!(message.contains("line 1"), "{message}");
     }
 
     #[test]

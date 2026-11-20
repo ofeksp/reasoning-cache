@@ -92,6 +92,11 @@ fn replays_all_fixtures() {
     assert_eq!(it[0].kind, IterationKind::Message);
     assert_eq!(it[1].kind, IterationKind::FallbackMessage);
     assert_eq!(it[1].model, "claude-opus-5");
+    for i in &it {
+        assert_eq!(i.cache_creation_input_tokens, Some(0));
+        assert_eq!(i.cache_read_input_tokens, Some(0));
+    }
+    assert_eq!(r.usage.cache_read_input_tokens, Some(0));
 
     // 429 comes back as an API error.
     let err = send(request(

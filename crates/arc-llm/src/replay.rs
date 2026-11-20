@@ -8,6 +8,7 @@
 use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -20,8 +21,27 @@ use crate::wire::MessagesRequest;
 /// Current fixture format version ([`Fixture::v`]).
 pub const FIXTURE_VERSION: u32 = 1;
 
-/// Error returned when a fixture about to be written contains a secret.
-const SECRET_DETECTED: &str = "refusing to write fixture: secret detected";
+/// Why [`RecordingTransport`] did not write a fixture (or could not be built).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RecordError {
+    /// [`RecordingTransport::new`] got no secrets, or an empty one.
+    #[error("recording needs at least one secret (the API key), and none may be empty")]
+    NoSecrets,
+    /// The fixture contained a secret or a forbidden marker; nothing was written.
+    #[error("refusing to write fixture {key}: secret detected")]
+    SecretDetected {
+        /// Replay key of the exchange.
+        key: String,
+    },
+    /// Serialising or writing the fixture failed; nothing was written.
+    #[error("fixture {key}: {message}")]
+    Io {
+        /// Replay key of the exchange (empty if the request could not be serialised).
+        key: String,
+        /// What failed.
+        message: String,
+    },
+}
 
 /// Substrings that never appear in a fixture (checked case-insensitively).
 const FORBIDDEN: [&str; 2] = ["sk-ant-", "x-api-key"];
@@ -108,10 +128,11 @@ impl ReplayTransport {
             Err(e) => return Err(io(&e)),
         };
         let fixture: Fixture = serde_json::from_str(&text).map_err(|e| io(&e))?;
-        if fixture.v != FIXTURE_VERSION || fixture.request != request {
-            return Err(io(
-                &"fixture does not match the request (version, or edited by hand)",
-            ));
+        if fixture.v != FIXTURE_VERSION {
+            return Err(io(&format!("unsupported fixture version {}", fixture.v)));
+        }
+        if fixture.request != request {
+            return Err(io(&"fixture does not match the request (edited by hand?)"));
         }
         fixture.into_reply()
     }
@@ -125,8 +146,7 @@ impl Transport for ReplayTransport {
     }
 
     fn send<'a>(&'a self, req: &'a MessagesRequest) -> SendFuture<'a> {
-        let reply = self.lookup(req);
-        Box::pin(async move { reply })
+        Box::pin(async move { self.lookup(req) })
     }
 }
 
@@ -135,32 +155,60 @@ impl Transport for ReplayTransport {
 ///
 /// A 2xx body is stored verbatim. An [`TransportError::Api`] is stored with its status and
 /// an error body rebuilt from its fields (headers such as `retry-after` are dropped). Other
-/// errors pass through unrecorded. Before writing, the fixture is checked for `sk-ant-`,
-/// `x-api-key` (any case) and every given secret; on a match nothing is written and the
-/// call fails with [`TransportError::Io`]. Writes are atomic (temp file + rename).
+/// errors pass through unrecorded.
+///
+/// **Never writes a secret.** Before writing, the fixture is checked for `sk-ant-`,
+/// `x-api-key` (any case) and every given secret, both in the literal fixture text and in
+/// every decoded JSON string (keys and values) of the request and of the body, so escaped
+/// forms (`-`, `\"`, `\n`, non-ASCII) are caught too. Base64- or otherwise re-encoded
+/// keys are **not** detected. On a match nothing is written.
+///
+/// **`send` always returns the inner result unchanged**, so a paid reply is never lost to a
+/// failed write. Record failures (secret detected, IO) are collected instead: a record run
+/// must check [`RecordingTransport::take_record_errors`] and fail if it is non-empty (slice
+/// M2/04's record mode does this at the end of the run).
+///
+/// Writes are atomic (temp file in `dir` + rename) and are **blocking file IO inside the
+/// future**, which is acceptable only because recording is a user-run live job.
 #[derive(Debug)]
 pub struct RecordingTransport<T> {
     inner: T,
     dir: PathBuf,
     secrets: Vec<SecretString>,
+    errors: Mutex<Vec<RecordError>>,
 }
 
 impl<T: Transport> RecordingTransport<T> {
     /// Record calls through `inner` into `dir` (created if missing), refusing to write any
-    /// fixture that contains one of `secrets` (e.g. the API key).
-    pub fn new(inner: T, dir: impl Into<PathBuf>, secrets: Vec<SecretString>) -> Self {
-        Self {
+    /// fixture that contains one of `secrets` (the API key at least). Fails with
+    /// [`RecordError::NoSecrets`] if `secrets` is empty or any of them is empty.
+    pub fn new(
+        inner: T,
+        dir: impl Into<PathBuf>,
+        secrets: Vec<SecretString>,
+    ) -> Result<Self, RecordError> {
+        if secrets.is_empty() || secrets.iter().any(|s| s.expose_secret().is_empty()) {
+            return Err(RecordError::NoSecrets);
+        }
+        Ok(Self {
             inner,
             dir: dir.into(),
             secrets,
-        }
+            errors: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Record failures since the last call, oldest first. Empty means every exchange that
+    /// should have been recorded was written.
+    pub fn take_record_errors(&self) -> Vec<RecordError> {
+        std::mem::take(&mut *self.errors.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     fn record(
         &self,
         request: Value,
         result: &Result<RawReply, TransportError>,
-    ) -> Result<(), TransportError> {
+    ) -> Result<(), RecordError> {
         let (status, body) = match result {
             Ok(raw) => (200, raw.body.clone()),
             Err(TransportError::Api {
@@ -185,29 +233,55 @@ impl<T: Transport> RecordingTransport<T> {
             status,
             body,
         };
-        let text = serde_json::to_string_pretty(&fixture)
-            .map_err(|e| TransportError::Io(format!("serialising fixture: {e}")))?;
-        // Check the unescaped body too, in case a secret contains JSON-escaped characters.
-        if self.contains_secret(&text) || self.contains_secret(&fixture.body) {
-            return Err(TransportError::Io(SECRET_DETECTED.to_owned()));
+        let key = fixture.key();
+        let text = serde_json::to_string_pretty(&fixture).map_err(|e| RecordError::Io {
+            key: key.clone(),
+            message: format!("serialising fixture: {e}"),
+        })?;
+        let mut strings = vec![text.as_str(), fixture.body.as_str()];
+        let body = serde_json::from_str::<Value>(&fixture.body).ok();
+        for v in [Some(&fixture.request), body.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            collect_strings(v, &mut strings);
         }
-        write_atomic(&self.dir, &fixture_path(&self.dir, &fixture.key()), &text)
+        if strings.iter().any(|s| self.is_secret(s)) {
+            return Err(RecordError::SecretDetected { key });
+        }
+        write_atomic(&self.dir, &fixture_path(&self.dir, &key), &text)
+            .map_err(|message| RecordError::Io { key, message })
     }
 
-    fn contains_secret(&self, text: &str) -> bool {
+    fn is_secret(&self, text: &str) -> bool {
         let lower = text.to_ascii_lowercase();
         FORBIDDEN.iter().any(|f| lower.contains(f))
-            || self.secrets.iter().any(|s| {
-                let s = s.expose_secret();
-                !s.is_empty() && text.contains(s)
-            })
+            || self
+                .secrets
+                .iter()
+                .any(|s| text.contains(s.expose_secret()))
+    }
+}
+
+/// Push every decoded string in `v` (object keys and string values) onto `out`.
+fn collect_strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+    match v {
+        Value::String(s) => out.push(s),
+        Value::Array(a) => a.iter().for_each(|v| collect_strings(v, out)),
+        Value::Object(m) => {
+            for (k, v) in m {
+                out.push(k);
+                collect_strings(v, out);
+            }
+        }
+        _ => {}
     }
 }
 
 /// Write `text` to `path` via a temp file in `dir` and a rename, so readers never see a
-/// partial fixture.
-fn write_atomic(dir: &Path, path: &Path, text: &str) -> Result<(), TransportError> {
-    let io = |e: std::io::Error| TransportError::Io(format!("writing {}: {e}", path.display()));
+/// partial fixture. A failed rename deletes the temp file.
+fn write_atomic(dir: &Path, path: &Path, text: &str) -> Result<(), String> {
+    let io = |e: std::io::Error| format!("writing {}: {e}", path.display());
     fs::create_dir_all(dir).map_err(io)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(io)?;
     tmp.write_all(text.as_bytes()).map_err(io)?;
@@ -223,13 +297,21 @@ impl<T: Transport> Transport for RecordingTransport<T> {
         self.inner.is_paid()
     }
 
-    /// Note: fixture writes are blocking file IO inside the future (small files, record
-    /// runs only).
     fn send<'a>(&'a self, req: &'a MessagesRequest) -> SendFuture<'a> {
         Box::pin(async move {
-            let request = request_value(req)?;
             let result = self.inner.send(req).await;
-            self.record(request, &result)?;
+            let recorded = request_value(req)
+                .map_err(|e| RecordError::Io {
+                    key: String::new(),
+                    message: e.to_string(),
+                })
+                .and_then(|request| self.record(request, &result));
+            if let Err(e) = recorded {
+                self.errors
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(e);
+            }
             result
         })
     }

@@ -1,5 +1,5 @@
 {
-  "body": "{\"id\":\"msg_01ExtractFixture\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-haiku-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"{\\\"a\\\":17,\\\"b\\\":23}\"}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":38,\"output_tokens\":9}}",
+  "body": "{\"id\":\"msg_01ExtractFixture\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-haiku-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"{\\\"a\\\":17,\\\"b\\\":23}\"}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":38,\"output_tokens\":9,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}",
   "request": {
     "max_tokens": 2048,
     "messages": [

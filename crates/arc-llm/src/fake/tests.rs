@@ -53,6 +53,35 @@ fn scripted_in_order() {
 }
 
 #[test]
+fn api_errors_and_last_request() {
+    let fake = FakeTransport::new();
+    assert_eq!(fake.last_request(), None);
+    fake.push_api_error(
+        401,
+        r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#,
+    );
+    let err = block_on(fake.send(&req("auth"))).unwrap_err();
+    assert!(
+        matches!(&err, TransportError::Api { status: 401, error_type, .. } if error_type == "authentication_error"),
+        "{err:?}"
+    );
+    assert_eq!(fake.last_request(), Some(req("auth")));
+}
+
+#[test]
+fn unpolled_send_does_nothing() {
+    let fake = FakeTransport::paid_for_test();
+    fake.push_response(&response("kept"));
+    let r = req("dropped");
+    drop(fake.send(&r));
+    assert_eq!(fake.calls(), 0);
+    assert_eq!(fake.last_request(), None);
+    let reply = block_on(fake.send(&req("polled"))).unwrap();
+    assert_eq!(decode_response(&reply).unwrap(), response("kept"));
+    assert_eq!(fake.calls(), 1);
+}
+
+#[test]
 fn paid_for_test_counts_calls_and_is_paid() {
     let fake = FakeTransport::paid_for_test();
     assert!(fake.is_paid());
