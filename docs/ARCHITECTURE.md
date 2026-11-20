@@ -35,7 +35,7 @@ invocation cost.
 |---|---|---|
 | D1 | Rust 1.100.0, edition 2024, toolchain pinned | decided |
 | D2 | B writes cache functions in **Rust** (the paper uses Python) | decided |
-| D3 | EmbeddingGemma 2 runs **in-process via ONNX Runtime** (`ort` crate) on CPU | decided |
+| D3 | EmbeddingGemma 2 runs **in-process via ONNX Runtime** (`ort` crate) on CPU | superseded by D33 (user, 2026-11-20) |
 | D4 | S/B/G/J = `claude-opus-5-5`, T = `claude-haiku-5-5`, overridable per role via env | decided |
 | D5 | How generated Rust is executed: **WebAssembly components** (`wasm32-wasip2`) run in `wasmtime`, primitives as WIT host imports, no WASI filesystem/network/env, fuel + epoch limits (see below) | decided (user, 2026-11-20) |
 | D6 | `dict[str, Any]` ↔ `serde_json::Value` (maps as `serde_json::Map`; `arc_core::Outputs`). Unlike Python dicts, `Outputs` does not preserve insertion order (key order under current features): same-score payload ties resolve by key order and `Layer::into_outputs` loses `store` order, while `Layer::iter` keeps insertion order. | decided (M1) |
@@ -65,6 +65,7 @@ invocation cost.
 | D30 | Wasm build: target `wasm32-wasip2` in `rust-toolchain.toml`; guest crates live in a separate `guests/` workspace with its own committed `Cargo.lock` (fmt, clippy and cargo-deny run on it in the gates). Compiling runs `rustc`/`cargo` on the **host**, outside the sandbox, so LLM-written code is built only via `build_function`: (1) B supplies **one source file**, inserted as `src/generated.rs` into a host-owned crate template (host-written `Cargo.toml`, fixed deps pinned by a committed lockfile, no `build.rs`, `[lib]` only); (2) an **allow-list source gate** (`syn` AST pass + recursive token pass) rejects `include*!`/`env!`/`option_env!`/`concat_idents!`, `#[path]` and other non-allow-listed attributes, inner attributes, `mod x;`, `extern crate`/`extern` blocks, `unsafe`, macro definitions, macros outside an allow-list, alias smuggling via `use … as`, and `HashMap`/`HashSet` (D28); a rejected file never reaches cargo; (3) the build runs `--offline --locked` with a scrubbed env in a fresh temp dir containing only the template and that file. Outputs go to `target/guests` (tests) or `caches/` (M4, gitignored). Only `.wasm` is kept on disk: compiling one is ~0.1 s, and `Component::deserialize` (for `.cwasm`) is `unsafe` | proposed (M3) |
 | D31 | Failure policy: any trap anywhere in a `do` tree (fuel, guest-time budget, memory/instance limits, panic, a trapped WASI stub, a host fault) **aborts the whole invocation**, after every frame entered has been exited, so the caller's `Context` is unchanged. A callee's `Err` from `run` is not a trap: the caller's `do` gets `callee-failed` and may recover. Recoverable host-side checks (not found, invalid JSON, size limits, unsupported primitive, LLM/budget refusal) are returned to the guest as `host-error` | proposed (M3) |
 | D32 | Budget ledger details (spec M2/03, filling what D18 leaves open). **Months:** a reservation belongs to the UTC calendar month of its `reserve` timestamp (`jiff`); a call that crosses a month boundary is charged to the month it was reserved in (accepted). The monthly cap also counts reservations dated in a *later* month. This covers a ledger written by a process whose clock ran ahead, but **not** a process whose own clock runs ahead (it sees earlier months as past and ignores them). The per-run cap counts all of this run id's reservations regardless of month. Without `ARC_RUN_ID` the run id is generated once per process (UTC timestamp + pid), so every guard in a process shares one run cap. **Writes:** refusals (cap, unknown model, corrupt/unsafe ledger, lock timeout) write nothing; refusal counts in `RunReport` are in-process only. Reservation ids are `r<N>`, assigned under the lock. A failed append is truncated back to its old length under the lock; if even that fails, the torn line fails closed. The directory is fsynced when the file is created, and a one-line notice goes to stderr. Any invalid line, including a torn last line without its newline, fails every reserve and report until repaired by hand. Response strings (served model, `by_model` keys, flag values) longer than 128 bytes or outside `[A-Za-z0-9._:@-]` are written as `"<invalid>"` (still priced at the dearest rates and flagged; an invalid top-level served model is flagged even when `iterations` priced the call). **File safety (Unix):** the directory is created 0700, then opened `O_DIRECTORY|O_NOFOLLOW` and fstat-ed: it must be owned by the effective user and not group- or world-writable. The file is opened with `openat` relative to that directory fd, `O_NOFOLLOW|O_NONBLOCK` (a planted FIFO cannot hang a read), mode 0600, and fstat-ed: a regular file, owned by the effective user, not group- or world-writable, with exactly one link. A symlink, directory, FIFO or hard-linked file is `UnsafeLedger`. These checks apply to reads too. The ledger must be on a **local disk**: `flock` is not reliable on NFS. **Locking:** the guard is synchronous; it waits for the lock with `try_lock` polling up to `ARC_LEDGER_LOCK_TIMEOUT_SECS` (default 30) and then fails with `LockTimeout`; async callers use `spawn_blocking`. **Settling:** `settle_failed` releases at 0 only for `Api` and `Network { sent: false }`. A settled cost with unknown models or non-standard modifiers is recorded, then returned as `Flagged`. The guard has no latch: the *client* (slice 04) stops the run on `Flagged` / `EstimateExceeded`. `reserve` and all settle methods are crate-private; `from_env` is the only public constructor | proposed |
+| D33 | Embeddings: **EmbeddingGemma v1** (`google/embeddinggemma-300m`, the paper's model, pinned revision) in-process on CPU with **`candle`** (pure Rust, safetensors via the safe `from_buffered_safetensors`/`from_slice_safetensors`, never the `unsafe` mmap loader). Replaces D3's ONNX backend; tokenizer stays `kitoken`. See "D33 notes" | decided (user, 2026-11-20) |
 
 ### D5: executing LLM-generated Rust
 The paper's caches are Python, loaded and run dynamically. With Rust there are three
@@ -87,6 +88,34 @@ realistic options:
 In every option, `do` stays a host call that resolves the callee by description
 (`ctx.call("compute the area of a triangle", payload)`). That keeps the paper's
 reuse-by-meaning property.
+
+### D33 notes
+- **Why (embedding evaluation, 2026-11-20):** v1 beats EmbeddingGemma 2 on English
+  (MTEB eng v2 mean 69.67 vs 68.46; STS 83.61 vs 82.75; retrieval 55.69 vs 51.33), is the
+  paper's model (§3.4), and is a small fork of candle's `gemma3.rs` (~300–400 lines:
+  bidirectional padding mask with HF's symmetric window `sliding_window // 2 + 1`, no
+  `lm_head`, masked mean pooling, Dense 768→3072→768 without bias, L2 normalise). candle has
+  no EmbeddingGemma 2 module (per-layer embeddings etc.), so v2 would be a ~600–900-line port.
+  v2 stays a possible later swap behind `Embedder`. Runner-up: Qwen3-Embedding-0.6B.
+- candle 0.11.1 (`candle-core`/`-nn`/`-transformers`, `default-features = false`, CPU only)
+  pulls in `paste` (RUSTSEC-2024-0436, unmaintained, compile-time proc-macro) through `gemm`
+  and `tokenizers`; no feature avoids it. The backend slice adds one reviewed `ignore` for it
+  in `deny.toml`, sets `unmaintained = "all"` explicitly (cargo-deny 0.22.0 changed the default
+  to workspace scope) and pins the cargo-deny version in CI so local and CI agree.
+- The ONNX-specific rules in "D3 notes" (external-data gate, `ort` dylib checks) stop applying
+  once the `onnx` backend is removed. The rest carries over: pinned SHA-256 of every model
+  file, read once and loaded from the same bytes, no downloads from the library, weights only
+  in `models/`, `kitoken` with the D21 special-token rule, symmetric sentence-similarity prompt
+  (v1 uses the same prompt scheme), 768-d default with Matryoshka 512/256/128, no float16.
+- Weights: official `google/embeddinggemma-300m` safetensors (~1.2 GB f32 plus the two Dense
+  layers), gated on Hugging Face under the Gemma Terms of Use. The user accepts the terms and
+  puts a read token in `.env`; `scripts/fetch-model.sh` reads it from the environment and never
+  logs it. Download only with the user's OK.
+- Verification before trusting it (needs weights, `#[ignore]` tests): a committed reference
+  fixture (~200 texts from pinned sentence-transformers, f32 CPU) with token ids, final vectors
+  and a few per-layer hidden states; tokenizer id parity (except the D21 difference); per-layer
+  max abs diff ≤ 1e-4; final cosine ≥ 0.9999; batched vs single and padded vs unpadded agree;
+  Matryoshka truncation matches; 100% top-1 neighbour agreement.
 
 ### D3 notes
 - **Hard gate (manager, 2026-11-20):** before any model digest is pinned or any `.onnx` is
