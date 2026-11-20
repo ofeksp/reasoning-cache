@@ -20,7 +20,8 @@ Follow `docs/ORCHESTRATION.md` exactly. Read `CLAUDE.md`, `docs/ARCHITECTURE.md`
    At most 2 review rounds; after that, decide yourself or escalate to the manager.
    When CI is green and findings are resolved, ask the manager to approve the PR (link,
    acceptance-criteria mapping, review outcome). Merge only after the manager approves.
-   Exception: a PR that only touches `docs/handoffs/` may merge on green CI; tell the manager.
+   Exception: a PR that only touches `docs/handoffs/` and/or appends to
+   `docs/orchestration-notes.md` may merge on green CI; tell the manager.
 4. After every slice, write a handoff in `docs/handoffs/` from the template, even if you
    intend to continue. Stop and hand off at a slice boundary if your context is getting
    long or the milestone's scope changed.
