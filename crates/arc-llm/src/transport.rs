@@ -9,9 +9,8 @@ use std::time::Duration;
 
 use crate::wire::MessagesRequest;
 
-mod sealed {
+pub(crate) mod sealed {
     /// Private supertrait: implementable only inside this crate.
-    #[allow(unreachable_pub)]
     pub trait Sealed {}
 }
 
@@ -76,7 +75,10 @@ pub enum TransportError {
         body: String,
     },
     /// A replay transport has no recording for this request.
-    #[error("no recorded response for request key {key}")]
+    #[error(
+        "no recorded response for request key {key}: add fixture {key}.json, or re-record \
+         with ARC_RECORD=1 in a live run (scripts/gate live, user only)"
+    )]
     ReplayMiss {
         /// The request's replay key.
         key: String,
@@ -87,6 +89,22 @@ pub enum TransportError {
 }
 
 impl TransportError {
+    /// A [`TransportError::Api`] from a non-2xx `status` and its error `body`. A body that is
+    /// not the documented error shape is a [`TransportError::Decode`] (body truncated to
+    /// [`MAX_DECODE_BODY`]).
+    pub fn from_error_body(status: u16, body: &str, retry_after: Option<Duration>) -> Self {
+        match serde_json::from_str::<crate::wire::ApiErrorBody>(body) {
+            Ok(b) => TransportError::Api {
+                status,
+                error_type: b.error.kind,
+                message: b.error.message,
+                request_id: b.request_id,
+                retry_after,
+            },
+            Err(e) => TransportError::decode(&e, body),
+        }
+    }
+
     /// A [`TransportError::Decode`] for `body`, truncated to [`MAX_DECODE_BODY`].
     pub fn decode(err: &serde_json::Error, body: &str) -> Self {
         TransportError::Decode {
@@ -174,6 +192,29 @@ mod tests {
             TransportError::Network { sent: false, .. }
         ));
         assert!(matches!(after, TransportError::Network { sent: true, .. }));
+    }
+
+    #[test]
+    fn api_error_from_body_parses_or_keeps_the_text() {
+        let body = r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow"},"request_id":"req_9"}"#;
+        assert_eq!(
+            TransportError::from_error_body(429, body, Some(Duration::from_secs(2))),
+            TransportError::Api {
+                status: 429,
+                error_type: "rate_limit_error".into(),
+                message: "slow".into(),
+                request_id: Some("req_9".into()),
+                retry_after: Some(Duration::from_secs(2)),
+            }
+        );
+        let html = "<html>502 bad gateway</html>";
+        let TransportError::Decode { message, body } =
+            TransportError::from_error_body(502, html, None)
+        else {
+            unreachable!()
+        };
+        assert_eq!(body, html);
+        assert!(message.contains("line 1"), "{message}");
     }
 
     #[test]

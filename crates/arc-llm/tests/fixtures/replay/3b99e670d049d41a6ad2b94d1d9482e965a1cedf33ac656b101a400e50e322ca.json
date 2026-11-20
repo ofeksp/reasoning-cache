@@ -1,0 +1,27 @@
+{
+  "body": "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Number of request tokens has exceeded your per-minute rate limit.\"},\"request_id\":\"req_01RateLimitFixture\"}",
+  "request": {
+    "max_tokens": 2048,
+    "messages": [
+      {
+        "content": [
+          {
+            "text": "[fixture] A request that hits the rate limit.",
+            "type": "text"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "model": "claude-haiku-5-5",
+    "output_config": {
+      "effort": "low"
+    },
+    "thinking": {
+      "display": "omitted",
+      "type": "adaptive"
+    }
+  },
+  "status": 429,
+  "v": 1
+}
