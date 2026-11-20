@@ -219,6 +219,16 @@ impl<T: Transport> RecordingTransport<T> {
         std::mem::take(&mut *self.errors.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
+    /// The oldest record failure, without draining it (the client checks this before each
+    /// call so a record run fails early; [`Self::take_record_errors`] still reports it).
+    pub fn first_record_error(&self) -> Option<RecordError> {
+        self.errors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .first()
+            .cloned()
+    }
+
     fn record(
         &self,
         request: Value,

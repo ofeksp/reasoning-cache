@@ -1,0 +1,683 @@
+//! [`LlmClient`]: the one public way to call a model, and the only paid path (spec M2/04).
+//!
+//! Every role (S/B/T/G/J, §2.1, §2.2.1, §3.4) calls through [`LlmClient::complete`]. A paid
+//! client always holds a [`BudgetGuard`]: the request's maximum cost is reserved **before**
+//! any byte is sent and settled from the response afterwards
+//! (`docs/ARCHITECTURE.md#budget-guard-m2`, D18, D32, D34). Free clients (replay, fake)
+//! skip the guard.
+//!
+//! # Prompt caching
+//! [`crate::RoleConfig::cache_ttl`] sets the request's top-level `cache_control` (automatic
+//! caching; B defaults to 5 minutes because it re-reads S's transcript). To cache a stable
+//! system prefix explicitly, put it first and mark its **last** block:
+//! ```
+//! use arc_llm::wire::{CacheControl, Message, SystemBlock};
+//! let cfg = arc_llm::RoleConfig::default_for(arc_llm::Role::Builder);
+//! let system = vec![
+//!     SystemBlock::text("stable instructions + primitives reference")
+//!         .with_cache_control(CacheControl::ephemeral()),
+//!     SystemBlock::text("per-call details (not cached)"),
+//! ];
+//! let req = cfg.request(system, vec![Message::user("decompose this transcript")])?;
+//! # Ok::<(), arc_llm::ConfigError>(())
+//! ```
+//! Cache writes and reads are priced by the guard (D15).
+
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fmt;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
+
+use backon::{ExponentialBuilder, Retryable as _};
+
+use crate::Role;
+use crate::budget::{BudgetError, BudgetGuard, RunReport};
+use crate::config::{ConfigError, RoleConfigs};
+use crate::fake::FakeTransport;
+use crate::http::{API_KEY_ENV, BASE_URL_ENV, HttpTransport, TIMEOUT_ENV};
+use crate::pricing::CallCost;
+use crate::replay::{RecordError, RecordingTransport, ReplayTransport};
+use crate::transport::{RawReply, Transport, TransportError};
+use crate::wire::{self, MessagesRequest, MessagesResponse};
+
+/// Must be `1` for [`LlmClient::live_from_env`].
+pub const LIVE_ENV: &str = "ARC_LIVE";
+/// `1` records every exchange to [`FIXTURES_ENV`] in a live run.
+pub const RECORD_ENV: &str = "ARC_RECORD";
+/// Fixture directory for [`RECORD_ENV`].
+pub const FIXTURES_ENV: &str = "ARC_FIXTURES_DIR";
+/// Default retries after the first attempt.
+pub const DEFAULT_MAX_RETRIES: usize = 2;
+/// Longest backoff; a `retry-after` above it is not waited for.
+pub const MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+/// Why a stopped run stopped.
+pub type StopReason = Arc<dyn Error + Send + Sync>;
+
+/// Why a client could not be built or used. Never contains the API key or URL credentials.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SetupError {
+    /// `ARC_LIVE=1` is missing.
+    #[error("{LIVE_ENV}=1 is required for paid API calls")]
+    NotLive,
+    /// `ANTHROPIC_API_KEY` is unset or blank.
+    #[error("{API_KEY_ENV} is not set")]
+    MissingKey,
+    /// The key cannot be sent as a header.
+    #[error("{API_KEY_ENV} is not a valid HTTP header value")]
+    InvalidKey,
+    /// `ANTHROPIC_BASE_URL` is not an allowed URL (shown as scheme and host only).
+    #[error("{BASE_URL_ENV}: {reason}")]
+    BadBaseUrl {
+        /// What is wrong.
+        reason: String,
+    },
+    /// `ARC_HTTP_TIMEOUT_SECS` is not whole seconds > 0.
+    #[error("{TIMEOUT_ENV}={value:?}: expected whole seconds > 0")]
+    BadTimeout {
+        /// Offending value.
+        value: String,
+    },
+    /// `ARC_RECORD` is not 0 or 1.
+    #[error("{RECORD_ENV}={value:?}: expected 0 or 1")]
+    BadRecordFlag {
+        /// Offending value.
+        value: String,
+    },
+    /// `ARC_RECORD=1` without `ARC_FIXTURES_DIR`.
+    #[error("{RECORD_ENV}=1 needs {FIXTURES_ENV}")]
+    NoFixturesDir,
+    /// The recorder could not be built.
+    #[error("cannot record fixtures")]
+    Recorder(#[source] RecordError),
+    /// reqwest could not build its client.
+    #[error("building the HTTP client: {0}")]
+    HttpClient(String),
+    /// [`LlmClient`] was used outside a tokio runtime.
+    #[error("LlmClient needs a tokio runtime with time enabled")]
+    NoRuntime,
+    /// A free client was handed a paid transport.
+    #[error("a paid transport needs a budget guard")]
+    PaidWithoutGuard,
+}
+
+/// Errors from [`LlmClient`]. Never contains the API key.
+#[derive(Debug, thiserror::Error)]
+pub enum LlmError {
+    /// The budget guard refused or failed (nothing was sent if this came from reserving).
+    #[error(transparent)]
+    Budget(#[from] BudgetError),
+    /// The transport failed after retries.
+    #[error(transparent)]
+    Transport(#[from] TransportError),
+    /// Invalid role configuration.
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    /// The client could not be built or used.
+    #[error(transparent)]
+    Setup(#[from] SetupError),
+    /// The model refused (`stop_reason: refusal`). Already settled at `cost` (D16, D17).
+    #[error("model {served_model} refused (category {category:?}, cost {})", cost.total())]
+    Refused {
+        /// `stop_details.category`.
+        category: Option<String>,
+        /// `stop_details.explanation`.
+        explanation: Option<String>,
+        /// The model that served (and refused) the call.
+        served_model: String,
+        /// What the call cost (zero on a free client); boxed to keep the error small.
+        cost: Box<CallCost>,
+    },
+    /// An earlier error stopped this run (process-wide, D34); nothing is reserved or sent.
+    #[error("run stopped: {reason}")]
+    RunStopped {
+        /// The error that latched the stop.
+        #[source]
+        reason: StopReason,
+    },
+    /// Record mode could not write some fixtures. `report` is the run's spend, if readable.
+    #[error("{} fixture(s) not recorded: {}", errors.len(), errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
+    Record {
+        /// What could not be recorded.
+        errors: Vec<RecordError>,
+        /// The run's spend report.
+        report: Option<Box<RunReport>>,
+    },
+}
+
+impl LlmError {
+    /// The HTTP status of an API error.
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            LlmError::Transport(TransportError::Api { status, .. }) => Some(*status),
+            _ => None,
+        }
+    }
+
+    /// Whether the client would have retried this transport error.
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, LlmError::Transport(e) if retryable(e))
+    }
+}
+
+/// A boxed `'static` future. The helpers `complete` awaits own their captures, so its
+/// future is `Send` (borrowing `&self` across those awaits trips higher-ranked inference).
+type Owned<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// Injectable backoff sleep (tests record instead of waiting).
+pub(crate) type SleepFn =
+    Arc<dyn Fn(Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// A run's stop latch: set once, never cleared.
+#[derive(Debug, Default)]
+pub(crate) struct Latch(OnceLock<StopReason>);
+
+impl Latch {
+    pub(crate) fn get(&self) -> Option<StopReason> {
+        self.0.get().cloned()
+    }
+
+    /// Latch with `reason` unless already latched.
+    pub(crate) fn set(&self, reason: StopReason) {
+        let _ = self.0.set(reason);
+    }
+}
+
+/// The process-wide latch of `run_id`: every client of a run shares it, so rebuilding a
+/// client cannot clear a stop (D32: one run id per process).
+pub(crate) fn latch_for(run_id: &str) -> Arc<Latch> {
+    static LATCHES: Mutex<BTreeMap<String, Arc<Latch>>> = Mutex::new(BTreeMap::new());
+    let mut map = LATCHES.lock().unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(map.entry(run_id.to_owned()).or_default())
+}
+
+/// What stops a run: its latch, and (record mode) an unwritten fixture. Owned, so the
+/// retried attempt future is `'static` (and so `Send`).
+#[derive(Debug, Clone)]
+struct Stop {
+    latch: Arc<Latch>,
+    recorder: Option<Arc<RecordingTransport<HttpTransport>>>,
+}
+
+impl Stop {
+    /// The latched reason; an unwritten fixture latches first.
+    fn reason(&self) -> Option<StopReason> {
+        if let Some(e) = self.recorder.as_ref().and_then(|r| r.first_record_error()) {
+            self.latch.set(Arc::new(e));
+        }
+        self.latch.get()
+    }
+}
+
+fn reason(message: String) -> StopReason {
+    Arc::from(Box::<dyn Error + Send + Sync>::from(message))
+}
+
+enum Mode {
+    /// Replay or fake: no money, no guard.
+    Free(Arc<dyn Transport>),
+    /// Paid: the guard is part of the variant, so it cannot be missing.
+    Paid {
+        transport: Arc<dyn Transport>,
+        guard: BudgetGuard,
+        recorder: Option<Arc<RecordingTransport<HttpTransport>>>,
+    },
+}
+
+/// How a send loop ended without a reply.
+enum Attempt {
+    /// The run was stopped before an attempt was sent.
+    Stopped(StopReason),
+    /// The last attempt failed.
+    Failed(TransportError),
+}
+
+impl Attempt {
+    fn retryable(&self) -> bool {
+        matches!(self, Attempt::Failed(e) if retryable(e))
+    }
+
+    fn delay(&self, next: Option<Duration>) -> Option<Duration> {
+        match self {
+            Attempt::Failed(e) => backoff_for(e, next?),
+            Attempt::Stopped(_) => None,
+        }
+    }
+}
+
+/// Calls models for the ARC roles. Needs a tokio runtime with `time` enabled (backoff
+/// sleeps; guard work goes to `spawn_blocking`); without one, calls fail with
+/// [`SetupError::NoRuntime`].
+///
+/// Build it with [`LlmClient::replay`] or [`LlmClient::fake`] (free), or
+/// [`LlmClient::live_from_env`] (paid, guarded). There is no other constructor: the HTTP
+/// transport is crate-private, so code outside `arc-llm` cannot build one (private module)
+/// ```compile_fail,E0603
+/// let t = arc_llm::http::HttpTransport::from_env(|_| None);
+/// ```
+/// nor wrap one in a paid client next to a guard of its own (private function)
+/// ```compile_fail,E0624
+/// fn paid(roles: arc_llm::RoleConfigs, guard: arc_llm::BudgetGuard) {
+///     let _ = arc_llm::LlmClient::live(roles, todo!(), guard, None);
+/// }
+/// ```
+pub struct LlmClient {
+    roles: RoleConfigs,
+    mode: Mode,
+    max_retries: usize,
+    sleep: SleepFn,
+    stop: Stop,
+    #[cfg(test)]
+    fail_next_blocking: AtomicBool,
+}
+
+impl fmt::Debug for LlmClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (transport, guard) = match &self.mode {
+            Mode::Free(t) => (t, None),
+            Mode::Paid {
+                transport, guard, ..
+            } => (transport, Some(guard)),
+        };
+        f.debug_struct("LlmClient")
+            .field("transport", transport)
+            .field("guard", &guard)
+            .field("max_retries", &self.max_retries)
+            .field("stopped", &self.stop.latch.get())
+            .finish_non_exhaustive()
+    }
+}
+
+impl LlmClient {
+    fn new(roles: RoleConfigs, mode: Mode) -> Self {
+        let sleep: SleepFn = Arc::new(|d| Box::pin(tokio::time::sleep(d)));
+        let stop = match &mode {
+            Mode::Free(_) => Stop {
+                latch: Arc::default(),
+                recorder: None,
+            },
+            Mode::Paid {
+                guard, recorder, ..
+            } => Stop {
+                latch: latch_for(&guard.config().run_id),
+                recorder: recorder.clone(),
+            },
+        };
+        Self {
+            roles,
+            mode,
+            max_retries: DEFAULT_MAX_RETRIES,
+            sleep,
+            stop,
+            #[cfg(test)]
+            fail_next_blocking: AtomicBool::new(false),
+        }
+    }
+
+    /// Free: answer from fixtures in `dir` ([`ReplayTransport`]).
+    pub fn replay(roles: RoleConfigs, dir: impl Into<PathBuf>) -> Self {
+        Self::new(roles, Mode::Free(Arc::new(ReplayTransport::new(dir))))
+    }
+
+    /// Free: a scripted [`FakeTransport`] (pass an `Arc` to keep inspecting it).
+    pub fn fake(roles: RoleConfigs, fake: impl Into<Arc<FakeTransport>>) -> Self {
+        let fake: Arc<FakeTransport> = fake.into();
+        Self::new(roles, Mode::Free(fake))
+    }
+
+    /// Paid: the real API behind the budget guard. Requires `ARC_LIVE=1`,
+    /// `ANTHROPIC_API_KEY` and `ARC_BUDGET_USD` ([`BudgetGuard::from_env`], bundled prices
+    /// only); `ARC_RECORD=1` also records fixtures to `ARC_FIXTURES_DIR`. Roles come from
+    /// [`RoleConfigs::resolve`]. Anything missing is an error, never a fallback.
+    pub fn live_from_env(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, LlmError> {
+        let get = |k: &str| lookup(k).filter(|v| !v.trim().is_empty());
+        if get(LIVE_ENV).as_deref().map(str::trim) != Some("1") {
+            return Err(SetupError::NotLive.into());
+        }
+        let roles = RoleConfigs::resolve(&lookup)?;
+        let http = HttpTransport::from_env(&lookup)?;
+        let guard = BudgetGuard::from_env(&lookup)?;
+        let record = match get(RECORD_ENV).as_deref().map(str::trim) {
+            None | Some("0") => None,
+            Some("1") => Some(PathBuf::from(
+                get(FIXTURES_ENV).ok_or(SetupError::NoFixturesDir)?,
+            )),
+            Some(value) => {
+                let value = value.to_owned();
+                return Err(SetupError::BadRecordFlag { value }.into());
+            }
+        };
+        Self::live(roles, http, guard, record)
+    }
+
+    /// The paid client over `http`, optionally recording to `record`.
+    pub(crate) fn live(
+        roles: RoleConfigs,
+        http: HttpTransport,
+        guard: BudgetGuard,
+        record: Option<PathBuf>,
+    ) -> Result<Self, LlmError> {
+        let (transport, recorder): (Arc<dyn Transport>, _) = match record {
+            None => (Arc::new(http), None),
+            Some(dir) => {
+                let secret = http.key().clone();
+                let rec = RecordingTransport::new(http, dir, vec![secret])
+                    .map_err(SetupError::Recorder)?;
+                let rec = Arc::new(rec);
+                (Arc::clone(&rec) as Arc<dyn Transport>, Some(rec))
+            }
+        };
+        let mode = Mode::Paid {
+            transport,
+            guard,
+            recorder,
+        };
+        Ok(Self::new(roles, mode))
+    }
+
+    /// Any transport behind `guard` (tests: a paid fake).
+    #[cfg(test)]
+    pub(crate) fn guarded(
+        roles: RoleConfigs,
+        transport: Arc<dyn Transport>,
+        guard: BudgetGuard,
+    ) -> Self {
+        let recorder = None;
+        let mode = Mode::Paid {
+            transport,
+            guard,
+            recorder,
+        };
+        Self::new(roles, mode)
+    }
+
+    /// Retries after the first attempt (default [`DEFAULT_MAX_RETRIES`]).
+    #[must_use]
+    pub fn with_max_retries(mut self, max_retries: usize) -> Self {
+        self.max_retries = max_retries;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_sleep(mut self, sleep: SleepFn) -> Self {
+        self.sleep = sleep;
+        self
+    }
+
+    /// Make the next guard task fail as if it panicked.
+    #[cfg(test)]
+    pub(crate) fn fail_next_blocking(&self) {
+        self.fail_next_blocking.store(true, Ordering::SeqCst);
+    }
+
+    /// Per-role request settings; build requests with [`crate::RoleConfig::request`].
+    pub fn roles(&self) -> &RoleConfigs {
+        &self.roles
+    }
+
+    /// Whether calls cost money.
+    pub fn is_paid(&self) -> bool {
+        matches!(self.mode, Mode::Paid { .. })
+    }
+
+    /// Send `req` for `role`.
+    ///
+    /// Paid: reserve the maximum cost (refused → nothing is sent), send with retries on one
+    /// reservation, then settle the final outcome: a reply at its actual cost, an API error
+    /// or pre-send failure released at 0, anything that may have been billed (timeout,
+    /// drop after sending, gateway error) held open at its estimate. Guard work runs in
+    /// `spawn_blocking`.
+    ///
+    /// **Stop latch** (process-wide per run id, D34): a guard error that makes spend
+    /// untrustworthy ([`stops_run`], at reserve, settle or release), a failed guard task, or
+    /// (record mode) a fixture that could not be written, stops the run. The latch is
+    /// checked before reserving and before every attempt; a stop seen before a retry
+    /// releases the reservation (every earlier attempt was an unbilled, retryable one).
+    /// Then [`LlmError::RunStopped`]. After the latch is observed no new attempt starts; a
+    /// call already past the check may still send, but it holds a reservation and settles
+    /// normally. A client built with a different `ARC_RUN_ID` in the same process gets a
+    /// fresh latch and run cap; the monthly cap still bounds it.
+    ///
+    /// Retries: 429 with `retry-after`, 500, 529 and pre-send network failures, up to
+    /// `max_retries`, exponential from 1 s with jitter, at least `retry-after`, capped at
+    /// [`MAX_BACKOFF`] (a longer `retry-after` is not retried). A 429 without `retry-after`
+    /// (spend limit) is not retried.
+    ///
+    /// A refusal is settled first, then returned as [`LlmError::Refused`] (D17).
+    /// Cancelling the future (including during a backoff sleep) leaves the reservation
+    /// open at its estimate (conservative).
+    pub async fn complete(
+        &self,
+        role: Role,
+        req: MessagesRequest,
+    ) -> Result<MessagesResponse, LlmError> {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Err(SetupError::NoRuntime.into());
+        }
+        if let Some(reason) = self.stop.reason() {
+            return Err(LlmError::RunStopped { reason });
+        }
+        let (transport, guard) = match &self.mode {
+            Mode::Paid {
+                transport, guard, ..
+            } => (transport, guard.clone()),
+            Mode::Free(t) if t.is_paid() => return Err(SetupError::PaidWithoutGuard.into()),
+            Mode::Free(t) => {
+                let raw = match self.send(Arc::clone(t), Arc::new(req)).await {
+                    Ok(raw) => raw,
+                    Err(Attempt::Failed(e)) => return Err(e.into()),
+                    Err(Attempt::Stopped(reason)) => return Err(LlmError::RunStopped { reason }),
+                };
+                return refusal_check(wire::decode_response(&raw)?, CallCost::default());
+            }
+        };
+        let (reserved, req) = self
+            .blocking(move || (guard.reserve(role, &req), req))
+            .await?;
+        let reservation = reserved.map_err(|e| self.budget_failure(e))?;
+        let failed = match self.send(Arc::clone(transport), Arc::new(req)).await {
+            Ok(raw) => {
+                let settled = self
+                    .blocking(move || reservation.settle_reply(&raw))
+                    .await?;
+                let (resp, cost) = settled.map_err(|e| self.budget_failure(e))?;
+                return refusal_check(resp, cost);
+            }
+            Err(Attempt::Failed(err)) => Err(LlmError::Transport(err)),
+            Err(Attempt::Stopped(reason)) => Err(LlmError::RunStopped { reason }),
+        };
+        // Only unbilled outcomes (`Api`, `Network { sent: false }`) are retried, so every
+        // attempt before the last one was unbilled, and the last outcome alone decides:
+        // `settle_failed` releases an unbilled one and keeps anything else open. A stop seen
+        // before an attempt follows only unbilled attempts, so it releases.
+        let err = match &failed {
+            Err(LlmError::Transport(e)) => e.clone(),
+            _ => TransportError::Network {
+                message: "run stopped before sending".to_owned(),
+                sent: false,
+            },
+        };
+        let settled = self
+            .blocking(move || reservation.settle_failed(&err))
+            .await?;
+        settled.map_err(|e| self.budget_failure(e))?;
+        failed
+    }
+
+    /// Send with retries. Before every attempt, a latched stop ends the loop.
+    fn send(
+        &self,
+        transport: Arc<dyn Transport>,
+        req: Arc<MessagesRequest>,
+    ) -> Owned<Result<RawReply, Attempt>> {
+        let backoff = ExponentialBuilder::default()
+            .with_min_delay(Duration::from_secs(1))
+            .with_max_delay(MAX_BACKOFF)
+            .with_max_times(self.max_retries)
+            .with_jitter();
+        let sleep = Arc::clone(&self.sleep);
+        let stop = self.stop.clone();
+        let attempt = move || {
+            let (stop, transport, req) = (stop.clone(), Arc::clone(&transport), Arc::clone(&req));
+            async move {
+                if let Some(reason) = stop.reason() {
+                    return Err(Attempt::Stopped(reason));
+                }
+                transport.send(&req).await.map_err(Attempt::Failed)
+            }
+        };
+        Box::pin(
+            attempt
+                .retry(backoff)
+                .sleep(move |d| sleep(d))
+                .when(Attempt::retryable)
+                .adjust(Attempt::delay),
+        )
+    }
+
+    /// Latch the stop for errors that make spend untrustworthy.
+    fn budget_failure(&self, e: BudgetError) -> LlmError {
+        if stops_run(&e) {
+            self.stop.latch.set(reason(e.to_string()));
+        }
+        LlmError::Budget(e)
+    }
+
+    /// Run blocking guard work off the async runtime (file lock + fsync, D32). A failed
+    /// task leaves the ledger state unknown, so it latches the stop.
+    fn blocking<T: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Owned<Result<T, LlmError>> {
+        let latch = Arc::clone(&self.stop.latch);
+        #[cfg(test)]
+        let fail = self.fail_next_blocking.swap(false, Ordering::SeqCst);
+        Box::pin(async move {
+            if tokio::runtime::Handle::try_current().is_err() {
+                return Err(SetupError::NoRuntime.into());
+            }
+            let task_failed = |e: tokio::task::JoinError| {
+                let reason = reason(format!("budget task failed: {e}"));
+                latch.set(Arc::clone(&reason));
+                LlmError::RunStopped { reason }
+            };
+            #[cfg(test)]
+            if fail {
+                let hook = || std::panic::resume_unwind(Box::new("test: guard task failed"));
+                let Err(e) = tokio::task::spawn_blocking(hook).await;
+                return Err(task_failed(e));
+            }
+            tokio::task::spawn_blocking(f).await.map_err(task_failed)
+        })
+    }
+
+    /// This run's spend per role from the ledger; `None` for a free client.
+    pub async fn budget_report(&self) -> Result<Option<RunReport>, LlmError> {
+        let Mode::Paid { guard, .. } = &self.mode else {
+            return Ok(None);
+        };
+        let guard = guard.clone();
+        Ok(Some(self.blocking(move || guard.report()).await??))
+    }
+
+    /// End the run: the run's [`RunReport`] (`None` for a free client). In record mode, any
+    /// fixture that could not be written is [`LlmError::Record`], carrying the report.
+    pub async fn finish(self) -> Result<Option<RunReport>, LlmError> {
+        let errors = match &self.mode {
+            Mode::Paid {
+                recorder: Some(rec),
+                ..
+            } => rec.take_record_errors(),
+            _ => Vec::new(),
+        };
+        if let Some(first) = errors.first() {
+            self.stop.latch.set(Arc::new(first.clone()));
+        }
+        let report = self.budget_report().await;
+        if errors.is_empty() {
+            return report;
+        }
+        let report = report.ok().flatten().map(Box::new);
+        Err(LlmError::Record { errors, report })
+    }
+}
+
+/// `Ok(resp)`, or [`LlmError::Refused`] for a refusal (already settled at `cost`).
+fn refusal_check(resp: MessagesResponse, cost: CallCost) -> Result<MessagesResponse, LlmError> {
+    if !resp.is_refusal() {
+        return Ok(resp);
+    }
+    let details = resp.stop_details;
+    Err(LlmError::Refused {
+        category: details.as_ref().and_then(|d| d.category.clone()),
+        explanation: details.and_then(|d| d.explanation),
+        served_model: resp.model,
+        cost: Box::new(cost),
+    })
+}
+
+/// Worth another attempt: rate limit with `retry-after`, 500, 529, or never sent. Every
+/// retryable outcome is unbilled; `complete`'s release logic relies on that.
+fn retryable(e: &TransportError) -> bool {
+    match e {
+        TransportError::Api {
+            status: 429,
+            retry_after,
+            ..
+        } => retry_after.is_some(),
+        TransportError::Api { status, .. } => matches!(status, 500 | 529),
+        TransportError::Network { sent, .. } => !sent,
+        _ => false,
+    }
+}
+
+/// The jittered exponential `next` delay, raised to `retry-after` and capped at
+/// [`MAX_BACKOFF`]; `None` (give up) if the server asks for more than the cap.
+fn backoff_for(e: &TransportError, next: Duration) -> Option<Duration> {
+    let floor = match e {
+        TransportError::Api {
+            retry_after: Some(after),
+            ..
+        } if *after > MAX_BACKOFF => return None,
+        TransportError::Api {
+            retry_after: Some(after),
+            ..
+        } => *after,
+        _ => Duration::ZERO,
+    };
+    Some(next.max(floor).min(MAX_BACKOFF))
+}
+
+/// Guard errors after which no further paid call is safe (spec M2/03 handoff, D32, D34).
+pub(crate) fn stops_run(e: &BudgetError) -> bool {
+    match e {
+        BudgetError::Flagged { .. }
+        | BudgetError::EstimateExceeded { .. }
+        | BudgetError::Ledger { .. }
+        | BudgetError::LockTimeout { .. }
+        | BudgetError::UnsafeLedger { .. }
+        | BudgetError::Io { .. } => true,
+        BudgetError::Undecodable { settle_error, .. } => {
+            settle_error.as_deref().is_some_and(stops_run)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+const _: () = {
+    // `complete` must stay spawnable.
+    fn is_send<T: Send>(_: &T) {}
+    #[allow(dead_code)]
+    fn check(c: &LlmClient, r: MessagesRequest) {
+        is_send(&c.complete(Role::Target, r));
+    }
+};

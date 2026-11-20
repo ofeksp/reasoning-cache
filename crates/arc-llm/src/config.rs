@@ -136,5 +136,41 @@ impl RoleConfig {
     }
 }
 
+/// One [`RoleConfig`] per [`Role`]: what [`crate::LlmClient`] callers build requests from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleConfigs([RoleConfig; 5]);
+
+impl RoleConfigs {
+    /// [`RoleConfig::default_for`] every role.
+    pub fn defaults() -> Self {
+        Self(Role::ALL.map(RoleConfig::default_for))
+    }
+
+    /// [`RoleConfig::resolve`] every role through `lookup`.
+    pub fn resolve(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        let mut roles = Self::defaults();
+        for role in Role::ALL {
+            roles.0[role.index()] = RoleConfig::resolve(role, &lookup)?;
+        }
+        Ok(roles)
+    }
+
+    /// The configuration of `role`.
+    pub fn get(&self, role: Role) -> &RoleConfig {
+        &self.0[role.index()]
+    }
+
+    /// Mutable configuration of `role`.
+    pub fn get_mut(&mut self, role: Role) -> &mut RoleConfig {
+        &mut self.0[role.index()]
+    }
+}
+
+impl Default for RoleConfigs {
+    fn default() -> Self {
+        Self::defaults()
+    }
+}
+
 #[cfg(test)]
 mod tests;

@@ -1,18 +1,22 @@
 //! LLM roles from the CPU-ARC paper and their default model assignments.
 //!
+//! Every model call goes through [`LlmClient`], the only paid path (budget-guarded).
 //! Wire types for the Anthropic Messages API live in [`wire`], per-role request
 //! configuration in [`config`], and the sealed [`Transport`] trait in [`transport`].
 
 pub mod budget;
+pub mod client;
 pub mod config;
 pub mod fake;
+mod http;
 pub mod pricing;
 pub mod replay;
 pub mod transport;
 pub mod wire;
 
 pub use budget::{BudgetConfig, BudgetError, BudgetGuard, RunReport};
-pub use config::{ConfigError, RoleConfig};
+pub use client::{LlmClient, LlmError, SetupError, StopReason};
+pub use config::{ConfigError, RoleConfig, RoleConfigs};
 pub use fake::FakeTransport;
 pub use pricing::{CallCost, MicroUsd, PriceTable, PricingError};
 pub use replay::{RecordingTransport, ReplayTransport};
