@@ -17,7 +17,8 @@ use std::sync::{Arc, Mutex};
 use ort::session::Session;
 use ort::value::Tensor;
 use sha2::{Digest, Sha256};
-use tokenizers::{Tokenizer, TruncationParams};
+use tokenizers::TruncationParams;
+use tokenizers::pipeline::{EncodeOptions, Override, PipelineTokenizer};
 
 use crate::embedder::{EmbedError, Embedder, Embedding};
 
@@ -164,7 +165,8 @@ impl GemmaConfig {
 pub struct GemmaEmbedder {
     config: Arc<GemmaConfig>,
     purpose: EmbedPurpose,
-    tokenizer: Arc<Tokenizer>,
+    tokenizer: PipelineTokenizer,
+    encode_options: Arc<EncodeOptions>,
     session: Arc<Mutex<Session>>,
 }
 
@@ -222,20 +224,23 @@ impl GemmaEmbedder {
             }
         }
 
-        let mut tokenizer = Tokenizer::from_file(dir.join(TOKENIZER_FILE))
-            .map_err(|e| EmbedError::backend(format!("cannot load tokenizer: {e}")))?;
-        tokenizer
-            .with_truncation(Some(TruncationParams {
+        let tokenizer = load_tokenizer(&dir.join(TOKENIZER_FILE)).map_err(EmbedError::backend)?;
+        // Truncate to `max_tokens`; pad by hand below (the attention mask marks padding).
+        let encode_options = EncodeOptions {
+            truncation: Override::With(TruncationParams {
                 max_length: config.max_tokens,
                 ..TruncationParams::default()
-            }))
-            .map_err(|e| EmbedError::backend(format!("bad tokenizer truncation: {e}")))?;
+            }),
+            padding: Override::Off,
+            ..EncodeOptions::default()
+        };
 
         let session = load_session(&dir.join(MODEL_FILE), &config).map_err(EmbedError::backend)?;
         Ok(Self {
             purpose: config.purpose,
             config: Arc::new(config),
-            tokenizer: Arc::new(tokenizer),
+            tokenizer,
+            encode_options: Arc::new(encode_options),
             session: Arc::new(Mutex::new(session)),
         })
     }
@@ -266,28 +271,12 @@ impl Embedder for GemmaEmbedder {
         }
         let prefix = self.config.prefix(self.purpose);
         let inputs: Vec<String> = texts.iter().map(|t| format!("{prefix}{t}")).collect();
-        // The tokenizer's error may quote the input, so only the count is reported.
-        let encodings = self
-            .tokenizer
-            .encode_batch(inputs, true)
-            .map_err(|_| EmbedError::backend(format!("tokenizing {} texts failed", texts.len())))?;
-
-        let batch = encodings.len();
-        let seq = encodings
-            .iter()
-            .map(|e| e.get_ids().len())
-            .max()
-            .unwrap_or(0)
-            .max(1);
-        let mut ids = vec![0_i64; batch * seq];
-        let mut mask = vec![0_i64; batch * seq];
-        for (row, enc) in encodings.iter().enumerate() {
-            let pairs = enc.get_ids().iter().zip(enc.get_attention_mask());
-            for (col, (&id, &m)) in pairs.enumerate() {
-                ids[row * seq + col] = i64::from(id);
-                mask[row * seq + col] = i64::from(m);
-            }
-        }
+        let Tokens {
+            ids,
+            mask,
+            batch,
+            seq,
+        } = tokenize(&self.tokenizer, &self.encode_options, inputs)?;
         let too_big = |_| EmbedError::backend("batch too large");
         let shape = [
             i64::try_from(batch).map_err(too_big)?,
@@ -325,6 +314,64 @@ impl Embedder for GemmaEmbedder {
             })
         }
     }
+}
+
+/// Token ids and attention mask, both row-major `[batch, seq]` and right-padded.
+#[derive(Debug, PartialEq)]
+struct Tokens {
+    ids: Vec<i64>,
+    mask: Vec<i64>,
+    batch: usize,
+    seq: usize,
+}
+
+/// Tokenizes `inputs` (special tokens added, truncated per `options`) and pads them
+/// to the longest one (pad id 0, mask 0).
+fn tokenize(
+    tokenizer: &PipelineTokenizer,
+    options: &EncodeOptions,
+    inputs: Vec<String>,
+) -> Result<Tokens, EmbedError> {
+    let count = inputs.len();
+    // The tokenizer's error may quote the input, so only the count is reported.
+    let encodings = tokenizer
+        .encode(inputs, options)
+        .wait()
+        .map_err(|_| EmbedError::backend(format!("tokenizing {count} texts failed")))?;
+    let batch = encodings.len();
+    let seq = encodings
+        .iter()
+        .map(tokenizers::pipeline::Encoding::len)
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let mut ids = vec![0_i64; batch * seq];
+    let mut mask = vec![0_i64; batch * seq];
+    for (row, enc) in encodings.iter().enumerate() {
+        // No attention mask means an unpadded encoding: every token is real.
+        let real = |col: usize| {
+            enc.attention_mask()
+                .and_then(|m| m.get(col))
+                .map_or(1, |&m| m)
+        };
+        for (col, token) in enc.ids().iter().enumerate() {
+            ids[row * seq + col] = i64::from(token.id());
+            mask[row * seq + col] = i64::from(real(col));
+        }
+    }
+    Ok(Tokens {
+        ids,
+        mask,
+        batch,
+        seq,
+    })
+}
+
+/// Reads `tokenizer.json`, upgrading a pre-1.0 layout to the canonical form first.
+fn load_tokenizer(path: &Path) -> Result<PipelineTokenizer, String> {
+    let canonical = tokenizers::canonicalize_file(path)
+        .map_err(|e| format!("cannot read tokenizer {}: {e}", path.display()))?;
+    tokenizers::from_json(&canonical).map_err(|e| format!("cannot load tokenizer: {e}"))
 }
 
 /// Initialises ONNX Runtime from the configured dylib and loads the model.
@@ -512,7 +559,7 @@ mod tests {
 
     #[test]
     fn checksum_mismatch_is_an_error() {
-        let dir = temp_dir("checksum");
+        let dir = temp_dir("digests");
         std::fs::write(dir.join(MODEL_FILE), b"abc").unwrap();
         std::fs::write(dir.join(TOKENIZER_FILE), b"abc").unwrap();
 
@@ -632,6 +679,55 @@ mod tests {
             ..GemmaConfig::default()
         };
         assert_eq!(config.prefix(EmbedPurpose::Query), "Q: ");
+    }
+
+    /// A tiny BPE `tokenizer.json` in the pre-1.0 Hugging Face layout, with a
+    /// `<bos> $A <eos>` template like Gemma's.
+    const TINY_TOKENIZER: &str = r#"{
+      "version": "1.0", "truncation": null, "padding": null, "added_tokens": [
+        {"id": 3, "content": "<bos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 4, "content": "<eos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}],
+      "normalizer": null,
+      "pre_tokenizer": {"type": "WhitespaceSplit"},
+      "post_processor": {"type": "TemplateProcessing",
+        "single": [{"SpecialToken": {"id": "<bos>", "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}}, {"SpecialToken": {"id": "<eos>", "type_id": 0}}],
+        "pair": [{"Sequence": {"id": "A", "type_id": 0}}, {"Sequence": {"id": "B", "type_id": 1}}],
+        "special_tokens": {"<bos>": {"id": "<bos>", "ids": [3], "tokens": ["<bos>"]}, "<eos>": {"id": "<eos>", "ids": [4], "tokens": ["<eos>"]}}},
+      "decoder": null,
+      "model": {"type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": null,
+        "end_of_word_suffix": null, "fuse_unk": false, "byte_fallback": false, "ignore_merges": false,
+        "vocab": {"a": 0, "b": 1, "ab": 2, "<bos>": 3, "<eos>": 4}, "merges": [["a", "b"]]}
+    }"#;
+
+    #[test]
+    fn tokenize_adds_specials_pads_and_truncates() {
+        let dir = temp_dir("tokenizer");
+        let path = dir.join(TOKENIZER_FILE);
+        std::fs::write(&path, TINY_TOKENIZER).unwrap();
+        let tokenizer = load_tokenizer(&path).unwrap();
+        let options = |max_length| EncodeOptions {
+            truncation: Override::With(TruncationParams {
+                max_length,
+                ..TruncationParams::default()
+            }),
+            padding: Override::Off,
+            ..EncodeOptions::default()
+        };
+        let texts = || vec!["ab".to_owned(), "a b a".to_owned()];
+
+        let got = tokenize(&tokenizer, &options(16), texts()).unwrap();
+        assert_eq!((got.batch, got.seq), (2, 5));
+        assert_eq!(got.ids, [3, 2, 4, 0, 0, 3, 0, 1, 0, 4]);
+        assert_eq!(got.mask, [1, 1, 1, 0, 0, 1, 1, 1, 1, 1]);
+
+        // Truncation keeps the special tokens within `max_length`.
+        let got = tokenize(&tokenizer, &options(4), texts()).unwrap();
+        assert_eq!(got.seq, 4);
+        assert_eq!(&got.ids[4..], [3, 0, 1, 4]);
+
+        // A broken tokenizer file is an error, not a panic.
+        std::fs::write(&path, "{\"model\": 1}").unwrap();
+        assert!(load_tokenizer(&path).is_err());
     }
 
     /// Model directory for the real-model test (`ARC_GEMMA_DIR`, default

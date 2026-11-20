@@ -20,8 +20,11 @@ arc-llm = { path = "crates/arc-llm" }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-22"] }
 sha2 = { version = "0.11", default-features = false }
 thiserror = "2"
-# Pure-Rust regex backend (`fancy-regex`) instead of the default C `onig`; no HTTP hub.
-tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
+# 1.0 RC, not 0.23: 0.23 pulls in `paste` (RUSTSEC-2024-0436, unmaintained). Pinned
+# exactly because it is a prerelease. Only what an EmbeddingGemma `tokenizer.json` needs:
+# BPE, Unicode normalizers, and `regex` (pure-Rust `fancy-regex`) for Split/Replace
+# patterns. No HTTP hub, no training, no C code.
+tokenizers = { version = "=1.0.0-rc.4", default-features = false, features = ["bpe", "normalizers", "regex"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

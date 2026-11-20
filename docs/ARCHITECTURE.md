@@ -81,7 +81,8 @@ reuse-by-meaning property.
 - `ort` (2.0.0-rc.15, the only 2.x line) is built with `load-dynamic`: nothing is
   downloaded or linked at build time, and the ONNX Runtime shared library (>= 1.22) is
   loaded at run time from `GemmaConfig::ort_dylib`, `ORT_DYLIB_PATH`, or the loader path.
-  `tokenizers` uses the pure-Rust `fancy-regex` backend (no C `onig`).
+  `tokenizers` is the 1.0 RC (read-only `PipelineTokenizer`; 0.23 pulls in the unmaintained
+  `paste`, RUSTSEC-2024-0436), with the pure-Rust `fancy-regex` backend and no C code.
 - Weights are fetched explicitly by `scripts/fetch-model.sh` into `models/` (gitignored),
   never by the library. Never commit them.
 - D21 sources: EmbeddingGemma 2 model card (<https://ai.google.dev/gemma/docs/embeddinggemma/model_card_2>):
