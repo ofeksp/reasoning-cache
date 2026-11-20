@@ -1,15 +1,28 @@
-# Model prices for cost accounting and the budget guard (spec M2/02, D14-D16).
+# Model prices for cost accounting and the budget guard (spec M2/02; D14-D16, D24).
 #
-# Source: Claude API docs, pricing page, rates as of 2026-11 (recorded 2026-11-20).
-# Units: USD per million tokens (MTok), loaded into integer micro-dollars, so at most six
-# decimal places per rate.
+# Source: https://platform.claude.com/docs/en/about-claude/pricing, read 2026-11-20.
+# Units: USD per million tokens (MTok). Every price is read exactly from its literal as
+# integer micro-dollars per MTok, so at most six decimal places, no sign or exponent.
 #
 # Each model has tiers sorted by `max_prompt_tokens` (strictly ascending, inclusive).
-# Prompt tokens = input + cache writes + cache reads; the whole call is billed at the
-# first tier that fits (D15). The last tier must be "inf".
+# Prompt tokens = input + cache writes + cache reads ("a request's prompt length counts all
+# of its input tokens, including cache reads and cache writes"); the whole call is billed
+# at the first tier that fits (D15). The last tier must be "inf".
 #
-# Standard service tier only. Batch, priority and fast-mode rates are not modelled; usage
-# that reports them is refused, never priced at these rates.
+# Optional top-level key (must come before any table): `opaque_block_tokens = N` charges N
+# prompt tokens per thinking / redacted_thinking block in the max-cost estimate instead of
+# the request's `max_tokens` (D24).
+
+# Multipliers on the whole attempt cost (all token categories, after tier selection) when
+# the response usage reports a non-standard value. Key: `<field>_<value>`, field one of
+# service_tier, inference_geo, speed. Any other non-standard value uses
+# `fallback_multiplier` (default: the largest below, and at least 2.0). Source as above.
+[modifiers]
+# US-only inference (`inference_geo: "us"`): 1.1x on all token pricing categories,
+# Claude 4.6 and later, including both Haiku 5.5 tiers.
+inference_geo_us = 1.1
+# Fast mode (`speed: "fast"`): Opus 5.5 fast is $8 / $40 per MTok against $4 / $20.
+speed_fast = 2.0
 
 [[models."claude-opus-5-5".tiers]]
 max_prompt_tokens = "inf"

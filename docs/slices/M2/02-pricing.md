@@ -13,17 +13,29 @@ Build× / Savings× cost reporting (§3.4, evaluation). Budget guard design in
 `docs/ARCHITECTURE.md#budget-guard-m2`.
 
 ## Design
-`crates/arc-llm/src/pricing.rs`. Table file: `config/prices.toml` (committed), loaded via
-`PriceTable::from_toml_str` / `PriceTable::load(path)`. Path override: `ARC_PRICES_PATH`,
-resolved by `prices_path(lookup)` (default `config/prices.toml`).
-Money as integer **micro-dollars** (`u64`, newtype `MicroUsd`) to avoid float drift;
-display as dollars. Rates are held as micro-dollars per MTok, so a rate with more than six
-decimals is a load error. Each attempt's cost is rounded **up** to the next micro-dollar.
+`crates/arc-llm/src/pricing.rs`. Table file: `config/prices.toml` (committed), compiled in
+as `PriceTable::bundled()`; `PriceTable::from_env(lookup)` loads the file named by
+`ARC_PRICES_PATH` instead when set; `PriceTable::load(path)` / `from_toml_str` for tests.
+Money as integer **micro-dollars** (`u64`, newtype `MicroUsd` with saturating `Add`, `Sum`,
+`saturating_sub`, `checked_sub`, `Display` in dollars via `f.pad`).
 
-Schema (one entry per model, prices in USD per MTok; tiers sorted by threshold). The
-committed file writes the same data as `[[models."…".tiers]]` array-of-tables; both forms
-parse:
+**Exact prices.** Every price and multiplier is read from its TOML literal text (via the
+value's span), not an `f64`: a plain decimal `[0-9_]+(.[0-9_]+)?`, < 1e6, at most six
+decimals, stored as integer micro-dollars per MTok (multipliers in millionths). `4.0000004`,
+`0.1250001`, signs, exponents, `inf`/`nan` and strings are load errors. Each attempt's cost
+is summed exactly in `u128` and rounded **up** once (recorded under D15).
+
+Schema (prices in USD per MTok; tiers sorted by threshold; the committed file uses the
+`[[models."…".tiers]]` array-of-tables form of the same data):
 ```toml
+opaque_block_tokens = 16000   # optional, top level, D24; default: the request's max_tokens
+
+[modifiers]                   # optional; key `<field>_<value>`, field in
+inference_geo_us = 1.1        #   service_tier | inference_geo | speed; each >= 1
+speed_fast = 2.0
+# fallback_multiplier = 2.0   # for any other non-standard value; default
+                              #   max(2.0, largest above); must be >= both
+
 [models."claude-opus-5-5"]
 tiers = [ { max_prompt_tokens = "inf", input = 4.00, output = 20.00,
             cache_read = 0.20, cache_write_5m = 5.00, cache_write_1h = 8.00 } ]
@@ -36,72 +48,101 @@ tiers = [
     cache_read = 0.05, cache_write_5m = 0.625, cache_write_1h = 1.00 },
 ]
 ```
-(Source: Claude API docs, 2026-11: Opus 5.5 $4/$20, cache reads $0.20; Haiku 5.5 two rate
-cards by prompt length, cache reads 0.1×, 5-min writes 1.25×, 1-hour writes 2× input.
-Put the source and date in a comment at the top of the file.)
+Source (header comment, cited on the modifiers):
+<https://platform.claude.com/docs/en/about-claude/pricing>, read 2026-11-20. US-only
+inference is 1.1x on all token categories (Claude 4.6+, both Haiku tiers); Opus 5.5 fast
+mode is $8/$40 = 2x.
 
 Rules:
 - **Tier selection** (D15): prompt tokens = `input_tokens + cache_creation_input_tokens +
   cache_read_input_tokens`; pick the first tier whose `max_prompt_tokens >= prompt`. The
-  whole call is billed at that tier.
-- **Actual cost** `PriceTable::cost(&Usage, served_model) -> Result<CallCost, PricingError>`:
-  if `usage.iterations` is present and non-empty, sum each iteration priced at **its own
+  whole attempt is billed at that tier; each iteration selects its own tier.
+- **Actual cost** `PriceTable::cost(&Usage, served_model) -> CallCost` (infallible): if
+  `usage.iterations` is present and non-empty, sum each iteration priced at **its own
   `model`** (D16) and ignore the top-level counts; otherwise price top-level usage at
-  `served_model` (the response's `model`). Cache tokens are read **only** through the slice-01
-  accessors `cache_read_tokens()` and `cache_write_split() -> (5m, 1h)` on `Usage` /
-  `UsageIteration`; the split already counts a missing breakdown, or any remainder it does
-  not cover, as 1h (conservative), so pricing just applies the 5m and 1h rates.
-  `CallCost { total, by_model }` keeps a per-model breakdown.
-- **Non-standard pricing is refused**: `Usage.extra` / `UsageIteration.extra` hold
-  unmodelled fields. If either has `service_tier` other than `"standard"` or
-  `speed: "fast"`, `cost` returns `PricingError::UnsupportedUsage`, never a standard-rate
-  price.
+  `served_model` (the response's `model`). Cache tokens are read **only** through the
+  slice-01 accessors `cache_read_tokens()` and `cache_write_split() -> (5m, 1h)`; the split
+  already counts a missing breakdown, or any remainder, as 1h.
+  `CallCost` has private fields and accessors `total()`, `by_model()`, `unknown_models()`,
+  `nonstandard()`, plus `Display` in dollars.
+- **Unknown model at settle time**: never an error, never zero. Priced at the table's
+  **dearest** rates (component-wise max over every model and tier) and listed in
+  `unknown_models()`. Slice 03 records that cost, then raises an error.
+- **Non-standard pricing at settle time**: `service_tier` (standard `"standard"`),
+  `inference_geo` (`"global"`) and `speed` (`"standard"`) are read from the response
+  usage's `extra`, the iteration's own value first, then the top-level one; compared
+  case-insensitively. A non-standard value multiplies the whole attempt cost (all token
+  categories, after tier selection) by `[modifiers]."<field>_<value>"`, or by
+  `fallback_multiplier` if not listed (non-string values included), and is listed in
+  `nonstandard()` as `field=value`. Slice 03 records the cost, then raises an error. A
+  workspace default can apply these even when the request omits them.
 - **Refusals** (D16): a refused attempt is priced like any other attempt (docs: some
   pre-output refusal categories are not billed; we count them anyway, conservative).
 - **Max-cost estimate** `PriceTable::max_cost(&MessagesRequest) -> Result<MicroUsd, PricingError>` (D14):
-  - prompt-token upper bound = UTF-8 byte length of the serialised request JSON
-    (a token is never shorter than one byte; conservative, no network call),
-  - priced at the **highest** tier of the model for every component, every prompt token at
-    `max(input, cache_read, cache_write_5m, cache_write_1h)` (= the 1h write rate for every
-    current model), output = `max_tokens × output` (`max_tokens` is `NonZeroU32`),
-  - with `fallbacks`, sum the estimate over the requested model and every fallback model
-    (each attempt can be billed). `FallbackEntry { model }` has no `max_tokens` of its own,
-    so every attempt uses the request's `max_tokens`.
-- Unknown model anywhere (request, fallback, iteration) → `PricingError::UnknownModel`.
-  Never default to zero.
-- Validation on load: tiers non-empty, strictly ascending thresholds, exactly the last tier
-  `"inf"`, non-negative finite prices with at most six decimals, no unknown fields. Load
-  errors are `PricingError::{Read, Parse, Invalid}`.
+  - every model (requested + fallbacks) is looked up first: any unknown one ->
+    `PricingError::UnknownModel` before anything is priced,
+  - prompt-token upper bound = UTF-8 byte length of the serialised request JSON (counted
+    with a byte-counting writer; a token is never shorter than one byte), plus per opaque
+    `thinking` / `redacted_thinking` input block `opaque_block_tokens` (default the request's
+    `max_tokens`; D24), since those blocks are billed for content their bytes do not carry,
+  - every prompt token at `max(input, cache_read, cache_write_5m, cache_write_1h)` taken
+    over **all** of the model's tiers; output = `max_tokens x` the max output rate over all
+    tiers, so the bound holds by construction even for non-monotonic tables,
+  - with `fallbacks`, summed over the requested model and every fallback model.
+    `FallbackEntry { model }` has no `max_tokens`, so every attempt uses the request's.
+  - `MessagesRequest` cannot express `service_tier` / `inference_geo` / `speed`, so a
+    request never asks for non-standard pricing (refused by construction).
+- Validation on load: at least one model; tiers non-empty, strictly ascending thresholds,
+  exactly the last tier `"inf"`; exact prices as above; no unknown fields; modifier keys
+  `<field>_<value>` with a known field, multipliers >= 1, `fallback_multiplier` >= 2 and >=
+  every other multiplier. Load errors: `PricingError::Read { path }` (I/O error as
+  `source`), `Parse { origin, source }`, `Invalid { origin, reason }`; `origin` is the file
+  path when loaded from a file.
 
 Deps: `toml` (+ `serde`).
 
 ## Acceptance criteria
-- [ ] `config/prices.toml` contains Opus 5.5 and Haiku 5.5 (both tiers) with the rates above.
-- [ ] Haiku at 100 000 prompt tokens uses tier 1; at 100 001 uses tier 2 (whole call).
+- [ ] `config/prices.toml` contains Opus 5.5 and Haiku 5.5 (both tiers) and the
+      `inference_geo_us` / `speed_fast` modifiers with the rates above, source URL and date.
+- [ ] Haiku at 100 000 prompt tokens uses tier 1; at 100 001 uses tier 2 (whole call);
+      iterations on either side of the boundary each get their own tier; tier-1 5m writes
+      priced (100 000 -> 12 500 µ$).
 - [ ] Cache read/write tokens priced at their rates; 1h vs 5m split honoured; missing
-      breakdown → 1h rate.
+      breakdown -> 1h rate.
 - [ ] A fallback response with `iterations` is priced per iteration at each iteration's
       model; the refused attempt is included.
-- [ ] `max_cost` ≥ the actual cost of every hand-written fixture response for the same
+- [ ] `max_cost` >= the actual cost of every hand-written fixture response for the same
       request (property-style test over the fixture set + random usage within bounds).
+- [ ] `max_cost` uses the max over components and tiers (exact values for a `cache_read`-
+      dearest, a `cache_write_5m`-dearest and a non-monotonic table).
+- [ ] `max_cost` counts each opaque thinking block as `max_tokens` (or
+      `opaque_block_tokens`) prompt tokens.
 - [ ] `max_cost` with fallbacks = sum over the chain.
-- [ ] Unknown model → error, in `cost` and in `max_cost`.
-- [ ] Bad TOML (descending tiers, negative price, no `inf` tier) → load error.
-- [ ] Usage (top level or iteration) with `service_tier` ≠ `"standard"` or `speed: "fast"`
-      → `PricingError::UnsupportedUsage`.
+- [ ] Unknown model -> `max_cost` error (requested or any fallback); `cost` prices it at the
+      dearest rates and flags it (top-level and iteration).
+- [ ] Non-standard `inference_geo` / `service_tier` / `speed` in response usage -> priced with
+      its multiplier (or the fallback), flagged; case-insensitive.
+- [ ] Bad TOML (descending tiers, negative price, no `inf` tier, inexact price such as
+      `4.0000004`, bad modifiers) -> load error naming the file.
 
 ## Tests to add first
+- `arc_llm::pricing::tests::committed_table_has_documented_rates`
 - `arc_llm::pricing::tests::haiku_tier_boundary_is_inclusive_100k`
+- `arc_llm::pricing::tests::iterations_each_select_their_own_tier`
 - `arc_llm::pricing::tests::cache_rates_and_ttl_split`
 - `arc_llm::pricing::tests::fallback_iterations_priced_per_serving_model`
 - `arc_llm::pricing::tests::refusal_attempt_is_counted`
 - `arc_llm::pricing::tests::max_cost_upper_bounds_actual`
 - `arc_llm::pricing::tests::max_cost_sums_fallback_chain`
-- `arc_llm::pricing::tests::unknown_model_is_an_error`
+- `arc_llm::pricing::tests::max_cost_takes_the_max_over_components_and_tiers`
+- `arc_llm::pricing::tests::max_cost_counts_opaque_thinking_blocks`
+- `arc_llm::pricing::tests::max_cost_rejects_any_unknown_model_up_front`
+- `arc_llm::pricing::tests::unknown_model_is_priced_at_the_dearest_rates_and_flagged`
+- `arc_llm::pricing::tests::nonstandard_usage_is_priced_with_multipliers_and_flagged`
 - `arc_llm::pricing::tests::rejects_invalid_tables`
-- `arc_llm::pricing::tests::price_affecting_usage_fields_are_refused`
-- `arc_llm::pricing::tests::committed_table_has_documented_rates`
+- `arc_llm::pricing::tests::load_errors_name_the_file_and_env_overrides_bundled`
+- `arc_llm::pricing::tests::money_api`
 
 ## Out of scope
-- Batch API discount, priority tier, fast-mode pricing (refused, see above), `count_tokens`
-  (tighter estimates are a follow-up).
+- Batch API discount (a batch `service_tier` is priced with the fallback multiplier and
+  flagged), `count_tokens` (tighter estimates are a follow-up).

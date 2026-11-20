@@ -1,5 +1,5 @@
 use super::*;
-use crate::wire::{FallbackEntry, Message, MessagesResponse};
+use crate::wire::{ContentBlock, FallbackEntry, Message, MessageRole, MessagesResponse};
 use crate::{Role, RoleConfig};
 use serde_json::{Value, json};
 use std::num::NonZeroU32;
@@ -21,11 +21,24 @@ cache_write_1h = 6.0
 "#;
 
 fn committed() -> PriceTable {
-    PriceTable::from_toml_str(COMMITTED).unwrap()
+    PriceTable::bundled().unwrap()
 }
 
 fn with_sonnet() -> PriceTable {
     PriceTable::from_toml_str(&format!("{COMMITTED}\n{TEST_SONNET}")).unwrap()
+}
+
+/// A one-model table `m` from `(max_prompt_tokens, input, output, read, w5m, w1h)` tiers.
+fn table(tiers: &[(&str, &str, &str, &str, &str, &str)]) -> PriceTable {
+    let mut s = String::new();
+    #[allow(clippy::format_push_string)]
+    for (max, i, o, r, w5, w1) in tiers {
+        s += &format!(
+            "[[models.m.tiers]]\nmax_prompt_tokens = {max}\ninput = {i}\noutput = {o}\n\
+             cache_read = {r}\ncache_write_5m = {w5}\ncache_write_1h = {w1}\n"
+        );
+    }
+    PriceTable::from_toml_str(&s).unwrap()
 }
 
 fn fixture(name: &str) -> MessagesResponse {
@@ -57,7 +70,7 @@ fn usage(v: Value) -> Usage {
 }
 
 fn cost(table: &PriceTable, model: &str, u: Value) -> u64 {
-    table.cost(&usage(u), model).unwrap().total.0
+    table.cost(&usage(u), model).total().0
 }
 
 fn request(model: &str, prompt: &str, max_tokens: u32, fallbacks: &[&str]) -> MessagesRequest {
@@ -74,6 +87,10 @@ fn request(model: &str, prompt: &str, max_tokens: u32, fallbacks: &[&str]) -> Me
             .collect()
     });
     req
+}
+
+fn bytes(req: &MessagesRequest) -> u64 {
+    u64::try_from(serde_json::to_vec(req).unwrap().len()).unwrap()
 }
 
 #[test]
@@ -109,13 +126,16 @@ fn committed_table_has_documented_rates() {
     assert_eq!(cost(&t, OPUS, w5), 5_000_000);
     // Output alone keeps the prompt at 0 tokens: tier 1.
     assert_eq!(haiku("output_tokens"), 500_000);
+    // Modifiers: US-only inference 1.1x, fast 2x, fallback defaults to max(2.0, largest).
+    assert_eq!(t.multipliers["inference_geo_us"], 1_100_000);
+    assert_eq!(t.multipliers["speed_fast"], 2_000_000);
+    assert_eq!(t.multipliers.len(), 2);
+    assert_eq!(t.fallback_multiplier, 2_000_000);
+    assert_eq!(t.opaque_block_tokens, None);
 
-    let from_file = PriceTable::load(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../config/prices.toml"
-    ))
-    .unwrap();
-    assert_eq!(from_file, t);
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/prices.toml");
+    assert_eq!(PriceTable::load(path).unwrap(), t);
+    assert_eq!(PriceTable::from_toml_str(COMMITTED).unwrap(), t);
 }
 
 #[test]
@@ -137,6 +157,22 @@ fn haiku_tier_boundary_is_inclusive_100k() {
     let only = |n: u64| cost(&t, HAIKU, json!({"input_tokens": n, "output_tokens": 0}));
     assert_eq!(only(100_000), 10_000);
     assert_eq!(only(100_001), 50_001); // 50 000.5 rounded up
+
+    // Tier-1 5-minute writes: 100 000 × $0.125/MTok.
+    let w5 = json!({"input_tokens": 0, "output_tokens": 0,
+        "cache_creation_input_tokens": 100_000,
+        "cache_creation": {"ephemeral_5m_input_tokens": 100_000, "ephemeral_1h_input_tokens": 0}});
+    assert_eq!(cost(&t, HAIKU, w5), 12_500);
+}
+
+#[test]
+fn iterations_each_select_their_own_tier() {
+    let t = committed();
+    let u = json!({"input_tokens": 0, "output_tokens": 0, "iterations": [
+        {"type": "message", "model": HAIKU, "input_tokens": 100_000, "output_tokens": 0},
+        {"type": "message", "model": HAIKU, "input_tokens": 100_001, "output_tokens": 0}]});
+    // Tier 1: 10 000. Tier 2: 50 000.5 → 50 001 (rounded per attempt).
+    assert_eq!(cost(&t, HAIKU, u), 10_000 + 50_001);
 }
 
 #[test]
@@ -161,7 +197,7 @@ fn cache_rates_and_ttl_split() {
 
     // A fixture with a real breakdown: 100×4 + 250×20 + 4096×0.20 + 2048×8 = 22 603.2 → up.
     assert_eq!(
-        t.cost(&fixture("thinking_text").usage, OPUS).unwrap().total,
+        t.cost(&fixture("thinking_text").usage, OPUS).total(),
         MicroUsd(22_604)
     );
 }
@@ -170,14 +206,15 @@ fn cache_rates_and_ttl_split() {
 fn fallback_iterations_priced_per_serving_model() {
     let t = with_sonnet();
     let r = fixture("fallback");
-    let c = t.cost(&r.usage, &r.model).unwrap();
+    let c = t.cost(&r.usage, &r.model);
     // Opus attempt: 40×4. Sonnet attempt: 40×3 + 30×15 + 10×0.30.
-    assert_eq!(c.by_model[OPUS], MicroUsd(160));
-    assert_eq!(c.by_model[SONNET], MicroUsd(120 + 450 + 3));
-    assert_eq!(c.by_model.len(), 2);
-    assert_eq!(c.total, MicroUsd(733));
+    assert_eq!(c.by_model()[OPUS], MicroUsd(160));
+    assert_eq!(c.by_model()[SONNET], MicroUsd(120 + 450 + 3));
+    assert_eq!(c.by_model().len(), 2);
+    assert_eq!(c.total(), MicroUsd(733));
+    assert!(c.unknown_models().is_empty() && c.nonstandard().is_empty());
     // With iterations present, the top-level model and totals are not priced again.
-    assert_eq!(t.cost(&r.usage, HAIKU).unwrap(), c);
+    assert_eq!(t.cost(&r.usage, HAIKU), c);
 
     // Two attempts on the same model are summed into one entry.
     let u = usage(
@@ -185,9 +222,9 @@ fn fallback_iterations_priced_per_serving_model() {
         {"type": "message", "model": OPUS, "input_tokens": 10, "output_tokens": 0},
         {"type": "fallback_message", "model": OPUS, "input_tokens": 10, "output_tokens": 1}]}),
     );
-    let c = t.cost(&u, OPUS).unwrap();
-    assert_eq!(c.by_model[OPUS], MicroUsd(100));
-    assert_eq!(c.total, MicroUsd(100));
+    let c = t.cost(&u, OPUS);
+    assert_eq!(c.by_model()[OPUS], MicroUsd(100));
+    assert_eq!(c.total(), MicroUsd(100));
 }
 
 #[test]
@@ -196,11 +233,11 @@ fn refusal_attempt_is_counted() {
     let r = fixture("refusal");
     assert!(r.is_refusal());
     // 40 input tokens, no output: still billed (D16).
-    assert_eq!(t.cost(&r.usage, &r.model).unwrap().total, MicroUsd(160));
+    assert_eq!(t.cost(&r.usage, &r.model).total(), MicroUsd(160));
     // The refused Opus attempt inside a fallback chain is counted too.
     let f = fixture("fallback");
     assert_eq!(
-        with_sonnet().cost(&f.usage, &f.model).unwrap().by_model[OPUS],
+        with_sonnet().cost(&f.usage, &f.model).by_model()[OPUS],
         MicroUsd(160)
     );
 }
@@ -251,7 +288,7 @@ fn max_cost_upper_bounds_actual() {
             "fallback" => request(OPUS, &"x".repeat(prompt), out, &[SONNET]),
             _ => request(&r.model, &"x".repeat(prompt), out, &[]),
         };
-        let actual = t.cost(u, &r.model).unwrap().total;
+        let actual = t.cost(u, &r.model).total();
         assert!(t.max_cost(&req).unwrap() >= actual, "{name}");
     }
 
@@ -263,22 +300,19 @@ fn max_cost_upper_bounds_actual() {
         let text = "y".repeat(usize::try_from(rng.below(250_000)).unwrap());
         let out = u32::try_from(rng.below(64_000).max(1)).unwrap();
         let req = request(chain[0], &text, out, &chain[1..]);
-        let bound = u64::try_from(serde_json::to_vec(&req).unwrap().len()).unwrap();
+        let bound = bytes(&req);
         let attempts: Vec<Value> = chain
             .iter()
             .map(|m| random_attempt(&mut rng, m, bound, u64::from(out)))
             .collect();
         let u = usage(json!({"input_tokens": 0, "output_tokens": 0, "iterations": attempts}));
         let max = t.max_cost(&req).unwrap();
-        let actual = t.cost(&u, chain[0]).unwrap().total;
+        let actual = t.cost(&u, chain[0]).total();
         assert!(max >= actual, "case {i}: max {max} < actual {actual}");
         // Same attempt priced alone, without iterations.
         let mut solo = attempts_first(&u);
         solo.iterations = None;
-        assert!(
-            max >= t.cost(&solo, chain[0]).unwrap().total,
-            "case {i} solo"
-        );
+        assert!(max >= t.cost(&solo, chain[0]).total(), "case {i} solo");
     }
 }
 
@@ -298,72 +332,186 @@ fn attempts_first(u: &Usage) -> Usage {
 fn max_cost_sums_fallback_chain() {
     let t = committed();
     let req = request(OPUS, "hello", 1_000, &[HAIKU]);
-    let bytes = u64::try_from(serde_json::to_vec(&req).unwrap().len()).unwrap();
-    // Opus: bytes × max(4, 8) + 1000 × 20. Haiku top tier: bytes × max(0.5, 1.0) + 1000 × 2.5.
-    let expected = bytes * 8 + 20_000 + bytes + 2_500;
-    assert_eq!(t.max_cost(&req).unwrap(), MicroUsd(expected));
+    let b = bytes(&req);
+    // Opus: bytes × max(4, 8) + 1000 × 20. Haiku (max over tiers): bytes × 1.0 + 1000 × 2.5.
+    assert_eq!(
+        t.max_cost(&req).unwrap(),
+        MicroUsd(b * 8 + 20_000 + b + 2_500)
+    );
 
     // Without the fallback only the requested model is counted.
     let solo = request(OPUS, "hello", 1_000, &[]);
-    let solo_bytes = u64::try_from(serde_json::to_vec(&solo).unwrap().len()).unwrap();
     assert_eq!(
         t.max_cost(&solo).unwrap(),
-        MicroUsd(solo_bytes * 8 + 20_000)
+        MicroUsd(bytes(&solo) * 8 + 20_000)
     );
-    // Haiku is priced at its highest tier even for a tiny prompt.
+    // Haiku is priced at its dearest tier even for a tiny prompt.
     let h = request(HAIKU, "hi", 2, &[]);
-    let h_bytes = u64::try_from(serde_json::to_vec(&h).unwrap().len()).unwrap();
-    assert_eq!(t.max_cost(&h).unwrap(), MicroUsd(h_bytes + 5));
+    assert_eq!(t.max_cost(&h).unwrap(), MicroUsd(bytes(&h) + 5));
+
+    // The request type cannot ask for non-standard pricing.
+    let wire = serde_json::to_value(&req).unwrap();
+    for (field, _) in MODIFIER_FIELDS {
+        assert!(wire.get(field).is_none(), "{field}");
+    }
 }
 
 #[test]
-fn unknown_model_is_an_error() {
+fn max_cost_takes_the_max_over_components_and_tiers() {
+    let req = |max_tokens| request("m", "hello", max_tokens, &[]);
+    let b = bytes(&req(10));
+    // cache_read is the dearest prompt rate.
+    let t = table(&[("\"inf\"", "1", "2", "9", "3", "4")]);
+    assert_eq!(t.max_cost(&req(10)).unwrap(), MicroUsd(b * 9 + 20));
+    // cache_write_5m is the dearest prompt rate.
+    let t = table(&[("\"inf\"", "1", "2", "3", "7", "4")]);
+    assert_eq!(t.max_cost(&req(10)).unwrap(), MicroUsd(b * 7 + 20));
+    // Non-monotonic: tier 1 is dearer than the "inf" tier, in prompt and output.
+    let t = table(&[
+        ("100", "6", "30", "1", "1", "1"),
+        ("\"inf\"", "1", "2", "1", "1", "2"),
+    ]);
+    assert_eq!(t.max_cost(&req(10)).unwrap(), MicroUsd(b * 6 + 300));
+    // Fractional rates round up once: bytes × 0.5 + 3 × 0.5.
+    let t = table(&[("\"inf\"", "0.5", "0.5", "0", "0", "0")]);
+    assert_eq!(
+        t.max_cost(&req(3)).unwrap(),
+        MicroUsd((bytes(&req(3)) + 3).div_ceil(2))
+    );
+}
+
+#[test]
+fn max_cost_counts_opaque_thinking_blocks() {
     let t = committed();
-    let unknown = |e: PricingError| match e {
-        PricingError::UnknownModel(m) => m,
+    let r = fixture("thinking_text");
+    let mut req = request(OPUS, "q", 1_000, &[]);
+    req.messages.push(Message {
+        role: MessageRole::Assistant,
+        content: r.content.iter().map(ContentBlock::to_input).collect(),
+    });
+    req.messages.push(Message::user("next"));
+    let b = bytes(&req);
+    // One thinking + one redacted_thinking block: 2 × max_tokens extra prompt tokens.
+    assert_eq!(
+        t.max_cost(&req).unwrap(),
+        MicroUsd((b + 2 * 1_000) * 8 + 1_000 * 20)
+    );
+    // Overridden per block in the table.
+    let t = PriceTable::from_toml_str(&format!("opaque_block_tokens = 50\n{COMMITTED}")).unwrap();
+    assert_eq!(
+        t.max_cost(&req).unwrap(),
+        MicroUsd((b + 2 * 50) * 8 + 1_000 * 20)
+    );
+}
+
+#[test]
+fn unknown_model_is_priced_at_the_dearest_rates_and_flagged() {
+    // Dearest over every model, tier and component: input 5 (b), output 9 (a tier 1),
+    // read 0.5 (a top), 5m 6 (b), 1h 7 (a tier 1).
+    let t = PriceTable::from_toml_str(
+        "[[models.a.tiers]]\nmax_prompt_tokens = 10\ninput = 1\noutput = 9\ncache_read = 0.1\n\
+         cache_write_5m = 1\ncache_write_1h = 7\n\
+         [[models.a.tiers]]\nmax_prompt_tokens = \"inf\"\ninput = 1\noutput = 1\n\
+         cache_read = 0.5\ncache_write_5m = 1\ncache_write_1h = 1\n\
+         [[models.b.tiers]]\nmax_prompt_tokens = \"inf\"\ninput = 5\noutput = 2\n\
+         cache_read = 0.2\ncache_write_5m = 6\ncache_write_1h = 2\n",
+    )
+    .unwrap();
+    let mtok = 1_000_000;
+    let all = json!({"input_tokens": mtok, "output_tokens": mtok, "cache_read_input_tokens": mtok,
+        "cache_creation_input_tokens": 2 * mtok,
+        "cache_creation": {"ephemeral_5m_input_tokens": mtok, "ephemeral_1h_input_tokens": mtok}});
+    let dearest = 5_000_000 + 9_000_000 + 500_000 + 6_000_000 + 7_000_000;
+
+    // Unknown top-level served model.
+    let c = t.cost(&usage(all.clone()), "gpt-x");
+    assert_eq!(c.total(), MicroUsd(dearest));
+    assert_eq!(c.unknown_models(), ["gpt-x"]);
+
+    // Unknown iteration model next to a known one.
+    let mut it = all.clone();
+    it["type"] = json!("fallback_message");
+    it["model"] = json!("gpt-x");
+    let u = json!({"input_tokens": 0, "output_tokens": 0, "iterations": [
+        {"type": "message", "model": "b", "input_tokens": 1, "output_tokens": 0}, it]});
+    let c = t.cost(&usage(u), "b");
+    assert_eq!(c.by_model()["gpt-x"], MicroUsd(dearest));
+    assert_eq!(c.by_model()["b"], MicroUsd(5));
+    assert_eq!(c.unknown_models(), ["gpt-x"]);
+
+    // The committed fallback fixture: Sonnet is not priced, so Opus rates (dearest) apply.
+    let f = fixture("fallback");
+    let c = committed().cost(&f.usage, &f.model);
+    assert_eq!(c.unknown_models(), [SONNET]);
+    assert_eq!(c.by_model()[SONNET], MicroUsd(40 * 4 + 30 * 20 + 2)); // 10 × 0.20 read
+}
+
+#[test]
+fn max_cost_rejects_any_unknown_model_up_front() {
+    let t = committed();
+    let unknown = |req: &MessagesRequest| match t.max_cost(req) {
+        Err(PricingError::UnknownModel(m)) => m,
         other => panic!("expected UnknownModel, got {other:?}"),
     };
-    let u = usage(json!({"input_tokens": 1, "output_tokens": 1}));
-    assert_eq!(unknown(t.cost(&u, "gpt-x").unwrap_err()), "gpt-x");
-    // An iteration served by an unpriced model.
-    let f = fixture("fallback");
-    assert_eq!(unknown(t.cost(&f.usage, &f.model).unwrap_err()), SONNET);
-    // Requested model and fallback model in max_cost.
-    let req = request("gpt-x", "hi", 10, &[]);
-    assert_eq!(unknown(t.max_cost(&req).unwrap_err()), "gpt-x");
-    let req = request(OPUS, "hi", 10, &[SONNET]);
-    assert_eq!(unknown(t.max_cost(&req).unwrap_err()), SONNET);
+    assert_eq!(unknown(&request("gpt-x", "hi", 10, &[])), "gpt-x");
+    assert_eq!(unknown(&request(OPUS, "hi", 10, &[SONNET])), SONNET);
+    assert_eq!(unknown(&request(OPUS, "hi", 10, &[HAIKU, "x", "y"])), "x");
 }
 
 #[test]
-fn price_affecting_usage_fields_are_refused() {
+fn nonstandard_usage_is_priced_with_multipliers_and_flagged() {
     let t = committed();
-    let refused = |u: Value| {
-        matches!(
-            t.cost(&usage(u), OPUS),
-            Err(PricingError::UnsupportedUsage { .. })
-        )
-    };
-    let base = |extra: Value| {
-        let mut u = json!({"input_tokens": 1, "output_tokens": 1});
+    let base = json!({"input_tokens": 1_000_000, "output_tokens": 0}); // 4 000 000 µ$
+    let with = |extra: Value| {
+        let mut u = base.clone();
         u.as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
-        u
+        t.cost(&usage(u), OPUS)
     };
-    assert!(refused(base(json!({"service_tier": "batch"}))));
-    assert!(refused(base(json!({"service_tier": "priority"}))));
-    assert!(refused(base(json!({"service_tier": null}))));
-    assert!(refused(base(json!({"speed": "fast"}))));
-    assert!(!refused(base(json!({"service_tier": "standard"}))));
-    assert!(!refused(base(
-        json!({"speed": "standard", "inference_geo": "us"})
-    )));
-    // Inside an iteration too.
-    let it = json!({"input_tokens": 0, "output_tokens": 0, "iterations": [
-        {"type": "message", "model": OPUS, "input_tokens": 1, "output_tokens": 1,
-         "service_tier": "batch"}]});
-    assert!(refused(it));
+    // US-only inference reported by the response (the request never sets it): × 1.1.
+    let c = with(json!({"inference_geo": "us"}));
+    assert_eq!(c.total(), MicroUsd(4_400_000));
+    assert_eq!(c.nonstandard(), ["inference_geo=us"]);
+    // Unknown service tier: fallback multiplier (2.0).
+    let c = with(json!({"service_tier": "priority"}));
+    assert_eq!(c.total(), MicroUsd(8_000_000));
+    assert_eq!(c.nonstandard(), ["service_tier=priority"]);
+    // Non-string values are non-standard too.
+    assert_eq!(
+        with(json!({"service_tier": null})).nonstandard(),
+        ["service_tier=null"]
+    );
+    // Fast mode, case-insensitive: × 2.0. Combined with US-only: × 2.2.
+    let c = with(json!({"speed": "FAST"}));
+    assert_eq!(c.total(), MicroUsd(8_000_000));
+    assert_eq!(c.nonstandard(), ["speed=fast"]);
+    let c = with(json!({"speed": "fast", "inference_geo": "US"}));
+    assert_eq!(c.total(), MicroUsd(8_800_000));
+    // Standard values (any case) and unrelated fields: no multiplier, not flagged.
+    let c = with(
+        json!({"service_tier": "standard", "inference_geo": "Global",
+        "speed": "standard", "other": 1}),
+    );
+    assert_eq!(c.total(), MicroUsd(4_000_000));
+    assert_eq!(c.nonstandard(), [] as [String; 0]);
+    // Per iteration, falling back to the top-level value; rounded up once per attempt.
+    let u = json!({"input_tokens": 0, "output_tokens": 0, "inference_geo": "us", "iterations": [
+        {"type": "message", "model": OPUS, "input_tokens": 1, "output_tokens": 0},
+        {"type": "message", "model": OPUS, "input_tokens": 1, "output_tokens": 0,
+         "inference_geo": "global"}]});
+    assert_eq!(cost(&t, OPUS, u), 5 + 4); // 4.4 → 5, then 4
+    // Configured multipliers and an explicit fallback.
+    let t = PriceTable::from_toml_str(&format!(
+        "[modifiers]\nservice_tier_batch = 1.5\nfallback_multiplier = 3\n\n{TEST_SONNET}"
+    ))
+    .unwrap();
+    let c = |tier: &str| {
+        let u = json!({"input_tokens": 1_000_000, "output_tokens": 0, "service_tier": tier});
+        cost(&t, SONNET, u)
+    };
+    assert_eq!(c("batch"), 4_500_000);
+    assert_eq!(c("flex"), 9_000_000);
 }
 
 #[test]
@@ -381,39 +529,92 @@ fn rejects_invalid_tables() {
         );
     };
     assert!(PriceTable::from_toml_str(&tier("\"inf\"", "1.0")).is_ok());
+    assert!(PriceTable::from_toml_str(&tier("\"inf\"", "4")).is_ok());
+    assert!(PriceTable::from_toml_str(&tier("\"inf\"", "1_000.000_001")).is_ok());
     // Descending and equal thresholds.
     invalid(&(tier("200", "1.0") + &tier("100", "1.0") + &tier("\"inf\"", "1.0")));
     invalid(&(tier("100", "1.0") + &tier("100", "1.0") + &tier("\"inf\"", "1.0")));
-    // Negative, NaN, infinite and sub-micro-dollar prices.
-    invalid(&tier("\"inf\"", "-1.0"));
-    invalid(&tier("\"inf\"", "nan"));
-    invalid(&tier("\"inf\"", "inf"));
-    invalid(&tier("\"inf\"", "0.0000001"));
-    // No "inf" tier, "inf" not last, wrong spelling, no tiers at all.
+    // Negative, NaN, infinite, exponent, string, too large and sub-micro-dollar prices.
+    for bad in [
+        "-1.0",
+        "nan",
+        "inf",
+        "1e3",
+        "\"4.0\"",
+        "1000000.0",
+        "0.0000001",
+        "4.0000004",
+        "0.1250001",
+    ] {
+        invalid(&tier("\"inf\"", bad));
+    }
+    // No "inf" tier, "inf" not last, wrong spelling, no tiers, no models at all.
     invalid(&tier("100", "1.0"));
     invalid(&(tier("\"inf\"", "1.0") + &tier("100", "1.0")));
     invalid(&tier("\"infinity\"", "1.0"));
     invalid("[models.m]\ntiers = []\n");
+    invalid("");
     // Unknown and missing fields, malformed TOML.
     invalid(&(tier("\"inf\"", "1.0") + "batch = 0.5\n"));
     invalid("[[models.m.tiers]]\nmax_prompt_tokens = \"inf\"\ninput = 1.0\n");
     invalid("[[models.m.tiers]");
+    // Modifiers: below 1, unknown field, fallback below 2 or below another multiplier.
+    let m = |mods: &str| format!("[modifiers]\n{mods}\n{}", tier("\"inf\"", "1.0"));
+    assert!(PriceTable::from_toml_str(&m("speed_fast = 2.5\nfallback_multiplier = 2.5")).is_ok());
+    invalid(&m("speed_fast = 0.5"));
+    invalid(&m("color_red = 1.5"));
+    invalid(&m("speed_ = 1.5"));
+    invalid(&m("fallback_multiplier = 1.5"));
+    invalid(&m("speed_fast = 3.0\nfallback_multiplier = 2.5"));
 }
 
 #[test]
-fn load_reports_the_path_and_honours_the_env_override() {
+fn load_errors_name_the_file_and_env_overrides_bundled() {
     let missing = "/nonexistent/arc/prices.toml";
     let err = PriceTable::load(missing).unwrap_err();
+    assert!(matches!(err, PricingError::Read { .. }));
     assert!(err.to_string().contains(missing), "{err}");
 
-    assert_eq!(prices_path(|_| None), PathBuf::from("config/prices.toml"));
-    let set = |k: &str| (k == "ARC_PRICES_PATH").then(|| "/etc/p.toml".to_owned());
-    assert_eq!(prices_path(set), PathBuf::from("/etc/p.toml"));
+    let dir = std::env::temp_dir().join(format!("arc-pricing-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (bad_toml, bad_rule) = (dir.join("syntax.toml"), dir.join("rule.toml"));
+    std::fs::write(&bad_toml, "[[models").unwrap();
+    std::fs::write(&bad_rule, "[[models.m.tiers]]\nmax_prompt_tokens = 1\ninput = 1\noutput = 1\ncache_read = 1\ncache_write_5m = 1\ncache_write_1h = 1\n").unwrap();
+    for path in [&bad_toml, &bad_rule] {
+        let err = PriceTable::load(path).unwrap_err();
+        assert!(
+            err.to_string().contains(&path.display().to_string()),
+            "{err}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    assert_eq!(PriceTable::from_env(|_| None).unwrap(), committed());
+    assert_eq!(
+        PriceTable::from_env(|_| Some(" ".into())).unwrap(),
+        committed()
+    );
+    let set = |k: &str| (k == "ARC_PRICES_PATH").then(|| missing.to_owned());
+    assert!(matches!(
+        PriceTable::from_env(set),
+        Err(PricingError::Read { .. })
+    ));
 }
 
 #[test]
-fn micro_usd_displays_as_dollars() {
+fn money_api() {
     assert_eq!(MicroUsd(0).to_string(), "$0.000000");
     assert_eq!(MicroUsd(733).to_string(), "$0.000733");
     assert_eq!(MicroUsd(12_345_678).to_string(), "$12.345678");
+    assert_eq!(format!("{:>12}|", MicroUsd(1)), "   $0.000001|");
+    assert_eq!(MicroUsd(5) + MicroUsd(u64::MAX), MicroUsd(u64::MAX));
+    assert_eq!(MicroUsd(3).saturating_sub(MicroUsd(5)), MicroUsd::ZERO);
+    assert_eq!(MicroUsd(5).checked_sub(MicroUsd(3)), Some(MicroUsd(2)));
+    assert_eq!(MicroUsd(3).checked_sub(MicroUsd(5)), None);
+    assert_eq!(
+        [MicroUsd(1), MicroUsd(2)].into_iter().sum::<MicroUsd>(),
+        MicroUsd(3)
+    );
+    let c = committed().cost(&usage(json!({"input_tokens": 1, "output_tokens": 0})), OPUS);
+    assert_eq!(c.to_string(), "$0.000004");
 }

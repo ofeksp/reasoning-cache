@@ -1,36 +1,39 @@
 //! Model prices, the actual cost of a call from its `usage`, and a conservative maximum
-//! cost of a request before it is sent (spec M2/02; D14–D16).
+//! cost of a request before it is sent (spec M2/02; D14–D16, D24).
 //!
 //! Feeds the paper's Build× / Savings× cost reporting (§3.4, evaluation) and the budget
 //! guard (`docs/ARCHITECTURE.md#budget-guard-m2`). Prices come from `config/prices.toml`,
-//! never from code. Money is integer micro-dollars ([`MicroUsd`]); each attempt's cost is
-//! rounded **up** to the next micro-dollar.
+//! never from code. Money is integer micro-dollars ([`MicroUsd`]); rates are exact integer
+//! micro-dollars per million tokens, and each attempt's cost is rounded **up** once.
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io;
+use std::iter::Sum;
+use std::ops::Add;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::{Map, Value};
+use toml::Spanned;
 
-use crate::wire::{MessagesRequest, Usage, UsageIteration};
+use crate::wire::{InputBlock, MessagesRequest, Usage, UsageIteration};
 
-/// Environment variable that overrides the price table path.
+/// Environment variable naming a price table file that replaces the bundled one.
 pub const PRICES_PATH_ENV: &str = "ARC_PRICES_PATH";
-/// Default price table path, relative to the working directory.
-pub const DEFAULT_PRICES_PATH: &str = "config/prices.toml";
-
-/// Rates are stored per million tokens in micro-dollars, so a token count times a rate is in
-/// millionths of a micro-dollar.
+/// `config/prices.toml`, compiled in.
+const BUNDLED: &str = include_str!("../../../config/prices.toml");
+/// One micro-dollar per million tokens, and the 1.0 of a multiplier, in their own units.
 const SCALE: u128 = 1_000_000;
-
-/// Where to load the price table from: `ARC_PRICES_PATH` if set and non-blank, else
-/// [`DEFAULT_PRICES_PATH`]. Pass `|k| std::env::var(k).ok()` in production.
-pub fn prices_path(lookup: impl Fn(&str) -> Option<String>) -> PathBuf {
-    lookup(PRICES_PATH_ENV)
-        .filter(|p| !p.trim().is_empty())
-        .map_or_else(|| PathBuf::from(DEFAULT_PRICES_PATH), PathBuf::from)
-}
+/// Price-affecting `usage` fields and their standard values. Anything else is non-standard.
+const MODIFIER_FIELDS: [(&str, &str); 3] = [
+    ("service_tier", "standard"),
+    ("inference_geo", "global"),
+    ("speed", "standard"),
+];
+/// Smallest allowed fallback multiplier for an unknown non-standard value.
+const MIN_FALLBACK: u64 = 2_000_000;
 
 /// An amount of US dollars in integer micro-dollars (1 = $0.000001). Displays as dollars.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -46,71 +49,124 @@ impl MicroUsd {
         Self(self.0.saturating_add(other.0))
     }
 
-    /// Round `scaled` millionths of a micro-dollar up to whole micro-dollars.
-    fn ceil_from_scaled(scaled: u128) -> Self {
-        Self(u64::try_from(scaled.div_ceil(SCALE)).unwrap_or(u64::MAX))
+    /// Difference that sticks at zero.
+    #[must_use]
+    pub const fn saturating_sub(self, other: Self) -> Self {
+        Self(self.0.saturating_sub(other.0))
+    }
+
+    /// Difference, or `None` if `other` is larger.
+    pub fn checked_sub(self, other: Self) -> Option<Self> {
+        self.0.checked_sub(other.0).map(Self)
+    }
+
+    /// `num / den` micro-dollars, rounded **up**; saturates at `u64::MAX`.
+    fn ceil_div(num: u128, den: u128) -> Self {
+        Self(u64::try_from(num.div_ceil(den)).unwrap_or(u64::MAX))
+    }
+}
+
+/// Saturating, like [`MicroUsd::saturating_add`]: a cost or bound never wraps.
+impl Add for MicroUsd {
+    type Output = Self;
+    fn add(self, other: Self) -> Self {
+        self.saturating_add(other)
+    }
+}
+
+impl Sum for MicroUsd {
+    fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
+        iter.fold(Self::ZERO, Add::add)
     }
 }
 
 impl fmt::Display for MicroUsd {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "${}.{:06}", self.0 / 1_000_000, self.0 % 1_000_000)
+        f.pad(&format!(
+            "${}.{:06}",
+            self.0 / 1_000_000,
+            self.0 % 1_000_000
+        ))
     }
 }
 
 /// The actual cost of one call, with a per-model breakdown (D16).
+///
+/// Never zero for a billed call and never an error: an unknown model is priced at the
+/// table's dearest rates and listed in [`CallCost::unknown_models`]; a non-standard
+/// service tier, inference geo or speed is priced with its multiplier and listed in
+/// [`CallCost::nonstandard`]. The budget guard records the cost, then stops the run if
+/// either list is non-empty.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CallCost {
-    /// Sum over all attempts.
-    pub total: MicroUsd,
-    /// Cost per model that ran an attempt; several attempts on one model are summed.
-    pub by_model: BTreeMap<String, MicroUsd>,
+    total: MicroUsd,
+    by_model: BTreeMap<String, MicroUsd>,
+    unknown_models: Vec<String>,
+    nonstandard: Vec<String>,
 }
 
 impl CallCost {
-    fn add(&mut self, model: &str, cost: MicroUsd) {
-        self.total = self.total.saturating_add(cost);
-        let entry = self.by_model.entry(model.to_owned()).or_default();
-        *entry = entry.saturating_add(cost);
+    /// Sum over all attempts.
+    pub fn total(&self) -> MicroUsd {
+        self.total
+    }
+    /// Cost per model that ran an attempt; several attempts on one model are summed.
+    pub fn by_model(&self) -> &BTreeMap<String, MicroUsd> {
+        &self.by_model
+    }
+    /// Models missing from the price table, priced at its dearest rates.
+    pub fn unknown_models(&self) -> &[String] {
+        &self.unknown_models
+    }
+    /// Non-standard usage fields that were priced with a multiplier, as `field=value`.
+    pub fn nonstandard(&self) -> &[String] {
+        &self.nonstandard
     }
 }
 
-/// Why a cost could not be computed or a price table could not be loaded.
+impl fmt::Display for CallCost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.total.fmt(f)
+    }
+}
+
+/// Why a cost bound could not be computed or a price table could not be loaded.
 #[derive(Debug, thiserror::Error)]
 pub enum PricingError {
-    /// The model is not in the price table. Never priced at zero.
+    /// A model in the request is not in the price table. Never priced at zero.
     #[error("no price for model `{0}`")]
     UnknownModel(String),
-    /// The usage reports a price-affecting mode this table does not model (batch,
-    /// priority, fast). Refused rather than priced at standard rates.
-    #[error("usage has `{key}` = {value}; only standard-tier pricing is modelled")]
-    UnsupportedUsage {
-        /// Field name, e.g. `service_tier`.
-        key: &'static str,
-        /// Field value as JSON.
-        value: String,
-    },
     /// The price table file could not be read.
-    #[error("cannot read price table {}: {source}", path.display())]
+    #[error("cannot read price table {}", path.display())]
     Read {
         /// Path that was read.
         path: PathBuf,
         /// I/O error.
-        source: std::io::Error,
+        source: io::Error,
     },
     /// The price table is not valid TOML or does not match the schema.
-    #[error("cannot parse price table: {0}")]
-    Parse(#[from] toml::de::Error),
-    /// The price table parsed but breaks a rule (tier order, `inf` tier, prices).
-    #[error("invalid price table: {0}")]
-    Invalid(String),
+    #[error("cannot parse price table {origin}")]
+    Parse {
+        /// File path, or where the text came from.
+        origin: String,
+        /// TOML error.
+        source: toml::de::Error,
+    },
+    /// The price table parsed but breaks a rule (tiers, prices, multipliers).
+    #[error("invalid price table {origin}: {reason}")]
+    Invalid {
+        /// File path, or where the text came from.
+        origin: String,
+        /// What is wrong.
+        reason: String,
+    },
     /// The request could not be serialised to measure its size.
-    #[error("cannot serialise request: {0}")]
-    Serialize(#[from] serde_json::Error),
+    #[error("cannot serialise request")]
+    Serialize(#[source] serde_json::Error),
 }
 
-/// Per-MTok rates of one tier, in micro-dollars.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Rates of one tier, in micro-dollars per million tokens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Rates {
     input: u64,
     output: u64,
@@ -119,31 +175,52 @@ struct Rates {
     cache_write_1h: u64,
 }
 
-/// Prices of one model: tiers below the top, then the open-ended (`"inf"`) top tier.
+impl Rates {
+    /// Component-wise maximum.
+    fn max(self, o: Self) -> Self {
+        Self {
+            input: self.input.max(o.input),
+            output: self.output.max(o.output),
+            cache_read: self.cache_read.max(o.cache_read),
+            cache_write_5m: self.cache_write_5m.max(o.cache_write_5m),
+            cache_write_1h: self.cache_write_1h.max(o.cache_write_1h),
+        }
+    }
+    /// Dearest rate any prompt token can be billed at.
+    fn prompt(self) -> u64 {
+        self.input
+            .max(self.cache_read)
+            .max(self.cache_write_5m)
+            .max(self.cache_write_1h)
+    }
+}
+
+/// Prices of one model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ModelPrices {
     /// `(max_prompt_tokens, rates)`, strictly ascending thresholds.
     bounded: Vec<(u64, Rates)>,
     /// The `"inf"` tier.
     top: Rates,
+    /// Component-wise maximum over every tier (D14).
+    ceiling: Rates,
 }
 
 impl ModelPrices {
     /// Tier for a call with `prompt` prompt tokens: the first whose threshold is ≥ it (D15).
-    fn tier(&self, prompt: u64) -> &Rates {
+    fn tier(&self, prompt: u64) -> Rates {
         self.bounded
             .iter()
             .find(|(max, _)| prompt <= *max)
-            .map_or(&self.top, |(_, r)| r)
+            .map_or(self.top, |(_, r)| *r)
     }
 }
 
-/// Token counts of one attempt, cache writes already split by TTL.
+/// Token counts of one attempt; cache writes as `(5m, 1h)` from the wire accessors.
 struct Tokens {
     input: u64,
     output: u64,
     cache_read: u64,
-    /// `(5m, 1h)` cache writes.
     cache_write: (u64, u64),
 }
 
@@ -156,7 +233,6 @@ impl Tokens {
             cache_write: u.cache_write_split(),
         }
     }
-
     fn of_iteration(it: &UsageIteration) -> Self {
         Self {
             input: it.input_tokens,
@@ -165,7 +241,6 @@ impl Tokens {
             cache_write: it.cache_write_split(),
         }
     }
-
     /// Prompt tokens for tier selection: input + cache writes + cache reads (D15).
     fn prompt(&self) -> u64 {
         self.input
@@ -179,9 +254,31 @@ impl Tokens {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PriceTable {
     models: BTreeMap<String, ModelPrices>,
+    /// Component-wise maximum over every model and tier: prices unknown models.
+    dearest: Rates,
+    /// Prompt tokens charged per opaque thinking block in `max_cost`; `None` = `max_tokens`.
+    opaque_block_tokens: Option<u64>,
+    /// `"<field>_<value>"` → multiplier in millionths.
+    multipliers: BTreeMap<String, u64>,
+    /// Multiplier in millionths for a non-standard value not in `multipliers`.
+    fallback_multiplier: u64,
 }
 
 impl PriceTable {
+    /// The table compiled in from `config/prices.toml`.
+    pub fn bundled() -> Result<Self, PricingError> {
+        Self::parse(BUNDLED, "config/prices.toml (bundled)")
+    }
+
+    /// The file named by `ARC_PRICES_PATH` if set and non-blank, else [`Self::bundled`].
+    /// Pass `|k| std::env::var(k).ok()` in production.
+    pub fn from_env(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, PricingError> {
+        match lookup(PRICES_PATH_ENV).filter(|p| !p.trim().is_empty()) {
+            Some(path) => Self::load(path),
+            None => Self::bundled(),
+        }
+    }
+
     /// Read and validate a price table file.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, PricingError> {
         let path = path.as_ref();
@@ -189,41 +286,108 @@ impl PriceTable {
             path: path.to_owned(),
             source,
         })?;
-        Self::from_toml_str(&text)
+        Self::parse(&text, &path.display().to_string())
     }
 
-    /// Parse and validate a price table: every model has tiers, thresholds strictly
-    /// ascend, exactly the last tier is `"inf"`, and prices are finite, non-negative and
-    /// whole micro-dollars per million tokens.
+    /// Parse and validate a price table given as text.
     pub fn from_toml_str(text: &str) -> Result<Self, PricingError> {
-        let raw: RawTable = toml::from_str(text)?;
+        Self::parse(text, "<string>")
+    }
+
+    /// Validation: at least one model; every model has strictly ascending thresholds and
+    /// exactly one `"inf"` tier, last; every price and multiplier is a plain decimal
+    /// literal with at most six decimals (checked on the TOML text, not an `f64`);
+    /// multipliers ≥ 1, keys `<field>_<value>`; `fallback_multiplier` ≥ 2 and ≥ the rest.
+    fn parse(text: &str, origin: &str) -> Result<Self, PricingError> {
+        let invalid = |reason: String| PricingError::Invalid {
+            origin: origin.to_owned(),
+            reason,
+        };
+        let raw: RawTable = toml::from_str(text).map_err(|source| PricingError::Parse {
+            origin: origin.to_owned(),
+            source,
+        })?;
+        let micros = |field: &str, v: &Spanned<IgnoredAny>| {
+            let token = text.get(v.span()).unwrap_or_default();
+            decimal_micros(token).ok_or_else(|| {
+                invalid(format!(
+                    "{field} = {token}: expected a plain decimal ≥ 0 (< 1e6, ≤ 6 decimals)"
+                ))
+            })
+        };
         let mut models = BTreeMap::new();
-        for (name, model) in raw.models {
-            let invalid = |why: &str| PricingError::Invalid(format!("model `{name}`: {why}"));
-            let mut tiers = model.tiers.into_iter();
+        let mut dearest = Rates::default();
+        for (name, model) in &raw.models {
+            let bad = |why: &str| invalid(format!("model `{name}`: {why}"));
             let mut bounded: Vec<(u64, Rates)> = Vec::new();
-            let top = loop {
-                let Some(tier) = tiers.next() else {
-                    return Err(invalid("no tier with max_prompt_tokens = \"inf\""));
-                };
-                let rates = tier.rates().map_err(|why| invalid(&why))?;
-                match tier.max_prompt_tokens {
-                    Threshold::Inf(ref s) if s == "inf" => break rates,
-                    Threshold::Inf(s) => return Err(invalid(&format!("bad threshold {s:?}"))),
-                    Threshold::Tokens(max) => {
-                        if bounded.last().is_some_and(|(prev, _)| *prev >= max) {
-                            return Err(invalid("max_prompt_tokens must strictly ascend"));
-                        }
-                        bounded.push((max, rates));
-                    }
+            let mut top = None;
+            for tier in &model.tiers {
+                if top.is_some() {
+                    return Err(bad("the \"inf\" tier must be last"));
                 }
-            };
-            if tiers.next().is_some() {
-                return Err(invalid("the \"inf\" tier must be last"));
+                let rates = Rates {
+                    input: micros("input", &tier.input)?,
+                    output: micros("output", &tier.output)?,
+                    cache_read: micros("cache_read", &tier.cache_read)?,
+                    cache_write_5m: micros("cache_write_5m", &tier.cache_write_5m)?,
+                    cache_write_1h: micros("cache_write_1h", &tier.cache_write_1h)?,
+                };
+                match &tier.max_prompt_tokens {
+                    Threshold::Inf(s) if s == "inf" => top = Some(rates),
+                    Threshold::Inf(s) => return Err(bad(&format!("bad threshold {s:?}"))),
+                    Threshold::Tokens(max) if bounded.last().is_some_and(|(p, _)| p >= max) => {
+                        return Err(bad("max_prompt_tokens must strictly ascend"));
+                    }
+                    Threshold::Tokens(max) => bounded.push((*max, rates)),
+                }
             }
-            models.insert(name, ModelPrices { bounded, top });
+            let top = top.ok_or_else(|| bad("no tier with max_prompt_tokens = \"inf\""))?;
+            let ceiling = bounded.iter().fold(top, |c, (_, r)| c.max(*r));
+            dearest = dearest.max(ceiling);
+            models.insert(
+                name.clone(),
+                ModelPrices {
+                    bounded,
+                    top,
+                    ceiling,
+                },
+            );
         }
-        Ok(Self { models })
+        if models.is_empty() {
+            return Err(invalid("no models".into()));
+        }
+        let mut multipliers = BTreeMap::new();
+        let mut fallback = None;
+        for (key, v) in &raw.modifiers {
+            let m = micros(key, v)?;
+            if m < 1_000_000 {
+                return Err(invalid(format!("{key}: a multiplier must be ≥ 1")));
+            }
+            let known = MODIFIER_FIELDS.iter().any(|(f, _)| {
+                key.strip_prefix(f)
+                    .and_then(|r| r.strip_prefix('_'))
+                    .is_some_and(|v| !v.is_empty())
+            });
+            match key.as_str() {
+                "fallback_multiplier" => fallback = Some(m),
+                _ if known => drop(multipliers.insert(key.clone(), m)),
+                _ => return Err(invalid(format!("unknown modifier `{key}`"))),
+            }
+        }
+        let largest = multipliers.values().copied().max().unwrap_or(0);
+        let fallback_multiplier = fallback.unwrap_or(largest.max(MIN_FALLBACK));
+        if fallback_multiplier < largest.max(MIN_FALLBACK) {
+            return Err(invalid(
+                "fallback_multiplier must be ≥ 2 and ≥ every other multiplier".into(),
+            ));
+        }
+        Ok(Self {
+            models,
+            dearest,
+            opaque_block_tokens: raw.opaque_block_tokens,
+            multipliers,
+            fallback_multiplier,
+        })
     }
 
     fn model(&self, model: &str) -> Result<&ModelPrices, PricingError> {
@@ -232,103 +396,184 @@ impl PriceTable {
             .ok_or_else(|| PricingError::UnknownModel(model.to_owned()))
     }
 
-    /// Actual cost of a call from its `usage` (D16).
+    /// Actual cost of a call from its `usage` (D16). Never fails and never prices at zero.
     ///
     /// With non-empty `usage.iterations`, each attempt is priced at the model that ran it
     /// and the top-level counts are ignored; refused attempts are counted like any other
     /// (conservative, even where the API does not bill them). Otherwise the top-level
     /// usage is priced at `served_model` (the response's `model`). Each attempt is billed
     /// entirely at the tier its own prompt size selects (D15); cache writes use
-    /// [`Usage::cache_write_split`]. Usage reporting a non-standard service tier or fast
-    /// mode is refused with [`PricingError::UnsupportedUsage`].
-    pub fn cost(&self, usage: &Usage, served_model: &str) -> Result<CallCost, PricingError> {
-        check_standard(&usage.extra)?;
+    /// [`Usage::cache_write_split`]. Then the multipliers for its non-standard
+    /// `service_tier` / `inference_geo` / `speed` (the iteration's own value, else the
+    /// top-level one) apply to the whole attempt. See [`CallCost`] for what is flagged.
+    pub fn cost(&self, usage: &Usage, served_model: &str) -> CallCost {
         let mut cost = CallCost::default();
         match usage.iterations.as_deref() {
             Some(iterations) if !iterations.is_empty() => {
                 for it in iterations {
-                    check_standard(&it.extra)?;
-                    cost.add(
-                        &it.model,
-                        self.attempt(&it.model, &Tokens::of_iteration(it))?,
-                    );
+                    let t = Tokens::of_iteration(it);
+                    self.attempt(&mut cost, &it.model, &t, [&it.extra, &usage.extra]);
                 }
             }
-            _ => cost.add(
-                served_model,
-                self.attempt(served_model, &Tokens::of_usage(usage))?,
-            ),
+            _ => {
+                let t = Tokens::of_usage(usage);
+                self.attempt(&mut cost, served_model, &t, [&usage.extra, &usage.extra]);
+            }
         }
-        Ok(cost)
+        cost
     }
 
-    fn attempt(&self, model: &str, t: &Tokens) -> Result<MicroUsd, PricingError> {
-        let r = self.model(model)?.tier(t.prompt());
-        Ok(MicroUsd::ceil_from_scaled(
-            mul(t.input, r.input)
-                + mul(t.output, r.output)
-                + mul(t.cache_read, r.cache_read)
-                + mul(t.cache_write.0, r.cache_write_5m)
-                + mul(t.cache_write.1, r.cache_write_1h),
-        ))
+    /// Price one attempt into `cost`. `extras` is `[own, top-level]` usage fields.
+    fn attempt(
+        &self,
+        cost: &mut CallCost,
+        model: &str,
+        t: &Tokens,
+        extras: [&Map<String, Value>; 2],
+    ) {
+        let rates = self.models.get(model).map_or_else(
+            || {
+                push_unique(&mut cost.unknown_models, model.to_owned());
+                self.dearest
+            },
+            |m| m.tier(t.prompt()),
+        );
+        let mut num = [
+            (t.input, rates.input),
+            (t.output, rates.output),
+            (t.cache_read, rates.cache_read),
+            (t.cache_write.0, rates.cache_write_5m),
+            (t.cache_write.1, rates.cache_write_1h),
+        ]
+        .into_iter()
+        .fold(0u128, |sum, (n, r)| sum.saturating_add(mul(n, r)));
+        let mut den = SCALE;
+        for (field, standard) in MODIFIER_FIELDS {
+            let Some(value) = extras.iter().find_map(|e| e.get(field)) else {
+                continue;
+            };
+            let value = value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_ascii_lowercase);
+            if value == standard {
+                continue;
+            }
+            let key = format!("{field}_{value}");
+            let m = self
+                .multipliers
+                .get(&key)
+                .copied()
+                .unwrap_or(self.fallback_multiplier);
+            push_unique(&mut cost.nonstandard, format!("{field}={value}"));
+            // Saturate to the largest bound instead of wrapping (never under-prices).
+            num = num.saturating_mul(u128::from(m));
+            den *= SCALE;
+        }
+        let price = if num == u128::MAX {
+            MicroUsd(u64::MAX)
+        } else {
+            MicroUsd::ceil_div(num, den)
+        };
+        cost.total = cost.total + price;
+        let entry = cost.by_model.entry(model.to_owned()).or_default();
+        *entry = *entry + price;
     }
 
-    /// Upper bound on what `request` can cost, without a network call (D14).
+    /// Upper bound on what `request` can cost, without a network call (D14, D24).
     ///
-    /// Prompt tokens are bounded by the UTF-8 byte length of the serialised request (a
-    /// token is never shorter than a byte). Every prompt token is priced at the dearest
-    /// prompt rate (input, cache read or either cache write) of the model's top tier, plus
-    /// `max_tokens` at the output rate. With `fallbacks`, the bound is summed over the
-    /// requested model and every fallback model, since each attempt can be billed.
+    /// Fails with [`PricingError::UnknownModel`] before pricing anything if the requested
+    /// model or any fallback is missing. Prompt tokens are bounded by the UTF-8 byte length
+    /// of the serialised request (a token is never shorter than a byte), plus, per opaque
+    /// `thinking` / `redacted_thinking` block, `opaque_block_tokens` (default: the request's
+    /// `max_tokens`; D24), since such a block is billed for content it does not carry. Every
+    /// prompt token is priced at the dearest prompt rate of any of the model's tiers, and
+    /// `max_tokens` at its dearest output rate. Summed over the requested model and every
+    /// fallback model, since each attempt can be billed. `MessagesRequest` cannot express
+    /// `service_tier` / `inference_geo` / `speed`, so no request asks for non-standard
+    /// pricing; a workspace default applying one is caught by [`Self::cost`].
     pub fn max_cost(&self, request: &MessagesRequest) -> Result<MicroUsd, PricingError> {
-        let prompt = u64::try_from(serde_json::to_vec(request)?.len()).unwrap_or(u64::MAX);
-        let output = u64::from(request.max_tokens.get());
         let fallbacks = request.fallbacks.iter().flatten().map(|f| f.model.as_str());
-        std::iter::once(request.model.as_str())
+        let models = std::iter::once(request.model.as_str())
             .chain(fallbacks)
-            .try_fold(MicroUsd::ZERO, |sum, model| {
-                let r = self.model(model)?.top;
-                let prompt_rate = r
-                    .input
-                    .max(r.cache_read)
-                    .max(r.cache_write_5m)
-                    .max(r.cache_write_1h);
-                let bound = mul(prompt, prompt_rate) + mul(output, r.output);
-                Ok(sum.saturating_add(MicroUsd::ceil_from_scaled(bound)))
+            .map(|m| self.model(m))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut bytes = ByteCount(0);
+        serde_json::to_writer(&mut bytes, request).map_err(PricingError::Serialize)?;
+        let output = u64::from(request.max_tokens.get());
+        let opaque = request
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter(|b| {
+                matches!(
+                    b,
+                    InputBlock::Thinking { .. } | InputBlock::RedactedThinking { .. }
+                )
             })
+            .count();
+        let per_opaque = self.opaque_block_tokens.unwrap_or(output);
+        let prompt = u64::try_from(opaque)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(per_opaque)
+            .saturating_add(bytes.0);
+        Ok(models
+            .into_iter()
+            .map(|m| {
+                let c = m.ceiling;
+                let bound = mul(prompt, c.prompt()).saturating_add(mul(output, c.output));
+                MicroUsd::ceil_div(bound, SCALE)
+            })
+            .sum())
     }
 }
 
-/// Tokens × per-MTok micro-dollar rate. Cannot overflow: both factors are below 2^64.
+/// Tokens × rate. Exact: each factor is below 2^64, so the product fits in a `u128`.
 fn mul(tokens: u64, rate: u64) -> u128 {
     u128::from(tokens) * u128::from(rate)
 }
 
-/// Refuse usage whose unmodelled fields change the price: `service_tier` other than
-/// `"standard"` (batch, priority) or `speed: "fast"`. Out of scope for this table.
-fn check_standard(extra: &Map<String, Value>) -> Result<(), PricingError> {
-    let refuse = |key, value: &Value| {
-        Err(PricingError::UnsupportedUsage {
-            key,
-            value: value.to_string(),
-        })
-    };
-    if let Some(tier) = extra.get("service_tier")
-        && tier != "standard"
-    {
-        return refuse("service_tier", tier);
+fn push_unique(list: &mut Vec<String>, item: String) {
+    if !list.contains(&item) {
+        list.push(item);
     }
-    if let Some(speed) = extra.get("speed")
-        && speed == "fast"
-    {
-        return refuse("speed", speed);
+}
+
+/// Counts serialised bytes without keeping them.
+struct ByteCount(u64);
+
+impl io::Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .saturating_add(u64::try_from(buf.len()).unwrap_or(u64::MAX));
+        Ok(buf.len())
     }
-    Ok(())
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Exact value of a TOML number literal in millionths: `[0-9_]+(.[0-9_]+)?`, at most six
+/// integer digits and six significant decimals. Anything else (sign, exponent, `inf`,
+/// `nan`, a string, more decimals) is `None`.
+fn decimal_micros(token: &str) -> Option<u64> {
+    let digits = token.replace('_', "");
+    let (int, frac) = digits.split_once('.').unwrap_or((&digits, ""));
+    let frac = frac.trim_end_matches('0');
+    let all_digits = int.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit());
+    if int.is_empty() || int.len() > 6 || frac.len() > 6 || !all_digits {
+        return None;
+    }
+    Some(int.parse::<u64>().ok()? * 1_000_000 + format!("{frac:0<6}").parse::<u64>().ok()?)
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawTable {
+    #[serde(default)]
+    opaque_block_tokens: Option<u64>,
+    #[serde(default)]
+    modifiers: BTreeMap<String, Spanned<IgnoredAny>>,
     models: BTreeMap<String, RawModel>,
 }
 
@@ -338,15 +583,16 @@ struct RawModel {
     tiers: Vec<RawTier>,
 }
 
+/// Prices are kept as source spans so they can be read exactly from the TOML text.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawTier {
     max_prompt_tokens: Threshold,
-    input: f64,
-    output: f64,
-    cache_read: f64,
-    cache_write_5m: f64,
-    cache_write_1h: f64,
+    input: Spanned<IgnoredAny>,
+    output: Spanned<IgnoredAny>,
+    cache_read: Spanned<IgnoredAny>,
+    cache_write_5m: Spanned<IgnoredAny>,
+    cache_write_1h: Spanned<IgnoredAny>,
 }
 
 /// A tier threshold: a token count, or the string `"inf"` (checked after parsing).
@@ -355,37 +601,6 @@ struct RawTier {
 enum Threshold {
     Tokens(u64),
     Inf(String),
-}
-
-impl RawTier {
-    fn rates(&self) -> Result<Rates, String> {
-        Ok(Rates {
-            input: per_mtok("input", self.input)?,
-            output: per_mtok("output", self.output)?,
-            cache_read: per_mtok("cache_read", self.cache_read)?,
-            cache_write_5m: per_mtok("cache_write_5m", self.cache_write_5m)?,
-            cache_write_1h: per_mtok("cache_write_1h", self.cache_write_1h)?,
-        })
-    }
-}
-
-/// USD → micro-dollars (both per million tokens), rejecting negative, non-finite, absurdly large
-/// (≥ $1M/MTok) and sub-micro-dollar values.
-fn per_mtok(field: &str, usd: f64) -> Result<u64, String> {
-    let micros = usd * 1e6;
-    let rounded = micros.round();
-    if !usd.is_finite()
-        || usd < 0.0
-        || usd >= 1e6
-        || (micros - rounded).abs() > 1e-6 * micros.max(1.0)
-    {
-        return Err(format!(
-            "{field} = {usd}: expected a finite price ≥ 0 and < 1e6 with at most 6 decimals"
-        ));
-    }
-    // In range [0, 1e12) and integral after the checks above, so the cast is exact.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    Ok(rounded as u64)
 }
 
 #[cfg(test)]
