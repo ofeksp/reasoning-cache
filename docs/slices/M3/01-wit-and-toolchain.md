@@ -87,6 +87,9 @@ are WIT host imports; the guest gets no filesystem, network, env, clock or rando
     bytes (`CacheModule::digest()`).
   - `HostError` (`thiserror`, `#[non_exhaustive]`): `Compile(String)`, `ForbiddenImport { name }`,
     `BadExports(String)`, `Io(String)`, `GuestBuild(String)`. Never embed guest-supplied bytes.
+    *Round 1 review:* `Compile` is split into `Engine(#[source])` and `InvalidComponent`, `Io`
+    carries a path and the `io::Error`, plus `ComponentTooLarge`, `InvalidPackageName`,
+    `MissingArtifact` and `BuildTimeout`; `ForbiddenImport.name` is capped at 256 bytes.
   - `arc_host::guest_build` (pub, used by tests now and by M4's builder later):
     `build_guest(manifest: &Path, package: &str, target_dir: &Path) -> Result<PathBuf, HostError>`
     runs `cargo build --release --locked --offline --target wasm32-wasip2 -p <package>
@@ -94,6 +97,11 @@ are WIT host imports; the guest gets no filesystem, network, env, clock or rando
     `CARGO_ENCODED_RUSTFLAGS`, `RUSTC_WRAPPER` and every `CARGO_*` var inherited from an outer
     cargo/nextest except `CARGO_HOME`, and returns `<target_dir>/wasm32-wasip2/release/<package
     with - → _>.wasm`. Stdout/stderr are captured and truncated into `GuestBuild` on failure.
+    *Round 1 review:* takes a fourth `&BuildOptions { timeout, max_log_bytes }`; the env is
+    `env_clear()` plus `PATH`/`HOME`/`RUSTUP_HOME`/`CARGO_HOME`, `RUSTUP_TOOLCHAIN` pinned;
+    `--config` overrides and an empty `CARGO_ENCODED_RUSTFLAGS` defeat config-file wrappers,
+    rustflags and the wasm linker; the build runs in its own process group with a timeout;
+    the log keeps the tail with `$HOME` and the build dirs redacted.
   - Test helper (in `tests/common/mod.rs` or a `#[cfg(test)]` module): builds a guest into
     `<workspace>/target/guests` once per process (`OnceLock`).
 - `scripts/gate`:
@@ -115,8 +123,11 @@ are WIT host imports; the guest gets no filesystem, network, env, clock or rando
 - [ ] `scripts/gate full` passes locally and in CI with the unchanged `deny.toml`, including the
       guests' deny check.
 - [ ] `CacheModule::compile` accepts `echo`; rejects each `forbidden-*` guest with
-      `ForbiddenImport` naming the WASI interface (`wasi:filesystem/…`, `wasi:sockets/…`,
-      `wasi:random/…`, `wasi:clocks/wall-clock…`).
+      `ForbiddenImport` naming the first offending import in sorted order:
+      `forbidden-fs` → `wasi:clocks/wall-clock@0.2.12` (`wasi:filesystem/types` depends on the
+      wall clock; the full forbidden list also has `wasi:filesystem/{preopens,types}`),
+      `forbidden-net` → `wasi:sockets/…`, `forbidden-random` → `wasi:random/…`,
+      `forbidden-wallclock` → `wasi:clocks/wall-clock…`.
 - [ ] A hand-written WAT/WIT component exporting the wrong `run` signature, or no `run`, is
       `BadExports`.
 - [ ] `HostEngine` has fuel and epoch interruption on, and the disabled proposals listed in a doc
@@ -128,9 +139,10 @@ are WIT host imports; the guest gets no filesystem, network, env, clock or rando
 
 ## Tests to add first
 - `arc-host::tests::compile_accepts_echo_guest`
-- `arc-host::tests::compile_rejects_{fs,net,random,wallclock}_guest`: exact `ForbiddenImport` name prefix.
+- `arc-host::tests::compile_rejects_{fs,net,random,wallclock}_guest`: exact `ForbiddenImport` name.
 - `arc-host::tests::compile_rejects_bad_exports`
-- `arc-host::tests::compile_rejects_garbage_bytes` → `Compile`, message contains no input bytes.
+- `arc-host::tests::compile_rejects_garbage_bytes` → `InvalidComponent` (was `Compile`), message
+  contains no input bytes.
 - `arc-host::tests::build_guest_unknown_package_errors`
 - `arc-host::tests::engine_has_fuel_and_epoch` (a store without `set_fuel` traps on the first
   instruction of `echo`, proving fuel is on).
