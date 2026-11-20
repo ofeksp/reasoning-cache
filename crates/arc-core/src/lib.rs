@@ -11,14 +11,17 @@
 //!   points and function descriptions.
 //!
 //! Implemented so far: the value types [`Value`] / [`Outputs`] (D6), a single
-//! memory [`Layer`] (§2.1; D11), and the [`DescriptionRegistry`] for function
-//! and entry-point descriptions (§2.1, §2.2.2; D13).
+//! memory [`Layer`] (§2.1; D11), the [`Context`] layer stack (§2.1; D12), and the
+//! [`DescriptionRegistry`] for function and entry-point descriptions (§2.1,
+//! §2.2.2; D13).
 
+mod context;
 mod error;
 mod layer;
 mod registry;
 mod value;
 
+pub use context::{Context, ContextConfig, Frame, Loaded};
 pub use error::ContextError;
 pub use layer::{Layer, LoadHit};
 pub use registry::{DescriptionRegistry, RegistryError, Resolved};

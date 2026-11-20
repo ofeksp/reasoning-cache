@@ -16,3 +16,18 @@ fn value_outputs_layer_are_reexported_from_root() -> Result<(), ContextError> {
     let _: &serde_json::Map<String, Value> = &out;
     Ok(())
 }
+
+#[test]
+fn context_types_are_reexported_from_root() -> Result<(), ContextError> {
+    use std::sync::Arc;
+
+    use arc_core::{Context, ContextConfig, Frame, Loaded};
+
+    let mut ctx = Context::new(Arc::new(FakeEmbedder::new(64)?), ContextConfig::default())?;
+    let frame: Frame = ctx.enter(&Outputs::new())?;
+    ctx.store("x", Value::from(1))?;
+    let hit: Loaded = ctx.load_required("x")?;
+    assert_eq!(hit.value, Value::from(1));
+    assert_eq!(ctx.exit(frame)?.len(), 1);
+    Ok(())
+}

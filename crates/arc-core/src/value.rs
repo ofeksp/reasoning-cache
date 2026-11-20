@@ -15,3 +15,19 @@ pub use serde_json::Value;
 /// relies on) that is key order, not insertion order. It is set by Cargo feature
 /// unification, so do not rely on either order.
 pub type Outputs = serde_json::Map<String, Value>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outputs_map_is_key_ordered() {
+        // If this fails, serde_json/preserve_order got unified on (e.g. via an M2
+        // dependency); revisit D6 and payload tie-breaking.
+        let mut o = Outputs::new();
+        o.insert("b".into(), Value::from(1));
+        o.insert("a".into(), Value::from(2));
+        let keys: Vec<&str> = o.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["a", "b"]);
+    }
+}
