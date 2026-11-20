@@ -1,19 +1,25 @@
-//! The Context: a stack of memory layers (paper §2.1; D11, D12).
+//! The Context: a stack of memory layers (paper §2.1; D11, D12, D23).
 //!
 //! §2.1: "The Context object maintains a stack of memory layers"; `load` "searches
 //! the layers top-down, returning the best match from the most local scope"; "Each
 //! invocation of `do()` pushes a new layer and pops it upon completion", and the callee
 //! "accesses its inputs via `load()`" and "stores its outputs into the same layer".
 //! The paper leaves the match threshold and miss behaviour unspecified: Decision D12
-//! (`docs/ARCHITECTURE.md`).
+//! (`docs/ARCHITECTURE.md`). How `do` pushes and pops is Decision D23: callers get a
+//! move-only [`Frame`] from [`Context::enter`] and hand it back to [`Context::exit`];
+//! raw push/pop is not public.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use arc_embed::{EmbedError, Embedder};
+use arc_embed::Embedder;
 
 use crate::error::ContextError;
 use crate::layer::Layer;
 use crate::value::{Outputs, Value};
+
+/// Source of process-unique [`Context`] ids, so a [`Frame`] can name its context.
+static NEXT_CONTEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Tuning for a [`Context`] (D12).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -47,10 +53,38 @@ pub struct Loaded {
     pub layer: usize,
 }
 
-/// The Context (§2.1): a stack of memory [`Layer`]s that always holds at least the
-/// root layer. `store` writes to the top layer; `load` searches top-down (D12).
+/// A handle to a layer pushed by [`Context::enter`], redeemed by [`Context::exit`]
+/// (D23).
 ///
-/// `Debug` prints only the embedder, config and layer shapes, never stored values.
+/// Plain data with no lifetimes, so native, async and wasm-host callers can all hold
+/// it across calls. It is deliberately not `Clone`/`Copy`, so a frame cannot be
+/// exited twice. Dropping it without exiting leaves its layer on the stack until an
+/// enclosing frame is exited.
+///
+/// ```compile_fail,E0382
+/// # use std::sync::Arc;
+/// # use arc_core::{Context, ContextConfig, Outputs};
+/// # use arc_embed::FakeEmbedder;
+/// # let mut ctx = Context::new(Arc::new(FakeEmbedder::new(8).unwrap()), ContextConfig::default()).unwrap();
+/// let frame = ctx.enter(&Outputs::new()).unwrap();
+/// ctx.exit(frame).unwrap();
+/// ctx.exit(frame).unwrap(); // use of moved value
+/// ```
+#[must_use = "pass to Context::exit"]
+#[derive(Debug)]
+pub struct Frame {
+    ctx_id: u64,
+    /// Depth of the context (root included) right after this frame's push.
+    depth: usize,
+    layer_id: u64,
+}
+
+/// The Context (§2.1): a stack of memory [`Layer`]s that always holds the root
+/// layer. `store` writes to the top layer; `load` searches top-down (D12);
+/// `enter`/`exit` push and pop callee layers (D23).
+///
+/// `Debug` prints only ids, the embedder, config and layer shapes, never stored
+/// values.
 ///
 /// ```
 /// use std::sync::Arc;
@@ -61,6 +95,7 @@ pub struct Loaded {
 /// let mut payload = Outputs::new();
 /// payload.insert("the width of the rectangle".into(), Value::from(3));
 ///
+/// // `do` as a closure ...
 /// let (width, callee) = ctx.with_payload(&payload, |ctx| {
 ///     let width = ctx.load_required("rectangle width")?.value;
 ///     ctx.store("the area of the rectangle", Value::from(12))?;
@@ -68,20 +103,26 @@ pub struct Loaded {
 /// })?;
 /// assert_eq!(width, Value::from(3));
 /// assert_eq!(callee.get_exact("the area of the rectangle"), Some(&Value::from(12)));
+///
+/// // ... or as an explicit frame (async bodies, wasm host imports).
+/// let frame = ctx.enter(&payload)?;
+/// ctx.store("the area of the rectangle", Value::from(12))?;
+/// let callee = ctx.exit(frame)?;
+/// assert_eq!(callee.len(), 2);
 /// assert_eq!(ctx.depth(), 1);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Debug)]
 pub struct Context {
+    id: u64,
     embedder: Arc<dyn Embedder>,
     config: ContextConfig,
     /// The root layer, held apart so the stack can never be empty.
     root: Layer,
-    /// Layers above the root, bottom to top.
-    above: Vec<Layer>,
-    /// Lowest depth reached since [`Context::with_payload`] last reset it, so it can
-    /// tell whether the callee popped its own layer (even if it pushed another).
-    low_water: usize,
+    /// Layers above the root, bottom to top, each with its generation id.
+    above: Vec<(u64, Layer)>,
+    /// Generation id for the next pushed layer.
+    next_layer_id: u64,
 }
 
 impl Context {
@@ -97,11 +138,12 @@ impl Context {
         }
         let root = Layer::new(embedder.dim());
         Ok(Self {
+            id: NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed),
             embedder,
             config,
             root,
             above: Vec::new(),
-            low_water: 1,
+            next_layer_id: 0,
         })
     }
 
@@ -112,7 +154,7 @@ impl Context {
 
     /// The top (most local) layer.
     pub fn top(&self) -> &Layer {
-        self.above.last().unwrap_or(&self.root)
+        self.above.last().map_or(&self.root, |(_, layer)| layer)
     }
 
     /// The embedder used for every description and query.
@@ -135,7 +177,10 @@ impl Context {
     /// # Errors
     /// [`ContextError::Embed`] if embedding fails; the layer is then unchanged.
     pub fn store(&mut self, description: &str, value: Value) -> Result<(), ContextError> {
-        let top = self.above.last_mut().unwrap_or(&mut self.root);
+        let top = self
+            .above
+            .last_mut()
+            .map_or(&mut self.root, |(_, layer)| layer);
         top.store(self.embedder.as_ref(), description, value)
     }
 
@@ -160,7 +205,7 @@ impl Context {
             .iter()
             .enumerate()
             .rev()
-            .map(|(i, layer)| (i + 1, layer))
+            .map(|(i, (_, layer))| (i + 1, layer))
             .chain(std::iter::once((0, &self.root)));
         for (index, layer) in top_down {
             if let Some(hit) = layer.load(&q, self.config.load_min_score)? {
@@ -189,104 +234,97 @@ impl Context {
         })
     }
 
-    /// Pushes `layer` as the new top and returns the new depth.
-    ///
-    /// # Errors
-    /// [`ContextError::Embed`] with [`EmbedError::DimensionMismatch`] if the layer's
-    /// dimension differs from the embedder's; the stack is then unchanged.
-    pub fn push_layer(&mut self, layer: Layer) -> Result<usize, ContextError> {
-        let expected = self.embedder.dim();
-        if layer.dim() != expected {
-            return Err(EmbedError::DimensionMismatch {
-                expected,
-                got: layer.dim(),
-            }
-            .into());
-        }
-        self.above.push(layer);
-        Ok(self.depth())
-    }
-
     /// Pushes a layer pre-populated with `payload` (§2.1 `do`; D11, see
-    /// [`Layer::from_map`]) and returns the new depth.
+    /// [`Layer::from_map`]) and returns the [`Frame`] that exits it (D23).
     ///
     /// # Blocking
     /// Embeds the payload keys synchronously on the CPU (D10), in one batch; async
     /// callers should use `spawn_blocking`.
     ///
     /// # Errors
-    /// [`ContextError::Embed`] if embedding fails; the stack is then unchanged.
-    pub fn push_payload(&mut self, payload: &Outputs) -> Result<usize, ContextError> {
+    /// [`ContextError::Embed`] if embedding fails; nothing is pushed.
+    pub fn enter(&mut self, payload: &Outputs) -> Result<Frame, ContextError> {
+        // `from_map` builds the layer at the embedder's dimension and rejects vectors
+        // of any other, so every pushed layer matches the root.
         let layer = Layer::from_map(self.embedder.as_ref(), payload)?;
-        self.push_layer(layer)
+        let layer_id = self.next_layer_id;
+        self.next_layer_id = layer_id
+            .checked_add(1)
+            .ok_or(ContextError::Internal("layer id counter overflowed"))?;
+        self.above.push((layer_id, layer));
+        Ok(Frame {
+            ctx_id: self.id,
+            depth: self.depth(),
+            layer_id,
+        })
     }
 
-    /// Pops and returns the top layer (§2.1: `do` pops the callee's layer).
+    /// Pops `frame`'s layer and returns it, with everything the callee
+    /// [`store`](Context::store)d (D11, D23).
+    ///
+    /// Every layer above it is discarded first, whether its frame is still live or
+    /// was dropped: exiting an outer frame cleans up after inner ones (a live inner
+    /// frame then gets [`ContextError::FrameGone`]).
     ///
     /// # Errors
-    /// [`ContextError::PopRoot`] if only the root layer remains.
-    pub fn pop_layer(&mut self) -> Result<Layer, ContextError> {
-        let layer = self.above.pop().ok_or(ContextError::PopRoot)?;
-        self.note_depth();
-        Ok(layer)
+    /// The stack is unchanged on error.
+    /// - [`ContextError::ForeignFrame`] if `frame` came from another context.
+    /// - [`ContextError::FrameGone`] if its layer is no longer on the stack, because
+    ///   an enclosing frame was exited first (even if another layer has since been
+    ///   pushed at the same depth).
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "consuming the move-only Frame makes a double exit a compile error (D23)"
+    )]
+    pub fn exit(&mut self, frame: Frame) -> Result<Layer, ContextError> {
+        if frame.ctx_id != self.id {
+            return Err(ContextError::ForeignFrame);
+        }
+        // `above[i]` sits at depth `i + 2` (the root is depth 1).
+        let index = frame.depth.checked_sub(2).ok_or(ContextError::FrameGone)?;
+        match self.above.get(index) {
+            Some((id, _)) if *id == frame.layer_id => {}
+            _ => return Err(ContextError::FrameGone),
+        }
+        self.above.truncate(index + 1);
+        self.above
+            .pop()
+            .map(|(_, layer)| layer)
+            .ok_or(ContextError::Internal("frame layer vanished during exit"))
     }
 
-    /// Pops layers until at most `depth` remain (never below the root), e.g. to unwind
-    /// after a failed callee.
-    pub fn truncate(&mut self, depth: usize) {
-        self.above.truncate(depth.saturating_sub(1));
-        self.note_depth();
-    }
-
-    /// Runs `f` in a new layer pre-populated with `payload`: the shape `do` (§2.1,
-    /// M3) uses to run a callee. Returns `f`'s value together with the callee's layer,
-    /// which holds the payload plus anything `f` [`store`](Context::store)d (D11).
+    /// Runs `f` in a new layer pre-populated with `payload`: [`Context::enter`],
+    /// `f`, then [`Context::exit`]. Returns `f`'s value together with the callee's
+    /// layer, which holds the payload plus anything `f` stored (§2.1 `do`; D11, D23).
     ///
-    /// The depth from before the push is **always** restored: on success, when `f`
-    /// returns `Err` (the callee layer is then dropped), and when `f` pushed extra
-    /// layers without popping them (they are discarded).
+    /// The depth from before the call is restored when `f` returns, whether it
+    /// succeeded, failed, or entered frames it did not exit. If `f` panics, the
+    /// callee layer stays on the stack until an enclosing frame is exited; with no
+    /// enclosing frame, discard the `Context`.
     ///
     /// # Blocking
-    /// As [`Context::push_payload`], plus whatever `f` does.
+    /// As [`Context::enter`], plus whatever `f` does.
     ///
     /// # Errors
-    /// Pushing the payload fails as [`Context::push_payload`] (nothing is pushed and
-    /// `f` does not run); `f`'s own error is passed through; and
-    /// [`ContextError::Internal`] if `f` popped the payload layer itself (even if it
-    /// pushed another in its place), since the callee layer is lost. In that last case
-    /// the pre-push depth is restored unless `f` popped below it, which cannot be
-    /// undone.
+    /// [`Context::enter`]'s error (`f` does not run); otherwise `f`'s own error,
+    /// unchanged even if the exit also failed; otherwise [`Context::exit`]'s error
+    /// (e.g. `FrameGone` if `f` exited a captured enclosing frame).
     pub fn with_payload<R, E: From<ContextError>>(
         &mut self,
         payload: &Outputs,
         f: impl FnOnce(&mut Context) -> Result<R, E>,
     ) -> Result<(R, Layer), E> {
-        let before = self.depth();
-        let pushed = self.push_payload(payload)?;
-        let outer_low_water = std::mem::replace(&mut self.low_water, pushed);
-
+        let frame = self.enter(payload)?;
         let result = f(self);
-
-        let callee_intact = self.low_water >= pushed;
-        self.low_water = outer_low_water.min(self.low_water);
-        if !callee_intact {
-            self.truncate(before);
-            return Err(ContextError::Internal("callee popped its own payload layer").into());
-        }
-        self.truncate(pushed);
-        let layer = self.pop_layer()?;
-        result.map(|r| (r, layer))
-    }
-
-    /// Lowers the low-water mark to the current depth if needed.
-    fn note_depth(&mut self) {
-        self.low_water = self.low_water.min(self.depth());
+        let exited = self.exit(frame);
+        let r = result?;
+        Ok((r, exited?))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     use arc_embed::{EmbedError, Embedding, FakeEmbedder};
     use serde_json::json;
@@ -295,34 +333,57 @@ mod tests {
 
     const DIM: usize = 256;
 
-    /// Wraps [`FakeEmbedder`] and counts `embed` calls.
+    /// Wraps [`FakeEmbedder`]: counts `embed` calls and fails them while `fail` is set.
     #[derive(Debug)]
-    struct CountingEmbedder {
+    struct TestEmbedder {
         inner: FakeEmbedder,
         calls: AtomicUsize,
+        fail: AtomicBool,
     }
 
-    impl CountingEmbedder {
-        fn new(dim: usize) -> Arc<Self> {
+    impl TestEmbedder {
+        fn new() -> Arc<Self> {
             Arc::new(Self {
-                inner: FakeEmbedder::new(dim).unwrap(),
+                inner: FakeEmbedder::new(DIM).unwrap(),
                 calls: AtomicUsize::new(0),
+                fail: AtomicBool::new(false),
             })
         }
 
         fn calls(&self) -> usize {
             self.calls.load(Ordering::SeqCst)
         }
+
+        fn set_failing(&self, fail: bool) {
+            self.fail.store(fail, Ordering::SeqCst);
+        }
     }
 
-    impl Embedder for CountingEmbedder {
+    impl Embedder for TestEmbedder {
         fn dim(&self) -> usize {
             self.inner.dim()
         }
 
         fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(EmbedError::backend("flaky"));
+            }
             self.inner.embed(texts)
+        }
+    }
+
+    /// Reports [`DIM`] but returns half-length vectors.
+    #[derive(Debug)]
+    struct LyingDimEmbedder(FakeEmbedder);
+
+    impl Embedder for LyingDimEmbedder {
+        fn dim(&self) -> usize {
+            DIM
+        }
+
+        fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
+            self.0.embed(texts)
         }
     }
 
@@ -341,6 +402,10 @@ mod tests {
             .collect()
     }
 
+    fn empty() -> Outputs {
+        Outputs::new()
+    }
+
     /// The test error type for `with_payload` callees.
     #[derive(Debug)]
     enum CalleeError {
@@ -355,18 +420,20 @@ mod tests {
     }
 
     #[test]
-    fn new_context_has_root_and_cannot_pop_it() {
-        let mut c = ctx();
+    fn frame_is_plain_data() {
+        fn assert_plain<T: Send + Sync + Unpin + 'static>() {}
+        assert_plain::<Frame>();
+        assert_plain::<Context>();
+    }
+
+    #[test]
+    fn new_context_has_only_root() {
+        let c = ctx();
         assert_eq!(c.depth(), 1);
         assert_eq!(c.top().dim(), DIM);
         assert!(c.top().is_empty());
         assert_eq!(c.config(), ContextConfig::default());
         assert_eq!(c.embedder().dim(), DIM);
-        assert!(matches!(c.pop_layer(), Err(ContextError::PopRoot)));
-        assert_eq!(c.depth(), 1);
-        // truncate clamps to the root.
-        c.truncate(0);
-        assert_eq!(c.depth(), 1);
     }
 
     #[test]
@@ -405,11 +472,12 @@ mod tests {
     fn most_local_scope_wins_over_higher_score() {
         let mut c = ctx();
         c.store("the area of the rectangle", json!(12)).unwrap();
-        c.push_payload(&outputs(&[(
-            "the area of the rectangle in square metres",
-            json!(99),
-        )]))
-        .unwrap();
+        let frame = c
+            .enter(&outputs(&[(
+                "the area of the rectangle in square metres",
+                json!(99),
+            )]))
+            .unwrap();
 
         let hit = c.load("the area of the rectangle").unwrap().unwrap();
         assert_eq!(hit.value, json!(99));
@@ -427,7 +495,7 @@ mod tests {
         assert!(hit.score >= 0.5);
 
         // With the top layer gone, the root's exact match is found.
-        c.pop_layer().unwrap();
+        c.exit(frame).unwrap();
         let hit = c.load("the area of the rectangle").unwrap().unwrap();
         assert_eq!(hit.value, json!(12));
         assert_eq!(hit.layer, 0);
@@ -435,13 +503,38 @@ mod tests {
     }
 
     #[test]
+    fn same_layer_best_wins() {
+        let mut c = ctx();
+        c.store("the area of the rectangle", json!(12)).unwrap();
+        c.store("the area of the circle", json!(3)).unwrap();
+        c.store("the radius of the circle", json!(1)).unwrap();
+        let hit = c.load("area of the circle").unwrap().unwrap();
+        assert_eq!(hit.description, "the area of the circle");
+        assert_eq!(hit.value, json!(3));
+        let hit = c.load("area of the rectangle").unwrap().unwrap();
+        assert_eq!(hit.value, json!(12));
+    }
+
+    #[test]
+    fn empty_query_is_handled() {
+        let mut c = ctx();
+        assert!(c.load("").unwrap().is_none(), "empty context");
+        c.store("the area of the rectangle", json!(12)).unwrap();
+        assert!(c.load("").unwrap().is_none());
+        c.store("", json!("blank")).unwrap();
+        let hit = c.load("").unwrap().unwrap();
+        assert_eq!(hit.value, json!("blank"));
+    }
+
+    #[test]
     fn falls_through_to_lower_layers() {
         let mut c = ctx();
         c.store("the number of apples in the basket", json!(7))
             .unwrap();
-        c.push_payload(&outputs(&[("the colour of the sky", json!("blue"))]))
+        let _f1 = c
+            .enter(&outputs(&[("the colour of the sky", json!("blue"))]))
             .unwrap();
-        c.push_layer(Layer::new(DIM)).unwrap();
+        let _f2 = c.enter(&empty()).unwrap();
         c.store("a list of prime numbers", json!([2, 3, 5]))
             .unwrap();
         assert_eq!(c.depth(), 3);
@@ -484,13 +577,16 @@ mod tests {
 
     #[test]
     fn query_embedded_once() {
-        let e = CountingEmbedder::new(DIM);
+        let e = TestEmbedder::new();
         let mut c = Context::new(e.clone(), ContextConfig::default()).unwrap();
+        let mut frames = Vec::new();
         for i in 0..5 {
-            c.push_payload(&outputs(&[(&format!("unrelated thing {i}"), json!(i))]))
-                .unwrap();
+            frames.push(
+                c.enter(&outputs(&[(&format!("unrelated thing {i}"), json!(i))]))
+                    .unwrap(),
+            );
         }
-        c.push_layer(Layer::new(DIM)).unwrap();
+        frames.push(c.enter(&empty()).unwrap());
         assert_eq!(c.depth(), 7);
 
         let before = e.calls();
@@ -522,21 +618,96 @@ mod tests {
     }
 
     #[test]
-    fn store_goes_to_top_and_pops_with_it() {
+    fn store_goes_to_top_and_exits_with_it() {
         let mut c = ctx();
-        c.push_layer(Layer::new(DIM)).unwrap();
+        let frame = c.enter(&empty()).unwrap();
         c.store("the area of the rectangle", json!(12)).unwrap();
         assert_eq!(c.top().len(), 1);
         assert!(c.load("the area of the rectangle").unwrap().is_some());
 
-        let popped = c.pop_layer().unwrap();
+        let layer = c.exit(frame).unwrap();
         assert_eq!(c.depth(), 1);
         assert!(c.top().is_empty(), "root untouched by store");
         assert!(c.load("the area of the rectangle").unwrap().is_none());
         assert_eq!(
-            popped.get_exact("the area of the rectangle"),
+            layer.get_exact("the area of the rectangle"),
             Some(&json!(12))
         );
+    }
+
+    #[test]
+    fn outer_exit_truncates_live_inner_frames() {
+        let mut c = ctx();
+        let outer = c
+            .enter(&outputs(&[("the width of the rectangle", json!(3))]))
+            .unwrap();
+        c.store("outer result", json!("o")).unwrap();
+        let inner = c.enter(&outputs(&[("inner input", json!(1))])).unwrap();
+        let _innermost = c.enter(&empty()).unwrap();
+        assert_eq!(c.depth(), 4);
+
+        let layer = c.exit(outer).unwrap();
+        assert_eq!(c.depth(), 1);
+        assert_eq!(layer.len(), 2, "the outer layer, not an inner one");
+        assert_eq!(layer.get_exact("outer result"), Some(&json!("o")));
+
+        assert!(matches!(c.exit(inner), Err(ContextError::FrameGone)));
+        assert_eq!(c.depth(), 1);
+    }
+
+    #[test]
+    fn dropped_frame_cleaned_up_by_enclosing_exit() {
+        let mut c = ctx();
+        let base = c.enter(&empty()).unwrap();
+        let before = c.depth();
+        let outer = c.enter(&outputs(&[("x", json!(1))])).unwrap();
+        let inner = c.enter(&outputs(&[("y", json!(2))])).unwrap();
+        drop(inner);
+        assert_eq!(c.depth(), before + 2, "dropping does not pop");
+
+        let layer = c.exit(outer).unwrap();
+        assert_eq!(c.depth(), before);
+        assert_eq!(layer.get_exact("x"), Some(&json!(1)));
+        c.exit(base).unwrap();
+        assert_eq!(c.depth(), 1);
+    }
+
+    #[test]
+    fn stale_frame_at_reused_depth_is_gone() {
+        let mut c = ctx();
+        let outer = c.enter(&empty()).unwrap();
+        let stale = c.enter(&outputs(&[("old", json!(0))])).unwrap();
+        c.exit(outer).unwrap(); // removes `stale`'s layer too
+
+        // New layers at the same depths as `outer` and `stale`.
+        let outer2 = c.enter(&empty()).unwrap();
+        let fresh = c.enter(&outputs(&[("new", json!(1))])).unwrap();
+        assert_eq!(c.depth(), 3);
+
+        assert!(matches!(c.exit(stale), Err(ContextError::FrameGone)));
+        assert_eq!(c.depth(), 3, "stack unchanged");
+        assert_eq!(c.top().get_exact("new"), Some(&json!(1)));
+
+        let layer = c.exit(fresh).unwrap();
+        assert_eq!(layer.get_exact("new"), Some(&json!(1)));
+        c.exit(outer2).unwrap();
+        assert_eq!(c.depth(), 1);
+    }
+
+    #[test]
+    fn foreign_frame_rejected() {
+        let mut a = ctx();
+        let mut b = ctx();
+        let fa = a.enter(&outputs(&[("a", json!(1))])).unwrap();
+        let fb = b.enter(&outputs(&[("b", json!(2))])).unwrap();
+
+        assert!(matches!(b.exit(fa), Err(ContextError::ForeignFrame)));
+        assert_eq!(a.depth(), 2);
+        assert_eq!(b.depth(), 2);
+        assert_eq!(b.top().get_exact("b"), Some(&json!(2)));
+        assert_eq!(a.top().get_exact("a"), Some(&json!(1)));
+
+        assert_eq!(b.exit(fb).unwrap().get_exact("b"), Some(&json!(2)));
     }
 
     #[test]
@@ -559,9 +730,8 @@ mod tests {
             .unwrap();
         assert_eq!(r, json!(3));
         assert_eq!(c.depth(), 1);
-        let out = layer.into_outputs();
         assert_eq!(
-            out,
+            layer.into_outputs(),
             outputs(&[
                 ("the width of the rectangle", json!(3)),
                 ("the area of the rectangle", json!(12)),
@@ -578,13 +748,13 @@ mod tests {
         assert_eq!(c.depth(), 1);
         assert!(c.load("partial work").unwrap().is_none());
 
-        // Leak: f pushes extra layers and does not pop them.
+        // Leak: f enters frames and never exits them.
         let ((), layer) = c
             .with_payload(&payload, |c| -> Result<(), CalleeError> {
                 c.store("the area of the rectangle", json!(12))?;
-                c.push_layer(Layer::new(DIM))?;
+                let _leaked = c.enter(&empty())?;
                 c.store("leaked", json!(0))?;
-                c.push_layer(Layer::new(DIM))?;
+                drop(c.enter(&empty())?);
                 Ok(())
             })
             .unwrap();
@@ -598,7 +768,7 @@ mod tests {
 
         // Leak + Err.
         let res = c.with_payload(&payload, |c| -> Result<(), CalleeError> {
-            c.push_layer(Layer::new(DIM))?;
+            let _leaked = c.enter(&empty())?;
             Err(CalleeError::Failed)
         });
         assert!(matches!(res, Err(CalleeError::Failed)));
@@ -607,56 +777,30 @@ mod tests {
     }
 
     #[test]
-    fn with_payload_rejects_callee_that_popped_its_layer() {
+    fn with_payload_keeps_callee_error_when_exit_fails() {
         let mut c = ctx();
-        c.push_layer(Layer::new(DIM)).unwrap();
-        c.store("outer", json!("o")).unwrap();
-        let payload = outputs(&[("the width of the rectangle", json!(3))]);
+        let payload = outputs(&[("x", json!(1))]);
 
-        // Pops the payload layer only.
-        let res = c.with_payload(&payload, |c| -> Result<(), CalleeError> {
-            c.pop_layer()?;
-            Ok(())
-        });
-        assert!(matches!(
-            res,
-            Err(CalleeError::Context(ContextError::Internal(_)))
-        ));
-        assert_eq!(c.depth(), 2);
-        assert_eq!(c.top().get_exact("outer"), Some(&json!("o")));
-
-        // Pops it and pushes an impostor at the same depth.
-        let res = c.with_payload(&payload, |c| -> Result<(), CalleeError> {
-            c.pop_layer()?;
-            c.push_layer(Layer::new(DIM))?;
-            c.store("impostor", json!(1))?;
-            Ok(())
-        });
-        assert!(matches!(
-            res,
-            Err(CalleeError::Context(ContextError::Internal(_)))
-        ));
-        assert_eq!(c.depth(), 2);
-        assert!(c.load("impostor").unwrap().is_none());
-
-        // Truncates below the pushed layer, also on the Err path.
-        let res = c.with_payload(&payload, |c| -> Result<(), CalleeError> {
-            c.truncate(2);
-            c.push_layer(Layer::new(DIM))?;
+        // f exits a captured enclosing frame, which removes with_payload's layer.
+        let outer = c.enter(&empty()).unwrap();
+        let res = c.with_payload(&payload, move |c| -> Result<(), CalleeError> {
+            c.exit(outer)?;
             Err(CalleeError::Failed)
         });
+        assert!(matches!(res, Err(CalleeError::Failed)), "f's error kept");
+        assert_eq!(c.depth(), 1);
+
+        // Same misuse with Ok: the exit error surfaces.
+        let outer = c.enter(&empty()).unwrap();
+        let res = c.with_payload(&payload, move |c| -> Result<(), CalleeError> {
+            c.exit(outer)?;
+            Ok(())
+        });
         assert!(matches!(
             res,
-            Err(CalleeError::Context(ContextError::Internal(_)))
+            Err(CalleeError::Context(ContextError::FrameGone))
         ));
-        assert_eq!(c.depth(), 2);
-
-        // A well-behaved call afterwards still works (tracking was reset).
-        let ((), layer) = c
-            .with_payload(&payload, |_| -> Result<(), CalleeError> { Ok(()) })
-            .unwrap();
-        assert_eq!(layer.len(), 1);
-        assert_eq!(c.depth(), 2);
+        assert_eq!(c.depth(), 1);
     }
 
     #[test]
@@ -695,28 +839,67 @@ mod tests {
     }
 
     #[test]
-    fn push_wrong_dim_rejected() {
-        let mut c = ctx();
-        c.push_layer(Layer::new(DIM)).unwrap();
-        let err = c.push_layer(Layer::new(DIM / 2)).unwrap_err();
+    fn enter_embed_failure_pushes_nothing_and_skips_f() {
+        let e = TestEmbedder::new();
+        let mut c = Context::new(e.clone(), ContextConfig::default()).unwrap();
+        let payload = outputs(&[("x", json!(1))]);
+        e.set_failing(true);
+
+        assert!(matches!(c.enter(&payload), Err(ContextError::Embed(_))));
+        assert_eq!(c.depth(), 1);
+
+        let mut ran = false;
+        let res = c.with_payload(&payload, |_| -> Result<(), CalleeError> {
+            ran = true;
+            Ok(())
+        });
+        assert!(matches!(
+            res,
+            Err(CalleeError::Context(ContextError::Embed(_)))
+        ));
+        assert!(!ran, "f must not run");
+        assert_eq!(c.depth(), 1);
+    }
+
+    #[test]
+    fn enter_rejects_wrong_dim_embeddings() {
+        let e = Arc::new(LyingDimEmbedder(FakeEmbedder::new(DIM / 2).unwrap()));
+        let mut c = Context::new(e, ContextConfig::default()).unwrap();
+        let err = c.enter(&outputs(&[("x", json!(1))])).unwrap_err();
         assert!(matches!(
             err,
-            ContextError::Embed(EmbedError::DimensionMismatch {
-                expected: DIM,
-                got: 128
-            })
+            ContextError::Embed(EmbedError::DimensionMismatch { .. })
         ));
-        assert_eq!(c.depth(), 2);
-        assert_eq!(c.push_layer(Layer::new(DIM)).unwrap(), 3);
-        assert_eq!(c.push_payload(&Outputs::new()).unwrap(), 4);
+        assert_eq!(c.depth(), 1);
+    }
+
+    #[test]
+    fn store_embed_failure_leaves_layer_unchanged() {
+        let e = TestEmbedder::new();
+        let mut c = Context::new(e.clone(), ContextConfig::default()).unwrap();
+        let frame = c.enter(&outputs(&[("x", json!(1))])).unwrap();
+        e.set_failing(true);
+        assert!(matches!(
+            c.store("y", json!(2)),
+            Err(ContextError::Embed(_))
+        ));
+        assert_eq!(c.top().len(), 1);
+        assert!(c.top().get_exact("y").is_none());
+        e.set_failing(false);
+        assert_eq!(c.exit(frame).unwrap().len(), 1);
     }
 
     #[test]
     fn debug_omits_values() {
         let mut c = ctx();
         c.store("a secret description", json!("hunter2")).unwrap();
-        let dbg = format!("{c:?}");
+        let frame = c
+            .enter(&outputs(&[("another secret", json!("swordfish"))]))
+            .unwrap();
+        let dbg = format!("{c:?} {frame:?}");
         assert!(!dbg.contains("hunter2"), "{dbg}");
+        assert!(!dbg.contains("swordfish"), "{dbg}");
         assert!(!dbg.contains("secret"), "{dbg}");
+        let _ = c.exit(frame);
     }
 }

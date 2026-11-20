@@ -19,10 +19,14 @@ pub enum ContextError {
         /// The description that was searched for.
         query: String,
     },
-    /// [`Context::pop_layer`](crate::Context::pop_layer) was called with only the
-    /// root layer left.
-    #[error("cannot pop the root layer of the context")]
-    PopRoot,
+    /// [`Context::exit`](crate::Context::exit) was given a frame whose layer is no
+    /// longer on the stack: an enclosing frame was exited first (D23).
+    #[error("frame's layer is no longer on the context stack")]
+    FrameGone,
+    /// [`Context::exit`](crate::Context::exit) was given a frame from a different
+    /// context (D23).
+    #[error("frame belongs to a different context")]
+    ForeignFrame,
     /// `ContextConfig::load_min_score` was NaN or outside `[-1, 1]` (D12).
     #[error("load_min_score {min_score} is not a cosine score in [-1, 1]")]
     InvalidThreshold {
