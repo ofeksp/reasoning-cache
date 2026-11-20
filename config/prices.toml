@@ -9,9 +9,11 @@
 # of its input tokens, including cache reads and cache writes"); the whole call is billed
 # at the first tier that fits (D15). The last tier must be "inf".
 #
-# Optional top-level key (must come before any table): `opaque_block_tokens = N` charges N
-# prompt tokens per thinking / redacted_thinking block in the max-cost estimate instead of
-# the request's `max_tokens` (D24).
+# Optional top-level key (must come before any table): `opaque_block_tokens = N`. The
+# max-cost estimate charges max(N, the request's max_tokens) prompt tokens per thinking /
+# redacted_thinking block (D24). Default 16000, the largest default role max_tokens (D19).
+# It must be >= every role's max_tokens (ARC_MAX_TOKENS_<ROLE> overrides included), since
+# a block may come from another role's turn.
 
 # Multipliers on the whole attempt cost (all token categories, after tier selection) when
 # the response usage reports a non-standard value. Key: `<field>_<value>`, field one of
@@ -25,7 +27,8 @@ inference_geo_us = 1.1
 speed_fast = 2.0
 # Not a usage field: the max-cost estimate is multiplied by this (D14). It is the largest
 # multiplier a workspace default can apply without the request asking for it (US-only
-# inference; fast mode is a request parameter, so no default can apply it). Must be >= 1.
+# inference; fast mode is a request parameter, so no default can apply it). Must be >= 1
+# and >= inference_geo_us.
 server_default_bound = 1.1
 
 [[models."claude-opus-5-5".tiers]]

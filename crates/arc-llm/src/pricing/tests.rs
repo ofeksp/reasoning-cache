@@ -136,7 +136,7 @@ fn committed_table_has_documented_rates() {
     assert_eq!(t.multipliers["speed_fast"], 2_000_000);
     assert_eq!(t.multipliers.len(), 2);
     assert_eq!(t.fallback_multiplier, 2_000_000);
-    assert_eq!(t.opaque_block_tokens, None);
+    assert_eq!(t.opaque_block_tokens, 16_000);
     assert_eq!(t.server_default_bound, 1_100_000);
 
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/prices.toml");
@@ -401,17 +401,40 @@ fn max_cost_counts_opaque_thinking_blocks() {
     });
     req.messages.push(Message::user("next"));
     let b = bytes(&req);
-    // One thinking + one redacted_thinking block: 2 × max_tokens extra prompt tokens.
+    // One thinking + one redacted_thinking block: 2 × max(1 000, 16 000 default) tokens.
     assert_eq!(
         t.max_cost(&req).unwrap(),
+        MicroUsd(x11((b + 2 * 16_000) * 8 + 1_000 * 20))
+    );
+    // A smaller table value never goes below the request's own max_tokens.
+    let small = PriceTable::from_toml_str(&format!("opaque_block_tokens = 50\n{COMMITTED}"));
+    assert_eq!(
+        small.unwrap().max_cost(&req).unwrap(),
         MicroUsd(x11((b + 2 * 1_000) * 8 + 1_000 * 20))
     );
-    // Overridden per block in the table.
-    let t = PriceTable::from_toml_str(&format!("opaque_block_tokens = 50\n{COMMITTED}")).unwrap();
+    // A request with a larger max_tokens counts its own.
+    let mut big = req.clone();
+    big.max_tokens = NonZeroU32::new(20_000).unwrap();
+    let bb = bytes(&big);
     assert_eq!(
-        t.max_cost(&req).unwrap(),
-        MicroUsd(x11((b + 2 * 50) * 8 + 1_000 * 20))
+        t.max_cost(&big).unwrap(),
+        MicroUsd(x11((bb + 2 * 20_000) * 8 + 20_000 * 20))
     );
+}
+
+#[test]
+fn opaque_block_from_another_role_counts_the_default_allowance() {
+    // A small-max_tokens request (e.g. T at 64) carrying one block from a 16 000-token turn.
+    let t = committed();
+    let mut req = request(HAIKU, "q", 64, &[]);
+    req.messages.push(Message {
+        role: MessageRole::Assistant,
+        content: vec![ContentBlock::RedactedThinking { data: "x".into() }.into_input()],
+    });
+    req.messages.push(Message::user("next"));
+    let b = bytes(&req);
+    // Haiku dearest prompt rate 1.00, output 2.50: (b + 16 000) × 1 + 64 × 2.5, × 1.1.
+    assert_eq!(t.max_cost(&req).unwrap(), MicroUsd(x11(b + 16_000 + 160)));
 }
 
 #[test]
@@ -575,6 +598,10 @@ fn rejects_invalid_tables() {
     invalid(&m("color_red = 1.5"));
     invalid(&m("speed_ = 1.5"));
     invalid(&m("server_default_bound = 0.9"));
+    invalid(&m("inference_geo_us = 1.1\nserver_default_bound = 1.0"));
+    assert!(
+        PriceTable::from_toml_str(&m("inference_geo_us = 1.1\nserver_default_bound = 1.1")).is_ok()
+    );
     invalid(&m("fallback_multiplier = 1.5"));
     invalid(&m("speed_fast = 3.0\nfallback_multiplier = 2.5"));
 }
@@ -643,7 +670,7 @@ fn max_cost_includes_the_server_default_bound() {
     let c = t.cost(&usage(worst), OPUS);
     assert_eq!(c.nonstandard(), ["inference_geo=us"]);
     assert_eq!(c.total(), t.max_cost(&req).unwrap());
-    // A bound of 1.0 removes the factor; it is configurable.
+    // Without `inference_geo_us`, a bound of 1.0 is allowed and removes the factor.
     let t = PriceTable::from_toml_str(&format!(
         "[modifiers]\nserver_default_bound = 1.0\n\n{TEST_SONNET}"
     ))

@@ -28,12 +28,12 @@ is summed exactly in `u128` and rounded **up** once (recorded under D15).
 Schema (prices in USD per MTok; tiers sorted by threshold; the committed file uses the
 `[[models."…".tiers]]` array-of-tables form of the same data):
 ```toml
-opaque_block_tokens = 16000   # optional, top level, D24; default: the request's max_tokens
+opaque_block_tokens = 16000   # optional, top level, D24; default 16000; >= every role's max_tokens
 
 [modifiers]                   # optional; key `<field>_<value>`, field in
 inference_geo_us = 1.1        #   service_tier | inference_geo | speed; each >= 1
 speed_fast = 2.0
-server_default_bound = 1.1   # max_cost factor (default 1.1), >= 1
+server_default_bound = 1.1   # max_cost factor (default 1.1), >= 1 and >= inference_geo_us
 # fallback_multiplier = 2.0   # for any other non-standard value; default
                               #   max(2.0, largest above); must be >= both
 
@@ -84,8 +84,9 @@ Rules:
     `PricingError::UnknownModel` before anything is priced,
   - prompt-token upper bound = UTF-8 byte length of the serialised request JSON (counted
     with a byte-counting writer; a token is never shorter than one byte), plus per opaque
-    `thinking` / `redacted_thinking` input block `opaque_block_tokens` (default the request's
-    `max_tokens`; D24), since those blocks are billed for content their bytes do not carry,
+    `thinking` / `redacted_thinking` input block `max(max_tokens, opaque_block_tokens)`
+    (default 16000, the largest default role `max_tokens`, D19; D24), since those blocks are
+    billed for content their bytes do not carry and may come from another role's turn,
   - every prompt token at `max(input, cache_read, cache_write_5m, cache_write_1h)` taken
     over **all** of the model's tiers; output = `max_tokens x` the max output rate over all
     tiers, so the bound holds by construction even for non-monotonic tables,
@@ -94,12 +95,19 @@ Rules:
     the request asking; fast mode is a request parameter), rounded up,
   - with `fallbacks`, summed over the requested model and every fallback model.
     `FallbackEntry { model }` has no `max_tokens`, so every attempt uses the request's.
-  - `MessagesRequest` cannot express `service_tier` / `inference_geo` / `speed`, so a
-    request never asks for non-standard pricing (refused by construction).
+  - `MessagesRequest` cannot express `service_tier` / `inference_geo` / `speed`.
+    `service_tier: "priority"` cannot come back for any model in the table: Priority Tier is
+    not supported on Opus 5.5 or Haiku 5.5 (a Priority Tier request naming them fails
+    validation). Any other unexpected non-standard value is priced with
+    `fallback_multiplier`, flagged, and stops the run after that one call, so the overshoot
+    is bounded to one call.
+- **Model IDs** match exactly. Opus 5.5 and Haiku 5.5 IDs have no date suffix; an
+  unexpected served ID (e.g. a dated snapshot) is priced at the dearest rates and flagged,
+  which stops the run after that one call.
 - Validation on load: at least one model; tiers non-empty, strictly ascending thresholds,
   exactly the last tier `"inf"`; exact prices as above; no unknown fields; modifier keys
   `<field>_<value>` with a known field, multipliers >= 1, `fallback_multiplier` >= 2 and >=
-  every other multiplier. Load errors: `PricingError::Read { path }` (I/O error as
+  every other multiplier, `server_default_bound` ≥ `inference_geo_us` when present. Load errors: `PricingError::Read { path }` (I/O error as
   `source`), `Parse { origin, source }`, `Invalid { origin, reason }`; `origin` is the file
   path when loaded from a file.
 
@@ -119,8 +127,8 @@ Deps: `toml` (+ `serde`).
       request (property-style test over the fixture set + random usage within bounds).
 - [ ] `max_cost` uses the max over components and tiers (exact values for a `cache_read`-
       dearest, a `cache_write_5m`-dearest and a non-monotonic table).
-- [ ] `max_cost` counts each opaque thinking block as `max_tokens` (or
-      `opaque_block_tokens`) prompt tokens.
+- [ ] `max_cost` counts each opaque thinking block as `max(max_tokens, opaque_block_tokens)`
+      prompt tokens (default 16000: `max_tokens` 64 + one block → 16 000).
 - [ ] `max_cost` with fallbacks = sum over the chain.
 - [ ] `max_cost` includes the `server_default_bound` factor (1.1), and bounds a response
       reporting `inference_geo: "us"` for a request that omitted it.
@@ -142,6 +150,8 @@ Deps: `toml` (+ `serde`).
 - `arc_llm::pricing::tests::max_cost_sums_fallback_chain`
 - `arc_llm::pricing::tests::max_cost_takes_the_max_over_components_and_tiers`
 - `arc_llm::pricing::tests::max_cost_counts_opaque_thinking_blocks`
+- `arc_llm::pricing::tests::opaque_block_from_another_role_counts_the_default_allowance`
+- `arc_llm::pricing::tests::max_cost_includes_the_server_default_bound`
 - `arc_llm::pricing::tests::max_cost_rejects_any_unknown_model_up_front`
 - `arc_llm::pricing::tests::unknown_model_is_priced_at_the_dearest_rates_and_flagged`
 - `arc_llm::pricing::tests::nonstandard_usage_is_priced_with_multipliers_and_flagged`

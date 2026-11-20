@@ -36,6 +36,10 @@ const MODIFIER_FIELDS: [(&str, &str); 3] = [
 const MIN_FALLBACK: u64 = 2_000_000;
 /// Default `server_default_bound`: the US-only inference multiplier (1.1).
 const DEFAULT_SERVER_BOUND: u64 = 1_100_000;
+/// Default `opaque_block_tokens`: the largest default role `max_tokens` (D19). It must be
+/// ≥ every role's `max_tokens` (including `ARC_MAX_TOKENS_<ROLE>` overrides), since a
+/// block may come from another role's turn (D24).
+const DEFAULT_OPAQUE_BLOCK_TOKENS: u64 = 16_000;
 
 /// An amount of US dollars in integer micro-dollars (1 = $0.000001). Displays as dollars.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -258,8 +262,8 @@ pub struct PriceTable {
     models: BTreeMap<String, ModelPrices>,
     /// Component-wise maximum over every model and tier: prices unknown models.
     dearest: Rates,
-    /// Prompt tokens charged per opaque thinking block in `max_cost`; `None` = `max_tokens`.
-    opaque_block_tokens: Option<u64>,
+    /// Prompt tokens per opaque thinking block in `max_cost`, at least `max_tokens` (D24).
+    opaque_block_tokens: u64,
     /// `"<field>_<value>"` → multiplier in millionths.
     multipliers: BTreeMap<String, u64>,
     /// Multiplier in millionths for a non-standard value not in `multipliers`.
@@ -360,37 +364,19 @@ impl PriceTable {
         if models.is_empty() {
             return Err(invalid("no models".into()));
         }
-        let mut multipliers = BTreeMap::new();
-        let mut fallback = None;
-        let mut server_default_bound = DEFAULT_SERVER_BOUND;
-        for (key, v) in &raw.modifiers {
-            let m = micros(key, v)?;
-            if m < 1_000_000 {
-                return Err(invalid(format!("{key}: a multiplier must be ≥ 1")));
-            }
-            let known = MODIFIER_FIELDS.iter().any(|(f, _)| {
-                key.strip_prefix(f)
-                    .and_then(|r| r.strip_prefix('_'))
-                    .is_some_and(|v| !v.is_empty())
-            });
-            match key.as_str() {
-                "fallback_multiplier" => fallback = Some(m),
-                "server_default_bound" => server_default_bound = m,
-                _ if known => drop(multipliers.insert(key.clone(), m)),
-                _ => return Err(invalid(format!("unknown modifier `{key}`"))),
-            }
-        }
-        let largest = multipliers.values().copied().max().unwrap_or(0);
-        let fallback_multiplier = fallback.unwrap_or(largest.max(MIN_FALLBACK));
-        if fallback_multiplier < largest.max(MIN_FALLBACK) {
-            return Err(invalid(
-                "fallback_multiplier must be ≥ 2 and ≥ every other multiplier".into(),
-            ));
-        }
+        let mods = raw
+            .modifiers
+            .iter()
+            .map(|(k, v)| Ok((k.clone(), micros(k, v)?)))
+            .collect::<Result<_, PricingError>>()?;
+        let (multipliers, fallback_multiplier, server_default_bound) =
+            modifiers(mods).map_err(invalid)?;
         Ok(Self {
             models,
             dearest,
-            opaque_block_tokens: raw.opaque_block_tokens,
+            opaque_block_tokens: raw
+                .opaque_block_tokens
+                .unwrap_or(DEFAULT_OPAQUE_BLOCK_TOKENS),
             multipliers,
             fallback_multiplier,
             server_default_bound,
@@ -413,6 +399,10 @@ impl PriceTable {
     /// [`Usage::cache_write_split`]. Then the multipliers for its non-standard
     /// `service_tier` / `inference_geo` / `speed` (the iteration's own value, else the
     /// top-level one) apply to the whole attempt. See [`CallCost`] for what is flagged.
+    ///
+    /// Model IDs match exactly. Opus 5.5 and Haiku 5.5 IDs carry no date suffix; an
+    /// unexpected served ID (e.g. a dated snapshot) is priced at the dearest rates and
+    /// flagged, which stops the run after that one call.
     pub fn cost(&self, usage: &Usage, served_model: &str) -> CallCost {
         let mut cost = CallCost::default();
         match usage.iterations.as_deref() {
@@ -491,14 +481,19 @@ impl PriceTable {
     /// Fails with [`PricingError::UnknownModel`] before pricing anything if the requested
     /// model or any fallback is missing. Prompt tokens are bounded by the UTF-8 byte length
     /// of the serialised request (a token is never shorter than a byte), plus, per opaque
-    /// `thinking` / `redacted_thinking` block, `opaque_block_tokens` (default: the request's
-    /// `max_tokens`; D24), since such a block is billed for content it does not carry. Every
+    /// `thinking` / `redacted_thinking` block, `max(max_tokens, opaque_block_tokens)` (default
+    /// 16000; D24), since such a block is billed for content it does not carry and may come
+    /// from another role's turn. Every
     /// prompt token is priced at the dearest prompt rate of any of the model's tiers, and
     /// `max_tokens` at its dearest output rate, times `server_default_bound` (default 1.1:
     /// a workspace default can apply US-only inference without the request asking).
     /// Summed over the requested model and every fallback model, since each attempt can be
-    /// billed. `MessagesRequest` cannot express `service_tier` / `inference_geo` / `speed`,
-    /// so a request never asks for non-standard pricing itself; [`Self::cost`] flags any.
+    /// billed. `MessagesRequest` cannot express `service_tier` / `inference_geo` / `speed`.
+    /// `service_tier: "priority"` cannot come back for any model in the table: Priority Tier
+    /// is not supported on Opus 5.5 or Haiku 5.5 (a Priority Tier request naming them fails
+    /// validation). Any other unexpected non-standard value is priced by [`Self::cost`] with
+    /// `fallback_multiplier` and flagged, which stops the run after that one call, so the
+    /// overshoot is bounded to one call.
     pub fn max_cost(&self, request: &MessagesRequest) -> Result<MicroUsd, PricingError> {
         let fallbacks = request.fallbacks.iter().flatten().map(|f| f.model.as_str());
         let models = std::iter::once(request.model.as_str())
@@ -519,7 +514,7 @@ impl PriceTable {
                 )
             })
             .count();
-        let per_opaque = self.opaque_block_tokens.unwrap_or(output);
+        let per_opaque = self.opaque_block_tokens.max(output);
         let prompt = u64::try_from(opaque)
             .unwrap_or(u64::MAX)
             .saturating_mul(per_opaque)
@@ -534,6 +529,46 @@ impl PriceTable {
             })
             .sum())
     }
+}
+
+/// Split validated `[modifiers]` (values in millionths) into `(field multipliers,
+/// fallback_multiplier, server_default_bound)`, applying defaults and the ordering rules.
+fn modifiers(mods: BTreeMap<String, u64>) -> Result<(BTreeMap<String, u64>, u64, u64), String> {
+    let mut multipliers = BTreeMap::new();
+    let (mut fallback, mut server_default_bound) = (None, DEFAULT_SERVER_BOUND);
+    for (key, m) in mods {
+        if m < 1_000_000 {
+            return Err(format!("{key}: a multiplier must be ≥ 1"));
+        }
+        let known = MODIFIER_FIELDS.iter().any(|(f, _)| {
+            key.strip_prefix(f)
+                .and_then(|r| r.strip_prefix('_'))
+                .is_some_and(|v| !v.is_empty())
+        });
+        match key.as_str() {
+            "fallback_multiplier" => fallback = Some(m),
+            "server_default_bound" => server_default_bound = m,
+            _ if known => drop(multipliers.insert(key, m)),
+            _ => return Err(format!("unknown modifier `{key}`")),
+        }
+    }
+    let floor = multipliers
+        .values()
+        .copied()
+        .max()
+        .unwrap_or(0)
+        .max(MIN_FALLBACK);
+    let fallback = fallback.unwrap_or(floor);
+    if fallback < floor {
+        return Err("fallback_multiplier must be ≥ 2 and ≥ every other multiplier".into());
+    }
+    if multipliers
+        .get("inference_geo_us")
+        .is_some_and(|&geo| server_default_bound < geo)
+    {
+        return Err("server_default_bound must be ≥ inference_geo_us".into());
+    }
+    Ok((multipliers, fallback, server_default_bound))
 }
 
 /// Tokens × rate. Exact: each factor is below 2^64, so the product fits in a `u128`.
