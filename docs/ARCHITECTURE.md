@@ -22,7 +22,9 @@ invocation cost.
 | Registries: entry points + function descriptions (vector-indexed) | `arc-core` + `arc-embed` |
 | Embeddings (EmbeddingGemma, 768-d) + flat index | `arc-embed` |
 | Roles S, B, T, G, J | `arc-llm` |
-| Construction pipeline (isolation → decomposition → parameters → planning → implement/verify loop) | future `arc-build` |
+| Construction pipeline §2.2.1: isolation → decomposition → parameter recognition → planning → implement/verify loop (J judges each function; static check that `narrate` calls are present), then root-level validation (Stage 1 correctness, Stage 2 N extraction round-trips via T) | future `arc-build` |
+| Entry points §2.2.1: register both the template `q(•1…•n)` and the original input `q(o)` | `arc-core` registry, written by `arc-build` |
+| Per-sample cache merged into a master cache on success (§3.4) | `arc-build` (needed once there is more than one seed, i.e. M6) |
 | Invocation pipeline IS1–IS4 + gated `serve()` | future `arc-serve` (or in `arc-core`) |
 | Evaluation (SAcc/CAcc/fidelity, phrasal/parametric/combined perturbations) | future `arc-eval` |
 | Compilation to a standalone module | later, optional |
@@ -39,7 +41,7 @@ invocation cost.
 | D6 | `dict[str, Any]` ↔ `serde_json::Value` (maps as `serde_json::Map`) | proposed |
 | D7 | Async: `tokio`; HTTP: `reqwest` + rustls | proposed |
 | D8 | IS1 similarity threshold, extraction round-trips N, granularity default: the paper does not give these, so they are configurable and calibrated on a dev split | proposed |
-| D9 | S's extended thinking budget: the paper uses 4096 tokens; T runs at temperature 0 | proposed (follow paper) |
+| D9 | Thinking/sampling: the paper gives S and B a 4096-token thinking budget and runs T at temperature 0 (§3.4). Neither is expressible on our models: `budget_tokens` and non-default `temperature` return HTTP 400 on Opus 5.5 / Haiku 5.5. We use adaptive thinking with a configurable `effort` per role (default S/B/G/J `high`, T `low`) and get determinism from record/replay, not temperature. | proposed (deviation from paper) |
 
 ### D5: executing LLM-generated Rust
 The paper's caches are Python, loaded and run dynamically. With Rust there are three
@@ -91,5 +93,10 @@ Demo API spend is capped at $200/month. All paid calls go through one guard in `
   (`ARC_MONTHLY_BUDGET_USD`, default 200).
 - Records actual usage from the API response to a local ledger (`runs/ledger.jsonl`,
   gitignored) and reports cost per role per run (the paper's Build× and Savings×).
-- The price table lives in config, not code. Use prompt caching for B's repeated context.
+- The price table lives in config, not code. It must support tiered prices (Haiku 5.5 is $0.10/$0.50
+  per MTok up to 100K-token prompts, $0.50/$2.50 beyond) and cache-write/cache-read rates.
+- Thinking tokens are billed as output and count against `max_tokens`, so the max-cost estimate
+  above already covers them. A `refusal` stop reason (or a server-side fallback to another
+  model) must still be recorded at the price of the model that actually served it.
+- Use prompt caching for B's repeated context.
   Use the Batch API (50% off) for evaluation runs.
