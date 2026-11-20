@@ -37,7 +37,7 @@ invocation cost.
 | D2 | B writes cache functions in **Rust** (the paper uses Python) | decided |
 | D3 | EmbeddingGemma 2 runs **in-process via ONNX Runtime** (`ort` crate) on CPU | decided |
 | D4 | S/B/G/J = `claude-opus-5-5`, T = `claude-haiku-5-5`, overridable per role via env | decided |
-| D5 | How generated Rust is executed (see below) | **open: decide in M3** |
+| D5 | How generated Rust is executed: **WebAssembly components** (`wasm32-wasip2`) run in `wasmtime`, primitives as WIT host imports, no WASI filesystem/network/env, fuel + epoch limits (see below) | decided (user, 2026-11-20) |
 | D6 | `dict[str, Any]` ↔ `serde_json::Value` (maps as `serde_json::Map`; `arc_core::Outputs`). Unlike Python dicts, `Outputs` does not preserve insertion order (key order under current features): same-score payload ties resolve by key order and `Layer::into_outputs` loses `store` order, while `Layer::iter` keeps insertion order. | decided (M1) |
 | D7 | Async: `tokio`; HTTP: `reqwest` + rustls | proposed |
 | D8 | IS1 similarity threshold, extraction round-trips N, granularity default: the paper does not give these, so they are configurable and calibrated on a dev split | proposed |
@@ -60,7 +60,7 @@ invocation cost.
 The paper's caches are Python, loaded and run dynamically. With Rust there are three
 realistic options:
 
-1. **WebAssembly components (recommended).** Each cache function compiles to
+1. **WebAssembly components (chosen, user decision 2026-11-20).** Each cache function compiles to
    `wasm32-wasip2` and runs in `wasmtime`. The host exposes the primitives (`load`, `do`,
    `lm`, …) as WIT imports. The function then cannot touch the filesystem, network or
    secrets except through the host, and it can be hot-loaded without restarting.
