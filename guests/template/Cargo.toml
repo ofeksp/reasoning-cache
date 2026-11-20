@@ -1,0 +1,42 @@
+# Host-owned crate template for LLM-written cache functions (D30, D35). `build_function`
+# embeds this file, `Cargo.lock`, `src/lib.rs`, `guests/arc-guest` and `wit/` at compile time,
+# writes them into a fresh build directory and adds the one generated file as
+# `src/generated.rs`. The builder (B) never writes any of it. The committed `Cargo.lock` plus
+# `--offline --locked` make adding a dependency impossible.
+[workspace]
+resolver = "3"
+
+[package]
+name = "cache-fn"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "UNLICENSED"
+publish = false
+# No build script, even if a `build.rs` appeared next to this file, and no auto-discovered
+# targets besides the library.
+build = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+arc-guest = { path = "../arc-guest" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Used by the generated `src/generated.rs`, which is not committed.
+[package.metadata.cargo-machete]
+ignored = ["serde", "serde_json"]
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+lto = true
+strip = true
+codegen-units = 1

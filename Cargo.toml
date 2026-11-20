@@ -28,10 +28,14 @@ dirs = "7.0.0"
 hex = "0.4.3"
 jiff = { version = "0.2.43", default-features = false, features = ["serde", "std"] }
 pollster = "1.0.3"
+# Token pass of the D30 source gate; `span-locations` gives line/column for `SourceError`.
+proc-macro2 = { version = "1.0.107", default-features = false, features = ["span-locations"] }
 secrecy = "0.10.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11.1"
+# AST pass of the D30 source gate: the standard Rust parser. No `printing`/`proc-macro`.
+syn = { version = "3.0.10", default-features = false, features = ["full", "visit", "parsing"] }
 tempfile = "3.27.0"
 thiserror = "2"
 # Pure-Rust tokenizer that reads Hugging Face `tokenizer.json` (`convert-tokenizers`).

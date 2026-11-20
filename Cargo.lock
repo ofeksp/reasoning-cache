@@ -71,9 +71,13 @@ name = "arc-host"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "proc-macro2",
+ "rustix",
  "sha2 0.11.1",
+ "syn 3.0.10",
  "tempfile",
  "thiserror",
+ "toml",
  "wasmtime",
  "wat",
 ]

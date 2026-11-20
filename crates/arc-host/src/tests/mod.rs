@@ -2,6 +2,8 @@
 //! with [`build_guest`] (offline; `scripts/gate` pre-fetches the guest dependencies).
 
 mod build;
+mod function;
+mod isolation;
 mod proposals;
 
 use std::collections::BTreeMap;

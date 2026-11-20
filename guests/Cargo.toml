@@ -3,6 +3,8 @@
 [workspace]
 resolver = "3"
 members = ["arc-guest", "echo", "forbidden-*"]
+# `template` is its own host-owned workspace (D30), built only through `build_function`.
+exclude = ["template"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,9 +14,9 @@ license = "UNLICENSED"
 publish = false
 
 [workspace.dependencies]
+# `arc-guest` declares its own dependencies (no inheritance): `guests/template` uses it from
+# outside this workspace.
 arc-guest = { path = "arc-guest" }
-serde_json = "1"
-wit-bindgen = { version = "0.63", default-features = false, features = ["macros", "realloc"] }
 
 [profile.release]
 opt-level = "s"
