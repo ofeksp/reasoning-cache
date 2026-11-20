@@ -4,10 +4,14 @@
 //! configuration in [`config`], and the sealed [`Transport`] trait in [`transport`].
 
 pub mod config;
+pub mod fake;
+pub mod replay;
 pub mod transport;
 pub mod wire;
 
 pub use config::{ConfigError, RoleConfig};
+pub use fake::FakeTransport;
+pub use replay::{RecordingTransport, ReplayTransport};
 pub use transport::{Transport, TransportError};
 
 use std::fmt;
