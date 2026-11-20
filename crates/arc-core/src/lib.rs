@@ -11,3 +11,7 @@
 //!   points and function descriptions.
 //!
 //! Intentionally empty in the initial setup.
+
+mod registry;
+
+pub use registry::{DescriptionRegistry, RegistryError, Resolved};
