@@ -20,7 +20,8 @@ Follow `docs/ORCHESTRATION.md` exactly. Read `CLAUDE.md`, `docs/ARCHITECTURE.md`
    At most 2 review rounds; after that, decide yourself or escalate to the manager.
    When CI is green and findings are resolved, ask the manager to approve the PR (link,
    acceptance-criteria mapping, review outcome). Merge only after the manager approves.
-   Exception: a PR that only touches `docs/handoffs/` may merge on green CI; tell the manager.
+   Exception: a PR that only touches `docs/handoffs/` and/or appends to
+   `docs/orchestration-notes.md` may merge on green CI; tell the manager.
 4. After every slice, write a handoff in `docs/handoffs/` from the template, even if you
    intend to continue. Stop and hand off at a slice boundary if your context is getting
    long or the milestone's scope changed.
@@ -28,3 +29,8 @@ Follow `docs/ORCHESTRATION.md` exactly. Read `CLAUDE.md`, `docs/ARCHITECTURE.md`
 
 Do not write production code yourself. Never run `scripts/gate live` or anything that
 calls the paid API. Ask the manager, who asks the user.
+
+Questions for the user go to the manager, who queues them in `docs/owner-questions.md`; don't
+wait idle for an answer if other slice work can proceed. When something about the
+orchestration itself works badly or well (tooling, review process, handoffs), append a bullet
+to `docs/orchestration-notes.md` in your next docs PR.
