@@ -5,8 +5,9 @@
 //! the D30 source gate (slice 01b) and M4's builder.
 //!
 //! Supported platforms: Unix. The build runs in its own process group, and a timeout kills
-//! the whole group with `/bin/kill`. A grandchild that leaves the group (e.g. a `build.rs`
-//! calling `setsid()`) escapes that kill; slice 01b's template has no `build.rs`.
+//! the whole group (`kill(-pgid, SIGKILL)` via `rustix`). A grandchild that leaves the group
+//! (e.g. a `build.rs` calling `setsid()`) escapes that kill; the `build_function` template has
+//! no `build.rs` of its own (D30), only those of its locked crates.io dependencies.
 
 use std::ffi::OsString;
 use std::io::Read;
@@ -73,6 +74,20 @@ pub fn build_guest(
     target_dir: &Path,
     options: &BuildOptions,
 ) -> Result<PathBuf, HostError> {
+    build_guest_with(manifest, package, target_dir, options, |k| {
+        std::env::var_os(k)
+    })
+}
+
+/// [`build_guest`], reading the inherited variables through `lookup` instead of the process
+/// environment (`build_function` passes its host-owned `CARGO_HOME` this way, D35).
+pub(crate) fn build_guest_with(
+    manifest: &Path,
+    package: &str,
+    target_dir: &Path,
+    options: &BuildOptions,
+    lookup: impl Fn(&str) -> Option<OsString>,
+) -> Result<PathBuf, HostError> {
     let valid_name = !package.is_empty()
         && !package.starts_with('-')
         && package
@@ -89,7 +104,7 @@ pub fn build_guest(
     std::fs::create_dir_all(target_dir).map_err(io(target_dir))?;
     let target_dir = target_dir.canonicalize().map_err(io(target_dir))?;
 
-    let mut cmd = build_command(&manifest, package, &target_dir, |k| std::env::var_os(k));
+    let mut cmd = build_command(&manifest, package, &target_dir, &lookup);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -130,7 +145,7 @@ pub fn build_guest(
     if !status.success() {
         let mut log = out;
         log.extend_from_slice(&err);
-        let dirs = redaction_dirs(&manifest, &target_dir, |k| std::env::var_os(k));
+        let dirs = redaction_dirs(&manifest, &target_dir, &lookup);
         let log = redacted_tail(&log, dirs, cap);
         return Err(HostError::GuestBuild(format!(
             "cargo build -p {package}: {status}\n…{log}"
@@ -246,16 +261,14 @@ fn read_tail(mut r: impl Read + Send + 'static, cap: usize) -> JoinHandle<Vec<u8
 }
 
 /// Kills cargo and everything it started. Returns whether the process group was killed; if
-/// not (no `/bin/kill`, or it failed), only cargo itself is killed and its children may live on.
+/// not, only cargo itself is killed and its children may live on.
 fn kill_group(child: &mut Child) -> bool {
-    // `kill` the group with the system tool: no `unsafe` libc call needed.
-    let group_killed = Command::new("/bin/kill")
-        .args(["-s", "KILL", "--", &format!("-{}", child.id())])
-        .env_clear()
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+    // cargo leads its own group (`process_group(0)`), so its pid is the group id.
+    let group_killed = rustix::process::kill_process_group(
+        rustix::process::Pid::from_child(child),
+        rustix::process::Signal::KILL,
+    )
+    .is_ok();
     let _ = child.kill();
     let _ = child.wait();
     group_killed

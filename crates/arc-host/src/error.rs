@@ -3,6 +3,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::source_gate::SourceError;
+
 /// An error from configuring the engine, checking a component or building a guest.
 ///
 /// A component is untrusted input (D28). What each variant embeds is listed on it; no variant
@@ -72,6 +74,42 @@ pub enum HostError {
     /// (compiler diagnostics).
     #[error("guest build failed: {0}")]
     GuestBuild(String),
+    /// The source gate rejected a generated file (D30); nothing was written or built. Embeds
+    /// every [`SourceError`] (positions, constructs and reasons, which quote at most
+    /// identifiers and paths of the source).
+    #[error("source rejected (D30): {}", join_errors(.0))]
+    SourceRejected(Vec<SourceError>),
+    /// `/.cargo/config.toml` or `/.cargo/config` exists. Cargo runs from `/` and would read it,
+    /// so `build_function` refuses to build (D35). Embeds the host path.
+    #[error("refusing to build: cargo would read {}", .0.display())]
+    AmbientCargoConfig(PathBuf),
+    /// A locked dependency of the template could not be put into the host-owned
+    /// `CARGO_HOME` (D35): it is missing from the registry cache it is copied from, or its
+    /// `.crate` does not match the `Cargo.lock` checksum. Embeds the package and a fixed text.
+    #[error("template dependency {package}: {problem}")]
+    Registry {
+        /// `name-version` of the package.
+        package: String,
+        /// What is wrong.
+        problem: &'static str,
+    },
+    /// The work directory of `build_function` is not a directory owned by this user without
+    /// group or world write access (D35). Embeds the host path.
+    #[error("unsafe build work directory {}: {problem}", path.display())]
+    UnsafeWorkDir {
+        /// The work directory.
+        path: PathBuf,
+        /// What is wrong.
+        problem: &'static str,
+    },
+}
+
+fn join_errors(errors: &[SourceError]) -> String {
+    errors
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// Maximum bytes of guest- or caller-supplied text embedded in an error.
