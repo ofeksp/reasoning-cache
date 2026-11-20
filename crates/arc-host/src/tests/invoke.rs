@@ -1044,3 +1044,43 @@ fn restore_failure_is_reported_even_when_the_guest_failed() {
         other => panic!("expected Host, got {other:?}"),
     }
 }
+
+#[test]
+fn store_embed_cap_counts_new_descriptions_only() {
+    // Three new descriptions use the three embedder calls; an overwrite embeds nothing, so it
+    // is still accepted, while a fourth description and any `load` are refused.
+    let mut config = HostConfig::default();
+    config.max_embed_calls = 3;
+    let mut state = crate::imports::test_state(&config);
+    for d in ["a", "b", "c"] {
+        state.store(d.into(), "1".into()).unwrap().unwrap();
+    }
+    state.store("a".into(), "2".into()).unwrap().unwrap();
+    assert!(matches!(
+        state.store("d".into(), "1".into()).unwrap(),
+        Err(WitError::Limit(_))
+    ));
+    assert!(matches!(
+        state.load("q".into()).unwrap(),
+        Err(WitError::Limit(_))
+    ));
+}
+
+#[test]
+fn invalid_json_counts_against_the_parse_cap() {
+    // Two invalid 5-byte values use the whole 10-byte parse budget, so even a valid value is
+    // then refused: invalid JSON is not refunded.
+    let mut config = HostConfig::default();
+    config.max_parsed_json_bytes = 10;
+    let mut state = crate::imports::test_state(&config);
+    for _ in 0..2 {
+        assert!(matches!(
+            state.store("a".into(), "{{{{{".into()).unwrap(),
+            Err(WitError::InvalidJson(_))
+        ));
+    }
+    assert!(matches!(
+        state.store("a".into(), "1".into()).unwrap(),
+        Err(WitError::Limit(_))
+    ));
+}
