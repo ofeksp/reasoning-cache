@@ -100,6 +100,22 @@ prompt. The wasm sandbox (D28) does not help, because all of this happens before
       - a source carrying a `build.rs` (impossible by construction: the API takes one string;
         the test shows that a `fn main` that writes files is just inert code in a cdylib and is
         never run).
+- [ ] **Cargo isolation (hard criterion, manager 2026-11-20).** `build_function` uses a host-owned
+      `CARGO_HOME` (vendored or pre-fetched registry, no user config) and a build directory with no
+      user-writable ancestors and no reachable ancestor `.cargo/`. If that isn't possible, `--config` plus
+      `CARGO_HOME` isolation must be proven. Tests:
+      - plant `[env]` (`PATH` with `force`, `DYLD_INSERT_LIBRARIES`/`LD_PRELOAD`), `[source]` replacement
+        (a directory source with checksums copied from the lockfile, which `--locked` does not catch),
+        `paths` overrides, `build.build-dir`, a `links` override, and a host linker (both
+        `[target.<host-triple>]` and `[target.'cfg(target_os = …)']`) in a parent
+        directory's `.cargo/config.toml` and in the user's `CARGO_HOME/config.toml`, and show that none
+        of them reaches the build (marker files never created, planted env var absent);
+      - slice 01 found that `--config target.*.rustflags=[]` merges rather than overrides, so verify
+        each override with a planted value.
+- [ ] A raw string, string literal or comment containing the text `include_str!(` is **accepted**:
+      the gate works on tokens, not text, so B's narration strings never cause false positives
+      (manager).
+- [ ] The token-pass tests include `#[doc = include_str!("…")]` and `#[doc = env!("…")]` (manager).
 - [ ] Accepted fixtures: the slice 05 GSM8K functions, plus one using `serde` derive, `json!`,
       `BTreeMap` and `format!`.
 - [ ] e2e test `build_function_rejected_never_reaches_cargo`: a rejected file produces

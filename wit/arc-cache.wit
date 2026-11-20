@@ -1,0 +1,35 @@
+// The contract between the ARC execution host (`crates/arc-host`) and cache functions
+// (`guests/`). Paper §2.1 primitives as host imports (D5, D26); no frame import (D27).
+package arc:cache@0.1.0;
+
+interface host {
+  /// JSON text of one value (D6, D26).
+  type json = string;
+  record loaded { description: string, value: json, score: f32 }
+  variant host-error {
+    not-found(string), invalid-json(string), limit(string),
+    callee-failed(string), unsupported(string), llm(string),
+  }
+  /// Outputs of a `do` call, kept with their embeddings (D27).
+  resource outputs {
+    load: func(query: string) -> result<option<loaded>, host-error>;
+    get: func(description: string) -> option<json>;
+    to-json: func() -> json;
+  }
+  load: func(query: string) -> result<option<loaded>, host-error>;
+  store: func(description: string, value: json) -> result<_, host-error>;
+  narrate: func(text: string) -> result<_, host-error>;
+  %do: func(description: string, payload: json) -> result<outputs, host-error>;
+  lm: func(prompt: string) -> result<string, host-error>;
+  extract: func(text: string, description: string) -> result<json, host-error>;
+  convert: func(value: json, target: string) -> result<json, host-error>;
+  smart-convert: func(value: json, target: string) -> result<json, host-error>;
+  invoke-tool: func(name: string, args: json) -> result<json, host-error>;
+}
+
+/// A semantic function `f: Context -> dict[str, Any]` (§2.1): it reads its context with
+/// `load` and writes its outputs with `store`.
+world semantic-function {
+  import host;
+  export run: func() -> result<_, string>;
+}
