@@ -30,14 +30,21 @@ fi
 step() { printf '\n\033[1;34m[gate:%s]\033[0m %s\n' "$level" "$*"; }
 need() { command -v "$1" >/dev/null 2>&1 || { echo "missing tool: $1 (run scripts/bootstrap.sh)" >&2; exit 127; }; }
 
+guests=(--manifest-path guests/Cargo.toml)
+
 run_fast() {
   step "rustfmt";  cargo fmt --all -- --check
+  step "rustfmt (guests)"; cargo fmt "${guests[@]}" --all -- --check
   step "clippy";   cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+  step "clippy (guests, wasm32-wasip2)"
+  cargo clippy "${guests[@]}" --workspace --target wasm32-wasip2 --locked -- -D warnings
   step "machete";  need cargo-machete; cargo machete
 }
 
 run_test() {
   need cargo-nextest
+  # Tests build guests with `cargo build --offline`; fetch their dependencies first.
+  step "fetch guest dependencies"; cargo fetch "${guests[@]}" --locked
   step "tests (excluding e2e)"
   cargo nextest run --workspace --all-features --locked --no-tests=pass -E 'not binary(/^e2e/)'
   step "doctests"; cargo test --workspace --all-features --locked --doc
@@ -47,6 +54,7 @@ run_full() {
   step "e2e (replayed fixtures)"
   cargo nextest run --workspace --all-features --locked --no-tests=pass -E 'binary(/^e2e/)'
   step "cargo-deny"; need cargo-deny; cargo deny --log-level error check
+  step "cargo-deny (guests)"; cargo deny "${guests[@]}" --log-level error check
   step "gitleaks (full history)"; need gitleaks; gitleaks git --redact --no-banner .
   step "release build"; cargo build --workspace --release --locked
 }

@@ -47,5 +47,8 @@ A change is done only when `scripts/gate test` passes. Never bypass hooks (`--no
 - `crates/arc-core`: semantic functions, Context layers, registries, primitives
 - `crates/arc-embed`: embedder trait, EmbeddingGemma 2 (ONNX), vector index
 - `crates/arc-llm`: roles S/B/T/G/J, Anthropic client, record/replay
+- `crates/arc-host`: cache execution host (wasmtime components, import allowlist, guest build)
 - `crates/arc-cli`: `arc` binary
+- `guests/`: separate `wasm32-wasip2` workspace (guest SDK `arc-guest`, test fixtures)
+- `wit/`: `arc-cache.wit`, the host/guest contract
 - `docs/`: architecture, plan, orchestration, handoffs
