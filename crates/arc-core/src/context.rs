@@ -9,6 +9,7 @@
 //! move-only [`Frame`] from [`Context::enter`] and hand it back to [`Context::exit`];
 //! raw push/pop is not public.
 
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -244,13 +245,15 @@ impl Context {
     /// # Errors
     /// [`ContextError::Embed`] if embedding fails; nothing is pushed.
     pub fn enter(&mut self, payload: &Outputs) -> Result<Frame, ContextError> {
+        let layer_id = self.next_layer_id;
+        // Checked before embedding, so an overflow never spends an embed call.
+        let next_layer_id = layer_id
+            .checked_add(1)
+            .ok_or(ContextError::Internal("layer id counter overflowed"))?;
         // `from_map` builds the layer at the embedder's dimension and rejects vectors
         // of any other, so every pushed layer matches the root.
         let layer = Layer::from_map(self.embedder.as_ref(), payload)?;
-        let layer_id = self.next_layer_id;
-        self.next_layer_id = layer_id
-            .checked_add(1)
-            .ok_or(ContextError::Internal("layer id counter overflowed"))?;
+        self.next_layer_id = next_layer_id;
         self.above.push((layer_id, layer));
         Ok(Frame {
             ctx_id: self.id,
@@ -297,27 +300,37 @@ impl Context {
     /// `f`, then [`Context::exit`]. Returns `f`'s value together with the callee's
     /// layer, which holds the payload plus anything `f` stored (§2.1 `do`; D11, D23).
     ///
-    /// The depth from before the call is restored when `f` returns, whether it
-    /// succeeded, failed, or entered frames it did not exit. If `f` panics, the
-    /// callee layer stays on the stack until an enclosing frame is exited; with no
-    /// enclosing frame, discard the `Context`.
+    /// The depth from before the call is restored when `f` returns (succeeded,
+    /// failed, or entered frames it did not exit) and when `f` panics: the frame is
+    /// exited, then the panic resumes. The one exception: if `f` exits a frame that
+    /// encloses this call (one it did not create), this call's layer is already gone,
+    /// and anything `f` entered afterwards and did not exit stays on the stack as an
+    /// orphan that no frame can exit. Callers must not let a callee exit frames it did
+    /// not create (D23).
     ///
     /// # Blocking
     /// As [`Context::enter`], plus whatever `f` does.
     ///
     /// # Errors
     /// [`Context::enter`]'s error (`f` does not run); otherwise `f`'s own error,
-    /// unchanged even if the exit also failed; otherwise [`Context::exit`]'s error
-    /// (e.g. `FrameGone` if `f` exited a captured enclosing frame).
+    /// unchanged even if the exit also failed (so it can hide a `FrameGone`);
+    /// otherwise [`Context::exit`]'s error (`FrameGone` if `f` exited an enclosing
+    /// frame).
     pub fn with_payload<R, E: From<ContextError>>(
         &mut self,
         payload: &Outputs,
         f: impl FnOnce(&mut Context) -> Result<R, E>,
     ) -> Result<(R, Layer), E> {
         let frame = self.enter(payload)?;
-        let result = f(self);
+        // `AssertUnwindSafe` is sound: on unwind, `exit` below discards the callee's
+        // layer (and everything above it) before the panic resumes, so no state `f`
+        // may have left half-written stays reachable.
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| f(self)));
         let exited = self.exit(frame);
-        let r = result?;
+        let r = match result {
+            Ok(r) => r?,
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
         Ok((r, exited?))
     }
 }
@@ -887,6 +900,167 @@ mod tests {
         assert!(c.top().get_exact("y").is_none());
         e.set_failing(false);
         assert_eq!(c.exit(frame).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn stale_frame_below_top_leaves_stack_unchanged() {
+        let mut c = ctx();
+        let outer = c.enter(&empty()).unwrap();
+        let stale = c.enter(&empty()).unwrap(); // depth 3
+        c.exit(outer).unwrap();
+
+        let a = c.enter(&outputs(&[("a", json!(1))])).unwrap();
+        let b = c.enter(&outputs(&[("b", json!(2))])).unwrap();
+        let d = c.enter(&outputs(&[("d", json!(3))])).unwrap();
+        assert_eq!(c.depth(), 4);
+
+        // `stale` points at depth 3, below the top, now held by `b`.
+        assert!(matches!(c.exit(stale), Err(ContextError::FrameGone)));
+        assert_eq!(c.depth(), 4, "FrameGone must not truncate");
+        assert_eq!(c.top().get_exact("d"), Some(&json!(3)));
+
+        assert_eq!(c.exit(d).unwrap().get_exact("d"), Some(&json!(3)));
+        assert_eq!(c.exit(b).unwrap().get_exact("b"), Some(&json!(2)));
+        assert_eq!(c.exit(a).unwrap().get_exact("a"), Some(&json!(1)));
+    }
+
+    #[test]
+    fn foreign_frame_below_top_leaves_stack_unchanged() {
+        // Same depth and same layer id as B's bottom layer: only the context id
+        // tells them apart.
+        let mut a = ctx();
+        let mut b = ctx();
+        let fa = a.enter(&empty()).unwrap(); // depth 2, layer id 0
+        let b_frames: Vec<Frame> = (0..3).map(|_| b.enter(&empty()).unwrap()).collect();
+        assert_eq!(b.depth(), 4);
+        assert!(matches!(b.exit(fa), Err(ContextError::ForeignFrame)));
+        assert_eq!(b.depth(), 4, "ForeignFrame must not truncate");
+        assert_eq!(a.depth(), 2);
+
+        // A layer id that matches none of B's.
+        let mut a2 = ctx();
+        for _ in 0..5 {
+            let f = a2.enter(&empty()).unwrap();
+            a2.exit(f).unwrap();
+        }
+        let fa2 = a2.enter(&empty()).unwrap(); // depth 2, layer id 5
+        assert!(matches!(b.exit(fa2), Err(ContextError::ForeignFrame)));
+        assert_eq!(b.depth(), 4);
+        assert_eq!(a2.depth(), 2);
+
+        for f in b_frames.into_iter().rev() {
+            b.exit(f).unwrap();
+        }
+        assert_eq!(b.depth(), 1);
+    }
+
+    #[test]
+    fn with_payload_exits_frame_when_f_panics() {
+        let mut c = ctx();
+        let base = c.enter(&outputs(&[("base input", json!(0))])).unwrap();
+        let before = c.depth();
+
+        let caught = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            c.with_payload(
+                &outputs(&[("x", json!(1))]),
+                |c| -> Result<(), CalleeError> {
+                    c.store("half-written", json!(1))?;
+                    let _inner = c.enter(&empty())?;
+                    panic!("callee panicked");
+                },
+            )
+        }));
+        assert!(caught.is_err(), "the panic resumes");
+        assert_eq!(c.depth(), before);
+        assert!(c.load("half-written").unwrap().is_none());
+
+        c.exit(base).unwrap();
+        c.store("the area of the rectangle", json!(12)).unwrap();
+        let hit = c.load_required("the area of the rectangle").unwrap();
+        assert_eq!((hit.layer, hit.value), (0, json!(12)));
+    }
+
+    #[test]
+    fn callee_exiting_enclosing_frame_leaves_orphan() {
+        // Pins documented misuse (D23): f exits a frame it did not create, then
+        // enters again without exiting. The new layer is orphaned.
+        let mut c = ctx();
+        let payload = outputs(&[("x", json!(1))]);
+
+        let outer = c.enter(&empty()).unwrap();
+        let res = c.with_payload(&payload, move |c| -> Result<(), CalleeError> {
+            c.exit(outer)?;
+            drop(c.enter(&outputs(&[("orphan one", json!(1))]))?);
+            Err(CalleeError::Failed)
+        });
+        assert!(matches!(res, Err(CalleeError::Failed)), "hides FrameGone");
+        assert_eq!(c.depth(), 2, "orphan remains");
+        assert_eq!(c.top().get_exact("orphan one"), Some(&json!(1)));
+
+        let outer = c.enter(&empty()).unwrap(); // depth 3
+        let res = c.with_payload(&payload, move |c| -> Result<(), CalleeError> {
+            c.exit(outer)?;
+            drop(c.enter(&outputs(&[("orphan two", json!(2))]))?);
+            Ok(())
+        });
+        assert!(matches!(
+            res,
+            Err(CalleeError::Context(ContextError::FrameGone))
+        ));
+        assert_eq!(c.depth(), 3, "both orphans remain");
+        assert_eq!(c.top().get_exact("orphan two"), Some(&json!(2)));
+    }
+
+    #[test]
+    fn threshold_is_inclusive_at_context_level() {
+        let e: Arc<dyn Embedder> = Arc::new(FakeEmbedder::new(DIM).unwrap());
+        let stored = "the area of the rectangle";
+        let query = "area of the rectangle in metres";
+        let score = {
+            let mut probe = Context::new(
+                Arc::clone(&e),
+                ContextConfig {
+                    load_min_score: -1.0,
+                },
+            )
+            .unwrap();
+            probe.store(stored, json!(12)).unwrap();
+            probe.load(query).unwrap().unwrap().score
+        };
+        assert!(score > 0.0 && score < 1.0, "score {score}");
+
+        let at = |min_score: f32| {
+            let mut c = Context::new(
+                Arc::clone(&e),
+                ContextConfig {
+                    load_min_score: min_score,
+                },
+            )
+            .unwrap();
+            c.store(stored, json!(12)).unwrap();
+            c.load(query).unwrap()
+        };
+        assert!(at(score).is_some(), "score == threshold hits");
+        assert!(
+            at(f32::from_bits(score.to_bits() + 1)).is_none(),
+            "next f32 up misses"
+        );
+    }
+
+    #[test]
+    fn query_embed_failure_is_an_error_not_a_miss() {
+        let e = TestEmbedder::new();
+        let mut c = Context::new(e.clone(), ContextConfig::default()).unwrap();
+        c.store("the area of the rectangle", json!(12)).unwrap();
+        e.set_failing(true);
+        assert!(matches!(
+            c.load("the area of the rectangle"),
+            Err(ContextError::Embed(_))
+        ));
+        assert!(matches!(
+            c.load_required("the area of the rectangle"),
+            Err(ContextError::Embed(_))
+        ));
     }
 
     #[test]
