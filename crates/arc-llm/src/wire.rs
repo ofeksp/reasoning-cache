@@ -223,8 +223,10 @@ pub enum InputBlock {
     },
     /// A thinking block returned by the model.
     Thinking {
-        /// Thinking text (empty when display is `omitted`).
-        thinking: String,
+        /// Thinking text, sent back exactly as received: `Some("")` or `None` (absent)
+        /// under `display: "omitted"` (D20).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thinking: Option<String>,
         /// Opaque signature.
         signature: String,
     },
@@ -284,8 +286,10 @@ pub enum ContentBlock {
     },
     /// Thinking.
     Thinking {
-        /// Thinking text.
-        thinking: String,
+        /// Thinking text. Opus 5.5 never returns raw thinking: `""` or absent under
+        /// `display: "omitted"` (D20). Nothing may depend on it.
+        #[serde(default)]
+        thinking: Option<String>,
         /// Opaque signature.
         signature: String,
     },
@@ -561,7 +565,7 @@ mod tests {
                         role: MessageRole::Assistant,
                         content: vec![
                             InputBlock::Thinking {
-                                thinking: "t".into(),
+                                thinking: Some("t".into()),
                                 signature: "s".into(),
                             },
                             InputBlock::RedactedThinking { data: "d".into() },
@@ -715,6 +719,28 @@ mod tests {
             r#"{"type":"redacted_thinking","data":"EmwKAhgBEgy3vRedacted=="}"#
         );
         assert!(ContentBlock::Unknown.to_input().is_none());
+    }
+
+    /// D20: Opus 5.5 never returns raw thinking; with `display: "omitted"` the
+    /// `thinking` field is `""` or absent. Both parse and round-trip unchanged, and
+    /// `text()` never depends on thinking content.
+    #[test]
+    fn omitted_thinking_empty_or_missing_round_trips() {
+        for block in [
+            json!({"type": "thinking", "thinking": "", "signature": "sig=="}),
+            json!({"type": "thinking", "signature": "sig=="}),
+        ] {
+            let r: MessagesResponse = serde_json::from_value(json!({
+                "id": "m", "model": "claude-opus-5-5", "role": "assistant",
+                "content": [block.clone(), {"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            }))
+            .unwrap();
+            assert_eq!(r.text(), "ok");
+            let back = serde_json::to_value(r.content[0].to_input().unwrap()).unwrap();
+            assert_eq!(back, block);
+        }
     }
 
     #[test]
