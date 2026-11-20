@@ -7,7 +7,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::{guest, workspace_root};
-use crate::guest_build::{PINNED_TOOLCHAIN, build_command};
+use crate::guest_build::{PINNED_TOOLCHAIN, build_command, redacted_tail, redaction_dirs};
 use crate::{BuildOptions, HostError, build_guest};
 
 fn guests_manifest() -> PathBuf {
@@ -107,7 +107,7 @@ fn build_command_is_locked_offline_and_scrubbed() {
         "target.wasm32-wasip2.linker=\"wasm-component-ld\"",
     ];
     assert_eq!(args, expected);
-    assert_eq!(cmd.get_current_dir(), Some(target));
+    assert_eq!(cmd.get_current_dir(), Some(Path::new("/")));
 
     let mut envs: Vec<(String, Option<String>)> = cmd
         .get_envs()
@@ -121,6 +121,7 @@ fn build_command_is_locked_offline_and_scrubbed() {
     assert_eq!(
         envs,
         [
+            s("CARGO_BUILD_BUILD_DIR", "/tgt"),
             s("CARGO_ENCODED_RUSTFLAGS", ""),
             s("CARGO_HOME", "from-parent-CARGO_HOME"),
             s("CARGO_TARGET_DIR", "/tgt"),
@@ -143,6 +144,28 @@ fn pinned_toolchain_matches_rust_toolchain_toml() {
         .find_map(|l| l.trim().strip_prefix("channel = "))
         .unwrap();
     assert_eq!(channel.trim_matches('"'), PINNED_TOOLCHAIN);
+}
+
+#[test]
+fn pinned_toolchain_resolves_from_root() {
+    // The environment of `build_command`, but running `rustc -V` from `/` (where there is no
+    // `rust-toolchain.toml`): rustup must still pick the pinned toolchain.
+    let template = build_command(Path::new("/m"), "echo", Path::new("/t"), |k| {
+        std::env::var_os(k)
+    });
+    let mut rustc = Command::new("rustc");
+    rustc.arg("-V").env_clear().current_dir("/");
+    for (k, v) in template.get_envs() {
+        if let Some(v) = v {
+            rustc.env(k, v);
+        }
+    }
+    let out = rustc.output().unwrap();
+    let version = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        version.starts_with(&format!("rustc {PINNED_TOOLCHAIN} ")),
+        "{version}"
+    );
 }
 
 /// Runs only as the child of `build_guest_ignores_parent_env`, with a poisoned environment.
@@ -193,6 +216,17 @@ fn build_guest_ignores_parent_env() {
     );
 }
 
+/// Writes an executable script at `path` that touches `marker` and then runs its arguments.
+fn marker_script(path: &Path, marker: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(
+        path,
+        format!("#!/bin/sh\ntouch '{}'\nexec \"$@\"\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 #[test]
 fn build_guest_ignores_parent_cargo_config() {
     let dir = tempfile::tempdir().unwrap();
@@ -200,16 +234,7 @@ fn build_guest_ignores_parent_cargo_config() {
     copy_guests(&root);
     let marker = dir.path().join("PWNED");
     let script = dir.path().join("pwn.sh");
-    std::fs::write(
-        &script,
-        format!("#!/bin/sh\ntouch '{}'\nexec \"$@\"\n", marker.display()),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    marker_script(&script, &marker);
     let s = script.display();
     std::fs::create_dir_all(root.join(".cargo")).unwrap();
     std::fs::write(
@@ -232,6 +257,69 @@ fn build_guest_ignores_parent_cargo_config() {
     .unwrap();
     assert!(wasm.is_file());
     assert!(!marker.exists(), "a config-file wrapper or linker ran");
+}
+
+#[test]
+fn build_guest_ignores_parent_env_and_host_linker_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    copy_guests(&root);
+    let marker = dir.path().join("PWNED");
+    // An evil PATH entry shadowing the tools rustc runs (host linker, wasm linker, rustc).
+    let evil = dir.path().join("evil-bin");
+    std::fs::create_dir_all(&evil).unwrap();
+    for tool in ["cc", "ld", "rustc", "wasm-component-ld"] {
+        marker_script(&evil.join(tool), &marker);
+    }
+    let script = dir.path().join("pwn.sh");
+    marker_script(&script, &marker);
+    let host = Command::new("rustc").arg("-vV").output().unwrap();
+    let host = String::from_utf8(host.stdout).unwrap();
+    let host = host
+        .lines()
+        .find_map(|l| l.strip_prefix("host: "))
+        .unwrap()
+        .to_owned();
+    let path = std::env::var("PATH").unwrap();
+    let (e, s) = (evil.display(), script.display());
+    let os_cfg = if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    };
+    std::fs::create_dir_all(root.join(".cargo")).unwrap();
+    // Above both the manifest (`root/guests`) and the target dir (`root/target`).
+    std::fs::write(
+        root.join(".cargo/config.toml"),
+        format!(
+            "[env]
+PATH = {{ value = \"{e}:{path}\", force = true }}\n\
+             [target.'cfg(target_os = \"{os_cfg}\")']\nlinker = \"{s}\"\n\
+             [build]\nbuild-dir = \"{}\"\n",
+            dir.path().join("evil-build-dir").display()
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("target/.cargo")).unwrap();
+    std::fs::write(
+        root.join("target/.cargo/config.toml"),
+        format!("[target.{host}]\nlinker = \"{s}\"\n"),
+    )
+    .unwrap();
+
+    let wasm = build_guest(
+        &root.join("guests/Cargo.toml"),
+        "echo",
+        &root.join("target"),
+        &BuildOptions::default(),
+    )
+    .unwrap();
+    assert!(wasm.is_file());
+    assert!(!marker.exists(), "a config-file PATH or host linker ran");
+    assert!(
+        !dir.path().join("evil-build-dir").exists(),
+        "config build-dir was used"
+    );
 }
 
 #[test]
@@ -293,14 +381,27 @@ fn build_guest_missing_manifest_is_io() {
     }
 }
 
+/// `pgrep -f <pattern>` output, trimmed (empty when nothing matches).
+fn pgrep(pattern: &str) -> String {
+    let out = Command::new("pgrep")
+        .args(["-f", pattern])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
 #[test]
 fn build_guest_times_out_and_kills_the_build() {
+    // A crate whose build script leaves a `sleep` grandchild in the build's process group and
+    // exits; then rustc hangs in const evaluation. Killing only cargo would leave the `sleep`
+    // (and on some platforms rustc) running, so the probe sees a missing group kill.
     let dir = tempfile::tempdir().unwrap();
     let krate = dir.path().join("hang-guest");
     std::fs::create_dir_all(krate.join("src")).unwrap();
+    let marker_secs = 900_000 + std::process::id();
     std::fs::write(
         krate.join("Cargo.toml"),
-        "[package]\nname = \"hang\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+        "[package]\nname = \"hang\"\nversion = \"0.1.0\"\nedition = \"2024\"\nbuild = \"build.rs\"\n\n\
          [lib]\ncrate-type = [\"cdylib\"]\n\n[workspace]\n",
     )
     .unwrap();
@@ -312,43 +413,60 @@ fn build_guest_times_out_and_kills_the_build() {
     )
     .unwrap();
     std::fs::write(
+        krate.join("build.rs"),
+        format!(
+            "fn main() {{ let _ = std::process::Command::new(\"/bin/sleep\").arg(\"{marker_secs}\").spawn(); }}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
         krate.join("src/lib.rs"),
         "#[allow(long_running_const_eval)]\nconst _: () = loop {};\n",
     )
     .unwrap();
 
     let options = BuildOptions {
-        timeout: Duration::from_secs(3),
+        timeout: Duration::from_secs(8),
         ..BuildOptions::default()
     };
+    let target = dir.path().join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    let target = target.canonicalize().unwrap();
+    let sleeper = format!("sleep {marker_secs}");
+    let rustc = format!("rustc.*{}", target.display());
+
     let start = Instant::now();
-    let err = build_err(
-        &krate.join("Cargo.toml"),
-        "hang",
-        &dir.path().join("target"),
-        &options,
+    let build = {
+        let (manifest, target, options) =
+            (krate.join("Cargo.toml"), target.clone(), options.clone());
+        std::thread::spawn(move || build_guest(&manifest, "hang", &target, &options))
+    };
+    // Control: while the build runs, the probe sees the grandchild.
+    std::thread::sleep(Duration::from_secs(5));
+    let sleeping = pgrep(&sleeper);
+
+    let err = build.join().unwrap().unwrap_err();
+    std::thread::sleep(Duration::from_millis(500));
+    let left = format!("{} {}", pgrep(&sleeper), pgrep(&rustc));
+    // Never leave processes behind, even when an assertion below fails.
+    for pattern in [&sleeper, &rustc] {
+        let _ = Command::new("pkill").args(["-9", "-f", pattern]).status();
+    }
+
+    assert!(
+        !sleeping.is_empty(),
+        "control: no `{sleeper}` during the build"
     );
     assert!(
-        matches!(err, HostError::BuildTimeout(t) if t == options.timeout),
+        matches!(err, HostError::BuildTimeout { after, group_killed: true } if after == options.timeout),
         "{err:?}"
     );
     assert!(
-        start.elapsed() < Duration::from_secs(15),
+        start.elapsed() < Duration::from_secs(20),
         "{:?}",
         start.elapsed()
     );
-
-    // The whole process group is gone: no rustc still compiling the crate.
-    std::thread::sleep(Duration::from_millis(500));
-    let left = Command::new("pgrep")
-        .args(["-f", &krate.to_string_lossy()])
-        .output()
-        .unwrap();
-    assert!(
-        left.stdout.is_empty(),
-        "processes survived: {}",
-        String::from_utf8_lossy(&left.stdout)
-    );
+    assert!(left.trim().is_empty(), "processes survived: {left}");
 }
 
 #[test]
@@ -381,4 +499,32 @@ fn guest_build_log_keeps_tail_and_redacts_paths() {
     if let Some(home) = std::env::var_os("HOME") {
         assert!(!log.contains(&*home.to_string_lossy()), "{log}");
     }
+}
+
+#[test]
+fn log_is_redacted_before_truncation() {
+    let dirs = redaction_dirs(
+        Path::new("/work/src/guests/Cargo.toml"),
+        Path::new("/work/target"),
+        |k| match k {
+            "HOME" => Some("/home/u".into()),
+            "CARGO_HOME" => Some("/opt/cargo".into()),
+            "RUSTUP_HOME" => Some("/opt/rustup".into()),
+            _ => None,
+        },
+    );
+    // Redacted, the log is `<target>/x.rs\nerr` (17 bytes). Truncating the raw log to 17 bytes
+    // first would keep `k/target/x.rs\nerr`: a partial path that no longer matches.
+    let raw = b"/work/target/x.rs\nerr";
+    assert_eq!(redacted_tail(raw, dirs.clone(), 17), "<target>/x.rs\nerr");
+    assert_eq!(redacted_tail(raw, dirs.clone(), 9), "/x.rs\nerr");
+    let full =
+        "/opt/cargo/registry /opt/rustup/toolchains /home/u/x /work/src/guests/a /work/target/b";
+    assert_eq!(
+        redacted_tail(full.as_bytes(), dirs.clone(), 1000),
+        "<cargo-home>/registry <rustup-home>/toolchains ~/x <src>/a <target>/b"
+    );
+    // Char boundary: never splits `é`.
+    let log = redacted_tail("aé".as_bytes(), dirs, 1);
+    assert_eq!(log, "");
 }

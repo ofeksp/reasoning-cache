@@ -3,6 +3,10 @@
 //! Cargo and rustc run on the host, **outside** the wasm sandbox. This is the bare build
 //! primitive: point it only at host-owned crates. LLM-written code reaches it only through
 //! the D30 source gate (slice 01b) and M4's builder.
+//!
+//! Supported platforms: Unix. The build runs in its own process group, and a timeout kills
+//! the whole group with `/bin/kill`. A grandchild that leaves the group (e.g. a `build.rs`
+//! calling `setsid()`) escapes that kill; slice 01b's template has no `build.rs`.
 
 use std::ffi::OsString;
 use std::io::Read;
@@ -57,9 +61,12 @@ impl Default for BuildOptions {
 /// (with `-` → `_`). Both paths may be relative; they are resolved against the current
 /// directory first, and `target_dir` is created if missing.
 ///
-/// Runs `cargo build --release --locked --offline` in `target_dir` with a cleared environment
-/// (only `PATH`, `HOME`, `RUSTUP_HOME`, `CARGO_HOME` are kept), `RUSTUP_TOOLCHAIN` pinned, and
-/// wrappers, rustflags and the wasm linker overridden so no config file can change them.
+/// Runs `cargo build --release --locked --offline` from `/` with a cleared environment (only
+/// `PATH`, `HOME`, `RUSTUP_HOME`, `CARGO_HOME` are kept) and `RUSTUP_TOOLCHAIN` pinned. Cargo
+/// discovers `.cargo/config.toml` files from its working directory, so running from `/` keeps
+/// configs above the manifest or `target_dir` out (only `/.cargo` and `$CARGO_HOME` are read);
+/// `--config` overrides and env vars additionally pin the wrappers, rustflags, wasm linker,
+/// target dir and build dir against those two.
 pub fn build_guest(
     manifest: &Path,
     package: &str,
@@ -86,15 +93,15 @@ pub fn build_guest(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let mut child = cmd.spawn().map_err(|source| HostError::Io {
         path: PathBuf::from("cargo"),
         source,
     })?;
     let cap = options.max_log_bytes;
-    let stdout = child.stdout.take().map(|r| read_tail(r, cap));
-    let stderr = child.stderr.take().map(|r| read_tail(r, cap));
+    let raw_cap = cap.saturating_add(REDACT_MARGIN);
+    let stdout = child.stdout.take().map(|r| read_tail(r, raw_cap));
+    let stderr = child.stderr.take().map(|r| read_tail(r, raw_cap));
 
     let deadline = Instant::now() + options.timeout;
     let status = loop {
@@ -102,8 +109,11 @@ pub fn build_guest(
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
             Ok(None) => {
-                kill_group(&mut child);
-                return Err(HostError::BuildTimeout(options.timeout));
+                let group_killed = kill_group(&mut child);
+                return Err(HostError::BuildTimeout {
+                    after: options.timeout,
+                    group_killed,
+                });
             }
             Err(source) => {
                 kill_group(&mut child);
@@ -120,17 +130,8 @@ pub fn build_guest(
     if !status.success() {
         let mut log = out;
         log.extend_from_slice(&err);
-        let log = String::from_utf8_lossy(&log[log.len().saturating_sub(cap)..]);
-        let mut dirs = vec![(target_dir.clone(), "<target>")];
-        if let Some(src) = manifest.parent() {
-            dirs.push((src.to_owned(), "<src>"));
-        }
-        if let Some(home) = std::env::var_os("HOME").filter(|h| h.len() > 1) {
-            dirs.push((PathBuf::from(home), "~"));
-        }
-        let log = dirs.iter().fold(log.into_owned(), |log, (dir, label)| {
-            log.replace(&*dir.to_string_lossy(), label)
-        });
+        let dirs = redaction_dirs(&manifest, &target_dir, |k| std::env::var_os(k));
+        let log = redacted_tail(&log, dirs, cap);
         return Err(HostError::GuestBuild(format!(
             "cargo build -p {package}: {status}\n…{log}"
         )));
@@ -176,8 +177,53 @@ pub(crate) fn build_command(
         .env("RUSTC_WORKSPACE_WRAPPER", "")
         .env("CARGO_ENCODED_RUSTFLAGS", "")
         .env("CARGO_TARGET_DIR", target_dir)
-        .current_dir(target_dir);
+        .env("CARGO_BUILD_BUILD_DIR", target_dir)
+        .current_dir("/");
     cmd
+}
+
+/// Extra raw bytes kept before redaction, so a path cut at the start of the kept tail is
+/// dropped by the final truncation instead of surviving half-redacted.
+const REDACT_MARGIN: usize = 4096;
+
+/// Directories to hide in build logs, with their placeholders: the target dir, the source dir,
+/// and `$CARGO_HOME`, `$RUSTUP_HOME`, `$HOME` as `lookup` reports them.
+pub(crate) fn redaction_dirs(
+    manifest: &Path,
+    target_dir: &Path,
+    lookup: impl Fn(&str) -> Option<OsString>,
+) -> Vec<(PathBuf, &'static str)> {
+    let mut dirs: Vec<(PathBuf, &'static str)> = vec![(target_dir.to_owned(), "<target>")];
+    if let Some(src) = manifest.parent() {
+        dirs.push((src.to_owned(), "<src>"));
+    }
+    for (var, label) in [
+        ("CARGO_HOME", "<cargo-home>"),
+        ("RUSTUP_HOME", "<rustup-home>"),
+        ("HOME", "~"),
+    ] {
+        if let Some(dir) = lookup(var).filter(|d| d.len() > 1) {
+            dirs.push((PathBuf::from(dir), label));
+        }
+    }
+    dirs
+}
+
+/// The last `cap` bytes (on a char boundary) of `log` after replacing every directory in
+/// `dirs` with its placeholder. Redaction comes first, so truncation cannot leave a partial,
+/// unredacted path.
+pub(crate) fn redacted_tail(log: &[u8], mut dirs: Vec<(PathBuf, &str)>, cap: usize) -> String {
+    let mut log = String::from_utf8_lossy(log).into_owned();
+    // Longest first, so `$HOME` does not pre-empt a directory below it.
+    dirs.sort_by_key(|(d, _)| std::cmp::Reverse(d.as_os_str().len()));
+    for (dir, label) in &dirs {
+        log = log.replace(&*dir.to_string_lossy(), label);
+    }
+    let mut start = log.len().saturating_sub(cap);
+    while !log.is_char_boundary(start) {
+        start += 1;
+    }
+    log.split_off(start)
 }
 
 /// Reads `r` to the end on a thread, keeping only the last `cap` bytes.
@@ -199,18 +245,18 @@ fn read_tail(mut r: impl Read + Send + 'static, cap: usize) -> JoinHandle<Vec<u8
     })
 }
 
-/// Kills cargo and everything it started (its own process group on Unix).
-fn kill_group(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        // `kill` the group with the system tool: no `unsafe` libc call needed.
-        let _ = Command::new("/bin/kill")
-            .args(["-s", "KILL", "--", &format!("-{}", child.id())])
-            .env_clear()
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
+/// Kills cargo and everything it started. Returns whether the process group was killed; if
+/// not (no `/bin/kill`, or it failed), only cargo itself is killed and its children may live on.
+fn kill_group(child: &mut Child) -> bool {
+    // `kill` the group with the system tool: no `unsafe` libc call needed.
+    let group_killed = Command::new("/bin/kill")
+        .args(["-s", "KILL", "--", &format!("-{}", child.id())])
+        .env_clear()
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
     let _ = child.kill();
     let _ = child.wait();
+    group_killed
 }

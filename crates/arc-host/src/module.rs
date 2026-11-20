@@ -140,6 +140,9 @@ pub(crate) fn forbidden_imports(engine: &HostEngine, component: &Component) -> V
 }
 
 fn is_run_signature(f: &wasmtime::component::types::ComponentFunc) -> bool {
+    // Defensive: a second result and `async` are unreachable with this engine (component
+    // functions have at most one result, and `CM_ASYNC` is off), but stay checked so a
+    // feature change cannot widen what `run` may be.
     let mut results = f.results();
     let ok = match (results.next(), results.next()) {
         (Some(Type::Result(r)), None) => r.ok().is_none() && matches!(r.err(), Some(Type::String)),

@@ -52,13 +52,24 @@ pub enum HostError {
     /// cargo reported success but the expected `.wasm` is missing. Embeds the host path.
     #[error("guest build produced no artifact at {}", .0.display())]
     MissingArtifact(PathBuf),
-    /// The guest build ran longer than its timeout and was killed (D30).
-    #[error("guest build timed out after {0:?}")]
-    BuildTimeout(Duration),
+    /// The guest build ran longer than its timeout and was killed (D30). `group_killed` is
+    /// false when the process-group kill failed and only cargo itself was killed, so compiler
+    /// processes it started may still be running.
+    #[error(
+        "guest build timed out after {after:?}{}",
+        if *group_killed { "" } else { " (process-group kill failed; only cargo was killed)" }
+    )]
+    BuildTimeout {
+        /// The configured timeout.
+        after: Duration,
+        /// Whether the whole process group was killed.
+        group_killed: bool,
+    },
     /// cargo failed (D30). Embeds the exit status and the tail of cargo's output (stdout, then
-    /// stderr), capped at `BuildOptions::max_log_bytes`, with `$HOME`, the source directory
-    /// and the target directory replaced by `~`, `<src>` and `<target>`. The output may quote
-    /// guest source lines (compiler diagnostics).
+    /// stderr) with the target directory, the source directory, `$CARGO_HOME`, `$RUSTUP_HOME`
+    /// and `$HOME` replaced by `<target>`, `<src>`, `<cargo-home>`, `<rustup-home>` and `~`,
+    /// then cut to `BuildOptions::max_log_bytes`. The output may quote guest source lines
+    /// (compiler diagnostics).
     #[error("guest build failed: {0}")]
     GuestBuild(String),
 }
