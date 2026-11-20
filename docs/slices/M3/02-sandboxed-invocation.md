@@ -72,6 +72,25 @@ records the explanation trace returned with the output (§2, §2.2.2 IS4).
   (`thiserror`).
 - No `unsafe`; no `wasmtime-wasi`; no filesystem, env, clock or random reachable from a guest.
 
+## Carried caveats (binding; from security on #29 and the 01b handoff)
+- Never link a real implementation under an allowed WASI interface name: `CacheModule::compile`
+  checks import *names*, not instance contents, so the 14 baseline WASI interfaces are traps only.
+- `define_unknown_imports_as_traps` can return `Err` (core-module or component-type imports):
+  map it to an `ExecError`, never `unwrap`/panic.
+- Stub resources use `ResourceType::host::<()>`; never put `()` behind a real resource type
+  (slice 03's `outputs` resource must use its own host type).
+- Instantiation and binding APIs take `&CacheModule`, never a raw `&Component`, so nothing
+  bypasses `compile`.
+- The memory cap comes **only** from `StoreLimits` (a module declaring a 4 GiB max compiles fine);
+  the `grow` test must use a module whose declared maximum exceeds `max_memory_bytes`.
+- Swapping the `Context` into the store: if `arc-core` lacks what is needed to build a cheap
+  placeholder (e.g. access to the embedder/config), add the smallest `pub` accessor or
+  constructor to `arc-core` with a test; do not clone layers.
+- Guest crates are built through the existing slice-01 test helper path (prefetch with
+  `cargo fetch --manifest-path guests/Cargo.toml --locked`); new guest crates are added to the
+  `guests/` workspace and `guests/Cargo.lock`, with no new third-party guest dependencies.
+- Linux-only behaviour (if any) is exercised on CI only; say so in the PR.
+
 ## Acceptance criteria
 - [ ] `echo` runs; narration is `[{depth 0, "<entry>", "echo"}]`; outputs empty.
 - [ ] A guest that loads two payload values, stores their sum and narrates returns exactly
