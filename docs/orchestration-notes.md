@@ -39,3 +39,16 @@ the orchestration. Sources for that review:
   crate-private constructors.
 - **Manager context growth.** The manager's context fills with lead reports. Fix in use: the
   checkpoint rule in `docs/ORCHESTRATION.md` (manager section) and `docs/handoffs/manager.md`.
+- **(M2 lead) Reviewers in the implementer's worktree race with fixes.** `reviewer-tests` mutates code
+  in the same worktree the implementer edits; a security reviewer running in parallel saw a live
+  mutant and flagged it as an uncommitted change. Worked around by sending fixes only after the
+  mutation reviewer finished. Suggestion: give mutation reviewers their own throwaway worktree.
+- **(M2 lead) Round 2 kept finding real money bugs.** In slices 02 and 03 the second review round
+  (adversarial upper-bound / env-bypass / mutation passes) found issues round 1 missed: cap bypasses
+  via `ARC_LEDGER_PATH`/`ARC_PRICES_PATH`, an opaque-block undercount. For money/security slices, a
+  targeted adversarial round 2 is worth its cost.
+- **(M2 lead) The ~400-line target didn't hold for security-heavy slices** (02 ≈ 490, 03 ≈ 860,
+  06 ≈ 830 production lines), almost all from review-required hardening. Splitting after review costs
+  more than it saves; better to plan hardening as its own slice up front.
+- **(M2 lead) Decision numbers collided twice** (D23, D25) across parallel leads. Checking open PRs as
+  well as `main` before claiming helped; a reserved range per milestone would avoid it.
