@@ -17,6 +17,7 @@ repository = "https://github.com/ofeksp/reasoning-cache"
 arc-embed = { path = "crates/arc-embed" }
 arc-llm = { path = "crates/arc-llm" }
 hex = "0.4.3"
+jiff = { version = "0.2.43", default-features = false, features = ["std"] }
 pollster = "1.0.3"
 secrecy = "0.10.3"
 serde = { version = "1", features = ["derive"] }

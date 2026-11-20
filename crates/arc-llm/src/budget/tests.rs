@@ -1,0 +1,676 @@
+use super::*;
+use crate::RoleConfig;
+use crate::wire::Message;
+use serde_json::{Value, json};
+use std::path::Path;
+use std::sync::Barrier;
+use std::thread;
+
+const OPUS: &str = "claude-opus-5-5";
+const HAIKU: &str = "claude-haiku-5-5";
+const NOV: &str = "2026-11-20T12:00:00Z";
+
+#[derive(Debug)]
+struct Fixed(Timestamp);
+impl Clock for Fixed {
+    fn now(&self) -> Timestamp {
+        self.0
+    }
+}
+
+fn ts(s: &str) -> Timestamp {
+    s.parse().unwrap()
+}
+
+fn config(path: &Path, run_id: &str, run_cap: u64, monthly_cap: u64) -> BudgetConfig {
+    BudgetConfig {
+        run_cap: MicroUsd(run_cap),
+        monthly_cap: MicroUsd(monthly_cap),
+        ledger_path: path.to_owned(),
+        run_id: run_id.to_owned(),
+    }
+}
+
+fn guard_at(cfg: BudgetConfig, now: &str) -> BudgetGuard {
+    let prices = Arc::new(PriceTable::bundled().unwrap());
+    BudgetGuard::new(cfg, prices, Arc::new(Fixed(ts(now))))
+}
+
+fn guard(cfg: BudgetConfig) -> BudgetGuard {
+    guard_at(cfg, NOV)
+}
+
+fn req(role: Role) -> MessagesRequest {
+    RoleConfig::default_for(role)
+        .request(vec![], vec![Message::user("SECRET-PROMPT what is 2+2?")])
+        .unwrap()
+}
+
+fn est(role: Role) -> u64 {
+    PriceTable::bundled()
+        .unwrap()
+        .max_cost(&req(role))
+        .unwrap()
+        .0
+}
+
+fn served(model: &str, usage: &Value) -> ServedUsage {
+    serde_json::from_value(json!({ "model": model, "usage": usage })).unwrap()
+}
+
+fn small_usage(model: &str) -> ServedUsage {
+    served(model, &json!({"input_tokens": 100, "output_tokens": 50}))
+}
+
+/// `(dir, ledger path)`; the path is in a subdirectory that does not exist yet.
+fn ledger() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("runs").join("ledger.jsonl");
+    (dir, path)
+}
+
+fn lines(path: &Path) -> Vec<Value> {
+    match std::fs::read_to_string(path) {
+        Ok(s) => s
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+        Err(e) => panic!("{e}"),
+    }
+}
+
+fn kinds(path: &Path) -> Vec<String> {
+    lines(path)
+        .iter()
+        .map(|l| l["kind"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn would_exceed(r: Result<Reservation, BudgetError>) -> (Cap, u64, u64, u64) {
+    match r {
+        Err(BudgetError::WouldExceed {
+            cap,
+            spent,
+            estimate,
+            limit,
+        }) => (cap, spent.0, estimate.0, limit.0),
+        other => panic!("expected WouldExceed, got {other:?}"),
+    }
+}
+
+#[test]
+fn refuses_over_run_cap_without_writing() {
+    let (_d, path) = ledger();
+    let e = est(Role::Source);
+    let g = guard(config(&path, "run", e - 1, u64::MAX));
+    let err = g.reserve(Role::Source, &req(Role::Source)).unwrap_err();
+    let msg = err.to_string();
+    assert_eq!(
+        would_exceed(Err(err)),
+        (Cap::Run, 0, e, e - 1),
+        "names cap, spent and estimate"
+    );
+    assert!(msg.contains("run cap"), "{msg}");
+    assert!(msg.contains(&MicroUsd(e).to_string()), "{msg}");
+    assert!(kinds(&path).is_empty(), "refusal writes nothing");
+
+    // Exactly at the cap is allowed.
+    let g = guard(config(&path, "run", e, u64::MAX));
+    let r = g.reserve(Role::Source, &req(Role::Source)).unwrap();
+    assert_eq!(r.estimate(), MicroUsd(e));
+    assert_eq!(kinds(&path), ["reserve"]);
+}
+
+#[test]
+fn refuses_over_monthly_cap_across_runs() {
+    let (_d, path) = ledger();
+    let e = est(Role::Source);
+    let a = guard(config(&path, "a", u64::MAX, 2 * e - 1));
+    let _open = a.reserve(Role::Source, &req(Role::Source)).unwrap();
+    let b = guard(config(&path, "b", u64::MAX, 2 * e - 1));
+    let (cap, spent, estimate, limit) = would_exceed(b.reserve(Role::Source, &req(Role::Source)));
+    assert_eq!(
+        (cap, spent, estimate, limit),
+        (Cap::Monthly, e, e, 2 * e - 1)
+    );
+    assert_eq!(kinds(&path), ["reserve"]);
+    let msg = b
+        .reserve(Role::Source, &req(Role::Source))
+        .unwrap_err()
+        .to_string();
+    assert!(msg.contains("monthly cap"), "{msg}");
+}
+
+#[test]
+fn previous_month_not_counted() {
+    let (_d, path) = ledger();
+    let e = est(Role::Source);
+    let oct = guard_at(config(&path, "oct", u64::MAX, e), "2026-10-31T23:59:59Z");
+    let _open = oct.reserve(Role::Source, &req(Role::Source)).unwrap();
+    // Same month, another run: counted.
+    let oct2 = guard_at(config(&path, "oct2", u64::MAX, e), "2026-10-31T23:59:59.9Z");
+    assert_eq!(
+        would_exceed(oct2.reserve(Role::Source, &req(Role::Source))).0,
+        Cap::Monthly
+    );
+    // A second later it is November (UTC): last month's spend does not count.
+    let nov = guard_at(config(&path, "nov", u64::MAX, e), "2026-11-01T00:00:00Z");
+    let _ok = nov.reserve(Role::Source, &req(Role::Source)).unwrap();
+    assert_eq!(kinds(&path), ["reserve", "reserve"]);
+}
+
+#[test]
+fn open_reservation_counts_at_estimate() {
+    let (_d, path) = ledger();
+    let e = est(Role::Source);
+    let g = guard(config(&path, "run", e + e / 2, u64::MAX));
+    let first = g.reserve(Role::Source, &req(Role::Source)).unwrap();
+    let (_, spent, ..) = would_exceed(g.reserve(Role::Source, &req(Role::Source)));
+    assert_eq!(spent, e, "open reservation counts at its estimate");
+
+    let cost = first.settle(&small_usage(OPUS)).unwrap().total().0;
+    assert!(cost < e / 2);
+    let second = g.reserve(Role::Source, &req(Role::Source)).unwrap();
+    let (_, spent, ..) = would_exceed(g.reserve(Role::Source, &req(Role::Source)));
+    assert_eq!(spent, cost + e, "settled at actual, open at estimate");
+
+    // A dropped reservation stays counted, and logs nothing.
+    drop(second);
+    let (_, spent, ..) = would_exceed(g.reserve(Role::Source, &req(Role::Source)));
+    assert_eq!(spent, cost + e);
+    assert_eq!(kinds(&path), ["reserve", "settle", "reserve"]);
+}
+
+#[test]
+fn settle_records_actual_per_model() {
+    let (_d, path) = ledger();
+    let g = guard(config(&path, "run", u64::MAX, u64::MAX));
+    let prices = PriceTable::bundled().unwrap();
+    // A refused Opus attempt, then a Haiku fallback attempt: each at its own model's price.
+    let usage = json!({
+        "input_tokens": 0, "output_tokens": 0,
+        "iterations": [
+            {"type": "message", "model": OPUS, "input_tokens": 1000, "output_tokens": 10},
+            {"type": "fallback_message", "model": HAIKU, "input_tokens": 1000, "output_tokens": 500}
+        ]
+    });
+    let s = served(HAIKU, &usage);
+    let expected = prices.cost(&s.usage, &s.model);
+    assert_eq!(expected.by_model().len(), 2);
+
+    let cost = g
+        .reserve(Role::Source, &req(Role::Source))
+        .unwrap()
+        .settle(&s)
+        .unwrap();
+    assert_eq!(cost, expected);
+    let settle = &lines(&path)[1];
+    assert_eq!(settle["kind"], "settle");
+    assert_eq!(settle["model"], HAIKU);
+    assert_eq!(settle["cost_micro_usd"], expected.total().0);
+    assert_eq!(settle["by_model"][OPUS], expected.by_model()[OPUS].0);
+    assert_eq!(settle["by_model"][HAIKU], expected.by_model()[HAIKU].0);
+
+    // A refusal response is settled at the model that served it.
+    let refusal: MessagesResponse =
+        serde_json::from_str(include_str!("../../tests/fixtures/wire/refusal.json")).unwrap();
+    let cost = g
+        .reserve(Role::Source, &req(Role::Source))
+        .unwrap()
+        .settle_response(&refusal)
+        .unwrap();
+    assert_eq!(cost, prices.cost(&refusal.usage, &refusal.model));
+    assert_eq!(lines(&path)[3]["model"], refusal.model.as_str());
+}
+
+#[test]
+fn missing_run_cap_is_an_error() {
+    let none = |_: &str| None;
+    assert!(matches!(
+        BudgetConfig::from_env(none),
+        Err(BudgetError::NoRunCap)
+    ));
+    assert!(matches!(
+        BudgetGuard::from_env(none),
+        Err(BudgetError::NoRunCap)
+    ));
+    let blank = |k: &str| (k == BUDGET_ENV).then(|| "  ".to_owned());
+    assert!(matches!(
+        BudgetConfig::from_env(blank),
+        Err(BudgetError::NoRunCap)
+    ));
+
+    let only_cap = |k: &str| (k == BUDGET_ENV).then(|| "1.5".to_owned());
+    let cfg = BudgetConfig::from_env(only_cap).unwrap();
+    assert_eq!(cfg.run_cap, MicroUsd(1_500_000));
+    assert_eq!(cfg.monthly_cap, MicroUsd(200_000_000));
+    assert_eq!(cfg.ledger_path, PathBuf::from("runs/ledger.jsonl"));
+    assert!(cfg.run_id.contains(&std::process::id().to_string()));
+
+    let all = |k: &str| match k {
+        BUDGET_ENV => Some("0.000001".to_owned()),
+        MONTHLY_ENV => Some("50".to_owned()),
+        LEDGER_ENV => Some("/x/l.jsonl".to_owned()),
+        RUN_ID_ENV => Some("my-run".to_owned()),
+        _ => None,
+    };
+    let cfg = BudgetConfig::from_env(all).unwrap();
+    assert_eq!(
+        cfg,
+        BudgetConfig {
+            run_cap: MicroUsd(1),
+            monthly_cap: MicroUsd(50_000_000),
+            ledger_path: PathBuf::from("/x/l.jsonl"),
+            run_id: "my-run".to_owned(),
+        }
+    );
+
+    for bad in [
+        "-1",
+        "1e3",
+        "abc",
+        "1.0000001",
+        ".",
+        "1.2.3",
+        "99999999999999999999",
+    ] {
+        let lookup = |k: &str| (k == BUDGET_ENV).then(|| bad.to_owned());
+        assert!(
+            matches!(
+                BudgetConfig::from_env(lookup),
+                Err(BudgetError::InvalidEnv {
+                    var: BUDGET_ENV,
+                    ..
+                })
+            ),
+            "{bad}"
+        );
+    }
+    let bad_monthly = |k: &str| match k {
+        BUDGET_ENV => Some("1".to_owned()),
+        MONTHLY_ENV => Some("lots".to_owned()),
+        _ => None,
+    };
+    assert!(matches!(
+        BudgetConfig::from_env(bad_monthly),
+        Err(BudgetError::InvalidEnv {
+            var: MONTHLY_ENV,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn corrupt_ledger_fails_closed() {
+    let valid = format!(
+        "{{\"v\":1,\"ts\":\"{NOV}\",\"kind\":\"reserve\",\"reservation_id\":\"r1\",\
+         \"run_id\":\"x\",\"role\":\"S\",\"model\":\"{OPUS}\",\"estimate_micro_usd\":5}}\n"
+    );
+    // The valid line alone is accepted.
+    {
+        let (_d, path) = ledger();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &valid).unwrap();
+        let g = guard(config(&path, "run", u64::MAX, u64::MAX));
+        assert!(g.reserve(Role::Target, &req(Role::Target)).is_ok());
+    }
+    let corrupt = [
+        format!("{valid}not json\n"),
+        format!("{valid}{{\"v\":1,\"ts\":\"{NOV}\""), // torn write
+        valid.replace("\"v\":1", "\"v\":2"),
+        valid.replace("\"S\"", "\"Q\""),
+        valid.replace(NOV, "yesterday"),
+        valid.replace(",\"estimate_micro_usd\":5", ""),
+        valid.replace("\"x\"", "\"x\",\"extra\":1"),
+        format!("{valid}{valid}"), // duplicate reservation id
+        valid
+            .replace("reserve", "settle")
+            .replace("estimate", "cost"), // no reserve
+    ];
+    for text in corrupt {
+        let (_d, path) = ledger();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &text).unwrap();
+        let g = guard(config(&path, "run", u64::MAX, u64::MAX));
+        let r = g.reserve(Role::Target, &req(Role::Target));
+        assert!(
+            matches!(r, Err(BudgetError::Ledger { .. })),
+            "{text}: {r:?}"
+        );
+        assert!(matches!(g.report(), Err(BudgetError::Ledger { .. })));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "untouched");
+    }
+}
+
+#[test]
+fn concurrent_guards_share_cap() {
+    let e = est(Role::Source);
+    for _ in 0..20 {
+        let (_d, path) = ledger();
+        let barrier = Arc::new(Barrier::new(2));
+        let handles: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|run| {
+                // Separate guards (as two processes would be), sharing only the ledger file.
+                let g = guard(config(&path, run, u64::MAX, e));
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    barrier.wait();
+                    g.reserve(Role::Source, &req(Role::Source))
+                        .map(|r| r.id().to_owned())
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(
+            results.iter().filter(|r| r.is_ok()).count(),
+            1,
+            "{results:?}"
+        );
+        assert_eq!(kinds(&path), ["reserve"]);
+    }
+}
+
+#[test]
+fn report_groups_by_role() {
+    let (_d, path) = ledger();
+    let et = est(Role::Target);
+    let other = guard(config(&path, "other", u64::MAX, u64::MAX));
+    let _ = other
+        .reserve(Role::Source, &req(Role::Source))
+        .unwrap()
+        .settle(&small_usage(OPUS));
+
+    let eb = est(Role::Builder);
+    let g = guard(config(&path, "run", u64::MAX, u64::MAX));
+    let cs = g
+        .reserve(Role::Source, &req(Role::Source))
+        .unwrap()
+        .settle(&small_usage(OPUS))
+        .unwrap()
+        .total();
+    let ct = g
+        .reserve(Role::Target, &req(Role::Target))
+        .unwrap()
+        .settle(&small_usage(HAIKU))
+        .unwrap()
+        .total();
+    let _open = g.reserve(Role::Builder, &req(Role::Builder)).unwrap();
+    // Leave just enough room for nothing more: a Target refusal.
+    let spent = cs.0 + ct.0 + eb;
+    let tight = guard(config(&path, "run", spent + et - 1, u64::MAX));
+    assert!(tight.reserve(Role::Target, &req(Role::Target)).is_err());
+
+    let report = tight.report().unwrap();
+    assert_eq!(report.run_id, "run");
+    let stats = |role: Role| {
+        let x = report.role(role);
+        (x.calls, x.refusals, x.open, x.cost)
+    };
+    assert_eq!(stats(Role::Source), (1, 0, 0, cs));
+    assert_eq!(stats(Role::Target), (1, 1, 0, ct));
+    assert_eq!(stats(Role::Builder), (1, 0, 1, MicroUsd(eb)));
+    assert_eq!(report.total_cost(), MicroUsd(spent));
+    assert_eq!(report.role(Role::Judge).calls, 0);
+
+    let table = report.to_string();
+    assert!(table.contains("run"), "{table}");
+    assert!(table.contains(&cs.to_string()), "{table}");
+    assert!(table.contains(&MicroUsd(spent).to_string()), "{table}");
+    // No ledger yet: an empty report, and nothing is created.
+    let (_d2, fresh) = ledger();
+    let r = guard(config(&fresh, "run", 1, 1)).report().unwrap();
+    assert_eq!(r.total_cost(), MicroUsd::ZERO);
+    assert!(!fresh.exists());
+}
+
+fn spent_after(g: &BudgetGuard) -> u64 {
+    match g.reserve(Role::Source, &req(Role::Source)) {
+        Err(BudgetError::WouldExceed { spent, .. }) => spent.0,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn timeout_after_send_stays_reserved() {
+    let e = est(Role::Source);
+    let kept = [
+        TransportError::Network {
+            message: "timed out".into(),
+            sent: true,
+        },
+        TransportError::Decode {
+            message: "eof".into(),
+            body: String::new(),
+        },
+        TransportError::Io("disk".into()),
+        TransportError::ReplayMiss { key: "k".into() },
+    ];
+    for err in kept {
+        let (_d, path) = ledger();
+        let g = guard(config(&path, "run", e, u64::MAX));
+        let r = g.reserve(Role::Source, &req(Role::Source)).unwrap();
+        r.settle_failed(&err).unwrap();
+        assert_eq!(kinds(&path), ["reserve"], "{err:?}");
+        assert_eq!(spent_after(&g), e, "{err:?}");
+    }
+}
+
+#[test]
+fn connect_failure_before_send_is_released() {
+    let e = est(Role::Source);
+    let released = [
+        TransportError::Network {
+            message: "dns".into(),
+            sent: false,
+        },
+        TransportError::Api {
+            status: 529,
+            error_type: "overloaded_error".into(),
+            message: "Overloaded".into(),
+            request_id: None,
+            retry_after: None,
+        },
+    ];
+    for err in released {
+        let (_d, path) = ledger();
+        let g = guard(config(&path, "run", e, u64::MAX));
+        let r = g.reserve(Role::Source, &req(Role::Source)).unwrap();
+        r.settle_failed(&err).unwrap();
+        assert_eq!(kinds(&path), ["reserve", "release"], "{err:?}");
+        assert_eq!(lines(&path)[1]["cost_micro_usd"], 0);
+        let again = g.reserve(Role::Source, &req(Role::Source)).unwrap();
+        assert_eq!(again.estimate(), MicroUsd(e), "released spend is 0");
+    }
+}
+
+#[test]
+fn unknown_model_refused_without_writing() {
+    let (_d, path) = ledger();
+    let g = guard(config(&path, "run", u64::MAX, u64::MAX));
+    let mut r = req(Role::Source);
+    r.model = "claude-mystery-1".into();
+    let err = g.reserve(Role::Source, &r).unwrap_err();
+    assert!(
+        matches!(&err, BudgetError::Pricing(PricingError::UnknownModel(m)) if m == "claude-mystery-1"),
+        "{err:?}"
+    );
+    assert!(!path.exists(), "nothing written, not even the file");
+    assert_eq!(g.report().unwrap().role(Role::Source).refusals, 0);
+}
+
+#[test]
+fn flagged_costs_are_recorded_then_stop() {
+    let cases = [
+        (
+            served(
+                "claude-opus-5-5-20261101",
+                &json!({"input_tokens": 10, "output_tokens": 10}),
+            ),
+            vec!["claude-opus-5-5-20261101".to_owned()],
+            vec![],
+        ),
+        (
+            served(
+                OPUS,
+                &json!({"input_tokens": 10, "output_tokens": 10, "inference_geo": "us"}),
+            ),
+            vec![],
+            vec!["inference_geo=us".to_owned()],
+        ),
+    ];
+    let prices = PriceTable::bundled().unwrap();
+    for (s, unknown, odd) in cases {
+        let (_d, path) = ledger();
+        let g = guard(config(&path, "run", u64::MAX, u64::MAX));
+        let err = g
+            .reserve(Role::Source, &req(Role::Source))
+            .unwrap()
+            .settle(&s)
+            .unwrap_err();
+        let total = prices.cost(&s.usage, &s.model).total();
+        let BudgetError::Flagged {
+            unknown_models,
+            nonstandard,
+            cost,
+        } = err
+        else {
+            panic!("{err:?}")
+        };
+        assert_eq!(
+            (unknown_models, nonstandard, cost),
+            (unknown.clone(), odd.clone(), total)
+        );
+        let settle = &lines(&path)[1];
+        assert_eq!(settle["kind"], "settle", "recorded before the error");
+        assert_eq!(settle["cost_micro_usd"], total.0);
+        assert_eq!(
+            settle.get("unknown_models").cloned().unwrap_or(json!([])),
+            json!(unknown)
+        );
+        assert_eq!(
+            settle["nonstandard"].as_array().map_or(0, Vec::len),
+            odd.len()
+        );
+    }
+}
+
+#[test]
+fn estimate_exceeded_is_recorded_then_reported() {
+    let (_d, path) = ledger();
+    let g = guard(config(&path, "run", u64::MAX, u64::MAX));
+    let r = g.reserve(Role::Target, &req(Role::Target)).unwrap();
+    let estimate = r.estimate();
+    let huge = served(
+        HAIKU,
+        &json!({"input_tokens": 0, "output_tokens": 1_000_000_000u64}),
+    );
+    let err = r.settle(&huge).unwrap_err();
+    let BudgetError::EstimateExceeded { estimate: e, cost } = err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(e, estimate);
+    assert!(cost > estimate);
+    assert_eq!(lines(&path)[1]["cost_micro_usd"], cost.0);
+}
+
+#[test]
+fn settle_reply_decodes_or_falls_back_to_usage() {
+    let (_d, path) = ledger();
+    let g = guard(config(&path, "run", u64::MAX, u64::MAX));
+    let ok = RawReply {
+        body: include_str!("../../tests/fixtures/wire/text.json").to_owned(),
+    };
+    let (resp, cost) = g
+        .reserve(Role::Source, &req(Role::Source))
+        .unwrap()
+        .settle_reply(&ok)
+        .unwrap();
+    assert_eq!(cost.total().0, lines(&path)[1]["cost_micro_usd"]);
+    assert_eq!(
+        resp.usage,
+        serde_json::from_str::<MessagesResponse>(&ok.body)
+            .unwrap()
+            .usage
+    );
+
+    // Full decode fails (bad stop_reason type) but usage is readable: settled.
+    let partial = RawReply {
+        body: json!({"model": OPUS, "stop_reason": 7,
+            "usage": {"input_tokens": 10, "output_tokens": 10}})
+        .to_string(),
+    };
+    let err = g
+        .reserve(Role::Source, &req(Role::Source))
+        .unwrap()
+        .settle_reply(&partial)
+        .unwrap_err();
+    assert!(
+        matches!(err, BudgetError::Undecodable { settled: true, .. }),
+        "{err:?}"
+    );
+    assert_eq!(kinds(&path), ["reserve", "settle", "reserve", "settle"]);
+
+    // Nothing readable: the reservation stays open at its estimate.
+    let garbage = RawReply {
+        body: "{\"model\":".into(),
+    };
+    let err = g
+        .reserve(Role::Source, &req(Role::Source))
+        .unwrap()
+        .settle_reply(&garbage)
+        .unwrap_err();
+    assert!(
+        matches!(err, BudgetError::Undecodable { settled: false, .. }),
+        "{err:?}"
+    );
+    assert_eq!(kinds(&path).last().map(String::as_str), Some("reserve"));
+    assert_eq!(g.report().unwrap().role(Role::Source).open, 1);
+}
+
+#[test]
+fn ledger_holds_no_bodies() {
+    let (_d, path) = ledger();
+    let g = guard(config(&path, "run", u64::MAX, u64::MAX));
+    let r = g.reserve(Role::Source, &req(Role::Source)).unwrap();
+    let _ = r.settle(&small_usage(OPUS)).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("SECRET-PROMPT"));
+    let keys = |l: &Value| {
+        let mut k: Vec<_> = l.as_object().unwrap().keys().cloned().collect();
+        k.sort();
+        k
+    };
+    let all = lines(&path);
+    assert_eq!(
+        keys(&all[0]),
+        [
+            "estimate_micro_usd",
+            "kind",
+            "model",
+            "reservation_id",
+            "role",
+            "run_id",
+            "ts",
+            "v"
+        ]
+    );
+    assert_eq!(
+        keys(&all[1]),
+        [
+            "by_model",
+            "cost_micro_usd",
+            "kind",
+            "model",
+            "reservation_id",
+            "role",
+            "run_id",
+            "ts",
+            "v"
+        ]
+    );
+    assert_eq!(all[0]["v"], 1);
+    assert_eq!(all[0]["ts"], NOV);
+    assert_eq!(all[0]["reservation_id"], all[1]["reservation_id"]);
+}
