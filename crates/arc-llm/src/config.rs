@@ -1,6 +1,8 @@
 //! Per-role request configuration (model, effort, `max_tokens`, thinking display, cache TTL,
 //! fallbacks) and the env overrides for it.
 
+use std::num::NonZeroU32;
+
 use crate::Role;
 use crate::wire::{
     CacheTtl, Effort, FallbackEntry, Message, MessagesRequest, OutputConfig, SystemBlock, Thinking,
@@ -43,10 +45,11 @@ pub struct RoleConfig {
     /// temperature 0 (§3.4, D9).
     pub effort: Effort,
     /// Output token cap (D19).
-    pub max_tokens: u32,
+    pub max_tokens: NonZeroU32,
     /// Whether thinking text is returned summarized or omitted (§3.4, D9).
     pub thinking_display: ThinkingDisplay,
     /// Top-level automatic caching TTL; `None` sends no top-level `cache_control`.
+    /// Default: 5 minutes for B, `None` for the rest.
     pub cache_ttl: Option<CacheTtl>,
     /// Server-side refusal fallback models, empty by default (D17).
     pub fallbacks: Vec<String>,
@@ -63,9 +66,11 @@ impl RoleConfig {
         Self {
             model: role.default_model().to_owned(),
             effort,
-            max_tokens,
+            // Panic-free const construction: MIN (1) + (n - 1).
+            max_tokens: NonZeroU32::MIN.saturating_add(max_tokens - 1),
             thinking_display: ThinkingDisplay::Omitted,
-            cache_ttl: None,
+            // B re-reads S's long transcript across calls, so it caches (spec 04).
+            cache_ttl: (role == Role::Builder).then_some(CacheTtl::FiveMinutes),
             fallbacks: Vec::new(),
         }
     }
@@ -79,22 +84,19 @@ impl RoleConfig {
     ) -> Result<Self, ConfigError> {
         let mut cfg = Self::default_for(role);
         cfg.model = role.resolve_model(&lookup);
-        let suffix = role.env_var().trim_start_matches("ARC_MODEL_");
         let get = |var: &str| lookup(var).filter(|v| !v.trim().is_empty());
 
-        let var = format!("ARC_EFFORT_{suffix}");
+        let var = role.env_name("EFFORT");
         if let Some(value) = get(&var) {
             cfg.effort =
                 Effort::parse(value.trim()).ok_or(ConfigError::InvalidEffort { var, value })?;
         }
-        let var = format!("ARC_MAX_TOKENS_{suffix}");
+        let var = role.env_name("MAX_TOKENS");
         if let Some(value) = get(&var) {
             cfg.max_tokens = value
                 .trim()
-                .parse::<u32>()
-                .ok()
-                .filter(|n| *n > 0)
-                .ok_or(ConfigError::InvalidMaxTokens { var, value })?;
+                .parse::<NonZeroU32>()
+                .map_err(|_| ConfigError::InvalidMaxTokens { var, value })?;
         }
         Ok(cfg)
     }
@@ -114,7 +116,7 @@ impl RoleConfig {
         }
         Ok(MessagesRequest {
             model: self.model.clone(),
-            max_tokens: self.max_tokens,
+            max_tokens: self.max_tokens.get(),
             messages,
             system: (!system.is_empty()).then_some(system),
             thinking: Some(Thinking::Adaptive {
@@ -135,93 +137,4 @@ impl RoleConfig {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::wire::Message;
-    use std::collections::HashMap;
-
-    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
-        let m: HashMap<String, String> = pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect();
-        move |k| m.get(k).cloned()
-    }
-
-    #[test]
-    fn defaults_follow_d4_d9() {
-        for role in Role::ALL {
-            let c = RoleConfig::resolve(role, env(&[])).unwrap();
-            assert_eq!(c, RoleConfig::default_for(role));
-            assert_eq!(c.thinking_display, ThinkingDisplay::Omitted);
-            assert_eq!(c.cache_ttl, None);
-            assert_eq!(c.fallbacks, Vec::<String>::new());
-            if role == Role::Target {
-                assert_eq!(c.model, "claude-haiku-5-5");
-                assert_eq!(c.effort, Effort::Low);
-                assert_eq!(c.max_tokens, 2048);
-            } else {
-                assert_eq!(c.model, "claude-opus-5-5");
-                assert_eq!(c.effort, Effort::High);
-                assert_eq!(c.max_tokens, 16000);
-            }
-        }
-    }
-
-    #[test]
-    fn env_overrides_and_invalid_values() {
-        let c = RoleConfig::resolve(
-            Role::Target,
-            env(&[
-                ("ARC_MODEL_TARGET", "claude-opus-5-5"),
-                ("ARC_EFFORT_TARGET", "xhigh"),
-                ("ARC_MAX_TOKENS_TARGET", "4096"),
-                ("ARC_EFFORT_SOURCE", "max"),
-            ]),
-        )
-        .unwrap();
-        assert_eq!(c.model, "claude-opus-5-5");
-        assert_eq!(c.effort, Effort::XHigh);
-        assert_eq!(c.max_tokens, 4096);
-
-        for (s, e) in [
-            ("low", Effort::Low),
-            ("medium", Effort::Medium),
-            ("high", Effort::High),
-            ("xhigh", Effort::XHigh),
-            ("max", Effort::Max),
-        ] {
-            let c = RoleConfig::resolve(Role::Judge, env(&[("ARC_EFFORT_JUDGE", s)])).unwrap();
-            assert_eq!(c.effort, e);
-        }
-
-        // Blank values are treated as unset, like ARC_MODEL_*.
-        let c = RoleConfig::resolve(Role::Judge, env(&[("ARC_EFFORT_JUDGE", " ")])).unwrap();
-        assert_eq!(c.effort, Effort::High);
-
-        for bad in ["HIGH", "extreme", "1"] {
-            let err =
-                RoleConfig::resolve(Role::Source, env(&[("ARC_EFFORT_SOURCE", bad)])).unwrap_err();
-            assert!(matches!(err, ConfigError::InvalidEffort { .. }), "{bad}");
-            assert!(err.to_string().contains("ARC_EFFORT_SOURCE"));
-        }
-        for bad in ["0", "-1", "lots", "99999999999"] {
-            let err = RoleConfig::resolve(Role::Builder, env(&[("ARC_MAX_TOKENS_BUILDER", bad)]))
-                .unwrap_err();
-            assert!(matches!(err, ConfigError::InvalidMaxTokens { .. }), "{bad}");
-        }
-    }
-
-    #[test]
-    fn haiku_rejects_fallbacks() {
-        let mut t = RoleConfig::default_for(Role::Target);
-        assert!(t.request(vec![], vec![Message::user("x")]).is_ok());
-        t.fallbacks = vec!["claude-opus-5-5".into()];
-        let err = t.request(vec![], vec![Message::user("x")]).unwrap_err();
-        assert!(matches!(err, ConfigError::FallbacksUnsupported { .. }));
-
-        let mut s = RoleConfig::default_for(Role::Source);
-        s.fallbacks = vec!["claude-sonnet-5".into()];
-        assert!(s.request(vec![], vec![]).is_ok());
-    }
-}
+mod tests;

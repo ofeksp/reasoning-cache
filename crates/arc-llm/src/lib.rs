@@ -46,21 +46,31 @@ impl Role {
         }
     }
 
-    /// Name of the environment variable that overrides this role's model.
-    pub const fn env_var(self) -> &'static str {
+    /// Suffix of this role's `ARC_*_<ROLE>` environment variables.
+    pub const fn env_suffix(self) -> &'static str {
         match self {
-            Role::Source => "ARC_MODEL_SOURCE",
-            Role::Builder => "ARC_MODEL_BUILDER",
-            Role::Target => "ARC_MODEL_TARGET",
-            Role::Generator => "ARC_MODEL_GENERATOR",
-            Role::Judge => "ARC_MODEL_JUDGE",
+            Role::Source => "SOURCE",
+            Role::Builder => "BUILDER",
+            Role::Target => "TARGET",
+            Role::Generator => "GENERATOR",
+            Role::Judge => "JUDGE",
         }
+    }
+
+    /// `ARC_<setting>_<ROLE>`, e.g. `env_name("EFFORT")` → `ARC_EFFORT_TARGET`.
+    pub fn env_name(self, setting: &str) -> String {
+        format!("ARC_{setting}_{}", self.env_suffix())
+    }
+
+    /// Name of the environment variable that overrides this role's model.
+    pub fn env_var(self) -> String {
+        self.env_name("MODEL")
     }
 
     /// Resolve the model for this role, using `lookup` for overrides
     /// (pass `|k| std::env::var(k).ok()` in production).
     pub fn resolve_model(self, lookup: impl Fn(&str) -> Option<String>) -> String {
-        lookup(self.env_var())
+        lookup(&self.env_var())
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| self.default_model().to_owned())
     }
@@ -106,5 +116,20 @@ mod tests {
         vars.sort_unstable();
         vars.dedup();
         assert_eq!(vars.len(), Role::ALL.len());
+    }
+
+    #[test]
+    fn env_names_are_built_from_the_suffix() {
+        assert_eq!(Role::Source.env_var(), "ARC_MODEL_SOURCE");
+        assert_eq!(Role::Target.env_name("EFFORT"), "ARC_EFFORT_TARGET");
+        assert_eq!(
+            Role::Generator.env_name("MAX_TOKENS"),
+            "ARC_MAX_TOKENS_GENERATOR"
+        );
+        let suffixes: Vec<_> = Role::ALL.iter().map(|r| r.env_suffix()).collect();
+        assert_eq!(
+            suffixes,
+            ["SOURCE", "BUILDER", "TARGET", "GENERATOR", "JUDGE"]
+        );
     }
 }

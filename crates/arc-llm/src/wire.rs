@@ -6,6 +6,9 @@
 //! adaptive thinking + `effort` (D9).
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::transport::{RawReply, TransportError};
 
 /// Request body for `POST /v1/messages`. Every optional field is omitted when `None`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -235,10 +238,14 @@ pub enum InputBlock {
         /// Opaque data.
         data: String,
     },
+    /// A response block echoed verbatim (`fallback` markers, unknown types).
+    #[serde(untagged)]
+    Raw(Value),
 }
 
-/// Response body of `POST /v1/messages`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// Response body of `POST /v1/messages`. Lossless: fields not modelled here are kept in
+/// [`MessagesResponse::extra`], so serialising gives back the JSON that was received.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessagesResponse {
     /// Message ID.
     pub id: String,
@@ -251,14 +258,17 @@ pub struct MessagesResponse {
     /// Why generation stopped.
     pub stop_reason: StopReason,
     /// Extra detail, e.g. for refusals.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_details: Option<StopDetails>,
     /// Token usage.
     pub usage: Usage,
+    /// Fields this crate does not model (e.g. `type`, `stop_sequence`).
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 impl MessagesResponse {
-    /// Concatenation of all `text` blocks.
+    /// Concatenation of all `text` blocks. Never includes thinking (D20).
     pub fn text(&self) -> String {
         self.content
             .iter()
@@ -269,15 +279,41 @@ impl MessagesResponse {
             .collect()
     }
 
-    /// Whether the model refused.
+    /// Whether the model refused (`stop_reason == "refusal"`).
     pub fn is_refusal(&self) -> bool {
         self.stop_reason == StopReason::Refusal
     }
 }
 
-/// A response content block. Unknown types deserialize to [`ContentBlock::Unknown`].
+/// Decode a 2xx body. Errors carry serde's message (with line/column) and the body,
+/// truncated to [`MAX_DECODE_BODY`](crate::transport::MAX_DECODE_BODY) bytes.
+pub fn decode_response(reply: &RawReply) -> Result<MessagesResponse, TransportError> {
+    serde_json::from_str(&reply.body).map_err(|e| TransportError::decode(&e, &reply.body))
+}
+
+/// Usage and serving model of a call, for settling its cost.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+pub struct ServedUsage {
+    /// Model that served the call; prices top-level usage when there are no iterations.
+    pub model: String,
+    /// Token usage.
+    pub usage: Usage,
+}
+
+/// Decode only `model` and `usage` from a 2xx body, ignoring everything else. Lets the
+/// budget guard settle a paid call whose full [`decode_response`] failed.
+pub fn usage_from_body(body: &str) -> Option<ServedUsage> {
+    serde_json::from_str(body).ok()
+}
+
+/// Block types decoded into typed variants; anything else is kept as
+/// [`ContentBlock::Unknown`].
+const KNOWN_BLOCKS: [&str; 4] = ["text", "thinking", "redacted_thinking", "fallback"];
+
+/// A response content block. Unknown types are kept whole in [`ContentBlock::Unknown`]; a
+/// known type with bad fields is a decode error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
 pub enum ContentBlock {
     /// Text.
     Text {
@@ -288,7 +324,7 @@ pub enum ContentBlock {
     Thinking {
         /// Thinking text. Opus 5.5 never returns raw thinking: `""` or absent under
         /// `display: "omitted"` (D20). Nothing may depend on it.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         thinking: Option<String>,
         /// Opaque signature.
         signature: String,
@@ -298,7 +334,7 @@ pub enum ContentBlock {
         /// Opaque data.
         data: String,
     },
-    /// A server-side fallback happened (D17).
+    /// A server-side fallback happened (D17). Must be echoed back where it appeared.
     Fallback {
         /// Model that was replaced.
         from: ModelRef,
@@ -307,56 +343,98 @@ pub enum ContentBlock {
         /// What caused it.
         trigger: FallbackTrigger,
     },
-    /// Any block type this crate does not know yet.
-    #[serde(other)]
-    Unknown,
+    /// Any block type this crate does not know yet, kept whole. Handled by the manual
+    /// impls below, so the derived (tagged) code reports precise field errors.
+    #[serde(skip)]
+    Unknown(Value),
 }
 
-impl ContentBlock {
-    /// The request block that passes this back unchanged; `None` for blocks that are not
-    /// sent back (fallback markers, unknown types).
-    pub fn to_input(&self) -> Option<InputBlock> {
+impl Serialize for ContentBlock {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
-            ContentBlock::Text { text } => Some(InputBlock::Text {
-                text: text.clone(),
-                cache_control: None,
-            }),
-            ContentBlock::Thinking {
-                thinking,
-                signature,
-            } => Some(InputBlock::Thinking {
-                thinking: thinking.clone(),
-                signature: signature.clone(),
-            }),
-            ContentBlock::RedactedThinking { data } => {
-                Some(InputBlock::RedactedThinking { data: data.clone() })
-            }
-            ContentBlock::Fallback { .. } | ContentBlock::Unknown => None,
+            ContentBlock::Unknown(v) => v.serialize(s),
+            known => ContentBlock::serialize(known, s),
         }
     }
 }
 
+impl<'de> Deserialize<'de> for ContentBlock {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        let known = v
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| KNOWN_BLOCKS.contains(&t));
+        if known {
+            ContentBlock::deserialize(v).map_err(serde::de::Error::custom)
+        } else {
+            Ok(ContentBlock::Unknown(v))
+        }
+    }
+}
+
+impl ContentBlock {
+    /// The request block that sends this back unchanged. Text loses nothing (responses
+    /// carry no `cache_control`); fallback and unknown blocks pass through as
+    /// [`InputBlock::Raw`].
+    pub fn into_input(self) -> InputBlock {
+        match self {
+            ContentBlock::Text { text } => InputBlock::Text {
+                text,
+                cache_control: None,
+            },
+            ContentBlock::Thinking {
+                thinking,
+                signature,
+            } => InputBlock::Thinking {
+                thinking,
+                signature,
+            },
+            ContentBlock::RedactedThinking { data } => InputBlock::RedactedThinking { data },
+            ContentBlock::Fallback { from, to, trigger } => {
+                let mut t = Map::new();
+                t.insert("type".into(), Value::String(trigger.kind));
+                if let Some(c) = trigger.category {
+                    t.insert("category".into(), Value::String(c));
+                }
+                InputBlock::Raw(json!({
+                    "type": "fallback",
+                    "from": {"model": from.model},
+                    "to": {"model": to.model},
+                    "trigger": t,
+                }))
+            }
+            ContentBlock::Unknown(v) => InputBlock::Raw(v),
+        }
+    }
+
+    /// Borrowing form of [`ContentBlock::into_input`].
+    pub fn to_input(&self) -> InputBlock {
+        self.clone().into_input()
+    }
+}
+
 /// `{"model":"..."}` inside a fallback block.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelRef {
     /// Model ID.
     pub model: String,
 }
 
 /// Why a fallback fired.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FallbackTrigger {
     /// Trigger type, e.g. `refusal`.
     #[serde(rename = "type")]
     pub kind: String,
     /// Optional category.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
 }
 
 /// Why generation stopped. Unknown values are kept in [`StopReason::Other`].
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(from = "String")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
 pub enum StopReason {
     /// `end_turn`
     EndTurn,
@@ -388,57 +466,85 @@ impl From<String> for StopReason {
     }
 }
 
+impl From<StopReason> for String {
+    fn from(r: StopReason) -> Self {
+        match r {
+            StopReason::EndTurn => "end_turn".into(),
+            StopReason::MaxTokens => "max_tokens".into(),
+            StopReason::StopSequence => "stop_sequence".into(),
+            StopReason::ToolUse => "tool_use".into(),
+            StopReason::PauseTurn => "pause_turn".into(),
+            StopReason::Refusal => "refusal".into(),
+            StopReason::Other(s) => s,
+        }
+    }
+}
+
 /// `stop_details` object.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StopDetails {
     /// Detail type, e.g. `refusal`.
     #[serde(rename = "type")]
     pub kind: String,
     /// Optional category.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
     /// Optional human-readable explanation.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explanation: Option<String>,
     /// Optional model the API suggests instead.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended_model: Option<String>,
 }
 
-/// Token usage for a call.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+/// Token usage for a call. The cache counters are `Option` so an absent field stays
+/// absent on re-serialisation; read them through [`Usage::cache_write_tokens`] and
+/// [`Usage::cache_read_tokens`], which default to 0.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     /// Uncached input tokens.
     pub input_tokens: u64,
     /// Output tokens (thinking included).
     pub output_tokens: u64,
-    /// Tokens written to the cache.
-    #[serde(default)]
-    pub cache_creation_input_tokens: u64,
-    /// Tokens read from the cache.
-    #[serde(default)]
-    pub cache_read_input_tokens: u64,
+    /// Tokens written to the cache, as sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_input_tokens: Option<u64>,
+    /// Tokens read from the cache, as sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_input_tokens: Option<u64>,
     /// Cache writes split by TTL.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation: Option<CacheCreation>,
     /// Per-attempt usage (refusals, fallbacks; D16).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iterations: Option<Vec<UsageIteration>>,
+    /// Fields this crate does not model.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
-/// Cache writes split by TTL.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+impl Usage {
+    /// `cache_creation_input_tokens`, 0 when absent.
+    pub fn cache_write_tokens(&self) -> u64 {
+        self.cache_creation_input_tokens.unwrap_or(0)
+    }
+    /// `cache_read_input_tokens`, 0 when absent.
+    pub fn cache_read_tokens(&self) -> u64 {
+        self.cache_read_input_tokens.unwrap_or(0)
+    }
+}
+
+/// Cache writes split by TTL. Both fields are always present when the object is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheCreation {
     /// Written with the 5-minute TTL.
-    #[serde(default)]
     pub ephemeral_5m_input_tokens: u64,
     /// Written with the 1-hour TTL.
-    #[serde(default)]
     pub ephemeral_1h_input_tokens: u64,
 }
 
 /// Usage of one attempt within a call.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageIteration {
     /// Attempt kind.
     #[serde(rename = "type")]
@@ -449,25 +555,55 @@ pub struct UsageIteration {
     pub input_tokens: u64,
     /// Output tokens.
     pub output_tokens: u64,
-    /// Tokens written to the cache.
-    #[serde(default)]
-    pub cache_creation_input_tokens: u64,
-    /// Tokens read from the cache.
-    #[serde(default)]
-    pub cache_read_input_tokens: u64,
+    /// Tokens written to the cache, as sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_input_tokens: Option<u64>,
+    /// Tokens read from the cache, as sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_input_tokens: Option<u64>,
 }
 
-/// Kind of a usage iteration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
+impl UsageIteration {
+    /// `cache_creation_input_tokens`, 0 when absent.
+    pub fn cache_write_tokens(&self) -> u64 {
+        self.cache_creation_input_tokens.unwrap_or(0)
+    }
+    /// `cache_read_input_tokens`, 0 when absent.
+    pub fn cache_read_tokens(&self) -> u64 {
+        self.cache_read_input_tokens.unwrap_or(0)
+    }
+}
+
+/// Kind of a usage iteration. Unknown values are kept in [`IterationKind::Other`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
 pub enum IterationKind {
-    /// The original attempt.
+    /// `message`: the original attempt.
     Message,
-    /// An attempt by a fallback model.
+    /// `fallback_message`: an attempt by a fallback model.
     FallbackMessage,
     /// Any other value.
-    #[serde(other)]
-    Other,
+    Other(String),
+}
+
+impl From<String> for IterationKind {
+    fn from(s: String) -> Self {
+        match s.as_str() {
+            "message" => IterationKind::Message,
+            "fallback_message" => IterationKind::FallbackMessage,
+            _ => IterationKind::Other(s),
+        }
+    }
+}
+
+impl From<IterationKind> for String {
+    fn from(k: IterationKind) -> Self {
+        match k {
+            IterationKind::Message => "message".into(),
+            IterationKind::FallbackMessage => "fallback_message".into(),
+            IterationKind::Other(s) => s,
+        }
+    }
 }
 
 /// Error body: `{"type":"error","error":{"type","message"},"request_id"}`.
@@ -494,265 +630,4 @@ pub struct ApiErrorDetail {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{Role, RoleConfig};
-    use serde_json::{Value, json};
-
-    fn fixture(name: &str) -> MessagesResponse {
-        let raw = match name {
-            "text" => include_str!("../tests/fixtures/wire/text.json"),
-            "thinking_text" => include_str!("../tests/fixtures/wire/thinking_text.json"),
-            "refusal" => include_str!("../tests/fixtures/wire/refusal.json"),
-            "fallback" => include_str!("../tests/fixtures/wire/fallback.json"),
-            "unknown_block" => include_str!("../tests/fixtures/wire/unknown_block.json"),
-            "unknown_stop_reason" => {
-                include_str!("../tests/fixtures/wire/unknown_stop_reason.json")
-            }
-            other => unreachable!("no fixture {other}"),
-        };
-        serde_json::from_str(raw).unwrap()
-    }
-
-    fn s_request() -> MessagesRequest {
-        RoleConfig::default_for(Role::Source)
-            .request(
-                vec![SystemBlock::text("You are S.")],
-                vec![Message::user("What is 2+2?")],
-            )
-            .unwrap()
-    }
-
-    fn keys(v: &Value, out: &mut Vec<String>) {
-        match v {
-            Value::Object(m) => m.iter().for_each(|(k, v)| {
-                out.push(k.clone());
-                keys(v, out);
-            }),
-            Value::Array(a) => a.iter().for_each(|v| keys(v, out)),
-            _ => {}
-        }
-    }
-
-    #[test]
-    fn s_request_matches_documented_shape() {
-        let got = serde_json::to_value(s_request()).unwrap();
-        let want = json!({
-            "model": "claude-opus-5-5",
-            "max_tokens": 16000,
-            "system": [{"type": "text", "text": "You are S."}],
-            "messages": [
-                {"role": "user", "content": [{"type": "text", "text": "What is 2+2?"}]}
-            ],
-            "thinking": {"type": "adaptive", "display": "omitted"},
-            "output_config": {"effort": "high"}
-        });
-        assert_eq!(got, want);
-    }
-
-    #[test]
-    fn no_sampling_or_budget_fields_ever_serialised() {
-        let mut cfg = RoleConfig::default_for(Role::Builder);
-        cfg.cache_ttl = Some(CacheTtl::OneHour);
-        cfg.fallbacks = vec!["claude-sonnet-5".into()];
-        cfg.thinking_display = ThinkingDisplay::Summarized;
-        let req = cfg
-            .request(
-                vec![SystemBlock::text("sys").with_cache_control(CacheControl::ephemeral())],
-                vec![
-                    Message::user("q"),
-                    Message {
-                        role: MessageRole::Assistant,
-                        content: vec![
-                            InputBlock::Thinking {
-                                thinking: Some("t".into()),
-                                signature: "s".into(),
-                            },
-                            InputBlock::RedactedThinking { data: "d".into() },
-                        ],
-                    },
-                ],
-            )
-            .unwrap();
-        let mut all = Vec::new();
-        keys(&serde_json::to_value(&req).unwrap(), &mut all);
-        for banned in ["temperature", "top_p", "top_k", "budget_tokens", "stream"] {
-            assert!(!all.iter().any(|k| k == banned), "{banned} serialised");
-        }
-        let s = serde_json::to_string(&req).unwrap();
-        assert!(!s.contains("null"), "absent fields must be omitted: {s}");
-        assert!(!s.contains("disabled"));
-        assert!(s.contains(r#""fallbacks":[{"model":"claude-sonnet-5"}]"#));
-    }
-
-    #[test]
-    fn cache_control_shapes() {
-        let five = json!({"type": "ephemeral"});
-        let hour = json!({"type": "ephemeral", "ttl": "1h"});
-        assert_eq!(
-            serde_json::to_value(CacheControl::ephemeral()).unwrap(),
-            five
-        );
-        assert_eq!(
-            serde_json::to_value(CacheControl::ephemeral_1h()).unwrap(),
-            hour
-        );
-
-        for (ttl, want) in [(CacheTtl::FiveMinutes, &five), (CacheTtl::OneHour, &hour)] {
-            let mut cfg = RoleConfig::default_for(Role::Source);
-            cfg.cache_ttl = Some(ttl);
-            let block = SystemBlock::text("sys").with_cache_control(ttl.into());
-            let req = serde_json::to_value(cfg.request(vec![block], vec![]).unwrap()).unwrap();
-            assert_eq!(&req["cache_control"], want, "top-level");
-            assert_eq!(&req["system"][0]["cache_control"], want, "system block");
-        }
-
-        let none = serde_json::to_value(s_request()).unwrap();
-        assert!(none.get("cache_control").is_none());
-    }
-
-    #[test]
-    fn parses_plain_text_and_thinking() {
-        let r = fixture("text");
-        assert_eq!(r.text(), "Hello, world.");
-        assert_eq!(r.stop_reason, StopReason::EndTurn);
-        assert_eq!(r.usage.cache_read_input_tokens, 0);
-        assert!(!r.is_refusal());
-
-        let r = fixture("thinking_text");
-        assert_eq!(r.text(), "The answer is 42.");
-        assert!(matches!(r.content[0], ContentBlock::Thinking { .. }));
-        assert!(matches!(
-            r.content[1],
-            ContentBlock::RedactedThinking { .. }
-        ));
-        assert_eq!(r.usage.cache_creation_input_tokens, 2048);
-        assert_eq!(r.usage.cache_read_input_tokens, 4096);
-        let cc = r.usage.cache_creation.unwrap();
-        assert_eq!(
-            (cc.ephemeral_5m_input_tokens, cc.ephemeral_1h_input_tokens),
-            (0, 2048)
-        );
-    }
-
-    #[test]
-    fn parses_refusal_with_stop_details() {
-        let r = fixture("refusal");
-        assert!(r.is_refusal());
-        assert_eq!(r.text(), "");
-        let d = r.stop_details.unwrap();
-        assert_eq!(d.kind, "refusal");
-        assert_eq!(d.category.as_deref(), Some("cyber"));
-        assert!(d.explanation.is_some());
-        assert_eq!(d.recommended_model.as_deref(), Some("claude-sonnet-5"));
-    }
-
-    #[test]
-    fn parses_fallback_iterations() {
-        let r = fixture("fallback");
-        assert_eq!(r.model, "claude-sonnet-5");
-        let ContentBlock::Fallback { from, to, trigger } = &r.content[0] else {
-            unreachable!("expected fallback block, got {:?}", r.content[0]);
-        };
-        assert_eq!(from.model, "claude-opus-5-5");
-        assert_eq!(to.model, "claude-sonnet-5");
-        assert_eq!(trigger.kind, "refusal");
-        assert_eq!(trigger.category.as_deref(), Some("cyber"));
-        assert_eq!(r.text(), "Served by the fallback model.");
-
-        let it = r.usage.iterations.unwrap();
-        assert_eq!(it.len(), 2);
-        assert_eq!(it[0].kind, IterationKind::Message);
-        assert_eq!(it[0].model, "claude-opus-5-5");
-        assert_eq!(it[0].cache_read_input_tokens, 0);
-        assert_eq!(it[1].kind, IterationKind::FallbackMessage);
-        assert_eq!(it[1].model, "claude-sonnet-5");
-        assert_eq!((it[1].input_tokens, it[1].output_tokens), (40, 30));
-        assert_eq!(it[1].cache_read_input_tokens, 10);
-    }
-
-    #[test]
-    fn unknown_block_and_stop_reason_do_not_fail() {
-        let r = fixture("unknown_block");
-        assert_eq!(r.content[0], ContentBlock::Unknown);
-        assert_eq!(r.text(), "still fine");
-
-        let r = fixture("unknown_stop_reason");
-        assert_eq!(
-            r.stop_reason,
-            StopReason::Other("some_future_reason".into())
-        );
-        for (s, want) in [
-            ("max_tokens", StopReason::MaxTokens),
-            ("stop_sequence", StopReason::StopSequence),
-            ("tool_use", StopReason::ToolUse),
-            ("pause_turn", StopReason::PauseTurn),
-            ("refusal", StopReason::Refusal),
-        ] {
-            assert_eq!(
-                serde_json::from_value::<StopReason>(json!(s)).unwrap(),
-                want
-            );
-        }
-    }
-
-    #[test]
-    fn thinking_block_round_trips() {
-        let raw: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/wire/thinking_text.json"))
-                .unwrap();
-        let r = fixture("thinking_text");
-        for i in 0..2 {
-            let back = serde_json::to_string(&r.content[i].to_input().unwrap()).unwrap();
-            let back_value: Value = serde_json::from_str(&back).unwrap();
-            assert_eq!(back_value, raw["content"][i], "block {i}");
-        }
-        // Opaque payloads come back byte-for-byte, not re-encoded.
-        let back = serde_json::to_string(&r.content[0].to_input().unwrap()).unwrap();
-        assert!(
-            back.contains(r#""signature":"EqQBCkYIBxgCKkDsig==""#),
-            "{back}"
-        );
-        let back = serde_json::to_string(&r.content[1].to_input().unwrap()).unwrap();
-        assert_eq!(
-            back,
-            r#"{"type":"redacted_thinking","data":"EmwKAhgBEgy3vRedacted=="}"#
-        );
-        assert!(ContentBlock::Unknown.to_input().is_none());
-    }
-
-    /// D20: Opus 5.5 never returns raw thinking; with `display: "omitted"` the
-    /// `thinking` field is `""` or absent. Both parse and round-trip unchanged, and
-    /// `text()` never depends on thinking content.
-    #[test]
-    fn omitted_thinking_empty_or_missing_round_trips() {
-        for block in [
-            json!({"type": "thinking", "thinking": "", "signature": "sig=="}),
-            json!({"type": "thinking", "signature": "sig=="}),
-        ] {
-            let r: MessagesResponse = serde_json::from_value(json!({
-                "id": "m", "model": "claude-opus-5-5", "role": "assistant",
-                "content": [block.clone(), {"type": "text", "text": "ok"}],
-                "stop_reason": "end_turn",
-                "usage": {"input_tokens": 1, "output_tokens": 1}
-            }))
-            .unwrap();
-            assert_eq!(r.text(), "ok");
-            let back = serde_json::to_value(r.content[0].to_input().unwrap()).unwrap();
-            assert_eq!(back, block);
-        }
-    }
-
-    #[test]
-    fn error_body_deserialises() {
-        let e: ApiErrorBody =
-            serde_json::from_str(include_str!("../tests/fixtures/wire/error.json")).unwrap();
-        assert_eq!(e.kind, "error");
-        assert_eq!(e.error.kind, "overloaded_error");
-        assert_eq!(e.error.message, "Overloaded");
-        assert_eq!(
-            e.request_id.as_deref(),
-            Some("req_011CSHoEeqs5C35K2UUqR7Fy")
-        );
-    }
-}
+mod tests;

@@ -1,0 +1,412 @@
+use super::*;
+use crate::transport::{MAX_DECODE_BODY, RawReply, TransportError};
+use crate::{Role, RoleConfig};
+use serde_json::json;
+
+const FIXTURES: [(&str, &str); 6] = [
+    ("text", include_str!("../../tests/fixtures/wire/text.json")),
+    (
+        "thinking_text",
+        include_str!("../../tests/fixtures/wire/thinking_text.json"),
+    ),
+    (
+        "refusal",
+        include_str!("../../tests/fixtures/wire/refusal.json"),
+    ),
+    (
+        "fallback",
+        include_str!("../../tests/fixtures/wire/fallback.json"),
+    ),
+    (
+        "unknown_block",
+        include_str!("../../tests/fixtures/wire/unknown_block.json"),
+    ),
+    (
+        "unknown_stop_reason",
+        include_str!("../../tests/fixtures/wire/unknown_stop_reason.json"),
+    ),
+];
+
+fn raw(name: &str) -> &'static str {
+    FIXTURES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, b)| *b)
+        .unwrap()
+}
+
+fn fixture(name: &str) -> MessagesResponse {
+    decode_response(&RawReply {
+        body: raw(name).to_owned(),
+    })
+    .unwrap()
+}
+
+/// Canonical form: `Value` keeps keys sorted, so equal JSON gives equal strings.
+fn canon(v: &impl Serialize) -> String {
+    serde_json::to_string(&serde_json::to_value(v).unwrap()).unwrap()
+}
+
+fn s_request() -> MessagesRequest {
+    RoleConfig::default_for(Role::Source)
+        .request(
+            vec![SystemBlock::text("You are S.")],
+            vec![Message::user("What is 2+2?")],
+        )
+        .unwrap()
+}
+
+fn keys(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Object(m) => m.iter().for_each(|(k, v)| {
+            out.push(k.clone());
+            keys(v, out);
+        }),
+        Value::Array(a) => a.iter().for_each(|v| keys(v, out)),
+        _ => {}
+    }
+}
+
+#[test]
+fn s_request_matches_documented_shape() {
+    let got = serde_json::to_value(s_request()).unwrap();
+    let want = json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 16000,
+        "system": [{"type": "text", "text": "You are S."}],
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "What is 2+2?"}]}
+        ],
+        "thinking": {"type": "adaptive", "display": "omitted"},
+        "output_config": {"effort": "high"}
+    });
+    assert_eq!(got, want);
+}
+
+#[test]
+fn no_sampling_or_budget_fields_ever_serialised() {
+    let mut cfg = RoleConfig::default_for(Role::Builder);
+    cfg.cache_ttl = Some(CacheTtl::OneHour);
+    cfg.fallbacks = vec!["claude-sonnet-5".into()];
+    cfg.thinking_display = ThinkingDisplay::Summarized;
+    let req = cfg
+        .request(
+            vec![SystemBlock::text("sys").with_cache_control(CacheControl::ephemeral())],
+            vec![
+                Message::user("q"),
+                Message {
+                    role: MessageRole::Assistant,
+                    content: vec![
+                        InputBlock::Thinking {
+                            thinking: Some("t".into()),
+                            signature: "s".into(),
+                        },
+                        InputBlock::RedactedThinking { data: "d".into() },
+                    ],
+                },
+            ],
+        )
+        .unwrap();
+    let mut all = Vec::new();
+    keys(&serde_json::to_value(&req).unwrap(), &mut all);
+    for banned in ["temperature", "top_p", "top_k", "budget_tokens", "stream"] {
+        assert!(!all.iter().any(|k| k == banned), "{banned} serialised");
+    }
+    let s = serde_json::to_string(&req).unwrap();
+    assert!(!s.contains("null"), "absent fields must be omitted: {s}");
+    assert!(!s.contains("disabled"));
+    assert!(s.contains(r#""fallbacks":[{"model":"claude-sonnet-5"}]"#));
+}
+
+#[test]
+fn empty_system_is_omitted() {
+    let req = RoleConfig::default_for(Role::Judge)
+        .request(vec![], vec![Message::user("x")])
+        .unwrap();
+    let v = serde_json::to_value(req).unwrap();
+    assert!(v.get("system").is_none(), "{v}");
+}
+
+#[test]
+fn effort_and_display_wire_spellings() {
+    for (e, s) in [
+        (Effort::Low, "low"),
+        (Effort::Medium, "medium"),
+        (Effort::High, "high"),
+        (Effort::XHigh, "xhigh"),
+        (Effort::Max, "max"),
+    ] {
+        assert_eq!(serde_json::to_value(e).unwrap(), json!(s));
+        assert_eq!(Effort::parse(s), Some(e));
+    }
+    for (d, s) in [
+        (ThinkingDisplay::Summarized, "summarized"),
+        (ThinkingDisplay::Omitted, "omitted"),
+    ] {
+        let t = serde_json::to_value(Thinking::Adaptive { display: d }).unwrap();
+        assert_eq!(t, json!({"type": "adaptive", "display": s}));
+    }
+}
+
+#[test]
+fn cache_control_shapes() {
+    let five = json!({"type": "ephemeral"});
+    let hour = json!({"type": "ephemeral", "ttl": "1h"});
+    assert_eq!(
+        serde_json::to_value(CacheControl::ephemeral()).unwrap(),
+        five
+    );
+    assert_eq!(
+        serde_json::to_value(CacheControl::ephemeral_1h()).unwrap(),
+        hour
+    );
+
+    for (ttl, want) in [(CacheTtl::FiveMinutes, &five), (CacheTtl::OneHour, &hour)] {
+        let mut cfg = RoleConfig::default_for(Role::Source);
+        cfg.cache_ttl = Some(ttl);
+        let block = SystemBlock::text("sys").with_cache_control(ttl.into());
+        let req = serde_json::to_value(cfg.request(vec![block], vec![]).unwrap()).unwrap();
+        assert_eq!(&req["cache_control"], want, "top-level");
+        assert_eq!(&req["system"][0]["cache_control"], want, "system block");
+    }
+
+    let none = serde_json::to_value(s_request()).unwrap();
+    assert!(none.get("cache_control").is_none());
+}
+
+#[test]
+fn parses_plain_text_and_thinking() {
+    let r = fixture("text");
+    assert_eq!(r.text(), "Hello, world.");
+    assert_eq!(r.stop_reason, StopReason::EndTurn);
+    assert_eq!(r.usage.cache_read_input_tokens, None);
+    assert_eq!(r.usage.cache_read_tokens(), 0);
+    assert_eq!(r.usage.cache_write_tokens(), 0);
+    assert!(!r.is_refusal());
+
+    let r = fixture("thinking_text");
+    assert_eq!(r.text(), "The answer is 42.");
+    assert!(matches!(r.content[0], ContentBlock::Thinking { .. }));
+    assert!(matches!(
+        r.content[1],
+        ContentBlock::RedactedThinking { .. }
+    ));
+    assert_eq!(r.usage.cache_write_tokens(), 2048);
+    assert_eq!(r.usage.cache_read_tokens(), 4096);
+    let cc = r.usage.cache_creation.unwrap();
+    assert_eq!(
+        (cc.ephemeral_5m_input_tokens, cc.ephemeral_1h_input_tokens),
+        (0, 2048)
+    );
+}
+
+#[test]
+fn parses_refusal_with_stop_details() {
+    let r = fixture("refusal");
+    assert!(r.is_refusal());
+    assert_eq!(r.text(), "");
+    let d = r.stop_details.unwrap();
+    assert_eq!(d.kind, "refusal");
+    assert_eq!(d.category.as_deref(), Some("cyber"));
+    assert!(d.explanation.is_some());
+    assert_eq!(d.recommended_model.as_deref(), Some("claude-sonnet-5"));
+}
+
+#[test]
+fn is_refusal_is_exactly_the_stop_reason() {
+    let mut v: Value = serde_json::from_str(raw("refusal")).unwrap();
+    v["stop_reason"] = json!("end_turn");
+    let r: MessagesResponse = serde_json::from_value(v).unwrap();
+    assert!(r.stop_details.is_some());
+    assert!(!r.is_refusal());
+}
+
+#[test]
+fn parses_fallback_iterations() {
+    let r = fixture("fallback");
+    assert_eq!(r.model, "claude-sonnet-5");
+    let ContentBlock::Fallback { from, to, trigger } = &r.content[0] else {
+        unreachable!("expected fallback block, got {:?}", r.content[0]);
+    };
+    assert_eq!(from.model, "claude-opus-5-5");
+    assert_eq!(to.model, "claude-sonnet-5");
+    assert_eq!(trigger.kind, "refusal");
+    assert_eq!(trigger.category.as_deref(), Some("cyber"));
+    assert_eq!(r.text(), "Served by the fallback model.");
+
+    let it = r.usage.iterations.unwrap();
+    assert_eq!(it.len(), 2);
+    assert_eq!(it[0].kind, IterationKind::Message);
+    assert_eq!(it[0].model, "claude-opus-5-5");
+    assert_eq!(it[0].cache_read_tokens(), 0);
+    assert_eq!(it[1].kind, IterationKind::FallbackMessage);
+    assert_eq!(it[1].model, "claude-sonnet-5");
+    assert_eq!((it[1].input_tokens, it[1].output_tokens), (40, 30));
+    assert_eq!(it[1].cache_read_tokens(), 10);
+    assert_eq!(it[1].cache_write_tokens(), 0);
+}
+
+#[test]
+fn unknown_block_and_stop_reason_do_not_fail() {
+    let r = fixture("unknown_block");
+    let whole: Value = serde_json::from_str(raw("unknown_block")).unwrap();
+    assert_eq!(
+        r.content[0],
+        ContentBlock::Unknown(whole["content"][0].clone())
+    );
+    assert_eq!(r.text(), "still fine");
+
+    let r = fixture("unknown_stop_reason");
+    assert_eq!(
+        r.stop_reason,
+        StopReason::Other("some_future_reason".into())
+    );
+    for s in [
+        "end_turn",
+        "max_tokens",
+        "stop_sequence",
+        "tool_use",
+        "pause_turn",
+        "refusal",
+    ] {
+        let sr: StopReason = serde_json::from_value(json!(s)).unwrap();
+        assert!(!matches!(sr, StopReason::Other(_)), "{s}");
+        assert_eq!(serde_json::to_value(sr).unwrap(), json!(s));
+    }
+}
+
+#[test]
+fn unknown_iteration_kind_round_trips() {
+    let it = json!({"type": "compaction", "model": "m", "input_tokens": 1, "output_tokens": 2});
+    let parsed: UsageIteration = serde_json::from_value(it.clone()).unwrap();
+    assert_eq!(parsed.kind, IterationKind::Other("compaction".into()));
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), it);
+}
+
+#[test]
+fn every_fixture_round_trips_losslessly() {
+    for (name, body) in FIXTURES {
+        let original: Value = serde_json::from_str(body).unwrap();
+        let parsed = fixture(name);
+        let reserialised = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(reserialised, original, "{name}");
+        let again: MessagesResponse = serde_json::from_value(reserialised).unwrap();
+        assert_eq!(again, parsed, "{name}");
+    }
+}
+
+#[test]
+fn thinking_block_round_trips() {
+    let original: Value = serde_json::from_str(raw("thinking_text")).unwrap();
+    let r = fixture("thinking_text");
+    for i in 0..2 {
+        assert_eq!(
+            canon(&r.content[i].to_input()),
+            canon(&original["content"][i]),
+            "{i}"
+        );
+    }
+    // Opaque payloads come back byte-for-byte, not re-encoded.
+    let back = serde_json::to_string(&r.content[1].to_input()).unwrap();
+    assert_eq!(
+        back,
+        r#"{"type":"redacted_thinking","data":"EmwKAhgBEgy3vRedacted=="}"#
+    );
+}
+
+/// D20: Opus 5.5 never returns raw thinking; with `display: "omitted"` the
+/// `thinking` field is `""` or absent. Both parse and round-trip unchanged, and
+/// `text()` never depends on thinking content.
+#[test]
+fn omitted_thinking_empty_or_missing_round_trips() {
+    for block in [
+        json!({"type": "thinking", "thinking": "", "signature": "sig=="}),
+        json!({"type": "thinking", "signature": "sig=="}),
+    ] {
+        let r: MessagesResponse = serde_json::from_value(json!({
+            "id": "m", "model": "claude-opus-5-5", "role": "assistant",
+            "content": [block.clone(), {"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        }))
+        .unwrap();
+        assert_eq!(r.text(), "ok");
+        assert_eq!(canon(&r.content[0].clone().into_input()), canon(&block));
+    }
+}
+
+#[test]
+fn text_block_echoes_as_plain_text_input() {
+    let block = ContentBlock::Text { text: "hi".into() };
+    let want = InputBlock::Text {
+        text: "hi".into(),
+        cache_control: None,
+    };
+    assert_eq!(block.to_input(), want);
+    assert_eq!(block.into_input(), want);
+}
+
+#[test]
+fn fallback_and_unknown_blocks_echo_unchanged() {
+    for name in ["fallback", "unknown_block"] {
+        let original: Value = serde_json::from_str(raw(name)).unwrap();
+        let echoed = fixture(name).content[0].to_input();
+        assert!(matches!(echoed, InputBlock::Raw(_)), "{name}: {echoed:?}");
+        assert_eq!(canon(&echoed), canon(&original["content"][0]), "{name}");
+    }
+}
+
+#[test]
+fn decode_errors_keep_position_and_a_truncated_body() {
+    // A known block type with a missing field is an error, not `Unknown`.
+    let bad = raw("text").replace(r#""text": "world.""#, r#""txt": "world.""#);
+    let Err(TransportError::Decode { message, body }) =
+        decode_response(&RawReply { body: bad.clone() })
+    else {
+        unreachable!("expected decode error");
+    };
+    assert!(message.contains("`text`"), "{message}");
+    assert!(
+        message.contains("line") && message.contains("column"),
+        "{message}"
+    );
+    assert_eq!(body, bad);
+
+    let huge = format!("{{\"id\": \"{}", "é".repeat(MAX_DECODE_BODY));
+    let Err(TransportError::Decode { body, .. }) =
+        decode_response(&RawReply { body: huge.clone() })
+    else {
+        unreachable!("expected decode error");
+    };
+    assert!(body.len() <= MAX_DECODE_BODY, "{}", body.len());
+    assert!(body.len() > MAX_DECODE_BODY - 4);
+    assert!(huge.starts_with(&body));
+}
+
+#[test]
+fn usage_from_body_survives_malformed_content() {
+    let mut v: Value = serde_json::from_str(raw("fallback")).unwrap();
+    v["content"] = json!([{"type": "text"}, 42]);
+    let body = v.to_string();
+    assert!(decode_response(&RawReply { body: body.clone() }).is_err());
+
+    let served = usage_from_body(&body).unwrap();
+    assert_eq!(served.model, "claude-sonnet-5");
+    assert_eq!(served.usage, fixture("fallback").usage);
+    assert!(usage_from_body(r#"{"model": "m", "usage": {"input_tokens": "x"}}"#).is_none());
+    assert!(usage_from_body(r#"{"usage": {"input_tokens": 1, "output_tokens": 1}}"#).is_none());
+    assert!(usage_from_body("not json").is_none());
+}
+
+#[test]
+fn error_body_deserialises() {
+    let e: ApiErrorBody =
+        serde_json::from_str(include_str!("../../tests/fixtures/wire/error.json")).unwrap();
+    assert_eq!(e.kind, "error");
+    assert_eq!(e.error.kind, "overloaded_error");
+    assert_eq!(e.error.message, "Overloaded");
+    assert_eq!(
+        e.request_id.as_deref(),
+        Some("req_011CSHoEeqs5C35K2UUqR7Fy")
+    );
+}

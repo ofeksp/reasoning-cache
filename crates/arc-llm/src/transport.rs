@@ -7,7 +7,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use crate::wire::{MessagesRequest, MessagesResponse};
+use crate::wire::MessagesRequest;
 
 mod sealed {
     /// Private supertrait: implementable only inside this crate.
@@ -15,16 +15,28 @@ mod sealed {
     pub trait Sealed {}
 }
 
+/// Largest body prefix kept in [`TransportError::Decode`] (64 KiB).
+pub const MAX_DECODE_BODY: usize = 64 * 1024;
+
+/// A successful (2xx) reply, undecoded. Decoding is [`crate::wire::decode_response`], so a
+/// recorder can store exactly what the API sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawReply {
+    /// Response body as received.
+    pub body: String,
+}
+
 /// Boxed future returned by [`Transport::send`] (no async runtime needed here, D7).
 pub type SendFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<MessagesResponse, TransportError>> + Send + 'a>>;
+    Pin<Box<dyn Future<Output = Result<RawReply, TransportError>> + Send + 'a>>;
 
 /// Sends one non-streaming Messages API request (D19).
 pub trait Transport: sealed::Sealed + Send + Sync + std::fmt::Debug {
     /// Whether calls through this transport cost money (HTTP: true; replay/fake: false).
     fn is_paid(&self) -> bool;
 
-    /// Send `req` and return the decoded response.
+    /// Send `req`. A 2xx reply is returned raw; any other status is
+    /// [`TransportError::Api`], parsed from the error body.
     fn send<'a>(&'a self, req: &'a MessagesRequest) -> SendFuture<'a>;
 }
 
@@ -55,9 +67,14 @@ pub enum TransportError {
         /// `true` (the call may be billed).
         sent: bool,
     },
-    /// The response body could not be decoded.
-    #[error("could not decode response: {0}")]
-    Decode(String),
+    /// A 2xx body could not be decoded.
+    #[error("could not decode response: {message}")]
+    Decode {
+        /// serde's error text, including line and column.
+        message: String,
+        /// The body, truncated to [`MAX_DECODE_BODY`] bytes on a char boundary.
+        body: String,
+    },
     /// A replay transport has no recording for this request.
     #[error("no recorded response for request key {key}")]
     ReplayMiss {
@@ -69,10 +86,20 @@ pub enum TransportError {
     Io(String),
 }
 
+impl TransportError {
+    /// A [`TransportError::Decode`] for `body`, truncated to [`MAX_DECODE_BODY`].
+    pub fn decode(err: &serde_json::Error, body: &str) -> Self {
+        TransportError::Decode {
+            message: err.to_string(),
+            body: body[..body.floor_char_boundary(MAX_DECODE_BODY)].to_owned(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::{Message, StopReason, Usage};
+    use crate::wire::{Message, decode_response};
     use std::task::{Context, Poll, Waker};
 
     /// In-crate fake: proves the sealed trait is implementable here and object-safe.
@@ -84,17 +111,11 @@ mod tests {
             false
         }
         fn send<'a>(&'a self, req: &'a MessagesRequest) -> SendFuture<'a> {
-            Box::pin(async move {
-                Ok(MessagesResponse {
-                    id: "msg_fake".into(),
-                    model: req.model.clone(),
-                    role: crate::wire::MessageRole::Assistant,
-                    content: vec![],
-                    stop_reason: StopReason::EndTurn,
-                    stop_details: None,
-                    usage: Usage::default(),
-                })
-            })
+            let body = format!(
+                r#"{{"id":"msg_fake","model":"{}","role":"assistant","content":[],"stop_reason":"end_turn","usage":{{"input_tokens":0,"output_tokens":0}}}}"#,
+                req.model
+            );
+            Box::pin(async move { Ok(RawReply { body }) })
         }
     }
 
@@ -107,10 +128,30 @@ mod tests {
             .unwrap();
         let mut fut = t.send(&req);
         let mut cx = Context::from_waker(Waker::noop());
-        let Poll::Ready(Ok(resp)) = fut.as_mut().poll(&mut cx) else {
+        let Poll::Ready(Ok(reply)) = fut.as_mut().poll(&mut cx) else {
             unreachable!("echo future resolves immediately");
         };
-        assert_eq!(resp.model, "claude-haiku-5-5");
+        assert!(reply.body.starts_with(r#"{"id":"msg_fake""#));
+        assert_eq!(decode_response(&reply).unwrap().model, "claude-haiku-5-5");
+    }
+
+    #[test]
+    fn decode_error_display_omits_the_body() {
+        let body = r#"{"secret-ish": "#;
+        let Err(err) = serde_json::from_str::<serde_json::Value>(body) else {
+            unreachable!("invalid json");
+        };
+        let e = TransportError::decode(&err, body);
+        let TransportError::Decode {
+            message,
+            body: kept,
+        } = &e
+        else {
+            unreachable!("{e:?}");
+        };
+        assert_eq!(kept, body);
+        assert_eq!(message, &err.to_string());
+        assert_eq!(e.to_string(), format!("could not decode response: {err}"));
     }
 
     #[test]
