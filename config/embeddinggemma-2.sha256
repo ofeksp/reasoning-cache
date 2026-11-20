@@ -1,0 +1,14 @@
+# Pinned SHA-256 digests of the EmbeddingGemma 2 ONNX files in models/embeddinggemma-2/
+# (sha256sum format). Read by scripts/fetch-model.sh and by
+# arc_embed::GemmaConfig::with_checksum_file; GemmaEmbedder refuses to load unpinned files.
+#
+# PLACEHOLDER: these digests have not been filled in yet. To pin them:
+#   1. ARC_ALLOW_UNPINNED=1 scripts/fetch-model.sh   (downloads, prints the digests)
+#   2. Check the digests against the SHA-256 shown on the Hugging Face file pages
+#      ("Git LFS Details") of the pinned revision in scripts/fetch-model.sh.
+#   3. Replace each PLACEHOLDER below with its digest, commit, and re-run
+#      scripts/fetch-model.sh without ARC_ALLOW_UNPINNED to verify.
+# If the export has no model.onnx_data (weights inside model.onnx), delete that line.
+PLACEHOLDER_SHA256_FILL_IN  model.onnx
+PLACEHOLDER_SHA256_FILL_IN  model.onnx_data
+PLACEHOLDER_SHA256_FILL_IN  tokenizer.json

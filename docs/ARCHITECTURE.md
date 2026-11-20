@@ -53,6 +53,7 @@ invocation cost.
 | D18 | Budget ledger is append-only JSONL with reserve → settle/release entries under an OS file lock; an unsettled reservation counts at its estimate, a corrupt ledger fails closed. `ARC_BUDGET_USD` has no library default: live clients refuse to start without it | proposed |
 | D19 | M2 client is non-streaming (default `max_tokens` 16000 for S/B/G/J, 2048 for T, 600 s timeout); streaming is a follow-up if B needs larger outputs | proposed |
 | D20 | S's "transcript" that B decomposes (§2.2.1) is S's **visible written solution**, not its thinking: Opus 5.5 never returns raw thinking (blocks are omitted or summarized). S's prompt asks for complete step-by-step working and the final answer in the visible output; B never receives or asks for thinking content | proposed |
+| D21 | EmbeddingGemma 2 backend (`arc_embed::GemmaEmbedder`, feature `onnx`): **task prefixes** from the model card, query `task: search result | query: ` and document `title: none | text: `, chosen per handle via `EmbedPurpose` (default Query); **pooling** reads the export's pooled+projected `sentence_embedding` output (masked mean over `last_hidden_state` is configurable); **dim** = Matryoshka truncation to 768 (default)/512/256/128, then L2-normalise (the card normalises after truncating). Inputs truncated at 2048 tokens (model max 8192). Files are verified against pinned SHA-256s in `config/embeddinggemma-2.sha256` before loading. See "D3 notes" | proposed |
 
 ### D5: executing LLM-generated Rust
 The paper's caches are Python, loaded and run dynamically. With Rust there are three
@@ -77,9 +78,20 @@ In every option, `do` stays a host call that resolves the callee by description
 reuse-by-meaning property.
 
 ### D3 notes
-- `ort` downloads ONNX Runtime binaries at build time. Cache them in CI, or use the
-  `load-dynamic` feature.
-- Weights download on first use into `models/` (gitignored). Never commit them.
+- `ort` (2.0.0-rc.15, the only 2.x line) is built with `load-dynamic`: nothing is
+  downloaded or linked at build time, and the ONNX Runtime shared library (>= 1.22) is
+  loaded at run time from `GemmaConfig::ort_dylib`, `ORT_DYLIB_PATH`, or the loader path.
+  `tokenizers` uses the pure-Rust `fancy-regex` backend (no C `onig`).
+- Weights are fetched explicitly by `scripts/fetch-model.sh` into `models/` (gitignored),
+  never by the library. Never commit them.
+- D21 sources: EmbeddingGemma 2 model card (<https://ai.google.dev/gemma/docs/embeddinggemma/model_card_2>):
+  task prompts per task (query `task: <task> | query: `, document `title: <title or none> | text: `;
+  symmetric tasks such as `sentence similarity` use the query form on both sides), mean
+  pooling plus a projection to 768, Matryoshka 768/512/256/128, L2-normalise after
+  truncating, 8192-token context, and **no float16** (NaN or silently degraded output):
+  use an fp32 (or bf16/int8) export. ARC's IS1/`load` compare descriptions with
+  descriptions, which is closer to symmetric matching; until calibrated (D8, D12) both
+  stored and looked-up texts use the same handle and therefore the same prefix.
 - EmbeddingGemma 2 supports Matryoshka truncation (768/512/256/128) and up to 8K tokens.
   Start at 768 to match the paper.
 - CI and unit tests use a deterministic fake embedder. Real-model tests are `#[ignore]`.
