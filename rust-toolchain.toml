@@ -1,0 +1,6 @@
+[toolchain]
+# Pinned so local, hooks and CI all use the same compiler and clippy.
+# Bump deliberately (one PR), not implicitly.
+channel = "1.100.0"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

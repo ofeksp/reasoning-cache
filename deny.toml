@@ -1,0 +1,49 @@
+# cargo-deny configuration: https://embarkstudios.github.io/cargo-deny/
+# Run with `cargo deny check`. Runs in pre-commit (when deps change) and in CI.
+
+[graph]
+all-features = true
+
+[advisories]
+# Every RustSec advisory (vulnerability, unmaintained, unsound, yanked) fails
+# the check. To accept one, add its ID here with a reason and a review date.
+ignore = [
+  # { id = "RUSTSEC-0000-0000", reason = "…, revisit YYYY-MM-DD" },
+]
+
+[licenses]
+# Private project, but keep the dependency tree permissive so the code stays
+# shippable. Add a license here only after checking it.
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  "MPL-2.0",
+  "Unicode-3.0",
+  "Zlib",
+]
+confidence-threshold = 0.8
+
+[licenses.private]
+# Our own unpublished workspace crates are exempt from the license check.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+  # OpenSSL: prefer rustls everywhere (simpler cross-platform builds).
+  { name = "openssl-sys", reason = "use rustls" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

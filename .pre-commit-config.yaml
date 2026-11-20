@@ -1,0 +1,55 @@
+# Git hooks. Works with `prek` (recommended: fast, single binary) or `pre-commit`.
+#   Install: ./scripts/bootstrap.sh   (installs tools + runs `prek install`)
+#   Run all: prek run --all-files
+# Cargo/system tools are `language: system`, so they must be on PATH
+# (bootstrap.sh installs them).
+default_install_hook_types: [pre-commit, pre-push]
+default_stages: [pre-commit]
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: mixed-line-ending
+        args: [--fix=lf]
+      - id: check-merge-conflict
+      - id: check-yaml
+      - id: check-toml
+      - id: check-added-large-files
+        args: [--maxkb=1024] # model weights must never be committed
+      - id: detect-private-key
+
+  - repo: local
+    hooks:
+      # --- Secrets -------------------------------------------------------
+      - id: gitleaks
+        name: gitleaks (secret scan of staged changes)
+        entry: gitleaks git --pre-commit --staged --redact --no-banner
+        language: system
+        pass_filenames: false
+
+      # --- Rust: same commands as `scripts/gate` (single source of truth) ---
+      - id: gate-fast
+        name: gate fast (fmt, clippy -D warnings, machete)
+        entry: scripts/gate fast
+        language: system
+        files: '(\.rs|Cargo\.toml|Cargo\.lock|clippy\.toml|rustfmt\.toml)$'
+        pass_filenames: false
+
+      - id: cargo-deny
+        name: cargo deny (advisories, licenses, bans, sources)
+        entry: cargo deny --log-level error check
+        language: system
+        files: '(Cargo\.toml|Cargo\.lock|deny\.toml)$'
+        pass_filenames: false
+
+      # --- Pre-push only (slower) ----------------------------------------
+      - id: gate-test
+        name: gate test (fast + unit/integration tests + doctests)
+        entry: scripts/gate test
+        language: system
+        files: '(\.rs|Cargo\.toml|Cargo\.lock)$'
+        pass_filenames: false
+        stages: [pre-push]

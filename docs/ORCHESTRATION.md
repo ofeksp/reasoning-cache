@@ -1,0 +1,96 @@
+# Agent orchestration ("code factory")
+
+Three tiers, built on Claude Code's native primitives:
+
+```
+you
+ └─ manager      = the main Claude Code session, acting as agent-team lead (owns PLAN.md)
+     └─ lead     = an agent-team teammate, one per milestone (agent type `lead`)
+         ├─ implementer        = subagent, one per slice, in its own git worktree
+         └─ reviewer-{spec,rust,tests[,security]} = subagents, parallel, read-only
+```
+
+Why this shape: agent teams can't nest (teammates can't spawn teammates), but a
+teammate **can** spawn subagents, and subagents can't spawn anything. So the hierarchy
+maps one tier per primitive. Agent teams are experimental. They're enabled in
+`.claude/settings.json`, need an interactive session, and **teammates don't come back after
+`/resume`**. That's why all state lives in files (below), so a lost teammate costs one
+respawn, not lost work.
+
+## Principles
+1. **Files are the memory.** `docs/PLAN.md` (milestones), `docs/slices/<milestone>/<nn>-*.md`
+   (specs), `docs/handoffs/` (handoffs), branches/PRs and CI. Any agent must be replaceable
+   from these alone.
+2. **Deterministic gates decide; models judge.** Anything a script can check, a script checks
+   (see Gates). Reviewers only see diffs that already pass `gate test`. They never comment
+   on formatting, lint or failing tests.
+3. **Specs before code.** The lead writes acceptance criteria and the tests to add before an
+   implementer starts. Reviewers review against the spec, not against taste.
+4. **Hand off at boundaries.** Leads write a short handoff after every slice as a matter of
+   routine. The manager decides whether to continue or respawn. Never wait for a full context.
+5. **Few, distinct, evidenced reviews.** Each reviewer gets the spec + diff (not the
+   implementer's reasoning). Every finding needs evidence (a failing test, file:line plus a
+   concrete failure scenario, a paper section). Findings without evidence are dropped.
+   Max 2 review rounds; then the lead decides or escalates.
+6. **Money is a gate too.** Agents never run the `live` gate or any code that hits the paid
+   API unless you asked in that session. The settings deny `ARC_LIVE=1` commands, and the
+   budget guard (M2) enforces the cap in code.
+
+## Gates
+
+`scripts/gate <level>` is the single source of truth. Hooks, CI and agents all call it.
+
+| Level | Adds | Who runs it, when | Enforced by |
+|---|---|---|---|
+| `fast` | fmt, clippy `-D warnings`, machete | every commit; lead before going idle | pre-commit hook; `TeammateIdle` hook |
+| `test` | unit + integration tests, doctests (fakes/replay, no network) | implementer before finishing; any task before it's marked done; every push | `SubagentStop` hook (implementer); `TaskCompleted` hook; pre-push hook |
+| `full` | e2e on replayed fixtures, cargo-deny, gitleaks full history, release build | every push / PR | CI; branch protection on `main` requires it to merge |
+| `live` | e2e against the real API, budget-capped (`ARC_BUDGET_USD`, default $5) | **only you**, by hand, e.g. after recording new fixtures | requires `ARC_LIVE=1`; denied to agents in settings |
+
+The Claude Code hooks block with exit 2, so the agent keeps working and sees the failing
+output. To avoid infinite loops, an agent that is blocked once and stops again is let
+through. CI plus branch protection are the hard backstop.
+
+## Roles
+
+### Manager (you talk to it; one long-lived session in the main checkout)
+- Owns `docs/PLAN.md`. Never writes production code, never reads diffs beyond PR summaries.
+- Spawns one `lead` teammate per ready milestone with: milestone row, relevant
+  ARCHITECTURE sections, latest handoff. Parallel leads only for independent milestones
+  (e.g. M1 ∥ M2) that touch different crates.
+- On a handoff (or a teammate that died): updates `PLAN.md`, respawns a lead from the
+  handoff.
+- Escalates to you: any "open" decision in ARCHITECTURE.md, cross-milestone design changes,
+  anything that would spend API money.
+
+### Lead (teammate, one per milestone, replaceable)
+- Splits the milestone into slices (one PR each, ~≤400 changed lines, independently
+  testable) and writes specs from `docs/slices/TEMPLATE.md`.
+- Per slice: create worktree + branch → spawn `implementer` → (hook guarantees `gate test`
+  passed) → push, open PR, wait for CI `gate full` → spawn reviewers in parallel → triage →
+  send evidenced findings back → merge when CI is green and findings are resolved.
+- Writes a handoff after every slice.
+
+### Implementer (subagent, one per slice)
+- Only its worktree, only its spec. Tests first. Runs `scripts/gate test` itself before
+  finishing (the `SubagentStop` hook will block it otherwise).
+- PR description maps every acceptance criterion to code + test. Out-of-scope ideas go in as
+  follow-ups.
+
+### Reviewers (subagents, parallel, read-only, fresh context)
+| Reviewer | Looks for | When |
+|---|---|---|
+| `reviewer-spec` | Acceptance criteria met; paper semantics preserved (cite section) | every slice |
+| `reviewer-rust` | API design, errors, ownership/async, perf traps, docs | every slice |
+| `reviewer-tests` | Tests that would still pass if the code were wrong; writes a breaking test | every slice |
+| `reviewer-security` | Generated-code sandboxing, secrets, model-output injection, `unsafe` | slices touching those; mandatory in M3 |
+
+Prior art agrees that a single reviewer tends to anchor on one kind of issue. Independent
+lenses with fixed checklists get better coverage than more free-form "perspectives". For
+the highest-stakes slices (M3 sandbox, M4 builder loop), run `reviewer-spec` on a
+different model than the implementer for independence.
+
+## Cost hygiene (agents are on a subscription, but limits still apply)
+- Leads and reviewers get the spec + diff, not whole-repo dumps.
+- Use a mid-tier model for `reviewer-rust`/`reviewer-tests` and for mechanical slices.
+- 3 parallel leads is a ceiling, not a target.

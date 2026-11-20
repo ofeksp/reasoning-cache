@@ -1,0 +1,102 @@
+//! LLM roles from the CPU-ARC paper and their default model assignments.
+//!
+//! The Anthropic client (with record/replay for tests) will live here too.
+
+use std::fmt;
+
+/// A model role in the ARC pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Role {
+    /// S: the expensive model whose reasoning is cached; also serves cache misses.
+    Source,
+    /// B: reads S's transcript and writes the cache code.
+    Builder,
+    /// T: small model for invocation-time NLP (extraction, classification, conversion).
+    Target,
+    /// G: generates perturbed problems during evaluation.
+    Generator,
+    /// J: judges construction and evaluation.
+    Judge,
+}
+
+impl Role {
+    /// All roles, in pipeline order.
+    pub const ALL: [Role; 5] = [
+        Role::Source,
+        Role::Builder,
+        Role::Target,
+        Role::Generator,
+        Role::Judge,
+    ];
+
+    /// Default Anthropic model ID for this role. Override per role with
+    /// `ARC_MODEL_<ROLE>` (e.g. `ARC_MODEL_TARGET`).
+    pub const fn default_model(self) -> &'static str {
+        match self {
+            Role::Target => "claude-haiku-5-5",
+            Role::Source | Role::Builder | Role::Generator | Role::Judge => "claude-opus-5-5",
+        }
+    }
+
+    /// Name of the environment variable that overrides this role's model.
+    pub const fn env_var(self) -> &'static str {
+        match self {
+            Role::Source => "ARC_MODEL_SOURCE",
+            Role::Builder => "ARC_MODEL_BUILDER",
+            Role::Target => "ARC_MODEL_TARGET",
+            Role::Generator => "ARC_MODEL_GENERATOR",
+            Role::Judge => "ARC_MODEL_JUDGE",
+        }
+    }
+
+    /// Resolve the model for this role, using `lookup` for overrides
+    /// (pass `|k| std::env::var(k).ok()` in production).
+    pub fn resolve_model(self, lookup: impl Fn(&str) -> Option<String>) -> String {
+        lookup(self.env_var())
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| self.default_model().to_owned())
+    }
+}
+
+impl fmt::Display for Role {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let letter = match self {
+            Role::Source => "S",
+            Role::Builder => "B",
+            Role::Target => "T",
+            Role::Generator => "G",
+            Role::Judge => "J",
+        };
+        f.write_str(letter)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_match_project_choice() {
+        assert_eq!(Role::Target.default_model(), "claude-haiku-5-5");
+        assert_eq!(Role::Source.default_model(), "claude-opus-5-5");
+        assert_eq!(Role::Builder.default_model(), "claude-opus-5-5");
+    }
+
+    #[test]
+    fn env_override_wins_and_blank_is_ignored() {
+        let set = |k: &str| (k == "ARC_MODEL_TARGET").then(|| "my-model".to_owned());
+        assert_eq!(Role::Target.resolve_model(set), "my-model");
+        assert_eq!(Role::Source.resolve_model(set), "claude-opus-5-5");
+
+        let blank = |_: &str| Some("  ".to_owned());
+        assert_eq!(Role::Target.resolve_model(blank), "claude-haiku-5-5");
+    }
+
+    #[test]
+    fn env_vars_are_unique() {
+        let mut vars: Vec<_> = Role::ALL.iter().map(|r| r.env_var()).collect();
+        vars.sort_unstable();
+        vars.dedup();
+        assert_eq!(vars.len(), Role::ALL.len());
+    }
+}

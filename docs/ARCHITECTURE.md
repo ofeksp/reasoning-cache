@@ -1,0 +1,95 @@
+# Architecture
+
+Source: Belcak et al., *CPU-ARC: Agentic Reasoning Caching*, arXiv:2611.09891v1.
+
+## The idea in one paragraph
+A frontier model (S) solves a problem. A builder model (B) reads S's transcript and
+breaks the reasoning into **semantic functions**: code addressed by natural-language
+descriptions, not names. B also writes a parameterized **entry point** that covers a
+whole class of "equirational" problems. When a new problem arrives, it is embedded and
+matched against the entry points. On a hit, a small model (T) extracts the parameters
+and the cache runs on the CPU. The output comes with a narration trace as its
+explanation. On a miss, the problem falls back to S. The paper reports 16–291× lower
+invocation cost.
+
+## Concepts → crates
+
+| Paper concept | Where |
+|---|---|
+| Semantic function `f: Context → dict[str, Any]` | `arc-core` |
+| Context = stack of memory layers, each a vector store; `load` searches top-down | `arc-core` |
+| Primitives `load`, `do`, `narrate`, `lm`, `extract`, `convert`/`smart_convert`, `invoke_tool` | `arc-core` (LLM-backed ones call `arc-llm`) |
+| Registries: entry points + function descriptions (vector-indexed) | `arc-core` + `arc-embed` |
+| Embeddings (EmbeddingGemma, 768-d) + flat index | `arc-embed` |
+| Roles S, B, T, G, J | `arc-llm` |
+| Construction pipeline (isolation → decomposition → parameters → planning → implement/verify loop) | future `arc-build` |
+| Invocation pipeline IS1–IS4 + gated `serve()` | future `arc-serve` (or in `arc-core`) |
+| Evaluation (SAcc/CAcc/fidelity, phrasal/parametric/combined perturbations) | future `arc-eval` |
+| Compilation to a standalone module | later, optional |
+
+## Decisions
+
+| # | Decision | Status |
+|---|---|---|
+| D1 | Rust 1.100.0, edition 2024, toolchain pinned | decided |
+| D2 | B writes cache functions in **Rust** (the paper uses Python) | decided |
+| D3 | EmbeddingGemma 2 runs **in-process via ONNX Runtime** (`ort` crate) on CPU | decided |
+| D4 | S/B/G/J = `claude-opus-5-5`, T = `claude-haiku-5-5`, overridable per role via env | decided |
+| D5 | How generated Rust is executed (see below) | **open: decide in M3** |
+| D6 | `dict[str, Any]` ↔ `serde_json::Value` (maps as `serde_json::Map`) | proposed |
+| D7 | Async: `tokio`; HTTP: `reqwest` + rustls | proposed |
+| D8 | IS1 similarity threshold, extraction round-trips N, granularity default: the paper does not give these, so they are configurable and calibrated on a dev split | proposed |
+| D9 | S's extended thinking budget: the paper uses 4096 tokens; T runs at temperature 0 | proposed (follow paper) |
+
+### D5: executing LLM-generated Rust
+The paper's caches are Python, loaded and run dynamically. With Rust there are three
+realistic options:
+
+1. **WebAssembly components (recommended).** Each cache function compiles to
+   `wasm32-wasip2` and runs in `wasmtime`. The host exposes the primitives (`load`, `do`,
+   `lm`, …) as WIT imports. The function then cannot touch the filesystem, network or
+   secrets except through the host, and it can be hot-loaded without restarting.
+   Fuel and epoch limits stop runaway loops. Cost: a WIT interface and a wasm build step
+   in B's loop. Incremental compiles of one small function take a few seconds.
+2. **Native `cdylib` + `libloading`.** Fast, but there is no sandbox and no stable Rust
+   ABI. It needs `unsafe`, and a bad function can crash or compromise the host. Not
+   recommended for LLM-written code.
+3. **One generated crate compiled into the binary.** This is the paper's "compilation"
+   mode. It is simple and fastest at runtime, but the network is frozen, every cache
+   change needs a rebuild, and nothing is sandboxed. It fits a *final* compiled cache,
+   not the build loop.
+
+In every option, `do` stays a host call that resolves the callee by description
+(`ctx.call("compute the area of a triangle", payload)`). That keeps the paper's
+reuse-by-meaning property.
+
+### D3 notes
+- `ort` downloads ONNX Runtime binaries at build time. Cache them in CI, or use the
+  `load-dynamic` feature.
+- Weights download on first use into `models/` (gitignored). Never commit them.
+- EmbeddingGemma 2 supports Matryoshka truncation (768/512/256/128) and up to 8K tokens.
+  Start at 768 to match the paper.
+- CI and unit tests use a deterministic fake embedder. Real-model tests are `#[ignore]`.
+
+## Testing
+- **Unit tests** use fakes for `Embedder` and the LLM client traits.
+- **Record/replay**: the LLM client can record real request/response pairs to fixture
+  files and replay them, so tests run deterministically and for free. Fixtures must be
+  scrubbed of keys (gitleaks also checks for this).
+- **E2E tests** live in test binaries named `e2e*` and run in `gate full` on replayed
+  fixtures.
+- **Live tests** are the same e2e tests marked `#[ignore = "live: …"]`, run only by
+  `scripts/gate live` (needs `ARC_LIVE=1` and `ANTHROPIC_API_KEY` in `.env`). They never run
+  in CI. Re-recording fixtures is a live run.
+- **Benchmark**: MVP = one seed question + 2–3 variants + 1 unrelated question (see
+  `PLAN.md`). Grow from there.
+
+## Budget guard (M2)
+Demo API spend is capped at $200/month. All paid calls go through one guard in `arc-llm`:
+- Estimates a call's maximum cost (input tokens + `max_tokens` × output price) and refuses it
+  if `spent + estimate` would exceed the per-run cap (`ARC_BUDGET_USD`) or the monthly cap
+  (`ARC_MONTHLY_BUDGET_USD`, default 200).
+- Records actual usage from the API response to a local ledger (`runs/ledger.jsonl`,
+  gitignored) and reports cost per role per run (the paper's Build× and Savings×).
+- The price table lives in config, not code. Use prompt caching for B's repeated context.
+  Use the Batch API (50% off) for evaluation runs.

@@ -1,0 +1,41 @@
+# Plan
+
+The manager owns this file. Each milestone gets one lead (see `ORCHESTRATION.md`).
+Status: `todo` · `in-progress (lead: <name>)` · `review` · `done`.
+
+## MVP target (end of M5)
+One seed problem and its problem class, end to end:
+
+| Item | Purpose |
+|---|---|
+| 1 seed question (GSM8K-style word problem) | S solves it, B builds the cache (construction) |
+| 2–3 hand-written variants: reworded, different numbers, both | must **hit** the cache: IS1 match + T parameter extraction + correct answer (the actual point of ARC) |
+| 1 unrelated question | must **miss** and fall back to S |
+
+Then grow: 5 seeds × 3 variants (M6), then a GSM8K/MATH-500 subset, then perturbation
+generation by G with judges J (paper §evaluation).
+
+## Budget
+API spend for the demo: **≤ $200/month** (agents are on a subscription and don't count).
+Rough cost at list prices (Opus 5.5 $4/$20 per MTok; Haiku 5.5 $0.10/$0.50 for prompts
+≤100K):
+- S solve, ~5K output tokens with thinking: ≈ $0.10
+- B build, the paper reports 12–84× the source cost: ≈ $1–8 per seed
+- T invocation: well under $0.01
+- MVP live run (1 seed + variants): ≈ $2–10. Grown set (5 seeds): ≈ $10–45.
+
+So the budget allows a handful of live runs a month. Everything else runs on replayed
+fixtures for $0. The M2 budget guard enforces it.
+
+| # | Milestone | Outcome | Status |
+|---|---|---|---|
+| M0 | Initial setup | Workspace, lints, gates, hooks, CI, docs | done |
+| M1 | Runtime core | `Value` type, Context layer stack, description registry, `Embedder` trait + fake, flat cosine index | todo |
+| M2 | Model clients + budget | Anthropic client (Messages API, extended thinking, prompt caching), record/replay fixtures, **budget guard** (per-run cap + monthly ledger, hard fail before a call would exceed it), role config; EmbeddingGemma 2 ONNX backend | todo |
+| M3 | Cache execution host | Decide D5 (recommended: wasm); host primitives; run a hand-written cache end-to-end | todo |
+| M4 | Builder pipeline | B's 5 construction steps with the implement → run → judge → fix loop (max-iteration and cost caps); entry-point registration | todo |
+| M5 | Invocation + MVP | IS1–IS4, gated `serve()` with S fallback; **MVP e2e** (above) as an `e2e_mvp` test on replayed fixtures | todo |
+| M6 | Evaluation | Grown set; SAcc, CAcc, fidelity, cost report; then perturbations | todo |
+| M7 | Stretch | Compilation mode; cache merging; T fine-tuning; Batch API for eval (50% off) | todo |
+
+Dependencies: M1 → M3 → M4 → M5 → M6. M2 runs in parallel with M1 (different crates).

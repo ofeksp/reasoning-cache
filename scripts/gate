@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Deterministic quality gates. Levels are cumulative:
+#
+#   fast  formatting, clippy (-D warnings), unused deps            ~seconds   pre-commit, any agent, any time
+#   test  fast + unit/integration tests + doctests (no network)    ~a minute  pre-push, implementer done, task done
+#   full  test + e2e (replayed LLM fixtures) + cargo-deny + secret
+#         scan of full history + release build                     ~minutes   CI, before merge
+#   live  e2e against the real API. Costs money: needs ARC_LIVE=1 and
+#         a budget cap (ARC_BUDGET_USD, default 5). Never run by agents
+#         unless a human asked for it.
+#
+# Conventions the gate relies on:
+#   - e2e test binaries are named `e2e*` (e.g. crates/<crate>/tests/e2e_build.rs)
+#   - live tests are `#[ignore = "live: …"]` and read the budget from ARC_BUDGET_USD
+#
+# Usage: scripts/gate [fast|test|full|live]   (default: test)
+set -euo pipefail
+
+level="${1:-test}"
+case "$level" in fast|test|full|live) ;; *)
+  echo "usage: $0 [fast|test|full|live]" >&2; exit 64 ;;
+esac
+
+cd "$(git rev-parse --show-toplevel)"
+
+if [[ "$level" == live && "${ARC_LIVE:-}" != "1" ]]; then
+  echo "live gate spends real money: set ARC_LIVE=1 to confirm" >&2; exit 2
+fi
+
+step() { printf '\n\033[1;34m[gate:%s]\033[0m %s\n' "$level" "$*"; }
+need() { command -v "$1" >/dev/null 2>&1 || { echo "missing tool: $1 (run scripts/bootstrap.sh)" >&2; exit 127; }; }
+
+run_fast() {
+  step "rustfmt";  cargo fmt --all -- --check
+  step "clippy";   cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+  step "machete";  need cargo-machete; cargo machete
+}
+
+run_test() {
+  need cargo-nextest
+  step "tests (excluding e2e)"
+  cargo nextest run --workspace --all-features --locked --no-tests=pass -E 'not binary(/^e2e/)'
+  step "doctests"; cargo test --workspace --all-features --locked --doc
+}
+
+run_full() {
+  step "e2e (replayed fixtures)"
+  cargo nextest run --workspace --all-features --locked --no-tests=pass -E 'binary(/^e2e/)'
+  step "cargo-deny"; need cargo-deny; cargo deny --log-level error check
+  step "gitleaks (full history)"; need gitleaks; gitleaks git --redact --no-banner .
+  step "release build"; cargo build --workspace --release --locked
+}
+
+run_live() {
+  export ARC_BUDGET_USD="${ARC_BUDGET_USD:-5}"
+  step "live e2e (budget cap \$${ARC_BUDGET_USD})"
+  cargo nextest run --workspace --all-features --locked --no-tests=pass \
+    --run-ignored only -E 'binary(/^e2e/)' --test-threads 1
+}
+
+run_fast
+[[ "$level" == fast ]] && { step "PASS"; exit 0; }
+run_test
+[[ "$level" == test ]] && { step "PASS"; exit 0; }
+run_full
+[[ "$level" == full ]] && { step "PASS"; exit 0; }
+run_live
+step "PASS"
