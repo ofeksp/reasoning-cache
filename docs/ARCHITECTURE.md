@@ -38,7 +38,7 @@ invocation cost.
 | D3 | EmbeddingGemma 2 runs **in-process via ONNX Runtime** (`ort` crate) on CPU | decided |
 | D4 | S/B/G/J = `claude-opus-5-5`, T = `claude-haiku-5-5`, overridable per role via env | decided |
 | D5 | How generated Rust is executed (see below) | **open: decide in M3** |
-| D6 | `dict[str, Any]` ↔ `serde_json::Value` (maps as `serde_json::Map`; `arc_core::Outputs`) | decided (M1) |
+| D6 | `dict[str, Any]` ↔ `serde_json::Value` (maps as `serde_json::Map`; `arc_core::Outputs`). Unlike Python dicts, `Outputs` does not preserve insertion order (key order under current features): same-score payload ties resolve by key order and `Layer::into_outputs` loses `store` order, while `Layer::iter` keeps insertion order. | decided (M1) |
 | D7 | Async: `tokio`; HTTP: `reqwest` + rustls | proposed |
 | D8 | IS1 similarity threshold, extraction round-trips N, granularity default: the paper does not give these, so they are configurable and calibrated on a dev split | proposed |
 | D9 | Thinking/sampling: the paper gives S and B a 4096-token thinking budget and runs T at temperature 0 (§3.4). Neither is expressible on our models: `budget_tokens` and non-default `temperature` return HTTP 400 on Opus 5.5 / Haiku 5.5. We use adaptive thinking with a configurable `effort` per role (default S/B/G/J `high`, T `low`) and get determinism from record/replay, not temperature. | proposed (deviation from paper) |
@@ -54,6 +54,7 @@ invocation cost.
 | D19 | M2 client is non-streaming (default `max_tokens` 16000 for S/B/G/J, 2048 for T, 600 s timeout); streaming is a follow-up if B needs larger outputs | proposed |
 | D20 | S's "transcript" that B decomposes (§2.2.1) is S's **visible written solution**, not its thinking: Opus 5.5 never returns raw thinking (blocks are omitted or summarized). S's prompt asks for complete step-by-step working and the final answer in the visible output; B never receives or asks for thinking content | proposed |
 | D21 | EmbeddingGemma 2 backend (`arc_embed::GemmaEmbedder`, feature `onnx`): **task prefixes** from the model card, query `task: search result | query: ` and document `title: none | text: `, chosen per handle via `EmbedPurpose` (default Query); **pooling** reads the export's pooled+projected `sentence_embedding` output (masked mean over `last_hidden_state` is configurable); **dim** = Matryoshka truncation to 768 (default)/512/256/128, then L2-normalise (the card normalises after truncating). Inputs truncated at 2048 tokens (model max 8192). Files are verified against pinned SHA-256s in `config/embeddinggemma-2.sha256` before loading. See "D3 notes" | proposed |
+| D22 | Anthropic wire types are hand-written; no community crate covers current cost fields (`iterations`, cache-write split, `stop_details`) or is usable types-only (evaluated 2026-11-20: threatflux-anthropic-sdk 0.6.0, adk-anthropic 2.3.0, claudius 0.33.0). Re-evaluate if an official Rust SDK ships | decided |
 
 ### D5: executing LLM-generated Rust
 The paper's caches are Python, loaded and run dynamically. With Rust there are three

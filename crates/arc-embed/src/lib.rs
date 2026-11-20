@@ -2,14 +2,15 @@
 //!
 //! The paper uses EmbeddingGemma (768-dim) with a FAISS flat index on CPU.
 //! This crate hosts the [`Embedder`] trait and unit-length [`Embedding`] type
-//! (§2.1, §3.4; Decision D10), a deterministic [`FakeEmbedder`] for tests, and, behind
-//! the `onnx` cargo feature, `GemmaEmbedder`: EmbeddingGemma 2 running in-process via
-//! ONNX Runtime (D3, D21). It will also host a flat cosine index.
+//! (§2.1, §3.4; Decision D10), a deterministic [`FakeEmbedder`] for tests, the
+//! [`FlatIndex`] exact cosine index (§3.4; D10), and, behind the `onnx` cargo feature,
+//! `GemmaEmbedder`: EmbeddingGemma 2 running in-process via ONNX Runtime (D3, D21).
 
 mod embedder;
 mod fake;
 #[cfg(feature = "onnx")]
 mod gemma;
+mod index;
 
 pub use embedder::{EmbedError, Embedder, Embedding};
 pub use fake::FakeEmbedder;
@@ -18,6 +19,7 @@ pub use gemma::{
     EmbedPurpose, GemmaConfig, GemmaEmbedder, MATRYOSHKA_DIMS, MODEL_DATA_FILE, MODEL_FILE,
     Pooling, TOKENIZER_FILE,
 };
+pub use index::{FlatIndex, Hit};
 
 /// Full output dimension of EmbeddingGemma 2. It supports Matryoshka
 /// truncation to 512/256/128 as well.
