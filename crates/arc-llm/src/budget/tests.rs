@@ -261,7 +261,7 @@ fn missing_run_cap_is_an_error() {
     let all = |k: &str| match k {
         BUDGET_ENV => Some("0.000001".to_owned()),
         MONTHLY_ENV => Some("50".to_owned()),
-        LEDGER_ENV => Some("/x/l.jsonl".to_owned()),
+        "ARC_LEDGER_PATH" => Some("/x/l.jsonl".to_owned()),
         RUN_ID_ENV => Some("my-run".to_owned()),
         _ => None,
     };
@@ -271,7 +271,7 @@ fn missing_run_cap_is_an_error() {
         BudgetConfig {
             run_cap: MicroUsd(1),
             monthly_cap: MicroUsd(50_000_000),
-            ledger_path: PathBuf::from("/x/l.jsonl"),
+            ledger_path: default_ledger_path().unwrap(),
             run_id: "my-run".to_owned(),
             lock_timeout: Duration::from_secs(30),
         }
@@ -736,19 +736,16 @@ fn monthly_cap_has_a_hard_ceiling() {
 }
 
 #[test]
-fn ledger_path_must_be_absolute() {
-    let rel = |k: &str| match k {
-        BUDGET_ENV => Some("1".to_owned()),
-        LEDGER_ENV => Some("runs/ledger.jsonl".to_owned()),
-        _ => None,
-    };
-    assert!(matches!(
-        BudgetConfig::from_env(rel),
-        Err(BudgetError::InvalidEnv {
-            var: LEDGER_ENV,
-            ..
-        })
-    ));
+fn ledger_path_is_not_configurable() {
+    for p in ["runs/ledger.jsonl", "/tmp/elsewhere.jsonl"] {
+        let lookup = |k: &str| match k {
+            BUDGET_ENV => Some("1".to_owned()),
+            "ARC_LEDGER_PATH" => Some(p.to_owned()),
+            _ => None,
+        };
+        let cfg = BudgetConfig::from_env(lookup).unwrap();
+        assert_eq!(Some(cfg.ledger_path), default_ledger_path(), "{p}");
+    }
     let bad_timeout = |k: &str| match k {
         BUDGET_ENV => Some("1".to_owned()),
         LOCK_TIMEOUT_ENV => Some("soon".to_owned()),
@@ -788,8 +785,8 @@ fn ledger_is_private_and_unsafe_files_are_refused() {
     std::os::unix::fs::symlink(&path, &link).unwrap();
     let lg = guard(config(&link, "run", u64::MAX, u64::MAX));
     let r = lg.reserve(Role::Target, &req(Role::Target));
-    assert!(matches!(r, Err(BudgetError::Io { .. })), "{r:?}");
-    assert!(matches!(lg.report(), Err(BudgetError::Io { .. })));
+    assert!(matches!(r, Err(BudgetError::UnsafeLedger { .. })), "{r:?}");
+    assert!(matches!(lg.report(), Err(BudgetError::UnsafeLedger { .. })));
     assert_eq!(fs::read_to_string(&path).unwrap(), before);
 }
 
@@ -952,4 +949,220 @@ fn reservation_ids_are_sequential() {
         .collect();
     assert_eq!(ids, ["r1", "r2", "r1", "r3"]);
     drop((r2, r3));
+}
+
+#[test]
+fn guard_prices_only_with_the_bundled_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let zero = dir.path().join("zero.toml");
+    fs::write(
+        &zero,
+        "[[models.\"claude-opus-5-5\".tiers]]\nmax_prompt_tokens = \"inf\"\ninput = 0\n\
+         output = 0\ncache_read = 0\ncache_write_5m = 0\ncache_write_1h = 0\n",
+    )
+    .unwrap();
+    let zero_path = zero.to_str().unwrap().to_owned();
+    let lookup = |k: &str| match k {
+        BUDGET_ENV => Some("1".to_owned()),
+        "ARC_PRICES_PATH" => Some(zero_path.clone()),
+        _ => None,
+    };
+    // The override is real: the pricing module itself would load it and price at 0.
+    let overridden = PriceTable::from_env(lookup).unwrap();
+    assert_eq!(
+        overridden.max_cost(&req(Role::Source)).unwrap(),
+        MicroUsd::ZERO
+    );
+    // The guard ignores it.
+    let g = BudgetGuard::from_env(lookup).unwrap();
+    assert_eq!(*g.inner.prices, PriceTable::bundled().unwrap());
+    assert_eq!(
+        g.inner.prices.max_cost(&req(Role::Source)).unwrap(),
+        MicroUsd(est(Role::Source))
+    );
+}
+
+#[test]
+fn run_id_is_fixed_across_a_second_boundary() {
+    let cell = OnceLock::new();
+    let a = run_id_once(&cell, || ts("2026-11-20T12:00:00.999Z"));
+    let b = run_id_once(&cell, || ts("2026-11-20T12:00:01.001Z"));
+    assert_eq!(a, b);
+    assert_eq!(a, format!("20261120T120000Z-{}", std::process::id()));
+    // A fresh cell (a new process) would get the new second.
+    let fresh = run_id_once(&OnceLock::new(), || ts("2026-11-20T12:00:01.001Z"));
+    assert_ne!(a, fresh);
+}
+
+#[test]
+fn failed_append_is_rolled_back() {
+    use ledger::fault::{self, Fault};
+    for f in [Fault::ShortWrite, Fault::Sync] {
+        let (_d, path) = ledger();
+        let g = guard(config(&path, "run", u64::MAX, u64::MAX));
+        let first = g.reserve(Role::Target, &req(Role::Target)).unwrap();
+        let before = fs::read(&path).unwrap();
+
+        fault::arm(f);
+        let r = g.reserve(Role::Target, &req(Role::Target));
+        assert!(matches!(r, Err(BudgetError::Io { .. })), "{f:?}: {r:?}");
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            before,
+            "{f:?}: reserve left bytes"
+        );
+
+        fault::arm(f);
+        let r = first.settle(&small_usage(HAIKU));
+        assert!(matches!(r, Err(BudgetError::Io { .. })), "{f:?}: {r:?}");
+        assert_eq!(fs::read(&path).unwrap(), before, "{f:?}: settle left bytes");
+        // The ledger still reads cleanly.
+        assert_eq!(g.report().unwrap().role(Role::Target).open, 1);
+    }
+}
+
+#[test]
+fn exclusive_lock_waits_for_a_shared_holder() {
+    let (_d, path) = ledger();
+    let g = guard(config(&path, "run", u64::MAX, u64::MAX));
+    let _r = g.reserve(Role::Target, &req(Role::Target)).unwrap();
+    let holder = fs::File::open(&path).unwrap();
+    holder.lock_shared().unwrap();
+    let mut cfg = config(&path, "run", u64::MAX, u64::MAX);
+    cfg.lock_timeout = Duration::from_millis(50);
+    let r = guard(cfg).reserve(Role::Target, &req(Role::Target));
+    assert!(matches!(r, Err(BudgetError::LockTimeout { .. })), "{r:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn file_not_owned_by_the_user_is_refused() {
+    if rustix::process::geteuid().is_root() {
+        return; // root owns /etc/hosts
+    }
+    let st = rustix::fs::stat("/etc/hosts").unwrap();
+    assert_eq!(
+        ledger::secure::check_file(&st),
+        Err("not owned by the current user")
+    );
+    let g = guard(config(Path::new("/etc/hosts"), "run", u64::MAX, u64::MAX));
+    assert!(matches!(g.report(), Err(BudgetError::UnsafeLedger { .. })));
+}
+
+#[cfg(unix)]
+#[test]
+fn each_write_bit_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_d, path) = ledger();
+    let g = guard(config(&path, "run", u64::MAX, u64::MAX));
+    let _r = g.reserve(Role::Target, &req(Role::Target)).unwrap();
+    for m in [0o620, 0o602] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(m)).unwrap();
+        assert!(
+            matches!(g.report(), Err(BudgetError::UnsafeLedger { .. })),
+            "{m:o}"
+        );
+        let r = g.reserve(Role::Target, &req(Role::Target));
+        assert!(matches!(r, Err(BudgetError::UnsafeLedger { .. })), "{m:o}");
+    }
+}
+
+#[test]
+fn a_directory_is_not_a_ledger() {
+    let (_d, path) = ledger();
+    fs::create_dir_all(&path).unwrap();
+    let g = guard(config(&path, "run", u64::MAX, u64::MAX));
+    assert!(matches!(g.report(), Err(BudgetError::UnsafeLedger { .. })));
+    let r = g.reserve(Role::Target, &req(Role::Target));
+    assert!(matches!(r, Err(BudgetError::UnsafeLedger { .. })), "{r:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn loose_directory_and_hard_links_are_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_d, path) = ledger();
+    let g = guard(config(&path, "run", u64::MAX, u64::MAX));
+    let _r = g.reserve(Role::Target, &req(Role::Target)).unwrap();
+    let dir = path.parent().unwrap();
+    for m in [0o770, 0o707] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(m)).unwrap();
+        assert!(
+            matches!(g.report(), Err(BudgetError::UnsafeLedger { .. })),
+            "{m:o}"
+        );
+        let r = g.reserve(Role::Target, &req(Role::Target));
+        assert!(matches!(r, Err(BudgetError::UnsafeLedger { .. })), "{m:o}");
+    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(g.report().is_ok());
+
+    let before = fs::read(&path).unwrap();
+    fs::hard_link(&path, dir.join("alias.jsonl")).unwrap();
+    assert!(matches!(g.report(), Err(BudgetError::UnsafeLedger { .. })));
+    let r = g.reserve(Role::Target, &req(Role::Target));
+    assert!(matches!(r, Err(BudgetError::UnsafeLedger { .. })), "{r:?}");
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn invalid_served_model_is_flagged_even_when_iterations_priced_it() {
+    let (_d, path) = ledger();
+    let g = guard(config(&path, "run", u64::MAX, u64::MAX));
+    let usage = json!({
+        "input_tokens": 0, "output_tokens": 0,
+        "iterations": [
+            {"type": "message", "model": OPUS, "input_tokens": 10, "output_tokens": 10}
+        ]
+    });
+    let err = g
+        .reserve(Role::Source, &req(Role::Source))
+        .unwrap()
+        .settle(&served("bad model\n", &usage))
+        .unwrap_err();
+    let BudgetError::Flagged { unknown_models, .. } = err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(unknown_models, [INVALID]);
+    assert_eq!(lines(&path)[1]["model"], INVALID);
+}
+
+#[test]
+fn sanitiser_rejects_each_bad_character() {
+    for bad in ["", "a/b", "a b", "a\"b", "a\\b", "a=b", "é", "a\nb"] {
+        assert_eq!(clean(bad), INVALID, "{bad:?}");
+    }
+    assert_eq!(clean_flag("sp eed=fast"), format!("{INVALID}=fast"));
+    assert_eq!(clean("Az09._:@-"), "Az09._:@-");
+}
+
+#[cfg(unix)]
+#[test]
+fn planted_fifo_is_refused_without_hanging() {
+    let (_d, path) = ledger();
+    let g = guard(config(&path, "run", u64::MAX, u64::MAX));
+    let _r = g.reserve(Role::Target, &req(Role::Target)).unwrap();
+    fs::remove_file(&path).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let report = g.report().err();
+        let reserve = g.reserve(Role::Target, &req(Role::Target)).err();
+        let _ = tx.send((report, reserve));
+    });
+    let (report, reserve) = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("opening a FIFO must not block");
+    assert!(
+        matches!(report, Some(BudgetError::UnsafeLedger { .. })),
+        "{report:?}"
+    );
+    assert!(
+        matches!(reserve, Some(BudgetError::UnsafeLedger { .. })),
+        "{reserve:?}"
+    );
 }

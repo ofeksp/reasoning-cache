@@ -12,10 +12,11 @@
 //!
 //! Reserving and settling are crate-private: the only public paid path is the guarded
 //! client (slice 04), and a cost comes only from an actual response or transport error.
-// Slice 04's `LlmClient` is the only caller of `reserve` / settle outside tests.
+// Slice 04's `LlmClient` is the only caller of `reserve` / settle outside tests; it must
+// remove this `expect` (it fails the build once the code is used).
 #![cfg_attr(
     not(test),
-    allow(
+    expect(
         dead_code,
         reason = "reserve/settle are called only by slice 04's LlmClient"
     )
@@ -43,8 +44,6 @@ use ledger::{Kind, Ledger, Line};
 pub const BUDGET_ENV: &str = "ARC_BUDGET_USD";
 /// Monthly cap in dollars over all runs; default and hard ceiling 200.
 pub const MONTHLY_ENV: &str = "ARC_MONTHLY_BUDGET_USD";
-/// Ledger file, an absolute path; default: per-user state directory (D18).
-pub const LEDGER_ENV: &str = "ARC_LEDGER_PATH";
 /// Run id; default: UTC timestamp and process id, fixed once per process.
 pub const RUN_ID_ENV: &str = "ARC_RUN_ID";
 /// Seconds to wait for the ledger lock; default 30.
@@ -78,7 +77,7 @@ pub struct BudgetConfig {
     pub run_cap: MicroUsd,
     /// Most all runs together may spend in one UTC calendar month (`ARC_MONTHLY_BUDGET_USD`).
     pub monthly_cap: MicroUsd,
-    /// The ledger file, absolute (`ARC_LEDGER_PATH`).
+    /// The ledger file: always [`default_ledger_path`] outside tests (no env override, D18).
     pub ledger_path: PathBuf,
     /// This run's id (`ARC_RUN_ID`).
     pub run_id: String,
@@ -89,7 +88,8 @@ pub struct BudgetConfig {
 impl BudgetConfig {
     /// Read the budget variables through `lookup` (pass `|k| std::env::var(k).ok()`).
     /// Blank values count as unset. Fails without `ARC_BUDGET_USD`, on a malformed value, on a
-    /// monthly cap above [`MONTHLY_CEILING`], or on a relative `ARC_LEDGER_PATH`.
+    /// monthly cap above [`MONTHLY_CEILING`], or without a per-user state directory. The
+    /// ledger path is not configurable (D18).
     pub fn from_env(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, BudgetError> {
         let get = |k: &str| lookup(k).filter(|v| !v.trim().is_empty());
         let run_cap = parse_usd(BUDGET_ENV, &get(BUDGET_ENV).ok_or(BudgetError::NoRunCap)?)?;
@@ -107,18 +107,7 @@ impl BudgetConfig {
                 ),
             });
         }
-        let ledger_path = match get(LEDGER_ENV) {
-            Some(p) if PathBuf::from(&p).is_absolute() => PathBuf::from(p),
-            Some(p) => {
-                let reason = "must be an absolute path".to_owned();
-                return Err(BudgetError::InvalidEnv {
-                    var: LEDGER_ENV,
-                    value: p,
-                    reason,
-                });
-            }
-            None => default_ledger_path().ok_or(BudgetError::NoLedgerDir)?,
-        };
+        let ledger_path = default_ledger_path().ok_or(BudgetError::NoLedgerDir)?;
         let lock_timeout = match get(LOCK_TIMEOUT_ENV) {
             Some(v) => {
                 Duration::from_secs(v.trim().parse().map_err(|_| BudgetError::InvalidEnv {
@@ -129,7 +118,10 @@ impl BudgetConfig {
             }
             None => DEFAULT_LOCK_TIMEOUT,
         };
-        let run_id = get(RUN_ID_ENV).unwrap_or_else(default_run_id);
+        let run_id = get(RUN_ID_ENV).unwrap_or_else(|| {
+            static RUN_ID: OnceLock<String> = OnceLock::new();
+            run_id_once(&RUN_ID, Timestamp::now)
+        });
         Ok(Self {
             run_cap,
             monthly_cap,
@@ -147,15 +139,14 @@ pub fn default_ledger_path() -> Option<PathBuf> {
     Some(dir.join("reasoning-cache").join("ledger.jsonl"))
 }
 
-/// Generated once per process, so every guard built in it shares one run cap.
-fn default_run_id() -> String {
-    static RUN_ID: OnceLock<String> = OnceLock::new();
-    RUN_ID
-        .get_or_init(|| {
-            let now = Timestamp::now().strftime("%Y%m%dT%H%M%SZ");
-            format!("{now}-{}", std::process::id())
-        })
-        .clone()
+/// The default run id, generated once into `cell` (process-wide in production), so every
+/// guard built in a process shares one run cap.
+fn run_id_once(cell: &OnceLock<String>, now: impl FnOnce() -> Timestamp) -> String {
+    cell.get_or_init(|| {
+        let now = now().strftime("%Y%m%dT%H%M%SZ");
+        format!("{now}-{}", std::process::id())
+    })
+    .clone()
 }
 
 /// Dollars (`5`, `0.25`, at most 6 decimals) to micro-dollars, exactly.
@@ -231,10 +222,8 @@ pub enum BudgetError {
         /// What is wrong.
         reason: String,
     },
-    /// No per-user state directory, and `ARC_LEDGER_PATH` is not set.
-    #[error(
-        "no per-user state directory for the budget ledger: set {LEDGER_ENV} to an absolute path"
-    )]
+    /// No per-user state directory (`HOME` / `XDG_STATE_HOME` unset) for the ledger.
+    #[error("no per-user state directory for the budget ledger (is HOME set?)")]
     NoLedgerDir,
     /// The request could not be priced (e.g. a model missing from the price table).
     #[error("cannot price the request")]
@@ -390,11 +379,12 @@ impl BudgetGuard {
         }
     }
 
-    /// [`BudgetConfig::from_env`] and [`PriceTable::from_env`] on the system clock. Fails
-    /// without `ARC_BUDGET_USD` (D18). Touches no file.
+    /// [`BudgetConfig::from_env`] and the **bundled** price table ([`PriceTable::bundled`];
+    /// `ARC_PRICES_PATH` is never read here, D18) on the system clock. Fails without
+    /// `ARC_BUDGET_USD`. Touches no file.
     pub fn from_env(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, BudgetError> {
         let config = BudgetConfig::from_env(&lookup)?;
-        let prices = Arc::new(PriceTable::from_env(&lookup)?);
+        let prices = Arc::new(PriceTable::bundled()?);
         Ok(Self::new(config, prices, Arc::new(SystemClock)))
     }
 
@@ -628,6 +618,10 @@ impl Reservation {
         }
         line.by_model = by_model;
         line.unknown_models = cost.unknown_models().iter().map(|m| clean(m)).collect();
+        // An invalid served model is flagged even when `iterations` priced the call.
+        if line.model == INVALID && !line.unknown_models.iter().any(|m| m == INVALID) {
+            line.unknown_models.push(INVALID.to_owned());
+        }
         line.nonstandard = cost.nonstandard().iter().map(|f| clean_flag(f)).collect();
         Ledger::exclusive(&g.config.ledger_path, g.config.lock_timeout)?.append(&line)?;
         Ok(line)

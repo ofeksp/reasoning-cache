@@ -42,14 +42,16 @@ it blocks on the file lock and an fsync, so async callers use `spawn_blocking` (
 - Env: `ARC_BUDGET_USD` (per-run cap, **required**: unset or blank → `BudgetError::NoRunCap`,
   D18; no default run cap in library code); `ARC_MONTHLY_BUDGET_USD` (default `200`; a value
   above the hard ceiling of 200 → `InvalidEnv`, saying that raising it needs a code change
-  and the user's OK); `ARC_LEDGER_PATH` (must be absolute, else `InvalidEnv`; default: one
-  per-user ledger shared by every worktree, macOS
-  `~/Library/Application Support/reasoning-cache/ledger.jsonl`, Linux
-  `${XDG_STATE_HOME:-~/.local/state}/reasoning-cache/ledger.jsonl`, via `dirs`);
+  and the user's OK); the ledger path is **not configurable** (no `ARC_LEDGER_PATH`): one per-user ledger
+  shared by every worktree, macOS `~/Library/Application Support/reasoning-cache/ledger.jsonl`,
+  Linux `${XDG_STATE_HOME:-~/.local/state}/reasoning-cache/ledger.jsonl`, via `dirs`;
   `ARC_RUN_ID` (default: UTC timestamp + pid, generated **once per process** in a
   `OnceLock`); `ARC_LEDGER_LOCK_TIMEOUT_SECS` (default 30). Dollar amounts are parsed
   exactly (at most 6 decimals, no sign or exponent); parse errors → `BudgetError::InvalidEnv`.
-  Tests never touch the real ledger: they always use a temp path.
+  Tests never touch the real ledger: they use the crate-private constructor with a temp
+  path. `from_env` prices with `PriceTable::bundled()` only; `ARC_PRICES_PATH` is ignored
+  (tested). Known user-level limitations (D18): changing `HOME` / `XDG_STATE_HOME`,
+  deleting the ledger, moving the system clock forward.
 - **Reserve**: estimate = `prices.max_cost(req)`. **Any** pricing error, including
   `UnknownModel`, refuses with `BudgetError::Pricing` and writes nothing. Under an exclusive
   OS file lock on the ledger (`std::fs::File::try_lock` polled up to `lock_timeout`, then
@@ -67,7 +69,8 @@ it blocks on the file lock and an fsync, so async callers use `spawn_blocking` (
   `BudgetError::Flagged { unknown_models, nonstandard, cost }`. The guard has no latch: the
   client (slice 04) stops the run. A served model, `by_model` key or flag value longer than
   128 bytes or outside `[A-Za-z0-9._:@-]` is written as `"<invalid>"` (still priced at the
-  dearest rates and flagged).
+  dearest rates and flagged; an invalid top-level served model is flagged even when
+  `iterations` priced the call).
   If actual > estimate (should be impossible), return `BudgetError::EstimateExceeded`
   *after* recording, so the bug is visible.
 - **Settle input**: `settle_reply` tries `wire::decode_response`; if that fails it falls back
@@ -87,11 +90,14 @@ it blocks on the file lock and an fsync, so async callers use `spawn_blocking` (
   Reservation ids are `r<N>`, assigned under the lock. Any invalid line (bad JSON, wrong
   `v`, unknown role, bad timestamp, duplicate id, settle without an open reserve, torn last
   line without `\n`) → `BudgetError::Ledger` for every reserve and report (fail closed).
-- Ledger dir created on first write (Unix: mode 0700; fsynced once the file is created; a
-  one-line notice on stderr). File mode 0600, opened with `O_NOFOLLOW`. Every open, including
-  the shared read lock, `fstat`s the handle and refuses it (`UnsafeLedger`) unless it is a
-  regular file owned by the effective user and not group- or world-writable. `report()` on a
-  missing ledger creates nothing. The ledger must be on a local disk (no NFS).
+- Ledger dir created on first write (Unix: mode 0700), then opened `O_DIRECTORY|O_NOFOLLOW`
+  and fstat-ed: owned by the effective user, not group- or world-writable. The file is opened
+  with `openat` on that directory fd, `O_NOFOLLOW|O_NONBLOCK`, mode 0600, and fstat-ed: a
+  regular file owned by the effective user, not group- or world-writable, `nlink == 1`.
+  Otherwise `UnsafeLedger` (symlink, directory, FIFO, hard link, loose permissions). Applies to
+  the shared read lock too. On creation the directory is fsynced and a one-line notice goes
+  to stderr. `report()` on a missing ledger creates nothing. The ledger must be on a local
+  disk (no NFS). A failed append is rolled back (tested through a `cfg(test)` fault seam).
 - `Clock` trait injected for tests (month boundary). UTC month math uses `jiff`
   (default features off, `std`, `serde`). The read path deserialises `ts` as a `Timestamp`
   and `role` as a `Role` in a read-only view with `deny_unknown_fields`.
@@ -123,10 +129,10 @@ it blocks on the file lock and an fsync, so async callers use `spawn_blocking` (
       reservation stays open.
 - [ ] Ledger lines carry `"v":1` and no bodies, headers or keys; response strings are
       length- and charset-checked.
-- [ ] The default ledger is per-user and absolute; a relative `ARC_LEDGER_PATH` is an error;
-      the monthly cap cannot exceed 200; one default run id per process.
-- [ ] Unix: a symlinked or group/world-writable ledger is refused; new files are 0600 in a
-      0700 directory.
+- [ ] The ledger is per-user and absolute with no env override; prices are the bundled
+      table only; the monthly cap cannot exceed 200; one default run id per process.
+- [ ] Unix: a symlinked, hard-linked, FIFO, directory, foreign-owned or group/world-writable
+      ledger, or a loose directory, is refused; new files are 0600 in a 0700 directory.
 - [ ] Lock waits are bounded (`LockTimeout`).
 - [ ] `reserve`, the settle methods and `new` cannot be called from outside the crate.
 
@@ -149,7 +155,18 @@ it blocks on the file lock and an fsync, so async callers use `spawn_blocking` (
 - `arc_llm::budget::tests::ledger_holds_no_bodies`
 - `arc_llm::budget::tests::default_run_id_is_fixed_per_process`
 - `arc_llm::budget::tests::monthly_cap_has_a_hard_ceiling`
-- `arc_llm::budget::tests::ledger_path_must_be_absolute`
+- `arc_llm::budget::tests::ledger_path_is_not_configurable`
+- `arc_llm::budget::tests::guard_prices_only_with_the_bundled_table`
+- `arc_llm::budget::tests::run_id_is_fixed_across_a_second_boundary`
+- `arc_llm::budget::tests::failed_append_is_rolled_back`
+- `arc_llm::budget::tests::exclusive_lock_waits_for_a_shared_holder`
+- `arc_llm::budget::tests::file_not_owned_by_the_user_is_refused`
+- `arc_llm::budget::tests::each_write_bit_is_refused`
+- `arc_llm::budget::tests::a_directory_is_not_a_ledger`
+- `arc_llm::budget::tests::loose_directory_and_hard_links_are_refused`
+- `arc_llm::budget::tests::planted_fifo_is_refused_without_hanging`
+- `arc_llm::budget::tests::invalid_served_model_is_flagged_even_when_iterations_priced_it`
+- `arc_llm::budget::tests::sanitiser_rejects_each_bad_character`
 - `arc_llm::budget::tests::ledger_is_private_and_unsafe_files_are_refused`
 - `arc_llm::budget::tests::lock_wait_has_a_deadline`
 - `arc_llm::budget::tests::response_strings_are_cleaned_but_still_flagged`

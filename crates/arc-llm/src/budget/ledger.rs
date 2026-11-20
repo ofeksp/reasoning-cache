@@ -3,9 +3,7 @@
 //! One line per event, `"v":1`. Lines hold ids, role, model names, amounts in
 //! micro-dollars, flags and a timestamp; never request or response bodies, headers or
 //! keys. Every read validates the whole file: any bad line is a [`BudgetError::Ledger`]
-//! (fail closed). On Unix the directory is created 0700 and the file 0600, the file is
-//! opened with `O_NOFOLLOW`, and the open handle must be a regular file owned by the
-//! effective user and not group- or world-writable.
+//! (fail closed). On Unix the directory and file are checked as described on [`secure`].
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, TryLockError};
@@ -142,63 +140,48 @@ pub(super) struct Ledger {
     path: PathBuf,
 }
 
+/// Why the ledger could not be opened.
+#[derive(Debug)]
+pub(super) enum Refusal {
+    Io(io::Error),
+    Unsafe(&'static str),
+}
+
+impl From<io::Error> for Refusal {
+    fn from(e: io::Error) -> Self {
+        Refusal::Io(e)
+    }
+}
+
 impl Ledger {
     /// Open (creating the file and its directory if needed) under an exclusive lock,
     /// waiting at most `timeout` for it.
     pub(super) fn exclusive(path: &Path, timeout: Duration) -> Result<Self, BudgetError> {
-        let io_err = |e| io_error(path, e);
-        let dir = path
-            .parent()
-            .ok_or_else(|| io_err(io::ErrorKind::InvalidInput.into()))?;
-        secure::create_dir(dir).map_err(io_err)?;
-        let (file, created) = match secure::options()
-            .read(true)
-            .append(true)
-            .create_new(true)
-            .open(path)
-        {
-            Ok(f) => (f, true),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (
-                secure::options()
-                    .read(true)
-                    .append(true)
-                    .open(path)
-                    .map_err(io_err)?,
-                false,
-            ),
-            Err(e) => return Err(io_err(e)),
-        };
-        let ledger = Self::checked(file, path)?;
+        let opened = secure::open(path, true).map_err(|r| refused(path, r))?;
+        let (file, created) =
+            opened.ok_or_else(|| io_error(path, io::ErrorKind::NotFound.into()))?;
         if created {
-            File::open(dir).and_then(|d| d.sync_all()).map_err(io_err)?;
             notice_created(path);
         }
+        let ledger = Self {
+            file,
+            path: path.to_owned(),
+        };
         ledger.lock(timeout, File::try_lock)?;
         Ok(ledger)
     }
 
     /// Open under a shared lock for reading; `None` if there is no ledger yet.
     pub(super) fn shared(path: &Path, timeout: Duration) -> Result<Option<Self>, BudgetError> {
-        let file = match secure::options().read(true).open(path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(io_error(path, e)),
+        let Some((file, _)) = secure::open(path, false).map_err(|r| refused(path, r))? else {
+            return Ok(None);
         };
-        let ledger = Self::checked(file, path)?;
-        ledger.lock(timeout, File::try_lock_shared)?;
-        Ok(Some(ledger))
-    }
-
-    fn checked(file: File, path: &Path) -> Result<Self, BudgetError> {
-        let meta = file.metadata().map_err(|e| io_error(path, e))?;
-        secure::check(&meta).map_err(|reason| BudgetError::UnsafeLedger {
-            path: path.to_owned(),
-            reason,
-        })?;
-        Ok(Self {
+        let ledger = Self {
             file,
             path: path.to_owned(),
-        })
+        };
+        ledger.lock(timeout, File::try_lock_shared)?;
+        Ok(Some(ledger))
     }
 
     fn lock(
@@ -288,11 +271,7 @@ impl Ledger {
             .metadata()
             .map_err(|e| io_error(&self.path, e))?
             .len();
-        let written = self
-            .file
-            .write_all(text.as_bytes())
-            .and_then(|()| self.file.sync_data());
-        if let Err(e) = written {
+        if let Err(e) = self.write_synced(text.as_bytes()) {
             let _rollback = self
                 .file
                 .set_len(before)
@@ -301,12 +280,31 @@ impl Ledger {
         }
         Ok(())
     }
+
+    fn write_synced(&mut self, bytes: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(fault) = fault::take() {
+            return fault.inject(&mut self.file, bytes);
+        }
+        self.file.write_all(bytes)?;
+        self.file.sync_data()
+    }
 }
 
 fn io_error(path: &Path, source: io::Error) -> BudgetError {
     BudgetError::Io {
         path: path.to_owned(),
         source,
+    }
+}
+
+fn refused(path: &Path, r: Refusal) -> BudgetError {
+    match r {
+        Refusal::Io(e) => io_error(path, e),
+        Refusal::Unsafe(reason) => BudgetError::UnsafeLedger {
+            path: path.to_owned(),
+            reason,
+        },
     }
 }
 
@@ -318,56 +316,171 @@ fn notice_created(path: &Path) {
     eprintln!("arc: created budget ledger {}", path.display());
 }
 
+/// Test seam: make the next append on this thread fail part-way.
+#[cfg(test)]
+pub(super) mod fault {
+    use std::cell::Cell;
+    use std::fs::File;
+    use std::io::{self, Write};
+
+    #[derive(Debug, Clone, Copy)]
+    pub(in crate::budget) enum Fault {
+        /// Write half the line, then fail.
+        ShortWrite,
+        /// Write the whole line, then fail the sync.
+        Sync,
+    }
+
+    thread_local!(static NEXT: Cell<Option<Fault>> = const { Cell::new(None) });
+
+    pub(in crate::budget) fn arm(f: Fault) {
+        NEXT.with(|n| n.set(Some(f)));
+    }
+
+    pub(super) fn take() -> Option<Fault> {
+        NEXT.with(Cell::take)
+    }
+
+    impl Fault {
+        pub(super) fn inject(self, file: &mut File, bytes: &[u8]) -> io::Result<()> {
+            let n = match self {
+                Fault::ShortWrite => bytes.len() / 2,
+                Fault::Sync => bytes.len(),
+            };
+            file.write_all(&bytes[..n])?;
+            Err(io::Error::other(format!("injected {self:?} failure")))
+        }
+    }
+}
+
+/// Unix: the directory is created 0700 and opened `O_DIRECTORY|O_NOFOLLOW`; it must be owned
+/// by the effective user and not group- or world-writable. The file is opened relative to
+/// it with `openat`, `O_NOFOLLOW|O_NONBLOCK` (a planted FIFO cannot hang a read), mode 0600,
+/// and must be a regular file owned by the effective user, not group- or world-writable,
+/// with one link.
 #[cfg(unix)]
-mod secure {
-    use std::fs::{DirBuilder, Metadata, OpenOptions};
+pub(super) mod secure {
+    use std::fs::{DirBuilder, File};
     use std::io;
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::DirBuilderExt;
     use std::path::Path;
 
-    pub(super) fn options() -> OpenOptions {
-        let mut o = OpenOptions::new();
-        o.mode(0o600)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed());
-        o
+    use rustix::fs::{self as rfs, FileType, Mode, OFlags, Stat};
+    use rustix::io::Errno;
+
+    use super::Refusal;
+
+    fn errno(e: Errno) -> Refusal {
+        match e {
+            Errno::LOOP | Errno::NOTDIR => Refusal::Unsafe("a symlink or not a directory"),
+            Errno::ISDIR => Refusal::Unsafe("not a regular file"),
+            e => Refusal::Io(io::Error::from(e)),
+        }
     }
 
-    pub(super) fn create_dir(dir: &Path) -> io::Result<()> {
-        DirBuilder::new().recursive(true).mode(0o700).create(dir)
-    }
-
-    pub(super) fn check(meta: &Metadata) -> Result<(), &'static str> {
-        if !meta.is_file() {
-            Err("not a regular file")
-        } else if meta.uid() != rustix::process::geteuid().as_raw() {
+    fn owned_private(st: &Stat) -> Result<(), &'static str> {
+        if st.st_uid != rustix::process::geteuid().as_raw() {
             Err("not owned by the current user")
-        } else if meta.mode() & 0o022 != 0 {
+        } else if Mode::from_raw_mode(st.st_mode).intersects(Mode::WGRP | Mode::WOTH) {
             Err("group- or world-writable")
         } else {
             Ok(())
         }
     }
+
+    /// The checks on an open ledger file.
+    pub(in crate::budget) fn check_file(st: &Stat) -> Result<(), &'static str> {
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            return Err("not a regular file");
+        }
+        owned_private(st)?;
+        if st.st_nlink == 1 {
+            Ok(())
+        } else {
+            Err("has more than one link")
+        }
+    }
+
+    /// Open the ledger; `Ok(None)` if it (or its directory) does not exist and `write` is
+    /// false. With `write`, creates what is missing and returns whether the file is new.
+    pub(in crate::budget) fn open(
+        path: &Path,
+        write: bool,
+    ) -> Result<Option<(File, bool)>, Refusal> {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(Refusal::Unsafe("no directory or file name"));
+        };
+        if write {
+            DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        }
+        let dir_flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC;
+        let dir_fd = match rfs::open(dir, dir_flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) if !write => return Ok(None),
+            Err(e) => return Err(errno(e)),
+        };
+        owned_private(&rfs::fstat(&dir_fd).map_err(errno)?).map_err(Refusal::Unsafe)?;
+        let base = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let (fd, created) = if write {
+            let rw = base | OFlags::RDWR | OFlags::APPEND;
+            let new = rw | OFlags::CREATE | OFlags::EXCL;
+            match rfs::openat(&dir_fd, name, new, Mode::RUSR | Mode::WUSR) {
+                Ok(fd) => (fd, true),
+                Err(Errno::EXIST) => (
+                    rfs::openat(&dir_fd, name, rw, Mode::empty()).map_err(errno)?,
+                    false,
+                ),
+                Err(e) => return Err(errno(e)),
+            }
+        } else {
+            match rfs::openat(&dir_fd, name, base | OFlags::RDONLY, Mode::empty()) {
+                Ok(fd) => (fd, false),
+                Err(Errno::NOENT) => return Ok(None),
+                Err(e) => return Err(errno(e)),
+            }
+        };
+        check_file(&rfs::fstat(&fd).map_err(errno)?).map_err(Refusal::Unsafe)?;
+        if created {
+            rfs::fsync(&dir_fd).map_err(errno)?;
+        }
+        Ok(Some((File::from(fd), created)))
+    }
 }
 
 #[cfg(not(unix))]
 mod secure {
-    use std::fs::{self, Metadata, OpenOptions};
+    use std::fs::{self, File, OpenOptions};
     use std::io;
     use std::path::Path;
 
-    pub(super) fn options() -> OpenOptions {
-        OpenOptions::new()
-    }
+    use super::Refusal;
 
-    pub(super) fn create_dir(dir: &Path) -> io::Result<()> {
-        fs::create_dir_all(dir)
-    }
-
-    pub(super) fn check(meta: &Metadata) -> Result<(), &'static str> {
-        if meta.is_file() {
-            Ok(())
+    pub(in crate::budget) fn open(
+        path: &Path,
+        write: bool,
+    ) -> Result<Option<(File, bool)>, Refusal> {
+        let dir = path.parent().ok_or(Refusal::Unsafe("no directory"))?;
+        let mut o = OpenOptions::new();
+        o.read(true);
+        let (file, created) = if write {
+            fs::create_dir_all(dir)?;
+            match o.clone().append(true).create_new(true).open(path) {
+                Ok(f) => (f, true),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    (o.append(true).open(path)?, false)
+                }
+                Err(e) => return Err(e.into()),
+            }
         } else {
-            Err("not a regular file")
+            match o.open(path) {
+                Ok(f) => (f, false),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
+        };
+        if !file.metadata()?.is_file() {
+            return Err(Refusal::Unsafe("not a regular file"));
         }
+        Ok(Some((file, created)))
     }
 }
