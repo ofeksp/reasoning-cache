@@ -3,7 +3,8 @@ name = "arc-guest"
 description = "Guest SDK for ARC cache functions: WIT bindings and thin JSON helpers."
 # Explicit fields, no `workspace = true` inheritance: `guests/template` (D30) uses this crate
 # as a path dependency outside its own workspace, and inheritance would make cargo search the
-# build directory's ancestors for a workspace root.
+# build directory's ancestors for a workspace root. Keep these fields and versions in sync
+# with `guests/Cargo.toml` (`[workspace.package]`) by hand.
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"

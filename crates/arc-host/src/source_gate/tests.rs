@@ -661,12 +661,112 @@ fn errors_are_sorted_and_deduplicated() {
 
 #[test]
 fn gate_lists_are_data() {
-    let mut gate = SourceGate::default();
+    let gate = SourceGate::default();
     let src = body(r#"println!("x");"#);
     assert!(gate.check(&src).is_err());
-    gate.macros.insert("println".to_owned());
+    let gate = gate.with_macro("println");
+    assert!(gate.macros().contains("println"));
     gate.check(&src).unwrap();
-    gate.forbidden.insert("helper".to_owned());
+    let gate = gate.with_forbidden("helper");
     let errors = gate.check(&format!("fn helper() {{}}\n{src}")).unwrap_err();
     assert_eq!(errors[0].construct, "helper");
+    // Forbidden names win over the allow-lists.
+    let gate = SourceGate::default().with_macro("include_str");
+    let errors = gate
+        .check(&body(r#"let _s = include_str!("x");"#))
+        .unwrap_err();
+    assert_eq!(errors[0].construct, "include_str!");
+    // Limits can only be lowered.
+    let gate = SourceGate::default().with_lower_limits(usize::MAX, 4, usize::MAX);
+    assert_eq!(
+        (gate.max_source_bytes(), gate.max_depth(), gate.max_run()),
+        (256 * 1024, 4, 1024)
+    );
+    let errors = gate.check(&body("let _x = ((((1))));")).unwrap_err();
+    assert_eq!(errors[0].construct, "nesting depth");
+    let gate = SourceGate::default()
+        .with_derive("Foo")
+        .with_attribute("cfg");
+    assert!(gate.derives().contains("Foo") && gate.attributes().contains("cfg"));
+    assert!(gate.macro_crates().contains("serde_json"));
+    assert!(gate.forbidden().contains("HashMap"));
+}
+
+/// `SourceRejected` lists at most 20 errors in its text (it goes into B's prompt).
+#[test]
+fn rejection_text_is_capped() {
+    let src = body(&r#"let _a = env!("A");"#.repeat(500));
+    let errors = gate_errors(&src);
+    assert_eq!(errors.len(), 500);
+    let text = HostError::SourceRejected(errors).to_string();
+    assert!(
+        text.ends_with("; … and 480 more"),
+        "{}",
+        &text[text.len() - 60..]
+    );
+    assert!(text.len() < 20 * 200, "{}", text.len());
+}
+
+/// A long `match` with guards (`x if x < N => …`) is ordinary code, not deep nesting.
+#[test]
+fn long_guarded_match_is_accepted() {
+    let arms: String = (0..150)
+        .map(|n| format!("        x if x < {n} => {n},\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    accepts(&format!(
+        "fn bucket(n: i64) -> i64 {{\n    match n {{\n{arms}        _ => -1,\n    }}\n}}\n{}",
+        body("")
+    ));
+    let arms: String = (0..400)
+        .map(|n| format!("        {n} | -{n} => {n},\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    accepts(&format!(
+        "fn same(n: i64) -> i64 {{\n    match n {{\n{arms}        _ => -1,\n    }}\n}}\n{}",
+        body("")
+    ));
+}
+
+/// Each pass enforces the `#[doc]` string-literal rule (and the other attribute and keyword
+/// rules) on its own, so weakening either pass alone fails this test.
+#[test]
+fn each_pass_rejects_on_its_own() {
+    let gate = SourceGate::default();
+    let cases = [
+        ("#[doc = b\"bytes\"]\nfn f() {}", "#[doc]"),
+        ("#[doc = c\"c\"]\nfn f() {}", "#[doc]"),
+        ("#[doc = 1]\nfn f() {}", "#[doc]"),
+        ("#[doc = concat!(\"a\")]\nfn f() {}", "#[doc]"),
+        ("#[doc(hidden)]\nfn f() {}", "#[doc]"),
+        ("#[path = \"x\"]\nmod m {}", "#[path]"),
+        ("#[derive(Foo)]\nstruct S;", "#[derive(Foo)]"),
+        ("mod m;", "mod …;"),
+        ("extern crate alloc;", "extern crate"),
+        ("extern \"C\" {}", "extern block"),
+        ("fn f() { let _x = unsafe { 1 }; }", "unsafe block"),
+        ("unsafe fn f() {}", "unsafe fn"),
+        ("macro_rules! m { () => {} }", "macro_rules!"),
+        ("use std::fs as format;", "as format"),
+        ("mod m { #![allow(x)] }", "#![allow]"),
+    ];
+    for (src, construct) in cases {
+        for (pass, errors) in [
+            ("token", gate.token_pass_only(src)),
+            ("ast", gate.ast_pass_only(src)),
+        ] {
+            assert!(
+                errors.iter().any(|e| e.construct == construct),
+                "{pass} pass misses `{construct}` in {src:?}: {errors:#?}"
+            );
+        }
+    }
+    for src in [
+        "#[doc = \"text\"]\nfn f() {}",
+        "#[doc = r#\"raw\"#]\nfn f() {}",
+        "/// sugar\nfn f() {}",
+    ] {
+        assert_eq!(gate.token_pass_only(src), [], "{src}");
+        assert_eq!(gate.ast_pass_only(src), [], "{src}");
+    }
 }

@@ -23,10 +23,8 @@ pub mod source_gate;
 mod tests;
 
 pub use engine::{HostConfig, HostEngine};
-pub use error::HostError;
-pub use function_build::{
-    BuildJob, Builder, CargoBuilder, FunctionBuildConfig, build_function, build_function_with,
-};
+pub use error::{HostError, MAX_DISPLAYED_SOURCE_ERRORS, RegistryProblem};
+pub use function_build::{FunctionBuildConfig, build_function, build_function_with_config};
 pub use guest_build::{BuildOptions, build_guest};
 pub use module::{CacheModule, ComponentDigest};
 pub use source_gate::{SourceError, SourceGate};

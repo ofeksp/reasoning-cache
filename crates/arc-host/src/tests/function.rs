@@ -10,14 +10,12 @@ use sha2::{Digest as _, Sha256};
 
 use super::{engine, workspace_root};
 use crate::function_build::{
-    CRATES_IO_DIR, GENERATED_RS, TEMPLATE_FILES, TEMPLATE_MANIFEST, ambient_cargo_config,
-    index_entry, locked_crates,
+    ARC_GUEST_WORKSPACE, BuildJob, Builder, CRATES_IO_DIR, CargoBuilder, GENERATED_RS,
+    TEMPLATE_FILES, TEMPLATE_MANIFEST, ambient_cargo_config, build_function_with, index_entry,
+    locked_crates,
 };
 use crate::source_gate::tests::ACCEPTED_FIXTURES;
-use crate::{
-    BuildJob, Builder, CacheModule, CargoBuilder, FunctionBuildConfig, HostError, SourceGate,
-    build_function_with,
-};
+use crate::{CacheModule, FunctionBuildConfig, HostError, RegistryProblem, SourceGate};
 
 /// The cargo home the tests copy registry files from (the gate pre-fetches the template).
 pub(super) fn real_cargo_home() -> PathBuf {
@@ -247,7 +245,7 @@ fn build_function_template_is_byte_identical() {
     let expected: BTreeSet<String> = TEMPLATE_FILES
         .iter()
         .map(|(rel, _)| (*rel).to_owned())
-        .chain([GENERATED_RS.to_owned()])
+        .chain([GENERATED_RS.to_owned(), ARC_GUEST_WORKSPACE.0.to_owned()])
         .collect();
     assert_eq!(s.before, expected);
     assert_eq!(s.after, expected);
@@ -316,49 +314,50 @@ fn build_function_rejects_tampered_crate() {
     let dir = tempfile::tempdir().unwrap();
     let user = dir.path().join("user-home");
     copy_registry(&user);
-    let krate = locked_crates()
-        .unwrap()
-        .into_iter()
-        .find(|k| k.name == "zmij")
-        .unwrap();
-    let file = user
-        .join("registry/cache")
-        .join(CRATES_IO_DIR)
-        .join(format!("zmij-{}.crate", krate.version));
-    let mut bytes = std::fs::read(&file).unwrap();
-    bytes.push(0);
-    std::fs::write(&file, bytes).unwrap();
-
     let cache = dir.path().join("cache");
     let mut config = config(&cache);
     config.registry_source = user.clone();
     let builder = Counting::default();
-    match build_function_with(
-        echo_source(),
-        &SourceGate::default(),
-        &cache,
-        &config,
-        &builder,
-    ) {
-        Err(HostError::Registry { package, problem }) => {
-            assert_eq!(package, format!("zmij-{}", krate.version));
-            assert!(problem.contains("checksum"), "{problem}");
+    let build = || {
+        build_function_with(
+            echo_source(),
+            &SourceGate::default(),
+            &cache,
+            &config,
+            &builder,
+        )
+    };
+    // Every locked crate is checked, not just some: tamper each in turn.
+    for krate in locked_crates().unwrap() {
+        let package = format!("{}-{}", krate.name, krate.version);
+        let file = user
+            .join("registry/cache")
+            .join(CRATES_IO_DIR)
+            .join(format!("{package}.crate"));
+        let original = std::fs::read(&file).unwrap();
+        let mut bytes = original.clone();
+        bytes.push(0);
+        std::fs::write(&file, bytes).unwrap();
+        match build() {
+            Err(HostError::Registry {
+                package: p,
+                problem: RegistryProblem::ChecksumMismatch,
+            }) => assert_eq!(p, package),
+            other => panic!("{package}: expected ChecksumMismatch, got {other:?}"),
         }
-        other => panic!("expected Registry, got {other:?}"),
-    }
-    assert_eq!(builder.0.get(), 0);
-
-    // A missing `.crate` fails the same way, before cargo.
-    std::fs::remove_file(&file).unwrap();
-    match build_function_with(
-        echo_source(),
-        &SourceGate::default(),
-        &cache,
-        &config,
-        &builder,
-    ) {
-        Err(HostError::Registry { problem, .. }) => assert!(problem.contains("cargo fetch")),
-        other => panic!("expected Registry, got {other:?}"),
+        // A missing `.crate` is a different error, keeping the I/O cause.
+        std::fs::remove_file(&file).unwrap();
+        match build() {
+            Err(HostError::Registry {
+                package: p,
+                problem: RegistryProblem::Missing { what, source },
+            }) => {
+                assert_eq!((p.as_str(), what), (package.as_str(), ".crate"));
+                assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+            }
+            other => panic!("{package}: expected Missing, got {other:?}"),
+        }
+        std::fs::write(&file, original).unwrap();
     }
     assert_eq!(builder.0.get(), 0);
 }
@@ -500,12 +499,27 @@ fn build_function_refuses_unsafe_work_dir() {
     let gate = SourceGate::default();
 
     let mut config = config(&cache);
-    config.work_dir = dir.path().join("open");
-    std::fs::create_dir(&config.work_dir).unwrap();
-    std::fs::set_permissions(&config.work_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
-    match build_function_with(echo_source(), &gate, &cache, &config, &builder) {
-        Err(HostError::UnsafeWorkDir { problem, .. }) => assert!(problem.contains("writable")),
-        other => panic!("expected UnsafeWorkDir, got {other:?}"),
+    // Group- or world-writable work or target directories are refused.
+    for mode in [0o777, 0o775, 0o770, 0o702] {
+        for which in ["work", "target"] {
+            let open = dir.path().join(format!("open-{which}-{mode:o}"));
+            std::fs::create_dir(&open).unwrap();
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(mode)).unwrap();
+            let mut config = config.clone();
+            config.work_dir = dir.path().join(format!("work-{mode:o}"));
+            if which == "work" {
+                config.work_dir.clone_from(&open);
+            } else {
+                config.target_dir.clone_from(&open);
+            }
+            match build_function_with(echo_source(), &gate, &cache, &config, &builder) {
+                Err(HostError::UnsafeWorkDir { path, problem }) => {
+                    assert_eq!(path, open);
+                    assert!(problem.contains("writable"), "{problem}");
+                }
+                other => panic!("{which} {mode:o}: expected UnsafeWorkDir, got {other:?}"),
+            }
+        }
     }
 
     let target = dir.path().join("elsewhere");
@@ -544,4 +558,390 @@ fn locked_crates_cover_the_template_lock() {
         index_entry("Serde_json"),
         Path::new(".cache/se/rd/serde_json")
     );
+}
+
+/// `/` (the cargo config root) is injectable: a `.cargo/config.toml` there stops the build
+/// before anything is written or cargo runs.
+#[test]
+fn build_function_refuses_ambient_root_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir_all(root.join(".cargo")).unwrap();
+    let planted = root.join(".cargo/config.toml");
+    std::fs::write(&planted, "[build]\nrustc-wrapper = \"/nonexistent\"\n").unwrap();
+    let cache = dir.path().join("cache");
+    let mut config = private_config(&cache);
+    config.cargo_config_root = root;
+    let builder = Counting::default();
+    match build_function_with(
+        echo_source(),
+        &SourceGate::default(),
+        &cache,
+        &config,
+        &builder,
+    ) {
+        Err(HostError::AmbientCargoConfig(found)) => assert_eq!(found, planted),
+        other => panic!("expected AmbientCargoConfig, got {other:?}"),
+    }
+    assert_eq!(builder.0.get(), 0);
+    assert!(!cache.exists());
+    // The default root is `/`.
+    assert_eq!(
+        FunctionBuildConfig::new(&cache).cargo_config_root,
+        Path::new("/")
+    );
+}
+
+/// Two builds in one work directory never overlap (its lock).
+#[test]
+fn build_function_serialises_builds_sharing_a_work_dir() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    struct Overlap<'a>(&'a AtomicUsize, &'a AtomicUsize);
+    impl Builder for Overlap<'_> {
+        fn build(&self, _: &BuildJob<'_>) -> Result<PathBuf, HostError> {
+            let now = self.0.fetch_add(1, SeqCst) + 1;
+            self.1.fetch_max(now, SeqCst);
+            // Only forces overlap if there were no lock; the assertion is on the peak.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            self.0.fetch_sub(1, SeqCst);
+            Err(HostError::MissingArtifact(PathBuf::new()))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let config = config(&cache);
+    let (inflight, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    std::thread::scope(|s| {
+        for _ in 0..2 {
+            s.spawn(|| {
+                let _ = build_function_with(
+                    echo_source(),
+                    &SourceGate::default(),
+                    &cache,
+                    &config,
+                    &Overlap(&inflight, &peak),
+                );
+            });
+        }
+    });
+    assert_eq!(
+        peak.load(SeqCst),
+        1,
+        "two builds ran concurrently in one work dir"
+    );
+}
+
+/// A source that narrates `marker`.
+fn marker_source(marker: &str) -> String {
+    format!(
+        "pub fn run() -> Result<(), String> {{\n    arc_guest::narrate(\"{marker}\").map_err(|e| e.to_string())\n}}\n"
+    )
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// [`CargoBuilder`], then, before the host reads the `.wasm`, a wait for the other build to
+/// finish its cargo run too, standing in for a descheduled thread (the security review's race
+/// reproduction). If the other build has not even started 3 s after this one finished (the
+/// target-directory lock holds it back), the wait ends.
+struct WaitForOther<'a> {
+    started: &'a std::sync::atomic::AtomicUsize,
+    finished: &'a std::sync::atomic::AtomicUsize,
+}
+
+impl Builder for WaitForOther<'_> {
+    fn build(&self, job: &BuildJob<'_>) -> Result<PathBuf, HostError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        use std::time::{Duration, Instant};
+        self.started.fetch_add(1, SeqCst);
+        let wasm = CargoBuilder.build(job)?;
+        self.finished.fetch_add(1, SeqCst);
+        let done = Instant::now();
+        while self.finished.load(SeqCst) < 2
+            && (self.started.load(SeqCst) == 2 || done.elapsed() < Duration::from_secs(3))
+            && done.elapsed() < Duration::from_secs(170)
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(wasm)
+    }
+}
+
+/// Concurrent builds of different sources, in one config and in two work directories sharing
+/// a target directory: each `<sha>.wasm` holds its own code (the target-directory lock).
+#[test]
+fn build_function_concurrent_builds_keep_their_own_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let same = config(&cache);
+    let mut other = same.clone();
+    other.work_dir = dir.path().join("other-work");
+    for (label, configs) in [
+        ("one config", [&same, &same]),
+        ("two work dirs", [&same, &other]),
+    ] {
+        let markers = [format!("AAAA-{label}"), format!("BBBB-{label}")];
+        let (started, finished) = Default::default();
+        let builder = WaitForOther {
+            started: &started,
+            finished: &finished,
+        };
+        let builder = &builder;
+        let built: Vec<PathBuf> = std::thread::scope(|s| {
+            let handles: Vec<_> = markers
+                .iter()
+                .zip(configs)
+                .map(|(marker, config)| {
+                    let cache = &cache;
+                    s.spawn(move || {
+                        build_function_with(
+                            &marker_source(marker),
+                            &SourceGate::default(),
+                            cache,
+                            config,
+                            builder,
+                        )
+                        .unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (i, wasm) in built.iter().enumerate() {
+            let source = marker_source(&markers[i]);
+            let digest = hex::encode(Sha256::digest(&source));
+            assert_eq!(*wasm, cache.join(format!("{digest}.wasm")));
+            let bytes = std::fs::read(wasm).unwrap();
+            assert!(
+                contains(&bytes, markers[i].as_bytes()),
+                "{label}: own code missing"
+            );
+            assert!(
+                !contains(&bytes, markers[1 - i].as_bytes()),
+                "{label}: holds the other build's code"
+            );
+        }
+    }
+}
+
+/// A source whose module embeds `1 << 26` bytes (a 67 MB component).
+const BIG_SOURCE: &str = "static BIG: [u8; 1 << 26] = [7u8; 1 << 26];\n\n\
+    pub fn run() -> Result<(), String> {\n    \
+    let n = arc_guest::load(\"index\").map_err(|e| e.to_string())?.map_or(0, |e| e.description.len());\n    \
+    arc_guest::narrate(&format!(\"{}\", BIG[n % BIG.len()])).map_err(|e| e.to_string())\n}\n";
+
+/// An oversized `.wasm` is refused before it is read; nothing reaches the cache directory.
+#[test]
+fn build_function_refuses_oversized_component() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let config = config(&cache);
+    match build_function_with(
+        BIG_SOURCE,
+        &SourceGate::default(),
+        &cache,
+        &config,
+        &CargoBuilder,
+    ) {
+        Err(HostError::BuildOutputTooLarge { what, size, max }) => {
+            assert_eq!(what, "component");
+            assert_eq!(max, 16 << 20);
+            assert!(size > 1 << 26, "{size}");
+        }
+        other => panic!("expected BuildOutputTooLarge, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read_dir(&cache).unwrap().count(),
+        0,
+        "cache dir not empty"
+    );
+}
+
+/// A target directory over its cap fails the build and is emptied (except its lock).
+#[test]
+fn build_function_caps_the_target_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let mut config = config(&cache);
+    config.target_dir = dir.path().join("target");
+    config.max_target_bytes = 1 << 20;
+    match build_function_with(
+        echo_source(),
+        &SourceGate::default(),
+        &cache,
+        &config,
+        &CargoBuilder,
+    ) {
+        Err(HostError::BuildOutputTooLarge { what, size, max }) => {
+            assert_eq!((what, max), ("target directory", 1 << 20));
+            assert!(size > 1 << 20);
+        }
+        other => panic!("expected BuildOutputTooLarge, got {other:?}"),
+    }
+    let left: Vec<_> = std::fs::read_dir(&config.target_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, [crate::function_build::TARGET_LOCK]);
+    assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+}
+
+/// `RLIMIT_CPU` kills a compiler spinning in const evaluation (the gate accepts
+/// `#[allow(long_running_const_eval)]`) well before the wall-clock timeout. Linux and macOS
+/// both enforce it.
+#[test]
+fn build_function_cpu_limit_kills_a_spinning_compiler() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let mut config = config(&cache);
+    config.build.cpu_seconds = Some(10);
+    config.build.timeout = std::time::Duration::from_secs(170);
+    let source = "#[allow(long_running_const_eval)]\nconst SPIN: u64 = {\n    let mut i = 0_u64;\n    \
+                  loop {\n        i = i.wrapping_add(1);\n        if i == 0 {\n            break i;\n        }\n    }\n};\n\n\
+                  pub fn run() -> Result<(), String> {\n    arc_guest::narrate(&format!(\"{SPIN}\")).map_err(|e| e.to_string())\n}\n";
+    SourceGate::default().check(source).unwrap();
+    let start = std::time::Instant::now();
+    match build_function_with(
+        source,
+        &SourceGate::default(),
+        &cache,
+        &config,
+        &CargoBuilder,
+    ) {
+        // SIGXCPU is signal 24 on Linux and macOS.
+        Err(HostError::GuestBuild(log)) => {
+            assert!(
+                log.contains("SIGXCPU") || log.contains("signal: 24"),
+                "{log}"
+            );
+        }
+        other => panic!("expected GuestBuild (SIGXCPU), got {other:?}"),
+    }
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(120),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+/// `RLIMIT_AS` stops a compiler that needs more memory than allowed. Linux only: macOS does
+/// not enforce an address-space limit (D35), so the wrapper does not set one there.
+#[cfg(target_os = "linux")]
+#[test]
+fn build_function_memory_limit_stops_a_huge_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let mut config = config(&cache);
+    config.build.memory_bytes = Some(1 << 30);
+    // 256 MiB static: rustc needs about 1.3 GB to compile it.
+    let source = BIG_SOURCE.replace("1 << 26", "1 << 28");
+    match build_function_with(
+        &source,
+        &SourceGate::default(),
+        &cache,
+        &config,
+        &CargoBuilder,
+    ) {
+        Err(HostError::GuestBuild(log)) => {
+            let memory = [
+                "memory allocation",
+                "out of memory",
+                "Cannot allocate",
+                "SIGABRT",
+                "SIGSEGV",
+                "SIGKILL",
+            ];
+            assert!(memory.iter().any(|m| log.contains(m)), "{log}");
+        }
+        other => panic!("expected GuestBuild, got {other:?}"),
+    }
+}
+
+/// The limits wrapper passes the limits and the command as positional parameters, never in
+/// the script text; `RLIMIT_AS` is set only where the OS enforces it.
+#[test]
+fn rlimit_wrapper_uses_positional_parameters() {
+    let mut cmd = std::process::Command::new("cargo");
+    cmd.args(["build", "$(touch /tmp/x)"])
+        .env_clear()
+        .env("PATH", "/bin")
+        .current_dir("/");
+    let options = crate::BuildOptions {
+        cpu_seconds: Some(7),
+        memory_bytes: Some(3 << 30),
+        ..crate::BuildOptions::default()
+    };
+    let sh = crate::guest_build::with_rlimits(cmd, &options);
+    assert_eq!(sh.get_program(), "/bin/sh");
+    let args: Vec<_> = sh
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(args[0], "-c");
+    assert!(!args[1].contains("cargo") && !args[1].contains("touch"));
+    assert_eq!(args[1].contains("ulimit -v"), cfg!(target_os = "linux"));
+    assert_eq!(
+        &args[2..],
+        ["sh", "7", "3145728", "cargo", "build", "$(touch /tmp/x)"]
+    );
+    assert_eq!(sh.get_current_dir(), Some(Path::new("/")));
+    let envs: Vec<_> = sh.get_envs().collect();
+    assert_eq!(envs.len(), 1);
+    // No limits: the command is unchanged.
+    let plain = crate::guest_build::with_rlimits(
+        std::process::Command::new("cargo"),
+        &crate::BuildOptions::default(),
+    );
+    assert_eq!(plain.get_program(), "cargo");
+}
+
+/// Host paths do not reach the module (`--remap-path-prefix`), and failed-build logs hide
+/// the work and cache directories even outside `$HOME`. Also: an unparsable `Cargo.toml`
+/// above the work directory is never read (the `arc-guest` workspace stub).
+#[test]
+fn build_function_hides_host_paths_and_ignores_ancestor_manifests() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("Cargo.toml"), "this is not toml [[[\n").unwrap();
+    let cache = root.join("cache");
+    let config = private_config(&cache);
+    // A source whose dependencies embed panic locations (serde_json's `IndexMut`).
+    let source = "pub fn run() -> Result<(), String> {\n    let mut v = serde_json::json!(1);\n    \
+                  v[\"a\"] = serde_json::json!(2);\n    arc_guest::narrate(&v.to_string()).map_err(|e| e.to_string())\n}\n";
+    let wasm = build_function_with(
+        source,
+        &SourceGate::default(),
+        &cache,
+        &config,
+        &CargoBuilder,
+    )
+    .unwrap();
+    let bytes = std::fs::read(wasm).unwrap();
+    let work = config.work_dir.canonicalize().unwrap();
+    assert!(
+        !contains(&bytes, work.to_string_lossy().as_bytes()),
+        "work dir in module"
+    );
+    assert!(
+        contains(&bytes, b"/build/cargo-home/registry/src/"),
+        "control: no remapped path"
+    );
+
+    let broken = "pub fn run() -> Result<(), String> {\n    let x: u32 = \"no\";\n    Ok(())\n}\n";
+    match build_function_with(
+        broken,
+        &SourceGate::default(),
+        &cache,
+        &config,
+        &CargoBuilder,
+    ) {
+        Err(HostError::GuestBuild(log)) => {
+            assert!(log.contains("error[E0308]"), "{log}");
+            assert!(!log.contains(&*root.to_string_lossy()), "{log}");
+            assert!(log.contains("<work>") || log.contains("<src>"), "{log}");
+        }
+        other => panic!("expected GuestBuild, got {other:?}"),
+    }
 }

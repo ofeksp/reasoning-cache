@@ -218,7 +218,10 @@ impl Plant {
         }
     }
 
-    /// Every vector in one file (`paths` first: it is a top-level key).
+    /// Every vector in one file (`paths` first: it is a top-level key). Planting them together
+    /// costs one cold build per location instead of one per vector, and cannot hide a leak:
+    /// each vector alone takes effect (its `control_*`), so any vector that reached the build
+    /// would leave a marker or fail it, and the isolated run must succeed with no marker.
     fn all_vectors(&self) -> String {
         [
             "paths",

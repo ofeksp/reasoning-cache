@@ -36,8 +36,8 @@ use syn::visit::{self, Visit};
 /// 32 MiB in a debug build.
 const PARSE_STACK_BYTES: usize = 128 << 20;
 
-/// Upper bound on `max_run` and `max_depth` whatever a caller configures: the parse stack is
-/// sized for it.
+/// Upper bound on `max_run` whatever a caller configures: the parse stack is sized for it.
+/// It also bounds the group depth, since every group counts one token towards the run.
 const MAX_RUN_CEILING: usize = 1024;
 
 /// One rejected construct in a generated source file (D30). Its text is meant for the builder
@@ -66,33 +66,94 @@ impl fmt::Display for SourceError {
 
 /// The D30 source gate: allow-lists of attributes, derives and macros, and a list of
 /// identifiers that fail a file wherever they appear. [`SourceGate::default`] holds the D30
-/// lists; the fields are public so M4 can extend them (with lead and security sign-off).
+/// lists. They are data, read through accessors; the only way to change them is the `with_*`
+/// methods, so every widening is a greppable call (M4 may extend the derive and macro lists
+/// only with lead and security sign-off). Forbidden identifiers win over every allow-list,
+/// and the forbidden list can only grow.
 #[derive(Debug, Clone)]
-#[non_exhaustive]
 pub struct SourceGate {
-    /// Traits `#[derive(…)]` may name (bare identifiers only).
-    pub derives: BTreeSet<String>,
-    /// Attributes allowed besides `derive` and `doc` (whose arguments are checked).
-    pub attributes: BTreeSet<String>,
-    /// Macros that may be invoked, bare or as `<macro_crate>::<name>!`.
-    pub macros: BTreeSet<String>,
-    /// Crates a path-qualified macro invocation may start with.
-    pub macro_crates: BTreeSet<String>,
-    /// Identifiers that fail the file in any position (also as a variable or path segment).
-    pub forbidden: BTreeSet<String>,
-    /// Maximum source size in bytes, checked before anything else.
-    pub max_source_bytes: usize,
-    /// Maximum bracket nesting depth of the token stream, checked before parsing.
-    pub max_depth: usize,
-    /// Maximum tokens that nest without a separator, summed over enclosing groups (bounds
-    /// `syn`'s recursion, which brackets alone do not), checked before parsing. Capped at
-    /// 1024 whatever is configured.
-    pub max_run: usize,
+    derives: BTreeSet<String>,
+    attributes: BTreeSet<String>,
+    macros: BTreeSet<String>,
+    macro_crates: BTreeSet<String>,
+    forbidden: BTreeSet<String>,
+    max_source_bytes: usize,
+    max_depth: usize,
+    max_run: usize,
 }
 
 /// The whitespace-separated words of `items`.
 fn set(items: &str) -> BTreeSet<String> {
     items.split_whitespace().map(str::to_owned).collect()
+}
+
+impl SourceGate {
+    /// Traits `#[derive(…)]` may name (bare identifiers only).
+    pub fn derives(&self) -> &BTreeSet<String> {
+        &self.derives
+    }
+    /// Attributes allowed besides `derive` and `doc` (whose arguments are checked).
+    pub fn attributes(&self) -> &BTreeSet<String> {
+        &self.attributes
+    }
+    /// Macros that may be invoked, bare or as `<macro_crate>::<name>!`.
+    pub fn macros(&self) -> &BTreeSet<String> {
+        &self.macros
+    }
+    /// Crates a path-qualified macro invocation may start with.
+    pub fn macro_crates(&self) -> &BTreeSet<String> {
+        &self.macro_crates
+    }
+    /// Identifiers that fail the file in any position (also as a variable or path segment).
+    pub fn forbidden(&self) -> &BTreeSet<String> {
+        &self.forbidden
+    }
+    /// Maximum source size in bytes, checked before anything else (256 KiB).
+    pub fn max_source_bytes(&self) -> usize {
+        self.max_source_bytes
+    }
+    /// Maximum bracket nesting depth of the token stream, checked before parsing (128).
+    pub fn max_depth(&self) -> usize {
+        self.max_depth
+    }
+    /// Maximum tokens that nest without a separator, summed over enclosing groups, checked
+    /// before parsing (1024). Bounds `syn`'s recursion, which brackets alone do not.
+    pub fn max_run(&self) -> usize {
+        self.max_run
+    }
+
+    /// Allows `#[derive(name)]` (sign-off required, D30).
+    #[must_use]
+    pub fn with_derive(mut self, name: &str) -> Self {
+        self.derives.insert(name.to_owned());
+        self
+    }
+    /// Allows the attribute `#[name…]` with any arguments (sign-off required, D30).
+    #[must_use]
+    pub fn with_attribute(mut self, name: &str) -> Self {
+        self.attributes.insert(name.to_owned());
+        self
+    }
+    /// Allows the macro `name!` (sign-off required, D30). A forbidden name stays rejected.
+    #[must_use]
+    pub fn with_macro(mut self, name: &str) -> Self {
+        self.macros.insert(name.to_owned());
+        self
+    }
+    /// Forbids one more identifier everywhere.
+    #[must_use]
+    pub fn with_forbidden(mut self, name: &str) -> Self {
+        self.forbidden.insert(name.to_owned());
+        self
+    }
+    /// Lowers the size and nesting limits; values above the defaults are ignored.
+    #[must_use]
+    pub fn with_lower_limits(mut self, source_bytes: usize, depth: usize, run: usize) -> Self {
+        self.max_source_bytes = self.max_source_bytes.min(source_bytes);
+        self.max_depth = self.max_depth.min(depth);
+        self.max_run = self.max_run.min(run);
+        self
+    }
 }
 
 impl Default for SourceGate {
@@ -166,17 +227,24 @@ impl SourceGate {
                 .name("arc-source-gate".to_owned())
                 .stack_size(PARSE_STACK_BYTES)
                 .spawn_scoped(scope, || self.check_on_this_thread(source))
-                .ok()
                 .map(std::thread::ScopedJoinHandle::join)
         });
-        let mut errors = match result {
-            Some(Ok(errors)) => errors,
-            _ => vec![SourceError {
+        let internal = |reason: String| {
+            vec![SourceError {
                 line: 1,
                 column: 1,
                 construct: "source gate".to_owned(),
-                reason: "the gate could not run; the file is rejected".to_owned(),
-            }],
+                reason,
+            }]
+        };
+        let mut errors = match result {
+            Ok(Ok(errors)) => errors,
+            Err(e) => internal(format!(
+                "the gate thread could not start ({e}); the file is rejected"
+            )),
+            Ok(Err(_)) => {
+                internal("the gate failed internally (a host bug); the file is rejected".to_owned())
+            }
         };
         errors.sort();
         errors
@@ -207,21 +275,42 @@ impl SourceGate {
             }
             Some((span, Limit::Run)) => {
                 let reason = format!(
-                    "more than {max_run} tokens nest without a `;` (or a `,` outside generics \
-                     and closure parameters); split the expression into statements (D30)"
+                    "more than {max_run} tokens nest without a `;`, a `=>` (or a `,` outside \
+                     generics and closure parameters); split the expression into statements (D30)"
                 );
                 out.push(span, "expression nesting", reason);
                 return out.0;
             }
         }
-        self.token_pass(tokens, &mut out);
-        match syn::parse_file(source) {
-            Ok(file) => AstPass {
-                gate: self,
-                out: &mut out,
-            }
-            .visit_file(&file),
+        self.token_pass(tokens.clone(), &mut out);
+        self.ast_pass(tokens, &mut out);
+        out.0
+    }
+
+    /// Parses `tokens` with `syn` and runs the AST pass (the limits are already checked).
+    fn ast_pass(&self, tokens: TokenStream, out: &mut Errors) {
+        match syn::parse2::<syn::File>(tokens) {
+            Ok(file) => AstPass { gate: self, out }.visit_file(&file),
             Err(e) => out.push(e.span(), "syntax error", e.to_string()),
+        }
+    }
+
+    /// Only the token pass, on this thread (tests: each pass must hold on its own).
+    #[cfg(test)]
+    pub(crate) fn token_pass_only(&self, source: &str) -> Vec<SourceError> {
+        let mut out = Errors(Vec::new());
+        if let Ok(tokens) = TokenStream::from_str(source) {
+            self.token_pass(tokens, &mut out);
+        }
+        out.0
+    }
+
+    /// Only the AST pass, on this thread (tests: each pass must hold on its own).
+    #[cfg(test)]
+    pub(crate) fn ast_pass_only(&self, source: &str) -> Vec<SourceError> {
+        let mut out = Errors(Vec::new());
+        if let Ok(tokens) = TokenStream::from_str(source) {
+            self.ast_pass(tokens, &mut out);
         }
         out.0
     }
@@ -573,9 +662,10 @@ enum Limit {
 /// Depth: groups nested deeper than `max_depth`. Run: `syn` also nests *without* brackets
 /// (`!!!!x`, `a = b = c`, `A<A<…>>`, `&&&T`, `|| || x`), at most one level per token. So for
 /// every token the gate adds up, over the token and all its enclosing groups, the tokens since
-/// the last separator at that level, and rejects the file past `max_run`. `;` always
-/// separates; `,` separates only in a run without `<` or `|` (inside generics or closure
-/// parameters a comma does not end the nesting).
+/// the last separator at that level, and rejects the file past `max_run`. `;` and `=>` always
+/// separate (`=>` only ends a match arm's pattern or guard, which `syn` has finished parsing,
+/// and the arm's body starts afresh); `,` separates only in a run without `<` or `|` (inside
+/// generics or closure parameters a comma does not end the nesting).
 fn limits_exceeded(
     stream: &TokenStream,
     max_depth: usize,
@@ -589,12 +679,15 @@ fn limits_exceeded(
         run: usize,
         /// Whether this run contains `<` or `|`, so a comma does not end it.
         nested: bool,
+        /// Whether the previous token was a `=` joined to the next one (`=>` starts).
+        joint_eq: bool,
     }
     let mut stack = vec![Level {
         tokens: stream.clone().into_iter(),
         base: 0,
         run: 0,
         nested: false,
+        joint_eq: false,
     }];
     while let Some(level) = stack.last_mut() {
         let Some(tt) = level.tokens.next() else {
@@ -606,14 +699,20 @@ fn limits_exceeded(
         if total > max_run {
             return Some((tt.span(), Limit::Run));
         }
+        let joint_eq = std::mem::take(&mut level.joint_eq);
         match &tt {
             TokenTree::Punct(p) => match p.as_char() {
                 ';' => {
                     level.run = 0;
                     level.nested = false;
                 }
+                '>' if joint_eq => {
+                    level.run = 0;
+                    level.nested = false;
+                }
                 ',' if !level.nested => level.run = 0,
                 '<' | '|' => level.nested = true,
+                '=' => level.joint_eq = p.spacing() == Spacing::Joint,
                 _ => {}
             },
             TokenTree::Group(g) => {
@@ -625,6 +724,7 @@ fn limits_exceeded(
                     base: total,
                     run: 0,
                     nested: false,
+                    joint_eq: false,
                 });
             }
             TokenTree::Ident(_) | TokenTree::Literal(_) => {}
@@ -642,7 +742,7 @@ impl Errors {
         self.0.push(SourceError {
             line: start.line.max(1),
             column: start.column + 1,
-            construct: construct.to_owned(),
+            construct: crate::error::cap_name(construct),
             reason,
         });
     }

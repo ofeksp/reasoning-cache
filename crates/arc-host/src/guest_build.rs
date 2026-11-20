@@ -46,6 +46,13 @@ pub struct BuildOptions {
     pub timeout: Duration,
     /// Bytes of cargo output kept (the tail) for [`HostError::GuestBuild`].
     pub max_log_bytes: usize,
+    /// `RLIMIT_CPU` (seconds) for cargo and every process it starts, each counted on its own
+    /// (D29). A compiler that exceeds it is killed by `SIGXCPU`. `None`: no limit.
+    pub cpu_seconds: Option<u64>,
+    /// `RLIMIT_AS` (bytes) for cargo and every process it starts, each on its own (D29).
+    /// **Linux only**: macOS does not enforce an address-space limit, so it is not set there
+    /// (D35 residual risk). `None`: no limit.
+    pub memory_bytes: Option<u64>,
 }
 
 impl Default for BuildOptions {
@@ -53,8 +60,20 @@ impl Default for BuildOptions {
         Self {
             timeout: Duration::from_secs(300),
             max_log_bytes: 8 * 1024,
+            cpu_seconds: None,
+            memory_bytes: None,
         }
     }
+}
+
+/// What a function build adds to a plain guest build (D35).
+#[derive(Debug, Default)]
+pub(crate) struct CargoExtras {
+    /// `CARGO_ENCODED_RUSTFLAGS` (target artifacts only, since `--target` is given); empty if
+    /// `None`.
+    pub(crate) rustflags: Option<OsString>,
+    /// More directories to hide in build logs, with their placeholders.
+    pub(crate) redact: Vec<(PathBuf, &'static str)>,
 }
 
 /// Builds `package` of the workspace at `manifest` in release mode for `wasm32-wasip2` and
@@ -74,9 +93,14 @@ pub fn build_guest(
     target_dir: &Path,
     options: &BuildOptions,
 ) -> Result<PathBuf, HostError> {
-    build_guest_with(manifest, package, target_dir, options, |k| {
-        std::env::var_os(k)
-    })
+    build_guest_with(
+        manifest,
+        package,
+        target_dir,
+        options,
+        |k| std::env::var_os(k),
+        &CargoExtras::default(),
+    )
 }
 
 /// [`build_guest`], reading the inherited variables through `lookup` instead of the process
@@ -87,6 +111,7 @@ pub(crate) fn build_guest_with(
     target_dir: &Path,
     options: &BuildOptions,
     lookup: impl Fn(&str) -> Option<OsString>,
+    extras: &CargoExtras,
 ) -> Result<PathBuf, HostError> {
     let valid_name = !package.is_empty()
         && !package.starts_with('-')
@@ -105,6 +130,10 @@ pub(crate) fn build_guest_with(
     let target_dir = target_dir.canonicalize().map_err(io(target_dir))?;
 
     let mut cmd = build_command(&manifest, package, &target_dir, &lookup);
+    if let Some(flags) = &extras.rustflags {
+        cmd.env("CARGO_ENCODED_RUSTFLAGS", flags);
+    }
+    let mut cmd = with_rlimits(cmd, options);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -145,7 +174,8 @@ pub(crate) fn build_guest_with(
     if !status.success() {
         let mut log = out;
         log.extend_from_slice(&err);
-        let dirs = redaction_dirs(&manifest, &target_dir, &lookup);
+        let mut dirs = redaction_dirs(&manifest, &target_dir, &lookup);
+        dirs.extend(extras.redact.iter().cloned());
         let log = redacted_tail(&log, dirs, cap);
         return Err(HostError::GuestBuild(format!(
             "cargo build -p {package}: {status}\n…{log}"
@@ -195,6 +225,47 @@ pub(crate) fn build_command(
         .env("CARGO_BUILD_BUILD_DIR", target_dir)
         .current_dir("/");
     cmd
+}
+
+/// Script that applies the resource limits and then runs the command. The limits and the
+/// command are positional parameters, never interpolated into the script.
+const RLIMIT_SCRIPT: &str = if cfg!(target_os = "linux") {
+    "ulimit -t \"$1\" && ulimit -v \"$2\" && shift 2 && exec \"$@\""
+} else {
+    // macOS does not enforce RLIMIT_AS (D35): only the CPU limit is set there.
+    "ulimit -t \"$1\" && shift 2 && exec \"$@\""
+};
+
+/// `cmd` run through `/bin/sh` with `RLIMIT_CPU` and (Linux) `RLIMIT_AS` from `options`, so
+/// cargo and every compiler it starts inherit them. Without limits, `cmd` is returned as is.
+pub(crate) fn with_rlimits(cmd: Command, options: &BuildOptions) -> Command {
+    if options.cpu_seconds.is_none() && options.memory_bytes.is_none() {
+        return cmd;
+    }
+    let cpu = options
+        .cpu_seconds
+        .map_or_else(|| "unlimited".to_owned(), |s| s.max(1).to_string());
+    let memory = options
+        .memory_bytes
+        .map_or_else(|| "unlimited".to_owned(), |b| (b / 1024).max(1).to_string());
+    let mut sh = Command::new("/bin/sh");
+    sh.arg("-c")
+        .arg(RLIMIT_SCRIPT)
+        .arg("sh")
+        .arg(cpu)
+        .arg(memory)
+        .arg(cmd.get_program())
+        .args(cmd.get_args())
+        .env_clear();
+    for (key, value) in cmd.get_envs() {
+        if let Some(value) = value {
+            sh.env(key, value);
+        }
+    }
+    if let Some(dir) = cmd.get_current_dir() {
+        sh.current_dir(dir);
+    }
+    sh
 }
 
 /// Extra raw bytes kept before redaction, so a path cut at the start of the kept tail is
