@@ -570,7 +570,13 @@ fn deep_bracket_nesting_does_not_overflow() {
 fn unbracketed_nesting_is_bounded_without_overflow() {
     type Case = (&'static str, fn(usize) -> String);
     let gate = SourceGate::default();
-    let cases: [Case; 13] = [
+    let cases: [Case; 15] = [
+        ("fn pointer returns", |n| {
+            format!("type T = {}u8;", "fn() -> ".repeat(n))
+        }),
+        ("dyn Fn returns", |n| {
+            format!("type T = {}u8;", "&dyn Fn() -> ".repeat(n))
+        }),
         ("qualified self", |n| {
             format!("type T = {}u8{};", "<".repeat(n), " as A>::B".repeat(n))
         }),
@@ -622,7 +628,15 @@ fn unbracketed_nesting_is_bounded_without_overflow() {
             "{name}: {errors:#?}"
         );
     }
-    // A full-size file of `!` (~262 000 levels) is rejected before `syn` sees it.
+    // Full-size files (~60 000 to 262 000 levels) are rejected before `syn` sees them; a `>`
+    // of `->` must not end the run.
+    for src in [
+        format!("type T = {}u8;", "fn() -> ".repeat(30_000)),
+        format!("type T = {}u8;", "&dyn Fn() -> ".repeat(20_000)),
+    ] {
+        let errors = gate.check(&src).unwrap_err();
+        assert_eq!(errors[0].construct, "expression nesting");
+    }
     let errors = gate
         .check(&format!("fn f() {{ {}x }}", "!".repeat(250_000)))
         .unwrap_err();

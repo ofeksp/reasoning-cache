@@ -609,17 +609,26 @@ fn build_function_serialises_builds_sharing_a_work_dir() {
     }
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path().join("cache");
-    let config = config(&cache);
+    // One work directory, two target directories: only the work-directory lock can serialise.
+    let base = config(&cache);
+    let configs: Vec<FunctionBuildConfig> = (0..2)
+        .map(|i| {
+            let mut c = base.clone();
+            c.target_dir = dir.path().join(format!("target-{i}"));
+            c
+        })
+        .collect();
     let (inflight, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
     std::thread::scope(|s| {
-        for _ in 0..2 {
-            s.spawn(|| {
+        for config in &configs {
+            let (cache, inflight, peak) = (&cache, &inflight, &peak);
+            s.spawn(move || {
                 let _ = build_function_with(
                     echo_source(),
                     &SourceGate::default(),
-                    &cache,
-                    &config,
-                    &Overlap(&inflight, &peak),
+                    cache,
+                    config,
+                    &Overlap(inflight, peak),
                 );
             });
         }
@@ -832,7 +841,18 @@ fn build_function_memory_limit_stops_a_huge_build() {
     let cache = dir.path().join("cache");
     let mut config = config(&cache);
     config.build.memory_bytes = Some(1 << 30);
-    // 256 MiB static: rustc needs about 1.3 GB to compile it.
+    // Control: an ordinary source builds under the same limit, so the failure below is the
+    // big static's, not the limit breaking every build.
+    build_function_with(
+        echo_source(),
+        &SourceGate::default(),
+        &cache,
+        &config,
+        &CargoBuilder,
+    )
+    .unwrap();
+    // 256 MiB static: rustc needs about 1.3 GB to compile it; without the limit it builds
+    // (and then fails the `.wasm` cap instead, a different error).
     let source = BIG_SOURCE.replace("1 << 26", "1 << 28");
     match build_function_with(
         &source,
@@ -841,16 +861,14 @@ fn build_function_memory_limit_stops_a_huge_build() {
         &config,
         &CargoBuilder,
     ) {
+        // Only rustc's own report: its const evaluator turns the failed allocation into
+        // E0080 (seen in CI). No crash signals are accepted, so a build killed for another
+        // reason fails this test instead of passing it.
         Err(HostError::GuestBuild(log)) => {
-            let memory = [
-                "memory allocation",
-                "out of memory",
-                "Cannot allocate",
-                "SIGABRT",
-                "SIGSEGV",
-                "SIGKILL",
-            ];
-            assert!(memory.iter().any(|m| log.contains(m)), "{log}");
+            assert!(
+                log.contains("tried to allocate more memory than available to compiler"),
+                "{log}"
+            );
         }
         other => panic!("expected GuestBuild, got {other:?}"),
     }
@@ -945,8 +963,62 @@ fn build_function_hides_host_paths_and_ignores_ancestor_manifests() {
         Err(HostError::GuestBuild(log)) => {
             assert!(log.contains("error[E0308]"), "{log}");
             assert!(!log.contains(&*root.to_string_lossy()), "{log}");
-            assert!(log.contains("<work>") || log.contains("<src>"), "{log}");
+            // `arc-guest` is compiled from the build dir inside the work dir.
+            assert!(
+                log.contains("Compiling arc-guest v0.1.0 (<work>/src-"),
+                "{log}"
+            );
         }
         other => panic!("expected GuestBuild, got {other:?}"),
     }
+}
+
+/// A work or target directory owned by another user (here root's `/`) is refused before
+/// cargo runs.
+#[test]
+fn build_function_refuses_foreign_owned_dirs() {
+    if rustix::process::geteuid().is_root() {
+        return; // root owns `/`; the check cannot be shown this way
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let builder = Counting::default();
+    for which in ["work", "target"] {
+        let mut config = private_config(&cache);
+        if which == "work" {
+            config.work_dir = PathBuf::from("/");
+        } else {
+            config.target_dir = PathBuf::from("/");
+        }
+        match build_function_with(
+            echo_source(),
+            &SourceGate::default(),
+            &cache,
+            &config,
+            &builder,
+        ) {
+            Err(HostError::UnsafeWorkDir { path, problem }) => {
+                assert_eq!(path, Path::new("/"), "{which}");
+                assert_eq!(problem, "not owned by this user", "{which}");
+            }
+            other => panic!("{which}: expected UnsafeWorkDir, got {other:?}"),
+        }
+    }
+    assert_eq!(builder.0.get(), 0);
+}
+
+/// Function-build logs hide the work and the cache directory as `<work>` and `<cache>`
+/// (the cache directory need not contain the work directory).
+#[test]
+fn function_build_logs_redact_work_and_cache_dirs() {
+    let work = Path::new("/srv/arc/work");
+    let cache = Path::new("/data/arc-cache");
+    let dirs = crate::function_build::function_redactions(work, cache);
+    let log = b"Compiling arc-guest v0.1.0 (/srv/arc/work/src-ab12/guests/arc-guest)\n\
+                wrote /data/arc-cache/f00.wasm\n";
+    let text = crate::guest_build::redacted_tail(log, dirs, 4096);
+    assert_eq!(
+        text,
+        "Compiling arc-guest v0.1.0 (<work>/src-ab12/guests/arc-guest)\nwrote <cache>/f00.wasm\n"
+    );
 }

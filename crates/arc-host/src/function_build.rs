@@ -199,10 +199,7 @@ impl Builder for CargoBuilder {
         remap.push("=/build");
         let extras = CargoExtras {
             rustflags: Some(remap),
-            redact: vec![
-                (job.work_dir.to_owned(), "<work>"),
-                (job.cache_dir.to_owned(), "<cache>"),
-            ],
+            redact: function_redactions(job.work_dir, job.cache_dir),
         };
         build_guest_with(
             job.manifest,
@@ -219,6 +216,17 @@ impl Builder for CargoBuilder {
             &extras,
         )
     }
+}
+
+/// Directories a function build hides in its logs, besides `build_guest`'s own (D35).
+pub(crate) fn function_redactions(
+    work_dir: &Path,
+    cache_dir: &Path,
+) -> Vec<(PathBuf, &'static str)> {
+    vec![
+        (work_dir.to_owned(), "<work>"),
+        (cache_dir.to_owned(), "<cache>"),
+    ]
 }
 
 /// Gates, builds and stores one generated cache function (D30, D35) with the default
