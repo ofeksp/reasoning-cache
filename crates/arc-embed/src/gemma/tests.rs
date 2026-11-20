@@ -1,0 +1,429 @@
+use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// SHA-256 of the bytes `abc` (FIPS 180-2 test vector).
+const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+/// A fresh, empty directory under the system temp dir.
+fn temp_dir(tag: &str) -> PathBuf {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "arc-embed-gemma-{tag}-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// The full message chain of an error (the display of `Backend` is fixed).
+fn chain(e: &EmbedError) -> String {
+    let mut out = e.to_string();
+    let mut src = std::error::Error::source(e);
+    while let Some(s) = src {
+        out.push_str(": ");
+        out.push_str(&s.to_string());
+        src = s.source();
+    }
+    out
+}
+
+fn pinned(entries: &[(&str, &str)]) -> GemmaConfig {
+    entries.iter().fold(GemmaConfig::default(), |c, (f, h)| {
+        c.with_sha256(f, h).unwrap()
+    })
+}
+
+fn load_err(dir: &Path, config: GemmaConfig) -> String {
+    chain(&GemmaEmbedder::from_dir(dir, config).unwrap_err())
+}
+
+#[test]
+fn missing_model_dir_is_an_error() {
+    let all = pinned(&[(MODEL_FILE, ABC_SHA256), (TOKENIZER_FILE, ABC_SHA256)]);
+    let dir = temp_dir("missing").join("does-not-exist");
+    let err = GemmaEmbedder::from_dir(&dir, all.clone()).unwrap_err();
+    assert!(matches!(err, EmbedError::Backend(_)));
+    assert!(chain(&err).contains("not found"), "{}", chain(&err));
+    // Nothing was created (no download, no directory).
+    assert!(!dir.exists());
+
+    // `dir` is a regular file.
+    let file_dir = temp_dir("file").join("plain");
+    std::fs::write(&file_dir, b"abc").unwrap();
+    assert!(load_err(&file_dir, all.clone()).contains("not a directory"));
+
+    // Tokenizer present, model missing; and model present, tokenizer missing.
+    let empty = temp_dir("empty");
+    std::fs::write(empty.join(TOKENIZER_FILE), b"abc").unwrap();
+    let err = load_err(&empty, all.clone());
+    assert!(err.contains(&format!("{MODEL_FILE} not found")), "{err}");
+    let no_tok = temp_dir("notok");
+    std::fs::write(no_tok.join(MODEL_FILE), b"abc").unwrap();
+    let err = load_err(&no_tok, all.clone());
+    assert!(
+        err.contains(&format!("{TOKENIZER_FILE} not found")),
+        "{err}"
+    );
+
+    // `model.onnx` is a directory.
+    let as_dir = temp_dir("asdir");
+    std::fs::create_dir(as_dir.join(MODEL_FILE)).unwrap();
+    std::fs::write(as_dir.join(TOKENIZER_FILE), b"abc").unwrap();
+    let err = load_err(&as_dir, all);
+    assert!(err.contains(&format!("{MODEL_FILE} not found")), "{err}");
+}
+
+#[test]
+fn checksum_mismatch_is_an_error() {
+    let dir = temp_dir("digests");
+    for f in [MODEL_FILE, TOKENIZER_FILE, MODEL_DATA_FILE] {
+        std::fs::write(dir.join(f), b"abc").unwrap();
+    }
+    let bad = "0".repeat(64);
+    // A wrong digest for each file in turn.
+    for wrong in [MODEL_FILE, TOKENIZER_FILE, MODEL_DATA_FILE] {
+        let entries: Vec<(&str, &str)> = [MODEL_FILE, TOKENIZER_FILE, MODEL_DATA_FILE]
+            .into_iter()
+            .map(|f| (f, if f == wrong { bad.as_str() } else { ABC_SHA256 }))
+            .collect();
+        let err = load_err(&dir, pinned(&entries));
+        assert!(
+            err.contains(&format!("checksum mismatch for {wrong}")),
+            "{err}"
+        );
+    }
+
+    // A required file without a pinned digest.
+    let err = load_err(&dir, pinned(&[(MODEL_FILE, ABC_SHA256)]));
+    assert!(
+        err.contains(&format!("no pinned SHA-256 for {TOKENIZER_FILE}")),
+        "{err}"
+    );
+
+    // Any unpinned regular file (here the external weights) is refused.
+    let two = pinned(&[(MODEL_FILE, ABC_SHA256), (TOKENIZER_FILE, ABC_SHA256)]);
+    let err = load_err(&dir, two);
+    assert!(
+        err.contains(&format!("unpinned file \"{MODEL_DATA_FILE}\"")),
+        "{err}"
+    );
+
+    // Correct digests pass; a `*.part` download in progress is ignored. Loading then
+    // fails on the bogus tokenizer, as an error and before ONNX Runtime is touched.
+    std::fs::write(dir.join("model.onnx_data.part"), b"partial").unwrap();
+    let all = pinned(&[
+        (MODEL_FILE, ABC_SHA256),
+        (TOKENIZER_FILE, &ABC_SHA256.to_uppercase()),
+        (MODEL_DATA_FILE, ABC_SHA256),
+    ]);
+    let err = load_err(&dir, all);
+    assert!(
+        !err.contains("checksum") && !err.contains("unpinned"),
+        "{err}"
+    );
+    assert!(err.contains("tokenizer.json is not JSON"), "{err}");
+}
+
+#[test]
+fn checksum_names_and_digests_are_validated() {
+    for name in ["..", ".", "", "a/b", "..\\x", "/abs", "x/", "C:\\x"] {
+        assert!(
+            GemmaConfig::default()
+                .with_sha256(name, ABC_SHA256)
+                .is_err(),
+            "{name:?}"
+        );
+    }
+    for hex in [
+        &"z".repeat(64),
+        &ABC_SHA256[1..],
+        "PLACEHOLDER_SHA256_FILL_IN",
+    ] {
+        assert!(
+            GemmaConfig::default().with_sha256(MODEL_FILE, hex).is_err(),
+            "{hex}"
+        );
+    }
+    let c = GemmaConfig::default()
+        .with_sha256(MODEL_FILE, &ABC_SHA256.to_uppercase())
+        .unwrap();
+    assert_eq!(c.sha256()[MODEL_FILE], ABC_SHA256);
+}
+
+#[test]
+fn checksum_file_parses_and_rejects_placeholders() {
+    let dir = temp_dir("sums");
+    let sums = dir.join("model.sha256");
+    let upper = ABC_SHA256.to_uppercase();
+    std::fs::write(
+        &sums,
+        format!("# comment\r\n\r\n{upper}  {MODEL_FILE}\r\n{ABC_SHA256} *{TOKENIZER_FILE}\r\n"),
+    )
+    .unwrap();
+    let config = GemmaConfig::default().with_checksum_file(&sums).unwrap();
+    assert_eq!(config.sha256().len(), 2);
+    assert_eq!(config.sha256()[MODEL_FILE], ABC_SHA256);
+    assert_eq!(config.sha256()[TOKENIZER_FILE], ABC_SHA256);
+
+    for bad in [
+        format!("PLACEHOLDER_FILL_IN  {MODEL_FILE}\n"),
+        format!("{}  {MODEL_FILE}\n", &ABC_SHA256[1..]),
+        format!("{}  {MODEL_FILE}\n", "g".repeat(64)),
+        format!("{ABC_SHA256}  ../escape.onnx\n"),
+        format!("{ABC_SHA256}  ..\\x\n"),
+        format!("{ABC_SHA256}\n"),
+    ] {
+        std::fs::write(&sums, &bad).unwrap();
+        assert!(
+            GemmaConfig::default().with_checksum_file(&sums).is_err(),
+            "{bad}"
+        );
+    }
+    assert!(
+        GemmaConfig::default()
+            .with_checksum_file(dir.join("absent"))
+            .is_err()
+    );
+
+    // The shipped file still holds placeholders, so it must be rejected.
+    let shipped =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/embeddinggemma-2.sha256");
+    let err = GemmaConfig::default()
+        .with_checksum_file(shipped)
+        .unwrap_err();
+    assert!(chain(&err).contains("placeholder"), "{}", chain(&err));
+}
+
+#[test]
+fn truncation_dim_is_configurable() {
+    assert_eq!(GemmaConfig::default().dim, crate::EMBEDDING_DIM);
+    for dim in [768, 512, 256, 128] {
+        assert_eq!(GemmaConfig::default().with_dim(dim).unwrap().dim, dim);
+    }
+    for dim in [0, 100, 769, 1024] {
+        assert!(matches!(
+            GemmaConfig::default().with_dim(dim),
+            Err(EmbedError::InvalidDimension(d)) if d == dim
+        ));
+    }
+
+    // Matryoshka: keep the first `dim` components, then L2-normalise.
+    let pooled: Vec<f32> = (1..=8_u8).map(f32::from).collect();
+    let pooling = Pooling::ModelOutput("sentence_embedding".into());
+    let out = postprocess(&pooling, 2, &pooled, &[2, 4], &[1; 8]).unwrap();
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0], Embedding::new(vec![1.0, 2.0]).unwrap());
+    assert_eq!(out[1], Embedding::new(vec![5.0, 6.0]).unwrap());
+    // dim larger than the model's hidden size is an error, not a panic.
+    assert!(postprocess(&pooling, 8, &pooled, &[2, 4], &[1; 8]).is_err());
+    // Shape inconsistent with the buffer is an error.
+    assert!(postprocess(&pooling, 2, &pooled, &[3, 4], &[1; 8]).is_err());
+}
+
+#[test]
+fn mean_pooling_ignores_padding() {
+    // batch 2, seq 2, hidden 2. Row 1's second token is padding.
+    let hidden = [1.0, 3.0, 3.0, 5.0, 2.0, 2.0, 100.0, -100.0];
+    let pooling = Pooling::Mean("last_hidden_state".into());
+    let out = postprocess(&pooling, 2, &hidden, &[2, 2, 2], &[1, 1, 1, 0]).unwrap();
+    assert_eq!(out[0], Embedding::new(vec![2.0, 4.0]).unwrap());
+    assert_eq!(out[1], Embedding::new(vec![2.0, 2.0]).unwrap());
+    // Mask length must match batch × seq.
+    assert!(postprocess(&pooling, 2, &hidden, &[2, 2, 2], &[1, 1, 1]).is_err());
+}
+
+#[test]
+fn masked_mean_on_raw_values() {
+    // seq 3, hidden 2; only the middle token counts.
+    let tokens = [1.0, 2.0, 10.0, 20.0, 5.0, 7.0];
+    assert_eq!(masked_mean(&tokens, &[0, 1, 0], 2), [10.0, 20.0]);
+    assert_eq!(masked_mean(&tokens, &[1, 0, 1], 2), [3.0, 4.5]);
+    assert_eq!(
+        masked_mean(&tokens, &[1, 1, 1], 2),
+        [16.0 / 3.0, 29.0 / 3.0]
+    );
+    // An all-zero mask gives zeros (no division by zero, no panic).
+    assert_eq!(masked_mean(&tokens, &[0, 0, 0], 2), [0.0, 0.0]);
+}
+
+#[test]
+fn prefixes_follow_purpose() {
+    let config = GemmaConfig::default();
+    let similarity = "task: sentence similarity | query: ";
+    assert_eq!(config.prefix(EmbedPurpose::Query), similarity);
+    assert_eq!(config.prefix(EmbedPurpose::Document), similarity);
+    let config = GemmaConfig {
+        query_prefix: "Q: ".into(),
+        document_prefix: "D: ".into(),
+        ..GemmaConfig::default()
+    };
+    assert_eq!(
+        prefixed(&config, EmbedPurpose::Query, &["x", ""]),
+        ["Q: x", "Q: "]
+    );
+    assert_eq!(prefixed(&config, EmbedPurpose::Document, &["x"]), ["D: x"]);
+}
+
+/// A tiny BPE `tokenizer.json` shaped like Gemma's: a single template
+/// `<bos> $A <eos>` and pair template `<bos> $A <eos> <bos> $B <eos>` (for which
+/// `kitoken` only exposes sub-sequence positions), `<pad>` = 10, no unknown token.
+const GEMMA_LIKE: &str = r#"{
+  "version": "1.0", "truncation": null, "padding": null, "added_tokens": [
+    {"id": 3, "content": "<bos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    {"id": 4, "content": "<eos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    {"id": 10, "content": "<pad>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}],
+  "normalizer": null,
+  "pre_tokenizer": {"type": "WhitespaceSplit"},
+  "post_processor": {"type": "TemplateProcessing",
+    "single": [{"SpecialToken": {"id": "<bos>", "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}}, {"SpecialToken": {"id": "<eos>", "type_id": 0}}],
+    "pair": [{"SpecialToken": {"id": "<bos>", "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}}, {"SpecialToken": {"id": "<eos>", "type_id": 0}},
+             {"SpecialToken": {"id": "<bos>", "type_id": 1}}, {"Sequence": {"id": "B", "type_id": 1}}, {"SpecialToken": {"id": "<eos>", "type_id": 1}}],
+    "special_tokens": {"<bos>": {"id": "<bos>", "ids": [3], "tokens": ["<bos>"]}, "<eos>": {"id": "<eos>", "ids": [4], "tokens": ["<eos>"]}}},
+  "decoder": null,
+  "model": {"type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": null,
+    "end_of_word_suffix": null, "fuse_unk": false, "byte_fallback": false, "ignore_merges": false,
+    "vocab": {"a": 0, "b": 1, "ab": 2, "<bos>": 3, "<eos>": 4, "<": 5, "e": 6, "o": 7, "s": 8, ">": 9,
+              "<pad>": 10, "é": 12},
+    "merges": [["a", "b"]]}
+}"#;
+
+fn tokenizer(max_tokens: usize) -> TextTokenizer {
+    TextTokenizer::from_json(GEMMA_LIKE.as_bytes(), max_tokens).unwrap()
+}
+
+fn strings(texts: &[&str]) -> Vec<String> {
+    texts.iter().map(|t| (*t).to_owned()).collect()
+}
+
+#[test]
+fn tokenize_adds_bos_eos_for_gemma_pair_template() {
+    let got = tokenizer(16).tokenize(&strings(&["ab", "a b a"])).unwrap();
+    assert_eq!((got.batch, got.seq), (2, 5));
+    // BOS first and EOS last in every row; padding uses the tokenizer's <pad> (10).
+    assert_eq!(got.ids, [3, 2, 4, 10, 10, 3, 0, 1, 0, 4]);
+    assert_eq!(got.mask, [1, 1, 1, 0, 0, 1, 1, 1, 1, 1]);
+}
+
+#[test]
+fn tokenize_truncates_text_not_specials() {
+    let got = tokenizer(4).tokenize(&strings(&["ab", "a b a"])).unwrap();
+    assert_eq!(got.seq, 4);
+    assert_eq!(&got.ids[4..], [3, 0, 1, 4]);
+    // Huge input is capped before encoding; multibyte text is cut on a char boundary.
+    let long = "a ".repeat(100_000);
+    let wide = "é".repeat(1000);
+    let got = tokenizer(4).tokenize(&[long, wide]).unwrap();
+    assert_eq!(got.ids, [3, 0, 0, 4, 3, 12, 12, 4]);
+    assert!(TextTokenizer::from_json(GEMMA_LIKE.as_bytes(), 2).is_err());
+}
+
+#[test]
+fn tokenize_edge_inputs() {
+    let t = tokenizer(16);
+    // A special-token string in user text is encoded as plain characters.
+    let got = t.tokenize(&strings(&["<eos>ab"])).unwrap();
+    assert_eq!(got.ids, [3, 5, 6, 7, 8, 9, 2, 4]);
+    // Empty text is just the specials; multibyte text works.
+    let got = t.tokenize(&strings(&["", "é"])).unwrap();
+    assert_eq!(got.ids, [3, 4, 10, 3, 12, 4]);
+    assert_eq!(got.mask, [1, 1, 0, 1, 1, 1]);
+    // Text with no token (and no unknown token) is dropped, not a panic.
+    let got = t.tokenize(&strings(&["😀"])).unwrap();
+    assert_eq!(got.ids, [3, 4]);
+}
+
+#[test]
+fn tokenizer_json_is_validated() {
+    let mut v: serde_json::Value = serde_json::from_str(GEMMA_LIKE).unwrap();
+    let load = |v: &serde_json::Value| TextTokenizer::from_json(v.to_string().as_bytes(), 16);
+    assert!(load(&v).is_ok());
+    // An unsupported post-processor is an error, not silently ignored.
+    v["post_processor"]["type"] = "BertProcessing".into();
+    assert!(load(&v).is_err());
+    // No pad token is an error.
+    let mut v: serde_json::Value = serde_json::from_str(GEMMA_LIKE).unwrap();
+    v["added_tokens"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|t| t["content"] != "<pad>");
+    assert!(load(&v).is_err());
+    // `padding.pad_id` wins over `<pad>`.
+    let mut v: serde_json::Value = serde_json::from_str(GEMMA_LIKE).unwrap();
+    v["padding"] = serde_json::json!({"strategy": "BatchLongest", "direction": "Right",
+        "pad_to_multiple_of": null, "pad_id": 1, "pad_type_id": 0, "pad_token": "b"});
+    let got = load(&v).unwrap().tokenize(&strings(&["ab", ""])).unwrap();
+    assert_eq!(got.ids, [3, 2, 4, 3, 4, 1]);
+    // A template special token without ids is an error.
+    let mut v: serde_json::Value = serde_json::from_str(GEMMA_LIKE).unwrap();
+    v["post_processor"]["special_tokens"]["<eos>"]["ids"] = serde_json::json!([]);
+    assert!(load(&v).is_err());
+    assert!(TextTokenizer::from_json(b"{\"model\": 1}", 16).is_err());
+}
+
+#[test]
+fn prepare_checks_batch_and_uses_purpose() {
+    let t = tokenizer(16);
+    let config = GemmaConfig {
+        query_prefix: "a ".into(),
+        document_prefix: "b ".into(),
+        max_batch: 2,
+        ..GemmaConfig::default()
+    };
+    // `embed(&[])` returns empty: no tokens to run.
+    assert!(
+        prepare(&config, &t, EmbedPurpose::Query, &[])
+            .unwrap()
+            .is_none()
+    );
+    let q = prepare(&config, &t, EmbedPurpose::Query, &["ab"])
+        .unwrap()
+        .unwrap();
+    let d = prepare(&config, &t, EmbedPurpose::Document, &["ab"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(q.ids, [3, 0, 2, 4]);
+    assert_eq!(d.ids, [3, 1, 2, 4]);
+    let err = prepare(&config, &t, EmbedPurpose::Query, &["a", "b", "a"]).unwrap_err();
+    assert!(
+        chain(&err).contains("exceeds max_batch 2"),
+        "{}",
+        chain(&err)
+    );
+}
+
+/// Model directory for the real-model test (`ARC_GEMMA_DIR`, default
+/// `models/embeddinggemma-2` at the workspace root).
+fn real_model() -> GemmaEmbedder {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = std::env::var_os("ARC_GEMMA_DIR")
+        .map_or_else(|| root.join("models/embeddinggemma-2"), PathBuf::from);
+    let config = GemmaConfig::default()
+        .with_checksum_file(root.join("config/embeddinggemma-2.sha256"))
+        .unwrap();
+    GemmaEmbedder::from_dir(dir, config).unwrap()
+}
+
+#[test]
+#[ignore = "needs model weights in models/ (scripts/fetch-model.sh) and ONNX Runtime"]
+fn paraphrases_closer_than_unrelated() {
+    let e = real_model();
+    assert_eq!(e.embed(&[]).unwrap().len(), 0);
+    let v = e
+        .embed(&[
+            "How long is the hypotenuse of a right triangle with legs 3 and 4?",
+            "A right triangle has sides 3 and 4; find the length of its longest side.",
+            "What is the capital city of France?",
+        ])
+        .unwrap();
+    assert!(v.iter().all(|x| x.dim() == e.dim()));
+    let paraphrase = v[0].dot(&v[1]).unwrap();
+    let unrelated = v[0].dot(&v[2]).unwrap();
+    assert!(paraphrase > unrelated, "{paraphrase} <= {unrelated}");
+
+    let doc = e.with_purpose(EmbedPurpose::Document);
+    assert_eq!(doc.embed_one("x").unwrap().dim(), e.dim());
+    // A second load in the same process reuses the ONNX Runtime environment.
+    assert_eq!(real_model().embed_one("x").unwrap().dim(), e.dim());
+}

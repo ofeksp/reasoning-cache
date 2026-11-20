@@ -53,7 +53,7 @@ invocation cost.
 | D18 | Budget ledger is append-only JSONL with reserve → settle/release entries under an OS file lock; an unsettled reservation counts at its estimate, a corrupt ledger fails closed. `ARC_BUDGET_USD` has no library default: live clients refuse to start without it | proposed |
 | D19 | M2 client is non-streaming (default `max_tokens` 16000 for S/B/G/J, 2048 for T, 600 s timeout); streaming is a follow-up if B needs larger outputs | proposed |
 | D20 | S's "transcript" that B decomposes (§2.2.1) is S's **visible written solution**, not its thinking: Opus 5.5 never returns raw thinking (blocks are omitted or summarized). S's prompt asks for complete step-by-step working and the final answer in the visible output; B never receives or asks for thinking content | proposed |
-| D21 | EmbeddingGemma 2 backend (`arc_embed::GemmaEmbedder`, feature `onnx`): **task prefixes** from the model card, query `task: search result | query: ` and document `title: none | text: `, chosen per handle via `EmbedPurpose` (default Query); **pooling** reads the export's pooled+projected `sentence_embedding` output (masked mean over `last_hidden_state` is configurable); **dim** = Matryoshka truncation to 768 (default)/512/256/128, then L2-normalise (the card normalises after truncating). Inputs truncated at 2048 tokens (model max 8192). Files are verified against pinned SHA-256s in `config/embeddinggemma-2.sha256` before loading. See "D3 notes" | proposed |
+| D21 | EmbeddingGemma 2 backend (`arc_embed::GemmaEmbedder`, feature `onnx`): **task prefix** defaults to the model card's symmetric sentence-similarity prompt `task: sentence similarity \| query: ` for both `EmbedPurpose::Query` and `Document`, because IS1/`load` match descriptions against descriptions (both sides are short task descriptions, not query vs. passage); the card's asymmetric search prompts (`task: search result \| query: ` / `title: none \| text: `) stay configurable per purpose. **Pooling** reads the export's pooled+projected `sentence_embedding` output (masked mean over `last_hidden_state` is configurable). **Dim** = Matryoshka truncation to 768 (default)/512/256/128, then L2-normalise (the card normalises after truncating). Texts are capped at 2048 tokens (model max 8192), batches at 256. The special tokens around each text come from `tokenizer.json`'s single-sequence `TemplateProcessing` template; padding uses its pad token. See "D3 notes" | proposed |
 | D22 | Anthropic wire types are hand-written; no community crate covers current cost fields (`iterations`, cache-write split, `stop_details`) or is usable types-only (evaluated 2026-11-20: threatflux-anthropic-sdk 0.6.0, adk-anthropic 2.3.0, claudius 0.33.0). Re-evaluate if an official Rust SDK ships | decided |
 
 ### D5: executing LLM-generated Rust
@@ -80,12 +80,25 @@ reuse-by-meaning property.
 
 ### D3 notes
 - `ort` (2.0.0-rc.15, the only 2.x line) is built with `load-dynamic`: nothing is
-  downloaded or linked at build time, and the ONNX Runtime shared library (>= 1.22) is
-  loaded at run time from `GemmaConfig::ort_dylib`, `ORT_DYLIB_PATH`, or the loader path.
-  `tokenizer.json` is read with `kitoken` (pure Rust, no network), not Hugging Face
+  downloaded or linked at build time. The ONNX Runtime shared library (>= 1.22) is loaded
+  at run time, once per process, from an **absolute** path in `GemmaConfig::ort_dylib` or
+  `ORT_DYLIB_PATH` (no bare-name search of the loader path). Before loading, the path is
+  canonicalised and refused if it is group- or world-writable or not owned by the current
+  user or root (Unix), and checked against `GemmaConfig::ort_dylib_sha256` when that is
+  set. The first successful load wins; a later config naming a different library, or a
+  digest the loaded one does not have, is an error. A small window remains between the
+  checks and `dlopen`; the permission check is what closes it to other users.
+- Model files are read into memory once, hashed, and loaded from those same bytes
+  (`commit_from_memory`, external weights via `with_external_initializer_file_in_memory`),
+  so there is no window between verifying and loading. Every regular file in the model
+  directory must be pinned (`*.part` downloads are ignored). The weights stay in memory.
+- `tokenizer.json` is read with `kitoken` (pure Rust, no network), not Hugging Face
   `tokenizers`: 0.23 pulls in `paste` (RUSTSEC-2024-0436) and the 1.0 RC pulls in `fxhash`
-  (RUSTSEC-2025-0057), both unmaintained. `kitoken` does not insert the template's
-  special tokens, so `arc-embed` adds the `TemplateProcessing` start/end tokens itself.
+  (RUSTSEC-2025-0057), both unmaintained. `kitoken` does not insert the post-processor's
+  special tokens (and for a pair template only exposes sub-sequence positions), so
+  `arc-embed` reads the `single` template and the pad token from the JSON itself; an
+  unsupported post-processor is an error. Special-token strings in user text are
+  encoded as plain text.
 - Weights are fetched explicitly by `scripts/fetch-model.sh` into `models/` (gitignored),
   never by the library. Never commit them.
 - D21 sources: EmbeddingGemma 2 model card (<https://ai.google.dev/gemma/docs/embeddinggemma/model_card_2>):
@@ -94,8 +107,8 @@ reuse-by-meaning property.
   pooling plus a projection to 768, Matryoshka 768/512/256/128, L2-normalise after
   truncating, 8192-token context, and **no float16** (NaN or silently degraded output):
   use an fp32 (or bf16/int8) export. ARC's IS1/`load` compare descriptions with
-  descriptions, which is closer to symmetric matching; until calibrated (D8, D12) both
-  stored and looked-up texts use the same handle and therefore the same prefix.
+  descriptions, so the default is the symmetric sentence-similarity prompt on both
+  sides; calibrate against D8/D12 before switching to the asymmetric search prompts.
 - EmbeddingGemma 2 supports Matryoshka truncation (768/512/256/128) and up to 8K tokens.
   Start at 768 to match the paper.
 - CI and unit tests use a deterministic fake embedder. Real-model tests are `#[ignore]`.
