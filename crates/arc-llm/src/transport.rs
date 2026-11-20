@@ -9,9 +9,8 @@ use std::time::Duration;
 
 use crate::wire::MessagesRequest;
 
-mod sealed {
+pub(crate) mod sealed {
     /// Private supertrait: implementable only inside this crate.
-    #[allow(unreachable_pub)]
     pub trait Sealed {}
 }
 
@@ -76,7 +75,10 @@ pub enum TransportError {
         body: String,
     },
     /// A replay transport has no recording for this request.
-    #[error("no recorded response for request key {key}")]
+    #[error(
+        "no recorded response for request key {key}: add fixture {key}.json, or re-record \
+         with ARC_RECORD=1 in a live run (scripts/gate live, user only)"
+    )]
     ReplayMiss {
         /// The request's replay key.
         key: String,
@@ -87,6 +89,28 @@ pub enum TransportError {
 }
 
 impl TransportError {
+    /// A [`TransportError::Api`] from a non-2xx `status` and its error `body`. A body that is
+    /// not the documented error shape becomes `error_type` `unparseable_error_body` with the
+    /// body (truncated to [`MAX_DECODE_BODY`]) as the message.
+    pub fn from_error_body(status: u16, body: &str, retry_after: Option<Duration>) -> Self {
+        let (error_type, message, request_id) =
+            match serde_json::from_str::<crate::wire::ApiErrorBody>(body) {
+                Ok(b) => (b.error.kind, b.error.message, b.request_id),
+                Err(_) => (
+                    "unparseable_error_body".to_owned(),
+                    body[..body.floor_char_boundary(MAX_DECODE_BODY)].to_owned(),
+                    None,
+                ),
+            };
+        TransportError::Api {
+            status,
+            error_type,
+            message,
+            request_id,
+            retry_after,
+        }
+    }
+
     /// A [`TransportError::Decode`] for `body`, truncated to [`MAX_DECODE_BODY`].
     pub fn decode(err: &serde_json::Error, body: &str) -> Self {
         TransportError::Decode {
@@ -174,6 +198,31 @@ mod tests {
             TransportError::Network { sent: false, .. }
         ));
         assert!(matches!(after, TransportError::Network { sent: true, .. }));
+    }
+
+    #[test]
+    fn api_error_from_body_parses_or_keeps_the_text() {
+        let body = r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow"},"request_id":"req_9"}"#;
+        assert_eq!(
+            TransportError::from_error_body(429, body, Some(Duration::from_secs(2))),
+            TransportError::Api {
+                status: 429,
+                error_type: "rate_limit_error".into(),
+                message: "slow".into(),
+                request_id: Some("req_9".into()),
+                retry_after: Some(Duration::from_secs(2)),
+            }
+        );
+        let TransportError::Api {
+            error_type,
+            message,
+            ..
+        } = TransportError::from_error_body(502, "<html>bad gateway</html>", None)
+        else {
+            unreachable!()
+        };
+        assert_eq!(error_type, "unparseable_error_body");
+        assert_eq!(message, "<html>bad gateway</html>");
     }
 
     #[test]
