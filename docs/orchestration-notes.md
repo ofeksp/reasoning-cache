@@ -52,3 +52,7 @@ the orchestration. Sources for that review:
   more than it saves; better to plan hardening as its own slice up front.
 - **(M2 lead) Decision numbers collided twice** (D23, D25) across parallel leads. Checking open PRs as
   well as `main` before claiming helped; a reserved range per milestone would avoid it.
+- **Lead context growth (user, 2026-11-20).** The M2 lead passed 500K tokens of context after
+  several slices of full reviewer reports and diffs. Changes: one lead session per slice with
+  rotation from the handoff, reviewers post full reports as PR comments and return short
+  summaries, implementers return short summaries (`docs/ORCHESTRATION.md`, agent files).

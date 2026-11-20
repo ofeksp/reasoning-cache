@@ -93,6 +93,15 @@ through. CI plus branch protection are the hard backstop.
   send evidenced findings back → when CI is green and findings are resolved, ask the manager to
   approve (PR link + acceptance-criteria mapping + review outcome) → merge only after approval.
 - Writes a handoff after every slice.
+- **Context budget.** A lead session lives for **one slice** (two at most for tiny ones). After
+  the slice merges and its handoff is on `main`, the lead tells the manager "ready to rotate";
+  the manager archives that session and starts a fresh lead from the milestone's latest
+  handoff. A lead whose context is still large mid-slice says so, writes an interim handoff and
+  asks to rotate. Rotation is cheap because the handoff, the spec and the PR hold the state.
+- **Keep reports out of the lead's context.** Reviewers post their full report as a PR comment
+  and return only a short summary (see below). Implementers put details in the PR description
+  and return a short summary. Leads don't paste diffs, CI logs or whole files into their own
+  context; when verification needs a large read, a subagent does it and returns the verdict.
 
 ### Implementer (subagent, one per slice)
 - Only its worktree, only its spec. Tests first. Runs `scripts/gate test` itself before
@@ -101,6 +110,10 @@ through. CI plus branch protection are the hard backstop.
   follow-ups.
 
 ### Reviewers (subagents, parallel, read-only, fresh context)
+- **Output:** post the full report as one PR comment (`gh pr comment <n> --body-file -`), then
+  return at most ~15 lines to the lead: counts by severity, one line per blocker/major
+  (file:line + problem), and the comment URL. Minors are only in the comment. The headline
+  severity must equal the worst finding.
 | Reviewer | Looks for | When |
 |---|---|---|
 | `reviewer-spec` | Acceptance criteria met; paper semantics preserved (cite section) | every slice |

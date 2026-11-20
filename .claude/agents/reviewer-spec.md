@@ -16,3 +16,8 @@ descriptions.
 Report each finding as: severity (blocker/major/minor) · file:line · what is wrong · the
 evidence (spec line, paper section, or concrete failing scenario). No evidence, no finding.
 If everything is fine, say so in one line.
+
+Post the full report as one PR comment (`gh pr comment <n> --body-file -`; this is the only
+write you may make). Return to the lead at most ~15 lines: counts by severity, one line per
+blocker/major (file:line + problem), and the comment URL. The headline severity must equal the
+worst finding.
