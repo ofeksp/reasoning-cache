@@ -27,6 +27,12 @@ pub enum RegistryError {
         /// The rejected description.
         description: String,
     },
+    /// `min_score` is NaN or outside the cosine range `[-1, 1]`.
+    #[error("registry min_score must be a cosine score in [-1, 1], got {min_score}")]
+    InvalidThreshold {
+        /// The rejected threshold.
+        min_score: f32,
+    },
     /// The embedder or the vector index failed.
     #[error(transparent)]
     Embed(#[from] EmbedError),
@@ -72,7 +78,7 @@ impl<T> Copy for Resolved<'_, T> {}
 /// use arc_core::DescriptionRegistry;
 /// use arc_embed::FakeEmbedder;
 ///
-/// let mut functions = DescriptionRegistry::new(Arc::new(FakeEmbedder::new(256)?), 0.3);
+/// let mut functions = DescriptionRegistry::new(Arc::new(FakeEmbedder::new(256)?), 0.3)?;
 /// functions.register("compute the area of a rectangle", "area_fn")?;
 /// functions.register("count the apples in a basket", "apples_fn")?;
 ///
@@ -84,9 +90,9 @@ impl<T> Copy for Resolved<'_, T> {}
 pub struct DescriptionRegistry<T> {
     embedder: Arc<dyn Embedder>,
     min_score: f32,
-    /// Keys are positions in `entries`; entries are never removed, so they stay valid.
-    index: FlatIndex<usize>,
-    entries: Vec<(String, T)>,
+    /// The single source of truth: each key is a `(description, item)` entry, kept in
+    /// registration order.
+    index: FlatIndex<(String, T)>,
 }
 
 impl<T> fmt::Debug for DescriptionRegistry<T> {
@@ -97,7 +103,7 @@ impl<T> fmt::Debug for DescriptionRegistry<T> {
             .field("min_score", &self.min_score)
             .field(
                 "descriptions",
-                &self.entries.iter().map(|(d, _)| d).collect::<Vec<_>>(),
+                &self.iter().map(|(d, _)| d).collect::<Vec<_>>(),
             )
             .finish_non_exhaustive()
     }
@@ -108,15 +114,21 @@ impl<T> DescriptionRegistry<T> {
     ///
     /// `min_score` is the inclusive cosine threshold for [`resolve`](Self::resolve)
     /// (§2.2.2 IS1; D13). It is per registry because the function and entry-point
-    /// registries may need different calibration. A NaN threshold matches nothing.
-    pub fn new(embedder: Arc<dyn Embedder>, min_score: f32) -> Self {
+    /// registries may need different calibration.
+    ///
+    /// # Errors
+    /// [`RegistryError::InvalidThreshold`] if `min_score` is NaN or outside `[-1, 1]`
+    /// (such a threshold would make every `resolve` miss, or always match).
+    pub fn new(embedder: Arc<dyn Embedder>, min_score: f32) -> Result<Self, RegistryError> {
+        if !(-1.0..=1.0).contains(&min_score) {
+            return Err(RegistryError::InvalidThreshold { min_score });
+        }
         let index = FlatIndex::new(embedder.dim());
-        Self {
+        Ok(Self {
             embedder,
             min_score,
             index,
-            entries: Vec::new(),
-        }
+        })
     }
 
     /// Registers `item` under `description`, embedding the description once.
@@ -129,20 +141,21 @@ impl<T> DescriptionRegistry<T> {
     /// - [`RegistryError::Embed`] if embedding fails or returns the wrong dimension.
     ///
     /// On error the registry is unchanged.
+    ///
+    /// # Blocking
+    /// Calls the synchronous, CPU-bound embedder (D10). Async callers should run it
+    /// via `tokio::task::spawn_blocking`.
     pub fn register(
         &mut self,
         description: impl Into<String>,
         item: T,
     ) -> Result<(), RegistryError> {
         let description = description.into();
-        if self.position(&description).is_some() {
+        if self.get_exact(&description).is_some() {
             return Err(RegistryError::Duplicate { description });
         }
         let embedding = self.embedder.embed_one(&description)?;
-        // Insert into the index first: if it rejects the embedding, `entries` is
-        // untouched and the two stay in step.
-        self.index.insert(self.entries.len(), embedding)?;
-        self.entries.push((description, item));
+        self.index.insert((description, item), embedding)?;
         Ok(())
     }
 
@@ -155,12 +168,20 @@ impl<T> DescriptionRegistry<T> {
     ///
     /// # Errors
     /// [`RegistryError::Embed`] if embedding the query fails.
+    ///
+    /// # Blocking
+    /// Calls the synchronous, CPU-bound embedder (D10). Async callers should run it
+    /// via `tokio::task::spawn_blocking`.
     pub fn resolve(&self, query: &str) -> Result<Option<Resolved<'_, T>>, RegistryError> {
+        if self.is_empty() {
+            return Ok(None);
+        }
+        let query = self.embedder.embed_one(query)?;
         Ok(self
-            .search(query, 1)?
-            .into_iter()
-            .next()
-            .filter(|r| r.score >= self.min_score))
+            .index
+            .best(&query)?
+            .filter(|hit| hit.score >= self.min_score)
+            .map(Self::resolved))
     }
 
     /// The `min(k, len)` closest matches for `query` by descending score, ignoring
@@ -171,8 +192,12 @@ impl<T> DescriptionRegistry<T> {
     ///
     /// # Errors
     /// [`RegistryError::Embed`] if embedding the query fails.
+    ///
+    /// # Blocking
+    /// Calls the synchronous, CPU-bound embedder (D10). Async callers should run it
+    /// via `tokio::task::spawn_blocking`.
     pub fn search(&self, query: &str, k: usize) -> Result<Vec<Resolved<'_, T>>, RegistryError> {
-        if k == 0 || self.entries.is_empty() {
+        if k == 0 || self.is_empty() {
             return Ok(Vec::new());
         }
         let query = self.embedder.embed_one(query)?;
@@ -180,29 +205,32 @@ impl<T> DescriptionRegistry<T> {
             .index
             .search(&query, k)?
             .into_iter()
-            .filter_map(|hit| self.resolved(hit))
+            .map(Self::resolved)
             .collect())
     }
 
     /// The item registered under exactly `description`, without embedding anything.
+    ///
+    /// An O(n) scan; embedding a description costs far more than this below ~10^4
+    /// entries.
     pub fn get_exact(&self, description: &str) -> Option<&T> {
-        let i = self.position(description)?;
-        self.entries.get(i).map(|(_, item)| item)
+        self.iter()
+            .find_map(|(d, item)| (d == description).then_some(item))
     }
 
     /// The number of registered descriptions.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.index.len()
     }
 
     /// Whether nothing is registered.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.index.is_empty()
     }
 
     /// The `(description, item)` pairs in registration order.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&str, &T)> {
-        self.entries.iter().map(|(d, item)| (d.as_str(), item))
+        self.index.iter().map(|((d, item), _)| (d.as_str(), item))
     }
 
     /// The inclusive score threshold [`resolve`](Self::resolve) applies (D13).
@@ -210,21 +238,13 @@ impl<T> DescriptionRegistry<T> {
         self.min_score
     }
 
-    /// Position of the exact `description` in `entries` (linear scan; see the
-    /// follow-ups for a hash map if registries grow large).
-    fn position(&self, description: &str) -> Option<usize> {
-        self.entries.iter().position(|(d, _)| d == description)
-    }
-
-    /// Joins an index hit to its entry. Always `Some`: index keys are positions in
-    /// `entries`, which only grows.
-    fn resolved(&self, hit: Hit<'_, usize>) -> Option<Resolved<'_, T>> {
-        let (description, item) = self.entries.get(*hit.key)?;
-        Some(Resolved {
+    fn resolved(hit: Hit<'_, (String, T)>) -> Resolved<'_, T> {
+        let (description, item) = hit.key;
+        Resolved {
             description,
             item,
             score: hit.score,
-        })
+        }
     }
 }
 
@@ -243,20 +263,31 @@ mod tests {
         Arc::new(FakeEmbedder::new(DIM).unwrap())
     }
 
-    /// Wraps `FakeEmbedder` and counts `embed` calls and embedded texts.
+    fn registry<T>(embedder: Arc<dyn Embedder>, min_score: f32) -> DescriptionRegistry<T> {
+        DescriptionRegistry::new(embedder, min_score).unwrap()
+    }
+
+    /// Wraps `FakeEmbedder`, counts `embed` calls and embedded texts, and fails every
+    /// call after the first `ok_calls`.
     #[derive(Debug)]
     struct Counting {
         inner: FakeEmbedder,
         calls: AtomicUsize,
         texts: AtomicUsize,
+        ok_calls: usize,
     }
 
     impl Counting {
         fn new() -> Arc<Self> {
+            Self::failing_after(usize::MAX)
+        }
+
+        fn failing_after(ok_calls: usize) -> Arc<Self> {
             Arc::new(Self {
                 inner: FakeEmbedder::new(DIM).unwrap(),
                 calls: AtomicUsize::new(0),
                 texts: AtomicUsize::new(0),
+                ok_calls,
             })
         }
 
@@ -274,8 +305,11 @@ mod tests {
         }
 
         fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
+            let before = self.calls.fetch_add(1, Ordering::SeqCst);
             self.texts.fetch_add(texts.len(), Ordering::SeqCst);
+            if before >= self.ok_calls {
+                return Err(EmbedError::backend("boom"));
+            }
             self.inner.embed(texts)
         }
     }
@@ -294,8 +328,25 @@ mod tests {
         }
     }
 
+    /// Claims `DIM` but returns 3-d vectors, so the index rejects every insert.
+    #[derive(Debug)]
+    struct BadDim;
+
+    impl Embedder for BadDim {
+        fn dim(&self) -> usize {
+            DIM
+        }
+
+        fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
+            texts
+                .iter()
+                .map(|_| Embedding::new(vec![1.0, 0.0, 0.0]))
+                .collect()
+        }
+    }
+
     fn sample(min_score: f32) -> DescriptionRegistry<&'static str> {
-        let mut r = DescriptionRegistry::new(fake(), min_score);
+        let mut r = registry(fake(), min_score);
         r.register("compute the area of a rectangle", "area")
             .unwrap();
         r.register("count the apples in a basket", "apples")
@@ -328,7 +379,7 @@ mod tests {
 
     #[test]
     fn resolve_below_threshold_or_empty_is_none() {
-        let empty: DescriptionRegistry<u8> = DescriptionRegistry::new(fake(), 0.0);
+        let empty: DescriptionRegistry<u8> = registry(fake(), 0.0);
         assert!(empty.resolve("anything").unwrap().is_none());
 
         // No shared tokens: the best score is far below 0.5.
@@ -342,6 +393,21 @@ mod tests {
         assert!(best > 0.0 && best < 1.0);
         assert_eq!(*sample(best).resolve(query).unwrap().unwrap().item, "area");
         assert!(sample(best.next_up()).resolve(query).unwrap().is_none());
+    }
+
+    #[test]
+    fn invalid_threshold_rejected() {
+        for bad in [f32::NAN, 1.0_f32.next_up(), -1.5, f32::INFINITY] {
+            let err = DescriptionRegistry::<u8>::new(fake(), bad).unwrap_err();
+            assert!(
+                matches!(err, RegistryError::InvalidThreshold { min_score }
+                    if min_score.to_bits() == bad.to_bits()),
+                "{bad}: {err:?}"
+            );
+        }
+        for ok in [-1.0, 0.0, 1.0] {
+            assert!(DescriptionRegistry::<u8>::new(fake(), ok).is_ok(), "{ok}");
+        }
     }
 
     #[test]
@@ -372,7 +438,7 @@ mod tests {
 
     #[test]
     fn failed_embed_leaves_registry_unchanged() {
-        let mut r: DescriptionRegistry<u8> = DescriptionRegistry::new(Arc::new(Failing), 0.0);
+        let mut r: DescriptionRegistry<u8> = registry(Arc::new(Failing), 0.0);
         assert!(matches!(r.register("x", 1), Err(RegistryError::Embed(_))));
         assert!(r.is_empty());
         assert_eq!(r.get_exact("x"), None);
@@ -380,8 +446,25 @@ mod tests {
     }
 
     #[test]
+    fn index_reject_leaves_registry_in_sync() {
+        let mut r: DescriptionRegistry<u8> = registry(Arc::new(BadDim), 0.0);
+        let err = r.register("x", 1).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RegistryError::Embed(EmbedError::DimensionMismatch { .. })
+            ),
+            "{err:?}"
+        );
+        assert_eq!(r.len(), 0);
+        assert_eq!(r.get_exact("x"), None);
+        // Not recorded as registered: retrying is not a duplicate.
+        assert!(matches!(r.register("x", 1), Err(RegistryError::Embed(_))));
+    }
+
+    #[test]
     fn many_to_one_mapping() {
-        let mut r = DescriptionRegistry::new(fake(), 0.4);
+        let mut r = registry(fake(), 0.4);
         r.register("compute the area of a rectangle", 7_u32)
             .unwrap();
         r.register("multiply width by height", 7_u32).unwrap();
@@ -400,7 +483,7 @@ mod tests {
     #[test]
     fn ties_prefer_earlier_registration() {
         // Same token bag, so identical embeddings and identical scores for any query.
-        let mut r = DescriptionRegistry::new(fake(), 0.1);
+        let mut r = registry(fake(), 0.1);
         r.register("add two numbers", "first").unwrap();
         r.register("two numbers add", "second").unwrap();
         r.register("Add Two Numbers", "third").unwrap();
@@ -418,21 +501,32 @@ mod tests {
         );
 
         // Registered in the other order, the other entry wins.
-        let mut r = DescriptionRegistry::new(fake(), 0.1);
+        let mut r = registry(fake(), 0.1);
         r.register("two numbers add", "second").unwrap();
         r.register("add two numbers", "first").unwrap();
         assert_eq!(*r.resolve("add numbers").unwrap().unwrap().item, "second");
     }
 
     #[test]
+    fn resolve_tie_best_is_earliest_with_distinct_better_later() {
+        let mut r = registry(fake(), 0.5);
+        r.register("zebra", 0_u8).unwrap();
+        r.register("apple banana", 1).unwrap();
+        r.register("banana apple", 2).unwrap();
+        let hit = r.resolve("apple banana").unwrap().unwrap();
+        assert_eq!((hit.description, *hit.item), ("apple banana", 1));
+    }
+
+    #[test]
     fn search_top_k_ignores_threshold() {
-        // A threshold nothing can reach.
-        let r = sample(2.0);
+        // The strictest valid threshold; the query's best score is below it.
+        let r = sample(1.0);
         assert!(r.resolve("rectangle area").unwrap().is_none());
 
         let hits = r.search("rectangle area", 2).unwrap();
         assert_eq!(hits.len(), 2);
         assert_eq!(*hits[0].item, "area");
+        assert!(hits[0].score < 1.0);
         assert!(hits[0].score >= hits[1].score);
 
         let all = r.search("rectangle area", 10).unwrap();
@@ -444,15 +538,14 @@ mod tests {
         }
 
         assert!(r.search("rectangle area", 0).unwrap().is_empty());
-        let empty: DescriptionRegistry<u8> = DescriptionRegistry::new(fake(), 0.0);
+        let empty: DescriptionRegistry<u8> = registry(fake(), 0.0);
         assert!(empty.search("x", 5).unwrap().is_empty());
     }
 
     #[test]
     fn embed_call_counts() {
         let counter = Counting::new();
-        let embedder: Arc<dyn Embedder> = counter.clone();
-        let mut r = DescriptionRegistry::new(embedder, 0.3);
+        let mut r = registry(counter.clone(), 0.3);
 
         r.register("compute the area of a rectangle", 1).unwrap();
         assert_eq!(counter.counts(), (1, 1));
@@ -474,9 +567,39 @@ mod tests {
     }
 
     #[test]
+    fn zero_k_and_empty_do_not_embed() {
+        let counter = Counting::new();
+        let mut r = registry(counter.clone(), 0.0);
+        assert!(r.resolve("q").unwrap().is_none());
+        assert!(r.search("q", 3).unwrap().is_empty());
+        assert_eq!(counter.counts(), (0, 0));
+
+        r.register("something", 1).unwrap();
+        assert_eq!(counter.counts(), (1, 1));
+        assert!(r.search("q", 0).unwrap().is_empty());
+        assert_eq!(counter.counts(), (1, 1));
+    }
+
+    #[test]
+    fn query_embed_error_propagates() {
+        let counter = Counting::failing_after(1);
+        let mut r = registry(counter.clone(), 0.0);
+        r.register("compute the area of a rectangle", 1).unwrap();
+        assert!(matches!(
+            r.resolve("rectangle area"),
+            Err(RegistryError::Embed(_))
+        ));
+        assert!(matches!(
+            r.search("rectangle area", 1),
+            Err(RegistryError::Embed(_))
+        ));
+        assert_eq!(counter.counts(), (3, 3));
+    }
+
+    #[test]
     fn accessors_and_iteration_order() {
         let r = sample(0.25);
-        assert_eq!(r.min_score(), 0.25);
+        assert_eq!(r.min_score().to_bits(), 0.25_f32.to_bits());
         assert_eq!(r.len(), 3);
         assert!(!r.is_empty());
         let got: Vec<_> = r.iter().collect();
@@ -492,5 +615,6 @@ mod tests {
 
         let debug = format!("{r:?}");
         assert!(debug.contains("DescriptionRegistry") && debug.contains("min_score"));
+        assert!(debug.contains("count the apples in a basket"));
     }
 }
