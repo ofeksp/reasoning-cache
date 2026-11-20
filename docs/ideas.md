@@ -48,3 +48,52 @@ character for character apart from the slots, and the T call is avoidable.
   than the template-derived one.
 - **Where it would land.** After M5 (invocation pipeline works end to end), as a small
   slice in M7 (Stretch), or earlier if the M6 numbers show T calls dominate hit cost.
+
+---
+
+## I2. Deterministic compiled mode, no models at serve time (2026-11-20)
+
+**Owner's idea.** Build on the paper's compiled programs with another mode that compiles
+caches to deterministic code only. It relies on the regex parameter extraction from I1 and
+uses no model at all. Only a cache miss, or parameters that can't be extracted (also a miss,
+if extraction is treated as part of the program), falls back to S.
+
+**Why it's attractive.** A hit then costs microseconds of CPU and no API money, gives the
+same output every time (reproducible, testable), and works offline. Agentic workflows that
+repeat the same question shape are exactly where this pays off.
+
+**Manager's notes (refinements).**
+- **What "no model" has to cover.** Today a hit can use a model in three places:
+  1. routing (IS1): embedding similarity against entry points. EmbeddingGemma is local and
+     deterministic but still a model. In this mode, route by exact-format match instead: the
+     I1 patterns of all entry points act as the router, and the embedding is used only to
+     log near-misses, or not at all;
+  2. extraction: T, replaced by I1's regex with the round-trip check;
+  3. inside the program: the LLM-backed primitives (`lm`, `extract`, `convert`/`smart_convert`).
+- **Deciding which caches qualify is checkable, not a guess.** Our sandbox already has an
+  import allow-list (D25–D28). A cache is deterministic exactly when no component in its
+  `do` tree imports an LLM-backed primitive. The host can verify that from the compiled
+  components, so the mode is a per-entry-point property, not a global switch.
+- **Make more caches qualify.** When compiling, B can be asked to replace `lm`/`extract`
+  calls with plain code where the logic allows (parsing, arithmetic, lookups), and J
+  verifies the replacement against the same validation set. Entry points that still need a
+  model either stay in normal mode or are not served in this mode.
+- **Fallback chain.** The owner's version is deterministic → S. A middle tier is worth
+  keeping as an option: deterministic → normal ARC (embedding + T) → S. The middle tier
+  catches paraphrases of known questions at Haiku cost instead of Opus cost. Make the chain
+  configurable per deployment.
+- **Determinism needs a few guarantees.** No wall clock or randomness (already forbidden by
+  the sandbox), a fixed fuel limit, and fixed float behaviour (wasm floats are
+  deterministic apart from NaN bit patterns, which we can canonicalise). Same input → same
+  bytes out, which allows a test that replays inputs and compares outputs exactly.
+- **Correctness.** With no T, the only check at serve time is the I1 round-trip. That is
+  enough for extraction; program correctness still rests on build-time validation (Stage 1
+  and Stage 2), so this mode should only serve entry points that passed both.
+- **Packaging.** This is a natural target for the paper's "compilation" (ARCHITECTURE,
+  option 3): the deterministic subset can be linked into one native module or one wasm
+  component with no host model dependencies at all.
+- **Paper fidelity and measurement.** Separate mode, off for the paper-faithful evaluation.
+  Report coverage (share of traffic served deterministically), Savings× and accuracy
+  against normal mode on the same inputs.
+- **Where it would land.** M7 (Stretch, next to the existing "Compilation mode" item), after
+  I1. It depends on I1, on M5's invocation pipeline, and on M6's numbers.
