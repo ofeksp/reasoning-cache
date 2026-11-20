@@ -14,11 +14,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use kitoken::{Definition, InsertionPosition, Kitoken};
 use ort::session::Session;
 use ort::value::Tensor;
 use sha2::{Digest, Sha256};
-use tokenizers::TruncationParams;
-use tokenizers::pipeline::{EncodeOptions, Override, PipelineTokenizer};
 
 use crate::embedder::{EmbedError, Embedder, Embedding};
 
@@ -165,8 +164,7 @@ impl GemmaConfig {
 pub struct GemmaEmbedder {
     config: Arc<GemmaConfig>,
     purpose: EmbedPurpose,
-    tokenizer: PipelineTokenizer,
-    encode_options: Arc<EncodeOptions>,
+    tokenizer: Arc<TextTokenizer>,
     session: Arc<Mutex<Session>>,
 }
 
@@ -224,23 +222,13 @@ impl GemmaEmbedder {
             }
         }
 
-        let tokenizer = load_tokenizer(&dir.join(TOKENIZER_FILE)).map_err(EmbedError::backend)?;
-        // Truncate to `max_tokens`; pad by hand below (the attention mask marks padding).
-        let encode_options = EncodeOptions {
-            truncation: Override::With(TruncationParams {
-                max_length: config.max_tokens,
-                ..TruncationParams::default()
-            }),
-            padding: Override::Off,
-            ..EncodeOptions::default()
-        };
-
+        let tokenizer = TextTokenizer::load(&dir.join(TOKENIZER_FILE), config.max_tokens)
+            .map_err(EmbedError::backend)?;
         let session = load_session(&dir.join(MODEL_FILE), &config).map_err(EmbedError::backend)?;
         Ok(Self {
             purpose: config.purpose,
             config: Arc::new(config),
-            tokenizer,
-            encode_options: Arc::new(encode_options),
+            tokenizer: Arc::new(tokenizer),
             session: Arc::new(Mutex::new(session)),
         })
     }
@@ -276,7 +264,7 @@ impl Embedder for GemmaEmbedder {
             mask,
             batch,
             seq,
-        } = tokenize(&self.tokenizer, &self.encode_options, inputs)?;
+        } = self.tokenizer.tokenize(&inputs)?;
         let too_big = |_| EmbedError::backend("batch too large");
         let shape = [
             i64::try_from(batch).map_err(too_big)?,
@@ -325,53 +313,91 @@ struct Tokens {
     seq: usize,
 }
 
-/// Tokenizes `inputs` (special tokens added, truncated per `options`) and pads them
-/// to the longest one (pad id 0, mask 0).
-fn tokenize(
-    tokenizer: &PipelineTokenizer,
-    options: &EncodeOptions,
-    inputs: Vec<String>,
-) -> Result<Tokens, EmbedError> {
-    let count = inputs.len();
-    // The tokenizer's error may quote the input, so only the count is reported.
-    let encodings = tokenizer
-        .encode(inputs, options)
-        .wait()
-        .map_err(|_| EmbedError::backend(format!("tokenizing {count} texts failed")))?;
-    let batch = encodings.len();
-    let seq = encodings
-        .iter()
-        .map(tokenizers::pipeline::Encoding::len)
-        .max()
-        .unwrap_or(0)
-        .max(1);
-    let mut ids = vec![0_i64; batch * seq];
-    let mut mask = vec![0_i64; batch * seq];
-    for (row, enc) in encodings.iter().enumerate() {
-        // No attention mask means an unpadded encoding: every token is real.
-        let real = |col: usize| {
-            enc.attention_mask()
-                .and_then(|m| m.get(col))
-                .map_or(1, |&m| m)
-        };
-        for (col, token) in enc.ids().iter().enumerate() {
-            ids[row * seq + col] = i64::from(token.id());
-            mask[row * seq + col] = i64::from(real(col));
-        }
-    }
-    Ok(Tokens {
-        ids,
-        mask,
-        batch,
-        seq,
-    })
+/// A Hugging Face `tokenizer.json` tokenizer (via `kitoken`) plus the special tokens
+/// its `TemplateProcessing` post-processor puts around each text (Gemma: `<bos>` …
+/// `<eos>`), which `kitoken` reads but does not insert.
+#[derive(Debug)]
+struct TextTokenizer {
+    inner: Kitoken,
+    start: Vec<i64>,
+    end: Vec<i64>,
+    /// Maximum tokens per text, specials included.
+    max_tokens: usize,
 }
 
-/// Reads `tokenizer.json`, upgrading a pre-1.0 layout to the canonical form first.
-fn load_tokenizer(path: &Path) -> Result<PipelineTokenizer, String> {
-    let canonical = tokenizers::canonicalize_file(path)
-        .map_err(|e| format!("cannot read tokenizer {}: {e}", path.display()))?;
-    tokenizers::from_json(&canonical).map_err(|e| format!("cannot load tokenizer: {e}"))
+impl TextTokenizer {
+    fn load(path: &Path, max_tokens: usize) -> Result<Self, String> {
+        let def = Definition::from_tokenizers_file(path)
+            .map_err(|e| format!("cannot load tokenizer {}: {e}", path.display()))?;
+        let (mut start, mut end) = (Vec::new(), Vec::new());
+        for template in &def.config.templates {
+            let side = match template.position {
+                InsertionPosition::SequenceStart => &mut start,
+                InsertionPosition::SequenceEnd => &mut end,
+                _ => continue,
+            };
+            let special = def
+                .specials
+                .iter()
+                .find(|s| s.bytes == template.content.as_bytes());
+            let id = special.ok_or_else(|| {
+                format!(
+                    "tokenizer template names unknown special token {:?}",
+                    template.content
+                )
+            })?;
+            side.push(i64::from(id.id));
+        }
+        if max_tokens <= start.len() + end.len() {
+            return Err(format!("max_tokens {max_tokens} leaves no room for text"));
+        }
+        let inner =
+            Kitoken::from_definition(def).map_err(|e| format!("cannot load tokenizer: {e}"))?;
+        Ok(Self {
+            inner,
+            start,
+            end,
+            max_tokens,
+        })
+    }
+
+    /// Tokenizes each input as `start + text + end`, truncating the text (not the
+    /// specials) to `max_tokens`, and right-pads to the longest (pad id 0, mask 0).
+    /// Special-token strings inside the input are encoded as plain text.
+    fn tokenize(&self, inputs: &[String]) -> Result<Tokens, EmbedError> {
+        let room = self.max_tokens - self.start.len() - self.end.len();
+        let rows = inputs
+            .iter()
+            .map(|text| {
+                // The tokenizer's error may quote the input, so it is not passed on.
+                let ids = self.inner.encode(text, false).map_err(|_| {
+                    EmbedError::backend(format!("tokenizing {} texts failed", inputs.len()))
+                })?;
+                let body = ids.into_iter().take(room).map(i64::from);
+                Ok(self
+                    .start
+                    .iter()
+                    .copied()
+                    .chain(body)
+                    .chain(self.end.iter().copied())
+                    .collect())
+            })
+            .collect::<Result<Vec<Vec<i64>>, EmbedError>>()?;
+        let batch = rows.len();
+        let seq = rows.iter().map(Vec::len).max().unwrap_or(0).max(1);
+        let mut ids = vec![0_i64; batch * seq];
+        let mut mask = vec![0_i64; batch * seq];
+        for (r, row) in rows.iter().enumerate() {
+            ids[r * seq..r * seq + row.len()].copy_from_slice(row);
+            mask[r * seq..r * seq + row.len()].fill(1);
+        }
+        Ok(Tokens {
+            ids,
+            mask,
+            batch,
+            seq,
+        })
+    }
 }
 
 /// Initialises ONNX Runtime from the configured dylib and loads the model.
@@ -704,30 +730,30 @@ mod tests {
         let dir = temp_dir("tokenizer");
         let path = dir.join(TOKENIZER_FILE);
         std::fs::write(&path, TINY_TOKENIZER).unwrap();
-        let tokenizer = load_tokenizer(&path).unwrap();
-        let options = |max_length| EncodeOptions {
-            truncation: Override::With(TruncationParams {
-                max_length,
-                ..TruncationParams::default()
-            }),
-            padding: Override::Off,
-            ..EncodeOptions::default()
-        };
-        let texts = || vec!["ab".to_owned(), "a b a".to_owned()];
+        let texts = ["ab".to_owned(), "a b a".to_owned()];
 
-        let got = tokenize(&tokenizer, &options(16), texts()).unwrap();
+        let tokenizer = TextTokenizer::load(&path, 16).unwrap();
+        let got = tokenizer.tokenize(&texts).unwrap();
         assert_eq!((got.batch, got.seq), (2, 5));
         assert_eq!(got.ids, [3, 2, 4, 0, 0, 3, 0, 1, 0, 4]);
         assert_eq!(got.mask, [1, 1, 1, 0, 0, 1, 1, 1, 1, 1]);
 
-        // Truncation keeps the special tokens within `max_length`.
-        let got = tokenize(&tokenizer, &options(4), texts()).unwrap();
+        // Truncation keeps the special tokens within `max_tokens`.
+        let got = TextTokenizer::load(&path, 4)
+            .unwrap()
+            .tokenize(&texts)
+            .unwrap();
         assert_eq!(got.seq, 4);
         assert_eq!(&got.ids[4..], [3, 0, 1, 4]);
 
-        // A broken tokenizer file is an error, not a panic.
+        // A special-token string in user text is not turned into the control token.
+        let got = tokenizer.tokenize(&["<eos>ab".to_owned()]);
+        assert!(got.map_or(true, |t| t.ids.iter().filter(|&&id| id == 4).count() == 1));
+
+        // No room for text, or a broken tokenizer file: errors, not panics.
+        assert!(TextTokenizer::load(&path, 2).is_err());
         std::fs::write(&path, "{\"model\": 1}").unwrap();
-        assert!(load_tokenizer(&path).is_err());
+        assert!(TextTokenizer::load(&path, 16).is_err());
     }
 
     /// Model directory for the real-model test (`ARC_GEMMA_DIR`, default

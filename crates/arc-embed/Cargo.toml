@@ -9,16 +9,16 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+kitoken = { workspace = true, optional = true }
 ort = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 thiserror.workspace = true
-tokenizers = { workspace = true, optional = true }
 
 [features]
 default = []
 # EmbeddingGemma 2 backend via ONNX Runtime (D3, D21). Needs the ONNX Runtime shared
 # library at run time (not at build time).
-onnx = ["dep:ort", "dep:sha2", "dep:tokenizers"]
+onnx = ["dep:kitoken", "dep:ort", "dep:sha2"]
 
 [lints]
 workspace = true

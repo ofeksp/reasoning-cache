@@ -81,8 +81,10 @@ reuse-by-meaning property.
 - `ort` (2.0.0-rc.15, the only 2.x line) is built with `load-dynamic`: nothing is
   downloaded or linked at build time, and the ONNX Runtime shared library (>= 1.22) is
   loaded at run time from `GemmaConfig::ort_dylib`, `ORT_DYLIB_PATH`, or the loader path.
-  `tokenizers` is the 1.0 RC (read-only `PipelineTokenizer`; 0.23 pulls in the unmaintained
-  `paste`, RUSTSEC-2024-0436), with the pure-Rust `fancy-regex` backend and no C code.
+  `tokenizer.json` is read with `kitoken` (pure Rust, no network), not Hugging Face
+  `tokenizers`: 0.23 pulls in `paste` (RUSTSEC-2024-0436) and the 1.0 RC pulls in `fxhash`
+  (RUSTSEC-2025-0057), both unmaintained. `kitoken` does not insert the template's
+  special tokens, so `arc-embed` adds the `TemplateProcessing` start/end tokens itself.
 - Weights are fetched explicitly by `scripts/fetch-model.sh` into `models/` (gitignored),
   never by the library. Never commit them.
 - D21 sources: EmbeddingGemma 2 model card (<https://ai.google.dev/gemma/docs/embeddinggemma/model_card_2>):
