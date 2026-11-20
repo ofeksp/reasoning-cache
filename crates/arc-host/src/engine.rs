@@ -1,24 +1,117 @@
 //! The shared `wasmtime` engine (D25, D28).
 
+use std::time::Duration;
+
 use wasmtime::{Config, Engine, WasmFeatures};
 
 use crate::HostError;
 
-/// Host limits (D29). Every field is public and its [`Default`] is the D29 value; slices 02 and
-/// 03 add the remaining D29 limits.
+/// Host limits (D29). Every field is public and its [`Default`] is the D29 value.
+///
+/// The defaults are **uncalibrated** placeholders (D29): they bound a hostile guest, not a
+/// measured workload. [`HostConfig::validate`] rejects zeros; [`HostEngine::new`] calls it.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct HostConfig {
     /// Largest component accepted by [`crate::CacheModule::compile`], checked before parsing
     /// (D29 addition, default 16 MiB; a guest built from `guests/` is ~60–130 KiB).
     pub max_component_bytes: usize,
+    /// Fuel for one top-level invocation, shared by everything it runs (D29, default 100 M).
+    /// Running out is [`crate::ExecError::OutOfFuel`].
+    pub fuel_per_invocation: u64,
+    /// Period of the [`crate::Executor`]'s epoch ticker (D29, default 10 ms): how often the
+    /// guest-time budget is checked.
+    pub epoch_tick: Duration,
+    /// Wall time a guest may spend running its own code, excluding time spent inside host
+    /// imports (D29, default 5 s), so a slow host call (an LLM, later) does not by itself time
+    /// the guest out. Exceeding it is [`crate::ExecError::Timeout`]; it is checked once per
+    /// [`HostConfig::epoch_tick`].
+    pub guest_time_budget: Duration,
+    /// Largest size of each linear memory, enforced only by the store's limiter (D29, default
+    /// 64 MiB): a module may declare a larger maximum and still compile. Growing past it is
+    /// [`crate::ExecError::ResourceLimit`].
+    pub max_memory_bytes: usize,
+    /// Most core and component instances per store (D29, default 64).
+    pub max_instances: u32,
+    /// Most tables per store (D29 addition, default 64).
+    pub max_tables: u32,
+    /// Most elements per table (D29 addition, default 10 000).
+    pub max_table_elements: usize,
+    /// Largest JSON text a guest may pass to `store` (D26, D29, default 1 MiB), checked before
+    /// parsing. Over it, the guest gets `host-error::limit`.
+    pub max_json_bytes: usize,
+    /// Deepest nesting of arrays and objects in such JSON (D26, D29, default 64; at most
+    /// [`MAX_JSON_DEPTH_LIMIT`]), checked before parsing. Over it, the guest gets
+    /// `host-error::limit`.
+    pub max_json_depth: usize,
+    /// Largest guest text: a description, a query, a narration line (D29, default 64 KiB).
+    /// A guest's `Err` message is cut to this length.
+    pub max_text_bytes: usize,
+    /// Most narration entries per invocation (D29, default 4096).
+    pub max_narration_entries: usize,
+    /// Most narration bytes per invocation, summed over entries (D29, default 1 MiB).
+    pub max_narration_bytes: usize,
 }
+
+/// Largest accepted [`HostConfig::max_json_depth`]. `serde_json` refuses input nested 128 deep
+/// on its own, which would reach the guest as `invalid-json` instead of `limit`.
+pub const MAX_JSON_DEPTH_LIMIT: usize = 127;
 
 impl Default for HostConfig {
     fn default() -> Self {
         Self {
             max_component_bytes: 16 * 1024 * 1024,
+            fuel_per_invocation: 100_000_000,
+            epoch_tick: Duration::from_millis(10),
+            guest_time_budget: Duration::from_secs(5),
+            max_memory_bytes: 64 * 1024 * 1024,
+            max_instances: 64,
+            max_tables: 64,
+            max_table_elements: 10_000,
+            max_json_bytes: 1024 * 1024,
+            max_json_depth: 64,
+            max_text_bytes: 64 * 1024,
+            max_narration_entries: 4096,
+            max_narration_bytes: 1024 * 1024,
         }
+    }
+}
+
+impl HostConfig {
+    /// Checks the limits: none may be zero, and [`HostConfig::max_json_depth`] may not exceed
+    /// [`MAX_JSON_DEPTH_LIMIT`].
+    ///
+    /// # Errors
+    /// [`HostError::InvalidConfig`] naming the first offending field.
+    pub fn validate(&self) -> Result<(), HostError> {
+        let zero = [
+            ("max_component_bytes", self.max_component_bytes == 0),
+            ("fuel_per_invocation", self.fuel_per_invocation == 0),
+            ("epoch_tick", self.epoch_tick.is_zero()),
+            ("guest_time_budget", self.guest_time_budget.is_zero()),
+            ("max_memory_bytes", self.max_memory_bytes == 0),
+            ("max_instances", self.max_instances == 0),
+            ("max_tables", self.max_tables == 0),
+            ("max_table_elements", self.max_table_elements == 0),
+            ("max_json_bytes", self.max_json_bytes == 0),
+            ("max_json_depth", self.max_json_depth == 0),
+            ("max_text_bytes", self.max_text_bytes == 0),
+            ("max_narration_entries", self.max_narration_entries == 0),
+            ("max_narration_bytes", self.max_narration_bytes == 0),
+        ];
+        if let Some((field, _)) = zero.iter().find(|(_, is_zero)| *is_zero) {
+            return Err(HostError::InvalidConfig {
+                field,
+                problem: "must not be zero",
+            });
+        }
+        if self.max_json_depth > MAX_JSON_DEPTH_LIMIT {
+            return Err(HostError::InvalidConfig {
+                field: "max_json_depth",
+                problem: "must be at most 127 (serde_json's own nesting limit is 128)",
+            });
+        }
+        Ok(())
     }
 }
 
@@ -102,7 +195,12 @@ pub(crate) fn engine_config() -> Config {
 
 impl HostEngine {
     /// Creates the engine.
+    ///
+    /// # Errors
+    /// [`HostError::InvalidConfig`] if [`HostConfig::validate`] fails; [`HostError::Engine`]
+    /// if `wasmtime` rejects the engine configuration.
     pub fn new(config: &HostConfig) -> Result<Self, HostError> {
+        config.validate()?;
         let engine = Engine::new(&engine_config())
             .map_err(|e| HostError::Engine(e.into_boxed_dyn_error()))?;
         Ok(Self {

@@ -11,30 +11,40 @@
 //! [`SourceGate`] (D30) checks the one source file, which is built in a host-owned crate
 //! template with an isolated cargo (D35).
 //!
-//! This crate keeps `wasmtime` out of `arc-core` (D25). Running guests comes in later slices.
+//! [`Executor::invoke`] runs one compiled function against a `Context` (§2.1): it pushes a
+//! payload layer, wires `load`, `store` and `narrate`, enforces the D29 limits, returns the
+//! function's written set (D27) and its narration, and on any failure leaves the `Context` as it
+//! was (D31).
+//!
+//! This crate keeps `wasmtime` out of `arc-core` (D25).
 
 mod engine;
 mod error;
+mod exec;
 pub mod function_build;
 pub mod guest_build;
+mod imports;
 mod module;
 pub mod source_gate;
 #[cfg(test)]
 mod tests;
 
-pub use engine::{HostConfig, HostEngine};
-pub use error::{HostError, MAX_DISPLAYED_SOURCE_ERRORS, RegistryProblem};
+pub use engine::{HostConfig, HostEngine, MAX_JSON_DEPTH_LIMIT};
+pub use error::{ExecError, HostError, MAX_DISPLAYED_SOURCE_ERRORS, RegistryProblem};
+pub use exec::{Executor, Invocation};
 pub use function_build::{FunctionBuildConfig, build_function, build_function_with_config};
 pub use guest_build::{BuildOptions, build_guest};
+pub use imports::{ENTRY_FUNCTION, NarrationEntry};
 pub use module::{CacheModule, ComponentDigest};
 pub use source_gate::{SourceError, SourceGate, UnsafeExtension};
 
-/// Host bindings generated from `wit/arc-cache.wit` (world `semantic-function`, D26). Slice 02
-/// links them; until then nothing reads them.
-#[allow(dead_code, unreachable_pub)]
+/// Host bindings generated from `wit/arc-cache.wit` (world `semantic-function`, D26). Every
+/// import is `trappable`, so a host-side fault can abort the invocation (D31).
+#[allow(dead_code, unreachable_pub, missing_debug_implementations)]
 pub(crate) mod bindings {
     wasmtime::component::bindgen!({
         path: "../../wit",
         world: "semantic-function",
+        imports: { default: trappable },
     });
 }

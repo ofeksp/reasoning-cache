@@ -70,9 +70,12 @@ dependencies = [
 name = "arc-host"
 version = "0.1.0"
 dependencies = [
+ "arc-core",
+ "arc-embed",
  "hex",
  "proc-macro2",
  "rustix",
+ "serde_json",
  "sha2 0.11.1",
  "syn 3.0.10",
  "tempfile",
