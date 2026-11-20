@@ -62,12 +62,17 @@ if extraction is treated as part of the program), falls back to S.
 same output every time (reproducible, testable), and works offline. Agentic workflows that
 repeat the same question shape are exactly where this pays off.
 
+**Owner's decisions (2026-11-20).**
+- The embedding model stays: it runs locally on the CPU, so "no model" means no LLM calls.
+  It is used only to search for the right program (routing), never inside the programs.
+- A configurable middle fallback tier is wanted: deterministic → normal ARC (embedding + T)
+  → S, with the chain set per deployment.
+
 **Manager's notes (refinements).**
 - **What "no model" has to cover.** Today a hit can use a model in three places:
-  1. routing (IS1): embedding similarity against entry points. EmbeddingGemma is local and
-     deterministic but still a model. In this mode, route by exact-format match instead: the
-     I1 patterns of all entry points act as the router, and the embedding is used only to
-     log near-misses, or not at all;
+  1. routing (IS1): embedding similarity against entry points. Stays (owner's decision):
+     EmbeddingGemma is local, cheap and deterministic. The I1 exact-format patterns can still
+     be tried first as a shortcut;
   2. extraction: T, replaced by I1's regex with the round-trip check;
   3. inside the program: the LLM-backed primitives (`lm`, `extract`, `convert`/`smart_convert`).
 - **Deciding which caches qualify is checkable, not a guess.** Our sandbox already has an
@@ -78,10 +83,14 @@ repeat the same question shape are exactly where this pays off.
   calls with plain code where the logic allows (parsing, arithmetic, lookups), and J
   verifies the replacement against the same validation set. Entry points that still need a
   model either stay in normal mode or are not served in this mode.
-- **Fallback chain.** The owner's version is deterministic → S. A middle tier is worth
-  keeping as an option: deterministic → normal ARC (embedding + T) → S. The middle tier
-  catches paraphrases of known questions at Haiku cost instead of Opus cost. Make the chain
-  configurable per deployment.
+- **Fallback chain (decided: configurable).** Default deterministic → normal ARC
+  (embedding + T) → S. The middle tier catches paraphrases of known questions at Haiku cost
+  instead of Opus cost; a deployment can drop it to get deterministic → S.
+- **Embeddings inside programs.** Today `do` and `load` resolve a callee by its description,
+  which uses the embedding at run time. To keep embeddings out of the programs, the compiled
+  deterministic form binds every `do`/`load` target at compile time (description → concrete
+  function, checked once), which is what the paper's compilation step does anyway. A program
+  whose callee can't be bound statically doesn't qualify for this mode.
 - **Determinism needs a few guarantees.** No wall clock or randomness (already forbidden by
   the sandbox), a fixed fuel limit, and fixed float behaviour (wasm floats are
   deterministic apart from NaN bit patterns, which we can canonicalise). Same input → same
