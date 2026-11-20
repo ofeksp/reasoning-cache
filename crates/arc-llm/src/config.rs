@@ -116,7 +116,7 @@ impl RoleConfig {
         }
         Ok(MessagesRequest {
             model: self.model.clone(),
-            max_tokens: self.max_tokens.get(),
+            max_tokens: self.max_tokens,
             messages,
             system: (!system.is_empty()).then_some(system),
             thinking: Some(Thinking::Adaptive {

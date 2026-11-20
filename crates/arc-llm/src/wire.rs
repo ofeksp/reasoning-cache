@@ -6,7 +6,9 @@
 //! adaptive thinking + `effort` (D9).
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use std::num::NonZeroU32;
+
+use serde_json::{Map, Value};
 
 use crate::transport::{RawReply, TransportError};
 
@@ -15,8 +17,8 @@ use crate::transport::{RawReply, TransportError};
 pub struct MessagesRequest {
     /// Model ID, e.g. `claude-opus-5-5`.
     pub model: String,
-    /// Output token cap (thinking included).
-    pub max_tokens: u32,
+    /// Output token cap (thinking included). Never 0; serialises as a plain number.
+    pub max_tokens: NonZeroU32,
     /// Conversation turns.
     pub messages: Vec<Message>,
     /// System prompt as text blocks.
@@ -238,13 +240,18 @@ pub enum InputBlock {
         /// Opaque data.
         data: String,
     },
-    /// A response block echoed verbatim (`fallback` markers, unknown types).
+    /// A response block echoed verbatim (`fallback` markers, unknown types). It serialises
+    /// through [`ContentBlock`]'s own `Serialize`, so it is exactly what was received
+    /// (unmodelled fallback fields included). Build arbitrary JSON with
+    /// `Raw(ContentBlock::Unknown(value))`.
     #[serde(untagged)]
-    Raw(Value),
+    Raw(ContentBlock),
 }
 
-/// Response body of `POST /v1/messages`. Lossless: fields not modelled here are kept in
-/// [`MessagesResponse::extra`], so serialising gives back the JSON that was received.
+/// Response body of `POST /v1/messages`. Unmodelled top-level, `usage`, iteration and
+/// fallback-block fields are kept in `extra` maps and re-serialise unchanged; unmodelled
+/// fields of known `text` / `thinking` / `redacted_thinking` blocks are **dropped**. The
+/// faithful record for replay is the raw [`RawReply::body`], not this type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessagesResponse {
     /// Message ID.
@@ -302,6 +309,9 @@ pub struct ServedUsage {
 
 /// Decode only `model` and `usage` from a 2xx body, ignoring everything else. Lets the
 /// budget guard settle a paid call whose full [`decode_response`] failed.
+///
+/// Pass the full [`RawReply::body`], **never** [`TransportError::Decode`]'s `body`: that one
+/// is truncated, and `usage` comes after `content`, so it is likely cut off.
 pub fn usage_from_body(body: &str) -> Option<ServedUsage> {
     serde_json::from_str(body).ok()
 }
@@ -361,14 +371,13 @@ impl Serialize for ContentBlock {
 impl<'de> Deserialize<'de> for ContentBlock {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = Value::deserialize(d)?;
-        let known = v
-            .get("type")
-            .and_then(Value::as_str)
-            .is_some_and(|t| KNOWN_BLOCKS.contains(&t));
-        if known {
-            ContentBlock::deserialize(v).map_err(serde::de::Error::custom)
-        } else {
-            Ok(ContentBlock::Unknown(v))
+        match v.get("type").and_then(Value::as_str) {
+            Some(t) if KNOWN_BLOCKS.contains(&t) => {
+                let t = t.to_owned();
+                ContentBlock::deserialize(v)
+                    .map_err(|e| serde::de::Error::custom(format!("{t} block: {e}")))
+            }
+            _ => Ok(ContentBlock::Unknown(v)),
         }
     }
 }
@@ -391,20 +400,9 @@ impl ContentBlock {
                 signature,
             },
             ContentBlock::RedactedThinking { data } => InputBlock::RedactedThinking { data },
-            ContentBlock::Fallback { from, to, trigger } => {
-                let mut t = Map::new();
-                t.insert("type".into(), Value::String(trigger.kind));
-                if let Some(c) = trigger.category {
-                    t.insert("category".into(), Value::String(c));
-                }
-                InputBlock::Raw(json!({
-                    "type": "fallback",
-                    "from": {"model": from.model},
-                    "to": {"model": to.model},
-                    "trigger": t,
-                }))
+            raw @ (ContentBlock::Fallback { .. } | ContentBlock::Unknown(_)) => {
+                InputBlock::Raw(raw)
             }
-            ContentBlock::Unknown(v) => InputBlock::Raw(v),
         }
     }
 
@@ -419,6 +417,9 @@ impl ContentBlock {
 pub struct ModelRef {
     /// Model ID.
     pub model: String,
+    /// Unmodelled fields, kept so the block is echoed exactly.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// Why a fallback fired.
@@ -430,6 +431,9 @@ pub struct FallbackTrigger {
     /// Optional category.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
+    /// Unmodelled fields, kept so the block is echoed exactly.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// Why generation stopped. Unknown values are kept in [`StopReason::Other`].
@@ -532,6 +536,12 @@ impl Usage {
     pub fn cache_read_tokens(&self) -> u64 {
         self.cache_read_input_tokens.unwrap_or(0)
     }
+    /// Cache writes as `(5m, 1h)` for pricing. If `cache_creation` is present its two
+    /// fields are used (they win over the total); otherwise all of
+    /// [`Usage::cache_write_tokens`] counts at the 1h rate (conservative, spec 02).
+    pub fn cache_write_split(&self) -> (u64, u64) {
+        write_split(self.cache_creation, self.cache_write_tokens())
+    }
 }
 
 /// Cache writes split by TTL. Both fields are always present when the object is.
@@ -561,6 +571,12 @@ pub struct UsageIteration {
     /// Tokens read from the cache, as sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_input_tokens: Option<u64>,
+    /// Cache writes split by TTL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation: Option<CacheCreation>,
+    /// Fields this crate does not model.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 impl UsageIteration {
@@ -572,6 +588,18 @@ impl UsageIteration {
     pub fn cache_read_tokens(&self) -> u64 {
         self.cache_read_input_tokens.unwrap_or(0)
     }
+    /// Cache writes as `(5m, 1h)`; see [`Usage::cache_write_split`].
+    pub fn cache_write_split(&self) -> (u64, u64) {
+        write_split(self.cache_creation, self.cache_write_tokens())
+    }
+}
+
+/// `(5m, 1h)` cache-write tokens. The `cache_creation` breakdown wins over the total; with
+/// no breakdown everything counts at the dearer 1h rate (conservative, spec 02).
+fn write_split(breakdown: Option<CacheCreation>, total: u64) -> (u64, u64) {
+    breakdown.map_or((0, total), |c| {
+        (c.ephemeral_5m_input_tokens, c.ephemeral_1h_input_tokens)
+    })
 }
 
 /// Kind of a usage iteration. Unknown values are kept in [`IterationKind::Other`].

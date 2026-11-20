@@ -53,6 +53,7 @@ invocation cost.
 | D18 | Budget ledger is append-only JSONL with reserve → settle/release entries under an OS file lock; an unsettled reservation counts at its estimate, a corrupt ledger fails closed. `ARC_BUDGET_USD` has no library default: live clients refuse to start without it | proposed |
 | D19 | M2 client is non-streaming (default `max_tokens` 16000 for S/B/G/J, 2048 for T, 600 s timeout); streaming is a follow-up if B needs larger outputs | proposed |
 | D20 | S's "transcript" that B decomposes (§2.2.1) is S's **visible written solution**, not its thinking: Opus 5.5 never returns raw thinking (blocks are omitted or summarized). S's prompt asks for complete step-by-step working and the final answer in the visible output; B never receives or asks for thinking content | proposed |
+| D22 | Anthropic wire types are hand-written; no community crate covers current cost fields (`iterations`, cache-write split, `stop_details`) or is usable types-only (evaluated 2026-11-20: threatflux-anthropic-sdk 0.6.0, adk-anthropic 2.3.0, claudius 0.33.0). Re-evaluate if an official Rust SDK ships | decided |
 
 ### D5: executing LLM-generated Rust
 The paper's caches are Python, loaded and run dynamically. With Rust there are three

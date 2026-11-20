@@ -410,3 +410,89 @@ fn error_body_deserialises() {
         Some("req_011CSHoEeqs5C35K2UUqR7Fy")
     );
 }
+
+fn usage(v: Value) -> Usage {
+    serde_json::from_value(v).unwrap()
+}
+
+#[test]
+fn cache_write_split_prefers_breakdown_and_defaults_to_1h() {
+    // Breakdown present: it is used as-is.
+    assert_eq!(
+        fixture("thinking_text").usage.cache_write_split(),
+        (0, 2048)
+    );
+    let u = usage(json!({"input_tokens": 1, "output_tokens": 1,
+        "cache_creation_input_tokens": 30,
+        "cache_creation": {"ephemeral_5m_input_tokens": 10, "ephemeral_1h_input_tokens": 20}}));
+    assert_eq!(u.cache_write_split(), (10, 20));
+
+    // Breakdown absent: everything is billed at the (dearer) 1h rate.
+    let u =
+        usage(json!({"input_tokens": 1, "output_tokens": 1, "cache_creation_input_tokens": 70}));
+    assert_eq!(u.cache_write_split(), (0, 70));
+    assert_eq!(fixture("text").usage.cache_write_split(), (0, 0));
+
+    // Both present but disagreeing: the breakdown wins over the total.
+    let u = usage(json!({"input_tokens": 1, "output_tokens": 1,
+        "cache_creation_input_tokens": 999,
+        "cache_creation": {"ephemeral_5m_input_tokens": 3, "ephemeral_1h_input_tokens": 4}}));
+    assert_eq!(u.cache_write_split(), (3, 4));
+}
+
+#[test]
+fn iteration_cache_write_split_and_extra_fields() {
+    let with = json!({"type": "message", "model": "m", "input_tokens": 1, "output_tokens": 1,
+        "cache_creation_input_tokens": 9,
+        "cache_creation": {"ephemeral_5m_input_tokens": 5, "ephemeral_1h_input_tokens": 4},
+        "service_tier": "standard"});
+    let it: UsageIteration = serde_json::from_value(with.clone()).unwrap();
+    assert_eq!(it.cache_write_split(), (5, 4));
+    assert_eq!(it.extra["service_tier"], json!("standard"));
+    assert_eq!(serde_json::to_value(&it).unwrap(), with);
+
+    let without = json!({"type": "message", "model": "m", "input_tokens": 1, "output_tokens": 1,
+        "cache_creation_input_tokens": 9});
+    let it: UsageIteration = serde_json::from_value(without).unwrap();
+    assert_eq!(it.cache_write_split(), (0, 9));
+}
+
+#[test]
+fn fallback_echo_keeps_unmodelled_fields() {
+    let block = json!({
+        "type": "fallback",
+        "from": {"model": "claude-opus-5-5", "region": "us"},
+        "to": {"model": "claude-sonnet-5"},
+        "trigger": {"type": "refusal", "category": "cyber", "classifier": "v3"}
+    });
+    let parsed: ContentBlock = serde_json::from_value(block.clone()).unwrap();
+    assert!(matches!(parsed, ContentBlock::Fallback { .. }));
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), block);
+    assert_eq!(canon(&parsed.into_input()), canon(&block));
+}
+
+#[test]
+fn decode_error_names_the_block_type() {
+    let bad = raw("thinking_text").replace(r#""data": "#, r#""dta": "#);
+    let Err(TransportError::Decode { message, .. }) = decode_response(&RawReply { body: bad })
+    else {
+        unreachable!("expected decode error");
+    };
+    assert!(
+        message.starts_with("redacted_thinking block: "),
+        "{message}"
+    );
+    assert!(message.contains("`data`"), "{message}");
+}
+
+#[test]
+fn request_max_tokens_is_nonzero_and_serialises_as_a_number() {
+    let req = RoleConfig::default_for(Role::Target)
+        .request(vec![], vec![Message::user("x")])
+        .unwrap();
+    assert_eq!(req.max_tokens.get(), 2048);
+    assert_eq!(
+        serde_json::to_value(&req).unwrap()["max_tokens"],
+        json!(2048)
+    );
+}
