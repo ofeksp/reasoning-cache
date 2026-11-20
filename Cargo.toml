@@ -14,6 +14,7 @@ repository = "https://github.com/ofeksp/reasoning-cache"
 # All dependencies (internal and external) are declared here so versions stay
 # in one place; member crates use `foo.workspace = true`. Cargo warns about
 # unused entries, so add an internal crate here only once something uses it.
+arc-embed = { path = "crates/arc-embed" }
 arc-llm = { path = "crates/arc-llm" }
 thiserror = "2"
 
