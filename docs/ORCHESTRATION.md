@@ -102,6 +102,15 @@ through. CI plus branch protection are the hard backstop.
   the manager archives that session and starts a fresh lead from the milestone's latest
   handoff. A lead whose context is still large mid-slice says so, writes an interim handoff and
   asks to rotate. Rotation is cheap because the handoff, the spec and the PR hold the state.
+- **How to rotate when the user is away.** The app refuses to *start* a session on a turn that
+  another session's message triggered while the user is on Remote Control, and "ready to rotate"
+  always arrives that way. So the manager rotates in this order: (1) **clear** the idle lead
+  session (`clear_session`, same folder and settings, empty context), then send it the next
+  slice's brief by session message; (2) if clearing is refused, start a new lead session and
+  archive the old one; (3) if that is refused too, the old lead continues with the next slice
+  after writing its handoff (a second slice is acceptable; a third is not), and the manager
+  rotates on the next user turn. Leads make sure no subagent is still running before saying
+  "ready to rotate", so the session is idle.
 - **Keep reports out of the lead's context.** Reviewers post their full report as a PR comment
   and return only a short summary (see below). Implementers put details in the PR description
   and return a short summary. Leads don't paste diffs, CI logs or whole files into their own
