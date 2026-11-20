@@ -31,6 +31,10 @@ Last updated: 2026-11-20 (main at `24c698d`).
 One lead session per slice (`docs/ORCHESTRATION.md`, PR #37). M3 rotated to `m3-lead-01b` after
 slice 01. The M2 lead is finished; archive it.
 
+## Owner's ideas
+Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user
+mentions them.
+
 ## Waiting on the user
 The queue of record is `docs/owner-questions.md`; this list is a summary.
 - **API credits:** the user expects Claude API credits about 7 days after 2026-11-20 (Ultra
