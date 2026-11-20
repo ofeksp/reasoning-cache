@@ -1,8 +1,16 @@
 //! Embeddings and vector search for ARC.
 //!
 //! The paper uses EmbeddingGemma (768-dim) with a FAISS flat index on CPU.
-//! This crate will host an `Embedder` trait, an EmbeddingGemma 2 backend
-//! running in-process via ONNX Runtime, and a flat cosine index.
+//! This crate hosts the [`Embedder`] trait and unit-length [`Embedding`] type
+//! (§2.1, §3.4; Decision D10), a deterministic [`FakeEmbedder`] for tests, and will
+//! host an EmbeddingGemma 2 backend running in-process via ONNX Runtime (M2) and a
+//! flat cosine index.
+
+mod embedder;
+mod fake;
+
+pub use embedder::{EmbedError, Embedder, Embedding};
+pub use fake::FakeEmbedder;
 
 /// Full output dimension of EmbeddingGemma 2. It supports Matryoshka
 /// truncation to 512/256/128 as well.
@@ -12,6 +20,10 @@ pub const EMBEDDING_DIM: usize = 768;
 ///
 /// Returns `None` if the lengths differ, either vector is empty, or either
 /// vector has zero norm.
+///
+/// This is for raw slices. Code that works with indexed or embedded vectors
+/// should use [`Embedding::dot`], which relies on the unit-norm invariant and
+/// checks dimensions.
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> Option<f32> {
     if a.len() != b.len() || a.is_empty() {
         return None;

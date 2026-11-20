@@ -15,6 +15,7 @@ repository = "https://github.com/ofeksp/reasoning-cache"
 # in one place; member crates use `foo.workspace = true`. Cargo warns about
 # unused entries, so add an internal crate here only once something uses it.
 arc-llm = { path = "crates/arc-llm" }
+thiserror = "2"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
