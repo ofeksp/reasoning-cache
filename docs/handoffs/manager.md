@@ -30,6 +30,7 @@ Last updated: 2026-11-20 (main at `24c698d`).
 | Embedding-model evaluation | done 2026-11-20; recommended candle + EmbeddingGemma v1, runner-up Qwen3-Embedding-0.6B; the user picked EmbeddingGemma v1 + candle (D33). Implementation is an M5 slice | compare EmbeddingGemma 2 / EmbeddingGemma v1 (the paper's) / 3–4 small alternatives, plus `candle` (pure Rust, safetensors) vs the current ONNX backend. The user prefers the latest model but is open to others. Verify key claims, then give the user a recommendation and a runner-up. If the result was lost, re-run it |
 
 ## Waiting on the user
+The queue of record is `docs/owner-questions.md`; this list is a summary.
 - **API credits:** the user expects Claude API credits about 7 days after 2026-11-20 (Ultra
   plan). Nothing needs them before M5. Don't use OpenAI credits (decided). If credits are still
   missing when M4 is done, suggest buying a small amount then.

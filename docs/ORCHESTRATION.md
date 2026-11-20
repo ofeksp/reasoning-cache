@@ -70,6 +70,20 @@ through. CI plus branch protection are the hard backstop.
   handoff.
 - Escalates to you: any "open" decision in ARCHITECTURE.md, cross-milestone design changes,
   anything that would spend API money.
+- **Owner questions** go to `docs/owner-questions.md`, not only to chat, because the user is not
+  always available. Reversible decisions inside the rules are made provisionally and logged
+  there; hard ones get research from a lead or subagent first. The file lists what must always
+  wait for the user (spend, credentials, terms, big downloads, weakening safety rules).
+- **Checkpoints, so the manager can be compacted or cleared.** At every natural pause (a merge,
+  a decision, a lead report that changes state) the manager makes sure everything that exists
+  only in its conversation is in the repo: `docs/handoffs/manager.md`, `docs/owner-questions.md`,
+  `PLAN.md`, `ARCHITECTURE.md`. Once those are merged to `main` (handoff-only PRs merge on green
+  CI), the manager ends its message with "Safe to compact." The user aims to keep the
+  manager's context under ~40%; the manager cannot see that percentage, so it checkpoints often
+  rather than waiting to be asked. After a compact or clear, the manager rereads
+  `docs/handoffs/manager.md` and `docs/owner-questions.md` first.
+- **Orchestration notes:** anything that worked badly or well about this setup goes to
+  `docs/orchestration-notes.md` for a later review with the user.
 
 ### Lead (teammate, one per milestone, replaceable)
 - Splits the milestone into slices (one PR each, ~≤400 changed lines, independently
