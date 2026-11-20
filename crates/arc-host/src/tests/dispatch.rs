@@ -548,8 +548,11 @@ fn do_callee_handles_are_freed_when_it_returns() {
 fn outputs_load_does_not_reembed() {
     let f = script_fixture(&HostConfig::default());
     let callee = json!([{"store": ["the doubled number", 14]}]);
-    f.script(&json!([do_script(&callee), {"outputs_load": [0, "doubled"]}]))
+    let inv = f
+        .script(&json!([do_script(&callee), {"outputs_load": [0, "doubled"]}]))
         .unwrap();
+    // The loaded value itself (the script stores it as "loaded: <query>").
+    assert_eq!(inv.outputs, outputs(&[("loaded: doubled", json!(14))]));
     let texts = f.embedder.texts.lock().unwrap().clone();
     let count = |t: &str| texts.iter().filter(|x| *x == t).count();
     // The callee's store embedded its description once; `outputs.load` embedded only the
@@ -611,4 +614,256 @@ fn outputs_resource_has_its_own_host_type() {
     assert_eq!(outputs, ResourceType::host::<OutputsRep>());
     assert_eq!(stub, ResourceType::host::<()>());
     assert_ne!(outputs, stub, "a WASI stub handle must not pass as outputs");
+}
+
+#[test]
+fn outputs_load_misses_and_searches_only_the_outputs_layer() {
+    let f = script_fixture(&HostConfig::default());
+    // The caller's own layer has an exact match; the callee's outputs have nothing close.
+    let callee = json!([{"store": ["an unrelated fact", 1]}]);
+    let inv = f
+        .script(&json!([
+            {"store": ["the doubled number", 99]},
+            do_script(&callee),
+            {"outputs_load": [0, "the doubled number"]},
+        ]))
+        .unwrap();
+    assert_eq!(
+        inv.outputs,
+        outputs(&[
+            ("the doubled number", json!(99)),
+            ("missed: the doubled number", Value::Null),
+        ])
+    );
+}
+
+#[test]
+fn do_total_memory_is_summed_across_the_do_tree() {
+    // Every instance stays far under its own 64 MiB cap (about 21 MiB each), but three nested
+    // instances together exceed the 48 MiB store-wide cap. Mutation check: with
+    // `total = desired` in `Limiter::memory_growing` (no cross-instance sum) this tree
+    // succeeds and the test fails.
+    let mut config = HostConfig::default();
+    config.max_total_memory_bytes = 48 * 1024 * 1024;
+    assert_eq!(config.max_memory_bytes, 64 * 1024 * 1024);
+    let f = script_fixture(&config);
+    let alloc = json!({"alloc": 20});
+    // One instance alone fits.
+    f.script(&json!([alloc])).unwrap();
+    let leaf = json!([alloc]);
+    let middle = json!([alloc, do_script(&leaf)]);
+    assert_eq!(
+        f.script(&json!([alloc, do_script(&middle)])).unwrap_err(),
+        ExecError::ResourceLimit("total linear memory")
+    );
+}
+
+#[test]
+fn outputs_to_json_loop_hits_the_returned_bytes_cap() {
+    // A ~900 KB output; each `to-json` copy is charged to the default 64 MiB budget, so the
+    // loop is refused after ~70 copies instead of running 100 000 host copies.
+    let config = HostConfig::default();
+    assert_eq!(config.max_returned_bytes, 64 * 1024 * 1024);
+    let f = script_fixture(&config);
+    let callee = json!([{"store": ["big", "x".repeat(900_000)]}]);
+    let msg = guest_err(f.script(&json!([
+        do_script(&callee),
+        {"repeat": [100_000, {"to_json": 0}]},
+    ])));
+    let rep: u32 = msg
+        .strip_prefix("op 1.")
+        .and_then(|m| m.strip_suffix(": limit"))
+        .unwrap_or_else(|| panic!("{msg}"))
+        .parse()
+        .unwrap();
+    assert!((50..100).contains(&rep), "{rep}");
+}
+
+#[test]
+fn load_and_get_count_returned_bytes() {
+    // The entry script's own `load` of "the script" returns `[]`, 2 bytes.
+    let mut config = HostConfig::default();
+    config.max_returned_bytes = 1;
+    let msg = guest_err(script_fixture(&config).script(&json!([])));
+    assert!(msg.starts_with("host error: limit exceeded"), "{msg}");
+    // `get`: the two script loads return at most twice the entry script's text; a 1 002-byte
+    // value then fits once, not twice.
+    let callee = json!([{"store": ["v", "x".repeat(1000)]}]);
+    let ops = json!([do_script(&callee), {"repeat": [2, {"get": [0, "v"]}]}]);
+    let loads = ops.to_string().len() * 2;
+    config.max_returned_bytes = loads + 1002 + 500;
+    assert_eq!(
+        guest_err(script_fixture(&config).script(&ops)),
+        "op 1.1: limit"
+    );
+}
+
+#[test]
+fn do_checks_outputs_handles_before_running_the_callee() {
+    let mut config = HostConfig::default();
+    config.max_outputs_handles = 1;
+    let f = script_fixture(&config);
+    let ops = json!([do_script(&json!([])), do_script(&json!([]))]);
+    assert_eq!(guest_err(f.script(&ops)), "op 1: limit");
+    // "the script" is embedded for the entry payload, the entry's load, and the first `do`'s
+    // payload key and callee load: 4. A second callee that ran would add 2 more.
+    let texts = f.embedder.texts.lock().unwrap().clone();
+    let count = texts.iter().filter(|t| *t == "the script").count();
+    assert_eq!(count, 4, "{texts:?}");
+}
+
+#[test]
+fn registry_with_another_threshold_is_refused() {
+    let f = script_fixture(&HostConfig::default());
+    let mut other = HostConfig::default();
+    other.do_min_score = 0.3;
+    let registry = Arc::new(FunctionRegistry::new(f.embedder.clone(), &other).unwrap());
+    let module = f.module("echo");
+    let (mut ctx, frame, root) = two_layer_ctx_with(f.embedder.clone());
+    let outer = entries(&ctx);
+    let err = f
+        .exec
+        .invoke(&mut ctx, &registry, &module, &Outputs::new())
+        .unwrap_err();
+    assert_eq!(err, ExecError::RegistryThreshold);
+    assert_ctx_unchanged(ctx, frame, &root, &outer, &err);
+}
+
+#[test]
+fn call_checks_the_description_length_before_embedding() {
+    let mut config = HostConfig::default();
+    config.max_text_bytes = 100;
+    let f = Fixture::new(&config, &[("double the given number", "double")]);
+    let (mut ctx, _frame, _) = two_layer_ctx_with(f.embedder.clone());
+    let before = f.embedder.calls.load(Ordering::SeqCst);
+    assert_eq!(
+        f.exec
+            .call(&mut ctx, &f.registry, &"d".repeat(101), &Outputs::new())
+            .unwrap_err(),
+        ExecError::DescriptionTooLong { len: 101, max: 100 }
+    );
+    assert_eq!(f.embedder.calls.load(Ordering::SeqCst), before);
+}
+
+#[test]
+fn do_shared_counters_narration_bytes() {
+    // Each entry counts its text (100) plus the function description: "<entry>" (7) for the
+    // caller, "run a script" (12) for the callee. Caller 2 x 107 = 214; the callee's first
+    // 112 makes 326, its second 438 > 400.
+    let mut config = HostConfig::default();
+    config.max_narration_bytes = 400;
+    let narrations = json!({"repeat": [2, {"narrate": "x".repeat(100)}]});
+    assert_shared(
+        &config,
+        &narrations,
+        &narrations,
+        false,
+        "op 1: callee-failed(op 0.1: limit)",
+    );
+}
+
+#[test]
+fn do_guest_time_is_shared() {
+    // Caller and callee each spin for about `d`; the budget is 1.5 d, so either alone fits
+    // and both together time out.
+    let mut config = HostConfig::default();
+    config.fuel_per_invocation = 1_000_000_000_000;
+    config.guest_time_budget = std::time::Duration::from_secs(60);
+    let f = script_fixture(&config);
+    let module = f.module("script");
+    let time = |ops: &Value| {
+        let (mut ctx, _frame, _) = two_layer_ctx_with(f.embedder.clone());
+        let start = std::time::Instant::now();
+        let result = f.exec.invoke(
+            &mut ctx,
+            &f.registry,
+            &module,
+            &outputs(&[("the script", ops.clone())]),
+        );
+        result.unwrap();
+        start.elapsed()
+    };
+    let probe = 20_000_000u64;
+    let d0 = time(&json!([{"spin": probe}]));
+    let n = probe * 800 / u64::try_from(d0.as_millis().max(1)).unwrap();
+    let spin = json!({"spin": n});
+    let d = time(&json!([spin]));
+
+    config.guest_time_budget = d * 3 / 2;
+    let f = script_fixture(&config);
+    f.script(&json!([spin])).expect("one spin fits the budget");
+    assert_eq!(
+        f.script(&json!([spin, do_script(&json!([spin]))]))
+            .unwrap_err(),
+        ExecError::Timeout
+    );
+}
+
+#[test]
+fn do_over_long_description_is_limit() {
+    let mut config = HostConfig::default();
+    config.max_text_bytes = 1000;
+    let f = script_fixture(&config);
+    assert_eq!(
+        guest_err(f.script(&json!([{"do": ["d".repeat(1001), {}]}]))),
+        "op 0: limit"
+    );
+}
+
+#[test]
+fn do_with_an_empty_registry_is_not_found() {
+    let f = Fixture::new(&HostConfig::default(), &[]);
+    assert!(f.registry.is_empty());
+    let inv = f.run("try-unrelated", &Outputs::new()).unwrap();
+    assert_eq!(
+        inv.outputs,
+        outputs(&[("the do result", json!("not-found: zebra xylophone quartz"))])
+    );
+}
+
+#[test]
+fn many_descriptions_map_to_one_module() {
+    // D13: distinct descriptions may share one module; each resolves under its own label.
+    let config = HostConfig::default();
+    let f = Fixture::new(&config, &[]);
+    let double = Arc::new(f.module("double"));
+    let mut registry = FunctionRegistry::new(f.embedder.clone(), &config).unwrap();
+    registry
+        .register("double the given number", Arc::clone(&double))
+        .unwrap();
+    registry
+        .register("multiply a value by two", Arc::clone(&double))
+        .unwrap();
+    let registry = Arc::new(registry);
+    for label in ["double the given number", "multiply a value by two"] {
+        let (mut ctx, _frame, _) = two_layer_ctx_with(f.embedder.clone());
+        let inv = f
+            .exec
+            .call(
+                &mut ctx,
+                &registry,
+                label,
+                &outputs(&[("the number", json!(3))]),
+            )
+            .unwrap();
+        assert_eq!(inv.outputs, outputs(&[("the doubled number", json!(6))]));
+        assert_eq!(inv.narration, [entry(0, label, "doubling 3")]);
+    }
+}
+
+#[test]
+fn do_exits_a_trapped_callee_frame_itself() {
+    // The executor's `Restore` exits its payload frame, which would also pop a callee layer
+    // left behind; the hook shows `do` had already popped it.
+    let mut config = HostConfig::default();
+    config.fuel_per_invocation = 20_000_000;
+    let mut f = Fixture::new(&config, &[("spin forever", "spin")]);
+    let depth = Arc::new(Mutex::new(None));
+    f.exec.hooks.restore_depth = Arc::clone(&depth);
+    assert_eq!(
+        f.run("call-spin", &Outputs::new()).unwrap_err(),
+        ExecError::OutOfFuel
+    );
+    // Two context layers plus the entry function's payload layer; the callee's is gone.
+    assert_eq!(*depth.lock().unwrap(), Some(3));
 }

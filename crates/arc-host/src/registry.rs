@@ -57,6 +57,14 @@ impl FunctionRegistry {
         self.inner.resolve(query)
     }
 
+    /// The inclusive threshold [`FunctionRegistry::resolve`] applies: the
+    /// [`HostConfig::do_min_score`] it was created with. The executor refuses a registry
+    /// whose threshold differs from its own config (`ExecError::RegistryThreshold`), so the
+    /// config is the single source of truth.
+    pub fn min_score(&self) -> f32 {
+        self.inner.min_score()
+    }
+
     /// The number of registered descriptions.
     pub fn len(&self) -> usize {
         self.inner.len()

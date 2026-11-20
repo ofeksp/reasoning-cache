@@ -116,5 +116,6 @@ Guests: `caller-double`, `double`, `self-recurse`, `fanout`, `call-spin`, `call-
 
 ## Out of scope
 - LLM/tool primitives (slice 04). Entry-point registry and IS1 matching (M5).
-- Calibrating `do_min_score` or the other D29 defaults (slice 05). `max_embed_bytes` and a
-  returned-bytes budget for `load` (slice 05 follow-ups from 02).
+- Calibrating `do_min_score` or the other D29 defaults (slice 05). `max_embed_bytes` (slice 05
+  follow-up from 02). The returned-bytes budget for `load` is done here (`max_returned_bytes`,
+  review round 1 of #56).

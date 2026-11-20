@@ -8,7 +8,10 @@ use arc_guest::{HostError, Value};
 pub fn run() -> Result<(), String> {
     match arc_guest::host::do_("recurse into myself", "{}") {
         Ok(outputs) => {
-            let below = match outputs.get("levels below") {
+            let below = match outputs
+                .get("levels below")
+                .map_err(|e| arc_guest::Error::Host(e).to_string())?
+            {
                 Some(text) => text.parse::<Value>().map_err(|e| e.to_string())?,
                 None => Value::from(0),
             };

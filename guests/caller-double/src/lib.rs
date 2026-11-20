@@ -20,11 +20,11 @@ pub fn run() -> Result<(), String> {
         .ok_or("the outputs have nothing like 'doubled'")?;
     let value: Value = hit.value.parse().map_err(err)?;
     arc_guest::store("the result", &value).map_err(err)?;
-    let exact = match outputs.get("the doubled number") {
+    let exact = match outputs.get("the doubled number").map_err(err)? {
         Some(text) => text.parse().map_err(err)?,
         None => Value::Null,
     };
-    let all: Value = outputs.to_json().parse().map_err(err)?;
+    let all: Value = outputs.to_json().map_err(err)?.parse().map_err(err)?;
     let visible = arc_guest::load("the doubled number")
         .map_err(err)?
         .is_some();

@@ -171,6 +171,11 @@ struct OutputsSlot {
     /// Call depth of the owning scope (0 = the entry function).
     scope: usize,
     layer: Layer,
+    /// Each entry's value as JSON text, serialised once when the handle is created, so `get`
+    /// and `load` can charge `max_returned_bytes` before copying (D29).
+    texts: BTreeMap<String, String>,
+    /// The whole written set as one JSON object, serialised once, for `to-json`.
+    object: String,
 }
 
 /// One active call scope (§2.1 `do`; D23, D27): the entry function, or a `do` callee.
@@ -196,6 +201,8 @@ pub(crate) struct HostState {
     pub(crate) frame: Option<Frame>,
     /// The function registry `do` resolves in (§2.1; D13).
     pub(crate) registry: Arc<FunctionRegistry>,
+    /// The executor's linked components, used by `do` to instantiate callees.
+    pub(crate) pres: Arc<crate::exec::PreCache>,
     /// The entry function's call scope.
     entry: Scope,
     /// Active `do` callees' scopes, outermost first; the last one is running (D23).
@@ -209,6 +216,8 @@ pub(crate) struct HostState {
     embed_calls: usize,
     /// JSON bytes handed to the parser so far (`max_parsed_json_bytes`, D29).
     parsed_bytes: usize,
+    /// JSON bytes returned to the guest so far (`max_returned_bytes`, D29).
+    returned_bytes: usize,
     pub(crate) narration: Vec<NarrationEntry>,
     narration_bytes: usize,
     /// Live `outputs` handles by rep (`max_outputs_handles`, D29).
@@ -231,6 +240,9 @@ pub(crate) struct TestHooks {
     pub(crate) host_delay: Duration,
     /// Makes the executor lose the payload frame, so restoring the context fails.
     pub(crate) lose_frame: bool,
+    /// Set by the executor to the context depth it finds when it restores the context, before
+    /// it exits the payload frame (shows whether nested `do`s exited their own frames).
+    pub(crate) restore_depth: Arc<std::sync::Mutex<Option<usize>>>,
 }
 
 impl HostState {
@@ -238,6 +250,7 @@ impl HostState {
         ctx: Context,
         frame: Frame,
         registry: Arc<FunctionRegistry>,
+        pres: Arc<crate::exec::PreCache>,
         function: &str,
         config: &HostConfig,
     ) -> Self {
@@ -250,12 +263,14 @@ impl HostState {
             ctx,
             frame: Some(frame),
             registry,
+            pres,
             entry,
             callees: Vec::new(),
             stored_entries: 0,
             stored_bytes: 0,
             embed_calls: 0,
             parsed_bytes: 0,
+            returned_bytes: 0,
             narration: Vec::new(),
             narration_bytes: 0,
             outputs: BTreeMap::new(),
@@ -321,31 +336,81 @@ impl HostState {
         Some(scope)
     }
 
-    /// Adds a callee's outputs as a handle owned by the running scope, within
-    /// `max_outputs_handles` (D29).
-    pub(crate) fn push_outputs(&mut self, layer: Layer) -> Result<u32, WitError> {
+    /// Whether one more `outputs` handle fits in `max_outputs_handles` (D29). `do` checks it
+    /// before running the callee, so a refused `do` costs no callee work.
+    pub(crate) fn outputs_room(&self) -> Result<(), WitError> {
         let max = self.config.max_outputs_handles;
         if self.outputs.len() >= max {
             return Err(WitError::Limit(format!(
                 "this invocation holds {max} outputs handles, the limit"
             )));
         }
-        let rep = self.next_rep;
-        self.next_rep = rep.checked_add(1).ok_or_else(|| {
-            WitError::Limit("this invocation created too many outputs handles".into())
-        })?;
-        let scope = self.call_depth();
-        self.outputs.insert(rep, OutputsSlot { scope, layer });
-        Ok(rep)
+        Ok(())
     }
 
-    /// The layer behind an `outputs` handle of the running scope. A rep of another scope is a
-    /// host fault: wasmtime keeps handle tables per instance, so it cannot happen (D27).
-    fn outputs_layer(&self, handle: &Resource<OutputsRep>) -> wasmtime::Result<&Layer> {
+    /// Adds a callee's outputs as a handle owned by the running scope, within
+    /// `max_outputs_handles` (D29). Serialises its values once (see [`OutputsSlot`]).
+    pub(crate) fn push_outputs(&mut self, layer: Layer) -> wasmtime::Result<Result<u32, WitError>> {
+        if let Err(e) = self.outputs_room() {
+            return Ok(Err(e));
+        }
+        let rep = self.next_rep;
+        let Some(next) = rep.checked_add(1) else {
+            return Ok(Err(WitError::Limit(
+                "this invocation created too many outputs handles".into(),
+            )));
+        };
+        // The object is assembled from the entry texts (in the layer's order), so no value is
+        // cloned or serialised twice.
+        let mut texts = BTreeMap::new();
+        let mut object = String::from("{");
+        for (i, (d, v)) in layer.iter().enumerate() {
+            let text = serde_json::to_string(v).map_err(|e| fault("do", e))?;
+            let key = serde_json::to_string(d).map_err(|e| fault("do", e))?;
+            if i > 0 {
+                object.push(',');
+            }
+            object.push_str(&key);
+            object.push(':');
+            object.push_str(&text);
+            texts.insert(d.to_owned(), text);
+        }
+        object.push('}');
+        self.next_rep = next;
+        let scope = self.call_depth();
+        self.outputs.insert(
+            rep,
+            OutputsSlot {
+                scope,
+                layer,
+                texts,
+                object,
+            },
+        );
+        Ok(Ok(rep))
+    }
+
+    /// The `outputs` handle's slot, if it belongs to the running scope. A rep of another scope
+    /// is a host fault: wasmtime keeps handle tables per instance, so it cannot happen (D27).
+    fn outputs_slot(&self, handle: &Resource<OutputsRep>) -> wasmtime::Result<&OutputsSlot> {
         match self.outputs.get(&handle.rep()) {
-            Some(slot) if slot.scope == self.call_depth() => Ok(&slot.layer),
+            Some(slot) if slot.scope == self.call_depth() => Ok(slot),
             _ => Err(fault("outputs", "handle is not live in this call scope")),
         }
+    }
+
+    /// Counts `len` bytes of JSON returned to the guest against `max_returned_bytes` (D29), or
+    /// refuses them. Copying values out happens in host time, outside the guest-time budget.
+    pub(crate) fn charge_returned(&mut self, len: usize) -> Result<(), WitError> {
+        let total = self.returned_bytes.saturating_add(len);
+        let max = self.config.max_returned_bytes;
+        if total > max {
+            return Err(WitError::Limit(format!(
+                "this invocation would return {total} JSON bytes, limit is {max}"
+            )));
+        }
+        self.returned_bytes = total;
+        Ok(())
     }
 
     /// Counts one embedder call against `max_embed_calls` (D29), or refuses it.
@@ -527,7 +592,13 @@ impl Host for HostState {
             let Some(hit) = s.ctx.load(&query).map_err(|e| fault("load", e))? else {
                 return Ok(Ok(None));
             };
+            // Serialised once (the entry's size is not cached in a context layer), then charged
+            // before it is copied to the guest; serialising is bounded by `max_embed_calls`
+            // times `max_json_bytes`.
             let value = serde_json::to_string(&hit.value).map_err(|e| fault("load", e))?;
+            if let Err(e) = s.charge_returned(value.len()) {
+                return Ok(Err(e));
+            }
             Ok(Ok(Some(Loaded {
                 description: hit.description,
                 value,
@@ -668,14 +739,15 @@ impl Host for HostState {
 impl HostOutputs for HostState {
     /// Searches **only** this outputs layer, with the context's `load_min_score` (D12). Embeds
     /// the query (one embedder call, `max_embed_calls`, D29) and nothing else: the outputs keep
-    /// the callee's embeddings (D27).
+    /// the callee's embeddings (D27). The hit's cached JSON text is charged to
+    /// `max_returned_bytes` before it is copied.
     fn load(
         &mut self,
         self_: Resource<OutputsRep>,
         query: String,
     ) -> wasmtime::Result<Result<Option<Loaded>, WitError>> {
         self.timed(|s| {
-            s.outputs_layer(&self_)?;
+            s.outputs_slot(&self_)?;
             if let Err(e) = s
                 .text_limit("query", &query)
                 .and_then(|()| s.charge_embed())
@@ -687,52 +759,70 @@ impl HostOutputs for HostState {
                 .embed_one(&query)
                 .map_err(|e| fault("outputs.load", e))?;
             let min_score = s.ctx.config().load_min_score;
-            let layer = s.outputs_layer(&self_)?;
-            let Some(hit) = layer
+            let slot = s.outputs_slot(&self_)?;
+            let Some(hit) = slot
+                .layer
                 .load(&q, min_score)
                 .map_err(|e| fault("outputs.load", e))?
             else {
                 return Ok(Ok(None));
             };
-            let value = serde_json::to_string(hit.value).map_err(|e| fault("outputs.load", e))?;
+            let (description, score) = (hit.description.to_owned(), hit.score);
+            let len = slot.texts.get(&description).map_or(0, String::len);
+            if let Err(e) = s.charge_returned(len) {
+                return Ok(Err(e));
+            }
+            let value = s
+                .outputs_slot(&self_)?
+                .texts
+                .get(&description)
+                .cloned()
+                .ok_or_else(|| fault("outputs.load", "entry text missing"))?;
             Ok(Ok(Some(Loaded {
-                description: hit.description.to_owned(),
+                description,
                 value,
-                score: hit.score,
+                score,
             })))
         })
     }
 
-    /// The value stored under exactly `description`, as JSON text; no embedding.
+    /// The value stored under exactly `description`, as JSON text; no embedding. Charged to
+    /// `max_returned_bytes` before it is copied.
     fn get(
         &mut self,
         self_: Resource<OutputsRep>,
         description: String,
-    ) -> wasmtime::Result<Option<String>> {
+    ) -> wasmtime::Result<Result<Option<String>, WitError>> {
         self.timed(|s| {
-            let layer = s.outputs_layer(&self_)?;
-            layer
-                .get_exact(&description)
-                .map(|v| serde_json::to_string(v).map_err(|e| fault("outputs.get", e)))
-                .transpose()
+            let len = match s.outputs_slot(&self_)?.texts.get(&description) {
+                Some(text) => text.len(),
+                None => return Ok(Ok(None)),
+            };
+            if let Err(e) = s.charge_returned(len) {
+                return Ok(Err(e));
+            }
+            Ok(Ok(s.outputs_slot(&self_)?.texts.get(&description).cloned()))
         })
     }
 
-    /// The whole written set as one JSON object (the §2.1 output dict).
-    fn to_json(&mut self, self_: Resource<OutputsRep>) -> wasmtime::Result<String> {
+    /// The whole written set as one JSON object (the §2.1 output dict), serialised once when
+    /// the handle was created. Charged to `max_returned_bytes` before it is copied.
+    fn to_json(
+        &mut self,
+        self_: Resource<OutputsRep>,
+    ) -> wasmtime::Result<Result<String, WitError>> {
         self.timed(|s| {
-            let layer = s.outputs_layer(&self_)?;
-            let map: arc_core::Outputs = layer
-                .iter()
-                .map(|(d, v)| (d.to_owned(), v.clone()))
-                .collect();
-            serde_json::to_string(&map).map_err(|e| fault("outputs.to-json", e))
+            let len = s.outputs_slot(&self_)?.object.len();
+            if let Err(e) = s.charge_returned(len) {
+                return Ok(Err(e));
+            }
+            Ok(Ok(s.outputs_slot(&self_)?.object.clone()))
         })
     }
 
     /// Frees the handle, which counts against `max_outputs_handles` (D29) until then.
     fn drop(&mut self, rep: Resource<OutputsRep>) -> wasmtime::Result<()> {
-        self.outputs_layer(&rep)?;
+        self.outputs_slot(&rep)?;
         self.outputs.remove(&rep.rep());
         Ok(())
     }
@@ -752,7 +842,7 @@ pub(crate) fn test_state_named(config: &HostConfig, function: &str) -> HostState
     let registry = Arc::new(FunctionRegistry::new(embedder.clone(), config).unwrap());
     let mut ctx = Context::new(embedder, arc_core::ContextConfig::default()).unwrap();
     let frame = ctx.enter(&arc_core::Outputs::new()).unwrap();
-    HostState::new(ctx, frame, registry, function, config)
+    HostState::new(ctx, frame, registry, Arc::default(), function, config)
 }
 
 /// Test helper: calls every unsupported primitive on a fresh state.

@@ -28,7 +28,7 @@ pub fn run() -> Result<(), String> {
         &Value::Object(Default::default()),
     )
     .map_err(err)?;
-    let returned = match outputs.get("the secret seen by the callee") {
+    let returned = match outputs.get("the secret seen by the callee").map_err(err)? {
         Some(text) => text.parse().map_err(err)?,
         None => Value::Null,
     };

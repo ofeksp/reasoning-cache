@@ -18,9 +18,7 @@ use arc_core::{Frame, Layer, Outputs, Value};
 use wasmtime::component::{Linker, Resource};
 use wasmtime::{Engine, StoreContextMut};
 
-use crate::bindings::SemanticFunctionPre;
-use crate::error::cap_name;
-use crate::exec::{classify, linker};
+use crate::exec::classify;
 use crate::imports::{Abort, HostFault, HostState, OutputsRep, Scope, WitError, parse_json};
 use crate::module::HOST_INTERFACE;
 use crate::{CacheModule, ExecError};
@@ -92,7 +90,7 @@ fn call(
         }
         Ran::Returned(Ok(())) => store.data_mut().timed(|s| {
             layer.retain(|d| scope.written.contains_key(d));
-            Ok(s.push_outputs(layer).map(Resource::new_own))
+            Ok(s.push_outputs(layer)?.map(Resource::new_own))
         }),
     }
 }
@@ -144,6 +142,11 @@ fn prepare(
             s.call_depth() + 1
         ))));
     }
+    // Checked before the callee runs, so a refused `do` costs no callee work; the callee's own
+    // handles are freed when it returns, so the count cannot grow while it runs.
+    if let Err(e) = s.outputs_room() {
+        return Ok(Err(e));
+    }
     if let Err(e) = s.charge_embeds(payload.len()) {
         return Ok(Err(e));
     }
@@ -194,15 +197,12 @@ enum Ran {
 
 /// Instantiates the callee in the caller's store and calls its `run`. A trap is `Err`.
 fn run(store: &mut StoreContextMut<'_, HostState>, module: &CacheModule) -> wasmtime::Result<Ran> {
-    let abort = |e: ExecError| wasmtime::Error::new(Abort(e));
-    let pre = linker(store.engine(), module)
-        .and_then(|linker| {
-            linker
-                .instantiate_pre(module.component())
-                .and_then(SemanticFunctionPre::new)
-                .map_err(|e| ExecError::Instantiate(cap_name(&e.to_string())))
-        })
-        .map_err(abort)?;
+    // Linking is host work (cached per module, D29 guest time excludes it).
+    let engine = store.engine().clone();
+    let pre = store
+        .data_mut()
+        .timed(|s| s.pres.get(&engine, module))
+        .map_err(|e| wasmtime::Error::new(Abort(e)))?;
     let instance = match pre.instantiate(&mut *store) {
         Ok(instance) => instance,
         // Typed failures (fuel, memory growth, a host fault) abort; what is left once the

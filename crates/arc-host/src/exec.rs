@@ -7,10 +7,11 @@
 //! budget, store limits and size limits (D29), and every failure aborts the invocation with the
 //! caller's `Context` back as it was (D31).
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
 #[cfg(test)]
 use std::sync::Weak;
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use arc_core::{Context, ContextError, Layer, Outputs};
@@ -18,7 +19,7 @@ use wasmtime::component::types::ComponentItem;
 use wasmtime::component::{HasSelf, Linker, ResourceType};
 use wasmtime::{Engine, Store, Trap, UpdateDeadline};
 
-use crate::bindings::SemanticFunction;
+use crate::bindings::SemanticFunctionPre;
 use crate::bindings::arc::cache::host::add_to_linker;
 use crate::error::cap_name;
 #[cfg(test)]
@@ -28,7 +29,9 @@ use crate::imports::{
     WasiStubCalled, truncate_text,
 };
 use crate::module::{HOST_INTERFACE, import_allowed};
-use crate::{CacheModule, ExecError, FunctionRegistry, HostConfig, HostEngine, HostError};
+use crate::{
+    CacheModule, ComponentDigest, ExecError, FunctionRegistry, HostConfig, HostEngine, HostError,
+};
 
 /// The result of a successful [`Executor::invoke`].
 #[derive(Debug, Clone, PartialEq)]
@@ -56,6 +59,8 @@ pub struct Executor {
     engine: HostEngine,
     stop: Option<mpsc::Sender<()>>,
     ticker: Option<JoinHandle<()>>,
+    /// Linked, type-checked components by digest, shared with every invocation and nested `do`.
+    pres: Arc<PreCache>,
     /// Released by the ticker thread when it exits.
     #[cfg(test)]
     ticker_alive: Weak<()>,
@@ -93,6 +98,7 @@ impl Executor {
             engine,
             stop: Some(stop),
             ticker: Some(ticker),
+            pres: Arc::new(PreCache::default()),
             #[cfg(test)]
             ticker_alive,
             #[cfg(test)]
@@ -139,6 +145,8 @@ impl Executor {
     /// not a guest, asked for it), then as [`Executor::invoke_named`].
     ///
     /// # Errors
+    /// [`ExecError::DescriptionTooLong`] (checked before embedding) and
+    /// [`ExecError::RegistryThreshold`] are caller errors found before anything runs;
     /// [`ExecError::NotFound`] if nothing scores at least `HostConfig::do_min_score`;
     /// [`ExecError::Host`] if embedding the description fails; otherwise as
     /// [`Executor::invoke_named`].
@@ -149,6 +157,8 @@ impl Executor {
         description: &str,
         payload: &Outputs,
     ) -> Result<Invocation, ExecError> {
+        self.check_description(description)?;
+        self.check_registry(registry)?;
         let resolved = registry
             .resolve(description)
             .map_err(|e| ExecError::Host(e.to_string()))?
@@ -204,14 +214,9 @@ impl Executor {
         if !Engine::same(engine, module.component().engine()) {
             return Err(ExecError::WrongEngine);
         }
-        let max = self.config().max_text_bytes;
-        if description.len() > max {
-            return Err(ExecError::DescriptionTooLong {
-                len: description.len(),
-                max,
-            });
-        }
-        let linker = linker(engine, module)?;
+        self.check_description(description)?;
+        self.check_registry(registry)?;
+        let pre = self.pres.get(engine, module)?;
         // A placeholder that stands in the caller's slot while its `Context` is inside the
         // store (`Store<T>` needs `T: 'static`). It has an empty root layer and is never used.
         let placeholder =
@@ -223,6 +228,7 @@ impl Executor {
             original,
             frame,
             Arc::clone(registry),
+            Arc::clone(&self.pres),
             description,
             self.config(),
         );
@@ -236,7 +242,7 @@ impl Executor {
             restored: false,
         };
 
-        let run = run(&mut guard.store, &linker, module, self.config());
+        let run = run(&mut guard.store, &pre, self.config());
         let layer = guard.restore();
         let state = guard.store.data_mut();
         let written = state.take_entry_written();
@@ -259,6 +265,32 @@ impl Executor {
             outputs: layer.into_outputs(),
             narration,
         })
+    }
+}
+
+impl Executor {
+    /// A description must fit `HostConfig::max_text_bytes`: every narration entry carries it,
+    /// and [`Executor::call`] would embed it.
+    fn check_description(&self, description: &str) -> Result<(), ExecError> {
+        let max = self.config().max_text_bytes;
+        if description.len() > max {
+            return Err(ExecError::DescriptionTooLong {
+                len: description.len(),
+                max,
+            });
+        }
+        Ok(())
+    }
+
+    /// `HostConfig::do_min_score` is the single source of truth for the `do` threshold (D13,
+    /// D29): [`FunctionRegistry::new`] takes it from the config, and the executor refuses a
+    /// registry built with another value.
+    fn check_registry(&self, registry: &FunctionRegistry) -> Result<(), ExecError> {
+        if registry.min_score().to_bits() == self.config().do_min_score.to_bits() {
+            Ok(())
+        } else {
+            Err(ExecError::RegistryThreshold)
+        }
     }
 }
 
@@ -288,6 +320,10 @@ impl Restore<'_> {
         let state = self.store.data_mut();
         std::mem::swap(self.slot, &mut state.ctx);
         #[cfg(test)]
+        if let Ok(mut depth) = state.hooks.restore_depth.lock() {
+            *depth = Some(self.slot.depth());
+        }
+        #[cfg(test)]
         if state.hooks.lose_frame {
             state.frame = None;
         }
@@ -307,11 +343,52 @@ impl Drop for Restore<'_> {
     }
 }
 
+/// Linked, import-type-checked components ([`SemanticFunctionPre`]) by digest, one cache per
+/// [`Executor`]: an invocation and every nested `do` reuse them instead of building a `Linker`
+/// per call. A digest identifies the bytes, and every module the executor runs was compiled by
+/// its engine (checked before lookup), so an entry is valid for any module with that digest.
+#[derive(Default)]
+pub(crate) struct PreCache(Mutex<BTreeMap<ComponentDigest, SemanticFunctionPre<HostState>>>);
+
+impl std::fmt::Debug for PreCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreCache").finish_non_exhaustive()
+    }
+}
+
+impl PreCache {
+    /// The cached entry for `module`, linked and type-checked on first use.
+    ///
+    /// # Errors
+    /// [`ExecError::Instantiate`] if the component does not link against this host;
+    /// [`ExecError::Host`] if the cache lock is poisoned.
+    pub(crate) fn get(
+        &self,
+        engine: &Engine,
+        module: &CacheModule,
+    ) -> Result<SemanticFunctionPre<HostState>, ExecError> {
+        let mut map = self
+            .0
+            .lock()
+            .map_err(|_| ExecError::Host("component cache lock poisoned".into()))?;
+        if let Some(pre) = map.get(&module.digest()) {
+            return Ok(pre.clone());
+        }
+        let pre = linker(engine, module).and_then(|linker| {
+            linker
+                .instantiate_pre(module.component())
+                .and_then(SemanticFunctionPre::new)
+                .map_err(|e| ExecError::Instantiate(cap_name(&e.to_string())))
+        })?;
+        map.insert(module.digest(), pre.clone());
+        Ok(pre)
+    }
+}
+
 /// Configures the store's limits, instantiates the component and calls `run`.
 fn run(
     store: &mut Store<HostState>,
-    linker: &Linker<HostState>,
-    module: &CacheModule,
+    pre: &SemanticFunctionPre<HostState>,
     config: &HostConfig,
 ) -> Result<(), ExecError> {
     store.limiter(|s| &mut s.limiter);
@@ -330,10 +407,9 @@ fn run(
         }
     });
 
-    let module =
-        SemanticFunction::instantiate(&mut *store, module.component(), linker).map_err(|e| {
-            classify(&e).unwrap_or_else(|| ExecError::Instantiate(cap_name(&e.to_string())))
-        })?;
+    let module = pre.instantiate(&mut *store).map_err(|e| {
+        classify(&e).unwrap_or_else(|| ExecError::Instantiate(cap_name(&e.to_string())))
+    })?;
     match module.call_run(&mut *store) {
         Ok(Ok(())) => Ok(()),
         Ok(Err(msg)) => Err(ExecError::Guest(truncate_text(msg, config.max_text_bytes))),

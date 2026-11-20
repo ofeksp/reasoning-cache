@@ -733,6 +733,7 @@ fn config_defaults_are_the_d29_values() {
     assert_eq!(c.max_total_memory_bytes, 256 * 1024 * 1024);
     assert_eq!(c.max_call_depth, 16);
     assert_eq!(c.max_outputs_handles, 1024);
+    assert_eq!(c.max_returned_bytes, 64 * 1024 * 1024);
     assert!((c.do_min_score - 0.5).abs() < f32::EPSILON);
     assert_eq!(c.max_embed_calls, 4096);
     assert_eq!(c.max_parsed_json_bytes, 64 * 1024 * 1024);
@@ -759,7 +760,8 @@ fn config_validate_rejects_a_tick_longer_than_the_budget() {
 #[test]
 fn config_validate_rejects_zeros() {
     type Zero = fn(&mut HostConfig);
-    let cases: [(&str, Zero); 21] = [
+    let cases: [(&str, Zero); 22] = [
+        ("max_returned_bytes", |c| c.max_returned_bytes = 0),
         ("max_total_memory_bytes", |c| c.max_total_memory_bytes = 0),
         ("max_call_depth", |c| c.max_call_depth = 0),
         ("max_outputs_handles", |c| c.max_outputs_handles = 0),

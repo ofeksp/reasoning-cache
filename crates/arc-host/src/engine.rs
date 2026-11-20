@@ -90,6 +90,12 @@ pub struct HostConfig {
     /// (D29 addition, default 4 MiB; a parsed `Value` takes roughly 16x its JSON text in host
     /// memory). Over it, the guest gets `host-error::limit`.
     pub max_stored_bytes: usize,
+    /// Most JSON bytes the host may return to the guest per invocation, summed over the whole
+    /// `do` tree: values from `load`, `outputs.load`, `outputs.get` and `outputs.to-json` (D29
+    /// addition, default 64 MiB, **uncalibrated**). Copying them out is host time, excluded from
+    /// the guest-time budget, so this bounds the host CPU a guest can spend that way. Over it, the
+    /// guest gets `host-error::limit`.
+    pub max_returned_bytes: usize,
 }
 
 /// Largest accepted [`HostConfig::max_json_depth`]. `serde_json` refuses input nested 128 deep
@@ -121,6 +127,7 @@ impl Default for HostConfig {
             max_parsed_json_bytes: 64 * 1024 * 1024,
             max_stored_entries: 1024,
             max_stored_bytes: 4 * 1024 * 1024,
+            max_returned_bytes: 64 * 1024 * 1024,
         }
     }
 }
@@ -154,6 +161,7 @@ impl HostConfig {
             ("max_parsed_json_bytes", self.max_parsed_json_bytes == 0),
             ("max_stored_entries", self.max_stored_entries == 0),
             ("max_stored_bytes", self.max_stored_bytes == 0),
+            ("max_returned_bytes", self.max_returned_bytes == 0),
             ("max_total_memory_bytes", self.max_total_memory_bytes == 0),
             ("max_call_depth", self.max_call_depth == 0),
             ("max_outputs_handles", self.max_outputs_handles == 0),

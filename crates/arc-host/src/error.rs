@@ -180,6 +180,11 @@ pub enum ExecError {
     /// caller's description, capped at 256 bytes.
     #[error("no registered function matches {0:?}")]
     NotFound(String),
+    /// The [`crate::FunctionRegistry`]'s `min_score` differs from the executor's
+    /// `HostConfig::do_min_score`, the single source of truth for the `do` threshold (D13,
+    /// D29) (caller error); nothing ran.
+    #[error("the function registry's min_score differs from HostConfig::do_min_score")]
+    RegistryThreshold,
     /// The description passed to `Executor::invoke_named` is longer than
     /// `HostConfig::max_text_bytes` (caller error); nothing ran. Embeds the two sizes.
     #[error("function description is {len} bytes, limit is {max}")]

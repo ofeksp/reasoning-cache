@@ -10,11 +10,12 @@ interface host {
     not-found(string), invalid-json(string), limit(string),
     callee-failed(string), unsupported(string), llm(string),
   }
-  /// Outputs of a `do` call, kept with their embeddings (D27).
+  /// Outputs of a `do` call, kept with their embeddings (D27). Every method that returns JSON
+  /// is bounded by the host's returned-bytes budget (D29), hence the `host-error`.
   resource outputs {
     load: func(query: string) -> result<option<loaded>, host-error>;
-    get: func(description: string) -> option<json>;
-    to-json: func() -> json;
+    get: func(description: string) -> result<option<json>, host-error>;
+    to-json: func() -> result<json, host-error>;
   }
   load: func(query: string) -> result<option<loaded>, host-error>;
   store: func(description: string, value: json) -> result<_, host-error>;
