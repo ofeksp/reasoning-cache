@@ -70,6 +70,10 @@ through. CI plus branch protection are the hard backstop.
   handoff.
 - Escalates to you: any "open" decision in ARCHITECTURE.md, cross-milestone design changes,
   anything that would spend API money.
+- **Keeps working without asking** (user, 2026-11-20): routine steps inside these rules (starting
+  the next slice or milestone, rotating and archiving leads, approving and merging, checkpoint
+  PRs) need no go-ahead from the user. Only the must-wait items in `docs/owner-questions.md`
+  wait for the user.
 - **Owner questions** go to `docs/owner-questions.md`, not only to chat, because the user is not
   always available. Reversible decisions inside the rules are made provisionally and logged
   there; hard ones get research from a lead or subagent first. The file lists what must always
