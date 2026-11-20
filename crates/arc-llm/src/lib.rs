@@ -1,6 +1,14 @@
 //! LLM roles from the CPU-ARC paper and their default model assignments.
 //!
-//! The Anthropic client (with record/replay for tests) will live here too.
+//! Wire types for the Anthropic Messages API live in [`wire`], per-role request
+//! configuration in [`config`], and the sealed [`Transport`] trait in [`transport`].
+
+pub mod config;
+pub mod transport;
+pub mod wire;
+
+pub use config::{ConfigError, RoleConfig};
+pub use transport::{Transport, TransportError};
 
 use std::fmt;
 
