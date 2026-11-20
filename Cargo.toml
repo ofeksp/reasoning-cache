@@ -16,6 +16,11 @@ repository = "https://github.com/ofeksp/reasoning-cache"
 # unused entries, so add an internal crate here only once something uses it.
 arc-embed = { path = "crates/arc-embed" }
 arc-llm = { path = "crates/arc-llm" }
+# ONNX Runtime bindings. Only prereleases of 2.x exist. `load-dynamic`: nothing is
+# downloaded or linked at build time; the runtime dylib is loaded at run time (D3 notes).
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-22"] }
+# Safe `getuid` for the ONNX Runtime dylib ownership check (Unix only).
+rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
 hex = "0.4.3"
 jiff = { version = "0.2.43", default-features = false, features = ["std"] }
 pollster = "1.0.3"
@@ -25,6 +30,10 @@ serde_json = "1"
 sha2 = "0.11.1"
 tempfile = "3.27.0"
 thiserror = "2"
+# Pure-Rust tokenizer that reads Hugging Face `tokenizer.json` (`convert-tokenizers`).
+# Used instead of `tokenizers`: 0.23 pulls in `paste` (RUSTSEC-2024-0436) and the 1.0 RC
+# pulls in `fxhash` (RUSTSEC-2025-0057), both unmaintained. No network (`web` is off).
+kitoken = { version = "0.11.1", default-features = false, features = ["std", "convert-tokenizers", "normalization", "regex-unicode"] }
 toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
 
 [workspace.lints.rust]

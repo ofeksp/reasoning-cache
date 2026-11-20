@@ -9,7 +9,20 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+kitoken = { workspace = true, optional = true }
+ort = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
 thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, optional = true }
+
+[features]
+default = []
+# EmbeddingGemma 2 backend via ONNX Runtime (D3, D21). Needs the ONNX Runtime shared
+# library at run time (not at build time).
+onnx = ["dep:kitoken", "dep:ort", "dep:rustix", "dep:serde_json", "dep:sha2"]
 
 [lints]
 workspace = true

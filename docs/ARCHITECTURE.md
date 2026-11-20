@@ -18,7 +18,7 @@ invocation cost.
 |---|---|
 | Semantic function `f: Context → dict[str, Any]` | `arc-core` |
 | Context = stack of memory layers, each a vector store; `load` searches top-down | `arc-core` |
-| Primitives `load`, `do`, `narrate`, `lm`, `extract`, `convert`/`smart_convert`, `invoke_tool` | `arc-core` (LLM-backed ones call `arc-llm`) |
+| Primitives `load`, `do`, `narrate`, `lm`, `extract`, `convert`/`smart_convert`, `invoke_tool` | `arc-host` (wasm host imports, D25–D31; LLM-backed ones call `arc-llm`) |
 | Registries: entry points + function descriptions (vector-indexed) | `arc-core` + `arc-embed` |
 | Embeddings (EmbeddingGemma, 768-d) + flat index | `arc-embed` |
 | Roles S, B, T, G, J | `arc-llm` |
@@ -37,7 +37,7 @@ invocation cost.
 | D2 | B writes cache functions in **Rust** (the paper uses Python) | decided |
 | D3 | EmbeddingGemma 2 runs **in-process via ONNX Runtime** (`ort` crate) on CPU | decided |
 | D4 | S/B/G/J = `claude-opus-5-5`, T = `claude-haiku-5-5`, overridable per role via env | decided |
-| D5 | How generated Rust is executed (see below) | **open: decide in M3** |
+| D5 | How generated Rust is executed: **WebAssembly components** (`wasm32-wasip2`) run in `wasmtime`, primitives as WIT host imports, no WASI filesystem/network/env, fuel + epoch limits (see below) | decided (user, 2026-11-20) |
 | D6 | `dict[str, Any]` ↔ `serde_json::Value` (maps as `serde_json::Map`; `arc_core::Outputs`). Unlike Python dicts, `Outputs` does not preserve insertion order (key order under current features): same-score payload ties resolve by key order and `Layer::into_outputs` loses `store` order, while `Layer::iter` keeps insertion order. | decided (M1) |
 | D7 | Async: `tokio`; HTTP: `reqwest` + rustls | proposed |
 | D8 | IS1 similarity threshold, extraction round-trips N, granularity default: the paper does not give these, so they are configurable and calibrated on a dev split | proposed |
@@ -49,20 +49,28 @@ invocation cost.
 | D14 | Budget guard max-cost estimate (M2): prompt tokens bounded by the request's UTF-8 byte length (no network call), plus opaque thinking blocks (D24), every prompt token at the dearest prompt rate (input, cache read, 5m or 1h write) and `max_tokens` at the dearest output rate, each taken over all of the model's tiers; multiplied by the server-side default multiplier (`server_default_bound`, default 1.1: US-only inference can come from a workspace default) and rounded up; summed over the fallback chain. Over-estimates on purpose; `count_tokens` for tighter bounds is a later option | proposed |
 | D15 | Tiered prices (Haiku 5.5): the tier is chosen by total prompt tokens = `input + cache_creation + cache_read`; the whole call is billed at that tier; threshold and rates live in `config/prices.toml`. Rates are exact integer micro-dollars per MTok (read from the TOML literal, ≤ 6 decimals); an attempt's cost is summed exactly in `u128` (tokens × rate, times any multiplier) and rounded **up** to whole micro-dollars once per attempt | proposed |
 | D16 | Actual cost is computed per attempt from `usage.iterations`, each at the price of the model that ran it (refusals and server-side fallbacks). Pre-output refusals are counted even in categories the API does not bill (conservative) | proposed |
-| D17 | Server-side refusal fallbacks (`fallbacks` array, beta `server-side-fallback-2026-07-01`) are supported per role but **off by default**: each fallback attempt can be billed and the allowed targets for Opus 5.5 can only be confirmed from `/v1/models` (a live call). Haiku 5.5 has no server-side fallback | decided (user, 2026-11-20): off by default |
+| D17 | Server-side refusal fallbacks (`fallbacks` array, beta `server-side-fallback-2026-07-01`) are supported per role but **off by default**: each fallback attempt can be billed and the allowed targets for Opus 5.5 can only be confirmed from `/v1/models` (a live call). Haiku 5.5 has no server-side fallback | decided (user, 2026-11-20): off by default. Enabling it requires adding every fallback target model (e.g. `claude-opus-5`) to `config/prices.toml` first, or the guard refuses/flags the call |
 | D18 | Budget ledger is append-only JSONL with reserve → settle/release entries under an OS file lock; an unsettled reservation counts at its estimate, a corrupt ledger fails closed. `ARC_BUDGET_USD` has no library default: live clients refuse to start without it | proposed |
 | D19 | M2 client is non-streaming (default `max_tokens` 16000 for S/B/G/J, 2048 for T, 600 s timeout); streaming is a follow-up if B needs larger outputs | proposed |
 | D20 | S's "transcript" that B decomposes (§2.2.1) is S's **visible written solution**, not its thinking: Opus 5.5 never returns raw thinking (blocks are omitted or summarized). S's prompt asks for complete step-by-step working and the final answer in the visible output; B never receives or asks for thinking content | proposed |
+| D21 | EmbeddingGemma 2 backend (`arc_embed::GemmaEmbedder`, feature `onnx`). **Task prefix:** both `EmbedPurpose::Query` and `Document` default to the model card's symmetric sentence-similarity prompt `task: sentence similarity \| query: `. IS1 compares problem text with problem templates (`q(•)` against `q(o)`, §2.2.2), and `load` compares a description with stored descriptions (§2.1); in both, the two sides are the same kind of text, which is what the symmetric prompt is for. The card's asymmetric search prompts (`task: search result \| query: ` / `title: none \| text: `) stay configurable per purpose. **Pooling** reads the export's pooled+projected `sentence_embedding` output (masked mean over `last_hidden_state` is configurable). **Dim** = Matryoshka truncation to 768 (default)/512/256/128, then L2-normalise (the card normalises after truncating). **Limits:** texts are truncated to `max_tokens` (default 2048, model max 8192); input is first cut to 8 bytes per token of room, so a text costs about `max_tokens` tokens of work, and non-Latin text with long vocabulary pieces may be cut earlier. Batches are at most 256 texts and are split into ONNX runs of at most `max_batch_tokens` (16384) padded tokens. The special tokens around each text come from `tokenizer.json`'s single-sequence `TemplateProcessing` template; padding uses its pad token. **Literal special tokens (decided, manager, 2026-11-20):** `<bos>`, `<eos>`, `<pad>` written in the text are encoded as plain text so that user or LLM-generated text cannot inject control tokens; this is the only difference from Hugging Face `tokenizers` on the official `tokenizer.json` (2/21 test texts, PR #14), so never mix vectors from the Hugging Face pipeline into an index built with this tokenizer. See "D3 notes" | proposed (special-token handling decided) |
 | D22 | Anthropic wire types are hand-written; no community crate covers current cost fields (`iterations`, cache-write split, `stop_details`) or is usable types-only (evaluated 2026-11-20: threatflux-anthropic-sdk 0.6.0, adk-anthropic 2.3.0, claudius 0.33.0). Re-evaluate if an official Rust SDK ships | decided |
 | D23 | `do` (§2.1) pushes/pops layers via `Context::enter(payload) -> Frame` / `Context::exit(Frame) -> Layer`; there is no raw push/pop/truncate API. Exiting a frame truncates every layer above it (live or abandoned) and returns its own layer; exiting a frame whose layer is gone (inner after outer, or popped-and-replaced) is `FrameGone`; a frame from another Context is `ForeignFrame`. `Frame` is move-only plain data (no lifetimes), so native, async and wasm-host callers can all hold it. `with_payload` exits its frame even if `f` panics (then resumes the panic) and returns f's own error in preference to an exit error. Callers must not let a callee exit frames it did not create (M3: a guest may only exit frames from its own call scope). | decided (M1) |
 | D24 | Max-cost estimate (D14) for opaque blocks: each `thinking` / `redacted_thinking` block in the request counts as `max(request.max_tokens, opaque_block_tokens)` prompt tokens at the dearest prompt rate, since it is billed for content its bytes do not carry and may come from another role's turn; `opaque_block_tokens` (in `config/prices.toml`) defaults to 16000, the largest default role `max_tokens` (D19), and must be ≥ every role's `max_tokens`. Follow-up: use the producing turn's actual `output_tokens` when known | proposed |
-| D25 | Budget ledger details (spec M2/03, filling what D18 leaves open): a reservation belongs to the UTC calendar month of its `reserve` timestamp (UTC month math via `jiff`); the monthly cap also counts reservations dated in a *later* month (clock skew, conservative). The per-run cap counts all of this run id's reservations regardless of month. Refusals (cap, unknown model, corrupt ledger) write nothing; refusal counts in `RunReport` are in-process only. Reservation ids are `r<N>`, assigned under the lock. Any invalid line, including a torn last line without its newline, fails every reserve and report until repaired by hand. `settle_failed` releases at 0 only for `Api` and `Network { sent: false }`. A settled cost with unknown models or non-standard modifiers is recorded, then `Flagged` stops the run | proposed |
+| D25 | The execution host is a new crate **`arc-host`**; `wasmtime` (=50.0.3, `default-features = false`, `runtime, cranelift, component-model, std`, ~117 crates) never enters `arc-core`, which stays pure data structures for M4/M5. The host is **synchronous** (one `Store` per top-level invocation, nested `do` in the same `Store`); async callers use `spawn_blocking`, and LLM primitives are a sync `Primitives` trait (an `arc-llm` adapter blocks on a captured runtime handle, M3/06) | proposed (M3) |
+| D26 | WIT package `arc:cache@0.1.0` (`wit/arc-cache.wit`): world `semantic-function` exports `run: func() -> result<_, string>` and imports `load`, `store`, `narrate`, `do`, `lm`, `extract`, `convert`, `smart-convert`, `invoke-tool` plus an `outputs` resource. WIT has no recursive types, so a D6 `Value` crosses as **JSON text** (`type json = string`), parsed by the host with size and depth caps; recoverable problems are a typed `host-error` the guest can handle. Primitive semantics where the paper is not quoted yet: `convert` is deterministic, `smart-convert` asks the model only when `convert` fails, `extract(text, description)` returns one JSON value, `invoke-tool` dispatches to host-registered tools (none by default) | proposed (M3) |
+| D27 | `do` (§2.1) is **host-atomic**: resolve → `enter` → run callee → `exit` → filter, so no frame handle ever crosses the WIT boundary and a guest cannot exit a frame it did not create (D23). It returns the callee's **written set**: descriptions the callee `store`d into its layer during the call (last write wins), including overwrites of a payload description (D11); untouched payload entries are inputs, not outputs. Outputs come back as an `outputs` resource that keeps the layer's embeddings, so the caller can `load` from them (Figure 2) without re-embedding. Isolation reading: a callee may `load` from its callers' layers (top-down search, §2.1); "isolated" means its writes are popped with its layer | proposed (M3) |
+| D28 | Sandbox: no `wasmtime-wasi`. A component may import only `arc:cache/host` plus the 14 WASI 0.2 interfaces Rust std links even when unused (`wasi:io/{poll,error,streams}`, `wasi:clocks/monotonic-clock`, `wasi:cli/{stdin,stdout,stderr,environment,exit,terminal-*}`); those are bound to **traps**. Any other import (filesystem, sockets, random, wall clock, …) is rejected at load time. So env, clocks, stdio and random are unreachable, and `HashMap`/`HashSet` (std seeds them from `wasi:random`) are unusable: cache code uses `BTreeMap`/`BTreeSet`, and the D30 source gate says so in its rejection message. Guest crates may contain `unsafe` (wit-bindgen glue): the wasm sandbox, not guest lints, is the boundary | proposed (M3) |
+| D29 | Limits (configurable, **uncalibrated** defaults): fuel 100 M per top-level invocation, shared by the whole `do` tree (probe: a 2-level call used ~91 K); epoch tick 10 ms with a **guest-time** budget of 5 s that excludes time spent in host imports (so a slow LLM call doesn't time the guest out); 64 MiB linear memory, 64 instances, 16 `do` levels, 1024 live `outputs` handles per invocation; JSON values ≤ 1 MiB and depth ≤ 64; texts ≤ 64 KiB; narration ≤ 4096 entries / 1 MiB; `do` resolution `min_score` 0.5 (D13). | proposed (M3) |
+| D30 | Wasm build: target `wasm32-wasip2` in `rust-toolchain.toml`; guest crates live in a separate `guests/` workspace with its own committed `Cargo.lock` (fmt, clippy and cargo-deny run on it in the gates). Compiling runs `rustc`/`cargo` on the **host**, outside the sandbox, so LLM-written code is built only via `build_function`: (1) B supplies **one source file**, inserted as `src/generated.rs` into a host-owned crate template (host-written `Cargo.toml`, fixed deps pinned by a committed lockfile, no `build.rs`, `[lib]` only); (2) an **allow-list source gate** (`syn` AST pass + recursive token pass) rejects `include*!`/`env!`/`option_env!`/`concat_idents!`, `#[path]` and other non-allow-listed attributes, inner attributes, `mod x;`, `extern crate`/`extern` blocks, `unsafe`, macro definitions, macros outside an allow-list, alias smuggling via `use … as`, and `HashMap`/`HashSet` (D28); a rejected file never reaches cargo; (3) the build runs `--offline --locked` with a scrubbed env in a fresh temp dir containing only the template and that file. Outputs go to `target/guests` (tests) or `caches/` (M4, gitignored). Only `.wasm` is kept on disk: compiling one is ~0.1 s, and `Component::deserialize` (for `.cwasm`) is `unsafe` | proposed (M3) |
+| D31 | Failure policy: any trap anywhere in a `do` tree (fuel, guest-time budget, memory/instance limits, panic, a trapped WASI stub, a host fault) **aborts the whole invocation**, after every frame entered has been exited, so the caller's `Context` is unchanged. A callee's `Err` from `run` is not a trap: the caller's `do` gets `callee-failed` and may recover. Recoverable host-side checks (not found, invalid JSON, size limits, unsupported primitive, LLM/budget refusal) are returned to the guest as `host-error` | proposed (M3) |
+| D32 | Budget ledger details (spec M2/03, filling what D18 leaves open): a reservation belongs to the UTC calendar month of its `reserve` timestamp (UTC month math via `jiff`); the monthly cap also counts reservations dated in a *later* month (clock skew, conservative). The per-run cap counts all of this run id's reservations regardless of month. Refusals (cap, unknown model, corrupt ledger) write nothing; refusal counts in `RunReport` are in-process only. Reservation ids are `r<N>`, assigned under the lock. Any invalid line, including a torn last line without its newline, fails every reserve and report until repaired by hand. `settle_failed` releases at 0 only for `Api` and `Network { sent: false }`. A settled cost with unknown models or non-standard modifiers is recorded, then `Flagged` stops the run | proposed |
 
 ### D5: executing LLM-generated Rust
 The paper's caches are Python, loaded and run dynamically. With Rust there are three
 realistic options:
 
-1. **WebAssembly components (recommended).** Each cache function compiles to
+1. **WebAssembly components (chosen, user decision 2026-11-20).** Each cache function compiles to
    `wasm32-wasip2` and runs in `wasmtime`. The host exposes the primitives (`load`, `do`,
    `lm`, …) as WIT imports. The function then cannot touch the filesystem, network or
    secrets except through the host, and it can be hot-loaded without restarting.
@@ -81,9 +89,53 @@ In every option, `do` stays a host call that resolves the callee by description
 reuse-by-meaning property.
 
 ### D3 notes
-- `ort` downloads ONNX Runtime binaries at build time. Cache them in CI, or use the
-  `load-dynamic` feature.
-- Weights download on first use into `models/` (gitignored). Never commit them.
+- **Hard gate (manager, 2026-11-20):** before any model digest is pinned or any `.onnx` is
+  loaded, `GemmaEmbedder` must validate every `external_data.location` in the graph. Each must
+  resolve inside the model directory: no absolute paths, no `..`, no symlinks out. Otherwise a
+  malicious export could make ONNX Runtime read arbitrary files (e.g. `.env`) into tensors. The
+  only export found today is the unverified community repo `onnx-community/embeddinggemma-2-ONNX`.
+  The user decides between that export and exporting from the official safetensors (M5). Until
+  this gate lands, no `.onnx` is downloaded.
+- `ort` (2.0.0-rc.15, the only 2.x line) is built with `load-dynamic`: nothing is
+  downloaded or linked at build time. The ONNX Runtime shared library (>= 1.22) is loaded
+  at run time, once per process, from an **absolute** path in `GemmaConfig::ort_dylib` or
+  `ORT_DYLIB_PATH` (no bare-name search of the loader path). Before loading, the path is
+  canonicalised and refused if it is group- or world-writable or not owned by the current
+  user or root, or if any ancestor directory is not owned by them or is group- or
+  world-writable without the sticky bit (the OpenSSH `safe_path` rule; Unix mode bits
+  only, **macOS ACLs are not checked**). It is also checked against
+  `GemmaConfig::ort_dylib_sha256` when that is set. The first library `init_from` loads
+  wins for the process; its path and digest are recorded as soon as it is loaded, even if
+  building the environment then fails. A later config that names a library (field or
+  `ORT_DYLIB_PATH`) must resolve to that same file, and a pinned digest must match it;
+  otherwise it is an error. A small window remains between the checks and `dlopen`; the
+  permission checks are what close it to other users.
+- Model files are read into memory once, hashed, and loaded from those same bytes
+  (`commit_from_memory`, external weights via `with_external_initializer_file_in_memory`),
+  so there is no window between verifying and loading. Every regular file in the model
+  directory must be pinned (`*.part` downloads are ignored). Each file is opened once,
+  checked to be a regular file within `max_file_bytes` (default 8 GiB) through that
+  handle, and read from it. The weights stay in memory.
+- `tokenizer.json` is read with `kitoken` (pure Rust, no network), not Hugging Face
+  `tokenizers`: 0.23 pulls in `paste` (RUSTSEC-2024-0436) and the 1.0 RC pulls in `fxhash`
+  (RUSTSEC-2025-0057), both unmaintained. `kitoken` does not insert the post-processor's
+  special tokens (and for a pair template only exposes sub-sequence positions), so
+  `arc-embed` reads the `single` template and the pad token from the JSON itself; an
+  unsupported post-processor is an error. Special-token strings in user text (e.g. a
+  literal `<eos>`) are encoded as plain text, unlike Hugging Face `tokenizers`, which
+  turns them into control tokens (decided, see D21); otherwise ids match the reference on
+  the official `tokenizer.json` (19/21 cases in PR #14, the 2 differences being exactly
+  this).
+- Weights are fetched explicitly by `scripts/fetch-model.sh` into `models/` (gitignored),
+  never by the library. Never commit them.
+- D21 sources: EmbeddingGemma 2 model card (<https://ai.google.dev/gemma/docs/embeddinggemma/model_card_2>):
+  task prompts per task (query `task: <task> | query: `, document `title: <title or none> | text: `;
+  symmetric tasks such as `sentence similarity` use the query form on both sides), mean
+  pooling plus a projection to 768, Matryoshka 768/512/256/128, L2-normalise after
+  truncating, 8192-token context, and **no float16** (NaN or silently degraded output):
+  use an fp32 (or bf16/int8) export. ARC's IS1/`load` compare descriptions with
+  descriptions, so the default is the symmetric sentence-similarity prompt on both
+  sides; calibrate against D8/D12 before switching to the asymmetric search prompts.
 - EmbeddingGemma 2 supports Matryoshka truncation (768/512/256/128) and up to 8K tokens.
   Start at 768 to match the paper.
 - CI and unit tests use a deterministic fake embedder. Real-model tests are `#[ignore]`.
