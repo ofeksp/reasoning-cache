@@ -1,0 +1,14 @@
+[package]
+name = "callee-loads-caller"
+description = "Test fixture: as caller stores a secret and calls itself; as callee loads it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+arc-guest.workspace = true

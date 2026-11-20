@@ -24,11 +24,11 @@ use crate::error::cap_name;
 #[cfg(test)]
 use crate::imports::TestHooks;
 use crate::imports::{
-    ENTRY_FUNCTION, GuestTimeout, HostFault, HostState, LimitExceeded, NarrationEntry,
+    Abort, ENTRY_FUNCTION, GuestTimeout, HostFault, HostState, LimitExceeded, NarrationEntry,
     WasiStubCalled, truncate_text,
 };
 use crate::module::{HOST_INTERFACE, import_allowed};
-use crate::{CacheModule, ExecError, HostConfig, HostEngine, HostError};
+use crate::{CacheModule, ExecError, FunctionRegistry, HostConfig, HostEngine, HostError};
 
 /// The result of a successful [`Executor::invoke`].
 #[derive(Debug, Clone, PartialEq)]
@@ -124,10 +124,39 @@ impl Executor {
     pub fn invoke(
         &self,
         ctx: &mut Context,
+        registry: &Arc<FunctionRegistry>,
         module: &CacheModule,
         payload: &Outputs,
     ) -> Result<Invocation, ExecError> {
-        self.invoke_named(ctx, module, payload, ENTRY_FUNCTION)
+        self.invoke_named(ctx, registry, module, payload, ENTRY_FUNCTION)
+    }
+
+    /// Resolves `description` in `registry` the way `do` does (§2, §2.1; D13) and runs the
+    /// function it finds with [`Executor::invoke_named`], under the registered description.
+    ///
+    /// # Blocking
+    /// Embeds `description` (not counted against `HostConfig::max_embed_calls`: the caller,
+    /// not a guest, asked for it), then as [`Executor::invoke_named`].
+    ///
+    /// # Errors
+    /// [`ExecError::NotFound`] if nothing scores at least `HostConfig::do_min_score`;
+    /// [`ExecError::Host`] if embedding the description fails; otherwise as
+    /// [`Executor::invoke_named`].
+    pub fn call(
+        &self,
+        ctx: &mut Context,
+        registry: &Arc<FunctionRegistry>,
+        description: &str,
+        payload: &Outputs,
+    ) -> Result<Invocation, ExecError> {
+        let resolved = registry
+            .resolve(description)
+            .map_err(|e| ExecError::Host(e.to_string()))?
+            .map(|hit| (hit.description.to_owned(), Arc::clone(hit.item)));
+        let Some((function, module)) = resolved else {
+            return Err(ExecError::NotFound(cap_name(description)));
+        };
+        self.invoke_named(ctx, registry, &module, payload, &function)
     }
 
     /// Runs `module` in a new layer of `ctx` pre-populated with `payload` (§2.1 `do`; D11)
@@ -142,6 +171,11 @@ impl Executor {
     /// The guest runs in a fresh `Store` with `HostConfig::fuel_per_invocation` fuel, the
     /// guest-time budget, and the memory, instance and table limits (D29). It can reach only
     /// `arc:cache/host`; the std-baseline WASI interfaces it imports are bound to traps (D28).
+    ///
+    /// Its `do` resolves callees in `registry` (§2.1; D13) and runs each in a new layer of
+    /// `ctx` in the same `Store` (D25, D27): fuel, guest time, store limits and every
+    /// per-invocation cap (D29) are shared by the whole `do` tree, and a trap anywhere in it
+    /// aborts this call (D31).
     ///
     /// # Blocking
     /// Runs the guest on the calling thread; `load` and `store` embed on the CPU (D10).
@@ -161,6 +195,7 @@ impl Executor {
     pub fn invoke_named(
         &self,
         ctx: &mut Context,
+        registry: &Arc<FunctionRegistry>,
         module: &CacheModule,
         payload: &Outputs,
         description: &str,
@@ -184,7 +219,13 @@ impl Executor {
         let frame = ctx.enter(payload).map_err(|e| host_fault(&e))?;
         let original = std::mem::replace(ctx, placeholder);
         #[cfg_attr(not(test), expect(unused_mut, reason = "test hooks only"))]
-        let mut state = HostState::new(original, frame, description, self.config());
+        let mut state = HostState::new(
+            original,
+            frame,
+            Arc::clone(registry),
+            description,
+            self.config(),
+        );
         #[cfg(test)]
         {
             state.hooks = self.hooks.clone();
@@ -198,7 +239,7 @@ impl Executor {
         let run = run(&mut guard.store, &linker, module, self.config());
         let layer = guard.restore();
         let state = guard.store.data_mut();
-        let written = std::mem::take(&mut state.written);
+        let written = state.take_entry_written();
         let narration = std::mem::take(&mut state.narration);
 
         // A failed restore wins over the guest's outcome: the caller must learn that `ctx`
@@ -302,7 +343,10 @@ fn run(
 
 /// Maps the typed errors a run can end with to [`ExecError`] by downcasting, never by message
 /// text (D31). `None` for anything else.
-fn classify(e: &wasmtime::Error) -> Option<ExecError> {
+pub(crate) fn classify(e: &wasmtime::Error) -> Option<ExecError> {
+    if let Some(Abort(exec)) = e.downcast_ref::<Abort>() {
+        return Some(exec.clone());
+    }
     if let Some(trap) = e.downcast_ref::<Trap>() {
         return Some(match trap {
             Trap::OutOfFuel => ExecError::OutOfFuel,
@@ -337,10 +381,14 @@ fn host_fault(e: &ContextError) -> ExecError {
 /// name is safe only because everything under it traps. Stub resources use
 /// `ResourceType::host::<()>`, a type no real resource uses. Anything else under an allowed
 /// WASI name (a core module, a component, a nested instance) is [`ExecError::Instantiate`].
-fn linker(engine: &Engine, module: &CacheModule) -> Result<Linker<HostState>, ExecError> {
+pub(crate) fn linker(
+    engine: &Engine,
+    module: &CacheModule,
+) -> Result<Linker<HostState>, ExecError> {
     let instantiate = |e: wasmtime::Error| ExecError::Instantiate(cap_name(&e.to_string()));
     let mut linker = Linker::<HostState>::new(engine);
     add_to_linker::<HostState, HasSelf<HostState>>(&mut linker, |s| s).map_err(instantiate)?;
+    crate::dispatch::add_to_linker(&mut linker).map_err(instantiate)?;
     for (name, import) in module.component().component_type().imports(engine) {
         if name == HOST_INTERFACE {
             continue;

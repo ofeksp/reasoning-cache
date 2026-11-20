@@ -148,7 +148,8 @@ pub enum ExecError {
     /// inside host imports excluded (D29).
     #[error("guest exceeded its time budget")]
     Timeout,
-    /// The guest hit a store limit (D29): memory or table growth. Embeds a fixed description.
+    /// The guest hit a store limit (D29): memory or table growth, including the store-wide
+    /// `HostConfig::max_total_memory_bytes` of a whole `do` tree. Embeds a fixed description.
     #[error("guest exceeded a resource limit: {0}")]
     ResourceLimit(&'static str),
     /// The guest trapped (D31): `unreachable` (where a Rust panic ends with
@@ -174,6 +175,11 @@ pub enum ExecError {
     /// (caller error); nothing ran.
     #[error("the module was compiled by a different engine")]
     WrongEngine,
+    /// [`crate::Executor::call`] found no function in the registry whose description scores
+    /// at least `HostConfig::do_min_score` (§2.1; D13) (caller error); nothing ran. Embeds the
+    /// caller's description, capped at 256 bytes.
+    #[error("no registered function matches {0:?}")]
+    NotFound(String),
     /// The description passed to `Executor::invoke_named` is longer than
     /// `HostConfig::max_text_bytes` (caller error); nothing ran. Embeds the two sizes.
     #[error("function description is {len} bytes, limit is {max}")]

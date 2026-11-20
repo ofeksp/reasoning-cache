@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 arc-core.workspace = true
+arc-embed.workspace = true
 hex.workspace = true
 proc-macro2.workspace = true
 rustix.workspace = true
@@ -22,7 +23,6 @@ toml.workspace = true
 wasmtime.workspace = true
 
 [dev-dependencies]
-arc-embed.workspace = true
 wat.workspace = true
 
 [lints]

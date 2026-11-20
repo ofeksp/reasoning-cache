@@ -1,19 +1,21 @@
 //! The host side of `arc:cache/host` (D26): the store data of one invocation and the imports a
-//! guest calls (§2.1 `load`, `store`, `narrate`).
+//! guest calls (§2.1 `load`, `store`, `narrate`, and the `outputs` resource `do` returns; `do`
+//! itself is in [`crate::dispatch`]).
 //!
 //! A recoverable problem (a size limit, invalid JSON, an unsupported primitive) is returned to
 //! the guest as a `host-error` (D31). A host-side fault (an embedding error, a broken
 //! invariant) is returned as a [`HostFault`] trap, which aborts the whole invocation (D31).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arc_core::{Context, Frame, Value};
+use arc_core::{Context, Frame, Layer, Value};
 use wasmtime::component::Resource;
 use wasmtime::{ResourceLimiter, StoreLimits, StoreLimitsBuilder};
 
-use crate::HostConfig;
-use crate::bindings::arc::cache::host::{Host, HostOutputs, Loaded, Outputs};
+use crate::bindings::arc::cache::host::{Host, HostOutputs, Loaded};
+use crate::{FunctionRegistry, HostConfig};
 
 pub(crate) use crate::bindings::arc::cache::host::HostError as WitError;
 
@@ -37,14 +39,27 @@ pub(crate) struct LimitExceeded(pub(crate) &'static str);
 #[error("called the trapped WASI stub {0}")]
 pub(crate) struct WasiStubCalled(pub(crate) String);
 
+/// A nested `do` aborts the invocation with this exact [`crate::ExecError`] (D31): a callee
+/// compiled by another engine, or one that does not link against this host.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct Abort(pub(crate) crate::ExecError);
+
 /// [`StoreLimits`] whose refusals are a typed [`LimitExceeded`] error, so the executor can
-/// tell a limit from other faults by downcasting rather than by message text (D31).
-pub(crate) struct Limiter(StoreLimits);
+/// tell a limit from other faults by downcasting rather than by message text (D31), plus the
+/// store-wide `max_total_memory_bytes` (D29): a `do` tree shares one store, and every instance
+/// in it may own a linear memory up to `max_memory_bytes`.
+pub(crate) struct Limiter {
+    limits: StoreLimits,
+    /// Bytes of all linear memories of the store, as approved by `memory_growing`.
+    total_memory: usize,
+    max_total_memory: usize,
+}
 
 impl Limiter {
     pub(crate) fn new(config: &HostConfig) -> Self {
-        Self(
-            StoreLimitsBuilder::new()
+        Self {
+            limits: StoreLimitsBuilder::new()
                 .memory_size(config.max_memory_bytes)
                 .instances(usize::try_from(config.max_instances).unwrap_or(usize::MAX))
                 .tables(usize::try_from(config.max_tables).unwrap_or(usize::MAX))
@@ -52,21 +67,35 @@ impl Limiter {
                 .table_elements(config.max_table_elements)
                 .trap_on_grow_failure(true)
                 .build(),
-        )
+            total_memory: 0,
+            max_total_memory: config.max_total_memory_bytes,
+        }
     }
 }
 
 impl ResourceLimiter for Limiter {
+    /// Also called for a memory's initial allocation (`current` = 0), so the total covers
+    /// every memory of every instance in the store.
     fn memory_growing(
         &mut self,
         current: usize,
         desired: usize,
         maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
-        match self.0.memory_growing(current, desired, maximum) {
-            Ok(true) => Ok(true),
-            _ => Err(wasmtime::Error::new(LimitExceeded("linear memory"))),
+        match self.limits.memory_growing(current, desired, maximum) {
+            Ok(true) => {}
+            _ => return Err(wasmtime::Error::new(LimitExceeded("linear memory"))),
         }
+        let total = self
+            .total_memory
+            .saturating_add(desired.saturating_sub(current));
+        if total > self.max_total_memory {
+            return Err(wasmtime::Error::new(LimitExceeded("total linear memory")));
+        }
+        // A failed allocation after this traps (`memory_grow_failed`), so the invocation is
+        // aborted and the over-count never matters.
+        self.total_memory = total;
+        Ok(true)
     }
 
     fn memory_grow_failed(&mut self, _error: wasmtime::Error) -> wasmtime::Result<()> {
@@ -79,7 +108,7 @@ impl ResourceLimiter for Limiter {
         desired: usize,
         maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
-        match self.0.table_growing(current, desired, maximum) {
+        match self.limits.table_growing(current, desired, maximum) {
             Ok(true) => Ok(true),
             _ => Err(wasmtime::Error::new(LimitExceeded("table elements"))),
         }
@@ -90,15 +119,15 @@ impl ResourceLimiter for Limiter {
     }
 
     fn instances(&self) -> usize {
-        self.0.instances()
+        self.limits.instances()
     }
 
     fn tables(&self) -> usize {
-        self.0.tables()
+        self.limits.tables()
     }
 
     fn memories(&self) -> usize {
-        self.0.memories()
+        self.limits.memories()
     }
 }
 
@@ -129,18 +158,52 @@ impl NarrationEntry {
 /// [`NarrationEntry::function`] of a function run by [`crate::Executor::invoke`].
 pub const ENTRY_FUNCTION: &str = "<entry>";
 
-/// The store data of one top-level invocation (D25).
+/// The host side of an `outputs` handle (D27): its own resource type, so no other host
+/// resource (the WASI stubs use `()`) can pass as one. Never constructed: a handle is a
+/// `Resource<OutputsRep>` whose rep keys [`HostState`]'s outputs table.
+#[derive(Debug)]
+#[allow(unreachable_pub, reason = "bindgen re-exports it with `pub use`")]
+pub enum OutputsRep {}
+
+/// One live `outputs` handle (D27): a callee's written set with its embeddings, owned by the
+/// call scope whose `do` created it.
+struct OutputsSlot {
+    /// Call depth of the owning scope (0 = the entry function).
+    scope: usize,
+    layer: Layer,
+}
+
+/// One active call scope (§2.1 `do`; D23, D27): the entry function, or a `do` callee.
+pub(crate) struct Scope {
+    /// The description the function runs under: the resolved registry description for a
+    /// callee, or the entry function's (narration labels, D29 narration bytes).
+    function: String,
+    /// `ctx.depth()` right after this scope's layer was pushed.
+    pub(crate) ctx_depth: usize,
+    /// Descriptions stored while this scope's layer was on top, the written set (D27), each
+    /// with its stored size (description plus JSON text) for `max_stored_bytes` (D29).
+    pub(crate) written: BTreeMap<String, usize>,
+}
+
+/// The store data of one top-level invocation and every `do` under it (D25).
 ///
 /// The caller's `Context` is moved in for the call (`Store<T>` needs `T: 'static`) and moved
-/// back on every path by the executor.
+/// back on every path by the executor. The per-invocation counters (D29) live here once and are
+/// shared by the whole `do` tree; nothing resets them for a callee.
 pub(crate) struct HostState {
     pub(crate) ctx: Context,
     /// The payload layer's frame (§2.1, D23), exited by the executor.
     pub(crate) frame: Option<Frame>,
-    /// Descriptions stored while the payload layer was on top, the written set (D27), each with
-    /// its stored size (description plus JSON text) for `max_stored_bytes` (D29).
-    pub(crate) written: BTreeMap<String, usize>,
-    /// Sum of the sizes in `written`.
+    /// The function registry `do` resolves in (§2.1; D13).
+    pub(crate) registry: Arc<FunctionRegistry>,
+    /// The entry function's call scope.
+    entry: Scope,
+    /// Active `do` callees' scopes, outermost first; the last one is running (D23).
+    callees: Vec<Scope>,
+    /// Distinct descriptions stored so far in the whole tree (`max_stored_entries`, D29).
+    stored_entries: usize,
+    /// Stored bytes so far in the whole tree (`max_stored_bytes`, D29); a popped callee's
+    /// entries are not given back, an overwrite in the same layer replaces the old size.
     stored_bytes: usize,
     /// Embedder calls caused by imports so far (`max_embed_calls`, D29).
     embed_calls: usize,
@@ -148,8 +211,10 @@ pub(crate) struct HostState {
     parsed_bytes: usize,
     pub(crate) narration: Vec<NarrationEntry>,
     narration_bytes: usize,
-    function: String,
-    config: HostConfig,
+    /// Live `outputs` handles by rep (`max_outputs_handles`, D29).
+    outputs: BTreeMap<u32, OutputsSlot>,
+    next_rep: u32,
+    pub(crate) config: HostConfig,
     pub(crate) limiter: Limiter,
     started: Instant,
     /// Time spent inside host imports, excluded from the guest-time budget (D29).
@@ -169,17 +234,32 @@ pub(crate) struct TestHooks {
 }
 
 impl HostState {
-    pub(crate) fn new(ctx: Context, frame: Frame, function: &str, config: &HostConfig) -> Self {
+    pub(crate) fn new(
+        ctx: Context,
+        frame: Frame,
+        registry: Arc<FunctionRegistry>,
+        function: &str,
+        config: &HostConfig,
+    ) -> Self {
+        let entry = Scope {
+            function: function.to_owned(),
+            ctx_depth: ctx.depth(),
+            written: BTreeMap::new(),
+        };
         Self {
             ctx,
             frame: Some(frame),
-            written: BTreeMap::new(),
+            registry,
+            entry,
+            callees: Vec::new(),
+            stored_entries: 0,
             stored_bytes: 0,
             embed_calls: 0,
             parsed_bytes: 0,
             narration: Vec::new(),
             narration_bytes: 0,
-            function: function.to_owned(),
+            outputs: BTreeMap::new(),
+            next_rep: 0,
             config: config.clone(),
             limiter: Limiter::new(config),
             started: Instant::now(),
@@ -196,26 +276,98 @@ impl HostState {
         std::thread::sleep(self.hooks.host_delay);
     }
 
-    /// The written set's descriptions, in order.
+    /// The running function's written set's descriptions, in order.
     #[cfg(test)]
     pub(crate) fn written_descriptions(&self) -> Vec<String> {
-        self.written.keys().cloned().collect()
+        self.scope().written.keys().cloned().collect()
+    }
+
+    /// The running call scope.
+    fn scope(&self) -> &Scope {
+        self.callees.last().unwrap_or(&self.entry)
+    }
+
+    fn scope_mut(&mut self) -> &mut Scope {
+        self.callees.last_mut().unwrap_or(&mut self.entry)
+    }
+
+    /// Call depth of the running function: 0 for the entry function.
+    pub(crate) fn call_depth(&self) -> usize {
+        self.callees.len()
+    }
+
+    /// Takes the entry function's written set (D27).
+    pub(crate) fn take_entry_written(&mut self) -> BTreeMap<String, usize> {
+        std::mem::take(&mut self.entry.written)
+    }
+
+    /// Starts a callee's scope (§2.1 `do`) right after its layer was pushed.
+    pub(crate) fn push_scope(&mut self, function: String) {
+        let ctx_depth = self.ctx.depth();
+        self.callees.push(Scope {
+            function,
+            ctx_depth,
+            written: BTreeMap::new(),
+        });
+    }
+
+    /// Ends the running callee's scope and frees the `outputs` handles it owned: they lived in
+    /// the callee instance's handle table, which nothing can reach again (D27). `None` if the
+    /// entry function is running (a host bug).
+    pub(crate) fn pop_scope(&mut self) -> Option<Scope> {
+        let depth = self.call_depth();
+        let scope = self.callees.pop()?;
+        self.outputs.retain(|_, slot| slot.scope != depth);
+        Some(scope)
+    }
+
+    /// Adds a callee's outputs as a handle owned by the running scope, within
+    /// `max_outputs_handles` (D29).
+    pub(crate) fn push_outputs(&mut self, layer: Layer) -> Result<u32, WitError> {
+        let max = self.config.max_outputs_handles;
+        if self.outputs.len() >= max {
+            return Err(WitError::Limit(format!(
+                "this invocation holds {max} outputs handles, the limit"
+            )));
+        }
+        let rep = self.next_rep;
+        self.next_rep = rep.checked_add(1).ok_or_else(|| {
+            WitError::Limit("this invocation created too many outputs handles".into())
+        })?;
+        let scope = self.call_depth();
+        self.outputs.insert(rep, OutputsSlot { scope, layer });
+        Ok(rep)
+    }
+
+    /// The layer behind an `outputs` handle of the running scope. A rep of another scope is a
+    /// host fault: wasmtime keeps handle tables per instance, so it cannot happen (D27).
+    fn outputs_layer(&self, handle: &Resource<OutputsRep>) -> wasmtime::Result<&Layer> {
+        match self.outputs.get(&handle.rep()) {
+            Some(slot) if slot.scope == self.call_depth() => Ok(&slot.layer),
+            _ => Err(fault("outputs", "handle is not live in this call scope")),
+        }
     }
 
     /// Counts one embedder call against `max_embed_calls` (D29), or refuses it.
-    fn charge_embed(&mut self) -> Result<(), WitError> {
+    pub(crate) fn charge_embed(&mut self) -> Result<(), WitError> {
+        self.charge_embeds(1)
+    }
+
+    /// Counts `n` embedder calls against `max_embed_calls` (D29), or refuses them all.
+    pub(crate) fn charge_embeds(&mut self, n: usize) -> Result<(), WitError> {
         let max = self.config.max_embed_calls;
-        if self.embed_calls >= max {
+        let total = self.embed_calls.saturating_add(n);
+        if total > max {
             return Err(WitError::Limit(format!(
-                "this invocation made {max} embedder calls, the limit"
+                "this invocation would make {total} embedder calls, limit is {max}"
             )));
         }
-        self.embed_calls += 1;
+        self.embed_calls = total;
         Ok(())
     }
 
     /// Counts `len` JSON bytes against `max_parsed_json_bytes` (D29), or refuses them.
-    fn charge_parse(&mut self, len: usize) -> Result<(), WitError> {
+    pub(crate) fn charge_parse(&mut self, len: usize) -> Result<(), WitError> {
         let total = self.parsed_bytes.saturating_add(len);
         let max = self.config.max_parsed_json_bytes;
         if total > max {
@@ -233,14 +385,14 @@ impl HostState {
     }
 
     /// Runs one import body, adding its duration to the host time (D29).
-    fn timed<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
+    pub(crate) fn timed<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
         let start = Instant::now();
         let result = body(self);
         self.host_time = self.host_time.saturating_add(start.elapsed());
         result
     }
 
-    fn text_limit(&self, what: &str, text: &str) -> Result<(), WitError> {
+    pub(crate) fn text_limit(&self, what: &str, text: &str) -> Result<(), WitError> {
         let max = self.config.max_text_bytes;
         if text.len() > max {
             return Err(WitError::Limit(format!(
@@ -331,12 +483,14 @@ fn unsupported<T>(name: &str) -> Result<T, WitError> {
 
 impl HostState {
     /// The checks of `store` that come before any work: text limit, `max_stored_entries` and
-    /// `max_stored_bytes` (D29). Returns the entry's size and the new stored total.
+    /// `max_stored_bytes` (D29), counted over the whole `do` tree; only an overwrite in the
+    /// running scope's own layer replaces an earlier size. Returns the entry's size and the new
+    /// stored total.
     fn admit_store(&self, description: &str, value: &str) -> Result<(usize, usize), WitError> {
         self.text_limit("description", description)?;
-        let previous = self.written.get(description).copied();
+        let previous = self.scope().written.get(description).copied();
         let max_entries = self.config.max_stored_entries;
-        if previous.is_none() && self.written.len() >= max_entries {
+        if previous.is_none() && self.stored_entries >= max_entries {
             return Err(WitError::Limit(format!(
                 "this invocation stored {max_entries} descriptions, the limit"
             )));
@@ -420,7 +574,9 @@ impl Host for HostState {
             s.ctx
                 .store(&description, value)
                 .map_err(|e| fault("store", e))?;
-            s.written.insert(description, size);
+            if s.scope_mut().written.insert(description, size).is_none() {
+                s.stored_entries += 1;
+            }
             s.stored_bytes = total;
             Ok(Ok(()))
         })
@@ -442,9 +598,10 @@ impl Host for HostState {
                     "narration has {max_entries} entries, the limit"
                 ))));
             }
+            let function = s.scope().function.clone();
             let bytes = s
                 .narration_bytes
-                .saturating_add(s.function.len())
+                .saturating_add(function.len())
                 .saturating_add(text.len());
             let max_bytes = s.config.max_narration_bytes;
             if bytes > max_bytes {
@@ -453,18 +610,20 @@ impl Host for HostState {
                 ))));
             }
             s.narration_bytes = bytes;
-            s.narration
-                .push(NarrationEntry::new(0, s.function.clone(), text));
+            let depth = s.call_depth();
+            s.narration.push(NarrationEntry::new(depth, function, text));
             Ok(Ok(()))
         })
     }
 
+    /// Never called: the executor shadows this binding with [`crate::dispatch`]'s `do`, which
+    /// needs the store to instantiate the callee. Faults if it ever is.
     fn do_(
         &mut self,
         _description: String,
         _payload: String,
-    ) -> wasmtime::Result<Result<Resource<Outputs>, WitError>> {
-        Ok(unsupported("do"))
+    ) -> wasmtime::Result<Result<Resource<OutputsRep>, WitError>> {
+        Err(fault("do", "bound without the executor's dispatcher"))
     }
 
     fn lm(&mut self, _prompt: String) -> wasmtime::Result<Result<String, WitError>> {
@@ -504,39 +663,77 @@ impl Host for HostState {
     }
 }
 
-/// The `outputs` resource (D27) is created only by `do` (slice 03), so in this host no guest
-/// can hold a handle; the methods are unreachable and fault if ever called.
+/// The `outputs` resource (§2.1, Figure 2; D27): a `do` callee's written set with its
+/// embeddings, usable only by the call scope whose `do` created it.
 impl HostOutputs for HostState {
+    /// Searches **only** this outputs layer, with the context's `load_min_score` (D12). Embeds
+    /// the query (one embedder call, `max_embed_calls`, D29) and nothing else: the outputs keep
+    /// the callee's embeddings (D27).
     fn load(
         &mut self,
-        _self_: Resource<Outputs>,
-        _query: String,
+        self_: Resource<OutputsRep>,
+        query: String,
     ) -> wasmtime::Result<Result<Option<Loaded>, WitError>> {
-        Err(fault(
-            "outputs.load",
-            "no outputs resource exists in this host",
-        ))
+        self.timed(|s| {
+            s.outputs_layer(&self_)?;
+            if let Err(e) = s
+                .text_limit("query", &query)
+                .and_then(|()| s.charge_embed())
+            {
+                return Ok(Err(e));
+            }
+            let embedder = Arc::clone(s.ctx.embedder());
+            let q = embedder
+                .embed_one(&query)
+                .map_err(|e| fault("outputs.load", e))?;
+            let min_score = s.ctx.config().load_min_score;
+            let layer = s.outputs_layer(&self_)?;
+            let Some(hit) = layer
+                .load(&q, min_score)
+                .map_err(|e| fault("outputs.load", e))?
+            else {
+                return Ok(Ok(None));
+            };
+            let value = serde_json::to_string(hit.value).map_err(|e| fault("outputs.load", e))?;
+            Ok(Ok(Some(Loaded {
+                description: hit.description.to_owned(),
+                value,
+                score: hit.score,
+            })))
+        })
     }
 
+    /// The value stored under exactly `description`, as JSON text; no embedding.
     fn get(
         &mut self,
-        _self_: Resource<Outputs>,
-        _description: String,
+        self_: Resource<OutputsRep>,
+        description: String,
     ) -> wasmtime::Result<Option<String>> {
-        Err(fault(
-            "outputs.get",
-            "no outputs resource exists in this host",
-        ))
+        self.timed(|s| {
+            let layer = s.outputs_layer(&self_)?;
+            layer
+                .get_exact(&description)
+                .map(|v| serde_json::to_string(v).map_err(|e| fault("outputs.get", e)))
+                .transpose()
+        })
     }
 
-    fn to_json(&mut self, _self_: Resource<Outputs>) -> wasmtime::Result<String> {
-        Err(fault(
-            "outputs.to-json",
-            "no outputs resource exists in this host",
-        ))
+    /// The whole written set as one JSON object (the §2.1 output dict).
+    fn to_json(&mut self, self_: Resource<OutputsRep>) -> wasmtime::Result<String> {
+        self.timed(|s| {
+            let layer = s.outputs_layer(&self_)?;
+            let map: arc_core::Outputs = layer
+                .iter()
+                .map(|(d, v)| (d.to_owned(), v.clone()))
+                .collect();
+            serde_json::to_string(&map).map_err(|e| fault("outputs.to-json", e))
+        })
     }
 
-    fn drop(&mut self, _rep: Resource<Outputs>) -> wasmtime::Result<()> {
+    /// Frees the handle, which counts against `max_outputs_handles` (D29) until then.
+    fn drop(&mut self, rep: Resource<OutputsRep>) -> wasmtime::Result<()> {
+        self.outputs_layer(&rep)?;
+        self.outputs.remove(&rep.rep());
         Ok(())
     }
 }
@@ -551,14 +748,11 @@ pub(crate) fn test_state(config: &HostConfig) -> HostState {
 /// Test helper: as [`test_state`], with the function invoked under `function`.
 #[cfg(test)]
 pub(crate) fn test_state_named(config: &HostConfig, function: &str) -> HostState {
-    use std::sync::Arc;
-    let mut ctx = Context::new(
-        Arc::new(arc_embed::FakeEmbedder::new(64).unwrap()),
-        arc_core::ContextConfig::default(),
-    )
-    .unwrap();
+    let embedder = Arc::new(arc_embed::FakeEmbedder::new(64).unwrap());
+    let registry = Arc::new(FunctionRegistry::new(embedder.clone(), config).unwrap());
+    let mut ctx = Context::new(embedder, arc_core::ContextConfig::default()).unwrap();
     let frame = ctx.enter(&arc_core::Outputs::new()).unwrap();
-    HostState::new(ctx, frame, function, config)
+    HostState::new(ctx, frame, registry, function, config)
 }
 
 /// Test helper: calls every unsupported primitive on a fresh state.
@@ -567,10 +761,6 @@ pub(crate) fn unsupported_results(exec: &crate::Executor) -> Vec<(&'static str, 
     let mut s = test_state(exec.config());
     let e = |r: wasmtime::Result<Result<String, WitError>>| r.unwrap().unwrap_err();
     vec![
-        (
-            "do",
-            s.do_(String::new(), "{}".into()).unwrap().unwrap_err(),
-        ),
         ("lm", e(s.lm(String::new()))),
         ("extract", e(s.extract(String::new(), String::new()))),
         ("convert", e(s.convert("1".into(), String::new()))),

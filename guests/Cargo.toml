@@ -20,6 +20,16 @@ members = [
     "panic",
     "spin",
     "sum",
+    # `do` fixtures (M3/03).
+    "call-err",
+    "call-spin",
+    "callee-loads-caller",
+    "caller-double",
+    "double",
+    "fanout",
+    "script",
+    "self-recurse",
+    "try-unrelated",
 ]
 # `template` is its own host-owned workspace (D30), built only through `build_function`.
 exclude = ["template"]
