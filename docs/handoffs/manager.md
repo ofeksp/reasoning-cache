@@ -17,7 +17,7 @@ Last updated: 2026-11-20 (main at `24c698d`).
 - Force-push is denied, so branches merge `main` in rather than rebasing. Merge PRs with
   `gh pr merge --merge`.
 - **Decision numbers:** claimed in open PRs before they reach `main`. Check `main` *and* open
-  PRs. Used so far: D1–D31 on `main`; **D32** (per-user ledger) is claimed by PR #27; D32, D33 and D34 are on `main` too (next free: D35).
+  PRs. Used so far: D1–D34 on `main` (next free: D35).
 - Polling CI with `gh` is avoided. Check once when a lead reports in.
 
 ## In flight
