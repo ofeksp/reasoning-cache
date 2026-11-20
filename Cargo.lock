@@ -12,6 +12,10 @@ dependencies = [
 [[package]]
 name = "arc-core"
 version = "0.1.0"
+dependencies = [
+ "arc-embed",
+ "thiserror",
+]
 
 [[package]]
 name = "arc-embed"

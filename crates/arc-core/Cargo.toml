@@ -9,6 +9,8 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+arc-embed.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true
