@@ -1,0 +1,237 @@
+//! The [`Embedder`] trait and the unit-length [`Embedding`] vector type.
+//!
+//! Paper §2.1: each memory layer is "backed by a CPU-powered vector store using a
+//! small semantic embedding model"; §3.4 names EmbeddingGemma (768-d). The paper does
+//! not fix normalisation or the index metric. Decision D10 (`docs/ARCHITECTURE.md`):
+//! embedders return L2-normalised vectors, so similarity is cosine = inner product.
+
+/// Errors produced while building embeddings or running an embedder.
+///
+/// Messages never include the embedded text (it may be user data); only lengths
+/// and counts.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum EmbedError {
+    /// The input vector had no components.
+    #[error("embedding vector is empty")]
+    EmptyVector,
+    /// The input vector contained NaN or an infinity.
+    #[error("embedding vector contains a non-finite component")]
+    NonFinite,
+    /// The input vector had zero L2 norm and cannot be normalised.
+    #[error("embedding vector has zero norm")]
+    ZeroNorm,
+    /// Two vectors (or a vector and an embedder) disagree on dimension.
+    #[error("dimension mismatch: expected {expected}, got {got}")]
+    DimensionMismatch {
+        /// The dimension that was required.
+        expected: usize,
+        /// The dimension that was supplied.
+        got: usize,
+    },
+    /// An embedder was configured with an invalid dimension (must be at least 1).
+    #[error("invalid embedding dimension {0}; must be at least 1")]
+    InvalidDimension(usize),
+    /// The embedding backend (e.g. the ONNX runtime, M2) failed.
+    #[error("embedding backend error: {0}")]
+    Backend(String),
+}
+
+/// A non-empty, finite, L2-normalised embedding vector (D10).
+///
+/// Because every `Embedding` has unit length, [`Embedding::dot`] is the cosine
+/// similarity.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Embedding(Vec<f32>);
+
+impl Embedding {
+    /// Normalises `values` to unit L2 length.
+    ///
+    /// # Errors
+    /// [`EmbedError::EmptyVector`] if `values` is empty, [`EmbedError::NonFinite`] if
+    /// any component is NaN or infinite, [`EmbedError::ZeroNorm`] if the norm is zero.
+    pub fn new(values: Vec<f32>) -> Result<Self, EmbedError> {
+        if values.is_empty() {
+            return Err(EmbedError::EmptyVector);
+        }
+        if values.iter().any(|x| !x.is_finite()) {
+            return Err(EmbedError::NonFinite);
+        }
+        // Accumulate in f64 so very large or very small components neither overflow
+        // nor underflow before normalisation.
+        let norm = values
+            .iter()
+            .map(|&x| f64::from(x) * f64::from(x))
+            .sum::<f64>()
+            .sqrt();
+        if norm == 0.0 || !norm.is_finite() {
+            return Err(EmbedError::ZeroNorm);
+        }
+        #[allow(clippy::cast_possible_truncation)] // unit-range values fit in f32
+        let unit: Vec<f32> = values
+            .into_iter()
+            .map(|x| (f64::from(x) / norm) as f32)
+            .collect();
+        Ok(Self(unit))
+    }
+
+    /// The components of the vector.
+    pub fn as_slice(&self) -> &[f32] {
+        &self.0
+    }
+
+    /// The number of components.
+    pub fn dim(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Cosine similarity with `other` (the inner product, since both are unit length).
+    ///
+    /// # Errors
+    /// [`EmbedError::DimensionMismatch`] if the dimensions differ.
+    pub fn dot(&self, other: &Embedding) -> Result<f32, EmbedError> {
+        if self.dim() != other.dim() {
+            return Err(EmbedError::DimensionMismatch {
+                expected: self.dim(),
+                got: other.dim(),
+            });
+        }
+        Ok(self.0.iter().zip(&other.0).map(|(a, b)| a * b).sum())
+    }
+}
+
+/// Maps texts to [`Embedding`]s (paper §2.1, §3.4; D10).
+///
+/// Object-safe: higher layers hold it as `Arc<dyn Embedder>`.
+///
+/// `embed` is synchronous and CPU-bound (D10). Async callers (M2/M5) must not call it
+/// directly on an async executor thread; run it via `tokio::task::spawn_blocking` (or
+/// an equivalent blocking-pool hand-off).
+pub trait Embedder: Send + Sync + std::fmt::Debug {
+    /// Dimension of every embedding this embedder returns.
+    fn dim(&self) -> usize;
+
+    /// Embeds a batch of texts: one output per input, in the same order, each of
+    /// length [`Embedder::dim`].
+    fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError>;
+
+    /// Embeds a single text.
+    fn embed_one(&self, text: &str) -> Result<Embedding, EmbedError> {
+        let mut out = self.embed(&[text])?;
+        let n = out.len();
+        match out.pop() {
+            Some(e) if n == 1 => Ok(e),
+            _ => Err(EmbedError::Backend(format!(
+                "embedder returned {n} outputs for 1 input"
+            ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// Tolerance of the unit-norm invariant.
+    const NORM_TOLERANCE: f32 = 1e-4;
+
+    fn norm(v: &[f32]) -> f32 {
+        v.iter().map(|x| x * x).sum::<f32>().sqrt()
+    }
+
+    #[test]
+    fn new_normalises_to_unit_length() {
+        let e = Embedding::new(vec![3.0, 4.0]).unwrap();
+        assert_eq!(e.dim(), 2);
+        assert!((norm(e.as_slice()) - 1.0).abs() < NORM_TOLERANCE);
+        assert!((e.as_slice()[0] - 0.6).abs() < 1e-6);
+        assert!((e.as_slice()[1] - 0.8).abs() < 1e-6);
+
+        // Already-unit and tiny-magnitude inputs also end up unit length.
+        let tiny = Embedding::new(vec![1e-20, -2e-20, 3e-20]).unwrap();
+        assert!((norm(tiny.as_slice()) - 1.0).abs() < NORM_TOLERANCE);
+        let big = Embedding::new(vec![1e20, 1e20]).unwrap();
+        assert!((norm(big.as_slice()) - 1.0).abs() < NORM_TOLERANCE);
+        assert!(big.as_slice().iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn new_rejects_empty_nonfinite_and_zero() {
+        assert!(matches!(
+            Embedding::new(vec![]),
+            Err(EmbedError::EmptyVector)
+        ));
+        assert!(matches!(
+            Embedding::new(vec![1.0, f32::NAN]),
+            Err(EmbedError::NonFinite)
+        ));
+        assert!(matches!(
+            Embedding::new(vec![f32::INFINITY, 1.0]),
+            Err(EmbedError::NonFinite)
+        ));
+        assert!(matches!(
+            Embedding::new(vec![f32::NEG_INFINITY]),
+            Err(EmbedError::NonFinite)
+        ));
+        assert!(matches!(
+            Embedding::new(vec![0.0, 0.0, -0.0]),
+            Err(EmbedError::ZeroNorm)
+        ));
+    }
+
+    #[test]
+    fn dot_is_cosine_and_checks_dims() {
+        let a = Embedding::new(vec![1.0, 0.0]).unwrap();
+        let b = Embedding::new(vec![0.0, 2.0]).unwrap();
+        let c = Embedding::new(vec![5.0, 5.0]).unwrap();
+        assert!((a.dot(&a).unwrap() - 1.0).abs() < 1e-6);
+        assert!(a.dot(&b).unwrap().abs() < 1e-6);
+        assert!((a.dot(&c).unwrap() - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+        let neg = Embedding::new(vec![-1.0, 0.0]).unwrap();
+        assert!((a.dot(&neg).unwrap() + 1.0).abs() < 1e-6);
+        // Agrees with the crate-level cosine helper on unnormalised inputs.
+        let (raw_x, raw_y) = (vec![0.3, -1.2, 4.0], vec![2.0, 0.5, -1.0]);
+        let expected = crate::cosine_similarity(&raw_x, &raw_y).unwrap();
+        let got = Embedding::new(raw_x)
+            .unwrap()
+            .dot(&Embedding::new(raw_y).unwrap());
+        assert!((got.unwrap() - expected).abs() < 1e-5);
+
+        let d3 = Embedding::new(vec![1.0, 1.0, 1.0]).unwrap();
+        assert!(matches!(
+            a.dot(&d3),
+            Err(EmbedError::DimensionMismatch {
+                expected: 2,
+                got: 3
+            })
+        ));
+    }
+
+    #[derive(Debug)]
+    struct Constant;
+
+    impl Embedder for Constant {
+        fn dim(&self) -> usize {
+            2
+        }
+        fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
+            texts
+                .iter()
+                .map(|t| Embedding::new(vec![1.0, f32::from(u16::try_from(t.len()).unwrap())]))
+                .collect()
+        }
+    }
+
+    #[test]
+    fn dyn_embedder_is_send_sync() {
+        fn assert_send_sync<T: Send + Sync + ?Sized>() {}
+        assert_send_sync::<dyn Embedder>();
+        assert_send_sync::<Arc<dyn Embedder>>();
+
+        let e: Arc<dyn Embedder> = Arc::new(Constant);
+        let one = e.embed_one("abc").unwrap();
+        assert_eq!(one, e.embed(&["abc"]).unwrap().remove(0));
+        assert_eq!(one.dim(), e.dim());
+    }
+}
