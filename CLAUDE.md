@@ -38,6 +38,8 @@ A change is done only when `scripts/gate test` passes. Never bypass hooks (`--no
   approves may be merged without asking the user. Approve only with CI `gate full` green,
   evidenced findings resolved and every acceptance criterion mapped to code + test. Still
   escalate to the user: open decisions, API spend, cross-milestone design changes.
+  Standing approval: a PR that only touches `docs/handoffs/` may merge on green CI; tell the
+  manager afterwards.
 - **Project knowledge lives in the repo**, not in Claude's per-user memory. Put rules and
   decisions in this file, `docs/` or `.claude/agents/`, so every agent and session sees them.
 
