@@ -22,9 +22,12 @@ Follow `docs/ORCHESTRATION.md` exactly. Read `CLAUDE.md`, `docs/ARCHITECTURE.md`
    acceptance-criteria mapping, review outcome). Merge only after the manager approves.
    Exception: a PR that only touches `docs/handoffs/` and/or appends to
    `docs/orchestration-notes.md` may merge on green CI; tell the manager.
-4. After every slice, write a handoff in `docs/handoffs/` from the template, even if you
-   intend to continue. Stop and hand off at a slice boundary if your context is getting
-   long or the milestone's scope changed.
+4. After every slice, write a handoff in `docs/handoffs/` from the template. Then tell the
+   manager "ready to rotate": a lead session normally covers one slice, and a fresh lead
+   continues from your handoff. If your context grows large mid-slice, write an interim
+   handoff and ask to rotate. Keep your context small: reviewers and implementers return short
+   summaries (full reports go to PR comments and the PR description); don't read whole diffs,
+   CI logs or files yourself when a subagent can return the verdict.
 5. Never resolve an "open" decision in ARCHITECTURE.md yourself. Escalate it with options.
 
 Do not write production code yourself. Never run `scripts/gate live` or anything that
