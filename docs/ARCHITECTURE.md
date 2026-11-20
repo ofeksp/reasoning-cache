@@ -38,7 +38,7 @@ invocation cost.
 | D3 | EmbeddingGemma 2 runs **in-process via ONNX Runtime** (`ort` crate) on CPU | decided |
 | D4 | S/B/G/J = `claude-opus-5-5`, T = `claude-haiku-5-5`, overridable per role via env | decided |
 | D5 | How generated Rust is executed (see below) | **open: decide in M3** |
-| D6 | `dict[str, Any]` ↔ `serde_json::Value` (maps as `serde_json::Map`; `arc_core::Outputs`) | decided (M1) |
+| D6 | `dict[str, Any]` ↔ `serde_json::Value` (maps as `serde_json::Map`; `arc_core::Outputs`). Unlike Python dicts, `Outputs` does not preserve insertion order (key order under current features): same-score payload ties resolve by key order and `Layer::into_outputs` loses `store` order, while `Layer::iter` keeps insertion order. | decided (M1) |
 | D7 | Async: `tokio`; HTTP: `reqwest` + rustls | proposed |
 | D8 | IS1 similarity threshold, extraction round-trips N, granularity default: the paper does not give these, so they are configurable and calibrated on a dev split | proposed |
 | D9 | Thinking/sampling: the paper gives S and B a 4096-token thinking budget and runs T at temperature 0 (§3.4). Neither is expressible on our models: `budget_tokens` and non-default `temperature` return HTTP 400 on Opus 5.5 / Haiku 5.5. We use adaptive thinking with a configurable `effort` per role (default S/B/G/J `high`, T `low`) and get determinism from record/replay, not temperature. | proposed (deviation from paper) |
