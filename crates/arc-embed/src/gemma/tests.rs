@@ -430,9 +430,11 @@ fn paraphrases_closer_than_unrelated() {
 
 /// Token ids for the official `google/embeddinggemma-2` `tokenizer.json` (HF commit
 /// f9972ac22e696a105c482202646979e33e4b5a1e), checked against Python `tokenizers`
-/// 0.23.3 `encode(text, add_special_tokens=True)`. The last case deliberately differs:
-/// Hugging Face turns a literal `<eos>` in the text into the control token (`[2, 1, 1]`);
-/// we encode it as plain text (D3 notes).
+/// 0.23.3 `encode(text, add_special_tokens=True)`. The last case deliberately differs
+/// (D21): Hugging Face turns a literal `<eos>` in the text into the control token
+/// (`[2, 1, 1]`), while we encode it as plain text so that user or LLM-generated text
+/// cannot inject control tokens. Literal special tokens were the only 2/21 differences
+/// from the reference in PR #14.
 #[test]
 #[ignore = "needs models/embeddinggemma-2/tokenizer.json"]
 #[allow(clippy::unreadable_literal)] // token ids, copied verbatim from the reference
