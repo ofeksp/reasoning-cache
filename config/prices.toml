@@ -1,0 +1,57 @@
+# Model prices for cost accounting and the budget guard (spec M2/02; D14-D16, D24).
+#
+# Source: https://platform.claude.com/docs/en/about-claude/pricing, read 2026-11-20.
+# Units: USD per million tokens (MTok). Every price is read exactly from its literal as
+# integer micro-dollars per MTok, so at most six decimal places, no sign or exponent.
+#
+# Each model has tiers sorted by `max_prompt_tokens` (strictly ascending, inclusive).
+# Prompt tokens = input + cache writes + cache reads ("a request's prompt length counts all
+# of its input tokens, including cache reads and cache writes"); the whole call is billed
+# at the first tier that fits (D15). The last tier must be "inf".
+#
+# Optional top-level key (must come before any table): `opaque_block_tokens = N`. The
+# max-cost estimate charges max(N, the request's max_tokens) prompt tokens per thinking /
+# redacted_thinking block (D24). Default 16000, the largest default role max_tokens (D19).
+# It must be >= every role's max_tokens (ARC_MAX_TOKENS_<ROLE> overrides included), since
+# a block may come from another role's turn.
+
+# Multipliers on the whole attempt cost (all token categories, after tier selection) when
+# the response usage reports a non-standard value. Key: `<field>_<value>`, field one of
+# service_tier, inference_geo, speed. Any other non-standard value uses
+# `fallback_multiplier` (default: the largest below, and at least 2.0). Source as above.
+[modifiers]
+# US-only inference (`inference_geo: "us"`): 1.1x on all token pricing categories,
+# Claude 4.6 and later, including both Haiku 5.5 tiers.
+inference_geo_us = 1.1
+# Fast mode (`speed: "fast"`): Opus 5.5 fast is $8 / $40 per MTok against $4 / $20.
+speed_fast = 2.0
+# Not a usage field: the max-cost estimate is multiplied by this (D14). It is the largest
+# multiplier a workspace default can apply without the request asking for it (US-only
+# inference; fast mode is a request parameter, so no default can apply it). Must be >= 1
+# and >= inference_geo_us.
+server_default_bound = 1.1
+
+[[models."claude-opus-5-5".tiers]]
+max_prompt_tokens = "inf"
+input = 4.00
+output = 20.00
+cache_read = 0.20
+cache_write_5m = 5.00
+cache_write_1h = 8.00
+
+# Haiku 5.5 has two rate cards by prompt length.
+[[models."claude-haiku-5-5".tiers]]
+max_prompt_tokens = 100000
+input = 0.10
+output = 0.50
+cache_read = 0.01
+cache_write_5m = 0.125
+cache_write_1h = 0.20
+
+[[models."claude-haiku-5-5".tiers]]
+max_prompt_tokens = "inf"
+input = 0.50
+output = 2.50
+cache_read = 0.05
+cache_write_5m = 0.625
+cache_write_1h = 1.00
