@@ -18,6 +18,8 @@ Follow `docs/ORCHESTRATION.md` exactly. Read `CLAUDE.md`, `docs/ARCHITECTURE.md`
    secrets, network, or `unsafe`) in parallel.
 3. Triage findings: keep only those with evidence. Send them back to the implementer.
    At most 2 review rounds; after that, decide yourself or escalate to the manager.
+   When CI is green and findings are resolved, ask the manager to approve the PR (link,
+   acceptance-criteria mapping, review outcome). Merge only after the manager approves.
 4. After every slice, write a handoff in `docs/handoffs/` from the template, even if you
    intend to continue. Stop and hand off at a slice boundary if your context is getting
    long or the milestone's scope changed.

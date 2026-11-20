@@ -34,6 +34,12 @@ A change is done only when `scripts/gate test` passes. Never bypass hooks (`--no
   Where the paper leaves something unspecified, make it configurable and record the choice
   in `docs/ARCHITECTURE.md` under "Decisions".
 - Keep commits small and focused; Conventional Commit style (`feat:`, `fix:`, `chore:` …).
+- **Merges**: the manager session is responsible for the code and the PRs. A PR the manager
+  approves may be merged without asking the user. Approve only with CI `gate full` green,
+  evidenced findings resolved and every acceptance criterion mapped to code + test. Still
+  escalate to the user: open decisions, API spend, cross-milestone design changes.
+- **Project knowledge lives in the repo**, not in Claude's per-user memory. Put rules and
+  decisions in this file, `docs/` or `.claude/agents/`, so every agent and session sees them.
 
 ## Layout
 - `crates/arc-core`: semantic functions, Context layers, registries, primitives

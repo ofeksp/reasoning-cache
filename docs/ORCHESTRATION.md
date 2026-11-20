@@ -17,6 +17,11 @@ maps one tier per primitive. Agent teams are experimental. They're enabled in
 `/resume`**. That's why all state lives in files (below), so a lost teammate costs one
 respawn, not lost work.
 
+> **In the Claude desktop app** there is no agent-team tool, so each lead runs as a separate
+> app session started by the manager (own worktree), not as a teammate. Everything else is the
+> same: leads spawn `implementer`/`reviewer-*` subagents, and state lives in files.
+> Spawn implementers with worktree isolation so the `SubagentStop` gate hook runs in their tree.
+
 ## Principles
 1. **Files are the memory.** `docs/PLAN.md` (milestones), `docs/slices/<milestone>/<nn>-*.md`
    (specs), `docs/handoffs/` (handoffs), branches/PRs and CI. Any agent must be replaceable
@@ -44,7 +49,7 @@ respawn, not lost work.
 |---|---|---|---|
 | `fast` | fmt, clippy `-D warnings`, machete | every commit; lead before going idle | pre-commit hook; `TeammateIdle` hook |
 | `test` | unit + integration tests, doctests (fakes/replay, no network) | implementer before finishing; any task before it's marked done; every push | `SubagentStop` hook (implementer); `TaskCompleted` hook; pre-push hook |
-| `full` | e2e on replayed fixtures, cargo-deny, gitleaks full history, release build | every push / PR | CI; branch protection on `main` requires it to merge |
+| `full` | e2e on replayed fixtures, cargo-deny, gitleaks full history, release build | every push / PR | CI; required before the manager approves a merge (branch protection is unavailable on this private free-plan repo) |
 | `live` | e2e against the real API, budget-capped (`ARC_BUDGET_USD`, default $5) | **only you**, by hand, e.g. after recording new fixtures | requires `ARC_LIVE=1`; denied to agents in settings |
 
 The Claude Code hooks block with exit 2, so the agent keeps working and sees the failing
@@ -54,7 +59,10 @@ through. CI plus branch protection are the hard backstop.
 ## Roles
 
 ### Manager (you talk to it; one long-lived session in the main checkout)
-- Owns `docs/PLAN.md`. Never writes production code, never reads diffs beyond PR summaries.
+- Owns `docs/PLAN.md`. Never writes production code.
+- Is responsible for the code and the PRs (delegated by the user): a PR the manager approves may
+  be merged without asking the user. Approves only with CI `gate full` green, evidenced findings
+  resolved, and every acceptance criterion mapped to code + test; reads the diff when needed.
 - Spawns one `lead` teammate per ready milestone with: milestone row, relevant
   ARCHITECTURE sections, latest handoff. Parallel leads only for independent milestones
   (e.g. M1 ∥ M2) that touch different crates.
@@ -68,7 +76,8 @@ through. CI plus branch protection are the hard backstop.
   testable) and writes specs from `docs/slices/TEMPLATE.md`.
 - Per slice: create worktree + branch → spawn `implementer` → (hook guarantees `gate test`
   passed) → push, open PR, wait for CI `gate full` → spawn reviewers in parallel → triage →
-  send evidenced findings back → merge when CI is green and findings are resolved.
+  send evidenced findings back → when CI is green and findings are resolved, ask the manager to
+  approve (PR link + acceptance-criteria mapping + review outcome) → merge only after approval.
 - Writes a handoff after every slice.
 
 ### Implementer (subagent, one per slice)
