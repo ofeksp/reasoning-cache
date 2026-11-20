@@ -48,6 +48,7 @@ This handoff is meant to be self-sufficient. Read it together with `docs/slices/
    - **Token-vs-text tests (manager):**
      - A string literal, raw string or comment containing `include_str!(` is accepted.
      - `#[doc = include_str!(…)]` and `#[doc = env!(…)]` are rejected.
+   - **Optional (manager, not blocking).** `kill_group` could use `rustix`'s safe process-group kill instead of spawning `/bin/kill`. If adopted, it must pass `cargo deny`.
    - **`fresh tempfile::TempDir`.** The spec says this, but it is `/tmp` on Linux, which is user-writable. The isolation criterion above overrides it.
 2. **`02-sandboxed-invocation.md`.** It carries these caveats from security on #29 into its brief:
    - `compile` checks import names and kinds, but not what an allowed instance contains. An allowed WASI name can declare any functions, resources or nested instances. This is safe only while the host never links a real implementation under an allowed WASI name. Keep it that way.
