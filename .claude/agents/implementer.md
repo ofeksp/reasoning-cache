@@ -20,3 +20,5 @@ the worktree/branch to use. Read `CLAUDE.md` and the spec first.
   satisfies it, plus follow-ups.
 - When you get review findings, fix the ones you agree with. For each one you reject, give
   a concrete reason.
+- Your final message to the lead is short (~15 lines): PR link, gate result, what changed,
+  open questions. Details belong in the PR description.

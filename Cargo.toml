@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# `guests/` is its own wasm32-wasip2 workspace (D30).
+exclude = ["guests"]
 
 [workspace.package]
 version = "0.1.0"
@@ -48,6 +50,12 @@ url = "2.5.8"
 wiremock = "0.6.5"
 kitoken = { version = "0.11.1", default-features = false, features = ["std", "convert-tokenizers", "normalization", "regex-unicode"] }
 toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
+# Wasm component runtime for cache functions (D25). No `wasmtime-wasi`: the guest gets no
+# WASI implementation, only traps (D28). Pinned exactly: the import allowlist and the
+# disabled-proposal list in `arc-host` are checked against this version.
+wasmtime = { version = "=50.0.3", default-features = false, features = ["runtime", "cranelift", "component-model", "std"] }
+# Test-only: hand-written WAT components for the host's negative tests.
+wat = "1.261.0"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

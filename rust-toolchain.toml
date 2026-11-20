@@ -4,3 +4,5 @@
 channel = "1.100.0"
 components = ["clippy", "rustfmt"]
 profile = "minimal"
+# Cache functions are wasm32-wasip2 components (D5, D30).
+targets = ["wasm32-wasip2"]
