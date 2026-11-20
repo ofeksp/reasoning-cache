@@ -81,6 +81,13 @@ In every option, `do` stays a host call that resolves the callee by description
 reuse-by-meaning property.
 
 ### D3 notes
+- **Hard gate (manager, 2026-11-20):** before any model digest is pinned or any `.onnx` is
+  loaded, `GemmaEmbedder` must validate every `external_data.location` in the graph. Each must
+  resolve inside the model directory: no absolute paths, no `..`, no symlinks out. Otherwise a
+  malicious export could make ONNX Runtime read arbitrary files (e.g. `.env`) into tensors. The
+  only export found today is the unverified community repo `onnx-community/embeddinggemma-2-ONNX`.
+  The user decides between that export and exporting from the official safetensors (M5). Until
+  this gate lands, no `.onnx` is downloaded.
 - `ort` (2.0.0-rc.15, the only 2.x line) is built with `load-dynamic`: nothing is
   downloaded or linked at build time. The ONNX Runtime shared library (>= 1.22) is loaded
   at run time, once per process, from an **absolute** path in `GemmaConfig::ort_dylib` or
