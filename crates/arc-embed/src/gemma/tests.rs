@@ -58,12 +58,15 @@ fn missing_model_dir_is_an_error() {
     let empty = temp_dir("empty");
     std::fs::write(empty.join(TOKENIZER_FILE), b"abc").unwrap();
     let err = load_err(&empty, all.clone());
-    assert!(err.contains(&format!("{MODEL_FILE} not found")), "{err}");
+    assert!(
+        err.contains(&format!("{MODEL_FILE} in ")) && err.contains("not found"),
+        "{err}"
+    );
     let no_tok = temp_dir("notok");
     std::fs::write(no_tok.join(MODEL_FILE), b"abc").unwrap();
     let err = load_err(&no_tok, all.clone());
     assert!(
-        err.contains(&format!("{TOKENIZER_FILE} not found")),
+        err.contains(&format!("{TOKENIZER_FILE} in ")) && err.contains("not found"),
         "{err}"
     );
 
@@ -72,7 +75,10 @@ fn missing_model_dir_is_an_error() {
     std::fs::create_dir(as_dir.join(MODEL_FILE)).unwrap();
     std::fs::write(as_dir.join(TOKENIZER_FILE), b"abc").unwrap();
     let err = load_err(&as_dir, all);
-    assert!(err.contains(&format!("{MODEL_FILE} not found")), "{err}");
+    assert!(
+        err.contains(&format!("{MODEL_FILE} in ")) && err.contains("not found"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -383,14 +389,80 @@ fn prepare_checks_batch_and_uses_purpose() {
     let d = prepare(&config, &t, EmbedPurpose::Document, &["ab"])
         .unwrap()
         .unwrap();
-    assert_eq!(q.ids, [3, 0, 2, 4]);
-    assert_eq!(d.ids, [3, 1, 2, 4]);
+    assert_eq!(q, [vec![3, 0, 2, 4]]);
+    assert_eq!(d, [vec![3, 1, 2, 4]]);
     let err = prepare(&config, &t, EmbedPurpose::Query, &["a", "b", "a"]).unwrap_err();
     assert!(
         chain(&err).contains("exceeds max_batch 2"),
         "{}",
         chain(&err)
     );
+}
+
+#[test]
+fn batches_are_split_by_padded_tokens_and_keep_order() {
+    // 256 texts: one at max length (2048), the rest short and of varied length.
+    let mut lengths: Vec<usize> = (0..256).map(|i| 3 + i % 17).collect();
+    lengths[100] = 2048;
+    let budget = 16_384;
+    let plan = plan_batches(&lengths, budget);
+    assert!(plan.len() > 1, "{plan:?}");
+    let mut seen: Vec<usize> = plan.iter().flatten().copied().collect();
+    seen.sort_unstable();
+    assert_eq!(seen, (0..256).collect::<Vec<_>>());
+    for batch in &plan {
+        let longest = batch.iter().map(|&i| lengths[i]).max().unwrap();
+        assert!(
+            batch.len() * longest <= budget,
+            "{} x {longest}",
+            batch.len()
+        );
+    }
+    // The long row's padded size forces its batch to hold at most 8 rows.
+    let with_long = plan.iter().find(|b| b.contains(&100)).unwrap();
+    assert!(with_long.len() <= budget / 2048);
+
+    // `run_planned` restores the input order: each row is tagged by its index.
+    let rows: Vec<Vec<i64>> = lengths
+        .iter()
+        .enumerate()
+        .map(|(i, &n)| vec![i64::try_from(i).unwrap(); n])
+        .collect();
+    let mut calls = 0;
+    let out = run_planned(&rows, budget, |batch| {
+        calls += 1;
+        let padded = batch.len() * batch.iter().map(|r| r.len()).max().unwrap();
+        assert!(padded <= budget);
+        Ok(batch.iter().map(|r| r[0]).collect())
+    })
+    .unwrap();
+    assert_eq!(calls, plan.len());
+    assert_eq!(out, (0..256).collect::<Vec<i64>>());
+    // A sub-batch that returns the wrong count is an error.
+    let err = run_planned(&rows, budget, |_| Ok(Vec::<i64>::new())).unwrap_err();
+    assert!(matches!(err, EmbedError::BadOutputCount { .. }));
+    // A single row longer than the budget still runs alone.
+    assert_eq!(plan_batches(&[5, 50, 5], 20), [vec![0, 2], vec![1]]);
+    assert_eq!(plan_batches(&[], 20), Vec::<Vec<usize>>::new());
+}
+
+#[test]
+fn oversized_pinned_file_is_an_error() {
+    let dir = temp_dir("size");
+    for f in [MODEL_FILE, TOKENIZER_FILE] {
+        std::fs::write(dir.join(f), b"abc").unwrap();
+    }
+    let config = GemmaConfig {
+        max_file_bytes: 2,
+        ..pinned(&[(MODEL_FILE, ABC_SHA256), (TOKENIZER_FILE, ABC_SHA256)])
+    };
+    let err = load_err(&dir, config);
+    assert!(err.contains("exceeds max_file_bytes 2"), "{err}");
+    let config = GemmaConfig {
+        max_batch_tokens: 100,
+        ..GemmaConfig::default()
+    };
+    assert!(load_err(&dir, config).contains("max_batch_tokens"));
 }
 
 /// Model directory for the real-model test (`ARC_GEMMA_DIR`, default
@@ -409,6 +481,7 @@ fn real_model() -> GemmaEmbedder {
 #[ignore = "needs model weights in models/ (scripts/fetch-model.sh) and ONNX Runtime"]
 fn paraphrases_closer_than_unrelated() {
     let e = real_model();
+    assert_eq!(e.dim(), 768);
     assert_eq!(e.embed(&[]).unwrap().len(), 0);
     let v = e
         .embed(&[
@@ -445,7 +518,7 @@ fn golden_ids_match_reference_tokenizer() {
     let bytes = std::fs::read(root.join("models/embeddinggemma-2").join(TOKENIZER_FILE)).unwrap();
     assert_eq!(load::sha256_hex(&bytes), TOKENIZER_SHA256);
     let t = TextTokenizer::from_json(&bytes, 2048).unwrap();
-    let cases: [(&str, &[i64]); 5] = [
+    let cases: [(&str, &[i64]); 6] = [
         (
             "The quick brown fox jumps over the lazy dog.",
             &[
@@ -468,6 +541,12 @@ fn golden_ids_match_reference_tokenizer() {
                 247177, 1,
             ],
         ),
+        (
+            "日本語のテキストを埋め込みます。",
+            &[
+                2, 94951, 236945, 95830, 237051, 241003, 237505, 40058, 2966, 236924, 1,
+            ],
+        ),
         ("", &[2, 1]),
         ("<eos>", &[2, 236820, 211827, 236813, 1]),
     ];
@@ -475,6 +554,12 @@ fn golden_ids_match_reference_tokenizer() {
         let got = t.tokenize(&[text.to_owned()]).unwrap();
         assert_eq!(got.ids, want, "{text:?}");
     }
+    // Truncation at max_tokens = 8 keeps <bos> and <eos> (reference: truncation 8).
+    let short = TextTokenizer::from_json(&bytes, 8).unwrap();
+    let text = "Natalia sold clips to 48 of her friends in April, and then she sold half as \
+                many clips in May.";
+    let got = short.tokenize(&[text.to_owned()]).unwrap();
+    assert_eq!(got.ids, [2, 91516, 722, 5463, 35381, 531, 236743, 1]);
 }
 
 /// SHA-256 of that `tokenizer.json` (also pinned in `config/embeddinggemma-2.sha256`).

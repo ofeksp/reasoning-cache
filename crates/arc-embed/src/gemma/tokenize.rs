@@ -10,8 +10,11 @@ use serde_json::Value;
 use super::load::backend_err;
 use crate::embedder::EmbedError;
 
-/// Upper bound on UTF-8 bytes per token, used to cap input before encoding so a huge
-/// text costs at most about `max_tokens` tokens of work.
+/// Input is cut to `room * MAX_BYTES_PER_TOKEN` bytes (on a char boundary) before
+/// encoding, so a huge text costs about `max_tokens` tokens of work. This is a
+/// budget, not a guarantee: non-Latin text with long vocabulary pieces (more than 8
+/// bytes per token) may be cut before `max_tokens`. A larger factor would raise the
+/// per-text memory and CPU ceiling.
 const MAX_BYTES_PER_TOKEN: usize = 8;
 
 /// Token ids and attention mask, both row-major `[batch, seq]` and right-padded.
@@ -61,13 +64,20 @@ impl TextTokenizer {
         })
     }
 
-    /// Tokenizes each input as `start + text + end`, truncating the text (never the
-    /// specials) to fit `max_tokens`, and right-pads to the longest with the pad id.
-    /// Special-token strings inside the input are encoded as plain text.
+    /// [`TextTokenizer::encode`] then [`TextTokenizer::pad`] (tests only).
+    #[cfg(test)]
     pub(super) fn tokenize(&self, inputs: &[String]) -> Result<Tokens, EmbedError> {
+        let rows = self.encode(inputs)?;
+        Ok(self.pad(&rows.iter().collect::<Vec<_>>()))
+    }
+
+    /// Tokenizes each input as `start + text + end`, truncating the text (never the
+    /// specials) to fit `max_tokens`. Special-token strings inside the input are
+    /// encoded as plain text (D21).
+    pub(super) fn encode(&self, inputs: &[String]) -> Result<Vec<Vec<i64>>, EmbedError> {
         let room = self.max_tokens - self.start.len() - self.end.len();
         let max_bytes = room.saturating_mul(MAX_BYTES_PER_TOKEN);
-        let rows = inputs
+        inputs
             .iter()
             .map(|text| {
                 let capped = &text[..text.floor_char_boundary(max_bytes)];
@@ -84,21 +94,25 @@ impl TextTokenizer {
                     .chain(self.end.iter().copied())
                     .collect())
             })
-            .collect::<Result<Vec<Vec<i64>>, EmbedError>>()?;
+            .collect()
+    }
+
+    /// Right-pads `rows` to the longest with the pad id; the mask marks real tokens.
+    pub(super) fn pad(&self, rows: &[&Vec<i64>]) -> Tokens {
         let batch = rows.len();
-        let seq = rows.iter().map(Vec::len).max().unwrap_or(0).max(1);
+        let seq = rows.iter().map(|r| r.len()).max().unwrap_or(0).max(1);
         let mut ids = vec![self.pad; batch * seq];
         let mut mask = vec![0_i64; batch * seq];
         for (r, row) in rows.iter().enumerate() {
             ids[r * seq..r * seq + row.len()].copy_from_slice(row);
             mask[r * seq..r * seq + row.len()].fill(1);
         }
-        Ok(Tokens {
+        Tokens {
             ids,
             mask,
             batch,
             seq,
-        })
+        }
     }
 }
 

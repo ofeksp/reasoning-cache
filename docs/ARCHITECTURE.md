@@ -53,7 +53,7 @@ invocation cost.
 | D18 | Budget ledger is append-only JSONL with reserve → settle/release entries under an OS file lock; an unsettled reservation counts at its estimate, a corrupt ledger fails closed. `ARC_BUDGET_USD` has no library default: live clients refuse to start without it | proposed |
 | D19 | M2 client is non-streaming (default `max_tokens` 16000 for S/B/G/J, 2048 for T, 600 s timeout); streaming is a follow-up if B needs larger outputs | proposed |
 | D20 | S's "transcript" that B decomposes (§2.2.1) is S's **visible written solution**, not its thinking: Opus 5.5 never returns raw thinking (blocks are omitted or summarized). S's prompt asks for complete step-by-step working and the final answer in the visible output; B never receives or asks for thinking content | proposed |
-| D21 | EmbeddingGemma 2 backend (`arc_embed::GemmaEmbedder`, feature `onnx`): **task prefix** defaults to the model card's symmetric sentence-similarity prompt `task: sentence similarity \| query: ` for both `EmbedPurpose::Query` and `Document`, because IS1/`load` match descriptions against descriptions (both sides are short task descriptions, not query vs. passage); the card's asymmetric search prompts (`task: search result \| query: ` / `title: none \| text: `) stay configurable per purpose. **Pooling** reads the export's pooled+projected `sentence_embedding` output (masked mean over `last_hidden_state` is configurable). **Dim** = Matryoshka truncation to 768 (default)/512/256/128, then L2-normalise (the card normalises after truncating). Texts are capped at 2048 tokens (model max 8192), batches at 256. The special tokens around each text come from `tokenizer.json`'s single-sequence `TemplateProcessing` template; padding uses its pad token. Literal special-token strings in the text (`<bos>`, `<eos>`, `<pad>`) are encoded as plain text, the only difference from Hugging Face `tokenizers` on the official `tokenizer.json` (2/21 test texts, PR #14), so that user or LLM-generated text cannot inject control tokens (manager decision, 2026-11-20). See "D3 notes" | proposed |
+| D21 | EmbeddingGemma 2 backend (`arc_embed::GemmaEmbedder`, feature `onnx`). **Task prefix:** both `EmbedPurpose::Query` and `Document` default to the model card's symmetric sentence-similarity prompt `task: sentence similarity \| query: `. IS1 compares problem text with problem templates (`q(•)` against `q(o)`, §2.2.2), and `load` compares a description with stored descriptions (§2.1); in both, the two sides are the same kind of text, which is what the symmetric prompt is for. The card's asymmetric search prompts (`task: search result \| query: ` / `title: none \| text: `) stay configurable per purpose. **Pooling** reads the export's pooled+projected `sentence_embedding` output (masked mean over `last_hidden_state` is configurable). **Dim** = Matryoshka truncation to 768 (default)/512/256/128, then L2-normalise (the card normalises after truncating). **Limits:** texts are truncated to `max_tokens` (default 2048, model max 8192); input is first cut to 8 bytes per token of room, so a text costs about `max_tokens` tokens of work, and non-Latin text with long vocabulary pieces may be cut earlier. Batches are at most 256 texts and are split into ONNX runs of at most `max_batch_tokens` (16384) padded tokens. The special tokens around each text come from `tokenizer.json`'s single-sequence `TemplateProcessing` template; padding uses its pad token. **Literal special tokens (decided, manager, 2026-11-20):** `<bos>`, `<eos>`, `<pad>` written in the text are encoded as plain text so that user or LLM-generated text cannot inject control tokens; this is the only difference from Hugging Face `tokenizers` on the official `tokenizer.json` (2/21 test texts, PR #14), so never mix vectors from the Hugging Face pipeline into an index built with this tokenizer. See "D3 notes" | proposed (special-token handling decided) |
 | D22 | Anthropic wire types are hand-written; no community crate covers current cost fields (`iterations`, cache-write split, `stop_details`) or is usable types-only (evaluated 2026-11-20: threatflux-anthropic-sdk 0.6.0, adk-anthropic 2.3.0, claudius 0.33.0). Re-evaluate if an official Rust SDK ships | decided |
 | D23 | `do` (§2.1) pushes/pops layers via `Context::enter(payload) -> Frame` / `Context::exit(Frame) -> Layer`; there is no raw push/pop/truncate API. Exiting a frame truncates every layer above it (live or abandoned) and returns its own layer; exiting a frame whose layer is gone (inner after outer, or popped-and-replaced) is `FrameGone`; a frame from another Context is `ForeignFrame`. `Frame` is move-only plain data (no lifetimes), so native, async and wasm-host callers can all hold it. `with_payload` exits its frame even if `f` panics (then resumes the panic) and returns f's own error in preference to an exit error. Callers must not let a callee exit frames it did not create (M3: a guest may only exit frames from its own call scope). | decided (M1) |
 
@@ -85,14 +85,21 @@ reuse-by-meaning property.
   at run time, once per process, from an **absolute** path in `GemmaConfig::ort_dylib` or
   `ORT_DYLIB_PATH` (no bare-name search of the loader path). Before loading, the path is
   canonicalised and refused if it is group- or world-writable or not owned by the current
-  user or root (Unix), and checked against `GemmaConfig::ort_dylib_sha256` when that is
-  set. The first successful load wins; a later config naming a different library, or a
-  digest the loaded one does not have, is an error. A small window remains between the
-  checks and `dlopen`; the permission check is what closes it to other users.
+  user or root, or if any ancestor directory is not owned by them or is group- or
+  world-writable without the sticky bit (the OpenSSH `safe_path` rule; Unix mode bits
+  only, **macOS ACLs are not checked**). It is also checked against
+  `GemmaConfig::ort_dylib_sha256` when that is set. The first library `init_from` loads
+  wins for the process; its path and digest are recorded as soon as it is loaded, even if
+  building the environment then fails. A later config that names a library (field or
+  `ORT_DYLIB_PATH`) must resolve to that same file, and a pinned digest must match it;
+  otherwise it is an error. A small window remains between the checks and `dlopen`; the
+  permission checks are what close it to other users.
 - Model files are read into memory once, hashed, and loaded from those same bytes
   (`commit_from_memory`, external weights via `with_external_initializer_file_in_memory`),
   so there is no window between verifying and loading. Every regular file in the model
-  directory must be pinned (`*.part` downloads are ignored). The weights stay in memory.
+  directory must be pinned (`*.part` downloads are ignored). Each file is opened once,
+  checked to be a regular file within `max_file_bytes` (default 8 GiB) through that
+  handle, and read from it. The weights stay in memory.
 - `tokenizer.json` is read with `kitoken` (pure Rust, no network), not Hugging Face
   `tokenizers`: 0.23 pulls in `paste` (RUSTSEC-2024-0436) and the 1.0 RC pulls in `fxhash`
   (RUSTSEC-2025-0057), both unmaintained. `kitoken` does not insert the post-processor's
@@ -100,8 +107,9 @@ reuse-by-meaning property.
   `arc-embed` reads the `single` template and the pad token from the JSON itself; an
   unsupported post-processor is an error. Special-token strings in user text (e.g. a
   literal `<eos>`) are encoded as plain text, unlike Hugging Face `tokenizers`, which
-  turns them into control tokens; otherwise ids match the reference on the official
-  `tokenizer.json` (19/21 cases in PR #14, the 2 differences being exactly this).
+  turns them into control tokens (decided, see D21); otherwise ids match the reference on
+  the official `tokenizer.json` (19/21 cases in PR #14, the 2 differences being exactly
+  this).
 - Weights are fetched explicitly by `scripts/fetch-model.sh` into `models/` (gitignored),
   never by the library. Never commit them.
 - D21 sources: EmbeddingGemma 2 model card (<https://ai.google.dev/gemma/docs/embeddinggemma/model_card_2>):

@@ -42,6 +42,9 @@ say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
 [[ "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die "ARC_GEMMA_REPO must look like owner/name"
+for part in "${repo%%/*}" "${repo#*/}"; do
+  [[ "$part" =~ ^\.+$ ]] && die "ARC_GEMMA_REPO must not have a '.' or '..' component"
+done
 if [[ -n "${ARC_GEMMA_REVISION:-}" ]]; then
   rev="$ARC_GEMMA_REVISION"
 elif [[ "$allow_unpinned" == 1 ]]; then
@@ -71,7 +74,9 @@ fetch() { # url, output file; HF_TOKEN goes to curl on stdin, not argv
   fi
 }
 
-tmp="$(mktemp -d)"
+# Stage next to the destination (same filesystem, so the final mv is a rename).
+mkdir -p "$(dirname "$dest")"
+tmp="$(mktemp -d "${dest%/}.tmp.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 
 unpinned=0

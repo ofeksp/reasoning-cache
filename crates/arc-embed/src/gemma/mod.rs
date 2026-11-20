@@ -84,10 +84,18 @@ pub struct GemmaConfig {
     pub max_tokens: usize,
     /// Most texts per [`Embedder::embed`] call; larger batches are an error.
     pub max_batch: usize,
+    /// Most padded tokens (`rows × longest row`) per ONNX run. `embed` sorts texts by
+    /// length and splits them into sub-batches within this budget, which bounds the
+    /// activation memory. Must be at least `max_tokens`. Default 16384.
+    pub max_batch_tokens: usize,
+    /// Largest model-directory file read into memory. Default 8 GiB.
+    pub max_file_bytes: u64,
     /// Absolute path of the ONNX Runtime (>= 1.22) shared library; `None` uses
     /// `ORT_DYLIB_PATH`. It must not be group/world-writable and must be owned by the
-    /// current user or root. One runtime per process: the first load wins, and a
-    /// later config naming another library is an error.
+    /// current user or root, and every ancestor directory must be owned by them and
+    /// not writable by others unless sticky (POSIX modes only; macOS ACLs are not
+    /// checked). One runtime per process: the first load wins, and a later config
+    /// naming another library is an error.
     pub ort_dylib: Option<PathBuf>,
     /// Optional pinned SHA-256 of that library, checked before it is loaded.
     pub ort_dylib_sha256: Option<String>,
@@ -108,6 +116,8 @@ impl Default for GemmaConfig {
             pooling: Pooling::ModelOutput("sentence_embedding".to_owned()),
             max_tokens: 2048,
             max_batch: 256,
+            max_batch_tokens: 16_384,
+            max_file_bytes: 8 << 30,
             ort_dylib: None,
             ort_dylib_sha256: None,
             intra_threads: None,
@@ -186,13 +196,13 @@ fn prefixed(config: &GemmaConfig, purpose: EmbedPurpose, texts: &[&str]) -> Vec<
     texts.iter().map(|t| format!("{prefix}{t}")).collect()
 }
 
-/// Checks the batch size and tokenizes; `None` for an empty batch.
+/// Checks the batch size and tokenizes into unpadded rows; `None` for an empty batch.
 fn prepare(
     config: &GemmaConfig,
     tokenizer: &TextTokenizer,
     purpose: EmbedPurpose,
     texts: &[&str],
-) -> Result<Option<Tokens>, EmbedError> {
+) -> Result<Option<Vec<Vec<i64>>>, EmbedError> {
     if texts.is_empty() {
         return Ok(None);
     }
@@ -204,8 +214,62 @@ fn prepare(
         )));
     }
     tokenizer
-        .tokenize(&prefixed(config, purpose, texts))
+        .encode(&prefixed(config, purpose, texts))
         .map(Some)
+}
+
+/// Splits row indices into sub-batches whose padded size (`rows × longest`) stays
+/// within `budget`. Rows are sorted by length so similar lengths share a batch; a
+/// single row longer than `budget` gets a batch of its own.
+fn plan_batches(lengths: &[usize], budget: usize) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..lengths.len()).collect();
+    order.sort_by_key(|&i| lengths[i]);
+    let mut plan = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    for i in order {
+        // Ascending order: row `i` is the longest of `current` plus itself.
+        if !current.is_empty() && (current.len() + 1).saturating_mul(lengths[i]) > budget {
+            plan.push(std::mem::take(&mut current));
+        }
+        current.push(i);
+    }
+    if !current.is_empty() {
+        plan.push(current);
+    }
+    plan
+}
+
+/// Runs `run` on each sub-batch of [`plan_batches`] and returns the outputs in the
+/// original row order.
+fn run_planned<T>(
+    rows: &[Vec<i64>],
+    budget: usize,
+    mut run: impl FnMut(&[&Vec<i64>]) -> Result<Vec<T>, EmbedError>,
+) -> Result<Vec<T>, EmbedError> {
+    let lengths: Vec<usize> = rows.iter().map(Vec::len).collect();
+    let mut out: Vec<Option<T>> = rows.iter().map(|_| None).collect();
+    for indices in plan_batches(&lengths, budget) {
+        let batch: Vec<&Vec<i64>> = indices.iter().map(|&i| &rows[i]).collect();
+        let results = run(&batch)?;
+        if results.len() != indices.len() {
+            return Err(EmbedError::BadOutputCount {
+                expected: indices.len(),
+                got: results.len(),
+            });
+        }
+        for (i, value) in indices.into_iter().zip(results) {
+            out[i] = Some(value);
+        }
+    }
+    let got = out.iter().filter(|o| o.is_some()).count();
+    out.into_iter()
+        .map(|o| {
+            o.ok_or(EmbedError::BadOutputCount {
+                expected: rows.len(),
+                got,
+            })
+        })
+        .collect()
 }
 
 /// EmbeddingGemma 2 on CPU via ONNX Runtime (§3.4; D3, D21).
@@ -251,7 +315,12 @@ impl GemmaEmbedder {
         if config.max_batch == 0 {
             return Err(EmbedError::backend("max_batch must be at least 1"));
         }
-        let files = load::read_model_dir(dir.as_ref(), &config.sha256)?;
+        if config.max_batch_tokens < config.max_tokens {
+            return Err(EmbedError::backend(
+                "max_batch_tokens must be at least max_tokens",
+            ));
+        }
+        let files = load::read_model_dir(dir.as_ref(), &config.sha256, config.max_file_bytes)?;
         let tokenizer = TextTokenizer::from_json(&files.tokenizer, config.max_tokens)?;
         let session = load::load_session(&config, &files)?;
         Ok(Self {
@@ -284,15 +353,24 @@ impl Embedder for GemmaEmbedder {
     }
 
     fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
-        let Some(Tokens {
+        let Some(rows) = prepare(&self.config, &self.tokenizer, self.purpose, texts)? else {
+            return Ok(Vec::new());
+        };
+        run_planned(&rows, self.config.max_batch_tokens, |batch| {
+            self.run_batch(self.tokenizer.pad(batch))
+        })
+    }
+}
+
+impl GemmaEmbedder {
+    /// Runs one padded sub-batch through the model and pools it.
+    fn run_batch(&self, tokens: Tokens) -> Result<Vec<Embedding>, EmbedError> {
+        let Tokens {
             ids,
             mask,
             batch,
             seq,
-        }) = prepare(&self.config, &self.tokenizer, self.purpose, texts)?
-        else {
-            return Ok(Vec::new());
-        };
+        } = tokens;
         let too_big = |e| backend_err("batch too large", e);
         let shape = [
             i64::try_from(batch).map_err(too_big)?,
