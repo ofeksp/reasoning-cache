@@ -2,15 +2,17 @@
 //!
 //! The paper uses EmbeddingGemma (768-dim) with a FAISS flat index on CPU.
 //! This crate hosts the [`Embedder`] trait and unit-length [`Embedding`] type
-//! (§2.1, §3.4; Decision D10), a deterministic [`FakeEmbedder`] for tests, and will
-//! host an EmbeddingGemma 2 backend running in-process via ONNX Runtime (M2) and a
-//! flat cosine index.
+//! (§2.1, §3.4; Decision D10), a deterministic [`FakeEmbedder`] for tests, and the
+//! [`FlatIndex`] exact cosine index (§3.4; D10). It will also host an
+//! EmbeddingGemma 2 backend running in-process via ONNX Runtime (M2).
 
 mod embedder;
 mod fake;
+mod index;
 
 pub use embedder::{EmbedError, Embedder, Embedding};
 pub use fake::FakeEmbedder;
+pub use index::{FlatIndex, Hit};
 
 /// Full output dimension of EmbeddingGemma 2. It supports Matryoshka
 /// truncation to 512/256/128 as well.
