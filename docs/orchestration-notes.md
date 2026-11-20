@@ -94,3 +94,14 @@ the orchestration. Sources for that review:
   longer existed, and the approval request bounced ("session not found"). It reached the manager via
   the parent session. Leads should reply to the `from` attribute of the manager's latest message, or
   to `parent`, rather than an id copied into a brief.
+- **Rotation stalls over Remote Control (2026-11-21).** A lead's "ready to rotate" arrives as a
+  session message, and on such a turn the app refuses to start the next lead while the user is
+  on Remote Control (it refused at both the 01b→02 and 02→03 rotations). The next lead waits for
+  the user's next message. Ideas for the review: start the next slice's lead at the manager's
+  approval turn when that is a user turn, or let a lead run two consecutive slices when the
+  user is away.
+- **Leads moved to subagents (2026-11-21).** The app's docs have no setting that allows starting
+  sessions on turns another session triggered; nested subagents are documented (three levels by
+  default) and a two-level test worked here. From M3/04, leads are background subagents and talk
+  to the manager by ending their turn. To watch in the review: whether the manager's context
+  grows from lead reports, and whether the user misses steering leads directly.

@@ -4,23 +4,36 @@ Three tiers, built on Claude Code's native primitives:
 
 ```
 you
- └─ manager      = the main Claude Code session, acting as agent-team lead (owns PLAN.md)
-     └─ lead     = an agent-team teammate, one per milestone (agent type `lead`)
-         ├─ implementer        = subagent, one per slice, in its own git worktree
-         └─ reviewer-{spec,rust,tests[,security]} = subagents, parallel, read-only
+ └─ manager      = the main Claude Code session (owns PLAN.md)
+     └─ lead     = a background subagent (agent type `lead`), one per slice, own worktree
+         ├─ implementer        = nested subagent, one per slice, in its own git worktree
+         └─ reviewer-{spec,rust,tests[,security]} = nested subagents, parallel, read-only
 ```
 
-Why this shape: agent teams can't nest (teammates can't spawn teammates), but a
-teammate **can** spawn subagents, and subagents can't spawn anything. So the hierarchy
-maps one tier per primitive. Agent teams are experimental. They're enabled in
-`.claude/settings.json`, need an interactive session, and **teammates don't come back after
-`/resume`**. That's why all state lives in files (below), so a lost teammate costs one
-respawn, not lost work.
+Why this shape: subagents can spawn subagents (three levels below the main conversation by
+default, `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH`; verified in this app on 2026-11-21), so the
+manager spawns leads and leads spawn implementers and reviewers, all from one session. A lost
+lead costs one respawn, not lost work, because all state lives in files (below).
 
-> **In the Claude desktop app** there is no agent-team tool, so each lead runs as a separate
-> app session started by the manager (own worktree), not as a teammate. Everything else is the
-> same: leads spawn `implementer`/`reviewer-*` subagents, and state lives in files.
-> Spawn implementers with worktree isolation so the `SubagentStop` gate hook runs in their tree.
+History: leads were first agent-team teammates (not available in the desktop app), then
+separate **app sessions** (M1–M3/03). Sessions had to be started on a turn the user started:
+while the user was on Remote Control, the app refused to start, clear or archive sessions on
+turns triggered by another session's message, so every rotation stalled until the user wrote
+(no setting changes this; checked in the docs 2026-11-21). Subagents have no such limit. An app
+session is still fine for a lead the user wants to open and steer, started on a user turn.
+
+**Running a lead as a subagent:**
+- The manager spawns it with the Agent tool: `subagent_type: "lead"`, `isolation: "worktree"`,
+  in the background. The brief is the slice, the latest handoff and the slice's binding criteria.
+- A lead talks to the manager by **ending its turn** with a short report: an approval request,
+  a question, or "ready to rotate". The manager answers with `SendMessage` to that agent, which
+  resumes it with its context. Leads never wait idle for an answer they don't need.
+- Leads run their implementers and reviewers as **foreground** nested subagents (reviewers in
+  parallel, in one message) and wait for CI with one blocking `gh pr checks <n> --watch`.
+  Spawn implementers with worktree isolation so the `SubagentStop` gate hook runs in their tree.
+- Implementers and reviewers spawn nothing.
+- If the manager is compacted or cleared and loses a lead's agent id, it starts a fresh lead
+  from the latest handoff and the open PR.
 
 ## Principles
 1. **Files are the memory.** `docs/PLAN.md` (milestones), `docs/slices/<milestone>/<nn>-*.md`
@@ -97,11 +110,14 @@ through. CI plus branch protection are the hard backstop.
   send evidenced findings back → when CI is green and findings are resolved, ask the manager to
   approve (PR link + acceptance-criteria mapping + review outcome) → merge only after approval.
 - Writes a handoff after every slice.
-- **Context budget.** A lead session lives for **one slice** (two at most for tiny ones). After
-  the slice merges and its handoff is on `main`, the lead tells the manager "ready to rotate";
-  the manager archives that session and starts a fresh lead from the milestone's latest
-  handoff. A lead whose context is still large mid-slice says so, writes an interim handoff and
+- **Context budget.** A lead lives for **one slice** (two at most for tiny ones). After
+  the slice merges and its handoff is on `main`, the lead reports "ready to rotate" and stops;
+  the manager spawns a fresh lead from the milestone's latest handoff (and archives the session,
+  if the lead was an app session). A lead whose context is still large mid-slice says so, writes an interim handoff and
   asks to rotate. Rotation is cheap because the handoff, the spec and the PR hold the state.
+- **App-session leads only, when the user is away:** if a session lead's rotation is refused
+  (Remote Control, see above), clear the idle session and send it the next brief, or let it
+  continue for one more slice; switch to a subagent lead at the next rotation.
 - **Keep reports out of the lead's context.** Reviewers post their full report as a PR comment
   and return only a short summary (see below). Implementers put details in the PR description
   and return a short summary. Leads don't paste diffs, CI logs or whole files into their own
