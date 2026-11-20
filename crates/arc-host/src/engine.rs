@@ -4,11 +4,23 @@ use wasmtime::{Config, Engine, WasmFeatures};
 
 use crate::HostError;
 
-/// Host limits (D29). This slice needs none beyond the fixed engine flags; slices 02 and 03 add
-/// the D29 limits as public fields whose [`Default`] is the D29 value.
-#[derive(Debug, Clone, Default)]
+/// Host limits (D29). Every field is public and its [`Default`] is the D29 value; slices 02 and
+/// 03 add the remaining D29 limits.
+#[derive(Debug, Clone)]
 #[non_exhaustive]
-pub struct HostConfig {}
+pub struct HostConfig {
+    /// Largest component accepted by [`crate::CacheModule::compile`], checked before parsing
+    /// (D29 addition, default 16 MiB; a guest built from `guests/` is ~60–130 KiB).
+    pub max_component_bytes: usize,
+}
+
+impl Default for HostConfig {
+    fn default() -> Self {
+        Self {
+            max_component_bytes: 16 * 1024 * 1024,
+        }
+    }
+}
 
 /// Wasm proposals that are off in every [`HostEngine`].
 ///
@@ -33,7 +45,7 @@ pub struct HostConfig {}
 ///
 /// What stays on: WASM2 (`MUTABLE_GLOBAL`, `BULK_MEMORY`, `REFERENCE_TYPES`, `SIGN_EXTENSION`,
 /// `SATURATING_FLOAT_TO_INT`, `MULTI_VALUE`, `SIMD`) and `COMPONENT_MODEL`.
-pub const DISABLED_PROPOSALS: WasmFeatures = WasmFeatures::THREADS
+pub(crate) const DISABLED_PROPOSALS: WasmFeatures = WasmFeatures::THREADS
     .union(WasmFeatures::SHARED_EVERYTHING_THREADS)
     .union(WasmFeatures::GC)
     .union(WasmFeatures::GC_TYPES)
@@ -74,19 +86,34 @@ pub const DISABLED_PROPOSALS: WasmFeatures = WasmFeatures::THREADS
 #[derive(Debug, Clone)]
 pub struct HostEngine {
     engine: Engine,
+    config: HostConfig,
+}
+
+/// The `wasmtime` configuration of every [`HostEngine`].
+pub(crate) fn engine_config() -> Config {
+    let mut config = Config::new();
+    config
+        .wasm_component_model(true)
+        .consume_fuel(true)
+        .epoch_interruption(true)
+        .wasm_features(DISABLED_PROPOSALS, false);
+    config
 }
 
 impl HostEngine {
     /// Creates the engine.
-    pub fn new(_config: &HostConfig) -> Result<Self, HostError> {
-        let mut config = Config::new();
-        config
-            .wasm_component_model(true)
-            .consume_fuel(true)
-            .epoch_interruption(true)
-            .wasm_features(DISABLED_PROPOSALS, false);
-        let engine = Engine::new(&config).map_err(|e| HostError::Compile(format!("{e:#}")))?;
-        Ok(Self { engine })
+    pub fn new(config: &HostConfig) -> Result<Self, HostError> {
+        let engine = Engine::new(&engine_config())
+            .map_err(|e| HostError::Engine(e.into_boxed_dyn_error()))?;
+        Ok(Self {
+            engine,
+            config: config.clone(),
+        })
+    }
+
+    /// The limits this engine was created with.
+    pub fn config(&self) -> &HostConfig {
+        &self.config
     }
 
     /// The underlying `wasmtime` engine.

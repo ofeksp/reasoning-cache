@@ -1,0 +1,10 @@
+# nextest runs every test in its own process, so an in-process `OnceLock` cannot stop two
+# arc-host tests from building into the shared `target/guests` at once. One test's cargo can
+# re-link `echo.wasm` while another test reads it, so arc-host tests that build guests run one
+# at a time.
+[test-groups]
+guest-build = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'package(arc-host) & !test(/^tests::(allowlist|build::build_command|build::pinned|proposals::)/)'
+test-group = 'guest-build'

@@ -4,15 +4,16 @@ use sha2::{Digest, Sha256};
 use wasmtime::component::types::ComponentItem;
 use wasmtime::component::{Component, Type};
 
+use crate::error::cap_name;
 use crate::{HostEngine, HostError};
 
 /// The host interface every cache function may import (D26).
-pub const HOST_INTERFACE: &str = "arc:cache/host@0.1.0";
+pub(crate) const HOST_INTERFACE: &str = "arc:cache/host@0.1.0";
 
 /// WASI 0.2 interfaces that Rust std links into every `wasm32-wasip2` component even when they
 /// are unused (probe in `docs/slices/M3/README.md`). They are allowed at any `0.2.x` version and
 /// are bound to traps, never implemented (D28).
-pub const ALLOWED_WASI_INTERFACES: [&str; 14] = [
+pub(crate) const ALLOWED_WASI_INTERFACES: &[&str] = &[
     "wasi:io/poll",
     "wasi:io/error",
     "wasi:io/streams",
@@ -44,30 +45,50 @@ pub(crate) fn import_allowed(name: &str) -> bool {
     patch_ok && ALLOWED_WASI_INTERFACES.contains(&iface)
 }
 
+/// SHA-256 of a component's bytes. `Display` is lower-case hex.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ComponentDigest(pub [u8; 32]);
+
+impl std::fmt::Display for ComponentDigest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&hex::encode(self.0))
+    }
+}
+
 /// A compiled cache function whose imports and exports passed the checks (D28).
 #[derive(Debug, Clone)]
 pub struct CacheModule {
     component: Component,
-    digest: String,
+    digest: ComponentDigest,
 }
 
 impl CacheModule {
     /// Compiles `wasm` (a `wasm32-wasip2` component, D30) and checks it.
     ///
-    /// Every import must be an instance named [`HOST_INTERFACE`] or one of
-    /// [`ALLOWED_WASI_INTERFACES`] at a `0.2.x` version; otherwise this returns
-    /// [`HostError::ForbiddenImport`] with the first offending name in sorted order. The only
-    /// export must be `run: func() -> result<_, string>` (D26); otherwise
-    /// [`HostError::BadExports`].
+    /// Bytes over `HostConfig::max_component_bytes` are [`HostError::ComponentTooLarge`]
+    /// (checked before parsing); bytes that do not validate are
+    /// [`HostError::InvalidComponent`]. Every import must be an instance named
+    /// `arc:cache/host@0.1.0` or one of the 14 std-baseline WASI interfaces at a `0.2.x`
+    /// version; otherwise this returns [`HostError::ForbiddenImport`] with the first offending
+    /// name in sorted order. The only export must be `run: func() -> result<_, string>` (D26);
+    /// otherwise [`HostError::BadExports`].
     pub fn compile(engine: &HostEngine, wasm: &[u8]) -> Result<Self, HostError> {
-        // `{e}` only: wasmtime's error chain can quote parts of the input.
+        let max = engine.config().max_component_bytes;
+        if wasm.len() > max {
+            return Err(HostError::ComponentTooLarge {
+                size: wasm.len(),
+                max,
+            });
+        }
+        // The wasmtime error is dropped: its messages can quote names from the input.
         let component = Component::from_binary(engine.engine(), wasm)
-            .map_err(|e| HostError::Compile(format!("invalid component: {e}")))?;
+            .map_err(|_| HostError::InvalidComponent)?;
         let ty = component.component_type();
 
-        // Import names are validated component-model names, not arbitrary guest bytes.
-        if let Some(name) = forbidden_imports(engine, &component).into_iter().next() {
-            return Err(HostError::ForbiddenImport { name });
+        if let Some(name) = forbidden_imports(engine, &component).first() {
+            return Err(HostError::ForbiddenImport {
+                name: cap_name(name),
+            });
         }
 
         let exports: Vec<(&str, ComponentItem)> = ty
@@ -89,13 +110,13 @@ impl CacheModule {
             }
         }
 
-        let digest = hex::encode(Sha256::digest(wasm));
+        let digest = ComponentDigest(Sha256::digest(wasm).into());
         Ok(Self { component, digest })
     }
 
-    /// Lower-case hex SHA-256 of the component bytes.
-    pub fn digest(&self) -> &str {
-        &self.digest
+    /// SHA-256 of the component bytes.
+    pub fn digest(&self) -> ComponentDigest {
+        self.digest
     }
 
     /// The compiled component.

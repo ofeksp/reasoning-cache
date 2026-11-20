@@ -1,27 +1,79 @@
 //! Errors of the execution host.
 
-/// An error from compiling, checking or building a cache function.
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// An error from configuring the engine, checking a component or building a guest.
 ///
-/// Messages never embed bytes supplied by the guest: a component is untrusted input (D28).
+/// A component is untrusted input (D28). What each variant embeds is listed on it; no variant
+/// embeds component bytes.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum HostError {
-    /// The engine could not be configured, or the bytes are not a valid component.
-    #[error("compile error: {0}")]
-    Compile(String),
-    /// The component imports something outside the allowlist (D28).
+    /// The host's own engine configuration was rejected by `wasmtime` (not guest input).
+    #[error("engine configuration rejected")]
+    Engine(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// The bytes exceed `HostConfig::max_component_bytes`. Embeds the two sizes only.
+    #[error("component is {size} bytes, limit is {max}")]
+    ComponentTooLarge {
+        /// Size of the rejected bytes.
+        size: usize,
+        /// The configured limit.
+        max: usize,
+    },
+    /// The bytes are not a valid component for this engine. Embeds nothing from the input.
+    #[error("invalid component")]
+    InvalidComponent,
+    /// The component imports something outside the allowlist (D28). Embeds the first offending
+    /// import name in sorted order, a validated component-model name, capped at
+    /// 256 bytes (longer names end in `…[truncated]`).
     #[error("forbidden import: {name}")]
     ForbiddenImport {
-        /// The first offending import name, in sorted order.
+        /// The (capped) import name.
         name: String,
     },
-    /// The component does not export exactly `run: func() -> result<_, string>` (D26).
+    /// The component does not export exactly `run: func() -> result<_, string>` (D26). Embeds
+    /// a fixed description and the export count, never export names.
     #[error("bad exports: {0}")]
     BadExports(String),
-    /// Reading or writing a file failed.
-    #[error("i/o error: {0}")]
-    Io(String),
-    /// Building a guest crate with cargo failed (D30).
+    /// A file-system operation of the host failed. Embeds the host path.
+    #[error("i/o error at {}", path.display())]
+    Io {
+        /// The path being accessed.
+        path: PathBuf,
+        /// The underlying error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The package name given to `build_guest` is not `[A-Za-z0-9_-]+` or starts with `-`.
+    /// Embeds the caller's name, capped like `ForbiddenImport`.
+    #[error("invalid guest package name {0:?}")]
+    InvalidPackageName(String),
+    /// cargo reported success but the expected `.wasm` is missing. Embeds the host path.
+    #[error("guest build produced no artifact at {}", .0.display())]
+    MissingArtifact(PathBuf),
+    /// The guest build ran longer than its timeout and was killed (D30).
+    #[error("guest build timed out after {0:?}")]
+    BuildTimeout(Duration),
+    /// cargo failed (D30). Embeds the exit status and the tail of cargo's output (stdout, then
+    /// stderr), capped at `BuildOptions::max_log_bytes`, with `$HOME`, the source directory
+    /// and the target directory replaced by `~`, `<src>` and `<target>`. The output may quote
+    /// guest source lines (compiler diagnostics).
     #[error("guest build failed: {0}")]
     GuestBuild(String),
+}
+
+/// Maximum bytes of guest- or caller-supplied text embedded in an error.
+pub(crate) const MAX_NAME_BYTES: usize = 256;
+
+/// `text` cut to at most [`MAX_NAME_BYTES`] bytes on a char boundary, marked if cut.
+pub(crate) fn cap_name(text: &str) -> String {
+    if text.len() <= MAX_NAME_BYTES {
+        return text.to_owned();
+    }
+    let mut cut = MAX_NAME_BYTES;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}…[truncated]", &text[..cut])
 }

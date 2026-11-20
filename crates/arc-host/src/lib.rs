@@ -16,12 +16,15 @@ mod module;
 #[cfg(test)]
 mod tests;
 
-pub use engine::{DISABLED_PROPOSALS, HostConfig, HostEngine};
+pub use engine::{HostConfig, HostEngine};
 pub use error::HostError;
-pub use module::{ALLOWED_WASI_INTERFACES, CacheModule, HOST_INTERFACE};
+pub use guest_build::{BuildOptions, build_guest};
+pub use module::{CacheModule, ComponentDigest};
 
-/// Host bindings generated from `wit/arc-cache.wit` (world `semantic-function`, D26).
-pub mod bindings {
+/// Host bindings generated from `wit/arc-cache.wit` (world `semantic-function`, D26). Slice 02
+/// links them; until then nothing reads them.
+#[allow(dead_code, unreachable_pub)]
+pub(crate) mod bindings {
     wasmtime::component::bindgen!({
         path: "../../wit",
         world: "semantic-function",
