@@ -44,11 +44,33 @@ addressed by natural-language descriptions, not names.
   - The `outputs` resource table belongs to the calling scope; a handle created in a callee
     is dropped with that callee's instance and cannot be used by the caller. Bound the number of
     live `outputs` handles per invocation (`max_outputs_handles`, default 1024, D29).
+- **One set of per-invocation counters for the whole `do` tree (manager, binding; security R2
+  on #50).** Fuel, guest-time, embedder calls (`max_embed_calls`), parsed JSON bytes
+  (`max_parsed_json_bytes`), stored entries/bytes (`max_stored_entries`, `max_stored_bytes`),
+  narration entries/bytes and live `outputs` handles live in the single `HostState` of the
+  top-level Store and are never reset or re-created for a callee. `do`'s own work counts too:
+  embedding `description` for `registry.resolve` is one embedder call, `payload` counts towards
+  parsed bytes, and a callee's `outputs.load` query is one embedder call. Stored entries/bytes are
+  **not** given back when a callee's layer is popped (its written set may live on in an `outputs`
+  handle); an overwrite within the same layer still replaces the old size.
+- **`max_memories` must not block nested instantiation (manager, binding; rust R2 on #50).**
+  The store limiter counts linear memories per Store, and a `do` tree shares one Store, so the
+  current default `max_memories = 1` fails the first nested `do`. Fix: `max_memories` counts
+  memories per Store and defaults to `max_instances` (64); `validate` rejects
+  `max_memories < max_call_depth + 1`. Because every instance may now own a 64 MiB memory, add
+  `max_total_memory_bytes` (default 256 MiB, **uncalibrated**, D29): a custom
+  `wasmtime::ResourceLimiter` (replacing or wrapping `StoreLimits`) refuses growth when the sum
+  of all linear memories in the Store would exceed it, alongside the per-memory 64 MiB cap.
+  Record both in the D29 row. (If the implementer finds a cleaner per-instance count, it may
+  propose it in the PR, but both criteria below must hold.)
+- The `outputs` resource is bound with its **own** host resource type
+  (`ResourceType::host::<OutputsRep>()` or bindgen's), never `()`: the WASI stub resources use
+  `()`, and a shared type would let a stub handle pass as an `outputs` handle (carried caveat).
 - `outputs` resource methods: `load(query)` searches **only** that outputs layer (threshold =
   `ctx.config().load_min_score`), `get(description)` is exact, `to-json()` returns the JSON object.
   Dropping the handle frees it.
 - Narration entries get `depth` and the callee's **resolved registry description** (not the
-  caller's query).
+  caller's query); that description is already counted in `max_narration_bytes` (02).
 
 ## Acceptance criteria
 - [ ] Caller → `do("double a number", {"the number": 7})` → callee stores `"the doubled number"
@@ -68,15 +90,31 @@ addressed by natural-language descriptions, not names.
 - [ ] Instance count is bounded by `max_instances` (fan-out of many sequential `do`s past the
       limit → `ResourceLimit` or `limit`; document which).
 - [ ] Narration is ordered and labelled by depth and resolved description.
+- [ ] **Shared counters (binding):** for each of `max_embed_calls`, `max_parsed_json_bytes`,
+      `max_stored_entries`, `max_stored_bytes`, `max_narration_entries` and
+      `max_outputs_handles`, a test where caller + callee together exceed the cap but each alone
+      would not → `limit` at the call that crosses it (in whichever of caller/callee makes it).
+      A fan-out of K sequential `do`s each doing M embeds hits `max_embed_calls` at call ⌈cap/M⌉,
+      not later. `do`'s resolve counts as an embedder call.
+- [ ] **Nested instantiation (binding):** with `HostConfig::default()`, a `do` chain of depth
+      `max_call_depth` instantiates and succeeds (no `Instantiate`/`ResourceLimit` from
+      `max_memories`); `validate` rejects `max_memories < max_call_depth + 1`; a callee that
+      grows memory so the Store total exceeds `max_total_memory_bytes` (each memory under
+      64 MiB) aborts the invocation (`ResourceLimit` or trap, documented) with `ctx` unchanged.
+- [ ] `outputs` uses its own host resource type (not `()`); a test or compile-time check shows a
+      WASI-stub resource handle is not accepted where an `outputs` handle is expected.
 - [ ] Doc comments cite §2, §2.1, Figure 2, D13, D23, D27, D29, D31.
 
 ## Tests to add first
 Guests: `caller-double`, `double`, `self-recurse`, `fanout`, `call-spin`, `call-err`,
 `try-unrelated`, `callee-loads-caller`.
 - `arc-host::tests::do_*` for each criterion, all asserting `ctx` depth/contents before == after.
+- `arc-host::tests::do_shared_counters_*` (one per cap above) and
+  `do_nested_default_config`, `do_total_memory_cap`.
 - `arc-host::tests::outputs_load_does_not_reembed` (counting embedder: only the query is
   embedded on `outputs.load`).
 
 ## Out of scope
 - LLM/tool primitives (slice 04). Entry-point registry and IS1 matching (M5).
-- Calibrating `do_min_score`.
+- Calibrating `do_min_score` or the other D29 defaults (slice 05). `max_embed_bytes` and a
+  returned-bytes budget for `load` (slice 05 follow-ups from 02).
