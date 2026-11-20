@@ -35,6 +35,15 @@ thiserror = "2"
 # Pure-Rust tokenizer that reads Hugging Face `tokenizer.json` (`convert-tokenizers`).
 # Used instead of `tokenizers`: 0.23 pulls in `paste` (RUSTSEC-2024-0436) and the 1.0 RC
 # pulls in `fxhash` (RUSTSEC-2025-0057), both unmaintained. No network (`web` is off).
+# Retry with backoff for the LLM client (slice M2/04). Our own sleeper is injected, so no
+# runtime feature is enabled.
+backon = { version = "1.6.0", default-features = false, features = ["std"] }
+# HTTP for the Anthropic transport (D7). rustls only (aws-lc-rs provider, platform
+# verifier); no OpenSSL, no system proxy lookup, no HTTP/2.
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
+tokio = { version = "1.54.1", default-features = false }
+# Local mock HTTP server for transport tests (dev only, binds 127.0.0.1).
+wiremock = "0.6.5"
 kitoken = { version = "0.11.1", default-features = false, features = ["std", "convert-tokenizers", "normalization", "regex-unicode"] }
 toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
 

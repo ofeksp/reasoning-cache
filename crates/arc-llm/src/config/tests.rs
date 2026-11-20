@@ -10,6 +10,25 @@ fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
     move |k| m.get(k).cloned()
 }
 
+#[test]
+fn role_configs_resolve_every_role() {
+    let vars = [("ARC_EFFORT_JUDGE", "low")];
+    let roles = RoleConfigs::resolve(env(&vars)).unwrap();
+    for role in Role::ALL {
+        assert_eq!(
+            roles.get(role),
+            &RoleConfig::resolve(role, env(&vars)).unwrap()
+        );
+    }
+    assert_eq!(roles.get(Role::Judge).effort, Effort::Low);
+    assert_eq!(RoleConfigs::default(), RoleConfigs::defaults());
+    let bad = RoleConfigs::resolve(env(&[("ARC_MAX_TOKENS_SOURCE", "0")]));
+    assert!(matches!(bad, Err(ConfigError::InvalidMaxTokens { .. })));
+    let mut roles = RoleConfigs::defaults();
+    roles.get_mut(Role::Target).max_tokens = NonZeroU32::MIN;
+    assert_eq!(roles.get(Role::Target).max_tokens, NonZeroU32::MIN);
+}
+
 fn tokens(n: u32) -> NonZeroU32 {
     NonZeroU32::new(n).unwrap()
 }

@@ -12,15 +12,6 @@
 //!
 //! Reserving and settling are crate-private: the only public paid path is the guarded
 //! client (slice 04), and a cost comes only from an actual response or transport error.
-// Slice 04's `LlmClient` is the only caller of `reserve` / settle outside tests; it must
-// remove this `expect` (it fails the build once the code is used).
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "reserve/settle are called only by slice 04's LlmClient"
-    )
-)]
 
 mod ledger;
 
@@ -506,11 +497,13 @@ pub(crate) struct Reservation {
 
 impl Reservation {
     /// Ledger id of this reservation (`r<N>`).
+    #[cfg(test)]
     pub(crate) fn id(&self) -> &str {
         &self.id
     }
 
     /// The held maximum cost.
+    #[cfg(test)]
     pub(crate) fn estimate(&self) -> MicroUsd {
         self.estimate
     }
