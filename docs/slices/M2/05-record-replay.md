@@ -41,8 +41,13 @@ temperature 0 (D9).
   never lost to a failed write). It then writes the fixture, but **never one that contains a
   secret**: `sk-ant-` or `x-api-key` (any case), or a given secret, found in the literal
   fixture text, the raw body, or any decoded JSON string (keys and values) of the request and
-  the body, so escaped forms (`-`, `\"`, `\n`, non-ASCII) are caught. Base64- or otherwise
-  re-encoded keys are out of scope. Record failures (`SecretDetected`, `Io`) go to an internal
+  the body, so escaped forms (`\u002d`, `\"`, `\n`, non-ASCII) are caught; strings that are JSON
+  are decoded and scanned again (up to 4 levels); and the concatenation of all decoded strings
+  and of each field's values (e.g. every `text` block) is checked, so a key split across strings
+  is caught. A body that is not valid JSON but contains a backslash is refused
+  (`RecordError::Unscannable`). Base64- or otherwise
+  re-encoded keys are the remaining exclusion. Record failures (`SecretDetected`, `Unscannable`,
+  `Io`) go to an internal
   list, `take_record_errors() -> Vec<RecordError>`. A record run must check it; slice 04's
   record mode turns a non-empty list into an error at the end of the run. Writes are atomic
   (`tempfile::NamedTempFile` in the same dir + `persist`; a failed rename removes the temp file)
@@ -95,7 +100,7 @@ temperature 0 (D9).
 Added in review round 1: `serde_json_sorts_maps`, `replay_looks_up_when_polled`,
 `replay_rejects_bad_fixtures`, `recording_requires_a_secret`, `recording_returns_a_401_unchanged`,
 `failed_persist_is_a_record_error_and_cleans_up`, `fake::tests::unpolled_send_does_nothing`,
-`fake::tests::api_errors_and_last_request`.
+`fake::tests::api_errors_and_last_request`. Round 2: `recording_refuses_hidden_secrets`.
 
 ## Out of scope
 - HTTP. Actually recording real fixtures (needs the user's OK via the manager).

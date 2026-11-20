@@ -486,3 +486,75 @@ fn fixture_keys_match_filenames() {
         );
     }
 }
+
+/// Round-2 security cases: escaped or split text the plain scan cannot see.
+#[test]
+fn recording_refuses_hidden_secrets() {
+    const KEY: &str = "sk-ant-api03-SECRETVALUE";
+    // A backslash, built at runtime so no tooling unescapes the JSON escapes below.
+    let bs = char::from(0x5c_u8);
+    // `KEY` with every `-` written as a JSON `u002d` escape.
+    let enc = KEY.replace('-', &format!("{bs}u002d"));
+    assert!(!enc.contains('-'));
+    let two_blocks = |a: &str, b: &str| {
+        json!({"id": "m", "type": "message", "role": "assistant", "model": "x",
+            "content": [{"type": "text", "text": a}, {"type": "text", "text": b}],
+            "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 1}})
+        .to_string()
+    };
+    let doubly = json!({ "k": format!(r#"{{"k":"{enc}"}}"#) }).to_string();
+    // (case, body, refused as unscannable rather than as a detected secret)
+    let cases = [
+        (
+            "nested JSON text block",
+            ok_body(&format!(r#"{{"k":"{KEY}"}}"#)),
+            false,
+        ),
+        (
+            "nested JSON, escaped",
+            ok_body(&format!(r#"{{"k":"{enc}"}}"#)),
+            false,
+        ),
+        ("doubly nested JSON, escaped", ok_body(&doubly), false),
+        (
+            "lone surrogate",
+            format!(r#"{{"a":"{bs}ud800","k":"{enc}"}}"#),
+            true,
+        ),
+        ("trailing junk", format!(r#"{{"k":"{enc}"}} x"#), true),
+        (
+            "split across blocks",
+            two_blocks("sk-a", "nt-api03-SECRETVALUE"),
+            false,
+        ),
+    ];
+    for (name, body, unscannable) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeTransport::new();
+        fake.push_raw(body.clone());
+        let rec = recorder_with(fake, dir.path(), KEY);
+        let req = t_request("q");
+        assert_eq!(block_on(rec.send(&req)).unwrap().body, body, "{name}");
+        assert_eq!(
+            files_in(dir.path()),
+            Vec::<PathBuf>::new(),
+            "{name}: wrote a file"
+        );
+        let key = request_key(&req).unwrap();
+        let expected = if unscannable {
+            RecordError::Unscannable { key }
+        } else {
+            RecordError::SecretDetected { key }
+        };
+        assert_eq!(rec.take_record_errors(), [expected], "{name}");
+    }
+
+    // An unparseable body without a backslash is still recorded verbatim.
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeTransport::new();
+    fake.push_raw("upstream said: not json");
+    let rec = recorder(fake, dir.path());
+    block_on(rec.send(&t_request("plain"))).unwrap();
+    assert_eq!(rec.take_record_errors(), []);
+    assert_eq!(files_in(dir.path()).len(), 1);
+}

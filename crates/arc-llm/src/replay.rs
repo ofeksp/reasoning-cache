@@ -5,6 +5,7 @@
 //! and the raw response body. The key is the SHA-256 hex of the canonical request JSON
 //! ([`key_of`]). Headers are never stored.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
@@ -30,6 +31,13 @@ pub enum RecordError {
     /// The fixture contained a secret or a forbidden marker; nothing was written.
     #[error("refusing to write fixture {key}: secret detected")]
     SecretDetected {
+        /// Replay key of the exchange.
+        key: String,
+    },
+    /// The body is not valid JSON and contains a backslash, so escaped text could hide a
+    /// secret from the scan; nothing was written.
+    #[error("refusing to write fixture {key}: body cannot be scanned for secrets")]
+    Unscannable {
         /// Replay key of the exchange.
         key: String,
     },
@@ -158,10 +166,17 @@ impl Transport for ReplayTransport {
 /// errors pass through unrecorded.
 ///
 /// **Never writes a secret.** Before writing, the fixture is checked for `sk-ant-`,
-/// `x-api-key` (any case) and every given secret, both in the literal fixture text and in
-/// every decoded JSON string (keys and values) of the request and of the body, so escaped
-/// forms (`-`, `\"`, `\n`, non-ASCII) are caught too. Base64- or otherwise re-encoded
-/// keys are **not** detected. On a match nothing is written.
+/// `x-api-key` (any case) and every given secret in:
+/// - the literal fixture text and the raw body;
+/// - every decoded JSON string (keys and values) of the request and the body, so escaped
+///   forms (`\u002d`, `\"`, `\n`, non-ASCII) are caught;
+/// - strings that are themselves JSON, decoded and scanned again (up to 4 levels deep);
+/// - the concatenation of all decoded strings, and of the values of each field name (e.g.
+///   every `text` block, in order), so a key split across strings is caught.
+///
+/// A body that is not valid JSON but contains a backslash cannot be scanned reliably and is
+/// refused ([`RecordError::Unscannable`]). The remaining documented exclusion is base64 (or
+/// otherwise re-encoded) keys, which are **not** detected. On a match nothing is written.
 ///
 /// **`send` always returns the inner result unchanged**, so a paid reply is never lost to a
 /// failed write. Record failures (secret detected, IO) are collected instead: a record run
@@ -238,15 +253,31 @@ impl<T: Transport> RecordingTransport<T> {
             key: key.clone(),
             message: format!("serialising fixture: {e}"),
         })?;
-        let mut strings = vec![text.as_str(), fixture.body.as_str()];
         let body = serde_json::from_str::<Value>(&fixture.body).ok();
+        // A body we cannot decode may hide escaped text (unicode escapes ...) from the scan.
+        if body.is_none() && fixture.body.contains('\\') {
+            return Err(RecordError::Unscannable { key });
+        }
+        let mut found = Vec::new();
         for v in [Some(&fixture.request), body.as_ref()]
             .into_iter()
             .flatten()
         {
-            collect_strings(v, &mut strings);
+            collect_strings(v, "", 0, &mut found);
         }
-        if strings.iter().any(|s| self.is_secret(s)) {
+        // Concatenations catch a key split across strings: all decoded strings in order, and
+        // the values of each field name in order (e.g. every `text` block). Each decoded
+        // string is a substring of its field's concatenation, so it is checked too.
+        let all: String = found.iter().map(|(_, s)| s.as_str()).collect();
+        let mut by_field: BTreeMap<&str, String> = BTreeMap::new();
+        for (field, s) in &found {
+            by_field.entry(field.as_str()).or_default().push_str(s);
+        }
+        if [text.as_str(), fixture.body.as_str(), all.as_str()]
+            .into_iter()
+            .chain(by_field.values().map(String::as_str))
+            .any(|s| self.is_secret(s))
+        {
             return Err(RecordError::SecretDetected { key });
         }
         write_atomic(&self.dir, &fixture_path(&self.dir, &key), &text)
@@ -263,15 +294,29 @@ impl<T: Transport> RecordingTransport<T> {
     }
 }
 
-/// Push every decoded string in `v` (object keys and string values) onto `out`.
-fn collect_strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+/// How deep [`collect_strings`] follows strings that are themselves JSON.
+const MAX_NESTED_JSON: u8 = 4;
+
+/// Push every decoded string in `v` (object keys and string values) onto `out`, paired with
+/// the field it sits under (`""` for keys and top-level values; array items inherit the
+/// array's field). A string that itself parses as JSON is scanned too, up to
+/// [`MAX_NESTED_JSON`] levels.
+fn collect_strings(v: &Value, field: &str, depth: u8, out: &mut Vec<(String, String)>) {
+    let push = |s: &str, field: &str, out: &mut Vec<(String, String)>| {
+        out.push((field.to_owned(), s.to_owned()));
+        if depth < MAX_NESTED_JSON
+            && let Ok(inner) = serde_json::from_str::<Value>(s)
+        {
+            collect_strings(&inner, field, depth + 1, out);
+        }
+    };
     match v {
-        Value::String(s) => out.push(s),
-        Value::Array(a) => a.iter().for_each(|v| collect_strings(v, out)),
+        Value::String(s) => push(s, field, out),
+        Value::Array(a) => a.iter().for_each(|v| collect_strings(v, field, depth, out)),
         Value::Object(m) => {
             for (k, v) in m {
-                out.push(k);
-                collect_strings(v, out);
+                push(k, "", out);
+                collect_strings(v, k, depth, out);
             }
         }
         _ => {}
