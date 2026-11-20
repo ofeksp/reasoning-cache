@@ -4,7 +4,7 @@ Living handoff for the **manager** session (see `docs/ORCHESTRATION.md`). It rec
 in flight and not yet captured by `PLAN.md`, `ARCHITECTURE.md` or the milestone handoffs, so the
 manager can be compacted or respawned without losing state. Update it at every natural pause.
 
-Last updated: 2026-11-20 (main at `24c698d`).
+Last updated: 2026-11-20 (main at `bff6303`).
 
 ## How this project is run (beyond CLAUDE.md / ORCHESTRATION.md)
 - In the Claude desktop app, leads are **separate app sessions** (one per milestone, own
@@ -30,6 +30,20 @@ Last updated: 2026-11-20 (main at `24c698d`).
 ## Lead rotation
 One lead session per slice (`docs/ORCHESTRATION.md`, PR #37). M3 rotated to `m3-lead-01b` after
 slice 01. The M2 lead is finished; archive it.
+
+## Next after M3 (agreed with the user 2026-11-20)
+1. **Orchestration review**, before M4. One lead runs the history review: `docs/orchestration-notes.md`,
+   the handoffs, PR review threads and the session transcripts. Subagents read the transcripts and
+   return findings, so the lead's own context stays small. Transcripts stay local. Output: a list of
+   proposed changes, each with its evidence.
+2. **User approves the proposals.** Rule changes count as changing user decisions, so they wait for
+   the user (`docs/owner-questions.md`).
+3. **Apply them.** One lead, or two if the work splits cleanly (docs/agent files vs hooks/scripts).
+   Handoff-style PRs; the manager approves.
+4. **Fresh manager context.** Write a final `docs/handoffs/manager.md`, merge it, then the user
+   starts a fresh manager. It starts from the repo alone (handoff, owner questions, ORCHESTRATION.md).
+   This also tests whether the files really are enough.
+5. Then M4.
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user
