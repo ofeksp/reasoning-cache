@@ -12,8 +12,6 @@ use std::sync::Arc;
 use std::sync::Weak;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
-#[cfg(test)]
-use std::time::Duration;
 
 use arc_core::{Context, ContextError, Layer, Outputs};
 use wasmtime::component::types::ComponentItem;
@@ -23,6 +21,8 @@ use wasmtime::{Engine, Store, Trap, UpdateDeadline};
 use crate::bindings::SemanticFunction;
 use crate::bindings::arc::cache::host::add_to_linker;
 use crate::error::cap_name;
+#[cfg(test)]
+use crate::imports::TestHooks;
 use crate::imports::{
     ENTRY_FUNCTION, GuestTimeout, HostFault, HostState, LimitExceeded, NarrationEntry,
     WasiStubCalled, truncate_text,
@@ -59,9 +59,9 @@ pub struct Executor {
     /// Released by the ticker thread when it exits.
     #[cfg(test)]
     ticker_alive: Weak<()>,
-    /// Test hook: extra host-side time in `narrate`.
+    /// Test hooks copied into each invocation's state.
     #[cfg(test)]
-    pub(crate) narrate_delay: Duration,
+    pub(crate) hooks: TestHooks,
 }
 
 impl Executor {
@@ -96,7 +96,7 @@ impl Executor {
             #[cfg(test)]
             ticker_alive,
             #[cfg(test)]
-            narrate_delay: Duration::ZERO,
+            hooks: TestHooks::default(),
         })
     }
 
@@ -150,8 +150,14 @@ impl Executor {
     /// Every error aborts the invocation (D31): [`ExecError::Guest`] if `run` returned `Err`;
     /// [`ExecError::OutOfFuel`], [`ExecError::Timeout`], [`ExecError::ResourceLimit`] or
     /// [`ExecError::Trap`] if the guest trapped; [`ExecError::Instantiate`] if the component
-    /// does not link against this host; [`ExecError::Host`] for a host-side fault, including
-    /// a `module` compiled by another engine.
+    /// does not link against this host; [`ExecError::Host`] for a host-side fault.
+    /// [`ExecError::WrongEngine`] and [`ExecError::DescriptionTooLong`] (over
+    /// `HostConfig::max_text_bytes`, since every narration entry carries it) are caller errors
+    /// found before anything runs.
+    ///
+    /// If restoring `ctx` fails (a broken invariant), that is [`ExecError::Host`] even when the
+    /// guest also failed: the message then carries both errors, and `ctx` may still hold the
+    /// payload layer.
     pub fn invoke_named(
         &self,
         ctx: &mut Context,
@@ -161,9 +167,14 @@ impl Executor {
     ) -> Result<Invocation, ExecError> {
         let engine = self.engine.engine();
         if !Engine::same(engine, module.component().engine()) {
-            return Err(ExecError::Host(
-                "the module was compiled by a different engine".into(),
-            ));
+            return Err(ExecError::WrongEngine);
+        }
+        let max = self.config().max_text_bytes;
+        if description.len() > max {
+            return Err(ExecError::DescriptionTooLong {
+                len: description.len(),
+                max,
+            });
         }
         let linker = linker(engine, module)?;
         // A placeholder that stands in the caller's slot while its `Context` is inside the
@@ -172,9 +183,12 @@ impl Executor {
             Context::new(Arc::clone(ctx.embedder()), ctx.config()).map_err(|e| host_fault(&e))?;
         let frame = ctx.enter(payload).map_err(|e| host_fault(&e))?;
         let original = std::mem::replace(ctx, placeholder);
-        let state = HostState::new(original, frame, description, self.config());
+        #[cfg_attr(not(test), expect(unused_mut, reason = "test hooks only"))]
+        let mut state = HostState::new(original, frame, description, self.config());
         #[cfg(test)]
-        let state = state.with_narrate_delay(self.narrate_delay);
+        {
+            state.hooks = self.hooks.clone();
+        }
         let mut guard = Restore {
             slot: ctx,
             store: Store::new(engine, state),
@@ -187,9 +201,19 @@ impl Executor {
         let written = std::mem::take(&mut state.written);
         let narration = std::mem::take(&mut state.narration);
 
-        run?;
-        let mut layer = layer.map_err(|e| host_fault(&e))?;
-        layer.retain(|d| written.contains(d));
+        // A failed restore wins over the guest's outcome: the caller must learn that `ctx`
+        // may not be as it was (D31).
+        let mut layer = match (run, layer) {
+            (Ok(()), Ok(layer)) => layer,
+            (Err(run), Ok(_)) => return Err(run),
+            (Ok(()), Err(restore)) => return Err(host_fault(&restore)),
+            (Err(run), Err(restore)) => {
+                return Err(ExecError::Host(format!(
+                    "{restore} (restoring the context after: {run})"
+                )));
+            }
+        };
+        layer.retain(|d| written.contains_key(d));
         Ok(Invocation {
             outputs: layer.into_outputs(),
             narration,
@@ -222,6 +246,10 @@ impl Restore<'_> {
         self.restored = true;
         let state = self.store.data_mut();
         std::mem::swap(self.slot, &mut state.ctx);
+        #[cfg(test)]
+        if state.hooks.lose_frame {
+            state.frame = None;
+        }
         let frame = state
             .frame
             .take()

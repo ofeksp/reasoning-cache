@@ -49,8 +49,31 @@ pub struct HostConfig {
     pub max_text_bytes: usize,
     /// Most narration entries per invocation (D29, default 4096).
     pub max_narration_entries: usize,
-    /// Most narration bytes per invocation, summed over entries (D29, default 1 MiB).
+    /// Most narration bytes per invocation, summed over entries: each entry's text plus the
+    /// description of the function that narrated it (D29, default 1 MiB).
     pub max_narration_bytes: usize,
+    /// Most linear memories per store (D29 addition, default 1: a Rust `wasm32-wasip2` guest
+    /// has one). With [`HostConfig::max_memory_bytes`] this bounds the invocation's total
+    /// linear memory. Exceeding it while instantiating is [`crate::ExecError::Instantiate`].
+    pub max_memories: u32,
+    /// Most embedder calls the guest's imports may cause per invocation (D29 addition, default
+    /// 4096): each `load` query and each `store` of a new description. Host time is excluded
+    /// from the guest-time budget, so this bounds the host CPU a guest can make the embedder
+    /// spend. Over it, the guest gets `host-error::limit`.
+    pub max_embed_calls: usize,
+    /// Most JSON bytes handed to the parser per invocation, summed over `store` calls whether
+    /// the value is accepted or not (D29 addition, default 64 MiB). Bounds parse CPU, e.g. a
+    /// guest overwriting one description in a loop. Over it, the guest gets
+    /// `host-error::limit`.
+    pub max_parsed_json_bytes: usize,
+    /// Most distinct descriptions a guest may store per invocation (D29 addition, default
+    /// 1024). Over it, the guest gets `host-error::limit`.
+    pub max_stored_entries: usize,
+    /// Most bytes a guest may keep stored per invocation: JSON text plus description of every
+    /// entry it wrote, counted once per description, so an overwrite replaces the old size
+    /// (D29 addition, default 4 MiB; a parsed `Value` takes roughly 16x its JSON text in host
+    /// memory). Over it, the guest gets `host-error::limit`.
+    pub max_stored_bytes: usize,
 }
 
 /// Largest accepted [`HostConfig::max_json_depth`]. `serde_json` refuses input nested 128 deep
@@ -73,13 +96,19 @@ impl Default for HostConfig {
             max_text_bytes: 64 * 1024,
             max_narration_entries: 4096,
             max_narration_bytes: 1024 * 1024,
+            max_memories: 1,
+            max_embed_calls: 4096,
+            max_parsed_json_bytes: 64 * 1024 * 1024,
+            max_stored_entries: 1024,
+            max_stored_bytes: 4 * 1024 * 1024,
         }
     }
 }
 
 impl HostConfig {
-    /// Checks the limits: none may be zero, and [`HostConfig::max_json_depth`] may not exceed
-    /// [`MAX_JSON_DEPTH_LIMIT`].
+    /// Checks the limits: none may be zero, [`HostConfig::max_json_depth`] may not exceed
+    /// [`MAX_JSON_DEPTH_LIMIT`], and [`HostConfig::epoch_tick`] may not exceed
+    /// [`HostConfig::guest_time_budget`].
     ///
     /// # Errors
     /// [`HostError::InvalidConfig`] naming the first offending field.
@@ -98,6 +127,11 @@ impl HostConfig {
             ("max_text_bytes", self.max_text_bytes == 0),
             ("max_narration_entries", self.max_narration_entries == 0),
             ("max_narration_bytes", self.max_narration_bytes == 0),
+            ("max_memories", self.max_memories == 0),
+            ("max_embed_calls", self.max_embed_calls == 0),
+            ("max_parsed_json_bytes", self.max_parsed_json_bytes == 0),
+            ("max_stored_entries", self.max_stored_entries == 0),
+            ("max_stored_bytes", self.max_stored_bytes == 0),
         ];
         if let Some((field, _)) = zero.iter().find(|(_, is_zero)| *is_zero) {
             return Err(HostError::InvalidConfig {
@@ -109,6 +143,12 @@ impl HostConfig {
             return Err(HostError::InvalidConfig {
                 field: "max_json_depth",
                 problem: "must be at most 127 (serde_json's own nesting limit is 128)",
+            });
+        }
+        if self.epoch_tick > self.guest_time_budget {
+            return Err(HostError::InvalidConfig {
+                field: "epoch_tick",
+                problem: "must not exceed guest_time_budget (the budget is checked once per tick)",
             });
         }
         Ok(())

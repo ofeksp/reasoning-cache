@@ -165,9 +165,24 @@ pub enum ExecError {
     #[error("cannot instantiate the component: {0}")]
     Instantiate(String),
     /// A fault on the host side (an embedding error, a broken invariant), which also aborts
-    /// the invocation (D31). Embeds the host's message, which never quotes stored values.
+    /// the invocation (D31). Embeds the host's message, which never quotes stored values. If
+    /// the guest had already failed when restoring the `Context` failed too, both messages are
+    /// embedded, and the `Context` may then hold the payload layer.
     #[error("host fault: {0}")]
     Host(String),
+    /// The module was compiled by a different [`crate::HostEngine`] than the executor's
+    /// (caller error); nothing ran.
+    #[error("the module was compiled by a different engine")]
+    WrongEngine,
+    /// The description passed to `Executor::invoke_named` is longer than
+    /// `HostConfig::max_text_bytes` (caller error); nothing ran. Embeds the two sizes.
+    #[error("function description is {len} bytes, limit is {max}")]
+    DescriptionTooLong {
+        /// Length of the description.
+        len: usize,
+        /// The configured limit.
+        max: usize,
+    },
 }
 
 /// Why a template dependency could not be put into the host-owned `CARGO_HOME` (D35).

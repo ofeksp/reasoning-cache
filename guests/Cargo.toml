@@ -12,6 +12,7 @@ members = [
     "env-read",
     "grow",
     "guest-err",
+    "host-flood",
     "instant",
     "load-below",
     "narrate-flood",

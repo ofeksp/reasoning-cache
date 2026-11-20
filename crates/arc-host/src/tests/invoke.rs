@@ -7,14 +7,16 @@
 #![allow(clippy::field_reassign_with_default)]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use arc_core::{Context, ContextConfig, Outputs, Value};
-use arc_embed::FakeEmbedder;
+use arc_embed::{EmbedError, Embedder, Embedding, FakeEmbedder};
 use serde_json::json;
 use wasmtime::Trap;
 
 use super::{guest, lifted_run};
+use crate::bindings::arc::cache::host::Host;
 use crate::imports::{WitError, parse_json};
 use crate::{
     CacheModule, ENTRY_FUNCTION, ExecError, Executor, HostConfig, HostEngine, HostError,
@@ -49,20 +51,80 @@ fn entries(ctx: &Context) -> Vec<(String, Value)> {
         .collect()
 }
 
+/// A [`FakeEmbedder`] that can be told to fail or panic, for host-fault paths.
+#[derive(Debug)]
+struct SwitchEmbedder {
+    inner: FakeEmbedder,
+    /// 0 = work, 1 = return an error, 2 = panic.
+    mode: AtomicU8,
+}
+
+impl SwitchEmbedder {
+    const WORK: u8 = 0;
+    const FAIL: u8 = 1;
+    const PANIC: u8 = 2;
+
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: FakeEmbedder::new(DIM).unwrap(),
+            mode: AtomicU8::new(Self::WORK),
+        })
+    }
+
+    fn set(&self, mode: u8) {
+        self.mode.store(mode, Ordering::SeqCst);
+    }
+}
+
+impl Embedder for SwitchEmbedder {
+    fn dim(&self) -> usize {
+        DIM
+    }
+
+    fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
+        match self.mode.load(Ordering::SeqCst) {
+            Self::WORK => self.inner.embed(texts),
+            Self::FAIL => Err(EmbedError::InvalidDimension(0)),
+            _ => panic!("embedder panicked on purpose"),
+        }
+    }
+}
+
 /// A context with two root entries and one outer frame above the root, so an invocation runs
-/// two layers deep. Returns the context and the root's entries.
-fn two_layer_ctx() -> (Context, arc_core::Frame, Vec<(String, Value)>) {
-    let mut ctx = Context::new(
-        Arc::new(FakeEmbedder::new(DIM).unwrap()),
-        ContextConfig::default(),
-    )
-    .unwrap();
+/// two layers deep. Returns the context, the outer frame and the root's entries.
+fn two_layer_ctx_with(
+    embedder: Arc<dyn Embedder>,
+) -> (Context, arc_core::Frame, Vec<(String, Value)>) {
+    let mut ctx = Context::new(embedder, ContextConfig::default()).unwrap();
     ctx.store("the secret in the root layer", json!("s3cret"))
         .unwrap();
     ctx.store("an unrelated root fact", json!(1)).unwrap();
     let root = entries(&ctx);
     let frame = ctx.enter(&outputs(&[("an outer fact", json!(7))])).unwrap();
     (ctx, frame, root)
+}
+
+/// Asserts `ctx` (two layers, from [`two_layer_ctx_with`]) is as before: depth, the outer
+/// layer's and the root's entries, and that the root's index still finds its entries.
+fn assert_ctx_unchanged(
+    mut ctx: Context,
+    frame: arc_core::Frame,
+    root: &[(String, Value)],
+    outer: &[(String, Value)],
+    what: &dyn std::fmt::Debug,
+) {
+    assert_eq!(ctx.depth(), 2, "depth changed ({what:?})");
+    assert_eq!(entries(&ctx), outer, "outer layer changed ({what:?})");
+    ctx.exit(frame)
+        .expect("the outer frame is still on the stack");
+    assert_eq!(ctx.depth(), 1);
+    assert_eq!(entries(&ctx), root, "root layer changed ({what:?})");
+    let hit = ctx
+        .load("the secret in the root layer")
+        .unwrap()
+        .expect("root entry is still found");
+    assert_eq!(hit.value, json!("s3cret"));
+    assert!(hit.score > 0.99, "{}", hit.score);
 }
 
 /// Invokes `module` under `description` (or as the entry function) in a two-layer context and
@@ -73,22 +135,25 @@ fn checked_named(
     payload: &Outputs,
     description: Option<&str>,
 ) -> Result<Invocation, ExecError> {
-    let (mut ctx, frame, root) = two_layer_ctx();
-    let depth = ctx.depth();
+    let (mut ctx, frame, root) = two_layer_ctx_with(Arc::new(FakeEmbedder::new(DIM).unwrap()));
     let outer = entries(&ctx);
-
     let result = match description {
         Some(d) => exec.invoke_named(&mut ctx, module, payload, d),
         None => exec.invoke(&mut ctx, module, payload),
     };
-
-    assert_eq!(ctx.depth(), depth, "depth changed ({result:?})");
-    assert_eq!(entries(&ctx), outer, "outer layer changed ({result:?})");
-    ctx.exit(frame)
-        .expect("the outer frame is still on the stack");
-    assert_eq!(ctx.depth(), 1);
-    assert_eq!(entries(&ctx), root, "root layer changed ({result:?})");
+    assert_ctx_unchanged(ctx, frame, &root, &outer, &result);
     result
+}
+
+/// Runs `f` on another thread and fails the test if it takes longer than `limit`, so a broken
+/// timeout or ticker turns into a red test rather than a hung job.
+fn within<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(limit)
+        .unwrap_or_else(|_| panic!("did not finish within {limit:?}"))
 }
 
 fn checked(
@@ -198,18 +263,22 @@ fn invoke_spin_runs_out_of_fuel() {
     );
 }
 
+/// Fuel high enough that the guest-time budget must fire first, yet finite, so a broken budget
+/// ends as `OutOfFuel` (a red test) instead of a hang.
+const BACKSTOP_FUEL: u64 = 200_000_000_000;
+
 #[test]
 fn invoke_spin_with_high_fuel_times_out() {
     let mut config = HostConfig::default();
-    config.fuel_per_invocation = u64::MAX / 2;
+    config.fuel_per_invocation = BACKSTOP_FUEL;
     config.guest_time_budget = Duration::from_millis(200);
     let exec = executor_with(&config);
-    let started = Instant::now();
-    assert_eq!(
-        checked_err(&exec, &module(&exec, "spin")),
-        ExecError::Timeout
-    );
-    let took = started.elapsed();
+    let spin = module(&exec, "spin");
+    let (result, took) = within(Duration::from_secs(60), move || {
+        let started = Instant::now();
+        (checked_err(&exec, &spin), started.elapsed())
+    });
+    assert_eq!(result, ExecError::Timeout);
     assert!(took >= Duration::from_millis(200), "{took:?}");
     assert!(took < Duration::from_secs(10), "{took:?}");
 }
@@ -337,42 +406,104 @@ fn invoke_guest_err_is_guest_and_truncated() {
     let exec = executor();
     match checked_err(&exec, &module(&exec, "guest-err")) {
         ExecError::Guest(msg) => {
-            assert!(msg.starts_with("guest failure: xxx"), "{}", &msg[..40]);
+            // The guest sends 2-byte characters; the cut lands on a char boundary.
+            let head: String = msg.chars().take(20).collect();
+            assert!(msg.starts_with("guest failure: éé"), "{head}");
             assert!(msg.len() <= 64 * 1024, "{}", msg.len());
-            assert!(msg.len() > 60 * 1024, "{}", msg.len());
+            assert!(msg.len() >= 64 * 1024 - 1, "{}", msg.len());
         }
         e => panic!("expected Guest, got {e:?}"),
     }
 }
 
 #[test]
-fn slow_host_import_does_not_time_the_guest_out() {
+fn truncate_text_cuts_on_a_char_boundary() {
+    use crate::imports::truncate_text;
+    assert_eq!(truncate_text("é".repeat(10), 5), "éé");
+    assert_eq!(truncate_text("é".repeat(10), 4), "éé");
+    assert_eq!(truncate_text("abc".to_owned(), 3), "abc");
+    assert_eq!(truncate_text("€".to_owned(), 2), "");
+}
+
+#[test]
+fn slow_host_imports_do_not_time_the_guest_out() {
+    // `sum` calls `load` twice, then `store` and `narrate`: four imports, each sleeping
+    // 300 ms on the host side, against a 150 ms guest budget. Counting any one of them as
+    // guest time would time the guest out.
     let mut config = HostConfig::default();
     config.guest_time_budget = Duration::from_millis(150);
     let mut exec = executor_with(&config);
-    exec.narrate_delay = Duration::from_millis(500);
+    exec.hooks.host_delay = Duration::from_millis(300);
+    let payload = outputs(&[
+        ("the first number", json!(2)),
+        ("the second number", json!(3)),
+    ]);
     let started = Instant::now();
-    let inv = checked(&exec, &module(&exec, "echo"), &Outputs::new()).unwrap();
-    assert!(started.elapsed() >= Duration::from_millis(500));
-    assert_eq!(texts(&inv), ["echo"]);
+    let inv = checked(&exec, &module(&exec, "sum"), &payload).unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(1200));
+    assert_eq!(
+        inv.outputs,
+        outputs(&[("the sum of the numbers", json!(5))])
+    );
 }
 
 #[test]
 fn guest_time_after_a_slow_host_import_still_counts() {
     let mut config = HostConfig::default();
-    config.fuel_per_invocation = u64::MAX / 2;
+    config.fuel_per_invocation = BACKSTOP_FUEL;
     config.guest_time_budget = Duration::from_millis(150);
     let mut exec = executor_with(&config);
-    exec.narrate_delay = Duration::from_millis(500);
-    let started = Instant::now();
-    assert_eq!(
-        checked_err(&exec, &module(&exec, "spin")),
-        ExecError::Timeout
-    );
+    exec.hooks.host_delay = Duration::from_millis(500);
+    let spin = module(&exec, "spin");
+    let (result, took) = within(Duration::from_secs(60), move || {
+        let started = Instant::now();
+        (checked_err(&exec, &spin), started.elapsed())
+    });
     // The 500 ms inside `narrate` did not count, the spinning after it did.
-    let took = started.elapsed();
+    assert_eq!(result, ExecError::Timeout);
     assert!(took >= Duration::from_millis(650), "{took:?}");
     assert!(took < Duration::from_secs(10), "{took:?}");
+}
+
+#[test]
+fn guest_time_subtracts_host_time_exactly_once() {
+    // 200 ms inside an import, then 100 ms outside: guest time is about 100 ms. Counting host
+    // time gives ~300 ms, subtracting it twice gives 0.
+    let mut state = crate::imports::test_state(&HostConfig::default());
+    state.hooks.host_delay = Duration::from_millis(200);
+    let started = Instant::now();
+    state.narrate("x".into()).unwrap().unwrap();
+    let outside = Instant::now();
+    while outside.elapsed() < Duration::from_millis(100) {
+        std::hint::spin_loop();
+    }
+    let guest = state.guest_time();
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    assert!(guest >= Duration::from_millis(100), "{guest:?}");
+    assert!(guest < Duration::from_millis(180), "{guest:?}");
+}
+
+#[test]
+fn load_query_and_store_description_obey_the_text_limit() {
+    let mut config = HostConfig::default();
+    config.max_text_bytes = 100;
+    let mut state = crate::imports::test_state(&config);
+    let long = "q".repeat(101);
+    assert!(matches!(
+        state.load(long.clone()).unwrap(),
+        Err(WitError::Limit(_))
+    ));
+    assert!(matches!(
+        state.store(long.clone(), "1".into()).unwrap(),
+        Err(WitError::Limit(_))
+    ));
+    assert_eq!(state.written_descriptions(), Vec::<String>::new());
+    assert!(state.ctx.top().is_empty(), "nothing was stored");
+    // At the limit both work.
+    let exact = "q".repeat(100);
+    state.load(exact.clone()).unwrap().unwrap();
+    state.store(exact.clone(), "1".into()).unwrap().unwrap();
+    assert_eq!(state.written_descriptions(), [exact]);
 }
 
 #[test]
@@ -461,12 +592,13 @@ fn invoke_narrate_flood_is_bounded_by_entries() {
 #[test]
 fn invoke_narrate_flood_is_bounded_by_bytes() {
     let mut config = HostConfig::default();
-    config.max_narration_bytes = 100;
+    config.max_narration_bytes = 200;
     config.max_text_bytes = 1000;
     let exec = executor_with(&config);
     let inv = checked(&exec, &module(&exec, "narrate-flood"), &Outputs::new()).unwrap();
-    // "line 0" … "line 9" are 6 bytes (60), "line 10" … "line 14" 7 bytes (95); "line 15"
-    // would make 102.
+    // Each entry counts its text plus the 7-byte "<entry>" function description: "line 0" …
+    // "line 9" are 13 bytes (130), "line 10" … "line 14" 14 bytes (200, exactly the limit);
+    // "line 15" would make 214.
     assert_eq!(
         inv.outputs,
         outputs(&[
@@ -475,8 +607,41 @@ fn invoke_narrate_flood_is_bounded_by_bytes() {
             ("the refusal", json!("limit")),
         ])
     );
-    let bytes: usize = inv.narration.iter().map(|n| n.text.len()).sum();
-    assert_eq!(bytes, 95);
+    let bytes: usize = inv
+        .narration
+        .iter()
+        .map(|n| n.text.len() + n.function.len())
+        .sum();
+    assert_eq!(bytes, 200);
+}
+
+#[test]
+fn narration_counts_the_function_description() {
+    // A 50-byte description and 1-byte lines under a 200-byte budget: 3 entries (153 bytes)
+    // fit, a 4th (204) does not.
+    let mut config = HostConfig::default();
+    config.max_narration_bytes = 200;
+    let mut state = crate::imports::test_state_named(&config, &"d".repeat(50));
+    for _ in 0..3 {
+        state.narrate("x".into()).unwrap().unwrap();
+    }
+    assert!(matches!(
+        state.narrate("x".into()).unwrap(),
+        Err(WitError::Limit(_))
+    ));
+}
+
+#[test]
+fn invoke_named_rejects_a_description_over_the_text_limit() {
+    let mut config = HostConfig::default();
+    config.max_text_bytes = 100;
+    let exec = executor_with(&config);
+    let echo = module(&exec, "echo");
+    checked_named(&exec, &echo, &Outputs::new(), Some(&"d".repeat(100))).unwrap();
+    assert_eq!(
+        checked_named(&exec, &echo, &Outputs::new(), Some(&"d".repeat(101))).unwrap_err(),
+        ExecError::DescriptionTooLong { len: 101, max: 100 }
+    );
 }
 
 #[test]
@@ -529,7 +694,7 @@ fn module_from_another_engine_is_rejected() {
     let exec = executor();
     let other = HostEngine::new(&HostConfig::default()).unwrap();
     let module = CacheModule::compile(&other, &guest("echo")).unwrap();
-    assert!(matches!(checked_err(&exec, &module), ExecError::Host(_)));
+    assert_eq!(checked_err(&exec, &module), ExecError::WrongEngine);
 }
 
 #[test]
@@ -537,7 +702,7 @@ fn dropping_the_executor_stops_the_ticker() {
     let exec = executor();
     let alive = exec.ticker_alive();
     assert!(alive.upgrade().is_some(), "ticker should be running");
-    drop(exec);
+    within(Duration::from_secs(30), move || drop(exec));
     assert!(
         alive.upgrade().is_none(),
         "ticker thread outlived the executor"
@@ -557,13 +722,38 @@ fn config_defaults_are_the_d29_values() {
     assert_eq!(c.max_text_bytes, 64 * 1024);
     assert_eq!(c.max_narration_entries, 4096);
     assert_eq!(c.max_narration_bytes, 1024 * 1024);
+    assert_eq!(c.max_memories, 1);
+    assert_eq!(c.max_embed_calls, 4096);
+    assert_eq!(c.max_parsed_json_bytes, 64 * 1024 * 1024);
+    assert_eq!(c.max_stored_entries, 1024);
+    assert_eq!(c.max_stored_bytes, 4 * 1024 * 1024);
     c.validate().unwrap();
+}
+
+#[test]
+fn config_validate_rejects_a_tick_longer_than_the_budget() {
+    let mut config = HostConfig::default();
+    config.epoch_tick = config.guest_time_budget;
+    config.validate().unwrap();
+    config.epoch_tick += Duration::from_millis(1);
+    assert!(matches!(
+        config.validate(),
+        Err(HostError::InvalidConfig {
+            field: "epoch_tick",
+            ..
+        })
+    ));
 }
 
 #[test]
 fn config_validate_rejects_zeros() {
     type Zero = fn(&mut HostConfig);
-    let cases: [(&str, Zero); 13] = [
+    let cases: [(&str, Zero); 18] = [
+        ("max_memories", |c| c.max_memories = 0),
+        ("max_embed_calls", |c| c.max_embed_calls = 0),
+        ("max_parsed_json_bytes", |c| c.max_parsed_json_bytes = 0),
+        ("max_stored_entries", |c| c.max_stored_entries = 0),
+        ("max_stored_bytes", |c| c.max_stored_bytes = 0),
         ("max_component_bytes", |c| c.max_component_bytes = 0),
         ("fuel_per_invocation", |c| c.fuel_per_invocation = 0),
         ("epoch_tick", |c| c.epoch_tick = Duration::ZERO),
@@ -598,4 +788,259 @@ fn config_validate_rejects_zeros() {
             ..
         })
     ));
+}
+
+/// Runs `host-flood` in `mode` with the default limits; must finish quickly.
+fn flood(mode: &str) -> Invocation {
+    let exec = executor();
+    let flood = module(&exec, "host-flood");
+    let payload = outputs(&[("the flood mode", json!(mode))]);
+    within(Duration::from_secs(60), move || {
+        checked(&exec, &flood, &payload).unwrap()
+    })
+}
+
+#[test]
+fn load_loop_stops_at_the_embed_call_cap() {
+    // The guest's own `load("the flood mode")` is the first of 4096 embedder calls.
+    assert_eq!(texts(&flood("load")), ["load: 4095 then limit"]);
+}
+
+#[test]
+fn overwrite_loop_stops_at_the_parsed_json_cap() {
+    // 64 overwrites of a 1 MiB value hand exactly 64 MiB to the parser; the 65th is refused.
+    let inv = flood("parse");
+    assert_eq!(texts(&inv), ["parse: 64 then limit"]);
+    assert_eq!(inv.outputs.len(), 1);
+}
+
+#[test]
+fn store_loop_stops_at_the_stored_entries_cap() {
+    let inv = flood("entries");
+    assert_eq!(texts(&inv), ["entries: 1024 then limit"]);
+    assert_eq!(inv.outputs.len(), 1024);
+}
+
+#[test]
+fn store_loop_stops_at_the_stored_bytes_cap_and_overwrites_count_once() {
+    // Eight overwrites of "big" (1 MiB each) are all accepted: the old size is replaced. Then
+    // "d0" and "d1" fit (about 3 MiB in total) and "d2" would pass 4 MiB.
+    let inv = flood("bytes");
+    assert_eq!(
+        texts(&inv),
+        ["overwrite: 8 then other", "distinct: 2 then limit"]
+    );
+    let mut keys: Vec<&str> = inv.outputs.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["big", "d0", "d1"]);
+}
+
+#[test]
+fn stored_bytes_and_entries_are_tracked_per_description() {
+    let mut config = HostConfig::default();
+    config.max_stored_bytes = 20;
+    config.max_stored_entries = 2;
+    let mut state = crate::imports::test_state(&config);
+    // "a" + "123456789" = 10 bytes; overwriting it with a same-size value keeps 10.
+    for _ in 0..5 {
+        state
+            .store("a".into(), "123456789".into())
+            .unwrap()
+            .unwrap();
+    }
+    // "b" + 9 bytes = 20 in total: fits exactly. A third description is over the entry cap.
+    state
+        .store("b".into(), "123456789".into())
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        state.store("c".into(), "1".into()).unwrap(),
+        Err(WitError::Limit(_))
+    ));
+    // Growing "b" by one byte passes 20; shrinking "a" makes room for it.
+    assert!(matches!(
+        state.store("b".into(), "1234567890".into()).unwrap(),
+        Err(WitError::Limit(_))
+    ));
+    state.store("a".into(), "1".into()).unwrap().unwrap();
+    state
+        .store("b".into(), "1234567890".into())
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.ctx.top().get_exact("b"), Some(&json!(1_234_567_890)));
+}
+
+/// A component whose main module has one memory and whose `run` calls `$body` and returns
+/// `Ok`, with `main_extra` inside the main core module and `outer` items in the component.
+fn component_with(main_extra: &str, outer: &str) -> Vec<u8> {
+    wat::parse_str(format!(
+        r#"(component
+            {outer}
+            (core module $m
+                (memory (export "mem") 1)
+                {main_extra}
+                (func (export "run") (result i32) (call $body) (i32.const 0)))
+            (core instance $i (instantiate $m))
+            (alias core export $i "mem" (core memory $mem))
+            (func (export "run") (result (result (error string)))
+                (canon lift (core func $i "run") (memory $mem))))"#
+    ))
+    .unwrap()
+}
+
+/// Invokes `wasm` under `config`.
+fn invoke_wat(config: &HostConfig, wasm: &[u8]) -> Result<Invocation, ExecError> {
+    let exec = executor_with(config);
+    let module = CacheModule::compile(exec.engine(), wasm).unwrap();
+    checked(&exec, &module, &Outputs::new())
+}
+
+const NO_BODY: &str = "(func $body)";
+
+#[test]
+fn memory_count_is_limited() {
+    let two = component_with(
+        NO_BODY,
+        r#"(core module $other (memory (export "m") 1))
+           (core instance $o (instantiate $other))"#,
+    );
+    let mut config = HostConfig::default();
+    assert!(matches!(
+        invoke_wat(&config, &two),
+        Err(ExecError::Instantiate(_))
+    ));
+    config.max_memories = 2;
+    invoke_wat(&config, &two).unwrap();
+}
+
+#[test]
+fn instance_count_is_limited() {
+    let many = component_with(
+        NO_BODY,
+        r"(core module $empty)
+           (core instance (instantiate $empty))
+           (core instance (instantiate $empty))
+           (core instance (instantiate $empty))",
+    );
+    let mut config = HostConfig::default();
+    invoke_wat(&config, &many).unwrap();
+    config.max_instances = 2;
+    assert!(matches!(
+        invoke_wat(&config, &many),
+        Err(ExecError::Instantiate(_))
+    ));
+}
+
+#[test]
+fn table_count_is_limited() {
+    let tables = component_with(
+        &format!("(table 1 funcref) (table 1 funcref) {NO_BODY}"),
+        "",
+    );
+    let mut config = HostConfig::default();
+    invoke_wat(&config, &tables).unwrap();
+    config.max_tables = 1;
+    assert!(matches!(
+        invoke_wat(&config, &tables),
+        Err(ExecError::Instantiate(_))
+    ));
+}
+
+#[test]
+fn table_growth_is_limited() {
+    let grow = component_with(
+        "(table $t 1 funcref)
+         (func $body (drop (table.grow $t (ref.null func) (i32.const 20))))",
+        "",
+    );
+    let mut config = HostConfig::default();
+    invoke_wat(&config, &grow).unwrap();
+    config.max_table_elements = 10;
+    assert!(matches!(
+        invoke_wat(&config, &grow),
+        Err(ExecError::ResourceLimit(_))
+    ));
+}
+
+#[test]
+fn failed_enter_leaves_ctx_unchanged() {
+    let exec = executor();
+    let sum = module(&exec, "sum");
+    let embedder = SwitchEmbedder::new();
+    let (mut ctx, frame, root) = two_layer_ctx_with(embedder.clone());
+    let outer = entries(&ctx);
+    embedder.set(SwitchEmbedder::FAIL);
+    let payload = outputs(&[("the first number", json!(2))]);
+    let result = exec.invoke(&mut ctx, &sum, &payload);
+    assert!(matches!(result, Err(ExecError::Host(_))), "{result:?}");
+    embedder.set(SwitchEmbedder::WORK);
+    assert_ctx_unchanged(ctx, frame, &root, &outer, &result);
+}
+
+#[test]
+fn host_fault_in_an_import_aborts_and_restores_ctx() {
+    let exec = executor();
+    let load_below = module(&exec, "load-below");
+    let embedder = SwitchEmbedder::new();
+    let (mut ctx, frame, root) = two_layer_ctx_with(embedder.clone());
+    let outer = entries(&ctx);
+    // An empty payload needs no embedding, so `enter` succeeds and the guest's `load` fails.
+    embedder.set(SwitchEmbedder::FAIL);
+    let result = exec.invoke(&mut ctx, &load_below, &Outputs::new());
+    match &result {
+        Err(ExecError::Host(msg)) => assert!(msg.starts_with("load: "), "{msg}"),
+        other => panic!("expected Host, got {other:?}"),
+    }
+    embedder.set(SwitchEmbedder::WORK);
+    assert_ctx_unchanged(ctx, frame, &root, &outer, &result);
+}
+
+#[test]
+fn host_panic_unwinds_and_restores_ctx() {
+    let exec = executor();
+    let load_below = module(&exec, "load-below");
+    let embedder = SwitchEmbedder::new();
+    let (mut ctx, frame, root) = two_layer_ctx_with(embedder.clone());
+    let outer = entries(&ctx);
+    embedder.set(SwitchEmbedder::PANIC);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        exec.invoke(&mut ctx, &load_below, &Outputs::new())
+    }));
+    assert!(unwound.is_err(), "the embedder's panic should propagate");
+    embedder.set(SwitchEmbedder::WORK);
+    assert_ctx_unchanged(ctx, frame, &root, &outer, &"after unwind");
+    // The executor is still usable.
+    checked(&exec, &module(&exec, "echo"), &Outputs::new()).unwrap();
+}
+
+fn plain_ctx() -> Context {
+    Context::new(
+        Arc::new(FakeEmbedder::new(DIM).unwrap()),
+        ContextConfig::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn restore_failure_is_reported_even_when_the_guest_failed() {
+    let mut exec = executor();
+    exec.hooks.lose_frame = true;
+    // Guest failed and restore failed: both are in one `Host` error.
+    match exec.invoke(
+        &mut plain_ctx(),
+        &module(&exec, "guest-err"),
+        &Outputs::new(),
+    ) {
+        Err(ExecError::Host(msg)) => {
+            let head: String = msg.chars().take(120).collect();
+            assert!(msg.contains("payload frame"), "{head}");
+            assert!(msg.contains("guest failure: é"), "{head}");
+        }
+        other => panic!("expected Host, got {other:?}"),
+    }
+    // Guest succeeded and restore failed: `Host`, not success.
+    match exec.invoke(&mut plain_ctx(), &module(&exec, "echo"), &Outputs::new()) {
+        Err(ExecError::Host(msg)) => assert!(msg.contains("payload frame"), "{msg}"),
+        other => panic!("expected Host, got {other:?}"),
+    }
 }

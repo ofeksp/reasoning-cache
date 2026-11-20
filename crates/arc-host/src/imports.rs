@@ -5,7 +5,7 @@
 //! the guest as a `host-error` (D31). A host-side fault (an embedding error, a broken
 //! invariant) is returned as a [`HostFault`] trap, which aborts the whole invocation (D31).
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use arc_core::{Context, Frame, Value};
@@ -48,6 +48,7 @@ impl Limiter {
                 .memory_size(config.max_memory_bytes)
                 .instances(usize::try_from(config.max_instances).unwrap_or(usize::MAX))
                 .tables(usize::try_from(config.max_tables).unwrap_or(usize::MAX))
+                .memories(usize::try_from(config.max_memories).unwrap_or(usize::MAX))
                 .table_elements(config.max_table_elements)
                 .trap_on_grow_failure(true)
                 .build(),
@@ -136,8 +137,15 @@ pub(crate) struct HostState {
     pub(crate) ctx: Context,
     /// The payload layer's frame (§2.1, D23), exited by the executor.
     pub(crate) frame: Option<Frame>,
-    /// Descriptions stored while the payload layer was on top: the written set (D27).
-    pub(crate) written: BTreeSet<String>,
+    /// Descriptions stored while the payload layer was on top, the written set (D27), each with
+    /// its stored size (description plus JSON text) for `max_stored_bytes` (D29).
+    pub(crate) written: BTreeMap<String, usize>,
+    /// Sum of the sizes in `written`.
+    stored_bytes: usize,
+    /// Embedder calls caused by imports so far (`max_embed_calls`, D29).
+    embed_calls: usize,
+    /// JSON bytes handed to the parser so far (`max_parsed_json_bytes`, D29).
+    parsed_bytes: usize,
     pub(crate) narration: Vec<NarrationEntry>,
     narration_bytes: usize,
     function: String,
@@ -146,9 +154,18 @@ pub(crate) struct HostState {
     started: Instant,
     /// Time spent inside host imports, excluded from the guest-time budget (D29).
     host_time: Duration,
-    /// Test hook: extra time `narrate` spends on the host side.
     #[cfg(test)]
-    pub(crate) narrate_delay: Duration,
+    pub(crate) hooks: TestHooks,
+}
+
+/// Test hooks of an invocation, set on the `Executor` and copied into its state.
+#[cfg(test)]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TestHooks {
+    /// Extra host-side time inside `load`, `store` and `narrate`.
+    pub(crate) host_delay: Duration,
+    /// Makes the executor lose the payload frame, so restoring the context fails.
+    pub(crate) lose_frame: bool,
 }
 
 impl HostState {
@@ -156,7 +173,10 @@ impl HostState {
         Self {
             ctx,
             frame: Some(frame),
-            written: BTreeSet::new(),
+            written: BTreeMap::new(),
+            stored_bytes: 0,
+            embed_calls: 0,
+            parsed_bytes: 0,
             narration: Vec::new(),
             narration_bytes: 0,
             function: function.to_owned(),
@@ -165,15 +185,46 @@ impl HostState {
             started: Instant::now(),
             host_time: Duration::ZERO,
             #[cfg(test)]
-            narrate_delay: Duration::ZERO,
+            hooks: TestHooks::default(),
         }
     }
 
-    /// Test hook: makes `narrate` spend `delay` on the host side.
+    /// Test hook: sleeps for `hooks.host_delay`. Called inside each import body, so removing
+    /// an import's `timed` wrapper makes the delay count as guest time.
     #[cfg(test)]
-    pub(crate) fn with_narrate_delay(mut self, delay: Duration) -> Self {
-        self.narrate_delay = delay;
-        self
+    fn test_delay(&self) {
+        std::thread::sleep(self.hooks.host_delay);
+    }
+
+    /// The written set's descriptions, in order.
+    #[cfg(test)]
+    pub(crate) fn written_descriptions(&self) -> Vec<String> {
+        self.written.keys().cloned().collect()
+    }
+
+    /// Counts one embedder call against `max_embed_calls` (D29), or refuses it.
+    fn charge_embed(&mut self) -> Result<(), WitError> {
+        let max = self.config.max_embed_calls;
+        if self.embed_calls >= max {
+            return Err(WitError::Limit(format!(
+                "this invocation made {max} embedder calls, the limit"
+            )));
+        }
+        self.embed_calls += 1;
+        Ok(())
+    }
+
+    /// Counts `len` JSON bytes against `max_parsed_json_bytes` (D29), or refuses them.
+    fn charge_parse(&mut self, len: usize) -> Result<(), WitError> {
+        let total = self.parsed_bytes.saturating_add(len);
+        let max = self.config.max_parsed_json_bytes;
+        if total > max {
+            return Err(WitError::Limit(format!(
+                "this invocation would parse {total} JSON bytes, limit is {max}"
+            )));
+        }
+        self.parsed_bytes = total;
+        Ok(())
     }
 
     /// Wall time since the invocation started, minus time spent inside host imports (D29).
@@ -278,12 +329,45 @@ fn unsupported<T>(name: &str) -> Result<T, WitError> {
     )))
 }
 
+impl HostState {
+    /// The checks of `store` that come before any work: text limit, `max_stored_entries` and
+    /// `max_stored_bytes` (D29). Returns the entry's size and the new stored total.
+    fn admit_store(&self, description: &str, value: &str) -> Result<(usize, usize), WitError> {
+        self.text_limit("description", description)?;
+        let previous = self.written.get(description).copied();
+        let max_entries = self.config.max_stored_entries;
+        if previous.is_none() && self.written.len() >= max_entries {
+            return Err(WitError::Limit(format!(
+                "this invocation stored {max_entries} descriptions, the limit"
+            )));
+        }
+        let size = description.len().saturating_add(value.len());
+        let total = self
+            .stored_bytes
+            .saturating_sub(previous.unwrap_or(0))
+            .saturating_add(size);
+        let max_bytes = self.config.max_stored_bytes;
+        if total > max_bytes {
+            return Err(WitError::Limit(format!(
+                "stored values would be {total} bytes, limit is {max_bytes}"
+            )));
+        }
+        Ok((size, total))
+    }
+}
+
 impl Host for HostState {
     /// §2.1 `load`: searches the layers top-down (D12), so a guest also sees its callers'
-    /// layers below its payload layer (D27). A miss is `Ok(None)`.
+    /// layers below its payload layer (D27). A miss is `Ok(None)`. Each call embeds the query
+    /// and counts against `max_embed_calls` (D29).
     fn load(&mut self, query: String) -> wasmtime::Result<Result<Option<Loaded>, WitError>> {
         self.timed(|s| {
-            if let Err(e) = s.text_limit("query", &query) {
+            #[cfg(test)]
+            s.test_delay();
+            if let Err(e) = s
+                .text_limit("query", &query)
+                .and_then(|()| s.charge_embed())
+            {
                 return Ok(Err(e));
             }
             let Some(hit) = s.ctx.load(&query).map_err(|e| fault("load", e))? else {
@@ -301,33 +385,54 @@ impl Host for HostState {
     /// §2.1 `store`: writes to the top layer, which is the payload layer (D11: an exact
     /// description is overwritten in place), and records the description in the written set
     /// (D27).
+    ///
+    /// Bounded per invocation (D29): `max_stored_entries` distinct descriptions,
+    /// `max_stored_bytes` of live description plus JSON text (an overwrite replaces the old
+    /// size), `max_parsed_json_bytes` handed to the parser (accepted or not), and
+    /// `max_embed_calls` (a new description is embedded; an overwrite is not).
     fn store(
         &mut self,
         description: String,
         value: String,
     ) -> wasmtime::Result<Result<(), WitError>> {
         self.timed(|s| {
-            if let Err(e) = s.text_limit("description", &description) {
+            #[cfg(test)]
+            s.test_delay();
+            let (size, total) = match s.admit_store(&description, &value) {
+                Ok(admitted) => admitted,
+                Err(e) => return Ok(Err(e)),
+            };
+            // Only text within `max_json_bytes` reaches the parser.
+            if value.len() <= s.config.max_json_bytes
+                && let Err(e) = s.charge_parse(value.len())
+            {
                 return Ok(Err(e));
             }
             let value = match parse_json(&value, &s.config) {
                 Ok(v) => v,
                 Err(e) => return Ok(Err(e)),
             };
+            if s.ctx.top().get_exact(&description).is_none()
+                && let Err(e) = s.charge_embed()
+            {
+                return Ok(Err(e));
+            }
             s.ctx
                 .store(&description, value)
                 .map_err(|e| fault("store", e))?;
-            s.written.insert(description);
+            s.written.insert(description, size);
+            s.stored_bytes = total;
             Ok(Ok(()))
         })
     }
 
     /// §2 `narrate`: appends to the trace returned with the outputs, within
-    /// `max_text_bytes`, `max_narration_entries` and `max_narration_bytes` (D29).
+    /// `max_text_bytes`, `max_narration_entries` and `max_narration_bytes` (D29). Each entry
+    /// counts its text plus the description of the narrating function, which it carries.
     fn narrate(&mut self, text: String) -> wasmtime::Result<Result<(), WitError>> {
         self.timed(|s| {
             #[cfg(test)]
-            std::thread::sleep(s.narrate_delay);
+            s.test_delay();
             if let Err(e) = s.text_limit("narration", &text) {
                 return Ok(Err(e));
             }
@@ -337,7 +442,10 @@ impl Host for HostState {
                     "narration has {max_entries} entries, the limit"
                 ))));
             }
-            let bytes = s.narration_bytes.saturating_add(text.len());
+            let bytes = s
+                .narration_bytes
+                .saturating_add(s.function.len())
+                .saturating_add(text.len());
             let max_bytes = s.config.max_narration_bytes;
             if bytes > max_bytes {
                 return Ok(Err(WitError::Limit(format!(
@@ -433,17 +541,30 @@ impl HostOutputs for HostState {
     }
 }
 
-/// Test helper: calls every unsupported primitive on a fresh state.
+/// Test helper: a state for a direct `<entry>` invocation in a fresh context (`FakeEmbedder`,
+/// empty payload layer on top).
 #[cfg(test)]
-pub(crate) fn unsupported_results(exec: &crate::Executor) -> Vec<(&'static str, WitError)> {
+pub(crate) fn test_state(config: &HostConfig) -> HostState {
+    test_state_named(config, ENTRY_FUNCTION)
+}
+
+/// Test helper: as [`test_state`], with the function invoked under `function`.
+#[cfg(test)]
+pub(crate) fn test_state_named(config: &HostConfig, function: &str) -> HostState {
     use std::sync::Arc;
     let mut ctx = Context::new(
-        Arc::new(arc_embed::FakeEmbedder::new(8).unwrap()),
+        Arc::new(arc_embed::FakeEmbedder::new(64).unwrap()),
         arc_core::ContextConfig::default(),
     )
     .unwrap();
     let frame = ctx.enter(&arc_core::Outputs::new()).unwrap();
-    let mut s = HostState::new(ctx, frame, ENTRY_FUNCTION, exec.config());
+    HostState::new(ctx, frame, function, config)
+}
+
+/// Test helper: calls every unsupported primitive on a fresh state.
+#[cfg(test)]
+pub(crate) fn unsupported_results(exec: &crate::Executor) -> Vec<(&'static str, WitError)> {
+    let mut s = test_state(exec.config());
     let e = |r: wasmtime::Result<Result<String, WitError>>| r.unwrap().unwrap_err();
     vec![
         (

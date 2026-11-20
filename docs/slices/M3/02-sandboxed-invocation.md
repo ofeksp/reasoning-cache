@@ -98,11 +98,15 @@ records the explanation trace returned with the output (§2, §2.2.2 IS4).
 - [ ] Overwriting a payload description makes it an output with the new value (D11 + D27).
 - [ ] A guest can `load` a value from a layer **below** its payload layer (§2.1 top-down), and its
       stores are gone from `ctx` after the call.
-- [ ] Each of these leaves `ctx.depth()` and every layer unchanged and returns the right
+- [x] Each of these leaves `ctx.depth()` and every layer unchanged and returns the right
       `ExecError`: infinite loop (`OutOfFuel`); infinite loop with fuel set very high
       (`Timeout`); `memory.grow` past the limit (`ResourceLimit`); `panic!`/`unreachable`
       (`Trap`); calling `std::env::vars()` (`Trap`, via the WASI stub, proving env is not
-      readable); `Instant::now()` (`Trap`); guest `Err` (`Guest`).
+      readable); guest `Err` (`Guest`).
+- [x] Clocks are unreachable (amended in review of #50): with the pinned toolchain std's
+      `Instant::now()` also links `wasi:clocks/wall-clock`, so the `instant` guest is rejected
+      by `CacheModule::compile` (`ForbiddenImport`), and a hand-written component calling the
+      allow-listed `wasi:clocks/monotonic-clock#now` gets `Trap` from the WASI stub.
 - [ ] A host import that sleeps longer than `guest_time_budget` (test-only import or a test hook)
       does not cause `Timeout`; guest CPU after it still counts.
 - [ ] JSON over `max_json_bytes`, nested deeper than `max_json_depth`, or invalid →
