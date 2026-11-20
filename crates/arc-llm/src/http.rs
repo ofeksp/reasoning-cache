@@ -39,6 +39,9 @@ pub(crate) const MAX_BODY: usize = 32 * 1024 * 1024;
 pub(crate) struct HttpTransport {
     client: Client,
     url: Url,
+    /// `scheme://host[:port]`: all that `Debug` and errors show (a gateway base path may
+    /// carry an account segment).
+    origin: String,
     key: SecretString,
     key_header: HeaderValue,
     pub(crate) timeout: Duration,
@@ -48,7 +51,7 @@ pub(crate) struct HttpTransport {
 impl fmt::Debug for HttpTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HttpTransport")
-            .field("url", &self.url.as_str())
+            .field("origin", &self.origin)
             .field("key", &"[redacted]")
             .field("timeout", &self.timeout)
             .finish_non_exhaustive()
@@ -78,15 +81,27 @@ impl HttpTransport {
         key: SecretString,
         timeout: Duration,
     ) -> Result<Self, SetupError> {
+        Self::with_builder(base, key, timeout, Client::builder())
+    }
+
+    /// [`Self::new`] on top of `builder`. Tests pass a builder with a proxy already set (as
+    /// reqwest would pick one up from `HTTP_PROXY` / `ALL_PROXY`) to prove `no_proxy` drops it.
+    fn with_builder(
+        base: &str,
+        key: SecretString,
+        timeout: Duration,
+        builder: reqwest::ClientBuilder,
+    ) -> Result<Self, SetupError> {
         let base = check_base(base)?;
         let mut key_header =
             HeaderValue::from_str(key.expose_secret()).map_err(|_| SetupError::InvalidKey)?;
         key_header.set_sensitive(true);
-        let client = Client::builder()
+        let client = builder
             .timeout(timeout)
             .connect_timeout(CONNECT_TIMEOUT)
             .redirect(redirect::Policy::none())
-            // Neither the API nor the loopback test servers need a proxy.
+            // Neither the API nor the loopback test servers need a proxy; this also drops any
+            // proxy reqwest would take from the environment.
             .no_proxy()
             // `localhost` always means this machine, whatever the resolver says.
             .resolve("localhost", SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
@@ -97,9 +112,11 @@ impl HttpTransport {
             .map_err(|_| SetupError::BadBaseUrl {
                 reason: "cannot append v1/messages".to_owned(),
             })?;
+        let origin = url.origin().ascii_serialization();
         Ok(Self {
             client,
             url,
+            origin,
             key,
             key_header,
             timeout,
@@ -117,6 +134,48 @@ impl HttpTransport {
         &self.key_header
     }
 
+    /// Read at most `max_body` bytes of body. Any failure here comes after the request was
+    /// sent.
+    async fn read_body(&self, mut resp: Response) -> Result<String, TransportError> {
+        let max = self.max_body;
+        let too_big = || TransportError::Network {
+            message: format!("response body larger than {max} bytes"),
+            sent: true,
+        };
+        if resp
+            .content_length()
+            .is_some_and(|n| usize::try_from(n).map_or(true, |n| n > max))
+        {
+            return Err(too_big());
+        }
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| self.network(e))? {
+            if buf.len() + chunk.len() > max {
+                return Err(too_big());
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(String::from_utf8_lossy(&buf).into_owned())
+    }
+
+    /// A reqwest failure as [`TransportError::Network`], showing only the origin (no path).
+    /// `sent: false` only when the request provably never left: a connector failure (DNS,
+    /// TCP connect incl. the 10 s connect timeout, TLS handshake: reqwest's `is_connect()`),
+    /// or a request that could not be built. Everything else, including any other timeout,
+    /// a body read error and a drop after writing, is `sent: true` (may be billed).
+    fn network(&self, e: reqwest::Error) -> TransportError {
+        let sent = !(e.is_connect() || e.is_builder());
+        let e = e.without_url();
+        let mut message = format!("{}: {e}", self.origin);
+        let mut source = std::error::Error::source(&e);
+        while let Some(s) = source {
+            message.push_str(": ");
+            message.push_str(&s.to_string());
+            source = s.source();
+        }
+        TransportError::Network { message, sent }
+    }
+
     async fn post(&self, req: &MessagesRequest) -> Result<RawReply, TransportError> {
         let mut builder = self
             .client
@@ -128,7 +187,7 @@ impl HttpTransport {
         if req.fallbacks.as_ref().is_some_and(|f| !f.is_empty()) {
             builder = builder.header("anthropic-beta", FALLBACK_BETA);
         }
-        let resp = builder.send().await.map_err(|e| network(&e))?;
+        let resp = builder.send().await.map_err(|e| self.network(e))?;
         let status = resp.status();
         let retry_after = resp
             .headers()
@@ -136,19 +195,17 @@ impl HttpTransport {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok())
             .map(Duration::from_secs);
-        let body = read_body(resp, self.max_body).await?;
+        let body = self.read_body(resp).await?;
         if status.is_success() {
             return Ok(RawReply { body });
         }
         let code = status.as_u16();
         if status.is_redirection() {
-            // Answered without processing: released like an API error, never followed.
-            return Err(TransportError::Api {
-                status: code,
-                error_type: "redirect".to_owned(),
-                message: "redirect not followed".to_owned(),
-                request_id: None,
-                retry_after: None,
+            // Never followed. A gateway may have forwarded (and billed) the call before
+            // answering, e.g. 303 See Other, so it counts as sent: not retried, held open.
+            return Err(TransportError::Network {
+                message: format!("HTTP {code} redirect (not followed)"),
+                sent: true,
             });
         }
         match TransportError::from_error_body(code, &body, retry_after) {
@@ -160,39 +217,6 @@ impl HttpTransport {
             }),
             e => Err(e),
         }
-    }
-}
-
-/// Read at most `max` bytes of body. Any failure here comes after the request was sent.
-async fn read_body(mut resp: Response, max: usize) -> Result<String, TransportError> {
-    let too_big = || TransportError::Network {
-        message: format!("response body larger than {max} bytes"),
-        sent: true,
-    };
-    if resp
-        .content_length()
-        .is_some_and(|n| usize::try_from(n).map_or(true, |n| n > max))
-    {
-        return Err(too_big());
-    }
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| sent(network(&e)))? {
-        if buf.len() + chunk.len() > max {
-            return Err(too_big());
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
-}
-
-/// Force `sent: true` (errors after the response started).
-fn sent(e: TransportError) -> TransportError {
-    match e {
-        TransportError::Network { message, .. } => TransportError::Network {
-            message,
-            sent: true,
-        },
-        e => e,
     }
 }
 
@@ -230,23 +254,6 @@ fn check_base(base: &str) -> Result<Url, SetupError> {
         url.set_path(&path);
     }
     Ok(url)
-}
-
-/// A reqwest failure as [`TransportError::Network`]. `sent: false` only when the request
-/// provably never left: a connector failure (DNS, TCP connect incl. the 10 s connect
-/// timeout, TLS handshake: reqwest's `is_connect()`), or a request that could not be
-/// built. Everything else, including any other timeout and a drop after writing, is
-/// `sent: true` (may be billed).
-fn network(e: &reqwest::Error) -> TransportError {
-    let mut message = e.to_string();
-    let mut source = std::error::Error::source(e);
-    while let Some(s) = source {
-        message.push_str(": ");
-        message.push_str(&s.to_string());
-        source = s.source();
-    }
-    let sent = !(e.is_connect() || e.is_builder());
-    TransportError::Network { message, sent }
 }
 
 impl sealed::Sealed for HttpTransport {}

@@ -29,6 +29,7 @@ use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
@@ -434,11 +435,14 @@ impl LlmClient {
     /// `spawn_blocking`.
     ///
     /// **Stop latch** (process-wide per run id, D34): a guard error that makes spend
-    /// untrustworthy ([`stops_run`], at reserve or settle), a failed guard task, or (record
-    /// mode) a fixture that could not be written, stops the run. The latch is checked
-    /// before reserving and before every attempt: if it is set and no attempt could have
-    /// been billed, the reservation is released; otherwise it stays open. Then
-    /// [`LlmError::RunStopped`].
+    /// untrustworthy ([`stops_run`], at reserve, settle or release), a failed guard task, or
+    /// (record mode) a fixture that could not be written, stops the run. The latch is
+    /// checked before reserving and before every attempt; a stop seen before a retry
+    /// releases the reservation (every earlier attempt was an unbilled, retryable one).
+    /// Then [`LlmError::RunStopped`]. After the latch is observed no new attempt starts; a
+    /// call already past the check may still send, but it holds a reservation and settles
+    /// normally. A client built with a different `ARC_RUN_ID` in the same process gets a
+    /// fresh latch and run cap; the monthly cap still bounds it.
     ///
     /// Retries: 429 with `retry-after`, 500, 529 and pre-send network failures, up to
     /// `max_retries`, exponential from 1 s with jitter, at least `retry-after`, capped at
@@ -459,14 +463,13 @@ impl LlmClient {
         if let Some(reason) = self.stop.reason() {
             return Err(LlmError::RunStopped { reason });
         }
-        let billed = Arc::new(AtomicBool::new(false));
         let (transport, guard) = match &self.mode {
             Mode::Paid {
                 transport, guard, ..
             } => (transport, guard.clone()),
             Mode::Free(t) if t.is_paid() => return Err(SetupError::PaidWithoutGuard.into()),
             Mode::Free(t) => {
-                let raw = match self.send(Arc::clone(t), Arc::new(req), billed).await {
+                let raw = match self.send(Arc::clone(t), Arc::new(req)).await {
                     Ok(raw) => raw,
                     Err(Attempt::Failed(e)) => return Err(e.into()),
                     Err(Attempt::Stopped(reason)) => return Err(LlmError::RunStopped { reason }),
@@ -478,8 +481,7 @@ impl LlmClient {
             .blocking(move || (guard.reserve(role, &req), req))
             .await?;
         let reservation = reserved.map_err(|e| self.budget_failure(e))?;
-        let sent = self.send(Arc::clone(transport), Arc::new(req), Arc::clone(&billed));
-        let failed = match sent.await {
+        let failed = match self.send(Arc::clone(transport), Arc::new(req)).await {
             Ok(raw) => {
                 let settled = self
                     .blocking(move || reservation.settle_reply(&raw))
@@ -490,11 +492,10 @@ impl LlmClient {
             Err(Attempt::Failed(err)) => Err(LlmError::Transport(err)),
             Err(Attempt::Stopped(reason)) => Err(LlmError::RunStopped { reason }),
         };
-        if billed.load(Ordering::SeqCst) {
-            // Some attempt may have been billed: the reservation stays open at its estimate.
-            drop(reservation);
-            return failed;
-        }
+        // Only unbilled outcomes (`Api`, `Network { sent: false }`) are retried, so every
+        // attempt before the last one was unbilled, and the last outcome alone decides:
+        // `settle_failed` releases an unbilled one and keeps anything else open. A stop seen
+        // before an attempt follows only unbilled attempts, so it releases.
         let err = match &failed {
             Err(LlmError::Transport(e)) => e.clone(),
             _ => TransportError::Network {
@@ -509,13 +510,11 @@ impl LlmClient {
         failed
     }
 
-    /// Send with retries. Before every attempt, a latched stop ends the loop. `billed` is
-    /// set once any attempt's outcome means it may have been billed (D34).
+    /// Send with retries. Before every attempt, a latched stop ends the loop.
     fn send(
         &self,
         transport: Arc<dyn Transport>,
         req: Arc<MessagesRequest>,
-        billed: Arc<AtomicBool>,
     ) -> Owned<Result<RawReply, Attempt>> {
         let backoff = ExponentialBuilder::default()
             .with_min_delay(Duration::from_secs(1))
@@ -525,22 +524,12 @@ impl LlmClient {
         let sleep = Arc::clone(&self.sleep);
         let stop = self.stop.clone();
         let attempt = move || {
-            let (stop, transport) = (stop.clone(), Arc::clone(&transport));
-            let (req, billed) = (Arc::clone(&req), Arc::clone(&billed));
+            let (stop, transport, req) = (stop.clone(), Arc::clone(&transport), Arc::clone(&req));
             async move {
                 if let Some(reason) = stop.reason() {
                     return Err(Attempt::Stopped(reason));
                 }
-                transport.send(&req).await.map_err(|e| {
-                    let unbilled = matches!(
-                        e,
-                        TransportError::Api { .. } | TransportError::Network { sent: false, .. }
-                    );
-                    if !unbilled {
-                        billed.store(true, Ordering::SeqCst);
-                    }
-                    Attempt::Failed(e)
-                })
+                transport.send(&req).await.map_err(Attempt::Failed)
             }
         };
         Box::pin(
@@ -607,6 +596,9 @@ impl LlmClient {
             } => rec.take_record_errors(),
             _ => Vec::new(),
         };
+        if let Some(first) = errors.first() {
+            self.stop.latch.set(Arc::new(first.clone()));
+        }
         let report = self.budget_report().await;
         if errors.is_empty() {
             return report;
@@ -630,7 +622,8 @@ fn refusal_check(resp: MessagesResponse, cost: CallCost) -> Result<MessagesRespo
     })
 }
 
-/// Worth another attempt: rate limit with `retry-after`, 500, 529, or never sent.
+/// Worth another attempt: rate limit with `retry-after`, 500, 529, or never sent. Every
+/// retryable outcome is unbilled; `complete`'s release logic relies on that.
 fn retryable(e: &TransportError) -> bool {
     match e {
         TransportError::Api {

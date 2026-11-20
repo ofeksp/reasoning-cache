@@ -246,3 +246,97 @@ async fn truncated_body_counts_as_sent() {
         "{err:?}"
     );
 }
+
+#[test]
+fn lookalike_hosts_rejected() {
+    for host in [
+        "xlocalhost",
+        "foo-localhost:80",
+        "[0:0:0:0:0:0:0:0]",
+        "[::]",
+    ] {
+        let base = format!("http://{host}");
+        let e = setup_err(&base);
+        assert!(matches!(e, SetupError::BadBaseUrl { .. }), "{base}: {e:?}");
+    }
+}
+
+#[tokio::test]
+async fn proxy_from_environment_is_ignored() {
+    // reqwest adds `HTTP_PROXY` / `ALL_PROXY` as proxies on the builder; setting the env var
+    // here would need `unsafe` (`set_var`, denied) and leak into parallel tests, so the
+    // proxy is injected on the builder instead. `no_proxy` must drop it.
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    proxy.set_nonblocking(true).unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let target = raw_server(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n".to_vec());
+    let builder = Client::builder().proxy(reqwest::Proxy::all(&proxy_url).unwrap());
+    let t = HttpTransport::with_builder(&target, key(), Duration::from_secs(2), builder).unwrap();
+    let err = t.send(&req()).await.unwrap_err();
+    assert!(
+        matches!(&err, TransportError::Network { message, .. } if message == "HTTP 400 with non-JSON body"),
+        "the request did not reach the target: {err:?}"
+    );
+    assert!(proxy.accept().is_err(), "the request went to the proxy");
+}
+
+#[tokio::test]
+async fn body_cap_boundaries() {
+    const MAX: usize = 1024;
+    // Content-length path.
+    for (len, ok) in [(MAX, true), (MAX + 1, false)] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; len]))
+            .mount(&server)
+            .await;
+        let mut t = HttpTransport::new(&server.uri(), key(), DEFAULT_TIMEOUT).unwrap();
+        t.max_body = MAX;
+        let got = t.send(&req()).await;
+        assert_eq!(got.is_ok(), ok, "content-length {len}: {got:?}");
+        if let Ok(raw) = got {
+            assert_eq!(raw.body.len(), MAX);
+        }
+    }
+    // Chunked path (no length): two chunks so the running total is what is checked.
+    for (len, ok) in [(MAX, true), (MAX + 1, false)] {
+        let mut resp = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
+        for part in [MAX / 2, len - MAX / 2] {
+            resp.extend_from_slice(format!("{part:x}\r\n").as_bytes());
+            resp.extend_from_slice(&vec![b'x'; part]);
+            resp.extend_from_slice(b"\r\n");
+        }
+        resp.extend_from_slice(b"0\r\n\r\n");
+        let mut t = HttpTransport::new(&raw_server(resp), key(), DEFAULT_TIMEOUT).unwrap();
+        t.max_body = MAX;
+        let got = t.send(&req()).await;
+        assert_eq!(got.is_ok(), ok, "chunked {len}: {got:?}");
+    }
+}
+
+#[tokio::test]
+async fn redirect_counts_as_sent_and_errors_hide_the_path() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(303).insert_header("location", "https://example.com/"))
+        .mount(&server)
+        .await;
+    let base = format!("{}/acct-segment-77", server.uri());
+    let t = HttpTransport::new(&base, key(), DEFAULT_TIMEOUT).unwrap();
+    let err = t.send(&req()).await.unwrap_err();
+    assert_eq!(
+        err,
+        TransportError::Network {
+            message: "HTTP 303 redirect (not followed)".into(),
+            sent: true,
+        }
+    );
+    assert!(!format!("{t:?}").contains("acct-segment-77"), "{t:?}");
+
+    let dead = format!("http://127.0.0.1:{}/acct-segment-77", dead_port());
+    let t = HttpTransport::new(&dead, key(), DEFAULT_TIMEOUT).unwrap();
+    let err = t.send(&req()).await.unwrap_err();
+    let text = format!("{err} {err:?}");
+    assert!(!text.contains("acct-segment-77"), "{text}");
+    assert!(text.contains("http://127.0.0.1:"), "{text}");
+}

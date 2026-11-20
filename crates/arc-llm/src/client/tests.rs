@@ -885,11 +885,14 @@ async fn redirect_not_followed() {
         .complete(Role::Target, req(Role::Target))
         .await
         .unwrap_err();
-    assert_eq!(err.status(), Some(307), "{err:?}");
+    assert!(
+        matches!(&err, LlmError::Transport(TransportError::Network { sent: true, message }) if message == "HTTP 307 redirect (not followed)"),
+        "{err:?}"
+    );
     assert!(!err.is_retryable());
     assert!(received(&target).await.is_empty(), "the key never left");
     assert_eq!(received(&server).await.len(), 1);
-    assert_eq!(kinds(&path), ["reserve", "release"]);
+    assert_eq!(kinds(&path), ["reserve"], "a gateway may have billed it");
 }
 
 #[tokio::test]
@@ -1251,4 +1254,171 @@ fn complete_without_a_runtime_is_a_setup_error() {
         "{err:?}"
     );
     assert_eq!(fake.calls(), 0);
+}
+
+#[tokio::test]
+async fn other_5xx_api_errors_not_retried() {
+    for status in [502u16, 503, 504] {
+        let (_d, path) = ledger();
+        let g = roomy(&path);
+        let probe = Probe::new(&g, false);
+        probe.push(Err(TransportError::Api {
+            status,
+            error_type: "api_error".into(),
+            message: String::new(),
+            request_id: None,
+            retry_after: None,
+        }));
+        probe.push(Ok(raw(&ok_body(HAIKU))));
+        let (sleep, sleeps) = recorded_sleep();
+        let client =
+            LlmClient::guarded(RoleConfigs::defaults(), probe.clone(), g).with_sleep(sleep);
+        let err = client
+            .complete(Role::Target, req(Role::Target))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), Some(status));
+        assert_eq!(probe.calls(), 1, "{status}");
+        assert!(sleeps.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn every_retryable_outcome_is_unbilled() {
+    // `complete` releases after a stop or a final unbilled error only because nothing
+    // billed is ever retried. Pin that.
+    let api = |status, retry_after| TransportError::Api {
+        status,
+        error_type: String::new(),
+        message: String::new(),
+        request_id: None,
+        retry_after,
+    };
+    let net = |sent| TransportError::Network {
+        message: String::new(),
+        sent,
+    };
+    let decode = TransportError::Decode {
+        message: String::new(),
+        body: String::new(),
+    };
+    let all = [
+        api(429, Some(Duration::from_secs(1))),
+        api(429, None),
+        api(500, None),
+        api(529, None),
+        api(400, None),
+        net(false),
+        net(true),
+        decode,
+        TransportError::Io(String::new()),
+        TransportError::ReplayMiss { key: String::new() },
+    ];
+    for e in &all {
+        if retryable(e) {
+            assert!(
+                matches!(
+                    e,
+                    TransportError::Api { .. } | TransportError::Network { sent: false, .. }
+                ),
+                "{e:?} is retried but may be billed"
+            );
+        }
+    }
+    assert!(!retryable(&net(true)));
+}
+
+/// Paid transport that grabs the ledger lock while "sending", then answers 400, so the
+/// release that follows times out on the lock.
+#[derive(Debug)]
+struct LocksLedger {
+    path: PathBuf,
+    held: Mutex<Option<std::fs::File>>,
+    calls: AtomicUsize,
+}
+
+impl sealed::Sealed for LocksLedger {}
+
+impl Transport for LocksLedger {
+    fn is_paid(&self) -> bool {
+        true
+    }
+
+    fn send<'a>(&'a self, _req: &'a MessagesRequest) -> SendFuture<'a> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let f = std::fs::File::open(&self.path).unwrap();
+            f.lock().unwrap();
+            *self.held.lock().unwrap() = Some(f);
+            Err(TransportError::Api {
+                status: 400,
+                error_type: "invalid_request_error".into(),
+                message: String::new(),
+                request_id: None,
+                retry_after: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn failed_release_latches() {
+    let (_d, path) = ledger();
+    let lock = Duration::from_millis(200);
+    let g = guard_with_lock(&path, "run", 100_000_000, 100_000_000, lock);
+    let t = Arc::new(LocksLedger {
+        path: path.clone(),
+        held: Mutex::new(None),
+        calls: AtomicUsize::new(0),
+    });
+    let client = LlmClient::guarded(RoleConfigs::defaults(), t.clone(), g);
+    let err = client
+        .complete(Role::Target, req(Role::Target))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, LlmError::Budget(BudgetError::LockTimeout { .. })),
+        "{err:?}"
+    );
+    t.held.lock().unwrap().take();
+    stopped(
+        &client
+            .complete(Role::Target, req(Role::Target))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(t.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        kinds(&path),
+        ["reserve"],
+        "release never written; held open"
+    );
+}
+
+#[tokio::test]
+async fn finish_with_record_errors_latches_the_run() {
+    let mut body = ok_body(HAIKU);
+    body["content"][0]["text"] = json!(format!("your key is {SENTINEL}"));
+    let server = server_answering(ResponseTemplate::new(200).set_body_json(&body)).await;
+    let (_d, path) = ledger();
+    let fixtures = tempfile::tempdir().unwrap();
+    let t = http(&server.uri(), Duration::from_secs(10));
+    let dir = Some(fixtures.path().to_owned());
+    let client = LlmClient::live(RoleConfigs::defaults(), t, roomy(&path), dir).unwrap();
+    // The last call of the run fails to record; no later call sees it.
+    client
+        .complete(Role::Target, req(Role::Target))
+        .await
+        .unwrap();
+    let err = client.finish().await.unwrap_err();
+    assert!(matches!(err, LlmError::Record { .. }), "{err:?}");
+    // A client rebuilt for the same run stays stopped.
+    let t = http(&server.uri(), Duration::from_secs(10));
+    let rebuilt = LlmClient::live(RoleConfigs::defaults(), t, roomy(&path), None).unwrap();
+    let err = rebuilt
+        .complete(Role::Target, req(Role::Target))
+        .await
+        .unwrap_err();
+    assert!(stopped(&err).contains("secret detected"));
+    assert_eq!(received(&server).await.len(), 1);
 }
