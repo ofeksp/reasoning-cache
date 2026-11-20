@@ -115,12 +115,7 @@ impl<K> FlatIndex<K> {
     /// # Errors
     /// [`EmbedError::DimensionMismatch`] if `query.dim() != self.dim()`.
     pub fn search(&self, query: &Embedding, k: usize) -> Result<Vec<Hit<'_, K>>, EmbedError> {
-        if query.dim() != self.dim {
-            return Err(EmbedError::DimensionMismatch {
-                expected: self.dim,
-                got: query.dim(),
-            });
-        }
+        self.check_query(query)?;
         let k = k.min(self.entries.len());
         if k == 0 {
             return Ok(Vec::new());
@@ -148,13 +143,39 @@ impl<K> FlatIndex<K> {
             .collect())
     }
 
-    /// The single best entry for `query`: the first result of
+    /// The single best entry for `query`: the same hit as the first result of
     /// [`search(query, 1)`](FlatIndex::search), or `None` if the index is empty.
+    ///
+    /// One pass with no allocation. A later entry replaces the current best only if
+    /// it scores strictly higher, so the earliest entry wins ties.
     ///
     /// # Errors
     /// [`EmbedError::DimensionMismatch`] if `query.dim() != self.dim()`.
     pub fn best(&self, query: &Embedding) -> Result<Option<Hit<'_, K>>, EmbedError> {
-        Ok(self.search(query, 1)?.into_iter().next())
+        self.check_query(query)?;
+        let mut best: Option<Hit<'_, K>> = None;
+        for (position, (key, e)) in self.entries.iter().enumerate() {
+            let score = normalise(query.dot(e)?);
+            if best.is_none_or(|b| score.total_cmp(&b.score).is_gt()) {
+                best = Some(Hit {
+                    key,
+                    score,
+                    position,
+                });
+            }
+        }
+        Ok(best)
+    }
+
+    fn check_query(&self, query: &Embedding) -> Result<(), EmbedError> {
+        if query.dim() == self.dim {
+            Ok(())
+        } else {
+            Err(EmbedError::DimensionMismatch {
+                expected: self.dim,
+                got: query.dim(),
+            })
+        }
     }
 
     /// The entries in insertion order.
@@ -165,15 +186,17 @@ impl<K> FlatIndex<K> {
 
 /// Search order on `(score, position)` pairs: higher score first, then earlier
 /// position.
+///
+/// Expects scores already passed through [`normalise`]. Scores are finite (the
+/// `Embedding` invariant), so `total_cmp` then agrees with the numeric order.
 fn rank(a: (f32, usize), b: (f32, usize)) -> Ordering {
-    // Scores are finite (the `Embedding` invariant), so `total_cmp` agrees with the
-    // numeric order once signed zeros are merged.
-    normalise(b.0)
-        .total_cmp(&normalise(a.0))
-        .then(a.1.cmp(&b.1))
+    b.0.total_cmp(&a.0).then(a.1.cmp(&b.1))
 }
 
 /// Maps `-0.0` to `+0.0` and leaves every other score unchanged.
+///
+/// `total_cmp` orders `-0.0` below `+0.0`, which would split a tie. `Embedding::dot`
+/// cannot currently return `-0.0`; this guards against a future change to it.
 fn normalise(score: f32) -> f32 {
     // IEEE 754: -0.0 + 0.0 == +0.0; any non-zero value is unchanged.
     score + 0.0
@@ -270,15 +293,147 @@ mod tests {
         // `total_cmp` orders -0.0 below +0.0. Scores are normalised so that an
         // orthogonal entry scoring -0.0 still ties with one scoring +0.0 and falls
         // back to insertion order.
-        assert_eq!(rank((-0.0, 0), (0.0, 1)), Ordering::Less);
-        assert_eq!(rank((0.0, 0), (-0.0, 1)), Ordering::Less);
-        assert_eq!(rank((-0.0, 1), (0.0, 0)), Ordering::Greater);
+        let (neg, pos) = (normalise(-0.0), normalise(0.0));
+        assert_eq!(rank((neg, 0), (pos, 1)), Ordering::Less);
+        assert_eq!(rank((pos, 0), (neg, 1)), Ordering::Less);
+        assert_eq!(rank((neg, 1), (pos, 0)), Ordering::Greater);
         assert_eq!(normalise(-0.0).to_bits(), 0.0_f32.to_bits());
         assert_eq!(normalise(0.5), 0.5);
         // Higher score first, then lower position.
         assert_eq!(rank((0.9, 5), (0.1, 0)), Ordering::Less);
         assert_eq!(rank((0.1, 0), (0.9, 5)), Ordering::Greater);
         assert_eq!(rank((0.3, 2), (0.3, 2)), Ordering::Equal);
+    }
+
+    fn positions<K>(hits: &[Hit<'_, K>]) -> Vec<usize> {
+        hits.iter().map(|h| h.position).collect()
+    }
+
+    /// `best` must agree exactly with the first result of `search(q, 1)`.
+    fn assert_best_matches_search<K: std::fmt::Debug>(index: &FlatIndex<K>, q: &Embedding) {
+        let best = index.best(q).unwrap();
+        let first = index.search(q, 1).unwrap().first().copied();
+        match (best, first) {
+            (None, None) => {}
+            (Some(b), Some(f)) => {
+                assert!(std::ptr::eq(b.key, f.key), "{b:?} vs {f:?}");
+                assert_eq!(b.position, f.position);
+                assert_eq!(b.score.to_bits(), f.score.to_bits());
+            }
+            other => panic!("best and search(q, 1) disagree: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn many_identical_entries_keep_insertion_order() {
+        // More entries than the small-slice threshold below which Rust's unstable sort
+        // and selection fall back to (stable) insertion sort, so a comparator that
+        // ignored positions would scramble the ties here.
+        let mut index = FlatIndex::new(4);
+        for i in 0..200_usize {
+            index.insert(i, emb(&[1.0, 2.0, 3.0, 4.0])).unwrap();
+        }
+        let q = emb(&[0.5, -1.0, 2.0, 0.25]);
+        let all = index.search(&q, 200).unwrap();
+        assert_eq!(positions(&all), (0..200).collect::<Vec<_>>());
+        assert!(all.iter().all(|h| *h.key == h.position));
+        let top = index.search(&q, 50).unwrap();
+        assert_eq!(positions(&top), (0..50).collect::<Vec<_>>());
+        assert_best_matches_search(&index, &q);
+        assert_eq!(index.best(&q).unwrap().unwrap().position, 0);
+    }
+
+    /// Minimal 64-bit LCG (Knuth's MMIX constants). Test-only, so no RNG crate.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0 >> 33
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            usize::try_from(self.next()).unwrap() % n
+        }
+
+        fn component(&mut self) -> f32 {
+            // Small integers in -4..=4 make exact duplicates and ties likely.
+            f32::from(u8::try_from(self.next() % 9).unwrap()) - 4.0
+        }
+    }
+
+    fn random_embedding(rng: &mut Lcg, dim: usize) -> Embedding {
+        loop {
+            let v: Vec<f32> = (0..dim).map(|_| rng.component()).collect();
+            if let Ok(e) = Embedding::new(v) {
+                return e;
+            }
+        }
+    }
+
+    #[test]
+    fn search_matches_stable_reference_sort() {
+        let mut rng = Lcg(0x5eed_1234_abcd_ef01);
+        let dim = 5;
+        let palette: Vec<Embedding> = (0..12).map(|_| random_embedding(&mut rng, dim)).collect();
+        let mut index = FlatIndex::new(dim);
+        for i in 0..300_usize {
+            let e = palette[rng.below(palette.len())].clone();
+            index.insert(i, e).unwrap();
+        }
+        let len = index.len();
+
+        for _ in 0..8 {
+            let q = random_embedding(&mut rng, dim);
+            // Reference: score every entry, then a *stable* sort by score alone, which
+            // keeps equal scores in insertion order.
+            let mut reference: Vec<(f32, usize)> = index
+                .iter()
+                .enumerate()
+                .map(|(pos, (_, e))| (normalise(q.dot(e).unwrap()), pos))
+                .collect();
+            reference.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let mut distinct: Vec<u32> = reference.iter().map(|r| r.0.to_bits()).collect();
+            distinct.dedup();
+            assert!(
+                distinct.len() <= 12,
+                "expected many ties: {}",
+                distinct.len()
+            );
+
+            for k in [1, 7, 50, len] {
+                let hits = index.search(&q, k).unwrap();
+                let want = &reference[..k];
+                assert_eq!(
+                    positions(&hits),
+                    want.iter().map(|r| r.1).collect::<Vec<_>>(),
+                    "k = {k}"
+                );
+                for (h, (score, _)) in hits.iter().zip(want) {
+                    assert_eq!(h.score.to_bits(), score.to_bits());
+                    assert_eq!(*h.key, h.position);
+                }
+            }
+            assert_best_matches_search(&index, &q);
+        }
+    }
+
+    #[test]
+    fn hit_is_copy_for_non_copy_keys() {
+        let mut index: FlatIndex<String> = FlatIndex::new(2);
+        index.insert("first".to_owned(), emb(&[1.0, 0.0])).unwrap();
+        index.insert("second".to_owned(), emb(&[0.0, 1.0])).unwrap();
+        let q = emb(&[1.0, 0.2]);
+        let hit = index.best(&q).unwrap().unwrap();
+        let copy = hit; // A move if `Hit<'_, String>` were not `Copy`.
+        assert_eq!(hit.key, "first");
+        assert_eq!(copy.key, hit.key);
+        assert_eq!(copy.position, hit.position);
+        assert_eq!(copy.score.to_bits(), hit.score.to_bits());
+        assert_best_matches_search(&index, &q);
     }
 
     #[test]
