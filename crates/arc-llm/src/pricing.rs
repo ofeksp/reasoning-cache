@@ -34,6 +34,8 @@ const MODIFIER_FIELDS: [(&str, &str); 3] = [
 ];
 /// Smallest allowed fallback multiplier for an unknown non-standard value.
 const MIN_FALLBACK: u64 = 2_000_000;
+/// Default `server_default_bound`: the US-only inference multiplier (1.1).
+const DEFAULT_SERVER_BOUND: u64 = 1_100_000;
 
 /// An amount of US dollars in integer micro-dollars (1 = $0.000001). Displays as dollars.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -262,6 +264,8 @@ pub struct PriceTable {
     multipliers: BTreeMap<String, u64>,
     /// Multiplier in millionths for a non-standard value not in `multipliers`.
     fallback_multiplier: u64,
+    /// Largest multiplier a workspace default can apply unasked, in millionths (D14).
+    server_default_bound: u64,
 }
 
 impl PriceTable {
@@ -358,6 +362,7 @@ impl PriceTable {
         }
         let mut multipliers = BTreeMap::new();
         let mut fallback = None;
+        let mut server_default_bound = DEFAULT_SERVER_BOUND;
         for (key, v) in &raw.modifiers {
             let m = micros(key, v)?;
             if m < 1_000_000 {
@@ -370,6 +375,7 @@ impl PriceTable {
             });
             match key.as_str() {
                 "fallback_multiplier" => fallback = Some(m),
+                "server_default_bound" => server_default_bound = m,
                 _ if known => drop(multipliers.insert(key.clone(), m)),
                 _ => return Err(invalid(format!("unknown modifier `{key}`"))),
             }
@@ -387,6 +393,7 @@ impl PriceTable {
             opaque_block_tokens: raw.opaque_block_tokens,
             multipliers,
             fallback_multiplier,
+            server_default_bound,
         })
     }
 
@@ -487,10 +494,11 @@ impl PriceTable {
     /// `thinking` / `redacted_thinking` block, `opaque_block_tokens` (default: the request's
     /// `max_tokens`; D24), since such a block is billed for content it does not carry. Every
     /// prompt token is priced at the dearest prompt rate of any of the model's tiers, and
-    /// `max_tokens` at its dearest output rate. Summed over the requested model and every
-    /// fallback model, since each attempt can be billed. `MessagesRequest` cannot express
-    /// `service_tier` / `inference_geo` / `speed`, so no request asks for non-standard
-    /// pricing; a workspace default applying one is caught by [`Self::cost`].
+    /// `max_tokens` at its dearest output rate, times `server_default_bound` (default 1.1:
+    /// a workspace default can apply US-only inference without the request asking).
+    /// Summed over the requested model and every fallback model, since each attempt can be
+    /// billed. `MessagesRequest` cannot express `service_tier` / `inference_geo` / `speed`,
+    /// so a request never asks for non-standard pricing itself; [`Self::cost`] flags any.
     pub fn max_cost(&self, request: &MessagesRequest) -> Result<MicroUsd, PricingError> {
         let fallbacks = request.fallbacks.iter().flatten().map(|f| f.model.as_str());
         let models = std::iter::once(request.model.as_str())
@@ -521,7 +529,8 @@ impl PriceTable {
             .map(|m| {
                 let c = m.ceiling;
                 let bound = mul(prompt, c.prompt()).saturating_add(mul(output, c.output));
-                MicroUsd::ceil_div(bound, SCALE)
+                let bound = bound.saturating_mul(u128::from(self.server_default_bound));
+                MicroUsd::ceil_div(bound, SCALE * SCALE)
             })
             .sum())
     }

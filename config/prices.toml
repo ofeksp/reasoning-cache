@@ -23,6 +23,10 @@
 inference_geo_us = 1.1
 # Fast mode (`speed: "fast"`): Opus 5.5 fast is $8 / $40 per MTok against $4 / $20.
 speed_fast = 2.0
+# Not a usage field: the max-cost estimate is multiplied by this (D14). It is the largest
+# multiplier a workspace default can apply without the request asking for it (US-only
+# inference; fast mode is a request parameter, so no default can apply it). Must be >= 1.
+server_default_bound = 1.1
 
 [[models."claude-opus-5-5".tiers]]
 max_prompt_tokens = "inf"

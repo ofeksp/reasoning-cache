@@ -89,6 +89,11 @@ fn request(model: &str, prompt: &str, max_tokens: u32, fallbacks: &[&str]) -> Me
     req
 }
 
+/// A per-model bound of `v` µ$ times the default `server_default_bound` 1.1, rounded up.
+fn x11(v: u64) -> u64 {
+    (v * 11).div_ceil(10)
+}
+
 fn bytes(req: &MessagesRequest) -> u64 {
     u64::try_from(serde_json::to_vec(req).unwrap().len()).unwrap()
 }
@@ -132,6 +137,7 @@ fn committed_table_has_documented_rates() {
     assert_eq!(t.multipliers.len(), 2);
     assert_eq!(t.fallback_multiplier, 2_000_000);
     assert_eq!(t.opaque_block_tokens, None);
+    assert_eq!(t.server_default_bound, 1_100_000);
 
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/prices.toml");
     assert_eq!(PriceTable::load(path).unwrap(), t);
@@ -267,6 +273,10 @@ fn random_attempt(rng: &mut Rng, model: &str, prompt: u64, out: u64) -> Value {
         "input_tokens": p - read - w5 - w1, "output_tokens": rng.below(out),
         "cache_read_input_tokens": read, "cache_creation_input_tokens": w5 + w1});
     if rng.below(1) == 1 {
+        // US-only inference applied by a workspace default.
+        a["inference_geo"] = json!("us");
+    }
+    if rng.below(1) == 1 {
         a["cache_creation"] =
             json!({"ephemeral_5m_input_tokens": w5, "ephemeral_1h_input_tokens": w1});
     }
@@ -336,18 +346,18 @@ fn max_cost_sums_fallback_chain() {
     // Opus: bytes × max(4, 8) + 1000 × 20. Haiku (max over tiers): bytes × 1.0 + 1000 × 2.5.
     assert_eq!(
         t.max_cost(&req).unwrap(),
-        MicroUsd(b * 8 + 20_000 + b + 2_500)
+        MicroUsd(x11(b * 8 + 20_000) + x11(b + 2_500))
     );
 
     // Without the fallback only the requested model is counted.
     let solo = request(OPUS, "hello", 1_000, &[]);
     assert_eq!(
         t.max_cost(&solo).unwrap(),
-        MicroUsd(bytes(&solo) * 8 + 20_000)
+        MicroUsd(x11(bytes(&solo) * 8 + 20_000))
     );
     // Haiku is priced at its dearest tier even for a tiny prompt.
     let h = request(HAIKU, "hi", 2, &[]);
-    assert_eq!(t.max_cost(&h).unwrap(), MicroUsd(bytes(&h) + 5));
+    assert_eq!(t.max_cost(&h).unwrap(), MicroUsd(x11(bytes(&h) + 5)));
 
     // The request type cannot ask for non-standard pricing.
     let wire = serde_json::to_value(&req).unwrap();
@@ -362,21 +372,21 @@ fn max_cost_takes_the_max_over_components_and_tiers() {
     let b = bytes(&req(10));
     // cache_read is the dearest prompt rate.
     let t = table(&[("\"inf\"", "1", "2", "9", "3", "4")]);
-    assert_eq!(t.max_cost(&req(10)).unwrap(), MicroUsd(b * 9 + 20));
+    assert_eq!(t.max_cost(&req(10)).unwrap(), MicroUsd(x11(b * 9 + 20)));
     // cache_write_5m is the dearest prompt rate.
     let t = table(&[("\"inf\"", "1", "2", "3", "7", "4")]);
-    assert_eq!(t.max_cost(&req(10)).unwrap(), MicroUsd(b * 7 + 20));
+    assert_eq!(t.max_cost(&req(10)).unwrap(), MicroUsd(x11(b * 7 + 20)));
     // Non-monotonic: tier 1 is dearer than the "inf" tier, in prompt and output.
     let t = table(&[
         ("100", "6", "30", "1", "1", "1"),
         ("\"inf\"", "1", "2", "1", "1", "2"),
     ]);
-    assert_eq!(t.max_cost(&req(10)).unwrap(), MicroUsd(b * 6 + 300));
-    // Fractional rates round up once: bytes × 0.5 + 3 × 0.5.
+    assert_eq!(t.max_cost(&req(10)).unwrap(), MicroUsd(x11(b * 6 + 300)));
+    // Fractional rates round up once: (bytes × 0.5 + 3 × 0.5) × 1.1.
     let t = table(&[("\"inf\"", "0.5", "0.5", "0", "0", "0")]);
     assert_eq!(
         t.max_cost(&req(3)).unwrap(),
-        MicroUsd((bytes(&req(3)) + 3).div_ceil(2))
+        MicroUsd(((bytes(&req(3)) + 3) * 55).div_ceil(100))
     );
 }
 
@@ -394,13 +404,13 @@ fn max_cost_counts_opaque_thinking_blocks() {
     // One thinking + one redacted_thinking block: 2 × max_tokens extra prompt tokens.
     assert_eq!(
         t.max_cost(&req).unwrap(),
-        MicroUsd((b + 2 * 1_000) * 8 + 1_000 * 20)
+        MicroUsd(x11((b + 2 * 1_000) * 8 + 1_000 * 20))
     );
     // Overridden per block in the table.
     let t = PriceTable::from_toml_str(&format!("opaque_block_tokens = 50\n{COMMITTED}")).unwrap();
     assert_eq!(
         t.max_cost(&req).unwrap(),
-        MicroUsd((b + 2 * 50) * 8 + 1_000 * 20)
+        MicroUsd(x11((b + 2 * 50) * 8 + 1_000 * 20))
     );
 }
 
@@ -564,6 +574,7 @@ fn rejects_invalid_tables() {
     invalid(&m("speed_fast = 0.5"));
     invalid(&m("color_red = 1.5"));
     invalid(&m("speed_ = 1.5"));
+    invalid(&m("server_default_bound = 0.9"));
     invalid(&m("fallback_multiplier = 1.5"));
     invalid(&m("speed_fast = 3.0\nfallback_multiplier = 2.5"));
 }
@@ -617,4 +628,29 @@ fn money_api() {
     );
     let c = committed().cost(&usage(json!({"input_tokens": 1, "output_tokens": 0})), OPUS);
     assert_eq!(c.to_string(), "$0.000004");
+}
+
+#[test]
+fn max_cost_includes_the_server_default_bound() {
+    let t = committed();
+    let req = request(OPUS, "hello", 1_000, &[]);
+    let b = bytes(&req);
+    assert_eq!(t.max_cost(&req).unwrap(), MicroUsd(x11(b * 8 + 20_000)));
+    // Extremal response for the same request: every prompt token a 1h write, full output,
+    // US-only inference from a workspace default (the request omitted it). Equal, not over.
+    let worst = json!({"input_tokens": 0, "output_tokens": 1_000,
+        "cache_creation_input_tokens": b, "inference_geo": "us"});
+    let c = t.cost(&usage(worst), OPUS);
+    assert_eq!(c.nonstandard(), ["inference_geo=us"]);
+    assert_eq!(c.total(), t.max_cost(&req).unwrap());
+    // A bound of 1.0 removes the factor; it is configurable.
+    let t = PriceTable::from_toml_str(&format!(
+        "[modifiers]\nserver_default_bound = 1.0\n\n{TEST_SONNET}"
+    ))
+    .unwrap();
+    let req = request(SONNET, "hello", 1_000, &[]);
+    assert_eq!(
+        t.max_cost(&req).unwrap(),
+        MicroUsd(bytes(&req) * 6 + 15_000)
+    );
 }

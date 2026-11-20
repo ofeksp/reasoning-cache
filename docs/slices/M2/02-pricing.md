@@ -33,6 +33,7 @@ opaque_block_tokens = 16000   # optional, top level, D24; default: the request's
 [modifiers]                   # optional; key `<field>_<value>`, field in
 inference_geo_us = 1.1        #   service_tier | inference_geo | speed; each >= 1
 speed_fast = 2.0
+server_default_bound = 1.1   # max_cost factor (default 1.1), >= 1
 # fallback_multiplier = 2.0   # for any other non-standard value; default
                               #   max(2.0, largest above); must be >= both
 
@@ -88,6 +89,9 @@ Rules:
   - every prompt token at `max(input, cache_read, cache_write_5m, cache_write_1h)` taken
     over **all** of the model's tiers; output = `max_tokens x` the max output rate over all
     tiers, so the bound holds by construction even for non-monotonic tables,
+  - each model's bound is multiplied by `[modifiers] server_default_bound` (default 1.1,
+    the US-only inference multiplier: the largest a workspace default can apply without
+    the request asking; fast mode is a request parameter), rounded up,
   - with `fallbacks`, summed over the requested model and every fallback model.
     `FallbackEntry { model }` has no `max_tokens`, so every attempt uses the request's.
   - `MessagesRequest` cannot express `service_tier` / `inference_geo` / `speed`, so a
@@ -118,6 +122,8 @@ Deps: `toml` (+ `serde`).
 - [ ] `max_cost` counts each opaque thinking block as `max_tokens` (or
       `opaque_block_tokens`) prompt tokens.
 - [ ] `max_cost` with fallbacks = sum over the chain.
+- [ ] `max_cost` includes the `server_default_bound` factor (1.1), and bounds a response
+      reporting `inference_geo: "us"` for a request that omitted it.
 - [ ] Unknown model -> `max_cost` error (requested or any fallback); `cost` prices it at the
       dearest rates and flags it (top-level and iteration).
 - [ ] Non-standard `inference_geo` / `service_tier` / `speed` in response usage -> priced with
