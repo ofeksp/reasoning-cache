@@ -433,9 +433,16 @@ fn cache_write_split_prefers_breakdown_and_defaults_to_1h() {
     assert_eq!(u.cache_write_split(), (0, 70));
     assert_eq!(fixture("text").usage.cache_write_split(), (0, 0));
 
-    // Both present but disagreeing: the breakdown wins over the total.
+    // Breakdown sums to less than the total: the leftover is priced at the 1h rate,
+    // so nothing goes unpriced.
     let u = usage(json!({"input_tokens": 1, "output_tokens": 1,
         "cache_creation_input_tokens": 999,
+        "cache_creation": {"ephemeral_5m_input_tokens": 3, "ephemeral_1h_input_tokens": 4}}));
+    assert_eq!(u.cache_write_split(), (3, 4 + 992));
+
+    // Breakdown sums to more than the total: the breakdown is used as-is.
+    let u = usage(json!({"input_tokens": 1, "output_tokens": 1,
+        "cache_creation_input_tokens": 5,
         "cache_creation": {"ephemeral_5m_input_tokens": 3, "ephemeral_1h_input_tokens": 4}}));
     assert_eq!(u.cache_write_split(), (3, 4));
 }

@@ -537,8 +537,8 @@ impl Usage {
         self.cache_read_input_tokens.unwrap_or(0)
     }
     /// Cache writes as `(5m, 1h)` for pricing. If `cache_creation` is present its two
-    /// fields are used (they win over the total); otherwise all of
-    /// [`Usage::cache_write_tokens`] counts at the 1h rate (conservative, spec 02).
+    /// fields are used, and any shortfall against [`Usage::cache_write_tokens`] is added to
+    /// the 1h side; otherwise the whole total counts at the 1h rate (conservative, spec 02).
     pub fn cache_write_split(&self) -> (u64, u64) {
         write_split(self.cache_creation, self.cache_write_tokens())
     }
@@ -594,11 +594,16 @@ impl UsageIteration {
     }
 }
 
-/// `(5m, 1h)` cache-write tokens. The `cache_creation` breakdown wins over the total; with
-/// no breakdown everything counts at the dearer 1h rate (conservative, spec 02).
+/// `(5m, 1h)` cache-write tokens, never fewer than `total` in all. The `cache_creation`
+/// breakdown is used as given; any part of the total it does not cover, or all of it when
+/// there is no breakdown, counts at the dearer 1h rate (conservative, spec 02).
 fn write_split(breakdown: Option<CacheCreation>, total: u64) -> (u64, u64) {
     breakdown.map_or((0, total), |c| {
-        (c.ephemeral_5m_input_tokens, c.ephemeral_1h_input_tokens)
+        let (m5, h1) = (c.ephemeral_5m_input_tokens, c.ephemeral_1h_input_tokens);
+        (
+            m5,
+            h1.saturating_add(total.saturating_sub(m5.saturating_add(h1))),
+        )
     })
 }
 
