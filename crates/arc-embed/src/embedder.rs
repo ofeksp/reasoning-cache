@@ -29,12 +29,35 @@ pub enum EmbedError {
         /// The dimension that was supplied.
         got: usize,
     },
-    /// An embedder was configured with an invalid dimension (must be at least 1).
-    #[error("invalid embedding dimension {0}; must be at least 1")]
+    /// An embedder was configured with an unsupported dimension.
+    #[error("invalid embedding dimension {0}")]
     InvalidDimension(usize),
+    /// An embedder returned a different number of outputs than it was given inputs.
+    #[error("embedder returned {got} outputs for {expected} inputs")]
+    BadOutputCount {
+        /// The number of inputs, which is the required number of outputs.
+        expected: usize,
+        /// The number of outputs actually returned.
+        got: usize,
+    },
     /// The embedding backend (e.g. the ONNX runtime, M2) failed.
-    #[error("embedding backend error: {0}")]
-    Backend(String),
+    ///
+    /// The display message is fixed; the cause is kept as the error [`source`].
+    /// Implementors must not put input text (which may be user data) into the source
+    /// error or its message; lengths and counts are fine.
+    ///
+    /// [`source`]: std::error::Error::source
+    #[error("embedding backend error")]
+    Backend(#[source] Box<dyn std::error::Error + Send + Sync + 'static>),
+}
+
+impl EmbedError {
+    /// An [`EmbedError::Backend`] whose source is a plain message.
+    ///
+    /// The message must not contain input text.
+    pub fn backend(message: impl Into<String>) -> Self {
+        Self::Backend(message.into().into())
+    }
 }
 
 /// A non-empty, finite, L2-normalised embedding vector (D10).
@@ -87,6 +110,9 @@ impl Embedding {
 
     /// Cosine similarity with `other` (the inner product, since both are unit length).
     ///
+    /// The result is clamped to `[-1, 1]` to absorb f32 rounding (without it,
+    /// `a.dot(&a)` can come out as `1.0000001`).
+    ///
     /// # Errors
     /// [`EmbedError::DimensionMismatch`] if the dimensions differ.
     pub fn dot(&self, other: &Embedding) -> Result<f32, EmbedError> {
@@ -96,7 +122,17 @@ impl Embedding {
                 got: other.dim(),
             });
         }
-        Ok(self.0.iter().zip(&other.0).map(|(a, b)| a * b).sum())
+        // Eight independent accumulators over fixed-size chunks so the loop vectorises.
+        let (lhs, lhs_tail) = self.0.as_chunks::<8>();
+        let (rhs, rhs_tail) = other.0.as_chunks::<8>();
+        let tail: f32 = lhs_tail.iter().zip(rhs_tail).map(|(x, y)| x * y).sum();
+        let mut acc = [0.0_f32; 8];
+        for (chunk_l, chunk_r) in lhs.iter().zip(rhs) {
+            for ((slot, x), y) in acc.iter_mut().zip(chunk_l).zip(chunk_r) {
+                *slot += x * y;
+            }
+        }
+        Ok((acc.iter().sum::<f32>() + tail).clamp(-1.0, 1.0))
     }
 }
 
@@ -111,19 +147,23 @@ pub trait Embedder: Send + Sync + std::fmt::Debug {
     /// Dimension of every embedding this embedder returns.
     fn dim(&self) -> usize;
 
-    /// Embeds a batch of texts: one output per input, in the same order, each of
-    /// length [`Embedder::dim`].
+    /// Embeds a batch of texts: one output per input, in the same order.
+    ///
+    /// Empty input gives empty output. Every output must have length
+    /// [`Embedder::dim`]; the vector index re-checks this on insert.
     fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError>;
 
     /// Embeds a single text.
+    ///
+    /// # Errors
+    /// Whatever [`Embedder::embed`] returns, or [`EmbedError::BadOutputCount`] if it
+    /// did not return exactly one output.
     fn embed_one(&self, text: &str) -> Result<Embedding, EmbedError> {
         let mut out = self.embed(&[text])?;
-        let n = out.len();
+        let got = out.len();
         match out.pop() {
-            Some(e) if n == 1 => Ok(e),
-            _ => Err(EmbedError::Backend(format!(
-                "embedder returned {n} outputs for 1 input"
-            ))),
+            Some(e) if got == 1 => Ok(e),
+            _ => Err(EmbedError::BadOutputCount { expected: 1, got }),
         }
     }
 }
@@ -168,6 +208,10 @@ mod tests {
         ));
         assert!(matches!(
             Embedding::new(vec![f32::INFINITY, 1.0]),
+            Err(EmbedError::NonFinite)
+        ));
+        assert!(matches!(
+            Embedding::new(vec![1.0, f32::NAN, 1.0]),
             Err(EmbedError::NonFinite)
         ));
         assert!(matches!(
@@ -233,5 +277,74 @@ mod tests {
         let one = e.embed_one("abc").unwrap();
         assert_eq!(one, e.embed(&["abc"]).unwrap().remove(0));
         assert_eq!(one.dim(), e.dim());
+    }
+
+    #[test]
+    fn dot_never_exceeds_one_and_matches_scalar_reference() {
+        let vectors: [Vec<f32>; 5] = [
+            vec![0.1; 3],
+            vec![1.0 / 3.0; 9],
+            (1..=19_u8).map(|i| f32::from(i).sin()).collect(),
+            (1..=768_u16).map(|i| f32::from(i % 97) - 48.5).collect(),
+            vec![1e-3, 7.0, -2.5, 0.25, 1e3, -9.75, 0.1, 3.3, 8.0, -0.01],
+        ];
+        for raw in &vectors {
+            let e = Embedding::new(raw.clone()).unwrap();
+            let self_dot = e.dot(&e).unwrap();
+            assert!(self_dot <= 1.0, "dim {}: {self_dot}", e.dim());
+            assert!(self_dot > 1.0 - 1e-5, "dim {}: {self_dot}", e.dim());
+
+            // The chunked loop, including the non-multiple-of-8 tail, agrees with a
+            // plain f64 dot product.
+            let reversed: Vec<f32> = raw.iter().rev().copied().collect();
+            let other = Embedding::new(reversed).unwrap();
+            let reference: f64 = e
+                .as_slice()
+                .iter()
+                .zip(other.as_slice())
+                .map(|(x, y)| f64::from(*x) * f64::from(*y))
+                .sum();
+            let got = f64::from(e.dot(&other).unwrap());
+            assert!((got - reference).abs() < 1e-5, "{got} vs {reference}");
+        }
+    }
+
+    #[derive(Debug)]
+    struct BadCount(usize);
+
+    impl Embedder for BadCount {
+        fn dim(&self) -> usize {
+            1
+        }
+        fn embed(&self, _texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
+            (0..self.0).map(|_| Embedding::new(vec![1.0])).collect()
+        }
+    }
+
+    #[test]
+    fn embed_one_rejects_wrong_output_count() {
+        for count in [0, 2] {
+            let err = BadCount(count).embed_one("secret user text").unwrap_err();
+            assert!(
+                matches!(err, EmbedError::BadOutputCount { expected: 1, got } if got == count),
+                "{err:?}"
+            );
+            assert!(!err.to_string().contains("secret"));
+        }
+        assert!(BadCount(1).embed_one("x").is_ok());
+    }
+
+    #[test]
+    fn backend_error_keeps_source_with_fixed_message() {
+        use std::error::Error as _;
+        let err = EmbedError::backend("onnx session failed: 3 inputs");
+        assert_eq!(err.to_string(), "embedding backend error");
+        assert_eq!(
+            err.source().unwrap().to_string(),
+            "onnx session failed: 3 inputs"
+        );
+
+        let wrapped = EmbedError::Backend(Box::new(std::io::Error::other("model missing")));
+        assert_eq!(wrapped.source().unwrap().to_string(), "model missing");
     }
 }

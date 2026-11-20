@@ -29,12 +29,17 @@ pub struct FakeEmbedder {
 }
 
 impl FakeEmbedder {
+    /// Largest supported dimension. It keeps allocations bounded and lets the bucket
+    /// math use plain integer casts.
+    pub const MAX_DIM: usize = 65_536;
+
     /// Creates a fake embedder producing `dim`-component vectors.
     ///
     /// # Errors
-    /// [`EmbedError::InvalidDimension`] if `dim` is 0.
+    /// [`EmbedError::InvalidDimension`] if `dim` is 0 or greater than
+    /// [`FakeEmbedder::MAX_DIM`].
     pub fn new(dim: usize) -> Result<Self, EmbedError> {
-        if dim == 0 {
+        if dim == 0 || dim > Self::MAX_DIM {
             return Err(EmbedError::InvalidDimension(dim));
         }
         Ok(Self { dim })
@@ -42,27 +47,21 @@ impl FakeEmbedder {
 
     fn embed_text(&self, text: &str) -> Result<Embedding, EmbedError> {
         let mut v = vec![0.0_f32; self.dim];
-        // `dim` fits in u64 on every supported target; the bucket is < dim, so it fits
-        // back into usize.
-        let dim = u64::try_from(self.dim).unwrap_or(u64::MAX);
+        let dim = self.dim as u64; // 1..=MAX_DIM, lossless
         let lower = text.to_lowercase();
         for token in lower
             .split(|c: char| !c.is_alphanumeric())
             .filter(|t| !t.is_empty())
         {
             let h = fnv1a_64(token.as_bytes());
-            let bucket = usize::try_from(h % dim).unwrap_or(0);
-            let sign = if h >> 63 == 1 { -1.0 } else { 1.0 };
-            if let Some(slot) = v.get_mut(bucket) {
-                *slot += sign;
-            }
+            #[allow(clippy::cast_possible_truncation)] // h % dim < dim <= MAX_DIM
+            let bucket = (h % dim) as usize;
+            v[bucket] += if h >> 63 == 1 { -1.0 } else { 1.0 };
         }
         if v.iter().all(|&x| x == 0.0) {
-            // No tokens, or every token cancelled out: use the fixed fallback vector.
-            v.fill(0.0);
-            if let Some(first) = v.first_mut() {
-                *first = 1.0;
-            }
+            // No tokens, or every token cancelled out: use the fixed fallback vector
+            // (v is all zeros and dim >= 1 here).
+            v[0] = 1.0;
         }
         Embedding::new(v)
     }
@@ -109,6 +108,51 @@ mod tests {
             Err(EmbedError::InvalidDimension(0))
         ));
         assert_eq!(fake(1).embed_one("anything at all").unwrap().dim(), 1);
+    }
+
+    #[test]
+    fn rejects_dim_above_max() {
+        for dim in [FakeEmbedder::MAX_DIM + 1, usize::MAX] {
+            assert!(
+                matches!(FakeEmbedder::new(dim), Err(EmbedError::InvalidDimension(d)) if d == dim)
+            );
+        }
+        let max = fake(FakeEmbedder::MAX_DIM);
+        assert_eq!(
+            max.embed_one("side length").unwrap().dim(),
+            FakeEmbedder::MAX_DIM
+        );
+    }
+
+    #[test]
+    fn unicode_tokens() {
+        let e = fake(64);
+        // Unicode case folding: É lowercases to é.
+        assert_eq!(e.embed_one("ÉCOLE").unwrap(), e.embed_one("école").unwrap());
+        // CJK characters are alphanumeric, so "数学" is a real token, not empty text.
+        assert_ne!(e.embed_one("数学").unwrap(), e.embed_one("").unwrap());
+        // Word order does not matter for CJK tokens either. Without separators a CJK
+        // run is a single token, so "数学物理" differs from "数学 物理".
+        assert_eq!(
+            e.embed_one("数学 物理").unwrap(),
+            e.embed_one("物理、数学").unwrap()
+        );
+        assert_ne!(
+            e.embed_one("数学物理").unwrap(),
+            e.embed_one("数学 物理").unwrap()
+        );
+        // Current behaviour, documented rather than changed: `str::to_lowercase` maps
+        // "İ" (U+0130) to "i" + U+0307 COMBINING DOT ABOVE. U+0307 is not
+        // alphanumeric, so "İstanbul" splits into the tokens "i" and "stanbul" and does
+        // not match "istanbul".
+        assert_eq!(
+            e.embed_one("İstanbul").unwrap(),
+            e.embed_one("i stanbul").unwrap()
+        );
+        assert_ne!(
+            e.embed_one("İstanbul").unwrap(),
+            e.embed_one("istanbul").unwrap()
+        );
     }
 
     #[test]
@@ -186,6 +230,49 @@ mod tests {
         for (i, (got, want)) in v.as_slice().iter().zip(expected).enumerate() {
             assert!((got - want).abs() < 1e-6, "component {i}: {got} != {want}");
         }
+    }
+
+    #[test]
+    fn golden_vector_non_power_of_two_dims() {
+        // Pinned from an independent (Python) implementation. A non-power-of-two dim
+        // catches `h & (dim - 1)`-style mutations of `h % dim`.
+        //
+        // dim 7, five tokens in distinct buckets:
+        //   rectangle -> 0 (-), of -> 2 (+), side -> 3 (+), number -> 4 (-), length -> 6 (-)
+        let v = fake(7)
+            .embed_one("side number of length rectangle")
+            .unwrap();
+        let c = 1.0 / 5.0_f32.sqrt();
+        let expected = [-c, 0.0, c, c, -c, 0.0, -c];
+        assert_eq!(v.dim(), 7);
+        for (i, (got, want)) in v.as_slice().iter().zip(expected).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-6,
+                "dim 7 component {i}: {got} != {want}"
+            );
+        }
+
+        // dim 768, single tokens outside any collision: bucket and sign.
+        let e = fake(768);
+        for (token, bucket, sign) in [("side", 62, 1.0), ("length", 693, -1.0)] {
+            let v = e.embed_one(token).unwrap();
+            for (i, &x) in v.as_slice().iter().enumerate() {
+                let want = if i == bucket { sign } else { 0.0 };
+                assert!((x - want).abs() < 1e-6, "{token} component {i}: {x}");
+            }
+        }
+
+        // dim 768, three tokens in distinct buckets.
+        let v = e.embed_one("side length apples").unwrap();
+        let c = 1.0 / 3.0_f32.sqrt();
+        for (bucket, want) in [(62, c), (693, -c), (164, -c)] {
+            assert!(
+                (v.as_slice()[bucket] - want).abs() < 1e-6,
+                "bucket {bucket}"
+            );
+        }
+        let nonzero = v.as_slice().iter().filter(|&&x| x != 0.0).count();
+        assert_eq!(nonzero, 3);
     }
 
     #[test]
