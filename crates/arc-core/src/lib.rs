@@ -12,6 +12,12 @@
 //!
 //! Intentionally empty in the initial setup.
 
+mod error;
+pub mod layer;
 mod registry;
+mod value;
 
+pub use error::ContextError;
+pub use layer::{Layer, LoadHit};
 pub use registry::{DescriptionRegistry, RegistryError, Resolved};
+pub use value::{Outputs, Value};
