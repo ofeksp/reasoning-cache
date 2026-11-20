@@ -21,7 +21,7 @@ pub mod bindings {
     });
 }
 
-pub use bindings::arc::cache::host::{self, HostError, Loaded, Outputs};
+pub use bindings::arc::cache::host::{self, HostError, Outputs};
 pub use bindings::{Guest, export};
 pub use serde_json::Value;
 
@@ -30,6 +30,7 @@ pub use wit_bindgen as __wit_bindgen;
 
 /// Error of a helper: the host refused the call, or it returned JSON that does not parse.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// The host returned a `host-error`.
     Host(HostError),
@@ -51,22 +52,42 @@ impl From<serde_json::Error> for Error {
 
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Host(e) => write!(f, "host error: {e:?}"),
-            Self::Json(e) => write!(f, "invalid JSON from host: {e}"),
-        }
+        let (kind, msg) = match self {
+            Self::Json(e) => return write!(f, "invalid JSON from host: {e}"),
+            Self::Host(HostError::NotFound(m)) => ("not found", m),
+            Self::Host(HostError::InvalidJson(m)) => ("invalid JSON", m),
+            Self::Host(HostError::Limit(m)) => ("limit exceeded", m),
+            Self::Host(HostError::CalleeFailed(m)) => ("callee failed", m),
+            Self::Host(HostError::Unsupported(m)) => ("unsupported", m),
+            Self::Host(HostError::Llm(m)) => ("LLM error", m),
+        };
+        write!(f, "host error: {kind}: {msg}")
     }
 }
 
-/// `load(query)` (§2.1): the best-matching context entry, as `(description, value, score)`.
-pub fn load(query: &str) -> Result<Option<(String, Value, f32)>, Error> {
+impl std::error::Error for Error {}
+
+/// One context entry returned by [`load`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct Entry {
+    /// The entry's description.
+    pub description: String,
+    /// The entry's value.
+    pub value: Value,
+    /// Similarity of `description` to the query.
+    pub score: f32,
+}
+
+/// `load(query)` (§2.1): the best-matching context entry, if any.
+pub fn load(query: &str) -> Result<Option<Entry>, Error> {
     match host::load(query)? {
         None => Ok(None),
-        Some(l) => Ok(Some((
-            l.description,
-            serde_json::from_str(&l.value)?,
-            l.score,
-        ))),
+        Some(l) => Ok(Some(Entry {
+            description: l.description,
+            value: serde_json::from_str(&l.value)?,
+            score: l.score,
+        })),
     }
 }
 
@@ -80,12 +101,17 @@ pub fn narrate(text: &str) -> Result<(), Error> {
     Ok(host::narrate(text)?)
 }
 
-/// `do(description, payload)` (§2.1): calls another semantic function and returns its outputs.
+/// The `do(description, payload)` primitive (§2.1; WIT `%do`, generated as [`host::do_`]):
+/// calls another semantic function and returns its outputs. Named `call` because `do` is a
+/// Rust keyword.
 pub fn call(description: &str, payload: &Value) -> Result<Outputs, Error> {
     Ok(host::do_(description, &payload.to_string())?)
 }
 
 /// Exports a plain `fn() -> Result<(), String>` as the world's `run`.
+///
+/// Invoke it **once per crate**: it defines a private type and the component's exported
+/// symbols, so a second invocation fails to compile (duplicate definitions).
 ///
 /// ```ignore
 /// pub fn run() -> Result<(), String> { Ok(()) }
