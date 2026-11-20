@@ -33,17 +33,22 @@ prompt. The wasm sandbox (D28) does not help, because all of this happens before
     `pub fn run() -> Result<(), String>`. The exact signature follows the `arc-guest` SDK from
     slice 01.
 - **Build.**
-  - Entry point: `arc_host::guest_build::build_function(source: &str, gate: &SourceGate,
-    cache_dir: &Path) -> Result<PathBuf, HostError>`.
+  - Entry point: `arc_host::build_function(source: &str, gate: &SourceGate,
+    cache_dir: &Path) -> Result<PathBuf, HostError>` (module `arc_host::function_build`;
+    `build_function_with_config` takes a `FunctionBuildConfig`). *As implemented.*
   - Steps:
     1. Run the source gate; a rejected file never reaches the filesystem or cargo.
-    2. Create a fresh `tempfile::TempDir`.
+    2. Create a fresh `tempfile::TempDir` **inside the host-owned work directory**
+       `<cache_dir>/.build` (0700, owner-checked, locked; not `/tmp`). This replaces the
+       plain `TempDir` per the cargo-isolation criterion below (D35).
     3. Copy the template, `arc-guest` and `wit/` into it, and write `src/generated.rs`.
     4. Run `build_guest` from slice 01: `--offline --locked`, scrubbed env, `--config` overrides
-       none.
-    5. Copy the `.wasm` into `cache_dir`, named by the SHA-256 of the source.
+       none, a host-owned `CARGO_HOME`, and the D29 resource limits.
+    5. Copy the `.wasm` into `cache_dir`, named by the SHA-256 of the source, if it is within
+       the size cap.
   - Every path in the temp dir is relative and stays inside it. `CARGO_TARGET_DIR` may point to a
-    shared cache directory, which is outputs only.
+    shared cache directory, which is outputs only; builds using it are serialised by a lock in
+    it (D35).
 - **Source gate** (`arc_host::source_gate`). It works on an allow-list, not a deny-list, and uses
   two passes; both must pass.
   1. **AST pass** (`syn` with `full` + `visit`; it is the standard Rust parser crate, and a regex
@@ -79,9 +84,14 @@ prompt. The wasm sandbox (D28) does not help, because all of this happens before
     and not just the first. `reason` is written for B to read: for example,
     "`HashMap`/`HashSet` need `wasi:random`, which the sandbox denies (D28): use
     `BTreeMap`/`BTreeSet`".
-  - Limits: source ≤ 256 KiB and token nesting depth ≤ 128, checked before parsing.
+  - Limits: source ≤ 256 KiB and token nesting depth ≤ 128, checked before parsing. *As
+    implemented:* also at most 1024 tokens may nest without a `;`, a `=>` or a `,` outside
+    generics/closure parameters (`syn` recurses on `!!x`, `a = b = c`, `A<A<…>>` too).
+  - *As implemented:* identifiers must be ASCII (confusables, NFC normalisation), and `//!` is
+    rejected as the inner attribute `#![doc]` (`///` and `/** */` are accepted).
   - `SourceGate::default()` holds the lists above. They are data, not code, so M4 can extend the
-    derive or macro lists only with lead and security sign-off.
+    derive or macro lists only with lead and security sign-off (*as implemented:* read through
+    accessors, extended only with `with_*` methods; forbidden names always win).
 - New workspace deps: `syn` (`full`, `visit`, `parsing`; no `printing` unless needed),
   `proc-macro2`, and `tempfile` (already present). All must pass `cargo deny` unchanged.
 

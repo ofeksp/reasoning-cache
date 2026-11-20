@@ -20,8 +20,9 @@ the payload directly.
 does she pick in total?" Parameters: morning amount, afternoon fraction of the morning amount.
 
 ## Design (binding)
-- Three **single source files** under `guests/gsm8k/` (`entry.rs`, `multiply.rs`, `add.rs`),
-  each one semantic function using only `arc-guest` helpers, built through
+- Three **single source files** under `guests/gsm8k/` (`entry.rs`, `multiply.rs`, `add.rs`):
+  use the 01b fixtures already there (they pass the gate and build; adjust them rather than
+  rewriting), each one semantic function using only `arc-guest` helpers, built through
   `build_function` (slice 01b): the exact path M4's generated code takes, so they must pass the
   source gate (`BTreeMap`, never `HashMap`: D28):
   - entry, registered as "compute the total picked when the afternoon amount is a fraction of the
