@@ -10,4 +10,7 @@ pub enum ContextError {
     /// embedder or query whose dimension differs from the layer's.
     #[error(transparent)]
     Embed(#[from] arc_embed::EmbedError),
+    /// A broken internal invariant (a bug), with a fixed description of which one.
+    #[error("internal error: {0}")]
+    Internal(&'static str),
 }

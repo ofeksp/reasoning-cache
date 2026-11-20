@@ -10,7 +10,8 @@ pub use serde_json::Value;
 /// The `dict[str, Any]` a semantic function returns and a `do` payload carries
 /// (§2.1; D6): natural-language description → value.
 ///
-/// The workspace builds `serde_json` without `preserve_order` (M2 record/replay
-/// relies on sorted keys), so an `Outputs` map iterates in key order, not
-/// insertion order.
+/// Iteration order is whatever [`serde_json::Map`] yields. Under the current
+/// workspace features (no `serde_json/preserve_order`, which M2 record/replay
+/// relies on) that is key order, not insertion order. It is set by Cargo feature
+/// unification, so do not rely on either order.
 pub type Outputs = serde_json::Map<String, Value>;

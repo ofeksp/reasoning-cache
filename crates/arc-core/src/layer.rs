@@ -28,10 +28,22 @@ use crate::value::{Outputs, Value};
 /// assert_eq!(hit.value, &Value::from(12));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Layer {
-    index: FlatIndex<usize>,
+    /// One index row per entry, in the same order (`Hit::position` = entry index;
+    /// entries are never removed).
+    index: FlatIndex<()>,
     entries: Vec<Entry>,
+}
+
+/// Prints only the shape: values and embeddings may be large or sensitive.
+impl std::fmt::Debug for Layer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Layer")
+            .field("dim", &self.dim())
+            .field("len", &self.len())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -66,15 +78,20 @@ impl Layer {
     ///
     /// The layer takes the embedder's dimension. All keys are embedded with a single
     /// batched [`Embedder::embed`] call (none for an empty map), and entries are
-    /// inserted in `map`'s iteration order (key order; see [`Outputs`]).
+    /// inserted in `map`'s iteration order (see [`Outputs`]).
     ///
     /// # Errors
-    /// [`ContextError::Embed`] if the embedder fails, returns the wrong number of
-    /// embeddings, or returns embeddings of a dimension other than its own.
+    /// [`ContextError::Embed`] if the embedder reports dimension 0 (checked before
+    /// embedding), fails, returns the wrong number of embeddings, or returns
+    /// embeddings of a dimension other than the one it reports.
     pub fn from_map(embedder: &dyn Embedder, map: &Outputs) -> Result<Self, ContextError> {
         let mut layer = Self::new(embedder.dim());
         if map.is_empty() {
             return Ok(layer);
+        }
+        // A 0-dim layer accepts no entries; fail before a (possibly paid) call.
+        if layer.dim() == 0 {
+            return Err(EmbedError::InvalidDimension(0).into());
         }
         let keys: Vec<&str> = map.keys().map(String::as_str).collect();
         let embeddings = embedder.embed(&keys)?;
@@ -87,7 +104,7 @@ impl Layer {
         }
         layer.entries.reserve(map.len());
         for ((description, value), embedding) in map.iter().zip(embeddings) {
-            layer.index.insert(layer.entries.len(), embedding)?;
+            layer.index.insert((), embedding)?;
             layer.entries.push(Entry {
                 description: description.clone(),
                 value: value.clone(),
@@ -104,13 +121,22 @@ impl Layer {
     ///
     /// # Errors
     /// [`ContextError::Embed`] if embedding fails or the embedder's dimension differs
-    /// from the layer's. The layer is unchanged on error.
+    /// from the layer's. A reported dimension mismatch is rejected before any embed
+    /// call, also on the overwrite path; vectors whose actual dimension differs from
+    /// the reported one are rejected after embedding. The layer is unchanged on error.
     pub fn store(
         &mut self,
         embedder: &dyn Embedder,
         description: &str,
         value: Value,
     ) -> Result<(), ContextError> {
+        if embedder.dim() != self.dim() {
+            return Err(EmbedError::DimensionMismatch {
+                expected: self.dim(),
+                got: embedder.dim(),
+            }
+            .into());
+        }
         if let Some(entry) = self
             .entries
             .iter_mut()
@@ -120,7 +146,7 @@ impl Layer {
             return Ok(());
         }
         let embedding = embedder.embed_one(description)?;
-        self.index.insert(self.entries.len(), embedding)?;
+        self.index.insert((), embedding)?;
         self.entries.push(Entry {
             description: description.to_owned(),
             value,
@@ -142,7 +168,8 @@ impl Layer {
     ///
     /// # Errors
     /// [`ContextError::Embed`] with [`EmbedError::DimensionMismatch`] if
-    /// `query.dim() != self.dim()`, even when the layer is empty.
+    /// `query.dim() != self.dim()`, even when the layer is empty;
+    /// [`ContextError::Internal`] if the index and entries are out of sync (a bug).
     pub fn load(
         &self,
         query: &Embedding,
@@ -154,10 +181,15 @@ impl Layer {
         if hit.score < min_score || min_score.is_nan() {
             return Ok(None);
         }
-        // Keys are the entry positions; entries are never removed.
-        Ok(self.entries.get(*hit.key).map(|e| LoadHit {
-            description: &e.description,
-            value: &e.value,
+        let entry = self
+            .entries
+            .get(hit.position)
+            .ok_or(ContextError::Internal(
+                "layer index and entries out of sync",
+            ))?;
+        Ok(Some(LoadHit {
+            description: &entry.description,
+            value: &entry.value,
             score: hit.score,
         }))
     }
@@ -458,6 +490,190 @@ mod tests {
                 got: 1
             })
         ));
+    }
+
+    /// Loads `description` back with its own embedding and returns the hit's
+    /// description and value.
+    fn load_own(layer: &Layer, e: &dyn Embedder, description: &str) -> (String, Value) {
+        let hit = layer
+            .load(&e.embed_one(description).unwrap(), 0.99)
+            .unwrap()
+            .unwrap();
+        (hit.description.to_owned(), hit.value.clone())
+    }
+
+    #[test]
+    fn store_built_entries_load_by_own_description() {
+        let e = fake();
+        let entries = [
+            ("the area of the rectangle", json!(20)),
+            ("the number of apples in the basket", json!(12)),
+            ("the colour of the sky", json!("blue")),
+            ("whether the door is open", json!(false)),
+        ];
+        let mut layer = Layer::new(DIM);
+        for (d, v) in &entries {
+            layer.store(&e, d, v.clone()).unwrap();
+        }
+        for (d, v) in &entries {
+            assert_eq!(load_own(&layer, &e, d), ((*d).to_owned(), v.clone()));
+        }
+    }
+
+    #[test]
+    fn overwrite_then_append_stays_in_sync() {
+        let e = fake();
+        let mut layer = Layer::new(DIM);
+        layer
+            .store(&e, "the area of the rectangle", json!(1))
+            .unwrap();
+        layer.store(&e, "the number of apples", json!(2)).unwrap();
+        layer
+            .store(&e, "the area of the rectangle", json!(10))
+            .unwrap();
+        layer.store(&e, "the colour of the sky", json!(3)).unwrap();
+
+        assert_eq!(
+            load_own(&layer, &e, "the colour of the sky"),
+            ("the colour of the sky".to_owned(), json!(3))
+        );
+        assert_eq!(
+            load_own(&layer, &e, "the number of apples"),
+            ("the number of apples".to_owned(), json!(2))
+        );
+        assert_eq!(
+            load_own(&layer, &e, "the area of the rectangle"),
+            ("the area of the rectangle".to_owned(), json!(10))
+        );
+    }
+
+    #[test]
+    fn failed_store_leaves_layer_usable() {
+        let e = FakeEmbedder::new(64).unwrap();
+        let wrong = FakeEmbedder::new(32).unwrap();
+        let mut layer = Layer::new(64);
+        layer
+            .store(&e, "the area of the rectangle", json!(1))
+            .unwrap();
+        assert!(
+            layer
+                .store(&wrong, "the number of apples", json!(2))
+                .is_err()
+        );
+        layer.store(&e, "the colour of the sky", json!(3)).unwrap();
+
+        assert_eq!(layer.len(), 2);
+        assert_eq!(
+            load_own(&layer, &e, "the colour of the sky"),
+            ("the colour of the sky".to_owned(), json!(3))
+        );
+        assert_eq!(
+            load_own(&layer, &e, "the area of the rectangle"),
+            ("the area of the rectangle".to_owned(), json!(1))
+        );
+    }
+
+    #[test]
+    fn wrong_dim_embedder_is_rejected_before_embedding() {
+        let wrong = CountingEmbedder::new(32);
+        let mut layer = Layer::new(64);
+        layer
+            .store(&FakeEmbedder::new(64).unwrap(), "the side", json!(1))
+            .unwrap();
+
+        // New description: rejected without an embed call.
+        let err = layer.store(&wrong, "the area", json!(2)).unwrap_err();
+        assert!(matches!(
+            err,
+            ContextError::Embed(EmbedError::DimensionMismatch {
+                expected: 64,
+                got: 32
+            })
+        ));
+        // Overwrite path: also rejected, value unchanged.
+        let err = layer.store(&wrong, "the side", json!(9)).unwrap_err();
+        assert!(matches!(
+            err,
+            ContextError::Embed(EmbedError::DimensionMismatch {
+                expected: 64,
+                got: 32
+            })
+        ));
+        assert_eq!(wrong.calls(), 0);
+        assert_eq!(layer.get_exact("the side"), Some(&json!(1)));
+        assert_eq!(layer.len(), 1);
+    }
+
+    /// Claims `claimed` dimensions but returns vectors from `inner`.
+    #[derive(Debug)]
+    struct LyingEmbedder {
+        claimed: usize,
+        inner: CountingEmbedder,
+    }
+
+    impl Embedder for LyingEmbedder {
+        fn dim(&self) -> usize {
+            self.claimed
+        }
+        fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
+            self.inner.embed(texts)
+        }
+    }
+
+    #[test]
+    fn lying_embedder_dimension_is_error() {
+        let liar = LyingEmbedder {
+            claimed: 64,
+            inner: CountingEmbedder::new(32),
+        };
+        let map = outputs(&[("a", json!(1)), ("b", json!(2))]);
+        let err = Layer::from_map(&liar, &map).unwrap_err();
+        assert!(matches!(
+            err,
+            ContextError::Embed(EmbedError::DimensionMismatch {
+                expected: 64,
+                got: 32
+            })
+        ));
+
+        let mut layer = Layer::new(64);
+        let err = layer.store(&liar, "a", json!(1)).unwrap_err();
+        assert!(matches!(
+            err,
+            ContextError::Embed(EmbedError::DimensionMismatch {
+                expected: 64,
+                got: 32
+            })
+        ));
+        assert!(layer.is_empty());
+    }
+
+    #[test]
+    fn from_map_rejects_zero_dim_embedder_before_embedding() {
+        let liar = LyingEmbedder {
+            claimed: 0,
+            inner: CountingEmbedder::new(32),
+        };
+        let err = Layer::from_map(&liar, &outputs(&[("a", json!(1))])).unwrap_err();
+        assert!(matches!(
+            err,
+            ContextError::Embed(EmbedError::InvalidDimension(0))
+        ));
+        assert_eq!(liar.inner.calls(), 0);
+    }
+
+    #[test]
+    fn debug_prints_only_shape() {
+        let mut layer = Layer::new(DIM);
+        layer
+            .store(&fake(), "secret description", json!("secret value"))
+            .unwrap();
+        let dbg = format!("{layer:?}");
+        assert!(!dbg.contains("secret"), "Debug leaks data: {dbg}");
+        assert!(
+            dbg.contains(&format!("dim: {DIM}")) && dbg.contains("len: 1"),
+            "{dbg}"
+        );
     }
 
     #[test]
