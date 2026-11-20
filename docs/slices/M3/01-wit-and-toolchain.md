@@ -58,7 +58,9 @@ are WIT host imports; the guest gets no filesystem, network, env, clock or rando
   `exclude = ["guests"]` if cargo complains).
   - `guests/arc-guest`: SDK library. Runs `wit_bindgen::generate!` on `../../wit` with
     `pub_export_macro: true`, re-exports the bindings, and offers thin safe helpers taking and
-    returning `serde_json::Value` (`load`, `store`, `narrate`, `call` for `do`). It must not add
+    returning `serde_json::Value` (`load`, `store`, `narrate`, `call` for `do`), and the
+    `export_function!(path::to::run)` macro that the slice 01b template uses to export a plain
+    `pub fn run() -> Result<(), String>`. It must not add
     behaviour the host doesn't enforce. Deps: `wit-bindgen = "0.63"` (`default-features = false`,
     features `macros`, `realloc`), `serde_json`. Guest crates may contain `unsafe` (wit-bindgen
     glue); the wasm sandbox, not the guest's lints, is the security boundary (D28).

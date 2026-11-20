@@ -4,15 +4,16 @@ D5 is decided (user, 2026-11-20): cache functions are `wasm32-wasip2` components
 `wasmtime`. M3 builds the host and runs a **hand-written** cache end to end. Decisions
 D25–D31 in `docs/ARCHITECTURE.md` belong to M3.
 
-Order: 01 → 02 → 03 → (04 ∥ 05) → 06 (06 waits for M2 slice 04 on `main`).
+Order: 01 → (01b ∥ 02) → 03 → (04 ∥ 05) → 06; 05 also needs 01b (06 waits for M2 slice 04 on `main`).
 
 | # | Slice | Depends on | Security review |
 |---|---|---|---|
 | 01 | [WIT, guest toolchain, host skeleton](01-wit-and-toolchain.md) | – | yes (import allowlist) |
+| 01b | [Generated-source build gate](01b-source-gate.md) | 01 | yes (**explicit sign-off**: build-time host access) |
 | 02 | [Sandboxed invocation: load/store/narrate + limits](02-sandboxed-invocation.md) | 01 | yes (fuel, epoch, memory, WASI) |
 | 03 | [`do`, function registry, outputs](03-do-and-registry.md) | 02 | yes (frame isolation, depth) |
 | 04 | [LLM and tool primitives behind a host trait](04-llm-primitives.md) | 02 | yes (model output into the host) |
-| 05 | [Hand-written GSM8K cache, e2e](05-gsm8k-cache-e2e.md) | 03 | yes (sign-off on the whole sandbox) |
+| 05 | [Hand-written GSM8K cache, e2e](05-gsm8k-cache-e2e.md) | 01b, 03 | yes (sign-off on the whole sandbox) |
 | 06 | [arc-llm adapter for the primitives](06-arc-llm-adapter.md) | 04, M2/04 | yes (paid path through the guard) |
 
 Every slice: `reviewer-spec` runs on a **different model** than the implementer (Sonnet for
@@ -23,8 +24,10 @@ spec when the implementer is Opus), `reviewer-security` is mandatory, plus `revi
 - `wasmtime = "=50.0.3"`, `default-features = false`, features
   `runtime, cranelift, component-model, std`: 117 crates, `cargo deny check` (0.22.0, this
   repo's unchanged `deny.toml`) → `advisories ok, bans ok, licenses ok, sources ok`. Only
-  `multiple-versions` warnings. CI runs cargo-deny 0.21.0; the specs PR does not touch deps,
-  slice 01's CI is the authoritative check.
+  `multiple-versions` warnings. Re-run with **cargo-deny 0.21.0 (CI's version)** on the host
+  probe plus `syn = 2.0.119` (`full, visit, parsing`), `proc-macro2`, `tempfile` (slice 01b):
+  `advisories ok, bans ok, licenses ok, sources ok`. Same result for the guest probe
+  (wit-bindgen 0.63 + serde_json). `deny.toml` unchanged in both.
 - Guest: `wit-bindgen = "0.63"` (`default-features = false`, `macros`, `realloc`) +
   `serde_json`, `cdylib`, `wasm32-wasip2`, release + `panic = "abort"` + LTO: 125 KB
   component, 0.6 s incremental build, `cargo deny` clean.
