@@ -40,8 +40,11 @@ impl Reservation {
   estimate, cap_usd }` if `spent + estimate > cap`. Otherwise append a `reserve` line and
   return. Refusal appends nothing (or a `refused` line; either is fine, document which).
 - **Settle**: append `settle` line `{reservation_id, actual_cost, per_model breakdown, usage,
-  served_model, stop_reason}`. `settle_failed`: append `release` with cost 0 for errors
-  where nothing was billed (HTTP 4xx/5xx, network before response). A `Reservation` dropped
+  served_model, stop_reason}`. `settle_failed`: append `release` with cost 0 **only** when
+  the request provably was not processed: an HTTP error status (4xx/5xx with an API error
+  body) or `TransportError::Network { sent: false, .. }` (DNS/connect/TLS before the body was
+  sent). Any error with `sent: true` (timeout, connection drop after send) or `Decode` of a
+  2xx leaves the reservation **open**, counted at its estimate (manager amendment, D18). A `Reservation` dropped
   without settling stays counted at its estimate (log nothing; it's conservative).
 - If actual > estimate (should be impossible), record actual and return
   `BudgetError::EstimateExceeded` *after* recording, so the bug is visible.
@@ -69,6 +72,8 @@ impl Reservation {
 - [ ] Two guards on one ledger, cap fits exactly one call, concurrent reserve → exactly one
       succeeds.
 - [ ] `report()` gives cost per role for the run.
+- [ ] `settle_failed` with `Network { sent: true }` keeps the reservation counted at its
+      estimate; with `sent: false` or an API error status it is released.
 
 ## Tests to add first
 - `arc_llm::budget::tests::refuses_over_run_cap_without_writing`
@@ -80,6 +85,8 @@ impl Reservation {
 - `arc_llm::budget::tests::corrupt_ledger_fails_closed`
 - `arc_llm::budget::tests::concurrent_guards_share_cap`
 - `arc_llm::budget::tests::report_groups_by_role`
+- `arc_llm::budget::tests::timeout_after_send_stays_reserved`
+- `arc_llm::budget::tests::connect_failure_before_send_is_released`
 
 ## Out of scope
 - Calling the API (slice 04 wires the guard into the client). Ledger rotation/compaction.

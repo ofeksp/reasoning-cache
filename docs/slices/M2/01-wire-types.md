@@ -73,7 +73,7 @@ pub trait Transport: sealed::Sealed + Send + Sync + std::fmt::Debug {
 }
 ```
 `TransportError` (thiserror): `Api { status: u16, error_type, message, request_id, retry_after: Option<Duration> }`,
-`Network(String)`, `Decode(String)`, `ReplayMiss { key: String }`, `Io(String)`. No `reqwest`
+`Network { message: String, sent: bool }` (`sent` = the request may have reached the API: false only for DNS/connect/TLS failures before the body was written; timeouts and drops after that are `sent: true`), `Decode(String)`, `ReplayMiss { key: String }`, `Io(String)`. No `reqwest`
 types in the public error. Async runtime: none needed in this slice (boxed future, D7).
 
 Deps: `serde` (derive), `serde_json`, `thiserror` in root `[workspace.dependencies]`

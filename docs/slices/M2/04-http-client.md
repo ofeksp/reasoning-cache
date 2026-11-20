@@ -77,7 +77,9 @@ impl LlmClient {
       a fallback response with `iterations` is settled per iteration model.
 - [ ] 400/401 → `TransportError::Api` with status/type/request_id, reservation released;
       429 with `retry-after` retried then succeeds; 429 without it not retried.
-- [ ] Network timeout after send → reservation remains counted.
+- [ ] Network timeout after send → `Network { sent: true }` → reservation remains counted;
+      connect failure → `sent: false` → released.
+- [ ] A refused reservation makes zero transport calls (in-crate counting paid transport).
 - [ ] `ANTHROPIC_BASE_URL=http://example.com` rejected; `Debug`/errors never contain the key
       (test with a sentinel key value).
 - [ ] `live_from_env` without `ARC_LIVE=1`, without key, or without `ARC_BUDGET_USD` → error.
@@ -87,6 +89,8 @@ impl LlmClient {
 ## Tests to add first
 - `arc_llm::client::tests::guard_refuses_before_any_http_request` (integration test file
   `crates/arc-llm/tests/guard_http.rs` is fine)
+- `arc_llm::client::tests::refused_reservation_makes_zero_transport_calls` (`FakeTransport`-style
+  counting transport marked paid, test-only inside the crate: call counter stays 0)
 - `arc_llm::client::tests::monthly_cap_refuses_before_http`
 - `arc_llm::client::tests::sends_documented_headers_and_settles`
 - `arc_llm::client::tests::refusal_is_ok_and_priced_at_served_model`
