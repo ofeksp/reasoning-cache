@@ -33,6 +33,7 @@ thiserror = "2"
 # Used instead of `tokenizers`: 0.23 pulls in `paste` (RUSTSEC-2024-0436) and the 1.0 RC
 # pulls in `fxhash` (RUSTSEC-2025-0057), both unmaintained. No network (`web` is off).
 kitoken = { version = "0.11.1", default-features = false, features = ["std", "convert-tokenizers", "normalization", "regex-unicode"] }
+toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
