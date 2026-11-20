@@ -69,3 +69,9 @@ the orchestration. Sources for that review:
 - **(M3 lead, 01b) Short reviewer summaries kept the lead small.** Reviewers posted full reports as PR
   comments and returned summaries of about 15 lines. The whole slice (2 rounds, 4 reviewers, 3 CI
   fixes) stayed well within one lead session.
+- **Finished leads keep waking up (2026-11-20).** Late notifications from reviewer subagents that
+  finished long ago wake lead sessions after their slice merged (M1, M2 and M3/01b leads all did).
+  Each wake-up is a turn, so the app refuses to archive the session while it runs, and the lead
+  reports "waiting on the user" with stale state (the M1 lead still said M3 waited on D5). Ideas
+  for the review: leads end with no reviewer still running, archive right after "ready to
+  rotate", or the user turns on auto-archive when a session's PR closes.
