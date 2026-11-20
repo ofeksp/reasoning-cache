@@ -21,7 +21,7 @@ mod layer;
 mod registry;
 mod value;
 
-pub use context::{Context, ContextConfig, Loaded};
+pub use context::{Context, ContextConfig, Frame, Loaded};
 pub use error::ContextError;
 pub use layer::{Layer, LoadHit};
 pub use registry::{DescriptionRegistry, RegistryError, Resolved};
