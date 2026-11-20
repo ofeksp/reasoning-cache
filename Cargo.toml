@@ -19,11 +19,15 @@ arc-llm = { path = "crates/arc-llm" }
 # ONNX Runtime bindings. Only prereleases of 2.x exist. `load-dynamic`: nothing is
 # downloaded or linked at build time; the runtime dylib is loaded at run time (D3 notes).
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-22"] }
-sha2 = { version = "0.11", default-features = false }
 # Safe `getuid` for the ONNX Runtime dylib ownership check (Unix only).
 rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
+hex = "0.4.3"
+pollster = "1.0.3"
+secrecy = "0.10.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11.1"
+tempfile = "3.27.0"
 thiserror = "2"
 # Pure-Rust tokenizer that reads Hugging Face `tokenizer.json` (`convert-tokenizers`).
 # Used instead of `tokenizers`: 0.23 pulls in `paste` (RUSTSEC-2024-0436) and the 1.0 RC
