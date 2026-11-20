@@ -427,3 +427,53 @@ fn paraphrases_closer_than_unrelated() {
     // A second load in the same process reuses the ONNX Runtime environment.
     assert_eq!(real_model().embed_one("x").unwrap().dim(), e.dim());
 }
+
+/// Token ids for the official `google/embeddinggemma-2` `tokenizer.json` (HF commit
+/// f9972ac22e696a105c482202646979e33e4b5a1e), checked against Python `tokenizers`
+/// 0.23.3 `encode(text, add_special_tokens=True)`. The last case deliberately differs:
+/// Hugging Face turns a literal `<eos>` in the text into the control token (`[2, 1, 1]`);
+/// we encode it as plain text (D3 notes).
+#[test]
+#[ignore = "needs models/embeddinggemma-2/tokenizer.json"]
+#[allow(clippy::unreadable_literal)] // token ids, copied verbatim from the reference
+fn golden_ids_match_reference_tokenizer() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let sums = std::fs::read_to_string(root.join("config/embeddinggemma-2.sha256")).unwrap();
+    assert!(sums.contains(&format!("{TOKENIZER_SHA256}  {TOKENIZER_FILE}")));
+    let bytes = std::fs::read(root.join("models/embeddinggemma-2").join(TOKENIZER_FILE)).unwrap();
+    assert_eq!(load::sha256_hex(&bytes), TOKENIZER_SHA256);
+    let t = TextTokenizer::from_json(&bytes, 2048).unwrap();
+    let cases: [(&str, &[i64]); 5] = [
+        (
+            "The quick brown fox jumps over the lazy dog.",
+            &[
+                2, 818, 3823, 8864, 37423, 38167, 1024, 506, 31770, 4799, 236761, 1,
+            ],
+        ),
+        (
+            "Natalia sold clips to 48 of her friends in April, and then she sold half as many \
+             clips in May. How many clips did Natalia sell altogether in April and May?",
+            &[
+                2, 91516, 722, 5463, 35381, 531, 236743, 236812, 236828, 529, 1116, 4690, 528,
+                5365, 236764, 532, 1299, 1304, 5463, 3746, 618, 1551, 35381, 528, 3353, 236761,
+                2088, 1551, 35381, 1602, 123807, 6739, 29654, 528, 5365, 532, 3353, 236881, 1,
+            ],
+        ),
+        (
+            "Emoji test 😀🚀👍🏽 and flags 🇮🇱",
+            &[
+                2, 127268, 1594, 163543, 242015, 240493, 242713, 532, 22680, 236743, 244178,
+                247177, 1,
+            ],
+        ),
+        ("", &[2, 1]),
+        ("<eos>", &[2, 236820, 211827, 236813, 1]),
+    ];
+    for (text, want) in cases {
+        let got = t.tokenize(&[text.to_owned()]).unwrap();
+        assert_eq!(got.ids, want, "{text:?}");
+    }
+}
+
+/// SHA-256 of that `tokenizer.json` (also pinned in `config/embeddinggemma-2.sha256`).
+const TOKENIZER_SHA256: &str = "4d777ef5bdc1aa36227abdfb77c3e49e7b9c892d16e1b6bda41c393504828be4";

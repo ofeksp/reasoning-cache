@@ -8,6 +8,7 @@
 # then moved into place, so a failed or tampered download never reaches models/.
 #
 # Environment:
+#   (tokenizer.json always comes from google/embeddinggemma-2 at a pinned commit.)
 #   ARC_GEMMA_REPO      Hugging Face repo with the ONNX export, `owner/name`.
 #                       Default (UNVERIFIED, check it exists before first use):
 #                       onnx-community/embeddinggemma-2-ONNX
@@ -29,8 +30,13 @@ repo="${ARC_GEMMA_REPO:-onnx-community/embeddinggemma-2-ONNX}"
 dest="${ARC_GEMMA_DIR:-models/embeddinggemma-2}"
 sums="config/embeddinggemma-2.sha256"
 
-# Remote path -> local file name. model.onnx_data is optional unless it is pinned.
-files=("onnx/model.onnx:model.onnx" "onnx/model.onnx_data:model.onnx_data" "tokenizer.json:tokenizer.json")
+# The tokenizer comes from the official repo at a pinned commit (verified against the
+# reference `tokenizers`, PR #14); the ONNX export from ARC_GEMMA_REPO.
+tok_repo="google/embeddinggemma-2"
+tok_rev="f9972ac22e696a105c482202646979e33e4b5a1e"
+
+# source:remote path:local file name. model.onnx_data is optional unless it is pinned.
+files=("onnx:onnx/model.onnx:model.onnx" "onnx:onnx/model.onnx_data:model.onnx_data" "tok:tokenizer.json:tokenizer.json")
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
@@ -71,10 +77,11 @@ trap 'rm -rf "$tmp"' EXIT
 unpinned=0
 fetched=()
 for entry in "${files[@]}"; do
-  remote="${entry%%:*}"; name="${entry##*:}"
+  IFS=: read -r source remote name <<<"$entry"
+  if [[ "$source" == tok ]]; then base="${tok_repo}/resolve/${tok_rev}"; else base="${repo}/resolve/${rev}"; fi
   want="$(pinned "$name")"
   say "Downloading ${remote}"
-  if ! fetch "https://huggingface.co/${repo}/resolve/${rev}/${remote}" "${tmp}/${name}"; then
+  if ! fetch "https://huggingface.co/${base}/${remote}" "${tmp}/${name}"; then
     if [[ "$name" == model.onnx_data && ! "$want" =~ ^[0-9a-f]{64}$ ]]; then
       say "no ${remote} in ${repo} (weights inline)"; rm -f "${tmp}/${name}"; continue
     fi

@@ -97,8 +97,10 @@ reuse-by-meaning property.
   (RUSTSEC-2025-0057), both unmaintained. `kitoken` does not insert the post-processor's
   special tokens (and for a pair template only exposes sub-sequence positions), so
   `arc-embed` reads the `single` template and the pad token from the JSON itself; an
-  unsupported post-processor is an error. Special-token strings in user text are
-  encoded as plain text.
+  unsupported post-processor is an error. Special-token strings in user text (e.g. a
+  literal `<eos>`) are encoded as plain text, unlike Hugging Face `tokenizers`, which
+  turns them into control tokens; otherwise ids match the reference on the official
+  `tokenizer.json` (19/21 cases in PR #14, the 2 differences being exactly this).
 - Weights are fetched explicitly by `scripts/fetch-model.sh` into `models/` (gitignored),
   never by the library. Never commit them.
 - D21 sources: EmbeddingGemma 2 model card (<https://ai.google.dev/gemma/docs/embeddinggemma/model_card_2>):
