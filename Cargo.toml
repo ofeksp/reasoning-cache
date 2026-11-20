@@ -19,10 +19,12 @@ arc-llm = { path = "crates/arc-llm" }
 # ONNX Runtime bindings. Only prereleases of 2.x exist. `load-dynamic`: nothing is
 # downloaded or linked at build time; the runtime dylib is loaded at run time (D3 notes).
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-22"] }
-# Safe `getuid` for the ONNX Runtime dylib ownership check (Unix only).
-rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
+# Safe `getuid` / `geteuid` and `O_NOFOLLOW`: ONNX Runtime dylib and budget ledger ownership
+# checks (Unix only).
+rustix = { version = "1.1", default-features = false, features = ["fs", "process", "std"] }
+dirs = "7.0.0"
 hex = "0.4.3"
-jiff = { version = "0.2.43", default-features = false, features = ["std"] }
+jiff = { version = "0.2.43", default-features = false, features = ["serde", "std"] }
 pollster = "1.0.3"
 secrecy = "0.10.3"
 serde = { version = "1", features = ["derive"] }

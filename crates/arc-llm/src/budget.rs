@@ -1,20 +1,34 @@
-//! The budget guard: the single money gate for paid API calls (spec M2/03; D18,
+//! The budget guard: the single money gate for paid API calls (spec M2/03; D18, D32,
 //! `docs/ARCHITECTURE.md#budget-guard-m2`).
 //!
-//! Before a call, [`BudgetGuard::reserve`] holds the request's maximum cost
+//! Before a call, the guard reserves the request's maximum cost
 //! ([`PriceTable::max_cost`], D14) and refuses it if the per-run or monthly cap would be
-//! exceeded. After the call, the [`Reservation`] is settled at the actual cost, released at 0
+//! exceeded. After the call, the reservation is settled at the actual cost, released at 0
 //! when the request provably was not processed, or left open (counted at its estimate).
-//! Every step is appended to a JSONL ledger under an OS file lock before it takes effect,
-//! so a crash mid-call still counts and concurrent processes share the caps. Feeds the
-//! paper's per-role cost reporting (Build× / Savings×, §3.4) through [`RunReport`].
+//! Every step is appended to one per-user JSONL ledger under an OS file lock before it
+//! takes effect, so a crash mid-call still counts and concurrent processes (and worktrees)
+//! share the caps. Feeds the paper's per-role cost reporting (Build× / Savings×, §3.4)
+//! through [`RunReport`].
+//!
+//! Reserving and settling are crate-private: the only public paid path is the guarded
+//! client (slice 04), and a cost comes only from an actual response or transport error.
+// Slice 04's `LlmClient` is the only caller of `reserve` / settle outside tests.
+#![cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "reserve/settle are called only by slice 04's LlmClient"
+    )
+)]
 
 mod ledger;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -27,24 +41,29 @@ use ledger::{Kind, Ledger, Line};
 
 /// Per-run cap in dollars. Required: there is no library default (D18).
 pub const BUDGET_ENV: &str = "ARC_BUDGET_USD";
-/// Monthly cap in dollars over all runs; default 200.
+/// Monthly cap in dollars over all runs; default and hard ceiling 200.
 pub const MONTHLY_ENV: &str = "ARC_MONTHLY_BUDGET_USD";
-/// Ledger file; default `runs/ledger.jsonl`.
+/// Ledger file, an absolute path; default: per-user state directory (D18).
 pub const LEDGER_ENV: &str = "ARC_LEDGER_PATH";
-/// Run id; default: UTC timestamp and process id.
+/// Run id; default: UTC timestamp and process id, fixed once per process.
 pub const RUN_ID_ENV: &str = "ARC_RUN_ID";
-const DEFAULT_MONTHLY: MicroUsd = MicroUsd(200_000_000);
-const DEFAULT_LEDGER: &str = "runs/ledger.jsonl";
+/// Seconds to wait for the ledger lock; default 30.
+pub const LOCK_TIMEOUT_ENV: &str = "ARC_LEDGER_LOCK_TIMEOUT_SECS";
+/// Largest allowed monthly cap ($200, CLAUDE.md "Budget"). Raising it is a code change.
+pub const MONTHLY_CEILING: MicroUsd = MicroUsd(200_000_000);
+const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest model name or flag value written to the ledger.
+const MAX_NAME: usize = 128;
+/// Written in place of a response string that is too long or has unexpected characters.
+const INVALID: &str = "<invalid>";
 
 /// Source of the current time (injected so tests can cross a month boundary).
-pub trait Clock: Send + Sync + fmt::Debug {
-    /// Now.
+pub(crate) trait Clock: Send + Sync + fmt::Debug {
     fn now(&self) -> Timestamp;
 }
 
-/// The system clock.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SystemClock;
+#[derive(Debug, Clone, Copy)]
+struct SystemClock;
 
 impl Clock for SystemClock {
     fn now(&self) -> Timestamp {
@@ -52,39 +71,91 @@ impl Clock for SystemClock {
     }
 }
 
-/// Caps, ledger location and run id.
+/// Caps, ledger location, run id and lock deadline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BudgetConfig {
     /// Most this run may spend (`ARC_BUDGET_USD`).
     pub run_cap: MicroUsd,
     /// Most all runs together may spend in one UTC calendar month (`ARC_MONTHLY_BUDGET_USD`).
     pub monthly_cap: MicroUsd,
-    /// The ledger file (`ARC_LEDGER_PATH`).
+    /// The ledger file, absolute (`ARC_LEDGER_PATH`).
     pub ledger_path: PathBuf,
     /// This run's id (`ARC_RUN_ID`).
     pub run_id: String,
+    /// Longest wait for the ledger lock (`ARC_LEDGER_LOCK_TIMEOUT_SECS`).
+    pub lock_timeout: Duration,
 }
 
 impl BudgetConfig {
-    /// Read the `ARC_*` budget variables through `lookup` (pass `|k| std::env::var(k).ok()`).
-    /// Blank values count as unset. Fails without `ARC_BUDGET_USD` or on a malformed amount.
+    /// Read the budget variables through `lookup` (pass `|k| std::env::var(k).ok()`).
+    /// Blank values count as unset. Fails without `ARC_BUDGET_USD`, on a malformed value, on a
+    /// monthly cap above [`MONTHLY_CEILING`], or on a relative `ARC_LEDGER_PATH`.
     pub fn from_env(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, BudgetError> {
         let get = |k: &str| lookup(k).filter(|v| !v.trim().is_empty());
         let run_cap = parse_usd(BUDGET_ENV, &get(BUDGET_ENV).ok_or(BudgetError::NoRunCap)?)?;
         let monthly_cap = match get(MONTHLY_ENV) {
             Some(v) => parse_usd(MONTHLY_ENV, &v)?,
-            None => DEFAULT_MONTHLY,
+            None => MONTHLY_CEILING,
         };
+        if monthly_cap > MONTHLY_CEILING {
+            return Err(BudgetError::InvalidEnv {
+                var: MONTHLY_ENV,
+                value: monthly_cap.to_string(),
+                reason: format!(
+                    "above the hard ceiling of {MONTHLY_CEILING}/month; raising the ceiling \
+                     needs a code change and the user's OK"
+                ),
+            });
+        }
+        let ledger_path = match get(LEDGER_ENV) {
+            Some(p) if PathBuf::from(&p).is_absolute() => PathBuf::from(p),
+            Some(p) => {
+                let reason = "must be an absolute path".to_owned();
+                return Err(BudgetError::InvalidEnv {
+                    var: LEDGER_ENV,
+                    value: p,
+                    reason,
+                });
+            }
+            None => default_ledger_path().ok_or(BudgetError::NoLedgerDir)?,
+        };
+        let lock_timeout = match get(LOCK_TIMEOUT_ENV) {
+            Some(v) => {
+                Duration::from_secs(v.trim().parse().map_err(|_| BudgetError::InvalidEnv {
+                    var: LOCK_TIMEOUT_ENV,
+                    reason: "expected whole seconds".to_owned(),
+                    value: v,
+                })?)
+            }
+            None => DEFAULT_LOCK_TIMEOUT,
+        };
+        let run_id = get(RUN_ID_ENV).unwrap_or_else(default_run_id);
         Ok(Self {
             run_cap,
             monthly_cap,
-            ledger_path: get(LEDGER_ENV).map_or_else(|| DEFAULT_LEDGER.into(), PathBuf::from),
-            run_id: get(RUN_ID_ENV).unwrap_or_else(|| {
-                let now = Timestamp::now().strftime("%Y%m%dT%H%M%SZ");
-                format!("{now}-{}", std::process::id())
-            }),
+            ledger_path,
+            run_id,
+            lock_timeout,
         })
     }
+}
+
+/// `<state dir>/reasoning-cache/ledger.jsonl`: `$XDG_STATE_HOME` or `~/.local/state` on
+/// Linux, `~/Library/Application Support` on macOS (which has no state dir).
+pub fn default_ledger_path() -> Option<PathBuf> {
+    let dir = dirs::state_dir().or_else(dirs::data_dir)?;
+    Some(dir.join("reasoning-cache").join("ledger.jsonl"))
+}
+
+/// Generated once per process, so every guard built in it shares one run cap.
+fn default_run_id() -> String {
+    static RUN_ID: OnceLock<String> = OnceLock::new();
+    RUN_ID
+        .get_or_init(|| {
+            let now = Timestamp::now().strftime("%Y%m%dT%H%M%SZ");
+            format!("{now}-{}", std::process::id())
+        })
+        .clone()
 }
 
 /// Dollars (`5`, `0.25`, at most 6 decimals) to micro-dollars, exactly.
@@ -108,6 +179,22 @@ fn parse_usd(var: &'static str, value: &str) -> Result<MicroUsd, BudgetError> {
         .and_then(|w| w.checked_add(frac))
         .map(MicroUsd)
         .ok_or_else(too_large)
+}
+
+/// `s` if it is a plausible model name or flag value, else [`INVALID`].
+fn clean(s: &str) -> String {
+    let ok = |b: u8| b.is_ascii_alphanumeric() || b"._:@-".contains(&b);
+    if !s.is_empty() && s.len() <= MAX_NAME && s.bytes().all(ok) {
+        s.to_owned()
+    } else {
+        INVALID.to_owned()
+    }
+}
+
+/// A `field=value` flag with both sides cleaned.
+fn clean_flag(s: &str) -> String {
+    s.split_once('=')
+        .map_or_else(|| clean(s), |(f, v)| format!("{}={}", clean(f), clean(v)))
 }
 
 /// Which cap refused a call.
@@ -134,7 +221,7 @@ pub enum BudgetError {
     /// `ARC_BUDGET_USD` is not set (D18).
     #[error("{BUDGET_ENV} is not set: a per-run budget cap is required for paid calls")]
     NoRunCap,
-    /// A budget variable is malformed.
+    /// A budget variable is malformed or out of bounds.
     #[error("invalid {var}={value:?}: {reason}")]
     InvalidEnv {
         /// Variable name.
@@ -144,6 +231,11 @@ pub enum BudgetError {
         /// What is wrong.
         reason: String,
     },
+    /// No per-user state directory, and `ARC_LEDGER_PATH` is not set.
+    #[error(
+        "no per-user state directory for the budget ledger: set {LEDGER_ENV} to an absolute path"
+    )]
+    NoLedgerDir,
     /// The request could not be priced (e.g. a model missing from the price table).
     #[error("cannot price the request")]
     Pricing(#[from] PricingError),
@@ -169,7 +261,23 @@ pub enum BudgetError {
         /// What is wrong.
         reason: String,
     },
-    /// The ledger could not be read or written.
+    /// The ledger file is not safe to trust (owner, permissions or type).
+    #[error("refusing budget ledger {}: {reason}", path.display())]
+    UnsafeLedger {
+        /// Ledger file.
+        path: PathBuf,
+        /// What is wrong.
+        reason: &'static str,
+    },
+    /// Another process held the ledger lock for longer than the deadline.
+    #[error("budget ledger {} still locked after {waited:?}", path.display())]
+    LockTimeout {
+        /// Ledger file.
+        path: PathBuf,
+        /// How long we waited.
+        waited: Duration,
+    },
+    /// The ledger could not be read or written (a symlinked ledger fails here too).
     #[error("budget ledger {}", path.display())]
     Io {
         /// Ledger file.
@@ -178,19 +286,20 @@ pub enum BudgetError {
         source: std::io::Error,
     },
     /// Settled (already recorded), but priced with an unknown model or a non-standard
-    /// modifier. The run must stop.
+    /// modifier. The guard has no latch: the client must stop the run.
     #[error(
         "call cost {cost} is flagged: unknown models {unknown_models:?}, non-standard {nonstandard:?}"
     )]
     Flagged {
-        /// Models missing from the price table (priced at the dearest rates).
+        /// Models missing from the price table (priced at the dearest rates), cleaned.
         unknown_models: Vec<String>,
-        /// Non-standard `field=value` modifiers.
+        /// Non-standard `field=value` modifiers, cleaned.
         nonstandard: Vec<String>,
         /// The recorded cost.
         cost: MicroUsd,
     },
-    /// Settled (already recorded) above its estimate: a bug in the estimate. The run must stop.
+    /// Settled (already recorded) above its estimate: a bug in the estimate. The client
+    /// must stop the run.
     #[error("call cost {cost} exceeded its estimate {estimate}")]
     EstimateExceeded {
         /// The reserved estimate.
@@ -199,13 +308,20 @@ pub enum BudgetError {
         cost: MicroUsd,
     },
     /// A 2xx body could not be decoded. If `settled`, its usage was still read and recorded;
-    /// otherwise the reservation stays open at its estimate.
-    #[error("undecodable response (cost {})", if *settled { "recorded" } else { "held at estimate" })]
+    /// otherwise the reservation stays open at its estimate. `settle_error` is the error from
+    /// settling from the usage, if any (e.g. `Flagged`, or a ledger write failure).
+    #[error(
+        "undecodable response (cost {}){}",
+        if *settled { "recorded" } else { "held at estimate" },
+        settle_error.as_ref().map_or_else(String::new, |e| format!("; settling it: {e}"))
+    )]
     Undecodable {
         /// The decode error.
         source: TransportError,
-        /// Whether the call was settled from its usage.
+        /// Whether the call's cost is in the ledger.
         settled: bool,
+        /// Error from settling from the usage.
+        settle_error: Option<Box<BudgetError>>,
     },
 }
 
@@ -214,19 +330,55 @@ struct Inner {
     config: BudgetConfig,
     prices: Arc<PriceTable>,
     clock: Arc<dyn Clock>,
-    /// In-process refusal counts, by [`Role::ALL`] position (not in the ledger).
+    /// In-process refusal counts, by [`Role::index`] (not in the ledger).
     refusals: [AtomicU32; 5],
 }
 
 /// The single money gate. Cheap to clone; clones share the refusal counts.
+///
+/// Build it with [`BudgetGuard::from_env`]; read spend with [`BudgetGuard::report`].
+/// Reserving and settling are crate-private (the guarded client is the only paid path).
+/// Every operation **blocks** on a file lock (up to `lock_timeout`) and an fsync: from
+/// async code, call it through `spawn_blocking`.
+///
+/// ```no_run
+/// let guard = arc_llm::BudgetGuard::from_env(|k| std::env::var(k).ok())?;
+/// println!("{}", guard.report()?);
+/// # Ok::<(), arc_llm::BudgetError>(())
+/// ```
+/// Code outside the crate cannot reserve:
+/// ```compile_fail,E0624
+/// # let guard = arc_llm::BudgetGuard::from_env(|_| None).unwrap();
+/// # let req: arc_llm::wire::MessagesRequest = todo!();
+/// let reservation = guard.reserve(arc_llm::Role::Source, &req);
+/// ```
+/// cannot name a reservation to settle it, at any cost:
+/// ```compile_fail,E0603
+/// fn settle(r: arc_llm::budget::Reservation, s: &arc_llm::wire::ServedUsage) {
+///     let _ = r.settle(s);
+/// }
+/// ```
+/// and cannot build a guard around its own config, prices or clock:
+/// ```compile_fail,E0624
+/// let guard = arc_llm::BudgetGuard::new(todo!(), todo!(), todo!());
+/// ```
 #[derive(Debug, Clone)]
 pub struct BudgetGuard {
     inner: Arc<Inner>,
 }
 
+const _: fn() = || {
+    fn ok<T: Send + 'static>() {}
+    ok::<Reservation>();
+    ok::<BudgetGuard>();
+};
+
 impl BudgetGuard {
-    /// A guard with explicit configuration, prices and clock.
-    pub fn new(config: BudgetConfig, prices: Arc<PriceTable>, clock: Arc<dyn Clock>) -> Self {
+    pub(crate) fn new(
+        config: BudgetConfig,
+        prices: Arc<PriceTable>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         let refusals = Default::default();
         Self {
             inner: Arc::new(Inner {
@@ -239,7 +391,7 @@ impl BudgetGuard {
     }
 
     /// [`BudgetConfig::from_env`] and [`PriceTable::from_env`] on the system clock. Fails
-    /// without `ARC_BUDGET_USD`.
+    /// without `ARC_BUDGET_USD` (D18). Touches no file.
     pub fn from_env(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, BudgetError> {
         let config = BudgetConfig::from_env(&lookup)?;
         let prices = Arc::new(PriceTable::from_env(&lookup)?);
@@ -258,11 +410,16 @@ impl BudgetGuard {
     /// with [`BudgetError::WouldExceed`] if it would push this run's spend past the run cap,
     /// or the spend of the current UTC calendar month (all runs; reservations dated in a
     /// later month count too) past the monthly cap. Otherwise a `reserve` line is written
-    /// and synced. Every error, refusals included, writes nothing.
-    pub fn reserve(&self, role: Role, req: &MessagesRequest) -> Result<Reservation, BudgetError> {
+    /// and synced. Every error leaves the ledger as it was (a failed append is truncated
+    /// away; D32).
+    pub(crate) fn reserve(
+        &self,
+        role: Role,
+        req: &MessagesRequest,
+    ) -> Result<Reservation, BudgetError> {
         let estimate = self.inner.prices.max_cost(req)?;
         let cfg = &self.inner.config;
-        let mut ledger = Ledger::exclusive(&cfg.ledger_path)?;
+        let mut ledger = Ledger::exclusive(&cfg.ledger_path, cfg.lock_timeout)?;
         let entries = ledger.entries()?;
         let now = self.inner.clock.now();
         let month = month_of(now);
@@ -279,7 +436,7 @@ impl BudgetGuard {
         ];
         for (cap, spent, limit) in checks {
             if spent + estimate > limit {
-                self.inner.refusals[role_index(role)].fetch_add(1, Ordering::Relaxed);
+                self.inner.refusals[role.index()].fetch_add(1, Ordering::Relaxed);
                 return Err(BudgetError::WouldExceed {
                     cap,
                     spent,
@@ -289,7 +446,14 @@ impl BudgetGuard {
             }
         }
         let id = format!("r{}", entries.len() + 1);
-        let mut line = Line::new(Kind::Reserve, now, &id, &cfg.run_id, role, &req.model);
+        let mut line = Line::new(
+            Kind::Reserve,
+            now,
+            &id,
+            &cfg.run_id,
+            role,
+            clean(&req.model),
+        );
         line.estimate_micro_usd = Some(estimate.0);
         ledger.append(&line)?;
         Ok(Reservation {
@@ -302,10 +466,10 @@ impl BudgetGuard {
     }
 
     /// Calls, refusals, open reservations and cost per role for this run id, from the
-    /// ledger (refusals: this guard and its clones only).
+    /// ledger (refusals: this guard and its clones only). Creates nothing.
     pub fn report(&self) -> Result<RunReport, BudgetError> {
         let cfg = &self.inner.config;
-        let entries = match Ledger::shared(&cfg.ledger_path)? {
+        let entries = match Ledger::shared(&cfg.ledger_path, cfg.lock_timeout)? {
             Some(mut ledger) => ledger.entries()?,
             None => Vec::new(),
         };
@@ -320,7 +484,7 @@ impl BudgetGuard {
             stats.refusals = refused.load(Ordering::Relaxed);
         }
         for e in entries.iter().filter(|e| e.run_id == cfg.run_id) {
-            let s = &mut roles[role_index(e.role)];
+            let s = &mut roles[e.role.index()];
             s.calls = s.calls.saturating_add(1);
             s.open = s.open.saturating_add(u32::from(e.open));
             s.cost = s.cost + e.amount;
@@ -338,15 +502,11 @@ fn month_of(ts: Timestamp) -> (i16, i8) {
     (d.year(), d.month())
 }
 
-fn role_index(role: Role) -> usize {
-    Role::ALL.iter().position(|r| *r == role).unwrap_or(0)
-}
-
 /// A held estimate. Settle it with the response, or [`Reservation::settle_failed`] on a
 /// transport error. Dropped unsettled, it stays counted at its estimate (conservative).
 #[must_use = "an unsettled reservation stays counted at its full estimate"]
 #[derive(Debug)]
-pub struct Reservation {
+pub(crate) struct Reservation {
     guard: Arc<Inner>,
     id: String,
     role: Role,
@@ -355,13 +515,13 @@ pub struct Reservation {
 }
 
 impl Reservation {
-    /// Ledger id of this reservation.
-    pub fn id(&self) -> &str {
+    /// Ledger id of this reservation (`r<N>`).
+    pub(crate) fn id(&self) -> &str {
         &self.id
     }
 
     /// The held maximum cost.
-    pub fn estimate(&self) -> MicroUsd {
+    pub(crate) fn estimate(&self) -> MicroUsd {
         self.estimate
     }
 
@@ -369,44 +529,59 @@ impl Reservation {
     /// each attempt at the model that ran it). Records first; then returns
     /// [`BudgetError::Flagged`] if the cost has unknown models or non-standard modifiers, or
     /// [`BudgetError::EstimateExceeded`] if it is above the estimate.
-    pub fn settle(self, served: &ServedUsage) -> Result<CallCost, BudgetError> {
+    pub(crate) fn settle(self, served: &ServedUsage) -> Result<CallCost, BudgetError> {
         self.settle_usage(&served.usage, &served.model)
     }
 
     /// [`Reservation::settle`] from a decoded response.
-    pub fn settle_response(self, resp: &MessagesResponse) -> Result<CallCost, BudgetError> {
+    pub(crate) fn settle_response(self, resp: &MessagesResponse) -> Result<CallCost, BudgetError> {
         self.settle_usage(&resp.usage, &resp.model)
     }
 
     /// Decode a 2xx reply and settle it. If full decoding fails, the usage is read with
     /// [`wire::usage_from_body`] and settled, and [`BudgetError::Undecodable`] is returned
-    /// either way (`settled: false` leaves the reservation open at its estimate).
-    pub fn settle_reply(self, raw: &RawReply) -> Result<(MessagesResponse, CallCost), BudgetError> {
-        match wire::decode_response(raw) {
+    /// either way, carrying the decode error and any settle error.
+    pub(crate) fn settle_reply(
+        self,
+        raw: &RawReply,
+    ) -> Result<(MessagesResponse, CallCost), BudgetError> {
+        let source = match wire::decode_response(raw) {
             Ok(resp) => {
                 let cost = self.settle_response(&resp)?;
-                Ok((resp, cost))
+                return Ok((resp, cost));
             }
-            Err(source) => {
-                let served = wire::usage_from_body(&raw.body);
-                let settled = served.is_some();
-                if let Some(served) = served {
-                    self.settle(&served)?;
+            Err(e) => e,
+        };
+        let (settled, settle_error) = match wire::usage_from_body(&raw.body) {
+            None => (false, None),
+            Some(served) => match self.settle(&served) {
+                Ok(_) => (true, None),
+                Err(e) => {
+                    let recorded = matches!(
+                        e,
+                        BudgetError::Flagged { .. } | BudgetError::EstimateExceeded { .. }
+                    );
+                    (recorded, Some(Box::new(e)))
                 }
-                Err(BudgetError::Undecodable { source, settled })
-            }
-        }
+            },
+        };
+        Err(BudgetError::Undecodable {
+            source,
+            settled,
+            settle_error,
+        })
     }
 
     /// The call failed. Released at cost 0 only when the request provably was not
     /// processed: an API error status ([`TransportError::Api`]) or a network failure before
     /// sending (`Network { sent: false }`). Anything else (`sent: true`, `Decode`, `Io`, …)
     /// may have been billed, so the reservation stays open at its estimate (D18).
-    pub fn settle_failed(self, err: &TransportError) -> Result<(), BudgetError> {
+    pub(crate) fn settle_failed(self, err: &TransportError) -> Result<(), BudgetError> {
         match err {
             TransportError::Api { .. } | TransportError::Network { sent: false, .. } => {
-                let model = self.model.clone();
-                self.record(Kind::Release, &model, &CallCost::default())
+                let model = clean(&self.model);
+                self.record(Kind::Release, model, &CallCost::default())
+                    .map(drop)
             }
             _ => Ok(()),
         }
@@ -415,11 +590,12 @@ impl Reservation {
     fn settle_usage(self, usage: &Usage, served_model: &str) -> Result<CallCost, BudgetError> {
         let cost = self.guard.prices.cost(usage, served_model);
         let estimate = self.estimate;
-        self.record(Kind::Settle, served_model, &cost)?;
-        if !cost.unknown_models().is_empty() || !cost.nonstandard().is_empty() {
+        let line = self.record(Kind::Settle, clean(served_model), &cost)?;
+        if !line.unknown_models.is_empty() || !line.nonstandard.is_empty() {
+            let (unknown_models, nonstandard) = (line.unknown_models, line.nonstandard);
             return Err(BudgetError::Flagged {
-                unknown_models: cost.unknown_models().to_vec(),
-                nonstandard: cost.nonstandard().to_vec(),
+                unknown_models,
+                nonstandard,
                 cost: cost.total(),
             });
         }
@@ -432,7 +608,9 @@ impl Reservation {
         Ok(cost)
     }
 
-    fn record(self, kind: Kind, model: &str, cost: &CallCost) -> Result<(), BudgetError> {
+    /// Append a closing line; response strings are cleaned (an invalid one is still priced
+    /// and flagged). Returns the line written.
+    fn record(self, kind: Kind, model: String, cost: &CallCost) -> Result<Line, BudgetError> {
         let g = &self.guard;
         let mut line = Line::new(
             kind,
@@ -443,14 +621,16 @@ impl Reservation {
             model,
         );
         line.cost_micro_usd = Some(cost.total().0);
-        line.by_model = cost
-            .by_model()
-            .iter()
-            .map(|(m, c)| (m.clone(), c.0))
-            .collect();
-        line.unknown_models = cost.unknown_models().to_vec();
-        line.nonstandard = cost.nonstandard().to_vec();
-        Ledger::exclusive(&g.config.ledger_path)?.append(&line)
+        let mut by_model = BTreeMap::new();
+        for (m, c) in cost.by_model() {
+            let sum: &mut u64 = by_model.entry(clean(m)).or_default();
+            *sum = sum.saturating_add(c.0);
+        }
+        line.by_model = by_model;
+        line.unknown_models = cost.unknown_models().iter().map(|m| clean(m)).collect();
+        line.nonstandard = cost.nonstandard().iter().map(|f| clean_flag(f)).collect();
+        Ledger::exclusive(&g.config.ledger_path, g.config.lock_timeout)?.append(&line)?;
+        Ok(line)
     }
 }
 
@@ -481,7 +661,7 @@ pub struct RunReport {
 impl RunReport {
     /// Stats for `role`.
     pub fn role(&self, role: Role) -> RoleStats {
-        self.roles[role_index(role)]
+        self.roles[role.index()]
     }
 
     /// Cost over all roles.

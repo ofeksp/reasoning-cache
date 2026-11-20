@@ -11,7 +11,7 @@ pub mod replay;
 pub mod transport;
 pub mod wire;
 
-pub use budget::{BudgetConfig, BudgetError, BudgetGuard, Reservation, RunReport};
+pub use budget::{BudgetConfig, BudgetError, BudgetGuard, RunReport};
 pub use config::{ConfigError, RoleConfig};
 pub use fake::FakeTransport;
 pub use pricing::{CallCost, MicroUsd, PriceTable, PricingError};
@@ -44,6 +44,17 @@ impl Role {
         Role::Generator,
         Role::Judge,
     ];
+
+    /// Position of this role in [`Role::ALL`].
+    pub const fn index(self) -> usize {
+        match self {
+            Role::Source => 0,
+            Role::Builder => 1,
+            Role::Target => 2,
+            Role::Generator => 3,
+            Role::Judge => 4,
+        }
+    }
 
     /// Default Anthropic model ID for this role. Override per role with
     /// `ARC_MODEL_<ROLE>` (e.g. `ARC_MODEL_TARGET`).
@@ -116,6 +127,13 @@ mod tests {
 
         let blank = |_: &str| Some("  ".to_owned());
         assert_eq!(Role::Target.resolve_model(blank), "claude-haiku-5-5");
+    }
+
+    #[test]
+    fn index_is_the_position_in_all() {
+        for (i, role) in Role::ALL.into_iter().enumerate() {
+            assert_eq!(role.index(), i);
+        }
     }
 
     #[test]

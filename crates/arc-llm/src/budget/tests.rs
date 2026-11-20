@@ -2,9 +2,11 @@ use super::*;
 use crate::RoleConfig;
 use crate::wire::Message;
 use serde_json::{Value, json};
+use std::fs;
 use std::path::Path;
 use std::sync::Barrier;
 use std::thread;
+use std::time::Duration;
 
 const OPUS: &str = "claude-opus-5-5";
 const HAIKU: &str = "claude-haiku-5-5";
@@ -28,6 +30,7 @@ fn config(path: &Path, run_id: &str, run_cap: u64, monthly_cap: u64) -> BudgetCo
         monthly_cap: MicroUsd(monthly_cap),
         ledger_path: path.to_owned(),
         run_id: run_id.to_owned(),
+        lock_timeout: Duration::from_secs(5),
     }
 }
 
@@ -70,7 +73,7 @@ fn ledger() -> (tempfile::TempDir, PathBuf) {
 }
 
 fn lines(path: &Path) -> Vec<Value> {
-    match std::fs::read_to_string(path) {
+    match fs::read_to_string(path) {
         Ok(s) => s
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
@@ -245,7 +248,14 @@ fn missing_run_cap_is_an_error() {
     let cfg = BudgetConfig::from_env(only_cap).unwrap();
     assert_eq!(cfg.run_cap, MicroUsd(1_500_000));
     assert_eq!(cfg.monthly_cap, MicroUsd(200_000_000));
-    assert_eq!(cfg.ledger_path, PathBuf::from("runs/ledger.jsonl"));
+    assert!(
+        cfg.ledger_path.is_absolute(),
+        "{}",
+        cfg.ledger_path.display()
+    );
+    assert!(cfg.ledger_path.ends_with("reasoning-cache/ledger.jsonl"));
+    assert_eq!(Some(cfg.ledger_path.clone()), default_ledger_path());
+    assert_eq!(cfg.lock_timeout, Duration::from_secs(30));
     assert!(cfg.run_id.contains(&std::process::id().to_string()));
 
     let all = |k: &str| match k {
@@ -263,6 +273,7 @@ fn missing_run_cap_is_an_error() {
             monthly_cap: MicroUsd(50_000_000),
             ledger_path: PathBuf::from("/x/l.jsonl"),
             run_id: "my-run".to_owned(),
+            lock_timeout: Duration::from_secs(30),
         }
     );
 
@@ -310,8 +321,8 @@ fn corrupt_ledger_fails_closed() {
     // The valid line alone is accepted.
     {
         let (_d, path) = ledger();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, &valid).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &valid).unwrap();
         let g = guard(config(&path, "run", u64::MAX, u64::MAX));
         assert!(g.reserve(Role::Target, &req(Role::Target)).is_ok());
     }
@@ -330,8 +341,8 @@ fn corrupt_ledger_fails_closed() {
     ];
     for text in corrupt {
         let (_d, path) = ledger();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, &text).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &text).unwrap();
         let g = guard(config(&path, "run", u64::MAX, u64::MAX));
         let r = g.reserve(Role::Target, &req(Role::Target));
         assert!(
@@ -339,7 +350,7 @@ fn corrupt_ledger_fails_closed() {
             "{text}: {r:?}"
         );
         assert!(matches!(g.report(), Err(BudgetError::Ledger { .. })));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "untouched");
+        assert_eq!(fs::read_to_string(&path).unwrap(), text, "untouched");
     }
 }
 
@@ -635,7 +646,7 @@ fn ledger_holds_no_bodies() {
     let g = guard(config(&path, "run", u64::MAX, u64::MAX));
     let r = g.reserve(Role::Source, &req(Role::Source)).unwrap();
     let _ = r.settle(&small_usage(OPUS)).unwrap();
-    let text = std::fs::read_to_string(&path).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
     assert!(!text.contains("SECRET-PROMPT"));
     let keys = |l: &Value| {
         let mut k: Vec<_> = l.as_object().unwrap().keys().cloned().collect();
@@ -673,4 +684,272 @@ fn ledger_holds_no_bodies() {
     assert_eq!(all[0]["v"], 1);
     assert_eq!(all[0]["ts"], NOV);
     assert_eq!(all[0]["reservation_id"], all[1]["reservation_id"]);
+}
+
+#[test]
+fn default_run_id_is_fixed_per_process() {
+    let only_cap = |k: &str| (k == BUDGET_ENV).then(|| "1".to_owned());
+    let a = BudgetConfig::from_env(only_cap).unwrap().run_id;
+    let b = BudgetGuard::from_env(only_cap)
+        .unwrap()
+        .config()
+        .run_id
+        .clone();
+    assert_eq!(a, b, "every guard in a process shares one run cap");
+    let named = |k: &str| match k {
+        BUDGET_ENV => Some("1".to_owned()),
+        RUN_ID_ENV => Some("named".to_owned()),
+        _ => None,
+    };
+    assert_eq!(BudgetConfig::from_env(named).unwrap().run_id, "named");
+}
+
+#[test]
+fn monthly_cap_has_a_hard_ceiling() {
+    let monthly = |v: &'static str| {
+        move |k: &str| match k {
+            BUDGET_ENV => Some("1".to_owned()),
+            MONTHLY_ENV => Some(v.to_owned()),
+            _ => None,
+        }
+    };
+    assert_eq!(
+        BudgetConfig::from_env(monthly("200")).unwrap().monthly_cap,
+        MONTHLY_CEILING
+    );
+    let err = BudgetConfig::from_env(monthly("200.000001")).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        matches!(
+            err,
+            BudgetError::InvalidEnv {
+                var: MONTHLY_ENV,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(
+        msg.contains("code change") && msg.contains("user's OK"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn ledger_path_must_be_absolute() {
+    let rel = |k: &str| match k {
+        BUDGET_ENV => Some("1".to_owned()),
+        LEDGER_ENV => Some("runs/ledger.jsonl".to_owned()),
+        _ => None,
+    };
+    assert!(matches!(
+        BudgetConfig::from_env(rel),
+        Err(BudgetError::InvalidEnv {
+            var: LEDGER_ENV,
+            ..
+        })
+    ));
+    let bad_timeout = |k: &str| match k {
+        BUDGET_ENV => Some("1".to_owned()),
+        LOCK_TIMEOUT_ENV => Some("soon".to_owned()),
+        _ => None,
+    };
+    assert!(matches!(
+        BudgetConfig::from_env(bad_timeout),
+        Err(BudgetError::InvalidEnv {
+            var: LOCK_TIMEOUT_ENV,
+            ..
+        })
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn ledger_is_private_and_unsafe_files_are_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let (_d, path) = ledger();
+    let g = guard(config(&path, "run", u64::MAX, u64::MAX));
+    let _r = g.reserve(Role::Target, &req(Role::Target)).unwrap();
+    assert_eq!(mode(&path), 0o600);
+    assert_eq!(mode(path.parent().unwrap()), 0o700);
+
+    // World-writable ledger: refused for reserve and report, untouched.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+    let before = fs::read_to_string(&path).unwrap();
+    let r = g.reserve(Role::Target, &req(Role::Target));
+    assert!(matches!(r, Err(BudgetError::UnsafeLedger { .. })), "{r:?}");
+    assert!(matches!(g.report(), Err(BudgetError::UnsafeLedger { .. })));
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
+
+    // A symlink to a (valid) ledger: refused, the target untouched.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let link = path.with_file_name("link.jsonl");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    let lg = guard(config(&link, "run", u64::MAX, u64::MAX));
+    let r = lg.reserve(Role::Target, &req(Role::Target));
+    assert!(matches!(r, Err(BudgetError::Io { .. })), "{r:?}");
+    assert!(matches!(lg.report(), Err(BudgetError::Io { .. })));
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
+}
+
+#[test]
+fn lock_wait_has_a_deadline() {
+    let (_d, path) = ledger();
+    let g = guard(config(&path, "run", u64::MAX, u64::MAX));
+    let _r = g.reserve(Role::Target, &req(Role::Target)).unwrap();
+    let holder = fs::File::open(&path).unwrap();
+    holder.lock().unwrap();
+    let mut cfg = config(&path, "run", u64::MAX, u64::MAX);
+    cfg.lock_timeout = Duration::from_millis(50);
+    let impatient = guard(cfg);
+    let r = impatient.reserve(Role::Target, &req(Role::Target));
+    assert!(matches!(r, Err(BudgetError::LockTimeout { .. })), "{r:?}");
+    assert!(matches!(
+        impatient.report(),
+        Err(BudgetError::LockTimeout { .. })
+    ));
+    holder.unlock().unwrap();
+    assert!(impatient.reserve(Role::Target, &req(Role::Target)).is_ok());
+}
+
+#[test]
+fn response_strings_are_cleaned_but_still_flagged() {
+    let (_d, path) = ledger();
+    let g = guard(config(&path, "run", u64::MAX, u64::MAX));
+    let long = "m".repeat(129);
+    let weird = "claude\"\n{evil}";
+    let prices = PriceTable::bundled().unwrap();
+    let usage = json!({
+        "input_tokens": 0, "output_tokens": 0, "speed": "warp\u{0}drive",
+        "iterations": [
+            {"type": "message", "model": long, "input_tokens": 10, "output_tokens": 10},
+            {"type": "fallback_message", "model": weird, "input_tokens": 10, "output_tokens": 10}
+        ]
+    });
+    let s = served(weird, &usage);
+    let total = prices.cost(&s.usage, &s.model).total();
+    let err = g
+        .reserve(Role::Source, &req(Role::Source))
+        .unwrap()
+        .settle(&s)
+        .unwrap_err();
+    let BudgetError::Flagged {
+        unknown_models,
+        nonstandard,
+        cost,
+    } = err
+    else {
+        panic!("{err:?}")
+    };
+    assert_eq!(cost, total, "still priced (at the dearest rates)");
+    assert_eq!(unknown_models, [INVALID, INVALID]);
+    assert_eq!(nonstandard, [format!("speed={INVALID}")]);
+    let line = &lines(&path)[1];
+    assert_eq!(line["model"], INVALID);
+    assert_eq!(line["by_model"], json!({ INVALID: total.0 }));
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("evil") && !text.contains("mmmm") && !text.contains("warp"));
+    // Ordinary names pass through.
+    assert_eq!(clean("claude-opus-5-5"), "claude-opus-5-5");
+    assert_eq!(clean(&"a".repeat(128)), "a".repeat(128));
+    assert_eq!(clean_flag("inference_geo=us"), "inference_geo=us");
+}
+
+/// A 0600 ledger holding `lines` (with a trailing newline unless `torn`).
+fn ledger_with(lines: &[Value], torn: bool) -> (tempfile::TempDir, PathBuf) {
+    let (d, path) = ledger();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut text = lines
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !torn {
+        text.push('\n');
+    }
+    fs::write(&path, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    (d, path)
+}
+
+fn reserve_line(id: &str, run: &str, ts: &str, estimate: u64) -> Value {
+    json!({"v":1,"ts":ts,"kind":"reserve","reservation_id":id,"run_id":run,
+        "role":"S","model":OPUS,"estimate_micro_usd":estimate})
+}
+
+fn close_line(kind: &str, id: &str, cost: Option<u64>) -> Value {
+    let mut l = json!({"v":1,"ts":NOV,"kind":kind,"reservation_id":id,"run_id":"x",
+        "role":"S","model":OPUS});
+    if let Some(c) = cost {
+        l["cost_micro_usd"] = json!(c);
+    }
+    l
+}
+
+fn assert_corrupt(path: &Path, line: usize) {
+    let g = guard(config(path, "run", u64::MAX, u64::MAX));
+    match g.reserve(Role::Target, &req(Role::Target)) {
+        Err(BudgetError::Ledger { line: l, .. }) => assert_eq!(l, line),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn closing_line_needs_a_cost_and_an_open_reservation() {
+    let r1 = reserve_line("r1", "x", NOV, 5);
+    let (_d, p) = ledger_with(&[r1.clone(), close_line("settle", "r1", None)], false);
+    assert_corrupt(&p, 2);
+    for second in ["settle", "release"] {
+        let lines = [
+            r1.clone(),
+            close_line("settle", "r1", Some(1)),
+            close_line(second, "r1", Some(0)),
+        ];
+        let (_d, p) = ledger_with(&lines, false);
+        assert_corrupt(&p, 3);
+    }
+    // A complete JSON line without its newline is torn too.
+    let (_d, p) = ledger_with(&[r1], true);
+    assert_corrupt(&p, 1);
+}
+
+#[test]
+fn later_month_reservation_counts_this_month() {
+    let e = est(Role::Source);
+    let future = reserve_line("r1", "future", "2026-12-01T00:00:00Z", 1);
+    let (_d, p) = ledger_with(&[future], false);
+    let g = guard(config(&p, "run", u64::MAX, e));
+    let (cap, spent, ..) = would_exceed(g.reserve(Role::Source, &req(Role::Source)));
+    assert_eq!((cap, spent), (Cap::Monthly, 1));
+}
+
+#[test]
+fn other_runs_do_not_count_against_the_run_cap() {
+    let e = est(Role::Source);
+    let (_d, p) = ledger_with(&[reserve_line("r1", "other", NOV, 1_000_000)], false);
+    let g = guard(config(&p, "run", e, u64::MAX));
+    assert!(g.reserve(Role::Source, &req(Role::Source)).is_ok());
+}
+
+#[test]
+fn reservation_ids_are_sequential() {
+    let (_d, path) = ledger();
+    let g = guard(config(&path, "run", u64::MAX, u64::MAX));
+    let r1 = g.reserve(Role::Target, &req(Role::Target)).unwrap();
+    let r2 = g.reserve(Role::Target, &req(Role::Target)).unwrap();
+    assert_eq!((r1.id(), r2.id()), ("r1", "r2"));
+    r1.settle(&small_usage(HAIKU)).unwrap();
+    let r3 = g.reserve(Role::Target, &req(Role::Target)).unwrap();
+    assert_eq!(r3.id(), "r3");
+    let ids: Vec<_> = lines(&path)
+        .iter()
+        .map(|l| l["reservation_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids, ["r1", "r2", "r1", "r3"]);
+    drop((r2, r3));
 }
