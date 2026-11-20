@@ -37,7 +37,7 @@ invocation cost.
 | D2 | B writes cache functions in **Rust** (the paper uses Python) | decided |
 | D3 | EmbeddingGemma 2 runs **in-process via ONNX Runtime** (`ort` crate) on CPU | decided |
 | D4 | S/B/G/J = `claude-opus-5-5`, T = `claude-haiku-5-5`, overridable per role via env | decided |
-| D5 | How generated Rust is executed (see below) | **open: decide in M3** |
+| D5 | How generated Rust is executed: **WebAssembly components** (`wasm32-wasip2`) run in `wasmtime`, primitives as WIT host imports, no WASI filesystem/network/env, fuel + epoch limits (see below) | decided (user, 2026-11-20) |
 | D6 | `dict[str, Any]` ↔ `serde_json::Value` (maps as `serde_json::Map`; `arc_core::Outputs`). Unlike Python dicts, `Outputs` does not preserve insertion order (key order under current features): same-score payload ties resolve by key order and `Layer::into_outputs` loses `store` order, while `Layer::iter` keeps insertion order. | decided (M1) |
 | D7 | Async: `tokio`; HTTP: `reqwest` + rustls | proposed |
 | D8 | IS1 similarity threshold, extraction round-trips N, granularity default: the paper does not give these, so they are configurable and calibrated on a dev split | proposed |
@@ -49,7 +49,7 @@ invocation cost.
 | D14 | Budget guard max-cost estimate (M2): prompt tokens bounded by the request's UTF-8 byte length (no network call), plus opaque thinking blocks (D24), every prompt token at the dearest prompt rate (input, cache read, 5m or 1h write) and `max_tokens` at the dearest output rate, each taken over all of the model's tiers; multiplied by the server-side default multiplier (`server_default_bound`, default 1.1: US-only inference can come from a workspace default) and rounded up; summed over the fallback chain. Over-estimates on purpose; `count_tokens` for tighter bounds is a later option | proposed |
 | D15 | Tiered prices (Haiku 5.5): the tier is chosen by total prompt tokens = `input + cache_creation + cache_read`; the whole call is billed at that tier; threshold and rates live in `config/prices.toml`. Rates are exact integer micro-dollars per MTok (read from the TOML literal, ≤ 6 decimals); an attempt's cost is summed exactly in `u128` (tokens × rate, times any multiplier) and rounded **up** to whole micro-dollars once per attempt | proposed |
 | D16 | Actual cost is computed per attempt from `usage.iterations`, each at the price of the model that ran it (refusals and server-side fallbacks). Pre-output refusals are counted even in categories the API does not bill (conservative) | proposed |
-| D17 | Server-side refusal fallbacks (`fallbacks` array, beta `server-side-fallback-2026-07-01`) are supported per role but **off by default**: each fallback attempt can be billed and the allowed targets for Opus 5.5 can only be confirmed from `/v1/models` (a live call). Haiku 5.5 has no server-side fallback | decided (user, 2026-11-20): off by default |
+| D17 | Server-side refusal fallbacks (`fallbacks` array, beta `server-side-fallback-2026-07-01`) are supported per role but **off by default**: each fallback attempt can be billed and the allowed targets for Opus 5.5 can only be confirmed from `/v1/models` (a live call). Haiku 5.5 has no server-side fallback | decided (user, 2026-11-20): off by default. Enabling it requires adding every fallback target model (e.g. `claude-opus-5`) to `config/prices.toml` first, or the guard refuses/flags the call |
 | D18 | Budget ledger is append-only JSONL with reserve → settle/release entries under an OS file lock; an unsettled reservation counts at its estimate, a corrupt ledger fails closed. `ARC_BUDGET_USD` has no library default: live clients refuse to start without it | proposed |
 | D19 | M2 client is non-streaming (default `max_tokens` 16000 for S/B/G/J, 2048 for T, 600 s timeout); streaming is a follow-up if B needs larger outputs | proposed |
 | D20 | S's "transcript" that B decomposes (§2.2.1) is S's **visible written solution**, not its thinking: Opus 5.5 never returns raw thinking (blocks are omitted or summarized). S's prompt asks for complete step-by-step working and the final answer in the visible output; B never receives or asks for thinking content | proposed |
@@ -61,7 +61,7 @@ invocation cost.
 The paper's caches are Python, loaded and run dynamically. With Rust there are three
 realistic options:
 
-1. **WebAssembly components (recommended).** Each cache function compiles to
+1. **WebAssembly components (chosen, user decision 2026-11-20).** Each cache function compiles to
    `wasm32-wasip2` and runs in `wasmtime`. The host exposes the primitives (`load`, `do`,
    `lm`, …) as WIT imports. The function then cannot touch the filesystem, network or
    secrets except through the host, and it can be hot-loaded without restarting.
