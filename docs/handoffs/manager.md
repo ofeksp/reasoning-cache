@@ -4,7 +4,7 @@ Living handoff for the **manager** session (see `docs/ORCHESTRATION.md`). It rec
 in flight and not yet captured by `PLAN.md`, `ARCHITECTURE.md` or the milestone handoffs, so the
 manager can be compacted or respawned without losing state. Update it at every natural pause.
 
-Last updated: 2026-11-20 (main at `4e04844`).
+Last updated: 2026-11-21 (main at `2db0e79`).
 
 ## How this project is run (beyond CLAUDE.md / ORCHESTRATION.md)
 - In the Claude desktop app, leads are **separate app sessions** (one per milestone, own
@@ -24,12 +24,12 @@ Last updated: 2026-11-20 (main at `4e04844`).
 | Item | State | Manager's open conditions |
 |---|---|---|
 | M2 | **done** 2026-11-20 (PRs #27 #36, handoff `docs/handoffs/M2-end.md`) | none (M2 lead session archived) |
-| M3 slices 01 → 01b → 02 → 03 → 04 → 05 → 06 | 01 merged (PR #29); 01b merged (PR #43, handoff `docs/handoffs/M3-01b-source-gate.md`, PR #47). **Next: slice 02** with a fresh lead `m3-lead-02` started from that handoff (started 2026-11-20, session `local_532aeb73-03ff-47fa-aee8-9c755cbc4b44`). Archive the 01b lead session (it had live work at rotation) | `reviewer-security` every slice; `reviewer-spec` on a different model. D26/D28 promoted to decided (M3/01); D29 stays proposed until its limits are calibrated (slice 05). D35 residual risks are tracked in the 01b handoff for slice 06/M4 |
+| M3 slices 01 → 01b → 02 → 03 → 04 → 05 → 06 | 01 (PR #29), 01b (PR #43, handoff PR #47) and 02 (PR #50, handoff `docs/handoffs/M3-02-sandboxed-invocation.md`, PR #52) merged; all earlier lead sessions archived. **Next: slice 03** with a fresh lead `m3-lead-03` from the 02 handoff: **not started yet**, because the app refuses to start sessions on a turn another session triggered while the user is on Remote Control; start it on the next user turn | `reviewer-security` every slice; `reviewer-spec` on a different model. Slice 03 binding: nested `do` shares one set of counters; `max_memories` must not block nested instantiation. Slice 05: D29 calibration incl. an embed-bytes cap and a load-returned-bytes budget. D35 residual risks for slice 06/M4. Lead briefs: no manager session id; reply via the message's `from` attribute; no `--no-verify` even locally |
 | Embedding-model evaluation | done 2026-11-20; recommended candle + EmbeddingGemma v1, runner-up Qwen3-Embedding-0.6B; the user picked EmbeddingGemma v1 + candle (D33). Implementation is an M5 slice | compare EmbeddingGemma 2 / EmbeddingGemma v1 (the paper's) / 3–4 small alternatives, plus `candle` (pure Rust, safetensors) vs the current ONNX backend. The user prefers the latest model but is open to others. Verify key claims, then give the user a recommendation and a runner-up. If the result was lost, re-run it |
 
 ## Lead rotation
 One lead session per slice (`docs/ORCHESTRATION.md`, PR #37). M3 rotated to `m3-lead-01b` after
-slice 01, and to `m3-lead-02` after 01b. The M2 lead session is archived.
+slice 01, to `m3-lead-02` after 01b, and to `m3-lead-03` after 02. The M2 lead session is archived.
 
 ## Next after M3 (agreed with the user 2026-11-20)
 1. **Orchestration review**, before M4. One lead runs the history review: `docs/orchestration-notes.md`,
