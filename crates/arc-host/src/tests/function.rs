@@ -810,12 +810,9 @@ fn build_function_cpu_limit_kills_a_spinning_compiler() {
         &config,
         &CargoBuilder,
     ) {
-        // SIGXCPU is signal 24 on Linux and macOS.
+        // The compiler ended by SIGXCPU (signal 24 on Linux and macOS), not SIGKILL or a timeout.
         Err(HostError::GuestBuild(log)) => {
-            assert!(
-                log.contains("SIGXCPU") || log.contains("signal: 24"),
-                "{log}"
-            );
+            assert!(log.contains("(signal: 24"), "{log}");
         }
         other => panic!("expected GuestBuild (SIGXCPU), got {other:?}"),
     }
@@ -884,7 +881,15 @@ fn rlimit_wrapper_uses_positional_parameters() {
     assert_eq!(args[1].contains("ulimit -v"), cfg!(target_os = "linux"));
     assert_eq!(
         &args[2..],
-        ["sh", "7", "3145728", "cargo", "build", "$(touch /tmp/x)"]
+        [
+            "sh",
+            "7",
+            "12",
+            "3145728",
+            "cargo",
+            "build",
+            "$(touch /tmp/x)"
+        ]
     );
     assert_eq!(sh.get_current_dir(), Some(Path::new("/")));
     let envs: Vec<_> = sh.get_envs().collect();

@@ -229,12 +229,19 @@ pub(crate) fn build_command(
 
 /// Script that applies the resource limits and then runs the command. The limits and the
 /// command are positional parameters, never interpolated into the script.
+///
+/// The CPU limit is a soft limit `$1` under a hard limit `$2`, [`CPU_HARD_MARGIN_SECS`]
+/// higher: at the soft limit the kernel sends `SIGXCPU`, which ends the compiler on Linux and
+/// macOS alike (with soft == hard, Linux sends `SIGKILL` instead). `$3` is `RLIMIT_AS` in KiB.
 const RLIMIT_SCRIPT: &str = if cfg!(target_os = "linux") {
-    "ulimit -t \"$1\" && ulimit -v \"$2\" && shift 2 && exec \"$@\""
+    "ulimit -S -t \"$1\" && ulimit -H -t \"$2\" && ulimit -v \"$3\" && shift 3 && exec \"$@\""
 } else {
     // macOS does not enforce RLIMIT_AS (D35): only the CPU limit is set there.
-    "ulimit -t \"$1\" && shift 2 && exec \"$@\""
+    "ulimit -S -t \"$1\" && ulimit -H -t \"$2\" && shift 3 && exec \"$@\""
 };
+
+/// Seconds between the soft and the hard CPU limit.
+const CPU_HARD_MARGIN_SECS: u64 = 5;
 
 /// `cmd` run through `/bin/sh` with `RLIMIT_CPU` and (Linux) `RLIMIT_AS` from `options`, so
 /// cargo and every compiler it starts inherit them. Without limits, `cmd` is returned as is.
@@ -242,9 +249,14 @@ pub(crate) fn with_rlimits(cmd: Command, options: &BuildOptions) -> Command {
     if options.cpu_seconds.is_none() && options.memory_bytes.is_none() {
         return cmd;
     }
-    let cpu = options
-        .cpu_seconds
-        .map_or_else(|| "unlimited".to_owned(), |s| s.max(1).to_string());
+    let cpu = options.cpu_seconds.map(|s| s.max(1));
+    let (cpu_soft, cpu_hard) = cpu.map_or_else(
+        || ("unlimited".to_owned(), "unlimited".to_owned()),
+        |s| {
+            let hard = s.saturating_add(CPU_HARD_MARGIN_SECS);
+            (s.to_string(), hard.to_string())
+        },
+    );
     let memory = options
         .memory_bytes
         .map_or_else(|| "unlimited".to_owned(), |b| (b / 1024).max(1).to_string());
@@ -252,7 +264,8 @@ pub(crate) fn with_rlimits(cmd: Command, options: &BuildOptions) -> Command {
     sh.arg("-c")
         .arg(RLIMIT_SCRIPT)
         .arg("sh")
-        .arg(cpu)
+        .arg(cpu_soft)
+        .arg(cpu_hard)
         .arg(memory)
         .arg(cmd.get_program())
         .args(cmd.get_args())
