@@ -14,11 +14,15 @@ Build× / Savings× cost reporting (§3.4, evaluation). Budget guard design in
 
 ## Design
 `crates/arc-llm/src/pricing.rs`. Table file: `config/prices.toml` (committed), loaded via
-`PriceTable::from_toml_str` / `PriceTable::load(path)`. Path override: `ARC_PRICES_PATH`.
-Money as integer **micro-dollars** (`u64`, newtype `Usd`/`MicroUsd`) to avoid float drift;
-display as dollars.
+`PriceTable::from_toml_str` / `PriceTable::load(path)`. Path override: `ARC_PRICES_PATH`,
+resolved by `prices_path(lookup)` (default `config/prices.toml`).
+Money as integer **micro-dollars** (`u64`, newtype `MicroUsd`) to avoid float drift;
+display as dollars. Rates are held as micro-dollars per MTok, so a rate with more than six
+decimals is a load error. Each attempt's cost is rounded **up** to the next micro-dollar.
 
-Schema (one entry per model, prices in USD per MTok; tiers sorted by threshold):
+Schema (one entry per model, prices in USD per MTok; tiers sorted by threshold). The
+committed file writes the same data as `[[models."…".tiers]]` array-of-tables; both forms
+parse:
 ```toml
 [models."claude-opus-5-5"]
 tiers = [ { max_prompt_tokens = "inf", input = 4.00, output = 20.00,
@@ -40,25 +44,34 @@ Rules:
 - **Tier selection** (D15): prompt tokens = `input_tokens + cache_creation_input_tokens +
   cache_read_input_tokens`; pick the first tier whose `max_prompt_tokens >= prompt`. The
   whole call is billed at that tier.
-- **Actual cost** `PriceTable::cost(&Usage, requested_model) -> Result<CallCost, PricingError>`:
-  if `usage.iterations` is present, sum each iteration priced at **its own `model`** (D16);
-  otherwise price top-level usage at the response's `model`. Cache writes use
-  `cache_creation.ephemeral_1h_input_tokens` at the 1h rate and the rest at the 5m rate;
-  if the breakdown is absent, price all writes at the 1h rate (conservative).
-  `CallCost` keeps a per-model breakdown.
+- **Actual cost** `PriceTable::cost(&Usage, served_model) -> Result<CallCost, PricingError>`:
+  if `usage.iterations` is present and non-empty, sum each iteration priced at **its own
+  `model`** (D16) and ignore the top-level counts; otherwise price top-level usage at
+  `served_model` (the response's `model`). Cache tokens are read **only** through the slice-01
+  accessors `cache_read_tokens()` and `cache_write_split() -> (5m, 1h)` on `Usage` /
+  `UsageIteration`; the split already counts a missing breakdown, or any remainder it does
+  not cover, as 1h (conservative), so pricing just applies the 5m and 1h rates.
+  `CallCost { total, by_model }` keeps a per-model breakdown.
+- **Non-standard pricing is refused**: `Usage.extra` / `UsageIteration.extra` hold
+  unmodelled fields. If either has `service_tier` other than `"standard"` or
+  `speed: "fast"`, `cost` returns `PricingError::UnsupportedUsage`, never a standard-rate
+  price.
 - **Refusals** (D16): a refused attempt is priced like any other attempt (docs: some
   pre-output refusal categories are not billed; we count them anyway, conservative).
 - **Max-cost estimate** `PriceTable::max_cost(&MessagesRequest) -> Result<MicroUsd, PricingError>` (D14):
   - prompt-token upper bound = UTF-8 byte length of the serialised request JSON
     (a token is never shorter than one byte; conservative, no network call),
-  - priced at the **highest** tier of the model for every component, input at
-    `max(input, cache_write_1h)` per token, output = `max_tokens × output`,
+  - priced at the **highest** tier of the model for every component, every prompt token at
+    `max(input, cache_read, cache_write_5m, cache_write_1h)` (= the 1h write rate for every
+    current model), output = `max_tokens × output` (`max_tokens` is `NonZeroU32`),
   - with `fallbacks`, sum the estimate over the requested model and every fallback model
-    (each attempt can be billed; a fallback entry's own `max_tokens` override if present).
+    (each attempt can be billed). `FallbackEntry { model }` has no `max_tokens` of its own,
+    so every attempt uses the request's `max_tokens`.
 - Unknown model anywhere (request, fallback, iteration) → `PricingError::UnknownModel`.
   Never default to zero.
-- Validation on load: tiers non-empty, ascending thresholds, last tier `"inf"`,
-  non-negative finite prices.
+- Validation on load: tiers non-empty, strictly ascending thresholds, exactly the last tier
+  `"inf"`, non-negative finite prices with at most six decimals, no unknown fields. Load
+  errors are `PricingError::{Read, Parse, Invalid}`.
 
 Deps: `toml` (+ `serde`).
 
@@ -74,6 +87,8 @@ Deps: `toml` (+ `serde`).
 - [ ] `max_cost` with fallbacks = sum over the chain.
 - [ ] Unknown model → error, in `cost` and in `max_cost`.
 - [ ] Bad TOML (descending tiers, negative price, no `inf` tier) → load error.
+- [ ] Usage (top level or iteration) with `service_tier` ≠ `"standard"` or `speed: "fast"`
+      → `PricingError::UnsupportedUsage`.
 
 ## Tests to add first
 - `arc_llm::pricing::tests::haiku_tier_boundary_is_inclusive_100k`
@@ -84,6 +99,9 @@ Deps: `toml` (+ `serde`).
 - `arc_llm::pricing::tests::max_cost_sums_fallback_chain`
 - `arc_llm::pricing::tests::unknown_model_is_an_error`
 - `arc_llm::pricing::tests::rejects_invalid_tables`
+- `arc_llm::pricing::tests::price_affecting_usage_fields_are_refused`
+- `arc_llm::pricing::tests::committed_table_has_documented_rates`
 
 ## Out of scope
-- Batch API discount, fast-mode pricing, `count_tokens` (tighter estimates are a follow-up).
+- Batch API discount, priority tier, fast-mode pricing (refused, see above), `count_tokens`
+  (tighter estimates are a follow-up).

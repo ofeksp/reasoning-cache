@@ -4,10 +4,12 @@
 //! configuration in [`config`], and the sealed [`Transport`] trait in [`transport`].
 
 pub mod config;
+pub mod pricing;
 pub mod transport;
 pub mod wire;
 
 pub use config::{ConfigError, RoleConfig};
+pub use pricing::{CallCost, MicroUsd, PriceTable, PricingError};
 pub use transport::{Transport, TransportError};
 
 use std::fmt;

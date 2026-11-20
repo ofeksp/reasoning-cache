@@ -1,0 +1,37 @@
+# Model prices for cost accounting and the budget guard (spec M2/02, D14-D16).
+#
+# Source: Claude API docs, pricing page, rates as of 2026-11 (recorded 2026-11-20).
+# Units: USD per million tokens (MTok), loaded into integer micro-dollars, so at most six
+# decimal places per rate.
+#
+# Each model has tiers sorted by `max_prompt_tokens` (strictly ascending, inclusive).
+# Prompt tokens = input + cache writes + cache reads; the whole call is billed at the
+# first tier that fits (D15). The last tier must be "inf".
+#
+# Standard service tier only. Batch, priority and fast-mode rates are not modelled; usage
+# that reports them is refused, never priced at these rates.
+
+[[models."claude-opus-5-5".tiers]]
+max_prompt_tokens = "inf"
+input = 4.00
+output = 20.00
+cache_read = 0.20
+cache_write_5m = 5.00
+cache_write_1h = 8.00
+
+# Haiku 5.5 has two rate cards by prompt length.
+[[models."claude-haiku-5-5".tiers]]
+max_prompt_tokens = 100000
+input = 0.10
+output = 0.50
+cache_read = 0.01
+cache_write_5m = 0.125
+cache_write_1h = 0.20
+
+[[models."claude-haiku-5-5".tiers]]
+max_prompt_tokens = "inf"
+input = 0.50
+output = 2.50
+cache_read = 0.05
+cache_write_5m = 0.625
+cache_write_1h = 1.00
