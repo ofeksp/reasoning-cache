@@ -27,7 +27,7 @@ pub use error::{HostError, MAX_DISPLAYED_SOURCE_ERRORS, RegistryProblem};
 pub use function_build::{FunctionBuildConfig, build_function, build_function_with_config};
 pub use guest_build::{BuildOptions, build_guest};
 pub use module::{CacheModule, ComponentDigest};
-pub use source_gate::{SourceError, SourceGate};
+pub use source_gate::{SourceError, SourceGate, UnsafeExtension};
 
 /// Host bindings generated from `wit/arc-cache.wit` (world `semantic-function`, D26). Slice 02
 /// links them; until then nothing reads them.

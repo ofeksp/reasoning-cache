@@ -664,18 +664,19 @@ fn gate_lists_are_data() {
     let gate = SourceGate::default();
     let src = body(r#"println!("x");"#);
     assert!(gate.check(&src).is_err());
-    let gate = gate.with_macro("println");
+    let gate = gate.with_macro("println").unwrap();
     assert!(gate.macros().contains("println"));
     gate.check(&src).unwrap();
     let gate = gate.with_forbidden("helper");
     let errors = gate.check(&format!("fn helper() {{}}\n{src}")).unwrap_err();
     assert_eq!(errors[0].construct, "helper");
-    // Forbidden names win over the allow-lists.
-    let gate = SourceGate::default().with_macro("include_str");
-    let errors = gate
-        .check(&body(r#"let _s = include_str!("x");"#))
-        .unwrap_err();
-    assert_eq!(errors[0].construct, "include_str!");
+    // A name forbidden later still wins over an earlier allow-list entry.
+    let gate = SourceGate::default()
+        .with_macro("dbg")
+        .unwrap()
+        .with_forbidden("dbg");
+    let errors = gate.check(&body("let _x = dbg!(1);")).unwrap_err();
+    assert_eq!(errors[0].construct, "dbg!");
     // Limits can only be lowered.
     let gate = SourceGate::default().with_lower_limits(usize::MAX, 4, usize::MAX);
     assert_eq!(
@@ -686,10 +687,69 @@ fn gate_lists_are_data() {
     assert_eq!(errors[0].construct, "nesting depth");
     let gate = SourceGate::default()
         .with_derive("Foo")
-        .with_attribute("cfg");
-    assert!(gate.derives().contains("Foo") && gate.attributes().contains("cfg"));
+        .unwrap()
+        .with_attribute("track_caller")
+        .unwrap();
+    assert!(gate.derives().contains("Foo") && gate.attributes().contains("track_caller"));
     assert!(gate.macro_crates().contains("serde_json"));
     assert!(gate.forbidden().contains("HashMap"));
+}
+
+/// The extension methods refuse names that are never safe (security round 2, L-C), and a
+/// refused extension leaves the gate rejecting the construct.
+#[test]
+fn unsafe_extensions_are_refused() {
+    let gate = SourceGate::default();
+    for name in [
+        "cfg_attr",
+        "cfg",
+        "path",
+        "link",
+        "link_name",
+        "link_section",
+        "no_mangle",
+        "export_name",
+        "unsafe",
+        "used",
+        "naked",
+        "doc",
+        "derive",
+        "include_str",
+        "env",
+        "HashMap",
+        "a::b",
+        "r#path",
+        "\u{456}nline",
+        "",
+    ] {
+        let err = gate.clone().with_attribute(name).unwrap_err();
+        assert_eq!(err.kind, "attribute", "{name}");
+    }
+    for name in [
+        "include_str",
+        "include",
+        "include_bytes",
+        "env",
+        "option_env",
+        "concat_idents",
+        "asm",
+        "global_asm",
+        "file",
+        "macro_rules",
+        "std::include_str",
+        "",
+    ] {
+        let err = gate.clone().with_macro(name).unwrap_err();
+        assert_eq!(err.kind, "macro", "{name}");
+    }
+    for name in ["HashMap", "RandomState", "serde::Serialize", "1x"] {
+        assert_eq!(gate.clone().with_derive(name).unwrap_err().kind, "derive");
+    }
+    let err = gate.clone().with_attribute("cfg_attr").unwrap_err();
+    assert!(err.to_string().contains("cfg_attr"), "{err}");
+    // The default gate still rejects what a refused extension would have allowed.
+    let src = format!("#[cfg_attr(all(), path = \"x\")]\nmod m {{}}\n{}", body(""));
+    rejects(&src, "#[cfg_attr]");
 }
 
 /// `SourceRejected` lists at most 20 errors in its text (it goes into B's prompt).

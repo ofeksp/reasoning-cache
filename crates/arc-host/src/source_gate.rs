@@ -82,6 +82,18 @@ pub struct SourceGate {
     max_run: usize,
 }
 
+/// A `SourceGate::with_*` extension that would make the gate unsafe (D30).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("cannot allow {kind} `{name}`: {reason}")]
+pub struct UnsafeExtension {
+    /// `"derive"`, `"attribute"` or `"macro"`.
+    pub kind: &'static str,
+    /// The refused name (capped).
+    pub name: String,
+    /// Why it is refused.
+    pub reason: &'static str,
+}
+
 /// The whitespace-separated words of `items`.
 fn set(items: &str) -> BTreeSet<String> {
     items.split_whitespace().map(str::to_owned).collect()
@@ -122,23 +134,79 @@ impl SourceGate {
         self.max_run
     }
 
-    /// Allows `#[derive(name)]` (sign-off required, D30).
-    #[must_use]
-    pub fn with_derive(mut self, name: &str) -> Self {
+    /// Refuses `name` if it is not a plain ASCII identifier or is on the forbidden list.
+    fn extensible(&self, kind: &'static str, name: &str) -> Result<(), UnsafeExtension> {
+        let refuse = |reason: &'static str| {
+            Err(UnsafeExtension {
+                kind,
+                name: crate::error::cap_name(name),
+                reason,
+            })
+        };
+        let ident = !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !ident {
+            return refuse("not a plain ASCII identifier");
+        }
+        if self.forbidden.contains(name) {
+            return refuse("it is on the forbidden list");
+        }
+        Ok(())
+    }
+
+    /// Allows `#[derive(name)]` (sign-off required, D30). Refuses forbidden names.
+    pub fn with_derive(mut self, name: &str) -> Result<Self, UnsafeExtension> {
+        self.extensible("derive", name)?;
         self.derives.insert(name.to_owned());
-        self
+        Ok(self)
     }
-    /// Allows the attribute `#[name…]` with any arguments (sign-off required, D30).
-    #[must_use]
-    pub fn with_attribute(mut self, name: &str) -> Self {
+    /// Allows the attribute `#[name…]` with any arguments (sign-off required, D30). Refuses
+    /// forbidden names and attributes that are never safe: `cfg_attr` (smuggles any other
+    /// attribute), `path`, `link*`, `no_mangle`, `export_name`, `unsafe`, `used`, `naked`,
+    /// `doc` and `derive` (whose arguments the gate checks itself), and `cfg`.
+    pub fn with_attribute(mut self, name: &str) -> Result<Self, UnsafeExtension> {
+        self.extensible("attribute", name)?;
+        let never = matches!(
+            name,
+            "cfg_attr"
+                | "cfg"
+                | "path"
+                | "no_mangle"
+                | "export_name"
+                | "unsafe"
+                | "used"
+                | "naked"
+                | "doc"
+                | "derive"
+                | "proc_macro"
+                | "proc_macro_attribute"
+                | "proc_macro_derive"
+        ) || name.starts_with("link");
+        if never {
+            return Err(UnsafeExtension {
+                kind: "attribute",
+                name: name.to_owned(),
+                reason: "this attribute can read host files, export or link native code, or \
+                         hide other attributes",
+            });
+        }
         self.attributes.insert(name.to_owned());
-        self
+        Ok(self)
     }
-    /// Allows the macro `name!` (sign-off required, D30). A forbidden name stays rejected.
-    #[must_use]
-    pub fn with_macro(mut self, name: &str) -> Self {
+    /// Allows the macro `name!` (sign-off required, D30). Refuses forbidden names and
+    /// `macro_rules`.
+    pub fn with_macro(mut self, name: &str) -> Result<Self, UnsafeExtension> {
+        self.extensible("macro", name)?;
+        if name == "macro_rules" {
+            return Err(UnsafeExtension {
+                kind: "macro",
+                name: name.to_owned(),
+                reason: "macro definitions are never allowed",
+            });
+        }
         self.macros.insert(name.to_owned());
-        self
+        Ok(self)
     }
     /// Forbids one more identifier everywhere.
     #[must_use]
