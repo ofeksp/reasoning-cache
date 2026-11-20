@@ -45,7 +45,7 @@ A change is done only when `scripts/gate test` passes. Never bypass hooks (`--no
 
 ## Layout
 - `crates/arc-core`: semantic functions, Context layers, registries, primitives
-- `crates/arc-embed`: embedder trait, EmbeddingGemma 2 (ONNX), vector index
+- `crates/arc-embed`: embedder trait, EmbeddingGemma (ONNX today; `candle` + v1 per D33), vector index
 - `crates/arc-llm`: roles S/B/T/G/J, Anthropic client, record/replay
 - `crates/arc-cli`: `arc` binary
 - `docs/`: architecture, plan, orchestration, handoffs
