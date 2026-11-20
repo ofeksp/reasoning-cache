@@ -75,3 +75,22 @@ the orchestration. Sources for that review:
   reports "waiting on the user" with stale state (the M1 lead still said M3 waited on D5). Ideas
   for the review: leads end with no reviewer still running, archive right after "ready to
   rotate", or the user turns on auto-archive when a session's PR closes.
+- **(M3 lead, 02) The security reviewer found a DoS class the spec missed.** Excluding host-import time
+  from the guest-time budget (D29) made cheap `load`/`store` loops unbounded. Reproducing it (6.77 GB,
+  11 min CPU) made the fix uncontroversial. Specs that exclude something from a budget should name
+  what bounds it instead.
+- **(M3 lead, 02) Mutation-based test review keeps paying off.** Round 1 found 3 untested limits;
+  round 2 killed 49 of 52 mutants and pointed at the 2 survivors with ready-made tests, which were
+  added without a third review round.
+- **(M3 lead, 02) The lead should not keep the slice branch checked out.** The implementer's isolated
+  worktree couldn't check out the branch the lead had pushed the spec to, so it used a differently
+  named local branch. That worked, but it was confusing.
+- **(M3 lead, 02) A local `--no-verify` commit slipped through.** The implementer made one by mistake
+  and reset it before pushing. CLAUDE.md forbids `--no-verify` even locally, but nothing enforces it
+  until push or CI. Candidate guard: a `PreToolUse` Bash hook, or a settings `deny` rule on
+  `git commit*--no-verify*` / `git push*--no-verify*` (and `-n` for commit). Needs the owner's OK,
+  since it changes settings.
+- **(M3 lead, 02) Bad manager id in the lead brief.** The brief named a manager session id that no
+  longer existed, and the approval request bounced ("session not found"). It reached the manager via
+  the parent session. Leads should reply to the `from` attribute of the manager's latest message, or
+  to `parent`, rather than an id copied into a brief.
