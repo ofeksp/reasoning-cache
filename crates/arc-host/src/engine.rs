@@ -96,6 +96,21 @@ pub struct HostConfig {
     /// the guest-time budget, so this bounds the host CPU a guest can spend that way. Over it, the
     /// guest gets `host-error::limit`.
     pub max_returned_bytes: usize,
+    /// Most calls into [`crate::Primitives`] per invocation, summed over the whole `do` tree:
+    /// every `lm`, `extract` and `invoke-tool`, and every `smart-convert` that reaches the model
+    /// (§2.1; D29 addition, default 64, **uncalibrated**). The deterministic `convert` does not
+    /// count. Checked before each call; once reached, the guest gets `host-error::limit`
+    /// without the implementation being called.
+    pub max_primitive_calls: usize,
+    /// Most wall-clock time spent inside [`crate::Primitives`] methods per invocation, summed
+    /// over the whole `do` tree (D29 addition, default 120 s, **uncalibrated**). Primitive time
+    /// is host time, excluded from [`HostConfig::guest_time_budget`], so it has its own cap.
+    /// Checked before each call: a call in flight is not pre-empted, so the worst case is this
+    /// plus one call, which the implementation must bound itself.
+    pub max_primitive_time: Duration,
+    /// Whether `convert` reads a percentage as a fraction, `"50%"` → 0.5 (default `true`), or
+    /// as its number, `"50%"` → 50 (D26; the paper does not say).
+    pub convert_percent_as_fraction: bool,
 }
 
 /// Largest accepted [`HostConfig::max_json_depth`]. `serde_json` refuses input nested 128 deep
@@ -128,6 +143,9 @@ impl Default for HostConfig {
             max_stored_entries: 1024,
             max_stored_bytes: 4 * 1024 * 1024,
             max_returned_bytes: 64 * 1024 * 1024,
+            max_primitive_calls: 64,
+            max_primitive_time: Duration::from_secs(120),
+            convert_percent_as_fraction: true,
         }
     }
 }
@@ -165,6 +183,8 @@ impl HostConfig {
             ("max_total_memory_bytes", self.max_total_memory_bytes == 0),
             ("max_call_depth", self.max_call_depth == 0),
             ("max_outputs_handles", self.max_outputs_handles == 0),
+            ("max_primitive_calls", self.max_primitive_calls == 0),
+            ("max_primitive_time", self.max_primitive_time.is_zero()),
         ];
         if let Some((field, _)) = zero.iter().find(|(_, is_zero)| *is_zero) {
             return Err(HostError::InvalidConfig {

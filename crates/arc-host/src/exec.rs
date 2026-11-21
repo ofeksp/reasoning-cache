@@ -31,6 +31,7 @@ use crate::imports::{
 use crate::module::{HOST_INTERFACE, import_allowed};
 use crate::{
     CacheModule, ComponentDigest, ExecError, FunctionRegistry, HostConfig, HostEngine, HostError,
+    NoPrimitives, Primitives,
 };
 
 /// The result of a successful [`Executor::invoke`].
@@ -61,6 +62,8 @@ pub struct Executor {
     ticker: Option<JoinHandle<()>>,
     /// Linked, type-checked components by digest, shared with every invocation and nested `do`.
     pres: Arc<PreCache>,
+    /// The model- and tool-backed primitives (§2.1; D26), shared with every invocation.
+    primitives: Arc<dyn Primitives>,
     /// Released by the ticker thread when it exits.
     #[cfg(test)]
     ticker_alive: Weak<()>,
@@ -70,13 +73,26 @@ pub struct Executor {
 }
 
 impl Executor {
-    /// Creates the engine and starts the epoch ticker.
+    /// Creates the engine and starts the epoch ticker, with [`NoPrimitives`]: `lm`, `extract`,
+    /// `smart-convert` (when `convert` fails) and `invoke-tool` are `unsupported`.
     ///
     /// # Errors
     /// [`HostError::InvalidConfig`] if `config` fails [`HostConfig::validate`];
     /// [`HostError::Engine`] if `wasmtime` rejects the engine; [`HostError::Ticker`] if the
     /// ticker thread cannot be spawned.
     pub fn new(config: &HostConfig) -> Result<Self, HostError> {
+        Self::with_primitives(config, Arc::new(NoPrimitives))
+    }
+
+    /// As [`Executor::new`], with `primitives` behind the model- and tool-backed §2.1
+    /// primitives (D26), shared by every invocation and nested `do`.
+    ///
+    /// # Errors
+    /// As [`Executor::new`].
+    pub fn with_primitives(
+        config: &HostConfig,
+        primitives: Arc<dyn Primitives>,
+    ) -> Result<Self, HostError> {
         let engine = HostEngine::new(config)?;
         let (stop, stopped) = mpsc::channel::<()>();
         let ticking = engine.engine().clone();
@@ -99,6 +115,7 @@ impl Executor {
             stop: Some(stop),
             ticker: Some(ticker),
             pres: Arc::new(PreCache::default()),
+            primitives,
             #[cfg(test)]
             ticker_alive,
             #[cfg(test)]
@@ -229,6 +246,7 @@ impl Executor {
             frame,
             Arc::clone(registry),
             Arc::clone(&self.pres),
+            Arc::clone(&self.primitives),
             description,
             self.config(),
         );

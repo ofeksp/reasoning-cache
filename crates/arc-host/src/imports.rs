@@ -15,7 +15,9 @@ use wasmtime::component::Resource;
 use wasmtime::{ResourceLimiter, StoreLimits, StoreLimitsBuilder};
 
 use crate::bindings::arc::cache::host::{Host, HostOutputs, Loaded};
-use crate::{FunctionRegistry, HostConfig};
+use crate::convert::{ConvertError, convert};
+use crate::primitives::PrimitiveError;
+use crate::{FunctionRegistry, HostConfig, Primitives};
 
 pub(crate) use crate::bindings::arc::cache::host::HostError as WitError;
 
@@ -203,6 +205,12 @@ pub(crate) struct HostState {
     pub(crate) registry: Arc<FunctionRegistry>,
     /// The executor's linked components, used by `do` to instantiate callees.
     pub(crate) pres: Arc<crate::exec::PreCache>,
+    /// The model- and tool-backed primitives (§2.1; D26).
+    primitives: Arc<dyn Primitives>,
+    /// Calls into `primitives` so far (`max_primitive_calls`, D29).
+    primitive_calls: usize,
+    /// Time spent inside `primitives` so far (`max_primitive_time`, D29).
+    primitive_time: Duration,
     /// The entry function's call scope.
     entry: Scope,
     /// Active `do` callees' scopes, outermost first; the last one is running (D23).
@@ -251,6 +259,7 @@ impl HostState {
         frame: Frame,
         registry: Arc<FunctionRegistry>,
         pres: Arc<crate::exec::PreCache>,
+        primitives: Arc<dyn Primitives>,
         function: &str,
         config: &HostConfig,
     ) -> Self {
@@ -264,6 +273,9 @@ impl HostState {
             frame: Some(frame),
             registry,
             pres,
+            primitives,
+            primitive_calls: 0,
+            primitive_time: Duration::ZERO,
             entry,
             callees: Vec::new(),
             stored_entries: 0,
@@ -540,12 +552,6 @@ fn fault(what: &str, e: impl std::fmt::Display) -> wasmtime::Error {
     wasmtime::Error::new(HostFault(format!("{what}: {e}")))
 }
 
-fn unsupported<T>(name: &str) -> Result<T, WitError> {
-    Err(WitError::Unsupported(format!(
-        "{name} not available in this host"
-    )))
-}
-
 impl HostState {
     /// The checks of `store` that come before any work: text limit, `max_stored_entries` and
     /// `max_stored_bytes` (D29), counted over the whole `do` tree; only an overwrite in the
@@ -697,40 +703,153 @@ impl Host for HostState {
         Err(fault("do", "bound without the executor's dispatcher"))
     }
 
-    fn lm(&mut self, _prompt: String) -> wasmtime::Result<Result<String, WitError>> {
-        Ok(unsupported("lm"))
+    /// §2.1 `lm(prompt)` (D26): one [`Primitives::lm`] call. The prompt must fit
+    /// `max_text_bytes`; the text returned is cut to it.
+    fn lm(&mut self, prompt: String) -> wasmtime::Result<Result<String, WitError>> {
+        Ok(self.timed(|s| {
+            s.text_limit("prompt", &prompt)?;
+            let text = s.call_primitive(|p| p.lm(&prompt))?;
+            Ok(truncate_text(text, s.config.max_text_bytes))
+        }))
     }
 
+    /// §2.1 `extract(text, description)` (D26): one [`Primitives::extract`] call, whose output
+    /// must be one JSON value within the JSON limits (else `invalid-json`).
     fn extract(
         &mut self,
-        _text: String,
-        _description: String,
+        text: String,
+        description: String,
     ) -> wasmtime::Result<Result<String, WitError>> {
-        Ok(unsupported("extract"))
+        Ok(self.timed(|s| {
+            s.text_limit("text", &text)?;
+            s.text_limit("description", &description)?;
+            let out = s.call_primitive(|p| p.extract(&text, &description))?;
+            s.model_json(&out)
+        }))
     }
 
+    /// §2.1 `convert(value, target)` (D26): deterministic, in the host ([`crate::convert`]);
+    /// never calls [`Primitives`] and is not counted against `max_primitive_calls`.
     fn convert(
         &mut self,
-        _value: String,
-        _target: String,
+        value: String,
+        target: String,
     ) -> wasmtime::Result<Result<String, WitError>> {
-        Ok(unsupported("convert"))
+        Ok(self.timed(|s| {
+            s.text_limit("target", &target)?;
+            let value = s.guest_json(&value)?;
+            match convert(&value, &target, s.config.convert_percent_as_fraction) {
+                Ok(converted) => s.json_out(&converted),
+                Err(ConvertError::UnknownTarget) => Err(WitError::Unsupported(
+                    "convert targets are integer, number, string and boolean".into(),
+                )),
+                Err(ConvertError::Failed(why)) => Err(WitError::InvalidJson(format!(
+                    "cannot convert to {target}: {why}"
+                ))),
+            }
+        }))
     }
 
+    /// §2.1 `smart_convert(value, target)` (D26): `convert`, and only if that fails (an
+    /// unknown target included) one [`Primitives::smart_convert_fallback`] call, whose output
+    /// is validated like `extract`'s. Invalid input JSON never reaches the model.
     fn smart_convert(
         &mut self,
-        _value: String,
-        _target: String,
+        value: String,
+        target: String,
     ) -> wasmtime::Result<Result<String, WitError>> {
-        Ok(unsupported("smart-convert"))
+        Ok(self.timed(|s| {
+            s.text_limit("target", &target)?;
+            let value = s.guest_json(&value)?;
+            if let Ok(converted) = convert(&value, &target, s.config.convert_percent_as_fraction) {
+                return s.json_out(&converted);
+            }
+            let out = s.call_primitive(|p| p.smart_convert_fallback(&value, &target))?;
+            s.model_json(&out)
+        }))
     }
 
+    /// §2.1 `invoke_tool(name, args)` (D26): one [`Primitives::invoke_tool`] call; its output
+    /// is validated like `extract`'s.
     fn invoke_tool(
         &mut self,
-        _name: String,
-        _args: String,
+        name: String,
+        args: String,
     ) -> wasmtime::Result<Result<String, WitError>> {
-        Ok(unsupported("invoke-tool"))
+        Ok(self.timed(|s| {
+            s.text_limit("tool name", &name)?;
+            let args = s.guest_json(&args)?;
+            let out = s.call_primitive(|p| p.invoke_tool(&name, &args))?;
+            s.model_json(&out)
+        }))
+    }
+}
+
+/// Helpers of the model- and tool-backed primitives (§2.1; D26, D29).
+impl HostState {
+    /// Runs one [`Primitives`] call within `max_primitive_calls` and `max_primitive_time`
+    /// (D29), both checked **before** the call and shared by the whole `do` tree; once either
+    /// is used up the guest gets `limit` and the implementation is not called. A call in flight
+    /// is not pre-empted. Never retries: an error is returned once, as is (D17, D31).
+    fn call_primitive<R>(
+        &mut self,
+        call: impl FnOnce(&dyn Primitives) -> Result<R, PrimitiveError>,
+    ) -> Result<R, WitError> {
+        let max_calls = self.config.max_primitive_calls;
+        if self.primitive_calls >= max_calls {
+            return Err(WitError::Limit(format!(
+                "this invocation made {max_calls} primitive calls, the limit"
+            )));
+        }
+        let max_time = self.config.max_primitive_time;
+        if self.primitive_time >= max_time {
+            return Err(WitError::Limit(format!(
+                "this invocation spent {:?} in primitive calls, limit is {max_time:?}",
+                self.primitive_time
+            )));
+        }
+        self.primitive_calls += 1;
+        let primitives = Arc::clone(&self.primitives);
+        let start = Instant::now();
+        let result = call(primitives.as_ref());
+        self.primitive_time = self.primitive_time.saturating_add(start.elapsed());
+        result.map_err(|e| e.into_wit(self.config.max_text_bytes))
+    }
+
+    /// Parses a guest's JSON argument as `store` does: within the JSON limits, and charged to
+    /// `max_parsed_json_bytes` when it reaches the parser (D29).
+    fn guest_json(&mut self, text: &str) -> Result<Value, WitError> {
+        if text.len() <= self.config.max_json_bytes {
+            self.charge_parse(text.len())?;
+        }
+        parse_json(text, &self.config)
+    }
+
+    /// Validates a model's or tool's JSON output, which is untrusted: over `max_json_bytes` or
+    /// `max_json_depth`, or not JSON, it is `invalid-json`. Parsing is charged to
+    /// `max_parsed_json_bytes` (D29); the guest gets the value re-serialised.
+    fn model_json(&mut self, text: &str) -> Result<String, WitError> {
+        let max = self.config.max_json_bytes;
+        if text.len() > max {
+            return Err(WitError::InvalidJson(format!(
+                "model output is {} bytes, limit is {max}",
+                text.len()
+            )));
+        }
+        self.charge_parse(text.len())?;
+        let value = parse_json(text, &self.config).map_err(|e| match e {
+            WitError::Limit(msg) => WitError::InvalidJson(format!("model output: {msg}")),
+            other => other,
+        })?;
+        self.json_out(&value)
+    }
+
+    /// `value` as JSON text for the guest, charged to `max_returned_bytes` (D29).
+    fn json_out(&mut self, value: &Value) -> Result<String, WitError> {
+        let text = serde_json::to_string(value)
+            .map_err(|_| WitError::InvalidJson("value has no JSON form".into()))?;
+        self.charge_returned(text.len())?;
+        Ok(text)
     }
 }
 
@@ -838,14 +957,33 @@ pub(crate) fn test_state(config: &HostConfig) -> HostState {
 /// Test helper: as [`test_state`], with the function invoked under `function`.
 #[cfg(test)]
 pub(crate) fn test_state_named(config: &HostConfig, function: &str) -> HostState {
+    test_state_with(config, function, Arc::new(crate::NoPrimitives))
+}
+
+/// Test helper: as [`test_state_named`], with `primitives`.
+#[cfg(test)]
+pub(crate) fn test_state_with(
+    config: &HostConfig,
+    function: &str,
+    primitives: Arc<dyn Primitives>,
+) -> HostState {
     let embedder = Arc::new(arc_embed::FakeEmbedder::new(64).unwrap());
     let registry = Arc::new(FunctionRegistry::new(embedder.clone(), config).unwrap());
     let mut ctx = Context::new(embedder, arc_core::ContextConfig::default()).unwrap();
     let frame = ctx.enter(&arc_core::Outputs::new()).unwrap();
-    HostState::new(ctx, frame, registry, Arc::default(), function, config)
+    HostState::new(
+        ctx,
+        frame,
+        registry,
+        Arc::default(),
+        primitives,
+        function,
+        config,
+    )
 }
 
-/// Test helper: calls every unsupported primitive on a fresh state.
+/// Test helper: calls every model- or tool-backed primitive on a fresh state with the
+/// executor's config and [`crate::NoPrimitives`]; `smart-convert` gets a value `convert` fails on.
 #[cfg(test)]
 pub(crate) fn unsupported_results(exec: &crate::Executor) -> Vec<(&'static str, WitError)> {
     let mut s = test_state(exec.config());
@@ -853,10 +991,9 @@ pub(crate) fn unsupported_results(exec: &crate::Executor) -> Vec<(&'static str, 
     vec![
         ("lm", e(s.lm(String::new()))),
         ("extract", e(s.extract(String::new(), String::new()))),
-        ("convert", e(s.convert("1".into(), String::new()))),
         (
             "smart-convert",
-            e(s.smart_convert("1".into(), String::new())),
+            e(s.smart_convert("\"x\"".into(), "integer".into())),
         ),
         ("invoke-tool", e(s.invoke_tool(String::new(), "{}".into()))),
     ]

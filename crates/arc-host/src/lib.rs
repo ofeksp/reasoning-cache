@@ -17,8 +17,14 @@
 //! as it was (D31). `do` resolves its callee by meaning in a [`FunctionRegistry`] (§2, §2.1;
 //! D13) and runs it in a fresh layer of the same `Context` and the same `Store` (D25, D27).
 //!
+//! The model- and tool-backed primitives go through the [`Primitives`] trait (§2.1; D26), the
+//! only path from a guest to a model; [`Executor::with_primitives`] supplies it, and the
+//! default [`NoPrimitives`] makes them `unsupported`. `convert` is deterministic and done by
+//! the host itself.
+//!
 //! This crate keeps `wasmtime` out of `arc-core` (D25).
 
+mod convert;
 mod dispatch;
 mod engine;
 mod error;
@@ -27,6 +33,7 @@ pub mod function_build;
 pub mod guest_build;
 mod imports;
 mod module;
+mod primitives;
 mod registry;
 pub mod source_gate;
 #[cfg(test)]
@@ -39,6 +46,7 @@ pub use function_build::{FunctionBuildConfig, build_function, build_function_wit
 pub use guest_build::{BuildOptions, build_guest};
 pub use imports::{ENTRY_FUNCTION, NarrationEntry};
 pub use module::{CacheModule, ComponentDigest};
+pub use primitives::{FakePrimitives, NoPrimitives, PrimitiveCall, PrimitiveError, Primitives};
 pub use registry::FunctionRegistry;
 pub use source_gate::{SourceError, SourceGate, UnsafeExtension};
 
