@@ -4,12 +4,11 @@ Living handoff for the **manager** session (see `docs/ORCHESTRATION.md`). It rec
 in flight and not yet captured by `PLAN.md`, `ARCHITECTURE.md` or the milestone handoffs, so the
 manager can be compacted or respawned without losing state. Update it at every natural pause.
 
-Last updated: 2026-11-21 (main at `2db0e79`).
+Last updated: 2026-11-21 (main at `e4b5cdc`).
 
 ## How this project is run (beyond CLAUDE.md / ORCHESTRATION.md)
 - Leads run as **background subagents** of the manager from M3/04 on (`docs/ORCHESTRATION.md`,
-  "Running a lead as a subagent"): the M3/03 lead is still an app session (`m3-lead-03`) and
-  finishes as one. Earlier leads were app sessions: `m1-lead`, `m2-lead`, `m3-lead-01b`,
+  "Running a lead as a subagent"): the M3/03 lead was the last app session (`m3-lead-03`). Earlier leads were app sessions: `m1-lead`, `m2-lead`, `m3-lead-01b`,
   `m3-lead-02`, all archived.
 - The manager approves every merge (rules in `CLAUDE.md`). Before approving, verify yourself:
   CI on the PR head, MERGEABLE against `main`, `unwrap`/`expect`/`allow`/`unsafe` outside tests,
@@ -25,7 +24,7 @@ Last updated: 2026-11-21 (main at `2db0e79`).
 | Item | State | Manager's open conditions |
 |---|---|---|
 | M2 | **done** 2026-11-20 (PRs #27 #36, handoff `docs/handoffs/M2-end.md`) | none (M2 lead session archived) |
-| M3 slices 01 → 01b → 02 → 03 → 04 → 05 → 06 | 01 (PR #29), 01b (PR #43, handoff PR #47) and 02 (PR #50, handoff `docs/handoffs/M3-02-sandboxed-invocation.md`, PR #52) merged; all earlier lead sessions archived. **Next: slice 03** with a fresh lead `m3-lead-03` from the 02 handoff: **not started yet**, because the app refuses to start sessions on a turn another session triggered while the user is on Remote Control; start it on the next user turn | `reviewer-security` every slice; `reviewer-spec` on a different model. Slice 03 binding: nested `do` shares one set of counters; `max_memories` must not block nested instantiation. Slice 05: D29 calibration incl. an embed-bytes cap and a load-returned-bytes budget. D35 residual risks for slice 06/M4. Lead briefs: no manager session id; reply via the message's `from` attribute; no `--no-verify` even locally |
+| M3 slices 01 → 01b → 02 → 03 → 04 → 05 → 06 | 01 (PR #29), 01b (PR #43/#47), 02 (PR #50/#52) and 03 (PR #56, handoff `docs/handoffs/M3-03-do-and-registry.md`, PR #57) merged. **Slice 04 in progress** with the first **subagent lead** (background, worktree), spawned 2026-11-21 on a non-user turn without trouble. The slice-03 session lead still needs archiving (it was mid-turn at rotation) | `reviewer-security` every slice; `reviewer-spec` on a different model. Slice 04 binding: models only through `arc-llm` fakes/record-replay, no budget-guard bypass, D17 refusals, a per-invocation LLM cap in D29. Handoff 03 Next §3 (component cache and lock, `do` payloads outside memory caps, `max_instances` vs `max_call_depth`) binding for 04 or 05. Slice 05 calibrates all D29 defaults. D35 residual risks for slice 06/M4 |
 | Embedding-model evaluation | done 2026-11-20; recommended candle + EmbeddingGemma v1, runner-up Qwen3-Embedding-0.6B; the user picked EmbeddingGemma v1 + candle (D33). Implementation is an M5 slice | compare EmbeddingGemma 2 / EmbeddingGemma v1 (the paper's) / 3–4 small alternatives, plus `candle` (pure Rust, safetensors) vs the current ONNX backend. The user prefers the latest model but is open to others. Verify key claims, then give the user a recommendation and a runner-up. If the result was lost, re-run it |
 
 ## Lead rotation
