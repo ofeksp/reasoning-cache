@@ -52,6 +52,19 @@ registry.register("compute the total picked when …", Arc::new(module))?;
 let inv = executor.call(&mut ctx, &Arc::new(registry), "the total picked when …", &payload)?;
 // inv.outputs: the entry's written set; inv.narration: the trace; inv.stats: limits used.
 ```
-The builder feeds every `SourceError` (and a failed build's capped log) back to B verbatim and
-asks for a corrected file. Limits (fuel, guest time, memory, sizes) are D29; their calibrated
+## How B delivers a function (Phase 5, D39)
+B replies with one JSON object: `{"source": "<the whole file>"}` for the cache's entry (root)
+function, and `{"source": "...", "test_inputs": {"<input description>": <value>, ...}}` for any
+other function. The root is run with the problem's parameters (Phase 3), so it sends no
+`test_inputs`. A helper's inputs are usually intermediate results, so B gives the values they take
+in the seed problem's solution: exactly one entry per planned input description, no more.
+
+The builder (`arc_build::Builder::implement`) then gates and builds the file, runs the static
+narration check (at least one `narrate` call, more for branches and loops), runs the function in a
+fresh context with that payload, and checks that it stored every planned output under exactly its
+description and narrated at least one line itself (a callee's narration does not count). Every
+`SourceError`, a failed build's capped log, a rejected import, narration problems, a guest `Err`,
+trap or exhausted limit, and missing outputs go back to B as `{stage, message}` feedback (capped),
+together with its previous file, and B writes a corrected one, at most
+`max_function_iterations` times. Limits (fuel, guest time, memory, sizes) are D29; their calibrated
 defaults and the measurements behind them are in `docs/ARCHITECTURE.md`, "D29 calibration".

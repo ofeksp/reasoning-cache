@@ -3,19 +3,8 @@
 //!
 //! The paper: each candidate is "validated syntactically and via static analysis of narration
 //! quality", then "dispatched with the original parameters"; on failure B "receives structured
-//! feedback" and tries again, within a maximum number of iterations. Ours (D39):
-//!
-//! - **Reply:** `{"source": string}` for the root, plus `"test_inputs"` (exactly one value per
-//!   planned input description) for any other function, read with D37's re-ask rules.
-//! - **Payload:** the root runs with the Phase 3 parameters; a helper with its `test_inputs`.
-//! - **Checks:** the source gate and build, and the narration check (D38), both on every
-//!   candidate, reported together; then dispatch; then every planned output written and at
-//!   least one narration entry from the candidate itself.
-//! - **Feedback vs host fault:** what B's code caused goes back to B as [`Feedback`]; anything
-//!   else ends the loop as [`ImplementError::Host`]. Classified by error type, unknown is a
-//!   host fault.
-//! - **Iterations:** each one a fresh B request with the previous candidate and its feedback,
-//!   at most [`BuilderConfig::max_function_iterations`].
+//! feedback" and tries again, within a maximum number of iterations. Our reply, payload,
+//! check, feedback and iteration rules are D39 (`docs/ARCHITECTURE.md`).
 //!
 //! The judge J (slice 03b) slots in between a successful run and the return.
 
@@ -42,6 +31,8 @@ use crate::{BuilderConfig, prompts, validate};
 /// Builds one source file into a component (`arc_host::build_function_with_config`'s shape).
 pub(crate) type BuildFn =
     fn(&str, &SourceGate, &Path, &FunctionBuildConfig) -> Result<PathBuf, HostError>;
+/// Runs the static narration check (`narration::check`'s shape).
+pub(crate) type NarrationFn = fn(&str, &BuilderConfig) -> Result<Vec<String>, NarrationError>;
 
 /// What the candidate loop builds and runs with, supplied by the caller (D39): the executor
 /// (with its `Primitives`), the registry of already-built callees, the embedder for the fresh
@@ -56,6 +47,7 @@ pub struct HostEnv {
     build: Arc<FunctionBuildConfig>,
     cache_dir: PathBuf,
     build_fn: BuildFn,
+    narration_fn: NarrationFn,
 }
 
 impl HostEnv {
@@ -79,14 +71,8 @@ impl HostEnv {
             build: Arc::new(build),
             cache_dir,
             build_fn: build_function_with_config,
+            narration_fn: narration::check,
         }
-    }
-
-    /// The same, with `context` for each dispatch's `Context`.
-    #[must_use]
-    pub fn with_context_config(mut self, context: ContextConfig) -> Self {
-        self.context = context;
-        self
     }
 }
 
@@ -216,8 +202,25 @@ pub enum ImplementError {
 #[serde(deny_unknown_fields)]
 struct SourceReply {
     source: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    test_inputs: Option<Outputs>,
+    /// `None` when absent; a present value (even `null`) is checked (D39 a).
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    test_inputs: Option<Value>,
+}
+
+/// A field that is present, even as `null`.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
+}
+
+impl SourceReply {
+    /// The helper's test inputs, when they are an object.
+    fn inputs(&self) -> Option<&Outputs> {
+        self.test_inputs.as_ref().and_then(Value::as_object)
+    }
 }
 
 /// The function being implemented, with its place in the plan.
@@ -271,8 +274,8 @@ impl Builder {
                     return Ok(Candidate {
                         function: function_id.to_owned(),
                         digest: module.digest(),
+                        test_inputs: reply.inputs().cloned(),
                         source: reply.source,
-                        test_inputs: reply.test_inputs,
                         component,
                         module,
                         iterations: iteration,
@@ -371,7 +374,7 @@ impl Target<'_> {
             (None, false) => problems.push(
                 "test_inputs is missing: give the value of each input description".to_owned(),
             ),
-            (Some(given), false) => {
+            (Some(Value::Object(given)), false) => {
                 let inputs = &self.function.inputs;
                 for input in inputs.iter().filter(|i| !given.contains_key(*i)) {
                     let input = validate::quote(input);
@@ -382,6 +385,8 @@ impl Target<'_> {
                     problems.push(format!("test_inputs has {key}, which is not an input"));
                 }
             }
+            (Some(_), false) => problems
+                .push("test_inputs must be an object: input description -> value".to_owned()),
             (None, true) => {}
         }
         problems
@@ -396,7 +401,7 @@ impl Target<'_> {
                 .map(|p| (p.description.clone(), p.value.clone()))
                 .collect()
         } else {
-            reply.test_inputs.clone().unwrap_or_default()
+            reply.inputs().cloned().unwrap_or_default()
         }
     }
 
@@ -416,8 +421,8 @@ impl Target<'_> {
             env.build_fn,
         );
         let built = blocking(move || build_fn(&source, &gate, &dir, &build_config)).await?;
-        let (source, narration_cfg) = (reply.source.clone(), cfg.clone());
-        let narration = blocking(move || narration::check(&source, &narration_cfg)).await??;
+        let (source, narration_cfg, check) = (reply.source.clone(), cfg.clone(), env.narration_fn);
+        let narration = blocking(move || check(&source, &narration_cfg)).await??;
         let (mut found, path) = match built {
             Ok(path) => (Vec::new(), Some(path)),
             Err(e) => (host_feedback(e)?, None),

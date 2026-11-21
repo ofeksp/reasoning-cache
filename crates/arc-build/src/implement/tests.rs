@@ -459,6 +459,16 @@ async fn invalid_replies_are_reasked() {
             json!({"source": ENTRY_RS, "test_inputs": {MORNING: 1}}).to_string(),
             "omit test_inputs",
         ),
+        (
+            "total",
+            json!({"source": ENTRY_RS, "test_inputs": null}).to_string(),
+            "omit test_inputs",
+        ),
+        (
+            "add",
+            json!({"source": ADD_RS, "test_inputs": null}).to_string(),
+            "test_inputs must be an object",
+        ),
     ];
     for (function, bad, needle) in cases {
         let (r, reqs) = implement(function, &[&bad, &bad, &bad], cfg(5, 1), &env_no_build()).await;
@@ -658,6 +668,28 @@ async fn narration_problems_block_dispatch() {
     assert!(
         !fb.iter().any(|f| f.message.contains("DISPATCHED")),
         "{fb:?}"
+    );
+}
+
+#[tokio::test]
+async fn narration_error_is_a_host_fault() {
+    fn failing(_: &str, _: &BuilderConfig) -> Result<Vec<String>, NarrationError> {
+        Err(NarrationError::Internal)
+    }
+    let mut env = env_no_build_after_gate();
+    env.narration_fn = failing;
+    let bad = helper_reply(&format!("{HASHMAP_ADD}{ADD_RS}"), &json!(3), &json!(4));
+    let (r, reqs) = implement("add", &[&bad, &add_reply()], cfg(5, 2), &env).await;
+    assert_eq!(reqs.len(), 1, "no further B call");
+    assert!(
+        matches!(
+            r,
+            Err(ImplementError::Host {
+                source: HostFault::Narration(NarrationError::Internal),
+                ..
+            })
+        ),
+        "{r:?}"
     );
 }
 
