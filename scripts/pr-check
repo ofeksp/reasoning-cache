@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Print the approval evidence for PR <n>. It only gathers facts for the manager:
+# IT IS NOT AN APPROVAL, and a clean output does not mean the PR may merge.
+# (B3 in docs/orchestration-review.md)
+#
+# Usage: scripts/pr-check <n>
+set -euo pipefail
+
+n="${1:?usage: scripts/pr-check <n>}"
+[[ "$n" =~ ^[0-9]+$ ]] || { echo "PR number must be numeric: $n" >&2; exit 64; }
+
+repo="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
+info="$(gh pr view "$n" --json headRefOid,headRefName,mergeable,state,title)"
+head="$(jq -r .headRefOid <<<"$info")"
+
+echo "== PR #$n: $(jq -r .title <<<"$info")"
+echo "NOTE: evidence only. This is not an approval; the manager decides."
+echo "head:      $head ($(jq -r .headRefName <<<"$info"))"
+echo "state:     $(jq -r .state <<<"$info"), mergeable: $(jq -r .mergeable <<<"$info")"
+
+git fetch --quiet origin main "pull/$n/head"
+if git merge-base --is-ancestor origin/main "$head"; then
+  echo "main:      head includes origin/main ($(git rev-parse --short origin/main))"
+else
+  echo "main:      head does NOT include the latest origin/main: merge main in before the approval run"
+fi
+
+files="$(git diff --name-only "origin/main...$head")"
+docs_only=yes
+[[ -z "$files" ]] && docs_only="n/a (no diff against origin/main)"
+while IFS= read -r f; do
+  [[ -z "$f" ]] && continue
+  case "$f" in docs/* | *.md | .claude/agents/*) ;; *) docs_only=no ;; esac
+done <<<"$files"
+echo "docs-only: $docs_only (required gate: $([[ $docs_only == yes ]] && echo docs || echo full))"
+
+echo "== Gate evidence for exactly $head"
+gh api "repos/$repo/issues/$n/comments" --paginate \
+  --jq ".[] | select(.body | contains(\"**gate-pr:**\") and contains(\"$head\")) |
+        \"gate-pr comment: \" + (.body | split(\"\\n\")[0]) + \" (\" + .html_url + \")\"" ||
+  true
+gh api "repos/$repo/actions/runs?head_sha=$head&per_page=50" \
+  --jq '.workflow_runs[] | "CI run \(.id): \(.name) \(.event) \(.status)/\(.conclusion // "-") \(.html_url)"' ||
+  true
+
+echo "== Added lines outside tests (unwrap/expect/panic!/unsafe/#[allow)"
+# Heuristic: skips test files and test-support dirs, not inline #[cfg(test)] modules.
+git diff -U0 "origin/main...$head" -- '*.rs' ':!**/tests/**' ':!**/tests.rs' ':!**/test_support/**' |
+  grep -nE '^\+[^+].*(\.unwrap\(\)|\.expect\(|panic!|unsafe|#\[allow)' || echo "(none)"
+
+echo "== Dependencies"
+git diff -U0 "origin/main...$head" -- '**/Cargo.toml' ':!Cargo.toml' |
+  grep -E '^\+[^+]' | grep -vE 'workspace *= *true|^\+\s*(\[|#|$)' || echo "(no crate-level deps outside [workspace.dependencies])"
+git diff -U0 "origin/main...$head" -- Cargo.toml | grep -E '^\+[^+]' || echo "(root Cargo.toml unchanged)"
+
+echo "== docs/ARCHITECTURE.md"
+arch="$(git diff -U0 "origin/main...$head" -- docs/ARCHITECTURE.md | grep -E '^[+-][^+-]' || true)"
+if [[ -z "$arch" ]]; then
+  echo "(unchanged)"
+else
+  printf '%s\n' "$arch" | cut -c1-140
+  echo "D-numbers touched: $(printf '%s\n' "$arch" | grep -oE '\bD[0-9]+\b' | sort -u | tr '\n' ' ')"
+fi
+echo "== Changed files"
+printf '%s\n' "$files"
+echo "NOTE: evidence only. This is not an approval."

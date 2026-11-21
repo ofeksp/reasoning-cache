@@ -14,11 +14,16 @@
 #   - e2e test binaries are named `e2e*` (e.g. crates/<crate>/tests/e2e_build.rs)
 #   - live tests are `#[ignore = "live: …"]` and read the budget from ARC_BUDGET_USD
 #
+# Pass stamp (B8): a passing `test` (or higher) on a working tree with no changes during the run
+# writes `<target>/gate-stamp/test` = "<tree of the working tree> <rustc -V>". The pre-push hook
+# (`scripts/pre-push-gate`) skips `gate test` only when the pushed tree matches it exactly, and
+# never in CI. Local convenience only: `scripts/gate-pr` and CI are the backstop.
+#
 # Usage: scripts/gate [fast|test|full|live|docs]   (default: test)
 set -euo pipefail
 
 level="${1:-test}"
-case "$level" in fast|test|full|live|docs) ;; *)
+case "$level" in fast|test|full|live|docs|--stamp-key) ;; *)
   echo "usage: $0 [fast|test|full|live|docs]" >&2; exit 64 ;;
 esac
 
@@ -32,6 +37,29 @@ step() { printf '\n\033[1;34m[gate:%s]\033[0m %s\n' "$level" "$*"; }
 need() { command -v "$1" >/dev/null 2>&1 || { echo "missing tool: $1 (run scripts/bootstrap.sh)" >&2; exit 127; }; }
 
 guests=(--manifest-path guests/Cargo.toml)
+
+stamp_file="${CARGO_TARGET_DIR:-target}/gate-stamp/test"
+
+# Tree hash of the working tree (tracked + untracked, minus ignored files), via a throwaway
+# index so the real index is untouched; plus the toolchain. Shared with scripts/pre-push-gate.
+stamp_key() {
+  local tmp tree
+  tmp="$(mktemp "${TMPDIR:-/tmp}/gate-index.XXXXXX")"
+  GIT_INDEX_FILE="$tmp" git read-tree HEAD &&
+    GIT_INDEX_FILE="$tmp" git add -A &&
+    tree="$(GIT_INDEX_FILE="$tmp" git write-tree)" || { rm -f "$tmp"; return 1; }
+  rm -f "$tmp"
+  printf '%s %s\n' "$tree" "$(rustc -V)"
+}
+
+write_stamp() { # $1 = key taken before the tests ran
+  local key_after
+  key_after="$(stamp_key)" || return 0
+  if [[ "$1" != "$key_after" ]]; then
+    step "stamp not written: the working tree changed during the run"; return 0
+  fi
+  mkdir -p "$(dirname "$stamp_file")" && printf '%s\n' "$1" >"$stamp_file"
+}
 
 run_fast() {
   step "rustfmt";  cargo fmt --all -- --check
@@ -79,9 +107,14 @@ if [[ "$level" == docs ]]; then
   step "PASS"; exit 0
 fi
 
+# Internal: print the stamp key of the working tree (used by scripts/pre-push-gate).
+if [[ "$level" == --stamp-key ]]; then stamp_key; exit; fi
+
+stamp_before="$(stamp_key || true)"
 run_fast
 [[ "$level" == fast ]] && { step "PASS"; exit 0; }
 run_test
+[[ -n "$stamp_before" ]] && write_stamp "$stamp_before"
 [[ "$level" == test ]] && { step "PASS"; exit 0; }
 run_full
 [[ "$level" == full ]] && { step "PASS"; exit 0; }

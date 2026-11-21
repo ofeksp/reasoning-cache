@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Make a throwaway copy of PR <n>'s head for a reviewer that edits files (mutation testing,
+# PoCs), so nothing it changes can reach the lead's worktree or a push. The copy is a plain
+# `git archive` export with no .git, and cargo uses its own target dir inside it.
+# (A2/B6 in docs/orchestration-review.md)
+#
+# Usage: scripts/review-copy <n> <agent-name>     prints the copy's path
+set -euo pipefail
+
+n="${1:?usage: scripts/review-copy <n> <agent-name>}"
+agent="${2:?usage: scripts/review-copy <n> <agent-name>}"
+[[ "$n" =~ ^[0-9]+$ ]] || { echo "PR number must be numeric: $n" >&2; exit 64; }
+[[ "$agent" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "agent name: letters, digits, - and _ only" >&2; exit 64; }
+
+head="$(gh pr view "$n" --json headRefOid --jq .headRefOid)"
+git fetch --quiet origin "pull/$n/head"
+[[ "$(git rev-parse FETCH_HEAD)" == "$head" ]] || { echo "PR #$n head moved; retry" >&2; exit 1; }
+
+dir="${TMPDIR:-/tmp}"
+dir="${dir%/}/review-$agent-$n"
+rm -rf "$dir"
+mkdir -p "$dir"
+git archive "$head" | tar -x -C "$dir"
+printf '%s\n' "$head" >"$dir/.review-head"
+echo "review-copy: PR #$n head $head"
+echo "$dir"
