@@ -4,7 +4,7 @@ D5 is decided (user, 2026-11-20): cache functions are `wasm32-wasip2` components
 `wasmtime`. M3 builds the host and runs a **hand-written** cache end to end. Decisions
 D25–D31 in `docs/ARCHITECTURE.md` belong to M3.
 
-Order: 01 → (01b ∥ 02) → 03 → (04 ∥ 05) → 06; 05 also needs 01b (06 waits for M2 slice 04 on `main`).
+Order: 01 → (01b ∥ 02) → 03 → 04 → 05a → 05b → 06; 05b also needs 01b (06 waits for M2 slice 04 on `main`).
 
 | # | Slice | Depends on | Security review |
 |---|---|---|---|
@@ -13,7 +13,8 @@ Order: 01 → (01b ∥ 02) → 03 → (04 ∥ 05) → 06; 05 also needs 01b (06 
 | 02 | [Sandboxed invocation: load/store/narrate + limits](02-sandboxed-invocation.md) | 01 | yes (fuel, epoch, memory, WASI) |
 | 03 | [`do`, function registry, outputs](03-do-and-registry.md) | 02 | yes (frame isolation, depth) |
 | 04 | [LLM and tool primitives behind a host trait](04-llm-primitives.md) | 02 | yes (model output into the host) |
-| 05 | [Hand-written GSM8K cache, e2e](05-gsm8k-cache-e2e.md) | 01b, 03 | yes (sign-off on the whole sandbox) |
+| 05a | [Host hardening before the e2e](05a-host-hardening.md) | 03, 04 | yes (caps, component cache) |
+| 05b | [Hand-written GSM8K cache, e2e, D29 calibration](05b-gsm8k-cache-e2e.md) | 05a, 01b | yes (sign-off on the whole sandbox) |
 | 06 | [arc-llm adapter for the primitives](06-arc-llm-adapter.md) | 04, M2/04 | yes (paid path through the guard) |
 
 Every slice: `reviewer-spec` runs on a **different model** than the implementer (Sonnet for

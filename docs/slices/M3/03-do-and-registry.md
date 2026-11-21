@@ -68,7 +68,8 @@ addressed by natural-language descriptions, not names.
   `()`, and a shared type would let a stub handle pass as an `outputs` handle (carried caveat).
 - `outputs` resource methods: `load(query)` searches **only** that outputs layer (threshold =
   `ctx.config().load_min_score`), `get(description)` is exact, `to-json()` returns the JSON object.
-  Dropping the handle frees it.
+  `get` and `to-json` return `result<_, host-error>` (D26 amendment, review round 1), so the
+  returned-bytes budget can refuse them with `limit`. Dropping the handle frees it.
 - Narration entries get `depth` and the callee's **resolved registry description** (not the
   caller's query); that description is already counted in `max_narration_bytes` (02).
 

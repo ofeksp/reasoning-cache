@@ -1,7 +1,13 @@
-# Slice 05: hand-written GSM8K-style cache, end to end (M3)
+# Slice 05b: hand-written GSM8K-style cache, end to end, and D29 calibration (M3)
 
-**Branch:** `m3/05-gsm8k-cache-e2e` **Depends on:** 03 (and 04 if merged; not required)
-**Reviewers:** spec, rust, tests, security (final sandbox sign-off)
+**Branch:** `m3/05b-gsm8k-cache-e2e` **Depends on:** 05a (`05a-host-hardening.md`), 01b, 03, 04
+**Reviewers:** spec (different model than the implementer), rust, tests, security (final
+sandbox sign-off)
+
+Split from slice 05 by the lead (manager's criterion 4). Manager's binding criteria for this
+part: calibrate every D29 default from measurements on this e2e workload (criterion 2), no paid
+API ever (criterion 3), fix the M3-03 Next §4/§5 items this slice touches and list the rest
+(criterion 5). See "D29 calibration" below.
 
 ## Goal
 A hand-written cache (no LLM) for one GSM8K-style problem class, compiled to wasm, registered
@@ -41,6 +47,29 @@ does she pick in total?" Parameters: morning amount, afternoon fraction of the m
   source-gate allow-lists and why (`BTreeMap` not `HashMap`: `wasi:random` is denied), how to
   build and register one. M4's builder prompt will point at this.
 
+## D29 calibration (binding, manager's criterion 2)
+- **Measure on this workload:** a test-only probe (not part of the public API unless it
+  is a small `Invocation` stats struct worth keeping) records, for the three e2e runs: fuel
+  used, guest time, peak linear memory per instance and summed, instances and memories created,
+  max depth, peak live `outputs` handles, returned bytes, parsed JSON bytes, embedder calls and
+  embedded bytes, import argument bytes, stored entries/bytes, narration entries/bytes. Also
+  measure: a `max_call_depth`-deep chain and a wide fan-out (existing fixtures) for the
+  instance/depth caps; `use-primitives` with `FakePrimitives` for the host overhead of the
+  primitive caps.
+- **Set defaults with a stated headroom rule** (e.g. ≥ 50× the e2e workload, or the hardware
+  limit for the memory caps, whichever is the binding concern), keep each default within the
+  bound that motivated its cap (the DoS cases in D29/handoffs), and check that the e2e still
+  passes at the new defaults.
+- **Record in D29:** a table "cap → measured on e2e → default → headroom → method", the
+  machine/toolchain the numbers came from, and remove "uncalibrated" **only** where a
+  measurement backs the value. Values that depend on something not measurable offline (real
+  LLM latency for `max_primitive_time`, real EmbeddingGemma cost for `max_embed_bytes` if the
+  model is not present, `do_min_score` on a real embedder) stay marked uncalibrated with the
+  reason. **No paid API, no live recording**: if a real recording seems necessary, stop and ask
+  the lead.
+- A test fails if a measured e2e quantity exceeds 1/10 of its default (so a regression or a
+  default lowered too far shows up).
+
 ## Acceptance criteria
 - [ ] `(48, 0.5)` → `{"total apples picked": 72}`; `(30, 1/3)` → 40; `(7, 2)` (twice as many) →
       21. Values compared as JSON numbers (document integer vs float handling).
@@ -58,9 +87,12 @@ does she pick in total?" Parameters: morning amount, afternoon fraction of the m
       only, only allow-listed macros/derives; the builder calls `build_function` and feeds
       `SourceError`s back to B verbatim.
 
+- [ ] D29 calibration done as above; e2e passes at the new defaults; `calibration_headroom`
+      test in place.
+
 ## Tests to add first
 `e2e_gsm8k::{solves_seed, solves_variant_numbers, solves_twice_as_many, narration_trace_shape,
-unrelated_query_misses}`.
+unrelated_query_misses, calibration_headroom}`.
 
 ## Out of scope
 - T parameter extraction, IS1 entry-point matching (M5). Generating the cache (M4).

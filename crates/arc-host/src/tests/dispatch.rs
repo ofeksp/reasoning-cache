@@ -244,7 +244,7 @@ fn do_recursion_bomb_is_refused_at_max_call_depth() {
 }
 
 #[test]
-fn do_nested_default_config() {
+fn full_depth_chain_runs_at_defaults() {
     // A chain of `max_call_depth` nested `do`s instantiates with every default limit
     // (`max_memories`, `max_instances`, `max_total_memory_bytes`).
     let config = HostConfig::default();
@@ -866,4 +866,336 @@ fn do_exits_a_trapped_callee_frame_itself() {
     );
     // Two context layers plus the entry function's payload layer; the callee's is gone.
     assert_eq!(*depth.lock().unwrap(), Some(3));
+}
+
+// --- M3/05a: host hardening -------------------------------------------------------------
+
+#[test]
+fn component_cache_is_bounded_lru() {
+    let mut config = HostConfig::default();
+    config.max_cached_components = 2;
+    let f = script_fixture(&config);
+    let digest = |package: &str| f.module(package).digest();
+    let pres = f.exec.pres();
+    // Results are irrelevant here (some guests need a payload): linking happens first.
+    let _ = f.run("echo", &Outputs::new());
+    let _ = f.run("sum", &Outputs::new());
+    let _ = f.run("echo", &Outputs::new()); // a hit: echo is now the most recently used
+    assert_eq!(pres.links(), 2);
+    let _ = f.run("double", &Outputs::new()); // evicts sum, the least recently used
+    assert_eq!(pres.len(), 2);
+    assert!(pres.contains(&digest("echo")));
+    assert!(pres.contains(&digest("double")));
+    assert!(!pres.contains(&digest("sum")));
+    let _ = f.run("sum", &Outputs::new()); // evicts echo
+    assert!(!pres.contains(&digest("echo")));
+    assert_eq!(pres.links(), 4);
+    // An evicted module links again and still runs.
+    f.run("echo", &Outputs::new()).unwrap();
+    assert_eq!((pres.links(), pres.len()), (5, 2));
+    // Linking never ran under the cache lock.
+    assert_eq!(pres.links_under_lock(), 0);
+}
+
+#[test]
+fn component_cache_recovers_from_poison() {
+    let f = script_fixture(&HostConfig::default());
+    f.run("echo", &Outputs::new()).unwrap();
+    f.exec.pres().poison();
+    // A cached module (lookup) and a new one (lookup, link, insert) both still run.
+    f.run("echo", &Outputs::new()).unwrap();
+    f.script(&json!([do_script(&json!([]))])).unwrap();
+    assert!(f.exec.pres().contains(&f.module("script").digest()));
+}
+
+/// What the `script` guest sends as `do`'s payload for a callee running `ops`.
+fn payload_len(ops: &Value) -> usize {
+    json!({"the script": ops}).to_string().len()
+}
+
+/// How often "the script" was embedded: 2 for an entry script, plus 2 per callee that ran.
+fn script_embeds(f: &Fixture) -> usize {
+    let texts = f.embedder.texts.lock().unwrap();
+    texts.iter().filter(|t| *t == "the script").count()
+}
+
+#[test]
+fn do_payload_counts_against_stored_bytes() {
+    let empty = json!([]);
+    let p = payload_len(&empty);
+    let mut config = HostConfig::default();
+    // One byte short for the payload alone: refused, and the callee never ran.
+    config.max_stored_bytes = p - 1;
+    let f = script_fixture(&config);
+    assert_eq!(
+        guest_err(f.script(&json!([do_script(&empty)]))),
+        "op 0: limit"
+    );
+    assert_eq!(script_embeds(&f), 2);
+    // Exactly the payload fits.
+    config.max_stored_bytes = p;
+    script_fixture(&config)
+        .script(&json!([do_script(&empty)]))
+        .unwrap();
+    // A caller's stored entry plus the payload: each fits alone, together they do not.
+    let store = json!({"store": ["s", "x".repeat(98)]}); // 1 + 100 bytes
+    config.max_stored_bytes = p + 100;
+    let f = script_fixture(&config);
+    f.script(&json!([store])).unwrap();
+    assert_eq!(
+        guest_err(f.script(&json!([store, do_script(&empty)]))),
+        "op 1: limit"
+    );
+    // Every live callee frame counts: the inner payload is refused while the outer one lives.
+    let middle = json!([do_script(&empty)]);
+    config.max_stored_bytes = payload_len(&middle) + p - 1;
+    let f = script_fixture(&config);
+    assert_eq!(
+        guest_err(f.script(&json!([do_script(&middle)]))),
+        "op 0: callee-failed(op 0: limit)"
+    );
+    config.max_stored_bytes = payload_len(&middle) + p;
+    script_fixture(&config)
+        .script(&json!([do_script(&middle)]))
+        .unwrap();
+}
+
+/// Runs `package` and returns the live payload bytes the executor found when it restored the
+/// context, after every `do` frame had exited.
+fn payload_bytes_after(
+    f: &mut Fixture,
+    package: &str,
+    payload: &Outputs,
+) -> (usize, Result<Invocation, ExecError>) {
+    let seen = Arc::new(Mutex::new(None));
+    f.exec.hooks.restore_payload_bytes = Arc::clone(&seen);
+    let result = f.run(package, payload);
+    let seen = seen
+        .lock()
+        .unwrap()
+        .expect("the executor restored the context");
+    (seen, result)
+}
+
+#[test]
+fn do_payload_bytes_released_on_return() {
+    let empty = json!([]);
+    let p = payload_len(&empty);
+    let mut config = HostConfig::default();
+    // Ok: once the callee returned, the caller can store what its payload took.
+    config.max_stored_bytes = p + 10;
+    let mut f = script_fixture(&config);
+    let store = json!({"store": ["s", "x".repeat(p + 7)]}); // 1 + p + 9 bytes
+    let ops = outputs(&[("the script", json!([do_script(&empty), store]))]);
+    let (live, result) = payload_bytes_after(&mut f, "script", &ops);
+    result.unwrap();
+    assert_eq!(live, 0);
+    // Err: the callee's `run` fails; the caller sees `callee-failed`.
+    let failing = json!([{"no such op": 0}]);
+    let ops = outputs(&[("the script", json!([do_script(&failing)]))]);
+    let mut f = script_fixture(&HostConfig::default());
+    let (live, result) = payload_bytes_after(&mut f, "script", &ops);
+    let msg = guest_err(result);
+    assert!(msg.starts_with("op 0: callee-failed(unknown op"), "{msg}");
+    assert_eq!(live, 0);
+    // Trap: the callee runs out of fuel, which aborts the invocation.
+    let mut config = HostConfig::default();
+    config.fuel_per_invocation = 20_000_000;
+    let mut f = Fixture::new(&config, &[("spin forever", "spin")]);
+    let (live, result) = payload_bytes_after(&mut f, "call-spin", &Outputs::new());
+    assert_eq!(result.unwrap_err(), ExecError::OutOfFuel);
+    assert_eq!(live, 0);
+}
+
+/// Smallest count limit (instances when `instances`, else memories) under which `package`
+/// instantiates in a fresh store.
+fn min_count(f: &Fixture, package: &str, instances: bool) -> u32 {
+    let engine = f.exec.engine().engine();
+    let module = f.module(package);
+    let pre = crate::exec::linker(engine, &module)
+        .unwrap()
+        .instantiate_pre(module.component())
+        .unwrap();
+    (1..=64)
+        .find(|&n| {
+            let mut config = HostConfig::default();
+            config.max_instances = if instances { n } else { 1000 };
+            config.max_memories = if instances { 1000 } else { n };
+            let mut store = wasmtime::Store::new(engine, crate::imports::test_state(&config));
+            store.limiter(|s| &mut s.limiter);
+            store.set_fuel(u64::MAX).unwrap();
+            store.set_epoch_deadline(u64::MAX / 2);
+            pre.instantiate(&mut store).is_ok()
+        })
+        .unwrap_or_else(|| panic!("{package} does not instantiate"))
+}
+
+#[test]
+fn instances_per_guest_is_measured() {
+    let f = script_fixture(&HostConfig::default());
+    for package in ["echo", "script", "double", "self-recurse"] {
+        assert_eq!(
+            min_count(&f, package, true),
+            crate::GUEST_INSTANCES,
+            "{package}"
+        );
+        assert_eq!(
+            min_count(&f, package, false),
+            crate::GUEST_MEMORIES,
+            "{package}"
+        );
+    }
+}
+
+#[test]
+fn validate_requires_depth_instances() {
+    let chain = 17; // default max_call_depth 16, plus the entry function
+    HostConfig::default().validate().unwrap();
+    let invalid = |config: &HostConfig| match config.validate() {
+        Err(HostError::InvalidConfig { field, .. }) => field,
+        other => panic!("expected InvalidConfig, got {other:?}"),
+    };
+    let mut config = HostConfig::default();
+    config.max_instances = crate::GUEST_INSTANCES * chain - 1;
+    assert_eq!(invalid(&config), "max_instances");
+    config.max_instances = crate::GUEST_INSTANCES * chain;
+    config.validate().unwrap();
+    let mut config = HostConfig::default();
+    config.max_memories = crate::GUEST_MEMORIES * chain - 1;
+    assert_eq!(invalid(&config), "max_memories");
+    config.max_memories = crate::GUEST_MEMORIES * chain;
+    config.validate().unwrap();
+    // A shallower chain needs fewer.
+    config.max_call_depth = 1;
+    config.max_instances = crate::GUEST_INSTANCES * 2;
+    config.max_memories = crate::GUEST_MEMORIES * 2;
+    config.validate().unwrap();
+}
+
+#[test]
+fn total_instantiation_budget_gives_limit() {
+    // The budget counts every instantiation of the invocation, dead callees included: room for
+    // the entry function and two callees, so the third sequential `do` is refused.
+    let mut config = HostConfig::default();
+    config.max_call_depth = 2;
+    config.max_instances = crate::GUEST_INSTANCES * 3;
+    config.validate().unwrap();
+    let f = script_fixture(&config);
+    assert_eq!(
+        guest_err(f.script(&json!([{"repeat": [10, do_script(&json!([]))]}]))),
+        "op 0.2: limit"
+    );
+}
+
+/// `ops` succeeds when `set` gives the cap exactly `total` bytes and fails with `expected`
+/// one byte below, so every charge in `total` is exact.
+fn assert_exact(set: fn(&mut HostConfig, usize), total: usize, ops: &Value, expected: &str) {
+    let mut config = HostConfig::default();
+    set(&mut config, total);
+    script_fixture(&config)
+        .script(ops)
+        .expect("exactly the charged bytes fit");
+    set(&mut config, total - 1);
+    assert_eq!(guest_err(script_fixture(&config).script(ops)), expected);
+}
+
+fn arg_cap(c: &mut HostConfig, n: usize) {
+    c.max_import_arg_bytes = n;
+}
+
+fn embed_cap(c: &mut HostConfig, n: usize) {
+    c.max_embed_bytes = n;
+}
+
+#[test]
+fn import_arg_bytes_shared_across_do_tree() {
+    // Charged: the entry's load "the script" (10) and two 100-byte narrations; `do`'s
+    // description (12) and payload text; the callee's load (10) and two narrations. Each
+    // script alone (210) is far under the cap, so the tree shares one budget.
+    let narrations = json!({"repeat": [2, {"narrate": "x".repeat(100)}]});
+    let ops = json!([narrations, do_script(&json!([narrations]))]);
+    let total = 10 + 200 + SCRIPT.len() + payload_len(&json!([narrations])) + 10 + 200;
+    assert_exact(arg_cap, total, &ops, "op 1: callee-failed(op 0.1: limit)");
+}
+
+#[test]
+fn embed_bytes_shared_across_do_tree() {
+    // Embedded: the entry's load "the script" (10) and two 100-byte queries; `do`'s
+    // description (12) and payload key (10); the callee's load (10) and two queries.
+    let loads = json!({"repeat": [2, {"load": "y".repeat(100)}]});
+    let ops = json!([loads, do_script(&json!([loads]))]);
+    let total = 10 + 200 + SCRIPT.len() + 10 + 10 + 200;
+    assert_exact(embed_cap, total, &ops, "op 1: callee-failed(op 0.1: limit)");
+}
+
+#[test]
+fn embed_bytes_count_every_payload_key() {
+    // The entry's load (10), `do`'s description (12), all three payload keys (10 + 5 + 5),
+    // the callee's load (10). One byte less refuses the callee's load, the last embedding;
+    // charging only one payload key would leave room for it.
+    let ops = json!([{"do": [SCRIPT, {"the script": [], "a key": 1, "b key": 2}]}]);
+    assert_exact(
+        embed_cap,
+        10 + 12 + 20 + 10,
+        &ops,
+        "op 0: callee-failed(host error: limit exceeded: this invocation would embed 52 bytes \
+         of text, limit is 51)",
+    );
+}
+
+#[test]
+fn embed_bytes_count_outputs_load_queries() {
+    // The entry's load (10), `do` (12 + 10), the callee's load (10), the `outputs.load` query
+    // (50), then the caller stores "missed: <query>" (58), a new description.
+    let query = "q".repeat(50);
+    let ops = json!([do_script(&json!([])), {"outputs_load": [0, query]}]);
+    assert_exact(embed_cap, 10 + 22 + 10 + 50 + 58, &ops, "op 1: limit");
+}
+
+#[test]
+fn callee_store_counts_its_live_payload() {
+    // While the callee runs, its own payload text counts with what it stores: a 101-byte
+    // entry fits beside the payload only if both together are within the cap.
+    let callee = json!([{"store": ["s", "x".repeat(98)]}]);
+    let p = payload_len(&callee);
+    let ops = json!([do_script(&callee)]);
+    let set = |c: &mut HostConfig, n: usize| c.max_stored_bytes = n;
+    assert_exact(set, p + 101, &ops, "op 0: callee-failed(op 0: limit)");
+}
+
+#[test]
+fn exit_rejects_depth_mismatch() {
+    let mut s = crate::imports::test_state(&HostConfig::default());
+    let frame = s.ctx.enter(&Outputs::new()).unwrap();
+    s.push_scope("a callee".into(), 0);
+    // Something left a layer behind on top of the callee's.
+    let _stray = s.ctx.enter(&Outputs::new()).unwrap();
+    let depth = s.ctx.depth();
+    let Err(err) = crate::dispatch::exit(&mut s, frame) else {
+        panic!("a depth mismatch must fault");
+    };
+    assert_eq!(
+        crate::exec::classify(&err),
+        Some(ExecError::Host(format!(
+            "do: context depth is {depth} after the callee, expected {}",
+            depth - 1
+        )))
+    );
+}
+
+#[test]
+fn registry_threshold_negative_zero() {
+    // `-0.0 == 0.0`: a registry built with either threshold runs on an executor with the other.
+    for (exec_score, registry_score) in [(0.0f32, -0.0f32), (-0.0, 0.0)] {
+        let mut config = HostConfig::default();
+        config.do_min_score = exec_score;
+        let f = script_fixture(&config);
+        config.do_min_score = registry_score;
+        let registry = Arc::new(FunctionRegistry::new(f.embedder.clone(), &config).unwrap());
+        let module = f.module("echo");
+        let (mut ctx, _frame, _) = two_layer_ctx_with(f.embedder.clone());
+        f.exec
+            .invoke(&mut ctx, &registry, &module, &Outputs::new())
+            .unwrap();
+    }
 }

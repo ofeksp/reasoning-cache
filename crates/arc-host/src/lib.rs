@@ -23,6 +23,15 @@
 //! the host itself.
 //!
 //! This crate keeps `wasmtime` out of `arc-core` (D25).
+//!
+//! Cargo feature `test-support` (off by default) exports the scripted `FakePrimitives` and
+//! `PrimitiveCall` for other crates' tests (D26); a build without it does not have them.
+#![cfg_attr(
+    not(feature = "test-support"),
+    doc = "```compile_fail,E0432
+use arc_host::FakePrimitives;
+```"
+)]
 
 mod convert;
 mod dispatch;
@@ -39,14 +48,16 @@ pub mod source_gate;
 #[cfg(test)]
 mod tests;
 
-pub use engine::{HostConfig, HostEngine, MAX_JSON_DEPTH_LIMIT};
+pub use engine::{GUEST_INSTANCES, GUEST_MEMORIES, HostConfig, HostEngine, MAX_JSON_DEPTH_LIMIT};
 pub use error::{ExecError, HostError, MAX_DISPLAYED_SOURCE_ERRORS, RegistryProblem};
 pub use exec::{Executor, Invocation};
 pub use function_build::{FunctionBuildConfig, build_function, build_function_with_config};
 pub use guest_build::{BuildOptions, build_guest};
 pub use imports::{ENTRY_FUNCTION, NarrationEntry};
 pub use module::{CacheModule, ComponentDigest};
-pub use primitives::{FakePrimitives, NoPrimitives, PrimitiveCall, PrimitiveError, Primitives};
+#[cfg(any(test, feature = "test-support"))]
+pub use primitives::{FakePrimitives, PrimitiveCall};
+pub use primitives::{NoPrimitives, PrimitiveError, Primitives};
 pub use registry::FunctionRegistry;
 pub use source_gate::{SourceError, SourceGate, UnsafeExtension};
 

@@ -760,8 +760,11 @@ fn config_validate_rejects_a_tick_longer_than_the_budget() {
 #[test]
 fn config_validate_rejects_zeros() {
     type Zero = fn(&mut HostConfig);
-    let cases: [(&str, Zero); 22] = [
+    let cases: [(&str, Zero); 25] = [
         ("max_returned_bytes", |c| c.max_returned_bytes = 0),
+        ("max_cached_components", |c| c.max_cached_components = 0),
+        ("max_import_arg_bytes", |c| c.max_import_arg_bytes = 0),
+        ("max_embed_bytes", |c| c.max_embed_bytes = 0),
         ("max_total_memory_bytes", |c| c.max_total_memory_bytes = 0),
         ("max_call_depth", |c| c.max_call_depth = 0),
         ("max_outputs_handles", |c| c.max_outputs_handles = 0),
@@ -808,7 +811,12 @@ fn config_validate_rejects_zeros() {
 
 /// Runs `host-flood` in `mode` with the default limits; must finish quickly.
 fn flood(mode: &str) -> Invocation {
-    let exec = executor();
+    flood_with(mode, &HostConfig::default())
+}
+
+/// As [`flood`], with `config`.
+fn flood_with(mode: &str, config: &HostConfig) -> Invocation {
+    let exec = executor_with(config);
     let flood = module(&exec, "host-flood");
     let payload = outputs(&[("the flood mode", json!(mode))]);
     within(Duration::from_secs(60), move || {
@@ -825,7 +833,11 @@ fn load_loop_stops_at_the_embed_call_cap() {
 #[test]
 fn overwrite_loop_stops_at_the_parsed_json_cap() {
     // 64 overwrites of a 1 MiB value hand exactly 64 MiB to the parser; the 65th is refused.
-    let inv = flood("parse");
+    // With the default 64 MiB `max_import_arg_bytes` the arguments (each store's description
+    // too) would run out one store earlier, so that cap is raised here.
+    let mut config = HostConfig::default();
+    config.max_import_arg_bytes = 128 * 1024 * 1024;
+    let inv = flood_with("parse", &config);
     assert_eq!(texts(&inv), ["parse: 64 then limit"]);
     assert_eq!(inv.outputs.len(), 1);
 }
@@ -921,7 +933,7 @@ fn memory_count_is_limited() {
            (core instance $o (instantiate $other))
            (core instance $p (instantiate $other))"#,
     );
-    // `validate` needs `max_memories >= max_call_depth + 1`.
+    // `validate` needs `max_memories >= GUEST_MEMORIES * (max_call_depth + 1)`.
     let mut config = HostConfig::default();
     config.max_call_depth = 1;
     config.max_memories = 2;
@@ -935,16 +947,19 @@ fn memory_count_is_limited() {
 
 #[test]
 fn instance_count_is_limited() {
+    // Eight extra instances; `validate` needs at least GUEST_INSTANCES * (max_call_depth + 1).
     let many = component_with(
         NO_BODY,
-        r"(core module $empty)
-           (core instance (instantiate $empty))
-           (core instance (instantiate $empty))
-           (core instance (instantiate $empty))",
+        &format!(
+            "(core module $empty) {}",
+            "(core instance (instantiate $empty)) ".repeat(8)
+        ),
     );
     let mut config = HostConfig::default();
     invoke_wat(&config, &many).unwrap();
-    config.max_instances = 2;
+    config.max_call_depth = 1;
+    config.max_instances = crate::GUEST_INSTANCES * 2;
+    assert!(config.max_instances < 8);
     assert!(matches!(
         invoke_wat(&config, &many),
         Err(ExecError::Instantiate(_))
@@ -1109,4 +1124,86 @@ fn invalid_json_counts_against_the_parse_cap() {
         state.store("a".into(), "1".into()).unwrap(),
         Err(WitError::Limit(_))
     ));
+}
+
+#[test]
+fn embed_bytes_cap_gives_limit() {
+    let limit = |r: Result<(), WitError>| assert!(matches!(r, Err(WitError::Limit(_))), "{r:?}");
+    let mut config = HostConfig::default();
+    config.max_embed_bytes = 150;
+    let mut s = crate::imports::test_state(&config);
+    // A load query (100), then a new description (49): 149 embedded bytes.
+    s.load("y".repeat(100)).unwrap().unwrap();
+    s.store("d".repeat(49), "1".into()).unwrap().unwrap();
+    // A 2-byte description would make 151.
+    limit(s.store("ee".into(), "1".into()).unwrap());
+    // An overwrite is not embedded, so it is not charged.
+    s.store("d".repeat(49), "2".into()).unwrap().unwrap();
+    // One more byte fits exactly, then nothing does.
+    s.load("q".into()).unwrap().unwrap();
+    limit(s.load("q".into()).unwrap().map(|_| ()));
+
+    // Through a guest: the entry's load "the script" (10) plus two 100-byte queries.
+    config.max_embed_bytes = 10 + 100 + 50;
+    let exec = executor_with(&config);
+    let ops = json!([{"load": "y".repeat(100)}, {"load": "y".repeat(100)}]);
+    let err = checked(
+        &exec,
+        &module(&exec, "script"),
+        &outputs(&[("the script", ops)]),
+    )
+    .unwrap_err();
+    assert_eq!(err, ExecError::Guest("op 1: limit".into()));
+}
+
+#[test]
+fn refused_load_stops_at_budget() {
+    let big = json!("x".repeat(100_000));
+    let mut config = HostConfig::default();
+    config.max_returned_bytes = 1000;
+    let mut s = crate::imports::test_state(&config);
+    s.ctx.store("a big value", big.clone()).unwrap();
+    assert!(matches!(
+        s.load("a big value".into()).unwrap(),
+        Err(WitError::Limit(_))
+    ));
+    // Serialising stopped at the remaining budget, not after the whole 100 002 bytes.
+    let stopped = s
+        .returned_stopped_at
+        .expect("the load was refused while serialising");
+    assert!(stopped <= 1000, "{stopped}");
+    // The writer itself: refused at its bound, accepted when the value fits exactly.
+    let text = big.to_string();
+    assert!(matches!(
+        crate::imports::json_within(&big, text.len() - 1),
+        Err(n) if n < text.len()
+    ));
+    assert_eq!(
+        crate::imports::json_within(&big, text.len()),
+        Ok(text.clone())
+    );
+    // Within the budget the value is returned and charged once.
+    config.max_returned_bytes = text.len();
+    let mut s = crate::imports::test_state(&config);
+    s.ctx.store("a big value", big).unwrap();
+    let loaded = s.load("a big value".into()).unwrap().unwrap().unwrap();
+    assert_eq!(loaded.value, text);
+    assert!(matches!(
+        s.load("a big value".into()).unwrap(),
+        Err(WitError::Limit(_))
+    ));
+
+    // The writer is bounded by the **remaining** budget: after a 602-byte load, a 502-byte
+    // value stops within the 398 bytes left, not within the whole 1000.
+    config.max_returned_bytes = 1000;
+    let mut s = crate::imports::test_state(&config);
+    s.ctx.store("first value", json!("a".repeat(600))).unwrap();
+    s.ctx.store("second value", json!("b".repeat(500))).unwrap();
+    s.load("first value".into()).unwrap().unwrap().unwrap();
+    assert!(matches!(
+        s.load("second value".into()).unwrap(),
+        Err(WitError::Limit(_))
+    ));
+    let stopped = s.returned_stopped_at.expect("refused while serialising");
+    assert!(stopped <= 398, "{stopped}");
 }

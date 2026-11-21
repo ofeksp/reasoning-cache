@@ -190,6 +190,9 @@ pub(crate) struct Scope {
     /// Descriptions stored while this scope's layer was on top, the written set (D27), each
     /// with its stored size (description plus JSON text) for `max_stored_bytes` (D29).
     pub(crate) written: BTreeMap<String, usize>,
+    /// The JSON text length of the payload `do` handed this scope (0 for the entry function),
+    /// charged to `max_stored_bytes` while the scope lives (D29).
+    payload_bytes: usize,
 }
 
 /// The store data of one top-level invocation and every `do` under it (D25).
@@ -220,8 +223,18 @@ pub(crate) struct HostState {
     /// Stored bytes so far in the whole tree (`max_stored_bytes`, D29); a popped callee's
     /// entries are not given back, an overwrite in the same layer replaces the old size.
     stored_bytes: usize,
+    /// JSON text bytes of the payloads of live `do` callee frames (`max_stored_bytes`, D29),
+    /// given back when each frame exits.
+    payload_bytes: usize,
+    /// Bytes of guest-import arguments so far (`max_import_arg_bytes`, D29).
+    import_arg_bytes: usize,
     /// Embedder calls caused by imports so far (`max_embed_calls`, D29).
     embed_calls: usize,
+    /// Bytes of text handed to the embedder by imports so far (`max_embed_bytes`, D29).
+    embed_bytes: usize,
+    /// Where the last value refused by `json_out` stopped serialising (bytes written).
+    #[cfg(test)]
+    pub(crate) returned_stopped_at: Option<usize>,
     /// JSON bytes handed to the parser so far (`max_parsed_json_bytes`, D29).
     parsed_bytes: usize,
     /// JSON bytes returned to the guest so far (`max_returned_bytes`, D29).
@@ -251,6 +264,9 @@ pub(crate) struct TestHooks {
     /// Set by the executor to the context depth it finds when it restores the context, before
     /// it exits the payload frame (shows whether nested `do`s exited their own frames).
     pub(crate) restore_depth: Arc<std::sync::Mutex<Option<usize>>>,
+    /// Set by the executor, when it restores the context, to the live `do` payload bytes
+    /// (D29) it finds: 0 once every callee frame has exited.
+    pub(crate) restore_payload_bytes: Arc<std::sync::Mutex<Option<usize>>>,
 }
 
 impl HostState {
@@ -267,6 +283,7 @@ impl HostState {
             function: function.to_owned(),
             ctx_depth: ctx.depth(),
             written: BTreeMap::new(),
+            payload_bytes: 0,
         };
         Self {
             ctx,
@@ -280,7 +297,12 @@ impl HostState {
             callees: Vec::new(),
             stored_entries: 0,
             stored_bytes: 0,
+            payload_bytes: 0,
+            import_arg_bytes: 0,
             embed_calls: 0,
+            embed_bytes: 0,
+            #[cfg(test)]
+            returned_stopped_at: None,
             parsed_bytes: 0,
             returned_bytes: 0,
             narration: Vec::new(),
@@ -328,24 +350,67 @@ impl HostState {
         std::mem::take(&mut self.entry.written)
     }
 
-    /// Starts a callee's scope (§2.1 `do`) right after its layer was pushed.
-    pub(crate) fn push_scope(&mut self, function: String) {
+    /// Starts a callee's scope (§2.1 `do`) right after its layer was pushed. `payload_bytes`
+    /// were charged by [`Self::charge_payload`] and are given back by [`Self::pop_scope`].
+    pub(crate) fn push_scope(&mut self, function: String, payload_bytes: usize) {
         let ctx_depth = self.ctx.depth();
         self.callees.push(Scope {
             function,
             ctx_depth,
             written: BTreeMap::new(),
+            payload_bytes,
         });
     }
 
-    /// Ends the running callee's scope and frees the `outputs` handles it owned: they lived in
-    /// the callee instance's handle table, which nothing can reach again (D27). `None` if the
-    /// entry function is running (a host bug).
+    /// Ends the running callee's scope, gives back its payload bytes (D29) and frees the
+    /// `outputs` handles it owned: they lived in the callee instance's handle table, which
+    /// nothing can reach again (D27). `None` if the entry function is running (a host bug).
     pub(crate) fn pop_scope(&mut self) -> Option<Scope> {
         let depth = self.call_depth();
         let scope = self.callees.pop()?;
+        self.payload_bytes = self.payload_bytes.saturating_sub(scope.payload_bytes);
         self.outputs.retain(|_, slot| slot.scope != depth);
         Some(scope)
+    }
+
+    /// Live `do` payload bytes (D29).
+    #[cfg(test)]
+    pub(crate) fn live_payload_bytes(&self) -> usize {
+        self.payload_bytes
+    }
+
+    /// Charges a `do` payload's JSON text length to `max_stored_bytes` (D29) until the callee's
+    /// frame exits, or refuses it.
+    pub(crate) fn charge_payload(&mut self, len: usize) -> Result<(), WitError> {
+        let total = self
+            .stored_bytes
+            .saturating_add(self.payload_bytes)
+            .saturating_add(len);
+        let max = self.config.max_stored_bytes;
+        if total > max {
+            return Err(WitError::Limit(format!(
+                "stored values and live do payloads would be {total} bytes, limit is {max}"
+            )));
+        }
+        self.payload_bytes = self.payload_bytes.saturating_add(len);
+        Ok(())
+    }
+
+    /// Charges the byte length of an import's string and JSON arguments to
+    /// `max_import_arg_bytes` (D29), before the import does any other host work, or refuses
+    /// them. The canonical-ABI copy of the arguments has already happened by then (bounded by
+    /// guest time and `max_total_memory_bytes`).
+    pub(crate) fn charge_args(&mut self, args: &[&str]) -> Result<(), WitError> {
+        let len = args.iter().fold(0usize, |n, a| n.saturating_add(a.len()));
+        let total = self.import_arg_bytes.saturating_add(len);
+        let max = self.config.max_import_arg_bytes;
+        if total > max {
+            return Err(WitError::Limit(format!(
+                "this invocation would pass {total} bytes of import arguments, limit is {max}"
+            )));
+        }
+        self.import_arg_bytes = total;
+        Ok(())
     }
 
     /// Whether one more `outputs` handle fits in `max_outputs_handles` (D29). `do` checks it
@@ -425,21 +490,37 @@ impl HostState {
         Ok(())
     }
 
-    /// Counts one embedder call against `max_embed_calls` (D29), or refuses it.
-    pub(crate) fn charge_embed(&mut self) -> Result<(), WitError> {
-        self.charge_embeds(1)
+    /// Counts embedding `text` against `max_embed_calls` and `max_embed_bytes` (D29), or
+    /// refuses it.
+    pub(crate) fn charge_embed(&mut self, text: &str) -> Result<(), WitError> {
+        self.charge_embeds([text])
     }
 
-    /// Counts `n` embedder calls against `max_embed_calls` (D29), or refuses them all.
-    pub(crate) fn charge_embeds(&mut self, n: usize) -> Result<(), WitError> {
+    /// Counts one embedder call per text against `max_embed_calls` and their UTF-8 bytes
+    /// against `max_embed_bytes` (D29), or refuses them all.
+    pub(crate) fn charge_embeds<'a>(
+        &mut self,
+        texts: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), WitError> {
+        let (n, len) = texts.into_iter().fold((0usize, 0usize), |(n, len), t| {
+            (n.saturating_add(1), len.saturating_add(t.len()))
+        });
         let max = self.config.max_embed_calls;
-        let total = self.embed_calls.saturating_add(n);
-        if total > max {
+        let calls = self.embed_calls.saturating_add(n);
+        if calls > max {
             return Err(WitError::Limit(format!(
-                "this invocation would make {total} embedder calls, limit is {max}"
+                "this invocation would make {calls} embedder calls, limit is {max}"
             )));
         }
-        self.embed_calls = total;
+        let max = self.config.max_embed_bytes;
+        let bytes = self.embed_bytes.saturating_add(len);
+        if bytes > max {
+            return Err(WitError::Limit(format!(
+                "this invocation would embed {bytes} bytes of text, limit is {max}"
+            )));
+        }
+        self.embed_calls = calls;
+        self.embed_bytes = bytes;
         Ok(())
     }
 
@@ -548,15 +629,49 @@ pub(crate) fn parse_json(text: &str, config: &HostConfig) -> Result<Value, WitEr
     })
 }
 
+/// A writer that refuses to grow past `max` bytes.
+struct Bounded {
+    buf: Vec<u8>,
+    max: usize,
+}
+
+impl std::io::Write for Bounded {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if data.len() > self.max.saturating_sub(self.buf.len()) {
+            return Err(std::io::Error::other("over the returned-bytes budget"));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `value` as JSON text if it fits in `max` bytes. Otherwise serialisation stops as soon as
+/// the next write would pass `max`, and `Err(n)` gives the `n` bytes written by then.
+/// Serialising a `Value` can only fail when the writer refuses (its keys are strings).
+pub(crate) fn json_within(value: &Value, max: usize) -> Result<String, usize> {
+    let mut out = Bounded {
+        buf: Vec::new(),
+        max,
+    };
+    serde_json::to_writer(&mut out, value).map_err(|_| out.buf.len())?;
+    // `serde_json` writes UTF-8 only, so the lossy branch never runs.
+    Ok(String::from_utf8(out.buf)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
 fn fault(what: &str, e: impl std::fmt::Display) -> wasmtime::Error {
     wasmtime::Error::new(HostFault(format!("{what}: {e}")))
 }
 
 impl HostState {
     /// The checks of `store` that come before any work: text limit, `max_stored_entries` and
-    /// `max_stored_bytes` (D29), counted over the whole `do` tree; only an overwrite in the
-    /// running scope's own layer replaces an earlier size. Returns the entry's size and the new
-    /// stored total.
+    /// `max_stored_bytes` (D29), counted over the whole `do` tree together with the live `do`
+    /// payloads; only an overwrite in the running scope's own layer replaces an earlier size.
+    /// Returns the entry's size and the new stored total (payloads not included).
     fn admit_store(&self, description: &str, value: &str) -> Result<(usize, usize), WitError> {
         self.text_limit("description", description)?;
         let previous = self.scope().written.get(description).copied();
@@ -572,9 +687,10 @@ impl HostState {
             .saturating_sub(previous.unwrap_or(0))
             .saturating_add(size);
         let max_bytes = self.config.max_stored_bytes;
-        if total > max_bytes {
+        let live = total.saturating_add(self.payload_bytes);
+        if live > max_bytes {
             return Err(WitError::Limit(format!(
-                "stored values would be {total} bytes, limit is {max_bytes}"
+                "stored values and live do payloads would be {live} bytes, limit is {max_bytes}"
             )));
         }
         Ok((size, total))
@@ -584,27 +700,28 @@ impl HostState {
 impl Host for HostState {
     /// §2.1 `load`: searches the layers top-down (D12), so a guest also sees its callers'
     /// layers below its payload layer (D27). A miss is `Ok(None)`. Each call embeds the query
-    /// and counts against `max_embed_calls` (D29).
+    /// and counts against `max_embed_calls` and `max_embed_bytes` (D29).
     fn load(&mut self, query: String) -> wasmtime::Result<Result<Option<Loaded>, WitError>> {
         self.timed(|s| {
             #[cfg(test)]
             s.test_delay();
             if let Err(e) = s
-                .text_limit("query", &query)
-                .and_then(|()| s.charge_embed())
+                .charge_args(&[&query])
+                .and_then(|()| s.text_limit("query", &query))
+                .and_then(|()| s.charge_embed(&query))
             {
                 return Ok(Err(e));
             }
             let Some(hit) = s.ctx.load(&query).map_err(|e| fault("load", e))? else {
                 return Ok(Ok(None));
             };
-            // Serialised once (the entry's size is not cached in a context layer), then charged
-            // before it is copied to the guest; serialising is bounded by `max_embed_calls`
-            // times `max_json_bytes`.
-            let value = serde_json::to_string(&hit.value).map_err(|e| fault("load", e))?;
-            if let Err(e) = s.charge_returned(value.len()) {
-                return Ok(Err(e));
-            }
+            // The entry's size is not cached in a context layer: `json_out` serialises within
+            // the remaining budget, so a refused value stops there instead of being serialised
+            // whole.
+            let value = match s.json_out(&hit.value) {
+                Ok(value) => value,
+                Err(e) => return Ok(Err(e)),
+            };
             Ok(Ok(Some(Loaded {
                 description: hit.description,
                 value,
@@ -620,7 +737,8 @@ impl Host for HostState {
     /// Bounded per invocation (D29): `max_stored_entries` distinct descriptions,
     /// `max_stored_bytes` of live description plus JSON text (an overwrite replaces the old
     /// size), `max_parsed_json_bytes` handed to the parser (accepted or not), and
-    /// `max_embed_calls` (a new description is embedded; an overwrite is not).
+    /// `max_embed_calls`/`max_embed_bytes` (a new description is embedded; an overwrite is
+    /// not). Both arguments are charged to `max_import_arg_bytes` first.
     fn store(
         &mut self,
         description: String,
@@ -629,6 +747,9 @@ impl Host for HostState {
         self.timed(|s| {
             #[cfg(test)]
             s.test_delay();
+            if let Err(e) = s.charge_args(&[&description, &value]) {
+                return Ok(Err(e));
+            }
             let (size, total) = match s.admit_store(&description, &value) {
                 Ok(admitted) => admitted,
                 Err(e) => return Ok(Err(e)),
@@ -638,7 +759,7 @@ impl Host for HostState {
                 Err(e) => return Ok(Err(e)),
             };
             if s.ctx.top().get_exact(&description).is_none()
-                && let Err(e) = s.charge_embed()
+                && let Err(e) = s.charge_embed(&description)
             {
                 return Ok(Err(e));
             }
@@ -660,7 +781,10 @@ impl Host for HostState {
         self.timed(|s| {
             #[cfg(test)]
             s.test_delay();
-            if let Err(e) = s.text_limit("narration", &text) {
+            if let Err(e) = s
+                .charge_args(&[&text])
+                .and_then(|()| s.text_limit("narration", &text))
+            {
                 return Ok(Err(e));
             }
             let max_entries = s.config.max_narration_entries;
@@ -701,6 +825,7 @@ impl Host for HostState {
     /// `max_text_bytes`; the text returned is cut to it and charged to `max_returned_bytes`.
     fn lm(&mut self, prompt: String) -> wasmtime::Result<Result<String, WitError>> {
         Ok(self.timed(|s| {
+            s.charge_args(&[&prompt])?;
             s.text_limit("prompt", &prompt)?;
             let text = s.call_primitive(|p| p.lm(&prompt))?;
             let text = truncate_text(text, s.config.max_text_bytes);
@@ -724,6 +849,7 @@ impl Host for HostState {
         description: String,
     ) -> wasmtime::Result<Result<String, WitError>> {
         Ok(self.timed(|s| {
+            s.charge_args(&[&text, &description])?;
             s.text_limit("text", &text)?;
             s.text_limit("description", &description)?;
             let out = s.call_primitive(|p| p.extract(&text, &description))?;
@@ -740,6 +866,7 @@ impl Host for HostState {
         target: String,
     ) -> wasmtime::Result<Result<String, WitError>> {
         Ok(self.timed(|s| {
+            s.charge_args(&[&value, &target])?;
             s.text_limit("target", &target)?;
             let value = s.guest_json(&value)?;
             match convert(&value, &target, s.config.convert_percent_as_fraction) {
@@ -766,6 +893,7 @@ impl Host for HostState {
         target: String,
     ) -> wasmtime::Result<Result<String, WitError>> {
         Ok(self.timed(|s| {
+            s.charge_args(&[&value, &target])?;
             s.text_limit("target", &target)?;
             let value = s.guest_json(&value)?;
             if let Ok(converted) = convert(&value, &target, s.config.convert_percent_as_fraction) {
@@ -795,6 +923,7 @@ impl Host for HostState {
         args: String,
     ) -> wasmtime::Result<Result<String, WitError>> {
         Ok(self.timed(|s| {
+            s.charge_args(&[&name, &args])?;
             s.text_limit("tool name", &name)?;
             let args = s.guest_json(&args)?;
             let out = s.call_primitive(|p| p.invoke_tool(&name, &args))?;
@@ -870,12 +999,27 @@ impl HostState {
         })
     }
 
-    /// `value` as JSON text for the guest, charged to `max_returned_bytes` (D29).
+    /// `value` as JSON text for the guest (`load` and the primitives), serialised into a writer
+    /// bounded by the remaining `max_returned_bytes` and charged to it (D29): a value over the
+    /// budget stops serialising at the budget and is `limit`.
     fn json_out(&mut self, value: &Value) -> Result<String, WitError> {
-        let text = serde_json::to_string(value)
-            .map_err(|_| WitError::InvalidJson("value has no JSON form".into()))?;
-        self.charge_returned(text.len())?;
-        Ok(text)
+        let max = self.config.max_returned_bytes;
+        match json_within(value, max.saturating_sub(self.returned_bytes)) {
+            Ok(text) => {
+                self.charge_returned(text.len())?;
+                Ok(text)
+            }
+            Err(written) => {
+                #[cfg(test)]
+                {
+                    self.returned_stopped_at = Some(written);
+                }
+                let _ = written;
+                Err(WitError::Limit(format!(
+                    "this invocation would return more than {max} JSON bytes, the limit"
+                )))
+            }
+        }
     }
 }
 
@@ -892,10 +1036,13 @@ impl HostOutputs for HostState {
         query: String,
     ) -> wasmtime::Result<Result<Option<Loaded>, WitError>> {
         self.timed(|s| {
+            if let Err(e) = s.charge_args(&[&query]) {
+                return Ok(Err(e));
+            }
             s.outputs_slot(&self_)?;
             if let Err(e) = s
                 .text_limit("query", &query)
-                .and_then(|()| s.charge_embed())
+                .and_then(|()| s.charge_embed(&query))
             {
                 return Ok(Err(e));
             }
@@ -939,6 +1086,9 @@ impl HostOutputs for HostState {
         description: String,
     ) -> wasmtime::Result<Result<Option<String>, WitError>> {
         self.timed(|s| {
+            if let Err(e) = s.charge_args(&[&description]) {
+                return Ok(Err(e));
+            }
             let len = match s.outputs_slot(&self_)?.texts.get(&description) {
                 Some(text) => text.len(),
                 None => return Ok(Ok(None)),
@@ -1001,7 +1151,7 @@ pub(crate) fn test_state_with(
         ctx,
         frame,
         registry,
-        Arc::default(),
+        Arc::new(crate::exec::PreCache::new(config.max_cached_components)),
         primitives,
         function,
         config,

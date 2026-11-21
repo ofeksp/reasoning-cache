@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 #[cfg(test)]
 use std::sync::Weak;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use arc_core::{Context, ContextError, Layer, Outputs};
@@ -114,7 +114,7 @@ impl Executor {
             engine,
             stop: Some(stop),
             ticker: Some(ticker),
-            pres: Arc::new(PreCache::default()),
+            pres: Arc::new(PreCache::new(config.max_cached_components)),
             primitives,
             #[cfg(test)]
             ticker_alive,
@@ -131,6 +131,12 @@ impl Executor {
     /// The limits this executor runs with (D29).
     pub fn config(&self) -> &HostConfig {
         self.engine.config()
+    }
+
+    /// The component cache.
+    #[cfg(test)]
+    pub(crate) fn pres(&self) -> &PreCache {
+        &self.pres
     }
 
     /// A handle that dies when the ticker thread exits.
@@ -304,7 +310,13 @@ impl Executor {
     /// D29): [`FunctionRegistry::new`] takes it from the config, and the executor refuses a
     /// registry built with another value.
     fn check_registry(&self, registry: &FunctionRegistry) -> Result<(), ExecError> {
-        if registry.min_score().to_bits() == self.config().do_min_score.to_bits() {
+        // Plain `==`: `-0.0` and `0.0` are one threshold; NaN is refused by `validate`.
+        #[expect(
+            clippy::float_cmp,
+            reason = "an exact configured value, not a computed one"
+        )]
+        let same = registry.min_score() == self.config().do_min_score;
+        if same {
             Ok(())
         } else {
             Err(ExecError::RegistryThreshold)
@@ -342,6 +354,10 @@ impl Restore<'_> {
             *depth = Some(self.slot.depth());
         }
         #[cfg(test)]
+        if let Ok(mut bytes) = state.hooks.restore_payload_bytes.lock() {
+            *bytes = Some(state.live_payload_bytes());
+        }
+        #[cfg(test)]
         if state.hooks.lose_frame {
             state.frame = None;
         }
@@ -365,41 +381,148 @@ impl Drop for Restore<'_> {
 /// [`Executor`]: an invocation and every nested `do` reuse them instead of building a `Linker`
 /// per call. A digest identifies the bytes, and every module the executor runs was compiled by
 /// its engine (checked before lookup), so an entry is valid for any module with that digest.
+///
+/// Bounded by `HostConfig::max_cached_components` (D29): inserting past it evicts the least
+/// recently used entry. Linking runs **without** the lock (look up, release, link, re-lock,
+/// insert), so a slow link never blocks other invocations; two concurrent first uses of a
+/// module may therefore both link it, and the cache keeps one result. Every update is a single map
+/// operation, so the map is never left half-updated and a poisoned lock is recovered rather
+/// than reported.
+pub(crate) struct PreCache {
+    max: usize,
+    lru: Mutex<Lru>,
+    #[cfg(test)]
+    links: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    links_under_lock: std::sync::atomic::AtomicUsize,
+}
+
+type Pre = SemanticFunctionPre<HostState>;
+
+/// Entries with the use-counter value of their last use.
 #[derive(Default)]
-pub(crate) struct PreCache(Mutex<BTreeMap<ComponentDigest, SemanticFunctionPre<HostState>>>);
+struct Lru {
+    entries: BTreeMap<ComponentDigest, (u64, Pre)>,
+    clock: u64,
+}
+
+impl Lru {
+    fn get(&mut self, digest: &ComponentDigest) -> Option<Pre> {
+        self.clock = self.clock.wrapping_add(1);
+        let (used, pre) = self.entries.get_mut(digest)?;
+        *used = self.clock;
+        Some(pre.clone())
+    }
+
+    /// Inserts `pre` unless another thread linked the same digest meanwhile (that entry is then
+    /// kept), evicting the least recently used entry when full.
+    fn insert(&mut self, digest: ComponentDigest, pre: Pre, max: usize) -> Pre {
+        if let Some(existing) = self.get(&digest) {
+            return existing;
+        }
+        if self.entries.len() >= max
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(digest, _)| *digest)
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(digest, (self.clock, pre.clone()));
+        pre
+    }
+}
 
 impl std::fmt::Debug for PreCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PreCache").finish_non_exhaustive()
+        f.debug_struct("PreCache")
+            .field("max", &self.max)
+            .finish_non_exhaustive()
     }
 }
 
 impl PreCache {
-    /// The cached entry for `module`, linked and type-checked on first use.
+    pub(crate) fn new(max: usize) -> Self {
+        Self {
+            max,
+            lru: Mutex::new(Lru::default()),
+            #[cfg(test)]
+            links: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            links_under_lock: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// The map, recovered if a thread panicked while holding the lock.
+    fn lock(&self) -> MutexGuard<'_, Lru> {
+        self.lru.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The cached entry for `module`, linked and type-checked on first use, without holding
+    /// the lock while linking.
     ///
     /// # Errors
-    /// [`ExecError::Instantiate`] if the component does not link against this host;
-    /// [`ExecError::Host`] if the cache lock is poisoned.
-    pub(crate) fn get(
-        &self,
-        engine: &Engine,
-        module: &CacheModule,
-    ) -> Result<SemanticFunctionPre<HostState>, ExecError> {
-        let mut map = self
-            .0
-            .lock()
-            .map_err(|_| ExecError::Host("component cache lock poisoned".into()))?;
-        if let Some(pre) = map.get(&module.digest()) {
-            return Ok(pre.clone());
+    /// [`ExecError::Instantiate`] if the component does not link against this host.
+    pub(crate) fn get(&self, engine: &Engine, module: &CacheModule) -> Result<Pre, ExecError> {
+        let digest = module.digest();
+        if let Some(pre) = self.lock().get(&digest) {
+            return Ok(pre);
         }
+        #[cfg(test)]
+        self.record_link();
         let pre = linker(engine, module).and_then(|linker| {
             linker
                 .instantiate_pre(module.component())
                 .and_then(SemanticFunctionPre::new)
                 .map_err(|e| ExecError::Instantiate(cap_name(&e.to_string())))
         })?;
-        map.insert(module.digest(), pre.clone());
-        Ok(pre)
+        Ok(self.lock().insert(digest, pre, self.max))
+    }
+}
+
+#[cfg(test)]
+impl PreCache {
+    /// Counts a link, and whether the lock was held when it started.
+    fn record_link(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.links.fetch_add(1, SeqCst);
+        if matches!(
+            self.lru.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ) {
+            self.links_under_lock.fetch_add(1, SeqCst);
+        }
+    }
+
+    pub(crate) fn links(&self) -> usize {
+        self.links.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn links_under_lock(&self) -> usize {
+        self.links_under_lock
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.lock().entries.len()
+    }
+
+    pub(crate) fn contains(&self, digest: &ComponentDigest) -> bool {
+        self.lock().entries.contains_key(digest)
+    }
+
+    /// Poisons the lock: a thread panics while holding it.
+    pub(crate) fn poison(&self) {
+        std::thread::scope(|scope| {
+            let _ = scope
+                .spawn(|| {
+                    let _guard = self.lru.lock();
+                    panic!("poisoning the component cache on purpose");
+                })
+                .join();
+        });
+        assert!(self.lru.is_poisoned());
     }
 }
 
