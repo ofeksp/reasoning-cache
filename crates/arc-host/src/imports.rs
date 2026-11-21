@@ -633,13 +633,7 @@ impl Host for HostState {
                 Ok(admitted) => admitted,
                 Err(e) => return Ok(Err(e)),
             };
-            // Only text within `max_json_bytes` reaches the parser.
-            if value.len() <= s.config.max_json_bytes
-                && let Err(e) = s.charge_parse(value.len())
-            {
-                return Ok(Err(e));
-            }
-            let value = match parse_json(&value, &s.config) {
+            let value = match s.guest_json(&value) {
                 Ok(v) => v,
                 Err(e) => return Ok(Err(e)),
             };
@@ -704,12 +698,14 @@ impl Host for HostState {
     }
 
     /// §2.1 `lm(prompt)` (D26): one [`Primitives::lm`] call. The prompt must fit
-    /// `max_text_bytes`; the text returned is cut to it.
+    /// `max_text_bytes`; the text returned is cut to it and charged to `max_returned_bytes`.
     fn lm(&mut self, prompt: String) -> wasmtime::Result<Result<String, WitError>> {
         Ok(self.timed(|s| {
             s.text_limit("prompt", &prompt)?;
             let text = s.call_primitive(|p| p.lm(&prompt))?;
-            Ok(truncate_text(text, s.config.max_text_bytes))
+            let text = truncate_text(text, s.config.max_text_bytes);
+            s.charge_returned(text.len())?;
+            Ok(text)
         }))
     }
 
@@ -724,7 +720,8 @@ impl Host for HostState {
             s.text_limit("text", &text)?;
             s.text_limit("description", &description)?;
             let out = s.call_primitive(|p| p.extract(&text, &description))?;
-            s.model_json(&out)
+            let value = s.model_value(&out)?;
+            s.json_out(&value)
         }))
     }
 
@@ -743,8 +740,9 @@ impl Host for HostState {
                 Err(ConvertError::UnknownTarget) => Err(WitError::Unsupported(
                     "convert targets are integer, number, string and boolean".into(),
                 )),
-                Err(ConvertError::Failed(why)) => Err(WitError::InvalidJson(format!(
-                    "cannot convert to {target}: {why}"
+                Err(ConvertError::Failed(why)) => Err(WitError::InvalidJson(truncate_text(
+                    format!("cannot convert to {target}: {why}"),
+                    s.config.max_text_bytes,
                 ))),
             }
         }))
@@ -752,7 +750,9 @@ impl Host for HostState {
 
     /// §2.1 `smart_convert(value, target)` (D26): `convert`, and only if that fails (an
     /// unknown target included) one [`Primitives::smart_convert_fallback`] call, whose output
-    /// is validated like `extract`'s. Invalid input JSON never reaches the model.
+    /// is validated like `extract`'s. Invalid input JSON never reaches the model. For a known
+    /// `convert` target the model's answer goes back through `convert`, so the guest gets a
+    /// value of that type (`"12"` → 12) or `invalid-json` (`{"value": 12}`).
     fn smart_convert(
         &mut self,
         value: String,
@@ -765,7 +765,18 @@ impl Host for HostState {
                 return s.json_out(&converted);
             }
             let out = s.call_primitive(|p| p.smart_convert_fallback(&value, &target))?;
-            s.model_json(&out)
+            let answer = s.model_value(&out)?;
+            let answer = match convert(&answer, &target, s.config.convert_percent_as_fraction) {
+                Ok(typed) => typed,
+                Err(ConvertError::UnknownTarget) => answer,
+                Err(ConvertError::Failed(why)) => {
+                    return Err(WitError::InvalidJson(truncate_text(
+                        format!("model answer is not a valid {target}: {why}"),
+                        s.config.max_text_bytes,
+                    )));
+                }
+            };
+            s.json_out(&answer)
         }))
     }
 
@@ -780,7 +791,8 @@ impl Host for HostState {
             s.text_limit("tool name", &name)?;
             let args = s.guest_json(&args)?;
             let out = s.call_primitive(|p| p.invoke_tool(&name, &args))?;
-            s.model_json(&out)
+            let value = s.model_value(&out)?;
+            s.json_out(&value)
         }))
     }
 }
@@ -816,7 +828,7 @@ impl HostState {
         result.map_err(|e| e.into_wit(self.config.max_text_bytes))
     }
 
-    /// Parses a guest's JSON argument as `store` does: within the JSON limits, and charged to
+    /// Parses a guest's JSON argument (`store` and the primitives): within the JSON limits, and charged to
     /// `max_parsed_json_bytes` when it reaches the parser (D29).
     fn guest_json(&mut self, text: &str) -> Result<Value, WitError> {
         if text.len() <= self.config.max_json_bytes {
@@ -827,8 +839,8 @@ impl HostState {
 
     /// Validates a model's or tool's JSON output, which is untrusted: over `max_json_bytes` or
     /// `max_json_depth`, or not JSON, it is `invalid-json`. Parsing is charged to
-    /// `max_parsed_json_bytes` (D29); the guest gets the value re-serialised.
-    fn model_json(&mut self, text: &str) -> Result<String, WitError> {
+    /// `max_parsed_json_bytes` (D29); the guest gets the value re-serialised ([`Self::json_out`]).
+    fn model_value(&mut self, text: &str) -> Result<Value, WitError> {
         let max = self.config.max_json_bytes;
         if text.len() > max {
             return Err(WitError::InvalidJson(format!(
@@ -837,11 +849,10 @@ impl HostState {
             )));
         }
         self.charge_parse(text.len())?;
-        let value = parse_json(text, &self.config).map_err(|e| match e {
+        parse_json(text, &self.config).map_err(|e| match e {
             WitError::Limit(msg) => WitError::InvalidJson(format!("model output: {msg}")),
             other => other,
-        })?;
-        self.json_out(&value)
+        })
     }
 
     /// `value` as JSON text for the guest, charged to `max_returned_bytes` (D29).

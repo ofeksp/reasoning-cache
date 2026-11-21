@@ -230,7 +230,8 @@ fn primitives_model_output_is_validated() {
     fake.push_extract(Ok("not json".into()))
         .push_extract(Ok(format!("\"{}\"", "x".repeat(1000))))
         .push_extract(Ok(format!("{}{}", "[".repeat(9), "]".repeat(9))))
-        .push_extract(Ok(format!("{}{}", "[".repeat(5000), "]".repeat(5000))))
+        // 400 bytes, under `max_json_bytes`: rejected by the depth check, not the size.
+        .push_extract(Ok(format!("{}{}", "[".repeat(200), "]".repeat(200))))
         .push_extract(Ok(format!("{}{}", "[".repeat(8), "]".repeat(8))))
         .push_smart_convert(Ok("{".into()))
         .push_invoke_tool(Ok("nope".into()))
@@ -644,4 +645,235 @@ fn fake_primitives_answer_in_order_and_default_to_llm() {
     assert_eq!(fake.lm("b"), Ok("2".into()));
     assert!(matches!(fake.lm("c"), Err(PrimitiveError::Llm(_))));
     assert_eq!(fake.calls().len(), 3);
+}
+
+// Review round 1 (PR #60).
+
+fn st(x: &str) -> String {
+    x.to_owned()
+}
+
+#[test]
+fn primitives_call_cap_counts_failed_calls() {
+    // A refused or timed-out call reached the implementation: it counts.
+    let mut config = HostConfig::default();
+    config.max_primitive_calls = 1;
+    let fake = Arc::new(FakePrimitives::new());
+    fake.push_lm(Err(PrimitiveError::Llm(st("client timeout"))))
+        .push_lm(Ok(st("x")));
+    let mut s = state(&config, &fake);
+    assert!(matches!(wit_err(s.lm(st("1"))), WitError::Llm(_)));
+    assert!(matches!(wit_err(s.lm(st("2"))), WitError::Limit(_)));
+    assert_eq!(fake.calls().len(), 1);
+}
+
+#[test]
+fn primitives_time_cap_counts_failed_calls() {
+    // A client timeout comes back as an error after the full wait: its time counts.
+    let mut config = HostConfig::default();
+    config.max_primitive_time = Duration::from_millis(50);
+    let fake = Arc::new(FakePrimitives::new().with_delay(Duration::from_millis(80)));
+    fake.push_lm(Err(PrimitiveError::Llm(st("client timeout"))))
+        .push_lm(Ok(st("x")));
+    let mut s = state(&config, &fake);
+    assert!(matches!(wit_err(s.lm(st("1"))), WitError::Llm(_)));
+    assert!(matches!(wit_err(s.lm(st("2"))), WitError::Limit(_)));
+    assert_eq!(fake.calls().len(), 1);
+}
+
+#[test]
+fn primitives_caps_shared_across_do_callee_charged_back() {
+    // The callee uses the only allowed call; the caller's next `lm`, after `do` returned, is
+    // refused.
+    let mut config = HostConfig::default();
+    config.max_primitive_calls = 1;
+    let fake = FakePrimitives::new();
+    fake.push_lm(Ok(st("x"))).push_lm(Ok(st("y")));
+    let f = Fixture::new(&config, fake);
+    let callee = json!({"the script": [{"lm": "callee"}]});
+    let r = f.script(&json!([
+        {"do": [PRIMS, j(&callee)]},
+        {"lm": "caller, after the nested call"},
+    ]));
+    assert_eq!(r["result 0"]["ok"]["result 0"], ok(json!("x")));
+    assert_eq!(kind(&r["result 1"]), "limit");
+    assert_eq!(f.fake.calls().len(), 1);
+}
+
+#[test]
+fn primitives_slow_json_primitives_do_not_time_the_guest_out() {
+    let mut config = HostConfig::default();
+    config.guest_time_budget = Duration::from_millis(150);
+    let fake = FakePrimitives::new().with_delay(Duration::from_millis(300));
+    fake.push_extract(Ok(st("1")))
+        .push_smart_convert(Ok(st("2")))
+        .push_invoke_tool(Ok(st("3")));
+    let f = Fixture::new(&config, fake);
+    let r = f.script(&json!([
+        {"extract": ["t", "d"]},
+        {"smart_convert": [j(&json!("two")), "integer"]},
+        {"invoke_tool": ["t", "{}"]},
+    ]));
+    assert_eq!(r["result 0"], ok(json!(1)));
+    assert_eq!(r["result 1"], ok(json!(2)));
+    assert_eq!(r["result 2"], ok(json!(3)));
+}
+
+#[test]
+fn primitives_smart_convert_checks_the_model_answer_type() {
+    // For a known target the answer goes back through `convert`.
+    let fake = Arc::new(FakePrimitives::new());
+    fake.push_smart_convert(Ok(st(r#""12""#)))
+        .push_smart_convert(Ok(st(r#"{"value": 12}"#)))
+        .push_smart_convert(Ok(st("12.5")))
+        .push_smart_convert(Ok(st(r#"{"day": 21}"#)));
+    let mut s = state(&HostConfig::default(), &fake);
+    let twelve = j(&json!("twelve"));
+    // A numeric string is converted, not passed through as a string.
+    assert_eq!(
+        s.smart_convert(twelve.clone(), st("integer"))
+            .unwrap()
+            .unwrap(),
+        "12"
+    );
+    for what in ["an object", "a fraction"] {
+        assert!(
+            matches!(
+                wit_err(s.smart_convert(twelve.clone(), st("integer"))),
+                WitError::InvalidJson(_)
+            ),
+            "{what}"
+        );
+    }
+    // An unknown target has no type to check: any JSON value is accepted.
+    assert_eq!(
+        s.smart_convert(j(&json!("today")), st("a date"))
+            .unwrap()
+            .unwrap(),
+        r#"{"day":21}"#
+    );
+    assert_eq!(fake.calls().len(), 4);
+}
+
+#[test]
+fn primitives_percent_config_reaches_convert_and_smart_convert() {
+    let mut config = HostConfig::default();
+    config.convert_percent_as_fraction = false;
+    let fake = Arc::new(FakePrimitives::new());
+    let mut s = state(&config, &fake);
+    let half = j(&json!("50%"));
+    assert_eq!(
+        s.convert(half.clone(), st("number")).unwrap().unwrap(),
+        "50"
+    );
+    assert_eq!(s.smart_convert(half, st("number")).unwrap().unwrap(), "50");
+    assert!(fake.calls().is_empty(), "no model call");
+}
+
+#[test]
+fn primitives_model_output_at_exactly_max_json_bytes_is_accepted() {
+    let mut config = HostConfig::default();
+    config.max_json_bytes = 100;
+    let fake = Arc::new(FakePrimitives::new());
+    let exact = j(&json!("x".repeat(98)));
+    assert_eq!(exact.len(), 100);
+    let over = j(&json!("x".repeat(99)));
+    fake.push_extract(Ok(exact.clone())).push_extract(Ok(over));
+    let mut s = state(&config, &fake);
+    assert_eq!(s.extract(st("t"), st("d")).unwrap().unwrap(), exact);
+    assert!(matches!(
+        wit_err(s.extract(st("t"), st("d"))),
+        WitError::InvalidJson(_)
+    ));
+}
+
+#[test]
+fn primitives_input_caps_count_bytes_not_chars() {
+    let mut config = HostConfig::default();
+    config.max_text_bytes = 100;
+    let fake = Arc::new(FakePrimitives::new());
+    let mut s = state(&config, &fake);
+    // 51 two-byte chars: 102 bytes, 51 chars.
+    let long = "é".repeat(51);
+    assert!(matches!(wit_err(s.lm(long.clone())), WitError::Limit(_)));
+    assert!(matches!(
+        wit_err(s.extract(st("t"), long.clone())),
+        WitError::Limit(_)
+    ));
+    assert!(matches!(
+        wit_err(s.invoke_tool(long, st("{}"))),
+        WitError::Limit(_)
+    ));
+    assert!(
+        fake.calls().is_empty(),
+        "nothing reached the implementation"
+    );
+    // 50 of them are exactly 100 bytes and pass (the empty fake answers `llm`).
+    assert!(matches!(wit_err(s.lm("é".repeat(50))), WitError::Llm(_)));
+    assert_eq!(fake.calls().len(), 1);
+}
+
+#[test]
+fn primitives_guest_json_args_count_against_parsed_json_bytes() {
+    let mut config = HostConfig::default();
+    config.max_parsed_json_bytes = 10;
+    let fake = Arc::new(FakePrimitives::new());
+    let mut s = state(&config, &fake);
+    let args = j(&json!([1, 2, 3, 4, 5, 6]));
+    assert!(matches!(
+        wit_err(s.invoke_tool(st("t"), args.clone())),
+        WitError::Limit(_)
+    ));
+    assert!(matches!(
+        wit_err(s.convert(args.clone(), st("string"))),
+        WitError::Limit(_)
+    ));
+    assert!(matches!(
+        wit_err(s.smart_convert(args, st("a list"))),
+        WitError::Limit(_)
+    ));
+    assert!(
+        fake.calls().is_empty(),
+        "nothing reached the implementation"
+    );
+}
+
+#[test]
+fn primitives_results_count_against_returned_bytes() {
+    let mut config = HostConfig::default();
+    config.max_returned_bytes = 10;
+    let fake = Arc::new(FakePrimitives::new());
+    fake.push_extract(Ok(j(&json!("abcdefghijkl"))));
+    let mut s = state(&config, &fake);
+    assert!(matches!(
+        wit_err(s.extract(st("t"), st("d"))),
+        WitError::Limit(_)
+    ));
+    assert!(matches!(
+        wit_err(s.convert(j(&json!("abcdefghijkl")), st("string"))),
+        WitError::Limit(_)
+    ));
+}
+
+#[test]
+fn primitives_lm_text_counts_against_returned_bytes() {
+    let mut config = HostConfig::default();
+    config.max_returned_bytes = 10;
+    let fake = Arc::new(FakePrimitives::new());
+    fake.push_lm(Ok(st("123456"))).push_lm(Ok(st("12345")));
+    let mut s = state(&config, &fake);
+    assert_eq!(s.lm(st("p")).unwrap().unwrap(), "123456");
+    // 6 + 5 = 11 > 10.
+    assert!(matches!(wit_err(s.lm(st("p"))), WitError::Limit(_)));
+}
+
+#[test]
+fn primitives_convert_error_messages_are_cut_to_the_text_limit() {
+    let mut config = HostConfig::default();
+    config.max_text_bytes = 16;
+    let mut s = state(&config, &Arc::new(FakePrimitives::new()));
+    match wit_err(s.convert(j(&json!("abc")), st("integer"))) {
+        WitError::InvalidJson(m) => assert_eq!(m, "cannot convert t"),
+        other => panic!("expected invalid-json, got {other:?}"),
+    }
 }
