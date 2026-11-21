@@ -118,7 +118,7 @@ B is `LlmClient::fake` (or `fake_paid` with a refusing guard) with scripted repl
 - `implement::tests::narration_and_gate_problems_reported_together`; `narration_problems_block_dispatch`.
 - `implement::tests::guest_err_is_feedback`, `trap_is_feedback`, `fuel_exhaustion_is_feedback`.
 - `implement::tests::missing_output_is_feedback`, `own_empty_narration_is_feedback` (narration only from a callee).
-- `implement::tests::host_fault_stops_without_feedback` (e.g. unsafe work directory or registry threshold mismatch: error, B called once).
+- `implement::tests::host_fault_stops_without_feedback` (e.g. unsafe work directory or registry threshold mismatch: error, no further B call; a threshold mismatch is found before any B call).
 - `implement::tests::iteration_cap_bounds_calls`, `budget_refusal_stops_the_loop`, `truncated_reply_stops_the_loop`.
 - `implement::tests::feedback_is_capped` (thousands of problems / a large log → entries and bytes capped, dropped count present).
 - `implement::tests::test_inputs_keys_must_match_inputs`.

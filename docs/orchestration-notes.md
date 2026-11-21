@@ -139,3 +139,10 @@ the orchestration. Sources for that review:
   the implementer held the branch worked, but the implementer then had to `git pull` before its
   fixes. Telling it explicitly in the resume message avoided a rejected push. `gh pr view
   --json headRefOid` prints a long `gh event listen` hint on stderr each poll; add `2>/dev/null`.
+- M4/03a (lead): splitting slice 03 up front (03a/03b) kept the PR reviewable, but 03a still
+  came out at ~670 code-only lines against ~450 (+120 in review: fail-fast checks, caps measured
+  on escaped text, 03b-readiness API changes). Reviewer-tests' mutation-survivor lists with
+  ready-made killing tests were the most efficient findings to hand back. The implementer cannot
+  check out a branch the lead's worktree holds; working on its own branch and pushing
+  `HEAD:<branch>` worked. A comment-count poll keyed on `createdAt` silently never matched
+  (timestamp format); polling `.comments|length` worked.
