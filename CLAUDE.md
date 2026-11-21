@@ -9,6 +9,8 @@ implementer or reviewer.
   - `scripts/gate fast`: fmt, clippy `-D warnings`, unused deps
   - `scripts/gate test`: fast + tests + doctests. **Run before saying you're done.**
   - `scripts/gate full`: test + e2e (replayed) + cargo-deny + secret scan + release build (CI)
+  - `scripts/gate docs`: secret scan only; CI runs it instead of `full` for PRs that touch only
+    `docs/**`, `**/*.md` or `.claude/agents/**` (saves Actions minutes)
   - `scripts/gate live`: real API, costs money. **Never run unless the user asked in this session.**
 - Format: `cargo fmt --all` · Build: `cargo build --workspace --locked`
 
@@ -35,8 +37,8 @@ A change is done only when `scripts/gate test` passes. Never bypass hooks (`--no
   in `docs/ARCHITECTURE.md` under "Decisions".
 - Keep commits small and focused; Conventional Commit style (`feat:`, `fix:`, `chore:` …).
 - **Merges**: the manager session is responsible for the code and the PRs. A PR the manager
-  approves may be merged without asking the user. Approve only with CI `gate full` green,
-  evidenced findings resolved and every acceptance criterion mapped to code + test. Still
+  approves may be merged without asking the user. Approve only with CI `gate full` green (`gate docs`
+  for a docs-only PR), evidenced findings resolved and every acceptance criterion mapped to code + test. Still
   escalate to the user: open decisions, API spend, cross-milestone design changes.
   Standing approval: a PR that only touches `docs/handoffs/` and/or appends to
   `docs/orchestration-notes.md` may merge on green CI; tell the manager afterwards.

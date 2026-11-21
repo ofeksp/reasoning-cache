@@ -4,7 +4,7 @@ Living handoff for the **manager** session (see `docs/ORCHESTRATION.md`). It rec
 in flight and not yet captured by `PLAN.md`, `ARCHITECTURE.md` or the milestone handoffs, so the
 manager can be compacted or respawned without losing state. Update it at every natural pause.
 
-Last updated: 2026-11-21 (main at `6c844ef`).
+Last updated: 2026-11-21 (main at `f588d83`).
 
 ## How this project is run (beyond CLAUDE.md / ORCHESTRATION.md)
 - Leads run as **background subagents** of the manager from M3/04 on (`docs/ORCHESTRATION.md`,
@@ -24,7 +24,7 @@ Last updated: 2026-11-21 (main at `6c844ef`).
 | Item | State | Manager's open conditions |
 |---|---|---|
 | M2 | **done** 2026-11-20 (PRs #27 #36, handoff `docs/handoffs/M2-end.md`) | none (M2 lead session archived) |
-| M3 slices 01 → 01b → 02 → 03 → 04 → 05 → 06 | 01 (PR #29), 01b (PR #43/#47), 02 (PR #50/#52) 03 (PR #56/#57) and 04 (PR #60, handoff `docs/handoffs/M3-04-llm-primitives.md`, PR #61) merged. Slice 04 ran with the first **subagent lead**, which worked (one slip: it ended its turn while its implementer was still running in the background). **Slice 05 in progress** with a subagent lead. The slice-03 session lead can't be archived by the manager (live work, probably Remote Control); the user archives it from the sidebar | `reviewer-security` every slice; `reviewer-spec` on a different model. Slice 05 binding: handoff M3-04 Next §1 (handoff-03 Next §3, convert CPU charge, primitive caps, `FakePrimitives` visibility), calibrate all D29 defaults, no paid API and no live recording (fakes or hand-written fixtures only; a real recording waits for the user). Slice 06: handoff M3-04 Next §2. D35 residual risks for slice 06/M4 |
+| M3 slices 01 → 01b → 02 → 03 → 04 → 05a → 05b → 06 | 01–05b merged (05 split into 05a host hardening PR #63/#64 and 05b GSM8K e2e + D29 calibration PR #65/#66; handoffs in `docs/handoffs/M3-*`). M3→M4 contract: `docs/caches/README.md`. **Slice 06 (arc-llm adapter, last M3 slice) in progress** with a subagent lead, which also writes `docs/handoffs/M3-end.md`. Subagent leads work well (04, 05, 05b). The slice-03 session lead can't be archived by the manager (live work, probably Remote Control); the user archives it from the sidebar | Slice 06 binding: handoff M3-05b Next §1 (wasmtime `memory_reservation`/guard or pooling allocator so an invocation no longer reserves ~520 GiB; M3-04 Next §2 adapter notes; residual D35 risks), the budget guard as the only path to the paid API (a guard refusal makes zero transport calls), no live calls and no new recordings, D17. M4 security conditions (only `build_function` components pinned by digest) go into M3-end |
 | Embedding-model evaluation | done 2026-11-20; recommended candle + EmbeddingGemma v1, runner-up Qwen3-Embedding-0.6B; the user picked EmbeddingGemma v1 + candle (D33). Implementation is an M5 slice | compare EmbeddingGemma 2 / EmbeddingGemma v1 (the paper's) / 3–4 small alternatives, plus `candle` (pure Rust, safetensors) vs the current ONNX backend. The user prefers the latest model but is open to others. Verify key claims, then give the user a recommendation and a runner-up. If the result was lost, re-run it |
 
 ## Lead rotation
