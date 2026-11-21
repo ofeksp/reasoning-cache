@@ -44,6 +44,7 @@ version = "0.1.0"
 dependencies = [
  "arc-core",
  "arc-llm",
+ "icu_properties",
  "serde",
  "serde_json",
  "tempfile",

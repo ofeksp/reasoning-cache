@@ -27,6 +27,9 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "
 rustix = { version = "1.1", default-features = false, features = ["fs", "process", "std"] }
 dirs = "7.0.0"
 hex = "0.4.3"
+# Unicode general category (Cf check on B-written descriptions, D37). Already in the tree via
+# `url` -> `idna`; data compiled in, no network.
+icu_properties = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 jiff = { version = "0.2.43", default-features = false, features = ["serde", "std"] }
 pollster = "1.0.3"
 # Token pass of the D30 source gate; `span-locations` gives line/column for `SourceError`.

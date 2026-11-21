@@ -692,3 +692,69 @@ fn blank_descriptions_are_rejected() {
     p.functions[1].description = String::new();
     plan_problem(&p, &["\"add\": description is empty"]);
 }
+
+// ---- round 2 ----
+
+#[test]
+fn leading_dot_decimal_value_is_found() {
+    let ps = one_param(json!(0.5));
+    assert_eq!(
+        plan(&plan_with_desc("multiply the count by .5"), &ps, &cfg()).len(),
+        1
+    );
+}
+
+#[test]
+fn leading_dot_decimal_is_not_another_value() {
+    let ps = one_param(json!(5));
+    assert_eq!(
+        plan(&plan_with_desc("multiply the count by .5"), &ps, &cfg()),
+        NONE
+    );
+}
+
+#[test]
+fn minus_after_a_word_is_not_a_sign() {
+    let ps = one_param(json!(3));
+    assert_eq!(
+        plan(&plan_with_desc("compute n-3 for the row"), &ps, &cfg()).len(),
+        1
+    );
+    let ps = one_param(json!(-3));
+    assert_eq!(
+        plan(&plan_with_desc("compute n-3 for the row"), &ps, &cfg()),
+        NONE
+    );
+}
+
+/// One code point from each Unicode Cf range (start and end), plus U+2028/U+2029.
+const FORMAT_CHARS: [u32; 32] = [
+    0xAD, 0x600, 0x605, 0x61C, 0x6DD, 0x70F, 0x890, 0x891, 0x8E2, 0x180E, 0x200B, 0x200F, 0x202A,
+    0x202E, 0x2060, 0x2064, 0x2066, 0x206F, 0xFEFF, 0xFFF9, 0xFFFB, 0x110BD, 0x110CD, 0x13430,
+    0x1343F, 0x1BCA0, 0x1BCA3, 0x1D173, 0x1D17A, 0xE0001, 0x2028, 0x2029,
+];
+
+#[test]
+fn every_format_range_is_rejected() {
+    let tags = [0xE0020_u32, 0xE0041, 0xE007F];
+    for cp in FORMAT_CHARS.iter().chain(&tags) {
+        let c = char::from_u32(*cp).unwrap();
+        let mut p = good_plan();
+        p.functions[1].description = format!("add two co{c}unts");
+        let problems = plan(&p, &p2(), &cfg());
+        assert_eq!(problems.len(), 1, "U+{cp:04X}: {problems:?}");
+        assert!(problems[0].contains(&format!("U+{cp:04X}")), "{problems:?}");
+    }
+    // Ordinary non-ASCII text is fine.
+    let mut p = good_plan();
+    p.functions[1].description = "add two counts — café, naïve, 日本".into();
+    assert_eq!(plan(&p, &p2(), &cfg()), NONE);
+}
+
+#[test]
+fn whitespace_valid_range_is_treated_like_empty() {
+    let mut ps = two();
+    ps[0].valid_range = "   ".into();
+    ps[1].valid_range = String::new();
+    assert_eq!(check_params(&params("{{1}} {{2}}", ps)), NONE);
+}

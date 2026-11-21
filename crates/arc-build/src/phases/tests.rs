@@ -339,12 +339,15 @@ async fn two_json_blocks_are_invalid() {
     let fake = Arc::new(FakeTransport::new());
     let two = format!("{}\n{}", fenced(ISO), fenced(ISO));
     let concatenated = format!("{ISO}{ISO}");
-    script(&fake, &[&two, &concatenated]);
+    let prose_after = format!("{ISO}\nThat is all.");
+    script(&fake, &[&two, &concatenated, &prose_after]);
     let b = builder(&fake, retries(0));
     let err = b.isolate(QUERY, TRANSCRIPT).await.unwrap_err();
     invalid(err, Phase::Isolation, 1, "more than one");
     let err = b.isolate(QUERY, TRANSCRIPT).await.unwrap_err();
-    invalid(err, Phase::Isolation, 1, "trailing");
+    invalid(err, Phase::Isolation, 1, "more than one");
+    let err = b.isolate(QUERY, TRANSCRIPT).await.unwrap_err();
+    invalid(err, Phase::Isolation, 1, "text after the JSON object");
 }
 
 #[tokio::test]
@@ -794,7 +797,7 @@ async fn problem_list_is_capped_in_bytes() {
         .unwrap_err();
     let reask = texts(&fake.requests()[1]).remove(2).1;
     let listed = reask.len() - prompts::reask("").len();
-    assert!(listed <= 700 + 40, "{listed}: {reask}");
+    assert!(listed <= 700, "{listed}: {reask}");
     let PhaseError::Invalid { problems, .. } = err else {
         panic!("expected Invalid")
     };
@@ -918,4 +921,135 @@ async fn run_stopped_ends_the_phase_without_another_call() {
         "{err:?}"
     );
     assert_eq!(fake.calls(), 1);
+}
+
+// ---- round 2 ----
+
+#[tokio::test]
+async fn nested_positional_structs_are_invalid() {
+    let fake = Arc::new(FakeTransport::new());
+    let child = DECOMP.replacen(
+        r#""children": []"#,
+        r#""children": [["o2", "sub", [], [], false]]"#,
+        1,
+    );
+    script(&fake, &[&child]);
+    let err = builder(&fake, retries(0))
+        .decompose(QUERY, TRANSCRIPT, &iso())
+        .await
+        .unwrap_err();
+    invalid(
+        err,
+        Phase::Decomposition,
+        1,
+        "children[0] must be a JSON object",
+    );
+
+    let fake = Arc::new(FakeTransport::new());
+    script(
+        &fake,
+        &[r#"{"template": "{{1}}", "parameters": [["apples", 3, "3", "n"]]}"#],
+    );
+    let err = builder(&fake, retries(0))
+        .recognize_parameters(&iso(), &decomp())
+        .await
+        .unwrap_err();
+    invalid(
+        err,
+        Phase::Parameters,
+        1,
+        "parameters[0] must be a JSON object",
+    );
+
+    let fake = Arc::new(FakeTransport::new());
+    script(
+        &fake,
+        &[
+            r#"{"functions": [["root", "compute the total", [], [], []]], "order": ["root"], "root": "root"}"#,
+        ],
+    );
+    let err = builder(&fake, retries(0))
+        .plan(TRANSCRIPT, &decomp(), &params(), &[])
+        .await
+        .unwrap_err();
+    invalid(
+        err,
+        Phase::Planning,
+        1,
+        "functions[0] must be a JSON object",
+    );
+}
+
+#[tokio::test]
+async fn whitespace_reply_gets_the_placeholder_turn() {
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[" \n ", ISO]);
+    builder(&fake, retries(1))
+        .isolate(QUERY, TRANSCRIPT)
+        .await
+        .unwrap();
+    let second = texts(&fake.requests()[1]);
+    assert_eq!(second[1], (MessageRole::Assistant, EMPTY_REPLY.to_owned()));
+}
+
+#[tokio::test]
+async fn second_json_value_of_any_shape_is_invalid() {
+    let cases = [
+        // A second fenced block holding an array (only the fence count catches it).
+        format!("```json\n{ISO}\n```\nAlso:\n```\n[1, 2]\n```"),
+        // A bare array before the block.
+        format!("[\"o1\", \"o2\"]\n```json\n{ISO}\n```"),
+        // An empty object before the block.
+        format!("An empty {{}} first.\n```json\n{ISO}\n```"),
+    ];
+    for reply in cases {
+        let err = isolate_once(&reply).await.unwrap_err();
+        invalid(err, Phase::Isolation, 1, "more than one JSON block");
+    }
+}
+
+#[tokio::test]
+async fn echoed_fence_tag_is_cut() {
+    let compact = format!(r#"{{"input":"{}","expected_output":"7"}}"#, "a".repeat(200));
+    let long = format!("```json{compact}\n```");
+    let err = isolate_once(&long).await.unwrap_err();
+    let PhaseError::Invalid { problems, .. } = err else {
+        panic!("expected Invalid")
+    };
+    assert_eq!(problems.len(), 1);
+    assert!(problems[0].contains("is tagged"), "{problems:?}");
+    assert!(problems[0].contains('…'), "{problems:?}");
+    assert!(problems[0].len() < 160, "{}", problems[0].len());
+}
+
+#[tokio::test]
+async fn malformed_bare_object_reports_its_parse_error() {
+    let reply = r#"{"input": "a ``` b", "expected_output": "2",}"#;
+    let err = isolate_once(reply).await.unwrap_err();
+    invalid(err, Phase::Isolation, 1, "the JSON artifact does not match");
+}
+
+#[test]
+fn summarize_stays_within_the_cap() {
+    let listed = |ps: &[String]| ps.iter().map(|p| p.len() + 3).sum::<usize>();
+    for cap in [48, 49, 100, 300, 700, 2000] {
+        for (n, len) in [(1, 10), (5, 40), (30, 10), (50, 76), (3, 400)] {
+            let problems = vec!["x".repeat(len); n];
+            let out = summarize(problems.clone(), cap);
+            assert!(out.len() <= MAX_PROBLEMS + 1);
+            if out == problems {
+                assert!(listed(&out) <= cap);
+            } else {
+                assert!(
+                    listed(&out) <= cap,
+                    "cap {cap}, n {n}, len {len}: {}",
+                    listed(&out)
+                );
+                assert!(out.last().unwrap().contains("more problems"));
+            }
+        }
+    }
+    // Everything fits: unchanged, no counting line.
+    let fits = vec!["a".to_owned(), "b".to_owned()];
+    assert_eq!(summarize(fits.clone(), 8), fits);
 }

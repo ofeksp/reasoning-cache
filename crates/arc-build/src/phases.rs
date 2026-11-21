@@ -299,27 +299,35 @@ fn text_block(text: String) -> InputBlock {
     }
 }
 
-/// At most [`MAX_PROBLEMS`] problems (then one line counting the rest), together at most
-/// `cap` bytes as listed: a problem that would cross the cap is dropped and counted.
+/// Room kept for the "… and N more problems" line (at most 41 bytes, plus "- " and a newline).
+const MORE_LINE_BYTES: usize = 48;
+
+/// Bytes `p` takes as a listed line ("- ", the text, a newline).
+fn listed_len(p: &str) -> usize {
+    p.len() + 3
+}
+
+/// At most [`MAX_PROBLEMS`] problems, at most `cap` bytes as listed (each line counted with
+/// its "- " and newline). When something is cut, the kept problems fit in
+/// `cap - MORE_LINE_BYTES` and one line counts the rest, so the whole list still fits in
+/// `cap` for any `cap >= MORE_LINE_BYTES`.
 fn summarize(problems: Vec<String>, cap: usize) -> Vec<String> {
     let total = problems.len();
+    let all: usize = problems.iter().map(|p| listed_len(p)).sum();
+    if total <= MAX_PROBLEMS && all <= cap {
+        return problems;
+    }
+    let budget = cap.saturating_sub(MORE_LINE_BYTES);
     let mut kept = Vec::new();
     let mut bytes = 0;
     for p in problems.into_iter().take(MAX_PROBLEMS) {
-        // Each listed line also carries "- " and a newline.
-        if bytes + p.len() + 3 > cap {
+        if bytes + listed_len(&p) > budget {
             break;
         }
-        bytes += p.len() + 3;
+        bytes += listed_len(&p);
         kept.push(p);
     }
-    if kept.is_empty() && total > 0 {
-        kept.push(format!("(a problem message over {cap} bytes was omitted)"));
-        return kept;
-    }
-    if kept.len() < total {
-        kept.push(format!("… and {} more problems", total - kept.len()));
-    }
+    kept.push(format!("… and {} more problems", total - kept.len()));
     kept
 }
 
@@ -332,7 +340,10 @@ const MORE_THAN_ONE: &str =
 /// block's end is found by parsing, so a ```` ``` ```` inside a JSON string does not end it.
 /// Rejected: no JSON; a second block or JSON next to the block; arrays where an artifact
 /// object is expected (serde would read them as positional structs); unknown or missing
-/// fields and wrong types.
+/// fields and wrong types. "JSON next to the block" is any `{` followed by `"` or `}`, or `[`
+/// followed by `"`, `{`, `[` or `]`, in the prose around the block: prose that happens to
+/// look like that (e.g. "an empty {} object") is a false rejection, which costs a re-ask but
+/// never accepts a wrong artifact (accepted in review, D37).
 fn parse_artifact<R: DeserializeOwned>(text: &str) -> Result<R, String> {
     let value = extract_json(text)?;
     if let Some(problem) = positional(&value) {
@@ -345,18 +356,36 @@ fn extract_json(text: &str) -> Result<Value, String> {
     const FENCE: &str = "```";
     let does_not_match = |e: serde_json::Error| format!("the JSON artifact does not match: {e}");
     let whole = text.trim();
-    let Some(open) = text.find(FENCE) else {
-        return match whole.chars().next() {
-            Some('{') => serde_json::from_str(whole).map_err(does_not_match),
-            Some('[') => Err("the artifact must be a JSON object, not an array".to_owned()),
-            _ => Err(NO_JSON.to_owned()),
+    // A reply that starts with `{` is a bare object: parse it as one, so its own syntax error
+    // is reported (even when a string in it holds ```).
+    if whole.starts_with('{') {
+        let mut stream = serde_json::Deserializer::from_str(whole).into_iter::<Value>();
+        return match stream.next() {
+            Some(Ok(value)) => {
+                let rest = &whole[stream.byte_offset()..];
+                if rest.trim().is_empty() {
+                    Ok(value)
+                } else if rest.contains(FENCE) || looks_like_json(rest) {
+                    Err(MORE_THAN_ONE.to_owned())
+                } else {
+                    Err(
+                        "text after the JSON object: reply with the object only, or put it \
+                         in a ```json block"
+                            .to_owned(),
+                    )
+                }
+            }
+            Some(Err(e)) => Err(does_not_match(e)),
+            None => Err(NO_JSON.to_owned()),
         };
-    };
-    if whole.starts_with('{')
-        && let Ok(value @ Value::Object(_)) = serde_json::from_str(whole)
-    {
-        return Ok(value);
     }
+    let Some(open) = text.find(FENCE) else {
+        return Err(if whole.starts_with('[') {
+            "the artifact must be a JSON object, not an array".to_owned()
+        } else {
+            NO_JSON.to_owned()
+        });
+    };
     if looks_like_json(&text[..open]) {
         return Err(MORE_THAN_ONE.to_owned());
     }
@@ -364,8 +393,9 @@ fn extract_json(text: &str) -> Result<Value, String> {
     let tag_len = after.find(char::is_whitespace).unwrap_or(after.len());
     let tag = &after[..tag_len];
     if !matches!(tag, "json" | "") {
+        let tag = validate::quote(tag);
         return Err(format!(
-            "the fenced block is tagged {tag:?}: write one ```json block"
+            "the fenced block is tagged {tag}: write one ```json block"
         ));
     }
     let body = &after[tag_len..];
@@ -392,11 +422,18 @@ fn extract_json(text: &str) -> Result<Value, String> {
     Ok(value)
 }
 
-/// Whether `s` has a `{` that opens a JSON object (followed by `"` or `}`), so prose such as
-/// `{{1}}` does not count.
+/// Whether `s` has a `{` that opens a JSON object (followed by `"` or `}`) or a `[` that opens
+/// a JSON array (followed by `"`, `{`, `[` or `]`), so prose such as `{{1}}` or `[1]` does not
+/// count.
 fn looks_like_json(s: &str) -> bool {
-    s.match_indices('{')
-        .any(|(i, _)| s[i + 1..].trim_start().starts_with(['"', '}']))
+    s.char_indices().any(|(i, c)| {
+        let next = s[i + 1..].trim_start();
+        match c {
+            '{' => next.starts_with(['"', '}']),
+            '[' => next.starts_with(['"', '{', '[', ']']),
+            _ => false,
+        }
+    })
 }
 
 /// Fields whose elements are artifact structs (operations, parameters, functions).

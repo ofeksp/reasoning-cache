@@ -6,7 +6,7 @@
 //! strings are restricted here: operation and function ids match `[a-z][a-z0-9_]*` with at
 //! most [`MAX_ID_BYTES`] bytes (a valid Rust identifier and file stem); descriptions, input
 //! and output descriptions, format examples and valid-range notes are at most
-//! [`BuilderConfig::max_text_bytes`] and hold no control or Unicode format (e.g. bidi)
+//! [`BuilderConfig::max_text_bytes`] and hold no control character, Unicode format (Cf, e.g. bidi) character or line/paragraph separator
 //! character. The isolated input/output and the template are the user's own text and are
 //! not restricted this way.
 
@@ -14,6 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 
 use arc_core::Value;
+use icu_properties::CodePointMapData;
+use icu_properties::props::GeneralCategory;
 
 use crate::artifacts::{Decomposition, Isolation, Operation, Parameters, Plan};
 use crate::config::BuilderConfig;
@@ -96,7 +98,7 @@ impl<'a> OpWalk<'a> {
 
 /// Phase 3: at least one parameter; the template holds every slot `{{1}}`..`{{n}}` (a slot
 /// may repeat), no slot outside `1..=n` and no other `{{` or `}}`; descriptions well-formed
-/// and unique; format examples well-formed; valid-range notes may be empty but are otherwise
+/// and unique; format examples well-formed; valid-range notes may be blank but are otherwise
 /// well-formed. A slot is `{{`, digits without a leading zero, `}}`.
 pub fn parameters(p: &Parameters, cfg: &BuilderConfig) -> Vec<String> {
     let n = p.parameters.len();
@@ -123,7 +125,7 @@ pub fn parameters(p: &Parameters, cfg: &BuilderConfig) -> Vec<String> {
         }
         let what = format!("parameter {{{{{k}}}}} format_example");
         problems.extend(text_problem(what, &param.format_example, cap));
-        if !param.valid_range.is_empty() {
+        if !param.valid_range.trim().is_empty() {
             let what = format!("parameter {{{{{k}}}}} valid_range");
             problems.extend(text_problem(what, &param.valid_range, cap));
         }
@@ -349,7 +351,7 @@ fn check_order(plan: &Plan, index: &BTreeMap<&str, usize>, problems: &mut Vec<St
 }
 
 /// `s` Debug-quoted, cut to 80 chars (problem messages stay short whatever B wrote).
-fn quote(s: &str) -> String {
+pub(crate) fn quote(s: &str) -> String {
     const MAX: usize = 80;
     if s.chars().count() <= MAX {
         format!("{s:?}")
@@ -392,28 +394,13 @@ fn text_problem(what: impl Display, s: &str, cap: usize) -> Option<String> {
     ))
 }
 
-/// Invisible Unicode format characters (general category Cf) that can hide or reorder text:
-/// soft hyphen, Arabic letter mark, Mongolian vowel separator, zero-width and directional
-/// marks, bidi embeddings, overrides and isolates, word joiner and invisible operators, BOM,
-/// interlinear annotation, and tag characters.
+/// Characters that can hide, reorder or break text: every Unicode format character (general
+/// category Cf: zero-width and bidi controls, BOM, tags, …; table from `icu_properties`, so
+/// it follows the Unicode version of that crate) and the line and paragraph separators
+/// U+2028/U+2029 (category Zl/Zp, not `char::is_control`).
 fn is_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{AD}'
-            | '\u{600}'..='\u{605}'
-            | '\u{61C}'
-            | '\u{6DD}'
-            | '\u{70F}'
-            | '\u{180E}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{206F}'
-            | '\u{FEFF}'
-            | '\u{FFF9}'..='\u{FFFB}'
-            | '\u{E0001}'
-            | '\u{E0020}'..='\u{E007F}'
-    )
+    matches!(c, '\u{2028}' | '\u{2029}')
+        || CodePointMapData::<GeneralCategory>::new().get(c) == GeneralCategory::Format
 }
 
 /// Problems for each scalar parameter value found in function `id`'s `description`.
@@ -447,7 +434,7 @@ fn value_problems(id: &str, description: &str, params: &Parameters) -> Vec<Strin
 
 /// The value of every numeral in `text` that is not part of a word: an optional `-` (not
 /// after a letter or digit), digits with optional thousands groups (`,` + exactly three
-/// digits), an optional `.` + digits.
+/// digits), an optional `.` + digits. A leading `.5` reads as 0.5.
 fn numerals(text: &str) -> Vec<f64> {
     let b = text.as_bytes();
     let word = |c: char| c.is_alphanumeric() || c == '_';
@@ -455,17 +442,26 @@ fn numerals(text: &str) -> Vec<f64> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < b.len() {
-        if !digit_at(i) {
+        // `.5` (a dot not after a digit) starts a decimal too.
+        let leading_dot = b[i] == b'.' && digit_at(i + 1) && !(i > 0 && digit_at(i - 1));
+        if !digit_at(i) && !leading_dot {
             i += 1;
             continue;
         }
         let start = i;
         let mut num = String::new();
+        if leading_dot {
+            num.push('0');
+        }
         while digit_at(i) {
             num.push(char::from(b[i]));
             i += 1;
         }
-        while b.get(i) == Some(&b',') && (1..=3).all(|k| digit_at(i + k)) && !digit_at(i + 4) {
+        while !leading_dot
+            && b.get(i) == Some(&b',')
+            && (1..=3).all(|k| digit_at(i + k))
+            && !digit_at(i + 4)
+        {
             num.push_str(&text[i + 1..i + 4]);
             i += 4;
         }

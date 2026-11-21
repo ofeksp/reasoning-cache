@@ -88,6 +88,28 @@ solution).
       pipeline at `arc-build`.
 - [ ] The crate passes `cargo deny`; any new dependency is in `[workspace.dependencies]`.
 
+### Added in review (PR #77, rounds 1–2; recorded in D37)
+These rules were added on top of the list above during review, mostly from the security review. Later slices may rely on them.
+- [x] Ids of operations and functions match `[a-z][a-z0-9_]*`, at most 64 bytes (`validate::MAX_ID_BYTES`). That makes each one a valid Rust identifier and file stem.
+- [x] Descriptions, input/output descriptions, format examples and valid-range notes:
+      - must not be blank (a blank valid range counts as empty and is allowed);
+      - are at most `BuilderConfig::max_text_bytes` (default 1 KiB, zero rejected);
+      - contain no control character, no Unicode format character (Cf) and no U+2028/U+2029.
+
+      The isolated input/output and the template are the user's own text and are exempt.
+- [x] A plan function lists each callee at most once.
+- [x] Every artifact struct must be a JSON object, at the top level and inside `operations`, `children`, `parameters` and `functions`. serde would otherwise accept a positional array.
+- [x] JSON extraction:
+      - The whole reply counts when it is one JSON object. A reply starting with `{` that does not parse gets its own parse error back.
+      - Otherwise the reply's only fence counts, tagged `json` or untagged. The end of the block is found by parsing, so ```` ``` ```` inside a string is kept.
+      - A second block or JSON value of any shape next to the block is "more than one JSON block". Prose that looks like JSON (`{"`, `{}`, `["`) is a false rejection and costs a re-ask; this was accepted.
+- [x] Numeric values in the value-independence check match by value however they are written (`2.50`, `$2.50`, `.5`, `1,000`, `1000.0`, `-3`). `2` still does not match `12`, and `n-3` reads as 3.
+- [x] The problem list is capped:
+      - in the re-ask and in `PhaseError::{Invalid, InvalidInput}`;
+      - at `MAX_PROBLEMS` (20) problems;
+      - at `max_reply_bytes` as listed, including the line counting the rest.
+- [x] A reply with no text is echoed back as `(empty reply)`, because an empty assistant turn is not a valid request.
+
 ## Bounds
 - B calls per phase: bounded by `1 + max_format_retries`, tested by the retry tests below.
 - Model spend: bounded by `LlmClient`'s budget guard (no new path around it), tested by
