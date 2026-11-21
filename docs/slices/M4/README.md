@@ -10,7 +10,7 @@ all tests use fakes or replay, no paid calls (no API credits exist yet anyway).
 Inputs: `docs/handoffs/M3-end.md` (entry conditions, open items), `docs/caches/README.md` (the
 one-file contract B writes to), ARCHITECTURE D25–D36. New decisions start at **D37**.
 
-Order: 01 → 02 → 03a → 03b → 04 → 05 → 06 → 07. Slice 08 touches only `arc-host` and can run in
+Order: 01 → 02 → 03a → 03b → 03c → 04 → 05 → 06 → 07. Slice 08 touches only `arc-host` and can run in
 parallel with 02–07 once its environment question (below) is answered; it must merge before
 the first live B run (M5).
 
@@ -20,7 +20,8 @@ the first live B run (M5).
 | 01 | [`arc-build` crate: B's analysis phases 1–4 as validated artifacts](01-builder-phases.md) | – | tests, rust, security, spec |
 | 02 | [Judge J (committee, unanimity, verdict schema) and the static narration check](02-judge-narration.md) | 01 | tests, rust, security, spec |
 | 03a | [Phase 5 candidate loop: B writes a function, build (SourceErrors back to B verbatim), narration check, dispatch with the original parameters, feedback, per-function iteration cap](03a-build-dispatch.md) | 02 | tests, rust, security, spec |
-| 03b | Phase 5 completion: J in the loop (critiques back to B as data), registry reuse search, registration of accepted functions, per-build cost cap | 03a | tests, rust, security, spec |
+| 03b | [Phase 5 completion: J in the loop (critiques back to B as data), registry reuse search, registration of accepted functions](03b-judge-reuse-register.md) | 03a | tests, rust, security, spec |
+| 03c | [Per-build cost cap, cleanup of failed candidates' components](03c-cost-cap.md) (draft) | 03b | tests, rust, security, spec |
 | 04 | Root-level validation Stage 1 + Stage 2 (T extracts the parameters N times, D8) and entry-point registration (template and original input) | 03 | tests, rust, security, spec |
 | 05 | Cache store and loader: persisted manifest of functions and entry points, components pinned by digest; the loader accepts only `build_function` outputs (**entry condition 1**) | 04 | tests, rust, security, spec |
 | 06 | Pipeline driver `build_cache(query, transcript, golden)`, `arc build` CLI, `e2e_build` on scripted B/J/T fakes that rebuild the GSM8K cache of `guests/gsm8k/` | 05 | tests, rust, security, spec |
@@ -28,7 +29,7 @@ the first live B run (M5).
 | 08 | Build-environment hardening in `arc-host` (**entry conditions 2–5**, D35 residuals c/f), scope per the manager's answer below | 01 (independent crate) | tests, rust, security |
 
 Size target per slice: about 400 production lines (A9). 03 is the largest; if its spec runs
-over, it splits into 03a (build + narration + dispatch, no J) and 03b (J, caps, registration).
+over, it splits into 03a (build + narration + dispatch, no J) and 03b (J, caps, registration); 03b split again into 03b (J, reuse, registration) and 03c (cost cap, cleanup).
 
 ## M3-end entry conditions → slices
 | Condition (M3-end, binding) | Slice | How |
