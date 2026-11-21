@@ -56,7 +56,7 @@ fn calibration_full_depth_chain() {
     let inv = run(&exec, &registry, "self-recurse", &Outputs::new());
     report("full-depth chain", &inv.stats);
     let guests = u32::try_from(config.max_call_depth + 1).unwrap();
-    assert_eq!(inv.stats.max_call_depth, config.max_call_depth);
+    assert_eq!(inv.stats.peak_call_depth, config.max_call_depth);
     assert_eq!(inv.stats.instances, GUEST_INSTANCES * guests);
     assert_eq!(inv.stats.memories, GUEST_MEMORIES * guests);
     assert!(inv.stats.total_memory_bytes <= config.max_total_memory_bytes);
@@ -71,7 +71,7 @@ fn calibration_fan_out() {
     let registry = registry(&exec, &[("double the given number", "double")]);
     let inv = run(&exec, &registry, "fanout", &Outputs::new());
     report("fan-out", &inv.stats);
-    let footprint = module(&exec, "double").footprint().unwrap();
+    let footprint = module(&exec, "double").footprint();
     let stats = &inv.stats;
     assert!(
         stats.instances + footprint.instances > config.max_instances

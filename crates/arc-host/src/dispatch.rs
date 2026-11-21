@@ -222,9 +222,7 @@ fn run(store: &mut StoreContextMut<'_, HostState>, module: &CacheModule) -> wasm
     // wasmtime's count error is untyped, so the host checks the counts itself first (D29): a
     // callee that would pass them is refused recoverably and never instantiated.
     let footprint = module.footprint();
-    if let Some(footprint) = footprint
-        && !store.data().instantiation_fits(footprint)
-    {
+    if !store.data().instantiation_fits(footprint) {
         return Ok(Ran::Refused(WitError::Limit(
             "cannot instantiate the callee: instance, memory or table count limit".into(),
         )));
@@ -232,7 +230,8 @@ fn run(store: &mut StoreContextMut<'_, HostState>, module: &CacheModule) -> wasm
     let instance = match pre.instantiate(&mut *store) {
         Ok(instance) => instance,
         // Typed failures (fuel, memory growth, a host fault) keep their meaning; anything else
-        // (e.g. a count the host could not predict) is not recognised and aborts (D31).
+        // is not recognised and aborts (D31). The host's count is exact (`CacheModule::compile`
+        // rejects uncountable components), so wasmtime's own count error is a host bug here.
         Err(e) if classify(&e).is_some() => return Err(e),
         Err(e) => {
             return Err(wasmtime::Error::new(Abort(ExecError::Instantiate(
@@ -240,8 +239,6 @@ fn run(store: &mut StoreContextMut<'_, HostState>, module: &CacheModule) -> wasm
             ))));
         }
     };
-    if let Some(footprint) = footprint {
-        store.data_mut().count_instantiation(footprint);
-    }
+    store.data_mut().count_instantiation(footprint);
     Ok(Ran::Returned(instance.call_run(&mut *store)?))
 }

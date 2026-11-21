@@ -63,7 +63,7 @@ pub struct InvocationStats {
     /// Wall time spent inside host imports (not capped as such; see D29).
     pub host_time: Duration,
     /// Core instances created (`max_instances`), counted by the host from each component's
-    /// static footprint; a component whose footprint is unknown is not included.
+    /// static footprint, which `wasmtime` counts the same way.
     pub instances: u32,
     /// Linear memories created (`max_memories`), counted likewise.
     pub memories: u32,
@@ -76,7 +76,7 @@ pub struct InvocationStats {
     /// Largest single table, in elements (`max_table_elements`).
     pub peak_table_elements: usize,
     /// Deepest `do` nesting reached; the entry function is 0 (`max_call_depth`).
-    pub max_call_depth: usize,
+    pub peak_call_depth: usize,
     /// Most `outputs` handles live at once (`max_outputs_handles`).
     pub peak_outputs_handles: usize,
     /// JSON bytes returned to the guest (`max_returned_bytes`).
@@ -324,6 +324,7 @@ impl Executor {
 
         let run = run(&mut guard.store, &pre, module, self.config());
         let layer = guard.restore();
+        // Fuel metering is always on (`engine_config`), so `get_fuel` cannot fail.
         let fuel_left = guard.store.get_fuel().unwrap_or(0);
         let state = guard.store.data_mut();
         let mut used = state.stats();
@@ -455,9 +456,6 @@ pub(crate) struct PreCache {
     links: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     links_under_lock: std::sync::atomic::AtomicUsize,
-    /// Inserts that found the digest already linked by another thread.
-    #[cfg(test)]
-    kept_existing: std::sync::atomic::AtomicUsize,
     /// Runs after linking, before re-locking (concurrency tests).
     #[cfg(test)]
     after_link: Mutex<Option<AfterLink>>,
@@ -473,6 +471,9 @@ type Pre = SemanticFunctionPre<HostState>;
 struct Lru {
     entries: BTreeMap<ComponentDigest, (u64, Pre)>,
     clock: u64,
+    /// Inserts that kept an entry another thread linked meanwhile.
+    #[cfg(test)]
+    kept_existing: usize,
 }
 
 impl Lru {
@@ -487,6 +488,10 @@ impl Lru {
     /// kept), evicting the least recently used entry when full.
     fn insert(&mut self, digest: ComponentDigest, pre: Pre, max: usize) -> Pre {
         if let Some(existing) = self.get(&digest) {
+            #[cfg(test)]
+            {
+                self.kept_existing += 1;
+            }
             return existing;
         }
         if self.entries.len() >= max
@@ -521,8 +526,6 @@ impl PreCache {
             #[cfg(test)]
             links_under_lock: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
-            kept_existing: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
             after_link: Mutex::new(None),
         }
     }
@@ -552,13 +555,7 @@ impl PreCache {
         })?;
         #[cfg(test)]
         self.run_after_link();
-        let mut lru = self.lock();
-        #[cfg(test)]
-        if lru.entries.contains_key(&digest) {
-            self.kept_existing
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-        Ok(lru.insert(digest, pre, self.max))
+        Ok(self.lock().insert(digest, pre, self.max))
     }
 }
 
@@ -581,7 +578,7 @@ impl PreCache {
     }
 
     pub(crate) fn kept_existing(&self) -> usize {
-        self.kept_existing.load(std::sync::atomic::Ordering::SeqCst)
+        self.lock().kept_existing
     }
 
     /// Sets the hook that runs after linking, before re-locking.
@@ -656,9 +653,7 @@ fn run(
     let instance = pre.instantiate(&mut *store).map_err(|e| {
         classify(&e).unwrap_or_else(|| ExecError::Instantiate(cap_name(&e.to_string())))
     })?;
-    if let Some(footprint) = module.footprint() {
-        store.data_mut().count_instantiation(footprint);
-    }
+    store.data_mut().count_instantiation(module.footprint());
     match instance.call_run(&mut *store) {
         Ok(Ok(())) => Ok(()),
         Ok(Err(msg)) => Err(ExecError::Guest(truncate_text(msg, config.max_text_bytes))),

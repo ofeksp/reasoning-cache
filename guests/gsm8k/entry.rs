@@ -1,4 +1,4 @@
-// GSM8K-style cache, entry function (slice 05): "compute the total picked when the afternoon
+// GSM8K-style cache, entry function (slice 05b): "compute the total picked when the afternoon
 // amount is a fraction of the morning amount". One `generated.rs` for `build_function`
 // (D30): it passes the source gate and uses only the `arc-guest` SDK.
 
@@ -51,7 +51,7 @@ pub fn run() -> Result<(), String> {
     .map_err(err)?;
 
     let product = call(
-        "multiply a quantity by a fraction",
+        "multiply a number by a fraction",
         &json!({
             "quantity to multiply": number_json(morning),
             "fraction to multiply by": number_json(fraction),
@@ -62,7 +62,7 @@ pub fn run() -> Result<(), String> {
     narrate(&format!("In the afternoon she picks {afternoon} apples.")).map_err(err)?;
 
     let sum = call(
-        "add two quantities",
+        "add the two quantities together",
         &json!({
             "first quantity to add": number_json(morning),
             "second quantity to add": number_json(afternoon),

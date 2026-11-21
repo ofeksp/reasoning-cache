@@ -38,6 +38,13 @@ pub enum HostError {
     /// a fixed description and the export count, never export names.
     #[error("bad exports: {0}")]
     BadExports(String),
+    /// The host cannot count exactly what instantiating the component adds to a store's
+    /// instance, memory and table counts (D29): it contains a nested component or an imported
+    /// core module, or it lowers a function it lifts itself. `do` relies on that count to
+    /// refuse a callee recoverably, so such components are not accepted. `build_function`
+    /// never produces one.
+    #[error("component structure the host cannot count (nested component or adapter)")]
+    UncountableComponent,
     /// A file-system operation of the host failed. Embeds the host path.
     #[error("i/o error at {}", path.display())]
     Io {

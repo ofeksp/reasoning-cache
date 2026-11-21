@@ -116,7 +116,8 @@ pub struct HostConfig {
     /// `do` tree: values from `load`, `outputs.load`, `outputs.get` and `outputs.to-json` (D29
     /// addition, default 64 MiB). Copying them out is host time, excluded from
     /// the guest-time budget, so this bounds the host CPU a guest can spend that way. Over it, the
-    /// guest gets `host-error::limit`.
+    /// guest gets `host-error::limit`, and the refusal uses up the budget: later values stop at
+    /// their first write, so retrying refused reads costs the host no more serialisation.
     pub max_returned_bytes: usize,
     /// Most calls into [`crate::Primitives`] per invocation, summed over the whole `do` tree:
     /// every `lm`, `extract` and `invoke-tool`, and every `smart-convert` that reaches the model

@@ -771,36 +771,48 @@ fn do_shared_counters_narration_bytes() {
 
 #[test]
 fn do_guest_time_is_shared() {
-    // A 200 ms guest-time budget. A spin is sized (from the invocation's own measured guest
-    // time) to use 55–85% of it, so one spin fits and a caller's spin plus a callee's spin
-    // (110–170%) times out only if the budget is shared by the `do` tree. Runs in about 1 s.
-    let budget = std::time::Duration::from_millis(200);
+    // A 150 ms guest-time budget checked every 1 ms. A spin is sized so that the caller's spin
+    // alone and a callee's spin alone each fit (measured right before, < 100%) while together
+    // they use at least 120%. Both orders must time out: caller-then-callee catches a fresh
+    // budget per callee, callee-then-caller catches a budget reset when the callee returns.
+    let budget = std::time::Duration::from_millis(150);
     let mut config = HostConfig::default();
     config.fuel_per_invocation = 1_000_000_000_000;
     config.guest_time_budget = budget;
+    config.epoch_tick = std::time::Duration::from_millis(1);
     let f = script_fixture(&config);
-    // Compiled once: compiling dominates the test otherwise.
-    let module = f.module("script");
+    // The registry's module, so the guest is compiled only once.
+    let module = Arc::clone(f.registry.resolve(SCRIPT).unwrap().unwrap().item);
     let script = |ops: &Value| {
         let payload = outputs(&[("the script", ops.clone())]);
         f.checked(|exec, ctx| exec.invoke(ctx, &f.registry, &module, &payload))
     };
-    let guest_time = |n: u64| match script(&json!([{"spin": n}])) {
+    let guest_time = |ops: &Value| match script(ops) {
         Ok(inv) => Some(inv.stats.guest_time),
         Err(ExecError::Timeout) => None,
         Err(e) => panic!("unexpected {e:?}"),
     };
+    let spin = |n: u64| json!({"spin": n});
     let mut n = 1_000_000u64;
-    let fits = (0..10).find_map(|_| {
-        let Some(t) = guest_time(n) else {
+    for _ in 0..8 {
+        let Some(alone) = guest_time(&json!([spin(n)])) else {
             n /= 4;
-            return None;
+            continue;
         };
-        if t >= budget * 55 / 100 && t <= budget * 85 / 100 {
-            return Some(n);
+        let in_callee = guest_time(&json!([do_script(&json!([spin(n)]))]));
+        if let Some(in_callee) = in_callee
+            && alone + in_callee >= budget * 6 / 5
+        {
+            for ops in [
+                json!([spin(n), do_script(&json!([spin(n)]))]),
+                json!([do_script(&json!([spin(n)])), spin(n)]),
+            ] {
+                assert_eq!(script(&ops).unwrap_err(), ExecError::Timeout, "{ops:#}");
+            }
+            return;
         }
-        // Aim at 70% of the budget.
-        let scale = budget.as_secs_f64() * 0.7 / t.as_secs_f64().max(1e-6);
+        // Aim each spin at 70% of the budget.
+        let scale = budget.as_secs_f64() * 0.7 / alone.as_secs_f64().max(1e-6);
         #[allow(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
@@ -808,14 +820,8 @@ fn do_guest_time_is_shared() {
         )]
         let next = (n as f64 * scale) as u64;
         n = next.max(1);
-        None
-    });
-    let n = fits.expect("a spin of 55-85% of the guest-time budget");
-    let spin = json!({"spin": n});
-    assert_eq!(
-        script(&json!([spin, do_script(&json!([spin]))])).unwrap_err(),
-        ExecError::Timeout
-    );
+    }
+    panic!("no spin size where each part fits and both together use >= 120% of the budget");
 }
 
 #[test]
@@ -1320,36 +1326,114 @@ fn unrecognised_callee_instantiation_error_aborts() {
 }
 
 #[test]
+fn callee_instantiation_keeps_typed_errors() {
+    // The other half of the catch-all: a typed failure while instantiating a callee (here the
+    // total-memory cap refusing the callee's initial memory) keeps its D31 variant.
+    let mut config = HostConfig::default();
+    config.max_total_memory_bytes = 5 * 1024 * 1024;
+    let f = Fixture::new(&config, &[("double the given number", "double")]);
+    assert_eq!(
+        f.run("fanout", &Outputs::new()).unwrap_err(),
+        ExecError::ResourceLimit("total linear memory")
+    );
+}
+
+#[test]
+fn memory_and_table_counts_are_refused_recoverably() {
+    type Set = fn(&mut HostConfig);
+    // Each count binding on its own (the others are far above it) is the host's recoverable
+    // refusal, never wasmtime's untyped count error (which would abort as `Instantiate`).
+    let footprint = {
+        let f = script_fixture(&HostConfig::default());
+        f.module("double").footprint()
+    };
+    let cases: [(&str, Set); 2] = [
+        ("memories", |c| c.max_memories = 20),
+        ("tables", |c| c.max_tables = 40),
+    ];
+    for (what, set) in cases {
+        let mut config = HostConfig::default();
+        set(&mut config);
+        config.validate().unwrap();
+        let f = Fixture::new(&config, &[("double the given number", "double")]);
+        let inv = f
+            .run("fanout", &Outputs::new())
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let report = &inv.narration.last().unwrap().text;
+        let guests = match what {
+            "memories" => config.max_memories / footprint.memories,
+            _ => config.max_tables / footprint.tables,
+        };
+        assert_eq!(
+            report,
+            &format!(
+                "{} calls, then host error: limit exceeded: cannot instantiate the callee: \
+                 instance, memory or table count limit",
+                guests - 1
+            ),
+            "{what}"
+        );
+        assert!(inv.stats.instances < config.max_instances, "{what}");
+    }
+}
+
+#[test]
 fn footprint_matches_the_measured_counts() {
+    // Instances, memories and tables as wasmtime counts them: the smallest limits under which
+    // each guest instantiates in a fresh store.
     let f = script_fixture(&HostConfig::default());
     for package in ["echo", "script", "double", "self-recurse"] {
-        let footprint = f.module(package).footprint().unwrap();
+        let footprint = f.module(package).footprint();
+        assert_eq!(
+            footprint.instances,
+            min_count(&f, package, true),
+            "{package}"
+        );
+        assert_eq!(
+            footprint.memories,
+            min_count(&f, package, false),
+            "{package}"
+        );
+        assert_eq!(footprint.tables, min_tables(&f, package), "{package}");
         assert_eq!(footprint.instances, crate::GUEST_INSTANCES, "{package}");
         assert_eq!(footprint.memories, crate::GUEST_MEMORIES, "{package}");
-        assert_eq!(footprint.tables, min_tables(&f, package), "{package}");
     }
-    // Hand-written: one core instance with one memory; a nested component is not counted.
     let hand = CacheModule::compile(f.exec.engine(), &super::good_run_wat()).unwrap();
-    let footprint = hand.footprint().unwrap();
+    let footprint = hand.footprint();
     assert_eq!(
         (footprint.instances, footprint.memories, footprint.tables),
         (1, 1, 0)
     );
-    let nested = wat::parse_str(
-        r#"(component
-            (component $inner)
-            (instance (instantiate $inner))
-            (core module $m
-                (memory (export "mem") 1)
-                (func (export "run") (result i32) unreachable))
-            (core instance $i (instantiate $m))
-            (alias core export $i "mem" (core memory $mem))
-            (func (export "run") (result (result (error string)))
-                (canon lift (core func $i "run") (memory $mem))))"#,
-    )
-    .unwrap();
-    let nested = CacheModule::compile(f.exec.engine(), &nested).unwrap();
-    assert_eq!(nested.footprint(), None);
+}
+
+#[test]
+fn uncountable_components_are_rejected() {
+    // A nested component (instantiated any number of times) and a lower of a function the
+    // component lifts itself (wasmtime adds a hidden adapter instance) cannot be counted.
+    let run = r#"(core module $m
+            (memory (export "mem") 1)
+            (func (export "run") (result i32) unreachable)
+            (func (export "f")))
+        (core instance $i (instantiate $m))
+        (alias core export $i "mem" (core memory $mem))
+        (func (export "run") (result (result (error string)))
+            (canon lift (core func $i "run") (memory $mem)))"#;
+    let nested = format!("(component (component $inner) (instance (instantiate $inner)) {run})");
+    let adapter = format!(
+        r#"(component {run}
+            (func $f (canon lift (core func $i "f")))
+            (core func $g (canon lower (func $f)))
+            (core module $n (import "x" "g" (func)))
+            (core instance (instantiate $n (with "x" (instance (export "g" (func $g)))))))"#
+    );
+    let engine = super::engine();
+    for (what, wat) in [("nested", nested), ("adapter", adapter)] {
+        let wasm = wat::parse_str(&wat).unwrap_or_else(|e| panic!("{what}: {e}"));
+        match CacheModule::compile(&engine, &wasm) {
+            Err(HostError::UncountableComponent) => {}
+            other => panic!("{what}: expected UncountableComponent, got {other:?}"),
+        }
+    }
 }
 
 /// Smallest table count limit under which `package` instantiates in a fresh store.
@@ -1373,55 +1457,94 @@ fn min_tables(f: &Fixture, package: &str) -> u32 {
         .unwrap_or_else(|| panic!("{package} does not instantiate"))
 }
 
-#[test]
-fn outputs_handle_serialises_only_within_the_returned_budget() {
-    // A callee's written set of 8 x 100 KB values against a 10 000-byte budget: creating the
-    // handle serialises nothing, and `to-json`, `get` and `load` stop serialising at the
-    // budget instead of materialising the set.
+/// A state with `max_returned_bytes` = `budget` and a live `outputs` handle over 8 x 100 KB
+/// values ("big value 0" … "big value 7").
+fn big_outputs(budget: usize) -> (crate::imports::HostState, u32) {
     let mut config = HostConfig::default();
-    config.max_returned_bytes = 10_000;
+    config.max_returned_bytes = budget;
     let mut s = crate::imports::test_state(&config);
     let big: Outputs = (0..8)
         .map(|i| (format!("big value {i}"), json!("x".repeat(100_000))))
         .collect();
     let layer = arc_core::Layer::from_map(s.ctx.embedder().as_ref(), &big).unwrap();
     let rep = s.push_outputs(layer).unwrap();
+    (s, rep)
+}
+
+fn handle(rep: u32) -> wasmtime::component::Resource<OutputsRep> {
+    wasmtime::component::Resource::new_own(rep)
+}
+
+fn assert_limit<T: std::fmt::Debug>(r: &Result<T, crate::imports::WitError>) {
+    assert!(
+        matches!(r, Err(crate::imports::WitError::Limit(_))),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn outputs_reads_serialise_only_within_the_returned_budget() {
+    // Creating the handle serialises nothing; a refused read stops at the budget and uses it
+    // up, so a later read, however small, is refused at its first write.
+    let (mut s, rep) = big_outputs(10_000);
     assert_eq!(
         s.serialised_bytes, 0,
         "creating the handle serialises nothing"
     );
-    let handle = || wasmtime::component::Resource::<OutputsRep>::new_own(rep);
-    let limit = |r: Result<(), crate::imports::WitError>| {
-        assert!(
-            matches!(r, Err(crate::imports::WitError::Limit(_))),
-            "{r:?}"
-        );
-    };
-    limit(HostOutputs::to_json(&mut s, handle()).unwrap().map(drop));
+    assert_limit(&HostOutputs::to_json(&mut s, handle(rep)).unwrap());
     assert!(s.serialised_bytes <= 10_000, "{}", s.serialised_bytes);
-    let before = s.serialised_bytes;
-    limit(
-        HostOutputs::get(&mut s, handle(), "big value 3".into())
-            .unwrap()
-            .map(drop),
-    );
-    assert!(s.serialised_bytes - before <= 10_000);
-    let before = s.serialised_bytes;
-    limit(
-        HostOutputs::load(&mut s, handle(), "big value 5".into())
-            .unwrap()
-            .map(drop),
-    );
-    assert!(s.serialised_bytes - before <= 10_000);
-    // Nothing was charged for the refusals: a value within the budget is returned whole.
+    let after_refusal = s.serialised_bytes;
     let small = outputs(&[("a small value", json!([1, 2, 3]))]);
     let layer = arc_core::Layer::from_map(s.ctx.embedder().as_ref(), &small).unwrap();
-    let rep = s.push_outputs(layer).unwrap();
-    let small = wasmtime::component::Resource::<OutputsRep>::new_own(rep);
+    let small = s.push_outputs(layer).unwrap();
+    assert_limit(&HostOutputs::to_json(&mut s, handle(small)).unwrap());
     assert_eq!(
-        HostOutputs::to_json(&mut s, small).unwrap().unwrap(),
+        s.serialised_bytes, after_refusal,
+        "nothing serialised once used up"
+    );
+
+    // Within the budget a value is returned whole and charged.
+    let (mut s, _) = big_outputs(10_000);
+    let layer = arc_core::Layer::from_map(s.ctx.embedder().as_ref(), &small_set()).unwrap();
+    let small = s.push_outputs(layer).unwrap();
+    assert_eq!(
+        HostOutputs::to_json(&mut s, handle(small))
+            .unwrap()
+            .unwrap(),
         r#"{"a small value":[1,2,3]}"#
     );
+}
+
+fn small_set() -> Outputs {
+    outputs(&[("a small value", json!([1, 2, 3]))])
+}
+
+#[test]
+fn refused_reads_in_a_loop_serialise_at_most_the_budget() {
+    // A guest looping on refused reads (`to-json`, `get`, `outputs.load`, context `load`)
+    // makes the host serialise at most `max_returned_bytes` in total, not per call.
+    let budget = 150_000;
+    let (mut s, rep) = big_outputs(budget);
+    s.ctx
+        .store("a big context value", json!("y".repeat(200_000)))
+        .unwrap();
+    for i in 0..300 {
+        let d = format!("big value {}", i % 8);
+        match i % 4 {
+            0 => assert_limit(&HostOutputs::to_json(&mut s, handle(rep)).unwrap()),
+            1 => assert_limit(&HostOutputs::get(&mut s, handle(rep), d).unwrap()),
+            2 => assert_limit(&HostOutputs::load(&mut s, handle(rep), d).unwrap()),
+            _ => assert_limit(
+                &crate::bindings::arc::cache::host::Host::load(
+                    &mut s,
+                    "a big context value".into(),
+                )
+                .unwrap(),
+            ),
+        }
+    }
+    // The first `to-json` fits two 100 KB values, refuses the second and uses up the budget.
+    assert!(s.serialised_bytes <= budget, "{}", s.serialised_bytes);
 }
 
 #[test]

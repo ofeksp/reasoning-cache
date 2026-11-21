@@ -64,6 +64,8 @@ wasmtime = { version = "=50.0.3", default-features = false, features = ["runtime
 wasmparser = { version = "=0.261.0", default-features = false, features = ["std", "component-model"] }
 # Test-only: hand-written WAT components for the host's negative tests.
 wat = "1.261.0"
+# Test-only: a counting global allocator (no `unsafe` on our side) for host allocation bounds.
+stats_alloc = "0.1.10"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

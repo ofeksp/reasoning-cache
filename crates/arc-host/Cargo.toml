@@ -28,6 +28,7 @@ wasmparser.workspace = true
 wasmtime.workspace = true
 
 [dev-dependencies]
+stats_alloc.workspace = true
 wat.workspace = true
 
 [lints]

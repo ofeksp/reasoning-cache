@@ -48,8 +48,8 @@ const QUERY: &str = "the total amount picked when the afternoon amount is a frac
 /// Payload keys, worded differently from what the entry function `load`s ("apples picked in
 /// the morning", "fraction picked in the afternoon relative to the morning"), so `load` is
 /// exercised by meaning, not by exact key (D12).
-const MORNING_KEY: &str = "the number of apples Maya picked in the morning";
-const FRACTION_KEY: &str = "the fraction of the morning apples picked in the afternoon";
+const MORNING_KEY: &str = "how many apples Maya picked in the morning";
+const FRACTION_KEY: &str = "afternoon fraction relative to the morning amount";
 
 /// What the entry function stores.
 const TOTAL: &str = "total apples picked";
@@ -153,7 +153,9 @@ impl Gsm8k {
             .exec
             .call(&mut caller.ctx, &self.registry, QUERY, &payload);
         caller.check();
-        result.unwrap()
+        let inv = result.unwrap();
+        assert_exercised(&inv.stats);
+        inv
     }
 }
 
@@ -197,6 +199,42 @@ fn entries(ctx: &Context) -> Vec<(String, Value)> {
         .iter()
         .map(|(d, v)| (d.to_owned(), v.clone()))
         .collect()
+}
+
+/// Every limit the workload touches shows up in its stats: exact where the run is
+/// deterministic (counts), non-zero where it varies (times, bytes). A stat stuck at zero fails.
+fn assert_exercised(stats: &InvocationStats) {
+    // Entry plus two callees, 3 instances, 1 memory and 2 tables each.
+    assert_eq!((stats.instances, stats.memories, stats.tables), (9, 3, 6));
+    assert_eq!(stats.peak_call_depth, 1);
+    // The caller keeps the multiply outputs while it calls add.
+    assert_eq!(stats.peak_outputs_handles, 2);
+    // "the product", "the sum", "total apples picked".
+    assert_eq!(stats.stored_entries, 3);
+    assert_eq!(stats.narration_entries, 5);
+    // 2 resolves, 4 payload keys, 6 loads, 2 outputs loads, 3 new stored descriptions.
+    assert_eq!(stats.embed_calls, 17);
+    assert_eq!(stats.primitive_calls, 0);
+    assert_eq!(stats.primitive_time, Duration::ZERO);
+    assert!(
+        stats.total_memory_bytes >= 3 * stats.peak_memory_bytes,
+        "{stats:?}"
+    );
+    for (what, used) in [
+        ("fuel", u128::from(stats.fuel_used)),
+        ("guest time", stats.guest_time.as_nanos()),
+        ("host time", stats.host_time.as_nanos()),
+        ("peak memory", stats.peak_memory_bytes as u128),
+        ("table elements", stats.peak_table_elements as u128),
+        ("returned bytes", stats.returned_bytes as u128),
+        ("parsed bytes", stats.parsed_json_bytes as u128),
+        ("embed bytes", stats.embed_bytes as u128),
+        ("argument bytes", stats.import_arg_bytes as u128),
+        ("stored bytes", stats.peak_stored_bytes as u128),
+        ("narration bytes", stats.narration_bytes as u128),
+    ] {
+        assert!(used > 0, "{what} is 0: {stats:?}");
+    }
 }
 
 fn total(inv: &Invocation) -> &Value {
@@ -334,7 +372,7 @@ fn rows(stats: &InvocationStats, config: &HostConfig) -> Vec<Row> {
         ),
         row(
             "max_call_depth",
-            n(stats.max_call_depth),
+            n(stats.peak_call_depth),
             n(config.max_call_depth),
         ),
         row(
@@ -448,6 +486,20 @@ fn calibration_headroom() {
         eprintln!("built gsm8k/{file}: {bytes} bytes in {time:?}");
     }
     caller.finish();
+    // Two caps not in `InvocationStats`: the components the executor keeps linked (the
+    // registry's three), and JSON nesting (payloads and outputs are flat objects of numbers,
+    // depth 1). `max_json_bytes` and `max_text_bytes` are checked above against a run's total
+    // parsed and argument bytes, which bound any single value or text from above.
+    worst.push(Row {
+        cap: "max_cached_components",
+        measured: g.builds.len() as f64,
+        default: config.max_cached_components as f64,
+    });
+    worst.push(Row {
+        cap: "max_json_depth",
+        measured: 1.0,
+        default: config.max_json_depth as f64,
+    });
     let mut over = Vec::new();
     for w in &worst {
         let headroom = if w.measured > 0.0 {

@@ -500,7 +500,7 @@ impl HostState {
             peak_memory_bytes: self.limiter.peak_memory,
             total_memory_bytes: self.limiter.total_memory,
             peak_table_elements: self.limiter.peak_table_elements,
-            max_call_depth: self.max_depth,
+            peak_call_depth: self.max_depth,
             peak_outputs_handles: self.peak_outputs,
             returned_bytes: self.returned_bytes,
             parsed_json_bytes: self.parsed_bytes,
@@ -1078,7 +1078,7 @@ impl HostState {
 
     /// `value` as JSON text for the guest (`load` and the primitives), serialised into a writer
     /// bounded by the remaining `max_returned_bytes` and charged to it (D29): a value over the
-    /// budget stops serialising at the budget and is `limit`.
+    /// budget stops serialising at the budget, is `limit` and uses the budget up ([`Self::returned`]).
     fn json_out(&mut self, value: &Value) -> Result<String, WitError> {
         let serialised = json_within(value, self.returned_room());
         self.returned(serialised)
@@ -1101,10 +1101,14 @@ impl HostState {
                 self.returned_stopped_at = Some(written);
             }
         }
+        let max = self.config.max_returned_bytes;
         let text = serialised.map_err(|_| {
+            // A refusal uses up the budget (the guest asked for more than was left), so the
+            // host's serialisation work over the whole invocation stays within
+            // `max_returned_bytes`: every later value stops at its first write (D29).
+            self.returned_bytes = max;
             WitError::Limit(format!(
-                "this invocation would return more than {} JSON bytes, the limit",
-                self.config.max_returned_bytes
+                "this invocation would return more than {max} JSON bytes, the limit"
             ))
         })?;
         self.charge_returned(text.len())?;
