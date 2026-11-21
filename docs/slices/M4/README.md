@@ -25,7 +25,7 @@ the first live B run (M5).
 | 05 | Cache store and loader: persisted manifest of functions and entry points, components pinned by digest; the loader accepts only `build_function` outputs (**entry condition 1**) | 04 | tests, rust, security, spec |
 | 06 | Pipeline driver `build_cache(query, transcript, golden)`, `arc build` CLI, `e2e_build` on scripted B/J/T fakes that rebuild the GSM8K cache of `guests/gsm8k/` | 05 | tests, rust, security, spec |
 | 07 | Builder hardening: pipeline-wide caps (functions per plan, total build attempts, total B/J/T calls, prompt and response bytes, wall time), review-driven residuals known by then | 06 | tests, rust, security |
-| 08 | Build-environment hardening in `arc-host` (**entry conditions 2–5**, D35 residuals c/f), scope per the manager's answer below | 01 (independent crate) | tests, rust, security |
+| 08 | [Build-environment hardening in `arc-host`](08-build-env-hardening.md) (**entry conditions 2–5**, D35 residuals c/f), scope per the manager's answer below | 01 (independent crate) | tests, rust, security |
 
 Size target per slice: about 400 production lines (A9). 03 is the largest; if its spec runs
 over, it splits into 03a (build + narration + dispatch, no J) and 03b (J, caps, registration).

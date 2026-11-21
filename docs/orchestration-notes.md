@@ -146,3 +146,9 @@ the orchestration. Sources for that review:
   check out a branch the lead's worktree holds; working on its own branch and pushing
   `HEAD:<branch>` worked. A comment-count poll keyed on `createdAt` silently never matched
   (timestamp format); polling `.comments|length` worked.
+- M4/08 (lead, subagent): a worktree-isolated lead cannot poll the branch with `git` in a
+  loop or `git -C` (refused as "too complex"); `gh api repos/<o>/<r>/branches/<b> --jq
+  .commit.sha` works. Implementer resumes twice ended "waiting on background work" (a
+  `Monitor`) before pushing; saying "don't end your turn while waiting" in the resume fixed it.
+  The planted-environment criterion ("before or after the config") was stronger than option C
+  needs and cost a review round; specs for security slices should state the trust boundary.
