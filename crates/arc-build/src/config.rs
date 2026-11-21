@@ -29,6 +29,10 @@ pub const MAX_COMMITTEE_SIZE: u8 = 5;
 /// `1 + max_format_retries` paid B calls (D39).
 pub const MAX_FUNCTION_ITERATIONS_CEILING: u32 = 20;
 
+/// Smallest `max_feedback_bytes` a config may ask for: room for a few problems and the
+/// entry counting the dropped ones (D39).
+pub const MIN_FEEDBACK_BYTES: usize = 1024;
+
 /// Settings of B's analysis phases (D37), of the judge J and of the narration check (D38). Build from [`BuilderConfig::default`] and set
 /// fields; [`crate::Builder::new`] rejects an invalid config ([`BuilderConfig::validate`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,7 +80,7 @@ pub struct BuilderConfig {
     /// of iterations"). Default 5, at most [`MAX_FUNCTION_ITERATIONS_CEILING`] (D39).
     pub max_function_iterations: u32,
     /// Largest feedback list sent to B with the next candidate request, measured on the
-    /// escaped JSON sent. Default 32 KiB (D39).
+    /// escaped JSON sent. Default 32 KiB, at least [`MIN_FEEDBACK_BYTES`] (D39).
     pub max_feedback_bytes: usize,
     /// Most inputs, and most outputs, of one planned function: they become a payload and a
     /// written set in Phase 5. Default 16 (D39).
@@ -129,6 +133,12 @@ pub enum ConfigError {
     TooManyIterations {
         /// The configured value.
         value: u32,
+    },
+    /// `max_feedback_bytes` is below [`MIN_FEEDBACK_BYTES`].
+    #[error("builder config: max_feedback_bytes {value} is below {MIN_FEEDBACK_BYTES}")]
+    FeedbackCapTooSmall {
+        /// The configured value.
+        value: usize,
     },
     /// `judge_committee_size` is above [`MAX_COMMITTEE_SIZE`].
     #[error("builder config: judge_committee_size {value} is above {MAX_COMMITTEE_SIZE}")]
@@ -183,6 +193,11 @@ impl BuilderConfig {
         if self.max_function_iterations > MAX_FUNCTION_ITERATIONS_CEILING {
             return Err(ConfigError::TooManyIterations {
                 value: self.max_function_iterations,
+            });
+        }
+        if self.max_feedback_bytes < MIN_FEEDBACK_BYTES {
+            return Err(ConfigError::FeedbackCapTooSmall {
+                value: self.max_feedback_bytes,
             });
         }
         if self.judge_committee_size > MAX_COMMITTEE_SIZE {
@@ -261,6 +276,16 @@ mod tests {
             c.validate(),
             Err(ConfigError::TooManyIterations {
                 value: MAX_FUNCTION_ITERATIONS_CEILING + 1
+            })
+        );
+        let mut c = BuilderConfig::default();
+        c.max_feedback_bytes = MIN_FEEDBACK_BYTES;
+        assert_eq!(c.validate(), Ok(()));
+        c.max_feedback_bytes = MIN_FEEDBACK_BYTES - 1;
+        assert_eq!(
+            c.validate(),
+            Err(ConfigError::FeedbackCapTooSmall {
+                value: MIN_FEEDBACK_BYTES - 1
             })
         );
         let mut c = BuilderConfig::default();

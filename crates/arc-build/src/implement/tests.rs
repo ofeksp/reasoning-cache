@@ -160,31 +160,52 @@ fn module(exec: &Executor, source: &str) -> Arc<CacheModule> {
     Arc::new(CacheModule::compile(exec.engine(), &std::fs::read(path).unwrap()).unwrap())
 }
 
+/// A host environment plus the registry passed to each call.
+struct Env {
+    host: HostEnv,
+    registry: Arc<FunctionRegistry>,
+}
+
+impl std::ops::Deref for Env {
+    type Target = HostEnv;
+    fn deref(&self) -> &HostEnv {
+        &self.host
+    }
+}
+
+impl std::ops::DerefMut for Env {
+    fn deref_mut(&mut self) -> &mut HostEnv {
+        &mut self.host
+    }
+}
+
 /// An environment with `callees` (description, source) registered.
-fn env_with(host: &HostConfig, registry_host: &HostConfig, callees: &[(&str, &str)]) -> HostEnv {
+fn env_with(host: &HostConfig, registry_host: &HostConfig, callees: &[(&str, &str)]) -> Env {
     let exec = Arc::new(Executor::new(host).unwrap());
     let embedder: Arc<dyn Embedder> = Arc::new(FakeEmbedder::new(256).unwrap());
     let mut registry = FunctionRegistry::new(Arc::clone(&embedder), registry_host).unwrap();
     for (desc, source) in callees {
         registry.register(*desc, module(&exec, source)).unwrap();
     }
-    let mut env = HostEnv::new(
+    let mut host = HostEnv::new(
         exec,
-        Arc::new(registry),
         embedder,
         SourceGate::default(),
         build_config(),
         cache_dir(),
     );
-    env.build_fn = memo_build;
-    env
+    host.build_fn = memo_build;
+    Env {
+        host,
+        registry: Arc::new(registry),
+    }
 }
 
-fn env() -> HostEnv {
+fn env() -> Env {
     env_with(&HostConfig::default(), &HostConfig::default(), &[])
 }
 
-fn env_no_build() -> HostEnv {
+fn env_no_build() -> Env {
     let mut env = env();
     env.build_fn = no_build;
     env
@@ -285,12 +306,14 @@ async fn implement(
     function: &str,
     replies: &[&str],
     cfg: BuilderConfig,
-    env: &HostEnv,
+    env: &Env,
 ) -> (Result<Candidate, ImplementError>, Vec<MessagesRequest>) {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, replies);
     let b = builder_with(&fake, RoleConfigs::defaults(), cfg);
-    let r = b.implement(&analysis(), TRANSCRIPT, function, env).await;
+    let r = b
+        .implement(&analysis(), TRANSCRIPT, function, env, &env.registry)
+        .await;
     (r, fake.requests())
 }
 
@@ -342,8 +365,9 @@ async fn request_uses_builder_role_and_data_section() {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[&modal("err"), &add_reply()]);
     let builder = builder_with(&fake, roles, cfg(5, 0));
+    let e = env();
     let c = builder
-        .implement(&analysis(), TRANSCRIPT, "add", &env())
+        .implement(&analysis(), TRANSCRIPT, "add", &e, &e.registry)
         .await
         .unwrap();
     assert_eq!(c.iterations, 2);
@@ -470,8 +494,20 @@ async fn invalid_replies_are_reasked() {
             "test_inputs must be an object",
         ),
     ];
+    let host = HostConfig::default();
+    let mut with_callees = env_with(
+        &host,
+        &host,
+        &[(MULTIPLY_DESC, MULTIPLY_RS), (ADD_DESC, ADD_RS)],
+    );
+    with_callees.build_fn = no_build;
     for (function, bad, needle) in cases {
-        let (r, reqs) = implement(function, &[&bad, &bad, &bad], cfg(5, 1), &env_no_build()).await;
+        let env = if function == "total" {
+            &with_callees
+        } else {
+            &env_no_build()
+        };
+        let (r, reqs) = implement(function, &[&bad, &bad, &bad], cfg(5, 1), env).await;
         assert_eq!(reqs.len(), 2, "{needle}: 1 + max_format_retries calls");
         // The re-ask carries the problem.
         let reask = &texts(&reqs[1]);
@@ -642,7 +678,7 @@ async fn narration_and_gate_problems_reported_together() {
 }
 
 /// Gate-checks like `build_function`, but must never get as far as building.
-fn env_no_build_after_gate() -> HostEnv {
+fn env_no_build_after_gate() -> Env {
     fn gate_only(
         source: &str,
         gate: &SourceGate,
@@ -693,7 +729,7 @@ async fn narration_error_is_a_host_fault() {
     );
 }
 
-async fn modal_feedback(mode: &str, env: &HostEnv) -> Vec<Feedback> {
+async fn modal_feedback(mode: &str, env: &Env) -> Vec<Feedback> {
     let (r, reqs) = implement("add", &[&modal(mode)], cfg(1, 0), env).await;
     assert_eq!(reqs.len(), 1);
     exhausted(r, 1)
@@ -770,12 +806,13 @@ async fn host_fault_stops_without_feedback() {
         other => panic!("expected an UnsafeWorkDir host fault, got {other:?}"),
     }
 
-    // A registry whose threshold differs from the executor's: a dispatch host fault.
+    // A registry whose threshold differs from the executor's: a caller error, found before
+    // any B call.
     let mut other = HostConfig::default();
     other.do_min_score = 0.9;
     let env = env_with(&HostConfig::default(), &other, &[]);
     let (r, reqs) = implement("add", &[&add_reply(), &add_reply()], cfg(5, 2), &env).await;
-    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs.len(), 0);
     assert!(
         matches!(
             r,
@@ -934,8 +971,9 @@ async fn budget_refusal_stops_the_loop() {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[&add_reply(), &add_reply()]);
     let dir = tempfile::tempdir().unwrap();
+    let e = env_no_build();
     let err = paid_builder(&fake, &dir)
-        .implement(&analysis(), TRANSCRIPT, "add", &env_no_build())
+        .implement(&analysis(), TRANSCRIPT, "add", &e, &e.registry)
         .await
         .unwrap_err();
     let err = builder_err(err, "add");
@@ -961,8 +999,9 @@ async fn truncated_reply_stops_the_loop() {
     fake.push_raw(body(&add_reply(), "max_tokens"));
     script(&fake, &[&add_reply()]);
     let b = builder_with(&fake, RoleConfigs::defaults(), cfg(5, 2));
+    let e = env_no_build_after_gate();
     let err = b
-        .implement(&analysis(), TRANSCRIPT, "add", &env_no_build_after_gate())
+        .implement(&analysis(), TRANSCRIPT, "add", &e, &e.registry)
         .await
         .unwrap_err();
     let err = builder_err(err, "add");
@@ -1031,7 +1070,321 @@ async fn feedback_is_capped() {
     let entries = sent.as_array().unwrap();
     assert!(entries.len() <= MAX_PROBLEMS);
     let last = entries.last().unwrap()["message"].as_str().unwrap();
-    assert!(last.contains("more problems dropped"), "{last}");
+    assert!(
+        last.contains("more problems, dropped to fit the cap"),
+        "{last}"
+    );
     let fb = exhausted(r, 2);
     assert!(sent_len(&fb) <= 4096);
+}
+
+// ---- Round-1 review (PR 79): reviewer-tests' cases, adopted, and one test per finding ----
+
+#[test]
+fn cap_holds_for_narration_stage_and_any_cap() {
+    let mut worst = (0usize, 0usize, 0usize);
+    for cap in (200..=40_000).step_by(37) {
+        let many: Vec<Feedback> = (0..5000)
+            .map(|i| feedback(Stage::Narration, format!("problem {i} <x> \"y\"")))
+            .collect();
+        let capped = cap_feedback(many, cap);
+        let len = sent_len(&capped);
+        if len > cap && len - cap > worst.1 {
+            worst = (cap, len - cap, len);
+        }
+    }
+    assert_eq!(worst, (0, 0, 0), "(cap, bytes over the cap, sent)");
+}
+
+#[test]
+fn cap_holds_when_one_long_narration_message_is_cut() {
+    for cap in [256usize, 1000, 4096, 32 * 1024] {
+        let mut many = vec![feedback(Stage::Narration, "n".repeat(100_000))];
+        many.extend((0..9999).map(|i| feedback(Stage::Narration, format!("p{i}"))));
+        let capped = cap_feedback(many, cap);
+        assert!(
+            sent_len(&capped) <= cap,
+            "cap {cap}: sent {}",
+            sent_len(&capped)
+        );
+    }
+}
+
+#[test]
+fn cap_default_32k_narration() {
+    let cap = 32 * 1024;
+    let mut over = Vec::new();
+    for n in [1000usize, 5000, 9999] {
+        for pad in 0..40 {
+            let many: Vec<Feedback> = (0..n)
+                .map(|i| feedback(Stage::Narration, format!("{i} {}", "x".repeat(pad))))
+                .collect();
+            let len = sent_len(&cap_feedback(many, cap));
+            if len > cap {
+                over.push((n, pad, len));
+            }
+        }
+    }
+    assert!(
+        over.is_empty(),
+        "{} cases over the cap, e.g. {:?}",
+        over.len(),
+        over.first()
+    );
+}
+
+#[test]
+fn small_feedback_cap_is_rejected() {
+    let mut c = BuilderConfig::default();
+    c.max_feedback_bytes = 40;
+    assert!(c.validate().is_err());
+    // At the smallest valid cap the list is honoured.
+    let min = crate::config::MIN_FEEDBACK_BYTES;
+    let capped = cap_feedback(vec![feedback(Stage::Gate, "<".repeat(5000)); 30], min);
+    assert!(sent_len(&capped) <= min);
+}
+
+#[test]
+fn cap_measured_on_escaped_text() {
+    // Measured here without `sent_len`.
+    let cap = 4096;
+    let few: Vec<Feedback> = (0..5)
+        .map(|_| feedback(Stage::Run, "<".repeat(700)))
+        .collect();
+    let capped = cap_feedback(few, cap);
+    let sent = prompts::escape(&serde_json::to_string(&capped).unwrap()).len();
+    assert!(sent <= cap, "sent {sent} > {cap}");
+    assert!(sent > cap / 2, "kept what fits: {sent}");
+}
+
+#[test]
+fn dropped_entry_wording_and_stage() {
+    let cap = 32 * 1024;
+    // Only cut, nothing dropped: no count entry, the cut message ends in `…`.
+    let capped = cap_feedback(vec![feedback(Stage::Build, "x".repeat(100_000))], cap);
+    assert_eq!(capped.len(), 1);
+    assert!(capped[0].message.ends_with('…'));
+    // Dropped: the count entry has the first dropped entry's stage and says nothing of cuts.
+    let mut many: Vec<Feedback> = (0..MAX_PROBLEMS - 1)
+        .map(|i| feedback(Stage::Narration, format!("n{i}")))
+        .collect();
+    many.extend((0..5).map(|i| feedback(Stage::Gate, format!("g{i}"))));
+    let capped = cap_feedback(many, cap);
+    let last = capped.last().unwrap();
+    assert_eq!(last.stage, Stage::Gate);
+    assert_eq!(
+        last.message,
+        "… and 5 more problems, dropped to fit the cap"
+    );
+}
+
+#[tokio::test]
+async fn previous_and_feedback_are_the_latest_candidates_only() {
+    let first = format!("use std::collections::HashMap;\n// CANDIDATE-ONE\n{ADD_RS}");
+    let second = format!("// CANDIDATE-TWO\n\n\n\nuse std::collections::HashMap;\n{ADD_RS}");
+    let r1 = helper_reply(&first, &json!(3), &json!(4));
+    let r2 = helper_reply(&second, &json!(5), &json!(6));
+    let (r, reqs) = implement(
+        "add",
+        &[&r1, &r2, &r2],
+        cfg(3, 0),
+        &env_no_build_after_gate(),
+    )
+    .await;
+    let _ = exhausted(r, 3);
+    let d = data(&reqs[2]);
+    let src = d["previous"]["source"].as_str().unwrap();
+    assert!(
+        src.contains("CANDIDATE-TWO"),
+        "previous must be candidate 2: {src}"
+    );
+    assert_eq!(d["previous"]["test_inputs"][FIRST], json!(5));
+    let expected: Vec<(String, String)> = SourceGate::default()
+        .check(&second)
+        .unwrap_err()
+        .iter()
+        .map(|e| ("gate".to_owned(), e.to_string()))
+        .collect();
+    assert_eq!(
+        feedback_of(&reqs[2]),
+        expected,
+        "only the feedback of candidate 2"
+    );
+}
+
+#[tokio::test]
+async fn invalid_input_makes_no_b_call() {
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[&add_reply()]);
+    let b = builder_with(&fake, RoleConfigs::defaults(), cfg(5, 0));
+    let e = env_no_build();
+    let long = "x".repeat(BuilderConfig::default().max_transcript_bytes + 1);
+    let r = b
+        .implement(&analysis(), &long, "add", &e, &e.registry)
+        .await;
+    assert!(
+        matches!(r, Err(ImplementError::InvalidInput { .. })),
+        "{r:?}"
+    );
+    let r = b
+        .implement(&analysis(), TRANSCRIPT, "nope", &e, &e.registry)
+        .await;
+    assert!(
+        matches!(r, Err(ImplementError::InvalidInput { .. })),
+        "{r:?}"
+    );
+    let mut a = analysis();
+    a.plan.functions[2].inputs = (0..17).map(|i| format!("value number {i}")).collect();
+    let r = b.implement(&a, TRANSCRIPT, "add", &e, &e.registry).await;
+    match r {
+        Err(ImplementError::InvalidInput { function, problems }) => {
+            assert_eq!(function, "add");
+            assert!(
+                problems.iter().any(|p| p.contains("17 inputs")),
+                "{problems:?}"
+            );
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert_eq!(fake.calls(), 0);
+}
+
+#[tokio::test]
+async fn extra_outputs_are_allowed() {
+    let extra = ADD_RS.replace(
+        "store(\"the sum\", &number_json(sum)).map_err(err)",
+        "store(\"an extra intermediate\", &json!(1)).map_err(err)?;\n    \
+         store(\"the sum\", &number_json(sum)).map_err(err)",
+    );
+    assert_ne!(extra, ADD_RS);
+    let reply = helper_reply(&extra, &json!(3), &json!(4));
+    let (r, _) = implement("add", &[&reply], cfg(1, 0), &env()).await;
+    let c = r.unwrap();
+    assert_eq!(
+        c.run.outputs,
+        json!({"the sum": 7, "an extra intermediate": 1})
+    );
+}
+
+#[tokio::test]
+async fn narration_problems_survive_many_gate_errors() {
+    let source = format!(
+        "{}pub fn run() -> Result<(), String> {{ Ok(()) }}\n",
+        "type A = HashMap<u8, u8>;\n".repeat(3000)
+    );
+    let reply = helper_reply(&source, &json!(3), &json!(4));
+    let (r, reqs) = implement(
+        "add",
+        &[&reply, &reply],
+        cfg(2, 0),
+        &env_no_build_after_gate(),
+    )
+    .await;
+    let next: Vec<String> = feedback_of(&reqs[1]).into_iter().map(|(s, _)| s).collect();
+    assert!(next.contains(&"narration".to_owned()), "{next:?}");
+    assert!(next.contains(&"gate".to_owned()), "{next:?}");
+    assert!(stages(&exhausted(r, 2)).contains(&Stage::Narration));
+}
+
+#[tokio::test]
+async fn unresolved_callee_fails_before_any_b_call() {
+    let reply = json!({"source": ENTRY_RS}).to_string();
+    let empty = env();
+    let (r, reqs) = implement("total", &[&reply], cfg(5, 2), &empty).await;
+    assert_eq!(reqs.len(), 0);
+    match r {
+        Err(ImplementError::UnresolvedCallee { function, callee }) => {
+            assert_eq!(function, "total");
+            assert_eq!(callee, MULTIPLY_DESC);
+        }
+        other => panic!("expected UnresolvedCallee, got {other:?}"),
+    }
+    // The registry is per call: the same host environment works once the callees exist.
+    let mut registry =
+        FunctionRegistry::new(Arc::clone(&empty.embedder), &HostConfig::default()).unwrap();
+    for (desc, source) in [(MULTIPLY_DESC, MULTIPLY_RS), (ADD_DESC, ADD_RS)] {
+        registry
+            .register(desc, module(&empty.executor, source))
+            .unwrap();
+    }
+    let registry = Arc::new(registry);
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[&reply]);
+    let b = builder_with(&fake, RoleConfigs::defaults(), cfg(5, 2));
+    let c = b
+        .implement(&analysis(), TRANSCRIPT, "total", &empty, &registry)
+        .await
+        .unwrap();
+    assert_eq!(c.run.outputs, json!({"total apples picked": 36}));
+}
+
+#[tokio::test]
+async fn context_config_is_the_callers() {
+    // A load threshold no reworded key can reach: `add.rs` finds no input.
+    let mut env = env();
+    env.host = env.host.clone().with_context_config(ContextConfig {
+        load_min_score: 1.0,
+    });
+    let (r, _) = implement("add", &[&add_reply()], cfg(1, 0), &env).await;
+    let fb = exhausted(r, 1);
+    assert_eq!(stages(&fb), [Stage::Run], "{fb:?}");
+    assert!(fb[0].message.contains("no context entry matches"), "{fb:?}");
+}
+
+#[tokio::test]
+async fn exhausted_display_is_short() {
+    let source = format!("{HASHMAP_ADD}{ADD_RS}");
+    let bad = helper_reply(&source, &json!(3), &json!(4));
+    let (r, _) = implement("add", &[&bad], cfg(1, 0), &env_no_build_after_gate()).await;
+    let err = r.unwrap_err();
+    let shown = err.to_string();
+    assert!(!shown.contains("HashMap"), "{shown}");
+    assert!(
+        shown.contains("still failing after 1 candidates"),
+        "{shown}"
+    );
+    assert_eq!(exhausted(Err(err), 1).len(), 1);
+}
+
+#[tokio::test]
+async fn previous_source_is_bounded_as_sent() {
+    let mut c = cfg(2, 0);
+    c.max_reply_bytes = 8192;
+    let source = format!(
+        "{HASHMAP_ADD}pub fn run() -> Result<(), String> {{ Ok(()) }}\n// {}\n",
+        "<".repeat(7000)
+    );
+    let reply = helper_reply(&source, &json!(3), &json!(4));
+    assert!(reply.len() <= 8192);
+    let (_, reqs) = implement("add", &[&reply, &reply], c, &env_no_build_after_gate()).await;
+    let previous = data(&reqs[1])["previous"].clone();
+    let sent = prompts::escape(&previous.to_string()).len();
+    assert!(sent <= 8192, "{sent}");
+    let shown = previous["source"].as_str().unwrap();
+    assert!(shown.starts_with(HASHMAP_ADD), "{shown}");
+    assert!(shown.ends_with(CUT_MARK), "{shown}");
+    assert_eq!(previous["test_inputs"], json!({FIRST: 3, SECOND: 4}));
+}
+
+#[tokio::test]
+async fn oversized_component_is_refused_before_reading() {
+    let mut host = HostConfig::default();
+    host.max_component_bytes = 1000;
+    let env = env_with(&host, &host, &[]);
+    let (r, _) = implement("add", &[&add_reply()], cfg(1, 0), &env).await;
+    let fb = exhausted(r, 1);
+    assert_eq!(stages(&fb), [Stage::Component], "{fb:?}");
+    assert!(fb[0].message.contains("limit is 1000"), "{fb:?}");
+    // The bounded reader on its own.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("c.wasm");
+    std::fs::write(&path, vec![0u8; 5000]).unwrap();
+    assert!(matches!(
+        read_capped(&path, 4999),
+        Err(HostError::ComponentTooLarge {
+            size: 5000,
+            max: 4999
+        })
+    ));
+    assert_eq!(read_capped(&path, 5000).unwrap().len(), 5000);
 }

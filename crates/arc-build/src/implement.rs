@@ -7,11 +7,16 @@
 //! check, feedback and iteration rules are D39 (`docs/ARCHITECTURE.md`).
 //!
 //! The judge J (slice 03b) slots in between a successful run and the return.
+//!
+//! **Cancellation:** host work runs in `spawn_blocking` tasks, which dropping the
+//! [`Builder::implement`] future does not stop: an in-flight build keeps running (up to its
+//! timeout) and holding its work- and target-directory locks.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use arc_core::{Context, ContextConfig, ContextError, Outputs, Value};
+use arc_core::{Context, ContextConfig, ContextError, Outputs, RegistryError, Value};
 use arc_embed::Embedder;
 use arc_host::{
     CacheModule, ComponentDigest, ExecError, Executor, FunctionBuildConfig, FunctionRegistry,
@@ -35,12 +40,12 @@ pub(crate) type BuildFn =
 pub(crate) type NarrationFn = fn(&str, &BuilderConfig) -> Result<Vec<String>, NarrationError>;
 
 /// What the candidate loop builds and runs with, supplied by the caller (D39): the executor
-/// (with its `Primitives`), the registry of already-built callees, the embedder for the fresh
-/// `Context` of each dispatch, the source gate and the build configuration.
+/// (with its `Primitives`), the embedder and config for the fresh `Context` of each dispatch,
+/// the source gate and the build configuration. The registry of already-built callees is
+/// passed per call, so callers can register functions between calls.
 #[derive(Debug, Clone)]
 pub struct HostEnv {
     executor: Arc<Executor>,
-    registry: Arc<FunctionRegistry>,
     embedder: Arc<dyn Embedder>,
     context: ContextConfig,
     gate: Arc<SourceGate>,
@@ -52,11 +57,9 @@ pub struct HostEnv {
 
 impl HostEnv {
     /// Candidates are built into `cache_dir` with `gate` and `build`, and run by `executor`
-    /// in a fresh `Context` (default [`ContextConfig`]) over `embedder`, resolving callees in
-    /// `registry`.
+    /// in a fresh `Context` (default [`ContextConfig`]) over `embedder`.
     pub fn new(
         executor: Arc<Executor>,
-        registry: Arc<FunctionRegistry>,
         embedder: Arc<dyn Embedder>,
         gate: SourceGate,
         build: FunctionBuildConfig,
@@ -64,7 +67,6 @@ impl HostEnv {
     ) -> Self {
         Self {
             executor,
-            registry,
             embedder,
             context: ContextConfig::default(),
             gate: Arc::new(gate),
@@ -74,11 +76,19 @@ impl HostEnv {
             narration_fn: narration::check,
         }
     }
+
+    /// The same, with `context` for each dispatch's `Context`.
+    #[must_use]
+    pub fn with_context_config(mut self, context: ContextConfig) -> Self {
+        self.context = context;
+        self
+    }
 }
 
 /// Which check a [`Feedback`] entry comes from (D39 f).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum Stage {
     /// The source gate (D30): one entry per `SourceError`.
     Gate,
@@ -111,8 +121,16 @@ fn feedback(stage: Stage, message: impl Into<String>) -> Feedback {
     }
 }
 
-/// A candidate that passed every check of 03a (§2.2.1 Phase 5, D39).
+/// A candidate that passed every check of 03a (§2.2.1 Phase 5, D39). Only
+/// [`Builder::implement`] makes one:
+///
+/// ```compile_fail
+/// fn copy(c: arc_build::Candidate) -> arc_build::Candidate {
+///     arc_build::Candidate { ..c }
+/// }
+/// ```
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Candidate {
     /// The planned function's id.
     pub function: String,
@@ -134,6 +152,7 @@ pub struct Candidate {
 
 /// A fault of the host, not of B's code: it ends the loop and nothing goes to B (D39 d).
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum HostFault {
     /// Building or loading failed for a reason B's code did not cause.
     #[error(transparent)]
@@ -141,6 +160,9 @@ pub enum HostFault {
     /// The dispatch failed for a reason B's code did not cause.
     #[error(transparent)]
     Exec(#[from] ExecError),
+    /// Resolving a callee in the registry failed (embedding).
+    #[error(transparent)]
+    Registry(#[from] RegistryError),
     /// The narration check could not run.
     #[error(transparent)]
     Narration(#[from] NarrationError),
@@ -154,6 +176,7 @@ pub enum HostFault {
 
 /// Why Phase 5 found no candidate for a function.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ImplementError {
     /// The analysis, transcript or function id is invalid; nothing was sent.
     #[error("phase 5 (implementation), function {function:?}: invalid input: {}", problems.join("; "))]
@@ -162,6 +185,15 @@ pub enum ImplementError {
         function: String,
         /// What is wrong.
         problems: Vec<String>,
+    },
+    /// A planned callee resolves to nothing in the registry; nothing was sent (callees are
+    /// built first, bottom-up).
+    #[error("phase 5 (implementation), function {function:?}: callee {callee:?} is not registered")]
+    UnresolvedCallee {
+        /// The function id.
+        function: String,
+        /// The callee's description.
+        callee: String,
     },
     /// A B call failed, or B's reply stayed invalid (D37 rules).
     #[error("function {function:?}: {source}")]
@@ -181,11 +213,12 @@ pub enum ImplementError {
         #[source]
         source: HostFault,
     },
-    /// Every candidate failed.
+    /// Every candidate failed. The feedback is a field, not part of the message (it quotes
+    /// guest and compiler text).
     #[error(
         "phase 5 (implementation), function {function:?}: still failing after {iterations} \
-         candidates: {}",
-        feedback.iter().map(|f| f.message.as_str()).collect::<Vec<_>>().join("; ")
+         candidates ({} feedback entries)",
+        feedback.len()
     )]
     Exhausted {
         /// The function id.
@@ -236,13 +269,15 @@ impl Builder {
     /// (D39): B writes candidates until one builds, passes the narration check, runs and
     /// writes its planned outputs with narration of its own, at most
     /// [`BuilderConfig::max_function_iterations`] candidates. `transcript` is S's visible
-    /// solution (D20). Callees must already be in `env`'s registry.
+    /// solution (D20). Every planned callee must already resolve in `registry`, whose
+    /// threshold must be the executor's; both are checked before any B call.
     pub async fn implement(
         &self,
         analysis: &Analysis,
         transcript: &str,
         function_id: &str,
         env: &HostEnv,
+        registry: &Arc<FunctionRegistry>,
     ) -> Result<Candidate, ImplementError> {
         let target = self.target(analysis, transcript, function_id)?;
         let cfg = self.config();
@@ -250,10 +285,11 @@ impl Builder {
             function: function_id.to_owned(),
             source,
         };
+        target.check_callees(env, registry).await?;
         let mut previous: Option<SourceReply> = None;
         let mut problems = Vec::new();
         for iteration in 1..=cfg.max_function_iterations {
-            let data = target.data(previous.as_ref(), &problems);
+            let data = target.data(previous.as_ref(), &problems, cfg.max_reply_bytes);
             let asker = Asker::new(self.client(), cfg, Role::Builder, Phase::Implementation);
             let reply = asker
                 .ask(
@@ -269,7 +305,11 @@ impl Builder {
                     function: function_id.to_owned(),
                     source: Box::new(source),
                 })?;
-            match target.attempt(&reply, env, cfg).await.map_err(host)? {
+            match target
+                .attempt(&reply, env, registry, cfg)
+                .await
+                .map_err(host)?
+            {
                 Ok((component, module, run)) => {
                     return Ok(Candidate {
                         function: function_id.to_owned(),
@@ -336,27 +376,68 @@ impl Builder {
 }
 
 impl Target<'_> {
+    /// The planned callees, in plan order.
+    fn callees(&self) -> impl Iterator<Item = &PlannedFunction> {
+        let calls = &self.function.calls;
+        self.analysis
+            .plan
+            .functions
+            .iter()
+            .filter(move |f| calls.contains(&f.id))
+    }
+
+    /// Caller errors found before any B call (no candidate could fix them): the registry's
+    /// threshold differs from the executor's, or a planned callee resolves to nothing.
+    async fn check_callees(
+        &self,
+        env: &HostEnv,
+        registry: &Arc<FunctionRegistry>,
+    ) -> Result<(), ImplementError> {
+        let function = self.function.id.clone();
+        let host = |source| ImplementError::Host {
+            function: function.clone(),
+            source,
+        };
+        let threshold = env.executor.config().do_min_score;
+        if registry.min_score().to_bits() != threshold.to_bits() {
+            return Err(host(ExecError::RegistryThreshold.into()));
+        }
+        let callees: Vec<String> = self.callees().map(|f| f.description.clone()).collect();
+        let registry = Arc::clone(registry);
+        let missing = blocking(move || {
+            for callee in callees {
+                if registry.resolve(&callee)?.is_none() {
+                    return Ok(Some(callee));
+                }
+            }
+            Ok::<_, HostFault>(None)
+        })
+        .await
+        .and_then(|r| r)
+        .map_err(host)?;
+        match missing {
+            Some(callee) => Err(ImplementError::UnresolvedCallee {
+                function: function.clone(),
+                callee,
+            }),
+            None => Ok(()),
+        }
+    }
+
     /// B's data section (D39 e): the function, its callees, the transcript, the template and
-    /// parameters, the previous candidate and its feedback.
-    fn data(&self, previous: Option<&SourceReply>, problems: &[Feedback]) -> Value {
+    /// parameters, the previous candidate (bounded to `cap` bytes as sent) and its feedback.
+    fn data(&self, previous: Option<&SourceReply>, problems: &[Feedback], cap: usize) -> Value {
         let spec = |f: &PlannedFunction| json!({"description": f.description, "inputs": f.inputs, "outputs": f.outputs});
         let mut function = spec(self.function);
         function["root"] = json!(self.root);
-        let plan = &self.analysis.plan;
-        let callees: Vec<Value> = self
-            .function
-            .calls
-            .iter()
-            .filter_map(|id| plan.functions.iter().find(|f| &f.id == id))
-            .map(spec)
-            .collect();
+        let callees: Vec<Value> = self.callees().map(spec).collect();
         json!({
             "function": function,
             "callees": callees,
             "transcript": self.transcript,
             "template": self.analysis.parameters.template,
             "parameters": self.analysis.parameters.parameters,
-            "previous": previous,
+            "previous": previous.map(|p| bounded_previous(p, cap)),
             "feedback": problems,
         })
     }
@@ -411,6 +492,7 @@ impl Target<'_> {
         &self,
         reply: &SourceReply,
         env: &HostEnv,
+        registry: &Arc<FunctionRegistry>,
         cfg: &BuilderConfig,
     ) -> Result<Result<(PathBuf, Arc<CacheModule>, CandidateRun), Vec<Feedback>>, HostFault> {
         let (source, gate, build_config, dir, build_fn) = (
@@ -423,19 +505,26 @@ impl Target<'_> {
         let built = blocking(move || build_fn(&source, &gate, &dir, &build_config)).await?;
         let (source, narration_cfg, check) = (reply.source.clone(), cfg.clone(), env.narration_fn);
         let narration = blocking(move || check(&source, &narration_cfg)).await??;
-        let (mut found, path) = match built {
-            Ok(path) => (Vec::new(), Some(path)),
-            Err(e) => (host_feedback(e)?, None),
+        // Narration problems first, so the feedback cap never drops them behind many gate
+        // errors (D39 c: both are reported in the same iteration).
+        let mut found: Vec<Feedback> = narration
+            .into_iter()
+            .map(|m| feedback(Stage::Narration, m))
+            .collect();
+        let path = match built {
+            Ok(path) => Some(path),
+            Err(e) => {
+                found.extend(host_feedback(e)?);
+                None
+            }
         };
-        found.extend(narration.into_iter().map(|m| feedback(Stage::Narration, m)));
         let Some(path) = path.filter(|_| found.is_empty()) else {
             return Ok(Err(found));
         };
 
         let (exec, wasm) = (Arc::clone(&env.executor), path.clone());
         let compiled = blocking(move || {
-            let bytes =
-                std::fs::read(&wasm).map_err(|source| HostError::Io { path: wasm, source })?;
+            let bytes = read_capped(&wasm, exec.config().max_component_bytes)?;
             CacheModule::compile(exec.engine(), &bytes)
         })
         .await?;
@@ -447,7 +536,7 @@ impl Target<'_> {
         let payload = self.payload(reply);
         let (exec, registry, embedder, context) = (
             Arc::clone(&env.executor),
-            Arc::clone(&env.registry),
+            Arc::clone(registry),
             Arc::clone(&env.embedder),
             env.context,
         );
@@ -508,6 +597,48 @@ async fn blocking<T: Send + 'static>(
     Ok(tokio::task::spawn_blocking(f).await?)
 }
 
+/// The component at `path`, refused before reading more than `max` bytes
+/// (`HostConfig::max_component_bytes`): checked on the metadata, then read with a bounded reader.
+fn read_capped(path: &Path, max: usize) -> Result<Vec<u8>, HostError> {
+    let io = |source| HostError::Io {
+        path: path.to_owned(),
+        source,
+    };
+    let file = std::fs::File::open(path).map_err(io)?;
+    let size = usize::try_from(file.metadata().map_err(io)?.len()).unwrap_or(usize::MAX);
+    let mut bytes = Vec::new();
+    if size <= max {
+        let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
+        file.take(limit).read_to_end(&mut bytes).map_err(io)?;
+    }
+    if size > max || bytes.len() > max {
+        let size = size.max(bytes.len());
+        return Err(HostError::ComponentTooLarge { size, max });
+    }
+    Ok(bytes)
+}
+
+/// Marks a previous source the host cut to its size bound.
+const CUT_MARK: &str = "\n// … [the host cut the rest of this file]";
+
+/// The previous candidate as B sees it again, at most `cap` bytes as sent (escaped, every `<`
+/// six bytes): its source cut with [`CUT_MARK`] to fit, its `test_inputs` replaced by a note
+/// when they alone take more than a quarter of `cap`.
+fn bounded_previous(reply: &SourceReply, cap: usize) -> Value {
+    let mut inputs = reply.test_inputs.clone();
+    if inputs.as_ref().is_some_and(|v| sent_len(v) > cap / 4) {
+        inputs = Some(json!("(omitted by the host: too large to repeat)"));
+    }
+    let whole = json!({"source": reply.source, "test_inputs": inputs});
+    if sent_len(&whole) <= cap {
+        return whole;
+    }
+    let frame = sent_len(&json!({"source": "", "test_inputs": inputs}));
+    let room = cap.saturating_sub(frame + sent_len(&CUT_MARK) - 2);
+    let kept = fit_prefix(&reply.source, room).unwrap_or("");
+    json!({"source": format!("{kept}{CUT_MARK}"), "test_inputs": inputs})
+}
+
 /// A build or load error B's code caused, as feedback (D39 d); any other is a host fault.
 fn host_feedback(e: HostError) -> Result<Vec<Feedback>, HostFault> {
     Ok(match e {
@@ -542,43 +673,46 @@ fn sent_len(value: &impl Serialize) -> usize {
     serde_json::to_string(value).map_or(usize::MAX, |s| prompts::escape(&s).len())
 }
 
-/// Room kept for the entry counting what was dropped.
-const DROPPED_ENTRY_BYTES: usize = 80;
+/// The entry that ends a capped list: how many problems were dropped.
+fn dropped_entry(stage: Stage, dropped: usize) -> Feedback {
+    feedback(
+        stage,
+        format!("… and {dropped} more problems, dropped to fit the cap"),
+    )
+}
 
-/// At most [`MAX_PROBLEMS`] entries and at most `cap` bytes as sent (D39 f): messages are cut
-/// to fit, and when anything is cut or dropped the last entry says how many were dropped.
+/// At most [`MAX_PROBLEMS`] entries and at most `cap` bytes as sent (D39 f; `cap` is at least
+/// [`crate::config::MIN_FEEDBACK_BYTES`]). Entries are kept in order; the first that does not
+/// fit is cut (ending in `…`) when at least 16 bytes of it fit, and the rest are dropped. When
+/// anything is dropped, a last entry (with the first dropped entry's stage) counts it; its
+/// room is reserved at its longest, so the whole list fits in `cap`.
 fn cap_feedback(found: Vec<Feedback>, cap: usize) -> Vec<Feedback> {
     let total = found.len();
     if total <= MAX_PROBLEMS && sent_len(&found) <= cap {
         return found;
     }
-    let budget = cap.saturating_sub(DROPPED_ENTRY_BYTES);
-    let mut kept = Vec::new();
+    // `narration` and `component` are the longest stage names; `total` the longest count.
+    let budget = cap.saturating_sub(sent_len(&dropped_entry(Stage::Narration, total)) + 1);
+    let mut kept: Vec<Feedback> = Vec::new();
     let mut used = 2; // `[]`
-    let mut cut = false;
-    for mut entry in found.into_iter().take(MAX_PROBLEMS - 1) {
-        let room = budget.saturating_sub(used + 1);
-        let len = sent_len(&entry);
-        if len > room {
-            let overhead = len - sent_len(&entry.message) + 2 + "…".len();
-            let Some(fit) = fit_prefix(&entry.message, room.saturating_sub(overhead)) else {
-                break;
-            };
-            entry.message = format!("{fit}…");
-            cut = true;
+    for entry in found.iter().take(MAX_PROBLEMS - 1) {
+        let comma = usize::from(!kept.is_empty());
+        let room = budget.saturating_sub(used + comma);
+        let len = sent_len(entry);
+        if len <= room {
+            used += len + comma;
+            kept.push(entry.clone());
+            continue;
         }
-        used += sent_len(&entry) + 1;
-        kept.push(entry);
-        if cut {
-            break;
+        let overhead = len - sent_len(&entry.message) + 2 + "…".len();
+        if let Some(fit) = fit_prefix(&entry.message, room.saturating_sub(overhead)) {
+            kept.push(feedback(entry.stage, format!("{fit}…")));
         }
+        break;
     }
-    let stage = kept.last().map_or(Stage::Build, |e| e.stage);
-    let dropped = total - kept.len();
-    kept.push(feedback(
-        stage,
-        format!("… {dropped} more problems dropped, and long messages cut"),
-    ));
+    if let Some(first_dropped) = found.get(kept.len()) {
+        kept.push(dropped_entry(first_dropped.stage, total - kept.len()));
+    }
     kept
 }
 
