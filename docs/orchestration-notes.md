@@ -118,3 +118,4 @@ the orchestration. Sources for that review:
   foreground, and don't end the turn while any subagent runs. A `SendMessage` resume also runs in
   the background: keep the turn alive by polling the branch head or PR checks in short foreground
   loops until the implementer's report arrives.
+- **(M3 lead, 05a) Starting reviewers while CI ran worked well.** The implementer's local `gate test` had already passed, and CI's `gate full` takes 13–24 min. All four reviewers finished before or around CI. Reviewing a diff that CI later fails costs a re-review, but that risk is small once `gate test` passes. The mutation-based tests reviewer was the only one that found majors, both in slice 04 and in this one.
