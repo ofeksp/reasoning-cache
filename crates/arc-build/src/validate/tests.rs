@@ -477,7 +477,9 @@ fn plan_with_desc(desc: &str) -> Plan {
 
 #[test]
 fn numeric_value_matches_however_written() {
-    let cases: [(Value, &[&str]); 4] = [
+    let cases: [(Value, &[&str]); 5] = [
+        // `,3456` is not a thousands group, so the numeral is 12.
+        (json!(12), &["sizes 12,3456"]),
         (
             json!(2.5),
             &[
