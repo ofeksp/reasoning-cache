@@ -22,6 +22,7 @@ dir="${dir%/}/review-$agent-$n"
 rm -rf "$dir"
 mkdir -p "$dir"
 index="$(mktemp "${TMPDIR:-/tmp}/review-index.XXXXXX")"
+trap 'rm -f "$index"' EXIT
 GIT_INDEX_FILE="$index" git read-tree "$head"
 GIT_INDEX_FILE="$index" git checkout-index --all --prefix="$dir/"
 rm -f "$index"

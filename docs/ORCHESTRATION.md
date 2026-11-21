@@ -90,7 +90,8 @@ on this private repo, and every local run is on macOS.
 - **Tools:** `scripts/pr-check <n>` prints the approval evidence (head SHA, mergeable, whether
   the head includes `main`, gate comments and CI runs for that exact head, `unwrap`/`unsafe`/
   `#[allow` added outside tests, dependencies, ARCHITECTURE and D-number changes, docs-only or
-  not). It is evidence, never an approval. `scripts/next-decision` prints the next free
+  not). It is evidence, never an approval; `gate-pr` comments are claims, and the manager
+  re-runs `scripts/gate-pr` itself before approving (manager, 2026-11-21). `scripts/next-decision` prints the next free
   D-number. `scripts/review-copy <n> <agent>` makes a throwaway copy of a PR head for a
   reviewer that edits files.
 

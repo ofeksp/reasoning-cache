@@ -35,8 +35,8 @@ done <<<"$files"
 echo "docs-only: $docs_only (required gate: $([[ $docs_only == yes ]] && echo docs || echo full))"
 
 echo "== Gate evidence for exactly $head"
-echo "(gate-pr comments are posted under the same GitHub account by every agent: they are claims."
-echo " Re-run scripts/gate-pr, or check the local log path in the comment, when in doubt.)"
+echo "(gate-pr comments are claims only: every agent posts as the same GitHub account."
+echo " The manager re-runs scripts/gate-pr on this exact head itself before approving.)"
 gh api "repos/$repo/issues/$n/comments" --paginate \
   --jq ".[] | select(.body | contains(\"**gate-pr:**\") and contains(\"$head\")) |
         \"gate-pr comment \" + .created_at + \": \" + (.body | split(\"\\n\")[0]) + \" (\" + .html_url + \")\"" ||
