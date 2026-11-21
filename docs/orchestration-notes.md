@@ -134,3 +134,8 @@ the orchestration. Sources for that review:
   Specs that parse model output should list such rules up front and size for them. Polling the
   PR head with `gh pr view --json headRefOid` worked where a shell loop over remote refs was
   refused by the isolated-worktree check.
+- M4/02 (lead): a manager message arrived mid-slice with an owner answer (Q5) to record in the
+  slice PR; committing it from the lead's detached worktree and pushing `HEAD:<branch>` while
+  the implementer held the branch worked, but the implementer then had to `git pull` before its
+  fixes. Telling it explicitly in the resume message avoided a rejected push. `gh pr view
+  --json headRefOid` prints a long `gh event listen` hint on stderr each poll; add `2>/dev/null`.

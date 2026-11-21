@@ -87,7 +87,7 @@ Two building blocks of the Phase 5 loop (slice 03), both in `crates/arc-build`:
 - [ ] **Input caps:** before any J call, the case is checked:
       - the transcript must fit `max_transcript_bytes` and the expected answer `max_query_bytes`;
       - the serialised run (inputs, outputs, narration, description) must fit `max_judge_case_bytes` (default 256 KiB);
-      - a blank description or transcript is invalid input.
+      - a blank description, transcript or expected answer (when given) is invalid input.
       Over a cap, or invalid → error, zero calls.
 - [ ] **Narration check** behaves exactly as the rule above; each listed problem has a test.
 - [ ] **Config:** `judge_committee_size`, `branches_per_narration`, `max_narration_source_bytes`, `max_narration_source_depth` and `max_judge_case_bytes` have documented defaults. `validate` rejects zero for each, and a committee above 5.
@@ -129,3 +129,10 @@ none
 - Root-level Stage 1/2 and T (slice 04; it reuses this judge with the golden label).
 - Narration *content* quality beyond the static count (J judges faithfulness).
 - Prompt quality against the real model (needs a live run and the user's OK, M5).
+
+### Added in review (PR #78, round 1; recorded in D38)
+- [x] Committee members' requests differ only by the member's 0-based index (`"member"` in the data section), so each member has its own record/replay fixture (identical requests shared one).
+- [x] The judge's input caps are measured on the escaped text actually sent (`<` counts as its six-byte escape), not on the raw text.
+- [x] Narration check, run limit: besides bytes and bracket depth, at most 1024 tokens may nest without a `;`, `=>` or `,` outside generics/closure parameters (prefix-operator chains overflow `syn` without brackets); parsing runs on a 128 MiB-stack thread. A thread that cannot start or a parser panic is a typed `NarrationError`, not a problem for B; `check` blocks, so async callers use `spawn_blocking`.
+- [x] Reachability follows helpers by any local path (`h::<T>()`, `crate::h()`, `self::h()`) and as values (`.map(h)`).
+- [x] Shadowing is conservative: any binding of `narrate` in the file (item, nested item, pattern, rename) stops bare `narrate(..)` counting; a file that binds `arc_guest` itself counts no narrate call.
