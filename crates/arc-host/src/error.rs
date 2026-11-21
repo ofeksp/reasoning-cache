@@ -38,6 +38,16 @@ pub enum HostError {
     /// a fixed description and the export count, never export names.
     #[error("bad exports: {0}")]
     BadExports(String),
+    /// The host cannot count exactly what instantiating the component adds to a store's
+    /// instance, memory and table counts (D29): it contains a nested component or an imported
+    /// core module, or it lowers a function it lifts itself. `do` relies on that count to
+    /// refuse a callee recoverably, so such components are not accepted. `build_function`
+    /// never produces one.
+    #[error(
+        "component structure the host cannot count (nested component, imported core module or \
+         lift-then-lower adapter)"
+    )]
+    UncountableComponent,
     /// A file-system operation of the host failed. Embeds the host path.
     #[error("i/o error at {}", path.display())]
     Io {
@@ -160,9 +170,11 @@ pub enum ExecError {
     Trap(String),
     /// The component could not be linked or instantiated against this host: it imports a host
     /// function with the wrong type, declares something other than functions, resources and
-    /// types under an allowed WASI interface, or exceeds `HostConfig::max_instances` /
-    /// `max_tables` while instantiating. Embeds `wasmtime`'s message, capped at 256 bytes (it
-    /// can quote import names from the component).
+    /// types under an allowed WASI interface, the entry function exceeds
+    /// `HostConfig::max_instances` / `max_memories` / `max_tables` while instantiating (a `do`
+    /// callee that would exceed them gets `host-error::limit` instead, from the host's exact
+    /// count), or instantiation fails for another reason without a typed trap. Embeds
+    /// `wasmtime`'s message, capped at 256 bytes (it can quote import names from the component).
     #[error("cannot instantiate the component: {0}")]
     Instantiate(String),
     /// A fault on the host side (an embedding error, a broken invariant), which also aborts

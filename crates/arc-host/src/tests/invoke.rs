@@ -723,20 +723,22 @@ fn config_defaults_are_the_d29_values() {
     assert_eq!(c.epoch_tick, Duration::from_millis(10));
     assert_eq!(c.guest_time_budget, Duration::from_secs(5));
     assert_eq!(c.max_memory_bytes, 64 * 1024 * 1024);
-    assert_eq!(c.max_instances, 64);
+    assert_eq!(c.max_instances, 384);
+    assert_eq!(c.max_tables, 256);
     assert_eq!(c.max_json_bytes, 1024 * 1024);
     assert_eq!(c.max_json_depth, 64);
     assert_eq!(c.max_text_bytes, 64 * 1024);
     assert_eq!(c.max_narration_entries, 4096);
     assert_eq!(c.max_narration_bytes, 1024 * 1024);
-    assert_eq!(c.max_memories, 64);
+    assert_eq!(c.max_memories, 128);
     assert_eq!(c.max_total_memory_bytes, 256 * 1024 * 1024);
     assert_eq!(c.max_call_depth, 16);
     assert_eq!(c.max_outputs_handles, 1024);
     assert_eq!(c.max_returned_bytes, 64 * 1024 * 1024);
     assert!((c.do_min_score - 0.5).abs() < f32::EPSILON);
     assert_eq!(c.max_embed_calls, 4096);
-    assert_eq!(c.max_parsed_json_bytes, 64 * 1024 * 1024);
+    assert_eq!(c.max_parsed_json_bytes, 32 * 1024 * 1024);
+    assert_eq!(c.max_import_arg_bytes, 64 * 1024 * 1024);
     assert_eq!(c.max_stored_entries, 1024);
     assert_eq!(c.max_stored_bytes, 4 * 1024 * 1024);
     c.validate().unwrap();
@@ -819,9 +821,12 @@ fn flood_with(mode: &str, config: &HostConfig) -> Invocation {
     let exec = executor_with(config);
     let flood = module(&exec, "host-flood");
     let payload = outputs(&[("the flood mode", json!(mode))]);
-    within(Duration::from_secs(60), move || {
+    let inv = within(Duration::from_secs(60), move || {
         checked(&exec, &flood, &payload).unwrap()
-    })
+    });
+    // The host work a guest causes by exhausting a cap (D29 calibration, M3/05b).
+    eprintln!("calibration flood {mode}: {:?}", inv.stats);
+    inv
 }
 
 #[test]
@@ -832,14 +837,19 @@ fn load_loop_stops_at_the_embed_call_cap() {
 
 #[test]
 fn overwrite_loop_stops_at_the_parsed_json_cap() {
-    // 64 overwrites of a 1 MiB value hand exactly 64 MiB to the parser; the 65th is refused.
-    // With the default 64 MiB `max_import_arg_bytes` the arguments (each store's description
-    // too) would run out one store earlier, so that cap is raised here.
-    let mut config = HostConfig::default();
-    config.max_import_arg_bytes = 128 * 1024 * 1024;
+    // 32 overwrites of a 1 MiB value hand exactly 32 MiB to the parser; the 33rd is refused.
+    // At the defaults the parse cap binds before `max_import_arg_bytes` (twice as large, D29),
+    // so no other cap is raised.
+    let config = HostConfig::default();
+    assert_eq!(config.max_parsed_json_bytes, 32 * 1024 * 1024);
+    assert_eq!(
+        config.max_import_arg_bytes,
+        2 * config.max_parsed_json_bytes
+    );
     let inv = flood_with("parse", &config);
-    assert_eq!(texts(&inv), ["parse: 64 then limit"]);
+    assert_eq!(texts(&inv), ["parse: 32 then limit"]);
     assert_eq!(inv.outputs.len(), 1);
+    assert_eq!(inv.stats.parsed_json_bytes, config.max_parsed_json_bytes);
 }
 
 #[test]

@@ -8,8 +8,11 @@ use crate::HostError;
 
 /// Host limits (D29). Every field is public and its [`Default`] is the D29 value.
 ///
-/// The defaults are **uncalibrated** placeholders (D29): they bound a hostile guest, not a
-/// measured workload. [`HostConfig::validate`] rejects zeros; [`HostEngine::new`] calls it.
+/// The defaults are calibrated on the GSM8K-style e2e workload (M3/05b; table, rule and machine
+/// in D29): each is at least 10x what that workload uses (a test enforces it) and stays within
+/// the bound that motivated its cap. Those marked **uncalibrated** depend on something not
+/// measurable offline (a real model's latency, the real embedder's cost). [`HostConfig::validate`]
+/// rejects zeros; [`HostEngine::new`] calls it.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct HostConfig {
@@ -31,18 +34,20 @@ pub struct HostConfig {
     /// 64 MiB): a module may declare a larger maximum and still compile. Growing past it is
     /// [`crate::ExecError::ResourceLimit`].
     pub max_memory_bytes: usize,
-    /// Most core and component instances per store (D29, default 64, **uncalibrated**).
+    /// Most core instances per store (D29, default 384).
     ///
     /// A per-invocation budget for the **total** number of instantiations: a `do` tree shares
     /// one store, and `wasmtime` counts a store's instances for its whole lifetime, so a callee
     /// that has returned still counts. A guest takes [`GUEST_INSTANCES`] (3 on the pinned
-    /// toolchain), so the default allows the entry function plus 20 sequential callees.
+    /// toolchain), so the default allows the entry function plus 127 sequential callees.
     /// [`HostConfig::validate`] requires at least `GUEST_INSTANCES * (max_call_depth + 1)`, so
     /// a full-depth `do` chain always fits. Exceeding it while instantiating is
-    /// [`crate::ExecError::Instantiate`] for the entry function and `host-error::limit` for a
-    /// `do` callee.
+    /// [`crate::ExecError::Instantiate`] for the entry function; a `do` callee that would
+    /// exceed it by the host's own count is refused with `host-error::limit` before it is
+    /// instantiated.
     pub max_instances: u32,
-    /// Most tables per store (D29 addition, default 64).
+    /// Most tables per store (D29 addition, default 256: two per guest for as many guests as
+    /// [`HostConfig::max_memories`] allows), counted like [`HostConfig::max_instances`].
     pub max_tables: u32,
     /// Most elements per table (D29 addition, default 10 000).
     pub max_table_elements: usize,
@@ -61,15 +66,17 @@ pub struct HostConfig {
     /// Most narration bytes per invocation, summed over entries: each entry's text plus the
     /// description of the function that narrated it (D29, default 1 MiB).
     pub max_narration_bytes: usize,
-    /// Most linear memories per store (D29 addition, default 64 = [`HostConfig::max_instances`];
-    /// a guest has [`GUEST_MEMORIES`], i.e. one). Like [`HostConfig::max_instances`] it counts
-    /// every instantiation of the invocation, dead callees included, and must be at least
+    /// Most linear memories per store (D29 addition, default 128; a guest has
+    /// [`GUEST_MEMORIES`], i.e. one, of about 1 MiB initially, so 128 guests start with about
+    /// half of [`HostConfig::max_total_memory_bytes`] and this recoverable count binds before
+    /// that aborting cap). Like [`HostConfig::max_instances`] it counts every instantiation of
+    /// the invocation, dead callees included, and must be at least
     /// `GUEST_MEMORIES * (max_call_depth + 1)` ([`HostConfig::validate`]). Exceeding it while
     /// instantiating is [`crate::ExecError::Instantiate`] for the entry function and
     /// `host-error::limit` for a `do` callee.
     pub max_memories: u32,
     /// Most bytes of all linear memories of one store together, i.e. of a whole `do` tree
-    /// (D29 addition, default 256 MiB, **uncalibrated**), on top of the per-memory
+    /// (D29 addition, default 256 MiB), on top of the per-memory
     /// [`HostConfig::max_memory_bytes`]. Growing past it is
     /// [`crate::ExecError::ResourceLimit`].
     pub max_total_memory_bytes: usize,
@@ -80,16 +87,20 @@ pub struct HostConfig {
     /// default 1024). A `do` that would create one more gets `host-error::limit`.
     pub max_outputs_handles: usize,
     /// Inclusive cosine threshold for resolving a `do` description in the function registry
-    /// (§2.1; D13, D29, default 0.5, **uncalibrated**). Must lie in `[-1, 1]`.
+    /// (§2.1; D13, D29, default 0.5, **uncalibrated**: needs the real embedder's scores). Must
+    /// lie in `[-1, 1]`.
     pub do_min_score: f32,
     /// Most embedder calls the guest's imports may cause per invocation (D29 addition, default
-    /// 4096): each `load` query and each `store` of a new description. Host time is excluded
-    /// from the guest-time budget, so this bounds the host CPU a guest can make the embedder
-    /// spend. Over it, the guest gets `host-error::limit`.
+    /// 4096, **uncalibrated** for the real embedder, whose cost per call is not measured): each
+    /// `load` query and each `store` of a new description. Host time is excluded from the
+    /// guest-time budget, so this bounds the host CPU a guest can make the embedder spend. Over
+    /// it, the guest gets `host-error::limit`.
     pub max_embed_calls: usize,
     /// Most JSON bytes handed to the parser per invocation, summed over `store` calls whether
-    /// the value is accepted or not (D29 addition, default 64 MiB). Bounds parse CPU, e.g. a
-    /// guest overwriting one description in a loop. Over it, the guest gets
+    /// the value is accepted or not (D29 addition, default 32 MiB = half of
+    /// [`HostConfig::max_import_arg_bytes`]: every byte a guest hands the parser is also an
+    /// argument byte, so the argument cap must be larger for this one to bind). Bounds parse
+    /// CPU, e.g. a guest overwriting one description in a loop. Over it, the guest gets
     /// `host-error::limit`.
     pub max_parsed_json_bytes: usize,
     /// Most distinct descriptions a guest may store per invocation (D29 addition, default
@@ -103,28 +114,32 @@ pub struct HostConfig {
     pub max_stored_bytes: usize,
     /// Most JSON bytes the host may return to the guest per invocation, summed over the whole
     /// `do` tree: values from `load`, `outputs.load`, `outputs.get` and `outputs.to-json` (D29
-    /// addition, default 64 MiB, **uncalibrated**). Copying them out is host time, excluded from
+    /// addition, default 64 MiB). Copying them out is host time, excluded from
     /// the guest-time budget, so this bounds the host CPU a guest can spend that way. Over it, the
-    /// guest gets `host-error::limit`.
+    /// guest gets `host-error::limit`, and the refusal uses up the budget: later values stop at
+    /// their first write, so retrying refused reads costs the host no more serialisation.
     pub max_returned_bytes: usize,
     /// Most calls into [`crate::Primitives`] per invocation, summed over the whole `do` tree:
     /// every `lm`, `extract` and `invoke-tool`, and every `smart-convert` that reaches the model
-    /// (§2.1; D29 addition, default 64, **uncalibrated**). The deterministic `convert` does not
+    /// (§2.1; D29 addition, default 64, **uncalibrated**: the e2e workload makes no primitive
+    /// call; the binding concern is model spend and latency). The deterministic `convert` does not
     /// count. Checked before each call; once reached, the guest gets `host-error::limit`
     /// without the implementation being called.
     pub max_primitive_calls: usize,
     /// Most wall-clock time spent inside [`crate::Primitives`] methods per invocation, summed
-    /// over the whole `do` tree (D29 addition, default 120 s, **uncalibrated**). Primitive time
+    /// over the whole `do` tree (D29 addition, default 120 s, **uncalibrated**: needs real model
+    /// latency). Primitive time
     /// is host time, excluded from [`HostConfig::guest_time_budget`], so it has its own cap.
     /// Checked before each call: a call in flight is not pre-empted, so the worst case is this
     /// plus one call, which the implementation must bound itself.
     pub max_primitive_time: Duration,
     /// Most linked components the [`crate::Executor`] keeps cached, by digest (D29 addition,
-    /// default 256, **uncalibrated**). Past it, the least recently used entry is evicted; an
+    /// default 256). Past it, the least recently used entry is evicted; an
     /// evicted module is linked again on its next use.
     pub max_cached_components: usize,
     /// Most bytes of guest-import arguments per invocation, summed over the whole `do` tree
-    /// (D29 addition, default 64 MiB, **uncalibrated**): every string or JSON argument of every
+    /// (D29 addition, default 64 MiB = twice [`HostConfig::max_parsed_json_bytes`]): every
+    /// string or JSON argument of every
     /// import, charged before any other host work, so a call that is then refused (a size
     /// check, invalid JSON, `unsupported`) still counts. Only the canonical-ABI copy of the
     /// arguments into the host comes first; it is bounded by the guest-time budget and
@@ -132,7 +147,8 @@ pub struct HostConfig {
     /// arguments are bounded by fuel only.
     pub max_import_arg_bytes: usize,
     /// Most bytes of text handed to the embedder per invocation, summed over the whole `do`
-    /// tree (D29 addition, default 16 MiB, **uncalibrated**): `load` and `outputs.load`
+    /// tree (D29 addition, default 16 MiB, **uncalibrated** for the real embedder):
+    /// `load` and `outputs.load`
     /// queries, newly stored descriptions, `do` descriptions and payload keys, charged before
     /// embedding. Over it, the guest gets `host-error::limit`.
     pub max_embed_bytes: usize,
@@ -163,21 +179,21 @@ impl Default for HostConfig {
             epoch_tick: Duration::from_millis(10),
             guest_time_budget: Duration::from_secs(5),
             max_memory_bytes: 64 * 1024 * 1024,
-            max_instances: 64,
-            max_tables: 64,
+            max_instances: 384,
+            max_tables: 256,
             max_table_elements: 10_000,
             max_json_bytes: 1024 * 1024,
             max_json_depth: 64,
             max_text_bytes: 64 * 1024,
             max_narration_entries: 4096,
             max_narration_bytes: 1024 * 1024,
-            max_memories: 64,
+            max_memories: 128,
             max_total_memory_bytes: 256 * 1024 * 1024,
             max_call_depth: 16,
             max_outputs_handles: 1024,
             do_min_score: 0.5,
             max_embed_calls: 4096,
-            max_parsed_json_bytes: 64 * 1024 * 1024,
+            max_parsed_json_bytes: 32 * 1024 * 1024,
             max_stored_entries: 1024,
             max_stored_bytes: 4 * 1024 * 1024,
             max_returned_bytes: 64 * 1024 * 1024,

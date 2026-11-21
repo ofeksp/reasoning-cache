@@ -984,13 +984,13 @@ fn import_arg_bytes_charge_every_import() {
             s.invoke_tool(a.into(), st("{}")).unwrap().err()
         }),
         ("outputs.load", |s, a| {
-            let rep = s.push_outputs(arc_core::Layer::new(64)).unwrap().unwrap();
+            let rep = s.push_outputs(arc_core::Layer::new(64)).unwrap();
             HostOutputs::load(s, Resource::new_own(rep), format!("{a}.."))
                 .unwrap()
                 .err()
         }),
         ("outputs.get", |s, a| {
-            let rep = s.push_outputs(arc_core::Layer::new(64)).unwrap().unwrap();
+            let rep = s.push_outputs(arc_core::Layer::new(64)).unwrap();
             HostOutputs::get(s, Resource::new_own(rep), format!("{a}.."))
                 .unwrap()
                 .err()

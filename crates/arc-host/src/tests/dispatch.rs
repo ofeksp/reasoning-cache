@@ -6,8 +6,8 @@
 // `HostConfig` is `#[non_exhaustive]`; the tests set fields on a default one.
 #![allow(clippy::field_reassign_with_default)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
 
 use arc_core::{Outputs, Value};
 use arc_embed::{EmbedError, Embedder, Embedding, FakeEmbedder};
@@ -18,6 +18,7 @@ use wasmtime::component::types::ComponentItem;
 use super::invoke::{
     DIM, assert_ctx_unchanged, entries, executor_with, module, outputs, two_layer_ctx_with,
 };
+use crate::bindings::arc::cache::host::HostOutputs;
 use crate::imports::OutputsRep;
 use crate::{
     CacheModule, ENTRY_FUNCTION, ExecError, Executor, FunctionRegistry, HostConfig, HostError,
@@ -363,10 +364,16 @@ fn do_instances_are_bounded_by_max_instances() {
     let line = inv.narration.last().unwrap();
     assert_eq!(line.depth, 0);
     // Documented choice: a callee that cannot be instantiated within the store's instance
-    // count is `host-error::limit` to the caller, which may handle it.
+    // count is `host-error::limit` to the caller, which may handle it. At the defaults the
+    // entry function plus 127 callees fill the instance, memory and table counts together.
     let (count, refusal) = line.text.split_once(" calls, then ").unwrap();
     let count: u32 = count.parse().unwrap();
-    assert!(count > 0 && count < 64, "{count}");
+    let config = HostConfig::default();
+    assert_eq!(count + 1, config.max_instances / crate::GUEST_INSTANCES);
+    assert_eq!(count + 1, config.max_memories / crate::GUEST_MEMORIES);
+    assert_eq!(inv.stats.instances, config.max_instances);
+    assert_eq!(inv.stats.memories, config.max_memories);
+    assert_eq!(inv.stats.tables, config.max_tables);
     assert_eq!(
         inv.narration.len(),
         count as usize + 1,
@@ -764,39 +771,69 @@ fn do_shared_counters_narration_bytes() {
 
 #[test]
 fn do_guest_time_is_shared() {
-    // Caller and callee each spin for about `d`; the budget is 1.5 d, so either alone fits
-    // and both together time out.
+    // A 100 ms guest-time budget checked every 1 ms. Each attempt re-measures a spin: the
+    // caller's spin alone and a callee's spin alone must each fit (< 100%) while together they
+    // use at least 115%. Then both orders must time out: caller-then-callee catches a fresh
+    // budget per callee, callee-then-caller a budget reset when the callee returns. On a
+    // loaded machine an attempt may measure badly or not time out; it is resized and retried.
+    // With unshared guest time no attempt ever times out in both orders, so the test still
+    // fails after the last attempt.
+    let budget = std::time::Duration::from_millis(100);
     let mut config = HostConfig::default();
     config.fuel_per_invocation = 1_000_000_000_000;
-    config.guest_time_budget = std::time::Duration::from_secs(60);
+    config.guest_time_budget = budget;
+    config.epoch_tick = std::time::Duration::from_millis(1);
     let f = script_fixture(&config);
-    let module = f.module("script");
-    let time = |ops: &Value| {
-        let (mut ctx, _frame, _) = two_layer_ctx_with(f.embedder.clone());
-        let start = std::time::Instant::now();
-        let result = f.exec.invoke(
-            &mut ctx,
-            &f.registry,
-            &module,
-            &outputs(&[("the script", ops.clone())]),
-        );
-        result.unwrap();
-        start.elapsed()
+    // The registry's module, so the guest is compiled only once.
+    let module = Arc::clone(f.registry.resolve(SCRIPT).unwrap().unwrap().item);
+    let script = |ops: &Value| {
+        let payload = outputs(&[("the script", ops.clone())]);
+        f.checked(|exec, ctx| exec.invoke(ctx, &f.registry, &module, &payload))
     };
-    let probe = 20_000_000u64;
-    let d0 = time(&json!([{"spin": probe}]));
-    let n = probe * 800 / u64::try_from(d0.as_millis().max(1)).unwrap();
-    let spin = json!({"spin": n});
-    let d = time(&json!([spin]));
-
-    config.guest_time_budget = d * 3 / 2;
-    let f = script_fixture(&config);
-    f.script(&json!([spin])).expect("one spin fits the budget");
-    assert_eq!(
-        f.script(&json!([spin, do_script(&json!([spin]))]))
-            .unwrap_err(),
-        ExecError::Timeout
-    );
+    let guest_time = |ops: &Value| match script(ops) {
+        Ok(inv) => Some(inv.stats.guest_time),
+        Err(ExecError::Timeout) => None,
+        Err(e) => panic!("unexpected {e:?}"),
+    };
+    let spin = |n: u64| json!({"spin": n});
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    let scaled = |n: u64, by: f64| ((n as f64 * by) as u64).max(1);
+    let mut n = 1_000_000u64;
+    for _ in 0..30 {
+        let Some(alone) = guest_time(&json!([spin(n)])) else {
+            n = scaled(n, 0.5);
+            continue;
+        };
+        // Aim each spin at 70% of the budget for the next attempt.
+        let aim = budget.as_secs_f64() * 0.7 / alone.as_secs_f64().max(1e-6);
+        let Some(in_callee) = guest_time(&json!([do_script(&json!([spin(n)]))])) else {
+            n = scaled(n, aim.min(0.8));
+            continue;
+        };
+        if alone + in_callee < budget * 23 / 20 {
+            n = scaled(n, aim.max(1.1));
+            continue;
+        }
+        let timed_out = [
+            json!([spin(n), do_script(&json!([spin(n)]))]),
+            json!([do_script(&json!([spin(n)])), spin(n)]),
+        ]
+        .iter()
+        .all(|ops| match script(ops) {
+            Err(ExecError::Timeout) => true,
+            Ok(_) => false,
+            Err(e) => panic!("unexpected {e:?}"),
+        });
+        if timed_out {
+            return;
+        }
+        n = scaled(n, aim);
+    }
+    panic!("guest time is not shared across the do tree, or no stable spin size was found");
 }
 
 #[test]
@@ -1198,4 +1235,345 @@ fn registry_threshold_negative_zero() {
             .invoke(&mut ctx, &registry, &module, &Outputs::new())
             .unwrap();
     }
+}
+
+// --- M3/05b: binding additions from handoff M3-05a ------------------------------------------
+
+/// A hook for [`crate::exec::PreCache`] that holds only the **first** linking thread after it
+/// has linked (before it re-locks) until the test has passed `linked` and then `resume`.
+fn hold_first_link(linked: &Arc<Barrier>, resume: &Arc<Barrier>) -> crate::exec::AfterLink {
+    let first = AtomicBool::new(true);
+    let (linked, resume) = (Arc::clone(linked), Arc::clone(resume));
+    Arc::new(move || {
+        if first.swap(false, Ordering::SeqCst) {
+            linked.wait();
+            resume.wait();
+        }
+    })
+}
+
+#[test]
+fn component_cache_concurrent_first_use_keeps_one_link() {
+    let f = script_fixture(&HostConfig::default());
+    let module = f.module("echo");
+    let engine = f.exec.engine().engine();
+    let pres = f.exec.pres();
+    let (linked, resume) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+    pres.set_after_link(hold_first_link(&linked, &resume));
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| pres.get(engine, &module).map(drop));
+        // The first thread has linked and holds no lock; this one misses too, links and
+        // inserts first.
+        linked.wait();
+        pres.get(engine, &module).unwrap();
+        assert_eq!((pres.links(), pres.kept_existing()), (2, 0));
+        // The first thread re-locks, finds the entry and keeps it.
+        resume.wait();
+        first.join().unwrap().unwrap();
+    });
+    assert_eq!(
+        pres.kept_existing(),
+        1,
+        "the already-linked branch was taken"
+    );
+    assert_eq!(pres.len(), 1, "one result kept");
+    assert_eq!(pres.links_under_lock(), 0);
+    f.run("echo", &Outputs::new()).unwrap();
+    assert_eq!(pres.links(), 2, "later uses hit the kept entry");
+}
+
+#[test]
+fn component_cache_poisoned_during_concurrent_use_recovers() {
+    let f = script_fixture(&HostConfig::default());
+    let module = f.module("echo");
+    let engine = f.exec.engine().engine();
+    let pres = f.exec.pres();
+    let (linked, resume) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+    pres.set_after_link(hold_first_link(&linked, &resume));
+    std::thread::scope(|scope| {
+        let user = scope.spawn(|| pres.get(engine, &module).map(drop));
+        // While that user is between linking and re-locking, another thread panics holding
+        // the lock.
+        linked.wait();
+        pres.poison();
+        resume.wait();
+        user.join().unwrap().unwrap();
+    });
+    assert!(pres.contains(&module.digest()));
+    // Later users on several threads: cached lookups, new links and whole invocations.
+    std::thread::scope(|scope| {
+        let users: Vec<_> = ["sum", "double", "script", "fanout"]
+            .into_iter()
+            .map(|package| {
+                let f = &f;
+                scope.spawn(move || {
+                    f.run("echo", &Outputs::new()).unwrap();
+                    pres.get(engine, &f.module(package)).map(drop).unwrap();
+                })
+            })
+            .collect();
+        for user in users {
+            user.join().unwrap();
+        }
+    });
+    assert_eq!(pres.len(), 5);
+    assert_eq!(pres.links_under_lock(), 0);
+}
+
+#[test]
+fn unrecognised_callee_instantiation_error_aborts() {
+    // Recognised: the host's own count check refuses a callee recoverably, before
+    // instantiating it (`do_instances_are_bounded_by_max_instances`). Unrecognised: with that
+    // check skipped, wasmtime's own count error (untyped) stops the callee; it is no longer
+    // passed off as a recoverable `limit` but aborts the invocation (D31).
+    let mut f = Fixture::new(
+        &HostConfig::default(),
+        &[("double the given number", "double")],
+    );
+    f.exec.hooks.skip_count_check = true;
+    match f.run("fanout", &Outputs::new()) {
+        Err(ExecError::Instantiate(msg)) => assert!(msg.contains("count"), "{msg}"),
+        other => panic!("expected ExecError::Instantiate, got {other:?}"),
+    }
+}
+
+#[test]
+fn callee_instantiation_keeps_typed_errors() {
+    // The other half of the catch-all: a typed failure while instantiating a callee (here the
+    // total-memory cap refusing the callee's initial memory) keeps its D31 variant.
+    let mut config = HostConfig::default();
+    config.max_total_memory_bytes = 5 * 1024 * 1024;
+    let f = Fixture::new(&config, &[("double the given number", "double")]);
+    assert_eq!(
+        f.run("fanout", &Outputs::new()).unwrap_err(),
+        ExecError::ResourceLimit("total linear memory")
+    );
+}
+
+#[test]
+fn memory_and_table_counts_are_refused_recoverably() {
+    type Set = fn(&mut HostConfig);
+    // Each count binding on its own (the others are far above it) is the host's recoverable
+    // refusal, never wasmtime's untyped count error (which would abort as `Instantiate`).
+    let footprint = {
+        let f = script_fixture(&HostConfig::default());
+        f.module("double").footprint()
+    };
+    let cases: [(&str, Set); 2] = [
+        ("memories", |c| c.max_memories = 20),
+        ("tables", |c| c.max_tables = 40),
+    ];
+    for (what, set) in cases {
+        let mut config = HostConfig::default();
+        set(&mut config);
+        config.validate().unwrap();
+        let f = Fixture::new(&config, &[("double the given number", "double")]);
+        let inv = f
+            .run("fanout", &Outputs::new())
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let report = &inv.narration.last().unwrap().text;
+        let guests = match what {
+            "memories" => config.max_memories / footprint.memories,
+            _ => config.max_tables / footprint.tables,
+        };
+        assert_eq!(
+            report,
+            &format!(
+                "{} calls, then host error: limit exceeded: cannot instantiate the callee: \
+                 instance, memory or table count limit",
+                guests - 1
+            ),
+            "{what}"
+        );
+        assert!(inv.stats.instances < config.max_instances, "{what}");
+    }
+}
+
+#[test]
+fn footprint_matches_the_measured_counts() {
+    // Instances, memories and tables as wasmtime counts them: the smallest limits under which
+    // each guest instantiates in a fresh store.
+    let f = script_fixture(&HostConfig::default());
+    for package in ["echo", "script", "double", "self-recurse"] {
+        let footprint = f.module(package).footprint();
+        assert_eq!(
+            footprint.instances,
+            min_count(&f, package, true),
+            "{package}"
+        );
+        assert_eq!(
+            footprint.memories,
+            min_count(&f, package, false),
+            "{package}"
+        );
+        assert_eq!(footprint.tables, min_tables(&f, package), "{package}");
+        assert_eq!(footprint.instances, crate::GUEST_INSTANCES, "{package}");
+        assert_eq!(footprint.memories, crate::GUEST_MEMORIES, "{package}");
+    }
+    let hand = CacheModule::compile(f.exec.engine(), &super::good_run_wat()).unwrap();
+    let footprint = hand.footprint();
+    assert_eq!(
+        (footprint.instances, footprint.memories, footprint.tables),
+        (1, 1, 0)
+    );
+}
+
+#[test]
+fn uncountable_components_are_rejected() {
+    // A nested component (instantiated any number of times) and a lower of a function the
+    // component lifts itself (wasmtime adds a hidden adapter instance) cannot be counted.
+    let run = r#"(core module $m
+            (memory (export "mem") 1)
+            (func (export "run") (result i32) unreachable)
+            (func (export "f")))
+        (core instance $i (instantiate $m))
+        (alias core export $i "mem" (core memory $mem))
+        (func (export "run") (result (result (error string)))
+            (canon lift (core func $i "run") (memory $mem)))"#;
+    let nested = format!("(component (component $inner) (instance (instantiate $inner)) {run})");
+    let adapter = format!(
+        r#"(component {run}
+            (func $f (canon lift (core func $i "f")))
+            (core func $g (canon lower (func $f)))
+            (core module $n (import "x" "g" (func)))
+            (core instance (instantiate $n (with "x" (instance (export "g" (func $g)))))))"#
+    );
+    let engine = super::engine();
+    for (what, wat) in [("nested", nested), ("adapter", adapter)] {
+        let wasm = wat::parse_str(&wat).unwrap_or_else(|e| panic!("{what}: {e}"));
+        match CacheModule::compile(&engine, &wasm) {
+            Err(HostError::UncountableComponent) => {}
+            other => panic!("{what}: expected UncountableComponent, got {other:?}"),
+        }
+    }
+}
+
+/// Smallest table count limit under which `package` instantiates in a fresh store.
+fn min_tables(f: &Fixture, package: &str) -> u32 {
+    let engine = f.exec.engine().engine();
+    let module = f.module(package);
+    let pre = crate::exec::linker(engine, &module)
+        .unwrap()
+        .instantiate_pre(module.component())
+        .unwrap();
+    (1..=64)
+        .find(|&n| {
+            let mut config = HostConfig::default();
+            config.max_tables = n;
+            let mut store = wasmtime::Store::new(engine, crate::imports::test_state(&config));
+            store.limiter(|s| &mut s.limiter);
+            store.set_fuel(u64::MAX).unwrap();
+            store.set_epoch_deadline(u64::MAX / 2);
+            pre.instantiate(&mut store).is_ok()
+        })
+        .unwrap_or_else(|| panic!("{package} does not instantiate"))
+}
+
+/// A state with `max_returned_bytes` = `budget` and a live `outputs` handle over 8 x 100 KB
+/// values ("big value 0" … "big value 7").
+fn big_outputs(budget: usize) -> (crate::imports::HostState, u32) {
+    let mut config = HostConfig::default();
+    config.max_returned_bytes = budget;
+    let mut s = crate::imports::test_state(&config);
+    let big: Outputs = (0..8)
+        .map(|i| (format!("big value {i}"), json!("x".repeat(100_000))))
+        .collect();
+    let layer = arc_core::Layer::from_map(s.ctx.embedder().as_ref(), &big).unwrap();
+    let rep = s.push_outputs(layer).unwrap();
+    (s, rep)
+}
+
+fn handle(rep: u32) -> wasmtime::component::Resource<OutputsRep> {
+    wasmtime::component::Resource::new_own(rep)
+}
+
+fn assert_limit<T: std::fmt::Debug>(r: &Result<T, crate::imports::WitError>) {
+    assert!(
+        matches!(r, Err(crate::imports::WitError::Limit(_))),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn outputs_reads_serialise_only_within_the_returned_budget() {
+    // Creating the handle serialises nothing; a refused read stops at the budget and uses it
+    // up, so a later read, however small, is refused at its first write.
+    let (mut s, rep) = big_outputs(10_000);
+    assert_eq!(
+        s.serialised_bytes, 0,
+        "creating the handle serialises nothing"
+    );
+    assert_limit(&HostOutputs::to_json(&mut s, handle(rep)).unwrap());
+    assert!(s.serialised_bytes <= 10_000, "{}", s.serialised_bytes);
+    let after_refusal = s.serialised_bytes;
+    let small = outputs(&[("a small value", json!([1, 2, 3]))]);
+    let layer = arc_core::Layer::from_map(s.ctx.embedder().as_ref(), &small).unwrap();
+    let small = s.push_outputs(layer).unwrap();
+    assert_limit(&HostOutputs::to_json(&mut s, handle(small)).unwrap());
+    assert_eq!(
+        s.serialised_bytes, after_refusal,
+        "nothing serialised once used up"
+    );
+
+    // Within the budget a value is returned whole and charged.
+    let (mut s, _) = big_outputs(10_000);
+    let layer = arc_core::Layer::from_map(s.ctx.embedder().as_ref(), &small_set()).unwrap();
+    let small = s.push_outputs(layer).unwrap();
+    assert_eq!(
+        HostOutputs::to_json(&mut s, handle(small))
+            .unwrap()
+            .unwrap(),
+        r#"{"a small value":[1,2,3]}"#
+    );
+}
+
+fn small_set() -> Outputs {
+    outputs(&[("a small value", json!([1, 2, 3]))])
+}
+
+#[test]
+fn refused_reads_in_a_loop_serialise_at_most_the_budget() {
+    // A guest looping on refused reads (`to-json`, `get`, `outputs.load`, context `load`)
+    // makes the host serialise at most `max_returned_bytes` in total, not per call.
+    let budget = 150_000;
+    let (mut s, rep) = big_outputs(budget);
+    s.ctx
+        .store("a big context value", json!("y".repeat(200_000)))
+        .unwrap();
+    for i in 0..300 {
+        let d = format!("big value {}", i % 8);
+        match i % 4 {
+            0 => assert_limit(&HostOutputs::to_json(&mut s, handle(rep)).unwrap()),
+            1 => assert_limit(&HostOutputs::get(&mut s, handle(rep), d).unwrap()),
+            2 => assert_limit(&HostOutputs::load(&mut s, handle(rep), d).unwrap()),
+            _ => assert_limit(
+                &crate::bindings::arc::cache::host::Host::load(
+                    &mut s,
+                    "a big context value".into(),
+                )
+                .unwrap(),
+            ),
+        }
+    }
+    // The first `to-json` fits two 100 KB values, refuses the second and uses up the budget.
+    assert!(s.serialised_bytes <= budget, "{}", s.serialised_bytes);
+}
+
+#[test]
+fn callee_written_set_over_the_returned_budget_is_a_recoverable_limit() {
+    // The `do` itself succeeds; reading the 1.2 MB written set back is refused with `limit`,
+    // which reaches the caller as a host error (the script stops there).
+    let mut config = HostConfig::default();
+    config.max_returned_bytes = 1024 * 1024;
+    let f = script_fixture(&config);
+    let callee = json!([{"repeat": [3, {"store": ["big {i}", "x".repeat(400_000)]}]}]);
+    assert_eq!(
+        guest_err(f.script(&json!([do_script(&callee), {"to_json": 0}]))),
+        "op 1: limit"
+    );
+    // Within the budget the same read succeeds.
+    config.max_returned_bytes = 2 * 1024 * 1024;
+    let f = script_fixture(&config);
+    f.script(&json!([do_script(&callee), {"to_json": 0}]))
+        .unwrap();
 }

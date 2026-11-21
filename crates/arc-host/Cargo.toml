@@ -24,9 +24,11 @@ syn.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 toml.workspace = true
+wasmparser.workspace = true
 wasmtime.workspace = true
 
 [dev-dependencies]
+stats_alloc.workspace = true
 wat.workspace = true
 
 [lints]

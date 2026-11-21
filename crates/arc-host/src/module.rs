@@ -60,6 +60,132 @@ impl std::fmt::Display for ComponentDigest {
 pub struct CacheModule {
     component: Component,
     digest: ComponentDigest,
+    footprint: Footprint,
+}
+
+/// What one instantiation of a component adds to its store's lifetime counts (D29): core
+/// instances, defined linear memories and defined tables, exactly as `wasmtime` counts them
+/// (`Store::bump_resource_counts`, once per core module instantiation).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Footprint {
+    pub(crate) instances: u32,
+    pub(crate) memories: u32,
+    pub(crate) tables: u32,
+}
+
+impl Footprint {
+    pub(crate) fn plus(self, other: Self) -> Self {
+        Self {
+            instances: self.instances.saturating_add(other.instances),
+            memories: self.memories.saturating_add(other.memories),
+            tables: self.tables.saturating_add(other.tables),
+        }
+    }
+}
+
+/// The [`Footprint`] of `component` (compiled from `wasm`): memories and tables from
+/// `wasmtime`, core instantiations counted in the binary (`wasmtime` does not expose them).
+///
+/// `None` when it cannot be counted exactly: a nested component (it may be instantiated any
+/// number of times), an imported core module, or a `canon lower` of a function the component
+/// lifts itself (`wasmtime` then adds a hidden adapter instance). [`CacheModule::compile`]
+/// rejects such components, so every compiled module has an exact footprint.
+fn footprint(component: &Component, wasm: &[u8]) -> Option<Footprint> {
+    use wasmparser::{
+        CanonicalFunction, ComponentAlias, ComponentExternalKind as Kind, ComponentInstance,
+        ComponentTypeRef, Instance, Parser, Payload,
+    };
+    let required = component.resources_required()?;
+    let mut instances = 0u32;
+    // Per component function and component instance: whether it is (or holds) a function
+    // this component lifted, as opposed to an import.
+    let (mut funcs, mut component_instances) = (Vec::<bool>::new(), Vec::<bool>::new());
+    let lifted = |space: &[bool], i: u32| space.get(usize::try_from(i).ok()?).copied();
+    for payload in Parser::new(0).parse_all(wasm) {
+        match payload.ok()? {
+            Payload::ComponentSection { .. } => return None,
+            Payload::InstanceSection(section) => {
+                for instance in section {
+                    if matches!(instance.ok()?, Instance::Instantiate { .. }) {
+                        instances = instances.checked_add(1)?;
+                    }
+                }
+            }
+            Payload::ComponentImportSection(section) => {
+                for import in section {
+                    match import.ok()?.ty {
+                        ComponentTypeRef::Func(_) => funcs.push(false),
+                        ComponentTypeRef::Instance(_) => component_instances.push(false),
+                        _ => {}
+                    }
+                }
+            }
+            Payload::ComponentInstanceSection(section) => {
+                for instance in section {
+                    let ComponentInstance::FromExports(exports) = instance.ok()? else {
+                        return None;
+                    };
+                    let mut holds_lifted = false;
+                    for export in &*exports {
+                        holds_lifted |= match export.kind {
+                            Kind::Func => lifted(&funcs, export.index)?,
+                            Kind::Instance => lifted(&component_instances, export.index)?,
+                            _ => false,
+                        };
+                    }
+                    component_instances.push(holds_lifted);
+                }
+            }
+            Payload::ComponentAliasSection(section) => {
+                for alias in section {
+                    if let ComponentAlias::InstanceExport {
+                        kind,
+                        instance_index,
+                        ..
+                    } = alias.ok()?
+                    {
+                        let from = lifted(&component_instances, instance_index)?;
+                        match kind {
+                            Kind::Func => funcs.push(from),
+                            Kind::Instance => component_instances.push(from),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Payload::ComponentCanonicalSection(section) => {
+                for function in section {
+                    match function.ok()? {
+                        CanonicalFunction::Lift { .. } => funcs.push(true),
+                        CanonicalFunction::Lower { func_index, .. }
+                            if lifted(&funcs, func_index)? =>
+                        {
+                            return None;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Payload::ComponentExportSection(section) => {
+                for export in section {
+                    let export = export.ok()?;
+                    match export.kind {
+                        Kind::Func => funcs.push(lifted(&funcs, export.index)?),
+                        Kind::Instance => {
+                            component_instances.push(lifted(&component_instances, export.index)?);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(Footprint {
+        instances,
+        memories: required.num_memories,
+        tables: required.num_tables,
+    })
 }
 
 impl CacheModule {
@@ -71,7 +197,8 @@ impl CacheModule {
     /// `arc:cache/host@0.1.0` or one of the 14 std-baseline WASI interfaces at a `0.2.x`
     /// version; otherwise this returns [`HostError::ForbiddenImport`] with the first offending
     /// name in sorted order. The only export must be `run: func() -> result<_, string>` (D26);
-    /// otherwise [`HostError::BadExports`].
+    /// otherwise [`HostError::BadExports`]. A component whose instantiation footprint the host
+    /// cannot count exactly (D29) is [`HostError::UncountableComponent`].
     pub fn compile(engine: &HostEngine, wasm: &[u8]) -> Result<Self, HostError> {
         let max = engine.config().max_component_bytes;
         if wasm.len() > max {
@@ -111,7 +238,12 @@ impl CacheModule {
         }
 
         let digest = ComponentDigest(Sha256::digest(wasm).into());
-        Ok(Self { component, digest })
+        let footprint = footprint(&component, wasm).ok_or(HostError::UncountableComponent)?;
+        Ok(Self {
+            component,
+            digest,
+            footprint,
+        })
     }
 
     /// SHA-256 of the component bytes.
@@ -122,6 +254,11 @@ impl CacheModule {
     /// The compiled component.
     pub fn component(&self) -> &Component {
         &self.component
+    }
+
+    /// What one instantiation adds to the store's counts (D29).
+    pub(crate) fn footprint(&self) -> Footprint {
+        self.footprint
     }
 }
 
