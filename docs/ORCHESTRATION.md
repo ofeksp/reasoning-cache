@@ -66,6 +66,14 @@ session is still fine for a lead the user wants to open and steer, started on a 
 | `docs` | **not cumulative:** gitleaks full history only | PRs and `main` pushes that touch only `docs/**`, `**/*.md` or `.claude/agents/**` (`docs.yml`), to save Actions minutes on this private repo (user, 2026-11-21) | CI; the docs-only counterpart of `full` for merge approval |
 | `live` | e2e against the real API, budget-capped (`ARC_BUDGET_USD`, default $5) | **only you**, by hand, e.g. after recording new fixtures | requires `ARC_LIVE=1`; denied to agents in settings |
 
+**Temporary: CI unavailable (user, 2026-11-21).** GitHub Actions cannot start jobs until the
+monthly minutes reset or a budget is set. Until CI runs again, the PR's required gate
+(`full`, or `docs` for a docs-only PR) runs **locally on the exact PR head**, in a clean
+worktree. The result and the head SHA go into a PR comment, and the PR merges with
+`--match-head-commit`. Leads run it and report it in the approval request; the manager re-runs it
+or checks the evidence before approving. This replaces only the CI run: approvals and reviews are
+unchanged. Remove this paragraph when CI works again.
+
 The Claude Code hooks block with exit 2, so the agent keeps working and sees the failing
 output. To avoid infinite loops, an agent that is blocked once and stops again is let
 through. CI plus branch protection are the hard backstop.
