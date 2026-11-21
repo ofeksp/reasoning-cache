@@ -46,9 +46,10 @@ repos:
         pass_filenames: false
 
       # --- Pre-push only (slower) ----------------------------------------
+      # Skips when `scripts/gate test` already passed on exactly the pushed tree (B8 stamp).
       - id: gate-test
         name: gate test (fast + unit/integration tests + doctests)
-        entry: scripts/gate test
+        entry: scripts/pre-push-gate
         language: system
         files: '(\.rs|Cargo\.toml|Cargo\.lock)$'
         pass_filenames: false

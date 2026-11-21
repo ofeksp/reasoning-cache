@@ -4,8 +4,6 @@
 #
 # Wired in .claude/settings.json:
 #   SubagentStop (matcher ^implementer$) -> gate test   (implementer can't finish red)
-#   TaskCompleted                        -> gate test   (no task closes red)
-#   TeammateIdle                         -> gate fast   (leads don't idle on a broken tree)
 set -uo pipefail
 
 level="${1:-test}"
@@ -16,7 +14,7 @@ field() { # crude JSON field read without jq/python dependency
 }
 
 # Avoid infinite loops: if we already blocked once and the agent is stopping
-# again, let it stop. CI and branch protection are the backstop.
+# again, let it stop. The pre-push hook, `scripts/gate-pr` and CI are the backstop.
 if [[ "$(field stop_hook_active)" == "true" ]]; then
   exit 0
 fi

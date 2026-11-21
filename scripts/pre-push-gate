@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Pre-push hook entry (.pre-commit-config.yaml): run `scripts/gate test`, unless a passing
+# `gate test` (or higher) already ran on exactly the tree being pushed with the same toolchain
+# (the pass stamp written by scripts/gate, B8 in docs/orchestration-review.md).
+# Skips only on an exact match, only when the working tree equals the pushed commit's tree,
+# and never in CI.
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+gate=scripts/gate
+
+if [[ -n "${CI:-}" ]]; then exec "$gate" test; fi
+
+stamp_file="${CARGO_TARGET_DIR:-target}/gate-stamp/test"
+pushed="${PRE_COMMIT_TO_REF:-HEAD}"
+if [[ -f "$stamp_file" ]] &&
+  pushed_tree="$(git rev-parse --verify --quiet "${pushed}^{tree}")" &&
+  key="$("$gate" --stamp-key 2>/dev/null)"; then
+  stamp="$(cat "$stamp_file")"
+  # key = "<working tree> <toolchain...>"; the working tree must also be the pushed tree.
+  if [[ "$key" == "$stamp" && "${key%% *}" == "$pushed_tree" ]]; then
+    echo "[pre-push-gate] skipping gate test: it already passed on tree $pushed_tree (${key#* })"
+    exit 0
+  fi
+fi
+exec "$gate" test

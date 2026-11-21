@@ -29,7 +29,6 @@ away. The manager owns this file. Leads add questions through the manager, not d
 | Q1 | Accept the Gemma terms on Hugging Face for `google/embeddinggemma-300m` and put a read token in `.env` (D33). | M5 embedding slice (weights download, ~1.2 GB, also needs your OK) | 2026-11-20 | waiting on user |
 | Q2 | Did you set a $200/month spend limit in the Anthropic Console as a backstop to the budget guard? | nothing (recommended backstop) | 2026-11-20 | waiting on user |
 | Q3 | Claude API credits expected ~2026-11-27. If still missing when M4 is done, buy a small amount? | M5 live MVP run | 2026-11-20 | waiting on user |
-| Q4 | Block `git commit --no-verify` mechanically? An implementer used it once locally (M3/02, reset, never pushed). Proposal: a `PreToolUse` hook or a `permissions.deny` entry in `.claude/settings.json`. It only tightens the rules, but it edits agent permission settings, so it waits for you. | nothing (CLAUDE.md already forbids it) | 2026-11-21 | waiting on user |
 
 ## Decided provisionally (user to confirm)
 | # | Decision | Why | How to undo | Date |
@@ -38,4 +37,5 @@ away. The manager owns this file. Leads add questions through the manager, not d
 ## Closed
 | # | Question | Answer | Date |
 |---|---|---|---|
+| Q4 | Block `git commit --no-verify` mechanically? | Yes (orchestration review B4, approved by the user 2026-11-21): a `PreToolUse` hook, `.claude/hooks/no-verify-hook.sh`, refuses `--no-verify` (and abbreviations), `-n` on `git commit`, and other hook-skipping forms (`core.hooksPath`, `SKIP=`, ...); the deny entries stay | 2026-11-21 |
 | — | Embedding model for M5 | EmbeddingGemma v1 on `candle` (D33) | 2026-11-20 |

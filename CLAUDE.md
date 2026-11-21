@@ -7,8 +7,10 @@ implementer or reviewer.
 ## Commands
 - Gates (single source of truth, see `docs/ORCHESTRATION.md#gates`):
   - `scripts/gate fast`: fmt, clippy `-D warnings`, unused deps
-  - `scripts/gate test`: fast + tests + doctests. **Run before saying you're done.**
-  - `scripts/gate full`: test + e2e (replayed) + cargo-deny + secret scan + release build (CI)
+  - `scripts/gate test`: fast + tests + doctests. **Run before saying you're done.** A pass
+    stamps the tree, so the pre-push hook doesn't re-run it on the same tree.
+  - `scripts/gate full`: test + e2e (replayed) + cargo-deny + secret scan + release build
+    (`scripts/gate-pr <n> full` runs it on a PR's exact head; CI runs it once per code PR, at approval)
   - `scripts/gate docs`: secret scan only; CI runs it instead of `full` for PRs that touch only
     `docs/**`, `**/*.md` or `.claude/agents/**` (saves Actions minutes)
   - `scripts/gate live`: real API, costs money. **Never run unless the user asked in this session.**
@@ -37,8 +39,12 @@ A change is done only when `scripts/gate test` passes. Never bypass hooks (`--no
   in `docs/ARCHITECTURE.md` under "Decisions".
 - Keep commits small and focused; Conventional Commit style (`feat:`, `fix:`, `chore:` …).
 - **Merges**: the manager session is responsible for the code and the PRs. A PR the manager
-  approves may be merged without asking the user. Approve only with CI `gate full` green (`gate docs`
-  for a docs-only PR), evidenced findings resolved and every acceptance criterion mapped to code + test. Still
+  approves may be merged without asking the user. Approve only with local `scripts/gate-pr <n> full`
+  evidence on the exact head, plus the single approval-time CI run for code PRs (`gate docs` for a
+  docs-only PR; above 1,200 Actions minutes in a month, CI runs only for slices with Linux-only
+  tests; while Actions is down, the local evidence alone suffices, see
+  `docs/ORCHESTRATION.md#gates`), evidenced findings resolved and every acceptance criterion mapped
+  to code + test. Merge that exact head with `scripts/merge-pr <n> <full-sha>`. Still
   escalate to the user: open decisions, API spend, cross-milestone design changes.
   Standing approval: a PR that only touches `docs/handoffs/` and/or appends to
   `docs/orchestration-notes.md` may merge on green CI; tell the manager afterwards.

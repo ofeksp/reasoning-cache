@@ -2,18 +2,14 @@ name: CI
 
 # Runs `scripts/gate full`: the same deterministic gate agents and hooks use.
 # CI never calls paid APIs (`live` is human-only, run locally).
-# To save Actions minutes (private repo): PRs and `main` only, so a PR push runs once, not twice;
-# changes that touch only the docs paths below run `docs.yml` (secret scan) instead. Keep the
-# two path lists identical.
+# Actions minutes are capped (docs/ORCHESTRATION.md, Gates; user, 2026-11-21): local
+# `scripts/gate-pr <n> full` is the norm, and CI runs once per code PR, at approval time, on a
+# head that already includes the latest main. That head is merged with `--match-head-commit`.
+# Started by hand only:  gh workflow run ci.yml --ref <pr-branch>
+# `workflow_dispatch` checks out exactly the branch head (a `pull_request` run would test the
+# synthetic merge ref instead), re-runs need no label juggling, and nothing runs on PR pushes or
+# on `main`. Docs-only PRs run `docs.yml` (secret scan) instead.
 on:
-  push:
-    branches: [main]
-    paths-ignore: &docs-paths
-      - "docs/**"
-      - "**/*.md"
-      - ".claude/agents/**"
-  pull_request:
-    paths-ignore: *docs-paths
   workflow_dispatch:
 
 concurrency:

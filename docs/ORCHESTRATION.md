@@ -60,31 +60,78 @@ session is still fine for a lead the user wants to open and steer, started on a 
 
 | Level | Adds | Who runs it, when | Enforced by |
 |---|---|---|---|
-| `fast` | fmt, clippy `-D warnings`, machete | every commit; lead before going idle | pre-commit hook; `TeammateIdle` hook |
-| `test` | unit + integration tests, doctests (fakes/replay, no network) | implementer before finishing; any task before it's marked done; every push | `SubagentStop` hook (implementer); `TaskCompleted` hook; pre-push hook |
-| `full` | e2e on replayed fixtures, cargo-deny, gitleaks full history, release build | every PR, and every push to `main`, that touches more than the docs paths (`ci.yml`) | CI; required before the manager approves a merge (branch protection is unavailable on this private free-plan repo) |
-| `docs` | **not cumulative:** gitleaks full history only | PRs and `main` pushes that touch only `docs/**`, `**/*.md` or `.claude/agents/**` (`docs.yml`), to save Actions minutes on this private repo (user, 2026-11-21) | CI; the docs-only counterpart of `full` for merge approval |
+| `fast` | fmt, clippy `-D warnings`, machete | every commit | pre-commit hook |
+| `test` | unit + integration tests, doctests (fakes/replay, no network) | implementer before finishing; every push | `SubagentStop` hook (implementer); pre-push hook (`scripts/pre-push-gate`, skipped only on an exact pass stamp, below) |
+| `full` | e2e on replayed fixtures, cargo-deny, gitleaks full history, release build | every code PR, on its exact head: the lead runs `scripts/gate-pr <n> full` locally; plus **one** CI run (`ci.yml`) at approval time | `scripts/gate-pr` comment + the approval-time CI run, both required before the manager approves (no branch protection on this private free-plan repo) |
+| `docs` | **not cumulative:** gitleaks full history only | PRs and `main` pushes that touch only `docs/**`, `**/*.md` or `.claude/agents/**` (`docs.yml`, on every push; user, 2026-11-21) | CI; the docs-only counterpart of `full` for merge approval |
 | `live` | e2e against the real API, budget-capped (`ARC_BUDGET_USD`, default $5) | **only you**, by hand, e.g. after recording new fixtures | requires `ARC_LIVE=1`; denied to agents in settings |
+
+**Orchestration review applied (user, 2026-11-21).** The user approved the proposals in
+`docs/orchestration-review.md` ("Merge it and apply with your amendments") with the manager's
+amendments: B1 without a nightly or `main` run (one approval-time CI run per code PR instead,
+cap 1,500 min/month, warning at 1,200); A7 puts only `reviewer-spec` on Sonnet; A8 (reserved
+decision ranges) is dropped. Status per proposal: `docs/orchestration-review.md`.
+
+**CI policy: local gates are the norm, CI is the backstop (B1).** Actions minutes are scarce
+on this private repo, and every local run is on macOS.
+- **Evidence for approval:** the lead runs `scripts/gate-pr <n> full` (`docs` for a docs-only
+  PR). It checks out the exact PR head in a clean throwaway worktree, runs the gate and posts
+  the result with the full head SHA as a PR comment. A new head needs a new run.
+- **One CI run per code PR, at approval time.** First merge the latest `main` into the branch;
+  then start `gh workflow run ci.yml --ref <branch>` on that head. That exact head is the one
+  approved and merged (`scripts/merge-pr <n> <full-sha>`, which uses `--match-head-commit`).
+  `ci.yml` runs only by `workflow_dispatch`: it checks out exactly the branch head (a
+  `pull_request` run tests a synthetic merge ref) and re-runs need no label juggling. Nothing
+  runs on PR pushes, on `main` pushes or on a schedule. Docs-only PRs keep `docs.yml`.
+- **Cap: 1,500 Actions minutes a month, warning at 1,200.** `scripts/ci-usage` is the meter;
+  the manager runs it at each checkpoint and records the number in `docs/handoffs/manager.md`.
+  From 1,200 minutes on, the approval-time CI run happens only for slices with Linux-only
+  tests (the sandbox tests); other code PRs merge on the `gate-pr` evidence alone.
+- **Tools:** `scripts/pr-check <n>` prints the approval evidence (head SHA, mergeable, whether
+  the head includes `main`, gate comments and CI runs for that exact head, `unwrap`/`unsafe`/
+  `#[allow` added outside tests, dependencies, ARCHITECTURE and D-number changes, docs-only or
+  not). It is evidence, never an approval; `gate-pr` comments are claims, and the manager
+  re-runs `scripts/gate-pr` itself before approving (manager, 2026-11-21). `scripts/next-decision` prints the next free
+  D-number. `scripts/review-copy <n> <agent>` makes a throwaway copy of a PR head for a
+  reviewer that edits files.
 
 **Temporary: CI unavailable (user, 2026-11-21).** GitHub Actions cannot start jobs until the
 monthly minutes reset or a budget is set. Until CI runs again, the PR's required gate
-(`full`, or `docs` for a docs-only PR) runs **locally on the exact PR head**, in a clean
-worktree. The result and the head SHA go into a PR comment, and the PR merges with
-`--match-head-commit`. Leads run it and report it in the approval request; the manager re-runs it
-or checks the evidence before approving. This replaces only the CI run: approvals and reviews are
+(`full`, or `docs` for a docs-only PR) runs **locally on the exact PR head** with
+`scripts/gate-pr`, and the local evidence alone suffices: no approval-time CI run. The PR
+merges with `--match-head-commit`. Leads run it and report it in the approval request; the
+manager re-runs it or checks the evidence before approving. Approvals and reviews are
 unchanged. Remove this paragraph when CI works again.
 
-The Claude Code hooks block with exit 2, so the agent keeps working and sees the failing
-output. To avoid infinite loops, an agent that is blocked once and stops again is let
-through. CI plus branch protection are the hard backstop.
+**Hooks.** The Claude Code hooks block with exit 2, so the agent keeps working and sees the
+output.
+- `SubagentStop` (implementer): `scripts/gate test`. An agent that is blocked once and stops
+  again is let through, to avoid loops.
+- `PreToolUse` (Bash): `.claude/hooks/no-verify-hook.sh` refuses git commands that skip the
+  git hooks: `--no-verify` and its abbreviations, `-n` on `git commit`, `core.hooksPath` or
+  `GIT_CONFIG_*` overrides, `SKIP=`, `commit-tree`, touching `.git/hooks`, uninstalling prek
+  (B4, widened past `--no-verify`/`-n` after review; tested by
+  `.claude/hooks/no-verify-hook.test.sh`). The check is textual, so a commit message that
+  mentions these is refused too; reword it or use `git commit -F <file>`. It guards against
+  accidents, not deliberate evasion; `scripts/gate-pr` and CI are the backstop.
+- **Pass stamp (B8).** A passing `scripts/gate test` (or higher) writes
+  `target/gate-stamp/test` keyed by the working tree's `git write-tree` hash plus `rustc -V`,
+  `cargo -V` and `RUSTFLAGS`,
+  if the tree did not change during the run. The pre-push hook skips `gate test` only when
+  the pushed commit's tree, the working tree and the stamp all match exactly, and never in CI.
+  So implementers don't re-run the gate by hand right before pushing. The stamp is a local
+  convenience and can be forged by hand: `scripts/gate-pr` and CI are the backstop.
 
 ## Roles
 
 ### Manager (you talk to it; one long-lived session in the main checkout)
 - Owns `docs/PLAN.md`. Never writes production code.
 - Is responsible for the code and the PRs (delegated by the user): a PR the manager approves may
-  be merged without asking the user. Approves only with CI `gate full` green (`gate docs` for a docs-only PR), evidenced findings
-  resolved, and every acceptance criterion mapped to code + test; reads the diff when needed.
+  be merged without asking the user. Approves only with a passing `scripts/gate-pr <n> full`
+  comment on the exact head plus the single approval-time CI run for code PRs (`gate docs` for a
+  docs-only PR; see Gates for the cap and the CI outage), evidenced findings resolved, and every
+  acceptance criterion mapped to code + test; reads the diff when needed. `scripts/pr-check <n>`
+  gathers the evidence, and `scripts/merge-pr <n> <full-sha>` merges that exact head.
 - Spawns one `lead` teammate per ready milestone with: milestone row, relevant
   ARCHITECTURE sections, latest handoff. Parallel leads only for independent milestones
   (e.g. M1 ∥ M2) that touch different crates.
@@ -115,9 +162,11 @@ through. CI plus branch protection are the hard backstop.
 - Splits the milestone into slices (one PR each, ~≤400 changed lines, independently
   testable) and writes specs from `docs/slices/TEMPLATE.md`.
 - Per slice: create worktree + branch → spawn `implementer` → (hook guarantees `gate test`
-  passed) → push, open PR, wait for CI `gate full` → spawn reviewers in parallel → triage →
-  send evidenced findings back → when CI is green and findings are resolved, ask the manager to
-  approve (PR link + acceptance-criteria mapping + review outcome) → merge only after approval.
+  passed) → push, open PR → spawn reviewers in parallel → triage → send evidenced findings
+  back → when findings are resolved: merge the latest `main` in, run `scripts/gate-pr <n> full`
+  on that head and start the approval-time CI run (Gates) → ask the manager to approve (PR link,
+  full head SHA, gate comment and CI run, acceptance-criteria mapping, review outcome) → the
+  exact head merges only after approval (`scripts/merge-pr <n> <full-sha>`).
 - Writes a handoff after every slice.
 - **Context budget.** A lead lives for **one slice** (two at most for tiny ones). After
   the slice merges and its handoff is on `main`, the lead reports "ready to rotate" and stops;
