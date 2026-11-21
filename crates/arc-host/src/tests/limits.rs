@@ -329,8 +329,9 @@ fn file_size_limit_boundary() {
 }
 
 /// A real build whose compiler writes a file past `RLIMIT_FSIZE` (a dependency's rlib, or the
-/// 64 MiB static if they are built) fails with cargo's report of `SIGXFSZ` (25 on Linux and
-/// macOS).
+/// 64 MiB static if they are built) fails: a process that keeps `SIGXFSZ`'s default action
+/// dies by it (cargo reports signal 25 on Linux and macOS); one that ignores it (rustc's LLVM)
+/// gets `EFBIG` and reports "File too large".
 #[test]
 fn file_size_limit_stops_a_real_build() {
     let dir = tempfile::tempdir().unwrap();
@@ -347,7 +348,10 @@ fn file_size_limit_stops_a_real_build() {
         &config,
         &crate::function_build::CargoBuilder,
     ) {
-        Err(HostError::GuestBuild(log)) => assert!(log.contains("(signal: 25"), "{log}"),
+        Err(HostError::GuestBuild(log)) => assert!(
+            log.contains("(signal: 25") || log.contains("File too large"),
+            "{log}"
+        ),
         other => panic!("expected GuestBuild (SIGXFSZ), got {other:?}"),
     }
 }
