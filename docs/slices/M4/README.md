@@ -33,30 +33,20 @@ over, it splits into 03a (build + narration + dispatch, no J) and 03b (J, caps, 
 | Condition (M3-end, binding) | Slice | How |
 |---|---|---|
 | 1. Loader accepts only `build_function`-produced components, pinned by digest | 05 | the manifest records each function's `ComponentDigest` as returned by the build; loading recompiles from the stored `.wasm`, checks the digest, refuses anything not in the manifest or not built by the pipeline |
-| 2. D35 (a) inherited `PATH`: OS sandbox/container with a fixed toolchain | 08 | **needs a manager/user decision** (below) |
+| 2. D35 (a) inherited `PATH`: OS sandbox/container with a fixed toolchain | 08 | **Decided (user, 2026-11-21): option C** (below); OS sandbox/container deferred to a required M5 slice |
 | 3. D35 (b) call the pinned toolchain's `cargo` by absolute path | 08 | resolve the pinned toolchain's `cargo` once at config time; no rustup proxy, no `HOME`/`RUSTUP_HOME` lookup at build time |
 | 4. D35 (d) fresh target per build digest if caches are built for other users | 08 | a config switch (default on for the builder) that gives each source digest its own target directory |
 | 5. D35 (e) no memory limit on macOS | 08 | RSS watchdog plus `RLIMIT_FSIZE` on every platform, or Linux-only untrusted builds (below) |
 | D35 (c) index dependency metadata | 05/08 | unchanged: M4 does not change where the index cache comes from; 08 re-checks |
 | D35 (f) `setsid()` grandchild escapes `kill(-pgid)` | 08 | process namespace / cgroup kill if the container option is chosen; otherwise stays accepted |
 
-## Question for the manager: build environment (conditions 2 and 5, D35 f)
-Development runs on macOS, and condition 2 asks for an OS sandbox or container. Options:
-- **A. Linux container for every function build** (Docker/OCI image with the pinned
-  toolchain and the vendored locked crates; `--network none`, read-only root, memory and pid
-  limits, pid namespace). Closes 2, 5 and (f) fully. Costs: Docker on the dev Mac (a Linux
-  VM) and in CI, an image to build and pin, slower builds (container start per build), and
-  container tests that are `#[ignore]`d where Docker is missing.
-- **B. Native Linux sandbox only** (bubblewrap/landlock + cgroup v2) and refuse untrusted
-  builds on macOS. Closes 2/5/(f) on Linux; on the dev Mac the builder could build only in a
-  "trusted operator" mode.
-- **C. In-process hardening now, container later** (recommended for M4): 08 implements 3, 4
-  and 5's listed alternative (RSS watchdog + `RLIMIT_FSIZE`), and a fixed minimal `PATH`
-  built from the pinned toolchain's `bin` and the resolved system `cc` directory (2 partially:
-  fixed toolchain, no OS sandbox). Option A becomes a deployment slice before caches are ever
-  built for other users or from inputs the operator doesn't control. Why: in M4 every "B
-  output" is a scripted fixture; the first untrusted source is M5's live run; the source gate
-  already keeps B's code out of build scripts and proc macros, so what runs natively at build
-  time is `rustc` on the gated file plus the locked, checksum-pinned crates.
-Option C relaxes condition 2 as written (no OS sandbox), so it needs the manager's, and
-probably the user's, agreement (a security rule). Slices 01–07 don't depend on the answer.
+## Build environment (conditions 2 and 5, D35 f): decided (user, 2026-11-21): option C
+Q5 in `docs/owner-questions.md`. Slice 08 does in-process hardening: the pinned toolchain's
+`cargo` by absolute path, a fixed minimal `PATH` (the toolchain's `bin` plus the resolved
+system `cc` directory), an RSS watchdog plus `RLIMIT_FSIZE`, and a target directory per source
+digest. This relaxes condition 2 (no OS sandbox) **for M4 only**: a Linux container build
+environment (option A: pinned toolchain and vendored locked crates, `--network none`,
+read-only root, memory and pid limits, pid namespace) is a required slice that must merge
+before the first live B run in M5, because model output is untrusted even on the owner's
+machine. Options considered: A (container per build), B (native Linux sandbox, refuse
+untrusted builds on macOS), C (chosen).

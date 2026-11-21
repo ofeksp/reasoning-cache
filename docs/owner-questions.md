@@ -29,7 +29,6 @@ away. The manager owns this file. Leads add questions through the manager, not d
 | Q1 | Accept the Gemma terms on Hugging Face for `google/embeddinggemma-300m` and put a read token in `.env` (D33). | M5 embedding slice (weights download, ~1.2 GB, also needs your OK) | 2026-11-20 | waiting on user |
 | Q2 | Did you set a $200/month spend limit in the Anthropic Console as a backstop to the budget guard? | nothing (recommended backstop) | 2026-11-20 | waiting on user |
 | Q3 | Claude API credits expected ~2026-11-27. If still missing when M4 is done, buy a small amount? | M5 live MVP run | 2026-11-20 | waiting on user |
-| Q5 | Build environment for M4 entry conditions 2 and 5 (docs/slices/M4/README.md): A = Linux container per build, B = native Linux sandbox and refuse untrusted builds on macOS, C = in-process hardening now (absolute-path cargo, fixed PATH, RSS watchdog + RLIMIT_FSIZE, per-digest target) and a container before untrusted builds. Manager recommends C for M4 plus a container slice that must land before the first live B run in M5. C relaxes condition 2 as written, so it's the user's call. | M4/08 only | 2026-11-21 | waiting on user |
 
 ## Decided provisionally (user to confirm)
 | # | Decision | Why | How to undo | Date |
@@ -38,5 +37,6 @@ away. The manager owns this file. Leads add questions through the manager, not d
 ## Closed
 | # | Question | Answer | Date |
 |---|---|---|---|
+| Q5 | Build environment for M4 entry conditions 2 and 5 | C: in-process hardening in M4/08 (absolute-path pinned cargo, fixed minimal PATH, RSS watchdog + RLIMIT_FSIZE, per-digest target dir); a Linux container build environment is a required slice that must merge before the first live B run in M5 (model output is untrusted even on the owner's machine). Relaxes condition 2 for M4 only. | 2026-11-21 |
 | Q4 | Block `git commit --no-verify` mechanically? | Yes (orchestration review B4, approved by the user 2026-11-21): a `PreToolUse` hook, `.claude/hooks/no-verify-hook.sh`, refuses `--no-verify` (and abbreviations), `-n` on `git commit`, and other hook-skipping forms (`core.hooksPath`, `SKIP=`, ...); the deny entries stay | 2026-11-21 |
 | — | Embedding model for M5 | EmbeddingGemma v1 on `candle` (D33) | 2026-11-20 |
