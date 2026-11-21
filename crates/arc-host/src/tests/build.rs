@@ -17,11 +17,25 @@ fn guests_manifest() -> PathBuf {
 
 /// The fixture target directory, only together with its lock (`fixture::lock_target`): a test
 /// that builds into it holds the lock for the build, so fixture readers never see its cargo at
-/// work. There is deliberately no accessor for the bare path. Not re-entrant: don't call
-/// `guest()` while holding it.
+/// work. This module reads `super::shared_guest_target` only here, so its tests have no
+/// lock-free way to the path (outside this module, `guest()` takes the lock itself). Not
+/// re-entrant: don't call `guest()` while holding it.
 fn locked_shared_target() -> (TargetLock, PathBuf) {
     let target = shared_guest_target();
     (lock_target(&target), target)
+}
+
+#[test]
+fn locked_shared_target_holds_the_fixture_lock() {
+    let (lock, shared) = locked_shared_target();
+    assert_eq!(shared, shared_guest_target());
+    let probe = std::fs::File::open(super::fixture::lock_path(&shared)).unwrap();
+    assert!(
+        matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+        "locked_shared_target returned without holding the shared target's lock"
+    );
+    drop(lock);
+    probe.try_lock().unwrap();
 }
 
 fn build_err(manifest: &Path, package: &str, target: &Path, options: &BuildOptions) -> HostError {

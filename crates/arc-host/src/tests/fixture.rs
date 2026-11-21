@@ -389,11 +389,12 @@ mod tests {
         }
     }
 
-    /// The same on the marker-hit path (this run already built the package). This thread holds
-    /// the lock while the rival and the reader queue; whichever gets it first, the reader must
-    /// see the whole file.
+    /// The same on the marker-hit path (this run already built the package): a rival rewrites
+    /// the `.wasm` under the lock in a loop (truncate, then chunks), so a read outside the lock
+    /// keeps landing mid-rewrite; reads under the lock always see the whole file.
     #[test]
-    fn fixture_bytes_are_read_before_the_lock_is_released_on_a_marker_hit() {
+    fn fixture_bytes_are_read_under_the_lock_on_a_marker_hit() {
+        use std::sync::atomic::AtomicBool;
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("target");
         let wasm = target.join("echo.wasm");
@@ -403,23 +404,29 @@ mod tests {
             Ok(out)
         };
         assert_eq!(fixture_in(&target, "echo", "run", build).len(), RIVAL_LEN);
-        for i in 0..50 {
-            let held = lock_target(&target);
-            let reader = {
-                let target = target.clone();
-                std::thread::spawn(move || {
-                    fixture_in(&target, "echo", "run", |_, _| {
-                        panic!("the marker of this run must be used")
-                    })
-                })
-            };
-            std::thread::sleep(Duration::from_millis(5)); // the reader queues first
-            let rival = spawn_rival(&target, &wasm);
-            std::thread::sleep(Duration::from_millis(5)); // then the rival
-            drop(held);
-            let got = reader.join().unwrap();
-            rival.join().unwrap();
-            assert_eq!(got.len(), RIVAL_LEN, "iteration {i}: read outside the lock");
-        }
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(SeqCst) {
+                    let _l = lock_target(&target);
+                    let mut file = File::create(&wasm).unwrap();
+                    for chunk in vec![7u8; RIVAL_LEN].chunks(RIVAL_LEN / 4) {
+                        file.write_all(chunk).unwrap();
+                        std::thread::yield_now();
+                    }
+                }
+            });
+            let mut short = 0;
+            for _ in 0..200 {
+                let got = fixture_in(&target, "echo", "run", |_, _| {
+                    panic!("the marker of this run must be used")
+                });
+                if got.len() != RIVAL_LEN {
+                    short += 1;
+                }
+            }
+            stop.store(true, SeqCst);
+            assert_eq!(short, 0, "{short}/200 reads saw a partial file");
+        });
     }
 }
