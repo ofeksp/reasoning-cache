@@ -1,0 +1,189 @@
+//! [`Judge`]: the judge J of §2.2.1 Phase 5, as a committee that must be unanimous (§3.4,
+//! D38).
+//!
+//! Phase 5 dispatches each candidate function with the original parameters and compares its
+//! output to the matching transcript fragment, "validated by a judge J". The paper constructs
+//! with a single J and evaluates with committees of two where "acceptance requires
+//! unanimity" (§3.4); our committee size is [`BuilderConfig::judge_committee_size`]
+//! (default 1). Members are independent calls, identical but for the member index, asked in order; the
+//! first fail ends the committee, since unanimity is then out of reach and every member is a
+//! paid call.
+//!
+//! Everything J sees about the run and the reference is model- or user-controlled text: it
+//! goes only into the delimited data section, and J's system prompt says so ([`prompts`]).
+
+use std::sync::Arc;
+
+use arc_llm::{LlmClient, Role};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::config::{BuilderConfig, ConfigError};
+use crate::error::{Phase, PhaseError};
+use crate::phases::{Asker, check_len};
+use crate::{prompts, validate};
+
+/// Most critiques one failing verdict may carry (D38).
+pub const MAX_CRITIQUES: usize = 8;
+
+/// What a candidate function did when run (§2.2.1 Phase 5): the input J judges.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CandidateRun {
+    /// The function's description (its registry key).
+    pub description: String,
+    /// The inputs it was given, by description.
+    pub inputs: Value,
+    /// The outputs it stored, by description.
+    pub outputs: Value,
+    /// The narration trace it wrote (§2.2.2 IS4).
+    pub narration: Vec<String>,
+}
+
+/// What J compares the run against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reference {
+    /// S's visible solution (D20), holding the matching fragment.
+    pub transcript: String,
+    /// The expected answer, when known (the golden label at the root, slice 04).
+    pub expected_answer: Option<String>,
+}
+
+/// The committee's verdict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// Every member passed the run.
+    Pass,
+    /// A member failed it; no later member was asked.
+    Fail {
+        /// 0-based index of the failing member.
+        member: u8,
+        /// Its critiques, for B (1..=[`MAX_CRITIQUES`], each obeying D37's text rules).
+        critiques: Vec<String>,
+    },
+}
+
+/// J's reply: strict JSON, `{"pass": bool, "critiques": [string]}` (D38).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerdictReply {
+    pass: bool,
+    critiques: Vec<String>,
+}
+
+/// Runs the judge committee. Every call goes through the shared [`LlmClient`] with
+/// `Role::Judge` and that role's config, so the budget guard covers all of them.
+#[derive(Debug, Clone)]
+pub struct Judge {
+    client: Arc<LlmClient>,
+    config: BuilderConfig,
+}
+
+impl Judge {
+    /// A judge over `client`; fails if `config` is invalid ([`BuilderConfig::validate`]).
+    pub fn new(client: Arc<LlmClient>, config: BuilderConfig) -> Result<Self, ConfigError> {
+        config.validate()?;
+        Ok(Self { client, config })
+    }
+
+    /// The committee's verdict on `run` against `reference`. The case is checked against its
+    /// caps before any call. Errors (client errors, truncation, oversized or persistently
+    /// invalid replies) end the committee at once and are not a fail verdict.
+    ///
+    /// Each member's request carries its index (`"member"` in the data section), so the
+    /// requests differ and each member gets its own record/replay fixture (D22, D38).
+    pub async fn judge(
+        &self,
+        run: &CandidateRun,
+        reference: &Reference,
+    ) -> Result<Verdict, PhaseError> {
+        self.check_case(run, reference)?;
+        for member in 0..self.config.judge_committee_size {
+            let phase = Phase::Judge {
+                member: Some(member),
+            };
+            let data = json!({
+                "member": member,
+                "function": run,
+                "reference": {
+                    "transcript": reference.transcript,
+                    "expected_answer": reference.expected_answer,
+                },
+            });
+            let asker = Asker::new(&self.client, &self.config, Role::Judge, phase);
+            let system = prompts::judge_system();
+            let critiques = asker.ask(system, &data, |v| self.check_verdict(v)).await?;
+            if !critiques.is_empty() {
+                return Ok(Verdict::Fail { member, critiques });
+            }
+        }
+        Ok(Verdict::Pass)
+    }
+
+    /// Refuses the case (no call made) when a part is over its cap or blank. The transcript
+    /// and expected answer are measured raw, as in Phases 1-4 (a transcript B accepted is
+    /// never refused here; escaped, it can reach 6x its cap, slice 07). The run is measured
+    /// as sent: JSON-escaped, every `<` as six bytes ([`prompts::escape`]).
+    fn check_case(&self, run: &CandidateRun, reference: &Reference) -> Result<(), PhaseError> {
+        let phase = Phase::Judge { member: None };
+        let cfg = &self.config;
+        check_len(
+            phase,
+            "transcript",
+            &reference.transcript,
+            cfg.max_transcript_bytes,
+        )?;
+        if let Some(expected) = &reference.expected_answer {
+            check_len(phase, "expected answer", expected, cfg.max_query_bytes)?;
+        }
+        let (len, cap) = (sent_len(run), cfg.max_judge_case_bytes);
+        if len > cap {
+            let what = "run";
+            return Err(PhaseError::InputTooLarge {
+                phase,
+                what,
+                len,
+                cap,
+            });
+        }
+        if run.description.trim().is_empty() {
+            let problems = vec!["the description is empty".to_owned()];
+            return Err(PhaseError::InvalidInput { phase, problems });
+        }
+        Ok(())
+    }
+
+    /// The critiques of a valid verdict (empty for a pass) and its problems.
+    fn check_verdict(&self, v: VerdictReply) -> (Vec<String>, Vec<String>) {
+        let n = v.critiques.len();
+        if v.pass && n > 0 {
+            let problem = format!("a pass carries no critiques, but this one has {n}");
+            return (v.critiques, vec![problem]);
+        }
+        let mut problems = Vec::new();
+        if !v.pass && n == 0 {
+            problems.push("a fail needs at least one critique".to_owned());
+        }
+        if n > MAX_CRITIQUES {
+            problems.push(format!(
+                "a fail carries at most {MAX_CRITIQUES} critiques, this one has {n}"
+            ));
+        }
+        let cap = self.config.max_text_bytes;
+        problems.extend(
+            v.critiques
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| validate::text_problem(format_args!("critique {i}"), c, cap)),
+        );
+        (v.critiques, problems)
+    }
+}
+
+/// Bytes `value` takes in the data section. Plain data (strings and JSON values), so
+/// serialising cannot fail; a failure would still be refused, as too large.
+fn sent_len(value: &(impl Serialize + ?Sized)) -> usize {
+    serde_json::to_string(value).map_or(usize::MAX, |s| prompts::escape(&s).len())
+}
+
+#[cfg(test)]
+mod tests;

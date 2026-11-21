@@ -1,4 +1,5 @@
-//! [`BuilderConfig`]: B's planning granularity, format retries and the size caps (D8, D37).
+//! [`BuilderConfig`]: B's planning granularity, format retries and the size caps (D8, D37),
+//! plus the judge committee and the static narration check of Phase 5 (D38).
 
 use serde::{Deserialize, Serialize};
 
@@ -19,7 +20,11 @@ pub enum Granularity {
 /// Most format retries a config may ask for: each one is a paid B call.
 pub const MAX_FORMAT_RETRIES_CEILING: u32 = 5;
 
-/// Settings of B's analysis phases (D37). Build from [`BuilderConfig::default`] and set
+/// Most members a judge committee may have: each one is up to `1 + max_format_retries` paid
+/// J calls (D38).
+pub const MAX_COMMITTEE_SIZE: u8 = 5;
+
+/// Settings of B's analysis phases (D37), of the judge J and of the narration check (D38). Build from [`BuilderConfig::default`] and set
 /// fields; [`crate::Builder::new`] rejects an invalid config ([`BuilderConfig::validate`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -46,6 +51,22 @@ pub struct BuilderConfig {
     /// in an artifact, in bytes (ids have their own fixed limit, [`crate::validate::MAX_ID_BYTES`]).
     /// Default 1 KiB.
     pub max_text_bytes: usize,
+    /// Judges in the committee that validates a Phase 5 candidate (§2.2.1 Phase 5, §3.4).
+    /// Default 1, the paper's single construction judge; 2 reproduces the §3.4 evaluation
+    /// committee. At most [`MAX_COMMITTEE_SIZE`] (D38).
+    pub judge_committee_size: u8,
+    /// Decision points one narrate call covers in the static narration check: a function
+    /// needs at least `1 + decision_points / this` narrate call sites. Default 2 (D38).
+    pub branches_per_narration: usize,
+    /// Largest source the narration check parses, in bytes. Default 256 KiB, the source
+    /// gate's own cap (D30, D38).
+    pub max_narration_source_bytes: usize,
+    /// Deepest bracket nesting the narration check accepts before parsing. Default 128, the
+    /// source gate's own limit (D30, D38).
+    pub max_narration_source_depth: usize,
+    /// Largest serialised run (description, inputs, outputs, narration) handed to J, in
+    /// bytes. Default 256 KiB (D38).
+    pub max_judge_case_bytes: usize,
 }
 
 impl Default for BuilderConfig {
@@ -60,6 +81,11 @@ impl Default for BuilderConfig {
             max_depth: 6,
             max_functions: 32,
             max_text_bytes: 1024,
+            judge_committee_size: 1,
+            branches_per_narration: 2,
+            max_narration_source_bytes: 256 * 1024,
+            max_narration_source_depth: 128,
+            max_judge_case_bytes: 256 * 1024,
         }
     }
 }
@@ -79,11 +105,17 @@ pub enum ConfigError {
         /// The configured value.
         value: u32,
     },
+    /// `judge_committee_size` is above [`MAX_COMMITTEE_SIZE`].
+    #[error("builder config: judge_committee_size {value} is above {MAX_COMMITTEE_SIZE}")]
+    CommitteeTooLarge {
+        /// The configured value.
+        value: u8,
+    },
 }
 
 impl BuilderConfig {
-    /// Every cap must be at least 1 and `max_format_retries` at most
-    /// [`MAX_FORMAT_RETRIES_CEILING`].
+    /// Every cap must be at least 1, `max_format_retries` at most
+    /// [`MAX_FORMAT_RETRIES_CEILING`] and `judge_committee_size` at most [`MAX_COMMITTEE_SIZE`].
     pub fn validate(&self) -> Result<(), ConfigError> {
         let caps = [
             ("max_query_bytes", self.max_query_bytes),
@@ -93,6 +125,20 @@ impl BuilderConfig {
             ("max_depth", self.max_depth),
             ("max_functions", self.max_functions),
             ("max_text_bytes", self.max_text_bytes),
+            (
+                "judge_committee_size",
+                usize::from(self.judge_committee_size),
+            ),
+            ("branches_per_narration", self.branches_per_narration),
+            (
+                "max_narration_source_bytes",
+                self.max_narration_source_bytes,
+            ),
+            (
+                "max_narration_source_depth",
+                self.max_narration_source_depth,
+            ),
+            ("max_judge_case_bytes", self.max_judge_case_bytes),
         ];
         if let Some((field, _)) = caps.into_iter().find(|(_, v)| *v == 0) {
             return Err(ConfigError::Zero { field });
@@ -100,6 +146,11 @@ impl BuilderConfig {
         if self.max_format_retries > MAX_FORMAT_RETRIES_CEILING {
             return Err(ConfigError::TooManyRetries {
                 value: self.max_format_retries,
+            });
+        }
+        if self.judge_committee_size > MAX_COMMITTEE_SIZE {
+            return Err(ConfigError::CommitteeTooLarge {
+                value: self.judge_committee_size,
             });
         }
         Ok(())
@@ -116,12 +167,17 @@ mod tests {
         let c = BuilderConfig::default();
         assert_eq!(c.granularity, Granularity::Medium);
         assert_eq!(c.max_format_retries, 2);
+        assert_eq!(c.judge_committee_size, 1);
+        assert_eq!(c.branches_per_narration, 2);
+        assert_eq!(c.max_narration_source_bytes, 256 * 1024);
+        assert_eq!(c.max_narration_source_depth, 128);
+        assert_eq!(c.max_judge_case_bytes, 256 * 1024);
         assert_eq!(c.validate(), Ok(()));
     }
 
     #[test]
     fn invalid_config_rejected() {
-        let fields: [(&str, fn(&mut BuilderConfig)); 7] = [
+        let fields: [(&str, fn(&mut BuilderConfig)); 12] = [
             ("max_query_bytes", |c| c.max_query_bytes = 0),
             ("max_transcript_bytes", |c| c.max_transcript_bytes = 0),
             ("max_reply_bytes", |c| c.max_reply_bytes = 0),
@@ -129,6 +185,15 @@ mod tests {
             ("max_depth", |c| c.max_depth = 0),
             ("max_functions", |c| c.max_functions = 0),
             ("max_text_bytes", |c| c.max_text_bytes = 0),
+            ("judge_committee_size", |c| c.judge_committee_size = 0),
+            ("branches_per_narration", |c| c.branches_per_narration = 0),
+            ("max_narration_source_bytes", |c| {
+                c.max_narration_source_bytes = 0;
+            }),
+            ("max_narration_source_depth", |c| {
+                c.max_narration_source_depth = 0;
+            }),
+            ("max_judge_case_bytes", |c| c.max_judge_case_bytes = 0),
         ];
         for (field, zero) in fields {
             let mut c = BuilderConfig::default();
@@ -143,6 +208,16 @@ mod tests {
             c.validate(),
             Err(ConfigError::TooManyRetries {
                 value: MAX_FORMAT_RETRIES_CEILING + 1
+            })
+        );
+        let mut c = BuilderConfig::default();
+        c.judge_committee_size = MAX_COMMITTEE_SIZE;
+        assert_eq!(c.validate(), Ok(()));
+        c.judge_committee_size = MAX_COMMITTEE_SIZE + 1;
+        assert_eq!(
+            c.validate(),
+            Err(ConfigError::CommitteeTooLarge {
+                value: MAX_COMMITTEE_SIZE + 1
             })
         );
     }

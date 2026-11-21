@@ -37,5 +37,6 @@ away. The manager owns this file. Leads add questions through the manager, not d
 ## Closed
 | # | Question | Answer | Date |
 |---|---|---|---|
+| Q5 | Build environment for M4 entry conditions 2 and 5 | C: in-process hardening in M4/08 (absolute-path pinned cargo, fixed minimal PATH, RSS watchdog + RLIMIT_FSIZE, per-digest target dir); a Linux container build environment is a required slice that must merge before the first live B run in M5 (model output is untrusted even on the owner's machine). Relaxes condition 2 for M4 only. | 2026-11-21 |
 | Q4 | Block `git commit --no-verify` mechanically? | Yes (orchestration review B4, approved by the user 2026-11-21): a `PreToolUse` hook, `.claude/hooks/no-verify-hook.sh`, refuses `--no-verify` (and abbreviations), `-n` on `git commit`, and other hook-skipping forms (`core.hooksPath`, `SKIP=`, ...); the deny entries stay | 2026-11-21 |
 | — | Embedding model for M5 | EmbeddingGemma v1 on `candle` (D33) | 2026-11-20 |

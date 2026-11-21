@@ -38,7 +38,7 @@ const PLAN: &str = r#"{"functions": [
    "outputs": ["sum of the counts"], "calls": []}],
   "order": ["add", "root"], "root": "root"}"#;
 
-fn body(text: &str, stop: &str) -> String {
+pub(crate) fn body(text: &str, stop: &str) -> String {
     json!({
         "id": "msg_test", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
         "content": [{"type": "text", "text": text}], "stop_reason": stop,
@@ -47,11 +47,11 @@ fn body(text: &str, stop: &str) -> String {
     .to_string()
 }
 
-fn fenced(json: &str) -> String {
+pub(crate) fn fenced(json: &str) -> String {
     format!("Here is the artifact.\n\n```json\n{json}\n```\n\nDone.")
 }
 
-fn script(fake: &FakeTransport, replies: &[&str]) {
+pub(crate) fn script(fake: &FakeTransport, replies: &[&str]) {
     for r in replies {
         fake.push_raw(body(r, "end_turn"));
     }
@@ -82,7 +82,7 @@ fn params() -> Parameters {
     serde_json::from_str(PARAMS).unwrap()
 }
 
-fn texts(req: &MessagesRequest) -> Vec<(MessageRole, String)> {
+pub(crate) fn texts(req: &MessagesRequest) -> Vec<(MessageRole, String)> {
     req.messages
         .iter()
         .map(|m| {
@@ -99,7 +99,7 @@ fn texts(req: &MessagesRequest) -> Vec<(MessageRole, String)> {
         .collect()
 }
 
-fn system_text(req: &MessagesRequest) -> String {
+pub(crate) fn system_text(req: &MessagesRequest) -> String {
     req.system
         .iter()
         .flatten()
@@ -113,7 +113,7 @@ fn system_text(req: &MessagesRequest) -> String {
 }
 
 /// The text between the data markers of the (only) user message; asserts it is delimited.
-fn data_section(user: &str) -> &str {
+pub(crate) fn data_section(user: &str) -> &str {
     assert_eq!(user.matches(prompts::DATA_OPEN).count(), 1, "{user}");
     assert_eq!(user.matches(prompts::DATA_CLOSE).count(), 1, "{user}");
     let start = user.find(prompts::DATA_OPEN).unwrap() + prompts::DATA_OPEN.len();
