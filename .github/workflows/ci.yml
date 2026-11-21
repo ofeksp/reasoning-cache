@@ -2,10 +2,18 @@ name: CI
 
 # Runs `scripts/gate full`: the same deterministic gate agents and hooks use.
 # CI never calls paid APIs (`live` is human-only, run locally).
+# To save Actions minutes (private repo): PRs and `main` only, so a PR push runs once, not twice;
+# changes that touch only the docs paths below run `docs.yml` (secret scan) instead. Keep the
+# two path lists identical.
 on:
   push:
-    branches: ["**"]
+    branches: [main]
+    paths-ignore: &docs-paths
+      - "docs/**"
+      - "**/*.md"
+      - ".claude/agents/**"
   pull_request:
+    paths-ignore: *docs-paths
   workflow_dispatch:
 
 concurrency:
