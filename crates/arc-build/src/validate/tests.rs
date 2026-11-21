@@ -300,6 +300,21 @@ fn plan_valid() {
 }
 
 #[test]
+fn function_io_count_capped() {
+    let cap = cfg().max_function_io;
+    let at_cap: Vec<String> = (0..cap).map(|i| format!("value number {i}")).collect();
+    let mut p = good_plan();
+    p.functions[1].inputs.clone_from(&at_cap);
+    p.functions[1].outputs = at_cap;
+    assert_eq!(plan(&p, &p2(), &cfg()), NONE, "exactly the cap is allowed");
+    p.functions[1].inputs.push("one value too many".into());
+    plan_problem(&p, &["\"add\"", "17 inputs", "cap of 16"]);
+    let mut p = good_plan();
+    p.functions[2].outputs = (0..=cap).map(|i| format!("value number {i}")).collect();
+    plan_problem(&p, &["\"mul\"", "17 outputs", "cap of 16"]);
+}
+
+#[test]
 fn plan_rejects_duplicate_ids() {
     let mut p = good_plan();
     p.functions[2].id = "add".into();

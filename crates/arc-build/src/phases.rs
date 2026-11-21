@@ -44,6 +44,11 @@ impl Builder {
         &self.config
     }
 
+    /// The shared client.
+    pub(crate) fn client(&self) -> &LlmClient {
+        &self.client
+    }
+
     /// All four phases in order (§2.2.1 Phases 1–4). `tools` are the source model's tool
     /// descriptions (empty in the demo).
     pub async fn analyze(

@@ -1,5 +1,6 @@
 //! [`BuilderConfig`]: B's planning granularity, format retries and the size caps (D8, D37),
-//! plus the judge committee and the static narration check of Phase 5 (D38).
+//! plus the judge committee and the static narration check of Phase 5 (D38) and the Phase 5
+//! candidate loop (D39).
 
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +24,14 @@ pub const MAX_FORMAT_RETRIES_CEILING: u32 = 5;
 /// Most members a judge committee may have: each one is up to `1 + max_format_retries` paid
 /// J calls (D38).
 pub const MAX_COMMITTEE_SIZE: u8 = 5;
+
+/// Most candidates per function a config may ask for: each one is up to
+/// `1 + max_format_retries` paid B calls (D39).
+pub const MAX_FUNCTION_ITERATIONS_CEILING: u32 = 20;
+
+/// Smallest `max_feedback_bytes` a config may ask for: room for a few problems and the
+/// entry counting the dropped ones (D39).
+pub const MIN_FEEDBACK_BYTES: usize = 1024;
 
 /// Settings of B's analysis phases (D37), of the judge J and of the narration check (D38). Build from [`BuilderConfig::default`] and set
 /// fields; [`crate::Builder::new`] rejects an invalid config ([`BuilderConfig::validate`]).
@@ -67,6 +76,15 @@ pub struct BuilderConfig {
     /// Largest serialised run (description, inputs, outputs, narration) handed to J, in
     /// bytes. Default 256 KiB (D38).
     pub max_judge_case_bytes: usize,
+    /// Candidates B may write for one function in Phase 5 (§2.2.1 Phase 5, "a maximum number
+    /// of iterations"). Default 5, at most [`MAX_FUNCTION_ITERATIONS_CEILING`] (D39).
+    pub max_function_iterations: u32,
+    /// Largest feedback list sent to B with the next candidate request, measured on the
+    /// escaped JSON sent. Default 32 KiB, at least [`MIN_FEEDBACK_BYTES`] (D39).
+    pub max_feedback_bytes: usize,
+    /// Most inputs, and most outputs, of one planned function: they become a payload and a
+    /// written set in Phase 5. Default 16 (D39).
+    pub max_function_io: usize,
 }
 
 impl Default for BuilderConfig {
@@ -86,6 +104,9 @@ impl Default for BuilderConfig {
             max_narration_source_bytes: 256 * 1024,
             max_narration_source_depth: 128,
             max_judge_case_bytes: 256 * 1024,
+            max_function_iterations: 5,
+            max_feedback_bytes: 32 * 1024,
+            max_function_io: 16,
         }
     }
 }
@@ -105,6 +126,20 @@ pub enum ConfigError {
         /// The configured value.
         value: u32,
     },
+    /// `max_function_iterations` is above [`MAX_FUNCTION_ITERATIONS_CEILING`].
+    #[error(
+        "builder config: max_function_iterations {value} is above {MAX_FUNCTION_ITERATIONS_CEILING}"
+    )]
+    TooManyIterations {
+        /// The configured value.
+        value: u32,
+    },
+    /// `max_feedback_bytes` is below [`MIN_FEEDBACK_BYTES`].
+    #[error("builder config: max_feedback_bytes {value} is below {MIN_FEEDBACK_BYTES}")]
+    FeedbackCapTooSmall {
+        /// The configured value.
+        value: usize,
+    },
     /// `judge_committee_size` is above [`MAX_COMMITTEE_SIZE`].
     #[error("builder config: judge_committee_size {value} is above {MAX_COMMITTEE_SIZE}")]
     CommitteeTooLarge {
@@ -115,7 +150,8 @@ pub enum ConfigError {
 
 impl BuilderConfig {
     /// Every cap must be at least 1, `max_format_retries` at most
-    /// [`MAX_FORMAT_RETRIES_CEILING`] and `judge_committee_size` at most [`MAX_COMMITTEE_SIZE`].
+    /// [`MAX_FORMAT_RETRIES_CEILING`], `max_function_iterations` at most
+    /// [`MAX_FUNCTION_ITERATIONS_CEILING`] and `judge_committee_size` at most [`MAX_COMMITTEE_SIZE`].
     pub fn validate(&self) -> Result<(), ConfigError> {
         let caps = [
             ("max_query_bytes", self.max_query_bytes),
@@ -139,6 +175,12 @@ impl BuilderConfig {
                 self.max_narration_source_depth,
             ),
             ("max_judge_case_bytes", self.max_judge_case_bytes),
+            (
+                "max_function_iterations",
+                usize::try_from(self.max_function_iterations).unwrap_or(usize::MAX),
+            ),
+            ("max_feedback_bytes", self.max_feedback_bytes),
+            ("max_function_io", self.max_function_io),
         ];
         if let Some((field, _)) = caps.into_iter().find(|(_, v)| *v == 0) {
             return Err(ConfigError::Zero { field });
@@ -146,6 +188,16 @@ impl BuilderConfig {
         if self.max_format_retries > MAX_FORMAT_RETRIES_CEILING {
             return Err(ConfigError::TooManyRetries {
                 value: self.max_format_retries,
+            });
+        }
+        if self.max_function_iterations > MAX_FUNCTION_ITERATIONS_CEILING {
+            return Err(ConfigError::TooManyIterations {
+                value: self.max_function_iterations,
+            });
+        }
+        if self.max_feedback_bytes < MIN_FEEDBACK_BYTES {
+            return Err(ConfigError::FeedbackCapTooSmall {
+                value: self.max_feedback_bytes,
             });
         }
         if self.judge_committee_size > MAX_COMMITTEE_SIZE {
@@ -172,12 +224,15 @@ mod tests {
         assert_eq!(c.max_narration_source_bytes, 256 * 1024);
         assert_eq!(c.max_narration_source_depth, 128);
         assert_eq!(c.max_judge_case_bytes, 256 * 1024);
+        assert_eq!(c.max_function_iterations, 5);
+        assert_eq!(c.max_feedback_bytes, 32 * 1024);
+        assert_eq!(c.max_function_io, 16);
         assert_eq!(c.validate(), Ok(()));
     }
 
     #[test]
     fn invalid_config_rejected() {
-        let fields: [(&str, fn(&mut BuilderConfig)); 12] = [
+        let fields: [(&str, fn(&mut BuilderConfig)); 15] = [
             ("max_query_bytes", |c| c.max_query_bytes = 0),
             ("max_transcript_bytes", |c| c.max_transcript_bytes = 0),
             ("max_reply_bytes", |c| c.max_reply_bytes = 0),
@@ -194,6 +249,9 @@ mod tests {
                 c.max_narration_source_depth = 0;
             }),
             ("max_judge_case_bytes", |c| c.max_judge_case_bytes = 0),
+            ("max_function_iterations", |c| c.max_function_iterations = 0),
+            ("max_feedback_bytes", |c| c.max_feedback_bytes = 0),
+            ("max_function_io", |c| c.max_function_io = 0),
         ];
         for (field, zero) in fields {
             let mut c = BuilderConfig::default();
@@ -208,6 +266,26 @@ mod tests {
             c.validate(),
             Err(ConfigError::TooManyRetries {
                 value: MAX_FORMAT_RETRIES_CEILING + 1
+            })
+        );
+        let mut c = BuilderConfig::default();
+        c.max_function_iterations = MAX_FUNCTION_ITERATIONS_CEILING;
+        assert_eq!(c.validate(), Ok(()));
+        c.max_function_iterations = MAX_FUNCTION_ITERATIONS_CEILING + 1;
+        assert_eq!(
+            c.validate(),
+            Err(ConfigError::TooManyIterations {
+                value: MAX_FUNCTION_ITERATIONS_CEILING + 1
+            })
+        );
+        let mut c = BuilderConfig::default();
+        c.max_feedback_bytes = MIN_FEEDBACK_BYTES;
+        assert_eq!(c.validate(), Ok(()));
+        c.max_feedback_bytes = MIN_FEEDBACK_BYTES - 1;
+        assert_eq!(
+            c.validate(),
+            Err(ConfigError::FeedbackCapTooSmall {
+                value: MIN_FEEDBACK_BYTES - 1
             })
         );
         let mut c = BuilderConfig::default();

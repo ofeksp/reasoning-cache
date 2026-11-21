@@ -21,6 +21,8 @@ pub enum Phase {
         /// The committee member.
         member: Option<u8>,
     },
+    /// Phase 5, B writing one function's candidate (§2.2.1 Phase 5, D39).
+    Implementation,
 }
 
 impl fmt::Display for Phase {
@@ -31,6 +33,7 @@ impl fmt::Display for Phase {
             Phase::Parameters => "phase 3 (parameters)",
             Phase::Planning => "phase 4 (planning)",
             Phase::Judge { member: None } => "judge J",
+            Phase::Implementation => "phase 5 (implementation)",
             Phase::Judge { member: Some(m) } => return write!(f, "judge J (member {m})"),
         })
     }
