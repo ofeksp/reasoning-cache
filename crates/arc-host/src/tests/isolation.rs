@@ -11,7 +11,8 @@
 //! Each runs the real `build_function` in a child process (cold target directory, so the host
 //! linker runs) and shows: the build succeeds, no marker file exists, no planted directory was
 //! created, and the environment rustc gave the host linker carries no planted variable. A spy
-//! `cc` first in the inherited `PATH` records that environment; it must have run, which shows
+//! `cc`, given as the toolchain's `cc` directory (D40: `cc` no longer comes from `PATH`; the
+//! spy is also first in the inherited `PATH`), records that environment; it must have run, which shows
 //! the host links (where planted linkers would run) happened.
 //!
 //! The `control_*` tests run plain cargo with each vector alone and show it **does** take
@@ -27,7 +28,7 @@ use super::function::{copy_registry, real_cargo_home};
 use crate::function_build::{
     CRATES_IO_DIR, GENERATED_RS, TEMPLATE_FILES, TEMPLATE_MANIFEST, locked_crates,
 };
-use crate::{CacheModule, SourceGate, build_function};
+use crate::{CacheModule, FunctionBuildConfig, SourceGate, Toolchain, build_function_with_config};
 
 const ECHO: &str = "pub fn run() -> Result<(), String> {\n    arc_guest::narrate(\"echo\").map_err(|e| e.to_string())\n}\n";
 
@@ -256,7 +257,8 @@ impl Plant {
         ])
         .current_dir(cwd)
         .env("PATH", self.spy_path())
-        .env("ARC_HOST_ISOLATION_CACHE", cache);
+        .env("ARC_HOST_ISOLATION_CACHE", cache)
+        .env("ARC_HOST_ISOLATION_CC_DIR", &self.spy_bin);
         for (k, v) in envs {
             cmd.env(k, v);
         }
@@ -341,7 +343,14 @@ fn isolation_child() {
     let Some(cache) = std::env::var_os("ARC_HOST_ISOLATION_CACHE") else {
         return;
     };
-    let wasm = build_function(ECHO, &SourceGate::default(), Path::new(&cache))
+    // The default toolchain with the spy `cc` directory, given explicitly (as an operator
+    // would); everything else is `build_function`'s default config.
+    let cc_dir = std::env::var_os("ARC_HOST_ISOLATION_CC_DIR").unwrap();
+    let sysroot = Toolchain::resolve().unwrap().sysroot().to_owned();
+    let toolchain = Toolchain::from_parts(&sysroot, Path::new(&cc_dir)).unwrap();
+    let cache = Path::new(&cache);
+    let config = FunctionBuildConfig::with_toolchain(cache, toolchain);
+    let wasm = build_function_with_config(ECHO, &SourceGate::default(), cache, &config)
         .unwrap_or_else(|e| panic!("planted config reached the build: {e}"));
     CacheModule::compile(&engine(), &std::fs::read(wasm).unwrap()).unwrap();
 }
