@@ -37,12 +37,12 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
   resumes it with `SendMessage`. Leads sometimes end a turn "waiting" with nothing running: resume
   them with what they were waiting for (read the task notification; reviewers' results reach the
   manager too).
-- **Approving a PR:** `scripts/pr-check <n>` gathers the evidence (it is not an approval; lead
-  `gate-pr` comments are claims, since every agent posts as the same GitHub account). Re-run
-  `scripts/gate-pr <n> <full|docs>` yourself on the exact head (in the background; `full` takes
-  about 5 min since #75), check the diff yourself (production `unwrap`/`expect`/`panic!`/`unsafe`/
-  `#[allow`, deps via `[workspace.dependencies]`, `deny.toml`, ARCHITECTURE rows match the claims,
-  security sign-off where the matrix requires it), then `scripts/merge-pr <n> <full-sha>`.
+- **Approving a PR:** `scripts/pr-check <n>` gathers the facts; check the diff yourself
+  (`docs/ORCHESTRATION.md`, Manager), then run `scripts/merge-pr <n> <full-sha>` in the
+  background. It runs the gate on that exact head itself (about 5 min for `full`) and merges only
+  if it passes, so neither the lead nor you run `gate-pr` separately.
+- **Milestone end:** integration review, then the report page (`docs/milestones/`), then tell
+  the user and continue (`docs/ORCHESTRATION.md`, Milestone end). The M4 report is the first.
 - Force-push is denied, so branches merge `main` in rather than rebasing.
 - **Decision numbers:** `scripts/next-decision` (main and open PRs). D1–D36 used; next free D37.
 - Long waits run in the background; don't spend manager turns polling.
@@ -65,6 +65,11 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
 - **`docs.yml` also triggers on mixed PRs** (any PR touching a docs path, e.g. #75). Harmless (about
   1 min) but redundant with `ci.yml`; fix in a tooling PR when CI is back.
 - **slice-03 app session** (`m3-lead-03`) may still need archiving from the sidebar by the user.
+
+## Follow-up from orchestration review 2
+- PR #79 has 12 surviving mutants in `crates/arc-build/src/implement.rs` (`bounded_previous`,
+  `cap_feedback`, `fit_prefix`; list in `docs/orchestration-review.md`, C5 trial). Put their
+  triage and killing tests in the M4/03b brief.
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user
