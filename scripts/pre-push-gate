@@ -17,9 +17,9 @@ if [[ -f "$stamp_file" ]] &&
   pushed_tree="$(git rev-parse --verify --quiet "${pushed}^{tree}")" &&
   key="$("$gate" --stamp-key 2>/dev/null)"; then
   stamp="$(cat "$stamp_file")"
-  # key = "<working tree> <rustc -V>"; the working tree must also be the pushed tree.
+  # key = "<working tree> <toolchain...>"; the working tree must also be the pushed tree.
   if [[ "$key" == "$stamp" && "${key%% *}" == "$pushed_tree" ]]; then
-    echo "[pre-push-gate] skipping gate test: it already passed on tree $pushed_tree ($(rustc -V))"
+    echo "[pre-push-gate] skipping gate test: it already passed on tree $pushed_tree (${key#* })"
     exit 0
   fi
 fi

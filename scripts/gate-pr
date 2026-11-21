@@ -50,12 +50,13 @@ body="$(cat <<EOF
 **gate-pr:** \`scripts/gate $level\` **$result** on head \`$head\`
 
 - Host: $(uname -sm), $(rustc -V), clean worktree at the exact head
+- Local log: \`$log\`
 - Duration: about $mins min$moved
 
 <details><summary>Last 25 lines of the log</summary>
 
 \`\`\`
-$(tail -n 25 "$log" | sed $'s/\x1b\\[[0-9;]*m//g')
+$(tail -n 25 "$log" | sed $'s/\x1b\\[[0-9;]*m//g' | tr '`' "'")
 \`\`\`
 </details>
 EOF

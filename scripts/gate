@@ -15,7 +15,7 @@
 #   - live tests are `#[ignore = "live: …"]` and read the budget from ARC_BUDGET_USD
 #
 # Pass stamp (B8): a passing `test` (or higher) on a working tree with no changes during the run
-# writes `<target>/gate-stamp/test` = "<tree of the working tree> <rustc -V>". The pre-push hook
+# writes `<target>/gate-stamp/test` = "<tree of the working tree> <rustc -V> ...". The pre-push hook
 # (`scripts/pre-push-gate`) skips `gate test` only when the pushed tree matches it exactly, and
 # never in CI. Local convenience only: `scripts/gate-pr` and CI are the backstop.
 #
@@ -41,7 +41,8 @@ guests=(--manifest-path guests/Cargo.toml)
 stamp_file="${CARGO_TARGET_DIR:-target}/gate-stamp/test"
 
 # Tree hash of the working tree (tracked + untracked, minus ignored files), via a throwaway
-# index so the real index is untouched; plus the toolchain. Shared with scripts/pre-push-gate.
+# index so the real index is untouched; plus the toolchain and RUSTFLAGS. Ignored files
+# (`models/`, `.env`) are not part of the key. Shared with scripts/pre-push-gate.
 stamp_key() {
   local tmp tree
   tmp="$(mktemp "${TMPDIR:-/tmp}/gate-index.XXXXXX")"
@@ -49,7 +50,7 @@ stamp_key() {
     GIT_INDEX_FILE="$tmp" git add -A &&
     tree="$(GIT_INDEX_FILE="$tmp" git write-tree)" || { rm -f "$tmp"; return 1; }
   rm -f "$tmp"
-  printf '%s %s\n' "$tree" "$(rustc -V)"
+  printf '%s %s | %s | RUSTFLAGS=%s\n' "$tree" "$(rustc -V)" "$(cargo -V)" "${RUSTFLAGS:-}"
 }
 
 write_stamp() { # $1 = key taken before the tests ran

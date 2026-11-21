@@ -14,6 +14,10 @@ sha="${2:?usage: scripts/merge-pr <n> <full-head-sha>}"
   exit 64
 }
 
+git fetch --quiet origin main || true
+if git cat-file -e "$sha^{commit}" 2>/dev/null && ! git merge-base --is-ancestor origin/main "$sha"; then
+  echo "merge-pr: warning: $sha does not include the latest origin/main (code PRs should merge main in before the approval run)" >&2
+fi
 gh pr merge "$n" --merge --match-head-commit "$sha"
 echo "merge-pr: merged PR #$n at head $sha"
 

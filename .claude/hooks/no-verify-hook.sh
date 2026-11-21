@@ -2,21 +2,30 @@
 # Claude Code PreToolUse hook (matcher: Bash): refuse git commands that skip the git hooks.
 # Exit 2 = refuse the tool call; the agent sees the message on stderr.
 #
-# Refused, anywhere in a command segment that runs git (commit, push, merge, an alias, ...):
-#   --no-verify, a `core.hooksPath` override, or a `SKIP=` / `PREK_SKIP=` variable (prek skips).
-# Refused on `git commit`: `-n` and any short-flag cluster containing `n` (`-nm`, `-an`).
-# The check is textual, so a quoted message that mentions these flags is refused too: a false
+# This guards against accidental or casual hook skipping; it is not a sandbox. Deliberate
+# evasion is still against CLAUDE.md, and `scripts/gate-pr`/CI are the backstop.
+#
+# The command is normalised first: line continuations joined, quotes and backslashes dropped,
+# lower-cased. Then, if it mentions git, prek or pre-commit at all, it is refused when it has:
+#   `--no-v` (git accepts abbreviations of --no-verify), `core.hooks`/`hooksPath`, `GIT_CONFIG`
+#   (config from the environment), `SKIP=`/`PREK_SKIP=`, `commit-tree`, `.git/hooks`, or
+#   `prek|pre-commit uninstall`;
+# and a segment (split on ; & | newline) that mentions `commit` is refused when it has `-n` or a
+# short-flag cluster containing `n` (`-nm`, `-an`).
+# The check is textual, so a commit message that mentions these flags is refused too: a false
 # refusal is cheaper than a bypass (reword the message, or commit with `-F <file>`).
-# The `permissions.deny` entries in .claude/settings.json stay as a second layer.
+# Malformed JSON is inspected raw, so it fails closed. The `permissions.deny` entries in
+# .claude/settings.json stay as a second layer.
 # Tested by .claude/hooks/no-verify-hook.test.sh. (B4, docs/orchestration-review.md)
 set -euo pipefail
 
 input="$(cat)"
+cmd="$input"
 if command -v jq >/dev/null 2>&1; then
-  cmd="$(printf '%s' "$input" | jq -r '.tool_input.command // empty' 2>/dev/null || true)"
-else
-  # No jq: inspect the raw JSON. Coarser, but it still errs on the side of refusing.
-  cmd="$input"
+  # Valid JSON: the command (possibly empty). Invalid JSON: keep the raw input (fail closed).
+  if parsed="$(printf '%s' "$input" | jq -er '.tool_input.command // ""' 2>/dev/null)"; then
+    cmd="$parsed"
+  fi
 fi
 [[ -z "$cmd" ]] && exit 0
 
@@ -26,24 +35,26 @@ refuse() {
   exit 2
 }
 
-# Join line continuations, split into command segments on ; & | and newlines, then look at
-# each segment on its own.
 continuation=$'\\\n'
 cmd="${cmd//"$continuation"/ }"
-segments="$(printf '%s\n' "$cmd" | tr ';&|' '\n\n\n')"
+flat="$(printf '%s' "$cmd" | tr -d "\"'\\\\" | tr '[:upper:]' '[:lower:]')"
+
+[[ "$flat" =~ (^|[^a-z0-9_.-])(git|prek|pre-commit)([^a-z0-9_-]|$) ]] || exit 0
+
+[[ "$flat" == *--no-v* ]] && refuse "--no-verify (or an abbreviation of it)"
+[[ "$flat" == *core.hooks* || "$flat" == *hookspath* ]] && refuse "core.hooksPath override"
+[[ "$flat" == *git_config* ]] && refuse "git config from the environment (GIT_CONFIG_*)"
+[[ "$flat" =~ (^|[^a-z0-9_])(prek_)?skip= ]] && refuse "SKIP= skips hooks"
+[[ "$flat" == *commit-tree* ]] && refuse "git commit-tree (commits without hooks)"
+[[ "$flat" == *.git/hooks* ]] && refuse "touching .git/hooks"
+[[ "$flat" =~ (prek|pre-commit)[[:space:]]+uninstall ]] && refuse "uninstalling the git hooks"
+
+segments="$(printf '%s\n' "$flat" | tr ';&|' '\n\n\n')"
 while IFS= read -r seg; do
-  [[ "$seg" =~ (^|[^A-Za-z0-9_.-])git([[:space:]]|$) ]] || continue
-
-  [[ "$seg" == *--no-verify* ]] && refuse "--no-verify"
-  [[ "$seg" == *[Hh][Oo][Oo][Kk][Ss][Pp][Aa][Tt][Hh]* ]] && refuse "core.hooksPath override"
-  [[ "$seg" =~ (^|[[:space:]])(PREK_)?SKIP= ]] && refuse "SKIP= skips hooks"
-
-  if [[ "$seg" =~ [[:space:]]commit([[:space:]]|$) ]]; then
-    read -r -a words <<<"$seg"
-    for w in "${words[@]}"; do
-      w="${w#[\"\']}"
-      [[ "$w" =~ ^-[A-Za-z]*n[A-Za-z]*$ ]] && refuse "'$w' (-n is --no-verify on git commit)"
-    done
-  fi
+  [[ "$seg" == *commit* ]] || continue
+  read -r -a words <<<"$seg"
+  for w in ${words[@]+"${words[@]}"}; do
+    [[ "$w" =~ ^-[a-z]*n[a-z]*$ ]] && refuse "'$w' (-n is --no-verify on git commit)"
+  done
 done <<<"$segments"
 exit 0

@@ -41,7 +41,8 @@ A change is done only when `scripts/gate test` passes. Never bypass hooks (`--no
 - **Merges**: the manager session is responsible for the code and the PRs. A PR the manager
   approves may be merged without asking the user. Approve only with local `scripts/gate-pr <n> full`
   evidence on the exact head, plus the single approval-time CI run for code PRs (`gate docs` for a
-  docs-only PR; while Actions is down, the local evidence alone suffices, see
+  docs-only PR; above 1,200 Actions minutes in a month, CI runs only for slices with Linux-only
+  tests; while Actions is down, the local evidence alone suffices, see
   `docs/ORCHESTRATION.md#gates`), evidenced findings resolved and every acceptance criterion mapped
   to code + test. Merge that exact head with `scripts/merge-pr <n> <full-sha>`. Still
   escalate to the user: open decisions, API spend, cross-milestone design changes.

@@ -37,5 +37,5 @@ away. The manager owns this file. Leads add questions through the manager, not d
 ## Closed
 | # | Question | Answer | Date |
 |---|---|---|---|
-| Q4 | Block `git commit --no-verify` mechanically? | Yes (orchestration review B4, approved by the user 2026-11-21): a `PreToolUse` hook, `.claude/hooks/no-verify-hook.sh`, refuses `--no-verify`, `core.hooksPath` and `SKIP=` on git commands and `-n` on `git commit`; the deny entries stay | 2026-11-21 |
+| Q4 | Block `git commit --no-verify` mechanically? | Yes (orchestration review B4, approved by the user 2026-11-21): a `PreToolUse` hook, `.claude/hooks/no-verify-hook.sh`, refuses `--no-verify` (and abbreviations), `-n` on `git commit`, and other hook-skipping forms (`core.hooksPath`, `SKIP=`, ...); the deny entries stay | 2026-11-21 |
 | — | Embedding model for M5 | EmbeddingGemma v1 on `candle` (D33) | 2026-11-20 |

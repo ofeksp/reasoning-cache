@@ -25,7 +25,7 @@ else
   echo "main:      head does NOT include the latest origin/main: merge main in before the approval run"
 fi
 
-files="$(git diff --name-only "origin/main...$head")"
+files="$(git diff --name-only --no-renames "origin/main...$head")"
 docs_only=yes
 [[ -z "$files" ]] && docs_only="n/a (no diff against origin/main)"
 while IFS= read -r f; do
@@ -35,9 +35,11 @@ done <<<"$files"
 echo "docs-only: $docs_only (required gate: $([[ $docs_only == yes ]] && echo docs || echo full))"
 
 echo "== Gate evidence for exactly $head"
+echo "(gate-pr comments are posted under the same GitHub account by every agent: they are claims."
+echo " Re-run scripts/gate-pr, or check the local log path in the comment, when in doubt.)"
 gh api "repos/$repo/issues/$n/comments" --paginate \
   --jq ".[] | select(.body | contains(\"**gate-pr:**\") and contains(\"$head\")) |
-        \"gate-pr comment: \" + (.body | split(\"\\n\")[0]) + \" (\" + .html_url + \")\"" ||
+        \"gate-pr comment \" + .created_at + \": \" + (.body | split(\"\\n\")[0]) + \" (\" + .html_url + \")\"" ||
   true
 gh api "repos/$repo/actions/runs?head_sha=$head&per_page=50" \
   --jq '.workflow_runs[] | "CI run \(.id): \(.name) \(.event) \(.status)/\(.conclusion // "-") \(.html_url)"' ||

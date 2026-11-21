@@ -13,21 +13,20 @@ Follow `docs/ORCHESTRATION.md` exactly. Read `CLAUDE.md`, `docs/ARCHITECTURE.md`
    Write each to `docs/slices/<milestone>/<nn>-<name>.md` from the template.
 2. For each ready slice, in its own git worktree and its own branch: spawn the `implementer`
    subagent in the foreground with worktree isolation. A hook guarantees it can't finish unless
-   `scripts/gate test` passes. Push and open the PR (no CI runs on PR pushes). Before the
-   approval request: merge the latest `main` in, run `scripts/gate-pr <n> full` on that head
-   (`docs` for a docs-only PR), and start the single approval-time CI run
-   (`gh workflow run ci.yml --ref <branch>`, see `docs/ORCHESTRATION.md#gates` for the cap and
-   the CI outage). From a worktree, `gh pr checks --watch` is moved to the background after
-   180 s, so wait in short foreground loops
-   (`for i in $(seq 17); do gh pr checks <n> … && break; sleep 10; done`). A `SendMessage`
-   resume of a subagent also runs in the background: wait for its result (poll the branch head
-   the same way) before ending your turn. Then spawn
+   `scripts/gate test` passes. Push and open the PR (no CI runs on PR pushes). A `SendMessage`
+   resume of a subagent runs in the background: wait for its result (poll the branch head in
+   short foreground loops, `for i in $(seq 17); do … && break; sleep 10; done`) before ending
+   your turn. Then spawn
    `reviewer-spec`, `reviewer-rust`,
    `reviewer-tests` (and `reviewer-security` if the slice touches generated-code execution,
    secrets, network, or `unsafe`) in parallel, in one message.
 3. Triage findings: keep only those with evidence. Send them back to the implementer.
    At most 2 review rounds; after that, decide yourself or escalate to the manager.
-   When the gate evidence is on the exact head and findings are resolved, ask the manager to
+   When findings are resolved: merge the latest `main` in, run `scripts/gate-pr <n> full` on
+   that head (`docs` for a docs-only PR), and start the single approval-time CI run
+   (`gh workflow run ci.yml --ref <branch>`; see `docs/ORCHESTRATION.md#gates` for the cap and
+   the CI outage). From a worktree, `gh pr checks --watch` is moved to the background after
+   180 s, so wait for the run with the same short loops. Then ask the manager to
    approve the PR (link, full head SHA, `gate-pr` comment and CI run, acceptance-criteria
    mapping, review outcome). Merge only after the manager approves, with
    `scripts/merge-pr <n> <full-sha>`.

@@ -12,7 +12,9 @@ proposals as written; the amendments override them.
   PR (`workflow_dispatch`) on a head that includes the latest `main`.
 - **B2** a separate code slice (another lead).
 - **B3** applied in #73 (`scripts/pr-check`, `scripts/merge-pr`).
-- **B4** applied in #73 (`.claude/hooks/no-verify-hook.sh`; Q4 closed).
+- **B4** applied in #73 (`.claude/hooks/no-verify-hook.sh`; Q4 closed). Widened after the
+  security review: abbreviations of `--no-verify`, quoted flags, `GIT_CONFIG_*`, `commit-tree`,
+  `.git/hooks`, prek uninstall.
 - **B5** applied in #73, without reserved ranges (A8 dropped).
 - **B6** applied in #73 (`scripts/review-copy`).
 - **B7** applied in #73 (`scripts/ci-usage`).

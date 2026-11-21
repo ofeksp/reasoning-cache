@@ -20,6 +20,16 @@ check() { # expected-exit command
   fi
 }
 
+check_raw() { # expected-exit raw-stdin
+  local want="$1" raw="$2" got
+  set +e
+  printf '%s' "$raw" | "$hook" 2>/dev/null
+  got=$?
+  set -e
+  if [[ "$got" != "$want" ]]; then echo "FAIL (want exit $want, got $got): raw $raw"; fail=1
+  else echo "ok   (exit $got): raw $raw"; fi
+}
+
 # Bypasses: refused (exit 2).
 check 2 'git commit -m x --no-verify'
 check 2 'git commit --no-verify -m x'
@@ -40,6 +50,23 @@ check 2 'git merge --no-verify origin/main'
 check 2 'eval "git commit --no-verify -m x"'
 check 2 $'git commit -m x \\\n  --no-verify'
 check 2 'git -c alias.c="commit --no-verify" c -m x'
+check 2 'git commit --no-verif -m x'
+check 2 'git push --no-ver'
+check 2 'git commit --no-veri"fy" -m x'
+check 2 'git commit "-n" -m x'
+check 2 'git commit -\n -m x'
+check 2 '"git" commit --no-verify -m x'
+check 2 'git -c alias.ci=commit ci -n -m x'
+check 2 'git -c core.hooks"P"ath=/dev/null commit -m x'
+check 2 'h=Path; git -c core.hooks$h=/dev/null commit -m x'
+check 2 'export SKIP=gate-test; git push'
+check 2 'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/x git push'
+check 2 'git update-ref refs/heads/x $(git commit-tree HEAD^{tree} -p HEAD -m x)'
+check 2 'rm .git/hooks/pre-push && git push'
+check 2 'prek uninstall'
+# Malformed JSON is inspected raw (fails closed).
+check_raw 2 '{"tool_input": {"command": "git commit --no-verify" '
+check_raw 0 '{"tool_input": {}}'
 # False refusal on quoted text is accepted: better than a bypass.
 check 2 'git commit -m "mention --no-verify in text"'
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Make a throwaway copy of PR <n>'s head for a reviewer that edits files (mutation testing,
 # PoCs), so nothing it changes can reach the lead's worktree or a push. The copy is a plain
-# `git archive` export with no .git, and cargo uses its own target dir inside it.
+# checkout of every tracked file (via a throwaway index, so `export-ignore` attributes don't
+# drop files) with no .git, and cargo uses its own target dir inside it.
 # (A2/B6 in docs/orchestration-review.md)
 #
 # Usage: scripts/review-copy <n> <agent-name>     prints the copy's path
@@ -20,7 +21,10 @@ dir="${TMPDIR:-/tmp}"
 dir="${dir%/}/review-$agent-$n"
 rm -rf "$dir"
 mkdir -p "$dir"
-git archive "$head" | tar -x -C "$dir"
+index="$(mktemp "${TMPDIR:-/tmp}/review-index.XXXXXX")"
+GIT_INDEX_FILE="$index" git read-tree "$head"
+GIT_INDEX_FILE="$index" git checkout-index --all --prefix="$dir/"
+rm -f "$index"
 printf '%s\n' "$head" >"$dir/.review-head"
 echo "review-copy: PR #$n head $head"
 echo "$dir"

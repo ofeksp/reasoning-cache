@@ -106,16 +106,20 @@ unchanged. Remove this paragraph when CI works again.
 output.
 - `SubagentStop` (implementer): `scripts/gate test`. An agent that is blocked once and stops
   again is let through, to avoid loops.
-- `PreToolUse` (Bash): `.claude/hooks/no-verify-hook.sh` refuses `--no-verify`, a
-  `core.hooksPath` override or `SKIP=` on git commands, and `-n` on `git commit` (B4; tested by
+- `PreToolUse` (Bash): `.claude/hooks/no-verify-hook.sh` refuses git commands that skip the
+  git hooks: `--no-verify` and its abbreviations, `-n` on `git commit`, `core.hooksPath` or
+  `GIT_CONFIG_*` overrides, `SKIP=`, `commit-tree`, touching `.git/hooks`, uninstalling prek
+  (B4, widened past `--no-verify`/`-n` after review; tested by
   `.claude/hooks/no-verify-hook.test.sh`). The check is textual, so a commit message that
-  mentions these flags is refused too; reword it or use `git commit -F <file>`.
+  mentions these is refused too; reword it or use `git commit -F <file>`. It guards against
+  accidents, not deliberate evasion; `scripts/gate-pr` and CI are the backstop.
 - **Pass stamp (B8).** A passing `scripts/gate test` (or higher) writes
   `target/gate-stamp/test` keyed by the working tree's `git write-tree` hash plus `rustc -V`,
+  `cargo -V` and `RUSTFLAGS`,
   if the tree did not change during the run. The pre-push hook skips `gate test` only when
   the pushed commit's tree, the working tree and the stamp all match exactly, and never in CI.
   So implementers don't re-run the gate by hand right before pushing. The stamp is a local
-  convenience: `scripts/gate-pr` and CI are the backstop.
+  convenience and can be forged by hand: `scripts/gate-pr` and CI are the backstop.
 
 ## Roles
 
