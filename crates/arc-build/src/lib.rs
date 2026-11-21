@@ -28,4 +28,4 @@ pub use artifacts::{
 };
 pub use config::{BuilderConfig, ConfigError, Granularity};
 pub use error::{Phase, PhaseError};
-pub use phases::Builder;
+pub use phases::{Builder, MAX_PROBLEMS};

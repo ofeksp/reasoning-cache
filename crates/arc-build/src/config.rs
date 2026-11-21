@@ -1,7 +1,5 @@
 //! [`BuilderConfig`]: B's planning granularity, format retries and the size caps (D8, D37).
 
-use std::fmt;
-
 use serde::{Deserialize, Serialize};
 
 /// How finely Phase 4 splits the computation into functions (§2.2.1 Phase 4). The paper names
@@ -16,16 +14,6 @@ pub enum Granularity {
     Medium,
     /// As few functions as keep the plan clear.
     Coarse,
-}
-
-impl fmt::Display for Granularity {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Granularity::Fine => "fine",
-            Granularity::Medium => "medium",
-            Granularity::Coarse => "coarse",
-        })
-    }
 }
 
 /// Most format retries a config may ask for: each one is a paid B call.
@@ -54,6 +42,10 @@ pub struct BuilderConfig {
     pub max_depth: usize,
     /// Most functions in a Phase 4 plan. Default 32.
     pub max_functions: usize,
+    /// Longest description, input or output description, format example or valid-range note
+    /// in an artifact, in bytes (ids have their own fixed limit, [`crate::validate::MAX_ID_BYTES`]).
+    /// Default 1 KiB.
+    pub max_text_bytes: usize,
 }
 
 impl Default for BuilderConfig {
@@ -67,6 +59,7 @@ impl Default for BuilderConfig {
             max_operations: 64,
             max_depth: 6,
             max_functions: 32,
+            max_text_bytes: 1024,
         }
     }
 }
@@ -99,6 +92,7 @@ impl BuilderConfig {
             ("max_operations", self.max_operations),
             ("max_depth", self.max_depth),
             ("max_functions", self.max_functions),
+            ("max_text_bytes", self.max_text_bytes),
         ];
         if let Some((field, _)) = caps.into_iter().find(|(_, v)| *v == 0) {
             return Err(ConfigError::Zero { field });
@@ -127,13 +121,14 @@ mod tests {
 
     #[test]
     fn invalid_config_rejected() {
-        let fields: [(&str, fn(&mut BuilderConfig)); 6] = [
+        let fields: [(&str, fn(&mut BuilderConfig)); 7] = [
             ("max_query_bytes", |c| c.max_query_bytes = 0),
             ("max_transcript_bytes", |c| c.max_transcript_bytes = 0),
             ("max_reply_bytes", |c| c.max_reply_bytes = 0),
             ("max_operations", |c| c.max_operations = 0),
             ("max_depth", |c| c.max_depth = 0),
             ("max_functions", |c| c.max_functions = 0),
+            ("max_text_bytes", |c| c.max_text_bytes = 0),
         ];
         for (field, zero) in fields {
             let mut c = BuilderConfig::default();

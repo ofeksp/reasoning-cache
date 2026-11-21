@@ -264,6 +264,8 @@ async fn request_uses_builder_role() {
     for i in [0, 1] {
         assert!(data_section(&texts(&reqs[i])[0].1).contains("QUERY-SENTINEL"));
     }
+    // Phase 2 also gets the Phase 1 isolation.
+    assert!(data_section(&texts(&reqs[1])[0].1).contains("\"expected_output\""));
 }
 
 #[tokio::test]
@@ -626,4 +628,294 @@ async fn invalid_config_is_rejected_by_new() {
     let mut cfg = BuilderConfig::default();
     cfg.max_depth = 0;
     assert!(Builder::new(client, cfg).is_err());
+}
+
+// ---- round 1 ----
+
+fn raw_body(model: &str, stop: &str, content: &Value) -> String {
+    json!({
+        "id": "msg_test", "type": "message", "role": "assistant", "model": model,
+        "content": content, "stop_reason": stop,
+        "usage": {"input_tokens": 100, "output_tokens": 50},
+    })
+    .to_string()
+}
+
+async fn isolate_once(reply: &str) -> Result<Isolation, PhaseError> {
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[reply]);
+    builder(&fake, retries(0)).isolate(QUERY, TRANSCRIPT).await
+}
+
+#[tokio::test]
+async fn code_fence_inside_json_string_is_kept() {
+    let with_fence = r#"{"input": "Run ```ls``` and count the files.", "expected_output": "7"}"#;
+    for reply in [fenced(with_fence), with_fence.to_owned()] {
+        let got = isolate_once(&reply).await.unwrap();
+        assert_eq!(got.input, "Run ```ls``` and count the files.");
+    }
+    let tagged_in_string = r#"{"input": "see ```json here", "expected_output": "7"}"#;
+    assert_eq!(
+        isolate_once(tagged_in_string)
+            .await
+            .unwrap()
+            .expected_output,
+        "7"
+    );
+    // An untagged fence holding the object is accepted too.
+    let untagged = format!("```\n{ISO}\n```");
+    assert_eq!(isolate_once(&untagged).await.unwrap(), iso());
+    // Braces in prose around the block are not JSON.
+    let prose = format!(
+        "Slots look like {{{{1}}}}.\n{}\nSee {{{{2}}}}.",
+        fenced(ISO)
+    );
+    assert_eq!(isolate_once(&prose).await.unwrap(), iso());
+}
+
+#[tokio::test]
+async fn any_second_json_is_invalid() {
+    let other = r#"{"input": "something else", "expected_output": "999"}"#;
+    let cases = [
+        format!("```json\n{ISO}\n```\nActually, corrected:\n```\n{other}\n```"),
+        format!("{other}\n\n```json\n{ISO}\n```"),
+        format!("```json\n{ISO}\n```\nor {other}"),
+    ];
+    for reply in cases {
+        let err = isolate_once(&reply).await.unwrap_err();
+        invalid(err, Phase::Isolation, 1, "more than one JSON block");
+    }
+    let err = isolate_once(&format!("```rust\n{ISO}\n```"))
+        .await
+        .unwrap_err();
+    invalid(err, Phase::Isolation, 1, "tagged \"rust\"");
+    let err = isolate_once(&format!("```json\n{ISO} {ISO}\n```"))
+        .await
+        .unwrap_err();
+    invalid(err, Phase::Isolation, 1, "exactly one JSON object");
+}
+
+#[tokio::test]
+async fn positional_arrays_are_invalid() {
+    let err = isolate_once(r#"["the input", "7"]"#).await.unwrap_err();
+    invalid(err, Phase::Isolation, 1, "must be a JSON object");
+    let err = isolate_once(&fenced(r#"["the input", "7"]"#))
+        .await
+        .unwrap_err();
+    invalid(err, Phase::Isolation, 1, "must be a JSON object");
+
+    let fake = Arc::new(FakeTransport::new());
+    script(
+        &fake,
+        &[r#"{"operations": [["o1", "add them", [], [], true]]}"#],
+    );
+    let err = builder(&fake, retries(0))
+        .decompose(QUERY, TRANSCRIPT, &iso())
+        .await
+        .unwrap_err();
+    invalid(
+        err,
+        Phase::Decomposition,
+        1,
+        "operations[0] must be a JSON object",
+    );
+
+    // A parameter's free-form `value` may hold arrays of anything.
+    let fake = Arc::new(FakeTransport::new());
+    let list = PARAMS.replacen(r#""value": 3"#, r#""value": {"children": [[1, 2]]}"#, 1);
+    script(&fake, &[&list]);
+    builder(&fake, retries(0))
+        .recognize_parameters(&iso(), &decomp())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn empty_reply_is_reasked_with_a_placeholder_turn() {
+    let fake = Arc::new(FakeTransport::new());
+    fake.push_raw(raw_body("claude-opus-5-5", "end_turn", &json!([])));
+    script(&fake, &[ISO]);
+    builder(&fake, retries(1))
+        .isolate(QUERY, TRANSCRIPT)
+        .await
+        .unwrap();
+    let second = texts(&fake.requests()[1]);
+    assert_eq!(second[1], (MessageRole::Assistant, EMPTY_REPLY.to_owned()));
+    assert!(second[2].1.contains("no JSON artifact"), "{}", second[2].1);
+}
+
+/// A decomposition reply with `n` operations whose ids are all invalid.
+fn many_bad_ops(n: usize, id: &str) -> String {
+    let ops: Vec<String> = (0..n)
+        .map(|_| {
+            format!(
+                r#"{{"id":"{id}","description":"d","inputs":[],"children":[],"reusable":false}}"#
+            )
+        })
+        .collect();
+    format!(r#"{{"operations":[{}]}}"#, ops.join(","))
+}
+
+#[tokio::test]
+async fn problem_list_is_capped_in_count() {
+    let fake = Arc::new(FakeTransport::new());
+    let bad = many_bad_ops(50, "BAD");
+    script(&fake, &[&bad, &bad]);
+    let err = builder(&fake, retries(1))
+        .decompose(QUERY, TRANSCRIPT, &iso())
+        .await
+        .unwrap_err();
+    let reask = texts(&fake.requests()[1]).remove(2).1;
+    assert_eq!(reask.matches("\n- ").count(), MAX_PROBLEMS + 1, "{reask}");
+    assert!(reask.contains("… and 30 more problems"), "{reask}");
+    match err {
+        PhaseError::Invalid { problems, .. } => {
+            assert_eq!(problems.len(), MAX_PROBLEMS + 1);
+            assert_eq!(problems[MAX_PROBLEMS], "… and 30 more problems");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn problem_list_is_capped_in_bytes() {
+    let mut cfg = retries(1);
+    cfg.max_reply_bytes = 700;
+    // 8 operations, two problems each (bad id, blank description): a ~590-byte reply whose
+    // 16 problems take ~900 bytes, so the byte cap binds before the count cap.
+    let op = r#"{"id":"B","description":" ","inputs":[],"children":[],"reusable":false}"#;
+    let bad = format!(r#"{{"operations":[{}]}}"#, [op; 8].join(","));
+    assert!(bad.len() <= 700);
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[&bad, &bad]);
+    let err = builder(&fake, cfg)
+        .decompose(QUERY, TRANSCRIPT, &iso())
+        .await
+        .unwrap_err();
+    let reask = texts(&fake.requests()[1]).remove(2).1;
+    let listed = reask.len() - prompts::reask("").len();
+    assert!(listed <= 700 + 40, "{listed}: {reask}");
+    let PhaseError::Invalid { problems, .. } = err else {
+        panic!("expected Invalid")
+    };
+    let kept: usize = problems[..problems.len() - 1].iter().map(String::len).sum();
+    assert!(kept <= 700, "{kept}");
+    assert!(problems.len() < 16, "{problems:?}");
+    assert!(
+        problems.last().unwrap().contains("more problems"),
+        "{problems:?}"
+    );
+}
+
+#[tokio::test]
+async fn earlier_artifacts_are_checked_in_every_phase() {
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[DECOMP, PARAMS, PLAN]);
+    let b = builder(&fake, retries(0));
+    let bad_iso = Isolation {
+        input: String::new(),
+        expected_output: "7".into(),
+    };
+    let err = b.decompose(QUERY, TRANSCRIPT, &bad_iso).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PhaseError::InvalidInput {
+                phase: Phase::Decomposition,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    let err = b
+        .recognize_parameters(&bad_iso, &decomp())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PhaseError::InvalidInput {
+                phase: Phase::Parameters,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    let empty = Decomposition { operations: vec![] };
+    let err = b
+        .plan(TRANSCRIPT, &empty, &params(), &[])
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("decomposition: the decomposition has no operations"),
+        "{err}"
+    );
+    let tools = [ToolDescription {
+        name: "big".into(),
+        description: "x".repeat(BuilderConfig::default().max_reply_bytes),
+    }];
+    let err = b
+        .plan(TRANSCRIPT, &decomp(), &params(), &tools)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, PhaseError::InputTooLarge { what: "tools", .. }),
+        "{err:?}"
+    );
+    assert_eq!(fake.calls(), 0);
+}
+
+#[tokio::test]
+async fn refusal_ends_the_phase_without_another_call() {
+    let fake = Arc::new(FakeTransport::new());
+    fake.push_raw(raw_body(
+        "claude-opus-5-5",
+        "refusal",
+        &json!([{"type": "text", "text": ""}]),
+    ));
+    script(&fake, &[ISO, ISO]);
+    let err = builder(&fake, retries(2))
+        .isolate(QUERY, TRANSCRIPT)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PhaseError::Llm {
+                source: LlmError::Refused { .. },
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(fake.calls(), 1);
+}
+
+#[tokio::test]
+async fn run_stopped_ends_the_phase_without_another_call() {
+    let fake = Arc::new(FakeTransport::new());
+    // A reply from a model the price table does not know is flagged, which stops the run.
+    fake.push_raw(raw_body(
+        "claude-mystery-1",
+        "end_turn",
+        &json!([{"type": "text", "text": ISO}]),
+    ));
+    script(&fake, &[ISO, ISO]);
+    let dir = tempfile::tempdir().unwrap();
+    let b = paid_builder(&fake, &dir, 50_000_000);
+    let first = b.isolate(QUERY, TRANSCRIPT).await.unwrap_err();
+    assert!(matches!(first, PhaseError::Llm { .. }), "{first:?}");
+    let err = b.isolate(QUERY, TRANSCRIPT).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PhaseError::Llm {
+                source: LlmError::RunStopped { .. },
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(fake.calls(), 1);
 }

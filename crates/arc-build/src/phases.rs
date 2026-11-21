@@ -16,6 +16,13 @@ use crate::config::{BuilderConfig, ConfigError};
 use crate::error::{Phase, PhaseError};
 use crate::{prompts, validate};
 
+/// Most problems listed in a re-ask or a [`PhaseError`]; the rest are counted in one line.
+pub const MAX_PROBLEMS: usize = 20;
+
+/// What the re-ask echoes as B's turn when its reply had no text (an empty assistant turn is
+/// not a valid request).
+pub(crate) const EMPTY_REPLY: &str = "(empty reply)";
+
 /// Runs B's analysis phases. Every call goes through the shared [`LlmClient`] with
 /// `Role::Builder` and that role's config (model, effort, `max_tokens`; D9), so the budget
 /// guard covers all of them.
@@ -23,13 +30,6 @@ use crate::{prompts, validate};
 pub struct Builder {
     client: Arc<LlmClient>,
     config: BuilderConfig,
-}
-
-/// One phase's request, before it is sent.
-struct Ask<'a> {
-    phase: Phase,
-    task: &'a str,
-    data: Value,
 }
 
 impl Builder {
@@ -74,12 +74,7 @@ impl Builder {
         let phase = Phase::Isolation;
         self.check_texts(phase, query, transcript)?;
         let data = json!({ "query": query, "transcript": transcript });
-        let ask = Ask {
-            phase,
-            task: prompts::ISOLATION,
-            data,
-        };
-        self.run(ask, |iso: Isolation| {
+        self.run(phase, prompts::ISOLATION, &data, |iso: Isolation| {
             let problems = validate::isolation(&iso);
             (iso, problems)
         })
@@ -96,19 +91,10 @@ impl Builder {
     ) -> Result<Decomposition, PhaseError> {
         let phase = Phase::Decomposition;
         self.check_texts(phase, query, transcript)?;
-        self.check_artifact(
-            phase,
-            "isolation",
-            isolation,
-            validate::isolation(isolation),
-        )?;
+        let problems = validate::isolation(isolation);
+        self.check_artifact(phase, "isolation", isolation, problems)?;
         let data = json!({ "query": query, "transcript": transcript, "isolation": isolation });
-        let ask = Ask {
-            phase,
-            task: prompts::DECOMPOSITION,
-            data,
-        };
-        self.run(ask, |d: Decomposition| {
+        self.run(phase, prompts::DECOMPOSITION, &data, |d: Decomposition| {
             let problems = validate::decomposition(&d, &self.config);
             (d, problems)
         })
@@ -123,22 +109,13 @@ impl Builder {
         decomposition: &Decomposition,
     ) -> Result<Parameters, PhaseError> {
         let phase = Phase::Parameters;
-        self.check_artifact(
-            phase,
-            "isolation",
-            isolation,
-            validate::isolation(isolation),
-        )?;
+        let problems = validate::isolation(isolation);
+        self.check_artifact(phase, "isolation", isolation, problems)?;
         let problems = validate::decomposition(decomposition, &self.config);
         self.check_artifact(phase, "decomposition", decomposition, problems)?;
         let data = json!({ "input": isolation.input, "decomposition": decomposition });
-        let ask = Ask {
-            phase,
-            task: prompts::PARAMETERS,
-            data,
-        };
-        self.run(ask, |p: Parameters| {
-            let problems = validate::parameters(&p);
+        self.run(phase, prompts::PARAMETERS, &data, |p: Parameters| {
+            let problems = validate::parameters(&p, &self.config);
             (p, problems)
         })
         .await
@@ -163,7 +140,7 @@ impl Builder {
         )?;
         let problems = validate::decomposition(decomposition, &self.config);
         self.check_artifact(phase, "decomposition", decomposition, problems)?;
-        let problems = validate::parameters(parameters);
+        let problems = validate::parameters(parameters, &self.config);
         self.check_artifact(phase, "parameters", parameters, problems)?;
         self.check_artifact(phase, "tools", tools, Vec::new())?;
         let granularity = self.config.granularity;
@@ -174,12 +151,7 @@ impl Builder {
             "tools": tools,
             "granularity": granularity,
         });
-        let ask = Ask {
-            phase,
-            task: prompts::PLANNING,
-            data,
-        };
-        self.run(ask, |reply: PlanReply| {
+        self.run(phase, prompts::PLANNING, &data, |reply: PlanReply| {
             let plan = reply.at(granularity);
             let problems = validate::plan(&plan, parameters, &self.config);
             (plan, problems)
@@ -228,12 +200,12 @@ impl Builder {
         problems: Vec<String>,
     ) -> Result<(), PhaseError> {
         if !problems.is_empty() {
-            let problems = problems
-                .into_iter()
-                .map(|p| format!("{what}: {p}"))
-                .collect();
+            let problems = problems.into_iter().map(|p| format!("{what}: {p}"));
+            let problems = summarize(problems.collect(), self.config.max_reply_bytes);
             return Err(PhaseError::InvalidInput { phase, problems });
         }
+        // The artifact types hold only strings, numbers, bools and JSON values, so
+        // serialising cannot fail; a failure would still be refused, as too large.
         let len = serde_json::to_string(artifact).map_or(usize::MAX, |s| s.len());
         let cap = self.config.max_reply_bytes;
         if len > cap {
@@ -252,13 +224,14 @@ impl Builder {
     /// its problems. Client errors, truncation and oversized replies end the phase at once.
     async fn run<R: DeserializeOwned, T>(
         &self,
-        ask: Ask<'_>,
+        phase: Phase,
+        task: &str,
+        data: &Value,
         check: impl Fn(R) -> (T, Vec<String>),
     ) -> Result<T, PhaseError> {
-        let Ask { phase, task, data } = ask;
         let role = self.client.roles().get(Role::Builder);
         let system = vec![SystemBlock::text(prompts::system(task))];
-        let mut messages = vec![Message::user(prompts::data_message(&data))];
+        let mut messages = vec![Message::user(prompts::data_message(data))];
         let max_attempts = 1 + self.config.max_format_retries;
         let mut attempts = 0;
         loop {
@@ -290,6 +263,7 @@ impl Builder {
                 }
                 Err(problem) => vec![problem],
             };
+            let problems = summarize(problems, cap);
             if attempts >= max_attempts {
                 return Err(PhaseError::Invalid {
                     phase,
@@ -297,67 +271,157 @@ impl Builder {
                     problems,
                 });
             }
-            let listed = cap_bytes(
-                format!("- {}\n", problems.join("\n- ")),
-                self.config.max_reply_bytes,
-            );
-            messages.push(Message {
-                role: MessageRole::Assistant,
-                content: resp
-                    .content
+            let content = if text.trim().is_empty() {
+                vec![text_block(EMPTY_REPLY.to_owned())]
+            } else {
+                resp.content
                     .into_iter()
                     .map(ContentBlock::into_input)
-                    .collect(),
+                    .collect()
+            };
+            messages.push(Message {
+                role: MessageRole::Assistant,
+                content,
             });
+            let listed = format!("- {}\n", problems.join("\n- "));
             messages.push(Message {
                 role: MessageRole::User,
-                content: vec![InputBlock::Text {
-                    text: prompts::reask(&listed),
-                    cache_control: None,
-                }],
+                content: vec![text_block(prompts::reask(&listed))],
             });
         }
     }
 }
 
-/// The one JSON artifact in `text`: the content of its only ```` ```json ```` block, or else
-/// the whole (trimmed) text. Unknown or missing fields and wrong types are serde errors.
-fn parse_artifact<R: DeserializeOwned>(text: &str) -> Result<R, String> {
-    const FENCE: &str = "```json";
-    let json = match text.match_indices(FENCE).count() {
-        0 => text.trim(),
-        1 => {
-            let start = text.find(FENCE).map_or(0, |i| i + FENCE.len());
-            let rest = &text[start..];
-            let end = rest
-                .find("```")
-                .ok_or_else(|| "unclosed ```json block".to_owned())?;
-            rest[..end].trim()
-        }
-        n => {
-            return Err(format!(
-                "more than one ```json block ({n}); write exactly one"
-            ));
-        }
-    };
-    if json.is_empty() || !(json.starts_with('{') || json.starts_with('[')) {
-        return Err(
-            "no JSON artifact found: reply with one JSON object in a ```json block".to_owned(),
-        );
+fn text_block(text: String) -> InputBlock {
+    InputBlock::Text {
+        text,
+        cache_control: None,
     }
-    serde_json::from_str(json).map_err(|e| format!("the JSON artifact does not match: {e}"))
 }
 
-/// `s` cut to at most `cap` bytes on a char boundary.
-fn cap_bytes(mut s: String, cap: usize) -> String {
-    if s.len() > cap {
-        let mut end = cap;
-        while !s.is_char_boundary(end) {
-            end -= 1;
+/// At most [`MAX_PROBLEMS`] problems (then one line counting the rest), together at most
+/// `cap` bytes as listed: a problem that would cross the cap is dropped and counted.
+fn summarize(problems: Vec<String>, cap: usize) -> Vec<String> {
+    let total = problems.len();
+    let mut kept = Vec::new();
+    let mut bytes = 0;
+    for p in problems.into_iter().take(MAX_PROBLEMS) {
+        // Each listed line also carries "- " and a newline.
+        if bytes + p.len() + 3 > cap {
+            break;
         }
-        s.truncate(end);
+        bytes += p.len() + 3;
+        kept.push(p);
     }
-    s
+    if kept.is_empty() && total > 0 {
+        kept.push(format!("(a problem message over {cap} bytes was omitted)"));
+        return kept;
+    }
+    if kept.len() < total {
+        kept.push(format!("… and {} more problems", total - kept.len()));
+    }
+    kept
+}
+
+const NO_JSON: &str = "no JSON artifact found: reply with one JSON object in a ```json block";
+const MORE_THAN_ONE: &str =
+    "more than one JSON block: write exactly one ```json block and no other JSON";
+
+/// The one JSON artifact in `text`, then deserialised: the whole (trimmed) reply if it is a
+/// JSON object, else the object in its only fenced block (tagged `json` or untagged). The
+/// block's end is found by parsing, so a ```` ``` ```` inside a JSON string does not end it.
+/// Rejected: no JSON; a second block or JSON next to the block; arrays where an artifact
+/// object is expected (serde would read them as positional structs); unknown or missing
+/// fields and wrong types.
+fn parse_artifact<R: DeserializeOwned>(text: &str) -> Result<R, String> {
+    let value = extract_json(text)?;
+    if let Some(problem) = positional(&value) {
+        return Err(problem);
+    }
+    serde_json::from_value(value).map_err(|e| format!("the JSON artifact does not match: {e}"))
+}
+
+fn extract_json(text: &str) -> Result<Value, String> {
+    const FENCE: &str = "```";
+    let does_not_match = |e: serde_json::Error| format!("the JSON artifact does not match: {e}");
+    let whole = text.trim();
+    let Some(open) = text.find(FENCE) else {
+        return match whole.chars().next() {
+            Some('{') => serde_json::from_str(whole).map_err(does_not_match),
+            Some('[') => Err("the artifact must be a JSON object, not an array".to_owned()),
+            _ => Err(NO_JSON.to_owned()),
+        };
+    };
+    if whole.starts_with('{')
+        && let Ok(value @ Value::Object(_)) = serde_json::from_str(whole)
+    {
+        return Ok(value);
+    }
+    if looks_like_json(&text[..open]) {
+        return Err(MORE_THAN_ONE.to_owned());
+    }
+    let after = &text[open + FENCE.len()..];
+    let tag_len = after.find(char::is_whitespace).unwrap_or(after.len());
+    let tag = &after[..tag_len];
+    if !matches!(tag, "json" | "") {
+        return Err(format!(
+            "the fenced block is tagged {tag:?}: write one ```json block"
+        ));
+    }
+    let body = &after[tag_len..];
+    let mut stream = serde_json::Deserializer::from_str(body).into_iter::<Value>();
+    let value = match stream.next() {
+        None => return Err("the ```json block is empty".to_owned()),
+        Some(Err(e)) if e.is_eof() => return Err("unclosed ```json block".to_owned()),
+        Some(Err(e)) => return Err(does_not_match(e)),
+        Some(Ok(value)) => value,
+    };
+    let rest = body[stream.byte_offset()..].trim_start();
+    let Some(tail) = rest.strip_prefix(FENCE) else {
+        return Err(
+            "the ```json block must hold exactly one JSON object and then close with ```"
+                .to_owned(),
+        );
+    };
+    if tail.contains(FENCE) || looks_like_json(tail) {
+        return Err(MORE_THAN_ONE.to_owned());
+    }
+    if !value.is_object() {
+        return Err("the artifact must be a JSON object".to_owned());
+    }
+    Ok(value)
+}
+
+/// Whether `s` has a `{` that opens a JSON object (followed by `"` or `}`), so prose such as
+/// `{{1}}` does not count.
+fn looks_like_json(s: &str) -> bool {
+    s.match_indices('{')
+        .any(|(i, _)| s[i + 1..].trim_start().starts_with(['"', '}']))
+}
+
+/// Fields whose elements are artifact structs (operations, parameters, functions).
+const STRUCT_LISTS: [&str; 4] = ["operations", "children", "parameters", "functions"];
+
+/// A problem if an artifact struct is written as an array (positional form). Parameter
+/// `value`s are free JSON and are not visited. Recursion is bounded by `serde_json`'s nesting
+/// limit (128), which the value already passed.
+fn positional(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(map) => map.iter().find_map(|(key, child)| {
+            if key == "value" {
+                return None;
+            }
+            if STRUCT_LISTS.contains(&key.as_str())
+                && let Value::Array(items) = child
+                && let Some(i) = items.iter().position(|e| !e.is_object())
+            {
+                return Some(format!("{key}[{i}] must be a JSON object"));
+            }
+            positional(child)
+        }),
+        Value::Array(items) => items.iter().find_map(positional),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

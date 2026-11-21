@@ -13,6 +13,10 @@ fn cfg() -> BuilderConfig {
     BuilderConfig::default()
 }
 
+fn check_params(p: &Parameters) -> Vec<String> {
+    parameters(p, &cfg())
+}
+
 /// Exactly one problem, and it mentions every `needles` (the offending id/slot/...).
 #[track_caller]
 fn one_problem(problems: &[String], needles: &[&str]) {
@@ -91,7 +95,10 @@ fn decomposition_rejects_duplicate_ids_across_levels() {
 #[test]
 fn decomposition_rejects_blank_id() {
     let d = decomp(vec![op(" ", vec![])]);
-    one_problem(&decomposition(&d, &cfg()), &["empty id"]);
+    one_problem(
+        &decomposition(&d, &cfg()),
+        &["operation id \" \" is not of the form"],
+    );
 }
 
 #[test]
@@ -147,11 +154,11 @@ fn two() -> Vec<Parameter> {
 #[test]
 fn parameters_valid_including_repeated_slot() {
     assert_eq!(
-        parameters(&params("Ann picks {{1}} then {{2}} apples.", two())),
+        check_params(&params("Ann picks {{1}} then {{2}} apples.", two())),
         NONE
     );
     assert_eq!(
-        parameters(&params("{{1}} and {{2}}, total of {{1}}+{{2}}", two())),
+        check_params(&params("{{1}} and {{2}}, total of {{1}}+{{2}}", two())),
         NONE
     );
 }
@@ -159,7 +166,7 @@ fn parameters_valid_including_repeated_slot() {
 #[test]
 fn parameters_reject_missing_slot() {
     one_problem(
-        &parameters(&params("Ann picks {{1}} apples.", two())),
+        &check_params(&params("Ann picks {{1}} apples.", two())),
         &["{{2}}", "missing"],
     );
 }
@@ -167,10 +174,13 @@ fn parameters_reject_missing_slot() {
 #[test]
 fn parameters_reject_slot_out_of_range() {
     one_problem(
-        &parameters(&params("{{1}} {{2}} {{3}}", two())),
+        &check_params(&params("{{1}} {{2}} {{3}}", two())),
         &["{{3}}", "1..=2"],
     );
-    one_problem(&parameters(&params("{{0}} {{1}} {{2}}", two())), &["{{0}}"]);
+    one_problem(
+        &check_params(&params("{{0}} {{1}} {{2}}", two())),
+        &["{{0}}", "outside"],
+    );
 }
 
 #[test]
@@ -184,7 +194,7 @@ fn parameters_reject_malformed_slot() {
         "{{99999999999999999999999}}",
     ] {
         let t = format!("{{{{1}}}} {{{{2}}}} {bad}");
-        let p = parameters(&params(&t, two()));
+        let p = check_params(&params(&t, two()));
         assert_eq!(p.len(), 1, "{bad}: {p:?}");
         assert!(p[0].contains("malformed"), "{bad}: {p:?}");
     }
@@ -193,21 +203,24 @@ fn parameters_reject_malformed_slot() {
 #[test]
 fn parameters_reject_stray_closing_braces() {
     one_problem(
-        &parameters(&params("{{1}} {{2}} oops }}", two())),
+        &check_params(&params("{{1}} {{2}} oops }}", two())),
         &["stray", "}}"],
     );
 }
 
 #[test]
 fn parameters_reject_zero_parameters() {
-    one_problem(&parameters(&params("no slots", vec![])), &["no parameters"]);
+    one_problem(
+        &check_params(&params("no slots", vec![])),
+        &["no parameters"],
+    );
 }
 
 #[test]
 fn parameters_reject_duplicate_descriptions() {
     let ps = vec![param("apples", json!(3)), param("apples", json!(4))];
     one_problem(
-        &parameters(&params("{{1}} {{2}}", ps)),
+        &check_params(&params("{{1}} {{2}}", ps)),
         &["duplicate", "\"apples\""],
     );
 }
@@ -216,7 +229,7 @@ fn parameters_reject_duplicate_descriptions() {
 fn parameters_reject_empty_description() {
     let ps = vec![param("apples", json!(3)), param(" ", json!(4))];
     one_problem(
-        &parameters(&params("{{1}} {{2}}", ps)),
+        &check_params(&params("{{1}} {{2}}", ps)),
         &["{{2}}", "description"],
     );
 }
@@ -226,7 +239,7 @@ fn parameters_reject_empty_format_example() {
     let mut ps = two();
     ps[0].format_example = String::new();
     one_problem(
-        &parameters(&params("{{1}} {{2}}", ps)),
+        &check_params(&params("{{1}} {{2}}", ps)),
         &["{{1}}", "format_example"],
     );
 }
@@ -448,4 +461,232 @@ fn plan_ignores_non_scalar_and_empty_values() {
 fn plan_rejects_empty_plan() {
     let p = plan_of(vec![], &[], "root");
     plan_problem(&p, &["no functions"]);
+}
+
+// ---- round 1: numerals, ids, text, calls ----
+
+fn one_param(value: Value) -> Parameters {
+    params("{{1}}", vec![param("the price", value)])
+}
+
+fn plan_with_desc(desc: &str) -> Plan {
+    let mut p = good_plan();
+    p.functions[1].description = desc.into();
+    p
+}
+
+#[test]
+fn numeric_value_matches_however_written() {
+    let cases: [(Value, &[&str]); 4] = [
+        (
+            json!(2.5),
+            &[
+                "multiply the count by 2.50 dollars",
+                "pay $2.50 each",
+                "use 2.5",
+            ],
+        ),
+        (
+            json!(1000),
+            &[
+                "round 1000 up",
+                "round 1,000 up",
+                "cap at 1000.0",
+                "cap at 1000.00.",
+            ],
+        ),
+        (json!(1000.0), &["round 1000 up", "over 1,000"]),
+        (json!(-3), &["add -3 to it"]),
+    ];
+    for (value, descs) in cases {
+        let ps = one_param(value.clone());
+        for d in descs {
+            let problems = plan(&plan_with_desc(d), &ps, &cfg());
+            assert_eq!(problems.len(), 1, "{value} in {d:?}: {problems:?}");
+            assert!(problems[0].contains("the price"), "{problems:?}");
+        }
+    }
+}
+
+#[test]
+fn numeric_value_does_not_match_other_numbers() {
+    let cases: [(Value, &[&str]); 3] = [
+        (
+            json!(2),
+            &[
+                "compute 12 sums",
+                "take 2.5",
+                "take 1.2",
+                "x2",
+                "the 2nd",
+                "2,000 items",
+            ],
+        ),
+        (
+            json!(1000),
+            &["10000 items", "1,0000 items", "100.0", "v1000"],
+        ),
+        (json!(2.5), &["take 2.55", "take 12.5", "take 2,5"]),
+    ];
+    for (value, descs) in cases {
+        let ps = one_param(value.clone());
+        for d in descs {
+            assert_eq!(
+                plan(&plan_with_desc(d), &ps, &cfg()),
+                NONE,
+                "{value} in {d:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn string_value_overlapping_occurrence_is_found() {
+    let ps = one_param(json!("2 2"));
+    assert_eq!(plan(&plan_with_desc("x2 2 2"), &ps, &cfg()).len(), 1);
+}
+
+#[test]
+fn ids_must_be_lowercase_identifiers() {
+    for bad in [
+        "Root",
+        "a b",
+        "../x",
+        "1a",
+        "a-b",
+        "a.b",
+        "",
+        "\u{e9}t\u{e9}",
+    ] {
+        let d = decomp(vec![op(bad, vec![])]);
+        one_problem(
+            &decomposition(&d, &cfg()),
+            &["operation id", "is not of the form"],
+        );
+        let mut p = good_plan();
+        p.functions[1].id = bad.into();
+        plan_problem(&p, &["function id", "is not of the form"]);
+    }
+    let long = "a".repeat(MAX_ID_BYTES + 1);
+    one_problem(
+        &decomposition(&decomp(vec![op(&long, vec![])]), &cfg()),
+        &["is not of the form"],
+    );
+    let ok = "a".repeat(MAX_ID_BYTES);
+    assert_eq!(
+        decomposition(&decomp(vec![op(&ok, vec![]), op("o_1", vec![])]), &cfg()),
+        NONE
+    );
+}
+
+#[test]
+fn texts_reject_control_and_format_characters() {
+    for bad in [
+        "add\u{202E} counts",
+        "add\ncounts",
+        "add\u{0}counts",
+        "add\u{200B}counts",
+    ] {
+        let mut o = op("a", vec![]);
+        o.description = bad.into();
+        one_problem(
+            &decomposition(&decomp(vec![o.clone()]), &cfg()),
+            &["\"a\": description", "U+"],
+        );
+        o.description = "ok".into();
+        o.inputs = vec![bad.into()];
+        one_problem(&decomposition(&decomp(vec![o]), &cfg()), &["input", "U+"]);
+
+        let mut ps = two();
+        ps[1].description = bad.into();
+        one_problem(
+            &check_params(&params("{{1}} {{2}}", ps)),
+            &["{{2}} description", "U+"],
+        );
+        let mut ps = two();
+        ps[0].valid_range = bad.into();
+        one_problem(
+            &check_params(&params("{{1}} {{2}}", ps)),
+            &["{{1}} valid_range", "U+"],
+        );
+
+        let mut p = good_plan();
+        p.functions[1].description = bad.into();
+        plan_problem(&p, &["\"add\": description", "U+"]);
+        let mut p = good_plan();
+        p.functions[1].outputs = vec![bad.into()];
+        plan_problem(&p, &["\"add\": output", "U+"]);
+        let mut p = good_plan();
+        p.functions[1].inputs = vec![bad.into()];
+        plan_problem(&p, &["\"add\": input", "U+"]);
+    }
+}
+
+#[test]
+fn texts_have_a_byte_cap() {
+    let mut c = cfg();
+    c.max_text_bytes = 10;
+    let mut o = op("a", vec![]);
+    o.description = "x".repeat(10);
+    assert_eq!(decomposition(&decomp(vec![o.clone()]), &c), NONE);
+    o.description = "x".repeat(11);
+    one_problem(
+        &decomposition(&decomp(vec![o]), &c),
+        &["11 bytes", "cap of 10"],
+    );
+    let mut ps = two();
+    ps[0].format_example = "x".repeat(11);
+    ps[0].description = "apples".into();
+    ps[0].valid_range = String::new();
+    ps[1].description = "pears".into();
+    ps[1].valid_range = String::new();
+    one_problem(
+        &parameters(&params("{{1}} {{2}}", ps), &c),
+        &["format_example", "11 bytes"],
+    );
+    let mut p = good_plan();
+    for f in &mut p.functions {
+        f.description = f.id.clone();
+        f.inputs = vec![];
+        f.outputs = vec!["y".repeat(11)];
+    }
+    assert_eq!(plan(&p, &p2(), &c).len(), 3);
+}
+
+#[test]
+fn plan_rejects_duplicate_callee() {
+    let mut p = good_plan();
+    p.functions[0].calls = vec!["add".into(), "mul".into(), "add".into()];
+    one_problem(
+        &plan(&p, &p2(), &cfg()),
+        &["\"root\" calls \"add\" more than once"],
+    );
+}
+
+#[test]
+fn plan_reports_cycle_away_from_the_first_function() {
+    let p = plan_of(
+        vec![
+            func("leaf", "count leaves", &[]),
+            func("root", "compute the total", &["a", "leaf"]),
+            func("a", "step a", &["b"]),
+            func("b", "step b", &["a"]),
+        ],
+        &["leaf", "a", "b", "root"],
+        "root",
+    );
+    plan_problem(&p, &["call cycle"]);
+}
+
+#[test]
+fn blank_descriptions_are_rejected() {
+    let mut o = op("a", vec![]);
+    o.description = " ".into();
+    one_problem(
+        &decomposition(&decomp(vec![o]), &cfg()),
+        &["\"a\": description is empty"],
+    );
+    let mut p = good_plan();
+    p.functions[1].description = String::new();
+    plan_problem(&p, &["\"add\": description is empty"]);
 }
