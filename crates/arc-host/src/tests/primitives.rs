@@ -873,7 +873,56 @@ fn primitives_convert_error_messages_are_cut_to_the_text_limit() {
     config.max_text_bytes = 16;
     let mut s = state(&config, &Arc::new(FakePrimitives::new()));
     match wit_err(s.convert(j(&json!("abc")), st("integer"))) {
-        WitError::InvalidJson(m) => assert_eq!(m, "cannot convert t"),
+        WitError::InvalidJson(m) => assert_eq!(m, "not a numeric st"),
         other => panic!("expected invalid-json, got {other:?}"),
+    }
+}
+
+// Review round 2 (PR #60).
+
+#[test]
+fn primitives_exhausted_returned_bytes_skips_the_call() {
+    let mut config = HostConfig::default();
+    config.max_returned_bytes = 10;
+    let fake = Arc::new(FakePrimitives::new());
+    fake.push_lm(Ok(st("x")))
+        .push_extract(Ok(st("1")))
+        .push_smart_convert(Ok(st("1")))
+        .push_invoke_tool(Ok(st("1")));
+    let mut s = state(&config, &fake);
+    // `"abcdefgh"` is exactly 10 bytes: the budget is now used up.
+    assert_eq!(
+        s.convert(j(&json!("abcdefgh")), st("string"))
+            .unwrap()
+            .unwrap(),
+        r#""abcdefgh""#
+    );
+    let limit = |e: WitError| matches!(e, WitError::Limit(_));
+    assert!(limit(wit_err(s.lm(st("p")))), "lm");
+    assert!(limit(wit_err(s.extract(st("t"), st("d")))), "extract");
+    assert!(
+        limit(wit_err(s.smart_convert(j(&json!("x")), st("integer")))),
+        "smart-convert"
+    );
+    assert!(
+        limit(wit_err(s.invoke_tool(st("t"), st("{}")))),
+        "invoke-tool"
+    );
+    assert!(fake.calls().is_empty(), "no call was made");
+}
+
+#[test]
+fn primitives_lm_text_limit_message_names_text() {
+    let mut config = HostConfig::default();
+    config.max_returned_bytes = 4;
+    let fake = Arc::new(FakePrimitives::new());
+    fake.push_lm(Ok(st("12345")));
+    let mut s = state(&config, &fake);
+    match wit_err(s.lm(st("p"))) {
+        WitError::Limit(m) => {
+            assert!(m.contains("lm text"), "{m}");
+            assert!(!m.contains("JSON"), "{m}");
+        }
+        other => panic!("expected limit, got {other:?}"),
     }
 }

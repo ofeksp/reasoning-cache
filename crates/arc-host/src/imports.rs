@@ -704,7 +704,14 @@ impl Host for HostState {
             s.text_limit("prompt", &prompt)?;
             let text = s.call_primitive(|p| p.lm(&prompt))?;
             let text = truncate_text(text, s.config.max_text_bytes);
-            s.charge_returned(text.len())?;
+            s.charge_returned(text.len()).map_err(|_| {
+                WitError::Limit(format!(
+                    "this invocation would return {} more bytes of lm text, over the \
+                     returned-bytes limit of {}",
+                    text.len(),
+                    s.config.max_returned_bytes
+                ))
+            })?;
             Ok(text)
         }))
     }
@@ -741,7 +748,7 @@ impl Host for HostState {
                     "convert targets are integer, number, string and boolean".into(),
                 )),
                 Err(ConvertError::Failed(why)) => Err(WitError::InvalidJson(truncate_text(
-                    format!("cannot convert to {target}: {why}"),
+                    format!("{why}, so cannot convert to {target}"),
                     s.config.max_text_bytes,
                 ))),
             }
@@ -771,7 +778,7 @@ impl Host for HostState {
                 Err(ConvertError::UnknownTarget) => answer,
                 Err(ConvertError::Failed(why)) => {
                     return Err(WitError::InvalidJson(truncate_text(
-                        format!("model answer is not a valid {target}: {why}"),
+                        format!("model answer: {why}, so not a valid {target}"),
                         s.config.max_text_bytes,
                     )));
                 }
@@ -801,7 +808,9 @@ impl Host for HostState {
 impl HostState {
     /// Runs one [`Primitives`] call within `max_primitive_calls` and `max_primitive_time`
     /// (D29), both checked **before** the call and shared by the whole `do` tree; once either
-    /// is used up the guest gets `limit` and the implementation is not called. A call in flight
+    /// is used up the guest gets `limit` and the implementation is not called. So is an
+    /// exhausted `max_returned_bytes`: the result could not be returned, so no (paid) call is
+    /// made for it. A call in flight
     /// is not pre-empted. Never retries: an error is returned once, as is (D17, D31).
     fn call_primitive<R>(
         &mut self,
@@ -818,6 +827,12 @@ impl HostState {
             return Err(WitError::Limit(format!(
                 "this invocation spent {:?} in primitive calls, limit is {max_time:?}",
                 self.primitive_time
+            )));
+        }
+        let max_returned = self.config.max_returned_bytes;
+        if self.returned_bytes >= max_returned {
+            return Err(WitError::Limit(format!(
+                "this invocation returned {max_returned} bytes, the limit"
             )));
         }
         self.primitive_calls += 1;
