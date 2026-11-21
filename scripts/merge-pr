@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Merge PR <n> only if its head is still exactly <sha> (the approved head), then update the local
+# checkout. The manager runs this after approving; it is not an approval by itself.
+# (B3 in docs/orchestration-review.md)
+#
+# Usage: scripts/merge-pr <n> <full-40-char-head-sha>
+set -euo pipefail
+
+n="${1:?usage: scripts/merge-pr <n> <full-head-sha>}"
+sha="${2:?usage: scripts/merge-pr <n> <full-head-sha>}"
+[[ "$n" =~ ^[0-9]+$ ]] || { echo "PR number must be numeric: $n" >&2; exit 64; }
+[[ "$sha" =~ ^[0-9a-f]{40}$ ]] || {
+  echo "need the full 40-character head SHA (--match-head-commit rejects short ones): $sha" >&2
+  exit 64
+}
+
+git fetch --quiet origin main || true
+if git cat-file -e "$sha^{commit}" 2>/dev/null && ! git merge-base --is-ancestor origin/main "$sha"; then
+  echo "merge-pr: warning: $sha does not include the latest origin/main (code PRs should merge main in before the approval run)" >&2
+fi
+gh pr merge "$n" --merge --match-head-commit "$sha"
+echo "merge-pr: merged PR #$n at head $sha"
+
+# Update the local refs. Concurrent fetches in other worktrees can race on ref locks
+# ("cannot lock ref"), so retry once.
+retry() { "$@" || { echo "merge-pr: retrying: $*" >&2; sleep 3; "$@"; }; }
+retry git fetch --quiet origin main
+if [[ "$(git branch --show-current)" == main ]]; then
+  retry git merge --ff-only --quiet origin/main
+  echo "merge-pr: local main is at $(git rev-parse HEAD)"
+fi

@@ -1,8 +1,8 @@
 name: Docs
 
-# Docs-only changes skip the full Rust gate (`ci.yml` ignores these paths) and run only the
-# secret scan: `scripts/gate docs`. A change that touches anything else also runs `ci.yml`.
-# Keep the path list identical to `ci.yml`'s.
+# Docs-only changes run only the secret scan: `scripts/gate docs`. Code PRs get one `ci.yml` run
+# (`gate full`), started by hand at approval time (see ci.yml). Keep this path list identical to
+# the docs-only check in `scripts/pr-check`.
 on:
   push:
     branches: [main]

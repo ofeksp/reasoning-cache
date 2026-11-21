@@ -122,3 +122,9 @@ the orchestration. Sources for that review:
 - **(M3 lead, 05b) Mutation and exploit evidence again carried the review.** The tests reviewer found all 4 round-1 majors by applying mutations that survived. The security reviewer turned the rust reviewer's "uncharged refusal" finding into a measured PoC, which made triage obvious. Sending round-2 minors as a docs/tests-only cleanup, checked by the lead from a diff stat plus one read of the changed test, avoided a third review round.
 - **(M3 lead, 06) A lead-written spec check was the round-1 blocker.** The spec prescribed `Handle::try_current()` to detect misuse, which also rejected the documented `spawn_blocking` usage; all four reviewers caught it independently. Specs should state the intended behaviour and leave the mechanism to the implementer. Running reviewers while CI ran and batching each round into one push (Actions minutes) both worked.
 - **(Orchestration review lead) A transcript condenser made the history review cheap.** A small throwaway script turned each `.jsonl` into one line per event (time, kind, 160 characters, idle gaps marked), so nine parallel read-only readers covered about 130 MB of transcripts in 2–3 min each, at 90–170k tokens per reader, and returned 25-line findings. Worth keeping a copy in `scripts/` if this review repeats.
+- **(Orchestration review apply lead) The hook-skip guard also guards its own edits.** Once
+  #73 merged, the `PreToolUse` hook refused a Bash heredoc that edited the hook's own test
+  cases, because the text mentioned the flag. Edit such files with the Write/Edit tools or a
+  script file, not inline shell text. Also: editing `scripts/gate` while a gate run is in
+  progress breaks that run (bash reads the script lazily), so don't edit a script that is
+  running.

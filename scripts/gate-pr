@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Run `scripts/gate <level>` on the exact head of PR <n>, in a clean throwaway worktree, and post
+# the result with the full head SHA as a PR comment. This is the local approval evidence (B1 in
+# docs/orchestration-review.md; docs/ORCHESTRATION.md, Gates).
+#
+# Usage: scripts/gate-pr <n> [full|test|docs]   (default: full; `live` is refused)
+#   GATE_PR_TARGET_DIR=<dir>  reuse a cargo target dir across runs (faster; the default is a
+#                             fresh target inside the throwaway worktree, i.e. a cold build)
+#   GATE_PR_NO_COMMENT=1      print the result but don't post it
+set -euo pipefail
+
+n="${1:?usage: scripts/gate-pr <n> [full|test|docs]}"
+level="${2:-full}"
+[[ "$n" =~ ^[0-9]+$ ]] || { echo "PR number must be numeric: $n" >&2; exit 64; }
+case "$level" in full|test|docs) ;; *)
+  echo "level must be full, test or docs (never live): $level" >&2; exit 64 ;;
+esac
+
+head="$(gh pr view "$n" --json headRefOid --jq .headRefOid)"
+[[ "$head" =~ ^[0-9a-f]{40}$ ]] || { echo "could not read the head SHA of PR #$n" >&2; exit 1; }
+git fetch --quiet origin "pull/$n/head"
+fetched="$(git rev-parse FETCH_HEAD)"
+[[ "$fetched" == "$head" ]] || { echo "fetched $fetched but PR #$n head is $head; retry" >&2; exit 1; }
+
+tmp="${TMPDIR:-/tmp}"
+dir="$(mktemp -d "${tmp%/}/gate-pr-$n.XXXXXX")"
+log="$dir.log"
+cleanup() { git worktree remove --force "$dir" >/dev/null 2>&1 || rm -rf "$dir"; }
+trap cleanup EXIT
+git worktree add --quiet --detach "$dir" "$head"
+
+echo "gate-pr: scripts/gate $level on PR #$n head $head in $dir (log: $log)"
+start=$(date +%s)
+set +e
+if [[ -n "${GATE_PR_TARGET_DIR:-}" ]]; then
+  (cd "$dir" && CARGO_TARGET_DIR="$GATE_PR_TARGET_DIR" scripts/gate "$level") 2>&1 | tee "$log"
+else
+  (cd "$dir" && env -u CARGO_TARGET_DIR scripts/gate "$level") 2>&1 | tee "$log"
+fi
+status=${PIPESTATUS[0]}
+set -e
+mins=$(( ($(date +%s) - start + 59) / 60 ))
+
+result=PASSED
+(( status == 0 )) || result="FAILED (exit $status)"
+now="$(gh pr view "$n" --json headRefOid --jq .headRefOid)"
+moved=""
+[[ "$now" == "$head" ]] || moved=$'\n\n'"**The PR head moved to \`$now\` during the run: this result is for \`$head\` only.**"
+
+body="$(cat <<EOF
+**gate-pr:** \`scripts/gate $level\` **$result** on head \`$head\`
+
+- Host: $(uname -sm), $(rustc -V), clean worktree at the exact head
+- Local log: \`$log\`
+- Duration: about $mins min$moved
+
+<details><summary>Last 25 lines of the log</summary>
+
+\`\`\`
+$(tail -n 25 "$log" | sed $'s/\x1b\\[[0-9;]*m//g' | tr '`' "'")
+\`\`\`
+</details>
+EOF
+)"
+
+if [[ "${GATE_PR_NO_COMMENT:-}" == 1 ]]; then
+  printf '%s\n' "$body"
+else
+  printf '%s\n' "$body" | gh pr comment "$n" --body-file -
+fi
+echo "gate-pr: $result on $head"
+exit "$status"

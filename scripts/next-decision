@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Print the highest decision number (D<n>) on origin/main and in every open PR's added lines,
+# and the next free one. (B5 in docs/orchestration-review.md)
+#
+# Usage: scripts/next-decision
+set -euo pipefail
+
+highest() { grep -oE '\bD[0-9]+\b' | tr -d D | sort -n | tail -n 1; }
+
+git fetch --quiet origin main
+main_max="$(git show origin/main:docs/ARCHITECTURE.md | highest || true)"
+main_max="${main_max:-0}"
+echo "origin/main (docs/ARCHITECTURE.md): D$main_max"
+
+max="$main_max"
+for pr in $(gh pr list --state open --json number --jq '.[].number'); do
+  pr_max="$(gh pr diff "$pr" | grep -E '^\+[^+]' | highest || true)"
+  if [[ -n "$pr_max" ]]; then
+    echo "open PR #$pr (added lines): D$pr_max"
+    (( pr_max > max )) && max="$pr_max"
+  fi
+done
+echo "next free: D$(( max + 1 ))"

@@ -14,7 +14,9 @@ the worktree/branch to use. Read `CLAUDE.md` and the spec first.
   locking, time), look for a maintained crate. Use it if it fits the project rules (rustls,
   passes `cargo deny`, no way around the budget guard); otherwise say in the PR why not.
 - Before finishing, `scripts/gate test` must pass. A hook re-runs it when you stop and
-  blocks you if it fails. Never use `--no-verify`. Never run `scripts/gate live`.
+  blocks you if it fails. Never use `--no-verify` (a hook refuses it). Never run `scripts/gate live`.
+  A passing `gate test` stamps the tree, and the pre-push hook skips the gate when you push
+  that exact tree, so commit what you tested and push; don't re-run the gate by hand first.
 - No live API calls in tests. Use the fakes / record-replay. Never write secrets to files.
 - PR description: a table mapping each acceptance criterion to the code + test that
   satisfies it, plus follow-ups.

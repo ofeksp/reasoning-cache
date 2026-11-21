@@ -1,8 +1,33 @@
 # Orchestration review after M3 (2026-11-21)
 
 Step 1 of "Next after M3" in `docs/handoffs/manager.md`. This is a list of **proposed** changes
-to how the project is orchestrated. Nothing here is applied yet: the user approves the list
+to how the project is orchestrated. The user approves the list
 first (step 2), then one or two leads apply it (step 3).
+
+## Status
+Approved by the user on 2026-11-21 ("Merge it and apply with your amendments"), with the
+manager's amendments recorded in `docs/ORCHESTRATION.md` (Gates). The tables below keep the
+proposals as written; the amendments override them.
+- **B1** applied in #73, amended: no nightly or `main` run; one approval-time CI run per code
+  PR (`workflow_dispatch`) on a head that includes the latest `main`.
+- **B2** a separate code slice (another lead).
+- **B3** applied in #73 (`scripts/pr-check`, `scripts/merge-pr`).
+- **B4** applied in #73 (`.claude/hooks/no-verify-hook.sh`; Q4 closed). Widened after the
+  security review: abbreviations of `--no-verify`, quoted flags, `GIT_CONFIG_*`, `commit-tree`,
+  `.git/hooks`, prek uninstall.
+- **B5** applied in #73, without reserved ranges (A8 dropped).
+- **B6** applied in #73 (`scripts/review-copy`).
+- **B7** applied in #73 (`scripts/ci-usage`).
+- **B8** applied in #73 (pass stamp, `scripts/pre-push-gate`).
+- **A1** applied in #74 (review matrix by slice type, targeted round 2).
+- **A2** applied in #74 (reviewer edits only in a `scripts/review-copy` copy).
+- **A3** applied in #73 (items 3, 4, 8) and #74 (items 1, 2, 5, 6, 7).
+- **A4** applied in #74 (slice handoff on the feature branch; manager handoff per milestone).
+- **A5** applied in #74 (`docs/slices/TEMPLATE.md`).
+- **A6** applied in #74 (subagent leads only).
+- **A7** applied in #74, amended: only `reviewer-spec` gets `model: sonnet`.
+- **A8** dropped.
+- **A9** applied in #74 (about 400 production lines, excluding tests and docs).
 
 **Sources.** `docs/orchestration-notes.md`, `docs/owner-questions.md`, the handoffs, the agent
 files, `.claude/settings.json` and its hook, `scripts/gate`, the CI workflows, 71 merged PRs
