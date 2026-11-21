@@ -230,8 +230,8 @@ fn watchdog_interval_is_honoured() {
     assert!(run.status.success());
 }
 
-/// A zero or longer-than-the-timeout poll interval, or a timeout that overflows the clock, is
-/// a typed error before anything starts (no busy `ps` loop, no panic).
+/// A zero poll interval or a timeout that overflows the clock is a typed error before anything
+/// starts (no busy `ps` loop, no panic); an interval longer than the timeout is clamped to it.
 #[test]
 fn watchdog_rejects_bad_intervals() {
     let dir = tempfile::tempdir().unwrap();
@@ -241,19 +241,13 @@ fn watchdog_rejects_bad_intervals() {
         cmd.arg(&marker);
         cmd
     };
-    for (interval, timeout) in [
-        (Duration::ZERO, Duration::from_secs(1)),
-        (Duration::from_secs(2), Duration::from_secs(1)),
-        (Duration::MAX, Duration::from_secs(1)),
-    ] {
-        let mut o = options(Some(MIB), 0);
-        (o.rss_poll_interval, o.timeout) = (interval, timeout);
-        match run_group(touch(), &o) {
-            Err(HostError::InvalidConfig { field, .. }) => {
-                assert_eq!(field, "BuildOptions::rss_poll_interval");
-            }
-            other => panic!("{interval:?}: expected InvalidConfig, got {other:?}"),
+    let mut o = options(Some(MIB), 0);
+    o.timeout = Duration::from_secs(1);
+    match run_group(touch(), &o) {
+        Err(HostError::InvalidConfig { field, .. }) => {
+            assert_eq!(field, "BuildOptions::rss_poll_interval");
         }
+        other => panic!("expected InvalidConfig, got {other:?}"),
     }
     let mut o = options(None, 0);
     o.timeout = Duration::MAX;
@@ -265,6 +259,28 @@ fn watchdog_rejects_bad_intervals() {
     // Control: without the watchdog the interval is not used.
     run_group(touch(), &options(None, 0)).unwrap();
     assert!(marker.exists());
+    // Longer than the timeout (even `Duration::MAX`): clamped, the run goes ahead.
+    for interval in [Duration::from_secs(30), Duration::MAX] {
+        let mut o = options(Some(512 * MIB), 0);
+        o.rss_poll_interval = interval;
+        let run = run_group(touch(), &o).unwrap_or_else(|e| panic!("{interval:?}: {e}"));
+        assert!(run.status.success());
+    }
+}
+
+/// A 1 ms timeout with the default poll interval (200 ms) is a timeout, not a config error
+/// (`arc-build` relies on this to report a build timeout as feedback).
+#[test]
+fn tiny_timeout_with_default_interval_times_out() {
+    let mut o = options(Some(512 * MIB), 0);
+    o.rss_poll_interval = BuildOptions::default().rss_poll_interval;
+    o.timeout = Duration::from_millis(1);
+    let mut cmd = Command::new("/bin/sleep");
+    cmd.arg("5");
+    match run_group(cmd, &o) {
+        Err(HostError::BuildTimeout { after, .. }) => assert_eq!(after, o.timeout),
+        other => panic!("expected BuildTimeout, got {other:?}"),
+    }
 }
 
 /// A group member that outlives the leader (and holds its pipes) is killed when the leader

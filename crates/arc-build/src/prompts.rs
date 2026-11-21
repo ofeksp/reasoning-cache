@@ -74,6 +74,37 @@ functions it calls, ending with the root.
 - \"root\" (string): the id of the entry function; no function calls it, and every function \
 is reachable from it.";
 
+/// Phase 5 task: B writes one planned function as one Rust file (§2.2.1 Phase 5, D39; the
+/// contract is `docs/caches/README.md`).
+pub const IMPLEMENT: &str = "\
+Phase 5, implementation. Write the function described in \"function\" of the data as one Rust \
+source file. The data also holds the functions it may call (\"callees\"), S's solution \
+(\"transcript\"), the problem template and its parameters, and, when an earlier attempt failed, \
+that attempt (\"previous\") and what went wrong with it (\"feedback\", a list of {stage, \
+message}); fix every problem listed.
+The file must follow this contract:
+- One file only, no modules, no Cargo.toml. It defines `pub fn run() -> Result<(), String>`; \
+return Err(message) on failure.
+- Use only the arc_guest SDK, serde and serde_json. arc_guest::load(description) finds an input \
+by meaning (Ok(Some(entry)) with entry.value a serde_json::Value); arc_guest::store(description, \
+&value) writes an output; arc_guest::narrate(text) adds a line to the explanation trace; \
+arc_guest::call(description, &payload) runs a callee with a JSON object of its inputs and \
+returns its Outputs (outputs.get(description) or outputs.load(query)).
+- Load each input by its description, store every output under exactly its description, call \
+callees by their descriptions with their input descriptions as payload keys.
+- Narrate every step with the values used and produced: at least one narrate call, more for \
+branches and loops.
+- Use BTreeMap and BTreeSet, never HashMap or HashSet. Only these macros: format, vec, write, \
+writeln, matches, assert family, panic, unreachable, json, concat, stringify. No unsafe, no \
+extern, no macro definitions, no inner attributes, no include or env macros. There is no \
+filesystem, network, environment, clock or randomness.
+- Emit integral results as JSON integers.
+Fields:
+- \"source\" (string): the whole Rust file.
+- \"test_inputs\" (object): only when \"function\" has \"root\": false. Exactly one entry per \
+input description of the function, mapping it to the value that input takes in S's solution \
+for this problem. The root function is run with the parameters instead: omit the field.";
+
 /// The judge J's system prompt (§2.2.1 Phase 5, D38). No preamble shared with B: J is not
 /// the builder.
 const JUDGE: &str = "\

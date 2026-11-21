@@ -41,6 +41,14 @@ filter = 'package(arc-host) & (test(/^tests::function::/) | binary(e2e_gsm8k))'
 test-group = 'function-build'
 threads-required = 2
 
+# The Phase 5 candidate loop tests (M4/03a) build through the same directories (cached by source
+# under `target/arc-build-fn`, so a warm run builds only the failing candidates).
+[[profile.default.overrides]]
+filter = 'package(arc-build) & test(/^implement::tests::/)'
+test-group = 'function-build'
+threads-required = 2
+slow-timeout = { period = "60s", terminate-after = 3 }
+
 [[profile.default.overrides]]
 filter = 'package(arc-host) & test(/^tests::(isolation::|build::(build_guest_ignores_parent_cargo_config|build_guest_ignores_parent_env_and_host_linker_config|guest_build_log_keeps_tail_and_redacts_paths|build_guest_times_out_and_kills_the_build)$)/) & !test(/^tests::isolation::isolation_child$/)'
 test-group = 'cold-build'

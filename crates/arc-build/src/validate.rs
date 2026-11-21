@@ -181,7 +181,8 @@ fn template_slots(template: &str, n: usize, problems: &mut Vec<String>) -> BTree
 }
 
 /// Phase 4: at least one and at most `max_functions` functions; ids well-formed and unique;
-/// descriptions well-formed and unique; input and output descriptions well-formed; every
+/// descriptions well-formed and unique; input and output descriptions well-formed, at most
+/// `max_function_io` of each per function (D39); every
 /// callee known and listed once; no call cycle (a self-call is one); the root is a function,
 /// called by none, and reaches every function; `order` lists every id exactly once, each
 /// callee before its callers, and ends with the root; no description contains a parameter's
@@ -225,6 +226,13 @@ pub fn plan(plan: &Plan, params: &Parameters, cfg: &BuilderConfig) -> Vec<String
             problems.push(format!("duplicate function description {desc}"));
         }
         for (kind, list) in [("input", &f.inputs), ("output", &f.outputs)] {
+            // Phase 5 turns these into a payload and a written set (D39).
+            if list.len() > cfg.max_function_io {
+                let (n, cap) = (list.len(), cfg.max_function_io);
+                problems.push(format!(
+                    "function {id} has {n} {kind}s, more than the cap of {cap}"
+                ));
+            }
             for s in list {
                 let what = format!("function {id}: {kind}");
                 problems.extend(text_problem(what, s, cap));

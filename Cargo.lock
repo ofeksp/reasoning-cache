@@ -43,11 +43,15 @@ name = "arc-build"
 version = "0.1.0"
 dependencies = [
  "arc-core",
+ "arc-embed",
+ "arc-host",
  "arc-llm",
+ "hex",
  "icu_properties",
  "proc-macro2",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "syn 3.0.10",
  "tempfile",
  "thiserror",

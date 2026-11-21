@@ -16,12 +16,17 @@
 //! Phase 5 and §3.4) and the static narration check ([`narration::check`]) on the Rust
 //! source B writes for one function.
 //!
-//! The pipeline is async; later slices (Phase 5, validation, registration) call the sync
-//! `arc-host` through `spawn_blocking` (D25, D37).
+//! The Phase 5 candidate loop (D39, [`Builder::implement`]): B writes one planned function as
+//! one Rust file, the host builds it (`arc_host::build_function_with_config`), runs the
+//! narration check and dispatches it; every failure B's code caused goes back to B as
+//! structured [`Feedback`], at most [`BuilderConfig::max_function_iterations`] times.
+//!
+//! The pipeline is async; it calls the sync `arc-host` through `spawn_blocking` (D25, D37).
 
 pub mod artifacts;
 pub mod config;
 mod error;
+pub mod implement;
 pub mod judge;
 pub mod narration;
 mod phases;
@@ -34,6 +39,7 @@ pub use artifacts::{
 };
 pub use config::{BuilderConfig, ConfigError, Granularity};
 pub use error::{Phase, PhaseError};
+pub use implement::{Candidate, Feedback, HostEnv, HostFault, ImplementError, Stage};
 pub use judge::{CandidateRun, Judge, MAX_CRITIQUES, Reference, Verdict};
 pub use narration::NarrationError;
 pub use phases::{Builder, MAX_PROBLEMS};

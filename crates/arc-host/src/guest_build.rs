@@ -69,7 +69,9 @@ pub struct BuildOptions {
     /// lives shorter than one interval, or leaves the group (`setsid`), is not seen. `None`:
     /// no watchdog.
     pub max_rss_bytes: Option<u64>,
-    /// How often the RSS watchdog measures (default 200 ms).
+    /// How often the RSS watchdog measures (default 200 ms). Zero is refused
+    /// ([`HostError::InvalidConfig`]); an interval longer than [`Self::timeout`] is clamped to
+    /// it.
     pub rss_poll_interval: Duration,
 }
 
@@ -156,13 +158,14 @@ const TICK: Duration = Duration::from_millis(20);
 /// watchdog; the timeout and the watchdog kill the whole group.
 pub(crate) fn run_group(cmd: Command, options: &BuildOptions) -> Result<GroupRun, HostError> {
     let invalid = |field, problem| HostError::InvalidConfig { field, problem };
-    let interval = options.rss_poll_interval;
-    if options.max_rss_bytes.is_some() && (interval.is_zero() || interval > options.timeout) {
+    if options.max_rss_bytes.is_some() && options.rss_poll_interval.is_zero() {
         return Err(invalid(
             "BuildOptions::rss_poll_interval",
-            "must be above zero and at most the timeout",
+            "must be above zero",
         ));
     }
+    // An interval longer than the timeout would never poll before it; poll at the timeout.
+    let interval = options.rss_poll_interval.min(options.timeout);
     let deadline = Instant::now()
         .checked_add(options.timeout)
         .ok_or_else(|| invalid("BuildOptions::timeout", "too large"))?;
