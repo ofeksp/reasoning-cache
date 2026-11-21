@@ -632,6 +632,32 @@ fn primitives_no_llm_or_network_dependency() {
     }
     let dev = format!("{:?}", manifest["dev-dependencies"]["arc-llm"]["features"]);
     assert!(dev.contains("test-support"), "positive control: {dev}");
+    // Nor do the workspace entry (inherited by every `arc-llm.workspace = true`), the `arc` binary,
+    // or `arc-llm`'s own default features.
+    let read = |path: &str| -> toml::Table {
+        std::fs::read_to_string(workspace_root().join(path))
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let root = read("Cargo.toml");
+    let entry = &root["workspace"]["dependencies"]["arc-llm"];
+    assert!(entry.get("path").is_some(), "positive control: {entry:?}");
+    assert!(!format!("{entry:?}").contains("test-support"), "{entry:?}");
+    let cli = read("crates/arc-cli/Cargo.toml");
+    assert!(
+        cli["dependencies"].get("arc-llm").is_some(),
+        "positive control"
+    );
+    for section in ["dependencies", "features"] {
+        let shown = format!("{:?}", cli.get(section));
+        assert!(
+            !shown.contains("test-support"),
+            "arc-cli [{section}]: {shown}"
+        );
+    }
+    let llm_features = &read("crates/arc-llm/Cargo.toml")["features"];
+    assert!(llm_features.get("default").is_none(), "{llm_features:?}");
     let lock: toml::Table = std::fs::read_to_string(workspace_root().join("Cargo.lock"))
         .unwrap()
         .parse()

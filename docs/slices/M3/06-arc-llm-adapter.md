@@ -36,8 +36,8 @@ notes, and the residual D35 risks.
   timeout error. A disconnected channel (task panicked: runtime without timers or shut down)
   → `PrimitiveError::Llm` with a fixed message, never a panic escaping `invoke`. Works from
   `spawn_blocking` and plain threads; current-thread runtimes are rejected by `new`. Calling
-  from a runtime worker is documented misuse that blocks the worker up to `call_timeout` +
-  grace. (The first version's `Handle::try_current().is_ok()` rejection also rejected
+  from a runtime worker (inside a task) is documented misuse: the request never runs (LIFO
+  slot), so the call always blocks the worker for `call_timeout` + grace, then times out. (The first version's `Handle::try_current().is_ok()` rejection also rejected
   `spawn_blocking` threads.)
 - **Timeout:** each call is wrapped in `tokio::time::timeout(config.call_timeout, …)` (covers
   retries/backoff). Default 60 s (≤ the 120 s `max_primitive_time`), configurable. Cancelling

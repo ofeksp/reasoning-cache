@@ -25,9 +25,12 @@
 //! The handle must belong to a **multi-thread** runtime (a current-thread runtime runs tasks
 //! only while someone drives it, so [`LlmPrimitives::new`] rejects one). If the task cannot run
 //! to completion (the runtime has shut down, or it has no timer), the guest gets a fixed `llm`
-//! error, never a panic. Calling a primitive on a runtime worker thread (inside `block_on` or a
-//! task) is misuse: it blocks that thread for up to `call_timeout` + [`CALL_GRACE`], and may
-//! time out if the request needs that worker.
+//! error, never a panic.
+//!
+//! Calling a primitive on a runtime worker thread (inside a task) is misuse: the request task
+//! lands in that worker's non-stealable LIFO slot, so it never runs. The call always blocks the
+//! worker for `call_timeout` + [`CALL_GRACE`] and then returns `llm("timed out")`. Calling from
+//! `Runtime::block_on`'s own thread works (it is not a worker).
 
 use std::fmt;
 use std::num::NonZeroU32;

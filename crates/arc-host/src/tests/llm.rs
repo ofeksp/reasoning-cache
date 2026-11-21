@@ -67,6 +67,16 @@ fn free(rt: &Runtime, fake: &Arc<FakeTransport>, config: LlmPrimitivesConfig) ->
 
 /// A paid client over `fake` behind a guard on a ledger in `dir` with this run cap.
 fn paid(rt: &Runtime, fake: &Arc<FakeTransport>, dir: &TempDir, run_cap: u64) -> LlmPrimitives {
+    paid_with(rt, fake, dir, run_cap, LlmPrimitivesConfig::default())
+}
+
+fn paid_with(
+    rt: &Runtime,
+    fake: &Arc<FakeTransport>,
+    dir: &TempDir,
+    run_cap: u64,
+    adapter: LlmPrimitivesConfig,
+) -> LlmPrimitives {
     let ledger_path = dir.path().join("ledger.jsonl");
     let config = BudgetConfig {
         run_cap: MicroUsd(run_cap),
@@ -78,8 +88,7 @@ fn paid(rt: &Runtime, fake: &Arc<FakeTransport>, dir: &TempDir, run_cap: u64) ->
     let guard = BudgetGuard::for_tests(config).unwrap();
     let client = LlmClient::fake_paid(RoleConfigs::defaults(), Arc::clone(fake), guard);
     assert!(client.is_paid());
-    let config = LlmPrimitivesConfig::default();
-    LlmPrimitives::new(Arc::new(client), rt.handle().clone(), config).unwrap()
+    LlmPrimitives::new(Arc::new(client), rt.handle().clone(), adapter).unwrap()
 }
 
 fn user_text(req: &MessagesRequest) -> String {
@@ -160,6 +169,7 @@ fn llm_default_settings() {
     let c = LlmPrimitivesConfig::default();
     assert!(c.call_timeout <= HostConfig::default().max_primitive_time);
     assert_eq!(c.call_timeout, Duration::from_secs(60));
+    assert_eq!(CALL_GRACE, Duration::from_secs(1));
     assert_eq!(c.max_prompt_bytes, HostConfig::default().max_text_bytes);
     assert_eq!(c.max_response_bytes, HostConfig::default().max_json_bytes);
     for s in [c.lm, c.extract, c.smart_convert] {
@@ -186,20 +196,50 @@ fn llm_truncated_reply_is_an_error() {
         llm_msg(p.smart_convert_fallback(&json!("x"), "integer")),
         "reply truncated"
     );
+    // Truncation is reported first, even for an empty or oversized reply.
+    fake.push_raw(body(HAIKU, "max_tokens", &json!([])));
+    fake.push_raw(body(
+        HAIKU,
+        "max_tokens",
+        &json!([{"type": "text", "text": "x".repeat(2 << 20)}]),
+    ));
+    assert_eq!(llm_msg(p.lm("a")), "reply truncated");
+    assert_eq!(llm_msg(p.lm("a")), "reply truncated");
 }
 
 #[test]
 fn llm_role_is_configurable_per_primitive() {
     let rt = runtime();
-    let fake = Arc::new(FakeTransport::new());
-    fake.push_raw(reply("a")).push_raw(reply("1"));
-    let mut config = LlmPrimitivesConfig::default();
-    config.extract.role = Role::Judge;
-    let p = free(&rt, &fake, config);
-    p.lm("x").unwrap();
-    p.extract("t", "d").unwrap();
-    let models: Vec<_> = fake.requests().into_iter().map(|r| r.model).collect();
-    assert_eq!(models, [HAIKU, OPUS]);
+    for (lm, extract, smart, expected) in [
+        (
+            Role::Target,
+            Role::Judge,
+            Role::Target,
+            [HAIKU, OPUS, HAIKU],
+        ),
+        (Role::Judge, Role::Judge, Role::Target, [OPUS, OPUS, HAIKU]),
+        (
+            Role::Target,
+            Role::Target,
+            Role::Judge,
+            [HAIKU, HAIKU, OPUS],
+        ),
+    ] {
+        let fake = Arc::new(FakeTransport::new());
+        fake.push_raw(reply("1"))
+            .push_raw(reply("1"))
+            .push_raw(reply("1"));
+        let mut config = LlmPrimitivesConfig::default();
+        config.lm.role = lm;
+        config.extract.role = extract;
+        config.smart_convert.role = smart;
+        let p = free(&rt, &fake, config);
+        p.lm("x").unwrap();
+        p.extract("t", "d").unwrap();
+        p.smart_convert_fallback(&json!("x"), "integer").unwrap();
+        let models: Vec<_> = fake.requests().into_iter().map(|r| r.model).collect();
+        assert_eq!(models, expected);
+    }
 }
 
 #[test]
@@ -514,13 +554,14 @@ fn llm_dropped_runtime_is_an_error_not_a_panic() {
 
 #[test]
 fn llm_on_a_runtime_worker_returns_within_a_bound() {
-    // Misuse (documented): blocking a worker. With one worker the request task cannot run, so
-    // the caller waits `call_timeout` + `CALL_GRACE`, aborts the task and times out. From
-    // `block_on` (not a worker) the request runs on the worker and succeeds.
-    let (on_block_on, on_worker, elapsed) = bounded(|| {
+    // Misuse (documented): blocking a worker. The request task lands in that worker's
+    // non-stealable LIFO slot and never runs, so the caller waits `call_timeout` + `CALL_GRACE`,
+    // aborts the task and times out. From `block_on`'s own thread (not a worker) it works.
+    let (on_block_on, on_worker, elapsed, calls) = bounded(|| {
         let rt = runtime();
         let fake = Arc::new(FakeTransport::new());
-        fake.push_raw(reply("ok"));
+        fake.push_raw(reply("ok"))
+            .push_raw(reply("must not be sent"));
         let mut config = LlmPrimitivesConfig::default();
         config.call_timeout = Duration::from_millis(100);
         let p = Arc::new(free(&rt, &fake, config));
@@ -528,11 +569,38 @@ fn llm_on_a_runtime_worker_returns_within_a_bound() {
         let start = Instant::now();
         let on_worker =
             rt.block_on(async move { tokio::spawn(async move { p.lm("b") }).await.unwrap() });
-        (on_block_on, on_worker, start.elapsed())
+        let elapsed = start.elapsed();
+        // The worker is free again: an aborted task must not send the request now.
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(500)).await });
+        (on_block_on, on_worker, elapsed, fake.calls())
     });
     assert_eq!(on_block_on.unwrap(), "ok");
     assert_eq!(llm_msg(on_worker), "timed out");
+    assert!(
+        elapsed >= Duration::from_millis(100) + CALL_GRACE,
+        "{elapsed:?}"
+    );
     assert!(elapsed < Duration::from_millis(100) + CALL_GRACE + Duration::from_secs(3));
+    assert_eq!(calls, 1, "the timed-out task was aborted, not sent later");
+}
+
+#[test]
+fn llm_paid_timeout_keeps_the_reservation_open() {
+    // D29/D34: a cancelled paid call stays reserved at its estimate (conservative).
+    let rt = runtime();
+    let dir = TempDir::new().unwrap();
+    let fake = Arc::new(FakeTransport::new().with_delay(Duration::from_secs(30)));
+    fake.push_raw(reply("paid answer"));
+    let mut config = LlmPrimitivesConfig::default();
+    config.call_timeout = Duration::from_millis(100);
+    let p = paid_with(&rt, &fake, &dir, 100_000_000, config);
+    assert_eq!(llm_msg(p.lm("q")), "timed out");
+    let ledger = std::fs::read_to_string(dir.path().join("ledger.jsonl")).unwrap();
+    assert!(ledger.contains("reserve"), "{ledger}");
+    assert!(
+        !ledger.contains("settle") && !ledger.contains("release"),
+        "{ledger}"
+    );
 }
 
 #[test]
@@ -545,7 +613,10 @@ fn llm_call_timeout_fires_on_a_slow_transport() {
     let p = free(&rt, &fake, config);
     let start = Instant::now();
     assert_eq!(llm_msg(p.lm("slow")), "timed out");
-    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(
+        start.elapsed() < Duration::from_millis(100) + CALL_GRACE / 2,
+        "the in-task timeout is the deadline"
+    );
     assert_eq!(fake.calls(), 1, "the request was in flight");
 }
 
@@ -584,7 +655,10 @@ fn llm_call_timeout_covers_retries() {
     let p = free(&rt, &fake, config);
     let start = Instant::now();
     assert_eq!(llm_msg(p.lm("slow")), "timed out");
-    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(
+        start.elapsed() < Duration::from_millis(50) + CALL_GRACE / 2,
+        "the in-task timeout is the deadline"
+    );
     assert_eq!(fake.calls(), 1, "the retry never started");
 }
 
