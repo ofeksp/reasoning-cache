@@ -90,9 +90,38 @@ does she pick in total?" Parameters: morning amount, afternoon fraction of the m
 - [ ] D29 calibration done as above; e2e passes at the new defaults; `calibration_headroom`
       test in place.
 
+## Binding additions from handoff M3-05a Next §1 (manager)
+- **Every** D29 cap is in the calibration table, including the 05a caps
+  `max_cached_components`, `max_import_arg_bytes`, `max_embed_bytes` and `max_parsed_json_bytes`,
+  and the primitive caps `max_primitive_calls`/`max_primitive_time`. `max_import_arg_bytes` and
+  `max_parsed_json_bytes` are calibrated **together** (they share 64 MiB today, which forced
+  `invoke::overwrite_loop_stops_at_the_parsed_json_cap` to raise the argument cap); state the
+  relation between them in D29 and remove that test workaround if the new defaults allow it.
+- [ ] **`push_outputs` charges before (or while) serialising:** a callee's written set is no
+      longer serialised in full before any `max_returned_bytes` charge (same pattern as `json_out`
+      / 05a's top-level `load` fix). Test: a callee writing more than the remaining budget gets a
+      recoverable limit error without the host first materialising the whole set (prove it with
+      a counting writer or a byte bound, not timing).
+- [ ] **Multi-threaded `PreCache` tests:** one where another thread links the same digest first
+      (the "already linked" branch is taken; one result kept), one where the lock is poisoned
+      during concurrent use and later users recover. Deterministic (barriers), no sleeps.
+- [ ] **Instantiation catch-all:** an unrecognised instantiate error is no longer mapped to a
+      recoverable `limit`; it becomes the correct non-recoverable error per D31 (or a typed
+      variant), with a test for both the recognised-limit and the unrecognised path.
+- [ ] **`do_guest_time_is_shared`** no longer depends on a ~10 s calibrated wall-clock spin: use a
+      small `max_guest_time` in the test config (or another deterministic method) so it runs in
+      well under 2 s and still fails if guest time is not shared across the `do` tree.
+- Deferring any of these needs a reason in the PR description; the lead relays it to the manager.
+
+## Constraints (manager)
+- No paid API, no live recording, never `scripts/gate live`; `FakeEmbedder`, `NoPrimitives`,
+  `FakePrimitives` (feature `test-support`) or hand-written fixtures only. No fallbacks (D17).
+- If the PR grows well beyond ~600 non-test lines, stop and tell the lead (it will be split).
+- No new D number unless needed; if one is, D36 is the next free one.
+
 ## Tests to add first
 `e2e_gsm8k::{solves_seed, solves_variant_numbers, solves_twice_as_many, narration_trace_shape,
-unrelated_query_misses, calibration_headroom}`.
+unrelated_query_misses, calibration_headroom}`, plus tests for the binding additions above.
 
 ## Out of scope
 - T parameter extraction, IS1 entry-point matching (M5). Generating the cache (M4).
