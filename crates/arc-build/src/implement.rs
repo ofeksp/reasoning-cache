@@ -6,7 +6,12 @@
 //! feedback" and tries again, within a maximum number of iterations. Our reply, payload,
 //! check, feedback and iteration rules are D39 (`docs/ARCHITECTURE.md`).
 //!
-//! The judge J (slice 03b) slots in between a successful run and the return.
+//! Before the first candidate the host searches the library for the closest functions
+//! already accepted in this build and shows them to B, which may reuse one instead of writing
+//! a source ("first searches the existing registry for semantically equivalent functions").
+//! Every candidate that passes the checks is judged by J; a fail verdict's critiques are B's
+//! next feedback. The first accepted function is registered under its planned description.
+//! Reuse, J and registration rules are D41.
 //!
 //! **Cancellation:** host work runs in `spawn_blocking` tasks, which dropping the
 //! [`Builder::implement`] future does not stop: an in-flight build keeps running (up to its
@@ -28,7 +33,8 @@ use serde_json::json;
 
 use crate::artifacts::{Analysis, PlannedFunction};
 use crate::error::{Phase, PhaseError};
-use crate::judge::CandidateRun;
+use crate::judge::{CandidateRun, Judge, Reference, Verdict};
+use crate::library::{FunctionLibrary, LibraryEntry, LibraryError, ReuseHit};
 use crate::narration::{self, NarrationError};
 use crate::phases::{Asker, Builder, MAX_PROBLEMS, check_len};
 use crate::{BuilderConfig, prompts, validate};
@@ -102,6 +108,8 @@ pub enum Stage {
     Run,
     /// What the run wrote: a missing planned output or no narration of its own.
     Outputs,
+    /// The judge J's critiques of a fail verdict, verbatim (D41 d).
+    Judge,
 }
 
 /// One problem of a candidate, for B's next request (D39 f). It reaches B only inside the
@@ -121,7 +129,8 @@ fn feedback(stage: Stage, message: impl Into<String>) -> Feedback {
     }
 }
 
-/// A candidate that passed every check of 03a (§2.2.1 Phase 5, D39). Only
+/// A candidate that passed every check of 03a and the judge J, and is registered (§2.2.1
+/// Phase 5, D39, D41). Only
 /// [`Builder::implement`] makes one:
 ///
 /// ```compile_fail,E0639
@@ -134,11 +143,13 @@ fn feedback(stage: Stage, message: impl Into<String>) -> Feedback {
 pub struct Candidate {
     /// The planned function's id.
     pub function: String,
-    /// B's source file.
+    /// B's source file (for a reused function, the original's).
     pub source: String,
+    /// The library description of the function B reused, if it reused one (D41 c).
+    pub reused: Option<String>,
     /// B's test inputs (helpers only; the root ran with the parameters).
     pub test_inputs: Option<Outputs>,
-    /// The built component's path.
+    /// The built component's path (a reused function's original component).
     pub component: PathBuf,
     /// The component's SHA-256.
     pub digest: ComponentDigest,
@@ -169,6 +180,9 @@ pub enum HostFault {
     /// The dispatch `Context` could not be created.
     #[error(transparent)]
     Context(#[from] ContextError),
+    /// The function library cannot be updated.
+    #[error(transparent)]
+    Library(#[from] LibraryError),
     /// A blocking host task panicked or was cancelled.
     #[error("a blocking host task failed: {0}")]
     Task(#[from] tokio::task::JoinError),
@@ -194,6 +208,26 @@ pub enum ImplementError {
         function: String,
         /// The callee's description.
         callee: String,
+    },
+    /// The planned description is already in the library; nothing was sent (D41 e: a plan's
+    /// descriptions are built once).
+    #[error(
+        "phase 5 (implementation), function {function:?}: {description:?} is already registered"
+    )]
+    AlreadyRegistered {
+        /// The function id.
+        function: String,
+        /// The planned description.
+        description: String,
+    },
+    /// A J call failed, or J's verdict stayed invalid (D38 b); never a fail verdict (D41 d).
+    #[error("function {function:?}: {source}")]
+    Judge {
+        /// The function id.
+        function: String,
+        /// The phase error (boxed: it is large).
+        #[source]
+        source: Box<PhaseError>,
     },
     /// A B call failed, or B's reply stayed invalid (D37 rules).
     #[error("function {function:?}: {source}")]
@@ -230,12 +264,24 @@ pub enum ImplementError {
     },
 }
 
-/// B's Phase 5 reply (D39 a).
+/// B's Phase 5 reply (D39 a, D41 c): exactly one of `source` and `reuse`. Each field is
+/// `None` when absent; a present value (even `null`) is checked.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SourceReply {
-    source: String,
-    /// `None` when absent; a present value (even `null`) is checked (D39 a).
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    source: Option<String>,
+    /// The description of an offered reuse candidate.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    reuse: Option<String>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -244,9 +290,11 @@ struct SourceReply {
     test_inputs: Option<Value>,
 }
 
-/// A field that is present, even as `null`.
-fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
-    Value::deserialize(d).map(Some)
+/// A field that is present: `null` is a `Value`, but not a string.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 impl SourceReply {
@@ -255,6 +303,9 @@ impl SourceReply {
         self.test_inputs.as_ref().and_then(Value::as_object)
     }
 }
+
+/// A candidate that passed 03a's checks: its component, module and run (D39 c).
+type Accepted = (PathBuf, Arc<CacheModule>, CandidateRun);
 
 /// The function being implemented, with its place in the plan.
 struct Target<'a> {
@@ -266,70 +317,110 @@ struct Target<'a> {
 
 impl Builder {
     /// §2.2.1 Phase 5 for the planned function `function_id` of a validated `analysis`
-    /// (D39): B writes candidates until one builds, passes the narration check, runs and
-    /// writes its planned outputs with narration of its own, at most
-    /// [`BuilderConfig::max_function_iterations`] candidates. `transcript` is S's visible
-    /// solution (D20). Every planned callee must already resolve in `registry`, whose
-    /// threshold must be the executor's; both are checked before any B call.
+    /// (D39, D41): B sees the closest functions already in `library` and writes (or reuses)
+    /// candidates until one builds, passes the narration check, runs, writes its planned
+    /// outputs with narration of its own and is passed by `judge`, at most
+    /// [`BuilderConfig::max_function_iterations`] candidates; that one is registered in
+    /// `library` under its planned description. `transcript` is S's visible solution (D20).
+    /// Before any B call: the planned description must not be registered yet, every planned
+    /// callee must resolve exactly, and the registry's threshold must be the executor's.
     pub async fn implement(
         &self,
         analysis: &Analysis,
         transcript: &str,
         function_id: &str,
         env: &HostEnv,
-        registry: &Arc<FunctionRegistry>,
+        judge: &Judge,
+        library: &mut FunctionLibrary,
     ) -> Result<Candidate, ImplementError> {
         let target = self.target(analysis, transcript, function_id)?;
         let cfg = self.config();
+        let function = || function_id.to_owned();
         let host = |source| ImplementError::Host {
-            function: function_id.to_owned(),
+            function: function(),
             source,
         };
-        target.check_callees(env, registry).await?;
-        let mut previous: Option<SourceReply> = None;
+        let description = &target.function.description;
+        target.check_callees(env, library).await?;
+        let k = cfg.reuse_candidates;
+        let hits = library.search(description, k).await.map_err(host)?;
+        let (shown, dropped) = bound_hits(&hits, cfg.max_reuse_bytes);
+        let offered = &hits[..shown.len()];
+        let reference = Reference {
+            transcript: transcript.to_owned(),
+            expected_answer: None,
+        };
+        let mut last: Option<SourceReply> = None;
         let mut problems = Vec::new();
         for iteration in 1..=cfg.max_function_iterations {
-            let data = target.data(previous.as_ref(), &problems, cfg.max_reply_bytes);
+            let previous = last
+                .as_ref()
+                .map(|p| bounded_previous(p, cfg.max_reply_bytes));
+            let data = target.data(previous.as_ref(), &problems, (&shown, dropped));
             let asker = Asker::new(self.client(), cfg, Role::Builder, Phase::Implementation);
             let reply = asker
                 .ask(
                     prompts::system(prompts::IMPLEMENT),
                     &data,
                     |r: SourceReply| {
-                        let problems = target.reply_problems(&r);
+                        let problems = target.reply_problems(&r, offered);
                         (r, problems)
                     },
                 )
                 .await
                 .map_err(|source| ImplementError::Builder {
-                    function: function_id.to_owned(),
+                    function: function(),
                     source: Box::new(source),
                 })?;
-            match target
-                .attempt(&reply, env, registry, cfg)
+            let registry = library.shared().map_err(|e| host(e.into()))?;
+            let reused = offered
+                .iter()
+                .find(|h| reply.reuse.as_ref() == Some(&h.description));
+            let outcome = target
+                .try_candidate(&reply, reused, env, registry, cfg)
                 .await
-                .map_err(host)?
-            {
+                .map_err(host)?;
+            let found = match outcome {
                 Ok((component, module, run)) => {
-                    return Ok(Candidate {
-                        function: function_id.to_owned(),
-                        digest: module.digest(),
-                        test_inputs: reply.inputs().cloned(),
-                        source: reply.source,
-                        component,
-                        module,
-                        iterations: iteration,
-                        run,
-                    });
+                    let verdict = judge.judge(&run, &reference).await.map_err(|source| {
+                        ImplementError::Judge {
+                            function: function(),
+                            source: Box::new(source),
+                        }
+                    })?;
+                    match verdict {
+                        Verdict::Pass => {
+                            let source = reused.map_or_else(
+                                || reply.source.clone().unwrap_or_default(),
+                                |h| h.entry.source.clone(),
+                            );
+                            let candidate = Candidate {
+                                function: function(),
+                                digest: module.digest(),
+                                test_inputs: reply.inputs().cloned(),
+                                source,
+                                reused: reused.map(|h| h.description.clone()),
+                                component,
+                                module,
+                                iterations: iteration,
+                                run,
+                            };
+                            target.register(&candidate, library).await.map_err(host)?;
+                            return Ok(candidate);
+                        }
+                        Verdict::Fail { critiques, .. } => critiques
+                            .into_iter()
+                            .map(|c| feedback(Stage::Judge, c))
+                            .collect(),
+                    }
                 }
-                Err(found) => {
-                    problems = cap_feedback(found, cfg.max_feedback_bytes);
-                    previous = Some(reply);
-                }
-            }
+                Err(found) => found,
+            };
+            problems = cap_feedback(found, cfg.max_feedback_bytes);
+            last = Some(reply);
         }
         Err(ImplementError::Exhausted {
-            function: function_id.to_owned(),
+            function: function(),
             iterations: cfg.max_function_iterations,
             feedback: problems,
         })
@@ -376,6 +467,25 @@ impl Builder {
 }
 
 impl Target<'_> {
+    /// Registers the accepted `candidate` under exactly its planned description, with its
+    /// source and planned I/O (D41 e).
+    async fn register(
+        &self,
+        candidate: &Candidate,
+        library: &mut FunctionLibrary,
+    ) -> Result<(), HostFault> {
+        let entry = LibraryEntry {
+            source: candidate.source.clone(),
+            inputs: self.function.inputs.clone(),
+            outputs: self.function.outputs.clone(),
+            component: candidate.component.clone(),
+        };
+        let (description, module) = (&self.function.description, &candidate.module);
+        library
+            .register(description.clone(), Arc::clone(module), entry)
+            .await
+    }
+
     /// The planned callees, in plan order.
     fn callees(&self) -> impl Iterator<Item = &PlannedFunction> {
         let calls = &self.function.calls;
@@ -386,19 +496,28 @@ impl Target<'_> {
             .filter(move |f| calls.contains(&f.id))
     }
 
-    /// Caller errors found before any B call (no candidate could fix them): the registry's
-    /// threshold differs from the executor's, or a planned callee is not registered under
-    /// exactly its planned description (the first such callee is reported).
+    /// Caller errors found before any B call (no candidate could fix them): the planned
+    /// description is already in the library (D41 e), the registry's threshold differs from
+    /// the executor's, or a planned callee is not registered under exactly its planned
+    /// description (the first such callee is reported).
     async fn check_callees(
         &self,
         env: &HostEnv,
-        registry: &Arc<FunctionRegistry>,
+        library: &FunctionLibrary,
     ) -> Result<(), ImplementError> {
         let function = self.function.id.clone();
         let host = |source| ImplementError::Host {
             function: function.clone(),
             source,
         };
+        let description = &self.function.description;
+        if library.entry(description).is_some() {
+            return Err(ImplementError::AlreadyRegistered {
+                function: function.clone(),
+                description: description.clone(),
+            });
+        }
+        let registry = library.shared().map_err(|e| host(e.into()))?;
         let threshold = env.executor.config().do_min_score;
         #[allow(
             clippy::float_cmp,
@@ -431,9 +550,15 @@ impl Target<'_> {
         }
     }
 
-    /// B's data section (D39 e): the function, its callees, the transcript, the template and
-    /// parameters, the previous candidate (bounded to `cap` bytes as sent) and its feedback.
-    fn data(&self, previous: Option<&SourceReply>, problems: &[Feedback], cap: usize) -> Value {
+    /// B's data section (D39 e, D41 b): the function, its callees, the transcript, the
+    /// template and parameters, the previous candidate (already bounded) and its feedback,
+    /// and the shown reuse candidates with the dropped count.
+    fn data(
+        &self,
+        previous: Option<&Value>,
+        problems: &[Feedback],
+        (reuse, dropped): (&[Value], usize),
+    ) -> Value {
         let spec = |f: &PlannedFunction| json!({"description": f.description, "inputs": f.inputs, "outputs": f.outputs});
         let mut function = spec(self.function);
         function["root"] = json!(self.root);
@@ -444,17 +569,35 @@ impl Target<'_> {
             "transcript": self.transcript,
             "template": self.analysis.parameters.template,
             "parameters": self.analysis.parameters.parameters,
-            "previous": previous.map(|p| bounded_previous(p, cap)),
+            "previous": previous,
             "feedback": problems,
+            "reuse_candidates": reuse,
+            "reuse_dropped": dropped,
         })
     }
 
-    /// D39 (a): a non-blank source; `test_inputs` absent for the root, and for any other
+    /// D39 (a), D41 (c): a non-blank source or the description of one of the `offered`
+    /// reuse candidates, not both; `test_inputs` absent for the root, and for any other
     /// function present with exactly its planned input descriptions.
-    fn reply_problems(&self, reply: &SourceReply) -> Vec<String> {
+    fn reply_problems(&self, reply: &SourceReply, offered: &[ReuseHit]) -> Vec<String> {
         let mut problems = Vec::new();
-        if reply.source.trim().is_empty() {
-            problems.push("source is empty".to_owned());
+        match (&reply.source, &reply.reuse) {
+            (Some(_), Some(_)) => problems.push("give either source or reuse, not both".to_owned()),
+            (None, None) => problems.push(
+                "give source (the whole Rust file) or reuse (an offered function's description)"
+                    .to_owned(),
+            ),
+            (Some(source), None) if source.trim().is_empty() => {
+                problems.push("source is empty".to_owned());
+            }
+            (None, Some(_)) if offered.is_empty() => {
+                problems.push("no existing function was offered: write source".to_owned());
+            }
+            (None, Some(d)) if !offered.iter().any(|h| &h.description == d) => {
+                let d = validate::quote(d);
+                problems.push(format!("reuse {d} is not one of the offered functions"));
+            }
+            _ => {}
         }
         match (&reply.test_inputs, self.root) {
             (Some(_), true) => problems
@@ -493,24 +636,42 @@ impl Target<'_> {
         }
     }
 
-    /// One candidate through every check (D39 c): `Ok(Err(feedback))` when B's code failed
-    /// one, `Err` on a host fault.
+    /// A reused candidate is dispatched as it is (D41 c); a written one goes through every
+    /// check first.
+    async fn try_candidate(
+        &self,
+        reply: &SourceReply,
+        reused: Option<&ReuseHit>,
+        env: &HostEnv,
+        registry: &Arc<FunctionRegistry>,
+        cfg: &BuilderConfig,
+    ) -> Result<Result<Accepted, Vec<Feedback>>, HostFault> {
+        let Some(hit) = reused else {
+            return self.attempt(reply, env, registry, cfg).await;
+        };
+        let run = self.dispatch(reply, &hit.module, env, registry).await?;
+        Ok(run.map(|run| (hit.entry.component.clone(), Arc::clone(&hit.module), run)))
+    }
+
+    /// One written candidate through every check (D39 c): `Ok(Err(feedback))` when B's code
+    /// failed one, `Err` on a host fault.
     async fn attempt(
         &self,
         reply: &SourceReply,
         env: &HostEnv,
         registry: &Arc<FunctionRegistry>,
         cfg: &BuilderConfig,
-    ) -> Result<Result<(PathBuf, Arc<CacheModule>, CandidateRun), Vec<Feedback>>, HostFault> {
+    ) -> Result<Result<Accepted, Vec<Feedback>>, HostFault> {
         let (source, gate, build_config, dir, build_fn) = (
-            reply.source.clone(),
+            reply.source.clone().unwrap_or_default(),
             Arc::clone(&env.gate),
             Arc::clone(&env.build),
             env.cache_dir.clone(),
             env.build_fn,
         );
         let built = blocking(move || build_fn(&source, &gate, &dir, &build_config)).await?;
-        let (source, narration_cfg, check) = (reply.source.clone(), cfg.clone(), env.narration_fn);
+        let source = reply.source.clone().unwrap_or_default();
+        let (narration_cfg, check) = (cfg.clone(), env.narration_fn);
         let narration = blocking(move || check(&source, &narration_cfg)).await??;
         // Narration problems first, so the feedback cap never drops them behind many gate
         // errors (D39 c: both are reported in the same iteration).
@@ -539,7 +700,19 @@ impl Target<'_> {
             Ok(module) => Arc::new(module),
             Err(e) => return Ok(Err(host_feedback(e)?)),
         };
+        let run = self.dispatch(reply, &module, env, registry).await?;
+        Ok(run.map(|run| (path, module, run)))
+    }
 
+    /// Dispatches `module` with the payload (D39 b) and checks what it wrote (D39 c), for a
+    /// written or a reused candidate (D41 c).
+    async fn dispatch(
+        &self,
+        reply: &SourceReply,
+        module: &Arc<CacheModule>,
+        env: &HostEnv,
+        registry: &Arc<FunctionRegistry>,
+    ) -> Result<Result<CandidateRun, Vec<Feedback>>, HostFault> {
         let payload = self.payload(reply);
         let (exec, registry, embedder, context) = (
             Arc::clone(&env.executor),
@@ -547,7 +720,7 @@ impl Target<'_> {
             Arc::clone(&env.embedder),
             env.context,
         );
-        let (dispatched, inputs) = (Arc::clone(&module), payload.clone());
+        let (dispatched, inputs) = (Arc::clone(module), payload.clone());
         let description = self.function.description.clone();
         let invoked = blocking(move || {
             let mut ctx = Context::new(embedder, context)?;
@@ -593,7 +766,7 @@ impl Target<'_> {
             outputs: Value::Object(invocation.outputs),
             narration: invocation.narration.into_iter().map(|n| n.text).collect(),
         };
-        Ok(Ok((path, module, run)))
+        Ok(Ok(run))
     }
 }
 
@@ -636,14 +809,46 @@ fn bounded_previous(reply: &SourceReply, cap: usize) -> Value {
     if inputs.as_ref().is_some_and(|v| sent_len(v) > cap / 4) {
         inputs = Some(json!("(omitted by the host: too large to repeat)"));
     }
-    let whole = json!({"source": reply.source, "test_inputs": inputs});
+    let Some(source) = &reply.source else {
+        // A reuse reply: an offered description (at most `max_text_bytes`).
+        return json!({"reuse": reply.reuse, "test_inputs": inputs});
+    };
+    let whole = json!({"source": source, "test_inputs": inputs});
     if sent_len(&whole) <= cap {
         return whole;
     }
     let frame = sent_len(&json!({"source": "", "test_inputs": inputs}));
     let room = cap.saturating_sub(frame + sent_len(&CUT_MARK) - 2);
-    let kept = fit_prefix(&reply.source, room).unwrap_or("");
+    let kept = fit_prefix(source, room).unwrap_or("");
     json!({"source": format!("{kept}{CUT_MARK}"), "test_inputs": inputs})
+}
+
+/// The reuse candidates as B sees them (D41 b), in score order, at most `cap` bytes as sent
+/// (escaped): whole while they fit, then one with its source cut with [`CUT_MARK`] when at
+/// least 16 bytes of it fit; the rest are dropped. Returns them and the dropped count; the
+/// shown hits are a prefix of `hits`.
+fn bound_hits(hits: &[ReuseHit], cap: usize) -> (Vec<Value>, usize) {
+    let mut shown: Vec<Value> = Vec::new();
+    let mut used = 2; // `[]`
+    for hit in hits {
+        let comma = usize::from(!shown.is_empty());
+        let room = cap.saturating_sub(used + comma);
+        let entry = &hit.entry;
+        let mut value = json!({"description": hit.description, "inputs": entry.inputs,
+                               "outputs": entry.outputs, "source": entry.source});
+        if sent_len(&value) > room {
+            value["source"] = json!("");
+            let frame = sent_len(&value) + sent_len(&CUT_MARK) - 2;
+            let Some(kept) = fit_prefix(&entry.source, room.saturating_sub(frame)) else {
+                break;
+            };
+            value["source"] = json!(format!("{kept}{CUT_MARK}"));
+        }
+        used += sent_len(&value) + comma;
+        shown.push(value);
+    }
+    let dropped = hits.len() - shown.len();
+    (shown, dropped)
 }
 
 /// A build or load error B's code caused, as feedback (D39 d); any other is a host fault.
