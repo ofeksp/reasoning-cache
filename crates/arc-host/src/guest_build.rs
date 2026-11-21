@@ -182,9 +182,15 @@ pub(crate) fn run_group(cmd: Command, options: &BuildOptions) -> Result<GroupRun
 
     let tick = interval.clamp(Duration::from_millis(1), TICK);
     let mut next_rss = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
+    // cargo leads its own group, so its pid is the group id.
+    let pid = rustix::process::Pid::from_child(&child);
+    loop {
+        // Exited, but not reaped yet (`NOWAIT`): until it is, its pid (the group id) cannot be
+        // reused, so the group kill below cannot hit another group.
+        use rustix::process::{WaitId, WaitIdOptions, waitid};
+        let opts = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        match waitid(WaitId::Pid(pid), opts) {
+            Ok(Some(_)) => break,
             Ok(None) if Instant::now() >= deadline => {
                 let group_killed = kill_group(&mut child);
                 return Err(HostError::BuildTimeout {
@@ -193,11 +199,11 @@ pub(crate) fn run_group(cmd: Command, options: &BuildOptions) -> Result<GroupRun
                 });
             }
             Ok(None) => {}
-            Err(source) => {
+            Err(errno) => {
                 kill_group(&mut child);
                 return Err(HostError::Io {
                     path: program,
-                    source,
+                    source: errno.into(),
                 });
             }
         }
@@ -205,11 +211,7 @@ pub(crate) fn run_group(cmd: Command, options: &BuildOptions) -> Result<GroupRun
             && Instant::now() >= next_rss
         {
             next_rss = Instant::now().checked_add(interval).unwrap_or(deadline);
-            // cargo leads its own group, so its pid is the group id.
-            let pgid = rustix::process::Pid::from_child(&child)
-                .as_raw_nonzero()
-                .get();
-            match crate::rss::group_rss(pgid) {
+            match crate::rss::group_rss(pid.as_raw_nonzero().get()) {
                 Ok(rss) if rss > max => {
                     let group_killed = kill_group(&mut child);
                     return Err(HostError::BuildMemoryExceeded {
@@ -230,13 +232,14 @@ pub(crate) fn run_group(cmd: Command, options: &BuildOptions) -> Result<GroupRun
             }
         }
         std::thread::sleep(tick);
-    };
-    // A group member that outlived cargo (and may hold its pipes open) goes too. The group id
-    // is not reused while a member lives; with none left this is ESRCH.
-    let _ = rustix::process::kill_process_group(
-        rustix::process::Pid::from_child(&child),
-        rustix::process::Signal::KILL,
-    );
+    }
+    // A group member that outlived cargo (and may hold its pipes open) goes too; cargo is still
+    // an unreaped zombie here, so the group id is still ours (ESRCH if no member is left).
+    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    let status = child.wait().map_err(|source| HostError::Io {
+        path: program,
+        source,
+    })?;
     let join = |h: Option<JoinHandle<Vec<u8>>>| h.and_then(|h| h.join().ok()).unwrap_or_default();
     let mut log = join(stdout);
     log.extend_from_slice(&join(stderr));

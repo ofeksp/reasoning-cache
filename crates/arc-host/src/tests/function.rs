@@ -804,6 +804,7 @@ fn build_function_caps_the_target_dir() {
 /// both enforce it.
 #[test]
 fn build_function_cpu_limit_kills_a_spinning_compiler() {
+    let _heavy = super::heavy_lock();
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path().join("cache");
     let mut config = config(&cache);

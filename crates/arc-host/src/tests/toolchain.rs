@@ -12,7 +12,10 @@ use super::engine;
 use super::function::real_cargo_home;
 use crate::function_build::{FunctionBuildConfig, build_function_with_config, function_command};
 use crate::guest_build::PINNED_TOOLCHAIN;
-use crate::toolchain::{CC_DIRS, Toolchain, ToolchainError, once, owner_mode_problem};
+use crate::toolchain::{
+    CC_DIRS, DEFAULT_TOOLCHAIN, Toolchain, ToolchainError, cc_dir_in, owner_mode_problem,
+    trusted_as,
+};
 use crate::{CacheModule, HostError, SourceGate};
 
 const ECHO: &str = "pub fn run() -> Result<(), String> {\n    arc_guest::narrate(\"echo\").map_err(|e| e.to_string())\n}\n";
@@ -116,6 +119,9 @@ fn fake_sysroot(dir: &Path, rustc_release: &str, cargo_release: &str, wasm: bool
         "exit 1\n",
     );
     std::fs::write(dir.join("lib/librustc_driver-0.dylib"), "").unwrap();
+    let host_lib = dir.join(format!("lib/rustlib/{host}/lib"));
+    std::fs::create_dir_all(&host_lib).unwrap();
+    std::fs::write(host_lib.join("libstd-0.rlib"), "").unwrap();
     if wasm {
         let lib = dir.join("lib/rustlib/wasm32-wasip2/lib");
         std::fs::create_dir_all(lib.join("self-contained")).unwrap();
@@ -212,31 +218,32 @@ fn default_resolution_happens_once() {
     );
     let cell = OnceLock::new();
     // A failure first: not kept.
-    let err = once(&cell, || Err::<Toolchain, _>("not yet"));
-    assert_eq!(err, Err("not yet"));
-    let real = || Toolchain::resolve_with(|k| std::env::var_os(k));
-    let first = once(&cell, real).unwrap();
+    let err = Toolchain::resolve_in(&cell, lookup(vec![]));
+    assert!(matches!(err, Err(ToolchainError::NoRustupHome)), "{err:?}");
+    assert!(cell.get().is_none());
+    let first = Toolchain::resolve_in(&cell, |k| std::env::var_os(k)).unwrap();
     let planted = lookup(vec![("RUSTUP_HOME", rustup.clone().into())]);
-    let mut calls = 0;
-    let second = once(&cell, || {
-        calls += 1;
-        Toolchain::resolve_with(&planted)
-    })
-    .unwrap();
-    assert_eq!(calls, 0, "resolved again");
+    let second = Toolchain::resolve_in(&cell, &planted).unwrap();
     assert_eq!(first, second);
-    assert!(!marker.exists());
+    assert_eq!(second.sysroot(), real_sysroot());
+    assert!(
+        !marker.exists(),
+        "resolved again in the planted environment"
+    );
     // Control: an uncached resolution in the planted environment takes the hostile toolchain.
     assert_eq!(
         Toolchain::resolve_with(&planted).unwrap().sysroot(),
         hostile
     );
     assert!(marker.exists());
-    // The public default and `FunctionBuildConfig::new` use one cached resolution.
+    // The public default goes through the process-wide cell, and `FunctionBuildConfig::new`
+    // uses it.
     let cache = dir.path().join("cache");
+    let config = FunctionBuildConfig::new(&cache);
+    assert_eq!(DEFAULT_TOOLCHAIN.get(), Some(config.toolchain().unwrap()));
     assert_eq!(
-        FunctionBuildConfig::new(&cache).toolchain().unwrap(),
-        &Toolchain::resolve().unwrap()
+        DEFAULT_TOOLCHAIN.get(),
+        Some(&Toolchain::resolve().unwrap())
     );
 }
 
@@ -325,6 +332,11 @@ fn writable_toolchain_paths_are_refused() {
         "bin/rustc".into(),
         "lib".into(),
         "lib/librustc_driver-0.dylib".into(),
+        "lib/rustlib".into(),
+        format!("lib/rustlib/{host}"),
+        format!("lib/rustlib/{host}/lib"),
+        format!("lib/rustlib/{host}/lib/libstd-0.rlib"),
+        "lib/rustlib/wasm32-wasip2".into(),
         "lib/rustlib/wasm32-wasip2/lib".into(),
         "lib/rustlib/wasm32-wasip2/lib/libstd-0123456789abcdef.rlib".into(),
         "lib/rustlib/wasm32-wasip2/lib/self-contained/crt1.o".into(),
@@ -354,6 +366,89 @@ fn writable_toolchain_paths_are_refused() {
         chmod(&path, 0o755);
     }
     Toolchain::from_parts(&s, &cc).unwrap();
+}
+
+/// A symlink below the sysroot is checked at its target but never descended into: a loop
+/// neither overflows the stack nor passes a writable target.
+#[test]
+fn symlinks_in_the_toolchain_are_checked_not_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = fake_sysroot(
+        &dir.path().join("sys"),
+        PINNED_TOOLCHAIN,
+        PINNED_TOOLCHAIN,
+        true,
+    );
+    let cc = dir.path().join("cc-bin");
+    script(&cc.join("cc"), "exit 1\n");
+    std::os::unix::fs::symlink(s.join("lib"), s.join("lib/rustlib/loop")).unwrap();
+    std::os::unix::fs::symlink(&s, s.join("lib/self")).unwrap();
+    Toolchain::from_parts(&s, &cc).unwrap();
+    let open = dir.path().join("open");
+    std::fs::create_dir(&open).unwrap();
+    chmod(&open, 0o777);
+    let link = s.join("lib/rustlib/open");
+    std::os::unix::fs::symlink(&open, &link).unwrap();
+    match Toolchain::from_parts(&s, &cc) {
+        Err(ToolchainError::Writable(p)) => assert_eq!(p, link),
+        other => panic!("expected Writable, got {other:?}"),
+    }
+}
+
+/// The owner check uses the given effective user: a file this user owns is foreign to anyone
+/// else.
+#[test]
+fn trusted_checks_the_effective_user() {
+    use std::os::unix::fs::MetadataExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("f");
+    std::fs::write(&file, "").unwrap();
+    let uid = std::fs::metadata(&file).unwrap().uid();
+    trusted_as(&file, uid).unwrap();
+    match trusted_as(&file, uid + 1) {
+        Err(ToolchainError::ForeignOwner(p)) => assert_eq!(p, file),
+        other => panic!("expected ForeignOwner, got {other:?}"),
+    }
+    // Root-owned files are trusted by anyone.
+    trusted_as(Path::new("/usr/bin"), uid + 1).unwrap();
+}
+
+/// Without a toolchain named for this build's host triple, the only pinned toolchain is
+/// used; with two candidates, none is.
+#[test]
+fn resolution_falls_back_to_the_only_pinned_toolchain() {
+    let dir = tempfile::tempdir().unwrap();
+    let rustup = dir.path().join("rustup");
+    std::fs::create_dir_all(rustup.join("toolchains")).unwrap();
+    let link = |name: &str| {
+        let path = rustup.join("toolchains").join(name);
+        std::os::unix::fs::symlink(real_sysroot(), path).unwrap();
+    };
+    link(&format!("{PINNED_TOOLCHAIN}-other-host"));
+    std::os::unix::fs::symlink(real_sysroot(), rustup.join("toolchains/1.99.0-x")).unwrap();
+    let env = || lookup(vec![("RUSTUP_HOME", rustup.clone().into())]);
+    assert_eq!(
+        Toolchain::resolve_with(env()).unwrap().sysroot(),
+        real_sysroot()
+    );
+    link(&format!("{PINNED_TOOLCHAIN}-second"));
+    match Toolchain::resolve_with(env()) {
+        Err(ToolchainError::NotInstalled(_)) => {}
+        other => panic!("expected NotInstalled, got {other:?}"),
+    }
+}
+
+/// `cc` is the first fixed directory with an **executable** `cc`.
+#[test]
+fn cc_must_be_executable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::write(a.join("cc"), "not executable").unwrap();
+    chmod(&a.join("cc"), 0o644);
+    script(&b.join("cc"), "exit 1\n");
+    assert_eq!(cc_dir_in(&[&a, &b]).unwrap(), b);
+    assert!(matches!(cc_dir_in(&[&a]), Err(ToolchainError::NoCc)));
 }
 
 /// Ownership: this user or root is trusted, anyone else is not (whatever the mode). The real
@@ -515,6 +610,7 @@ fn planted_env_child() {
 /// build (cold per-source target, so the host linker runs) succeeds and nothing planted runs.
 #[test]
 fn planted_operator_env_never_reaches_the_build() {
+    let _heavy = super::heavy_lock();
     let real = Toolchain::resolve().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();

@@ -2,7 +2,10 @@
 //! process** ([`Toolchain::resolve`]), then called by absolute path with a fixed `PATH` and no
 //! rustup variables. The operator's environment at that first resolution is trusted, as when
 //! running cargo by hand; after it, no change to `PATH`, `HOME`, `RUSTUP_HOME` or any rustup
-//! variable affects a build.
+//! variable changes which toolchain or `cc` a build uses. (`FunctionBuildConfig::new` still
+//! reads `CARGO_HOME`/`HOME` on each call to pick the registry the `.crate` files are copied
+//! from; those are checked against the lockfile, so a change there can fail a build but not
+//! change the code built, D35.)
 //!
 //! Resolution reads only `RUSTUP_HOME` and `HOME`, through a lookup (tests inject one): the
 //! sysroot is `<rustup home>/toolchains/<PINNED_TOOLCHAIN>-<host>`, where the rustup home is
@@ -11,10 +14,8 @@
 //! linked for the host by `cc`) comes only from fixed system directories ([`CC_DIRS`]), unless
 //! the operator gives a `cc` directory ([`Toolchain::from_parts`]). An operator may also give a
 //! sysroot ([`Toolchain::from_sysroot`]). Either way the same checks run before any build:
-//! every checked directory and file (the sysroot, `bin` with `cargo` and `rustc`, `lib` and the
-//! files in it, `lib/rustlib/<host>/bin` and `lib/rustlib/wasm32-wasip2/lib` with everything
-//! below them, the `cc` directory and `cc`) is owned by this user or root and not group or world
-//! writable; no path contains `:`, `"`, `\` or a control character; `rustc` and `cargo` report
+//! everything below the sysroot (symlinks checked at their targets, not followed into), the
+//! `cc` directory and `cc` are owned by this user or root and not group or world writable; no path contains `:`, `"`, `\` or a control character; `rustc` and `cargo` report
 //! the pinned version; the sysroot has the `wasm32-wasip2` standard library.
 
 use std::ffi::OsString;
@@ -32,6 +33,9 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The directories `cc` is taken from, in order, unless the operator gives one.
 pub const CC_DIRS: [&str; 2] = ["/usr/bin", "/bin"];
+
+/// The process-wide result of [`Toolchain::resolve`].
+pub(crate) static DEFAULT_TOOLCHAIN: OnceLock<Toolchain> = OnceLock::new();
 
 /// Why the pinned toolchain could not be resolved or was refused (D40). `build_function`
 /// returns it as [`HostError::Toolchain`](crate::HostError::Toolchain) before anything is built.
@@ -106,20 +110,21 @@ impl Toolchain {
     /// first successful resolution is kept and returned by every later call, whatever the
     /// environment then holds (a failure is not kept, so a later install can still succeed).
     pub fn resolve() -> Result<Self, ToolchainError> {
-        static DEFAULT: OnceLock<Toolchain> = OnceLock::new();
-        once(&DEFAULT, || Self::resolve_with(|k| std::env::var_os(k)))
+        Self::resolve_in(&DEFAULT_TOOLCHAIN, |k| std::env::var_os(k))
+    }
+
+    /// [`Self::resolve`] with its cache and environment given.
+    pub(crate) fn resolve_in(
+        cell: &OnceLock<Toolchain>,
+        lookup: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<Self, ToolchainError> {
+        once(cell, || Self::resolve_with(lookup))
     }
 
     /// Checks the toolchain at `sysroot` (given by the operator), with `cc` from [`CC_DIRS`].
     pub fn from_sysroot(sysroot: &Path) -> Result<Self, ToolchainError> {
-        let cc_dir = CC_DIRS
-            .iter()
-            .map(Path::new)
-            .find(|d| {
-                std::fs::metadata(d.join("cc")).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
-            })
-            .ok_or(ToolchainError::NoCc)?;
-        Self::from_parts(sysroot, cc_dir)
+        let dirs = CC_DIRS.map(Path::new);
+        Self::from_parts(sysroot, cc_dir_in(&dirs)?)
     }
 
     /// An uncached resolution reading `RUSTUP_HOME` and `HOME` through `lookup`.
@@ -167,10 +172,10 @@ impl Toolchain {
             .map_err(|_| ToolchainError::UnusablePath(sysroot.clone()))?;
         let (cargo, rustc) = (bin.join("cargo"), bin.join("rustc"));
         let lib = sysroot.join("lib");
-        for path in [&sysroot, &bin, &cargo, &rustc, &cc_dir, &cc_dir.join("cc")] {
+        trusted_tree(&sysroot)?;
+        for path in [&cargo, &rustc, &cc_dir, &cc_dir.join("cc")] {
             trusted(path)?;
         }
-        trusted_tree(&lib, false)?;
 
         let rustc_info = query(&rustc, "-vV")?;
         let release = rustc_info.lines().find_map(|l| l.strip_prefix("release: "));
@@ -199,10 +204,8 @@ impl Toolchain {
         if !has_std {
             return Err(ToolchainError::MissingTarget(sysroot));
         }
-        trusted_tree(&wasm_lib, true)?;
-        let tools = lib.join("rustlib").join(host).join("bin");
-        trusted_tree(&tools, true)?;
-        let wasm_linker = tools.join("wasm-component-ld");
+        let wasm_linker = lib.join("rustlib").join(host).join("bin/wasm-component-ld");
+        trusted(&wasm_linker)?;
         trusted(&wasm_linker)?;
         Ok(Self {
             sysroot,
@@ -243,6 +246,16 @@ impl Toolchain {
     pub(crate) fn build_path(&self) -> &OsString {
         &self.build_path
     }
+}
+
+/// The first directory of `dirs` holding an executable `cc`.
+pub(crate) fn cc_dir_in<'a>(dirs: &[&'a Path]) -> Result<&'a Path, ToolchainError> {
+    dirs.iter()
+        .copied()
+        .find(|d| {
+            std::fs::metadata(d.join("cc")).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+        })
+        .ok_or(ToolchainError::NoCc)
 }
 
 /// The value in `cell`, else `resolve()`'s, kept in `cell` if it succeeded.
@@ -307,10 +320,15 @@ pub(crate) fn owner_mode_problem(uid: u32, mode: u32, euid: u32) -> Option<&'sta
     }
 }
 
-/// Fails if `path` (followed if a symlink) is missing or not [`owner_mode_problem`]-free.
+/// Fails if `path` (followed if a symlink) is missing or not [`owner_mode_problem`]-free for
+/// this process's effective user.
 fn trusted(path: &Path) -> Result<(), ToolchainError> {
+    trusted_as(path, rustix::process::geteuid().as_raw())
+}
+
+/// [`trusted`] for user `euid`.
+pub(crate) fn trusted_as(path: &Path, euid: u32) -> Result<(), ToolchainError> {
     let meta = std::fs::metadata(path).map_err(missing(path))?;
-    let euid = rustix::process::geteuid().as_raw();
     match owner_mode_problem(meta.uid(), meta.mode(), euid) {
         None => Ok(()),
         Some("owner") => Err(ToolchainError::ForeignOwner(path.to_owned())),
@@ -318,13 +336,15 @@ fn trusted(path: &Path) -> Result<(), ToolchainError> {
     }
 }
 
-/// [`trusted`] for `dir` and its entries, and with `recursive` everything below it.
-fn trusted_tree(dir: &Path, recursive: bool) -> Result<(), ToolchainError> {
+/// [`trusted`] for `dir` and everything below it. A symlink is checked at its target but not
+/// descended into, so a symlink loop cannot recurse.
+fn trusted_tree(dir: &Path) -> Result<(), ToolchainError> {
     trusted(dir)?;
     for entry in std::fs::read_dir(dir).map_err(missing(dir))? {
-        let path = entry.map_err(missing(dir))?.path();
-        if recursive && path.is_dir() {
-            trusted_tree(&path, true)?;
+        let entry = entry.map_err(missing(dir))?;
+        let path = entry.path();
+        if entry.file_type().map_err(missing(&path))?.is_dir() {
+            trusted_tree(&path)?;
         } else {
             trusted(&path)?;
         }

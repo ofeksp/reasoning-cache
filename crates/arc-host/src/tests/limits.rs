@@ -128,6 +128,7 @@ fn expect_killed(result: Result<crate::guest_build::GroupRun, HostError>, max: u
 /// timeout.
 #[test]
 fn watchdog_kills_a_growing_child() {
+    let _heavy = super::heavy_lock();
     let t = tag("child");
     let _reap = Reap(t.clone());
     let start = Instant::now();
@@ -145,6 +146,7 @@ fn watchdog_kills_a_growing_child() {
 /// A slow-growing child (1 MiB every 20 ms) is caught too; the interval is configurable.
 #[test]
 fn watchdog_catches_a_slow_grower() {
+    let _heavy = super::heavy_lock();
     let t = tag("slow");
     let _reap = Reap(t.clone());
     let start = Instant::now();
@@ -171,6 +173,7 @@ fn watchdog_catches_a_slow_grower() {
 /// the tag, so `alive` sees it).
 #[test]
 fn watchdog_sums_the_group_including_grandchildren() {
+    let _heavy = super::heavy_lock();
     let t = tag("grand");
     let _reap = Reap(t.clone());
     let result = run_group(
@@ -207,6 +210,7 @@ fn watchdog_sums_the_group_including_grandchildren() {
 /// start, so a hog that passes the cap right after runs to its end.
 #[test]
 fn watchdog_interval_is_honoured() {
+    let _heavy = super::heavy_lock();
     let t = tag("interval");
     let _reap = Reap(t.clone());
     let mut options = options(Some(64 * MIB), 60_000);
@@ -263,9 +267,28 @@ fn watchdog_rejects_bad_intervals() {
     assert!(marker.exists());
 }
 
+/// A group member that outlives the leader (and holds its pipes) is killed when the leader
+/// exits, so collecting the output does not wait for it.
+#[test]
+fn lingering_group_member_is_killed_after_exit() {
+    let t = tag("linger");
+    let _reap = Reap(t.clone());
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "sleep 30 & exit 0", &t]);
+    let start = Instant::now();
+    let run = run_group(cmd, &options(None, 200)).unwrap();
+    assert!(run.status.success());
+    let took = start.elapsed();
+    assert!(
+        took < Duration::from_secs(10),
+        "waited for the lingering member: {took:?}"
+    );
+}
+
 /// Under the cap, or with the watchdog off, the process runs to its end.
 #[test]
 fn watchdog_leaves_small_or_unwatched_builds_alone() {
+    let _heavy = super::heavy_lock();
     for (max, mib) in [(Some(512 * MIB), "64"), (None, "256")] {
         let run = run_group(
             hog(
@@ -334,6 +357,7 @@ fn file_size_limit_boundary() {
 /// gets `EFBIG` and reports "File too large".
 #[test]
 fn file_size_limit_stops_a_real_build() {
+    let _heavy = super::heavy_lock();
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path().join("cache");
     let mut config = config(&cache);
