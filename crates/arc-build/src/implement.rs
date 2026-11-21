@@ -15,7 +15,10 @@
 //!
 //! **Cancellation:** host work runs in `spawn_blocking` tasks, which dropping the
 //! [`Builder::implement`] future does not stop: an in-flight build keeps running (up to its
-//! timeout) and holding its work- and target-directory locks.
+//! timeout) and holding its work- and target-directory locks. The B and J calls already made
+//! stay paid. The library changes only in one step after J passes (copy-on-write, D41 e):
+//! dropping the future earlier, or during registration, leaves it exactly as it was, and the
+//! accepted candidate is discarded.
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -34,7 +37,7 @@ use serde_json::json;
 use crate::artifacts::{Analysis, PlannedFunction};
 use crate::error::{Phase, PhaseError};
 use crate::judge::{CandidateRun, Judge, Reference, Verdict};
-use crate::library::{FunctionLibrary, LibraryEntry, LibraryError, ReuseHit};
+use crate::library::{FunctionLibrary, LibraryEntry, ReuseHit};
 use crate::narration::{self, NarrationError};
 use crate::phases::{Asker, Builder, MAX_PROBLEMS, check_len};
 use crate::{BuilderConfig, prompts, validate};
@@ -180,9 +183,6 @@ pub enum HostFault {
     /// The dispatch `Context` could not be created.
     #[error(transparent)]
     Context(#[from] ContextError),
-    /// The function library cannot be updated.
-    #[error(transparent)]
-    Library(#[from] LibraryError),
     /// A blocking host task panicked or was cancelled.
     #[error("a blocking host task failed: {0}")]
     Task(#[from] tokio::task::JoinError),
@@ -324,6 +324,10 @@ impl Builder {
     /// `library` under its planned description. `transcript` is S's visible solution (D20).
     /// Before any B call: the planned description must not be registered yet, every planned
     /// callee must resolve exactly, and the registry's threshold must be the executor's.
+    ///
+    /// A failed registration (an embedding error) is a host fault after the paid B and J
+    /// calls; the library is then unchanged and still usable. On cancellation see the module
+    /// docs.
     pub async fn implement(
         &self,
         analysis: &Analysis,
@@ -372,7 +376,7 @@ impl Builder {
                     function: function(),
                     source: Box::new(source),
                 })?;
-            let registry = library.shared().map_err(|e| host(e.into()))?;
+            let registry = library.registry();
             let reused = offered
                 .iter()
                 .find(|h| reply.reuse.as_ref() == Some(&h.description));
@@ -517,7 +521,7 @@ impl Target<'_> {
                 description: description.clone(),
             });
         }
-        let registry = library.shared().map_err(|e| host(e.into()))?;
+        let registry = library.registry();
         let threshold = env.executor.config().do_min_score;
         #[allow(
             clippy::float_cmp,

@@ -16,8 +16,9 @@ use crate::{CacheModule, HostConfig};
 /// [`HostConfig::do_min_score`] (D29, uncalibrated). Many descriptions may map to one module
 /// (D13; register the same `Arc` twice). Exact duplicate descriptions are rejected.
 ///
-/// The executor shares it by `Arc` with every nested `do` of an invocation.
-#[derive(Debug)]
+/// The executor shares it by `Arc` with every nested `do` of an invocation. `Clone` keeps the
+/// stored embeddings (no re-embedding), so a caller can register on a copy and swap it in.
+#[derive(Debug, Clone)]
 pub struct FunctionRegistry {
     inner: DescriptionRegistry<Arc<CacheModule>>,
 }

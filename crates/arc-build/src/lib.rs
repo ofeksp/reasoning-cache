@@ -45,6 +45,6 @@ pub use config::{BuilderConfig, ConfigError, Granularity};
 pub use error::{Phase, PhaseError};
 pub use implement::{Candidate, Feedback, HostEnv, HostFault, ImplementError, Stage};
 pub use judge::{CandidateRun, Judge, MAX_CRITIQUES, Reference, Verdict};
-pub use library::{FunctionLibrary, LibraryEntry, LibraryError};
+pub use library::{FunctionLibrary, LibraryEntry};
 pub use narration::NarrationError;
 pub use phases::{Builder, MAX_PROBLEMS};

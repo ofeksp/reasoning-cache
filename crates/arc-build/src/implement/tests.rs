@@ -20,7 +20,7 @@ use crate::artifacts::{Decomposition, Isolation, Operation, Parameter, Parameter
 use crate::config::{Granularity, MAX_REUSE_CANDIDATES, MIN_FEEDBACK_BYTES, MIN_REUSE_BYTES};
 use crate::error::Phase;
 use crate::judge::MAX_CRITIQUES;
-use crate::phases::tests::{body, data_section, script, system_text, texts};
+use crate::phases::tests::{body, data_section, private_tempdir, script, system_text, texts};
 
 const ADD_RS: &str = include_str!("../../../../guests/gsm8k/add.rs");
 const MULTIPLY_RS: &str = include_str!("../../../../guests/gsm8k/multiply.rs");
@@ -937,7 +937,7 @@ async fn own_empty_narration_is_feedback() {
 #[tokio::test]
 async fn host_fault_stops_without_feedback() {
     // An unsafe work directory (world writable): a build infrastructure fault.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let work = dir.path().join("work");
     std::fs::create_dir(&work).unwrap();
     std::fs::set_permissions(&work, std::os::unix::fs::PermissionsExt::from_mode(0o777)).unwrap();
@@ -1125,7 +1125,7 @@ fn paid_builder(fake: &Arc<FakeTransport>, dir: &tempfile::TempDir) -> Builder {
 async fn budget_refusal_stops_the_loop() {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[&add_reply(), &add_reply()]);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let e = env_no_build();
     let j = judge_with(&Arc::new(FakeTransport::new()), cfg(5, 2));
     let err = paid_builder(&fake, &dir)
@@ -1546,7 +1546,7 @@ async fn oversized_component_is_refused_before_reading() {
     assert_eq!(stages(&fb), [Stage::Component], "{fb:?}");
     assert!(fb[0].message.contains("limit is 1000"), "{fb:?}");
     // The bounded reader on its own.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let path = dir.path().join("c.wasm");
     std::fs::write(&path, vec![0u8; 5000]).unwrap();
     assert!(matches!(
@@ -1583,7 +1583,6 @@ async fn a_similar_description_is_not_the_planned_callee() {
     assert!(
         env.library()
             .registry()
-            .unwrap()
             .resolve(MULTIPLY_DESC)
             .unwrap()
             .is_some(),
@@ -1658,7 +1657,7 @@ fn reuse_reply(description: &str, first: &Value, second: &Value) -> String {
 /// The planned description resolves to exactly itself in the library's registry.
 #[track_caller]
 fn registered_module(library: &FunctionLibrary, description: &str) -> Arc<CacheModule> {
-    let registry = library.registry().unwrap();
+    let registry = library.registry();
     let hit = registry.resolve(description).unwrap().unwrap();
     assert_eq!(hit.description, description);
     Arc::clone(hit.item)
@@ -1805,7 +1804,7 @@ async fn judge_error_stops_without_registration() {
     );
     assert_eq!((b_fake.calls(), j_fake.calls()), (1, 1));
     assert!(library.is_empty());
-    assert!(library.registry().unwrap().is_empty());
+    assert!(library.registry().is_empty());
 
     // Invalid after its retries.
     let o = run(
@@ -1831,7 +1830,7 @@ async fn judge_error_stops_without_registration() {
     );
     script(&b_fake, &[&add_reply(), &add_reply()]);
     script(&j_fake, &[PASS]);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let j = Judge::new(Arc::new(paid_client(&j_fake, &dir)), cfg(5, 2)).unwrap();
     let b = builder_with(&b_fake, RoleConfigs::defaults(), cfg(5, 2));
     let mut library = env.library();
@@ -2022,8 +2021,16 @@ async fn reuse_reply_validation() {
 
 #[tokio::test]
 async fn reuse_accepted_registers_alias_without_build() {
-    let mut env = env_with_add_again();
+    // The existing entry words its I/O differently: the alias records `add`'s planned I/O.
+    let mut env = env_lib(&[(
+        ADD_AGAIN,
+        ADD_RS,
+        &["one addend", "other addend"],
+        &["sum of both"],
+    )]);
     env.build_fn = no_build;
+    // A reuse candidate is not narration-checked (it passed when accepted, D41 c).
+    env.narration_fn = no_narration_check;
     let existing = Arc::clone(&env.existing[0].1);
     let reuse = reuse_reply(ADD_AGAIN, &json!(5), &json!(6));
     let o = run("add", &[&reuse], &[PASS], cfg(5, 0), &env).await;
@@ -2047,7 +2054,222 @@ async fn reuse_accepted_registers_alias_without_build() {
         &existing
     ));
     let entry = o.library.entry(ADD_DESC).unwrap();
-    assert_eq!((entry.source.as_str(), entry.inputs.len()), (ADD_RS, 2));
+    assert_eq!(entry.source, ADD_RS);
+    assert_eq!(entry.inputs, [FIRST, SECOND]);
+    assert_eq!(entry.outputs, ["the sum"]);
+    assert_eq!(entry.component, env.existing[0].2.component);
+}
+
+fn no_narration_check(_: &str, _: &BuilderConfig) -> Result<Vec<String>, NarrationError> {
+    panic!("a reuse candidate must not be narration-checked")
+}
+
+// ---- Round-1 review (PR 81) ----
+
+/// A [`FakeEmbedder`] that fails once on one text, then works.
+#[derive(Debug)]
+struct FailOnce(&'static str, std::sync::atomic::AtomicBool);
+
+impl Embedder for FailOnce {
+    fn dim(&self) -> usize {
+        256
+    }
+
+    fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
+        if texts.contains(&self.0) && self.1.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(EmbedError::ZeroNorm);
+        }
+        FakeEmbedder::new(256)?.embed(texts)
+    }
+}
+
+/// D41 e: a failed registration registers nothing and leaves the library usable: the
+/// same library then accepts and registers the function.
+#[tokio::test]
+async fn registration_embedding_failure_registers_nothing() {
+    let host = HostConfig::default();
+    for existing in [
+        &[][..],
+        &[(ADD_AGAIN, ADD_RS, &[FIRST, SECOND][..], &["the sum"][..])][..],
+    ] {
+        let embedder: Arc<dyn Embedder> =
+            Arc::new(FailOnce(ADD_DESC, std::sync::atomic::AtomicBool::new(true)));
+        let env = env_full(&host, &host, embedder, existing);
+        // No reuse search, so the first embedding of the planned description is the
+        // registration's.
+        let mut c = cfg(5, 0);
+        c.reuse_candidates = 0;
+        let (b_fake, j_fake) = (
+            Arc::new(FakeTransport::new()),
+            Arc::new(FakeTransport::new()),
+        );
+        script(&b_fake, &[&add_reply(), &add_reply()]);
+        script(&j_fake, &[PASS, PASS]);
+        let mut library = env.library();
+        let n = library.len();
+        let r = run_with(&b_fake, &j_fake, "add", c.clone(), &env, &mut library).await;
+        match r {
+            Err(ImplementError::Host {
+                function,
+                source: HostFault::Registry(RegistryError::Embed(_)),
+            }) => assert_eq!(function, "add"),
+            other => panic!("expected a registration host fault, got {other:?}"),
+        }
+        assert_eq!((b_fake.calls(), j_fake.calls()), (1, 1));
+        assert!(
+            library.entry(ADD_DESC).is_none(),
+            "entry recorded although not registered"
+        );
+        assert_eq!((library.len(), library.registry().len()), (n, n));
+        let hit = library.registry().resolve(ADD_DESC).unwrap();
+        assert!(hit.is_none_or(|h| h.description != ADD_DESC));
+        // Still usable: the next call registers the function.
+        let c2 = run_with(&b_fake, &j_fake, "add", c, &env, &mut library)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &registered_module(&library, ADD_DESC),
+            &c2.module
+        ));
+        assert_eq!(library.len(), n + 1);
+    }
+}
+
+/// A registry handed out before a registration keeps its contents (copy-on-write).
+#[tokio::test]
+async fn registry_clone_is_unchanged_by_registration() {
+    let env = env();
+    let mut library = env.library();
+    let before = Arc::clone(library.registry());
+    let (b_fake, j_fake) = (
+        Arc::new(FakeTransport::new()),
+        Arc::new(FakeTransport::new()),
+    );
+    script(&b_fake, &[&add_reply()]);
+    script(&j_fake, &[PASS]);
+    run_with(&b_fake, &j_fake, "add", cfg(5, 0), &env, &mut library)
+        .await
+        .unwrap();
+    assert!(before.is_empty());
+    assert_eq!(library.registry().len(), 1);
+}
+
+#[tokio::test]
+async fn reuse_of_a_dropped_hit_is_reasked() {
+    const OTHER: &str = "sum two numbers";
+    let mut env = env_lib(&[
+        (ADD_AGAIN, ADD_RS, &[FIRST, SECOND], &["the sum"]),
+        (OTHER, ADD_RS, &[FIRST, SECOND], &["the sum"]),
+    ]);
+    env.build_fn = no_build;
+    let mut c = cfg(5, 1);
+    c.max_reuse_bytes = MIN_REUSE_BYTES; // one hit shown (cut), one dropped
+    let mut one = c.clone();
+    (one.max_function_iterations, one.max_format_retries) = (1, 0);
+    let probe = run("add", &[r#"{"source": ""}"#], &[], one, &env).await;
+    let shown = hits_of(&probe.b[0]);
+    assert_eq!(shown.len(), 1);
+    assert_eq!(data(&probe.b[0])["reuse_dropped"], json!(1));
+    let shown_desc = shown[0]["description"].as_str().unwrap().to_owned();
+    let dropped = if shown_desc == ADD_AGAIN {
+        OTHER
+    } else {
+        ADD_AGAIN
+    };
+
+    let bad = reuse_reply(dropped, &json!(3), &json!(4));
+    let o = run("add", &[&bad, &bad], &[PASS, PASS], c.clone(), &env).await;
+    assert!(o.j.is_empty(), "a dropped hit was dispatched and judged");
+    invalid_after_retries(o.result, "add", "is not one of the offered functions");
+
+    let ok = reuse_reply(&shown_desc, &json!(3), &json!(4)); // a cut hit counts
+    let o = run("add", &[&ok], &[PASS], c, &env).await;
+    assert_eq!(
+        o.result.unwrap().reused.as_deref(),
+        Some(shown_desc.as_str())
+    );
+}
+
+#[test]
+fn bound_hits_stops_at_first_unfittable_hit() {
+    let exec = Executor::new(&HostConfig::default()).unwrap();
+    let (component, module) = built(&exec, ADD_RS);
+    let hit = |d: &str, inputs: Vec<String>, source: &str| ReuseHit {
+        description: d.to_owned(),
+        module: Arc::clone(&module),
+        entry: LibraryEntry {
+            source: source.to_owned(),
+            inputs,
+            outputs: vec!["the sum".to_owned()],
+            component: component.clone(),
+        },
+    };
+    let small = |d: &str| hit(d, vec![FIRST.to_owned()], "fn a() {}");
+    let huge_io: Vec<String> = (0..40).map(|i| format!("{} {i}", "x".repeat(60))).collect();
+    let hits = [small("A"), hit("B", huge_io, "fn b() {}"), small("C")];
+    let (shown, dropped) = bound_hits(&hits, 1024);
+    let descs: Vec<_> = shown.iter().map(|v| v["description"].clone()).collect();
+    assert_eq!(descs, [json!("A")], "shown must be a prefix of the hits");
+    assert_eq!(dropped, 2);
+}
+
+const ROOT_AGAIN: &str = "compute the total from the morning amount and the afternoon fraction";
+
+#[tokio::test]
+async fn root_reuse_runs_with_parameters() {
+    let multiply_io: &[&str] = &["quantity to multiply", "fraction to multiply by"];
+    let mut env = env_lib(&[
+        (MULTIPLY_DESC, MULTIPLY_RS, multiply_io, &["the product"]),
+        (ADD_DESC, ADD_RS, &[FIRST, SECOND], &["the sum"]),
+        (
+            ROOT_AGAIN,
+            ENTRY_RS,
+            &[MORNING, FRACTION],
+            &["total apples picked"],
+        ),
+    ]);
+    env.build_fn = no_build;
+    // The root sends no test_inputs, also when reusing.
+    let bad = json!({"reuse": ROOT_AGAIN, "test_inputs": {MORNING: 1, FRACTION: 1}}).to_string();
+    let o = run("total", &[&bad, &bad], &[], cfg(5, 1), &env).await;
+    invalid_after_retries(o.result, "total", "omit test_inputs");
+    let reuse = json!({"reuse": ROOT_AGAIN}).to_string();
+    let o = run("total", &[&reuse], &[PASS], cfg(5, 0), &env).await;
+    let c = o.result.unwrap();
+    assert_eq!(c.reused.as_deref(), Some(ROOT_AGAIN));
+    assert_eq!(c.run.inputs, json!({MORNING: 24, FRACTION: 0.5}));
+    assert_eq!(c.run.outputs, json!({"total apples picked": 36}));
+    assert!(Arc::ptr_eq(
+        &registered_module(&o.library, ROOT_DESC),
+        &env.existing[2].1
+    ));
+}
+
+#[tokio::test]
+async fn reused_function_still_needs_own_narration() {
+    // Not narration-checked statically, but a run with no narration of its own fails.
+    let mut env = env_lib(&[
+        (
+            "sum two values by mode",
+            MODAL_RS,
+            &[FIRST, SECOND],
+            &["the sum"],
+        ),
+        (
+            "add two quantities together",
+            ADD_RS,
+            &[FIRST, SECOND],
+            &["the sum"],
+        ),
+    ]);
+    env.build_fn = no_build;
+    env.narration_fn = no_narration_check;
+    let reuse = reuse_reply("sum two values by mode", &json!("quiet"), &json!(0));
+    let o = run("add", &[&reuse], &[PASS], cfg(1, 0), &env).await;
+    let fb = exhausted(o.result, 1);
+    assert_eq!(stages(&fb), [Stage::Outputs], "{fb:?}");
+    assert!(fb[0].message.contains("narrated nothing itself"), "{fb:?}");
+    assert_eq!(o.j.len(), 0, "not judged");
 }
 
 #[tokio::test]

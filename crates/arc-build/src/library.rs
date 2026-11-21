@@ -31,26 +31,15 @@ pub struct LibraryEntry {
     pub component: PathBuf,
 }
 
-/// The library cannot be updated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
-pub enum LibraryError {
-    /// A registration was interrupted (its task panicked, or the `implement` future was
-    /// dropped while it ran) and took the registry with it.
-    #[error("the function library lost its registry in an interrupted registration")]
-    Lost,
-    /// The registry is shared, so it cannot be changed (not expected: the library never
-    /// hands out its `Arc`).
-    #[error("the function library's registry is shared and cannot be changed")]
-    Shared,
-}
-
 /// The registry `implement` dispatches in and registers into, with each description's source
 /// and planned I/O for later reuse searches (D41 a, e).
+///
+/// Registration is copy-on-write: the shared registry is never changed; a copy with the new
+/// description replaces it only once that copy is complete. A clone of [`Self::registry`]
+/// held elsewhere keeps seeing the registry as it was.
 #[derive(Debug)]
 pub struct FunctionLibrary {
-    /// `None` only after an interrupted registration ([`LibraryError::Lost`]).
-    registry: Option<Arc<FunctionRegistry>>,
+    registry: Arc<FunctionRegistry>,
     entries: BTreeMap<String, LibraryEntry>,
 }
 
@@ -70,14 +59,14 @@ impl FunctionLibrary {
     /// As [`FunctionRegistry::new`].
     pub fn new(embedder: Arc<dyn Embedder>, config: &HostConfig) -> Result<Self, RegistryError> {
         Ok(Self {
-            registry: Some(Arc::new(FunctionRegistry::new(embedder, config)?)),
+            registry: Arc::new(FunctionRegistry::new(embedder, config)?),
             entries: BTreeMap::new(),
         })
     }
 
-    /// The registry, for resolving; `None` after an interrupted registration.
-    pub fn registry(&self) -> Option<&FunctionRegistry> {
-        self.registry.as_deref()
+    /// The current registry, for resolving and dispatch.
+    pub fn registry(&self) -> &Arc<FunctionRegistry> {
+        &self.registry
     }
 
     /// What the library keeps about `description` (exact match).
@@ -95,18 +84,13 @@ impl FunctionLibrary {
         self.entries.is_empty()
     }
 
-    /// The shared registry, for dispatch and search off the async runtime.
-    pub(crate) fn shared(&self) -> Result<&Arc<FunctionRegistry>, LibraryError> {
-        self.registry.as_ref().ok_or(LibraryError::Lost)
-    }
-
     /// The registered functions closest to `query`, at most `k`, ignoring the `do` threshold
     /// (D13, D41 b). The embedding runs in a blocking task.
     pub(crate) async fn search(&self, query: &str, k: usize) -> Result<Vec<ReuseHit>, HostFault> {
         if k == 0 || self.entries.is_empty() {
             return Ok(Vec::new());
         }
-        let (registry, query) = (Arc::clone(self.shared()?), query.to_owned());
+        let (registry, query) = (Arc::clone(&self.registry), query.to_owned());
         let found = tokio::task::spawn_blocking(move || {
             let hits = registry.search(&query, k)?;
             Ok::<_, RegistryError>(
@@ -129,27 +113,23 @@ impl FunctionLibrary {
             .collect())
     }
 
-    /// Registers `module` under `description` with `entry` (D41 e). The embedding runs in a
-    /// blocking task, which owns the registry meanwhile; if that task fails or this future is
-    /// dropped, the registry is lost ([`LibraryError::Lost`]).
+    /// Registers `module` under `description` with `entry` (D41 e), copy-on-write: a copy of
+    /// the registry (its embeddings reused) gets the description in a blocking task, and only
+    /// a complete copy replaces the library's registry, together with the entry. On an error,
+    /// a panicked task or a dropped future the library is unchanged.
     pub(crate) async fn register(
         &mut self,
         description: String,
         module: Arc<CacheModule>,
         entry: LibraryEntry,
     ) -> Result<(), HostFault> {
-        let mut registry = self.registry.take().ok_or(LibraryError::Lost)?;
-        let key = description.clone();
-        let (registry, registered) = tokio::task::spawn_blocking(move || {
-            let registered = match Arc::get_mut(&mut registry) {
-                Some(owned) => owned.register(key, module).map_err(HostFault::from),
-                None => Err(LibraryError::Shared.into()),
-            };
-            (registry, registered)
+        let (current, key) = (Arc::clone(&self.registry), description.clone());
+        let next = tokio::task::spawn_blocking(move || {
+            let mut next = FunctionRegistry::clone(&current);
+            next.register(key, module).map(|()| next)
         })
-        .await?;
-        self.registry = Some(registry);
-        registered?;
+        .await??;
+        self.registry = Arc::new(next);
         self.entries.insert(description, entry);
         Ok(())
     }
@@ -162,9 +142,9 @@ impl FunctionLibrary {
         module: Arc<CacheModule>,
         entry: LibraryEntry,
     ) {
-        if let Some(owned) = self.registry.as_mut().and_then(Arc::get_mut) {
-            owned.register(description, module).unwrap();
-            self.entries.insert(description.to_owned(), entry);
-        }
+        let mut next = FunctionRegistry::clone(&self.registry);
+        next.register(description, module).unwrap();
+        self.registry = Arc::new(next);
+        self.entries.insert(description.to_owned(), entry);
     }
 }

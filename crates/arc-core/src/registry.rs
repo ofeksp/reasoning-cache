@@ -87,6 +87,9 @@ impl<T> Copy for Resolved<'_, T> {}
 /// assert!(functions.resolve("zebra xylophone")?.is_none());
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+/// `Clone` copies the stored embeddings: a clone re-embeds nothing, and registering on it
+/// leaves the original unchanged (copy-on-write registration, D41 e).
+#[derive(Clone)]
 pub struct DescriptionRegistry<T> {
     embedder: Arc<dyn Embedder>,
     min_score: f32,
@@ -354,6 +357,25 @@ mod tests {
         r.register("convert celsius temperature to fahrenheit", "temp")
             .unwrap();
         r
+    }
+
+    /// A clone keeps the embeddings (nothing re-embedded) and is independent of the original.
+    #[test]
+    fn clone_reuses_embeddings_and_is_independent() {
+        let embedder = Counting::new();
+        let mut original = registry(embedder.clone(), 0.0);
+        original
+            .register("compute the area of a rectangle", 1)
+            .unwrap();
+        let before = embedder.counts();
+        let mut copy = original.clone();
+        assert_eq!(embedder.counts(), before, "cloning embeds nothing");
+        copy.register("count the apples in a basket", 2).unwrap();
+        assert_eq!((original.len(), copy.len()), (1, 2));
+        assert!(original.get_exact("count the apples in a basket").is_none());
+        assert_eq!(copy.get_exact("compute the area of a rectangle"), Some(&1));
+        let hit = copy.resolve("rectangle area").unwrap().unwrap();
+        assert_eq!(*hit.item, 1);
     }
 
     #[test]

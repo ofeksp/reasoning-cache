@@ -112,6 +112,15 @@ pub(crate) fn system_text(req: &MessagesRequest) -> String {
         .collect()
 }
 
+/// A temporary directory only its owner can use (0700 on unix), whatever the umask: the
+/// budget guard refuses a group- or world-writable ledger directory (`UnsafeLedger`).
+pub(crate) fn private_tempdir() -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    builder.tempdir().unwrap()
+}
+
 /// The text between the data markers of the (only) user message; asserts it is delimited.
 pub(crate) fn data_section(user: &str) -> &str {
     assert_eq!(user.matches(prompts::DATA_OPEN).count(), 1, "{user}");
@@ -452,7 +461,7 @@ fn paid_builder(fake: &Arc<FakeTransport>, dir: &tempfile::TempDir, run_cap: u64
 async fn budget_refusal_fails_phase_without_call() {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[ISO, ISO, ISO]);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     // One micro-dollar cannot cover any B request.
     let err = paid_builder(&fake, &dir, 1)
         .isolate(QUERY, TRANSCRIPT)
@@ -475,7 +484,7 @@ async fn budget_refusal_fails_phase_without_call() {
 async fn paid_builder_with_budget_succeeds() {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[ISO]);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let got = paid_builder(&fake, &dir, 50_000_000)
         .isolate(QUERY, TRANSCRIPT)
         .await;
@@ -905,7 +914,7 @@ async fn run_stopped_ends_the_phase_without_another_call() {
         &json!([{"type": "text", "text": ISO}]),
     ));
     script(&fake, &[ISO, ISO]);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let b = paid_builder(&fake, &dir, 50_000_000);
     let first = b.isolate(QUERY, TRANSCRIPT).await.unwrap_err();
     assert!(matches!(first, PhaseError::Llm { .. }), "{first:?}");
