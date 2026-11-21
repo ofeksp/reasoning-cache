@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use super::{guest, workspace_root};
+use super::fixture::lock_target;
+use super::{guest, shared_guest_target, workspace_root};
 use crate::guest_build::{PINNED_TOOLCHAIN, build_command, redacted_tail, redaction_dirs};
 use crate::{BuildOptions, HostError, build_guest};
 
@@ -14,8 +15,10 @@ fn guests_manifest() -> PathBuf {
     workspace_root().join("guests/Cargo.toml")
 }
 
+/// The fixture target directory. A test that builds into it holds its lock
+/// (`fixture::lock_target`) for the build, so fixture readers never see its cargo at work.
 fn shared_target() -> PathBuf {
-    workspace_root().join("target/guests")
+    shared_guest_target()
 }
 
 fn build_err(manifest: &Path, package: &str, target: &Path, options: &BuildOptions) -> HostError {
@@ -49,6 +52,7 @@ fn copy_guests(dir: &Path) {
 
 #[test]
 fn build_guest_unknown_package_errors() {
+    let _lock = lock_target(&shared_target());
     let err = build_err(
         &guests_manifest(),
         "no-such-guest",
@@ -63,6 +67,7 @@ fn build_guest_unknown_package_errors() {
 
 #[test]
 fn build_guest_rejects_bad_package_name() {
+    let _lock = lock_target(&shared_target());
     for name in ["--locked", "", "a b", "../x", "-p"] {
         let err = build_err(
             &guests_manifest(),
@@ -174,6 +179,7 @@ fn poisoned_env_child() {
     if std::env::var_os("ARC_HOST_POISONED_CHILD").is_none() {
         return;
     }
+    let _lock = lock_target(&shared_target());
     let wasm = build_guest(
         &guests_manifest(),
         "echo",
@@ -341,6 +347,7 @@ fn build_guest_is_locked() {
 
 #[test]
 fn build_guest_accepts_relative_paths() {
+    let _lock = lock_target(&shared_target());
     let absolute = build_guest(
         &guests_manifest(),
         "echo",
@@ -369,6 +376,7 @@ fn build_guest_accepts_relative_paths() {
 
 #[test]
 fn build_guest_missing_manifest_is_io() {
+    let _lock = lock_target(&shared_target());
     let err = build_err(
         Path::new("/nonexistent/Cargo.toml"),
         "echo",
