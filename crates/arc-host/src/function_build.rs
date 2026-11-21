@@ -22,9 +22,17 @@
 //!    reaches the build. A host-written `guests/Cargo.toml` workspace stub stops cargo's
 //!    workspace search for `arc-guest` inside the build directory, so no ancestor
 //!    `Cargo.toml` is read either.
-//! 4. **Resource limits** (D29, D35). `RLIMIT_CPU` per compiler process (and `RLIMIT_AS` on
-//!    Linux), the wall-clock timeout, a size cap on the `.wasm` (checked before it is read)
-//!    and on the target directory (checked after the build).
+//! 4. **Resource limits** (D29, D35, D40). `RLIMIT_CPU` and `RLIMIT_FSIZE` per compiler
+//!    process (and `RLIMIT_AS` on Linux), an RSS watchdog on the build's process group, the
+//!    wall-clock timeout, a size cap on the `.wasm` (checked before it is read) and on the
+//!    target directory (checked after the build).
+//! 5. **Pinned toolchain** (D40). The config resolves and checks the pinned toolchain once
+//!    ([`Toolchain`]); cargo is started by absolute path with `RUSTC` the same sysroot's
+//!    `rustc`, the wasm linker the sysroot's `wasm-component-ld`, `PATH` exactly the
+//!    toolchain's `bin` and the `cc` directory, and no `HOME` or rustup variable.
+//! 6. **Target per source** (D40, `target_per_source`, default on). Each build gets a fresh
+//!    `<target_dir>/fn-<sha256 of source>`, removed after the build; leftovers of an interrupted
+//!    build are removed by the next one.
 //!
 //! The work and target directories must be owned by this user and not group or world
 //! writable. Builds sharing a work directory are serialised by a lock on it, and builds sharing
@@ -32,7 +40,7 @@
 //! remapped (`--remap-path-prefix <work_dir>=/build`) so they do not reach the module, and are
 //! redacted from build logs.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
@@ -42,8 +50,9 @@ use std::time::Duration;
 use sha2::{Digest as _, Sha256};
 
 use crate::error::RegistryProblem;
-use crate::guest_build::{CargoExtras, build_guest_with};
+use crate::guest_build::{cargo_command, finish, prepare, redaction_dirs, run_group};
 use crate::source_gate::SourceGate;
+use crate::toolchain::{Toolchain, ToolchainError};
 use crate::{BuildOptions, HostError};
 
 /// The build directory's files besides `src/generated.rs`, relative to it, embedded at compile
@@ -94,6 +103,8 @@ const TEMPLATE_LOCK: &str = TEMPLATE_FILES[1].1;
 pub(crate) const TEMPLATE_PACKAGE: &str = "cache-fn";
 /// Lock file serialising builds that share a target directory.
 pub(crate) const TARGET_LOCK: &str = ".arc-function-build.lock";
+/// Name prefix of the per-source target directories (`fn-<sha256 of source>`).
+const PER_SOURCE_PREFIX: &str = "fn-";
 
 /// Directory name cargo gives the crates.io sparse index under `registry/{cache,index}`. It is
 /// a stable hash of the index URL; if a future cargo changed it, the offline build would fail
@@ -112,9 +123,16 @@ pub struct FunctionBuildConfig {
     /// directories. Created `0700` if missing; must be owned by this user and not group or
     /// world writable.
     pub work_dir: PathBuf,
-    /// Cargo's target (and build) directory, checked like `work_dir`. It may be shared between
+    /// Cargo's target (and build) directory, checked like `work_dir`, or with
+    /// [`Self::target_per_source`] the root of the per-source ones. It may be shared between
     /// configs: builds using it are serialised by a lock in it.
     pub target_dir: PathBuf,
+    /// Give every build a fresh target directory `<target_dir>/fn-<sha256 of source>` (checked
+    /// like `target_dir`), removed after the build on every path; `fn-*` leftovers of an
+    /// interrupted build are removed by the next build (D40). So no build sees another
+    /// source's outputs (build-script binaries, proc macros, rlibs), at the price of a cold
+    /// build every time. Off: `target_dir` itself is shared and stays warm.
+    pub target_per_source: bool,
     /// The cargo home the template's `.crate` files and index entries are **copied** from
     /// (after checking each `.crate` against `Cargo.lock`). Nothing else is read from it.
     pub registry_source: PathBuf,
@@ -128,13 +146,34 @@ pub struct FunctionBuildConfig {
     pub max_target_bytes: u64,
     /// The directory cargo runs from and whose `.cargo/` must not hold a config (`/`).
     pub(crate) cargo_config_root: PathBuf,
+    /// The pinned toolchain, resolved when the config was created (D40).
+    pub(crate) toolchain: Result<Toolchain, ToolchainError>,
 }
 
 impl FunctionBuildConfig {
-    /// The default for `cache_dir`: work directory `<cache_dir>/.build`, target directory
-    /// `<cache_dir>/.build/target`, registry copied from `$CARGO_HOME` (else `$HOME/.cargo`),
-    /// timeout 300 s, `RLIMIT_CPU` 240 s and (Linux) `RLIMIT_AS` 8 GiB per compiler process.
+    /// The default for `cache_dir`: work directory `<cache_dir>/.build`, target root
+    /// `<cache_dir>/.build/target` with a target per source, registry copied from
+    /// `$CARGO_HOME` (else `$HOME/.cargo`), timeout 300 s, `RLIMIT_CPU` 240 s,
+    /// `RLIMIT_FSIZE` 512 MiB and (Linux) `RLIMIT_AS` 8 GiB per compiler process, RSS watchdog
+    /// 4 GiB polled every 200 ms (D40), and the pinned toolchain resolved now from the process
+    /// environment ([`Toolchain::resolve`]). A failed resolution is kept and returned by every
+    /// build as [`HostError::Toolchain`].
     pub fn new(cache_dir: &Path) -> Self {
+        Self::with_resolved(cache_dir, Toolchain::resolve())
+    }
+
+    /// [`Self::new`] with a toolchain the operator gives ([`Toolchain::from_sysroot`]); the
+    /// environment is not consulted for it.
+    pub fn with_toolchain(cache_dir: &Path, toolchain: Toolchain) -> Self {
+        Self::with_resolved(cache_dir, Ok(toolchain))
+    }
+
+    /// The pinned toolchain the builds run, or why it was refused.
+    pub fn toolchain(&self) -> Result<&Toolchain, &ToolchainError> {
+        self.toolchain.as_ref()
+    }
+
+    fn with_resolved(cache_dir: &Path, toolchain: Result<Toolchain, ToolchainError>) -> Self {
         let work_dir = cache_dir.join(".build");
         let registry_source = std::env::var_os("CARGO_HOME")
             .filter(|h| !h.is_empty())
@@ -143,17 +182,22 @@ impl FunctionBuildConfig {
             .unwrap_or_default();
         Self {
             target_dir: work_dir.join("target"),
+            target_per_source: true,
             work_dir,
             registry_source,
             build: BuildOptions {
                 timeout: Duration::from_secs(300),
                 cpu_seconds: Some(240),
                 memory_bytes: Some(8 << 30),
+                file_size_bytes: Some(512 << 20),
+                max_rss_bytes: Some(4 << 30),
+                rss_poll_interval: Duration::from_millis(200),
                 ..BuildOptions::default()
             },
             max_wasm_bytes: 16 << 20,
             max_target_bytes: 2 << 30,
             cargo_config_root: PathBuf::from("/"),
+            toolchain,
         }
     }
 }
@@ -165,8 +209,10 @@ pub(crate) struct BuildJob<'a> {
     pub(crate) manifest: &'a Path,
     /// The package to build (`cache-fn`).
     pub(crate) package: &'a str,
-    /// Cargo's target directory (checked, locked).
+    /// Cargo's target directory (checked, locked; per source or shared).
     pub(crate) target_dir: &'a Path,
+    /// The pinned toolchain.
+    pub(crate) toolchain: &'a Toolchain,
     /// The host-owned `CARGO_HOME` prepared for this build.
     pub(crate) cargo_home: &'a Path,
     /// The work directory (remapped in the module, redacted in logs).
@@ -185,40 +231,67 @@ pub(crate) trait Builder {
     fn build(&self, job: &BuildJob<'_>) -> Result<PathBuf, HostError>;
 }
 
-/// The real [`Builder`]: [`build_guest`](crate::build_guest)'s locked, offline, scrubbed cargo
-/// run from `/`, with `CARGO_HOME` set to the job's host-owned home, host paths remapped and
-/// redacted, and the job's resource limits.
+/// The real [`Builder`]: a locked, offline cargo run from `/` (as
+/// [`build_guest`](crate::build_guest)) with [`function_command`]'s fixed environment, host
+/// paths remapped and redacted, and the job's resource limits.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct CargoBuilder;
 
 impl Builder for CargoBuilder {
     fn build(&self, job: &BuildJob<'_>) -> Result<PathBuf, HostError> {
-        let home: OsString = job.cargo_home.as_os_str().to_owned();
+        let (manifest, target_dir) = prepare(job.manifest, job.package, job.target_dir)?;
         let mut remap = OsString::from("--remap-path-prefix=");
         remap.push(job.work_dir);
         remap.push("=/build");
-        let extras = CargoExtras {
-            rustflags: Some(remap),
-            redact: function_redactions(job.work_dir, job.cache_dir),
-        };
-        build_guest_with(
-            job.manifest,
+        let cmd = function_command(
+            &manifest,
             job.package,
-            job.target_dir,
-            job.options,
-            |k| {
-                if k == "CARGO_HOME" {
-                    Some(home.clone())
-                } else {
-                    std::env::var_os(k)
-                }
-            },
-            &extras,
-        )
+            &target_dir,
+            job.toolchain,
+            job.cargo_home,
+            &remap,
+        );
+        let mut redact = redaction_dirs(&manifest, &target_dir, |_| None);
+        redact.extend(build_redactions(
+            job.work_dir,
+            job.cache_dir,
+            job.toolchain.sysroot(),
+        ));
+        let run = run_group(cmd, job.options)?;
+        finish(&run, job.package, &target_dir, redact, job.options)
     }
 }
 
-/// Directories a function build hides in its logs, besides `build_guest`'s own (D35).
+/// The cargo command of a function build (D35, D40): `toolchain`'s absolute `cargo`, `RUSTC`
+/// its `rustc`, its `wasm-component-ld` as the wasm linker, and an environment holding only
+/// `PATH` (the toolchain's `bin`, then the `cc` directory), the host-owned `CARGO_HOME`,
+/// `rustflags` and the overrides shared with `build_guest`. No `HOME`, no rustup variable.
+pub(crate) fn function_command(
+    manifest: &Path,
+    package: &str,
+    target_dir: &Path,
+    toolchain: &Toolchain,
+    cargo_home: &Path,
+    rustflags: &OsStr,
+) -> std::process::Command {
+    // `Toolchain` refuses sysroots whose path would need TOML escaping.
+    let linker = format!("\"{}\"", toolchain.wasm_linker().display());
+    let mut cmd = cargo_command(
+        toolchain.cargo().as_os_str(),
+        manifest,
+        package,
+        target_dir,
+        &linker,
+    );
+    cmd.env("PATH", toolchain.build_path())
+        .env("CARGO_HOME", cargo_home)
+        .env("RUSTC", toolchain.rustc())
+        .env("CARGO_ENCODED_RUSTFLAGS", rustflags);
+    cmd
+}
+
+/// Directories a function build hides in its logs, besides the target and source directories
+/// and the toolchain ([`build_redactions`], D35).
 pub(crate) fn function_redactions(
     work_dir: &Path,
     cache_dir: &Path,
@@ -227,6 +300,18 @@ pub(crate) fn function_redactions(
         (work_dir.to_owned(), "<work>"),
         (cache_dir.to_owned(), "<cache>"),
     ]
+}
+
+/// [`function_redactions`] plus the toolchain sysroot as `<toolchain>` (it sits under the
+/// operator's home, D40).
+pub(crate) fn build_redactions(
+    work_dir: &Path,
+    cache_dir: &Path,
+    sysroot: &Path,
+) -> Vec<(PathBuf, &'static str)> {
+    let mut dirs = function_redactions(work_dir, cache_dir);
+    dirs.push((sysroot.to_owned(), "<toolchain>"));
+    dirs
 }
 
 /// Gates, builds and stores one generated cache function (D30, D35) with the default
@@ -260,12 +345,14 @@ pub fn build_function_with_config(
 /// [`build_function_with_config`] with an injected builder (tests).
 ///
 /// Steps: (1) the source gate; a rejection returns [`HostError::SourceRejected`] before
-/// anything is written. (2) Refuse if `/.cargo/config{,.toml}` exists. (3) Check the cache,
-/// work and target directories; lock the work directory and recreate its `cargo-home` from
-/// checksum-verified `.crate` files. (4) Write the template and `src/generated.rs` into a fresh
-/// temporary directory inside the work directory. (5) Lock the target directory and run
-/// `builder`; check the target directory's and the `.wasm`'s size, then read the `.wasm`.
-/// (6) Write it to `<cache_dir>/<sha256 of source>.wasm`.
+/// anything is written. (2) Refuse if `/.cargo/config{,.toml}` exists or the toolchain was
+/// refused. (3) Check the cache, work and target directories; lock the work directory and
+/// recreate its `cargo-home` from checksum-verified `.crate` files. (4) Write the template and
+/// `src/generated.rs` into a fresh temporary directory inside the work directory. (5) Lock the
+/// target directory; with `target_per_source`, remove `fn-*` leftovers and create this
+/// source's. Run `builder`; check the target directory's and the `.wasm`'s size, then read the
+/// `.wasm` (and remove the per-source directory, on every path). (6) Write it to
+/// `<cache_dir>/<sha256 of source>.wasm`.
 pub(crate) fn build_function_with(
     source: &str,
     gate: &SourceGate,
@@ -277,6 +364,8 @@ pub(crate) fn build_function_with(
     if let Some(found) = ambient_cargo_config(&config.cargo_config_root) {
         return Err(HostError::AmbientCargoConfig(found));
     }
+    let toolchain = config.toolchain.as_ref().map_err(Clone::clone)?;
+    let digest = hex::encode(Sha256::digest(source));
     fs::create_dir_all(cache_dir).map_err(io_at(cache_dir))?;
     let cache_canonical = cache_dir.canonicalize().map_err(io_at(cache_dir))?;
     let work_dir = private_dir(&config.work_dir)?;
@@ -290,19 +379,28 @@ pub(crate) fn build_function_with(
         .map_err(io_at(&work_dir))?;
     write_build_dir(build_dir.path(), source)?;
 
-    let target_dir = private_dir(&config.target_dir)?;
+    let target_root = private_dir(&config.target_dir)?;
     let bytes = {
-        let _target_lock = lock(&target_dir.join(TARGET_LOCK))?;
+        let _target_lock = lock(&target_root.join(TARGET_LOCK))?;
+        let per_source = if config.target_per_source {
+            remove_leftovers(&target_root)?;
+            let dir = private_dir(&target_root.join(format!("{PER_SOURCE_PREFIX}{digest}")))?;
+            Some(RemoveOnDrop(dir))
+        } else {
+            None
+        };
+        let target_dir = per_source.as_ref().map_or(&target_root, |d| &d.0);
         let wasm = builder.build(&BuildJob {
             manifest: &build_dir.path().join(TEMPLATE_MANIFEST),
             package: TEMPLATE_PACKAGE,
-            target_dir: &target_dir,
+            target_dir,
+            toolchain,
             cargo_home: &cargo_home,
             work_dir: &work_dir,
             cache_dir: &cache_canonical,
             options: &config.build,
         })?;
-        check_target_size(&target_dir, config.max_target_bytes)?;
+        check_target_size(target_dir, config.max_target_bytes)?;
         let size = fs::metadata(&wasm).map_err(io_at(&wasm))?.len();
         if size > config.max_wasm_bytes {
             return Err(HostError::BuildOutputTooLarge {
@@ -311,10 +409,14 @@ pub(crate) fn build_function_with(
                 max: config.max_wasm_bytes,
             });
         }
-        fs::read(&wasm).map_err(io_at(&wasm))?
+        let bytes = fs::read(&wasm).map_err(io_at(&wasm))?;
+        if let Some(dir) = per_source {
+            dir.remove()?;
+        }
+        bytes
     };
 
-    let dest = cache_dir.join(format!("{}.wasm", hex::encode(Sha256::digest(source))));
+    let dest = cache_dir.join(format!("{digest}.wasm"));
     let mut tmp = tempfile::NamedTempFile::new_in(cache_dir).map_err(io_at(cache_dir))?;
     tmp.write_all(&bytes).map_err(io_at(tmp.path()))?;
     tmp.persist(&dest).map_err(|e| HostError::Io {
@@ -339,6 +441,46 @@ fn lock(path: &Path) -> Result<File, HostError> {
         .map_err(io_at(path))?;
     file.lock().map_err(io_at(path))?;
     Ok(file)
+}
+
+/// A per-source target directory, removed when dropped (every failure path) or by
+/// [`RemoveOnDrop::remove`] (success, which reports the error).
+struct RemoveOnDrop(PathBuf);
+
+impl RemoveOnDrop {
+    fn remove(self) -> Result<(), HostError> {
+        let dir = std::mem::take(&mut std::mem::ManuallyDrop::new(self).0);
+        fs::remove_dir_all(&dir).map_err(io_at(&dir))
+    }
+}
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Removes every `fn-*` entry of `target_root`: per-source directories an interrupted build
+/// left behind.
+fn remove_leftovers(target_root: &Path) -> Result<(), HostError> {
+    for entry in fs::read_dir(target_root).map_err(io_at(target_root))? {
+        let entry = entry.map_err(io_at(target_root))?;
+        let name = entry.file_name();
+        if !name
+            .as_encoded_bytes()
+            .starts_with(PER_SOURCE_PREFIX.as_bytes())
+        {
+            continue;
+        }
+        let path = entry.path();
+        let removed = if entry.file_type().map_err(io_at(&path))?.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        removed.map_err(io_at(&path))?;
+    }
+    Ok(())
 }
 
 /// Fails if `target_dir` holds more than `max` bytes, after emptying it (except its lock).

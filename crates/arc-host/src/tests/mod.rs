@@ -10,11 +10,14 @@ mod fixture_lock;
 mod function;
 mod invoke;
 mod isolation;
+mod limits;
 #[cfg(feature = "llm")]
 mod llm;
+mod per_source;
 mod primitives;
 mod proposals;
 mod reservation;
+mod toolchain;
 
 use std::path::{Path, PathBuf};
 

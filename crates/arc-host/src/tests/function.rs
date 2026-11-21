@@ -41,12 +41,14 @@ fn private_config(cache: &Path) -> FunctionBuildConfig {
     config
 }
 
-/// [`private_config`] with a work directory shared by the tests: the host `CARGO_HOME` path
-/// then stays the same, so cargo rebuilds only the generated crate. Builds sharing it are
+/// [`private_config`] with a work directory shared by the tests and the shared target
+/// directory itself as cargo's target (`target_per_source` off, D40): the host `CARGO_HOME`
+/// path then stays the same, so cargo rebuilds only the generated crate. Builds sharing it are
 /// serialised by its lock.
-fn config(cache: &Path) -> FunctionBuildConfig {
+pub(super) fn config(cache: &Path) -> FunctionBuildConfig {
     let mut config = private_config(cache);
     config.work_dir = workspace_root().join("target/guests-fn-work");
+    config.target_per_source = false;
     config
 }
 
