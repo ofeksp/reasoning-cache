@@ -253,46 +253,58 @@ async fn member_requests_are_distinct() {
 }
 
 #[tokio::test]
-async fn caps_measure_the_escaped_text() {
+async fn text_caps_are_raw_and_the_run_cap_is_as_sent() {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[PASS]);
     let mut c = cfg(1, 0);
-    c.max_transcript_bytes = 16;
-    c.max_query_bytes = 16;
+    c.max_transcript_bytes = 6;
+    c.max_query_bytes = 6;
+    // The run's narration holds one `<`: as sent it is five bytes longer than raw.
+    let raw_run = serde_json::to_string(&run()).unwrap().len();
+    c.max_judge_case_bytes = raw_run + 4;
     let j = judge(&fake, c);
-    // Two `<` (six bytes each as sent) and four other bytes: 16 as sent.
+    // The transcript and expected answer are measured raw, as in Phases 1-4, so a
+    // transcript B accepted is never refused by J: six `<` fit a cap of 6.
+    let mut small_run = run();
+    small_run.narration[0] = small_run.narration[0].replace('<', "_");
     let at_cap = Reference {
-        transcript: "<<abcd".to_owned(),
-        expected_answer: Some("ab<<cd".to_owned()),
+        transcript: "<<<<<<".to_owned(),
+        expected_answer: Some("<<<<<<".to_owned()),
     };
-    assert_eq!(j.judge(&run(), &at_cap).await.unwrap(), Verdict::Pass);
+    assert_eq!(j.judge(&small_run, &at_cap).await.unwrap(), Verdict::Pass);
     let mut over = at_cap.clone();
-    over.transcript = "<<<bcd".to_owned();
-    let err = j.judge(&run(), &over).await.unwrap_err();
+    over.transcript.push('<');
+    let err = j.judge(&small_run, &over).await.unwrap_err();
     assert!(
         matches!(
             err,
             PhaseError::InputTooLarge {
                 what: "transcript",
-                len: 21,
-                cap: 16,
+                len: 7,
+                cap: 6,
                 ..
             }
         ),
         "{err:?}"
     );
     let mut over = at_cap.clone();
-    over.expected_answer = Some("<<<<".to_owned());
-    let err = j.judge(&run(), &over).await.unwrap_err();
+    over.expected_answer = Some("<<<<<<<".to_owned());
+    let err = j.judge(&small_run, &over).await.unwrap_err();
     assert!(
         matches!(
             err,
             PhaseError::InputTooLarge {
                 what: "expected answer",
-                len: 24,
+                len: 7,
                 ..
             }
         ),
+        "{err:?}"
+    );
+    // The run is measured as sent: raw it fits, escaped it is one byte over.
+    let err = j.judge(&run(), &at_cap).await.unwrap_err();
+    assert!(
+        matches!(err, PhaseError::InputTooLarge { what: "run", len, .. } if len == raw_run + 5),
         "{err:?}"
     );
     assert_eq!(fake.calls(), 1);

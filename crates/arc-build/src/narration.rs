@@ -9,7 +9,8 @@
 //! - **Narration call sites:** calls of `arc_guest::narrate(..)`, or of bare `narrate(..)` when
 //!   the file imports it from `arc_guest` (`use arc_guest::narrate` or in a
 //!   `use arc_guest::{..}` list) and binds no `narrate` of its own anywhere (item, nested item,
-//!   `let`, parameter or any other pattern, rename). If the file binds `arc_guest` itself (an
+//!   enum variant, `let`, parameter or any other pattern, rename, any other `use` of a
+//!   `narrate`, any glob import but `arc_guest`'s). If the file binds `arc_guest` itself (an
 //!   item, a `use … as arc_guest`), no call counts. A call whose argument is an empty string
 //!   literal does not count; each site counts once.
 //! - **Decision points:** each `if` (an `else if` is its own), each `match` arm beyond the
@@ -38,7 +39,7 @@ const PARSE_STACK_BYTES: usize = 128 << 20;
 #[derive(Debug, thiserror::Error)]
 pub enum NarrationError {
     /// The parsing thread could not be started.
-    #[error("the narration check thread could not start: {0}")]
+    #[error("the narration check thread could not start")]
     Spawn(#[source] std::io::Error),
     /// The parsing thread panicked (a host bug).
     #[error("the narration check failed internally (a host bug)")]
@@ -228,10 +229,33 @@ impl<'ast> Visit<'ast> for Bindings {
         visit::visit_item(self, item);
     }
 
-    /// A leaf import binds its name, except `narrate`: whether it comes from `arc_guest` is
-    /// [`imports_narrate`]'s question (another `narrate` import never makes it true).
+    /// The file's top-level `use arc_guest::..` imports are the SDK's own names, not
+    /// bindings; every other import is visited.
+    fn visit_file(&mut self, file: &'ast syn::File) {
+        for item in &file.items {
+            if let Item::Use(u) = item
+                && matches!(&u.tree, UseTree::Path(p) if p.ident == "arc_guest")
+            {
+                continue;
+            }
+            self.visit_item(item);
+        }
+    }
+
+    /// Any other leaf import binds its name, wherever it is (a block-level
+    /// `use E::narrate` shadows the file's SDK import).
     fn visit_use_name(&mut self, n: &'ast syn::UseName) {
-        self.arc_guest |= n.ident == "arc_guest";
+        self.bind(&n.ident);
+    }
+
+    /// Any other glob import may bring a `narrate` into scope (conservative).
+    fn visit_use_glob(&mut self, _: &'ast syn::UseGlob) {
+        self.narrate = true;
+    }
+
+    fn visit_variant(&mut self, v: &'ast syn::Variant) {
+        self.bind(&v.ident);
+        visit::visit_variant(self, v);
     }
 
     fn visit_use_rename(&mut self, r: &'ast syn::UseRename) {

@@ -119,31 +119,21 @@ impl Judge {
         Ok(Verdict::Pass)
     }
 
-    /// Refuses the case (no call made) when a part is over its cap or blank. Sizes are
-    /// measured as sent: JSON-escaped, with every `<` written as six bytes
-    /// ([`prompts::escape`]), quotes of a string not counted.
+    /// Refuses the case (no call made) when a part is over its cap or blank. The transcript
+    /// and expected answer are measured raw, as in Phases 1-4 (a transcript B accepted is
+    /// never refused here; escaped, it can reach 6x its cap, slice 07). The run is measured
+    /// as sent: JSON-escaped, every `<` as six bytes ([`prompts::escape`]).
     fn check_case(&self, run: &CandidateRun, reference: &Reference) -> Result<(), PhaseError> {
         let phase = Phase::Judge { member: None };
         let cfg = &self.config;
-        let mut texts = vec![(
+        check_len(
+            phase,
             "transcript",
             &reference.transcript,
             cfg.max_transcript_bytes,
-        )];
+        )?;
         if let Some(expected) = &reference.expected_answer {
-            texts.push(("expected answer", expected, cfg.max_query_bytes));
-        }
-        for (what, text, cap) in texts {
-            let len = sent_len(text).saturating_sub(2);
-            if len > cap {
-                return Err(PhaseError::InputTooLarge {
-                    phase,
-                    what,
-                    len,
-                    cap,
-                });
-            }
-            check_len(phase, what, text, cap)?;
+            check_len(phase, "expected answer", expected, cfg.max_query_bytes)?;
         }
         let (len, cap) = (sent_len(run), cfg.max_judge_case_bytes);
         if len > cap {

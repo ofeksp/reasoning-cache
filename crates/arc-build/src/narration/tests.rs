@@ -479,3 +479,46 @@ fn helpers_are_followed_however_named() {
         "no narrate call reachable",
     );
 }
+
+#[test]
+fn enum_variant_or_inner_import_named_narrate_shadows_the_sdk() {
+    let e = "enum E { narrate(&'static str) }\n";
+    for body in [
+        "pub fn run() { use E::narrate; let _ = narrate(\"x\"); }",
+        "pub fn run() { use E::*; let _ = narrate(\"x\"); }",
+        "fn h() { use self::E::*; let _ = narrate(\"x\"); }\npub fn run() { h(); }",
+    ] {
+        fails(&format!("{IMPORT}{e}{body}"), "no narrate call reachable");
+    }
+    // Without the enum, an inner named import or glob still counts as a binding.
+    for body in [
+        "pub fn run() { use other::narrate; narrate(\"x\"); }",
+        "pub fn run() { use other::*; narrate(\"x\"); }",
+    ] {
+        fails(&format!("{IMPORT}{body}"), "no narrate call reachable");
+    }
+    // A top-level glob other than arc_guest's too.
+    fails(
+        &format!("{IMPORT}use other::*;\npub fn run() {{ narrate(\"x\"); }}"),
+        "no narrate call reachable",
+    );
+}
+
+#[test]
+fn another_crate_named_arc_guest_disables_the_qualified_path() {
+    for import in [
+        "use other::arc_guest;",
+        "use other as arc_guest;",
+        "extern crate other as arc_guest;",
+    ] {
+        fails(
+            &format!("{import}\npub fn run() {{ arc_guest::narrate(\"x\"); }}"),
+            "no narrate call reachable",
+        );
+    }
+    // `use arc_guest;` names the SDK crate itself.
+    passes("use arc_guest;\npub fn run() { arc_guest::narrate(\"x\"); }");
+    passes(&format!(
+        "use arc_guest;\n{IMPORT}pub fn run() {{ narrate(\"x\"); }}"
+    ));
+}
