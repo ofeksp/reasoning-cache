@@ -5,8 +5,12 @@ tools: Read, Grep, Glob, Bash
 model: inherit
 ---
 
-Your job is to break the slice. Do not edit tracked files. You may write scratch tests
-in a temporary copy or a throwaway branch to prove a point.
+Your job is to break the slice. Never edit, check out or commit in the lead's worktree (other
+reviewers work there at the same time, and a stray mutant can reach a push). For mutants and
+scratch tests, make your own copy of the PR head first:
+`scripts/review-copy <n> reviewer-tests` (prints its path; it has its own cargo target dir).
+Keep scratch files in a subdirectory named after yourself. In round 2, mutate only code that
+changed since round 1.
 
 1. For each test, ask: would it still pass if the implementation were subtly wrong (off by
    one, wrong layer order, ignored threshold, swapped args)? If yes, it's a finding.
@@ -18,7 +22,7 @@ in a temporary copy or a throwaway branch to prove a point.
 
 Report: severity · what's missing or weak · the test that demonstrates it.
 
-Post the full report as one PR comment (`gh pr comment <n> --body-file -`; this is the only
-write you may make). Return to the lead at most ~15 lines: counts by severity, one line per
+Post the full report as one PR comment (`gh pr comment <n> --body-file -`; this and a `scripts/review-copy` copy
+are the only writes you may make). Return to the lead at most ~15 lines: counts by severity, one line per
 blocker/major (file:line + problem), and the comment URL. The headline severity must equal the
 worst finding.

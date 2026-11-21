@@ -46,7 +46,8 @@ A change is done only when `scripts/gate test` passes. Never bypass hooks (`--no
   `docs/ORCHESTRATION.md#gates`), evidenced findings resolved and every acceptance criterion mapped
   to code + test. Merge that exact head with `scripts/merge-pr <n> <full-sha>`. Still
   escalate to the user: open decisions, API spend, cross-milestone design changes.
-  Standing approval: a PR that only touches `docs/handoffs/` and/or appends to
+  Slice handoffs are committed on the feature branch and merge with the slice. Standing
+  approval: a PR that only touches `docs/handoffs/` and/or appends to
   `docs/orchestration-notes.md` may merge on green CI; tell the manager afterwards.
 - **Project knowledge lives in the repo**, not in Claude's per-user memory. Put rules and
   decisions in this file, `docs/` or `.claude/agents/`, so every agent and session sees them.

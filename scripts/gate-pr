@@ -22,7 +22,8 @@ git fetch --quiet origin "pull/$n/head"
 fetched="$(git rev-parse FETCH_HEAD)"
 [[ "$fetched" == "$head" ]] || { echo "fetched $fetched but PR #$n head is $head; retry" >&2; exit 1; }
 
-dir="$(mktemp -d "${TMPDIR:-/tmp}/gate-pr-$n.XXXXXX")"
+tmp="${TMPDIR:-/tmp}"
+dir="$(mktemp -d "${tmp%/}/gate-pr-$n.XXXXXX")"
 log="$dir.log"
 cleanup() { git worktree remove --force "$dir" >/dev/null 2>&1 || rm -rf "$dir"; }
 trap cleanup EXIT
