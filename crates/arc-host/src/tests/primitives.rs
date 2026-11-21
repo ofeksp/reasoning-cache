@@ -559,8 +559,8 @@ fn primitives_input_caps_through_the_guest() {
     );
 }
 
-/// Packages `arc-host` reaches through normal and build dependencies in `Cargo.lock`.
-fn reachable_packages(lock: &toml::Table, root: &str) -> BTreeSet<String> {
+/// Packages reachable from `roots` through normal and build dependencies in `Cargo.lock`.
+fn reachable_packages(lock: &toml::Table, roots: &[&String]) -> BTreeSet<String> {
     let packages = lock["package"].as_array().unwrap();
     let deps = |name: &str| -> Vec<String> {
         packages
@@ -579,7 +579,7 @@ fn reachable_packages(lock: &toml::Table, root: &str) -> BTreeSet<String> {
             .collect()
     };
     let mut seen = BTreeSet::new();
-    let mut todo = vec![root.to_owned()];
+    let mut todo: Vec<String> = roots.iter().map(|r| (*r).clone()).collect();
     while let Some(name) = todo.pop() {
         if seen.insert(name.clone()) {
             todo.extend(deps(&name));
@@ -590,26 +590,40 @@ fn reachable_packages(lock: &toml::Table, root: &str) -> BTreeSet<String> {
 
 #[test]
 fn primitives_no_llm_or_network_dependency() {
-    // No dependency on `arc-llm` and nothing that can open a network connection: the trait is
-    // the only path to a model, and the only real implementation is M3/06's guarded adapter.
+    // Without the `llm` feature (off by default, M3/06): no dependency on `arc-llm` and nothing
+    // that can open a network connection. The trait is the only path to a model, and the only
+    // real implementation is the guarded `LlmPrimitives` behind that feature.
     let manifest: toml::Table =
         std::fs::read_to_string(workspace_root().join("crates/arc-host/Cargo.toml"))
             .unwrap()
             .parse()
             .unwrap();
-    let direct: Vec<&String> = manifest["dependencies"]
-        .as_table()
-        .unwrap()
-        .keys()
-        .collect();
+    let deps = manifest["dependencies"].as_table().unwrap();
+    let optional = |name: &str| {
+        deps[name]
+            .get("optional")
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false)
+    };
+    let direct: Vec<&String> = deps.keys().filter(|d| !optional(d)).collect();
     assert!(direct.iter().any(|d| *d == "wasmtime"), "positive control");
+    assert!(optional("arc-llm") && optional("tokio"));
+    let features = manifest["features"].as_table().unwrap();
+    assert!(
+        !features.contains_key("default"),
+        "default features stay empty"
+    );
+    assert_eq!(
+        features["llm"],
+        toml::Value::Array(vec!["dep:arc-llm".into(), "dep:tokio".into()])
+    );
     let lock: toml::Table = std::fs::read_to_string(workspace_root().join("Cargo.lock"))
         .unwrap()
         .parse()
         .unwrap();
     // Over-approximates (features are not resolved), so a hit on a forbidden name is real
     // enough to look at.
-    let reachable = reachable_packages(&lock, "arc-host");
+    let reachable = reachable_packages(&lock, &direct);
     assert!(reachable.contains("wasmtime"), "positive control");
     for forbidden in [
         "arc-llm",

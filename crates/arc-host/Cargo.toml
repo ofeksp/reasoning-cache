@@ -11,10 +11,14 @@ repository.workspace = true
 [features]
 # Exports the scripted `FakePrimitives`/`PrimitiveCall` for other crates' tests (D26).
 test-support = []
+# `LlmPrimitives`: the `Primitives` adapter over `arc_llm::LlmClient` (D25, M3/06).
+llm = ["dep:arc-llm", "dep:tokio"]
 
 [dependencies]
 arc-core.workspace = true
 arc-embed.workspace = true
+arc-llm = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["rt", "time"] }
 hex.workspace = true
 proc-macro2.workspace = true
 rustix.workspace = true
@@ -28,6 +32,9 @@ wasmparser.workspace = true
 wasmtime.workspace = true
 
 [dev-dependencies]
+# The paid fake client (`LlmClient::fake_paid`) for the `llm` adapter's tests.
+arc-llm = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 stats_alloc.workspace = true
 wat.workspace = true
 

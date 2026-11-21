@@ -379,6 +379,18 @@ impl BudgetGuard {
         Ok(Self::new(config, prices, Arc::new(SystemClock)))
     }
 
+    /// A guard on `config` (any ledger path, e.g. in a temp dir), with the **bundled** price
+    /// table on the system clock, for other crates' tests (feature `test-support`; D18 keeps
+    /// the ledger path fixed everywhere else). Touches no file.
+    ///
+    /// # Errors
+    /// The bundled price table could not be loaded.
+    #[cfg(feature = "test-support")]
+    pub fn for_tests(config: BudgetConfig) -> Result<Self, BudgetError> {
+        let prices = Arc::new(PriceTable::bundled()?);
+        Ok(Self::new(config, prices, Arc::new(SystemClock)))
+    }
+
     /// The configuration in use.
     pub fn config(&self) -> &BudgetConfig {
         &self.inner.config

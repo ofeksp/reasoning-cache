@@ -7,6 +7,8 @@ mod dispatch;
 mod function;
 mod invoke;
 mod isolation;
+#[cfg(feature = "llm")]
+mod llm;
 mod primitives;
 mod proposals;
 

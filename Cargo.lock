@@ -72,6 +72,7 @@ version = "0.1.0"
 dependencies = [
  "arc-core",
  "arc-embed",
+ "arc-llm",
  "hex",
  "proc-macro2",
  "rustix",
@@ -81,6 +82,7 @@ dependencies = [
  "syn 3.0.10",
  "tempfile",
  "thiserror",
+ "tokio",
  "toml",
  "wasmparser 0.261.0",
  "wasmtime",
