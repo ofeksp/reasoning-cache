@@ -105,3 +105,11 @@ the orchestration. Sources for that review:
   default) and a two-level test worked here. From M3/04, leads are background subagents and talk
   to the manager by ending their turn. To watch in the review: whether the manager's context
   grows from lead reports, and whether the user misses steering leads directly.
+- **(M3 lead, 03) Resuming the same reviewers for round 2 was cheap and focused.** Sending the
+  round-1 reviewers the delta via SendMessage, so they kept their context, made round 2 fast
+  (spec in 45 s, rust in about 1 min). The tests and security reviewers re-ran their own mutants
+  and repro against the fix.
+- **(M3 lead, 03) The manager added conditions mid-review, and that worked.** Conditions arrived
+  while round 1 was running: the cross-instance memory test plus a mutation proof, and the D26
+  amendment terms. Forwarding them to the implementer at once kept it to two rounds. Pre-agreeing
+  "mutation-confirmed" as the bar for binding tests would remove the back-and-forth.
