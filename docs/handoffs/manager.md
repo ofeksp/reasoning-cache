@@ -12,15 +12,21 @@ Last updated: 2026-11-21 (main at `2bf1394`).
 - Leads run as **background subagents** of the manager from M3/04 on (`docs/ORCHESTRATION.md`,
   "Running a lead as a subagent"): the M3/03 lead was the last app session (`m3-lead-03`). Earlier leads were app sessions: `m1-lead`, `m2-lead`, `m3-lead-01b`,
   `m3-lead-02`, all archived.
-- The manager approves every merge (rules in `CLAUDE.md`). Before approving, verify yourself:
-  CI on the PR head, MERGEABLE against `main`, `unwrap`/`expect`/`allow`/`unsafe` outside tests,
+- The manager approves every merge (rules in `CLAUDE.md`). `scripts/pr-check <n>` gathers the
+  evidence (it is not an approval); re-run `scripts/gate-pr <n> <level>` yourself on the exact
+  head, and merge with `scripts/merge-pr <n> <full-sha>`. Before approving, verify yourself:
+  the gate on the PR head, MERGEABLE against `main`, `unwrap`/`expect`/`allow`/`unsafe` outside tests,
   new deps go through `[workspace.dependencies]`, and `ARCHITECTURE.md` diffs are only the
   rows the PR claims.
 - Force-push is denied, so branches merge `main` in rather than rebasing. Merge PRs with
   `gh pr merge --merge`.
 - **Decision numbers:** claimed in open PRs before they reach `main`. Check `main` *and* open
-  PRs. Used so far: D1–D36 on `main` (next free: D37).
-- Polling CI with `gh` is avoided. Check once when a lead reports in.
+  PRs; `scripts/next-decision` prints the highest and the next free one.
+- Long CI or gate waits run in the background (`run_in_background`, or a background job with
+  a done-file), and leads poll in short foreground loops; don't spend manager turns polling.
+  Check once when a lead reports in. Measure Actions use with `scripts/ci-usage` at each
+  checkpoint (cap 1,500 min/month, warning at 1,200).
+- Update this file once per milestone and at compaction checkpoints, not after every merge.
 
 ## In flight
 | Item | State | Manager's open conditions |

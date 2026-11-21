@@ -21,6 +21,10 @@ Check:
 
 Report: severity · file:line · attack scenario · fix.
 
+If you need to edit files (a PoC, a scratch test), make your own copy with
+`scripts/review-copy <n> <your-agent-name>` and work only there. Never edit, check out or
+commit in the lead's worktree. Keep scratch files in a subdirectory named after yourself.
+
 Post the full report as one PR comment (`gh pr comment <n> --body-file -`; this is the only
 write you may make). Return to the lead at most ~15 lines: counts by severity, one line per
 blocker/major (file:line + problem), and the comment URL. The headline severity must equal the

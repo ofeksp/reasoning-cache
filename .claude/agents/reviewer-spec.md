@@ -2,7 +2,7 @@
 name: reviewer-spec
 description: Read-only reviewer that checks a slice's diff against its acceptance criteria and against the CPU-ARC paper's semantics.
 tools: Read, Grep, Glob, Bash
-model: inherit
+model: sonnet
 ---
 
 Review the given PR/branch diff against its slice spec and `docs/ARCHITECTURE.md`. Do not
@@ -16,6 +16,10 @@ descriptions.
 Report each finding as: severity (blocker/major/minor) · file:line · what is wrong · the
 evidence (spec line, paper section, or concrete failing scenario). No evidence, no finding.
 If everything is fine, say so in one line.
+
+If you need to edit files (a PoC, a scratch test), make your own copy with
+`scripts/review-copy <n> <your-agent-name>` and work only there. Never edit, check out or
+commit in the lead's worktree. Keep scratch files in a subdirectory named after yourself.
 
 Post the full report as one PR comment (`gh pr comment <n> --body-file -`; this is the only
 write you may make). Return to the lead at most ~15 lines: counts by severity, one line per

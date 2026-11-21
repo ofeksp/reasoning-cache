@@ -15,21 +15,22 @@ default, `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH`; verified in this app on 2026-11
 manager spawns leads and leads spawn implementers and reviewers, all from one session. A lost
 lead costs one respawn, not lost work, because all state lives in files (below).
 
-History: leads were first agent-team teammates (not available in the desktop app), then
-separate **app sessions** (M1–M3/03). Sessions had to be started on a turn the user started:
-while the user was on Remote Control, the app refused to start, clear or archive sessions on
-turns triggered by another session's message, so every rotation stalled until the user wrote
-(no setting changes this; checked in the docs 2026-11-21). Subagents have no such limit. An app
-session is still fine for a lead the user wants to open and steer, started on a user turn.
+**Subagent leads are the only default (A6).** Leads were first agent-team teammates, then app
+sessions (M1–M3/03), whose rotations stalled whenever the app refused to start or archive a
+session on a turn the user didn't start. An app-session lead is used only when the user asks to
+open and steer one; it is started on a user turn and otherwise follows the same rules.
 
 **Running a lead as a subagent:**
 - The manager spawns it with the Agent tool: `subagent_type: "lead"`, `isolation: "worktree"`,
   in the background. The brief is the slice, the latest handoff and the slice's binding criteria.
 - A lead talks to the manager by **ending its turn** with a short report: an approval request,
   a question, or "ready to rotate". The manager answers with `SendMessage` to that agent, which
-  resumes it with its context. Leads never wait idle for an answer they don't need.
+  resumes it with its context. Leads never wait idle for an answer they don't need. The manager
+  doesn't answer a lead notification that asks for nothing.
 - Leads run their implementers and reviewers as **foreground** nested subagents (reviewers in
-  parallel, in one message) and wait for CI with one blocking `gh pr checks <n> --watch`.
+  parallel, in one message). They wait for CI or a background resume in short foreground loops
+  (`for i in $(seq 17); do gh pr checks <n> … && break; sleep 10; done`): a foreground command
+  longer than 180 s is moved to the background.
   Spawn implementers with worktree isolation so the `SubagentStop` gate hook runs in their tree.
 - Implementers and reviewers spawn nothing.
 - If the manager is compacted or cleared and loses a lead's agent id, it starts a fresh lead
@@ -132,50 +133,57 @@ output.
   docs-only PR; see Gates for the cap and the CI outage), evidenced findings resolved, and every
   acceptance criterion mapped to code + test; reads the diff when needed. `scripts/pr-check <n>`
   gathers the evidence, and `scripts/merge-pr <n> <full-sha>` merges that exact head.
-- Spawns one `lead` teammate per ready milestone with: milestone row, relevant
-  ARCHITECTURE sections, latest handoff. Parallel leads only for independent milestones
-  (e.g. M1 ∥ M2) that touch different crates.
-- On a handoff (or a teammate that died): updates `PLAN.md`, respawns a lead from the
+- Spawns one `lead` subagent per slice with: the slice (or milestone row), relevant
+  ARCHITECTURE sections, the latest handoff, the binding criteria and the next free D-number
+  (`scripts/next-decision`). Parallel leads only for independent work that touches different
+  crates.
+- On a handoff (or a lead that died): updates `PLAN.md`, spawns a fresh lead from the
   handoff.
 - Escalates to you: any "open" decision in ARCHITECTURE.md, cross-milestone design changes,
   anything that would spend API money.
 - **Keeps working without asking** (user, 2026-11-20): routine steps inside these rules (starting
-  the next slice or milestone, rotating and archiving leads, approving and merging, checkpoint
+  the next slice or milestone, rotating leads, approving and merging, checkpoint
   PRs) need no go-ahead from the user. Only the must-wait items in `docs/owner-questions.md`
   wait for the user.
 - **Owner questions** go to `docs/owner-questions.md`, not only to chat, because the user is not
   always available. Reversible decisions inside the rules are made provisionally and logged
   there; hard ones get research from a lead or subagent first. The file lists what must always
   wait for the user (spend, credentials, terms, big downloads, weakening safety rules).
-- **Checkpoints, so the manager can be compacted or cleared.** At every natural pause (a merge,
-  a decision, a lead report that changes state) the manager makes sure everything that exists
-  only in its conversation is in the repo: `docs/handoffs/manager.md`, `docs/owner-questions.md`,
-  `PLAN.md`, `ARCHITECTURE.md`. Once those are merged to `main` (handoff-only PRs merge on green
-  CI), the manager ends its message with "Safe to compact." The user aims to keep the
+- **Checkpoints, so the manager can be compacted or cleared.** The manager updates
+  `docs/handoffs/manager.md` once per milestone and at compaction checkpoints, not after every
+  merge (A4). At a checkpoint it makes sure everything that exists only in its conversation is
+  in the repo: `docs/handoffs/manager.md`, `docs/owner-questions.md`, `PLAN.md`,
+  `ARCHITECTURE.md`. Once those are merged to `main` (handoff-only PRs merge on green CI), the
+  manager ends its message with "Safe to compact." The user aims to keep the
   manager's context under ~40%; the manager cannot see that percentage, so it checkpoints often
   rather than waiting to be asked. After a compact or clear, the manager rereads
   `docs/handoffs/manager.md` and `docs/owner-questions.md` first.
 - **Orchestration notes:** anything that worked badly or well about this setup goes to
-  `docs/orchestration-notes.md` for a later review with the user.
+  `docs/orchestration-notes.md` for a later review with the user. Notes ride in the next PR
+  that touches docs (often the slice's own PR), not in a PR of their own.
 
-### Lead (teammate, one per milestone, replaceable)
-- Splits the milestone into slices (one PR each, ~≤400 changed lines, independently
-  testable) and writes specs from `docs/slices/TEMPLATE.md`.
+### Lead (subagent, one per slice, replaceable)
+- Splits the milestone into slices (one PR each, independently testable) and writes specs
+  from `docs/slices/TEMPLATE.md`. **Size target (A9):** about 400 production lines, excluding
+  tests and docs. Plan hardening (limits, DoS bounds, review-driven fixes that are known up
+  front) as its own slice from the start, as M3/05a and 05b did.
+- Classifies each slice in its spec (code or docs; paper semantics or money; sandbox, generated
+  code, network, secrets or `unsafe`), which picks the reviewers (see Reviewers).
 - Per slice: create worktree + branch → spawn `implementer` → (hook guarantees `gate test`
-  passed) → push, open PR → spawn reviewers in parallel → triage → send evidenced findings
-  back → when findings are resolved: merge the latest `main` in, run `scripts/gate-pr <n> full`
+  passed) → push, open PR → spawn the slice's reviewers in parallel right away (they start
+  after the implementer's local `gate test`, not after CI) → triage → send evidenced findings
+  back → when findings are resolved: commit the slice handoff on the branch, merge the latest `main` in, run `scripts/gate-pr <n> full`
   on that head and start the approval-time CI run (Gates) → ask the manager to approve (PR link,
   full head SHA, gate comment and CI run, acceptance-criteria mapping, review outcome) → the
   exact head merges only after approval (`scripts/merge-pr <n> <full-sha>`).
-- Writes a handoff after every slice.
+- Writes a handoff after every slice and **commits it on the feature branch before the
+  approval request**, so it merges with the slice (A4). If the head changes in the approval
+  round, the lead updates the handoff in the same push.
 - **Context budget.** A lead lives for **one slice** (two at most for tiny ones). After
-  the slice merges and its handoff is on `main`, the lead reports "ready to rotate" and stops;
-  the manager spawns a fresh lead from the milestone's latest handoff (and archives the session,
-  if the lead was an app session). A lead whose context is still large mid-slice says so, writes an interim handoff and
-  asks to rotate. Rotation is cheap because the handoff, the spec and the PR hold the state.
-- **App-session leads only, when the user is away:** if a session lead's rotation is refused
-  (Remote Control, see above), clear the idle session and send it the next brief, or let it
-  continue for one more slice; switch to a subagent lead at the next rotation.
+  the slice merges (its handoff with it), the lead reports "ready to rotate" and stops;
+  the manager spawns a fresh lead from the milestone's latest handoff. A lead whose context is
+  still large mid-slice says so, writes an interim handoff and asks to rotate. Rotation is cheap
+  because the handoff, the spec and the PR hold the state.
 - **Keep reports out of the lead's context.** Reviewers post their full report as a PR comment
   and return only a short summary (see below). Implementers put details in the PR description
   and return a short summary. Leads don't paste diffs, CI logs or whole files into their own
@@ -192,19 +200,34 @@ output.
   return at most ~15 lines to the lead: counts by severity, one line per blocker/major
   (file:line + problem), and the comment URL. Minors are only in the comment. The headline
   severity must equal the worst finding.
-| Reviewer | Looks for | When |
-|---|---|---|
-| `reviewer-spec` | Acceptance criteria met; paper semantics preserved (cite section) | every slice |
-| `reviewer-rust` | API design, errors, ownership/async, perf traps, docs | every slice |
-| `reviewer-tests` | Tests that would still pass if the code were wrong; writes a breaking test | every slice |
-| `reviewer-security` | Generated-code sandboxing, secrets, model-output injection, `unsafe` | slices touching those; mandatory in M3 |
+- **Matrix by slice type (A1).** The lead records the slice's classification in the spec; the
+  manager can add reviewers.
+
+| Reviewer | Looks for | When | Model |
+|---|---|---|---|
+| `reviewer-tests` | Tests that would still pass if the code were wrong; writes a breaking test | every code slice | inherit |
+| `reviewer-rust` | API design, errors, ownership/async, perf traps, docs | every code slice | inherit |
+| `reviewer-security` | Generated-code sandboxing, secrets, model-output injection, `unsafe` | slices that touch the sandbox, generated code, network, secrets, money or `unsafe` | inherit |
+| `reviewer-spec` | Acceptance criteria met; paper semantics preserved (cite section) | slices that implement paper semantics or money rules; otherwise the lead's criteria mapping is enough. Docs and process PRs: as the lead or manager decides | `sonnet` (A7) |
+
+- **Round 2 is targeted.** It runs only the reviewer types that raised a blocker or major in
+  round 1, plus `reviewer-tests` when tests changed. Money and security slices keep the full
+  round 2 of the types they ran (in M2, round 2 found money bugs). Resume the round-1 reviewers
+  with `SendMessage`. Round-2 minors go out as one cleanup push that the lead checks itself.
+- **Edits only in a throwaway copy (A2).** A reviewer that edits files (mutants, PoCs) works in
+  its own copy of the PR head from `scripts/review-copy <n> <agent>` and never edits, checks out
+  or commits in the lead's worktree. In round 2 it mutates only code changed since round 1. Each
+  agent keeps its scratch files in a subdirectory named after itself.
 
 Prior art agrees that a single reviewer tends to anchor on one kind of issue. Independent
-lenses with fixed checklists get better coverage than more free-form "perspectives". For
-the highest-stakes slices (M3 sandbox, M4 builder loop), run `reviewer-spec` on a
-different model than the implementer for independence.
+lenses with fixed checklists get better coverage than more free-form "perspectives".
+`reviewer-spec` runs on Sonnet, a different model than the implementer, which keeps it
+independent on the highest-stakes slices (M3 sandbox, M4 builder loop). `reviewer-tests` and
+`reviewer-security` stay on the inherited model because they find most majors and build PoCs;
+`reviewer-rust` stays there too (it found the M3/06 blocker).
 
 ## Cost hygiene (agents are on a subscription, but limits still apply)
 - Leads and reviewers get the spec + diff, not whole-repo dumps.
-- Use a mid-tier model for `reviewer-rust`/`reviewer-tests` and for mechanical slices.
+- Reviewer models are set in the agent files' frontmatter (table above): only `reviewer-spec`
+  is on Sonnet. A mid-tier model is fine for mechanical slices.
 - 3 parallel leads is a ceiling, not a target.

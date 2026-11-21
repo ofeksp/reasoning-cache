@@ -10,8 +10,10 @@
 #   `--no-v` (git accepts abbreviations of --no-verify), `core.hooks`/`hooksPath`, `GIT_CONFIG`
 #   (config from the environment), `SKIP=`/`PREK_SKIP=`, `commit-tree`, `.git/hooks`, or
 #   `prek|pre-commit uninstall`;
-# and a segment (split on ; & | newline) that mentions `commit` is refused when it has `-n` or a
-# short-flag cluster containing `n` (`-nm`, `-an`).
+# and a git commit segment (split on ; & | newline) is refused when it has `-n` or a short-flag
+# cluster containing `n` (`-nm`, `-an`). A segment is a git commit when a `git` word is followed
+# later by a `commit` word (`git -C dir commit`), or when it defines an alias to commit
+# (`git -c alias.ci=commit ci -n`). So `rg -n commit_id` or `git log -n 5` are not refused.
 # The check is textual, so a commit message that mentions these flags is refused too: a false
 # refusal is cheaper than a bypass (reword the message, or commit with `-F <file>`).
 # Malformed JSON is inspected raw, so it fails closed. The `permissions.deny` entries in
@@ -51,8 +53,16 @@ flat="$(printf '%s' "$cmd" | tr -d "\"'\\\\" | tr '[:upper:]' '[:lower:]')"
 
 segments="$(printf '%s\n' "$flat" | tr ';&|' '\n\n\n')"
 while IFS= read -r seg; do
-  [[ "$seg" == *commit* ]] || continue
   read -r -a words <<<"$seg"
+  is_commit=0
+  [[ "$seg" == *alias.*commit* ]] && is_commit=1
+  seen_git=0
+  for w in ${words[@]+"${words[@]}"}; do
+    if [[ "$w" == git || "$w" == */git ]]; then seen_git=1
+    elif (( seen_git )) && [[ "$w" == commit ]]; then is_commit=1
+    fi
+  done
+  (( is_commit )) || continue
   for w in ${words[@]+"${words[@]}"}; do
     [[ "$w" =~ ^-[a-z]*n[a-z]*$ ]] && refuse "'$w' (-n is --no-verify on git commit)"
   done
