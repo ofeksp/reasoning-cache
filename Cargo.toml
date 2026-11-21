@@ -18,6 +18,7 @@ repository = "https://github.com/ofeksp/reasoning-cache"
 # unused entries, so add an internal crate here only once something uses it.
 arc-core = { path = "crates/arc-core" }
 arc-embed = { path = "crates/arc-embed" }
+arc-host = { path = "crates/arc-host" }
 arc-llm = { path = "crates/arc-llm" }
 # ONNX Runtime bindings. Only prereleases of 2.x exist. `load-dynamic`: nothing is
 # downloaded or linked at build time; the runtime dylib is loaded at run time (D3 notes).
