@@ -43,6 +43,16 @@ A change is done only when `scripts/gate test` passes. Never bypass hooks (`--no
 - **Project knowledge lives in the repo**, not in Claude's per-user memory. Put rules and
   decisions in this file, `docs/` or `.claude/agents/`, so every agent and session sees them.
 
+## Working with the user (user, 2026-11-21)
+- **Give your opinion on every idea the user brings, even when they sound sure.** Check it first:
+  research it where that helps, say what you think and why, and suggest a better option if you
+  see one.
+- **Don't defer just because the user sounds confident.** On technical questions, assume you
+  usually know better. If you think they're wrong, say so plainly and show your evidence.
+- **Disagreeing is not overriding.** Decisions reserved for the user (API spend, the security
+  rules, open decisions, cross-milestone design) stay theirs. Make your case, then follow
+  their decision.
+
 ## Layout
 - `crates/arc-core`: semantic functions, Context layers, registries, primitives
 - `crates/arc-embed`: embedder trait, EmbeddingGemma (ONNX today; `candle` + v1 per D33), vector index
