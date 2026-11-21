@@ -6,6 +6,7 @@ mod build;
 mod calibration;
 mod dispatch;
 mod fixture;
+mod fixture_lock;
 mod function;
 mod invoke;
 mod isolation;

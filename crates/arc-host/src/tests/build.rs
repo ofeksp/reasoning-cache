@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use super::fixture::lock_target;
+use super::fixture::{TargetLock, lock_target};
 use super::{guest, shared_guest_target, workspace_root};
 use crate::guest_build::{PINNED_TOOLCHAIN, build_command, redacted_tail, redaction_dirs};
 use crate::{BuildOptions, HostError, build_guest};
@@ -15,10 +15,13 @@ fn guests_manifest() -> PathBuf {
     workspace_root().join("guests/Cargo.toml")
 }
 
-/// The fixture target directory. A test that builds into it holds its lock
-/// (`fixture::lock_target`) for the build, so fixture readers never see its cargo at work.
-fn shared_target() -> PathBuf {
-    shared_guest_target()
+/// The fixture target directory, only together with its lock (`fixture::lock_target`): a test
+/// that builds into it holds the lock for the build, so fixture readers never see its cargo at
+/// work. There is deliberately no accessor for the bare path. Not re-entrant: don't call
+/// `guest()` while holding it.
+fn locked_shared_target() -> (TargetLock, PathBuf) {
+    let target = shared_guest_target();
+    (lock_target(&target), target)
 }
 
 fn build_err(manifest: &Path, package: &str, target: &Path, options: &BuildOptions) -> HostError {
@@ -52,11 +55,11 @@ fn copy_guests(dir: &Path) {
 
 #[test]
 fn build_guest_unknown_package_errors() {
-    let _lock = lock_target(&shared_target());
+    let (_lock, shared) = locked_shared_target();
     let err = build_err(
         &guests_manifest(),
         "no-such-guest",
-        &shared_target(),
+        &shared,
         &BuildOptions::default(),
     );
     match err {
@@ -67,14 +70,9 @@ fn build_guest_unknown_package_errors() {
 
 #[test]
 fn build_guest_rejects_bad_package_name() {
-    let _lock = lock_target(&shared_target());
+    let (_lock, shared) = locked_shared_target();
     for name in ["--locked", "", "a b", "../x", "-p"] {
-        let err = build_err(
-            &guests_manifest(),
-            name,
-            &shared_target(),
-            &BuildOptions::default(),
-        );
+        let err = build_err(&guests_manifest(), name, &shared, &BuildOptions::default());
         assert!(
             matches!(err, HostError::InvalidPackageName(_)),
             "{name}: {err:?}"
@@ -179,11 +177,11 @@ fn poisoned_env_child() {
     if std::env::var_os("ARC_HOST_POISONED_CHILD").is_none() {
         return;
     }
-    let _lock = lock_target(&shared_target());
+    let (_lock, shared) = locked_shared_target();
     let wasm = build_guest(
         &guests_manifest(),
         "echo",
-        &shared_target(),
+        &shared,
         &BuildOptions::default(),
     )
     .unwrap_or_else(|e| panic!("poisoned env reached the build: {e}"));
@@ -347,11 +345,11 @@ fn build_guest_is_locked() {
 
 #[test]
 fn build_guest_accepts_relative_paths() {
-    let _lock = lock_target(&shared_target());
+    let (_lock, shared) = locked_shared_target();
     let absolute = build_guest(
         &guests_manifest(),
         "echo",
-        &shared_target(),
+        &shared,
         &BuildOptions::default(),
     )
     .unwrap();
@@ -376,11 +374,11 @@ fn build_guest_accepts_relative_paths() {
 
 #[test]
 fn build_guest_missing_manifest_is_io() {
-    let _lock = lock_target(&shared_target());
+    let (_lock, shared) = locked_shared_target();
     let err = build_err(
         Path::new("/nonexistent/Cargo.toml"),
         "echo",
-        &shared_target(),
+        &shared,
         &BuildOptions::default(),
     );
     match err {

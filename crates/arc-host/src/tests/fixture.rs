@@ -7,8 +7,10 @@
 //!   already did for that package (a per-package marker holding the run id and the `.wasm`
 //!   path, written by an atomic rename after the build succeeded), and reads the `.wasm`
 //!   **before** releasing the lock;
-//! - a test that builds into the shared target itself (`tests::build`) holds the same lock for
-//!   its build ([`lock_target`]).
+//! - a test that builds into the shared target itself holds the same lock for its build
+//!   ([`lock_target`]): `tests::build` (it can only get the shared path together with the lock,
+//!   `build::locked_shared_target`) and the `outputs_alloc` integration binary (it includes
+//!   `tests/fixture_lock.rs` by `#[path]`, so the lock path has one definition).
 //!
 //! So no reader can open a `.wasm` that another process's cargo is writing. Staleness: the
 //! marker is only trusted within one run (`NEXTEST_RUN_ID`, or this process when nextest is not
@@ -43,31 +45,7 @@ pub(super) fn run_id() -> &'static str {
     })
 }
 
-/// Fixture metadata (lock and markers) inside a guest target directory.
-fn meta_dir(target: &Path) -> PathBuf {
-    target.join(".arc-fixture")
-}
-
-/// The lock file guarding `target`.
-pub(super) fn lock_path(target: &Path) -> PathBuf {
-    meta_dir(target).join("lock")
-}
-
-/// Exclusive access to a shared guest target directory; released on drop (or process exit).
-pub(super) struct TargetLock(#[allow(dead_code)] File);
-
-/// Blocks until this process holds the exclusive lock on `target`.
-pub(super) fn lock_target(target: &Path) -> TargetLock {
-    std::fs::create_dir_all(meta_dir(target)).unwrap();
-    let file = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(lock_path(target))
-        .unwrap();
-    file.lock().unwrap();
-    TargetLock(file)
-}
+pub(super) use super::fixture_lock::{TargetLock, lock_path, lock_target, meta_dir};
 
 fn marker_path(target: &Path, package: &str) -> PathBuf {
     meta_dir(target).join(format!("{package}.built"))
@@ -90,6 +68,8 @@ pub(super) fn fixture_in(
     run: &str,
     build: impl FnOnce(&str, &Path) -> Result<PathBuf, HostError>,
 ) -> Vec<u8> {
+    // Held until the bytes are read: a no-op cargo run by another writer replaces the `.wasm`
+    // (new inode), so reading after the unlock can see it missing.
     let _lock = lock_target(target);
     if let Some(wasm) = marked_wasm(target, package, run) {
         return std::fs::read(wasm).unwrap();
@@ -292,12 +272,154 @@ mod tests {
         assert_eq!(bytes, b"ok");
     }
 
-    /// The run id is nextest's when set (children of a test inherit it).
+    /// Under nextest (`NEXTEST=1`) the run id is nextest's `NEXTEST_RUN_ID`, and it must be
+    /// set: without it every test process would rebuild every fixture (still correct, but the
+    /// parallel speed-up would silently vanish). Otherwise it is a per-process id.
     #[test]
     fn run_id_follows_nextest() {
-        match std::env::var(RUN_ID_VAR) {
-            Ok(id) if !id.is_empty() => assert_eq!(run_id(), id),
-            _ => assert!(run_id().starts_with("process-"), "{}", run_id()),
+        if std::env::var_os("NEXTEST").is_some() {
+            let id = std::env::var(RUN_ID_VAR)
+                .unwrap_or_else(|_| panic!("nextest no longer exports {RUN_ID_VAR}"));
+            assert!(!id.is_empty(), "{RUN_ID_VAR} is empty");
+            assert_eq!(run_id(), id);
+        } else {
+            assert!(run_id().starts_with("process-"), "{}", run_id());
+        }
+    }
+
+    /// Runs only as a child of `run_id_without_nextest_is_unique_per_process`.
+    #[test]
+    fn run_id_child() {
+        if std::env::var_os("ARC_RUN_ID_CHILD").is_none() {
+            return;
+        }
+        println!("RUN_ID={}", run_id());
+    }
+
+    /// Without nextest (plain `cargo test`), two processes never share a run id, so a later
+    /// `cargo test` never trusts an earlier one's markers.
+    #[test]
+    fn run_id_without_nextest_is_unique_per_process() {
+        let ids: Vec<String> = (0..2)
+            .map(|_| {
+                let out = Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "tests::fixture::tests::run_id_child",
+                        "--exact",
+                        "--nocapture",
+                    ])
+                    .env("ARC_RUN_ID_CHILD", "1")
+                    .env_remove(RUN_ID_VAR)
+                    .env_remove("NEXTEST")
+                    .output()
+                    .unwrap();
+                let text = String::from_utf8_lossy(&out.stdout).into_owned();
+                text.lines()
+                    .find_map(|l| l.strip_prefix("RUN_ID="))
+                    .unwrap_or_else(|| panic!("{text}"))
+                    .to_owned()
+            })
+            .collect();
+        assert!(ids[0].starts_with("process-"), "{ids:?}");
+        assert_ne!(ids[0], ids[1]);
+    }
+
+    /// A failed build in a new run never serves the previous run's `.wasm` (the marker is only
+    /// rewritten after a successful build).
+    #[test]
+    fn fixture_failed_rebuild_never_serves_the_previous_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let ok = |run: &str, body: &'static str| {
+            fixture_in(&target, "echo", run, |p, t| {
+                let out = t.join(format!("{p}.wasm"));
+                std::fs::write(&out, body).unwrap();
+                Ok(out)
+            })
+        };
+        assert_eq!(ok("run-a", "old"), b"old");
+        let failed = std::panic::catch_unwind(|| {
+            fixture_in(&target, "echo", "run-b", |_, _| {
+                Err(HostError::MissingArtifact(PathBuf::from("x")))
+            })
+        });
+        assert!(failed.is_err());
+        assert_eq!(
+            ok("run-b", "new"),
+            b"new",
+            "stale bytes from run-a served in run-b"
+        );
+    }
+
+    const RIVAL_LEN: usize = 2 << 20;
+
+    /// Rewrites `wasm` under the target lock the way another process's cargo would: truncate,
+    /// then write [`RIVAL_LEN`] bytes in chunks with pauses. Under the lock a reader sees the
+    /// whole file before or after; a read outside the lock can see a truncated one.
+    fn spawn_rival(target: &Path, wasm: &Path) -> std::thread::JoinHandle<()> {
+        let (t, o) = (target.to_path_buf(), wasm.to_path_buf());
+        std::thread::spawn(move || {
+            let _l = lock_target(&t);
+            let mut file = File::create(&o).unwrap();
+            for chunk in vec![7u8; RIVAL_LEN].chunks(RIVAL_LEN / 4) {
+                file.write_all(chunk).unwrap();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        })
+    }
+
+    /// The bytes are read while the lock is still held, on the build path: a rival queued on
+    /// the lock rewrites the `.wasm` as soon as it gets it, so a read after the unlock sees a
+    /// short file.
+    #[test]
+    fn fixture_bytes_are_read_before_the_lock_is_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        for i in 0..50 {
+            let mut rival = None;
+            let got = fixture_in(&target, "echo", &format!("run-{i}"), |p, t| {
+                let out = t.join(format!("{p}.wasm"));
+                std::fs::write(&out, vec![7u8; RIVAL_LEN]).unwrap();
+                rival = Some(spawn_rival(t, &out));
+                std::thread::sleep(Duration::from_millis(5)); // the rival is now queued
+                Ok(out)
+            });
+            rival.unwrap().join().unwrap();
+            assert_eq!(got.len(), RIVAL_LEN, "iteration {i}: read after the unlock");
+        }
+    }
+
+    /// The same on the marker-hit path (this run already built the package). This thread holds
+    /// the lock while the rival and the reader queue; whichever gets it first, the reader must
+    /// see the whole file.
+    #[test]
+    fn fixture_bytes_are_read_before_the_lock_is_released_on_a_marker_hit() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let wasm = target.join("echo.wasm");
+        let build = |p: &str, t: &Path| {
+            let out = t.join(format!("{p}.wasm"));
+            std::fs::write(&out, vec![7u8; RIVAL_LEN]).unwrap();
+            Ok(out)
+        };
+        assert_eq!(fixture_in(&target, "echo", "run", build).len(), RIVAL_LEN);
+        for i in 0..50 {
+            let held = lock_target(&target);
+            let reader = {
+                let target = target.clone();
+                std::thread::spawn(move || {
+                    fixture_in(&target, "echo", "run", |_, _| {
+                        panic!("the marker of this run must be used")
+                    })
+                })
+            };
+            std::thread::sleep(Duration::from_millis(5)); // the reader queues first
+            let rival = spawn_rival(&target, &wasm);
+            std::thread::sleep(Duration::from_millis(5)); // then the rival
+            drop(held);
+            let got = reader.join().unwrap();
+            rival.join().unwrap();
+            assert_eq!(got.len(), RIVAL_LEN, "iteration {i}: read outside the lock");
         }
     }
 }

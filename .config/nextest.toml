@@ -31,14 +31,18 @@ function-build = { max-threads = 1 }
 cold-build = { max-threads = 2 }
 
 # A cargo build uses several cores, so these tests take 2 of nextest's slots (`--test-threads`,
-# default: the number of CPUs): on 4 vCPUs, one cargo build runs beside at most 2 other tests.
+# default: the number of CPUs): on 4 vCPUs, one cargo build runs beside at most 2 other tests,
+# and two cold builds take all 4 slots, so nothing else (not even the next `function-build`
+# test, the critical path) starts until one ends. If CI is slow, the knob is `cold-build`
+# max 1 (or a CI profile), not the watchdog. `isolation_child` is a no-op as a top-level test
+# (it only builds as the child of the `isolation_*` tests), so it is left out of the group.
 [[profile.default.overrides]]
 filter = 'package(arc-host) & (test(/^tests::function::/) | binary(e2e_gsm8k))'
 test-group = 'function-build'
 threads-required = 2
 
 [[profile.default.overrides]]
-filter = 'package(arc-host) & test(/^tests::(isolation::|build::(build_guest_ignores_parent_cargo_config|build_guest_ignores_parent_env_and_host_linker_config|guest_build_log_keeps_tail_and_redacts_paths|build_guest_times_out_and_kills_the_build)$)/)'
+filter = 'package(arc-host) & test(/^tests::(isolation::|build::(build_guest_ignores_parent_cargo_config|build_guest_ignores_parent_env_and_host_linker_config|guest_build_log_keeps_tail_and_redacts_paths|build_guest_times_out_and_kills_the_build)$)/) & !test(/^tests::isolation::isolation_child$/)'
 test-group = 'cold-build'
 threads-required = 2
 
