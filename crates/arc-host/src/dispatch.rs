@@ -44,6 +44,8 @@ struct Callee {
     description: String,
     module: Arc<CacheModule>,
     payload: Outputs,
+    /// The payload's JSON text length, charged to `max_stored_bytes` until the frame exits.
+    payload_bytes: usize,
 }
 
 /// §2.1 `do(description, payload)`.
@@ -56,9 +58,12 @@ struct Callee {
 /// `Err` (`callee-failed`). A trap in the callee is returned as the import's own error, so it
 /// aborts the whole invocation (D31).
 ///
-/// Counted against the shared per-invocation caps (D29): the payload's JSON bytes
-/// (`max_parsed_json_bytes`), one embedder call to resolve `description` plus one per payload
-/// key (`max_embed_calls`), and one `outputs` handle (`max_outputs_handles`).
+/// Counted against the shared per-invocation caps (D29): both arguments first
+/// (`max_import_arg_bytes`), the payload's JSON bytes (`max_parsed_json_bytes`), one embedder
+/// call to resolve `description` plus one per payload key (`max_embed_calls`, and their text
+/// to `max_embed_bytes`), one `outputs` handle (`max_outputs_handles`), and the payload's
+/// JSON text against `max_stored_bytes` while the callee's frame lives, given back when it
+/// exits on every path (ok, `Err`, trap).
 fn call(
     mut store: StoreContextMut<'_, HostState>,
     description: &str,
@@ -101,9 +106,13 @@ fn prepare(
     description: &str,
     payload: &str,
 ) -> wasmtime::Result<Result<Callee, WitError>> {
-    if let Err(e) = s.text_limit("description", description) {
+    if let Err(e) = s
+        .charge_args(&[description, payload])
+        .and_then(|()| s.text_limit("description", description))
+    {
         return Ok(Err(e));
     }
+    let payload_bytes = payload.len();
     // As in `store`, only text within `max_json_bytes` reaches the parser.
     if payload.len() <= s.config.max_json_bytes
         && let Err(e) = s.charge_parse(payload.len())
@@ -125,7 +134,7 @@ fn prepare(
     {
         return Ok(Err(e));
     }
-    if let Err(e) = s.charge_embed() {
+    if let Err(e) = s.charge_embed(description) {
         return Ok(Err(e));
     }
     let registry = Arc::clone(&s.registry);
@@ -147,13 +156,19 @@ fn prepare(
     if let Err(e) = s.outputs_room() {
         return Ok(Err(e));
     }
-    if let Err(e) = s.charge_embeds(payload.len()) {
+    if let Err(e) = s.charge_embeds(payload.keys().map(String::as_str)) {
+        return Ok(Err(e));
+    }
+    // Last, so nothing can refuse the `do` after the payload is charged; `enter` hands the
+    // charge to the callee's scope, whose exit gives it back.
+    if let Err(e) = s.charge_payload(payload_bytes) {
         return Ok(Err(e));
     }
     Ok(Ok(Callee {
         description: hit.description.to_owned(),
         module: Arc::clone(hit.item),
         payload,
+        payload_bytes,
     }))
 }
 
@@ -163,13 +178,13 @@ fn enter(s: &mut HostState, callee: &Callee) -> wasmtime::Result<Frame> {
         .ctx
         .enter(&callee.payload)
         .map_err(|e| wasmtime::Error::new(HostFault(format!("do: {e}"))))?;
-    s.push_scope(callee.description.clone());
+    s.push_scope(callee.description.clone(), callee.payload_bytes);
     Ok(frame)
 }
 
 /// Ends the callee's scope and pops exactly the layer `enter` pushed (D23), after checking
 /// that the context is as deep as right after the push.
-fn exit(s: &mut HostState, frame: Frame) -> wasmtime::Result<(Scope, Layer)> {
+pub(crate) fn exit(s: &mut HostState, frame: Frame) -> wasmtime::Result<(Scope, Layer)> {
     let fault = |msg: String| wasmtime::Error::new(HostFault(format!("do: {msg}")));
     let scope = s
         .pop_scope()

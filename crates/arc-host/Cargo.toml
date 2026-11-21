@@ -8,6 +8,10 @@ license.workspace = true
 publish.workspace = true
 repository.workspace = true
 
+[features]
+# Exports the scripted `FakePrimitives`/`PrimitiveCall` for other crates' tests (D26).
+test-support = []
+
 [dependencies]
 arc-core.workspace = true
 arc-embed.workspace = true

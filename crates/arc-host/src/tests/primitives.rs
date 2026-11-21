@@ -926,3 +926,102 @@ fn primitives_lm_text_limit_message_names_text() {
         other => panic!("expected limit, got {other:?}"),
     }
 }
+
+#[test]
+fn failing_convert_is_charged() {
+    // Each refused `convert` (invalid JSON, an unknown target, a value with no conversion)
+    // still charges its arguments, so a loop of failures runs out of `max_import_arg_bytes`.
+    let mut config = HostConfig::default();
+    config.max_import_arg_bytes = 100;
+    let fake = Arc::new(FakePrimitives::new());
+    let mut s = state(&config, &fake);
+    let bad = "{".repeat(50);
+    assert!(matches!(
+        wit_err(s.convert(bad, st("integer"))),
+        WitError::InvalidJson(_)
+    )); // 57
+    assert!(matches!(
+        wit_err(s.convert(st("1"), "t".repeat(19))),
+        WitError::Unsupported(_)
+    )); // 77
+    assert!(matches!(
+        wit_err(s.convert(j(&json!("abc")), "x".repeat(16))),
+        WitError::Unsupported(_)
+    )); // 98
+    // A valid 9-byte call would make 107.
+    assert!(matches!(
+        wit_err(s.convert(st("12"), st("integer"))),
+        WitError::Limit(_)
+    ));
+    // Without the earlier failures it is fine.
+    let mut s = state(&config, &fake);
+    assert_eq!(s.convert(st("12"), st("integer")).unwrap().unwrap(), "12");
+}
+
+#[test]
+fn import_arg_bytes_charge_every_import() {
+    use crate::bindings::arc::cache::host::HostOutputs;
+    use wasmtime::component::Resource;
+    type Call = fn(&mut HostState, &str) -> Option<WitError>;
+    // Each import gets 10 bytes of arguments in total; `arg` is 8 bytes.
+    let calls: [(&str, Call); 12] = [
+        ("load", |s, a| {
+            Host::load(s, format!("{a}..")).unwrap().err()
+        }),
+        ("store", |s, a| s.store(a.into(), st("12")).unwrap().err()),
+        ("narrate", |s, a| s.narrate(format!("{a}..")).unwrap().err()),
+        ("lm", |s, a| s.lm(format!("{a}..")).unwrap().err()),
+        ("extract", |s, a| {
+            s.extract(a.into(), st("..")).unwrap().err()
+        }),
+        ("convert", |s, a| {
+            s.convert(st("12"), a.into()).unwrap().err()
+        }),
+        ("smart-convert", |s, a| {
+            s.smart_convert(st("12"), a.into()).unwrap().err()
+        }),
+        ("invoke-tool", |s, a| {
+            s.invoke_tool(a.into(), st("{}")).unwrap().err()
+        }),
+        ("outputs.load", |s, a| {
+            let rep = s.push_outputs(arc_core::Layer::new(64)).unwrap().unwrap();
+            HostOutputs::load(s, Resource::new_own(rep), format!("{a}.."))
+                .unwrap()
+                .err()
+        }),
+        ("outputs.get", |s, a| {
+            let rep = s.push_outputs(arc_core::Layer::new(64)).unwrap().unwrap();
+            HostOutputs::get(s, Resource::new_own(rep), format!("{a}.."))
+                .unwrap()
+                .err()
+        }),
+        // A rejected call is charged too: the text limit refuses this after the charge.
+        ("narrate (over max_text_bytes)", |s, a| {
+            s.narrate(format!("{a}..")).unwrap().err()
+        }),
+        // So is an unsupported one (`NoPrimitives`-like: the fake has no answer queued).
+        ("lm (no answer)", |s, a| {
+            s.lm(format!("{a}..")).unwrap().err()
+        }),
+    ];
+    let fake = Arc::new(FakePrimitives::new());
+    for (name, call) in calls {
+        let mut config = HostConfig::default();
+        if name.contains("max_text_bytes") {
+            config.max_text_bytes = 5;
+        }
+        config.max_import_arg_bytes = 9;
+        let mut s = state(&config, &fake);
+        assert!(
+            matches!(call(&mut s, "abcdefgh"), Some(WitError::Limit(m)) if m.contains("argument")),
+            "{name}: 10 bytes must be over a 9-byte cap"
+        );
+        config.max_import_arg_bytes = 10;
+        let mut s = state(&config, &fake);
+        let outcome = call(&mut s, "abcdefgh");
+        assert!(
+            !matches!(&outcome, Some(WitError::Limit(m)) if m.contains("argument")),
+            "{name}: 10 bytes fit a 10-byte cap, got {outcome:?}"
+        );
+    }
+}

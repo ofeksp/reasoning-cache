@@ -31,7 +31,16 @@ pub struct HostConfig {
     /// 64 MiB): a module may declare a larger maximum and still compile. Growing past it is
     /// [`crate::ExecError::ResourceLimit`].
     pub max_memory_bytes: usize,
-    /// Most core and component instances per store (D29, default 64).
+    /// Most core and component instances per store (D29, default 64, **uncalibrated**).
+    ///
+    /// A per-invocation budget for the **total** number of instantiations: a `do` tree shares
+    /// one store, and `wasmtime` counts a store's instances for its whole lifetime, so a callee
+    /// that has returned still counts. A guest takes [`GUEST_INSTANCES`] (3 on the pinned
+    /// toolchain), so the default allows the entry function plus 20 sequential callees.
+    /// [`HostConfig::validate`] requires at least `GUEST_INSTANCES * (max_call_depth + 1)`, so
+    /// a full-depth `do` chain always fits. Exceeding it while instantiating is
+    /// [`crate::ExecError::Instantiate`] for the entry function and `host-error::limit` for a
+    /// `do` callee.
     pub max_instances: u32,
     /// Most tables per store (D29 addition, default 64).
     pub max_tables: u32,
@@ -53,8 +62,9 @@ pub struct HostConfig {
     /// description of the function that narrated it (D29, default 1 MiB).
     pub max_narration_bytes: usize,
     /// Most linear memories per store (D29 addition, default 64 = [`HostConfig::max_instances`];
-    /// a Rust `wasm32-wasip2` guest has one). A `do` tree shares one store, so this must be at
-    /// least [`HostConfig::max_call_depth`] + 1 ([`HostConfig::validate`]). Exceeding it while
+    /// a guest has [`GUEST_MEMORIES`], i.e. one). Like [`HostConfig::max_instances`] it counts
+    /// every instantiation of the invocation, dead callees included, and must be at least
+    /// `GUEST_MEMORIES * (max_call_depth + 1)` ([`HostConfig::validate`]). Exceeding it while
     /// instantiating is [`crate::ExecError::Instantiate`] for the entry function and
     /// `host-error::limit` for a `do` callee.
     pub max_memories: u32,
@@ -88,7 +98,8 @@ pub struct HostConfig {
     /// Most bytes a guest may keep stored per invocation: JSON text plus description of every
     /// entry it wrote, counted once per description, so an overwrite replaces the old size
     /// (D29 addition, default 4 MiB; a parsed `Value` takes roughly 16x its JSON text in host
-    /// memory). Over it, the guest gets `host-error::limit`.
+    /// memory). The JSON text of each live `do` callee's payload counts too, from before the
+    /// callee is instantiated until its frame exits. Over it, the guest gets `host-error::limit`.
     pub max_stored_bytes: usize,
     /// Most JSON bytes the host may return to the guest per invocation, summed over the whole
     /// `do` tree: values from `load`, `outputs.load`, `outputs.get` and `outputs.to-json` (D29
@@ -108,6 +119,21 @@ pub struct HostConfig {
     /// Checked before each call: a call in flight is not pre-empted, so the worst case is this
     /// plus one call, which the implementation must bound itself.
     pub max_primitive_time: Duration,
+    /// Most linked components the [`crate::Executor`] keeps cached, by digest (D29 addition,
+    /// default 256, **uncalibrated**). Past it, the least recently used entry is evicted; an
+    /// evicted module is linked again on its next use.
+    pub max_cached_components: usize,
+    /// Most bytes of guest-import arguments per invocation, summed over the whole `do` tree
+    /// (D29 addition, default 64 MiB, **uncalibrated**): every string or JSON argument of every
+    /// import, charged **before** any other work, so a call that is then refused (a size
+    /// check, invalid JSON, `unsupported`) still counts. Over it, the guest gets
+    /// `host-error::limit`. Calls with empty arguments are bounded by fuel only.
+    pub max_import_arg_bytes: usize,
+    /// Most bytes of text handed to the embedder per invocation, summed over the whole `do`
+    /// tree (D29 addition, default 16 MiB, **uncalibrated**): `load` and `outputs.load`
+    /// queries, newly stored descriptions, `do` descriptions and payload keys, charged before
+    /// embedding. Over it, the guest gets `host-error::limit`.
+    pub max_embed_bytes: usize,
     /// Whether `convert` reads a percentage as a fraction, `"50%"` → 0.5 (default `true`), or
     /// as its number, `"50%"` → 50 (D26; the paper does not say).
     pub convert_percent_as_fraction: bool,
@@ -116,6 +142,16 @@ pub struct HostConfig {
 /// Largest accepted [`HostConfig::max_json_depth`]. `serde_json` refuses input nested 128 deep
 /// on its own, which would reach the guest as `invalid-json` instead of `limit`.
 pub const MAX_JSON_DEPTH_LIMIT: usize = 127;
+
+/// Instances (core and component, as the store limiter counts them) that one guest built by
+/// [`crate::build_guest`] takes, measured on the pinned toolchain (D29; a test asserts it, so
+/// a toolchain change shows up). [`HostConfig::validate`] sizes [`HostConfig::max_instances`]
+/// by it; a component built otherwise may take more, and then fits fewer callees.
+pub const GUEST_INSTANCES: u32 = 3;
+
+/// Linear memories that one such guest takes, measured likewise (D29); sizes
+/// [`HostConfig::max_memories`].
+pub const GUEST_MEMORIES: u32 = 1;
 
 impl Default for HostConfig {
     fn default() -> Self {
@@ -146,14 +182,18 @@ impl Default for HostConfig {
             max_primitive_calls: 64,
             max_primitive_time: Duration::from_secs(120),
             convert_percent_as_fraction: true,
+            max_cached_components: 256,
+            max_import_arg_bytes: 64 * 1024 * 1024,
+            max_embed_bytes: 16 * 1024 * 1024,
         }
     }
 }
 
 impl HostConfig {
     /// Checks the limits: none may be zero, [`HostConfig::max_json_depth`] may not exceed
-    /// [`MAX_JSON_DEPTH_LIMIT`], [`HostConfig::max_memories`] must be at least
-    /// [`HostConfig::max_call_depth`] + 1, [`HostConfig::do_min_score`] must lie in `[-1, 1]`,
+    /// [`MAX_JSON_DEPTH_LIMIT`], [`HostConfig::max_instances`] and [`HostConfig::max_memories`]
+    /// must fit a full-depth `do` chain ([`GUEST_INSTANCES`] and [`GUEST_MEMORIES`] times
+    /// [`HostConfig::max_call_depth`] + 1), [`HostConfig::do_min_score`] must lie in `[-1, 1]`,
     /// and [`HostConfig::epoch_tick`] may not exceed
     /// [`HostConfig::guest_time_budget`].
     ///
@@ -185,6 +225,9 @@ impl HostConfig {
             ("max_outputs_handles", self.max_outputs_handles == 0),
             ("max_primitive_calls", self.max_primitive_calls == 0),
             ("max_primitive_time", self.max_primitive_time.is_zero()),
+            ("max_cached_components", self.max_cached_components == 0),
+            ("max_import_arg_bytes", self.max_import_arg_bytes == 0),
+            ("max_embed_bytes", self.max_embed_bytes == 0),
         ];
         if let Some((field, _)) = zero.iter().find(|(_, is_zero)| *is_zero) {
             return Err(HostError::InvalidConfig {
@@ -198,13 +241,26 @@ impl HostConfig {
                 problem: "must be at most 127 (serde_json's own nesting limit is 128)",
             });
         }
-        // Every instance of a `do` chain has its own linear memory, all in one store.
-        if usize::try_from(self.max_memories).unwrap_or(usize::MAX)
-            < self.max_call_depth.saturating_add(1)
-        {
+        // A `do` chain shares one store, and the store counts every instantiation for its
+        // lifetime, so a full-depth chain must fit.
+        let chain = |per_guest: u32| {
+            usize::try_from(per_guest)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(self.max_call_depth.saturating_add(1))
+        };
+        let count = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
+        if count(self.max_instances) < chain(GUEST_INSTANCES) {
+            return Err(HostError::InvalidConfig {
+                field: "max_instances",
+                problem: "must be at least GUEST_INSTANCES * (max_call_depth + 1) (a do chain \
+                          shares one store)",
+            });
+        }
+        if count(self.max_memories) < chain(GUEST_MEMORIES) {
             return Err(HostError::InvalidConfig {
                 field: "max_memories",
-                problem: "must be at least max_call_depth + 1 (a do chain shares one store)",
+                problem: "must be at least GUEST_MEMORIES * (max_call_depth + 1) (a do chain \
+                          shares one store)",
             });
         }
         if !(-1.0..=1.0).contains(&self.do_min_score) {
