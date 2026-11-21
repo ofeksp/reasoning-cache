@@ -12,12 +12,14 @@
 //! template with an isolated cargo (D35).
 //!
 //! [`Executor::invoke`] runs one compiled function against a `Context` (§2.1): it pushes a
-//! payload layer, wires `load`, `store` and `narrate`, enforces the D29 limits, returns the
-//! function's written set (D27) and its narration, and on any failure leaves the `Context` as it
-//! was (D31).
+//! payload layer, wires `load`, `store`, `narrate` and `do`, enforces the D29 limits, returns
+//! the function's written set (D27) and its narration, and on any failure leaves the `Context`
+//! as it was (D31). `do` resolves its callee by meaning in a [`FunctionRegistry`] (§2, §2.1;
+//! D13) and runs it in a fresh layer of the same `Context` and the same `Store` (D25, D27).
 //!
 //! This crate keeps `wasmtime` out of `arc-core` (D25).
 
+mod dispatch;
 mod engine;
 mod error;
 mod exec;
@@ -25,6 +27,7 @@ pub mod function_build;
 pub mod guest_build;
 mod imports;
 mod module;
+mod registry;
 pub mod source_gate;
 #[cfg(test)]
 mod tests;
@@ -36,6 +39,7 @@ pub use function_build::{FunctionBuildConfig, build_function, build_function_wit
 pub use guest_build::{BuildOptions, build_guest};
 pub use imports::{ENTRY_FUNCTION, NarrationEntry};
 pub use module::{CacheModule, ComponentDigest};
+pub use registry::FunctionRegistry;
 pub use source_gate::{SourceError, SourceGate, UnsafeExtension};
 
 /// Host bindings generated from `wit/arc-cache.wit` (world `semantic-function`, D26). Every
@@ -46,5 +50,8 @@ pub(crate) mod bindings {
         path: "../../wit",
         world: "semantic-function",
         imports: { default: trappable },
+        // `outputs` gets its own host resource type, never the `()` of the WASI stubs, so a
+        // stub handle can never pass as an `outputs` handle (D27).
+        with: { "arc:cache/host.outputs": crate::imports::OutputsRep },
     });
 }

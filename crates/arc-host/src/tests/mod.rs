@@ -2,6 +2,7 @@
 //! with [`build_guest`] (offline; `scripts/gate` pre-fetches the guest dependencies).
 
 mod build;
+mod dispatch;
 mod function;
 mod invoke;
 mod isolation;

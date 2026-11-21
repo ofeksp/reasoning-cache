@@ -30,7 +30,42 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
+name = "call-err"
+version = "0.1.0"
+dependencies = [
+ "arc-guest",
+]
+
+[[package]]
+name = "call-spin"
+version = "0.1.0"
+dependencies = [
+ "arc-guest",
+]
+
+[[package]]
+name = "callee-loads-caller"
+version = "0.1.0"
+dependencies = [
+ "arc-guest",
+]
+
+[[package]]
+name = "caller-double"
+version = "0.1.0"
+dependencies = [
+ "arc-guest",
+]
+
+[[package]]
 name = "deep-json"
+version = "0.1.0"
+dependencies = [
+ "arc-guest",
+]
+
+[[package]]
+name = "double"
 version = "0.1.0"
 dependencies = [
  "arc-guest",
@@ -55,6 +90,13 @@ name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
+
+[[package]]
+name = "fanout"
+version = "0.1.0"
+dependencies = [
+ "arc-guest",
+]
 
 [[package]]
 name = "foldhash"
@@ -232,6 +274,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "script"
+version = "0.1.0"
+dependencies = [
+ "arc-guest",
+]
+
+[[package]]
+name = "self-recurse"
+version = "0.1.0"
+dependencies = [
+ "arc-guest",
+]
+
+[[package]]
 name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -302,6 +358,13 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "try-unrelated"
+version = "0.1.0"
+dependencies = [
+ "arc-guest",
 ]
 
 [[package]]

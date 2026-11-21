@@ -52,10 +52,26 @@ pub struct HostConfig {
     /// Most narration bytes per invocation, summed over entries: each entry's text plus the
     /// description of the function that narrated it (D29, default 1 MiB).
     pub max_narration_bytes: usize,
-    /// Most linear memories per store (D29 addition, default 1: a Rust `wasm32-wasip2` guest
-    /// has one). With [`HostConfig::max_memory_bytes`] this bounds the invocation's total
-    /// linear memory. Exceeding it while instantiating is [`crate::ExecError::Instantiate`].
+    /// Most linear memories per store (D29 addition, default 64 = [`HostConfig::max_instances`];
+    /// a Rust `wasm32-wasip2` guest has one). A `do` tree shares one store, so this must be at
+    /// least [`HostConfig::max_call_depth`] + 1 ([`HostConfig::validate`]). Exceeding it while
+    /// instantiating is [`crate::ExecError::Instantiate`] for the entry function and
+    /// `host-error::limit` for a `do` callee.
     pub max_memories: u32,
+    /// Most bytes of all linear memories of one store together, i.e. of a whole `do` tree
+    /// (D29 addition, default 256 MiB, **uncalibrated**), on top of the per-memory
+    /// [`HostConfig::max_memory_bytes`]. Growing past it is
+    /// [`crate::ExecError::ResourceLimit`].
+    pub max_total_memory_bytes: usize,
+    /// Deepest `do` nesting (§2.1; D29, default 16): the entry function is depth 0, and a `do`
+    /// whose callee would run deeper gets `host-error::limit`.
+    pub max_call_depth: usize,
+    /// Most live `outputs` handles (D27) per invocation, summed over the whole `do` tree (D29,
+    /// default 1024). A `do` that would create one more gets `host-error::limit`.
+    pub max_outputs_handles: usize,
+    /// Inclusive cosine threshold for resolving a `do` description in the function registry
+    /// (§2.1; D13, D29, default 0.5, **uncalibrated**). Must lie in `[-1, 1]`.
+    pub do_min_score: f32,
     /// Most embedder calls the guest's imports may cause per invocation (D29 addition, default
     /// 4096): each `load` query and each `store` of a new description. Host time is excluded
     /// from the guest-time budget, so this bounds the host CPU a guest can make the embedder
@@ -74,6 +90,12 @@ pub struct HostConfig {
     /// (D29 addition, default 4 MiB; a parsed `Value` takes roughly 16x its JSON text in host
     /// memory). Over it, the guest gets `host-error::limit`.
     pub max_stored_bytes: usize,
+    /// Most JSON bytes the host may return to the guest per invocation, summed over the whole
+    /// `do` tree: values from `load`, `outputs.load`, `outputs.get` and `outputs.to-json` (D29
+    /// addition, default 64 MiB, **uncalibrated**). Copying them out is host time, excluded from
+    /// the guest-time budget, so this bounds the host CPU a guest can spend that way. Over it, the
+    /// guest gets `host-error::limit`.
+    pub max_returned_bytes: usize,
 }
 
 /// Largest accepted [`HostConfig::max_json_depth`]. `serde_json` refuses input nested 128 deep
@@ -96,18 +118,25 @@ impl Default for HostConfig {
             max_text_bytes: 64 * 1024,
             max_narration_entries: 4096,
             max_narration_bytes: 1024 * 1024,
-            max_memories: 1,
+            max_memories: 64,
+            max_total_memory_bytes: 256 * 1024 * 1024,
+            max_call_depth: 16,
+            max_outputs_handles: 1024,
+            do_min_score: 0.5,
             max_embed_calls: 4096,
             max_parsed_json_bytes: 64 * 1024 * 1024,
             max_stored_entries: 1024,
             max_stored_bytes: 4 * 1024 * 1024,
+            max_returned_bytes: 64 * 1024 * 1024,
         }
     }
 }
 
 impl HostConfig {
     /// Checks the limits: none may be zero, [`HostConfig::max_json_depth`] may not exceed
-    /// [`MAX_JSON_DEPTH_LIMIT`], and [`HostConfig::epoch_tick`] may not exceed
+    /// [`MAX_JSON_DEPTH_LIMIT`], [`HostConfig::max_memories`] must be at least
+    /// [`HostConfig::max_call_depth`] + 1, [`HostConfig::do_min_score`] must lie in `[-1, 1]`,
+    /// and [`HostConfig::epoch_tick`] may not exceed
     /// [`HostConfig::guest_time_budget`].
     ///
     /// # Errors
@@ -132,6 +161,10 @@ impl HostConfig {
             ("max_parsed_json_bytes", self.max_parsed_json_bytes == 0),
             ("max_stored_entries", self.max_stored_entries == 0),
             ("max_stored_bytes", self.max_stored_bytes == 0),
+            ("max_returned_bytes", self.max_returned_bytes == 0),
+            ("max_total_memory_bytes", self.max_total_memory_bytes == 0),
+            ("max_call_depth", self.max_call_depth == 0),
+            ("max_outputs_handles", self.max_outputs_handles == 0),
         ];
         if let Some((field, _)) = zero.iter().find(|(_, is_zero)| *is_zero) {
             return Err(HostError::InvalidConfig {
@@ -143,6 +176,21 @@ impl HostConfig {
             return Err(HostError::InvalidConfig {
                 field: "max_json_depth",
                 problem: "must be at most 127 (serde_json's own nesting limit is 128)",
+            });
+        }
+        // Every instance of a `do` chain has its own linear memory, all in one store.
+        if usize::try_from(self.max_memories).unwrap_or(usize::MAX)
+            < self.max_call_depth.saturating_add(1)
+        {
+            return Err(HostError::InvalidConfig {
+                field: "max_memories",
+                problem: "must be at least max_call_depth + 1 (a do chain shares one store)",
+            });
+        }
+        if !(-1.0..=1.0).contains(&self.do_min_score) {
+            return Err(HostError::InvalidConfig {
+                field: "do_min_score",
+                problem: "must be a cosine score in [-1, 1]",
             });
         }
         if self.epoch_tick > self.guest_time_budget {

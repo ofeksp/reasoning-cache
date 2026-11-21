@@ -19,13 +19,13 @@ use super::{guest, lifted_run};
 use crate::bindings::arc::cache::host::Host;
 use crate::imports::{WitError, parse_json};
 use crate::{
-    CacheModule, ENTRY_FUNCTION, ExecError, Executor, HostConfig, HostEngine, HostError,
-    Invocation, NarrationEntry,
+    CacheModule, ENTRY_FUNCTION, ExecError, Executor, FunctionRegistry, HostConfig, HostEngine,
+    HostError, Invocation, NarrationEntry,
 };
 
-const DIM: usize = 256;
+pub(super) const DIM: usize = 256;
 
-fn executor_with(config: &HostConfig) -> Executor {
+pub(super) fn executor_with(config: &HostConfig) -> Executor {
     Executor::new(config).unwrap()
 }
 
@@ -33,18 +33,25 @@ fn executor() -> Executor {
     executor_with(&HostConfig::default())
 }
 
-fn module(exec: &Executor, package: &str) -> CacheModule {
+pub(super) fn module(exec: &Executor, package: &str) -> CacheModule {
     CacheModule::compile(exec.engine(), &guest(package)).unwrap()
 }
 
-fn outputs(pairs: &[(&str, Value)]) -> Outputs {
+/// An empty function registry: every `do` is `not-found`.
+fn no_functions(exec: &Executor) -> Arc<FunctionRegistry> {
+    Arc::new(
+        FunctionRegistry::new(Arc::new(FakeEmbedder::new(DIM).unwrap()), exec.config()).unwrap(),
+    )
+}
+
+pub(super) fn outputs(pairs: &[(&str, Value)]) -> Outputs {
     pairs
         .iter()
         .map(|(k, v)| ((*k).to_owned(), v.clone()))
         .collect()
 }
 
-fn entries(ctx: &Context) -> Vec<(String, Value)> {
+pub(super) fn entries(ctx: &Context) -> Vec<(String, Value)> {
     ctx.top()
         .iter()
         .map(|(d, v)| (d.to_owned(), v.clone()))
@@ -92,7 +99,7 @@ impl Embedder for SwitchEmbedder {
 
 /// A context with two root entries and one outer frame above the root, so an invocation runs
 /// two layers deep. Returns the context, the outer frame and the root's entries.
-fn two_layer_ctx_with(
+pub(super) fn two_layer_ctx_with(
     embedder: Arc<dyn Embedder>,
 ) -> (Context, arc_core::Frame, Vec<(String, Value)>) {
     let mut ctx = Context::new(embedder, ContextConfig::default()).unwrap();
@@ -106,7 +113,7 @@ fn two_layer_ctx_with(
 
 /// Asserts `ctx` (two layers, from [`two_layer_ctx_with`]) is as before: depth, the outer
 /// layer's and the root's entries, and that the root's index still finds its entries.
-fn assert_ctx_unchanged(
+pub(super) fn assert_ctx_unchanged(
     mut ctx: Context,
     frame: arc_core::Frame,
     root: &[(String, Value)],
@@ -138,8 +145,8 @@ fn checked_named(
     let (mut ctx, frame, root) = two_layer_ctx_with(Arc::new(FakeEmbedder::new(DIM).unwrap()));
     let outer = entries(&ctx);
     let result = match description {
-        Some(d) => exec.invoke_named(&mut ctx, module, payload, d),
-        None => exec.invoke(&mut ctx, module, payload),
+        Some(d) => exec.invoke_named(&mut ctx, &no_functions(exec), module, payload, d),
+        None => exec.invoke(&mut ctx, &no_functions(exec), module, payload),
     };
     assert_ctx_unchanged(ctx, frame, &root, &outer, &result);
     result
@@ -722,7 +729,12 @@ fn config_defaults_are_the_d29_values() {
     assert_eq!(c.max_text_bytes, 64 * 1024);
     assert_eq!(c.max_narration_entries, 4096);
     assert_eq!(c.max_narration_bytes, 1024 * 1024);
-    assert_eq!(c.max_memories, 1);
+    assert_eq!(c.max_memories, 64);
+    assert_eq!(c.max_total_memory_bytes, 256 * 1024 * 1024);
+    assert_eq!(c.max_call_depth, 16);
+    assert_eq!(c.max_outputs_handles, 1024);
+    assert_eq!(c.max_returned_bytes, 64 * 1024 * 1024);
+    assert!((c.do_min_score - 0.5).abs() < f32::EPSILON);
     assert_eq!(c.max_embed_calls, 4096);
     assert_eq!(c.max_parsed_json_bytes, 64 * 1024 * 1024);
     assert_eq!(c.max_stored_entries, 1024);
@@ -748,7 +760,11 @@ fn config_validate_rejects_a_tick_longer_than_the_budget() {
 #[test]
 fn config_validate_rejects_zeros() {
     type Zero = fn(&mut HostConfig);
-    let cases: [(&str, Zero); 18] = [
+    let cases: [(&str, Zero); 22] = [
+        ("max_returned_bytes", |c| c.max_returned_bytes = 0),
+        ("max_total_memory_bytes", |c| c.max_total_memory_bytes = 0),
+        ("max_call_depth", |c| c.max_call_depth = 0),
+        ("max_outputs_handles", |c| c.max_outputs_handles = 0),
         ("max_memories", |c| c.max_memories = 0),
         ("max_embed_calls", |c| c.max_embed_calls = 0),
         ("max_parsed_json_bytes", |c| c.max_parsed_json_bytes = 0),
@@ -899,18 +915,22 @@ const NO_BODY: &str = "(func $body)";
 
 #[test]
 fn memory_count_is_limited() {
-    let two = component_with(
+    let three = component_with(
         NO_BODY,
         r#"(core module $other (memory (export "m") 1))
-           (core instance $o (instantiate $other))"#,
+           (core instance $o (instantiate $other))
+           (core instance $p (instantiate $other))"#,
     );
+    // `validate` needs `max_memories >= max_call_depth + 1`.
     let mut config = HostConfig::default();
+    config.max_call_depth = 1;
+    config.max_memories = 2;
     assert!(matches!(
-        invoke_wat(&config, &two),
+        invoke_wat(&config, &three),
         Err(ExecError::Instantiate(_))
     ));
-    config.max_memories = 2;
-    invoke_wat(&config, &two).unwrap();
+    config.max_memories = 3;
+    invoke_wat(&config, &three).unwrap();
 }
 
 #[test]
@@ -971,7 +991,7 @@ fn failed_enter_leaves_ctx_unchanged() {
     let outer = entries(&ctx);
     embedder.set(SwitchEmbedder::FAIL);
     let payload = outputs(&[("the first number", json!(2))]);
-    let result = exec.invoke(&mut ctx, &sum, &payload);
+    let result = exec.invoke(&mut ctx, &no_functions(&exec), &sum, &payload);
     assert!(matches!(result, Err(ExecError::Host(_))), "{result:?}");
     embedder.set(SwitchEmbedder::WORK);
     assert_ctx_unchanged(ctx, frame, &root, &outer, &result);
@@ -986,7 +1006,7 @@ fn host_fault_in_an_import_aborts_and_restores_ctx() {
     let outer = entries(&ctx);
     // An empty payload needs no embedding, so `enter` succeeds and the guest's `load` fails.
     embedder.set(SwitchEmbedder::FAIL);
-    let result = exec.invoke(&mut ctx, &load_below, &Outputs::new());
+    let result = exec.invoke(&mut ctx, &no_functions(&exec), &load_below, &Outputs::new());
     match &result {
         Err(ExecError::Host(msg)) => assert!(msg.starts_with("load: "), "{msg}"),
         other => panic!("expected Host, got {other:?}"),
@@ -1004,7 +1024,7 @@ fn host_panic_unwinds_and_restores_ctx() {
     let outer = entries(&ctx);
     embedder.set(SwitchEmbedder::PANIC);
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        exec.invoke(&mut ctx, &load_below, &Outputs::new())
+        exec.invoke(&mut ctx, &no_functions(&exec), &load_below, &Outputs::new())
     }));
     assert!(unwound.is_err(), "the embedder's panic should propagate");
     embedder.set(SwitchEmbedder::WORK);
@@ -1028,6 +1048,7 @@ fn restore_failure_is_reported_even_when_the_guest_failed() {
     // Guest failed and restore failed: both are in one `Host` error.
     match exec.invoke(
         &mut plain_ctx(),
+        &no_functions(&exec),
         &module(&exec, "guest-err"),
         &Outputs::new(),
     ) {
@@ -1039,7 +1060,12 @@ fn restore_failure_is_reported_even_when_the_guest_failed() {
         other => panic!("expected Host, got {other:?}"),
     }
     // Guest succeeded and restore failed: `Host`, not success.
-    match exec.invoke(&mut plain_ctx(), &module(&exec, "echo"), &Outputs::new()) {
+    match exec.invoke(
+        &mut plain_ctx(),
+        &no_functions(&exec),
+        &module(&exec, "echo"),
+        &Outputs::new(),
+    ) {
         Err(ExecError::Host(msg)) => assert!(msg.contains("payload frame"), "{msg}"),
         other => panic!("expected Host, got {other:?}"),
     }
