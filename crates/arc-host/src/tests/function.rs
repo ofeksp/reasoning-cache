@@ -41,12 +41,14 @@ fn private_config(cache: &Path) -> FunctionBuildConfig {
     config
 }
 
-/// [`private_config`] with a work directory shared by the tests: the host `CARGO_HOME` path
-/// then stays the same, so cargo rebuilds only the generated crate. Builds sharing it are
+/// [`private_config`] with a work directory shared by the tests and the shared target
+/// directory itself as cargo's target (`target_per_source` off, D40): the host `CARGO_HOME`
+/// path then stays the same, so cargo rebuilds only the generated crate. Builds sharing it are
 /// serialised by its lock.
-fn config(cache: &Path) -> FunctionBuildConfig {
+pub(super) fn config(cache: &Path) -> FunctionBuildConfig {
     let mut config = private_config(cache);
     config.work_dir = workspace_root().join("target/guests-fn-work");
+    config.target_per_source = false;
     config
 }
 
@@ -802,6 +804,7 @@ fn build_function_caps_the_target_dir() {
 /// both enforce it.
 #[test]
 fn build_function_cpu_limit_kills_a_spinning_compiler() {
+    let _heavy = super::heavy_lock();
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path().join("cache");
     let mut config = config(&cache);
@@ -1013,7 +1016,7 @@ fn build_function_refuses_foreign_owned_dirs() {
 fn function_build_logs_redact_work_and_cache_dirs() {
     let work = Path::new("/srv/arc/work");
     let cache = Path::new("/data/arc-cache");
-    let dirs = crate::function_build::function_redactions(work, cache);
+    let dirs = crate::function_build::function_redactions(work, cache, Path::new("/opt/tc"));
     let log = b"Compiling arc-guest v0.1.0 (/srv/arc/work/src-ab12/guests/arc-guest)\n\
                 wrote /data/arc-cache/f00.wasm\n";
     let text = crate::guest_build::redacted_tail(log, dirs, 4096);

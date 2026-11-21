@@ -41,10 +41,11 @@ process it starts.
 - [ ] The build starts that absolute `cargo` (not a `cargo` found on `PATH`, not a rustup
   proxy), with `RUSTC` set to the same sysroot's absolute `rustc`. The build's environment
   contains no `HOME`, `RUSTUP_HOME`, `RUSTUP_TOOLCHAIN` or other rustup variable, so nothing at
-  build time can redirect it to another toolchain. A planted `cargo`/`rustc`/`rustup` earlier on
-  the operator's `PATH`, or a planted `RUSTUP_HOME`/`HOME` with a hostile toolchain, has no
-  effect on a build made with a config created before or after the plant (behavioural test:
-  build succeeds, planted marker never written).
+  build time can redirect it to another toolchain. *(Amended after review round 1, lead,
+  2026-11-22.)* The operator environment at the first resolution in a process is trusted (as
+  running cargo by hand); after that, no change to `PATH`, `HOME`, `RUSTUP_HOME` or other rustup
+  variables affects any build, and `cc` comes only from fixed system directories unless given
+  explicitly (behavioural test: build succeeds, planted marker never written).
 - [ ] An operator can give the toolchain explicitly (a sysroot path) instead of resolving it;
   it gets the same checks.
 - [ ] `build_function(source, gate, cache_dir)` keeps its signature. If the default resolution

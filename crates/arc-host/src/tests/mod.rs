@@ -10,11 +10,14 @@ mod fixture_lock;
 mod function;
 mod invoke;
 mod isolation;
+mod limits;
 #[cfg(feature = "llm")]
 mod llm;
+mod per_source;
 mod primitives;
 mod proposals;
 mod reservation;
+mod toolchain;
 
 use std::path::{Path, PathBuf};
 
@@ -24,6 +27,22 @@ use wasmtime::{Store, Trap};
 
 use crate::module::{ALLOWED_WASI_INTERFACES, forbidden_imports, import_allowed};
 use crate::{BuildOptions, CacheModule, HostConfig, HostEngine, HostError, build_guest};
+
+/// Serialises the CPU- and memory-heavy tests (real cold builds, memory hogs, the CPU-limit
+/// test) across nextest's test processes, so their wall-clock bounds hold when the whole suite
+/// runs. Released on drop. Not re-entrant; the child processes those tests start never take it.
+fn heavy_lock() -> std::fs::File {
+    let path = workspace_root().join("target/arc-host-heavy-tests.lock");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .unwrap();
+    file.lock().unwrap();
+    file
+}
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
