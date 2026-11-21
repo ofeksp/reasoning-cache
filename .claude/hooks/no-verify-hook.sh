@@ -64,7 +64,7 @@ while IFS= read -r seg; do
   [[ "$seg" == *alias.*commit* ]] && is_commit=1
   seen_git=0
   for w in ${words[@]+"${words[@]}"}; do
-    if [[ "$w" == git || "$w" == */git || "$w" == git.exe ]]; then seen_git=1
+    if [[ "$w" == git || "$w" == */git || "$w" == git.exe || "$w" == */git.exe ]]; then seen_git=1
     elif [[ "$w" == commit ]] && (( seen_git || has_dollar )); then is_commit=1
     fi
   done

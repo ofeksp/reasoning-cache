@@ -1,6 +1,6 @@
 ---
 name: reviewer-security
-description: Read-only security reviewer for slices that touch the sandbox, generated code, network, secrets, money or unsafe. Runs on slices that touch the sandbox, generated code, network, secrets, money or unsafe.
+description: Read-only security reviewer for slices that touch the sandbox, generated code, network, secrets, money or unsafe.
 tools: Read, Grep, Glob, Bash
 model: inherit
 ---
