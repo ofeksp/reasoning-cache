@@ -1015,7 +1015,7 @@ fn build_function_refuses_foreign_owned_dirs() {
 fn function_build_logs_redact_work_and_cache_dirs() {
     let work = Path::new("/srv/arc/work");
     let cache = Path::new("/data/arc-cache");
-    let dirs = crate::function_build::function_redactions(work, cache);
+    let dirs = crate::function_build::function_redactions(work, cache, Path::new("/opt/tc"));
     let log = b"Compiling arc-guest v0.1.0 (/srv/arc/work/src-ab12/guests/arc-guest)\n\
                 wrote /data/arc-cache/f00.wasm\n";
     let text = crate::guest_build::redacted_tail(log, dirs, 4096);

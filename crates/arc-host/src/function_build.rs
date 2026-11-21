@@ -155,15 +155,15 @@ impl FunctionBuildConfig {
     /// `<cache_dir>/.build/target` with a target per source, registry copied from
     /// `$CARGO_HOME` (else `$HOME/.cargo`), timeout 300 s, `RLIMIT_CPU` 240 s,
     /// `RLIMIT_FSIZE` 512 MiB and (Linux) `RLIMIT_AS` 8 GiB per compiler process, RSS watchdog
-    /// 4 GiB polled every 200 ms (D40), and the pinned toolchain resolved now from the process
-    /// environment ([`Toolchain::resolve`]). A failed resolution is kept and returned by every
-    /// build as [`HostError::Toolchain`].
+    /// 4 GiB polled every 200 ms (D40), and the pinned toolchain from [`Toolchain::resolve`]
+    /// (resolved from the process environment once per process). A failed resolution is kept
+    /// and returned by every build with this config as [`HostError::Toolchain`].
     pub fn new(cache_dir: &Path) -> Self {
         Self::with_resolved(cache_dir, Toolchain::resolve())
     }
 
-    /// [`Self::new`] with a toolchain the operator gives ([`Toolchain::from_sysroot`]); the
-    /// environment is not consulted for it.
+    /// [`Self::new`] with a toolchain the operator gives ([`Toolchain::from_sysroot`],
+    /// [`Toolchain::from_parts`]); the environment is not consulted for it.
     pub fn with_toolchain(cache_dir: &Path, toolchain: Toolchain) -> Self {
         Self::with_resolved(cache_dir, Ok(toolchain))
     }
@@ -252,7 +252,7 @@ impl Builder for CargoBuilder {
             &remap,
         );
         let mut redact = redaction_dirs(&manifest, &target_dir, |_| None);
-        redact.extend(build_redactions(
+        redact.extend(function_redactions(
             job.work_dir,
             job.cache_dir,
             job.toolchain.sysroot(),
@@ -290,28 +290,19 @@ pub(crate) fn function_command(
     cmd
 }
 
-/// Directories a function build hides in its logs, besides the target and source directories
-/// and the toolchain ([`build_redactions`], D35).
+/// Directories a function build hides in its logs besides the target and source directories:
+/// the work and cache directories (D35) and the toolchain sysroot, which sits under the
+/// operator's home (D40).
 pub(crate) fn function_redactions(
-    work_dir: &Path,
-    cache_dir: &Path,
-) -> Vec<(PathBuf, &'static str)> {
-    vec![
-        (work_dir.to_owned(), "<work>"),
-        (cache_dir.to_owned(), "<cache>"),
-    ]
-}
-
-/// [`function_redactions`] plus the toolchain sysroot as `<toolchain>` (it sits under the
-/// operator's home, D40).
-pub(crate) fn build_redactions(
     work_dir: &Path,
     cache_dir: &Path,
     sysroot: &Path,
 ) -> Vec<(PathBuf, &'static str)> {
-    let mut dirs = function_redactions(work_dir, cache_dir);
-    dirs.push((sysroot.to_owned(), "<toolchain>"));
-    dirs
+    vec![
+        (work_dir.to_owned(), "<work>"),
+        (cache_dir.to_owned(), "<cache>"),
+        (sysroot.to_owned(), "<toolchain>"),
+    ]
 }
 
 /// Gates, builds and stores one generated cache function (D30, D35) with the default

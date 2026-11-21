@@ -16,7 +16,8 @@ const MIB: u64 = 1 << 20;
 /// Runs only as a child of the watchdog tests: allocates `ARC_HOST_RSS_HOG_MIB` MiB in steps of
 /// `ARC_HOST_RSS_HOG_STEP_MIB` (default 4) every `ARC_HOST_RSS_HOG_STEP_MS` ms (default 10),
 /// touching every page, after starting a grandchild hog of `ARC_HOST_RSS_HOG_SPAWN_MIB` MiB if
-/// set; then holds it `ARC_HOST_RSS_HOG_HOLD_MS` ms and exits 0.
+/// set (with this process's arguments, so a test's tag reaches it too); then holds it
+/// `ARC_HOST_RSS_HOG_HOLD_MS` ms and exits 0.
 #[test]
 fn rss_hog_child() {
     let Some(mib) = std::env::var("ARC_HOST_RSS_HOG_MIB").ok() else {
@@ -25,7 +26,7 @@ fn rss_hog_child() {
     let num = |k: &str, d: u64| std::env::var(k).map_or(d, |v| v.parse().unwrap());
     let grandchild = std::env::var("ARC_HOST_RSS_HOG_SPAWN_MIB").ok().map(|m| {
         Command::new(std::env::current_exe().unwrap())
-            .args(["tests::limits::rss_hog_child", "--exact", "--nocapture"])
+            .args(std::env::args_os().skip(1))
             .env("ARC_HOST_RSS_HOG_MIB", m)
             .env_remove("ARC_HOST_RSS_HOG_SPAWN_MIB")
             .spawn()
@@ -38,13 +39,14 @@ fn rss_hog_child() {
     let mut held: Vec<Vec<u8>> = Vec::new();
     let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
     for _ in 0..mib.parse::<u64>().unwrap() / step {
-        // Varying bytes, so the pages are resident and not compressible to nothing.
+        // Pseudo-random bytes, so the memory compressor (macOS) or zswap/KSM (Linux) cannot
+        // shrink the pages out of the RSS.
         let mut chunk = vec![0u8; usize::try_from(step * MIB).unwrap()];
-        for page in chunk.chunks_mut(4096) {
+        for word in chunk.chunks_mut(8) {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
-            page.fill(u8::try_from(seed & 0xff).unwrap() | 1);
+            word.copy_from_slice(&seed.to_le_bytes()[..word.len()]);
         }
         held.push(chunk);
         std::thread::sleep(Duration::from_millis(pause));
@@ -76,6 +78,16 @@ fn hog(tag: &str, vars: &[(&str, String)]) -> Command {
 
 fn tag(name: &str) -> String {
     format!("arc-hog-{name}-{}", std::process::id())
+}
+
+/// Kills every process tagged with its tag when dropped, so a failing test leaves no hog
+/// behind for the next tests.
+struct Reap(String);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        let _ = Command::new("pkill").args(["-9", "-f", &self.0]).status();
+    }
 }
 
 fn options(max_rss: Option<u64>, interval_ms: u64) -> BuildOptions {
@@ -117,6 +129,7 @@ fn expect_killed(result: Result<crate::guest_build::GroupRun, HostError>, max: u
 #[test]
 fn watchdog_kills_a_growing_child() {
     let t = tag("child");
+    let _reap = Reap(t.clone());
     let start = Instant::now();
     let result = run_group(
         hog(&t, &[("ARC_HOST_RSS_HOG_MIB", "512".into())]),
@@ -133,6 +146,7 @@ fn watchdog_kills_a_growing_child() {
 #[test]
 fn watchdog_catches_a_slow_grower() {
     let t = tag("slow");
+    let _reap = Reap(t.clone());
     let start = Instant::now();
     let result = run_group(
         hog(
@@ -153,10 +167,12 @@ fn watchdog_catches_a_slow_grower() {
 }
 
 /// The group's memory is summed: a child and a grandchild, each under the cap on its own, are
-/// killed together once their sum passes it.
+/// killed together once their sum passes it, and the kill takes the grandchild too (it carries
+/// the tag, so `alive` sees it).
 #[test]
 fn watchdog_sums_the_group_including_grandchildren() {
     let t = tag("grand");
+    let _reap = Reap(t.clone());
     let result = run_group(
         hog(
             &t,
@@ -172,6 +188,7 @@ fn watchdog_sums_the_group_including_grandchildren() {
     assert!(!alive, "a hog survived");
     // Control: one hog of the same size alone stays under the cap.
     let t = tag("grand-control");
+    let _reap = Reap(t.clone());
     let run = run_group(
         hog(
             &t,
@@ -184,6 +201,66 @@ fn watchdog_sums_the_group_including_grandchildren() {
     )
     .unwrap();
     assert!(run.status.success());
+}
+
+/// The poll interval is honoured: with a 60 s interval the watchdog measures once, at the
+/// start, so a hog that passes the cap right after runs to its end.
+#[test]
+fn watchdog_interval_is_honoured() {
+    let t = tag("interval");
+    let _reap = Reap(t.clone());
+    let mut options = options(Some(64 * MIB), 60_000);
+    options.timeout = Duration::from_secs(60);
+    let run = run_group(
+        hog(
+            &t,
+            &[
+                ("ARC_HOST_RSS_HOG_MIB", "128".into()),
+                ("ARC_HOST_RSS_HOG_STEP_MS", "5".into()),
+                ("ARC_HOST_RSS_HOG_HOLD_MS", "1500".into()),
+            ],
+        ),
+        &options,
+    )
+    .unwrap_or_else(|e| panic!("measured more than once: {e}"));
+    assert!(run.status.success());
+}
+
+/// A zero or longer-than-the-timeout poll interval, or a timeout that overflows the clock, is
+/// a typed error before anything starts (no busy `ps` loop, no panic).
+#[test]
+fn watchdog_rejects_bad_intervals() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("RAN");
+    let touch = || {
+        let mut cmd = Command::new("/usr/bin/touch");
+        cmd.arg(&marker);
+        cmd
+    };
+    for (interval, timeout) in [
+        (Duration::ZERO, Duration::from_secs(1)),
+        (Duration::from_secs(2), Duration::from_secs(1)),
+        (Duration::MAX, Duration::from_secs(1)),
+    ] {
+        let mut o = options(Some(MIB), 0);
+        (o.rss_poll_interval, o.timeout) = (interval, timeout);
+        match run_group(touch(), &o) {
+            Err(HostError::InvalidConfig { field, .. }) => {
+                assert_eq!(field, "BuildOptions::rss_poll_interval");
+            }
+            other => panic!("{interval:?}: expected InvalidConfig, got {other:?}"),
+        }
+    }
+    let mut o = options(None, 0);
+    o.timeout = Duration::MAX;
+    match run_group(touch(), &o) {
+        Err(HostError::InvalidConfig { field, .. }) => assert_eq!(field, "BuildOptions::timeout"),
+        other => panic!("expected InvalidConfig, got {other:?}"),
+    }
+    assert!(!marker.exists());
+    // Control: without the watchdog the interval is not used.
+    run_group(touch(), &options(None, 0)).unwrap();
+    assert!(marker.exists());
 }
 
 /// Under the cap, or with the watchdog off, the process runs to its end.
@@ -293,7 +370,8 @@ fn function_build_defaults_enable_the_new_limits() {
 fn rss_sources_parse() {
     use crate::rss::{parse_stat, sum_ps};
     // `comm` may contain spaces and parentheses; pgrp is field 5, rss field 24.
-    let stat = "4242 (a (b) c) S 1 777 777 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 5 123456 \
+    // ppid 1, pgrp 777, session 888, tty 0, tpgid 999.
+    let stat = "4242 (a (b) c) S 1 777 888 0 999 4194560 100 0 0 0 1 2 0 0 20 0 1 0 5 123456 \
                 2500 18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 0 17 3 0 0 0 0 0";
     assert_eq!(parse_stat(stat), Some((777, 2500)));
     assert_eq!(parse_stat("1 (x) S"), None);

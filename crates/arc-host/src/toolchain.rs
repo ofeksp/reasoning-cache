@@ -1,40 +1,74 @@
-//! The pinned toolchain `build_function` runs (D40): resolved **once**, when its
-//! [`FunctionBuildConfig`](crate::FunctionBuildConfig) is created, then called by absolute path
-//! with a fixed `PATH` and no rustup variables, so nothing in the environment at build time can
-//! redirect the build to another `cargo`, `rustc`, linker or toolchain.
+//! The pinned toolchain `build_function` runs (D40): resolved from the environment **once per
+//! process** ([`Toolchain::resolve`]), then called by absolute path with a fixed `PATH` and no
+//! rustup variables. The operator's environment at that first resolution is trusted, as when
+//! running cargo by hand; after it, no change to `PATH`, `HOME`, `RUSTUP_HOME` or any rustup
+//! variable affects a build.
 //!
-//! Resolution reads the operator's environment through a lookup (tests inject one) and nothing
-//! else does: the sysroot is `<rustup home>/toolchains/<PINNED_TOOLCHAIN>-<host>`, where the
-//! rustup home is `$RUSTUP_HOME`, else `$HOME/.rustup`; it never runs a `cargo`, `rustc` or
-//! `rustup` found on `PATH`. The system C compiler's directory (build scripts and proc macros
-//! of the locked dependencies are linked for the host by `cc`) is the first `PATH` entry that
-//! holds a `cc`. An operator may instead give a sysroot ([`Toolchain::from_sysroot`]). Either
-//! way the same checks run before any build: the toolchain's `bin`, the `cc` directory and the
-//! wasm linker's directory, and the `cargo`, `rustc` and `wasm-component-ld` files, are not
-//! group or world writable; `rustc` and `cargo` report the pinned version; the sysroot has the
-//! `wasm32-wasip2` standard library.
+//! Resolution reads only `RUSTUP_HOME` and `HOME`, through a lookup (tests inject one): the
+//! sysroot is `<rustup home>/toolchains/<PINNED_TOOLCHAIN>-<host>`, where the rustup home is
+//! `$RUSTUP_HOME`, else `$HOME/.rustup`. It never runs a `cargo`, `rustc` or `rustup` found on
+//! `PATH`. The system C compiler (build scripts and proc macros of the locked dependencies are
+//! linked for the host by `cc`) comes only from fixed system directories ([`CC_DIRS`]), unless
+//! the operator gives a `cc` directory ([`Toolchain::from_parts`]). An operator may also give a
+//! sysroot ([`Toolchain::from_sysroot`]). Either way the same checks run before any build:
+//! every checked directory and file (the sysroot, `bin` with `cargo` and `rustc`, `lib` and the
+//! files in it, `lib/rustlib/<host>/bin` and `lib/rustlib/wasm32-wasip2/lib` with everything
+//! below them, the `cc` directory and `cc`) is owned by this user or root and not group or world
+//! writable; no path contains `:`, `"`, `\` or a control character; `rustc` and `cargo` report
+//! the pinned version; the sysroot has the `wasm32-wasip2` standard library.
 
 use std::ffi::OsString;
-use std::io::Read as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
-use crate::guest_build::{GUEST_TARGET, PINNED_TOOLCHAIN};
+use crate::BuildOptions;
+use crate::guest_build::{GUEST_TARGET, PINNED_TOOLCHAIN, run_group};
 
-/// How long one version query of the toolchain may take at config time.
+/// How long one version query of the toolchain may take.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The directories `cc` is taken from, in order, unless the operator gives one.
+pub const CC_DIRS: [&str; 2] = ["/usr/bin", "/bin"];
 
 /// Why the pinned toolchain could not be resolved or was refused (D40). `build_function`
 /// returns it as [`HostError::Toolchain`](crate::HostError::Toolchain) before anything is built.
 #[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum ToolchainError {
-    /// The toolchain, one of its files or the system `cc` was not found, could not be run, or
-    /// its path cannot be passed to cargo. Embeds a description with host paths.
-    #[error("pinned toolchain {PINNED_TOOLCHAIN}: {0}")]
-    NotFound(String),
+    /// Neither `RUSTUP_HOME` nor `HOME` is set: give a sysroot instead.
+    #[error("neither RUSTUP_HOME nor HOME is set; give the toolchain's sysroot")]
+    NoRustupHome,
+    /// The pinned toolchain is not installed there (`rustup toolchain install`). Embeds the
+    /// expected sysroot.
+    #[error("toolchain {PINNED_TOOLCHAIN} is not installed at {}", .0.display())]
+    NotInstalled(PathBuf),
+    /// A file or directory of the toolchain, or the given `cc` directory, cannot be read.
+    #[error("cannot read {}", path.display())]
+    Missing {
+        /// The path.
+        path: PathBuf,
+        /// The I/O error.
+        #[source]
+        source: Arc<std::io::Error>,
+    },
+    /// `rustc -vV` or `cargo -V` could not be run, timed out, failed, or reported no host.
+    #[error("{} failed: {problem}", path.display())]
+    Query {
+        /// The tool.
+        path: PathBuf,
+        /// What went wrong.
+        problem: String,
+    },
+    /// A path contains `:`, `"`, `\`, a control character or is not UTF-8, so it cannot be put
+    /// into `PATH` or cargo's `--config` unchanged.
+    #[error("unusable toolchain path {}", .0.display())]
+    UnusablePath(PathBuf),
+    /// No executable `cc` in [`CC_DIRS`].
+    #[error("no executable cc in {CC_DIRS:?}; give a cc directory")]
+    NoCc,
     /// `rustc` or `cargo` does not report the pinned version. Embeds the tool's path and its
     /// version line (capped).
     #[error("{} does not report version {PINNED_TOOLCHAIN}: {found:?}", path.display())]
@@ -47,14 +81,16 @@ pub enum ToolchainError {
     /// The sysroot has no `wasm32-wasip2` standard library. Embeds the sysroot.
     #[error("toolchain {} lacks the wasm32-wasip2 standard library", .0.display())]
     MissingTarget(PathBuf),
-    /// A toolchain directory or file, or the `cc` directory, is group or world writable.
-    /// Embeds the path.
+    /// A checked toolchain or `cc` path is group or world writable. Embeds the path.
     #[error("{} is group or world writable", .0.display())]
     Writable(PathBuf),
+    /// A checked toolchain or `cc` path is owned by a user other than this one or root.
+    #[error("{} is owned by another user", .0.display())]
+    ForeignOwner(PathBuf),
 }
 
-/// A checked, pinned toolchain (D40). Build it with [`Toolchain::resolve`] or
-/// [`Toolchain::from_sysroot`].
+/// A checked, pinned toolchain (D40). Build it with [`Toolchain::resolve`],
+/// [`Toolchain::from_sysroot`] or [`Toolchain::from_parts`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Toolchain {
     sysroot: PathBuf,
@@ -62,72 +98,80 @@ pub struct Toolchain {
     rustc: PathBuf,
     cc_dir: PathBuf,
     wasm_linker: PathBuf,
+    build_path: OsString,
 }
 
 impl Toolchain {
-    /// Resolves the pinned toolchain from the process environment (`RUSTUP_HOME`, `HOME`,
-    /// `PATH` for `cc`) and checks it.
+    /// The pinned toolchain resolved from the process environment, **once per process**: the
+    /// first successful resolution is kept and returned by every later call, whatever the
+    /// environment then holds (a failure is not kept, so a later install can still succeed).
     pub fn resolve() -> Result<Self, ToolchainError> {
-        Self::resolve_with(|k| std::env::var_os(k))
+        static DEFAULT: OnceLock<Toolchain> = OnceLock::new();
+        once(&DEFAULT, || Self::resolve_with(|k| std::env::var_os(k)))
     }
 
-    /// Checks the toolchain at `sysroot` (given by the operator) and takes `cc` from the
-    /// process `PATH`.
+    /// Checks the toolchain at `sysroot` (given by the operator), with `cc` from [`CC_DIRS`].
     pub fn from_sysroot(sysroot: &Path) -> Result<Self, ToolchainError> {
-        Self::from_sysroot_with(sysroot, |k| std::env::var_os(k))
+        let cc_dir = CC_DIRS
+            .iter()
+            .map(Path::new)
+            .find(|d| {
+                std::fs::metadata(d.join("cc")).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+            })
+            .ok_or(ToolchainError::NoCc)?;
+        Self::from_parts(sysroot, cc_dir)
     }
 
-    /// [`Self::resolve`] reading the environment through `lookup`.
+    /// An uncached resolution reading `RUSTUP_HOME` and `HOME` through `lookup`.
     pub(crate) fn resolve_with(
         lookup: impl Fn(&str) -> Option<OsString>,
     ) -> Result<Self, ToolchainError> {
         let var = |k: &str| lookup(k).filter(|v| !v.is_empty()).map(PathBuf::from);
         let rustup_home = var("RUSTUP_HOME")
             .or_else(|| var("HOME").map(|h| h.join(".rustup")))
-            .ok_or_else(|| not_found("neither RUSTUP_HOME nor HOME is set; give a sysroot"))?;
-        let sysroot = rustup_home
-            .join("toolchains")
-            .join(format!("{PINNED_TOOLCHAIN}-{}", host_triple()));
-        if !sysroot.is_dir() {
-            return Err(not_found(format!(
-                "not installed at {} (rustup toolchain install {PINNED_TOOLCHAIN})",
-                sysroot.display()
-            )));
+            .ok_or(ToolchainError::NoRustupHome)?;
+        let toolchains = rustup_home.join("toolchains");
+        let expected = toolchains.join(format!("{PINNED_TOOLCHAIN}-{}", host_triple()));
+        if expected.is_dir() {
+            return Self::from_sysroot(&expected);
         }
-        Self::from_sysroot_with(&sysroot, lookup)
+        // A host triple other than this build's guess (e.g. a musl host binary on a gnu
+        // toolchain): accept the only pinned toolchain; `rustc -vV` then reports its host.
+        let prefix = format!("{PINNED_TOOLCHAIN}-");
+        let mut found = std::fs::read_dir(&toolchains)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with(&prefix))
+            });
+        match (found.next(), found.next()) {
+            (Some(only), None) => Self::from_sysroot(&only),
+            _ => Err(ToolchainError::NotInstalled(expected)),
+        }
     }
 
-    /// [`Self::from_sysroot`] reading `PATH` through `lookup`.
-    pub(crate) fn from_sysroot_with(
-        sysroot: &Path,
-        lookup: impl Fn(&str) -> Option<OsString>,
-    ) -> Result<Self, ToolchainError> {
-        let path = lookup("PATH").unwrap_or_default();
-        let cc_dir = std::env::split_paths(&path)
-            .filter(|d| d.is_absolute())
-            .find(|d| d.join("cc").is_file())
-            .ok_or_else(|| not_found("no `cc` on PATH"))?;
-        Self::from_parts(sysroot, &cc_dir)
-    }
-
-    /// Checks `sysroot` with `cc_dir` as the C compiler's directory.
-    pub(crate) fn from_parts(sysroot: &Path, cc_dir: &Path) -> Result<Self, ToolchainError> {
+    /// Checks `sysroot` with `cc_dir` (given by the operator) as the C compiler's directory.
+    pub fn from_parts(sysroot: &Path, cc_dir: &Path) -> Result<Self, ToolchainError> {
         let sysroot = canonical(sysroot)?;
-        if sysroot
-            .to_str()
-            .is_none_or(|s| s.chars().any(|c| c == '"' || c == '\\' || c.is_control()))
-        {
-            return Err(not_found(format!(
-                "sysroot path {} is not plain UTF-8",
-                sysroot.display()
-            )));
-        }
         let cc_dir = canonical(cc_dir)?;
         let bin = sysroot.join("bin");
-        let (cargo, rustc) = (bin.join("cargo"), bin.join("rustc"));
-        for path in [&bin, &cc_dir, &cargo, &rustc] {
-            not_writable(path)?;
+        for path in [&sysroot, &cc_dir] {
+            if !plain(path) {
+                return Err(ToolchainError::UnusablePath(path.clone()));
+            }
         }
+        let build_path = std::env::join_paths([&bin, &cc_dir])
+            .map_err(|_| ToolchainError::UnusablePath(sysroot.clone()))?;
+        let (cargo, rustc) = (bin.join("cargo"), bin.join("rustc"));
+        let lib = sysroot.join("lib");
+        for path in [&sysroot, &bin, &cargo, &rustc, &cc_dir, &cc_dir.join("cc")] {
+            trusted(path)?;
+        }
+        trusted_tree(&lib, false)?;
+
         let rustc_info = query(&rustc, "-vV")?;
         let release = rustc_info.lines().find_map(|l| l.strip_prefix("release: "));
         if release != Some(PINNED_TOOLCHAIN) {
@@ -140,8 +184,11 @@ impl Toolchain {
         let host = rustc_info
             .lines()
             .find_map(|l| l.strip_prefix("host: "))
-            .ok_or_else(|| not_found("rustc -vV reports no host"))?;
-        let wasm_lib = sysroot.join("lib/rustlib").join(GUEST_TARGET).join("lib");
+            .ok_or_else(|| ToolchainError::Query {
+                path: rustc.clone(),
+                problem: "reports no host".to_owned(),
+            })?;
+        let wasm_lib = lib.join("rustlib").join(GUEST_TARGET).join("lib");
         let has_std = std::fs::read_dir(&wasm_lib).is_ok_and(|entries| {
             entries.flatten().any(|e| {
                 let name = e.file_name();
@@ -152,16 +199,18 @@ impl Toolchain {
         if !has_std {
             return Err(ToolchainError::MissingTarget(sysroot));
         }
-        let tools = sysroot.join("lib/rustlib").join(host).join("bin");
+        trusted_tree(&wasm_lib, true)?;
+        let tools = lib.join("rustlib").join(host).join("bin");
+        trusted_tree(&tools, true)?;
         let wasm_linker = tools.join("wasm-component-ld");
-        not_writable(&tools)?;
-        not_writable(&wasm_linker)?;
+        trusted(&wasm_linker)?;
         Ok(Self {
             sysroot,
             cargo,
             rustc,
             cc_dir,
             wasm_linker,
+            build_path,
         })
     }
 
@@ -180,7 +229,7 @@ impl Toolchain {
         &self.rustc
     }
 
-    /// The canonical directory of the system `cc`, the second and last `PATH` entry.
+    /// The canonical directory of `cc`, the second and last `PATH` entry.
     pub fn cc_dir(&self) -> &Path {
         &self.cc_dir
     }
@@ -191,12 +240,21 @@ impl Toolchain {
     }
 
     /// The build's whole `PATH`: the toolchain's `bin`, then the `cc` directory.
-    pub(crate) fn build_path(&self) -> OsString {
-        let mut path = self.sysroot.join("bin").into_os_string();
-        path.push(":");
-        path.push(&self.cc_dir);
-        path
+    pub(crate) fn build_path(&self) -> &OsString {
+        &self.build_path
     }
+}
+
+/// The value in `cell`, else `resolve()`'s, kept in `cell` if it succeeded.
+pub(crate) fn once<E>(
+    cell: &OnceLock<Toolchain>,
+    resolve: impl FnOnce() -> Result<Toolchain, E>,
+) -> Result<Toolchain, E> {
+    if let Some(tc) = cell.get() {
+        return Ok(tc.clone());
+    }
+    let tc = resolve()?;
+    Ok(cell.get_or_init(|| tc).clone())
 }
 
 /// The rustup host triple of this build of `arc-host` (the toolchain directory's suffix).
@@ -210,8 +268,12 @@ fn host_triple() -> String {
     }
 }
 
-fn not_found(what: impl Into<String>) -> ToolchainError {
-    ToolchainError::NotFound(what.into())
+/// Whether `path` is UTF-8 without `:`, `"`, `\` or control characters.
+fn plain(path: &Path) -> bool {
+    path.to_str().is_some_and(|s| {
+        !s.chars()
+            .any(|c| matches!(c, ':' | '"' | '\\') || c.is_control())
+    })
 }
 
 fn wrong_version(path: &Path, output: &str) -> ToolchainError {
@@ -221,56 +283,72 @@ fn wrong_version(path: &Path, output: &str) -> ToolchainError {
     }
 }
 
+fn missing(path: &Path) -> impl FnOnce(std::io::Error) -> ToolchainError + use<> {
+    let path = path.to_owned();
+    move |e| ToolchainError::Missing {
+        path,
+        source: Arc::new(e),
+    }
+}
+
 fn canonical(path: &Path) -> Result<PathBuf, ToolchainError> {
-    path.canonicalize()
-        .map_err(|e| not_found(format!("{}: {e}", path.display())))
+    path.canonicalize().map_err(missing(path))
 }
 
-/// Fails if `path` is missing or group or world writable.
-fn not_writable(path: &Path) -> Result<(), ToolchainError> {
-    let meta =
-        std::fs::metadata(path).map_err(|e| not_found(format!("{}: {e}", path.display())))?;
-    if meta.mode() & 0o022 == 0 {
-        Ok(())
+/// Whether a file with owner `uid` and `mode` may be trusted by user `euid`: owned by `euid`
+/// or root, and not group or world writable.
+pub(crate) fn owner_mode_problem(uid: u32, mode: u32, euid: u32) -> Option<&'static str> {
+    if uid != euid && uid != 0 {
+        Some("owner")
+    } else if mode & 0o022 != 0 {
+        Some("writable")
     } else {
-        Err(ToolchainError::Writable(path.to_owned()))
+        None
     }
 }
 
-/// `program arg`'s standard output, run from `/` with an empty environment, within
-/// [`QUERY_TIMEOUT`].
-fn query(program: &Path, arg: &str) -> Result<String, ToolchainError> {
-    let failed = |e: &dyn std::fmt::Display| not_found(format!("{} {arg}: {e}", program.display()));
-    let mut child = Command::new(program)
-        .arg(arg)
-        .env_clear()
-        .current_dir("/")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| failed(&e))?;
-    let deadline = Instant::now() + QUERY_TIMEOUT;
-    let status = loop {
-        match child.try_wait().map_err(|e| failed(&e))? {
-            Some(status) => break status,
-            None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
-            None => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(failed(&"timed out"));
-            }
+/// Fails if `path` (followed if a symlink) is missing or not [`owner_mode_problem`]-free.
+fn trusted(path: &Path) -> Result<(), ToolchainError> {
+    let meta = std::fs::metadata(path).map_err(missing(path))?;
+    let euid = rustix::process::geteuid().as_raw();
+    match owner_mode_problem(meta.uid(), meta.mode(), euid) {
+        None => Ok(()),
+        Some("owner") => Err(ToolchainError::ForeignOwner(path.to_owned())),
+        Some(_) => Err(ToolchainError::Writable(path.to_owned())),
+    }
+}
+
+/// [`trusted`] for `dir` and its entries, and with `recursive` everything below it.
+fn trusted_tree(dir: &Path, recursive: bool) -> Result<(), ToolchainError> {
+    trusted(dir)?;
+    for entry in std::fs::read_dir(dir).map_err(missing(dir))? {
+        let path = entry.map_err(missing(dir))?.path();
+        if recursive && path.is_dir() {
+            trusted_tree(&path, true)?;
+        } else {
+            trusted(&path)?;
         }
+    }
+    Ok(())
+}
+
+/// `program arg`'s output (stdout, then stderr), run from `/` with an empty environment in a
+/// process group of its own, within [`QUERY_TIMEOUT`].
+fn query(program: &Path, arg: &str) -> Result<String, ToolchainError> {
+    let failed = |problem: String| ToolchainError::Query {
+        path: program.to_owned(),
+        problem,
     };
-    let mut out = String::new();
-    if let Some(stdout) = child.stdout.as_mut() {
-        stdout
-            .take(64 * 1024)
-            .read_to_string(&mut out)
-            .map_err(|e| failed(&e))?;
+    let mut cmd = Command::new(program);
+    cmd.arg(arg).env_clear().current_dir("/");
+    let options = BuildOptions {
+        timeout: QUERY_TIMEOUT,
+        max_log_bytes: 64 << 10,
+        ..BuildOptions::default()
+    };
+    let run = run_group(cmd, &options).map_err(|e| failed(e.to_string()))?;
+    if !run.status.success() {
+        return Err(failed(run.status.to_string()));
     }
-    if !status.success() {
-        return Err(failed(&status));
-    }
-    Ok(out)
+    Ok(String::from_utf8_lossy(&run.log).into_owned())
 }

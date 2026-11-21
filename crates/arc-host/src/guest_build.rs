@@ -155,6 +155,17 @@ const TICK: Duration = Duration::from_millis(20);
 /// Runs `cmd` as the leader of a new process group under `options`' rlimits, timeout and RSS
 /// watchdog; the timeout and the watchdog kill the whole group.
 pub(crate) fn run_group(cmd: Command, options: &BuildOptions) -> Result<GroupRun, HostError> {
+    let invalid = |field, problem| HostError::InvalidConfig { field, problem };
+    let interval = options.rss_poll_interval;
+    if options.max_rss_bytes.is_some() && (interval.is_zero() || interval > options.timeout) {
+        return Err(invalid(
+            "BuildOptions::rss_poll_interval",
+            "must be above zero and at most the timeout",
+        ));
+    }
+    let deadline = Instant::now()
+        .checked_add(options.timeout)
+        .ok_or_else(|| invalid("BuildOptions::timeout", "too large"))?;
     let mut cmd = with_rlimits(cmd, options);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -169,10 +180,7 @@ pub(crate) fn run_group(cmd: Command, options: &BuildOptions) -> Result<GroupRun
     let stdout = child.stdout.take().map(|r| read_tail(r, raw_cap));
     let stderr = child.stderr.take().map(|r| read_tail(r, raw_cap));
 
-    let deadline = Instant::now() + options.timeout;
-    let tick = options
-        .rss_poll_interval
-        .clamp(Duration::from_millis(1), TICK);
+    let tick = interval.clamp(Duration::from_millis(1), TICK);
     let mut next_rss = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -196,7 +204,7 @@ pub(crate) fn run_group(cmd: Command, options: &BuildOptions) -> Result<GroupRun
         if let Some(max) = options.max_rss_bytes
             && Instant::now() >= next_rss
         {
-            next_rss = Instant::now() + options.rss_poll_interval;
+            next_rss = Instant::now().checked_add(interval).unwrap_or(deadline);
             // cargo leads its own group, so its pid is the group id.
             let pgid = rustix::process::Pid::from_child(&child)
                 .as_raw_nonzero()
@@ -223,6 +231,12 @@ pub(crate) fn run_group(cmd: Command, options: &BuildOptions) -> Result<GroupRun
         }
         std::thread::sleep(tick);
     };
+    // A group member that outlived cargo (and may hold its pipes open) goes too. The group id
+    // is not reused while a member lives; with none left this is ESRCH.
+    let _ = rustix::process::kill_process_group(
+        rustix::process::Pid::from_child(&child),
+        rustix::process::Signal::KILL,
+    );
     let join = |h: Option<JoinHandle<Vec<u8>>>| h.and_then(|h| h.join().ok()).unwrap_or_default();
     let mut log = join(stdout);
     log.extend_from_slice(&join(stderr));

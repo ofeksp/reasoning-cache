@@ -52,10 +52,16 @@ impl Builder for Recording {
             .push((job.target_dir.to_owned(), entries(root)));
         let name = job.target_dir.file_name().unwrap().to_string_lossy();
         if name.starts_with("fn-") {
+            use std::os::unix::fs::MetadataExt as _;
             assert!(
                 entries(job.target_dir).is_empty(),
                 "the per-source target is not fresh"
             );
+            // The same owner/mode check as the shared target: a private, real directory.
+            let meta = std::fs::symlink_metadata(job.target_dir).unwrap();
+            assert!(meta.is_dir());
+            assert_eq!(meta.mode() & 0o777, 0o700);
+            assert_eq!(meta.uid(), rustix::process::geteuid().as_raw());
         }
         let out = job.target_dir.join("release/build/x/out");
         std::fs::create_dir_all(&out).unwrap();
@@ -160,6 +166,11 @@ fn leftover_per_source_targets_are_removed_by_the_next_build() {
     std::fs::create_dir_all(leftover.join("release/deps")).unwrap();
     std::fs::write(leftover.join("release/deps/libplanted.rlib"), "x").unwrap();
     std::fs::write(s.root.join("fn-stray-file"), "x").unwrap();
+    // A `fn-*` symlink is unlinked, never followed.
+    let outside = s.cache.parent().unwrap().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("keep"), "x").unwrap();
+    std::os::unix::fs::symlink(&outside, s.root.join("fn-link")).unwrap();
     std::fs::create_dir_all(s.root.join("other")).unwrap();
     let b = Recording::new(Outcome::Ok);
     build(&s, &source(1), &b).unwrap();
@@ -172,6 +183,10 @@ fn leftover_per_source_targets_are_removed_by_the_next_build() {
     assert_eq!(
         entries(&s.root),
         BTreeSet::from([TARGET_LOCK.to_owned(), "other".to_owned()])
+    );
+    assert!(
+        outside.join("keep").is_file(),
+        "a fn-* symlink was followed"
     );
 }
 
