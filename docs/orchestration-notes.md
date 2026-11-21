@@ -139,3 +139,9 @@ the orchestration. Sources for that review:
   the implementer held the branch worked, but the implementer then had to `git pull` before its
   fixes. Telling it explicitly in the resume message avoided a rejected push. `gh pr view
   --json headRefOid` prints a long `gh event listen` hint on stderr each poll; add `2>/dev/null`.
+- M4/08 (lead, subagent): a worktree-isolated lead cannot poll the branch with `git` in a
+  loop or `git -C` (refused as "too complex"); `gh api repos/<o>/<r>/branches/<b> --jq
+  .commit.sha` works. Implementer resumes twice ended "waiting on background work" (a
+  `Monitor`) before pushing; saying "don't end your turn while waiting" in the resume fixed it.
+  The planted-environment criterion ("before or after the config") was stronger than option C
+  needs and cost a review round; specs for security slices should state the trust boundary.
