@@ -23,8 +23,8 @@ if ! command -v cargo-binstall >/dev/null 2>&1; then
   curl -L --proto '=https' --tlsv1.2 -sSf \
     https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
 fi
-say "Installing cargo-machete, cargo-deny, cargo-nextest"
-cargo binstall -y cargo-machete cargo-deny cargo-nextest
+say "Installing cargo-machete, cargo-deny, cargo-nextest, cargo-mutants"
+cargo binstall -y cargo-machete cargo-deny cargo-nextest cargo-mutants
 
 # 3. gitleaks (secret scanner).
 if ! command -v gitleaks >/dev/null 2>&1; then
