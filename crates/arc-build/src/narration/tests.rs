@@ -5,6 +5,11 @@ use std::path::Path;
 
 use super::*;
 
+/// The problems of a check that ran (host faults fail the test).
+fn check(src: &str, c: &BuilderConfig) -> Vec<String> {
+    super::check(src, c).unwrap()
+}
+
 const IMPORT: &str = "use arc_guest::{load, narrate, store};\n";
 
 fn problems(src: &str) -> Vec<String> {
@@ -325,4 +330,152 @@ fn oversized_source_is_rejected() {
     // The default cap: one byte over 256 KiB of comment.
     let big = format!("{src}//{}", "x".repeat(256 * 1024));
     assert!(problems(&big)[0].contains("over the cap of 262144"));
+}
+
+#[test]
+fn comma_in_closure_params_or_generics_does_not_reset_the_run() {
+    // `syn` recurses once per closure / generic level; the commas must not end the run.
+    let closures = format!(
+        "{IMPORT}pub fn run() {{ narrate(\"x\"); let _f = {}1; }}",
+        "|a, b| ".repeat(30_000)
+    );
+    assert!(closures.len() < BuilderConfig::default().max_narration_source_bytes);
+    fails(&closures, "tokens nest without");
+    let generics = format!(
+        "{IMPORT}pub fn run() {{ narrate(\"x\"); let _x: {}u8{}; }}",
+        "A<B, ".repeat(30_000),
+        ">".repeat(30_000)
+    );
+    assert!(generics.len() < BuilderConfig::default().max_narration_source_bytes);
+    fails(&generics, "tokens nest without");
+}
+
+#[test]
+fn separators_reset_the_run() {
+    // 400 block arms (no commas): only `=>` ends each run.
+    let arms = (0..400)
+        .map(|i| format!("{i} => {{ narrate(\"a\"); }}\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    passes(&format!("{IMPORT}pub fn run() {{ match x {{ {arms} }} }}"));
+    // 2000 array elements: only `,` ends each run.
+    let items = (0..2000)
+        .map(|i| format!("{i}, "))
+        .collect::<Vec<_>>()
+        .concat();
+    passes(&format!(
+        "{IMPORT}pub fn run() {{ narrate(\"a\"); let _v = [{items}]; }}"
+    ));
+}
+
+#[test]
+fn over_deep_source_at_the_byte_cap_is_not_parsed() {
+    // Too deep, and with a syntax error after it: a parse would report the error instead.
+    let src = format!(
+        "{IMPORT}pub fn run() {{ narrate(\"x\"); let _x = {}1{}; let = ; }}",
+        "(".repeat(200),
+        ")".repeat(200)
+    );
+    let mut c = BuilderConfig::default();
+    c.max_narration_source_bytes = src.len();
+    let p = check(&src, &c);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert!(p[0].contains("nest deeper than 128"), "{p:?}");
+}
+
+#[test]
+fn narrate_in_an_uncalled_nested_item_does_not_count() {
+    fails(
+        &format!("{IMPORT}pub fn run() {{ fn inner() {{ narrate(\"x\"); }} }}"),
+        "no narrate call reachable",
+    );
+    fails(
+        &format!("{IMPORT}pub fn run() {{ struct S; impl S {{ fn f() {{ narrate(\"x\"); }} }} }}"),
+        "no narrate call reachable",
+    );
+}
+
+#[test]
+fn qualified_self_or_leading_colon_is_not_the_sdk_or_a_helper() {
+    for call in [
+        "<S>::narrate(\"x\");",
+        "<S as arc_guest>::narrate(\"x\");",
+        "::narrate(\"x\");",
+    ] {
+        fails(
+            &format!("{IMPORT}pub fn run() {{ {call} }}"),
+            "no narrate call reachable",
+        );
+    }
+    for call in ["<S>::h();", "<S as crate>::h();", "::h();"] {
+        fails(
+            &format!("{IMPORT}fn h() {{ narrate(\"x\"); }}\npub fn run() {{ {call} }}"),
+            "no narrate call reachable",
+        );
+    }
+}
+
+#[test]
+fn any_binding_of_narrate_shadows_the_sdk() {
+    for binding in [
+        "fn inner() {} fn narrate(_: &str) {}",
+        "let narrate = |_: &str| {};",
+        "let (narrate, _) = (|_: &str| {}, 1);",
+        "if let Some(narrate) = f { }",
+    ] {
+        fails(
+            &format!("{IMPORT}pub fn run() {{ {binding} narrate(\"x\"); }}"),
+            "no narrate call reachable",
+        );
+    }
+    // A parameter named `narrate`, in a helper or a closure.
+    fails(
+        &format!("{IMPORT}fn h(narrate: fn(&str)) {{ narrate(\"x\"); }}\npub fn run() {{ h(f); }}"),
+        "no narrate call reachable",
+    );
+    fails(
+        &format!("{IMPORT}pub fn run() {{ let g = |narrate: fn(&str)| narrate(\"x\"); g(f); }}"),
+        "no narrate call reachable",
+    );
+    // Shadowing binds only the bare name: the qualified path still counts.
+    passes(&format!(
+        "{IMPORT}pub fn run() {{ let narrate = 1; arc_guest::narrate(\"x\"); }}"
+    ));
+}
+
+#[test]
+fn own_arc_guest_item_disables_every_narrate() {
+    for item in [
+        "mod arc_guest { pub fn narrate(_: &str) {} }",
+        "use other as arc_guest;",
+        "extern crate other as arc_guest;",
+        "struct arc_guest;",
+    ] {
+        fails(
+            &format!(
+                "{IMPORT}{item}\npub fn run() {{ narrate(\"x\"); arc_guest::narrate(\"y\"); }}"
+            ),
+            "no narrate call reachable",
+        );
+    }
+}
+
+#[test]
+fn helpers_are_followed_however_named() {
+    for call in [
+        "h::<u8>();",
+        "crate::h();",
+        "self::h();",
+        "let _ = [1].iter().map(h);",
+        "let f = h; f();",
+    ] {
+        passes(&format!(
+            "{IMPORT}fn h() {{ narrate(\"x\"); }}\npub fn run() {{ {call} }}"
+        ));
+    }
+    // Other modules' functions of the same name are not the file's helper.
+    fails(
+        &format!("{IMPORT}fn h() {{ narrate(\"x\"); }}\npub fn run() {{ other::h(); }}"),
+        "no narrate call reachable",
+    );
 }

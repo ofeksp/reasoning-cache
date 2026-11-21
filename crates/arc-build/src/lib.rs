@@ -35,4 +35,5 @@ pub use artifacts::{
 pub use config::{BuilderConfig, ConfigError, Granularity};
 pub use error::{Phase, PhaseError};
 pub use judge::{CandidateRun, Judge, MAX_CRITIQUES, Reference, Verdict};
+pub use narration::NarrationError;
 pub use phases::{Builder, MAX_PROBLEMS};

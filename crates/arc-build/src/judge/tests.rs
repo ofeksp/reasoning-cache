@@ -187,6 +187,117 @@ async fn reasked(bad: &str, needle: &str) {
     );
 }
 
+/// The problems the host lists when re-asking after `bad`.
+async fn reask_problems(bad: &str) -> Vec<String> {
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[bad, FAIL]);
+    judge(&fake, cfg(1, 1))
+        .judge(&run(), &reference())
+        .await
+        .unwrap();
+    let text = texts(&fake.requests()[1])[2].1.clone();
+    text.lines()
+        .filter_map(|l| l.strip_prefix("- "))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test]
+async fn exactly_max_critiques_are_accepted() {
+    let eight: Vec<String> = (0..MAX_CRITIQUES).map(|i| format!("c{i}")).collect();
+    let reply = json!({"pass": false, "critiques": eight}).to_string();
+    let (v, calls) = verdict(&[&reply], cfg(1, 0)).await;
+    assert_eq!(
+        v.unwrap(),
+        Verdict::Fail {
+            member: 0,
+            critiques: eight
+        }
+    );
+    assert_eq!(calls, 1);
+}
+
+#[tokio::test]
+async fn pass_with_many_critiques_gets_one_problem() {
+    let nine: Vec<String> = (0..=MAX_CRITIQUES).map(|i| format!("c{i}")).collect();
+    let reply = json!({"pass": true, "critiques": nine}).to_string();
+    assert_eq!(
+        reask_problems(&reply).await,
+        vec!["a pass carries no critiques, but this one has 9".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn member_requests_are_distinct() {
+    // Identical requests would share one record/replay fixture; each member's request
+    // carries its index in the data section.
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[PASS, PASS, PASS]);
+    judge(&fake, cfg(3, 0))
+        .judge(&run(), &reference())
+        .await
+        .unwrap();
+    let users: Vec<String> = fake
+        .requests()
+        .iter()
+        .map(|r| texts(r)[0].1.clone())
+        .collect();
+    assert_eq!(users.len(), 3);
+    for (i, user) in users.iter().enumerate() {
+        let tag = format!("\"member\":{i}");
+        assert!(data_section(user).contains(&tag), "{user}");
+        for other in &users[i + 1..] {
+            assert_ne!(user, other);
+        }
+    }
+}
+
+#[tokio::test]
+async fn caps_measure_the_escaped_text() {
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[PASS]);
+    let mut c = cfg(1, 0);
+    c.max_transcript_bytes = 16;
+    c.max_query_bytes = 16;
+    let j = judge(&fake, c);
+    // Two `<` (six bytes each as sent) and four other bytes: 16 as sent.
+    let at_cap = Reference {
+        transcript: "<<abcd".to_owned(),
+        expected_answer: Some("ab<<cd".to_owned()),
+    };
+    assert_eq!(j.judge(&run(), &at_cap).await.unwrap(), Verdict::Pass);
+    let mut over = at_cap.clone();
+    over.transcript = "<<<bcd".to_owned();
+    let err = j.judge(&run(), &over).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PhaseError::InputTooLarge {
+                what: "transcript",
+                len: 21,
+                cap: 16,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    let mut over = at_cap.clone();
+    over.expected_answer = Some("<<<<".to_owned());
+    let err = j.judge(&run(), &over).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PhaseError::InputTooLarge {
+                what: "expected answer",
+                len: 24,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(fake.calls(), 1);
+}
+
 #[tokio::test]
 async fn invalid_verdicts_are_reasked() {
     let nine: Vec<String> = (0..=MAX_CRITIQUES).map(|i| format!("c{i}")).collect();
@@ -370,7 +481,8 @@ async fn oversized_case_makes_no_call() {
     let mut c = cfg(1, 0);
     c.max_transcript_bytes = 16;
     c.max_query_bytes = 8;
-    let case_len = serde_json::to_string(&run()).unwrap().len();
+    // As sent: the narration's `<` is escaped to six bytes.
+    let case_len = prompts::escape(&serde_json::to_string(&run()).unwrap()).len();
     c.max_judge_case_bytes = case_len;
     let j = judge(&fake, c);
     let ok = Reference {

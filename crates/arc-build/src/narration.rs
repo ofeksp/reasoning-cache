@@ -2,13 +2,16 @@
 //! is checked for `narrate` calls that are present and "commensurate with the function's
 //! control-flow complexity". The paper gives no rule; ours:
 //!
-//! - **Reachable functions:** `run` plus every free function of the file that `run` calls,
-//!   directly or transitively, by a plain-path call (`helper(..)`). Closures belong to the
-//!   function that contains them; methods and unreached functions are ignored.
+//! - **Reachable functions:** `run` plus every free function of the file that `run` refers
+//!   to, directly or transitively, by path (`h(..)`, `h::<T>(..)`, `crate::h`, `self::h`, or
+//!   `h` as a value such as `.map(h)`). Closures belong to the function that contains them;
+//!   methods, nested items and unreached functions are ignored.
 //! - **Narration call sites:** calls of `arc_guest::narrate(..)`, or of bare `narrate(..)` when
 //!   the file imports it from `arc_guest` (`use arc_guest::narrate` or in a
-//!   `use arc_guest::{..}` list) and defines no item of its own named `narrate`. A call whose
-//!   argument is an empty string literal does not count; each site counts once.
+//!   `use arc_guest::{..}` list) and binds no `narrate` of its own anywhere (item, nested item,
+//!   `let`, parameter or any other pattern, rename). If the file binds `arc_guest` itself (an
+//!   item, a `use … as arc_guest`), no call counts. A call whose argument is an empty string
+//!   literal does not count; each site counts once.
 //! - **Decision points:** each `if` (an `else if` is its own), each `match` arm beyond the
 //!   first, each `while`, `while let`, `for` and `loop`.
 //! - **Pass** when sites ≥ `1 + decision_points / branches_per_narration`.
@@ -21,7 +24,7 @@ use std::str::FromStr;
 
 use proc_macro2::{Spacing, TokenStream, TokenTree};
 use syn::visit::{self, Visit};
-use syn::{Expr, ExprCall, Item, ItemFn, Lit, UseTree};
+use syn::{Expr, ExprCall, Ident, Item, ItemFn, Lit, UseTree};
 
 use crate::BuilderConfig;
 
@@ -31,13 +34,30 @@ use crate::BuilderConfig;
 const MAX_RUN: usize = 1024;
 const PARSE_STACK_BYTES: usize = 128 << 20;
 
+/// A fault of the host, not of B's source: the check could not run.
+#[derive(Debug, thiserror::Error)]
+pub enum NarrationError {
+    /// The parsing thread could not be started.
+    #[error("the narration check thread could not start: {0}")]
+    Spawn(#[source] std::io::Error),
+    /// The parsing thread panicked (a host bug).
+    #[error("the narration check failed internally (a host bug)")]
+    Internal,
+}
+
 /// What is wrong with the narration of `source`, one function's Rust file as B wrote it
-/// (empty: it passes). Each problem says what was found and what is needed (D38).
-pub fn check(source: &str, config: &BuilderConfig) -> Vec<String> {
+/// (empty: it passes). Each problem is meant for B: it says what was found and what is
+/// needed (D38). A host fault is an [`NarrationError`] instead.
+///
+/// **Blocks**: parsing runs on a scoped thread with a large stack that this call joins; from
+/// async code call it through `spawn_blocking` (D25).
+pub fn check(source: &str, config: &BuilderConfig) -> Result<Vec<String>, NarrationError> {
     let cap = config.max_narration_source_bytes;
     if source.len() > cap {
         let len = source.len();
-        return vec![format!("the source is {len} bytes, over the cap of {cap}")];
+        return Ok(vec![format!(
+            "the source is {len} bytes, over the cap of {cap}"
+        )]);
     }
     let result = std::thread::scope(|scope| {
         std::thread::Builder::new()
@@ -47,11 +67,10 @@ pub fn check(source: &str, config: &BuilderConfig) -> Vec<String> {
             .map(std::thread::ScopedJoinHandle::join)
     });
     match result {
-        Ok(Ok(Ok(()))) => Vec::new(),
-        Ok(Ok(Err(problem))) => vec![problem],
-        // Fail closed: a check that cannot run rejects the source.
-        Err(e) => vec![format!("the narration check could not start ({e})")],
-        Ok(Err(_)) => vec!["the narration check failed internally (a host bug)".to_owned()],
+        Ok(Ok(Ok(()))) => Ok(Vec::new()),
+        Ok(Ok(Err(problem))) => Ok(vec![problem]),
+        Err(e) => Err(NarrationError::Spawn(e)),
+        Ok(Err(_)) => Err(NarrationError::Internal),
     }
 }
 
@@ -75,8 +94,11 @@ fn check_here(source: &str, config: &BuilderConfig) -> Result<(), String> {
     if !fns.contains_key("run") {
         return Err("no `fn run` defined: the entry function must be `pub fn run()`".to_owned());
     }
+    let mut bound = Bindings::default();
+    bound.visit_file(&file);
     let mut counter = Counter {
-        bare_narrate: imports_narrate(&file.items) && !defines_narrate(&file.items),
+        sdk: !bound.arc_guest,
+        bare_narrate: !bound.arc_guest && !bound.narrate && imports_narrate(&file.items),
         fns: &fns,
         sites: 0,
         decisions: 0,
@@ -168,30 +190,65 @@ fn imports_narrate(items: &[Item]) -> bool {
     })
 }
 
-/// Whether the file defines an item of its own named `narrate`.
-fn defines_narrate(items: &[Item]) -> bool {
-    items.iter().any(|item| {
-        let ident = match item {
-            Item::Fn(i) => &i.sig.ident,
-            Item::Const(i) => &i.ident,
-            Item::Static(i) => &i.ident,
-            Item::Struct(i) => &i.ident,
-            Item::Enum(i) => &i.ident,
-            Item::Mod(i) => &i.ident,
-            Item::Type(i) => &i.ident,
-            Item::Macro(i) => match &i.ident {
-                Some(ident) => ident,
-                None => return false,
-            },
-            _ => return false,
-        };
-        ident == "narrate"
-    })
+/// Which of `narrate` and `arc_guest` the file binds itself, anywhere (conservative).
+#[derive(Default)]
+struct Bindings {
+    narrate: bool,
+    arc_guest: bool,
+}
+
+impl Bindings {
+    fn bind(&mut self, ident: &Ident) {
+        self.narrate |= ident == "narrate";
+        self.arc_guest |= ident == "arc_guest";
+    }
+}
+
+impl<'ast> Visit<'ast> for Bindings {
+    fn visit_item(&mut self, item: &'ast Item) {
+        match item {
+            Item::Const(i) => self.bind(&i.ident),
+            Item::Enum(i) => self.bind(&i.ident),
+            Item::ExternCrate(i) => self.bind(i.rename.as_ref().map_or(&i.ident, |r| &r.1)),
+            Item::Fn(i) => self.bind(&i.sig.ident),
+            Item::Macro(i) => i.ident.iter().for_each(|id| self.bind(id)),
+            Item::Mod(i) => self.bind(&i.ident),
+            Item::Static(i) => self.bind(&i.ident),
+            Item::Struct(i) => self.bind(&i.ident),
+            Item::Trait(i) => self.bind(&i.ident),
+            Item::TraitAlias(i) => self.bind(&i.ident),
+            Item::Type(i) => self.bind(&i.ident),
+            Item::Union(i) => self.bind(&i.ident),
+            // `use arc_guest;` names the SDK crate itself.
+            Item::Use(u) if matches!(&u.tree, UseTree::Name(n) if n.ident == "arc_guest") => {
+                return;
+            }
+            _ => {}
+        }
+        visit::visit_item(self, item);
+    }
+
+    /// A leaf import binds its name, except `narrate`: whether it comes from `arc_guest` is
+    /// [`imports_narrate`]'s question (another `narrate` import never makes it true).
+    fn visit_use_name(&mut self, n: &'ast syn::UseName) {
+        self.arc_guest |= n.ident == "arc_guest";
+    }
+
+    fn visit_use_rename(&mut self, r: &'ast syn::UseRename) {
+        self.bind(&r.rename);
+    }
+
+    fn visit_pat_ident(&mut self, p: &'ast syn::PatIdent) {
+        self.bind(&p.ident);
+        visit::visit_pat_ident(self, p);
+    }
 }
 
 /// Counts narrate sites and decision points in the bodies it visits, and collects the free
 /// functions they call by plain path.
 struct Counter<'a> {
+    /// `arc_guest::narrate` reaches the SDK (the file binds no `arc_guest` of its own).
+    sdk: bool,
     bare_narrate: bool,
     fns: &'a BTreeMap<String, &'a ItemFn>,
     sites: usize,
@@ -210,7 +267,7 @@ impl Counter<'_> {
             .collect();
         p.qself.is_none()
             && match names.as_slice() {
-                [a, n] => a == "arc_guest" && n == "narrate",
+                [a, n] => self.sdk && a == "arc_guest" && n == "narrate",
                 [n] => self.bare_narrate && n == "narrate" && p.path.leading_colon.is_none(),
                 _ => false,
             }
@@ -225,15 +282,27 @@ impl<'ast> Visit<'ast> for Counter<'_> {
             if !(empty && call.args.len() == 1) {
                 self.sites += 1;
             }
-        } else if let Expr::Path(p) = &*call.func
-            && p.qself.is_none()
-            && p.path.leading_colon.is_none()
-            && let Some(name) = p.path.get_ident().map(ToString::to_string)
+        }
+        visit::visit_expr_call(self, call);
+    }
+
+    /// A path naming a free function of the file (`h`, `h::<T>`, `crate::h`, `self::h`), as
+    /// a callee or a value, makes it reachable.
+    fn visit_expr_path(&mut self, e: &'ast syn::ExprPath) {
+        let segs: Vec<&Ident> = e.path.segments.iter().map(|s| &s.ident).collect();
+        let name = match segs.as_slice() {
+            [h] => Some(h),
+            [m, h] if *m == "crate" || *m == "self" => Some(h),
+            _ => None,
+        };
+        if e.qself.is_none()
+            && e.path.leading_colon.is_none()
+            && let Some(name) = name.map(ToString::to_string)
             && self.fns.contains_key(&name)
         {
             self.called.push(name);
         }
-        visit::visit_expr_call(self, call);
+        visit::visit_expr_path(self, e);
     }
 
     fn visit_expr_if(&mut self, e: &'ast syn::ExprIf) {

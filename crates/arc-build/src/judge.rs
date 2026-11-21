@@ -5,7 +5,7 @@
 //! output to the matching transcript fragment, "validated by a judge J". The paper constructs
 //! with a single J and evaluates with committees of two where "acceptance requires
 //! unanimity" (§3.4); our committee size is [`BuilderConfig::judge_committee_size`]
-//! (default 1). Members are independent calls with identical requests, asked in order; the
+//! (default 1). Members are independent calls, identical but for the member index, asked in order; the
 //! first fail ends the committee, since unanimity is then out of reach and every member is a
 //! paid call.
 //!
@@ -88,16 +88,27 @@ impl Judge {
     /// The committee's verdict on `run` against `reference`. The case is checked against its
     /// caps before any call. Errors (client errors, truncation, oversized or persistently
     /// invalid replies) end the committee at once and are not a fail verdict.
+    ///
+    /// Each member's request carries its index (`"member"` in the data section), so the
+    /// requests differ and each member gets its own record/replay fixture (D22, D38).
     pub async fn judge(
         &self,
         run: &CandidateRun,
         reference: &Reference,
     ) -> Result<Verdict, PhaseError> {
-        let data = self.check_case(run, reference)?;
+        self.check_case(run, reference)?;
         for member in 0..self.config.judge_committee_size {
             let phase = Phase::Judge {
                 member: Some(member),
             };
+            let data = json!({
+                "member": member,
+                "function": run,
+                "reference": {
+                    "transcript": reference.transcript,
+                    "expected_answer": reference.expected_answer,
+                },
+            });
             let asker = Asker::new(&self.client, &self.config, Role::Judge, phase);
             let system = prompts::judge_system();
             let critiques = asker.ask(system, &data, |v| self.check_verdict(v)).await?;
@@ -108,24 +119,34 @@ impl Judge {
         Ok(Verdict::Pass)
     }
 
-    /// The case as J's data object, or why it is refused (no call made).
-    fn check_case(&self, run: &CandidateRun, reference: &Reference) -> Result<Value, PhaseError> {
+    /// Refuses the case (no call made) when a part is over its cap or blank. Sizes are
+    /// measured as sent: JSON-escaped, with every `<` written as six bytes
+    /// ([`prompts::escape`]), quotes of a string not counted.
+    fn check_case(&self, run: &CandidateRun, reference: &Reference) -> Result<(), PhaseError> {
         let phase = Phase::Judge { member: None };
         let cfg = &self.config;
-        check_len(
-            phase,
+        let mut texts = vec![(
             "transcript",
             &reference.transcript,
             cfg.max_transcript_bytes,
-        )?;
+        )];
         if let Some(expected) = &reference.expected_answer {
-            check_len(phase, "expected answer", expected, cfg.max_query_bytes)?;
+            texts.push(("expected answer", expected, cfg.max_query_bytes));
         }
-        // Plain data (strings and JSON values), so serialising cannot fail; a failure would
-        // still be refused, as too large.
-        let len = serde_json::to_string(run).map_or(usize::MAX, |s| s.len());
-        if len > cfg.max_judge_case_bytes {
-            let cap = cfg.max_judge_case_bytes;
+        for (what, text, cap) in texts {
+            let len = sent_len(text).saturating_sub(2);
+            if len > cap {
+                return Err(PhaseError::InputTooLarge {
+                    phase,
+                    what,
+                    len,
+                    cap,
+                });
+            }
+            check_len(phase, what, text, cap)?;
+        }
+        let (len, cap) = (sent_len(run), cfg.max_judge_case_bytes);
+        if len > cap {
             let what = "run";
             return Err(PhaseError::InputTooLarge {
                 phase,
@@ -138,22 +159,17 @@ impl Judge {
             let problems = vec!["the description is empty".to_owned()];
             return Err(PhaseError::InvalidInput { phase, problems });
         }
-        Ok(json!({
-            "function": run,
-            "reference": {
-                "transcript": reference.transcript,
-                "expected_answer": reference.expected_answer,
-            },
-        }))
+        Ok(())
     }
 
     /// The critiques of a valid verdict (empty for a pass) and its problems.
     fn check_verdict(&self, v: VerdictReply) -> (Vec<String>, Vec<String>) {
-        let mut problems = Vec::new();
         let n = v.critiques.len();
         if v.pass && n > 0 {
-            problems.push(format!("a pass carries no critiques, but this one has {n}"));
+            let problem = format!("a pass carries no critiques, but this one has {n}");
+            return (v.critiques, vec![problem]);
         }
+        let mut problems = Vec::new();
         if !v.pass && n == 0 {
             problems.push("a fail needs at least one critique".to_owned());
         }
@@ -171,6 +187,12 @@ impl Judge {
         );
         (v.critiques, problems)
     }
+}
+
+/// Bytes `value` takes in the data section. Plain data (strings and JSON values), so
+/// serialising cannot fail; a failure would still be refused, as too large.
+fn sent_len(value: &(impl Serialize + ?Sized)) -> usize {
+    serde_json::to_string(value).map_or(usize::MAX, |s| prompts::escape(&s).len())
 }
 
 #[cfg(test)]
