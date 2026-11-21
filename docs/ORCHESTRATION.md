@@ -62,7 +62,8 @@ session is still fine for a lead the user wants to open and steer, started on a 
 |---|---|---|---|
 | `fast` | fmt, clippy `-D warnings`, machete | every commit; lead before going idle | pre-commit hook; `TeammateIdle` hook |
 | `test` | unit + integration tests, doctests (fakes/replay, no network) | implementer before finishing; any task before it's marked done; every push | `SubagentStop` hook (implementer); `TaskCompleted` hook; pre-push hook |
-| `full` | e2e on replayed fixtures, cargo-deny, gitleaks full history, release build | every push / PR | CI; required before the manager approves a merge (branch protection is unavailable on this private free-plan repo) |
+| `full` | e2e on replayed fixtures, cargo-deny, gitleaks full history, release build | every PR, and every push to `main`, that touches more than the docs paths (`ci.yml`) | CI; required before the manager approves a merge (branch protection is unavailable on this private free-plan repo) |
+| `docs` | **not cumulative:** gitleaks full history only | PRs and `main` pushes that touch only `docs/**`, `**/*.md` or `.claude/agents/**` (`docs.yml`), to save Actions minutes on this private repo (user, 2026-11-21) | CI; the docs-only counterpart of `full` for merge approval |
 | `live` | e2e against the real API, budget-capped (`ARC_BUDGET_USD`, default $5) | **only you**, by hand, e.g. after recording new fixtures | requires `ARC_LIVE=1`; denied to agents in settings |
 
 The Claude Code hooks block with exit 2, so the agent keeps working and sees the failing
@@ -74,7 +75,7 @@ through. CI plus branch protection are the hard backstop.
 ### Manager (you talk to it; one long-lived session in the main checkout)
 - Owns `docs/PLAN.md`. Never writes production code.
 - Is responsible for the code and the PRs (delegated by the user): a PR the manager approves may
-  be merged without asking the user. Approves only with CI `gate full` green, evidenced findings
+  be merged without asking the user. Approves only with CI `gate full` green (`gate docs` for a docs-only PR), evidenced findings
   resolved, and every acceptance criterion mapped to code + test; reads the diff when needed.
 - Spawns one `lead` teammate per ready milestone with: milestone row, relevant
   ARCHITECTURE sections, latest handoff. Parallel leads only for independent milestones

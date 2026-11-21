@@ -5,6 +5,7 @@
 #   test  fast + unit/integration tests + doctests (no network)    ~a minute  pre-push, implementer done, task done
 #   full  test + e2e (replayed LLM fixtures) + cargo-deny + secret
 #         scan of full history + release build                     ~minutes   CI, before merge
+#   docs  secret scan of full history only                       ~seconds   CI for PRs that touch only docs
 #   live  e2e against the real API. Costs money: needs ARC_LIVE=1 and
 #         a budget cap (ARC_BUDGET_USD, default 5). Never run by agents
 #         unless a human asked for it.
@@ -13,12 +14,12 @@
 #   - e2e test binaries are named `e2e*` (e.g. crates/<crate>/tests/e2e_build.rs)
 #   - live tests are `#[ignore = "live: …"]` and read the budget from ARC_BUDGET_USD
 #
-# Usage: scripts/gate [fast|test|full|live]   (default: test)
+# Usage: scripts/gate [fast|test|full|live|docs]   (default: test)
 set -euo pipefail
 
 level="${1:-test}"
-case "$level" in fast|test|full|live) ;; *)
-  echo "usage: $0 [fast|test|full|live]" >&2; exit 64 ;;
+case "$level" in fast|test|full|live|docs) ;; *)
+  echo "usage: $0 [fast|test|full|live|docs]" >&2; exit 64 ;;
 esac
 
 cd "$(git rev-parse --show-toplevel)"
@@ -71,6 +72,12 @@ run_live() {
   cargo nextest run --workspace --all-features --locked --no-tests=pass \
     --run-ignored only -E 'binary(/^e2e/)' --test-threads 1
 }
+
+if [[ "$level" == docs ]]; then
+  # Not cumulative: docs-only changes have nothing for the Rust gates to check.
+  step "gitleaks (full history)"; need gitleaks; gitleaks git --redact --no-banner .
+  step "PASS"; exit 0
+fi
 
 run_fast
 [[ "$level" == fast ]] && { step "PASS"; exit 0; }
