@@ -13,8 +13,11 @@ Follow `docs/ORCHESTRATION.md` exactly. Read `CLAUDE.md`, `docs/ARCHITECTURE.md`
    Write each to `docs/slices/<milestone>/<nn>-<name>.md` from the template.
 2. For each ready slice, in its own git worktree and its own branch: spawn the `implementer`
    subagent in the foreground with worktree isolation. A hook guarantees it can't finish unless
-   `scripts/gate test` passes. Push, open the PR, and wait for CI (`gate full`) with one blocking
-   `gh pr checks <n> --watch`. Then spawn
+   `scripts/gate test` passes. Push, open the PR, and wait for CI (`gate full`). From a worktree, `gh pr checks --watch`
+   is moved to the background after 180 s, so wait in short foreground loops
+   (`for i in $(seq 17); do gh pr checks <n> … && break; sleep 10; done`). A `SendMessage`
+   resume of a subagent also runs in the background: wait for its result (poll the branch head
+   the same way) before ending your turn. Then spawn
    `reviewer-spec`, `reviewer-rust`,
    `reviewer-tests` (and `reviewer-security` if the slice touches generated-code execution,
    secrets, network, or `unsafe`) in parallel, in one message.
