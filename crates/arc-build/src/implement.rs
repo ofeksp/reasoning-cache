@@ -124,7 +124,7 @@ fn feedback(stage: Stage, message: impl Into<String>) -> Feedback {
 /// A candidate that passed every check of 03a (§2.2.1 Phase 5, D39). Only
 /// [`Builder::implement`] makes one:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0639
 /// fn copy(c: arc_build::Candidate) -> arc_build::Candidate {
 ///     arc_build::Candidate { ..c }
 /// }
@@ -387,7 +387,8 @@ impl Target<'_> {
     }
 
     /// Caller errors found before any B call (no candidate could fix them): the registry's
-    /// threshold differs from the executor's, or a planned callee resolves to nothing.
+    /// threshold differs from the executor's, or a planned callee is not registered under
+    /// exactly its planned description (the first such callee is reported).
     async fn check_callees(
         &self,
         env: &HostEnv,
@@ -399,15 +400,21 @@ impl Target<'_> {
             source,
         };
         let threshold = env.executor.config().do_min_score;
-        if registry.min_score().to_bits() != threshold.to_bits() {
+        #[allow(
+            clippy::float_cmp,
+            reason = "the executor's own check is exact equality"
+        )]
+        if registry.min_score() != threshold {
             return Err(host(ExecError::RegistryThreshold.into()));
         }
         let callees: Vec<String> = self.callees().map(|f| f.description.clone()).collect();
         let registry = Arc::clone(registry);
         let missing = blocking(move || {
             for callee in callees {
-                if registry.resolve(&callee)?.is_none() {
-                    return Ok(Some(callee));
+                // Registered under exactly its planned description, not just something close.
+                match registry.resolve(&callee)? {
+                    Some(hit) if hit.description == callee => {}
+                    _ => return Ok(Some(callee)),
                 }
             }
             Ok::<_, HostFault>(None)

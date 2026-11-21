@@ -85,20 +85,31 @@ fn workspace_root() -> PathBuf {
 }
 
 /// Built components are cached by source under a directory named after everything else that
-/// goes into a build (template, SDK, WIT), so a stale component is never reused.
+/// goes into a build (template, SDK, WIT, `rustc -V`, the default build options), so a stale
+/// component is never reused.
 fn cache_dir() -> PathBuf {
-    let mut h = Sha256::new();
-    for part in [
-        include_str!("../../../../guests/template/Cargo.toml"),
-        include_str!("../../../../guests/template/Cargo.lock"),
-        include_str!("../../../../guests/template/src/lib.rs"),
-        include_str!("../../../../guests/arc-guest/Cargo.toml"),
-        include_str!("../../../../guests/arc-guest/src/lib.rs"),
-        include_str!("../../../../wit/arc-cache.wit"),
-    ] {
-        h.update(part.as_bytes());
-    }
-    let key = hex::encode(h.finalize());
+    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let key = KEY.get_or_init(|| {
+        let mut h = Sha256::new();
+        for part in [
+            include_str!("../../../../guests/template/Cargo.toml"),
+            include_str!("../../../../guests/template/Cargo.lock"),
+            include_str!("../../../../guests/template/src/lib.rs"),
+            include_str!("../../../../guests/arc-guest/Cargo.toml"),
+            include_str!("../../../../guests/arc-guest/src/lib.rs"),
+            include_str!("../../../../wit/arc-cache.wit"),
+        ] {
+            h.update(part.as_bytes());
+        }
+        let rustc = std::process::Command::new("rustc")
+            .arg("-V")
+            .output()
+            .unwrap();
+        h.update(&rustc.stdout);
+        let options = FunctionBuildConfig::new(Path::new("/")).build;
+        h.update(format!("{options:?}").as_bytes());
+        hex::encode(h.finalize())
+    });
     workspace_root()
         .join("target/arc-build-fn")
         .join(&key[..16])
@@ -1387,4 +1398,80 @@ async fn oversized_component_is_refused_before_reading() {
         })
     ));
     assert_eq!(read_capped(&path, 5000).unwrap().len(), 5000);
+}
+
+// ---- Round-2 review (PR 79) ----
+
+#[tokio::test]
+async fn every_callee_is_checked_not_just_the_first() {
+    let host = HostConfig::default();
+    let env = env_with(&host, &host, &[(MULTIPLY_DESC, MULTIPLY_RS)]);
+    let reply = json!({"source": ENTRY_RS}).to_string();
+    let (r, reqs) = implement("total", &[&reply], cfg(5, 2), &env).await;
+    assert_eq!(reqs.len(), 0, "no B call");
+    match r {
+        Err(ImplementError::UnresolvedCallee { callee, .. }) => assert_eq!(callee, ADD_DESC),
+        other => panic!("expected UnresolvedCallee for add, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_similar_description_is_not_the_planned_callee() {
+    // Close enough for `do`, but not the planned description.
+    let host = HostConfig::default();
+    let similar = "multiply a number by a fraction";
+    let env = env_with(&host, &host, &[(similar, MULTIPLY_RS), (ADD_DESC, ADD_RS)]);
+    assert!(
+        env.registry.resolve(MULTIPLY_DESC).unwrap().is_some(),
+        "resolves by meaning"
+    );
+    let reply = json!({"source": ENTRY_RS}).to_string();
+    let (r, reqs) = implement("total", &[&reply], cfg(5, 2), &env).await;
+    assert_eq!(reqs.len(), 0, "no B call");
+    match r {
+        Err(ImplementError::UnresolvedCallee { callee, .. }) => assert_eq!(callee, MULTIPLY_DESC),
+        other => panic!("expected UnresolvedCallee for multiply, got {other:?}"),
+    }
+}
+
+#[test]
+fn previous_with_huge_test_inputs_is_bounded() {
+    let cap = 8192;
+    let reply = SourceReply {
+        source: ADD_RS.to_owned(),
+        test_inputs: Some(json!({FIRST: "<".repeat(7000), SECOND: 4})),
+    };
+    let shown = bounded_previous(&reply, cap);
+    let sent = prompts::escape(&serde_json::to_string(&shown).unwrap()).len();
+    assert!(sent <= cap, "sent {sent} > {cap}");
+    assert!(
+        shown["source"].as_str().unwrap().starts_with("// GSM8K"),
+        "{shown}"
+    );
+    assert!(
+        shown["test_inputs"].is_string(),
+        "replaced by a note: {shown}"
+    );
+}
+
+#[test]
+fn previous_cut_is_tight_for_every_cap() {
+    let reply = SourceReply {
+        source: "a".repeat(20_000),
+        test_inputs: Some(json!({FIRST: 3, SECOND: 4})),
+    };
+    let mut over = Vec::new();
+    for cap in (512..12_000).step_by(13) {
+        let shown = bounded_previous(&reply, cap);
+        let sent = prompts::escape(&serde_json::to_string(&shown).unwrap()).len();
+        if sent > cap {
+            over.push((cap, sent));
+        }
+    }
+    assert!(
+        over.is_empty(),
+        "{} caps exceeded, e.g. {:?}",
+        over.len(),
+        over.first()
+    );
 }
