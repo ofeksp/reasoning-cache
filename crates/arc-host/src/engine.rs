@@ -364,14 +364,28 @@ pub struct HostEngine {
     config: HostConfig,
 }
 
-/// The `wasmtime` configuration of every [`HostEngine`].
-pub(crate) fn engine_config() -> Config {
+/// Guard region after (and before) each linear memory's reservation (M3/06, D29): small,
+/// because a reservation sized to [`HostConfig::max_memory_bytes`] needs explicit bounds checks
+/// anyway, so a large guard would buy nothing but address space.
+pub const MEMORY_GUARD_BYTES: u64 = 64 * 1024;
+
+/// The `wasmtime` configuration of every [`HostEngine`] for `host`.
+///
+/// Each linear memory reserves [`HostConfig::max_memory_bytes`] of address space plus
+/// [`MEMORY_GUARD_BYTES`] on each side, with nothing extra for growth (D29, M3/06): the store
+/// limiter never lets a memory grow past `max_memory_bytes`, so it never has to move. Without
+/// this, wasmtime reserves 4 GiB + 32 MiB per memory, about 520 GiB for a `do` tree at
+/// `max_memories` 128.
+pub(crate) fn engine_config(host: &HostConfig) -> Config {
     let mut config = Config::new();
     config
         .wasm_component_model(true)
         .consume_fuel(true)
         .epoch_interruption(true)
-        .wasm_features(DISABLED_PROPOSALS, false);
+        .wasm_features(DISABLED_PROPOSALS, false)
+        .memory_reservation(u64::try_from(host.max_memory_bytes).unwrap_or(u64::MAX))
+        .memory_reservation_for_growth(0)
+        .memory_guard_size(MEMORY_GUARD_BYTES);
     config
 }
 
@@ -383,7 +397,7 @@ impl HostEngine {
     /// if `wasmtime` rejects the engine configuration.
     pub fn new(config: &HostConfig) -> Result<Self, HostError> {
         config.validate()?;
-        let engine = Engine::new(&engine_config())
+        let engine = Engine::new(&engine_config(config))
             .map_err(|e| HostError::Engine(e.into_boxed_dyn_error()))?;
         Ok(Self {
             engine,

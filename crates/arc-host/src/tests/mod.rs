@@ -11,6 +11,7 @@ mod isolation;
 mod llm;
 mod primitives;
 mod proposals;
+mod reservation;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

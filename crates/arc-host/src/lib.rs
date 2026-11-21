@@ -50,7 +50,10 @@ pub mod source_gate;
 #[cfg(test)]
 mod tests;
 
-pub use engine::{GUEST_INSTANCES, GUEST_MEMORIES, HostConfig, HostEngine, MAX_JSON_DEPTH_LIMIT};
+pub use engine::{
+    GUEST_INSTANCES, GUEST_MEMORIES, HostConfig, HostEngine, MAX_JSON_DEPTH_LIMIT,
+    MEMORY_GUARD_BYTES,
+};
 pub use error::{ExecError, HostError, MAX_DISPLAYED_SOURCE_ERRORS, RegistryProblem};
 pub use exec::{Executor, Invocation, InvocationStats};
 pub use function_build::{FunctionBuildConfig, build_function, build_function_with_config};
