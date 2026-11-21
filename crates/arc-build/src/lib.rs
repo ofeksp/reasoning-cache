@@ -19,7 +19,10 @@
 //! The Phase 5 candidate loop (D39, [`Builder::implement`]): B writes one planned function as
 //! one Rust file, the host builds it (`arc_host::build_function_with_config`), runs the
 //! narration check and dispatches it; every failure B's code caused goes back to B as
-//! structured [`Feedback`], at most [`BuilderConfig::max_function_iterations`] times.
+//! structured [`Feedback`], at most [`BuilderConfig::max_function_iterations`] times. B first
+//! sees the closest functions already in the build's [`FunctionLibrary`] and may reuse one;
+//! J judges every candidate that passes the checks (its critiques are feedback), and the
+//! accepted function is registered in the library (D41).
 //!
 //! The pipeline is async; it calls the sync `arc-host` through `spawn_blocking` (D25, D37).
 
