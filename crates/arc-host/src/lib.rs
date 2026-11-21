@@ -61,7 +61,7 @@ pub use guest_build::{BuildOptions, build_guest};
 pub use imports::{ENTRY_FUNCTION, NarrationEntry};
 #[cfg(feature = "llm")]
 pub use llm::{
-    EXTRACT_PROMPT, IN_RUNTIME, LlmPrimitives, LlmPrimitivesConfig, LlmPrimitivesError,
+    CALL_GRACE, EXTRACT_PROMPT, LlmPrimitives, LlmPrimitivesConfig, LlmPrimitivesError,
     PrimitiveSettings, SMART_CONVERT_PROMPT,
 };
 pub use module::{CacheModule, ComponentDigest};

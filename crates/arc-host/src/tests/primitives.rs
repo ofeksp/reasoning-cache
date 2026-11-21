@@ -617,6 +617,21 @@ fn primitives_no_llm_or_network_dependency() {
         features["llm"],
         toml::Value::Array(vec!["dep:arc-llm".into(), "dep:tokio".into()])
     );
+    // The paid fake (`arc-llm/test-support`) is for tests only: the normal dependency and the
+    // crate's own features never turn it on (only the dev-dependency does).
+    assert!(
+        deps["arc-llm"].get("features").is_none(),
+        "{:?}",
+        deps["arc-llm"]
+    );
+    for (name, enables) in features {
+        assert!(
+            !format!("{enables:?}").contains("/test-support"),
+            "feature {name} enables arc-llm/test-support"
+        );
+    }
+    let dev = format!("{:?}", manifest["dev-dependencies"]["arc-llm"]["features"]);
+    assert!(dev.contains("test-support"), "positive control: {dev}");
     let lock: toml::Table = std::fs::read_to_string(workspace_root().join("Cargo.lock"))
         .unwrap()
         .parse()

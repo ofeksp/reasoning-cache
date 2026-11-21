@@ -17,20 +17,26 @@
 //!   model refusals [`PrimitiveError::Refused`] (D17, D26).
 //!
 //! # Sync over async (D25)
-//! [`Primitives`] is synchronous and runs on the executor's (blocking) thread, so each call
-//! blocks on the captured runtime [`Handle`]. That handle must belong to a **multi-thread**
-//! runtime that outlives the adapter: a current-thread runtime's timers only advance while
-//! someone drives it, so [`LlmPrimitives::new`] rejects one. Calling a primitive on a thread
-//! that is already inside a tokio runtime returns [`PrimitiveError::Llm`] (fixed message)
-//! instead of panicking or deadlocking: run [`crate::Executor::invoke`] in `spawn_blocking`.
+//! [`Primitives`] is synchronous and runs on the executor's thread. Each call spawns the
+//! request (inside `tokio::time::timeout(call_timeout)`) on the captured runtime [`Handle`]
+//! and waits for its result on a std channel, at most `call_timeout` + [`CALL_GRACE`]; past
+//! that the task is aborted and the guest gets `llm("timed out")`. So it works from a plain
+//! thread and from `spawn_blocking` (the intended use: run [`crate::Executor::invoke`] there).
+//! The handle must belong to a **multi-thread** runtime (a current-thread runtime runs tasks
+//! only while someone drives it, so [`LlmPrimitives::new`] rejects one). If the task cannot run
+//! to completion (the runtime has shut down, or it has no timer), the guest gets a fixed `llm`
+//! error, never a panic. Calling a primitive on a runtime worker thread (inside `block_on` or a
+//! task) is misuse: it blocks that thread for up to `call_timeout` + [`CALL_GRACE`], and may
+//! time out if the request needs that worker.
 
 use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 use arc_core::Value;
-use arc_llm::wire::Message;
+use arc_llm::wire::{Message, StopReason};
 use arc_llm::{LlmClient, LlmError, Role, TransportError};
 use tokio::runtime::{Handle, RuntimeFlavor};
 
@@ -51,8 +57,9 @@ pub const SMART_CONVERT_PROMPT: &str = "Convert the JSON value below to the targ
      boolean true or false; for any other target, the JSON value that best represents the \
      value as that target.";
 
-/// Message of the error returned when a primitive is called inside a tokio runtime (D25).
-pub const IN_RUNTIME: &str = "llm primitives cannot block inside a tokio runtime";
+/// How much longer than `call_timeout` the calling thread waits for the spawned request before
+/// aborting it (D25, D29): the in-task timeout normally answers first.
+pub const CALL_GRACE: Duration = Duration::from_secs(1);
 
 /// Which role answers a primitive, and its output token cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,32 +211,41 @@ impl LlmPrimitives {
 
     /// One request for `settings.role` with `prompt` as the user turn; returns the reply text.
     ///
-    /// The prompt cap and the in-runtime check come first, so either refuses with nothing
-    /// sent. The timeout covers the whole [`LlmClient::complete`] (guard, retries, backoff).
+    /// The prompt cap comes first, so it refuses with nothing sent. The timeout covers the
+    /// whole [`LlmClient::complete`] (guard, retries, backoff); see the module docs (D25).
     fn call(&self, settings: PrimitiveSettings, prompt: String) -> Result<String, PrimitiveError> {
         if prompt.len() > self.config.max_prompt_bytes {
             return Err(llm("prompt too large"));
         }
-        // `Handle::block_on` panics on a thread that is inside a runtime.
-        if Handle::try_current().is_ok() {
-            return Err(llm(IN_RUNTIME));
-        }
+        let role = settings.role;
         let mut request = self
             .client
             .roles()
-            .get(settings.role)
+            .get(role)
             .request(Vec::new(), vec![Message::user(prompt)])
             .map_err(|_| llm("invalid role configuration"))?;
         request.max_tokens = settings.max_tokens;
-        let complete = self.client.complete(settings.role, request);
-        // The timer must be created inside the runtime context (`timeout` registers it
-        // eagerly and panics outside one), so it is built inside the `block_on`.
         let timeout = self.config.call_timeout;
-        let reply = self
-            .handle
-            .block_on(async move { tokio::time::timeout(timeout, complete).await })
-            .map_err(|_| llm("timed out"))?
-            .map_err(|e| map_error(&e))?;
+        let client = Arc::clone(&self.client);
+        let (tx, rx) = mpsc::sync_channel(1);
+        // A panic inside the task (no timer, runtime shutting down) drops `tx`: `Disconnected`.
+        let task = self.handle.spawn(async move {
+            let outcome = tokio::time::timeout(timeout, client.complete(role, request)).await;
+            // The caller may have given up already; nothing to do then.
+            let _ = tx.send(outcome);
+        });
+        let reply = match rx.recv_timeout(timeout.saturating_add(CALL_GRACE)) {
+            Ok(Ok(result)) => result.map_err(|e| map_error(&e))?,
+            Ok(Err(_elapsed)) => return Err(llm("timed out")),
+            Err(RecvTimeoutError::Timeout) => {
+                task.abort();
+                return Err(llm("timed out"));
+            }
+            Err(RecvTimeoutError::Disconnected) => return Err(llm("runtime unavailable")),
+        };
+        if reply.stop_reason == StopReason::MaxTokens {
+            return Err(llm("reply truncated"));
+        }
         let text = reply.text();
         if text.is_empty() {
             return Err(llm("empty reply"));

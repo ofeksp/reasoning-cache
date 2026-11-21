@@ -24,7 +24,7 @@ use tokio::runtime::Runtime;
 use super::invoke::{DIM, module, outputs};
 use crate::llm::map_error;
 use crate::{
-    Executor, FunctionRegistry, HostConfig, IN_RUNTIME, LlmPrimitives, LlmPrimitivesConfig,
+    CALL_GRACE, Executor, FunctionRegistry, HostConfig, LlmPrimitives, LlmPrimitivesConfig,
     LlmPrimitivesError, PrimitiveError, Primitives,
 };
 
@@ -110,11 +110,11 @@ fn llm_requests_use_the_role_settings_and_map_replies() {
 
     assert_eq!(p.lm("what is two plus two?").unwrap(), "four");
     assert_eq!(
-        p.extract("the total is forty-two", "the total").unwrap(),
+        p.extract("TEXT-SENTINEL-a1", "DESC-SENTINEL-b2").unwrap(),
         r#"{"total": 42}"#
     );
     assert_eq!(
-        p.smart_convert_fallback(&json!({"n": "twelve"}), "integer")
+        p.smart_convert_fallback(&json!({"n": "VALUE-SENTINEL-c3"}), "TARGET-SENTINEL-d4")
             .unwrap(),
         "12"
     );
@@ -131,13 +131,61 @@ fn llm_requests_use_the_role_settings_and_map_replies() {
     assert_eq!(user_text(&reqs[0]), "what is two plus two?");
     let extract = user_text(&reqs[1]);
     assert!(extract.starts_with(crate::EXTRACT_PROMPT), "{extract}");
-    assert!(extract.contains("the total is forty-two") && extract.contains("the total"));
+    // Each input in its own tagged slot: swapping text and description fails here.
+    assert!(
+        extract.contains("<description>\nDESC-SENTINEL-b2\n</description>"),
+        "{extract}"
+    );
+    assert!(
+        extract.contains("<text>\nTEXT-SENTINEL-a1\n</text>"),
+        "{extract}"
+    );
     let convert = user_text(&reqs[2]);
     assert!(
         convert.starts_with(crate::SMART_CONVERT_PROMPT),
         "{convert}"
     );
-    assert!(convert.contains(r#"{"n":"twelve"}"#) && convert.contains("integer"));
+    assert!(
+        convert.contains("<target>\nTARGET-SENTINEL-d4\n</target>"),
+        "{convert}"
+    );
+    assert!(
+        convert.contains("<value>\n{\"n\":\"VALUE-SENTINEL-c3\"}\n</value>"),
+        "{convert}"
+    );
+}
+
+#[test]
+fn llm_default_settings() {
+    let c = LlmPrimitivesConfig::default();
+    assert!(c.call_timeout <= HostConfig::default().max_primitive_time);
+    assert_eq!(c.call_timeout, Duration::from_secs(60));
+    assert_eq!(c.max_prompt_bytes, HostConfig::default().max_text_bytes);
+    assert_eq!(c.max_response_bytes, HostConfig::default().max_json_bytes);
+    for s in [c.lm, c.extract, c.smart_convert] {
+        assert_eq!(s.role, Role::Target);
+        assert_eq!(s.max_tokens.get(), 2048);
+    }
+}
+
+#[test]
+fn llm_truncated_reply_is_an_error() {
+    let rt = runtime();
+    let fake = Arc::new(FakeTransport::new());
+    for _ in 0..3 {
+        fake.push_raw(body(
+            HAIKU,
+            "max_tokens",
+            &json!([{"type": "text", "text": "{\"a\": "}]),
+        ));
+    }
+    let p = free(&rt, &fake, LlmPrimitivesConfig::default());
+    assert_eq!(llm_msg(p.lm("a")), "reply truncated");
+    assert_eq!(llm_msg(p.extract("t", "d")), "reply truncated");
+    assert_eq!(
+        llm_msg(p.smart_convert_fallback(&json!("x"), "integer")),
+        "reply truncated"
+    );
 }
 
 #[test]
@@ -296,20 +344,44 @@ fn llm_refusal_and_errors_map_to_fixed_messages() {
 
 #[test]
 fn llm_error_mapping_never_shows_inner_text() {
-    let setup = LlmError::Setup(SetupError::NoRuntime);
-    let budget = LlmError::Budget(BudgetError::NoRunCap);
-    let miss = LlmError::Transport(TransportError::ReplayMiss {
-        key: SECRET_PROMPT.into(),
-    });
-    let io = LlmError::Transport(TransportError::Io(SECRET_KEY.into()));
-    let mapped = [&setup, &budget, &miss, &io].map(map_error);
-    assert_eq!(mapped[1], PrimitiveError::Budget);
-    for m in &mapped {
+    // The Setup, Config and Record paths are not reachable through the adapter with fakes
+    // (`new` rejects the only `ConfigError` a request can raise; fakes never record), so the
+    // mapping is checked directly, each error carrying a sentinel.
+    let errors = [
+        LlmError::Setup(SetupError::BadBaseUrl {
+            reason: SECRET_KEY.into(),
+        }),
+        LlmError::Config(arc_llm::ConfigError::InvalidEffort {
+            var: SECRET_PROMPT.into(),
+            value: SECRET_KEY.into(),
+        }),
+        LlmError::Record {
+            errors: vec![arc_llm::replay::RecordError::Io {
+                key: SECRET_PROMPT.into(),
+                message: SECRET_KEY.into(),
+            }],
+            report: None,
+        },
+        LlmError::Transport(TransportError::ReplayMiss {
+            key: SECRET_PROMPT.into(),
+        }),
+        LlmError::Transport(TransportError::Io(SECRET_KEY.into())),
+        LlmError::Transport(TransportError::Decode {
+            message: SECRET_PROMPT.into(),
+            body: SECRET_KEY.into(),
+        }),
+    ];
+    for e in &errors {
+        assert!(format!("{e}").contains("SENTINEL"), "control: {e}");
+        let m = map_error(e);
+        assert!(matches!(&m, PrimitiveError::Llm(_)), "{m:?}");
         let shown = format!("{m:?} {m}");
         assert!(!shown.contains("SENTINEL"), "{shown}");
     }
-    assert!(matches!(&mapped[0], PrimitiveError::Llm(_)));
-    assert!(matches!(&mapped[2], PrimitiveError::Llm(_)));
+    assert_eq!(
+        map_error(&LlmError::Budget(BudgetError::NoRunCap)),
+        PrimitiveError::Budget
+    );
 }
 
 #[test]
@@ -325,12 +397,20 @@ fn llm_new_rejects_fallbacks_on_a_used_role_only() {
         new(with_fallback(Role::Target), LlmPrimitivesConfig::default()).unwrap_err(),
         LlmPrimitivesError::Fallbacks { role: Role::Target }
     );
-    let mut config = LlmPrimitivesConfig::default();
-    config.smart_convert.role = Role::Source;
-    assert_eq!(
-        new(with_fallback(Role::Source), config).unwrap_err(),
-        LlmPrimitivesError::Fallbacks { role: Role::Source }
-    );
+    // Each primitive's role on its own: only that primitive uses the role with fallbacks.
+    for which in ["lm", "extract", "smart_convert"] {
+        let mut config = LlmPrimitivesConfig::default();
+        match which {
+            "lm" => config.lm.role = Role::Source,
+            "extract" => config.extract.role = Role::Source,
+            _ => config.smart_convert.role = Role::Source,
+        }
+        assert_eq!(
+            new(with_fallback(Role::Source), config).unwrap_err(),
+            LlmPrimitivesError::Fallbacks { role: Role::Source },
+            "{which}"
+        );
+    }
     // An unused role may have fallbacks.
     assert!(new(with_fallback(Role::Judge), LlmPrimitivesConfig::default()).is_ok());
 }
@@ -370,29 +450,120 @@ fn llm_new_rejects_bad_settings_and_current_thread_runtimes() {
     assert_eq!(err, LlmPrimitivesError::CurrentThreadRuntime);
 }
 
-#[test]
-fn llm_inside_a_runtime_errors_without_deadlock() {
+/// Runs `f` on its own thread; panics if it does not finish within 20 s (a deadlock).
+fn bounded<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(Duration::from_secs(20))
+        .expect("finished (no deadlock, no panic)")
+}
+
+#[test]
+fn llm_works_from_spawn_blocking_and_plain_threads() {
+    // D25's intended use: `Executor::invoke` in `spawn_blocking` on a multi-thread runtime.
+    let (blocking, plain, calls) = bounded(|| {
         let rt = runtime();
         let fake = Arc::new(FakeTransport::new());
-        fake.push_raw(reply("never sent"));
-        let p = free(&rt, &fake, LlmPrimitivesConfig::default());
-        let inside = rt.block_on(async { p.lm("hi") });
-        let spawned = rt.block_on(async {
-            let p = Arc::new(p);
-            tokio::spawn(async move { p.extract("t", "d") })
+        fake.push_raw(reply("from spawn_blocking"));
+        fake.push_raw(reply("from a plain thread"));
+        let p = Arc::new(free(&rt, &fake, LlmPrimitivesConfig::default()));
+        let p2 = Arc::clone(&p);
+        let blocking = rt.block_on(async move {
+            tokio::task::spawn_blocking(move || p2.lm("a"))
                 .await
                 .unwrap()
         });
-        tx.send((inside, spawned, fake.calls())).unwrap();
+        let p3 = Arc::clone(&p);
+        let plain = std::thread::spawn(move || p3.lm("b")).join().unwrap();
+        (blocking, plain, fake.calls())
     });
-    let (inside, spawned, calls) = rx
-        .recv_timeout(Duration::from_secs(20))
-        .expect("no deadlock");
-    assert_eq!(inside, Err(PrimitiveError::Llm(IN_RUNTIME.into())));
-    assert_eq!(spawned, Err(PrimitiveError::Llm(IN_RUNTIME.into())));
-    assert_eq!(calls, 0);
+    assert_eq!(blocking.unwrap(), "from spawn_blocking");
+    assert_eq!(plain.unwrap(), "from a plain thread");
+    assert_eq!(calls, 2);
+}
+
+#[test]
+fn llm_runtime_without_timers_is_an_error_not_a_panic() {
+    let r = bounded(|| {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let fake = Arc::new(FakeTransport::new());
+        fake.push_raw(reply("never"));
+        free(&rt, &fake, LlmPrimitivesConfig::default()).lm("a")
+    });
+    assert_eq!(llm_msg(r), "runtime unavailable");
+}
+
+#[test]
+fn llm_dropped_runtime_is_an_error_not_a_panic() {
+    let r = bounded(|| {
+        let rt = runtime();
+        let fake = Arc::new(FakeTransport::new());
+        fake.push_raw(reply("never"));
+        let p = free(&rt, &fake, LlmPrimitivesConfig::default());
+        drop(rt);
+        (p.lm("a"), fake.calls())
+    });
+    assert_eq!(llm_msg(r.0), "runtime unavailable");
+    assert_eq!(r.1, 0);
+}
+
+#[test]
+fn llm_on_a_runtime_worker_returns_within_a_bound() {
+    // Misuse (documented): blocking a worker. With one worker the request task cannot run, so
+    // the caller waits `call_timeout` + `CALL_GRACE`, aborts the task and times out. From
+    // `block_on` (not a worker) the request runs on the worker and succeeds.
+    let (on_block_on, on_worker, elapsed) = bounded(|| {
+        let rt = runtime();
+        let fake = Arc::new(FakeTransport::new());
+        fake.push_raw(reply("ok"));
+        let mut config = LlmPrimitivesConfig::default();
+        config.call_timeout = Duration::from_millis(100);
+        let p = Arc::new(free(&rt, &fake, config));
+        let on_block_on = rt.block_on(async { p.lm("a") });
+        let start = Instant::now();
+        let on_worker =
+            rt.block_on(async move { tokio::spawn(async move { p.lm("b") }).await.unwrap() });
+        (on_block_on, on_worker, start.elapsed())
+    });
+    assert_eq!(on_block_on.unwrap(), "ok");
+    assert_eq!(llm_msg(on_worker), "timed out");
+    assert!(elapsed < Duration::from_millis(100) + CALL_GRACE + Duration::from_secs(3));
+}
+
+#[test]
+fn llm_call_timeout_fires_on_a_slow_transport() {
+    let rt = runtime();
+    let fake = Arc::new(FakeTransport::new().with_delay(Duration::from_secs(30)));
+    fake.push_raw(reply("too late"));
+    let mut config = LlmPrimitivesConfig::default();
+    config.call_timeout = Duration::from_millis(100);
+    let p = free(&rt, &fake, config);
+    let start = Instant::now();
+    assert_eq!(llm_msg(p.lm("slow")), "timed out");
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert_eq!(fake.calls(), 1, "the request was in flight");
+}
+
+#[test]
+fn llm_caps_count_bytes_not_chars() {
+    let rt = runtime();
+    let fake = Arc::new(FakeTransport::new());
+    fake.push_raw(reply(&"é".repeat(5)));
+    fake.push_raw(reply(&"é".repeat(6)));
+    let mut config = LlmPrimitivesConfig::default();
+    config.max_prompt_bytes = 10;
+    config.max_response_bytes = 10;
+    let p = free(&rt, &fake, config);
+    // 6 chars, 12 bytes.
+    assert_eq!(llm_msg(p.lm(&"é".repeat(6))), "prompt too large");
+    assert_eq!(fake.calls(), 0);
+    assert_eq!(p.lm(&"é".repeat(5)).unwrap(), "é".repeat(5));
+    assert_eq!(llm_msg(p.lm(&"é".repeat(5))), "response too large");
 }
 
 #[test]

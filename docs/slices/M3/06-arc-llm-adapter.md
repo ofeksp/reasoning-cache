@@ -29,9 +29,16 @@ notes, and the residual D35 risks.
 - **Fallbacks off (D17):** `new` rejects a client whose configured role(s) used by the adapter have
   non-empty `fallbacks`.
 - **Roles:** T by default for all three primitives, per-primitive role configurable.
-- **Sync over async (D25):** `invoke` calls `handle.block_on(...)` from the blocking executor
-  thread. If called on a thread inside a tokio runtime (`Handle::try_current().is_ok()`), return
-  a `PrimitiveError::Llm` with a fixed message, never deadlock or panic. Document it.
+- **Sync over async (D25, amended in review round 1):** `invoke` spawns
+  `tokio::time::timeout(call_timeout, client.complete(..))` on the handle (`Arc<LlmClient>`),
+  sends the result over a std `sync_channel(1)`, and waits with
+  `recv_timeout(call_timeout + CALL_GRACE)`; on that timeout it aborts the task and returns the
+  timeout error. A disconnected channel (task panicked: runtime without timers or shut down)
+  → `PrimitiveError::Llm` with a fixed message, never a panic escaping `invoke`. Works from
+  `spawn_blocking` and plain threads; current-thread runtimes are rejected by `new`. Calling
+  from a runtime worker is documented misuse that blocks the worker up to `call_timeout` +
+  grace. (The first version's `Handle::try_current().is_ok()` rejection also rejected
+  `spawn_blocking` threads.)
 - **Timeout:** each call is wrapped in `tokio::time::timeout(config.call_timeout, …)` (covers
   retries/backoff). Default 60 s (≤ the 120 s `max_primitive_time`), configurable. Cancelling
   leaves the reservation open at its estimate (conservative, D34). So the worst case per
@@ -77,8 +84,9 @@ notes, and the residual D35 risks.
       inner error text in any error or `Debug` output (test with a sentinel key/prompt).
 - [ ] AC4: `new` rejects fallbacks on a used role; there is no adapter constructor without an
       `LlmClient`, and the only paid test constructor in `arc-llm` requires a `BudgetGuard`.
-- [ ] AC5: Calling a primitive from inside a tokio runtime thread returns an error (no panic,
-      no deadlock; test with a timeout).
+- [ ] AC5: Works from `spawn_blocking` on a multi-thread runtime and from a plain thread; a
+      runtime without timers or a dropped runtime → error, no panic; called from a runtime
+      worker → no panic, returns within `call_timeout` + grace (tests with a timeout).
 - [ ] AC6: `call_timeout` fires on a slow fake transport → `Llm("timed out")`-style error.
 - [ ] AC7: Oversized reply → error before return; oversized prompt (incl. smart-convert value) →
       error with zero transport calls; `invoke_tool` → `Unsupported` with zero calls.

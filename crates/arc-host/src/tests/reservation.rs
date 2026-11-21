@@ -80,9 +80,21 @@ fn reservation_fan_out_address_space_is_bounded() {
     // Measured (D29, macOS arm64): about 500 GiB of growth before M3/06, 8 GiB after. The
     // bound allows other tests in the same process (plain `cargo test`) and still fails at
     // wasmtime's default 4 GiB + 32 MiB per memory.
+    if std::process::Command::new("ps")
+        .arg("-o")
+        .arg("vsz=")
+        .output()
+        .is_err()
+    {
+        eprintln!("SKIPPED: `ps` is not available, cannot measure virtual size");
+        return;
+    }
     let (baseline, peak) = fan_out_vsz();
     let growth_mib = peak.saturating_sub(baseline) / 1024;
     eprintln!("fan-out vsz: baseline {baseline} KiB, peak {peak} KiB, growth {growth_mib} MiB");
+    // The fan-out keeps ~128 memories of 64 MiB reserved until it ends: measuring less than
+    // 1 GiB means the sampler saw nothing, which must fail, not pass.
+    assert!(growth_mib >= 1024, "measured only {growth_mib} MiB");
     assert!(growth_mib < 64 * 1024, "{growth_mib} MiB");
 }
 
