@@ -1,9 +1,12 @@
 //! Tests for the host skeleton. Guests are built from `guests/` into `<workspace>/target/guests`
-//! with [`build_guest`] (offline; `scripts/gate` pre-fetches the guest dependencies).
+//! with [`build_guest`] (offline; `scripts/gate` pre-fetches the guest dependencies), once per
+//! test run and under a cross-process lock (`tests::fixture`), so these tests run in parallel.
 
 mod build;
 mod calibration;
 mod dispatch;
+mod fixture;
+mod fixture_lock;
 mod function;
 mod invoke;
 mod isolation;
@@ -13,9 +16,7 @@ mod primitives;
 mod proposals;
 mod reservation;
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
 use wasmtime::component::{Component, Linker};
@@ -28,22 +29,20 @@ fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// Builds `package` from `guests/` once per process and returns the component bytes.
+/// The shared fixture target directory (`tests::fixture` guards it).
+fn shared_guest_target() -> PathBuf {
+    workspace_root().join("target/guests")
+}
+
+/// Builds `package` from `guests/` once per test run and returns the component bytes.
 fn guest(package: &str) -> Vec<u8> {
-    static BUILT: OnceLock<Mutex<BTreeMap<String, PathBuf>>> = OnceLock::new();
-    let built = BUILT.get_or_init(|| Mutex::new(BTreeMap::new()));
-    let mut built = built.lock().unwrap();
-    let path = built.entry(package.to_owned()).or_insert_with(|| {
-        let root = workspace_root();
-        build_guest(
-            &root.join("guests/Cargo.toml"),
-            package,
-            &root.join("target/guests"),
-            &BuildOptions::default(),
-        )
-        .unwrap_or_else(|e| panic!("building guest {package}: {e}"))
-    });
-    std::fs::read(path).unwrap()
+    let manifest = workspace_root().join("guests/Cargo.toml");
+    fixture::fixture_in(
+        &shared_guest_target(),
+        package,
+        fixture::run_id(),
+        |package, target| build_guest(&manifest, package, target, &BuildOptions::default()),
+    )
 }
 
 fn engine() -> HostEngine {

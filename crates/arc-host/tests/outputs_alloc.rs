@@ -21,16 +21,28 @@ use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 #[global_allocator]
 static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 
+/// The unit tests' lock on a shared guest target directory: one definition for both.
+#[path = "../src/tests/fixture_lock.rs"]
+#[allow(dead_code)] // only `lock_target` is needed here
+mod fixture_lock;
+
+/// Builds `package` into the shared `target/guests` and compiles it. Holds the lock the unit
+/// tests' fixture helper (`src/tests/fixture.rs`) uses for that directory while cargo runs and
+/// the `.wasm` is read, so this build never races a unit test reading a fixture.
 fn module(exec: &Executor, package: &str) -> CacheModule {
     let root: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let target = root.join("target/guests");
+    let lock = fixture_lock::lock_target(&target);
     let wasm = build_guest(
         &root.join("guests/Cargo.toml"),
         package,
-        &root.join("target/guests"),
+        &target,
         &BuildOptions::default(),
     )
     .unwrap_or_else(|e| panic!("building {package}: {e}"));
-    CacheModule::compile(exec.engine(), &std::fs::read(wasm).unwrap()).unwrap()
+    let bytes = std::fs::read(wasm).unwrap();
+    drop(lock);
+    CacheModule::compile(exec.engine(), &bytes).unwrap()
 }
 
 fn payload(pairs: &[(&str, Value)]) -> Outputs {

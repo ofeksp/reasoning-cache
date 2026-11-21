@@ -1,15 +1,50 @@
-# nextest runs every test in its own process, so an in-process `OnceLock` cannot stop two
-# arc-host tests from building into the shared `target/guests` at once. One test's cargo can
-# re-link `echo.wasm` while another test reads it, so arc-host tests that build guests run one
-# at a time. That includes `build_function` (`tests::function`) and the cargo-isolation tests
-# (`tests::isolation`), which share `target/guests-fn*` and run cold builds. The source gate's
-# own tests (`source_gate::`) build nothing and run in parallel.
+# arc-host tests run in parallel (slice M4/00). nextest runs every test in its own process, so
+# the fixture guests in `target/guests` are shared through a cross-process lock and a per-run
+# marker (`crates/arc-host/src/tests/fixture.rs`): each package is built once per run, and no
+# test reads a `.wasm` while another process's cargo writes it. Tests that build into
+# `target/guests` themselves (`tests::build`, the `outputs_alloc` binary) hold the same lock.
+# Correctness never depends on the groups below; they only keep lock queues and CPU
+# oversubscription out of the watchdog (3 × 60 s, below).
+#
+# Measured on a 12-core Mac (8P+4E), warm `cargo nextest run -p arc-host --all-features`:
+# serial `guest-build` group (before) 658 s. Before `e2e_gsm8k` joined `function-build`:
+# `cold-build` capped at 3 without `threads-required` 182 s, capped at 2 with it 181 s (224 s
+# with `--test-threads 4`), so the tighter caps cost nothing here and leave headroom on the
+# 4-vCPU CI runner, where serially `tests::dispatch::do_fuel_is_shared` alone took 32–79 s.
+# As below: 195–227 s warm (3 runs), 201 s cold; the `function-build` chain (150 s) is the
+# critical path.
 [test-groups]
-guest-build = { max-threads = 1 }
+# `tests::function` builds and the replayed `e2e_gsm8k` binary share `target/guests-fn-work`
+# (one host `CARGO_HOME` path, so cargo stays warm) and `target/guests-fn`; D35's work- and
+# target-directory `flock`s serialise those builds anyway. Queuing them here instead of on the
+# `flock` keeps lock waits out of each test's watchdog: run concurrently, the last of ~25 builds
+# would wait for all the others (serially 88 s + 52 s for `e2e_gsm8k` on this Mac, 202 s for
+# `tests::function` alone in CI run 44887612090; above the 180 s watchdog). Without this group
+# the `e2e_gsm8k` tests took 54–61 s each, nearly all of it waiting on the lock (8.5 s alone).
+# The group still runs alongside every other test.
+function-build = { max-threads = 1 }
+# Cold builds in private temp dirs (`tests::isolation`, and the `tests::build` tests that copy
+# `guests/` or build a hanging crate): each compiles the template's dependencies from scratch
+# on all cores (8.5 s alone on this Mac, about 15 s in CI run 44887612090: isolation 166 s for 11
+# builds). At most 2 at once, so on the CI runner they cannot crowd out the rest of the suite
+# and push a test past the watchdog, `BuildOptions::timeout` (300 s) or `RLIMIT_CPU` (240 s).
+cold-build = { max-threads = 2 }
+
+# A cargo build uses several cores, so these tests take 2 of nextest's slots (`--test-threads`,
+# default: the number of CPUs): on 4 vCPUs, one cargo build runs beside at most 2 other tests,
+# and two cold builds take all 4 slots, so nothing else (not even the next `function-build`
+# test, the critical path) starts until one ends. If CI is slow, the knob is `cold-build`
+# max 1 (or a CI profile), not the watchdog. `isolation_child` is a no-op as a top-level test
+# (it only builds as the child of the `isolation_*` tests), so it is left out of the group.
+[[profile.default.overrides]]
+filter = 'package(arc-host) & (test(/^tests::function::/) | binary(e2e_gsm8k))'
+test-group = 'function-build'
+threads-required = 2
 
 [[profile.default.overrides]]
-filter = 'package(arc-host) & !test(/^(tests::(allowlist|build::build_command|build::pinned|proposals::)|source_gate::)/)'
-test-group = 'guest-build'
+filter = 'package(arc-host) & test(/^tests::(isolation::|build::(build_guest_ignores_parent_cargo_config|build_guest_ignores_parent_env_and_host_linker_config|guest_build_log_keeps_tail_and_redacts_paths|build_guest_times_out_and_kills_the_build)$)/) & !test(/^tests::isolation::isolation_child$/)'
+test-group = 'cold-build'
+threads-required = 2
 
 # Watchdog: an arc-host test that builds guests must never hang the gate (e.g. if the
 # `build_guest` timeout logic broke). Killed after 3 × 60 s.
