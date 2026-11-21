@@ -113,3 +113,8 @@ the orchestration. Sources for that review:
   while round 1 was running: the cross-instance memory test plus a mutation proof, and the D26
   amendment terms. Forwarding them to the implementer at once kept it to two rounds. Pre-agreeing
   "mutation-confirmed" as the bar for binding tests would remove the back-and-forth.
+- **(M3 lead, 04) The lead ended its turn while its implementer still ran in the background, so the
+  implementer's report went to the manager instead.** Lesson: run the implementer in the
+  foreground, and don't end the turn while any subagent runs. A `SendMessage` resume also runs in
+  the background: keep the turn alive by polling the branch head or PR checks in short foreground
+  loops until the implementer's report arrives.
