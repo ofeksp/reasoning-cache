@@ -18,7 +18,7 @@ the first live B run (M5).
 |---|---|---|---|
 | 00 | [Parallel guest-building tests](00-parallel-guest-tests.md) (done, PR #75) | – | tests, rust |
 | 01 | [`arc-build` crate: B's analysis phases 1–4 as validated artifacts](01-builder-phases.md) | – | tests, rust, security, spec |
-| 02 | Judge J (committee, unanimity, verdict schema) and the static narration check | 01 | tests, rust, security, spec |
+| 02 | [Judge J (committee, unanimity, verdict schema) and the static narration check](02-judge-narration.md) | 01 | tests, rust, security, spec |
 | 03 | Phase 5 loop per function: registry reuse search, source → `build_function` (SourceErrors back to B verbatim) → narration check → dispatch with the original parameters → J → register or feedback; per-function iteration cap and per-build cost cap | 02 | tests, rust, security, spec |
 | 04 | Root-level validation Stage 1 + Stage 2 (T extracts the parameters N times, D8) and entry-point registration (template and original input) | 03 | tests, rust, security, spec |
 | 05 | Cache store and loader: persisted manifest of functions and entry points, components pinned by digest; the loader accepts only `build_function` outputs (**entry condition 1**) | 04 | tests, rust, security, spec |
