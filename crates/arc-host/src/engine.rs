@@ -125,9 +125,11 @@ pub struct HostConfig {
     pub max_cached_components: usize,
     /// Most bytes of guest-import arguments per invocation, summed over the whole `do` tree
     /// (D29 addition, default 64 MiB, **uncalibrated**): every string or JSON argument of every
-    /// import, charged **before** any other work, so a call that is then refused (a size
-    /// check, invalid JSON, `unsupported`) still counts. Over it, the guest gets
-    /// `host-error::limit`. Calls with empty arguments are bounded by fuel only.
+    /// import, charged before any other host work, so a call that is then refused (a size
+    /// check, invalid JSON, `unsupported`) still counts. Only the canonical-ABI copy of the
+    /// arguments into the host comes first; it is bounded by the guest-time budget and
+    /// `max_total_memory_bytes`. Over it, the guest gets `host-error::limit`. Calls with empty
+    /// arguments are bounded by fuel only.
     pub max_import_arg_bytes: usize,
     /// Most bytes of text handed to the embedder per invocation, summed over the whole `do`
     /// tree (D29 addition, default 16 MiB, **uncalibrated**): `load` and `outputs.load`

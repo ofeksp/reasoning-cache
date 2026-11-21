@@ -39,7 +39,7 @@ pub(crate) fn add_to_linker(linker: &mut Linker<HostState>) -> wasmtime::Result<
 }
 
 /// A callee that passed `do`'s checks.
-struct Callee {
+pub(crate) struct Callee {
     /// The registered description it resolved to (narration label, §2.2.2 IS4).
     description: String,
     module: Arc<CacheModule>,
@@ -101,7 +101,7 @@ fn call(
 }
 
 /// The checks and charges before anything runs (§2.1; D29).
-fn prepare(
+pub(crate) fn prepare(
     s: &mut HostState,
     description: &str,
     payload: &str,

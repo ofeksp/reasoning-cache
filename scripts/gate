@@ -50,6 +50,8 @@ run_test() {
   step "tests (excluding e2e)"
   cargo nextest run --workspace --all-features --locked --no-tests=pass -E 'not binary(/^e2e/)'
   step "doctests"; cargo test --workspace --all-features --locked --doc
+  # Without features: `arc-host` must not export its test-support fakes (D26).
+  step "doctests (arc-host, no features)"; cargo test -p arc-host --locked --doc
 }
 
 run_full() {

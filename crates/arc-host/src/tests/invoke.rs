@@ -1169,17 +1169,17 @@ fn refused_load_stops_at_budget() {
     ));
     // Serialising stopped at the remaining budget, not after the whole 100 002 bytes.
     let stopped = s
-        .load_stopped_at
+        .returned_stopped_at
         .expect("the load was refused while serialising");
     assert!(stopped <= 1000, "{stopped}");
     // The writer itself: refused at its bound, accepted when the value fits exactly.
     let text = big.to_string();
     assert!(matches!(
         crate::imports::json_within(&big, text.len() - 1),
-        Ok(Err(n)) if n < text.len()
+        Err(n) if n < text.len()
     ));
     assert_eq!(
-        crate::imports::json_within(&big, text.len()).unwrap(),
+        crate::imports::json_within(&big, text.len()),
         Ok(text.clone())
     );
     // Within the budget the value is returned and charged once.
@@ -1192,4 +1192,18 @@ fn refused_load_stops_at_budget() {
         s.load("a big value".into()).unwrap(),
         Err(WitError::Limit(_))
     ));
+
+    // The writer is bounded by the **remaining** budget: after a 602-byte load, a 502-byte
+    // value stops within the 398 bytes left, not within the whole 1000.
+    config.max_returned_bytes = 1000;
+    let mut s = crate::imports::test_state(&config);
+    s.ctx.store("first value", json!("a".repeat(600))).unwrap();
+    s.ctx.store("second value", json!("b".repeat(500))).unwrap();
+    s.load("first value".into()).unwrap().unwrap().unwrap();
+    assert!(matches!(
+        s.load("second value".into()).unwrap(),
+        Err(WitError::Limit(_))
+    ));
+    let stopped = s.returned_stopped_at.expect("refused while serialising");
+    assert!(stopped <= 398, "{stopped}");
 }

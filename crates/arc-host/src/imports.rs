@@ -232,9 +232,9 @@ pub(crate) struct HostState {
     embed_calls: usize,
     /// Bytes of text handed to the embedder by imports so far (`max_embed_bytes`, D29).
     embed_bytes: usize,
-    /// Where the last refused `load` stopped serialising (bytes written).
+    /// Where the last value refused by `json_out` stopped serialising (bytes written).
     #[cfg(test)]
-    pub(crate) load_stopped_at: Option<usize>,
+    pub(crate) returned_stopped_at: Option<usize>,
     /// JSON bytes handed to the parser so far (`max_parsed_json_bytes`, D29).
     parsed_bytes: usize,
     /// JSON bytes returned to the guest so far (`max_returned_bytes`, D29).
@@ -302,7 +302,7 @@ impl HostState {
             embed_calls: 0,
             embed_bytes: 0,
             #[cfg(test)]
-            load_stopped_at: None,
+            returned_stopped_at: None,
             parsed_bytes: 0,
             returned_bytes: 0,
             narration: Vec::new(),
@@ -397,7 +397,9 @@ impl HostState {
     }
 
     /// Charges the byte length of an import's string and JSON arguments to
-    /// `max_import_arg_bytes` (D29), before the import does anything else, or refuses them.
+    /// `max_import_arg_bytes` (D29), before the import does any other host work, or refuses
+    /// them. The canonical-ABI copy of the arguments has already happened by then (bounded by
+    /// guest time and `max_total_memory_bytes`).
     pub(crate) fn charge_args(&mut self, args: &[&str]) -> Result<(), WitError> {
         let len = args.iter().fold(0usize, |n, a| n.saturating_add(a.len()));
         let total = self.import_arg_bytes.saturating_add(len);
@@ -648,21 +650,17 @@ impl std::io::Write for Bounded {
 }
 
 /// `value` as JSON text if it fits in `max` bytes. Otherwise serialisation stops as soon as
-/// the next write would pass `max`, and `Ok(Err(n))` gives the `n` bytes written by then.
-pub(crate) fn json_within(value: &Value, max: usize) -> serde_json::Result<Result<String, usize>> {
+/// the next write would pass `max`, and `Err(n)` gives the `n` bytes written by then.
+/// Serialising a `Value` can only fail when the writer refuses (its keys are strings).
+pub(crate) fn json_within(value: &Value, max: usize) -> Result<String, usize> {
     let mut out = Bounded {
         buf: Vec::new(),
         max,
     };
-    match serde_json::to_writer(&mut out, value) {
-        Ok(()) => {}
-        Err(e) if e.is_io() => return Ok(Err(out.buf.len())),
-        Err(e) => return Err(e),
-    }
+    serde_json::to_writer(&mut out, value).map_err(|_| out.buf.len())?;
     // `serde_json` writes UTF-8 only, so the lossy branch never runs.
-    Ok(Ok(String::from_utf8(out.buf).unwrap_or_else(|e| {
-        String::from_utf8_lossy(e.as_bytes()).into_owned()
-    })))
+    Ok(String::from_utf8(out.buf)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 fn fault(what: &str, e: impl std::fmt::Display) -> wasmtime::Error {
@@ -717,28 +715,13 @@ impl Host for HostState {
             let Some(hit) = s.ctx.load(&query).map_err(|e| fault("load", e))? else {
                 return Ok(Ok(None));
             };
-            // Serialised into a writer bounded by the remaining `max_returned_bytes` (the
-            // entry's size is not cached in a context layer), so a refused value stops at the
-            // budget instead of being serialised whole; then charged before it is copied.
-            let max = s.config.max_returned_bytes;
-            let room = max.saturating_sub(s.returned_bytes);
-            let value = match json_within(&hit.value, room).map_err(|e| fault("load", e))? {
+            // The entry's size is not cached in a context layer: `json_out` serialises within
+            // the remaining budget, so a refused value stops there instead of being serialised
+            // whole.
+            let value = match s.json_out(&hit.value) {
                 Ok(value) => value,
-                Err(written) => {
-                    #[cfg(test)]
-                    {
-                        s.load_stopped_at = Some(written);
-                    }
-                    #[cfg(not(test))]
-                    let _ = written;
-                    return Ok(Err(WitError::Limit(format!(
-                        "this invocation would return more than {max} JSON bytes, the limit"
-                    ))));
-                }
+                Err(e) => return Ok(Err(e)),
             };
-            if let Err(e) = s.charge_returned(value.len()) {
-                return Ok(Err(e));
-            }
             Ok(Ok(Some(Loaded {
                 description: hit.description,
                 value,
@@ -1016,12 +999,27 @@ impl HostState {
         })
     }
 
-    /// `value` as JSON text for the guest, charged to `max_returned_bytes` (D29).
+    /// `value` as JSON text for the guest (`load` and the primitives), serialised into a writer
+    /// bounded by the remaining `max_returned_bytes` and charged to it (D29): a value over the
+    /// budget stops serialising at the budget and is `limit`.
     fn json_out(&mut self, value: &Value) -> Result<String, WitError> {
-        let text = serde_json::to_string(value)
-            .map_err(|_| WitError::InvalidJson("value has no JSON form".into()))?;
-        self.charge_returned(text.len())?;
-        Ok(text)
+        let max = self.config.max_returned_bytes;
+        match json_within(value, max.saturating_sub(self.returned_bytes)) {
+            Ok(text) => {
+                self.charge_returned(text.len())?;
+                Ok(text)
+            }
+            Err(written) => {
+                #[cfg(test)]
+                {
+                    self.returned_stopped_at = Some(written);
+                }
+                let _ = written;
+                Err(WitError::Limit(format!(
+                    "this invocation would return more than {max} JSON bytes, the limit"
+                )))
+            }
+        }
     }
 }
 

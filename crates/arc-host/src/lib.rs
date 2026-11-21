@@ -28,7 +28,7 @@
 //! `PrimitiveCall` for other crates' tests (D26); a build without it does not have them.
 #![cfg_attr(
     not(feature = "test-support"),
-    doc = "```compile_fail
+    doc = "```compile_fail,E0432
 use arc_host::FakePrimitives;
 ```"
 )]

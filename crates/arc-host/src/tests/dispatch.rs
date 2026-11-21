@@ -1087,39 +1087,80 @@ fn total_instantiation_budget_gives_limit() {
     );
 }
 
+/// `ops` succeeds when `set` gives the cap exactly `total` bytes and fails with `expected`
+/// one byte below, so every charge in `total` is exact.
+fn assert_exact(set: fn(&mut HostConfig, usize), total: usize, ops: &Value, expected: &str) {
+    let mut config = HostConfig::default();
+    set(&mut config, total);
+    script_fixture(&config)
+        .script(ops)
+        .expect("exactly the charged bytes fit");
+    set(&mut config, total - 1);
+    assert_eq!(guest_err(script_fixture(&config).script(ops)), expected);
+}
+
+fn arg_cap(c: &mut HostConfig, n: usize) {
+    c.max_import_arg_bytes = n;
+}
+
+fn embed_cap(c: &mut HostConfig, n: usize) {
+    c.max_embed_bytes = n;
+}
+
 #[test]
 fn import_arg_bytes_shared_across_do_tree() {
-    // Charged: the entry's load "the script" (10), two 100-byte narrations; `do`'s description
-    // (12) and payload; the callee's load (10) and narrations. The callee's second narration
-    // is past the cap; each script alone (210) is far under it.
+    // Charged: the entry's load "the script" (10) and two 100-byte narrations; `do`'s
+    // description (12) and payload text; the callee's load (10) and two narrations. Each
+    // script alone (210) is far under the cap, so the tree shares one budget.
     let narrations = json!({"repeat": [2, {"narrate": "x".repeat(100)}]});
-    let mut config = HostConfig::default();
-    config.max_import_arg_bytes =
-        10 + 200 + SCRIPT.len() + payload_len(&json!([narrations])) + 10 + 150;
-    assert_shared(
-        &config,
-        &narrations,
-        &narrations,
-        false,
-        "op 1: callee-failed(op 0.1: limit)",
-    );
+    let ops = json!([narrations, do_script(&json!([narrations]))]);
+    let total = 10 + 200 + SCRIPT.len() + payload_len(&json!([narrations])) + 10 + 200;
+    assert_exact(arg_cap, total, &ops, "op 1: callee-failed(op 0.1: limit)");
 }
 
 #[test]
 fn embed_bytes_shared_across_do_tree() {
     // Embedded: the entry's load "the script" (10) and two 100-byte queries; `do`'s
-    // description (12) and payload key (10); the callee's load (10) and queries. The callee's
-    // second query is past the cap; each script alone (210) is far under it.
+    // description (12) and payload key (10); the callee's load (10) and two queries.
     let loads = json!({"repeat": [2, {"load": "y".repeat(100)}]});
-    let mut config = HostConfig::default();
-    config.max_embed_bytes = 10 + 200 + SCRIPT.len() + 10 + 10 + 150;
-    assert_shared(
-        &config,
-        &loads,
-        &loads,
-        false,
-        "op 1: callee-failed(op 0.1: limit)",
+    let ops = json!([loads, do_script(&json!([loads]))]);
+    let total = 10 + 200 + SCRIPT.len() + 10 + 10 + 200;
+    assert_exact(embed_cap, total, &ops, "op 1: callee-failed(op 0.1: limit)");
+}
+
+#[test]
+fn embed_bytes_count_every_payload_key() {
+    // The entry's load (10), `do`'s description (12), all three payload keys (10 + 5 + 5),
+    // the callee's load (10). One byte less refuses the callee's load, the last embedding;
+    // charging only one payload key would leave room for it.
+    let ops = json!([{"do": [SCRIPT, {"the script": [], "a key": 1, "b key": 2}]}]);
+    assert_exact(
+        embed_cap,
+        10 + 12 + 20 + 10,
+        &ops,
+        "op 0: callee-failed(host error: limit exceeded: this invocation would embed 52 bytes \
+         of text, limit is 51)",
     );
+}
+
+#[test]
+fn embed_bytes_count_outputs_load_queries() {
+    // The entry's load (10), `do` (12 + 10), the callee's load (10), the `outputs.load` query
+    // (50), then the caller stores "missed: <query>" (58), a new description.
+    let query = "q".repeat(50);
+    let ops = json!([do_script(&json!([])), {"outputs_load": [0, query]}]);
+    assert_exact(embed_cap, 10 + 22 + 10 + 50 + 58, &ops, "op 1: limit");
+}
+
+#[test]
+fn callee_store_counts_its_live_payload() {
+    // While the callee runs, its own payload text counts with what it stores: a 101-byte
+    // entry fits beside the payload only if both together are within the cap.
+    let callee = json!([{"store": ["s", "x".repeat(98)]}]);
+    let p = payload_len(&callee);
+    let ops = json!([do_script(&callee)]);
+    let set = |c: &mut HostConfig, n: usize| c.max_stored_bytes = n;
+    assert_exact(set, p + 101, &ops, "op 0: callee-failed(op 0: limit)");
 }
 
 #[test]

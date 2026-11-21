@@ -384,7 +384,8 @@ impl Drop for Restore<'_> {
 ///
 /// Bounded by `HostConfig::max_cached_components` (D29): inserting past it evicts the least
 /// recently used entry. Linking runs **without** the lock (look up, release, link, re-lock,
-/// insert), so a slow link never blocks other invocations. Every update is a single map
+/// insert), so a slow link never blocks other invocations; two concurrent first uses of a
+/// module may therefore both link it, and the cache keeps one result. Every update is a single map
 /// operation, so the map is never left half-updated and a poisoned lock is recovered rather
 /// than reported.
 pub(crate) struct PreCache {

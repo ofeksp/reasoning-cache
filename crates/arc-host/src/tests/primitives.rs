@@ -964,7 +964,7 @@ fn import_arg_bytes_charge_every_import() {
     use wasmtime::component::Resource;
     type Call = fn(&mut HostState, &str) -> Option<WitError>;
     // Each import gets 10 bytes of arguments in total; `arg` is 8 bytes.
-    let calls: [(&str, Call); 12] = [
+    let calls: [(&str, Call); 15] = [
         ("load", |s, a| {
             Host::load(s, format!("{a}..")).unwrap().err()
         }),
@@ -995,9 +995,20 @@ fn import_arg_bytes_charge_every_import() {
                 .unwrap()
                 .err()
         }),
-        // A rejected call is charged too: the text limit refuses this after the charge.
+        ("do", |s, a| {
+            crate::dispatch::prepare(s, a, "{}").unwrap().err()
+        }),
+        // A rejected call is charged too: the text limit refuses these after the charge.
         ("narrate (over max_text_bytes)", |s, a| {
             s.narrate(format!("{a}..")).unwrap().err()
+        }),
+        ("load (over max_text_bytes)", |s, a| {
+            Host::load(s, format!("{a}..")).unwrap().err()
+        }),
+        ("do (over max_text_bytes)", |s, a| {
+            crate::dispatch::prepare(s, &format!("{a}.."), "")
+                .unwrap()
+                .err()
         }),
         // So is an unsupported one (`NoPrimitives`-like: the fake has no answer queued).
         ("lm (no answer)", |s, a| {
@@ -1024,4 +1035,23 @@ fn import_arg_bytes_charge_every_import() {
             "{name}: 10 bytes fit a 10-byte cap, got {outcome:?}"
         );
     }
+}
+
+#[test]
+fn json_results_stop_at_the_remaining_returned_budget() {
+    // `extract`'s result goes through the same bounded writer as `load`: with 100 of 1000
+    // bytes used, a 1002-byte result stops within the 900 left.
+    let mut config = HostConfig::default();
+    config.max_returned_bytes = 1000;
+    let fake = Arc::new(FakePrimitives::new());
+    fake.push_lm(Ok("x".repeat(100)))
+        .push_extract(Ok(j(&json!("y".repeat(1000)))));
+    let mut s = state(&config, &fake);
+    s.lm(st("p")).unwrap().unwrap();
+    assert!(matches!(
+        wit_err(s.extract(st("t"), st("d"))),
+        WitError::Limit(_)
+    ));
+    let stopped = s.returned_stopped_at.expect("refused while serialising");
+    assert!(stopped <= 900, "{stopped}");
 }
