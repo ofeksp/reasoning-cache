@@ -60,6 +60,55 @@ impl std::fmt::Display for ComponentDigest {
 pub struct CacheModule {
     component: Component,
     digest: ComponentDigest,
+    footprint: Option<Footprint>,
+}
+
+/// What one instantiation of a component adds to its store's lifetime counts (D29): core
+/// instances, defined linear memories and defined tables, exactly as `wasmtime` counts them
+/// (`Store::bump_resource_counts`, once per core module instantiation).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Footprint {
+    pub(crate) instances: u32,
+    pub(crate) memories: u32,
+    pub(crate) tables: u32,
+}
+
+impl Footprint {
+    pub(crate) fn plus(self, other: Self) -> Self {
+        Self {
+            instances: self.instances.saturating_add(other.instances),
+            memories: self.memories.saturating_add(other.memories),
+            tables: self.tables.saturating_add(other.tables),
+        }
+    }
+}
+
+/// The [`Footprint`] of `component` (compiled from `wasm`): memories and tables from
+/// `wasmtime`, core instantiations counted in the binary (`wasmtime` does not expose them).
+/// `None` when it cannot be known statically: a nested component (it may be instantiated any
+/// number of times) or an imported core module.
+fn footprint(component: &Component, wasm: &[u8]) -> Option<Footprint> {
+    use wasmparser::{Instance, Parser, Payload};
+    let required = component.resources_required()?;
+    let mut instances = 0u32;
+    for payload in Parser::new(0).parse_all(wasm) {
+        match payload.ok()? {
+            Payload::ComponentSection { .. } => return None,
+            Payload::InstanceSection(section) => {
+                for instance in section {
+                    if matches!(instance.ok()?, Instance::Instantiate { .. }) {
+                        instances = instances.checked_add(1)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(Footprint {
+        instances,
+        memories: required.num_memories,
+        tables: required.num_tables,
+    })
 }
 
 impl CacheModule {
@@ -111,7 +160,12 @@ impl CacheModule {
         }
 
         let digest = ComponentDigest(Sha256::digest(wasm).into());
-        Ok(Self { component, digest })
+        let footprint = footprint(&component, wasm);
+        Ok(Self {
+            component,
+            digest,
+            footprint,
+        })
     }
 
     /// SHA-256 of the component bytes.
@@ -122,6 +176,11 @@ impl CacheModule {
     /// The compiled component.
     pub fn component(&self) -> &Component {
         &self.component
+    }
+
+    /// What one instantiation adds to the store's counts, if known statically (D29).
+    pub(crate) fn footprint(&self) -> Option<Footprint> {
+        self.footprint
     }
 }
 

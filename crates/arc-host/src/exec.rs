@@ -13,6 +13,7 @@ use std::sync::Weak;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use arc_core::{Context, ContextError, Layer, Outputs};
 use wasmtime::component::types::ComponentItem;
@@ -45,6 +46,61 @@ pub struct Invocation {
     /// What the function narrated, in order, bounded by `HostConfig::max_narration_entries`
     /// and `max_narration_bytes` (D29).
     pub narration: Vec<NarrationEntry>,
+    /// What the invocation used of the D29 limits.
+    pub stats: InvocationStats,
+}
+
+/// What one invocation used of the D29 limits, summed (or, for peaks, maximised) over its whole
+/// `do` tree, like the limits themselves. Each field names the `HostConfig` limit it is
+/// measured against; the D29 calibration (M3/05b) is based on these numbers.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct InvocationStats {
+    /// Fuel consumed (`fuel_per_invocation`).
+    pub fuel_used: u64,
+    /// Wall time spent running guest code, host imports excluded (`guest_time_budget`).
+    pub guest_time: Duration,
+    /// Wall time spent inside host imports (not capped as such; see D29).
+    pub host_time: Duration,
+    /// Core instances created (`max_instances`), counted by the host from each component's
+    /// static footprint; a component whose footprint is unknown is not included.
+    pub instances: u32,
+    /// Linear memories created (`max_memories`), counted likewise.
+    pub memories: u32,
+    /// Tables created (`max_tables`), counted likewise.
+    pub tables: u32,
+    /// Largest single linear memory, in bytes (`max_memory_bytes`).
+    pub peak_memory_bytes: usize,
+    /// All linear memories together, in bytes (`max_total_memory_bytes`).
+    pub total_memory_bytes: usize,
+    /// Largest single table, in elements (`max_table_elements`).
+    pub peak_table_elements: usize,
+    /// Deepest `do` nesting reached; the entry function is 0 (`max_call_depth`).
+    pub max_call_depth: usize,
+    /// Most `outputs` handles live at once (`max_outputs_handles`).
+    pub peak_outputs_handles: usize,
+    /// JSON bytes returned to the guest (`max_returned_bytes`).
+    pub returned_bytes: usize,
+    /// JSON bytes handed to the parser (`max_parsed_json_bytes`).
+    pub parsed_json_bytes: usize,
+    /// Embedder calls caused by imports (`max_embed_calls`).
+    pub embed_calls: usize,
+    /// Bytes of text handed to the embedder by imports (`max_embed_bytes`).
+    pub embed_bytes: usize,
+    /// Bytes of import arguments (`max_import_arg_bytes`).
+    pub import_arg_bytes: usize,
+    /// Distinct descriptions stored (`max_stored_entries`).
+    pub stored_entries: usize,
+    /// Most stored bytes plus live `do` payload bytes at once (`max_stored_bytes`).
+    pub peak_stored_bytes: usize,
+    /// Narration entries (`max_narration_entries`).
+    pub narration_entries: usize,
+    /// Narration bytes (`max_narration_bytes`).
+    pub narration_bytes: usize,
+    /// Calls into `Primitives` (`max_primitive_calls`).
+    pub primitive_calls: usize,
+    /// Wall time inside `Primitives` (`max_primitive_time`).
+    pub primitive_time: Duration,
 }
 
 /// Runs cache functions (D25): owns the [`HostEngine`], its epoch ticker and the limits.
@@ -266,9 +322,12 @@ impl Executor {
             restored: false,
         };
 
-        let run = run(&mut guard.store, &pre, self.config());
+        let run = run(&mut guard.store, &pre, module, self.config());
         let layer = guard.restore();
+        let fuel_left = guard.store.get_fuel().unwrap_or(0);
         let state = guard.store.data_mut();
+        let mut used = state.stats();
+        used.fuel_used = self.config().fuel_per_invocation.saturating_sub(fuel_left);
         let written = state.take_entry_written();
         let narration = std::mem::take(&mut state.narration);
 
@@ -288,6 +347,7 @@ impl Executor {
         Ok(Invocation {
             outputs: layer.into_outputs(),
             narration,
+            stats: used,
         })
     }
 }
@@ -395,7 +455,16 @@ pub(crate) struct PreCache {
     links: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     links_under_lock: std::sync::atomic::AtomicUsize,
+    /// Inserts that found the digest already linked by another thread.
+    #[cfg(test)]
+    kept_existing: std::sync::atomic::AtomicUsize,
+    /// Runs after linking, before re-locking (concurrency tests).
+    #[cfg(test)]
+    after_link: Mutex<Option<AfterLink>>,
 }
+
+#[cfg(test)]
+pub(crate) type AfterLink = Arc<dyn Fn() + Send + Sync>;
 
 type Pre = SemanticFunctionPre<HostState>;
 
@@ -451,6 +520,10 @@ impl PreCache {
             links: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             links_under_lock: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            kept_existing: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            after_link: Mutex::new(None),
         }
     }
 
@@ -477,7 +550,15 @@ impl PreCache {
                 .and_then(SemanticFunctionPre::new)
                 .map_err(|e| ExecError::Instantiate(cap_name(&e.to_string())))
         })?;
-        Ok(self.lock().insert(digest, pre, self.max))
+        #[cfg(test)]
+        self.run_after_link();
+        let mut lru = self.lock();
+        #[cfg(test)]
+        if lru.entries.contains_key(&digest) {
+            self.kept_existing
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(lru.insert(digest, pre, self.max))
     }
 }
 
@@ -497,6 +578,29 @@ impl PreCache {
 
     pub(crate) fn links(&self) -> usize {
         self.links.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn kept_existing(&self) -> usize {
+        self.kept_existing.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Sets the hook that runs after linking, before re-locking.
+    pub(crate) fn set_after_link(&self, hook: AfterLink) {
+        *self
+            .after_link
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(hook);
+    }
+
+    fn run_after_link(&self) {
+        let hook = self
+            .after_link
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     pub(crate) fn links_under_lock(&self) -> usize {
@@ -530,6 +634,7 @@ impl PreCache {
 fn run(
     store: &mut Store<HostState>,
     pre: &SemanticFunctionPre<HostState>,
+    module: &CacheModule,
     config: &HostConfig,
 ) -> Result<(), ExecError> {
     store.limiter(|s| &mut s.limiter);
@@ -548,10 +653,13 @@ fn run(
         }
     });
 
-    let module = pre.instantiate(&mut *store).map_err(|e| {
+    let instance = pre.instantiate(&mut *store).map_err(|e| {
         classify(&e).unwrap_or_else(|| ExecError::Instantiate(cap_name(&e.to_string())))
     })?;
-    match module.call_run(&mut *store) {
+    if let Some(footprint) = module.footprint() {
+        store.data_mut().count_instantiation(footprint);
+    }
+    match instance.call_run(&mut *store) {
         Ok(Ok(())) => Ok(()),
         Ok(Err(msg)) => Err(ExecError::Guest(truncate_text(msg, config.max_text_bytes))),
         Err(e) => Err(classify(&e).unwrap_or_else(|| ExecError::Trap(cap_name(&e.to_string())))),

@@ -18,6 +18,7 @@ use arc_core::{Frame, Layer, Outputs, Value};
 use wasmtime::component::{Linker, Resource};
 use wasmtime::{Engine, StoreContextMut};
 
+use crate::error::cap_name;
 use crate::exec::classify;
 use crate::imports::{Abort, HostFault, HostState, OutputsRep, Scope, WitError, parse_json};
 use crate::module::HOST_INTERFACE;
@@ -53,10 +54,10 @@ pub(crate) struct Callee {
 /// Recoverable refusals are returned to the guest (D31): a description or payload key over
 /// `max_text_bytes`, a payload that is not a JSON object (`invalid-json`) or over the JSON
 /// limits, no registered function scoring `do_min_score` (`not-found`), depth past
-/// `max_call_depth`, any per-invocation cap (`limit`), a callee that cannot be instantiated
-/// because of the instance, memory or table count (`limit`), and a callee whose `run` returned
-/// `Err` (`callee-failed`). A trap in the callee is returned as the import's own error, so it
-/// aborts the whole invocation (D31).
+/// `max_call_depth`, any per-invocation cap (`limit`), a callee whose instantiation would pass
+/// the instance, memory or table count by the host's own count (`limit`), and a callee whose
+/// `run` returned `Err` (`callee-failed`). A trap in the callee, and any other instantiation
+/// failure, is returned as the import's own error, so it aborts the whole invocation (D31).
 ///
 /// Counted against the shared per-invocation caps (D29): both arguments first
 /// (`max_import_arg_bytes`), the payload's JSON bytes (`max_parsed_json_bytes`), one embedder
@@ -95,7 +96,7 @@ fn call(
         }
         Ran::Returned(Ok(())) => store.data_mut().timed(|s| {
             layer.retain(|d| scope.written.contains_key(d));
-            Ok(s.push_outputs(layer)?.map(Resource::new_own))
+            Ok(s.push_outputs(layer).map(Resource::new_own))
         }),
     }
 }
@@ -206,7 +207,7 @@ pub(crate) fn exit(s: &mut HostState, frame: Frame) -> wasmtime::Result<(Scope, 
 enum Ran {
     /// Its `run` returned.
     Returned(Result<(), String>),
-    /// It could not be instantiated within the store's instance, memory or table count (D29).
+    /// Instantiating it would pass the store's instance, memory or table count (D29).
     Refused(WitError),
 }
 
@@ -218,16 +219,29 @@ fn run(store: &mut StoreContextMut<'_, HostState>, module: &CacheModule) -> wasm
         .data_mut()
         .timed(|s| s.pres.get(&engine, module))
         .map_err(|e| wasmtime::Error::new(Abort(e)))?;
+    // wasmtime's count error is untyped, so the host checks the counts itself first (D29): a
+    // callee that would pass them is refused recoverably and never instantiated.
+    let footprint = module.footprint();
+    if let Some(footprint) = footprint
+        && !store.data().instantiation_fits(footprint)
+    {
+        return Ok(Ran::Refused(WitError::Limit(
+            "cannot instantiate the callee: instance, memory or table count limit".into(),
+        )));
+    }
     let instance = match pre.instantiate(&mut *store) {
         Ok(instance) => instance,
-        // Typed failures (fuel, memory growth, a host fault) abort; what is left once the
-        // imports type-checked is a count limit, untyped in wasmtime (D29, D31).
+        // Typed failures (fuel, memory growth, a host fault) keep their meaning; anything else
+        // (e.g. a count the host could not predict) is not recognised and aborts (D31).
         Err(e) if classify(&e).is_some() => return Err(e),
-        Err(_) => {
-            return Ok(Ran::Refused(WitError::Limit(
-                "cannot instantiate the callee: instance, memory or table count limit".into(),
-            )));
+        Err(e) => {
+            return Err(wasmtime::Error::new(Abort(ExecError::Instantiate(
+                cap_name(&e.to_string()),
+            ))));
         }
     };
+    if let Some(footprint) = footprint {
+        store.data_mut().count_instantiation(footprint);
+    }
     Ok(Ran::Returned(instance.call_run(&mut *store)?))
 }

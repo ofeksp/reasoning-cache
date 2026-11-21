@@ -59,6 +59,9 @@ toml = { version = "1.2", default-features = false, features = ["parse", "serde"
 # WASI implementation, only traps (D28). Pinned exactly: the import allowlist and the
 # disabled-proposal list in `arc-host` are checked against this version.
 wasmtime = { version = "=50.0.3", default-features = false, features = ["runtime", "cranelift", "component-model", "std"] }
+# The parser `wasmtime` 50.0.3 itself uses (same version, no new crate): `arc-host` counts a
+# component's core instantiations with it, which `wasmtime` does not expose (D29).
+wasmparser = { version = "=0.261.0", default-features = false, features = ["std", "component-model"] }
 # Test-only: hand-written WAT components for the host's negative tests.
 wat = "1.261.0"
 

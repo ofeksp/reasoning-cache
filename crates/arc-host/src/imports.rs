@@ -16,6 +16,7 @@ use wasmtime::{ResourceLimiter, StoreLimits, StoreLimitsBuilder};
 
 use crate::bindings::arc::cache::host::{Host, HostOutputs, Loaded};
 use crate::convert::{ConvertError, convert};
+use crate::module::Footprint;
 use crate::primitives::PrimitiveError;
 use crate::{FunctionRegistry, HostConfig, Primitives};
 
@@ -56,6 +57,9 @@ pub(crate) struct Limiter {
     /// Bytes of all linear memories of the store, as approved by `memory_growing`.
     total_memory: usize,
     max_total_memory: usize,
+    /// Largest single linear memory and table approved so far (stats).
+    peak_memory: usize,
+    peak_table_elements: usize,
 }
 
 impl Limiter {
@@ -71,6 +75,8 @@ impl Limiter {
                 .build(),
             total_memory: 0,
             max_total_memory: config.max_total_memory_bytes,
+            peak_memory: 0,
+            peak_table_elements: 0,
         }
     }
 }
@@ -97,6 +103,7 @@ impl ResourceLimiter for Limiter {
         // A failed allocation after this traps (`memory_grow_failed`), so the invocation is
         // aborted and the over-count never matters.
         self.total_memory = total;
+        self.peak_memory = self.peak_memory.max(desired);
         Ok(true)
     }
 
@@ -111,7 +118,10 @@ impl ResourceLimiter for Limiter {
         maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
         match self.limits.table_growing(current, desired, maximum) {
-            Ok(true) => Ok(true),
+            Ok(true) => {
+                self.peak_table_elements = self.peak_table_elements.max(desired);
+                Ok(true)
+            }
             _ => Err(wasmtime::Error::new(LimitExceeded("table elements"))),
         }
     }
@@ -168,16 +178,13 @@ pub const ENTRY_FUNCTION: &str = "<entry>";
 pub enum OutputsRep {}
 
 /// One live `outputs` handle (D27): a callee's written set with its embeddings, owned by the
-/// call scope whose `do` created it.
+/// call scope whose `do` created it. Nothing is serialised when the handle is created: `load`,
+/// `get` and `to-json` serialise what they return into the remaining `max_returned_bytes`
+/// (D29), so a written set larger than the budget is never serialised whole.
 struct OutputsSlot {
     /// Call depth of the owning scope (0 = the entry function).
     scope: usize,
     layer: Layer,
-    /// Each entry's value as JSON text, serialised once when the handle is created, so `get`
-    /// and `load` can charge `max_returned_bytes` before copying (D29).
-    texts: BTreeMap<String, String>,
-    /// The whole written set as one JSON object, serialised once, for `to-json`.
-    object: String,
 }
 
 /// One active call scope (§2.1 `do`; D23, D27): the entry function, or a `do` callee.
@@ -244,6 +251,17 @@ pub(crate) struct HostState {
     /// Live `outputs` handles by rep (`max_outputs_handles`, D29).
     outputs: BTreeMap<u32, OutputsSlot>,
     next_rep: u32,
+    /// Instances, memories and tables instantiated so far, as the host counts them
+    /// ([`Footprint`]; `max_instances`, `max_memories`, `max_tables`, D29).
+    instantiated: Footprint,
+    /// Peaks for [`crate::InvocationStats`].
+    max_depth: usize,
+    peak_outputs: usize,
+    peak_stored: usize,
+    /// Bytes serialised for the guest so far, refused or not (tests: nothing is serialised
+    /// beyond the returned-bytes budget).
+    #[cfg(test)]
+    pub(crate) serialised_bytes: usize,
     pub(crate) config: HostConfig,
     pub(crate) limiter: Limiter,
     started: Instant,
@@ -267,6 +285,9 @@ pub(crate) struct TestHooks {
     /// Set by the executor, when it restores the context, to the live `do` payload bytes
     /// (D29) it finds: 0 once every callee frame has exited.
     pub(crate) restore_payload_bytes: Arc<std::sync::Mutex<Option<usize>>>,
+    /// Makes `do` skip its instance/memory/table count check, so wasmtime's own (untyped)
+    /// count error is what stops a callee.
+    pub(crate) skip_count_check: bool,
 }
 
 impl HostState {
@@ -309,6 +330,12 @@ impl HostState {
             narration_bytes: 0,
             outputs: BTreeMap::new(),
             next_rep: 0,
+            instantiated: Footprint::default(),
+            max_depth: 0,
+            peak_outputs: 0,
+            peak_stored: 0,
+            #[cfg(test)]
+            serialised_bytes: 0,
             config: config.clone(),
             limiter: Limiter::new(config),
             started: Instant::now(),
@@ -360,6 +387,7 @@ impl HostState {
             written: BTreeMap::new(),
             payload_bytes,
         });
+        self.max_depth = self.max_depth.max(self.callees.len());
     }
 
     /// Ends the running callee's scope, gives back its payload bytes (D29) and frees the
@@ -393,6 +421,7 @@ impl HostState {
             )));
         }
         self.payload_bytes = self.payload_bytes.saturating_add(len);
+        self.peak_stored = self.peak_stored.max(total);
         Ok(())
     }
 
@@ -426,45 +455,65 @@ impl HostState {
     }
 
     /// Adds a callee's outputs as a handle owned by the running scope, within
-    /// `max_outputs_handles` (D29). Serialises its values once (see [`OutputsSlot`]).
-    pub(crate) fn push_outputs(&mut self, layer: Layer) -> wasmtime::Result<Result<u32, WitError>> {
-        if let Err(e) = self.outputs_room() {
-            return Ok(Err(e));
-        }
+    /// `max_outputs_handles` (D29). Serialises nothing (see [`OutputsSlot`]).
+    pub(crate) fn push_outputs(&mut self, layer: Layer) -> Result<u32, WitError> {
+        self.outputs_room()?;
         let rep = self.next_rep;
-        let Some(next) = rep.checked_add(1) else {
-            return Ok(Err(WitError::Limit(
-                "this invocation created too many outputs handles".into(),
-            )));
-        };
-        // The object is assembled from the entry texts (in the layer's order), so no value is
-        // cloned or serialised twice.
-        let mut texts = BTreeMap::new();
-        let mut object = String::from("{");
-        for (i, (d, v)) in layer.iter().enumerate() {
-            let text = serde_json::to_string(v).map_err(|e| fault("do", e))?;
-            let key = serde_json::to_string(d).map_err(|e| fault("do", e))?;
-            if i > 0 {
-                object.push(',');
-            }
-            object.push_str(&key);
-            object.push(':');
-            object.push_str(&text);
-            texts.insert(d.to_owned(), text);
-        }
-        object.push('}');
+        let next = rep.checked_add(1).ok_or_else(|| {
+            WitError::Limit("this invocation created too many outputs handles".into())
+        })?;
         self.next_rep = next;
         let scope = self.call_depth();
-        self.outputs.insert(
-            rep,
-            OutputsSlot {
-                scope,
-                layer,
-                texts,
-                object,
-            },
-        );
-        Ok(Ok(rep))
+        self.outputs.insert(rep, OutputsSlot { scope, layer });
+        self.peak_outputs = self.peak_outputs.max(self.outputs.len());
+        Ok(rep)
+    }
+
+    /// Whether instantiating `footprint` more keeps the store within `max_instances`,
+    /// `max_memories` and `max_tables` (D29), by the host's own count: `wasmtime`'s count
+    /// error is untyped, so `do` checks this first and refuses a callee recoverably.
+    pub(crate) fn instantiation_fits(&self, footprint: Footprint) -> bool {
+        #[cfg(test)]
+        if self.hooks.skip_count_check {
+            return true;
+        }
+        let after = self.instantiated.plus(footprint);
+        after.instances <= self.config.max_instances
+            && after.memories <= self.config.max_memories
+            && after.tables <= self.config.max_tables
+    }
+
+    /// Counts a successful instantiation.
+    pub(crate) fn count_instantiation(&mut self, footprint: Footprint) {
+        self.instantiated = self.instantiated.plus(footprint);
+    }
+
+    /// What this invocation used so far (D29), except fuel, which the store holds.
+    pub(crate) fn stats(&self) -> crate::InvocationStats {
+        crate::InvocationStats {
+            fuel_used: 0,
+            guest_time: self.guest_time(),
+            host_time: self.host_time,
+            instances: self.instantiated.instances,
+            memories: self.instantiated.memories,
+            tables: self.instantiated.tables,
+            peak_memory_bytes: self.limiter.peak_memory,
+            total_memory_bytes: self.limiter.total_memory,
+            peak_table_elements: self.limiter.peak_table_elements,
+            max_call_depth: self.max_depth,
+            peak_outputs_handles: self.peak_outputs,
+            returned_bytes: self.returned_bytes,
+            parsed_json_bytes: self.parsed_bytes,
+            embed_calls: self.embed_calls,
+            embed_bytes: self.embed_bytes,
+            import_arg_bytes: self.import_arg_bytes,
+            stored_entries: self.stored_entries,
+            peak_stored_bytes: self.peak_stored,
+            narration_entries: self.narration.len(),
+            narration_bytes: self.narration_bytes,
+            primitive_calls: self.primitive_calls,
+            primitive_time: self.primitive_time,
+        }
     }
 
     /// The `outputs` handle's slot, if it belongs to the running scope. A rep of another scope
@@ -649,18 +698,45 @@ impl std::io::Write for Bounded {
     }
 }
 
-/// `value` as JSON text if it fits in `max` bytes. Otherwise serialisation stops as soon as
-/// the next write would pass `max`, and `Err(n)` gives the `n` bytes written by then.
-/// Serialising a `Value` can only fail when the writer refuses (its keys are strings).
-pub(crate) fn json_within(value: &Value, max: usize) -> Result<String, usize> {
+/// What `write` writes, if it fits in `max` bytes. Otherwise writing stops as soon as the next
+/// write would pass `max`, and `Err(n)` gives the `n` bytes written by then.
+fn within(
+    max: usize,
+    write: impl FnOnce(&mut Bounded) -> Result<(), serde_json::Error>,
+) -> Result<String, usize> {
     let mut out = Bounded {
         buf: Vec::new(),
         max,
     };
-    serde_json::to_writer(&mut out, value).map_err(|_| out.buf.len())?;
+    write(&mut out).map_err(|_| out.buf.len())?;
     // `serde_json` writes UTF-8 only, so the lossy branch never runs.
     Ok(String::from_utf8(out.buf)
         .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
+/// `value` as JSON text if it fits in `max` bytes, else `Err` with the bytes written when
+/// serialisation stopped ([`within`]). Serialising a `Value` can only fail when the writer
+/// refuses (its keys are strings).
+pub(crate) fn json_within(value: &Value, max: usize) -> Result<String, usize> {
+    within(max, |out| serde_json::to_writer(out, value))
+}
+
+/// `layer` as one JSON object (descriptions in the layer's order) if it fits in `max` bytes,
+/// like [`json_within`].
+fn layer_json_within(layer: &Layer, max: usize) -> Result<String, usize> {
+    use std::io::Write as _;
+    within(max, |out| {
+        out.write_all(b"{").map_err(serde_json::Error::io)?;
+        for (i, (description, value)) in layer.iter().enumerate() {
+            if i > 0 {
+                out.write_all(b",").map_err(serde_json::Error::io)?;
+            }
+            serde_json::to_writer(&mut *out, description)?;
+            out.write_all(b":").map_err(serde_json::Error::io)?;
+            serde_json::to_writer(&mut *out, value)?;
+        }
+        out.write_all(b"}").map_err(serde_json::Error::io)
+    })
 }
 
 fn fault(what: &str, e: impl std::fmt::Display) -> wasmtime::Error {
@@ -770,6 +846,7 @@ impl Host for HostState {
                 s.stored_entries += 1;
             }
             s.stored_bytes = total;
+            s.peak_stored = s.peak_stored.max(total.saturating_add(s.payload_bytes));
             Ok(Ok(()))
         })
     }
@@ -1003,23 +1080,35 @@ impl HostState {
     /// bounded by the remaining `max_returned_bytes` and charged to it (D29): a value over the
     /// budget stops serialising at the budget and is `limit`.
     fn json_out(&mut self, value: &Value) -> Result<String, WitError> {
-        let max = self.config.max_returned_bytes;
-        match json_within(value, max.saturating_sub(self.returned_bytes)) {
-            Ok(text) => {
-                self.charge_returned(text.len())?;
-                Ok(text)
-            }
-            Err(written) => {
-                #[cfg(test)]
-                {
-                    self.returned_stopped_at = Some(written);
-                }
-                let _ = written;
-                Err(WitError::Limit(format!(
-                    "this invocation would return more than {max} JSON bytes, the limit"
-                )))
+        let serialised = json_within(value, self.returned_room());
+        self.returned(serialised)
+    }
+
+    /// What is left of `max_returned_bytes`.
+    fn returned_room(&self) -> usize {
+        self.config
+            .max_returned_bytes
+            .saturating_sub(self.returned_bytes)
+    }
+
+    /// Charges text serialised within [`Self::returned_room`] to `max_returned_bytes`, or turns
+    /// a serialisation stopped at the budget into `limit`.
+    fn returned(&mut self, serialised: Result<String, usize>) -> Result<String, WitError> {
+        #[cfg(test)]
+        {
+            self.serialised_bytes += serialised.as_ref().map_or_else(|n| *n, String::len);
+            if let Err(written) = serialised {
+                self.returned_stopped_at = Some(written);
             }
         }
+        let text = serialised.map_err(|_| {
+            WitError::Limit(format!(
+                "this invocation would return more than {} JSON bytes, the limit",
+                self.config.max_returned_bytes
+            ))
+        })?;
+        self.charge_returned(text.len())?;
+        Ok(text)
     }
 }
 
@@ -1028,8 +1117,8 @@ impl HostState {
 impl HostOutputs for HostState {
     /// Searches **only** this outputs layer, with the context's `load_min_score` (D12). Embeds
     /// the query (one embedder call, `max_embed_calls`, D29) and nothing else: the outputs keep
-    /// the callee's embeddings (D27). The hit's cached JSON text is charged to
-    /// `max_returned_bytes` before it is copied.
+    /// the callee's embeddings (D27). The hit's value is serialised within the remaining
+    /// `max_returned_bytes` and charged to it.
     fn load(
         &mut self,
         self_: Resource<OutputsRep>,
@@ -1060,16 +1149,16 @@ impl HostOutputs for HostState {
                 return Ok(Ok(None));
             };
             let (description, score) = (hit.description.to_owned(), hit.score);
-            let len = slot.texts.get(&description).map_or(0, String::len);
-            if let Err(e) = s.charge_returned(len) {
-                return Ok(Err(e));
-            }
-            let value = s
-                .outputs_slot(&self_)?
-                .texts
-                .get(&description)
-                .cloned()
-                .ok_or_else(|| fault("outputs.load", "entry text missing"))?;
+            let room = s.returned_room();
+            let serialised = slot
+                .layer
+                .get_exact(&description)
+                .map(|v| json_within(v, room))
+                .ok_or_else(|| fault("outputs.load", "entry missing"))?;
+            let value = match s.returned(serialised) {
+                Ok(value) => value,
+                Err(e) => return Ok(Err(e)),
+            };
             Ok(Ok(Some(Loaded {
                 description,
                 value,
@@ -1078,8 +1167,8 @@ impl HostOutputs for HostState {
         })
     }
 
-    /// The value stored under exactly `description`, as JSON text; no embedding. Charged to
-    /// `max_returned_bytes` before it is copied.
+    /// The value stored under exactly `description`, as JSON text; no embedding. Serialised
+    /// within the remaining `max_returned_bytes` and charged to it.
     fn get(
         &mut self,
         self_: Resource<OutputsRep>,
@@ -1089,29 +1178,29 @@ impl HostOutputs for HostState {
             if let Err(e) = s.charge_args(&[&description]) {
                 return Ok(Err(e));
             }
-            let len = match s.outputs_slot(&self_)?.texts.get(&description) {
-                Some(text) => text.len(),
-                None => return Ok(Ok(None)),
+            let room = s.returned_room();
+            let Some(serialised) = s
+                .outputs_slot(&self_)?
+                .layer
+                .get_exact(&description)
+                .map(|v| json_within(v, room))
+            else {
+                return Ok(Ok(None));
             };
-            if let Err(e) = s.charge_returned(len) {
-                return Ok(Err(e));
-            }
-            Ok(Ok(s.outputs_slot(&self_)?.texts.get(&description).cloned()))
+            Ok(s.returned(serialised).map(Some))
         })
     }
 
-    /// The whole written set as one JSON object (the §2.1 output dict), serialised once when
-    /// the handle was created. Charged to `max_returned_bytes` before it is copied.
+    /// The whole written set as one JSON object (the §2.1 output dict), serialised within the
+    /// remaining `max_returned_bytes` and charged to it.
     fn to_json(
         &mut self,
         self_: Resource<OutputsRep>,
     ) -> wasmtime::Result<Result<String, WitError>> {
         self.timed(|s| {
-            let len = s.outputs_slot(&self_)?.object.len();
-            if let Err(e) = s.charge_returned(len) {
-                return Ok(Err(e));
-            }
-            Ok(Ok(s.outputs_slot(&self_)?.object.clone()))
+            let room = s.returned_room();
+            let serialised = layer_json_within(&s.outputs_slot(&self_)?.layer, room);
+            Ok(s.returned(serialised))
         })
     }
 

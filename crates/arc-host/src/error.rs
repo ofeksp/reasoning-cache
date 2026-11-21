@@ -161,8 +161,10 @@ pub enum ExecError {
     /// The component could not be linked or instantiated against this host: it imports a host
     /// function with the wrong type, declares something other than functions, resources and
     /// types under an allowed WASI interface, or exceeds `HostConfig::max_instances` /
-    /// `max_tables` while instantiating. Embeds `wasmtime`'s message, capped at 256 bytes (it
-    /// can quote import names from the component).
+    /// `max_memories` / `max_tables` while instantiating (the entry function; a `do` callee
+    /// only when the host could not count its footprint in advance, otherwise it gets
+    /// `host-error::limit`), or fails to instantiate for another untyped reason. Embeds
+    /// `wasmtime`'s message, capped at 256 bytes (it can quote import names from the component).
     #[error("cannot instantiate the component: {0}")]
     Instantiate(String),
     /// A fault on the host side (an embedding error, a broken invariant), which also aborts

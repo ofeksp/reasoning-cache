@@ -81,6 +81,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "toml",
+ "wasmparser 0.261.0",
  "wasmtime",
  "wat",
 ]
