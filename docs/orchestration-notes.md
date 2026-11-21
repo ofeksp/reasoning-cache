@@ -128,3 +128,9 @@ the orchestration. Sources for that review:
   script file, not inline shell text. Also: editing `scripts/gate` while a gate run is in
   progress breaks that run (bash reads the script lazily), so don't edit a script that is
   running.
+- **(M4 lead, 01) Validation-heavy slices overshoot the size target.** M4/01 (B's phases 1–4)
+  came out at ~1,160 production lines against ~400: doc comments, prompt text and validation
+  rules, a third of them added in review (id pattern, Cf characters, objects-only, problem cap).
+  Specs that parse model output should list such rules up front and size for them. Polling the
+  PR head with `gh pr view --json headRefOid` worked where a shell loop over remote refs was
+  refused by the isolated-worktree check.
