@@ -397,6 +397,27 @@ impl LlmClient {
         Self::new(roles, mode)
     }
 
+    /// Paid, for other crates' tests (feature `test-support`): a [`FakeTransport`] behind
+    /// `guard`. It **requires** a [`BudgetGuard`] and goes through the same paid path as
+    /// [`LlmClient::live_from_env`] (reserve before sending, settle after, stop latch), so a
+    /// guard refusal reaches the fake zero times. It cannot reach the network: the only
+    /// transport it takes is the fake.
+    #[cfg(feature = "test-support")]
+    pub fn fake_paid(
+        roles: RoleConfigs,
+        fake: impl Into<Arc<FakeTransport>>,
+        guard: BudgetGuard,
+    ) -> Self {
+        let transport: Arc<FakeTransport> = fake.into();
+        let recorder = None;
+        let mode = Mode::Paid {
+            transport,
+            guard,
+            recorder,
+        };
+        Self::new(roles, mode)
+    }
+
     /// Retries after the first attempt (default [`DEFAULT_MAX_RETRIES`]).
     #[must_use]
     pub fn with_max_retries(mut self, max_retries: usize) -> Self {

@@ -165,7 +165,7 @@ fn each_expressible_disabled_proposal_is_rejected() {
         if UNSUPPORTED.contains(flag) {
             continue;
         }
-        let mut config = engine_config();
+        let mut config = engine_config(&crate::HostConfig::default());
         config.wasm_features(flag, true);
         let control = Engine::new(&config)
             .map_err(|e| format!("{e}"))
@@ -184,7 +184,7 @@ fn each_expressible_disabled_proposal_is_rejected() {
 #[test]
 fn effective_features_are_exactly_wasm2_plus_component_model() {
     // `Config`'s Debug lists the effective `wasm_<flag>: bool` of every wasmparser flag.
-    let debug = format!("{:?}", engine_config());
+    let debug = format!("{:?}", engine_config(&crate::HostConfig::default()));
     let mut mismatches = Vec::new();
     let mut checked = 0;
     for (name, flag) in WasmFeatures::all().iter_names() {

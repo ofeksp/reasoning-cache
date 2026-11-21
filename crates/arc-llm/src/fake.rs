@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use crate::transport::{RawReply, SendFuture, Transport, TransportError, sealed};
 use crate::wire::{MessagesRequest, MessagesResponse};
@@ -17,6 +18,7 @@ pub struct FakeTransport {
     script: Mutex<VecDeque<Scripted>>,
     seen: Mutex<Vec<MessagesRequest>>,
     paid: bool,
+    delay: Duration,
 }
 
 /// Lock, ignoring poisoning: the data is a plain queue / log with no invariants to break.
@@ -38,6 +40,14 @@ impl FakeTransport {
             paid: true,
             ..Self::default()
         }
+    }
+
+    /// Every `send` waits `delay` (a tokio sleep, so it needs a runtime with time) after it is
+    /// recorded and before it answers: an in-flight slow call, e.g. for caller timeouts.
+    #[must_use]
+    pub fn with_delay(mut self, delay: Duration) -> Self {
+        self.delay = delay;
+        self
     }
 
     /// Script a 2xx reply whose body is `resp` serialised.
@@ -101,6 +111,9 @@ impl Transport for FakeTransport {
                 seen.push(req.clone());
                 seen.len()
             };
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
             lock(&self.script).pop_front().unwrap_or_else(|| {
                 Err(TransportError::Io(format!(
                     "FakeTransport: no scripted reply left for call {calls}"

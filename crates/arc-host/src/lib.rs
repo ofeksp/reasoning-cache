@@ -41,6 +41,8 @@ mod exec;
 pub mod function_build;
 pub mod guest_build;
 mod imports;
+#[cfg(feature = "llm")]
+mod llm;
 mod module;
 mod primitives;
 mod registry;
@@ -48,12 +50,20 @@ pub mod source_gate;
 #[cfg(test)]
 mod tests;
 
-pub use engine::{GUEST_INSTANCES, GUEST_MEMORIES, HostConfig, HostEngine, MAX_JSON_DEPTH_LIMIT};
+pub use engine::{
+    GUEST_INSTANCES, GUEST_MEMORIES, HostConfig, HostEngine, MAX_JSON_DEPTH_LIMIT,
+    MEMORY_GUARD_BYTES,
+};
 pub use error::{ExecError, HostError, MAX_DISPLAYED_SOURCE_ERRORS, RegistryProblem};
 pub use exec::{Executor, Invocation, InvocationStats};
 pub use function_build::{FunctionBuildConfig, build_function, build_function_with_config};
 pub use guest_build::{BuildOptions, build_guest};
 pub use imports::{ENTRY_FUNCTION, NarrationEntry};
+#[cfg(feature = "llm")]
+pub use llm::{
+    CALL_GRACE, EXTRACT_PROMPT, LlmPrimitives, LlmPrimitivesConfig, LlmPrimitivesError,
+    PrimitiveSettings, SMART_CONVERT_PROMPT,
+};
 pub use module::{CacheModule, ComponentDigest};
 #[cfg(any(test, feature = "test-support"))]
 pub use primitives::{FakePrimitives, PrimitiveCall};

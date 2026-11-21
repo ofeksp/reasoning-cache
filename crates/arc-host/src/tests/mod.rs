@@ -7,8 +7,11 @@ mod dispatch;
 mod function;
 mod invoke;
 mod isolation;
+#[cfg(feature = "llm")]
+mod llm;
 mod primitives;
 mod proposals;
+mod reservation;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

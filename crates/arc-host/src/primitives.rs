@@ -13,11 +13,11 @@
 //!   [`Primitives::smart_convert_fallback`];
 //! - `invoke-tool(name, args) -> json`: a host-registered tool (none by default).
 //!
-//! [`Primitives`] is the **only** path from a guest to a model. This crate ships no real
-//! implementation: [`NoPrimitives`] (the default) and `FakePrimitives` (feature `test-support`,
-//! D26). The real one is the M3/06 adapter over `arc_llm::LlmClient`, which goes through the
-//! budget guard (M2). The host never retries a call and has no fallback logic: each error is
-//! returned to the guest once, as is (D17, D31).
+//! [`Primitives`] is the **only** path from a guest to a model. Implementations: [`NoPrimitives`]
+//! (the default), `FakePrimitives` (feature `test-support`, D26) and the real one, `LlmPrimitives`
+//! (feature `llm`, M3/06) over `arc_llm::LlmClient`, which goes through the budget guard (M2).
+//! The host never retries a call and has no fallback logic: each error is returned to the
+//! guest once, as is (D17, D31).
 
 use std::fmt::Debug;
 
@@ -75,7 +75,8 @@ impl PrimitiveError {
 /// time is host time, excluded from the guest-time budget and bounded instead by
 /// `HostConfig::max_primitive_calls` and `HostConfig::max_primitive_time` (D29). A call in
 /// flight cannot be pre-empted, so **an implementation must bound each call itself** (M3/06:
-/// the client's timeouts); the worst case per invocation is `max_primitive_time` plus one call.
+/// `LlmPrimitivesConfig::call_timeout`); the worst case per invocation is
+/// `max_primitive_time` plus one call.
 ///
 /// The host checks every guest input against its limits before calling, and validates every
 /// output: `lm` text is cut to `max_text_bytes`; JSON results must parse within
