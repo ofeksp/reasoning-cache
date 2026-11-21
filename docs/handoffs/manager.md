@@ -2,11 +2,12 @@
 
 Living handoff for the **manager** session (see `docs/ORCHESTRATION.md`). It records what is
 in flight and not yet captured by `PLAN.md`, `ARCHITECTURE.md` or the milestone handoffs, so the
-manager can be compacted or respawned without losing state. Update it at every natural pause.
+manager can be compacted or respawned without losing state. Update it once per milestone and at
+compaction checkpoints (`docs/ORCHESTRATION.md`, Manager).
 
 Last updated: 2026-11-21 (main at `2bf1394`).
 
-**CI is down (Actions minutes used up, 2026-11-21).** The user decided: run the gates locally on the PR head and merge without CI (`docs/ORCHESTRATION.md`, Gates). PR #69 already cut CI usage (one run per PR push, `gate docs` for docs-only PRs).
+**CI is down (Actions minutes used up, 2026-11-21).** The user decided: run the gates locally on the PR head with `scripts/gate-pr` and merge without CI (`docs/ORCHESTRATION.md`, Gates). When CI is back, code PRs get one approval-time CI run (`workflow_dispatch`, #73), docs-only PRs `gate docs`; cap 1,500 min/month, warning at 1,200.
 
 ## How this project is run (beyond CLAUDE.md / ORCHESTRATION.md)
 - Leads run as **background subagents** of the manager from M3/04 on (`docs/ORCHESTRATION.md`,
@@ -32,11 +33,12 @@ Last updated: 2026-11-21 (main at `2bf1394`).
 | Item | State | Manager's open conditions |
 |---|---|---|
 | M2 | **done** 2026-11-20 (PRs #27 #36, handoff `docs/handoffs/M2-end.md`) | none (M2 lead session archived) |
-| M3 | **done** 2026-11-21. Slices 01–06 merged (06 = PR #68). Milestone handoff `docs/handoffs/M3-end.md` (PR #70) has the single list of open items and the **M4 entry conditions**; M3→M4 contract `docs/caches/README.md`. D36 used; next free **D37**. The slice-03 session lead still needs archiving from the sidebar (the manager can't) | Next: the orchestration review (below), then M4 |
+| M3 | **done** 2026-11-21. Slices 01–06 merged (06 = PR #68). Milestone handoff `docs/handoffs/M3-end.md` (PR #70) has the single list of open items and the **M4 entry conditions**; M3→M4 contract `docs/caches/README.md`. D36 used (`scripts/next-decision` for the next free one). | Next: the orchestration review (below), then M4 |
 | Embedding-model evaluation | done 2026-11-20; recommended candle + EmbeddingGemma v1, runner-up Qwen3-Embedding-0.6B; the user picked EmbeddingGemma v1 + candle (D33). Implementation is an M5 slice | compare EmbeddingGemma 2 / EmbeddingGemma v1 (the paper's) / 3–4 small alternatives, plus `candle` (pure Rust, safetensors) vs the current ONNX backend. The user prefers the latest model but is open to others. Verify key claims, then give the user a recommendation and a runner-up. If the result was lost, re-run it |
 
 ## Lead rotation
-One lead session per slice (`docs/ORCHESTRATION.md`, PR #37). M3 rotated to `m3-lead-01b` after
+One lead per slice, as a background subagent (`docs/ORCHESTRATION.md`; app sessions only when
+the user asks). History: M3 rotated to `m3-lead-01b` after
 slice 01, to `m3-lead-02` after 01b, and to `m3-lead-03` after 02. The M2 lead session is archived.
 
 ## Next after M3 (agreed with the user 2026-11-20)
@@ -68,7 +70,7 @@ The queue of record is `docs/owner-questions.md`; this list is a summary.
   download itself still needs their OK.
 
 ## Decided by the user so far
-D5 = wasm components in `wasmtime`; D33 = EmbeddingGemma v1 on `candle`; D17 = refusal fallbacks off; merges gated on CI plus manager
+D5 = wasm components in `wasmtime`; D33 = EmbeddingGemma v1 on `candle`; D17 = refusal fallbacks off; merges gated on `gate-pr` evidence plus one approval-time CI run (#73) plus manager
 approval (no GitHub Pro); the manager owns code and PRs; project knowledge lives in the repo, not
 in memory; the Gemma `tokenizer.json` download (done, pinned); git identity set globally.
 

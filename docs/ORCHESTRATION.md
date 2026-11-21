@@ -7,7 +7,8 @@ you
  └─ manager      = the main Claude Code session (owns PLAN.md)
      └─ lead     = a background subagent (agent type `lead`), one per slice, own worktree
          ├─ implementer        = nested subagent, one per slice, in its own git worktree
-         └─ reviewer-{spec,rust,tests[,security]} = nested subagents, parallel, read-only
+         └─ reviewer-{tests,rust[,security][,spec]} = nested subagents, parallel, by slice type;
+                                  they edit only in their own `scripts/review-copy` copy
 ```
 
 Why this shape: subagents can spawn subagents (three levels below the main conversation by
@@ -135,7 +136,8 @@ output.
   gathers the evidence, and `scripts/merge-pr <n> <full-sha>` merges that exact head.
 - Spawns one `lead` subagent per slice with: the slice (or milestone row), relevant
   ARCHITECTURE sections, the latest handoff, the binding criteria and the next free D-number
-  (`scripts/next-decision`). Parallel leads only for independent work that touches different
+  (`scripts/next-decision`; parallel leads get different numbers, and the manager re-runs it
+  before approving a PR that adds a decision). Parallel leads only for independent work that touches different
   crates.
 - On a handoff (or a lead that died): updates `PLAN.md`, spawns a fresh lead from the
   handoff.
@@ -168,7 +170,7 @@ output.
   tests and docs. Plan hardening (limits, DoS bounds, review-driven fixes that are known up
   front) as its own slice from the start, as M3/05a and 05b did.
 - Classifies each slice in its spec (code or docs; paper semantics or money; sandbox, generated
-  code, network, secrets or `unsafe`), which picks the reviewers (see Reviewers).
+  code, network, secrets, money or `unsafe`), which picks the reviewers (see Reviewers).
 - Per slice: create worktree + branch → spawn `implementer` → (hook guarantees `gate test`
   passed) → push, open PR → spawn the slice's reviewers in parallel right away (they start
   after the implementer's local `gate test`, not after CI) → triage → send evidenced findings

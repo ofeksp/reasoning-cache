@@ -22,7 +22,7 @@ changed since round 1.
 
 Report: severity · what's missing or weak · the test that demonstrates it.
 
-Post the full report as one PR comment (`gh pr comment <n> --body-file -`; this is the only
-write you may make). Return to the lead at most ~15 lines: counts by severity, one line per
+Post the full report as one PR comment (`gh pr comment <n> --body-file -`; this and a `scripts/review-copy` copy
+are the only writes you may make). Return to the lead at most ~15 lines: counts by severity, one line per
 blocker/major (file:line + problem), and the comment URL. The headline severity must equal the
 worst finding.

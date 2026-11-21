@@ -12,8 +12,11 @@
 #   `prek|pre-commit uninstall`;
 # and a git commit segment (split on ; & | newline) is refused when it has `-n` or a short-flag
 # cluster containing `n` (`-nm`, `-an`). A segment is a git commit when a `git` word is followed
-# later by a `commit` word (`git -C dir commit`), or when it defines an alias to commit
-# (`git -c alias.ci=commit ci -n`). So `rg -n commit_id` or `git log -n 5` are not refused.
+# later by a `commit` word (`git -C dir commit`), when it has a `commit` word and a `$`
+# (`$g commit`, `$(which git) commit`), or when it defines an alias to commit
+# (`git -c alias.ci=commit ci -n`). Shell punctuation ( ) ` { } < > $ is turned into spaces
+# before the split, so `(git commit -n)` or `$(git commit -n)` count too.
+# So `rg -n commit_id` or `git log -n 5` are not refused.
 # The check is textual, so a commit message that mentions these flags is refused too: a false
 # refusal is cheaper than a bypass (reword the message, or commit with `-F <file>`).
 # Malformed JSON is inspected raw, so it fails closed. The `permissions.deny` entries in
@@ -53,13 +56,16 @@ flat="$(printf '%s' "$cmd" | tr -d "\"'\\\\" | tr '[:upper:]' '[:lower:]')"
 
 segments="$(printf '%s\n' "$flat" | tr ';&|' '\n\n\n')"
 while IFS= read -r seg; do
-  read -r -a words <<<"$seg"
+  has_dollar=0
+  [[ "$seg" == *'$'* ]] && has_dollar=1
+  spaced="$(printf '%s' "$seg" | tr '()`{}<>$' '        ')"
+  read -r -a words <<<"$spaced"
   is_commit=0
   [[ "$seg" == *alias.*commit* ]] && is_commit=1
   seen_git=0
   for w in ${words[@]+"${words[@]}"}; do
-    if [[ "$w" == git || "$w" == */git ]]; then seen_git=1
-    elif (( seen_git )) && [[ "$w" == commit ]]; then is_commit=1
+    if [[ "$w" == git || "$w" == */git || "$w" == git.exe ]]; then seen_git=1
+    elif [[ "$w" == commit ]] && (( seen_git || has_dollar )); then is_commit=1
     fi
   done
   (( is_commit )) || continue
