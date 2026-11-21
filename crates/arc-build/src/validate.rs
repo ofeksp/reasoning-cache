@@ -377,7 +377,7 @@ fn id_problem(kind: &str, id: &str) -> Option<String> {
 }
 
 /// Non-blank, at most `cap` bytes, no control or format character.
-fn text_problem(what: impl Display, s: &str, cap: usize) -> Option<String> {
+pub(crate) fn text_problem(what: impl Display, s: &str, cap: usize) -> Option<String> {
     if s.trim().is_empty() {
         return Some(format!("{what} is empty"));
     }

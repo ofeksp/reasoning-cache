@@ -132,7 +132,7 @@ impl Builder {
         tools: &[ToolDescription],
     ) -> Result<Plan, PhaseError> {
         let phase = Phase::Planning;
-        Self::check_len(
+        check_len(
             phase,
             "transcript",
             transcript,
@@ -161,34 +161,13 @@ impl Builder {
 
     /// Query and transcript: non-blank and within their caps.
     fn check_texts(&self, phase: Phase, query: &str, transcript: &str) -> Result<(), PhaseError> {
-        Self::check_len(phase, "query", query, self.config.max_query_bytes)?;
-        Self::check_len(
+        check_len(phase, "query", query, self.config.max_query_bytes)?;
+        check_len(
             phase,
             "transcript",
             transcript,
             self.config.max_transcript_bytes,
         )
-    }
-
-    fn check_len(
-        phase: Phase,
-        what: &'static str,
-        text: &str,
-        cap: usize,
-    ) -> Result<(), PhaseError> {
-        if text.len() > cap {
-            return Err(PhaseError::InputTooLarge {
-                phase,
-                what,
-                len: text.len(),
-                cap,
-            });
-        }
-        if text.trim().is_empty() {
-            let problems = vec![format!("the {what} is empty")];
-            return Err(PhaseError::InvalidInput { phase, problems });
-        }
-        Ok(())
     }
 
     /// An earlier artifact: valid, and no larger than a B reply could have made it.
@@ -219,9 +198,7 @@ impl Builder {
         Ok(())
     }
 
-    /// Ask B, then parse and validate its reply; re-ask with the reply and its problems at
-    /// most `max_format_retries` times. `check` turns the parsed reply into the artifact and
-    /// its problems. Client errors, truncation and oversized replies end the phase at once.
+    /// Ask B with the phase's `task`, through the shared re-ask loop ([`Asker`]).
     async fn run<R: DeserializeOwned, T>(
         &self,
         phase: Phase,
@@ -229,8 +206,48 @@ impl Builder {
         data: &Value,
         check: impl Fn(R) -> (T, Vec<String>),
     ) -> Result<T, PhaseError> {
-        let role = self.client.roles().get(Role::Builder);
-        let system = vec![SystemBlock::text(prompts::system(task))];
+        let asker = Asker::new(&self.client, &self.config, Role::Builder, phase);
+        asker.ask(prompts::system(task), data, check).await
+    }
+}
+
+/// One model role's parse -> validate -> re-ask loop (D37), shared by B's phases and the judge
+/// J (D38): every call uses `role` and that role's config and goes through
+/// [`LlmClient::complete`] (the budget guard).
+pub(crate) struct Asker<'a> {
+    client: &'a LlmClient,
+    config: &'a BuilderConfig,
+    role: Role,
+    phase: Phase,
+}
+
+impl<'a> Asker<'a> {
+    pub(crate) fn new(
+        client: &'a LlmClient,
+        config: &'a BuilderConfig,
+        role: Role,
+        phase: Phase,
+    ) -> Self {
+        Self {
+            client,
+            config,
+            role,
+            phase,
+        }
+    }
+
+    /// Ask, then parse and validate the reply; re-ask with the reply and its problems at most
+    /// `max_format_retries` times. `check` turns the parsed reply into the result and its
+    /// problems. Client errors, truncation and oversized replies end the loop at once.
+    pub(crate) async fn ask<R: DeserializeOwned, T>(
+        &self,
+        system: String,
+        data: &Value,
+        check: impl Fn(R) -> (T, Vec<String>),
+    ) -> Result<T, PhaseError> {
+        let phase = self.phase;
+        let role = self.client.roles().get(self.role);
+        let system = vec![SystemBlock::text(system)];
         let mut messages = vec![Message::user(prompts::data_message(data))];
         let max_attempts = 1 + self.config.max_format_retries;
         let mut attempts = 0;
@@ -241,7 +258,7 @@ impl Builder {
                 .map_err(|source| PhaseError::Request { phase, source })?;
             let resp = self
                 .client
-                .complete(Role::Builder, req)
+                .complete(self.role, req)
                 .await
                 .map_err(|source| PhaseError::Llm { phase, source })?;
             if resp.stop_reason == StopReason::MaxTokens {
@@ -290,6 +307,28 @@ impl Builder {
             });
         }
     }
+}
+
+/// A text input: within `cap` and not blank.
+pub(crate) fn check_len(
+    phase: Phase,
+    what: &'static str,
+    text: &str,
+    cap: usize,
+) -> Result<(), PhaseError> {
+    if text.len() > cap {
+        return Err(PhaseError::InputTooLarge {
+            phase,
+            what,
+            len: text.len(),
+            cap,
+        });
+    }
+    if text.trim().is_empty() {
+        let problems = vec![format!("the {what} is empty")];
+        return Err(PhaseError::InvalidInput { phase, problems });
+    }
+    Ok(())
 }
 
 fn text_block(text: String) -> InputBlock {
@@ -462,4 +501,4 @@ fn positional(value: &Value) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

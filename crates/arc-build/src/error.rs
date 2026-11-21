@@ -1,10 +1,10 @@
-//! [`PhaseError`]: why one of B's analysis phases failed.
+//! [`PhaseError`]: why one of B's analysis phases, or a judge J call (D38), failed.
 
 use std::fmt;
 
 use arc_llm::LlmError;
 
-/// One of the four analysis phases of §2.2.1.
+/// One of the four analysis phases of §2.2.1, or the judge J of Phase 5 (D38).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Phase {
     /// Phase 1, input–output isolation.
@@ -15,6 +15,12 @@ pub enum Phase {
     Parameters,
     /// Phase 4, planning.
     Planning,
+    /// Phase 5, the judge committee (§2.2.1 Phase 5, §3.4, D38): `member` is the 0-based
+    /// index of the member whose call failed, `None` when the case was refused before any call.
+    Judge {
+        /// The committee member.
+        member: Option<u8>,
+    },
 }
 
 impl fmt::Display for Phase {
@@ -24,16 +30,18 @@ impl fmt::Display for Phase {
             Phase::Decomposition => "phase 2 (decomposition)",
             Phase::Parameters => "phase 3 (parameters)",
             Phase::Planning => "phase 4 (planning)",
+            Phase::Judge { member: None } => "judge J",
+            Phase::Judge { member: Some(m) } => return write!(f, "judge J (member {m})"),
         })
     }
 }
 
-/// Why a phase failed. Never contains the API key (see [`LlmError`]).
+/// Why a phase (or J, [`Phase::Judge`]) failed; "B" below reads "J" for the judge. Never contains the API key (see [`LlmError`]).
 #[derive(Debug, thiserror::Error)]
 pub enum PhaseError {
     /// The B call failed: budget refusal, run stopped, transport, refusal. Not retried by
     /// the phase (the client already retries transport errors).
-    #[error("{phase}: B call failed: {source}")]
+    #[error("{phase}: model call failed: {source}")]
     Llm {
         /// The phase.
         phase: Phase,
@@ -41,8 +49,8 @@ pub enum PhaseError {
         #[source]
         source: LlmError,
     },
-    /// B's request could not be built from the `Builder` role config.
-    #[error("{phase}: building B's request: {source}")]
+    /// The request could not be built from the role's config.
+    #[error("{phase}: building the request: {source}")]
     Request {
         /// The phase.
         phase: Phase,
@@ -51,13 +59,13 @@ pub enum PhaseError {
         source: arc_llm::ConfigError,
     },
     /// B's reply was cut off at `max_tokens`; not re-asked (it would be cut again).
-    #[error("{phase}: B's reply was truncated at max_tokens")]
+    #[error("{phase}: the reply was truncated at max_tokens")]
     Truncated {
         /// The phase.
         phase: Phase,
     },
     /// B's reply text is over [`crate::BuilderConfig::max_reply_bytes`]; not parsed.
-    #[error("{phase}: B's reply is {len} bytes, over the cap of {cap}")]
+    #[error("{phase}: the reply is {len} bytes, over the cap of {cap}")]
     ReplyTooLarge {
         /// The phase.
         phase: Phase,
@@ -88,7 +96,7 @@ pub enum PhaseError {
         problems: Vec<String>,
     },
     /// Every reply was invalid (`1 + max_format_retries` of them).
-    #[error("{phase}: no valid artifact after {attempts} replies: {}", problems.join("; "))]
+    #[error("{phase}: no valid reply after {attempts} replies: {}", problems.join("; "))]
     Invalid {
         /// The phase.
         phase: Phase,
