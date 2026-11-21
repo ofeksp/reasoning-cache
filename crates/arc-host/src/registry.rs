@@ -57,6 +57,20 @@ impl FunctionRegistry {
         self.inner.resolve(query)
     }
 
+    /// The `min(k, len)` closest registered descriptions to `query` by descending score,
+    /// **ignoring** [`HostConfig::do_min_score`] (D13: for B's reuse check, §2.2.1 Phase 5;
+    /// D41). Embeds `query` once unless the registry is empty or `k` is 0.
+    ///
+    /// # Errors
+    /// [`RegistryError::Embed`] if embedding fails.
+    pub fn search(
+        &self,
+        query: &str,
+        k: usize,
+    ) -> Result<Vec<Resolved<'_, Arc<CacheModule>>>, RegistryError> {
+        self.inner.search(query, k)
+    }
+
     /// The inclusive threshold [`FunctionRegistry::resolve`] applies: the
     /// [`HostConfig::do_min_score`] it was created with. The executor refuses a registry
     /// whose threshold differs from its own config (`ExecError::RegistryThreshold`), so the
