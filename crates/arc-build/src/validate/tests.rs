@@ -414,7 +414,14 @@ fn plan_value_must_be_a_standalone_token() {
         p.functions[1].description = ok.into();
         assert_eq!(plan(&p, &ps, &cfg()), NONE, "{ok}");
     }
-    for bad in ["add 2 counts", "(2)", "2", "greet ann now", "count: 2."] {
+    for bad in [
+        "add 2 counts",
+        "(2)",
+        "2",
+        "greet ann now",
+        "greet ANN now",
+        "count: 2.",
+    ] {
         let mut p = good_plan();
         p.functions[1].description = bad.into();
         assert_eq!(plan(&p, &ps, &cfg()).len(), 1, "{bad}");
