@@ -6,6 +6,7 @@ mod dispatch;
 mod function;
 mod invoke;
 mod isolation;
+mod primitives;
 mod proposals;
 
 use std::collections::BTreeMap;

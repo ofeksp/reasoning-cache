@@ -38,6 +38,38 @@ does not yet quote their exact semantics; the reading below is ours and goes int
 - Time spent inside these imports counts as host time (slice 02's guest-time budget excludes it).
 - Narration is not added automatically; the guest narrates.
 
+### Manager's binding criteria (refined by the lead, M3/04)
+- **Fakes only, no paid path.** This slice ships no real model implementation: only
+  `NoPrimitives` and `FakePrimitives`. The only future real implementation is slice 06's adapter
+  over `arc_llm::LlmClient` (which goes through the budget guard), so the `Primitives` trait is
+  the single path from a guest to a model. Nothing in this slice constructs an HTTP client,
+  reads an API key or depends on `arc-llm`/`reqwest`.
+- **Refusals (D17, fallbacks off).** `PrimitiveError` has distinct variants `Refused` (model
+  refusal) and `Budget` (guard refusal) besides `Llm(msg)`, `Unsupported(msg)` and
+  `InvalidJson(msg)`; they map to WIT `llm("refused")`, `llm("budget")`, `llm(msg)`,
+  `unsupported(msg)`, `invalid-json(msg)`. The host never retries a primitive and has no
+  fallback logic (a refusal is returned once, as is). Doc comment on `Refused` cites D17 and says
+  slice 06 must build its client with fallbacks off. Messages from the implementation are cut to
+  `max_text_bytes` before reaching the guest.
+- **Bounded host-side LLM time.** Primitive time is excluded from the guest-time budget, so it
+  gets its own per-invocation caps, shared by the whole `do` tree like the other counters:
+  `max_primitive_calls` (default 64; every `lm`, `extract`, `invoke-tool` and every
+  `smart-convert` that reaches the model counts; deterministic `convert` does not) and
+  `max_primitive_time` (default 120 s: cumulative wall-clock time spent inside `Primitives`
+  methods). Both are checked **before** each call; once either is exhausted, further calls return
+  `host-error::limit` without calling the implementation. A single in-flight call cannot be
+  pre-empted (sync trait); document that the implementation must bound its own call (slice 06:
+  the client's timeouts), so the worst case is `max_primitive_time` + one call. Zero values are
+  rejected by `HostConfig::validate`. Add both to the D29 row as **uncalibrated**.
+- **Input caps.** Guest-supplied `prompt`, `text`, `description`, tool `name` and `target` are
+  checked against `max_text_bytes` (→ `limit`) and JSON args/values against the existing JSON caps
+  **before** any call to the implementation; model output parsed by the host counts against
+  `max_parsed_json_bytes`.
+- **API shape.** Keep existing `Executor` constructors working (they use `NoPrimitives`); add a
+  way to supply `Arc<dyn Primitives>` (e.g. `Executor::with_primitives`). Do not change the
+  component cache, instantiation or `do` payload handling (handoff M3-03 Next §3 stays for slice
+  05).
+
 ## Acceptance criteria
 - [ ] With `NoPrimitives`, each primitive returns `unsupported` to the guest (no trap).
 - [ ] With `FakePrimitives`, `lm`/`extract`/`smart-convert`/`invoke-tool` round-trip and the fake
@@ -47,12 +79,19 @@ does not yet quote their exact semantics; the reading below is ours and goes int
 - [ ] Oversized or invalid model output → `invalid-json`/truncation; deeply nested model JSON is
       rejected; nothing panics.
 - [ ] A fake that sleeps longer than `guest_time_budget` does not time the guest out.
-- [ ] No dependency on `arc-llm` in this slice.
+- [ ] No dependency on `arc-llm` in this slice; no code path that can reach a network or API key.
+- [ ] `Refused`/`Budget` reach the guest as `llm("refused")`/`llm("budget")` (no trap), called
+      exactly once (fake call count: no retry).
+- [ ] `max_primitive_calls` and `max_primitive_time` return `limit` once exhausted, without
+      calling the implementation; shared across a nested `do`; zeros rejected by `validate`;
+      D29 updated (uncalibrated).
+- [ ] Oversized guest inputs (prompt, text, description, name, target) → `limit`, fake not called.
 - [ ] Doc comments cite §2.1 and D26 (primitive semantics).
 
 ## Tests to add first
-Guest `use-primitives` exercising all five. `arc-host::tests::primitives_*` per criterion;
-`arc-host::convert::tests::table`.
+Guest `use-primitives` exercising all five. `arc-host::tests::primitives_*` per criterion
+(including `primitives_refused_*`, `primitives_call_cap_*`, `primitives_time_cap_*`,
+`primitives_caps_shared_across_do`, `primitives_input_caps_*`); `arc-host::convert::tests::table`.
 
 ## Out of scope
 - The `arc-llm` adapter (slice 06). Real tools. Choosing prompts for `extract`/`smart-convert`
