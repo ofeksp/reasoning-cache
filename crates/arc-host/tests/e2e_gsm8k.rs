@@ -18,7 +18,8 @@
     clippy::unwrap_used,
     clippy::panic,
     clippy::cast_precision_loss,
-    clippy::too_many_lines
+    clippy::too_many_lines,
+    clippy::needless_pass_by_value
 )]
 
 use std::path::{Path, PathBuf};
@@ -148,13 +149,17 @@ impl Gsm8k {
     /// Calls the cache by [`QUERY`] with `(morning, fraction)` and checks that the caller's
     /// context is unchanged afterwards (D31).
     fn solve(&self, caller: &mut Caller, morning: Value, fraction: Value) -> Invocation {
-        let payload = outputs(&[(MORNING_KEY, morning), (FRACTION_KEY, fraction)]);
+        let payload = outputs(&[
+            (MORNING_KEY, morning.clone()),
+            (FRACTION_KEY, fraction.clone()),
+        ]);
         let result = self
             .exec
             .call(&mut caller.ctx, &self.registry, QUERY, &payload);
         caller.check();
         let inv = result.unwrap();
         assert_exercised(&inv.stats);
+        assert_byte_stats(&inv, &morning, &fraction);
         inv
     }
 }
@@ -235,6 +240,80 @@ fn assert_exercised(stats: &InvocationStats) {
     ] {
         assert!(used > 0, "{what} is 0: {stats:?}");
     }
+}
+
+/// Every text the run hands the embedder, from the guest sources: the two `do` descriptions,
+/// the four callee payload keys, the six context loads, the two `outputs` loads and the three
+/// newly stored descriptions (17 embedder calls).
+const EMBEDDED: [&str; 17] = [
+    "multiply a number by a fraction",
+    "add the two quantities together",
+    "quantity to multiply",
+    "fraction to multiply by",
+    "first quantity to add",
+    "second quantity to add",
+    "apples picked in the morning",
+    "fraction picked in the afternoon relative to the morning",
+    "the quantity to multiply",
+    "the fraction to multiply by",
+    "the first quantity to add",
+    "the second quantity to add",
+    "the product",
+    "the sum",
+    "the product",
+    "the sum",
+    "total apples picked",
+];
+
+/// The byte stats that follow from the inputs exactly, and tight ranges for the rest.
+fn assert_byte_stats(inv: &Invocation, morning: &Value, fraction: &Value) {
+    let stats = &inv.stats;
+    let text = |v: &Value| v.to_string().len();
+    let total = total(inv).clone();
+    let afternoon = json!(total.as_i64().unwrap() - morning.as_i64().unwrap());
+    // Narration: each entry's text plus the description it is labelled with (D29).
+    let narrated: usize = inv
+        .narration
+        .iter()
+        .map(|n| n.text.len() + n.function.len())
+        .sum();
+    assert_eq!(stats.narration_bytes, narrated);
+    let embedded: usize = EMBEDDED.iter().map(|t| t.len()).sum();
+    assert_eq!(stats.embed_bytes, embedded);
+    assert_eq!(stats.embed_calls, EMBEDDED.len());
+    // Returned JSON: the entry loads (morning, fraction), multiply loads the same two, add
+    // loads (morning, afternoon), and the entry's two `outputs` loads (afternoon, total).
+    assert_eq!(
+        stats.returned_bytes,
+        2 * text(morning)
+            + 2 * text(fraction)
+            + text(morning)
+            + 2 * text(&afternoon)
+            + text(&total)
+    );
+    // Parsed JSON: two `do` payloads (two numbers each, keys and punctuation) and three
+    // stored numbers.
+    let stored_values = text(&afternoon) + text(&afternoon) + text(&total);
+    let payload_numbers = text(morning) + text(fraction) + text(morning) + text(&afternoon);
+    let keys = "quantity to multiply".len()
+        + "fraction to multiply by".len()
+        + "first quantity to add".len()
+        + "second quantity to add".len();
+    // Each payload is `{"k1":v1,"k2":v2}`: 9 bytes of punctuation.
+    assert_eq!(
+        stats.parsed_json_bytes,
+        stored_values + payload_numbers + keys + 2 * 9
+    );
+    // Peak stored bytes: at most everything stored plus both payloads, at least the largest
+    // single entry.
+    let stored =
+        "the product".len() + "the sum".len() + "total apples picked".len() + stored_values;
+    let payloads = payload_numbers + keys + 2 * 9;
+    assert!(
+        stats.peak_stored_bytes >= "total apples picked".len() + text(&total)
+            && stats.peak_stored_bytes <= stored + payloads,
+        "{stats:?}"
+    );
 }
 
 fn total(inv: &Invocation) -> &Value {

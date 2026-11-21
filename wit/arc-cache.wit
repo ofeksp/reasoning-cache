@@ -7,7 +7,13 @@ interface host {
   type json = string;
   record loaded { description: string, value: json, score: f32 }
   variant host-error {
-    not-found(string), invalid-json(string), limit(string),
+    not-found(string), invalid-json(string),
+    /// A per-invocation limit (D29) refused the call. The budget for JSON returned to the
+    /// guest (`max_returned_bytes`) is special: once one JSON return is refused, the budget is
+    /// used up for the rest of the invocation, for the whole `do` tree. Every later `load`
+    /// (callee payload loads included), `outputs` read, `convert`/`smart-convert`/`extract`/
+    /// `invoke-tool` result and `lm` call then gets `limit` as well.
+    limit(string),
     callee-failed(string), unsupported(string), llm(string),
   }
   /// Outputs of a `do` call, kept with their embeddings (D27). Every method that returns JSON

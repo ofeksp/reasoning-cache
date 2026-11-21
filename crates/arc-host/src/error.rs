@@ -43,7 +43,10 @@ pub enum HostError {
     /// core module, or it lowers a function it lifts itself. `do` relies on that count to
     /// refuse a callee recoverably, so such components are not accepted. `build_function`
     /// never produces one.
-    #[error("component structure the host cannot count (nested component or adapter)")]
+    #[error(
+        "component structure the host cannot count (nested component, imported core module or \
+         lift-then-lower adapter)"
+    )]
     UncountableComponent,
     /// A file-system operation of the host failed. Embeds the host path.
     #[error("i/o error at {}", path.display())]
@@ -167,10 +170,10 @@ pub enum ExecError {
     Trap(String),
     /// The component could not be linked or instantiated against this host: it imports a host
     /// function with the wrong type, declares something other than functions, resources and
-    /// types under an allowed WASI interface, or exceeds `HostConfig::max_instances` /
-    /// `max_memories` / `max_tables` while instantiating (the entry function; a `do` callee
-    /// only when the host could not count its footprint in advance, otherwise it gets
-    /// `host-error::limit`), or fails to instantiate for another untyped reason. Embeds
+    /// types under an allowed WASI interface, the entry function exceeds
+    /// `HostConfig::max_instances` / `max_memories` / `max_tables` while instantiating (a `do`
+    /// callee that would exceed them gets `host-error::limit` instead, from the host's exact
+    /// count), or instantiation fails for another reason without a typed trap. Embeds
     /// `wasmtime`'s message, capped at 256 bytes (it can quote import names from the component).
     #[error("cannot instantiate the component: {0}")]
     Instantiate(String),

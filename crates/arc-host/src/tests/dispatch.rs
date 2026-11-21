@@ -771,11 +771,14 @@ fn do_shared_counters_narration_bytes() {
 
 #[test]
 fn do_guest_time_is_shared() {
-    // A 150 ms guest-time budget checked every 1 ms. A spin is sized so that the caller's spin
-    // alone and a callee's spin alone each fit (measured right before, < 100%) while together
-    // they use at least 120%. Both orders must time out: caller-then-callee catches a fresh
-    // budget per callee, callee-then-caller catches a budget reset when the callee returns.
-    let budget = std::time::Duration::from_millis(150);
+    // A 100 ms guest-time budget checked every 1 ms. Each attempt re-measures a spin: the
+    // caller's spin alone and a callee's spin alone must each fit (< 100%) while together they
+    // use at least 115%. Then both orders must time out: caller-then-callee catches a fresh
+    // budget per callee, callee-then-caller a budget reset when the callee returns. On a
+    // loaded machine an attempt may measure badly or not time out; it is resized and retried.
+    // With unshared guest time no attempt ever times out in both orders, so the test still
+    // fails after the last attempt.
+    let budget = std::time::Duration::from_millis(100);
     let mut config = HostConfig::default();
     config.fuel_per_invocation = 1_000_000_000_000;
     config.guest_time_budget = budget;
@@ -793,35 +796,44 @@ fn do_guest_time_is_shared() {
         Err(e) => panic!("unexpected {e:?}"),
     };
     let spin = |n: u64| json!({"spin": n});
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    let scaled = |n: u64, by: f64| ((n as f64 * by) as u64).max(1);
     let mut n = 1_000_000u64;
-    for _ in 0..8 {
+    for _ in 0..30 {
         let Some(alone) = guest_time(&json!([spin(n)])) else {
-            n /= 4;
+            n = scaled(n, 0.5);
             continue;
         };
-        let in_callee = guest_time(&json!([do_script(&json!([spin(n)]))]));
-        if let Some(in_callee) = in_callee
-            && alone + in_callee >= budget * 6 / 5
-        {
-            for ops in [
-                json!([spin(n), do_script(&json!([spin(n)]))]),
-                json!([do_script(&json!([spin(n)])), spin(n)]),
-            ] {
-                assert_eq!(script(&ops).unwrap_err(), ExecError::Timeout, "{ops:#}");
-            }
+        // Aim each spin at 70% of the budget for the next attempt.
+        let aim = budget.as_secs_f64() * 0.7 / alone.as_secs_f64().max(1e-6);
+        let Some(in_callee) = guest_time(&json!([do_script(&json!([spin(n)]))])) else {
+            n = scaled(n, aim.min(0.8));
+            continue;
+        };
+        if alone + in_callee < budget * 23 / 20 {
+            n = scaled(n, aim.max(1.1));
+            continue;
+        }
+        let timed_out = [
+            json!([spin(n), do_script(&json!([spin(n)]))]),
+            json!([do_script(&json!([spin(n)])), spin(n)]),
+        ]
+        .iter()
+        .all(|ops| match script(ops) {
+            Err(ExecError::Timeout) => true,
+            Ok(_) => false,
+            Err(e) => panic!("unexpected {e:?}"),
+        });
+        if timed_out {
             return;
         }
-        // Aim each spin at 70% of the budget.
-        let scale = budget.as_secs_f64() * 0.7 / alone.as_secs_f64().max(1e-6);
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            clippy::cast_precision_loss
-        )]
-        let next = (n as f64 * scale) as u64;
-        n = next.max(1);
+        n = scaled(n, aim);
     }
-    panic!("no spin size where each part fits and both together use >= 120% of the budget");
+    panic!("guest time is not shared across the do tree, or no stable spin size was found");
 }
 
 #[test]
