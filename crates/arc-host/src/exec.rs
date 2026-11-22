@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use arc_core::{Context, ContextError, Layer, Outputs};
+use arc_core::{Context, ContextError, Layer, Outputs, Value};
 use wasmtime::component::types::ComponentItem;
 use wasmtime::component::{HasSelf, Linker, ResourceType};
 use wasmtime::{Engine, Store, Trap, UpdateDeadline};
@@ -27,7 +27,7 @@ use crate::error::cap_name;
 use crate::imports::TestHooks;
 use crate::imports::{
     Abort, ENTRY_FUNCTION, GuestTimeout, HostFault, HostState, LimitExceeded, NarrationEntry,
-    WasiStubCalled, truncate_text,
+    WasiStubCalled, entries_json_within, truncate_text,
 };
 use crate::module::{HOST_INTERFACE, import_allowed};
 use crate::{
@@ -226,7 +226,8 @@ impl Executor {
     /// # Errors
     /// [`ExecError::DescriptionTooLong`] (checked before embedding) and
     /// [`ExecError::RegistryThreshold`] are caller errors found before anything runs;
-    /// [`ExecError::NotFound`] if nothing scores at least `HostConfig::do_min_score`;
+    /// [`ExecError::NotFound`] if nothing scores at least `HostConfig::do_min_score` (within
+    /// `arc_core::SCORE_TOLERANCE`, D49);
     /// [`ExecError::Host`] if embedding the description fails; otherwise as
     /// [`Executor::invoke_named`].
     pub fn call(
@@ -274,9 +275,12 @@ impl Executor {
     /// [`ExecError::OutOfFuel`], [`ExecError::Timeout`], [`ExecError::ResourceLimit`] or
     /// [`ExecError::Trap`] if the guest trapped; [`ExecError::Instantiate`] if the component
     /// does not link against this host; [`ExecError::Host`] for a host-side fault.
-    /// [`ExecError::WrongEngine`] and [`ExecError::DescriptionTooLong`] (over
-    /// `HostConfig::max_text_bytes`, since every narration entry carries it) are caller errors
-    /// found before anything runs.
+    /// [`ExecError::WrongEngine`], [`ExecError::DescriptionTooLong`] (over
+    /// `HostConfig::max_text_bytes`, since every narration entry carries it),
+    /// [`ExecError::EmbeddingMemory`] and then [`ExecError::EntryPayload`] (a `payload` a
+    /// guest's `do` could not carry, D51) are caller errors found before anything runs: the
+    /// embedder is not called and `ctx` is untouched. An admitted payload's keys count against
+    /// `HostConfig::max_embed_calls` and `max_embed_bytes`, as a `do` payload's do.
     ///
     /// If restoring `ctx` fails (a broken invariant), that is [`ExecError::Host`] even when the
     /// guest also failed: the message then carries both errors, and `ctx` may still hold the
@@ -295,6 +299,7 @@ impl Executor {
         }
         self.check_description(description)?;
         self.check_registry(registry)?;
+        let (keys, key_bytes) = self.admit(ctx, payload)?;
         let pre = self.pres.get(engine, module)?;
         // A placeholder that stands in the caller's slot while its `Context` is inside the
         // store (`Store<T>` needs `T: 'static`). It has an empty root layer and is never used.
@@ -302,7 +307,6 @@ impl Executor {
             Context::new(Arc::clone(ctx.embedder()), ctx.config()).map_err(|e| host_fault(&e))?;
         let frame = ctx.enter(payload).map_err(|e| host_fault(&e))?;
         let original = std::mem::replace(ctx, placeholder);
-        #[cfg_attr(not(test), expect(unused_mut, reason = "test hooks only"))]
         let mut state = HostState::new(
             original,
             frame,
@@ -312,6 +316,7 @@ impl Executor {
             description,
             self.config(),
         );
+        state.count_entry_keys(keys, key_bytes);
         #[cfg(test)]
         {
             state.hooks = self.hooks.clone();
@@ -367,6 +372,52 @@ impl Executor {
         Ok(())
     }
 
+    /// The checks on the caller's context and entry payload before anything runs (D51): the
+    /// embedding memory cap first, then the `do` payload rules of D29 (nesting, JSON size, key
+    /// length, key count and key bytes against the embed budgets). Returns the key count and
+    /// key bytes, which the invocation's embed budgets are then charged with.
+    fn admit(&self, ctx: &Context, payload: &Outputs) -> Result<(usize, usize), ExecError> {
+        let c = self.config();
+        let (dim, max_embed_calls) = (ctx.embedder().dim(), c.max_embed_calls);
+        let bytes = dim.saturating_mul(max_embed_calls).saturating_mul(4);
+        if bytes > c.max_embedding_memory_bytes {
+            let max = c.max_embedding_memory_bytes;
+            return Err(ExecError::EmbeddingMemory {
+                dim,
+                max_embed_calls,
+                bytes,
+                max,
+            });
+        }
+        let refuse = |limit, size, max| Err(ExecError::EntryPayload { limit, size, max });
+        payload_shape(payload, c.max_json_depth, c.max_json_bytes)?;
+        let entries = payload.iter().map(|(k, v)| (k.as_str(), v));
+        if entries_json_within(entries, c.max_json_bytes).is_err() {
+            return refuse(
+                "max_json_bytes",
+                c.max_json_bytes.saturating_add(1),
+                c.max_json_bytes,
+            );
+        }
+        if let Some(len) = payload
+            .keys()
+            .map(String::len)
+            .find(|&n| n > c.max_text_bytes)
+        {
+            return refuse("max_text_bytes", len, c.max_text_bytes);
+        }
+        if payload.len() > max_embed_calls {
+            return refuse("max_embed_calls", payload.len(), max_embed_calls);
+        }
+        let key_bytes = payload
+            .keys()
+            .fold(0usize, |n, k| n.saturating_add(k.len()));
+        if key_bytes > c.max_embed_bytes {
+            return refuse("max_embed_bytes", key_bytes, c.max_embed_bytes);
+        }
+        Ok((payload.len(), key_bytes))
+    }
+
     /// `HostConfig::do_min_score` is the single source of truth for the `do` threshold (D13,
     /// D29): [`FunctionRegistry::new`] takes it from the config, and the executor refuses a
     /// registry built with another value.
@@ -383,6 +434,39 @@ impl Executor {
             Err(ExecError::RegistryThreshold)
         }
     }
+}
+
+/// Refuses an entry payload nested deeper than `max_depth` (the object is level 1, as `do`
+/// counts JSON text) or holding more than `max_values` values, which cannot fit in that many
+/// JSON bytes (each takes at least one). Iterative and never descends past `max_depth`, so a
+/// value nested far deeper than `serde_json`'s own limit is refused without recursion (D51).
+fn payload_shape(payload: &Outputs, max_depth: usize, max_values: usize) -> Result<(), ExecError> {
+    let refuse = |limit, size, max| Err(ExecError::EntryPayload { limit, size, max });
+    let mut values = payload.len();
+    if values > max_values {
+        return refuse("max_json_bytes", values, max_values);
+    }
+    let mut stack: Vec<(&Value, usize)> = payload.values().map(|v| (v, 2)).collect();
+    while let Some((value, level)) = stack.pop() {
+        let len = match value {
+            Value::Array(items) => items.len(),
+            Value::Object(map) => map.len(),
+            _ => continue,
+        };
+        if level > max_depth {
+            return refuse("max_json_depth", level, max_depth);
+        }
+        values = values.saturating_add(len);
+        if values > max_values {
+            return refuse("max_json_bytes", values, max_values);
+        }
+        match value {
+            Value::Array(items) => stack.extend(items.iter().map(|v| (v, level + 1))),
+            Value::Object(map) => stack.extend(map.values().map(|v| (v, level + 1))),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 impl Drop for Executor {

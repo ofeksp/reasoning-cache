@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arc_core::{Context, Frame, Layer, Value};
+use arc_core::{Context, Frame, Layer, LoadHit, Value};
 use wasmtime::component::Resource;
 use wasmtime::{ResourceLimiter, StoreLimits, StoreLimitsBuilder};
 
@@ -539,6 +539,14 @@ impl HostState {
         Ok(())
     }
 
+    /// Charges the entry payload's `keys` keys of `bytes` bytes, admitted by the executor
+    /// within the limits, to `max_embed_calls` and `max_embed_bytes`, as a `do` payload's keys
+    /// are charged for its callee (D51).
+    pub(crate) fn count_entry_keys(&mut self, keys: usize, bytes: usize) {
+        self.embed_calls = self.embed_calls.saturating_add(keys);
+        self.embed_bytes = self.embed_bytes.saturating_add(bytes);
+    }
+
     /// Counts embedding `text` against `max_embed_calls` and `max_embed_bytes` (D29), or
     /// refuses it.
     pub(crate) fn charge_embed(&mut self, text: &str) -> Result<(), WitError> {
@@ -721,13 +729,26 @@ pub(crate) fn json_within(value: &Value, max: usize) -> Result<String, usize> {
     within(max, |out| serde_json::to_writer(out, value))
 }
 
-/// `layer` as one JSON object (descriptions in the layer's order) if it fits in `max` bytes,
-/// like [`json_within`].
-fn layer_json_within(layer: &Layer, max: usize) -> Result<String, usize> {
+/// A `load` hit for the guest if its description's raw bytes plus its value's JSON fit in
+/// `room` (D51): the description copied and the value serialised. Otherwise `Err` with the
+/// value bytes written when serialisation stopped, 0 if the description alone does not fit (the
+/// value is then not serialised at all).
+fn hit_within(hit: &LoadHit<'_>, room: usize) -> Result<(String, String), usize> {
+    let rest = room.checked_sub(hit.description.len()).ok_or(0usize)?;
+    let value = json_within(hit.value, rest)?;
+    Ok((hit.description.to_owned(), value))
+}
+
+/// `entries` as one JSON object (in their order) if it fits in `max` bytes, like
+/// [`json_within`]: an `outputs` layer, or an entry payload (D51).
+pub(crate) fn entries_json_within<'a>(
+    entries: impl Iterator<Item = (&'a str, &'a Value)>,
+    max: usize,
+) -> Result<String, usize> {
     use std::io::Write as _;
     within(max, |out| {
         out.write_all(b"{").map_err(serde_json::Error::io)?;
-        for (i, (description, value)) in layer.iter().enumerate() {
+        for (i, (description, value)) in entries.enumerate() {
             if i > 0 {
                 out.write_all(b",").map_err(serde_json::Error::io)?;
             }
@@ -788,21 +809,15 @@ impl Host for HostState {
             {
                 return Ok(Err(e));
             }
-            let Some(hit) = s.ctx.load(&query).map_err(|e| fault("load", e))? else {
+            // Borrowed, never copied (D51): the hit is serialised within the remaining budget,
+            // so a refused value stops there instead of being copied or serialised whole.
+            let room = s.returned_room();
+            let found = s.ctx.load_ref(&query).map_err(|e| fault("load", e))?;
+            let Some((_, hit)) = found else {
                 return Ok(Ok(None));
             };
-            // The entry's size is not cached in a context layer: `json_out` serialises within
-            // the remaining budget, so a refused value stops there instead of being serialised
-            // whole.
-            let value = match s.json_out(&hit.value) {
-                Ok(value) => value,
-                Err(e) => return Ok(Err(e)),
-            };
-            Ok(Ok(Some(Loaded {
-                description: hit.description,
-                value,
-                score: hit.score,
-            })))
+            let (serialised, score) = (hit_within(&hit, room), hit.score);
+            Ok(s.returned_hit(serialised, score).map(Some))
         })
     }
 
@@ -904,16 +919,19 @@ impl Host for HostState {
         Ok(self.timed(|s| {
             s.charge_args(&[&prompt])?;
             s.text_limit("prompt", &prompt)?;
-            let text = s.call_primitive(|p| p.lm(&prompt))?;
+            let text = s.call_primitive(false, |p| p.lm(&prompt))?;
             let text = truncate_text(text, s.config.max_text_bytes);
-            s.charge_returned(text.len()).map_err(|_| {
-                WitError::Limit(format!(
+            let max = s.config.max_returned_bytes;
+            if s.charge_returned(text.len()).is_err() {
+                // As for a refused value (`returned`): the budget is used up, so the next
+                // primitive is refused before it is called (D51).
+                s.returned_bytes = max;
+                return Err(WitError::Limit(format!(
                     "this invocation would return {} more bytes of lm text, over the \
-                     returned-bytes limit of {}",
-                    text.len(),
-                    s.config.max_returned_bytes
-                ))
-            })?;
+                     returned-bytes limit of {max}",
+                    text.len()
+                )));
+            }
             Ok(text)
         }))
     }
@@ -929,7 +947,7 @@ impl Host for HostState {
             s.charge_args(&[&text, &description])?;
             s.text_limit("text", &text)?;
             s.text_limit("description", &description)?;
-            let out = s.call_primitive(|p| p.extract(&text, &description))?;
+            let out = s.call_primitive(true, |p| p.extract(&text, &description))?;
             let value = s.model_value(&out)?;
             s.json_out(&value)
         }))
@@ -976,7 +994,7 @@ impl Host for HostState {
             if let Ok(converted) = convert(&value, &target, s.config.convert_percent_as_fraction) {
                 return s.json_out(&converted);
             }
-            let out = s.call_primitive(|p| p.smart_convert_fallback(&value, &target))?;
+            let out = s.call_primitive(true, |p| p.smart_convert_fallback(&value, &target))?;
             let answer = s.model_value(&out)?;
             let answer = match convert(&answer, &target, s.config.convert_percent_as_fraction) {
                 Ok(typed) => typed,
@@ -1003,7 +1021,7 @@ impl Host for HostState {
             s.charge_args(&[&name, &args])?;
             s.text_limit("tool name", &name)?;
             let args = s.guest_json(&args)?;
-            let out = s.call_primitive(|p| p.invoke_tool(&name, &args))?;
+            let out = s.call_primitive(true, |p| p.invoke_tool(&name, &args))?;
             let value = s.model_value(&out)?;
             s.json_out(&value)
         }))
@@ -1014,12 +1032,15 @@ impl Host for HostState {
 impl HostState {
     /// Runs one [`Primitives`] call within `max_primitive_calls` and `max_primitive_time`
     /// (D29), both checked **before** the call and shared by the whole `do` tree; once either
-    /// is used up the guest gets `limit` and the implementation is not called. So is an
-    /// exhausted `max_returned_bytes`: the result could not be returned, so no (paid) call is
-    /// made for it. A call in flight
-    /// is not pre-empted. Never retries: an error is returned once, as is (D17, D31).
+    /// is used up the guest gets `limit` and the implementation is not called. So it is once
+    /// `max_returned_bytes` is used up, and, for a primitive whose reply is JSON (`json_reply`:
+    /// `extract`, `smart-convert`'s model half, `invoke-tool`), once `max_parsed_json_bytes` is
+    /// (D51): the result could not be returned or parsed, so no (paid) call is made for it. A
+    /// reply refused by either budget uses it up, so the next call is refused here. A call in
+    /// flight is not pre-empted. Never retries: an error is returned once, as is (D17, D31).
     fn call_primitive<R>(
         &mut self,
+        json_reply: bool,
         call: impl FnOnce(&dyn Primitives) -> Result<R, PrimitiveError>,
     ) -> Result<R, WitError> {
         let max_calls = self.config.max_primitive_calls;
@@ -1041,6 +1062,12 @@ impl HostState {
                 "this invocation returned {max_returned} bytes, the limit"
             )));
         }
+        let max_parsed = self.config.max_parsed_json_bytes;
+        if json_reply && self.parsed_bytes >= max_parsed {
+            return Err(WitError::Limit(format!(
+                "this invocation parsed {max_parsed} JSON bytes, the limit"
+            )));
+        }
         self.primitive_calls += 1;
         let primitives = Arc::clone(&self.primitives);
         let start = Instant::now();
@@ -1060,7 +1087,8 @@ impl HostState {
 
     /// Validates a model's or tool's JSON output, which is untrusted: over `max_json_bytes` or
     /// `max_json_depth`, or not JSON, it is `invalid-json`. Parsing is charged to
-    /// `max_parsed_json_bytes` (D29); the guest gets the value re-serialised ([`Self::json_out`]).
+    /// `max_parsed_json_bytes` (D29); a reply that budget refuses uses it up (D51). The guest
+    /// gets the value re-serialised ([`Self::json_out`]).
     fn model_value(&mut self, text: &str) -> Result<Value, WitError> {
         let max = self.config.max_json_bytes;
         if text.len() > max {
@@ -1069,7 +1097,9 @@ impl HostState {
                 text.len()
             )));
         }
-        self.charge_parse(text.len())?;
+        self.charge_parse(text.len()).inspect_err(|_| {
+            self.parsed_bytes = self.config.max_parsed_json_bytes;
+        })?;
         parse_json(text, &self.config).map_err(|e| match e {
             WitError::Limit(msg) => WitError::InvalidJson(format!("model output: {msg}")),
             other => other,
@@ -1114,6 +1144,28 @@ impl HostState {
         self.charge_returned(text.len())?;
         Ok(text)
     }
+
+    /// A `load` or `outputs.load` hit from [`hit_within`]: description and value charged
+    /// together to `max_returned_bytes` (D51), or refused like a value over the budget, which
+    /// uses the budget up ([`Self::returned`]).
+    fn returned_hit(
+        &mut self,
+        hit: Result<(String, String), usize>,
+        score: f32,
+    ) -> Result<Loaded, WitError> {
+        let (description, serialised) = match hit {
+            Ok((description, value)) => (description, Ok(value)),
+            Err(written) => (String::new(), Err(written)),
+        };
+        let value = self.returned(serialised)?;
+        // Fits: `hit_within` serialised the value within the room left by the description.
+        self.charge_returned(description.len())?;
+        Ok(Loaded {
+            description,
+            value,
+            score,
+        })
+    }
 }
 
 /// The `outputs` resource (§2.1, Figure 2; D27): a `do` callee's written set with its
@@ -1143,7 +1195,7 @@ impl HostOutputs for HostState {
             let q = embedder
                 .embed_one(&query)
                 .map_err(|e| fault("outputs.load", e))?;
-            let min_score = s.ctx.config().load_min_score;
+            let (min_score, room) = (s.ctx.config().load_min_score, s.returned_room());
             let slot = s.outputs_slot(&self_)?;
             let Some(hit) = slot
                 .layer
@@ -1152,34 +1204,24 @@ impl HostOutputs for HostState {
             else {
                 return Ok(Ok(None));
             };
-            let (description, score) = (hit.description.to_owned(), hit.score);
-            let room = s.returned_room();
-            let serialised = slot
-                .layer
-                .get_exact(&description)
-                .map(|v| json_within(v, room))
-                .ok_or_else(|| fault("outputs.load", "entry missing"))?;
-            let value = match s.returned(serialised) {
-                Ok(value) => value,
-                Err(e) => return Ok(Err(e)),
-            };
-            Ok(Ok(Some(Loaded {
-                description,
-                value,
-                score,
-            })))
+            let (serialised, score) = (hit_within(&hit, room), hit.score);
+            Ok(s.returned_hit(serialised, score).map(Some))
         })
     }
 
-    /// The value stored under exactly `description`, as JSON text; no embedding. Serialised
-    /// within the remaining `max_returned_bytes` and charged to it.
+    /// The value stored under exactly `description`, as JSON text; no embedding. A description
+    /// over `max_text_bytes` is `limit`, as for `load` and `store` (D51). Serialised within the
+    /// remaining `max_returned_bytes` and charged to it.
     fn get(
         &mut self,
         self_: Resource<OutputsRep>,
         description: String,
     ) -> wasmtime::Result<Result<Option<String>, WitError>> {
         self.timed(|s| {
-            if let Err(e) = s.charge_args(&[&description]) {
+            if let Err(e) = s
+                .charge_args(&[&description])
+                .and_then(|()| s.text_limit("description", &description))
+            {
                 return Ok(Err(e));
             }
             let room = s.returned_room();
@@ -1203,7 +1245,7 @@ impl HostOutputs for HostState {
     ) -> wasmtime::Result<Result<String, WitError>> {
         self.timed(|s| {
             let room = s.returned_room();
-            let serialised = layer_json_within(&s.outputs_slot(&self_)?.layer, room);
+            let serialised = entries_json_within(s.outputs_slot(&self_)?.layer.iter(), room);
             Ok(s.returned(serialised))
         })
     }

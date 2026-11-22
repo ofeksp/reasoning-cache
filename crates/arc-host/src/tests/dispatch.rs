@@ -420,10 +420,11 @@ fn call_with_an_unknown_description_is_not_found() {
 
 #[test]
 fn do_shared_counters_embed_calls() {
-    // Caller: its script load + 4 loads = 5. Callee alone: 1 + 4 = 5. Together: 5, then
-    // resolve 6, payload key 7, the callee's script load 8, its loads 9 and 10, then refused.
+    // Caller: its entry payload key (charged since M4/13, D51) + its script load + 4 loads = 6.
+    // Callee alone: 1 + 1 + 4 = 6. Together: 6, then resolve 7, payload key 8, the callee's
+    // script load 9, its loads 10 and 11, then refused.
     let mut config = HostConfig::default();
-    config.max_embed_calls = 10;
+    config.max_embed_calls = 11;
     let loads = json!({"repeat": [4, {"load": "x"}]});
     assert_shared(
         &config,
@@ -437,10 +438,10 @@ fn do_shared_counters_embed_calls() {
 #[test]
 fn do_shared_counters_fanout_hits_the_embed_cap_on_time() {
     // Each `do` costs M = 5 embedder calls: resolve, the payload key, the callee's script
-    // load and its two loads. The entry script's own load is 1, so with a cap of 1 + 5 * 10 + 2
-    // the 11th `do` (rep 10) is refused inside the callee, not later.
+    // load and its two loads. The entry payload key and the entry script's own load are 2, so
+    // with a cap of 2 + 5 * 10 + 2 the 11th `do` (rep 10) is refused inside the callee, not later.
     let mut config = HostConfig::default();
-    config.max_embed_calls = 1 + 5 * 10 + 2;
+    config.max_embed_calls = 2 + 5 * 10 + 2;
     let f = script_fixture(&config);
     let callee = json!([{"load": "x"}, {"load": "y"}]);
     let msg = guest_err(f.script(&json!([{"repeat": [1000, do_script(&callee)]}])));
@@ -452,8 +453,9 @@ fn do_shared_counters_fanout_hits_the_embed_cap_on_time() {
 
 #[test]
 fn do_resolve_counts_as_an_embedder_call() {
-    // Cap 1: the entry script's load uses it, so `do` is refused at resolve. Cap 2: resolve
-    // passes (one more embedder call) and the payload key's embedding is refused.
+    // Cap 2: the entry payload key and the entry script's load use it, so `do` is refused at
+    // resolve. Cap 3: resolve passes (one more embedder call) and the payload key's embedding
+    // is refused.
     let calls = |cap: usize| {
         let mut config = HostConfig::default();
         config.max_embed_calls = cap;
@@ -465,7 +467,7 @@ fn do_resolve_counts_as_an_embedder_call() {
         );
         f.embedder.calls.load(Ordering::SeqCst) - before
     };
-    assert_eq!(calls(2) - calls(1), 1);
+    assert_eq!(calls(3) - calls(2), 1);
 }
 
 #[test]
@@ -1157,36 +1159,38 @@ fn import_arg_bytes_shared_across_do_tree() {
 
 #[test]
 fn embed_bytes_shared_across_do_tree() {
-    // Embedded: the entry's load "the script" (10) and two 100-byte queries; `do`'s
-    // description (12) and payload key (10); the callee's load (10) and two queries.
+    // Embedded: the entry payload key "the script" (10, since M4/13), the entry's load "the
+    // script" (10) and two 100-byte queries; `do`'s description (12) and payload key (10); the
+    // callee's load (10) and two queries.
     let loads = json!({"repeat": [2, {"load": "y".repeat(100)}]});
     let ops = json!([loads, do_script(&json!([loads]))]);
-    let total = 10 + 200 + SCRIPT.len() + 10 + 10 + 200;
+    let total = 10 + 10 + 200 + SCRIPT.len() + 10 + 10 + 200;
     assert_exact(embed_cap, total, &ops, "op 1: callee-failed(op 0.1: limit)");
 }
 
 #[test]
 fn embed_bytes_count_every_payload_key() {
-    // The entry's load (10), `do`'s description (12), all three payload keys (10 + 5 + 5),
-    // the callee's load (10). One byte less refuses the callee's load, the last embedding;
-    // charging only one payload key would leave room for it.
+    // The entry payload key (10, since M4/13), the entry's load (10), `do`'s description (12),
+    // all three payload keys (10 + 5 + 5), the callee's load (10). One byte less refuses the
+    // callee's load, the last embedding; charging only one payload key would leave room for it.
     let ops = json!([{"do": [SCRIPT, {"the script": [], "a key": 1, "b key": 2}]}]);
     assert_exact(
         embed_cap,
-        10 + 12 + 20 + 10,
+        10 + 10 + 12 + 20 + 10,
         &ops,
-        "op 0: callee-failed(host error: limit exceeded: this invocation would embed 52 bytes \
-         of text, limit is 51)",
+        "op 0: callee-failed(host error: limit exceeded: this invocation would embed 62 bytes \
+         of text, limit is 61)",
     );
 }
 
 #[test]
 fn embed_bytes_count_outputs_load_queries() {
-    // The entry's load (10), `do` (12 + 10), the callee's load (10), the `outputs.load` query
-    // (50), then the caller stores "missed: <query>" (58), a new description.
+    // The entry payload key (10), the entry's load (10), `do` (12 + 10), the callee's load
+    // (10), the `outputs.load` query (50), then the caller stores "missed: <query>" (58), a new
+    // description.
     let query = "q".repeat(50);
     let ops = json!([do_script(&json!([])), {"outputs_load": [0, query]}]);
-    assert_exact(embed_cap, 10 + 22 + 10 + 50 + 58, &ops, "op 1: limit");
+    assert_exact(embed_cap, 10 + 10 + 22 + 10 + 50 + 58, &ops, "op 1: limit");
 }
 
 #[test]

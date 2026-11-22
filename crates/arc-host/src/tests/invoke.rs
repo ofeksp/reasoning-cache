@@ -831,8 +831,9 @@ fn flood_with(mode: &str, config: &HostConfig) -> Invocation {
 
 #[test]
 fn load_loop_stops_at_the_embed_call_cap() {
-    // The guest's own `load("the flood mode")` is the first of 4096 embedder calls.
-    assert_eq!(texts(&flood("load")), ["load: 4095 then limit"]);
+    // The entry payload's key (charged since M4/13, D51) and the guest's own
+    // `load("the flood mode")` are the first two of 4096 embedder calls.
+    assert_eq!(texts(&flood("load")), ["load: 4094 then limit"]);
 }
 
 #[test]
@@ -1192,8 +1193,8 @@ fn refused_load_stops_at_budget() {
         crate::imports::json_within(&big, text.len()),
         Ok(text.clone())
     );
-    // Within the budget the value is returned and charged once.
-    config.max_returned_bytes = text.len();
+    // Within the budget the value is returned and charged once, with its description (D51).
+    config.max_returned_bytes = text.len() + "a big value".len();
     let mut s = crate::imports::test_state(&config);
     s.ctx.store("a big value", big).unwrap();
     let loaded = s.load("a big value".into()).unwrap().unwrap().unwrap();

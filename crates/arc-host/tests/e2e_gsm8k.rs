@@ -217,8 +217,9 @@ fn assert_exercised(stats: &InvocationStats) {
     // "the product", "the sum", "total apples picked".
     assert_eq!(stats.stored_entries, 3);
     assert_eq!(stats.narration_entries, 5);
-    // 2 resolves, 4 payload keys, 6 loads, 2 outputs loads, 3 new stored descriptions.
-    assert_eq!(stats.embed_calls, 17);
+    // The 2 entry payload keys (charged since M4/13 D2, as a `do` payload's keys are), 2
+    // resolves, 4 callee payload keys, 6 loads, 2 outputs loads, 3 new stored descriptions.
+    assert_eq!(stats.embed_calls, 19);
     assert_eq!(stats.primitive_calls, 0);
     assert_eq!(stats.primitive_time, Duration::ZERO);
     assert!(
@@ -242,10 +243,13 @@ fn assert_exercised(stats: &InvocationStats) {
     }
 }
 
-/// Every text the run hands the embedder, from the guest sources: the two `do` descriptions,
-/// the four callee payload keys, the six context loads, the two `outputs` loads and the three
-/// newly stored descriptions (17 embedder calls).
-const EMBEDDED: [&str; 17] = [
+/// Every text charged to the embed budgets: the two entry payload keys (M4/13 D2: the caller's
+/// payload counts like a `do` payload), then, from the guest sources, the two `do`
+/// descriptions, the four callee payload keys, the six context loads, the two `outputs` loads
+/// and the three newly stored descriptions (19 embedder calls).
+const EMBEDDED: [&str; 19] = [
+    MORNING_KEY,
+    FRACTION_KEY,
     "multiply a number by a fraction",
     "add the two quantities together",
     "quantity to multiply",
@@ -283,6 +287,15 @@ fn assert_byte_stats(inv: &Invocation, morning: &Value, fraction: &Value) {
     assert_eq!(stats.embed_calls, EMBEDDED.len());
     // Returned JSON: the entry loads (morning, fraction), multiply loads the same two, add
     // loads (morning, afternoon), and the entry's two `outputs` loads (afternoon, total).
+    // Since M4/13 (A2) each hit's matched description counts too.
+    let described = MORNING_KEY.len()
+        + FRACTION_KEY.len()
+        + "quantity to multiply".len()
+        + "fraction to multiply by".len()
+        + "first quantity to add".len()
+        + "second quantity to add".len()
+        + "the product".len()
+        + "the sum".len();
     assert_eq!(
         stats.returned_bytes,
         2 * text(morning)
@@ -290,6 +303,7 @@ fn assert_byte_stats(inv: &Invocation, morning: &Value, fraction: &Value) {
             + text(morning)
             + 2 * text(&afternoon)
             + text(&total)
+            + described
     );
     // Parsed JSON: two `do` payloads (two numbers each, keys and punctuation) and three
     // stored numbers.
