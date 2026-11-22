@@ -469,10 +469,8 @@ async fn t_llm_error_is_error_not_failure() {
     )
     .await;
     let phase = Phase::Extraction { round: 0 };
-    assert!(
-        matches!(err, PhaseError::Llm { phase: p, .. } if p == phase),
-        "{err:?}"
-    );
+    assert!(matches!(err, PhaseError::Llm { .. }), "{err:?}");
+    assert_eq!(err.phase(), phase);
     assert_eq!((t_calls, j_calls), (1, 1));
 
     let (err, t_calls, j_calls) = run(
@@ -482,10 +480,8 @@ async fn t_llm_error_is_error_not_failure() {
         }),
     )
     .await;
-    assert!(
-        matches!(err, PhaseError::Truncated { phase: p } if p == phase),
-        "{err:?}"
-    );
+    assert!(matches!(err, PhaseError::Truncated { .. }), "{err:?}");
+    assert_eq!(err.phase(), phase);
     assert_eq!((t_calls, j_calls), (1, 1));
 
     // Oversized: not parsed, nothing dispatched or judged after it.
@@ -493,10 +489,8 @@ async fn t_llm_error_is_error_not_failure() {
     config.max_reply_bytes = 64;
     assert!(phase3_reply().len() > 64 && PASS.len() <= 64);
     let (err, t_calls, j_calls) = run(config, Box::new(|f| script(f, &[&phase3_reply()]))).await;
-    assert!(
-        matches!(err, PhaseError::ReplyTooLarge { phase: p, .. } if p == phase),
-        "{err:?}"
-    );
+    assert!(matches!(err, PhaseError::ReplyTooLarge { .. }), "{err:?}");
+    assert_eq!(err.phase(), phase);
     assert_eq!((t_calls, j_calls), (1, 1));
 }
 
