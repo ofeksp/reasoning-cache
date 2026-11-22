@@ -5,6 +5,7 @@ use std::fmt;
 use arc_llm::LlmError;
 
 use crate::cost::CostCapError;
+use crate::root::RootStage;
 
 /// One of the four analysis phases of §2.2.1, or the judge J of Phase 5 (D38).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -31,6 +32,13 @@ pub enum Phase {
         /// The round trip.
         round: u8,
     },
+    /// A model call a dispatched function made through `Primitives` (`lm`, `extract`, the model
+    /// half of `smart-convert`; §2.1) during a build (D46 f): in a Phase 5 run (`stage: None`)
+    /// or in a root-validation run.
+    Primitive {
+        /// The root-validation stage, `None` in Phase 5.
+        stage: Option<RootStage>,
+    },
 }
 
 impl fmt::Display for Phase {
@@ -45,6 +53,18 @@ impl fmt::Display for Phase {
             Phase::Judge { member: Some(m) } => return write!(f, "judge J (member {m})"),
             Phase::Extraction { round } => {
                 return write!(f, "root validation, T extraction (round {round})");
+            }
+            Phase::Primitive { stage: None } => "phase 5 (implementation), a primitive call",
+            Phase::Primitive {
+                stage: Some(RootStage::Correctness),
+            } => "root validation stage 1 (correctness), a primitive call",
+            Phase::Primitive {
+                stage: Some(RootStage::Extraction { round }),
+            } => {
+                return write!(
+                    f,
+                    "root validation stage 2 (round {round}), a primitive call"
+                );
             }
         })
     }

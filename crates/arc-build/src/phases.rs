@@ -32,6 +32,8 @@ pub struct Builder {
     client: Arc<LlmClient>,
     config: BuilderConfig,
     budget: Arc<BuildBudget>,
+    /// The 0-based build attempt from the second one on (D46 c), in Phase 1's data section.
+    attempt: Option<u8>,
 }
 
 impl Builder {
@@ -48,7 +50,17 @@ impl Builder {
             client,
             config,
             budget,
+            attempt: None,
         })
+    }
+
+    /// This builder for the 0-based build `attempt` (D46 c): from the second attempt on, Phase
+    /// 1's data section carries `attempt`, so each attempt has its own record/replay fixture
+    /// and first attempts stay byte-identical. Host-written, never read from a model.
+    pub(crate) fn for_attempt(&self, attempt: u8) -> Self {
+        let mut b = self.clone();
+        b.attempt = (attempt > 0).then_some(attempt);
+        b
     }
 
     /// The build budget its calls are metered against (D43 g: spent and reserved).
@@ -95,7 +107,10 @@ impl Builder {
     pub async fn isolate(&self, query: &str, transcript: &str) -> Result<Isolation, PhaseError> {
         let phase = Phase::Isolation;
         self.check_texts(phase, query, transcript)?;
-        let data = json!({ "query": query, "transcript": transcript });
+        let mut data = json!({ "query": query, "transcript": transcript });
+        if let Some(attempt) = self.attempt {
+            data["attempt"] = json!(attempt);
+        }
         self.run(phase, prompts::ISOLATION, &data, |iso: Isolation| {
             let problems = validate::isolation(&iso);
             (iso, problems)

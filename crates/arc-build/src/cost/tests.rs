@@ -483,3 +483,26 @@ fn arithmetic_saturates() {
     assert!(matches!(b.reserve(&req), Err(CostCapError::OverCap { .. })));
     drop(held);
 }
+
+#[test]
+fn primitive_meter_latches_a_refusal_until_taken() {
+    use arc_host::CallMeter as _;
+    let meter = PrimitiveMeter::new(budget(10_000_000));
+    let small = request();
+    let mut huge = request();
+    huge.max_tokens = std::num::NonZeroU32::MAX;
+    assert!(meter.reserve(&huge).is_none());
+    // The rest of the run: even a call that would fit is refused.
+    assert!(meter.reserve(&small).is_none());
+    assert!(matches!(
+        meter.take_refusal(),
+        Some(CostCapError::OverCap { .. })
+    ));
+    assert!(meter.take_refusal().is_none());
+    // A new run: the small call fits and is reserved.
+    let ticket = meter.reserve(&small);
+    assert!(ticket.is_some());
+    assert_eq!(meter.budget.reserved(), estimate(&small));
+    drop(ticket);
+    assert_eq!(meter.budget.spent(), estimate(&small));
+}

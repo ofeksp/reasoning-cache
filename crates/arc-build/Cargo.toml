@@ -15,8 +15,9 @@ test-support = []
 [dependencies]
 arc-core.workspace = true
 arc-embed.workspace = true
-# Phase 5 builds and dispatches candidates through the host (D39); default features only.
-arc-host.workspace = true
+# Phase 5 builds and dispatches candidates through the host (D39); `llm` for the build's
+# metered `LlmPrimitives` (D46 f).
+arc-host = { workspace = true, features = ["llm"] }
 arc-llm.workspace = true
 # The store key lives in the per-user state directory, beside the D18 ledger (D45).
 dirs.workspace = true
@@ -40,9 +41,11 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
+# The e2e test's store key at an explicit path (`StoreKey::at`).
+arc-build = { workspace = true, features = ["test-support"] }
 # The paid fake client (`LlmClient::fake_paid`, guard required) for the budget test.
 arc-llm = { workspace = true, features = ["test-support"] }
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
 
 [lints]
 workspace = true

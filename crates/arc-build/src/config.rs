@@ -46,6 +46,10 @@ pub const MIN_REUSE_BYTES: usize = 1024;
 /// `1 + max_format_retries` paid T calls and a J committee.
 pub const MAX_EXTRACTION_ROUND_TRIPS: u8 = 10;
 
+/// Most whole-pipeline attempts a config may ask for (D46 c): each one re-pays Phases 1–5 and
+/// root validation.
+pub const MAX_BUILD_ATTEMPTS: u8 = 3;
+
 /// Settings of B's analysis phases (D37), of the judge J and of the narration check (D38). Build from [`BuilderConfig::default`] and set
 /// fields; [`crate::Builder::new`] rejects an invalid config ([`BuilderConfig::validate`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,14 +114,18 @@ pub struct BuilderConfig {
     /// format re-asks, Phase 5 candidates, every J member), at the bundled prices, on top of
     /// the budget guard's caps (PLAN M4's cost cap). Each call reserves its maximum cost first
     /// and is refused if it does not fit ([`crate::BuildBudget`], whose cap must equal this).
-    /// Not yet metered: calls a dispatched candidate makes through the caller-supplied
-    /// `Primitives` (slice 06). Default $10; at least one micro-dollar, at most
+    /// `build_cache` also meters the calls dispatched functions make through `Primitives`
+    /// (D46 f). Default $10; at least one micro-dollar, at most
     /// [`MONTHLY_CEILING`] (D43).
     pub max_build_cost: MicroUsd,
     /// Stage 2 parameter-extraction round trips of root-level validation (§2.2.1, end of
     /// Phase 5: "repeated N times"; the paper gives no N). Default 3, at least 1, at most
     /// [`MAX_EXTRACTION_ROUND_TRIPS`]; D8 says calibrate later (D44 d).
     pub extraction_round_trips: u8,
+    /// Whole-pipeline attempts of one `build_cache` (§2.2.1 gives no retry policy): only a
+    /// failed root validation starts the next attempt, from Phase 1 with a fresh library.
+    /// Default 1 (no retry), at least 1, at most [`MAX_BUILD_ATTEMPTS`] (D46 c).
+    pub build_attempts: u8,
 }
 
 impl Default for BuilderConfig {
@@ -144,6 +152,7 @@ impl Default for BuilderConfig {
             max_reuse_bytes: 64 * 1024,
             max_build_cost: MicroUsd(10_000_000),
             extraction_round_trips: 3,
+            build_attempts: 1,
         }
     }
 }
@@ -207,6 +216,12 @@ pub enum ConfigError {
         /// The configured value.
         value: u8,
     },
+    /// `build_attempts` is above [`MAX_BUILD_ATTEMPTS`].
+    #[error("builder config: build_attempts {value} is above {MAX_BUILD_ATTEMPTS}")]
+    TooManyAttempts {
+        /// The configured value.
+        value: u8,
+    },
     /// The build budget's cap differs from `max_build_cost` (D43 a: the cap has one value).
     #[error("builder config: max_build_cost {config} differs from the build budget's cap {budget}")]
     BudgetCapMismatch {
@@ -223,7 +238,8 @@ impl BuilderConfig {
     /// [`MAX_FUNCTION_ITERATIONS_CEILING`], `judge_committee_size` at most [`MAX_COMMITTEE_SIZE`],
     /// `reuse_candidates` (which may be 0) at most [`MAX_REUSE_CANDIDATES`] and
     /// `max_reuse_bytes` at least [`MIN_REUSE_BYTES`], `max_build_cost` at most
-    /// [`MONTHLY_CEILING`], `extraction_round_trips` at most [`MAX_EXTRACTION_ROUND_TRIPS`].
+    /// [`MONTHLY_CEILING`], `extraction_round_trips` at most [`MAX_EXTRACTION_ROUND_TRIPS`],
+    /// `build_attempts` at most [`MAX_BUILD_ATTEMPTS`].
     pub fn validate(&self) -> Result<(), ConfigError> {
         let caps = [
             ("max_query_bytes", self.max_query_bytes),
@@ -262,6 +278,7 @@ impl BuilderConfig {
                 "extraction_round_trips",
                 usize::from(self.extraction_round_trips),
             ),
+            ("build_attempts", usize::from(self.build_attempts)),
         ];
         if let Some((field, _)) = caps.into_iter().find(|(_, v)| *v == 0) {
             return Err(ConfigError::Zero { field });
@@ -304,6 +321,11 @@ impl BuilderConfig {
         if self.extraction_round_trips > MAX_EXTRACTION_ROUND_TRIPS {
             return Err(ConfigError::TooManyRoundTrips {
                 value: self.extraction_round_trips,
+            });
+        }
+        if self.build_attempts > MAX_BUILD_ATTEMPTS {
+            return Err(ConfigError::TooManyAttempts {
+                value: self.build_attempts,
             });
         }
         Ok(())
@@ -349,6 +371,19 @@ mod tests {
         assert_eq!(value, 11);
         c.extraction_round_trips = value;
         assert_eq!(c.validate(), Err(ConfigError::TooManyRoundTrips { value }));
+    }
+
+    #[test]
+    fn build_attempts_bounds() {
+        let mut c = BuilderConfig::default();
+        assert_eq!(c.build_attempts, 1);
+        c.build_attempts = 0;
+        let field = "build_attempts";
+        assert_eq!(c.validate(), Err(ConfigError::Zero { field }));
+        c.build_attempts = MAX_BUILD_ATTEMPTS;
+        assert_eq!(c.validate(), Ok(()));
+        c.build_attempts = 4;
+        assert_eq!(c.validate(), Err(ConfigError::TooManyAttempts { value: 4 }));
     }
 
     #[test]

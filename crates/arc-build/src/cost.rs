@@ -8,8 +8,9 @@
 //! (`PriceTable::cost`, D16) replaces the reservation; a failed or dropped call keeps its
 //! estimate charged. Free (fake, replay) clients are metered the same way.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use arc_host::{CallMeter, MeterTicket};
 use arc_llm::wire::{MessagesRequest, MessagesResponse};
 use arc_llm::{MicroUsd, PriceTable, PricingError};
 
@@ -117,6 +118,15 @@ impl BuildBudget {
         &self,
         request: &MessagesRequest,
     ) -> Result<Reservation<'_>, CostCapError> {
+        Ok(Reservation {
+            budget: self,
+            estimate: self.reserve_estimate(request)?,
+            actual: None,
+        })
+    }
+
+    /// [`Self::reserve`]'s check and reservation: the reserved estimate.
+    fn reserve_estimate(&self, request: &MessagesRequest) -> Result<MicroUsd, CostCapError> {
         let estimate = self
             .prices
             .max_cost(request)
@@ -132,11 +142,20 @@ impl BuildBudget {
             });
         }
         spend.reserved = spend.reserved.saturating_add(estimate);
-        Ok(Reservation {
-            budget: self,
-            estimate,
-            actual: None,
-        })
+        Ok(estimate)
+    }
+
+    /// `reply`'s actual cost at the bundled prices (D16), or `None` without a reply.
+    fn actual(&self, reply: Option<&MessagesResponse>) -> Option<MicroUsd> {
+        reply.map(|r| self.prices.cost(&r.usage, &r.model).total())
+    }
+
+    /// Ends one reservation: `estimate` leaves the in-flight sum, `actual` (else `estimate`)
+    /// is charged (D43 c).
+    fn release(&self, estimate: MicroUsd, actual: Option<MicroUsd>) {
+        let mut spend = self.lock();
+        spend.reserved = spend.reserved.saturating_sub(estimate);
+        spend.spent = spend.spent.saturating_add(actual.unwrap_or(estimate));
     }
 }
 
@@ -153,16 +172,85 @@ impl Reservation<'_> {
     /// Charges the reply's actual cost at the bundled prices (D16), or the full estimate when
     /// the call failed (`None`).
     pub(crate) fn settle(mut self, reply: Option<&MessagesResponse>) {
-        self.actual = reply.map(|r| self.budget.prices.cost(&r.usage, &r.model).total());
+        self.actual = self.budget.actual(reply);
     }
 }
 
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        let mut spend = self.budget.lock();
-        spend.reserved = spend.reserved.saturating_sub(self.estimate);
-        let charge = self.actual.unwrap_or(self.estimate);
-        spend.spent = spend.spent.saturating_add(charge);
+        self.budget.release(self.estimate, self.actual);
+    }
+}
+
+/// Meters a build's primitive calls (`lm`, `extract`, the model half of `smart-convert`; §2.1)
+/// against its [`BuildBudget`] exactly as B, J and T are metered (D46 f): the `arc_host`
+/// [`CallMeter`] on the build's `LlmPrimitives`. A refused call is not sent (the guest gets
+/// `llm("budget")`) and is recorded, so the run that made it ends the build with the cost-cap
+/// error ([`PrimitiveMeter::take_refusal`]).
+#[derive(Debug)]
+pub(crate) struct PrimitiveMeter {
+    budget: Arc<BuildBudget>,
+    /// The first refusal since the last [`PrimitiveMeter::take_refusal`].
+    refusal: Mutex<Option<CostCapError>>,
+}
+
+impl PrimitiveMeter {
+    pub(crate) fn new(budget: Arc<BuildBudget>) -> Self {
+        Self {
+            budget,
+            refusal: Mutex::new(None),
+        }
+    }
+
+    /// Takes the refusal recorded since the last call, if any. The driver's runs are
+    /// sequential: taking it before and after each run scopes a refusal to that run (D46 f).
+    pub(crate) fn take_refusal(&self) -> Option<CostCapError> {
+        self.lock_refusal().take()
+    }
+
+    fn lock_refusal(&self) -> MutexGuard<'_, Option<CostCapError>> {
+        self.refusal.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl CallMeter for PrimitiveMeter {
+    /// After a refusal, every later call is refused too until the refusal is taken (the rest
+    /// of that run, D46 f).
+    fn reserve(&self, request: &MessagesRequest) -> Option<Box<dyn MeterTicket>> {
+        if self.lock_refusal().is_some() {
+            return None;
+        }
+        match self.budget.reserve_estimate(request) {
+            Ok(estimate) => Some(Box::new(Ticket {
+                budget: Arc::clone(&self.budget),
+                estimate,
+                actual: None,
+            })),
+            Err(e) => {
+                self.lock_refusal().get_or_insert(e);
+                None
+            }
+        }
+    }
+}
+
+/// One primitive call's reservation: [`Reservation`] for a call that outlives the borrow (it
+/// runs in a spawned task). Dropped unsettled, it charges its estimate (D43 c).
+struct Ticket {
+    budget: Arc<BuildBudget>,
+    estimate: MicroUsd,
+    actual: Option<MicroUsd>,
+}
+
+impl MeterTicket for Ticket {
+    fn settle(mut self: Box<Self>, reply: Option<&MessagesResponse>) {
+        self.actual = self.budget.actual(reply);
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        self.budget.release(self.estimate, self.actual);
     }
 }
 

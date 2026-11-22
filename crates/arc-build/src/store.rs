@@ -344,9 +344,9 @@ pub struct CacheStore {
 }
 
 /// An opened, checked directory: its handle and its path (for messages and path-based writes).
-struct Dir {
-    fd: File,
-    path: PathBuf,
+pub(crate) struct Dir {
+    pub(crate) fd: File,
+    pub(crate) path: PathBuf,
 }
 
 impl CacheStore {
@@ -532,7 +532,7 @@ impl CacheStore {
 /// separators are dropped first, so `link/` is not resolved) and checks it on the handle: a
 /// directory owned by this user, not group or world writable. With `create`, a missing
 /// directory is created `0700` (its parent must exist).
-fn open_dir(path: &Path, create: bool) -> Result<Dir, StoreError> {
+pub(crate) fn open_dir(path: &Path, create: bool) -> Result<Dir, StoreError> {
     let path: PathBuf = path.components().collect();
     let unsafe_dir = |problem| StoreError::UnsafeDir {
         path: path.clone(),
@@ -742,7 +742,7 @@ fn clip(text: &str) -> String {
 /// Why a file or directory is not private to this user (`forbidden`: the mode bits it must
 /// not have), if it is not: a forbidden group/world write bit is `Writable`, any other
 /// forbidden bit `Exposed`.
-fn owner_mode_problem(meta: &fs::Metadata, forbidden: u32) -> Option<FileProblem> {
+pub(crate) fn owner_mode_problem(meta: &fs::Metadata, forbidden: u32) -> Option<FileProblem> {
     let bad = meta.mode() & forbidden;
     if meta.uid() != rustix::process::geteuid().as_raw() {
         Some(FileProblem::Foreign)
@@ -813,7 +813,7 @@ fn read_file(dir: &Dir, name: &str, max: u64) -> Result<Vec<u8>, StoreError> {
     Ok(bytes)
 }
 
-fn io_at(path: &Path) -> impl FnOnce(std::io::Error) -> StoreError + use<> {
+pub(crate) fn io_at(path: &Path) -> impl FnOnce(std::io::Error) -> StoreError + use<> {
     let path = path.to_owned();
     move |source| StoreError::Io { path, source }
 }

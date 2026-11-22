@@ -1,0 +1,654 @@
+//! [`build_cache`]: the whole construction pipeline of §2.2.1 in one call (D46).
+//!
+//! Phases 1–4, Phase 5 for every planned function bottom-up (callees first, root last), root
+//! validation (Stage 1 against the golden label, Stage 2 extraction round trips by T), both entry
+//! keys `q(•1…•n)` and `q(o)` registered (§2.2.1 registration, matched by §2.2.2 IS1/IS2), and
+//! the signed [`CacheStore`] manifest saved in the store directory. The paper gives no driver,
+//! retry policy, store location, concurrency rule or primitive metering: those are D46.
+//!
+//! The driver builds the [`Executor`], [`HostEnv`], primitives, [`Builder`], [`Judge`] and the
+//! one [`BuildBudget`] itself, so no caller can hand in primitives or a budget that skip the
+//! cap: every B, J and T call and every model call of a dispatched function is metered.
+//!
+//! Only a [`BuildEnv`] is accepted:
+//!
+//! ```no_run
+//! async fn build(env: arc_build::BuildEnv, key: arc_build::StoreKey, texts: arc_build::RootTexts<'_>) {
+//!     let _ = arc_build::build_cache(texts, std::path::Path::new("store"), key, &env).await;
+//! }
+//! ```
+//!
+//! not a [`HostEnv`], an [`Executor`] or [`Primitives`] (the same call, another type):
+//!
+//! ```compile_fail,E0308
+//! async fn bypass(env: arc_build::HostEnv, key: arc_build::StoreKey, texts: arc_build::RootTexts<'_>) {
+//!     let _ = arc_build::build_cache(texts, std::path::Path::new("store"), key, &env).await;
+//! }
+//! ```
+//!
+//! ```compile_fail,E0308
+//! async fn bypass(env: arc_host::Executor, key: arc_build::StoreKey, texts: arc_build::RootTexts<'_>) {
+//!     let _ = arc_build::build_cache(texts, std::path::Path::new("store"), key, &env).await;
+//! }
+//! ```
+//!
+//! ```compile_fail,E0308
+//! async fn bypass(env: std::sync::Arc<dyn arc_host::Primitives>, key: arc_build::StoreKey, texts: arc_build::RootTexts<'_>) {
+//!     let _ = arc_build::build_cache(texts, std::path::Path::new("store"), key, &env).await;
+//! }
+//! ```
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::fs::{self, File};
+use std::os::unix::fs::DirBuilderExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use arc_core::ContextConfig;
+use arc_embed::Embedder;
+use arc_host::{
+    CallMeter, Executor, FunctionBuildConfig, HostConfig, LlmPrimitives, LlmPrimitivesConfig,
+    NoPrimitives, Primitives, SourceGate, build_component,
+};
+use arc_llm::{LlmClient, MicroUsd};
+use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags};
+use rustix::io::Errno;
+
+use crate::cost::{BuildBudget, CostCapError, PrimitiveMeter};
+use crate::display::display_safe;
+use crate::error::{Phase, PhaseError};
+use crate::implement::{BuildFn, HostEnv, ImplementError};
+use crate::judge::Judge;
+use crate::library::FunctionLibrary;
+use crate::phases::Builder;
+use crate::root::{
+    EntryPointError, EntryPoints, RootError, RootFailReason, RootFailure, RootStage, RootTexts,
+    RootValidation,
+};
+use crate::store::{
+    self, CacheStore, Dir, FileProblem, MANIFEST_FILE, StoreError, StoreKey, io_at,
+};
+use crate::{BuilderConfig, ConfigError};
+
+/// The lock file in the store directory (D46 d): empty, never listed in or read by a manifest.
+pub const LOCK_FILE: &str = ".arc-build.lock";
+
+/// Configuration and clients of one build (D46 a): no executor, host environment, primitives,
+/// builder, judge or budget, which [`build_cache`] makes itself. Start from [`BuildEnv::new`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct BuildEnv {
+    /// B's, J's and T's settings, including the cost cap and `build_attempts`.
+    pub builder: BuilderConfig,
+    /// The executor's limits (D29); its `do_min_score` is the library's threshold.
+    pub host: HostConfig,
+    /// Every candidate source is checked with it (D30).
+    pub gate: SourceGate,
+    /// How candidates are built (D35, D40); components land in the store directory.
+    pub function_build: FunctionBuildConfig,
+    /// Each dispatch's fresh `Context`.
+    pub context: ContextConfig,
+    /// Embeds descriptions and entry keys (D10, D13).
+    pub embedder: Arc<dyn Embedder>,
+    /// The entry points' IS1 threshold (§2.2.2, D8).
+    pub entry_min_score: f32,
+    /// B's and T's client (`Role::Builder`, `Role::Target`).
+    pub models: Arc<LlmClient>,
+    /// J's client (`Role::Judge`); may be the same client as `models`.
+    pub judge: Arc<LlmClient>,
+    /// The client and settings of dispatched functions' `lm`/`extract`/`smart-convert`, metered
+    /// against the build cap (D46 f). `None`: every primitive is `unsupported`.
+    pub primitives: Option<(Arc<LlmClient>, LlmPrimitivesConfig)>,
+    build_fn: BuildFn,
+    /// Tests only: the blocking save waits on this barrier twice after `CacheStore::save`
+    /// returns, so a test can drop the build future during the save.
+    #[cfg(test)]
+    after_save: Option<Arc<std::sync::Barrier>>,
+}
+
+impl BuildEnv {
+    /// Defaults for everything but the clients, the embedder and the build config; IS1
+    /// threshold 0.5 (as `ContextConfig::load_min_score`, D8), no primitives client.
+    pub fn new(
+        models: Arc<LlmClient>,
+        judge: Arc<LlmClient>,
+        embedder: Arc<dyn Embedder>,
+        function_build: FunctionBuildConfig,
+    ) -> Self {
+        Self {
+            builder: BuilderConfig::default(),
+            host: HostConfig::default(),
+            gate: SourceGate::default(),
+            function_build,
+            context: ContextConfig::default(),
+            embedder,
+            entry_min_score: 0.5,
+            models,
+            judge,
+            primitives: None,
+            build_fn: build_component,
+            #[cfg(test)]
+            after_save: None,
+        }
+    }
+
+    /// The same, building candidates with `build_fn` (tests).
+    #[cfg(test)]
+    pub(crate) fn with_build_fn(mut self, build_fn: BuildFn) -> Self {
+        self.build_fn = build_fn;
+        self
+    }
+}
+
+/// A saved, loadable cache (D46 h).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct BuildOutcome {
+    /// Where it was saved.
+    pub store_dir: PathBuf,
+    /// Both entry keys: the template and the raw query.
+    pub entry_keys: Vec<String>,
+    /// The registered function descriptions.
+    pub functions: Vec<String>,
+    /// Attempts made (D46 c).
+    pub attempts: u8,
+    /// The build budget's final `spent()` (D43 g).
+    pub spent: MicroUsd,
+}
+
+impl fmt::Display for BuildOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let list = |items: &[String]| {
+            let safe: Vec<String> = items.iter().map(|s| display_safe(s)).collect();
+            safe.join("; ")
+        };
+        write!(
+            f,
+            "cache saved in {} after {} attempt(s), spent {}; entry keys: {}; functions: {}",
+            display_safe(&self.store_dir.display().to_string()),
+            self.attempts,
+            self.spent,
+            list(&self.entry_keys),
+            list(&self.functions)
+        )
+    }
+}
+
+/// Why [`build_cache`] saved no cache (D46 h). Untrusted text in `Display` is escaped and cut
+/// ([`display_safe`]). A variant that prints a wrapped error has no `source()`: the raw inner
+/// error would reach a caller walking the chain unescaped; it stays a field.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum BuildError {
+    /// The builder config is invalid; nothing was sent.
+    #[error("build: {0}")]
+    Config(#[source] ConfigError),
+    /// A text, the host config, the IS1 threshold or the primitives settings are invalid;
+    /// nothing was sent.
+    #[error("build: invalid input: {}", safe_list(problems))]
+    InvalidInput {
+        /// What is wrong.
+        problems: Vec<String>,
+    },
+    /// The store directory or its lock file is unsafe or unusable; nothing was sent.
+    #[error("build: store directory: {}", safe(.0))]
+    StoreDir(Box<StoreError>),
+    /// Another build holds the store directory's lock; nothing was sent.
+    #[error("build: another build holds the lock of {}", safe(&dir.display()))]
+    Locked {
+        /// The store directory.
+        dir: PathBuf,
+    },
+    /// The store directory already holds a manifest (one cache per directory); nothing was
+    /// sent.
+    #[error("build: {} already holds a cache manifest", safe(&dir.display()))]
+    ManifestExists {
+        /// The store directory.
+        dir: PathBuf,
+    },
+    /// One of B's Phases 1–4 failed.
+    #[error("build: {}", safe(.0))]
+    Phase(Box<PhaseError>),
+    /// Phase 5 found no function (the error names it).
+    #[error("build: {}", safe(.0))]
+    Implement(Box<ImplementError>),
+    /// The build cost cap refused a B, J, T or primitive call; nothing more was sent (D43 f,
+    /// D46 f).
+    #[error(
+        "build: {phase}{}: {}",
+        function.as_ref().map_or_else(String::new, |f| format!(", function {}", display_safe(f))),
+        safe(refusal)
+    )]
+    CostCap {
+        /// Whose call ([`Phase::Primitive`] for a dispatched function's, naming the root stage).
+        phase: Phase,
+        /// The Phase 5 function, when the refusal came from its loop.
+        function: Option<String>,
+        /// The refusal.
+        refusal: Box<CostCapError>,
+    },
+    /// The root failed validation in every attempt: the last failure (D44 g, D46 c).
+    #[error(
+        "build: root validation failed in {attempts} attempt(s): {}",
+        failure_text(failure)
+    )]
+    RootFailed {
+        /// The last attempt's failure.
+        failure: Box<RootFailure>,
+        /// Attempts made.
+        attempts: u8,
+    },
+    /// Root validation ended with a model or host error (not a failure value).
+    #[error("build: {}", safe(.0))]
+    Root(Box<RootError>),
+    /// Registering the entry keys failed.
+    #[error("build: {}", safe(.0))]
+    EntryPoints(Box<EntryPointError>),
+    /// Saving the manifest failed.
+    #[error("build: saving the cache: {}", safe(.0))]
+    Store(Box<StoreError>),
+    /// The blocking save task panicked or was cancelled.
+    #[error("build: the save task failed: {}", safe(.0))]
+    Task(tokio::task::JoinError),
+}
+
+/// A failed build: the error, the attempts started and what the build spent (D46 h).
+#[derive(Debug, thiserror::Error)]
+#[error("{error} (attempts started: {attempts}, spent {spent})")]
+pub struct BuildFailure {
+    /// Why.
+    pub error: BuildError,
+    /// Attempts started.
+    pub attempts: u8,
+    /// The build budget's `spent()` when it ended.
+    pub spent: MicroUsd,
+}
+
+fn safe(e: &impl fmt::Display) -> String {
+    display_safe(&e.to_string())
+}
+
+fn safe_list(items: &[String]) -> String {
+    let safe: Vec<String> = items.iter().map(|s| display_safe(s)).collect();
+    safe.join("; ")
+}
+
+/// A [`RootFailure`] for `Display`: its stage and every untrusted field escaped and cut.
+fn failure_text(failure: &RootFailure) -> String {
+    let stage = match failure.stage {
+        RootStage::Correctness => "stage 1 (correctness)".to_owned(),
+        RootStage::Extraction { round } => format!("stage 2 (round {round})"),
+    };
+    let reason = match &failure.reason {
+        RootFailReason::ExtractionInvalid { problems } => {
+            format!("T's reply stayed invalid: {}", safe_list(problems))
+        }
+        RootFailReason::RunFailed { feedback } => {
+            let messages: Vec<String> = feedback.iter().map(|f| f.message.clone()).collect();
+            format!("the run failed: {}", safe_list(&messages))
+        }
+        RootFailReason::JudgeFailed { member, critiques } => {
+            format!("judge member {member} failed it: {}", safe_list(critiques))
+        }
+    };
+    format!("{stage}: {reason}")
+}
+
+/// What one build runs with, made by the driver (D46 a, b).
+struct Prepared {
+    budget: Arc<BuildBudget>,
+    builder: Builder,
+    judge: Judge,
+    host: HostEnv,
+    executor: Arc<Executor>,
+    entry_points: EntryPoints,
+}
+
+/// The locked store directory (D46 d, e). Dropping it removes, through the locked directory's
+/// handle, every `<64 hex>.wasm` that was not there at the start and is not in `keep`, then
+/// releases the lock. It is dropped when the build returns or its future is dropped, except
+/// that a started save owns it: it is then dropped in the blocking save task after the
+/// manifest is written (or not), so the kept files are exactly the saved manifest's. Removal is
+/// best-effort and never changes the result.
+struct StoreGuard {
+    dir: Dir,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "held for its flock until dropped")
+    )]
+    lock: File,
+    before: BTreeSet<String>,
+    keep: BTreeSet<String>,
+}
+
+impl Drop for StoreGuard {
+    fn drop(&mut self) {
+        let Ok(now) = components(&self.dir.fd) else {
+            return;
+        };
+        for name in now.difference(&self.before) {
+            if !self.keep.contains(name) {
+                rustix::fs::unlinkat(&self.dir.fd, name.as_str(), AtFlags::empty()).ok();
+            }
+        }
+    }
+}
+
+/// The `<64 lower hex>.wasm` names (D35) in the directory open as `dir`.
+fn components(dir: &File) -> std::io::Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    for entry in rustix::fs::Dir::read_from(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_str().unwrap_or_default();
+        if is_component_name(name) {
+            names.insert(name.to_owned());
+        }
+    }
+    Ok(names)
+}
+
+/// Exactly 64 lower-case hex digits and `.wasm`.
+fn is_component_name(name: &str) -> bool {
+    name.strip_suffix(".wasm")
+        .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// §2.2.1 end to end for `(query, transcript, golden)` (D46): builds the cache and saves it,
+/// signed with `key`, in `store_dir`. Caller errors, an unsafe store directory, a held lock or
+/// an existing manifest are refused before any model call. Only a failed root validation is
+/// retried, from Phase 1 with a fresh library, up to `build_attempts` (blind: B is not shown
+/// the failure). Every B, J, T and primitive call is metered against one [`BuildBudget`].
+///
+/// # Errors
+/// [`BuildFailure`]: the [`BuildError`], the attempts started and the spend.
+pub async fn build_cache(
+    texts: RootTexts<'_>,
+    store_dir: &Path,
+    key: StoreKey,
+    env: &BuildEnv,
+) -> Result<BuildOutcome, BuildFailure> {
+    let failure = |error, attempts, spent| BuildFailure {
+        error,
+        attempts,
+        spent,
+    };
+    let refused = |e| failure(e, 0, MicroUsd::ZERO);
+    check_inputs(texts, env).map_err(refused)?;
+    let mut p = prepare(env).map_err(refused)?;
+    let guard = lock_store(store_dir).map_err(refused)?;
+    let store_dir = guard.dir.path.clone();
+    p.host = p.host.in_dir(store_dir.clone());
+    let mut attempts = 0;
+    let built = run(texts, env, &p, &mut attempts).await;
+    let saved = match built {
+        Ok((library, entries)) => save(env, &p, guard, key, library, entries).await,
+        Err(e) => Err(e),
+    };
+    let spent = p.budget.spent();
+    let (library, entries) = saved.map_err(|e| failure(e, attempts, spent))?;
+    Ok(BuildOutcome {
+        store_dir,
+        entry_keys: (entries.registry().iter())
+            .map(|(k, _)| k.to_owned())
+            .collect(),
+        functions: library.entries().map(|(d, _)| d.to_owned()).collect(),
+        attempts,
+        spent,
+    })
+}
+
+/// Config and texts (D46 a, D44 b caps), before anything is created or sent.
+fn check_inputs(texts: RootTexts<'_>, env: &BuildEnv) -> Result<(), BuildError> {
+    let cfg = &env.builder;
+    cfg.validate().map_err(BuildError::Config)?;
+    let mut problems = Vec::new();
+    let checks = [
+        ("query", texts.query, cfg.max_query_bytes),
+        ("transcript", texts.transcript, cfg.max_transcript_bytes),
+        ("golden label", texts.golden, cfg.max_text_bytes),
+    ];
+    for (what, text, cap) in checks {
+        if text.len() > cap {
+            let len = text.len();
+            problems.push(format!("the {what} is {len} bytes, over the cap of {cap}"));
+        } else if text.trim().is_empty() {
+            problems.push(format!("the {what} is empty"));
+        }
+    }
+    if let Err(e) = env.host.validate() {
+        problems.push(e.to_string());
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(BuildError::InvalidInput { problems })
+    }
+}
+
+/// Creates the store directory if missing (`0700`, missing ancestors `0700`), checks it like
+/// D45 (not a symlink, owned by this user, not group/world writable), takes the exclusive,
+/// non-blocking, per-open-file lock on [`LOCK_FILE`] (opened without following symlinks,
+/// `0600`, a regular file owned by this user), refuses a directory that holds a manifest and
+/// records its components for the sweep (D46 d, e); a listing error refuses the build. The
+/// manifest check and the listing go through the directory handle.
+fn lock_store(store_dir: &Path) -> Result<StoreGuard, BuildError> {
+    let dir_error = |e| BuildError::StoreDir(Box::new(e));
+    (fs::DirBuilder::new().recursive(true).mode(0o700))
+        .create(store_dir)
+        .map_err(|e| dir_error(io_at(store_dir)(e)))?;
+    let dir = store::open_dir(store_dir, false).map_err(dir_error)?;
+    let path = dir.path.join(LOCK_FILE);
+    let unsafe_file = |problem| {
+        dir_error(StoreError::UnsafeFile {
+            path: path.clone(),
+            problem,
+        })
+    };
+    let flags =
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let lock = match rustix::fs::openat(&dir.fd, LOCK_FILE, flags, Mode::from_raw_mode(0o600)) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::LOOP) => return Err(unsafe_file(FileProblem::Symlink)),
+        Err(e) => return Err(dir_error(io_at(&path)(e.into()))),
+    };
+    let meta = lock.metadata().map_err(|e| dir_error(io_at(&path)(e)))?;
+    if !meta.is_file() {
+        return Err(unsafe_file(FileProblem::NotRegular));
+    }
+    if let Some(problem) = store::owner_mode_problem(&meta, 0o022) {
+        return Err(unsafe_file(problem));
+    }
+    match rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {}
+        Err(Errno::WOULDBLOCK) => return Err(BuildError::Locked { dir: dir.path }),
+        Err(e) => return Err(dir_error(io_at(&path)(e.into()))),
+    }
+    match rustix::fs::statat(&dir.fd, MANIFEST_FILE, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => {}
+        Err(e) => return Err(dir_error(io_at(&dir.path.join(MANIFEST_FILE))(e.into()))),
+        Ok(_) => return Err(BuildError::ManifestExists { dir: dir.path }),
+    }
+    // Fail closed: a directory that cannot be listed is not treated as empty.
+    let before = components(&dir.fd).map_err(|e| dir_error(io_at(&dir.path)(e)))?;
+    Ok(StoreGuard {
+        dir,
+        lock,
+        before,
+        keep: BTreeSet::new(),
+    })
+}
+
+/// The budget, the metered primitives, the executor, B, J and the host environment (D46 b, f),
+/// all checked before the store directory is touched; the host environment's directory is set
+/// once the store is locked.
+fn prepare(env: &BuildEnv) -> Result<Prepared, BuildError> {
+    let invalid = |problem: String| BuildError::InvalidInput {
+        problems: vec![problem],
+    };
+    let cfg = &env.builder;
+    let budget = Arc::new(BuildBudget::new(cfg).map_err(|e| invalid(e.to_string()))?);
+    let entry_points = EntryPoints::new(Arc::clone(&env.embedder), env.entry_min_score)
+        .map_err(|e| invalid(e.to_string()))?;
+    let (primitives, meter): (Arc<dyn Primitives>, _) = match &env.primitives {
+        None => (Arc::new(NoPrimitives), None),
+        Some((client, settings)) => {
+            let handle =
+                tokio::runtime::Handle::try_current().map_err(|e| invalid(e.to_string()))?;
+            let meter = Arc::new(PrimitiveMeter::new(Arc::clone(&budget)));
+            let llm = LlmPrimitives::new(Arc::clone(client), handle, settings.clone())
+                .map_err(|e| invalid(e.to_string()))?;
+            (
+                Arc::new(llm.with_meter(Arc::clone(&meter) as Arc<dyn CallMeter>)),
+                Some(meter),
+            )
+        }
+    };
+    let executor = Executor::with_primitives(&env.host, primitives);
+    let executor = Arc::new(executor.map_err(|e| invalid(e.to_string()))?);
+    let builder = Builder::new(Arc::clone(&env.models), cfg.clone(), Arc::clone(&budget));
+    let judge = Judge::new(Arc::clone(&env.judge), cfg.clone(), Arc::clone(&budget));
+    let host = HostEnv::new(
+        Arc::clone(&executor),
+        Arc::clone(&env.embedder),
+        env.gate.clone(),
+        env.function_build.clone(),
+        PathBuf::new(),
+    )
+    .with_context_config(env.context)
+    .metered(meter, env.build_fn);
+    Ok(Prepared {
+        builder: builder.map_err(BuildError::Config)?,
+        judge: judge.map_err(BuildError::Config)?,
+        budget,
+        host,
+        executor,
+        entry_points,
+    })
+}
+
+/// The attempts (D46 c): the whole pipeline until the root passes, a non-`RootFailure` error,
+/// or `build_attempts` failures.
+async fn run(
+    texts: RootTexts<'_>,
+    env: &BuildEnv,
+    p: &Prepared,
+    attempts: &mut u8,
+) -> Result<(FunctionLibrary, EntryPoints), BuildError> {
+    loop {
+        let builder = p.builder.for_attempt(*attempts);
+        *attempts += 1;
+        let analysis =
+            (builder.analyze(texts.query, texts.transcript, &[]).await).map_err(phase_error)?;
+        let mut library =
+            FunctionLibrary::new(Arc::clone(&env.embedder), &env.host).map_err(|e| {
+                BuildError::InvalidInput {
+                    problems: vec![e.to_string()],
+                }
+            })?;
+        for id in &analysis.plan.order {
+            let implemented = builder.implement(
+                &analysis,
+                texts.transcript,
+                id,
+                &p.host,
+                &p.judge,
+                &mut library,
+            );
+            implemented.await.map_err(implement_error)?;
+        }
+        let validated = builder.validate_root(&analysis, texts, &p.host, &p.judge, &library);
+        match validated.await.map_err(root_error)? {
+            RootValidation::Passed(root) => {
+                let mut entries = p.entry_points.clone();
+                let registered = entries.register(&root).await;
+                registered.map_err(|e| BuildError::EntryPoints(Box::new(e)))?;
+                return Ok((library, entries));
+            }
+            RootValidation::Failed(failure) if *attempts >= env.builder.build_attempts => {
+                let failure = Box::new(failure);
+                return Err(BuildError::RootFailed {
+                    failure,
+                    attempts: *attempts,
+                });
+            }
+            RootValidation::Failed(_) => {}
+        }
+    }
+}
+
+/// Saves the manifest in a blocking task (D45 e), which owns the store guard: the sweep and
+/// the unlock run there after the save, keeping exactly the saved library's components, even
+/// if this future is dropped meanwhile (D46 e). Returns the library and entry points.
+async fn save(
+    #[cfg_attr(
+        not(test),
+        expect(unused_variables, reason = "only the test hook reads it")
+    )]
+    env: &BuildEnv,
+    p: &Prepared,
+    mut guard: StoreGuard,
+    key: StoreKey,
+    library: FunctionLibrary,
+    entries: EntryPoints,
+) -> Result<(FunctionLibrary, EntryPoints), BuildError> {
+    let executor = Arc::clone(&p.executor);
+    #[cfg(test)]
+    let after_save = env.after_save.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        let store = CacheStore::new(guard.dir.path.clone(), key);
+        let saved = store.save(&library, &entries, &executor);
+        #[cfg(test)]
+        if let Some(barrier) = after_save {
+            barrier.wait();
+            barrier.wait();
+        }
+        if saved.is_ok() {
+            let names = (library.components())
+                .filter_map(|c| c.file_name().and_then(|n| n.to_str()).map(str::to_owned));
+            guard.keep = names.collect();
+        }
+        drop(guard);
+        saved.map(|()| (library, entries))
+    })
+    .await;
+    saved
+        .map_err(BuildError::Task)?
+        .map_err(|e| BuildError::Store(Box::new(e)))
+}
+
+fn cost_cap(phase: Phase, function: Option<String>, refusal: Box<CostCapError>) -> BuildError {
+    BuildError::CostCap {
+        phase,
+        function,
+        refusal,
+    }
+}
+
+fn phase_error(e: PhaseError) -> BuildError {
+    match e {
+        PhaseError::CostCap { phase, source } => cost_cap(phase, None, Box::new(source)),
+        e => BuildError::Phase(Box::new(e)),
+    }
+}
+
+fn implement_error(e: ImplementError) -> BuildError {
+    match e {
+        ImplementError::CostCap {
+            function,
+            phase,
+            source,
+        } => cost_cap(phase, Some(function), source),
+        e => BuildError::Implement(Box::new(e)),
+    }
+}
+
+fn root_error(e: RootError) -> BuildError {
+    match e {
+        RootError::CostCap { phase, source } => cost_cap(phase, None, source),
+        e => BuildError::Root(Box::new(e)),
+    }
+}
+
+#[cfg(test)]
+mod tests;

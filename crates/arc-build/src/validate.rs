@@ -406,7 +406,7 @@ pub(crate) fn text_problem(what: impl Display, s: &str, cap: usize) -> Option<St
 /// category Cf: zero-width and bidi controls, BOM, tags, …; table from `icu_properties`, so
 /// it follows the Unicode version of that crate) and the line and paragraph separators
 /// U+2028/U+2029 (category Zl/Zp, not `char::is_control`).
-fn is_format_char(c: char) -> bool {
+pub(crate) fn is_format_char(c: char) -> bool {
     matches!(c, '\u{2028}' | '\u{2029}')
         || CodePointMapData::<GeneralCategory>::new().get(c) == GeneralCategory::Format
 }
