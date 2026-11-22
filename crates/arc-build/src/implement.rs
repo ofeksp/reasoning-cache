@@ -247,7 +247,7 @@ pub enum ImplementError {
         function: String,
         /// Whose call was refused: [`Phase::Implementation`] (B) or [`Phase::Judge`].
         phase: Phase,
-        /// The refusal (boxed: it is large).
+        /// The refusal (boxed: its `PricingError` would make every `ImplementError` large).
         #[source]
         source: Box<CostCapError>,
     },
@@ -709,7 +709,10 @@ impl Target<'_> {
         let expected = dir.join(format!("{}.wasm", hex::encode(Sha256::digest(&source))));
         let probe = expected.clone();
         let (existed, built) = blocking(move || {
-            let existed = probe.symlink_metadata().is_ok();
+            // Fail closed: only "not found" counts as absent, so an unreadable entry is
+            // never this call's to remove.
+            let existed = !matches!(probe.symlink_metadata(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound);
             (existed, build_fn(&source, &gate, &dir, &build_config))
         })
         .await?;
@@ -838,7 +841,10 @@ fn phase_error(function: String, e: PhaseError, judge: bool) -> ImplementError {
 
 /// The components one `implement` call built (D43 h). Dropping it (on return, on every
 /// path, or with the dropped future) removes each one not in `keep` (the accepted
-/// candidate's and the library entries' components); best-effort, errors are ignored.
+/// candidate's and the library entries' components); best-effort, errors are ignored and do
+/// not stop the remaining removals. The synchronous `remove_file` on the async worker is
+/// deliberate: at most `max_function_iterations` unlink calls, no blocking task to outlive a
+/// dropped future.
 struct Cleanup {
     built: Vec<PathBuf>,
     keep: BTreeSet<PathBuf>,

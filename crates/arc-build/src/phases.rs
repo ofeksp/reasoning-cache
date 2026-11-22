@@ -37,13 +37,13 @@ pub struct Builder {
 impl Builder {
     /// A builder over `client` whose calls are metered against `budget` (the build's one
     /// budget, shared with its [`crate::Judge`]); fails if `config` is invalid
-    /// ([`BuilderConfig::validate`]).
+    /// ([`BuilderConfig::validate`]) or its `max_build_cost` is not the budget's cap.
     pub fn new(
         client: Arc<LlmClient>,
         config: BuilderConfig,
         budget: Arc<BuildBudget>,
     ) -> Result<Self, ConfigError> {
-        config.validate()?;
+        budget.check(&config)?;
         Ok(Self {
             client,
             config,

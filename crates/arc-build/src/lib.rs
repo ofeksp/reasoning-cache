@@ -25,7 +25,8 @@
 //! accepted function is registered in the library (D41).
 //!
 //! **Cost cap** (D43): every B and J call of one build is metered against one shared
-//! [`BuildBudget`] with cap [`BuilderConfig::max_build_cost`], on top of the budget guard. A
+//! [`BuildBudget`] with cap [`BuilderConfig::max_build_cost`], on top of the budget guard. Calls a
+//! dispatched candidate makes through the caller's `Primitives` are not yet metered (slice 06). A
 //! call whose maximum cost at the bundled prices does not fit in what is left is not sent
 //! ([`CostCapError`]); a reply is charged its actual cost, a failed or dropped call its
 //! estimate. `implement` also removes the components of the failed candidates it built.

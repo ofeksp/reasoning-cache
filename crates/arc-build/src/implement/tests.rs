@@ -2684,12 +2684,81 @@ fn unremovable_modal(
 async fn removal_failure_keeps_result() {
     let mut env = env();
     env.build_fn = unremovable_modal;
-    let (r, _) = implement("add", &[&modal("err"), &add_reply()], cfg(5, 0), &env).await;
+    // Two failed candidates: the first one's removal fails, the second's still happens.
+    let variant = format!("{MODAL_RS}\n// REMOVABLE-VARIANT-SENTINEL\n");
+    let replies = [
+        modal("err"),
+        helper_reply(&variant, &json!("err"), &json!(0)),
+        add_reply(),
+    ];
+    let replies: Vec<&str> = replies.iter().map(String::as_str).collect();
+    let (r, _) = implement("add", &replies, cfg(5, 0), &env).await;
     let c = r.unwrap();
-    assert_eq!(c.iterations, 2);
+    assert_eq!(c.iterations, 3);
     assert!(c.component.is_file());
     let modal = wasm_path(env.cache.path(), MODAL_RS);
     assert!(modal.is_dir(), "the removal failed");
+    assert!(
+        !wasm_path(env.cache.path(), &variant).exists(),
+        "a failed removal does not stop the next one"
+    );
+}
+
+#[tokio::test]
+async fn two_implements_share_budget() {
+    // Measured on a large budget: one accepted `add` costs one B and one J reply, and the
+    // next call's first B request has a fixed estimate.
+    let reply = cost_of(50);
+    let env = env();
+    let (b_fake, j_fake) = (
+        Arc::new(FakeTransport::new()),
+        Arc::new(FakeTransport::new()),
+    );
+    script(&b_fake, &[&add_reply(), &add_reply()]);
+    script(&j_fake, &[PASS, PASS]);
+    let b = builder_with(&b_fake, RoleConfigs::defaults(), cfg(5, 0));
+    let judge = judge_with(&b, &j_fake, cfg(5, 0));
+    let (mut first, mut second) = (env.library(), env.library());
+    let plan = analysis();
+    b.implement(&plan, TRANSCRIPT, "add", &env, &judge, &mut first)
+        .await
+        .unwrap();
+    b.implement(&plan, TRANSCRIPT, "add", &env, &judge, &mut second)
+        .await
+        .unwrap();
+    assert_eq!(b.budget().spent().0, 4 * reply);
+    let next = estimate(&b_fake.requests()[1]);
+
+    // The first call's spend leaves too little for the second call's first B request.
+    let (b_fake, j_fake) = (
+        Arc::new(FakeTransport::new()),
+        Arc::new(FakeTransport::new()),
+    );
+    script(&b_fake, &[&add_reply(), &add_reply()]);
+    script(&j_fake, &[PASS, PASS]);
+    let mut c = cfg(5, 0);
+    c.max_build_cost = MicroUsd(2 * reply + next - 1);
+    let b = builder_with(&b_fake, RoleConfigs::defaults(), c.clone());
+    let judge = judge_with(&b, &j_fake, c);
+    let (mut first, mut second) = (env.library(), env.library());
+    let plan = analysis();
+    b.implement(&plan, TRANSCRIPT, "add", &env, &judge, &mut first)
+        .await
+        .unwrap();
+    let r = b
+        .implement(&plan, TRANSCRIPT, "add", &env, &judge, &mut second)
+        .await;
+    assert!(
+        matches!(
+            r,
+            Err(ImplementError::CostCap {
+                phase: Phase::Implementation,
+                ..
+            })
+        ),
+        "{r:?}"
+    );
+    assert_eq!((b_fake.calls(), j_fake.calls()), (1, 1));
 }
 
 #[tokio::test]

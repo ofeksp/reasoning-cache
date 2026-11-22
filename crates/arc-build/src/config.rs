@@ -102,10 +102,12 @@ pub struct BuilderConfig {
     /// sources are cut and hits dropped to fit. Default 64 KiB, at least
     /// [`MIN_REUSE_BYTES`] (D41 b).
     pub max_reuse_bytes: usize,
-    /// Most one build may spend on model calls (B's Phases 1–4, Phase 5 candidates, every J
-    /// member), at the bundled prices, on top of the budget guard's caps (PLAN M4's cost cap).
-    /// Each call reserves its maximum cost first and is refused if it does not fit
-    /// ([`crate::BuildBudget`]). Default $10; at least one micro-dollar, at most
+    /// Most one build may spend on model calls: every B and J call (B's Phases 1–4 and
+    /// format re-asks, Phase 5 candidates, every J member), at the bundled prices, on top of
+    /// the budget guard's caps (PLAN M4's cost cap). Each call reserves its maximum cost first
+    /// and is refused if it does not fit ([`crate::BuildBudget`], whose cap must equal this).
+    /// Not yet metered: calls a dispatched candidate makes through the caller-supplied
+    /// `Primitives` (slice 06). Default $10; at least one micro-dollar, at most
     /// [`MONTHLY_CEILING`] (D43).
     pub max_build_cost: MicroUsd,
 }
@@ -189,6 +191,14 @@ pub enum ConfigError {
     BuildCostTooHigh {
         /// The configured value.
         value: MicroUsd,
+    },
+    /// The build budget's cap differs from `max_build_cost` (D43 a: the cap has one value).
+    #[error("builder config: max_build_cost {config} differs from the build budget's cap {budget}")]
+    BudgetCapMismatch {
+        /// The configured `max_build_cost`.
+        config: MicroUsd,
+        /// The budget's cap.
+        budget: MicroUsd,
     },
 }
 

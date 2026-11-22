@@ -98,6 +98,19 @@ impl BuildBudget {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// `config` (validated) with this budget: its `max_build_cost` must be the cap, so a
+    /// [`crate::Builder`] or [`crate::Judge`] never runs with a cap other than its config's.
+    pub(crate) fn check(&self, config: &BuilderConfig) -> Result<(), ConfigError> {
+        config.validate()?;
+        if config.max_build_cost != self.cap {
+            return Err(ConfigError::BudgetCapMismatch {
+                config: config.max_build_cost,
+                budget: self.cap,
+            });
+        }
+        Ok(())
+    }
+
     /// Reserves `request`'s maximum cost, or refuses it (D43 b). The check and the
     /// reservation are one step under the lock, so concurrent calls cannot jointly overshoot.
     pub(crate) fn reserve(

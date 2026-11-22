@@ -394,3 +394,83 @@ async fn cap_spans_phases_and_judge() {
     let iso = b.isolate(QUERY, TRANSCRIPT).await.unwrap();
     b.decompose(QUERY, TRANSCRIPT, &iso).await.unwrap();
 }
+
+#[tokio::test]
+async fn reask_is_metered() {
+    let mut c = cfg(10_000_000);
+    c.max_format_retries = 1;
+    // Charged: an invalid first reply, then a valid re-ask.
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &["no JSON here", ISO]);
+    let b = budget(10_000_000);
+    let client = Arc::new(LlmClient::fake(RoleConfigs::defaults(), Arc::clone(&fake)));
+    Builder::new(client, c.clone(), Arc::clone(&b))
+        .unwrap()
+        .isolate(QUERY, TRANSCRIPT)
+        .await
+        .unwrap();
+    assert_eq!(fake.calls(), 2);
+    assert_eq!(b.spent(), reply_cost().saturating_add(reply_cost()));
+    let reask = estimate(&fake.requests()[1]);
+
+    // Refused: room for the first reply but not for the re-ask's estimate.
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &["no JSON here", ISO]);
+    let cap = reply_cost().0 + reask.0 - 1;
+    c.max_build_cost = MicroUsd(cap);
+    let b = budget(cap);
+    let client = Arc::new(LlmClient::fake(RoleConfigs::defaults(), Arc::clone(&fake)));
+    let err = Builder::new(client, c, Arc::clone(&b))
+        .unwrap()
+        .isolate(QUERY, TRANSCRIPT)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, PhaseError::CostCap { .. }), "{err:?}");
+    assert_eq!(fake.calls(), 1, "the re-ask is never sent");
+}
+
+#[test]
+fn budget_cap_must_match_config() {
+    let b = budget(5_000_000);
+    let fake = Arc::new(FakeTransport::new());
+    let client = Arc::new(LlmClient::fake(RoleConfigs::defaults(), fake));
+    let expected = ConfigError::BudgetCapMismatch {
+        config: MicroUsd(10_000_000),
+        budget: MicroUsd(5_000_000),
+    };
+    let other = cfg(10_000_000);
+    let err = Builder::new(Arc::clone(&client), other.clone(), Arc::clone(&b)).unwrap_err();
+    assert_eq!(err, expected);
+    let err = Judge::new(Arc::clone(&client), other, Arc::clone(&b)).unwrap_err();
+    assert_eq!(err, expected);
+    // An invalid config is still rejected as such.
+    let mut invalid = cfg(5_000_000);
+    invalid.max_depth = 0;
+    let err = Builder::new(client, invalid, b).unwrap_err();
+    assert_eq!(err, ConfigError::Zero { field: "max_depth" });
+}
+
+#[test]
+fn arithmetic_saturates() {
+    let req = request();
+    let e = estimate(&req);
+    let b = budget(arc_llm::budget::MONTHLY_CEILING.0);
+    // A reply priced at the largest amount: spent reaches the top.
+    let mut r = b.reserve(&req).unwrap();
+    r.actual = Some(MicroUsd(u64::MAX));
+    drop(r);
+    assert_eq!(b.spent(), MicroUsd(u64::MAX));
+    // One more micro-dollar sticks there instead of wrapping to zero.
+    drop(Reservation {
+        budget: &b,
+        estimate: e,
+        actual: Some(MicroUsd(1)),
+    });
+    assert_eq!(b.spent(), MicroUsd(u64::MAX), "saturated");
+    // Every later call is refused: spent + estimate does not wrap under the cap.
+    match b.reserve(&req) {
+        Err(CostCapError::OverCap { spent, .. }) => assert_eq!(spent, MicroUsd(u64::MAX)),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert_eq!(b.reserved(), MicroUsd::ZERO);
+}
