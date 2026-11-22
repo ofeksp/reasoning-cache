@@ -176,3 +176,8 @@ the orchestration. Sources for that review:
   commands work. A round-1 spec amendment (accepting a bound the spec reviewer judged
   acceptable) kept the slice to two rounds; all four reviewers independently found the cap's
   two sources of truth, which a spec line ("the cap lives in one place") would have prevented.
+- M4/04 (lead, 2026-11-22): the paper isn't in the repo, so each lead re-fetches it. A
+  `web-fetch` subagent on the arXiv HTML gave an accurate section summary in one minute. A
+  short `docs/paper-notes.md` holding the paper's construction and invocation details would
+  save that fetch and stop leads working from memory. Polling a PR with `gh pr view` prints a
+  long `gh event listen` hint on stderr every 10 s; redirect stderr in poll loops.
