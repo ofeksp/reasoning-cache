@@ -66,5 +66,5 @@ pub use narration::NarrationError;
 pub use phases::{Builder, MAX_PROBLEMS};
 pub use root::{
     EntryPointError, EntryPoints, EntryRecord, ParameterSpec, RootError, RootFailReason,
-    RootFailure, RootStage, RootValidation, ValidatedRoot,
+    RootFailure, RootStage, RootTexts, RootValidation, ValidatedRoot,
 };

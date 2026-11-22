@@ -99,5 +99,5 @@ is no fix loop back to B.
 
 Only a passing root (`ValidatedRoot`) can be registered in `arc_build::EntryPoints`, under two
 keys: the template exactly as B wrote it (`{{1}}`, `{{2}}`, …) and the original question. Both
-resolve to one record: the root's description, the template and the parameter specs in slot
-order. Registration is all-or-nothing: if either key is already there, nothing changes.
+resolve to one record: the root's description, the path and SHA-256 of the component that was
+validated, the template and the parameter specs in slot order. Registration is all-or-nothing: if either key is already there, nothing changes.

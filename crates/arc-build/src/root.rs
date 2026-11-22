@@ -14,11 +14,12 @@
 //!
 //! [`BuilderConfig::extraction_round_trips`]: crate::BuilderConfig::extraction_round_trips
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use arc_core::{DescriptionRegistry, Outputs, RegistryError};
 use arc_embed::Embedder;
-use arc_host::CacheModule;
+use arc_host::{CacheModule, ComponentDigest};
 use arc_llm::Role;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -50,6 +51,11 @@ pub struct ParameterSpec {
 pub struct EntryRecord {
     /// The root function's description (its key in the function registry).
     pub root: String,
+    /// The validated root's built component (its library entry's, content-addressed by
+    /// source, D35), so a store can pin exactly what was validated (slice 05).
+    pub component: PathBuf,
+    /// The SHA-256 of the validated root's component.
+    pub digest: ComponentDigest,
     /// The template, exactly as B wrote it (`{{k}}` slots, D37).
     pub template: String,
     /// The parameter specs, in slot order (IS2's extractor reads them, §2.2.2).
@@ -81,6 +87,18 @@ impl ValidatedRoot {
     pub fn query(&self) -> &str {
         &self.query
     }
+}
+
+/// The texts one root validation is checked against (D44 a), by name so they cannot be
+/// swapped silently.
+#[derive(Debug, Clone, Copy)]
+pub struct RootTexts<'a> {
+    /// The raw user input, as given to `analyze` (the second entry key, T's input).
+    pub query: &'a str,
+    /// S's visible solution (D20).
+    pub transcript: &'a str,
+    /// The golden label: J's expected answer.
+    pub golden: &'a str,
 }
 
 /// Which stage failed (D44 g).
@@ -184,6 +202,7 @@ struct ExtractionReply {
 struct Root<'a> {
     function: &'a PlannedFunction,
     module: Arc<CacheModule>,
+    component: PathBuf,
     env: &'a HostEnv,
     judge: &'a Judge,
     library: &'a FunctionLibrary,
@@ -192,38 +211,37 @@ struct Root<'a> {
 
 impl Builder {
     /// Root-level validation (§2.2.1, end of Phase 5; D44) of the root `library` holds for
-    /// `analysis`. `query` is the raw user input (as given to `analyze`), `transcript` S's
-    /// visible solution (D20), `golden` the golden label. Stage 1 runs the root on the Phase 3
+    /// `analysis`, against `texts` (the raw query, the transcript, the golden label). Stage 1 runs the root on the Phase 3
     /// values and has `judge` compare it with `golden`; Stage 2 makes
     /// `extraction_round_trips` rounds of T extraction, run and judgement. The first failure
     /// ends validation. Caller errors are reported before any model call (D44 b).
     ///
     /// At most `N × (1 + max_format_retries)` T calls and `(1 + N) × judge_committee_size ×
     /// (1 + max_format_retries)` J calls, each metered by the build budget (D44 i).
-    #[allow(clippy::too_many_arguments, reason = "the spec's inputs, D44 a")]
     pub async fn validate_root(
         &self,
         analysis: &Analysis,
-        query: &str,
-        transcript: &str,
-        golden: &str,
+        texts: RootTexts<'_>,
         env: &HostEnv,
         judge: &Judge,
         library: &FunctionLibrary,
     ) -> Result<RootValidation, RootError> {
-        let (function, module) =
-            self.root_inputs(analysis, query, transcript, golden, judge, library)?;
+        let reference = Reference {
+            transcript: texts.transcript.to_owned(),
+            expected_answer: Some(texts.golden.to_owned()),
+        };
+        let (function, module, component) =
+            self.root_inputs(analysis, texts, &reference, judge, library)?;
         let root = Root {
             function,
             module,
+            component,
             env,
             judge,
             library,
-            reference: Reference {
-                transcript: transcript.to_owned(),
-                expected_answer: Some(golden.to_owned()),
-            },
+            reference,
         };
+        let query = texts.query;
         let params = &analysis.parameters.parameters;
         let phase3: Outputs = (params.iter())
             .map(|p| (p.description.clone(), p.value.clone()))
@@ -260,6 +278,8 @@ impl Builder {
         Ok(RootValidation::Passed(ValidatedRoot {
             record: EntryRecord {
                 root: function.description.clone(),
+                component: root.component.clone(),
+                digest: root.module.digest(),
                 template: analysis.parameters.template.clone(),
                 parameters: specs,
             },
@@ -267,17 +287,21 @@ impl Builder {
         }))
     }
 
-    /// The caller checks of D44 (b), all before any model call: the root's planned function
-    /// and its registered module.
+    /// The caller checks of D44 (b), all before any model call or run: the root's planned
+    /// function, its registered module and component. The reference is also checked against
+    /// the judge's own caps, so J never refuses it after the paid root run.
     fn root_inputs<'a>(
         &self,
         analysis: &'a Analysis,
-        query: &str,
-        transcript: &str,
-        golden: &str,
+        RootTexts {
+            query,
+            transcript,
+            golden,
+        }: RootTexts<'_>,
+        reference: &Reference,
         judge: &Judge,
         library: &FunctionLibrary,
-    ) -> Result<(&'a PlannedFunction, Arc<CacheModule>), RootError> {
+    ) -> Result<(&'a PlannedFunction, Arc<CacheModule>, PathBuf), RootError> {
         let cfg = self.config();
         let mut problems = validate::parameters(&analysis.parameters, cfg);
         problems.extend(validate::plan(&analysis.plan, &analysis.parameters, cfg));
@@ -294,6 +318,9 @@ impl Builder {
                 problems.push(format!("the {what} is empty"));
             }
         }
+        if let Err(e) = judge.check_reference(reference) {
+            problems.push(e.to_string());
+        }
         if !Arc::ptr_eq(self.budget(), judge.budget()) {
             problems.push("the judge must share the builder's build budget".to_owned());
         }
@@ -304,11 +331,14 @@ impl Builder {
         let plan = &analysis.plan;
         let function = plan.functions.iter().find(|f| f.id == plan.root);
         let module = function.and_then(|f| {
-            let registered = library.entry(&f.description).is_some();
-            registered.then(|| library.registry().get_exact(&f.description).cloned())?
+            let component = library.entry(&f.description)?.component.clone();
+            let module = library.registry().get_exact(&f.description)?;
+            Some((Arc::clone(module), component))
         });
         match (function, module) {
-            (Some(function), Some(module)) if problems.is_empty() => Ok((function, module)),
+            (Some(function), Some((module, component))) if problems.is_empty() => {
+                Ok((function, module, component))
+            }
             (function, module) => {
                 if let (Some(f), None) = (function, module) {
                     let d = validate::quote(&f.description);
@@ -330,7 +360,10 @@ impl Builder {
         let phase = Phase::Extraction { round };
         let data = json!({ "round": round, "query": query, "parameters": specs });
         let (client, cfg, budget) = (self.client(), self.config(), self.budget());
-        let asker = Asker::new(client, cfg, budget, Role::Target, phase);
+        // T's values are free JSON: only the top-level `parameters` object skips the
+        // positional-artifact check (D44 f).
+        let asker =
+            Asker::new(client, cfg, budget, Role::Target, phase).with_free_field("parameters");
         let reply = asker.ask(prompts::extract_system(), &data, |r: ExtractionReply| {
             let problems = extraction_problems(&r.parameters, specs);
             (r.parameters, problems)

@@ -249,6 +249,7 @@ pub(crate) struct Asker<'a> {
     budget: &'a BuildBudget,
     role: Role,
     phase: Phase,
+    free: Option<&'static str>,
 }
 
 impl<'a> Asker<'a> {
@@ -265,7 +266,15 @@ impl<'a> Asker<'a> {
             budget,
             role,
             phase,
+            free: None,
         }
+    }
+
+    /// The same, with the top-level field `key` of every reply exempt from the positional
+    /// check (its value is free JSON: T's `parameters`, D44 f).
+    pub(crate) fn with_free_field(mut self, key: &'static str) -> Self {
+        self.free = Some(key);
+        self
     }
 
     /// Ask, then parse and validate the reply; re-ask with the reply and its problems at most
@@ -304,7 +313,7 @@ impl<'a> Asker<'a> {
                 let len = text.len();
                 return Err(PhaseError::ReplyTooLarge { phase, len, cap });
             }
-            let problems = match parse_artifact::<R>(&text) {
+            let problems = match parse_artifact::<R>(&text, self.free) {
                 Ok(reply) => {
                     let (artifact, problems) = check(reply);
                     if problems.is_empty() {
@@ -416,10 +425,20 @@ const MORE_THAN_ONE: &str =
 /// fields and wrong types. "JSON next to the block" is any `{` followed by `"` or `}`, or `[`
 /// followed by `"`, `{`, `[` or `]`, in the prose around the block: prose that happens to
 /// look like that (e.g. "an empty {} object") is a false rejection, which costs a re-ask but
-/// never accepts a wrong artifact (accepted in review, D37).
-fn parse_artifact<R: DeserializeOwned>(text: &str) -> Result<R, String> {
+/// never accepts a wrong artifact (accepted in review, D37). The top-level field `free`, if
+/// any, is not checked for positional structs (free JSON, D44 f).
+pub(crate) fn parse_artifact<R: DeserializeOwned>(
+    text: &str,
+    free: Option<&str>,
+) -> Result<R, String> {
     let value = extract_json(text)?;
-    if let Some(problem) = positional(&value) {
+    let problem = match &value {
+        Value::Object(map) => (map.iter())
+            .filter(|(key, _)| Some(key.as_str()) != free)
+            .find_map(|(key, child)| positional_field(key, child)),
+        _ => positional(&value),
+    };
+    if let Some(problem) = problem {
         return Err(problem);
     }
     serde_json::from_value(value).map_err(|e| format!("the JSON artifact does not match: {e}"))
@@ -513,27 +532,30 @@ fn looks_like_json(s: &str) -> bool {
 const STRUCT_LISTS: [&str; 4] = ["operations", "children", "parameters", "functions"];
 
 /// A problem if an artifact struct is written as an array (positional form). Parameter
-/// values (`value`, T's `parameters` object) are free JSON and are not visited. Recursion is bounded by `serde_json`'s nesting
+/// `value`s are free JSON and are not visited. Recursion is bounded by `serde_json`'s nesting
 /// limit (128), which the value already passed.
 fn positional(value: &Value) -> Option<String> {
     match value {
-        Value::Object(map) => map.iter().find_map(|(key, child)| {
-            // Parameter values are free JSON: Phase 3's `value`, and T's `parameters` object
-            // (description -> value, D44 f; in B's artifacts `parameters` is an array).
-            if key == "value" || (key == "parameters" && child.is_object()) {
-                return None;
-            }
-            if STRUCT_LISTS.contains(&key.as_str())
-                && let Value::Array(items) = child
-                && let Some(i) = items.iter().position(|e| !e.is_object())
-            {
-                return Some(format!("{key}[{i}] must be a JSON object"));
-            }
-            positional(child)
-        }),
+        Value::Object(map) => map
+            .iter()
+            .find_map(|(key, child)| positional_field(key, child)),
         Value::Array(items) => items.iter().find_map(positional),
         _ => None,
     }
+}
+
+/// [`positional`] for one field of an object.
+fn positional_field(key: &str, child: &Value) -> Option<String> {
+    if key == "value" {
+        return None;
+    }
+    if STRUCT_LISTS.contains(&key)
+        && let Value::Array(items) = child
+        && let Some(i) = items.iter().position(|e| !e.is_object())
+    {
+        return Some(format!("{key}[{i}] must be a JSON object"));
+    }
+    positional(child)
 }
 
 #[cfg(test)]

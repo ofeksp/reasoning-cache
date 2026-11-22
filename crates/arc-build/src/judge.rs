@@ -143,17 +143,9 @@ impl Judge {
     /// never refused here; escaped, it can reach 6x its cap, slice 07). The run is measured
     /// as sent: JSON-escaped, every `<` as six bytes ([`prompts::escape`]).
     fn check_case(&self, run: &CandidateRun, reference: &Reference) -> Result<(), PhaseError> {
+        self.check_reference(reference)?;
         let phase = Phase::Judge { member: None };
         let cfg = &self.config;
-        check_len(
-            phase,
-            "transcript",
-            &reference.transcript,
-            cfg.max_transcript_bytes,
-        )?;
-        if let Some(expected) = &reference.expected_answer {
-            check_len(phase, "expected answer", expected, cfg.max_query_bytes)?;
-        }
         let (len, cap) = (sent_len(run), cfg.max_judge_case_bytes);
         if len > cap {
             let what = "run";
@@ -167,6 +159,23 @@ impl Judge {
         if run.description.trim().is_empty() {
             let problems = vec!["the description is empty".to_owned()];
             return Err(PhaseError::InvalidInput { phase, problems });
+        }
+        Ok(())
+    }
+
+    /// The reference part of [`Self::check_case`]: what [`Self::judge`] would refuse in
+    /// `reference` whatever the run (root validation checks it before running, D44 b).
+    pub(crate) fn check_reference(&self, reference: &Reference) -> Result<(), PhaseError> {
+        let phase = Phase::Judge { member: None };
+        let cfg = &self.config;
+        check_len(
+            phase,
+            "transcript",
+            &reference.transcript,
+            cfg.max_transcript_bytes,
+        )?;
+        if let Some(expected) = &reference.expected_answer {
+            check_len(phase, "expected answer", expected, cfg.max_query_bytes)?;
         }
         Ok(())
     }

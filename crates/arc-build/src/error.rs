@@ -50,6 +50,22 @@ impl fmt::Display for Phase {
     }
 }
 
+impl PhaseError {
+    /// The phase (or J member, or T round) whose call or input failed.
+    pub fn phase(&self) -> Phase {
+        match self {
+            PhaseError::Llm { phase, .. }
+            | PhaseError::CostCap { phase, .. }
+            | PhaseError::Request { phase, .. }
+            | PhaseError::Truncated { phase }
+            | PhaseError::ReplyTooLarge { phase, .. }
+            | PhaseError::InputTooLarge { phase, .. }
+            | PhaseError::InvalidInput { phase, .. }
+            | PhaseError::Invalid { phase, .. } => *phase,
+        }
+    }
+}
+
 /// Why a phase (or J, [`Phase::Judge`]) failed; "B" below reads "J" for the judge. Never contains the API key (see [`LlmError`]).
 #[derive(Debug, thiserror::Error)]
 pub enum PhaseError {
