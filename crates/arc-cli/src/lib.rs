@@ -7,7 +7,7 @@
 //!   with every untrusted string escaped ([`arc_build::display_safe`]).
 //!
 //! `main.rs` only hands the arguments and the environment to [`run`]. Output never panics: a
-//! closed stdout or stderr (`arc | head`) is ignored, so the exit code stays 0, 1 or 2.
+//! closed stdout or stderr (`arc | head`) is ignored, so the exit code stays 0, 1, 2 or 130.
 
 mod args;
 mod build;
@@ -38,7 +38,7 @@ pub(crate) fn note(text: &str) {
 
 /// Runs `arc` on `args` (without the program name) and the environment `env`, printing to
 /// stdout and stderr. Exit code 0 on success, 1 when a build or its setup failed (or an
-/// `ARC_*`/`ANTHROPIC_*` variable is not UTF-8), 2 on a usage error.
+/// `ARC_*`/`ANTHROPIC_*` variable is not UTF-8), 2 on a usage error, 130 after SIGINT/SIGTERM.
 pub fn run(args: Vec<OsString>, env: &Env) -> ExitCode {
     let command = match parse(args) {
         Ok(command) => command,
@@ -59,9 +59,13 @@ pub fn run(args: Vec<OsString>, env: &Env) -> ExitCode {
             say(&roles(&lookup));
         }
         Command::Build(build_args) => {
-            if let Err(e) = env.check().and_then(|()| build::run(&build_args, &lookup)) {
-                note(&format!("arc build: {e}"));
-                return ExitCode::from(1);
+            let result = env
+                .check()
+                .map_err(build::RunError::from)
+                .and_then(|()| build::run(&build_args, &lookup));
+            if let Err(e) = result {
+                note(&format!("arc build: {}", e.message));
+                return ExitCode::from(e.code);
             }
         }
     }

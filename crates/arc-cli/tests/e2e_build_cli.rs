@@ -11,11 +11,12 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::io::{Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::Arc;
-use std::time::Duration;
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use arc_build::{CacheStore, LOCK_FILE, LoadEnv, RootTexts, StoreKey, build_cache};
 use arc_embed::{EMBEDDING_DIM, Embedder, FakeEmbedder};
@@ -154,11 +155,12 @@ impl Sandbox {
 /// Runs `cmd` with piped output; kills it and fails after [`TIMEOUT`] (a blocked open must not
 /// hang the suite).
 fn run(cmd: &mut Command) -> Output {
-    let child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    run_with(cmd.stdout(Stdio::piped()))
+}
+
+/// [`run`] with the stdout the caller set.
+fn run_with(cmd: &mut Command) -> Output {
+    let child = cmd.stderr(Stdio::piped()).spawn().unwrap();
     let pid = child.id();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || tx.send(child.wait_with_output()));
@@ -235,11 +237,55 @@ fn script() -> Vec<String> {
 /// The replay fixtures of the build `arc build` makes: the same build environment
 /// (`arc_cli::build_env`) on a scripted fake, its requests paired with the scripted bodies.
 /// Only the candidate build directories differ (warm, shared), which no request carries.
-fn write_fixtures(dir: &Path) {
+/// Returns the key of the first request's fixture.
+fn write_fixtures(dir: &Path) -> String {
+    let (fake, replies) = fake_build(&script());
+    let requests = fake.requests();
+    assert_eq!(requests.len(), replies.len());
+    let first = fixture_key(&serde_json::to_value(&requests[0]).unwrap());
+    let mut fixtures = BTreeMap::new();
+    for (request, body) in requests.iter().zip(replies) {
+        let fixture = Fixture {
+            v: FIXTURE_VERSION,
+            request: serde_json::to_value(request).unwrap(),
+            status: 200,
+            body,
+        };
+        if let Some(previous) = fixtures.insert(fixture.key(), fixture.clone()) {
+            assert_eq!(previous.body, fixture.body, "one request, two replies");
+        }
+    }
+    for (key, fixture) in fixtures {
+        let path = dir.join(format!("{key}.json"));
+        std::fs::write(path, serde_json::to_string(&fixture).unwrap()).unwrap();
+    }
+    first
+}
+
+fn fixture_key(request: &Value) -> String {
+    Fixture {
+        v: FIXTURE_VERSION,
+        request: request.clone(),
+        status: 200,
+        body: String::new(),
+    }
+    .key()
+}
+
+/// The key of the first request `arc build` sends for the sandbox's texts (B's Phase 1): a
+/// fake with no reply records it and the build stops there, with no guest build.
+fn first_fixture_key() -> String {
+    let (fake, _) = fake_build(&[]);
+    fixture_key(&serde_json::to_value(&fake.requests()[0]).unwrap())
+}
+
+/// Runs the build `arc build` makes (the same `arc_cli::build_env`) on a fake scripted with
+/// `script`; returns the fake and the scripted bodies. A short script ends the build early.
+fn fake_build(script: &[String]) -> (Arc<FakeTransport>, Vec<String>) {
     let scratch = private_tempdir();
     let store = scratch.path().join("store");
     let fake = Arc::new(FakeTransport::new());
-    let replies: Vec<String> = script().iter().map(|r| reply(r)).collect();
+    let replies: Vec<String> = script.iter().map(|r| reply(r)).collect();
     for r in &replies {
         fake.push_raw(r.clone());
     }
@@ -261,27 +307,11 @@ fn write_fixtures(dir: &Path) {
         .enable_all()
         .build()
         .unwrap();
-    runtime
-        .block_on(build_cache(texts, &store, key, &env))
-        .unwrap_or_else(|e| panic!("fixture build failed: {e}"));
-    let requests = fake.requests();
-    assert_eq!(requests.len(), replies.len());
-    let mut fixtures = BTreeMap::new();
-    for (request, body) in requests.iter().zip(replies) {
-        let fixture = Fixture {
-            v: FIXTURE_VERSION,
-            request: serde_json::to_value(request).unwrap(),
-            status: 200,
-            body,
-        };
-        if let Some(previous) = fixtures.insert(fixture.key(), fixture.clone()) {
-            assert_eq!(previous.body, fixture.body, "one request, two replies");
-        }
+    let result = runtime.block_on(build_cache(texts, &store, key, &env));
+    if !script.is_empty() {
+        result.unwrap_or_else(|e| panic!("fixture build failed: {e}"));
     }
-    for (key, fixture) in fixtures {
-        let path = dir.join(format!("{key}.json"));
-        std::fs::write(path, serde_json::to_string(&fixture).unwrap()).unwrap();
-    }
+    (fake, replies)
 }
 
 /// C1: a replayed build exits 0, prints the store, both entry keys, the function, attempts and
@@ -331,6 +361,51 @@ fn c1_a_replayed_build_prints_its_outcome_and_the_store_loads() {
         .load(&load_env)
         .unwrap_or_else(|e| panic!("load failed: {e}"));
     assert!(loaded.library.registry().get_exact(ROOT).is_some());
+
+    // The reader of stdout went away (`arc build … | head`): the saved cache is still a
+    // success (exit 0), not "writing the outcome failed".
+    let store = sandbox.file("store-closed-stdout");
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let mut cmd = build_command(&sandbox, &fixtures, &store);
+    let output = run_with(cmd.stdout(writer));
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(store.join("manifest.json").is_file());
+
+    // Any other stdout error after the save (here: a full non-blocking pipe, `WouldBlock`)
+    // exits 1 and says the cache was saved.
+    let store = sandbox.file("store-full-stdout");
+    let (reader, writer) = std::io::pipe().unwrap();
+    rustix::fs::fcntl_setfl(&writer, rustix::fs::OFlags::NONBLOCK).unwrap();
+    let mut filler = writer.try_clone().unwrap();
+    while filler.write(&[b'x'; 4096]).is_ok() {}
+    let mut cmd = build_command(&sandbox, &fixtures, &store);
+    let output = run_with(cmd.stdout(writer));
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    let saved = format!(
+        "the cache was saved in {}, but writing the outcome failed",
+        store.display()
+    );
+    assert!(stderr.contains(&saved), "{stderr}");
+    assert!(store.join("manifest.json").is_file());
+    // The reader stays open until `arc` has exited, so its write saw a full pipe, not EPIPE.
+    drop((filler, reader));
+}
+
+/// `arc build` on the sandbox's files, replayed from `fixtures`, into `store`.
+fn build_command(sandbox: &Sandbox, fixtures: &Path, store: &Path) -> Command {
+    let mut cmd = sandbox.arc();
+    cmd.arg("build");
+    for name in ["query", "transcript", "golden"] {
+        cmd.arg(format!("--{name}")).arg(sandbox.file(name));
+    }
+    cmd.arg("--replay")
+        .arg(fixtures)
+        .arg("--store")
+        .arg(store)
+        .stdin(Stdio::null());
+    cmd
 }
 
 /// C2: without `--replay` and without `ARC_LIVE=1` the live gate refuses before anything is
@@ -796,4 +871,218 @@ fn a_closed_pipe_keeps_the_exit_code() {
         .status()
         .unwrap();
     assert_eq!(status.code(), Some(2));
+}
+
+/// The role table refuses a non-UTF-8 `ARC_*` value by name too (plain `arc`).
+#[test]
+fn the_role_table_refuses_a_non_utf8_variable() {
+    use std::os::unix::ffi::OsStringExt as _;
+    let sandbox = Sandbox::new();
+    let output = run(sandbox.arc().env(
+        "ARC_MODEL_TARGET",
+        std::ffi::OsString::from_vec(b"m\xff".to_vec()),
+    ));
+    assert_eq!(output.status.code(), Some(1));
+    assert_fails_with(
+        &output,
+        &["arc: environment variable(s) not valid UTF-8: ARC_MODEL_TARGET"],
+    );
+    assert_eq!(text(&output.stdout), "");
+}
+
+/// A running `arc` whose stdout and stderr are collected by threads, so the test can poll them.
+struct Running {
+    child: Child,
+    stdout: Arc<Mutex<Vec<u8>>>,
+    stderr: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Running {
+    fn spawn(cmd: &mut Command) -> Self {
+        let mut child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let collect = |mut from: Box<dyn std::io::Read + Send>| {
+            let into = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&into);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = from.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    sink.lock().unwrap().extend_from_slice(&buf[..n]);
+                }
+            });
+            into
+        };
+        let stdout = collect(Box::new(child.stdout.take().unwrap()));
+        let stderr = collect(Box::new(child.stderr.take().unwrap()));
+        Self {
+            child,
+            stdout,
+            stderr,
+        }
+    }
+
+    fn stderr(&self) -> String {
+        String::from_utf8_lossy(&self.stderr.lock().unwrap()).into_owned()
+    }
+
+    fn stdout(&self) -> String {
+        String::from_utf8_lossy(&self.stdout.lock().unwrap()).into_owned()
+    }
+
+    fn signal(&self, signal: rustix::process::Signal) {
+        let pid = rustix::process::Pid::from_raw(i32::try_from(self.child.id()).unwrap()).unwrap();
+        rustix::process::kill_process(pid, signal).unwrap();
+    }
+
+    /// Waits until stderr contains `needle`; fails (killing `arc`) after [`TIMEOUT`].
+    #[track_caller]
+    fn wait_for(&mut self, needle: &str) {
+        let start = Instant::now();
+        while !self.stderr().contains(needle) {
+            if start.elapsed() > TIMEOUT {
+                self.kill();
+                panic!("{needle:?} not on stderr: {}", self.stderr());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The exit status, or a failure (killing `arc`) after `timeout`.
+    #[track_caller]
+    fn wait_exit(&mut self, timeout: Duration) -> ExitStatus {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                // Let the collector threads read the last output.
+                std::thread::sleep(Duration::from_millis(200));
+                return status;
+            }
+            if start.elapsed() > timeout {
+                self.kill();
+                panic!("arc did not exit within {timeout:?}: {}", self.stderr());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn kill(&mut self) {
+        self.child.kill().ok();
+        self.child.wait().ok();
+    }
+}
+
+/// Replaces the fixture `key` in `dir` with a FIFO; returns the fixture's text (if it existed).
+fn fifo_fixture(dir: &Path, key: &str) -> (PathBuf, Option<String>) {
+    let path = dir.join(format!("{key}.json"));
+    let content = std::fs::read_to_string(&path).ok();
+    std::fs::remove_file(&path).ok();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    (path, content)
+}
+
+/// Opens `fifo` for writing once `arc` has opened it for reading (a non-blocking open fails
+/// with ENXIO until then), and keeps it blocking afterwards: `arc` then waits in `read`.
+#[track_caller]
+fn writer_once_read(fifo: &Path, arc: &mut Running) -> std::fs::File {
+    use rustix::fs::{Mode, OFlags};
+    let start = Instant::now();
+    loop {
+        match rustix::fs::open(
+            fifo,
+            OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => {
+                rustix::fs::fcntl_setfl(&fd, OFlags::empty()).unwrap();
+                return std::fs::File::from(fd);
+            }
+            Err(rustix::io::Errno::NXIO) if start.elapsed() < TIMEOUT => {
+                assert!(
+                    arc.child.try_wait().unwrap().is_none(),
+                    "arc exited: {}",
+                    arc.stderr()
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                arc.kill();
+                panic!("the FIFO was never opened by arc ({e}): {}", arc.stderr());
+            }
+        }
+    }
+}
+
+/// Signals always end `arc`: the first SIGINT/SIGTERM prints the stopping line at once, even
+/// while the build is blocked (here in a synchronous read of a FIFO fixture, where cleanup
+/// cannot run), and a second one exits immediately with 130.
+#[test]
+fn a_second_signal_exits_at_once() {
+    use rustix::process::Signal;
+    for (first, second, name) in [
+        (Signal::INT, Signal::INT, "SIGINT"),
+        (Signal::TERM, Signal::TERM, "SIGTERM"),
+    ] {
+        let sandbox = Sandbox::new();
+        let replay = sandbox.dir("replay");
+        let (fifo, _) = fifo_fixture(&replay, &first_fixture_key());
+        let store = sandbox.file("store");
+        let mut arc = Running::spawn(&mut build_command(&sandbox, &replay, &store));
+        let writer = writer_once_read(&fifo, &mut arc);
+        arc.signal(first);
+        arc.wait_for("stopping: cleaning up the build; press Ctrl-C again to exit now");
+        // Still alive: the blocked build cannot be cleaned up yet.
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(arc.child.try_wait().unwrap().is_none(), "{}", arc.stderr());
+        arc.signal(second);
+        let status = arc.wait_exit(Duration::from_secs(30));
+        assert_eq!(status.code(), Some(130), "{}", arc.stderr());
+        let again = format!("arc build: {name} again: exiting now without cleanup");
+        assert!(arc.stderr().contains(&again), "{}", arc.stderr());
+        drop(writer);
+    }
+}
+
+/// `arc build` itself stops the build on the first signal (D53): with the first fixture held
+/// back in a FIFO, SIGINT arrives while the build waits; once the fixture is delivered the
+/// build future is dropped at its next await instead of running to the save, the cleanup runs
+/// and `arc` exits 130 with no manifest. (Without the stop path the replayed build would
+/// finish and save the cache.) Extends C1's replayed build.
+#[test]
+fn c1_the_first_signal_stops_the_build_and_exits_130() {
+    let sandbox = Sandbox::new();
+    let fixtures = sandbox.dir("fixtures");
+    let first = write_fixtures(&fixtures);
+    let (fifo, content) = fifo_fixture(&fixtures, &first);
+    let content = content.unwrap();
+    let store = sandbox.file("store");
+    let mut arc = Running::spawn(&mut build_command(&sandbox, &fixtures, &store));
+    let mut writer = writer_once_read(&fifo, &mut arc);
+    arc.signal(rustix::process::Signal::INT);
+    arc.wait_for("stopping: cleaning up the build");
+    writer.write_all(content.as_bytes()).unwrap();
+    drop(writer);
+    let status = arc.wait_exit(TIMEOUT);
+    let stderr = arc.stderr();
+    assert_eq!(status.code(), Some(130), "{stderr}");
+    assert!(
+        stderr.contains(
+            "arc build: interrupted (SIGINT); the build was stopped and its new components \
+             removed"
+        ),
+        "{stderr}"
+    );
+    assert!(!store.join("manifest.json").exists());
+    assert!(!arc.stdout().contains("cache built"), "{}", arc.stdout());
 }

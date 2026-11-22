@@ -40,6 +40,10 @@ D46 do not collide with it.
   per-user key may then exist (created once per user, it holds nothing of the build). See D53
   for the round-1 additions (flag-like values, non-UTF-8 environment, store-path control
   characters, toolchain pre-check, ending the client, signals, closed pipes).
+- **Signals** (review round 2). The first SIGINT/SIGTERM prints a stopping line at once, drops
+  the build future and waits for the cleanup, then reports whether the cache had been saved;
+  a second one exits immediately. Both exit 130. The immediate exit skips the remaining cleanup
+  and may leave the store's lock file and swept components, as `kill` would.
 - **(b) Client.** Without `--replay`, one client, `LlmClient::live_from_env` over the process
   environment, serves B, J and T: nothing is sent without `ARC_LIVE=1`, a key and
   `ARC_BUDGET_USD` (M2 guard, D48), and the build's D43 cap (`BuilderConfig::default()`,

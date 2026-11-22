@@ -520,10 +520,12 @@ fn pending_build(flag: &Arc<AtomicBool>) -> impl Future<Output = Result<(), Stri
     }
 }
 
-/// A stop drops the running build and reports "interrupted"; without a stop the build's own
-/// result is returned.
+/// A stop drops the running build and returns the signal; a stop that is ready wins over a
+/// build that is also done; without a stop the build's own result is returned. The real
+/// signals are tested through the binary (`e2e_build_cli`), so this process never installs the
+/// exit-on-second-signal handler.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stop_drops_the_build_and_reports_interrupted() {
+async fn a_stop_drops_the_build_and_returns_the_signal() {
     let flag = Arc::new(AtomicBool::new(false));
     let result = tokio::time::timeout(
         Duration::from_secs(10),
@@ -531,32 +533,66 @@ async fn a_stop_drops_the_build_and_reports_interrupted() {
     )
     .await
     .unwrap_or_else(|_| panic!("the stop did not end the build"));
-    assert_eq!(
-        result.unwrap_err(),
-        "interrupted (SIGINT): the build was stopped and its new components removed"
-    );
+    assert_eq!(result, Err("SIGINT"));
     assert!(flag.load(Ordering::SeqCst), "not dropped");
+    let both = until_stopped(async { Ok(()) }, async { "SIGTERM" }).await;
+    assert_eq!(both, Err("SIGTERM"));
     let result = until_stopped(async { Err("own".to_owned()) }, std::future::pending()).await;
-    assert_eq!(result.unwrap_err(), "own");
+    assert_eq!(result, Ok(Err("own".to_owned())));
 }
 
-/// The real signals: SIGINT and SIGTERM sent to this process stop the build (the handlers are
-/// installed before the build starts, so the test process is not killed).
-#[tokio::test(flavor = "multi_thread")]
-async fn sigint_and_sigterm_stop_the_build() {
-    use rustix::process::{Signal, getpid, kill_process};
-    for (signal, name) in [(Signal::INT, "SIGINT"), (Signal::TERM, "SIGTERM")] {
-        let stop = stop_signals().unwrap();
-        let flag = Arc::new(AtomicBool::new(false));
-        kill_process(getpid(), signal).unwrap();
-        let result = tokio::time::timeout(
-            Duration::from_secs(10),
-            until_stopped(pending_build(&flag), stop),
+/// After an interrupt the store is looked at once the runtime has drained: a manifest the
+/// build saved means the cache was saved (D46 e); none, or one that was there before, means the
+/// build was stopped. Either way the exit code is 130.
+#[test]
+fn an_interrupt_reports_what_is_on_disk() {
+    let dir = private_tempdir();
+    let store = dir.path().join("s\u{1b}");
+    std::fs::create_dir(&store).unwrap();
+    let stopped = interrupted("SIGINT", &store, false);
+    assert_eq!(
+        stopped,
+        RunError {
+            message: "interrupted (SIGINT); the build was stopped and its new components \
+                      removed"
+                .to_owned(),
+            code: 130,
+        }
+    );
+    std::fs::write(store.join(MANIFEST_FILE), "{}").unwrap();
+    let saved = interrupted("SIGTERM", &store, false);
+    assert_eq!(saved.code, 130);
+    assert_eq!(
+        saved.message,
+        format!(
+            "interrupted (SIGTERM) after the cache was saved in {}",
+            display_safe(&store.display().to_string())
         )
-        .await
-        .unwrap_or_else(|_| panic!("{name} did not end the build"));
-        let e = result.unwrap_err();
-        assert!(e.starts_with(&format!("interrupted ({name})")), "{e}");
-        assert!(flag.load(Ordering::SeqCst));
+    );
+    assert!(!saved.message.contains('\u{1b}'));
+    assert_eq!(interrupted("SIGINT", &store, true), stopped);
+}
+
+/// A symlinked ancestor whose target holds a control character is refused too: arc-host builds
+/// under the canonical path.
+#[test]
+fn a_store_behind_a_symlink_to_a_control_character_is_refused() {
+    let dir = private_tempdir();
+    let target = dir.path().join("a\u{1f}b");
+    std::fs::create_dir(&target).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    for store in [link.join("s"), link.join("s/t"), link.clone()] {
+        let e = check_store_path(&store).unwrap_err();
+        assert!(
+            e.starts_with("store directory (resolved) ")
+                && e.contains("a\\u{1f}b")
+                && e.contains("contains a control character"),
+            "{e}"
+        );
     }
+    let plain = dir.path().join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    std::os::unix::fs::symlink(&plain, dir.path().join("ok")).unwrap();
+    check_store_path(&dir.path().join("ok/s/t")).unwrap();
 }

@@ -31,7 +31,7 @@ lexopt.workspace = true
 rustix.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 
 [dev-dependencies]
 # `StoreKey::at`: the build tests' store key at an explicit path.
