@@ -98,6 +98,12 @@ impl HostEnv {
         }
     }
 
+    /// The same, building into `cache_dir`.
+    pub(crate) fn in_dir(mut self, cache_dir: PathBuf) -> Self {
+        self.cache_dir = cache_dir;
+        self
+    }
+
     /// The same, with `meter` checked around every run (D46 f); `build_fn` builds candidates.
     pub(crate) fn metered(mut self, meter: Option<Arc<PrimitiveMeter>>, build_fn: BuildFn) -> Self {
         self.meter = meter;

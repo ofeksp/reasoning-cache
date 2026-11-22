@@ -3,8 +3,9 @@
 //! built with the implement tests' memoised real build, copied into each test's store.
 
 // `BuilderConfig` and `LlmPrimitivesConfig` are `#[non_exhaustive]`; tests set fields on defaults.
-#![allow(clippy::field_reassign_with_default)]
+#![allow(clippy::field_reassign_with_default, clippy::too_many_lines)]
 
+use std::ffi::OsString;
 use std::num::NonZeroU32;
 use std::os::unix::fs::PermissionsExt as _;
 use std::time::Duration;
@@ -154,8 +155,15 @@ impl Rig {
         (self.models.calls(), self.judge.calls(), self.prims.calls())
     }
 
+    /// Every `.wasm` file in the store (listed independently of the sweep's own filter).
     fn wasm_files(&self) -> BTreeSet<OsString> {
-        components(&self.store())
+        let Ok(entries) = fs::read_dir(self.store()) else {
+            return BTreeSet::new();
+        };
+        let names = entries.map(|e| e.unwrap().file_name());
+        names
+            .filter(|n| n.to_string_lossy().ends_with(".wasm"))
+            .collect()
     }
 
     fn load(&self) -> crate::LoadedCache {
@@ -263,12 +271,15 @@ async fn d1_builds_saves_and_reports_a_loadable_cache() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn d2_caller_errors_are_refused_before_any_call() {
     type Setup = Box<dyn Fn(&mut BuildEnv) -> RootTexts<'static>>;
-    let cases: Vec<(&str, Setup)> = vec![
+    // Each case breaks one thing of a setup that otherwise builds (scripted in full), and must
+    // be refused for that reason, with nothing sent and no store directory created.
+    let cases: Vec<(&str, &str, Setup)> = vec![
         (
             "blank query",
+            "the query is empty",
             Box::new(|_| RootTexts {
                 query: "  ",
                 ..texts()
@@ -276,6 +287,7 @@ async fn d2_caller_errors_are_refused_before_any_call() {
         ),
         (
             "blank golden",
+            "the golden label is empty",
             Box::new(|_| RootTexts {
                 golden: "",
                 ..texts()
@@ -283,13 +295,23 @@ async fn d2_caller_errors_are_refused_before_any_call() {
         ),
         (
             "long transcript",
+            "the transcript is 67 bytes, over the cap of 8",
             Box::new(|e| {
                 e.builder.max_transcript_bytes = 8;
                 texts()
             }),
         ),
         (
+            "long golden",
+            "the golden label is 18 bytes, over the cap of 8",
+            Box::new(|e| {
+                e.builder.max_text_bytes = 8;
+                texts()
+            }),
+        ),
+        (
             "attempts 0",
+            "build_attempts must be at least 1",
             Box::new(|e| {
                 e.builder.build_attempts = 0;
                 texts()
@@ -297,6 +319,7 @@ async fn d2_caller_errors_are_refused_before_any_call() {
         ),
         (
             "attempts 4",
+            "build_attempts 4 is above 3",
             Box::new(|e| {
                 e.builder.build_attempts = 4;
                 texts()
@@ -304,28 +327,56 @@ async fn d2_caller_errors_are_refused_before_any_call() {
         ),
         (
             "bad threshold",
+            "min_score",
             Box::new(|e| {
                 e.entry_min_score = 2.0;
                 texts()
             }),
         ),
+        (
+            "bad primitives",
+            "call_timeout must not be zero",
+            Box::new(|e| {
+                let mut p = LlmPrimitivesConfig::default();
+                p.call_timeout = Duration::ZERO;
+                let client = e.primitives.as_ref().unwrap().0.clone();
+                e.primitives = Some((client, p));
+                texts()
+            }),
+        ),
+        (
+            "bad host config",
+            "invalid host config: max_primitive_calls",
+            Box::new(|e| {
+                e.host.max_primitive_calls = 0;
+                texts()
+            }),
+        ),
     ];
-    for (what, setup) in cases {
+    for (what, needle, setup) in cases {
         let mut rig = Rig::new(cfg(1));
-        rig.script(&attempt_replies(&analysis(), ENTRY_RS), &[PASS; 4]);
+        let mut models = attempt_replies(&analysis(), ENTRY_RS);
+        models.push(extracted(24));
+        rig.script(&models, &[PASS; 5]);
         let t = setup(&mut rig.env);
         let e = err(build_cache(t, &rig.store(), rig.key(), &rig.env).await);
         assert_eq!(rig.requests(), (0, 0, 0), "{what}");
         assert_eq!((e.attempts, e.spent), (0, MicroUsd::ZERO), "{what}");
-        match (what, &e.error) {
-            ("attempts 0", BuildError::Config(ConfigError::Zero { field })) => {
-                assert_eq!(*field, "build_attempts");
-            }
-            ("attempts 4", BuildError::Config(ConfigError::TooManyAttempts { value: 4 })) => {}
-            (_, BuildError::InvalidInput { .. }) if !what.starts_with("attempts") => {}
-            _ => panic!("{what}: {e:?}"),
-        }
+        let shown = e.to_string();
+        assert!(shown.contains(needle), "{what}: {shown}");
+        let config = matches!(e.error, BuildError::Config(_));
+        assert_eq!(config, what.starts_with("attempts"), "{what}: {e:?}");
+        assert!(
+            !rig.store().exists(),
+            "{what}: a refused config created the store"
+        );
     }
+    // The same setup builds.
+    let rig = Rig::new(cfg(1));
+    let mut models = attempt_replies(&analysis(), ENTRY_RS);
+    models.push(extracted(24));
+    rig.script(&models, &[PASS; 5]);
+    ok(rig.build().await);
 
     // A symlinked or group-writable store directory.
     let rig = Rig::new(cfg(1));
@@ -346,6 +397,7 @@ async fn d2_caller_errors_are_refused_before_any_call() {
         "{e:?}"
     );
     assert_eq!(rig.requests(), (0, 0, 0));
+    assert!(!real.join(LOCK_FILE).exists());
     // A missing store directory and its ancestors are created 0700.
     let nested = rig.dir.path().join("a/b/store");
     let guard = lock_store(&nested).unwrap();
@@ -354,6 +406,16 @@ async fn d2_caller_errors_are_refused_before_any_call() {
         assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
     }
     drop(guard);
+}
+
+/// A primitives client needs a multi-thread runtime: refused before the store is touched.
+#[tokio::test]
+async fn d2_current_thread_runtime_is_refused_with_a_primitives_client() {
+    let rig = Rig::new(cfg(1));
+    let e = err(rig.build().await);
+    assert!(e.to_string().contains("multi-thread"), "{e}");
+    assert_eq!(rig.requests(), (0, 0, 0));
+    assert!(!rig.store().exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -607,10 +669,10 @@ async fn m3_a_refused_primitive_ends_the_build_naming_the_function_or_stage() {
         BuildError::CostCap {
             phase: Phase::Primitive { stage: None },
             function: Some(f),
-            source,
+            refusal,
         } => {
             assert_eq!(f, "total");
-            assert!(matches!(**source, CostCapError::OverCap { .. }));
+            assert!(matches!(**refusal, CostCapError::OverCap { .. }));
         }
         other => panic!("{other:?}"),
     }
@@ -697,6 +759,52 @@ fn e1_untrusted_text_is_escaped_and_cut_in_display() {
     };
     check(&outcome.to_string());
 
+    // No raw character anywhere in the `source()` chain, whatever the variant (06b's anyhow
+    // `{:?}` walks it).
+    let nasty = || vec![NASTY.to_owned()];
+    let path = PathBuf::from(NASTY);
+    let errors = [
+        BuildError::InvalidInput { problems: nasty() },
+        BuildError::StoreDir(Box::new(StoreError::Io {
+            path: path.clone(),
+            source: std::io::Error::other(NASTY),
+        })),
+        BuildError::Locked { dir: path.clone() },
+        BuildError::ManifestExists { dir: path.clone() },
+        BuildError::Phase(Box::new(PhaseError::InvalidInput {
+            phase: Phase::Isolation,
+            problems: nasty(),
+        })),
+        BuildError::Implement(Box::new(ImplementError::InvalidInput {
+            function: NASTY.to_owned(),
+            problems: nasty(),
+        })),
+        BuildError::Root(Box::new(RootError::InvalidInput { problems: nasty() })),
+        BuildError::Store(Box::new(StoreError::Io {
+            path,
+            source: std::io::Error::other(NASTY),
+        })),
+        critique,
+        feedback,
+        key,
+    ];
+    for error in errors {
+        let failure = BuildFailure {
+            error,
+            attempts: 1,
+            spent: MicroUsd::ZERO,
+        };
+        let mut next: Option<&dyn std::error::Error> = Some(&failure);
+        let mut depth = 0;
+        while let Some(e) = next {
+            raw_free(&e.to_string());
+            next = e.source();
+            depth += 1;
+        }
+        assert!(depth <= 2, "{failure:?}");
+        assert!(failure.to_string().contains("evil"), "{failure}");
+    }
+
     // A 1 KiB field is cut to 256 bytes plus the marker.
     let long = "\u{202e}".repeat(1024 / 3);
     let cut = display_safe(&long);
@@ -711,4 +819,181 @@ fn e1_untrusted_text_is_escaped_and_cut_in_display() {
     assert!(shown.contains(&format!("{}{CUT_MARKER}", "x".repeat(MAX_DISPLAY_BYTES))));
     assert!(!shown.contains(&"x".repeat(MAX_DISPLAY_BYTES + 1)));
     assert_eq!(display_safe("plain\\"), "plain\\\\");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn d4_retry_success_sweeps_a_first_attempt_only_component() {
+    let mut c = cfg(1);
+    c.build_attempts = 2;
+    let rig = Rig::new(c);
+    // The first attempt's root source differs from the second's.
+    let mut models = attempt_replies(&analysis(), &root_lm_rs());
+    models.extend(attempt_replies(&analysis(), ENTRY_RS));
+    models.push(extracted(24));
+    let critique = fail(&["try again"]);
+    rig.script(
+        &models,
+        &[PASS, PASS, PASS, &critique, PASS, PASS, PASS, PASS, PASS],
+    );
+    let out = ok(rig.build().await);
+    assert_eq!(out.attempts, 2);
+    let listed: BTreeSet<OsString> = [MULTIPLY_RS, ADD_RS, ENTRY_RS]
+        .iter()
+        .map(|s| wasm_name(s))
+        .collect();
+    assert_eq!(
+        rig.wasm_files(),
+        listed,
+        "the first attempt's root is swept"
+    );
+    // The lock is released after a success: a later build reaches the manifest check.
+    let again = lock_store(&rig.store());
+    assert!(
+        matches!(again, Err(BuildError::ManifestExists { .. })),
+        "{:?}",
+        again.err()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn d4_exhausted_attempts_report_the_last_failure() {
+    let mut c = cfg(1);
+    c.build_attempts = 2;
+    let rig = Rig::new(c);
+    let mut models = attempt_replies(&analysis(), ENTRY_RS);
+    models.extend(attempt_replies(&analysis(), ENTRY_RS));
+    let (f1, f2) = (fail(&["FIRST-CRIT"]), fail(&["SECOND-CRIT"]));
+    rig.script(&models, &[PASS, PASS, PASS, &f1, PASS, PASS, PASS, &f2]);
+    let e = err(rig.build().await);
+    assert!(
+        matches!(&e.error, BuildError::RootFailed { attempts: 2, .. }),
+        "{e:?}"
+    );
+    let shown = e.to_string();
+    assert!(
+        shown.contains("SECOND-CRIT") && !shown.contains("FIRST-CRIT"),
+        "{shown}"
+    );
+    assert_eq!(e.attempts, 2);
+    assert!(rig.wasm_files().is_empty());
+}
+
+/// The lm call of `root_lm_rs`, made to fail the run with the host's error (`?`).
+fn root_lm_propagating() -> String {
+    let root = root_lm_rs().replace(
+        "let said = host::lm(\"say yes\");",
+        "let said = host::lm(\"say yes\").map_err(|e| err(Error::Host(e)))?;",
+    );
+    assert!(root.contains("Error::Host(e)))?"));
+    root
+}
+
+fn refusing_primitives(rig: &mut Rig) {
+    let mut p = LlmPrimitivesConfig::default();
+    p.lm = PrimitiveSettings {
+        role: Role::Target,
+        max_tokens: NonZeroU32::MAX,
+    };
+    let client = rig.env.primitives.as_ref().unwrap().0.clone();
+    rig.env.primitives = Some((client, p));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m3_a_refusal_the_guest_propagates_is_still_the_cost_cap_error() {
+    let mut rig = Rig::new(cfg(1));
+    refusing_primitives(&mut rig);
+    let mut models = attempt_replies(&analysis_with(26), &root_lm_propagating());
+    // What B would be asked for next if the refusal became feedback.
+    models.push(json!({ "source": ENTRY_RS }).to_string());
+    models.push(extracted(26));
+    rig.script(&models, &[PASS; 6]);
+    let e = err(rig.build().await);
+    assert!(
+        matches!(
+            e.error,
+            BuildError::CostCap {
+                phase: Phase::Primitive { stage: None },
+                ..
+            }
+        ),
+        "{e:?}"
+    );
+    assert_eq!(rig.requests(), (7, 2, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn d6_a_dropped_future_sweeps_built_components_and_unlocks() {
+    let rig = Rig::new(cfg(1));
+    // The root's Phase 5 `lm` call hangs, after multiply and add were accepted.
+    let slow = Arc::new(FakeTransport::new().with_delay(Duration::from_secs(120)));
+    slow.push_raw(haiku_reply("late"));
+    let mut env = rig.env.clone();
+    let client = Arc::new(LlmClient::fake(RoleConfigs::defaults(), Arc::clone(&slow)));
+    env.primitives = Some((client, LlmPrimitivesConfig::default()));
+    rig.script(
+        &attempt_replies(&analysis_with(26), &root_lm_rs()),
+        &[PASS, PASS],
+    );
+    let store = rig.store();
+    let mut pending = Box::pin(build_cache(texts(), &store, rig.key(), &env));
+    let deadline = std::time::Instant::now() + Duration::from_secs(150);
+    while slow.calls() == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the primitive was never called"
+        );
+        tokio::select! {
+            r = &mut pending => panic!("build ended early: {:?}", r.err()),
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+    let accepted = BTreeSet::from([wasm_name(MULTIPLY_RS), wasm_name(ADD_RS)]);
+    assert!(
+        rig.wasm_files().is_superset(&accepted),
+        "{:?}",
+        rig.wasm_files()
+    );
+    drop(pending);
+    assert!(rig.wasm_files().is_empty(), "{:?}", rig.wasm_files());
+    assert!(!store.join(MANIFEST_FILE).exists());
+    drop(lock_store(&store).unwrap());
+}
+
+#[test]
+fn d6_components_are_exactly_64_lower_hex_and_listing_is_fail_closed() {
+    let d = private_tempdir();
+    let good = "a".repeat(64) + ".wasm";
+    let bad = [
+        "abc.wasm".to_owned(),
+        "g".repeat(64) + ".wasm",
+        "a".repeat(63) + ".wasm",
+        "a".repeat(64) + ".wasm.tmp",
+        "a".repeat(65) + ".wasm",
+    ];
+    for name in bad.iter().chain([&good]) {
+        fs::write(d.path().join(name), "x").unwrap();
+    }
+    let dir = File::open(d.path()).unwrap();
+    assert_eq!(components(&dir).unwrap(), BTreeSet::from([good]));
+    // A store whose listing fails is refused, not treated as empty.
+    let not_a_dir = File::open(d.path().join("abc.wasm")).unwrap();
+    assert!(components(&not_a_dir).is_err());
+}
+
+#[test]
+fn d3_the_lock_fd_is_close_on_exec() {
+    let d = private_tempdir();
+    let guard = lock_store(&d.path().join("store")).unwrap();
+    let flags = rustix::io::fcntl_getfd(&guard.lock).unwrap();
+    assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn d2_a_golden_label_exactly_at_its_cap_is_accepted() {
+    let mut rig = Rig::new(cfg(1));
+    rig.env.builder.max_text_bytes = GOLDEN.len();
+    let e = err(rig.build().await);
+    // Past the driver's checks: Phase 1 is asked (and finds no scripted reply).
+    assert!(matches!(e.error, BuildError::Phase(_)), "{e:?}");
+    assert_eq!(rig.requests(), (1, 0, 0));
 }

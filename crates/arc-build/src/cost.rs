@@ -205,13 +205,21 @@ impl PrimitiveMeter {
     /// Takes the refusal recorded since the last call, if any. The driver's runs are
     /// sequential: taking it before and after each run scopes a refusal to that run (D46 f).
     pub(crate) fn take_refusal(&self) -> Option<CostCapError> {
-        let mut slot = self.refusal.lock().unwrap_or_else(PoisonError::into_inner);
-        slot.take()
+        self.lock_refusal().take()
+    }
+
+    fn lock_refusal(&self) -> MutexGuard<'_, Option<CostCapError>> {
+        self.refusal.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl CallMeter for PrimitiveMeter {
+    /// After a refusal, every later call is refused too until the refusal is taken (the rest
+    /// of that run, D46 f).
     fn reserve(&self, request: &MessagesRequest) -> Option<Box<dyn MeterTicket>> {
+        if self.lock_refusal().is_some() {
+            return None;
+        }
         match self.budget.reserve_estimate(request) {
             Ok(estimate) => Some(Box::new(Ticket {
                 budget: Arc::clone(&self.budget),
@@ -219,8 +227,7 @@ impl CallMeter for PrimitiveMeter {
                 actual: None,
             })),
             Err(e) => {
-                let mut slot = self.refusal.lock().unwrap_or_else(PoisonError::into_inner);
-                slot.get_or_insert(e);
+                self.lock_refusal().get_or_insert(e);
                 None
             }
         }
