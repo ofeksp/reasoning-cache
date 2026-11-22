@@ -5,7 +5,7 @@ in flight and not yet captured by `PLAN.md`, `ARCHITECTURE.md` or the milestone 
 manager can be compacted or respawned without losing state. Update it once per milestone and at
 compaction checkpoints (`docs/ORCHESTRATION.md`, Manager).
 
-Last updated: 2026-11-22, second compaction checkpoint mid-M4 (main at `c927caa`).
+Last updated: 2026-11-22, third compaction checkpoint late in M4 (main at `77d1682`).
 
 ## Start here (resumed manager, mid-M4)
 Reread `CLAUDE.md`, `docs/ORCHESTRATION.md` (rules from #82: `merge-pr` is the only gate run,
@@ -13,37 +13,37 @@ spec review, `scripts/mutants`, `scripts/codex-review`), this file and `docs/own
 The M4 plan of record is `docs/slices/M4/README.md`.
 
 **User's instructions for the rest of M4 (2026-11-22).** Finish M4 completely. Only **after** M4
-is done: (1) a proper **design review** with the user, then (2) think about live runs. Do not
-propose or ask about paid runs (Q6 spike, S fixture re-record) before both. After the M4 end
-(integration review, report page, checkpoint) **stop** and tell the user M4 is done; the design
-review is the user's next step, not something to start unasked.
+is done: (1) a proper **design review** with the user (agenda includes `docs/ideas.md` I3, a cheap
+`live-lite` gate), then (2) think about live runs. Do not propose or ask about paid runs before
+both. After the M4 end (integration review, report page, checkpoint) **stop**; the user then
+clears the context.
 
-**M4 state.** Merged: 00, 01, 02, 03a, 03b, 03c, 04 (#85, D44), 05 (#86, D45), 08, 09, 12 (#91,
-D49). In flight when this was written (PRs persist even if their background leads were lost with
-the old manager context; if a lead does not report, spawn a fresh `lead` with the PR number and
-the state below):
-- **06** (driver `build_cache`, `arc build`, `e2e_build`; D46, maybe D47): PR #87, round 2 clean
-  from all four reviewers, Linux gate passed on `9de8649`; one tests-reviewer minor (a failed save
-  keeps no components) for a cleanup push, then the approval request. Head must contain latest main.
-- **10** (money-guard fixes, arc-llm, D48): PR #90 at `a71351f`, round 2 done: spec, rust, tests
-  clean; security minor R2-1 (`transport.rs:99-104`: parse `ApiErrorBody` from the original text
-  with `serde_json::from_str` so duplicate keys are rejected again; keep the object checks) plus an
-  info (public `block_type` holds the raw string: sanitise or document). Fix in a cleanup push,
-  re-check, then the approval request.
-Remaining: **07** (after 06, same crate: pipeline-wide caps, store order from the M1 review, the
-12 surviving mutants of #79, env-vs-source build errors, `root/tests.rs:218` to use
-`meets_threshold`, and the two **load-flaky timing tests**: `arc-host
-tests::dispatch::do_guest_time_is_shared` "no stable spin size was found" and `arc-build
-implement::tests::a_similar_description_is_not_the_planned_callee` 180 s timeout, both under load
-average ~20), **11** (replay recorder, ledger; after 10), **13** (host import budgets, adapter
-prompts, the D49 tolerance in arc-host `do_min_score` docs; after 06), **14** (build-env, compile
-limits; after 13). Critical path 06 → 13 → 14. Run at most three slices at once (load flakes).
+**M4 state.** Merged: 00, 01, 02, 03a–c, 04 (D44), 05 (D45), 06a (#87, D46), 07b (#97, D52), 08,
+09, 10 (#90, D48), 11 (#95, D50), 12 (#91, D49), 13 (#96, D51). In flight (background leads; their
+PRs and branches persist; if a lead does not report, spawn a fresh `lead` with the PR/branch):
+- **06b** `arc build` CLI (arc-cli, D53): PR #98. Round 3 re-checks done; final push asked for:
+  sound `--store` check (no `missing/../link` bypass), split C1's stdout cases (166 s vs 180 s),
+  join reader threads instead of a 200 ms sleep, second-signal message mentions a background guest
+  build. Then the approval request.
+- **07a** pipeline-wide caps (arc-build, amends D52 or D54): spec reviewed
+  (`docs/slices/M4/07a-pipeline-caps.md`), implementing; also maps `ExecError::EntryPayload` to
+  `Stage::Run` feedback (from 13) and checks arc-build stat assertions against entry-payload embeds.
+- **14** build-env and compile limits (arc-host, D55): just started. Includes 06b's L4 arc-host side
+  (control characters in compiler flags, re-lookup gap) and 07b's D52 (c) handle-based accesses.
 Then the M4 end: integration review with `reviewer-spec` + `reviewer-security` +
-`scripts/codex-review milestone M4`, the report page, the checkpoint, prune merged worktrees, stop.
-Decision numbers: D46/D47 slice 06, D48 slice 10, D49 slice 12; new ones from
-`scripts/next-decision` above D49.
-Deferred past M4 (from slice 12's handoff): the candle slice must bound `with_checksum_file`
-(unbounded read, blocks on a FIFO); optional `url = "2.5.9"` floor in the root `Cargo.toml`.
+`scripts/codex-review milestone M4`, the report page (`docs/milestones/M4.md`, as an Artifact),
+the checkpoint, prune merged worktrees' `target/` dirs, stop.
+
+**Lessons from today (fold into the M4 report and orchestration notes).**
+- Cold-cache timeouts: `merge-pr` gates in a fresh worktree; fixed by 07b (memoised guest builds,
+  scoped watchdogs). Disk filled twice from agent worktrees' `target/` (5–9 GB each): delete
+  finished agents' `target/` dirs, not their worktrees.
+- Load: arc-host mutation runs reached load average 45 on 12 cores; use `MUTANTS_JOBS=1` and run at
+  most three slices at once. Don't start `merge-pr` while a mutation run is going.
+- Subagent completion notifications often reach the manager, not the lead: forward them. Several
+  implementers died of stream stalls after pushing; check their worktree for unpushed commits.
+- Parallel slices all append decision rows at the table end: expect an `ARCHITECTURE.md` conflict
+  on each main merge; keep both rows in D-number order.
 
 **Paid calls.** The user bought $20 of API credits and put the key in `.env` (the manager has not
 read it). Auto-reload off, no Console limit (Q2). Included $200 arrives about 2026-11-27. Nothing
@@ -51,7 +51,7 @@ paid has run. **Deferred by the user until after M4 and the design review** (abo
 
 **Housekeeping.** Finished agent worktrees pile up under `.claude/worktrees/` (their `target/`
 dirs filled the disk on 2026-11-22). Prune merged worktrees at the M4 end; leave other sessions'
-worktrees alone.
+worktrees alone. Another session also cleans old worktrees (2026-11-22).
 
 ## CI status
 **Actions is down** (minutes used up / billing refused, 2026-11-21; about 1,080 billable min counted
