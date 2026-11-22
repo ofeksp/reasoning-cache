@@ -107,6 +107,10 @@ pub fn build_guest(
     options: &BuildOptions,
 ) -> Result<PathBuf, HostError> {
     let (manifest, target_dir) = prepare(manifest, package, target_dir)?;
+    crate::function_build::check_cargo_paths(&[
+        ("manifest", manifest.as_os_str(), b""),
+        ("target directory", target_dir.as_os_str(), b""),
+    ])?;
     let lookup = |k: &str| std::env::var_os(k);
     let cmd = build_command(&manifest, package, &target_dir, lookup);
     let redact = redaction_dirs(&manifest, &target_dir, lookup);

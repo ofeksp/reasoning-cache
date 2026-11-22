@@ -1097,7 +1097,7 @@ impl Drop for Umask {
     }
 }
 
-fn mode_of(path: &Path) -> u32 {
+pub(super) fn mode_of(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::symlink_metadata(path)
         .unwrap()

@@ -366,6 +366,29 @@ fn solves_twice_as_many() {
     caller.finish();
 }
 
+/// M4/14 H1 (M3-triage m4): the entry passes a fraction within 1e-9 of an integer (5e-10) on as
+/// a float instead of rounding it to 0, so the afternoon amount is 1e9 × 5e-10 = 0.5 and the
+/// total 1000000000.5 (the old fixture sent `0` and got the integer 1000000000). Not through
+/// `solve`: its byte-stat check assumes integer amounts.
+#[test]
+fn near_integer_fraction_stays_a_float() {
+    let g = Gsm8k::new();
+    let mut caller = g.caller();
+    let payload = outputs(&[
+        (MORNING_KEY, json!(1_000_000_000)),
+        (FRACTION_KEY, json!(5e-10)),
+    ]);
+    let inv = g
+        .exec
+        .call(&mut caller.ctx, &g.registry, QUERY, &payload)
+        .unwrap();
+    caller.check();
+    assert_exercised(&inv.stats);
+    assert_eq!(total(&inv), &json!(1_000_000_000.5));
+    assert!(total(&inv).is_f64());
+    caller.finish();
+}
+
 #[test]
 fn narration_trace_shape() {
     let g = Gsm8k::new();

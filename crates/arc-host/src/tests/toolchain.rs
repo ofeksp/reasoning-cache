@@ -21,7 +21,7 @@ use crate::{CacheModule, HostError, SourceGate};
 const ECHO: &str = "pub fn run() -> Result<(), String> {\n    arc_guest::narrate(\"echo\").map_err(|e| e.to_string())\n}\n";
 
 /// Writes an executable `#!/bin/sh` script (missing parents `0700`, whatever the umask).
-fn script(path: &Path, body: &str) {
+pub(super) fn script(path: &Path, body: &str) {
     write_private(path, format!("#!/bin/sh\n{body}"));
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
@@ -97,7 +97,12 @@ fn plant_tools(dir: &Path, marker: &Path) {
 
 /// A fake sysroot whose tools report `rustc_release` / `cargo_release`; with the
 /// `wasm32-wasip2` std if `wasm`.
-fn fake_sysroot(dir: &Path, rustc_release: &str, cargo_release: &str, wasm: bool) -> PathBuf {
+pub(super) fn fake_sysroot(
+    dir: &Path,
+    rustc_release: &str,
+    cargo_release: &str,
+    wasm: bool,
+) -> PathBuf {
     let host = host_triple();
     script(
         &dir.join("bin/rustc"),
@@ -455,6 +460,96 @@ fn symlinks_in_the_toolchain_are_checked_not_followed() {
     std::os::unix::fs::symlink(&open, &link).unwrap();
     match Toolchain::from_parts(&s, &cc) {
         Err(ToolchainError::Writable { path: p, .. }) => assert_eq!(p, link),
+        other => panic!("expected Writable, got {other:?}"),
+    }
+}
+
+/// A fake sysroot whose `rustc` and `cargo` also touch `marker` when run, and a `cc` dir.
+fn probed_sysroot(dir: &Path, marker: &Path) -> (PathBuf, PathBuf) {
+    let s = fake_sysroot(&dir.join("sys"), PINNED_TOOLCHAIN, PINNED_TOOLCHAIN, true);
+    for tool in ["rustc", "cargo"] {
+        let path = s.join("bin").join(tool);
+        let body = std::fs::read_to_string(&path).unwrap();
+        let body = body.replacen("#!/bin/sh\n", "", 1);
+        script(&path, &format!(": > '{}'\n{body}", marker.display()));
+    }
+    let cc = dir.join("cc-bin");
+    script(&cc.join("cc"), "exit 1\n");
+    (s, cc.canonicalize().unwrap())
+}
+
+/// A1 (D55, M3-triage M7): a directory symlink whose target lies outside the sysroot refuses
+/// the toolchain, even when the target directory itself is trusted and only a file inside it
+/// is group or world writable; `rustc -vV` and `cargo -V` never run. A cycle through the
+/// outside tree terminates.
+#[test]
+fn directory_symlink_out_of_the_sysroot_is_refused_before_any_probe() {
+    let dir = private_tempdir();
+    let marker = dir.path().join("probed");
+    let (s, cc) = probed_sysroot(dir.path(), &marker);
+    // Control: the probes do run for the clean sysroot.
+    Toolchain::from_parts(&s, &cc).unwrap();
+    assert!(marker.exists(), "control: the probes did not run");
+    std::fs::remove_file(&marker).unwrap();
+
+    let outside = dir.path().join("outside");
+    write_private(&outside.join("libplanted.so"), "");
+    chmod(&outside.join("libplanted.so"), 0o666);
+    // A way back into the sysroot from the outside tree: a cycle through the link.
+    std::os::unix::fs::symlink(&s, outside.join("back")).unwrap();
+    let link = s.join("lib/rustlib/planted");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    match Toolchain::from_parts(&s, &cc) {
+        Err(ToolchainError::SymlinkOutsideSysroot(p)) => assert_eq!(p, link),
+        other => panic!("expected SymlinkOutsideSysroot, got {other:?}"),
+    }
+    assert!(!marker.exists(), "a probe ran for a refused sysroot");
+    // A trusted outside tree is refused too: the walk never leaves the sysroot.
+    chmod(&outside.join("libplanted.so"), 0o644);
+    assert!(matches!(
+        Toolchain::from_parts(&s, &cc),
+        Err(ToolchainError::SymlinkOutsideSysroot(_))
+    ));
+    assert!(!marker.exists(), "a probe ran for a refused sysroot");
+}
+
+/// A1: a directory symlink to a directory inside the sysroot is allowed and its target is
+/// checked like the rest of the tree (a group-writable file there refuses the toolchain before
+/// any probe); a symlink cycle inside the sysroot terminates.
+#[test]
+fn directory_symlink_inside_the_sysroot_is_checked() {
+    let dir = private_tempdir();
+    let marker = dir.path().join("probed");
+    let (s, cc) = probed_sysroot(dir.path(), &marker);
+    let inner = s.join("lib/inner");
+    write_private(&inner.join("libx.so"), "");
+    std::os::unix::fs::symlink(&inner, s.join("lib/rustlib/alias")).unwrap();
+    std::os::unix::fs::symlink(&s, s.join("lib/inner/cycle")).unwrap();
+    Toolchain::from_parts(&s, &cc).unwrap();
+    std::fs::remove_file(&marker).unwrap();
+    chmod(&inner.join("libx.so"), 0o664);
+    match Toolchain::from_parts(&s, &cc) {
+        Err(ToolchainError::Writable { path, .. }) => assert_eq!(path, inner.join("libx.so")),
+        other => panic!("expected Writable, got {other:?}"),
+    }
+    assert!(!marker.exists(), "a probe ran for a refused sysroot");
+}
+
+/// A2: a file symlink is checked at its target, wherever that is (today's behaviour): to a
+/// trusted file outside the sysroot it is accepted, to a writable one refused.
+#[test]
+fn file_symlink_is_checked_at_its_target() {
+    let dir = private_tempdir();
+    let marker = dir.path().join("probed");
+    let (s, cc) = probed_sysroot(dir.path(), &marker);
+    let outside = dir.path().join("elsewhere/libfile.so");
+    write_private(&outside, "");
+    let link = s.join("lib/libfile.so");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    Toolchain::from_parts(&s, &cc).unwrap();
+    chmod(&outside, 0o666);
+    match Toolchain::from_parts(&s, &cc) {
+        Err(ToolchainError::Writable { path, .. }) => assert_eq!(path, link),
         other => panic!("expected Writable, got {other:?}"),
     }
 }

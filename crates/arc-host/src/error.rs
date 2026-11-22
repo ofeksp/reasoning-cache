@@ -142,6 +142,16 @@ pub enum HostError {
     /// `FunctionBuildConfig` was created (D40); nothing was built or written.
     #[error("build toolchain: {0}")]
     Toolchain(#[from] ToolchainError),
+    /// A host path a build hands cargo (in an argument or the environment) contains an ASCII
+    /// control character, or `PATH` an entry with `:` (D55): it could split
+    /// `CARGO_ENCODED_RUSTFLAGS` (U+001F) or `PATH` into extra entries, so nothing is run.
+    /// Names which path; the path itself is not embedded.
+    #[error("the {which} path handed to cargo contains a control character (or `:` in PATH)")]
+    UnsafeBuildPath {
+        /// `"work directory"`, `"target directory"`, `"manifest"`, `"CARGO_HOME"`,
+        /// `"rustc"`, `"cargo"`, `"PATH"` or `"wasm linker"`.
+        which: &'static str,
+    },
     /// The build's process group used more resident memory than
     /// `BuildOptions::max_rss_bytes` and was killed by the RSS watchdog (D40). Embeds the
     /// measured sum and the cap. `group_killed` as in [`HostError::BuildTimeout`].
@@ -278,6 +288,24 @@ pub enum RegistryProblem {
     /// The cached `.crate` does not match the `Cargo.lock` SHA-256: possible tampering.
     #[error("the cached .crate does not match the Cargo.lock checksum")]
     ChecksumMismatch,
+    /// The `.crate` or index entry is not a regular file (a FIFO, a device, a directory, or a
+    /// symlink to one): refused without reading it (D55).
+    #[error("the {what} in the registry cache is not a regular file")]
+    NotRegularFile {
+        /// `".crate"` or `"index entry"`.
+        what: &'static str,
+    },
+    /// The `.crate` or index entry is larger than its cap (D55), checked before it is read and
+    /// again while reading. Embeds the sizes only.
+    #[error("the {what} in the registry cache is {size} bytes, limit is {max}")]
+    TooLarge {
+        /// `".crate"` or `"index entry"`.
+        what: &'static str,
+        /// Its size (at least `max + 1` if it grew while being read).
+        size: u64,
+        /// The cap.
+        max: u64,
+    },
     /// The embedded template lockfile is malformed or names a non-crates.io source (a host
     /// bug, not input).
     #[error("template lockfile: {0}")]

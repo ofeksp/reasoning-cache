@@ -43,8 +43,10 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
@@ -112,6 +114,12 @@ const PER_SOURCE_PREFIX: &str = "fn-";
 /// with "no matching package", never build something else.
 pub(crate) const CRATES_IO_DIR: &str = "index.crates.io-1949cf8c6b5b557f";
 const CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
+/// Largest `.crate` copied from the registry source (D55): crates.io's upload limit is 10 MiB;
+/// the template's largest is 320 KiB (`wit-component`).
+pub(crate) const MAX_CRATE_BYTES: u64 = 16 << 20;
+/// Largest sparse-index entry copied from the registry source (D55); the template's largest is
+/// 647 KiB (`syn`, one JSON line per published version).
+pub(crate) const MAX_INDEX_ENTRY_BYTES: u64 = 16 << 20;
 /// The sparse index's `config.json`, written by the host (cargo needs it even offline).
 const CRATES_IO_CONFIG: &str =
     "{\n  \"dl\": \"https://static.crates.io/crates\",\n  \"api\": \"https://crates.io\"\n}\n";
@@ -244,6 +252,20 @@ impl Builder for CargoBuilder {
         let mut remap = OsString::from("--remap-path-prefix=");
         remap.push(job.work_dir);
         remap.push("=/build");
+        // The exact values cargo gets, after the last canonicalisation (D55).
+        let tc = job.toolchain;
+        let bin = tc.sysroot().join("bin");
+        check_cargo_paths(&[
+            ("work directory", remap.as_os_str(), b""),
+            ("manifest", manifest.as_os_str(), b""),
+            ("target directory", target_dir.as_os_str(), b""),
+            ("CARGO_HOME", job.cargo_home.as_os_str(), b""),
+            ("cargo", tc.cargo().as_os_str(), b""),
+            ("rustc", tc.rustc().as_os_str(), b""),
+            ("wasm linker", tc.wasm_linker().as_os_str(), b""),
+            ("PATH", bin.as_os_str(), b":"),
+            ("PATH", tc.cc_dir().as_os_str(), b":"),
+        ])?;
         let cmd = function_command(
             &manifest,
             job.package,
@@ -261,6 +283,22 @@ impl Builder for CargoBuilder {
         let run = run_group(cmd, job.options)?;
         finish(&run, job.package, &target_dir, redact, job.options)
     }
+}
+
+/// Refuses, before cargo is spawned, a value that holds an ASCII control character (U+0000 to
+/// U+001F, U+007F) or one of its extra bytes (`:` for a `PATH` entry): U+001F would split
+/// `CARGO_ENCODED_RUSTFLAGS` into extra compiler arguments (D55, PR #98 review L4).
+pub(crate) fn check_cargo_paths(values: &[(&'static str, &OsStr, &[u8])]) -> Result<(), HostError> {
+    for &(which, value, extra) in values {
+        let bytes = value.as_encoded_bytes();
+        if bytes
+            .iter()
+            .any(|b| b.is_ascii_control() || extra.contains(b))
+        {
+            return Err(HostError::UnsafeBuildPath { which });
+        }
+    }
+    Ok(())
 }
 
 /// The cargo command of a function build (D35, D40): `toolchain`'s absolute `cargo`, `RUSTC`
@@ -396,7 +434,8 @@ pub(crate) fn build_component_with(
     }
     let toolchain = config.toolchain.as_ref().map_err(Clone::clone)?;
     let digest = hex::encode(Sha256::digest(source));
-    let cache_canonical = private_dir(cache_dir)?;
+    // Checked on this handle; the component is written through it (D55).
+    let (cache_handle, cache_canonical) = open_private_dir(cache_dir)?;
     let work_dir = private_dir(&config.work_dir)?;
     let _work_lock = lock(&work_dir.join(".lock"))?;
 
@@ -419,7 +458,7 @@ pub(crate) fn build_component_with(
             None
         };
         let target_dir = per_source.as_ref().map_or(&target_root, |d| &d.0);
-        let wasm = builder.build(&BuildJob {
+        let built = builder.build(&BuildJob {
             manifest: &build_dir.path().join(TEMPLATE_MANIFEST),
             package: TEMPLATE_PACKAGE,
             target_dir,
@@ -428,7 +467,18 @@ pub(crate) fn build_component_with(
             work_dir: &work_dir,
             cache_dir: &cache_canonical,
             options: &config.build,
-        })?;
+        });
+        let wasm = match built {
+            Ok(wasm) => wasm,
+            Err(e) => {
+                // A failed build still empties an oversize shared target (D55); the builder's
+                // error wins over the size refusal and over an error of the check itself.
+                if per_source.is_none() {
+                    let _ = check_target_size(target_dir, config.max_target_bytes);
+                }
+                return Err(e);
+            }
+        };
         check_target_size(target_dir, config.max_target_bytes)?;
         let bytes = read_wasm(&wasm, config.max_wasm_bytes)?;
         if let Some(dir) = per_source {
@@ -437,16 +487,9 @@ pub(crate) fn build_component_with(
         bytes
     };
 
-    let dest = cache_dir.join(format!("{digest}.wasm"));
-    let mut tmp = tempfile::NamedTempFile::new_in(cache_dir).map_err(io_at(cache_dir))?;
-    let private = fs::Permissions::from_mode(0o600);
-    (tmp.as_file().set_permissions(private))
-        .and_then(|()| tmp.write_all(&bytes))
-        .map_err(io_at(tmp.path()))?;
-    tmp.persist(&dest).map_err(|e| HostError::Io {
-        path: dest.clone(),
-        source: e.error,
-    })?;
+    let name = format!("{digest}.wasm");
+    let dest = cache_dir.join(&name);
+    write_at(&cache_handle, &name, &bytes).map_err(io_at(&dest))?;
     Ok(BuiltComponent {
         path: dest,
         digest: ComponentDigest(Sha256::digest(&bytes).into()),
@@ -466,22 +509,30 @@ fn read_wasm(wasm: &Path, max: u64) -> Result<Vec<u8>, HostError> {
     if !meta.is_file() {
         return Err(HostError::MissingArtifact(wasm.to_owned()));
     }
-    let size = meta.len();
-    let mut bytes = Vec::new();
-    if size <= max {
-        (file.take(max.saturating_add(1)))
-            .read_to_end(&mut bytes)
-            .map_err(io_at(wasm))?;
-    }
-    let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    if size > max || read > max {
-        return Err(HostError::BuildOutputTooLarge {
+    read_bounded(file, meta.len(), max)
+        .map_err(io_at(wasm))?
+        .map_err(|size| HostError::BuildOutputTooLarge {
             what: "component",
-            size: size.max(read),
+            size,
             max,
-        });
+        })
+}
+
+/// Reads `reader`, whose metadata declared `declared` bytes, refusing more than `max`: a
+/// declared size over it is `Err(declared)` without reading; otherwise at most `max + 1` bytes
+/// are read, so a file that grew past the cap is `Err(max + 1)`.
+pub(crate) fn read_bounded(
+    reader: impl std::io::Read,
+    declared: u64,
+    max: u64,
+) -> std::io::Result<Result<Vec<u8>, u64>> {
+    if declared > max {
+        return Ok(Err(declared));
     }
-    Ok(bytes)
+    let mut bytes = Vec::new();
+    reader.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    Ok(if read > max { Err(read) } else { Ok(bytes) })
 }
 
 fn io_at(path: &Path) -> impl FnOnce(std::io::Error) -> HostError + use<> {
@@ -518,25 +569,51 @@ impl Drop for RemoveOnDrop {
     }
 }
 
-/// Removes every `fn-*` entry of `target_root`: per-source directories an interrupted build
-/// left behind.
+/// Writes `bytes` `0600` to `<dir>/<name>` through the directory handle `dir` (D55): a temp
+/// file created exclusively beside it (never through a symlink), then renamed over `name`
+/// within the same directory. The temp file is removed if any step fails.
+fn write_at(dir: &OwnedFd, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    use rustix::fs::{AtFlags, Mode, OFlags};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let tmp = format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    // Created `0600`: a umask can only remove bits from it.
+    let private = Mode::from_raw_mode(0o600);
+    let file = File::from(rustix::fs::openat(dir, tmp.as_str(), flags, private)?);
+    let written = (&file)
+        .write_all(bytes)
+        .and_then(|()| Ok(rustix::fs::renameat(dir, tmp.as_str(), dir, name)?));
+    if written.is_err() {
+        let _ = rustix::fs::unlinkat(dir, tmp.as_str(), AtFlags::empty());
+    }
+    written
+}
+
+/// Whether `name` is exactly `fn-` and 64 lowercase hex digits: a per-source target directory.
+fn is_per_source_name(name: &OsStr) -> bool {
+    (name.as_encoded_bytes())
+        .strip_prefix(PER_SOURCE_PREFIX.as_bytes())
+        .is_some_and(|hex| {
+            hex.len() == 64 && hex.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
+/// Removes every real directory of `target_root` named like a per-source target
+/// ([`is_per_source_name`]): what an interrupted build left behind. Anything else, files and
+/// symlinks included, is left alone (D55).
 fn remove_leftovers(target_root: &Path) -> Result<(), HostError> {
     for entry in fs::read_dir(target_root).map_err(io_at(target_root))? {
         let entry = entry.map_err(io_at(target_root))?;
-        let name = entry.file_name();
-        if !name
-            .as_encoded_bytes()
-            .starts_with(PER_SOURCE_PREFIX.as_bytes())
-        {
-            continue;
-        }
         let path = entry.path();
-        let removed = if entry.file_type().map_err(io_at(&path))?.is_dir() {
-            fs::remove_dir_all(&path)
-        } else {
-            fs::remove_file(&path)
-        };
-        removed.map_err(io_at(&path))?;
+        if is_per_source_name(&entry.file_name())
+            && entry.file_type().map_err(io_at(&path))?.is_dir()
+        {
+            fs::remove_dir_all(&path).map_err(io_at(&path))?;
+        }
     }
     Ok(())
 }
@@ -587,10 +664,17 @@ pub(crate) fn ambient_cargo_config(root: &Path) -> Option<PathBuf> {
         .find(|p| p.symlink_metadata().is_ok())
 }
 
-/// Creates `dir` (`0700`, and missing parents `0700`) if missing and checks that
-/// it is a real directory owned by this user, not group or world writable. Returns its
-/// canonical path.
+/// [`open_private_dir`], returning only the canonical path.
 fn private_dir(dir: &Path) -> Result<PathBuf, HostError> {
+    open_private_dir(dir).map(|(_, canonical)| canonical)
+}
+
+/// Creates `dir` (`0700`, and missing parents `0700`) if missing, opens it without following a
+/// symlink and checks on that handle that it is a directory owned by this user, not group or
+/// world writable (D55). Returns the handle and the canonical path.
+fn open_private_dir(dir: &Path) -> Result<(OwnedFd, PathBuf), HostError> {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::io::Errno;
     // Without trailing separators: `lstat("link/")` would resolve the symlink.
     let dir: &Path = &dir.components().collect::<PathBuf>();
     if dir.symlink_metadata().is_err() {
@@ -610,17 +694,28 @@ fn private_dir(dir: &Path) -> Result<PathBuf, HostError> {
         path: dir.to_owned(),
         problem,
     };
-    let meta = dir.symlink_metadata().map_err(io_at(dir))?;
-    if !meta.is_dir() {
-        return Err(unsafe_dir("not a directory (or a symlink)"));
-    }
-    if meta.uid() != rustix::process::geteuid().as_raw() {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW;
+    let handle = match rustix::fs::open(
+        dir,
+        flags | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::LOOP | Errno::NOTDIR) => {
+            return Err(unsafe_dir(
+                "not a directory (or a symlink); remove it or choose another path",
+            ));
+        }
+        Err(e) => return Err(io_at(dir)(e.into())),
+    };
+    let stat = rustix::fs::fstat(&handle).map_err(|e| io_at(dir)(e.into()))?;
+    if stat.st_uid != rustix::process::geteuid().as_raw() {
         return Err(unsafe_dir("not owned by this user"));
     }
-    if meta.mode() & 0o022 != 0 {
+    if Mode::from_raw_mode(stat.st_mode).intersects(Mode::WGRP | Mode::WOTH) {
         return Err(unsafe_dir("group or world writable"));
     }
-    dir.canonicalize().map_err(io_at(dir))
+    Ok((handle, dir.canonicalize().map_err(io_at(dir))?))
 }
 
 /// One locked crates.io package of the template.
@@ -693,15 +788,14 @@ fn prepare_cargo_home(source: &Path, home: &Path) -> Result<(), HostError> {
     let src_index = source.join("registry/index").join(CRATES_IO_DIR);
     for krate in locked_crates()? {
         let package = format!("{}-{}", krate.name, krate.version);
-        let missing = |what| {
-            let package = package.clone();
-            move |source| HostError::Registry {
-                package,
-                problem: RegistryProblem::Missing { what, source },
-            }
+        let read = |path: &Path, what, max| {
+            read_registry_file(path, what, max).map_err(|problem| HostError::Registry {
+                package: package.clone(),
+                problem,
+            })
         };
         let file = format!("{package}.crate");
-        let bytes = fs::read(src_cache.join(&file)).map_err(missing(".crate"))?;
+        let bytes = read(&src_cache.join(&file), ".crate", MAX_CRATE_BYTES)?;
         if hex::encode(Sha256::digest(&bytes)) != krate.checksum {
             return Err(HostError::Registry {
                 package,
@@ -712,7 +806,11 @@ fn prepare_cargo_home(source: &Path, home: &Path) -> Result<(), HostError> {
         fs::write(&dest, &bytes).map_err(io_at(&dest))?;
 
         let entry = index_entry(&krate.name);
-        let bytes = fs::read(src_index.join(&entry)).map_err(missing("index entry"))?;
+        let bytes = read(
+            &src_index.join(&entry),
+            "index entry",
+            MAX_INDEX_ENTRY_BYTES,
+        )?;
         let dest = index.join(&entry);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(io_at(parent))?;
@@ -720,6 +818,28 @@ fn prepare_cargo_home(source: &Path, home: &Path) -> Result<(), HostError> {
         fs::write(&dest, &bytes).map_err(io_at(&dest))?;
     }
     Ok(())
+}
+
+/// Reads one registry file (D55): only a regular file, a symlink to one followed (the source
+/// is the operator's own cargo home); opened without blocking, so a FIFO is refused, not
+/// waited on; at most `max` bytes, checked on the handle's metadata and by a bounded read.
+fn read_registry_file(
+    path: &Path,
+    what: &'static str,
+    max: u64,
+) -> Result<Vec<u8>, RegistryProblem> {
+    use rustix::fs::{Mode, OFlags};
+    let missing = |source| RegistryProblem::Missing { what, source };
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = rustix::fs::open(path, flags, Mode::empty()).map_err(|e| missing(e.into()))?;
+    let file = File::from(fd);
+    let meta = file.metadata().map_err(missing)?;
+    if !meta.is_file() {
+        return Err(RegistryProblem::NotRegularFile { what });
+    }
+    read_bounded(file, meta.len(), max)
+        .map_err(missing)?
+        .map_err(|size| RegistryProblem::TooLarge { what, size, max })
 }
 
 /// Writes the embedded template files, the `arc-guest` workspace stub and `source` as

@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 use wasmtime::component::types::ComponentItem;
 use wasmtime::component::{Component, Type};
 
+use crate::engine::engine_features;
 use crate::error::cap_name;
 use crate::{HostEngine, HostError};
 
@@ -207,6 +208,11 @@ impl CacheModule {
                 max,
             });
         }
+        precheck(wasm)?;
+        #[cfg(test)]
+        engine
+            .compiles
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // The wasmtime error is dropped: its messages can quote names from the input.
         let component = Component::from_binary(engine.engine(), wasm)
             .map_err(|_| HostError::InvalidComponent)?;
@@ -224,17 +230,8 @@ impl CacheModule {
             .collect();
         match exports.as_slice() {
             [("run", ComponentItem::ComponentFunc(f))] if is_run_signature(f) => {}
-            [("run", _)] => {
-                return Err(HostError::BadExports(
-                    "`run` must be `func() -> result<_, string>`".into(),
-                ));
-            }
-            _ => {
-                return Err(HostError::BadExports(format!(
-                    "expected exactly one export `run`, found {}",
-                    exports.len()
-                )));
-            }
+            [("run", _)] => return Err(bad_run()),
+            _ => return Err(bad_export_count(exports.len())),
         }
 
         let digest = ComponentDigest(Sha256::digest(wasm).into());
@@ -259,6 +256,82 @@ impl CacheModule {
     /// What one instantiation adds to the store's counts (D29).
     pub(crate) fn footprint(&self) -> Footprint {
         self.footprint
+    }
+}
+
+/// `run` is exported but is not `func() -> result<_, string>` (D26).
+fn bad_run() -> HostError {
+    HostError::BadExports("`run` must be `func() -> result<_, string>`".into())
+}
+
+/// The export set is not exactly one `run` (D26).
+fn bad_export_count(found: usize) -> HostError {
+    HostError::BadExports(format!("expected exactly one export `run`, found {found}"))
+}
+
+/// The import/export contract (D26, D28) checked on the binary alone, **before** wasmtime's
+/// native compilation (D55, M3-triage M11). The bytes are validated first with wasmparser, the
+/// parser wasmtime uses, and the engine's exact feature set ([`engine_features`]), function
+/// bodies included, so bytes wasmtime would reject are still `InvalidComponent`. Then the
+/// component's own (top-level) imports and exports give the same errors as the checks after
+/// compiling: the first forbidden import in sorted order, then an export set other than one
+/// `run` function. `run`'s signature, and everything else, is still checked after compiling.
+fn precheck(wasm: &[u8]) -> Result<(), HostError> {
+    use wasmparser::{
+        ComponentExternalKind, ComponentTypeRef, Encoding, FuncValidatorAllocations, Parser,
+        Payload, ValidPayload, Validator,
+    };
+    let invalid = |_| HostError::InvalidComponent;
+    let mut validator = Validator::new_with_features(engine_features());
+    let mut allocations = FuncValidatorAllocations::default();
+    let (mut imports, mut exports) = (Vec::new(), Vec::new());
+    // 1 inside the component itself, more inside a nested module or component.
+    let mut depth = 0u32;
+    for payload in Parser::new(0).parse_all(wasm) {
+        let payload = payload.map_err(invalid)?;
+        if let ValidPayload::Func(func, body) = validator.payload(&payload).map_err(invalid)? {
+            let mut func = func.into_validator(std::mem::take(&mut allocations));
+            func.validate(&body).map_err(invalid)?;
+            allocations = func.into_allocations();
+        }
+        match payload {
+            // A core module is not a component (`Component::from_binary` refuses it too).
+            Payload::Version { encoding, .. } if depth == 0 && encoding != Encoding::Component => {
+                return Err(HostError::InvalidComponent);
+            }
+            Payload::Version { .. } => depth = depth.saturating_add(1),
+            Payload::End(_) => depth = depth.saturating_sub(1),
+            Payload::ComponentImportSection(section) if depth == 1 => {
+                for import in section {
+                    let import = import.map_err(invalid)?;
+                    let instance = matches!(import.ty, ComponentTypeRef::Instance(_));
+                    imports.push((import.name.name, instance));
+                }
+            }
+            Payload::ComponentExportSection(section) if depth == 1 => {
+                for export in section {
+                    let export = export.map_err(invalid)?;
+                    exports.push((export.name.name, export.kind));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut forbidden: Vec<&str> = imports
+        .into_iter()
+        .filter(|&(name, instance)| !(instance && import_allowed(name)))
+        .map(|(name, _)| name)
+        .collect();
+    forbidden.sort_unstable();
+    if let Some(name) = forbidden.first() {
+        return Err(HostError::ForbiddenImport {
+            name: cap_name(name),
+        });
+    }
+    match exports.as_slice() {
+        [("run", ComponentExternalKind::Func)] => Ok(()),
+        [("run", _)] => Err(bad_run()),
+        _ => Err(bad_export_count(exports.len())),
     }
 }
 
