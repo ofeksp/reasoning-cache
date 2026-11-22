@@ -3,7 +3,7 @@
 **Branch:** `<milestone>/<nn>-<name>` **Depends on:** <slices or none>
 **Classification:** <code | docs>; <paper semantics or money: yes/no>; <sandbox, generated code,
 network, secrets, money or `unsafe`: yes/no>
-**Reviewers:** tests, rust [, security] [, spec] (from the classification;
+**Reviewers:** tests, rust [, security] [, spec] [, codex] (from the classification;
 `docs/ORCHESTRATION.md`, Reviewers)
 **Size:** about <n> production lines, excluding tests and docs (target: about 400; split
 hardening into its own slice)
