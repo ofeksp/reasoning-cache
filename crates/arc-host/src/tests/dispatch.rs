@@ -52,6 +52,8 @@ struct Fixture {
     exec: Executor,
     registry: Arc<FunctionRegistry>,
     embedder: Arc<CountingEmbedder>,
+    /// The registered modules by package, for [`Fixture::script_registered`].
+    registered: Vec<(String, Arc<CacheModule>)>,
 }
 
 impl Fixture {
@@ -60,15 +62,17 @@ impl Fixture {
         let exec = executor_with(config);
         let embedder = Arc::new(CountingEmbedder::default());
         let mut registry = FunctionRegistry::new(embedder.clone(), config).unwrap();
+        let mut registered = Vec::new();
         for (description, package) in functions {
-            registry
-                .register(*description, Arc::new(module(&exec, package)))
-                .unwrap();
+            let module = Arc::new(module(&exec, package));
+            registry.register(*description, module.clone()).unwrap();
+            registered.push(((*package).to_owned(), module));
         }
         Self {
             exec,
             registry: Arc::new(registry),
             embedder,
+            registered,
         }
     }
 
@@ -102,6 +106,19 @@ impl Fixture {
     /// Runs the `script` guest with `ops` as "the script".
     fn script(&self, ops: &Value) -> Result<Invocation, ExecError> {
         self.run("script", &outputs(&[("the script", ops.clone())]))
+    }
+
+    /// As [`Fixture::script`], with the entry function run from the module the fixture
+    /// registered for `script` instead of a fresh compile. Compiling the guest takes about 5 s
+    /// in the unoptimised test profile (12-core Mac), far longer than running it.
+    fn script_registered(&self, ops: &Value) -> Result<Invocation, ExecError> {
+        let (_, module) = self
+            .registered
+            .iter()
+            .find(|(package, _)| package == "script")
+            .unwrap();
+        let payload = outputs(&[("the script", ops.clone())]);
+        self.checked(|exec, ctx| exec.invoke(ctx, &self.registry, module, &payload))
     }
 }
 
@@ -311,47 +328,32 @@ fn do_callee_err_is_callee_failed_and_the_caller_recovers() {
     );
 }
 
-/// Smallest fuel budget `ops` succeeds with, to within 1%.
-fn min_fuel(ops: &Value) -> u64 {
-    let fits = |fuel: u64| {
-        let mut config = HostConfig::default();
-        config.fuel_per_invocation = fuel;
-        match script_fixture(&config).script(ops) {
-            Ok(_) => true,
-            Err(ExecError::OutOfFuel) => false,
-            Err(e) => panic!("unexpected {e:?}"),
-        }
-    };
-    let (mut lo, mut hi) = (1u64, 1_000_000u64);
-    while !fits(hi) {
-        lo = hi;
-        hi *= 2;
-    }
-    while hi - lo > hi / 100 {
-        let mid = lo + (hi - lo) / 2;
-        if fits(mid) { hi = mid } else { lo = mid }
-    }
-    hi
-}
-
 #[test]
 fn do_fuel_is_shared() {
     let work = json!({"repeat": [200, {"narrate": "w"}]});
-    let alone = min_fuel(&json!([work]));
+    let tree = json!([work, do_script(&json!([work]))]);
+    // With the default budget the whole tree succeeds; `alone` is what the caller's work uses
+    // by itself. Each fixture compiles the guest once (M4/07b L5: a binary search over budgets,
+    // one executor and two compiles per probe, took about 110 s alone and timed out under load).
+    let roomy = script_fixture(&HostConfig::default());
+    let alone = roomy
+        .script_registered(&json!([work]))
+        .unwrap()
+        .stats
+        .fuel_used;
+    roomy.script_registered(&tree).unwrap();
+    assert!(alone > 0);
+    // Enough for the caller's work alone, or the callee's alone, but not for both. The two
+    // assertions check that directly, so `alone` coming from the host's own count proves
+    // nothing by itself: a count that is too low fails the first, too high the second.
     let mut config = HostConfig::default();
-    // Enough for the caller's work alone, or the callee's alone, but not for both.
     config.fuel_per_invocation = alone * 3 / 2;
     let f = script_fixture(&config);
-    f.script(&json!([work])).unwrap();
+    f.script_registered(&json!([work])).unwrap();
     assert_eq!(
-        f.script(&json!([work, do_script(&json!([work]))]))
-            .unwrap_err(),
+        f.script_registered(&tree).unwrap_err(),
         ExecError::OutOfFuel
     );
-    // With the default budget the same tree succeeds.
-    script_fixture(&HostConfig::default())
-        .script(&json!([work, do_script(&json!([work]))]))
-        .unwrap();
 }
 
 #[test]

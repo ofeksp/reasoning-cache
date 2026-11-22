@@ -11,6 +11,9 @@
 # `cold-build` capped at 3 without `threads-required` 182 s, capped at 2 with it 181 s (224 s
 # with `--test-threads 4`), so the tighter caps cost nothing here and leave headroom on the
 # 4-vCPU CI runner, where serially `tests::dispatch::do_fuel_is_shared` alone took 32–79 s.
+# (That test was not waiting on a group: ~22 compiles of the `script` guest at ~5 s each in
+# the unoptimised test profile, 110–142 s alone here. Since M4/07b L5 it compiles twice: 9 s
+# alone, 10–13 s with one `yes` per CPU at load average 93–107.)
 # As below: 195–227 s warm (3 runs), 201 s cold; the `function-build` chain (150 s) is the
 # critical path.
 [test-groups]
