@@ -52,6 +52,8 @@ struct Fixture {
     exec: Executor,
     registry: Arc<FunctionRegistry>,
     embedder: Arc<CountingEmbedder>,
+    /// The registered modules by package, for [`Fixture::script_registered`].
+    registered: Vec<(String, Arc<CacheModule>)>,
 }
 
 impl Fixture {
@@ -60,15 +62,17 @@ impl Fixture {
         let exec = executor_with(config);
         let embedder = Arc::new(CountingEmbedder::default());
         let mut registry = FunctionRegistry::new(embedder.clone(), config).unwrap();
+        let mut registered = Vec::new();
         for (description, package) in functions {
-            registry
-                .register(*description, Arc::new(module(&exec, package)))
-                .unwrap();
+            let module = Arc::new(module(&exec, package));
+            registry.register(*description, module.clone()).unwrap();
+            registered.push(((*package).to_owned(), module));
         }
         Self {
             exec,
             registry: Arc::new(registry),
             embedder,
+            registered,
         }
     }
 
@@ -102,6 +106,19 @@ impl Fixture {
     /// Runs the `script` guest with `ops` as "the script".
     fn script(&self, ops: &Value) -> Result<Invocation, ExecError> {
         self.run("script", &outputs(&[("the script", ops.clone())]))
+    }
+
+    /// As [`Fixture::script`], with the entry function run from the module the fixture
+    /// registered for `script` instead of a fresh compile. Compiling the guest takes about 5 s
+    /// in the unoptimised test profile (12-core Mac), far longer than running it.
+    fn script_registered(&self, ops: &Value) -> Result<Invocation, ExecError> {
+        let (_, module) = self
+            .registered
+            .iter()
+            .find(|(package, _)| package == "script")
+            .unwrap();
+        let payload = outputs(&[("the script", ops.clone())]);
+        self.checked(|exec, ctx| exec.invoke(ctx, &self.registry, module, &payload))
     }
 }
 
@@ -311,47 +328,39 @@ fn do_callee_err_is_callee_failed_and_the_caller_recovers() {
     );
 }
 
-/// Smallest fuel budget `ops` succeeds with, to within 1%.
-fn min_fuel(ops: &Value) -> u64 {
-    let fits = |fuel: u64| {
-        let mut config = HostConfig::default();
-        config.fuel_per_invocation = fuel;
-        match script_fixture(&config).script(ops) {
-            Ok(_) => true,
-            Err(ExecError::OutOfFuel) => false,
-            Err(e) => panic!("unexpected {e:?}"),
-        }
-    };
-    let (mut lo, mut hi) = (1u64, 1_000_000u64);
-    while !fits(hi) {
-        lo = hi;
-        hi *= 2;
-    }
-    while hi - lo > hi / 100 {
-        let mid = lo + (hi - lo) / 2;
-        if fits(mid) { hi = mid } else { lo = mid }
-    }
-    hi
-}
-
 #[test]
 fn do_fuel_is_shared() {
     let work = json!({"repeat": [200, {"narrate": "w"}]});
-    let alone = min_fuel(&json!([work]));
+    let tree = json!([work, do_script(&json!([work]))]);
+    // With the default budget the whole tree succeeds; `alone` is what the caller's work uses
+    // by itself. Each fixture compiles the guest once (M4/07b L5: a binary search over budgets,
+    // one executor and two compiles per probe, took about 110 s alone and timed out under load).
+    let roomy = script_fixture(&HostConfig::default());
+    let alone = roomy
+        .script_registered(&json!([work]))
+        .unwrap()
+        .stats
+        .fuel_used;
+    roomy.script_registered(&tree).unwrap();
+    assert!(alone > 0);
+    // Enough for the caller's work alone, or the callee's alone, but not for both. The two
+    // assertions check that directly, so `alone` coming from the host's own count proves
+    // nothing by itself: a count that is too low fails the first, too high the second.
     let mut config = HostConfig::default();
-    // Enough for the caller's work alone, or the callee's alone, but not for both.
     config.fuel_per_invocation = alone * 3 / 2;
     let f = script_fixture(&config);
-    f.script(&json!([work])).unwrap();
+    f.script_registered(&json!([work])).unwrap();
     assert_eq!(
-        f.script(&json!([work, do_script(&json!([work]))]))
-            .unwrap_err(),
+        f.script_registered(&tree).unwrap_err(),
         ExecError::OutOfFuel
     );
-    // With the default budget the same tree succeeds.
-    script_fixture(&HostConfig::default())
-        .script(&json!([work, do_script(&json!([work]))]))
-        .unwrap();
+    // Callee first: a callee whose fuel use is given back on return must still be caught
+    // (in the order above the callee runs out on its own, so a restore after it is unseen).
+    let callee_first = json!([do_script(&json!([work])), work]);
+    assert_eq!(
+        f.script_registered(&callee_first).unwrap_err(),
+        ExecError::OutOfFuel
+    );
 }
 
 #[test]
@@ -420,10 +429,11 @@ fn call_with_an_unknown_description_is_not_found() {
 
 #[test]
 fn do_shared_counters_embed_calls() {
-    // Caller: its script load + 4 loads = 5. Callee alone: 1 + 4 = 5. Together: 5, then
-    // resolve 6, payload key 7, the callee's script load 8, its loads 9 and 10, then refused.
+    // Caller: its entry payload key (charged since M4/13, D51) + its script load + 4 loads = 6.
+    // Callee alone: 1 + 1 + 4 = 6. Together: 6, then resolve 7, payload key 8, the callee's
+    // script load 9, its loads 10 and 11, then refused.
     let mut config = HostConfig::default();
-    config.max_embed_calls = 10;
+    config.max_embed_calls = 11;
     let loads = json!({"repeat": [4, {"load": "x"}]});
     assert_shared(
         &config,
@@ -437,10 +447,10 @@ fn do_shared_counters_embed_calls() {
 #[test]
 fn do_shared_counters_fanout_hits_the_embed_cap_on_time() {
     // Each `do` costs M = 5 embedder calls: resolve, the payload key, the callee's script
-    // load and its two loads. The entry script's own load is 1, so with a cap of 1 + 5 * 10 + 2
-    // the 11th `do` (rep 10) is refused inside the callee, not later.
+    // load and its two loads. The entry payload key and the entry script's own load are 2, so
+    // with a cap of 2 + 5 * 10 + 2 the 11th `do` (rep 10) is refused inside the callee, not later.
     let mut config = HostConfig::default();
-    config.max_embed_calls = 1 + 5 * 10 + 2;
+    config.max_embed_calls = 2 + 5 * 10 + 2;
     let f = script_fixture(&config);
     let callee = json!([{"load": "x"}, {"load": "y"}]);
     let msg = guest_err(f.script(&json!([{"repeat": [1000, do_script(&callee)]}])));
@@ -452,8 +462,9 @@ fn do_shared_counters_fanout_hits_the_embed_cap_on_time() {
 
 #[test]
 fn do_resolve_counts_as_an_embedder_call() {
-    // Cap 1: the entry script's load uses it, so `do` is refused at resolve. Cap 2: resolve
-    // passes (one more embedder call) and the payload key's embedding is refused.
+    // Cap 2: the entry payload key and the entry script's load use it, so `do` is refused at
+    // resolve. Cap 3: resolve passes (one more embedder call) and the payload key's embedding
+    // is refused.
     let calls = |cap: usize| {
         let mut config = HostConfig::default();
         config.max_embed_calls = cap;
@@ -465,7 +476,7 @@ fn do_resolve_counts_as_an_embedder_call() {
         );
         f.embedder.calls.load(Ordering::SeqCst) - before
     };
-    assert_eq!(calls(2) - calls(1), 1);
+    assert_eq!(calls(3) - calls(2), 1);
 }
 
 #[test]
@@ -771,18 +782,27 @@ fn do_shared_counters_narration_bytes() {
 
 #[test]
 fn do_guest_time_is_shared() {
-    // A 100 ms guest-time budget checked every 1 ms. Each attempt re-measures a spin: the
-    // caller's spin alone and a callee's spin alone must each fit (< 100%) while together they
-    // use at least 115%. Then both orders must time out: caller-then-callee catches a fresh
-    // budget per callee, callee-then-caller a budget reset when the callee returns. On a
-    // loaded machine an attempt may measure badly or not time out; it is resized and retried.
-    // With unshared guest time no attempt ever times out in both orders, so the test still
-    // fails after the last attempt.
-    let budget = std::time::Duration::from_millis(100);
+    // A 1 s guest-time budget checked every 1 ms. The caller runs `CALLEES` callees in a
+    // row, each spinning about 1/16 of the budget (~62 ms), so together they need about six
+    // budgets. Shared guest time must stop the run partway; with guest time reset or forked
+    // per callee (or reset when one returns) every callee fits its own budget, so all of
+    // them start.
+    //
+    // Load only inflates measured time (preemption is wall time), never deflates it. The spin
+    // is therefore sized by the *fastest* of several runs: on a loaded machine it comes out
+    // smaller, never larger, than intended. A slower run under load makes a shared budget run
+    // out sooner (still well before half the callees). An unshared callee times out on its
+    // own only if it is preempted for about 940 ms; with a 200 ms budget (a ~190 ms stall)
+    // that happened often enough at load 55-107 that one early stall let a fresh-budget-per-
+    // callee mutant pass the `count <= CALLEES / 2` bound in 5 of 15 runs.
+    const CALLEES: usize = 96;
+    let budget = std::time::Duration::from_millis(1000);
     let mut config = HostConfig::default();
     config.fuel_per_invocation = 1_000_000_000_000;
     config.guest_time_budget = budget;
     config.epoch_tick = std::time::Duration::from_millis(1);
+    // The default instance, memory and table caps fit the entry function plus 127 callees,
+    // so only guest time can stop the run (a cap would end it as `ExecError::Guest`).
     let f = script_fixture(&config);
     // The registry's module, so the guest is compiled only once.
     let module = Arc::clone(f.registry.resolve(SCRIPT).unwrap().unwrap().item);
@@ -790,50 +810,69 @@ fn do_guest_time_is_shared() {
         let payload = outputs(&[("the script", ops.clone())]);
         f.checked(|exec, ctx| exec.invoke(ctx, &f.registry, &module, &payload))
     };
-    let guest_time = |ops: &Value| match script(ops) {
-        Ok(inv) => Some(inv.stats.guest_time),
-        Err(ExecError::Timeout) => None,
-        Err(e) => panic!("unexpected {e:?}"),
+    // The fastest guest time of five runs of `ops`; `None` if every run timed out.
+    let fastest = |ops: &Value| {
+        (0..5)
+            .filter_map(|_| match script(ops) {
+                Ok(inv) => Some(inv.stats.guest_time),
+                Err(ExecError::Timeout) => None,
+                Err(e) => panic!("unexpected {e:?}"),
+            })
+            .min()
     };
     let spin = |n: u64| json!({"spin": n});
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss
-    )]
-    let scaled = |n: u64, by: f64| ((n as f64 * by) as u64).max(1);
+    let target = budget / 16;
     let mut n = 1_000_000u64;
-    for _ in 0..30 {
-        let Some(alone) = guest_time(&json!([spin(n)])) else {
-            n = scaled(n, 0.5);
+    let mut sized = false;
+    for _ in 0..20 {
+        // Sized in the caller alone, so the size does not depend on `do`'s accounting.
+        let Some(t) = fastest(&json!([spin(n)])) else {
+            n = (n / 2).max(1);
             continue;
         };
-        // Aim each spin at 70% of the budget for the next attempt.
-        let aim = budget.as_secs_f64() * 0.7 / alone.as_secs_f64().max(1e-6);
-        let Some(in_callee) = guest_time(&json!([do_script(&json!([spin(n)]))])) else {
-            n = scaled(n, aim.min(0.8));
-            continue;
-        };
-        if alone + in_callee < budget * 23 / 20 {
-            n = scaled(n, aim.max(1.1));
-            continue;
+        if t >= target * 3 / 4 && t <= target * 5 / 4 {
+            sized = true;
+            break;
         }
-        let timed_out = [
-            json!([spin(n), do_script(&json!([spin(n)]))]),
-            json!([do_script(&json!([spin(n)])), spin(n)]),
-        ]
-        .iter()
-        .all(|ops| match script(ops) {
-            Err(ExecError::Timeout) => true,
-            Ok(_) => false,
-            Err(e) => panic!("unexpected {e:?}"),
-        });
-        if timed_out {
-            return;
-        }
-        n = scaled(n, aim);
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss
+        )]
+        let scaled = (n as f64 * target.as_secs_f64() / t.as_secs_f64().max(1e-6)) as u64;
+        n = scaled.max(1);
     }
-    panic!("guest time is not shared across the do tree, or no stable spin size was found");
+    assert!(sized, "no spin of about {target:?} found (last size {n})");
+    // Each `do` embeds its description once, before the callee runs: started callees.
+    let started = |ops: &Value| {
+        let count = || {
+            f.embedder
+                .texts
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|t| *t == SCRIPT)
+                .count()
+        };
+        let before = count();
+        let result = script(ops);
+        (result, count() - before)
+    };
+    let one = json!([do_script(&json!([spin(n)]))]);
+    // One callee fits the budget, so a run of them can only time out by adding up.
+    let (result, count) = started(&one);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(count, 1, "one do resolves its description once");
+    let many = json!([{"repeat": [CALLEES, do_script(&json!([spin(n)]))]}]);
+    let (result, count) = started(&many);
+    assert!(
+        matches!(result, Err(ExecError::Timeout)),
+        "{count} callees ran without a shared timeout: {result:?}"
+    );
+    assert!(
+        count <= CALLEES / 2,
+        "the shared budget stopped the run only after {count} of {CALLEES} callees"
+    );
 }
 
 #[test]
@@ -1157,36 +1196,38 @@ fn import_arg_bytes_shared_across_do_tree() {
 
 #[test]
 fn embed_bytes_shared_across_do_tree() {
-    // Embedded: the entry's load "the script" (10) and two 100-byte queries; `do`'s
-    // description (12) and payload key (10); the callee's load (10) and two queries.
+    // Embedded: the entry payload key "the script" (10, since M4/13), the entry's load "the
+    // script" (10) and two 100-byte queries; `do`'s description (12) and payload key (10); the
+    // callee's load (10) and two queries.
     let loads = json!({"repeat": [2, {"load": "y".repeat(100)}]});
     let ops = json!([loads, do_script(&json!([loads]))]);
-    let total = 10 + 200 + SCRIPT.len() + 10 + 10 + 200;
+    let total = 10 + 10 + 200 + SCRIPT.len() + 10 + 10 + 200;
     assert_exact(embed_cap, total, &ops, "op 1: callee-failed(op 0.1: limit)");
 }
 
 #[test]
 fn embed_bytes_count_every_payload_key() {
-    // The entry's load (10), `do`'s description (12), all three payload keys (10 + 5 + 5),
-    // the callee's load (10). One byte less refuses the callee's load, the last embedding;
-    // charging only one payload key would leave room for it.
+    // The entry payload key (10, since M4/13), the entry's load (10), `do`'s description (12),
+    // all three payload keys (10 + 5 + 5), the callee's load (10). One byte less refuses the
+    // callee's load, the last embedding; charging only one payload key would leave room for it.
     let ops = json!([{"do": [SCRIPT, {"the script": [], "a key": 1, "b key": 2}]}]);
     assert_exact(
         embed_cap,
-        10 + 12 + 20 + 10,
+        10 + 10 + 12 + 20 + 10,
         &ops,
-        "op 0: callee-failed(host error: limit exceeded: this invocation would embed 52 bytes \
-         of text, limit is 51)",
+        "op 0: callee-failed(host error: limit exceeded: this invocation would embed 62 bytes \
+         of text, limit is 61)",
     );
 }
 
 #[test]
 fn embed_bytes_count_outputs_load_queries() {
-    // The entry's load (10), `do` (12 + 10), the callee's load (10), the `outputs.load` query
-    // (50), then the caller stores "missed: <query>" (58), a new description.
+    // The entry payload key (10), the entry's load (10), `do` (12 + 10), the callee's load
+    // (10), the `outputs.load` query (50), then the caller stores "missed: <query>" (58), a new
+    // description.
     let query = "q".repeat(50);
     let ops = json!([do_script(&json!([])), {"outputs_load": [0, query]}]);
-    assert_exact(embed_cap, 10 + 22 + 10 + 50 + 58, &ops, "op 1: limit");
+    assert_exact(embed_cap, 10 + 10 + 22 + 10 + 50 + 58, &ops, "op 1: limit");
 }
 
 #[test]

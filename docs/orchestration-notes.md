@@ -188,3 +188,10 @@ the orchestration. Sources for that review:
   name the attacker's write access (copied/untarred files, fixtures) up front, not only the
   file owner. The resumed implementer pushed before its final gate ended twice; polling the
   task output for `end_turn` together with the branch head worked reliably.
+
+- M4/13 (2026-11-22): under load the flaky `do_guest_time_is_shared` failed first in five
+  `scripts/mutants` runs and stopped the test run before the relevant tests, so five mutants were
+  counted "caught" by the wrong test (one was really a survivor). Also, `MUTANTS_ONLY` is read as a
+  regex, so a space-separated file list (as ORCHESTRATION.md's wording suggests) matches nothing
+  useful. Suggested change: run mutant tests with `--no-fail-fast` (or skip the known timing
+  tests) in `scripts/mutants`, and document `MUTANTS_ONLY` as an alternation regex.

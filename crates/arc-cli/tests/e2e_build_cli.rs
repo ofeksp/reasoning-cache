@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use arc_build::{CacheStore, LOCK_FILE, LoadEnv, RootTexts, StoreKey, build_cache};
 use arc_embed::{EMBEDDING_DIM, Embedder, FakeEmbedder};
 use arc_host::{Executor, FunctionBuildConfig, HostConfig, SourceGate};
-use arc_llm::replay::{FIXTURE_VERSION, Fixture};
+use arc_llm::replay::{Fixture, Recorded, key_of};
 use arc_llm::{FakeTransport, LlmClient, RoleConfigs};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -243,17 +243,25 @@ fn write_fixtures(dir: &Path) -> String {
     let requests = fake.requests();
     assert_eq!(requests.len(), replies.len());
     let first = fixture_key(&serde_json::to_value(&requests[0]).unwrap());
-    let mut fixtures = BTreeMap::new();
+    // Fixture format version 2 (D50 a): a key's n-th lookup replays its n-th response, so a
+    // request sent more than once gets one response per send, in order.
+    let mut fixtures: BTreeMap<String, Fixture> = BTreeMap::new();
     for (request, body) in requests.iter().zip(replies) {
-        let fixture = Fixture {
-            v: FIXTURE_VERSION,
-            request: serde_json::to_value(request).unwrap(),
+        let request = serde_json::to_value(request).unwrap();
+        let recorded = Recorded {
             status: 200,
             body,
+            retry_after: None,
         };
-        if let Some(previous) = fixtures.insert(fixture.key(), fixture.clone()) {
-            assert_eq!(previous.body, fixture.body, "one request, two replies");
-        }
+        fixtures
+            .entry(key_of(&request))
+            .or_insert_with(|| Fixture {
+                v: 2,
+                request,
+                responses: Vec::new(),
+            })
+            .responses
+            .push(recorded);
     }
     for (key, fixture) in fixtures {
         let path = dir.join(format!("{key}.json"));
@@ -263,13 +271,7 @@ fn write_fixtures(dir: &Path) -> String {
 }
 
 fn fixture_key(request: &Value) -> String {
-    Fixture {
-        v: FIXTURE_VERSION,
-        request: request.clone(),
-        status: 200,
-        body: String::new(),
-    }
-    .key()
+    key_of(request)
 }
 
 /// The key of the first request `arc build` sends for the sandbox's texts (B's Phase 1): a

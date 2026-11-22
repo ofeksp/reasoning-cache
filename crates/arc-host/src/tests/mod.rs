@@ -2,6 +2,7 @@
 //! with [`build_guest`] (offline; `scripts/gate` pre-fetches the guest dependencies), once per
 //! test run and under a cross-process lock (`tests::fixture`), so these tests run in parallel.
 
+mod budgets;
 mod build;
 mod calibration;
 mod dispatch;

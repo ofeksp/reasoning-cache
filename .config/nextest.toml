@@ -11,6 +11,9 @@
 # `cold-build` capped at 3 without `threads-required` 182 s, capped at 2 with it 181 s (224 s
 # with `--test-threads 4`), so the tighter caps cost nothing here and leave headroom on the
 # 4-vCPU CI runner, where serially `tests::dispatch::do_fuel_is_shared` alone took 32–79 s.
+# (That test was not waiting on a group: ~22 compiles of the `script` guest at ~5 s each in
+# the unoptimised test profile, 110–142 s alone here. Since M4/07b L5 it compiles twice: 9 s
+# alone, 10–13 s with one `yes` per CPU at load average 93–107.)
 # As below: 195–227 s warm (3 runs), 201 s cold; the `function-build` chain (150 s) is the
 # critical path.
 [test-groups]
@@ -41,6 +44,17 @@ filter = 'package(arc-host) & (test(/^tests::function::/) | binary(e2e_gsm8k))'
 test-group = 'function-build'
 threads-required = 2
 
+# Raised watchdog (M4/07b L3), only for the tests that wait for the first memoised builds of the
+# gsm8k fixture components: `driver::tests::d1_…` and the store tests that build a fixture (not
+# the `key_` ones). On a cold cache those builds queue behind every other build on the D35 target
+# lock. Cold `scripts/gate test` in a fresh worktree, 12-core Mac, load average 16 → 45–57 from
+# other sessions: d1 155 s, store tests up to 173 s (limit 180 s); before the memo lock d1 timed
+# out at 180 s and store tests ran past 360 s. Killed after 5 × 60 s. Listed first: the first
+# override that sets `slow-timeout` wins, the group override below still applies to d1.
+[[profile.default.overrides]]
+filter = 'package(arc-build) & (test(=driver::tests::d1_builds_saves_and_reports_a_loadable_cache) | (test(/^store::tests::/) & !test(/^store::tests::key_/)))'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 # The Phase 5 candidate loop tests (M4/03a), root validation (M4/04) and the build driver tests
 # (M4/06a) build through the
 # same directories (cached by source under `target/arc-build-fn`, so a warm run builds only the
@@ -68,4 +82,13 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 filter = 'package(arc-cli) & (test(/^build::tests::c8_/) | (binary(e2e_build_cli) & test(/^c1_/)))'
 test-group = 'function-build'
 threads-required = 2
+slow-timeout = { period = "60s", terminate-after = 3 }
+
+# Watchdog for every other arc-build test (M4/07b L3): the store tests build the gsm8k fixture
+# components through the same memoised build as the `function-build` tests and had no watchdog.
+# Cold (fresh worktree, no `target/`), before the memo lock they took up to 360 s, each process
+# building the same sources in turn behind the D35 target lock; measurements with the lock are in
+# the M4/07b PR. Killed after 3 × 60 s, like arc-host.
+[[profile.default.overrides]]
+filter = 'package(arc-build)'
 slow-timeout = { period = "60s", terminate-after = 3 }
