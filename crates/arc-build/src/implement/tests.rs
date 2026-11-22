@@ -2066,9 +2066,9 @@ fn no_narration_check(_: &str, _: &BuilderConfig) -> Result<Vec<String>, Narrati
 
 // ---- Round-1 review (PR 81) ----
 
-/// A [`FakeEmbedder`] that fails once on one text, then works.
+/// A [`FakeEmbedder`] that fails (or, when `.2`, panics) once on one text, then works.
 #[derive(Debug)]
-struct FailOnce(&'static str, std::sync::atomic::AtomicBool);
+struct FailOnce(&'static str, std::sync::atomic::AtomicBool, bool);
 
 impl Embedder for FailOnce {
     fn dim(&self) -> usize {
@@ -2077,6 +2077,7 @@ impl Embedder for FailOnce {
 
     fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
         if texts.contains(&self.0) && self.1.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            assert!(!self.2, "FAIL-ONCE panics on purpose");
             return Err(EmbedError::ZeroNorm);
         }
         FakeEmbedder::new(256)?.embed(texts)
@@ -2088,12 +2089,19 @@ impl Embedder for FailOnce {
 #[tokio::test]
 async fn registration_embedding_failure_registers_nothing() {
     let host = HostConfig::default();
-    for existing in [
-        &[][..],
-        &[(ADD_AGAIN, ADD_RS, &[FIRST, SECOND][..], &["the sum"][..])][..],
+    let add_again: Existing = (ADD_AGAIN, ADD_RS, &[FIRST, SECOND], &["the sum"]);
+    // An embedding error, then a panicking registration task (round 2).
+    for (existing, panics) in [
+        (&[][..], false),
+        (&[add_again][..], false),
+        (&[][..], true),
+        (&[add_again][..], true),
     ] {
-        let embedder: Arc<dyn Embedder> =
-            Arc::new(FailOnce(ADD_DESC, std::sync::atomic::AtomicBool::new(true)));
+        let embedder: Arc<dyn Embedder> = Arc::new(FailOnce(
+            ADD_DESC,
+            std::sync::atomic::AtomicBool::new(true),
+            panics,
+        ));
         let env = env_full(&host, &host, embedder, existing);
         // No reuse search, so the first embedding of the planned description is the
         // registration's.
@@ -2112,7 +2120,11 @@ async fn registration_embedding_failure_registers_nothing() {
             Err(ImplementError::Host {
                 function,
                 source: HostFault::Registry(RegistryError::Embed(_)),
-            }) => assert_eq!(function, "add"),
+            }) if !panics => assert_eq!(function, "add"),
+            Err(ImplementError::Host {
+                function,
+                source: HostFault::Task(_),
+            }) if panics => assert_eq!(function, "add"),
             other => panic!("expected a registration host fault, got {other:?}"),
         }
         assert_eq!((b_fake.calls(), j_fake.calls()), (1, 1));
@@ -2368,4 +2380,51 @@ async fn reuse_search_embedding_failure_is_host_fault() {
         other => panic!("expected an embedding host fault, got {other:?}"),
     }
     assert_eq!((o.b.len(), o.j.len(), o.library.len()), (0, 0, 1));
+}
+
+/// The build environment (D40, D41): a missing toolchain or a memory kill ends the loop as a
+/// host fault, never feedback for another paid iteration.
+#[tokio::test]
+async fn build_environment_errors_are_host_faults() {
+    fn toolchain(
+        _: &str,
+        _: &SourceGate,
+        _: &Path,
+        _: &FunctionBuildConfig,
+    ) -> Result<PathBuf, HostError> {
+        Err(HostError::Toolchain(arc_host::ToolchainError::NoRustupHome))
+    }
+    fn memory(
+        _: &str,
+        _: &SourceGate,
+        _: &Path,
+        _: &FunctionBuildConfig,
+    ) -> Result<PathBuf, HostError> {
+        Err(HostError::BuildMemoryExceeded {
+            rss: 2,
+            max: 1,
+            group_killed: true,
+        })
+    }
+    for build in [toolchain as BuildFn, memory] {
+        let mut env = env();
+        env.build_fn = build;
+        let o = run(
+            "add",
+            &[&add_reply(), &add_reply()],
+            &[PASS, PASS],
+            cfg(5, 2),
+            &env,
+        )
+        .await;
+        match &o.result {
+            Err(ImplementError::Host {
+                function,
+                source:
+                    HostFault::Build(HostError::Toolchain(_) | HostError::BuildMemoryExceeded { .. }),
+            }) => assert_eq!(function, "add"),
+            other => panic!("expected a build-environment host fault, got {other:?}"),
+        }
+        assert_eq!((o.b.len(), o.j.len(), o.library.len()), (1, 0, 0));
+    }
 }
