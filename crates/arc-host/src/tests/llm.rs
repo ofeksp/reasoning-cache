@@ -25,8 +25,8 @@ use super::invoke::{DIM, module, outputs};
 use super::private_tempdir;
 use crate::llm::map_error;
 use crate::{
-    CALL_GRACE, Executor, FunctionRegistry, HostConfig, LlmPrimitives, LlmPrimitivesConfig,
-    LlmPrimitivesError, PrimitiveError, Primitives,
+    CALL_GRACE, CallMeter, Executor, FunctionRegistry, HostConfig, LlmPrimitives,
+    LlmPrimitivesConfig, LlmPrimitivesError, MeterTicket, PrimitiveError, Primitives,
 };
 
 const HAIKU: &str = "claude-haiku-5-5";
@@ -705,4 +705,125 @@ fn llm_default_prompt_cap_bounds_smart_convert_and_invoke_tool_is_unsupported() 
         Err(PrimitiveError::Unsupported(_))
     ));
     assert_eq!(fake.calls(), 0);
+}
+
+/// A [`CallMeter`] that logs what it reserves, settles and drops, refusing when `refuse` is set
+/// (D46 f: the hook `arc-build` meters primitives through).
+#[derive(Debug, Default)]
+struct Recorder {
+    refuse: bool,
+    log: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[derive(Debug)]
+struct Ticket {
+    log: Arc<std::sync::Mutex<Vec<String>>>,
+    settled: bool,
+}
+
+impl CallMeter for Recorder {
+    fn reserve(&self, request: &MessagesRequest) -> Option<Box<dyn MeterTicket>> {
+        let verdict = if self.refuse { "refuse" } else { "reserve" };
+        let entry = format!("{verdict} {}", request.max_tokens);
+        self.log.lock().unwrap().push(entry);
+        (!self.refuse).then(|| {
+            let log = Arc::clone(&self.log);
+            Box::new(Ticket {
+                log,
+                settled: false,
+            }) as Box<dyn MeterTicket>
+        })
+    }
+}
+
+impl MeterTicket for Ticket {
+    fn settle(mut self: Box<Self>, reply: Option<&arc_llm::wire::MessagesResponse>) {
+        self.settled = true;
+        let entry = reply.map_or("settle none".to_owned(), |r| {
+            format!("settle {}", r.usage.output_tokens)
+        });
+        self.log.lock().unwrap().push(entry);
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.log.lock().unwrap().push("dropped".to_owned());
+        }
+    }
+}
+
+type Log = Arc<std::sync::Mutex<Vec<String>>>;
+
+fn metered(
+    rt: &Runtime,
+    fake: &Arc<FakeTransport>,
+    refuse: bool,
+    config: LlmPrimitivesConfig,
+) -> (LlmPrimitives, Log) {
+    let meter = Recorder {
+        refuse,
+        ..Recorder::default()
+    };
+    let log = Arc::clone(&meter.log);
+    (free(rt, fake, config).with_meter(Arc::new(meter)), log)
+}
+
+#[test]
+fn llm_meter_reserves_the_sent_request_and_settles_with_the_reply() {
+    let rt = runtime();
+    let fake = Arc::new(FakeTransport::new());
+    fake.push_raw(reply("metered"));
+    let mut config = LlmPrimitivesConfig::default();
+    config.extract.max_tokens = tokens(77);
+    let (p, log) = metered(&rt, &fake, false, config);
+    assert_eq!(p.extract("text", "what").unwrap(), "metered");
+    // The reservation sees the request as sent (its own max_tokens), the settle the reply.
+    assert_eq!(*log.lock().unwrap(), ["reserve 77", "settle 30"]);
+    assert_eq!(fake.requests()[0].max_tokens, tokens(77));
+}
+
+#[test]
+fn llm_meter_refusal_sends_nothing_and_the_guest_sees_budget() {
+    let rt = runtime();
+    let fake = Arc::new(FakeTransport::new());
+    fake.push_raw(reply("never sent"));
+    let (p, log) = metered(&rt, &fake, true, LlmPrimitivesConfig::default());
+    assert_eq!(p.lm("q"), Err(PrimitiveError::Budget));
+    assert_eq!(fake.calls(), 0);
+    assert_eq!(*log.lock().unwrap(), ["refuse 2048"]);
+    let (p, _) = metered(&rt, &fake, true, LlmPrimitivesConfig::default());
+    let r = run_guest(p, &json!([{"lm": "hi"}, {"extract": ["a", "b"]}]));
+    assert_eq!(r["result 0"], json!({"err": "llm", "msg": "budget"}));
+    assert_eq!(r["result 1"], json!({"err": "llm", "msg": "budget"}));
+    assert_eq!(fake.calls(), 0);
+}
+
+#[test]
+fn llm_meter_failed_call_settles_none_and_timeout_drops_the_ticket() {
+    let rt = runtime();
+    let fake = Arc::new(FakeTransport::new());
+    fake.push_api_error(400, "bad");
+    let (p, log) = metered(&rt, &fake, false, LlmPrimitivesConfig::default());
+    assert!(matches!(p.lm("q"), Err(PrimitiveError::Llm(_))));
+    assert_eq!(*log.lock().unwrap(), ["reserve 2048", "settle none"]);
+    // A prompt over the cap is refused before the meter is asked.
+    let mut config = LlmPrimitivesConfig::default();
+    config.max_prompt_bytes = 1;
+    let (p, log) = metered(&rt, &fake, false, config);
+    assert_eq!(llm_msg(p.lm("too long")), "prompt too large");
+    assert!(log.lock().unwrap().is_empty());
+    // A timed-out call never settles: its ticket is dropped (the meter keeps the estimate).
+    let slow = Arc::new(FakeTransport::new().with_delay(Duration::from_secs(30)));
+    slow.push_raw(reply("late"));
+    let mut config = LlmPrimitivesConfig::default();
+    config.call_timeout = Duration::from_millis(100);
+    let (p, log) = metered(&rt, &slow, false, config);
+    assert_eq!(llm_msg(p.lm("slow")), "timed out");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while log.lock().unwrap().len() < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(*log.lock().unwrap(), ["reserve 2048", "dropped"]);
 }
