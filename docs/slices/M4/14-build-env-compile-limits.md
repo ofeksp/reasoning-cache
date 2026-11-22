@@ -101,6 +101,17 @@ D40 are this project's).
   measurable, peak RSS growth) of the GSM8K entry component and of a valid component near
   `max_component_bytes`, with the machine and load.
 
+- [ ] E4. (Manager, 2026-11-23, option (b) after round 1.) Generated components have their own
+  size default of 4 MiB, configurable, enforced in arc-host before anything is compiled (e.g.
+  `FunctionBuildConfig::max_wasm_bytes` default 4 MiB, checked before the `.wasm` is read), so
+  no arc-build edit is needed. `HostConfig::max_component_bytes` (stored components, guest
+  fixtures) stays 16 MiB unless a fixture shows it can drop. A per-function body cap (default
+  1 MiB, configurable) in the precheck refuses a component before Cranelift. D29 and D55 state
+  the measured numbers (16 MiB worst case: 122 s, +17 GiB; GSM8K entry: 123 KiB, 0.10 s) and that
+  the child-process compile deadline is a residual of the M5 container slice. Tests: a built
+  `.wasm` over 4 MiB is refused before compilation; a component with one body over the cap is
+  refused without compiling (counter).
+
 **F. Control characters in compiler arguments and environment (06b security review L4).**
 - [ ] F1. `build_function` refuses, before cargo is spawned, any build in which a host path it
   places in a compiler argument or in the build environment (`--remap-path-prefix` inside
@@ -157,6 +168,12 @@ D40 are this project's).
   recreated from scratch on every build (D35 (2) unchanged). Tests: an unmarked `cargo-home`
   with a file in it survives a build attempt and gives the typed error; a marked one is
   recreated; the marker cannot be a symlink planted to redirect the deletion.
+- [ ] J3. (Manager, 2026-11-23.) The managed cargo home lives at a work-directory path no
+  pre-marker arc-host used (e.g. a versioned name such as `cargo-home-v2`), so existing
+  checkouts and stores, whose old `cargo-home` has no marker, build without any manual step; the
+  old `cargo-home` is left untouched. A marker-less directory at the new path is foreign
+  (`ForeignCargoHome`). Test: a work directory holding an old unmarked `cargo-home` builds, and
+  that directory is unchanged afterwards.
 - [ ] J2. D55 lists any other directory under the work or target directory that the host
   empties or deletes recursively (e.g. the shared target emptied over its cap) and whether it
   needs the same protection.
