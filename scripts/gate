@@ -6,6 +6,8 @@
 #   full  test + e2e (replayed LLM fixtures) + cargo-deny + secret
 #         scan of full history + release build                     ~minutes   CI, before merge
 #   docs  secret scan of full history only                       ~seconds   CI for PRs that touch only docs
+#   linux not cumulative: clippy + tests + doctests of the crates   ~a minute  scripts/gate-linux (Linux VM)
+#         with Linux-only code (linux_crates below)
 #   live  e2e against the real API. Costs money: needs ARC_LIVE=1 and
 #         a budget cap (ARC_BUDGET_USD, default 5). Never run by agents
 #         unless a human asked for it.
@@ -13,18 +15,21 @@
 # Conventions the gate relies on:
 #   - e2e test binaries are named `e2e*` (e.g. crates/<crate>/tests/e2e_build.rs)
 #   - live tests are `#[ignore = "live: …"]` and read the budget from ARC_BUDGET_USD
+#   - Linux-only code (`cfg(target_os = "linux")`) lives only in `linux_crates`; add a crate there
+#     when it gains some. `fast` cross-checks the whole workspace for Linux (clippy only, no
+#     run) on a non-Linux host, with `zig cc` as the C compiler (scripts/lib/zig-cc-linux).
 #
 # Pass stamp (B8): a passing `test` (or higher) on a working tree with no changes during the run
 # writes `<target>/gate-stamp/test` = "<tree of the working tree> <rustc -V> ...". The pre-push hook
 # (`scripts/pre-push-gate`) skips `gate test` only when the pushed tree matches it exactly, and
 # never in CI. Local convenience only: `scripts/gate-pr` and CI are the backstop.
 #
-# Usage: scripts/gate [fast|test|full|live|docs]   (default: test)
+# Usage: scripts/gate [fast|test|full|live|docs|linux]   (default: test)
 set -euo pipefail
 
 level="${1:-test}"
-case "$level" in fast|test|full|live|docs|--stamp-key) ;; *)
-  echo "usage: $0 [fast|test|full|live|docs]" >&2; exit 64 ;;
+case "$level" in fast|test|full|live|docs|linux|--stamp-key) ;; *)
+  echo "usage: $0 [fast|test|full|live|docs|linux]" >&2; exit 64 ;;
 esac
 
 cd "$(git rev-parse --show-toplevel)"
@@ -37,6 +42,10 @@ step() { printf '\n\033[1;34m[gate:%s]\033[0m %s\n' "$level" "$*"; }
 need() { command -v "$1" >/dev/null 2>&1 || { echo "missing tool: $1 (run scripts/bootstrap.sh)" >&2; exit 127; }; }
 
 guests=(--manifest-path guests/Cargo.toml)
+# Crates with Linux-only code: what `gate linux` (and so scripts/gate-linux) builds and runs.
+linux_crates=(-p arc-host)
+# Target of the Linux cross-check in `fast`: CI's architecture (the Lima VM is aarch64).
+linux_target=x86_64-unknown-linux-gnu
 
 stamp_file="${CARGO_TARGET_DIR:-target}/gate-stamp/test"
 
@@ -69,14 +78,29 @@ run_fast() {
   step "clippy (guests, wasm32-wasip2)"
   cargo clippy "${guests[@]}" --workspace --target wasm32-wasip2 --locked -- -D warnings
   step "machete";  need cargo-machete; cargo machete
+  run_linux_check
 }
 
-run_test() {
-  need cargo-nextest
+# Compiles (clippy, no run) the workspace for Linux, so `cfg(target_os = "linux")` code is
+# checked on macOS without a VM. Skipped on Linux, where the clippy step above already is that.
+run_linux_check() {
+  [[ "$(uname -s)" != Linux ]] || return 0
+  step "clippy (cross-check, $linux_target)"; need zig
+  CC_x86_64_unknown_linux_gnu="$PWD/scripts/lib/zig-cc-linux" \
+    cargo clippy --workspace --all-targets --all-features --locked --target "$linux_target" \
+    -- -D warnings
+}
+
+fetch_guest_deps() {
   # Tests build guests with `cargo build --offline`; fetch their dependencies first.
   step "fetch guest dependencies"; cargo fetch "${guests[@]}" --locked
   # `build_function` copies the template's locked crates from the cargo home (D35).
   cargo fetch --manifest-path guests/template/Cargo.toml --locked
+}
+
+run_test() {
+  need cargo-nextest
+  fetch_guest_deps
   step "tests (excluding e2e)"
   cargo nextest run --workspace --all-features --locked --no-tests=pass -E 'not binary(/^e2e/)'
   step "doctests"; cargo test --workspace --all-features --locked --doc
@@ -105,6 +129,18 @@ run_live() {
 if [[ "$level" == docs ]]; then
   # Not cumulative: docs-only changes have nothing for the Rust gates to check.
   step "gitleaks (full history)"; need gitleaks; gitleaks git --redact --no-banner .
+  step "PASS"; exit 0
+fi
+
+if [[ "$level" == linux ]]; then
+  # Not cumulative, no stamp: the Linux-specific part of `test`, for scripts/gate-linux.
+  need cargo-nextest
+  step "clippy (${linux_crates[*]})"
+  cargo clippy "${linux_crates[@]}" --all-targets --all-features --locked -- -D warnings
+  fetch_guest_deps
+  step "tests (${linux_crates[*]}, excluding e2e)"
+  cargo nextest run "${linux_crates[@]}" --all-features --locked --no-tests=pass -E 'not binary(/^e2e/)'
+  step "doctests (${linux_crates[*]})"; cargo test "${linux_crates[@]}" --all-features --locked --doc
   step "PASS"; exit 0
 fi
 
