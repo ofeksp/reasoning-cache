@@ -11,8 +11,8 @@ use sha2::{Digest as _, Sha256};
 use super::{engine, private_tempdir, workspace_root};
 use crate::function_build::{
     ARC_GUEST_WORKSPACE, BuildJob, Builder, CRATES_IO_DIR, CargoBuilder, GENERATED_RS,
-    TEMPLATE_FILES, TEMPLATE_MANIFEST, ambient_cargo_config, build_function_with, index_entry,
-    locked_crates,
+    TEMPLATE_FILES, TEMPLATE_MANIFEST, ambient_cargo_config, build_component_with,
+    build_function_with, index_entry, locked_crates,
 };
 use crate::source_gate::tests::ACCEPTED_FIXTURES;
 use crate::{CacheModule, FunctionBuildConfig, HostError, RegistryProblem, SourceGate};
@@ -1066,4 +1066,213 @@ fn function_build_logs_redact_work_and_cache_dirs() {
         text,
         "Compiling arc-guest v0.1.0 (<work>/src-ab12/guests/arc-guest)\nwrote <cache>/f00.wasm\n"
     );
+}
+
+/// Writes fixed bytes as cargo's `.wasm` (no cargo run).
+struct FakeWasm(&'static [u8]);
+
+impl Builder for FakeWasm {
+    fn build(&self, job: &BuildJob<'_>) -> Result<PathBuf, HostError> {
+        let wasm = job.target_dir.join("fake.wasm");
+        std::fs::write(&wasm, self.0).unwrap();
+        Ok(wasm)
+    }
+}
+
+/// Sets the process umask until dropped, then restores the previous one. nextest runs each
+/// test in its own process; under plain `cargo test` threads the umask is process-wide.
+struct Umask(rustix::fs::Mode);
+
+impl Umask {
+    fn set(bits: rustix::fs::RawMode) -> Self {
+        Self(rustix::process::umask(rustix::fs::Mode::from_raw_mode(
+            bits,
+        )))
+    }
+}
+
+impl Drop for Umask {
+    fn drop(&mut self) {
+        rustix::process::umask(self.0);
+    }
+}
+
+fn mode_of(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::symlink_metadata(path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+/// H1 (D45 e): `cache_dir` is checked like the work directory before anything is written to
+/// it, and a missing one is created `0700` whatever the umask.
+#[test]
+fn cache_dir_owner_mode_checked() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = private_tempdir();
+    let gate = SourceGate::default();
+    let builder = Counting::default();
+    let work = dir.path().join("work-owner");
+    let refused = |cache: &Path, needle: &str| {
+        let config = config(&work);
+        match build_function_with(echo_source(), &gate, cache, &config, &builder) {
+            Err(HostError::UnsafeWorkDir { path, problem }) => {
+                assert_eq!(path, cache);
+                assert!(problem.contains(needle), "{problem}");
+            }
+            other => panic!("{}: expected UnsafeWorkDir, got {other:?}", cache.display()),
+        }
+    };
+    for mode in [0o777, 0o775, 0o770, 0o702] {
+        let open = dir.path().join(format!("open-{mode:o}"));
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(mode)).unwrap();
+        refused(&open, "writable");
+        assert_eq!(std::fs::read_dir(&open).unwrap().count(), 0, "{mode:o}");
+    }
+    let target = dir.path().join("real");
+    std::fs::create_dir(&target).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    refused(&link, "symlink");
+    // A trailing separator must not resolve the symlink (review round 1, M1).
+    let mut slash = link.clone().into_os_string();
+    slash.push("/");
+    let slash = PathBuf::from(slash);
+    let slash_config = config(&work);
+    match build_function_with(echo_source(), &gate, &slash, &slash_config, &builder) {
+        Err(HostError::UnsafeWorkDir { problem, .. }) => assert!(problem.contains("symlink")),
+        other => panic!("link/: expected UnsafeWorkDir, got {other:?}"),
+    }
+    let file = dir.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    refused(&file, "not a directory");
+    if rustix::process::geteuid().as_raw() != 0 {
+        refused(Path::new("/usr"), "not owned");
+    }
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+    assert_eq!(builder.0.get(), 0, "a refused cache_dir reached the build");
+
+    let umask = Umask::set(0);
+    let cache = dir.path().join("fresh/cache");
+    build_component_with(
+        echo_source(),
+        &gate,
+        &cache,
+        &config(&cache),
+        &FakeWasm(b"component"),
+    )
+    .unwrap();
+    assert_eq!(mode_of(&cache), 0o700);
+    // Missing ancestors are created 0700 too (security LOW-3).
+    assert_eq!(mode_of(cache.parent().unwrap()), 0o700);
+    drop(umask);
+}
+
+/// H2 (D45 e): the component is written `0600` whatever the umask, and the build returns the
+/// SHA-256 of exactly the bytes it wrote, and those bytes; replacing the file afterwards
+/// changes neither.
+#[test]
+fn returned_digest_is_of_written_bytes() {
+    let _umask = Umask::set(0o002);
+    let dir = private_tempdir();
+    let cache = dir.path().join("cache");
+    let built = build_component_with(
+        echo_source(),
+        &SourceGate::default(),
+        &cache,
+        &config(&cache),
+        &FakeWasm(b"BUILT-BYTES"),
+    )
+    .unwrap();
+    let digest = hex::encode(Sha256::digest(echo_source()));
+    assert_eq!(built.path, cache.join(format!("{digest}.wasm")));
+    assert_eq!(built.bytes, b"BUILT-BYTES");
+    assert_eq!(
+        built.digest,
+        crate::ComponentDigest(Sha256::digest(b"BUILT-BYTES").into())
+    );
+    assert_eq!(std::fs::read(&built.path).unwrap(), b"BUILT-BYTES");
+    assert_eq!(mode_of(&built.path), 0o600);
+
+    std::fs::write(&built.path, b"REPLACED").unwrap();
+    assert_eq!(built.bytes, b"BUILT-BYTES");
+    assert_eq!(
+        built.digest.to_string(),
+        hex::encode(Sha256::digest(b"BUILT-BYTES"))
+    );
+}
+
+/// H2: the component file is `0600` even under a umask that allows group and world access.
+#[test]
+fn component_mode_is_private_under_umask_zero() {
+    let _umask = Umask::set(0);
+    let dir = private_tempdir();
+    let cache = dir.path().join("cache");
+    let built = build_component_with(
+        echo_source(),
+        &SourceGate::default(),
+        &cache,
+        &config(&cache),
+        &FakeWasm(b"x"),
+    )
+    .unwrap();
+    assert_eq!(mode_of(&built.path), 0o600);
+}
+
+/// Returns cargo's output as a symlink to a real file, or as a FIFO (names unique to these
+/// tests: the shared target directory may hold other fakes).
+enum OddWasm {
+    Link,
+    Fifo,
+}
+
+impl Builder for OddWasm {
+    fn build(&self, job: &BuildJob<'_>) -> Result<PathBuf, HostError> {
+        let out = job.target_dir.join(match self {
+            Self::Link => "odd-wasm-link.wasm",
+            Self::Fifo => "odd-wasm-fifo.wasm",
+        });
+        let _ = std::fs::remove_file(&out);
+        match self {
+            Self::Link => {
+                let real = job.target_dir.join("odd-wasm-real.wasm");
+                std::fs::write(&real, b"BYTES").unwrap();
+                std::os::unix::fs::symlink(&real, &out).unwrap();
+            }
+            Self::Fifo => {
+                let made = std::process::Command::new("mkfifo")
+                    .arg(&out)
+                    .status()
+                    .unwrap();
+                assert!(made.success());
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// D45 f (security LOW-2): cargo's output is opened without following a symlink and must be a
+/// regular file; nothing is written to the cache.
+#[test]
+fn read_wasm_refuses_symlinked_or_fifo_output() {
+    for builder in [OddWasm::Link, OddWasm::Fifo] {
+        let dir = private_tempdir();
+        let cache = dir.path().join("cache");
+        let r = build_component_with(
+            echo_source(),
+            &SourceGate::default(),
+            &cache,
+            &config(&cache),
+            &builder,
+        );
+        match (&builder, r) {
+            (OddWasm::Link, Err(HostError::Io { .. }))
+            | (OddWasm::Fifo, Err(HostError::MissingArtifact(_))) => {}
+            (_, other) => panic!("expected a refusal, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+    }
 }

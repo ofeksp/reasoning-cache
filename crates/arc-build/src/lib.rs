@@ -37,6 +37,12 @@
 //! [`BuilderConfig::extraction_round_trips`] times, each run and judged. A [`ValidatedRoot`] is
 //! registered in [`EntryPoints`] under both the template and the raw query.
 //!
+//! **Cache store** (D45, [`CacheStore`]): the library and entry points are saved as a manifest
+//! signed with this user's [`StoreKey`] next to their content-addressed components in the
+//! build's cache directory. Only a manifest this user signed loads; every source is re-checked
+//! and every component digest-checked before it is compiled (§2.2.1 registration, §2.2.2
+//! lookup).
+//!
 //! The pipeline is async; it calls the sync `arc-host` through `spawn_blocking` (D25, D37).
 
 pub mod artifacts;
@@ -50,6 +56,7 @@ pub mod narration;
 mod phases;
 pub mod prompts;
 pub mod root;
+pub mod store;
 pub mod validate;
 
 pub use artifacts::{
@@ -68,3 +75,4 @@ pub use root::{
     EntryPointError, EntryPoints, EntryRecord, ParameterSpec, RootError, RootFailReason,
     RootFailure, RootStage, RootTexts, RootValidation, ValidatedRoot,
 };
+pub use store::{CacheStore, LoadEnv, LoadedCache, StoreError, StoreKey};

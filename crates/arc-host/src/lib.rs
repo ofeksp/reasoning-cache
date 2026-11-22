@@ -58,7 +58,10 @@ pub use engine::{
 };
 pub use error::{ExecError, HostError, MAX_DISPLAYED_SOURCE_ERRORS, RegistryProblem};
 pub use exec::{Executor, Invocation, InvocationStats};
-pub use function_build::{FunctionBuildConfig, build_function, build_function_with_config};
+pub use function_build::{
+    BuiltComponent, FunctionBuildConfig, build_component, build_function,
+    build_function_with_config,
+};
 pub use guest_build::{BuildOptions, build_guest};
 pub use imports::{ENTRY_FUNCTION, NarrationEntry};
 #[cfg(feature = "llm")]

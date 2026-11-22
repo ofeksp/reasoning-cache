@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use arc_core::RegistryError;
 use arc_embed::Embedder;
-use arc_host::{CacheModule, FunctionRegistry, HostConfig};
+use arc_host::{CacheModule, ComponentDigest, FunctionRegistry, HostConfig};
 
 use crate::HostFault;
 
@@ -29,6 +29,9 @@ pub struct LibraryEntry {
     pub outputs: Vec<String>,
     /// The built component the module was compiled from.
     pub component: PathBuf,
+    /// The SHA-256 of the component bytes the build returned and the module was compiled
+    /// from (D45 e), which a store pins (D45).
+    pub digest: ComponentDigest,
 }
 
 /// The registry `implement` dispatches in and registers into, with each description's source
@@ -72,6 +75,22 @@ impl FunctionLibrary {
     /// What the library keeps about `description` (exact match).
     pub fn entry(&self, description: &str) -> Option<&LibraryEntry> {
         self.entries.get(description)
+    }
+
+    /// A library from re-registered parts (the store's loader, D45 d).
+    pub(crate) fn from_parts(
+        registry: FunctionRegistry,
+        entries: BTreeMap<String, LibraryEntry>,
+    ) -> Self {
+        Self {
+            registry: Arc::new(registry),
+            entries,
+        }
+    }
+
+    /// Every description with its entry, sorted by description (the store, D45 b).
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&str, &LibraryEntry)> {
+        self.entries.iter().map(|(d, e)| (d.as_str(), e))
     }
 
     /// Every entry's component path (D43 h: never removed by cleanup).
