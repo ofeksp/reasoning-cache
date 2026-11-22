@@ -361,6 +361,16 @@ fn c1_a_replayed_build_prints_its_outcome_and_the_store_loads() {
         .load(&load_env)
         .unwrap_or_else(|e| panic!("load failed: {e}"));
     assert!(loaded.library.registry().get_exact(ROOT).is_some());
+}
+
+/// C1, stdout after the save: a closed stdout (`arc build … | head`) still exits 0, and any
+/// other stdout error (a full non-blocking pipe) exits 1 saying the cache was saved. Split from
+/// the C1 test above to keep each under the nextest `function-build` limit.
+#[test]
+fn c1_a_stdout_error_after_the_save_keeps_the_cache() {
+    let sandbox = Sandbox::new();
+    let fixtures = sandbox.dir("fixtures");
+    write_fixtures(&fixtures);
 
     // The reader of stdout went away (`arc build … | head`): the saved cache is still a
     // success (exit 0), not "writing the outcome failed".
@@ -895,6 +905,8 @@ struct Running {
     child: Child,
     stdout: Arc<Mutex<Vec<u8>>>,
     stderr: Arc<Mutex<Vec<u8>>>,
+    /// The collector threads; they end at EOF, once `arc` has exited.
+    collectors: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Running {
@@ -904,10 +916,11 @@ impl Running {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let collect = |mut from: Box<dyn std::io::Read + Send>| {
+        let mut collectors = Vec::new();
+        let mut collect = |mut from: Box<dyn std::io::Read + Send>| {
             let into = Arc::new(Mutex::new(Vec::new()));
             let sink = Arc::clone(&into);
-            std::thread::spawn(move || {
+            collectors.push(std::thread::spawn(move || {
                 let mut buf = [0u8; 4096];
                 while let Ok(n) = from.read(&mut buf) {
                     if n == 0 {
@@ -915,7 +928,7 @@ impl Running {
                     }
                     sink.lock().unwrap().extend_from_slice(&buf[..n]);
                 }
-            });
+            }));
             into
         };
         let stdout = collect(Box::new(child.stdout.take().unwrap()));
@@ -924,6 +937,7 @@ impl Running {
             child,
             stdout,
             stderr,
+            collectors,
         }
     }
 
@@ -959,8 +973,11 @@ impl Running {
         let start = Instant::now();
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
-                // Let the collector threads read the last output.
-                std::thread::sleep(Duration::from_millis(200));
+                // The collectors reach EOF now that `arc` has exited (no grandchild holds the
+                // pipes): joining them means its last output has been read.
+                for collector in self.collectors.drain(..) {
+                    collector.join().unwrap();
+                }
                 return status;
             }
             if start.elapsed() > timeout {
@@ -1050,6 +1067,9 @@ fn a_second_signal_exits_at_once() {
         assert_eq!(status.code(), Some(130), "{}", arc.stderr());
         let again = format!("arc build: {name} again: exiting now without cleanup");
         assert!(arc.stderr().contains(&again), "{}", arc.stderr());
+        let orphan = "a running guest build may keep going in the background, bounded by its CPU \
+                      limit";
+        assert!(arc.stderr().contains(orphan), "{}", arc.stderr());
         drop(writer);
     }
 }

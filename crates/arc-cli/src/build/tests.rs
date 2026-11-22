@@ -596,3 +596,27 @@ fn a_store_behind_a_symlink_to_a_control_character_is_refused() {
     std::os::unix::fs::symlink(&plain, dir.path().join("ok")).unwrap();
     check_store_path(&dir.path().join("ok/s/t")).unwrap();
 }
+
+/// Security L4: nothing after a missing component is resolved, so `missing/../link/store` would
+/// pass the check and the driver would create the store inside `link`'s target. Any `..`
+/// component is refused, escaped, before anything is created.
+#[test]
+fn a_store_path_with_a_parent_component_is_refused() {
+    let dir = private_tempdir();
+    let target = dir.path().join("x\u{1f}y");
+    std::fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&target, dir.path().join("link")).unwrap();
+    let store = dir.path().join("missing/../link/store2");
+    let e = check_store_path(&store).unwrap_err();
+    assert!(
+        e.starts_with("store directory ") && e.contains("missing/../link/store2"),
+        "{e}"
+    );
+    assert!(
+        e.contains("`..`") && e.contains("pass another --store DIR"),
+        "{e}"
+    );
+    assert!(!dir.path().join("missing").exists());
+    let e = check_store_path(Path::new("a\u{1b}/../s")).unwrap_err();
+    assert!(e.contains("a\\u{1b}/../s") && !e.contains('\u{1b}'), "{e}");
+}

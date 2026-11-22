@@ -79,8 +79,18 @@ pub(crate) fn default_store_dir(base: &Path, query: &str) -> PathBuf {
 /// The store path must be UTF-8 without control characters (D53 d), both as given (made
 /// absolute against the working directory) and as arc-host will see it after canonicalizing
 /// (symlinks resolved): the guest build passes the canonical path to the compiler inside
-/// `CARGO_ENCODED_RUSTFLAGS`, where U+001F separates arguments.
+/// `CARGO_ENCODED_RUSTFLAGS`, where U+001F separates arguments. A `..` component is refused,
+/// since nothing after a missing component is resolved here.
 pub(crate) fn check_store_path(store: &Path) -> Result<(), String> {
+    if store
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(format!(
+            "store directory {}: the path has a `..` component; pass another --store DIR",
+            safe_path(store)
+        ));
+    }
     let absolute = std::path::absolute(store)
         .map_err(|e| format!("store directory {}: {}", safe_path(store), safe(&e)))?;
     check_path_text(&absolute, "")?;
@@ -107,8 +117,8 @@ fn check_path_text(path: &Path, what: &str) -> Result<(), String> {
 }
 
 /// `absolute` canonicalized: the path itself if it exists, else its nearest existing ancestor
-/// canonicalized and joined with the rest (the store directory is created later). A path with
-/// `..` after the existing prefix is returned unchanged past that point.
+/// canonicalized and joined with the rest (the store directory is created later; the path has
+/// no `..`, see [`check_store_path`]).
 fn canonical_prefix(absolute: &Path) -> PathBuf {
     let mut existing = absolute;
     let mut rest = Vec::new();
@@ -378,7 +388,8 @@ pub(crate) fn watch_signals() -> io::Result<tokio::sync::oneshot::Receiver<&'sta
                 let second = next(&mut interrupt, &mut terminate).await;
                 note(&format!(
                     "arc build: {second} again: exiting now without cleanup; the store's lock \
-                     file and new components may be left behind"
+                     file and new components may be left behind, and a running guest build \
+                     may keep going in the background, bounded by its CPU limit"
                 ));
                 std::process::exit(i32::from(INTERRUPTED));
             });
