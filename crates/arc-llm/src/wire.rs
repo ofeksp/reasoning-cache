@@ -248,6 +248,23 @@ pub enum InputBlock {
     Raw(ContentBlock),
 }
 
+impl InputBlock {
+    /// The `type` this block has on the wire, whichever variant built it; `None` if it
+    /// serialises to a non-object or to an object without a string `type` (D48).
+    pub(crate) fn wire_type(&self) -> Option<&str> {
+        Some(match self {
+            InputBlock::Text { .. } | InputBlock::Raw(ContentBlock::Text { .. }) => "text",
+            InputBlock::Thinking { .. } | InputBlock::Raw(ContentBlock::Thinking { .. }) => {
+                "thinking"
+            }
+            InputBlock::RedactedThinking { .. }
+            | InputBlock::Raw(ContentBlock::RedactedThinking { .. }) => "redacted_thinking",
+            InputBlock::Raw(ContentBlock::Fallback { .. }) => "fallback",
+            InputBlock::Raw(ContentBlock::Unknown(v)) => return v.get("type")?.as_str(),
+        })
+    }
+}
+
 /// Response body of `POST /v1/messages`. Unmodelled top-level, `usage`, iteration and
 /// fallback-block fields are kept in `extra` maps and re-serialise unchanged; unmodelled
 /// fields of known `text` / `thinking` / `redacted_thinking` blocks are **dropped**. The
@@ -352,6 +369,10 @@ pub enum ContentBlock {
         to: ModelRef,
         /// What caused it.
         trigger: FallbackTrigger,
+        /// Unmodelled outer fields (siblings of `from` / `to` / `trigger`), kept so the
+        /// block is echoed exactly.
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
     /// Any block type this crate does not know yet, kept whole. Handled by the manual
     /// impls below, so the derived (tagged) code reports precise field errors.

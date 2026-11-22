@@ -186,10 +186,15 @@ async fn connect_failure_is_not_sent_and_hides_the_key() {
 
 #[tokio::test]
 async fn gateway_error_without_json_counts_as_sent() {
-    for status in [502, 504] {
+    let gateway_json = r#"{"type":"gateway_error","error":{"type":"x","message":"y"}}"#;
+    for (status, body) in [
+        (502, "<html>bad gateway</html>"),
+        (504, "<html>bad gateway</html>"),
+        (500, gateway_json),
+    ] {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(status).set_body_string("<html>bad gateway</html>"))
+            .respond_with(ResponseTemplate::new(status).set_body_string(body))
             .mount(&server)
             .await;
         let t = HttpTransport::new(&server.uri(), key(), DEFAULT_TIMEOUT).unwrap();
@@ -197,7 +202,7 @@ async fn gateway_error_without_json_counts_as_sent() {
         assert_eq!(
             err,
             TransportError::Network {
-                message: format!("HTTP {status} with non-JSON body"),
+                message: format!("HTTP {status} with non-API body"),
                 sent: true,
             }
         );
@@ -274,7 +279,7 @@ async fn proxy_from_environment_is_ignored() {
     let t = HttpTransport::with_builder(&target, key(), Duration::from_secs(2), builder).unwrap();
     let err = t.send(&req()).await.unwrap_err();
     assert!(
-        matches!(&err, TransportError::Network { message, .. } if message == "HTTP 400 with non-JSON body"),
+        matches!(&err, TransportError::Network { message, .. } if message == "HTTP 400 with non-API body"),
         "the request did not reach the target: {err:?}"
     );
     assert!(proxy.accept().is_err(), "the request went to the proxy");

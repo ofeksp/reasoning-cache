@@ -105,6 +105,21 @@ pub enum SetupError {
     /// A free client was handed a paid transport.
     #[error("a paid transport needs a budget guard")]
     PaidWithoutGuard,
+    /// A role's `max_tokens` exceeds the bundled `opaque_block_tokens` (D24, D48).
+    #[error(
+        "role {role}: max_tokens {max_tokens} exceeds opaque_block_tokens {allowance}: lower \
+         the role's max_tokens ({}), or raise opaque_block_tokens in the bundled \
+         config/prices.toml (a code change, D18)",
+        role.env_name("MAX_TOKENS")
+    )]
+    MaxTokensAboveAllowance {
+        /// The role.
+        role: Role,
+        /// Its `max_tokens`.
+        max_tokens: u32,
+        /// The bundled `opaque_block_tokens`.
+        allowance: u64,
+    },
 }
 
 /// Errors from [`LlmClient`]. Never contains the API key.
@@ -160,7 +175,10 @@ impl LlmError {
         }
     }
 
-    /// Whether the client would have retried this transport error.
+    /// Whether this is the class of transport error the client's retry loop retries (the
+    /// same predicate; independent of `max_retries`, the stop latch and jitter): a 429 with
+    /// a `retry-after` of at most [`MAX_BACKOFF`], 500, 529, or a network failure before
+    /// sending.
     pub fn is_retryable(&self) -> bool {
         matches!(self, LlmError::Transport(e) if retryable(e))
     }
@@ -272,6 +290,8 @@ pub struct LlmClient {
     mode: Mode,
     max_retries: usize,
     sleep: SleepFn,
+    /// `sleep` is tokio's, so `complete` first checks the runtime has a timer (D48).
+    probe_timer: bool,
     stop: Stop,
     #[cfg(test)]
     fail_next_blocking: AtomicBool,
@@ -314,6 +334,7 @@ impl LlmClient {
             mode,
             max_retries: DEFAULT_MAX_RETRIES,
             sleep,
+            probe_timer: true,
             stop,
             #[cfg(test)]
             fail_next_blocking: AtomicBool::new(false),
@@ -356,19 +377,33 @@ impl LlmClient {
         Self::live(roles, http, guard, record)
     }
 
-    /// The paid client over `http`, optionally recording to `record`.
+    /// The paid client over `http`, optionally recording to `record`. Fails if any role's
+    /// `max_tokens` exceeds the bundled `opaque_block_tokens` (D24, D48).
     pub(crate) fn live(
         roles: RoleConfigs,
         http: HttpTransport,
         guard: BudgetGuard,
         record: Option<PathBuf>,
     ) -> Result<Self, LlmError> {
+        let allowance = guard.opaque_block_tokens();
+        for role in Role::ALL {
+            let max_tokens = roles.get(role).max_tokens.get();
+            if u64::from(max_tokens) > allowance {
+                let e = SetupError::MaxTokensAboveAllowance {
+                    role,
+                    max_tokens,
+                    allowance,
+                };
+                return Err(e.into());
+            }
+        }
         let (transport, recorder): (Arc<dyn Transport>, _) = match record {
             None => (Arc::new(http), None),
             Some(dir) => {
                 let secret = http.key().clone();
                 let rec = RecordingTransport::new(http, dir, vec![secret])
-                    .map_err(SetupError::Recorder)?;
+                    .map_err(SetupError::Recorder)?
+                    .with_latch(latch_for(&guard.config().run_id));
                 let rec = Arc::new(rec);
                 (Arc::clone(&rec) as Arc<dyn Transport>, Some(rec))
             }
@@ -428,6 +463,7 @@ impl LlmClient {
     #[cfg(test)]
     pub(crate) fn with_sleep(mut self, sleep: SleepFn) -> Self {
         self.sleep = sleep;
+        self.probe_timer = false;
         self
     }
 
@@ -453,17 +489,25 @@ impl LlmClient {
     /// reservation, then settle the final outcome: a reply at its actual cost, an API error
     /// or pre-send failure released at 0, anything that may have been billed (timeout,
     /// drop after sending, gateway error) held open at its estimate. Guard work runs in
-    /// `spawn_blocking`.
+    /// `spawn_blocking`. Refused before reserving (D48): a block whose wire type the
+    /// estimate cannot bound ([`BudgetError::Unboundable`]) and a `max_tokens` above the
+    /// opaque-block allowance ([`BudgetError::MaxTokensAboveAllowance`]); neither stops the
+    /// run. Free clients send both.
     ///
-    /// **Stop latch** (process-wide per run id, D34): a guard error that makes spend
-    /// untrustworthy ([`stops_run`], at reserve, settle or release), a failed guard task, or
-    /// (record mode) a fixture that could not be written, stops the run. The latch is
+    /// **Stop latch** (process-wide per run id, D34, D48): a guard error that makes spend
+    /// untrustworthy ([`stops_run`], at reserve, settle or release; latched by the guard
+    /// task itself, so it holds even if this future is dropped), a failed guard task, or
+    /// (record mode) a fixture that could not be written (latched by the recorder for every
+    /// client of the run), stops the run. The latch is
     /// checked before reserving and before every attempt; a stop seen before a retry
     /// releases the reservation (every earlier attempt was an unbilled, retryable one).
     /// Then [`LlmError::RunStopped`]. After the latch is observed no new attempt starts; a
     /// call already past the check may still send, but it holds a reservation and settles
     /// normally. A client built with a different `ARC_RUN_ID` in the same process gets a
     /// fresh latch and run cap; the monthly cap still bounds it.
+    ///
+    /// Without a tokio runtime, or (production backoff sleep) without its time driver, it
+    /// fails with [`SetupError::NoRuntime`] before reserving or sending.
     ///
     /// Retries: 429 with `retry-after`, 500, 529 and pre-send network failures, up to
     /// `max_retries`, exponential from 1 s with jitter, at least `retry-after`, capped at
@@ -478,7 +522,8 @@ impl LlmClient {
         role: Role,
         req: MessagesRequest,
     ) -> Result<MessagesResponse, LlmError> {
-        if tokio::runtime::Handle::try_current().is_err() {
+        let no_timer = self.probe_timer && !timer_enabled();
+        if tokio::runtime::Handle::try_current().is_err() || no_timer {
             return Err(SetupError::NoRuntime.into());
         }
         if let Some(reason) = self.stop.reason() {
@@ -498,16 +543,16 @@ impl LlmClient {
                 return refusal_check(wire::decode_response(&raw)?, CallCost::default());
             }
         };
-        let (reserved, req) = self
-            .blocking(move || (guard.reserve(role, &req), req))
+        let req = Arc::new(req);
+        let to_price = Arc::clone(&req);
+        let reservation = self
+            .guard_work(move || guard.reserve(role, &to_price))
             .await?;
-        let reservation = reserved.map_err(|e| self.budget_failure(e))?;
-        let failed = match self.send(Arc::clone(transport), Arc::new(req)).await {
+        let failed = match self.send(Arc::clone(transport), req).await {
             Ok(raw) => {
-                let settled = self
-                    .blocking(move || reservation.settle_reply(&raw))
+                let (resp, cost) = self
+                    .guard_work(move || reservation.settle_reply(&raw))
                     .await?;
-                let (resp, cost) = settled.map_err(|e| self.budget_failure(e))?;
                 return refusal_check(resp, cost);
             }
             Err(Attempt::Failed(err)) => Err(LlmError::Transport(err)),
@@ -524,10 +569,8 @@ impl LlmClient {
                 sent: false,
             },
         };
-        let settled = self
-            .blocking(move || reservation.settle_failed(&err))
+        self.guard_work(move || reservation.settle_failed(&err))
             .await?;
-        settled.map_err(|e| self.budget_failure(e))?;
         failed
     }
 
@@ -562,12 +605,24 @@ impl LlmClient {
         )
     }
 
-    /// Latch the stop for errors that make spend untrustworthy.
-    fn budget_failure(&self, e: BudgetError) -> LlmError {
-        if stops_run(&e) {
-            self.stop.latch.set(reason(e.to_string()));
-        }
-        LlmError::Budget(e)
+    /// Guard work (reserve, settle, release) in [`Self::blocking`]. A stop-worthy outcome
+    /// ([`stops_run`]) is latched **by the blocking task itself**, before it returns, so
+    /// dropping the awaiting future (e.g. a caller's timeout) cannot lose the stop (D48).
+    fn guard_work<T: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> Result<T, BudgetError> + Send + 'static,
+    ) -> Owned<Result<T, LlmError>> {
+        let latch = Arc::clone(&self.stop.latch);
+        let work = self.blocking(move || {
+            let out = f();
+            if let Err(e) = &out
+                && stops_run(e)
+            {
+                latch.set(reason(e.to_string()));
+            }
+            out
+        });
+        Box::pin(async move { Ok(work.await??) })
     }
 
     /// Run blocking guard work off the async runtime (file lock + fsync, D32). A failed
@@ -643,15 +698,16 @@ fn refusal_check(resp: MessagesResponse, cost: CallCost) -> Result<MessagesRespo
     })
 }
 
-/// Worth another attempt: rate limit with `retry-after`, 500, 529, or never sent. Every
-/// retryable outcome is unbilled; `complete`'s release logic relies on that.
+/// Worth another attempt: rate limit with a `retry-after` of at most [`MAX_BACKOFF`], 500,
+/// 529, or never sent. The retry loop and [`LlmError::is_retryable`] both use it (D48).
+/// Every retryable outcome is unbilled; `complete`'s release logic relies on that.
 fn retryable(e: &TransportError) -> bool {
     match e {
         TransportError::Api {
             status: 429,
             retry_after,
             ..
-        } => retry_after.is_some(),
+        } => retry_after.is_some_and(|after| after <= MAX_BACKOFF),
         TransportError::Api { status, .. } => matches!(status, 500 | 529),
         TransportError::Network { sent, .. } => !sent,
         _ => false,
@@ -673,6 +729,13 @@ fn backoff_for(e: &TransportError, next: Duration) -> Option<Duration> {
         _ => Duration::ZERO,
     };
     Some(next.max(floor).min(MAX_BACKOFF))
+}
+
+/// Whether the current tokio runtime has its time driver. Creating a tokio sleep panics
+/// without it, so this probes once (the panic is caught; the default hook still prints it)
+/// instead of panicking at the first retry backoff, after reserving (D48).
+fn timer_enabled() -> bool {
+    std::panic::catch_unwind(|| drop(tokio::time::sleep(Duration::ZERO))).is_ok()
 }
 
 /// Guard errors after which no further paid call is safe (spec M2/03 handoff, D32, D34).

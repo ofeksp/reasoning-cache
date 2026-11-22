@@ -212,7 +212,7 @@ impl HttpTransport {
             // Not the API's error shape (e.g. a gateway 502/504): the API may already have
             // processed and billed the call, so it counts as sent and is not retried.
             TransportError::Decode { .. } => Err(TransportError::Network {
-                message: format!("HTTP {code} with non-JSON body"),
+                message: format!("HTTP {code} with non-API body"),
                 sent: true,
             }),
             e => Err(e),

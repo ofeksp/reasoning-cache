@@ -225,7 +225,10 @@ fn is_refusal_is_exactly_the_stop_reason() {
 fn parses_fallback_iterations() {
     let r = fixture("fallback");
     assert_eq!(r.model, "claude-sonnet-5");
-    let ContentBlock::Fallback { from, to, trigger } = &r.content[0] else {
+    let ContentBlock::Fallback {
+        from, to, trigger, ..
+    } = &r.content[0]
+    else {
         unreachable!("expected fallback block, got {:?}", r.content[0]);
     };
     assert_eq!(from.model, "claude-opus-5-5");
@@ -475,6 +478,26 @@ fn fallback_echo_keeps_unmodelled_fields() {
     let parsed: ContentBlock = serde_json::from_value(block.clone()).unwrap();
     assert!(matches!(parsed, ContentBlock::Fallback { .. }));
     assert_eq!(serde_json::to_value(&parsed).unwrap(), block);
+    assert_eq!(canon(&parsed.into_input()), canon(&block));
+}
+
+#[test]
+fn fallback_outer_extension_round_trips() {
+    let block = json!({
+        "type": "fallback",
+        "from": {"model": "claude-opus-5-5"},
+        "to": {"model": "claude-sonnet-5"},
+        "trigger": {"type": "refusal"},
+        "attempt": 2,
+        "note": {"nested": [1, "x"]}
+    });
+    let parsed: ContentBlock = serde_json::from_value(block.clone()).unwrap();
+    let ContentBlock::Fallback { extra, .. } = &parsed else {
+        unreachable!("{parsed:?}");
+    };
+    assert_eq!(extra.len(), 2, "outer fields kept, `type` not among them");
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), block);
+    assert_eq!(canon(&parsed.to_input()), canon(&block));
     assert_eq!(canon(&parsed.into_input()), canon(&block));
 }
 

@@ -9,13 +9,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::client::Latch;
 use crate::transport::{RawReply, SendFuture, Transport, TransportError, sealed};
 use crate::wire::MessagesRequest;
 
@@ -191,6 +192,8 @@ pub struct RecordingTransport<T> {
     dir: PathBuf,
     secrets: Vec<SecretString>,
     errors: Mutex<Vec<RecordError>>,
+    /// The run's stop latch, set on the first failure (record mode, D48).
+    latch: Option<Arc<Latch>>,
 }
 
 impl<T: Transport> RecordingTransport<T> {
@@ -210,7 +213,16 @@ impl<T: Transport> RecordingTransport<T> {
             dir: dir.into(),
             secrets,
             errors: Mutex::new(Vec::new()),
+            latch: None,
         })
+    }
+
+    /// Also latch `latch` (the run's) on every record failure, so every client of the run
+    /// stops before its next attempt even if this one is dropped without `finish` (D48).
+    #[must_use]
+    pub(crate) fn with_latch(mut self, latch: Arc<Latch>) -> Self {
+        self.latch = Some(latch);
+        self
     }
 
     /// Record failures since the last call, oldest first. Empty means every exchange that
@@ -362,6 +374,9 @@ impl<T: Transport> Transport for RecordingTransport<T> {
                 })
                 .and_then(|request| self.record(request, &result));
             if let Err(e) = recorded {
+                if let Some(latch) = &self.latch {
+                    latch.set(Arc::new(e.clone()));
+                }
                 self.errors
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)

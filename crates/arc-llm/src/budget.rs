@@ -219,6 +219,33 @@ pub enum BudgetError {
     /// The request could not be priced (e.g. a model missing from the price table).
     #[error("cannot price the request")]
     Pricing(#[from] PricingError),
+    /// Paid call refused before reserving: a content block the estimate cannot bound
+    /// (D48). Nothing was written or sent; the run is not stopped.
+    #[error(
+        "message {message}: content block {} cannot be bounded by the budget estimate; paid \
+         calls accept only text, thinking, redacted_thinking and fallback blocks",
+        block_type.as_deref().map_or_else(|| "has no string `type`".to_owned(), |t| format!("type `{t}`"))
+    )]
+    Unboundable {
+        /// Index of the message in `messages`.
+        message: usize,
+        /// The block's wire `type` (cleaned), or `None` if missing / not a string / not an
+        /// object.
+        block_type: Option<String>,
+    },
+    /// Paid call refused before reserving: its `max_tokens` exceeds the opaque-block
+    /// allowance, so an opaque block in its reply could not be bounded later (D24, D48).
+    #[error(
+        "max_tokens {max_tokens} exceeds opaque_block_tokens {allowance}: lower the role's \
+         max_tokens, or raise opaque_block_tokens in the bundled config/prices.toml (a code \
+         change, D18)"
+    )]
+    MaxTokensAboveAllowance {
+        /// The request's `max_tokens`.
+        max_tokens: u32,
+        /// The bundled `opaque_block_tokens`.
+        allowance: u64,
+    },
     /// The call was refused: `spent + estimate` would exceed `limit`.
     #[error("{cap} cap {limit} would be exceeded: spent {spent} + estimate {estimate}")]
     WouldExceed {
@@ -396,6 +423,11 @@ impl BudgetGuard {
         &self.inner.config
     }
 
+    /// The price table's `opaque_block_tokens` (D24): no paid `max_tokens` may exceed it.
+    pub(crate) fn opaque_block_tokens(&self) -> u64 {
+        self.inner.prices.opaque_block_tokens()
+    }
+
     /// Hold `req`'s maximum cost for `role`, or refuse it.
     ///
     /// Under an exclusive lock on the ledger: spend is recomputed from the whole ledger
@@ -410,6 +442,10 @@ impl BudgetGuard {
         role: Role,
         req: &MessagesRequest,
     ) -> Result<Reservation, BudgetError> {
+        if let Some(e) = unbounded(&self.inner.prices, req) {
+            self.inner.refusals[role.index()].fetch_add(1, Ordering::Relaxed);
+            return Err(e);
+        }
         let estimate = self.inner.prices.max_cost(req)?;
         let cfg = &self.inner.config;
         let mut ledger = Ledger::exclusive(&cfg.ledger_path, cfg.lock_timeout)?;
@@ -487,6 +523,31 @@ impl BudgetGuard {
             roles,
         })
     }
+}
+
+/// Wire types [`PriceTable::max_cost`] bounds: `text` and `fallback` by bytes (a fallback
+/// marker carries no hidden billed content), opaque blocks by the allowance (D24, D48).
+const BOUNDABLE: [&str; 4] = ["text", "thinking", "redacted_thinking", "fallback"];
+
+/// Why `max_cost` would not bound `req` on a paid call (D48): a block whose wire type it
+/// cannot bound, or a `max_tokens` above the opaque-block allowance (any opaque block of
+/// the reply could later be echoed by a role with a smaller `max_tokens`). `max_cost`
+/// itself stays total, since free callers meter through it (D43 e).
+fn unbounded(prices: &PriceTable, req: &MessagesRequest) -> Option<BudgetError> {
+    let blocks = req.messages.iter().enumerate();
+    let mut types = blocks.flat_map(|(i, m)| m.content.iter().map(move |b| (i, b.wire_type())));
+    if let Some((message, t)) = types.find(|(_, t)| !t.is_some_and(|t| BOUNDABLE.contains(&t))) {
+        let block_type = t.map(clean);
+        return Some(BudgetError::Unboundable {
+            message,
+            block_type,
+        });
+    }
+    let (max_tokens, allowance) = (req.max_tokens.get(), prices.opaque_block_tokens());
+    (u64::from(max_tokens) > allowance).then_some(BudgetError::MaxTokensAboveAllowance {
+        max_tokens,
+        allowance,
+    })
 }
 
 /// `(year, month)` in UTC.

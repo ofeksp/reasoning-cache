@@ -1,5 +1,7 @@
 use super::*;
-use crate::wire::{ContentBlock, FallbackEntry, Message, MessageRole, MessagesResponse};
+use crate::wire::{
+    ContentBlock, FallbackEntry, InputBlock, Message, MessageRole, MessagesResponse,
+};
 use crate::{Role, RoleConfig};
 use serde_json::{Value, json};
 use std::num::NonZeroU32;
@@ -680,4 +682,209 @@ fn max_cost_includes_the_server_default_bound() {
         t.max_cost(&req).unwrap(),
         MicroUsd(bytes(&req) * 6 + 15_000)
     );
+}
+
+/// A request on `model` whose second message carries `block` (an assistant turn).
+fn echoing(model: &str, max_tokens: u32, block: InputBlock) -> MessagesRequest {
+    let mut req = request(model, "q", max_tokens, &[]);
+    req.messages.push(Message {
+        role: MessageRole::Assistant,
+        content: vec![block],
+    });
+    req.messages.push(Message::user("next"));
+    req
+}
+
+/// Every way to build an opaque block whose wire JSON is the same (D48, A1).
+fn opaque_variants() -> Vec<(&'static str, Vec<InputBlock>)> {
+    let thinking = json!({"type": "thinking", "thinking": "", "signature": "sig=="});
+    let redacted = json!({"type": "redacted_thinking", "data": "opaque=="});
+    vec![
+        (
+            "thinking",
+            vec![
+                InputBlock::Thinking {
+                    thinking: Some(String::new()),
+                    signature: "sig==".into(),
+                },
+                InputBlock::Raw(ContentBlock::Thinking {
+                    thinking: Some(String::new()),
+                    signature: "sig==".into(),
+                }),
+                InputBlock::Raw(ContentBlock::Unknown(thinking)),
+            ],
+        ),
+        (
+            "redacted_thinking",
+            vec![
+                InputBlock::RedactedThinking {
+                    data: "opaque==".into(),
+                },
+                InputBlock::Raw(ContentBlock::RedactedThinking {
+                    data: "opaque==".into(),
+                }),
+                InputBlock::Raw(ContentBlock::Unknown(redacted)),
+            ],
+        ),
+    ]
+}
+
+#[test]
+fn equal_wire_equal_estimate() {
+    let t = committed();
+    for (kind, variants) in opaque_variants() {
+        let reqs: Vec<MessagesRequest> = variants
+            .into_iter()
+            .map(|b| echoing(HAIKU, 64, b))
+            .collect();
+        let wire = serde_json::to_vec(&reqs[0]).unwrap();
+        let typed = t.max_cost(&reqs[0]).unwrap();
+        // Haiku dearest prompt 1.00: at least the allowance alone, × 1.1.
+        assert!(typed >= MicroUsd(x11(16_000)), "{kind}: {typed}");
+        // Typed and `Raw(ContentBlock::..)` serialise to identical bytes.
+        assert_eq!(serde_json::to_vec(&reqs[1]).unwrap(), wire, "{kind}");
+        for (i, r) in reqs.iter().enumerate() {
+            // `Raw(Unknown(Value))` sorts its keys: the same JSON and length, other order.
+            let bytes = serde_json::to_vec(r).unwrap();
+            assert_eq!(bytes.len(), wire.len(), "{kind} variant {i}");
+            let v: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(v, serde_json::from_slice::<Value>(&wire).unwrap());
+            assert_eq!(t.max_cost(r).unwrap(), typed, "{kind} variant {i}");
+        }
+    }
+}
+
+#[test]
+fn max_cost_stays_total_for_free_callers() {
+    // arc-build's BuildBudget meters free clients through `max_cost` (D43 e): an
+    // unboundable block type or a large max_tokens still gets an estimate here; the paid
+    // refusal lives in the budget guard (D48).
+    let t = committed();
+    let image = json!({"type": "image", "source": {"type": "base64", "data": "AAAA"}});
+    let req = echoing(HAIKU, 64, InputBlock::Raw(ContentBlock::Unknown(image)));
+    assert_eq!(t.max_cost(&req).unwrap(), MicroUsd(x11(bytes(&req) + 160)));
+    let big = request(OPUS, "q", 32_000, &[]);
+    assert!(t.max_cost(&big).is_ok());
+}
+
+#[test]
+fn unknown_top_level_model_with_known_iterations_is_flagged() {
+    let t = committed();
+    let u = usage(
+        json!({"input_tokens": 0, "output_tokens": 0, "iterations": [
+            {"type": "message", "model": OPUS, "input_tokens": 100, "output_tokens": 10},
+            {"type": "fallback_message", "model": HAIKU, "input_tokens": 100, "output_tokens": 10},
+        ]}),
+    );
+    let opus = cost(&t, OPUS, json!({"input_tokens": 100, "output_tokens": 10}));
+    let haiku = cost(&t, HAIKU, json!({"input_tokens": 100, "output_tokens": 10}));
+    let c = t.cost(&u, "claude-mystery-1");
+    assert_eq!(c.unknown_models(), ["claude-mystery-1"]);
+    assert_eq!(c.total().0, opus + haiku, "each iteration priced once");
+    assert!(!c.by_model().contains_key("claude-mystery-1"));
+    // A served model in the table adds no flag.
+    assert_eq!(t.cost(&u, HAIKU).unknown_models(), [""; 0]);
+}
+
+/// Rebuild a stored replay request as a `MessagesRequest` (blocks as `Raw`, which
+/// serialise verbatim); the caller checks that it serialises back to the stored JSON.
+fn stored_request(v: &Value) -> MessagesRequest {
+    use crate::wire::{Effort, OutputConfig, SystemBlock, Thinking, ThinkingDisplay};
+    let text = |b: &Value| b["text"].as_str().unwrap().to_owned();
+    let messages = v["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| Message {
+            role: serde_json::from_value(m["role"].clone()).unwrap(),
+            content: m["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| InputBlock::Raw(serde_json::from_value(b.clone()).unwrap()))
+                .collect(),
+        })
+        .collect();
+    let display: ThinkingDisplay =
+        serde_json::from_value(v["thinking"]["display"].clone()).unwrap();
+    let effort: Effort = serde_json::from_value(v["output_config"]["effort"].clone()).unwrap();
+    let max_tokens = u32::try_from(v["max_tokens"].as_u64().unwrap()).unwrap();
+    MessagesRequest {
+        model: v["model"].as_str().unwrap().to_owned(),
+        max_tokens: NonZeroU32::new(max_tokens).unwrap(),
+        messages,
+        system: v["system"]
+            .as_array()
+            .map(|s| s.iter().map(|b| SystemBlock::text(text(b))).collect()),
+        thinking: Some(Thinking::Adaptive { display }),
+        output_config: Some(OutputConfig { effort }),
+        cache_control: None,
+        fallbacks: v["fallbacks"].as_array().map(|f| {
+            f.iter()
+                .map(|e| FallbackEntry {
+                    model: e["model"].as_str().unwrap().to_owned(),
+                })
+                .collect()
+        }),
+    }
+}
+
+#[test]
+fn fixtures_price_bound() {
+    // Regression guard on recorded pairs: the estimate of each stored request bounds the
+    // cost of its stored response. Every model a fixture names must be priced; the fallback
+    // fixture's `claude-opus-5` gets made-up rates (it is not in the committed table, D17).
+    let opus5 = TEST_SONNET.replace("claude-sonnet-5", "claude-opus-5");
+    let t = PriceTable::from_toml_str(&format!("{COMMITTED}\n{opus5}")).unwrap();
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/replay");
+    let mut checked = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let fixture: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        if fixture["status"] != 200 {
+            continue;
+        }
+        let req = stored_request(&fixture["request"]);
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            fixture["request"],
+            "{path:?}"
+        );
+        let resp: MessagesResponse =
+            serde_json::from_str(fixture["body"].as_str().unwrap()).unwrap();
+        let actual = t.cost(&resp.usage, &resp.model);
+        assert_eq!(actual.unknown_models(), [""; 0], "{path:?}");
+        let max = t.max_cost(&req).unwrap();
+        assert!(
+            max >= actual.total(),
+            "{path:?}: {max} < {}",
+            actual.total()
+        );
+        checked += 1;
+    }
+    assert!(checked >= 4, "{checked} fixtures");
+}
+
+#[test]
+fn cross_role_echo_bound() {
+    // A producer turn at the allowance (max_tokens 16 000, all of it hidden thinking),
+    // echoed into a request with a small max_tokens (T at 64). The echo call is billed the
+    // visible prompt plus `opaque_block_tokens` hidden prompt tokens per echoed block,
+    // whichever Rust variant carries the block.
+    let t = committed();
+    let allowance = t.opaque_block_tokens;
+    assert_eq!(allowance, 16_000);
+    for (kind, variants) in opaque_variants() {
+        for (i, block) in variants.into_iter().enumerate() {
+            let req = echoing(HAIKU, 64, block);
+            // Visible prompt: at most one token per request byte; output: all 64 tokens.
+            let billed = usage(json!({
+                "input_tokens": bytes(&req) + allowance,
+                "output_tokens": 64,
+            }));
+            let actual = t.cost(&billed, HAIKU).total();
+            let max = t.max_cost(&req).unwrap();
+            assert!(max >= actual, "{kind} variant {i}: {max} < {actual}");
+        }
+    }
 }
