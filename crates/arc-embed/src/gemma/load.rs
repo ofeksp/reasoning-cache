@@ -416,7 +416,8 @@ mod tests {
     #[test]
     fn dylib_permissions_and_digest_are_checked() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("arc-embed-dylib-{}", std::process::id()));
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("dylib");
         std::fs::create_dir_all(&dir).unwrap();
         let lib = dir.join("libfake.so");
         std::fs::write(&lib, b"abc").unwrap();
@@ -450,7 +451,8 @@ mod tests {
     #[test]
     fn dylib_ancestors_must_not_be_writable_by_others() {
         use std::os::unix::fs::PermissionsExt;
-        let base = std::env::temp_dir().join(format!("arc-embed-anc-{}", std::process::id()));
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
         let open = base.join("open");
         std::fs::create_dir_all(&open).unwrap();
         let lib = open.join("libfake.so");
@@ -476,7 +478,8 @@ mod tests {
 
     #[test]
     fn later_config_must_match_loaded_dylib() {
-        let dir = std::env::temp_dir().join(format!("arc-embed-later-{}", std::process::id()));
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("later");
         std::fs::create_dir_all(&dir).unwrap();
         let (a, b) = (dir.join("liba.so"), dir.join("libb.so"));
         std::fs::write(&a, b"a").unwrap();
@@ -505,7 +508,8 @@ mod tests {
 
     #[test]
     fn pinned_reads_are_capped() {
-        let dir = std::env::temp_dir().join(format!("arc-embed-cap-{}", std::process::id()));
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("cap");
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("f");
         std::fs::write(&f, b"abc").unwrap();

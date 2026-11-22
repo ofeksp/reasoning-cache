@@ -71,12 +71,23 @@ impl TextTokenizer {
         Ok(self.pad(&rows.iter().collect::<Vec<_>>()))
     }
 
+    /// Tokens left for the text after the special tokens (`from_json` keeps it >= 1).
+    fn room(&self) -> usize {
+        self.max_tokens - self.start.len() - self.end.len()
+    }
+
+    /// The input byte cap: [`TextTokenizer::encode`] cuts each input to this many
+    /// bytes (on a char boundary) before encoding.
+    pub(super) fn max_input_bytes(&self) -> usize {
+        self.room().saturating_mul(MAX_BYTES_PER_TOKEN)
+    }
+
     /// Tokenizes each input as `start + text + end`, truncating the text (never the
     /// specials) to fit `max_tokens`. Special-token strings inside the input are
     /// encoded as plain text (D21).
     pub(super) fn encode(&self, inputs: &[String]) -> Result<Vec<Vec<i64>>, EmbedError> {
-        let room = self.max_tokens - self.start.len() - self.end.len();
-        let max_bytes = room.saturating_mul(MAX_BYTES_PER_TOKEN);
+        let room = self.room();
+        let max_bytes = self.max_input_bytes();
         inputs
             .iter()
             .map(|text| {

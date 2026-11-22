@@ -49,6 +49,12 @@ pub enum EmbedError {
     /// [`source`]: std::error::Error::source
     #[error("embedding backend error")]
     Backend(#[source] Box<dyn std::error::Error + Send + Sync + 'static>),
+    /// The requested backend is disabled in this build of the library: the ONNX
+    /// `GemmaEmbedder` refuses to load until the candle backend replaces it (D33, D49).
+    #[error(
+        "the ONNX embedding backend is disabled (D49) until the candle backend (D33) replaces it"
+    )]
+    BackendDisabled,
 }
 
 impl EmbedError {

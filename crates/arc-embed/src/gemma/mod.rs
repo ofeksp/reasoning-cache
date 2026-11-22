@@ -1,10 +1,16 @@
 //! EmbeddingGemma 2 backend for [`Embedder`], running in-process on CPU via ONNX
 //! Runtime (paper §2.2.2 and §3.4: EmbeddingGemma, 768-d; decisions D3, D10, D21).
 //!
+//! **Disabled (D49):** [`GemmaEmbedder::from_dir`] always fails with
+//! [`EmbedError::BackendDisabled`] until the candle backend (D33) replaces this one, so
+//! no ONNX model is ever loaded (the loader lacks the D3 external-data gate). The
+//! crate-private loader, checksum, tokenizer and pooling code below stays compiled and
+//! tested for the candle backend to reuse.
+//!
 //! The library never downloads anything: `scripts/fetch-model.sh` puts the ONNX export
-//! and `tokenizer.json` under `models/`, and [`GemmaEmbedder::from_dir`] reads every
-//! file once, checks it against a pinned SHA-256, and loads from those same bytes.
-//! ONNX Runtime is loaded at run time (`ort`'s `load-dynamic`) from an absolute,
+//! and `tokenizer.json` under `models/`, and the private loader reads every file once,
+//! checks it against a pinned SHA-256, and loads from those same bytes. ONNX Runtime
+//! would be loaded at run time (`ort`'s `load-dynamic`) from an absolute,
 //! permission-checked path (see `load`), so nothing is fetched at build time either.
 
 use std::collections::BTreeMap;
@@ -191,9 +197,38 @@ impl GemmaConfig {
 }
 
 /// `texts` with `purpose`'s prefix prepended.
-fn prefixed(config: &GemmaConfig, purpose: EmbedPurpose, texts: &[&str]) -> Vec<String> {
+///
+/// Each text is first cut, on a char boundary, to the room the tokenizer's input byte
+/// cap leaves after the prefix, so a huge text is never copied whole (D49 e). The
+/// tokenizer would cut the prefixed string at that same byte, so the tokens do not
+/// change. The prefix is trusted operator config and is not bounded here.
+fn prefixed(
+    config: &GemmaConfig,
+    tokenizer: &TextTokenizer,
+    purpose: EmbedPurpose,
+    texts: &[&str],
+) -> Vec<String> {
     let prefix = config.prefix(purpose);
-    texts.iter().map(|t| format!("{prefix}{t}")).collect()
+    let room = tokenizer.max_input_bytes().saturating_sub(prefix.len());
+    texts
+        .iter()
+        .map(|t| format!("{prefix}{}", &t[..t.floor_char_boundary(room)]))
+        .collect()
+}
+
+/// Validates the dimension and batch limits of `config`.
+fn validated(config: GemmaConfig) -> Result<GemmaConfig, EmbedError> {
+    let dim = config.dim;
+    let config = config.with_dim(dim)?;
+    if config.max_batch == 0 {
+        return Err(EmbedError::backend("max_batch must be at least 1"));
+    }
+    if config.max_batch_tokens < config.max_tokens {
+        return Err(EmbedError::backend(
+            "max_batch_tokens must be at least max_tokens",
+        ));
+    }
+    Ok(config)
 }
 
 /// Checks the batch size and tokenizes into unpadded rows; `None` for an empty batch.
@@ -214,7 +249,7 @@ fn prepare(
         )));
     }
     tokenizer
-        .encode(&prefixed(config, purpose, texts))
+        .encode(&prefixed(config, tokenizer, purpose, texts))
         .map(Some)
 }
 
@@ -274,6 +309,10 @@ fn run_planned<T>(
 
 /// EmbeddingGemma 2 on CPU via ONNX Runtime (§3.4; D3, D21).
 ///
+/// **Disabled (D49):** the backend is off until the candle backend (D33) replaces it.
+/// [`GemmaEmbedder::from_dir`] always fails, so no value of this type can be built; the
+/// type and its methods stay public so downstream code keeps compiling.
+///
 /// Cloning is cheap and shares the loaded model; [`GemmaEmbedder::with_purpose`] gives
 /// a handle that uses the other task prefix. `embed` is synchronous and locks the ONNX
 /// session, so concurrent calls run one at a time (D10).
@@ -297,29 +336,41 @@ impl fmt::Debug for GemmaEmbedder {
 }
 
 impl GemmaEmbedder {
-    /// Loads `model.onnx` and `tokenizer.json` from `dir` (e.g.
-    /// `models/embeddinggemma-2/`). Every pinned file is read into memory once,
-    /// checked against its SHA-256, and loaded from those bytes; an unpinned regular
-    /// file in `dir` (other than `*.part`) is refused. This holds the full weights in
-    /// memory and hashing them takes seconds.
+    /// **Disabled (D49):** always fails with [`EmbedError::BackendDisabled`] until the
+    /// candle backend (D33) replaces this ONNX one.
     ///
-    /// Never downloads anything. Loads the ONNX Runtime library on first use.
+    /// The configuration is still validated first. The refusal comes before anything
+    /// in `dir` is opened or read and before the ONNX Runtime library is loaded or a
+    /// session created, whatever `dir` holds and whatever digests `config` pins. The
+    /// ONNX loader lacks the D3 external-data gate, so it must not load a model.
+    ///
+    /// Never downloads anything.
     ///
     /// # Errors
-    /// [`EmbedError::InvalidDimension`] for a bad `config.dim`; otherwise
-    /// [`EmbedError::Backend`] if a file is missing, unpinned or does not match, or
-    /// the tokenizer, ONNX Runtime library or model fails its checks or to load.
+    /// [`EmbedError::InvalidDimension`] for a bad `config.dim`, [`EmbedError::Backend`]
+    /// for inconsistent batch limits, otherwise [`EmbedError::BackendDisabled`].
     pub fn from_dir(dir: impl AsRef<Path>, config: GemmaConfig) -> Result<Self, EmbedError> {
-        let dim = config.dim;
-        let config = config.with_dim(dim)?;
-        if config.max_batch == 0 {
-            return Err(EmbedError::backend("max_batch must be at least 1"));
-        }
-        if config.max_batch_tokens < config.max_tokens {
-            return Err(EmbedError::backend(
-                "max_batch_tokens must be at least max_tokens",
-            ));
-        }
+        // `dir` is deliberately never touched (D49 a).
+        let _ = dir;
+        validated(config)?;
+        Err(EmbedError::BackendDisabled)
+    }
+
+    /// The loader `from_dir` ran before D49, kept for the candle backend (D33) to
+    /// reuse: every pinned file is read into memory once, checked against its SHA-256,
+    /// and loaded from those bytes; an unpinned regular file in `dir` (other than
+    /// `*.part`) is refused; then the ONNX Runtime library is loaded on first use and a
+    /// session created. No public path reaches it. Its tests exercise only the checks
+    /// that fail before ONNX Runtime is touched.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "D49: the ONNX backend is disabled; kept for the candle backend (D33)"
+        )
+    )]
+    fn load_verified(dir: impl AsRef<Path>, config: GemmaConfig) -> Result<Self, EmbedError> {
+        let config = validated(config)?;
         let files = load::read_model_dir(dir.as_ref(), &config.sha256, config.max_file_bytes)?;
         let tokenizer = TextTokenizer::from_json(&files.tokenizer, config.max_tokens)?;
         let session = load::load_session(&config, &files)?;

@@ -9,7 +9,8 @@
 //! The paper leaves duplicates, ties and the threshold value unspecified; Decision D13
 //! (`docs/ARCHITECTURE.md`) fixes them: exact duplicate descriptions are rejected,
 //! many descriptions may map to one item, `resolve` returns the best match scoring
-//! at least a per-registry `min_score`, ties go to the earlier registration, and
+//! at least a per-registry `min_score` (by the shared rule [`crate::meets_threshold`],
+//! inclusive with a small f32 tolerance, D49 b), ties go to the earlier registration, and
 //! top-k `search` ignores the threshold.
 
 use std::fmt;
@@ -116,7 +117,8 @@ impl<T> DescriptionRegistry<T> {
     /// Creates an empty registry.
     ///
     /// `min_score` is the inclusive cosine threshold for [`resolve`](Self::resolve)
-    /// (§2.2.2 IS1; D13). It is per registry because the function and entry-point
+    /// (§2.2.2 IS1; D13), applied with [`meets_threshold`](crate::meets_threshold)
+    /// (D49 b). It is per registry because the function and entry-point
     /// registries may need different calibration.
     ///
     /// # Errors
@@ -162,8 +164,10 @@ impl<T> DescriptionRegistry<T> {
         Ok(())
     }
 
-    /// The best match for `query` if its score is at least
-    /// [`min_score`](Self::min_score), else `None` (§2.1 `do` dispatch; §2.2.2 IS1;
+    /// The best match for `query` if its score meets
+    /// [`min_score`](Self::min_score) by [`meets_threshold`](crate::meets_threshold)
+    /// (inclusive, within [`SCORE_TOLERANCE`](crate::SCORE_TOLERANCE); D49 b), else
+    /// `None` (§2.1 `do` dispatch; §2.2.2 IS1;
     /// D13).
     ///
     /// Equal scores resolve to the earlier registration. Embeds `query` once; an empty
@@ -183,7 +187,7 @@ impl<T> DescriptionRegistry<T> {
         Ok(self
             .index
             .best(&query)?
-            .filter(|hit| hit.score >= self.min_score)
+            .filter(|hit| crate::score::meets_threshold(hit.score, self.min_score))
             .map(Self::resolved))
     }
 
@@ -236,7 +240,8 @@ impl<T> DescriptionRegistry<T> {
         self.index.iter().map(|((d, item), _)| (d.as_str(), item))
     }
 
-    /// The inclusive score threshold [`resolve`](Self::resolve) applies (D13).
+    /// The inclusive score threshold [`resolve`](Self::resolve) applies (D13), within
+    /// [`SCORE_TOLERANCE`](crate::SCORE_TOLERANCE) (D49 b).
     pub fn min_score(&self) -> f32 {
         self.min_score
     }
@@ -408,13 +413,40 @@ mod tests {
         let r = sample(0.5);
         assert!(r.resolve("zebra xylophone quantum").unwrap().is_none());
 
-        // The threshold is inclusive: exactly the best score matches, the next float
-        // up does not.
+        // The threshold is inclusive: exactly the best score matches, a threshold
+        // 1e-4 above it does not (D49 tolerance is far smaller).
         let query = "rectangle area";
         let best = sample(0.0).search(query, 1).unwrap()[0].score;
         assert!(best > 0.0 && best < 1.0);
         assert_eq!(*sample(best).resolve(query).unwrap().unwrap().item, "area");
-        assert!(sample(best.next_up()).resolve(query).unwrap().is_none());
+        assert!(sample(best + 1e-4).resolve(query).unwrap().is_none());
+    }
+
+    #[test]
+    fn resolve_scores_a_few_ulps_below_threshold_hit() {
+        // M1-triage M2: f32 rounding puts these exact-rational scores one ULP low.
+        let e: Arc<dyn Embedder> = Arc::new(FakeEmbedder::new(768).unwrap());
+        let at = |min_score: f32| {
+            let mut r = registry(Arc::clone(&e), min_score);
+            r.register("side length", "side").unwrap();
+            r
+        };
+        let score = at(-1.0).search("length apples", 1).unwrap()[0].score;
+        assert_eq!(score.to_bits(), 0x3eff_ffff, "{score}"); // 0.49999997
+        assert_eq!(
+            *at(0.5).resolve("length apples").unwrap().unwrap().item,
+            "side"
+        );
+        // At least 1e-4 below the threshold is still a miss.
+        assert!(at(0.5001).resolve("length apples").unwrap().is_none());
+
+        // A two-token self-match is 0.99999994, yet "exact only" (1.0) must find it.
+        let score = at(-1.0).search("side length", 1).unwrap()[0].score;
+        assert!(score < 1.0, "{score}");
+        assert_eq!(
+            *at(1.0).resolve("side length").unwrap().unwrap().item,
+            "side"
+        );
     }
 
     #[test]

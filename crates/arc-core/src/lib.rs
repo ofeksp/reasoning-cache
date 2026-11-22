@@ -13,16 +13,18 @@
 //! Implemented so far: the value types [`Value`] / [`Outputs`] (D6), a single
 //! memory [`Layer`] (§2.1; D11), the [`Context`] layer stack (§2.1; D12), and the
 //! [`DescriptionRegistry`] for function and entry-point descriptions (§2.1,
-//! §2.2.2; D13).
+//! §2.2.2; D13), which share one score-threshold rule, [`meets_threshold`] (D49).
 
 mod context;
 mod error;
 mod layer;
 mod registry;
+mod score;
 mod value;
 
 pub use context::{Context, ContextConfig, Frame, Loaded};
 pub use error::ContextError;
 pub use layer::{Layer, LoadHit};
 pub use registry::{DescriptionRegistry, RegistryError, Resolved};
+pub use score::{SCORE_TOLERANCE, meets_threshold};
 pub use value::{Outputs, Value};
