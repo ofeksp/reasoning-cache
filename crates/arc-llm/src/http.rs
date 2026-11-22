@@ -93,6 +93,12 @@ impl HttpTransport {
         builder: reqwest::ClientBuilder,
     ) -> Result<Self, SetupError> {
         let base = check_base(base)?;
+        // An empty key would redact everywhere; a padded one would be trimmed by the server
+        // but not by the redaction (D50 d).
+        let k = key.expose_secret();
+        if k.is_empty() || k.trim() != k {
+            return Err(SetupError::InvalidKey);
+        }
         let mut key_header =
             HeaderValue::from_str(key.expose_secret()).map_err(|_| SetupError::InvalidKey)?;
         key_header.set_sensitive(true);

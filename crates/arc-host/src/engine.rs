@@ -92,7 +92,9 @@ pub struct HostConfig {
     pub do_min_score: f32,
     /// Most embedder calls the guest's imports may cause per invocation (D29 addition, default
     /// 4096, **uncalibrated** for the real embedder, whose cost per call is not measured): each
-    /// `load` query and each `store` of a new description. Host time is excluded from the
+    /// `load` query, each `store` of a new description, each `do` resolve and payload key, and
+    /// (D51) each key of the entry payload, charged when the invocation starts. Host time is
+    /// excluded from the
     /// guest-time budget, so this bounds the host CPU a guest can make the embedder spend. Over
     /// it, the guest gets `host-error::limit`.
     pub max_embed_calls: usize,
@@ -149,12 +151,19 @@ pub struct HostConfig {
     /// Most bytes of text handed to the embedder per invocation, summed over the whole `do`
     /// tree (D29 addition, default 16 MiB, **uncalibrated** for the real embedder):
     /// `load` and `outputs.load`
-    /// queries, newly stored descriptions, `do` descriptions and payload keys, charged before
+    /// queries, newly stored descriptions, `do` descriptions and payload keys, and the entry
+    /// payload's keys (D51), charged before
     /// embedding. Over it, the guest gets `host-error::limit`.
     pub max_embed_bytes: usize,
     /// Whether `convert` reads a percentage as a fraction, `"50%"` → 0.5 (default `true`), or
     /// as its number, `"50%"` → 50 (D26; the paper does not say).
     pub convert_percent_as_fraction: bool,
+    /// Most bytes of dense embeddings a guest can make the host keep per invocation, as the
+    /// context embedder's dimension × [`HostConfig::max_embed_calls`] × 4 (D51, default 64 MiB:
+    /// EmbeddingGemma's 768 dimensions at 4096 calls take 12 MiB). Each row a guest adds costs
+    /// one charged embed call; the root context and the registry are the trusted caller's. An
+    /// invocation over it is refused before anything runs (`ExecError::EmbeddingMemory`).
+    pub max_embedding_memory_bytes: usize,
 }
 
 /// Largest accepted [`HostConfig::max_json_depth`]. `serde_json` refuses input nested 128 deep
@@ -203,6 +212,7 @@ impl Default for HostConfig {
             max_cached_components: 256,
             max_import_arg_bytes: 64 * 1024 * 1024,
             max_embed_bytes: 16 * 1024 * 1024,
+            max_embedding_memory_bytes: 64 * 1024 * 1024,
         }
     }
 }
@@ -246,6 +256,10 @@ impl HostConfig {
             ("max_cached_components", self.max_cached_components == 0),
             ("max_import_arg_bytes", self.max_import_arg_bytes == 0),
             ("max_embed_bytes", self.max_embed_bytes == 0),
+            (
+                "max_embedding_memory_bytes",
+                self.max_embedding_memory_bytes == 0,
+            ),
         ];
         if let Some((field, _)) = zero.iter().find(|(_, is_zero)| *is_zero) {
             return Err(HostError::InvalidConfig {
