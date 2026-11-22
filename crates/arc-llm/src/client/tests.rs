@@ -1495,7 +1495,8 @@ async fn paid_unknown_block_type_refused_before_reserve() {
             panic!("{block}: {err:?}");
         };
         assert_eq!(*message, 1, "{block}");
-        assert_eq!(block_type.as_deref(), *expected, "{block}");
+        let shown = expected.map(|t| format!("{t:?}"));
+        assert_eq!(*block_type, shown, "{block}: stored escaped and quoted");
         let text = err.to_string();
         assert!(text.contains("message 1"), "{text}");
         assert!(
@@ -1979,26 +1980,38 @@ async fn unboundable_block_type_is_escaped_and_bounded() {
     let (_d, path) = ledger();
     let fake = Arc::new(FakeTransport::paid_for_test());
     let client = LlmClient::guarded(RoleConfigs::defaults(), fake.clone(), roomy(&path));
+    // Both the message and the public field (printed with `{}`) must be log-safe.
     let refuse = async |t: &str| {
         let r = echoing(vec![unknown(json!({ "type": t }))]);
         let err = client.complete(Role::Target, r).await.unwrap_err();
-        assert!(
-            matches!(&err, LlmError::Budget(BudgetError::Unboundable { .. })),
-            "{err:?}"
-        );
-        err.to_string()
+        let LlmError::Budget(BudgetError::Unboundable {
+            block_type: Some(field),
+            ..
+        }) = &err
+        else {
+            panic!("{err:?}");
+        };
+        let field = field.clone();
+        (err.to_string(), field)
     };
     // A namespaced type is shown as it is, quoted.
-    let text = refuse("vendor/image").await;
+    let (text, field) = refuse("vendor/image").await;
     assert!(text.contains(r#"type "vendor/image""#), "{text}");
+    assert_eq!(field, r#""vendor/image""#);
     // Control characters are escaped: no raw escape sequence or line break reaches a log.
-    let text = refuse("x\u{1b}[2J\nFAKE LOG LINE").await;
-    assert!(!text.contains('\u{1b}') && !text.contains('\n'), "{text:?}");
-    assert!(text.contains(r"\u{1b}[2J\nFAKE LOG LINE"), "{text}");
+    let (text, field) = refuse("x\u{1b}[2J\nFAKE LOG LINE").await;
+    for shown in [&text, &field] {
+        assert!(
+            !shown.contains('\u{1b}') && !shown.contains('\n'),
+            "{shown:?}"
+        );
+        assert!(shown.contains(r"\u{1b}[2J\nFAKE LOG LINE"), "{shown}");
+    }
     // Long types are cut to a bounded prefix.
     let long = "t".repeat(10_000);
-    let text = refuse(&long).await;
+    let (text, field) = refuse(&long).await;
     assert!(text.len() < 400, "{} bytes", text.len());
     assert!(text.contains(&"t".repeat(64)), "{text}");
+    assert_eq!(field, format!("{:?}", "t".repeat(64)));
     assert_eq!(fake.calls(), 0);
 }

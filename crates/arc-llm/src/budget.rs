@@ -224,13 +224,14 @@ pub enum BudgetError {
     #[error(
         "message {message}: content block {} cannot be bounded by the budget estimate; paid \
          calls accept only text, thinking, redacted_thinking and fallback blocks",
-        block_type.as_deref().map_or_else(|| "has no string `type`".to_owned(), |t| format!("type {t:?}"))
+        block_type.as_deref().map_or_else(|| "has no string `type`".to_owned(), |t| format!("type {t}"))
     )]
     Unboundable {
         /// Index of the message in `messages`.
         message: usize,
-        /// The block's wire `type`, cut to its first 64 characters (shown escaped), or
-        /// `None` if missing / not a string / not an object.
+        /// The block's wire `type`, cut to its first 64 characters and stored quoted and
+        /// Debug-escaped (log-safe when printed), or `None` if missing / not a string / not
+        /// an object.
         block_type: Option<String>,
     },
     /// Paid call refused before reserving: its `max_tokens` exceeds the opaque-block
@@ -539,7 +540,8 @@ fn unbounded(prices: &PriceTable, req: &MessagesRequest) -> Option<BudgetError> 
     let blocks = req.messages.iter().enumerate();
     let mut types = blocks.flat_map(|(i, m)| m.content.iter().map(move |b| (i, b.wire_type())));
     if let Some((message, t)) = types.find(|(_, t)| !t.is_some_and(|t| BOUNDABLE.contains(&t))) {
-        let block_type = t.map(|t| t.chars().take(MAX_TYPE_CHARS).collect());
+        let block_type =
+            t.map(|t| format!("{:?}", t.chars().take(MAX_TYPE_CHARS).collect::<String>()));
         return Some(BudgetError::Unboundable {
             message,
             block_type,

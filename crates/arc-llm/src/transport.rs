@@ -7,8 +7,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use serde::Deserialize as _;
-
 use crate::wire::MessagesRequest;
 
 pub(crate) mod sealed {
@@ -101,7 +99,9 @@ impl TransportError {
             if !v.is_object() || !v.get("error").is_some_and(serde_json::Value::is_object) {
                 return Err(serde::de::Error::custom("not an API error object"));
             }
-            let b = crate::wire::ApiErrorBody::deserialize(v)?;
+            // From the original text, not `v`: the derive rejects duplicate keys there, which
+            // a `Value` (last one wins) would hide.
+            let b = serde_json::from_str::<crate::wire::ApiErrorBody>(body)?;
             if b.kind == "error" {
                 Ok(b)
             } else {
@@ -245,6 +245,9 @@ mod tests {
             r#"{"type":"error","error":"y"}"#,
             r#"{"type":"error","error":["x","y"]}"#,
             r#"["error",{"type":"x","message":"y"},null]"#,
+            // Duplicate keys: the struct is parsed from the original text, which rejects them.
+            r#"{"type":"gateway_error","type":"error","error":{"type":"api_error","message":"m"}}"#,
+            r#"{"type":"error","error":"oops","error":{"type":"api_error","message":"m"}}"#,
         ] {
             let e = TransportError::from_error_body(500, body, None);
             assert!(matches!(e, TransportError::Decode { .. }), "{body}: {e:?}");

@@ -191,6 +191,14 @@ async fn gateway_error_without_json_counts_as_sent() {
         (502, "<html>bad gateway</html>"),
         (504, "<html>bad gateway</html>"),
         (500, gateway_json),
+        (
+            500,
+            r#"{"type":"gateway_error","type":"error","error":{"type":"api_error","message":"m"}}"#,
+        ),
+        (
+            500,
+            r#"{"type":"error","error":"oops","error":{"type":"api_error","message":"m"}}"#,
+        ),
     ] {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
