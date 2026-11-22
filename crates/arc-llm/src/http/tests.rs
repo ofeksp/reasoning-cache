@@ -159,7 +159,7 @@ fn key_never_in_debug_or_errors() {
     assert!(debug.contains("[redacted]"), "{debug}");
     assert!(!debug.contains(SENTINEL), "{debug}");
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_util::private_tempdir();
     let rec = RecordingTransport::new(t, dir.path(), vec![key()]).unwrap();
     let debug = format!("{rec:?} {rec:#?}");
     assert!(debug.contains("HttpTransport"), "{debug}");

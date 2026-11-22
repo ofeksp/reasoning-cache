@@ -502,6 +502,44 @@ fn fallback_outer_extension_round_trips() {
 }
 
 #[test]
+fn fallback_extra_cannot_collide_with_modelled_keys() {
+    let extra: Map<String, Value> = serde_json::from_value(json!({
+        "type": "image", "from": {"model": "x"}, "to": "y", "trigger": 1, "keep": true
+    }))
+    .unwrap();
+    let block = ContentBlock::Fallback {
+        from: ModelRef {
+            model: "claude-opus-5-5".into(),
+            extra: Map::new(),
+        },
+        to: ModelRef {
+            model: "claude-opus-5".into(),
+            extra: Map::new(),
+        },
+        trigger: FallbackTrigger {
+            kind: "refusal".into(),
+            category: None,
+            extra: Map::new(),
+        },
+        extra,
+    };
+    let wire = serde_json::to_string(&block).unwrap();
+    // One top-level `type` (plus the trigger's own), one each of `from` / `to` / `trigger`.
+    assert_eq!(wire.matches(r#""type""#).count(), 2, "{wire}");
+    for key in [r#""from""#, r#""to""#, r#""trigger""#] {
+        assert_eq!(wire.matches(key).count(), 1, "{key}: {wire}");
+    }
+    let v: Value = serde_json::from_str(&wire).unwrap();
+    assert_eq!(v["type"], "fallback");
+    assert_eq!(v["from"]["model"], "claude-opus-5-5");
+    assert_eq!(v["keep"], true);
+    // What the guard classifies is what goes on the wire.
+    let input = InputBlock::Raw(block);
+    assert_eq!(input.wire_type(), v["type"].as_str());
+    assert_eq!(serde_json::to_string(&input).unwrap(), wire);
+}
+
+#[test]
 fn decode_error_names_the_block_type() {
     let bad = raw("thinking_text").replace(r#""data": "#, r#""dta": "#);
     let Err(TransportError::Decode { message, .. }) = decode_response(&RawReply { body: bad })

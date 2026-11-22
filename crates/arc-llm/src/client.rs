@@ -177,8 +177,8 @@ impl LlmError {
 
     /// Whether this is the class of transport error the client's retry loop retries (the
     /// same predicate; independent of `max_retries`, the stop latch and jitter): a 429 with
-    /// a `retry-after` of at most [`MAX_BACKOFF`], 500, 529, or a network failure before
-    /// sending.
+    /// a `retry-after`, 500 or 529, each with any `retry-after` at most [`MAX_BACKOFF`], or a
+    /// network failure before sending.
     pub fn is_retryable(&self) -> bool {
         matches!(self, LlmError::Transport(e) if retryable(e))
     }
@@ -213,6 +213,18 @@ pub(crate) fn latch_for(run_id: &str) -> Arc<Latch> {
     static LATCHES: Mutex<BTreeMap<String, Arc<Latch>>> = Mutex::new(BTreeMap::new());
     let mut map = LATCHES.lock().unwrap_or_else(PoisonError::into_inner);
     Arc::clone(map.entry(run_id.to_owned()).or_default())
+}
+
+/// Latches the run if dropped while its thread unwinds: a guard task that panics stops the
+/// run even when no future is left to see the `JoinError` (D48).
+struct LatchOnUnwind(Arc<Latch>);
+
+impl Drop for LatchOnUnwind {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.set(reason("budget task panicked".to_owned()));
+        }
+    }
 }
 
 /// What stops a run: its latch, and (record mode) an unwritten fixture. Owned, so the
@@ -295,6 +307,9 @@ pub struct LlmClient {
     stop: Stop,
     #[cfg(test)]
     fail_next_blocking: AtomicBool,
+    /// Test hook: guard work panics after it ran (read when the task runs).
+    #[cfg(test)]
+    pub(crate) panic_after_guard_work: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for LlmClient {
@@ -338,6 +353,8 @@ impl LlmClient {
             stop,
             #[cfg(test)]
             fail_next_blocking: AtomicBool::new(false),
+            #[cfg(test)]
+            panic_after_guard_work: Arc::default(),
         }
     }
 
@@ -522,8 +539,10 @@ impl LlmClient {
         role: Role,
         req: MessagesRequest,
     ) -> Result<MessagesResponse, LlmError> {
-        let no_timer = self.probe_timer && !timer_enabled();
-        if tokio::runtime::Handle::try_current().is_err() || no_timer {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Err(SetupError::NoRuntime.into());
+        }
+        if self.probe_timer && !timer_enabled() {
             return Err(SetupError::NoRuntime.into());
         }
         if let Some(reason) = self.stop.reason() {
@@ -606,15 +625,24 @@ impl LlmClient {
     }
 
     /// Guard work (reserve, settle, release) in [`Self::blocking`]. A stop-worthy outcome
-    /// ([`stops_run`]) is latched **by the blocking task itself**, before it returns, so
-    /// dropping the awaiting future (e.g. a caller's timeout) cannot lose the stop (D48).
+    /// ([`stops_run`]) is latched **by the blocking task itself**, before it returns, and so
+    /// is a panic of that task (the ledger state is then unknown), so dropping the awaiting
+    /// future (e.g. a caller's timeout) cannot lose the stop (D48).
     fn guard_work<T: Send + 'static>(
         &self,
         f: impl FnOnce() -> Result<T, BudgetError> + Send + 'static,
     ) -> Owned<Result<T, LlmError>> {
         let latch = Arc::clone(&self.stop.latch);
+        let unwinding = LatchOnUnwind(Arc::clone(&latch));
+        #[cfg(test)]
+        let panic_after = Arc::clone(&self.panic_after_guard_work);
         let work = self.blocking(move || {
+            let _unwinding = unwinding;
             let out = f();
+            #[cfg(test)]
+            if panic_after.load(Ordering::SeqCst) {
+                std::panic::resume_unwind(Box::new("test: guard task panicked"));
+            }
             if let Err(e) = &out
                 && stops_run(e)
             {
@@ -698,16 +726,20 @@ fn refusal_check(resp: MessagesResponse, cost: CallCost) -> Result<MessagesRespo
     })
 }
 
-/// Worth another attempt: rate limit with a `retry-after` of at most [`MAX_BACKOFF`], 500,
-/// 529, or never sent. The retry loop and [`LlmError::is_retryable`] both use it (D48).
+/// Worth another attempt: rate limit with a `retry-after`, 500, 529 (any `retry-after`
+/// at most [`MAX_BACKOFF`]), or never sent. The retry loop and [`LlmError::is_retryable`] both use it (D48).
 /// Every retryable outcome is unbilled; `complete`'s release logic relies on that.
 fn retryable(e: &TransportError) -> bool {
     match e {
         TransportError::Api {
+            retry_after: Some(after),
+            ..
+        } if *after > MAX_BACKOFF => false,
+        TransportError::Api {
             status: 429,
             retry_after,
             ..
-        } => retry_after.is_some_and(|after| after <= MAX_BACKOFF),
+        } => retry_after.is_some(),
         TransportError::Api { status, .. } => matches!(status, 500 | 529),
         TransportError::Network { sent, .. } => !sent,
         _ => false,
@@ -731,9 +763,12 @@ fn backoff_for(e: &TransportError, next: Duration) -> Option<Duration> {
     Some(next.max(floor).min(MAX_BACKOFF))
 }
 
-/// Whether the current tokio runtime has its time driver. Creating a tokio sleep panics
-/// without it, so this probes once (the panic is caught; the default hook still prints it)
-/// instead of panicking at the first retry backoff, after reserving (D48).
+/// Whether the current tokio runtime (call it only inside one) has its time driver, probed
+/// on every `complete` that uses the production sleep, before reserving (D48). Tokio has
+/// no non-panicking way to ask: creating a sleep panics without the driver, so the probe
+/// catches that panic. On such a runtime the panic hook still runs (and prints) on every
+/// call, and a build with `panic = "abort"` aborts here instead; on a runtime with a timer
+/// nothing panics. Without it the first retry backoff would panic after reserving.
 fn timer_enabled() -> bool {
     std::panic::catch_unwind(|| drop(tokio::time::sleep(Duration::ZERO))).is_ok()
 }

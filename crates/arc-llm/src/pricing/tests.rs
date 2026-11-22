@@ -867,22 +867,34 @@ fn fixtures_price_bound() {
 
 #[test]
 fn cross_role_echo_bound() {
-    // A producer turn at the allowance (max_tokens 16 000, all of it hidden thinking),
-    // echoed into a request with a small max_tokens (T at 64). The echo call is billed the
-    // visible prompt plus `opaque_block_tokens` hidden prompt tokens per echoed block,
-    // whichever Rust variant carries the block.
+    // Two producer turns at the allowance (max_tokens 16 000 each, all of it hidden
+    // thinking), each leaving one opaque block, echoed into a request with a small
+    // max_tokens (64). Opus has one tier, so its dearest rates are the billed ones. The echo call is billed, independently of how the request was
+    // built: a fixed visible prompt plus `opaque_block_tokens` hidden prompt tokens per
+    // echoed block, and its full output, all at the dearest rates. An estimator that counts only the last turn's
+    // block, or prices blocks by Rust variant, falls short.
+    const VISIBLE: u64 = 300;
     let t = committed();
-    let allowance = t.opaque_block_tokens;
-    assert_eq!(allowance, 16_000);
+    assert_eq!(t.opaque_block_tokens, 16_000);
+    // Extremal billing (as in `max_cost_includes_the_server_default_bound`): every prompt
+    // token a 1h cache write, US-only inference from a workspace default.
+    let billed = usage(json!({"input_tokens": 0, "output_tokens": 64,
+        "cache_creation_input_tokens": VISIBLE + 2 * 16_000, "inference_geo": "us"}));
+    let actual = t.cost(&billed, OPUS).total();
     for (kind, variants) in opaque_variants() {
         for (i, block) in variants.into_iter().enumerate() {
-            let req = echoing(HAIKU, 64, block);
-            // Visible prompt: at most one token per request byte; output: all 64 tokens.
-            let billed = usage(json!({
-                "input_tokens": bytes(&req) + allowance,
-                "output_tokens": 64,
-            }));
-            let actual = t.cost(&billed, HAIKU).total();
+            let mut req = echoing(OPUS, 64, block.clone());
+            req.messages.push(Message {
+                role: MessageRole::Assistant,
+                content: vec![block],
+            });
+            req.messages.push(Message::user("again"));
+            // The fixed figure is a plausible bill: a token is at least one byte.
+            assert!(
+                bytes(&req) >= VISIBLE,
+                "{kind} variant {i}: {}",
+                bytes(&req)
+            );
             let max = t.max_cost(&req).unwrap();
             assert!(max >= actual, "{kind} variant {i}: {max} < {actual}");
         }

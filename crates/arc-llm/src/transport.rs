@@ -7,6 +7,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
+use serde::Deserialize as _;
+
 use crate::wire::MessagesRequest;
 
 pub(crate) mod sealed {
@@ -90,11 +92,16 @@ pub enum TransportError {
 
 impl TransportError {
     /// A [`TransportError::Api`] from a non-2xx `status` and its error `body`. A body that is
-    /// not exactly the documented error shape (top-level `type` `"error"`, an `error` object
-    /// with string `type` and `message`; D48) is a [`TransportError::Decode`] (body
-    /// truncated to [`MAX_DECODE_BODY`]).
+    /// not exactly the documented error shape (a JSON object with `type` `"error"` and an
+    /// `error` object with string `type` and `message`; D48) is a [`TransportError::Decode`]
+    /// (body truncated to [`MAX_DECODE_BODY`]).
     pub fn from_error_body(status: u16, body: &str, retry_after: Option<Duration>) -> Self {
-        let parsed = serde_json::from_str::<crate::wire::ApiErrorBody>(body).and_then(|b| {
+        let parsed = serde_json::from_str::<serde_json::Value>(body).and_then(|v| {
+            // serde's derive also accepts arrays for structs: require objects.
+            if !v.is_object() || !v.get("error").is_some_and(serde_json::Value::is_object) {
+                return Err(serde::de::Error::custom("not an API error object"));
+            }
+            let b = crate::wire::ApiErrorBody::deserialize(v)?;
             if b.kind == "error" {
                 Ok(b)
             } else {
@@ -236,6 +243,8 @@ mod tests {
             r#"{"type":"error","error":{"type":"x"}}"#,
             r#"{"type":"error","error":{"type":1,"message":"y"}}"#,
             r#"{"type":"error","error":"y"}"#,
+            r#"{"type":"error","error":["x","y"]}"#,
+            r#"["error",{"type":"x","message":"y"},null]"#,
         ] {
             let e = TransportError::from_error_body(500, body, None);
             assert!(matches!(e, TransportError::Decode { .. }), "{body}: {e:?}");

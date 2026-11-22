@@ -136,7 +136,7 @@ impl HttpTransport {
 
     /// Read at most `max_body` bytes of body. Any failure here comes after the request was
     /// sent.
-    async fn read_body(&self, mut resp: Response) -> Result<String, TransportError> {
+    async fn read_body(&self, mut resp: Response) -> Result<Vec<u8>, TransportError> {
         let max = self.max_body;
         let too_big = || TransportError::Network {
             message: format!("response body larger than {max} bytes"),
@@ -155,7 +155,7 @@ impl HttpTransport {
             }
             buf.extend_from_slice(&chunk);
         }
-        Ok(String::from_utf8_lossy(&buf).into_owned())
+        Ok(buf)
     }
 
     /// A reqwest failure as [`TransportError::Network`], showing only the origin (no path).
@@ -195,10 +195,13 @@ impl HttpTransport {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok())
             .map(Duration::from_secs);
-        let body = self.read_body(resp).await?;
+        let bytes = self.read_body(resp).await?;
         if status.is_success() {
+            let body = String::from_utf8_lossy(&bytes).into_owned();
             return Ok(RawReply { body });
         }
+        // An error body is the API's only as sent: invalid UTF-8 is a non-API body (D48).
+        let body = String::from_utf8(bytes).unwrap_or_default();
         let code = status.as_u16();
         if status.is_redirection() {
             // Never followed. A gateway may have forwarded (and billed) the call before

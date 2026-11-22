@@ -370,7 +370,8 @@ pub enum ContentBlock {
         /// What caused it.
         trigger: FallbackTrigger,
         /// Unmodelled outer fields (siblings of `from` / `to` / `trigger`), kept so the
-        /// block is echoed exactly.
+        /// block is echoed exactly. Keys `type`, `from`, `to` and `trigger` here are never
+        /// serialised (the modelled fields win).
         #[serde(flatten)]
         extra: Map<String, Value>,
     },
@@ -380,10 +381,32 @@ pub enum ContentBlock {
     Unknown(Value),
 }
 
+/// Keys a fallback block models itself; its `extra` never emits them (D48).
+const FALLBACK_KEYS: [&str; 4] = ["type", "from", "to", "trigger"];
+
 impl Serialize for ContentBlock {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
             ContentBlock::Unknown(v) => v.serialize(s),
+            // Decoding never puts these keys in `extra`; a hand-built block could, and a
+            // second `type` would make the wire type differ from what the guard classifies.
+            ContentBlock::Fallback {
+                from,
+                to,
+                trigger,
+                extra,
+            } if FALLBACK_KEYS.iter().any(|k| extra.contains_key(*k)) => {
+                let mut extra = extra.clone();
+                extra.retain(|k, _| !FALLBACK_KEYS.contains(&k.as_str()));
+                let (from, to, trigger) = (from.clone(), to.clone(), trigger.clone());
+                let block = ContentBlock::Fallback {
+                    from,
+                    to,
+                    trigger,
+                    extra,
+                };
+                ContentBlock::serialize(&block, s)
+            }
             known => ContentBlock::serialize(known, s),
         }
     }

@@ -32,7 +32,7 @@ impl Clock for Fixed {
 
 /// A temp ledger (never the real per-user one) and its path.
 fn ledger() -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_util::private_tempdir();
     let path = dir.path().join("ledger.jsonl");
     (dir, path)
 }
@@ -624,7 +624,7 @@ async fn free_clients_skip_the_guard_and_refuse_paid_transports() {
     assert_eq!(paid.calls(), 0);
 
     // Replay: free, and a miss is an error.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_util::private_tempdir();
     let client = LlmClient::replay(RoleConfigs::defaults(), dir.path());
     let err = client
         .complete(Role::Target, req(Role::Target))
@@ -643,7 +643,7 @@ async fn record_errors_fail_the_run() {
     body["content"][0]["text"] = json!(format!("your key is {SENTINEL}"));
     let server = server_answering(ResponseTemplate::new(200).set_body_json(&body)).await;
     let (_d, path) = ledger();
-    let fixtures = tempfile::tempdir().unwrap();
+    let fixtures = crate::test_util::private_tempdir();
     let t = http(&server.uri(), Duration::from_secs(10));
     let client = LlmClient::live(
         RoleConfigs::defaults(),
@@ -1249,12 +1249,36 @@ fn complete_without_a_runtime_is_a_setup_error() {
     let fake = Arc::new(FakeTransport::new());
     fake.push_raw(ok_body(HAIKU).to_string());
     let client = LlmClient::fake(RoleConfigs::defaults(), fake.clone());
+    let panics = panics_on_this_thread();
     let err = pollster::block_on(client.complete(Role::Target, req(Role::Target))).unwrap_err();
     assert!(
         matches!(err, LlmError::Setup(SetupError::NoRuntime)),
         "{err:?}"
     );
     assert_eq!(fake.calls(), 0);
+    assert_eq!(
+        panics_on_this_thread(),
+        panics,
+        "no panic (hook) without a runtime"
+    );
+}
+
+thread_local! {
+    static PANICS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Panics seen by the panic hook on the current thread (a counting hook that chains to the
+/// previous one is installed once per process).
+fn panics_on_this_thread() -> usize {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            PANICS.with(|p| p.set(p.get() + 1));
+            prev(info);
+        }));
+    });
+    PANICS.with(std::cell::Cell::get)
 }
 
 #[tokio::test]
@@ -1402,7 +1426,7 @@ async fn finish_with_record_errors_latches_the_run() {
     body["content"][0]["text"] = json!(format!("your key is {SENTINEL}"));
     let server = server_answering(ResponseTemplate::new(200).set_body_json(&body)).await;
     let (_d, path) = ledger();
-    let fixtures = tempfile::tempdir().unwrap();
+    let fixtures = crate::test_util::private_tempdir();
     let t = http(&server.uri(), Duration::from_secs(10));
     let dir = Some(fixtures.path().to_owned());
     let client = LlmClient::live(RoleConfigs::defaults(), t, roomy(&path), dir).unwrap();
@@ -1616,6 +1640,43 @@ struct HoldsSettlement {
     path: PathBuf,
     held: Mutex<Option<std::fs::File>>,
     calls: AtomicUsize,
+    model: &'static str,
+}
+
+impl HoldsSettlement {
+    fn new(path: &Path, model: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            path: path.to_owned(),
+            held: Mutex::new(None),
+            calls: AtomicUsize::new(0),
+            model,
+        })
+    }
+
+    /// Resolves once the transport holds the ledger lock, plus a little: a caller's
+    /// deadline that expires while the settlement waits on that lock.
+    async fn deadline(&self) {
+        while self.held.lock().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Wait (bounded) until the run of `client` is latched, without awaiting any call.
+async fn wait_for_latch(client: &LlmClient, path: &Path) -> StopReason {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(reason) = client.stop.latch.get() {
+            return reason;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the guard work never latched; ledger: {:?}",
+            kinds(path)
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 impl sealed::Sealed for HoldsSettlement {}
@@ -1631,7 +1692,7 @@ impl Transport for HoldsSettlement {
             let f = std::fs::File::open(&self.path).unwrap();
             f.lock().unwrap();
             *self.held.lock().unwrap() = Some(f);
-            Ok(raw(&ok_body("claude-mystery-1")))
+            Ok(raw(&ok_body(self.model)))
         })
     }
 }
@@ -1641,40 +1702,22 @@ async fn timeout_during_settlement_still_latches() {
     let (_d, path) = ledger();
     let lock = Duration::from_secs(20);
     let g = guard_with_lock(&path, "run", 100_000_000, 100_000_000, lock);
-    let t = Arc::new(HoldsSettlement {
-        path: path.clone(),
-        held: Mutex::new(None),
-        calls: AtomicUsize::new(0),
-    });
+    let t = HoldsSettlement::new(&path, "claude-mystery-1");
     let client = LlmClient::guarded(RoleConfigs::defaults(), t.clone(), g.clone());
     // The caller gives up while the settlement waits on the held lock (arc-host's adapter
     // timeout); its future is dropped. The deadline starts once the transport holds the
     // lock, so a slow reserve cannot make the test give up before sending.
     let call = client.complete(Role::Target, req(Role::Target));
-    let deadline = async {
-        while t.held.lock().unwrap().is_none() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    };
     tokio::select! {
         out = call => panic!("complete returned during settlement: {out:?}"),
-        () = deadline => {}
+        () = t.deadline() => {}
     }
     assert_eq!(t.calls.load(Ordering::SeqCst), 1);
     assert_eq!(kinds(&path), ["reserve"], "settlement still waiting");
     // Release it: the detached settlement records a flagged cost. Wait for the guard work
     // itself (never the dropped future).
     t.held.lock().unwrap().take();
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while client.stop.latch.get().is_none() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the guard work never latched; ledger: {:?}",
-            kinds(&path)
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_for_latch(&client, &path).await;
     assert_eq!(kinds(&path), ["reserve", "settle"]);
     // Every client of the run is stopped, with zero transport attempts.
     let other = LlmClient::guarded(RoleConfigs::defaults(), t.clone(), g);
@@ -1696,7 +1739,7 @@ async fn record_failure_stops_other_client_after_drop() {
     body["content"][0]["text"] = json!(format!("your key is {SENTINEL}"));
     let server = server_answering(ResponseTemplate::new(200).set_body_json(&body)).await;
     let (_d, path) = ledger();
-    let fixtures = tempfile::tempdir().unwrap();
+    let fixtures = crate::test_util::private_tempdir();
     let dir = Some(fixtures.path().to_owned());
     let t = http(&server.uri(), Duration::from_secs(10));
     let recording = LlmClient::live(RoleConfigs::defaults(), t, roomy(&path), dir).unwrap();
@@ -1788,6 +1831,9 @@ async fn is_retryable_matches_retry_decision() {
         (api(500, None), true),
         (api(529, None), true),
         (api(400, None), false),
+        (api(500, Some(61)), false),
+        (api(529, Some(61)), false),
+        (api(529, Some(60)), true),
         (net(false), true),
         (net(true), false),
     ];
@@ -1829,4 +1875,130 @@ async fn gateway_json_error_is_a_non_api_body() {
     assert_eq!(received(&server).await.len(), 1, "not retried");
     assert!(sleeps.lock().unwrap().is_empty());
     assert_eq!(kinds(&path), ["reserve"], "reservation left open");
+}
+
+#[tokio::test]
+async fn guard_task_panic_after_drop_still_latches() {
+    let (_d, path) = ledger();
+    let lock = Duration::from_secs(20);
+    let g = guard_with_lock(&path, "run", 100_000_000, 100_000_000, lock);
+    // A priced reply: the settlement itself is fine; only the task panics.
+    let t = HoldsSettlement::new(&path, HAIKU);
+    let client = LlmClient::guarded(RoleConfigs::defaults(), t.clone(), g.clone());
+    let call = client.complete(Role::Target, req(Role::Target));
+    tokio::select! {
+        out = call => panic!("complete returned during settlement: {out:?}"),
+        () = t.deadline() => {}
+    }
+    // The future is gone; the pending settlement's task now panics after recording.
+    client.panic_after_guard_work.store(true, Ordering::SeqCst);
+    t.held.lock().unwrap().take();
+    let reason = wait_for_latch(&client, &path).await;
+    assert!(reason.to_string().contains("panicked"), "{reason}");
+    assert_eq!(kinds(&path), ["reserve", "settle"]);
+    let other = LlmClient::guarded(RoleConfigs::defaults(), t.clone(), g);
+    stopped(
+        &other
+            .complete(Role::Target, req(Role::Target))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(t.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn array_shaped_error_bodies_are_non_api() {
+    for body in [
+        r#"{"type":"error","error":["x","y"]}"#,
+        r#"["error",{"type":"x","message":"y"},null]"#,
+    ] {
+        let tpl = ResponseTemplate::new(500).set_body_raw(body, "application/json");
+        let server = server_answering(tpl).await;
+        let (_d, path) = ledger();
+        let (client, _) = live(&server.uri(), roomy(&path));
+        let err = client
+            .complete(Role::Target, req(Role::Target))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                LlmError::Transport(TransportError::Network { sent: true, .. })
+            ),
+            "{body}: {err:?}"
+        );
+        assert_eq!(received(&server).await.len(), 1, "{body}");
+        assert_eq!(kinds(&path), ["reserve"], "{body}: reservation left open");
+    }
+}
+
+#[tokio::test]
+async fn invalid_utf8_error_body_is_non_api() {
+    let mut body = br#"{"type":"error","error":{"type":"api_error","message":""#.to_vec();
+    body.extend_from_slice(b"\xff\xfe");
+    body.extend_from_slice(br#""}}"#);
+    let tpl = ResponseTemplate::new(500).set_body_raw(body, "application/json");
+    let server = server_answering(tpl).await;
+    let (_d, path) = ledger();
+    let (client, _) = live(&server.uri(), roomy(&path));
+    let err = client
+        .complete(Role::Target, req(Role::Target))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, LlmError::Transport(TransportError::Network { sent: true, message }) if message == "HTTP 500 with non-API body"),
+        "{err:?}"
+    );
+    assert_eq!(received(&server).await.len(), 1);
+    assert_eq!(kinds(&path), ["reserve"], "no release");
+}
+
+#[tokio::test]
+async fn unboundable_names_the_message_index_not_the_block_index() {
+    let (_d, path) = ledger();
+    let fake = Arc::new(FakeTransport::paid_for_test());
+    let client = LlmClient::guarded(RoleConfigs::defaults(), fake.clone(), roomy(&path));
+    // Bad block first in message 2: message index 2, block index 0.
+    let mut r = echoing(vec![unknown(json!({"type": "text", "text": "a"}))]);
+    r.messages[2]
+        .content
+        .insert(0, unknown(json!({"type": "image"})));
+    let err = client.complete(Role::Target, r).await.unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            LlmError::Budget(BudgetError::Unboundable { message: 2, .. })
+        ),
+        "{err:?}"
+    );
+    assert_eq!(fake.calls(), 0);
+}
+
+#[tokio::test]
+async fn unboundable_block_type_is_escaped_and_bounded() {
+    let (_d, path) = ledger();
+    let fake = Arc::new(FakeTransport::paid_for_test());
+    let client = LlmClient::guarded(RoleConfigs::defaults(), fake.clone(), roomy(&path));
+    let refuse = async |t: &str| {
+        let r = echoing(vec![unknown(json!({ "type": t }))]);
+        let err = client.complete(Role::Target, r).await.unwrap_err();
+        assert!(
+            matches!(&err, LlmError::Budget(BudgetError::Unboundable { .. })),
+            "{err:?}"
+        );
+        err.to_string()
+    };
+    // A namespaced type is shown as it is, quoted.
+    let text = refuse("vendor/image").await;
+    assert!(text.contains(r#"type "vendor/image""#), "{text}");
+    // Control characters are escaped: no raw escape sequence or line break reaches a log.
+    let text = refuse("x\u{1b}[2J\nFAKE LOG LINE").await;
+    assert!(!text.contains('\u{1b}') && !text.contains('\n'), "{text:?}");
+    assert!(text.contains(r"\u{1b}[2J\nFAKE LOG LINE"), "{text}");
+    // Long types are cut to a bounded prefix.
+    let long = "t".repeat(10_000);
+    let text = refuse(&long).await;
+    assert!(text.len() < 400, "{} bytes", text.len());
+    assert!(text.contains(&"t".repeat(64)), "{text}");
+    assert_eq!(fake.calls(), 0);
 }
