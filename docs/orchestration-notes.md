@@ -152,3 +152,15 @@ the orchestration. Sources for that review:
   `Monitor`) before pushing; saying "don't end your turn while waiting" in the resume fixed it.
   The planted-environment criterion ("before or after the config") was stronger than option C
   needs and cost a review round; specs for security slices should state the trust boundary.
+- M4/09 (implementer): the Lima VM `ebpf` made the first Linux evidence possible during the
+  Actions outage. Its first run of `main` found three test failures (isolation tests: gcc's
+  `collect2` could not find `ld` on the fixed `PATH`; the memory-limit test: aarch64 rustc
+  aborts with "LLVM ERROR: out of memory" instead of E0080) and a umask problem (Ubuntu's
+  `umask 002` makes tempdirs and rustup installs group writable) that macOS never shows.
+  `scripts/gate-linux <sha> test` is the repeatable form.
+- M4/09 (review round 1): the first `scripts/gate-linux` shared one guest checkout with no
+  lock, so a concurrent run could switch the tree mid-gate and PASS a SHA it never tested, and
+  it would `git init` + `clean -ffd` any existing directory it was pointed at. Fixed: `flock`
+  in the guest across checkout, gate and a post-gate HEAD/clean re-check; only a checkout it
+  created (or explicitly adopted) is reused; the VM is not stopped while another run holds the
+  lock.

@@ -124,10 +124,12 @@ impl ToolchainError {
 
 /// The command that removes group and world write access: recursive on the sysroot if the
 /// path belongs to it, else on the path alone.
-fn chmod_fix(path: &Path, sysroot: Option<&Path>) -> String {
+/// The path is single-quoted for a POSIX shell (a `'` inside becomes `'\''`).
+pub(crate) fn chmod_fix(path: &Path, sysroot: Option<&Path>) -> String {
+    let quote = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', r"'\''"));
     match sysroot {
-        Some(root) => format!("chmod -R g-w,o-w '{}'", root.display()),
-        None => format!("chmod g-w,o-w '{}'", path.display()),
+        Some(root) => format!("chmod -R g-w,o-w {}", quote(root)),
+        None => format!("chmod g-w,o-w {}", quote(path)),
     }
 }
 

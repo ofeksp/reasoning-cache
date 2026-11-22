@@ -13,8 +13,8 @@ use super::{engine, private_tempdir, write_private};
 use crate::function_build::{FunctionBuildConfig, build_function_with_config, function_command};
 use crate::guest_build::PINNED_TOOLCHAIN;
 use crate::toolchain::{
-    CC_DIRS, DEFAULT_TOOLCHAIN, Toolchain, ToolchainError, cc_dir_in, owner_mode_problem,
-    trusted_as,
+    CC_DIRS, DEFAULT_TOOLCHAIN, Toolchain, ToolchainError, cc_dir_in, chmod_fix,
+    owner_mode_problem, trusted_as,
 };
 use crate::{CacheModule, HostError, SourceGate};
 
@@ -404,6 +404,32 @@ fn writable_refusal_names_the_path_and_the_fix() {
         "{text}"
     );
     assert!(!text.contains("chmod -R"), "{text}");
+}
+
+/// The advised command quotes the path for a POSIX shell, so it can be pasted even when the
+/// path holds a `'` or a space (`plain` allows both); `/bin/sh` runs it on that exact path.
+#[test]
+fn chmod_fix_quotes_the_path_for_the_shell() {
+    assert_eq!(
+        chmod_fix(Path::new("/x/cc"), Some(Path::new("/r/it's here"))),
+        r"chmod -R g-w,o-w '/r/it'\''s here'"
+    );
+    assert_eq!(
+        chmod_fix(Path::new("/a b/c'c"), None),
+        r"chmod g-w,o-w '/a b/c'\''c'"
+    );
+    let dir = private_tempdir();
+    let path = dir.path().join("it's a dir");
+    std::fs::create_dir(&path).unwrap();
+    chmod(&path, 0o777);
+    let status = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(chmod_fix(&path, None))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755);
 }
 
 /// A symlink below the sysroot is checked at its target but never descended into: a loop

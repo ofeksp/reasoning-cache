@@ -103,7 +103,13 @@ on this private repo, and every local run is on macOS.
   own disk (`~/src/reasoning-cache`), runs under `umask 022` (`GATE_LINUX_UMASK=002` for
   Ubuntu's default), starts the VM only if it was stopped and then stops it again, and
   refuses `live`. The VM is **aarch64** while CI is x86_64: an arch-specific difference can
-  still slip through. `scripts/gate-linux --help` has the details.
+  still slip through. It reuses only a checkout it created (marked in `.git/`; an existing one
+  is taken over once with `GATE_LINUX_ADOPT=1`) and refuses other non-empty directories and
+  the guest home or its ancestors. **Concurrency:** runs are serialised by `flock` on
+  `~/.cache/gate-linux.lock` in the guest, held across checkout, gate and a post-gate check of
+  HEAD and a clean tree (a mismatch is a FAIL), so a second run waits instead of switching the
+  tree mid-gate; a run that started the VM does not stop it while another run holds the lock.
+  `scripts/gate-linux --help` has the details.
 
 **Temporary: CI unavailable (user, 2026-11-21).** GitHub Actions cannot start jobs until the
 monthly minutes reset or a budget is set. Until CI runs again, the PR's required gate

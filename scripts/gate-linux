@@ -7,18 +7,32 @@
 # Usage: scripts/gate-linux [<ref>] [fast|test|full]   (defaults: HEAD, test; `live` is refused)
 #   LIMA_INSTANCE=<name>        Lima instance (default: ebpf)
 #   GATE_LINUX_CHECKOUT=<dir>   checkout on the guest's native disk (default:
-#                               ~/src/reasoning-cache; never a virtiofs/9p/fuse mount). Local
-#                               changes are discarded there, and only there.
+#                               ~/src/reasoning-cache; never a virtiofs/9p/fuse mount, never the
+#                               home directory or an ancestor of it). Local changes are discarded
+#                               there, and only there.
+#   GATE_LINUX_ADOPT=1          take over an existing git checkout gate-linux did not create
+#                               (it is marked, and later runs reuse it without this)
 #   GATE_LINUX_UMASK=<octal>    umask the gate runs under (default: 022; 002 is Ubuntu's default)
 #
 # What it does: resolves <ref> to a full SHA on the host; bundles that commit (`git bundle`, from a
 # throwaway repository borrowing this one's objects, so no ref is written here); copies the bundle
-# into the guest's /tmp; fetches it into the guest checkout (created with `git init` if missing),
-# checks out the SHA detached, removes untracked files (ignored ones such as `target/` stay) and
-# verifies HEAD; then runs `scripts/gate <level>` there with the guest's `~/.cargo/env`. The last
-# line is `gate-linux: PASS|FAIL <level> <full sha> linux/<arch>`; the exit status is the gate's.
-# The VM is started only if it was stopped, and then stopped again on exit (also on failure or
-# interrupt). Nothing in the guest is touched besides the checkout and the bundle file.
+# into the guest's /tmp; fetches it into the guest checkout, checks out the SHA detached, removes
+# untracked files (ignored ones such as `target/` stay) and verifies HEAD and a clean tree; runs
+# `scripts/gate <level>` there with the guest's `~/.cargo/env`; and verifies HEAD and the tree
+# again afterwards (a mismatch is a FAIL). The last line is
+# `gate-linux: PASS|FAIL <level> <full sha> linux/<arch>`; the exit status is the gate's.
+#
+# The checkout: a missing or empty directory is created with `git init` and marked
+# (`.git/gate-linux-checkout`); only a marked checkout is reused. A non-empty unmarked
+# directory is refused (GATE_LINUX_ADOPT=1 marks an existing git checkout), and so is a
+# checkout with git hooks installed (a checkout would run them).
+#
+# Concurrency: runs are serialised per guest by `flock` on ~/.cache/gate-linux.lock in the
+# guest, held from before the checkout until the post-gate check, so a second run waits instead
+# of switching the tree under the first. The VM is started only if it was stopped, and then
+# stopped again on exit (also on failure or interrupt), unless another run holds the lock then;
+# a run still bundling or copying (before it takes the lock) can still see the VM stop.
+# Nothing in the guest is touched besides the checkout, the lock file and the bundle file.
 set -euo pipefail
 
 usage() { sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p;}' "$0"; }
@@ -38,7 +52,9 @@ esac
 inst="${LIMA_INSTANCE:-ebpf}"
 checkout="${GATE_LINUX_CHECKOUT:-~/src/reasoning-cache}"
 mask="${GATE_LINUX_UMASK:-022}"
-[[ "$inst" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "bad LIMA_INSTANCE: $inst" >&2; exit 64; }
+lock="~/.cache/gate-linux.lock"
+[[ "$inst" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "bad LIMA_INSTANCE: $inst" >&2; exit 64; }
+[[ "${GATE_LINUX_ADOPT:-0}" =~ ^[01]$ ]] || { echo "GATE_LINUX_ADOPT must be 0 or 1" >&2; exit 64; }
 [[ "$mask" =~ ^0?[0-7]{3}$ ]] || { echo "bad GATE_LINUX_UMASK: $mask" >&2; exit 64; }
 [[ "$checkout" =~ ^(~/|/)[A-Za-z0-9._/-]+$ && "$checkout" != *..* ]] ||
   { echo "bad GATE_LINUX_CHECKOUT (absolute or ~/, no ..): $checkout" >&2; exit 64; }
@@ -52,7 +68,9 @@ status="$(limactl list --format '{{.Status}}' "$inst" 2>/dev/null)" ||
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/gate-linux.XXXXXX")"
 guest_bundle="/tmp/gate-linux-$sha.$$.bundle"
-started="" copied="" result=""
+started="" copied=""
+# Replaced by the gate's result; any earlier failure (VM start, bundle, copy) ends with this.
+result="gate-linux: FAIL $level $sha linux/unknown (umask $mask, setup failed)"
 cleanup() {
   local rc=$?
   trap - EXIT INT TERM HUP
@@ -61,8 +79,14 @@ cleanup() {
     limactl shell --workdir / "$inst" -- rm -f "$guest_bundle" >/dev/null 2>&1 || true
   fi
   if [[ -n "$started" ]]; then
-    echo "gate-linux: stopping $inst (it was stopped before this run)" >&2
-    limactl stop "$inst" >/dev/null 2>&1 || echo "gate-linux: could not stop $inst" >&2
+    # shellcheck disable=SC2016 # expanded by the guest shell
+    if limactl shell --workdir / "$inst" -- bash -c \
+      'l="$HOME/${1#\~/}"; [ ! -e "$l" ] || flock -n "$l" true' x "$lock" >/dev/null 2>&1; then
+      echo "gate-linux: stopping $inst (it was stopped before this run)" >&2
+      limactl stop "$inst" >/dev/null 2>&1 || echo "gate-linux: could not stop $inst" >&2
+    else
+      echo "gate-linux: not stopping $inst: another gate-linux run holds its lock (or the check failed)" >&2
+    fi
   fi
   # The result line comes last, after any VM stop message.
   [[ -z "$result" ]] || echo "$result"
@@ -91,35 +115,64 @@ git -C "$bare" bundle create --quiet "$tmp/gate-linux.bundle" refs/heads/gate-li
 copied=1
 limactl copy "$tmp/gate-linux.bundle" "$inst:$guest_bundle" >/dev/null
 
-# Runs in the guest: $1 sha, $2 level, $3 umask, $4 checkout, $5 bundle. Its last line is the
-# architecture; its exit status is the gate's (or 90+ for a setup failure).
+# Runs in the guest: $1 sha, $2 level, $3 umask, $4 checkout, $5 bundle, $6 adopt, $7 lock.
+# Its last line is the architecture; its exit status is the gate's (or 80+ for a setup failure).
 # shellcheck disable=SC2016 # expanded by the guest shell
 guest='
 set -uo pipefail
-sha="$1" level="$2" mask="$3" dir="$4" bundle="$5"
+sha="$1" level="$2" mask="$3" dir="$4" bundle="$5" adopt="$6" lock="$7"
+fail() { echo "gate-linux: $2" >&2; exit "$1"; }
 case "$dir" in "~/"*) dir="$HOME/${dir#\~/}" ;; esac
+case "$lock" in "~/"*) lock="$HOME/${lock#\~/}" ;; esac
+dir="$(realpath -m "$dir")" || fail 90 "cannot resolve $dir"
+home="$(realpath -m "$HOME")"
+[ "$dir" != / ] || fail 90 "refusing / as the checkout"
+case "$home/" in "$dir"/*) fail 90 "$dir is the home directory or one of its ancestors" ;; esac
 probe="$dir"
 while [ ! -e "$probe" ]; do probe="$(dirname "$probe")"; done
 fstype="$(stat -f -c %T "$probe")" || exit 91
 case "$fstype" in
-  virtiofs|fuse*|9p|v9fs|nfs*|smb*|cifs) echo "gate-linux: $dir is on $fstype, not the guest disk" >&2; exit 92 ;;
+  virtiofs|fuse*|9p|v9fs|nfs*|smb*|cifs) fail 92 "$dir is on $fstype, not the guest disk" ;;
 esac
 . "$HOME/.cargo/env" || exit 93
-if [ ! -d "$dir/.git" ]; then
-  mkdir -p "$dir" && git init --quiet "$dir" || exit 94
+# One run at a time per guest: the lock is held (fd 9) until this shell exits, across the
+# checkout, the gate and the re-check below.
+mkdir -p "$(dirname "$lock")" && exec 9>>"$lock" || fail 89 "cannot open the lock $lock"
+if ! flock -n 9; then
+  echo "gate-linux: another run holds $lock; waiting" >&2
+  flock 9 || fail 89 "cannot take the lock $lock"
+fi
+g() { git -c core.fsmonitor=false "$@"; }
+marker="$dir/.git/gate-linux-checkout"
+if [ -f "$marker" ]; then
+  :
+elif [ -d "$dir/.git" ] && [ "$adopt" = 1 ]; then
+  echo "gate-linux: adopting the existing checkout $dir (GATE_LINUX_ADOPT=1)" >&2
+  : >"$marker" || exit 94
+elif [ ! -e "$dir" ] || [ -z "$(ls -A "$dir")" ]; then
+  mkdir -p "$dir" && g init --quiet "$dir" && : >"$marker" || exit 94
+else
+  fail 94 "$dir exists, is not empty and was not created by gate-linux; give another GATE_LINUX_CHECKOUT, or set GATE_LINUX_ADOPT=1 if it is a disposable checkout of this repository"
 fi
 cd "$dir" || exit 94
-git fetch --quiet "$bundle" refs/heads/gate-linux || exit 95
-[ "$(git rev-parse FETCH_HEAD)" = "$sha" ] || { echo "gate-linux: bundle is not $sha" >&2; exit 96; }
-git checkout --quiet --force --detach "$sha" || exit 97
-git clean --quiet -ffd || exit 97
-head="$(git rev-parse HEAD)"
-[ "$head" = "$sha" ] || { echo "gate-linux: checked out $head, expected $sha" >&2; exit 98; }
-[ -z "$(git status --porcelain)" ] || { echo "gate-linux: checkout is not clean" >&2; exit 98; }
+hooks="$(find .git/hooks -type f ! -name "*.sample" 2>/dev/null)"
+[ -z "$hooks" ] || fail 94 "$dir has git hooks installed, which a checkout would run: $hooks"
+g fetch --quiet "$bundle" refs/heads/gate-linux || exit 95
+[ "$(g rev-parse FETCH_HEAD)" = "$sha" ] || fail 96 "bundle is not $sha"
+g checkout --quiet --force --detach "$sha" || exit 97
+g clean --quiet -ffd || exit 97
+verify() {
+  local head
+  head="$(g rev-parse HEAD)"
+  [ "$head" = "$sha" ] || { echo "gate-linux: $1: HEAD is $head, expected $sha" >&2; return 1; }
+  [ -z "$(g status --porcelain)" ] || { echo "gate-linux: $1: checkout is not clean" >&2; g status --short >&2; return 1; }
+}
+verify "before the gate" || exit 98
 umask "$mask"
-echo "gate-linux: scripts/gate $level at $head in $dir, umask $(umask), $(rustc -V)"
+echo "gate-linux: scripts/gate $level at $sha in $dir, umask $(umask), $(rustc -V)"
 scripts/gate "$level" </dev/null
 rc=$?
+verify "after the gate" || rc=99
 echo "arch=$(uname -m)"
 exit "$rc"
 '
@@ -128,7 +181,7 @@ log="$tmp/guest.log"
 echo "gate-linux: $inst, $sha, level $level, umask $mask" >&2
 set +e
 limactl shell --workdir / "$inst" -- bash -c "$guest" gate-linux "$sha" "$level" "$mask" \
-  "$checkout" "$guest_bundle" 2>&1 | tee "$log"
+  "$checkout" "$guest_bundle" "${GATE_LINUX_ADOPT:-0}" "$lock" 2>&1 | tee "$log"
 rc=${PIPESTATUS[0]}
 set -e
 arch="$(sed -n 's/^arch=//p' "$log" | tail -n 1)"
