@@ -14,6 +14,9 @@
 #
 # Usage: scripts/test-gate-linux   (exit 0 if every case passes)
 set -uo pipefail
+# Under a git hook git exports GIT_DIR etc.; clear them so the throwaway repos below (and the
+# gate-linux runs on them) are the ones git acts on, never the invoking repository (A14).
+unset $(git rev-parse --local-env-vars)
 
 gate_linux="$(cd "$(dirname "$0")" && pwd)/gate-linux"
 root="$(mktemp -d "${TMPDIR:-/tmp}/test-gate-linux.XXXXXX")"

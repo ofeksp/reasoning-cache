@@ -6,8 +6,10 @@
 # Usage: scripts/gate-pr <n> [full|test|docs] [expected-head-sha]   (default: full; `live` is refused)
 #   expected-head-sha: refuse to run (exit 1) unless the PR head is exactly this SHA (merge-pr)
 #   GATE_PR_TARGET_DIR=<dir>  reuse a cargo target dir across runs (faster; the default is a
-#                             fresh target inside the throwaway worktree, i.e. a cold build).
-#                             Runs on one such dir take turns: each holds the lock <dir>.lock from
+#                             fresh target inside the throwaway worktree, i.e. a cold build;
+#                             CARGO_TARGET_DIR/CARGO_BUILD_TARGET_DIR from the caller are ignored).
+#                             Runs on one such dir take turns: each holds the lock <dir>.lock (dir
+#                             resolved to its physical path, which the gate builds in) from
 #                             before the build until its gate (and every process the gate started)
 #                             is gone; a waiter prints the holder. Lock order: this target lock,
 #                             then the gate's slot (scripts/lib/gate-lib.sh).
@@ -37,6 +39,7 @@ fetched="$(git rev-parse FETCH_HEAD)"
 
 tmp="${TMPDIR:-/tmp}"
 dir="$(mktemp -d "${tmp%/}/gate-pr-$n.XXXXXX")"
+dir="$(cd "$dir" && pwd -P)"
 log="$dir.log"
 cleanup() { git worktree remove --force "$dir" >/dev/null 2>&1 || rm -rf "$dir"; }
 trap cleanup EXIT
@@ -48,16 +51,22 @@ if [[ -n "${GATE_PR_TARGET_DIR:-}" ]]; then gate_target_lock "$GATE_PR_TARGET_DI
 echo "gate-pr: scripts/gate $level on PR #$n head $head in $dir (log: $log)"
 start=$(date +%s)
 set +e
-if [[ -n "${GATE_PR_TARGET_DIR:-}" ]]; then
-  (cd "$dir" && CARGO_TARGET_DIR="$GATE_PR_TARGET_DIR" GATE_NO_STAMP=1 scripts/gate "$level") 2>&1 | tee "$log"
-else
-  (cd "$dir" && env -u CARGO_TARGET_DIR GATE_NO_STAMP=1 scripts/gate "$level") 2>&1 | tee "$log"
-fi
+# The gate builds in the locked target's physical path, or (fresh) in the worktree's own target;
+# CARGO_BUILD_TARGET_DIR is cleared so nothing redirects the build to an unlocked shared dir.
+if [[ -n "${GATE_PR_TARGET_DIR:-}" ]]; then build_target="$gate_target_path"; else build_target="$dir/target"; fi
+(cd "$dir" && env -u CARGO_BUILD_TARGET_DIR CARGO_TARGET_DIR="$build_target" GATE_NO_STAMP=1 \
+  scripts/gate "$level") 2>&1 | tee "$log"
 status=${PIPESTATUS[0]}
 set -e
 if [[ -n "${GATE_PR_TARGET_DIR:-}" ]]; then exec 8>&-; fi
 mins=$(( ($(date +%s) - start + 59) / 60 ))
 
+# 75: the gate found no free slot within GATE_SLOT_WAIT and ran nothing; that says nothing about
+# the head, so nothing is posted.
+if ((status == 75)); then
+  echo "gate-pr: not run on $head: all gate slots busy (GATE_SLOT_WAIT ran out); nothing posted, rerun" >&2
+  exit 75
+fi
 result=PASSED
 (( status == 0 )) || result="FAILED (exit $status)"
 now="$(gh pr view "$n" --json headRefOid --jq .headRefOid)"

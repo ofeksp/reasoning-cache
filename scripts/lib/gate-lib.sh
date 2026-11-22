@@ -7,9 +7,15 @@
 # descriptor open. A lock whose holders are all dead is free at once: there is no stale lock file
 # to remove. Which processes keep a lock is decided by who inherits the descriptor:
 #   - gate slot (fd 9, scripts/gate): only the gate's own shell; the gate body runs with fd 9
-#     closed, so an orphaned cargo or test binary never keeps a slot (A7).
+#     closed, so an orphaned cargo or test binary never keeps a slot (A7). The body checks before
+#     each phase that the slot-holding shell is still alive and stops otherwise, so a killed
+#     holder does not leave the rest of the gate running unslotted.
 #   - gate-pr target lock (fd 8, scripts/gate-pr): the gate-pr shell and everything its gate
-#     starts, so a leftover process still writing the shared target keeps it (A2).
+#     starts, so a leftover process still writing the shared target keeps it (A2). This relies on
+#     the writers (cargo, rustc, test binaries) not closing inherited descriptors, which they don't.
+#
+# Lock files are named by physical paths (symlinks resolved, no trailing slash), so one directory
+# named two ways is one lock.
 #
 # Lock order (A9): target lock before slot. gate-pr takes the target lock, then its gate takes a
 # slot; nothing that holds a slot ever waits for a target lock. Known gap: a hand-run gate with
@@ -42,15 +48,28 @@ gate_validate_env() {
 }
 
 # gate_trylock <fd>: take an exclusive flock on the file open at <fd> without blocking.
-# 0 = this shell's descriptor now holds it, 1 = held elsewhere, 2 = error.
+# 0 = this shell's descriptor now holds it, 1 = held elsewhere (EWOULDBLOCK), anything else = an
+# error (2 with the OS message on stderr; 127 when perl is missing).
 gate_trylock() {
-  perl -e 'use Fcntl qw(:flock); open(my $f, ">&=", $ARGV[0]) or exit 2;
-    flock($f, LOCK_EX | LOCK_NB) or exit 1; exit 0' "$1"
+  perl -e 'use Fcntl qw(:flock);
+    open(my $f, ">&=", $ARGV[0]) or do { print STDERR "gate: cannot use fd $ARGV[0]: $!\n"; exit 2 };
+    flock($f, LOCK_EX | LOCK_NB) and exit 0;
+    exit 1 if $!{EWOULDBLOCK} || $!{EAGAIN};
+    print STDERR "gate: flock: $!\n"; exit 2' "$1"
 }
 
 gate_pid_alive() { [[ "$1" =~ ^[0-9]+$ ]] && kill -0 "$1" 2>/dev/null; }
 gate_now() { date '+%Y-%m-%dT%H:%M:%S'; }
-gate_poll_sleep() { sleep "${GATE_POLL_INTERVAL:-1}"; }
+# gate_poll_sleep [max]: sleep GATE_POLL_INTERVAL seconds (default 1), at most <max>.
+gate_poll_sleep() {
+  local p="${GATE_POLL_INTERVAL:-1}"
+  if [[ -n "${1:-}" ]] && awk -v p="$p" -v m="$1" 'BEGIN { exit !(p > m) }'; then p="$1"; fi
+  sleep "$p"
+}
+# gate_phys_dir <dir>: create <dir> if needed and print its physical absolute path.
+gate_phys_dir() { mkdir -p "$1" 2>/dev/null && (cd "$1" && pwd -P); }
+# The cargo target dir the gate builds in, as cargo picks it from the environment.
+gate_target_dir() { printf '%s\n' "${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-target}}"; }
 
 # ---------------------------------------------------------------------------------------------
 # Machine-wide gate slots (A4-A8)
@@ -58,6 +77,7 @@ gate_poll_sleep() { sleep "${GATE_POLL_INTERVAL:-1}"; }
 gate_slot_dir() { printf '%s\n' "${XDG_CACHE_HOME:-$HOME/.cache}/reasoning-cache/gate-slots"; }
 
 gate_slot_held=""   # file of the slot this shell holds
+gate_slot_owner=""  # pid of the shell holding the slot (checked by the gate body before each phase)
 gate_slot_busy=()   # slot files that were held elsewhere at the last attempt
 
 # One pass over the slots; on success fd 9 holds a slot and gate_slot_held names it.
@@ -70,7 +90,7 @@ gate_slot_try_once() {
     rc=0; gate_trylock 9 || rc=$?
     if ((rc == 0)); then gate_slot_held="$f"; return 0; fi
     exec 9>&-
-    ((rc == 1)) || { echo "gate: cannot lock $f (perl flock failed)" >&2; exit 1; }
+    ((rc == 1)) || { echo "gate: cannot lock $f (exit $rc)" >&2; exit 1; }
     gate_slot_busy+=("$f")
   done
   return 1
@@ -97,13 +117,12 @@ gate_slot_holders() {
 # already holds a slot in the same directory.
 gate_slot_acquire() {
   local level="$1" dir n start now next wait report
-  dir="$(gate_slot_dir)"
+  dir="$(gate_phys_dir "$(gate_slot_dir)")" || { echo "gate: cannot create $(gate_slot_dir)" >&2; exit 1; }
   n=$((10#${GATE_SLOTS:-2}))
   if [[ -n "${GATE_SLOT_HELD:-}" && "$GATE_SLOT_HELD" == "$dir" ]]; then
     echo "gate: an enclosing gate holds a slot in $dir; not taking another" >&2
     return 1
   fi
-  mkdir -p "$dir" || { echo "gate: cannot create $dir" >&2; exit 1; }
   wait="${GATE_SLOT_WAIT:-}"
   report=$((10#${GATE_REPORT_INTERVAL:-30}))
   start=$(date +%s); next=$start
@@ -124,16 +143,29 @@ gate_slot_acquire() {
       } >&2
       next=$((now + (report > 0 ? report : 1)))
     fi
-    gate_poll_sleep
+    # Never sleep past the GATE_SLOT_WAIT deadline.
+    if [[ -n "$wait" ]]; then gate_poll_sleep $((10#$wait - (now - start))); else gate_poll_sleep; fi
   done
   printf 'pid=%s level=%s start=%s worktree=%s\n' "$$" "$level" "$(gate_now)" "$(pwd -P)" >"$gate_slot_held"
+  gate_slot_owner=$$
   export GATE_SLOT_HELD="$dir"
 }
 
-# Clears this gate's record (the lock itself goes with the shell's fd 9).
+# Clears this gate's record (the lock itself goes with the shell's fd 9). Best-effort: it runs as
+# the EXIT trap, and failing to clear a record (slot dir removed meanwhile) must not change the
+# gate's exit status; a stale record is not listed once its pid is dead.
 gate_slot_release() {
-  [[ -n "$gate_slot_held" ]] && : >"$gate_slot_held"
+  if [[ -n "$gate_slot_held" ]]; then { : >"$gate_slot_held"; } 2>/dev/null || true; fi
   gate_slot_held=""
+}
+
+# gate_slot_owner_check <phase>: in the gate body, exit 1 before <phase> when the shell that holds
+# the slot is gone (kill -9): the rest of the gate would otherwise run without a slot.
+gate_slot_owner_check() {
+  [[ -z "$gate_slot_owner" ]] && return 0
+  gate_pid_alive "$gate_slot_owner" && return 0
+  echo "gate: the slot holder (pid $gate_slot_owner) is gone; stopping before: $1" >&2
+  exit 1
 }
 
 # A8: cap cargo build jobs, nextest threads and doctest threads at max(1, ncpu / GATE_SLOTS),
@@ -159,7 +191,7 @@ gate_disk_check() {
   min=$((10#${GATE_MIN_FREE_GB:-30}))
   while [[ ! -e "$probe" ]]; do probe="$(dirname "$probe")"; done
   probe="$(cd "$probe" 2>/dev/null && pwd -P || printf '%s' "$probe")"
-  kb="$(df -Pk "$probe" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+  kb="$(df -Pk "$probe" 2>/dev/null | awk 'NR == 2 { print $4 }')" || kb=""
   [[ "$kb" =~ ^[0-9]+$ ]] || { echo "gate: warning: cannot read the free space of $probe; not checked" >&2; return 0; }
   gb=$((kb / 1024 / 1024))
   if ((kb < min * 1024 * 1024)); then
@@ -176,21 +208,24 @@ EOF
 # ---------------------------------------------------------------------------------------------
 # gate-pr target lock (A1, A2)
 
-# gate_target_lock <target-dir> <pr>: block until fd 8 holds the exclusive lock of <target-dir>
-# (lock file <target-dir>.lock, next to the target so cleaning the target keeps it), then record
-# this run as the holder. Reports the holder when it starts waiting and every
-# GATE_REPORT_INTERVAL seconds. No time limit: the holder's gate (and its children) end.
+# gate_target_lock <target-dir> <pr>: create <target-dir>, set gate_target_path to its physical
+# path (build there: one dir named two ways is one lock), block until fd 8 holds the exclusive lock
+# <physical path>.lock (next to the target, so cleaning the target keeps it), then record this run
+# as the holder. Reports the holder when it starts waiting and every GATE_REPORT_INTERVAL seconds.
+# No time limit: the holder's gate (and its children) end.
+gate_target_path=""
 gate_target_lock() {
-  local target="${1%/}" pr="$2" lock rec pid state now next report
+  local target pr="$2" lock rec pid state now next report
+  target="$(gate_phys_dir "$1")" || { echo "gate-pr: cannot create $1" >&2; exit 1; }
+  gate_target_path="$target"
   lock="$target.lock"
-  mkdir -p "$(dirname "$lock")" || { echo "gate-pr: cannot create $(dirname "$lock")" >&2; exit 1; }
   exec 8>>"$lock" || { echo "gate-pr: cannot open $lock" >&2; exit 1; }
   report=$((10#${GATE_REPORT_INTERVAL:-30}))
   next=0
   while :; do
     local rc=0; gate_trylock 8 || rc=$?
     ((rc == 0)) && break
-    ((rc == 1)) || { echo "gate-pr: cannot lock $lock (perl flock failed)" >&2; exit 1; }
+    ((rc == 1)) || { echo "gate-pr: cannot lock $lock (exit $rc)" >&2; exit 1; }
     now=$(date +%s)
     if ((now >= next)); then
       rec="$(head -n 1 "$lock" 2>/dev/null || true)"
@@ -209,11 +244,15 @@ gate_target_lock() {
 # ---------------------------------------------------------------------------------------------
 # Pass stamp (B8): the rule shared by scripts/pre-push-gate and the SubagentStop hook (A11).
 
+# gate_stamp_file: where a passing gate test writes its stamp (scripts/gate) and the hooks read it.
+gate_stamp_file() { printf '%s/gate-stamp/test\n' "$(gate_target_dir)"; }
+
 # gate_stamp_matches [tree]: run in the repository root. 0 when <target>/gate-stamp/test equals
 # the stamp key of the working tree (scripts/gate --stamp-key) and, if <tree> is given, the
 # working tree is that tree.
 gate_stamp_matches() {
-  local f="${CARGO_TARGET_DIR:-target}/gate-stamp/test" key stamp
+  local f key stamp
+  f="$(gate_stamp_file)"
   [[ -f "$f" ]] || return 1
   key="$(scripts/gate --stamp-key 2>/dev/null)" || return 1
   stamp="$(cat "$f")"

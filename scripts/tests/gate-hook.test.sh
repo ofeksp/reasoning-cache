@@ -82,6 +82,14 @@ stamp
 set +e; scripts/pre-push-gate >"$t/pp.out" 2>&1; rc=$?; set -e
 [[ $rc == 0 && -z "$(builds)" ]] && grep -q skipping "$t/pp.out" && ok "pre-push: stamp skip still works" || bad "pre-push skip: exit $rc" "$t/pp.out"
 
+# --- A12: a stamp of a dirty working tree does not skip pushing HEAD (working tree != pushed tree).
+cp .gitignore "$t/gi.bak"; echo dirty >>.gitignore
+stamp; : >"$STUB_LOG"
+set +e; scripts/pre-push-gate >"$t/pp4.out" 2>&1; rc=$?; set -e
+[[ $rc == 0 ]] && ! grep -q skipping "$t/pp4.out" && grep -q "^nextest run" "$STUB_LOG" &&
+  ok "pre-push: stamp of a dirty tree does not skip the pushed commit" || bad "pre-push dirty-tree stamp skipped (exit $rc)" "$t/pp4.out"
+cp "$t/gi.bak" .gitignore
+
 # --- ...and otherwise runs gate test through the slot queue.
 rm -rf target/gate-stamp
 mkdir -p "$XDG_CACHE_HOME/reasoning-cache/gate-slots"

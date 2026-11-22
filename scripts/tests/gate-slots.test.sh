@@ -49,8 +49,20 @@ EOF
 printf '#!/bin/sh\necho "rustc 0.0.0 (stub)"\n' >"$t/bin/rustc"
 printf '#!/bin/sh\nexit 0\n' >"$t/bin/cargo-nextest"
 cp "$t/bin/cargo-nextest" "$t/bin/cargo-machete"
+cp "$t/bin/cargo-nextest" "$t/bin/cargo-deny"
+cp "$t/bin/cargo-nextest" "$t/bin/gitleaks"
 chmod +x "$t/bin"/*
+export REAL_DF="$(command -v df)" DF_LOG="$t/df.log"
 export PATH="$t/bin:$PATH"
+# use_df <recording|failing>: put a df stub on PATH (records its arguments, or fails); no_df removes it.
+use_df() {
+  case "$1" in
+    recording) printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"$DF_LOG"\nexec "$REAL_DF" "$@"\n' >"$t/bin/df" ;;
+    failing) printf '#!/bin/sh\necho "df: simulated failure" >&2\nexit 1\n' >"$t/bin/df" ;;
+  esac
+  chmod +x "$t/bin/df"; : >"$DF_LOG"
+}
+no_df() { rm -f "$t/bin/df"; }
 
 repo="$t/repo"
 mkdir -p "$repo/scripts"
@@ -69,7 +81,8 @@ waitfile() { local i=0; while [[ ! -e "$1" ]]; do sleep 0.05; i=$((i + 1)); ((i 
 # waitgrep <count> <pattern> <file>: wait up to 30 s until <pattern> occurs <count> times in <file>.
 waitgrep() {
   local i=0
-  while (($(grep -c -- "$2" "$3" 2>/dev/null || true) < $1)); do sleep 0.05; i=$((i + 1)); ((i < 600)) || return 1; done
+  local c
+  while c="$(grep -c -- "$2" "$3" 2>/dev/null)"; ((${c:-0} < $1)); do sleep 0.05; i=$((i + 1)); ((i < 600)) || return 1; done
 }
 alive() { kill -0 "$1" 2>/dev/null; }
 # start_holder <id> [env...]: a `gate test` that holds the slot until <id>.release exists. Sets $hpid.
@@ -147,6 +160,16 @@ run w5 env GATE_SLOT_WAIT=0 scripts/gate test
 s=$(date +%s); run w5b env GATE_SLOT_WAIT=1 scripts/gate test; e=$(($(date +%s) - s))
 [[ $rc != 0 ]] && ((e >= 1 && e <= 3)) && grep -qi busy "$t/w5b.out" && ok "GATE_SLOT_WAIT=1 gives up after ${e}s" || bad "GATE_SLOT_WAIT=1 (exit $rc, ${e}s)" "$t/w5b.out"
 
+# GATE_SLOT_WAIT is an upper bound even with a long poll interval (the sleep is clamped).
+s=$(date +%s); run w5c env GATE_SLOT_WAIT=1 GATE_POLL_INTERVAL=5 scripts/gate test; e=$(($(date +%s) - s))
+[[ $rc == 75 ]] && ((e <= 3)) && ok "GATE_SLOT_WAIT=1 with a 5 s poll gives up after ${e}s" || bad "GATE_SLOT_WAIT=1, 5 s poll (exit $rc, ${e}s)" "$t/w5c.out"
+
+# --- A4: full and live take a slot too (full is what merge-pr runs); the slot is held by h5.
+run fl1 env GATE_SLOT_WAIT=0 scripts/gate full
+[[ $rc == 75 ]] && grep -qi busy "$t/fl1.out" && ok "gate full queues for a slot" || bad "gate full did not queue (exit $rc)" "$t/fl1.out"
+run fl2 env GATE_SLOT_WAIT=0 ARC_LIVE=1 scripts/gate live
+[[ $rc == 75 ]] && grep -qi busy "$t/fl2.out" && ok "gate live queues for a slot" || bad "gate live did not queue (exit $rc)" "$t/fl2.out"
+
 # --- A4: fast, --stamp-key and CI never wait (the slot is still held by h5).
 run f1 env GATE_SLOT_WAIT=1 scripts/gate fast
 [[ $rc == 0 ]] && ok "gate fast does not wait for a slot" || bad "gate fast (exit $rc)" "$t/f1.out"
@@ -162,6 +185,14 @@ rm -f "$t/n1.rc"
 run n1 env STUB_NESTED="$t/n1.rc" scripts/gate test
 [[ $rc == 0 && "$(cat "$t/n1.rc" 2>/dev/null)" == 0 ]] && ok "nested gate (same slot dir, GATE_SLOTS=1) runs without waiting" ||
   bad "nested gate (outer $rc, nested $(cat "$t/n1.rc" 2>/dev/null))" "$t/n1.out" "$t/n1.rc.out"
+# The same slot dir named another way (trailing slash, symlinked cache) is the same dir.
+ln -s "$XDG_CACHE_HOME" "$t/cache-alias"
+for alias in "$XDG_CACHE_HOME/" "$t/cache-alias"; do
+  rm -f "$t/n3.rc"
+  run n3 env STUB_NESTED="$t/n3.rc" STUB_NESTED_CACHE="$alias" scripts/gate test
+  [[ $rc == 0 && "$(cat "$t/n3.rc" 2>/dev/null)" == 0 ]] && ok "nested gate, slot dir named via $alias: runs without waiting" ||
+    bad "nested gate via $alias (outer $rc, nested $(cat "$t/n3.rc" 2>/dev/null))" "$t/n3.out" "$t/n3.rc.out"
+done
 hold_raw "$t/other-cache/reasoning-cache/gate-slots/slot-1"
 run n2 env STUB_NESTED="$t/n2.rc" STUB_NESTED_CACHE="$t/other-cache" scripts/gate test
 [[ $rc == 0 && "$(cat "$t/n2.rc" 2>/dev/null)" != 0 ]] && grep -qi busy "$t/n2.rc.out" &&
@@ -182,6 +213,11 @@ grep -q "^nextest run.*|jobs=3|nt=5|rt=7$" "$STUB_LOG" && ok "preset cap values 
 : >"$STUB_LOG"
 run c3 env GATE_SLOTS=2 scripts/gate fast
 grep -q "^clippy.*|jobs=|" "$STUB_LOG" && ok "gate fast is not capped" || bad "gate fast capped" "$STUB_LOG"
+: >"$STUB_LOG"; run c4 env GATE_SLOTS=3 scripts/gate test
+w3=$((ncpu / 3)); ((w3 >= 1)) || w3=1
+grep -q "^nextest run.*|jobs=$w3|nt=$w3|" "$STUB_LOG" && ok "cap = $w3 with 3 slots" || bad "cap with 3 slots (want $w3)" "$STUB_LOG"
+: >"$STUB_LOG"; run c5 env GATE_SLOTS=64 scripts/gate test
+grep -q "^nextest run.*|jobs=1|nt=1|" "$STUB_LOG" && ok "cap floors at 1 (64 slots)" || bad "cap floor (64 slots)" "$STUB_LOG"
 
 # --- A10: disk floor refuses test before any cargo call; fast is not refused.
 : >"$STUB_LOG"
@@ -190,8 +226,49 @@ run d1 env GATE_MIN_FREE_GB=999999999 scripts/gate test
   grep -q gate-pr-target "$t/d1.out" && ok "disk floor refuses gate test before any cargo call (exit $rc)" || bad "disk floor (exit $rc)" "$t/d1.out" "$STUB_LOG"
 run d2 env GATE_MIN_FREE_GB=999999999 scripts/gate fast
 [[ $rc == 0 ]] && ok "disk floor does not apply to gate fast" || bad "disk floor on fast (exit $rc)" "$t/d2.out"
+use_df recording
 run d3 env GATE_MIN_FREE_GB=999999999 CARGO_TARGET_DIR="$t/no/such/dir" scripts/gate test
-[[ $rc != 0 ]] && grep -qF "$t" "$t/d3.out" && ok "disk floor checks the nearest existing parent of a missing target" || bad "missing target dir (exit $rc)" "$t/d3.out"
+[[ $rc != 0 ]] && [[ "$(cat "$DF_LOG")" == "-Pk $t" ]] && grep -q "holding $t " "$t/d3.out" &&
+  ok "disk floor checks the nearest existing parent of a missing target" || bad "missing target dir (exit $rc)" "$t/d3.out" "$DF_LOG"
+mkdir -p "$t/ctd-probe" "$t/cbtd-probe"
+use_df recording
+run d4 env GATE_MIN_FREE_GB=999999999 CARGO_TARGET_DIR="$t/ctd-probe/sub" CARGO_BUILD_TARGET_DIR="$t/cbtd-probe/sub" scripts/gate test
+[[ "$(cat "$DF_LOG")" == "-Pk $t/ctd-probe" ]] && grep -q "holding $t/ctd-probe " "$t/d4.out" &&
+  ok "disk floor probes CARGO_TARGET_DIR" || bad "disk floor probe path (CARGO_TARGET_DIR)" "$t/d4.out" "$DF_LOG"
+use_df recording
+run d5 env GATE_MIN_FREE_GB=999999999 CARGO_BUILD_TARGET_DIR="$t/cbtd-probe/sub" scripts/gate test
+[[ "$(cat "$DF_LOG")" == "-Pk $t/cbtd-probe" ]] && grep -q "holding $t/cbtd-probe " "$t/d5.out" &&
+  ok "disk floor probes CARGO_BUILD_TARGET_DIR when CARGO_TARGET_DIR is unset" || bad "disk floor probe path (CARGO_BUILD_TARGET_DIR)" "$t/d5.out" "$DF_LOG"
+use_df failing
+: >"$STUB_LOG"; run df1 env GATE_MIN_FREE_GB=30 scripts/gate test
+[[ $rc == 0 ]] && grep -q "cannot read the free space" "$t/df1.out" && grep -q "^nextest run" "$STUB_LOG" &&
+  ok "df failure: warns and runs (fail open)" || bad "df failure: exit $rc" "$t/df1.out"
+no_df
+
+# --- Releasing the slot record is best-effort: a passing gate whose slot dir vanished still passes.
+start_holder h9
+rm -rf "$slots"
+touch "$t/h9.release"
+set +e; wait "$hpid"; h=$?; set -e
+[[ $h == 0 ]] && grep -q PASS "$t/h9.out" && ok "a failed record clear does not fail a passing gate" || bad "record clear failure (exit $h)" "$t/h9.out"
+
+# --- kill -9 of the slot holder: the gate body stops before starting another phase.
+start_holder h8 STUB_LOG="$t/h8.log"
+killq "$hpid"; dead="$hpid"
+touch "$t/h8.release"
+i=0; while ! grep -q "slot holder" "$t/h8.out" && ! grep -q -- "--doc" "$t/h8.log" && ((i++ < 200)); do sleep 0.05; done
+sleep 0.3
+! grep -q -- "--doc" "$t/h8.log" && grep -q "slot holder (pid $dead)" "$t/h8.out" &&
+  ok "holder killed: the gate body starts no further phase" || bad "holder killed: body went on" "$t/h8.out" "$t/h8.log"
+
+# --- Only EWOULDBLOCK counts as busy: another flock error is an error, not contention.
+if ! perl -e 'use Fcntl qw(:flock); open(my $f, ">&=", 7) or exit 0; exit(flock($f, LOCK_EX | LOCK_NB) ? 0 : 1)' 7> >(cat >/dev/null); then
+  set +e; (. scripts/lib/gate-lib.sh; exec 7> >(cat >/dev/null); gate_trylock 7) >"$t/tl.out" 2>&1; rc=$?; set -e
+  [[ $rc == 2 ]] && grep -qi "not supported" "$t/tl.out" && ok "a non-EWOULDBLOCK flock error is an error (exit 2), with the OS message" ||
+    bad "flock error mapped to $rc" "$t/tl.out"
+else
+  echo "skip flock error case: flock on a pipe is supported here"
+fi
 
 # --- Malformed numbers are usage errors (exit 64).
 for v in GATE_SLOTS=0 GATE_SLOTS=65 GATE_SLOTS=x GATE_SLOTS=-1 GATE_SLOT_WAIT=x GATE_SLOT_WAIT=-1 GATE_SLOT_WAIT=1.5 \

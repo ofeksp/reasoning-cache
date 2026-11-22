@@ -45,16 +45,16 @@ if [[ "$level" == live && "${ARC_LIVE:-}" != "1" ]]; then
   echo "live gate spends real money: set ARC_LIVE=1 to confirm" >&2; exit 2
 fi
 
-step() { printf '\n\033[1;34m[gate:%s]\033[0m %s\n' "$level" "$*"; }
+step() { gate_slot_owner_check "$*"; printf '\n\033[1;34m[gate:%s]\033[0m %s\n' "$level" "$*"; }
 need() { command -v "$1" >/dev/null 2>&1 || { echo "missing tool: $1 (run scripts/bootstrap.sh)" >&2; exit 127; }; }
 
 guests=(--manifest-path guests/Cargo.toml)
 
-stamp_file="${CARGO_TARGET_DIR:-target}/gate-stamp/test"
+stamp_file="$(gate_stamp_file)"
 
 # Tree hash of the working tree (tracked + untracked, minus ignored files), via a throwaway
 # index so the real index is untouched; plus the toolchain and RUSTFLAGS. Ignored files
-# (`models/`, `.env`) are not part of the key. Shared with scripts/pre-push-gate.
+# (`models/`, `.env`) are not part of the key. Read by gate_stamp_matches (scripts/lib/gate-lib.sh).
 stamp_key() {
   local tmp tree
   tmp="$(mktemp "${TMPDIR:-/tmp}/gate-index.XXXXXX")"
@@ -144,9 +144,10 @@ if gate_slot_acquire "$level"; then
   trap gate_slot_release EXIT
 fi
 gate_slot_cap
-gate_disk_check "${CARGO_TARGET_DIR:-target}"
+gate_disk_check "$(gate_target_dir)"
 # The levels run in a subshell with fd 9 closed: only this shell holds the slot, so a process the
-# gate started that outlives it (orphaned cargo or test binary) does not keep it (A7).
+# gate started that outlives it (orphaned cargo or test binary) does not keep it (A7). Each phase
+# (step) first checks that this shell is still alive (gate_slot_owner_check).
 set +e
 (set -e; run_levels) 9>&-
 rc=$?
