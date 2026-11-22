@@ -9,10 +9,14 @@
 # the lock (a second run waits; a held lock times out), a stray process of the gate not keeping
 # the lock, stopping the VM only if this run started it (also after a failed start or with an
 # unreachable guest, not while another run holds the lock), the final line on setup failure and
-# interrupt, and argument validation.
+# interrupt, the disk floor (GATE_LINUX_MIN_FREE_GB) reaching the guest's gate, and argument
+# validation.
 #
 # Usage: scripts/test-gate-linux   (exit 0 if every case passes)
 set -uo pipefail
+# Under a git hook git exports GIT_DIR etc.; clear them so the throwaway repos below (and the
+# gate-linux runs on them) are the ones git acts on, never the invoking repository (A14).
+unset $(git rev-parse --local-env-vars)
 
 gate_linux="$(cd "$(dirname "$0")" && pwd)/gate-linux"
 root="$(mktemp -d "${TMPDIR:-/tmp}/test-gate-linux.XXXXXX")"
@@ -39,6 +43,8 @@ case "$1" in
     while [[ "$1" != -- ]]; do shift; done
     shift
     [[ "$(state)" == Running && "${FAKE_SHELL:-ok}" == ok ]] || exit 255
+    # Like the real limactl shell, the host's environment does not reach the guest's gate.
+    unset GATE_MIN_FREE_GB
     cd / && HOME="$FAKE_HOME" PATH="$FAKE_GUESTBIN:$PATH" exec "$@" ;;
   *) exit 2 ;;
 esac
@@ -89,6 +95,7 @@ repo="$root/repo"
 mkdir -p "$repo/scripts"
 cat >"$repo/scripts/gate" <<'EOF'
 #!/usr/bin/env bash
+echo "${GATE_MIN_FREE_GB-unset}" >"$FAKE_DIR/gate-min-free"
 echo "$1" >"$FAKE_DIR/gate-level"
 case "${FAKE_GATE:-pass}" in
   pass) exit 0 ;;
@@ -213,6 +220,30 @@ check "stop: failed start still stops" logged stop
 stopped
 check "stop: unreachable guest is FAIL" run 255 "FAIL" FAKE_SHELL=unreachable GATE_LINUX_CHECKOUT='~/src/rc'
 check "stop: unreachable guest still stops" eval 'logged start && logged stop'
+
+# The disk floor reaches the guest's gate (A15).
+running
+minfree() { [[ "$(cat "$fake/gate-min-free" 2>/dev/null)" == "$1" ]]; }
+rm -f "$fake/gate-min-free"
+check "disk floor: default run passes" run 0 "PASS" GATE_LINUX_CHECKOUT='~/src/rc'
+check "disk floor: default 5 reaches the gate" minfree 5
+rm -f "$fake/gate-min-free"
+check "disk floor: host GATE_MIN_FREE_GB is not used" run 0 "PASS" GATE_LINUX_CHECKOUT='~/src/rc' GATE_MIN_FREE_GB=30
+check "disk floor: still the default 5" minfree 5
+rm -f "$fake/gate-min-free"
+check "disk floor: override run passes" run 0 "PASS" GATE_LINUX_CHECKOUT='~/src/rc' GATE_LINUX_MIN_FREE_GB=12
+check "disk floor: override 12 reaches the gate" minfree 12
+rm -f "$fake/gate-min-free"
+check "disk floor: 0 run passes" run 0 "PASS" GATE_LINUX_CHECKOUT='~/src/rc' GATE_LINUX_MIN_FREE_GB=0
+check "disk floor: 0 reaches the gate" minfree 0
+# Same validation as the host gate's GATE_MIN_FREE_GB (shared gate_check_uint): up to 9 digits.
+check "disk floor: 9 digits run passes" run 0 "PASS" GATE_LINUX_CHECKOUT='~/src/rc' GATE_LINUX_MIN_FREE_GB=123456789
+check "disk floor: 9 digits reach the gate" minfree 123456789
+for bad in -1 abc 1.5 " 5" 1234567890; do
+  rm -f "$log" "$fake/gate-min-free"
+  check "disk floor: malformed '$bad' exits 64" run 64 "GATE_LINUX_MIN_FREE_GB" GATE_LINUX_CHECKOUT='~/src/rc' GATE_LINUX_MIN_FREE_GB="$bad"
+  check "disk floor: malformed '$bad' touches no VM" eval '! logged shell && ! logged copy && [[ ! -e "$fake/gate-min-free" ]]'
+done
 
 # An interrupted run says so on its last line.
 running
