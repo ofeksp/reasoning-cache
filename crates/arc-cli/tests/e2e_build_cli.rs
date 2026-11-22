@@ -1,0 +1,597 @@
+//! `arc build` through the binary (M4/06b, D53). Every run gets a `0700` temp `HOME`,
+//! `XDG_STATE_HOME` and `XDG_DATA_HOME` (so the store key, the default store and the ledger never
+//! touch the user's state dir), the real `CARGO_HOME` and `RUSTUP_HOME` (guest builds copy the
+//! registry and resolve the pinned toolchain from them), `PATH`, and nothing else: no `ARC_LIVE`,
+//! `ANTHROPIC_API_KEY`, `ARC_BUDGET_USD` or model overrides. No test calls the network: the only
+//! successful build is replayed from fixtures this test writes from a scripted fake run.
+//! Test binaries named `e2e*` run in `scripts/gate full` (see docs/ORCHESTRATION.md).
+
+// A test binary: its helpers may unwrap and panic.
+#![allow(clippy::unwrap_used, clippy::panic, clippy::too_many_lines)]
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use arc_build::{CacheStore, LOCK_FILE, LoadEnv, RootTexts, StoreKey, build_cache};
+use arc_embed::{EMBEDDING_DIM, Embedder, FakeEmbedder};
+use arc_host::{Executor, FunctionBuildConfig, HostConfig, SourceGate};
+use arc_llm::replay::{FIXTURE_VERSION, Fixture};
+use arc_llm::{FakeTransport, LlmClient, RoleConfigs};
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+
+const ROOT_RS: &str = include_str!("data/root.rs");
+const ROOT: &str =
+    "compute the total picked when the afternoon amount is a fraction of the morning amount";
+const MORNING: &str = "apples picked in the morning";
+const FRACTION: &str = "fraction picked in the afternoon relative to the morning";
+const TOTAL: &str = "total apples picked";
+const QUERY: &str = "Maya picks 24 apples in the morning and 0.5 times as many in the \
+                     afternoon. How many apples does she pick in total?";
+const TEMPLATE: &str = "Maya picks {{1}} apples in the morning and {{2}} times as many in the \
+                        afternoon. How many apples does she pick in total?";
+const TRANSCRIPT: &str = "In the afternoon she picks 24 * 0.5 = 12 apples. In total she picks \
+                          24 + 12 = 36 apples. The answer is 36.";
+const GOLDEN: &str = "36";
+const PASS: &str = r#"{"pass": true, "critiques": []}"#;
+/// `BuilderConfig::default().max_query_bytes`.
+const QUERY_CAP: usize = 32 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(150);
+
+/// A temp directory only its owner can use, whatever the umask.
+fn private_tempdir() -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    builder.permissions(std::fs::Permissions::from_mode(0o700));
+    builder.tempdir().unwrap()
+}
+
+fn real_home() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap())
+}
+
+fn real_var(name: &str, default: &str) -> PathBuf {
+    std::env::var_os(name)
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| real_home().join(default), PathBuf::from)
+}
+
+/// A private `HOME` and the three input files.
+struct Sandbox {
+    home: tempfile::TempDir,
+    files: tempfile::TempDir,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let files = private_tempdir();
+        for (name, text) in [
+            ("query", QUERY),
+            ("transcript", TRANSCRIPT),
+            ("golden", GOLDEN),
+        ] {
+            std::fs::write(files.path().join(name), text).unwrap();
+        }
+        Self {
+            home: private_tempdir(),
+            files,
+        }
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.files.path().join(name)
+    }
+
+    /// An empty `0700` directory under the files dir (a replay dir without fixtures, a store).
+    fn dir(&self, name: &str) -> PathBuf {
+        let dir = self.file(name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    /// `<state dir>` as `dirs` resolves it under this `HOME` (macOS has no state dir).
+    fn state_base(&self) -> PathBuf {
+        if cfg!(target_os = "macos") {
+            self.home.path().join("Library/Application Support")
+        } else {
+            self.home.path().join("state")
+        }
+    }
+
+    fn arc(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_arc"));
+        cmd.env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", self.home.path())
+            .env("XDG_STATE_HOME", self.home.path().join("state"))
+            .env("XDG_DATA_HOME", self.home.path().join("data"))
+            .env("CARGO_HOME", real_var("CARGO_HOME", ".cargo"))
+            .env("RUSTUP_HOME", real_var("RUSTUP_HOME", ".rustup"))
+            .env_remove("ARC_LIVE")
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("ARC_BUDGET_USD")
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    /// `arc build` on the three files plus `extra`.
+    fn build(&self, extra: &[&OsStr]) -> Output {
+        let mut cmd = self.arc();
+        cmd.arg("build");
+        for name in ["query", "transcript", "golden"] {
+            cmd.arg(format!("--{name}")).arg(self.file(name));
+        }
+        run(cmd.args(extra))
+    }
+
+    /// Every path under `HOME` (none: no store, no key, no ledger was created).
+    fn home_entries(&self) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut stack = vec![self.home.path().to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path.clone());
+                }
+                found.push(path);
+            }
+        }
+        found
+    }
+}
+
+/// Runs `cmd` with piped output; kills it and fails after [`TIMEOUT`] (a blocked open must not
+/// hang the suite).
+fn run(cmd: &mut Command) -> Output {
+    let child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(child.wait_with_output()));
+    if let Ok(output) = rx.recv_timeout(TIMEOUT) {
+        output.unwrap()
+    } else {
+        Command::new("kill")
+            .arg("-9")
+            .arg(pid.to_string())
+            .status()
+            .ok();
+        panic!("arc did not finish within {TIMEOUT:?}");
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+fn os(s: &str) -> &OsStr {
+    OsStr::new(s)
+}
+
+#[track_caller]
+fn assert_fails_with(output: &Output, needles: &[&str]) {
+    let stderr = text(&output.stderr);
+    assert!(!output.status.success(), "unexpected success: {stderr}");
+    for needle in needles {
+        assert!(stderr.contains(needle), "{needle:?} not in: {stderr}");
+    }
+}
+
+fn reply(text: &str) -> String {
+    json!({
+        "id": "msg_test", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+        "content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
+        "usage": {"input_tokens": 100, "output_tokens": 50},
+    })
+    .to_string()
+}
+
+/// B's Phases 1–4 and source of a one-function build, J on the Phase 5 run and Stage 1, then
+/// T and J per Stage 2 round (3, the default).
+fn script() -> Vec<String> {
+    let param = |description: &str, value: Value, example: &str| {
+        json!({"description": description, "value": value, "format_example": example,
+               "valid_range": "a non-negative number"})
+    };
+    let mut replies = vec![
+        json!({"input": QUERY, "expected_output": GOLDEN}).to_string(),
+        json!({"operations": [{"id": "o1", "description": "add the morning and afternoon apples",
+                               "inputs": [MORNING, FRACTION], "children": [], "reusable": false}]})
+        .to_string(),
+        json!({"template": TEMPLATE,
+               "parameters": [param(MORNING, json!(24), "3"), param(FRACTION, json!(0.5), "0.5")]})
+        .to_string(),
+        json!({
+            "functions": [{"id": "total", "description": ROOT, "inputs": [MORNING, FRACTION],
+                           "outputs": [TOTAL], "calls": []}],
+            "order": ["total"], "root": "total",
+        })
+        .to_string(),
+        json!({ "source": ROOT_RS }).to_string(),
+        PASS.to_owned(),
+        PASS.to_owned(),
+    ];
+    for _ in 0..3 {
+        replies.push(json!({"parameters": {MORNING: 24, FRACTION: 0.5}}).to_string());
+        replies.push(PASS.to_owned());
+    }
+    replies
+}
+
+/// The replay fixtures of the build `arc build` makes: the same build environment
+/// (`arc_cli::build_env`) on a scripted fake, its requests paired with the scripted bodies.
+/// Only the candidate build directories differ (warm, shared), which no request carries.
+fn write_fixtures(dir: &Path) {
+    let scratch = private_tempdir();
+    let store = scratch.path().join("store");
+    let fake = Arc::new(FakeTransport::new());
+    let replies: Vec<String> = script().iter().map(|r| reply(r)).collect();
+    for r in &replies {
+        fake.push_raw(r.clone());
+    }
+    let client = Arc::new(LlmClient::fake(RoleConfigs::defaults(), Arc::clone(&fake)));
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut function_build = FunctionBuildConfig::new(&store);
+    function_build.target_dir = root.join("target/arc-cli-fn");
+    function_build.work_dir = root.join("target/guests-fn-work");
+    function_build.target_per_source = false;
+    function_build.registry_source = real_var("CARGO_HOME", ".cargo");
+    let env = arc_cli::build_env(client, function_build, false).unwrap();
+    let texts = RootTexts {
+        query: QUERY,
+        transcript: TRANSCRIPT,
+        golden: GOLDEN,
+    };
+    let key = StoreKey::at(&scratch.path().join("key/store.key")).unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime
+        .block_on(build_cache(texts, &store, key, &env))
+        .unwrap_or_else(|e| panic!("fixture build failed: {e}"));
+    let requests = fake.requests();
+    assert_eq!(requests.len(), replies.len());
+    let mut fixtures = BTreeMap::new();
+    for (request, body) in requests.iter().zip(replies) {
+        let fixture = Fixture {
+            v: FIXTURE_VERSION,
+            request: serde_json::to_value(request).unwrap(),
+            status: 200,
+            body,
+        };
+        if let Some(previous) = fixtures.insert(fixture.key(), fixture.clone()) {
+            assert_eq!(previous.body, fixture.body, "one request, two replies");
+        }
+    }
+    for (key, fixture) in fixtures {
+        let path = dir.join(format!("{key}.json"));
+        std::fs::write(path, serde_json::to_string(&fixture).unwrap()).unwrap();
+    }
+}
+
+/// C1: a replayed build exits 0, prints the store, both entry keys, the function, attempts and
+/// spent, and the store it names loads with this user's key.
+#[test]
+fn c1_a_replayed_build_prints_its_outcome_and_the_store_loads() {
+    let sandbox = Sandbox::new();
+    let fixtures = sandbox.dir("fixtures");
+    write_fixtures(&fixtures);
+    let store = sandbox.file("store");
+    let output = sandbox.build(&[
+        os("--replay"),
+        fixtures.as_os_str(),
+        os("--store"),
+        store.as_os_str(),
+    ]);
+    let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains(arc_cli::EMBEDDER_NOTICE), "{stderr}");
+    let store_line = format!("store: {}", store.display());
+    for line in [
+        store_line.as_str(),
+        &format!("entry key: {TEMPLATE}"),
+        &format!("entry key: {QUERY}"),
+        &format!("function: {ROOT}"),
+        "attempts: 1",
+    ] {
+        assert!(
+            stdout.lines().any(|l| l == line),
+            "{line:?} not in: {stdout}"
+        );
+    }
+    let spent = stdout.lines().find(|l| l.starts_with("spent: $")).unwrap();
+    assert_ne!(spent, "spent: $0.000000 (bundled prices)", "{stdout}");
+
+    let key_path = sandbox.state_base().join("reasoning-cache/store.key");
+    assert!(key_path.is_file(), "no key at {}", key_path.display());
+    let load_env = LoadEnv {
+        executor: Arc::new(Executor::new(&HostConfig::default()).unwrap()),
+        gate: Arc::new(SourceGate::default()),
+        config: Arc::new(arc_build::BuilderConfig::default()),
+        embedder: Arc::new(FakeEmbedder::new(EMBEDDING_DIM).unwrap()) as Arc<dyn Embedder>,
+        entry_min_score: 0.5,
+    };
+    let loaded = CacheStore::new(&store, StoreKey::at(&key_path).unwrap())
+        .load(&load_env)
+        .unwrap_or_else(|e| panic!("load failed: {e}"));
+    assert!(loaded.library.registry().get_exact(ROOT).is_some());
+}
+
+/// C2: without `--replay` and without `ARC_LIVE=1` the live gate refuses before anything is
+/// sent or created.
+#[test]
+fn c2_a_live_build_without_arc_live_is_refused() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.build(&[]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_fails_with(
+        &output,
+        &[
+            "ARC_LIVE=1",
+            "ANTHROPIC_API_KEY",
+            "ARC_BUDGET_USD",
+            "--replay",
+        ],
+    );
+    assert!(
+        sandbox.home_entries().is_empty(),
+        "{:?}",
+        sandbox.home_entries()
+    );
+}
+
+/// C3: bad inputs and bad arguments are refused, naming the problem, before any client, store
+/// directory or key file exists.
+#[test]
+fn c3_bad_inputs_and_arguments_are_refused_first() {
+    let sandbox = Sandbox::new();
+    let replay = sandbox.dir("replay");
+    let dir = sandbox.dir("a-directory");
+    let fifo = sandbox.file("fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    // One byte over each input's own cap.
+    let caps = arc_build::BuilderConfig::default();
+    let over = |name: &str, cap: usize| {
+        let path = sandbox.file(name);
+        std::fs::write(&path, "a".repeat(cap + 1)).unwrap();
+        path
+    };
+    let big = over("big", caps.max_query_bytes);
+    let big_transcript = over("big-transcript", caps.max_transcript_bytes);
+    let big_golden = over("big-golden", caps.max_text_bytes);
+    let transcript_cap = format!("larger than its cap of {} bytes", caps.max_transcript_bytes);
+    let golden_cap = format!("larger than its cap of {} bytes", caps.max_text_bytes);
+    let latin1 = sandbox.file("latin1");
+    std::fs::write(&latin1, b"caf\xe9").unwrap();
+    let missing = sandbox.file("missing");
+
+    // (flag replaced, value, expected message parts)
+    let file_cases: [(&str, &Path, &[&str]); 7] = [
+        (
+            "--transcript",
+            &big_transcript,
+            &["--transcript", &transcript_cap],
+        ),
+        ("--golden", &big_golden, &["--golden", &golden_cap]),
+        ("--query", &missing, &["--query", "cannot open"]),
+        (
+            "--transcript",
+            &dir,
+            &["--transcript", "directory, not a regular file"],
+        ),
+        ("--golden", &fifo, &["--golden", "FIFO, not a regular file"]),
+        (
+            "--query",
+            &big,
+            &["--query", "larger than its cap of 32768 bytes"],
+        ),
+        (
+            "--transcript",
+            &latin1,
+            &["--transcript", "not valid UTF-8"],
+        ),
+    ];
+    for (flag, path, needles) in file_cases {
+        let mut cmd = sandbox.arc();
+        cmd.arg("build");
+        for name in ["--query", "--transcript", "--golden"] {
+            let value = if name == flag {
+                path.to_path_buf()
+            } else {
+                sandbox.file(&name[2..])
+            };
+            cmd.arg(name).arg(value);
+        }
+        let output = run(cmd.args([os("--replay"), replay.as_os_str()]));
+        assert_eq!(output.status.code(), Some(1), "{flag} {}", path.display());
+        assert_fails_with(&output, needles);
+    }
+
+    let output = sandbox.build(&[os("--replay"), big.as_os_str()]);
+    assert_fails_with(&output, &["--replay", "not a directory"]);
+    let output = sandbox.build(&[os("--bogus")]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_fails_with(&output, &["unknown flag --bogus", "usage:"]);
+    let output = run(sandbox
+        .arc()
+        .args(["build", "--query", "q", "--transcript", "t"]));
+    assert_eq!(output.status.code(), Some(2));
+    assert_fails_with(&output, &["missing --golden FILE"]);
+    let output = run(sandbox.arc().arg("frobnicate"));
+    assert_eq!(output.status.code(), Some(2));
+    assert_fails_with(&output, &["unknown subcommand frobnicate"]);
+
+    assert!(
+        sandbox.home_entries().is_empty(),
+        "{:?}",
+        sandbox.home_entries()
+    );
+}
+
+/// C3 (a file exactly at its cap passes the reader) and C4 (a replay miss is reported, with no
+/// live fallback).
+#[test]
+fn c4_a_replay_miss_is_reported_and_a_query_at_its_cap_is_read() {
+    let sandbox = Sandbox::new();
+    std::fs::write(sandbox.file("query"), "a".repeat(QUERY_CAP)).unwrap();
+    let replay = sandbox.dir("replay");
+    let store = sandbox.file("store");
+    let output = sandbox.build(&[
+        os("--replay"),
+        replay.as_os_str(),
+        os("--store"),
+        store.as_os_str(),
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_fails_with(&output, &["no recorded response for request key"]);
+    assert_eq!(text(&output.stdout), "");
+    assert!(!store.join("manifest.json").exists());
+}
+
+/// C5: a store that already holds a manifest is refused, named, with the way to proceed; its
+/// manifest and components are unchanged and nothing is added but the lock file.
+#[test]
+fn c5_an_existing_store_is_refused_and_left_unchanged() {
+    let sandbox = Sandbox::new();
+    let replay = sandbox.dir("replay");
+    let store = sandbox.dir("store");
+    std::fs::write(store.join("manifest.json"), "{\"not\": \"touched\"}").unwrap();
+    std::fs::write(store.join(format!("{}.wasm", "a".repeat(64))), b"\0asm").unwrap();
+    let snapshot = |dir: &Path| -> BTreeMap<String, Vec<u8>> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_name() != LOCK_FILE)
+            .map(|e| {
+                (
+                    e.file_name().into_string().unwrap(),
+                    std::fs::read(e.path()).unwrap(),
+                )
+            })
+            .collect()
+    };
+    let before = snapshot(&store);
+    let output = sandbox.build(&[
+        os("--replay"),
+        replay.as_os_str(),
+        os("--store"),
+        store.as_os_str(),
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    let named = format!("{} already holds a cache manifest", store.display());
+    let remove = format!("or remove {} to rebuild it", store.display());
+    assert_fails_with(&output, &[&named, "pass another --store DIR", &remove]);
+    assert_eq!(snapshot(&store), before);
+}
+
+fn building_into(output: &Output) -> PathBuf {
+    let stderr = text(&output.stderr);
+    let line = stderr
+        .lines()
+        .find_map(|l| l.strip_prefix("building into "))
+        .unwrap_or_else(|| panic!("no store line in: {stderr}"));
+    PathBuf::from(line)
+}
+
+/// C6: the default store is `<state dir>/reasoning-cache/caches/<16 hex of sha256(query)>`:
+/// the same for the same query, another for another query.
+#[test]
+fn c6_the_default_store_depends_only_on_the_query() {
+    let sandbox = Sandbox::new();
+    let replay = sandbox.dir("replay");
+    let expected = |query: &str| {
+        let digest = hex::encode(Sha256::digest(query.as_bytes()));
+        sandbox
+            .state_base()
+            .join("reasoning-cache/caches")
+            .join(&digest[..16])
+    };
+    let first = sandbox.build(&[os("--replay"), replay.as_os_str()]);
+    assert_fails_with(&first, &["no recorded response"]);
+    assert_eq!(building_into(&first), expected(QUERY));
+    assert!(expected(QUERY).is_dir());
+
+    std::fs::write(sandbox.file("transcript"), "another transcript").unwrap();
+    let second = sandbox.build(&[os("--replay"), replay.as_os_str()]);
+    assert_eq!(building_into(&second), expected(QUERY));
+
+    std::fs::write(sandbox.file("query"), "another query").unwrap();
+    let third = sandbox.build(&[os("--replay"), replay.as_os_str()]);
+    assert_eq!(building_into(&third), expected("another query"));
+    assert!(expected("another query").is_dir());
+    assert_ne!(expected(QUERY), expected("another query"));
+}
+
+/// E1: control and format characters in printed paths are escaped (the store path and an input
+/// path), never printed raw.
+#[test]
+fn e1_control_characters_in_printed_paths_are_escaped() {
+    let sandbox = Sandbox::new();
+    let replay = sandbox.dir("replay");
+    let evil = "s\u{1b}[31m\u{7f}\u{85}\u{2028}\u{202e}t";
+    let escaped = "s\\u{1b}[31m\\u{7f}\\u{85}\\u{2028}\\u{202e}t";
+    let raw = |output: &Output| {
+        let all = format!("{}{}", text(&output.stdout), text(&output.stderr));
+        all.chars()
+            .any(|c| (c.is_control() && c != '\n') || matches!(c, '\u{2028}' | '\u{202e}'))
+    };
+
+    let store = sandbox.file(evil);
+    let output = sandbox.build(&[
+        os("--replay"),
+        replay.as_os_str(),
+        os("--store"),
+        store.as_os_str(),
+    ]);
+    let shown = format!("building into {}", sandbox.file(escaped).display());
+    assert_fails_with(&output, &[&shown]);
+    assert!(!raw(&output), "{:?}", text(&output.stderr));
+
+    let output = run(sandbox.arc().args([
+        os("build"),
+        os("--query"),
+        sandbox.file(evil).join("q").as_os_str(),
+        os("--transcript"),
+        os("t"),
+        os("--golden"),
+        os("g"),
+    ]));
+    assert_fails_with(
+        &output,
+        &[&format!(
+            "--query {}",
+            sandbox.file(escaped).join("q").display()
+        )],
+    );
+    assert!(!raw(&output), "{:?}", text(&output.stderr));
+}
+
+/// D53 e: `arc build --help` says the embedder is a fake and the loader re-embeds.
+#[test]
+fn build_help_explains_the_fake_embedder() {
+    let sandbox = Sandbox::new();
+    let output = run(sandbox.arc().args(["build", "--help"]));
+    assert!(output.status.success());
+    let stdout = text(&output.stdout);
+    assert!(
+        stdout.contains("fake embedder") && stdout.contains("re-embeds"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("ARC_LIVE=1"), "{stdout}");
+}

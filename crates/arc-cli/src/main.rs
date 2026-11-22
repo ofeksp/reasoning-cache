@@ -1,11 +1,9 @@
-//! `arc`: CPU-ARC demo CLI. Currently just prints the resolved role/model table.
+//! `arc`: CPU-ARC demo CLI. The logic lives in the `arc_cli` library; see [`arc_cli::run`].
 
-use arc_llm::Role;
+use std::process::ExitCode;
 
-fn main() {
-    println!("CPU-ARC demo: model roles");
-    for role in Role::ALL {
-        let model = role.resolve_model(|k| std::env::var(k).ok());
-        println!("  {role} ({role:?}): {model}");
-    }
+fn main() -> ExitCode {
+    arc_cli::run(std::env::args_os().skip(1).collect(), &|k| {
+        std::env::var(k).ok()
+    })
 }
