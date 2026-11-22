@@ -630,3 +630,40 @@ fn deeply_nested_root_value_is_refused_by_a_guest_load() {
         }
     });
 }
+
+// reviewer-tests (PR #96 round 2)
+#[test]
+fn reviewer_borrowed_value_depth_boundary() {
+    // `load`, `outputs.get` and `outputs.to-json` return a value nested exactly
+    // `max_json_depth` deep and refuse one level more (the value itself is level 1; inside
+    // `to-json`'s object it is level 2).
+    let mut config = HostConfig::default();
+    config.max_json_depth = 3;
+    let mut s = test_state(&config);
+    s.ctx.store("depth three", deep(3)).unwrap();
+    s.ctx.store("depth four", deep(4)).unwrap();
+    let hit = Host::load(&mut s, "depth three".into())
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.value, "[[[null]]]");
+    assert!(limit(&Host::load(&mut s, "depth four".into()).unwrap()));
+    let written = outputs(&[("two", deep(2)), ("three", deep(3))]);
+    let layer = Layer::from_map(s.ctx.embedder().as_ref(), &written).unwrap();
+    let rep = s.push_outputs(layer).unwrap();
+    assert_eq!(
+        HostOutputs::get(&mut s, handle(rep), "three".into())
+            .unwrap()
+            .unwrap()
+            .as_deref(),
+        Some("[[[null]]]")
+    );
+    assert!(limit(&HostOutputs::to_json(&mut s, handle(rep)).unwrap()));
+    let ok = outputs(&[("two", deep(2))]);
+    let layer = Layer::from_map(s.ctx.embedder().as_ref(), &ok).unwrap();
+    let rep = s.push_outputs(layer).unwrap();
+    assert_eq!(
+        HostOutputs::to_json(&mut s, handle(rep)).unwrap().unwrap(),
+        r#"{"two":[[null]]}"#
+    );
+}
