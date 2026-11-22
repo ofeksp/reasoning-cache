@@ -2381,3 +2381,55 @@ async fn key_free_undecodable_body_is_kept() {
     };
     assert_eq!(kept, &body);
 }
+
+// ---- PR #95 round 2 ----
+
+/// Kills deleting the replay client's no-op sleep or its `probe_timer: false`: a replay
+/// client retries a recorded 429 + retry-after on a runtime without a timer, never sleeping.
+#[test]
+fn replay_honours_retry_after_without_a_timer() {
+    use crate::replay::{Fixture, Recorded, request_key};
+    let dir = crate::test_util::private_tempdir();
+    let r = req(Role::Target);
+    let fx = Fixture {
+        v: 2,
+        request: serde_json::to_value(&r).unwrap(),
+        responses: vec![
+            Recorded {
+                status: 429,
+                body: api_error("rate_limit_error").to_string(),
+                retry_after: Some(30),
+            },
+            Recorded {
+                status: 200,
+                body: ok_body(HAIKU).to_string(),
+                retry_after: None,
+            },
+        ],
+    };
+    let key = request_key(&r).unwrap();
+    let text = serde_json::to_string(&fx).unwrap();
+    std::fs::write(dir.path().join(format!("{key}.json")), text).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let replay = LlmClient::replay(RoleConfigs::defaults(), dir.path());
+    let resp = rt.block_on(replay.complete(Role::Target, r)).unwrap();
+    assert_eq!(resp.model, HAIKU);
+}
+
+/// Kills the ledger scrub guard to `true`: a key-free served model id keeps its case.
+#[tokio::test]
+async fn key_free_model_keeps_its_case_in_the_ledger() {
+    let model = "Mixed-Case-Model";
+    let body = response(
+        model,
+        "end_turn",
+        &json!({"input_tokens": 10, "output_tokens": 5}),
+    );
+    let server = server_answering(ResponseTemplate::new(200).set_body_json(&body)).await;
+    let (_d, path) = ledger();
+    let (client, _) = live(&server.uri(), roomy(&path));
+    let _ = client.complete(Role::Target, req(Role::Target)).await;
+    assert_eq!(lines(&path)[1]["model"], json!(model));
+}

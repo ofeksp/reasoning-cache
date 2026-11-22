@@ -1185,3 +1185,113 @@ fn deep_string_embedded_json_is_still_recorded() {
     assert_eq!(errors, [], "deep nesting");
     assert!(written);
 }
+
+// ---- PR #95 round 2 ----
+
+/// tests m1: embedded text that starts as JSON but breaks before a member holding an
+/// escaped secret; security i1: an escaped secret in prose. Both are caught by the lenient
+/// unescaped view, and neither code nor LaTeX with backslashes is refused.
+#[test]
+fn escaped_secret_in_broken_json_or_prose_is_caught() {
+    let enc = escaped_secret();
+    let bs = char::from(0x5c_u8);
+    let marker = format!("key sk{bs}u002dant{bs}u002dapi03-abc");
+    for (name, text) in [
+        (
+            "broken embedded JSON",
+            format!(r#"{{"a": tru, "k": "{enc}"}}"#),
+        ),
+        ("prose", format!(r#"the value is "{enc}" as asked"#)),
+        ("marker in prose", marker),
+        (
+            "surrogate pair before it",
+            format!("{bs}ud83d{bs}ude00 then {enc}"),
+        ),
+    ] {
+        let (errors, written, latched) = record_one(&ok_body(&text), SECRET);
+        assert!(!written, "{name}: written");
+        assert!(
+            matches!(errors.as_slice(), [RecordError::SecretDetected { .. }]),
+            "{name}: {errors:?}"
+        );
+        assert!(latched, "{name}");
+        // The kept-body check looks for the configured key only, not the markers.
+        let has_key = name != "marker in prose";
+        assert_eq!(
+            may_contain(&ok_body(&text), SECRET),
+            has_key,
+            "{name}: kept body"
+        );
+    }
+    for (name, text) in [
+        (
+            "LaTeX",
+            format!("{bs}frac{{a}}{{b}} + {bs}usepackage{{x}} {bs}u12"),
+        ),
+        (
+            "code",
+            format!(r#"printf("%d{bs}n", x); s = "a{bs}"b"; p = "C:{bs}{bs}dir""#),
+        ),
+    ] {
+        let (errors, written, _) = record_one(&ok_body(&text), SECRET);
+        assert_eq!(errors, [], "{name}");
+        assert!(written, "{name}");
+    }
+    // Escapes built with `bs` at runtime, so no tooling unescapes them here.
+    let input = format!("a{bs}u002db{bs}n{bs}q{bs}u12{bs}ud83d{bs}ude00{bs}{bs}");
+    let expected = format!("a-b\n{bs}q{bs}u12{}{bs}", char::from_u32(0x1f600).unwrap());
+    assert_eq!(unescape(&input), expected);
+    let lone = format!("{bs}ud83d!");
+    assert_eq!(unescape(&lone), lone, "a lone surrogate is kept as is");
+}
+
+/// Kills the `NotFound` guard in `remove_stale`: when the older fixture cannot be removed,
+/// the error says so.
+#[cfg(unix)]
+#[test]
+fn unremovable_older_fixture_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = crate::test_util::private_tempdir();
+    let req = t_request("stuck");
+    let fake = FakeTransport::new();
+    fake.push_raw(ok_body("old"));
+    block_on(recorder(fake, dir.path()).send(&req)).unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+    let fake = FakeTransport::new();
+    fake.push_raw(ok_body(SECRET));
+    let latch = Arc::new(Latch::default());
+    let rec = recorder(fake, dir.path()).with_latch(Arc::clone(&latch));
+    block_on(rec.send(&req)).unwrap();
+    let errors = rec.take_record_errors();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        matches!(errors.as_slice(), [RecordError::Io { message, .. }] if message.contains("could not be removed")),
+        "{errors:?}"
+    );
+    assert!(latch.get().is_some());
+}
+
+/// Kills the nested-depth `<` to `<=` mutant: the worst-case shape one level deeper than
+/// the scan decodes is still recorded.
+#[test]
+fn worst_case_shape_six_levels_is_recorded() {
+    let mut body = "x".repeat(200 * 1024);
+    for _ in 0..6 {
+        body = json!({ body: "" }).to_string();
+    }
+    let (errors, written, _) = record_one(&body, SECRET);
+    assert_eq!(errors, []);
+    assert!(written);
+}
+
+/// A 2xx response carrying `retry_after_secs` does not load (only errors have one).
+#[test]
+fn success_with_retry_after_is_refused() {
+    let request = serde_json::to_value(t_request("r")).unwrap();
+    let bad = json!({"v": 2, "request": request,
+        "responses": [{"status": 200, "body": "{}", "retry_after_secs": 1}]});
+    assert!(serde_json::from_value::<Fixture>(bad).is_err());
+    let ok = json!({"v": 2, "request": request,
+        "responses": [{"status": 429, "body": "{}", "retry_after_secs": 1}]});
+    assert!(serde_json::from_value::<Fixture>(ok).is_ok());
+}

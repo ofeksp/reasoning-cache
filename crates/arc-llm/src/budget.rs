@@ -685,17 +685,13 @@ impl Reservation {
     fn record(self, kind: Kind, model: &str, cost: &CallCost) -> Result<Line, BudgetError> {
         // The key becomes a space, which `clean` never passes: that string is `<invalid>`.
         // Case-insensitive: pricing lowercases flag values (`speed=...`) before they get here.
-        let scrub = |s: &str| {
-            let key = self
-                .redact
-                .as_ref()
-                .map(|k| k.expose_secret().to_ascii_lowercase());
-            match key {
-                Some(k) if s.to_ascii_lowercase().contains(&k) => {
-                    s.to_ascii_lowercase().replace(&k, " ")
-                }
-                _ => s.to_owned(),
+        let key = (self.redact.as_ref())
+            .map(|k| SecretString::from(k.expose_secret().to_ascii_lowercase()));
+        let scrub = |s: &str| match &key {
+            Some(k) if s.to_ascii_lowercase().contains(k.expose_secret()) => {
+                s.to_ascii_lowercase().replace(k.expose_secret(), " ")
             }
+            _ => s.to_owned(),
         };
         let g = &self.guard;
         let mut line = Line::new(
