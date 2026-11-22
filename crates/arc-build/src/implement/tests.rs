@@ -152,17 +152,28 @@ fn memo_build(
     gate: &SourceGate,
     cache: &Path,
     config: &FunctionBuildConfig,
-) -> Result<PathBuf, HostError> {
+) -> Result<BuiltComponent, HostError> {
     gate.check(source).map_err(HostError::SourceRejected)?;
     let shared = wasm_path(&cache_dir(), source);
     if !shared.is_file() {
-        build_function_with_config(source, gate, &cache_dir(), config)?;
+        build_component(source, gate, &cache_dir(), config)?;
     }
     let dest = wasm_path(cache, source);
     if !dest.exists() {
         std::fs::copy(&shared, &dest).unwrap();
     }
-    Ok(dest)
+    Ok(component_at(dest))
+}
+
+/// What `build_component` returns for the component at `path`.
+pub(crate) fn component_at(path: PathBuf) -> BuiltComponent {
+    let bytes = std::fs::read(&path).unwrap();
+    let digest = ComponentDigest(Sha256::digest(&bytes).into());
+    BuiltComponent {
+        path,
+        digest,
+        bytes,
+    }
 }
 
 fn no_build(
@@ -170,20 +181,20 @@ fn no_build(
     _: &SourceGate,
     _: &Path,
     _: &FunctionBuildConfig,
-) -> Result<PathBuf, HostError> {
+) -> Result<BuiltComponent, HostError> {
     panic!("nothing may be built")
 }
 
 fn built(exec: &Executor, source: &str) -> (PathBuf, Arc<CacheModule>) {
-    let path = memo_build(
+    let built = memo_build(
         source,
         &SourceGate::default(),
         &cache_dir(),
         &build_config(),
     )
     .unwrap();
-    let module = CacheModule::compile(exec.engine(), &std::fs::read(&path).unwrap()).unwrap();
-    (path, Arc::new(module))
+    let module = CacheModule::compile(exec.engine(), &built.bytes).unwrap();
+    (built.path, Arc::new(module))
 }
 
 /// A function already in the library: description, source, inputs, outputs.
@@ -269,6 +280,7 @@ fn env_full(
                 inputs: strings(inputs),
                 outputs: strings(outputs),
                 component,
+                digest: module.digest(),
             };
             ((*desc).to_owned(), module, entry)
         })
@@ -836,7 +848,7 @@ async fn forbidden_import_is_feedback() {
 #[tokio::test]
 async fn build_timeout_is_feedback() {
     let mut env = env();
-    env.build_fn = build_function_with_config;
+    env.build_fn = build_component;
     let mut build = build_config();
     build.build.timeout = Duration::from_millis(1);
     env.build = Arc::new(build);
@@ -866,7 +878,7 @@ fn env_no_build_after_gate() -> Env {
         gate: &SourceGate,
         _: &Path,
         _: &FunctionBuildConfig,
-    ) -> Result<PathBuf, HostError> {
+    ) -> Result<BuiltComponent, HostError> {
         gate.check(source).map_err(HostError::SourceRejected)?;
         panic!("nothing may be built")
     }
@@ -975,7 +987,7 @@ async fn host_fault_stops_without_feedback() {
     std::fs::create_dir(&work).unwrap();
     std::fs::set_permissions(&work, std::os::unix::fs::PermissionsExt::from_mode(0o777)).unwrap();
     let mut env = env();
-    env.build_fn = build_function_with_config;
+    env.build_fn = build_component;
     let mut build = build_config();
     build.work_dir = work;
     env.build = Arc::new(build);
@@ -1507,6 +1519,7 @@ async fn unresolved_callee_fails_before_any_b_call() {
             inputs: vec![],
             outputs: vec![],
             component,
+            digest: module.digest(),
         };
         library.insert(desc, module, entry);
     }
@@ -1571,7 +1584,7 @@ async fn previous_source_is_bounded_as_sent() {
 }
 
 #[tokio::test]
-async fn oversized_component_is_refused_before_reading() {
+async fn oversized_component_is_refused_before_compiling() {
     let mut host = HostConfig::default();
     host.max_component_bytes = 1000;
     let env = env_with(&host, &host, &[]);
@@ -1579,18 +1592,6 @@ async fn oversized_component_is_refused_before_reading() {
     let fb = exhausted(r, 1);
     assert_eq!(stages(&fb), [Stage::Component], "{fb:?}");
     assert!(fb[0].message.contains("limit is 1000"), "{fb:?}");
-    // The bounded reader on its own.
-    let dir = private_tempdir();
-    let path = dir.path().join("c.wasm");
-    std::fs::write(&path, vec![0u8; 5000]).unwrap();
-    assert!(matches!(
-        read_capped(&path, 4999),
-        Err(HostError::ComponentTooLarge {
-            size: 5000,
-            max: 4999
-        })
-    ));
-    assert_eq!(read_capped(&path, 5000).unwrap().len(), 5000);
 }
 
 // ---- Round-2 review (PR 79) ----
@@ -2251,6 +2252,7 @@ fn bound_hits_stops_at_first_unfittable_hit() {
             inputs,
             outputs: vec!["the sum".to_owned()],
             component: component.clone(),
+            digest: module.digest(),
         },
     };
     let small = |d: &str| hit(d, vec![FIRST.to_owned()], "fn a() {}");
@@ -2428,7 +2430,7 @@ async fn build_environment_errors_are_host_faults() {
         _: &SourceGate,
         _: &Path,
         _: &FunctionBuildConfig,
-    ) -> Result<PathBuf, HostError> {
+    ) -> Result<BuiltComponent, HostError> {
         Err(HostError::Toolchain(arc_host::ToolchainError::NoRustupHome))
     }
     fn memory(
@@ -2436,7 +2438,7 @@ async fn build_environment_errors_are_host_faults() {
         _: &SourceGate,
         _: &Path,
         _: &FunctionBuildConfig,
-    ) -> Result<PathBuf, HostError> {
+    ) -> Result<BuiltComponent, HostError> {
         Err(HostError::BuildMemoryExceeded {
             rss: 2,
             max: 1,
@@ -2644,10 +2646,10 @@ async fn cleanup_on_failure_paths() {
     let e = env();
     let gate = SourceGate::default();
     let before = memo_build(MODAL_RS, &gate, e.cache.path(), &build_config()).unwrap();
-    let bytes = std::fs::read(&before).unwrap();
+    let bytes = std::fs::read(&before.path).unwrap();
     let (r, _) = implement("add", &[&modal("err")], cfg(1, 0), &e).await;
     exhausted(r, 1);
-    assert_eq!(std::fs::read(&before).unwrap(), bytes);
+    assert_eq!(std::fs::read(&before.path).unwrap(), bytes);
 
     // A library entry's component, missing when the call starts and built by it, is kept.
     let e = env();
@@ -2659,6 +2661,7 @@ async fn cleanup_on_failure_paths() {
         inputs: vec![FIRST.to_owned(), SECOND.to_owned()],
         outputs: vec!["the sum".to_owned()],
         component: component.clone(),
+        digest: module.digest(),
     };
     library.insert("count the apples in a basket", module, entry);
     assert!(!component.exists());
@@ -2679,7 +2682,7 @@ fn unremovable_modal(
     gate: &SourceGate,
     cache: &Path,
     config: &FunctionBuildConfig,
-) -> Result<PathBuf, HostError> {
+) -> Result<BuiltComponent, HostError> {
     if source == ADD_RS {
         let modal = wasm_path(cache, MODAL_RS);
         std::fs::remove_file(&modal).unwrap();
@@ -2823,4 +2826,39 @@ async fn judge_must_share_budget() {
         other => panic!("expected InvalidInput, got {other:?}"),
     }
     assert_eq!((b_fake.calls(), j_fake.calls()), (0, 0));
+}
+
+// ---- M4/05: the build-returned digest (D45 e) ----
+
+/// The real build, after which the component file is replaced by bytes that are not a
+/// component: whoever re-reads the file instead of compiling the returned bytes fails.
+fn replaced_after_build(
+    source: &str,
+    gate: &SourceGate,
+    cache: &Path,
+    config: &FunctionBuildConfig,
+) -> Result<BuiltComponent, HostError> {
+    let built = memo_build(source, gate, cache, config)?;
+    std::fs::write(&built.path, b"REPLACED-NOT-WASM").unwrap();
+    Ok(built)
+}
+
+/// H2/H3: `implement` compiles the bytes the build returned, not the file, and records the
+/// build-returned digest on the candidate and the library entry.
+#[tokio::test]
+async fn compiles_returned_bytes_and_records_their_digest() {
+    let mut env = env();
+    env.build_fn = replaced_after_build;
+    let o = run("add", &[&add_reply()], &[PASS], cfg(1, 0), &env).await;
+    let candidate = o.result.unwrap();
+    let built = component_at(wasm_path(&cache_dir(), ADD_RS));
+    assert_eq!(candidate.digest, built.digest);
+    assert_eq!(candidate.module.digest(), built.digest);
+    let entry = o.library.entry(ADD_DESC).unwrap();
+    assert_eq!(entry.digest, built.digest);
+    assert_eq!(entry.component, candidate.component);
+    assert_eq!(
+        std::fs::read(&candidate.component).unwrap(),
+        b"REPLACED-NOT-WASM"
+    );
 }

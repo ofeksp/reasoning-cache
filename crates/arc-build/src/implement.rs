@@ -28,15 +28,14 @@
 //! build still running in a blocking task when the future is dropped can leave its one file.
 
 use std::collections::BTreeSet;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arc_core::{Context, ContextConfig, ContextError, Outputs, RegistryError, Value};
 use arc_embed::Embedder;
 use arc_host::{
-    CacheModule, ComponentDigest, ExecError, Executor, FunctionBuildConfig, FunctionRegistry,
-    HostError, SourceGate, build_function_with_config,
+    BuiltComponent, CacheModule, ComponentDigest, ExecError, Executor, FunctionBuildConfig,
+    FunctionRegistry, HostError, SourceGate, build_component,
 };
 use arc_llm::Role;
 use serde::{Deserialize, Serialize};
@@ -54,7 +53,7 @@ use crate::{BuilderConfig, prompts, validate};
 
 /// Builds one source file into a component (`arc_host::build_function_with_config`'s shape).
 pub(crate) type BuildFn =
-    fn(&str, &SourceGate, &Path, &FunctionBuildConfig) -> Result<PathBuf, HostError>;
+    fn(&str, &SourceGate, &Path, &FunctionBuildConfig) -> Result<BuiltComponent, HostError>;
 /// Runs the static narration check (`narration::check`'s shape).
 pub(crate) type NarrationFn = fn(&str, &BuilderConfig) -> Result<Vec<String>, NarrationError>;
 
@@ -91,7 +90,7 @@ impl HostEnv {
             gate: Arc::new(gate),
             build: Arc::new(build),
             cache_dir,
-            build_fn: build_function_with_config,
+            build_fn: build_component,
             narration_fn: narration::check,
         }
     }
@@ -511,6 +510,7 @@ impl Target<'_> {
             inputs: self.function.inputs.clone(),
             outputs: self.function.outputs.clone(),
             component: candidate.component.clone(),
+            digest: candidate.digest,
         };
         let (description, module) = (&self.function.description, &candidate.module);
         library
@@ -716,7 +716,7 @@ impl Target<'_> {
             (existed, build_fn(&source, &gate, &dir, &build_config))
         })
         .await?;
-        if !existed && built.as_ref().is_ok_and(|path| *path == expected) {
+        if !existed && built.as_ref().is_ok_and(|b| b.path == expected) {
             cleanup.built.push(expected);
         }
         let source = reply.source.clone().unwrap_or_default();
@@ -728,23 +728,20 @@ impl Target<'_> {
             .into_iter()
             .map(|m| feedback(Stage::Narration, m))
             .collect();
-        let path = match built {
-            Ok(path) => Some(path),
+        let built = match built {
+            Ok(built) => Some(built),
             Err(e) => {
                 found.extend(host_feedback(e)?);
                 None
             }
         };
-        let Some(path) = path.filter(|_| found.is_empty()) else {
+        let Some(BuiltComponent { path, bytes, .. }) = built.filter(|_| found.is_empty()) else {
             return Ok(Err(found));
         };
 
-        let (exec, wasm) = (Arc::clone(&env.executor), path.clone());
-        let compiled = blocking(move || {
-            let bytes = read_capped(&wasm, exec.config().max_component_bytes)?;
-            CacheModule::compile(exec.engine(), &bytes)
-        })
-        .await?;
+        // The bytes the build digested, never the file again (D45 e).
+        let exec = Arc::clone(&env.executor);
+        let compiled = blocking(move || CacheModule::compile(exec.engine(), &bytes)).await?;
         let module = match compiled {
             Ok(module) => Arc::new(module),
             Err(e) => return Ok(Err(host_feedback(e)?)),
@@ -876,27 +873,6 @@ async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, HostFault> {
     Ok(tokio::task::spawn_blocking(f).await?)
-}
-
-/// The component at `path`, refused before reading more than `max` bytes
-/// (`HostConfig::max_component_bytes`): checked on the metadata, then read with a bounded reader.
-fn read_capped(path: &Path, max: usize) -> Result<Vec<u8>, HostError> {
-    let io = |source| HostError::Io {
-        path: path.to_owned(),
-        source,
-    };
-    let file = std::fs::File::open(path).map_err(io)?;
-    let size = usize::try_from(file.metadata().map_err(io)?.len()).unwrap_or(usize::MAX);
-    let mut bytes = Vec::new();
-    if size <= max {
-        let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
-        file.take(limit).read_to_end(&mut bytes).map_err(io)?;
-    }
-    if size > max || bytes.len() > max {
-        let size = size.max(bytes.len());
-        return Err(HostError::ComponentTooLarge { size, max });
-    }
-    Ok(bytes)
 }
 
 /// Marks a previous source the host cut to its size bound.

@@ -11,8 +11,8 @@ use sha2::{Digest as _, Sha256};
 use super::{engine, private_tempdir, workspace_root};
 use crate::function_build::{
     ARC_GUEST_WORKSPACE, BuildJob, Builder, CRATES_IO_DIR, CargoBuilder, GENERATED_RS,
-    TEMPLATE_FILES, TEMPLATE_MANIFEST, ambient_cargo_config, build_function_with, index_entry,
-    locked_crates,
+    TEMPLATE_FILES, TEMPLATE_MANIFEST, ambient_cargo_config, build_component_with,
+    build_function_with, index_entry, locked_crates,
 };
 use crate::source_gate::tests::ACCEPTED_FIXTURES;
 use crate::{CacheModule, FunctionBuildConfig, HostError, RegistryProblem, SourceGate};
@@ -1066,4 +1066,133 @@ fn function_build_logs_redact_work_and_cache_dirs() {
         text,
         "Compiling arc-guest v0.1.0 (<work>/src-ab12/guests/arc-guest)\nwrote <cache>/f00.wasm\n"
     );
+}
+
+/// Writes fixed bytes as cargo's `.wasm` (no cargo run).
+struct FakeWasm(&'static [u8]);
+
+impl Builder for FakeWasm {
+    fn build(&self, job: &BuildJob<'_>) -> Result<PathBuf, HostError> {
+        let wasm = job.target_dir.join("fake.wasm");
+        std::fs::write(&wasm, self.0).unwrap();
+        Ok(wasm)
+    }
+}
+
+/// Sets the process umask (nextest runs each test in its own process).
+fn set_umask(bits: rustix::fs::RawMode) {
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(bits));
+}
+
+fn mode_of(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::symlink_metadata(path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+/// H1 (D45 e): `cache_dir` is checked like the work directory before anything is written to
+/// it, and a missing one is created `0700` whatever the umask.
+#[test]
+fn cache_dir_owner_mode_checked() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = private_tempdir();
+    let gate = SourceGate::default();
+    let builder = Counting::default();
+    let work = dir.path().join("work-owner");
+    let refused = |cache: &Path, needle: &str| {
+        let config = config(&work);
+        match build_function_with(echo_source(), &gate, cache, &config, &builder) {
+            Err(HostError::UnsafeWorkDir { path, problem }) => {
+                assert_eq!(path, cache);
+                assert!(problem.contains(needle), "{problem}");
+            }
+            other => panic!("{}: expected UnsafeWorkDir, got {other:?}", cache.display()),
+        }
+    };
+    for mode in [0o777, 0o775, 0o770, 0o702] {
+        let open = dir.path().join(format!("open-{mode:o}"));
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(mode)).unwrap();
+        refused(&open, "writable");
+        assert_eq!(std::fs::read_dir(&open).unwrap().count(), 0, "{mode:o}");
+    }
+    let target = dir.path().join("real");
+    std::fs::create_dir(&target).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    refused(&link, "symlink");
+    let file = dir.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    refused(&file, "not a directory");
+    if rustix::process::geteuid().as_raw() != 0 {
+        refused(Path::new("/usr"), "not owned");
+    }
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+    assert_eq!(builder.0.get(), 0, "a refused cache_dir reached the build");
+
+    set_umask(0);
+    let cache = dir.path().join("fresh/cache");
+    build_component_with(
+        echo_source(),
+        &gate,
+        &cache,
+        &config(&cache),
+        &FakeWasm(b"component"),
+    )
+    .unwrap();
+    assert_eq!(mode_of(&cache), 0o700);
+}
+
+/// H2 (D45 e): the component is written `0600` whatever the umask, and the build returns the
+/// SHA-256 of exactly the bytes it wrote, and those bytes; replacing the file afterwards
+/// changes neither.
+#[test]
+fn returned_digest_is_of_written_bytes() {
+    set_umask(0o002);
+    let dir = private_tempdir();
+    let cache = dir.path().join("cache");
+    let built = build_component_with(
+        echo_source(),
+        &SourceGate::default(),
+        &cache,
+        &config(&cache),
+        &FakeWasm(b"BUILT-BYTES"),
+    )
+    .unwrap();
+    let digest = hex::encode(Sha256::digest(echo_source()));
+    assert_eq!(built.path, cache.join(format!("{digest}.wasm")));
+    assert_eq!(built.bytes, b"BUILT-BYTES");
+    assert_eq!(
+        built.digest,
+        crate::ComponentDigest(Sha256::digest(b"BUILT-BYTES").into())
+    );
+    assert_eq!(std::fs::read(&built.path).unwrap(), b"BUILT-BYTES");
+    assert_eq!(mode_of(&built.path), 0o600);
+
+    std::fs::write(&built.path, b"REPLACED").unwrap();
+    assert_eq!(built.bytes, b"BUILT-BYTES");
+    assert_eq!(
+        built.digest.to_string(),
+        hex::encode(Sha256::digest(b"BUILT-BYTES"))
+    );
+}
+
+/// H2: the component file is `0600` even under a umask that allows group and world access.
+#[test]
+fn component_mode_is_private_under_umask_zero() {
+    set_umask(0);
+    let dir = private_tempdir();
+    let cache = dir.path().join("cache");
+    let built = build_component_with(
+        echo_source(),
+        &SourceGate::default(),
+        &cache,
+        &config(&cache),
+        &FakeWasm(b"x"),
+    )
+    .unwrap();
+    assert_eq!(mode_of(&built.path), 0o600);
 }

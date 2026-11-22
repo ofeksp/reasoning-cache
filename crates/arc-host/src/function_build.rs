@@ -42,13 +42,14 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::Write as _;
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
 
+use crate::ComponentDigest;
 use crate::error::RegistryProblem;
 use crate::guest_build::{cargo_command, finish, prepare, redaction_dirs, run_group};
 use crate::source_gate::SourceGate;
@@ -330,20 +331,35 @@ pub fn build_function_with_config(
     cache_dir: &Path,
     config: &FunctionBuildConfig,
 ) -> Result<PathBuf, HostError> {
-    build_function_with(source, gate, cache_dir, config, &CargoBuilder)
+    build_component(source, gate, cache_dir, config).map(|built| built.path)
 }
 
-/// [`build_function_with_config`] with an injected builder (tests).
-///
-/// Steps: (1) the source gate; a rejection returns [`HostError::SourceRejected`] before
-/// anything is written. (2) Refuse if `/.cargo/config{,.toml}` exists or the toolchain was
-/// refused. (3) Check the cache, work and target directories; lock the work directory and
-/// recreate its `cargo-home` from checksum-verified `.crate` files. (4) Write the template and
-/// `src/generated.rs` into a fresh temporary directory inside the work directory. (5) Lock the
-/// target directory; with `target_per_source`, remove `fn-*` leftovers and create this
-/// source's. Run `builder`; check the target directory's and the `.wasm`'s size, then read the
-/// `.wasm` (and remove the per-source directory, on every path). (6) Write it to
-/// `<cache_dir>/<sha256 of source>.wasm`.
+/// A component [`build_component`] wrote (D45 e): where, the SHA-256 of exactly the bytes it
+/// wrote, and those bytes, so a caller compiles what was digested instead of re-reading the
+/// file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltComponent {
+    /// `<cache_dir>/<sha256 of source>.wasm` (D35).
+    pub path: PathBuf,
+    /// The SHA-256 of [`Self::bytes`].
+    pub digest: ComponentDigest,
+    /// The component bytes read from cargo's output under the target lock and written to
+    /// [`Self::path`].
+    pub bytes: Vec<u8>,
+}
+
+/// [`build_function_with_config`], returning the component's path, digest and bytes (D45 e).
+pub fn build_component(
+    source: &str,
+    gate: &SourceGate,
+    cache_dir: &Path,
+    config: &FunctionBuildConfig,
+) -> Result<BuiltComponent, HostError> {
+    build_component_with(source, gate, cache_dir, config, &CargoBuilder)
+}
+
+/// [`build_component_with`], returning only the path (tests).
+#[cfg(test)]
 pub(crate) fn build_function_with(
     source: &str,
     gate: &SourceGate,
@@ -351,14 +367,36 @@ pub(crate) fn build_function_with(
     config: &FunctionBuildConfig,
     builder: &dyn Builder,
 ) -> Result<PathBuf, HostError> {
+    build_component_with(source, gate, cache_dir, config, builder).map(|built| built.path)
+}
+
+/// [`build_component`] with an injected builder (tests).
+///
+/// Steps: (1) the source gate; a rejection returns [`HostError::SourceRejected`] before
+/// anything is written. (2) Refuse if `/.cargo/config{,.toml}` exists or the toolchain was
+/// refused. (3) Check the cache directory (created `0700` if missing; refused if a symlink, not
+/// a directory, not owned by this user or group/world writable, D45 e), the work and target
+/// directories; lock the work directory and recreate its `cargo-home` from checksum-verified
+/// `.crate` files. (4) Write the template and `src/generated.rs` into a fresh temporary
+/// directory inside the work directory. (5) Lock the target directory; with
+/// `target_per_source`, remove `fn-*` leftovers and create this source's. Run `builder`; check
+/// the target directory's size, open the `.wasm` once and read it through that handle up to
+/// `max_wasm_bytes` (and remove the per-source directory, on every path). (6) Digest those
+/// bytes and write them `0600` to `<cache_dir>/<sha256 of source>.wasm` (temp file + rename).
+pub(crate) fn build_component_with(
+    source: &str,
+    gate: &SourceGate,
+    cache_dir: &Path,
+    config: &FunctionBuildConfig,
+    builder: &dyn Builder,
+) -> Result<BuiltComponent, HostError> {
     gate.check(source).map_err(HostError::SourceRejected)?;
     if let Some(found) = ambient_cargo_config(&config.cargo_config_root) {
         return Err(HostError::AmbientCargoConfig(found));
     }
     let toolchain = config.toolchain.as_ref().map_err(Clone::clone)?;
     let digest = hex::encode(Sha256::digest(source));
-    fs::create_dir_all(cache_dir).map_err(io_at(cache_dir))?;
-    let cache_canonical = cache_dir.canonicalize().map_err(io_at(cache_dir))?;
+    let cache_canonical = private_dir(cache_dir)?;
     let work_dir = private_dir(&config.work_dir)?;
     let _work_lock = lock(&work_dir.join(".lock"))?;
 
@@ -392,15 +430,7 @@ pub(crate) fn build_function_with(
             options: &config.build,
         })?;
         check_target_size(target_dir, config.max_target_bytes)?;
-        let size = fs::metadata(&wasm).map_err(io_at(&wasm))?.len();
-        if size > config.max_wasm_bytes {
-            return Err(HostError::BuildOutputTooLarge {
-                what: "component",
-                size,
-                max: config.max_wasm_bytes,
-            });
-        }
-        let bytes = fs::read(&wasm).map_err(io_at(&wasm))?;
+        let bytes = read_wasm(&wasm, config.max_wasm_bytes)?;
         if let Some(dir) = per_source {
             dir.remove()?;
         }
@@ -409,12 +439,41 @@ pub(crate) fn build_function_with(
 
     let dest = cache_dir.join(format!("{digest}.wasm"));
     let mut tmp = tempfile::NamedTempFile::new_in(cache_dir).map_err(io_at(cache_dir))?;
-    tmp.write_all(&bytes).map_err(io_at(tmp.path()))?;
+    let private = fs::Permissions::from_mode(0o600);
+    (tmp.as_file().set_permissions(private))
+        .and_then(|()| tmp.write_all(&bytes))
+        .map_err(io_at(tmp.path()))?;
     tmp.persist(&dest).map_err(|e| HostError::Io {
         path: dest.clone(),
         source: e.error,
     })?;
-    Ok(dest)
+    Ok(BuiltComponent {
+        path: dest,
+        digest: ComponentDigest(Sha256::digest(&bytes).into()),
+        bytes,
+    })
+}
+
+/// Opens cargo's `.wasm` once and reads it through that handle: refused over `max` bytes (on
+/// the handle's metadata, then by a bounded read).
+fn read_wasm(wasm: &Path, max: u64) -> Result<Vec<u8>, HostError> {
+    let file = File::open(wasm).map_err(io_at(wasm))?;
+    let size = file.metadata().map_err(io_at(wasm))?.len();
+    let mut bytes = Vec::new();
+    if size <= max {
+        (file.take(max.saturating_add(1)))
+            .read_to_end(&mut bytes)
+            .map_err(io_at(wasm))?;
+    }
+    let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if size > max || read > max {
+        return Err(HostError::BuildOutputTooLarge {
+            what: "component",
+            size: size.max(read),
+            max,
+        });
+    }
+    Ok(bytes)
 }
 
 fn io_at(path: &Path) -> impl FnOnce(std::io::Error) -> HostError + use<> {

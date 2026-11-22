@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use arc_core::RegistryError;
 use arc_embed::Embedder;
-use arc_host::{CacheModule, FunctionRegistry, HostConfig};
+use arc_host::{CacheModule, ComponentDigest, FunctionRegistry, HostConfig};
 
 use crate::HostFault;
 
@@ -29,6 +29,9 @@ pub struct LibraryEntry {
     pub outputs: Vec<String>,
     /// The built component the module was compiled from.
     pub component: PathBuf,
+    /// The SHA-256 of the component bytes the build returned and the module was compiled
+    /// from (D45 e), which a store pins (D45).
+    pub digest: ComponentDigest,
 }
 
 /// The registry `implement` dispatches in and registers into, with each description's source
