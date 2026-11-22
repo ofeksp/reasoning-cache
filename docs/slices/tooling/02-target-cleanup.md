@@ -5,7 +5,7 @@ target lock define "in use")
 **Classification:** tooling (scripts, docs, root `Cargo.toml` profile settings; no crate code);
 paper semantics or money: no; sandbox, generated code, network, secrets, money or `unsafe`: no
 **Reviewers:** tests, rust (script quality), codex (`scripts/codex-review pr <n> --comment`)
-**Size:** about 400 lines of bash, excluding tests and docs
+**Size:** about 450 lines of bash, excluding tests and docs
 
 ## Goal
 Keep the disk from filling with cargo build folders, and make each one smaller. Owner request
@@ -17,6 +17,10 @@ and agreed design, 2026-11-22. Measured that day:
 - `~/.cache/reasoning-cache/gate-pr-target` is 12 GB and never trimmed;
 - `scripts/review-copy` copies keep their own target dirs in `$TMPDIR` forever;
 - 65 worktrees under `.claude/worktrees` (24 GB).
+- `$TMPDIR` holds 70 GB of `scripts/review-copy` copies (62 `review-*` dirs, 2-3.5 GB each, mostly
+  of merged PRs) (manager, 2026-11-23).
+- A `scripts/gate-linux` run whose host side died left the in-VM gate holding
+  `~/.cache/gate-linux.lock` for 3 h 47 min (nextest hung) (manager, 2026-11-23).
 
 ## Paper reference
 n/a
@@ -82,6 +86,18 @@ skipped.
   Milestone end step 4. It is never run while a slice task is running (documented); the in-use
   rule is the backstop.
 
+- [ ] B3b. The existing copies are not deleted by this slice's work (no agent runs the cleanup on
+  the real `$TMPDIR` while implementing or reviewing); `clean-targets --dry-run` output for them
+  goes in the PR so the owner can decide.
+
+**gate-linux leftovers**
+- [ ] B14. An in-VM gate started by `scripts/gate-linux` does not outlive its run: it is stopped
+  when the host side exits (killed or interrupted) and, independently, after
+  `GATE_LINUX_TIMEOUT` seconds (default 5400; validated, exit 64 when malformed), so
+  `~/.cache/gate-linux.lock` is released. A timeout is reported as a FAIL naming the limit.
+  Tested in `scripts/test-gate-linux` with its fake VM: host side killed → fake guest gate gone and
+  lock free; a gate past a short timeout → FAIL with the timeout message.
+
 **Smaller targets**
 - [ ] B8. A cold `scripts/gate test` compiles wasmtime and cranelift-codegen once each per kind
   of build (check for clippy, build for tests/doctests), counted as distinct units of those crates
@@ -107,7 +123,8 @@ skipped.
   repos, and never touches a real worktree or target.
 
 **Open questions (report, don't decide)**
-- [ ] B13. The PR answers, with evidence: what produces `target/x86_64-unknown-linux-gnu`
+- [ ] B13. (`target/x86_64-unknown-linux-gnu` is now known to come from #101's Linux cross-clippy
+  step in `gate fast`; confirm.) The PR answers, with evidence: what produces `target/x86_64-unknown-linux-gnu`
   (~0.5 GB), and the trade-off of keeping a persistent gate-pr target against cold gate-pr runs
   (time and disk, measured or estimated). The owner decides.
 
