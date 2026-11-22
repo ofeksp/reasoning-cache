@@ -10,7 +10,7 @@ all tests use fakes or replay, no paid calls (no API credits exist yet anyway).
 Inputs: `docs/handoffs/M3-end.md` (entry conditions, open items), `docs/caches/README.md` (the
 one-file contract B writes to), ARCHITECTURE D25–D36. New decisions start at **D37**.
 
-Order: 01 → 02 → 03a → 03b → 03c → 04 → 05 → 06a → 06b → 07. Slice 08 touches only `arc-host` and can run in
+Order: 01 → 02 → 03a → 03b → 03c → 04 → 05 → 06a → 06b → 07b → 07a. Slice 08 touches only `arc-host` and can run in
 parallel with 02–07 once its environment question (below) is answered; it must merge before
 the first live B run (M5).
 
@@ -26,7 +26,8 @@ the first live B run (M5).
 | 05 | [Cache store and loader](05-cache-store.md): persisted manifest of functions and entry points, components pinned by digest; the loader accepts only `build_function` outputs (**entry condition 1**) | 04 | tests, rust, security, spec |
 | 06a | [Pipeline driver `build_cache(query, transcript, golden)`, store lock and sweep, metering of `Primitives` calls against the build budget, `e2e_build` on scripted B/J/T fakes that rebuild the GSM8K cache of `guests/gsm8k/`](06a-build-driver.md) | 05 | tests, rust, security, spec |
 | 06b | [`arc build` CLI](06b-build-cli.md) | 06a | tests, rust, security, spec |
-| 07 | Builder hardening: pipeline-wide caps (functions per plan, total build attempts, total B/J/T calls, prompt and response bytes, wall time), review-driven residuals known by then | 06 | tests, rust, security |
+| 07b | [Builder residuals and load-robust timing tests](07b-builder-residuals.md): store order (M1 triage group 3), the 12 surviving mutants of #79, D49 threshold in root tests, cache-dir residual, timing flakes (first: unblocks gates) | 06a | tests, rust, security, spec |
+| 07a | [Pipeline-wide caps](07a-pipeline-caps.md) (functions per plan, candidate builds, B/J/T calls, prompt and response bytes, wall time), environment vs source build faults (`Exhausted` retryable), escaped transcript bound | 07b | tests, rust, security, spec |
 | 08 | [Build-environment hardening in `arc-host`](08-build-env-hardening.md) (**entry conditions 2–5**, D35 residuals c/f), scope per the manager's answer below | 01 (independent crate) | tests, rust, security |
 | 09 | [Linux test fixes and a local Linux gate](09-linux-test-fixes.md): failures from the first Linux run (Lima VM), actionable toolchain refusal, umask-independent arc-host test dirs, `scripts/gate-linux` | 08 | tests, rust, security |
 | 10 | Money-guard fixes from the Codex M2/M3 review (`docs/reviews/M2-triage.md`): pre-send pricing by wire block type, so a `Raw` thinking block prices like the typed one (B1, B2, m1, m5, m7, m6 assert); the run's stop latch is set by the settlement task itself, so cancelling `complete` cannot lose it (M3 + M3-review blocker), plus M4, M11, M1, m2. Split 10a/10b if over ~400 lines | 05 (arc-llm only) | tests, rust, security, spec, codex |
