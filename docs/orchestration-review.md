@@ -193,7 +193,7 @@ for review scope, design drafts in parallel, and turning repeated lessons into t
 - **D9 transcript condenser in `scripts/`**: write it at the next transcript review instead of
   maintaining it unused.
 
-## Codex (recommended; no decision recorded yet)
+## Codex (adopted, user, 2026-11-22)
 The user asked where Codex reviews would help more. Its record here so far:
 - M1–M3 milestone review: 53 findings, none refuted, but inflated severities. 4 blockers and 29
   majors were claimed; 3 majors were left after triage (`docs/handoffs/manager.md`).
@@ -203,13 +203,13 @@ The user asked where Codex reviews would help more. Its record here so far:
   and U+001F in `--store` splitting `CARGO_ENCODED_RUSTFLAGS`.
 - Nearly every PR report ends at about 7 minors: the findings are real, their sizes are not.
 
-| Id | Change | Recommendation |
+| Id | Change | Decision |
 |---|---|---|
-| X1 | Codex in round 1 of **every** code slice, not only sandbox, generated-code, secrets or money slices. If the ChatGPT plan quota becomes a problem, limit it to slices over about 300 production lines. | Adopt, together with X2 |
-| X2 | Calibrate `scripts/codex-review`'s prompt: a severity rubric (blocker = a merge ships a security, money or correctness break on a reachable path; major = a wrong result or missing bound a test can show; otherwise minor), "no findings is a valid result", at most 3 minors on PR reviews, D2 proof tags. | Adopt |
-| X3 | A `spec` mode in `scripts/codex-review`; Codex reviews the spec next to `reviewer-spec` on D4 slices. | Adopt for D4 slices only |
-| X4 | `scripts/codex-review` fetches the paper (pinned arXiv URL and version, fail closed) into Codex's read-only worktree, outside git, removed on cleanup; Codex itself stays offline. Used for D5, milestone reviews and X3 specs with paper semantics. | Adopt |
-| X5 | At milestone end Codex reads `docs/milestones/M<n>.md` with the handoffs, `owner-questions.md` and PLAN, and returns at most 5 decisions or weak claims for an "Attention" section of the report page (pstack `show-me-your-work`). | Try at the end of M4 |
+| X1 | Codex in round 1 of **every** code slice, not only sandbox, generated-code, secrets or money slices. If the ChatGPT plan quota becomes a problem, limit it to slices over about 300 production lines. | Adopted, together with X2 |
+| X2 | Calibrate `scripts/codex-review`'s prompt: a severity rubric (blocker = a merge ships a security, money or correctness break on a reachable path; major = a wrong result or missing bound a test can show; otherwise minor), "no findings is a valid result", at most 3 minors on PR reviews, D2 proof tags. | Adopted |
+| X3 | A `spec` mode in `scripts/codex-review`; Codex reviews the spec next to `reviewer-spec` on D4 slices. | Adopted, D4 slices only |
+| X4 | `scripts/codex-review` fetches the paper (pinned arXiv URL and version, fail closed) into Codex's read-only worktree, outside git, removed on cleanup; Codex itself stays offline. Used for D5, milestone reviews and X3 specs with paper semantics. | Adopted |
+| X5 | At milestone end Codex reads `docs/milestones/M<n>.md` with the handoffs, `owner-questions.md` and PLAN, and returns at most 5 decisions or weak claims for an "Attention" section of the report page (pstack `show-me-your-work`). | Adopted as a trial at the end of M4 |
 
 **Where Codex should not run:** round 2 and fix checks (it starts fresh each run and re-raises
 findings the lead already dismissed; resumed Claude reviewers take 1–3 min); gates, tests, CI or
@@ -229,6 +229,7 @@ and two authors would split ownership); anything that needs secrets, the network
 
 ## Applying it
 One lead, docs and scripts only: D1, D2, D3, D7, D8 in `docs/ORCHESTRATION.md`, the agent files and
-`scripts/`; D4's template field; X2–X4 in `scripts/codex-review` once decided. D5 is its own docs
+`scripts/`; D4's template field; X1 in ORCHESTRATION.md (Reviewers); X2–X4 in `scripts/codex-review`; X5 in
+Milestone end. D5 is its own docs
 slice (writing and reviewing the notes). D3's follow-ups list starts with the M4 integration
 review.
