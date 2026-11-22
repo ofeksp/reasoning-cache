@@ -38,9 +38,10 @@
 //! registered in [`EntryPoints`] under both the template and the raw query.
 //!
 //! **Cache store** (D45, [`CacheStore`]): the library and entry points are saved as a manifest
-//! next to their content-addressed components in the build's cache directory, and loaded back
-//! with every source re-checked and every component digest-checked before it is compiled
-//! (§2.2.1 registration, §2.2.2 lookup).
+//! signed with this user's [`StoreKey`] next to their content-addressed components in the
+//! build's cache directory. Only a manifest this user signed loads; every source is re-checked
+//! and every component digest-checked before it is compiled (§2.2.1 registration, §2.2.2
+//! lookup).
 //!
 //! The pipeline is async; it calls the sync `arc-host` through `spawn_blocking` (D25, D37).
 
@@ -74,4 +75,4 @@ pub use root::{
     EntryPointError, EntryPoints, EntryRecord, ParameterSpec, RootError, RootFailReason,
     RootFailure, RootStage, RootTexts, RootValidation, ValidatedRoot,
 };
-pub use store::{CacheStore, LoadEnv, LoadedCache, StoreError};
+pub use store::{CacheStore, LoadEnv, LoadedCache, StoreError, StoreKey};

@@ -454,11 +454,19 @@ pub(crate) fn build_component_with(
     })
 }
 
-/// Opens cargo's `.wasm` once and reads it through that handle: refused over `max` bytes (on
+/// Opens cargo's `.wasm` once, without following a symlink or blocking on a FIFO, and reads it
+/// through that handle: not a regular file is `MissingArtifact`; refused over `max` bytes (on
 /// the handle's metadata, then by a bounded read).
 fn read_wasm(wasm: &Path, max: u64) -> Result<Vec<u8>, HostError> {
-    let file = File::open(wasm).map_err(io_at(wasm))?;
-    let size = file.metadata().map_err(io_at(wasm))?.len();
+    use rustix::fs::{Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = rustix::fs::open(wasm, flags, Mode::empty()).map_err(|e| io_at(wasm)(e.into()))?;
+    let file = File::from(fd);
+    let meta = file.metadata().map_err(io_at(wasm))?;
+    if !meta.is_file() {
+        return Err(HostError::MissingArtifact(wasm.to_owned()));
+    }
+    let size = meta.len();
     let mut bytes = Vec::new();
     if size <= max {
         (file.take(max.saturating_add(1)))
@@ -579,13 +587,17 @@ pub(crate) fn ambient_cargo_config(root: &Path) -> Option<PathBuf> {
         .find(|p| p.symlink_metadata().is_ok())
 }
 
-/// Creates `dir` (`0700`; missing parents get default permissions) if missing and checks that
+/// Creates `dir` (`0700`, and missing parents `0700`) if missing and checks that
 /// it is a real directory owned by this user, not group or world writable. Returns its
 /// canonical path.
 fn private_dir(dir: &Path) -> Result<PathBuf, HostError> {
+    // Without trailing separators: `lstat("link/")` would resolve the symlink.
+    let dir: &Path = &dir.components().collect::<PathBuf>();
     if dir.symlink_metadata().is_err() {
         if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).map_err(io_at(parent))?;
+            (fs::DirBuilder::new().recursive(true).mode(0o700))
+                .create(parent)
+                .map_err(io_at(parent))?;
         }
         match fs::DirBuilder::new().mode(0o700).create(dir) {
             Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {

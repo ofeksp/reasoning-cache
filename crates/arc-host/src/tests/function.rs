@@ -1079,9 +1079,22 @@ impl Builder for FakeWasm {
     }
 }
 
-/// Sets the process umask (nextest runs each test in its own process).
-fn set_umask(bits: rustix::fs::RawMode) {
-    rustix::process::umask(rustix::fs::Mode::from_raw_mode(bits));
+/// Sets the process umask until dropped, then restores the previous one. nextest runs each
+/// test in its own process; under plain `cargo test` threads the umask is process-wide.
+struct Umask(rustix::fs::Mode);
+
+impl Umask {
+    fn set(bits: rustix::fs::RawMode) -> Self {
+        Self(rustix::process::umask(rustix::fs::Mode::from_raw_mode(
+            bits,
+        )))
+    }
+}
+
+impl Drop for Umask {
+    fn drop(&mut self) {
+        rustix::process::umask(self.0);
+    }
 }
 
 fn mode_of(path: &Path) -> u32 {
@@ -1124,6 +1137,15 @@ fn cache_dir_owner_mode_checked() {
     let link = dir.path().join("link");
     std::os::unix::fs::symlink(&target, &link).unwrap();
     refused(&link, "symlink");
+    // A trailing separator must not resolve the symlink (review round 1, M1).
+    let mut slash = link.clone().into_os_string();
+    slash.push("/");
+    let slash = PathBuf::from(slash);
+    let slash_config = config(&work);
+    match build_function_with(echo_source(), &gate, &slash, &slash_config, &builder) {
+        Err(HostError::UnsafeWorkDir { problem, .. }) => assert!(problem.contains("symlink")),
+        other => panic!("link/: expected UnsafeWorkDir, got {other:?}"),
+    }
     let file = dir.path().join("file");
     std::fs::write(&file, "").unwrap();
     refused(&file, "not a directory");
@@ -1133,7 +1155,7 @@ fn cache_dir_owner_mode_checked() {
     assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
     assert_eq!(builder.0.get(), 0, "a refused cache_dir reached the build");
 
-    set_umask(0);
+    let umask = Umask::set(0);
     let cache = dir.path().join("fresh/cache");
     build_component_with(
         echo_source(),
@@ -1144,6 +1166,9 @@ fn cache_dir_owner_mode_checked() {
     )
     .unwrap();
     assert_eq!(mode_of(&cache), 0o700);
+    // Missing ancestors are created 0700 too (security LOW-3).
+    assert_eq!(mode_of(cache.parent().unwrap()), 0o700);
+    drop(umask);
 }
 
 /// H2 (D45 e): the component is written `0600` whatever the umask, and the build returns the
@@ -1151,7 +1176,7 @@ fn cache_dir_owner_mode_checked() {
 /// changes neither.
 #[test]
 fn returned_digest_is_of_written_bytes() {
-    set_umask(0o002);
+    let _umask = Umask::set(0o002);
     let dir = private_tempdir();
     let cache = dir.path().join("cache");
     let built = build_component_with(
@@ -1183,7 +1208,7 @@ fn returned_digest_is_of_written_bytes() {
 /// H2: the component file is `0600` even under a umask that allows group and world access.
 #[test]
 fn component_mode_is_private_under_umask_zero() {
-    set_umask(0);
+    let _umask = Umask::set(0);
     let dir = private_tempdir();
     let cache = dir.path().join("cache");
     let built = build_component_with(

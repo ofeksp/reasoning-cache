@@ -27,7 +27,11 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "
 # checks (Unix only).
 rustix = { version = "1.1", default-features = false, features = ["fs", "param", "process", "std"] }
 dirs = "7.0.0"
+# OS randomness for the cache store's per-user MAC key (D45). Already in the tree.
+getrandom = "0.4.3"
 hex = "0.4.3"
+# HMAC-SHA256 over the cache store manifest (D45); RustCrypto, matches `sha2` 0.11.
+hmac = "0.13.0"
 # Unicode general category (Cf check on B-written descriptions, D37). Already in the tree via
 # `url` -> `idna`; data compiled in, no network.
 icu_properties = { version = "2.4.0", default-features = false, features = ["compiled_data"] }

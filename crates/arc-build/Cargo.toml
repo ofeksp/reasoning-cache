@@ -14,8 +14,13 @@ arc-embed.workspace = true
 # Phase 5 builds and dispatches candidates through the host (D39); default features only.
 arc-host.workspace = true
 arc-llm.workspace = true
+# The store key lives in the per-user state directory, beside the D18 ledger (D45).
+dirs.workspace = true
+getrandom.workspace = true
 # The content-addressed component path, checked before a build (D43 h).
 hex.workspace = true
+# The manifest MAC (D45).
+hmac.workspace = true
 icu_properties.workspace = true
 proc-macro2.workspace = true
 # The store opens files without following symlinks and checks them on the handle (D45).

@@ -326,7 +326,8 @@ impl SourceReply {
 }
 
 /// A candidate that passed 03a's checks: its component, module and run (D39 c).
-type Accepted = (PathBuf, Arc<CacheModule>, CandidateRun);
+/// An accepted candidate's component path, module, build-returned digest (D45 e) and run.
+type Accepted = (PathBuf, Arc<CacheModule>, ComponentDigest, CandidateRun);
 
 /// The function being implemented, with its place in the plan.
 struct Target<'a> {
@@ -415,7 +416,7 @@ impl Builder {
                 .await
                 .map_err(host)?;
             let found = match outcome {
-                Ok((component, module, run)) => {
+                Ok((component, module, digest, run)) => {
                     let verdict = (judge.judge(&run, &reference).await)
                         .map_err(|e| phase_error(function(), e, true))?;
                     match verdict {
@@ -426,7 +427,7 @@ impl Builder {
                             );
                             let candidate = Candidate {
                                 function: function(),
-                                digest: module.digest(),
+                                digest,
                                 test_inputs: reply.inputs().cloned(),
                                 source,
                                 reused: reused.map(|h| h.description.clone()),
@@ -683,7 +684,8 @@ impl Target<'_> {
             return self.attempt(reply, env, registry, cfg, cleanup).await;
         };
         let run = self.dispatch(reply, &hit.module, env, registry).await?;
-        Ok(run.map(|run| (hit.entry.component.clone(), Arc::clone(&hit.module), run)))
+        let (component, module) = (hit.entry.component.clone(), Arc::clone(&hit.module));
+        Ok(run.map(|run| (component, module, hit.entry.digest, run)))
     }
 
     /// One written candidate through every check (D39 c): `Ok(Err(feedback))` when B's code
@@ -735,7 +737,12 @@ impl Target<'_> {
                 None
             }
         };
-        let Some(BuiltComponent { path, bytes, .. }) = built.filter(|_| found.is_empty()) else {
+        let Some(BuiltComponent {
+            path,
+            bytes,
+            digest,
+        }) = built.filter(|_| found.is_empty())
+        else {
             return Ok(Err(found));
         };
 
@@ -747,7 +754,7 @@ impl Target<'_> {
             Err(e) => return Ok(Err(host_feedback(e)?)),
         };
         let run = self.dispatch(reply, &module, env, registry).await?;
-        Ok(run.map(|run| (path, module, run)))
+        Ok(run.map(|run| (path, module, digest, run)))
     }
 
     /// Dispatches `module` with the payload (D39 b) and checks what it wrote (D39 c), for a

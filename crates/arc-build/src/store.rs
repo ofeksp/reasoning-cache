@@ -9,12 +9,19 @@
 //! **Layout:** components stay where `build_component` wrote them,
 //! `<dir>/<sha256 of source>.wasm` (D35); the manifest is `<dir>/manifest.json` ([`MANIFEST_FILE`]).
 //!
-//! **Trust (D45 c):** the directory is owner-only and its owner is trusted as the build user;
-//! the manifest is not signed. Loading re-checks every source with the caller's [`SourceGate`]
-//! and the static narration check, accepts a component only under the name `sha256(source).wasm`
-//! and only if its bytes, read once through a handle opened without following symlinks, match
-//! the pinned digest, all before anything is compiled. Compiling applies the host's import
-//! checks (D28) and everything runs in the sandbox (D5). Load is all or nothing.
+//! **Trust (D45 c):** the manifest is signed: its first line is an HMAC-SHA256 of the JSON that
+//! follows, under this user's [`StoreKey`], which lives outside the store. Only a manifest this
+//! user's [`CacheStore::save`] wrote loads; a copied, extracted or hand-made store is refused
+//! before its JSON is parsed. The manifest pins each component's digest, and `save` only pins
+//! the bytes the library's module was compiled from, so a loaded component is one this user's
+//! build produced. Loading also re-checks every source with the caller's [`SourceGate`] and the
+//! static narration check, the entry points' templates and parameters, accepts a component only
+//! under the name `sha256(source).wasm` and only if its bytes, read once through a handle opened
+//! without following symlinks, match the pinned digest, all before anything is compiled.
+//! Compiling applies the host's import checks (D28) and everything runs in the sandbox (D5).
+//! Load is all or nothing.
+
+mod key;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -23,20 +30,23 @@ use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use arc_core::{DescriptionRegistry, RegistryError};
+use arc_core::{DescriptionRegistry, RegistryError, Value};
 use arc_embed::Embedder;
 use arc_host::{
-    CacheModule, ComponentDigest, FunctionRegistry, HostEngine, HostError, SourceError, SourceGate,
+    CacheModule, ComponentDigest, Executor, FunctionRegistry, HostError, SourceError, SourceGate,
 };
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::BuilderConfig;
+pub use key::StoreKey;
+
+use crate::artifacts::{Parameter, Parameters};
 use crate::library::{FunctionLibrary, LibraryEntry};
 use crate::narration::{self, NarrationError};
 use crate::root::{EntryPoints, EntryRecord, ParameterSpec};
+use crate::{BuilderConfig, validate};
 
 /// The manifest's file name in the store directory.
 pub const MANIFEST_FILE: &str = "manifest.json";
@@ -44,15 +54,10 @@ pub const MANIFEST_FILE: &str = "manifest.json";
 pub const FORMAT: &str = "arc-cache-manifest";
 /// The manifest version this build writes and reads.
 pub const VERSION: u64 = 1;
-/// The default manifest cap, checked before parsing (16 MiB).
+/// The default manifest cap (the whole file, MAC line included), checked before reading.
 pub const DEFAULT_MAX_MANIFEST_BYTES: u64 = 16 << 20;
-
-/// [`StoreError::Entry`]: the root is not a listed function.
-pub const UNKNOWN_ROOT: &str = "its root is not a listed function";
-/// [`StoreError::Entry`]: the component or digest differs from the root's.
-pub const ROOT_MISMATCH: &str = "its component or digest differs from its root's";
-/// [`StoreError::Entry`]: the keys are not the template and one query.
-pub const ENTRY_KEYS: &str = "its keys are not its template and one query";
+/// Echoed manifest strings in errors are cut to this many characters.
+const MAX_ECHO_CHARS: usize = 80;
 
 /// The manifest (D45 b). Field order is the serialised order; lists are sorted.
 #[derive(Debug, Serialize, Deserialize)]
@@ -99,22 +104,83 @@ struct EntryJson {
     parameters: Vec<ParameterSpec>,
 }
 
+/// What is wrong with a directory, the manifest, a component or the key file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum FileProblem {
+    /// A symlink (never followed).
+    #[error("a symlink")]
+    Symlink,
+    /// Not a directory.
+    #[error("not a directory")]
+    NotDirectory,
+    /// Not a regular file (a directory, FIFO, socket or device).
+    #[error("not a regular file")]
+    NotRegular,
+    /// Not owned by the effective user.
+    #[error("not owned by this user")]
+    Foreign,
+    /// Group or world writable.
+    #[error("group or world writable")]
+    Writable,
+    /// The key file is readable or writable by group or others.
+    #[error("readable or writable by group or others")]
+    Exposed,
+    /// The key file is not exactly 32 bytes.
+    #[error("not exactly 32 bytes")]
+    WrongSize,
+}
+
+/// What is wrong with an entry record (D45 c, e).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum EntryProblem {
+    /// Its root is not a listed function.
+    #[error("its root is not a listed function")]
+    UnknownRoot,
+    /// Its component or digest differs from its root's.
+    #[error("its component or digest differs from its root's")]
+    RootMismatch,
+    /// (save) Its keys are not its template and one query, or another record shares them.
+    #[error("its keys are not its template and one query")]
+    Keys,
+}
+
+/// What a duplicate is (D13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum DuplicateKind {
+    /// A function description.
+    #[error("description")]
+    Description,
+    /// An entry key (template or query).
+    #[error("entry key")]
+    EntryKey,
+}
+
 /// Why saving or loading a cache failed. On any error nothing is returned and, for a save,
-/// no manifest is written.
+/// no manifest is written. Strings taken from a manifest are cut to 80 characters.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum StoreError {
-    /// The store directory is a symlink, not a directory, not owned by this user, or group or
-    /// world writable.
+    /// The store or key directory is unsafe.
     #[error("cache store {}: {problem}", path.display())]
     UnsafeDir {
         /// The directory.
         path: PathBuf,
         /// What is wrong.
-        problem: &'static str,
+        problem: FileProblem,
+    },
+    /// The manifest, a component or the key file is unsafe.
+    #[error("cache store {}: {problem}", path.display())]
+    UnsafeFile {
+        /// The file.
+        path: PathBuf,
+        /// What is wrong.
+        problem: FileProblem,
     },
     /// A file system error.
-    #[error("cache store: {}: {source}", path.display())]
+    #[error("cache store {}: {source}", path.display())]
     Io {
         /// Where.
         path: PathBuf,
@@ -122,17 +188,35 @@ pub enum StoreError {
         #[source]
         source: std::io::Error,
     },
-    /// The manifest is over the cap (checked before parsing; also refused at save).
-    #[error("cache store: the manifest is {size} bytes, over the cap of {max}")]
-    ManifestTooLarge {
-        /// Its size (at least `max + 1` when read).
+    /// There is no per-user state (or data) directory for the key.
+    #[error("cache store: no per-user state directory for the store key")]
+    NoStateDir,
+    /// The OS random source failed while creating the key.
+    #[error("cache store: no randomness for the store key: {0}")]
+    Random(getrandom::Error),
+    /// The manifest or a component is over its cap (checked on the handle and by the read;
+    /// a manifest over the cap is also refused at save).
+    #[error("cache store {}: {size} bytes, over the cap of {max}", path.display())]
+    TooLarge {
+        /// The file.
+        path: PathBuf,
+        /// Its size (at least `max + 1`).
         size: u64,
         /// The cap.
         max: u64,
     },
-    /// The manifest is not JSON of the schema (including unknown or missing fields).
+    /// The manifest has no well-formed MAC line.
+    #[error("cache store: the manifest is not signed")]
+    NotSigned,
+    /// The manifest's MAC does not verify under this user's key: changed or written elsewhere.
+    #[error("cache store: the manifest's signature does not verify with this user's key")]
+    BadSignature,
+    /// The signed manifest is not JSON of the schema (including unknown or missing fields).
     #[error("cache store: invalid manifest: {0}")]
-    Malformed(String),
+    Malformed(#[source] serde_json::Error),
+    /// The manifest could not be serialised (save).
+    #[error("cache store: the manifest could not be serialised: {0}")]
+    Serialize(#[source] serde_json::Error),
     /// The `format` tag is not [`FORMAT`].
     #[error("cache store: the manifest format is {found:?}, not {FORMAT:?}")]
     WrongFormat {
@@ -149,16 +233,16 @@ pub enum StoreError {
         /// [`VERSION`].
         supported: u64,
     },
-    /// A function description or an entry key (template or query) is listed twice.
+    /// A function description or an entry key is listed twice.
     #[error("cache store: the {what} {value:?} is listed twice")]
     Duplicate {
-        /// `description` or `entry key`.
-        what: &'static str,
+        /// What it is.
+        what: DuplicateKind,
         /// The duplicate.
         value: String,
     },
-    /// A component name is not `<64 lower-case hex>.wasm` or not `sha256(source).wasm`, or (at
-    /// save) the component is not that file directly in the store directory.
+    /// A component name is not `sha256(source).wasm`, or (at save) the component is not that
+    /// file directly in the store directory.
     #[error("cache store: {description:?}: its component is not `<store>/<sha256 of source>.wasm`")]
     BadComponentName {
         /// The function's description.
@@ -173,14 +257,21 @@ pub enum StoreError {
     /// One component is listed under two different digests.
     #[error("cache store: component {0} is listed under two digests")]
     ConflictingDigest(String),
-    /// An entry's root is not a listed function, its component or digest differs from its
-    /// root's, or (save) its keys are not its template and one query.
+    /// An entry record is inconsistent with its root or its keys.
     #[error("cache store: entry {template:?}: {problem}")]
     Entry {
         /// The entry's template.
         template: String,
-        /// What is wrong ([`UNKNOWN_ROOT`], [`ROOT_MISMATCH`] or [`ENTRY_KEYS`]).
-        problem: &'static str,
+        /// What is wrong.
+        problem: EntryProblem,
+    },
+    /// An entry's template, parameters or query fail the checks a built root passed (D44 b).
+    #[error("cache store: entry {template:?}: {}", problems.join("; "))]
+    EntryInvalid {
+        /// The entry's template.
+        template: String,
+        /// What is wrong.
+        problems: Vec<String>,
     },
     /// The source gate rejected a stored source (D30, D45 c).
     #[error("cache store: {description:?}: the source gate rejected it ({} problems)", errors.len())]
@@ -201,25 +292,6 @@ pub enum StoreError {
     /// The narration check could not run.
     #[error(transparent)]
     Narration(#[from] NarrationError),
-    /// The manifest or a component file is a symlink, not a regular file, not owned by this
-    /// user, or group or world writable.
-    #[error("cache store: {name}: {problem}")]
-    UnsafeFile {
-        /// The file name.
-        name: String,
-        /// What is wrong.
-        problem: &'static str,
-    },
-    /// A component file is over `max_component_bytes` (checked on the open handle).
-    #[error("cache store: component {name} is {size} bytes, over the cap of {max}")]
-    ComponentTooLarge {
-        /// The file name.
-        name: String,
-        /// Its size (at least `max + 1`).
-        size: u64,
-        /// The cap.
-        max: u64,
-    },
     /// A component's bytes do not match the pinned digest (or, at save, the module's).
     #[error("cache store: component {0} does not match its digest")]
     DigestMismatch(String),
@@ -232,21 +304,22 @@ pub enum StoreError {
         #[source]
         source: HostError,
     },
-    /// Re-registering failed (embedding), or (save) a library description has no module.
+    /// Re-registering failed (embedding).
     #[error("cache store: {0}")]
     Registry(#[from] RegistryError),
 }
 
-/// What [`CacheStore::load`] needs from the caller (D45 c, d).
+/// What [`CacheStore::load`] needs from the caller (D45 c, d). Owned, so an async caller can
+/// move it into `spawn_blocking`.
 #[derive(Debug, Clone)]
-pub struct LoadEnv<'a> {
-    /// Compiles the components; its config gives `max_component_bytes` and the function
-    /// registry's `do_min_score` (it must be the executor's).
-    pub engine: &'a HostEngine,
+pub struct LoadEnv {
+    /// Compiles the components with its engine and `max_component_bytes`; the library's
+    /// registry resolves at its `do_min_score`. Dispatch loaded modules with this executor.
+    pub executor: Arc<Executor>,
     /// Re-checks every source.
-    pub gate: &'a SourceGate,
-    /// Configures the narration check.
-    pub config: &'a BuilderConfig,
+    pub gate: Arc<SourceGate>,
+    /// Configures the narration check and the entry checks (D44 b caps).
+    pub config: Arc<BuilderConfig>,
     /// Re-embeds every description and entry key.
     pub embedder: Arc<dyn Embedder>,
     /// The entry points' IS1 threshold.
@@ -262,19 +335,27 @@ pub struct LoadedCache {
     pub entry_points: EntryPoints,
 }
 
-/// A cache directory with its manifest (D45 a).
+/// A cache directory with its signed manifest (D45 a, c).
 #[derive(Debug, Clone)]
 pub struct CacheStore {
     dir: PathBuf,
+    key: StoreKey,
     max_manifest_bytes: u64,
 }
 
+/// An opened, checked directory: its handle and its path (for messages and path-based writes).
+struct Dir {
+    fd: File,
+    path: PathBuf,
+}
+
 impl CacheStore {
-    /// The store in `dir` (the build's cache directory), manifest cap
-    /// [`DEFAULT_MAX_MANIFEST_BYTES`].
-    pub fn new(dir: impl Into<PathBuf>) -> Self {
+    /// The store in `dir` (the build's cache directory), signed with `key` (normally
+    /// [`StoreKey::user`]), manifest cap [`DEFAULT_MAX_MANIFEST_BYTES`].
+    pub fn new(dir: impl Into<PathBuf>, key: StoreKey) -> Self {
         Self {
             dir: dir.into(),
+            key,
             max_manifest_bytes: DEFAULT_MAX_MANIFEST_BYTES,
         }
     }
@@ -291,39 +372,43 @@ impl CacheStore {
         &self.dir
     }
 
-    /// Writes the manifest for `library` and `entry_points` (§2.2.1 registries), replacing any
-    /// earlier one atomically (temp file + rename, `0600`). The directory is created `0700` if
-    /// missing and checked like at load. Refused, before anything is written: a component that
-    /// is not `<dir>/<sha256 of source>.wasm`, whose bytes (at most `max_component_bytes`) do
-    /// not match the module's digest, or an entry whose component or digest differ from its
-    /// root's library entry. Equal caches give byte-identical manifests.
+    /// Writes the signed manifest for `library` and `entry_points` (§2.2.1 registries),
+    /// replacing any earlier one atomically (temp file + rename, `0600`). The directory is
+    /// created `0700` if missing (its parent must exist) and checked like at load. Refused,
+    /// before anything is written: a component that is not `<dir>/<sha256 of source>.wasm`,
+    /// whose module was not compiled from the bytes its entry pins, whose bytes on disk (at most
+    /// the executor's `max_component_bytes`) differ, or an entry whose component or digest differ
+    /// from its root's library entry, or whose keys are not its template and one query. Equal
+    /// caches give byte-identical manifests.
+    ///
+    /// # Blocking
+    /// Reads and hashes every component: call it from async code with `spawn_blocking`.
     pub fn save(
         &self,
         library: &FunctionLibrary,
         entry_points: &EntryPoints,
-        max_component_bytes: u64,
+        executor: &Executor,
     ) -> Result<(), StoreError> {
-        let dir = self.open_dir(true)?;
-        let canonical = self.dir.canonicalize().map_err(io_at(&self.dir))?;
+        let dir = open_dir(&self.dir, true)?;
+        let max = max_component_bytes(executor);
+        let canonical = dir.path.canonicalize().map_err(io_at(&dir.path))?;
         let mut functions = Vec::new();
         let mut checked = BTreeSet::new();
         for (description, entry) in library.entries() {
-            let bad_name = || StoreError::BadComponentName {
-                description: description.to_owned(),
-            };
             let name = component_name(&entry.source);
             let parent = entry.component.parent().and_then(|p| p.canonicalize().ok());
             if entry.component.file_name() != Some(name.as_ref())
                 || parent != Some(canonical.clone())
             {
-                return Err(bad_name());
+                let description = description.to_owned();
+                return Err(StoreError::BadComponentName { description });
             }
             let module = library.registry().get_exact(description);
             if module.map(|m| m.digest()) != Some(entry.digest) {
                 return Err(StoreError::DigestMismatch(name));
             }
             if checked.insert(name.clone()) {
-                let bytes = read_file(&dir, &name, max_component_bytes)?;
+                let bytes = read_file(&dir, &name, max)?;
                 if Sha256::digest(&bytes).as_slice() != entry.digest.0 {
                     return Err(StoreError::DigestMismatch(name));
                 }
@@ -343,55 +428,56 @@ impl CacheStore {
             functions,
             entry_points: entries_json(library, entry_points)?,
         };
-        let mut bytes = serde_json::to_vec_pretty(&manifest)
-            .map_err(|e| StoreError::Malformed(e.to_string()))?;
-        bytes.push(b'\n');
+        let mut body = serde_json::to_vec_pretty(&manifest).map_err(StoreError::Serialize)?;
+        body.push(b'\n');
+        let bytes = self.key.sign(&body);
         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         if size > self.max_manifest_bytes {
-            let max = self.max_manifest_bytes;
-            return Err(StoreError::ManifestTooLarge { size, max });
+            let (path, max) = (dir.path.join(MANIFEST_FILE), self.max_manifest_bytes);
+            return Err(StoreError::TooLarge { path, size, max });
         }
-        let mut tmp = tempfile::NamedTempFile::new_in(&self.dir).map_err(io_at(&self.dir))?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&dir.path).map_err(io_at(&dir.path))?;
         (tmp.as_file()
             .set_permissions(fs::Permissions::from_mode(0o600)))
         .and_then(|()| tmp.write_all(&bytes))
         .and_then(|()| tmp.as_file().sync_all())
         .map_err(io_at(tmp.path()))?;
-        let dest = self.dir.join(MANIFEST_FILE);
+        let dest = dir.path.join(MANIFEST_FILE);
         tmp.persist(&dest).map_err(|e| io_at(&dest)(e.error))?;
         Ok(())
     }
 
     /// Loads the cache (§2.2.1 registries for §2.2.2 lookup): checks the directory, reads the
-    /// manifest (capped before parsing), checks its schema, re-checks every source with the
-    /// gate and the narration check, reads and digest-checks every listed component, and only
-    /// then compiles them and re-registers every description and key with `env`'s embedder.
-    /// Only files the manifest lists are read. All or nothing.
-    pub fn load(&self, env: &LoadEnv<'_>) -> Result<LoadedCache, StoreError> {
-        let dir = self.open_dir(false)?;
-        let bytes =
-            read_file(&dir, MANIFEST_FILE, self.max_manifest_bytes).map_err(|e| match e {
-                StoreError::ComponentTooLarge { size, max, .. } => {
-                    StoreError::ManifestTooLarge { size, max }
-                }
-                e => e,
-            })?;
-        let malformed = |e: serde_json::Error| StoreError::Malformed(e.to_string());
-        let header: Header = serde_json::from_slice(&bytes).map_err(malformed)?;
+    /// manifest (capped), verifies its MAC with this store's key **before** parsing it, checks
+    /// its schema, re-checks every source with the gate and the narration check and every entry
+    /// like a built root, reads and digest-checks every listed component, and only then
+    /// compiles them and re-registers every description and key with `env`'s embedder. Only
+    /// files the manifest lists are read. All or nothing.
+    ///
+    /// # Blocking
+    /// Compiles every component and embeds every description and key synchronously (D10, D28):
+    /// call it from async code with `spawn_blocking` (the store and `env` are owned and
+    /// `Clone`).
+    pub fn load(&self, env: &LoadEnv) -> Result<LoadedCache, StoreError> {
+        let dir = open_dir(&self.dir, false)?;
+        let bytes = read_file(&dir, MANIFEST_FILE, self.max_manifest_bytes)?;
+        let body = self.key.verify(&bytes)?;
+        let header: Header = serde_json::from_slice(body).map_err(StoreError::Malformed)?;
         if header.format != FORMAT {
-            return Err(StoreError::WrongFormat {
-                found: header.format.chars().take(64).collect(),
-            });
+            let found = clip(&header.format);
+            return Err(StoreError::WrongFormat { found });
         }
         if header.version != VERSION {
             let (found, supported) = (header.version, VERSION);
             return Err(StoreError::UnsupportedVersion { found, supported });
         }
-        let manifest: Manifest = serde_json::from_slice(&bytes).map_err(malformed)?;
+        let manifest: Manifest = serde_json::from_slice(body).map_err(StoreError::Malformed)?;
         let components = check_functions(&manifest.functions, env)?;
-        check_entries(&manifest)?;
+        check_entries(&manifest, &env.config)?;
 
-        let max = u64::try_from(env.engine.config().max_component_bytes).unwrap_or(u64::MAX);
+        let (engine, max) = (env.executor.engine(), max_component_bytes(&env.executor));
+        // Every listed file is verified before the first one is compiled; peak memory is the
+        // sum of the distinct listed components (D45 h).
         let mut verified = Vec::new();
         for (name, digest) in &components {
             let bytes = read_file(&dir, name, max)?;
@@ -400,21 +486,22 @@ impl CacheStore {
             }
             verified.push((name, *digest, bytes));
         }
-        // Every listed file is verified before the first one is compiled.
         let mut modules = BTreeMap::new();
         for (name, digest, bytes) in verified {
-            let module = CacheModule::compile(env.engine, &bytes).map_err(|source| {
+            let module = CacheModule::compile(engine, &bytes).map_err(|source| {
                 let name = name.clone();
                 StoreError::Compile { name, source }
             })?;
             modules.insert(name.as_str(), (Arc::new(module), digest));
         }
+        // Every function's and entry's component is in `modules` (checked above).
         let module_of = |name: &str| {
             let found = modules.get(name).cloned();
             found.ok_or_else(|| StoreError::DigestMismatch(name.to_owned()))
         };
 
-        let mut registry = FunctionRegistry::new(Arc::clone(&env.embedder), env.engine.config())?;
+        let embedder = &env.embedder;
+        let mut registry = FunctionRegistry::new(Arc::clone(embedder), env.executor.config())?;
         let mut entries = BTreeMap::new();
         for f in &manifest.functions {
             let (module, digest) = module_of(&f.component)?;
@@ -423,15 +510,15 @@ impl CacheStore {
                 source: f.source.clone(),
                 inputs: f.inputs.clone(),
                 outputs: f.outputs.clone(),
-                component: self.dir.join(&f.component),
+                component: dir.path.join(&f.component),
                 digest,
             };
             entries.insert(f.description.clone(), entry);
         }
-        let mut keys = DescriptionRegistry::new(Arc::clone(&env.embedder), env.entry_min_score)?;
+        let mut keys = DescriptionRegistry::new(Arc::clone(embedder), env.entry_min_score)?;
         for e in manifest.entry_points {
             let record = Arc::new(EntryRecord {
-                component: self.dir.join(&e.component),
+                component: dir.path.join(&e.component),
                 digest: module_of(&e.component)?.1,
                 root: e.root,
                 template: e.template.clone(),
@@ -445,41 +532,52 @@ impl CacheStore {
             entry_points: EntryPoints::from_registry(keys),
         })
     }
+}
 
-    /// Opens the store directory without following a symlink at its last component and checks
-    /// it on the handle: a directory owned by this user, not group or world writable. With
-    /// `create`, a missing directory is created `0700` (its parent must exist).
-    fn open_dir(&self, create: bool) -> Result<File, StoreError> {
-        let path = &self.dir;
-        let unsafe_dir = |problem| StoreError::UnsafeDir {
-            path: path.clone(),
-            problem,
+/// Opens `path` as a directory without following a symlink at its last component (trailing
+/// separators are dropped first, so `link/` is not resolved) and checks it on the handle: a
+/// directory owned by this user, not group or world writable. With `create`, a missing
+/// directory is created `0700` (its parent must exist).
+fn open_dir(path: &Path, create: bool) -> Result<Dir, StoreError> {
+    let path: PathBuf = path.components().collect();
+    let unsafe_dir = |problem| StoreError::UnsafeDir {
+        path: path.clone(),
+        problem,
+    };
+    let created = create
+        && match fs::DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(e) => return Err(io_at(&path)(e)),
         };
-        if create {
-            match fs::DirBuilder::new().mode(0o700).create(path) {
-                Ok(()) => fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-                    .map_err(io_at(path))?,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(io_at(path)(e)),
-            }
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = match rustix::fs::open(&path, flags, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        // macOS reports a symlink under `O_DIRECTORY | O_NOFOLLOW` as `ENOTDIR`.
+        Err(Errno::LOOP | Errno::NOTDIR) => {
+            let link = path.symlink_metadata().is_ok_and(|m| m.is_symlink());
+            let problem = if link {
+                FileProblem::Symlink
+            } else {
+                FileProblem::NotDirectory
+            };
+            return Err(unsafe_dir(problem));
         }
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let dir = match rustix::fs::open(path, flags, Mode::empty()) {
-            Ok(fd) => File::from(fd),
-            // macOS reports a symlink under `O_DIRECTORY | O_NOFOLLOW` as `ENOTDIR`.
-            Err(Errno::LOOP | Errno::NOTDIR) => {
-                let link = path.symlink_metadata().is_ok_and(|m| m.is_symlink());
-                return Err(unsafe_dir(if link {
-                    "a symlink"
-                } else {
-                    "not a directory"
-                }));
-            }
-            Err(e) => return Err(io_at(path)(e.into())),
-        };
-        let meta = dir.metadata().map_err(io_at(path))?;
-        owner_mode_problem(&meta).map_or(Ok(dir), |p| Err(unsafe_dir(p)))
+        Err(e) => return Err(io_at(&path)(e.into())),
+    };
+    if created {
+        rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o700)).map_err(|e| io_at(&path)(e.into()))?;
     }
+    let meta = fd.metadata().map_err(io_at(&path))?;
+    if let Some(problem) = owner_mode_problem(&meta, 0o022) {
+        return Err(unsafe_dir(problem));
+    }
+    Ok(Dir { fd, path })
+}
+
+/// The executor's component cap, as `u64`.
+fn max_component_bytes(executor: &Executor) -> u64 {
+    u64::try_from(executor.config().max_component_bytes).unwrap_or(u64::MAX)
 }
 
 /// The entry points as manifest records, sorted by template, each checked against the
@@ -488,43 +586,38 @@ fn entries_json(
     library: &FunctionLibrary,
     entry_points: &EntryPoints,
 ) -> Result<Vec<EntryJson>, StoreError> {
+    let keys_problem = |template: &str| StoreError::Entry {
+        template: clip(template),
+        problem: EntryProblem::Keys,
+    };
     let mut by_template: BTreeMap<&str, (&EntryRecord, Vec<&str>)> = BTreeMap::new();
     for (key, record) in entry_points.registry().iter() {
-        let slot = by_template
-            .entry(&record.template)
-            .or_insert((record, Vec::new()));
+        let slot = (by_template.entry(&record.template)).or_insert((record, Vec::new()));
         if key != record.template {
             slot.1.push(key);
         }
         if *slot.0 != **record {
-            let template = record.template.clone();
-            return Err(StoreError::Entry {
-                template,
-                problem: ENTRY_KEYS,
-            });
+            return Err(keys_problem(&record.template));
         }
     }
     let mut out = Vec::new();
     for (template, (record, queries)) in by_template {
-        let template = template.to_owned();
-        let registered = entry_points.registry().get_exact(&template).is_some();
+        let registered = entry_points.registry().get_exact(template).is_some();
         let ([query], true) = (queries.as_slice(), registered) else {
-            return Err(StoreError::Entry {
-                template,
-                problem: ENTRY_KEYS,
-            });
+            return Err(keys_problem(template));
         };
         let root = library.entry(&record.root);
         let Some(root) =
             root.filter(|r| r.component == record.component && r.digest == record.digest)
         else {
+            let template = clip(template);
             return Err(StoreError::Entry {
                 template,
-                problem: ROOT_MISMATCH,
+                problem: EntryProblem::RootMismatch,
             });
         };
         out.push(EntryJson {
-            template,
+            template: template.to_owned(),
             query: (*query).to_owned(),
             root: record.root.clone(),
             component: component_name(&root.source),
@@ -541,22 +634,22 @@ fn entries_json(
 /// component's pinned digest.
 fn check_functions(
     functions: &[FunctionJson],
-    env: &LoadEnv<'_>,
+    env: &LoadEnv,
 ) -> Result<BTreeMap<String, ComponentDigest>, StoreError> {
     let mut descriptions = BTreeSet::new();
     let mut components = BTreeMap::new();
     for f in functions {
-        let description = f.description.clone();
+        let description = clip(&f.description);
         if !descriptions.insert(&f.description) {
-            let (what, value) = ("description", description);
+            let (what, value) = (DuplicateKind::Description, description);
             return Err(StoreError::Duplicate { what, value });
         }
         if f.component != component_name(&f.source) {
             return Err(StoreError::BadComponentName { description });
         }
-        let digest = parse_digest(&f.digest).ok_or(StoreError::BadDigest {
-            description: description.clone(),
-        })?;
+        let Some(digest) = parse_digest(&f.digest) else {
+            return Err(StoreError::BadDigest { description });
+        };
         match components.get(&f.component) {
             Some(pinned) if *pinned != digest => {
                 return Err(StoreError::ConflictingDigest(f.component.clone()));
@@ -570,7 +663,7 @@ fn check_functions(
                 errors,
             });
         }
-        let problems = narration::check(&f.source, env.config)?;
+        let problems = narration::check(&f.source, &env.config)?;
         if !problems.is_empty() {
             return Err(StoreError::NarrationFailed {
                 description,
@@ -582,30 +675,50 @@ fn check_functions(
     Ok(components)
 }
 
-/// Checks the entries (L6): unique keys (a template equal to its query is a duplicate), a
-/// listed root, and the root's component and digest.
-fn check_entries(manifest: &Manifest) -> Result<(), StoreError> {
+/// Checks the entries (L6, D44 b): unique keys (a template equal to its query is a
+/// duplicate), a listed root with the same component and digest, a template whose slots match
+/// the parameters ([`validate::parameters`]) and a non-blank query within `max_query_bytes`.
+fn check_entries(manifest: &Manifest, cfg: &BuilderConfig) -> Result<(), StoreError> {
+    let functions: BTreeMap<&str, &FunctionJson> = (manifest.functions.iter())
+        .map(|f| (f.description.as_str(), f))
+        .collect();
     let mut keys = BTreeSet::new();
     for e in &manifest.entry_points {
         for key in [&e.template, &e.query] {
             if !keys.insert(key) {
-                let (what, value) = ("entry key", key.clone());
+                let (what, value) = (DuplicateKind::EntryKey, clip(key));
                 return Err(StoreError::Duplicate { what, value });
             }
         }
-        let template = e.template.clone();
-        let root = manifest.functions.iter().find(|f| f.description == e.root);
-        let Some(root) = root else {
-            return Err(StoreError::Entry {
-                template,
-                problem: UNKNOWN_ROOT,
-            });
+        let template = clip(&e.template);
+        let problem = match functions.get(e.root.as_str()) {
+            None => Some(EntryProblem::UnknownRoot),
+            Some(r) if r.component != e.component || r.digest != e.digest => {
+                Some(EntryProblem::RootMismatch)
+            }
+            Some(_) => None,
         };
-        if root.component != e.component || root.digest != e.digest {
-            return Err(StoreError::Entry {
-                template,
-                problem: ROOT_MISMATCH,
-            });
+        if let Some(problem) = problem {
+            return Err(StoreError::Entry { template, problem });
+        }
+        let parameters = Parameters {
+            template: e.template.clone(),
+            parameters: (e.parameters.iter())
+                .map(|p| Parameter {
+                    description: p.description.clone(),
+                    value: Value::Null,
+                    format_example: p.format_example.clone(),
+                    valid_range: p.valid_range.clone(),
+                })
+                .collect(),
+        };
+        let mut problems = validate::parameters(&parameters, cfg);
+        if e.query.trim().is_empty() || e.query.len() > cfg.max_query_bytes {
+            let cap = cfg.max_query_bytes;
+            problems.push(format!("the query is blank or over the cap of {cap} bytes"));
+        }
+        if !problems.is_empty() {
+            return Err(StoreError::EntryInvalid { template, problems });
         }
     }
     Ok(())
@@ -618,58 +731,80 @@ fn component_name(source: &str) -> String {
 
 /// A digest given as exactly 64 lower-case hex digits.
 fn parse_digest(hex_digest: &str) -> Option<ComponentDigest> {
-    let lower = hex_digest
-        .bytes()
-        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let lower = (hex_digest.bytes()).all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     let mut out = [0u8; 32];
     (lower && hex::decode_to_slice(hex_digest, &mut out).is_ok()).then_some(ComponentDigest(out))
 }
 
-/// Why a file or directory is not private to this user, if it is not.
-fn owner_mode_problem(meta: &fs::Metadata) -> Option<&'static str> {
+/// At most [`MAX_ECHO_CHARS`] characters of a manifest string, for an error.
+fn clip(text: &str) -> String {
+    let mut out: String = text.chars().take(MAX_ECHO_CHARS).collect();
+    if out.len() < text.len() {
+        out.push('…');
+    }
+    out
+}
+
+/// Why a file or directory is not private to this user (`forbidden`: the mode bits it must
+/// not have), if it is not.
+fn owner_mode_problem(meta: &fs::Metadata, forbidden: u32) -> Option<FileProblem> {
     if meta.uid() != rustix::process::geteuid().as_raw() {
-        Some("not owned by this user")
-    } else if meta.mode() & 0o022 != 0 {
-        Some("group or world writable")
+        Some(FileProblem::Foreign)
+    } else if meta.mode() & forbidden != 0 {
+        Some(if forbidden == 0o022 {
+            FileProblem::Writable
+        } else {
+            FileProblem::Exposed
+        })
     } else {
         None
     }
 }
 
 /// Opens `name` in `dir` once, without following a symlink (and without blocking on a FIFO),
-/// checks it on that handle (a regular file, private to this user, at most `max` bytes) and
-/// reads it through the same handle with a bounded reader. `name` was checked by the caller
-/// (a component name or [`MANIFEST_FILE`]), so it never leaves `dir`.
-fn read_file(dir: &File, name: &str, max: u64) -> Result<Vec<u8>, StoreError> {
+/// and checks it on that handle: a regular file owned by this user without the `forbidden`
+/// mode bits. `name` is a component name checked by the caller or a fixed file name, so it
+/// never leaves `dir`.
+fn open_in(dir: &Dir, name: &str, forbidden: u32) -> Result<(File, fs::Metadata), StoreError> {
+    let path = dir.path.join(name);
     let unsafe_file = |problem| StoreError::UnsafeFile {
-        name: name.to_owned(),
+        path: path.clone(),
         problem,
     };
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let file = match rustix::fs::openat(dir, name, flags, Mode::empty()) {
+    let file = match rustix::fs::openat(&dir.fd, name, flags, Mode::empty()) {
         Ok(fd) => File::from(fd),
-        Err(Errno::LOOP) => return Err(unsafe_file("a symlink")),
-        Err(e) => return Err(io_at(Path::new(name))(e.into())),
+        Err(Errno::LOOP) => return Err(unsafe_file(FileProblem::Symlink)),
+        Err(e) => return Err(io_at(&path)(e.into())),
     };
-    let meta = file.metadata().map_err(io_at(Path::new(name)))?;
+    let meta = file.metadata().map_err(io_at(&path))?;
     if !meta.is_file() {
-        return Err(unsafe_file("not a regular file"));
+        return Err(unsafe_file(FileProblem::NotRegular));
     }
-    if let Some(problem) = owner_mode_problem(&meta) {
+    if let Some(problem) = owner_mode_problem(&meta, forbidden) {
         return Err(unsafe_file(problem));
     }
+    Ok((file, meta))
+}
+
+/// [`open_in`] (not group or world writable), then at most `max` bytes (checked on the handle,
+/// then by a bounded read through it).
+fn read_file(dir: &Dir, name: &str, max: u64) -> Result<Vec<u8>, StoreError> {
+    let (file, meta) = open_in(dir, name, 0o022)?;
+    let path = || dir.path.join(name);
     let mut bytes = Vec::new();
     if meta.len() <= max {
         (file.take(max.saturating_add(1)))
             .read_to_end(&mut bytes)
-            .map_err(io_at(Path::new(name)))?;
+            .map_err(|e| io_at(&path())(e))?;
     }
-    let size = meta
-        .len()
-        .max(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+    let size = (meta.len()).max(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
     if size > max {
-        let name = name.to_owned();
-        return Err(StoreError::ComponentTooLarge { name, size, max });
+        return Err(StoreError::TooLarge {
+            path: path(),
+            size,
+            max,
+        });
     }
     Ok(bytes)
 }
