@@ -1417,7 +1417,7 @@ async fn run_lm_root(
         .map(|p| (p.description.clone(), p.value.clone()))
         .collect();
     let library = FunctionLibrary::new(Arc::clone(&rig.env.embedder), &rig.env.host).unwrap();
-    crate::implement::run_function(root, &module, payload, &host, library.registry()).await
+    crate::implement::run_function(root, &module, payload, &host, library.registry(), false).await
 }
 
 /// X1: the up-front check measures the query, transcript and golden label as sent; exactly at
@@ -1628,14 +1628,14 @@ async fn a_preflight_refusal_reports_its_elapsed_time() {
     assert_eq!(rig.requests(), (0, 0, 0));
 }
 
-/// Takes 3 s per candidate build (then builds it), as a build in a loaded environment.
+/// Takes 8 s per candidate build, longer than the wall time below, then builds it.
 fn sleepy_build(
     source: &str,
     gate: &SourceGate,
     cache: &Path,
     config: &FunctionBuildConfig,
 ) -> Result<BuiltComponent, HostError> {
-    std::thread::sleep(Duration::from_secs(3));
+    std::thread::sleep(Duration::from_secs(8));
     memo_build(source, gate, cache, config)
 }
 
@@ -1644,14 +1644,14 @@ fn sleepy_build(
 #[tokio::test(flavor = "multi_thread")]
 async fn wall_time_cap_returns_in_time_with_a_build_in_flight() {
     let mut c = cfg(1);
-    c.caps.max_wall_time = Duration::from_secs(1);
+    c.caps.max_wall_time = Duration::from_secs(3);
     let mut rig = Rig::new(c);
     rig.env.build_fn = sleepy_build;
     rig.script(&attempt_replies(&analysis(), ENTRY_RS), &[PASS; 8]);
     let started = Instant::now();
     let e = err(rig.build().await);
     let took = started.elapsed();
-    assert!(took < Duration::from_secs(2), "returned after {took:?}");
+    assert!(took < Duration::from_secs(4), "returned after {took:?}");
     assert!(
         matches!(
             e.error,
@@ -1662,5 +1662,6 @@ async fn wall_time_cap_returns_in_time_with_a_build_in_flight() {
         ),
         "{e:?}"
     );
+    // A build was started and, taking 8 s, was still running at the 3 s deadline.
     assert_eq!(e.usage.candidate_builds, 1);
 }

@@ -230,11 +230,14 @@ pub enum HostFault {
 }
 
 /// Why a run ended without a checked result (D46 f): a host fault, or a primitive call the
-/// build cost cap refused during that run (it ends the build; never feedback).
+/// build cost cap refused during that run (it ends the build; never feedback), or a fixed
+/// payload (the root's Phase 3 values in Phase 5) over the entry-payload limits: no candidate
+/// can change it, so it is never feedback (D39 d).
 #[derive(Debug)]
 pub(crate) enum RunError {
     Host(HostFault),
     CostCap(CostCapError),
+    FixedPayload(ExecError),
 }
 
 impl From<HostFault> for RunError {
@@ -469,7 +472,7 @@ impl Builder {
             let checks = Checks(env, registry, cfg, self.budget());
             let outcome = (target.try_candidate(&reply, reused, &checks, &mut cleanup))
                 .await
-                .map_err(|e| run_error(function(), e))?;
+                .map_err(|e| run_error(function(), e, iteration))?;
             let found = match outcome {
                 Ok((component, module, digest, run)) => {
                     let verdict = (judge.judge(&run, &reference).await)
@@ -831,7 +834,8 @@ impl Target<'_> {
         env: &HostEnv,
         registry: &Arc<FunctionRegistry>,
     ) -> Result<Result<CandidateRun, Vec<Feedback>>, RunError> {
-        run_function(self.function, module, self.payload(reply), env, registry).await
+        let payload = self.payload(reply);
+        run_function(self.function, module, payload, env, registry, self.root).await
     }
 }
 
@@ -840,13 +844,16 @@ impl Target<'_> {
 /// planned output stored under exactly its description, at least one depth-0 narration line.
 /// `Ok(Err(feedback))` when the function's code failed a check, `Err` on a host fault or when
 /// the build cap refused a primitive call of this run (D46 f; checked first, whatever the run
-/// returned). Shared by Phase 5 and root validation (D44 c).
+/// returned). Shared by Phase 5 and root validation (D44 c). With `fixed_payload` (the root in
+/// Phase 5, whose payload is the Phase 3 values), a payload over the host's entry limits is
+/// [`RunError::FixedPayload`], not feedback.
 pub(crate) async fn run_function(
     function: &PlannedFunction,
     module: &Arc<CacheModule>,
     payload: Outputs,
     env: &HostEnv,
     registry: &Arc<FunctionRegistry>,
+    fixed_payload: bool,
 ) -> Result<Result<CandidateRun, Vec<Feedback>>, RunError> {
     let refused = || env.meter.as_ref().and_then(|m| m.take_refusal());
     // A refusal is scoped to the run that made it.
@@ -875,6 +882,9 @@ pub(crate) async fn run_function(
     }
     let invocation = match invoked {
         Ok(invocation) => invocation,
+        Err(e @ ExecError::EntryPayload { .. }) if fixed_payload => {
+            return Err(RunError::FixedPayload(e));
+        }
         Err(e) => return Ok(Err(vec![run_feedback(e)?])),
     };
 
@@ -908,9 +918,16 @@ pub(crate) async fn run_function(
 }
 
 /// Maps a [`RunError`] of a Phase 5 candidate: a refused primitive is a cost-cap error (D46 f),
-/// a refused build a pipeline-cap one (D52 e).
-fn run_error(function: String, e: RunError) -> ImplementError {
+/// a refused build a pipeline-cap one (D52 e). The root's Phase 3 values over the entry limits
+/// end the loop at once as `Exhausted` after `iterations` candidates (no candidate can fix
+/// them; the driver's retry re-plans, D39 d, D52 h).
+fn run_error(function: String, e: RunError, iterations: u32) -> ImplementError {
     match e {
+        RunError::FixedPayload(e) => ImplementError::Exhausted {
+            function,
+            iterations,
+            feedback: vec![feedback(Stage::Run, e.to_string())],
+        },
         RunError::Host(source) => ImplementError::Host { function, source },
         RunError::CostCap(source) => ImplementError::CostCap {
             function,
@@ -1082,8 +1099,9 @@ fn host_feedback(e: HostError) -> Result<Vec<Feedback>, HostFault> {
 }
 
 /// A dispatch error B's code caused, as feedback (D39 d); any other is a host fault. An entry
-/// payload over the host's limits (D51) is B's too (its `test_inputs`, or the root's Phase 3
-/// values), so it is feedback, stage `run` (D39 d, amended by M4/07a).
+/// payload over the host's limits (D51) is a helper's `test_inputs`, which B writes with each
+/// candidate, so it is feedback, stage `run` (D39 d, amended by M4/07a); `run_function`
+/// handles a fixed payload's before this.
 fn run_feedback(e: ExecError) -> Result<Feedback, HostFault> {
     match e {
         ExecError::Guest(_)

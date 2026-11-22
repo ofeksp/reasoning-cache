@@ -395,9 +395,20 @@ impl Root<'_> {
         payload: Outputs,
     ) -> Result<Option<RootFailReason>, RootError> {
         let registry = self.library.registry();
-        let run = run_function(self.function, &self.module, payload, self.env, registry);
+        let run = run_function(
+            self.function,
+            &self.module,
+            payload,
+            self.env,
+            registry,
+            false,
+        );
         let run = run.await.map_err(|e| match e {
             RunError::Host(source) => RootError::Host { source },
+            // Not produced here (`fixed_payload` is off); a host fault if it ever were.
+            RunError::FixedPayload(e) => RootError::Host {
+                source: HostFault::Exec(e),
+            },
             RunError::CostCap(source) => RootError::CostCap {
                 phase: Phase::Primitive { stage: Some(stage) },
                 source: Box::new(source),

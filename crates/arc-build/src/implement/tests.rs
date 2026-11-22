@@ -1190,6 +1190,35 @@ async fn an_oversized_test_input_is_run_feedback() {
     assert!(fb[0].1.contains("max_json_bytes"), "{fb:?}");
 }
 
+/// P1 (round 2): the root runs with the Phase 3 values, which no candidate can change: over
+/// the entry-payload limits they end the loop at once (`Exhausted` after one candidate, so the
+/// driver's retry re-plans), never feedback for another B call.
+#[tokio::test]
+async fn the_roots_oversized_phase_3_values_end_the_loop_at_once() {
+    let mut host = HostConfig::default();
+    host.max_json_bytes = 16;
+    let callees = [(MULTIPLY_DESC, MULTIPLY_RS), (ADD_DESC, ADD_RS)];
+    let env = env_with(&host, &host, &callees);
+    let reply = json!({"source": ENTRY_RS}).to_string();
+    let (r, reqs) = implement("total", &[&reply, &reply], cfg(5, 0), &env).await;
+    assert_eq!(reqs.len(), 1, "no further B call");
+    match r {
+        Err(ImplementError::Exhausted {
+            function,
+            iterations,
+            feedback,
+        }) => {
+            assert_eq!((function.as_str(), iterations), ("total", 1));
+            assert_eq!(stages(&feedback), [Stage::Run], "{feedback:?}");
+            assert!(
+                feedback[0].message.contains("max_json_bytes"),
+                "{feedback:?}"
+            );
+        }
+        other => panic!("expected Exhausted at once, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn iteration_cap_bounds_calls() {
     let bad = helper_reply(&format!("{HASHMAP_ADD}{ADD_RS}"), &json!(3), &json!(4));
