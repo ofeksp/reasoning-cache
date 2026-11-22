@@ -500,6 +500,32 @@ async fn a_round_trip_keeps_the_tie_winner() {
     assert_eq!(listed(&loaded.library), listed(&library));
 }
 
+/// M4/07b S1: the order the production [`FunctionLibrary::register`] records (not the test
+/// `insert` helper) is the order a save writes and a load restores, tie winner included.
+#[tokio::test]
+async fn registered_functions_keep_registration_order() {
+    let f = fixture().await;
+    let mut library = f.library_in(|_, _| {});
+    let module = Arc::clone(library.registry().get_exact(ADD_DESC).unwrap());
+    let entry = library.entry(ADD_DESC).unwrap().clone();
+    for desc in [TIE_FIRST, TIE_SECOND] {
+        library
+            .register(desc.to_owned(), Arc::clone(&module), entry.clone())
+            .await
+            .unwrap();
+    }
+    let names = listed(&library);
+    assert_eq!(names[names.len() - 2..], [TIE_FIRST, TIE_SECOND]);
+    f.try_save(&library, &f.entries).unwrap();
+    let loaded = f.load().unwrap();
+    assert_eq!(listed(&loaded.library), names);
+    let hit = (loaded.library.registry())
+        .resolve("add numbers")
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.description, TIE_FIRST);
+}
+
 /// M4/07b S1: the same for entry keys (IS1 matching over the loaded keys): two queries with
 /// the same bag of words, the "ZZZ" record registered first.
 #[tokio::test]
@@ -740,6 +766,12 @@ async fn save_refuses_entry_record_mismatch() {
     cases.push((
         "no template key",
         one(good.clone(), vec![QUERY]),
+        EntryProblem::Keys,
+    ));
+    // Two keys of one record, neither of them its template.
+    cases.push((
+        "two queries, no template key",
+        vec![(good.clone(), vec![QUERY, "another query"])],
         EntryProblem::Keys,
     ));
     // M4/07b S2: the list order must be the key order, so the query may not come first.

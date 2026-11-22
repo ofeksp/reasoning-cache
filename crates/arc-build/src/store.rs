@@ -592,13 +592,11 @@ fn entries_json(
         problem: EntryProblem::Keys,
     };
     let keys: Vec<(&str, &Arc<EntryRecord>)> = entry_points.registry().iter().collect();
+    let (pairs, rest) = keys.as_chunks::<2>();
     let mut out = Vec::new();
-    for pair in keys.chunks(2) {
-        let [(template, record), (query, other)] = pair else {
-            let record = pair.first().map(|(_, r)| r.template.as_str());
-            return Err(keys_problem(record.unwrap_or_default()));
-        };
-        if *template != record.template || *query == record.template || **other != **record {
+    // Keys are unique, so once the first key is the template the second cannot be.
+    for [(template, record), (query, other)] in pairs {
+        if *template != record.template || **other != **record {
             return Err(keys_problem(&record.template));
         }
         let root = library.entry(&record.root);
@@ -619,6 +617,9 @@ fn entries_json(
             digest: record.digest.to_string(),
             parameters: record.parameters.clone(),
         });
+    }
+    if let Some((_, record)) = rest.first() {
+        return Err(keys_problem(&record.template));
     }
     Ok(out)
 }

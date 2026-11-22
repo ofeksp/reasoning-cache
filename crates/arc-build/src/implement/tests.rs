@@ -163,7 +163,8 @@ pub(crate) fn memo_build(
     // itself, all queued on the build directories' D35 `flock`: on a cold cache ten store
     // tests built the same four sources ten times, and a `function-build` test behind them
     // (`driver::tests::d1_…`) waited past its 180 s watchdog. Released when `_lock` drops
-    // (or the process dies).
+    // (or the process dies). The `<sha>.lock` file stays beside each memoised component; it
+    // never ends in `.wasm`, so nothing that lists components counts it.
     let _lock = {
         let path = shared.with_extension("lock");
         let mut options = std::fs::OpenOptions::new();
@@ -175,8 +176,9 @@ pub(crate) fn memo_build(
     };
     if !shared.is_file() {
         // Guest builds are not byte-reproducible: build into a private directory and link the
-        // result in without replacing, so the first build wins and the shared bytes never
-        // change once they exist (concurrent test processes may build the same source).
+        // result in without replacing. Under the memo lock only one process builds each
+        // source; the no-replace link still keeps the shared bytes fixed if a writer that
+        // skips this lock (or a crashed earlier run) got there first.
         let mut fresh = tempfile::Builder::new();
         fresh.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
         let fresh = fresh.prefix(".build-").tempdir_in(cache_dir()).unwrap();
