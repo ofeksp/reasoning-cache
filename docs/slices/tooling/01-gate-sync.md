@@ -92,6 +92,14 @@ non-negative integers) reject anything else with exit 64. With `CI` set none of 
 - [ ] A12. The pre-push hook queues like any `gate test` (unbounded unless `GATE_SLOT_WAIT` is
   set); its stamp skip still works.
 
+**Test isolation**
+- [ ] A14. Every new script test that runs git clears git's repository environment first
+  (`unset $(git rev-parse --local-env-vars)`, as PR #100 does): under a git hook (pre-push in a
+  linked worktree) git exports `GIT_DIR`, and a test that then creates or changes a throwaway
+  repo would act on the real repository (it happened with `codex-review.test.sh` on 2026-11-22).
+  Tested by running the test files with `GIT_DIR`/`GIT_WORK_TREE` pointing at a sentinel repo and
+  checking the sentinel is untouched.
+
 **Docs**
 - [ ] A13. `docs/ORCHESTRATION.md`, Gates: the slot queue (N, env vars, where holders are
   listed), the gate-pr target lock, the disk floor, the hook behaviour, and that `gate test` takes
