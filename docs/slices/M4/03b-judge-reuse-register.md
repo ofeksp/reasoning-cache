@@ -87,7 +87,7 @@ functions can call it and later reuse searches can find it.
 - [ ] **Host faults** (incl. reuse-search embedding failure) end the loop as in 03a, nothing registered.
 - [ ] **Config:** `reuse_candidates` (default 3, ceiling 8, 0 allowed) and `max_reuse_bytes` (default 64 KiB, minimum 1 KiB) documented; `validate` rejects out-of-range values.
 - [ ] Doc comments cite §2.2.1 Phase 5 and D41; `docs/ARCHITECTURE.md` gets the D41 row ("proposed (M4/03b)") and the construction-pipeline Concepts row mentions J, reuse and registration; `docs/caches/README.md` describes the reuse reply and J's critiques.
-- [ ] No change under `crates/arc-host/src` except the additive `FunctionRegistry::search` (with a test in arc-host); no new dependency; slice-01/02/03a tests unchanged and green (03a tests adapted only where the API changed, behaviour kept).
+- [ ] No change under `crates/arc-host/src` except the additive `FunctionRegistry::search` (with a test in arc-host) and, added in review, `#[derive(Clone)]` on `FunctionRegistry` (and arc-core's `DescriptionRegistry`) for copy-on-write registration; no new dependency; slice-01/02/03a tests unchanged and green (03a tests adapted only where the API changed, behaviour kept).
 
 ## Bounds
 - J calls per function: `max_function_iterations × judge_committee_size × (1 + max_format_retries)`, tested by `iteration_cap_with_failing_judge`.
@@ -122,3 +122,11 @@ none
 - Root-level Stage 1/2, the golden label, entry points (04); persisting the library (05).
 - Running a whole plan bottom-up (06).
 - J's prompt quality against the real model (M5).
+
+## Added in review
+- Registration is copy-on-write: the library registers on a clone of the registry (stored
+  embeddings reused) and swaps its `Arc` only on success, so a cancelled or panicking
+  registration leaves the library unchanged (round 1, rust + security).
+- Slice 08's `HostError::Toolchain` and `BuildMemoryExceeded` are explicit host faults (fail
+  closed; the environment-vs-source split is an M4/07 follow-up), tested (round 2).
+- arc-build test temp dirs are created 0700 (umask-independent, manager request).

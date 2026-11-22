@@ -152,3 +152,9 @@ the orchestration. Sources for that review:
   `Monitor`) before pushing; saying "don't end your turn while waiting" in the resume fixed it.
   The planted-environment criterion ("before or after the config") was stronger than option C
   needs and cost a review round; specs for security slices should state the trust boundary.
+- M4/03b (lead): a spec that names one allowed API addition ("only `search` in arc-host") made
+  three reviewers flag the review-driven `derive(Clone)`; specs should say "additive registry
+  API only" instead. Merging main mid-review surfaced new error variants (slice 08) that only
+  the catch-all classified; all four round-2 reviewers caught it independently. Polling the PR
+  head SHA is a poor signal for a resumed implementer that pushes before its gate finishes; its
+  completion notification is the reliable one.
