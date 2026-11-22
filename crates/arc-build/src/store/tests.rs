@@ -383,12 +383,14 @@ async fn empty_cache_round_trips() {
 }
 
 /// Entry points over hand-made records (the loader's crate-private path), each with `keys`.
-fn forged(f: &Fixture, records: &[(EntryRecord, Vec<&str>)]) -> EntryPoints {
+fn forged<K: AsRef<str>>(f: &Fixture, records: &[(EntryRecord, Vec<K>)]) -> EntryPoints {
     let mut registry = DescriptionRegistry::new(Arc::clone(&f.embedder), 0.5).unwrap();
     for (record, keys) in records {
         let record = Arc::new(record.clone());
         for key in keys {
-            registry.register(*key, Arc::clone(&record)).unwrap();
+            registry
+                .register(key.as_ref(), Arc::clone(&record))
+                .unwrap();
         }
     }
     EntryPoints::from_registry(registry)
@@ -398,8 +400,9 @@ fn good_record(f: &Fixture) -> EntryRecord {
     (**f.entries.registry().get_exact(QUERY).unwrap()).clone()
 }
 
-/// S1: saving twice, saving the loaded cache, and saving entries registered in either order
-/// give byte-identical manifests (entries sorted by template).
+/// S1, M4/07b S2: saving twice and saving the loaded cache give byte-identical manifests;
+/// entries registered in the other order are a different cache (D13 ties) and serialise
+/// differently, each in its registration order, not sorted.
 #[tokio::test]
 async fn save_is_deterministic() {
     let f = fixture().await;
@@ -411,24 +414,160 @@ async fn save_is_deterministic() {
     f.try_save(&loaded.library, &loaded.entry_points).unwrap();
     assert_eq!(fs::read(f.manifest_path()).unwrap(), first);
 
-    let (mut a, mut z) = (good_record(&f), good_record(&f));
+    let (ta, tz, az, za) = two_records(&f, "query a", "query z");
+    f.try_save(&f.library, &forged(&f, &az)).unwrap();
+    let ordered = fs::read(f.manifest_path()).unwrap();
+    assert_eq!(f.manifest()["entry_points"][0]["template"], json!(ta));
+    f.try_save(&f.library, &forged(&f, &za)).unwrap();
+    assert_ne!(fs::read(f.manifest_path()).unwrap(), ordered);
+    assert_eq!(f.manifest()["entry_points"][0]["template"], json!(tz));
+}
+
+/// Two valid entry records, templates "AAA …" and "ZZZ …" with queries `qa` and `qz`, with
+/// their keys, in the orders A then Z and Z then A.
+fn two_records(
+    f: &Fixture,
+    qa: &str,
+    qz: &str,
+) -> (
+    String,
+    String,
+    Vec<(EntryRecord, Vec<String>)>,
+    Vec<(EntryRecord, Vec<String>)>,
+) {
+    let (mut a, mut z) = (good_record(f), good_record(f));
     a.template = format!("AAA {}", a.template);
     z.template = format!("ZZZ {}", z.template);
     let (ta, tz) = (a.template.clone(), z.template.clone());
-    let az = vec![
-        (a.clone(), vec![ta.as_str(), "query a"]),
-        (z.clone(), vec![tz.as_str(), "query z"]),
-    ];
-    let za = vec![
-        (z, vec![tz.as_str(), "query z"]),
-        (a, vec![ta.as_str(), "query a"]),
-    ];
-    f.try_save(&f.library, &forged(&f, &az)).unwrap();
-    let ordered = fs::read(f.manifest_path()).unwrap();
-    f.try_save(&f.library, &forged(&f, &za)).unwrap();
-    assert_eq!(fs::read(f.manifest_path()).unwrap(), ordered);
+    let ra = (a, vec![ta.clone(), qa.to_owned()]);
+    let rz = (z, vec![tz.clone(), qz.to_owned()]);
+    (ta, tz, vec![ra.clone(), rz.clone()], vec![rz, ra])
+}
+
+/// Two descriptions with the same bag of words: under the fake embedder they tie exactly for
+/// every query (D13: the earlier registration wins). Registered in this order, sorting would
+/// reverse them.
+const TIE_FIRST: &str = "two numbers add";
+const TIE_SECOND: &str = "add two numbers";
+
+/// The fixture library plus [`TIE_FIRST`] then [`TIE_SECOND`], both aliases of the adder.
+fn tie_library(f: &Fixture) -> FunctionLibrary {
+    let mut library = f.library_in(|_, _| {});
+    let module = Arc::clone(library.registry().get_exact(ADD_DESC).unwrap());
+    let entry = library.entry(ADD_DESC).unwrap().clone();
+    for desc in [TIE_FIRST, TIE_SECOND] {
+        library.insert(desc, Arc::clone(&module), entry.clone());
+    }
+    library
+}
+
+/// The library's descriptions in the order it lists them.
+fn listed(library: &FunctionLibrary) -> Vec<String> {
+    library.entries().map(|(d, _)| d.to_owned()).collect()
+}
+
+/// M4/07b S1: a query on which two functions tie exactly resolves to the same function after
+/// a save and a load as before (D13's registration-order tiebreak survives the round trip).
+#[tokio::test]
+async fn a_round_trip_keeps_the_tie_winner() {
+    let f = fixture().await;
+    let library = tie_library(&f);
+    assert!(
+        TIE_SECOND < TIE_FIRST,
+        "sorting would put the later one first"
+    );
+    let winner = |l: &FunctionLibrary, q: &str| {
+        let hits = l.registry().search(q, 2).unwrap();
+        assert_eq!(hits.len(), 2, "{q}");
+        assert_eq!(
+            hits[0].score.to_bits(),
+            hits[1].score.to_bits(),
+            "a tie: {q}"
+        );
+        hits[0].description.to_owned()
+    };
+    for q in [TIE_FIRST, TIE_SECOND, "add numbers"] {
+        assert_eq!(winner(&library, q), TIE_FIRST, "{q}");
+    }
+    f.try_save(&library, &f.entries).unwrap();
+    let loaded = f.load().unwrap();
+    for q in [TIE_FIRST, TIE_SECOND, "add numbers"] {
+        assert_eq!(winner(&loaded.library, q), TIE_FIRST, "{q}");
+        let hit = loaded.library.registry().resolve(q).unwrap().unwrap();
+        assert_eq!(hit.description, TIE_FIRST, "{q}");
+    }
+    // Every other description keeps its place too.
+    assert_eq!(listed(&loaded.library), listed(&library));
+}
+
+/// M4/07b S1: the same for entry keys (IS1 matching over the loaded keys): two queries with
+/// the same bag of words, the "ZZZ" record registered first.
+#[tokio::test]
+async fn entry_points_keep_registration_order() {
+    let f = fixture().await;
+    let (_, tz, _, za) = two_records(&f, "zebra yak apples", "apples yak zebra");
+    let entries = forged(&f, &za);
+    let winner = |e: &EntryPoints| {
+        let hits = e.registry().search("yak zebra apples", 2).unwrap();
+        assert_eq!(hits[0].score.to_bits(), hits[1].score.to_bits(), "a tie");
+        hits[0].item.template.clone()
+    };
+    assert_eq!(winner(&entries), tz);
+    f.try_save(&f.library, &entries).unwrap();
+    let loaded = f.load().unwrap();
+    assert_eq!(winner(&loaded.entry_points), tz);
+    let hit = (loaded.entry_points.registry())
+        .resolve("yak zebra apples")
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.item.template, tz);
+    let keys = |e: &EntryPoints| {
+        (e.registry().iter())
+            .map(|(k, _)| k.to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(keys(&loaded.entry_points), keys(&entries));
+}
+
+/// M4/07b S2: a loaded cache re-saves to the bytes it was loaded from, functions and entries
+/// both in a registration order that is not sorted.
+#[tokio::test]
+async fn a_reloaded_cache_resaves_identically() {
+    let f = fixture().await;
+    let library = tie_library(&f);
+    let (_, _, _, za) = two_records(&f, "query a", "query z");
+    f.try_save(&library, &forged(&f, &za)).unwrap();
+    let saved = fs::read(f.manifest_path()).unwrap();
     let m = f.manifest();
-    assert_eq!(m["entry_points"][0]["template"], json!(ta));
+    let in_manifest: Vec<&str> = (m["functions"].as_array().unwrap().iter())
+        .map(|r| r["description"].as_str().unwrap())
+        .collect();
+    assert_eq!(in_manifest, listed(&library));
+    let mut sorted = in_manifest.clone();
+    sorted.sort_unstable();
+    assert_ne!(in_manifest, sorted, "the fixture's order is not sorted");
+    let loaded = f.load().unwrap();
+    f.try_save(&loaded.library, &loaded.entry_points).unwrap();
+    assert_eq!(fs::read(f.manifest_path()).unwrap(), saved);
+}
+
+/// M4/07b S3: a version-1 manifest (sorted lists, from before registration order was kept)
+/// is refused before any component is read or compiled.
+#[tokio::test]
+async fn a_version_1_manifest_is_refused() {
+    let f = fixture().await;
+    f.save();
+    assert_eq!(VERSION, 2);
+    f.edit(|m| m["version"] = json!(1));
+    // A missing component would be an I/O error if the loader got that far.
+    fs::remove_file(f.component(ADD_RS)).unwrap();
+    match f.load() {
+        Err(StoreError::UnsupportedVersion {
+            found: 1,
+            supported: 2,
+        }) => {}
+        other => panic!("expected UnsupportedVersion, got {other:?}"),
+    }
 }
 
 /// S2: a directory the store creates is exactly `0700` and the manifest exactly `0600` (both
@@ -601,6 +740,12 @@ async fn save_refuses_entry_record_mismatch() {
     cases.push((
         "no template key",
         one(good.clone(), vec![QUERY]),
+        EntryProblem::Keys,
+    ));
+    // M4/07b S2: the list order must be the key order, so the query may not come first.
+    cases.push((
+        "query before template",
+        vec![(good.clone(), vec![QUERY, &t[..]])],
         EntryProblem::Keys,
     ));
     let mut fewer = good.clone();
@@ -950,15 +1095,15 @@ async fn manifest_cap_and_schema_refusals() {
     assert!(matches!(r, Err(StoreError::WrongFormat { ref found }) if found == "something-else"));
     reset();
     f.edit(|m| {
-        m["version"] = json!(2);
-        m["new_in_v2"] = json!(true);
+        m["version"] = json!(3);
+        m["new_in_v3"] = json!(true);
     });
     let r = f.load();
     assert!(matches!(
         r,
         Err(StoreError::UnsupportedVersion {
-            found: 2,
-            supported: 1
+            found: 3,
+            supported: 2
         })
     ));
 

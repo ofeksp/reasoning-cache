@@ -53,13 +53,18 @@ pub const MANIFEST_FILE: &str = "manifest.json";
 /// The manifest's `format` tag.
 pub const FORMAT: &str = "arc-cache-manifest";
 /// The manifest version this build writes and reads.
-pub const VERSION: u64 = 1;
+/// 2 lists functions and entry points in registration order (D52); 1 sorted them and is
+/// refused.
+pub const VERSION: u64 = 2;
 /// The default manifest cap (the whole file, MAC line included), checked before reading.
 pub const DEFAULT_MAX_MANIFEST_BYTES: u64 = 16 << 20;
 /// Echoed manifest strings in errors are cut to this many characters.
 const MAX_ECHO_CHARS: usize = 80;
 
-/// The manifest (D45 b). Field order is the serialised order; lists are sorted.
+/// The manifest (D45 b). Field order is the serialised order. `functions` are in the
+/// library's registration order and `entry_points` in the order their templates were
+/// registered (D52): D13 breaks exact ties by registration order, and the loader registers
+/// in list order, so a loaded cache resolves every query as the saved one did.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
@@ -496,7 +501,7 @@ impl CacheStore {
 
         let embedder = &env.embedder;
         let mut registry = FunctionRegistry::new(Arc::clone(embedder), env.executor.config())?;
-        let mut entries = BTreeMap::new();
+        let mut entries = Vec::with_capacity(manifest.functions.len());
         for f in &manifest.functions {
             let (module, digest) = module_of(&f.component)?;
             registry.register(f.description.clone(), module)?;
@@ -507,7 +512,7 @@ impl CacheStore {
                 component: dir.path.join(&f.component),
                 digest,
             };
-            entries.insert(f.description.clone(), entry);
+            entries.push((f.description.clone(), entry));
         }
         let mut keys = DescriptionRegistry::new(Arc::clone(embedder), env.entry_min_score)?;
         for e in manifest.entry_points {
@@ -574,8 +579,10 @@ fn max_component_bytes(executor: &Executor) -> u64 {
     u64::try_from(executor.config().max_component_bytes).unwrap_or(u64::MAX)
 }
 
-/// The entry points as manifest records, sorted by template, each checked against the
-/// library entry of its root (S3).
+/// The entry points as manifest records in registration order (D52), each checked against
+/// the library entry of its root (S3). The keys must have been registered as pairs, a
+/// record's template and then its one query (as `EntryPoints::register` and the loader do),
+/// so that the list order is the key order and a load reproduces it exactly.
 fn entries_json(
     library: &FunctionLibrary,
     entry_points: &EntryPoints,
@@ -584,22 +591,16 @@ fn entries_json(
         template: clip(template),
         problem: EntryProblem::Keys,
     };
-    let mut by_template: BTreeMap<&str, (&EntryRecord, Vec<&str>)> = BTreeMap::new();
-    for (key, record) in entry_points.registry().iter() {
-        let slot = (by_template.entry(&record.template)).or_insert((record, Vec::new()));
-        if key != record.template {
-            slot.1.push(key);
-        }
-        if *slot.0 != **record {
+    let keys: Vec<(&str, &Arc<EntryRecord>)> = entry_points.registry().iter().collect();
+    let mut out = Vec::new();
+    for pair in keys.chunks(2) {
+        let [(template, record), (query, other)] = pair else {
+            let record = pair.first().map(|(_, r)| r.template.as_str());
+            return Err(keys_problem(record.unwrap_or_default()));
+        };
+        if *template != record.template || *query == record.template || **other != **record {
             return Err(keys_problem(&record.template));
         }
-    }
-    let mut out = Vec::new();
-    for (template, (record, queries)) in by_template {
-        let registered = entry_points.registry().get_exact(template).is_some();
-        let ([query], true) = (queries.as_slice(), registered) else {
-            return Err(keys_problem(template));
-        };
         let root = library.entry(&record.root);
         let Some(root) =
             root.filter(|r| r.component == record.component && r.digest == record.digest)
@@ -611,7 +612,7 @@ fn entries_json(
             });
         };
         out.push(EntryJson {
-            template: template.to_owned(),
+            template: (*template).to_owned(),
             query: (*query).to_owned(),
             root: record.root.clone(),
             component: component_name(&root.source),

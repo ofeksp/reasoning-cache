@@ -44,6 +44,9 @@ pub struct LibraryEntry {
 pub struct FunctionLibrary {
     registry: Arc<FunctionRegistry>,
     entries: BTreeMap<String, LibraryEntry>,
+    /// The descriptions in registration order, each once: the order D13 breaks ties by, which
+    /// the store keeps (D52).
+    order: Vec<String>,
 }
 
 /// A registered function a reuse search found (D41 b).
@@ -64,6 +67,7 @@ impl FunctionLibrary {
         Ok(Self {
             registry: Arc::new(FunctionRegistry::new(embedder, config)?),
             entries: BTreeMap::new(),
+            order: Vec::new(),
         })
     }
 
@@ -77,20 +81,25 @@ impl FunctionLibrary {
         self.entries.get(description)
     }
 
-    /// A library from re-registered parts (the store's loader, D45 d).
+    /// A library from re-registered parts (the store's loader, D45 d): `entries` in the order
+    /// `registry` registered their descriptions (D52), each description once.
     pub(crate) fn from_parts(
         registry: FunctionRegistry,
-        entries: BTreeMap<String, LibraryEntry>,
+        entries: Vec<(String, LibraryEntry)>,
     ) -> Self {
+        let order = entries.iter().map(|(d, _)| d.clone()).collect();
         Self {
             registry: Arc::new(registry),
-            entries,
+            entries: entries.into_iter().collect(),
+            order,
         }
     }
 
-    /// Every description with its entry, sorted by description (the store, D45 b).
+    /// Every description with its entry, in registration order (the store, D45 b, D52).
     pub(crate) fn entries(&self) -> impl Iterator<Item = (&str, &LibraryEntry)> {
-        self.entries.iter().map(|(d, e)| (d.as_str(), e))
+        (self.order.iter())
+            .filter_map(|d| self.entries.get_key_value(d))
+            .map(|(d, e)| (d.as_str(), e))
     }
 
     /// Every entry's component path (D43 h: never removed by cleanup).
@@ -154,6 +163,7 @@ impl FunctionLibrary {
         })
         .await??;
         self.registry = Arc::new(next);
+        self.order.push(description.clone());
         self.entries.insert(description, entry);
         Ok(())
     }
@@ -169,6 +179,7 @@ impl FunctionLibrary {
         let mut next = FunctionRegistry::clone(&self.registry);
         next.register(description, module).unwrap();
         self.registry = Arc::new(next);
+        self.order.push(description.to_owned());
         self.entries.insert(description.to_owned(), entry);
     }
 }
