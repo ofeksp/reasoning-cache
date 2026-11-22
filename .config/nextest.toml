@@ -41,6 +41,17 @@ filter = 'package(arc-host) & (test(/^tests::function::/) | binary(e2e_gsm8k))'
 test-group = 'function-build'
 threads-required = 2
 
+# Raised watchdog (M4/07b L3), only for the tests that wait for the first memoised builds of the
+# gsm8k fixture components: `driver::tests::d1_…` and the store tests that build a fixture (not
+# the `key_` ones). On a cold cache those builds queue behind every other build on the D35 target
+# lock. Cold `scripts/gate test` in a fresh worktree, 12-core Mac, load average 16 → 45–57 from
+# other sessions: d1 155 s, store tests up to 173 s (limit 180 s); before the memo lock d1 timed
+# out at 180 s and store tests ran past 360 s. Killed after 5 × 60 s. Listed first: the first
+# override that sets `slow-timeout` wins, the group override below still applies to d1.
+[[profile.default.overrides]]
+filter = 'package(arc-build) & (test(=driver::tests::d1_builds_saves_and_reports_a_loadable_cache) | (test(/^store::tests::/) & !test(/^store::tests::key_/)))'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 # The Phase 5 candidate loop tests (M4/03a), root validation (M4/04) and the build driver tests
 # (M4/06a) build through the
 # same directories (cached by source under `target/arc-build-fn`, so a warm run builds only the
