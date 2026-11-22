@@ -34,7 +34,11 @@ gives no threshold and no rounding rule; D8/D12/D13 make them configurable. Deci
   creation. The `onnx` feature still compiles and passes clippy `-D warnings` and the tests under
   `--all-features`; the crate-private loader, checksum, tokenizer and pooling code stays tested by
   its existing unit tests (moved to call the private functions where they went through
-  `from_dir`), so the candle slice can reuse it.
+  `from_dir`), so the candle slice can reuse it. Code that becomes unreachable from public paths
+  is kept, not deleted: silence `dead_code` on the smallest scope with a reason naming D49 (a
+  scoped `#[expect(dead_code, reason = ...)]`/`#[allow]`), not crate-wide. `GemmaEmbedder`, its
+  `embed`/`with_purpose`/`config` and `GemmaConfig` stay public (no downstream breakage); they
+  simply cannot be constructed into a working embedder.
 - [ ] A3. The `#[ignore]` tests that need real weights or ONNX Runtime no longer claim to test a
   working backend: they either assert the disabled error or say in the ignore reason that the
   backend is disabled by D49.
@@ -51,13 +55,17 @@ gives no threshold and no rounding rule; D8/D12/D13 make them configurable. Deci
   clearly below the threshold (at least 1e-4 below) is still a miss, and a NaN score never hits.
   No other code compares a similarity score with a threshold.
 - [ ] B2. The tolerance does not change top-down semantics (D12: first layer with any hit wins)
-  or tie-breaking (D13: earlier registration wins); existing tests for both still pass unchanged.
+  or tie-breaking (D13: earlier registration wins); the existing tests for those two rules pass
+  unchanged. Two existing boundary tests intentionally change, because they assert that the next
+  f32 above a score misses: `threshold_is_inclusive_at_context_level` (context.rs ~1039) and the
+  registry's `sample(best.next_up())` miss (registry.rs ~417). Their miss case moves to a
+  threshold at least 1e-4 above the score; they stay the per-caller kill tests for B1.
 - [ ] B3. `arc_embed::cosine_similarity` accumulates in f64 and returns `None` when any input
   component is non-finite or the result is not finite, in addition to the existing `None` cases.
   `[1e20]·[1e20]` gives `Some(1.0)` (was `Some(NaN)`); `[1e-30]·[1e-30]` gives `Some(1.0)` (was
   `None`). The result stays in `[-1, 1]`.
-- [ ] B4. `FakeEmbedder` counts token hits per bucket exactly as integers and converts to f32
-  once, so its output does not depend on token order however many tokens a text has. Existing
+- [ ] B4. `FakeEmbedder` (its real `embed` path, not only a helper) counts token hits per bucket
+  exactly as integers and converts to f32 once, so its output does not depend on token order however many tokens a text has. Existing
   fake vectors for ordinary texts are bit-identical to today's (registry and context tests keep
   their scores).
 - [ ] B5. The deep-hit test (`arc_core::context::tests::query_embedded_once`, "one embed call for
@@ -68,10 +76,14 @@ gives no threshold and no rounding rule; D8/D12/D13 make them configurable. Deci
 - [ ] C1. `Context::exit` with a frame from another context gives the frame back to the caller
   in the error, so the owner context can still exit it; the other context's stack is unchanged.
   The extended test exits the returned frame from its owner successfully.
-- [ ] C2. The Gemma prepare path never allocates a per-text string longer than the prefix plus
-  the tokenizer's input byte cap, however long the input text; the cut is on a char boundary, and
-  the tokens produced are identical to today's for texts both below and above the cap.
-- [ ] C3. ONNX tests that create directories or files use a private `tempfile::TempDir` (mode
+- [ ] C2. The Gemma prepare path never allocates a per-text string longer than the tokenizer's
+  input byte cap on the prefixed string (today applied after the copy, tokenize.rs:77-87), plus at
+  most one char, however long the input text: the text is cut before the copy to the largest char
+  boundary within `cap - prefix.len()` (saturating at 0). The tokens produced are identical to
+  today's for texts both below and above the cap. The prefix is trusted operator config
+  (`GemmaConfig`), so it is not itself bounded here.
+- [ ] C3. `tempfile` becomes a dev-dependency of `arc-embed` via `tempfile.workspace = true`.
+  ONNX tests that create directories or files use a private `tempfile::TempDir` (mode
   0700, unpredictable name, removed on drop) instead of `temp_dir()` + pid; no test in `arc-embed`
   uses a predictable shared temp path.
 
@@ -106,7 +118,9 @@ mutant shown in the PR).
   the threshold misses; one test per caller, so removing the tolerance from either fails a test.
 - `arc_embed::tests`: the 1e20 and 1e-30 cases, a NaN and an infinity component give `None` (B3).
 - `arc_embed` fake test: order invariance with counts the f32 accumulator could not represent
-  exactly (B4; a test of a crate-private counting helper is fine if a full text would be too slow).
+  exactly (B4; a test of a crate-private counting helper is fine if a full text would be too slow,
+  provided `embed_text` uses that helper), plus a small full-text test through `embed` (e.g. signs
+  that cancel in one order) so a mutant of the real path is caught.
 - `arc_core::context::tests::query_embedded_once` fixed (B5); the foreign-frame test extended
   (C1).
 - gemma prepare test: a text far over the byte cap gives the same tokens as its cap-length
@@ -125,4 +139,8 @@ mutant shown in the PR).
 - Paired document/query embedding (D21 limitation only).
 
 ## Spec review
-<filled after the reviewer-spec pass>
+One `reviewer-spec` pass (lead's worktree, 2026-11-22): 0 blockers, 2 majors, 4 minors. Fixed:
+the two existing boundary tests that the tolerance must change are named (B2); dead-code handling
+of the disabled backend is stated (A2); `tempfile` dev-dependency (C3); the C2 cut point and the
+trusted prefix; B4 must go through the real `embed` path. Not changed: D49 is the number the
+manager's brief assigns (D46/D47 reserved by slice 06, D48 by slice 10).
