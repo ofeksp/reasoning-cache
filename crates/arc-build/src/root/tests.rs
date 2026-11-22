@@ -215,7 +215,8 @@ async fn passes_and_registers_both_keys() {
     ] {
         let hit = reg.resolve(near).unwrap().expect("close enough");
         assert_eq!(hit.description, key);
-        assert!(hit.score >= reg.min_score());
+        // D49 b: the one threshold rule, never a raw comparison.
+        assert!(arc_core::meets_threshold(hit.score, reg.min_score()));
         assert!(Arc::ptr_eq(hit.item, by_query));
     }
     assert!(reg.resolve("zebra xylophone quantum").unwrap().is_none());

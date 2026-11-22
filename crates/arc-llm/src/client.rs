@@ -35,6 +35,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use backon::{ExponentialBuilder, Retryable as _};
+use secrecy::{ExposeSecret, SecretString};
 
 use crate::Role;
 use crate::budget::{BudgetError, BudgetGuard, RunReport};
@@ -249,6 +250,99 @@ fn reason(message: String) -> StopReason {
     Arc::from(Box::<dyn Error + Send + Sync>::from(message))
 }
 
+/// Shown in place of the API key in errors.
+const REDACTED: &str = "[redacted]";
+
+/// Keeps the live client's API key out of the errors it returns (D50 d): any string that
+/// contains it (or its Debug-escaped form) has it replaced, and a kept body that may hold it
+/// in any decoded form is dropped.
+#[derive(Debug)]
+struct Redactor(SecretString);
+
+impl Redactor {
+    fn text(&self, s: &mut String) {
+        let key = self.0.expose_secret();
+        let quoted = format!("{key:?}");
+        let escaped = quoted.get(1..quoted.len().saturating_sub(1)).unwrap_or(key);
+        for k in [key, escaped] {
+            if s.contains(k) {
+                *s = s.replace(k, REDACTED);
+            }
+        }
+    }
+
+    fn transport(&self, e: &mut TransportError) {
+        match e {
+            TransportError::Api {
+                error_type,
+                message,
+                request_id,
+                ..
+            } => {
+                self.text(error_type);
+                self.text(message);
+                if let Some(r) = request_id {
+                    self.text(r);
+                }
+            }
+            TransportError::Decode { message, body } => {
+                self.text(message);
+                if crate::replay::may_contain(body, self.0.expose_secret()) {
+                    REDACTED.clone_into(body);
+                }
+            }
+            TransportError::Network { message, .. } | TransportError::Io(message) => {
+                self.text(message);
+            }
+            TransportError::ReplayMiss { .. } => {}
+        }
+    }
+
+    fn budget(&self, e: &mut BudgetError) {
+        match e {
+            BudgetError::Undecodable {
+                source,
+                settle_error,
+                ..
+            } => {
+                self.transport(source);
+                if let Some(e) = settle_error {
+                    self.budget(e);
+                }
+            }
+            BudgetError::Flagged {
+                unknown_models,
+                nonstandard,
+                ..
+            } => unknown_models
+                .iter_mut()
+                .chain(nonstandard)
+                .for_each(|s| self.text(s)),
+            _ => {}
+        }
+    }
+
+    fn llm(&self, e: &mut LlmError) {
+        match e {
+            LlmError::Transport(t) => self.transport(t),
+            LlmError::Budget(b) => self.budget(b),
+            LlmError::Refused {
+                category,
+                explanation,
+                served_model,
+                ..
+            } => {
+                category
+                    .iter_mut()
+                    .chain(explanation)
+                    .for_each(|s| self.text(s));
+                self.text(served_model);
+            }
+            _ => {}
+        }
+    }
+}
+
 enum Mode {
     /// Replay or fake: no money, no guard.
     Free(Arc<dyn Transport>),
@@ -305,6 +399,8 @@ pub struct LlmClient {
     /// `sleep` is tokio's, so `complete` first checks the runtime has a timer (D48).
     probe_timer: bool,
     stop: Stop,
+    /// Live clients: keeps the API key out of errors and the ledger (D50 d).
+    redactor: Option<Arc<Redactor>>,
     #[cfg(test)]
     fail_next_blocking: AtomicBool,
     /// Test hook: guard work panics after it ran (read when the task runs).
@@ -351,6 +447,7 @@ impl LlmClient {
             sleep,
             probe_timer: true,
             stop,
+            redactor: None,
             #[cfg(test)]
             fail_next_blocking: AtomicBool::new(false),
             #[cfg(test)]
@@ -359,8 +456,14 @@ impl LlmClient {
     }
 
     /// Free: answer from fixtures in `dir` ([`ReplayTransport`]).
+    /// Recorded `retry-after`s are honoured without waiting (replay has no rate limit, D50 a).
     pub fn replay(roles: RoleConfigs, dir: impl Into<PathBuf>) -> Self {
-        Self::new(roles, Mode::Free(Arc::new(ReplayTransport::new(dir))))
+        let client = Self::new(roles, Mode::Free(Arc::new(ReplayTransport::new(dir))));
+        Self {
+            sleep: Arc::new(|_| Box::pin(std::future::ready(()))),
+            probe_timer: false,
+            ..client
+        }
     }
 
     /// Free: a scripted [`FakeTransport`] (pass an `Arc` to keep inspecting it).
@@ -414,6 +517,7 @@ impl LlmClient {
                 return Err(e.into());
             }
         }
+        let redactor = Some(Arc::new(Redactor(http.key().clone())));
         let (transport, recorder): (Arc<dyn Transport>, _) = match record {
             None => (Arc::new(http), None),
             Some(dir) => {
@@ -430,7 +534,10 @@ impl LlmClient {
             guard,
             recorder,
         };
-        Ok(Self::new(roles, mode))
+        Ok(Self {
+            redactor,
+            ..Self::new(roles, mode)
+        })
     }
 
     /// Any transport behind `guard` (tests: a paid fake).
@@ -534,7 +641,23 @@ impl LlmClient {
     /// A refusal is settled first, then returned as [`LlmError::Refused`] (D17).
     /// Cancelling the future (including during a backoff sleep) leaves the reservation
     /// open at its estimate (conservative).
+    ///
+    /// A live client's errors (and stop reasons) never contain its API key (D50 d).
     pub async fn complete(
+        &self,
+        role: Role,
+        req: MessagesRequest,
+    ) -> Result<MessagesResponse, LlmError> {
+        let out = self.complete_unredacted(role, req).await;
+        out.map_err(|mut e| {
+            if let Some(r) = &self.redactor {
+                r.llm(&mut e);
+            }
+            e
+        })
+    }
+
+    async fn complete_unredacted(
         &self,
         role: Role,
         req: MessagesRequest,
@@ -564,8 +687,9 @@ impl LlmClient {
         };
         let req = Arc::new(req);
         let to_price = Arc::clone(&req);
+        let key = self.redactor.as_ref().map(|r| r.0.clone());
         let reservation = self
-            .guard_work(move || guard.reserve(role, &to_price))
+            .guard_work(move || Ok(guard.reserve(role, &to_price)?.redacting(key)))
             .await?;
         let failed = match self.send(Arc::clone(transport), req).await {
             Ok(raw) => {
@@ -638,6 +762,8 @@ impl LlmClient {
         let panic_after = Arc::clone(&self.panic_after_guard_work);
         let work = self.blocking(move || {
             let _unwinding = unwinding;
+            // A stop reason is the error's `Display`, which carries no response text but
+            // ledger-cleaned (so key-free) model names and flags (D50 d).
             let out = f();
             #[cfg(test)]
             if panic_after.load(Ordering::SeqCst) {
