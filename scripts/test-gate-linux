@@ -96,6 +96,7 @@ mkdir -p "$repo/scripts"
 cat >"$repo/scripts/gate" <<'EOF'
 #!/usr/bin/env bash
 echo "${GATE_MIN_FREE_GB-unset}" >"$FAKE_DIR/gate-min-free"
+echo "$1" >"$FAKE_DIR/gate-level"
 case "${FAKE_GATE:-pass}" in
   pass) exit 0 ;;
   fail) exit 3 ;;
@@ -141,6 +142,10 @@ running
 check "argument: live refused" test "$rc" = 64
 (cd "$repo" && LIMA_INSTANCE=-x "$gate_linux" HEAD fast) >"$out" 2>&1; rc=$? last="$(tail -n 1 "$out")"
 check "argument: LIMA_INSTANCE starting with - refused" test "$rc" = 64
+(cd "$repo" && "$gate_linux") >"$out" 2>&1; rc=$? last="$(tail -n 1 "$out")"
+check "argument: default level is linux" eval '[[ $rc == 0 && $last == *"PASS linux"* && "$(cat "$fake/gate-level")" == linux ]]'
+(cd "$repo" && "$gate_linux" HEAD test) >"$out" 2>&1; rc=$? last="$(tail -n 1 "$out")"
+check "argument: explicit level passed to the gate" eval '[[ $rc == 0 && "$(cat "$fake/gate-level")" == test ]]'
 
 mkdir -p "$home/src/other"; : >"$home/src/other/keep"
 check "checkout: non-empty unmarked dir refused" run 94 "FAIL fast" GATE_LINUX_CHECKOUT='~/src/other'

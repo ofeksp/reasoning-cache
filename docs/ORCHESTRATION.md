@@ -58,9 +58,16 @@ to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; i
   From 1,200 on, the CI run happens only for slices with platform-specific (Linux) tests.
 - **Temporary (user, 2026-11-21): Actions is down** until the monthly minutes reset. Merge on
   `merge-pr`'s local gate alone. A slice with Linux-only code or tests (signals, rlimits,
-  `/proc`, the sandbox) also needs `scripts/gate-linux <head-sha> test` on the same head (Lima
-  VM, aarch64, so an x86_64-only difference waits for CI), its result line in the PR;
+  `/proc`, the sandbox) also needs `scripts/gate-linux <head-sha>` on the same head (Lima VM,
+  aarch64, so an x86_64-only difference waits for CI), its result line in the PR. Its default
+  level `linux` builds and tests only the crates with Linux-only code (`linux_crates` in
+  `scripts/gate`); use level `test` when the slice changes Linux behaviour elsewhere.
   `scripts/gate-linux --help` has the details. Delete this item when CI works again.
+- **Linux cross-check (no VM):** on macOS, `gate fast` also runs clippy for
+  `x86_64-unknown-linux-gnu` over the workspace, so Linux-only code at least compiles and lints
+  before any VM run. It needs `zig` (`scripts/bootstrap.sh` installs it) as the C cross compiler.
+  Code under `cfg(target_os = "linux")` belongs in a `linux_crates` crate, as a thin layer over
+  plain functions that the macOS tests cover (e.g. `rss::parse_stat`).
 
 **Hooks** (block with exit 2, so the agent sees the output and keeps working):
 - `SubagentStop` (implementer): passes at once when the working tree has a matching pass stamp

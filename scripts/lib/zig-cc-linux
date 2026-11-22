@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# C compiler for the gate's Linux cross-check (scripts/gate, run_linux_check): `zig cc` ships
+# glibc headers, so build scripts that compile C (aws-lc-sys) work without a Linux sysroot.
+# cc-rs adds its own `--target=<rust triple>`, which zig does not accept; drop it.
+set -euo pipefail
+args=()
+for a in "$@"; do
+  case "$a" in --target=*) continue ;; esac
+  args+=("$a")
+done
+exec zig cc -target x86_64-linux-gnu "${args[@]}"
