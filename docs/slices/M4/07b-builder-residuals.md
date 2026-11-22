@@ -149,4 +149,6 @@ sequential, so they never edit the row in parallel.
 - Re-recording any replay fixture (paid).
 
 ## Spec review
-reviewer-spec (one run, no PR yet): 0 blockers, 2 majors, 5 minors. Fixed: D52 sequencing between 07b and 07a stated; store-order design fixed in S2/S3 (list order per kind, recorded in `arc-build`'s library, manifest version 2, v1 refused); L1 names its cause, its mutant runs under load, and an arc-host production need stops and escalates; equivalent mutants get a durable comment; raised timeouts are scoped overrides; R1 expects accept-and-record.
+Round 1 on PR #97 (tests, rust, security, spec): 1 major (tests: the L1 test passed a fresh-budget-per-callee mutant at load 67–107; fixed with a 1 s budget), minors fixed in the same push (store.rs survivor and `register` order tests, `IndexMap` library, comments, D52 c wording). L5 was added by the manager and done in this PR.
+
+Spec: reviewer-spec (one run, no PR yet): 0 blockers, 2 majors, 5 minors. Fixed: D52 sequencing between 07b and 07a stated; store-order design fixed in S2/S3 (list order per kind, recorded in `arc-build`'s library, manifest version 2, v1 refused); L1 names its cause, its mutant runs under load, and an arc-host production need stops and escalates; equivalent mutants get a durable comment; raised timeouts are scoped overrides; R1 expects accept-and-record.
