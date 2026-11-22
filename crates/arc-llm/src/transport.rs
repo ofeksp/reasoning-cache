@@ -90,10 +90,27 @@ pub enum TransportError {
 
 impl TransportError {
     /// A [`TransportError::Api`] from a non-2xx `status` and its error `body`. A body that is
-    /// not the documented error shape is a [`TransportError::Decode`] (body truncated to
-    /// [`MAX_DECODE_BODY`]).
+    /// not exactly the documented error shape (a JSON object with `type` `"error"` and an
+    /// `error` object with string `type` and `message`; D48) is a [`TransportError::Decode`]
+    /// (body truncated to [`MAX_DECODE_BODY`]).
     pub fn from_error_body(status: u16, body: &str, retry_after: Option<Duration>) -> Self {
-        match serde_json::from_str::<crate::wire::ApiErrorBody>(body) {
+        let parsed = serde_json::from_str::<serde_json::Value>(body).and_then(|v| {
+            // serde's derive also accepts arrays for structs: require objects.
+            if !v.is_object() || !v.get("error").is_some_and(serde_json::Value::is_object) {
+                return Err(serde::de::Error::custom("not an API error object"));
+            }
+            // From the original text, not `v`: the derive rejects duplicate keys there, which
+            // a `Value` (last one wins) would hide.
+            let b = serde_json::from_str::<crate::wire::ApiErrorBody>(body)?;
+            if b.kind == "error" {
+                Ok(b)
+            } else {
+                Err(serde::de::Error::custom(
+                    "top-level `type` is not \"error\"",
+                ))
+            }
+        });
+        match parsed {
             Ok(b) => TransportError::Api {
                 status,
                 error_type: b.error.kind,
@@ -215,6 +232,31 @@ mod tests {
         };
         assert_eq!(body, html);
         assert!(message.contains("line 1"), "{message}");
+    }
+
+    #[test]
+    fn only_the_exact_api_error_shape_is_an_api_error() {
+        // JSON, but not the API's `{"type":"error", ...}` shape: a non-API body (D48).
+        for body in [
+            r#"{"type":"gateway_error","error":{"type":"x","message":"y"}}"#,
+            r#"{"error":{"type":"x","message":"y"}}"#,
+            r#"{"type":"error","error":{"type":"x"}}"#,
+            r#"{"type":"error","error":{"type":1,"message":"y"}}"#,
+            r#"{"type":"error","error":"y"}"#,
+            r#"{"type":"error","error":["x","y"]}"#,
+            r#"["error",{"type":"x","message":"y"},null]"#,
+            // Duplicate keys: the struct is parsed from the original text, which rejects them.
+            r#"{"type":"gateway_error","type":"error","error":{"type":"api_error","message":"m"}}"#,
+            r#"{"type":"error","error":"oops","error":{"type":"api_error","message":"m"}}"#,
+        ] {
+            let e = TransportError::from_error_body(500, body, None);
+            assert!(matches!(e, TransportError::Decode { .. }), "{body}: {e:?}");
+        }
+        let ok = r#"{"type":"error","error":{"type":"api_error","message":"y"}}"#;
+        assert!(matches!(
+            TransportError::from_error_body(500, ok, None),
+            TransportError::Api { status: 500, .. }
+        ));
     }
 
     #[test]

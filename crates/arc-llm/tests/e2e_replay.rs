@@ -45,6 +45,8 @@ fn replays_all_fixtures() {
         matches!(&r.content[0], ContentBlock::Thinking { thinking: Some(t), .. } if t.is_empty())
     );
     assert!(r.text().ends_with("Answer: 391"));
+    // The visible text shows its working, not only the answer (m6, on the recorded text).
+    assert!(r.text().contains("340 + 51"), "{}", r.text());
     assert_eq!(r.stop_reason, StopReason::EndTurn);
 
     // T extraction on Haiku 5.5.

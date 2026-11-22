@@ -248,6 +248,23 @@ pub enum InputBlock {
     Raw(ContentBlock),
 }
 
+impl InputBlock {
+    /// The `type` this block has on the wire, whichever variant built it; `None` if it
+    /// serialises to a non-object or to an object without a string `type` (D48).
+    pub(crate) fn wire_type(&self) -> Option<&str> {
+        Some(match self {
+            InputBlock::Text { .. } | InputBlock::Raw(ContentBlock::Text { .. }) => "text",
+            InputBlock::Thinking { .. } | InputBlock::Raw(ContentBlock::Thinking { .. }) => {
+                "thinking"
+            }
+            InputBlock::RedactedThinking { .. }
+            | InputBlock::Raw(ContentBlock::RedactedThinking { .. }) => "redacted_thinking",
+            InputBlock::Raw(ContentBlock::Fallback { .. }) => "fallback",
+            InputBlock::Raw(ContentBlock::Unknown(v)) => return v.get("type")?.as_str(),
+        })
+    }
+}
+
 /// Response body of `POST /v1/messages`. Unmodelled top-level, `usage`, iteration and
 /// fallback-block fields are kept in `extra` maps and re-serialise unchanged; unmodelled
 /// fields of known `text` / `thinking` / `redacted_thinking` blocks are **dropped**. The
@@ -352,6 +369,11 @@ pub enum ContentBlock {
         to: ModelRef,
         /// What caused it.
         trigger: FallbackTrigger,
+        /// Unmodelled outer fields (siblings of `from` / `to` / `trigger`), kept so the
+        /// block is echoed exactly. Keys `type`, `from`, `to` and `trigger` here are never
+        /// serialised (the modelled fields win).
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
     /// Any block type this crate does not know yet, kept whole. Handled by the manual
     /// impls below, so the derived (tagged) code reports precise field errors.
@@ -359,10 +381,32 @@ pub enum ContentBlock {
     Unknown(Value),
 }
 
+/// Keys a fallback block models itself; its `extra` never emits them (D48).
+const FALLBACK_KEYS: [&str; 4] = ["type", "from", "to", "trigger"];
+
 impl Serialize for ContentBlock {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
             ContentBlock::Unknown(v) => v.serialize(s),
+            // Decoding never puts these keys in `extra`; a hand-built block could, and a
+            // second `type` would make the wire type differ from what the guard classifies.
+            ContentBlock::Fallback {
+                from,
+                to,
+                trigger,
+                extra,
+            } if FALLBACK_KEYS.iter().any(|k| extra.contains_key(*k)) => {
+                let mut extra = extra.clone();
+                extra.retain(|k, _| !FALLBACK_KEYS.contains(&k.as_str()));
+                let (from, to, trigger) = (from.clone(), to.clone(), trigger.clone());
+                let block = ContentBlock::Fallback {
+                    from,
+                    to,
+                    trigger,
+                    extra,
+                };
+                ContentBlock::serialize(&block, s)
+            }
             known => ContentBlock::serialize(known, s),
         }
     }

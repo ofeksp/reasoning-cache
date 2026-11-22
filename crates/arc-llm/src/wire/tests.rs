@@ -225,7 +225,10 @@ fn is_refusal_is_exactly_the_stop_reason() {
 fn parses_fallback_iterations() {
     let r = fixture("fallback");
     assert_eq!(r.model, "claude-sonnet-5");
-    let ContentBlock::Fallback { from, to, trigger } = &r.content[0] else {
+    let ContentBlock::Fallback {
+        from, to, trigger, ..
+    } = &r.content[0]
+    else {
         unreachable!("expected fallback block, got {:?}", r.content[0]);
     };
     assert_eq!(from.model, "claude-opus-5-5");
@@ -476,6 +479,64 @@ fn fallback_echo_keeps_unmodelled_fields() {
     assert!(matches!(parsed, ContentBlock::Fallback { .. }));
     assert_eq!(serde_json::to_value(&parsed).unwrap(), block);
     assert_eq!(canon(&parsed.into_input()), canon(&block));
+}
+
+#[test]
+fn fallback_outer_extension_round_trips() {
+    let block = json!({
+        "type": "fallback",
+        "from": {"model": "claude-opus-5-5"},
+        "to": {"model": "claude-sonnet-5"},
+        "trigger": {"type": "refusal"},
+        "attempt": 2,
+        "note": {"nested": [1, "x"]}
+    });
+    let parsed: ContentBlock = serde_json::from_value(block.clone()).unwrap();
+    let ContentBlock::Fallback { extra, .. } = &parsed else {
+        unreachable!("{parsed:?}");
+    };
+    assert_eq!(extra.len(), 2, "outer fields kept, `type` not among them");
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), block);
+    assert_eq!(canon(&parsed.to_input()), canon(&block));
+    assert_eq!(canon(&parsed.into_input()), canon(&block));
+}
+
+#[test]
+fn fallback_extra_cannot_collide_with_modelled_keys() {
+    let extra: Map<String, Value> = serde_json::from_value(json!({
+        "type": "image", "from": {"model": "x"}, "to": "y", "trigger": 1, "keep": true
+    }))
+    .unwrap();
+    let block = ContentBlock::Fallback {
+        from: ModelRef {
+            model: "claude-opus-5-5".into(),
+            extra: Map::new(),
+        },
+        to: ModelRef {
+            model: "claude-opus-5".into(),
+            extra: Map::new(),
+        },
+        trigger: FallbackTrigger {
+            kind: "refusal".into(),
+            category: None,
+            extra: Map::new(),
+        },
+        extra,
+    };
+    let wire = serde_json::to_string(&block).unwrap();
+    // One top-level `type` (plus the trigger's own), one each of `from` / `to` / `trigger`.
+    assert_eq!(wire.matches(r#""type""#).count(), 2, "{wire}");
+    for key in [r#""from""#, r#""to""#, r#""trigger""#] {
+        assert_eq!(wire.matches(key).count(), 1, "{key}: {wire}");
+    }
+    let v: Value = serde_json::from_str(&wire).unwrap();
+    assert_eq!(v["type"], "fallback");
+    assert_eq!(v["from"]["model"], "claude-opus-5-5");
+    assert_eq!(v["keep"], true);
+    // What the guard classifies is what goes on the wire.
+    let input = InputBlock::Raw(block);
+    assert_eq!(input.wire_type(), v["type"].as_str());
+    assert_eq!(serde_json::to_string(&input).unwrap(), wire);
 }
 
 #[test]

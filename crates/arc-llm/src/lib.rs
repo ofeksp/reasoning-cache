@@ -112,6 +112,51 @@ impl fmt::Display for Role {
     }
 }
 
+/// Shared test helpers.
+#[cfg(test)]
+pub(crate) mod test_util {
+    /// A temp dir created 0700, whatever the umask: the ledger refuses a group- or
+    /// world-writable directory (D32), so test dirs must not depend on `umask`.
+    pub(crate) fn private_tempdir() -> tempfile::TempDir {
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        builder.tempdir().unwrap()
+    }
+
+    /// `std::fs::create_dir_all`, but every new directory is 0700 whatever the umask.
+    pub(crate) fn create_private_dir_all(path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder.create(path)
+    }
+
+    /// `std::fs::write`, but a new file is created 0600 whatever the umask (a ledger must
+    /// not be group- or world-writable, D32).
+    pub(crate) fn write_private(
+        path: impl AsRef<std::path::Path>,
+        contents: impl AsRef<[u8]>,
+    ) -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        options.open(path)?.write_all(contents.as_ref())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -5,11 +5,12 @@ use crate::http::HttpTransport;
 use crate::http::tests::{dead_port, raw_server};
 use crate::pricing::{MicroUsd, PriceTable};
 use crate::transport::{SendFuture, sealed};
-use crate::wire::Message;
+use crate::wire::{ContentBlock, InputBlock, Message, MessageRole};
 use jiff::Timestamp;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, VecDeque};
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
@@ -31,7 +32,7 @@ impl Clock for Fixed {
 
 /// A temp ledger (never the real per-user one) and its path.
 fn ledger() -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_util::private_tempdir();
     let path = dir.path().join("ledger.jsonl");
     (dir, path)
 }
@@ -623,7 +624,7 @@ async fn free_clients_skip_the_guard_and_refuse_paid_transports() {
     assert_eq!(paid.calls(), 0);
 
     // Replay: free, and a miss is an error.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_util::private_tempdir();
     let client = LlmClient::replay(RoleConfigs::defaults(), dir.path());
     let err = client
         .complete(Role::Target, req(Role::Target))
@@ -642,7 +643,7 @@ async fn record_errors_fail_the_run() {
     body["content"][0]["text"] = json!(format!("your key is {SENTINEL}"));
     let server = server_answering(ResponseTemplate::new(200).set_body_json(&body)).await;
     let (_d, path) = ledger();
-    let fixtures = tempfile::tempdir().unwrap();
+    let fixtures = crate::test_util::private_tempdir();
     let t = http(&server.uri(), Duration::from_secs(10));
     let client = LlmClient::live(
         RoleConfigs::defaults(),
@@ -906,7 +907,7 @@ async fn gateway_error_keeps_reservation_and_is_not_retried() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&err, LlmError::Transport(TransportError::Network { sent: true, message }) if message == "HTTP 502 with non-JSON body"),
+        matches!(&err, LlmError::Transport(TransportError::Network { sent: true, message }) if message == "HTTP 502 with non-API body"),
         "{err:?}"
     );
     assert_eq!(received(&server).await.len(), 1);
@@ -1248,12 +1249,36 @@ fn complete_without_a_runtime_is_a_setup_error() {
     let fake = Arc::new(FakeTransport::new());
     fake.push_raw(ok_body(HAIKU).to_string());
     let client = LlmClient::fake(RoleConfigs::defaults(), fake.clone());
+    let panics = panics_on_this_thread();
     let err = pollster::block_on(client.complete(Role::Target, req(Role::Target))).unwrap_err();
     assert!(
         matches!(err, LlmError::Setup(SetupError::NoRuntime)),
         "{err:?}"
     );
     assert_eq!(fake.calls(), 0);
+    assert_eq!(
+        panics_on_this_thread(),
+        panics,
+        "no panic (hook) without a runtime"
+    );
+}
+
+thread_local! {
+    static PANICS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Panics seen by the panic hook on the current thread (a counting hook that chains to the
+/// previous one is installed once per process).
+fn panics_on_this_thread() -> usize {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            PANICS.with(|p| p.set(p.get() + 1));
+            prev(info);
+        }));
+    });
+    PANICS.with(std::cell::Cell::get)
 }
 
 #[tokio::test]
@@ -1401,7 +1426,7 @@ async fn finish_with_record_errors_latches_the_run() {
     body["content"][0]["text"] = json!(format!("your key is {SENTINEL}"));
     let server = server_answering(ResponseTemplate::new(200).set_body_json(&body)).await;
     let (_d, path) = ledger();
-    let fixtures = tempfile::tempdir().unwrap();
+    let fixtures = crate::test_util::private_tempdir();
     let t = http(&server.uri(), Duration::from_secs(10));
     let dir = Some(fixtures.path().to_owned());
     let client = LlmClient::live(RoleConfigs::defaults(), t, roomy(&path), dir).unwrap();
@@ -1421,4 +1446,572 @@ async fn finish_with_record_errors_latches_the_run() {
         .unwrap_err();
     assert!(stopped(&err).contains("secret detected"));
     assert_eq!(received(&server).await.len(), 1);
+}
+
+/// `req(Target)` plus an assistant turn (message index 1) carrying `blocks`.
+fn echoing(blocks: Vec<InputBlock>) -> MessagesRequest {
+    let mut r = req(Role::Target);
+    r.messages.push(Message {
+        role: MessageRole::Assistant,
+        content: blocks,
+    });
+    r.messages.push(Message::user("next"));
+    r
+}
+
+fn unknown(v: Value) -> InputBlock {
+    InputBlock::Raw(ContentBlock::Unknown(v))
+}
+
+#[tokio::test]
+async fn paid_unknown_block_type_refused_before_reserve() {
+    let (_d, path) = ledger();
+    let fake = Arc::new(FakeTransport::paid_for_test());
+    let client = LlmClient::guarded(RoleConfigs::defaults(), fake.clone(), roomy(&path));
+    let cases = [
+        (
+            json!({"type": "image", "source": {"data": "AAAA"}}),
+            Some("image"),
+        ),
+        (
+            json!({"type": "tool_result", "content": "x"}),
+            Some("tool_result"),
+        ),
+        (json!({"no_type": true}), None),
+        (json!({"type": 7}), None),
+        (json!("thinking"), None),
+    ];
+    let prices = PriceTable::bundled().unwrap();
+    for (block, expected) in &cases {
+        let text = unknown(json!({"type": "text", "text": "ok"}));
+        let r = echoing(vec![text, unknown(block.clone())]);
+        assert!(prices.max_cost(&r).is_ok(), "max_cost stays total (D43 e)");
+        let err = client.complete(Role::Target, r).await.unwrap_err();
+        let LlmError::Budget(BudgetError::Unboundable {
+            message,
+            block_type,
+        }) = &err
+        else {
+            panic!("{block}: {err:?}");
+        };
+        assert_eq!(*message, 1, "{block}");
+        let shown = expected.map(|t| format!("{t:?}"));
+        assert_eq!(*block_type, shown, "{block}: stored escaped and quoted");
+        let text = err.to_string();
+        assert!(text.contains("message 1"), "{text}");
+        assert!(
+            text.contains(expected.unwrap_or("no string `type`")),
+            "{text}"
+        );
+    }
+    assert_eq!(fake.calls(), 0, "nothing sent");
+    assert_eq!(kinds(&path), [""; 0], "nothing reserved");
+    let report = client.budget_report().await.unwrap().unwrap();
+    assert_eq!(report.role(Role::Target).refusals, 5, "counted as refusals");
+
+    // Not latched; and every boundable wire type passes, also as raw JSON.
+    fake.push_raw(ok_body(HAIKU).to_string());
+    let boundable = echoing(vec![
+        unknown(json!({"type": "text", "text": "a"})),
+        unknown(json!({"type": "thinking", "thinking": "", "signature": "s"})),
+        unknown(json!({"type": "redacted_thinking", "data": "d"})),
+        unknown(json!({"type": "fallback", "from": {"model": OPUS},
+            "to": {"model": "claude-opus-5"}, "trigger": {"type": "refusal"}})),
+    ]);
+    client.complete(Role::Target, boundable).await.unwrap();
+    assert_eq!(fake.calls(), 1);
+
+    // Free clients still send it.
+    let free = Arc::new(FakeTransport::new());
+    free.push_raw(ok_body(HAIKU).to_string());
+    let image = echoing(vec![unknown(cases[0].0.clone())]);
+    LlmClient::fake(RoleConfigs::defaults(), free.clone())
+        .complete(Role::Target, image)
+        .await
+        .unwrap();
+    assert_eq!(free.calls(), 1);
+}
+
+#[test]
+fn live_setup_refuses_role_max_tokens_above_allowance() {
+    let base = [
+        ("ARC_LIVE", "1"),
+        ("ANTHROPIC_API_KEY", SENTINEL),
+        ("ARC_BUDGET_USD", "1"),
+    ];
+    let with = |v: &'static str| {
+        let mut vars = base.to_vec();
+        vars.push(("ARC_MAX_TOKENS_TARGET", v));
+        LlmClient::live_from_env(env(&vars))
+    };
+    let err = with("16001").unwrap_err();
+    let LlmError::Setup(SetupError::MaxTokensAboveAllowance {
+        role,
+        max_tokens,
+        allowance,
+    }) = &err
+    else {
+        panic!("{err:?}");
+    };
+    assert_eq!(
+        (*role, *max_tokens, *allowance),
+        (Role::Target, 16_001, 16_000)
+    );
+    let text = err.to_string();
+    for part in ["T", "16001", "16000", "max_tokens", "config/prices.toml"] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert!(!format!("{err:?}").contains(SENTINEL));
+    // At the allowance it builds.
+    assert!(with("16000").unwrap().is_paid());
+
+    // The crate-private paid constructor checks too.
+    let (_d, path) = ledger();
+    let mut roles = RoleConfigs::defaults();
+    roles.get_mut(Role::Builder).max_tokens = NonZeroU32::new(32_000).unwrap();
+    let t = http("http://127.0.0.1:9", Duration::from_secs(1));
+    let err = LlmClient::live(roles, t, roomy(&path), None).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            LlmError::Setup(SetupError::MaxTokensAboveAllowance {
+                role: Role::Builder,
+                max_tokens: 32_000,
+                allowance: 16_000
+            })
+        ),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn paid_request_max_tokens_above_allowance_refused() {
+    let (_d, path) = ledger();
+    let fake = Arc::new(FakeTransport::paid_for_test());
+    let client = LlmClient::guarded(RoleConfigs::defaults(), fake.clone(), roomy(&path));
+    let sized = |n: u32| {
+        let mut r = req(Role::Target);
+        r.max_tokens = NonZeroU32::new(n).unwrap();
+        r
+    };
+    // Text only: any opaque block this reply produced could be echoed by a smaller role.
+    assert!(
+        PriceTable::bundled()
+            .unwrap()
+            .max_cost(&sized(16_001))
+            .is_ok()
+    );
+    let err = client
+        .complete(Role::Target, sized(16_001))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            LlmError::Budget(BudgetError::MaxTokensAboveAllowance {
+                max_tokens: 16_001,
+                allowance: 16_000
+            })
+        ),
+        "{err:?}"
+    );
+    let text = err.to_string();
+    assert!(text.contains("config/prices.toml"), "{text}");
+    assert_eq!(fake.calls(), 0);
+    assert_eq!(kinds(&path), [""; 0]);
+    let report = client.budget_report().await.unwrap().unwrap();
+    assert_eq!(report.role(Role::Target).refusals, 1);
+    // Not latched: a request at the allowance goes through.
+    fake.push_raw(ok_body(HAIKU).to_string());
+    client.complete(Role::Target, sized(16_000)).await.unwrap();
+    // Free clients still send it.
+    let free = Arc::new(FakeTransport::new());
+    free.push_raw(ok_body(HAIKU).to_string());
+    LlmClient::fake(RoleConfigs::defaults(), free.clone())
+        .complete(Role::Target, sized(16_001))
+        .await
+        .unwrap();
+    assert_eq!(free.calls(), 1);
+}
+
+/// A paid transport that answers with a reply from an unpriced model and, while doing so,
+/// takes the ledger lock, so the settlement that follows waits until the test releases it.
+#[derive(Debug)]
+struct HoldsSettlement {
+    path: PathBuf,
+    held: Mutex<Option<std::fs::File>>,
+    calls: AtomicUsize,
+    model: &'static str,
+}
+
+impl HoldsSettlement {
+    fn new(path: &Path, model: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            path: path.to_owned(),
+            held: Mutex::new(None),
+            calls: AtomicUsize::new(0),
+            model,
+        })
+    }
+
+    /// Resolves once the transport holds the ledger lock, plus a little: a caller's
+    /// deadline that expires while the settlement waits on that lock.
+    async fn deadline(&self) {
+        while self.held.lock().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Wait (bounded) until the run of `client` is latched, without awaiting any call.
+async fn wait_for_latch(client: &LlmClient, path: &Path) -> StopReason {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(reason) = client.stop.latch.get() {
+            return reason;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the guard work never latched; ledger: {:?}",
+            kinds(path)
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+impl sealed::Sealed for HoldsSettlement {}
+
+impl Transport for HoldsSettlement {
+    fn is_paid(&self) -> bool {
+        true
+    }
+
+    fn send<'a>(&'a self, _req: &'a MessagesRequest) -> SendFuture<'a> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let f = std::fs::File::open(&self.path).unwrap();
+            f.lock().unwrap();
+            *self.held.lock().unwrap() = Some(f);
+            Ok(raw(&ok_body(self.model)))
+        })
+    }
+}
+
+#[tokio::test]
+async fn timeout_during_settlement_still_latches() {
+    let (_d, path) = ledger();
+    let lock = Duration::from_secs(20);
+    let g = guard_with_lock(&path, "run", 100_000_000, 100_000_000, lock);
+    let t = HoldsSettlement::new(&path, "claude-mystery-1");
+    let client = LlmClient::guarded(RoleConfigs::defaults(), t.clone(), g.clone());
+    // The caller gives up while the settlement waits on the held lock (arc-host's adapter
+    // timeout); its future is dropped. The deadline starts once the transport holds the
+    // lock, so a slow reserve cannot make the test give up before sending.
+    let call = client.complete(Role::Target, req(Role::Target));
+    tokio::select! {
+        out = call => panic!("complete returned during settlement: {out:?}"),
+        () = t.deadline() => {}
+    }
+    assert_eq!(t.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(kinds(&path), ["reserve"], "settlement still waiting");
+    // Release it: the detached settlement records a flagged cost. Wait for the guard work
+    // itself (never the dropped future).
+    t.held.lock().unwrap().take();
+    wait_for_latch(&client, &path).await;
+    assert_eq!(kinds(&path), ["reserve", "settle"]);
+    // Every client of the run is stopped, with zero transport attempts.
+    let other = LlmClient::guarded(RoleConfigs::defaults(), t.clone(), g);
+    for c in [&client, &other] {
+        let err = c
+            .complete(Role::Target, req(Role::Target))
+            .await
+            .unwrap_err();
+        assert!(stopped(&err).contains("flagged"), "{err:?}");
+    }
+    assert_eq!(t.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(kinds(&path), ["reserve", "settle"]);
+}
+
+#[tokio::test]
+async fn record_failure_stops_other_client_after_drop() {
+    // The reply echoes the key, so the recorder must refuse to write it.
+    let mut body = ok_body(HAIKU);
+    body["content"][0]["text"] = json!(format!("your key is {SENTINEL}"));
+    let server = server_answering(ResponseTemplate::new(200).set_body_json(&body)).await;
+    let (_d, path) = ledger();
+    let fixtures = crate::test_util::private_tempdir();
+    let dir = Some(fixtures.path().to_owned());
+    let t = http(&server.uri(), Duration::from_secs(10));
+    let recording = LlmClient::live(RoleConfigs::defaults(), t, roomy(&path), dir).unwrap();
+    let t = http(&server.uri(), Duration::from_secs(10));
+    let other = LlmClient::live(RoleConfigs::defaults(), t, roomy(&path), None).unwrap();
+    // The paid reply is still settled and returned.
+    let resp = recording
+        .complete(Role::Target, req(Role::Target))
+        .await
+        .unwrap();
+    assert!(resp.text().contains("your key is"));
+    assert_eq!(kinds(&path), ["reserve", "settle"]);
+    drop(recording);
+    let err = other
+        .complete(Role::Target, req(Role::Target))
+        .await
+        .unwrap_err();
+    assert!(stopped(&err).contains("secret detected"), "{err:?}");
+    assert_eq!(received(&server).await.len(), 1);
+    assert_eq!(kinds(&path), ["reserve", "settle"]);
+}
+
+fn overloaded() -> TransportError {
+    TransportError::Api {
+        status: 529,
+        error_type: "overloaded_error".into(),
+        message: String::new(),
+        request_id: None,
+        retry_after: None,
+    }
+}
+
+#[test]
+fn timerless_runtime_is_setup_error() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let no_timer = |err: LlmError| matches!(err, LlmError::Setup(SetupError::NoRuntime));
+
+    // Free, public constructor, retryable reply: refused before sending.
+    let fake = Arc::new(FakeTransport::new());
+    fake.push_error(overloaded());
+    fake.push_raw(ok_body(HAIKU).to_string());
+    let client = LlmClient::fake(RoleConfigs::defaults(), fake.clone());
+    let err = rt
+        .block_on(client.complete(Role::Target, req(Role::Target)))
+        .unwrap_err();
+    assert!(no_timer(err));
+    assert_eq!(fake.calls(), 0);
+
+    // Paid: refused before reserving.
+    let (_d, path) = ledger();
+    let paid = Arc::new(FakeTransport::paid_for_test());
+    paid.push_error(overloaded());
+    let client = LlmClient::guarded(RoleConfigs::defaults(), paid.clone(), roomy(&path));
+    let err = rt
+        .block_on(client.complete(Role::Target, req(Role::Target)))
+        .unwrap_err();
+    assert!(no_timer(err));
+    assert_eq!(paid.calls(), 0);
+    assert_eq!(kinds(&path), [""; 0]);
+
+    // An injected (test) sleep needs no timer.
+    let (sleep, log) = recorded_sleep();
+    let client = LlmClient::fake(RoleConfigs::defaults(), fake.clone()).with_sleep(sleep);
+    rt.block_on(client.complete(Role::Target, req(Role::Target)))
+        .unwrap();
+    assert_eq!(fake.calls(), 2);
+    assert_eq!(log.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn is_retryable_matches_retry_decision() {
+    let api = |status: u16, after: Option<u64>| TransportError::Api {
+        status,
+        error_type: "x".into(),
+        message: String::new(),
+        request_id: None,
+        retry_after: after.map(Duration::from_secs),
+    };
+    let net = |sent: bool| TransportError::Network {
+        message: String::new(),
+        sent,
+    };
+    let cases = [
+        (api(429, None), false),
+        (api(429, Some(60)), true),
+        (api(429, Some(61)), false),
+        (api(500, None), true),
+        (api(529, None), true),
+        (api(400, None), false),
+        (api(500, Some(61)), false),
+        (api(529, Some(61)), false),
+        (api(529, Some(60)), true),
+        (net(false), true),
+        (net(true), false),
+    ];
+    for (err, expected) in cases {
+        let helper = LlmError::Transport(err.clone()).is_retryable();
+        assert_eq!(helper, expected, "is_retryable {err:?}");
+        // The retry loop agrees.
+        let fake = Arc::new(FakeTransport::new());
+        fake.push_error(err.clone());
+        fake.push_raw(ok_body(HAIKU).to_string());
+        let (sleep, _) = recorded_sleep();
+        let client = LlmClient::fake(RoleConfigs::defaults(), fake.clone())
+            .with_sleep(sleep)
+            .with_max_retries(1);
+        let retried = client
+            .complete(Role::Target, req(Role::Target))
+            .await
+            .is_ok();
+        assert_eq!(retried, expected, "retry loop {err:?}");
+        assert_eq!(fake.calls(), if expected { 2 } else { 1 }, "{err:?}");
+    }
+}
+
+#[tokio::test]
+async fn gateway_json_error_is_a_non_api_body() {
+    let body = json!({"type": "gateway_error", "error": {"type": "x", "message": "y"}});
+    let server = server_answering(ResponseTemplate::new(500).set_body_json(body)).await;
+    let (_d, path) = ledger();
+    let (client, sleeps) = live(&server.uri(), roomy(&path));
+    let err = client
+        .complete(Role::Target, req(Role::Target))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, LlmError::Transport(TransportError::Network { sent: true, message }) if message == "HTTP 500 with non-API body"),
+        "{err:?}"
+    );
+    assert!(!err.is_retryable());
+    assert_eq!(received(&server).await.len(), 1, "not retried");
+    assert!(sleeps.lock().unwrap().is_empty());
+    assert_eq!(kinds(&path), ["reserve"], "reservation left open");
+}
+
+#[tokio::test]
+async fn guard_task_panic_after_drop_still_latches() {
+    let (_d, path) = ledger();
+    let lock = Duration::from_secs(20);
+    let g = guard_with_lock(&path, "run", 100_000_000, 100_000_000, lock);
+    // A priced reply: the settlement itself is fine; only the task panics.
+    let t = HoldsSettlement::new(&path, HAIKU);
+    let client = LlmClient::guarded(RoleConfigs::defaults(), t.clone(), g.clone());
+    let call = client.complete(Role::Target, req(Role::Target));
+    tokio::select! {
+        out = call => panic!("complete returned during settlement: {out:?}"),
+        () = t.deadline() => {}
+    }
+    // The future is gone; the pending settlement's task now panics after recording.
+    client.panic_after_guard_work.store(true, Ordering::SeqCst);
+    t.held.lock().unwrap().take();
+    let reason = wait_for_latch(&client, &path).await;
+    assert!(reason.to_string().contains("panicked"), "{reason}");
+    assert_eq!(kinds(&path), ["reserve", "settle"]);
+    let other = LlmClient::guarded(RoleConfigs::defaults(), t.clone(), g);
+    stopped(
+        &other
+            .complete(Role::Target, req(Role::Target))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(t.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn array_shaped_error_bodies_are_non_api() {
+    for body in [
+        r#"{"type":"error","error":["x","y"]}"#,
+        r#"["error",{"type":"x","message":"y"},null]"#,
+    ] {
+        let tpl = ResponseTemplate::new(500).set_body_raw(body, "application/json");
+        let server = server_answering(tpl).await;
+        let (_d, path) = ledger();
+        let (client, _) = live(&server.uri(), roomy(&path));
+        let err = client
+            .complete(Role::Target, req(Role::Target))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                LlmError::Transport(TransportError::Network { sent: true, .. })
+            ),
+            "{body}: {err:?}"
+        );
+        assert_eq!(received(&server).await.len(), 1, "{body}");
+        assert_eq!(kinds(&path), ["reserve"], "{body}: reservation left open");
+    }
+}
+
+#[tokio::test]
+async fn invalid_utf8_error_body_is_non_api() {
+    let mut body = br#"{"type":"error","error":{"type":"api_error","message":""#.to_vec();
+    body.extend_from_slice(b"\xff\xfe");
+    body.extend_from_slice(br#""}}"#);
+    let tpl = ResponseTemplate::new(500).set_body_raw(body, "application/json");
+    let server = server_answering(tpl).await;
+    let (_d, path) = ledger();
+    let (client, _) = live(&server.uri(), roomy(&path));
+    let err = client
+        .complete(Role::Target, req(Role::Target))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, LlmError::Transport(TransportError::Network { sent: true, message }) if message == "HTTP 500 with non-API body"),
+        "{err:?}"
+    );
+    assert_eq!(received(&server).await.len(), 1);
+    assert_eq!(kinds(&path), ["reserve"], "no release");
+}
+
+#[tokio::test]
+async fn unboundable_names_the_message_index_not_the_block_index() {
+    let (_d, path) = ledger();
+    let fake = Arc::new(FakeTransport::paid_for_test());
+    let client = LlmClient::guarded(RoleConfigs::defaults(), fake.clone(), roomy(&path));
+    // Bad block first in message 2: message index 2, block index 0.
+    let mut r = echoing(vec![unknown(json!({"type": "text", "text": "a"}))]);
+    r.messages[2]
+        .content
+        .insert(0, unknown(json!({"type": "image"})));
+    let err = client.complete(Role::Target, r).await.unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            LlmError::Budget(BudgetError::Unboundable { message: 2, .. })
+        ),
+        "{err:?}"
+    );
+    assert_eq!(fake.calls(), 0);
+}
+
+#[tokio::test]
+async fn unboundable_block_type_is_escaped_and_bounded() {
+    let (_d, path) = ledger();
+    let fake = Arc::new(FakeTransport::paid_for_test());
+    let client = LlmClient::guarded(RoleConfigs::defaults(), fake.clone(), roomy(&path));
+    // Both the message and the public field (printed with `{}`) must be log-safe.
+    let refuse = async |t: &str| {
+        let r = echoing(vec![unknown(json!({ "type": t }))]);
+        let err = client.complete(Role::Target, r).await.unwrap_err();
+        let LlmError::Budget(BudgetError::Unboundable {
+            block_type: Some(field),
+            ..
+        }) = &err
+        else {
+            panic!("{err:?}");
+        };
+        let field = field.clone();
+        (err.to_string(), field)
+    };
+    // A namespaced type is shown as it is, quoted.
+    let (text, field) = refuse("vendor/image").await;
+    assert!(text.contains(r#"type "vendor/image""#), "{text}");
+    assert_eq!(field, r#""vendor/image""#);
+    // Control characters are escaped: no raw escape sequence or line break reaches a log.
+    let (text, field) = refuse("x\u{1b}[2J\nFAKE LOG LINE").await;
+    for shown in [&text, &field] {
+        assert!(
+            !shown.contains('\u{1b}') && !shown.contains('\n'),
+            "{shown:?}"
+        );
+        assert!(shown.contains(r"\u{1b}[2J\nFAKE LOG LINE"), "{shown}");
+    }
+    // Long types are cut to a bounded prefix.
+    let long = "t".repeat(10_000);
+    let (text, field) = refuse(&long).await;
+    assert!(text.len() < 400, "{} bytes", text.len());
+    assert!(text.contains(&"t".repeat(64)), "{text}");
+    assert_eq!(field, format!("{:?}", "t".repeat(64)));
+    assert_eq!(fake.calls(), 0);
 }
