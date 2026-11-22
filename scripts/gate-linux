@@ -52,7 +52,7 @@ status="$(limactl list --format '{{.Status}}' "$inst" 2>/dev/null)" ||
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/gate-linux.XXXXXX")"
 guest_bundle="/tmp/gate-linux-$sha.$$.bundle"
-started="" copied=""
+started="" copied="" result=""
 cleanup() {
   local rc=$?
   trap - EXIT INT TERM HUP
@@ -64,6 +64,8 @@ cleanup() {
     echo "gate-linux: stopping $inst (it was stopped before this run)" >&2
     limactl stop "$inst" >/dev/null 2>&1 || echo "gate-linux: could not stop $inst" >&2
   fi
+  # The result line comes last, after any VM stop message.
+  [[ -z "$result" ]] || echo "$result"
   exit "$rc"
 }
 trap cleanup EXIT
@@ -130,7 +132,7 @@ limactl shell --workdir / "$inst" -- bash -c "$guest" gate-linux "$sha" "$level"
 rc=${PIPESTATUS[0]}
 set -e
 arch="$(sed -n 's/^arch=//p' "$log" | tail -n 1)"
-result=PASS
-(( rc == 0 )) || result=FAIL
-echo "gate-linux: $result $level $sha linux/${arch:-unknown} (umask $mask, exit $rc)"
+verdict=PASS
+(( rc == 0 )) || verdict=FAIL
+result="gate-linux: $verdict $level $sha linux/${arch:-unknown} (umask $mask, exit $rc)"
 exit "$rc"
