@@ -99,10 +99,13 @@ impl Layer {
         if layer.dim() == 0 {
             return Err(EmbedError::InvalidDimension(0).into());
         }
-        let keys: Vec<&str> = map.keys().map(String::as_str).collect();
-        let mut embeddings = Vec::with_capacity(keys.len());
-        for chunk in keys.chunks(MAX_EMBED_BATCH) {
-            let batch = embedder.embed(chunk)?;
+        let entries: Vec<(&String, &Value)> = map.iter().collect();
+        layer.entries.reserve(map.len());
+        // Each batch is checked and inserted before the next is requested, so a bad batch
+        // costs no further embedder call.
+        for chunk in entries.chunks(MAX_EMBED_BATCH) {
+            let keys: Vec<&str> = chunk.iter().map(|(k, _)| k.as_str()).collect();
+            let batch = embedder.embed(&keys)?;
             if batch.len() != chunk.len() {
                 return Err(EmbedError::BadOutputCount {
                     expected: chunk.len(),
@@ -110,15 +113,13 @@ impl Layer {
                 }
                 .into());
             }
-            embeddings.extend(batch);
-        }
-        layer.entries.reserve(map.len());
-        for ((description, value), embedding) in map.iter().zip(embeddings) {
-            layer.index.insert((), embedding)?;
-            layer.entries.push(Entry {
-                description: description.clone(),
-                value: value.clone(),
-            });
+            for (&(description, value), embedding) in chunk.iter().zip(batch) {
+                layer.index.insert((), embedding)?;
+                layer.entries.push(Entry {
+                    description: description.clone(),
+                    value: value.clone(),
+                });
+            }
         }
         Ok(layer)
     }
@@ -859,19 +860,17 @@ mod tests {
         let limited = BatchLimited::new(None);
         let layer = Layer::from_map(&limited, &map).unwrap();
         assert_eq!(limited.calls.load(Ordering::SeqCst), 4);
-        // The same layer as one batch: same order, same embeddings.
-        let one = Layer::from_map(&fake(), &map).unwrap();
+        // The same layer as one batch: same order, and row by row the embedding one direct
+        // `embed` call over all keys gives.
         let got: Vec<_> = layer.iter().collect();
-        let want: Vec<_> = one.iter().collect();
+        let want: Vec<_> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
         assert_eq!(got, want);
-        // (The fake hashes tokens into DIM buckets, so some keys collide: compare with the
-        // one-batch layer, not with the key.)
-        for key in map.keys() {
-            let q = fake().embed_one(key).unwrap();
-            let a = layer.load(&q, -1.0).unwrap().unwrap();
-            let b = one.load(&q, -1.0).unwrap().unwrap();
-            assert_eq!((a.description, a.value), (b.description, b.value));
-            assert_eq!(a.score.to_bits(), b.score.to_bits(), "{key}");
+        let keys: Vec<&str> = map.keys().map(String::as_str).collect();
+        let direct = fake().embed(&keys).unwrap();
+        let rows: Vec<&Embedding> = layer.index.iter().map(|((), e)| e).collect();
+        assert_eq!(rows.len(), direct.len());
+        for (i, (row, want)) in rows.iter().zip(&direct).enumerate() {
+            assert_eq!(*row, want, "row {i}");
         }
         // Atomic: a failing chunk (the third) gives no layer, and no later chunk is embedded.
         let failing = BatchLimited::new(Some(3));
@@ -880,6 +879,23 @@ mod tests {
             Err(ContextError::Embed(_))
         ));
         assert_eq!(failing.calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_bad_first_batch_stops_before_the_next() {
+        // Wrong-dimension vectors in the first batch: refused after that one call.
+        let lying = LyingEmbedder {
+            claimed: DIM,
+            inner: CountingEmbedder::new(DIM / 2),
+        };
+        let map: Outputs = (0..2 * MAX_EMBED_BATCH)
+            .map(|i| (format!("key{i}"), json!(i)))
+            .collect();
+        assert!(matches!(
+            Layer::from_map(&lying, &map),
+            Err(ContextError::Embed(_))
+        ));
+        assert_eq!(lying.inner.calls(), 1);
     }
 
     #[test]
