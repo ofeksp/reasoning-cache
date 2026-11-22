@@ -97,6 +97,16 @@ n/a for the paper. D13 (registration-order tiebreak), D45 (b) (manifest format),
   only with the measurement that justifies it written next to it in `.config/nextest.toml`
   (the file's existing style), as a new override scoped to exactly the tests that need it (the
   current arc-build override covers all of `implement::`, `driver::`, `root::`).
+- [ ] L5. (Added by the manager after spec review.) `arc-host tests::dispatch::do_fuel_is_shared`
+  timed out at 180 s under load (about 110 s alone on macOS, 32–79 s on the old Linux CI
+  runner; it runs beside other tests under the 3 × 60 s arc-host watchdog;
+  `docs/handoffs/manager.md`, "CI status"). It passes reliably under load and in the cold
+  `scripts/gate test` run, still fails when fuel is not shared across the `do` tree (a
+  hand-made mutant of the sharing, described in the PR), and keeps a finite watchdog. First
+  lever: the nextest groups in `.config/nextest.toml` (e.g. keep the `cold-build` group from
+  crowding it, or a scoped group/override with its measurement next to it); a test change only
+  if that is not enough. Same rule as L1: only `crates/arc-host/src/tests/` and
+  `.config/nextest.toml`, no `arc-host` production file.
 - [ ] L4. Any other test in `arc-build` found timing out cold in the L2 run for the same cause
   is fixed the same way (listed in the PR).
 
