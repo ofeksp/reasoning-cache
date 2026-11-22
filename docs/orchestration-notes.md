@@ -181,3 +181,10 @@ the orchestration. Sources for that review:
   short `docs/paper-notes.md` holding the paper's construction and invocation details would
   save that fetch and stop leads working from memory. Polling a PR with `gh pr view` prints a
   long `gh event listen` hint on stderr every 10 s; redirect stderr in poll loops.
+- M4/05 (lead, 2026-11-22): the spec proposed an unsigned manifest trusted by directory
+  ownership; the security reviewer's PoC (swapped component, re-pinned digest) showed that
+  ownership says who copied a store, not who built it, and the fix (HMAC with a per-user key)
+  nearly doubled the slice (~400 → ~768 lines). Lesson: for a trust boundary, the spec should
+  name the attacker's write access (copied/untarred files, fixtures) up front, not only the
+  file owner. The resumed implementer pushed before its final gate ended twice; polling the
+  task output for `end_turn` together with the branch head worked reliably.
