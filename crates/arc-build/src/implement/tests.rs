@@ -155,13 +155,28 @@ pub(crate) fn memo_build(
 ) -> Result<BuiltComponent, HostError> {
     gate.check(source).map_err(HostError::SourceRejected)?;
     let shared = wasm_path(&cache_dir(), source);
+    let mut parent = std::fs::DirBuilder::new();
+    std::os::unix::fs::DirBuilderExt::mode(parent.recursive(true), 0o700);
+    parent.create(cache_dir()).unwrap();
+    // M4/07b L2: one process builds a source while the others wait for its result. Without
+    // this lock every test process that finds the shared file missing builds the same source
+    // itself, all queued on the build directories' D35 `flock`: on a cold cache ten store
+    // tests built the same four sources ten times, and a `function-build` test behind them
+    // (`driver::tests::d1_…`) waited past its 180 s watchdog. Released when `_lock` drops
+    // (or the process dies).
+    let _lock = {
+        let path = shared.with_extension("lock");
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(false).write(true);
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(path).unwrap();
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        file
+    };
     if !shared.is_file() {
         // Guest builds are not byte-reproducible: build into a private directory and link the
         // result in without replacing, so the first build wins and the shared bytes never
         // change once they exist (concurrent test processes may build the same source).
-        let mut parent = std::fs::DirBuilder::new();
-        std::os::unix::fs::DirBuilderExt::mode(parent.recursive(true), 0o700);
-        parent.create(cache_dir()).unwrap();
         let mut fresh = tempfile::Builder::new();
         fresh.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
         let fresh = fresh.prefix(".build-").tempdir_in(cache_dir()).unwrap();
