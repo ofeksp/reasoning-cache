@@ -5,9 +5,10 @@
 secrets, money or `unsafe`: yes (`build_function` compiles model-written source; `CacheModule`
 compiles the resulting component; the toolchain check guards host-native code)
 **Reviewers:** tests, rust, security, spec, codex (round 1)
-**Size:** about 280 production lines, excluding tests and docs (estimate per group: A 20, B 15,
-C 10, D 35, E 80, F 30, G 60, H 5 plus a test-only change). Under the ~400 split threshold, so
-one slice; if the implementation passes ~420 production lines the implementer stops and reports,
+**Size:** about 345 production lines, excluding tests and docs (estimate per group: A 25, B 20,
+C 15, D 40, E 110, F 40, G 90, H 5 plus a test-only change; re-based after the spec review).
+Under the ~400 split threshold, so one slice; if the implementation passes ~450 production lines
+the implementer stops and reports,
 and E and G move to a 14b. Crates: `arc-host` only, plus `guests/gsm8k/entry.rs` (H1). Slices 07a
 (`arc-build`) and 06b (`arc-cli`) run in parallel: this slice must not edit `arc-build`,
 `arc-cli`, `arc-llm` or `arc-core`.
@@ -28,9 +29,11 @@ D40 are this project's).
 
 **A. Directory symlinks in the toolchain tree (M3-triage M7).**
 - [ ] A1. The toolchain tree check never trusts an entry it has not checked: a directory symlink
-  inside the sysroot either has every entry below its target checked like the rest of the tree,
-  or makes the toolchain refused (implementer's choice, recorded in D55; the rustup toolchains
-  on this machine contain no symlinks at all). In both cases the version probes (`rustc -vV`,
+  inside the sysroot makes the toolchain refused, except (implementer's choice, recorded in D55)
+  one whose canonical target lies inside the canonical sysroot, whose subtree is then checked
+  like the rest of the tree; a target outside the sysroot is always refused, so the walk stays
+  bounded by the sysroot (the rustup toolchains on this machine contain no symlinks at all). In
+  every case the version probes (`rustc -vV`,
   `cargo -V`) are not run for a sysroot whose symlinked subtree holds a group- or
   world-writable file. A symlink cycle terminates (no unbounded recursion).
 - [ ] A2. A file symlink keeps today's behaviour (checked at its target).
@@ -39,8 +42,9 @@ D40 are this project's).
 - [ ] B1. With `target_per_source = false`, a build that fails (builder error or timeout) after
   writing more than `max_target_bytes` into the shared target leaves the target directory
   emptied (except its lock), as a successful oversize build does today. The builder's own error
-  is what the caller gets (the size refusal must not mask it); D55 says whether the size is also
-  reported.
+  is what the caller gets (neither the size refusal nor an error inside the size check or the
+  emptying masks it); D55 says whether the size is also reported. A failed build under the cap
+  leaves the shared target as it is (warm for the next build).
 - [ ] B2. With `target_per_source = true` behaviour is unchanged (the per-source directory is
   removed on every path).
 
@@ -48,14 +52,19 @@ D40 are this project's).
 - [ ] C1. Leftover cleanup in the target root removes only directories whose name is exactly
   `fn-` followed by 64 lowercase hex digits. Any other entry starting with `fn-` (a file, a
   symlink, `fn-stray`, `fn-<63 hex>`, `fn-<64 hex>x`, uppercase hex) is left untouched.
-  The existing test that expects `fn-stray-file` to be deleted (`src/tests/per_source.rs`) is
-  reversed.
+  The existing assertions in `src/tests/per_source.rs` (around line 169) that `fn-stray-file` is
+  deleted and that a `fn-link` symlink is unlinked are reversed.
 - [ ] C2. A symlink named like a per-source directory is not followed or removed through.
+- [ ] C3. If this source's own `fn-<digest>` name is occupied by something that is not a
+  private directory (a file or a symlink), the build fails with a typed error naming the path
+  (as `private_dir` refuses it today), never removes it, and the error says what to remove;
+  tested.
 
 **D. Bounded registry reads (M3-triage M8).**
 - [ ] D1. Copying the template's `.crate` files and sparse-index entries from the registry
   source into the host-owned `CARGO_HOME` accepts only regular files: a FIFO at an expected path
-  fails promptly with a `HostError::Registry` error (does not block, test with a FIFO), and so
+  fails promptly with a `HostError::Registry` error (does not block on open or read, test with
+  a FIFO and a watchdog), and so
   does a directory or a dangling or directory symlink. Whether a symlink to a regular file is
   followed is the implementer's choice, recorded in D55 (the source is the operator's own
   `$CARGO_HOME`).
@@ -66,13 +75,20 @@ D40 are this project's).
   largest one measured).
 
 **E. Contract precheck before Cranelift (M3-triage M11).**
+- [ ] E0. Order and agreement with wasmtime: bytes that wasmtime would reject as invalid still
+  give `HostError::InvalidComponent`, also when they would break the import/export contract too
+  (as today, where `Component::from_binary` validates first); the precheck uses the same wasm
+  feature set as the engine (`engine.rs`), so it never refuses a component the engine accepts
+  and the post-compile checks would accept. Tests: an invalid component that also has a
+  forbidden import gives `InvalidComponent`; every existing valid fixture still compiles.
 - [ ] E1. `CacheModule::compile` refuses a component whose imports or exports break the D28/D26
   contract **without** running wasmtime's native compilation: forbidden imports give
   `HostError::ForbiddenImport` (same first-in-sorted-order name rule as today) and an export set
   other than exactly one `run` function gives `HostError::BadExports`, from a check on the
   binary alone. The test proves "without compiling" observably (for example a test-only compile
-  counter, or a component whose compilation is measurably expensive refused in a time far below
-  its compile time) and is mutation-confirmed: moving the check after compilation fails it.
+  counter scoped to the engine or test, not a process-global static that parallel tests share,
+  or a component whose compilation is measurably expensive refused in a time far below its
+  compile time) and is mutation-confirmed: moving the check after compilation fails it.
 - [ ] E2. Every error kind and every accept/refuse outcome of `compile` stays as today for the
   existing tests (`run`'s full signature may still be checked after compilation; the precheck
   must not accept anything the post-compile checks would refuse, and the post-compile checks
@@ -80,18 +96,26 @@ D40 are this project's).
 - [ ] E3. D55 records whether a compile deadline or memory cap for Cranelift compilation is
   needed now, with the reason and what bounds it otherwise (input size `max_component_bytes`,
   provenance: `build_function` output of gated source or digest-pinned stored components,
-  D45), and the owner of any residual; the D29 row points at it.
+  D45), and the owner of any residual (the required M5 container slice); the D29 row points at
+  it. "Bounded by size" is not a time bound: D55 states the measured compile time (and, where
+  measurable, peak RSS growth) of the GSM8K entry component and of a valid component near
+  `max_component_bytes`, with the machine and load.
 
 **F. Control characters in compiler arguments and environment (06b security review L4).**
-- [ ] F1. `build_function` refuses, before running cargo, any build in which a host path it
+- [ ] F1. `build_function` refuses, before cargo is spawned, any build in which a host path it
   places in a compiler argument or in the build environment (`--remap-path-prefix` inside
   `CARGO_ENCODED_RUSTFLAGS`, `CARGO_HOME`, `RUSTC`, `PATH`, the target and manifest paths, the
   linker config value) contains an ASCII control character (U+0000–U+001F, U+007F), including
   the U+001F argument separator of `CARGO_ENCODED_RUSTFLAGS`, or (for `PATH`) the `:` separator.
-  The check runs on the exact strings passed to cargo, after the last canonicalisation, so a
-  directory swapped after an earlier caller-side check cannot inject an argument. The refusal is
-  a typed `HostError` naming which path (redacted like other build errors); test with a work
-  directory and a target directory whose name contains U+001F, and one with `\n`.
+  The check runs on the exact strings passed to cargo, after the last canonicalisation
+  (`CargoBuilder::build` canonicalises again in `prepare`), so a directory swapped after an
+  earlier caller-side check cannot inject an argument. The refusal is a typed `HostError`
+  naming which path (redacted like other build errors); test with a work directory and a target
+  directory whose name contains U+001F, and one with `\n`, observing that cargo was not spawned
+  (e.g. a fake `cargo` in an explicit test toolchain that records being run). `build_guest`
+  (trusted guests, shares `cargo_command`) is covered too or listed out of scope in D55. The new
+  error reaches arc-build as a host fault through its existing catch-all, with no arc-build
+  edit (check `host_feedback` in `crates/arc-build/src/implement.rs`).
 - [ ] F2. D55 records the remaining time-of-check/time-of-use gap between a caller's path check
   (`arc-cli`'s `--store` check, D46 d) and the build: with F1 no argument can be injected; what
   a swapped ancestor can still do (redirect where files go, within this user's own directories)
@@ -102,16 +126,23 @@ D40 are this project's).
   not group/world writable) on an open directory handle and writes the component's temp file
   and its final rename relative to that same handle, so a `cache_dir` path swapped after the
   check cannot receive the component. The file is still `0600`, written via temp file + atomic
-  rename, at `<cache_dir>/<sha256 of source>.wasm`; `BuiltComponent` is unchanged.
-- [ ] G2. Every remaining by-path access to the work, target and cache directories in
-  arc-host's build path is either made handle-based where cheap or listed in D55 with its bound
-  (cargo itself needs paths). The arc-build accesses listed in D52 (c) are out of scope (07a owns
+  rename, at `<cache_dir>/<sha256 of source>.wasm`; a temp file left by a failed write is
+  removed. `BuiltComponent` is unchanged; its `path` stays `cache_dir.join(<name>)` as passed
+  (under a swap it names the new directory, and arc-build pins the component by digest, D45;
+  D55 says so). Any extra `rustix` features go through root `[workspace.dependencies]` (shared
+  with 07a and 06b; additive only).
+- [ ] G2. D55 lists every remaining by-path access to the work, target and cache directories in
+  `function_build.rs` (after this slice) with its bound (cargo itself needs paths); the
+  reviewers check the list against the code. The arc-build accesses listed in D52 (c) are out of scope (07a owns
   `arc-build`); D55 says they stay as D52 (c) accepts them.
 
 **H. Nits (M3-triage m4, m6).**
 - [ ] H1. The GSM8K fixture's `number_json` (`guests/gsm8k/entry.rs`) returns a JSON integer only
-  for an exactly integral value in the `i64`-safe range; `5e-10` stays a float. The GSM8K e2e
-  (`arc-host` `e2e_gsm8k`, replayed) and arc-build's `e2e_build` still pass unchanged.
+  for an exactly integral value with `|x| < 2^53` (exact in a JSON double); a value within 1e-9
+  of an integer but not integral stays a float. Evidence: a new `e2e_gsm8k` case whose result
+  is within 1e-9 of an integer (e.g. morning 1, fraction 5e-10) gets a float back (fails with
+  today's fixture); the existing `e2e_gsm8k` cases and arc-build's `e2e_build` still pass
+  unchanged.
 - [ ] H2. `reservation_fan_out_address_space_is_bounded` (`src/tests/reservation.rs`) no longer
   passes without measuring: on Linux it measures without `ps` (e.g. `/proc/self/status`), and
   where it cannot measure at all it fails, or skips only on a platform named in the test with
@@ -126,7 +157,8 @@ D40 are this project's).
   (E3 records whether that is acceptable); bounded by `max_component_bytes` (16 MiB, tested by
   the existing `ComponentTooLarge` test) and by the component's provenance.
 - Registry file reads: bounded by the D2 caps, tested by D2's tests.
-- Toolchain tree walk: bounded by the sysroot's size and by cycle termination (A1 test).
+- Toolchain tree walk: bounded by the sysroot's size (no descent outside it) and by cycle
+  termination (A1 tests).
 
 ## Validation rules for model output
 n/a (no model output is parsed here; the generated component is checked as before, plus E1).
@@ -149,8 +181,9 @@ Binding tests are mutation-confirmed (the PR names the mutant or hand-made break
 - Cache directory: the component lands in the checked directory even if the `cache_dir` path is
   re-pointed after the check (G1; via an injected builder that swaps the path during the build),
   file mode `0600` (G1).
-- H1: a unit check of `number_json` is not possible from the host (guest crate); the e2e tests
-  passing unchanged is the evidence. H2: the test's measuring path on Linux.
+- H1: the near-integer `e2e_gsm8k` case. H2: the test's measuring path on Linux.
+- C3: occupied `fn-<digest>` (file, symlink) refused with a typed error, not removed.
+- E0: invalid component with a forbidden import gives `InvalidComponent`.
 
 ## Platform-specific tests
 - A1 symlink tests, D1 FIFO test, G1 handle test and H2 (`/proc` on Linux): Linux and macOS,
@@ -164,4 +197,12 @@ Binding tests are mutation-confirmed (the PR names the mutant or hand-made break
 - Changing `max_component_bytes` or any other D29 default.
 
 ## Spec review
-<to be filled after the reviewer-spec run>
+One `reviewer-spec` run (2026-11-22): 0 blockers, 1 major, 7 minors (no PR existed yet; report
+returned to the lead). All taken: E0 added (validation order, engine feature set; engine-scoped
+compile counter); A1 restricts descent to the sysroot so the walk stays bounded; B1 states the
+under-cap case and that size-check errors never mask the builder's; C1 also reverses the
+`fn-link` assertion, C3 added (occupied own name); F1 names the check site (after `prepare`),
+observes "not spawned", covers `build_guest` or scopes it out, and confirms arc-build needs no
+edit; G1 states `BuiltComponent.path` under a swap and temp-file cleanup, G2 is an explicit list;
+E3 requires measured compile times and names the M5 owner; H1 gets a test that fails today and
+the `2^53` bound; size re-based to ~345 (stop at ~450).
