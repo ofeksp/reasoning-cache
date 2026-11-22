@@ -6,55 +6,75 @@
 //!   gating of the M2 budget guard, on the paid client, and prints the outcome or the failure
 //!   with every untrusted string escaped ([`arc_build::display_safe`]).
 //!
-//! `main.rs` only hands the arguments and the environment to [`run`].
+//! `main.rs` only hands the arguments and the environment to [`run`]. Output never panics: a
+//! closed stdout or stderr (`arc | head`) is ignored, so the exit code stays 0, 1 or 2.
 
 mod args;
 mod build;
+mod env;
 mod input;
 
 use std::ffi::OsString;
+use std::io::Write as _;
 use std::process::ExitCode;
 
-pub use args::{BUILD_HELP, BuildArgs, Command, USAGE, UsageError, parse};
-pub use build::{EMBEDDER_NOTICE, build_env, default_store_dir, state_base};
-pub use input::{InputError, read_bounded};
+use arc_build::display_safe;
 
-/// Runs `arc` on `args` (without the program name) and the environment `lookup`, printing to
-/// stdout and stderr. Exit code 0 on success, 1 when a build or its setup failed, 2 on a usage
-/// error.
-#[allow(clippy::print_stderr, reason = "a CLI reports its errors on stderr")]
-pub fn run(args: Vec<OsString>, lookup: &dyn Fn(&str) -> Option<String>) -> ExitCode {
-    match parse(args) {
-        Ok(Command::Roles) => {
-            print_roles(lookup);
-            ExitCode::SUCCESS
-        }
-        Ok(Command::Help) => {
-            print!("{USAGE}");
-            ExitCode::SUCCESS
-        }
-        Ok(Command::BuildHelp) => {
-            print!("{BUILD_HELP}");
-            ExitCode::SUCCESS
-        }
-        Ok(Command::Build(build_args)) => match build::run(&build_args, lookup) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(message) => {
-                eprintln!("arc build: {message}");
-                ExitCode::from(1)
-            }
-        },
-        Err(e) => {
-            eprintln!("arc: {e}\n{USAGE}");
-            ExitCode::from(2)
-        }
-    }
+use crate::args::{BUILD_HELP, Command, USAGE, parse};
+pub use crate::build::{BuildEnvError, EMBEDDER_NOTICE, build_env};
+pub use crate::env::Env;
+
+/// Writes `text` to stdout. A write error (a closed pipe) is ignored: there is nobody left to
+/// tell, and it must not become a panic.
+fn say(text: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
 }
 
-fn print_roles(lookup: &dyn Fn(&str) -> Option<String>) {
-    println!("CPU-ARC demo: model roles");
-    for role in arc_llm::Role::ALL {
-        let model = role.resolve_model(lookup);
-        println!("  {role} ({role:?}): {model}");
+/// Writes `text` and a newline to stderr, ignoring a write error as [`say`] does.
+pub(crate) fn note(text: &str) {
+    let _ = writeln!(std::io::stderr().lock(), "{text}");
+}
+
+/// Runs `arc` on `args` (without the program name) and the environment `env`, printing to
+/// stdout and stderr. Exit code 0 on success, 1 when a build or its setup failed (or an
+/// `ARC_*`/`ANTHROPIC_*` variable is not UTF-8), 2 on a usage error.
+pub fn run(args: Vec<OsString>, env: &Env) -> ExitCode {
+    let command = match parse(args) {
+        Ok(command) => command,
+        Err(e) => {
+            note(&format!("arc: {e}\n{USAGE}"));
+            return ExitCode::from(2);
+        }
+    };
+    let lookup = |k: &str| env.get(k);
+    match command {
+        Command::Help => say(USAGE),
+        Command::BuildHelp => say(BUILD_HELP),
+        Command::Roles => {
+            if let Err(e) = env.check() {
+                note(&format!("arc: {e}"));
+                return ExitCode::from(1);
+            }
+            say(&roles(&lookup));
+        }
+        Command::Build(build_args) => {
+            if let Err(e) = env.check().and_then(|()| build::run(&build_args, &lookup)) {
+                note(&format!("arc build: {e}"));
+                return ExitCode::from(1);
+            }
+        }
     }
+    ExitCode::SUCCESS
+}
+
+/// The role table; model names come from the environment and are escaped.
+fn roles(lookup: &dyn Fn(&str) -> Option<String>) -> String {
+    let mut lines = vec!["CPU-ARC demo: model roles".to_owned()];
+    for role in arc_llm::Role::ALL {
+        let model = display_safe(&role.resolve_model(lookup));
+        lines.push(format!("  {role} ({role:?}): {model}"));
+    }
+    lines.push(String::new());
+    lines.join("\n")
 }

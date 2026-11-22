@@ -39,8 +39,6 @@ const TRANSCRIPT: &str = "In the afternoon she picks 24 * 0.5 = 12 apples. In to
                           24 + 12 = 36 apples. The answer is 36.";
 const GOLDEN: &str = "36";
 const PASS: &str = r#"{"pass": true, "critiques": []}"#;
-/// `BuilderConfig::default().max_query_bytes`.
-const QUERY_CAP: usize = 32 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(150);
 
 /// A temp directory only its owner can use, whatever the umask.
@@ -143,6 +141,13 @@ impl Sandbox {
             }
         }
         found
+    }
+
+    /// No store, key or ledger was created under `HOME`.
+    #[track_caller]
+    fn assert_home_empty(&self) {
+        let entries = self.home_entries();
+        assert!(entries.is_empty(), "{entries:?}");
     }
 }
 
@@ -303,14 +308,15 @@ fn c1_a_replayed_build_prints_its_outcome_and_the_store_loads() {
         &format!("entry key: {QUERY}"),
         &format!("function: {ROOT}"),
         "attempts: 1",
+        // The script's 13 replies, each 100 input and 50 output tokens, at the bundled prices
+        // of the default (Opus) roles.
+        "spent: $0.018200 (bundled prices)",
     ] {
         assert!(
             stdout.lines().any(|l| l == line),
             "{line:?} not in: {stdout}"
         );
     }
-    let spent = stdout.lines().find(|l| l.starts_with("spent: $")).unwrap();
-    assert_ne!(spent, "spent: $0.000000 (bundled prices)", "{stdout}");
 
     let key_path = sandbox.state_base().join("reasoning-cache/store.key");
     assert!(key_path.is_file(), "no key at {}", key_path.display());
@@ -375,6 +381,7 @@ fn c3_bad_inputs_and_arguments_are_refused_first() {
     let big = over("big", caps.max_query_bytes);
     let big_transcript = over("big-transcript", caps.max_transcript_bytes);
     let big_golden = over("big-golden", caps.max_text_bytes);
+    let query_cap = format!("larger than its cap of {} bytes", caps.max_query_bytes);
     let transcript_cap = format!("larger than its cap of {} bytes", caps.max_transcript_bytes);
     let golden_cap = format!("larger than its cap of {} bytes", caps.max_text_bytes);
     let latin1 = sandbox.file("latin1");
@@ -396,11 +403,7 @@ fn c3_bad_inputs_and_arguments_are_refused_first() {
             &["--transcript", "directory, not a regular file"],
         ),
         ("--golden", &fifo, &["--golden", "FIFO, not a regular file"]),
-        (
-            "--query",
-            &big,
-            &["--query", "larger than its cap of 32768 bytes"],
-        ),
+        ("--query", &big, &["--query", &query_cap]),
         (
             "--transcript",
             &latin1,
@@ -449,7 +452,8 @@ fn c3_bad_inputs_and_arguments_are_refused_first() {
 #[test]
 fn c4_a_replay_miss_is_reported_and_a_query_at_its_cap_is_read() {
     let sandbox = Sandbox::new();
-    std::fs::write(sandbox.file("query"), "a".repeat(QUERY_CAP)).unwrap();
+    let cap = arc_build::BuilderConfig::default().max_query_bytes;
+    std::fs::write(sandbox.file("query"), "a".repeat(cap)).unwrap();
     let replay = sandbox.dir("replay");
     let store = sandbox.file("store");
     let output = sandbox.build(&[
@@ -552,15 +556,20 @@ fn e1_control_characters_in_printed_paths_are_escaped() {
             .any(|c| (c.is_control() && c != '\n') || matches!(c, '\u{2028}' | '\u{202e}'))
     };
 
-    let store = sandbox.file(evil);
+    // A store path may not hold a control character (refused, D53 d), but format characters
+    // reach the build and are printed escaped.
+    let store = sandbox.file("s\u{2028}\u{202e}t");
     let output = sandbox.build(&[
         os("--replay"),
         replay.as_os_str(),
         os("--store"),
         store.as_os_str(),
     ]);
-    let shown = format!("building into {}", sandbox.file(escaped).display());
-    assert_fails_with(&output, &[&shown]);
+    let shown = format!(
+        "building into {}",
+        sandbox.file("s\\u{2028}\\u{202e}t").display()
+    );
+    assert_fails_with(&output, &[&shown, "no recorded response"]);
     assert!(!raw(&output), "{:?}", text(&output.stderr));
 
     let output = run(sandbox.arc().args([
@@ -594,4 +603,197 @@ fn build_help_explains_the_fake_embedder() {
         "{stdout}"
     );
     assert!(stdout.contains("ARC_LIVE=1"), "{stdout}");
+}
+
+/// `arc --help` prints the usage and exits 0.
+#[test]
+fn help_prints_the_usage() {
+    let sandbox = Sandbox::new();
+    for flag in ["--help", "-h"] {
+        let output = run(sandbox.arc().arg(flag));
+        assert_eq!(output.status.code(), Some(0));
+        let stdout = text(&output.stdout);
+        assert!(stdout.starts_with("usage:\n"), "{stdout}");
+        assert!(stdout.contains("arc build --query FILE"), "{stdout}");
+    }
+}
+
+/// `--store --replay DIR` must not take `--replay` as the store and fall through to the paid
+/// client: a separated value that looks like a flag is a usage error, before any client.
+#[test]
+fn a_flag_taken_as_a_value_is_a_usage_error() {
+    let sandbox = Sandbox::new();
+    let replay = sandbox.dir("replay");
+    let output = sandbox.build(&[os("--store"), os("--replay"), replay.as_os_str()]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_fails_with(&output, &["--store: the value --replay looks like a flag"]);
+    assert!(!text(&output.stderr).contains("ARC_LIVE"));
+    assert!(
+        sandbox.home_entries().is_empty(),
+        "{:?}",
+        sandbox.home_entries()
+    );
+}
+
+/// D53 order: without `--replay` (the live path) a bad input is reported as the input error,
+/// not as the live gate's refusal, so the inputs are read before the client is built.
+#[test]
+fn a_bad_input_on_the_live_path_is_reported_before_the_live_gate() {
+    let sandbox = Sandbox::new();
+    let output = run(sandbox.arc().args([
+        os("build"),
+        os("--query"),
+        sandbox.file("missing").as_os_str(),
+        os("--transcript"),
+        sandbox.file("transcript").as_os_str(),
+        os("--golden"),
+        sandbox.file("golden").as_os_str(),
+    ]));
+    assert_eq!(output.status.code(), Some(1));
+    assert_fails_with(&output, &["--query", "cannot open"]);
+    assert!(!text(&output.stderr).contains("ARC_LIVE"));
+    sandbox.assert_home_empty();
+}
+
+/// D53 d: a store path with a control character (U+001F splits `CARGO_ENCODED_RUSTFLAGS` in
+/// the guest build) is refused, escaped, before the client, the key or the store exist.
+#[test]
+fn a_store_path_with_a_control_character_is_refused_first() {
+    let sandbox = Sandbox::new();
+    let replay = sandbox.dir("replay");
+    let store = sandbox.file("s\u{1f}t");
+    let output = sandbox.build(&[
+        os("--replay"),
+        replay.as_os_str(),
+        os("--store"),
+        store.as_os_str(),
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    let named = format!(
+        "store directory {}: the path contains a control character",
+        sandbox.file("s\\u{1f}t").display()
+    );
+    assert_fails_with(&output, &[&named, "pass another --store DIR"]);
+    assert!(!text(&output.stderr).contains('\u{1f}'));
+    assert!(!text(&output.stderr).contains("building into"));
+    assert!(!store.exists());
+    sandbox.assert_home_empty();
+}
+
+/// A toolchain that cannot be used is refused before the build, so no model call is made: with
+/// an empty replay directory the first call would be a replay miss.
+#[test]
+fn an_unusable_toolchain_is_refused_before_any_model_call() {
+    let sandbox = Sandbox::new();
+    let replay = sandbox.dir("replay");
+    let empty = sandbox.dir("empty-rustup");
+    let mut cmd = sandbox.arc();
+    cmd.env("RUSTUP_HOME", &empty).arg("build");
+    for name in ["query", "transcript", "golden"] {
+        cmd.arg(format!("--{name}")).arg(sandbox.file(name));
+    }
+    let output = run(cmd.args([os("--replay"), replay.as_os_str()]));
+    assert_eq!(output.status.code(), Some(1));
+    assert_fails_with(&output, &["the guest toolchain cannot be used"]);
+    let stderr = text(&output.stderr);
+    assert!(!stderr.contains("no recorded response"), "{stderr}");
+    assert!(!stderr.contains("building into"), "{stderr}");
+    sandbox.assert_home_empty();
+}
+
+/// A non-UTF-8 `ARC_*`/`ANTHROPIC_*` value is an error naming only the variable, before any
+/// client: it is never read as unset (a malformed `ARC_MONTHLY_BUDGET_USD` would otherwise
+/// become the default ceiling).
+#[test]
+fn a_non_utf8_environment_variable_is_refused_by_name() {
+    use std::os::unix::ffi::OsStringExt as _;
+    let sandbox = Sandbox::new();
+    let replay = sandbox.dir("replay");
+    for extra in [&[][..], &[os("--replay"), replay.as_os_str()][..]] {
+        let mut cmd = sandbox.arc();
+        cmd.env(
+            "ARC_MONTHLY_BUDGET_USD",
+            std::ffi::OsString::from_vec(b"5\xff".to_vec()),
+        )
+        .arg("build");
+        for name in ["query", "transcript", "golden"] {
+            cmd.arg(format!("--{name}")).arg(sandbox.file(name));
+        }
+        let output = run(cmd.args(extra));
+        assert_eq!(output.status.code(), Some(1));
+        assert_fails_with(
+            &output,
+            &["environment variable(s) not valid UTF-8: ARC_MONTHLY_BUDGET_USD"],
+        );
+        let stderr = text(&output.stderr);
+        assert!(!stderr.contains("ARC_LIVE=1"), "{stderr}");
+        assert!(!stderr.contains("building into"), "{stderr}");
+    }
+    sandbox.assert_home_empty();
+}
+
+/// D53 d: a store directory that is group or world writable is refused with how to proceed.
+#[test]
+fn a_shared_store_directory_says_how_to_proceed() {
+    let sandbox = Sandbox::new();
+    let replay = sandbox.dir("replay");
+    let store = sandbox.dir("store");
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let output = sandbox.build(&[
+        os("--replay"),
+        replay.as_os_str(),
+        os("--store"),
+        store.as_os_str(),
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_fails_with(
+        &output,
+        &["pass another --store DIR (a directory you own that is not group or world writable)"],
+    );
+}
+
+/// The role table escapes model names from the environment (D53 f).
+#[test]
+fn the_role_table_escapes_model_names() {
+    let sandbox = Sandbox::new();
+    let output = run(sandbox
+        .arc()
+        .env("ARC_MODEL_TARGET", "m\u{1b}[31m\u{2028}x"));
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = text(&output.stdout);
+    assert!(
+        stdout.contains("T (Target): m\\u{1b}[31m\\u{2028}x\n"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains('\u{1b}') && !stdout.contains('\u{2028}'));
+}
+
+/// A closed stdout or stderr (`arc | head`) never panics (exit 101): the documented exit
+/// codes stay 0 and 2.
+#[test]
+fn a_closed_pipe_keeps_the_exit_code() {
+    let sandbox = Sandbox::new();
+    let closed = || {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        Stdio::from(writer)
+    };
+    for args in [&[][..], &["--help"][..], &["build", "--help"][..]] {
+        let status = sandbox
+            .arc()
+            .args(args)
+            .stdout(closed())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(0), "{args:?}");
+    }
+    let status = sandbox
+        .arc()
+        .arg("frobnicate")
+        .stdout(Stdio::null())
+        .stderr(closed())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(2));
 }

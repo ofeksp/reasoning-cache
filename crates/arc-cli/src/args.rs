@@ -2,14 +2,13 @@
 //! error, never a panic. Argument text echoed in an error is escaped ([`display_safe`]).
 
 use std::ffi::{OsStr, OsString};
-use std::fmt;
 use std::path::PathBuf;
 
 use arc_build::display_safe;
 use lexopt::Arg;
 
 /// Top-level usage, printed after a usage error and by `arc --help`.
-pub const USAGE: &str = "\
+pub(crate) const USAGE: &str = "\
 usage:
   arc                 print the model role table
   arc build --query FILE --transcript FILE --golden FILE [--store DIR] [--replay DIR] [--primitives]
@@ -17,7 +16,7 @@ usage:
 ";
 
 /// `arc build --help` (D53).
-pub const BUILD_HELP: &str = "\
+pub(crate) const BUILD_HELP: &str = "\
 arc build: build a reasoning cache from one solved example (paper §2.2.1)
 
 usage: arc build --query FILE --transcript FILE --golden FILE [--store DIR] [--replay DIR] [--primitives]
@@ -42,7 +41,7 @@ and the loader re-embeds every description when the cache is loaded.
 
 /// What to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Command {
+pub(crate) enum Command {
     /// `arc`: print the role table.
     Roles,
     /// `arc --help`.
@@ -55,32 +54,25 @@ pub enum Command {
 
 /// The arguments of `arc build` (D53 a).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BuildArgs {
+pub(crate) struct BuildArgs {
     /// `--query FILE`.
-    pub query: PathBuf,
+    pub(crate) query: PathBuf,
     /// `--transcript FILE`.
-    pub transcript: PathBuf,
+    pub(crate) transcript: PathBuf,
     /// `--golden FILE`.
-    pub golden: PathBuf,
+    pub(crate) golden: PathBuf,
     /// `--store DIR`; `None`: the default store directory.
-    pub store: Option<PathBuf>,
+    pub(crate) store: Option<PathBuf>,
     /// `--replay DIR`; `None`: the paid client, behind the live gating.
-    pub replay: Option<PathBuf>,
+    pub(crate) replay: Option<PathBuf>,
     /// `--primitives`.
-    pub primitives: bool,
+    pub(crate) primitives: bool,
 }
 
 /// A usage error; its text is already escaped.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UsageError(String);
-
-impl fmt::Display for UsageError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for UsageError {}
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct UsageError(String);
 
 #[derive(Debug, Clone, Copy)]
 enum Flag {
@@ -128,7 +120,7 @@ fn unexpected(arg: &Arg<'_>) -> UsageError {
 ///
 /// # Errors
 /// An unknown subcommand or flag, a missing or repeated flag, a missing or non-UTF-8 value.
-pub fn parse(args: Vec<OsString>) -> Result<Command, UsageError> {
+pub(crate) fn parse(args: Vec<OsString>) -> Result<Command, UsageError> {
     let mut p = lexopt::Parser::from_args(args);
     match p.next().map_err(lex)? {
         None => Ok(Command::Roles),
@@ -137,6 +129,23 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, UsageError> {
         Some(Arg::Value(v)) => Err(usage(format!("unknown subcommand {}", safe_os(&v)))),
         Some(arg) => Err(unexpected(&arg)),
     }
+}
+
+/// A separated value (`--store DIR`). One that looks like a flag is refused: `--store --replay
+/// DIR` must not take `--replay` as the store and silently drop the replay (the paid client
+/// would be chosen). A value that starts with `--` is given attached: `--store=--replay`.
+fn separated_value(p: &mut lexopt::Parser, flag: Flag) -> Result<OsString, UsageError> {
+    let value = p.value().map_err(lex)?;
+    let text = value.to_string_lossy();
+    if text.starts_with("--") || text == "-h" {
+        return Err(usage(format!(
+            "{name}: the value {} looks like a flag; give {name} a value, or write \
+             {name}=VALUE for a value that starts with --",
+            safe_os(&value),
+            name = flag.name(),
+        )));
+    }
+    Ok(value)
 }
 
 fn parse_build(p: &mut lexopt::Parser) -> Result<Command, UsageError> {
@@ -160,7 +169,12 @@ fn parse_build(p: &mut lexopt::Parser) -> Result<Command, UsageError> {
             Arg::Long("help") | Arg::Short('h') => return Ok(Command::BuildHelp),
             other => return Err(unexpected(&other)),
         };
-        let value = p.value().map_err(lex)?.into_string().map_err(|v| {
+        let value = match p.optional_value() {
+            // `--store=--x`: an attached value is taken as is.
+            Some(value) => value,
+            None => separated_value(p, flag)?,
+        };
+        let value = value.into_string().map_err(|v| {
             usage(format!(
                 "{}: the value is not valid UTF-8: {}",
                 flag.name(),
@@ -286,6 +300,42 @@ mod tests {
         list.extend(["--primitives", "--primitives"]);
         assert_eq!(err(args(&list)), "--primitives given more than once");
         assert!(err(args(&["build", "--query"])).contains("--query"));
+    }
+
+    /// `--store --replay DIR` must not take `--replay` as the store (which would leave replay
+    /// unset and select the paid client); an attached value that starts with `--` stays allowed.
+    #[test]
+    fn a_separated_value_that_looks_like_a_flag_is_refused() {
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--store", "--replay", "r"]);
+        assert_eq!(
+            err(args(&list)),
+            "--store: the value --replay looks like a flag; give --store a value, or write \
+             --store=VALUE for a value that starts with --"
+        );
+        for value in ["--x", "-h", "--primitives"] {
+            let mut list = REQUIRED.to_vec();
+            list.extend(["--replay", value]);
+            assert!(err(args(&list)).contains("looks like a flag"), "{value}");
+        }
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--store=--replay", "--replay=--x", "--golden=-h"]);
+        list.retain(|a| !matches!(*a, "--golden" | "g"));
+        let b = build(&list);
+        assert_eq!(b.store, Some("--replay".into()));
+        assert_eq!(b.replay, Some("--x".into()));
+        assert_eq!(b.golden, PathBuf::from("-h"));
+        // A single-dash value that is not a flag is a plain value.
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--store", "-"]);
+        assert_eq!(build(&list).store, Some("-".into()));
+    }
+
+    #[test]
+    fn help() {
+        assert_eq!(parse(args(&["--help"])).unwrap(), Command::Help);
+        assert_eq!(parse(args(&["-h"])).unwrap(), Command::Help);
+        assert!(USAGE.contains("arc build --query FILE"));
     }
 
     #[test]

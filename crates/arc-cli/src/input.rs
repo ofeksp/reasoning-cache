@@ -2,7 +2,6 @@
 //! The open never blocks (a FIFO without a writer is refused, not waited on), the type check is
 //! on the opened handle, and no file is read beyond `cap + 1` bytes.
 
-use std::fmt;
 use std::fs::File;
 use std::io::{self, Read as _};
 use std::os::unix::fs::FileTypeExt as _;
@@ -12,37 +11,27 @@ use arc_build::display_safe;
 use rustix::fs::{Mode, OFlags};
 
 /// Why an input file was refused. `Display` escapes the I/O error text.
-#[derive(Debug)]
-#[non_exhaustive]
-pub enum InputError {
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum InputError {
     /// The file could not be opened.
+    #[error("cannot open it: {}", display_safe(&.0.to_string()))]
     Open(io::Error),
     /// It is not a regular file (the kind it is).
+    #[error("it is a {0}, not a regular file")]
     NotRegular(&'static str),
     /// It holds more than `cap` bytes.
+    #[error("it is larger than its cap of {cap} bytes")]
     TooLarge {
         /// The cap in bytes.
         cap: usize,
     },
     /// Reading it failed.
+    #[error("reading it failed: {}", display_safe(&.0.to_string()))]
     Read(io::Error),
     /// It is not UTF-8.
+    #[error("it is not valid UTF-8")]
     NotUtf8,
 }
-
-impl fmt::Display for InputError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Open(e) => write!(f, "cannot open it: {}", display_safe(&e.to_string())),
-            Self::NotRegular(kind) => write!(f, "it is a {kind}, not a regular file"),
-            Self::TooLarge { cap } => write!(f, "it is larger than its cap of {cap} bytes"),
-            Self::Read(e) => write!(f, "reading it failed: {}", display_safe(&e.to_string())),
-            Self::NotUtf8 => f.write_str("it is not valid UTF-8"),
-        }
-    }
-}
-
-impl std::error::Error for InputError {}
 
 fn kind(file_type: std::fs::FileType) -> &'static str {
     if file_type.is_dir() {
@@ -64,7 +53,7 @@ fn kind(file_type: std::fs::FileType) -> &'static str {
 ///
 /// # Errors
 /// [`InputError`]: not openable, not a regular file, over `cap`, a read error, not UTF-8.
-pub fn read_bounded(path: &Path, cap: usize) -> Result<String, InputError> {
+pub(crate) fn read_bounded(path: &Path, cap: usize) -> Result<String, InputError> {
     // O_NONBLOCK: opening a FIFO without a writer returns at once (and is then refused);
     // O_NOCTTY: a terminal never becomes the controlling one.
     let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
@@ -121,6 +110,28 @@ mod tests {
         assert_eq!(
             read_bounded(&path, 4).unwrap_err().to_string(),
             "it is larger than its cap of 4 bytes"
+        );
+    }
+
+    /// No file is read beyond `cap + 1` bytes (D53 a): a huge sparse regular file is refused as
+    /// too large. Without the `take(cap + 1)` bound `read_to_end` reserves the file's whole
+    /// length first and fails with an allocation error (or reads it all).
+    #[test]
+    fn a_huge_sparse_file_is_refused_after_cap_plus_one_bytes() {
+        let dir = private_tempdir();
+        let path = dir.path().join("huge");
+        let f = File::create(&path).unwrap();
+        // The largest sparse length the file system allows (APFS refuses 2^62).
+        let len = (40..63)
+            .rev()
+            .map(|b| 1u64 << b)
+            .find(|&l| f.set_len(l).is_ok())
+            .unwrap();
+        drop(f);
+        let r = read_bounded(&path, 4);
+        assert!(
+            matches!(r, Err(InputError::TooLarge { cap: 4 })),
+            "{len}: {r:?}"
         );
     }
 

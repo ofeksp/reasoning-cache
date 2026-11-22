@@ -30,7 +30,8 @@ lexopt.workspace = true
 # Inputs are opened non-blocking (a FIFO without a writer is refused, not waited on).
 rustix.workspace = true
 sha2.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "time"] }
 
 [dev-dependencies]
 # `StoreKey::at`: the build tests' store key at an explicit path.

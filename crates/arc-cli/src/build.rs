@@ -1,12 +1,16 @@
-//! `arc build` (D53): input files, then the client (the live gate refuses here), then the store
-//! key, then [`build_cache`] (paper §2.2.1, via the 06a driver, D46). So an argument, input or
-//! client error leaves no store directory and no key file behind.
+//! `arc build` (D53): input files, the store path check, then the client (the live gate refuses
+//! here), the toolchain check, then the store key, then [`build_cache`] (paper §2.2.1, via the
+//! 06a driver, D46). So an argument, input, environment, store-path, client or toolchain error
+//! leaves no store directory and no key file behind, and nothing is sent.
 //!
 //! The only paid path is [`LlmClient::live_from_env`] (the M2 guard, D48) passed into
 //! [`build_cache`], whose D43 cap applies on top; `--replay` builds [`LlmClient::replay`] and
-//! never reads `ARC_LIVE`. No flag changes either cap.
+//! never reads `ARC_LIVE`. No flag changes either cap. After the build the client is ended
+//! ([`LlmClient::finish`]), so an incomplete recording is reported. SIGINT and SIGTERM drop the
+//! build future, so the driver's cleanup and the guest build's limits still run.
 
-use std::io::Write;
+use std::future::Future;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -16,18 +20,40 @@ use arc_build::{
 };
 use arc_embed::{EMBEDDING_DIM, Embedder, FakeEmbedder};
 use arc_host::{FunctionBuildConfig, LlmPrimitivesConfig};
-use arc_llm::{LlmClient, RoleConfigs};
+use arc_llm::{BudgetError, LlmClient, LlmError, MicroUsd, RoleConfigs, SetupError};
 use sha2::{Digest as _, Sha256};
 
 use crate::args::BuildArgs;
 use crate::input::read_bounded;
+use crate::note;
 
 /// Printed (stderr) before every build (D53 e).
 pub const EMBEDDER_NOTICE: &str = "note: until M5 the embedder is a fake (D33): B's reuse \
     search ranks the library by noise, and the loader re-embeds every description";
 
+/// Why [`build_env`] failed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum BuildEnvError {
+    /// The fake embedder could not be made (escaped text).
+    #[error("embedder: {0}")]
+    Embedder(String),
+}
+
 fn safe(e: &impl std::fmt::Display) -> String {
     display_safe(&e.to_string())
+}
+
+/// `e` and its sources, each escaped, joined by `: `.
+fn safe_chain(e: &dyn std::error::Error) -> String {
+    let mut text = display_safe(&e.to_string());
+    let mut source = e.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&display_safe(&cause.to_string()));
+        source = cause.source();
+    }
+    text
 }
 
 fn safe_path(path: &Path) -> String {
@@ -36,21 +62,42 @@ fn safe_path(path: &Path) -> String {
 
 /// The base of the default store directory: the state dir `StoreKey::user` and the D18 ledger
 /// use (`dirs::state_dir()`, else `dirs::data_dir()`).
-pub fn state_base() -> Option<PathBuf> {
+pub(crate) fn state_base() -> Option<PathBuf> {
     dirs::state_dir().or_else(dirs::data_dir)
 }
 
 /// `<base>/reasoning-cache/caches/<first 16 lower hex of sha256(query)>` (D53 d): it depends only
 /// on the query bytes.
-pub fn default_store_dir(base: &Path, query: &str) -> PathBuf {
+pub(crate) fn default_store_dir(base: &Path, query: &str) -> PathBuf {
     let digest = hex::encode(Sha256::digest(query.as_bytes()));
     let name = digest.get(..16).unwrap_or(&digest);
     base.join("reasoning-cache").join("caches").join(name)
 }
 
+/// The store path, made absolute against the working directory, must be UTF-8 without control
+/// characters (D53 d): the guest build passes it to the compiler inside
+/// `CARGO_ENCODED_RUSTFLAGS`, where U+001F separates arguments.
+pub(crate) fn check_store_path(store: &Path) -> Result<(), String> {
+    let absolute = std::path::absolute(store)
+        .map_err(|e| format!("store directory {}: {}", safe_path(store), safe(&e)))?;
+    match absolute.to_str() {
+        None => Err(format!(
+            "store directory {}: the path is not valid UTF-8",
+            safe_path(&absolute)
+        )),
+        Some(text) if text.chars().any(char::is_control) => Err(format!(
+            "store directory {}: the path contains a control character, which the guest \
+             build cannot pass to the compiler; pass another --store DIR",
+            safe_path(&absolute)
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
 /// The build environment `arc build` uses (D53 b, c, e): `client` serves B, J and T; with
 /// `primitives` it also serves the dispatched functions' `lm`/`extract`/`smart-convert`
-/// (metered by the build cap, D46 f); the embedder is a [`FakeEmbedder`] until M5 (D33).
+/// (metered by the build cap, D46 f); the embedder is a [`FakeEmbedder`] until M5 (D33). The
+/// builder config is [`BuilderConfig::default`] (the D43 $10 cap).
 ///
 /// # Errors
 /// The fake embedder could not be made (never with its fixed dimension).
@@ -58,9 +105,9 @@ pub fn build_env(
     client: Arc<LlmClient>,
     function_build: FunctionBuildConfig,
     primitives: bool,
-) -> Result<BuildEnv, String> {
+) -> Result<BuildEnv, BuildEnvError> {
     let embedder: Arc<dyn Embedder> =
-        Arc::new(FakeEmbedder::new(EMBEDDING_DIM).map_err(|e| format!("embedder: {}", safe(&e)))?);
+        Arc::new(FakeEmbedder::new(EMBEDDING_DIM).map_err(|e| BuildEnvError::Embedder(safe(&e)))?);
     let mut env = BuildEnv::new(
         Arc::clone(&client),
         Arc::clone(&client),
@@ -99,6 +146,26 @@ impl Inputs {
     }
 }
 
+/// The message for a paid client that could not be built: the "how to run live" hint only when
+/// the live gate or one of the variables it names is missing; any other setup error is printed
+/// as itself, with its causes (D53 b).
+pub(crate) fn live_setup_error(e: &LlmError) -> String {
+    let gate = matches!(
+        e,
+        LlmError::Setup(SetupError::NotLive | SetupError::MissingKey)
+            | LlmError::Budget(BudgetError::NoRunCap)
+    );
+    if gate {
+        format!(
+            "live runs need ARC_LIVE=1, ANTHROPIC_API_KEY and ARC_BUDGET_USD (or pass --replay \
+             DIR for a free replayed build): {}",
+            safe_chain(e)
+        )
+    } else {
+        format!("live client: {}", safe_chain(e))
+    }
+}
+
 /// The one client of the build (D53 b): replay with `--replay`, else the paid client, which
 /// only the live gating can construct.
 pub(crate) fn client(
@@ -107,22 +174,28 @@ pub(crate) fn client(
 ) -> Result<Arc<LlmClient>, String> {
     let client = match replay {
         Some(dir) => {
-            let roles =
-                RoleConfigs::resolve(lookup).map_err(|e| format!("model roles: {}", safe(&e)))?;
+            let roles = RoleConfigs::resolve(lookup)
+                .map_err(|e| format!("model roles: {}", safe_chain(&e)))?;
             LlmClient::replay(roles, dir)
         }
-        None => LlmClient::live_from_env(lookup).map_err(|e| {
-            format!(
-                "live runs need ARC_LIVE=1, ANTHROPIC_API_KEY and ARC_BUDGET_USD (or pass \
-                 --replay DIR for a free replayed build): {}",
-                safe(&e)
-            )
-        })?,
+        None => LlmClient::live_from_env(lookup).map_err(|e| live_setup_error(&e))?,
     };
     Ok(Arc::new(client))
 }
 
-/// `arc build` in the order of D53: inputs, client, store key, build.
+/// A config whose toolchain cannot be used is refused before the build: otherwise B would be
+/// paid for Phases 1–4 and a first candidate that can never compile (D53 b).
+pub(crate) fn check_toolchain(function_build: &FunctionBuildConfig) -> Result<(), String> {
+    function_build.toolchain().map(|_| ()).map_err(|e| {
+        format!(
+            "the guest toolchain cannot be used, so no function could be built (nothing was \
+             sent): {}",
+            safe_chain(e)
+        )
+    })
+}
+
+/// `arc build` in the order of D53: inputs, store path, client, toolchain, store key, build.
 pub(crate) fn run(args: &BuildArgs, lookup: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
     let inputs = Inputs::read(args)?;
     let store_dir = match &args.store {
@@ -133,28 +206,68 @@ pub(crate) fn run(args: &BuildArgs, lookup: &dyn Fn(&str) -> Option<String>) -> 
             &inputs.query,
         ),
     };
+    check_store_path(&store_dir)?;
     let client = client(args.replay.as_deref(), lookup)?;
+    let function_build = FunctionBuildConfig::new(&store_dir);
+    check_toolchain(&function_build)?;
     let key = StoreKey::user().map_err(|e| format!("store key: {}", safe(&e)))?;
     // A multi-thread runtime: the driver refuses a current-thread one with primitives (D46 d).
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("tokio runtime: {}", safe(&e)))?;
-    let function_build = FunctionBuildConfig::new(&store_dir);
-    let mut stdout = std::io::stdout().lock();
-    runtime.block_on(execute(
-        args,
-        &inputs,
-        &store_dir,
-        client,
-        key,
-        function_build,
-        &mut stdout,
-    ))
+    let mut stdout = io::stdout().lock();
+    let result = runtime.block_on(async {
+        let stop = stop_signals().map_err(|e| format!("signal handlers: {}", safe(&e)))?;
+        let build = execute(
+            args,
+            &inputs,
+            &store_dir,
+            client,
+            key,
+            function_build,
+            &mut stdout,
+        );
+        until_stopped(build, stop).await
+    });
+    // Dropping the runtime waits for its blocking tasks: a guest build still running after an
+    // interrupt ends under its own timeout and watchdog, not orphaned.
+    drop(runtime);
+    result
 }
 
-/// Builds and prints: the outcome on `out`, or the failure as the error (D53 f).
-#[allow(clippy::print_stderr, reason = "the D53 e notice goes to stderr")]
+/// A future that completes with the signal's name on SIGINT or SIGTERM. The handlers are
+/// installed when this is called (inside the runtime), before the build starts.
+pub(crate) fn stop_signals() -> io::Result<impl Future<Output = &'static str>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            Some(()) = interrupt.recv() => "SIGINT",
+            Some(()) = terminate.recv() => "SIGTERM",
+            else => std::future::pending().await,
+        }
+    })
+}
+
+/// `build`, unless `stop` completes first: then the build future is dropped (the driver
+/// releases the store lock and removes the components it created, D46 e) and the result is an
+/// "interrupted" error.
+pub(crate) async fn until_stopped(
+    build: impl Future<Output = Result<(), String>>,
+    stop: impl Future<Output = &'static str>,
+) -> Result<(), String> {
+    tokio::select! {
+        result = build => result,
+        signal = stop => Err(format!(
+            "interrupted ({signal}): the build was stopped and its new components removed"
+        )),
+    }
+}
+
+/// Builds and prints: the outcome on `out`, or the failure as the error (D53 f). The client is
+/// ended after the build, so a recording that could not be written is an error.
 pub(crate) async fn execute(
     args: &BuildArgs,
     inputs: &Inputs,
@@ -164,34 +277,104 @@ pub(crate) async fn execute(
     function_build: FunctionBuildConfig,
     out: &mut dyn Write,
 ) -> Result<(), String> {
-    let env = build_env(client, function_build, args.primitives)?;
-    eprintln!("{EMBEDDER_NOTICE}");
-    eprintln!("building into {}", safe_path(store_dir));
+    let env = build_env(Arc::clone(&client), function_build, args.primitives)
+        .map_err(|e| e.to_string())?;
+    note(EMBEDDER_NOTICE);
+    note(&format!("building into {}", safe_path(store_dir)));
     let texts = RootTexts {
         query: &inputs.query,
         transcript: &inputs.transcript,
         golden: &inputs.golden,
     };
-    match build_cache(texts, store_dir, key, &env).await {
+    let result = build_cache(texts, store_dir, key, &env).await;
+    drop(env);
+    let finished = finish(client).await;
+    match result {
         Ok(outcome) => {
-            write_outcome(&outcome, out).map_err(|e| format!("writing the outcome: {}", safe(&e)))
+            let written = match write_outcome(&outcome, out) {
+                // The reader went away (`arc build … | head`): nothing left to tell it.
+                Err(e) if e.kind() != io::ErrorKind::BrokenPipe => {
+                    Err(format!("writing the outcome failed: {}", safe(&e)))
+                }
+                _ => Ok(()),
+            };
+            finished
+                .and(written)
+                .map_err(|e| unfinished(Ok(&outcome.store_dir), &e))
         }
-        Err(failure) => Err(failure_text(&failure)),
+        Err(failure) => {
+            let text = failure_text(&failure);
+            Err(match finished {
+                Ok(()) => text,
+                Err(e) => unfinished(Err(&text), &e),
+            })
+        }
     }
 }
 
+/// Ends the run of the build's one client: every other handle was dropped with the build
+/// environment. A free client ends with nothing to report.
+pub(crate) async fn finish(client: Arc<LlmClient>) -> Result<(), String> {
+    let client = Arc::try_unwrap(client).map_err(|_| {
+        "internal error: the model client is still in use after the build, so the run could \
+         not be ended (a recording may be incomplete)"
+            .to_owned()
+    })?;
+    client
+        .finish()
+        .await
+        .map(|_| ())
+        .map_err(|e| finish_error(&e))
+}
+
+/// Why ending the run failed.
+pub(crate) fn finish_error(e: &LlmError) -> String {
+    match e {
+        LlmError::Record { .. } => format!("the recording is incomplete: {}", safe_chain(e)),
+        _ => format!("ending the run failed: {}", safe_chain(e)),
+    }
+}
+
+/// The error when something failed after the build: `build` is the saved store, or the
+/// build's own failure text.
+pub(crate) fn unfinished(build: Result<&Path, &str>, error: &str) -> String {
+    match build {
+        Ok(store) => format!("the cache was saved in {}, but {error}", safe_path(store)),
+        Err(failure) => format!("{failure}\nalso: {error}"),
+    }
+}
+
+fn write_outcome(o: &BuildOutcome, out: &mut dyn Write) -> io::Result<()> {
+    write_outcome_lines(
+        &o.store_dir,
+        &o.entry_keys,
+        &o.functions,
+        o.attempts,
+        o.spent,
+        out,
+    )
+}
+
 /// The success lines (D53 f), every untrusted string escaped.
-fn write_outcome(o: &BuildOutcome, out: &mut dyn Write) -> std::io::Result<()> {
+pub(crate) fn write_outcome_lines(
+    store_dir: &Path,
+    entry_keys: &[String],
+    functions: &[String],
+    attempts: u8,
+    spent: MicroUsd,
+    out: &mut dyn Write,
+) -> io::Result<()> {
     writeln!(out, "cache built (paper §2.2.1)")?;
-    writeln!(out, "store: {}", safe_path(&o.store_dir))?;
-    for key in &o.entry_keys {
+    writeln!(out, "store: {}", safe_path(store_dir))?;
+    for key in entry_keys {
         writeln!(out, "entry key: {}", display_safe(key))?;
     }
-    for description in &o.functions {
+    for description in functions {
         writeln!(out, "function: {}", display_safe(description))?;
     }
-    writeln!(out, "attempts: {}", o.attempts)?;
-    writeln!(out, "spent: {} (bundled prices)", o.spent)
+    writeln!(out, "attempts: {attempts}")?;
+    writeln!(out, "spent: {spent} (bundled prices)")?;
+    out.flush()
 }
 
 /// The failure (06a's escaping `Display`, never `Debug`, D46 g) and, for a refused store, how to

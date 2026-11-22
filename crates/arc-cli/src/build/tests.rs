@@ -7,6 +7,8 @@
 
 use std::cell::RefCell;
 use std::os::unix::fs::PermissionsExt as _;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use arc_build::{RootFailReason, RootFailure, RootStage};
 use arc_llm::FakeTransport;
@@ -263,7 +265,7 @@ fn the_failure_printer_escapes_and_cuts() {
             attempts: 1,
         },
         attempts: 1,
-        spent: arc_llm::MicroUsd(1),
+        spent: MicroUsd(1),
     };
     let text = failure_text(&failure);
     assert!(text.contains(escaped), "{text}");
@@ -278,7 +280,7 @@ fn the_failure_printer_escapes_and_cuts() {
     let failure = BuildFailure {
         error: BuildError::ManifestExists { dir },
         attempts: 0,
-        spent: arc_llm::MicroUsd::ZERO,
+        spent: MicroUsd::ZERO,
     };
     let text = failure_text(&failure);
     assert!(text.contains("--store"), "{text}");
@@ -287,4 +289,274 @@ fn the_failure_printer_escapes_and_cuts() {
         !text.chars().any(|c| c.is_control() && c != '\n'),
         "{text:?}"
     );
+}
+
+/// The reason behind the live gate's refusal is printed, not only the CLI's hint.
+#[test]
+fn the_live_gate_refusal_keeps_its_reason() {
+    let e = client(None, &|_| None).unwrap_err();
+    assert!(
+        e.contains("ARC_LIVE=1 is required for paid API calls"),
+        "{e}"
+    );
+}
+
+/// The "how to run live" hint is only for the gate and the variables it names; any other setup
+/// error is printed as itself, escaped, with its causes.
+#[test]
+fn the_live_hint_is_only_for_the_missing_gate_variables() {
+    const HINT: &str = "live runs need ARC_LIVE=1, ANTHROPIC_API_KEY and ARC_BUDGET_USD";
+    for e in [
+        LlmError::Setup(SetupError::NotLive),
+        LlmError::Setup(SetupError::MissingKey),
+        LlmError::Budget(BudgetError::NoRunCap),
+    ] {
+        let text = live_setup_error(&e);
+        assert!(text.starts_with(HINT), "{text}");
+        assert!(text.ends_with(&e.to_string()), "{text}");
+    }
+    let e = LlmError::Setup(SetupError::BadTimeout {
+        value: "x\u{1b}".to_owned(),
+    });
+    assert_eq!(
+        live_setup_error(&e),
+        // `{value:?}` escapes the control character; `display_safe` then escapes its `\`.
+        "live client: ARC_HTTP_TIMEOUT_SECS=\"x\\\\u{1b}\": expected whole seconds > 0"
+    );
+    let e = LlmError::Setup(SetupError::Recorder(
+        arc_llm::replay::RecordError::NoSecrets,
+    ));
+    assert_eq!(
+        live_setup_error(&e),
+        "live client: cannot record fixtures: recording needs at least one secret (the API \
+         key), and none may be empty"
+    );
+}
+
+/// D53 b / D43: the CLI's build environment keeps the default builder config (the $10
+/// per-build cap), with and without primitives.
+#[test]
+fn build_env_keeps_the_default_build_cap() {
+    let dir = private_tempdir();
+    let client = Arc::new(LlmClient::replay(RoleConfigs::defaults(), dir.path()));
+    for primitives in [false, true] {
+        let env = build_env(
+            Arc::clone(&client),
+            FunctionBuildConfig::new(dir.path()),
+            primitives,
+        )
+        .unwrap();
+        assert_eq!(env.builder, BuilderConfig::default());
+        assert_eq!(env.primitives.is_some(), primitives);
+    }
+}
+
+/// D53 d: a refused `Locked` store says to wait or pass another store.
+#[test]
+fn a_locked_store_says_how_to_proceed() {
+    let failure = BuildFailure {
+        error: BuildError::Locked {
+            dir: "/tmp/s".into(),
+        },
+        attempts: 0,
+        spent: MicroUsd::ZERO,
+    };
+    let text = failure_text(&failure);
+    assert!(
+        text.ends_with(
+            "\nanother build is using this store: wait for it to finish, or pass another \
+             --store DIR"
+        ),
+        "{text}"
+    );
+}
+
+/// D53 f / E1: the success lines escape the store path, the entry keys and the descriptions,
+/// and cut long values.
+#[test]
+fn the_success_printer_escapes_and_cuts() {
+    let evil = "a\\b\u{1b}[31m\u{9b}\u{2028}";
+    let escaped = display_safe(evil);
+    assert!(escaped.contains("\\u{1b}"), "{escaped}");
+    let long = "z".repeat(1000);
+    let mut out = Vec::new();
+    write_outcome_lines(
+        &PathBuf::from(format!("/s/{evil}")),
+        &[format!("k{evil}"), long.clone()],
+        &[format!("f{evil}")],
+        2,
+        MicroUsd(18_200),
+        &mut out,
+    )
+    .unwrap();
+    let out = String::from_utf8(out).unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "cache built (paper §2.2.1)");
+    assert_eq!(lines[1], format!("store: /s/{escaped}"));
+    assert_eq!(lines[2], format!("entry key: k{escaped}"));
+    assert!(
+        lines[3].starts_with("entry key: zzz") && lines[3].ends_with(arc_build::CUT_MARKER),
+        "{}",
+        lines[3]
+    );
+    assert!(lines[3].len() < long.len());
+    assert_eq!(lines[4], format!("function: f{escaped}"));
+    assert_eq!(lines[5], "attempts: 2");
+    assert_eq!(lines[6], "spent: $0.018200 (bundled prices)");
+    assert!(
+        !out.chars()
+            .any(|c| (c.is_control() && c != '\n') || c == '\u{2028}')
+    );
+}
+
+/// A store path with a control character (U+001F splits `CARGO_ENCODED_RUSTFLAGS`) is refused,
+/// escaped; a relative path is checked against the working directory.
+#[test]
+fn a_store_path_with_a_control_character_is_refused() {
+    for evil in ["s\u{1f}t", "s\u{1b}t", "s\u{7f}t", "s\u{85}t", "s\nt"] {
+        let e = check_store_path(&PathBuf::from(format!("/tmp/{evil}"))).unwrap_err();
+        assert!(e.contains("contains a control character"), "{e}");
+        assert!(!e.chars().any(char::is_control), "{e:?}");
+        assert!(e.contains(&format!("/tmp/{}", display_safe(evil))), "{e}");
+    }
+    check_store_path(Path::new("/tmp/s\u{2028}t")).unwrap();
+    check_store_path(Path::new("relative/store")).unwrap();
+    let e = check_store_path(Path::new("rel\u{1f}")).unwrap_err();
+    assert!(e.contains("store directory /"), "absolute: {e}");
+}
+
+/// Ending the run: a client still shared after the build is an internal error, not a panic; a
+/// free client ends with nothing to report.
+#[tokio::test(flavor = "multi_thread")]
+async fn finishing_needs_the_only_handle_of_the_client() {
+    let dir = private_tempdir();
+    let client = Arc::new(LlmClient::replay(RoleConfigs::defaults(), dir.path()));
+    let held = Arc::clone(&client);
+    let e = finish(client).await.unwrap_err();
+    assert!(
+        e.starts_with("internal error: the model client is still in use"),
+        "{e}"
+    );
+    finish(held).await.unwrap();
+}
+
+/// A recording error after the build: the cache was saved but the recording is incomplete
+/// (or, after a failed build, both are reported), escaped.
+#[test]
+fn an_incomplete_recording_is_reported_after_the_build() {
+    let e = LlmError::Record {
+        errors: vec![arc_llm::replay::RecordError::Io {
+            key: "k1".to_owned(),
+            message: "disk full\u{1b}".to_owned(),
+        }],
+        report: None,
+    };
+    let error = finish_error(&e);
+    assert_eq!(
+        error,
+        "the recording is incomplete: 1 fixture(s) not recorded: fixture k1: disk full\\u{1b}"
+    );
+    assert_eq!(
+        unfinished(Ok(Path::new("/s\u{1b}")), &error),
+        format!("the cache was saved in /s\\u{{1b}}, but {error}")
+    );
+    assert_eq!(
+        unfinished(Err("build: failed"), &error),
+        format!("build: failed\nalso: {error}")
+    );
+    let other = finish_error(&LlmError::Setup(SetupError::NoRuntime));
+    assert!(other.starts_with("ending the run failed: "), "{other}");
+}
+
+/// `execute` ends the client after the build: with a second handle held, it reports that the
+/// run could not be ended (here after a build that fails on its first, unscripted call).
+#[tokio::test(flavor = "multi_thread")]
+async fn execute_ends_the_client_after_the_build() {
+    let dir = private_tempdir();
+    let store = dir.path().join("store");
+    let fake = Arc::new(FakeTransport::new());
+    let client = Arc::new(LlmClient::fake(RoleConfigs::defaults(), fake));
+    let held = Arc::clone(&client);
+    let key = StoreKey::at(&dir.path().join("key/store.key")).unwrap();
+    let inputs = Inputs {
+        query: QUERY.to_owned(),
+        transcript: TRANSCRIPT.to_owned(),
+        golden: GOLDEN.to_owned(),
+    };
+    let mut out = Vec::new();
+    let e = execute(
+        &build_args(false),
+        &inputs,
+        &store,
+        client,
+        key,
+        warm_build_config(&store),
+        &mut out,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        e.contains("\nalso: internal error: the model client is still in use"),
+        "{e}"
+    );
+    drop(held);
+}
+
+/// A drop flag: set when the build future is dropped.
+struct Dropped(Arc<AtomicBool>);
+
+impl Drop for Dropped {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+fn pending_build(flag: &Arc<AtomicBool>) -> impl Future<Output = Result<(), String>> + use<> {
+    let guard = Dropped(Arc::clone(flag));
+    async move {
+        let _guard = guard;
+        std::future::pending::<()>().await;
+        Ok(())
+    }
+}
+
+/// A stop drops the running build and reports "interrupted"; without a stop the build's own
+/// result is returned.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_drops_the_build_and_reports_interrupted() {
+    let flag = Arc::new(AtomicBool::new(false));
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        until_stopped(pending_build(&flag), async { "SIGINT" }),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the stop did not end the build"));
+    assert_eq!(
+        result.unwrap_err(),
+        "interrupted (SIGINT): the build was stopped and its new components removed"
+    );
+    assert!(flag.load(Ordering::SeqCst), "not dropped");
+    let result = until_stopped(async { Err("own".to_owned()) }, std::future::pending()).await;
+    assert_eq!(result.unwrap_err(), "own");
+}
+
+/// The real signals: SIGINT and SIGTERM sent to this process stop the build (the handlers are
+/// installed before the build starts, so the test process is not killed).
+#[tokio::test(flavor = "multi_thread")]
+async fn sigint_and_sigterm_stop_the_build() {
+    use rustix::process::{Signal, getpid, kill_process};
+    for (signal, name) in [(Signal::INT, "SIGINT"), (Signal::TERM, "SIGTERM")] {
+        let stop = stop_signals().unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        kill_process(getpid(), signal).unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            until_stopped(pending_build(&flag), stop),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{name} did not end the build"));
+        let e = result.unwrap_err();
+        assert!(e.starts_with(&format!("interrupted ({name})")), "{e}");
+        assert!(flag.load(Ordering::SeqCst));
+    }
 }

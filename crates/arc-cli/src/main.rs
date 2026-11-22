@@ -3,7 +3,8 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    arc_cli::run(std::env::args_os().skip(1).collect(), &|k| {
-        std::env::var(k).ok()
-    })
+    arc_cli::run(
+        std::env::args_os().skip(1).collect(),
+        &arc_cli::Env::from_process(),
+    )
 }

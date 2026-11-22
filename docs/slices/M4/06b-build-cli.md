@@ -5,8 +5,10 @@
 run a build); sandbox, generated code, network, secrets, money or `unsafe`: yes (money, and it
 prints model-written text)
 **Reviewers:** tests, rust, security, spec, codex (round 1; money: full round 2 of the types that ran)
-**Size:** about 250 production lines in `arc-cli` (argument parsing, bounded file reads, client
-and environment setup, output). No change to any other crate.
+**Size:** about 780 production lines in `arc-cli` after review round 1 (non-blank lines including
+doc comments, tests excluded; the estimate was 250): argument parsing, bounded file reads, the
+environment snapshot, client and environment setup, the toolchain and store-path checks, signal
+handling, ending the client, output. No change to any other crate.
 
 ## Goal
 `arc build` runs 06a's `arc_build::build_cache` from the command line, on the free replay client
@@ -30,9 +32,14 @@ D46 do not collide with it.
   never blocks: a FIFO without a writer is refused, not waited on. The type check is on the
   opened file, not a second lookup of the path. `--replay DIR` must name an existing directory.
   Argument values (paths) are taken as OS strings: a non-UTF-8 argument is an error, never a panic.
-- **Order.** Parse arguments, read the input files, build the client (the live gate refuses
-  here), then `StoreKey::user()`, then `build_cache`. So an argument, input or client error
-  leaves no store directory and no key file behind.
+- **Order.** Parse arguments, check the environment, read the input files, check the store path,
+  build the client (the live gate refuses here), check the guest toolchain, then
+  `StoreKey::user()`, then `build_cache`. So argument, input-file, environment, store-path,
+  client and toolchain errors leave no store directory and no key file behind; the driver's own
+  refusals (blank text, an existing or locked store) run after `StoreKey::user()`, so the
+  per-user key may then exist (created once per user, it holds nothing of the build). See D53
+  for the round-1 additions (flag-like values, non-UTF-8 environment, store-path control
+  characters, toolchain pre-check, ending the client, signals, closed pipes).
 - **(b) Client.** Without `--replay`, one client, `LlmClient::live_from_env` over the process
   environment, serves B, J and T: nothing is sent without `ARC_LIVE=1`, a key and
   `ARC_BUDGET_USD` (M2 guard, D48), and the build's D43 cap (`BuilderConfig::default()`,
