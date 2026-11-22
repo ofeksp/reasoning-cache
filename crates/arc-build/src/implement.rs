@@ -762,61 +762,73 @@ impl Target<'_> {
         env: &HostEnv,
         registry: &Arc<FunctionRegistry>,
     ) -> Result<Result<CandidateRun, Vec<Feedback>>, HostFault> {
-        let payload = self.payload(reply);
-        let (exec, registry, embedder, context) = (
-            Arc::clone(&env.executor),
-            Arc::clone(registry),
-            Arc::clone(&env.embedder),
-            env.context,
-        );
-        let (dispatched, inputs) = (Arc::clone(module), payload.clone());
-        let description = self.function.description.clone();
-        let invoked = blocking(move || {
-            let mut ctx = Context::new(embedder, context)?;
-            Ok::<_, HostFault>(exec.invoke_named(
-                &mut ctx,
-                &registry,
-                &dispatched,
-                &inputs,
-                &description,
-            ))
-        })
-        .await??;
-        let invocation = match invoked {
-            Ok(invocation) => invocation,
-            Err(e) => return Ok(Err(vec![run_feedback(e)?])),
-        };
-
-        let mut found: Vec<Feedback> = self
-            .function
-            .outputs
-            .iter()
-            .filter(|o| !invocation.outputs.contains_key(*o))
-            .map(|o| {
-                let o = validate::quote(o);
-                feedback(
-                    Stage::Outputs,
-                    format!("the run did not store the output {o}"),
-                )
-            })
-            .collect();
-        if !invocation.narration.iter().any(|n| n.depth == 0) {
-            found.push(feedback(
-                Stage::Outputs,
-                "the run narrated nothing itself (callees' narration does not count)",
-            ));
-        }
-        if !found.is_empty() {
-            return Ok(Err(found));
-        }
-        let run = CandidateRun {
-            description: self.function.description.clone(),
-            inputs: Value::Object(payload),
-            outputs: Value::Object(invocation.outputs),
-            narration: invocation.narration.into_iter().map(|n| n.text).collect(),
-        };
-        Ok(Ok(run))
+        run_function(self.function, module, self.payload(reply), env, registry).await
     }
+}
+
+/// Runs `module` as the planned `function` on `payload` in a fresh `Context` over the env's
+/// embedder, with `registry` and the env's executor, and checks what it wrote (D39 c): every
+/// planned output stored under exactly its description, at least one depth-0 narration line.
+/// `Ok(Err(feedback))` when the function's code failed a check, `Err` on a host fault. Shared
+/// by Phase 5 and root validation (D44 c).
+pub(crate) async fn run_function(
+    function: &PlannedFunction,
+    module: &Arc<CacheModule>,
+    payload: Outputs,
+    env: &HostEnv,
+    registry: &Arc<FunctionRegistry>,
+) -> Result<Result<CandidateRun, Vec<Feedback>>, HostFault> {
+    let (exec, registry, embedder, context) = (
+        Arc::clone(&env.executor),
+        Arc::clone(registry),
+        Arc::clone(&env.embedder),
+        env.context,
+    );
+    let (dispatched, inputs) = (Arc::clone(module), payload.clone());
+    let description = function.description.clone();
+    let invoked = blocking(move || {
+        let mut ctx = Context::new(embedder, context)?;
+        Ok::<_, HostFault>(exec.invoke_named(
+            &mut ctx,
+            &registry,
+            &dispatched,
+            &inputs,
+            &description,
+        ))
+    })
+    .await??;
+    let invocation = match invoked {
+        Ok(invocation) => invocation,
+        Err(e) => return Ok(Err(vec![run_feedback(e)?])),
+    };
+
+    let mut found: Vec<Feedback> = function
+        .outputs
+        .iter()
+        .filter(|o| !invocation.outputs.contains_key(*o))
+        .map(|o| {
+            let o = validate::quote(o);
+            feedback(
+                Stage::Outputs,
+                format!("the run did not store the output {o}"),
+            )
+        })
+        .collect();
+    if !invocation.narration.iter().any(|n| n.depth == 0) {
+        found.push(feedback(
+            Stage::Outputs,
+            "the run narrated nothing itself (callees' narration does not count)",
+        ));
+    }
+    if !found.is_empty() {
+        return Ok(Err(found));
+    }
+    Ok(Ok(CandidateRun {
+        description: function.description.clone(),
+        inputs: Value::Object(payload),
+        outputs: Value::Object(invocation.outputs),
+        narration: invocation.narration.into_iter().map(|n| n.text).collect(),
+    }))
 }
 
 /// Maps a B or J (`judge`) [`PhaseError`]: a build-budget refusal is its own error (D43 f).
@@ -1043,4 +1055,4 @@ fn fit_prefix(text: &str, room: usize) -> Option<&str> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

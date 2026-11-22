@@ -72,6 +72,11 @@ impl FunctionRegistry {
         self.inner.search(query, k)
     }
 
+    /// The module registered under exactly `description`, without embedding anything.
+    pub fn get_exact(&self, description: &str) -> Option<&Arc<CacheModule>> {
+        self.inner.get_exact(description)
+    }
+
     /// The inclusive threshold [`FunctionRegistry::resolve`] applies: the
     /// [`HostConfig::do_min_score`] it was created with. The executor refuses a registry
     /// whose threshold differs from its own config (`ExecError::RegistryThreshold`), so the

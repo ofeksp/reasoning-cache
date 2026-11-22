@@ -84,3 +84,20 @@ critiques come back to B as feedback entries with stage `judge`, in the data sec
 tries again (a reused function that fails may be followed by a written one). The first function J
 passes is registered in the library under its planned description (a reused one as an alias of the
 same component), so later functions can call it and later reuse searches find it.
+
+## Root validation and entry points (D44)
+Once Phase 5 has registered the cache's root function, `arc_build::Builder::validate_root` tests it
+end to end before anything can call it. **Stage 1** runs the root on the parameters from Phase 3,
+with the same output and narration checks as Phase 5, and J judges the run against S's solution
+and the golden label. **Stage 2** simulates an invocation `extraction_round_trips` times (default
+3): the target model T reads the raw question and the parameter specs (description, format
+example, valid range; never the values, the template, the transcript or the label) and replies
+`{"parameters": {"<description>": <value>, ...}}` with exactly the parameter descriptions as keys;
+the root runs on those values and J judges again. A wrong-keyed reply is re-asked; the first
+failing round (extraction still invalid, a failed run, a fail verdict) ends validation, and there
+is no fix loop back to B.
+
+Only a passing root (`ValidatedRoot`) can be registered in `arc_build::EntryPoints`, under two
+keys: the template exactly as B wrote it (`{{1}}`, `{{2}}`, …) and the original question. Both
+resolve to one record: the root's description, the path and SHA-256 of the component that was
+validated, the template and the parameter specs in slot order. Registration is all-or-nothing: if either key is already there, nothing changes.

@@ -1,0 +1,928 @@
+// `BuilderConfig` is `#[non_exhaustive]`; tests set fields on defaults.
+#![allow(clippy::field_reassign_with_default)]
+
+use std::num::NonZeroU32;
+
+use arc_core::Value;
+use arc_embed::FakeEmbedder;
+use arc_host::HostConfig;
+use arc_llm::wire::MessagesRequest;
+use arc_llm::{FakeTransport, LlmClient, RoleConfigs};
+
+use super::*;
+use crate::BuilderConfig;
+use crate::implement::Stage;
+use crate::implement::tests::{
+    ADD_DESC, ADD_RS, ENTRY_RS, Env, FRACTION, MORNING, MULTIPLY_DESC, MULTIPLY_RS, PASS,
+    ROOT_DESC, TRANSCRIPT, analysis, builder_with, cost_of, data, env_with, estimate, fail,
+    judge_with,
+};
+use crate::phases::tests::{body, budget, script, system_text, texts};
+
+const QUERY: &str = "QUERY-SENTINEL Maya picks 24 apples in the morning and 0.5 times as many \
+                     in the afternoon. How many apples does she pick?";
+const GOLDEN: &str = "GOLDEN-SENTINEL 36";
+const TOTAL: &str = "total apples picked";
+
+/// The analysis of the implement tests, with distinct format examples (to check slot order).
+fn root_analysis() -> Analysis {
+    let mut a = analysis();
+    a.parameters.parameters[1].format_example = "0.5".into();
+    a
+}
+
+/// The root and its callees in the library.
+fn env() -> Env {
+    let host = HostConfig::default();
+    env_with(
+        &host,
+        &host,
+        &[
+            (MULTIPLY_DESC, MULTIPLY_RS),
+            (ADD_DESC, ADD_RS),
+            (ROOT_DESC, ENTRY_RS),
+        ],
+    )
+}
+
+/// N extraction rounds, `retries` format retries.
+fn cfg(rounds: u8, retries: u32) -> BuilderConfig {
+    let mut c = BuilderConfig::default();
+    c.extraction_round_trips = rounds;
+    c.max_format_retries = retries;
+    c
+}
+
+/// T's reply with these values.
+fn extracted(morning: &Value, fraction: &Value) -> String {
+    json!({"parameters": {MORNING: morning, FRACTION: fraction}}).to_string()
+}
+
+fn phase3_reply() -> String {
+    extracted(&json!(24), &json!(0.5))
+}
+
+/// One validation: its result and T's and J's requests.
+struct Out {
+    result: Result<RootValidation, RootError>,
+    t: Vec<MessagesRequest>,
+    j: Vec<MessagesRequest>,
+}
+
+/// The inputs of one validation, defaults from the tests' constants.
+struct Case<'a> {
+    analysis: Analysis,
+    query: &'a str,
+    transcript: &'a str,
+    golden: &'a str,
+}
+
+impl Case<'_> {
+    fn texts(&self) -> RootTexts<'_> {
+        RootTexts {
+            query: self.query,
+            transcript: self.transcript,
+            golden: self.golden,
+        }
+    }
+}
+
+/// The seed problem's texts.
+fn seed_texts() -> RootTexts<'static> {
+    RootTexts {
+        query: QUERY,
+        transcript: TRANSCRIPT,
+        golden: GOLDEN,
+    }
+}
+
+impl Default for Case<'_> {
+    fn default() -> Self {
+        Self {
+            analysis: root_analysis(),
+            query: QUERY,
+            transcript: TRANSCRIPT,
+            golden: GOLDEN,
+        }
+    }
+}
+
+async fn validate(t_replies: &[&str], j_replies: &[&str], cfg: BuilderConfig, env: &Env) -> Out {
+    validate_case(&Case::default(), t_replies, j_replies, cfg, env).await
+}
+
+async fn validate_case(
+    case: &Case<'_>,
+    t_replies: &[&str],
+    j_replies: &[&str],
+    cfg: BuilderConfig,
+    env: &Env,
+) -> Out {
+    let (t_fake, j_fake) = (
+        Arc::new(FakeTransport::new()),
+        Arc::new(FakeTransport::new()),
+    );
+    script(&t_fake, t_replies);
+    script(&j_fake, j_replies);
+    let b = builder_with(&t_fake, RoleConfigs::defaults(), cfg.clone());
+    let j = judge_with(&b, &j_fake, cfg);
+    let (a, library) = (&case.analysis, env.library());
+    let result = b.validate_root(a, case.texts(), env, &j, &library).await;
+    Out {
+        result,
+        t: t_fake.requests(),
+        j: j_fake.requests(),
+    }
+}
+
+#[track_caller]
+fn passed(r: Result<RootValidation, RootError>) -> ValidatedRoot {
+    match r {
+        Ok(RootValidation::Passed(root)) => root,
+        other => panic!("expected a pass, got {other:?}"),
+    }
+}
+
+#[track_caller]
+fn failed(r: Result<RootValidation, RootError>) -> RootFailure {
+    match r {
+        Ok(RootValidation::Failed(f)) => f,
+        other => panic!("expected a failure, got {other:?}"),
+    }
+}
+
+fn spec(description: &str, format_example: &str) -> ParameterSpec {
+    ParameterSpec {
+        description: description.into(),
+        format_example: format_example.into(),
+        valid_range: "a non-negative number".into(),
+    }
+}
+
+/// The record of the seed root in `env`'s library.
+fn expected_record(env: &Env) -> EntryRecord {
+    let library = env.library();
+    let module = library.registry().get_exact(ROOT_DESC).unwrap();
+    EntryRecord {
+        root: ROOT_DESC.into(),
+        component: library.entry(ROOT_DESC).unwrap().component.clone(),
+        digest: module.digest(),
+        template: root_analysis().parameters.template,
+        parameters: vec![spec(MORNING, "3"), spec(FRACTION, "0.5")],
+    }
+}
+
+fn entry_points() -> EntryPoints {
+    EntryPoints::new(Arc::new(FakeEmbedder::new(256).unwrap()), 0.5).unwrap()
+}
+
+/// The run J was asked to judge.
+fn judged(req: &MessagesRequest) -> Value {
+    data(req)["function"].clone()
+}
+
+#[tokio::test]
+async fn passes_and_registers_both_keys() {
+    // N = 3 rounds, a committee of 2: 3 T calls, (1 + 3) * 2 J calls (D44 i).
+    let mut c = cfg(3, 2);
+    c.judge_committee_size = 2;
+    let t = phase3_reply();
+    let env = env();
+    let o = validate(&[&t, &t, &t], &[PASS; 8], c, &env).await;
+    assert_eq!((o.t.len(), o.j.len()), (3, 8));
+    let root = passed(o.result);
+    assert_eq!(root.record(), &expected_record(&env));
+    assert!(root.record().component.is_file());
+    assert_eq!(root.query(), QUERY);
+
+    let mut entries = entry_points();
+    entries.register(&root).await.unwrap();
+    let reg = entries.registry();
+    assert_eq!(reg.len(), 2);
+    let template = &expected_record(&env).template;
+    let (by_template, by_query) = (
+        reg.get_exact(template).unwrap(),
+        reg.get_exact(QUERY).unwrap(),
+    );
+    assert!(Arc::ptr_eq(by_template, by_query), "one shared record");
+    assert_eq!(**by_template, expected_record(&env));
+    // By similarity, at or above `min_score`.
+    let near_query = QUERY.replace("QUERY-SENTINEL ", "");
+    let near_template = template.replace("TEMPLATE-SENTINEL ", "");
+    for (near, key) in [
+        (near_query.as_str(), QUERY),
+        (near_template.as_str(), template.as_str()),
+    ] {
+        let hit = reg.resolve(near).unwrap().expect("close enough");
+        assert_eq!(hit.description, key);
+        assert!(hit.score >= reg.min_score());
+        assert!(Arc::ptr_eq(hit.item, by_query));
+    }
+    assert!(reg.resolve("zebra xylophone quantum").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn stage1_uses_phase3_values_and_golden() {
+    let o = validate(&[&phase3_reply()], &[PASS, PASS], cfg(1, 0), &env()).await;
+    passed(o.result);
+    let run = judged(&o.j[0]);
+    assert_eq!(run["description"], json!(ROOT_DESC));
+    assert_eq!(run["inputs"], json!({MORNING: 24, FRACTION: 0.5}));
+    assert_eq!(run["outputs"], json!({TOTAL: 36}));
+    let reference = &data(&o.j[0])["reference"];
+    assert_eq!(reference["expected_answer"], json!(GOLDEN));
+    assert_eq!(reference["transcript"], json!(TRANSCRIPT));
+    // Stage 2 judges against the same reference.
+    assert_eq!(&data(&o.j[1])["reference"], reference);
+}
+
+#[tokio::test]
+async fn stage1_fail_makes_no_t_call() {
+    let env = env();
+    let o = validate(
+        &[&phase3_reply()],
+        &[&fail(&["wrong total"])],
+        cfg(3, 2),
+        &env,
+    )
+    .await;
+    let f = failed(o.result);
+    assert_eq!(f.stage, RootStage::Correctness);
+    let critiques = vec!["wrong total".to_owned()];
+    let reason = RootFailReason::JudgeFailed {
+        member: 0,
+        critiques,
+    };
+    assert_eq!((f.reason, f.extracted), (reason, None));
+    assert_eq!((o.t.len(), o.j.len()), (0, 1));
+
+    // A failed run (a non-number value: the guest returns Err) fails Stage 1 without J or T.
+    let mut case = Case::default();
+    case.analysis.parameters.parameters[0].value = json!("many");
+    let o = validate_case(&case, &[&phase3_reply()], &[PASS], cfg(3, 2), &env).await;
+    let f = failed(o.result);
+    assert_eq!(f.stage, RootStage::Correctness);
+    match f.reason {
+        RootFailReason::RunFailed { feedback } => {
+            assert_eq!(feedback.len(), 1);
+            assert_eq!(feedback[0].stage, Stage::Run);
+        }
+        other => panic!("expected a failed run, got {other:?}"),
+    }
+    assert_eq!((o.t.len(), o.j.len()), (0, 0));
+}
+
+#[tokio::test]
+async fn stage2_runs_on_extracted_values() {
+    let t = extracted(&json!(10), &json!(0.5));
+    let o = validate(&[&t], &[PASS, PASS], cfg(1, 0), &env()).await;
+    passed(o.result);
+    let run = judged(&o.j[1]);
+    assert_eq!(run["inputs"], json!({MORNING: 10, FRACTION: 0.5}));
+    assert_eq!(run["outputs"], json!({TOTAL: 15}));
+}
+
+#[tokio::test]
+async fn extracted_values_are_free_json() {
+    // A value shaped like an artifact list is T's value, not a positional artifact: it is not
+    // re-asked, the root runs on it and fails, which ends Stage 2 with the values.
+    let odd = json!({"children": [1, 2]});
+    let t = extracted(&odd, &json!(0.5));
+    let o = validate(&[&t, &t], &[PASS, PASS], cfg(2, 2), &env()).await;
+    let f = failed(o.result);
+    assert_eq!(f.stage, RootStage::Extraction { round: 0 });
+    assert!(
+        matches!(f.reason, RootFailReason::RunFailed { .. }),
+        "{f:?}"
+    );
+    let values = json!({MORNING: odd, FRACTION: 0.5});
+    assert_eq!(f.extracted.map(Value::Object), Some(values));
+    assert_eq!((o.t.len(), o.j.len()), (1, 1));
+}
+
+#[tokio::test]
+async fn t_request_carries_only_specs_and_round() {
+    let t = phase3_reply();
+    let o = validate(&[&t, &t, &t], &[PASS; 4], cfg(3, 0), &env()).await;
+    passed(o.result);
+    assert_eq!(o.t.len(), 3);
+    let specs = json!([
+        {"description": MORNING, "format_example": "3", "valid_range": "a non-negative number"},
+        {"description": FRACTION, "format_example": "0.5", "valid_range": "a non-negative number"},
+    ]);
+    for (round, req) in o.t.iter().enumerate() {
+        assert_eq!(req.model, "claude-haiku-5-5", "T's role config");
+        assert!(system_text(req).starts_with("You are T"));
+        let expected = json!({"round": round, "query": QUERY, "parameters": specs});
+        assert_eq!(data(req), expected);
+        let sent = serde_json::to_string(req).unwrap();
+        for absent in [
+            "TEMPLATE-SENTINEL",
+            "TRANSCRIPT-SENTINEL",
+            "GOLDEN-SENTINEL",
+            "\"value\"",
+        ] {
+            assert!(!sent.contains(absent), "{absent} in T's request");
+        }
+    }
+}
+
+#[tokio::test]
+async fn invalid_extraction_is_reasked_then_fails_round() {
+    let ok = phase3_reply();
+    let missing = json!({"parameters": {MORNING: 24}}).to_string();
+    let extra = json!({"parameters": {MORNING: 24, FRACTION: 0.5, "bogus": 1}}).to_string();
+    let misnamed = json!({"parameters": {"apples": 24, FRACTION: 0.5}}).to_string();
+    let t = [ok.as_str(), &missing, &extra, &misnamed, &ok];
+    let o = validate(&t, &[PASS; 4], cfg(3, 2), &env()).await;
+    let f = failed(o.result);
+    assert_eq!(f.stage, RootStage::Extraction { round: 1 });
+    let RootFailReason::ExtractionInvalid { problems } = f.reason else {
+        panic!("expected an invalid extraction, got {:?}", f.reason);
+    };
+    let morning = validate::quote(MORNING);
+    assert_eq!(
+        problems,
+        [
+            format!("no value for the parameter {morning}"),
+            "\"apples\" is not a parameter description".to_owned(),
+        ]
+    );
+    assert_eq!(f.extracted, None);
+    // Round 0 (one call), round 1 (1 + 2 retries); J for Stage 1 and round 0 only.
+    assert_eq!((o.t.len(), o.j.len()), (4, 2));
+    let fraction = validate::quote(FRACTION);
+    let reask = &texts(&o.t[2]);
+    assert_eq!(reask.len(), 3);
+    assert!(
+        reask[2]
+            .1
+            .contains(&format!("no value for the parameter {fraction}"))
+    );
+    let reask = &texts(&o.t[3]);
+    assert_eq!(reask.len(), 5);
+    assert!(
+        reask[4]
+            .1
+            .contains("\"bogus\" is not a parameter description")
+    );
+}
+
+#[tokio::test]
+async fn first_failing_round_stops_stage2() {
+    let t = phase3_reply();
+    let j = [PASS, PASS, PASS, &fail(&["round two is wrong"]), PASS, PASS];
+    let o = validate(&[t.as_str(); 5], &j, cfg(5, 2), &env()).await;
+    let f = failed(o.result);
+    assert_eq!(f.stage, RootStage::Extraction { round: 2 });
+    assert!(matches!(
+        f.reason,
+        RootFailReason::JudgeFailed { member: 0, .. }
+    ));
+    let values = json!({MORNING: 24, FRACTION: 0.5});
+    assert_eq!(f.extracted.map(Value::Object), Some(values));
+    assert_eq!((o.t.len(), o.j.len()), (3, 4));
+}
+
+#[tokio::test]
+async fn t_calls_metered_by_build_budget() {
+    // T dear (Opus, many output tokens), J cheap (few output tokens).
+    let mut roles = RoleConfigs::defaults();
+    let target = roles.get_mut(Role::Target);
+    target.model = "claude-opus-5-5".into();
+    target.max_tokens = NonZeroU32::new(32_000).unwrap();
+    let mut j_roles = RoleConfigs::defaults();
+    j_roles.get_mut(Role::Judge).max_tokens = NonZeroU32::new(256).unwrap();
+    let env = env();
+    let run = |cap: u64| {
+        let (roles, j_roles, env) = (roles.clone(), j_roles.clone(), &env);
+        async move {
+            let (t_fake, j_fake) = (
+                Arc::new(FakeTransport::new()),
+                Arc::new(FakeTransport::new()),
+            );
+            script(&t_fake, &[&phase3_reply()]);
+            script(&j_fake, &[PASS, PASS]);
+            let mut config = cfg(1, 0);
+            config.max_build_cost = arc_llm::MicroUsd(cap);
+            let builder = builder_with(&t_fake, roles, config.clone());
+            let client = LlmClient::fake(j_roles, Arc::clone(&j_fake));
+            let judge = Judge::new(Arc::new(client), config, Arc::clone(builder.budget())).unwrap();
+            let (lib, analysis) = (env.library(), root_analysis());
+            let result = builder
+                .validate_root(&analysis, seed_texts(), env, &judge, &lib)
+                .await;
+            (result, t_fake.requests(), j_fake.requests())
+        }
+    };
+    let (r, t, j) = run(10_000_000).await;
+    passed(r);
+    let (j_est, t_est) = (estimate(&j[0]), estimate(&t[0]));
+    // After Stage 1, J's reply is charged its actual cost; the cap leaves less than T needs.
+    let cap = cost_of(50) + t_est - 1;
+    assert!(cap >= j_est, "Stage 1's J call must fit");
+    let (r, t, j) = run(cap).await;
+    match r {
+        Err(RootError::CostCap {
+            phase: Phase::Extraction { round: 0 },
+            source,
+        }) => assert!(
+            matches!(*source, CostCapError::OverCap { .. }),
+            "{source:?}"
+        ),
+        other => panic!("expected a cost-cap refusal of T, got {other:?}"),
+    }
+    assert_eq!((t.len(), j.len()), (0, 1));
+}
+
+#[tokio::test]
+async fn t_llm_error_is_error_not_failure() {
+    let env = env();
+    let run = |config: BuilderConfig, script_t: Box<dyn Fn(&FakeTransport)>| {
+        let env = &env;
+        async move {
+            let (t_fake, j_fake) = (
+                Arc::new(FakeTransport::new()),
+                Arc::new(FakeTransport::new()),
+            );
+            script_t(&t_fake);
+            script(&j_fake, &[PASS, PASS]);
+            let builder = builder_with(&t_fake, RoleConfigs::defaults(), config.clone());
+            let judge = judge_with(&builder, &j_fake, config);
+            let (analysis, lib) = (root_analysis(), env.library());
+            let result = builder
+                .validate_root(&analysis, seed_texts(), env, &judge, &lib)
+                .await;
+            let source = match result {
+                Err(RootError::Model { source }) => *source,
+                other => panic!("expected a model error, got {other:?}"),
+            };
+            (source, t_fake.calls(), j_fake.calls())
+        }
+    };
+    let error = r#"{"type": "error", "error": {"type": "invalid_request_error", "message": "no"}}"#;
+    let (err, t_calls, j_calls) = run(
+        cfg(3, 2),
+        Box::new(move |f| {
+            f.push_api_error(400, error);
+        }),
+    )
+    .await;
+    let phase = Phase::Extraction { round: 0 };
+    assert!(matches!(err, PhaseError::Llm { .. }), "{err:?}");
+    assert_eq!(err.phase(), phase);
+    assert_eq!((t_calls, j_calls), (1, 1));
+
+    let (err, t_calls, j_calls) = run(
+        cfg(3, 2),
+        Box::new(|f| {
+            f.push_raw(body(&phase3_reply(), "max_tokens"));
+        }),
+    )
+    .await;
+    assert!(matches!(err, PhaseError::Truncated { .. }), "{err:?}");
+    assert_eq!(err.phase(), phase);
+    assert_eq!((t_calls, j_calls), (1, 1));
+
+    // Oversized: not parsed, nothing dispatched or judged after it.
+    let mut config = cfg(3, 2);
+    config.max_reply_bytes = 64;
+    assert!(phase3_reply().len() > 64 && PASS.len() <= 64);
+    let (err, t_calls, j_calls) = run(config, Box::new(|f| script(f, &[&phase3_reply()]))).await;
+    assert!(matches!(err, PhaseError::ReplyTooLarge { .. }), "{err:?}");
+    assert_eq!(err.phase(), phase);
+    assert_eq!((t_calls, j_calls), (1, 1));
+}
+
+#[tokio::test]
+async fn caller_errors_before_any_call() {
+    let env = env();
+    let defaults = BuilderConfig::default();
+    let long = |n: usize| "x".repeat(n + 1);
+    let (long_query, long_transcript, long_golden) = (
+        long(defaults.max_query_bytes),
+        long(defaults.max_transcript_bytes),
+        long(defaults.max_text_bytes),
+    );
+    let template = root_analysis().parameters.template;
+    let mut bad_plan = root_analysis();
+    bad_plan.plan.root = "nope".into();
+    let cases = [
+        (
+            "blank query",
+            Case {
+                query: "  ",
+                ..Case::default()
+            },
+        ),
+        (
+            "long query",
+            Case {
+                query: &long_query,
+                ..Case::default()
+            },
+        ),
+        (
+            "blank transcript",
+            Case {
+                transcript: "",
+                ..Case::default()
+            },
+        ),
+        (
+            "long transcript",
+            Case {
+                transcript: &long_transcript,
+                ..Case::default()
+            },
+        ),
+        (
+            "blank golden",
+            Case {
+                golden: " \n",
+                ..Case::default()
+            },
+        ),
+        (
+            "long golden",
+            Case {
+                golden: &long_golden,
+                ..Case::default()
+            },
+        ),
+        (
+            "template is the query",
+            Case {
+                query: &template,
+                ..Case::default()
+            },
+        ),
+        (
+            "invalid analysis",
+            Case {
+                analysis: bad_plan,
+                ..Case::default()
+            },
+        ),
+    ];
+    for (name, case) in &cases {
+        let o = validate_case(case, &[&phase3_reply()], &[PASS, PASS], cfg(1, 0), &env).await;
+        assert!(
+            matches!(o.result, Err(RootError::InvalidInput { .. })),
+            "{name}: {:?}",
+            o.result
+        );
+        assert_eq!((o.t.len(), o.j.len()), (0, 0), "{name}");
+    }
+
+    root_and_budget_caller_errors(&env).await;
+}
+
+/// The (b) cases that need another library or judge.
+async fn root_and_budget_caller_errors(env: &Env) {
+    // The root is not registered in the library, or only under a similar description.
+    let host = HostConfig::default();
+    let similar = format!("{ROOT_DESC} today");
+    let unregistered = [
+        vec![(MULTIPLY_DESC, MULTIPLY_RS), (ADD_DESC, ADD_RS)],
+        vec![
+            (MULTIPLY_DESC, MULTIPLY_RS),
+            (ADD_DESC, ADD_RS),
+            (&similar, ENTRY_RS),
+        ],
+    ];
+    for callees in unregistered {
+        let env = env_with(&host, &host, &callees);
+        let o = validate(&[&phase3_reply()], &[PASS, PASS], cfg(1, 0), &env).await;
+        match o.result {
+            Err(RootError::InvalidInput { problems }) => {
+                assert!(
+                    problems.iter().any(|p| p.contains("not registered")),
+                    "{problems:?}"
+                );
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+        assert_eq!((o.t.len(), o.j.len()), (0, 0));
+    }
+    // Precondition of the second case: the similar description resolves by similarity.
+    let similar_env = env_with(&host, &host, &[(&similar, ENTRY_RS)]);
+    let lib = similar_env.library();
+    let hit = lib
+        .registry()
+        .resolve(ROOT_DESC)
+        .unwrap()
+        .map(|h| h.description.to_owned());
+    assert_eq!(hit, Some(similar.clone()));
+
+    // A judge on another budget.
+    let (t_fake, j_fake) = (
+        Arc::new(FakeTransport::new()),
+        Arc::new(FakeTransport::new()),
+    );
+    script(&t_fake, &[&phase3_reply()]);
+    script(&j_fake, &[PASS, PASS]);
+    let b = builder_with(&t_fake, RoleConfigs::defaults(), cfg(1, 0));
+    let client = LlmClient::fake(RoleConfigs::defaults(), Arc::clone(&j_fake));
+    let j = Judge::new(Arc::new(client), cfg(1, 0), budget(&cfg(1, 0))).unwrap();
+    let (a, lib) = (root_analysis(), env.library());
+    let r = b.validate_root(&a, seed_texts(), env, &j, &lib).await;
+    assert!(matches!(r, Err(RootError::InvalidInput { .. })), "{r:?}");
+    assert_eq!((t_fake.calls(), j_fake.calls()), (0, 0));
+}
+
+#[tokio::test]
+async fn registration_all_or_nothing() {
+    let env = env();
+    let validated = |case: Case<'static>| {
+        let env = &env;
+        async move {
+            let o = validate_case(&case, &[&phase3_reply()], &[PASS, PASS], cfg(1, 0), env).await;
+            passed(o.result)
+        }
+    };
+    let root = validated(Case::default()).await;
+    let mut other_template = root_analysis();
+    other_template.parameters.template = "Another {{1}} and {{2}}.".into();
+    let same_query = validated(Case {
+        analysis: other_template,
+        ..Case::default()
+    })
+    .await;
+    let other_query = "Somebody picks 7 apples and 2 times as many. How many?";
+    let same_template = validated(Case {
+        query: other_query,
+        ..Case::default()
+    })
+    .await;
+    let template = expected_record(&env).template;
+
+    // The query is taken: the template (registered first on the copy) is not kept either.
+    let mut entries = entry_points();
+    entries.register(&same_query).await.unwrap();
+    let before = Arc::clone(entries.registry());
+    let err = entries.register(&root).await.unwrap_err();
+    assert!(
+        matches!(err, EntryPointError::Registry(RegistryError::Duplicate { ref description })
+            if description == QUERY),
+        "{err:?}"
+    );
+    let reg = entries.registry();
+    assert!(Arc::ptr_eq(reg, &before));
+    assert_eq!(reg.len(), 2);
+    assert!(reg.get_exact(&template).is_none());
+    let record = reg.get_exact(QUERY).unwrap();
+    assert_eq!(record.template, "Another {{1}} and {{2}}.");
+
+    // The template is taken: nothing changes.
+    let mut entries = entry_points();
+    entries.register(&same_template).await.unwrap();
+    let before = Arc::clone(entries.registry());
+    let err = entries.register(&root).await.unwrap_err();
+    assert!(
+        matches!(err, EntryPointError::Registry(RegistryError::Duplicate { ref description })
+            if *description == template),
+        "{err:?}"
+    );
+    let reg = entries.registry();
+    assert!(Arc::ptr_eq(reg, &before));
+    assert_eq!(reg.len(), 2);
+    assert!(reg.get_exact(QUERY).is_none());
+    assert_eq!(reg.get_exact(other_query).unwrap().template, template);
+}
+
+#[tokio::test]
+async fn invalid_parameters_are_caller_error() {
+    // The template lost slot {{2}}; the root is still registered.
+    let mut case = Case::default();
+    case.analysis.parameters.template = "TEMPLATE-SENTINEL Maya picks {{1}} apples.".into();
+    let o = validate_case(&case, &[&phase3_reply()], &[PASS, PASS], cfg(1, 0), &env()).await;
+    match o.result {
+        Err(RootError::InvalidInput { problems }) => {
+            assert!(problems.iter().any(|p| p.contains("slot")), "{problems:?}");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert_eq!((o.t.len(), o.j.len()), (0, 0));
+}
+
+#[tokio::test]
+async fn j_cost_cap_is_its_own_error() {
+    // The cap allows the Stage 1 run (no model call) but not J's call.
+    let mut c = cfg(1, 0);
+    c.max_build_cost = arc_llm::MicroUsd(1);
+    let o = validate(&[&phase3_reply()], &[PASS, PASS], c, &env()).await;
+    match o.result {
+        Err(RootError::CostCap {
+            phase: Phase::Judge { member: Some(0) },
+            source,
+        }) => assert!(
+            matches!(*source, CostCapError::OverCap { .. }),
+            "{source:?}"
+        ),
+        other => panic!("expected a cost-cap refusal of J, got {other:?}"),
+    }
+    assert_eq!((o.t.len(), o.j.len()), (0, 0));
+}
+
+const API_ERROR: &str =
+    r#"{"type": "error", "error": {"type": "invalid_request_error", "message": "no"}}"#;
+
+/// The model error of a validation whose T and J fakes are scripted by `t` and `j`.
+async fn model_error_of(
+    t: impl Fn(&FakeTransport),
+    j: impl Fn(&FakeTransport),
+    config: BuilderConfig,
+    env: &Env,
+) -> (PhaseError, usize, usize) {
+    let (t_fake, j_fake) = (
+        Arc::new(FakeTransport::new()),
+        Arc::new(FakeTransport::new()),
+    );
+    t(&t_fake);
+    j(&j_fake);
+    let builder = builder_with(&t_fake, RoleConfigs::defaults(), config.clone());
+    let judge = judge_with(&builder, &j_fake, config);
+    let (analysis, lib) = (root_analysis(), env.library());
+    let result = builder
+        .validate_root(&analysis, seed_texts(), env, &judge, &lib)
+        .await;
+    match result {
+        Err(RootError::Model { source }) => (*source, t_fake.calls(), j_fake.calls()),
+        other => panic!("expected a model error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn t_error_reports_its_round() {
+    let env = env();
+    let (err, t_calls, j_calls) = model_error_of(
+        |f| {
+            script(f, &[&phase3_reply(), &phase3_reply()]);
+            f.push_api_error(400, API_ERROR);
+        },
+        |f| script(f, &[PASS; 4]),
+        cfg(3, 2),
+        &env,
+    )
+    .await;
+    assert!(matches!(err, PhaseError::Llm { .. }), "{err:?}");
+    assert_eq!(err.phase(), Phase::Extraction { round: 2 });
+    assert_eq!((t_calls, j_calls), (3, 3));
+}
+
+#[tokio::test]
+async fn j_errors_are_errors_not_failures() {
+    let env = env();
+    // J's verdict stays invalid after its retries (Stage 1).
+    let (err, t_calls, j_calls) = model_error_of(
+        |f| script(f, &[&phase3_reply()]),
+        |f| script(f, &["not a verdict", "still not", "nor this"]),
+        cfg(1, 2),
+        &env,
+    )
+    .await;
+    assert!(
+        matches!(err, PhaseError::Invalid { attempts: 3, .. }),
+        "{err:?}"
+    );
+    assert_eq!(err.phase(), Phase::Judge { member: Some(0) });
+    assert_eq!((t_calls, j_calls), (0, 3));
+
+    // A J client error in Stage 2.
+    let (err, t_calls, j_calls) = model_error_of(
+        |f| script(f, &[&phase3_reply()]),
+        |f| {
+            script(f, &[PASS]);
+            f.push_api_error(400, API_ERROR);
+        },
+        cfg(1, 2),
+        &env,
+    )
+    .await;
+    assert!(matches!(err, PhaseError::Llm { .. }), "{err:?}");
+    assert_eq!(err.phase(), Phase::Judge { member: Some(0) });
+    assert_eq!((t_calls, j_calls), (1, 2));
+}
+
+#[tokio::test]
+async fn text_caps_are_inclusive_and_in_bytes() {
+    let env = env();
+    let defaults = BuilderConfig::default();
+    let (query_cap, golden_cap) = (defaults.max_query_bytes, defaults.max_text_bytes);
+    let at_cap = |cap: usize| "x".repeat(cap);
+    // Two-byte characters: no more chars than the cap, more bytes.
+    let wide = |cap: usize| "\u{e9}".repeat(cap / 2 + 1);
+    assert!(wide(query_cap).chars().count() <= query_cap && wide(query_cap).len() > query_cap);
+    let (q_at, q_wide, g_at, g_wide) = (
+        at_cap(query_cap),
+        wide(query_cap),
+        at_cap(golden_cap),
+        wide(golden_cap),
+    );
+    let accepted = [
+        Case {
+            query: &q_at,
+            ..Case::default()
+        },
+        Case {
+            golden: &g_at,
+            ..Case::default()
+        },
+    ];
+    for case in &accepted {
+        let o = validate_case(case, &[&phase3_reply()], &[PASS, PASS], cfg(1, 0), &env).await;
+        passed(o.result);
+    }
+    let refused = [
+        Case {
+            query: &q_wide,
+            ..Case::default()
+        },
+        Case {
+            golden: &g_wide,
+            ..Case::default()
+        },
+    ];
+    for case in &refused {
+        let o = validate_case(case, &[&phase3_reply()], &[PASS, PASS], cfg(1, 0), &env).await;
+        assert!(
+            matches!(o.result, Err(RootError::InvalidInput { .. })),
+            "{:?}",
+            o.result
+        );
+        assert_eq!((o.t.len(), o.j.len()), (0, 0));
+    }
+}
+
+#[tokio::test]
+async fn golden_checked_against_judge_caps_before_the_run() {
+    // J caps the expected answer at `max_query_bytes`: with that below `max_text_bytes`, a
+    // golden label between the two is refused up front, not by J after the paid root run.
+    let mut c = cfg(1, 0);
+    c.max_query_bytes = QUERY.len();
+    let golden = "y".repeat(QUERY.len() + 1);
+    assert!(golden.len() <= c.max_text_bytes);
+    let case = Case {
+        golden: &golden,
+        ..Case::default()
+    };
+    let o = validate_case(&case, &[&phase3_reply()], &[PASS, PASS], c, &env()).await;
+    match o.result {
+        Err(RootError::InvalidInput { problems }) => {
+            assert!(
+                problems.iter().any(|p| p.contains("expected answer")),
+                "{problems:?}"
+            );
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert_eq!((o.t.len(), o.j.len()), (0, 0));
+}
+
+/// Fails to embed one text.
+#[derive(Debug)]
+struct FailOn(&'static str);
+
+impl Embedder for FailOn {
+    fn dim(&self) -> usize {
+        256
+    }
+
+    fn embed(&self, texts: &[&str]) -> Result<Vec<arc_embed::Embedding>, arc_embed::EmbedError> {
+        if texts.contains(&self.0) {
+            return Err(arc_embed::EmbedError::ZeroNorm);
+        }
+        FakeEmbedder::new(256)?.embed(texts)
+    }
+}
+
+#[tokio::test]
+async fn registration_embedding_failure_changes_nothing() {
+    let env = env();
+    let o = validate(&[&phase3_reply()], &[PASS, PASS], cfg(1, 0), &env).await;
+    let root = passed(o.result);
+    // The template embeds; the query (registered second, on the copy) does not.
+    let mut entries = EntryPoints::new(Arc::new(FailOn(QUERY)), 0.5).unwrap();
+    let before = Arc::clone(entries.registry());
+    let err = entries.register(&root).await.unwrap_err();
+    assert!(
+        matches!(err, EntryPointError::Registry(RegistryError::Embed(_))),
+        "{err:?}"
+    );
+    assert!(Arc::ptr_eq(entries.registry(), &before));
+    assert!(entries.registry().is_empty());
+}
+
+#[test]
+fn entry_points_threshold_is_validated() {
+    let embedder = || -> Arc<dyn Embedder> { Arc::new(FakeEmbedder::new(256).unwrap()) };
+    for bad in [f32::NAN, 1.5, -1.5] {
+        let r = EntryPoints::new(embedder(), bad);
+        assert!(
+            matches!(r, Err(RegistryError::InvalidThreshold { .. })),
+            "{bad}"
+        );
+    }
+    assert!(EntryPoints::new(embedder(), 1.0).is_ok());
+}

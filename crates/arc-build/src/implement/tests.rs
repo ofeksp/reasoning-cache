@@ -23,19 +23,20 @@ use crate::phases::tests::{
     body, budget, data_section, private_tempdir, script, system_text, texts,
 };
 
-const ADD_RS: &str = include_str!("../../../../guests/gsm8k/add.rs");
-const MULTIPLY_RS: &str = include_str!("../../../../guests/gsm8k/multiply.rs");
-const ENTRY_RS: &str = include_str!("../../../../guests/gsm8k/entry.rs");
+pub(crate) const ADD_RS: &str = include_str!("../../../../guests/gsm8k/add.rs");
+pub(crate) const MULTIPLY_RS: &str = include_str!("../../../../guests/gsm8k/multiply.rs");
+pub(crate) const ENTRY_RS: &str = include_str!("../../../../guests/gsm8k/entry.rs");
 
-const ROOT_DESC: &str =
+pub(crate) const ROOT_DESC: &str =
     "compute the total picked when the afternoon amount is a fraction of the morning amount";
-const MULTIPLY_DESC: &str = "multiply a quantity by a fraction";
-const ADD_DESC: &str = "add two quantities";
-const MORNING: &str = "apples picked in the morning";
-const FRACTION: &str = "fraction picked in the afternoon relative to the morning";
+pub(crate) const MULTIPLY_DESC: &str = "multiply a quantity by a fraction";
+pub(crate) const ADD_DESC: &str = "add two quantities";
+pub(crate) const MORNING: &str = "apples picked in the morning";
+pub(crate) const FRACTION: &str = "fraction picked in the afternoon relative to the morning";
 const FIRST: &str = "first quantity to add";
 const SECOND: &str = "second quantity to add";
-const TRANSCRIPT: &str = "TRANSCRIPT-SENTINEL: 24 * 0.5 = 12; 24 + 12 = 36. The answer is 36.";
+pub(crate) const TRANSCRIPT: &str =
+    "TRANSCRIPT-SENTINEL: 24 * 0.5 = 12; 24 + 12 = 36. The answer is 36.";
 
 /// A helper (planned as `add`) whose behaviour the first input selects, so one build serves
 /// every run-stage test. The narration check passes (4 sites, 6 decision points).
@@ -189,7 +190,7 @@ fn built(exec: &Executor, source: &str) -> (PathBuf, Arc<CacheModule>) {
 type Existing<'a> = (&'a str, &'a str, &'a [&'a str], &'a [&'a str]);
 
 /// A host environment plus what goes into the fresh library of each call.
-struct Env {
+pub(crate) struct Env {
     host: HostEnv,
     /// The host's cache directory (this test's own).
     cache: tempfile::TempDir,
@@ -199,7 +200,7 @@ struct Env {
 
 impl Env {
     /// A fresh library holding the environment's existing functions.
-    fn library(&self) -> FunctionLibrary {
+    pub(crate) fn library(&self) -> FunctionLibrary {
         let embedder = Arc::clone(&self.host.embedder);
         let mut library = FunctionLibrary::new(embedder, &self.registry_host).unwrap();
         for (desc, module, entry) in &self.existing {
@@ -228,7 +229,11 @@ fn strs(v: &[String]) -> Vec<&str> {
 
 /// An environment with `callees` (description, source) in the library, with their planned
 /// inputs and outputs.
-fn env_with(host: &HostConfig, registry_host: &HostConfig, callees: &[(&str, &str)]) -> Env {
+pub(crate) fn env_with(
+    host: &HostConfig,
+    registry_host: &HostConfig,
+    callees: &[(&str, &str)],
+) -> Env {
     let plan = analysis().plan;
     let io: Vec<(Vec<&str>, Vec<&str>)> = callees
         .iter()
@@ -319,7 +324,7 @@ fn planned(
     }
 }
 
-fn analysis() -> Analysis {
+pub(crate) fn analysis() -> Analysis {
     let param = |description: &str, value: Value| Parameter {
         description: description.into(),
         value,
@@ -369,14 +374,18 @@ fn analysis() -> Analysis {
     }
 }
 
-fn cfg(iterations: u32, retries: u32) -> BuilderConfig {
+pub(crate) fn cfg(iterations: u32, retries: u32) -> BuilderConfig {
     let mut c = BuilderConfig::default();
     c.max_function_iterations = iterations;
     c.max_format_retries = retries;
     c
 }
 
-fn builder_with(fake: &Arc<FakeTransport>, roles: RoleConfigs, cfg: BuilderConfig) -> Builder {
+pub(crate) fn builder_with(
+    fake: &Arc<FakeTransport>,
+    roles: RoleConfigs,
+    cfg: BuilderConfig,
+) -> Builder {
     let budget = budget(&cfg);
     Builder::new(
         Arc::new(LlmClient::fake(roles, Arc::clone(fake))),
@@ -399,15 +408,15 @@ fn modal(mode: &str) -> String {
 }
 
 /// J's passing verdict.
-const PASS: &str = r#"{"pass": true, "critiques": []}"#;
+pub(crate) const PASS: &str = r#"{"pass": true, "critiques": []}"#;
 
 /// J's failing verdict with `critiques`.
-fn fail(critiques: &[&str]) -> String {
+pub(crate) fn fail(critiques: &[&str]) -> String {
     json!({"pass": false, "critiques": critiques}).to_string()
 }
 
 /// A judge over `fake` sharing `b`'s build budget (D43 a).
-fn judge_with(b: &Builder, fake: &Arc<FakeTransport>, cfg: BuilderConfig) -> Judge {
+pub(crate) fn judge_with(b: &Builder, fake: &Arc<FakeTransport>, cfg: BuilderConfig) -> Judge {
     Judge::new(
         Arc::new(LlmClient::fake(RoleConfigs::defaults(), Arc::clone(fake))),
         cfg,
@@ -477,7 +486,7 @@ async fn implement(
 }
 
 /// The data object of a request's first user message.
-fn data(req: &MessagesRequest) -> Value {
+pub(crate) fn data(req: &MessagesRequest) -> Value {
     let user = &texts(req)[0].1;
     serde_json::from_str(data_section(user).trim()).unwrap()
 }
@@ -2471,7 +2480,7 @@ fn wasm_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// A reply with `text` that used 100 input and `output` output tokens on Opus 5.5.
-fn costly(text: &str, output: u64) -> String {
+pub(crate) fn costly(text: &str, output: u64) -> String {
     json!({
         "id": "msg_test", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
         "content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
@@ -2481,7 +2490,7 @@ fn costly(text: &str, output: u64) -> String {
 }
 
 /// The actual cost of a [`costly`] reply with `output` tokens ([`body`] uses 50).
-fn cost_of(output: u64) -> u64 {
+pub(crate) fn cost_of(output: u64) -> u64 {
     let usage: arc_llm::wire::Usage =
         serde_json::from_value(json!({"input_tokens": 100, "output_tokens": output})).unwrap();
     arc_llm::PriceTable::bundled()
@@ -2492,7 +2501,7 @@ fn cost_of(output: u64) -> u64 {
 }
 
 /// What the build budget reserves for `req`.
-fn estimate(req: &MessagesRequest) -> u64 {
+pub(crate) fn estimate(req: &MessagesRequest) -> u64 {
     arc_llm::PriceTable::bundled()
         .unwrap()
         .max_cost(req)

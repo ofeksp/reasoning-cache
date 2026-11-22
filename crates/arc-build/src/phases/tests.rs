@@ -1069,3 +1069,19 @@ fn summarize_stays_within_the_cap() {
     let fits = vec!["a".to_owned(), "b".to_owned()];
     assert_eq!(summarize(fits.clone(), 8), fits);
 }
+
+/// D44 f: only the named top-level field skips the positional check (T's `parameters`); B's
+/// replies (no free field) and nested fields of the same name are still checked.
+#[test]
+fn free_field_is_top_level_only() {
+    let parse = |text: &str, free| parse_artifact::<Value>(text, free);
+    let t_reply = r#"{"parameters": {"ages": {"children": [1, 2]}}}"#;
+    assert!(parse(t_reply, Some("parameters")).is_ok());
+    let problem = "children[0] must be a JSON object";
+    assert_eq!(parse(t_reply, None).unwrap_err(), problem);
+    let nested = r#"{"outer": {"parameters": {"ages": {"children": [1, 2]}}}}"#;
+    assert_eq!(parse(nested, Some("parameters")).unwrap_err(), problem);
+    let other_field = r#"{"parameters": {}, "operations": [1]}"#;
+    let problem = "operations[0] must be a JSON object";
+    assert_eq!(parse(other_field, Some("parameters")).unwrap_err(), problem);
+}

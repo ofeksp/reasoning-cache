@@ -25,6 +25,12 @@ pub enum Phase {
     },
     /// Phase 5, B writing one function's candidate (§2.2.1 Phase 5, D39).
     Implementation,
+    /// Root-level validation Stage 2, T extracting the parameters from the raw query
+    /// (§2.2.1 end of Phase 5, §2.2.2 IS2, D44): `round` is the 0-based round trip.
+    Extraction {
+        /// The round trip.
+        round: u8,
+    },
 }
 
 impl fmt::Display for Phase {
@@ -37,7 +43,26 @@ impl fmt::Display for Phase {
             Phase::Judge { member: None } => "judge J",
             Phase::Implementation => "phase 5 (implementation)",
             Phase::Judge { member: Some(m) } => return write!(f, "judge J (member {m})"),
+            Phase::Extraction { round } => {
+                return write!(f, "root validation, T extraction (round {round})");
+            }
         })
+    }
+}
+
+impl PhaseError {
+    /// The phase (or J member, or T round) whose call or input failed.
+    pub fn phase(&self) -> Phase {
+        match self {
+            PhaseError::Llm { phase, .. }
+            | PhaseError::CostCap { phase, .. }
+            | PhaseError::Request { phase, .. }
+            | PhaseError::Truncated { phase }
+            | PhaseError::ReplyTooLarge { phase, .. }
+            | PhaseError::InputTooLarge { phase, .. }
+            | PhaseError::InvalidInput { phase, .. }
+            | PhaseError::Invalid { phase, .. } => *phase,
+        }
     }
 }
 
