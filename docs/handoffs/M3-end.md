@@ -77,7 +77,9 @@ cgroup kill).
 - Store-wide table-element cap: per-instance host memory (VMContext, tables) is outside
   `max_total_memory_bytes` (05b security m4; D29 residual).
 - `outputs.load` double lookup and O(n) `get` (05b rust minor, PR #65 comment 7060372875).
-- `load`/`outputs.load` charge only the value, not the description (03; bounded by `max_import_arg_bytes`).
+- `load`/`outputs.load` charge only the value, not the description (03). **Correction (2026-11-22,
+  `docs/reviews/M1-triage.md` m7):** `max_import_arg_bytes` charges only the query, so a returned
+  description is not bounded by it; M4/13 fixes the bound.
 - Still uncalibrated (D29): `do_min_score` and the embed caps (need EmbeddingGemma in `models/`),
   `max_primitive_calls`/`max_primitive_time` and the adapter's `call_timeout` (need real model latency).
 - Cache the `Linker` and placeholder `Context` across invokes (02, perf, unbenchmarked).
