@@ -74,8 +74,8 @@ functions it calls, ending with the root.
 - \"root\" (string): the id of the entry function; no function calls it, and every function \
 is reachable from it.";
 
-/// Phase 5 task: B writes one planned function as one Rust file (§2.2.1 Phase 5, D39; the
-/// contract is `docs/caches/README.md`).
+/// Phase 5 task: B writes, or reuses, one planned function as one Rust file (§2.2.1 Phase 5,
+/// D39, D41; the contract is `docs/caches/README.md`).
 pub const IMPLEMENT: &str = "\
 Phase 5, implementation. Write the function described in \"function\" of the data as one Rust \
 source file. The data also holds the functions it may call (\"callees\"), S's solution \
@@ -99,8 +99,16 @@ writeln, matches, assert family, panic, unreachable, json, concat, stringify. No
 extern, no macro definitions, no inner attributes, no include or env macros. There is no \
 filesystem, network, environment, clock or randomness.
 - Emit integral results as JSON integers.
+Reuse: \"reuse_candidates\" lists the closest functions already accepted in this build \
+(description, inputs, outputs, source; a long source is cut, and \"reuse_dropped\" counts \
+candidates left out). If one already computes exactly what \"function\" describes, reply with \
+\"reuse\" instead of \"source\": it is run as it is with this function's inputs and must store \
+this function's outputs. If none fits, write the source; you may adapt a candidate's code.
+Each attempt is run and then checked by a judge J against S's solution. Feedback with stage \
+\"judge\" is J's critique of the previous attempt.
 Fields:
-- \"source\" (string): the whole Rust file.
+- \"source\" (string): the whole Rust file. Or, instead of \"source\":
+- \"reuse\" (string): exactly the description of one entry of \"reuse_candidates\". Never both.
 - \"test_inputs\" (object): only when \"function\" has \"root\": false. Exactly one entry per \
 input description of the function, mapping it to the value that input takes in S's solution \
 for this problem. The root function is run with the parameters instead: omit the field.";
