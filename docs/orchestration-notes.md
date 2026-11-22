@@ -170,3 +170,9 @@ the orchestration. Sources for that review:
   in the guest across checkout, gate and a post-gate HEAD/clean re-check; only a checkout it
   created (or explicitly adopted) is reused; the VM is not stopped while another run holds the
   lock.
+- M4/03c (2026-11-22): in a worktree-isolated lead, `gh api repos/.../git/ref/heads/<b>`,
+  `git -C <worktree> ...` and commands combining a heredoc with git are refused by the isolation
+  check ("too complex to verify"); `gh pr view <n> --json headRefOid` and plain single git
+  commands work. A round-1 spec amendment (accepting a bound the spec reviewer judged
+  acceptable) kept the slice to two rounds; all four reviewers independently found the cap's
+  two sources of truth, which a spec line ("the cap lives in one place") would have prevented.
