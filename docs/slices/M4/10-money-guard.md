@@ -30,18 +30,29 @@ n/a (budget guard, PLAN M2 requirement "refuse every over-budget call before sen
       `redacted_thinking`.
 - [ ] **A2 (B1).** Every request content block is classified by its wire `type`. The guard can
       bound exactly these types: `text` (by bytes), `thinking` and `redacted_thinking` (D24
-      allowance), `fallback` (by bytes: a marker that carries no hidden billed content; recorded
-      in D48). A paid request (any client mode that reserves through the guard) containing a block
+      allowance), `fallback` (by bytes: a marker that carries no hidden billed content; D48 notes
+      the source and that the settle-time `EstimateExceeded` latch bounds an error here to one
+      call). A paid request (any client mode that reserves through the `BudgetGuard`) containing a block
       of any other `type`, or a block with no string `type` / not a JSON object, is refused with
       a typed error before reserving and before any transport attempt; the error names the
       offending type (or says it is missing) and the message index. It does not latch the run
-      (nothing was spent). Free clients (fake, replay) are unchanged: they still send such blocks.
+      and writes nothing to the ledger (nothing was spent); it is counted like other pre-send
+      refusals in `RunReport` (D32). **The refusal is on the paid path only:** `PriceTable::max_cost`
+      itself keeps returning an estimate for any request, because arc-build's `BuildBudget`
+      meters free fake/replay clients through it (D43 e, `crates/arc-build/src/cost.rs:121`).
+      Free clients (fake, replay) are unchanged: they still send such blocks.
 - [ ] **A3 (B2).** D24's rule "`opaque_block_tokens` ≥ every role's `max_tokens`" is enforced:
       `LlmClient::live_from_env` (and the crate-private paid constructors) fail with a setup or
       config error naming the role and both numbers when any role's `max_tokens` exceeds the
       bundled `opaque_block_tokens`; and a paid request whose own `max_tokens` exceeds it is
-      refused before reserving and sending (so every opaque block a run can produce fits the
-      allowance, whatever role later echoes it). Free clients are unchanged.
+      refused before reserving and sending, text-only requests included (reason, written into
+      D48: any opaque block that reply produces could later be echoed by a role with a smaller
+      `max_tokens`, so every opaque block a run can produce must fit the allowance). Both errors
+      name the remedy: lower the role's `max_tokens`, or raise `opaque_block_tokens` in the bundled
+      `config/prices.toml` (a code change, D18). Same paid-path-only placement as A2: `max_cost`
+      keeps `max(request.max_tokens, opaque_block_tokens)` for free callers (BuildBudget; the test
+      at `crates/arc-build/src/root/tests.rs:393` uses `max_tokens` 32000 on a fake and must keep
+      passing), so the `max` is not dead code. Free clients are unchanged.
 - [ ] **A4 (m1).** A `fallback` response block keeps unmodelled **outer** fields (siblings of
       `from` / `to` / `trigger`) and re-serialises them unchanged through `into_input` /
       `to_input`, as nested fields already do.
@@ -63,8 +74,10 @@ n/a (budget guard, PLAN M2 requirement "refuse every over-budget call before sen
       even if the `complete` future is dropped or cancelled at any point after the guard work
       started. Scenario test (paid fake): settlement is held (e.g. on a held ledger lock) while
       `tokio::time::timeout(.., client.complete(..))` expires; the settlement is then released
-      and returns a flagged result; the next `complete` on any client of the same run returns
-      `RunStopped` with **zero** transport attempts. The D34 window stays as documented: a call
+      and returns a flagged result; the test waits until the guard work has finished (the settle
+      line is in the ledger, or the latch is observable) without awaiting the dropped future;
+      the next `complete` on any client of the same run returns `RunStopped` with **zero**
+      transport attempts. Mutation check: moving the latch back into the awaiting future fails it. The D34 window stays as documented: a call
       already past the latch check before the outcome was written may still send under its own
       reservation.
 - [ ] **B2 (M4).** In record mode, a fixture that could not be written stops the run for every
@@ -73,31 +86,36 @@ n/a (budget guard, PLAN M2 requirement "refuse every over-budget call before sen
       returned as today.
 - [ ] **B3 (M11).** `complete` on a Tokio runtime without the time driver returns
       `SetupError::NoRuntime` (or a new setup variant saying the timer is missing) before
-      reserving, in every mode, instead of panicking at the first retry backoff. Test: a
-      current-thread runtime built without `enable_time`, a retryable fake reply, the production
-      sleep path.
+      reserving, for every client that uses the production backoff sleep (every public
+      constructor, free or paid), instead of panicking at the first retry backoff. A test-only
+      injected sleep need not be probed. Test: a current-thread runtime built without
+      `enable_time`, a retryable fake reply, a client built through a public constructor.
 - [ ] **B4 (M1).** A non-2xx body is an API error (`TransportError::Api`, retryable/releasable per
-      D34) only if its top-level `type` is exactly `"error"` and it carries the `error` object;
-      any other JSON (e.g. `{"type":"gateway_error","error":{"type":"x","message":"y"}}` on a
-      500) is treated like a non-API body: `Network { sent: true }`, not retried, reservation left
-      open.
-- [ ] **B5 (m2).** `LlmError::is_retryable()` returns `true` exactly when the client would retry
-      that error: a 429 whose `retry-after` exceeds the 60 s cap, or a 429 without one, is
-      `false`. One predicate decides both; a table test covers 429 (none, ≤ cap, > cap), 500,
-      529, 400, `Network { sent: false/true }`.
+      D34) only if its top-level `type` is exactly `"error"` and it carries an `error` object
+      with string `type` and `message`; any other body, JSON or not (e.g.
+      `{"type":"gateway_error","error":{"type":"x","message":"y"}}` on a 500), is a non-API body:
+      `Network { sent: true }` with the message `HTTP <status> with non-API body` (replacing
+      "non-JSON body"; D34 amended), not retried, reservation left open.
+- [ ] **B5 (m2).** `LlmError::is_retryable()` returns `true` exactly for the error class the
+      client's retry loop treats as retry-eligible (status/sent rule **and** an acceptable
+      `retry-after`; independent of `max_retries`, the latch and jitter): a 429 whose `retry-after`
+      exceeds the 60 s cap, or a 429 without one, is `false`. The helper and the retry loop use
+      one predicate; a table test covers 429 (none, ≤ cap, > cap), 500, 529, 400,
+      `Network { sent: false/true }`.
 - [ ] **D.** `docs/ARCHITECTURE.md`: new row **D48** (proposed) with the choices above (wire-type
       classification and the boundable set, refusal of unboundable paid blocks and of paid
       `max_tokens` above the allowance, latch set by the guard task, recorder publishes to the run
-      latch, timer precondition, strict API-error shape, one retry predicate); D24 and D34 rows
-      amended to point at D48 where behaviour changed.
+      latch, timer precondition, strict API-error shape, one retry predicate, the residuals);
+      D14, D17, D24 and D34 rows amended to point at D48 where behaviour changed.
 
 ## Bounds
 - Raw blocks of unknown wire type: not bounded by the estimate, so paid mode refuses them (A2),
   tested by the A2 refusal test.
 - Opaque blocks produced outside this process (another run with other limits): bounded by the
   bundled `opaque_block_tokens` only if the producer respected it; any overshoot is caught at
-  settlement (`EstimateExceeded`, which latches; B1 makes that latch cancellation-proof). D48
-  records this residual.
+  settlement (`EstimateExceeded`, which latches; B1 makes that latch cancellation-proof), so the
+  overshoot is one call; worst case a request near the model's context limit at the dearest
+  prompt rate. D48 records this residual.
 
 ## Validation rules for model output
 - Request block `type` (A2): only `text`, `thinking`, `redacted_thinking`, `fallback` are
@@ -113,13 +131,15 @@ All mutation-confirmed (a `scripts/mutants` survivor killed or a hand-made mutan
 - `pricing::tests::equal_wire_equal_estimate` (A1): typed, `Raw(Thinking)`, `Raw(Unknown)` thinking
   and redacted variants; serialised bytes asserted equal, estimates asserted equal and ≥ the
   allowance.
-- `pricing::tests::unboundable_raw_block_refused` / `client::tests::paid_unknown_block_type_refused_before_reserve` (A2): zero ledger lines, zero transport attempts, run not latched; fake client still sends it.
+- `client::tests::paid_unknown_block_type_refused_before_reserve` (A2; or the `budget` equivalent): zero ledger lines, zero transport attempts, run not latched; a fake client still sends it and `max_cost` still returns an estimate for it.
 - `client::tests::live_setup_refuses_role_max_tokens_above_allowance` and a paid-request
   `max_tokens` refusal test (A3).
 - `wire::tests::fallback_outer_extension_round_trips` (A4).
 - `pricing`/`budget` test: unknown top-level model with known iterations is flagged, cost equal to
   the iteration sum (A5).
-- `pricing::tests::fixtures_price_bound`, `cross_role_echo_bound` (A6).
+- `pricing::tests::fixtures_price_bound`, `cross_role_echo_bound` (A6). The fixtures are tiny, so
+  `fixtures_price_bound` is a regression guard only; the prompt-term evidence is the equal-wire
+  and cross-role cases.
 - `e2e_replay` assertion (A7).
 - `client::tests::timeout_during_settlement_still_latches` (B1).
 - `client::tests::record_failure_stops_other_client_after_drop` (B2).
@@ -141,4 +161,10 @@ created 0700 so tests pass under umask 002.
   when the future is alive; the dropped case is recorded as a residual in D48).
 
 ## Spec review
-<filled after the reviewer-spec pass>
+`reviewer-spec`, https://github.com/ofeksp/reasoning-cache/pull/90#issuecomment-7077262225:
+0 blockers, 1 major, 6 minor. Changed: A2/A3 refusals placed on the paid (guard) path only, with
+`max_cost` kept total for arc-build's BuildBudget (major); A3 reason and remedy stated, `max`
+kept for free callers (minors 2, 3); B4 message and shape aligned (4); B5 defined as the
+retry-eligible class (5); B1 test waits for the guard work, B3 scoped to the production sleep (6);
+A6 evidence note (7); D14/D17 added to the amended rows, worst case and fallback source in D48
+(notes).
