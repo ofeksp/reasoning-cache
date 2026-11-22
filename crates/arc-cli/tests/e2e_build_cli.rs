@@ -274,13 +274,6 @@ fn fixture_key(request: &Value) -> String {
     key_of(request)
 }
 
-/// The key of the first request `arc build` sends for the sandbox's texts (B's Phase 1): a
-/// fake with no reply records it and the build stops there, with no guest build.
-fn first_fixture_key() -> String {
-    let (fake, _) = fake_build(&[]);
-    fixture_key(&serde_json::to_value(&fake.requests()[0]).unwrap())
-}
-
 /// Runs the build `arc build` makes (the same `arc_cli::build_env`) on a fake scripted with
 /// `script`; returns the fake and the scripted bodies. A short script ends the build early.
 fn fake_build(script: &[String]) -> (Arc<FakeTransport>, Vec<String>) {
@@ -996,69 +989,89 @@ impl Running {
     }
 }
 
-/// Replaces the fixture `key` in `dir` with a FIFO; returns the fixture's text (if it existed).
-fn fifo_fixture(dir: &Path, key: &str) -> (PathBuf, Option<String>) {
-    let path = dir.join(format!("{key}.json"));
-    let content = std::fs::read_to_string(&path).ok();
-    std::fs::remove_file(&path).ok();
-    assert!(
-        Command::new("mkfifo")
-            .arg(&path)
-            .status()
-            .unwrap()
-            .success()
-    );
-    (path, content)
+/// A store whose candidate builds wait on a lock the test holds (D50 refuses a FIFO fixture,
+/// so the build is held in the guest build instead). `FunctionBuildConfig::new(store)` builds
+/// under `<store>/.build` with its target root `<store>/.build/target`, and each candidate build
+/// takes an exclusive, blocking `flock` on `.arc-function-build.lock` there (arc-host
+/// `TARGET_LOCK`, D35) after creating its `src-*` build directory in its blocking task.
+struct HeldStore {
+    store: PathBuf,
+    lock: Option<std::fs::File>,
 }
 
-/// Opens `fifo` for writing once `arc` has opened it for reading (a non-blocking open fails
-/// with ENXIO until then), and keeps it blocking afterwards: `arc` then waits in `read`.
-#[track_caller]
-fn writer_once_read(fifo: &Path, arc: &mut Running) -> std::fs::File {
-    use rustix::fs::{Mode, OFlags};
-    let start = Instant::now();
-    loop {
-        match rustix::fs::open(
-            fifo,
-            OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(fd) => {
-                rustix::fs::fcntl_setfl(&fd, OFlags::empty()).unwrap();
-                return std::fs::File::from(fd);
-            }
-            Err(rustix::io::Errno::NXIO) if start.elapsed() < TIMEOUT => {
-                assert!(
-                    arc.child.try_wait().unwrap().is_none(),
-                    "arc exited: {}",
-                    arc.stderr()
-                );
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => {
-                arc.kill();
-                panic!("the FIFO was never opened by arc ({e}): {}", arc.stderr());
-            }
+impl HeldStore {
+    fn new(sandbox: &Sandbox) -> Self {
+        let store = sandbox.dir("store");
+        let target = store.join(".build").join("target");
+        for dir in [store.join(".build"), target.clone()] {
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
+        let lock = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(target.join(".arc-function-build.lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        Self {
+            store,
+            lock: Some(lock),
+        }
+    }
+
+    /// Waits until `arc`'s candidate build has started in its blocking task (its `src-*`
+    /// directory exists): from then on it reaches the held lock and waits there whatever
+    /// signals arrive, since a blocking task cannot be cancelled.
+    #[track_caller]
+    fn wait_until_blocked(&self, arc: &mut Running) {
+        let build = self.store.join(".build");
+        let start = Instant::now();
+        loop {
+            let started = std::fs::read_dir(&build).unwrap().any(|e| {
+                e.unwrap()
+                    .file_name()
+                    .as_encoded_bytes()
+                    .starts_with(b"src-")
+            });
+            if started {
+                return;
+            }
+            assert!(
+                arc.child.try_wait().unwrap().is_none(),
+                "arc exited: {}",
+                arc.stderr()
+            );
+            if start.elapsed() > TIMEOUT {
+                arc.kill();
+                panic!("arc never started a candidate build: {}", arc.stderr());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn release(&mut self) {
+        self.lock.take();
     }
 }
 
 /// Signals always end `arc`: the first SIGINT/SIGTERM prints the stopping line at once, even
-/// while the build is blocked (here in a synchronous read of a FIFO fixture, where cleanup
-/// cannot run), and a second one exits immediately with 130.
+/// while the build is blocked (here a candidate build waiting on a lock the test holds, where
+/// cleanup cannot finish), and a second one exits immediately with 130.
 #[test]
-fn a_second_signal_exits_at_once() {
+fn c1_a_second_signal_exits_at_once() {
     use rustix::process::Signal;
+    let fixtures_sandbox = Sandbox::new();
+    let fixtures = fixtures_sandbox.dir("fixtures");
+    write_fixtures(&fixtures);
     for (first, second, name) in [
         (Signal::INT, Signal::INT, "SIGINT"),
         (Signal::TERM, Signal::TERM, "SIGTERM"),
     ] {
         let sandbox = Sandbox::new();
-        let replay = sandbox.dir("replay");
-        let (fifo, _) = fifo_fixture(&replay, &first_fixture_key());
-        let store = sandbox.file("store");
-        let mut arc = Running::spawn(&mut build_command(&sandbox, &replay, &store));
-        let writer = writer_once_read(&fifo, &mut arc);
+        let mut held = HeldStore::new(&sandbox);
+        let mut arc = Running::spawn(&mut build_command(&sandbox, &fixtures, &held.store));
+        held.wait_until_blocked(&mut arc);
         arc.signal(first);
         arc.wait_for("stopping: cleaning up the build; press Ctrl-C again to exit now");
         // Still alive: the blocked build cannot be cleaned up yet.
@@ -1072,29 +1085,27 @@ fn a_second_signal_exits_at_once() {
         let orphan = "a running guest build may keep going in the background, bounded by its CPU \
                       limit";
         assert!(arc.stderr().contains(orphan), "{}", arc.stderr());
-        drop(writer);
+        held.release();
     }
 }
 
-/// `arc build` itself stops the build on the first signal (D53): with the first fixture held
-/// back in a FIFO, SIGINT arrives while the build waits; once the fixture is delivered the
-/// build future is dropped at its next await instead of running to the save, the cleanup runs
-/// and `arc` exits 130 with no manifest. (Without the stop path the replayed build would
-/// finish and save the cache.) Extends C1's replayed build.
+/// `arc build` itself stops the build on the first signal (D53): with the candidate build
+/// waiting on a lock the test holds, SIGINT arrives while the build waits; once the lock is
+/// released the dropped build future never reaches the save, the cleanup runs and `arc` exits
+/// 130 with no manifest. (Without the stop path the replayed build would go on to the save
+/// and exit 0.) Extends C1's replayed build.
 #[test]
 fn c1_the_first_signal_stops_the_build_and_exits_130() {
     let sandbox = Sandbox::new();
     let fixtures = sandbox.dir("fixtures");
-    let first = write_fixtures(&fixtures);
-    let (fifo, content) = fifo_fixture(&fixtures, &first);
-    let content = content.unwrap();
-    let store = sandbox.file("store");
+    write_fixtures(&fixtures);
+    let mut held = HeldStore::new(&sandbox);
+    let store = held.store.clone();
     let mut arc = Running::spawn(&mut build_command(&sandbox, &fixtures, &store));
-    let mut writer = writer_once_read(&fifo, &mut arc);
+    held.wait_until_blocked(&mut arc);
     arc.signal(rustix::process::Signal::INT);
     arc.wait_for("stopping: cleaning up the build");
-    writer.write_all(content.as_bytes()).unwrap();
-    drop(writer);
+    held.release();
     let status = arc.wait_exit(TIMEOUT);
     let stderr = arc.stderr();
     assert_eq!(status.code(), Some(130), "{stderr}");
