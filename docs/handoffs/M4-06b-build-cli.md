@@ -14,10 +14,9 @@
      (lexical and canonical), which covers its own inputs only.
    - arc-llm: the budget ledger's `eprintln!` (`budget/ledger.rs`) prints a path unescaped and
      panics on a closed stderr (rust review, PR #98).
-   - arc-llm: `ReplayTransport::lookup` reads fixtures without a size cap and can block on a
-     FIFO, now reachable through `arc build --replay DIR` (free path only; Codex M6, security
-     L2); `TransportError::Api` prints the server's message, which would include a key if a
-     gateway echoed it (Codex M8).
+   - arc-llm: `TransportError::Api` prints the server's message, which would include a key if
+     a gateway echoed it (Codex M8). (Codex M6 / security L2, unbounded or blocking fixture
+     reads, is closed by D50 from slice 11, merged into this branch.)
 3. M5 swaps `FakeEmbedder` for the real one (D33); the CLI's embedder notice then goes.
 
 ## Gotchas
@@ -26,7 +25,9 @@
 - The first implementer stalled after pushing; its commit was complete. Check the branch before
   replacing an implementer.
 - Interrupts: first SIGINT/SIGTERM cleans up and exits 130; a second exits at once (D53).
-  Binary signal tests hold a replay fixture in a FIFO to keep the build in flight.
+  The binary signal tests keep the build in flight by holding arc-host's candidate-build
+  target lock (`<store>/.build/target/.arc-function-build.lock`); D50 refuses FIFO fixtures.
+  `e2e*` binaries run only in `gate full`, so run it after touching them.
 - Implementers stalled twice after pushing; each time the pushed commit was complete.
 - A cold `gate test` times out `driver::tests::d1` (fail-fast then skips the rest); re-run warm.
 - Binary tests set `HOME`/`XDG_*` to a 0700 temp dir but keep `CARGO_HOME` and `RUSTUP_HOME`
