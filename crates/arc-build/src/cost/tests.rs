@@ -473,4 +473,13 @@ fn arithmetic_saturates() {
         other => panic!("expected a refusal, got {other:?}"),
     }
     assert_eq!(b.reserved(), MicroUsd::ZERO);
+
+    // Spent saturated while a reservation is in flight: `spent + reserved` does not wrap.
+    let b = budget(arc_llm::budget::MONTHLY_CEILING.0);
+    let held = b.reserve(&req).unwrap();
+    let mut r = b.reserve(&req).unwrap();
+    r.actual = Some(MicroUsd(u64::MAX));
+    drop(r);
+    assert!(matches!(b.reserve(&req), Err(CostCapError::OverCap { .. })));
+    drop(held);
 }
