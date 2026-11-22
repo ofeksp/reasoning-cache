@@ -163,8 +163,12 @@ impl Layer {
     }
 
     /// The entry whose description is most similar to `query` (§2.1 `load` within one
-    /// layer), if its cosine score is at least `min_score` (inclusive; a NaN
-    /// threshold matches nothing). Equal scores resolve to the earlier entry.
+    /// layer), if its cosine score meets `min_score` by [`meets_threshold`]: inclusive,
+    /// with [`SCORE_TOLERANCE`] for f32 rounding (D12, D49 b); a NaN threshold matches
+    /// nothing. Equal scores resolve to the earlier entry.
+    ///
+    /// [`meets_threshold`]: crate::meets_threshold
+    /// [`SCORE_TOLERANCE`]: crate::SCORE_TOLERANCE
     ///
     /// # Errors
     /// [`ContextError::Embed`] with [`EmbedError::DimensionMismatch`] if
@@ -178,7 +182,7 @@ impl Layer {
         let Some(hit) = self.index.best(query)? else {
             return Ok(None);
         };
-        if hit.score < min_score || min_score.is_nan() {
+        if !crate::score::meets_threshold(hit.score, min_score) {
             return Ok(None);
         }
         let entry = self
@@ -422,6 +426,30 @@ mod tests {
         assert!(layer.load(&q, best + 1e-4).unwrap().is_none());
         assert!(layer.load(&q, 1.5).unwrap().is_none());
         assert!(layer.load(&q, f32::NAN).unwrap().is_none());
+    }
+
+    #[test]
+    fn scores_a_few_ulps_below_threshold_hit() {
+        // M1-triage M2: f32 rounding puts these exact-rational scores one ULP low.
+        let e = FakeEmbedder::new(768).unwrap();
+        let mut layer = Layer::new(768);
+        layer.store(&e, "side length", json!(5)).unwrap();
+
+        let q = e.embed_one("length apples").unwrap();
+        let score = layer.load(&q, -1.0).unwrap().unwrap().score;
+        assert_eq!(score.to_bits(), 0x3eff_ffff, "{score}"); // 0.49999997
+        let hit = layer.load(&q, 0.5).unwrap().unwrap();
+        assert_eq!(hit.value, &json!(5));
+
+        // A two-token self-match is 0.99999994, yet "exact only" (1.0) must find it.
+        let q = e.embed_one("side length").unwrap();
+        let score = layer.load(&q, -1.0).unwrap().unwrap().score;
+        assert!(score < 1.0, "{score}");
+        assert_eq!(layer.load(&q, 1.0).unwrap().unwrap().value, &json!(5));
+
+        // At least 1e-4 below the threshold is still a miss.
+        let q = e.embed_one("length apples").unwrap();
+        assert!(layer.load(&q, 0.5001).unwrap().is_none());
     }
 
     #[test]
