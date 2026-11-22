@@ -1295,3 +1295,46 @@ fn success_with_retry_after_is_refused() {
         "responses": [{"status": 429, "body": "{}", "retry_after_secs": 1}]});
     assert!(serde_json::from_value::<Fixture>(ok).is_ok());
 }
+
+// ---- PR #95 round 3 ----
+
+/// Every simple JSON escape decodes (security: a configured secret may hold these).
+#[test]
+fn unescape_decodes_every_simple_escape() {
+    let bs = char::from(0x5c_u8);
+    let input: String = [b'"', b'/', 0x5c, b'b', b'f', b'n', b'r', b't']
+        .map(|b| format!("{bs}{}", char::from(b)))
+        .concat();
+    let expected: String = [
+        '"',
+        '/',
+        bs,
+        char::from(8),
+        char::from(12),
+        '\n',
+        '\r',
+        '\t',
+    ]
+    .iter()
+    .collect();
+    assert_eq!(unescape(&input), expected);
+}
+
+/// The contrived worst case for the bound: broken JSON whose key holds the next level and
+/// has a backslash, so every level is both visited and unescaped. It is recorded.
+#[test]
+fn unescape_worst_case_shape_is_recorded() {
+    let mut text = format!("{}{}", "x".repeat(200 * 1024), char::from(0x5c_u8));
+    for _ in 0..5 {
+        text = format!("{{{}: tru", serde_json::to_string(&text).unwrap());
+    }
+    let body = ok_body(&text);
+    let mut scan = Scan::new(usize::MAX);
+    assert!(scan.text(&body).is_ok());
+    let ratio = scan.work / body.len();
+    assert!(ratio > 26, "ratio {ratio}: not past the old bound");
+    assert!(scan.work <= scan_limit(body.len()), "work {}", scan.work);
+    let (errors, written, _) = record_one(&body, SECRET);
+    assert_eq!(errors, []);
+    assert!(written);
+}

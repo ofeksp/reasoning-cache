@@ -48,10 +48,10 @@ const MAX_JSON_DEPTH: usize = 100;
 /// Scan work allowed per byte of fixture text (D50 b): each nesting level decodes at most
 /// the bytes of the level above, and each decoded byte costs at most 5 (visited, appended
 /// to two concatenations, and for an object key also looked up and copied once as a field
-/// name), plus at most 1 once, at the deepest level it reaches, for a leniently unescaped
-/// copy of a string that is not decoded further; so no fixture can need more than
-/// 5 × (1 + [`MAX_NESTED_JSON`]) + 1 per byte.
-pub(crate) const SCAN_WORK_PER_BYTE: usize = 5 * (1 + MAX_NESTED_JSON as usize) + 1;
+/// name), plus 1 for a leniently unescaped copy when a string is not decoded completely
+/// (broken JSON is partly decoded and also unescaped, at every level); so no fixture can
+/// need more than 6 × (1 + [`MAX_NESTED_JSON`]) per byte.
+pub(crate) const SCAN_WORK_PER_BYTE: usize = 6 * (1 + MAX_NESTED_JSON as usize);
 /// Scan work allowed on top of [`SCAN_WORK_PER_BYTE`] (D50 b).
 pub(crate) const SCAN_WORK_BASE: usize = 64 * 1024;
 
@@ -396,8 +396,9 @@ impl Transport for ReplayTransport {
 /// cannot see completely (over that bound, arrays or objects nested more than 100 deep, or
 /// not valid JSON but containing a backslash) is refused ([`RecordError::Unscannable`]). A
 /// fixture over the replay read cap is refused ([`RecordError::TooLarge`]) before it is
-/// serialised past the cap. The remaining documented exclusion is base64 (or otherwise
-/// re-encoded) keys, which are **not** detected.
+/// serialised past the cap. Escaped text that is not decoded further also gets a leniently
+/// unescaped copy checked (once). The remaining documented exclusion is base64, doubly
+/// escaped or otherwise re-encoded keys, which are **not** detected.
 ///
 /// **`send` always returns the inner result unchanged**, so a paid reply is never lost to a
 /// failed write. Record failures are collected (a record run must check
