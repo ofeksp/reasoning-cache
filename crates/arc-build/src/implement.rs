@@ -934,18 +934,22 @@ pub fn run() -> Result<(), String> {
 }
 "#;
 
-/// Builds [`PROBE_RS`] in `env`'s build environment (D52 f): the same build function, gate,
-/// toolchain, work directory (cargo home, registry) and target root as the candidates, but a
-/// fresh per-source target, into a private temporary directory removed afterwards (never the
-/// cache directory, so no cleanup or sweep can confuse it with a candidate's). `Some(error)`
-/// when it does not build: the environment is broken. Not counted against the build cap; at
-/// most one per failed candidate build.
+/// Builds [`PROBE_RS`] in `env`'s build environment (D52 f): the same build function,
+/// toolchain, work directory (cargo home, registry) and target root as the candidates, but the
+/// default D30 gate (the probe is trusted host source; a caller's stricter gate restricts B's
+/// code, not it), a fresh per-source target, and a private (`0700`) temporary directory
+/// removed afterwards (never the cache directory, so no cleanup or sweep can confuse it with a
+/// candidate's). `Some(error)` when it does not build: the environment is broken. Not counted
+/// against the build cap; at most one per failed candidate build.
 async fn probe_environment(env: &HostEnv) -> Result<Option<HostError>, HostFault> {
-    let (gate, build_fn) = (Arc::clone(&env.gate), env.build_fn);
+    let build_fn = env.build_fn;
     let mut config = FunctionBuildConfig::clone(&env.build);
     config.target_per_source = true;
     blocking(move || {
-        let dir = tempfile::Builder::new().prefix("arc-probe-").tempdir();
+        let gate = SourceGate::default();
+        let mut dir = tempfile::Builder::new();
+        dir.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        let dir = dir.prefix("arc-probe-").tempdir();
         let dir = dir.map_err(|source| HostError::Io {
             path: std::env::temp_dir(),
             source,
@@ -1077,14 +1081,17 @@ fn host_feedback(e: HostError) -> Result<Vec<Feedback>, HostFault> {
     })
 }
 
-/// A dispatch error B's code caused, as feedback (D39 d); any other is a host fault.
+/// A dispatch error B's code caused, as feedback (D39 d); any other is a host fault. An entry
+/// payload over the host's limits (D51) is B's too (its `test_inputs`, or the root's Phase 3
+/// values), so it is feedback, stage `run` (D39 d, amended by M4/07a).
 fn run_feedback(e: ExecError) -> Result<Feedback, HostFault> {
     match e {
         ExecError::Guest(_)
         | ExecError::OutOfFuel
         | ExecError::Timeout
         | ExecError::ResourceLimit(_)
-        | ExecError::Trap(_) => Ok(feedback(Stage::Run, e.to_string())),
+        | ExecError::Trap(_)
+        | ExecError::EntryPayload { .. } => Ok(feedback(Stage::Run, e.to_string())),
         e => Err(e.into()),
     }
 }
@@ -1145,12 +1152,7 @@ fn fit_prefix(text: &str, room: usize) -> Option<&str> {
     }
     let mut used = 0;
     for (i, c) in text.char_indices() {
-        used += match c {
-            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
-            '<' => 6,
-            c if u32::from(c) < 0x20 => 6,
-            c => c.len_utf8(),
-        };
+        used += prompts::sent_char_len(c);
         if used > room {
             return Some(&text[..i]);
         }

@@ -312,13 +312,17 @@ impl Builder {
         let texts = [
             ("query", query, cfg.max_query_bytes),
             ("transcript", transcript, cfg.max_transcript_bytes),
-            ("golden label", golden, cfg.max_text_bytes),
+            // Also J's expected answer (`max_query_bytes`), as in `build_cache` (D52 g).
+            (
+                "golden label",
+                golden,
+                cfg.max_text_bytes.min(cfg.max_query_bytes),
+            ),
         ];
         for (what, text, cap) in texts {
-            let len = prompts::sent_text_len(text);
-            if len > cap {
+            if let Some(len) = prompts::over_cap(text, cap) {
                 problems.push(format!(
-                    "the {what} is {len} bytes as sent, over the cap of {cap}"
+                    "the {what} is at least {len} bytes as sent, over the cap of {cap}"
                 ));
             } else if text.trim().is_empty() {
                 problems.push(format!("the {what} is empty"));

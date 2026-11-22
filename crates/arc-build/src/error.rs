@@ -135,8 +135,9 @@ pub enum PhaseError {
         cap: usize,
     },
     /// An input is over its cap; nothing was sent. A query, transcript or expected answer is
-    /// measured as sent (escaped, D52 g).
-    #[error("{phase}: the {what} is {len} bytes, over the cap of {cap}")]
+    /// measured as sent (escaped, D52 g); when its raw length alone is over the cap, `len` is
+    /// that raw length (a lower bound, [`crate::prompts::over_cap`]).
+    #[error("{phase}: the {what} is at least {len} bytes, over the cap of {cap}")]
     InputTooLarge {
         /// The phase.
         phase: Phase,

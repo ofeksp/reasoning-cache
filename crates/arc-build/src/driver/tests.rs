@@ -300,7 +300,7 @@ async fn d2_caller_errors_are_refused_before_any_call() {
         ),
         (
             "long transcript",
-            "the transcript is 67 bytes as sent, over the cap of 8",
+            "the transcript is at least 67 bytes as sent, over the cap of 8",
             Box::new(|e| {
                 e.builder.max_transcript_bytes = 8;
                 texts()
@@ -308,7 +308,7 @@ async fn d2_caller_errors_are_refused_before_any_call() {
         ),
         (
             "long golden",
-            "the golden label is 18 bytes as sent, over the cap of 8",
+            "the golden label is at least 18 bytes as sent, over the cap of 8",
             Box::new(|e| {
                 e.builder.max_text_bytes = 8;
                 texts()
@@ -1382,8 +1382,22 @@ async fn no_primitive_call_after_the_wall_time_cap() {
         ),
         "{e:?}"
     );
+    match run_lm_root(&rig, &host_out).await {
+        Err(crate::implement::RunError::CostCap(CostCapError::Pipeline(c))) => {
+            assert_eq!(c.cap, Cap::WallTime);
+        }
+        other => panic!("expected the closed budget's refusal, got {other:?}"),
+    }
+    assert_eq!(rig.prims.calls(), 0, "no primitive call was sent");
+}
+
+/// Runs the root that calls `lm` (morning 26) through the build's host environment, as a
+/// dispatch still running after `build_cache` returned would.
+async fn run_lm_root(
+    rig: &Rig,
+    host_out: &HostOut,
+) -> Result<Result<crate::judge::CandidateRun, Vec<Feedback>>, crate::implement::RunError> {
     let (host, executor) = host_out.lock().unwrap().take().unwrap();
-    // The root that calls `lm` (morning 26), as a dispatch still running would.
     let built = memo_build(
         &root_lm_rs(),
         &SourceGate::default(),
@@ -1403,14 +1417,7 @@ async fn no_primitive_call_after_the_wall_time_cap() {
         .map(|p| (p.description.clone(), p.value.clone()))
         .collect();
     let library = FunctionLibrary::new(Arc::clone(&rig.env.embedder), &rig.env.host).unwrap();
-    let run = crate::implement::run_function(root, &module, payload, &host, library.registry());
-    match run.await {
-        Err(crate::implement::RunError::CostCap(CostCapError::Pipeline(c))) => {
-            assert_eq!(c.cap, Cap::WallTime);
-        }
-        other => panic!("expected the closed budget's refusal, got {other:?}"),
-    }
-    assert_eq!(rig.prims.calls(), 0, "no primitive call was sent");
+    crate::implement::run_function(root, &module, payload, &host, library.registry()).await
 }
 
 /// X1: the up-front check measures the query, transcript and golden label as sent; exactly at
@@ -1451,4 +1458,209 @@ async fn up_front_texts_are_measured_as_sent() {
         );
     }
     assert_eq!(rig.requests(), (1, 0, 0));
+}
+
+// ---- Round-1 review of PR #103 ----
+
+/// X1 (reviewer-tests M1): a golden label within `max_text_bytes` but over `max_query_bytes`
+/// (J's expected-answer cap) is refused before any call, not at root validation after
+/// Phases 1–5.
+#[tokio::test(flavor = "multi_thread")]
+async fn golden_over_the_query_cap_is_refused_up_front() {
+    let mut rig = Rig::new(cfg(1));
+    rig.env.builder.max_query_bytes = prompts::sent_text_len(QUERY);
+    let g = "y".repeat(prompts::sent_text_len(QUERY) + 1);
+    assert!(g.len() <= rig.env.builder.max_text_bytes);
+    rig.script(&attempt_replies(&analysis(), ENTRY_RS), &[PASS; 8]);
+    let texts = RootTexts {
+        query: QUERY,
+        transcript: TRANSCRIPT,
+        golden: &g,
+    };
+    let e = err(build_cache(texts, &rig.store(), rig.key(), &rig.env).await);
+    assert!(matches!(e.error, BuildError::InvalidInput { .. }), "{e:?}");
+    assert_eq!(rig.requests(), (0, 0, 0));
+}
+
+/// C4 (reviewer-tests M2): once the save has started the deadline is not enforced: a save
+/// held past the wall time still reports the written manifest as a success. Tokio's clock is
+/// paused (a current-thread runtime, so no primitives client): it does not move while a
+/// blocking task runs, so the pipeline takes no tokio time whatever the machine's load; the
+/// test moves the clock past the deadline while the save is held.
+#[tokio::test(start_paused = true)]
+async fn a_save_past_the_wall_time_is_a_success() {
+    let wall = Duration::from_secs(3600);
+    let mut c = cfg(1);
+    c.caps.max_wall_time = wall;
+    let mut rig = Rig::new(c);
+    rig.env.primitives = None;
+    let mut models = attempt_replies(&analysis(), ENTRY_RS);
+    models.push(extracted(24));
+    rig.script(&models, &[PASS; 5]);
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    rig.env.after_save = Some(Arc::clone(&barrier));
+    let store = rig.store();
+    let pending = build_cache(texts(), &store, rig.key(), &rig.env);
+    let release = async {
+        let b = Arc::clone(&barrier);
+        tokio::task::spawn_blocking(move || {
+            b.wait();
+        })
+        .await
+        .unwrap();
+        // In the save: the deadline passes before the save task returns.
+        tokio::time::advance(wall * 2).await;
+        let b = Arc::clone(&barrier);
+        tokio::task::spawn_blocking(move || {
+            b.wait();
+        })
+        .await
+        .unwrap();
+    };
+    let (out, ()) = tokio::join!(pending, release);
+    ok(out);
+    assert!(store.join(MANIFEST_FILE).exists());
+}
+
+/// C4 (rust m2, reviewer-tests survivor): a runtime without tokio's time driver cannot enforce
+/// the wall time: refused up front, before any call (not a panic mid-pipeline).
+#[test]
+fn a_runtime_without_timers_is_refused_up_front() {
+    let rig = Rig::new(cfg(1));
+    rig.script(&attempt_replies(&analysis(), ENTRY_RS), &[PASS; 8]);
+    let rt = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+    let e = err(rt.block_on(build_cache(texts(), &rig.store(), rig.key(), &rig.env)));
+    assert!(
+        matches!(&e.error, BuildError::InvalidInput { problems }
+            if problems.iter().any(|p| p.contains("time driver"))),
+        "{e:?}"
+    );
+    assert_eq!(rig.requests(), (0, 0, 0));
+}
+
+/// C3 "a typed cap error naming the cap": the message names each cap by its config field.
+#[test]
+fn cap_errors_name_the_cap() {
+    let names = [
+        (Cap::BuilderCalls, "max_builder_calls"),
+        (Cap::JudgeCalls, "max_judge_calls"),
+        (Cap::TargetCalls, "max_target_calls"),
+        (Cap::CandidateBuilds, "max_candidate_builds"),
+        (Cap::PromptBytes, "max_prompt_bytes"),
+        (Cap::ResponseBytes, "max_response_bytes"),
+        (Cap::WallTime, "max_wall_time (ms)"),
+        (Cap::Ended, "build ended (ms)"),
+    ];
+    for (cap, name) in names {
+        let e = BuildError::Cap(CapExceeded {
+            cap,
+            limit: 6,
+            used: 7,
+        });
+        assert_eq!(
+            e.to_string(),
+            format!("build: pipeline cap {name}: limit 6, used 7")
+        );
+    }
+}
+
+/// C4b (security m1): a caller that drops the build future (its own timeout, Ctrl-C) ends the
+/// build too: a dispatch still running gets no further primitive call.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_primitive_call_after_the_build_future_is_dropped() {
+    let (mut rig, slow) = hanging_rig(Duration::from_secs(600));
+    let host_out = Arc::new(std::sync::Mutex::new(None));
+    rig.env.host_out = Some(Arc::clone(&host_out));
+    rig.prims.push_raw(haiku_reply("yes"));
+    let mut pending = Box::pin(rig.build());
+    while slow.calls() == 0 {
+        tokio::select! {
+            r = &mut pending => panic!("build ended early: {:?}", r.err()),
+            () = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+    }
+    drop(pending);
+    match run_lm_root(&rig, &host_out).await {
+        Err(crate::implement::RunError::CostCap(CostCapError::Pipeline(c))) => {
+            assert_eq!(c.cap, Cap::Ended);
+        }
+        other => panic!("expected the ended build's refusal, got {other:?}"),
+    }
+    assert_eq!(rig.prims.calls(), 0, "no primitive call was sent");
+}
+
+/// C4 (Codex M3): the wall time counts from the call; setup that used it all admits no model
+/// call (the timeout would otherwise poll the pipeline once before looking at the clock).
+#[tokio::test(flavor = "multi_thread")]
+async fn setup_past_the_wall_time_admits_no_model_call() {
+    let mut c = cfg(1);
+    c.caps.max_wall_time = Duration::from_nanos(1);
+    let rig = Rig::new(c);
+    let mut models = attempt_replies(&analysis(), ENTRY_RS);
+    models.push(extracted(24));
+    rig.script(&models, &[PASS; 5]);
+    let e = err(rig.build().await);
+    assert!(
+        matches!(
+            e.error,
+            BuildError::Cap(CapExceeded {
+                cap: Cap::WallTime,
+                ..
+            })
+        ),
+        "{e:?}"
+    );
+    assert_eq!(rig.requests(), (0, 0, 0));
+    assert_eq!(e.usage.builder_calls, 0);
+}
+
+/// C6 (Codex m3): a refusal after setup started (here an unsafe store directory, found after
+/// the executor was made) reports the time it took, not zero.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preflight_refusal_reports_its_elapsed_time() {
+    let rig = Rig::new(cfg(1));
+    let store = rig.store();
+    fs::create_dir(&store).unwrap();
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o777)).unwrap();
+    let e = err(rig.build().await);
+    assert!(matches!(e.error, BuildError::StoreDir(_)), "{e:?}");
+    assert!(e.usage.elapsed > Duration::ZERO);
+    assert_eq!(rig.requests(), (0, 0, 0));
+}
+
+/// Takes 3 s per candidate build (then builds it), as a build in a loaded environment.
+fn sleepy_build(
+    source: &str,
+    gate: &SourceGate,
+    cache: &Path,
+    config: &FunctionBuildConfig,
+) -> Result<BuiltComponent, HostError> {
+    std::thread::sleep(Duration::from_secs(3));
+    memo_build(source, gate, cache, config)
+}
+
+/// C4 (spec m2): the wall-time cap returns within the wall time plus 1 s also while a
+/// candidate build is in flight.
+#[tokio::test(flavor = "multi_thread")]
+async fn wall_time_cap_returns_in_time_with_a_build_in_flight() {
+    let mut c = cfg(1);
+    c.caps.max_wall_time = Duration::from_secs(1);
+    let mut rig = Rig::new(c);
+    rig.env.build_fn = sleepy_build;
+    rig.script(&attempt_replies(&analysis(), ENTRY_RS), &[PASS; 8]);
+    let started = Instant::now();
+    let e = err(rig.build().await);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(2), "returned after {took:?}");
+    assert!(
+        matches!(
+            e.error,
+            BuildError::Cap(CapExceeded {
+                cap: Cap::WallTime,
+                ..
+            })
+        ),
+        "{e:?}"
+    );
+    assert_eq!(e.usage.candidate_builds, 1);
 }

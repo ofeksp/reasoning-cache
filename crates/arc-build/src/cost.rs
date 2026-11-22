@@ -62,6 +62,9 @@ pub enum Cap {
     ResponseBytes,
     /// `max_wall_time` (limit and use in milliseconds).
     WallTime,
+    /// Not a cap: `build_cache` returned or its future was dropped, so the build is over and
+    /// a dispatch still running gets no further model call (limit and use: elapsed ms).
+    Ended,
 }
 
 impl fmt::Display for Cap {
@@ -74,6 +77,7 @@ impl fmt::Display for Cap {
             Cap::PromptBytes => "max_prompt_bytes",
             Cap::ResponseBytes => "max_response_bytes",
             Cap::WallTime => "max_wall_time (ms)",
+            Cap::Ended => "build ended (ms)",
         })
     }
 }
@@ -83,6 +87,7 @@ impl fmt::Display for Cap {
 /// total received, over the limit; the prompt bytes: the total before the refused request).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("pipeline cap {cap}: limit {limit}, used {used}")]
+#[non_exhaustive]
 pub struct CapExceeded {
     /// Which cap.
     pub cap: Cap,
@@ -206,8 +211,8 @@ impl BuildBudget {
         self.lock().usage
     }
 
-    /// Ends the build with `refusal` (the wall-time cap, D52 e): every later call, build and
-    /// primitive call is refused. A refusal already latched is kept.
+    /// Ends the build with `refusal` (the wall-time cap or the build's end, D52 e): every later
+    /// call, build and primitive call is refused. A refusal already latched is kept.
     pub(crate) fn close(&self, refusal: CapExceeded) {
         self.lock().closed.get_or_insert(refusal);
     }

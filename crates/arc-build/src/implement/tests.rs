@@ -1147,6 +1147,11 @@ fn classification_is_by_type() {
         ExecError::Timeout,
         ExecError::ResourceLimit("memory"),
         ExecError::Trap("x".into()),
+        ExecError::EntryPayload {
+            limit: "max_json_bytes",
+            size: 2,
+            max: 1,
+        },
     ] {
         assert_eq!(run_feedback(e).unwrap().stage, Stage::Run);
     }
@@ -1157,9 +1162,32 @@ fn classification_is_by_type() {
         ExecError::NotFound("x".into()),
         ExecError::RegistryThreshold,
         ExecError::DescriptionTooLong { len: 2, max: 1 },
+        ExecError::EmbeddingMemory {
+            dim: 2,
+            max_embed_calls: 2,
+            bytes: 16,
+            max: 1,
+        },
     ] {
         assert!(matches!(run_feedback(e), Err(HostFault::Exec(_))));
     }
+}
+
+/// P1: a helper `test_inputs` value over the host's entry-payload limits (`ExecError::
+/// EntryPayload`, D51) goes back to B as `run` feedback and the next candidate is requested.
+#[tokio::test]
+async fn an_oversized_test_input_is_run_feedback() {
+    let mut host = HostConfig::default();
+    host.max_json_bytes = 256;
+    let env = env_with(&host, &host, &[]);
+    let big = helper_reply(ADD_RS, &json!("9".repeat(400)), &json!(4));
+    let (r, reqs) = implement("add", &[&big, &add_reply()], cfg(5, 0), &env).await;
+    assert_eq!(r.unwrap().iterations, 2);
+    assert_eq!(reqs.len(), 2, "the next candidate was asked for");
+    let fb = feedback_of(&reqs[1]);
+    assert_eq!(fb.len(), 1, "{fb:?}");
+    assert_eq!(fb[0].0, "run", "{fb:?}");
+    assert!(fb[0].1.contains("max_json_bytes"), "{fb:?}");
 }
 
 #[tokio::test]
@@ -3071,34 +3099,88 @@ async fn a_broken_environment_is_a_host_fault() {
     assert_eq!(std::fs::read_dir(env.cache.path()).unwrap().count(), 0);
 }
 
-/// The probe builds `flaky_build` saw: their output directories.
-static PROBE_DIRS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+/// One probe build `flaky_build` saw.
+#[derive(Debug, Clone)]
+struct ProbeSeen {
+    /// Its output directory.
+    dir: PathBuf,
+    /// The output directory's permission bits.
+    mode: u32,
+    /// Whether it got a fresh per-source target.
+    fresh: bool,
+}
 
-/// Fails sources marked `// FLAKY` as a compile error would; builds the rest (the probe
-/// included, recording where) with [`memo_build`].
+/// The probes `flaky_build` saw, by fixture tag (see [`flaky_env`]), so tests sharing one
+/// process never see each other's probes.
+static PROBES: std::sync::Mutex<Vec<(u64, ProbeSeen)>> = std::sync::Mutex::new(Vec::new());
+
+/// An environment built with `flaky_build`, tagged `tag`: the tag is subtracted from the
+/// build config's `max_wasm_bytes` (no test component is near the limit), which every probe
+/// carries into `flaky_build`.
+fn flaky_env(tag: u64) -> Env {
+    let mut env = env();
+    env.build_fn = flaky_build;
+    let mut build = FunctionBuildConfig::clone(&env.build);
+    build.max_wasm_bytes -= tag;
+    env.build = Arc::new(build);
+    env
+}
+
+/// The probes the fixture tagged `tag` saw.
+fn probes_seen(tag: u64, env: &Env) -> Vec<ProbeSeen> {
+    let max = env.build.max_wasm_bytes;
+    assert_eq!(build_config().max_wasm_bytes - max, tag);
+    let seen = PROBES.lock().unwrap();
+    (seen.iter())
+        .filter(|(t, _)| *t == max)
+        .map(|(_, p)| p.clone())
+        .collect()
+}
+
+/// The source gate first (as the real build); then fails sources marked `// FLAKY` as a
+/// compile error would, `RT-BIG` as too large and `RT-SLOW` as timed out; builds the rest
+/// (the probe included, recording it) with [`memo_build`].
 fn flaky_build(
     source: &str,
     gate: &SourceGate,
     cache: &Path,
     config: &FunctionBuildConfig,
 ) -> Result<BuiltComponent, HostError> {
+    use std::os::unix::fs::PermissionsExt as _;
+    gate.check(source).map_err(HostError::SourceRejected)?;
     if source == PROBE_RS {
-        assert!(config.target_per_source, "the probe gets a fresh target");
-        PROBE_DIRS.lock().unwrap().push(cache.to_owned());
+        let mode = std::fs::metadata(cache).unwrap().permissions().mode() & 0o777;
+        let seen = ProbeSeen {
+            dir: cache.to_owned(),
+            mode,
+            fresh: config.target_per_source,
+        };
+        PROBES.lock().unwrap().push((config.max_wasm_bytes, seen));
     } else if source.contains("// FLAKY") {
         return Err(HostError::GuestBuild("FLAKY-COMPILE-ERROR".into()));
+    } else if source.contains("RT-BIG") {
+        return Err(HostError::BuildOutputTooLarge {
+            what: "component",
+            size: 2,
+            max: 1,
+        });
+    } else if source.contains("RT-SLOW") {
+        return Err(HostError::BuildTimeout {
+            after: Duration::from_secs(1),
+            group_killed: true,
+        });
     }
     memo_build(source, gate, cache, config)
 }
 
 /// E1/E2, Bounds: with a working environment a failed build is still feedback, verbatim;
 /// exactly one probe per failed candidate build (none for a gate rejection), each in its own
-/// directory, none left behind and none in the cache directory.
+/// private (`0700`) directory with a fresh target, none left behind and none in the cache
+/// directory.
 #[tokio::test]
 async fn a_failed_build_in_a_working_environment_is_feedback_and_probed_once() {
     assert_eq!(SourceGate::default().check(PROBE_RS), Ok(()));
-    let mut env = env();
-    env.build_fn = flaky_build;
+    let env = flaky_env(1);
     let flaky = helper_reply(&format!("// FLAKY\n{ADD_RS}"), &json!(3), &json!(4));
     let gated = helper_reply(&format!("{HASHMAP_ADD}{ADD_RS}"), &json!(3), &json!(4));
     let replies = [&flaky, &gated, &flaky, &add_reply()];
@@ -3111,15 +3193,68 @@ async fn a_failed_build_in_a_working_environment_is_feedback_and_probed_once() {
         assert_eq!(fb[0].0, "build");
         assert!(fb[0].1.contains("FLAKY-COMPILE-ERROR"), "{fb:?}");
     }
-    let probes = PROBE_DIRS.lock().unwrap().clone();
+    let probes = probes_seen(1, &env);
     assert_eq!(probes.len(), 2, "one probe per failed build: {probes:?}");
-    assert_ne!(probes[0], probes[1]);
-    for dir in &probes {
-        assert!(!dir.exists(), "probe output left at {dir:?}");
-        assert!(!dir.starts_with(env.cache.path()));
+    assert_ne!(probes[0].dir, probes[1].dir);
+    for p in &probes {
+        assert!(!p.dir.exists(), "probe output left at {:?}", p.dir);
+        assert!(!p.dir.starts_with(env.cache.path()));
+        assert_eq!(p.mode, 0o700, "{p:?}");
+        assert!(p.fresh, "{p:?}");
     }
     let probe_file = wasm_path(env.cache.path(), PROBE_RS);
     assert!(!probe_file.exists());
+}
+
+/// E1 (reviewer-tests m1): `BuildOutputTooLarge` is feedback without a probe; a timeout in a
+/// working environment is feedback after exactly one probe; the probe gets a fresh target
+/// even when the candidates share one (`target_per_source` off).
+#[tokio::test]
+async fn probe_set_and_fresh_target() {
+    let mut env = flaky_env(3);
+    let mut build = FunctionBuildConfig::clone(&env.build);
+    build.target_per_source = false;
+    env.build = Arc::new(build);
+    let big = helper_reply(&format!("// RT-BIG\n{ADD_RS}"), &json!(3), &json!(4));
+    let slow = helper_reply(&format!("// RT-SLOW\n{ADD_RS}"), &json!(3), &json!(4));
+    let ok = add_reply();
+    let replies: Vec<&str> = vec![big.as_str(), slow.as_str(), ok.as_str()];
+    let (r, reqs) = implement("add", &replies, cfg(5, 0), &env).await;
+    assert_eq!(r.unwrap().iterations, 3);
+    let fb = feedback_of(&reqs[1]);
+    assert_eq!(fb[0].0, "build", "{fb:?}");
+    let fb = feedback_of(&reqs[2]);
+    assert_eq!(fb[0].0, "build", "{fb:?}");
+    assert!(fb[0].1.contains("timed out"), "{fb:?}");
+    let probes = probes_seen(3, &env);
+    assert_eq!(
+        probes.len(),
+        1,
+        "one probe, for the timeout only: {probes:?}"
+    );
+    assert!(probes[0].fresh);
+}
+
+/// E1b (rust M1, Codex m1, security n2): the probe is trusted host source, built with the
+/// default D30 gate: a caller's stricter gate that rejects it (here forbidding `narrate`)
+/// does not turn a candidate's compile error into a broken environment.
+#[tokio::test]
+async fn the_probe_ignores_a_stricter_caller_gate() {
+    let strict = SourceGate::default().with_forbidden("narrate");
+    assert!(strict.check(PROBE_RS).is_err());
+    let candidate = "// FLAKY\npub fn run() -> Result<(), String> {\n    Ok(())\n}\n";
+    assert_eq!(strict.check(candidate), Ok(()));
+    let mut env = flaky_env(4);
+    env.gate = Arc::new(strict);
+    let reply = helper_reply(candidate, &json!(3), &json!(4));
+    let (r, _) = implement("add", &[&reply], cfg(1, 0), &env).await;
+    let fb = exhausted(r, 1);
+    assert!(
+        fb.iter()
+            .any(|f| f.stage == Stage::Build && f.message.contains("FLAKY-COMPILE-ERROR")),
+        "{fb:?}"
+    );
+    assert_eq!(probes_seen(4, &env).len(), 1);
 }
 
 /// X1: Phase 5 measures the transcript as sent: at the cap B is asked, one escaped byte more
@@ -3161,8 +3296,7 @@ async fn phase_5_measures_the_transcript_as_sent() {
 /// error (never feedback).
 #[tokio::test]
 async fn the_build_cap_is_checked_before_each_build() {
-    let mut env = env();
-    env.build_fn = flaky_build;
+    let env = flaky_env(2);
     let flaky = helper_reply(&format!("// FLAKY\n{ADD_RS}"), &json!(3), &json!(4));
     let mut c = cfg(5, 0);
     c.caps.max_candidate_builds = 1;

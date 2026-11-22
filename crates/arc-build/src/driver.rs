@@ -399,9 +399,18 @@ pub async fn build_cache(
         spent,
         usage,
     };
-    let refused = |e| failure(e, 0, MicroUsd::ZERO, PipelineUsage::default());
+    let refused = |e| {
+        let usage = PipelineUsage {
+            elapsed: start.elapsed(),
+            ..PipelineUsage::default()
+        };
+        failure(e, 0, MicroUsd::ZERO, usage)
+    };
     check_inputs(texts, env).map_err(refused)?;
     let mut p = prepare(env).map_err(refused)?;
+    // However the build ends (returned, or its future dropped), it is over: a dispatch still
+    // running in a blocking task gets no further model call (D52 e). Dropped after the save.
+    let _ended = EndOnDrop(Arc::clone(&p.budget), start);
     let guard = lock_store(store_dir).map_err(refused)?;
     let store_dir = guard.dir.path.clone();
     p.host = p.host.in_dir(store_dir.clone());
@@ -445,15 +454,18 @@ async fn within_wall_time<T>(
     pipeline: impl Future<Output = Result<T, BuildError>>,
 ) -> Result<T, BuildError> {
     let wall = env.builder.caps.max_wall_time;
-    // A deadline past what `Instant` holds is no deadline.
+    // Past what `Instant` holds there is no deadline (`validate` caps it at a week).
     let Some(deadline) = start.checked_add(wall) else {
         return pipeline.await;
     };
-    let deadline = tokio::time::Instant::from_std(deadline);
-    if let Ok(done) = tokio::time::timeout_at(deadline, pipeline).await {
-        return done;
+    // Setup that already used the wall time admits no model work (the timeout polls the
+    // pipeline once before it looks at the clock).
+    if Instant::now() < deadline {
+        let deadline = tokio::time::Instant::from_std(deadline);
+        if let Ok(done) = tokio::time::timeout_at(deadline, pipeline).await {
+            return done;
+        }
     }
-    let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
     let refusal = CapExceeded {
         cap: Cap::WallTime,
         limit: ms(wall),
@@ -461,6 +473,27 @@ async fn within_wall_time<T>(
     };
     p.budget.close(refusal);
     Err(BuildError::Cap(refusal))
+}
+
+/// Milliseconds, saturating.
+fn ms(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Closes the build's budget when dropped ([`Cap::Ended`], elapsed ms since the call): after
+/// `build_cache` returned or was dropped no primitive call of the build is sent (D52 e). A
+/// refusal already latched (a cap, the wall time) is kept.
+struct EndOnDrop(Arc<BuildBudget>, Instant);
+
+impl Drop for EndOnDrop {
+    fn drop(&mut self) {
+        let used = ms(self.1.elapsed());
+        self.0.close(CapExceeded {
+            cap: Cap::Ended,
+            limit: used,
+            used,
+        });
+    }
 }
 
 /// Whether the current runtime has tokio's time driver, which the wall-time cap needs. Tokio
@@ -487,10 +520,9 @@ fn check_inputs(texts: RootTexts<'_>, env: &BuildEnv) -> Result<(), BuildError> 
         ),
     ];
     for (what, text, cap) in checks {
-        let len = prompts::sent_text_len(text);
-        if len > cap {
+        if let Some(len) = prompts::over_cap(text, cap) {
             problems.push(format!(
-                "the {what} is {len} bytes as sent, over the cap of {cap}"
+                "the {what} is at least {len} bytes as sent, over the cap of {cap}"
             ));
         } else if text.trim().is_empty() {
             problems.push(format!("the {what} is empty"));

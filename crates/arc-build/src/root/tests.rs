@@ -875,6 +875,9 @@ async fn golden_checked_against_judge_caps_before_the_run() {
                 problems.iter().any(|p| p.contains("expected answer")),
                 "{problems:?}"
             );
+            // Root's own check takes the same min as `build_cache` (D52 g).
+            let own = format!("the golden label is at least {} bytes", golden.len());
+            assert!(problems.iter().any(|p| p.starts_with(&own)), "{problems:?}");
         }
         other => panic!("expected InvalidInput, got {other:?}"),
     }

@@ -199,9 +199,31 @@ pub fn escape(json: &str) -> String {
 /// Bytes `text` takes in the data section (D37, D52 g): its JSON string encoding as
 /// `serde_json` writes it (quotes, backslashes and control characters escaped), every `<` as
 /// the six-byte `\u003c`, without the two quotes. Plain prose without `<` measures its raw
-/// length.
+/// length. Counted without allocating.
 pub fn sent_text_len(text: &str) -> usize {
-    serde_json::to_string(text).map_or(usize::MAX, |s| escape(&s).len().saturating_sub(2))
+    text.chars()
+        .map(sent_char_len)
+        .fold(0, usize::saturating_add)
+}
+
+/// `Some(len)` when `text` is over `cap` bytes as sent ([`sent_text_len`]): `len` is its size
+/// as sent, or, when its raw length alone is over `cap`, that raw length (a lower bound;
+/// nothing is scanned).
+pub fn over_cap(text: &str, cap: usize) -> Option<usize> {
+    if text.len() > cap {
+        return Some(text.len());
+    }
+    Some(sent_text_len(text)).filter(|&len| len > cap)
+}
+
+/// Bytes `c` takes in a JSON string as `serde_json` writes it, `<` as six.
+pub(crate) fn sent_char_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        '<' => 6,
+        c if u32::from(c) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
 }
 
 /// The user turn after an invalid reply.

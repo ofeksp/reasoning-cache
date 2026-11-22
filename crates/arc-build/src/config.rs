@@ -53,6 +53,10 @@ pub const MAX_EXTRACTION_ROUND_TRIPS: u8 = 10;
 /// root validation.
 pub const MAX_BUILD_ATTEMPTS: u8 = 3;
 
+/// Longest `caps.max_wall_time` a config may ask for (D52 e): one week, so the deadline
+/// always fits in an `Instant`.
+pub const MAX_WALL_TIME: Duration = Duration::from_hours(24 * 7);
+
 /// Hard ceilings on one `build_cache` run, counted across all its attempts, on top of the D43
 /// cost cap (PLAN M4 row 07; the paper gives none; D52 e). Every B, J and T call is counted
 /// when it is sent (format re-asks included; an errored or dropped call stays counted) and its
@@ -293,6 +297,12 @@ pub enum ConfigError {
         /// The configured value.
         value: u8,
     },
+    /// `caps.max_wall_time` is above [`MAX_WALL_TIME`].
+    #[error("builder config: caps.max_wall_time {value:?} is above {MAX_WALL_TIME:?}")]
+    WallTimeTooLong {
+        /// The configured value.
+        value: Duration,
+    },
     /// The build budget's pipeline caps differ from `caps` (D52 e: each cap has one value).
     #[error("builder config: the pipeline caps differ from the build budget's")]
     CapsMismatch,
@@ -313,7 +323,8 @@ impl BuilderConfig {
     /// `reuse_candidates` (which may be 0) at most [`MAX_REUSE_CANDIDATES`] and
     /// `max_reuse_bytes` at least [`MIN_REUSE_BYTES`], `max_build_cost` at most
     /// [`MONTHLY_CEILING`], `extraction_round_trips` at most [`MAX_EXTRACTION_ROUND_TRIPS`],
-    /// `build_attempts` at most [`MAX_BUILD_ATTEMPTS`]; every pipeline cap ([`PipelineCaps`]) at
+    /// `build_attempts` at most [`MAX_BUILD_ATTEMPTS`], `caps.max_wall_time` at most
+    /// [`MAX_WALL_TIME`]; every pipeline cap ([`PipelineCaps`]) at
     /// least 1 (the wall time non-zero).
     pub fn validate(&self) -> Result<(), ConfigError> {
         let caps = [
@@ -407,6 +418,11 @@ impl BuilderConfig {
                 value: self.build_attempts,
             });
         }
+        if self.caps.max_wall_time > MAX_WALL_TIME {
+            return Err(ConfigError::WallTimeTooLong {
+                value: self.caps.max_wall_time,
+            });
+        }
         Ok(())
     }
 }
@@ -475,6 +491,18 @@ mod tests {
                 max_wall_time: Duration::from_nanos(1),
             };
             assert_eq!(c.validate(), Ok(()));
+        }
+    }
+
+    /// A wall time too long for a deadline (security n3) is refused; the ceiling itself is valid.
+    #[test]
+    fn wall_time_ceiling() {
+        let mut c = BuilderConfig::default();
+        c.caps.max_wall_time = MAX_WALL_TIME;
+        assert_eq!(c.validate(), Ok(()));
+        for value in [MAX_WALL_TIME + Duration::from_nanos(1), Duration::MAX] {
+            c.caps.max_wall_time = value;
+            assert_eq!(c.validate(), Err(ConfigError::WallTimeTooLong { value }));
         }
     }
 

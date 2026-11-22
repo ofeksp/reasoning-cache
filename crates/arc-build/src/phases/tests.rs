@@ -1102,6 +1102,23 @@ fn sent_text_len_is_the_escaped_json_body() {
     assert!(sent.contains(&expected), "{sent}");
 }
 
+/// X1 (Codex M7): the allocation-free count equals `serde_json`'s encoding with every `<`
+/// escaped, for every escape class; `over_cap` refuses on the raw length first.
+#[test]
+fn sent_text_len_counts_like_serde_json() {
+    let serde = |t: &str| prompts::escape(&serde_json::to_string(t).unwrap()).len() - 2;
+    let mut every: String = (0u32..0x80).filter_map(char::from_u32).collect();
+    every.push_str("é€😀\u{2028}");
+    for text in [every.as_str(), MIXED, "plain", ""] {
+        assert_eq!(prompts::sent_text_len(text), serde(text), "{text:?}");
+    }
+    let lt = "<".repeat(10);
+    assert_eq!(prompts::over_cap(&lt, 60), None);
+    assert_eq!(prompts::over_cap(&lt, 59), Some(60));
+    // Raw length alone over the cap: reported as is (a lower bound), nothing counted.
+    assert_eq!(prompts::over_cap(&lt, 9), Some(10));
+}
+
 /// X1: Phases 1, 2 and 4 measure the query and transcript as sent: exactly at the cap passes,
 /// one escaped byte more is refused before any call, and a text whose raw size fits but whose
 /// escaped size does not is refused.

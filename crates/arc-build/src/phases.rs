@@ -375,8 +375,7 @@ pub(crate) fn check_len(
     text: &str,
     cap: usize,
 ) -> Result<(), PhaseError> {
-    let len = prompts::sent_text_len(text);
-    if len > cap {
+    if let Some(len) = prompts::over_cap(text, cap) {
         return Err(PhaseError::InputTooLarge {
             phase,
             what,
