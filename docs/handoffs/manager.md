@@ -15,8 +15,7 @@ The M4 plan of record is `docs/slices/M4/README.md`.
 **User's instructions for the rest of M4 (2026-11-22).** Finish M4 completely. Only **after** M4
 is done: (1) a proper **design review** with the user (agenda includes `docs/ideas.md` I3, a cheap
 `live-lite` gate), then (2) think about live runs. Do not propose or ask about paid runs before
-both. After the M4 end (integration review, report page, checkpoint) **stop**; the user then
-clears the context.
+both. Stop before the M4 integration review (see "Stop point" below).
 
 **M4 state.** Merged: 00, 01, 02, 03a–c, 04 (D44), 05 (D45), 06a (#87, D46), 07b (#97, D52), 08,
 09, 10 (#90, D48), 11 (#95, D50), 12 (#91, D49), 13 (#96, D51). In flight (background leads; their
@@ -30,9 +29,11 @@ PRs and branches persist; if a lead does not report, spawn a fresh `lead` with t
   `Stage::Run` feedback (from 13) and checks arc-build stat assertions against entry-payload embeds.
 - **14** build-env and compile limits (arc-host, D55): just started. Includes 06b's L4 arc-host side
   (control characters in compiler flags, re-lookup gap) and 07b's D52 (c) handle-based accesses.
-Then the M4 end: integration review with `reviewer-spec` + `reviewer-security` +
-`scripts/codex-review milestone M4`, the report page (`docs/milestones/M4.md`, as an Artifact),
-the checkpoint, prune merged worktrees' `target/` dirs, stop.
+**Stop point (user, 2026-11-22): stop once 06b, 07a and 14 are merged, BEFORE the M4 integration
+review.** Then write the final checkpoint and prune finished agents' `target/` dirs. The user clears
+the context and updates the orchestration first; only then does the M4 end (integration review with
+`reviewer-spec` + `reviewer-security` + `scripts/codex-review milestone M4`, the report page
+`docs/milestones/M4.md` as an Artifact) run, under the updated orchestration.
 
 **Lessons from today (fold into the M4 report and orchestration notes).**
 - Cold-cache timeouts: `merge-pr` gates in a fresh worktree; fixed by 07b (memoised guest builds,
