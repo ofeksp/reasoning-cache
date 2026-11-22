@@ -3,7 +3,8 @@
 # the result with the full head SHA as a PR comment. This is the local approval evidence (B1 in
 # docs/orchestration-review.md; docs/ORCHESTRATION.md, Gates).
 #
-# Usage: scripts/gate-pr <n> [full|test|docs]   (default: full; `live` is refused)
+# Usage: scripts/gate-pr <n> [full|test|docs] [expected-head-sha]   (default: full; `live` is refused)
+#   expected-head-sha: refuse to run (exit 1) unless the PR head is exactly this SHA (merge-pr)
 #   GATE_PR_TARGET_DIR=<dir>  reuse a cargo target dir across runs (faster; the default is a
 #                             fresh target inside the throwaway worktree, i.e. a cold build)
 #   GATE_PR_NO_COMMENT=1      print the result but don't post it
@@ -18,6 +19,10 @@ esac
 
 head="$(gh pr view "$n" --json headRefOid --jq .headRefOid)"
 [[ "$head" =~ ^[0-9a-f]{40}$ ]] || { echo "could not read the head SHA of PR #$n" >&2; exit 1; }
+expect="${3:-}"
+if [[ -n "$expect" && "$head" != "$expect" ]]; then
+  echo "gate-pr: PR #$n head is $head, not the expected $expect: not run" >&2; exit 1
+fi
 git fetch --quiet origin "pull/$n/head"
 fetched="$(git rev-parse FETCH_HEAD)"
 [[ "$fetched" == "$head" ]] || { echo "fetched $fetched but PR #$n head is $head; retry" >&2; exit 1; }

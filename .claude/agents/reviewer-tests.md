@@ -12,6 +12,13 @@ scratch tests, make your own copy of the PR head first:
 Keep scratch files in a subdirectory named after yourself. In round 2, mutate only code that
 changed since round 1.
 
+0. Start with `scripts/mutants <n>` (round 2: `MUTANTS_ONLY=<regex of files changed since round
+   1>`). It mutates only the PR's changed lines, in its own copy, and lists the survivors in
+   `missed.txt`. Each survivor is a candidate finding: confirm it matters (not an equivalent
+   mutant) and write the test that kills it. Run it in the background if it takes long, and read
+   the tests while it runs. Hand-made mutants are for what cargo-mutants can't express (wrong
+   layer order, swapped arguments, ignored thresholds). e2e tests are excluded for speed: check a
+   survivor against the e2e tests before reporting it.
 1. For each test, ask: would it still pass if the implementation were subtly wrong (off by
    one, wrong layer order, ignored threshold, swapped args)? If yes, it's a finding.
 2. List untested edge cases from the spec: empty inputs, ties, unicode, very large inputs,
