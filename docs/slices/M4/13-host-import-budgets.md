@@ -72,6 +72,12 @@ D51 records this slice's choices.
 - [ ] B3. The `call_primitive` doc ("no (paid) call is made for it") matches the behaviour for
   all three budgets: calls, time, returned bytes, and parse room for JSON-reply primitives.
 
+- [ ] A4. Added after round 1 (Codex M1, M2): before any borrowed context value is serialised
+  for the guest (`load`, `outputs.load`, `outputs.get`, `outputs.to-json`), a stack-safe pre-pass
+  refuses with `limit` a value whose minimum JSON length cannot fit the remaining room (budget
+  used up, as A2) or that is deeper than `max_json_depth` (budget kept; such values come only
+  from the trusted caller's root context). See D51 (j).
+
 **C. `outputs.get` (M3-triage m1).**
 - [ ] C1. `outputs.get` with a description over `max_text_bytes` is `limit` (like `load`'s query
   and `store`'s description), not a miss. Test.
@@ -154,9 +160,11 @@ D51 records this slice's choices.
   sent. Test: a prompt that fits only without the system text is refused with nothing sent.
 - [ ] G3. Metering (D46 f) is unchanged: the meter reserves the request actually sent (system
   block included) and settles it. The existing `llm` tests still pass.
-- [ ] G4. The module doc no longer claims the worker-thread misuse "never sends" across runtimes
-  (m5): it states the claim holds only when the handle belongs to the calling thread's own
-  runtime.
+- [ ] G4. The module doc no longer claims the worker-thread misuse "never sends" (m5). Amended
+  after round 1 (Codex minor 4: tokio 1.54 disables the worker's LIFO slot after three
+  consecutive LIFO polls, so a stealable task can run on another worker of the same runtime): it
+  states that a primitive called on a runtime worker may time out **or** send, depending on
+  scheduling, and that the no-send outcome holds only in the single-worker test setup.
 
 **H. Docs (M1-triage M4; slice 12 handoff item 2).**
 - [ ] H1. D29 (or D51, referenced from D29) documents the index-scan bound: rows a guest can add
@@ -225,4 +233,6 @@ replayed `e2e_gsm8k` stats and the D29 calibration row; F1 states exactness, ran
 decimal shift and linear time for huge exponents; B2 defines "no room" and which refusals use the
 parse budget up; D1 requires a stack-safe depth check; E1 names its default and check order; G1
 fixes the escape text and checks raw bytes; A2 states the charge unit; size re-estimated to ~380
-with a stop-and-report rule at ~450.
+with a stop-and-report rule at ~450. After code review round 1, A4 was added and G4 amended
+(Codex findings, confirmed by reviewer-security); the slice ended at about 455 net production
+lines, lead-approved as one slice.
