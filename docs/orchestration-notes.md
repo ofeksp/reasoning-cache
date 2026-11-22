@@ -158,3 +158,15 @@ the orchestration. Sources for that review:
   the catch-all classified; all four round-2 reviewers caught it independently. Polling the PR
   head SHA is a poor signal for a resumed implementer that pushes before its gate finishes; its
   completion notification is the reliable one.
+- M4/09 (implementer): the Lima VM `ebpf` made the first Linux evidence possible during the
+  Actions outage. Its first run of `main` found three test failures (isolation tests: gcc's
+  `collect2` could not find `ld` on the fixed `PATH`; the memory-limit test: aarch64 rustc
+  aborts with "LLVM ERROR: out of memory" instead of E0080) and a umask problem (Ubuntu's
+  `umask 002` makes tempdirs and rustup installs group writable) that macOS never shows.
+  `scripts/gate-linux <sha> test` is the repeatable form.
+- M4/09 (review round 1): the first `scripts/gate-linux` shared one guest checkout with no
+  lock, so a concurrent run could switch the tree mid-gate and PASS a SHA it never tested, and
+  it would `git init` + `clean -ffd` any existing directory it was pointed at. Fixed: `flock`
+  in the guest across checkout, gate and a post-gate HEAD/clean re-check; only a checkout it
+  created (or explicitly adopted) is reused; the VM is not stopped while another run holds the
+  lock.

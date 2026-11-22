@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
 
+use super::{private_dir_all, private_tempdir};
 use crate::function_build::{BuildJob, Builder, TARGET_LOCK, build_function_with};
 use crate::{FunctionBuildConfig, HostError, SourceGate};
 
@@ -95,7 +96,7 @@ struct Setup {
 }
 
 fn setup() -> Setup {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let base = dir.path().canonicalize().unwrap();
     let cache = base.join("cache");
     let mut config = FunctionBuildConfig::new(&cache);
@@ -163,7 +164,7 @@ fn per_source_target_is_removed_on_failure() {
 fn leftover_per_source_targets_are_removed_by_the_next_build() {
     let s = setup();
     let leftover = digest_dir(&s.root, &source(9));
-    std::fs::create_dir_all(leftover.join("release/deps")).unwrap();
+    private_dir_all(&leftover.join("release/deps"));
     std::fs::write(leftover.join("release/deps/libplanted.rlib"), "x").unwrap();
     std::fs::write(s.root.join("fn-stray-file"), "x").unwrap();
     // A `fn-*` symlink is unlinked, never followed.
@@ -171,7 +172,7 @@ fn leftover_per_source_targets_are_removed_by_the_next_build() {
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::write(outside.join("keep"), "x").unwrap();
     std::os::unix::fs::symlink(&outside, s.root.join("fn-link")).unwrap();
-    std::fs::create_dir_all(s.root.join("other")).unwrap();
+    private_dir_all(&s.root.join("other"));
     let b = Recording::new(Outcome::Ok);
     build(&s, &source(1), &b).unwrap();
     let seen = b.seen.into_inner();
