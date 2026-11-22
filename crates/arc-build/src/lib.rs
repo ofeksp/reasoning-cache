@@ -24,10 +24,17 @@
 //! J judges every candidate that passes the checks (its critiques are feedback), and the
 //! accepted function is registered in the library (D41).
 //!
+//! **Cost cap** (D43): every B and J call of one build is metered against one shared
+//! [`BuildBudget`] with cap [`BuilderConfig::max_build_cost`], on top of the budget guard. A
+//! call whose maximum cost at the bundled prices does not fit in what is left is not sent
+//! ([`CostCapError`]); a reply is charged its actual cost, a failed or dropped call its
+//! estimate. `implement` also removes the components of the failed candidates it built.
+//!
 //! The pipeline is async; it calls the sync `arc-host` through `spawn_blocking` (D25, D37).
 
 pub mod artifacts;
 pub mod config;
+pub mod cost;
 mod error;
 pub mod implement;
 pub mod judge;
@@ -42,6 +49,7 @@ pub use artifacts::{
     ToolDescription,
 };
 pub use config::{BuilderConfig, ConfigError, Granularity};
+pub use cost::{BuildBudget, BuildBudgetError, CostCapError};
 pub use error::{Phase, PhaseError};
 pub use implement::{Candidate, Feedback, HostEnv, HostFault, ImplementError, Stage};
 pub use judge::{CandidateRun, Judge, MAX_CRITIQUES, Reference, Verdict};

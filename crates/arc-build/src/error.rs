@@ -4,6 +4,8 @@ use std::fmt;
 
 use arc_llm::LlmError;
 
+use crate::cost::CostCapError;
+
 /// One of the four analysis phases of §2.2.1, or the judge J of Phase 5 (D38).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Phase {
@@ -51,6 +53,16 @@ pub enum PhaseError {
         /// The client error.
         #[source]
         source: LlmError,
+    },
+    /// The build budget refused the call; nothing was sent (D43). Distinct from the budget
+    /// guard's refusals, which come back as [`PhaseError::Llm`].
+    #[error("{phase}: {source}")]
+    CostCap {
+        /// The phase.
+        phase: Phase,
+        /// The refusal.
+        #[source]
+        source: CostCapError,
     },
     /// The request could not be built from the role's config.
     #[error("{phase}: building the request: {source}")]

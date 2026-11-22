@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::{BuilderConfig, ConfigError};
+use crate::cost::BuildBudget;
 use crate::error::{Phase, PhaseError};
 use crate::phases::{Asker, check_len};
 use crate::{prompts, validate};
@@ -71,18 +72,35 @@ struct VerdictReply {
 }
 
 /// Runs the judge committee. Every call goes through the shared [`LlmClient`] with
-/// `Role::Judge` and that role's config, so the budget guard covers all of them.
+/// `Role::Judge` and that role's config, so the budget guard covers all of them, and each is
+/// metered against the build's `budget` (D43).
 #[derive(Debug, Clone)]
 pub struct Judge {
     client: Arc<LlmClient>,
     config: BuilderConfig,
+    budget: Arc<BuildBudget>,
 }
 
 impl Judge {
-    /// A judge over `client`; fails if `config` is invalid ([`BuilderConfig::validate`]).
-    pub fn new(client: Arc<LlmClient>, config: BuilderConfig) -> Result<Self, ConfigError> {
+    /// A judge over `client` whose calls are metered against `budget` (the build's one budget:
+    /// [`crate::Builder::implement`] requires the builder's); fails if `config` is invalid
+    /// ([`BuilderConfig::validate`]).
+    pub fn new(
+        client: Arc<LlmClient>,
+        config: BuilderConfig,
+        budget: Arc<BuildBudget>,
+    ) -> Result<Self, ConfigError> {
         config.validate()?;
-        Ok(Self { client, config })
+        Ok(Self {
+            client,
+            config,
+            budget,
+        })
+    }
+
+    /// The build budget its calls are metered against.
+    pub fn budget(&self) -> &Arc<BuildBudget> {
+        &self.budget
     }
 
     /// The committee's verdict on `run` against `reference`. The case is checked against its
@@ -109,7 +127,8 @@ impl Judge {
                     "expected_answer": reference.expected_answer,
                 },
             });
-            let asker = Asker::new(&self.client, &self.config, Role::Judge, phase);
+            let (client, budget) = (&self.client, &self.budget);
+            let asker = Asker::new(client, &self.config, budget, Role::Judge, phase);
             let system = prompts::judge_system();
             let critiques = asker.ask(system, &data, |v| self.check_verdict(v)).await?;
             if !critiques.is_empty() {
