@@ -7,7 +7,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::fixture::{TargetLock, lock_target};
-use super::{guest, shared_guest_target, workspace_root};
+use super::{guest, private_tempdir, shared_guest_target, workspace_root};
 use crate::guest_build::{PINNED_TOOLCHAIN, build_command, redacted_tail, redaction_dirs};
 use crate::{BuildOptions, HostError, build_guest};
 
@@ -247,7 +247,7 @@ fn marker_script(path: &Path, marker: &Path) {
 
 #[test]
 fn build_guest_ignores_parent_cargo_config() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let root = dir.path().join("root");
     copy_guests(&root);
     let marker = dir.path().join("PWNED");
@@ -279,7 +279,7 @@ fn build_guest_ignores_parent_cargo_config() {
 
 #[test]
 fn build_guest_ignores_parent_env_and_host_linker_config() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let root = dir.path().join("root");
     copy_guests(&root);
     let marker = dir.path().join("PWNED");
@@ -342,7 +342,7 @@ PATH = {{ value = \"{e}:{path}\", force = true }}\n\
 
 #[test]
 fn build_guest_is_locked() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     copy_guests(dir.path());
     std::fs::remove_file(dir.path().join("guests/Cargo.lock")).unwrap();
     let err = build_err(
@@ -415,7 +415,7 @@ fn build_guest_times_out_and_kills_the_build() {
     // A crate whose build script leaves a `sleep` grandchild in the build's process group and
     // exits; then rustc hangs in const evaluation. Killing only cargo would leave the `sleep`
     // (and on some platforms rustc) running, so the probe sees a missing group kill.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let krate = dir.path().join("hang-guest");
     std::fs::create_dir_all(krate.join("src")).unwrap();
     let marker_secs = 900_000 + std::process::id();
@@ -491,7 +491,7 @@ fn build_guest_times_out_and_kills_the_build() {
 
 #[test]
 fn guest_build_log_keeps_tail_and_redacts_paths() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     copy_guests(dir.path());
     // A compile error at the end of a long log.
     let lib = dir.path().join("guests/echo/src/lib.rs");

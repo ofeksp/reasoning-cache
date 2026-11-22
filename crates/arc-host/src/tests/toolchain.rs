@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-use super::engine;
 use super::function::real_cargo_home;
+use super::{engine, private_tempdir, write_private};
 use crate::function_build::{FunctionBuildConfig, build_function_with_config, function_command};
 use crate::guest_build::PINNED_TOOLCHAIN;
 use crate::toolchain::{
@@ -20,10 +20,9 @@ use crate::{CacheModule, HostError, SourceGate};
 
 const ECHO: &str = "pub fn run() -> Result<(), String> {\n    arc_guest::narrate(\"echo\").map_err(|e| e.to_string())\n}\n";
 
-/// Writes an executable `#!/bin/sh` script.
+/// Writes an executable `#!/bin/sh` script (missing parents `0700`, whatever the umask).
 fn script(path: &Path, body: &str) {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
+    write_private(path, format!("#!/bin/sh\n{body}"));
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
@@ -118,15 +117,13 @@ fn fake_sysroot(dir: &Path, rustc_release: &str, cargo_release: &str, wasm: bool
         &dir.join(format!("lib/rustlib/{host}/bin/gcc-ld/ld.lld")),
         "exit 1\n",
     );
-    std::fs::write(dir.join("lib/librustc_driver-0.dylib"), "").unwrap();
+    write_private(&dir.join("lib/librustc_driver-0.dylib"), "");
     let host_lib = dir.join(format!("lib/rustlib/{host}/lib"));
-    std::fs::create_dir_all(&host_lib).unwrap();
-    std::fs::write(host_lib.join("libstd-0.rlib"), "").unwrap();
+    write_private(&host_lib.join("libstd-0.rlib"), "");
     if wasm {
         let lib = dir.join("lib/rustlib/wasm32-wasip2/lib");
-        std::fs::create_dir_all(lib.join("self-contained")).unwrap();
-        std::fs::write(lib.join("libstd-0123456789abcdef.rlib"), "").unwrap();
-        std::fs::write(lib.join("self-contained/crt1.o"), "").unwrap();
+        write_private(&lib.join("libstd-0123456789abcdef.rlib"), "");
+        write_private(&lib.join("self-contained/crt1.o"), "");
     }
     dir.canonicalize().unwrap()
 }
@@ -136,7 +133,7 @@ fn fake_sysroot(dir: &Path, rustc_release: &str, cargo_release: &str, wasm: bool
 /// injected `PATH` neither run nor change the result.
 #[test]
 fn resolution_ignores_planted_path_tools() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let marker = dir.path().join("PWNED");
     let evil = dir.path().join("evil-bin");
     plant_tools(&evil, &marker);
@@ -170,7 +167,7 @@ fn resolution_uses_rustup_home_then_home() {
     let sysroot = real_sysroot();
     // sysroot = <rustup home>/toolchains/<name>
     let rustup_home = sysroot.parent().unwrap().parent().unwrap().to_owned();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let tc = Toolchain::resolve_with(lookup(vec![
         ("RUSTUP_HOME", rustup_home.clone().into()),
         ("HOME", dir.path().into()),
@@ -197,7 +194,7 @@ fn resolution_uses_rustup_home_then_home() {
 /// A failure is not kept.
 #[test]
 fn default_resolution_happens_once() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let marker = dir.path().join("PWNED");
     let rustup = dir.path().join("rustup");
     let name = format!("{PINNED_TOOLCHAIN}-{}", host_triple());
@@ -251,7 +248,7 @@ fn default_resolution_happens_once() {
 /// explicit sysroot.
 #[test]
 fn resolution_checks_the_found_toolchain() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let rustup_home = dir.path().join("rustup");
     let name = format!("{PINNED_TOOLCHAIN}-{}", host_triple());
     let sysroot = rustup_home.join("toolchains").join(name);
@@ -273,7 +270,7 @@ fn explicit_sysroot_gets_the_same_checks() {
     assert_eq!(tc.sysroot(), real_sysroot());
     assert_eq!(tc.cc_dir(), system_cc_dir());
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let fake = |name: &str, rustc: &str, cargo: &str, wasm: bool| {
         fake_sysroot(&dir.path().join(name), rustc, cargo, wasm)
     };
@@ -310,7 +307,7 @@ fn explicit_sysroot_gets_the_same_checks() {
 /// entries included), `wasm-component-ld`, the `cc` directory and `cc`.
 #[test]
 fn writable_toolchain_paths_are_refused() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let s = fake_sysroot(
         &dir.path().join("ok"),
         PINNED_TOOLCHAIN,
@@ -351,7 +348,7 @@ fn writable_toolchain_paths_are_refused() {
         for bad in [mode | 0o020, mode | 0o002] {
             chmod(&path, bad);
             match Toolchain::from_parts(&s, &cc) {
-                Err(ToolchainError::Writable(p)) => assert_eq!(p, path, "{rel}"),
+                Err(ToolchainError::Writable { path: p, .. }) => assert_eq!(p, path, "{rel}"),
                 other => panic!("{rel} {bad:o}: expected Writable, got {other:?}"),
             }
         }
@@ -360,7 +357,7 @@ fn writable_toolchain_paths_are_refused() {
     for path in [cc.clone(), cc.join("cc")] {
         chmod(&path, 0o777);
         match Toolchain::from_parts(&s, &cc) {
-            Err(ToolchainError::Writable(p)) => assert_eq!(p, path),
+            Err(ToolchainError::Writable { path: p, .. }) => assert_eq!(p, path),
             other => panic!("{}: expected Writable, got {other:?}", path.display()),
         }
         chmod(&path, 0o755);
@@ -368,11 +365,52 @@ fn writable_toolchain_paths_are_refused() {
     Toolchain::from_parts(&s, &cc).unwrap();
 }
 
+/// The refusal of a group-writable toolchain (what `umask 002`, Ubuntu's default, makes of a
+/// rustup install) names the offending path and tells the operator the fix: `chmod -R` on the
+/// sysroot for a path below it, a plain `chmod` on a `cc` path. The check itself still refuses.
+#[test]
+fn writable_refusal_names_the_path_and_the_fix() {
+    let dir = private_tempdir();
+    let s = fake_sysroot(
+        &dir.path().join("sys"),
+        PINNED_TOOLCHAIN,
+        PINNED_TOOLCHAIN,
+        true,
+    );
+    let cc = dir.path().join("cc-bin");
+    script(&cc.join("cc"), "exit 1\n");
+    let cc = cc.canonicalize().unwrap();
+    Toolchain::from_parts(&s, &cc).unwrap();
+    let lib = s.join("lib");
+    chmod(&lib, 0o775);
+    let err = Toolchain::from_parts(&s, &cc).unwrap_err();
+    assert!(
+        matches!(&err, ToolchainError::Writable { path, .. } if *path == lib),
+        "{err:?}"
+    );
+    let text = err.to_string();
+    assert!(text.contains(&lib.display().to_string()), "{text}");
+    assert!(
+        text.contains(&format!("chmod -R g-w,o-w '{}'", s.display())),
+        "{text}"
+    );
+    assert!(text.contains("umask 002"), "{text}");
+    chmod(&lib, 0o755);
+
+    chmod(&cc.join("cc"), 0o775);
+    let text = Toolchain::from_parts(&s, &cc).unwrap_err().to_string();
+    assert!(
+        text.contains(&format!("chmod g-w,o-w '{}'", cc.join("cc").display())),
+        "{text}"
+    );
+    assert!(!text.contains("chmod -R"), "{text}");
+}
+
 /// A symlink below the sysroot is checked at its target but never descended into: a loop
 /// neither overflows the stack nor passes a writable target.
 #[test]
 fn symlinks_in_the_toolchain_are_checked_not_followed() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let s = fake_sysroot(
         &dir.path().join("sys"),
         PINNED_TOOLCHAIN,
@@ -390,7 +428,7 @@ fn symlinks_in_the_toolchain_are_checked_not_followed() {
     let link = s.join("lib/rustlib/open");
     std::os::unix::fs::symlink(&open, &link).unwrap();
     match Toolchain::from_parts(&s, &cc) {
-        Err(ToolchainError::Writable(p)) => assert_eq!(p, link),
+        Err(ToolchainError::Writable { path: p, .. }) => assert_eq!(p, link),
         other => panic!("expected Writable, got {other:?}"),
     }
 }
@@ -400,9 +438,9 @@ fn symlinks_in_the_toolchain_are_checked_not_followed() {
 #[test]
 fn trusted_checks_the_effective_user() {
     use std::os::unix::fs::MetadataExt as _;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let file = dir.path().join("f");
-    std::fs::write(&file, "").unwrap();
+    write_private(&file, "");
     let uid = std::fs::metadata(&file).unwrap().uid();
     trusted_as(&file, uid).unwrap();
     match trusted_as(&file, uid + 1) {
@@ -417,7 +455,7 @@ fn trusted_checks_the_effective_user() {
 /// used; with two candidates, none is.
 #[test]
 fn resolution_falls_back_to_the_only_pinned_toolchain() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let rustup = dir.path().join("rustup");
     std::fs::create_dir_all(rustup.join("toolchains")).unwrap();
     let link = |name: &str| {
@@ -441,7 +479,7 @@ fn resolution_falls_back_to_the_only_pinned_toolchain() {
 /// `cc` is the first fixed directory with an **executable** `cc`.
 #[test]
 fn cc_must_be_executable() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let (a, b) = (dir.path().join("a"), dir.path().join("b"));
     std::fs::create_dir_all(&a).unwrap();
     std::fs::write(a.join("cc"), "not executable").unwrap();
@@ -467,7 +505,7 @@ fn foreign_owner_is_refused() {
 /// `\`) unchanged is refused before anything runs.
 #[test]
 fn unusable_paths_are_refused() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let cc = dir.path().join("cc-bin");
     script(&cc.join("cc"), "exit 1\n");
     for name in ["a:b", "a\"b", "a\\b"] {
@@ -612,7 +650,7 @@ fn planted_env_child() {
 fn planted_operator_env_never_reaches_the_build() {
     let _heavy = super::heavy_lock();
     let real = Toolchain::resolve().unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let root = dir.path().canonicalize().unwrap();
     let marker = root.join("PWNED");
     let evil_bin = root.join("evil-bin");
@@ -667,7 +705,7 @@ fn planted_operator_env_never_reaches_the_build() {
 /// written.
 #[test]
 fn failed_resolution_is_a_typed_build_error() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let cache = dir.path().join("cache");
     let mut broken = FunctionBuildConfig::new(&cache);
     broken.toolchain = Err(ToolchainError::NoRustupHome);

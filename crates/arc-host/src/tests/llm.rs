@@ -22,6 +22,7 @@ use tempfile::TempDir;
 use tokio::runtime::Runtime;
 
 use super::invoke::{DIM, module, outputs};
+use super::private_tempdir;
 use crate::llm::map_error;
 use crate::{
     CALL_GRACE, Executor, FunctionRegistry, HostConfig, LlmPrimitives, LlmPrimitivesConfig,
@@ -245,7 +246,7 @@ fn llm_role_is_configurable_per_primitive() {
 #[test]
 fn llm_guard_refusal_is_budget_with_zero_transport_calls() {
     let rt = runtime();
-    let dir = TempDir::new().unwrap();
+    let dir = private_tempdir();
     let fake = Arc::new(FakeTransport::new());
     fake.push_raw(reply("never sent"));
     let p = paid(&rt, &fake, &dir, 0);
@@ -263,7 +264,7 @@ fn llm_stopped_run_is_budget() {
     // A reply from a model missing from the price table is `Flagged`, which latches the run's
     // stop (D34); the next call is `RunStopped` without reaching the transport.
     let rt = runtime();
-    let dir = TempDir::new().unwrap();
+    let dir = private_tempdir();
     let fake = Arc::new(FakeTransport::new());
     let unpriced = json!([{"type": "text", "text": "4"}]);
     fake.push_raw(body("claude-mystery-1", "end_turn", &unpriced));
@@ -284,7 +285,7 @@ fn llm_stopped_run_is_budget() {
 #[test]
 fn llm_paid_reply_goes_through_the_guard() {
     let rt = runtime();
-    let dir = TempDir::new().unwrap();
+    let dir = private_tempdir();
     let fake = Arc::new(FakeTransport::new());
     fake.push_raw(reply("paid answer"));
     let p = paid(&rt, &fake, &dir, 100_000_000);
@@ -311,7 +312,7 @@ fn run_guest(prims: LlmPrimitives, ops: &Value) -> Value {
 #[test]
 fn llm_guest_sees_budget_on_a_guard_refusal() {
     let rt = runtime();
-    let dir = TempDir::new().unwrap();
+    let dir = private_tempdir();
     let fake = Arc::new(FakeTransport::new());
     let r = run_guest(paid(&rt, &fake, &dir, 0), &json!([{"lm": "hi"}]));
     assert_eq!(r["result 0"], json!({"err": "llm", "msg": "budget"}));
@@ -588,7 +589,7 @@ fn llm_on_a_runtime_worker_returns_within_a_bound() {
 fn llm_paid_timeout_keeps_the_reservation_open() {
     // D29/D34: a cancelled paid call stays reserved at its estimate (conservative).
     let rt = runtime();
-    let dir = TempDir::new().unwrap();
+    let dir = private_tempdir();
     let fake = Arc::new(FakeTransport::new().with_delay(Duration::from_secs(30)));
     fake.push_raw(reply("paid answer"));
     let mut config = LlmPrimitivesConfig::default();

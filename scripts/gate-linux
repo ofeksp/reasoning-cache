@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# Run `scripts/gate <level>` on Linux for one exact commit, in a Lima VM. This is the Linux
+# evidence for slices with Linux-only code while GitHub Actions is down (docs/ORCHESTRATION.md,
+# Gates). The VM is aarch64 while CI is x86_64: an arch-specific difference can still slip
+# through.
+#
+# Usage: scripts/gate-linux [<ref>] [fast|test|full]   (defaults: HEAD, test; `live` is refused)
+#   LIMA_INSTANCE=<name>        Lima instance (default: ebpf)
+#   GATE_LINUX_CHECKOUT=<dir>   checkout on the guest's native disk (default:
+#                               ~/src/reasoning-cache; never a virtiofs/9p/fuse mount). Local
+#                               changes are discarded there, and only there.
+#   GATE_LINUX_UMASK=<octal>    umask the gate runs under (default: 022; 002 is Ubuntu's default)
+#
+# What it does: resolves <ref> to a full SHA on the host; bundles that commit (`git bundle`, from a
+# throwaway repository borrowing this one's objects, so no ref is written here); copies the bundle
+# into the guest's /tmp; fetches it into the guest checkout (created with `git init` if missing),
+# checks out the SHA detached, removes untracked files (ignored ones such as `target/` stay) and
+# verifies HEAD; then runs `scripts/gate <level>` there with the guest's `~/.cargo/env`. The last
+# line is `gate-linux: PASS|FAIL <level> <full sha> linux/<arch>`; the exit status is the gate's.
+# The VM is started only if it was stopped, and then stopped again on exit (also on failure or
+# interrupt). Nothing in the guest is touched besides the checkout and the bundle file.
+set -euo pipefail
+
+usage() { sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p;}' "$0"; }
+
+case "${1:-}" in -h|--help) usage; exit 0 ;; esac
+ref=HEAD level=test
+if (( $# == 1 )) && [[ "$1" =~ ^(fast|test|full|live|docs)$ ]]; then
+  level="$1"
+elif (( $# >= 1 )); then
+  ref="$1" level="${2:-test}"
+fi
+(( $# <= 2 )) || { usage >&2; exit 64; }
+case "$level" in fast|test|full) ;; *)
+  echo "level must be fast, test or full (never live): $level" >&2; exit 64 ;;
+esac
+
+inst="${LIMA_INSTANCE:-ebpf}"
+checkout="${GATE_LINUX_CHECKOUT:-~/src/reasoning-cache}"
+mask="${GATE_LINUX_UMASK:-022}"
+[[ "$inst" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "bad LIMA_INSTANCE: $inst" >&2; exit 64; }
+[[ "$mask" =~ ^0?[0-7]{3}$ ]] || { echo "bad GATE_LINUX_UMASK: $mask" >&2; exit 64; }
+[[ "$checkout" =~ ^(~/|/)[A-Za-z0-9._/-]+$ && "$checkout" != *..* ]] ||
+  { echo "bad GATE_LINUX_CHECKOUT (absolute or ~/, no ..): $checkout" >&2; exit 64; }
+
+sha="$(git rev-parse --verify --quiet "$ref^{commit}")" || { echo "unknown ref: $ref" >&2; exit 64; }
+[[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "could not resolve $ref to a full SHA" >&2; exit 1; }
+
+command -v limactl >/dev/null || { echo "missing tool: limactl" >&2; exit 127; }
+status="$(limactl list --format '{{.Status}}' "$inst" 2>/dev/null)" ||
+  { echo "no Lima instance named $inst" >&2; exit 1; }
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/gate-linux.XXXXXX")"
+guest_bundle="/tmp/gate-linux-$sha.$$.bundle"
+started="" copied=""
+cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM HUP
+  rm -rf "$tmp"
+  if [[ -n "$copied" ]]; then
+    limactl shell --workdir / "$inst" -- rm -f "$guest_bundle" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$started" ]]; then
+    echo "gate-linux: stopping $inst (it was stopped before this run)" >&2
+    limactl stop "$inst" >/dev/null 2>&1 || echo "gate-linux: could not stop $inst" >&2
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+case "$status" in
+  Running) ;;
+  Stopped)
+    echo "gate-linux: starting $inst" >&2
+    started=1
+    limactl start "$inst" >/dev/null ;;
+  *) echo "Lima instance $inst is $status (expected Running or Stopped)" >&2; exit 1 ;;
+esac
+
+bare="$tmp/objects.git"
+git init --quiet --bare "$bare"
+printf '%s/objects\n' "$(git rev-parse --path-format=absolute --git-common-dir)" \
+  >"$bare/objects/info/alternates"
+git -C "$bare" update-ref refs/heads/gate-linux "$sha"
+git -C "$bare" bundle create --quiet "$tmp/gate-linux.bundle" refs/heads/gate-linux
+copied=1
+limactl copy "$tmp/gate-linux.bundle" "$inst:$guest_bundle" >/dev/null
+
+# Runs in the guest: $1 sha, $2 level, $3 umask, $4 checkout, $5 bundle. Its last line is the
+# architecture; its exit status is the gate's (or 90+ for a setup failure).
+# shellcheck disable=SC2016 # expanded by the guest shell
+guest='
+set -uo pipefail
+sha="$1" level="$2" mask="$3" dir="$4" bundle="$5"
+case "$dir" in "~/"*) dir="$HOME/${dir#\~/}" ;; esac
+probe="$dir"
+while [ ! -e "$probe" ]; do probe="$(dirname "$probe")"; done
+fstype="$(stat -f -c %T "$probe")" || exit 91
+case "$fstype" in
+  virtiofs|fuse*|9p|v9fs|nfs*|smb*|cifs) echo "gate-linux: $dir is on $fstype, not the guest disk" >&2; exit 92 ;;
+esac
+. "$HOME/.cargo/env" || exit 93
+if [ ! -d "$dir/.git" ]; then
+  mkdir -p "$dir" && git init --quiet "$dir" || exit 94
+fi
+cd "$dir" || exit 94
+git fetch --quiet "$bundle" refs/heads/gate-linux || exit 95
+[ "$(git rev-parse FETCH_HEAD)" = "$sha" ] || { echo "gate-linux: bundle is not $sha" >&2; exit 96; }
+git checkout --quiet --force --detach "$sha" || exit 97
+git clean --quiet -ffd || exit 97
+head="$(git rev-parse HEAD)"
+[ "$head" = "$sha" ] || { echo "gate-linux: checked out $head, expected $sha" >&2; exit 98; }
+[ -z "$(git status --porcelain)" ] || { echo "gate-linux: checkout is not clean" >&2; exit 98; }
+umask "$mask"
+echo "gate-linux: scripts/gate $level at $head in $dir, umask $(umask), $(rustc -V)"
+scripts/gate "$level" </dev/null
+rc=$?
+echo "arch=$(uname -m)"
+exit "$rc"
+'
+
+log="$tmp/guest.log"
+echo "gate-linux: $inst, $sha, level $level, umask $mask" >&2
+set +e
+limactl shell --workdir / "$inst" -- bash -c "$guest" gate-linux "$sha" "$level" "$mask" \
+  "$checkout" "$guest_bundle" 2>&1 | tee "$log"
+rc=${PIPESTATUS[0]}
+set -e
+arch="$(sed -n 's/^arch=//p' "$log" | tail -n 1)"
+result=PASS
+(( rc == 0 )) || result=FAIL
+echo "gate-linux: $result $level $sha linux/${arch:-unknown} (umask $mask, exit $rc)"
+exit "$rc"

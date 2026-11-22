@@ -85,12 +85,50 @@ pub enum ToolchainError {
     /// The sysroot has no `wasm32-wasip2` standard library. Embeds the sysroot.
     #[error("toolchain {} lacks the wasm32-wasip2 standard library", .0.display())]
     MissingTarget(PathBuf),
-    /// A checked toolchain or `cc` path is group or world writable. Embeds the path.
-    #[error("{} is group or world writable", .0.display())]
-    Writable(PathBuf),
+    /// A checked toolchain or `cc` path is group or world writable (a rustup install made
+    /// under `umask 002`, Ubuntu's default, is). The message names the path and the fix.
+    #[error(
+        "{} is group or world writable, so the toolchain is refused; remove group and world \
+         write access, e.g. `{}` (a toolchain installed under umask 002, Ubuntu's default, is \
+         group writable)",
+        path.display(),
+        chmod_fix(path, sysroot.as_deref())
+    )]
+    Writable {
+        /// The offending path.
+        path: PathBuf,
+        /// The sysroot, if `path` belongs to it (the fix is then recursive on the sysroot).
+        sysroot: Option<PathBuf>,
+    },
     /// A checked toolchain or `cc` path is owned by a user other than this one or root.
-    #[error("{} is owned by another user", .0.display())]
+    #[error(
+        "{} is owned by another user; install the toolchain as this user (or root), or `chown` \
+         it to this user if you trust its contents",
+        .0.display()
+    )]
     ForeignOwner(PathBuf),
+}
+
+impl ToolchainError {
+    /// A [`Self::Writable`] for a path of `sysroot` names the sysroot in its fix.
+    fn of_sysroot(self, sysroot: &Path) -> Self {
+        match self {
+            Self::Writable { path, .. } => Self::Writable {
+                path,
+                sysroot: Some(sysroot.to_owned()),
+            },
+            other => other,
+        }
+    }
+}
+
+/// The command that removes group and world write access: recursive on the sysroot if the
+/// path belongs to it, else on the path alone.
+fn chmod_fix(path: &Path, sysroot: Option<&Path>) -> String {
+    match sysroot {
+        Some(root) => format!("chmod -R g-w,o-w '{}'", root.display()),
+        None => format!("chmod g-w,o-w '{}'", path.display()),
+    }
 }
 
 /// A checked, pinned toolchain (D40). Build it with [`Toolchain::resolve`],
@@ -159,6 +197,11 @@ impl Toolchain {
     }
 
     /// Checks `sysroot` with `cc_dir` (given by the operator) as the C compiler's directory.
+    ///
+    /// `cc_dir` is the build's whole `PATH` besides the toolchain's `bin` (D40), so it must
+    /// also provide whatever the compiler driver looks up there: gcc finds `ld` through `PATH`
+    /// unless its own libexec directory has one. A missing linker fails the build with the
+    /// linker's error; the `PATH` is never widened.
     pub fn from_parts(sysroot: &Path, cc_dir: &Path) -> Result<Self, ToolchainError> {
         let sysroot = canonical(sysroot)?;
         let cc_dir = canonical(cc_dir)?;
@@ -172,8 +215,12 @@ impl Toolchain {
             .map_err(|_| ToolchainError::UnusablePath(sysroot.clone()))?;
         let (cargo, rustc) = (bin.join("cargo"), bin.join("rustc"));
         let lib = sysroot.join("lib");
-        trusted_tree(&sysroot)?;
-        for path in [&cargo, &rustc, &cc_dir, &cc_dir.join("cc")] {
+        let of_sysroot = |e: ToolchainError| e.of_sysroot(&sysroot);
+        trusted_tree(&sysroot).map_err(of_sysroot)?;
+        for path in [&cargo, &rustc] {
+            trusted(path).map_err(of_sysroot)?;
+        }
+        for path in [&cc_dir, &cc_dir.join("cc")] {
             trusted(path)?;
         }
 
@@ -205,8 +252,7 @@ impl Toolchain {
             return Err(ToolchainError::MissingTarget(sysroot));
         }
         let wasm_linker = lib.join("rustlib").join(host).join("bin/wasm-component-ld");
-        trusted(&wasm_linker)?;
-        trusted(&wasm_linker)?;
+        trusted(&wasm_linker).map_err(of_sysroot)?;
         Ok(Self {
             sysroot,
             cargo,
@@ -332,7 +378,10 @@ pub(crate) fn trusted_as(path: &Path, euid: u32) -> Result<(), ToolchainError> {
     match owner_mode_problem(meta.uid(), meta.mode(), euid) {
         None => Ok(()),
         Some("owner") => Err(ToolchainError::ForeignOwner(path.to_owned())),
-        Some(_) => Err(ToolchainError::Writable(path.to_owned())),
+        Some(_) => Err(ToolchainError::Writable {
+            path: path.to_owned(),
+            sysroot: None,
+        }),
     }
 }
 

@@ -96,14 +96,25 @@ on this private repo, and every local run is on macOS.
   re-runs `scripts/gate-pr` itself before approving (manager, 2026-11-21). `scripts/next-decision` prints the next free
   D-number. `scripts/review-copy <n> <agent>` makes a throwaway copy of a PR head for a
   reviewer that edits files.
+- **Linux evidence without CI (M4/09):** `scripts/gate-linux <head-sha> test` runs
+  `scripts/gate test` on that exact SHA in the Lima VM `ebpf` (Ubuntu 24.04; `LIMA_INSTANCE`
+  overrides) and ends with `gate-linux: PASS|FAIL <level> <full sha> linux/<arch>`; paste that
+  line into the PR. It bundles the commit, checks it out detached in a checkout on the guest's
+  own disk (`~/src/reasoning-cache`), runs under `umask 022` (`GATE_LINUX_UMASK=002` for
+  Ubuntu's default), starts the VM only if it was stopped and then stops it again, and
+  refuses `live`. The VM is **aarch64** while CI is x86_64: an arch-specific difference can
+  still slip through. `scripts/gate-linux --help` has the details.
 
 **Temporary: CI unavailable (user, 2026-11-21).** GitHub Actions cannot start jobs until the
 monthly minutes reset or a budget is set. Until CI runs again, the PR's required gate
 (`full`, or `docs` for a docs-only PR) runs **locally on the exact PR head** with
 `scripts/gate-pr`, and the local evidence alone suffices: no approval-time CI run. The PR
 merges with `--match-head-commit`. Leads run it and report it in the approval request; the
-manager re-runs it or checks the evidence before approving. Approvals and reviews are
-unchanged. Remove this paragraph when CI works again.
+manager re-runs it or checks the evidence before approving. A slice with Linux-only code or
+tests (signals, rlimits, `/proc`, the sandbox) also needs `scripts/gate-linux <head-sha> test`
+on the same head, its result line in the PR (M4/09; aarch64 only, so an x86_64-specific
+difference waits for CI). Approvals and reviews are unchanged. Remove this paragraph when CI
+works again.
 
 **Hooks.** The Claude Code hooks block with exit 2, so the agent keeps working and sees the
 output.
