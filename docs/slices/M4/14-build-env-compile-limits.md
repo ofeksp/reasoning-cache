@@ -148,6 +148,19 @@ D40 are this project's).
   where it cannot measure at all it fails, or skips only on a platform named in the test with
   the reason.
 
+**J. Pre-existing `cargo-home` (Codex M3 on PR #98, via the 06b handoff; added by the manager).**
+- [ ] J1. `build_function` deletes and recreates `<work_dir>/cargo-home` only if the host created
+  it (an ownership marker the host writes when creating it, or an equivalent the implementer
+  picks and records in D55). A pre-existing `cargo-home` without that marker (e.g. `--store .`
+  in a project that has its own `.build/cargo-home`) is never deleted or modified: the build
+  fails with a typed error naming the path and saying what to do. A host-created one is still
+  recreated from scratch on every build (D35 (2) unchanged). Tests: an unmarked `cargo-home`
+  with a file in it survives a build attempt and gives the typed error; a marked one is
+  recreated; the marker cannot be a symlink planted to redirect the deletion.
+- [ ] J2. D55 lists any other directory under the work or target directory that the host
+  empties or deletes recursively (e.g. the shared target emptied over its cap) and whether it
+  needs the same protection.
+
 **I. Docs.**
 - [ ] I1. D55 (proposed) in `docs/ARCHITECTURE.md`; D29, D35/D40 and D52 (c) point at it where
   their text changes (D52 c: arc-host's by-path writes are closed or bounded by D55).
