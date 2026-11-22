@@ -85,7 +85,8 @@ run_test() {
   # Orchestration scripts and hooks, against fakes (no network, no gh, no models).
   local t
   for t in scripts/tests/*.test.sh .claude/hooks/*.test.sh; do
-    step "script test: $t"; "$t" >/dev/null || { echo "FAILED: $t (run it for details)" >&2; return 1; }
+    # Unset the GIT_DIR family a git hook exports, so tests never touch this repository.
+    step "script test: $t"; (unset $(git rev-parse --local-env-vars); "$t") >/dev/null || { echo "FAILED: $t (run it for details)" >&2; return 1; }
   done
 }
 

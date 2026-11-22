@@ -2,6 +2,9 @@
 # Tests for scripts/review-copy's expected-SHA check against a fake gh (scripts/tests/stub-gh).
 # Only the refusals are tested: they happen before any git call. Run: scripts/tests/review-copy.test.sh
 set -euo pipefail
+# A git hook (pre-push) exports GIT_DIR and friends; unset them so the throwaway repos below
+# never act on the real repository (its config, index or remote).
+unset $(git rev-parse --local-env-vars)
 here="$(cd "$(dirname "$0")" && pwd)"
 script="$here/../review-copy"
 bin="$(mktemp -d)"; export STUB_DIR TMPDIR; STUB_DIR="$(mktemp -d)"; TMPDIR="$(mktemp -d)"

@@ -13,6 +13,9 @@
 #
 # Usage: scripts/test-gate-linux   (exit 0 if every case passes)
 set -uo pipefail
+# A git hook (pre-push) exports GIT_DIR and friends; unset them so the throwaway repos below
+# never act on the real repository (its config, index or remote).
+unset $(git rev-parse --local-env-vars)
 
 gate_linux="$(cd "$(dirname "$0")" && pwd)/gate-linux"
 root="$(mktemp -d "${TMPDIR:-/tmp}/test-gate-linux.XXXXXX")"

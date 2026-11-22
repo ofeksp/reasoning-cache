@@ -2,6 +2,9 @@
 # Tests for scripts/codex-review with fake gh, codex and curl, in a throwaway git repo. Nothing
 # reaches the network or a model. Run: scripts/tests/codex-review.test.sh
 set -euo pipefail
+# A git hook (pre-push) exports GIT_DIR and friends; unset them so the throwaway repos below
+# never act on the real repository (its config, index or remote).
+unset $(git rev-parse --local-env-vars)
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(mktemp -d)"; bin="$root/bin"; mkdir -p "$bin"
 export STUB_DIR="$root/stub" XDG_CACHE_HOME="$root/cache"; mkdir -p "$STUB_DIR"
