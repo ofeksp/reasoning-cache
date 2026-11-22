@@ -42,6 +42,10 @@ pub const MAX_REUSE_CANDIDATES: usize = 8;
 /// Smallest `max_reuse_bytes` a config may ask for (D41 b).
 pub const MIN_REUSE_BYTES: usize = 1024;
 
+/// Most Stage 2 extraction round trips a config may ask for (D44 d): each one is up to
+/// `1 + max_format_retries` paid T calls and a J committee.
+pub const MAX_EXTRACTION_ROUND_TRIPS: u8 = 10;
+
 /// Settings of B's analysis phases (D37), of the judge J and of the narration check (D38). Build from [`BuilderConfig::default`] and set
 /// fields; [`crate::Builder::new`] rejects an invalid config ([`BuilderConfig::validate`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +114,10 @@ pub struct BuilderConfig {
     /// `Primitives` (slice 06). Default $10; at least one micro-dollar, at most
     /// [`MONTHLY_CEILING`] (D43).
     pub max_build_cost: MicroUsd,
+    /// Stage 2 parameter-extraction round trips of root-level validation (§2.2.1, end of
+    /// Phase 5: "repeated N times"; the paper gives no N). Default 3, at least 1, at most
+    /// [`MAX_EXTRACTION_ROUND_TRIPS`]; D8 says calibrate later (D44 d).
+    pub extraction_round_trips: u8,
 }
 
 impl Default for BuilderConfig {
@@ -135,6 +143,7 @@ impl Default for BuilderConfig {
             reuse_candidates: 3,
             max_reuse_bytes: 64 * 1024,
             max_build_cost: MicroUsd(10_000_000),
+            extraction_round_trips: 3,
         }
     }
 }
@@ -192,6 +201,12 @@ pub enum ConfigError {
         /// The configured value.
         value: MicroUsd,
     },
+    /// `extraction_round_trips` is above [`MAX_EXTRACTION_ROUND_TRIPS`].
+    #[error("builder config: extraction_round_trips {value} is above {MAX_EXTRACTION_ROUND_TRIPS}")]
+    TooManyRoundTrips {
+        /// The configured value.
+        value: u8,
+    },
     /// The build budget's cap differs from `max_build_cost` (D43 a: the cap has one value).
     #[error("builder config: max_build_cost {config} differs from the build budget's cap {budget}")]
     BudgetCapMismatch {
@@ -208,7 +223,7 @@ impl BuilderConfig {
     /// [`MAX_FUNCTION_ITERATIONS_CEILING`], `judge_committee_size` at most [`MAX_COMMITTEE_SIZE`],
     /// `reuse_candidates` (which may be 0) at most [`MAX_REUSE_CANDIDATES`] and
     /// `max_reuse_bytes` at least [`MIN_REUSE_BYTES`], `max_build_cost` at most
-    /// [`MONTHLY_CEILING`].
+    /// [`MONTHLY_CEILING`], `extraction_round_trips` at most [`MAX_EXTRACTION_ROUND_TRIPS`].
     pub fn validate(&self) -> Result<(), ConfigError> {
         let caps = [
             ("max_query_bytes", self.max_query_bytes),
@@ -242,6 +257,10 @@ impl BuilderConfig {
             (
                 "max_build_cost",
                 usize::try_from(self.max_build_cost.0).unwrap_or(usize::MAX),
+            ),
+            (
+                "extraction_round_trips",
+                usize::from(self.extraction_round_trips),
             ),
         ];
         if let Some((field, _)) = caps.into_iter().find(|(_, v)| *v == 0) {
@@ -282,6 +301,11 @@ impl BuilderConfig {
                 value: self.max_build_cost,
             });
         }
+        if self.extraction_round_trips > MAX_EXTRACTION_ROUND_TRIPS {
+            return Err(ConfigError::TooManyRoundTrips {
+                value: self.extraction_round_trips,
+            });
+        }
         Ok(())
     }
 }
@@ -308,6 +332,23 @@ mod tests {
         assert_eq!(c.max_reuse_bytes, 64 * 1024);
         assert_eq!(c.max_build_cost, MicroUsd(10_000_000));
         assert_eq!(c.validate(), Ok(()));
+    }
+
+    #[test]
+    fn extraction_round_trips_bounds() {
+        let mut c = BuilderConfig::default();
+        assert_eq!(c.extraction_round_trips, 3);
+        c.extraction_round_trips = 0;
+        let field = "extraction_round_trips";
+        assert_eq!(c.validate(), Err(ConfigError::Zero { field }));
+        c.extraction_round_trips = 1;
+        assert_eq!(c.validate(), Ok(()));
+        c.extraction_round_trips = MAX_EXTRACTION_ROUND_TRIPS;
+        assert_eq!(c.validate(), Ok(()));
+        let value = MAX_EXTRACTION_ROUND_TRIPS + 1;
+        assert_eq!(value, 11);
+        c.extraction_round_trips = value;
+        assert_eq!(c.validate(), Err(ConfigError::TooManyRoundTrips { value }));
     }
 
     #[test]

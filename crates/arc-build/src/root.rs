@@ -1,0 +1,456 @@
+//! Root-level validation and entry-point registration (§2.2.1, end of Phase 5; D44).
+//!
+//! The paper: after all functions are registered, the root is tested end to end in two
+//! stages. **Stage 1** dispatches it with the original parameters `o` and J judges the output
+//! against the transcript and the golden label. **Stage 2** simulates an invocation: T extracts
+//! the parameters from the raw user input (§2.2.2 IS2), the root runs on them and J judges,
+//! "repeated N times" ([`BuilderConfig::extraction_round_trips`]). Only a root that passes both
+//! ([`ValidatedRoot`]) is registered as an entry point, under both the template `q(•1…•n)` and
+//! the original input `q(o)` ([`EntryPoints`]).
+//!
+//! The paper gives no N, pass rule, failure handling, T prompt, reply format or entry schema:
+//! those are D44. A failed validation is a value ([`RootValidation::Failed`]); model, budget
+//! and host errors abort ([`RootError`]). There is no fix loop back to B (slice 06 decides).
+//!
+//! [`BuilderConfig::extraction_round_trips`]: crate::BuilderConfig::extraction_round_trips
+
+use std::sync::Arc;
+
+use arc_core::{DescriptionRegistry, Outputs, RegistryError};
+use arc_embed::Embedder;
+use arc_host::CacheModule;
+use arc_llm::Role;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::artifacts::{Analysis, PlannedFunction};
+use crate::cost::CostCapError;
+use crate::error::{Phase, PhaseError};
+use crate::implement::{Feedback, HostEnv, HostFault, run_function};
+use crate::judge::{Judge, Reference, Verdict};
+use crate::library::FunctionLibrary;
+use crate::phases::{Asker, Builder};
+use crate::{prompts, validate};
+
+/// One parameter as T sees it and an entry record keeps it: no value (D44 e, h).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct ParameterSpec {
+    /// What the value is (its key in the payload).
+    pub description: String,
+    /// An example of the format.
+    pub format_example: String,
+    /// Which values are valid.
+    pub valid_range: String,
+}
+
+/// What both entry keys of a validated root resolve to (§2.2.1 registration, D44 h).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EntryRecord {
+    /// The root function's description (its key in the function registry).
+    pub root: String,
+    /// The template, exactly as B wrote it (`{{k}}` slots, D37).
+    pub template: String,
+    /// The parameter specs, in slot order (IS2's extractor reads them, §2.2.2).
+    pub parameters: Vec<ParameterSpec>,
+}
+
+/// A root that passed Stage 1 and every Stage 2 round (D44 a). Only
+/// [`Builder::validate_root`] makes one, so [`EntryPoints::register`] cannot be given a root,
+/// template or query that were not validated together:
+///
+/// ```compile_fail,E0451
+/// fn forge(record: arc_build::EntryRecord) -> arc_build::ValidatedRoot {
+///     arc_build::ValidatedRoot { record, query: String::new() }
+/// }
+/// ```
+#[derive(Debug, Clone)]
+pub struct ValidatedRoot {
+    record: EntryRecord,
+    query: String,
+}
+
+impl ValidatedRoot {
+    /// The entry record both keys will resolve to.
+    pub fn record(&self) -> &EntryRecord {
+        &self.record
+    }
+
+    /// The raw query, the second entry key.
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+}
+
+/// Which stage failed (D44 g).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootStage {
+    /// Stage 1: the root on the Phase 3 values, judged against the golden label.
+    Correctness,
+    /// Stage 2: the 0-based extraction round trip.
+    Extraction {
+        /// The round.
+        round: u8,
+    },
+}
+
+/// Why a stage failed (D44 g).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootFailReason {
+    /// T's reply stayed invalid after its format retries (Stage 2 only): its last problems.
+    ExtractionInvalid {
+        /// The problems.
+        problems: Vec<String>,
+    },
+    /// The root's run failed a check (D39 c): the feedback entries.
+    RunFailed {
+        /// What went wrong (guest text: untrusted).
+        feedback: Vec<Feedback>,
+    },
+    /// J failed the run.
+    JudgeFailed {
+        /// The failing member.
+        member: u8,
+        /// Its critiques.
+        critiques: Vec<String>,
+    },
+}
+
+/// A failed root validation (D44 g): a value, not an error.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RootFailure {
+    /// The stage (and round).
+    pub stage: RootStage,
+    /// Why.
+    pub reason: RootFailReason,
+    /// T's extracted values, when the round got that far.
+    pub extracted: Option<Outputs>,
+}
+
+/// The outcome of [`Builder::validate_root`].
+#[derive(Debug, Clone)]
+pub enum RootValidation {
+    /// Both stages passed.
+    Passed(ValidatedRoot),
+    /// A stage failed; no later stage or round was run.
+    Failed(RootFailure),
+}
+
+/// Why root validation ended without an outcome (D44 g).
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum RootError {
+    /// A caller error (D44 b); nothing was sent.
+    #[error("root validation: invalid input: {}", problems.join("; "))]
+    InvalidInput {
+        /// What is wrong.
+        problems: Vec<String>,
+    },
+    /// The build budget refused a T or J call (D43 f); nothing was sent.
+    #[error("root validation: {phase}: {source}")]
+    CostCap {
+        /// Whose call: [`Phase::Extraction`] (T) or [`Phase::Judge`].
+        phase: Phase,
+        /// The refusal (boxed: it is large).
+        #[source]
+        source: Box<CostCapError>,
+    },
+    /// A T or J call failed (client error, truncation, oversized reply), or J's verdict stayed
+    /// invalid; the phase says whose.
+    #[error("root validation: {source}")]
+    Model {
+        /// The phase error (boxed: it is large).
+        #[source]
+        source: Box<PhaseError>,
+    },
+    /// A host fault (as `implement` classifies them, D39 d).
+    #[error("root validation: host fault: {source}")]
+    Host {
+        /// The fault.
+        #[source]
+        source: HostFault,
+    },
+}
+
+/// T's reply (D44 f): `{"parameters": {description: value, ...}}`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExtractionReply {
+    parameters: Outputs,
+}
+
+/// What one validation runs with, after the caller checks.
+struct Root<'a> {
+    function: &'a PlannedFunction,
+    module: Arc<CacheModule>,
+    env: &'a HostEnv,
+    judge: &'a Judge,
+    library: &'a FunctionLibrary,
+    reference: Reference,
+}
+
+impl Builder {
+    /// Root-level validation (§2.2.1, end of Phase 5; D44) of the root `library` holds for
+    /// `analysis`. `query` is the raw user input (as given to `analyze`), `transcript` S's
+    /// visible solution (D20), `golden` the golden label. Stage 1 runs the root on the Phase 3
+    /// values and has `judge` compare it with `golden`; Stage 2 makes
+    /// `extraction_round_trips` rounds of T extraction, run and judgement. The first failure
+    /// ends validation. Caller errors are reported before any model call (D44 b).
+    ///
+    /// At most `N × (1 + max_format_retries)` T calls and `(1 + N) × judge_committee_size ×
+    /// (1 + max_format_retries)` J calls, each metered by the build budget (D44 i).
+    #[allow(clippy::too_many_arguments, reason = "the spec's inputs, D44 a")]
+    pub async fn validate_root(
+        &self,
+        analysis: &Analysis,
+        query: &str,
+        transcript: &str,
+        golden: &str,
+        env: &HostEnv,
+        judge: &Judge,
+        library: &FunctionLibrary,
+    ) -> Result<RootValidation, RootError> {
+        let (function, module) =
+            self.root_inputs(analysis, query, transcript, golden, judge, library)?;
+        let root = Root {
+            function,
+            module,
+            env,
+            judge,
+            library,
+            reference: Reference {
+                transcript: transcript.to_owned(),
+                expected_answer: Some(golden.to_owned()),
+            },
+        };
+        let params = &analysis.parameters.parameters;
+        let phase3: Outputs = (params.iter())
+            .map(|p| (p.description.clone(), p.value.clone()))
+            .collect();
+        let failed = |stage, reason, extracted| {
+            Ok(RootValidation::Failed(RootFailure {
+                stage,
+                reason,
+                extracted,
+            }))
+        };
+        if let Some(reason) = root.check(phase3).await? {
+            return failed(RootStage::Correctness, reason, None);
+        }
+        let specs: Vec<ParameterSpec> = (params.iter())
+            .map(|p| ParameterSpec {
+                description: p.description.clone(),
+                format_example: p.format_example.clone(),
+                valid_range: p.valid_range.clone(),
+            })
+            .collect();
+        for round in 0..self.config().extraction_round_trips {
+            let stage = RootStage::Extraction { round };
+            let extracted = match self.extract(query, &specs, round).await? {
+                Ok(values) => values,
+                Err(problems) => {
+                    return failed(stage, RootFailReason::ExtractionInvalid { problems }, None);
+                }
+            };
+            if let Some(reason) = root.check(extracted.clone()).await? {
+                return failed(stage, reason, Some(extracted));
+            }
+        }
+        Ok(RootValidation::Passed(ValidatedRoot {
+            record: EntryRecord {
+                root: function.description.clone(),
+                template: analysis.parameters.template.clone(),
+                parameters: specs,
+            },
+            query: query.to_owned(),
+        }))
+    }
+
+    /// The caller checks of D44 (b), all before any model call: the root's planned function
+    /// and its registered module.
+    fn root_inputs<'a>(
+        &self,
+        analysis: &'a Analysis,
+        query: &str,
+        transcript: &str,
+        golden: &str,
+        judge: &Judge,
+        library: &FunctionLibrary,
+    ) -> Result<(&'a PlannedFunction, Arc<CacheModule>), RootError> {
+        let cfg = self.config();
+        let mut problems = validate::parameters(&analysis.parameters, cfg);
+        problems.extend(validate::plan(&analysis.plan, &analysis.parameters, cfg));
+        let texts = [
+            ("query", query, cfg.max_query_bytes),
+            ("transcript", transcript, cfg.max_transcript_bytes),
+            ("golden label", golden, cfg.max_text_bytes),
+        ];
+        for (what, text, cap) in texts {
+            if text.len() > cap {
+                let len = text.len();
+                problems.push(format!("the {what} is {len} bytes, over the cap of {cap}"));
+            } else if text.trim().is_empty() {
+                problems.push(format!("the {what} is empty"));
+            }
+        }
+        if !Arc::ptr_eq(self.budget(), judge.budget()) {
+            problems.push("the judge must share the builder's build budget".to_owned());
+        }
+        if analysis.parameters.template == query {
+            problems
+                .push("the template is the query itself: the entry keys must differ".to_owned());
+        }
+        let plan = &analysis.plan;
+        let function = plan.functions.iter().find(|f| f.id == plan.root);
+        let module = function.and_then(|f| {
+            let registered = library.entry(&f.description).is_some();
+            registered.then(|| library.registry().get_exact(&f.description).cloned())?
+        });
+        match (function, module) {
+            (Some(function), Some(module)) if problems.is_empty() => Ok((function, module)),
+            (function, module) => {
+                if let (Some(f), None) = (function, module) {
+                    let d = validate::quote(&f.description);
+                    problems.push(format!("the root {d} is not registered in the library"));
+                }
+                Err(RootError::InvalidInput { problems })
+            }
+        }
+    }
+
+    /// One Stage 2 extraction by T (D44 e, f): `Ok(Err(problems))` when T's reply stayed
+    /// invalid after its retries (the round fails).
+    async fn extract(
+        &self,
+        query: &str,
+        specs: &[ParameterSpec],
+        round: u8,
+    ) -> Result<Result<Outputs, Vec<String>>, RootError> {
+        let phase = Phase::Extraction { round };
+        let data = json!({ "round": round, "query": query, "parameters": specs });
+        let (client, cfg, budget) = (self.client(), self.config(), self.budget());
+        let asker = Asker::new(client, cfg, budget, Role::Target, phase);
+        let reply = asker.ask(prompts::extract_system(), &data, |r: ExtractionReply| {
+            let problems = extraction_problems(&r.parameters, specs);
+            (r.parameters, problems)
+        });
+        match reply.await {
+            Ok(values) => Ok(Ok(values)),
+            Err(PhaseError::Invalid { problems, .. }) => Ok(Err(problems)),
+            Err(e) => Err(model_error(e)),
+        }
+    }
+}
+
+impl Root<'_> {
+    /// Runs the root on `payload` with Phase 5's dispatch and checks (D44 c), then has J
+    /// judge it: the failure reason, or `None` when both pass.
+    async fn check(&self, payload: Outputs) -> Result<Option<RootFailReason>, RootError> {
+        let registry = self.library.registry();
+        let run = run_function(self.function, &self.module, payload, self.env, registry);
+        let run = match run.await.map_err(|source| RootError::Host { source })? {
+            Ok(run) => run,
+            Err(feedback) => return Ok(Some(RootFailReason::RunFailed { feedback })),
+        };
+        let verdict = self.judge.judge(&run, &self.reference).await;
+        Ok(match verdict.map_err(model_error)? {
+            Verdict::Pass => None,
+            Verdict::Fail { member, critiques } => {
+                Some(RootFailReason::JudgeFailed { member, critiques })
+            }
+        })
+    }
+}
+
+/// Keys of T's reply that are missing or not a parameter description (D44 f).
+fn extraction_problems(values: &Outputs, specs: &[ParameterSpec]) -> Vec<String> {
+    let missing = (specs.iter())
+        .filter(|s| !values.contains_key(&s.description))
+        .map(|s| {
+            format!(
+                "no value for the parameter {}",
+                validate::quote(&s.description)
+            )
+        });
+    let extra = (values.keys())
+        .filter(|k| !specs.iter().any(|s| &s.description == *k))
+        .map(|k| format!("{} is not a parameter description", validate::quote(k)));
+    missing.chain(extra).collect()
+}
+
+/// A T or J [`PhaseError`]: a build-budget refusal is its own error (D43 f).
+fn model_error(e: PhaseError) -> RootError {
+    match e {
+        PhaseError::CostCap { phase, source } => RootError::CostCap {
+            phase,
+            source: Box::new(source),
+        },
+        e => RootError::Model {
+            source: Box::new(e),
+        },
+    }
+}
+
+/// Why [`EntryPoints::register`] failed; the registry is unchanged.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum EntryPointError {
+    /// A key is already registered (D13) or embedding failed.
+    #[error("entry points: {0}")]
+    Registry(#[from] RegistryError),
+    /// The blocking registration task panicked or was cancelled.
+    #[error("entry points: a blocking task failed: {0}")]
+    Task(#[from] tokio::task::JoinError),
+}
+
+/// The cache's entry-point registry (§2.2.1 registration, §2.2.2 IS1; D44 h): the template
+/// and the raw query of every validated root, each resolving to its shared [`EntryRecord`].
+///
+/// Registration is copy-on-write (as D41 e): the shared registry is never changed; a copy
+/// with both keys replaces it only once both are in. A clone of [`Self::registry`] held
+/// elsewhere keeps seeing the registry as it was.
+#[derive(Debug, Clone)]
+pub struct EntryPoints {
+    registry: Arc<DescriptionRegistry<Arc<EntryRecord>>>,
+}
+
+impl EntryPoints {
+    /// An empty registry that embeds with `embedder` and resolves at `min_score` (IS1's
+    /// threshold, D8, D13).
+    ///
+    /// # Errors
+    /// As [`DescriptionRegistry::new`]: a threshold outside `[-1, 1]` or NaN.
+    pub fn new(embedder: Arc<dyn Embedder>, min_score: f32) -> Result<Self, RegistryError> {
+        let registry = DescriptionRegistry::new(embedder, min_score)?;
+        Ok(Self {
+            registry: Arc::new(registry),
+        })
+    }
+
+    /// The current registry, for resolving (exact or by similarity).
+    pub fn registry(&self) -> &Arc<DescriptionRegistry<Arc<EntryRecord>>> {
+        &self.registry
+    }
+
+    /// Registers `root` under its template and its raw query, both resolving to one record.
+    /// All-or-nothing: on a duplicate key (either one), an embedding error, a panicked task or
+    /// a dropped future the registry is unchanged. The embedding runs in a blocking task.
+    pub async fn register(&mut self, root: &ValidatedRoot) -> Result<(), EntryPointError> {
+        let current = Arc::clone(&self.registry);
+        let record = Arc::new(root.record.clone());
+        let query = root.query.clone();
+        let next = tokio::task::spawn_blocking(move || {
+            let mut next = DescriptionRegistry::clone(&current);
+            next.register(record.template.clone(), Arc::clone(&record))?;
+            next.register(query, record)?;
+            Ok::<_, RegistryError>(next)
+        })
+        .await??;
+        self.registry = Arc::new(next);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

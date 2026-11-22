@@ -513,12 +513,14 @@ fn looks_like_json(s: &str) -> bool {
 const STRUCT_LISTS: [&str; 4] = ["operations", "children", "parameters", "functions"];
 
 /// A problem if an artifact struct is written as an array (positional form). Parameter
-/// `value`s are free JSON and are not visited. Recursion is bounded by `serde_json`'s nesting
+/// values (`value`, T's `parameters` object) are free JSON and are not visited. Recursion is bounded by `serde_json`'s nesting
 /// limit (128), which the value already passed.
 fn positional(value: &Value) -> Option<String> {
     match value {
         Value::Object(map) => map.iter().find_map(|(key, child)| {
-            if key == "value" {
+            // Parameter values are free JSON: Phase 3's `value`, and T's `parameters` object
+            // (description -> value, D44 f; in B's artifacts `parameters` is an array).
+            if key == "value" || (key == "parameters" && child.is_object()) {
                 return None;
             }
             if STRUCT_LISTS.contains(&key.as_str())
