@@ -7,13 +7,13 @@
 //! library adds, per description, the source and the planned input and output descriptions.
 //! Only [`crate::Builder::implement`]'s accept path adds to it.
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use arc_core::RegistryError;
 use arc_embed::Embedder;
 use arc_host::{CacheModule, ComponentDigest, FunctionRegistry, HostConfig};
+use indexmap::IndexMap;
 
 use crate::HostFault;
 
@@ -43,7 +43,8 @@ pub struct LibraryEntry {
 #[derive(Debug)]
 pub struct FunctionLibrary {
     registry: Arc<FunctionRegistry>,
-    entries: BTreeMap<String, LibraryEntry>,
+    /// In registration order: the order D13 breaks ties by, which the store keeps (D52).
+    entries: IndexMap<String, LibraryEntry>,
 }
 
 /// A registered function a reuse search found (D41 b).
@@ -63,7 +64,7 @@ impl FunctionLibrary {
     pub fn new(embedder: Arc<dyn Embedder>, config: &HostConfig) -> Result<Self, RegistryError> {
         Ok(Self {
             registry: Arc::new(FunctionRegistry::new(embedder, config)?),
-            entries: BTreeMap::new(),
+            entries: IndexMap::new(),
         })
     }
 
@@ -77,18 +78,19 @@ impl FunctionLibrary {
         self.entries.get(description)
     }
 
-    /// A library from re-registered parts (the store's loader, D45 d).
+    /// A library from re-registered parts (the store's loader, D45 d): `entries` in the order
+    /// `registry` registered their descriptions (D52), each description once.
     pub(crate) fn from_parts(
         registry: FunctionRegistry,
-        entries: BTreeMap<String, LibraryEntry>,
+        entries: Vec<(String, LibraryEntry)>,
     ) -> Self {
         Self {
             registry: Arc::new(registry),
-            entries,
+            entries: entries.into_iter().collect(),
         }
     }
 
-    /// Every description with its entry, sorted by description (the store, D45 b).
+    /// Every description with its entry, in registration order (the store, D45 b, D52).
     pub(crate) fn entries(&self) -> impl Iterator<Item = (&str, &LibraryEntry)> {
         self.entries.iter().map(|(d, e)| (d.as_str(), e))
     }
