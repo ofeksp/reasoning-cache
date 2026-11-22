@@ -1,0 +1,225 @@
+#!/usr/bin/env bash
+# Self-test of scripts/gate-linux without a VM: a fake `limactl` runs the "guest" commands on
+# this machine with HOME set to a throwaway directory, and the commit under test is a throwaway
+# repository whose `scripts/gate` is a stub steered by FAKE_GATE. Not part of `scripts/gate`
+# (it is about a dev script, not the product); run it after changing scripts/gate-linux.
+#
+# Covers: refusal of a non-empty unmarked checkout and of the home directory or its ancestors,
+# creating and adopting a checkout, the post-gate HEAD/clean check, git hooks never running,
+# the lock (a second run waits; a held lock times out), a stray process of the gate not keeping
+# the lock, stopping the VM only if this run started it (also after a failed start or with an
+# unreachable guest, not while another run holds the lock), the final line on setup failure and
+# interrupt, and argument validation.
+#
+# Usage: scripts/test-gate-linux   (exit 0 if every case passes)
+set -uo pipefail
+
+gate_linux="$(cd "$(dirname "$0")" && pwd)/gate-linux"
+root="$(mktemp -d "${TMPDIR:-/tmp}/test-gate-linux.XXXXXX")"
+root="$(cd "$root" && pwd -P)"
+trap 'rm -rf "$root"' EXIT
+fake="$root/fake" bin="$root/bin" guestbin="$root/guestbin" home="$root/home"
+mkdir -p "$fake" "$bin" "$guestbin" "$home/.cargo"
+: >"$home/.cargo/env"
+log="$fake/limactl.log"
+
+# --- the fake limactl ------------------------------------------------------------------------
+cat >"$bin/limactl" <<'EOF'
+#!/usr/bin/env bash
+# Fake limactl: state in $FAKE_DIR/state; every call logged; `shell` runs locally as the guest.
+echo "limactl $1" >>"$FAKE_DIR/limactl.log"
+state() { cat "$FAKE_DIR/state" 2>/dev/null || echo Stopped; }
+case "$1" in
+  list) state ;;
+  start) [[ "${FAKE_START:-ok}" == ok ]] || exit 1; echo Running >"$FAKE_DIR/state" ;;
+  stop) echo Stopped >"$FAKE_DIR/state" ;;
+  copy) dst="${3#*:}"; echo "$dst" >>"$FAKE_DIR/copied"; cp "$2" "$dst" ;;
+  shell)
+    shift
+    while [[ "$1" != -- ]]; do shift; done
+    shift
+    [[ "$(state)" == Running && "${FAKE_SHELL:-ok}" == ok ]] || exit 255
+    cd / && HOME="$FAKE_HOME" PATH="$FAKE_GUESTBIN:$PATH" exec "$@" ;;
+  *) exit 2 ;;
+esac
+EOF
+
+# --- guest tools this machine may lack (macOS: GNU realpath -m, stat -f -c, flock) ----------
+cat >"$guestbin/realpath" <<'EOF'
+#!/usr/bin/env bash
+[[ "$1" == -m ]] && shift
+python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+EOF
+cat >"$guestbin/stat" <<'EOF'
+#!/usr/bin/env bash
+echo "${FAKE_FSTYPE:-ext2/ext3}"
+EOF
+cat >"$guestbin/rustc" <<'EOF'
+#!/usr/bin/env bash
+echo "rustc 0.0.0 (fake)"
+EOF
+if ! command -v flock >/dev/null; then
+  cat >"$guestbin/flock" <<'EOF'
+#!/usr/bin/env perl
+# flock(1) subset: [-n] [-w secs] [-E code] (fd | file [command...]).
+use strict; use Fcntl qw(:flock);
+my ($nb, $wait, $code) = (0, undef, 1);
+while (@ARGV && $ARGV[0] =~ /^-/) {
+  my $o = shift @ARGV;
+  if ($o eq '-n') { $nb = 1 } elsif ($o eq '-w') { $wait = shift @ARGV }
+  elsif ($o eq '-E') { $code = shift @ARGV } else { exit 64 }
+}
+my $t = shift @ARGV; my $fh;
+if ($t =~ /^\d+$/) { open($fh, '>&=', $t) or exit 66 } else { open($fh, '>>', $t) or exit 66 }
+my $ok;
+if ($nb) { $ok = flock($fh, LOCK_EX | LOCK_NB) }
+elsif (defined $wait) {
+  my $end = time + $wait;
+  until (($ok = flock($fh, LOCK_EX | LOCK_NB)) || time >= $end) { select(undef, undef, undef, 0.1) }
+} else { $ok = flock($fh, LOCK_EX) }
+exit $code unless $ok;
+exit(system(@ARGV) >> 8) if @ARGV;
+exit 0;
+EOF
+fi
+chmod +x "$bin"/* "$guestbin"/*
+
+# --- the commit under test: a repository with a stub gate -----------------------------------
+repo="$root/repo"
+mkdir -p "$repo/scripts"
+cat >"$repo/scripts/gate" <<'EOF'
+#!/usr/bin/env bash
+case "${FAKE_GATE:-pass}" in
+  pass) exit 0 ;;
+  fail) exit 3 ;;
+  sleep) sleep "${FAKE_GATE_SLEEP:-3}" ;;
+  dirty) : >untracked-by-the-gate ;;
+  switch) git checkout --quiet --detach HEAD~1 ;;
+  stray) sleep 20 </dev/null >/dev/null 2>&1 & ;;
+esac
+EOF
+chmod +x "$repo/scripts/gate"
+git -C "$repo" init --quiet
+git -C "$repo" -c user.name=t -c user.email=t@t commit --quiet --allow-empty -m one
+git -C "$repo" add -A
+git -C "$repo" -c user.name=t -c user.email=t@t commit --quiet -m two
+sha="$(git -C "$repo" rev-parse HEAD)"
+
+export FAKE_DIR="$fake" FAKE_HOME="$home" FAKE_GUESTBIN="$guestbin" PATH="$bin:$PATH"
+lockfile="$home/.cache/gate-linux.lock"
+pass=0 failed=0 out="$root/out.txt"
+
+# run <expected exit> <expected last-line substring> [VAR=value ...]: one gate-linux run.
+run() {
+  local want_rc="$1" want_line="$2"; shift 2
+  rm -f "$log"
+  (cd "$repo" && env "$@" "$gate_linux" HEAD fast) >"$out" 2>&1
+  rc=$? last="$(tail -n 1 "$out")"
+  [[ "$rc" == "$want_rc" && "$last" == *"$want_line"* ]]
+}
+# check <name> <condition...>: record a case.
+check() {
+  local name="$1"; shift
+  if "$@"; then pass=$((pass + 1)); echo "ok   $name"
+  else
+    failed=$((failed + 1)); echo "FAIL $name (exit $rc, last: $last)"; sed 's/^/     | /' "$out"
+  fi
+}
+logged() { grep -qx "limactl $1" "$log" 2>/dev/null; }
+running() { echo Running >"$fake/state"; }
+stopped() { echo Stopped >"$fake/state"; }
+
+running
+(cd "$repo" && "$gate_linux" HEAD live) >"$out" 2>&1; rc=$? last="$(tail -n 1 "$out")"
+check "argument: live refused" test "$rc" = 64
+(cd "$repo" && LIMA_INSTANCE=-x "$gate_linux" HEAD fast) >"$out" 2>&1; rc=$? last="$(tail -n 1 "$out")"
+check "argument: LIMA_INSTANCE starting with - refused" test "$rc" = 64
+
+mkdir -p "$home/src/other"; : >"$home/src/other/keep"
+check "checkout: non-empty unmarked dir refused" run 94 "FAIL fast" GATE_LINUX_CHECKOUT='~/src/other'
+check "checkout: refused dir untouched" test -f "$home/src/other/keep" -a ! -e "$home/src/other/.git"
+check "checkout: home refused" run 90 "FAIL fast" GATE_LINUX_CHECKOUT='~/.'
+check "checkout: ancestor of home refused" run 90 "FAIL fast" GATE_LINUX_CHECKOUT="$(dirname "$home")"
+check "checkout: virtiofs refused" run 92 "FAIL fast" FAKE_FSTYPE=virtiofs GATE_LINUX_CHECKOUT='~/src/rc'
+
+check "checkout: created, gate passes" run 0 "PASS fast $sha" GATE_LINUX_CHECKOUT='~/src/rc'
+check "checkout: marked" test -f "$home/src/rc/.git/gate-linux-checkout"
+check "checkout: reused" run 0 "PASS fast $sha" GATE_LINUX_CHECKOUT='~/src/rc'
+git init --quiet "$home/src/theirs"; : >"$home/src/theirs/x"
+check "checkout: existing repo refused without adopt" run 94 "FAIL" GATE_LINUX_CHECKOUT='~/src/theirs'
+check "checkout: adopted" run 0 "PASS fast $sha" GATE_LINUX_CHECKOUT='~/src/theirs' GATE_LINUX_ADOPT=1
+check "checkout: adopted is reused" run 0 "PASS" GATE_LINUX_CHECKOUT='~/src/theirs'
+
+check "gate: failure is FAIL with its exit" run 3 "FAIL fast $sha" GATE_LINUX_CHECKOUT='~/src/rc' FAKE_GATE=fail
+check "post-gate: untracked file is FAIL" run 99 "FAIL" GATE_LINUX_CHECKOUT='~/src/rc' FAKE_GATE=dirty
+check "post-gate: switched HEAD is FAIL" run 99 "FAIL" GATE_LINUX_CHECKOUT='~/src/rc' FAKE_GATE=switch
+
+hook="$home/src/rc/.git/hooks/post-checkout"
+printf '#!/bin/sh\ntouch "%s"\n' "$root/hook-ran" >"$hook"; chmod +x "$hook"
+git -C "$home/src/rc" checkout --quiet --detach "$sha~1"
+check "hooks: control, plain git runs the hook" test -e "$root/hook-ran"
+rm -f "$root/hook-ran"
+check "hooks: run with a hook installed passes" run 0 "PASS" GATE_LINUX_CHECKOUT='~/src/rc'
+check "hooks: the hook never ran" test ! -e "$root/hook-ran"
+rm -f "$hook"
+
+# A second run waits for the first instead of switching its tree.
+(cd "$repo" && GATE_LINUX_CHECKOUT='~/src/rc' FAKE_GATE=sleep FAKE_GATE_SLEEP=3 \
+  "$gate_linux" HEAD fast) >"$root/first.txt" 2>&1 &
+first=$!
+sleep 1
+check "lock: second run waits, then passes" run 0 "PASS" GATE_LINUX_CHECKOUT='~/src/rc'
+check "lock: second run said it waited" grep -q "waiting up to" "$out"
+wait "$first"; rc=$? last="$(tail -n 1 "$root/first.txt")"
+check "lock: first run passes" test "$rc" = 0
+
+# A held lock times out.
+mkdir -p "$(dirname "$lockfile")"
+flock_bin="$(PATH="$guestbin:$PATH" command -v flock)"
+"$flock_bin" "$lockfile" sleep 6 &
+holder=$!
+sleep 0.5
+check "lock: held lock times out as FAIL" run 89 "FAIL" GATE_LINUX_CHECKOUT='~/src/rc' GATE_LINUX_LOCK_WAIT=1
+check "lock: timeout says so" grep -q "timed out after 1s" "$out"
+# ... and a run that started the VM does not stop it while another run holds the lock.
+stopped
+check "stop: not while the lock is held" run 89 "FAIL" GATE_LINUX_CHECKOUT='~/src/rc' GATE_LINUX_LOCK_WAIT=1
+check "stop: started, not stopped" eval 'logged start && ! logged stop && grep -q "holds its lock" "$out"'
+wait "$holder"
+
+# A stray process of the gate does not keep the lock.
+running
+check "stray: gate leaves a process behind" run 0 "PASS" GATE_LINUX_CHECKOUT='~/src/rc' FAKE_GATE=stray
+check "stray: next run gets the lock at once" run 0 "PASS" GATE_LINUX_CHECKOUT='~/src/rc' GATE_LINUX_LOCK_WAIT=1
+
+# Stop only if this run started the VM.
+running
+check "stop: running VM, no start" run 0 "PASS" GATE_LINUX_CHECKOUT='~/src/rc'
+check "stop: running VM, no start/stop" eval '! logged start && ! logged stop'
+stopped
+check "stop: stopped VM, pass" run 0 "PASS" GATE_LINUX_CHECKOUT='~/src/rc'
+check "stop: stopped VM started and stopped" eval 'logged start && logged stop && [[ "$(cat "$fake/state")" == Stopped ]]'
+stopped
+check "stop: stopped VM, failing gate" run 3 "FAIL" GATE_LINUX_CHECKOUT='~/src/rc' FAKE_GATE=fail
+check "stop: stopped again after a failing gate" eval 'logged start && logged stop'
+stopped
+check "stop: failed start ends with setup failed" run 1 "setup failed" FAKE_START=fail
+check "stop: failed start still stops" logged stop
+stopped
+check "stop: unreachable guest is FAIL" run 255 "FAIL" FAKE_SHELL=unreachable GATE_LINUX_CHECKOUT='~/src/rc'
+check "stop: unreachable guest still stops" eval 'logged start && logged stop'
+
+# An interrupted run says so on its last line.
+running
+(cd "$repo" && GATE_LINUX_CHECKOUT='~/src/rc' FAKE_GATE=sleep FAKE_GATE_SLEEP=4 \
+  exec "$gate_linux" HEAD fast) >"$out" 2>&1 &
+victim=$!
+sleep 1.5
+kill -TERM "$victim"
+wait "$victim"; rc=$? last="$(tail -n 1 "$out")"
+check "interrupt: TERM exits 143, last line says interrupted" eval '[[ "$rc" == 143 && "$last" == *interrupted* ]]'
+sleep 3 # let the orphaned fake guest finish before the directory is removed
+
+while read -r f; do rm -f "$f"; done <"$fake/copied" 2>/dev/null
+echo "test-gate-linux: $pass passed, $failed failed"
+(( failed == 0 ))

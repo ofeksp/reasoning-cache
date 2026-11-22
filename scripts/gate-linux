@@ -13,6 +13,7 @@
 #   GATE_LINUX_ADOPT=1          take over an existing git checkout gate-linux did not create
 #                               (it is marked, and later runs reuse it without this)
 #   GATE_LINUX_UMASK=<octal>    umask the gate runs under (default: 022; 002 is Ubuntu's default)
+#   GATE_LINUX_LOCK_WAIT=<s>    how long to wait for another run's lock (default: 1800; then FAIL)
 #
 # What it does: resolves <ref> to a full SHA on the host; bundles that commit (`git bundle`, from a
 # throwaway repository borrowing this one's objects, so no ref is written here); copies the bundle
@@ -24,15 +25,20 @@
 #
 # The checkout: a missing or empty directory is created with `git init` and marked
 # (`.git/gate-linux-checkout`); only a marked checkout is reused. A non-empty unmarked
-# directory is refused (GATE_LINUX_ADOPT=1 marks an existing git checkout), and so is a
-# checkout with git hooks installed (a checkout would run them).
+# directory is refused (GATE_LINUX_ADOPT=1 marks an existing git checkout). Git runs there
+# with an empty hooks directory of the script's own, so no hook of the checkout runs; its other
+# config (filters) is trusted, because the checkout is assumed to be the script's own.
 #
 # Concurrency: runs are serialised per guest by `flock` on ~/.cache/gate-linux.lock in the
-# guest, held from before the checkout until the post-gate check, so a second run waits instead
-# of switching the tree under the first. The VM is started only if it was stopped, and then
-# stopped again on exit (also on failure or interrupt), unless another run holds the lock then;
-# a run still bundling or copying (before it takes the lock) can still see the VM stop.
-# Nothing in the guest is touched besides the checkout, the lock file and the bundle file.
+# guest, held from before the checkout until the post-gate check (not inherited by the gate's
+# processes), so a second run waits (up to GATE_LINUX_LOCK_WAIT) instead of switching the tree
+# under the first. The VM is started only if it was stopped, and then stopped again on exit
+# (also on failure, a failed start or interrupt), unless the guest reports the lock held by
+# another run; a run still bundling or copying (before it takes the lock) can still see the VM
+# stop. Nothing in the guest is touched besides the checkout, ~/.cache/gate-linux.lock,
+# ~/.cache/gate-linux-no-hooks (empty) and the bundle file.
+#
+# Self-test (no VM; fake limactl and a fake guest on this machine): scripts/test-gate-linux
 set -euo pipefail
 
 usage() { sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p;}' "$0"; }
@@ -53,6 +59,8 @@ inst="${LIMA_INSTANCE:-ebpf}"
 checkout="${GATE_LINUX_CHECKOUT:-~/src/reasoning-cache}"
 mask="${GATE_LINUX_UMASK:-022}"
 lock="~/.cache/gate-linux.lock"
+wait="${GATE_LINUX_LOCK_WAIT:-1800}"
+[[ "$wait" =~ ^[0-9]{1,6}$ ]] || { echo "bad GATE_LINUX_LOCK_WAIT: $wait" >&2; exit 64; }
 [[ "$inst" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "bad LIMA_INSTANCE: $inst" >&2; exit 64; }
 [[ "${GATE_LINUX_ADOPT:-0}" =~ ^[01]$ ]] || { echo "GATE_LINUX_ADOPT must be 0 or 1" >&2; exit 64; }
 [[ "$mask" =~ ^0?[0-7]{3}$ ]] || { echo "bad GATE_LINUX_UMASK: $mask" >&2; exit 64; }
@@ -79,13 +87,18 @@ cleanup() {
     limactl shell --workdir / "$inst" -- rm -f "$guest_bundle" >/dev/null 2>&1 || true
   fi
   if [[ -n "$started" ]]; then
+    # Stop the VM this run started unless the probe positively reports the lock held (75);
+    # a failed probe (unreachable guest, failed start) still stops it.
+    local probe=0
     # shellcheck disable=SC2016 # expanded by the guest shell
-    if limactl shell --workdir / "$inst" -- bash -c \
-      'l="$HOME/${1#\~/}"; [ ! -e "$l" ] || flock -n "$l" true' x "$lock" >/dev/null 2>&1; then
+    limactl shell --workdir / "$inst" -- bash -c \
+      'l="$HOME/${1#\~/}"; [ ! -e "$l" ] || flock -n -E 75 "$l" true' x "$lock" \
+      >/dev/null 2>&1 || probe=$?
+    if (( probe == 75 )); then
+      echo "gate-linux: not stopping $inst: another gate-linux run holds its lock" >&2
+    else
       echo "gate-linux: stopping $inst (it was stopped before this run)" >&2
       limactl stop "$inst" >/dev/null 2>&1 || echo "gate-linux: could not stop $inst" >&2
-    else
-      echo "gate-linux: not stopping $inst: another gate-linux run holds its lock (or the check failed)" >&2
     fi
   fi
   # The result line comes last, after any VM stop message.
@@ -93,9 +106,13 @@ cleanup() {
   exit "$rc"
 }
 trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
+interrupted() {
+  result="gate-linux: FAIL $level $sha linux/unknown (umask $mask, interrupted)"
+  exit "$1"
+}
+trap 'interrupted 130' INT
+trap 'interrupted 143' TERM
+trap 'interrupted 129' HUP
 
 case "$status" in
   Running) ;;
@@ -115,12 +132,13 @@ git -C "$bare" bundle create --quiet "$tmp/gate-linux.bundle" refs/heads/gate-li
 copied=1
 limactl copy "$tmp/gate-linux.bundle" "$inst:$guest_bundle" >/dev/null
 
-# Runs in the guest: $1 sha, $2 level, $3 umask, $4 checkout, $5 bundle, $6 adopt, $7 lock.
+# Runs in the guest: $1 sha, $2 level, $3 umask, $4 checkout, $5 bundle, $6 adopt, $7 lock,
+# $8 seconds to wait for the lock.
 # Its last line is the architecture; its exit status is the gate's (or 80+ for a setup failure).
 # shellcheck disable=SC2016 # expanded by the guest shell
 guest='
 set -uo pipefail
-sha="$1" level="$2" mask="$3" dir="$4" bundle="$5" adopt="$6" lock="$7"
+sha="$1" level="$2" mask="$3" dir="$4" bundle="$5" adopt="$6" lock="$7" wait="$8"
 fail() { echo "gate-linux: $2" >&2; exit "$1"; }
 case "$dir" in "~/"*) dir="$HOME/${dir#\~/}" ;; esac
 case "$lock" in "~/"*) lock="$HOME/${lock#\~/}" ;; esac
@@ -139,10 +157,16 @@ esac
 # checkout, the gate and the re-check below.
 mkdir -p "$(dirname "$lock")" && exec 9>>"$lock" || fail 89 "cannot open the lock $lock"
 if ! flock -n 9; then
-  echo "gate-linux: another run holds $lock; waiting" >&2
-  flock 9 || fail 89 "cannot take the lock $lock"
+  echo "gate-linux: another run holds $lock; waiting up to ${wait}s" >&2
+  flock -w "$wait" 9 || fail 89 "timed out after ${wait}s waiting for the lock $lock"
 fi
-g() { git -c core.fsmonitor=false "$@"; }
+# Git runs without fsmonitor and with an empty hooks directory owned by this script, so a hook
+# in the checkout never runs. (Filters and other config of the checkout are trusted: the
+# checkout belongs to this script.)
+nohooks="$(dirname "$lock")/gate-linux-no-hooks"
+mkdir -p "$nohooks" || exit 94
+[ -z "$(ls -A "$nohooks")" ] || fail 94 "$nohooks must be empty"
+g() { git -c core.fsmonitor=false -c core.hooksPath="$nohooks" "$@"; }
 marker="$dir/.git/gate-linux-checkout"
 if [ -f "$marker" ]; then
   :
@@ -155,8 +179,6 @@ else
   fail 94 "$dir exists, is not empty and was not created by gate-linux; give another GATE_LINUX_CHECKOUT, or set GATE_LINUX_ADOPT=1 if it is a disposable checkout of this repository"
 fi
 cd "$dir" || exit 94
-hooks="$(find .git/hooks -type f ! -name "*.sample" 2>/dev/null)"
-[ -z "$hooks" ] || fail 94 "$dir has git hooks installed, which a checkout would run: $hooks"
 g fetch --quiet "$bundle" refs/heads/gate-linux || exit 95
 [ "$(g rev-parse FETCH_HEAD)" = "$sha" ] || fail 96 "bundle is not $sha"
 g checkout --quiet --force --detach "$sha" || exit 97
@@ -170,7 +192,9 @@ verify() {
 verify "before the gate" || exit 98
 umask "$mask"
 echo "gate-linux: scripts/gate $level at $sha in $dir, umask $(umask), $(rustc -V)"
-scripts/gate "$level" </dev/null
+# fd 9 (the lock) is closed for the gate, so a stray process it leaves behind cannot keep the
+# lock after this shell exits.
+scripts/gate "$level" </dev/null 9>&-
 rc=$?
 verify "after the gate" || rc=99
 echo "arch=$(uname -m)"
@@ -181,7 +205,7 @@ log="$tmp/guest.log"
 echo "gate-linux: $inst, $sha, level $level, umask $mask" >&2
 set +e
 limactl shell --workdir / "$inst" -- bash -c "$guest" gate-linux "$sha" "$level" "$mask" \
-  "$checkout" "$guest_bundle" "${GATE_LINUX_ADOPT:-0}" "$lock" 2>&1 | tee "$log"
+  "$checkout" "$guest_bundle" "${GATE_LINUX_ADOPT:-0}" "$lock" "$wait" 2>&1 | tee "$log"
 rc=${PIPESTATUS[0]}
 set -e
 arch="$(sed -n 's/^arch=//p' "$log" | tail -n 1)"

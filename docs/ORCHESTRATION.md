@@ -108,8 +108,10 @@ on this private repo, and every local run is on macOS.
   the guest home or its ancestors. **Concurrency:** runs are serialised by `flock` on
   `~/.cache/gate-linux.lock` in the guest, held across checkout, gate and a post-gate check of
   HEAD and a clean tree (a mismatch is a FAIL), so a second run waits instead of switching the
-  tree mid-gate; a run that started the VM does not stop it while another run holds the lock.
-  `scripts/gate-linux --help` has the details.
+  tree mid-gate (it waits up to 30 min, `GATE_LINUX_LOCK_WAIT`, then FAILs); a run that started
+  the VM does not stop it while another run holds the lock. Git hooks of the guest checkout
+  never run. `scripts/gate-linux --help` has the details; `scripts/test-gate-linux` tests the
+  script without a VM (fake `limactl` and guest; run it after changing `gate-linux`).
 
 **Temporary: CI unavailable (user, 2026-11-21).** GitHub Actions cannot start jobs until the
 monthly minutes reset or a budget is set. Until CI runs again, the PR's required gate
