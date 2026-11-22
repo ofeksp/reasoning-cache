@@ -490,9 +490,14 @@ fn empty_response_list_is_refused() {
     let req = t_request("empty");
     let request = serde_json::to_value(&req).unwrap();
     let text = json!({"v": 2, "request": request, "responses": []}).to_string();
+    // It fails to load, not just to answer.
+    assert!(serde_json::from_str::<Fixture>(&text).is_err());
     fs::write(fixture_path(dir.path(), &request_key(&req).unwrap()), text).unwrap();
     let err = block_on(replay.send(&req)).unwrap_err();
-    assert!(matches!(err, TransportError::Io(_)), "{err:?}");
+    assert!(
+        matches!(&err, TransportError::Io(m) if m.contains("malformed version 2")),
+        "{err:?}"
+    );
 }
 
 #[cfg(unix)]

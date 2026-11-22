@@ -752,16 +752,13 @@ impl LlmClient {
     ) -> Owned<Result<T, LlmError>> {
         let latch = Arc::clone(&self.stop.latch);
         let unwinding = LatchOnUnwind(Arc::clone(&latch));
-        let redactor = self.redactor.clone();
         #[cfg(test)]
         let panic_after = Arc::clone(&self.panic_after_guard_work);
         let work = self.blocking(move || {
             let _unwinding = unwinding;
-            let mut out = f();
-            // Before latching, so a stop reason never carries the key either.
-            if let (Err(e), Some(r)) = (&mut out, &redactor) {
-                r.budget(e);
-            }
+            // A stop reason is the error's `Display`, which carries no response text but
+            // ledger-cleaned (so key-free) model names and flags (D50 d).
+            let out = f();
             #[cfg(test)]
             if panic_after.load(Ordering::SeqCst) {
                 std::panic::resume_unwind(Box::new("test: guard task panicked"));
