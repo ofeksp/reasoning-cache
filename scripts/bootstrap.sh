@@ -37,6 +37,17 @@ if ! command -v gitleaks >/dev/null 2>&1; then
   fi
 fi
 
+# 3b. zig: C compiler for the gate's Linux cross-check (not needed on Linux).
+if [[ "$(uname -s)" != Linux ]] && ! command -v zig >/dev/null 2>&1; then
+  if command -v brew >/dev/null 2>&1; then
+    say "Installing zig via Homebrew"
+    brew install zig
+  else
+    echo "Please install zig: https://ziglang.org/download/" >&2
+    exit 1
+  fi
+fi
+
 # 4. Hook runner: prek (drop-in, faster pre-commit). Falls back to pre-commit if present.
 if command -v prek >/dev/null 2>&1; then
   runner=prek
