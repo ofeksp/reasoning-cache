@@ -23,7 +23,7 @@ the first live B run (M5).
 | 03b | [Phase 5 completion: J in the loop (critiques back to B as data), registry reuse search, registration of accepted functions](03b-judge-reuse-register.md) | 03a | tests, rust, security, spec |
 | 03c | [Per-build cost cap, cleanup of failed candidates' components](03c-cost-cap.md) | 03b | tests, rust, security, spec |
 | 04 | [Root-level validation Stage 1 + Stage 2 (T extracts the parameters N times, D8) and entry-point registration (template and original input)](04-root-validation.md) | 03 | tests, rust, security, spec |
-| 05 | Cache store and loader: persisted manifest of functions and entry points, components pinned by digest; the loader accepts only `build_function` outputs (**entry condition 1**) | 04 | tests, rust, security, spec |
+| 05 | [Cache store and loader](05-cache-store.md): persisted manifest of functions and entry points, components pinned by digest; the loader accepts only `build_function` outputs (**entry condition 1**) | 04 | tests, rust, security, spec |
 | 06 | Pipeline driver `build_cache(query, transcript, golden)`, `arc build` CLI, `e2e_build` on scripted B/J/T fakes that rebuild the GSM8K cache of `guests/gsm8k/` | 05 | tests, rust, security, spec |
 | 07 | Builder hardening: pipeline-wide caps (functions per plan, total build attempts, total B/J/T calls, prompt and response bytes, wall time), review-driven residuals known by then | 06 | tests, rust, security |
 | 08 | [Build-environment hardening in `arc-host`](08-build-env-hardening.md) (**entry conditions 2–5**, D35 residuals c/f), scope per the manager's answer below | 01 (independent crate) | tests, rust, security |
