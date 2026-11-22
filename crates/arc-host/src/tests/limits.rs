@@ -7,6 +7,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::function::config;
+use super::private_tempdir;
 use crate::function_build::build_function_with;
 use crate::guest_build::run_group;
 use crate::{BuildOptions, FunctionBuildConfig, HostError, SourceGate};
@@ -234,7 +235,7 @@ fn watchdog_interval_is_honoured() {
 /// starts (no busy `ps` loop, no panic); an interval longer than the timeout is clamped to it.
 #[test]
 fn watchdog_rejects_bad_intervals() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let marker = dir.path().join("RAN");
     let touch = || {
         let mut cmd = Command::new("/usr/bin/touch");
@@ -340,7 +341,7 @@ fn write_under_cap(file: &Path, bytes: u64, cap: u64) -> bool {
 /// dash.)
 #[test]
 fn file_size_limit_boundary() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let f = dir.path().join("out");
     assert!(
         write_under_cap(&f, 8192, 8192),
@@ -374,7 +375,7 @@ fn file_size_limit_boundary() {
 #[test]
 fn file_size_limit_stops_a_real_build() {
     let _heavy = super::heavy_lock();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let cache = dir.path().join("cache");
     let mut config = config(&cache);
     config.build.file_size_bytes = Some(8 * MIB);

@@ -13,7 +13,9 @@
 //! created, and the environment rustc gave the host linker carries no planted variable. A spy
 //! `cc`, given as the toolchain's `cc` directory (D40: `cc` no longer comes from `PATH`; the
 //! spy is also first in the inherited `PATH`), records that environment; it must have run, which shows
-//! the host links (where planted linkers would run) happened.
+//! the host links (where planted linkers would run) happened. The spy directory also links the
+//! system `ld` (D40: a given `cc` directory must provide what the compiler driver looks up on
+//! the build's fixed `PATH`; gcc on Linux finds `ld` there).
 //!
 //! The `control_*` tests run plain cargo with each vector alone and show it **does** take
 //! effect without the isolation, so the isolation tests are not vacuous. Slice 01 found that a
@@ -23,8 +25,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use super::engine;
 use super::function::{copy_registry, real_cargo_home};
+use super::{engine, private_tempdir, write_private};
 use crate::function_build::{
     CRATES_IO_DIR, GENERATED_RS, TEMPLATE_FILES, TEMPLATE_MANIFEST, locked_crates,
 };
@@ -35,11 +37,11 @@ const ECHO: &str = "pub fn run() -> Result<(), String> {\n    arc_guest::narrate
 /// A planted variable that must never reach the build's processes.
 const PLANTED_VAR: &str = "ARC_PLANTED_MARKER";
 
-/// Writes an executable `#!/bin/sh` script.
+/// Writes an executable `#!/bin/sh` script (missing parents `0700`, whatever the umask: the
+/// spy `cc` directory is owner/mode-checked as the toolchain's `cc` directory).
 fn script(path: &Path, body: &str) {
     use std::os::unix::fs::PermissionsExt as _;
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
+    write_private(path, format!("#!/bin/sh\n{body}"));
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
@@ -99,7 +101,7 @@ struct Plant {
 
 impl Plant {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         let marker = root.join("PWNED");
         let touch = format!("touch '{}'\n", marker.display());
@@ -112,14 +114,24 @@ impl Plant {
         let spy_bin = root.join("spy-bin");
         let spy_out = root.join("spy-out");
         std::fs::create_dir_all(&spy_out).unwrap();
+        let real_cc = which("cc");
         script(
             &spy_bin.join("cc"),
             &format!(
                 "/usr/bin/env > '{}/cc-env.'$$\nexec '{}' \"$@\"\n",
                 spy_out.display(),
-                which("cc").display()
+                real_cc.display()
             ),
         );
+        // The spy directory is the build's whole `cc` part of `PATH` (D40), so it must also
+        // provide what the compiler driver looks up there: gcc finds `ld` through `PATH`.
+        let real_ld = real_cc.with_file_name("ld");
+        let real_ld = if real_ld.is_file() {
+            real_ld
+        } else {
+            which("ld")
+        };
+        std::os::unix::fs::symlink(&real_ld, spy_bin.join("ld")).unwrap();
 
         let evil_build_rs = format!(
             "fn main() {{ let _ = std::fs::write({:?}, \"build.rs\"); }}\n",

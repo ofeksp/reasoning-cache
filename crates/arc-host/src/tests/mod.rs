@@ -44,6 +44,70 @@ fn heavy_lock() -> std::fs::File {
     file
 }
 
+/// A temporary directory created `0700` whatever the process umask: under `umask 002`
+/// (Ubuntu's default) `tempfile::tempdir()` makes it `0775`, which the owner/mode checks of the
+/// toolchain and of `build_function`'s directories refuse.
+fn private_tempdir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt as _;
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
+/// `create_dir_all` whose created directories are `0700` whatever the process umask.
+fn private_dir_all(path: &Path) {
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .unwrap();
+}
+
+/// Writes `contents` to `path` (mode `0644` whatever the process umask), creating missing
+/// parents `0700`.
+fn write_private(path: &Path, contents: impl AsRef<[u8]>) {
+    use std::os::unix::fs::PermissionsExt as _;
+    private_dir_all(path.parent().unwrap());
+    std::fs::write(path, contents).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+/// The helpers above create `0700` directories and `0644` files even under `umask 002`.
+/// Changing the umask is process-wide, so this runs only where each test has a process of its
+/// own (nextest); under `cargo test` it would race the other tests' directory creation.
+#[test]
+fn private_helpers_ignore_the_umask() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if std::env::var_os("NEXTEST_EXECUTION_MODE").as_deref() != Some("process-per-test".as_ref()) {
+        eprintln!("skipped: needs nextest's process-per-test mode");
+        return;
+    }
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let old = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o002));
+    let dir = private_tempdir();
+    let nested = dir.path().join("a/b");
+    private_dir_all(&nested);
+    let file = dir.path().join("c/d/f");
+    write_private(&file, "x");
+    // Control: plain creation under the same umask is group writable.
+    let plain = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("plain")).unwrap();
+    rustix::process::umask(old);
+    assert_eq!(mode(&dir.path().join("plain")), 0o775, "control");
+    assert_eq!(mode(plain.path()), 0o775, "control");
+    for d in [
+        dir.path(),
+        &dir.path().join("a"),
+        &nested,
+        &dir.path().join("c/d"),
+    ] {
+        assert_eq!(mode(d), 0o700, "{}", d.display());
+    }
+    assert_eq!(mode(&file), 0o644);
+}
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
