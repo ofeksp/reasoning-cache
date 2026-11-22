@@ -1,6 +1,6 @@
 //! [`BuilderConfig`]: B's planning granularity, format retries and the size caps (D8, D37),
 //! plus the judge committee and the static narration check of Phase 5 (D38) and the Phase 5
-//! candidate loop (D39).
+//! candidate loop (D39) with its reuse search (D41).
 
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +32,13 @@ pub const MAX_FUNCTION_ITERATIONS_CEILING: u32 = 20;
 /// Smallest `max_feedback_bytes` a config may ask for: room for a few problems and the
 /// entry counting the dropped ones (D39).
 pub const MIN_FEEDBACK_BYTES: usize = 1024;
+
+/// Most reuse candidates a config may show B per function (D41 b): each one's source goes
+/// into every candidate request of that function.
+pub const MAX_REUSE_CANDIDATES: usize = 8;
+
+/// Smallest `max_reuse_bytes` a config may ask for (D41 b).
+pub const MIN_REUSE_BYTES: usize = 1024;
 
 /// Settings of B's analysis phases (D37), of the judge J and of the narration check (D38). Build from [`BuilderConfig::default`] and set
 /// fields; [`crate::Builder::new`] rejects an invalid config ([`BuilderConfig::validate`]).
@@ -85,6 +92,14 @@ pub struct BuilderConfig {
     /// Most inputs, and most outputs, of one planned function: they become a payload and a
     /// written set in Phase 5. Default 16 (D39).
     pub max_function_io: usize,
+    /// Closest functions already in the library that B is shown, and may reuse, before
+    /// writing a function (§2.2.1 Phase 5, "first searches the existing registry"). Default
+    /// 3, at most [`MAX_REUSE_CANDIDATES`]; 0 disables reuse (D41 b).
+    pub reuse_candidates: usize,
+    /// Largest reuse-candidate list in a Phase 5 request, measured on the escaped JSON sent:
+    /// sources are cut and hits dropped to fit. Default 64 KiB, at least
+    /// [`MIN_REUSE_BYTES`] (D41 b).
+    pub max_reuse_bytes: usize,
 }
 
 impl Default for BuilderConfig {
@@ -107,6 +122,8 @@ impl Default for BuilderConfig {
             max_function_iterations: 5,
             max_feedback_bytes: 32 * 1024,
             max_function_io: 16,
+            reuse_candidates: 3,
+            max_reuse_bytes: 64 * 1024,
         }
     }
 }
@@ -146,12 +163,26 @@ pub enum ConfigError {
         /// The configured value.
         value: u8,
     },
+    /// `reuse_candidates` is above [`MAX_REUSE_CANDIDATES`].
+    #[error("builder config: reuse_candidates {value} is above {MAX_REUSE_CANDIDATES}")]
+    TooManyReuseCandidates {
+        /// The configured value.
+        value: usize,
+    },
+    /// `max_reuse_bytes` is below [`MIN_REUSE_BYTES`].
+    #[error("builder config: max_reuse_bytes {value} is below {MIN_REUSE_BYTES}")]
+    ReuseCapTooSmall {
+        /// The configured value.
+        value: usize,
+    },
 }
 
 impl BuilderConfig {
     /// Every cap must be at least 1, `max_format_retries` at most
     /// [`MAX_FORMAT_RETRIES_CEILING`], `max_function_iterations` at most
-    /// [`MAX_FUNCTION_ITERATIONS_CEILING`] and `judge_committee_size` at most [`MAX_COMMITTEE_SIZE`].
+    /// [`MAX_FUNCTION_ITERATIONS_CEILING`], `judge_committee_size` at most [`MAX_COMMITTEE_SIZE`],
+    /// `reuse_candidates` (which may be 0) at most [`MAX_REUSE_CANDIDATES`] and
+    /// `max_reuse_bytes` at least [`MIN_REUSE_BYTES`].
     pub fn validate(&self) -> Result<(), ConfigError> {
         let caps = [
             ("max_query_bytes", self.max_query_bytes),
@@ -181,6 +212,7 @@ impl BuilderConfig {
             ),
             ("max_feedback_bytes", self.max_feedback_bytes),
             ("max_function_io", self.max_function_io),
+            ("max_reuse_bytes", self.max_reuse_bytes),
         ];
         if let Some((field, _)) = caps.into_iter().find(|(_, v)| *v == 0) {
             return Err(ConfigError::Zero { field });
@@ -205,6 +237,16 @@ impl BuilderConfig {
                 value: self.judge_committee_size,
             });
         }
+        if self.reuse_candidates > MAX_REUSE_CANDIDATES {
+            return Err(ConfigError::TooManyReuseCandidates {
+                value: self.reuse_candidates,
+            });
+        }
+        if self.max_reuse_bytes < MIN_REUSE_BYTES {
+            return Err(ConfigError::ReuseCapTooSmall {
+                value: self.max_reuse_bytes,
+            });
+        }
         Ok(())
     }
 }
@@ -227,12 +269,14 @@ mod tests {
         assert_eq!(c.max_function_iterations, 5);
         assert_eq!(c.max_feedback_bytes, 32 * 1024);
         assert_eq!(c.max_function_io, 16);
+        assert_eq!(c.reuse_candidates, 3);
+        assert_eq!(c.max_reuse_bytes, 64 * 1024);
         assert_eq!(c.validate(), Ok(()));
     }
 
     #[test]
     fn invalid_config_rejected() {
-        let fields: [(&str, fn(&mut BuilderConfig)); 15] = [
+        let fields: [(&str, fn(&mut BuilderConfig)); 16] = [
             ("max_query_bytes", |c| c.max_query_bytes = 0),
             ("max_transcript_bytes", |c| c.max_transcript_bytes = 0),
             ("max_reply_bytes", |c| c.max_reply_bytes = 0),
@@ -252,6 +296,7 @@ mod tests {
             ("max_function_iterations", |c| c.max_function_iterations = 0),
             ("max_feedback_bytes", |c| c.max_feedback_bytes = 0),
             ("max_function_io", |c| c.max_function_io = 0),
+            ("max_reuse_bytes", |c| c.max_reuse_bytes = 0),
         ];
         for (field, zero) in fields {
             let mut c = BuilderConfig::default();
@@ -296,6 +341,29 @@ mod tests {
             c.validate(),
             Err(ConfigError::CommitteeTooLarge {
                 value: MAX_COMMITTEE_SIZE + 1
+            })
+        );
+        // Reuse (D41 b): 0 disables it, at most the ceiling; the data cap has a floor.
+        let mut c = BuilderConfig::default();
+        c.reuse_candidates = 0;
+        assert_eq!(c.validate(), Ok(()));
+        c.reuse_candidates = MAX_REUSE_CANDIDATES;
+        assert_eq!(c.validate(), Ok(()));
+        c.reuse_candidates = MAX_REUSE_CANDIDATES + 1;
+        assert_eq!(
+            c.validate(),
+            Err(ConfigError::TooManyReuseCandidates {
+                value: MAX_REUSE_CANDIDATES + 1
+            })
+        );
+        let mut c = BuilderConfig::default();
+        c.max_reuse_bytes = MIN_REUSE_BYTES;
+        assert_eq!(c.validate(), Ok(()));
+        c.max_reuse_bytes = MIN_REUSE_BYTES - 1;
+        assert_eq!(
+            c.validate(),
+            Err(ConfigError::ReuseCapTooSmall {
+                value: MIN_REUSE_BYTES - 1
             })
         );
     }

@@ -68,3 +68,19 @@ trap or exhausted limit, and missing outputs go back to B as `{stage, message}` 
 together with its previous file, and B writes a corrected one, at most
 `max_function_iterations` times. Limits (fuel, guest time, memory, sizes) are D29; their calibrated
 defaults and the measurements behind them are in `docs/ARCHITECTURE.md`, "D29 calibration".
+
+### Reuse and the judge (D41)
+Before B writes a function, the builder searches the functions already accepted in this build
+(`arc_build::FunctionLibrary`) for the closest descriptions and lists up to `reuse_candidates`
+(default 3) of them in B's data as `reuse_candidates`: description, inputs, outputs and source,
+within `max_reuse_bytes` (a long source is cut, extra candidates are dropped and counted in
+`reuse_dropped`). Instead of `"source"`, B may reply `{"reuse": "<one listed description>"}` (plus
+`test_inputs` for a helper, same rules). The listed function is not rebuilt: it runs as it is with
+this function's payload and must pass the same output and narration checks. Naming anything that
+was not listed, or sending both `reuse` and `source`, is re-asked.
+
+Every function that passes those checks is then judged by J against S's solution. A fail verdict's
+critiques come back to B as feedback entries with stage `judge`, in the data section only, and B
+tries again (a reused function that fails may be followed by a written one). The first function J
+passes is registered in the library under its planned description (a reused one as an alias of the
+same component), so later functions can call it and later reuse searches find it.

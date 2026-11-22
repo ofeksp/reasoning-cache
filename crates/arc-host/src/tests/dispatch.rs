@@ -1577,3 +1577,36 @@ fn callee_written_set_over_the_returned_budget_is_a_recoverable_limit() {
     f.script(&json!([do_script(&callee), {"to_json": 0}]))
         .unwrap();
 }
+
+/// `FunctionRegistry::search` (D13, D41 b): the `k` closest by descending score, below the
+/// `do` threshold too, one embedding per search, nothing embedded when empty.
+#[test]
+fn function_registry_search_top_k_ignores_threshold() {
+    let mut config = HostConfig::default();
+    config.do_min_score = 1.0;
+    let f = Fixture::new(
+        &config,
+        &[
+            ("say hello to the user", "double"),
+            ("double the given number", "double"),
+            ("double a given value twice", "double"),
+        ],
+    );
+    assert!(f.registry.resolve("double a number").unwrap().is_none());
+    let before = f.embedder.calls.load(Ordering::SeqCst);
+    let hits = f.registry.search("double a number", 2).unwrap();
+    assert_eq!(f.embedder.calls.load(Ordering::SeqCst), before + 1);
+    assert_eq!(hits.len(), 2);
+    assert!(hits[0].score >= hits[1].score);
+    assert!(hits.iter().all(|h| h.score < 1.0));
+    assert!(
+        hits.iter().all(|h| h.description.starts_with("double")),
+        "{:?}",
+        hits.iter().map(|h| h.description).collect::<Vec<_>>()
+    );
+    assert_eq!(f.registry.search("double a number", 10).unwrap().len(), 3);
+    assert!(f.registry.search("double a number", 0).unwrap().is_empty());
+    let empty = Fixture::new(&config, &[]);
+    assert!(empty.registry.search("anything", 3).unwrap().is_empty());
+    assert_eq!(empty.embedder.calls.load(Ordering::SeqCst), 0);
+}

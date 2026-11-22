@@ -13,7 +13,9 @@ use arc_llm::{
 use serde_json::json;
 
 use super::*;
-use crate::phases::tests::{body, data_section, fenced, script, system_text, texts};
+use crate::phases::tests::{
+    body, data_section, fenced, private_tempdir, script, system_text, texts,
+};
 use crate::prompts;
 
 const PASS: &str = r#"{"pass": true, "critiques": []}"#;
@@ -413,7 +415,7 @@ fn paid_judge(fake: &Arc<FakeTransport>, dir: &tempfile::TempDir, cap: u64) -> J
 async fn judge_budget_refusal_makes_no_further_call() {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[PASS, PASS, PASS]);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let err = paid_judge(&fake, &dir, 1)
         .judge(&run(), &reference())
         .await
@@ -435,7 +437,7 @@ async fn judge_budget_refusal_makes_no_further_call() {
 async fn paid_judge_within_budget_passes() {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[PASS, PASS, PASS]);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let v = paid_judge(&fake, &dir, 100_000_000)
         .judge(&run(), &reference())
         .await
