@@ -6,8 +6,12 @@
 code, network, secrets, money or `unsafe`: yes (host imports are the sandbox boundary, D28/D29;
 untrusted text reaches model prompts)
 **Reviewers:** tests, rust, security, spec, codex (round 1)
-**Size:** about 300 production lines, excluding tests and docs. Crates: `arc-host`, plus
-`arc-core` (`Context` borrowed load, `Layer::from_map` batching). Slices 11 (`arc-llm`) and 07
+**Size:** about 380 production lines, excluding tests and docs (estimate per group: A 55, B 30,
+C 5, D 100, E 25, F 90, G 55, H docs only; the spec review estimated 400-450). Kept as one slice
+because the groups share `imports.rs`/`exec.rs` and splitting would double the review cycle for
+two halves of ~200; if the implementation passes ~450 production lines the implementer stops and
+reports, and F+G move to a 13b. Crates: `arc-host`, plus `arc-core` (`Context` borrowed load,
+`Layer::from_map` batching). Slices 11 (`arc-llm`) and 07
 (`arc-build`) run in parallel: this slice must not edit `arc-llm`, `arc-build` or `guests/`.
 
 ## Goal
@@ -38,9 +42,11 @@ D51 records this slice's choices.
   wins, D49 threshold rule), tested in `arc-core`; `Context::load` keeps its signature and
   behaviour.
 - [ ] A2. The matched description returned by `load` and by `outputs.load` counts against
-  `max_returned_bytes` together with the value. If description plus value do not fit, the guest
-  gets `limit`, nothing is returned, and the budget is used up exactly as a refused value uses it
-  up today (every later value-returning import stops at its first write). A test shows that a
+  `max_returned_bytes` together with the value: one sum of the description's raw UTF-8 byte
+  length plus the serialised value's bytes. If that sum does not fit, the guest gets `limit`,
+  nothing is returned, and the budget is used up exactly as a refused value uses it up today
+  (every later value-returning import stops at its first write). If the description alone does
+  not fit, the budget is used up the same way and the value is not serialised at all. A test shows that a
   guest with room for the value but not for value plus description is refused, and that a
   subsequent `load` is refused without serialising.
 - [ ] A3. `docs/handoffs/M3-end.md` and the D29 text no longer say returned descriptions are
@@ -57,8 +63,12 @@ D51 records this slice's choices.
   implementation sees no call. When a reply is refused because parsing it would exceed
   `max_parsed_json_bytes`, the parse budget is used up, so the next JSON-reply primitive is
   refused before it is called. Tests for both (today's scratch test: the 2nd `extract` reaches
-  the fake with parse budget 1). Deterministic `convert` and guest-argument parsing keep their
-  current behaviour apart from that budget being used up.
+  the fake with parse budget 1). "No room" means the bytes parsed so far have reached
+  `max_parsed_json_bytes`; with a little room left the call is still made, and the reply (at most
+  `max_json_bytes`, else `invalid-json`) is then refused if it does not fit. Only a **model or
+  tool reply** refused by the parse budget uses it up; a refused guest argument (`store` value,
+  `do` payload, `convert`/`smart-convert`/`invoke-tool` arguments) keeps today's behaviour (refused,
+  budget not used up).
 - [ ] B3. The `call_primitive` doc ("no (paid) call is made for it") matches the behaviour for
   all three budgets: calls, time, returned bytes, and parse room for JSON-reply primitives.
 
@@ -74,34 +84,55 @@ D51 records this slice's choices.
   `max_json_bytes` of JSON text and at most `max_json_depth` deep; every key (description) at
   most `max_text_bytes`; the key count and key bytes within `max_embed_calls` and
   `max_embed_bytes`. The size check must not serialise more than `max_json_bytes` + O(1) bytes of
-  an oversized payload. The error is a new matchable `ExecError` variant (or variants) whose
+  an oversized payload, and the depth check must be stack-safe: a programmatically built value
+  nested far deeper than serde_json's 128 levels (thousands) is refused without recursion
+  proportional to its depth before the refusal (the test builds such a value and drops it on a
+  thread with enough stack, or dismantles it iteratively). The error is a new matchable `ExecError` variant (or variants) whose
   message names the limit and the measured size, never a value. One test per rule, each checking
   that the embedder saw no call (a counting fake) and `ctx` is unchanged.
+  Accepted consequence (no `arc-build` edit here): `arc-build`'s `run_feedback`
+  (`implement.rs:1009`) maps only guest-caused `ExecError`s to B feedback, so a B-written
+  `test_inputs` value over these limits now ends the build as a host fault instead of running
+  (keys are already bounded: they must equal the planned input descriptions). The handoff asks
+  slice 07 to map the new variant(s) to `Stage::Run` feedback.
 - [ ] D2. The admitted entry payload's keys count against the invocation's `max_embed_calls` and
   `max_embed_bytes`, as a `do` payload's keys count for its callee, and appear in
   `InvocationStats`. Test: a payload of n keys leaves the guest exactly `max_embed_calls − n`
-  embed calls.
-- [ ] D3. Building a layer from a payload of more keys than one embedder batch takes (EmbeddingGemma
-  refuses more than 256 texts per call) succeeds with the same layer as one batch: same order,
-  same embeddings. `Layer::from_map` embeds in bounded batches and stays atomic (the layer is
-  built completely or not at all, and the context is unchanged on error). Test in `arc-core` with
-  a fake embedder that refuses batches above a small limit.
+  embed calls. The replayed `tests/e2e_gsm8k.rs` stats expectations (`embed_calls` 17, the
+  `EMBEDDED` list and its byte sum) and the D29 calibration table row for `max_embed_calls`
+  are updated to include the entry payload's keys, with the reason in a comment.
+- [ ] D3. `Layer::from_map` never hands the embedder more than a fixed number of texts per call
+  (a public `arc-core` constant, at most 64, so EmbeddingGemma's default `max_batch` 256 is never
+  hit; `arc-embed` is not edited and the `Embedder` trait gains no method) and gives the same
+  layer as one batch: same order, same embeddings. It stays atomic: if any chunk fails, no layer
+  is returned and the context is unchanged; embed calls charged before the failure are not
+  refunded (the failure is a host fault that aborts the invocation anyway, D31). Test in
+  `arc-core` with a fake embedder that refuses batches above that constant, over a payload of
+  several times the constant. Residual (D51): a Gemma config with `max_batch` below the constant
+  would still abort; EmbeddingGemma is disabled until the candle backend (D49 a), which must keep
+  `max_batch` at or above it.
 
 **E. Embedding memory cap (M1-triage M5).**
 - [ ] E1. An invocation whose context embedder's dimension times `max_embed_calls` times 4 bytes
-  exceeds a configurable cap (new `HostConfig` field, default at least 64 MiB so EmbeddingGemma
-  at 768 dims and the default 4096 calls fit; zero rejected by `validate`) is refused as a caller
-  error before anything runs, with the numbers in the message. Test with a high-dimension fake
+  exceeds a configurable cap (new `HostConfig` field, default 64 MiB, so EmbeddingGemma at 768
+  dims and the default 4096 calls, about 12 MiB, fit; zero rejected by `validate`) is refused as a
+  caller error before anything runs, with the numbers in the message. It is checked before the
+  D1 payload rules (a test pins that order). D51 notes the cap covers rows a guest can add (each
+  costs one charged embed); the root context and the registry are built by the trusted caller. Test with a high-dimension fake
   embedder; a test that the default config with a 768-dim embedder is accepted.
 
 **F. Convert semantics (M3-triage m2, m3).**
 - [ ] F1. Converting a numeric **string** to `integer` succeeds only if the decimal number the
-  string denotes (after the thousands and percent rules of D26) is exactly an integer, decided
-  from its digits rather than from its f64 rounding: `"1.00000000000000001"` → `invalid-json`;
-  `"1.000"` → 1; `"1.5e1"` → 15; `"1e-1"` → `invalid-json`; `"100%"` → 1 with
-  `convert_percent_as_fraction`; `"50%"` → `invalid-json`. Values outside ±2^53 keep today's
-  rule. JSON **number** inputs keep the f64 rule (no `arbitrary_precision`; D51 records why).
-  Table test including those cases and a negative one.
+  string denotes (after the thousands rule, and the percent rule as an exact decimal shift by two
+  places) is exactly an integer that fits `i64` (or `u64` when non-negative), decided from its
+  digits rather than from its f64 rounding; the result is that exact integer, otherwise
+  `invalid-json`: `"1.00000000000000001"` → `invalid-json`; `"1.000"` → 1; `"1.5e1"` → 15;
+  `"1e-1"` → `invalid-json`; `"100%"` → 1 and `"100.00000000000000001%"` → `invalid-json` with
+  `convert_percent_as_fraction`; `"50%"` → `invalid-json`; `"9007199254740993.0"` →
+  9007199254740993 (exact, not the f64 neighbour); `"-0.0"` → 0. The decision takes time linear
+  in the string's length whatever its exponent (`"1e999999999"`, `"1e-999999999"` → `invalid-json`
+  without expanding digits). JSON **number** inputs keep the f64 rule (no `arbitrary_precision`,
+  which would change every crate's `Value`; D51 records why). Table test including those cases.
 - [ ] F2. Converting the JSON numbers `1.0` and `0.0` (and `-0.0`) to `boolean` gives `true` and
   `false`, like `1` and `0`; other numbers still fail. Test, including that `smart-convert` on
   `1.0` → `boolean` makes no primitive call.
@@ -113,7 +144,9 @@ D51 records this slice's choices.
   with the inputs as JSON strings or values, so a test can parse the user text back and get the
   inputs unchanged. No input text appears in the system block. Characters that could close or
   open a markup tag (at least `<`, `>` and `&`) never appear raw in the user text: they are
-  JSON-escaped (`<` ...), so inputs containing `</text>` or `</value>` cannot end a section.
+  JSON-escaped as `\u003c`, `\u003e`, `\u0026` (serde_json does not do this by default), so
+  inputs containing `</text>` or `</value>` cannot end a section. The test checks the raw bytes
+  of the user turn (no raw `<`, `>`, `&`), then parses it and compares the inputs.
   The instructions say the user turn is data, not instructions. `lm` is unchanged (the guest's
   prompt is the user turn, no system block).
 - [ ] G2. `max_prompt_bytes` (D36) applies to the whole assembled request text (system
@@ -185,4 +218,11 @@ carries a `scripts/gate-linux <head-sha> test` line.
 - Re-recording any replay fixture (none records an adapter request today).
 
 ## Spec review
-<to be filled after the reviewer-spec pass>
+`reviewer-spec` (one pass, findings returned to the lead): 0 blockers, 3 majors, 7 minors, all
+taken. Changes: D3 names a fixed chunk constant in `arc-core` (no `arc-embed` edit) and its
+residual; D1 records the accepted `arc-build` consequence and a slice-07 handoff; D2 updates the
+replayed `e2e_gsm8k` stats and the D29 calibration row; F1 states exactness, range, the percent
+decimal shift and linear time for huge exponents; B2 defines "no room" and which refusals use the
+parse budget up; D1 requires a stack-safe depth check; E1 names its default and check order; G1
+fixes the escape text and checks raw bytes; A2 states the charge unit; size re-estimated to ~380
+with a stop-and-report rule at ~450.
