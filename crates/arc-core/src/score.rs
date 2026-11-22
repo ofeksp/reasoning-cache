@@ -55,6 +55,16 @@ mod tests {
     }
 
     #[test]
+    fn exactly_the_tolerance_below_hits() {
+        // 0.5 - 2^-21 and its sum with the tolerance are exact in f32, so this pins
+        // the comparison as inclusive (`>=`), and one ULP lower misses.
+        let edge = 0.5 - SCORE_TOLERANCE;
+        assert_eq!(edge + SCORE_TOLERANCE, 0.5);
+        assert!(meets_threshold(edge, 0.5));
+        assert!(!meets_threshold(edge.next_down(), 0.5));
+    }
+
+    #[test]
     fn nan_never_meets() {
         for min in [-1.0, 0.0, 0.5, 1.0] {
             assert!(!meets_threshold(f32::NAN, min));

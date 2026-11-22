@@ -7,9 +7,24 @@ use tempfile::TempDir;
 /// SHA-256 of the bytes `abc` (FIPS 180-2 test vector).
 const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
-/// A fresh, private (0700), unpredictably named directory, removed on drop.
-fn temp_dir() -> TempDir {
-    tempfile::tempdir().unwrap()
+/// A fresh, private (0700 on Unix), unpredictably named directory, removed on drop.
+pub(super) fn temp_dir() -> TempDir {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn temp_dirs_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = temp_dir();
+    let mode = std::fs::metadata(tmp.path()).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700, "{mode:o}");
 }
 
 /// The full message chain of an error (the display of `Backend` is fixed).
@@ -120,6 +135,13 @@ fn from_dir_still_validates_the_config_first() {
     )
     .unwrap_err();
     assert!(chain(&err).contains("max_batch_tokens"), "{}", chain(&err));
+    // Equal limits are valid: the config passes, and only the D49 refusal remains.
+    let equal = GemmaConfig {
+        max_tokens: 4096,
+        max_batch_tokens: 4096,
+        ..GemmaConfig::default()
+    };
+    assert_disabled(&GemmaEmbedder::from_dir(tmp.path(), equal).unwrap_err());
 }
 
 #[test]

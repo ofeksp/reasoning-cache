@@ -366,6 +366,25 @@ mod tests {
     }
 
     #[test]
+    fn embed_counts_past_f32_integer_range() {
+        // Through `embed`, more than 2^24 hits on one bucket: an f32 accumulator
+        // stops at 2^24, exact counts reach 2^24 + 2^20 (M1-triage m6). Single-char
+        // tokens keep the text at about 36 MB.
+        let e = fake(2);
+        let chars: Vec<String> = ('a'..='z').chain('0'..='9').map(String::from).collect();
+        let many = chars.iter().find(|w| slot(&e, w).0 == 0).unwrap();
+        let once = chars.iter().find(|w| slot(&e, w).0 == 1).unwrap();
+        let n = (1_usize << 24) + (1 << 20);
+        let mut text = format!("{many} ").repeat(n);
+        text.push_str(once);
+        let got = e.embed(&[text.as_str()]).unwrap();
+        let sign = |w: &str| if slot(&e, w).1 > 0 { 1.0 } else { -1.0 };
+        let big = sign(many) * (16_777_216.0 + 1_048_576.0);
+        let want = Embedding::new(vec![big, sign(once)]).unwrap();
+        assert_eq!(got[0], want);
+    }
+
+    #[test]
     fn embed_preserves_order_and_count() {
         let e = fake(32);
         let texts = ["alpha", "beta gamma", "", "delta", "alpha"];

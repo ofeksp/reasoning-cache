@@ -416,7 +416,7 @@ mod tests {
     #[test]
     fn dylib_permissions_and_digest_are_checked() {
         use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = super::super::tests::temp_dir();
         let dir = tmp.path().join("dylib");
         std::fs::create_dir_all(&dir).unwrap();
         let lib = dir.join("libfake.so");
@@ -451,7 +451,7 @@ mod tests {
     #[test]
     fn dylib_ancestors_must_not_be_writable_by_others() {
         use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = super::super::tests::temp_dir();
         let base = tmp.path();
         let open = base.join("open");
         std::fs::create_dir_all(&open).unwrap();
@@ -478,7 +478,7 @@ mod tests {
 
     #[test]
     fn later_config_must_match_loaded_dylib() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = super::super::tests::temp_dir();
         let dir = tmp.path().join("later");
         std::fs::create_dir_all(&dir).unwrap();
         let (a, b) = (dir.join("liba.so"), dir.join("libb.so"));
@@ -508,7 +508,7 @@ mod tests {
 
     #[test]
     fn pinned_reads_are_capped() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = super::super::tests::temp_dir();
         let dir = tmp.path().join("cap");
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("f");
