@@ -105,12 +105,33 @@ struct Record {
     estimate_micro_usd: Option<u64>,
     #[serde(default)]
     cost_micro_usd: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "unique_map")]
     by_model: BTreeMap<String, u64>,
     #[serde(default, rename = "unknown_models")]
     _unknown_models: IgnoredAny,
     #[serde(default, rename = "nonstandard")]
     _nonstandard: IgnoredAny,
+}
+
+/// A JSON object of costs whose names are unique (a duplicate would hide an amount).
+fn unique_map<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, u64>, D::Error> {
+    struct Unique;
+    impl<'de> de::Visitor<'de> for Unique {
+        type Value = BTreeMap<String, u64>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an object of costs with unique names")
+        }
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut out = BTreeMap::new();
+            while let Some((k, v)) = map.next_entry::<String, u64>()? {
+                if out.insert(k, v).is_some() {
+                    return Err(de::Error::custom("duplicate model in by_model"));
+                }
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_map(Unique)
 }
 
 fn role<'de, D: Deserializer<'de>>(d: D) -> Result<Role, D::Error> {

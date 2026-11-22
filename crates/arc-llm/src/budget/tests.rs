@@ -1293,3 +1293,30 @@ fn every_written_line_reads_back() {
     assert_eq!(report.role(Role::Judge).open, 1);
     assert!(g.reserve(Role::Target, &req(Role::Target)).is_ok());
 }
+
+/// Codex m2: a `by_model` naming one model twice fails closed (a map would keep only the
+/// last amount). Raw JSONL, since `json!` would drop the duplicate.
+#[test]
+fn duplicate_by_model_name_is_corrupt() {
+    let reserve = reserve_line("r1", "x", NOV, 5).to_string();
+    let settle = |by_model: &str| {
+        format!(
+            r#"{{"v":1,"ts":"{NOV}","kind":"settle","reservation_id":"r1","run_id":"x","role":"S","model":"{OPUS}","cost_micro_usd":1,"by_model":{by_model}}}"#
+        )
+    };
+    for (by_model, ok) in [
+        (format!(r#"{{"{OPUS}":1}}"#), true),
+        (format!(r#"{{"{OPUS}":5,"{OPUS}":1}}"#), false),
+    ] {
+        let (_d, path) = ledger();
+        crate::test_util::create_private_dir_all(path.parent().unwrap()).unwrap();
+        let text = format!("{reserve}\n{}\n", settle(&by_model));
+        crate::test_util::write_private(&path, &text).unwrap();
+        let g = guard(config(&path, "run", u64::MAX, u64::MAX));
+        match g.report() {
+            Ok(_) => assert!(ok, "{by_model}: accepted"),
+            Err(BudgetError::Ledger { line: 2, .. }) => assert!(!ok, "{by_model}: refused"),
+            Err(e) => panic!("{by_model}: {e:?}"),
+        }
+    }
+}

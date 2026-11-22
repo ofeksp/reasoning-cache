@@ -353,3 +353,23 @@ async fn redirect_counts_as_sent_and_errors_hide_the_path() {
     assert!(!text.contains("acct-segment-77"), "{text}");
     assert!(text.contains("http://127.0.0.1:"), "{text}");
 }
+
+/// security m1: a key the server would trim (or an empty one) is refused at setup, so the
+/// redaction always looks for exactly the key that is sent (D50 d).
+#[test]
+fn padded_or_empty_key_is_refused() {
+    for bad in [
+        format!(" {SENTINEL}"),
+        format!("{SENTINEL} "),
+        format!("{SENTINEL}\t"),
+        String::new(),
+    ] {
+        let got = HttpTransport::new(
+            "https://api.anthropic.com",
+            SecretString::from(bad),
+            DEFAULT_TIMEOUT,
+        );
+        assert_eq!(got.err(), Some(SetupError::InvalidKey));
+    }
+    assert!(HttpTransport::new("https://api.anthropic.com", key(), DEFAULT_TIMEOUT).is_ok());
+}

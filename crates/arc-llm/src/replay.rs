@@ -2,19 +2,23 @@
 //! Replay determinism stands in for T's temperature 0 (§3.4, D9).
 //!
 //! A fixture is `<dir>/<key>.json` holding a [`Fixture`]: the request JSON and, in order,
-//! every response recorded for it in one session (HTTP status and raw body; D50 a). The key
-//! is the SHA-256 hex of the canonical request JSON ([`key_of`]). Headers are never stored.
+//! every response recorded for it in one session (HTTP status, raw body and, for an API
+//! error, its `retry-after`; D50 a). The key is the SHA-256 hex of the canonical request
+//! JSON ([`key_of`]). Other headers are never stored.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read as _, Write as _};
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use secrecy::{ExposeSecret, SecretString};
+use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -23,21 +27,31 @@ use crate::transport::{RawReply, SendFuture, Transport, TransportError, sealed};
 use crate::wire::MessagesRequest;
 
 /// Fixture format version the recorder writes ([`Fixture::v`]); version 1 still loads.
-pub const FIXTURE_VERSION: u32 = 2;
+pub(crate) const FIXTURE_VERSION: u32 = 2;
 
-/// Largest fixture file replay reads and the recorder writes (D50 c): a response body at
-/// the client's 32 MiB cap (D34) escaped to at most twice its size inside the fixture (a
+/// Largest fixture file replay reads and the recorder writes (D50 c): a JSON response body
+/// at the client's 32 MiB cap (D34) escaped to at most twice its size inside the fixture (a
 /// JSON body needs one extra byte per `"`, `\` or control character it already escapes),
-/// plus 32 MiB for the stored request and the rest of the file.
-pub const MAX_FIXTURE_BYTES: usize = 2 * crate::http::MAX_BODY + 32 * 1024 * 1024;
+/// plus 32 MiB for the stored request and the rest of the file. A non-JSON body can escape
+/// larger (a control byte becomes `\u00XX`); such a fixture is refused as
+/// [`RecordError::TooLarge`].
+pub(crate) const MAX_FIXTURE_BYTES: usize = 2 * crate::http::MAX_BODY + 32 * 1024 * 1024;
 
-/// Scan work allowed per byte of fixture text (D50 b). A scan does at most about
-/// 3 × (1 + [`MAX_NESTED_JSON`]) = 15 units per byte (each nesting level decodes at most
-/// the bytes of the level above; each decoded byte is visited once and appended twice),
-/// so a well-formed fixture stays under it; the bound is a backstop.
-pub const SCAN_WORK_PER_BYTE: usize = 16;
+/// How deep the scan follows strings that are themselves JSON.
+const MAX_NESTED_JSON: u8 = 4;
+
+/// Deepest nesting of arrays and objects the scan follows in one JSON text (below
+/// `serde_json`'s reader limit of 128, so a fixture the scan accepts can be read back, and
+/// the scan never silently stops at that limit). Deeper is incomplete (D50 b).
+const MAX_JSON_DEPTH: usize = 100;
+
+/// Scan work allowed per byte of fixture text (D50 b): each nesting level decodes at most
+/// the bytes of the level above, and each decoded byte costs at most 5 (visited, appended
+/// to two concatenations, and for an object key also looked up and copied once as a field
+/// name), so no fixture can need more than 5 × (1 + [`MAX_NESTED_JSON`]) per byte.
+pub(crate) const SCAN_WORK_PER_BYTE: usize = 5 * (1 + MAX_NESTED_JSON as usize);
 /// Scan work allowed on top of [`SCAN_WORK_PER_BYTE`] (D50 b).
-pub const SCAN_WORK_BASE: usize = 64 * 1024;
+pub(crate) const SCAN_WORK_BASE: usize = 64 * 1024;
 
 /// Why [`RecordingTransport`] did not write a fixture (or could not be built).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -51,21 +65,22 @@ pub enum RecordError {
         /// Replay key of the exchange.
         key: String,
     },
-    /// A body is not valid JSON and contains a backslash (escaped text could hide a secret
-    /// from the scan), or scanning would exceed the work bound (D50 b); nothing was written.
+    /// The scan could not see every string: a body is not valid JSON and contains a
+    /// backslash (escaped text could hide a secret), or JSON nests deeper than the scan
+    /// follows, or scanning would exceed the work bound (D50 b); nothing was written.
     #[error("refusing to write fixture {key}: body cannot be scanned for secrets")]
     Unscannable {
         /// Replay key of the exchange.
         key: String,
     },
-    /// The fixture would be larger than replay reads ([`MAX_FIXTURE_BYTES`]); nothing was
-    /// written, and earlier responses for the key stay on disk.
-    #[error("refusing to write fixture {key}: {bytes} bytes is over the replay cap")]
+    /// The fixture would be larger than replay reads; nothing was written, and earlier
+    /// responses for the key in this session stay on disk.
+    #[error("refusing to write fixture {key}: over the replay cap of {cap} bytes")]
     TooLarge {
         /// Replay key of the exchange.
         key: String,
-        /// Size the fixture would have had.
-        bytes: usize,
+        /// The cap it would have exceeded.
+        cap: usize,
     },
     /// Serialising or writing the fixture failed; nothing was written.
     #[error("fixture {key}: {message}")]
@@ -82,12 +97,13 @@ const FORBIDDEN: [&str; 2] = ["sk-ant-", "x-api-key"];
 
 /// A request and its recorded responses. Version 2 is
 /// `{"v": 2, "request": …, "responses": [{"status": …, "body": …}, …]}` (at least one
-/// response); version 1 (`{"v": 1, "request": …, "status": …, "body": …}`) loads as one
-/// response. Unknown fields (such as headers) fail to load.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "FixtureFile")]
+/// response; an error response may add `"retry_after_secs"`); version 1
+/// (`{"v": 1, "request": …, "status": …, "body": …}`) loads as one response. Both levels
+/// must be JSON objects; unknown fields (such as headers) and explicit `null`s fail to load.
+/// It always serialises as version 2.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fixture {
-    /// Format version as stored (the recorder writes [`FIXTURE_VERSION`]).
+    /// Format version as stored.
     pub v: u32,
     /// The request as JSON; its [`key_of`] is the file name.
     pub request: Value,
@@ -103,6 +119,15 @@ pub struct Recorded {
     pub status: u16,
     /// Response body exactly as received (2xx), or the error body.
     pub body: String,
+    /// The error's parsed `retry-after` in seconds, replayed with it, so the client makes
+    /// the same retry decision as when it was recorded.
+    #[serde(
+        rename = "retry_after_secs",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub retry_after: Option<u64>,
 }
 
 /// Either fixture version as stored.
@@ -111,28 +136,83 @@ pub struct Recorded {
 struct FixtureFile {
     v: u32,
     request: Value,
+    #[serde(default, deserialize_with = "present")]
     status: Option<u16>,
+    #[serde(default, deserialize_with = "present")]
     body: Option<String>,
-    responses: Option<Vec<Recorded>>,
+    #[serde(default, deserialize_with = "present")]
+    responses: Option<Vec<Obj<Recorded>>>,
 }
 
-impl TryFrom<FixtureFile> for Fixture {
-    type Error = String;
+/// An optional field that may be absent but not `null`.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
 
-    fn try_from(f: FixtureFile) -> Result<Self, String> {
-        let responses = match (f.v, f.status, f.body, f.responses) {
-            (1, Some(status), Some(body), None) => vec![Recorded { status, body }],
-            (FIXTURE_VERSION, None, None, Some(r)) if !r.is_empty() => r,
-            (v @ (1 | FIXTURE_VERSION), ..) => {
-                return Err(format!("malformed version {v} fixture"));
+/// A struct that must be written as a JSON object (serde's derive also takes an array).
+struct Obj<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Obj<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct ObjVisitor<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjVisitor<T> {
+            type Value = T;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
             }
-            (v, ..) => return Err(format!("unsupported fixture version {v}")),
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map))
+            }
+        }
+        d.deserialize_map(ObjVisitor(PhantomData)).map(Obj)
+    }
+}
+
+impl<'de> Deserialize<'de> for Fixture {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let Obj(f) = Obj::<FixtureFile>::deserialize(d)?;
+        let responses = match (f.v, f.status, f.body, f.responses) {
+            (1, Some(status), Some(body), None) => vec![Recorded {
+                status,
+                body,
+                retry_after: None,
+            }],
+            (FIXTURE_VERSION, None, None, Some(r)) if !r.is_empty() => {
+                r.into_iter().map(|Obj(r)| r).collect()
+            }
+            (v @ (1 | FIXTURE_VERSION), ..) => {
+                return Err(de::Error::custom(format!("malformed version {v} fixture")));
+            }
+            (v, ..) => {
+                return Err(de::Error::custom(format!(
+                    "unsupported fixture version {v}"
+                )));
+            }
         };
         Ok(Self {
             v: f.v,
             request: f.request,
             responses,
         })
+    }
+}
+
+impl Serialize for Fixture {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct V2<'a> {
+            v: u32,
+            request: &'a Value,
+            responses: &'a [Recorded],
+        }
+        let (request, responses) = (&self.request, self.responses.as_slice());
+        let v = FIXTURE_VERSION;
+        V2 {
+            v,
+            request,
+            responses,
+        }
+        .serialize(s)
     }
 }
 
@@ -148,10 +228,11 @@ impl Recorded {
         if (200..300).contains(&self.status) {
             Ok(RawReply { body: self.body })
         } else {
+            let retry_after = self.retry_after.map(Duration::from_secs);
             Err(TransportError::from_error_body(
                 self.status,
                 &self.body,
-                None,
+                retry_after,
             ))
         }
     }
@@ -235,8 +316,8 @@ impl ReplayTransport {
     }
 
     /// Look `req` up and return its next response. A fixture whose stored request differs
-    /// from `req` (hand-edited or stale), a non-regular file and a file over
-    /// [`MAX_FIXTURE_BYTES`] are [`TransportError::Io`], never silently used.
+    /// from `req` (hand-edited or stale), a non-regular file and a file over the read cap
+    /// are [`TransportError::Io`], never silently used.
     pub fn lookup(&self, req: &MessagesRequest) -> Result<RawReply, TransportError> {
         let request = request_value(req)?;
         let key = key_of(&request);
@@ -279,16 +360,17 @@ impl Transport for ReplayTransport {
 /// Wraps a transport and writes each exchange to a fixture. Enabled only by `ARC_RECORD=1`
 /// in the client builder (slice M2/04); recording is a live run.
 ///
-/// A 2xx body is stored verbatim. An [`TransportError::Api`] is stored with its status and
-/// an error body rebuilt from its fields (headers such as `retry-after` are dropped). Other
-/// errors pass through unrecorded.
+/// A 2xx body is stored verbatim. An [`TransportError::Api`] is stored with its status, an
+/// error body rebuilt from its fields and its parsed `retry-after` (other headers are
+/// dropped). Other errors pass through unrecorded.
 ///
 /// **Sessions** (D50 a): one `RecordingTransport` is one session. The n-th exchange with a
-/// request key is stored as that key's n-th response: the first one replaces any fixture an
-/// older session left, later ones are appended to it (read back from disk: no bodies are
-/// kept in memory). After a response of a key could not be written, later responses of
-/// that key are refused too, so a fixture never skips one. Two recorders writing the same
-/// key at once: the last write wins (not supported).
+/// request key (in the order exchanges complete) is stored as that key's n-th response: the
+/// first one replaces any fixture an older session left (if it cannot be written, the older
+/// fixture is removed, so replay misses rather than serving it), later ones are appended to
+/// it (read back from disk: no bodies are kept in memory). After a response of a key could
+/// not be written, later responses of that key are refused too, so a fixture never skips
+/// one. Two recorders writing the same key at once: the last write wins (not supported).
 ///
 /// **Never writes a secret.** Before every write, the whole fixture is checked for
 /// `sk-ant-`, `x-api-key` (any case) and every given secret in:
@@ -301,12 +383,14 @@ impl Transport for ReplayTransport {
 ///   every `text` block, in order; array items count under the array's field), so a key
 ///   split across strings is caught.
 ///
-/// The scan's work (bytes of decoded strings visited plus bytes appended to the
-/// concatenations), and so its memory, is bounded by [`SCAN_WORK_PER_BYTE`] × fixture
-/// size + [`SCAN_WORK_BASE`] (D50 b). A body that would exceed it, or that is not valid
-/// JSON but contains a backslash, is refused ([`RecordError::Unscannable`]). A fixture over
-/// [`MAX_FIXTURE_BYTES`] is refused ([`RecordError::TooLarge`]). The remaining documented
-/// exclusion is base64 (or otherwise re-encoded) keys, which are **not** detected.
+/// The scan's work (bytes of decoded strings visited, appended to the concatenations, and
+/// field names looked up or copied), and so its memory, is bounded by
+/// [`SCAN_WORK_PER_BYTE`] × fixture size + [`SCAN_WORK_BASE`] (D50 b). A body the scan
+/// cannot see completely (over that bound, arrays or objects nested more than 100 deep, or
+/// not valid JSON but containing a backslash) is refused ([`RecordError::Unscannable`]). A
+/// fixture over the replay read cap is refused ([`RecordError::TooLarge`]) before it is
+/// serialised past the cap. The remaining documented exclusion is base64 (or otherwise
+/// re-encoded) keys, which are **not** detected.
 ///
 /// **`send` always returns the inner result unchanged**, so a paid reply is never lost to a
 /// failed write. Record failures are collected (a record run must check
@@ -399,13 +483,14 @@ impl<T: Transport> RecordingTransport<T> {
             Ok(raw) => Recorded {
                 status: 200,
                 body: raw.body.clone(),
+                retry_after: None,
             },
             Err(TransportError::Api {
                 status,
                 error_type,
                 message,
                 request_id,
-                ..
+                retry_after,
             }) => {
                 let body = json!({
                     "type": "error",
@@ -415,15 +500,20 @@ impl<T: Transport> RecordingTransport<T> {
                 Recorded {
                     status: *status,
                     body: body.to_string(),
+                    retry_after: retry_after.map(|d| d.as_secs()),
                 }
             }
             Err(_) => return Ok(()),
         };
         let key = key_of(&request);
-        // Held across the write, so concurrent exchanges of one key keep their order.
+        // One lock for all keys, held across the write: a key's responses are stored in the
+        // order their exchanges complete (accepted for a user-run record job, D50 a).
         let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
         let slot = written.entry(key.clone()).or_insert(Some(0));
         let outcome = match *slot {
+            Some(0) => self
+                .write_nth(&key, request, response, 0)
+                .map_err(|e| self.remove_stale(&key, e)),
             Some(n) => self.write_nth(&key, request, response, n),
             None => Err(RecordError::Io {
                 key,
@@ -432,6 +522,19 @@ impl<T: Transport> RecordingTransport<T> {
         };
         *slot = slot.filter(|_| outcome.is_ok()).map(|n| n + 1);
         outcome
+    }
+
+    /// The first response of `key` failed with `e`: remove an older session's fixture, so
+    /// replay misses instead of serving it.
+    fn remove_stale(&self, key: &str, e: RecordError) -> RecordError {
+        match fs::remove_file(fixture_path(&self.dir, key)) {
+            Ok(()) => e,
+            Err(rm) if rm.kind() == ErrorKind::NotFound => e,
+            Err(rm) => RecordError::Io {
+                key: key.to_owned(),
+                message: format!("{e}; the older fixture could not be removed: {rm}"),
+            },
+        }
     }
 
     /// Store `response` as the `n`-th (0-based) response of `key`.
@@ -462,12 +565,19 @@ impl<T: Transport> RecordingTransport<T> {
             fx
         };
         fixture.responses.push(response);
-        let text = serde_json::to_string_pretty(&fixture)
-            .map_err(|e| io(format!("serialising fixture: {e}")))?;
-        if text.len() > self.max_fixture_bytes {
-            let (key, bytes) = (key.to_owned(), text.len());
-            return Err(RecordError::TooLarge { key, bytes });
+        let cap = self.max_fixture_bytes;
+        let mut out = Capped {
+            buf: Vec::new(),
+            cap,
+        };
+        if let Err(e) = serde_json::to_writer_pretty(&mut out, &fixture) {
+            if e.is_io() {
+                let key = key.to_owned();
+                return Err(RecordError::TooLarge { key, cap });
+            }
+            return Err(io(format!("serialising fixture: {e}")));
         }
+        let text = String::from_utf8(out.buf).map_err(|e| io(e.to_string()))?;
         self.check(key, &fixture, &text)?;
         write_atomic(&self.dir, &path, &text).map_err(io)
     }
@@ -476,14 +586,13 @@ impl<T: Transport> RecordingTransport<T> {
     fn check(&self, key: &str, fixture: &Fixture, text: &str) -> Result<(), RecordError> {
         let limit = self.scan_limit.unwrap_or_else(|| scan_limit(text.len()));
         let mut scan = Scan::new(limit);
-        let mut unscannable = Strings::new(&mut scan)
-            .deserialize(&fixture.request)
-            .is_err();
+        let _incomplete = Strings::new(&mut scan).deserialize(&fixture.request);
+        let mut unscannable = false;
         for r in &fixture.responses {
             // A body we cannot decode may hide escaped text (unicode escapes ...).
-            unscannable |= scan.text(&r.body, 0).is_err() && r.body.contains('\\');
+            unscannable |= scan.text(&r.body).is_err() && r.body.contains('\\');
         }
-        if unscannable || scan.over {
+        if unscannable || scan.incomplete {
             return Err(RecordError::Unscannable {
                 key: key.to_owned(),
             });
@@ -512,18 +621,37 @@ impl<T: Transport> RecordingTransport<T> {
     }
 }
 
-/// Whether `text` may hold `secret` (the live client's key, D50 d): literally, in any
-/// string the recorder's scan decodes or concatenates, or (conservatively) when `text` is
-/// not valid JSON but contains a backslash, or exceeds the scan bound.
-pub(crate) fn may_contain(text: &str, secret: &str) -> bool {
-    let mut scan = Scan::new(scan_limit(text.len()));
-    let failed = scan.text(text, 0).is_err();
-    (failed && (scan.over || text.contains('\\')))
-        || scan.texts().chain([text]).any(|s| s.contains(secret))
+/// A writer that refuses to grow past `cap` bytes (an IO error), so an oversized fixture is
+/// never materialised.
+struct Capped {
+    buf: Vec<u8>,
+    cap: usize,
 }
 
-/// How deep the scan follows strings that are themselves JSON.
-const MAX_NESTED_JSON: u8 = 4;
+impl io::Write for Capped {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        if self.buf.len().saturating_add(b.len()) > self.cap {
+            return Err(io::Error::other("over the fixture cap"));
+        }
+        self.buf.extend_from_slice(b);
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Whether `text` may hold `secret` (the live client's key, D50 d): literally, in any
+/// string the recorder's scan decodes or concatenates, or (conservatively) when the scan
+/// cannot see all of `text` (not valid JSON but containing a backslash, too deep, or over
+/// the scan bound).
+pub(crate) fn may_contain(text: &str, secret: &str) -> bool {
+    let mut scan = Scan::new(scan_limit(text.len()));
+    let failed = scan.text(text).is_err();
+    (failed && (scan.incomplete || text.contains('\\')))
+        || scan.texts().chain([text]).any(|s| s.contains(secret))
+}
 
 /// The scan work bound for a fixture of `len` bytes (D50 b).
 fn scan_limit(len: usize) -> usize {
@@ -531,73 +659,93 @@ fn scan_limit(len: usize) -> usize {
         .saturating_add(SCAN_WORK_BASE)
 }
 
+/// Why the scan stopped before seeing everything.
+const INCOMPLETE: &str = "scan incomplete (work or depth bound)";
+
 /// Collects every decoded string of some JSON texts, and the concatenations the secret check
 /// runs on, in bounded work (M2-triage M6, M7; D50 b).
 #[derive(Debug)]
 struct Scan {
     /// Every decoded string, in document order.
     all: String,
-    /// Per field name, its decoded strings in order. A field name is copied once.
-    by_field: BTreeMap<String, String>,
-    /// Bytes visited plus bytes appended (plus field names copied).
+    /// Field name → index into `by_field`; each name is looked up once per object member.
+    fields: HashMap<String, usize>,
+    /// Per field, its decoded strings in order (index 0: keys and top-level strings).
+    by_field: Vec<String>,
+    /// Bytes visited, appended, and field names looked up or copied.
     work: usize,
     limit: usize,
-    /// Set when a string would have taken `work` past `limit` (it is not taken).
-    over: bool,
+    /// Set when the scan stopped early: a string would have taken `work` past `limit`
+    /// (it is not taken), or JSON nested deeper than [`MAX_JSON_DEPTH`].
+    incomplete: bool,
 }
 
 impl Scan {
     fn new(limit: usize) -> Self {
         Self {
             all: String::new(),
-            by_field: BTreeMap::new(),
+            fields: HashMap::from([(String::new(), 0)]),
+            by_field: vec![String::new()],
             work: 0,
             limit,
-            over: false,
+            incomplete: false,
         }
     }
 
-    /// Scan the JSON `text` at nesting `depth`, top-level strings under field `""`.
-    fn text(&mut self, text: &str, depth: u8) -> Result<(), serde_json::Error> {
-        self.json(text, "", depth)
+    /// Scan the JSON `text`, top-level strings under field 0.
+    fn text(&mut self, text: &str) -> Result<(), serde_json::Error> {
+        self.json(text, 0, 0)
     }
 
-    fn json(&mut self, text: &str, field: &str, depth: u8) -> Result<(), serde_json::Error> {
+    fn json(&mut self, text: &str, field: usize, depth: u8) -> Result<(), serde_json::Error> {
         let mut de = serde_json::Deserializer::from_str(text);
         Strings {
             scan: self,
             field,
             depth,
+            nest: 0,
         }
         .deserialize(&mut de)?;
         de.end()
     }
 
-    /// Take the decoded string `s` found under `field`; scan it as JSON too, if it is.
-    fn string(&mut self, s: &str, field: &str, depth: u8) -> Result<(), &'static str> {
-        let new_field = if self.by_field.contains_key(field) {
-            0
-        } else {
-            field.len()
-        };
-        let cost = s.len().saturating_mul(3).saturating_add(new_field);
-        match self.work.checked_add(cost) {
-            Some(w) if w <= self.limit => self.work = w,
+    fn charge(&mut self, n: usize) -> Result<(), &'static str> {
+        match self.work.checked_add(n) {
+            Some(w) if w <= self.limit => {
+                self.work = w;
+                Ok(())
+            }
             _ => {
-                self.over = true;
-                return Err("scan work bound exceeded");
+                self.incomplete = true;
+                Err(INCOMPLETE)
             }
         }
+    }
+
+    /// The index of field `name` (one lookup, and one copy the first time).
+    fn field(&mut self, name: &str) -> Result<usize, &'static str> {
+        self.charge(name.len())?;
+        if let Some(&i) = self.fields.get(name) {
+            return Ok(i);
+        }
+        self.charge(name.len())?;
+        let i = self.by_field.len();
+        self.fields.insert(name.to_owned(), i);
+        self.by_field.push(String::new());
+        Ok(i)
+    }
+
+    /// Take the decoded string `s` found under `field`; scan it as JSON too, if it is.
+    fn string(&mut self, s: &str, field: usize, depth: u8) -> Result<(), &'static str> {
+        self.charge(s.len().saturating_mul(3))?;
         self.all.push_str(s);
-        match self.by_field.get_mut(field) {
-            Some(v) => v.push_str(s),
-            None => {
-                self.by_field.insert(field.to_owned(), s.to_owned());
-            }
+        if let Some(v) = self.by_field.get_mut(field) {
+            v.push_str(s);
         }
-        // Not JSON (or partly): what was visited stays, which only adds to the check.
-        if depth < MAX_NESTED_JSON && self.json(s, field, depth + 1).is_err() && self.over {
-            return Err("scan work bound exceeded");
+        // Not JSON (or partly): what was visited stays, which only adds to the check. A scan
+        // stopped by a bound is not "not JSON": it stops the whole scan.
+        if depth < MAX_NESTED_JSON && self.json(s, field, depth + 1).is_err() && self.incomplete {
+            return Err(INCOMPLETE);
         }
         Ok(())
     }
@@ -606,26 +754,37 @@ impl Scan {
     fn texts(&self) -> impl Iterator<Item = &str> {
         [self.all.as_str()]
             .into_iter()
-            .chain(self.by_field.values().map(String::as_str))
+            .chain(self.by_field.iter().map(String::as_str))
     }
 }
 
 /// Visits every string of one JSON value: every member of every object (a repeated name
-/// included, unlike a `Value`), object keys under field `""`, array items under the array's
-/// field.
+/// included, unlike a `Value`), object keys under field 0, array items under the array's
+/// field. `nest` counts the arrays and objects around it.
 struct Strings<'a> {
     scan: &'a mut Scan,
-    field: &'a str,
+    field: usize,
     depth: u8,
+    nest: usize,
 }
 
 impl<'a> Strings<'a> {
     fn new(scan: &'a mut Scan) -> Self {
         Self {
             scan,
-            field: "",
+            field: 0,
             depth: 0,
+            nest: 0,
         }
+    }
+
+    /// The nesting of this array's or object's members, or an error past [`MAX_JSON_DEPTH`].
+    fn enter<E: de::Error>(&mut self) -> Result<usize, E> {
+        if self.nest >= MAX_JSON_DEPTH {
+            self.scan.incomplete = true;
+            return Err(E::custom(INCOMPLETE));
+        }
+        Ok(self.nest + 1)
     }
 }
 
@@ -670,28 +829,33 @@ impl<'de> Visitor<'de> for Strings<'_> {
             .map_err(E::custom)
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<(), A::Error> {
+        let nest = self.enter()?;
         let (field, depth) = (self.field, self.depth);
         while seq
             .next_element_seed(Strings {
                 scan: &mut *self.scan,
                 field,
                 depth,
+                nest,
             })?
             .is_some()
         {}
         Ok(())
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
+        let nest = self.enter()?;
         while let Some(key) = map.next_key::<String>()? {
             self.scan
-                .string(&key, "", self.depth)
+                .string(&key, 0, self.depth)
                 .map_err(de::Error::custom)?;
+            let field = self.scan.field(&key).map_err(de::Error::custom)?;
             map.next_value_seed(Strings {
                 scan: &mut *self.scan,
-                field: &key,
+                field,
                 depth: self.depth,
+                nest,
             })?;
         }
         Ok(())

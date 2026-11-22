@@ -65,7 +65,11 @@ fn fixture(req: &MessagesRequest, status: u16, body: String) -> Fixture {
     Fixture {
         v: FIXTURE_VERSION,
         request: serde_json::to_value(req).unwrap(),
-        responses: vec![Recorded { status, body }],
+        responses: vec![Recorded {
+            status,
+            body,
+            retry_after: None,
+        }],
     }
 }
 
@@ -151,10 +155,18 @@ fn replays_success_and_error() {
     // The stored error body has exactly the documented keys; nothing about retry.
     let fx = read_fixture(dir.path(), &err_req);
     assert_eq!(fx.v, 2);
-    let [Recorded { status, body: text }] = fx.responses.as_slice() else {
+    let [
+        Recorded {
+            status,
+            body: text,
+            retry_after,
+        },
+    ] = fx.responses.as_slice()
+    else {
         panic!("{fx:?}");
     };
     assert_eq!(*status, 429);
+    assert_eq!(*retry_after, Some(7), "retry-after is kept");
     let body: Value = serde_json::from_str(text).unwrap();
     let keys: Vec<_> = body.as_object().unwrap().keys().collect();
     assert_eq!(keys, ["error", "request_id", "type"]);
@@ -180,7 +192,8 @@ fn replays_success_and_error() {
     assert_eq!(error_type, "rate_limit_error");
     assert_eq!(message, "slow down");
     assert_eq!(request_id.as_deref(), Some("req_1"));
-    assert_eq!(retry_after, None);
+    // The recorded retry-after replays too (D50 a), so the client retries as it did.
+    assert_eq!(retry_after, Some(Duration::from_secs(7)));
 }
 
 #[test]
@@ -216,9 +229,13 @@ fn replay_rejects_bad_fixtures() {
 
     // Unknown version.
     let req = t_request("v3");
-    let mut fx = good(&req, 200);
-    fx.v = 3;
-    write_fixture(dir.path(), &request_key(&req).unwrap(), &fx);
+    let mut v3 = serde_json::to_value(good(&req, 200)).unwrap();
+    v3["v"] = json!(3);
+    fs::write(
+        fixture_path(dir.path(), &request_key(&req).unwrap()),
+        v3.to_string(),
+    )
+    .unwrap();
     io_containing(&req, "version 3");
 
     // Corrupt JSON is Io, not a miss.
@@ -539,16 +556,17 @@ fn oversize_fixture_is_refused() {
         matches!(&got, Err(TransportError::Io(m)) if m.contains("larger than")),
         "{got:?}"
     );
-    // At the cap exactly, it is read (and here fails to parse, as zeros).
-    file.set_len(u64::try_from(MAX_FIXTURE_BYTES).unwrap())
-        .unwrap();
-    let got = block_on(ReplayTransport::new(dir.path()).send(&req));
-    assert!(
-        matches!(&got, Err(TransportError::Io(m)) if !m.contains("larger than")),
-        "{got:?}"
+    // At the cap exactly, it is read (checked on a small cap, to keep the test cheap).
+    let text = serde_json::to_string(&fixture(&req, 200, ok_body("x"))).unwrap();
+    fs::write(&path, &text).unwrap();
+    assert!(super::read_fixture(&path, text.len()).is_ok());
+    let err = super::read_fixture(&path, text.len() - 1).unwrap_err();
+    assert!(err.to_string().contains("larger than"), "{err}");
+    // The documented cap: a maximal body escaped twice over, plus 32 MiB (D50 c).
+    assert_eq!(
+        MAX_FIXTURE_BYTES,
+        2 * crate::http::MAX_BODY + 32 * 1024 * 1024
     );
-    // The cap allows a maximal response body escaped twice over, plus the request (D50 c).
-    const { assert!(MAX_FIXTURE_BYTES >= 2 * crate::http::MAX_BODY) };
 }
 
 #[test]
@@ -652,7 +670,7 @@ fn assert_no_headers(text: &str, what: &str) {
             !(k.contains("header")
                 || k.contains("api-key")
                 || k.contains("authorization")
-                || k.contains("retry")
+                || (k.contains("retry") && k != "retry_after_secs")
                 || k.starts_with("anthropic-")),
             "{what}: header-like key {k:?}"
         );
@@ -836,22 +854,18 @@ fn scan_work_is_bounded() {
 
     // Linear: the work stays within the bound (old code: ~16 KiB copied per item).
     let mut scan = Scan::new(limit);
-    scan.text(&body, 0).unwrap();
-    assert!(!scan.over, "work {} > {limit}", scan.work);
+    scan.text(&body).unwrap();
+    assert!(!scan.incomplete, "work {} > {limit}", scan.work);
     assert!(scan.work <= 8 * body.len(), "work {}", scan.work);
     // Memory is bounded by the same count.
-    let held = scan.all.len()
-        + scan
-            .by_field
-            .iter()
-            .map(|(k, v)| k.len() + v.len())
-            .sum::<usize>();
+    let names: usize = scan.fields.keys().map(String::len).sum();
+    let held = scan.all.len() + names + scan.by_field.iter().map(String::len).sum::<usize>();
     assert!(held <= scan.work, "held {held} > work {}", scan.work);
 
     // Over the bound: refused, before allocating past it.
     let mut tight = Scan::new(scan.work - 1);
-    assert!(tight.text(&body, 0).is_err());
-    assert!(tight.over);
+    assert!(tight.text(&body).is_err());
+    assert!(tight.incomplete);
     assert!(tight.work < scan.work);
 
     // Through the recorder: written, and so is a normal reply of similar size.
@@ -906,4 +920,268 @@ fn split_key_across_array_items_is_caught() {
             "{name}: {errors:?}"
         );
     }
+}
+
+// ---- PR #95 round 1 ----
+
+/// `SECRET` with every `-` as a JSON `u002d` escape.
+fn escaped_secret() -> String {
+    SECRET.replace('-', &format!("{}u002d", char::from(0x5c_u8)))
+}
+
+/// Codex 1: JSON nested past serde's reader limit (128) must not end the scan silently
+/// before a later member that holds an escaped secret, in a fixture or a kept body.
+#[test]
+fn deep_embedded_json_is_unscannable() {
+    let enc = escaped_secret();
+    let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+    let nested = format!(r#"{{"a":{},"k":"{enc}"}}"#, deep(150));
+    for (name, body) in [
+        ("embedded in a text block", ok_body(&nested)),
+        ("top level", nested.clone()),
+    ] {
+        let (errors, written, latched) = record_one(&body, SECRET);
+        assert!(!written, "{name}");
+        assert!(
+            matches!(errors.as_slice(), [RecordError::Unscannable { .. }]),
+            "{name}: {errors:?}"
+        );
+        assert!(latched, "{name}");
+        assert!(may_contain(&body, SECRET), "{name}: kept body");
+    }
+    // Shallower than the scan's limit (100) is scanned and written.
+    let shallow = format!(r#"{{"a":{},"k":"fine"}}"#, deep(90));
+    let (errors, written, _) = record_one(&ok_body(&shallow), SECRET);
+    assert_eq!(errors, []);
+    assert!(written);
+    assert!(!may_contain(&ok_body(&shallow), SECRET));
+}
+
+/// Codex m5: a request nested deeper than replay can read is refused, not written.
+#[test]
+fn request_too_deep_to_replay_is_not_written() {
+    let request = |depth: usize| {
+        let mut v = json!("leaf");
+        for _ in 0..depth {
+            v = Value::Array(vec![v]);
+        }
+        let mut r = t_request("deep");
+        r.messages.push(Message {
+            role: crate::wire::MessageRole::Assistant,
+            content: vec![crate::wire::InputBlock::Raw(
+                crate::wire::ContentBlock::Unknown(json!({"type": "x", "v": v})),
+            )],
+        });
+        r
+    };
+    let dir = crate::test_util::private_tempdir();
+    let fake = FakeTransport::new();
+    fake.push_raw(ok_body("deep")).push_raw(ok_body("ok"));
+    let rec = recorder(fake, dir.path());
+    block_on(rec.send(&request(130))).unwrap();
+    assert!(
+        matches!(
+            rec.take_record_errors().as_slice(),
+            [RecordError::Unscannable { .. }]
+        ),
+        "deep request"
+    );
+    assert_eq!(files_in(dir.path()), Vec::<PathBuf>::new());
+    // A request well inside the limit is written and replays.
+    let ok = request(90);
+    block_on(rec.send(&ok)).unwrap();
+    assert_eq!(rec.take_record_errors(), []);
+    let replayed = block_on(ReplayTransport::new(dir.path()).send(&ok)).unwrap();
+    assert_eq!(replayed.body, ok_body("ok"));
+}
+
+/// rust m1: the worst-case shape (object keys holding the next level, five levels deep)
+/// is scanned within the bound, and is near the documented 25 units per byte.
+#[test]
+fn worst_case_scan_shape_is_recorded() {
+    let mut body = "x".repeat(200 * 1024);
+    for _ in 0..5 {
+        body = json!({ body: "" }).to_string();
+    }
+    let mut scan = Scan::new(usize::MAX);
+    scan.text(&body).unwrap();
+    let ratio = scan.work / body.len();
+    assert!(ratio >= 24, "ratio {ratio}: not the worst case");
+    assert!(scan.work <= scan_limit(body.len()), "work {}", scan.work);
+    let (errors, written, _) = record_one(&body, SECRET);
+    assert_eq!(errors, []);
+    assert!(written);
+}
+
+/// rust m3: when a session's first response for a key cannot be written, an older
+/// session's fixture for it is removed, so replay misses instead of serving it.
+#[test]
+fn failed_first_write_removes_the_older_fixture() {
+    let dir = crate::test_util::private_tempdir();
+    let req = t_request("stale");
+    let fake = FakeTransport::new();
+    fake.push_raw(ok_body("old"));
+    block_on(recorder(fake, dir.path()).send(&req)).unwrap();
+    assert_eq!(files_in(dir.path()).len(), 1);
+    let fake = FakeTransport::new();
+    fake.push_raw(ok_body(SECRET));
+    let rec = recorder(fake, dir.path());
+    block_on(rec.send(&req)).unwrap();
+    assert!(matches!(
+        rec.take_record_errors().as_slice(),
+        [RecordError::SecretDetected { .. }]
+    ));
+    assert_eq!(files_in(dir.path()), Vec::<PathBuf>::new());
+    let got = block_on(ReplayTransport::new(dir.path()).send(&req));
+    assert!(
+        matches!(got, Err(TransportError::ReplayMiss { .. })),
+        "{got:?}"
+    );
+}
+
+/// rust m4: a loaded version-1 fixture serialises as version 2 and reads back the same.
+#[test]
+fn committed_v1_fixtures_round_trip_as_v2() {
+    for path in files_in(Path::new(FIXTURES)) {
+        let fx: Fixture = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(fx.v, 1);
+        let text = serde_json::to_string(&fx).unwrap();
+        let back: Fixture = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.v, FIXTURE_VERSION);
+        assert_eq!(
+            (&back.request, &back.responses),
+            (&fx.request, &fx.responses)
+        );
+    }
+}
+
+/// Codex m3: explicit nulls and positional (array) objects do not load.
+#[test]
+fn fixture_shapes_are_strict() {
+    let request = serde_json::to_value(t_request("strict")).unwrap();
+    let ok = json!({"status": 200, "body": "{}"});
+    assert!(
+        serde_json::from_value::<Fixture>(json!({"v": 2, "request": request, "responses": [ok]}))
+            .is_ok()
+    );
+    for bad in [
+        json!({"v": 2, "request": request, "status": null, "responses": [ok]}),
+        json!({"v": 2, "request": request, "body": null, "responses": [ok]}),
+        json!({"v": 2, "request": request, "responses": [[200, "{}"]]}),
+        json!({"v": 2, "request": request, "responses": [{"status": 200, "body": "{}", "retry_after_secs": null}]}),
+        json!({"v": 2, "request": request, "responses": null}),
+        json!([2, request, [ok]]),
+        json!({"v": 1, "request": request, "status": 200, "body": "{}", "responses": null}),
+        json!({"v": 1, "request": request, "status": null, "body": "{}"}),
+    ] {
+        let text = bad.to_string();
+        assert!(serde_json::from_str::<Fixture>(&text).is_err(), "{text}");
+    }
+}
+
+/// tests m1: a fixture replaced on disk mid-session by a version-1 file with the same
+/// request and count is not appended to.
+#[test]
+fn read_back_refuses_a_v1_fixture() {
+    let dir = crate::test_util::private_tempdir();
+    let req = t_request("swap");
+    let path = fixture_path(dir.path(), &request_key(&req).unwrap());
+    let fake = FakeTransport::new();
+    fake.push_raw(ok_body("one")).push_raw(ok_body("two"));
+    let rec = recorder(fake, dir.path());
+    block_on(rec.send(&req)).unwrap();
+    let v1 = json!({"v": 1, "request": serde_json::to_value(&req).unwrap(),
+                    "status": 200, "body": ok_body("foreign")})
+    .to_string();
+    fs::write(&path, &v1).unwrap();
+    block_on(rec.send(&req)).unwrap();
+    let errors = rec.take_record_errors();
+    assert!(
+        matches!(errors.as_slice(), [RecordError::Io { message, .. }] if message.contains("changed on disk")),
+        "{errors:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        v1,
+        "foreign fixture appended to"
+    );
+}
+
+/// tests m1: a version-2 fixture with the right count but another request is not
+/// appended to.
+#[test]
+fn read_back_refuses_a_foreign_request() {
+    let dir = crate::test_util::private_tempdir();
+    let req = t_request("swap2");
+    let path = fixture_path(dir.path(), &request_key(&req).unwrap());
+    let fake = FakeTransport::new();
+    fake.push_raw(ok_body("one")).push_raw(ok_body("two"));
+    let rec = recorder(fake, dir.path());
+    block_on(rec.send(&req)).unwrap();
+    let foreign = serde_json::to_string(&fixture(&t_request("other"), 200, ok_body("f"))).unwrap();
+    fs::write(&path, &foreign).unwrap();
+    block_on(rec.send(&req)).unwrap();
+    let errors = rec.take_record_errors();
+    assert!(
+        matches!(errors.as_slice(), [RecordError::Io { message, .. }] if message.contains("changed on disk")),
+        "{errors:?}"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), foreign);
+}
+
+/// tests m2: a fixture exactly at the cap is written (replay reads it too).
+#[test]
+fn fixture_exactly_at_cap_is_written() {
+    let req = t_request("exact");
+    let probe = crate::test_util::private_tempdir();
+    let fake = FakeTransport::new();
+    fake.push_raw(ok_body("x"));
+    block_on(recorder(fake, probe.path()).send(&req)).unwrap();
+    let len = fs::metadata(fixture_path(probe.path(), &request_key(&req).unwrap()))
+        .unwrap()
+        .len();
+    let len = usize::try_from(len).unwrap();
+    for (cap, ok) in [(len, true), (len - 1, false)] {
+        let dir = crate::test_util::private_tempdir();
+        let fake = FakeTransport::new();
+        fake.push_raw(ok_body("x"));
+        let rec = recorder(fake, dir.path()).with_max_fixture_bytes(cap);
+        block_on(rec.send(&req)).unwrap();
+        let errors = rec.take_record_errors();
+        assert_eq!(errors.is_empty(), ok, "cap {cap}: {errors:?}");
+        assert_eq!(files_in(dir.path()).len(), usize::from(ok), "cap {cap}");
+    }
+}
+
+/// tests M1, m4: `may_contain` keeps a key-free body, and drops a non-JSON body that hides
+/// an escaped key after the parse error.
+#[test]
+fn may_contain_branches() {
+    let key = "KEY-abc-123";
+    let bs = char::from(0x5c_u8);
+    let enc = key.replace('-', &format!("{bs}u002d"));
+    assert!(!may_contain(r#"{"a":"fine"}"#, key), "key-free JSON kept");
+    assert!(
+        !may_contain(r#"{"a": tru, "b": "fine"}"#, key),
+        "key-free non-JSON kept"
+    );
+    assert!(
+        may_contain(&format!(r#"{{"a": tru, "b": "{enc}"}}"#), key),
+        "escaped key after a parse error"
+    );
+    assert!(may_contain(&format!(r#"{{"b": "{enc}"}}"#), key));
+    assert!(may_contain(&format!("plain {key}"), key));
+}
+
+/// tests m5: JSON embedded many levels deep in a reply is still recorded (the scan stops
+/// decoding at `MAX_NESTED_JSON`).
+#[test]
+fn deep_string_embedded_json_is_still_recorded() {
+    let mut s = json!({"t": "x".repeat(200_000)}).to_string();
+    for _ in 0..12 {
+        s = json!({ "t": s }).to_string();
+    }
+    let (errors, written, _) = record_one(&ok_body(&s), SECRET);
+    assert_eq!(errors, [], "deep nesting");
+    assert!(written);
 }

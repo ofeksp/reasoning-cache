@@ -456,8 +456,14 @@ impl LlmClient {
     }
 
     /// Free: answer from fixtures in `dir` ([`ReplayTransport`]).
+    /// Recorded `retry-after`s are honoured without waiting (replay has no rate limit, D50 a).
     pub fn replay(roles: RoleConfigs, dir: impl Into<PathBuf>) -> Self {
-        Self::new(roles, Mode::Free(Arc::new(ReplayTransport::new(dir))))
+        let client = Self::new(roles, Mode::Free(Arc::new(ReplayTransport::new(dir))));
+        Self {
+            sleep: Arc::new(|_| Box::pin(std::future::ready(()))),
+            probe_timer: false,
+            ..client
+        }
     }
 
     /// Free: a scripted [`FakeTransport`] (pass an `Arc` to keep inspecting it).

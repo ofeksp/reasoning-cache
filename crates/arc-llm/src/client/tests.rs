@@ -2250,3 +2250,134 @@ async fn echoed_key_never_reaches_the_ledger() {
         assert_no_key(&format!("{err} {err:?}"), name);
     }
 }
+
+// ---- PR #95 round 1 ----
+
+/// Codex 2: pricing lowercases flag values, so a mixed-case key in `speed` must still be
+/// redacted from the ledger; the price stays the one the served flag gives.
+#[tokio::test]
+async fn mixed_case_key_in_a_flag_is_redacted_from_the_ledger() {
+    assert_ne!(
+        SENTINEL,
+        SENTINEL.to_ascii_lowercase(),
+        "needs a mixed-case key"
+    );
+    let usage = json!({"input_tokens": 120, "output_tokens": 30, "speed": SENTINEL});
+    let body = response(HAIKU, "end_turn", &usage);
+    let server = server_answering(ResponseTemplate::new(200).set_body_json(&body)).await;
+    let (_d, path) = ledger();
+    let (client, _) = live(&server.uri(), roomy(&path));
+    let err = client
+        .complete(Role::Target, req(Role::Target))
+        .await
+        .unwrap_err();
+    let LlmError::Budget(BudgetError::Flagged { nonstandard, .. }) = &err else {
+        panic!("{err:?}");
+    };
+    assert_eq!(nonstandard, &["speed=<invalid>"]);
+    let settle = &lines(&path)[1];
+    assert_eq!(settle["nonstandard"], json!(["speed=<invalid>"]));
+    assert_eq!(settle["cost_micro_usd"], cost(&body).total().0);
+    let lower = SENTINEL.to_ascii_lowercase();
+    let ledger_text = std::fs::read_to_string(&path).unwrap().to_ascii_lowercase();
+    assert!(!ledger_text.contains(&lower), "{ledger_text}");
+    let err = client
+        .complete(Role::Target, req(Role::Target))
+        .await
+        .unwrap_err();
+    let LlmError::RunStopped { reason } = &err else {
+        panic!("{err:?}");
+    };
+    assert!(reason.to_string().contains("speed=<invalid>"), "{reason}");
+    assert!(
+        !format!("{err} {err:?}")
+            .to_ascii_lowercase()
+            .contains(&lower)
+    );
+}
+
+/// Codex 4: a 429 with a short `retry-after`, then a 200, is one successful call live, and
+/// replays as one successful call (the recorded `retry-after` is replayed too).
+#[tokio::test]
+async fn retry_after_replays_as_recorded() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "1")
+                .set_body_json(api_error("rate_limit_error")),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(ok_body(HAIKU)))
+        .mount(&server)
+        .await;
+    let (_d, ledger_path) = ledger();
+    let fixtures = crate::test_util::private_tempdir();
+    let t = http(&server.uri(), Duration::from_secs(10));
+    let dir = Some(fixtures.path().to_owned());
+    let (sleep, slept) = recorded_sleep();
+    let client = LlmClient::live(RoleConfigs::defaults(), t, roomy(&ledger_path), dir)
+        .unwrap()
+        .with_sleep(sleep);
+    let resp = client.complete(Role::Target, req(Role::Target)).await;
+    assert_eq!(resp.unwrap().model, HAIKU);
+    assert_eq!(slept.lock().unwrap().len(), 1);
+    client.finish().await.unwrap();
+
+    let replay = LlmClient::replay(RoleConfigs::defaults(), fixtures.path());
+    let resp = replay.complete(Role::Target, req(Role::Target)).await;
+    assert_eq!(
+        resp.unwrap().model,
+        HAIKU,
+        "replayed as one successful call"
+    );
+}
+
+/// tests M1: a 2xx body that is not JSON (the parse stops before an escaped key) keeps no
+/// escaped key in the error.
+#[tokio::test]
+async fn non_json_undecodable_body_with_escaped_key_is_dropped() {
+    let enc = escaped_sentinel();
+    let body = format!(r#"{{"id": tru, "note": "{enc}"}}"#);
+    let server =
+        server_answering(ResponseTemplate::new(200).set_body_raw(body, "application/json")).await;
+    let (_d, path) = ledger();
+    let (client, _) = live(&server.uri(), roomy(&path));
+    let err = client
+        .complete(Role::Source, req(Role::Source))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, LlmError::Budget(BudgetError::Undecodable { .. })),
+        "{err:?}"
+    );
+    assert_no_key(&format!("{err} {err:?}"), "non-JSON undecodable");
+}
+
+/// tests m4: a key-free undecodable body is kept for debugging.
+#[tokio::test]
+async fn key_free_undecodable_body_is_kept() {
+    let body = r#"{"id": tru, "note": "harmless"}"#.to_owned();
+    let server =
+        server_answering(ResponseTemplate::new(200).set_body_raw(body.clone(), "application/json"))
+            .await;
+    let (_d, path) = ledger();
+    let (client, _) = live(&server.uri(), roomy(&path));
+    let err = client
+        .complete(Role::Source, req(Role::Source))
+        .await
+        .unwrap_err();
+    let LlmError::Budget(BudgetError::Undecodable {
+        source: TransportError::Decode { body: kept, .. },
+        ..
+    }) = &err
+    else {
+        panic!("{err:?}");
+    };
+    assert_eq!(kept, &body);
+}
