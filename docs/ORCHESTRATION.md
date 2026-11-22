@@ -143,8 +143,11 @@ After the milestone's last slice merges:
 1. **Integration review.** Fresh-context reviewers read the whole milestone's code at `main` (not
    a diff) against the paper sections and the PLAN row it implements: `reviewer-spec` with the
    inherited model (Agent `model` override), plus `reviewer-security` if the milestone touched a
-   security area. Blockers and majors become a fix slice before the milestone closes; minors go
-   into the report.
+   security area, plus the cross-vendor `scripts/codex-review milestone M<n>` (Codex CLI,
+   `gpt-6.2-astra`; user, 2026-11-22) run at the same commit. Codex findings are candidates: a
+   Claude reviewer or the manager confirms each against the code before it counts. Blockers and
+   majors become a fix slice before the milestone closes; minors go into the report, which names
+   the Codex model and commit.
 2. **Report.** Write `docs/milestones/M<n>.md` from `docs/milestones/TEMPLATE.md`, publish it as a
    private Artifact page (keep the same file path, so it updates in place), and put the link in
    the PLAN row and `manager.md`. The demo section shows real command output (tests or the CLI on
@@ -166,9 +169,14 @@ the worst finding.
 | `reviewer-tests` | tests that pass when the code is wrong; starts from `scripts/mutants <n>` survivors | every code slice | inherit |
 | `reviewer-rust` | API design, errors, ownership/async, perf traps, docs | every code slice | inherit |
 | `reviewer-security` | sandboxing of generated code, secrets, model-output injection, `unsafe` | slices touching the sandbox, generated code, network, secrets, money or `unsafe` | inherit |
+| Codex (`scripts/codex-review pr <n> --comment`) | a second vendor's read of the same diff: bugs, paper drift, sandbox/money holes | round 1 of slices touching the sandbox, generated code, secrets or money, run by the lead next to the Claude reviewers; every milestone end (above) | `gpt-6.2-astra` (ChatGPT plan quota, not the API budget) |
 
 - The lead records the classification (and so the reviewers) in the spec; the manager can add
   reviewers.
+- **Codex is evidence, not a reviewer of record.** It runs read-only in a fresh worktree without
+  `.env` and posts nothing itself. The lead triages its findings like a mutant survivor: confirm
+  with code or a test, or dismiss with a reason in the PR. It never runs in tests or gates, and it
+  is not a round-2 reviewer.
 - **Round 2** runs only the types that raised a blocker or major, plus `reviewer-tests` when tests
   changed (`MUTANTS_ONLY` = the files changed since round 1). Money and security slices keep the
   full round 2 of the types they ran. Resume round-1 reviewers with `SendMessage`.
