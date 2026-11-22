@@ -30,6 +30,12 @@ setup OPEN "$A" "$(c "  ready $A r2  ")";      check "marker trimmed"        0 "
 setup OPEN "$A" "$(c "ready $A r1")";          check "other round's marker"  8 ""   7 --ready r2
 setup OPEN "$A" "$(c "ready $B r2")";          check "marker for old head"   8 ""   7 --ready r2
 grep -q "older head" "$STUB_DIR/err" && echo "ok   old-head marker warned" || { echo "FAIL no old-head warning"; fail=1; }
+setup OPEN "$A" "$(c "ready $A r2")"; echo "$B" >"$STUB_DIR/move-head-on-comments"
+                                               check "head moves during comments" 8 "" 7 --ready r2
+setup OPEN "$A" '[]'; echo 4 >"$STUB_DIR/delay-repo"; start=$SECONDS
+                                               check "slow repo lookup counts toward timeout" 8 "" 7 --head-not "$A"
+((SECONDS - start < 6)) && echo "ok   deadline starts before the repo lookup" ||
+  { echo "FAIL took $((SECONDS - start))s with --timeout 2 and a 4s lookup"; fail=1; }
 setup OPEN "$A" "$(c "see:
 ready $A r2")";                                check "marker inside comment" 8 ""   7 --ready r2
 setup OPEN "$A" "$(c "ready $A r2x")";         check "token prefix only"     8 ""   7 --ready r2

@@ -102,8 +102,10 @@ to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; i
    worktree holds the slice branch). Tests first; the hook guarantees `gate test` `[hook]`. Its
    last act is the PR comment `ready <full-sha> <token>`.
 4. **Review.** When `scripts/wait-pr <n> --ready <token>` prints the head, spawn the slice's
-   reviewers at that SHA in parallel, in one message (matrix below), and run
-   `scripts/codex-review pr <n> --head <sha> --comment` next to them. Don't wait for CI.
+   reviewers at that SHA in parallel, in one message (matrix below): each brief carries the SHA
+   wait-pr printed, and reviewers pass it to `scripts/review-copy <n> <agent> <sha>`, which refuses
+   a moved head. Run `scripts/codex-review pr <n> --head <sha> --comment` next to them. Don't wait
+   for CI.
 5. **Triage.** Every confirmed finding gets a disposition. Fix it in this slice if the diff
    introduced it, the spec's criteria cover it, or the diff newly reaches it; on money and sandbox
    slices fix every confirmed blocker and major. Otherwise propose a deferral in the PR (the
@@ -150,8 +152,9 @@ to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; i
 - **Watches leads.** After spawning a lead, (re)start one background `scripts/watch-leads` with
   every active assignment (`<label>=pr:<n>@<start>` or `branch:<b>`; the list lives in
   `manager.md`). It is silent while leads show activity. Exit 10 lists overdue leads: inspect each
-  (PR, branch, task output) before replacing it. Exit 11 is a monitoring failure, not a stuck
-  lead. Restart it after every exit. `[script]`
+  (PR, branch, task output) before replacing it; after inspecting an overdue lead that is fine,
+  restart with `--ack <label>`. Exit 11 is a monitoring failure, not a stuck lead. Restart it
+  after every exit. `[script]`
 - **Approves by merging.** `scripts/pr-check <n>` gathers the facts. The manager checks the
   criteria mapping, that every confirmed finding has a disposition (fixed, or a deferral it
   accepts and records in `docs/PLAN.md`, Follow-ups), the diff (production
@@ -222,8 +225,8 @@ the worst finding.
   changed (`MUTANTS_ONLY` = the files changed since round 1). Money and security slices keep the
   full round 2 of the types they ran. Resume round-1 reviewers with `SendMessage`.
 - **Edits only in a copy.** A reviewer that edits (PoCs, scratch tests) uses
-  `scripts/review-copy <n> <agent>`, never the lead's worktree, with scratch files in a
-  subdirectory named after itself.
+  `scripts/review-copy <n> <agent> <sha>` (the SHA from the lead's brief), never the lead's
+  worktree, with scratch files in a subdirectory named after itself.
 
 ## Cost hygiene
 Agents run on the user's subscription, but limits apply. Leads and reviewers get the spec and the

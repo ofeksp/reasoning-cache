@@ -12,7 +12,9 @@
 #   --timeout <s>     give up after <s> seconds (default 170, under the 180 s foreground limit)
 #   --interval <s>    seconds between polls (default 15; doubles on gh failures, up to 60)
 #
-# Prints the PR head SHA and exits 0 when the condition holds; pass that SHA on to reviewers.
+# Prints the PR head SHA and exits 0 when the condition holds (with --ready, the head is re-read
+# after the marker matched and must be unchanged); pass that SHA on to reviewers, who give it to
+# `scripts/review-copy <n> <agent> <sha>`.
 # Exit codes: 8 still waiting at the timeout (call again), 3 the PR is merged or closed,
 # 4 gh failed on every poll (a monitoring problem, not an answer), 64 usage.
 # Polls only (`gh event listen` has no comment event, and missed events would hang the wait).
@@ -20,7 +22,7 @@
 # only scripts/merge-pr's gate run counts for approval.
 set -euo pipefail
 
-usage() { sed -n '5,17p' "$0" >&2; exit 64; }
+usage() { sed -n '5,19p' "$0" >&2; exit 64; }
 n="${1:-}"; [[ "$n" =~ ^[0-9]+$ ]] || usage; shift
 token="" head_not="" timeout=170 interval=15
 while (($#)); do
@@ -34,10 +36,12 @@ while (($#)); do
 done
 [[ -n "$token" || -n "$head_not" ]] || usage
 
+# The deadline covers the repository lookup too. Single gh calls are not bounded (macOS has no
+# `timeout`), so one slow call can overrun it by that call's duration.
+deadline=$((SECONDS + timeout))
 repo="$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null)" ||
   { echo "wait-pr: gh could not read the repository" >&2; exit 4; }
 
-deadline=$((SECONDS + timeout))
 wait_s="$interval" ok_polls=0 warned=""
 while :; do
   if state="$(gh pr view "$n" --json state,headRefOid --jq '.state + " " + .headRefOid' 2>/dev/null)"; then
@@ -60,6 +64,11 @@ while :; do
         fi
       else
         met=0 ok_polls=$((ok_polls - 1))
+      fi
+      # A push between the head read and the comments read leaves an old marker matching the old
+      # head: re-read the head and answer only if it is still the one the marker names.
+      if ((met)) && [[ "$(gh pr view "$n" --json state,headRefOid --jq '.state + " " + .headRefOid' 2>/dev/null)" != "OPEN $head" ]]; then
+        met=0
       fi
     fi
     if ((met)); then echo "$head"; exit 0; fi

@@ -43,6 +43,17 @@ grep -q "^c pr:10 $A 4 " "$STUB_DIR/snapshot" && echo "ok   comment count update
 
 run d=branch:m4/x@$((now - 120));       expect "missing branch counts as silence" 10 "d (branch:m4/x)"
 
+pr OPEN "$A" 0 13
+run g=pr:13@$((now - 120));             expect "overdue before ack" 10 "g (pr:13)"
+( sleep 1.5; pr MERGED "$A" 0 13 ) &
+run --ack g g=pr:13;                    expect "acked lead: watcher keeps running" 0 "finished"
+wait
+pr OPEN "$A" 0 14; pr OPEN "$A" 0 15
+run h=pr:14@$((now - 120));             expect "overdue before ack (2)" 10 "h (pr:14)"
+run --ack h h=pr:14 i=pr:15@$((now - 120)); expect "another lead still alerts after an ack" 10 "i (pr:15)"
+[[ "$out" != *"h (pr:14)"* ]] && echo "ok   acked lead not re-reported" || { echo "FAIL acked lead re-reported"; fail=1; }
+run --ack nobody h=pr:14;               expect "ack of an unknown label -> usage" 64
+
 pr OPEN "$A" 0 11; touch "$STUB_DIR/fail"
 run e=pr:11@$now;                       expect "gh down at start -> monitoring failure" 11
 rm -f "$STUB_DIR/fail"; touch "$STUB_DIR/fail-pr"

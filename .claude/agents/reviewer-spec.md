@@ -19,7 +19,8 @@ reproduced; `docs/ORCHESTRATION.md`, principle 4) · file:line · what is wrong 
 If everything is fine, say so in one line.
 
 If you need to edit files (a PoC, a scratch test), make your own copy with
-`scripts/review-copy <n> <your-agent-name>` and work only there. Never edit, check out or
+`scripts/review-copy <n> <your-agent-name> <sha>` (the SHA from your brief; it refuses a moved
+head) and work only there. Never edit, check out or
 commit in the lead's worktree. Keep scratch files in a subdirectory named after yourself.
 
 Post the full report as one PR comment (`gh pr comment <n> --body-file -`; this and a `scripts/review-copy` copy

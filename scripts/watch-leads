@@ -4,13 +4,16 @@
 # active lead assignment; it prints nothing and stays running while they show activity, so it
 # costs the manager no context. It exits (which wakes the manager) only when something needs a look.
 #
-# Usage: scripts/watch-leads [--idle <s>] [--interval <s>] <label>=<target>[@<start-epoch>] ...
+# Usage: scripts/watch-leads [--idle <s>] [--interval <s>] [--reset] [--ack <label>]... <label>=<target>[@<start-epoch>] ...
 #   <target>        pr:<n> (preferred) or branch:<name> (a lead with no PR yet)
 #   <start-epoch>   when the assignment started (`date +%s`); default: now. Only used the first
 #                   time a label+target is seen; later runs keep the saved observation.
 #   --idle <s>      silence that counts as overdue (default 5400 = 90 min)
 #   --interval <s>  seconds between checks (default 300)
 #   --reset         forget saved observations for the given labels
+#   --ack <label>   (repeatable) the manager inspected this overdue lead and it is fine: count
+#                   now as its last activity, so the restarted watcher doesn't re-alert at once.
+#                   It must name one of the given labels.
 #
 # Activity = a head change or a new comment/review, as observed by this script (not commit
 # timestamps: an old commit pushed now is still activity). Observations persist in
@@ -20,22 +23,29 @@
 # 11 monitoring failed (gh errors for 3 checks in a row; this says nothing about the leads);
 # 0 every assignment finished (PR merged or closed); 64 usage.
 # An overdue lead is not necessarily stuck (a long mutants run or gate): inspect its PR, branch
-# and task output before replacing it. Restart the watcher after it exits and after each new lead.
+# and task output before replacing it. Restart the watcher after it exits and after each new lead;
+# after inspecting an overdue lead that is fine, restart with `--ack <label>`.
 set -euo pipefail
 
-usage() { sed -n '7,15p' "$0" >&2; exit 64; }
-idle=5400 interval=300 reset="" specs=()
+usage() { sed -n '7,18p' "$0" >&2; exit 64; }
+label_re='^[A-Za-z0-9._-]+$'
+idle=5400 interval=300 reset="" specs=() acks=()
 while (($#)); do
   case "$1" in
     --idle) idle="${2:-}"; [[ "$idle" =~ ^[0-9]+$ ]] || usage; shift 2 ;;
     --interval) interval="${2:-}"; [[ "$interval" =~ ^[0-9]+$ ]] || usage; shift 2 ;;
     --reset) reset=1; shift ;;
+    --ack) [[ "${2:-}" =~ $label_re ]] || usage; acks+=("$2"); shift 2 ;;
     -*) usage ;;
     *) [[ "$1" =~ ^[A-Za-z0-9._-]+=(pr:[0-9]+|branch:[A-Za-z0-9._/-]+)(@[0-9]+)?$ ]] || usage
        specs+=("$1"); shift ;;
   esac
 done
 ((${#specs[@]})) || usage
+for a in ${acks[@]+"${acks[@]}"}; do
+  known=""; for s in "${specs[@]}"; do [[ "${s%%=*}" == "$a" ]] && known=1; done
+  [[ -n "$known" ]] || { echo "watch-leads: --ack $a names no given assignment" >&2; usage; }
+done
 
 state_dir="${XDG_CACHE_HOME:-$HOME/.cache}/reasoning-cache"
 state="$state_dir/watch-leads.state"
@@ -53,6 +63,13 @@ for s in "${specs[@]}"; do
   if [[ -n "$reset" ]]; then
     awk -v l="$label" '$1 != l' "$state" >"$state.tmp" && mv "$state.tmp" "$state"
   fi
+  for a in ${acks[@]+"${acks[@]}"}; do
+    [[ "$a" == "$label" ]] || continue
+    # Acknowledged: last activity = now (saved line, or the start if there is none yet).
+    starts[${#starts[@]} - 1]="$(date +%s)"
+    awk -v l="$label" -v now="$(date +%s)" '$1 == l { $5 = now } { print }' "$state" >"$state.tmp" &&
+      mv "$state.tmp" "$state"
+  done
 done
 
 observe() { # target -> "head comments" or "done" ; nonzero on gh failure
@@ -94,7 +111,7 @@ while :; do
   if ((failed)); then failures=$((failures + 1)); else failures=0; fi
   if ((${#overdue[@]})); then
     printf 'watch-leads: overdue: %s\n' "${overdue[@]}"
-    echo "watch-leads: inspect each one (PR, branch, task output) before replacing it; then restart the watcher."
+    echo "watch-leads: inspect each one (PR, branch, task output) before replacing it; then restart the watcher (--ack <label> for a lead that is fine)."
     exit 10
   fi
   if ((failures >= 3)); then echo "watch-leads: gh failed 3 checks in a row: monitoring failed, not a stuck lead" >&2; exit 11; fi

@@ -17,6 +17,8 @@
 #                                 default model is unavailable)
 #   CODEX_REVIEW_EFFORT=<level>   reasoning effort, default high
 #   CODEX_REVIEW_FRESH=1          ignore a saved report for the same inputs
+#   Saved reports are keyed on a hash of every input: mode, label, path, PR number, SHA, model,
+#   effort and prompt version.
 #
 # Safety: Codex runs `codex exec --sandbox read-only --ephemeral` in a fresh detached worktree of the
 # exact commit, outside this checkout, with only a core environment (no API keys), and is told to
@@ -26,7 +28,13 @@
 # fetches arXiv:2611.09891v1 over HTTPS, checks a pinned SHA-256, converts it to text outside the
 # review tree, and refuses to start Codex if any step fails. It uses the user's Codex login
 # (ChatGPT plan quota), which the M2 budget guard does not meter, so it never runs from a test or a
-# gate. Exit codes: 0 done, 1 failed or refused, 2 PR head moved (report kept, not posted),
+# gate. Before any model call it requires `codex login status` to report a ChatGPT login and
+# refuses an API-key login (the owner decided: no OpenAI API credits); OPENAI_API_KEY and
+# CODEX_API_KEY are removed from Codex's environment. On a Codex failure the log is not printed
+# (it can hold secrets a tool printed): it is copied, mode 600, next to the reports and its path
+# is printed. Quota exhaustion is read from the log's last 5 lines only. In PR mode a fresh or
+# saved report is posted only if the PR head is still the reviewed SHA.
+# Exit codes: 0 done, 1 failed or refused, 2 PR head moved (report kept, not posted),
 # 75 Codex quota exhausted (say so in the PR and continue without Codex), 64 usage.
 # Prints the report path; the report starts with the model, mode and full commit SHA.
 set -euo pipefail
@@ -35,11 +43,16 @@ prompt_version=3
 paper_url="https://arxiv.org/html/2611.09891v1"
 paper_sha256="e1d8715e2e169ffd639d8e4f1b2933e6505c6413f0c7644d01175308bddaf453"
 
-usage() { sed -n '6,19p' "$0" >&2; exit 64; }
+usage() { sed -n '6,21p' "$0" >&2; exit 64; }
 die() { echo "codex-review: $*" >&2; exit 1; }
 mode="${1:-}"; shift || true
 command -v codex >/dev/null 2>&1 || { echo "missing tool: codex (Codex CLI)" >&2; exit 127; }
 command -v gitleaks >/dev/null 2>&1 || { echo "missing tool: gitleaks" >&2; exit 127; }
+codex_env() { env -u OPENAI_API_KEY -u CODEX_API_KEY codex "$@"; }
+# Subscription login only: an API-key login would bill OpenAI API credits outside any guard.
+login="$(codex_env login status 2>&1 </dev/null || true)"
+grep -qx 'Logged in using ChatGPT' <<<"$login" ||
+  die "Codex must be logged in with ChatGPT (codex login), not an API key or nothing; not run"
 repo="$(git rev-parse --show-toplevel)"
 git -C "$repo" fetch --quiet origin main
 
@@ -80,17 +93,34 @@ case "$mode" in
   *) usage ;;
 esac
 
+model="${CODEX_REVIEW_MODEL:-gpt-6.2-astra}" effort="${CODEX_REVIEW_EFFORT:-high}"
 out_dir="${XDG_CACHE_HOME:-$HOME/.cache}/reasoning-cache/codex-review"
-mkdir -p "$out_dir"
-report="$out_dir/$label-${sha:0:12}-v$prompt_version.md"
+mkdir -p "$out_dir"; chmod 700 "$out_dir"
+key="$(printf '%s\0' "$mode" "$label" "$path" "$n" "$sha" "$model" "$effort" "$prompt_version" |
+  shasum -a 256 | cut -c1-16)"
+report="$out_dir/$label-${sha:0:12}-$key.md"
 already_posted() {
   gh api "repos/$(gh repo view --json nameWithOwner --jq .nameWithOwner)/issues/$n/comments" --paginate \
     --jq ".[].body | select(startswith(\"## Codex review\") and contains(\"$sha\"))" 2>/dev/null | grep -q .
 }
+# PR mode, fresh or saved report: post only if the PR head is still the reviewed SHA.
+finish() { # report-path fresh(1/"")
+  local r="$1" post=""
+  if [[ "$mode" == pr ]]; then
+    [[ -n "$comment" ]] && { [[ -n "$2" ]] || ! already_posted; } && post=1
+    now_head="$(gh pr view "$n" --json headRefOid --jq .headRefOid)"
+    if [[ "$now_head" != "$sha" ]]; then
+      if [[ -n "$2" ]]; then mv "$r" "${r%.md}.superseded.md"; r="${r%.md}.superseded.md"; fi
+      echo "codex-review: PR #$n moved to $now_head; report for $sha kept, not posted" >&2
+      echo "$r"; exit 2
+    fi
+    [[ -n "$post" ]] && gh pr comment "$n" --body-file "$r" >&2
+  fi
+  echo "$r"; exit 0
+}
 if [[ -s "$report" && "${CODEX_REVIEW_FRESH:-}" != 1 ]]; then
   echo "codex-review: reusing the saved report for these inputs" >&2
-  if [[ -n "$comment" ]] && ! already_posted; then gh pr comment "$n" --body-file "$report" >&2; fi
-  echo "$report"; exit 0
+  finish "$report" ""
 fi
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/codex-review-$label.XXXXXX")"
@@ -208,14 +238,21 @@ evidence. Zero items is a valid answer. No code review. Markdown." ;;
 esac
 
 run() {
-  codex exec --model "$1" --sandbox read-only --ephemeral --skip-git-repo-check \
-    -c "model_reasoning_effort=\"${CODEX_REVIEW_EFFORT:-high}\"" \
+  codex_env exec --model "$1" --sandbox read-only --ephemeral --skip-git-repo-check \
+    -c "model_reasoning_effort=\"$effort\"" \
     -c 'shell_environment_policy.inherit="core"' \
     --cd "$work/tree" --output-last-message "$work/body.md" "$prompt" </dev/null >"$work/log" 2>&1
 }
-quota_hit() { grep -qiE 'usage limit|quota|rate.?limit|too many requests|[^0-9]429[^0-9]' "$work/log"; }
-model_missing() { grep -qiE 'model.{0,40}(not found|not available|not supported|does not exist|unknown)|(unknown|unsupported|invalid) model' "$work/log"; }
-model="${CODEX_REVIEW_MODEL:-gpt-6.2-astra}"
+# Classify from the terminal error only: the transcript before it holds repository text and tool
+# output, which can mention quotas or models for unrelated reasons.
+log_end() { tail -n 5 "$work/log"; }
+quota_hit() { log_end | grep -qiE 'usage limit|quota|rate.?limit|too many requests|(^|[^0-9])429([^0-9]|$)'; }
+model_missing() { log_end | grep -qiE 'model.{0,40}(not found|not available|not supported|does not exist|unknown)|(unknown|unsupported|invalid) model'; }
+failed() { # why: keep the log private, never print it
+  local kept="${report%.md}.failed.log"
+  install -m 600 "$work/log" "$kept"
+  die "$1; the Codex log is not printed (it can hold secrets); read it at $kept"
+}
 echo "codex-review: $label at $sha with $model (this takes a while)" >&2
 if ! run "$model"; then
   quota_hit && { echo "codex-review: Codex quota exhausted; not retried" >&2; exit 75; }
@@ -224,14 +261,15 @@ if ! run "$model"; then
     echo "codex-review: gpt-6.2-astra unavailable, retrying with $model" >&2
     if ! run "$model"; then
       quota_hit && { echo "codex-review: Codex quota exhausted" >&2; exit 75; }
-      tail -20 "$work/log" >&2; die "FAILED"
+      failed "Codex FAILED"
     fi
   else
-    tail -20 "$work/log" >&2; die "FAILED"
+    failed "Codex FAILED"
   fi
 fi
-[[ -s "$work/body.md" ]] || { tail -20 "$work/log" >&2; die "empty report"; }
-gitleaks stdin --no-banner --redact --log-level error <"$work/body.md" >/dev/null 2>&1 ||
+[[ -s "$work/body.md" ]] || failed "empty report"
+# --ignore-gitleaks-allow: the report is model output, so it may not suppress its own findings.
+gitleaks stdin --ignore-gitleaks-allow --no-banner --redact --log-level error <"$work/body.md" >/dev/null 2>&1 ||
   die "the report contains something that looks like a secret: not saved, not posted"
 
 {
@@ -241,14 +279,4 @@ gitleaks stdin --no-banner --redact --log-level error <"$work/body.md" >/dev/nul
   echo
   cat "$work/body.md"
 } >"$report"
-
-if [[ "$mode" == pr ]]; then
-  now_head="$(gh pr view "$n" --json headRefOid --jq .headRefOid)"
-  if [[ "$now_head" != "$sha" ]]; then
-    mv "$report" "${report%.md}.superseded.md"
-    echo "codex-review: PR #$n moved to $now_head during the review; report kept, not posted" >&2
-    echo "${report%.md}.superseded.md"; exit 2
-  fi
-  [[ -n "$comment" ]] && gh pr comment "$n" --body-file "$report" >&2
-fi
-echo "$report"
+finish "$report" 1

@@ -267,3 +267,22 @@ its 13 points changed the design. Differences from the tables above:
   fallback model is tried only when the default is unavailable; quota exhaustion is exit 75.
 - **Tests:** `scripts/tests/*.test.sh` (fake `gh`, `codex`, `curl`) and the hook tests now run in
   `gate test`, since the Rust gates and mutants never exercise shell scripts.
+- **Codex review of #100** (at `c9ff94d`; the success-path paper test was dismissed, since it
+  would need an override of the pinned digest):
+  - B1: `codex-review` requires `codex login status` to report a ChatGPT login before any model
+    call and refuses an API-key login (no OpenAI API credits); API-key variables are removed from
+    Codex's environment.
+  - B2: a Codex failure prints a fixed message and the path of the log, copied mode 600 next to
+    the reports; the log itself is never printed.
+  - B3: the report scan uses `gitleaks --ignore-gitleaks-allow`, so model output can't suppress
+    its own finding.
+  - B4: saved reports are keyed on a hash of mode, label, path, PR, SHA, model, effort and prompt
+    version.
+  - B5: `codex-review.test.sh` uses a stand-in gitleaks where none is installed (the Lima guest).
+  - B6: `wait-pr` re-reads the head after a marker matches; `review-copy <n> <agent> <sha>`
+    refuses a moved head, and reviewers get the SHA wait-pr printed.
+  - M1: `wait-pr`'s deadline starts before the repository lookup (single gh calls stay unbounded:
+    macOS has no `timeout`).
+  - M2: a saved report goes through the same final head check as a fresh one before posting.
+  - M3: quota exhaustion and a missing model are read from the log's last 5 lines only.
+  - M4: `watch-leads --ack <label>` restarts the clock of an overdue lead the manager accepted.

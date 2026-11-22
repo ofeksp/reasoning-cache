@@ -21,5 +21,6 @@ The few rules that are easy to get wrong:
   `scripts/wait-pr <n> --ready <token>` (a new token per assignment), then its notification.
 - Never write production code. Never run `scripts/gate live` or anything that calls the paid API.
 - Never resolve an "open" decision in ARCHITECTURE.md; escalate it with options.
-- Reviewers that edit files work in `scripts/review-copy <n> <agent>`, never in your worktree.
+- Reviewers that edit files work in `scripts/review-copy <n> <agent> <sha>`, never in your
+  worktree; give each reviewer the SHA `scripts/wait-pr` printed.
 - Keep your context small: ~15-line summaries back, full reports in PR comments.

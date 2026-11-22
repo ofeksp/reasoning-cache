@@ -9,6 +9,10 @@ trap 'rm -rf "$root"' EXIT
 cp "$here/stub-gh" "$bin/gh"
 cat >"$bin/codex" <<'STUB'
 #!/usr/bin/env bash
+if [[ "${1:-} ${2:-}" == "login status" ]]; then
+  if [[ -e "$STUB_DIR/login-status" ]]; then cat "$STUB_DIR/login-status"; else echo "Logged in using ChatGPT"; fi
+  exit 0
+fi
 model="" out=""
 while (($#)); do case "$1" in --model) model="$2"; shift 2 ;; --output-last-message) out="$2"; shift 2 ;; *) shift ;; esac; done
 echo "$model" >>"$STUB_DIR/codex-calls"
@@ -21,6 +25,19 @@ cat >"$bin/curl" <<'STUB'
 echo "$*" >>"$STUB_DIR/curl-calls"
 while (($#)); do case "$1" in -o) echo "not the paper" >"$2"; shift 2 ;; *) shift ;; esac; done
 STUB
+# The Lima Linux guest has no gitleaks (docs/handoffs/M4-09-linux-test-fixes.md). Where it is
+# missing, a stand-in flags the token shape this test uses (a GitHub PAT) and, like the real one,
+# honours an inline allow comment unless --ignore-gitleaks-allow is given. The real gitleaks is
+# used when it is installed.
+if ! command -v gitleaks >/dev/null 2>&1; then
+  cat >"$bin/gitleaks" <<'STUB'
+#!/usr/bin/env bash
+ignore=""; for a in "$@"; do [[ "$a" == --ignore-gitleaks-allow ]] && ignore=1; done
+hits="$(grep -E 'gh''p_[A-Za-z0-9]{36}' || true)"
+[[ -z "$ignore" ]] && hits="$(grep -v 'gitleaks'':allow' <<<"$hits" || true)"
+[[ -z "$hits" ]]
+STUB
+fi
 chmod +x "$bin"/*
 export PATH="$bin:$PATH"
 
@@ -29,11 +46,13 @@ git clone -q "$root/origin.git" "$root/work" 2>/dev/null
 cd "$root/work"
 git config user.email t@example.invalid; git config user.name t
 mkdir -p scripts docs/slices; cp "$here/../codex-review" scripts/
-echo "# spec" >docs/slices/s.md; echo rules >CLAUDE.md
+echo "# spec" >docs/slices/s.md; echo "# other" >docs/slices/t.md; echo rules >CLAUDE.md
 git add -A; git commit -qm base; git push -q origin HEAD:main 2>/dev/null
 echo change >>CLAUDE.md; git commit -qam pr; pr_sha="$(git rev-parse HEAD)"
 git push -q origin HEAD:refs/pull/7/head 2>/dev/null
 other=$(printf 'c%.0s' {1..40})
+token="gh""p_R8xK2mQ9vL4tZ7wP1nB6cY3hJ5dF0gS2aE8u"; allow="gitleaks"":allow"
+cache="$XDG_CACHE_HOME/reasoning-cache/codex-review"
 
 fail=0
 reset() {
@@ -59,8 +78,19 @@ ok "pr: wrong --head refused"          '[[ $got == 1 && $(calls codex-calls) == 
 reset; echo "$other" >"$STUB_DIR/codex-moves-head"; run pr 7 --comment
 ok "pr: head moved -> kept, not posted" '[[ $got == 2 && "$out" == *superseded* && -s "$out" && ! -e "$STUB_DIR/posted" ]]'
 
-reset; printf 'found it: %s\n' "gh""p_R8xK2mQ9vL4tZ7wP1nB6cY3hJ5dF0gS2aE8u" >"$STUB_DIR/codex-out"; run pr 7 --comment
-ok "pr: secret in report -> refused"   '[[ $got == 1 && ! -e "$STUB_DIR/posted" && -z "$(ls "$XDG_CACHE_HOME/reasoning-cache/codex-review" 2>/dev/null)" ]]'
+reset; run pr 7; echo "$other" >"$STUB_DIR/move-head-on-comments"; run pr 7 --comment
+ok "pr: cached report, head moved -> not posted" '[[ $got == 2 && $(calls codex-calls) == 1 && ! -e "$STUB_DIR/posted" ]]'
+
+reset; printf 'found it: %s\n' "$token" >"$STUB_DIR/codex-out"; run pr 7 --comment
+ok "pr: secret in report -> refused"   '[[ $got == 1 && ! -e "$STUB_DIR/posted" && -z "$(ls "$cache"/*.md 2>/dev/null)" ]]'
+
+reset; printf 'found it: %s # %s\n' "$token" "$allow" >"$STUB_DIR/codex-out"; run pr 7 --comment
+ok "pr: allow comment does not hide a secret" '[[ $got == 1 && ! -e "$STUB_DIR/posted" && -z "$(ls "$cache"/*.md 2>/dev/null)" ]]'
+
+reset; echo "Logged in using an API key - sk-proj-***" >"$STUB_DIR/login-status"; run pr 7 --comment
+ok "api-key login refused before any model call" '[[ $got == 1 && $(calls codex-calls) == 0 && ! -e "$STUB_DIR/posted" ]] && grep -q ChatGPT "$STUB_DIR/err"'
+reset; echo "Not logged in" >"$STUB_DIR/login-status"; run attention M4 docs/slices/s.md
+ok "no login refused"                  '[[ $got == 1 && $(calls codex-calls) == 0 ]]'
 
 reset; echo "Error: usage limit reached, try later" >"$STUB_DIR/codex-fail-gpt-6.2-astra"; run pr 7
 ok "quota -> exit 75, no fallback"     '[[ $got == 75 && $(calls codex-calls) == 1 ]]'
@@ -68,8 +98,14 @@ ok "quota -> exit 75, no fallback"     '[[ $got == 75 && $(calls codex-calls) ==
 reset; echo "Error: model gpt-6.2-astra not found" >"$STUB_DIR/codex-fail-gpt-6.2-astra"; run pr 7
 ok "model unavailable -> fallback"     '[[ $got == 0 && $(calls codex-calls) == 2 ]] && tail -1 "$STUB_DIR/codex-calls" | grep -qx gpt-6-astra'
 
-reset; echo "Error: sandbox crashed" >"$STUB_DIR/codex-fail-gpt-6.2-astra"; run pr 7
+reset; printf 'tool output: %s\nError: sandbox crashed\n' "$token" >"$STUB_DIR/codex-fail-gpt-6.2-astra"; run pr 7
 ok "other failure -> no fallback"      '[[ $got == 1 && $(calls codex-calls) == 1 ]]'
+ok "failure log never reaches stderr"  '! grep -q "$token" "$STUB_DIR/err" && ! grep -q "sandbox crashed" "$STUB_DIR/err"'
+log="$(ls "$cache"/*.log 2>/dev/null | head -1 || true)"
+ok "failure log kept, mode 600, path printed" '[[ -n "$log" ]] && grep -q "$token" "$log" && [[ "$(ls -l "$log" | cut -c1-10)" == "-rw-------" ]] && grep -qF "$log" "$STUB_DIR/err"'
+
+reset; { echo "reading docs: the ChatGPT plan quota is not metered"; for i in 1 2 3 4 5 6; do echo "step $i"; done; echo "Error: sandbox crashed"; } >"$STUB_DIR/codex-fail-gpt-6.2-astra"; run pr 7
+ok "quota text early in the log -> exit 1, not 75" '[[ $got == 1 && $(calls codex-calls) == 1 ]]'
 
 reset; run spec docs/slices/s.md
 ok "spec: bad paper digest -> Codex never starts" '[[ $got == 1 && $(calls curl-calls) == 1 && $(calls codex-calls) == 0 ]] && grep -q "not the pinned" "$STUB_DIR/err"'
@@ -81,4 +117,10 @@ ok "spec: path outside repo refused"   '[[ $got == 1 && $(calls curl-calls) == 0
 
 reset; run attention M4 docs/slices/s.md
 ok "attention: no paper, runs"         '[[ $got == 0 && $(calls curl-calls) == 0 && $(calls codex-calls) == 1 ]]'
+run attention M4 docs/slices/t.md
+ok "attention: another report path is a new review" '[[ $got == 0 && $(calls codex-calls) == 2 ]]'
+run attention M4 docs/slices/s.md
+ok "attention: same inputs reuse the report" '[[ $got == 0 && $(calls codex-calls) == 2 ]]'
+CODEX_REVIEW_EFFORT=medium run attention M4 docs/slices/s.md
+ok "attention: another effort is a new review" '[[ $got == 0 && $(calls codex-calls) == 3 ]]'
 exit "$fail"
