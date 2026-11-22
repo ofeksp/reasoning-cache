@@ -354,6 +354,13 @@ fn do_fuel_is_shared() {
         f.script_registered(&tree).unwrap_err(),
         ExecError::OutOfFuel
     );
+    // Callee first: a callee whose fuel use is given back on return must still be caught
+    // (in the order above the callee runs out on its own, so a restore after it is unseen).
+    let callee_first = json!([do_script(&json!([work])), work]);
+    assert_eq!(
+        f.script_registered(&callee_first).unwrap_err(),
+        ExecError::OutOfFuel
+    );
 }
 
 #[test]
