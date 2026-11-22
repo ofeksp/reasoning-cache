@@ -16,8 +16,9 @@ use crate::{CacheModule, HostConfig};
 /// [`HostConfig::do_min_score`] (D29, uncalibrated). Many descriptions may map to one module
 /// (D13; register the same `Arc` twice). Exact duplicate descriptions are rejected.
 ///
-/// The executor shares it by `Arc` with every nested `do` of an invocation.
-#[derive(Debug)]
+/// The executor shares it by `Arc` with every nested `do` of an invocation. `Clone` keeps the
+/// stored embeddings (no re-embedding), so a caller can register on a copy and swap it in.
+#[derive(Debug, Clone)]
 pub struct FunctionRegistry {
     inner: DescriptionRegistry<Arc<CacheModule>>,
 }
@@ -55,6 +56,25 @@ impl FunctionRegistry {
         query: &str,
     ) -> Result<Option<Resolved<'_, Arc<CacheModule>>>, RegistryError> {
         self.inner.resolve(query)
+    }
+
+    /// The `min(k, len)` closest registered descriptions to `query` by descending score,
+    /// **ignoring** [`HostConfig::do_min_score`] (D13: for B's reuse check, §2.2.1 Phase 5;
+    /// D41). Embeds `query` once unless the registry is empty or `k` is 0.
+    ///
+    /// # Errors
+    /// [`RegistryError::Embed`] if embedding fails.
+    pub fn search(
+        &self,
+        query: &str,
+        k: usize,
+    ) -> Result<Vec<Resolved<'_, Arc<CacheModule>>>, RegistryError> {
+        self.inner.search(query, k)
+    }
+
+    /// The module registered under exactly `description`, without embedding anything.
+    pub fn get_exact(&self, description: &str) -> Option<&Arc<CacheModule>> {
+        self.inner.get_exact(description)
     }
 
     /// The inclusive threshold [`FunctionRegistry::resolve`] applies: the

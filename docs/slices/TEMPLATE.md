@@ -38,10 +38,9 @@ an earlier slice that this slice touches gets a regression test.
 
 ## Platform-specific tests
 Tests that behave differently on Linux and macOS (signals, rlimits, sandboxing) need Linux
-evidence before approval: the approval-time CI run or a Linux container (while Actions is down:
-list them in the approval request as not run on Linux; `docs/ORCHESTRATION.md`, Gates). Write
-"none" if none.
-- `<test>`: <platform>, evidence: <CI run / container>
+evidence before approval: the approval-time CI run, or `scripts/gate-linux <head-sha> test`
+(Lima VM, aarch64; the evidence while CI is down), or a Linux container. Write "none" if none.
+- `<test>`: <platform>, evidence: <CI run / `scripts/gate-linux` / container>
 
 ## Out of scope
 - <explicitly not in this slice>

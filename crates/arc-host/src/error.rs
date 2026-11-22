@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::source_gate::SourceError;
+use crate::toolchain::ToolchainError;
 
 /// An error from configuring the engine, checking a component or building a guest.
 ///
@@ -136,6 +137,25 @@ pub enum HostError {
         path: PathBuf,
         /// What is wrong.
         problem: &'static str,
+    },
+    /// The pinned toolchain of `build_function` could not be resolved or was refused when the
+    /// `FunctionBuildConfig` was created (D40); nothing was built or written.
+    #[error("build toolchain: {0}")]
+    Toolchain(#[from] ToolchainError),
+    /// The build's process group used more resident memory than
+    /// `BuildOptions::max_rss_bytes` and was killed by the RSS watchdog (D40). Embeds the
+    /// measured sum and the cap. `group_killed` as in [`HostError::BuildTimeout`].
+    #[error(
+        "guest build used {rss} bytes of memory, limit is {max}; killed{}",
+        if *group_killed { "" } else { " (process-group kill failed; only cargo was killed)" }
+    )]
+    BuildMemoryExceeded {
+        /// The process group's summed RSS when it was measured over the cap.
+        rss: u64,
+        /// The configured cap.
+        max: u64,
+        /// Whether the whole process group was killed.
+        group_killed: bool,
     },
 }
 

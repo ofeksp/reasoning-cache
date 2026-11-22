@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::{BuilderConfig, ConfigError};
+use crate::cost::BuildBudget;
 use crate::error::{Phase, PhaseError};
 use crate::phases::{Asker, check_len};
 use crate::{prompts, validate};
@@ -71,18 +72,35 @@ struct VerdictReply {
 }
 
 /// Runs the judge committee. Every call goes through the shared [`LlmClient`] with
-/// `Role::Judge` and that role's config, so the budget guard covers all of them.
+/// `Role::Judge` and that role's config, so the budget guard covers all of them, and each is
+/// metered against the build's `budget` (D43).
 #[derive(Debug, Clone)]
 pub struct Judge {
     client: Arc<LlmClient>,
     config: BuilderConfig,
+    budget: Arc<BuildBudget>,
 }
 
 impl Judge {
-    /// A judge over `client`; fails if `config` is invalid ([`BuilderConfig::validate`]).
-    pub fn new(client: Arc<LlmClient>, config: BuilderConfig) -> Result<Self, ConfigError> {
-        config.validate()?;
-        Ok(Self { client, config })
+    /// A judge over `client` whose calls are metered against `budget` (the build's one budget:
+    /// [`crate::Builder::implement`] requires the builder's); fails if `config` is invalid
+    /// ([`BuilderConfig::validate`]) or its `max_build_cost` is not the budget's cap.
+    pub fn new(
+        client: Arc<LlmClient>,
+        config: BuilderConfig,
+        budget: Arc<BuildBudget>,
+    ) -> Result<Self, ConfigError> {
+        budget.check(&config)?;
+        Ok(Self {
+            client,
+            config,
+            budget,
+        })
+    }
+
+    /// The build budget its calls are metered against.
+    pub fn budget(&self) -> &Arc<BuildBudget> {
+        &self.budget
     }
 
     /// The committee's verdict on `run` against `reference`. The case is checked against its
@@ -109,7 +127,8 @@ impl Judge {
                     "expected_answer": reference.expected_answer,
                 },
             });
-            let asker = Asker::new(&self.client, &self.config, Role::Judge, phase);
+            let (client, budget) = (&self.client, &self.budget);
+            let asker = Asker::new(client, &self.config, budget, Role::Judge, phase);
             let system = prompts::judge_system();
             let critiques = asker.ask(system, &data, |v| self.check_verdict(v)).await?;
             if !critiques.is_empty() {
@@ -124,17 +143,9 @@ impl Judge {
     /// never refused here; escaped, it can reach 6x its cap, slice 07). The run is measured
     /// as sent: JSON-escaped, every `<` as six bytes ([`prompts::escape`]).
     fn check_case(&self, run: &CandidateRun, reference: &Reference) -> Result<(), PhaseError> {
+        self.check_reference(reference)?;
         let phase = Phase::Judge { member: None };
         let cfg = &self.config;
-        check_len(
-            phase,
-            "transcript",
-            &reference.transcript,
-            cfg.max_transcript_bytes,
-        )?;
-        if let Some(expected) = &reference.expected_answer {
-            check_len(phase, "expected answer", expected, cfg.max_query_bytes)?;
-        }
         let (len, cap) = (sent_len(run), cfg.max_judge_case_bytes);
         if len > cap {
             let what = "run";
@@ -148,6 +159,23 @@ impl Judge {
         if run.description.trim().is_empty() {
             let problems = vec!["the description is empty".to_owned()];
             return Err(PhaseError::InvalidInput { phase, problems });
+        }
+        Ok(())
+    }
+
+    /// The reference part of [`Self::check_case`]: what [`Self::judge`] would refuse in
+    /// `reference` whatever the run (root validation checks it before running, D44 b).
+    pub(crate) fn check_reference(&self, reference: &Reference) -> Result<(), PhaseError> {
+        let phase = Phase::Judge { member: None };
+        let cfg = &self.config;
+        check_len(
+            phase,
+            "transcript",
+            &reference.transcript,
+            cfg.max_transcript_bytes,
+        )?;
+        if let Some(expected) = &reference.expected_answer {
+            check_len(phase, "expected answer", expected, cfg.max_query_bytes)?;
         }
         Ok(())
     }

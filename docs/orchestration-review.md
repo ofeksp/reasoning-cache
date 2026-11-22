@@ -158,5 +158,5 @@ until #69, then once per code PR at approval (B1, #73); Actions has been out of 
 MUTANTS_JOBS=4 scripts/mutants 79`: 116 mutants in 13 min (baseline 47 s build + 114 s tests),
 92 caught, 12 unviable, **12 missed**, all in `crates/arc-build/src/implement.rs`
 (`bounded_previous` 4, `cap_feedback` 1, `fit_prefix` 7: the control-character escape-size
-branch and its boundaries). The manual review had not found these. Follow-up for the M4/03b lead:
+branch and its boundaries). The manual review had not found these. Follow-up for slice M4/07 (builder hardening):
 triage the 12 (some boundary mutants may be equivalent) and add killing tests.

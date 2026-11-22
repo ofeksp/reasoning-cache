@@ -19,18 +19,37 @@
 //! The Phase 5 candidate loop (D39, [`Builder::implement`]): B writes one planned function as
 //! one Rust file, the host builds it (`arc_host::build_function_with_config`), runs the
 //! narration check and dispatches it; every failure B's code caused goes back to B as
-//! structured [`Feedback`], at most [`BuilderConfig::max_function_iterations`] times.
+//! structured [`Feedback`], at most [`BuilderConfig::max_function_iterations`] times. B first
+//! sees the closest functions already in the build's [`FunctionLibrary`] and may reuse one;
+//! J judges every candidate that passes the checks (its critiques are feedback), and the
+//! accepted function is registered in the library (D41).
+//!
+//! **Cost cap** (D43): every B and J call of one build is metered against one shared
+//! [`BuildBudget`] with cap [`BuilderConfig::max_build_cost`], on top of the budget guard. Calls a
+//! dispatched candidate makes through the caller's `Primitives` are not yet metered (slice 06). A
+//! call whose maximum cost at the bundled prices does not fit in what is left is not sent
+//! ([`CostCapError`]); a reply is charged its actual cost, a failed or dropped call its
+//! estimate. `implement` also removes the components of the failed candidates it built.
+//!
+//! **Root-level validation** (D44, [`Builder::validate_root`]): once Phase 5 has registered the
+//! root, Stage 1 runs it on the Phase 3 values and J judges it against the golden label; Stage 2
+//! has T (`Role::Target`, metered like B and J) extract the parameters from the raw query
+//! [`BuilderConfig::extraction_round_trips`] times, each run and judged. A [`ValidatedRoot`] is
+//! registered in [`EntryPoints`] under both the template and the raw query.
 //!
 //! The pipeline is async; it calls the sync `arc-host` through `spawn_blocking` (D25, D37).
 
 pub mod artifacts;
 pub mod config;
+pub mod cost;
 mod error;
 pub mod implement;
 pub mod judge;
+pub mod library;
 pub mod narration;
 mod phases;
 pub mod prompts;
+pub mod root;
 pub mod validate;
 
 pub use artifacts::{
@@ -38,8 +57,14 @@ pub use artifacts::{
     ToolDescription,
 };
 pub use config::{BuilderConfig, ConfigError, Granularity};
+pub use cost::{BuildBudget, BuildBudgetError, CostCapError};
 pub use error::{Phase, PhaseError};
 pub use implement::{Candidate, Feedback, HostEnv, HostFault, ImplementError, Stage};
 pub use judge::{CandidateRun, Judge, MAX_CRITIQUES, Reference, Verdict};
+pub use library::{FunctionLibrary, LibraryEntry};
 pub use narration::NarrationError;
 pub use phases::{Builder, MAX_PROBLEMS};
+pub use root::{
+    EntryPointError, EntryPoints, EntryRecord, ParameterSpec, RootError, RootFailReason,
+    RootFailure, RootStage, RootTexts, RootValidation, ValidatedRoot,
+};

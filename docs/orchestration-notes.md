@@ -146,3 +146,38 @@ the orchestration. Sources for that review:
   check out a branch the lead's worktree holds; working on its own branch and pushing
   `HEAD:<branch>` worked. A comment-count poll keyed on `createdAt` silently never matched
   (timestamp format); polling `.comments|length` worked.
+- M4/08 (lead, subagent): a worktree-isolated lead cannot poll the branch with `git` in a
+  loop or `git -C` (refused as "too complex"); `gh api repos/<o>/<r>/branches/<b> --jq
+  .commit.sha` works. Implementer resumes twice ended "waiting on background work" (a
+  `Monitor`) before pushing; saying "don't end your turn while waiting" in the resume fixed it.
+  The planted-environment criterion ("before or after the config") was stronger than option C
+  needs and cost a review round; specs for security slices should state the trust boundary.
+- M4/03b (lead): a spec that names one allowed API addition ("only `search` in arc-host") made
+  three reviewers flag the review-driven `derive(Clone)`; specs should say "additive registry
+  API only" instead. Merging main mid-review surfaced new error variants (slice 08) that only
+  the catch-all classified; all four round-2 reviewers caught it independently. Polling the PR
+  head SHA is a poor signal for a resumed implementer that pushes before its gate finishes; its
+  completion notification is the reliable one.
+- M4/09 (implementer): the Lima VM `ebpf` made the first Linux evidence possible during the
+  Actions outage. Its first run of `main` found three test failures (isolation tests: gcc's
+  `collect2` could not find `ld` on the fixed `PATH`; the memory-limit test: aarch64 rustc
+  aborts with "LLVM ERROR: out of memory" instead of E0080) and a umask problem (Ubuntu's
+  `umask 002` makes tempdirs and rustup installs group writable) that macOS never shows.
+  `scripts/gate-linux <sha> test` is the repeatable form.
+- M4/09 (review round 1): the first `scripts/gate-linux` shared one guest checkout with no
+  lock, so a concurrent run could switch the tree mid-gate and PASS a SHA it never tested, and
+  it would `git init` + `clean -ffd` any existing directory it was pointed at. Fixed: `flock`
+  in the guest across checkout, gate and a post-gate HEAD/clean re-check; only a checkout it
+  created (or explicitly adopted) is reused; the VM is not stopped while another run holds the
+  lock.
+- M4/03c (2026-11-22): in a worktree-isolated lead, `gh api repos/.../git/ref/heads/<b>`,
+  `git -C <worktree> ...` and commands combining a heredoc with git are refused by the isolation
+  check ("too complex to verify"); `gh pr view <n> --json headRefOid` and plain single git
+  commands work. A round-1 spec amendment (accepting a bound the spec reviewer judged
+  acceptable) kept the slice to two rounds; all four reviewers independently found the cap's
+  two sources of truth, which a spec line ("the cap lives in one place") would have prevented.
+- M4/04 (lead, 2026-11-22): the paper isn't in the repo, so each lead re-fetches it. A
+  `web-fetch` subagent on the arXiv HTML gave an accurate section summary in one minute. A
+  short `docs/paper-notes.md` holding the paper's construction and invocation details would
+  save that fetch and stop leads working from memory. Polling a PR with `gh pr view` prints a
+  long `gh event listen` hint on stderr every 10 s; redirect stderr in poll loops.

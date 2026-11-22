@@ -13,7 +13,9 @@ use arc_llm::{
 use serde_json::json;
 
 use super::*;
-use crate::phases::tests::{body, data_section, fenced, script, system_text, texts};
+use crate::phases::tests::{
+    body, budget, data_section, fenced, private_tempdir, script, system_text, texts,
+};
 use crate::prompts;
 
 const PASS: &str = r#"{"pass": true, "critiques": []}"#;
@@ -46,7 +48,13 @@ fn cfg(committee: u8, retries: u32) -> BuilderConfig {
 }
 
 fn judge_with(fake: &Arc<FakeTransport>, roles: RoleConfigs, cfg: BuilderConfig) -> Judge {
-    Judge::new(Arc::new(LlmClient::fake(roles, Arc::clone(fake))), cfg).unwrap()
+    let budget = budget(&cfg);
+    Judge::new(
+        Arc::new(LlmClient::fake(roles, Arc::clone(fake))),
+        cfg,
+        budget,
+    )
+    .unwrap()
 }
 
 fn judge(fake: &Arc<FakeTransport>, cfg: BuilderConfig) -> Judge {
@@ -64,7 +72,7 @@ async fn verdict(replies: &[&str], cfg: BuilderConfig) -> (Result<Verdict, Phase
 async fn request_uses_judge_role() {
     let mut roles = RoleConfigs::defaults();
     let j = roles.get_mut(Role::Judge);
-    j.model = "judge-model-x".into();
+    j.model = "claude-haiku-5-5".into();
     j.effort = Effort::Low;
     j.max_tokens = NonZeroU32::new(777).unwrap();
     let b = roles.get_mut(Role::Builder);
@@ -79,7 +87,7 @@ async fn request_uses_judge_role() {
     let reqs = fake.requests();
     assert_eq!(reqs.len(), 2);
     for req in &reqs {
-        assert_eq!(req.model, "judge-model-x");
+        assert_eq!(req.model, "claude-haiku-5-5");
         assert_eq!(req.max_tokens.get(), 777);
         assert_eq!(req.output_config.as_ref().unwrap().effort, Effort::Low);
         let system = system_text(req);
@@ -406,14 +414,14 @@ fn paid_judge(fake: &Arc<FakeTransport>, dir: &tempfile::TempDir, cap: u64) -> J
     };
     let guard = BudgetGuard::for_tests(config).unwrap();
     let client = LlmClient::fake_paid(RoleConfigs::defaults(), Arc::clone(fake), guard);
-    Judge::new(Arc::new(client), cfg(3, 2)).unwrap()
+    Judge::new(Arc::new(client), cfg(3, 2), budget(&cfg(3, 2))).unwrap()
 }
 
 #[tokio::test]
 async fn judge_budget_refusal_makes_no_further_call() {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[PASS, PASS, PASS]);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let err = paid_judge(&fake, &dir, 1)
         .judge(&run(), &reference())
         .await
@@ -435,7 +443,7 @@ async fn judge_budget_refusal_makes_no_further_call() {
 async fn paid_judge_within_budget_passes() {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[PASS, PASS, PASS]);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let v = paid_judge(&fake, &dir, 100_000_000)
         .judge(&run(), &reference())
         .await

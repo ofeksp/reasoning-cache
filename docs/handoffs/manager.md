@@ -68,8 +68,8 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
 
 ## Follow-up from orchestration review 2
 - PR #79 has 12 surviving mutants in `crates/arc-build/src/implement.rs` (`bounded_previous`,
-  `cap_feedback`, `fit_prefix`; list in `docs/orchestration-review.md`, C5 trial). Put their
-  triage and killing tests in the M4/03b brief.
+  `cap_feedback`, `fit_prefix`; list in `docs/orchestration-review.md`, C5 trial). 03b has
+  shipped: put their triage and killing tests in slice 07 (builder hardening).
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user

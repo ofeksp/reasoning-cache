@@ -57,9 +57,15 @@ pub(crate) fn script(fake: &FakeTransport, replies: &[&str]) {
     }
 }
 
+/// A fresh build budget with `cfg`'s cap.
+pub(crate) fn budget(cfg: &BuilderConfig) -> Arc<BuildBudget> {
+    Arc::new(BuildBudget::new(cfg).unwrap())
+}
+
 fn builder_with(fake: &Arc<FakeTransport>, roles: RoleConfigs, cfg: BuilderConfig) -> Builder {
     let client = LlmClient::fake(roles, Arc::clone(fake));
-    Builder::new(Arc::new(client), cfg).unwrap()
+    let budget = budget(&cfg);
+    Builder::new(Arc::new(client), cfg, budget).unwrap()
 }
 
 fn builder(fake: &Arc<FakeTransport>, cfg: BuilderConfig) -> Builder {
@@ -110,6 +116,15 @@ pub(crate) fn system_text(req: &MessagesRequest) -> String {
                 .to_owned()
         })
         .collect()
+}
+
+/// A temporary directory only its owner can use (0700 on unix), whatever the umask: the
+/// budget guard refuses a group- or world-writable ledger directory (`UnsafeLedger`).
+pub(crate) fn private_tempdir() -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    builder.tempdir().unwrap()
 }
 
 /// The text between the data markers of the (only) user message; asserts it is delimited.
@@ -224,7 +239,7 @@ async fn analyze_runs_the_four_phases_in_order() {
 async fn request_uses_builder_role() {
     let mut roles = RoleConfigs::defaults();
     let b_cfg = roles.get_mut(Role::Builder);
-    b_cfg.model = "builder-model-x".into();
+    b_cfg.model = "claude-haiku-5-5".into();
     b_cfg.effort = Effort::Low;
     b_cfg.max_tokens = NonZeroU32::new(1234).unwrap();
     // A transcript that tries to close the data section early.
@@ -239,7 +254,7 @@ async fn request_uses_builder_role() {
     let reqs = fake.requests();
     assert_eq!(reqs.len(), 4);
     for req in &reqs {
-        assert_eq!(req.model, "builder-model-x");
+        assert_eq!(req.model, "claude-haiku-5-5");
         assert_eq!(req.max_tokens.get(), 1234);
         assert_eq!(req.output_config.as_ref().unwrap().effort, Effort::Low);
         let system = system_text(req);
@@ -445,14 +460,14 @@ fn paid_builder(fake: &Arc<FakeTransport>, dir: &tempfile::TempDir, run_cap: u64
     let guard = BudgetGuard::for_tests(config).unwrap();
     let client = LlmClient::fake_paid(RoleConfigs::defaults(), Arc::clone(fake), guard);
     assert!(client.is_paid());
-    Builder::new(Arc::new(client), retries(2)).unwrap()
+    Builder::new(Arc::new(client), retries(2), budget(&retries(2))).unwrap()
 }
 
 #[tokio::test]
 async fn budget_refusal_fails_phase_without_call() {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[ISO, ISO, ISO]);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     // One micro-dollar cannot cover any B request.
     let err = paid_builder(&fake, &dir, 1)
         .isolate(QUERY, TRANSCRIPT)
@@ -475,7 +490,7 @@ async fn budget_refusal_fails_phase_without_call() {
 async fn paid_builder_with_budget_succeeds() {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[ISO]);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let got = paid_builder(&fake, &dir, 50_000_000)
         .isolate(QUERY, TRANSCRIPT)
         .await;
@@ -629,8 +644,9 @@ async fn invalid_config_is_rejected_by_new() {
     let fake = Arc::new(FakeTransport::new());
     let client = Arc::new(LlmClient::fake(RoleConfigs::defaults(), fake));
     let mut cfg = BuilderConfig::default();
+    let budget = budget(&BuilderConfig::default());
     cfg.max_depth = 0;
-    assert!(Builder::new(client, cfg).is_err());
+    assert!(Builder::new(client, cfg, budget).is_err());
 }
 
 // ---- round 1 ----
@@ -905,7 +921,7 @@ async fn run_stopped_ends_the_phase_without_another_call() {
         &json!([{"type": "text", "text": ISO}]),
     ));
     script(&fake, &[ISO, ISO]);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let b = paid_builder(&fake, &dir, 50_000_000);
     let first = b.isolate(QUERY, TRANSCRIPT).await.unwrap_err();
     assert!(matches!(first, PhaseError::Llm { .. }), "{first:?}");
@@ -1052,4 +1068,20 @@ fn summarize_stays_within_the_cap() {
     // Everything fits: unchanged, no counting line.
     let fits = vec!["a".to_owned(), "b".to_owned()];
     assert_eq!(summarize(fits.clone(), 8), fits);
+}
+
+/// D44 f: only the named top-level field skips the positional check (T's `parameters`); B's
+/// replies (no free field) and nested fields of the same name are still checked.
+#[test]
+fn free_field_is_top_level_only() {
+    let parse = |text: &str, free| parse_artifact::<Value>(text, free);
+    let t_reply = r#"{"parameters": {"ages": {"children": [1, 2]}}}"#;
+    assert!(parse(t_reply, Some("parameters")).is_ok());
+    let problem = "children[0] must be a JSON object";
+    assert_eq!(parse(t_reply, None).unwrap_err(), problem);
+    let nested = r#"{"outer": {"parameters": {"ages": {"children": [1, 2]}}}}"#;
+    assert_eq!(parse(nested, Some("parameters")).unwrap_err(), problem);
+    let other_field = r#"{"parameters": {}, "operations": [1]}"#;
+    let problem = "operations[0] must be a JSON object";
+    assert_eq!(parse(other_field, Some("parameters")).unwrap_err(), problem);
 }

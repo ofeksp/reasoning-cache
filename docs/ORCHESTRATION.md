@@ -57,8 +57,10 @@ to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; i
 - Cap 1,500 min/month, warning at 1,200 (`scripts/ci-usage`, checked at each milestone end).
   From 1,200 on, the CI run happens only for slices with platform-specific (Linux) tests.
 - **Temporary (user, 2026-11-21): Actions is down** until the monthly minutes reset. Merge on
-  `merge-pr`'s local gate alone; the approval request lists platform-specific tests that have
-  not run on Linux. Delete this item when CI works again.
+  `merge-pr`'s local gate alone. A slice with Linux-only code or tests (signals, rlimits,
+  `/proc`, the sandbox) also needs `scripts/gate-linux <head-sha> test` on the same head (Lima
+  VM, aarch64, so an x86_64-only difference waits for CI), its result line in the PR;
+  `scripts/gate-linux --help` has the details. Delete this item when CI works again.
 
 **Hooks** (block with exit 2, so the agent sees the output and keeps working):
 - `SubagentStop` (implementer): `gate test`. A second stop after a block is let through.

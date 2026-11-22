@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
 
-use super::{engine, workspace_root};
+use super::{engine, private_tempdir, workspace_root};
 use crate::function_build::{
     ARC_GUEST_WORKSPACE, BuildJob, Builder, CRATES_IO_DIR, CargoBuilder, GENERATED_RS,
     TEMPLATE_FILES, TEMPLATE_MANIFEST, ambient_cargo_config, build_function_with, index_entry,
@@ -41,12 +41,14 @@ fn private_config(cache: &Path) -> FunctionBuildConfig {
     config
 }
 
-/// [`private_config`] with a work directory shared by the tests: the host `CARGO_HOME` path
-/// then stays the same, so cargo rebuilds only the generated crate. Builds sharing it are
+/// [`private_config`] with a work directory shared by the tests and the shared target
+/// directory itself as cargo's target (`target_per_source` off, D40): the host `CARGO_HOME`
+/// path then stays the same, so cargo rebuilds only the generated crate. Builds sharing it are
 /// serialised by its lock.
-fn config(cache: &Path) -> FunctionBuildConfig {
+pub(super) fn config(cache: &Path) -> FunctionBuildConfig {
     let mut config = private_config(cache);
     config.work_dir = workspace_root().join("target/guests-fn-work");
+    config.target_per_source = false;
     config
 }
 
@@ -146,7 +148,7 @@ fn echo_source() -> &'static str {
 
 #[test]
 fn build_function_builds_offline() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let cache = dir.path().join("cache");
     let config = config(&cache);
     let engine = engine();
@@ -168,7 +170,7 @@ fn build_function_builds_offline() {
 
 #[test]
 fn build_function_rejected_never_reaches_cargo() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let cache = dir.path().join("cache");
     let config = private_config(&cache);
     let builder = Counting::default();
@@ -210,7 +212,7 @@ fn build_function_rejected_never_reaches_cargo() {
 
 #[test]
 fn build_function_template_is_byte_identical() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let cache = dir.path().join("cache");
     let inspect = Inspecting::default();
     build_function_with(
@@ -271,7 +273,7 @@ fn build_function_build_rs_is_inert() {
         }
     }
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let marker = dir.path().join("BUILD_RS_RAN");
     let source = format!(
         "fn main() {{\n    let _ = std::fs::write({:?}, \"x\");\n}}\n\npub fn run() -> Result<(), String> {{\n    Ok(())\n}}\n",
@@ -295,7 +297,7 @@ fn build_function_build_rs_is_inert() {
 
 #[test]
 fn build_function_is_deterministic_per_source() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let cache = dir.path().join("cache");
     let config = config(&cache);
     let gate = SourceGate::default();
@@ -311,7 +313,7 @@ fn build_function_is_deterministic_per_source() {
 /// control_cargo_trusts_cached_crates`).
 #[test]
 fn build_function_rejects_tampered_crate() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let user = dir.path().join("user-home");
     copy_registry(&user);
     let cache = dir.path().join("cache");
@@ -366,7 +368,7 @@ fn build_function_rejects_tampered_crate() {
 /// with `Cargo.lock`, so an entry that points at different contents fails the build.
 #[test]
 fn build_function_index_checksum_must_match_lock() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let user = dir.path().join("user-home");
     copy_registry(&user);
     let krate = locked_crates()
@@ -419,7 +421,7 @@ fn host_cargo_home_holds_only_verified_registry_files() {
         }
     }
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let user = dir.path().join("user-home");
     copy_registry(&user);
     for extra in [
@@ -464,7 +466,7 @@ fn host_cargo_home_holds_only_verified_registry_files() {
 
 #[test]
 fn ambient_root_cargo_config_is_detected() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     assert_eq!(ambient_cargo_config(root.path()), None);
     std::fs::create_dir(root.path().join(".cargo")).unwrap();
     assert_eq!(ambient_cargo_config(root.path()), None);
@@ -493,7 +495,7 @@ fn build_function_refuses_unsafe_work_dir() {
         }
     }
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let cache = dir.path().join("cache");
     let builder = Counting::default();
     let gate = SourceGate::default();
@@ -564,7 +566,7 @@ fn locked_crates_cover_the_template_lock() {
 /// before anything is written or cargo runs.
 #[test]
 fn build_function_refuses_ambient_root_config() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let root = dir.path().join("root");
     std::fs::create_dir_all(root.join(".cargo")).unwrap();
     let planted = root.join(".cargo/config.toml");
@@ -607,7 +609,7 @@ fn build_function_serialises_builds_sharing_a_work_dir() {
             Err(HostError::MissingArtifact(PathBuf::new()))
         }
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let cache = dir.path().join("cache");
     // One work directory, two target directories: only the work-directory lock can serialise.
     let base = config(&cache);
@@ -682,7 +684,7 @@ impl Builder for WaitForOther<'_> {
 /// a target directory: each `<sha>.wasm` holds its own code (the target-directory lock).
 #[test]
 fn build_function_concurrent_builds_keep_their_own_code() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let cache = dir.path().join("cache");
     let same = config(&cache);
     let mut other = same.clone();
@@ -744,7 +746,7 @@ const BIG_SOURCE: &str = "static BIG: [u8; 1 << 26] = [7u8; 1 << 26];\n\n\
 /// An oversized `.wasm` is refused before it is read; nothing reaches the cache directory.
 #[test]
 fn build_function_refuses_oversized_component() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let cache = dir.path().join("cache");
     let config = config(&cache);
     match build_function_with(
@@ -771,7 +773,7 @@ fn build_function_refuses_oversized_component() {
 /// A target directory over its cap fails the build and is emptied (except its lock).
 #[test]
 fn build_function_caps_the_target_dir() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let cache = dir.path().join("cache");
     let mut config = config(&cache);
     config.target_dir = dir.path().join("target");
@@ -802,7 +804,8 @@ fn build_function_caps_the_target_dir() {
 /// both enforce it.
 #[test]
 fn build_function_cpu_limit_kills_a_spinning_compiler() {
-    let dir = tempfile::tempdir().unwrap();
+    let _heavy = super::heavy_lock();
+    let dir = private_tempdir();
     let cache = dir.path().join("cache");
     let mut config = config(&cache);
     config.build.cpu_seconds = Some(10);
@@ -837,7 +840,7 @@ fn build_function_cpu_limit_kills_a_spinning_compiler() {
 #[cfg(target_os = "linux")]
 #[test]
 fn build_function_memory_limit_stops_a_huge_build() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let cache = dir.path().join("cache");
     let mut config = config(&cache);
     config.build.memory_bytes = Some(1 << 30);
@@ -861,16 +864,58 @@ fn build_function_memory_limit_stops_a_huge_build() {
         &config,
         &CargoBuilder,
     ) {
-        // Only rustc's own report: its const evaluator turns the failed allocation into
-        // E0080 (seen in CI). No crash signals are accepted, so a build killed for another
-        // reason fails this test instead of passing it.
-        Err(HostError::GuestBuild(log)) => {
-            assert!(
-                log.contains("tried to allocate more memory than available to compiler"),
-                "{log}"
-            );
-        }
+        // Only rustc's own out-of-memory reports; a build failing or killed for another reason
+        // fails this test instead of passing it.
+        Err(HostError::GuestBuild(log)) => assert!(rustc_out_of_memory(&log), "{log}"),
         other => panic!("expected GuestBuild, got {other:?}"),
+    }
+}
+
+/// Whether a build log is one of rustc's two known reports of running out of memory under
+/// `RLIMIT_AS`: its const evaluator turning the failed allocation into E0080 (`x86_64` CI), or
+/// LLVM aborting with "out of memory" and `SIGABRT` (aarch64, rustc 1.100.0). Any other error
+/// or signal is not.
+fn rustc_out_of_memory(log: &str) -> bool {
+    let const_eval = log.contains("tried to allocate more memory than available to compiler");
+    let llvm_abort = log.contains("LLVM ERROR: out of memory")
+        && log.contains("(signal: 6, SIGABRT: process abort signal)");
+    const_eval || llvm_abort
+}
+
+/// [`rustc_out_of_memory`] accepts exactly the two known reports and rejects other crashes and
+/// errors, so the memory-limit test cannot pass on an unrelated failure.
+#[test]
+fn rustc_out_of_memory_accepts_only_the_known_reports() {
+    let died = |signal: &str| {
+        format!(
+            "error: could not compile `cache-fn` (lib)\n\nCaused by:\n  process didn't exit \
+             successfully: `<toolchain>/bin/rustc --crate-name cache_fn` ({signal})\n"
+        )
+    };
+    let abort = died("signal: 6, SIGABRT: process abort signal");
+    let segv = died("signal: 11, SIGSEGV: invalid memory reference");
+    let kill = died("signal: 9, SIGKILL: kill");
+    let llvm = "rustc-LLVM ERROR: out of memory\nAllocation failed\n";
+    let e0080 = "error[E0080]: tried to allocate more memory than available to compiler\n";
+    // Accepted: the two reports as rustc 1.100.0 prints them.
+    assert!(rustc_out_of_memory(&format!("{llvm}{abort}")));
+    assert!(rustc_out_of_memory(&format!(
+        "{e0080}error: could not compile `cache-fn` (lib) due to 1 previous error\n"
+    )));
+    // Rejected: the LLVM report with another signal or none, an abort without it, other
+    // crashes and errors, an empty log.
+    for log in [
+        format!("{llvm}{segv}"),
+        format!("{llvm}{kill}"),
+        format!("{llvm}error: could not compile `cache-fn` (lib)\n"),
+        abort.clone(),
+        segv,
+        format!("rustc-LLVM ERROR: Cannot select: intrinsic\n{abort}"),
+        "error[E0080]: evaluation panicked: explicit panic\n".to_owned(),
+        "error[E0308]: mismatched types\n".to_owned(),
+        String::new(),
+    ] {
+        assert!(!rustc_out_of_memory(&log), "accepted:\n{log}");
     }
 }
 
@@ -925,7 +970,7 @@ fn rlimit_wrapper_uses_positional_parameters() {
 /// above the work directory is never read (the `arc-guest` workspace stub).
 #[test]
 fn build_function_hides_host_paths_and_ignores_ancestor_manifests() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let root = dir.path().canonicalize().unwrap();
     std::fs::write(root.join("Cargo.toml"), "this is not toml [[[\n").unwrap();
     let cache = root.join("cache");
@@ -980,7 +1025,7 @@ fn build_function_refuses_foreign_owned_dirs() {
     if rustix::process::geteuid().is_root() {
         return; // root owns `/`; the check cannot be shown this way
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let cache = dir.path().join("cache");
     let builder = Counting::default();
     for which in ["work", "target"] {
@@ -1013,7 +1058,7 @@ fn build_function_refuses_foreign_owned_dirs() {
 fn function_build_logs_redact_work_and_cache_dirs() {
     let work = Path::new("/srv/arc/work");
     let cache = Path::new("/data/arc-cache");
-    let dirs = crate::function_build::function_redactions(work, cache);
+    let dirs = crate::function_build::function_redactions(work, cache, Path::new("/opt/tc"));
     let log = b"Compiling arc-guest v0.1.0 (/srv/arc/work/src-ab12/guests/arc-guest)\n\
                 wrote /data/arc-cache/f00.wasm\n";
     let text = crate::guest_build::redacted_tail(log, dirs, 4096);

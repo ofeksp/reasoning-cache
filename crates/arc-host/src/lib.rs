@@ -46,9 +46,11 @@ mod llm;
 mod module;
 mod primitives;
 mod registry;
+mod rss;
 pub mod source_gate;
 #[cfg(test)]
 mod tests;
+pub mod toolchain;
 
 pub use engine::{
     GUEST_INSTANCES, GUEST_MEMORIES, HostConfig, HostEngine, MAX_JSON_DEPTH_LIMIT,
@@ -70,6 +72,7 @@ pub use primitives::{FakePrimitives, PrimitiveCall};
 pub use primitives::{NoPrimitives, PrimitiveError, Primitives};
 pub use registry::FunctionRegistry;
 pub use source_gate::{SourceError, SourceGate, UnsafeExtension};
+pub use toolchain::{Toolchain, ToolchainError};
 
 /// Host bindings generated from `wit/arc-cache.wit` (world `semantic-function`, D26). Every
 /// import is `trappable`, so a host-side fault can abort the invocation (D31).

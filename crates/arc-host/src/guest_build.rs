@@ -8,11 +8,16 @@
 //! the whole group (`kill(-pgid, SIGKILL)` via `rustix`). A grandchild that leaves the group
 //! (e.g. a `build.rs` calling `setsid()`) escapes that kill; the `build_function` template has
 //! no `build.rs` of its own (D30), only those of its locked crates.io dependencies.
+//!
+//! Optional limits on the whole run (D29, D40): `RLIMIT_CPU`, `RLIMIT_AS` (Linux) and
+//! `RLIMIT_FSIZE` per process, set by a `/bin/sh` wrapper, and an RSS watchdog that sums the
+//! resident memory of the process group and kills the group above a cap.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::OnceLock;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -25,17 +30,17 @@ pub(crate) const GUEST_TARGET: &str = "wasm32-wasip2";
 /// The toolchain guests are built with; must equal `rust-toolchain.toml` (a test checks).
 pub(crate) const PINNED_TOOLCHAIN: &str = "1.100.0";
 
-/// The only variables the build inherits; everything else is cleared.
+/// The only variables a [`build_guest`] inherits; everything else is cleared.
 const INHERITED_VARS: [&str; 4] = ["PATH", "HOME", "RUSTUP_HOME", "CARGO_HOME"];
 
 /// `--config` overrides. Command-line config beats every config file, so a `.cargo/config.toml`
 /// in a parent directory cannot add a wrapper or a linker. Rustflags are cleared with an empty
 /// `CARGO_ENCODED_RUSTFLAGS` instead: cargo merges `--config` arrays with the files' arrays.
-const CONFIG_OVERRIDES: [&str; 4] = [
+/// The wasm linker override (`target.wasm32-wasip2.linker`) follows them.
+const CONFIG_OVERRIDES: [&str; 3] = [
     "build.rustc-wrapper=\"\"",
     "build.rustc-workspace-wrapper=\"\"",
     "build.rustflags=[]",
-    "target.wasm32-wasip2.linker=\"wasm-component-ld\"",
 ];
 
 /// Limits of one guest build (D30).
@@ -53,6 +58,21 @@ pub struct BuildOptions {
     /// **Linux only**: macOS does not enforce an address-space limit, so it is not set there
     /// (D35 residual risk). `None`: no limit.
     pub memory_bytes: Option<u64>,
+    /// `RLIMIT_FSIZE` (bytes) for cargo and every process it starts (D40): a process writing a
+    /// file past it is stopped by `SIGXFSZ` and the file stays at the cap. Rounded down to a
+    /// whole `/bin/sh` `ulimit -f` block (512 or 1024 bytes, probed once). Linux and macOS.
+    /// `None`: no limit.
+    pub file_size_bytes: Option<u64>,
+    /// RSS watchdog cap (bytes) on the **sum** over the build's process group (D40), measured
+    /// every [`Self::rss_poll_interval`] (Linux: `/proc`, macOS: `/bin/ps`); above it the group
+    /// is killed and the build fails with [`HostError::BuildMemoryExceeded`]. A process that
+    /// lives shorter than one interval, or leaves the group (`setsid`), is not seen. `None`:
+    /// no watchdog.
+    pub max_rss_bytes: Option<u64>,
+    /// How often the RSS watchdog measures (default 200 ms). Zero is refused
+    /// ([`HostError::InvalidConfig`]); an interval longer than [`Self::timeout`] is clamped to
+    /// it.
+    pub rss_poll_interval: Duration,
 }
 
 impl Default for BuildOptions {
@@ -62,18 +82,11 @@ impl Default for BuildOptions {
             max_log_bytes: 8 * 1024,
             cpu_seconds: None,
             memory_bytes: None,
+            file_size_bytes: None,
+            max_rss_bytes: None,
+            rss_poll_interval: Duration::from_millis(200),
         }
     }
-}
-
-/// What a function build adds to a plain guest build (D35).
-#[derive(Debug, Default)]
-pub(crate) struct CargoExtras {
-    /// `CARGO_ENCODED_RUSTFLAGS` (target artifacts only, since `--target` is given); empty if
-    /// `None`.
-    pub(crate) rustflags: Option<OsString>,
-    /// More directories to hide in build logs, with their placeholders.
-    pub(crate) redact: Vec<(PathBuf, &'static str)>,
 }
 
 /// Builds `package` of the workspace at `manifest` in release mode for `wasm32-wasip2` and
@@ -93,26 +106,25 @@ pub fn build_guest(
     target_dir: &Path,
     options: &BuildOptions,
 ) -> Result<PathBuf, HostError> {
-    build_guest_with(
-        manifest,
+    let (manifest, target_dir) = prepare(manifest, package, target_dir)?;
+    let lookup = |k: &str| std::env::var_os(k);
+    let cmd = build_command(&manifest, package, &target_dir, lookup);
+    let redact = redaction_dirs(&manifest, &target_dir, lookup);
+    finish(
+        &run_group(cmd, options)?,
         package,
-        target_dir,
+        &target_dir,
+        redact,
         options,
-        |k| std::env::var_os(k),
-        &CargoExtras::default(),
     )
 }
 
-/// [`build_guest`], reading the inherited variables through `lookup` instead of the process
-/// environment (`build_function` passes its host-owned `CARGO_HOME` this way, D35).
-pub(crate) fn build_guest_with(
+/// Checks `package` and canonicalises `manifest` and `target_dir` (created if missing).
+pub(crate) fn prepare(
     manifest: &Path,
     package: &str,
     target_dir: &Path,
-    options: &BuildOptions,
-    lookup: impl Fn(&str) -> Option<OsString>,
-    extras: &CargoExtras,
-) -> Result<PathBuf, HostError> {
+) -> Result<(PathBuf, PathBuf), HostError> {
     let valid_name = !package.is_empty()
         && !package.starts_with('-')
         && package
@@ -128,60 +140,130 @@ pub(crate) fn build_guest_with(
     let manifest = manifest.canonicalize().map_err(io(manifest))?;
     std::fs::create_dir_all(target_dir).map_err(io(target_dir))?;
     let target_dir = target_dir.canonicalize().map_err(io(target_dir))?;
+    Ok((manifest, target_dir))
+}
 
-    let mut cmd = build_command(&manifest, package, &target_dir, &lookup);
-    if let Some(flags) = &extras.rustflags {
-        cmd.env("CARGO_ENCODED_RUSTFLAGS", flags);
+/// The exit status and raw output (stdout then stderr, the last
+/// `max_log_bytes + REDACT_MARGIN` bytes of each) of a [`run_group`].
+#[derive(Debug)]
+pub(crate) struct GroupRun {
+    pub(crate) status: ExitStatus,
+    pub(crate) log: Vec<u8>,
+}
+
+/// Longest sleep of the [`run_group`] loop.
+const TICK: Duration = Duration::from_millis(20);
+
+/// Runs `cmd` as the leader of a new process group under `options`' rlimits, timeout and RSS
+/// watchdog; the timeout and the watchdog kill the whole group.
+pub(crate) fn run_group(cmd: Command, options: &BuildOptions) -> Result<GroupRun, HostError> {
+    let invalid = |field, problem| HostError::InvalidConfig { field, problem };
+    if options.max_rss_bytes.is_some() && options.rss_poll_interval.is_zero() {
+        return Err(invalid(
+            "BuildOptions::rss_poll_interval",
+            "must be above zero",
+        ));
     }
+    // An interval longer than the timeout would never poll before it; poll at the timeout.
+    let interval = options.rss_poll_interval.min(options.timeout);
+    let deadline = Instant::now()
+        .checked_add(options.timeout)
+        .ok_or_else(|| invalid("BuildOptions::timeout", "too large"))?;
     let mut cmd = with_rlimits(cmd, options);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let program = PathBuf::from(cmd.get_program());
     let mut child = cmd.spawn().map_err(|source| HostError::Io {
-        path: PathBuf::from("cargo"),
+        path: program.clone(),
         source,
     })?;
-    let cap = options.max_log_bytes;
-    let raw_cap = cap.saturating_add(REDACT_MARGIN);
+    let raw_cap = options.max_log_bytes.saturating_add(REDACT_MARGIN);
     let stdout = child.stdout.take().map(|r| read_tail(r, raw_cap));
     let stderr = child.stderr.take().map(|r| read_tail(r, raw_cap));
 
-    let deadline = Instant::now() + options.timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-            Ok(None) => {
+    let tick = interval.clamp(Duration::from_millis(1), TICK);
+    let mut next_rss = Instant::now();
+    // cargo leads its own group, so its pid is the group id.
+    let pid = rustix::process::Pid::from_child(&child);
+    loop {
+        // Exited, but not reaped yet (`NOWAIT`): until it is, its pid (the group id) cannot be
+        // reused, so the group kill below cannot hit another group.
+        use rustix::process::{WaitId, WaitIdOptions, waitid};
+        let opts = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        match waitid(WaitId::Pid(pid), opts) {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() >= deadline => {
                 let group_killed = kill_group(&mut child);
                 return Err(HostError::BuildTimeout {
                     after: options.timeout,
                     group_killed,
                 });
             }
-            Err(source) => {
+            Ok(None) => {}
+            Err(errno) => {
                 kill_group(&mut child);
                 return Err(HostError::Io {
-                    path: PathBuf::from("cargo"),
-                    source,
+                    path: program,
+                    source: errno.into(),
                 });
             }
         }
-    };
+        if let Some(max) = options.max_rss_bytes
+            && Instant::now() >= next_rss
+        {
+            next_rss = Instant::now().checked_add(interval).unwrap_or(deadline);
+            match crate::rss::group_rss(pid.as_raw_nonzero().get()) {
+                Ok(rss) if rss > max => {
+                    let group_killed = kill_group(&mut child);
+                    return Err(HostError::BuildMemoryExceeded {
+                        rss,
+                        max,
+                        group_killed,
+                    });
+                }
+                Ok(_) => {}
+                Err(source) => {
+                    // Fail closed: a build the watchdog cannot measure does not go on.
+                    kill_group(&mut child);
+                    return Err(HostError::Io {
+                        path: PathBuf::from(crate::rss::SOURCE),
+                        source,
+                    });
+                }
+            }
+        }
+        std::thread::sleep(tick);
+    }
+    // A group member that outlived cargo (and may hold its pipes open) goes too; cargo is still
+    // an unreaped zombie here, so the group id is still ours (ESRCH if no member is left).
+    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    let status = child.wait().map_err(|source| HostError::Io {
+        path: program,
+        source,
+    })?;
     let join = |h: Option<JoinHandle<Vec<u8>>>| h.and_then(|h| h.join().ok()).unwrap_or_default();
-    let (out, err) = (join(stdout), join(stderr));
+    let mut log = join(stdout);
+    log.extend_from_slice(&join(stderr));
+    Ok(GroupRun { status, log })
+}
 
-    if !status.success() {
-        let mut log = out;
-        log.extend_from_slice(&err);
-        let mut dirs = redaction_dirs(&manifest, &target_dir, &lookup);
-        dirs.extend(extras.redact.iter().cloned());
-        let log = redacted_tail(&log, dirs, cap);
+/// The component cargo built, or [`HostError::GuestBuild`] with the redacted log tail.
+pub(crate) fn finish(
+    run: &GroupRun,
+    package: &str,
+    target_dir: &Path,
+    redact: Vec<(PathBuf, &'static str)>,
+    options: &BuildOptions,
+) -> Result<PathBuf, HostError> {
+    if !run.status.success() {
+        let log = redacted_tail(&run.log, redact, options.max_log_bytes);
         return Err(HostError::GuestBuild(format!(
-            "cargo build -p {package}: {status}\n…{log}"
+            "cargo build -p {package}: {}\n…{log}",
+            run.status
         )));
     }
-
     let wasm = target_dir
         .join(GUEST_TARGET)
         .join("release")
@@ -193,14 +275,36 @@ pub(crate) fn build_guest_with(
     }
 }
 
-/// The cargo invocation, without I/O setup. `lookup` reads the caller's environment.
+/// The cargo invocation of [`build_guest`], without I/O setup. `lookup` reads the caller's
+/// environment.
 pub(crate) fn build_command(
     manifest: &Path,
     package: &str,
     target_dir: &Path,
     lookup: impl Fn(&str) -> Option<OsString>,
 ) -> Command {
-    let mut cmd = Command::new("cargo");
+    let linker = "\"wasm-component-ld\"";
+    let mut cmd = cargo_command("cargo".as_ref(), manifest, package, target_dir, linker);
+    for key in INHERITED_VARS {
+        if let Some(value) = lookup(key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd.env("RUSTUP_TOOLCHAIN", PINNED_TOOLCHAIN)
+        .env("RUSTC", "rustc");
+    cmd
+}
+
+/// `program build …` from `/` with a cleared environment holding only the overrides that guest
+/// and function builds share. `linker` is the wasm linker as a TOML string.
+pub(crate) fn cargo_command(
+    program: &OsStr,
+    manifest: &Path,
+    package: &str,
+    target_dir: &Path,
+    linker: &str,
+) -> Command {
+    let mut cmd = Command::new(program);
     cmd.args(["build", "--release", "--locked", "--offline", "--target"])
         .arg(GUEST_TARGET)
         .arg("-p")
@@ -210,14 +314,9 @@ pub(crate) fn build_command(
     for item in CONFIG_OVERRIDES {
         cmd.arg("--config").arg(item);
     }
-    cmd.env_clear();
-    for key in INHERITED_VARS {
-        if let Some(value) = lookup(key) {
-            cmd.env(key, value);
-        }
-    }
-    cmd.env("RUSTUP_TOOLCHAIN", PINNED_TOOLCHAIN)
-        .env("RUSTC", "rustc")
+    cmd.arg("--config")
+        .arg(format!("target.{GUEST_TARGET}.linker={linker}"));
+    cmd.env_clear()
         .env("RUSTC_WRAPPER", "")
         .env("RUSTC_WORKSPACE_WRAPPER", "")
         .env("CARGO_ENCODED_RUSTFLAGS", "")
@@ -227,46 +326,60 @@ pub(crate) fn build_command(
     cmd
 }
 
-/// Script that applies the resource limits and then runs the command. The limits and the
-/// command are positional parameters, never interpolated into the script.
+/// Script prefix setting `RLIMIT_FSIZE` to `$1` `ulimit -f` blocks, then dropping `$1`.
+const FSIZE_SCRIPT: &str = "ulimit -f \"$1\" && shift && ";
+
+/// Script that applies the CPU and memory limits and then runs the command. The limits and
+/// the command are positional parameters, never interpolated into the script.
 ///
 /// The CPU limit is a soft limit `$1` under a hard limit `$2`, [`CPU_HARD_MARGIN_SECS`]
 /// higher: at the soft limit the kernel sends `SIGXCPU`, which ends the compiler on Linux and
 /// macOS alike (with soft == hard, Linux sends `SIGKILL` instead). `$3` is `RLIMIT_AS` in KiB.
 const RLIMIT_SCRIPT: &str = if cfg!(target_os = "linux") {
-    "ulimit -S -t \"$1\" && ulimit -H -t \"$2\" && ulimit -v \"$3\" && shift 3 && exec \"$@\""
+    "ulimit -S -t \"$1\" && ulimit -H -t \"$2\" && ulimit -v \"$3\" && shift 3 && "
 } else {
     // macOS does not enforce RLIMIT_AS (D35): only the CPU limit is set there.
-    "ulimit -S -t \"$1\" && ulimit -H -t \"$2\" && shift 3 && exec \"$@\""
+    "ulimit -S -t \"$1\" && ulimit -H -t \"$2\" && shift 3 && "
 };
 
 /// Seconds between the soft and the hard CPU limit.
 const CPU_HARD_MARGIN_SECS: u64 = 5;
 
-/// `cmd` run through `/bin/sh` with `RLIMIT_CPU` and (Linux) `RLIMIT_AS` from `options`, so
-/// cargo and every compiler it starts inherit them. Without limits, `cmd` is returned as is.
+/// `cmd` run through `/bin/sh` with `RLIMIT_FSIZE`, `RLIMIT_CPU` and (Linux) `RLIMIT_AS` from
+/// `options`, so cargo and every compiler it starts inherit them. Without limits, `cmd` is
+/// returned as is.
 pub(crate) fn with_rlimits(cmd: Command, options: &BuildOptions) -> Command {
-    if options.cpu_seconds.is_none() && options.memory_bytes.is_none() {
+    let cpu_or_memory = options.cpu_seconds.is_some() || options.memory_bytes.is_some();
+    if !cpu_or_memory && options.file_size_bytes.is_none() {
         return cmd;
     }
-    let cpu = options.cpu_seconds.map(|s| s.max(1));
-    let (cpu_soft, cpu_hard) = cpu.map_or_else(
-        || ("unlimited".to_owned(), "unlimited".to_owned()),
-        |s| {
-            let hard = s.saturating_add(CPU_HARD_MARGIN_SECS);
-            (s.to_string(), hard.to_string())
-        },
-    );
-    let memory = options
-        .memory_bytes
-        .map_or_else(|| "unlimited".to_owned(), |b| (b / 1024).max(1).to_string());
+    let mut script = String::new();
+    let mut limits = Vec::new();
+    if let Some(bytes) = options.file_size_bytes {
+        script.push_str(FSIZE_SCRIPT);
+        limits.push((bytes / ulimit_f_block()).to_string());
+    }
+    if cpu_or_memory {
+        let cpu = options.cpu_seconds.map(|s| s.max(1));
+        let (cpu_soft, cpu_hard) = cpu.map_or_else(
+            || ("unlimited".to_owned(), "unlimited".to_owned()),
+            |s| {
+                let hard = s.saturating_add(CPU_HARD_MARGIN_SECS);
+                (s.to_string(), hard.to_string())
+            },
+        );
+        let memory = options
+            .memory_bytes
+            .map_or_else(|| "unlimited".to_owned(), |b| (b / 1024).max(1).to_string());
+        script.push_str(RLIMIT_SCRIPT);
+        limits.extend([cpu_soft, cpu_hard, memory]);
+    }
+    script.push_str("exec \"$@\"");
     let mut sh = Command::new("/bin/sh");
     sh.arg("-c")
-        .arg(RLIMIT_SCRIPT)
+        .arg(script)
         .arg("sh")
-        .arg(cpu_soft)
-        .arg(cpu_hard)
-        .arg(memory)
+        .args(limits)
         .arg(cmd.get_program())
         .args(cmd.get_args())
         .env_clear();
@@ -279,6 +392,32 @@ pub(crate) fn with_rlimits(cmd: Command, options: &BuildOptions) -> Command {
         sh.current_dir(dir);
     }
     sh
+}
+
+/// Bytes per `ulimit -f` block of `/bin/sh`: POSIX says 512 (dash), but macOS's `/bin/sh`
+/// (bash 3.2) counts 1024. Probed once by writing past a one-block limit; if the probe fails,
+/// 1024 is assumed, which can only make the limit stricter (half the bytes), never looser.
+pub(crate) fn ulimit_f_block() -> u64 {
+    static BLOCK: OnceLock<u64> = OnceLock::new();
+    *BLOCK.get_or_init(|| probe_ulimit_f_block().unwrap_or(1024))
+}
+
+fn probe_ulimit_f_block() -> Option<u64> {
+    let dir = tempfile::tempdir().ok()?;
+    let file = dir.path().join("probe");
+    Command::new("/bin/sh")
+        .args(["-c", "ulimit -f 1 && printf '%4096s' '' > \"$1\"", "sh"])
+        .arg(&file)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?;
+    match std::fs::metadata(&file).ok()?.len() {
+        n @ (512 | 1024) => Some(n),
+        _ => None,
+    }
 }
 
 /// Extra raw bytes kept before redaction, so a path cut at the start of the kept tail is
