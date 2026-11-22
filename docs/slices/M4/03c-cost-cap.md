@@ -78,7 +78,7 @@ a cost cap. Both choices are ours: decision **D43** (proposed; the implementer a
   rejected); spent and reserved amounts are readable.
 - [ ] In `implement`, a cost-cap refusal ends the loop with a typed error, explicitly
   classified, not sent to B as feedback.
-- [ ] After `implement` returns (any path) or is dropped, no failed candidate's component
+- [ ] After `implement` returns (any path) or is dropped (see Bounds for a build still running), no failed candidate's component
   built by that call remains in `cache_dir`; the accepted component and every library entry's
   component remain; a file that existed before the call is untouched; a removal failure does
   not change the result.
@@ -91,8 +91,13 @@ a cost cap. Both choices are ours: decision **D43** (proposed; the implementer a
 - Leftover component files after a failed removal (best-effort cleanup): at most
   `max_function_iterations` files per `implement` call, each at most
   `HostConfig::max_component_bytes`; not tested beyond `removal_failure_keeps_result`.
+- A candidate build still running in `spawn_blocking` when the `implement` future is dropped
+  can write its `.wasm` after the cleanup ran (added in review round 1; accepted): at most one
+  file per dropped `implement` call, at most `HostConfig::max_component_bytes`; recorded in
+  D43, slice 05's store owns any sweep.
 - Cross-process races on a shared `cache_dir` (another build writing the same digest between
-  the existence check and the removal): not handled; one cache directory per build is the
+  the existence check and the removal), and likewise two builds (two libraries) in one process
+  on one `cache_dir`: not handled; one cache directory per build is the
   operator's contract until slice 05 defines the store. Recorded in D43.
 
 ## Tests to add first
@@ -130,4 +135,8 @@ none (file removal and fakes behave the same on Linux and macOS).
 ## Out of scope
 - Pipeline-wide call, byte and wall-time caps (07); the build report itself (06).
 - Routing T through the budget (04 does it with this API).
+- Model calls a dispatched candidate makes through the caller-supplied `Primitives` during
+  Phase 5: they go through the guard but not yet through this budget; slice 06 (the pipeline
+  driver, which builds the executor) routes them through it (added in review round 1). Docs
+  must say "every B and J call", not "every model call".
 - Any arc-llm or arc-host change.
