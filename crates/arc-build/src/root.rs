@@ -315,9 +315,11 @@ impl Builder {
             ("golden label", golden, cfg.max_text_bytes),
         ];
         for (what, text, cap) in texts {
-            if text.len() > cap {
-                let len = text.len();
-                problems.push(format!("the {what} is {len} bytes, over the cap of {cap}"));
+            let len = prompts::sent_text_len(text);
+            if len > cap {
+                problems.push(format!(
+                    "the {what} is {len} bytes as sent, over the cap of {cap}"
+                ));
             } else if text.trim().is_empty() {
                 problems.push(format!("the {what} is empty"));
             }

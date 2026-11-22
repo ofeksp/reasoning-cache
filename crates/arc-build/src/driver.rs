@@ -44,6 +44,7 @@ use std::fs::{self, File};
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use arc_core::ContextConfig;
 use arc_embed::Embedder;
@@ -55,7 +56,7 @@ use arc_llm::{LlmClient, MicroUsd};
 use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
 
-use crate::cost::{BuildBudget, CostCapError, PrimitiveMeter};
+use crate::cost::{BuildBudget, Cap, CapExceeded, CostCapError, PipelineUsage, PrimitiveMeter};
 use crate::display::display_safe;
 use crate::error::{Phase, PhaseError};
 use crate::implement::{BuildFn, HostEnv, ImplementError};
@@ -69,7 +70,7 @@ use crate::root::{
 use crate::store::{
     self, CacheStore, Dir, FileProblem, MANIFEST_FILE, StoreError, StoreKey, io_at,
 };
-use crate::{BuilderConfig, ConfigError};
+use crate::{BuilderConfig, ConfigError, prompts};
 
 /// The lock file in the store directory (D46 d): empty, never listed in or read by a manifest.
 pub const LOCK_FILE: &str = ".arc-build.lock";
@@ -105,6 +106,10 @@ pub struct BuildEnv {
     /// returns, so a test can drop the build future during the save.
     #[cfg(test)]
     after_save: Option<Arc<std::sync::Barrier>>,
+    /// Tests only: receives the build's host environment (its metered executor), so a test
+    /// can make a primitive call through it after `build_cache` returned.
+    #[cfg(test)]
+    host_out: Option<HostOut>,
 }
 
 impl BuildEnv {
@@ -130,6 +135,8 @@ impl BuildEnv {
             build_fn: build_component,
             #[cfg(test)]
             after_save: None,
+            #[cfg(test)]
+            host_out: None,
         }
     }
 
@@ -140,6 +147,10 @@ impl BuildEnv {
         self
     }
 }
+
+/// Tests only: where `build_cache` hands its host environment and executor.
+#[cfg(test)]
+type HostOut = Arc<std::sync::Mutex<Option<(HostEnv, Arc<Executor>)>>>;
 
 /// A saved, loadable cache (D46 h).
 #[derive(Debug, Clone)]
@@ -155,6 +166,8 @@ pub struct BuildOutcome {
     pub attempts: u8,
     /// The build budget's final `spent()` (D43 g).
     pub spent: MicroUsd,
+    /// What the build used of its pipeline caps (D52 e).
+    pub usage: PipelineUsage,
 }
 
 impl fmt::Display for BuildOutcome {
@@ -165,10 +178,11 @@ impl fmt::Display for BuildOutcome {
         };
         write!(
             f,
-            "cache saved in {} after {} attempt(s), spent {}; entry keys: {}; functions: {}",
+            "cache saved in {} after {} attempt(s), spent {} ({}); entry keys: {}; functions: {}",
             display_safe(&self.store_dir.display().to_string()),
             self.attempts,
             self.spent,
+            self.usage,
             list(&self.entry_keys),
             list(&self.functions)
         )
@@ -251,11 +265,16 @@ pub enum BuildError {
     /// The blocking save task panicked or was cancelled.
     #[error("build: the save task failed: {}", safe(.0))]
     Task(tokio::task::JoinError),
+    /// A pipeline cap ended the build (D52 e): nothing over it was sent or built, and nothing
+    /// is sent after it. Never retried, never feedback.
+    #[error("build: {0}")]
+    Cap(CapExceeded),
 }
 
-/// A failed build: the error, the attempts started and what the build spent (D46 h).
+/// A failed build: the error, the attempts started, what the build spent and what it used of
+/// its pipeline caps (D46 h, D52 e).
 #[derive(Debug, thiserror::Error)]
-#[error("{error} (attempts started: {attempts}, spent {spent})")]
+#[error("{error} (attempts started: {attempts}, spent {spent}, used {usage})")]
 pub struct BuildFailure {
     /// Why.
     pub error: BuildError,
@@ -263,6 +282,8 @@ pub struct BuildFailure {
     pub attempts: u8,
     /// The build budget's `spent()` when it ended.
     pub spent: MicroUsd,
+    /// What the build used of its pipeline caps when it ended.
+    pub usage: PipelineUsage,
 }
 
 fn safe(e: &impl fmt::Display) -> String {
@@ -358,35 +379,49 @@ fn is_component_name(name: &str) -> bool {
 /// signed with `key`, in `store_dir`. Caller errors, an unsafe store directory, a held lock or
 /// an existing manifest are refused before any model call. Only a failed root validation is
 /// retried, from Phase 1 with a fresh library, up to `build_attempts` (blind: B is not shown
-/// the failure). Every B, J, T and primitive call is metered against one [`BuildBudget`].
+/// the failure). Every B, J, T and primitive call is metered against one [`BuildBudget`], and
+/// the build's B, J and T calls, their bytes, its candidate builds and its wall time until the
+/// save starts are capped ([`BuilderConfig::caps`], D52 e). The wall-time cap needs a runtime
+/// with tokio's time driver (refused as invalid input otherwise).
 ///
 /// # Errors
-/// [`BuildFailure`]: the [`BuildError`], the attempts started and the spend.
+/// [`BuildFailure`]: the [`BuildError`], the attempts started, the spend and the usage.
 pub async fn build_cache(
     texts: RootTexts<'_>,
     store_dir: &Path,
     key: StoreKey,
     env: &BuildEnv,
 ) -> Result<BuildOutcome, BuildFailure> {
-    let failure = |error, attempts, spent| BuildFailure {
+    let start = Instant::now();
+    let failure = |error, attempts, spent, usage| BuildFailure {
         error,
         attempts,
         spent,
+        usage,
     };
-    let refused = |e| failure(e, 0, MicroUsd::ZERO);
+    let refused = |e| failure(e, 0, MicroUsd::ZERO, PipelineUsage::default());
     check_inputs(texts, env).map_err(refused)?;
     let mut p = prepare(env).map_err(refused)?;
     let guard = lock_store(store_dir).map_err(refused)?;
     let store_dir = guard.dir.path.clone();
     p.host = p.host.in_dir(store_dir.clone());
+    #[cfg(test)]
+    if let Some(out) = &env.host_out {
+        let host = (p.host.clone(), Arc::clone(&p.executor));
+        *out.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(host);
+    }
     let mut attempts = 0;
-    let built = run(texts, env, &p, &mut attempts).await;
+    let built = within_wall_time(start, env, &p, run(texts, env, &p, &mut attempts)).await;
+    // The deadline ends here: a started save always finishes (D46 e, D52 e).
     let saved = match built {
         Ok((library, entries)) => save(env, &p, guard, key, library, entries).await,
         Err(e) => Err(e),
     };
     let spent = p.budget.spent();
-    let (library, entries) = saved.map_err(|e| failure(e, attempts, spent))?;
+    let mut usage = p.budget.usage();
+    usage.elapsed = start.elapsed();
+    let (library, entries) = saved.map_err(|e| failure(e, attempts, spent, usage))?;
     Ok(BuildOutcome {
         store_dir,
         entry_keys: (entries.registry().iter())
@@ -395,7 +430,44 @@ pub async fn build_cache(
         functions: library.entries().map(|(d, _)| d.to_owned()).collect(),
         attempts,
         spent,
+        usage,
     })
+}
+
+/// Runs `pipeline` until `max_wall_time` after `start` (D52 e). Past the deadline the pipeline
+/// future is dropped (an in-flight model call is abandoned, an in-flight blocking build runs to
+/// its own timeout, D39), the budget is closed so a dispatched function still running in a
+/// blocking task gets no further model call, and the wall-time cap error is returned.
+async fn within_wall_time<T>(
+    start: Instant,
+    env: &BuildEnv,
+    p: &Prepared,
+    pipeline: impl Future<Output = Result<T, BuildError>>,
+) -> Result<T, BuildError> {
+    let wall = env.builder.caps.max_wall_time;
+    // A deadline past what `Instant` holds is no deadline.
+    let Some(deadline) = start.checked_add(wall) else {
+        return pipeline.await;
+    };
+    let deadline = tokio::time::Instant::from_std(deadline);
+    if let Ok(done) = tokio::time::timeout_at(deadline, pipeline).await {
+        return done;
+    }
+    let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    let refusal = CapExceeded {
+        cap: Cap::WallTime,
+        limit: ms(wall),
+        used: ms(start.elapsed()),
+    };
+    p.budget.close(refusal);
+    Err(BuildError::Cap(refusal))
+}
+
+/// Whether the current runtime has tokio's time driver, which the wall-time cap needs. Tokio
+/// has no non-panicking way to ask: creating a sleep panics without it, so the probe catches
+/// that panic (as `arc-llm`'s D48 probe; the panic hook runs and prints on such a runtime).
+fn timer_enabled() -> bool {
+    std::panic::catch_unwind(|| drop(tokio::time::sleep(Duration::ZERO))).is_ok()
 }
 
 /// Config and texts (D46 a, D44 b caps), before anything is created or sent.
@@ -403,21 +475,32 @@ fn check_inputs(texts: RootTexts<'_>, env: &BuildEnv) -> Result<(), BuildError> 
     let cfg = &env.builder;
     cfg.validate().map_err(BuildError::Config)?;
     let mut problems = Vec::new();
+    // As sent (escaped, D52 g), as every phase measures them; the golden label is also J's
+    // expected answer (`max_query_bytes`).
     let checks = [
         ("query", texts.query, cfg.max_query_bytes),
         ("transcript", texts.transcript, cfg.max_transcript_bytes),
-        ("golden label", texts.golden, cfg.max_text_bytes),
+        (
+            "golden label",
+            texts.golden,
+            cfg.max_text_bytes.min(cfg.max_query_bytes),
+        ),
     ];
     for (what, text, cap) in checks {
-        if text.len() > cap {
-            let len = text.len();
-            problems.push(format!("the {what} is {len} bytes, over the cap of {cap}"));
+        let len = prompts::sent_text_len(text);
+        if len > cap {
+            problems.push(format!(
+                "the {what} is {len} bytes as sent, over the cap of {cap}"
+            ));
         } else if text.trim().is_empty() {
             problems.push(format!("the {what} is empty"));
         }
     }
     if let Err(e) = env.host.validate() {
         problems.push(e.to_string());
+    }
+    if !timer_enabled() {
+        problems.push("the wall-time cap needs a tokio runtime with its time driver".to_owned());
     }
     if problems.is_empty() {
         Ok(())
@@ -527,15 +610,15 @@ fn prepare(env: &BuildEnv) -> Result<Prepared, BuildError> {
     })
 }
 
-/// The attempts (D46 c): the whole pipeline until the root passes, a non-`RootFailure` error,
-/// or `build_attempts` failures.
+/// The attempts (D46 c, D52 h): the whole pipeline until the root passes, an error other than
+/// a `RootFailure` or an `Exhausted` function, or `build_attempts` of those.
 async fn run(
     texts: RootTexts<'_>,
     env: &BuildEnv,
     p: &Prepared,
     attempts: &mut u8,
 ) -> Result<(FunctionLibrary, EntryPoints), BuildError> {
-    loop {
+    'attempt: loop {
         let builder = p.builder.for_attempt(*attempts);
         *attempts += 1;
         let analysis =
@@ -555,7 +638,15 @@ async fn run(
                 &p.judge,
                 &mut library,
             );
-            implemented.await.map_err(implement_error)?;
+            match implemented.await {
+                Ok(_) => {}
+                // B failed on feedback it was given: a fresh plan may decompose differently.
+                // Blind, as a root failure: nothing of it reaches the next attempt (D52 h).
+                Err(ImplementError::Exhausted { .. }) if *attempts < env.builder.build_attempts => {
+                    continue 'attempt;
+                }
+                Err(e) => return Err(implement_error(e)),
+            }
         }
         let validated = builder.validate_root(&analysis, texts, &p.host, &p.judge, &library);
         match validated.await.map_err(root_error)? {
@@ -617,7 +708,11 @@ async fn save(
         .map_err(|e| BuildError::Store(Box::new(e)))
 }
 
+/// A build-budget refusal: a pipeline cap's is [`BuildError::Cap`] (D52 e).
 fn cost_cap(phase: Phase, function: Option<String>, refusal: Box<CostCapError>) -> BuildError {
+    if let CostCapError::Pipeline(cap) = *refusal {
+        return BuildError::Cap(cap);
+    }
     BuildError::CostCap {
         phase,
         function,

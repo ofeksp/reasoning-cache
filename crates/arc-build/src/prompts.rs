@@ -196,6 +196,14 @@ pub fn escape(json: &str) -> String {
     json.replace('<', "\\u003c")
 }
 
+/// Bytes `text` takes in the data section (D37, D52 g): its JSON string encoding as
+/// `serde_json` writes it (quotes, backslashes and control characters escaped), every `<` as
+/// the six-byte `\u003c`, without the two quotes. Plain prose without `<` measures its raw
+/// length.
+pub fn sent_text_len(text: &str) -> usize {
+    serde_json::to_string(text).map_or(usize::MAX, |s| escape(&s).len().saturating_sub(2))
+}
+
 /// The user turn after an invalid reply.
 pub fn reask(problems: &str) -> String {
     format!(

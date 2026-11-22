@@ -1,6 +1,9 @@
 //! [`BuilderConfig`]: B's planning granularity, format retries and the size caps (D8, D37),
 //! plus the judge committee and the static narration check of Phase 5 (D38) and the Phase 5
-//! candidate loop (D39) with its reuse search (D41), and the per-build cost cap (D43).
+//! candidate loop (D39) with its reuse search (D41), the per-build cost cap (D43) and the
+//! pipeline-wide caps of one `build_cache` run (D52 e).
+
+use std::time::Duration;
 
 use arc_llm::MicroUsd;
 use arc_llm::budget::MONTHLY_CEILING;
@@ -49,6 +52,70 @@ pub const MAX_EXTRACTION_ROUND_TRIPS: u8 = 10;
 /// Most whole-pipeline attempts a config may ask for (D46 c): each one re-pays Phases 1–5 and
 /// root validation.
 pub const MAX_BUILD_ATTEMPTS: u8 = 3;
+
+/// Hard ceilings on one `build_cache` run, counted across all its attempts, on top of the D43
+/// cost cap (PLAN M4 row 07; the paper gives none; D52 e). Every B, J and T call is counted
+/// when it is sent (format re-asks included; an errored or dropped call stays counted) and its
+/// request and reply bytes measured in the shared re-ask loop; every candidate build (not a
+/// reuse candidate) is counted before it starts. Each is at least 1. The defaults cover the
+/// per-function and per-phase bounds of the default config for a plan of up to nine functions
+/// (B or J: `4 × 3 + 9 × 5 × 3` calls) with a wide margin over the `e2e_build` workload (7 B,
+/// 6 J, 2 T calls, 3 builds); see D52 e.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PipelineCaps {
+    /// B calls (Phases 1–4, Phase 5 candidates, their re-asks). Default 160.
+    pub max_builder_calls: u32,
+    /// J calls (every committee member and re-ask). Default 160.
+    pub max_judge_calls: u32,
+    /// T calls (root-validation extraction rounds and re-asks). Default 32.
+    pub max_target_calls: u32,
+    /// Candidate builds (calls into the function build; reuse candidates build nothing).
+    /// Default 64.
+    pub max_candidate_builds: u32,
+    /// Bytes of every B, J and T request as sent (the serialised request). Default 64 MiB.
+    pub max_prompt_bytes: u64,
+    /// Bytes of every reply's content blocks as received. Default 16 MiB.
+    pub max_response_bytes: u64,
+    /// Wall time from the call of `build_cache` until its save starts. Default 2 h.
+    pub max_wall_time: Duration,
+}
+
+impl Default for PipelineCaps {
+    fn default() -> Self {
+        Self {
+            max_builder_calls: 160,
+            max_judge_calls: 160,
+            max_target_calls: 32,
+            max_candidate_builds: 64,
+            max_prompt_bytes: 64 << 20,
+            max_response_bytes: 16 << 20,
+            max_wall_time: Duration::from_hours(2),
+        }
+    }
+}
+
+impl PipelineCaps {
+    /// The first cap that is zero (the wall time: zero length), by its config field name.
+    fn zero_field(&self) -> Option<&'static str> {
+        let fields = [
+            ("caps.max_builder_calls", u64::from(self.max_builder_calls)),
+            ("caps.max_judge_calls", u64::from(self.max_judge_calls)),
+            ("caps.max_target_calls", u64::from(self.max_target_calls)),
+            (
+                "caps.max_candidate_builds",
+                u64::from(self.max_candidate_builds),
+            ),
+            ("caps.max_prompt_bytes", self.max_prompt_bytes),
+            ("caps.max_response_bytes", self.max_response_bytes),
+            (
+                "caps.max_wall_time",
+                u64::from(!self.max_wall_time.is_zero()),
+            ),
+        ];
+        fields.into_iter().find(|(_, v)| *v == 0).map(|(f, _)| f)
+    }
+}
 
 /// Settings of B's analysis phases (D37), of the judge J and of the narration check (D38). Build from [`BuilderConfig::default`] and set
 /// fields; [`crate::Builder::new`] rejects an invalid config ([`BuilderConfig::validate`]).
@@ -126,6 +193,9 @@ pub struct BuilderConfig {
     /// failed root validation starts the next attempt, from Phase 1 with a fresh library.
     /// Default 1 (no retry), at least 1, at most [`MAX_BUILD_ATTEMPTS`] (D46 c).
     pub build_attempts: u8,
+    /// Pipeline-wide caps of one `build_cache` run (D52 e). The [`crate::BuildBudget`] counts
+    /// against its own config's caps, which a builder's or judge's config must equal.
+    pub caps: PipelineCaps,
 }
 
 impl Default for BuilderConfig {
@@ -153,6 +223,7 @@ impl Default for BuilderConfig {
             max_build_cost: MicroUsd(10_000_000),
             extraction_round_trips: 3,
             build_attempts: 1,
+            caps: PipelineCaps::default(),
         }
     }
 }
@@ -222,6 +293,9 @@ pub enum ConfigError {
         /// The configured value.
         value: u8,
     },
+    /// The build budget's pipeline caps differ from `caps` (D52 e: each cap has one value).
+    #[error("builder config: the pipeline caps differ from the build budget's")]
+    CapsMismatch,
     /// The build budget's cap differs from `max_build_cost` (D43 a: the cap has one value).
     #[error("builder config: max_build_cost {config} differs from the build budget's cap {budget}")]
     BudgetCapMismatch {
@@ -239,7 +313,8 @@ impl BuilderConfig {
     /// `reuse_candidates` (which may be 0) at most [`MAX_REUSE_CANDIDATES`] and
     /// `max_reuse_bytes` at least [`MIN_REUSE_BYTES`], `max_build_cost` at most
     /// [`MONTHLY_CEILING`], `extraction_round_trips` at most [`MAX_EXTRACTION_ROUND_TRIPS`],
-    /// `build_attempts` at most [`MAX_BUILD_ATTEMPTS`].
+    /// `build_attempts` at most [`MAX_BUILD_ATTEMPTS`]; every pipeline cap ([`PipelineCaps`]) at
+    /// least 1 (the wall time non-zero).
     pub fn validate(&self) -> Result<(), ConfigError> {
         let caps = [
             ("max_query_bytes", self.max_query_bytes),
@@ -280,7 +355,11 @@ impl BuilderConfig {
             ),
             ("build_attempts", usize::from(self.build_attempts)),
         ];
-        if let Some((field, _)) = caps.into_iter().find(|(_, v)| *v == 0) {
+        let zero = caps
+            .into_iter()
+            .find(|(_, v)| *v == 0)
+            .map(|(field, _)| field);
+        if let Some(field) = zero.or_else(|| self.caps.zero_field()) {
             return Err(ConfigError::Zero { field });
         }
         if self.max_format_retries > MAX_FORMAT_RETRIES_CEILING {
@@ -354,6 +433,49 @@ mod tests {
         assert_eq!(c.max_reuse_bytes, 64 * 1024);
         assert_eq!(c.max_build_cost, MicroUsd(10_000_000));
         assert_eq!(c.validate(), Ok(()));
+    }
+
+    /// C1: every pipeline cap is configurable, documented by its default and rejected at zero.
+    #[test]
+    fn zero_pipeline_caps_rejected() {
+        let d = PipelineCaps::default();
+        assert_eq!(
+            (d.max_builder_calls, d.max_judge_calls, d.max_target_calls),
+            (160, 160, 32)
+        );
+        assert_eq!(d.max_candidate_builds, 64);
+        assert_eq!(
+            (d.max_prompt_bytes, d.max_response_bytes),
+            (64 << 20, 16 << 20)
+        );
+        assert_eq!(d.max_wall_time, Duration::from_secs(7200));
+        assert_eq!(BuilderConfig::default().caps, d);
+        let fields: [(&str, fn(&mut PipelineCaps)); 7] = [
+            ("caps.max_builder_calls", |c| c.max_builder_calls = 0),
+            ("caps.max_judge_calls", |c| c.max_judge_calls = 0),
+            ("caps.max_target_calls", |c| c.max_target_calls = 0),
+            ("caps.max_candidate_builds", |c| c.max_candidate_builds = 0),
+            ("caps.max_prompt_bytes", |c| c.max_prompt_bytes = 0),
+            ("caps.max_response_bytes", |c| c.max_response_bytes = 0),
+            ("caps.max_wall_time", |c| c.max_wall_time = Duration::ZERO),
+        ];
+        for (field, zero) in fields {
+            let mut c = BuilderConfig::default();
+            zero(&mut c.caps);
+            assert_eq!(c.validate(), Err(ConfigError::Zero { field }));
+            // One unit is valid.
+            let mut c = BuilderConfig::default();
+            c.caps = PipelineCaps {
+                max_builder_calls: 1,
+                max_judge_calls: 1,
+                max_target_calls: 1,
+                max_candidate_builds: 1,
+                max_prompt_bytes: 1,
+                max_response_bytes: 1,
+                max_wall_time: Duration::from_nanos(1),
+            };
+            assert_eq!(c.validate(), Ok(()));
+        }
     }
 
     #[test]

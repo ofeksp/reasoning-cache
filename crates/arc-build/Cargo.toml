@@ -39,8 +39,9 @@ syn.workspace = true
 # The store's manifest is replaced by temp file + rename (D45).
 tempfile.workspace = true
 thiserror.workspace = true
-# `spawn_blocking` for the synchronous host calls of Phase 5 (D25, D39).
-tokio = { workspace = true, features = ["rt"] }
+# `spawn_blocking` for the synchronous host calls of Phase 5 (D25, D39); `time` for the
+# wall-time cap (D52 e).
+tokio = { workspace = true, features = ["rt", "time"] }
 
 [dev-dependencies]
 # The e2e test's store key at an explicit path (`StoreKey::at`).

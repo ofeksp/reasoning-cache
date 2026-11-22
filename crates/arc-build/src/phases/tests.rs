@@ -1,5 +1,5 @@
 // `BuilderConfig` is `#[non_exhaustive]`; tests set fields on defaults.
-#![allow(clippy::field_reassign_with_default)]
+#![allow(clippy::field_reassign_with_default, clippy::many_single_char_names)]
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -1084,4 +1084,71 @@ fn free_field_is_top_level_only() {
     let other_field = r#"{"parameters": {}, "operations": [1]}"#;
     let problem = "operations[0] must be a JSON object";
     assert_eq!(parse(other_field, Some("parameters")).unwrap_err(), problem);
+}
+
+/// Mixed text for the escaped-size boundary tests (X1): `<` (six bytes as sent), `"` and `\`
+/// (two each), a control character (six), a two-byte character and a plain one.
+pub(crate) const MIXED: &str = "<\"\\\u{1}\u{e9}x";
+
+/// X1: the escaped size of a text is its real JSON string encoding in the data section.
+#[test]
+fn sent_text_len_is_the_escaped_json_body() {
+    assert_eq!(prompts::sent_text_len(MIXED), 6 + 2 + 2 + 6 + 2 + 1);
+    assert_eq!(prompts::sent_text_len("plain prose"), "plain prose".len());
+    assert_eq!(prompts::sent_text_len(""), 0);
+    // The same bytes the data section carries for it.
+    let sent = prompts::data_message(&json!({ "t": MIXED }));
+    let expected = format!(r#""t":"{}u003c\"\\\u0001éx""#, '\\');
+    assert!(sent.contains(&expected), "{sent}");
+}
+
+/// X1: Phases 1, 2 and 4 measure the query and transcript as sent: exactly at the cap passes,
+/// one escaped byte more is refused before any call, and a text whose raw size fits but whose
+/// escaped size does not is refused.
+#[tokio::test]
+async fn escaped_texts_at_the_cap() {
+    let (t, q) = (format!("{TRANSCRIPT}{MIXED}"), format!("{QUERY}{MIXED}"));
+    let mut cfg = retries(0);
+    cfg.max_transcript_bytes = prompts::sent_text_len(&t);
+    cfg.max_query_bytes = prompts::sent_text_len(&q);
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[ISO, DECOMP, PLAN]);
+    let b = builder(&fake, cfg.clone());
+    b.isolate(&q, &t).await.unwrap();
+    b.decompose(&q, &t, &iso()).await.unwrap();
+    b.plan(&t, &decomp(), &params(), &[]).await.unwrap();
+    assert_eq!(fake.calls(), 3);
+    let (t1, q1) = (format!("{t}x"), format!("{q}x"));
+    // Raw within the cap, escaped one byte over: the last plain byte replaced by a quote.
+    let raw_fits = format!("{}\"", &t[..t.len() - 1]);
+    assert!(raw_fits.len() <= cfg.max_transcript_bytes);
+    let errs = [
+        b.isolate(&q, &t1).await.unwrap_err(),
+        b.isolate(&q1, &t).await.unwrap_err(),
+        b.decompose(&q, &t1, &iso()).await.unwrap_err(),
+        b.decompose(&q1, &t, &iso()).await.unwrap_err(),
+        b.plan(&t1, &decomp(), &params(), &[]).await.unwrap_err(),
+        b.isolate(&q, &raw_fits).await.unwrap_err(),
+    ];
+    let whats = [
+        "transcript",
+        "query",
+        "transcript",
+        "query",
+        "transcript",
+        "transcript",
+    ];
+    for (err, what) in errs.iter().zip(whats) {
+        let cap = if what == "query" {
+            cfg.max_query_bytes
+        } else {
+            cfg.max_transcript_bytes
+        };
+        assert!(
+            matches!(err, PhaseError::InputTooLarge { what: w, len, cap: c, .. }
+                if *w == what && *len == cap + 1 && *c == cap),
+            "{err:?}"
+        );
+    }
+    assert_eq!(fake.calls(), 3, "no call for an oversized input");
 }

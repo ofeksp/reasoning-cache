@@ -1,5 +1,5 @@
 // `BuilderConfig` is `#[non_exhaustive]`; tests set fields on defaults.
-#![allow(clippy::field_reassign_with_default)]
+#![allow(clippy::field_reassign_with_default, clippy::many_single_char_names)]
 
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -887,8 +887,10 @@ async fn forbidden_import_is_feedback() {
     assert!(fb[0].1.contains("forbidden import: wasi:"), "{fb:?}");
 }
 
+/// E1: a build timeout the known-good probe hits too (the environment cannot build anything
+/// in time) is a host fault, not a paid iteration for B.
 #[tokio::test]
-async fn build_timeout_is_feedback() {
+async fn build_timeout_in_a_slow_environment_is_a_host_fault() {
     let mut env = env();
     env.build_fn = build_component;
     let mut build = build_config();
@@ -896,10 +898,24 @@ async fn build_timeout_is_feedback() {
     env.build = Arc::new(build);
     let source = format!("// TIMEOUT-TEST\n{ADD_RS}");
     let reply = helper_reply(&source, &json!(3), &json!(4));
-    let (r, _) = implement("add", &[&reply], cfg(1, 0), &env).await;
-    let fb = exhausted(r, 1);
-    assert_eq!(stages(&fb), [Stage::Build], "{fb:?}");
-    assert!(fb[0].message.contains("timed out"), "{fb:?}");
+    let (r, reqs) = implement("add", &[&reply, &reply], cfg(5, 0), &env).await;
+    assert_eq!(reqs.len(), 1);
+    match r {
+        Err(ImplementError::Host {
+            source: HostFault::Environment { candidate, probe },
+            ..
+        }) => {
+            assert!(
+                matches!(*candidate, HostError::BuildTimeout { .. }),
+                "{candidate:?}"
+            );
+            assert!(
+                matches!(*probe, HostError::BuildTimeout { .. }),
+                "{probe:?}"
+            );
+        }
+        other => panic!("expected an environment fault, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -2975,4 +2991,197 @@ async fn compiles_returned_bytes_and_records_their_digest() {
         std::fs::read(&candidate.component).unwrap(),
         b"REPLACED-NOT-WASM"
     );
+}
+
+/// A toolchain that passes `Toolchain::from_parts` (it reports the pinned version) but whose
+/// `cargo` fails every build, printing `ENV-BROKEN-SENTINEL`: `/bin/sh` scripts only.
+fn broken_toolchain(dir: &Path) -> arc_host::Toolchain {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    let real = build_config();
+    let out = std::process::Command::new(real.toolchain().unwrap().rustc())
+        .arg("-vV")
+        .output()
+        .unwrap();
+    let info = String::from_utf8(out.stdout).unwrap();
+    let release = info
+        .lines()
+        .find_map(|l| l.strip_prefix("release: "))
+        .unwrap();
+    let file = |path: &Path, body: &str, mode: u32| {
+        let mut parent = std::fs::DirBuilder::new();
+        parent.recursive(true).mode(0o700);
+        parent.create(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let sys = dir.join("sysroot");
+    let cargo = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"-V\" ]; then echo \"cargo {release} (fake)\"; exit 0; fi\n\
+         echo ENV-BROKEN-SENTINEL >&2\nexit 101\n"
+    );
+    file(&sys.join("bin/cargo"), &cargo, 0o700);
+    let rustc = format!(
+        "#!/bin/sh\necho \"rustc {release} (fake)\"\necho \"release: {release}\"\n\
+         echo \"host: fake-host\"\n"
+    );
+    file(&sys.join("bin/rustc"), &rustc, 0o700);
+    file(
+        &sys.join("lib/rustlib/wasm32-wasip2/lib/libstd-fake.rlib"),
+        "",
+        0o600,
+    );
+    let linker = sys.join("lib/rustlib/fake-host/bin/wasm-component-ld");
+    file(&linker, "#!/bin/sh\nexit 1\n", 0o700);
+    file(&dir.join("cc/cc"), "#!/bin/sh\nexit 1\n", 0o700);
+    arc_host::Toolchain::from_parts(&sys, &dir.join("cc")).unwrap()
+}
+
+/// E1: in a build environment where every build fails, the first failed candidate ends the
+/// loop as a host fault after one B call; the failure text reaches no B request.
+#[tokio::test]
+async fn a_broken_environment_is_a_host_fault() {
+    let dir = private_tempdir();
+    let mut env = env();
+    env.build_fn = build_component;
+    let mut build =
+        FunctionBuildConfig::with_toolchain(env.cache.path(), broken_toolchain(dir.path()));
+    build.work_dir = dir.path().join("work");
+    build.target_dir = dir.path().join("target");
+    build.registry_source = cargo_home();
+    env.build = Arc::new(build);
+    let (r, reqs) = implement("add", &[&add_reply(), &add_reply()], cfg(5, 2), &env).await;
+    assert_eq!(reqs.len(), 1, "no further B call");
+    match r {
+        Err(ImplementError::Host {
+            function,
+            source: HostFault::Environment { candidate, probe },
+        }) => {
+            assert_eq!(function, "add");
+            let (candidate, probe) = (candidate.to_string(), probe.to_string());
+            assert!(candidate.contains("ENV-BROKEN-SENTINEL"), "{candidate}");
+            assert!(probe.contains("ENV-BROKEN-SENTINEL"), "{probe}");
+        }
+        other => panic!("expected an environment fault, got {other:?}"),
+    }
+    for req in &reqs {
+        let sent = serde_json::to_string(req).unwrap();
+        assert!(!sent.contains("ENV-BROKEN-SENTINEL"));
+    }
+    // Nothing of the failed build or the probe is left in the cache directory.
+    assert_eq!(std::fs::read_dir(env.cache.path()).unwrap().count(), 0);
+}
+
+/// The probe builds `flaky_build` saw: their output directories.
+static PROBE_DIRS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Fails sources marked `// FLAKY` as a compile error would; builds the rest (the probe
+/// included, recording where) with [`memo_build`].
+fn flaky_build(
+    source: &str,
+    gate: &SourceGate,
+    cache: &Path,
+    config: &FunctionBuildConfig,
+) -> Result<BuiltComponent, HostError> {
+    if source == PROBE_RS {
+        assert!(config.target_per_source, "the probe gets a fresh target");
+        PROBE_DIRS.lock().unwrap().push(cache.to_owned());
+    } else if source.contains("// FLAKY") {
+        return Err(HostError::GuestBuild("FLAKY-COMPILE-ERROR".into()));
+    }
+    memo_build(source, gate, cache, config)
+}
+
+/// E1/E2, Bounds: with a working environment a failed build is still feedback, verbatim;
+/// exactly one probe per failed candidate build (none for a gate rejection), each in its own
+/// directory, none left behind and none in the cache directory.
+#[tokio::test]
+async fn a_failed_build_in_a_working_environment_is_feedback_and_probed_once() {
+    assert_eq!(SourceGate::default().check(PROBE_RS), Ok(()));
+    let mut env = env();
+    env.build_fn = flaky_build;
+    let flaky = helper_reply(&format!("// FLAKY\n{ADD_RS}"), &json!(3), &json!(4));
+    let gated = helper_reply(&format!("{HASHMAP_ADD}{ADD_RS}"), &json!(3), &json!(4));
+    let replies = [&flaky, &gated, &flaky, &add_reply()];
+    let replies: Vec<&str> = replies.iter().map(|s| s.as_str()).collect();
+    let (r, reqs) = implement("add", &replies, cfg(5, 0), &env).await;
+    assert_eq!(r.unwrap().iterations, 4);
+    for i in [1, 3] {
+        let fb = feedback_of(&reqs[i]);
+        assert_eq!(fb.len(), 1, "{fb:?}");
+        assert_eq!(fb[0].0, "build");
+        assert!(fb[0].1.contains("FLAKY-COMPILE-ERROR"), "{fb:?}");
+    }
+    let probes = PROBE_DIRS.lock().unwrap().clone();
+    assert_eq!(probes.len(), 2, "one probe per failed build: {probes:?}");
+    assert_ne!(probes[0], probes[1]);
+    for dir in &probes {
+        assert!(!dir.exists(), "probe output left at {dir:?}");
+        assert!(!dir.starts_with(env.cache.path()));
+    }
+    let probe_file = wasm_path(env.cache.path(), PROBE_RS);
+    assert!(!probe_file.exists());
+}
+
+/// X1: Phase 5 measures the transcript as sent: at the cap B is asked, one escaped byte more
+/// is refused before any call.
+#[tokio::test]
+async fn phase_5_measures_the_transcript_as_sent() {
+    use crate::phases::tests::MIXED;
+    let env = env_no_build();
+    let t = format!("{TRANSCRIPT}{MIXED}");
+    let mut c = cfg(1, 0);
+    c.max_transcript_bytes = prompts::sent_text_len(&t);
+    for (transcript, calls) in [(t.clone(), 1), (format!("{t}x"), 0)] {
+        let (b_fake, j_fake) = (
+            Arc::new(FakeTransport::new()),
+            Arc::new(FakeTransport::new()),
+        );
+        script(&b_fake, &["not json"]);
+        let b = builder_with(&b_fake, RoleConfigs::defaults(), c.clone());
+        let j = judge_with(&b, &j_fake, c.clone());
+        let mut library = env.library();
+        let r = b
+            .implement(&analysis(), &transcript, "add", &env, &j, &mut library)
+            .await;
+        assert_eq!(b_fake.calls(), calls);
+        match (calls, r) {
+            (1, Err(ImplementError::Builder { .. })) => {}
+            (0, Err(ImplementError::InvalidInput { problems, .. })) => {
+                assert!(
+                    problems.iter().any(|p| p.contains("transcript")),
+                    "{problems:?}"
+                );
+            }
+            (_, other) => panic!("{other:?}"),
+        }
+    }
+}
+
+/// C3/C7: a candidate build over the build cap is not started; the loop ends with the cap
+/// error (never feedback).
+#[tokio::test]
+async fn the_build_cap_is_checked_before_each_build() {
+    let mut env = env();
+    env.build_fn = flaky_build;
+    let flaky = helper_reply(&format!("// FLAKY\n{ADD_RS}"), &json!(3), &json!(4));
+    let mut c = cfg(5, 0);
+    c.caps.max_candidate_builds = 1;
+    let (r, reqs) = implement("add", &[&flaky, &add_reply()], c, &env).await;
+    assert_eq!(reqs.len(), 2, "the second candidate was asked for");
+    match r {
+        Err(ImplementError::CostCap {
+            phase: Phase::Implementation,
+            source,
+            ..
+        }) => match *source {
+            CostCapError::Pipeline(cap) => {
+                assert_eq!(
+                    (cap.cap, cap.limit, cap.used),
+                    (crate::Cap::CandidateBuilds, 1, 1)
+                );
+            }
+            other => panic!("{other:?}"),
+        },
+        other => panic!("expected the build cap, got {other:?}"),
+    }
 }

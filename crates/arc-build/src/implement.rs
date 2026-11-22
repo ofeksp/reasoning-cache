@@ -26,6 +26,13 @@
 //! built are removed from the cache directory, except the accepted one and any library
 //! entry's; a file that existed before the call is never removed. Removal is best-effort. A
 //! build still running in a blocking task when the future is dropped can leave its one file.
+//!
+//! **Pipeline caps** (D52 e): every candidate build is counted against the build budget's
+//! `max_candidate_builds` before it starts, as every B and J call is in the shared re-ask loop.
+//!
+//! **Build environment** (D52 f): a candidate whose build fails (`GuestBuild`, `BuildTimeout`)
+//! is fed back to B only if a known-good probe source still builds in the same environment;
+//! otherwise the environment is broken and the loop ends with a host fault.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -43,7 +50,7 @@ use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
 use crate::artifacts::{Analysis, PlannedFunction};
-use crate::cost::{CostCapError, PrimitiveMeter};
+use crate::cost::{BuildBudget, CostCapError, PrimitiveMeter};
 use crate::error::{Phase, PhaseError};
 use crate::judge::{CandidateRun, Judge, Reference, Verdict};
 use crate::library::{FunctionLibrary, LibraryEntry, ReuseHit};
@@ -211,6 +218,15 @@ pub enum HostFault {
     /// A blocking host task panicked or was cancelled.
     #[error("a blocking host task failed: {0}")]
     Task(#[from] tokio::task::JoinError),
+    /// A candidate's build failed and a known-good probe source failed to build in the same
+    /// environment too (D52 f): the environment, not B's source, is broken. Fail closed.
+    #[error("the build environment is broken: a known-good probe build failed too: {probe}")]
+    Environment {
+        /// The candidate's build error (never shown to B).
+        candidate: Box<HostError>,
+        /// The probe's build error.
+        probe: Box<HostError>,
+    },
 }
 
 /// Why a run ended without a checked result (D46 f): a host fault, or a primitive call the
@@ -359,6 +375,15 @@ impl SourceReply {
 /// An accepted candidate's component path, module, build-returned digest (D45 e) and run.
 type Accepted = (PathBuf, Arc<CacheModule>, ComponentDigest, CandidateRun);
 
+/// What one candidate is checked with: the host, the callees' registry, the config and the
+/// build budget that counts its build (D52 e).
+struct Checks<'a>(
+    &'a HostEnv,
+    &'a Arc<FunctionRegistry>,
+    &'a BuilderConfig,
+    &'a BuildBudget,
+);
+
 /// The function being implemented, with its place in the plan.
 struct Target<'a> {
     analysis: &'a Analysis,
@@ -441,7 +466,8 @@ impl Builder {
             let reused = offered
                 .iter()
                 .find(|h| reply.reuse.as_ref() == Some(&h.description));
-            let outcome = (target.try_candidate(&reply, reused, env, registry, cfg, &mut cleanup))
+            let checks = Checks(env, registry, cfg, self.budget());
+            let outcome = (target.try_candidate(&reply, reused, &checks, &mut cleanup))
                 .await
                 .map_err(|e| run_error(function(), e))?;
             let found = match outcome {
@@ -704,29 +730,29 @@ impl Target<'_> {
         &self,
         reply: &SourceReply,
         reused: Option<&ReuseHit>,
-        env: &HostEnv,
-        registry: &Arc<FunctionRegistry>,
-        cfg: &BuilderConfig,
+        checks: &Checks<'_>,
         cleanup: &mut Cleanup,
     ) -> Result<Result<Accepted, Vec<Feedback>>, RunError> {
         let Some(hit) = reused else {
-            return self.attempt(reply, env, registry, cfg, cleanup).await;
+            return self.attempt(reply, checks, cleanup).await;
         };
-        let run = self.dispatch(reply, &hit.module, env, registry).await?;
+        let run = (self.dispatch(reply, &hit.module, checks.0, checks.1)).await?;
         let (component, module) = (hit.entry.component.clone(), Arc::clone(&hit.module));
         Ok(run.map(|run| (component, module, hit.entry.digest, run)))
     }
 
     /// One written candidate through every check (D39 c): `Ok(Err(feedback))` when B's code
-    /// failed one, `Err` on a host fault.
+    /// failed one, `Err` on a host fault, a broken build environment (D52 f) or a refused
+    /// build (the build cap, D52 e: counted before the build starts).
     async fn attempt(
         &self,
         reply: &SourceReply,
-        env: &HostEnv,
-        registry: &Arc<FunctionRegistry>,
-        cfg: &BuilderConfig,
+        checks: &Checks<'_>,
         cleanup: &mut Cleanup,
     ) -> Result<Result<Accepted, Vec<Feedback>>, RunError> {
+        let Checks(env, registry, cfg, budget) = *checks;
+        let cap = |c| RunError::CostCap(CostCapError::Pipeline(c));
+        budget.start_build().map_err(cap)?;
         let (source, gate, build_config, dir, build_fn) = (
             reply.source.clone().unwrap_or_default(),
             Arc::clone(&env.gate),
@@ -762,6 +788,15 @@ impl Target<'_> {
             .collect();
         let built = match built {
             Ok(built) => Some(built),
+            Err(e @ (HostError::GuestBuild(_) | HostError::BuildTimeout { .. })) => {
+                // Fed back only if the environment still builds a known-good source.
+                if let Some(probe) = probe_environment(env).await? {
+                    let (candidate, probe) = (Box::new(e), Box::new(probe));
+                    return Err(HostFault::Environment { candidate, probe }.into());
+                }
+                found.extend(host_feedback(e)?);
+                None
+            }
             Err(e) => {
                 found.extend(host_feedback(e)?);
                 None
@@ -872,16 +907,53 @@ pub(crate) async fn run_function(
     }))
 }
 
-/// Maps a [`RunError`] of a Phase 5 run: a refused primitive is a cost-cap error (D46 f).
+/// Maps a [`RunError`] of a Phase 5 candidate: a refused primitive is a cost-cap error (D46 f),
+/// a refused build a pipeline-cap one (D52 e).
 fn run_error(function: String, e: RunError) -> ImplementError {
     match e {
         RunError::Host(source) => ImplementError::Host { function, source },
         RunError::CostCap(source) => ImplementError::CostCap {
             function,
-            phase: Phase::Primitive { stage: None },
+            phase: match source {
+                CostCapError::Pipeline(_) => Phase::Implementation,
+                _ => Phase::Primitive { stage: None },
+            },
             source: Box::new(source),
         },
     }
+}
+
+/// The environment probe's source (D52 f): host-owned, passes the D30 gate, and is built with
+/// the template's dependencies like every candidate.
+pub(crate) const PROBE_RS: &str = r#"// arc-build environment probe (D52 f)
+use arc_guest::{narrate, store};
+
+pub fn run() -> Result<(), String> {
+    narrate("environment probe").map_err(|e| e.to_string())?;
+    store("environment probe", &serde_json::json!(true)).map_err(|e| e.to_string())
+}
+"#;
+
+/// Builds [`PROBE_RS`] in `env`'s build environment (D52 f): the same build function, gate,
+/// toolchain, work directory (cargo home, registry) and target root as the candidates, but a
+/// fresh per-source target, into a private temporary directory removed afterwards (never the
+/// cache directory, so no cleanup or sweep can confuse it with a candidate's). `Some(error)`
+/// when it does not build: the environment is broken. Not counted against the build cap; at
+/// most one per failed candidate build.
+async fn probe_environment(env: &HostEnv) -> Result<Option<HostError>, HostFault> {
+    let (gate, build_fn) = (Arc::clone(&env.gate), env.build_fn);
+    let mut config = FunctionBuildConfig::clone(&env.build);
+    config.target_per_source = true;
+    blocking(move || {
+        let dir = tempfile::Builder::new().prefix("arc-probe-").tempdir();
+        let dir = dir.map_err(|source| HostError::Io {
+            path: std::env::temp_dir(),
+            source,
+        })?;
+        build_fn(PROBE_RS, &gate, dir.path(), &config).map(drop)
+    })
+    .await
+    .map(Result::err)
 }
 
 /// Maps a B or J (`judge`) [`PhaseError`]: a build-budget refusal is its own error (D43 f).

@@ -314,7 +314,7 @@ impl<'a> Asker<'a> {
             let req = role
                 .request(system.clone(), messages.clone())
                 .map_err(|source| PhaseError::Request { phase, source })?;
-            let reservation = (self.budget.reserve(&req))
+            let reservation = (self.budget.reserve(self.role, &req))
                 .map_err(|source| PhaseError::CostCap { phase, source })?;
             let resp = self.client.complete(self.role, req).await;
             reservation.settle(resp.as_ref().ok());
@@ -367,18 +367,20 @@ impl<'a> Asker<'a> {
     }
 }
 
-/// A text input: within `cap` and not blank.
+/// A text input: within `cap` as sent (escaped, [`prompts::sent_text_len`], D52 g) and not
+/// blank.
 pub(crate) fn check_len(
     phase: Phase,
     what: &'static str,
     text: &str,
     cap: usize,
 ) -> Result<(), PhaseError> {
-    if text.len() > cap {
+    let len = prompts::sent_text_len(text);
+    if len > cap {
         return Err(PhaseError::InputTooLarge {
             phase,
             what,
-            len: text.len(),
+            len,
             cap,
         });
     }

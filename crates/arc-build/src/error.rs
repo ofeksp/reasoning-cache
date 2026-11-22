@@ -134,7 +134,8 @@ pub enum PhaseError {
         /// The cap.
         cap: usize,
     },
-    /// An input is over its cap; nothing was sent.
+    /// An input is over its cap; nothing was sent. A query, transcript or expected answer is
+    /// measured as sent (escaped, D52 g).
     #[error("{phase}: the {what} is {len} bytes, over the cap of {cap}")]
     InputTooLarge {
         /// The phase.
