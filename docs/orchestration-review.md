@@ -131,3 +131,32 @@ changing a rule.
 - **The manager as a real reviewer.** It caught a contradiction in the context-stack rules (D23),
   the build-time code-execution hole that became slice 01b, the M2 budget upper bound, and an
   unsafe retry release.
+
+# Orchestration review 2 (2026-11-22)
+
+Done with the user after M4/03a. The user agreed to all of it and added milestone report pages.
+`docs/ORCHESTRATION.md` now holds only the current rules; this section keeps the reasons.
+
+| Id | Change | Why |
+|---|---|---|
+| C1 | `ORCHESTRATION.md` rewritten as rules only (235 → ~170 lines); `lead.md` points to it instead of restating it; CLAUDE.md's merge rule shortened | The rules lived in three copies mixed with history; review 1 found 8 contradictions between them. Every fresh lead re-reads all of it. |
+| C2 | `scripts/merge-pr` runs `gate-pr` (full/docs) on the exact head and merges only on a pass; the lead no longer runs `gate-pr`, the manager no longer re-runs it | The lead's gate comment was only a claim (every agent posts as the same account), so the manager re-ran the same 5-minute gate. Now the gate is a precondition of the merge itself, and the approval is pure judgement. The gate uses a persistent target dir (clean source, incremental build). After review: `gate-pr` takes the expected SHA and refuses any other head; a code PR must contain the latest `main` before and after the gate (so the gated tree is the tree that lands); settings deny a direct `gh pr merge` (tightening only). |
+| C3 | The lead's work ends at the approval request; no "ready to rotate" turn | The manager merges; one fewer manager turn per slice. |
+| C4 | Spec review: one `reviewer-spec` pass on the spec before code; the spec template lists validation rules for model output up front | The M3/06 blocker came from the lead's own spec; M4/01 and M4/03a grew ~30 % in review from validation rules that could have been in the spec. |
+| C5 | `scripts/mutants <n>`: cargo-mutants on the PR's changed lines, in a throwaway copy; `reviewer-tests` starts from its survivors | `reviewer-tests` was the slowest reviewer (13–43 min) because it wrote and built mutants by hand, and its mutation evidence found most majors. Principle 2: what a script can do, a script does. Trial: see below. |
+| C6 | Slimmer handoffs (Next, Gotchas); orchestration notes only when something should change | Handoffs repeated the D-number text and the PR's review comments. |
+| C7 | Milestone end: integration review of the whole milestone at `main` (not a diff), then a report page (`docs/milestones/`, published as an Artifact) with a demo, deviations, risks, the next milestone and ≤3 alignment questions; the manager continues unless one must wait | Every review looked at one diff; nobody checked a milestone as a whole against the paper. The user wants to stay aligned with little intervention: one short look per milestone instead of per PR. |
+| C8 | Q6: a ~$2–5 live spike of S, B phases 1–4 and J when credits arrive, recorded as fixtures (user's decision, asked with the figure first) | Zero paid calls so far: every B/J prompt and parser is built against hand-written fakes, first tested for real in M5. |
+
+**History moved out of `ORCHESTRATION.md`.** Leads were agent-team teammates, then app sessions
+(M1–M3/03), then background subagents (A6, from M3/04), because app sessions could not be started
+or archived on turns the user didn't start (rotation stalls of 12–66 min). CI ran on every push
+until #69, then once per code PR at approval (B1, #73); Actions has been out of minutes since
+2026-11-21.
+
+**C5 trial (PR #79, merged after two review rounds with hand-made mutants).** `MUTANTS_BASE=fbe8774^1
+MUTANTS_JOBS=4 scripts/mutants 79`: 116 mutants in 13 min (baseline 47 s build + 114 s tests),
+92 caught, 12 unviable, **12 missed**, all in `crates/arc-build/src/implement.rs`
+(`bounded_previous` 4, `cap_feedback` 1, `fit_prefix` 7: the control-character escape-size
+branch and its boundaries). The manual review had not found these. Follow-up for slice M4/07 (builder hardening):
+triage the 12 (some boundary mutants may be equivalent) and add killing tests.

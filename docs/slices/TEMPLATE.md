@@ -24,9 +24,16 @@ Anything excluded from a budget or limit (time, memory, fuel, bytes, money) name
 instead, with a test. Write "none" if nothing is excluded.
 - <excluded item>: bounded by <limit>, tested by <test>
 
+## Validation rules for model output
+Every rule for parsing or accepting model output (shapes, id patterns, character classes, caps,
+duplicates, size limits), listed up front so it is in the size estimate and not added in review.
+Write "n/a" if the slice parses no model output.
+- <rule>: <what is rejected and how it is reported>
+
 ## Tests to add first
 Binding tests are **mutation-confirmed** by default: the PR shows the test fails when the code
-it guards is broken. A fix from an earlier slice that this slice touches gets a regression test.
+it guards is broken (a `scripts/mutants` survivor it kills, or a hand-made mutant). A fix from
+an earlier slice that this slice touches gets a regression test.
 - `<crate>::<module>::tests::<name>`: <what it proves>
 
 ## Platform-specific tests
@@ -37,3 +44,7 @@ evidence before approval: the approval-time CI run, or `scripts/gate-linux <head
 
 ## Out of scope
 - <explicitly not in this slice>
+
+## Spec review
+<`reviewer-spec` comment URL or summary, and what changed because of it (`docs/ORCHESTRATION.md`,
+Slice cycle step 2)>

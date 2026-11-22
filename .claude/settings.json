@@ -22,7 +22,8 @@
       "Bash(scripts/gate live:*)",
       "Bash(env ARC_LIVE=1:*)",
       "Bash(export ARC_LIVE=1:*)",
-      "Bash(cat .env:*)"
+      "Bash(cat .env:*)",
+      "Bash(gh pr merge:*)"
     ]
   },
   "hooks": {

@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Mutation-test the lines PR <n> changed, with cargo-mutants, in a throwaway `scripts/review-copy`
+# copy of the PR head. `reviewer-tests` starts from its survivors instead of writing mutants by
+# hand (docs/ORCHESTRATION.md, Reviewers). Evidence only: a surviving mutant is a candidate
+# finding that the reviewer confirms or dismisses.
+#
+# Usage: scripts/mutants <n> [agent-name]      (agent name default: reviewer-tests)
+#   MUTANTS_BASE=<rev>   diff base (default: merge-base of origin/main and the PR head;
+#                        set it to re-run a merged PR, e.g. the merge commit's first parent)
+#   MUTANTS_JOBS=<k>     parallel mutants (default 2; each one builds and tests separately)
+#   MUTANTS_ONLY=<re>    only mutate files whose path matches this regex (round 2: the files
+#                        changed since round 1)
+# Mutants that only the e2e tests would catch show as missed: e2e is excluded for speed.
+# Prints the results directory; `missed.txt` there lists the surviving mutants.
+# Exit 0 when the run completed (with or without survivors), non-zero when it could not run.
+set -euo pipefail
+
+n="${1:?usage: scripts/mutants <n> [agent-name]}"
+agent="${2:-reviewer-tests}"
+[[ "$n" =~ ^[0-9]+$ ]] || { echo "PR number must be numeric: $n" >&2; exit 64; }
+command -v cargo-mutants >/dev/null 2>&1 || {
+  echo "missing tool: cargo-mutants (run scripts/bootstrap.sh)" >&2; exit 127; }
+
+repo="$(git rev-parse --show-toplevel)"
+# Its own copy (`<agent>-mutants`): review-copy replaces a directory of the same name, which
+# would wipe the reviewer's own `scripts/review-copy <n> <agent>` copy.
+copy="$("$repo/scripts/review-copy" "$n" "$agent-mutants" | tail -n 1)"
+head="$(cat "$copy/.review-head")"
+git fetch --quiet origin main
+base="${MUTANTS_BASE:-$(git merge-base origin/main "$head")}"
+
+out="$copy/$agent/mutants"
+mkdir -p "$out"
+diff="$out/pr.diff"
+git diff --no-renames --no-ext-diff --no-color --src-prefix=a/ --dst-prefix=b/ \
+  "$base" "$head" -- '*.rs' >"$diff"
+if [[ -n "${MUTANTS_ONLY:-}" ]]; then
+  # Keep only the file sections whose repo-relative path (from the `+++ b/<path>` line) matches.
+  awk -v re="$MUTANTS_ONLY" '
+    /^diff --git / { buf = $0; held = 1; keep = 0; next }
+    held && /^\+\+\+ / { p = substr($0, 7); held = 0; keep = (p ~ re); if (keep) print buf hdr; hdr = "" }
+    held { hdr = hdr "\n" $0; next }
+    keep' "$diff" >"$diff.only"
+  mv "$diff.only" "$diff"
+fi
+if [[ ! -s "$diff" ]]; then
+  echo "mutants: no Rust changes between $base and $head"; echo "$out"; exit 0
+fi
+
+cd "$copy"
+# Tests build guests offline; fetch their dependencies first (as scripts/gate does).
+cargo fetch --manifest-path guests/Cargo.toml --locked --quiet
+cargo fetch --manifest-path guests/template/Cargo.toml --locked --quiet
+
+echo "mutants: PR #$n head $head, base $base, jobs ${MUTANTS_JOBS:-2}, copy $copy"
+start=$(date +%s)
+set +e
+cargo mutants --in-diff "$diff" --all-features --test-tool nextest \
+  --jobs "${MUTANTS_JOBS:-2}" --output "$out" --no-shuffle --colors never \
+  -- -E 'not binary(/^e2e/)'
+status=$?
+set -e
+mins=$(( ($(date +%s) - start + 59) / 60 ))
+
+# cargo-mutants: 0 all caught, 2 survivors, 3 timeouts; 1 usage error, 4 baseline tests failed.
+results="$out/mutants.out"
+case "$status" in
+  0 | 2 | 3)
+    echo "mutants: done in about $mins min"
+    for f in caught missed timeout unviable; do
+      [[ -f "$results/$f.txt" ]] && printf '  %-9s %s\n' "$f" "$(wc -l <"$results/$f.txt" | tr -d ' ')"
+    done
+    echo "$results"
+    ;;
+  *)
+    echo "mutants: cargo-mutants failed (exit $status); see $results/debug.log" >&2
+    exit "$status"
+    ;;
+esac

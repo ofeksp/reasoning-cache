@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Print the approval evidence for PR <n>. It only gathers facts for the manager:
+# Print the approval evidence for PR <n> (keep the docs-only list identical to scripts/merge-pr). It only gathers facts for the manager:
 # IT IS NOT AN APPROVAL, and a clean output does not mean the PR may merge.
 # (B3 in docs/orchestration-review.md)
 #
@@ -32,11 +32,11 @@ while IFS= read -r f; do
   [[ -z "$f" ]] && continue
   case "$f" in docs/* | *.md | .claude/agents/*) ;; *) docs_only=no ;; esac
 done <<<"$files"
-echo "docs-only: $docs_only (required gate: $([[ $docs_only == yes ]] && echo docs || echo full))"
+echo "docs-only: $docs_only (gate merge-pr will run: $([[ $docs_only == yes ]] && echo docs || echo full))"
 
 echo "== Gate evidence for exactly $head"
 echo "(gate-pr comments are claims only: every agent posts as the same GitHub account."
-echo " The manager re-runs scripts/gate-pr on this exact head itself before approving.)"
+echo " scripts/merge-pr runs the gate on this exact head itself before it merges.)"
 gh api "repos/$repo/issues/$n/comments" --paginate \
   --jq ".[] | select(.body | contains(\"**gate-pr:**\") and contains(\"$head\")) |
         \"gate-pr comment \" + .created_at + \": \" + (.body | split(\"\\n\")[0]) + \" (\" + .html_url + \")\"" ||

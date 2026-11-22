@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
-# Merge PR <n> only if its head is still exactly <sha> (the approved head), then update the local
-# checkout. The manager runs this after approving; it is not an approval by itself.
-# (B3 in docs/orchestration-review.md)
+# The only way a PR merges (docs/ORCHESTRATION.md, Gates). Checks that PR <n>'s head is still
+# exactly <sha> (the approved head), runs `scripts/gate-pr <n> full` on it (`docs` for a docs-only
+# PR) in a clean worktree, and merges with --match-head-commit only if that gate passed. Then it
+# updates the local checkout. Running it is the manager's approval; it decides nothing by itself.
 #
 # Usage: scripts/merge-pr <n> <full-40-char-head-sha>
+#   GATE_PR_TARGET_DIR=<dir>  cargo target dir for the gate (default: a persistent one under
+#                             ~/.cache, so the gate builds incrementally; the source is still a
+#                             clean checkout of the exact head)
 set -euo pipefail
 
 n="${1:?usage: scripts/merge-pr <n> <full-head-sha>}"
@@ -14,12 +18,48 @@ sha="${2:?usage: scripts/merge-pr <n> <full-head-sha>}"
   exit 64
 }
 
-git fetch --quiet origin main || true
-if git cat-file -e "$sha^{commit}" 2>/dev/null && ! git merge-base --is-ancestor origin/main "$sha"; then
-  echo "merge-pr: warning: $sha does not include the latest origin/main (code PRs should merge main in before the approval run)" >&2
+repo="$(git rev-parse --show-toplevel)"
+head="$(gh pr view "$n" --json headRefOid --jq .headRefOid)"
+[[ "$head" == "$sha" ]] || {
+  echo "merge-pr: PR #$n head is $head, not the approved $sha: nothing merged" >&2; exit 1; }
+
+git fetch --quiet origin main "pull/$n/head"
+
+# Docs-only = every changed path matches. Keep this list identical to scripts/pr-check and
+# .github/workflows/docs.yml.
+level=docs
+files="$(git diff --name-only --no-renames "origin/main...$sha")"
+[[ -n "$files" ]] || level=full
+while IFS= read -r f; do
+  [[ -z "$f" ]] && continue
+  case "$f" in docs/* | *.md | .claude/agents/*) ;; *) level=full ;; esac
+done <<<"$files"
+
+# A code PR must contain the latest main, so the gated tree is the tree that lands (the merge
+# commit adds nothing). Docs-only PRs only warn.
+if ! git merge-base --is-ancestor origin/main "$sha"; then
+  if [[ "$level" == full ]]; then
+    echo "merge-pr: $sha does not include the latest origin/main: merge main in first; nothing merged" >&2
+    exit 1
+  fi
+  echo "merge-pr: warning: docs-only $sha does not include the latest origin/main" >&2
+fi
+
+export GATE_PR_TARGET_DIR="${GATE_PR_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/reasoning-cache/gate-pr-target}"
+echo "merge-pr: running gate $level on PR #$n head $sha before merging"
+if ! "$repo/scripts/gate-pr" "$n" "$level" "$sha"; then
+  echo "merge-pr: gate $level FAILED on $sha: nothing merged" >&2; exit 1
+fi
+
+# Main may have moved during the gate run; then the gated tree is no longer what would land.
+if [[ "$level" == full ]]; then
+  git fetch --quiet origin main
+  git merge-base --is-ancestor origin/main "$sha" || {
+    echo "merge-pr: origin/main moved during the gate run: merge main in again; nothing merged" >&2
+    exit 1; }
 fi
 gh pr merge "$n" --merge --match-head-commit "$sha"
-echo "merge-pr: merged PR #$n at head $sha"
+echo "merge-pr: merged PR #$n at head $sha (gate $level passed on that head)"
 
 # Update the local refs. Concurrent fetches in other worktrees can race on ref locks
 # ("cannot lock ref"), so retry once.
