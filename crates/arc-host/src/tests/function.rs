@@ -10,8 +10,8 @@ use sha2::{Digest as _, Sha256};
 
 use super::{engine, private_tempdir, workspace_root};
 use crate::function_build::{
-    ARC_GUEST_WORKSPACE, BuildJob, Builder, CRATES_IO_DIR, CargoBuilder, GENERATED_RS,
-    TEMPLATE_FILES, TEMPLATE_MANIFEST, ambient_cargo_config, build_component_with,
+    ARC_GUEST_WORKSPACE, BuildJob, Builder, CARGO_HOME_MARKER, CRATES_IO_DIR, CargoBuilder,
+    GENERATED_RS, TEMPLATE_FILES, TEMPLATE_MANIFEST, ambient_cargo_config, build_component_with,
     build_function_with, index_entry, locked_crates,
 };
 use crate::source_gate::tests::ACCEPTED_FIXTURES;
@@ -449,7 +449,10 @@ fn host_cargo_home_holds_only_verified_registry_files() {
     )
     .unwrap();
 
-    let mut expected = BTreeSet::from([format!("registry/index/{CRATES_IO_DIR}/config.json")]);
+    let mut expected = BTreeSet::from([
+        CARGO_HOME_MARKER.to_owned(),
+        format!("registry/index/{CRATES_IO_DIR}/config.json"),
+    ]);
     for krate in locked_crates().unwrap() {
         expected.insert(format!(
             "registry/cache/{CRATES_IO_DIR}/{}-{}.crate",
@@ -1275,4 +1278,99 @@ fn read_wasm_refuses_symlinked_or_fifo_output() {
         }
         assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
     }
+}
+
+/// Fails without running cargo: `prepare_cargo_home` has already run when it is called.
+struct NoCargo;
+
+impl Builder for NoCargo {
+    fn build(&self, _: &BuildJob<'_>) -> Result<PathBuf, HostError> {
+        Err(HostError::MissingArtifact(PathBuf::new()))
+    }
+}
+
+/// A config whose work and target directories are under `dir`, and its `cargo-home` path.
+fn home_config(dir: &Path) -> (FunctionBuildConfig, PathBuf) {
+    let mut config = private_config(&dir.join("cache"));
+    config.work_dir = dir.join("work");
+    config.target_dir = dir.join("target");
+    std::fs::create_dir_all(&config.work_dir).unwrap();
+    let home = config.work_dir.join("cargo-home");
+    (config, home)
+}
+
+/// Runs a build that stops at the builder; returns its error.
+fn build_until_cargo(dir: &Path, config: &FunctionBuildConfig) -> HostError {
+    let gate = SourceGate::default();
+    build_function_with(echo_source(), &gate, &dir.join("cache"), config, &NoCargo).unwrap_err()
+}
+
+/// J1: a `cargo-home` the host did not create (no marker) is never deleted or modified; the
+/// build fails with a typed error naming it.
+#[test]
+fn unmarked_cargo_home_survives_and_is_refused() {
+    let dir = private_tempdir();
+    let (config, home) = home_config(dir.path());
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(home.join("credentials.toml"), "mine").unwrap();
+    match build_until_cargo(dir.path(), &config) {
+        HostError::ForeignCargoHome(path) => assert_eq!(path, home.canonicalize().unwrap()),
+        other => panic!("expected ForeignCargoHome, got {other:?}"),
+    }
+    assert_eq!(
+        files_below(&home),
+        BTreeSet::from(["credentials.toml".to_owned()])
+    );
+    assert_eq!(
+        std::fs::read(home.join("credentials.toml")).unwrap(),
+        b"mine"
+    );
+}
+
+/// J1: a host-created `cargo-home` carries the marker and is recreated from scratch on every
+/// build (D35 (2)).
+#[test]
+fn marked_cargo_home_is_recreated() {
+    let dir = private_tempdir();
+    let (config, home) = home_config(dir.path());
+    let marker = home.join(CARGO_HOME_MARKER);
+    let missing = |e| matches!(e, HostError::MissingArtifact(_));
+    assert!(missing(build_until_cargo(dir.path(), &config)));
+    assert!(marker.symlink_metadata().unwrap().is_file());
+    std::fs::write(home.join("stale"), "x").unwrap();
+    assert!(missing(build_until_cargo(dir.path(), &config)));
+    assert!(!home.join("stale").exists());
+    assert!(marker.symlink_metadata().unwrap().is_file());
+}
+
+/// J1: neither a marker that is a symlink nor a `cargo-home` that is a symlink (to a directory
+/// holding a real marker) counts as host-created; nothing behind either is touched.
+#[test]
+fn planted_marker_symlinks_do_not_count() {
+    let dir = private_tempdir();
+    let (config, home) = home_config(dir.path());
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join(CARGO_HOME_MARKER), "").unwrap();
+    std::fs::write(elsewhere.join("keep"), "k").unwrap();
+    let foreign = |e| matches!(e, HostError::ForeignCargoHome(_));
+
+    // The marker is a symlink to a real marker file.
+    std::fs::create_dir(&home).unwrap();
+    let marker = home.join(CARGO_HOME_MARKER);
+    std::os::unix::fs::symlink(elsewhere.join(CARGO_HOME_MARKER), &marker).unwrap();
+    std::fs::write(home.join("keep"), "k").unwrap();
+    assert!(foreign(build_until_cargo(dir.path(), &config)));
+    assert!(home.join("keep").exists());
+    assert!(marker.symlink_metadata().unwrap().is_symlink());
+
+    // `cargo-home` itself is a symlink to a directory with a real marker.
+    std::fs::remove_dir_all(&home).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &home).unwrap();
+    assert!(foreign(build_until_cargo(dir.path(), &config)));
+    assert!(home.symlink_metadata().unwrap().is_symlink());
+    assert_eq!(
+        files_below(&elsewhere),
+        BTreeSet::from([CARGO_HOME_MARKER.to_owned(), "keep".to_owned()])
+    );
 }

@@ -138,6 +138,15 @@ pub enum HostError {
         /// What is wrong.
         problem: &'static str,
     },
+    /// The work directory of `build_function` holds a `cargo-home` the host did not create (no
+    /// ownership marker, D55); it was left untouched and nothing was built. Embeds the path.
+    #[error(
+        "{} was not created by arc-host (no {marker} marker) and is never deleted: move it away \
+         or choose another work directory",
+        .0.display(),
+        marker = crate::function_build::CARGO_HOME_MARKER
+    )]
+    ForeignCargoHome(PathBuf),
     /// The pinned toolchain of `build_function` could not be resolved or was refused when the
     /// `FunctionBuildConfig` was created (D40); nothing was built or written.
     #[error("build toolchain: {0}")]

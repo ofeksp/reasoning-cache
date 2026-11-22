@@ -13,7 +13,8 @@
 //! 3. **Cargo isolation** (D35). Cargo reads configuration from its working directory upwards
 //!    and from `$CARGO_HOME`. It runs from `/` ([`build_guest`](crate::build_guest)), and the
 //!    build refuses to start if `/.cargo/config{,.toml}` exists. `CARGO_HOME` is a host-owned
-//!    directory (`<work_dir>/cargo-home`), recreated for every build, that holds only the
+//!    directory (`<work_dir>/cargo-home`), recreated for every build (a `cargo-home` without
+//!    the host's ownership marker is refused, never deleted, D55 i), that holds only the
 //!    template's locked `.crate` files and their index entries, copied from the user's cargo
 //!    home **after the host checked each `.crate` against the `Cargo.lock` SHA-256** (cargo
 //!    itself does not re-check cached `.crate` files). No `config.toml`, credentials, `git/`,
@@ -108,6 +109,9 @@ pub(crate) const TEMPLATE_PACKAGE: &str = "cache-fn";
 pub(crate) const TARGET_LOCK: &str = ".arc-function-build.lock";
 /// Name prefix of the per-source target directories (`fn-<sha256 of source>`).
 const PER_SOURCE_PREFIX: &str = "fn-";
+/// The ownership marker the host writes first into a `cargo-home` it creates; only a
+/// `cargo-home` holding it as a regular file is ever deleted (D55, J1).
+pub(crate) const CARGO_HOME_MARKER: &str = ".arc-host-cargo-home";
 
 /// Directory name cargo gives the crates.io sparse index under `registry/{cache,index}`. It is
 /// a stable hash of the index URL; if a future cargo changed it, the offline build would fail
@@ -772,11 +776,27 @@ pub(crate) fn index_entry(name: &str) -> PathBuf {
 
 /// Recreates `home` as a host-owned `CARGO_HOME` holding only the template's locked `.crate`
 /// files (each checked against its `Cargo.lock` SHA-256 before it is written) and their index
-/// entries, copied from `source`, plus a host-written index `config.json` (D35).
+/// entries, copied from `source`, plus a host-written index `config.json` (D35). An existing
+/// `home` is deleted only if it is a real directory holding [`CARGO_HOME_MARKER`] as a regular
+/// file (neither may be a symlink); anything else there is refused untouched (D55, J1).
 fn prepare_cargo_home(source: &Path, home: &Path) -> Result<(), HostError> {
-    if home.symlink_metadata().is_ok() {
+    if let Ok(meta) = home.symlink_metadata() {
+        let marked = meta.is_dir()
+            && (home.join(CARGO_HOME_MARKER).symlink_metadata()).is_ok_and(|m| m.is_file());
+        if !marked {
+            return Err(HostError::ForeignCargoHome(home.to_owned()));
+        }
         fs::remove_dir_all(home).map_err(io_at(home))?;
     }
+    // Exclusive: a `cargo-home` planted since the check above is not adopted.
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(home)
+        .map_err(io_at(home))?;
+    let marker = home.join(CARGO_HOME_MARKER);
+    (File::options().write(true).create_new(true))
+        .open(&marker)
+        .map_err(io_at(&marker))?;
     let cache = home.join("registry/cache").join(CRATES_IO_DIR);
     let index = home.join("registry/index").join(CRATES_IO_DIR);
     for dir in [&cache, &index] {
