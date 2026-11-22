@@ -77,7 +77,7 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 # components through the same memoised build as the `function-build` tests and had no watchdog.
 # Cold (fresh worktree, no `target/`), before the memo lock they took up to 360 s, each process
 # building the same sources in turn behind the D35 target lock; measurements with the lock are in
-# the M4/07b PR. Killed after 3 × 60 s, like arc-host.
+# the PR that added this (M4/07 flakes). Killed after 3 × 60 s, like arc-host.
 [[profile.default.overrides]]
 filter = 'package(arc-build)'
 slow-timeout = { period = "60s", terminate-after = 3 }

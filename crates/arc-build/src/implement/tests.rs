@@ -147,6 +147,7 @@ fn wasm_path(cache: &Path, source: &str) -> PathBuf {
 /// The real build into the shared [`cache_dir`], skipped when this exact source was already
 /// built there (same gate check first), then copied to `cache` (each test's own directory,
 /// so the loop's cleanup, D43 h, never removes a shared file) unless it is already there.
+/// Leaves a `<sha256>.lock` beside each memoised `<sha256>.wasm` in the shared cache.
 pub(crate) fn memo_build(
     source: &str,
     gate: &SourceGate,
@@ -175,8 +176,9 @@ pub(crate) fn memo_build(
     };
     if !shared.is_file() {
         // Guest builds are not byte-reproducible: build into a private directory and link the
-        // result in without replacing, so the first build wins and the shared bytes never
-        // change once they exist (concurrent test processes may build the same source).
+        // result in without replacing, so the shared bytes never change once they exist. The
+        // lock above means only one process builds a source; the no-replace link is a backstop
+        // (e.g. a file left by a run from before the lock).
         let mut fresh = tempfile::Builder::new();
         fresh.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
         let fresh = fresh.prefix(".build-").tempdir_in(cache_dir()).unwrap();

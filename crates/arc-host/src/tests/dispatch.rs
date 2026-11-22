@@ -771,7 +771,7 @@ fn do_shared_counters_narration_bytes() {
 
 #[test]
 fn do_guest_time_is_shared() {
-    // A 200 ms guest-time budget checked every 1 ms. The caller runs `CALLEES` callees in a
+    // A 1 s guest-time budget checked every 1 ms. The caller runs `CALLEES` callees in a
     // row, each spinning about 1/16 of the budget, so together they need about six budgets.
     // Shared guest time must stop the run partway; with guest time reset or forked per callee
     // (or reset when one returns) every callee fits its own budget, so all of them start.
@@ -781,8 +781,13 @@ fn do_guest_time_is_shared() {
     // smaller, never larger, than intended. A slower run under load makes a shared budget run
     // out sooner (still well before half the callees), and an unshared callee would need to
     // run 16 times slower than its fastest run to time out on its own.
+    //
+    // Why 1 s and not 200 ms: with 96 callees there are 96 chances for one of them to be
+    // preempted past its whole budget. At 200 ms (a stall of about 190 ms) an unshared
+    // mutant passed 5 of 15 runs at load average 67-107; at 1 s a lone callee needs a stall
+    // of about 940 ms, and the mutant failed every run under load (PR evidence).
     const CALLEES: usize = 96;
-    let budget = std::time::Duration::from_millis(200);
+    let budget = std::time::Duration::from_secs(1);
     let mut config = HostConfig::default();
     config.fuel_per_invocation = 1_000_000_000_000;
     config.guest_time_budget = budget;
