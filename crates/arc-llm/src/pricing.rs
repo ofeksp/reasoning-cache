@@ -18,7 +18,7 @@ use serde::de::IgnoredAny;
 use serde_json::{Map, Value};
 use toml::Spanned;
 
-use crate::wire::{InputBlock, MessagesRequest, Usage, UsageIteration};
+use crate::wire::{MessagesRequest, Usage, UsageIteration};
 
 /// Environment variable naming a price table file that replaces the bundled one.
 pub const PRICES_PATH_ENV: &str = "ARC_PRICES_PATH";
@@ -120,7 +120,8 @@ impl CallCost {
     pub fn by_model(&self) -> &BTreeMap<String, MicroUsd> {
         &self.by_model
     }
-    /// Models missing from the price table, priced at its dearest rates.
+    /// Models missing from the price table: an attempt's model is priced at its dearest
+    /// rates; a served model next to `iterations` is listed only (D48).
     pub fn unknown_models(&self) -> &[String] {
         &self.unknown_models
     }
@@ -402,7 +403,9 @@ impl PriceTable {
     ///
     /// Model IDs match exactly. Opus 5.5 and Haiku 5.5 IDs carry no date suffix; an
     /// unexpected served ID (e.g. a dated snapshot) is priced at the dearest rates and
-    /// flagged, which stops the run after that one call.
+    /// flagged, which stops the run after that one call. A served model missing from the
+    /// table is listed in [`CallCost::unknown_models`] even when `iterations` priced every
+    /// attempt at known models (it is not priced a second time; D48).
     pub fn cost(&self, usage: &Usage, served_model: &str) -> CallCost {
         let mut cost = CallCost::default();
         match usage.iterations.as_deref() {
@@ -410,6 +413,9 @@ impl PriceTable {
                 for it in iterations {
                     let t = Tokens::of_iteration(it);
                     self.attempt(&mut cost, &it.model, &t, [&it.extra, &usage.extra]);
+                }
+                if !self.models.contains_key(served_model) {
+                    push_unique(&mut cost.unknown_models, served_model.to_owned());
                 }
             }
             _ => {
@@ -476,14 +482,21 @@ impl PriceTable {
         *entry = *entry + price;
     }
 
-    /// Upper bound on what `request` can cost, without a network call (D14, D24).
+    /// Prompt tokens each opaque block counts for in [`Self::max_cost`] (D24).
+    pub(crate) fn opaque_block_tokens(&self) -> u64 {
+        self.opaque_block_tokens
+    }
+
+    /// Upper bound on what `request` can cost, without a network call (D14, D24, D48).
     ///
     /// Fails with [`PricingError::UnknownModel`] before pricing anything if the requested
     /// model or any fallback is missing. Prompt tokens are bounded by the UTF-8 byte length
-    /// of the serialised request (a token is never shorter than a byte), plus, per opaque
-    /// `thinking` / `redacted_thinking` block, `max(max_tokens, opaque_block_tokens)` (default
+    /// of the serialised request (a token is never shorter than a byte), plus, per block
+    /// whose **wire** `type` is `thinking` / `redacted_thinking` (typed or raw: equal JSON
+    /// gives an equal estimate), `max(max_tokens, opaque_block_tokens)` (default
     /// 16000; D24), since such a block is billed for content it does not carry and may come
-    /// from another role's turn. Every
+    /// from another role's turn. Blocks of other types count by bytes only; paid calls refuse
+    /// those the bytes cannot bound (`BudgetGuard`, D48). Every
     /// prompt token is priced at the dearest prompt rate of any of the model's tiers, and
     /// `max_tokens` at its dearest output rate, times `server_default_bound` (default 1.1:
     /// a workspace default can apply US-only inference without the request asking).
@@ -507,12 +520,7 @@ impl PriceTable {
             .messages
             .iter()
             .flat_map(|m| &m.content)
-            .filter(|b| {
-                matches!(
-                    b,
-                    InputBlock::Thinking { .. } | InputBlock::RedactedThinking { .. }
-                )
-            })
+            .filter(|b| OPAQUE_TYPES.contains(&b.wire_type().unwrap_or_default()))
             .count();
         let per_opaque = self.opaque_block_tokens.max(output);
         let prompt = u64::try_from(opaque)
@@ -531,6 +539,8 @@ impl PriceTable {
     }
 }
 
+/// Wire types billed for content their bytes do not carry (D24).
+const OPAQUE_TYPES: [&str; 2] = ["thinking", "redacted_thinking"];
 /// Split validated `[modifiers]` (values in millionths) into `(field multipliers,
 /// fallback_multiplier, server_default_bound)`, applying defaults and the ordering rules.
 fn modifiers(mods: BTreeMap<String, u64>) -> Result<(BTreeMap<String, u64>, u64, u64), String> {

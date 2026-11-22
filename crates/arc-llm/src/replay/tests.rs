@@ -118,7 +118,7 @@ fn key_is_order_independent_and_change_sensitive() {
 
 #[test]
 fn replays_success_and_error() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_util::private_tempdir();
     let fake = FakeTransport::new();
     fake.push_raw(ok_body("hello")).push_error(api_429());
     let rec = recorder(fake, dir.path());
@@ -162,7 +162,7 @@ fn replays_success_and_error() {
 
 #[test]
 fn replay_looks_up_when_polled() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_util::private_tempdir();
     let replay = ReplayTransport::new(dir.path());
     let req = t_request("late");
     let fut = replay.send(&req);
@@ -179,7 +179,7 @@ fn replay_looks_up_when_polled() {
 
 #[test]
 fn replay_rejects_bad_fixtures() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_util::private_tempdir();
     let replay = ReplayTransport::new(dir.path());
     let io_containing = |req: &MessagesRequest, needle: &str| {
         let err = block_on(replay.send(req)).unwrap_err();
@@ -230,7 +230,7 @@ fn replay_rejects_bad_fixtures() {
 
 #[test]
 fn miss_is_an_error() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_util::private_tempdir();
     let replay = ReplayTransport::new(dir.path());
     assert!(!replay.is_paid());
     let req = t_request("never recorded");
@@ -244,7 +244,7 @@ fn miss_is_an_error() {
 
 #[test]
 fn recording_requires_a_secret() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_util::private_tempdir();
     for secrets in [vec![], vec![SecretString::from("")]] {
         let got = RecordingTransport::new(FakeTransport::new(), dir.path(), secrets);
         assert_eq!(got.err(), Some(RecordError::NoSecrets));
@@ -308,7 +308,7 @@ fn recording_refuses_secrets() {
         ),
     ];
     for (name, secret, text, body) in cases {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_util::private_tempdir();
         let fake = FakeTransport::new();
         fake.push_raw(body.clone());
         let rec = recorder_with(fake, dir.path(), secret);
@@ -336,7 +336,7 @@ fn recording_refuses_secrets() {
 
 #[test]
 fn recording_returns_a_401_unchanged() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_util::private_tempdir();
     let fake = FakeTransport::new();
     fake.push_api_error(
         401,
@@ -355,7 +355,7 @@ fn recording_returns_a_401_unchanged() {
 
 #[test]
 fn recording_passes_through_unrecordable_errors_and_is_paid_like_inner() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_util::private_tempdir();
     let fake = FakeTransport::new();
     let net = TransportError::Network {
         message: "dns".into(),
@@ -372,7 +372,7 @@ fn recording_passes_through_unrecordable_errors_and_is_paid_like_inner() {
 
 #[test]
 fn recording_overwrites_atomically_and_leaves_no_temp_files() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_util::private_tempdir();
     let nested = dir.path().join("nested");
     let fake = FakeTransport::new();
     fake.push_raw(ok_body("one")).push_raw(ok_body("two"));
@@ -388,7 +388,7 @@ fn recording_overwrites_atomically_and_leaves_no_temp_files() {
 
 #[test]
 fn failed_persist_is_a_record_error_and_cleans_up() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_util::private_tempdir();
     let req = t_request("blocked");
     let key = request_key(&req).unwrap();
     // A directory at the target path makes the rename fail.
@@ -454,7 +454,7 @@ fn fixtures_have_no_headers() {
     assert!(n >= 5, "expected the hand-written fixtures");
 
     // A freshly recorded fixture (success and error) has the same four keys only.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_util::private_tempdir();
     let fake = FakeTransport::new();
     fake.push_raw(ok_body("a")).push_error(api_429());
     let rec = recorder(fake, dir.path());
@@ -529,7 +529,7 @@ fn recording_refuses_hidden_secrets() {
         ),
     ];
     for (name, body, unscannable) in cases {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_util::private_tempdir();
         let fake = FakeTransport::new();
         fake.push_raw(body.clone());
         let rec = recorder_with(fake, dir.path(), KEY);
@@ -550,7 +550,7 @@ fn recording_refuses_hidden_secrets() {
     }
 
     // An unparseable body without a backslash is still recorded verbatim.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_util::private_tempdir();
     let fake = FakeTransport::new();
     fake.push_raw("upstream said: not json");
     let rec = recorder(fake, dir.path());

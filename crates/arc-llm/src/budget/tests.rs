@@ -67,7 +67,7 @@ fn small_usage(model: &str) -> ServedUsage {
 
 /// `(dir, ledger path)`; the path is in a subdirectory that does not exist yet.
 fn ledger() -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_util::private_tempdir();
     let path = dir.path().join("runs").join("ledger.jsonl");
     (dir, path)
 }
@@ -321,8 +321,8 @@ fn corrupt_ledger_fails_closed() {
     // The valid line alone is accepted.
     {
         let (_d, path) = ledger();
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, &valid).unwrap();
+        crate::test_util::create_private_dir_all(path.parent().unwrap()).unwrap();
+        crate::test_util::write_private(&path, &valid).unwrap();
         let g = guard(config(&path, "run", u64::MAX, u64::MAX));
         assert!(g.reserve(Role::Target, &req(Role::Target)).is_ok());
     }
@@ -341,8 +341,8 @@ fn corrupt_ledger_fails_closed() {
     ];
     for text in corrupt {
         let (_d, path) = ledger();
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, &text).unwrap();
+        crate::test_util::create_private_dir_all(path.parent().unwrap()).unwrap();
+        crate::test_util::write_private(&path, &text).unwrap();
         let g = guard(config(&path, "run", u64::MAX, u64::MAX));
         let r = g.reserve(Role::Target, &req(Role::Target));
         assert!(
@@ -856,7 +856,7 @@ fn response_strings_are_cleaned_but_still_flagged() {
 /// A 0600 ledger holding `lines` (with a trailing newline unless `torn`).
 fn ledger_with(lines: &[Value], torn: bool) -> (tempfile::TempDir, PathBuf) {
     let (d, path) = ledger();
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    crate::test_util::create_private_dir_all(path.parent().unwrap()).unwrap();
     let mut text = lines
         .iter()
         .map(Value::to_string)
@@ -865,7 +865,7 @@ fn ledger_with(lines: &[Value], torn: bool) -> (tempfile::TempDir, PathBuf) {
     if !torn {
         text.push('\n');
     }
-    fs::write(&path, text).unwrap();
+    crate::test_util::write_private(&path, text).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -953,9 +953,9 @@ fn reservation_ids_are_sequential() {
 
 #[test]
 fn guard_prices_only_with_the_bundled_table() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_util::private_tempdir();
     let zero = dir.path().join("zero.toml");
-    fs::write(
+    crate::test_util::write_private(
         &zero,
         "[[models.\"claude-opus-5-5\".tiers]]\nmax_prompt_tokens = \"inf\"\ninput = 0\n\
          output = 0\ncache_read = 0\ncache_write_5m = 0\ncache_write_1h = 0\n",

@@ -106,3 +106,32 @@ repeat the same question shape are exactly where this pays off.
   against normal mode on the same inputs.
 - **Where it would land.** M7 (Stretch, next to the existing "Compilation mode" item), after
   I1. It depends on I1, on M5's invocation pipeline, and on M6's numbers.
+
+---
+
+## I3. Cheap `live-lite` gate on cheaper models (2026-11-22)
+
+**Owner's idea.** For live tests, use cheaper models than Opus (Sonnet or even Haiku), maybe
+as a `live-lite` gate. **Agenda item for the design review after M4** (the owner wants no
+live runs before M4 is finished and that review is done).
+
+**Manager's notes.** Defaults today: S/B/G/J on `claude-opus-5-5` ($4 in / $20 out per MTok),
+T on `claude-haiku-5-5` ($0.10 / $0.50); `claude-sonnet-5-5` is $2 / $10. Prices as of
+2026-11-22. A live test checks one of three things, and only the first can move to a cheaper model:
+- **Plumbing** (auth, wire format, streaming, retries, usage accounting, budget-guard
+  reconciliation against billed usage): model-independent, so Haiku fits. About 10 small
+  calls cost under a cent. Limits: the config refuses fallbacks on `claude-haiku-*`
+  (`crates/arc-llm/src/config.rs`), so the server-side fallback path needs one Sonnet call; a
+  Haiku run checks only Haiku's price row.
+- **Prompt/parser contracts against real output** (B's analysis, J's verdicts): needs the
+  configured models. Haiku formats and phrases differently, so a Haiku pass doesn't prove Opus
+  output parses, Haiku failures on B's harder tasks are noise, and fixtures recorded from Haiku
+  would make replay tests unrepresentative. This is Q6 (about $2–5, once).
+- **Quality / paper results** (M6): configured models only. Moving a production role off
+  Opus is a paper-fidelity and cross-milestone design question, not a test choice.
+
+**Proposal.** `scripts/gate live-lite`: all roles on Haiku via the role model override,
+small `max_tokens`, hard cap about $0.25 under the M2 budget guard and the D43 cap; on
+demand, perhaps at each milestone end. It still spends money, so the CLAUDE.md rule for
+`live` applies (only when the owner asks; a standing approval under the cap is the owner's
+call). Where it would land: a small slice after M4, next to the Q6 spike.
