@@ -46,9 +46,16 @@ if ! git merge-base --is-ancestor origin/main "$sha"; then
   echo "merge-pr: warning: docs-only $sha does not include the latest origin/main" >&2
 fi
 
-export GATE_PR_TARGET_DIR="${GATE_PR_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/reasoning-cache/gate-pr-target}"
+# shellcheck source=lib/gate-lib.sh
+. "$repo/scripts/lib/gate-lib.sh"
+export GATE_PR_TARGET_DIR="${GATE_PR_TARGET_DIR:-$(gate_cache_home)/reasoning-cache/gate-pr-target}"
 echo "merge-pr: running gate $level on PR #$n head $sha before merging"
-if ! "$repo/scripts/gate-pr" "$n" "$level" "$sha"; then
+status=0
+"$repo/scripts/gate-pr" "$n" "$level" "$sha" || status=$?
+if ((status == 75)); then
+  # gate-pr ran nothing: every gate slot stayed busy for GATE_SLOT_WAIT. Not a verdict on the head.
+  echo "merge-pr: gate $level not run on $sha: all gate slots busy; nothing merged, rerun" >&2; exit 75
+elif ((status != 0)); then
   echo "merge-pr: gate $level FAILED on $sha: nothing merged" >&2; exit 1
 fi
 

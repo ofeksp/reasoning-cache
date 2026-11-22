@@ -69,9 +69,11 @@ mask="${GATE_LINUX_UMASK:-022}"
 lock="~/.cache/gate-linux.lock"
 wait="${GATE_LINUX_LOCK_WAIT:-1800}"
 [[ "$wait" =~ ^[0-9]{1,6}$ ]] || { echo "bad GATE_LINUX_LOCK_WAIT: $wait" >&2; exit 64; }
+# Validated like the host gate's GATE_MIN_FREE_GB (same function).
+# shellcheck source=lib/gate-lib.sh
+. "$(cd "$(dirname "$0")" && pwd)/lib/gate-lib.sh"
+gate_check_uint GATE_LINUX_MIN_FREE_GB 9
 minfree="${GATE_LINUX_MIN_FREE_GB:-5}"
-[[ "$minfree" =~ ^[0-9]{1,6}$ ]] ||
-  { echo "bad GATE_LINUX_MIN_FREE_GB (a non-negative integer, GB): $minfree" >&2; exit 64; }
 [[ "$inst" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "bad LIMA_INSTANCE: $inst" >&2; exit 64; }
 [[ "${GATE_LINUX_ADOPT:-0}" =~ ^[01]$ ]] || { echo "GATE_LINUX_ADOPT must be 0 or 1" >&2; exit 64; }
 [[ "$mask" =~ ^0?[0-7]{3}$ ]] || { echo "bad GATE_LINUX_UMASK: $mask" >&2; exit 64; }

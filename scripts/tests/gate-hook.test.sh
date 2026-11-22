@@ -15,9 +15,9 @@ cleanup() {
   rm -rf "$t"
 }
 trap cleanup EXIT
-unset CI GATE_SLOT_HELD CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS CARGO_TARGET_DIR \
-  GATE_SLOT_WAIT GATE_NO_STAMP GATE_PR_TARGET_DIR RUSTFLAGS GATE_POLL_INTERVAL GATE_REPORT_INTERVAL \
-  PRE_COMMIT_TO_REF
+unset CI GATE_SLOT_HELD GATE_SLOT_OWNER CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS \
+  CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR GATE_SLOT_WAIT GATE_NO_STAMP \
+  GATE_PR_TARGET_DIR RUSTFLAGS GATE_POLL_INTERVAL GATE_REPORT_INTERVAL PRE_COMMIT_TO_REF
 export HOME="$t/home" XDG_CACHE_HOME="$t/cache" TMPDIR="$t/tmp" GATE_SLOTS=1 GATE_MIN_FREE_GB=0
 export GATE_POLL_INTERVAL=0.1 STUB_LOG="$t/cargo.log"
 mkdir -p "$HOME" "$TMPDIR" "$t/bin"
@@ -30,6 +30,7 @@ EOF
 printf '#!/bin/sh\necho "rustc 0.0.0 (stub)"\n' >"$t/bin/rustc"
 printf '#!/bin/sh\nexit 0\n' >"$t/bin/cargo-nextest"
 cp "$t/bin/cargo-nextest" "$t/bin/cargo-machete"
+cp "$t/bin/cargo-nextest" "$t/bin/zig"
 chmod +x "$t/bin"/*
 export PATH="$t/bin:$PATH"
 
@@ -70,6 +71,18 @@ hook "{\"cwd\": \"$repo\"}"
 echo change >>.gitignore
 hook "{\"cwd\": \"$repo\"}"
 [[ $rc == 2 && -z "$(builds)" ]] && ok "stale stamp: blocks" || bad "stale stamp: exit $rc" "$t/hook.err"
+
+# --- A11: a payload whose cwd is missing or not a directory blocks (never falls back to the
+#     hook's own directory, which may be another tree with a stamp).
+hook '{"stop_hook_active": false}'
+[[ $rc == 2 ]] && grep -q "cwd" "$t/hook.err" && ok "no cwd in the payload: blocks" || bad "no cwd: exit $rc" "$t/hook.err"
+hook "{\"cwd\": \"$t/no-such-dir\"}"
+[[ $rc == 2 ]] && ok "cwd not a directory: blocks" || bad "cwd not a directory: exit $rc" "$t/hook.err"
+# A cwd containing a comma is read whole: the repo reached through a symlink named "a,b" passes.
+git checkout -q .gitignore; stamp; ln -s "$repo" "$t/a,b"
+hook "{\"cwd\": \"$t/a,b\", \"stop_hook_active\": false}"
+[[ $rc == 0 ]] && ok "cwd with a comma: read whole" || bad "cwd with a comma: exit $rc" "$t/hook.err"
+echo change >>.gitignore
 
 # --- A11: the loop guard lets a second stop through.
 hook "{\"cwd\": \"$repo\", \"stop_hook_active\": true}"

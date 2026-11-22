@@ -9,16 +9,17 @@ set -euo pipefail
 unset $(git rev-parse --local-env-vars)
 here="$(cd "$(dirname "$0")" && pwd)"
 t="$(cd "$(mktemp -d)" && pwd -P)"
-pids=()
+pids=() ids=()
 cleanup() {
-  touch "$t"/*.release 2>/dev/null || true
+  local i; for i in ${ids[@]+"${ids[@]}"} df; do : >"$t/$i.release" 2>/dev/null || true; done
   local p; for p in ${pids[@]+"${pids[@]}"}; do kill -9 "$p" 2>/dev/null || true; done; wait 2>/dev/null || true
   rm -rf "$t"
 }
 trap cleanup EXIT
 # Isolate from an enclosing gate (gate test runs these tests while it holds a slot) and from CI.
-unset CI GATE_SLOT_HELD CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS CARGO_TARGET_DIR \
-  GATE_SLOT_WAIT GATE_NO_STAMP GATE_PR_TARGET_DIR RUSTFLAGS GATE_POLL_INTERVAL GATE_REPORT_INTERVAL
+unset CI GATE_SLOT_HELD GATE_SLOT_OWNER CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS \
+  CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR GATE_SLOT_WAIT GATE_NO_STAMP \
+  GATE_PR_TARGET_DIR RUSTFLAGS GATE_POLL_INTERVAL GATE_REPORT_INTERVAL
 export HOME="$t/home" XDG_CACHE_HOME="$t/cache" TMPDIR="$t/tmp" GATE_SLOTS=1 GATE_MIN_FREE_GB=0
 export GATE_POLL_INTERVAL=0.1 GATE_REPORT_INTERVAL=1 STUB_LOG="$t/cargo.log" MARKS="$t"
 mkdir -p "$HOME" "$TMPDIR" "$t/bin"
@@ -51,14 +52,23 @@ printf '#!/bin/sh\nexit 0\n' >"$t/bin/cargo-nextest"
 cp "$t/bin/cargo-nextest" "$t/bin/cargo-machete"
 cp "$t/bin/cargo-nextest" "$t/bin/cargo-deny"
 cp "$t/bin/cargo-nextest" "$t/bin/gitleaks"
+cp "$t/bin/cargo-nextest" "$t/bin/zig"
+# getconf: STUB_NCPU (if set) is the CPU count, so the cap tests do not depend on the host.
+cat >"$t/bin/getconf" <<'EOF'
+#!/bin/sh
+if [ -n "${STUB_NCPU:-}" ] && [ "$1" = _NPROCESSORS_ONLN ]; then echo "$STUB_NCPU"; exit 0; fi
+exec "$REAL_GETCONF" "$@"
+EOF
 chmod +x "$t/bin"/*
-export REAL_DF="$(command -v df)" DF_LOG="$t/df.log"
+export REAL_DF="$(command -v df)" DF_LOG="$t/df.log" REAL_GETCONF="$(command -v getconf)"
 export PATH="$t/bin:$PATH"
 # use_df <recording|failing>: put a df stub on PATH (records its arguments, or fails); no_df removes it.
 use_df() {
   case "$1" in
     recording) printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"$DF_LOG"\nexec "$REAL_DF" "$@"\n' >"$t/bin/df" ;;
     failing) printf '#!/bin/sh\necho "df: simulated failure" >&2\nexit 1\n' >"$t/bin/df" ;;
+    # blocking: with DF_BLOCK set, mark df.started (pid in df.pid) and hang until df.release.
+    blocking) printf '#!/bin/sh\nif [ -n "$DF_BLOCK" ]; then echo $$ >"$MARKS/df.pid"; : >"$MARKS/df.started"\n  while [ ! -e "$MARKS/df.release" ]; do sleep 0.05; done; fi\nexec "$REAL_DF" "$@"\n' >"$t/bin/df" ;;
   esac
   chmod +x "$t/bin/df"; : >"$DF_LOG"
 }
@@ -88,6 +98,7 @@ alive() { kill -0 "$1" 2>/dev/null; }
 # start_holder <id> [env...]: a `gate test` that holds the slot until <id>.release exists. Sets $hpid.
 start_holder() {
   local id="$1"; shift
+  ids+=("$id")
   (exec env STUB_HOLD="$id" "$@" scripts/gate test) >"$t/$id.out" 2>&1 &
   hpid=$!; pids+=("$hpid")
   waitfile "$t/$id.started" || { bad "holder $id never started" "$t/$id.out"; exit 1; }
@@ -116,9 +127,21 @@ grep -q "pid $hpid" "$t/w1.out" && grep -qF "$repo" "$t/w1.out" && grep -q "leve
   ok "waiter names the holder's pid, worktree and level" || bad "waiter does not name the holder" "$t/w1.out"
 n=$(grep -c "pid $hpid" "$t/w1.out" || true)
 ((n >= 2)) && ok "waiter reports the holders again (every GATE_REPORT_INTERVAL)" || bad "waiter reported $n times" "$t/w1.out"
+# With GATE_REPORT_INTERVAL=30 the waiter reports at once and then not again for 30 s.
+(exec env GATE_REPORT_INTERVAL=30 scripts/gate test) >"$t/w1r.out" 2>&1 &
+w1r=$!; pids+=("$w1r")
+sleep 2
+n=$(grep -c "waiting for one of" "$t/w1r.out" || true)
+[[ $n == 1 ]] && grep -q "pid $hpid" "$t/w1r.out" && ok "waiter reports the holders once at the start, then per GATE_REPORT_INTERVAL" ||
+  bad "report timing: $n reports in 2 s with GATE_REPORT_INTERVAL=30" "$t/w1r.out"
+killq "$w1r"
 touch "$t/h1.release"
 set +e; wait "$hpid"; h=$?; wait "$w1"; w=$?; set -e
 [[ $h == 0 && $w == 0 ]] && grep -q PASS "$t/w1.out" && ok "both pass once the holder is done" || bad "holder $h waiter $w" "$t/w1.out"
+
+run rel scripts/gate test
+[[ $rc == 0 && -e "$slots/slot-1" && ! -s "$slots/slot-1" ]] && ok "a passing gate clears its slot record" ||
+  bad "slot record after a pass (exit $rc): $(cat "$slots/slot-1" 2>/dev/null)" "$t/rel.out"
 
 # --- A7: kill -9 of the holder frees the slot within about 2 s at the default poll interval.
 start_holder h2
@@ -160,6 +183,15 @@ run w5 env GATE_SLOT_WAIT=0 scripts/gate test
 s=$(date +%s); run w5b env GATE_SLOT_WAIT=1 scripts/gate test; e=$(($(date +%s) - s))
 [[ $rc != 0 ]] && ((e >= 1 && e <= 3)) && grep -qi busy "$t/w5b.out" && ok "GATE_SLOT_WAIT=1 gives up after ${e}s" || bad "GATE_SLOT_WAIT=1 (exit $rc, ${e}s)" "$t/w5b.out"
 
+# GATE_SLOT_WAIT=0 fails on the first busy pass, without a "waiting" report or a sleep.
+run w5d env GATE_SLOT_WAIT=0 GATE_POLL_INTERVAL=5 scripts/gate test
+[[ $rc == 75 ]] && ! grep -q "waiting for one of" "$t/w5d.out" && ok "GATE_SLOT_WAIT=0 fails at once (no wait)" ||
+  bad "GATE_SLOT_WAIT=0 waited (exit $rc)" "$t/w5d.out"
+# The disk floor is checked only once the slot is held: busy wins over the refusal.
+: >"$STUB_LOG"
+run w5e env GATE_SLOT_WAIT=0 GATE_MIN_FREE_GB=999999999 scripts/gate test
+[[ $rc == 75 ]] && grep -qi busy "$t/w5e.out" && ! grep -q "Not building" "$t/w5e.out" &&
+  ok "disk floor checked after the slot is taken" || bad "disk check before the slot (exit $rc)" "$t/w5e.out"
 # GATE_SLOT_WAIT is an upper bound even with a long poll interval (the sleep is clamped).
 s=$(date +%s); run w5c env GATE_SLOT_WAIT=1 GATE_POLL_INTERVAL=5 scripts/gate test; e=$(($(date +%s) - s))
 [[ $rc == 75 ]] && ((e <= 3)) && ok "GATE_SLOT_WAIT=1 with a 5 s poll gives up after ${e}s" || bad "GATE_SLOT_WAIT=1, 5 s poll (exit $rc, ${e}s)" "$t/w5c.out"
@@ -170,6 +202,15 @@ run fl1 env GATE_SLOT_WAIT=0 scripts/gate full
 run fl2 env GATE_SLOT_WAIT=0 ARC_LIVE=1 scripts/gate live
 [[ $rc == 75 ]] && grep -qi busy "$t/fl2.out" && ok "gate live queues for a slot" || bad "gate live did not queue (exit $rc)" "$t/fl2.out"
 
+# --- An inherited GATE_SLOT_HELD whose owner is dead (an orphan of a finished gate) does not skip
+#     acquisition: it queues like any gate. The slot is held by h5.
+sh -c 'exit 0' & deadpid=$!; wait "$deadpid" || true
+run or1 env GATE_SLOT_HELD="$slots" GATE_SLOT_OWNER="$deadpid" GATE_SLOT_WAIT=0 scripts/gate test
+[[ $rc == 75 ]] && grep -qi busy "$t/or1.out" && ok "stale GATE_SLOT_HELD (dead owner): queues for a slot" ||
+  bad "stale GATE_SLOT_HELD skipped acquisition (exit $rc)" "$t/or1.out"
+run or2 env GATE_SLOT_HELD="$slots" GATE_SLOT_WAIT=0 scripts/gate test
+[[ $rc == 75 ]] && ok "GATE_SLOT_HELD without an owner pid: queues for a slot" || bad "GATE_SLOT_HELD alone skipped acquisition (exit $rc)" "$t/or2.out"
+
 # --- A4: fast, --stamp-key and CI never wait (the slot is still held by h5).
 run f1 env GATE_SLOT_WAIT=1 scripts/gate fast
 [[ $rc == 0 ]] && ok "gate fast does not wait for a slot" || bad "gate fast (exit $rc)" "$t/f1.out"
@@ -178,6 +219,21 @@ run f2 env GATE_SLOT_WAIT=1 scripts/gate --stamp-key
 run f3 env CI=1 GATE_SLOT_WAIT=1 GATE_MIN_FREE_GB=999999999 scripts/gate test
 [[ $rc == 0 ]] && ok "CI=1 gate test: no slot, no disk floor" || bad "CI=1 gate test (exit $rc)" "$t/f3.out"
 touch "$t/h5.release"; sleep 0.3
+
+# --- A4: GATE_SLOTS=2: two holders run at once, a third waits; freeing slot 2 lets it in while
+#     slot 1 stays held.
+start_holder s1 GATE_SLOTS=2; s1=$hpid
+start_holder s2 GATE_SLOTS=2; s2=$hpid
+(exec env GATE_SLOTS=2 scripts/gate test) >"$t/s3.out" 2>&1 &
+s3=$!; pids+=("$s3")
+waitgrep 1 "pid $s1" "$t/s3.out" || true; waitgrep 1 "pid $s2" "$t/s3.out" || true
+alive "$s3" && grep -q "waiting for one of 2" "$t/s3.out" && grep -q "pid $s1" "$t/s3.out" && grep -q "pid $s2" "$t/s3.out" &&
+  ok "GATE_SLOTS=2: two holders at once, the third waits and lists both" || bad "two slots: third did not wait" "$t/s3.out"
+touch "$t/s2.release"
+set +e; wait "$s2"; wait "$s3"; r3=$?; set -e
+[[ $r3 == 0 ]] && alive "$s1" && ok "GATE_SLOTS=2: freeing slot 2 admits the waiter while slot 1 is held" ||
+  bad "two slots: waiter exit $r3" "$t/s3.out"
+touch "$t/s1.release"; wait "$s1" || true
 
 # --- A4: a nested gate under a held slot (same slot dir) neither waits nor takes a second slot;
 #     with another slot dir it behaves normally.
@@ -213,11 +269,10 @@ grep -q "^nextest run.*|jobs=3|nt=5|rt=7$" "$STUB_LOG" && ok "preset cap values 
 : >"$STUB_LOG"
 run c3 env GATE_SLOTS=2 scripts/gate fast
 grep -q "^clippy.*|jobs=|" "$STUB_LOG" && ok "gate fast is not capped" || bad "gate fast capped" "$STUB_LOG"
-: >"$STUB_LOG"; run c4 env GATE_SLOTS=3 scripts/gate test
-w3=$((ncpu / 3)); ((w3 >= 1)) || w3=1
-grep -q "^nextest run.*|jobs=$w3|nt=$w3|" "$STUB_LOG" && ok "cap = $w3 with 3 slots" || bad "cap with 3 slots (want $w3)" "$STUB_LOG"
-: >"$STUB_LOG"; run c5 env GATE_SLOTS=64 scripts/gate test
-grep -q "^nextest run.*|jobs=1|nt=1|" "$STUB_LOG" && ok "cap floors at 1 (64 slots)" || bad "cap floor (64 slots)" "$STUB_LOG"
+: >"$STUB_LOG"; run c4 env STUB_NCPU=8 GATE_SLOTS=3 scripts/gate test
+grep -q "^nextest run.*|jobs=2|nt=2|" "$STUB_LOG" && ok "cap = 2 with 8 cpus and 3 slots" || bad "cap with 8 cpus, 3 slots (want 2)" "$STUB_LOG"
+: >"$STUB_LOG"; run c5 env STUB_NCPU=8 GATE_SLOTS=64 scripts/gate test
+grep -q "^nextest run.*|jobs=1|nt=1|" "$STUB_LOG" && ok "cap floors at 1 (8 cpus, 64 slots)" || bad "cap floor (8 cpus, 64 slots)" "$STUB_LOG"
 
 # --- A10: disk floor refuses test before any cargo call; fast is not refused.
 : >"$STUB_LOG"
@@ -244,6 +299,23 @@ use_df failing
 [[ $rc == 0 ]] && grep -q "cannot read the free space" "$t/df1.out" && grep -q "^nextest run" "$STUB_LOG" &&
   ok "df failure: warns and runs (fail open)" || bad "df failure: exit $rc" "$t/df1.out"
 no_df
+
+# --- A gate killed while its disk probe hangs: the probe does not keep the slot.
+use_df blocking; rm -f "$t/df.started" "$t/df.release" "$t/df.pid"
+(exec env DF_BLOCK=1 scripts/gate test) >"$t/hd.out" 2>&1 &
+hd=$!; pids+=("$hd")
+waitfile "$t/df.started" || bad "hung df: probe never started" "$t/hd.out"
+dfpid="$(cat "$t/df.pid" 2>/dev/null)"; pids+=("$dfpid")
+killq "$hd"
+run hdw env GATE_SLOT_WAIT=3 scripts/gate test
+[[ $rc == 0 ]] && alive "$dfpid" && ok "hung disk probe of a killed gate does not keep the slot" ||
+  bad "hung df kept the slot (exit $rc, df alive: $(alive "$dfpid" && echo yes || echo no))" "$t/hdw.out"
+touch "$t/df.release"; no_df
+
+# --- A relative XDG_CACHE_HOME is ignored (XDG spec): slots stay machine-wide under ~/.cache.
+run xr env XDG_CACHE_HOME=relcache scripts/gate test
+[[ $rc == 0 && -e "$HOME/.cache/reasoning-cache/gate-slots/slot-1" && ! -e "$repo/relcache" ]] &&
+  ok "relative XDG_CACHE_HOME ignored: slots under \$HOME/.cache" || bad "relative XDG_CACHE_HOME (exit $rc)" "$t/xr.out"
 
 # --- Releasing the slot record is best-effort: a passing gate whose slot dir vanished still passes.
 start_holder h9

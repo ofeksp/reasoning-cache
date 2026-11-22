@@ -37,6 +37,12 @@ git fetch --quiet origin "pull/$n/head"
 fetched="$(git rev-parse FETCH_HEAD)"
 [[ "$fetched" == "$head" ]] || { echo "fetched $fetched but PR #$n head is $head; retry" >&2; exit 1; }
 
+# The target lock (fd 8) is taken before the head is checked out: cargo decides freshness by mtime,
+# so sources checked out while another run builds into the shared target could look older than
+# that run's artifacts and be skipped. It is inherited by the gate and everything it starts, and
+# released as soon as the gate pipeline ends; the comment and the "head moved" check run after it.
+if [[ -n "${GATE_PR_TARGET_DIR:-}" ]]; then gate_target_lock "$GATE_PR_TARGET_DIR" "$n"; fi
+
 tmp="${TMPDIR:-/tmp}"
 dir="$(mktemp -d "${tmp%/}/gate-pr-$n.XXXXXX")"
 dir="$(cd "$dir" && pwd -P)"
@@ -45,17 +51,15 @@ cleanup() { git worktree remove --force "$dir" >/dev/null 2>&1 || rm -rf "$dir";
 trap cleanup EXIT
 git worktree add --quiet --detach "$dir" "$head"
 
-# The target lock (fd 8) is inherited by the gate and everything it starts, and released here as
-# soon as the gate pipeline ends; the comment and the "head moved" check below run after it.
-if [[ -n "${GATE_PR_TARGET_DIR:-}" ]]; then gate_target_lock "$GATE_PR_TARGET_DIR" "$n"; fi
 echo "gate-pr: scripts/gate $level on PR #$n head $head in $dir (log: $log)"
 start=$(date +%s)
 set +e
-# The gate builds in the locked target's physical path, or (fresh) in the worktree's own target;
-# CARGO_BUILD_TARGET_DIR is cleared so nothing redirects the build to an unlocked shared dir.
+# The gate builds in the locked target's physical path, or (fresh) in the worktree's own target,
+# and so does cargo's build dir (CARGO_BUILD_BUILD_DIR); CARGO_BUILD_TARGET_DIR is cleared, so
+# nothing redirects the build to an unlocked shared dir.
 if [[ -n "${GATE_PR_TARGET_DIR:-}" ]]; then build_target="$gate_target_path"; else build_target="$dir/target"; fi
-(cd "$dir" && env -u CARGO_BUILD_TARGET_DIR CARGO_TARGET_DIR="$build_target" GATE_NO_STAMP=1 \
-  scripts/gate "$level") 2>&1 | tee "$log"
+(cd "$dir" && env -u CARGO_BUILD_TARGET_DIR CARGO_TARGET_DIR="$build_target" \
+  CARGO_BUILD_BUILD_DIR="$build_target" GATE_NO_STAMP=1 scripts/gate "$level") 2>&1 | tee "$log"
 status=${PIPESTATUS[0]}
 set -e
 if [[ -n "${GATE_PR_TARGET_DIR:-}" ]]; then exec 8>&-; fi

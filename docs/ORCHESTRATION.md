@@ -92,37 +92,46 @@ to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; i
 - **Slots.** `gate test|full|live` holds one of `GATE_SLOTS` (default 2, 1..64) machine-wide slots
   for the whole run. When all are busy it waits, printing the holders (pid, worktree, level, start
   time; a held slot with no live recorded holder shows as "starting") at once and every 30 s.
-  Lock files: `${XDG_CACHE_HOME:-~/.cache}/reasoning-cache/gate-slots/slot-<i>`; each holds the
+  Lock files: `${XDG_CACHE_HOME:-~/.cache}/reasoning-cache/gate-slots/slot-<i>` (a relative
+  `XDG_CACHE_HOME` is ignored, as the XDG spec says); each holds the
   record (`pid=… level=… worktree=…`) of the last gate that took it. A `kill -9`'d gate leaves its
   record behind, so a record is current only if that pid is alive; a waiter's listing does that
   check for you. `GATE_SLOT_WAIT=<s>` bounds the wait (exit 75 with "busy, rerun"; `0` = fail at
   once; the wait never overshoots it); unset waits without limit. A slot is freed as
   soon as its gate dies, even by `kill -9`, and processes the gate left behind don't keep it; the
   dead gate's remaining phases don't start (each phase checks that the slot holder lives). A
-  gate inside a gate that holds a slot (same slot directory) takes no second slot. `fast`, `docs`
-  and `--stamp-key` never take one. Waiters are not served in order.
+  gate inside a gate that holds a slot (same physical slot directory, and that gate's pid,
+  `GATE_SLOT_OWNER`, still alive) takes no second slot; a process that outlived its gate queues
+  normally. `fast`, `docs`, `linux` and `--stamp-key` never take one. Waiters are not served in
+  order.
 - **Cap.** While holding a slot, cargo build jobs, nextest test threads and doctest threads
   (`CARGO_BUILD_JOBS`, `NEXTEST_TEST_THREADS`, `RUST_TEST_THREADS`) default to
   `max(1, ncpu / GATE_SLOTS)`; values the caller set are kept. `GATE_SLOTS` is read per gate, so
   every gate on the machine should use the same value.
-- **Disk floor.** Once the slot is held and before any cargo call, `gate test|full|live` refuses
+- **Disk floor.** Once the slot is held and before any cargo call (with the slot's descriptor
+  already closed, so a hung `df` of a killed gate does not keep the slot), `gate test|full|live` refuses
   (exit 1) when the filesystem of the cargo target dir (`CARGO_TARGET_DIR`, else
   `CARGO_BUILD_TARGET_DIR`, else `target`, or its nearest existing parent) has less than
   `GATE_MIN_FREE_GB` (default 30) free, naming what to delete (finished worktrees' `target/`, the
   gate-pr target). If `df` fails, it warns and builds.
 - **gate-pr target lock.** With `GATE_PR_TARGET_DIR` (always set by `merge-pr`), `gate-pr` holds
   the lock `<dir>.lock` (`<dir>` resolved to its physical path, which is also where the gate
-  builds, so a symlinked or trailing-slash alias is the same lock) from before the build until its
-  gate and every process the gate started
+  builds, cargo's build dir included, so a symlinked or trailing-slash alias is the same lock)
+  from before the head is checked out (cargo decides freshness by mtime, so sources checked out
+  while another run builds could look older than its artifacts) until its gate and every process
+  the gate started
   are gone; a second run on the same target waits without limit and prints the holder (PR, pid,
   start time, whether that pid is alive) at once and every 30 s. The PR comment and the "head
   moved" check run after the lock is released. Lock order: target lock, then slot. Known gap: a
   hand-run gate with `CARGO_TARGET_DIR` set to the shared target takes no target lock.
   `gate-pr` runs write no pass stamp. Without `GATE_PR_TARGET_DIR` the gate builds in the
-  throwaway worktree's own `target/` (the caller's `CARGO_TARGET_DIR`/`CARGO_BUILD_TARGET_DIR` are
-  ignored). When the gate finds no free slot within `GATE_SLOT_WAIT` (exit 75), `gate-pr` posts
-  nothing and exits 75 ("not run, busy, rerun"): that says nothing about the head.
-- Malformed `GATE_SLOTS`, `GATE_SLOT_WAIT` or `GATE_MIN_FREE_GB` exit 64.
+  throwaway worktree's own `target/` (the caller's `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`
+  and `CARGO_BUILD_BUILD_DIR` are ignored). A `[build] target-dir` in a cargo config is not read
+  (the repo has none). When the gate finds no free slot within `GATE_SLOT_WAIT` (exit 75),
+  `gate-pr` posts nothing and exits 75 ("not run, busy, rerun"), and `merge-pr` passes the 75
+  through without merging: that says nothing about the head.
+- Malformed `GATE_SLOTS`, `GATE_SLOT_WAIT`, `GATE_MIN_FREE_GB` or `GATE_LINUX_MIN_FREE_GB` exit
+  64 (the last two: up to 9 digits). An empty value counts as unset.
 
 ## Slice cycle (the lead)
 1. **Spec.** First lead of a milestone: split it into slices in `docs/slices/<m>/README.md`.

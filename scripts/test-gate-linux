@@ -236,7 +236,10 @@ check "disk floor: override 12 reaches the gate" minfree 12
 rm -f "$fake/gate-min-free"
 check "disk floor: 0 run passes" run 0 "PASS" GATE_LINUX_CHECKOUT='~/src/rc' GATE_LINUX_MIN_FREE_GB=0
 check "disk floor: 0 reaches the gate" minfree 0
-for bad in -1 abc 1.5 " 5" 1234567; do
+# Same validation as the host gate's GATE_MIN_FREE_GB (shared gate_check_uint): up to 9 digits.
+check "disk floor: 9 digits run passes" run 0 "PASS" GATE_LINUX_CHECKOUT='~/src/rc' GATE_LINUX_MIN_FREE_GB=123456789
+check "disk floor: 9 digits reach the gate" minfree 123456789
+for bad in -1 abc 1.5 " 5" 1234567890; do
   rm -f "$log" "$fake/gate-min-free"
   check "disk floor: malformed '$bad' exits 64" run 64 "GATE_LINUX_MIN_FREE_GB" GATE_LINUX_CHECKOUT='~/src/rc' GATE_LINUX_MIN_FREE_GB="$bad"
   check "disk floor: malformed '$bad' touches no VM" eval '! logged shell && ! logged copy && [[ ! -e "$fake/gate-min-free" ]]'

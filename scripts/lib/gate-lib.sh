@@ -74,7 +74,14 @@ gate_target_dir() { printf '%s\n' "${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:
 # ---------------------------------------------------------------------------------------------
 # Machine-wide gate slots (A4-A8)
 
-gate_slot_dir() { printf '%s\n' "${XDG_CACHE_HOME:-$HOME/.cache}/reasoning-cache/gate-slots"; }
+# The cache home: XDG_CACHE_HOME when it is absolute, else ~/.cache (the XDG spec says to ignore a
+# relative value; honouring it would give one slot dir per worktree instead of one per machine).
+gate_cache_home() {
+  local c="${XDG_CACHE_HOME:-}"
+  [[ "$c" == /* ]] || c="$HOME/.cache"
+  printf '%s\n' "$c"
+}
+gate_slot_dir() { printf '%s\n' "$(gate_cache_home)/reasoning-cache/gate-slots"; }
 
 gate_slot_held=""   # file of the slot this shell holds
 gate_slot_owner=""  # pid of the shell holding the slot (checked by the gate body before each phase)
@@ -114,13 +121,15 @@ gate_slot_holders() {
 
 # gate_slot_acquire <level>: wait for one of GATE_SLOTS slots (A4-A6) and record this gate as its
 # holder. Exits 75 when GATE_SLOT_WAIT runs out. Returns 1 (no slot taken) when an enclosing gate
-# already holds a slot in the same directory.
+# holds a slot in the same directory: GATE_SLOT_HELD (its physical slot dir) matches and its
+# GATE_SLOT_OWNER pid is alive. A process that outlived its gate (dead owner) acquires normally.
 gate_slot_acquire() {
   local level="$1" dir n start now next wait report
   dir="$(gate_phys_dir "$(gate_slot_dir)")" || { echo "gate: cannot create $(gate_slot_dir)" >&2; exit 1; }
   n=$((10#${GATE_SLOTS:-2}))
-  if [[ -n "${GATE_SLOT_HELD:-}" && "$GATE_SLOT_HELD" == "$dir" ]]; then
-    echo "gate: an enclosing gate holds a slot in $dir; not taking another" >&2
+  if [[ -n "${GATE_SLOT_HELD:-}" && "$GATE_SLOT_HELD" == "$dir" ]] && gate_pid_alive "${GATE_SLOT_OWNER:-}"; then
+    echo "gate: an enclosing gate (pid $GATE_SLOT_OWNER) holds a slot in $dir; not taking another" >&2
+    gate_slot_owner="$GATE_SLOT_OWNER"
     return 1
   fi
   wait="${GATE_SLOT_WAIT:-}"
@@ -148,7 +157,7 @@ gate_slot_acquire() {
   done
   printf 'pid=%s level=%s start=%s worktree=%s\n' "$$" "$level" "$(gate_now)" "$(pwd -P)" >"$gate_slot_held"
   gate_slot_owner=$$
-  export GATE_SLOT_HELD="$dir"
+  export GATE_SLOT_HELD="$dir" GATE_SLOT_OWNER=$$
 }
 
 # Clears this gate's record (the lock itself goes with the shell's fd 9). Best-effort: it runs as
@@ -199,7 +208,7 @@ gate_disk_check() {
 gate: only ${gb} GB free on the filesystem holding $probe (the cargo target dir or its nearest
 existing parent); GATE_MIN_FREE_GB is ${min}. Not building. Free space first, e.g.:
   - target/ dirs of finished worktrees (cargo clean there, or git worktree remove the worktree)
-  - the gate-pr target: ${XDG_CACHE_HOME:-$HOME/.cache}/reasoning-cache/gate-pr-target
+  - the gate-pr target: $(gate_cache_home)/reasoning-cache/gate-pr-target
 EOF
     exit 1
   fi

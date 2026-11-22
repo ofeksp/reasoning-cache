@@ -7,14 +7,18 @@
 # hook timeout, and a killed hook lets the agent stop unchecked. It passes at once when the
 # working tree has a matching pass stamp (gate_stamp_matches in scripts/lib/gate-lib.sh, the rule
 # scripts/pre-push-gate uses) and otherwise blocks with instructions to run the gate in the
-# background.
+# background. A payload without a usable cwd blocks too (no fallback to the hook's own directory).
 set -uo pipefail
 
 level="${1:-test}"
 input="$(cat)"
 
-field() { # crude JSON field read without jq/python dependency
-  printf '%s' "$input" | tr -d '\n' | sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\{0,1\}\([^\",}]*\)\"\{0,1\}.*/\1/p"
+field() { # crude JSON field read without jq/python: a string value whole (commas included), else a bare one
+  local flat v
+  flat="$(printf '%s' "$input" | tr -d '\n')"
+  v="$(printf '%s' "$flat" | sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p")"
+  [[ -n "$v" ]] || v="$(printf '%s' "$flat" | sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\([^\",}[:space:]]*\).*/\1/p")"
+  printf '%s' "$v"
 }
 
 # Avoid infinite loops: if we already blocked once and the agent is stopping
@@ -23,8 +27,13 @@ if [[ "$(field stop_hook_active)" == "true" ]]; then
   exit 0
 fi
 
+# Without a usable cwd there is no tree to check; never fall back to the hook's own directory,
+# which may be another worktree with its own stamp.
 cwd="$(field cwd)"
-[[ -n "$cwd" && -d "$cwd" ]] && cd "$cwd"
+if [[ -z "$cwd" || ! -d "$cwd" ]] || ! cd "$cwd"; then
+  echo "gate-hook: the stop payload has no usable cwd ('$cwd'), so the pass stamp cannot be checked. Run \`scripts/gate $level\` in the background, wait for it to pass, and stop again." >&2
+  exit 2
+fi
 root="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
 cd "$root" || exit 0
 

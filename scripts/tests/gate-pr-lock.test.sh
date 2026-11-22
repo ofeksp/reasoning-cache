@@ -12,13 +12,14 @@ gate_pr="$here/../gate-pr"
 t="$(cd "$(mktemp -d)" && pwd -P)"
 pids=()
 cleanup() {
-  touch "$t"/*.release 2>/dev/null || true
+  local i; for i in a b c d; do : >"$t/$i.release" 2>/dev/null || true; done
   local p; for p in ${pids[@]+"${pids[@]}"}; do kill -9 "$p" 2>/dev/null || true; done; wait 2>/dev/null || true
   rm -rf "$t"
 }
 trap cleanup EXIT
-unset CI GATE_SLOT_HELD CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS CARGO_TARGET_DIR \
-  GATE_SLOT_WAIT GATE_NO_STAMP GATE_PR_TARGET_DIR RUSTFLAGS GATE_POLL_INTERVAL GATE_REPORT_INTERVAL
+unset CI GATE_SLOT_HELD GATE_SLOT_OWNER CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS \
+  CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR GATE_SLOT_WAIT GATE_NO_STAMP \
+  GATE_PR_TARGET_DIR RUSTFLAGS GATE_POLL_INTERVAL GATE_REPORT_INTERVAL
 export HOME="$t/home" XDG_CACHE_HOME="$t/cache" TMPDIR="$t/tmp" GATE_SLOTS=1 GATE_MIN_FREE_GB=0
 export GATE_POLL_INTERVAL=0.1 GATE_REPORT_INTERVAL=1 GATE_PR_NO_COMMENT=1 MARKS="$t" STUB="$t/gh"
 mkdir -p "$HOME" "$TMPDIR" "$t/bin" "$STUB"
@@ -46,6 +47,7 @@ exit 0
 EOF
 printf '#!/bin/sh\nexit 0\n' >"$t/bin/cargo-nextest"
 cp "$t/bin/cargo-nextest" "$t/bin/cargo-machete"
+cp "$t/bin/cargo-nextest" "$t/bin/zig"
 chmod +x "$t/bin"/*
 export PATH="$t/bin:$PATH"
 
@@ -65,7 +67,7 @@ cat >"$repo/scripts/gate" <<'EOF'
 #!/usr/bin/env bash
 id="${STUB_ID:-x}"
 echo "start $id" >>"$MARKS/order"
-echo "$id ctd=${CARGO_TARGET_DIR-unset} cbtd=${CARGO_BUILD_TARGET_DIR-unset} pwd=$(pwd -P)" >>"$MARKS/env"
+echo "$id ctd=${CARGO_TARGET_DIR-unset} cbtd=${CARGO_BUILD_TARGET_DIR-unset} bdir=${CARGO_BUILD_BUILD_DIR-unset} pwd=$(pwd -P)" >>"$MARKS/env"
 case "${STUB_MODE:-}" in
   hold) : >"$MARKS/$id.started"; while [ ! -e "$MARKS/$id.release" ]; do sleep 0.05; done ;;
   orphan)
@@ -77,7 +79,7 @@ EOF
 g -C "$repo" commit -qam stub
 stub="$(g -C "$repo" rev-parse HEAD)"
 g -C "$repo" remote add origin "$t/origin.git"
-g -C "$repo" push -q origin "$real:refs/pull/7/head" "$stub:refs/pull/8/head" "$stub:refs/pull/9/head"
+g -C "$repo" push -q origin "$real:refs/heads/main" "$real:refs/pull/7/head" "$stub:refs/pull/8/head" "$stub:refs/pull/9/head"
 echo "$real" >"$STUB/head-7"; echo "$stub" >"$STUB/head-8"; echo "$stub" >"$STUB/head-9"
 cd "$repo"
 
@@ -109,10 +111,17 @@ waitfile "$t/a.started" || bad "A1: first run never started its gate" "$t/a.out"
 bg_gate_pr b.out 9 STUB_ID=b GATE_PR_TARGET_DIR="$target"; b=$bpid
 waitgrep 2 "waiting for the target lock" "$t/b.out" || true
 [[ "$(order)" == "start a," ]] && alive "$b" && ok "second run waits for the target lock" || bad "A1: order $(order)" "$t/b.out"
+[[ -z "$(find "$TMPDIR" -maxdepth 1 -type d -name 'gate-pr-9.*')" ]] && ok "a run waiting for the target lock has not checked out its head yet" ||
+  bad "A1: worktree exists while waiting: $(find "$TMPDIR" -maxdepth 1 -name 'gate-pr-9.*')" "$t/b.out"
 grep -q "PR #8" "$t/b.out" && grep -q "pid $a" "$t/b.out" && grep -Eq "since [0-9]{4}-" "$t/b.out" &&
   ok "waiter names the holder (PR, pid, start time)" || bad "A1: holder not named" "$t/b.out"
 n=$(grep -c "pid $a" "$t/b.out" || true)
 ((n >= 2)) && ok "waiter reports the holder again (every GATE_REPORT_INTERVAL)" || bad "A1: reported $n times" "$t/b.out"
+bg_gate_pr r.out 9 STUB_ID=r GATE_PR_TARGET_DIR="$target" GATE_REPORT_INTERVAL=30; r=$bpid
+sleep 2
+n=$(grep -c "waiting for the target lock" "$t/r.out" || true)
+[[ $n == 1 ]] && ok "target-lock waiter reports at once, then per GATE_REPORT_INTERVAL" || bad "A1: $n reports in 2 s with GATE_REPORT_INTERVAL=30" "$t/r.out"
+killq "$r"
 touch "$t/a.release"
 set +e; wait "$a"; ra=$?; wait "$b"; rb=$?; set -e
 [[ $ra == 0 && $rb == 0 && "$(order)" == "start a,end a,start b,end b," ]] &&
@@ -157,8 +166,12 @@ rm -f "$t/env" "$t/order"
 set +e; (exec env STUB_ID=e CARGO_TARGET_DIR="$t/shared" CARGO_BUILD_TARGET_DIR="$t/shared" "$gate_pr" 8 test) >"$t/e.out" 2>&1; re=$?; set -e
 envline="$(grep '^e ' "$t/env" || true)"
 wt="$(printf '%s' "$envline" | sed -n 's/.* pwd=\(.*\)$/\1/p')"
-[[ $re == 0 && -n "$wt" && "$envline" == "e ctd=$wt/target cbtd=unset pwd=$wt" ]] &&
-  ok "fresh-target run: CARGO_TARGET_DIR is the worktree's target, CARGO_BUILD_TARGET_DIR cleared" || bad "fresh env: exit $re, $envline" "$t/e.out"
+[[ $re == 0 && -n "$wt" && "$envline" == "e ctd=$wt/target cbtd=unset bdir=$wt/target pwd=$wt" ]] &&
+  ok "fresh-target run: CARGO_TARGET_DIR and CARGO_BUILD_BUILD_DIR are the worktree's target, CARGO_BUILD_TARGET_DIR cleared" || bad "fresh env: exit $re, $envline" "$t/e.out"
+set +e; (exec env STUB_ID=s CARGO_BUILD_BUILD_DIR="$t/shared" GATE_PR_TARGET_DIR="$target" "$gate_pr" 8 test) >"$t/s.out" 2>&1; rs=$?; set -e
+envline="$(grep '^s ' "$t/env" || true)"
+[[ $rs == 0 && "$envline" == "s ctd=$target cbtd=unset bdir=$target "* ]] &&
+  ok "shared-target run: CARGO_BUILD_BUILD_DIR is the locked target" || bad "shared env: exit $rs, $envline" "$t/s.out"
 
 # --- A2: kill -9 of gate-pr and its gate; an orphan of the gate keeps the lock until it exits.
 rm -f "$t/order" "$t"/c.* "$t"/d.*
@@ -193,6 +206,11 @@ rm -f "$STUB/posted"
 set +e; (exec env -u GATE_PR_NO_COMMENT GATE_SLOT_WAIT=0 "$gate_pr" 7 test) >"$t/busy.out" 2>&1; rbusy=$?; set -e
 [[ $rbusy == 75 && ! -e "$STUB/posted" ]] && grep -q "not run" "$t/busy.out" && grep -qi busy "$t/busy.out" && ! grep -q FAILED "$t/busy.out" &&
   ok "no free slot: gate-pr exits 75, says not run / busy, posts nothing" || bad "busy: exit $rbusy, posted: $(cat "$STUB/posted" 2>/dev/null | head -1)" "$t/busy.out"
+cp "$gate_pr" "$here/../merge-pr" "$repo/scripts/"
+set +e; (exec env GATE_SLOT_WAIT=0 GATE_PR_TARGET_DIR="$t/target5" "$here/../merge-pr" 7 "$real") >"$t/mbusy.out" 2>&1; rm=$?; set -e
+[[ $rm == 75 ]] && grep -q "not run" "$t/mbusy.out" && grep -qi busy "$t/mbusy.out" && ! grep -q FAILED "$t/mbusy.out" &&
+  ok "merge-pr passes gate-pr's 75 (busy, not run) through, not as FAILED" || bad "merge-pr busy: exit $rm" "$t/mbusy.out"
+rm -f "$repo/scripts/gate-pr" "$repo/scripts/merge-pr"
 killq "$rpid"
 
 # Control: the same real gate run by hand does write a stamp, so the check above is not vacuous.

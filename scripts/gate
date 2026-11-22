@@ -177,17 +177,16 @@ run_levels() {
 
 if [[ "$level" == fast || -n "${CI:-}" ]]; then run_levels; exit; fi
 
-# test|full|live, not CI: take a slot (fd 9), then cap and check the disk before any cargo call.
+# test|full|live, not CI: take a slot (fd 9); then, before any cargo call, cap and check the disk.
 if gate_slot_acquire "$level"; then
   trap gate_slot_release EXIT
 fi
-gate_slot_cap
-gate_disk_check "$(gate_target_dir)"
-# The levels run in a subshell with fd 9 closed: only this shell holds the slot, so a process the
-# gate started that outlives it (orphaned cargo or test binary) does not keep it (A7). Each phase
-# (step) first checks that this shell is still alive (gate_slot_owner_check).
+# Everything after the slot runs in a subshell with fd 9 closed: only this shell holds the slot, so
+# a process the gate started that outlives it (orphaned cargo or test binary, a hung disk probe)
+# does not keep it (A7). Each phase (step) first checks that the slot holder is still alive
+# (gate_slot_owner_check).
 set +e
-(set -e; run_levels) 9>&-
+(set -e; gate_slot_cap; gate_disk_check "$(gate_target_dir)"; run_levels) 9>&-
 rc=$?
 set -e
 exit "$rc"
