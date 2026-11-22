@@ -62,7 +62,12 @@ fail=0
 killq() { kill -9 "$@" 2>/dev/null || true; wait "$@" 2>/dev/null || true; } # kill, without job noise
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; shift; local f; for f in "$@"; do [[ -e "$f" ]] && sed 's/^/     /' "$f"; done; fail=1; }
-waitfile() { local i=0; while [[ ! -e "$1" ]]; do sleep 0.05; i=$((i + 1)); ((i < 200)) || return 1; done; }
+waitfile() { local i=0; while [[ ! -e "$1" ]]; do sleep 0.05; i=$((i + 1)); ((i < 600)) || return 1; done; }
+# waitgrep <count> <pattern> <file>: wait up to 30 s until <pattern> occurs <count> times in <file>.
+waitgrep() {
+  local i=0
+  while (($(grep -c -- "$2" "$3" 2>/dev/null || true) < $1)); do sleep 0.05; i=$((i + 1)); ((i < 600)) || return 1; done
+}
 alive() { kill -0 "$1" 2>/dev/null; }
 # start_holder <id> [env...]: a `gate test` that holds the slot until <id>.release exists. Sets $hpid.
 start_holder() {
@@ -88,7 +93,7 @@ run() { # name: run the rest, capture exit in $rc and output in $t/<name>.out
 start_holder h1
 (exec scripts/gate test) >"$t/w1.out" 2>&1 &
 w1=$!; pids+=("$w1")
-sleep 2.3
+waitgrep 2 "pid $hpid" "$t/w1.out" || true
 if alive "$w1" && ! grep -q rustfmt "$t/w1.out"; then ok "waiter waits while the slot is held"
 else bad "waiter did not wait" "$t/w1.out"; fi
 grep -q "pid $hpid" "$t/w1.out" && grep -qF "$repo" "$t/w1.out" && grep -q "level test" "$t/w1.out" &&
@@ -103,7 +108,7 @@ set +e; wait "$hpid"; h=$?; wait "$w1"; w=$?; set -e
 start_holder h2
 (exec env -u GATE_POLL_INTERVAL GATE_SLOT_WAIT=6 scripts/gate test) >"$t/w2.out" 2>&1 &
 w2=$!; pids+=("$w2")
-sleep 0.5
+waitgrep 1 "waiting for one of" "$t/w2.out" || true
 alive "$w2" || bad "kill test: waiter did not wait" "$t/w2.out"
 killq "$hpid"; s=$(date +%s)
 set +e; wait "$w2"; w=$?; set -e

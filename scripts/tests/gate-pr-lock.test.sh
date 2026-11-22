@@ -50,7 +50,8 @@ cp -R "$here/../lib" "$repo/scripts/lib"
 g -C "$repo" add -A && g -C "$repo" commit -qm real
 real="$(g -C "$repo" rev-parse HEAD)"
 # Stub gate: marks start/end in $MARKS/order. STUB_MODE=hold waits for <id>.release; orphan
-# leaves a child (stdout closed, so it does not hold the log pipe) and then sleeps until killed.
+# leaves a child (stdout closed, so it does not hold the log pipe) that exits once <id>.release
+# exists, and then sleeps until killed.
 cat >"$repo/scripts/gate" <<'EOF'
 #!/usr/bin/env bash
 id="${STUB_ID:-x}"
@@ -58,7 +59,7 @@ echo "start $id" >>"$MARKS/order"
 case "${STUB_MODE:-}" in
   hold) : >"$MARKS/$id.started"; while [ ! -e "$MARKS/$id.release" ]; do sleep 0.05; done ;;
   orphan)
-    (sleep 2; echo "child-exit $id" >>"$MARKS/order") >/dev/null 2>&1 </dev/null &
+    (while [ ! -e "$MARKS/$id.release" ]; do sleep 0.05; done; echo "child-exit $id" >>"$MARKS/order") >/dev/null 2>&1 </dev/null &
     echo $$ >"$MARKS/$id.gate"; : >"$MARKS/$id.started"; exec sleep 60 ;;
 esac
 echo "end $id" >>"$MARKS/order"
@@ -74,7 +75,12 @@ fail=0
 killq() { kill -9 "$@" 2>/dev/null || true; wait "$@" 2>/dev/null || true; } # kill, without job noise
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; shift; local f; for f in "$@"; do [[ -e "$f" ]] && sed 's/^/     /' "$f"; done; fail=1; }
-waitfile() { local i=0; while [[ ! -e "$1" ]]; do sleep 0.05; i=$((i + 1)); ((i < 200)) || return 1; done; }
+waitfile() { local i=0; while [[ ! -e "$1" ]]; do sleep 0.05; i=$((i + 1)); ((i < 600)) || return 1; done; }
+# waitgrep <count> <pattern> <file>: wait up to 30 s until <pattern> occurs <count> times in <file>.
+waitgrep() {
+  local i=0
+  while (($(grep -c -- "$2" "$3" 2>/dev/null || true) < $1)); do sleep 0.05; i=$((i + 1)); ((i < 600)) || return 1; done
+}
 alive() { kill -0 "$1" 2>/dev/null; }
 # bg_gate_pr <out> <pr> [env...]: start gate-pr in the background; sets $bpid.
 bg_gate_pr() {
@@ -90,7 +96,7 @@ rm -f "$t/order"
 bg_gate_pr a.out 8 STUB_MODE=hold STUB_ID=a GATE_PR_TARGET_DIR="$target"; a=$bpid
 waitfile "$t/a.started" || bad "A1: first run never started its gate" "$t/a.out"
 bg_gate_pr b.out 9 STUB_ID=b GATE_PR_TARGET_DIR="$target"; b=$bpid
-sleep 2.3
+waitgrep 2 "waiting for the target lock" "$t/b.out" || true
 [[ "$(order)" == "start a," ]] && alive "$b" && ok "second run waits for the target lock" || bad "A1: order $(order)" "$t/b.out"
 grep -q "PR #8" "$t/b.out" && grep -q "pid $a" "$t/b.out" && grep -Eq "since [0-9]{4}-" "$t/b.out" &&
   ok "waiter names the holder (PR, pid, start time)" || bad "A1: holder not named" "$t/b.out"
@@ -114,7 +120,12 @@ rm -f "$t/order" "$t"/c.* "$t"/d.*
 bg_gate_pr c.out 8 STUB_MODE=orphan STUB_ID=c GATE_PR_TARGET_DIR="$target"; c=$bpid
 waitfile "$t/c.started" || bad "A2: holder never started" "$t/c.out"
 killq "$c" "$(cat "$t/c.gate")"
-set +e; (exec env STUB_ID=d GATE_PR_TARGET_DIR="$target" "$gate_pr" 9 test) >"$t/d.out" 2>&1; rd=$?; set -e
+bg_gate_pr d.out 9 STUB_ID=d GATE_PR_TARGET_DIR="$target"; d=$bpid
+waitgrep 1 "waiting for the target lock" "$t/d.out" || true
+sleep 0.5
+[[ "$(order)" == "start c," ]] && alive "$d" && ok "next run waits while the dead run's child lives" || bad "A2: order $(order)" "$t/d.out"
+touch "$t/c.release"
+set +e; wait "$d"; rd=$?; set -e
 [[ $rd == 0 && "$(order)" == "start c,child-exit c,start d,end d," ]] &&
   ok "target lock held by the dead run's leftover child until it exits" || bad "A2: exit $rd, order $(order)" "$t/d.out"
 grep -q "pid $c" "$t/d.out" && grep -Eqi "not running|dead" "$t/d.out" &&
