@@ -470,3 +470,163 @@ fn embedding_memory_cap_is_checked_first() {
     zero.max_embedding_memory_bytes = 0;
     assert!(zero.validate().is_err());
 }
+
+// Review round 1 (PR #96).
+
+#[test]
+fn embedding_memory_cap_boundary_and_overflow() {
+    // Exactly 64 MiB (4096 dims x 4096 calls x 4 bytes) fits.
+    admit(&HostConfig::default(), 4096, &Outputs::new()).unwrap();
+    // An overflowing product counts as over the cap, even a usize::MAX one.
+    let mut config = HostConfig::default();
+    config.max_embed_calls = usize::MAX;
+    config.max_embedding_memory_bytes = usize::MAX;
+    match admit(&config, 1, &Outputs::new()) {
+        Err(ExecError::EmbeddingMemory { bytes, .. }) => assert_eq!(bytes, usize::MAX),
+        other => panic!("expected EmbeddingMemory, got {other:?}"),
+    }
+}
+
+#[test]
+fn entry_payload_nested_objects_count_toward_depth() {
+    let mut config = HostConfig::default();
+    config.max_json_depth = 3;
+    admit(&config, DIM, &outputs(&[("k", json!({"a": {"b": 1}}))])).unwrap();
+    let (limit, size, max) = refused(&config, &outputs(&[("k", json!({"a": {"b": {"c": 1}}}))]));
+    assert_eq!((limit, size, max), ("max_json_depth", 4, 3));
+    // Siblings deeper in a later object are found too.
+    let mixed = json!({"a": 1, "b": [{"c": {}}]});
+    let (limit, size, _) = refused(&config, &outputs(&[("k", mixed)]));
+    assert_eq!((limit, size), ("max_json_depth", 4));
+}
+
+#[test]
+fn wide_entry_payload_is_refused_by_its_minimum_length() {
+    // 1 000 nulls take at least 5 001 bytes: refused by the pre-pass, measured in bytes.
+    let mut config = HostConfig::default();
+    config.max_json_bytes = 1000;
+    let (limit, size, max) = refused(&config, &outputs(&[("k", json!(vec![Value::Null; 1000]))]));
+    assert_eq!((limit, max), ("max_json_bytes", 1000));
+    assert!(size > 1000, "{size}");
+    // One byte of room under the exact length is refused by the counting check.
+    let fits = outputs(&[("k", json!([1, 2, 3]))]);
+    config.max_json_bytes = serde_json::to_string(&fits).unwrap().len() - 1;
+    let (limit, size, max) = refused(&config, &fits);
+    assert_eq!(limit, "max_json_bytes");
+    assert!(size > max);
+}
+
+#[test]
+fn call_admits_the_payload_before_resolving() {
+    // One counting embedder for the registry and the context: a refused payload costs no
+    // embedder call, whether the description would resolve or not.
+    let mut config = HostConfig::default();
+    config.max_text_bytes = 40;
+    let exec = Executor::new(&config).unwrap();
+    let embedder = Counting::new(DIM);
+    let mut registry = FunctionRegistry::new(embedder.clone(), &config).unwrap();
+    registry
+        .register("narrate the word echo", Arc::new(module(&exec, "echo")))
+        .unwrap();
+    let registry = Arc::new(registry);
+    let mut ctx =
+        arc_core::Context::new(embedder.clone(), arc_core::ContextConfig::default()).unwrap();
+    let bad = outputs(&[(&"k".repeat(41), json!(1))]);
+    for description in ["narrate the word echo", "zebra quantum harmonica"] {
+        let before = embedder.calls();
+        let r = exec.call(&mut ctx, &registry, description, &bad);
+        assert!(matches!(r, Err(ExecError::EntryPayload { .. })), "{r:?}");
+        assert_eq!(embedder.calls(), before, "{description}");
+    }
+    // Control: a good payload resolves (one embed) and runs.
+    exec.call(
+        &mut ctx,
+        &registry,
+        "narrate the word echo",
+        &Outputs::new(),
+    )
+    .unwrap();
+    assert_eq!(ctx.depth(), 1);
+}
+
+/// Runs `f` on a thread with a large stack (a deeply nested value is dropped recursively).
+fn big_stack(f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn huge_borrowed_value_is_refused_without_serialising() {
+    // A 16 MiB string with 4 KiB of room: refused by the pre-pass before serde sees it, and
+    // the budget is used up.
+    let mut s = loaded_state(4096, "the small description");
+    s.ctx
+        .store("enormous blob payload", json!("x".repeat(16 << 20)))
+        .unwrap();
+    assert!(limit(
+        &Host::load(&mut s, "enormous blob payload".into()).unwrap()
+    ));
+    assert_eq!(s.serialised_bytes, 0, "serde never ran");
+    assert_eq!(s.returned_stopped_at, Some(0));
+    assert_eq!(s.stats().returned_bytes, 4096, "used up");
+    // `outputs.get` and `outputs.to-json` too.
+    let mut config = HostConfig::default();
+    config.max_returned_bytes = 4096;
+    let mut s = test_state(&config);
+    let big = outputs(&[("blob", json!("x".repeat(1 << 20)))]);
+    let layer = Layer::from_map(s.ctx.embedder().as_ref(), &big).unwrap();
+    let rep = s.push_outputs(layer).unwrap();
+    assert!(limit(
+        &HostOutputs::get(&mut s, handle(rep), "blob".into()).unwrap()
+    ));
+    assert!(limit(&HostOutputs::to_json(&mut s, handle(rep)).unwrap()));
+    assert_eq!(s.serialised_bytes, 0);
+}
+
+#[test]
+fn deeply_nested_borrowed_value_is_refused_without_recursion() {
+    big_stack(|| {
+        let config = HostConfig::default();
+        let mut s = test_state(&config);
+        s.ctx.store("deeply nested arrays", deep(200_000)).unwrap();
+        let r = Host::load(&mut s, "deeply nested arrays".into()).unwrap();
+        assert!(limit(&r), "{r:?}");
+        assert_eq!(s.serialised_bytes, 0);
+        // Too deep is not too long: the budget is not used up.
+        assert_eq!(s.stats().returned_bytes, 0);
+        let nested = outputs(&[("nested", deep(200_000))]);
+        let layer = Layer::from_map(s.ctx.embedder().as_ref(), &nested).unwrap();
+        let rep = s.push_outputs(layer).unwrap();
+        assert!(limit(
+            &HostOutputs::get(&mut s, handle(rep), "nested".into()).unwrap()
+        ));
+        assert!(limit(&HostOutputs::to_json(&mut s, handle(rep)).unwrap()));
+        drop(nested);
+    });
+}
+
+#[test]
+fn deeply_nested_root_value_is_refused_by_a_guest_load() {
+    // The caller's root layer (trusted, never depth-checked on store) holds 200 000 nested
+    // arrays; the guest's `load` gets `limit`, and the host neither recurses nor overflows.
+    big_stack(|| {
+        let config = HostConfig::default();
+        let exec = Executor::new(&config).unwrap();
+        let script = module(&exec, "script");
+        let registry = Arc::new(
+            FunctionRegistry::new(Arc::new(FakeEmbedder::new(DIM).unwrap()), &config).unwrap(),
+        );
+        let embedder = Arc::new(FakeEmbedder::new(DIM).unwrap());
+        let mut ctx = arc_core::Context::new(embedder, arc_core::ContextConfig::default()).unwrap();
+        ctx.store("deeply nested arrays", deep(200_000)).unwrap();
+        let payload = outputs(&[("the script", json!([{"load": "deeply nested arrays"}]))]);
+        match exec.invoke(&mut ctx, &registry, &script, &payload) {
+            Err(ExecError::Guest(msg)) => assert_eq!(msg, "op 0: limit"),
+            other => panic!("expected the load refused, got {other:?}"),
+        }
+    });
+}

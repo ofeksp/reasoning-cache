@@ -729,14 +729,154 @@ pub(crate) fn json_within(value: &Value, max: usize) -> Result<String, usize> {
     within(max, |out| serde_json::to_writer(out, value))
 }
 
+/// Why a value fails [`min_json_len`] (D51).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TooBig {
+    /// Its JSON takes at least this many bytes, more than the room.
+    Long(usize),
+    /// It nests at least this many levels, more than the depth limit.
+    Deep(usize),
+}
+
+fn grow(used: &mut usize, n: usize, room: usize) -> Result<(), TooBig> {
+    *used = used.saturating_add(n);
+    if *used > room {
+        return Err(TooBig::Long(*used));
+    }
+    Ok(())
+}
+
+/// The fewest JSON bytes `value` can take (a string's raw bytes plus its quotes, the
+/// structure bytes, one byte per number), if that fits `room` and it nests at most
+/// `max_depth` levels, `value` itself being at `level` (D51). Iterative and stops as soon as
+/// either limit is passed, so it visits at most about `room` values, never recurses and never
+/// reads a string's contents: a cheap pre-pass before serialising a borrowed value.
+pub(crate) fn min_json_len(
+    value: &Value,
+    level: usize,
+    room: usize,
+    max_depth: usize,
+) -> Result<usize, TooBig> {
+    let mut used = 0usize;
+    let mut stack = vec![(value, level)];
+    while let Some((value, level)) = stack.pop() {
+        match value {
+            Value::Null | Value::Bool(true) => grow(&mut used, 4, room)?,
+            Value::Bool(false) => grow(&mut used, 5, room)?,
+            Value::Number(_) => grow(&mut used, 1, room)?,
+            Value::String(s) => grow(&mut used, s.len().saturating_add(2), room)?,
+            Value::Array(items) => {
+                if level > max_depth {
+                    return Err(TooBig::Deep(level));
+                }
+                // Brackets plus one comma between items: at least one byte per item, so the
+                // stack never holds more than `room` values.
+                grow(&mut used, items.len().saturating_add(1).max(2), room)?;
+                stack.extend(items.iter().map(|v| (v, level + 1)));
+            }
+            Value::Object(map) => {
+                if level > max_depth {
+                    return Err(TooBig::Deep(level));
+                }
+                grow(&mut used, map.len().saturating_add(1).max(2), room)?;
+                for (key, v) in map {
+                    grow(&mut used, key.len().saturating_add(3), room)?;
+                    stack.push((v, level + 1));
+                }
+            }
+        }
+    }
+    Ok(used)
+}
+
+/// [`min_json_len`] of `entries` as one JSON object (an `outputs` layer, an entry payload).
+pub(crate) fn entries_min_len<'a>(
+    entries: impl ExactSizeIterator<Item = (&'a str, &'a Value)>,
+    room: usize,
+    max_depth: usize,
+) -> Result<usize, TooBig> {
+    let mut used = 0usize;
+    grow(&mut used, entries.len().saturating_add(1).max(2), room)?;
+    for (key, value) in entries {
+        grow(&mut used, key.len().saturating_add(3), room)?;
+        let inner =
+            min_json_len(value, 2, room.saturating_sub(used), max_depth).map_err(|e| match e {
+                TooBig::Long(n) => TooBig::Long(used.saturating_add(n)),
+                deep @ TooBig::Deep(_) => deep,
+            })?;
+        grow(&mut used, inner, room)?;
+    }
+    Ok(used)
+}
+
+/// Why a borrowed value was not serialised for the guest.
+pub(crate) enum Stop {
+    /// Over the room: serialisation stopped after this many bytes (0 when the pre-pass refused).
+    Written(usize),
+    /// Nested deeper than `max_json_depth` (this many levels at least).
+    Deep(usize),
+}
+
+impl From<TooBig> for Stop {
+    fn from(e: TooBig) -> Self {
+        match e {
+            TooBig::Long(_) => Self::Written(0),
+            TooBig::Deep(level) => Self::Deep(level),
+        }
+    }
+}
+
+/// A borrowed context value as JSON within `room`, after the [`min_json_len`] pre-pass (D51).
+fn value_within(value: &Value, room: usize, max_depth: usize) -> Result<String, Stop> {
+    min_json_len(value, 1, room, max_depth)?;
+    json_within(value, room).map_err(Stop::Written)
+}
+
+/// A whole `outputs` layer as JSON within `room`, after the pre-pass (D51).
+fn layer_within(layer: &Layer, room: usize, max_depth: usize) -> Result<String, Stop> {
+    entries_min_len(layer.iter(), room, max_depth)?;
+    entries_json_within(layer.iter(), room).map_err(Stop::Written)
+}
+
 /// A `load` hit for the guest if its description's raw bytes plus its value's JSON fit in
-/// `room` (D51): the description copied and the value serialised. Otherwise `Err` with the
-/// value bytes written when serialisation stopped, 0 if the description alone does not fit (the
-/// value is then not serialised at all).
-fn hit_within(hit: &LoadHit<'_>, room: usize) -> Result<(String, String), usize> {
-    let rest = room.checked_sub(hit.description.len()).ok_or(0usize)?;
-    let value = json_within(hit.value, rest)?;
+/// `room` (D51): the description copied and the value serialised. If the description alone
+/// does not fit, the value is not looked at.
+fn hit_within(hit: &LoadHit<'_>, room: usize, max_depth: usize) -> Result<(String, String), Stop> {
+    let rest = room
+        .checked_sub(hit.description.len())
+        .ok_or(Stop::Written(0))?;
+    let value = value_within(hit.value, rest, max_depth)?;
     Ok((hit.description.to_owned(), value))
+}
+
+/// A writer that only counts, and refuses once the count passes `max`.
+struct Counter {
+    written: usize,
+    max: usize,
+}
+
+impl std::io::Write for Counter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.written = self.written.saturating_add(data.len());
+        if self.written > self.max {
+            return Err(std::io::Error::other("over the limit"));
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The JSON length of `payload` if it is at most `max`; otherwise `Err` with the count where
+/// counting stopped, just past `max` (D51). Builds no text.
+pub(crate) fn payload_json_len(payload: &arc_core::Outputs, max: usize) -> Result<usize, usize> {
+    let mut counter = Counter { written: 0, max };
+    match serde_json::to_writer(&mut counter, payload) {
+        Ok(()) => Ok(counter.written),
+        Err(_) => Err(counter.written),
+    }
 }
 
 /// `entries` as one JSON object (in their order) if it fits in `max` bytes, like
@@ -816,7 +956,7 @@ impl Host for HostState {
             let Some((_, hit)) = found else {
                 return Ok(Ok(None));
             };
-            let (serialised, score) = (hit_within(&hit, room), hit.score);
+            let (serialised, score) = (hit_within(&hit, room, s.config.max_json_depth), hit.score);
             Ok(s.returned_hit(serialised, score).map(Some))
         })
     }
@@ -1150,14 +1290,14 @@ impl HostState {
     /// uses the budget up ([`Self::returned`]).
     fn returned_hit(
         &mut self,
-        hit: Result<(String, String), usize>,
+        hit: Result<(String, String), Stop>,
         score: f32,
     ) -> Result<Loaded, WitError> {
         let (description, serialised) = match hit {
             Ok((description, value)) => (description, Ok(value)),
-            Err(written) => (String::new(), Err(written)),
+            Err(stop) => (String::new(), Err(stop)),
         };
-        let value = self.returned(serialised)?;
+        let value = self.returned_value(serialised)?;
         // Fits: `hit_within` serialised the value within the room left by the description.
         self.charge_returned(description.len())?;
         Ok(Loaded {
@@ -1165,6 +1305,20 @@ impl HostState {
             value,
             score,
         })
+    }
+
+    /// A borrowed value from [`value_within`] or [`layer_within`], charged like
+    /// [`Self::returned`]. Nested past `max_json_depth` it is `limit` without using the budget up
+    /// (D51): nothing was serialised.
+    fn returned_value(&mut self, serialised: Result<String, Stop>) -> Result<String, WitError> {
+        match serialised {
+            Ok(text) => self.returned(Ok(text)),
+            Err(Stop::Written(n)) => self.returned(Err(n)),
+            Err(Stop::Deep(level)) => Err(WitError::Limit(format!(
+                "the value is nested at least {level} deep, limit is {}",
+                self.config.max_json_depth
+            ))),
+        }
     }
 }
 
@@ -1204,7 +1358,7 @@ impl HostOutputs for HostState {
             else {
                 return Ok(Ok(None));
             };
-            let (serialised, score) = (hit_within(&hit, room), hit.score);
+            let (serialised, score) = (hit_within(&hit, room, s.config.max_json_depth), hit.score);
             Ok(s.returned_hit(serialised, score).map(Some))
         })
     }
@@ -1224,16 +1378,16 @@ impl HostOutputs for HostState {
             {
                 return Ok(Err(e));
             }
-            let room = s.returned_room();
+            let (room, depth) = (s.returned_room(), s.config.max_json_depth);
             let Some(serialised) = s
                 .outputs_slot(&self_)?
                 .layer
                 .get_exact(&description)
-                .map(|v| json_within(v, room))
+                .map(|v| value_within(v, room, depth))
             else {
                 return Ok(Ok(None));
             };
-            Ok(s.returned(serialised).map(Some))
+            Ok(s.returned_value(serialised).map(Some))
         })
     }
 
@@ -1244,9 +1398,9 @@ impl HostOutputs for HostState {
         self_: Resource<OutputsRep>,
     ) -> wasmtime::Result<Result<String, WitError>> {
         self.timed(|s| {
-            let room = s.returned_room();
-            let serialised = entries_json_within(s.outputs_slot(&self_)?.layer.iter(), room);
-            Ok(s.returned(serialised))
+            let (room, depth) = (s.returned_room(), s.config.max_json_depth);
+            let serialised = layer_within(&s.outputs_slot(&self_)?.layer, room, depth);
+            Ok(s.returned_value(serialised))
         })
     }
 

@@ -92,7 +92,9 @@ pub struct HostConfig {
     pub do_min_score: f32,
     /// Most embedder calls the guest's imports may cause per invocation (D29 addition, default
     /// 4096, **uncalibrated** for the real embedder, whose cost per call is not measured): each
-    /// `load` query and each `store` of a new description. Host time is excluded from the
+    /// `load` query, each `store` of a new description, each `do` resolve and payload key, and
+    /// (D51) each key of the entry payload, charged when the invocation starts. Host time is
+    /// excluded from the
     /// guest-time budget, so this bounds the host CPU a guest can make the embedder spend. Over
     /// it, the guest gets `host-error::limit`.
     pub max_embed_calls: usize,
@@ -149,7 +151,8 @@ pub struct HostConfig {
     /// Most bytes of text handed to the embedder per invocation, summed over the whole `do`
     /// tree (D29 addition, default 16 MiB, **uncalibrated** for the real embedder):
     /// `load` and `outputs.load`
-    /// queries, newly stored descriptions, `do` descriptions and payload keys, charged before
+    /// queries, newly stored descriptions, `do` descriptions and payload keys, and the entry
+    /// payload's keys (D51), charged before
     /// embedding. Over it, the guest gets `host-error::limit`.
     pub max_embed_bytes: usize,
     /// Whether `convert` reads a percentage as a fraction, `"50%"` → 0.5 (default `true`), or

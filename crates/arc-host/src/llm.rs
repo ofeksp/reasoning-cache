@@ -31,13 +31,14 @@
 //! to completion (the runtime has shut down, or it has no timer), the guest gets a fixed `llm`
 //! error, never a panic.
 //!
-//! Calling a primitive on a runtime worker thread (inside a task) is misuse. When the handle
-//! belongs to that worker's own runtime, the request task lands in the worker's non-stealable
-//! LIFO slot, so it never runs: the call blocks the worker for `call_timeout` + [`CALL_GRACE`]
-//! and then returns `llm("timed out")`, and nothing is sent. That claim holds **only** for the
-//! calling thread's own runtime: called from a worker of another runtime, the request is
-//! spawned on the handle's runtime and may run and be sent (D51). Calling from
-//! `Runtime::block_on`'s own thread works (it is not a worker).
+//! Calling a primitive on a runtime worker thread (inside a task) is misuse: it blocks that
+//! worker for up to `call_timeout` + [`CALL_GRACE`], and whether the request is sent is not
+//! guaranteed either way (D51). Spawned from a worker of the handle's own runtime, the request
+//! task goes to that worker's LIFO slot; whether another worker can take it depends on tokio's
+//! scheduling, so the call may time out with nothing sent (as in the single-worker test setup)
+//! or may run and send the request. Called from a worker of another runtime, the request runs
+//! on the handle's runtime and may be sent. Calling from `Runtime::block_on`'s own thread works
+//! (it is not a worker).
 
 use std::fmt;
 use std::num::NonZeroU32;
@@ -315,8 +316,8 @@ impl LlmPrimitives {
 }
 
 /// The user turn of `extract` and `smart-convert` (M3-triage M6, D51): the inputs as one JSON
-/// object, with `<`, `>` and `&` written as `<`, `>` and `&`, so no input can
-/// close or open a markup section. Outside strings the JSON has none of them, so the text stays
+/// object, with `<`, `>` and `&` written as the JSON escapes `\u003c`, `\u003e` and `\u0026`, so
+/// no input can close or open a markup section. Outside strings the JSON has none of them, so the text stays
 /// valid JSON that parses back to the inputs.
 fn data_object<const N: usize>(fields: [(&str, Value); N]) -> Result<String, PrimitiveError> {
     let object: serde_json::Map<String, Value> =
@@ -347,12 +348,24 @@ pub(crate) fn map_error(error: &LlmError) -> PrimitiveError {
     }
 }
 
+impl LlmPrimitives {
+    /// Refuses, before copying or escaping anything, when `system` plus `raw` input bytes
+    /// already pass `max_prompt_bytes`: the escaped user turn is never shorter (D51).
+    fn raw_fits(&self, system: &str, raw: usize) -> Result<(), PrimitiveError> {
+        if system.len().saturating_add(raw) > self.config.max_prompt_bytes {
+            return Err(llm("prompt too large"));
+        }
+        Ok(())
+    }
+}
+
 impl Primitives for LlmPrimitives {
     fn lm(&self, prompt: &str) -> Result<String, PrimitiveError> {
         self.call(self.config.lm, None, prompt.to_owned())
     }
 
     fn extract(&self, text: &str, description: &str) -> Result<String, PrimitiveError> {
+        self.raw_fits(EXTRACT_PROMPT, text.len().saturating_add(description.len()))?;
         let data = data_object([
             ("text", Value::from(text)),
             ("description", description.into()),
@@ -365,6 +378,10 @@ impl Primitives for LlmPrimitives {
         value: &Value,
         target: &str,
     ) -> Result<String, PrimitiveError> {
+        let room = self.config.max_prompt_bytes;
+        let value_len = crate::imports::min_json_len(value, 1, room, usize::MAX)
+            .map_err(|_| llm("prompt too large"))?;
+        self.raw_fits(SMART_CONVERT_PROMPT, target.len().saturating_add(value_len))?;
         let data = data_object([("target", Value::from(target)), ("value", value.clone())])?;
         self.call(self.config.smart_convert, Some(SMART_CONVERT_PROMPT), data)
     }

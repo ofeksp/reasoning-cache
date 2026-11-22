@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use arc_core::{Context, ContextError, Layer, Outputs, Value};
+use arc_core::{Context, ContextError, Layer, Outputs};
 use wasmtime::component::types::ComponentItem;
 use wasmtime::component::{HasSelf, Linker, ResourceType};
 use wasmtime::{Engine, Store, Trap, UpdateDeadline};
@@ -27,7 +27,7 @@ use crate::error::cap_name;
 use crate::imports::TestHooks;
 use crate::imports::{
     Abort, ENTRY_FUNCTION, GuestTimeout, HostFault, HostState, LimitExceeded, NarrationEntry,
-    WasiStubCalled, entries_json_within, truncate_text,
+    TooBig, WasiStubCalled, entries_min_len, payload_json_len, truncate_text,
 };
 use crate::module::{HOST_INTERFACE, import_allowed};
 use crate::{
@@ -83,9 +83,10 @@ pub struct InvocationStats {
     pub returned_bytes: usize,
     /// JSON bytes handed to the parser (`max_parsed_json_bytes`).
     pub parsed_json_bytes: usize,
-    /// Embedder calls caused by imports (`max_embed_calls`).
+    /// Embedder calls caused by imports, plus the entry payload's keys (`max_embed_calls`, D51).
     pub embed_calls: usize,
-    /// Bytes of text handed to the embedder by imports (`max_embed_bytes`).
+    /// Bytes of text handed to the embedder by imports, plus the entry payload's keys
+    /// (`max_embed_bytes`, D51).
     pub embed_bytes: usize,
     /// Bytes of import arguments (`max_import_arg_bytes`).
     pub import_arg_bytes: usize,
@@ -224,8 +225,9 @@ impl Executor {
     /// not a guest, asked for it), then as [`Executor::invoke_named`].
     ///
     /// # Errors
-    /// [`ExecError::DescriptionTooLong`] (checked before embedding) and
-    /// [`ExecError::RegistryThreshold`] are caller errors found before anything runs;
+    /// [`ExecError::DescriptionTooLong`], [`ExecError::RegistryThreshold`],
+    /// [`ExecError::EmbeddingMemory`] and [`ExecError::EntryPayload`] are caller errors found
+    /// before anything is embedded or run;
     /// [`ExecError::NotFound`] if nothing scores at least `HostConfig::do_min_score` (within
     /// `arc_core::SCORE_TOLERANCE`, D49);
     /// [`ExecError::Host`] if embedding the description fails; otherwise as
@@ -239,6 +241,9 @@ impl Executor {
     ) -> Result<Invocation, ExecError> {
         self.check_description(description)?;
         self.check_registry(registry)?;
+        // Before resolving, so a refused payload costs no embedder call (D51);
+        // `invoke_named` repeats this cheap, bounded check.
+        self.admit(ctx, payload)?;
         let resolved = registry
             .resolve(description)
             .map_err(|e| ExecError::Host(e.to_string()))?
@@ -379,9 +384,13 @@ impl Executor {
     fn admit(&self, ctx: &Context, payload: &Outputs) -> Result<(usize, usize), ExecError> {
         let c = self.config();
         let (dim, max_embed_calls) = (ctx.embedder().dim(), c.max_embed_calls);
-        let bytes = dim.saturating_mul(max_embed_calls).saturating_mul(4);
-        if bytes > c.max_embedding_memory_bytes {
-            let max = c.max_embedding_memory_bytes;
+        // An overflow is over any cap.
+        let product = dim
+            .checked_mul(max_embed_calls)
+            .and_then(|n| n.checked_mul(4));
+        let max = c.max_embedding_memory_bytes;
+        if product.is_none_or(|bytes| bytes > max) {
+            let bytes = product.unwrap_or(usize::MAX);
             return Err(ExecError::EmbeddingMemory {
                 dim,
                 max_embed_calls,
@@ -390,14 +399,16 @@ impl Executor {
             });
         }
         let refuse = |limit, size, max| Err(ExecError::EntryPayload { limit, size, max });
-        payload_shape(payload, c.max_json_depth, c.max_json_bytes)?;
+        // Iterative pre-pass first (depth, and a lower bound on the JSON length), so neither a
+        // deeply nested nor a huge payload reaches the recursive serialiser.
         let entries = payload.iter().map(|(k, v)| (k.as_str(), v));
-        if entries_json_within(entries, c.max_json_bytes).is_err() {
-            return refuse(
-                "max_json_bytes",
-                c.max_json_bytes.saturating_add(1),
-                c.max_json_bytes,
-            );
+        match entries_min_len(entries, c.max_json_bytes, c.max_json_depth) {
+            Err(TooBig::Deep(level)) => return refuse("max_json_depth", level, c.max_json_depth),
+            Err(TooBig::Long(n)) => return refuse("max_json_bytes", n, c.max_json_bytes),
+            Ok(_) => {}
+        }
+        if let Err(n) = payload_json_len(payload, c.max_json_bytes) {
+            return refuse("max_json_bytes", n, c.max_json_bytes);
         }
         if let Some(len) = payload
             .keys()
@@ -434,39 +445,6 @@ impl Executor {
             Err(ExecError::RegistryThreshold)
         }
     }
-}
-
-/// Refuses an entry payload nested deeper than `max_depth` (the object is level 1, as `do`
-/// counts JSON text) or holding more than `max_values` values, which cannot fit in that many
-/// JSON bytes (each takes at least one). Iterative and never descends past `max_depth`, so a
-/// value nested far deeper than `serde_json`'s own limit is refused without recursion (D51).
-fn payload_shape(payload: &Outputs, max_depth: usize, max_values: usize) -> Result<(), ExecError> {
-    let refuse = |limit, size, max| Err(ExecError::EntryPayload { limit, size, max });
-    let mut values = payload.len();
-    if values > max_values {
-        return refuse("max_json_bytes", values, max_values);
-    }
-    let mut stack: Vec<(&Value, usize)> = payload.values().map(|v| (v, 2)).collect();
-    while let Some((value, level)) = stack.pop() {
-        let len = match value {
-            Value::Array(items) => items.len(),
-            Value::Object(map) => map.len(),
-            _ => continue,
-        };
-        if level > max_depth {
-            return refuse("max_json_depth", level, max_depth);
-        }
-        values = values.saturating_add(len);
-        if values > max_values {
-            return refuse("max_json_bytes", values, max_values);
-        }
-        match value {
-            Value::Array(items) => stack.extend(items.iter().map(|v| (v, level + 1))),
-            Value::Object(map) => stack.extend(map.values().map(|v| (v, level + 1))),
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 impl Drop for Executor {

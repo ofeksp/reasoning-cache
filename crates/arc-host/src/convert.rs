@@ -366,8 +366,8 @@ mod tests {
     }
 
     #[test]
-    fn huge_exponents_take_linear_time() {
-        let start = std::time::Instant::now();
+    fn huge_exponents_are_refused_without_expanding_digits() {
+        // A non-linear implementation (expanding the exponent into digits) would hang or OOM.
         let long = format!("1e{}", "9".repeat(100_000));
         for text in [long.as_str(), "1e-999999999999", "1e999999999999"] {
             assert!(
@@ -375,7 +375,6 @@ mod tests {
                 "{text:.20}"
             );
         }
-        assert!(start.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]

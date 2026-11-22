@@ -95,6 +95,10 @@ fn paid_with(
 fn user_text(req: &MessagesRequest) -> String {
     let v = serde_json::to_value(&req.messages).unwrap();
     assert_eq!(v.as_array().unwrap().len(), 1, "{v}");
+    // One user message with exactly one text block (M4/13 G1).
+    assert_eq!(v[0]["role"], "user", "{v}");
+    assert_eq!(v[0]["content"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v[0]["content"][0]["type"], "text", "{v}");
     v[0]["content"][0]["text"].as_str().unwrap().to_owned()
 }
 
@@ -927,4 +931,24 @@ fn llm_meter_failed_call_settles_none_and_timeout_drops_the_ticket() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(*log.lock().unwrap(), ["reserve 2048", "dropped"]);
+}
+
+#[test]
+fn adapter_refuses_oversized_raw_inputs_before_escaping() {
+    // M4/13 round 1: system text plus the raw inputs already over the cap is refused before
+    // the inputs are copied or escaped; within the raw bound the escaped text still decides.
+    let rt = runtime();
+    let fake = Arc::new(FakeTransport::new());
+    let p = free(&rt, &fake, LlmPrimitivesConfig::default());
+    let cap = p.config().max_prompt_bytes;
+    let big = "<".repeat(cap);
+    assert_eq!(llm_msg(p.extract(&big, "d")), "prompt too large");
+    assert_eq!(
+        llm_msg(p.smart_convert_fallback(&json!([big]), "integer")),
+        "prompt too large"
+    );
+    // Raw bytes fit, escaped (6 bytes per `<`) they do not.
+    let raw = "<".repeat((cap - crate::EXTRACT_PROMPT.len()) / 2);
+    assert_eq!(llm_msg(p.extract(&raw, "")), "prompt too large");
+    assert_eq!(fake.calls(), 0);
 }
