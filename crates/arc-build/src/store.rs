@@ -193,7 +193,7 @@ pub enum StoreError {
     NoStateDir,
     /// The OS random source failed while creating the key.
     #[error("cache store: no randomness for the store key: {0}")]
-    Random(getrandom::Error),
+    Random(#[source] std::io::Error),
     /// The manifest or a component is over its cap (checked on the handle and by the read;
     /// a manifest over the cap is also refused at save).
     #[error("cache store {}: {size} bytes, over the cap of {max}", path.display())]
@@ -436,14 +436,8 @@ impl CacheStore {
             let (path, max) = (dir.path.join(MANIFEST_FILE), self.max_manifest_bytes);
             return Err(StoreError::TooLarge { path, size, max });
         }
-        let mut tmp = tempfile::NamedTempFile::new_in(&dir.path).map_err(io_at(&dir.path))?;
-        (tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600)))
-        .and_then(|()| tmp.write_all(&bytes))
-        .and_then(|()| tmp.as_file().sync_all())
-        .map_err(io_at(tmp.path()))?;
         let dest = dir.path.join(MANIFEST_FILE);
-        tmp.persist(&dest).map_err(|e| io_at(&dest)(e.error))?;
+        (private_temp(&dir.path, &bytes)?.persist(&dest)).map_err(|e| io_at(&dest)(e.error))?;
         Ok(())
     }
 
@@ -746,19 +740,29 @@ fn clip(text: &str) -> String {
 }
 
 /// Why a file or directory is not private to this user (`forbidden`: the mode bits it must
-/// not have), if it is not.
+/// not have), if it is not: a forbidden group/world write bit is `Writable`, any other
+/// forbidden bit `Exposed`.
 fn owner_mode_problem(meta: &fs::Metadata, forbidden: u32) -> Option<FileProblem> {
+    let bad = meta.mode() & forbidden;
     if meta.uid() != rustix::process::geteuid().as_raw() {
         Some(FileProblem::Foreign)
-    } else if meta.mode() & forbidden != 0 {
-        Some(if forbidden == 0o022 {
-            FileProblem::Writable
-        } else {
-            FileProblem::Exposed
-        })
+    } else if bad & 0o022 != 0 {
+        Some(FileProblem::Writable)
     } else {
-        None
+        (bad != 0).then_some(FileProblem::Exposed)
     }
+}
+
+/// A temp file in `dir` holding `bytes`, `0600` whatever the umask, synced; the caller
+/// persists it (D45 b, c).
+fn private_temp(dir: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile, StoreError> {
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(io_at(dir))?;
+    (tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600)))
+    .and_then(|()| tmp.write_all(bytes))
+    .and_then(|()| tmp.as_file().sync_all())
+    .map_err(io_at(tmp.path()))?;
+    Ok(tmp)
 }
 
 /// Opens `name` in `dir` once, without following a symlink (and without blocking on a FIFO),

@@ -8,6 +8,10 @@ license.workspace = true
 publish.workspace = true
 repository.workspace = true
 
+[features]
+# `StoreKey::at`: a store key at an explicit path, for other crates' tests (D45 c).
+test-support = []
+
 [dependencies]
 arc-core.workspace = true
 arc-embed.workspace = true

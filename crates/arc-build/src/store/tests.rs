@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::implement::tests::{
     ADD_AGAIN, ADD_DESC, ADD_RS, ENTRY_RS, FRACTION, MORNING, MULTIPLY_DESC, MULTIPLY_RS, PASS,
-    ROOT_DESC, TRANSCRIPT, analysis, builder_with, built, judge_with,
+    ROOT_DESC, TRANSCRIPT, analysis, builder_with, judge_with, shared_component,
 };
 use crate::implement::{HostEnv, run_function};
 use crate::phases::tests::{private_tempdir, script};
@@ -132,13 +132,16 @@ fn library_in(
     let mut library = FunctionLibrary::new(Arc::clone(embedder), exec.config()).unwrap();
     let mut modules: BTreeMap<&str, Arc<CacheModule>> = BTreeMap::new();
     for (desc, source) in FUNCTIONS {
-        let (shared, module) = built(exec, source);
-        let module = Arc::clone(modules.entry(source).or_insert(module));
+        // Copy first, then compile what is in the store, so module and file always agree.
         let dest = dir.join(component_name(source));
         if !dest.exists() {
-            fs::copy(&shared, &dest).unwrap();
+            fs::copy(shared_component(source), &dest).unwrap();
             fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)).unwrap();
         }
+        let module = Arc::clone(modules.entry(source).or_insert_with(|| {
+            let bytes = fs::read(&dest).unwrap();
+            Arc::new(CacheModule::compile(exec.engine(), &bytes).unwrap())
+        }));
         let planned = plan.functions.iter().find(|f| f.description == desc);
         let mut entry = LibraryEntry {
             source: source.to_owned(),
@@ -1032,6 +1035,7 @@ async fn load_rechecks_entry_parameters() {
     let saved = fs::read(f.manifest_path()).unwrap();
     type Edit = Box<dyn Fn(&mut Value)>;
     let long = "x".repeat(f.config.max_text_bytes + 1);
+    let query_cap = f.config.max_query_bytes;
     let cases: Vec<(&str, Edit)> = vec![
         (
             "no slots",
@@ -1077,6 +1081,10 @@ async fn load_rechecks_entry_parameters() {
         (
             "blank query",
             Box::new(|m| m["entry_points"][0]["query"] = json!("  ")),
+        ),
+        (
+            "query over the cap",
+            Box::new(move |m| m["entry_points"][0]["query"] = json!("q".repeat(query_cap + 1))),
         ),
     ];
     for (case, change) in cases {
@@ -1161,9 +1169,13 @@ fn key_file_is_private_and_checked() {
         Err(StoreError::UnsafeFile { problem: p, .. }) => assert_eq!(p, problem),
         other => panic!("expected UnsafeFile({problem}), got {other:?}"),
     };
-    for mode in [0o640, 0o604, 0o620, 0o602, 0o610] {
+    for mode in [0o640, 0o604, 0o610] {
         fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
         refused(FileProblem::Exposed);
+    }
+    for mode in [0o620, 0o602] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        refused(FileProblem::Writable);
     }
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     fs::write(&path, [0u8; 31]).unwrap();

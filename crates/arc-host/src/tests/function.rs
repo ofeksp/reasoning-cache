@@ -1221,3 +1221,58 @@ fn component_mode_is_private_under_umask_zero() {
     .unwrap();
     assert_eq!(mode_of(&built.path), 0o600);
 }
+
+/// Returns cargo's output as a symlink to a real file, or as a FIFO (names unique to these
+/// tests: the shared target directory may hold other fakes).
+enum OddWasm {
+    Link,
+    Fifo,
+}
+
+impl Builder for OddWasm {
+    fn build(&self, job: &BuildJob<'_>) -> Result<PathBuf, HostError> {
+        let out = job.target_dir.join(match self {
+            Self::Link => "odd-wasm-link.wasm",
+            Self::Fifo => "odd-wasm-fifo.wasm",
+        });
+        let _ = std::fs::remove_file(&out);
+        match self {
+            Self::Link => {
+                let real = job.target_dir.join("odd-wasm-real.wasm");
+                std::fs::write(&real, b"BYTES").unwrap();
+                std::os::unix::fs::symlink(&real, &out).unwrap();
+            }
+            Self::Fifo => {
+                let made = std::process::Command::new("mkfifo")
+                    .arg(&out)
+                    .status()
+                    .unwrap();
+                assert!(made.success());
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// D45 f (security LOW-2): cargo's output is opened without following a symlink and must be a
+/// regular file; nothing is written to the cache.
+#[test]
+fn read_wasm_refuses_symlinked_or_fifo_output() {
+    for builder in [OddWasm::Link, OddWasm::Fifo] {
+        let dir = private_tempdir();
+        let cache = dir.path().join("cache");
+        let r = build_component_with(
+            echo_source(),
+            &SourceGate::default(),
+            &cache,
+            &config(&cache),
+            &builder,
+        );
+        match (&builder, r) {
+            (OddWasm::Link, Err(HostError::Io { .. }))
+            | (OddWasm::Fifo, Err(HostError::MissingArtifact(_))) => {}
+            (_, other) => panic!("expected a refusal, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+    }
+}

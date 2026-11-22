@@ -156,7 +156,20 @@ fn memo_build(
     gate.check(source).map_err(HostError::SourceRejected)?;
     let shared = wasm_path(&cache_dir(), source);
     if !shared.is_file() {
-        build_component(source, gate, &cache_dir(), config)?;
+        // Guest builds are not byte-reproducible: build into a private directory and link the
+        // result in without replacing, so the first build wins and the shared bytes never
+        // change once they exist (concurrent test processes may build the same source).
+        let mut parent = std::fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(parent.recursive(true), 0o700);
+        parent.create(cache_dir()).unwrap();
+        let mut fresh = tempfile::Builder::new();
+        fresh.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        let fresh = fresh.prefix(".build-").tempdir_in(cache_dir()).unwrap();
+        let built = build_component(source, gate, fresh.path(), config)?;
+        match std::fs::hard_link(&built.path, &shared) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => panic!("{e}"),
+            _ => {}
+        }
     }
     let dest = wasm_path(cache, source);
     if !dest.exists() {
@@ -183,6 +196,18 @@ fn no_build(
     _: &FunctionBuildConfig,
 ) -> Result<BuiltComponent, HostError> {
     panic!("nothing may be built")
+}
+
+/// The shared, never-replaced component of `source` (built once per build key).
+pub(crate) fn shared_component(source: &str) -> PathBuf {
+    memo_build(
+        source,
+        &SourceGate::default(),
+        &cache_dir(),
+        &build_config(),
+    )
+    .unwrap()
+    .path
 }
 
 pub(crate) fn built(exec: &Executor, source: &str) -> (PathBuf, Arc<CacheModule>) {

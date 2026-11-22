@@ -1,14 +1,14 @@
 //! The per-user key that signs cache store manifests (D45 c).
 
 use std::fs;
-use std::io::{Read as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-use std::path::{Path, PathBuf};
+use std::io::Read as _;
+use std::os::unix::fs::DirBuilderExt as _;
+use std::path::Path;
 
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use sha2::Sha256;
 
-use super::{FileProblem, StoreError, io_at, open_dir, open_in};
+use super::{FileProblem, StoreError, io_at, open_dir, open_in, parse_digest, private_temp};
 
 /// The key file's name in its directory.
 const KEY_FILE: &str = "store.key";
@@ -29,7 +29,8 @@ impl std::fmt::Debug for StoreKey {
 impl StoreKey {
     /// This user's key at `<state dir>/reasoning-cache/store.key` (the D18 ledger's directory:
     /// `$XDG_STATE_HOME` or `~/.local/state` on Linux, `~/Library/Application Support` on
-    /// macOS), created on first use. There is no override.
+    /// macOS), created on first use. There is no override in production; tests use
+    /// [`StoreKey::at`] (feature `test-support` for other crates' tests).
     ///
     /// # Errors
     /// [`StoreError::NoStateDir`]; the key directory or file is unsafe ([`StoreError::UnsafeDir`],
@@ -38,16 +39,26 @@ impl StoreKey {
         let dir = dirs::state_dir()
             .or_else(dirs::data_dir)
             .ok_or(StoreError::NoStateDir)?;
-        Self::at(&dir.join("reasoning-cache").join(KEY_FILE))
+        Self::load_or_create(&dir.join("reasoning-cache").join(KEY_FILE))
     }
 
-    /// The key at `path` (tests give their own). Its directory is created `0700` (and missing
+    /// The key at `path` instead of the user's (tests only: this crate's, and other crates'
+    /// through the `test-support` feature, so their tests never write the real key).
+    ///
+    /// # Errors
+    /// As [`StoreKey::user`], without `NoStateDir`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn at(path: &Path) -> Result<Self, StoreError> {
+        Self::load_or_create(path)
+    }
+
+    /// The key at `path`. Its directory is created `0700` (and missing
     /// ancestors) and must pass the store directory's checks. A missing key file is created
     /// with 32 random bytes, `0600`, complete before it becomes visible (temp file + link that
     /// never replaces); if another process created it first, that one is read. The file must be
     /// a regular file (not a symlink), owned by this user, without any group or world bits, and
     /// exactly 32 bytes.
-    pub(crate) fn at(path: &Path) -> Result<Self, StoreError> {
+    fn load_or_create(path: &Path) -> Result<Self, StoreError> {
         let name = path.file_name().and_then(|n| n.to_str());
         let (Some(parent), Some(name)) = (path.parent(), name) else {
             return Err(io_at(path)(std::io::ErrorKind::InvalidInput.into()));
@@ -110,14 +121,10 @@ impl StoreKey {
         let (line, rest) = file.split_at(newline);
         let body = rest.get(1..).ok_or(StoreError::NotSigned)?;
         let hex_tag = line.strip_prefix(MAC_LABEL).ok_or(StoreError::NotSigned)?;
-        let mut tag = [0u8; 32];
-        let lower = hex_tag
-            .iter()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-        if !lower || hex::decode_to_slice(hex_tag, &mut tag).is_err() {
-            return Err(StoreError::NotSigned);
-        }
-        let ok = self.mac(body).verify_slice(&tag).is_ok();
+        let tag = (std::str::from_utf8(hex_tag).ok())
+            .and_then(parse_digest)
+            .ok_or(StoreError::NotSigned)?;
+        let ok = self.mac(body).verify_slice(&tag.0).is_ok();
         ok.then_some(body).ok_or(StoreError::BadSignature)
     }
 }
@@ -125,15 +132,9 @@ impl StoreKey {
 /// Writes 32 random bytes to `<dir>/<name>`, `0600`, unless it exists (then nothing).
 fn create(dir: &Path, name: &str) -> Result<(), StoreError> {
     let mut key = [0u8; 32];
-    getrandom::fill(&mut key).map_err(StoreError::Random)?;
-    let dest: PathBuf = dir.join(name);
-    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(io_at(dir))?;
-    (tmp.as_file()
-        .set_permissions(fs::Permissions::from_mode(0o600)))
-    .and_then(|()| tmp.write_all(&key))
-    .and_then(|()| tmp.as_file().sync_all())
-    .map_err(io_at(tmp.path()))?;
-    match tmp.persist_noclobber(&dest) {
+    getrandom::fill(&mut key).map_err(|e| StoreError::Random(std::io::Error::other(e)))?;
+    let dest = dir.join(name);
+    match private_temp(dir, &key)?.persist_noclobber(&dest) {
         Ok(_) => Ok(()),
         Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(io_at(&dest)(e.error)),

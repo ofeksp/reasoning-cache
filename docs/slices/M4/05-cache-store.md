@@ -51,6 +51,13 @@ integrity: those are decision **D45** (proposed; the implementer adds the row to
   compare digests (needs reproducible builds and the toolchain at load, about 8 s cold per
   function, D40); (C) a MAC over the manifest with a key outside the store. Say why A suffices for
   M4 and which later milestone would revisit it (serving caches built by another user).
+  **Amended in review (PR #86, round 1, lead's decision):** the security review showed that A
+  does not meet M3-end entry condition 1 (owner/mode shows who wrote or copied a store, not who
+  built it; a swapped component with a re-pinned digest loaded). The manifest is now signed with
+  HMAC-SHA256 under a per-user key outside the store (alternative C), verified before parsing;
+  only stores this user's `save` signed load. B stays the option for caches built by another
+  user. The slice grew to about 768 production lines (lead-approved; the split was rejected
+  because neither half fit the budget). D45 records the details.
 - **(d) Re-registration.** Loading builds a fresh `FunctionLibrary` and `EntryPoints` with the
   caller's embedder (re-embedding every description and key) and thresholds; descriptions that
   shared one module (D41 c reuse aliases, D13 many → one) share one compiled module again. Loaded
