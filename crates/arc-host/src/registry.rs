@@ -46,7 +46,8 @@ impl FunctionRegistry {
         self.inner.register(description, module)
     }
 
-    /// The best match for `query` scoring at least [`HostConfig::do_min_score`], else `None`
+    /// The best match for `query` scoring at least [`HostConfig::do_min_score`] within
+    /// `arc_core::SCORE_TOLERANCE` (D49), else `None`
     /// (§2.1; D13). Embeds `query` once unless the registry is empty.
     ///
     /// # Errors

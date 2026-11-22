@@ -6,7 +6,7 @@ implementer or reviewer.
 
 ## Commands
 - Gates (single source of truth, see `docs/ORCHESTRATION.md#gates`):
-  - `scripts/gate fast`: fmt, clippy `-D warnings`, unused deps
+  - `scripts/gate fast`: fmt, clippy `-D warnings`, unused deps, Linux cross-clippy on macOS (needs `zig`)
   - `scripts/gate test`: fast + tests + doctests. **Run before saying you're done.** A pass
     stamps the tree, so the pre-push hook doesn't re-run it on the same tree.
   - `scripts/gate full`: test + e2e (replayed) + cargo-deny + secret scan + release build
