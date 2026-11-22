@@ -4,6 +4,9 @@
 # checks the pass stamp; the pre-push hook still skips on a stamp and otherwise queues for a slot.
 # Run: scripts/tests/gate-hook.test.sh
 set -euo pipefail
+# Under a git hook git exports GIT_DIR etc.; clear them so the throwaway repos below are the ones
+# git acts on, never the real repository (A14).
+unset $(git rev-parse --local-env-vars)
 here="$(cd "$(dirname "$0")" && pwd)"
 t="$(cd "$(mktemp -d)" && pwd -P)"
 pids=()

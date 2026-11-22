@@ -4,6 +4,9 @@
 # scripts/gate driven by STUB_MODE; PR 7 carries the real scripts/gate with a stub cargo.
 # Run: scripts/tests/gate-pr-lock.test.sh
 set -euo pipefail
+# Under a git hook git exports GIT_DIR etc.; clear them so the throwaway repos below are the ones
+# git acts on, never the real repository (A14).
+unset $(git rev-parse --local-env-vars)
 here="$(cd "$(dirname "$0")" && pwd)"
 gate_pr="$here/../gate-pr"
 t="$(cd "$(mktemp -d)" && pwd -P)"

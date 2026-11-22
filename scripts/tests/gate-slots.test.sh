@@ -4,6 +4,9 @@
 # own HOME, so no real build runs and no stamp lands in a real target.
 # Run: scripts/tests/gate-slots.test.sh
 set -euo pipefail
+# Under a git hook git exports GIT_DIR etc.; clear them so the throwaway repos below are the ones
+# git acts on, never the real repository (A14).
+unset $(git rev-parse --local-env-vars)
 here="$(cd "$(dirname "$0")" && pwd)"
 t="$(cd "$(mktemp -d)" && pwd -P)"
 pids=()
