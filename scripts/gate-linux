@@ -4,7 +4,11 @@
 # Gates). The VM is aarch64 while CI is x86_64: an arch-specific difference can still slip
 # through.
 #
-# Usage: scripts/gate-linux [<ref>] [fast|test|full]   (defaults: HEAD, test; `live` is refused)
+# Usage: scripts/gate-linux [<ref>] [linux|fast|test|full]   (defaults: HEAD, linux; `live` is
+#        refused). `linux` builds and tests only the crates with Linux-only code (`linux_crates`
+#        in scripts/gate), much lighter than `test`; the rest of the workspace is covered by the
+#        macOS gate and its Linux cross-check. Use `test` when Linux behaviour can differ outside
+#        those crates.
 #   LIMA_INSTANCE=<name>        Lima instance (default: ebpf)
 #   GATE_LINUX_CHECKOUT=<dir>   checkout on the guest's native disk (default:
 #                               ~/src/reasoning-cache; never a virtiofs/9p/fuse mount, never the
@@ -14,12 +18,16 @@
 #                               (it is marked, and later runs reuse it without this)
 #   GATE_LINUX_UMASK=<octal>    umask the gate runs under (default: 022; 002 is Ubuntu's default)
 #   GATE_LINUX_LOCK_WAIT=<s>    how long to wait for another run's lock (default: 1800; then FAIL)
+#   GATE_LINUX_MIN_FREE_GB=<n>  free-disk floor in GB for the guest's gate, passed to it as
+#                               GATE_MIN_FREE_GB (default: 5; the host's GATE_MIN_FREE_GB is not
+#                               used: the guest disk is small and its target/ is always warm)
 #
 # What it does: resolves <ref> to a full SHA on the host; bundles that commit (`git bundle`, from a
 # throwaway repository borrowing this one's objects, so no ref is written here); copies the bundle
 # into the guest's /tmp; fetches it into the guest checkout, checks out the SHA detached, removes
 # untracked files (ignored ones such as `target/` stay) and verifies HEAD and a clean tree; runs
-# `scripts/gate <level>` there with the guest's `~/.cargo/env`; and verifies HEAD and the tree
+# `scripts/gate <level>` there with the guest's `~/.cargo/env` and GATE_MIN_FREE_GB set to
+# GATE_LINUX_MIN_FREE_GB; and verifies HEAD and the tree
 # again afterwards (a mismatch is a FAIL). The last line is
 # `gate-linux: PASS|FAIL <level> <full sha> linux/<arch>`; the exit status is the gate's.
 #
@@ -44,15 +52,15 @@ set -euo pipefail
 usage() { sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p;}' "$0"; }
 
 case "${1:-}" in -h|--help) usage; exit 0 ;; esac
-ref=HEAD level=test
-if (( $# == 1 )) && [[ "$1" =~ ^(fast|test|full|live|docs)$ ]]; then
+ref=HEAD level=linux
+if (( $# == 1 )) && [[ "$1" =~ ^(linux|fast|test|full|live|docs)$ ]]; then
   level="$1"
 elif (( $# >= 1 )); then
-  ref="$1" level="${2:-test}"
+  ref="$1" level="${2:-linux}"
 fi
 (( $# <= 2 )) || { usage >&2; exit 64; }
-case "$level" in fast|test|full) ;; *)
-  echo "level must be fast, test or full (never live): $level" >&2; exit 64 ;;
+case "$level" in linux|fast|test|full) ;; *)
+  echo "level must be linux, fast, test or full (never live): $level" >&2; exit 64 ;;
 esac
 
 inst="${LIMA_INSTANCE:-ebpf}"
@@ -61,6 +69,11 @@ mask="${GATE_LINUX_UMASK:-022}"
 lock="~/.cache/gate-linux.lock"
 wait="${GATE_LINUX_LOCK_WAIT:-1800}"
 [[ "$wait" =~ ^[0-9]{1,6}$ ]] || { echo "bad GATE_LINUX_LOCK_WAIT: $wait" >&2; exit 64; }
+# Validated like the host gate's GATE_MIN_FREE_GB (same function).
+# shellcheck source=lib/gate-lib.sh
+. "$(cd "$(dirname "$0")" && pwd)/lib/gate-lib.sh"
+gate_check_uint GATE_LINUX_MIN_FREE_GB 9
+minfree="${GATE_LINUX_MIN_FREE_GB:-5}"
 [[ "$inst" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "bad LIMA_INSTANCE: $inst" >&2; exit 64; }
 [[ "${GATE_LINUX_ADOPT:-0}" =~ ^[01]$ ]] || { echo "GATE_LINUX_ADOPT must be 0 or 1" >&2; exit 64; }
 [[ "$mask" =~ ^0?[0-7]{3}$ ]] || { echo "bad GATE_LINUX_UMASK: $mask" >&2; exit 64; }
@@ -133,12 +146,12 @@ copied=1
 limactl copy "$tmp/gate-linux.bundle" "$inst:$guest_bundle" >/dev/null
 
 # Runs in the guest: $1 sha, $2 level, $3 umask, $4 checkout, $5 bundle, $6 adopt, $7 lock,
-# $8 seconds to wait for the lock.
+# $8 seconds to wait for the lock, $9 the gate's free-disk floor in GB.
 # Its last line is the architecture; its exit status is the gate's (or 80+ for a setup failure).
 # shellcheck disable=SC2016 # expanded by the guest shell
 guest='
 set -uo pipefail
-sha="$1" level="$2" mask="$3" dir="$4" bundle="$5" adopt="$6" lock="$7" wait="$8"
+sha="$1" level="$2" mask="$3" dir="$4" bundle="$5" adopt="$6" lock="$7" wait="$8" minfree="$9"
 fail() { echo "gate-linux: $2" >&2; exit "$1"; }
 case "$dir" in "~/"*) dir="$HOME/${dir#\~/}" ;; esac
 case "$lock" in "~/"*) lock="$HOME/${lock#\~/}" ;; esac
@@ -191,10 +204,10 @@ verify() {
 }
 verify "before the gate" || exit 98
 umask "$mask"
-echo "gate-linux: scripts/gate $level at $sha in $dir, umask $(umask), $(rustc -V)"
+echo "gate-linux: scripts/gate $level at $sha in $dir, umask $(umask), GATE_MIN_FREE_GB=$minfree, $(rustc -V)"
 # fd 9 (the lock) is closed for the gate, so a stray process it leaves behind cannot keep the
 # lock after this shell exits.
-scripts/gate "$level" </dev/null 9>&-
+GATE_MIN_FREE_GB="$minfree" scripts/gate "$level" </dev/null 9>&-
 rc=$?
 verify "after the gate" || rc=99
 echo "arch=$(uname -m)"
@@ -205,7 +218,7 @@ log="$tmp/guest.log"
 echo "gate-linux: $inst, $sha, level $level, umask $mask" >&2
 set +e
 limactl shell --workdir / "$inst" -- bash -c "$guest" gate-linux "$sha" "$level" "$mask" \
-  "$checkout" "$guest_bundle" "${GATE_LINUX_ADOPT:-0}" "$lock" "$wait" 2>&1 | tee "$log"
+  "$checkout" "$guest_bundle" "${GATE_LINUX_ADOPT:-0}" "$lock" "$wait" "$minfree" 2>&1 | tee "$log"
 rc=${PIPESTATUS[0]}
 set -e
 arch="$(sed -n 's/^arch=//p' "$log" | tail -n 1)"
