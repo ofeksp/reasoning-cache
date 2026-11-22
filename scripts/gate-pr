@@ -6,9 +6,17 @@
 # Usage: scripts/gate-pr <n> [full|test|docs] [expected-head-sha]   (default: full; `live` is refused)
 #   expected-head-sha: refuse to run (exit 1) unless the PR head is exactly this SHA (merge-pr)
 #   GATE_PR_TARGET_DIR=<dir>  reuse a cargo target dir across runs (faster; the default is a
-#                             fresh target inside the throwaway worktree, i.e. a cold build)
+#                             fresh target inside the throwaway worktree, i.e. a cold build).
+#                             Runs on one such dir take turns: each holds the lock <dir>.lock from
+#                             before the build until its gate (and every process the gate started)
+#                             is gone; a waiter prints the holder. Lock order: this target lock,
+#                             then the gate's slot (scripts/lib/gate-lib.sh).
 #   GATE_PR_NO_COMMENT=1      print the result but don't post it
+# The gate runs with GATE_NO_STAMP=1: a throwaway worktree has no use for a pass stamp.
 set -euo pipefail
+# shellcheck source=lib/gate-lib.sh
+. "$(cd "$(dirname "$0")" && pwd)/lib/gate-lib.sh"
+gate_validate_env
 
 n="${1:?usage: scripts/gate-pr <n> [full|test|docs]}"
 level="${2:-full}"
@@ -34,16 +42,20 @@ cleanup() { git worktree remove --force "$dir" >/dev/null 2>&1 || rm -rf "$dir";
 trap cleanup EXIT
 git worktree add --quiet --detach "$dir" "$head"
 
+# The target lock (fd 8) is inherited by the gate and everything it starts, and released here as
+# soon as the gate pipeline ends; the comment and the "head moved" check below run after it.
+if [[ -n "${GATE_PR_TARGET_DIR:-}" ]]; then gate_target_lock "$GATE_PR_TARGET_DIR" "$n"; fi
 echo "gate-pr: scripts/gate $level on PR #$n head $head in $dir (log: $log)"
 start=$(date +%s)
 set +e
 if [[ -n "${GATE_PR_TARGET_DIR:-}" ]]; then
-  (cd "$dir" && CARGO_TARGET_DIR="$GATE_PR_TARGET_DIR" scripts/gate "$level") 2>&1 | tee "$log"
+  (cd "$dir" && CARGO_TARGET_DIR="$GATE_PR_TARGET_DIR" GATE_NO_STAMP=1 scripts/gate "$level") 2>&1 | tee "$log"
 else
-  (cd "$dir" && env -u CARGO_TARGET_DIR scripts/gate "$level") 2>&1 | tee "$log"
+  (cd "$dir" && env -u CARGO_TARGET_DIR GATE_NO_STAMP=1 scripts/gate "$level") 2>&1 | tee "$log"
 fi
 status=${PIPESTATUS[0]}
 set -e
+if [[ -n "${GATE_PR_TARGET_DIR:-}" ]]; then exec 8>&-; fi
 mins=$(( ($(date +%s) - start + 59) / 60 ))
 
 result=PASSED

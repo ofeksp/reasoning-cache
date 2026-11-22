@@ -2,7 +2,7 @@
 # Deterministic quality gates. Levels are cumulative:
 #
 #   fast  formatting, clippy (-D warnings), unused deps            ~seconds   pre-commit, any agent, any time
-#   test  fast + unit/integration tests + doctests (no network)    ~a minute  pre-push, implementer done, task done
+#   test  fast + unit/integration tests + doctests (no network)    ~10 min    pre-push, implementer done, task done
 #   full  test + e2e (replayed LLM fixtures) + cargo-deny + secret
 #         scan of full history + release build                     ~minutes   CI, before merge
 #   docs  secret scan of full history only                       ~seconds   CI for PRs that touch only docs
@@ -19,6 +19,15 @@
 # (`scripts/pre-push-gate`) skips `gate test` only when the pushed tree matches it exactly, and
 # never in CI. Local convenience only: `scripts/gate-pr` and CI are the backstop.
 #
+# Gate slots (slice tooling/01, docs/ORCHESTRATION.md#gates): `test`, `full` and `live` hold one
+# of GATE_SLOTS (default 2) machine-wide slots for the whole run, waiting (polling) when all are
+# busy and listing the holders; GATE_SLOT_WAIT=<s> bounds the wait (exit 75 when it runs out).
+# While holding a slot, cargo build jobs, nextest and doctest threads are capped at
+# max(1, ncpu / GATE_SLOTS) unless already set, and the build is refused (exit 1) when the
+# filesystem of the target dir has less than GATE_MIN_FREE_GB (default 30) free. `fast`, `docs`
+# and `--stamp-key` take no slot. With CI set none of this applies. GATE_NO_STAMP=1 (gate-pr)
+# writes no pass stamp. Lock order and the mechanism: scripts/lib/gate-lib.sh.
+#
 # Usage: scripts/gate [fast|test|full|live|docs]   (default: test)
 set -euo pipefail
 
@@ -28,6 +37,9 @@ case "$level" in fast|test|full|live|docs|--stamp-key) ;; *)
 esac
 
 cd "$(git rev-parse --show-toplevel)"
+# shellcheck source=lib/gate-lib.sh
+. scripts/lib/gate-lib.sh
+gate_validate_env
 
 if [[ "$level" == live && "${ARC_LIVE:-}" != "1" ]]; then
   echo "live gate spends real money: set ARC_LIVE=1 to confirm" >&2; exit 2
@@ -108,16 +120,35 @@ if [[ "$level" == docs ]]; then
   step "PASS"; exit 0
 fi
 
-# Internal: print the stamp key of the working tree (used by scripts/pre-push-gate).
+# Internal: print the stamp key of the working tree (used by scripts/lib/gate-lib.sh).
 if [[ "$level" == --stamp-key ]]; then stamp_key; exit; fi
 
-stamp_before="$(stamp_key || true)"
-run_fast
-[[ "$level" == fast ]] && { step "PASS"; exit 0; }
-run_test
-[[ -n "$stamp_before" ]] && write_stamp "$stamp_before"
-[[ "$level" == test ]] && { step "PASS"; exit 0; }
-run_full
-[[ "$level" == full ]] && { step "PASS"; exit 0; }
-run_live
-step "PASS"
+run_levels() {
+  local stamp_before=""
+  [[ "${GATE_NO_STAMP:-}" == 1 ]] || stamp_before="$(stamp_key || true)"
+  run_fast
+  [[ "$level" == fast ]] && { step "PASS"; return 0; }
+  run_test
+  [[ -n "$stamp_before" ]] && write_stamp "$stamp_before"
+  [[ "$level" == test ]] && { step "PASS"; return 0; }
+  run_full
+  [[ "$level" == full ]] && { step "PASS"; return 0; }
+  run_live
+  step "PASS"
+}
+
+if [[ "$level" == fast || -n "${CI:-}" ]]; then run_levels; exit; fi
+
+# test|full|live, not CI: take a slot (fd 9), then cap and check the disk before any cargo call.
+if gate_slot_acquire "$level"; then
+  trap gate_slot_release EXIT
+fi
+gate_slot_cap
+gate_disk_check "${CARGO_TARGET_DIR:-target}"
+# The levels run in a subshell with fd 9 closed: only this shell holds the slot, so a process the
+# gate started that outlives it (orphaned cargo or test binary) does not keep it (A7).
+set +e
+(set -e; run_levels) 9>&-
+rc=$?
+set -e
+exit "$rc"

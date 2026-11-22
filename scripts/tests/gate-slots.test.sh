@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# Tests for the machine-wide gate slots, the job cap and the disk floor in scripts/gate (slice
+# tooling/01, A4-A8, A10). Stub cargo/rustc on PATH; the gate runs in a throwaway repo with its
+# own HOME, so no real build runs and no stamp lands in a real target.
+# Run: scripts/tests/gate-slots.test.sh
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+t="$(cd "$(mktemp -d)" && pwd -P)"
+pids=()
+cleanup() {
+  touch "$t"/*.release 2>/dev/null || true
+  local p; for p in ${pids[@]+"${pids[@]}"}; do kill -9 "$p" 2>/dev/null || true; done; wait 2>/dev/null || true
+  rm -rf "$t"
+}
+trap cleanup EXIT
+# Isolate from an enclosing gate (gate test runs these tests while it holds a slot) and from CI.
+unset CI GATE_SLOT_HELD CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS CARGO_TARGET_DIR \
+  GATE_SLOT_WAIT GATE_NO_STAMP GATE_PR_TARGET_DIR RUSTFLAGS GATE_POLL_INTERVAL GATE_REPORT_INTERVAL
+export HOME="$t/home" XDG_CACHE_HOME="$t/cache" TMPDIR="$t/tmp" GATE_SLOTS=1 GATE_MIN_FREE_GB=0
+export GATE_POLL_INTERVAL=0.1 GATE_REPORT_INTERVAL=1 STUB_LOG="$t/cargo.log" MARKS="$t"
+mkdir -p "$HOME" "$TMPDIR" "$t/bin"
+slots="$XDG_CACHE_HOME/reasoning-cache/gate-slots"
+
+# Stub cargo: logs each call with the caps it sees. `cargo nextest` can hold (STUB_HOLD=<id>: mark
+# <id>.started, wait for <id>.release), leave an orphan (STUB_ORPHAN=<id>) or run a nested gate
+# (STUB_NESTED=<rc-file>).
+cat >"$t/bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+printf '%s|jobs=%s|nt=%s|rt=%s\n' "$*" "${CARGO_BUILD_JOBS:-}" "${NEXTEST_TEST_THREADS:-}" "${RUST_TEST_THREADS:-}" >>"$STUB_LOG"
+[[ "${1:-}" == -V ]] && echo "cargo 0.0.0 (stub)"
+if [[ "${1:-}" == nextest ]]; then
+  if [[ -n "${STUB_ORPHAN:-}" ]]; then
+    (exec sleep 30) >/dev/null 2>&1 </dev/null &
+    echo $! >"$MARKS/$STUB_ORPHAN.orphan"
+  fi
+  if [[ -n "${STUB_NESTED:-}" ]]; then
+    set +e; XDG_CACHE_HOME="${STUB_NESTED_CACHE:-$XDG_CACHE_HOME}" STUB_NESTED= GATE_SLOT_WAIT=0 scripts/gate test >"$STUB_NESTED.out" 2>&1; echo $? >"$STUB_NESTED"
+  fi
+  if [[ -n "${STUB_HOLD:-}" ]]; then
+    : >"$MARKS/$STUB_HOLD.started"
+    while [[ ! -e "$MARKS/$STUB_HOLD.release" ]]; do sleep 0.05; done
+  fi
+fi
+exit 0
+EOF
+printf '#!/bin/sh\necho "rustc 0.0.0 (stub)"\n' >"$t/bin/rustc"
+printf '#!/bin/sh\nexit 0\n' >"$t/bin/cargo-nextest"
+cp "$t/bin/cargo-nextest" "$t/bin/cargo-machete"
+chmod +x "$t/bin"/*
+export PATH="$t/bin:$PATH"
+
+repo="$t/repo"
+mkdir -p "$repo/scripts"
+cp "$here/../gate" "$repo/scripts/gate"
+cp -R "$here/../lib" "$repo/scripts/lib"
+git -C "$repo" init -q
+git -C "$repo" add -A
+git -C "$repo" -c user.name=t -c user.email=t@t.invalid commit -qm init
+cd "$repo"
+
+fail=0
+killq() { kill -9 "$@" 2>/dev/null || true; wait "$@" 2>/dev/null || true; } # kill, without job noise
+ok() { echo "ok   $1"; }
+bad() { echo "FAIL $1"; shift; local f; for f in "$@"; do [[ -e "$f" ]] && sed 's/^/     /' "$f"; done; fail=1; }
+waitfile() { local i=0; while [[ ! -e "$1" ]]; do sleep 0.05; i=$((i + 1)); ((i < 200)) || return 1; done; }
+alive() { kill -0 "$1" 2>/dev/null; }
+# start_holder <id> [env...]: a `gate test` that holds the slot until <id>.release exists. Sets $hpid.
+start_holder() {
+  local id="$1"; shift
+  (exec env STUB_HOLD="$id" "$@" scripts/gate test) >"$t/$id.out" 2>&1 &
+  hpid=$!; pids+=("$hpid")
+  waitfile "$t/$id.started" || { bad "holder $id never started" "$t/$id.out"; exit 1; }
+}
+# hold_raw <file>: hold a flock on <file> from a plain process (not a gate). Sets $rpid.
+hold_raw() {
+  mkdir -p "$(dirname "$1")"
+  perl -e 'use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die;
+    open(my $m, ">", "$ARGV[0].raw") or die; close $m; sleep 30' "$1" &
+  rpid=$!; pids+=("$rpid")
+  waitfile "$1.raw" || { bad "raw locker never started"; exit 1; }
+}
+run() { # name: run the rest, capture exit in $rc and output in $t/<name>.out
+  local name="$1"; shift
+  set +e; "$@" >"$t/$name.out" 2>&1; rc=$?; set -e
+}
+
+# --- A4/A5: a holder blocks a waiter; the waiter names the holder and keeps reporting.
+start_holder h1
+(exec scripts/gate test) >"$t/w1.out" 2>&1 &
+w1=$!; pids+=("$w1")
+sleep 2.3
+if alive "$w1" && ! grep -q rustfmt "$t/w1.out"; then ok "waiter waits while the slot is held"
+else bad "waiter did not wait" "$t/w1.out"; fi
+grep -q "pid $hpid" "$t/w1.out" && grep -qF "$repo" "$t/w1.out" && grep -q "level test" "$t/w1.out" &&
+  ok "waiter names the holder's pid, worktree and level" || bad "waiter does not name the holder" "$t/w1.out"
+n=$(grep -c "pid $hpid" "$t/w1.out" || true)
+((n >= 2)) && ok "waiter reports the holders again (every GATE_REPORT_INTERVAL)" || bad "waiter reported $n times" "$t/w1.out"
+touch "$t/h1.release"
+set +e; wait "$hpid"; h=$?; wait "$w1"; w=$?; set -e
+[[ $h == 0 && $w == 0 ]] && grep -q PASS "$t/w1.out" && ok "both pass once the holder is done" || bad "holder $h waiter $w" "$t/w1.out"
+
+# --- A7: kill -9 of the holder frees the slot within about 2 s at the default poll interval.
+start_holder h2
+(exec env -u GATE_POLL_INTERVAL GATE_SLOT_WAIT=6 scripts/gate test) >"$t/w2.out" 2>&1 &
+w2=$!; pids+=("$w2")
+sleep 0.5
+alive "$w2" || bad "kill test: waiter did not wait" "$t/w2.out"
+killq "$hpid"; s=$(date +%s)
+set +e; wait "$w2"; w=$?; set -e
+e=$(($(date +%s) - s))
+[[ $w == 0 ]] && ((e <= 3)) && ok "kill -9 of the holder: waiter proceeds after ${e}s" || bad "kill: waiter exit $w after ${e}s" "$t/w2.out"
+touch "$t/h2.release"
+
+# --- A7: an orphan the holder left behind does not keep the slot.
+rm -f "$t"/h3.*
+(exec env STUB_ORPHAN=h3 scripts/gate test) >"$t/h3.out" 2>&1
+orphan="$(cat "$t/h3.orphan")"; pids+=("$orphan")
+if alive "$orphan"; then
+  run w3 env GATE_SLOT_WAIT=3 scripts/gate test
+  [[ $rc == 0 ]] && ok "orphan of a finished holder does not keep the slot" || bad "orphan kept the slot (exit $rc)" "$t/w3.out"
+else bad "orphan test: orphan not alive"; fi
+killq "$orphan"
+
+# --- A5: a dead holder's leftover record is not listed; a held, unrecorded slot is "starting".
+start_holder h4
+killq "$hpid"; dead="$hpid"
+sleep 0.2
+grep -rqs "$dead" "$slots" || bad "dead-record test: no record with pid $dead left in $slots"
+for f in "$slots"/*; do case "$f" in *.raw) ;; *) hold_raw "$f" ;; esac; done
+run w4 env GATE_SLOT_WAIT=0 scripts/gate test
+[[ $rc != 0 ]] && ! grep -q "$dead" "$t/w4.out" && grep -qi starting "$t/w4.out" &&
+  ok "dead holder's record not listed; held slot shown as starting" || bad "dead record (exit $rc)" "$t/w4.out"
+killq "$rpid"; touch "$t/h4.release"; sleep 0.2
+
+# --- A6: GATE_SLOT_WAIT bounds the wait.
+start_holder h5
+run w5 env GATE_SLOT_WAIT=0 scripts/gate test
+[[ $rc != 0 && $rc != 64 ]] && grep -qi busy "$t/w5.out" && grep -qi rerun "$t/w5.out" && grep -q "pid $hpid" "$t/w5.out" && ok "GATE_SLOT_WAIT=0: busy, holders, rerun (exit $rc)" || bad "GATE_SLOT_WAIT=0 (exit $rc)" "$t/w5.out"
+s=$(date +%s); run w5b env GATE_SLOT_WAIT=1 scripts/gate test; e=$(($(date +%s) - s))
+[[ $rc != 0 ]] && ((e >= 1 && e <= 3)) && grep -qi busy "$t/w5b.out" && ok "GATE_SLOT_WAIT=1 gives up after ${e}s" || bad "GATE_SLOT_WAIT=1 (exit $rc, ${e}s)" "$t/w5b.out"
+
+# --- A4: fast, --stamp-key and CI never wait (the slot is still held by h5).
+run f1 env GATE_SLOT_WAIT=1 scripts/gate fast
+[[ $rc == 0 ]] && ok "gate fast does not wait for a slot" || bad "gate fast (exit $rc)" "$t/f1.out"
+run f2 env GATE_SLOT_WAIT=1 scripts/gate --stamp-key
+[[ $rc == 0 ]] && ok "--stamp-key does not wait for a slot" || bad "--stamp-key (exit $rc)" "$t/f2.out"
+run f3 env CI=1 GATE_SLOT_WAIT=1 GATE_MIN_FREE_GB=999999999 scripts/gate test
+[[ $rc == 0 ]] && ok "CI=1 gate test: no slot, no disk floor" || bad "CI=1 gate test (exit $rc)" "$t/f3.out"
+touch "$t/h5.release"; sleep 0.3
+
+# --- A4: a nested gate under a held slot (same slot dir) neither waits nor takes a second slot;
+#     with another slot dir it behaves normally.
+rm -f "$t/n1.rc"
+run n1 env STUB_NESTED="$t/n1.rc" scripts/gate test
+[[ $rc == 0 && "$(cat "$t/n1.rc" 2>/dev/null)" == 0 ]] && ok "nested gate (same slot dir, GATE_SLOTS=1) runs without waiting" ||
+  bad "nested gate (outer $rc, nested $(cat "$t/n1.rc" 2>/dev/null))" "$t/n1.out" "$t/n1.rc.out"
+hold_raw "$t/other-cache/reasoning-cache/gate-slots/slot-1"
+run n2 env STUB_NESTED="$t/n2.rc" STUB_NESTED_CACHE="$t/other-cache" scripts/gate test
+[[ $rc == 0 && "$(cat "$t/n2.rc" 2>/dev/null)" != 0 ]] && grep -qi busy "$t/n2.rc.out" &&
+  ok "nested gate with another slot dir queues normally" || bad "nested gate, other slot dir (outer $rc, nested $(cat "$t/n2.rc" 2>/dev/null))" "$t/n2.rc.out"
+killq "$rpid"
+
+# --- A8: cap at max(1, ncpu / GATE_SLOTS) unless preset.
+ncpu=$(getconf _NPROCESSORS_ONLN)
+want=$((ncpu / 2)); ((want >= 1)) || want=1
+: >"$STUB_LOG"
+run c1 env GATE_SLOTS=2 scripts/gate test
+grep -q "^nextest run.*|jobs=$want|nt=$want|" "$STUB_LOG" && grep -q "^test .*--doc.*|rt=$want$" "$STUB_LOG" &&
+  grep -q "^clippy.*|jobs=$want|" "$STUB_LOG" &&
+  ok "cap = $want with $ncpu cpus and 2 slots (build jobs, test threads, doctest threads)" || bad "cap (exit $rc)" "$STUB_LOG" "$t/c1.out"
+: >"$STUB_LOG"
+run c2 env GATE_SLOTS=2 CARGO_BUILD_JOBS=3 NEXTEST_TEST_THREADS=5 RUST_TEST_THREADS=7 scripts/gate test
+grep -q "^nextest run.*|jobs=3|nt=5|rt=7$" "$STUB_LOG" && ok "preset cap values are kept" || bad "preset cap (exit $rc)" "$STUB_LOG"
+: >"$STUB_LOG"
+run c3 env GATE_SLOTS=2 scripts/gate fast
+grep -q "^clippy.*|jobs=|" "$STUB_LOG" && ok "gate fast is not capped" || bad "gate fast capped" "$STUB_LOG"
+
+# --- A10: disk floor refuses test before any cargo call; fast is not refused.
+: >"$STUB_LOG"
+run d1 env GATE_MIN_FREE_GB=999999999 scripts/gate test
+[[ $rc != 0 && ! -s "$STUB_LOG" ]] && grep -qi "free" "$t/d1.out" && grep -qF "$repo" "$t/d1.out" && grep -q "target/" "$t/d1.out" &&
+  grep -q gate-pr-target "$t/d1.out" && ok "disk floor refuses gate test before any cargo call (exit $rc)" || bad "disk floor (exit $rc)" "$t/d1.out" "$STUB_LOG"
+run d2 env GATE_MIN_FREE_GB=999999999 scripts/gate fast
+[[ $rc == 0 ]] && ok "disk floor does not apply to gate fast" || bad "disk floor on fast (exit $rc)" "$t/d2.out"
+run d3 env GATE_MIN_FREE_GB=999999999 CARGO_TARGET_DIR="$t/no/such/dir" scripts/gate test
+[[ $rc != 0 ]] && grep -qF "$t" "$t/d3.out" && ok "disk floor checks the nearest existing parent of a missing target" || bad "missing target dir (exit $rc)" "$t/d3.out"
+
+# --- Malformed numbers are usage errors (exit 64).
+for v in GATE_SLOTS=0 GATE_SLOTS=65 GATE_SLOTS=x GATE_SLOTS=-1 GATE_SLOT_WAIT=x GATE_SLOT_WAIT=-1 GATE_SLOT_WAIT=1.5 \
+  GATE_MIN_FREE_GB=x GATE_MIN_FREE_GB=-1 "GATE_MIN_FREE_GB=1 0"; do
+  run m env "$v" scripts/gate test
+  [[ $rc == 64 ]] && ok "$v exits 64" || bad "$v exits $rc" "$t/m.out"
+done
+run m env GATE_SLOTS=64 GATE_SLOT_WAIT=0 scripts/gate test
+[[ $rc == 0 ]] && ok "GATE_SLOTS=64 GATE_SLOT_WAIT=0 accepted" || bad "GATE_SLOTS=64 (exit $rc)" "$t/m.out"
+
+exit "$fail"

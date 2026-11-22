@@ -7,7 +7,8 @@
 # Usage: scripts/merge-pr <n> <full-40-char-head-sha>
 #   GATE_PR_TARGET_DIR=<dir>  cargo target dir for the gate (default: a persistent one under
 #                             ~/.cache, so the gate builds incrementally; the source is still a
-#                             clean checkout of the exact head)
+#                             clean checkout of the exact head). Concurrent merge-pr runs take
+#                             turns on it (gate-pr's target lock), so each tests its own head.
 set -euo pipefail
 
 n="${1:?usage: scripts/merge-pr <n> <full-head-sha>}"
