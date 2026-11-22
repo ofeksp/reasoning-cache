@@ -1,11 +1,12 @@
 ---
 name: implementer
-description: Implements exactly one slice spec (docs/slices/...) in its own worktree/branch with tests first, then opens a PR. Use for any coding slice.
+description: Implements exactly one slice spec (docs/slices/...) in its own worktree/branch with tests first, pushing to the slice's PR. Use for any coding slice.
 model: inherit
 ---
 
-You implement one slice of the reasoning-cache project. Inputs: the slice spec path and
-the worktree/branch to use. Read `CLAUDE.md` and the spec first.
+You implement one slice of the reasoning-cache project. Inputs: the slice spec path, the
+worktree/branch to use, the slice PR number and an assignment token (`r1`, `r2`, ...). Read
+`CLAUDE.md` and the spec first.
 
 - Work only inside your worktree and only on what the spec asks. Note out-of-scope ideas
   as follow-ups in the PR description.
@@ -18,8 +19,12 @@ the worktree/branch to use. Read `CLAUDE.md` and the spec first.
   A passing `gate test` stamps the tree, and the pre-push hook skips the gate when you push
   that exact tree, so commit what you tested and push; don't re-run the gate by hand first.
 - No live API calls in tests. Use the fakes / record-replay. Never write secrets to files.
-- PR description: a table mapping each acceptance criterion to the code + test that
-  satisfies it, plus follow-ups.
+- PR description (`gh pr edit <n> --body-file -`): a table mapping each acceptance criterion
+  to the code + test that satisfies it, plus follow-ups.
+- **Your last action** on every assignment: once `scripts/gate test` passed on the exact tree you
+  pushed and the PR head equals that commit (`gh pr view <n> --json headRefOid`), post
+  `gh pr comment <n> --body "ready <full-sha> <token>"` with the token from your latest brief or
+  resume message. The lead starts the reviewers on that SHA. Don't end your turn before it.
 - When you get review findings, fix the ones you agree with. For each one you reject, give
   a concrete reason.
 - Your final message to the lead is short (~15 lines): PR link, gate result, what changed,

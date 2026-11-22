@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Wait, in one bounded foreground chunk, for a PR to reach a state the lead is waiting for
+# (D1 in docs/orchestration-review.md, review 3; docs/ORCHESTRATION.md, Lead mechanics).
+#
+# Usage: scripts/wait-pr <n> [--ready <token>] [--head-not <sha>] [--timeout <s>] [--interval <s>]
+#   --ready <token>   wait for a PR comment whose whole body is `ready <full-sha> <token>` with
+#                     <full-sha> equal to the PR's current head. The implementer posts it after its
+#                     gate passed on that pushed tree; the token names the assignment (r1, r2, ...)
+#                     so a marker from an earlier round never matches.
+#   --head-not <sha>  wait until the PR head is no longer <sha> (a push happened).
+#   Both given: both must hold. At least one is required.
+#   --timeout <s>     give up after <s> seconds (default 170, under the 180 s foreground limit)
+#   --interval <s>    seconds between polls (default 15; doubles on gh failures, up to 60)
+#
+# Prints the PR head SHA and exits 0 when the condition holds; pass that SHA on to reviewers.
+# Exit codes: 8 still waiting at the timeout (call again), 3 the PR is merged or closed,
+# 4 gh failed on every poll (a monitoring problem, not an answer), 64 usage.
+# Polls only (`gh event listen` has no comment event, and missed events would hang the wait).
+# A marker is a coordination signal, not evidence: every agent posts as the same account, and
+# only scripts/merge-pr's gate run counts for approval.
+set -euo pipefail
+
+usage() { sed -n '5,17p' "$0" >&2; exit 64; }
+n="${1:-}"; [[ "$n" =~ ^[0-9]+$ ]] || usage; shift
+token="" head_not="" timeout=170 interval=15
+while (($#)); do
+  case "$1" in
+    --ready) token="${2:-}"; [[ "$token" =~ ^[A-Za-z0-9._-]+$ ]] || usage; shift 2 ;;
+    --head-not) head_not="${2:-}"; [[ "$head_not" =~ ^[0-9a-f]{40}$ ]] || usage; shift 2 ;;
+    --timeout) timeout="${2:-}"; [[ "$timeout" =~ ^[0-9]+$ ]] || usage; shift 2 ;;
+    --interval) interval="${2:-}"; [[ "$interval" =~ ^[0-9]+$ ]] || usage; shift 2 ;;
+    *) usage ;;
+  esac
+done
+[[ -n "$token" || -n "$head_not" ]] || usage
+
+repo="$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null)" ||
+  { echo "wait-pr: gh could not read the repository" >&2; exit 4; }
+
+deadline=$((SECONDS + timeout))
+wait_s="$interval" ok_polls=0 warned=""
+while :; do
+  if state="$(gh pr view "$n" --json state,headRefOid --jq '.state + " " + .headRefOid' 2>/dev/null)"; then
+    ok_polls=$((ok_polls + 1)) wait_s="$interval"
+    pr_state="${state%% *}" head="${state#* }"
+    case "$pr_state" in MERGED|CLOSED) echo "wait-pr: PR #$n is $pr_state (head $head)" >&2; exit 3 ;; esac
+    met=1
+    [[ -n "$head_not" && "$head" == "$head_not" ]] && met=0
+    if ((met)) && [[ -n "$token" ]]; then
+      # Whole single-line bodies only, trimmed: a marker quoted inside a longer comment never counts.
+      if markers="$(gh api "repos/$repo/issues/$n/comments" --paginate \
+          --jq '.[].body | gsub("^\\s+|\\s+$"; "") | select(test("\n") | not)' 2>/dev/null)"; then
+        if ! grep -qFx "ready $head $token" <<<"$markers"; then
+          met=0
+          if [[ -z "$warned" ]] &&
+              awk -v t="$token" 'NF == 3 && $1 == "ready" && $3 == t' <<<"$markers" | grep -q .; then
+            echo "wait-pr: a 'ready ... $token' marker exists for an older head; waiting for one on $head" >&2
+            warned=1
+          fi
+        fi
+      else
+        met=0 ok_polls=$((ok_polls - 1))
+      fi
+    fi
+    if ((met)); then echo "$head"; exit 0; fi
+  else
+    echo "wait-pr: gh pr view failed; retrying" >&2
+    wait_s=$((wait_s * 2 > 60 ? 60 : wait_s * 2))
+  fi
+  if ((SECONDS + wait_s > deadline)); then
+    if ((ok_polls == 0)); then echo "wait-pr: gh failed on every poll" >&2; exit 4; fi
+    echo "wait-pr: still waiting on PR #$n after ${timeout}s" >&2; exit 8
+  fi
+  sleep "$wait_s"
+done

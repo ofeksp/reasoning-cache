@@ -16,6 +16,9 @@ Subagents nest up to three levels below the main session (`CLAUDE_CODE_MAX_SUBAG
 A lead runs as an app session only when the user asks to steer one; it is started on a user turn
 and follows the same rules.
 
+A tag after a rule names what enforces it: `[hook]`, `[script]`, `[settings]`, or `[none]` (only
+the agents' judgement). A rule that keeps being broken with `[none]` is the next one to script.
+
 ## Principles
 1. **Files are the memory.** `docs/PLAN.md`, `docs/slices/<m>/`, `docs/handoffs/`,
    `docs/milestones/`, branches and PRs. Any agent can be replaced from these alone.
@@ -23,11 +26,16 @@ and follows the same rules.
    `scripts/mutants`). Reviewers see only diffs that pass `gate test` and never comment on
    formatting, lint or failing tests.
 3. **Specs before code, and the spec is reviewed before code.** Reviews check the spec, not taste.
-4. **Evidence or drop it.** Every finding needs a failing test or surviving mutant, file:line with
-   a concrete failure scenario, or a paper section. At most 2 review rounds; then the lead decides
-   or escalates.
+4. **Evidence or drop it.** Every finding states its proof level: *cited* (file:line or paper
+   section), *walked* (the failure traced step by step from an input), *ran* (a failing test,
+   surviving mutant or PoC, with the command, its output and the revision), or *reproduced* (the
+   real CLI or an e2e). Proof and severity are independent. A blocker or major needs *ran*, or the
+   reason it can't be run (API design, doc drift, paper semantics, a read-only reviewer such as
+   Codex); the lead can have a reviewer confirm it in a `scripts/review-copy`. At most 2 review
+   rounds; then the lead decides or escalates. `[none]`
 5. **Money is the user's.** No `scripts/gate live` and nothing that calls the paid API unless the
    user asked in that session. Settings deny `ARC_LIVE=1`; the budget guard enforces the cap.
+   `[settings]`
 6. **The user sees every milestone.** A report page at each milestone end (Milestone end).
    Per-PR decisions stay with the manager.
 
@@ -37,7 +45,7 @@ and follows the same rules.
 | Level | Adds | When | Enforced by |
 |---|---|---|---|
 | `fast` | fmt, clippy `-D warnings`, machete | every commit | pre-commit hook |
-| `test` | tests and doctests (fakes/replay, no network) | implementer done; every push | `SubagentStop` hook (implementer), pre-push hook |
+| `test` | tests and doctests (fakes/replay, no network); `scripts/tests/*.test.sh` and hook tests against fakes | implementer done; every push | `SubagentStop` hook (implementer), pre-push hook |
 | `full` | e2e on replayed fixtures, cargo-deny, gitleaks full history, release build | every code PR, on its exact head, at merge | `scripts/merge-pr`, which runs it before merging |
 | `docs` | **not cumulative:** gitleaks full history only | PRs touching only `docs/**`, `**/*.md`, `.claude/agents/**` | `scripts/merge-pr`; `docs.yml` in CI |
 | `live` | e2e against the real API, budget-capped (`ARC_BUDGET_USD`, default $5) | only the user, by hand | `ARC_LIVE=1`, denied to agents |
@@ -47,7 +55,8 @@ and follows the same rules.
 result as a PR comment), and merges with `--match-head-commit` only if the gate passed. It is the
 only way PRs merge (settings deny a direct `gh pr merge`; there is no branch protection), and it
 refuses a code PR whose head doesn't contain the latest `main`, before and after the gate run, so
-the gated tree is the tree that lands. A gate comment posted by anyone else is not evidence.
+the gated tree is the tree that lands. `[script]` A gate comment posted by anyone else is not
+evidence.
 Standing exception to "the manager merges": a PR that only touches `docs/handoffs/` and/or appends
 to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; it tells the manager.
 
@@ -76,19 +85,35 @@ to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; i
    Every slice: `docs/slices/<m>/<nn>-<name>.md` from `docs/slices/TEMPLATE.md` (classification,
    reviewers, about 400 production lines, behaviour not mechanism, bounds, platform tests, and
    every validation rule for parsing model output listed up front). Hardening known up front
-   is its own slice.
-2. **Spec review.** One `reviewer-spec` run on the spec alone (no code yet), against
+   is its own slice. **One-way doors** (a trust boundary, WIT or on-disk formats, an "open"
+   decision, or a slice the lead calls hard): before writing the spec, commit a short brief and get
+   two independent drafts from it, `scripts/codex-review draft <brief> <sha>` and one Claude agent;
+   pick a base, fold in the rest, and record the alternatives in the spec. Drafts are input: the
+   lead owns the landed text, and an "open" decision still goes to the owner with options. (Trial
+   on the first such slice; keep or drop it in `docs/orchestration-notes.md`.) Commit the spec on
+   the slice branch and open the slice PR, so spec comments and markers have a home.
+2. **Spec review.** One `reviewer-spec` run on the committed spec alone (no code yet), against
    `docs/ARCHITECTURE.md` and the paper: a prescribed mechanism, an unbounded exclusion, a
-   criterion that can't be tested, missing validation rules, scope creep. The lead fixes what
-   has evidence; no second round. The spec is committed on the slice branch.
-3. **Implement.** Spawn `implementer` in the foreground with worktree isolation, on its own branch;
-   it pushes `HEAD:<slice-branch>` (the lead's worktree holds the slice branch). Tests first; the
-   hook guarantees `gate test`.
-4. **Review.** Push, open the PR, and right away spawn the slice's reviewers in parallel, in one
-   message (matrix below). Don't wait for CI.
-5. **Triage.** Send evidenced findings to the implementer (resume it with `SendMessage`, saying
-   whether it must pull first). Round 2 is targeted (Reviewers). Round-2 minors go out as one
-   cleanup push the lead checks itself.
+   criterion that can't be tested, missing validation rules, scope creep. On one-way-door slices
+   also `scripts/codex-review spec <path> <full-sha>` on the same commit. The lead fixes what has
+   evidence; no second round. The spec records the path, SHA and both outcomes.
+3. **Implement.** Spawn `implementer` in the foreground with worktree isolation, on its own branch,
+   with the PR number and an assignment token (`r1`); it pushes `HEAD:<slice-branch>` (the lead's
+   worktree holds the slice branch). Tests first; the hook guarantees `gate test` `[hook]`. Its
+   last act is the PR comment `ready <full-sha> <token>`.
+4. **Review.** When `scripts/wait-pr <n> --ready <token>` prints the head, spawn the slice's
+   reviewers at that SHA in parallel, in one message (matrix below), and run
+   `scripts/codex-review pr <n> --head <sha> --comment` next to them. Don't wait for CI.
+5. **Triage.** Every confirmed finding gets a disposition. Fix it in this slice if the diff
+   introduced it, the spec's criteria cover it, or the diff newly reaches it; on money and sandbox
+   slices fix every confirmed blocker and major. Otherwise propose a deferral in the PR (the
+   finding, why it is out of scope, the slice or milestone that will touch that code); the
+   manager records accepted ones in `docs/PLAN.md`, Follow-ups. `[none]` Send fixes to the
+   implementer (resume it with `SendMessage` and a new token, saying whether it must pull first).
+   Round 2 is targeted (Reviewers). Round-2 minors go out as one cleanup push the lead checks
+   itself. If round-2 majors land where round-1 majors were, stop fixing: write down the
+   assumption both fixes shared and check it against the spec, then amend the spec (within the
+   lead's authority) or escalate.
 6. **Finish.** Commit the slice handoff (`docs/handoffs/TEMPLATE.md`) on the branch, merge the
    latest `main` in, start the approval-time CI run if required (Gates), and end the turn with
    the approval request: PR link, full head SHA, criteria → code + test mapping, review outcome,
@@ -102,9 +127,10 @@ to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; i
   (An app-session lead replies to the `from` attribute of the manager's latest message instead.)
 - Don't wait idle for an answer if other slice work can proceed. Implementers and reviewers
   spawn nothing.
-- A `SendMessage` resume runs in the background: wait for it in short foreground loops
-  (`for i in $(seq 17); do gh pr view <n> --json headRefOid --jq .headRefOid 2>/dev/null ...;
-  sleep 10; done`). A foreground command over 180 s is moved to the background.
+- Wait for an implementer (spawn or `SendMessage` resume) with `scripts/wait-pr <n> --ready
+  <token>` in the foreground: one call ≤ 170 s, exit 8 means call again (`--help` has the rest).
+  The marker means its gate passed on that head; still wait for its completion notification
+  before ending your turn. A foreground command over 180 s is moved to the background.
 - Keep your context small: implementers and reviewers return ~15-line summaries; full reports
   go to the PR description and PR comments. Have a subagent read large diffs or logs.
 - If context grows large mid-slice, write an interim handoff and ask to be replaced.
@@ -121,13 +147,20 @@ to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; i
   binding criteria, the next free D-number (`scripts/next-decision`; parallel leads get different
   numbers). Parallel leads only for work in different crates; 3 at most. A lost lead is
   replaced from the latest handoff and the open PR.
+- **Watches leads.** After spawning a lead, (re)start one background `scripts/watch-leads` with
+  every active assignment (`<label>=pr:<n>@<start>` or `branch:<b>`; the list lives in
+  `manager.md`). It is silent while leads show activity. Exit 10 lists overdue leads: inspect each
+  (PR, branch, task output) before replacing it. Exit 11 is a monitoring failure, not a stuck
+  lead. Restart it after every exit. `[script]`
 - **Approves by merging.** `scripts/pr-check <n>` gathers the facts. The manager checks the
-  criteria mapping, that evidenced findings are resolved, the diff (production
+  criteria mapping, that every confirmed finding has a disposition (fixed, or a deferral it
+  accepts and records in `docs/PLAN.md`, Follow-ups), the diff (production
   `unwrap`/`expect`/`panic!`/`unsafe`/`#[allow`, deps via `[workspace.dependencies]`,
   `deny.toml`, ARCHITECTURE rows match the claims), and security sign-off where the matrix
   requires it. If the PR adds a decision, it re-runs `scripts/next-decision` to rule out a
   collision. Then it runs `scripts/merge-pr <n> <full-sha>` in the background and updates
   `PLAN.md`. A failed gate goes back to the lead. Don't answer a lead notification that asks for nothing.
+  When a sixth follow-up opens mid-milestone, schedule a cleanup slice right away.
 - **Keeps working without asking**: next slice, next milestone, merges, checkpoints. Only the
   must-wait items in `docs/owner-questions.md` wait for the user. Reversible decisions inside the
   rules are made and logged there as `decided-provisionally`.
@@ -147,11 +180,15 @@ After the milestone's last slice merges:
    `gpt-6.2-astra`; user, 2026-11-22) run at the same commit. Codex findings are candidates: a
    Claude reviewer or the manager confirms each against the code before it counts. Blockers and
    majors become a fix slice before the milestone closes; minors go into the report, which names
-   the Codex model and commit.
-2. **Report.** Write `docs/milestones/M<n>.md` from `docs/milestones/TEMPLATE.md`, publish it as a
-   private Artifact page (keep the same file path, so it updates in place), and put the link in
-   the PLAN row and `manager.md`. The demo section shows real command output (tests or the CLI on
-   replayed fixtures), not a description.
+   the Codex model and commit. The review also goes through `docs/PLAN.md`, Follow-ups: security
+   or money items, and items the next milestone builds on, become a fix slice before the next
+   milestone starts; the rest stay, tagged with the milestone that will touch that code.
+2. **Report.** Write `docs/milestones/M<n>.md` from `docs/milestones/TEMPLATE.md` and commit the
+   draft. Run `scripts/codex-review attention M<n> docs/milestones/M<n>.md <sha>` on it; the
+   manager checks each item and puts the ones that hold (at most 5, zero is fine) in the report's
+   Attention section (trial from M4). Publish it as a private Artifact page (keep the same file
+   path, so it updates in place), and put the link in the PLAN row and `manager.md`. The demo
+   section shows real command output (tests or the CLI on replayed fixtures), not a description.
 3. **Tell the user** in one short message: the link and the alignment questions. Then start the
    next milestone. Wait only if an alignment question is a must-wait item, or the user asked to
    be consulted first. Answers (in chat or as comments on the page) go into the repo.
@@ -160,7 +197,7 @@ After the milestone's last slice merges:
 ## Reviewers
 Fresh context, spec + diff only (not the implementer's reasoning). Each posts its full report as
 one PR comment (`gh pr comment <n> --body-file -`) and returns ≤ ~15 lines: counts by severity,
-one line per blocker/major (file:line + problem), the comment URL. Minors stay in the comment. The headline severity equals
+one line per blocker/major (file:line, problem, proof level), the comment URL. Minors stay in the comment. The headline severity equals
 the worst finding.
 
 | Reviewer | Looks for | When | Model |
@@ -169,14 +206,18 @@ the worst finding.
 | `reviewer-tests` | tests that pass when the code is wrong; starts from `scripts/mutants <n>` survivors | every code slice | inherit |
 | `reviewer-rust` | API design, errors, ownership/async, perf traps, docs | every code slice | inherit |
 | `reviewer-security` | sandboxing of generated code, secrets, model-output injection, `unsafe` | slices touching the sandbox, generated code, network, secrets, money or `unsafe` | inherit |
-| Codex (`scripts/codex-review pr <n> --comment`) | a second vendor's read of the same diff: bugs, paper drift, sandbox/money holes | round 1 of slices touching the sandbox, generated code, secrets or money, run by the lead next to the Claude reviewers; every milestone end (above) | `gpt-6.2-astra` (ChatGPT plan quota, not the API budget) |
+| Codex (`scripts/codex-review`) | a second vendor's read: bugs, paper drift, sandbox/money holes, with the paper text in spec, draft and milestone modes | round 1 of every code slice (`pr <n> --head <sha> --comment`, by the lead); spec review and a draft on one-way-door slices; every milestone end (code, then Attention) | `gpt-6.2-astra` (ChatGPT plan quota, not the API budget) |
 
 - The lead records the classification (and so the reviewers) in the spec; the manager can add
   reviewers.
 - **Codex is evidence, not a reviewer of record.** It runs read-only in a fresh worktree without
-  `.env` and posts nothing itself. The lead triages its findings like a mutant survivor: confirm
-  with code or a test, or dismiss with a reason in the PR. It never runs in tests or gates, and it
-  is not a round-2 reviewer.
+  `.env` and posts nothing itself; the script secret-scans its report and posts only if the head
+  did not move. Its findings are *cited* or *walked*: the lead triages them like a mutant
+  survivor, confirming with code or a test, or dismissing with a reason in the PR. It never runs
+  in tests or gates, and it is not a round-2 reviewer. Exit 75 means the plan quota ran out: say
+  so in the PR and go on without it. If that keeps happening, the manager limits it to money,
+  sandbox, generated-code and secrets slices plus slices over ~300 production lines, and records
+  that in `manager.md`.
 - **Round 2** runs only the types that raised a blocker or major, plus `reviewer-tests` when tests
   changed (`MUTANTS_ONLY` = the files changed since round 1). Money and security slices keep the
   full round 2 of the types they ran. Resume round-1 reviewers with `SendMessage`.

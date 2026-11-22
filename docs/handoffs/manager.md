@@ -100,9 +100,12 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
 
 ## Follow-up from orchestration review 2
 - PR #79's 12 surviving mutants (`implement.rs`; `docs/orchestration-review.md`, C5) go to slice 07.
-- **Codex review** is on (user, 2026-11-22): every milestone end, and round 1 of sandbox,
-  generated-code, secrets or money slices. Its findings are candidates; the M1–M3 run had 0
-  refuted but inflated severities (53 findings, 3 majors after triage).
+- **Codex review** (user, 2026-11-22, widened by review 3): round 1 of every code slice, spec
+  review and a draft on one-way-door slices, every milestone end (code, then Attention). Its
+  findings are candidates; the M1–M3 run had 0 refuted but inflated severities (53 findings,
+  3 majors after triage), hence the calibrated prompt (v3).
+- **Active lead assignments** for `scripts/watch-leads` (label=pr:<n>|branch:<b>@<start epoch>):
+  none recorded yet; add one line per lead when spawning it, remove it at merge.
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user

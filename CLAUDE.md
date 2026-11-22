@@ -41,8 +41,9 @@ A change is done only when `scripts/gate test` passes. Never bypass hooks (`--no
 - **Merges**: the manager session is responsible for the code and the PRs. A PR the manager
   approves may be merged without asking the user. PRs merge only through
   `scripts/merge-pr <n> <full-sha>`, which runs `gate full` (`docs` for a docs-only PR) on that
-  exact head in a clean worktree and merges only if it passes. Approve only with evidenced findings
-  resolved, every acceptance criterion mapped to code + test, and the approval-time CI run where
+  exact head in a clean worktree and merges only if it passes. Approve only when every confirmed
+  finding has a disposition (fixed, or a deferral recorded per `docs/ORCHESTRATION.md`, Slice
+  cycle step 5), every acceptance criterion mapped to code + test, and the approval-time CI run where
   `docs/ORCHESTRATION.md#gates` requires one. Still escalate to the user: open decisions, API
   spend, cross-milestone design changes. Standing approval: a PR that only touches
   `docs/handoffs/` and/or appends to `docs/orchestration-notes.md` may be merged by its lead

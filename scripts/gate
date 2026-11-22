@@ -82,6 +82,11 @@ run_test() {
   step "doctests"; cargo test --workspace --all-features --locked --doc
   # Without features: `arc-host` must not export its test-support fakes (D26).
   step "doctests (arc-host, no features)"; cargo test -p arc-host --locked --doc
+  # Orchestration scripts and hooks, against fakes (no network, no gh, no models).
+  local t
+  for t in scripts/tests/*.test.sh .claude/hooks/*.test.sh; do
+    step "script test: $t"; "$t" >/dev/null || { echo "FAILED: $t (run it for details)" >&2; return 1; }
+  done
 }
 
 run_full() {
