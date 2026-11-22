@@ -18,10 +18,14 @@ arc-llm.workspace = true
 hex.workspace = true
 icu_properties.workspace = true
 proc-macro2.workspace = true
+# The store opens files without following symlinks and checks them on the handle (D45).
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 syn.workspace = true
+# The store's manifest is replaced by temp file + rename (D45).
+tempfile.workspace = true
 thiserror.workspace = true
 # `spawn_blocking` for the synchronous host calls of Phase 5 (D25, D39).
 tokio = { workspace = true, features = ["rt"] }
@@ -29,7 +33,6 @@ tokio = { workspace = true, features = ["rt"] }
 [dev-dependencies]
 # The paid fake client (`LlmClient::fake_paid`, guard required) for the budget test.
 arc-llm = { workspace = true, features = ["test-support"] }
-tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
 
 [lints]

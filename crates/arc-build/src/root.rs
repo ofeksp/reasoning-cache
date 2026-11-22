@@ -33,8 +33,10 @@ use crate::library::FunctionLibrary;
 use crate::phases::{Asker, Builder};
 use crate::{prompts, validate};
 
-/// One parameter as T sees it and an entry record keeps it: no value (D44 e, h).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// One parameter as T sees it and an entry record keeps it: no value (D44 e, h). A store
+/// manifest keeps it with the same fields (D45 b).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ParameterSpec {
     /// What the value is (its key in the payload).
@@ -459,6 +461,14 @@ impl EntryPoints {
         Ok(Self {
             registry: Arc::new(registry),
         })
+    }
+
+    /// Entry points re-registered by the store's loader (D45 d) from a manifest it checked:
+    /// the only path that registers keys without a [`ValidatedRoot`], crate-private.
+    pub(crate) fn from_registry(registry: DescriptionRegistry<Arc<EntryRecord>>) -> Self {
+        Self {
+            registry: Arc::new(registry),
+        }
     }
 
     /// The current registry, for resolving (exact or by similarity).

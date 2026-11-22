@@ -185,7 +185,7 @@ fn no_build(
     panic!("nothing may be built")
 }
 
-fn built(exec: &Executor, source: &str) -> (PathBuf, Arc<CacheModule>) {
+pub(crate) fn built(exec: &Executor, source: &str) -> (PathBuf, Arc<CacheModule>) {
     let built = memo_build(
         source,
         &SourceGate::default(),
@@ -1678,7 +1678,7 @@ fn previous_cut_is_tight_for_every_cap() {
 
 // ---- 03b: J in the loop, reuse search, registration (D41) ----
 
-const ADD_AGAIN: &str = "add two numbers together";
+pub(crate) const ADD_AGAIN: &str = "add two numbers together";
 
 /// `ADD_RS` already in the library under another wording, with `add`'s planned I/O.
 fn env_with_add_again() -> Env {

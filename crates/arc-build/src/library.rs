@@ -77,6 +77,22 @@ impl FunctionLibrary {
         self.entries.get(description)
     }
 
+    /// A library from re-registered parts (the store's loader, D45 d).
+    pub(crate) fn from_parts(
+        registry: FunctionRegistry,
+        entries: BTreeMap<String, LibraryEntry>,
+    ) -> Self {
+        Self {
+            registry: Arc::new(registry),
+            entries,
+        }
+    }
+
+    /// Every description with its entry, sorted by description (the store, D45 b).
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&str, &LibraryEntry)> {
+        self.entries.iter().map(|(d, e)| (d.as_str(), e))
+    }
+
     /// Every entry's component path (D43 h: never removed by cleanup).
     pub(crate) fn components(&self) -> impl Iterator<Item = PathBuf> + '_ {
         self.entries.values().map(|e| e.component.clone())
