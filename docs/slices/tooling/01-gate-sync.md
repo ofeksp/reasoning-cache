@@ -80,6 +80,12 @@ non-negative integers) reject anything else with exit 64. With `CI` set none of 
   `GATE_MIN_FREE_GB` free (default 30), with a message naming the free space, the path and what
   to delete (old worktree `target/` dirs, the gate-pr target). `fast`/`docs` don't check.
 
+- [ ] A15. `scripts/gate-linux` passes a disk floor to the in-guest gate: `GATE_LINUX_MIN_FREE_GB`
+  (default 5, validated like the others) becomes the guest's `GATE_MIN_FREE_GB`. Reason (found in
+  implementation): the Lima guest disk is 38 GB with ~11 GB free and a warm 23 GB `target/`, so the
+  host default of 30 refused every Linux gate; the guest target is never cold. Tested in
+  `scripts/test-gate-linux` (the floor reaches the fake guest's gate; a malformed value exits 64).
+
 **Hooks**
 - [ ] A11. The implementer `SubagentStop` hook (`.claude/hooks/gate-hook.sh`, 600 s timeout in
   `.claude/settings.json`, which this slice must not edit) no longer runs the gate itself, so
