@@ -1,0 +1,714 @@
+//! `build_cache` (D46) on scripted fakes: B and T share the `models` fake (Phases 1–4, Phase 5
+//! sources, then T's extractions), J has its own, the primitives client its own. Candidates are
+//! built with the implement tests' memoised real build, copied into each test's store.
+
+// `BuilderConfig` and `LlmPrimitivesConfig` are `#[non_exhaustive]`; tests set fields on defaults.
+#![allow(clippy::field_reassign_with_default)]
+
+use std::num::NonZeroU32;
+use std::os::unix::fs::PermissionsExt as _;
+use std::time::Duration;
+
+use arc_core::Value;
+use arc_embed::FakeEmbedder;
+use arc_host::{BuiltComponent, HostError, PrimitiveSettings};
+use arc_llm::{FakeTransport, Role, RoleConfigs};
+use serde_json::json;
+
+use super::*;
+use crate::artifacts::{Analysis, Parameter};
+use crate::display::{CUT_MARKER, MAX_DISPLAY_BYTES};
+use crate::implement::Feedback;
+use crate::implement::Stage;
+use crate::implement::tests::{
+    ADD_RS, ENTRY_RS, FRACTION, MORNING, MULTIPLY_RS, PASS, ROOT_DESC, TRANSCRIPT, analysis,
+    build_config, cost_of, data, fail, helper_reply, memo_build,
+};
+use crate::phases::tests::{private_tempdir, script};
+use crate::store::LoadEnv;
+
+const QUERY: &str = "QUERY-SENTINEL Maya picks 24 apples in the morning and 0.5 times as many \
+                     in the afternoon. How many apples does she pick?";
+const GOLDEN: &str = "GOLDEN-SENTINEL 36";
+const HAIKU: &str = "claude-haiku-5-5";
+
+/// The entry function, calling `lm` once whenever the morning amount is not 24 (the default
+/// Phase 3 value), so a test picks the runs that make a primitive call by its Phase 3 value
+/// and T's extracted value.
+fn root_lm_rs() -> String {
+    let source = ENTRY_RS
+        .replace(
+            "use arc_guest::{Error, Outputs, Value, call, load, narrate, store};",
+            "use arc_guest::{Error, Outputs, Value, call, host, load, narrate, store};",
+        )
+        .replace(
+            "    let product = call(",
+            "    if morning != 24.0 {\n        let said = host::lm(\"say yes\");\n        \
+             narrate(&format!(\"lm said {said:?}\")).map_err(err)?;\n    }\n\n    let product = call(",
+        );
+    assert!(source.contains("host::lm"));
+    source
+}
+
+fn texts() -> RootTexts<'static> {
+    RootTexts {
+        query: QUERY,
+        transcript: TRANSCRIPT,
+        golden: GOLDEN,
+    }
+}
+
+/// Phases 1–4 replies for `a`.
+fn analysis_replies(a: &Analysis) -> Vec<String> {
+    let plan = json!({
+        "functions": a.plan.functions, "order": a.plan.order, "root": a.plan.root,
+    });
+    vec![
+        serde_json::to_string(&a.isolation).unwrap(),
+        serde_json::to_string(&a.decomposition).unwrap(),
+        serde_json::to_string(&a.parameters).unwrap(),
+        plan.to_string(),
+    ]
+}
+
+/// The analysis with the morning amount `morning` in Phase 3.
+fn analysis_with(morning: i64) -> Analysis {
+    let mut a = analysis();
+    a.parameters.parameters[0] = Parameter {
+        value: json!(morning),
+        ..a.parameters.parameters[0].clone()
+    };
+    a
+}
+
+/// Phases 1–4 and Phase 5's three sources (root source `root`).
+fn attempt_replies(a: &Analysis, root: &str) -> Vec<String> {
+    let mut replies = analysis_replies(a);
+    replies.push(
+        json!({"source": MULTIPLY_RS,
+               "test_inputs": {"quantity to multiply": 24, "fraction to multiply by": 0.5}})
+        .to_string(),
+    );
+    replies.push(helper_reply(ADD_RS, &json!(3), &json!(4)));
+    replies.push(json!({ "source": root }).to_string());
+    replies
+}
+
+/// T's reply with this morning amount.
+fn extracted(morning: i64) -> String {
+    json!({"parameters": {MORNING: morning, FRACTION: 0.5}}).to_string()
+}
+
+/// One build's fakes and environment.
+struct Rig {
+    models: Arc<FakeTransport>,
+    judge: Arc<FakeTransport>,
+    prims: Arc<FakeTransport>,
+    env: BuildEnv,
+    dir: tempfile::TempDir,
+}
+
+impl Rig {
+    fn new(cfg: BuilderConfig) -> Self {
+        let (models, judge, prims) = (
+            Arc::new(FakeTransport::new()),
+            Arc::new(FakeTransport::new()),
+            Arc::new(FakeTransport::new()),
+        );
+        let client = |fake: &Arc<FakeTransport>| {
+            Arc::new(LlmClient::fake(RoleConfigs::defaults(), Arc::clone(fake)))
+        };
+        let embedder = Arc::new(FakeEmbedder::new(256).unwrap());
+        let mut env = BuildEnv::new(client(&models), client(&judge), embedder, build_config())
+            .with_build_fn(memo_build);
+        env.builder = cfg;
+        env.primitives = Some((client(&prims), LlmPrimitivesConfig::default()));
+        Self {
+            models,
+            judge,
+            prims,
+            env,
+            dir: private_tempdir(),
+        }
+    }
+
+    fn script(&self, models: &[String], judge: &[&str]) {
+        let models: Vec<&str> = models.iter().map(String::as_str).collect();
+        script(&self.models, &models);
+        script(&self.judge, judge);
+    }
+
+    fn store(&self) -> PathBuf {
+        self.dir.path().join("store")
+    }
+
+    fn key(&self) -> StoreKey {
+        StoreKey::at(&self.dir.path().join("key/store.key")).unwrap()
+    }
+
+    async fn build(&self) -> Result<BuildOutcome, BuildFailure> {
+        build_cache(texts(), &self.store(), self.key(), &self.env).await
+    }
+
+    fn requests(&self) -> (usize, usize, usize) {
+        (self.models.calls(), self.judge.calls(), self.prims.calls())
+    }
+
+    fn wasm_files(&self) -> BTreeSet<OsString> {
+        components(&self.store())
+    }
+
+    fn load(&self) -> crate::LoadedCache {
+        let env = LoadEnv {
+            executor: Arc::new(Executor::new(&HostConfig::default()).unwrap()),
+            gate: Arc::new(SourceGate::default()),
+            config: Arc::new(self.env.builder.clone()),
+            embedder: Arc::clone(&self.env.embedder),
+            entry_min_score: 0.5,
+        };
+        CacheStore::new(self.store(), self.key())
+            .load(&env)
+            .unwrap()
+    }
+}
+
+/// N extraction rounds.
+fn cfg(rounds: u8) -> BuilderConfig {
+    let mut c = BuilderConfig::default();
+    c.extraction_round_trips = rounds;
+    c
+}
+
+#[track_caller]
+fn err(r: Result<BuildOutcome, BuildFailure>) -> BuildFailure {
+    match r {
+        Err(e) => e,
+        Ok(o) => panic!("expected a failure, got {o:?}"),
+    }
+}
+
+fn ok(r: Result<BuildOutcome, BuildFailure>) -> BuildOutcome {
+    r.unwrap_or_else(|e| panic!("build failed: {e}"))
+}
+
+fn wasm_name(source: &str) -> OsString {
+    use sha2::Digest as _;
+    format!("{}.wasm", hex::encode(sha2::Sha256::digest(source))).into()
+}
+
+/// A reply's cost on the primitives fake (`arc-llm` default T usage of the replies scripted).
+fn haiku_cost() -> u64 {
+    let usage: arc_llm::wire::Usage =
+        serde_json::from_value(json!({"input_tokens": 120, "output_tokens": 30})).unwrap();
+    let prices = arc_llm::PriceTable::bundled().unwrap();
+    prices.cost(&usage, HAIKU).total().0
+}
+
+fn haiku_reply(text: &str) -> String {
+    json!({
+        "id": "msg_test", "type": "message", "role": "assistant", "model": HAIKU,
+        "content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
+        "usage": {"input_tokens": 120, "output_tokens": 30},
+    })
+    .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn d1_builds_saves_and_reports_a_loadable_cache() {
+    let rig = Rig::new(cfg(2));
+    let mut models = attempt_replies(&analysis(), ENTRY_RS);
+    models.extend([extracted(24), extracted(24)]);
+    rig.script(&models, &[PASS; 6]);
+    let out = ok(rig.build().await);
+    // Phases 1–4, three sources, two T rounds; J: three functions, stage 1, two rounds.
+    assert_eq!(rig.requests(), (9, 6, 0));
+    assert_eq!(out.attempts, 1);
+    assert_eq!(out.store_dir, rig.store());
+    let template = analysis().parameters.template;
+    let keys: BTreeSet<&str> = out.entry_keys.iter().map(String::as_str).collect();
+    assert_eq!(keys, BTreeSet::from([template.as_str(), QUERY]));
+    let mut functions = out.functions.clone();
+    functions.sort();
+    let mut planned: Vec<String> = (analysis().plan.functions.iter())
+        .map(|f| f.description.clone())
+        .collect();
+    planned.sort();
+    assert_eq!(functions, planned);
+    // Every call charged its actual cost at the bundled prices (15 replies of 100/50 tokens).
+    assert_eq!(out.spent, MicroUsd(15 * cost_of(50)));
+    // Bottom-up: Phase 5 asked for multiply, add, then the root.
+    let reqs = rig.models.requests();
+    let asked: Vec<Value> = reqs[4..7]
+        .iter()
+        .map(|r| data(r)["function"]["root"].clone())
+        .collect();
+    assert_eq!(asked, [json!(false), json!(false), json!(true)]);
+
+    let loaded = rig.load();
+    assert_eq!(loaded.library.len(), 3);
+    let reg = loaded.entry_points.registry();
+    let record = reg.get_exact(QUERY).unwrap();
+    assert_eq!(record.root, ROOT_DESC);
+    assert!(reg.get_exact(&template).is_some());
+    // The listed components are there and nothing else the build made.
+    let listed: BTreeSet<OsString> = [MULTIPLY_RS, ADD_RS, ENTRY_RS]
+        .iter()
+        .map(|s| wasm_name(s))
+        .collect();
+    assert_eq!(rig.wasm_files(), listed);
+    let shown = out.to_string();
+    assert!(
+        shown.contains("QUERY-SENTINEL") && shown.contains("1 attempt"),
+        "{shown}"
+    );
+}
+
+#[tokio::test]
+async fn d2_caller_errors_are_refused_before_any_call() {
+    type Setup = Box<dyn Fn(&mut BuildEnv) -> RootTexts<'static>>;
+    let cases: Vec<(&str, Setup)> = vec![
+        (
+            "blank query",
+            Box::new(|_| RootTexts {
+                query: "  ",
+                ..texts()
+            }),
+        ),
+        (
+            "blank golden",
+            Box::new(|_| RootTexts {
+                golden: "",
+                ..texts()
+            }),
+        ),
+        (
+            "long transcript",
+            Box::new(|e| {
+                e.builder.max_transcript_bytes = 8;
+                texts()
+            }),
+        ),
+        (
+            "attempts 0",
+            Box::new(|e| {
+                e.builder.build_attempts = 0;
+                texts()
+            }),
+        ),
+        (
+            "attempts 4",
+            Box::new(|e| {
+                e.builder.build_attempts = 4;
+                texts()
+            }),
+        ),
+        (
+            "bad threshold",
+            Box::new(|e| {
+                e.entry_min_score = 2.0;
+                texts()
+            }),
+        ),
+    ];
+    for (what, setup) in cases {
+        let mut rig = Rig::new(cfg(1));
+        rig.script(&attempt_replies(&analysis(), ENTRY_RS), &[PASS; 4]);
+        let t = setup(&mut rig.env);
+        let e = err(build_cache(t, &rig.store(), rig.key(), &rig.env).await);
+        assert_eq!(rig.requests(), (0, 0, 0), "{what}");
+        assert_eq!((e.attempts, e.spent), (0, MicroUsd::ZERO), "{what}");
+        match (what, &e.error) {
+            ("attempts 0", BuildError::Config(ConfigError::Zero { field })) => {
+                assert_eq!(*field, "build_attempts");
+            }
+            ("attempts 4", BuildError::Config(ConfigError::TooManyAttempts { value: 4 })) => {}
+            (_, BuildError::InvalidInput { .. }) if !what.starts_with("attempts") => {}
+            _ => panic!("{what}: {e:?}"),
+        }
+    }
+
+    // A symlinked or group-writable store directory.
+    let rig = Rig::new(cfg(1));
+    let real = rig.dir.path().join("real");
+    fs::create_dir(&real).unwrap();
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::symlink(&real, rig.store()).unwrap();
+    let e = err(rig.build().await);
+    assert!(
+        matches!(&e.error, BuildError::StoreDir(s) if matches!(**s, StoreError::UnsafeDir { problem: FileProblem::Symlink, .. })),
+        "{e:?}"
+    );
+    fs::remove_file(rig.store()).unwrap();
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o770)).unwrap();
+    let e = err(build_cache(texts(), &real, rig.key(), &rig.env).await);
+    assert!(
+        matches!(&e.error, BuildError::StoreDir(s) if matches!(**s, StoreError::UnsafeDir { problem: FileProblem::Writable, .. })),
+        "{e:?}"
+    );
+    assert_eq!(rig.requests(), (0, 0, 0));
+    // A missing store directory and its ancestors are created 0700.
+    let nested = rig.dir.path().join("a/b/store");
+    let guard = lock_store(&nested).unwrap();
+    for dir in [rig.dir.path().join("a"), nested.clone()] {
+        let mode = fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
+    }
+    drop(guard);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn d3_lock_and_manifest_refusals_and_release() {
+    let rig = Rig::new(cfg(1));
+    rig.script(&attempt_replies(&analysis(), ENTRY_RS), &[PASS; 4]);
+    // Held by another build in this process.
+    let held = lock_store(&rig.store()).unwrap();
+    let e = err(rig.build().await);
+    assert!(matches!(e.error, BuildError::Locked { .. }), "{e:?}");
+    assert_eq!(rig.requests(), (0, 0, 0));
+    drop(held);
+    // Released after a dropped build future: the future waits on a slow B.
+    let slow = Rig::new(cfg(1));
+    let delayed = Arc::new(FakeTransport::new().with_delay(Duration::from_secs(30)));
+    script(&delayed, &["{}"]);
+    let mut env = slow.env.clone();
+    env.models = Arc::new(LlmClient::fake(
+        RoleConfigs::defaults(),
+        Arc::clone(&delayed),
+    ));
+    let store = slow.store();
+    let pending = build_cache(texts(), &store, slow.key(), &env);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), pending)
+            .await
+            .is_err()
+    );
+    assert_eq!(delayed.calls(), 1, "the build was mid-call");
+    drop(lock_store(&store).unwrap());
+    // A symlinked lock file.
+    let target = slow.dir.path().join("elsewhere");
+    fs::write(&target, b"").unwrap();
+    fs::remove_file(store.join(LOCK_FILE)).unwrap();
+    std::os::unix::fs::symlink(&target, store.join(LOCK_FILE)).unwrap();
+    let e = err(build_cache(texts(), &store, slow.key(), &slow.env).await);
+    assert!(
+        matches!(&e.error, BuildError::StoreDir(s) if matches!(**s, StoreError::UnsafeFile { problem: FileProblem::Symlink, .. })),
+        "{e:?}"
+    );
+    assert_eq!(slow.requests(), (0, 0, 0));
+    // An existing manifest, after a build that released its lock on an error.
+    fs::write(rig.store().join(MANIFEST_FILE), b"x").unwrap();
+    let e = err(rig.build().await);
+    assert!(
+        matches!(e.error, BuildError::ManifestExists { .. }),
+        "{e:?}"
+    );
+    assert_eq!(rig.requests(), (0, 0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn d4_root_failure_fails_once_or_is_retried_with_an_attempt_index() {
+    // Stage 1 fails (J), one attempt: the failure, no manifest, components swept.
+    let rig = Rig::new(cfg(1));
+    rig.script(
+        &attempt_replies(&analysis(), ENTRY_RS),
+        &[PASS, PASS, PASS, &fail(&["STAGE1-CRITIQUE"])],
+    );
+    let e = err(rig.build().await);
+    match &e.error {
+        BuildError::RootFailed { failure, attempts } => {
+            assert_eq!((failure.stage, *attempts), (RootStage::Correctness, 1));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(e.to_string().contains("STAGE1-CRITIQUE"), "{e}");
+    assert_eq!(e.spent, MicroUsd(11 * cost_of(50)));
+    assert!(!rig.store().join(MANIFEST_FILE).exists());
+    assert!(rig.wasm_files().is_empty(), "{:?}", rig.wasm_files());
+    assert!(rig.store().join(LOCK_FILE).is_file());
+
+    // Stage 2 fails (T's values make J fail), one attempt.
+    let rig = Rig::new(cfg(1));
+    let mut models = attempt_replies(&analysis(), ENTRY_RS);
+    models.push(extracted(25));
+    rig.script(&models, &[PASS, PASS, PASS, PASS, &fail(&["wrong"])]);
+    let e = err(rig.build().await);
+    assert!(
+        matches!(&e.error, BuildError::RootFailed { failure, attempts: 1 }
+            if failure.stage == RootStage::Extraction { round: 0 }),
+        "{e:?}"
+    );
+    assert!(rig.wasm_files().is_empty());
+
+    // Two attempts: the first fails Stage 1, the second passes.
+    let mut c = cfg(1);
+    c.build_attempts = 2;
+    let rig = Rig::new(c);
+    let mut models = attempt_replies(&analysis(), ENTRY_RS);
+    models.extend(attempt_replies(&analysis(), ENTRY_RS));
+    models.push(extracted(24));
+    let critique = fail(&["try again"]);
+    rig.script(
+        &models,
+        &[PASS, PASS, PASS, &critique, PASS, PASS, PASS, PASS, PASS],
+    );
+    let out = ok(rig.build().await);
+    assert_eq!(out.attempts, 2);
+    assert_eq!(rig.requests(), (15, 9, 0));
+    let reqs = rig.models.requests();
+    assert!(data(&reqs[0]).get("attempt").is_none());
+    assert_eq!(data(&reqs[7])["attempt"], json!(1));
+    assert_eq!(data(&reqs[7])["query"], json!(QUERY));
+    assert_eq!(rig.load().library.len(), 3);
+}
+
+/// A build function that fails as the build environment would (a host fault).
+fn faulty_build(
+    _: &str,
+    _: &SourceGate,
+    _: &Path,
+    _: &FunctionBuildConfig,
+) -> Result<BuiltComponent, HostError> {
+    Err(HostError::InvalidComponent)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn d5_other_errors_are_not_retried() {
+    let mut c = cfg(1);
+    c.build_attempts = 3;
+    // Exhausted: a source the gate rejects, one iteration.
+    let mut exhausted = c.clone();
+    exhausted.max_function_iterations = 1;
+    let rig = Rig::new(exhausted);
+    let mut models = analysis_replies(&analysis());
+    models.push(
+        json!({"source": "use std::collections::HashMap;\n",
+                       "test_inputs": {"quantity to multiply": 1, "fraction to multiply by": 1}})
+        .to_string(),
+    );
+    models.extend(attempt_replies(&analysis(), ENTRY_RS));
+    rig.script(&models, &[PASS; 8]);
+    let e = err(rig.build().await);
+    assert!(
+        matches!(&e.error, BuildError::Implement(i) if matches!(**i, ImplementError::Exhausted { .. })),
+        "{e:?}"
+    );
+    assert_eq!((rig.requests(), e.attempts), ((5, 0, 0), 1));
+
+    // A cost-cap refusal of B's first call.
+    let mut tiny = c.clone();
+    tiny.max_build_cost = MicroUsd(1);
+    let rig = Rig::new(tiny);
+    rig.script(&attempt_replies(&analysis(), ENTRY_RS), &[PASS; 4]);
+    let e = err(rig.build().await);
+    assert!(
+        matches!(
+            &e.error,
+            BuildError::CostCap {
+                phase: Phase::Isolation,
+                function: None,
+                ..
+            }
+        ),
+        "{e:?}"
+    );
+    assert_eq!((rig.requests(), e.attempts), ((0, 0, 0), 1));
+
+    // A model error in Phase 1.
+    let rig = Rig::new(c.clone());
+    rig.models.push_api_error(400, "bad request");
+    rig.script(&attempt_replies(&analysis(), ENTRY_RS), &[PASS; 4]);
+    let e = err(rig.build().await);
+    assert!(
+        matches!(&e.error, BuildError::Phase(p) if matches!(**p, PhaseError::Llm { .. })),
+        "{e:?}"
+    );
+    assert_eq!(rig.requests(), (1, 0, 0));
+
+    // A host fault.
+    let mut rig = Rig::new(c);
+    rig.env = rig.env.clone().with_build_fn(faulty_build);
+    rig.script(&attempt_replies(&analysis(), ENTRY_RS), &[PASS; 4]);
+    let e = err(rig.build().await);
+    assert!(
+        matches!(&e.error, BuildError::Implement(i) if matches!(**i, ImplementError::Host { .. })),
+        "{e:?}"
+    );
+    assert_eq!(rig.requests(), (5, 0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn d6_sweep_keeps_pre_existing_files_and_listed_components() {
+    let rig = Rig::new(cfg(1));
+    let store = rig.store();
+    fs::create_dir(&store).unwrap();
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
+    let stray: OsString = format!("{}.wasm", "0".repeat(64)).into();
+    fs::write(store.join(&stray), b"not a component").unwrap();
+    // A failed build: only the stray stays.
+    let mut models = attempt_replies(&analysis(), ENTRY_RS);
+    models.push(extracted(24));
+    rig.script(&models, &[PASS, PASS, PASS, &fail(&["no"])]);
+    err(rig.build().await);
+    assert_eq!(rig.wasm_files(), BTreeSet::from([stray.clone()]));
+    // A successful build: the listed components and the stray.
+    let rig2 = Rig::new(cfg(1));
+    let mut models = attempt_replies(&analysis(), ENTRY_RS);
+    models.push(extracted(24));
+    rig2.script(&models, &[PASS; 5]);
+    let out = ok(build_cache(texts(), &store, rig2.key(), &rig2.env).await);
+    assert_eq!(out.attempts, 1);
+    let mut expected: BTreeSet<OsString> = [MULTIPLY_RS, ADD_RS, ENTRY_RS]
+        .iter()
+        .map(|s| wasm_name(s))
+        .collect();
+    expected.insert(stray);
+    assert_eq!(rig.wasm_files(), expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m1_m2_m4_primitive_calls_in_phase_5_and_root_runs_are_charged() {
+    let rig = Rig::new(cfg(1));
+    let root = root_lm_rs();
+    let a = analysis_with(26);
+    let mut models = attempt_replies(&a, &root);
+    models.push(extracted(26));
+    rig.script(&models, &[PASS; 5]);
+    for _ in 0..3 {
+        rig.prims.push_raw(haiku_reply("yes"));
+    }
+    let out = ok(rig.build().await);
+    // The root's Phase 5 run, its Stage 1 run and its Stage 2 run each called `lm` once.
+    assert_eq!(rig.requests(), (8, 5, 3));
+    assert_eq!(out.spent, MicroUsd(13 * cost_of(50) + 3 * haiku_cost()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m3_a_refused_primitive_ends_the_build_naming_the_function_or_stage() {
+    let huge = PrimitiveSettings {
+        role: Role::Target,
+        max_tokens: NonZeroU32::MAX,
+    };
+    let refusing = |rig: &mut Rig| {
+        let mut p = LlmPrimitivesConfig::default();
+        p.lm = huge;
+        let client = rig.env.primitives.as_ref().unwrap().0.clone();
+        rig.env.primitives = Some((client, p));
+    };
+    // Phase 5: the root's run (morning 26) is refused.
+    let mut rig = Rig::new(cfg(1));
+    refusing(&mut rig);
+    let root = root_lm_rs();
+    let mut models = attempt_replies(&analysis_with(26), &root);
+    models.push(extracted(26));
+    rig.script(&models, &[PASS; 5]);
+    rig.prims.push_raw(haiku_reply("never"));
+    let e = err(rig.build().await);
+    match &e.error {
+        BuildError::CostCap {
+            phase: Phase::Primitive { stage: None },
+            function: Some(f),
+            source,
+        } => {
+            assert_eq!(f, "total");
+            assert!(matches!(**source, CostCapError::OverCap { .. }));
+        }
+        other => panic!("{other:?}"),
+    }
+    // No J call for the root, no T call, nothing sent by the primitive.
+    assert_eq!(rig.requests(), (7, 2, 0));
+    assert!(e.to_string().contains("function total"), "{e}");
+
+    // Root validation Stage 2: Phase 5 and Stage 1 run with 24, T extracts 26.
+    let mut rig = Rig::new(cfg(2));
+    refusing(&mut rig);
+    let mut models = attempt_replies(&analysis(), &root);
+    models.extend([extracted(26), extracted(26)]);
+    rig.script(&models, &[PASS; 6]);
+    let e = err(rig.build().await);
+    assert!(
+        matches!(
+            &e.error,
+            BuildError::CostCap {
+                phase: Phase::Primitive {
+                    stage: Some(RootStage::Extraction { round: 0 })
+                },
+                function: None,
+                ..
+            }
+        ),
+        "{e:?}"
+    );
+    // J judged three functions and Stage 1; nothing after the refusal.
+    assert_eq!(rig.requests(), (8, 4, 0));
+    assert!(e.to_string().contains("stage 2 (round 0)"), "{e}");
+    assert!(!rig.store().join(MANIFEST_FILE).exists());
+}
+
+#[test]
+fn e1_untrusted_text_is_escaped_and_cut_in_display() {
+    const NASTY: &str = "a\u{1b}[31mred\r\u{202e}evil\u{200b}z\u{85}\u{7f}";
+    let raw_free = |shown: &str| {
+        assert!(
+            !shown
+                .chars()
+                .any(|c| c.is_control() || crate::validate::is_format_char(c)),
+            "{shown:?}"
+        );
+    };
+    let check = |shown: &str| {
+        raw_free(shown);
+        let escaped = "a\\u{1b}[31mred\\u{d}\\u{202e}evil\\u{200b}z\\u{85}\\u{7f}";
+        assert!(shown.contains(escaped), "{shown}");
+    };
+    let failure = |reason| BuildError::RootFailed {
+        failure: Box::new(RootFailure {
+            stage: RootStage::Correctness,
+            reason,
+            extracted: None,
+        }),
+        attempts: 1,
+    };
+    let critique = failure(RootFailReason::JudgeFailed {
+        member: 0,
+        critiques: vec![NASTY.to_owned()],
+    });
+    check(&critique.to_string());
+    let feedback = failure(RootFailReason::RunFailed {
+        feedback: vec![Feedback {
+            stage: Stage::Run,
+            message: NASTY.to_owned(),
+        }],
+    });
+    check(&feedback.to_string());
+    let key = BuildError::EntryPoints(Box::new(EntryPointError::Registry(
+        arc_core::RegistryError::Duplicate {
+            description: NASTY.to_owned(),
+        },
+    )));
+    // The registry's message already Debug-quotes the key; it is escaped again, never raw.
+    raw_free(&key.to_string());
+    assert!(key.to_string().contains("evil"));
+    let outcome = BuildOutcome {
+        store_dir: PathBuf::from("/tmp/x"),
+        entry_keys: vec![NASTY.to_owned()],
+        functions: vec![],
+        attempts: 1,
+        spent: MicroUsd::ZERO,
+    };
+    check(&outcome.to_string());
+
+    // A 1 KiB field is cut to 256 bytes plus the marker.
+    let long = "\u{202e}".repeat(1024 / 3);
+    let cut = display_safe(&long);
+    let body = cut.strip_suffix(CUT_MARKER).unwrap();
+    assert!(body.len() <= MAX_DISPLAY_BYTES && body.len() > MAX_DISPLAY_BYTES - 10);
+    assert!(!body.contains(CUT_MARKER));
+    let shown = failure(RootFailReason::JudgeFailed {
+        member: 0,
+        critiques: vec!["x".repeat(1024)],
+    })
+    .to_string();
+    assert!(shown.contains(&format!("{}{CUT_MARKER}", "x".repeat(MAX_DISPLAY_BYTES))));
+    assert!(!shown.contains(&"x".repeat(MAX_DISPLAY_BYTES + 1)));
+    assert_eq!(display_safe("plain\\"), "plain\\\\");
+}

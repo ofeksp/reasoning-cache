@@ -119,7 +119,7 @@ fn cache_dir() -> PathBuf {
         .join(&key[..16])
 }
 
-fn cargo_home() -> PathBuf {
+pub(crate) fn cargo_home() -> PathBuf {
     std::env::var_os("CARGO_HOME")
         .filter(|h| !h.is_empty())
         .map_or_else(
@@ -130,7 +130,7 @@ fn cargo_home() -> PathBuf {
 
 /// Shares `arc-host`'s function-build directories, so the template's dependencies stay warm
 /// (the `function-build` nextest group serialises these builds).
-fn build_config() -> FunctionBuildConfig {
+pub(crate) fn build_config() -> FunctionBuildConfig {
     let root = workspace_root();
     let mut config = FunctionBuildConfig::new(&cache_dir());
     config.target_dir = root.join("target/guests-fn");
@@ -147,7 +147,7 @@ fn wasm_path(cache: &Path, source: &str) -> PathBuf {
 /// The real build into the shared [`cache_dir`], skipped when this exact source was already
 /// built there (same gate check first), then copied to `cache` (each test's own directory,
 /// so the loop's cleanup, D43 h, never removes a shared file) unless it is already there.
-fn memo_build(
+pub(crate) fn memo_build(
     source: &str,
     gate: &SourceGate,
     cache: &Path,
@@ -432,7 +432,7 @@ pub(crate) fn builder_with(
     .unwrap()
 }
 
-fn helper_reply(source: &str, first: &Value, second: &Value) -> String {
+pub(crate) fn helper_reply(source: &str, first: &Value, second: &Value) -> String {
     json!({"source": source, "test_inputs": {FIRST: first, SECOND: second}}).to_string()
 }
 

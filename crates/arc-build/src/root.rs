@@ -10,7 +10,8 @@
 //!
 //! The paper gives no N, pass rule, failure handling, T prompt, reply format or entry schema:
 //! those are D44. A failed validation is a value ([`RootValidation::Failed`]); model, budget
-//! and host errors abort ([`RootError`]). There is no fix loop back to B (slice 06 decides).
+//! and host errors abort ([`RootError`]). There is no fix loop back to B: `build_cache` retries
+//! the whole pipeline instead (D46 c).
 //!
 //! [`BuilderConfig::extraction_round_trips`]: crate::BuilderConfig::extraction_round_trips
 
@@ -27,7 +28,7 @@ use serde_json::json;
 use crate::artifacts::{Analysis, PlannedFunction};
 use crate::cost::CostCapError;
 use crate::error::{Phase, PhaseError};
-use crate::implement::{Feedback, HostEnv, HostFault, run_function};
+use crate::implement::{Feedback, HostEnv, HostFault, RunError, run_function};
 use crate::judge::{Judge, Reference, Verdict};
 use crate::library::FunctionLibrary;
 use crate::phases::{Asker, Builder};
@@ -104,7 +105,7 @@ pub struct RootTexts<'a> {
 }
 
 /// Which stage failed (D44 g).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RootStage {
     /// Stage 1: the root on the Phase 3 values, judged against the golden label.
     Correctness,
@@ -167,10 +168,11 @@ pub enum RootError {
         /// What is wrong.
         problems: Vec<String>,
     },
-    /// The build budget refused a T or J call (D43 f); nothing was sent.
+    /// The build budget refused a T or J call (D43 f), or a primitive call of a root run
+    /// ([`Phase::Primitive`] naming the stage, D46 f); nothing was sent.
     #[error("root validation: {phase}: {source}")]
     CostCap {
-        /// Whose call: [`Phase::Extraction`] (T) or [`Phase::Judge`].
+        /// Whose call: [`Phase::Extraction`] (T), [`Phase::Judge`] or [`Phase::Primitive`].
         phase: Phase,
         /// The refusal (boxed: it is large).
         #[source]
@@ -255,7 +257,7 @@ impl Builder {
                 extracted,
             }))
         };
-        if let Some(reason) = root.check(phase3).await? {
+        if let Some(reason) = root.check(RootStage::Correctness, phase3).await? {
             return failed(RootStage::Correctness, reason, None);
         }
         let specs: Vec<ParameterSpec> = (params.iter())
@@ -273,7 +275,7 @@ impl Builder {
                     return failed(stage, RootFailReason::ExtractionInvalid { problems }, None);
                 }
             };
-            if let Some(reason) = root.check(extracted.clone()).await? {
+            if let Some(reason) = root.check(stage, extracted.clone()).await? {
                 return failed(stage, reason, Some(extracted));
             }
         }
@@ -381,10 +383,21 @@ impl Builder {
 impl Root<'_> {
     /// Runs the root on `payload` with Phase 5's dispatch and checks (D44 c), then has J
     /// judge it: the failure reason, or `None` when both pass.
-    async fn check(&self, payload: Outputs) -> Result<Option<RootFailReason>, RootError> {
+    async fn check(
+        &self,
+        stage: RootStage,
+        payload: Outputs,
+    ) -> Result<Option<RootFailReason>, RootError> {
         let registry = self.library.registry();
         let run = run_function(self.function, &self.module, payload, self.env, registry);
-        let run = match run.await.map_err(|source| RootError::Host { source })? {
+        let run = run.await.map_err(|e| match e {
+            RunError::Host(source) => RootError::Host { source },
+            RunError::CostCap(source) => RootError::CostCap {
+                phase: Phase::Primitive { stage: Some(stage) },
+                source: Box::new(source),
+            },
+        });
+        let run = match run? {
             Ok(run) => run,
             Err(feedback) => return Ok(Some(RootFailReason::RunFailed { feedback })),
         };
