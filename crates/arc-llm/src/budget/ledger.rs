@@ -105,8 +105,8 @@ struct Record {
     estimate_micro_usd: Option<u64>,
     #[serde(default)]
     cost_micro_usd: Option<u64>,
-    #[serde(default, rename = "by_model")]
-    _by_model: IgnoredAny,
+    #[serde(default)]
+    by_model: BTreeMap<String, u64>,
     #[serde(default, rename = "unknown_models")]
     _unknown_models: IgnoredAny,
     #[serde(default, rename = "nonstandard")]
@@ -251,6 +251,22 @@ impl Ledger {
                         .and_then(|&i| entries.get_mut(i))
                         .filter(|e| e.open)
                         .ok_or_else(|| bad("no open reservation with this id"))?;
+                    if entry.run_id != rec.run_id || entry.role != rec.role {
+                        return Err(bad("run or role differs from its reservation"));
+                    }
+                    // What the writer produces (`Reservation::record`, D50 e): a release is
+                    // free, and a settle's per-model costs sum (saturating) to its cost.
+                    let sum = rec
+                        .by_model
+                        .values()
+                        .fold(0, |s: u64, c| s.saturating_add(*c));
+                    let consistent = match rec.kind {
+                        Kind::Release => cost == 0 && rec.by_model.is_empty(),
+                        _ => sum == cost,
+                    };
+                    if !consistent {
+                        return Err(bad("cost does not match its kind or by_model"));
+                    }
                     entry.amount = MicroUsd(cost);
                     entry.open = false;
                 }

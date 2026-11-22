@@ -902,11 +902,9 @@ fn closing_line_needs_a_cost_and_an_open_reservation() {
     let (_d, p) = ledger_with(&[r1.clone(), close_line("settle", "r1", None)], false);
     assert_corrupt(&p, 2);
     for second in ["settle", "release"] {
-        let lines = [
-            r1.clone(),
-            close_line("settle", "r1", Some(1)),
-            close_line(second, "r1", Some(0)),
-        ];
+        let mut settle = close_line("settle", "r1", Some(1));
+        settle["by_model"] = json!({ OPUS: 1 });
+        let lines = [r1.clone(), settle, close_line(second, "r1", Some(0))];
         let (_d, p) = ledger_with(&lines, false);
         assert_corrupt(&p, 3);
     }
@@ -1165,4 +1163,133 @@ fn planted_fifo_is_refused_without_hanging() {
         matches!(reserve, Some(BudgetError::UnsafeLedger { .. })),
         "{reserve:?}"
     );
+}
+
+/// A closing line must agree with the reservation it closes; a release must be free and a
+/// settle's `by_model` must sum (saturating) to its cost (D50 e, M2-triage ledger M2).
+#[test]
+fn closing_line_must_match_its_reservation() {
+    let r1 = || reserve_line("r1", "x", NOV, 5);
+    let close = |kind: &str, cost: u64, edit: &dyn Fn(&mut Value)| {
+        let mut l = close_line(kind, "r1", Some(cost));
+        edit(&mut l);
+        l
+    };
+    let corrupt = [
+        (
+            "wrong run",
+            close("release", 0, &|l| l["run_id"] = json!("y")),
+        ),
+        (
+            "wrong role",
+            close("release", 0, &|l| l["role"] = json!("T")),
+        ),
+        ("release with a cost", close("release", 1, &|_| {})),
+        (
+            "release with by_model",
+            close("release", 0, &|l| l["by_model"] = json!({ OPUS: 0 })),
+        ),
+        (
+            "settle over by_model",
+            close("settle", 3, &|l| {
+                l["by_model"] = json!({ OPUS: 1, HAIKU: 1 });
+            }),
+        ),
+        (
+            "settle under by_model",
+            close("settle", 1, &|l| {
+                l["by_model"] = json!({ OPUS: 1, HAIKU: 1 });
+            }),
+        ),
+        ("settle without by_model", close("settle", 2, &|_| {})),
+        (
+            "by_model sum saturates",
+            close("settle", u64::MAX - 1, &|l| {
+                l["by_model"] = json!({ OPUS: u64::MAX, HAIKU: 1 });
+            }),
+        ),
+    ];
+    for (name, line) in corrupt {
+        let (_d, p) = ledger_with(&[r1(), line], false);
+        let g = guard(config(&p, "run", u64::MAX, u64::MAX));
+        match g.reserve(Role::Target, &req(Role::Target)) {
+            Err(BudgetError::Ledger { line: 2, .. }) => {}
+            other => panic!("{name}: {other:?}"),
+        }
+        assert!(
+            matches!(g.report(), Err(BudgetError::Ledger { .. })),
+            "{name}"
+        );
+    }
+    // The matching forms read.
+    let ok = [
+        close("release", 0, &|_| {}),
+        close("settle", 0, &|_| {}),
+        close("settle", 2, &|l| {
+            l["by_model"] = json!({ OPUS: 1, HAIKU: 1 });
+        }),
+        close("settle", u64::MAX, &|l| {
+            l["by_model"] = json!({ OPUS: u64::MAX, HAIKU: 1 });
+        }),
+    ];
+    for line in ok {
+        let (_d, p) = ledger_with(&[r1(), line.clone()], false);
+        let g = guard(config(&p, "run", u64::MAX, u64::MAX));
+        assert!(g.report().is_ok(), "{line}");
+    }
+}
+
+/// Every kind of line the current writer produces reads back (D50 e).
+#[test]
+fn every_written_line_reads_back() {
+    let (_d, path) = ledger();
+    let g = guard(config(&path, "run", u64::MAX, u64::MAX));
+    // Several models via iterations, one model twice.
+    let usage = json!({
+        "input_tokens": 0, "output_tokens": 0,
+        "iterations": [
+            {"type": "message", "model": OPUS, "input_tokens": 1000, "output_tokens": 10},
+            {"type": "message", "model": OPUS, "input_tokens": 10, "output_tokens": 10},
+            {"type": "fallback_message", "model": HAIKU, "input_tokens": 1000, "output_tokens": 500}
+        ]
+    });
+    g.reserve(Role::Source, &req(Role::Source))
+        .unwrap()
+        .settle(&served(HAIKU, &usage))
+        .unwrap();
+    // Flagged: two invalid models merge into one `<invalid>` entry, plus a non-standard flag.
+    let flagged = json!({
+        "input_tokens": 0, "output_tokens": 0, "speed": "warp",
+        "iterations": [
+            {"type": "message", "model": "bad one", "input_tokens": 10, "output_tokens": 10},
+            {"type": "message", "model": "bad two", "input_tokens": 10, "output_tokens": 10}
+        ]
+    });
+    let err = g
+        .reserve(Role::Builder, &req(Role::Builder))
+        .unwrap()
+        .settle(&served("bad\n", &flagged))
+        .unwrap_err();
+    assert!(matches!(err, BudgetError::Flagged { .. }), "{err:?}");
+    let net = TransportError::Network {
+        message: "dns".into(),
+        sent: false,
+    };
+    g.reserve(Role::Target, &req(Role::Target))
+        .unwrap()
+        .settle_failed(&net)
+        .unwrap();
+    let _open = g.reserve(Role::Judge, &req(Role::Judge)).unwrap();
+    assert_eq!(
+        kinds(&path),
+        [
+            "reserve", "settle", "reserve", "settle", "reserve", "release", "reserve"
+        ]
+    );
+    assert_eq!(lines(&path)[1]["by_model"].as_object().unwrap().len(), 2);
+    assert_eq!(lines(&path)[3]["by_model"].as_object().unwrap().len(), 1);
+    let report = g.report().unwrap();
+    assert_eq!(report.role(Role::Target).cost, MicroUsd::ZERO);
+    assert_eq!(report.role(Role::Judge).open, 1);
+    assert!(g.reserve(Role::Target, &req(Role::Target)).is_ok());
 }
