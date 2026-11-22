@@ -801,7 +801,8 @@ fn e1_untrusted_text_is_escaped_and_cut_in_display() {
             next = e.source();
             depth += 1;
         }
-        assert!(depth <= 2, "{failure:?}");
+        // `BuildFailure` prints its error and has no source; no variant has one either.
+        assert_eq!(depth, 1, "{failure:?}");
         assert!(failure.to_string().contains("evil"), "{failure}");
     }
 
@@ -996,4 +997,83 @@ async fn d2_a_golden_label_exactly_at_its_cap_is_accepted() {
     // Past the driver's checks: Phase 1 is asked (and finds no scripted reply).
     assert!(matches!(e.error, BuildError::Phase(_)), "{e:?}");
     assert_eq!(rig.requests(), (1, 0, 0));
+}
+
+/// Builds as `memo_build`, then makes the store group-writable once the root is built, so the
+/// final `CacheStore::save` refuses the directory.
+fn build_then_break_store(
+    source: &str,
+    gate: &SourceGate,
+    dir: &Path,
+    cfg: &FunctionBuildConfig,
+) -> Result<BuiltComponent, HostError> {
+    let built = memo_build(source, gate, dir, cfg);
+    if source.contains("host::lm") {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o770)).unwrap();
+    }
+    built
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn d6_a_failed_save_sweeps_every_component() {
+    let mut rig = Rig::new(cfg(1));
+    rig.env = rig.env.clone().with_build_fn(build_then_break_store);
+    let mut models = attempt_replies(&analysis(), &root_lm_rs());
+    models.push(extracted(24));
+    rig.script(&models, &[PASS; 5]);
+    let e = err(rig.build().await);
+    fs::set_permissions(rig.store(), fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(e.error, BuildError::Store(_)), "{e:?}");
+    assert!(rig.wasm_files().is_empty(), "{:?}", rig.wasm_files());
+    assert!(!rig.store().join(MANIFEST_FILE).exists());
+    drop(lock_store(&rig.store()).unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn d6_a_future_dropped_during_the_save_leaves_a_loadable_store() {
+    let mut rig = Rig::new(cfg(1));
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    rig.env.after_save = Some(Arc::clone(&barrier));
+    let mut models = attempt_replies(&analysis(), ENTRY_RS);
+    models.push(extracted(24));
+    rig.script(&models, &[PASS; 5]);
+    let store = rig.store();
+    let mut pending = Box::pin(build_cache(texts(), &store, rig.key(), &rig.env));
+    let b = Arc::clone(&barrier);
+    let mut saved = tokio::task::spawn_blocking(move || {
+        b.wait();
+    });
+    tokio::select! {
+        r = &mut pending => panic!("build ended before the save hook: {:?}", r.err()),
+        r = &mut saved => r.unwrap(),
+    }
+    // The manifest is written; the save task holds the guard. Drop the build, then release it.
+    drop(pending);
+    assert!(matches!(lock_store(&store), Err(BuildError::Locked { .. })));
+    let b = Arc::clone(&barrier);
+    tokio::task::spawn_blocking(move || {
+        b.wait();
+    })
+    .await
+    .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match lock_store(&store) {
+            Err(BuildError::Locked { .. }) if std::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(BuildError::ManifestExists { .. }) => break,
+            other => panic!(
+                "expected the manifest after the save, got {:?}",
+                other.err()
+            ),
+        }
+    }
+    let loaded = rig.load();
+    assert_eq!(loaded.library.len(), 3);
+    let listed: BTreeSet<OsString> = [MULTIPLY_RS, ADD_RS, ENTRY_RS]
+        .iter()
+        .map(|s| wasm_name(s))
+        .collect();
+    assert_eq!(rig.wasm_files(), listed);
 }

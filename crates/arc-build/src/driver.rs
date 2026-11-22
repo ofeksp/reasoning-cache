@@ -101,6 +101,10 @@ pub struct BuildEnv {
     /// against the build cap (D46 f). `None`: every primitive is `unsupported`.
     pub primitives: Option<(Arc<LlmClient>, LlmPrimitivesConfig)>,
     build_fn: BuildFn,
+    /// Tests only: the blocking save waits on this barrier twice after `CacheStore::save`
+    /// returns, so a test can drop the build future during the save.
+    #[cfg(test)]
+    after_save: Option<Arc<std::sync::Barrier>>,
 }
 
 impl BuildEnv {
@@ -124,6 +128,8 @@ impl BuildEnv {
             judge,
             primitives: None,
             build_fn: build_component,
+            #[cfg(test)]
+            after_save: None,
         }
     }
 
@@ -252,7 +258,6 @@ pub enum BuildError {
 #[error("{error} (attempts started: {attempts}, spent {spent})")]
 pub struct BuildFailure {
     /// Why.
-    #[source]
     pub error: BuildError,
     /// Attempts started.
     pub attempts: u8,
@@ -377,7 +382,7 @@ pub async fn build_cache(
     let mut attempts = 0;
     let built = run(texts, env, &p, &mut attempts).await;
     let saved = match built {
-        Ok((library, entries)) => save(&p, guard, key, library, entries).await,
+        Ok((library, entries)) => save(env, &p, guard, key, library, entries).await,
         Err(e) => Err(e),
     };
     let spent = p.budget.spent();
@@ -576,6 +581,11 @@ async fn run(
 /// the unlock run there after the save, keeping exactly the saved library's components, even
 /// if this future is dropped meanwhile (D46 e). Returns the library and entry points.
 async fn save(
+    #[cfg_attr(
+        not(test),
+        expect(unused_variables, reason = "only the test hook reads it")
+    )]
+    env: &BuildEnv,
     p: &Prepared,
     mut guard: StoreGuard,
     key: StoreKey,
@@ -583,9 +593,16 @@ async fn save(
     entries: EntryPoints,
 ) -> Result<(FunctionLibrary, EntryPoints), BuildError> {
     let executor = Arc::clone(&p.executor);
+    #[cfg(test)]
+    let after_save = env.after_save.clone();
     let saved = tokio::task::spawn_blocking(move || {
         let store = CacheStore::new(guard.dir.path.clone(), key);
         let saved = store.save(&library, &entries, &executor);
+        #[cfg(test)]
+        if let Some(barrier) = after_save {
+            barrier.wait();
+            barrier.wait();
+        }
         if saved.is_ok() {
             let names = (library.components())
                 .filter_map(|c| c.file_name().and_then(|n| n.to_str()).map(str::to_owned));
