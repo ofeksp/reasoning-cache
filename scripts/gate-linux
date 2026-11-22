@@ -4,7 +4,11 @@
 # Gates). The VM is aarch64 while CI is x86_64: an arch-specific difference can still slip
 # through.
 #
-# Usage: scripts/gate-linux [<ref>] [fast|test|full]   (defaults: HEAD, test; `live` is refused)
+# Usage: scripts/gate-linux [<ref>] [linux|fast|test|full]   (defaults: HEAD, linux; `live` is
+#        refused). `linux` builds and tests only the crates with Linux-only code (`linux_crates`
+#        in scripts/gate), much lighter than `test`; the rest of the workspace is covered by the
+#        macOS gate and its Linux cross-check. Use `test` when Linux behaviour can differ outside
+#        those crates.
 #   LIMA_INSTANCE=<name>        Lima instance (default: ebpf)
 #   GATE_LINUX_CHECKOUT=<dir>   checkout on the guest's native disk (default:
 #                               ~/src/reasoning-cache; never a virtiofs/9p/fuse mount, never the
@@ -44,15 +48,15 @@ set -euo pipefail
 usage() { sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p;}' "$0"; }
 
 case "${1:-}" in -h|--help) usage; exit 0 ;; esac
-ref=HEAD level=test
-if (( $# == 1 )) && [[ "$1" =~ ^(fast|test|full|live|docs)$ ]]; then
+ref=HEAD level=linux
+if (( $# == 1 )) && [[ "$1" =~ ^(linux|fast|test|full|live|docs)$ ]]; then
   level="$1"
 elif (( $# >= 1 )); then
-  ref="$1" level="${2:-test}"
+  ref="$1" level="${2:-linux}"
 fi
 (( $# <= 2 )) || { usage >&2; exit 64; }
-case "$level" in fast|test|full) ;; *)
-  echo "level must be fast, test or full (never live): $level" >&2; exit 64 ;;
+case "$level" in linux|fast|test|full) ;; *)
+  echo "level must be linux, fast, test or full (never live): $level" >&2; exit 64 ;;
 esac
 
 inst="${LIMA_INSTANCE:-ebpf}"
