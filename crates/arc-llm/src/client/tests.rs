@@ -2015,3 +2015,238 @@ async fn unboundable_block_type_is_escaped_and_bounded() {
     assert_eq!(field, format!("{:?}", "t".repeat(64)));
     assert_eq!(fake.calls(), 0);
 }
+
+/// `SENTINEL` with every `-` as a JSON `u002d` escape (a backslash built at runtime).
+fn escaped_sentinel() -> String {
+    SENTINEL.replace('-', &format!("{}u002d", char::from(0x5c_u8)))
+}
+
+/// Neither the key nor the tail of its escaped form shows in `text`.
+fn assert_no_key(text: &str, what: &str) {
+    assert!(!text.contains(SENTINEL), "{what}: {text}");
+    assert!(!text.contains("u002dnot"), "{what}: {text}");
+}
+
+/// M2-triage M8 / D50 a: a judge that passes then fails the same request records both and
+/// replays them in that order through `LlmClient`.
+#[tokio::test]
+async fn pass_then_fail_replays_in_order() {
+    let mut pass = ok_body(HAIKU);
+    pass["content"][0]["text"] = json!("PASS");
+    let mut fail = ok_body(HAIKU);
+    fail["content"][0]["text"] = json!("FAIL");
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&pass))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&fail))
+        .mount(&server)
+        .await;
+    let (_d, ledger_path) = ledger();
+    let fixtures = crate::test_util::private_tempdir();
+    let t = http(&server.uri(), Duration::from_secs(10));
+    let dir = Some(fixtures.path().to_owned());
+    let client = LlmClient::live(RoleConfigs::defaults(), t, roomy(&ledger_path), dir).unwrap();
+    for expected in ["PASS", "FAIL"] {
+        let resp = client
+            .complete(Role::Judge, req(Role::Judge))
+            .await
+            .unwrap();
+        assert_eq!(resp.text(), expected);
+    }
+    client.finish().await.unwrap();
+
+    let replay = LlmClient::replay(RoleConfigs::defaults(), fixtures.path());
+    for expected in ["PASS", "FAIL"] {
+        let resp = replay
+            .complete(Role::Judge, req(Role::Judge))
+            .await
+            .unwrap();
+        assert_eq!(resp.text(), expected);
+    }
+    let err = replay
+        .complete(Role::Judge, req(Role::Judge))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, LlmError::Transport(TransportError::Io(m)) if m.contains("2 recorded")),
+        "{err:?}"
+    );
+}
+
+/// D50 d: an API error that echoes the key (plain or JSON-escaped in the body) never shows
+/// it; nor does a refusal that echoes it.
+#[tokio::test]
+async fn api_error_redacts_escaped_key() {
+    let enc = escaped_sentinel();
+    let body = format!(
+        r#"{{"type":"error","error":{{"type":"invalid_{enc}","message":"bad key {enc} / {SENTINEL}"}},"request_id":"req_{enc}"}}"#
+    );
+    let server =
+        server_answering(ResponseTemplate::new(400).set_body_raw(body, "application/json")).await;
+    let (_d, path) = ledger();
+    let (client, _) = live(&server.uri(), roomy(&path));
+    let err = client
+        .complete(Role::Target, req(Role::Target))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, LlmError::Transport(TransportError::Api { status: 400, message, .. }) if message.contains("bad key")),
+        "{err:?}"
+    );
+    assert_no_key(&format!("{err} {err:?}"), "api error");
+    assert_no_key(&std::fs::read_to_string(&path).unwrap(), "ledger");
+
+    // A refusal whose category and explanation echo the key.
+    let mut refusal = response(
+        HAIKU,
+        "refusal",
+        &json!({"input_tokens": 5, "output_tokens": 1}),
+    );
+    refusal["stop_details"] =
+        json!({"type": "refusal", "category": SENTINEL, "explanation": format!("k={SENTINEL}")});
+    let server = server_answering(ResponseTemplate::new(200).set_body_json(&refusal)).await;
+    let (_d, path) = ledger();
+    let (client, _) = live(&server.uri(), roomy(&path));
+    let err = client
+        .complete(Role::Target, req(Role::Target))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, LlmError::Refused { .. }), "{err:?}");
+    assert_no_key(&format!("{err} {err:?}"), "refusal");
+}
+
+/// D50 d: a 2xx body that fails to decode keeps neither the key in the decode error's
+/// message (serde echoes the bad value) nor in the kept body, plain or escaped.
+#[tokio::test]
+async fn undecodable_reply_redacts_key() {
+    let enc = escaped_sentinel();
+    // `content` as a string fails decoding (and serde quotes the string); usage still settles.
+    let undecodable = |model: &str| {
+        let mut body = ok_body(model);
+        body["content"] = json!(format!("{SENTINEL} / {SENTINEL}"));
+        body.to_string()
+            .replacen(SENTINEL, &enc, 1)
+            .replace("\"msg_test\"", &format!("\"{enc}\""))
+    };
+    let body = undecodable(OPUS);
+    let server =
+        server_answering(ResponseTemplate::new(200).set_body_raw(body, "application/json")).await;
+    let (_d, path) = ledger();
+    let (client, _) = live(&server.uri(), roomy(&path));
+    let err = client
+        .complete(Role::Source, req(Role::Source))
+        .await
+        .unwrap_err();
+    let LlmError::Budget(BudgetError::Undecodable { settled, .. }) = &err else {
+        panic!("{err:?}");
+    };
+    assert!(settled);
+    assert_no_key(&format!("{err} {err:?}"), "undecodable");
+    assert_eq!(kinds(&path), ["reserve", "settle"]);
+
+    // The same body under an unknown model: settled, flagged, latched; the stop reason
+    // carries no key either.
+    let body = undecodable("unknown-model");
+    let server =
+        server_answering(ResponseTemplate::new(200).set_body_raw(body, "application/json")).await;
+    let (_d, path) = ledger();
+    let (client, _) = live(&server.uri(), roomy(&path));
+    let err = client
+        .complete(Role::Source, req(Role::Source))
+        .await
+        .unwrap_err();
+    assert_no_key(&format!("{err} {err:?}"), "flagged undecodable");
+    let err = client
+        .complete(Role::Source, req(Role::Source))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, LlmError::RunStopped { .. }), "{err:?}");
+    assert_no_key(&format!("{err} {err:?}"), "stop reason");
+}
+
+/// D50 d: a served model id or flag that contains the key never reaches the ledger; the
+/// call is still settled at its priced cost and stops the run.
+#[tokio::test]
+async fn echoed_key_never_reaches_the_ledger() {
+    let enc = escaped_sentinel();
+    let echo = format!("m-{SENTINEL}");
+    let usage = json!({"input_tokens": 120, "output_tokens": 30, "speed": SENTINEL});
+    let iterations = json!({
+        "input_tokens": 0, "output_tokens": 0,
+        "iterations": [
+            {"type": "message", "model": echo, "input_tokens": 100, "output_tokens": 10},
+            {"type": "message", "model": HAIKU, "input_tokens": 100, "output_tokens": 10}
+        ]
+    });
+    let cases = [
+        (
+            "model id",
+            response(
+                &echo,
+                "end_turn",
+                &json!({"input_tokens": 120, "output_tokens": 30}),
+            ),
+            false,
+        ),
+        (
+            "model id, escaped",
+            response(
+                &echo,
+                "end_turn",
+                &json!({"input_tokens": 120, "output_tokens": 30}),
+            ),
+            true,
+        ),
+        ("flag", response(HAIKU, "end_turn", &usage), false),
+        ("flag, escaped", response(HAIKU, "end_turn", &usage), true),
+        (
+            "iteration model",
+            response(HAIKU, "end_turn", &iterations),
+            false,
+        ),
+    ];
+    for (name, body, escape) in cases {
+        let mut text = body.to_string();
+        if escape {
+            text = text.replace(SENTINEL, &enc);
+        }
+        let server =
+            server_answering(ResponseTemplate::new(200).set_body_raw(text, "application/json"))
+                .await;
+        let (_d, path) = ledger();
+        let (client, _) = live(&server.uri(), roomy(&path));
+        let err = client
+            .complete(Role::Target, req(Role::Target))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, LlmError::Budget(BudgetError::Flagged { .. })),
+            "{name}: {err:?}"
+        );
+        assert_no_key(&format!("{err} {err:?}"), name);
+        let ledger_text = std::fs::read_to_string(&path).unwrap();
+        assert_no_key(&ledger_text, name);
+        assert_eq!(kinds(&path), ["reserve", "settle"], "{name}");
+        // Settled at the cost the served strings price to.
+        assert_eq!(
+            lines(&path)[1]["cost_micro_usd"],
+            cost(&body).total().0,
+            "{name}"
+        );
+        let err = client
+            .complete(Role::Target, req(Role::Target))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, LlmError::RunStopped { .. }),
+            "{name}: {err:?}"
+        );
+        assert_no_key(&format!("{err} {err:?}"), name);
+    }
+}
