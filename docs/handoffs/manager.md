@@ -5,21 +5,53 @@ in flight and not yet captured by `PLAN.md`, `ARCHITECTURE.md` or the milestone 
 manager can be compacted or respawned without losing state. Update it once per milestone and at
 compaction checkpoints (`docs/ORCHESTRATION.md`, Manager).
 
-Last updated: 2026-11-21, final handoff before the fresh manager context (main at `015c67f`).
+Last updated: 2026-11-22, second compaction checkpoint mid-M4 (main at `c927caa`).
 
-## Start here (fresh manager)
-The user cleared the manager context after M3 and the orchestration review, before M4. Nothing is
-in flight: no open PRs, no running leads. Read, in this order:
-1. `CLAUDE.md` (rules, including "Working with the user": give your opinion, push back with evidence).
-2. `docs/ORCHESTRATION.md` (roles, gates, reviewer matrix, "Running a lead as a subagent").
-3. This file, then `docs/owner-questions.md`.
-4. `docs/handoffs/M3-end.md` (open items and the **M4 entry conditions**), `docs/caches/README.md`
-   (the M3→M4 contract), `docs/PLAN.md` (M4 row) and `docs/ARCHITECTURE.md`.
+## Start here (resumed manager, mid-M4)
+Reread `CLAUDE.md`, `docs/ORCHESTRATION.md` (rules from #82: `merge-pr` is the only gate run,
+spec review, `scripts/mutants`, `scripts/codex-review`), this file and `docs/owner-questions.md`.
+The M4 plan of record is `docs/slices/M4/README.md`.
 
-**Next step: M4 (builder pipeline).** Start one lead per slice as a background subagent. The first
-lead breaks M4 into slices (PLAN.md M4 row, M3-end entry conditions) and writes the first spec.
-`docs/handoffs/M4-00-parallel-guest-tests.md` is slice 00 (test infrastructure, done); M4 feature
-slices start at 01.
+**User's instructions for the rest of M4 (2026-11-22).** Finish M4 completely. Only **after** M4
+is done: (1) a proper **design review** with the user, then (2) think about live runs. Do not
+propose or ask about paid runs (Q6 spike, S fixture re-record) before both. After the M4 end
+(integration review, report page, checkpoint) **stop** and tell the user M4 is done; the design
+review is the user's next step, not something to start unasked.
+
+**M4 state.** Merged: 00, 01, 02, 03a, 03b, 03c, 04 (#85, D44), 05 (#86, D45), 08, 09, 12 (#91,
+D49). In flight when this was written (PRs persist even if their background leads were lost with
+the old manager context; if a lead does not report, spawn a fresh `lead` with the PR number and
+the state below):
+- **06** (driver `build_cache`, `arc build`, `e2e_build`; D46, maybe D47): PR #87, round 2 clean
+  from all four reviewers, Linux gate passed on `9de8649`; one tests-reviewer minor (a failed save
+  keeps no components) for a cleanup push, then the approval request. Head must contain latest main.
+- **10** (money-guard fixes, arc-llm, D48): PR #90 at `a71351f`, round 2 done: spec, rust, tests
+  clean; security minor R2-1 (`transport.rs:99-104`: parse `ApiErrorBody` from the original text
+  with `serde_json::from_str` so duplicate keys are rejected again; keep the object checks) plus an
+  info (public `block_type` holds the raw string: sanitise or document). Fix in a cleanup push,
+  re-check, then the approval request.
+Remaining: **07** (after 06, same crate: pipeline-wide caps, store order from the M1 review, the
+12 surviving mutants of #79, env-vs-source build errors, `root/tests.rs:218` to use
+`meets_threshold`, and the two **load-flaky timing tests**: `arc-host
+tests::dispatch::do_guest_time_is_shared` "no stable spin size was found" and `arc-build
+implement::tests::a_similar_description_is_not_the_planned_callee` 180 s timeout, both under load
+average ~20), **11** (replay recorder, ledger; after 10), **13** (host import budgets, adapter
+prompts, the D49 tolerance in arc-host `do_min_score` docs; after 06), **14** (build-env, compile
+limits; after 13). Critical path 06 → 13 → 14. Run at most three slices at once (load flakes).
+Then the M4 end: integration review with `reviewer-spec` + `reviewer-security` +
+`scripts/codex-review milestone M4`, the report page, the checkpoint, prune merged worktrees, stop.
+Decision numbers: D46/D47 slice 06, D48 slice 10, D49 slice 12; new ones from
+`scripts/next-decision` above D49.
+Deferred past M4 (from slice 12's handoff): the candle slice must bound `with_checksum_file`
+(unbounded read, blocks on a FIFO); optional `url = "2.5.9"` floor in the root `Cargo.toml`.
+
+**Paid calls.** The user bought $20 of API credits and put the key in `.env` (the manager has not
+read it). Auto-reload off, no Console limit (Q2). Included $200 arrives about 2026-11-27. Nothing
+paid has run. **Deferred by the user until after M4 and the design review** (above).
+
+**Housekeeping.** Finished agent worktrees pile up under `.claude/worktrees/` (their `target/`
+dirs filled the disk on 2026-11-22). Prune merged worktrees at the M4 end; leave other sessions'
+worktrees alone.
 
 ## CI status
 **Actions is down** (minutes used up / billing refused, 2026-11-21; about 1,080 billable min counted
@@ -44,7 +76,7 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
 - **Milestone end:** integration review, then the report page (`docs/milestones/`), then tell
   the user and continue (`docs/ORCHESTRATION.md`, Milestone end). The M4 report is the first.
 - Force-push is denied, so branches merge `main` in rather than rebasing.
-- **Decision numbers:** `scripts/next-decision` (main and open PRs). D1–D36 used; next free D37.
+- **Decision numbers:** `scripts/next-decision` (main and open PRs); see "Start here" for reserved ones.
 - Long waits run in the background; don't spend manager turns polling.
 - Update this file once per milestone and at compaction checkpoints, not after every merge.
 
@@ -67,9 +99,10 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
 - **slice-03 app session** (`m3-lead-03`) may still need archiving from the sidebar by the user.
 
 ## Follow-up from orchestration review 2
-- PR #79 has 12 surviving mutants in `crates/arc-build/src/implement.rs` (`bounded_previous`,
-  `cap_feedback`, `fit_prefix`; list in `docs/orchestration-review.md`, C5 trial). 03b has
-  shipped: put their triage and killing tests in slice 07 (builder hardening).
+- PR #79's 12 surviving mutants (`implement.rs`; `docs/orchestration-review.md`, C5) go to slice 07.
+- **Codex review** is on (user, 2026-11-22): every milestone end, and round 1 of sandbox,
+  generated-code, secrets or money slices. Its findings are candidates; the M1–M3 run had 0
+  refuted but inflated severities (53 findings, 3 majors after triage).
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user
@@ -77,9 +110,11 @@ mentions them.
 
 ## Waiting on the user
 The queue of record is `docs/owner-questions.md` (Q1–Q3 open); this list is a summary.
-- **API credits:** expected about 2026-11-27 (Q3). Nothing needs them before M5. Don't use OpenAI
-  credits (decided). If still missing when M4 is done, suggest buying a small amount then.
-- **Console spend limit:** recommended as an independent $200/month backstop (Q2).
+- **Paid runs:** $20 bought, key in `.env`; Q6 spike and the S re-record are deferred by the user
+  until M4 is finished and the post-M4 design review is done. Don't use OpenAI API credits (decided); Codex CLI runs on the
+  user's ChatGPT plan, which they approved for reviews.
+- **Console spend limit (Q2):** none set; auto-reload off. Recommend a $200/month limit when the
+  included $200 arrives (~2026-11-27).
 - **M5 embedding weights:** the user accepts the Gemma terms and puts a read token in `.env` (Q1);
   the ~1.2 GB download still needs their OK.
 
@@ -91,7 +126,11 @@ stays private for now; the manager owns code and PRs; agents run on the user's C
 and the $200/month cap covers only the demo's API calls (S/B/T/G/J); never run `scripts/gate live`
 or anything paid unless the user asks; project knowledge lives in the repo, not in memory; the
 orchestration review proposals with the manager's amendments (2026-11-21); the Gemma
-`tokenizer.json` download (done, pinned); git identity set globally.
+`tokenizer.json` download (done, pinned); git identity set globally; Q5 = option C (in-process
+hardening in M4/08, container build env before the first live B run in M5); orchestration review 2
+(#82, 2026-11-22); Codex CLI review at every milestone end and on risky slices (2026-11-22);
+fix the confirmed M1–M3 Codex findings inside M4 (2026-11-22); finish M4 completely, then a design
+review, and only then live runs (2026-11-22).
 
 ## cargo-deny version drift (fix with M5)
 cargo-deny 0.22.0 changed `advisories.unmaintained` to default to workspace scope; CI `gate full`

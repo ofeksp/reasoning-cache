@@ -1,20 +1,30 @@
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use tempfile::TempDir;
 
 /// SHA-256 of the bytes `abc` (FIPS 180-2 test vector).
 const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
-/// A fresh, empty directory under the system temp dir.
-fn temp_dir(tag: &str) -> PathBuf {
-    static N: AtomicUsize = AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "arc-embed-gemma-{tag}-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+/// A fresh, private (0700 on Unix), unpredictably named directory, removed on drop.
+pub(super) fn temp_dir() -> TempDir {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn temp_dirs_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = temp_dir();
+    let mode = std::fs::metadata(tmp.path()).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700, "{mode:o}");
 }
 
 /// The full message chain of an error (the display of `Backend` is fixed).
@@ -35,46 +45,142 @@ fn pinned(entries: &[(&str, &str)]) -> GemmaConfig {
     })
 }
 
+/// The error of the crate-private verified loader, which `from_dir` no longer reaches
+/// (D49). Every case below fails before ONNX Runtime is touched.
 fn load_err(dir: &Path, config: GemmaConfig) -> String {
-    chain(&GemmaEmbedder::from_dir(dir, config).unwrap_err())
+    chain(&GemmaEmbedder::load_verified(dir, config).unwrap_err())
+}
+
+/// Runs `from_dir` on another thread, so a call that blocks (e.g. opening a FIFO)
+/// fails the test instead of hanging it.
+fn from_dir_within_timeout(dir: &Path, config: GemmaConfig) -> EmbedError {
+    let (tx, rx) = mpsc::channel();
+    let dir = dir.to_owned();
+    std::thread::spawn(move || {
+        let _ = tx.send(GemmaEmbedder::from_dir(dir, config).map(|_| ()));
+    });
+    rx.recv_timeout(Duration::from_secs(10))
+        .expect("from_dir blocked")
+        .expect_err("from_dir must refuse while the backend is disabled")
+}
+
+fn assert_disabled(err: &EmbedError) {
+    assert!(matches!(err, EmbedError::BackendDisabled), "{}", chain(err));
+    let msg = err.to_string();
+    assert!(msg.contains("D33") && msg.contains("D49"), "{msg}");
+}
+
+#[test]
+fn from_dir_is_disabled_for_an_empty_or_missing_dir() {
+    let tmp = temp_dir();
+    let all = pinned(&[(MODEL_FILE, ABC_SHA256), (TOKENIZER_FILE, ABC_SHA256)]);
+    assert_disabled(&from_dir_within_timeout(tmp.path(), all.clone()));
+    assert_disabled(&from_dir_within_timeout(tmp.path(), GemmaConfig::default()));
+    let missing = tmp.path().join("does-not-exist");
+    assert_disabled(&from_dir_within_timeout(&missing, all));
+    assert!(!missing.exists());
+}
+
+#[test]
+fn from_dir_is_disabled_for_valid_pinned_files() {
+    // Files that would pass every pin check, plus external weights: still refused,
+    // and refused as disabled, not as a tokenizer or ONNX error.
+    let tmp = temp_dir();
+    for f in [MODEL_FILE, TOKENIZER_FILE, MODEL_DATA_FILE] {
+        std::fs::write(tmp.path().join(f), b"abc").unwrap();
+    }
+    let all = pinned(&[
+        (MODEL_FILE, ABC_SHA256),
+        (TOKENIZER_FILE, ABC_SHA256),
+        (MODEL_DATA_FILE, ABC_SHA256),
+    ]);
+    assert_disabled(&from_dir_within_timeout(tmp.path(), all));
+}
+
+#[cfg(unix)]
+#[test]
+fn from_dir_is_disabled_without_touching_a_fifo() {
+    // A FIFO under a pinned name: opening it for reading would block forever, so
+    // returning at all shows nothing in the directory was opened (M2-triage m4).
+    let tmp = temp_dir();
+    std::fs::write(tmp.path().join(TOKENIZER_FILE), b"abc").unwrap();
+    let fifo = tmp.path().join(MODEL_FILE);
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let all = pinned(&[(MODEL_FILE, ABC_SHA256), (TOKENIZER_FILE, ABC_SHA256)]);
+    assert_disabled(&from_dir_within_timeout(tmp.path(), all));
+}
+
+#[test]
+fn from_dir_still_validates_the_config_first() {
+    let tmp = temp_dir();
+    let err = GemmaEmbedder::from_dir(
+        tmp.path(),
+        GemmaConfig {
+            dim: 100,
+            ..GemmaConfig::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, EmbedError::InvalidDimension(100)));
+    let err = GemmaEmbedder::from_dir(
+        tmp.path(),
+        GemmaConfig {
+            max_batch_tokens: 100,
+            ..GemmaConfig::default()
+        },
+    )
+    .unwrap_err();
+    assert!(chain(&err).contains("max_batch_tokens"), "{}", chain(&err));
+    // Equal limits are valid: the config passes, and only the D49 refusal remains.
+    let equal = GemmaConfig {
+        max_tokens: 4096,
+        max_batch_tokens: 4096,
+        ..GemmaConfig::default()
+    };
+    assert_disabled(&GemmaEmbedder::from_dir(tmp.path(), equal).unwrap_err());
 }
 
 #[test]
 fn missing_model_dir_is_an_error() {
     let all = pinned(&[(MODEL_FILE, ABC_SHA256), (TOKENIZER_FILE, ABC_SHA256)]);
-    let dir = temp_dir("missing").join("does-not-exist");
-    let err = GemmaEmbedder::from_dir(&dir, all.clone()).unwrap_err();
+    let tmp = temp_dir();
+    let dir = tmp.path().join("does-not-exist");
+    let err = GemmaEmbedder::load_verified(&dir, all.clone()).unwrap_err();
     assert!(matches!(err, EmbedError::Backend(_)));
     assert!(chain(&err).contains("not found"), "{}", chain(&err));
     // Nothing was created (no download, no directory).
     assert!(!dir.exists());
 
     // `dir` is a regular file.
-    let file_dir = temp_dir("file").join("plain");
+    let file_dir = tmp.path().join("plain");
     std::fs::write(&file_dir, b"abc").unwrap();
     assert!(load_err(&file_dir, all.clone()).contains("not a directory"));
 
     // Tokenizer present, model missing; and model present, tokenizer missing.
-    let empty = temp_dir("empty");
-    std::fs::write(empty.join(TOKENIZER_FILE), b"abc").unwrap();
-    let err = load_err(&empty, all.clone());
+    let empty = temp_dir();
+    std::fs::write(empty.path().join(TOKENIZER_FILE), b"abc").unwrap();
+    let err = load_err(empty.path(), all.clone());
     assert!(
         err.contains(&format!("{MODEL_FILE} in ")) && err.contains("not found"),
         "{err}"
     );
-    let no_tok = temp_dir("notok");
-    std::fs::write(no_tok.join(MODEL_FILE), b"abc").unwrap();
-    let err = load_err(&no_tok, all.clone());
+    let no_tok = temp_dir();
+    std::fs::write(no_tok.path().join(MODEL_FILE), b"abc").unwrap();
+    let err = load_err(no_tok.path(), all.clone());
     assert!(
         err.contains(&format!("{TOKENIZER_FILE} in ")) && err.contains("not found"),
         "{err}"
     );
 
     // `model.onnx` is a directory.
-    let as_dir = temp_dir("asdir");
-    std::fs::create_dir(as_dir.join(MODEL_FILE)).unwrap();
-    std::fs::write(as_dir.join(TOKENIZER_FILE), b"abc").unwrap();
-    let err = load_err(&as_dir, all);
+    let as_dir = temp_dir();
+    std::fs::create_dir(as_dir.path().join(MODEL_FILE)).unwrap();
+    std::fs::write(as_dir.path().join(TOKENIZER_FILE), b"abc").unwrap();
+    let err = load_err(as_dir.path(), all);
     assert!(
         err.contains(&format!("{MODEL_FILE} in ")) && err.contains("not found"),
         "{err}"
@@ -83,7 +189,8 @@ fn missing_model_dir_is_an_error() {
 
 #[test]
 fn checksum_mismatch_is_an_error() {
-    let dir = temp_dir("digests");
+    let tmp = temp_dir();
+    let dir = tmp.path();
     for f in [MODEL_FILE, TOKENIZER_FILE, MODEL_DATA_FILE] {
         std::fs::write(dir.join(f), b"abc").unwrap();
     }
@@ -94,7 +201,7 @@ fn checksum_mismatch_is_an_error() {
             .into_iter()
             .map(|f| (f, if f == wrong { bad.as_str() } else { ABC_SHA256 }))
             .collect();
-        let err = load_err(&dir, pinned(&entries));
+        let err = load_err(dir, pinned(&entries));
         assert!(
             err.contains(&format!("checksum mismatch for {wrong}")),
             "{err}"
@@ -102,7 +209,7 @@ fn checksum_mismatch_is_an_error() {
     }
 
     // A required file without a pinned digest.
-    let err = load_err(&dir, pinned(&[(MODEL_FILE, ABC_SHA256)]));
+    let err = load_err(dir, pinned(&[(MODEL_FILE, ABC_SHA256)]));
     assert!(
         err.contains(&format!("no pinned SHA-256 for {TOKENIZER_FILE}")),
         "{err}"
@@ -110,7 +217,7 @@ fn checksum_mismatch_is_an_error() {
 
     // Any unpinned regular file (here the external weights) is refused.
     let two = pinned(&[(MODEL_FILE, ABC_SHA256), (TOKENIZER_FILE, ABC_SHA256)]);
-    let err = load_err(&dir, two);
+    let err = load_err(dir, two);
     assert!(
         err.contains(&format!("unpinned file \"{MODEL_DATA_FILE}\"")),
         "{err}"
@@ -124,7 +231,7 @@ fn checksum_mismatch_is_an_error() {
         (TOKENIZER_FILE, &ABC_SHA256.to_uppercase()),
         (MODEL_DATA_FILE, ABC_SHA256),
     ]);
-    let err = load_err(&dir, all);
+    let err = load_err(dir, all);
     assert!(
         !err.contains("checksum") && !err.contains("unpinned"),
         "{err}"
@@ -160,7 +267,8 @@ fn checksum_names_and_digests_are_validated() {
 
 #[test]
 fn checksum_file_parses_and_rejects_placeholders() {
-    let dir = temp_dir("sums");
+    let tmp = temp_dir();
+    let dir = tmp.path();
     let sums = dir.join("model.sha256");
     let upper = ABC_SHA256.to_uppercase();
     std::fs::write(
@@ -265,11 +373,64 @@ fn prefixes_follow_purpose() {
         document_prefix: "D: ".into(),
         ..GemmaConfig::default()
     };
+    let t = tokenizer(16);
     assert_eq!(
-        prefixed(&config, EmbedPurpose::Query, &["x", ""]),
+        prefixed(&config, &t, EmbedPurpose::Query, &["x", ""]),
         ["Q: x", "Q: "]
     );
-    assert_eq!(prefixed(&config, EmbedPurpose::Document, &["x"]), ["D: x"]);
+    assert_eq!(
+        prefixed(&config, &t, EmbedPurpose::Document, &["x"]),
+        ["D: x"]
+    );
+}
+
+#[test]
+fn prefix_copy_is_bounded_and_keeps_tokens() {
+    // M2-triage M9: the text is cut before the prefix is prepended, so no prepared
+    // string is longer than the tokenizer's input cap (prefix itself aside), and the
+    // tokens equal those of the old copy-then-cut path.
+    let t = tokenizer(16);
+    let cap = t.max_input_bytes();
+    assert_eq!(cap, 14 * 8);
+    let config = |prefix: &str| GemmaConfig {
+        query_prefix: prefix.into(),
+        max_batch: 8,
+        ..GemmaConfig::default()
+    };
+    let emoji_then_words = format!("{} {}", "😀".repeat(27), "ab a b ".repeat(10_000));
+    let huge = "b ".repeat(1 << 20);
+    let wide = "é".repeat(100_000);
+    let texts = [
+        "",
+        "ab a",
+        huge.as_str(),
+        wide.as_str(),
+        emoji_then_words.as_str(),
+    ];
+    for prefix in ["a ", "a  ", "", &"a ".repeat(100)] {
+        let config = config(prefix);
+        let prepared = prefixed(&config, &t, EmbedPurpose::Query, &texts);
+        for (text, p) in texts.iter().zip(&prepared) {
+            assert!(p.len() <= cap.max(prefix.len()), "{} > {cap}", p.len());
+            assert!(p.starts_with(prefix));
+            // The cut is on a char boundary and keeps as much text as fits.
+            let kept = &p[prefix.len()..];
+            assert!(text.starts_with(kept));
+            let room = cap.saturating_sub(prefix.len());
+            assert_eq!(kept.len(), text.floor_char_boundary(room));
+        }
+        let old_path: Vec<String> = texts.iter().map(|x| format!("{prefix}{x}")).collect();
+        let want = t.encode(&old_path).unwrap();
+        let got = prepare(&config, &t, EmbedPurpose::Query, &texts)
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, want, "prefix {prefix:?}");
+    }
+    // The emoji run fills the cap, so only the first word after it survives.
+    let got = prepare(&config("a "), &t, EmbedPurpose::Query, &[&emoji_then_words])
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, [vec![3, 0, 0, 4]]);
 }
 
 /// A tiny BPE `tokenizer.json` shaped like Gemma's: a single template
@@ -448,7 +609,8 @@ fn batches_are_split_by_padded_tokens_and_keep_order() {
 
 #[test]
 fn oversized_pinned_file_is_an_error() {
-    let dir = temp_dir("size");
+    let tmp = temp_dir();
+    let dir = tmp.path();
     for f in [MODEL_FILE, TOKENIZER_FILE] {
         std::fs::write(dir.join(f), b"abc").unwrap();
     }
@@ -456,49 +618,25 @@ fn oversized_pinned_file_is_an_error() {
         max_file_bytes: 2,
         ..pinned(&[(MODEL_FILE, ABC_SHA256), (TOKENIZER_FILE, ABC_SHA256)])
     };
-    let err = load_err(&dir, config);
+    let err = load_err(dir, config);
     assert!(err.contains("exceeds max_file_bytes 2"), "{err}");
     let config = GemmaConfig {
         max_batch_tokens: 100,
         ..GemmaConfig::default()
     };
-    assert!(load_err(&dir, config).contains("max_batch_tokens"));
+    assert!(load_err(dir, config).contains("max_batch_tokens"));
 }
 
-/// Model directory for the real-model test (`ARC_GEMMA_DIR`, default
-/// `models/embeddinggemma-2` at the workspace root).
-fn real_model() -> GemmaEmbedder {
+/// The real model directory (`ARC_GEMMA_DIR`, default `models/embeddinggemma-2` at the
+/// workspace root) is refused like any other while the backend is disabled (D49). The
+/// paraphrase test that used to run here returns with the candle backend (D33).
+#[test]
+#[ignore = "ONNX backend disabled by D49: asserts that real weights in models/ are refused"]
+fn real_model_dir_is_refused_while_backend_disabled() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dir = std::env::var_os("ARC_GEMMA_DIR")
         .map_or_else(|| root.join("models/embeddinggemma-2"), PathBuf::from);
-    let config = GemmaConfig::default()
-        .with_checksum_file(root.join("config/embeddinggemma-2.sha256"))
-        .unwrap();
-    GemmaEmbedder::from_dir(dir, config).unwrap()
-}
-
-#[test]
-#[ignore = "needs model weights in models/ (scripts/fetch-model.sh) and ONNX Runtime"]
-fn paraphrases_closer_than_unrelated() {
-    let e = real_model();
-    assert_eq!(e.dim(), 768);
-    assert_eq!(e.embed(&[]).unwrap().len(), 0);
-    let v = e
-        .embed(&[
-            "How long is the hypotenuse of a right triangle with legs 3 and 4?",
-            "A right triangle has sides 3 and 4; find the length of its longest side.",
-            "What is the capital city of France?",
-        ])
-        .unwrap();
-    assert!(v.iter().all(|x| x.dim() == e.dim()));
-    let paraphrase = v[0].dot(&v[1]).unwrap();
-    let unrelated = v[0].dot(&v[2]).unwrap();
-    assert!(paraphrase > unrelated, "{paraphrase} <= {unrelated}");
-
-    let doc = e.with_purpose(EmbedPurpose::Document);
-    assert_eq!(doc.embed_one("x").unwrap().dim(), e.dim());
-    // A second load in the same process reuses the ONNX Runtime environment.
-    assert_eq!(real_model().embed_one("x").unwrap().dim(), e.dim());
+    assert_disabled(&from_dir_within_timeout(&dir, GemmaConfig::default()));
 }
 
 /// Token ids for the official `google/embeddinggemma-2` `tokenizer.json` (HF commit

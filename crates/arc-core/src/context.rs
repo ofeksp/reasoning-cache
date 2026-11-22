@@ -26,7 +26,9 @@ static NEXT_CONTEXT_ID: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ContextConfig {
     /// Minimum cosine score (inclusive) for [`Context::load`] to count an entry as a
-    /// match (D12). Must lie in `[-1, 1]`.
+    /// match (D12), applied with [`meets_threshold`](crate::meets_threshold), which
+    /// allows [`SCORE_TOLERANCE`](crate::SCORE_TOLERANCE) for f32 rounding (D49 b).
+    /// Must lie in `[-1, 1]`.
     ///
     /// Default 0.5, **uncalibrated**: a placeholder until calibrated with the real
     /// embedder on a dev split.
@@ -271,17 +273,14 @@ impl Context {
     ///
     /// # Errors
     /// The stack is unchanged on error.
-    /// - [`ContextError::ForeignFrame`] if `frame` came from another context.
+    /// - [`ContextError::ForeignFrame`] if `frame` came from another context. The
+    ///   error gives `frame` back, so its owner context can still exit it (D49 d).
     /// - [`ContextError::FrameGone`] if its layer is no longer on the stack, because
     ///   an enclosing frame was exited first (even if another layer has since been
     ///   pushed at the same depth).
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "consuming the move-only Frame makes a double exit a compile error (D23)"
-    )]
     pub fn exit(&mut self, frame: Frame) -> Result<Layer, ContextError> {
         if frame.ctx_id != self.id {
-            return Err(ContextError::ForeignFrame);
+            return Err(ContextError::ForeignFrame(frame));
         }
         // `above[i]` sits at depth `i + 2` (the root is depth 1).
         let index = frame.depth.checked_sub(2).ok_or(ContextError::FrameGone)?;
@@ -592,12 +591,18 @@ mod tests {
     fn query_embedded_once() {
         let e = TestEmbedder::new();
         let mut c = Context::new(e.clone(), ContextConfig::default()).unwrap();
+        // Layer 1 holds the target; the layers above share no token with the query,
+        // so only layer 1 can answer it (M1-triage m5).
+        let descriptions = [
+            "the width of the rectangle",
+            "apples in a basket",
+            "celsius temperature",
+            "a list of colours",
+            "whether a door is open",
+        ];
         let mut frames = Vec::new();
-        for i in 0..5 {
-            frames.push(
-                c.enter(&outputs(&[(&format!("unrelated thing {i}"), json!(i))]))
-                    .unwrap(),
-            );
+        for (i, d) in descriptions.iter().enumerate() {
+            frames.push(c.enter(&outputs(&[(d, json!(i))])).unwrap());
         }
         frames.push(c.enter(&empty()).unwrap());
         assert_eq!(c.depth(), 7);
@@ -607,8 +612,10 @@ mod tests {
         assert_eq!(e.calls() - before, 1, "one embed call for a full miss");
 
         let before = e.calls();
-        assert!(c.load("unrelated thing 0").unwrap().is_some());
+        let hit = c.load("rectangle width").unwrap().unwrap();
         assert_eq!(e.calls() - before, 1, "one embed call for a deep hit");
+        assert_eq!((hit.layer, hit.value), (1, json!(0)));
+        assert_eq!(hit.description, descriptions[0]);
     }
 
     #[test]
@@ -714,12 +721,18 @@ mod tests {
         let fa = a.enter(&outputs(&[("a", json!(1))])).unwrap();
         let fb = b.enter(&outputs(&[("b", json!(2))])).unwrap();
 
-        assert!(matches!(b.exit(fa), Err(ContextError::ForeignFrame)));
+        let Err(ContextError::ForeignFrame(fa)) = b.exit(fa) else {
+            panic!("expected ForeignFrame");
+        };
         assert_eq!(a.depth(), 2);
         assert_eq!(b.depth(), 2);
         assert_eq!(b.top().get_exact("b"), Some(&json!(2)));
         assert_eq!(a.top().get_exact("a"), Some(&json!(1)));
 
+        // The frame comes back, so its owner can still exit it (M1-triage m4).
+        assert_eq!(a.exit(fa).unwrap().get_exact("a"), Some(&json!(1)));
+        assert_eq!(a.depth(), 1);
+        assert_eq!(b.depth(), 2);
         assert_eq!(b.exit(fb).unwrap().get_exact("b"), Some(&json!(2)));
     }
 
@@ -933,7 +946,7 @@ mod tests {
         let fa = a.enter(&empty()).unwrap(); // depth 2, layer id 0
         let b_frames: Vec<Frame> = (0..3).map(|_| b.enter(&empty()).unwrap()).collect();
         assert_eq!(b.depth(), 4);
-        assert!(matches!(b.exit(fa), Err(ContextError::ForeignFrame)));
+        assert!(matches!(b.exit(fa), Err(ContextError::ForeignFrame(_))));
         assert_eq!(b.depth(), 4, "ForeignFrame must not truncate");
         assert_eq!(a.depth(), 2);
 
@@ -944,7 +957,7 @@ mod tests {
             a2.exit(f).unwrap();
         }
         let fa2 = a2.enter(&empty()).unwrap(); // depth 2, layer id 5
-        assert!(matches!(b.exit(fa2), Err(ContextError::ForeignFrame)));
+        assert!(matches!(b.exit(fa2), Err(ContextError::ForeignFrame(_))));
         assert_eq!(b.depth(), 4);
         assert_eq!(a2.depth(), 2);
 
@@ -1041,10 +1054,33 @@ mod tests {
             c.load(query).unwrap()
         };
         assert!(at(score).is_some(), "score == threshold hits");
-        assert!(
-            at(f32::from_bits(score.to_bits() + 1)).is_none(),
-            "next f32 up misses"
-        );
+        assert!(at(score + 1e-4).is_none(), "1e-4 above the score misses");
+    }
+
+    #[test]
+    fn load_hits_a_few_ulps_below_threshold() {
+        // M1-triage M2 at the context level (D12 through Layer, D49 tolerance).
+        let e: Arc<dyn Embedder> = Arc::new(FakeEmbedder::new(768).unwrap());
+        let mut c = Context::new(Arc::clone(&e), ContextConfig::default()).unwrap();
+        c.store("side length", json!(5)).unwrap();
+        let callee = c.enter(&outputs(&[("side length", json!(7))])).unwrap();
+        // 0.49999997 against the default 0.5: the callee's own layer must win.
+        let hit = c.load("length apples").unwrap().unwrap();
+        assert_eq!(hit.score.to_bits(), 0x3eff_ffff, "{}", hit.score);
+        assert_eq!((hit.layer, hit.value), (1, json!(7)));
+        c.exit(callee).unwrap();
+
+        let mut exact = Context::new(
+            e,
+            ContextConfig {
+                load_min_score: 1.0,
+            },
+        )
+        .unwrap();
+        exact.store("side length", json!(5)).unwrap();
+        let hit = exact.load("side length").unwrap().unwrap();
+        assert!(hit.score < 1.0, "{}", hit.score);
+        assert_eq!(hit.value, json!(5));
     }
 
     #[test]

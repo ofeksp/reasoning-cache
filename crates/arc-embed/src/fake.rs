@@ -9,7 +9,8 @@ use crate::embedder::{EmbedError, Embedder, Embedding};
 ///
 /// Text is lowercased and split on non-alphanumeric characters; each token is hashed
 /// with FNV-1a 64 (stable across Rust releases, unlike `DefaultHasher`) to a bucket
-/// (`hash % dim`) and a sign (the hash's top bit: set means −1), and ±1 is added there.
+/// (`hash % dim`) and a sign (the hash's top bit: set means −1), and ±1 is counted there
+/// (exact integer counts, converted to f32 once, so token order never matters).
 /// The result is L2-normalised. Text with no tokens (or whose token contributions
 /// cancel exactly) maps to the unit vector on bucket 0, so `embed` never fails.
 ///
@@ -46,18 +47,15 @@ impl FakeEmbedder {
     }
 
     fn embed_text(&self, text: &str) -> Result<Embedding, EmbedError> {
-        let mut v = vec![0.0_f32; self.dim];
-        let dim = self.dim as u64; // 1..=MAX_DIM, lossless
+        let mut counts = vec![0_i64; self.dim];
         let lower = text.to_lowercase();
         for token in lower
             .split(|c: char| !c.is_alphanumeric())
             .filter(|t| !t.is_empty())
         {
-            let h = fnv1a_64(token.as_bytes());
-            #[allow(clippy::cast_possible_truncation)] // h % dim < dim <= MAX_DIM
-            let bucket = (h % dim) as usize;
-            v[bucket] += if h >> 63 == 1 { -1.0 } else { 1.0 };
+            self.add_token(&mut counts, token, 1);
         }
+        let mut v = counts_to_vector(&counts);
         if v.iter().all(|&x| x == 0.0) {
             // No tokens, or every token cancelled out: use the fixed fallback vector
             // (v is all zeros and dim >= 1 here).
@@ -65,6 +63,31 @@ impl FakeEmbedder {
         }
         Embedding::new(v)
     }
+
+    /// Adds `times` × the ±1 of `token` to its bucket in `counts` (`dim` long).
+    ///
+    /// Counts are exact integers, so the result does not depend on token order
+    /// (an f32 accumulator stops counting at 2^24; M1-triage m6).
+    fn add_token(&self, counts: &mut [i64], token: &str, times: i64) {
+        let dim = self.dim as u64; // 1..=MAX_DIM, lossless
+        let h = fnv1a_64(token.as_bytes());
+        #[allow(clippy::cast_possible_truncation)] // h % dim < dim <= MAX_DIM
+        let bucket = (h % dim) as usize;
+        let delta = if h >> 63 == 1 {
+            times.saturating_neg()
+        } else {
+            times
+        };
+        if let Some(slot) = counts.get_mut(bucket) {
+            *slot = slot.saturating_add(delta);
+        }
+    }
+}
+
+/// Converts exact bucket counts to f32 components, once, at the end.
+fn counts_to_vector(counts: &[i64]) -> Vec<f32> {
+    #[allow(clippy::cast_precision_loss)] // rounding happens once, order-independently
+    counts.iter().map(|&c| c as f32).collect()
 }
 
 impl Embedder for FakeEmbedder {
@@ -273,6 +296,92 @@ mod tests {
         }
         let nonzero = v.as_slice().iter().filter(|&&x| x != 0.0).count();
         assert_eq!(nonzero, 3);
+    }
+
+    /// Bucket and sign of `token` at `e`'s dimension.
+    fn slot(e: &FakeEmbedder, token: &str) -> (usize, i64) {
+        let mut counts = vec![0_i64; e.dim];
+        e.add_token(&mut counts, token, 1);
+        let bucket = counts.iter().position(|&c| c != 0).unwrap();
+        (bucket, counts[bucket])
+    }
+
+    fn words() -> Vec<String> {
+        (0..2000).map(|i| format!("word{i}x")).collect()
+    }
+
+    #[test]
+    fn counts_are_exact_and_order_invariant() {
+        // Counts an f32 accumulator cannot represent: 2^24 + 1 rounds back to 2^24, so
+        // with f32 counts the order below would matter (M1-triage m6).
+        let e = fake(2);
+        let words = words();
+        let plus = words.iter().find(|w| slot(&e, w) == (0, 1)).unwrap();
+        let minus = words.iter().find(|w| slot(&e, w) == (0, -1)).unwrap();
+        let big = 1_i64 << 24;
+
+        let mut forward = vec![0_i64; 2];
+        e.add_token(&mut forward, plus, big);
+        e.add_token(&mut forward, plus, 1);
+        e.add_token(&mut forward, minus, 1);
+        let mut backward = vec![0_i64; 2];
+        e.add_token(&mut backward, plus, 1);
+        e.add_token(&mut backward, minus, 1);
+        e.add_token(&mut backward, plus, big);
+        assert_eq!(forward, [big, 0]);
+        assert_eq!(backward, forward);
+        assert_eq!(counts_to_vector(&forward), counts_to_vector(&backward));
+        // The f32 conversion happens once, at the end.
+        assert_eq!(counts_to_vector(&[big + 1, -3]), [16_777_216.0, -3.0]);
+    }
+
+    #[test]
+    fn embed_counts_signs_per_bucket() {
+        // Through the real `embed` path: two tokens of opposite sign in one bucket
+        // cancel whatever their order, and a repeated token counts each time.
+        let e = fake(4);
+        let words = words();
+        let plus = words.iter().find(|w| slot(&e, w) == (1, 1)).unwrap();
+        let minus = words.iter().find(|w| slot(&e, w) == (1, -1)).unwrap();
+        let other = words.iter().find(|w| slot(&e, w).0 == 2).unwrap();
+        let alone = e.embed_one(other).unwrap();
+        for text in [
+            format!("{plus} {minus} {other}"),
+            format!("{minus} {other} {plus}"),
+        ] {
+            assert_eq!(e.embed_one(&text).unwrap(), alone, "{text}");
+        }
+        let text = format!("{plus} {plus} {minus} {plus} {other}");
+        let v = e.embed(&[text.as_str()]).unwrap();
+        let c = 1.0 / 5.0_f32.sqrt();
+        let sign = if slot(&e, other).1 > 0 { 1.0 } else { -1.0 };
+        assert_eq!(v[0].as_slice()[0], 0.0);
+        assert!((v[0].as_slice()[1] - 2.0 * c).abs() < 1e-6, "{:?}", v[0]);
+        assert!((v[0].as_slice()[2] - sign * c).abs() < 1e-6, "{:?}", v[0]);
+        // Everything cancelling falls back to the empty-text vector.
+        assert_eq!(
+            e.embed_one(&format!("{minus} {plus}")).unwrap(),
+            e.embed_one("").unwrap()
+        );
+    }
+
+    #[test]
+    fn embed_counts_past_f32_integer_range() {
+        // Through `embed`, more than 2^24 hits on one bucket: an f32 accumulator
+        // stops at 2^24, exact counts reach 2^24 + 2^20 (M1-triage m6). Single-char
+        // tokens keep the text at about 36 MB.
+        let e = fake(2);
+        let chars: Vec<String> = ('a'..='z').chain('0'..='9').map(String::from).collect();
+        let many = chars.iter().find(|w| slot(&e, w).0 == 0).unwrap();
+        let once = chars.iter().find(|w| slot(&e, w).0 == 1).unwrap();
+        let n = (1_usize << 24) + (1 << 20);
+        let mut text = format!("{many} ").repeat(n);
+        text.push_str(once);
+        let got = e.embed(&[text.as_str()]).unwrap();
+        let sign = |w: &str| if slot(&e, w).1 > 0 { 1.0 } else { -1.0 };
+        let big = sign(many) * (16_777_216.0 + 1_048_576.0);
+        let want = Embedding::new(vec![big, sign(once)]).unwrap();
+        assert_eq!(got[0], want);
     }
 
     #[test]

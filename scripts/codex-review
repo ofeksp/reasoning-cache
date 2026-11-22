@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Cross-vendor review with Codex CLI (OpenAI), as one more fresh-context reviewer next to the Claude
+# reviewers (docs/ORCHESTRATION.md, Reviewers and Milestone end). Evidence only: every finding is a
+# candidate that a Claude reviewer or the manager/lead confirms before anything changes.
+#
+# Usage:
+#   scripts/codex-review milestone <M#> [<ref>]   whole-milestone review of the code at <ref>
+#                                                (default origin/main) against its PLAN row
+#   scripts/codex-review pr <n> [--comment]       review of PR <n>'s diff against its slice spec;
+#                                                --comment posts the report on the PR
+#   CODEX_REVIEW_MODEL=<model>    default gpt-6.2-astra (falls back to gpt-6-astra if it fails)
+#   CODEX_REVIEW_EFFORT=<level>   reasoning effort, default high
+#
+# Safety: Codex runs `codex exec --sandbox read-only --ephemeral` in a fresh detached worktree of the
+# exact commit, outside this checkout, so it never sees `.env`, `models/` or anyone's working
+# tree; its shell gets only a core environment (no API keys). It cannot edit, push or comment; this
+# script posts the comment. It uses the user's Codex login (ChatGPT plan quota), which the M2
+# budget guard does not meter, so it never runs from a test or a gate.
+# Prints the report path; the report starts with the model, mode and full commit SHA.
+set -euo pipefail
+
+usage() { sed -n '5,10p' "$0" >&2; exit 64; }
+mode="${1:-}"; shift || true
+command -v codex >/dev/null 2>&1 || { echo "missing tool: codex (Codex CLI)" >&2; exit 127; }
+repo="$(git rev-parse --show-toplevel)"
+git -C "$repo" fetch --quiet origin main
+
+comment=""
+case "$mode" in
+  milestone)
+    m="${1:-}"; [[ "$m" =~ ^M[0-9]+$ ]] || usage
+    ref="${2:-origin/main}"
+    sha="$(git -C "$repo" rev-parse --verify "$ref^{commit}")"
+    label="$m"
+    ;;
+  pr)
+    n="${1:-}"; [[ "$n" =~ ^[0-9]+$ ]] || usage
+    [[ "${2:-}" == "--comment" ]] && comment=1
+    sha="$(gh pr view "$n" --json headRefOid --jq .headRefOid)"
+    git -C "$repo" fetch --quiet origin "pull/$n/head"
+    label="pr-$n"
+    ;;
+  *) usage ;;
+esac
+
+out_dir="${XDG_CACHE_HOME:-$HOME/.cache}/reasoning-cache/codex-review"
+mkdir -p "$out_dir"
+report="$out_dir/$label-${sha:0:12}.md"
+work="$(mktemp -d "${TMPDIR:-/tmp}/codex-review-$label.XXXXXX")"
+cleanup() { git -C "$repo" worktree remove --force "$work/tree" >/dev/null 2>&1 || true; rm -rf "$work"; }
+trap cleanup EXIT
+git -C "$repo" worktree add --quiet --detach "$work/tree" "$sha"
+[[ ! -e "$work/tree/.env" ]] || { echo "codex-review: refusing: .env present in the review tree" >&2; exit 1; }
+
+common="You are an adversarial senior reviewer of a Rust implementation of the CPU-ARC paper
+(arXiv:2611.09891; the paper is not in the repo, rely on docs/ARCHITECTURE.md, which cites its
+sections). The working directory is a read-only checkout of commit $sha. Read CLAUDE.md (project
+rules: no unwrap/expect/panic outside tests, every paid model call through the budget guard,
+untrusted model output and generated code sandboxed, no secrets in files) and docs/ARCHITECTURE.md
+(decisions D1..; 'proposed' rows are binding for the code that implements them).
+Do not modify files, do not use the network, do not run paid or live commands. You may read files,
+grep and run read-only git commands.
+Report only real, evidenced problems: correctness bugs, paper-semantics drift, security holes
+(sandbox escape, injection of model output, secrets), money-rule bypasses, missing bounds, tests
+that would pass if the code were wrong. No style nits. For each finding give: severity
+(blocker/major/minor), file:line, the problem, concrete evidence (the code path or a failing input),
+and a suggested fix. If you find nothing at a severity, say so. Start with a one-line summary of
+counts by severity. Write the report in Markdown."
+
+if [[ "$mode" == milestone ]]; then
+  prompt="$common
+
+Scope: the whole milestone $m as it stands at this commit (code, not a diff). Its goal is the $m row
+of docs/PLAN.md; its slices are docs/slices/$m/ (README.md lists them and the entry conditions);
+its handoffs are docs/handoffs/$m-*.md. Check that the milestone delivers its PLAN row and the
+paper semantics it claims, that the pieces fit together end to end, and that residuals the
+handoffs defer are really tracked. Focus on the crates the slices changed."
+else
+  base="$(git -C "$repo" merge-base origin/main "$sha")"
+  prompt="$common
+
+Scope: pull request #$n, the diff $base..$sha (run: git diff $base $sha). Its slice spec is the
+docs/slices/**/*.md file the diff adds or changes; check every acceptance criterion against the code
+and tests, then hunt for bugs in the changed code and its callers."
+fi
+
+run() {
+  codex exec --model "$1" --sandbox read-only --ephemeral --skip-git-repo-check \
+    -c "model_reasoning_effort=\"${CODEX_REVIEW_EFFORT:-high}\"" \
+    -c 'shell_environment_policy.inherit="core"' \
+    --cd "$work/tree" --output-last-message "$work/body.md" "$prompt" </dev/null >"$work/log" 2>&1
+}
+model="${CODEX_REVIEW_MODEL:-gpt-6.2-astra}"
+echo "codex-review: $label at $sha with $model (this takes a while)" >&2
+if ! run "$model"; then
+  if [[ -z "${CODEX_REVIEW_MODEL:-}" ]]; then
+    model=gpt-6-astra
+    echo "codex-review: gpt-6.2-astra failed, retrying with $model" >&2
+    run "$model" || { tail -20 "$work/log" >&2; echo "codex-review: FAILED" >&2; exit 1; }
+  else
+    tail -20 "$work/log" >&2; echo "codex-review: FAILED" >&2; exit 1
+  fi
+fi
+[[ -s "$work/body.md" ]] || { tail -20 "$work/log" >&2; echo "codex-review: empty report" >&2; exit 1; }
+
+{
+  echo "## Codex review ($model): $label at \`$sha\`"
+  echo
+  echo "_Cross-vendor reviewer (scripts/codex-review). Candidate findings: confirm before acting._"
+  echo
+  cat "$work/body.md"
+} >"$report"
+
+if [[ -n "$comment" ]]; then
+  gh pr comment "$n" --body-file "$report" >&2
+fi
+echo "$report"

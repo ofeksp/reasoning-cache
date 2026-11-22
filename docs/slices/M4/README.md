@@ -29,6 +29,18 @@ the first live B run (M5).
 | 07 | Builder hardening: pipeline-wide caps (functions per plan, total build attempts, total B/J/T calls, prompt and response bytes, wall time), review-driven residuals known by then | 06 | tests, rust, security |
 | 08 | [Build-environment hardening in `arc-host`](08-build-env-hardening.md) (**entry conditions 2–5**, D35 residuals c/f), scope per the manager's answer below | 01 (independent crate) | tests, rust, security |
 | 09 | [Linux test fixes and a local Linux gate](09-linux-test-fixes.md): failures from the first Linux run (Lima VM), actionable toolchain refusal, umask-independent arc-host test dirs, `scripts/gate-linux` | 08 | tests, rust, security |
+| 10 | Money-guard fixes from the Codex M2/M3 review (`docs/reviews/M2-triage.md`): pre-send pricing by wire block type, so a `Raw` thinking block prices like the typed one (B1, B2, m1, m5, m7, m6 assert); the run's stop latch is set by the settlement task itself, so cancelling `complete` cannot lose it (M3 + M3-review blocker), plus M4, M11, M1, m2. Split 10a/10b if over ~400 lines | 05 (arc-llm only) | tests, rust, security, spec, codex |
+| 11 | Replay recorder and ledger hardening (M2 triage M6, M7, M8, m3, M5; ledger M2): lossless secret scan, bounded scan work, ordered responses per request, bounded fixture reads, closing records checked against the open reservation | 10 | tests, rust, security, codex |
+| 12 | [Embedder and similarity fixes](12-embedder-similarity.md) (M1 triage groups 1 and 4; M2 triage B3, M9, M10, M12, m4): ONNX session creation disabled until the candle backend replaces it (D33), raw cosine in f64 with a shared threshold tolerance, integer counts in the fake, the deep-hit test, `ForeignFrame` returns the frame, bounded prefix copies | — (arc-embed, arc-core) | tests, rust, security |
+| 13 | Host import budgets and adapter prompts (M1 triage group 2; M3 triage groups 1 and 2): borrowed `load`, matched descriptions charged to the return budget, refusals exhaust the `lm`/`extract` budgets, entry-payload admission before `ctx.enter`, `outputs.get` text limit, convert fixes, adapter instructions in the system block with inputs as one escaped object | 06 (arc-host) | tests, rust, security, codex |
+| 14 | Build-env and compile limits (M3 triage groups 3 and 4): directory symlinks in the toolchain tree, size cap on failed builds, exact per-source target names, bounded registry reads, contract checks before Cranelift compilation (D29 note) | 13 | tests, rust, security |
+
+Slices 10–14 come from the cross-vendor Codex review of M1–M3 at `0036cc3` (`docs/reviews/`,
+2026-11-22). Every finding there was checked by a Claude reviewer: 0 refuted; after re-rating,
+3 majors (all M2, in 10 and 12) and the rest minors. The store-order finding (M1 major 1, D13
+ties after a reload) goes to 07 with the other `arc-build` hardening. The M3-end handoff's claim
+that returned descriptions are bounded by `max_import_arg_bytes` is wrong (M1 triage m7); 13
+fixes the bound. Re-recording the S replay fixture (M2 m6) costs money and waits for the user.
 
 Size target per slice: about 400 production lines (A9). 03 is the largest; if its spec runs
 over, it splits into 03a (build + narration + dispatch, no J) and 03b (J, caps, registration); 03b split again into 03b (J, reuse, registration) and 03c (cost cap, cleanup).

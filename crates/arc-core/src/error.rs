@@ -24,9 +24,10 @@ pub enum ContextError {
     #[error("frame's layer is no longer on the context stack")]
     FrameGone,
     /// [`Context::exit`](crate::Context::exit) was given a frame from a different
-    /// context (D23).
+    /// context (D23). The frame is handed back so the context that owns it can still
+    /// exit it (D49 d).
     #[error("frame belongs to a different context")]
-    ForeignFrame,
+    ForeignFrame(crate::Frame),
     /// `ContextConfig::load_min_score` was NaN or outside `[-1, 1]` (D12).
     #[error("load_min_score {min_score} is not a cosine score in [-1, 1]")]
     InvalidThreshold {
