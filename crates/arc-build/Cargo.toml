@@ -27,6 +27,8 @@ hex.workspace = true
 # The manifest MAC (D45).
 hmac.workspace = true
 icu_properties.workspace = true
+# The function library keeps registration order (D52).
+indexmap.workspace = true
 proc-macro2.workspace = true
 # The store opens files without following symlinks and checks them on the handle (D45).
 rustix.workspace = true

@@ -52,6 +52,7 @@ dependencies = [
  "hex",
  "hmac",
  "icu_properties",
+ "indexmap",
  "proc-macro2",
  "rustix",
  "serde",

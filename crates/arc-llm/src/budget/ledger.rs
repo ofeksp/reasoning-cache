@@ -105,12 +105,33 @@ struct Record {
     estimate_micro_usd: Option<u64>,
     #[serde(default)]
     cost_micro_usd: Option<u64>,
-    #[serde(default, rename = "by_model")]
-    _by_model: IgnoredAny,
+    #[serde(default, deserialize_with = "unique_map")]
+    by_model: BTreeMap<String, u64>,
     #[serde(default, rename = "unknown_models")]
     _unknown_models: IgnoredAny,
     #[serde(default, rename = "nonstandard")]
     _nonstandard: IgnoredAny,
+}
+
+/// A JSON object of costs whose names are unique (a duplicate would hide an amount).
+fn unique_map<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, u64>, D::Error> {
+    struct Unique;
+    impl<'de> de::Visitor<'de> for Unique {
+        type Value = BTreeMap<String, u64>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an object of costs with unique names")
+        }
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut out = BTreeMap::new();
+            while let Some((k, v)) = map.next_entry::<String, u64>()? {
+                if out.insert(k, v).is_some() {
+                    return Err(de::Error::custom("duplicate model in by_model"));
+                }
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_map(Unique)
 }
 
 fn role<'de, D: Deserializer<'de>>(d: D) -> Result<Role, D::Error> {
@@ -251,6 +272,22 @@ impl Ledger {
                         .and_then(|&i| entries.get_mut(i))
                         .filter(|e| e.open)
                         .ok_or_else(|| bad("no open reservation with this id"))?;
+                    if entry.run_id != rec.run_id || entry.role != rec.role {
+                        return Err(bad("run or role differs from its reservation"));
+                    }
+                    // What the writer produces (`Reservation::record`, D50 e): a release is
+                    // free, and a settle's per-model costs sum (saturating) to its cost.
+                    let sum = rec
+                        .by_model
+                        .values()
+                        .fold(0, |s: u64, c| s.saturating_add(*c));
+                    let consistent = match rec.kind {
+                        Kind::Release => cost == 0 && rec.by_model.is_empty(),
+                        _ => sum == cost,
+                    };
+                    if !consistent {
+                        return Err(bad("cost does not match its kind or by_model"));
+                    }
                     entry.amount = MicroUsd(cost);
                     entry.open = false;
                 }

@@ -24,7 +24,7 @@ mod value;
 
 pub use context::{Context, ContextConfig, Frame, Loaded};
 pub use error::ContextError;
-pub use layer::{Layer, LoadHit};
+pub use layer::{Layer, LoadHit, MAX_EMBED_BATCH};
 pub use registry::{DescriptionRegistry, RegistryError, Resolved};
 pub use score::{SCORE_TOLERANCE, meets_threshold};
 pub use value::{Outputs, Value};

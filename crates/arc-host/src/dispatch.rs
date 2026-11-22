@@ -53,7 +53,8 @@ pub(crate) struct Callee {
 ///
 /// Recoverable refusals are returned to the guest (D31): a description or payload key over
 /// `max_text_bytes`, a payload that is not a JSON object (`invalid-json`) or over the JSON
-/// limits, no registered function scoring `do_min_score` (`not-found`), depth past
+/// limits, no registered function scoring `do_min_score` within `arc_core::SCORE_TOLERANCE`
+/// (D49) (`not-found`), depth past
 /// `max_call_depth`, any per-invocation cap (`limit`), a callee whose instantiation would pass
 /// the instance, memory or table count by the host's own count (`limit`), and a callee whose
 /// `run` returned `Err` (`callee-failed`). A trap in the callee, and any other instantiation
