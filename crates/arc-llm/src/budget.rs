@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use secrecy::{ExposeSecret, SecretString};
 
 use crate::Role;
 use crate::pricing::{CallCost, MicroUsd, PriceTable, PricingError};
@@ -492,6 +493,7 @@ impl BudgetGuard {
             role,
             model: req.model.clone(),
             estimate,
+            redact: None,
         })
     }
 
@@ -570,9 +572,19 @@ pub(crate) struct Reservation {
     role: Role,
     model: String,
     estimate: MicroUsd,
+    /// The live client's API key: a response string containing it is written as
+    /// [`INVALID`] (D50 d).
+    redact: Option<SecretString>,
 }
 
 impl Reservation {
+    /// Write any response string that contains `key` to the ledger as [`INVALID`] (still
+    /// priced as served, and flagged).
+    pub(crate) fn redacting(mut self, key: Option<SecretString>) -> Self {
+        self.redact = key;
+        self
+    }
+
     /// Ledger id of this reservation (`r<N>`).
     #[cfg(test)]
     pub(crate) fn id(&self) -> &str {
@@ -639,8 +651,8 @@ impl Reservation {
     pub(crate) fn settle_failed(self, err: &TransportError) -> Result<(), BudgetError> {
         match err {
             TransportError::Api { .. } | TransportError::Network { sent: false, .. } => {
-                let model = clean(&self.model);
-                self.record(Kind::Release, model, &CallCost::default())
+                let model = self.model.clone();
+                self.record(Kind::Release, &model, &CallCost::default())
                     .map(drop)
             }
             _ => Ok(()),
@@ -650,7 +662,7 @@ impl Reservation {
     fn settle_usage(self, usage: &Usage, served_model: &str) -> Result<CallCost, BudgetError> {
         let cost = self.guard.prices.cost(usage, served_model);
         let estimate = self.estimate;
-        let line = self.record(Kind::Settle, clean(served_model), &cost)?;
+        let line = self.record(Kind::Settle, served_model, &cost)?;
         if !line.unknown_models.is_empty() || !line.nonstandard.is_empty() {
             let (unknown_models, nonstandard) = (line.unknown_models, line.nonstandard);
             return Err(BudgetError::Flagged {
@@ -668,9 +680,19 @@ impl Reservation {
         Ok(cost)
     }
 
-    /// Append a closing line; response strings are cleaned (an invalid one is still priced
-    /// and flagged). Returns the line written.
-    fn record(self, kind: Kind, model: String, cost: &CallCost) -> Result<Line, BudgetError> {
+    /// Append a closing line; response strings are cleaned (an invalid one, or one holding
+    /// the redacted key, is still priced and flagged). Returns the line written.
+    fn record(self, kind: Kind, model: &str, cost: &CallCost) -> Result<Line, BudgetError> {
+        // The key becomes a space, which `clean` never passes: that string is `<invalid>`.
+        // Case-insensitive: pricing lowercases flag values (`speed=...`) before they get here.
+        let key = (self.redact.as_ref())
+            .map(|k| SecretString::from(k.expose_secret().to_ascii_lowercase()));
+        let scrub = |s: &str| match &key {
+            Some(k) if s.to_ascii_lowercase().contains(k.expose_secret()) => {
+                s.to_ascii_lowercase().replace(k.expose_secret(), " ")
+            }
+            _ => s.to_owned(),
+        };
         let g = &self.guard;
         let mut line = Line::new(
             kind,
@@ -678,21 +700,29 @@ impl Reservation {
             &self.id,
             &g.config.run_id,
             self.role,
-            model,
+            clean(&scrub(model)),
         );
         line.cost_micro_usd = Some(cost.total().0);
         let mut by_model = BTreeMap::new();
         for (m, c) in cost.by_model() {
-            let sum: &mut u64 = by_model.entry(clean(m)).or_default();
+            let sum: &mut u64 = by_model.entry(clean(&scrub(m))).or_default();
             *sum = sum.saturating_add(c.0);
         }
         line.by_model = by_model;
-        line.unknown_models = cost.unknown_models().iter().map(|m| clean(m)).collect();
+        line.unknown_models = cost
+            .unknown_models()
+            .iter()
+            .map(|m| clean(&scrub(m)))
+            .collect();
         // An invalid served model is flagged even when `iterations` priced the call.
         if line.model == INVALID && !line.unknown_models.iter().any(|m| m == INVALID) {
             line.unknown_models.push(INVALID.to_owned());
         }
-        line.nonstandard = cost.nonstandard().iter().map(|f| clean_flag(f)).collect();
+        line.nonstandard = cost
+            .nonstandard()
+            .iter()
+            .map(|f| clean_flag(&scrub(f)))
+            .collect();
         Ledger::exclusive(&g.config.ledger_path, g.config.lock_timeout)?.append(&line)?;
         Ok(line)
     }

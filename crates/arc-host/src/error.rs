@@ -208,7 +208,8 @@ pub enum ExecError {
     #[error("the module was compiled by a different engine")]
     WrongEngine,
     /// [`crate::Executor::call`] found no function in the registry whose description scores
-    /// at least `HostConfig::do_min_score` (§2.1; D13) (caller error); nothing ran. Embeds the
+    /// at least `HostConfig::do_min_score` within `arc_core::SCORE_TOLERANCE` (§2.1; D13, D49)
+    /// (caller error); nothing ran. Embeds the
     /// caller's description, capped at 256 bytes.
     #[error("no registered function matches {0:?}")]
     NotFound(String),
@@ -224,6 +225,37 @@ pub enum ExecError {
         /// Length of the description.
         len: usize,
         /// The configured limit.
+        max: usize,
+    },
+    /// The entry payload breaks a rule a guest's `do` payload obeys (D29, D51) (caller error);
+    /// nothing ran and the embedder was not called. Embeds the `HostConfig` limit's name, the
+    /// measured size and the limit, never a value. For `max_json_bytes` and `max_json_depth`
+    /// the size is a lower bound: measuring stops just past the limit.
+    #[error("entry payload breaks {limit}: {size} is over the limit {max}")]
+    EntryPayload {
+        /// The `HostConfig` field: `max_json_bytes`, `max_json_depth`, `max_text_bytes` (a
+        /// key), `max_embed_calls` (the key count) or `max_embed_bytes` (the key bytes).
+        limit: &'static str,
+        /// The measured size (bytes, levels or keys).
+        size: usize,
+        /// The configured limit.
+        max: usize,
+    },
+    /// The context's embedder dimension × `HostConfig::max_embed_calls` × 4 bytes, the dense
+    /// vectors a guest could add, is over `HostConfig::max_embedding_memory_bytes` (D51)
+    /// (caller error); nothing ran. Embeds the numbers.
+    #[error(
+        "embedder dimension {dim} x max_embed_calls {max_embed_calls} x 4 bytes = {bytes}, \
+         over max_embedding_memory_bytes {max}"
+    )]
+    EmbeddingMemory {
+        /// The context embedder's dimension.
+        dim: usize,
+        /// `HostConfig::max_embed_calls`.
+        max_embed_calls: usize,
+        /// Their product times 4 (saturating).
+        bytes: usize,
+        /// `HostConfig::max_embedding_memory_bytes`.
         max: usize,
     },
 }
