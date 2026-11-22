@@ -12,6 +12,10 @@
 //! - Every assembled prompt must fit [`LlmPrimitivesConfig::max_prompt_bytes`] and every reply
 //!   [`LlmPrimitivesConfig::max_response_bytes`] (D36); each call is bounded by
 //!   [`LlmPrimitivesConfig::call_timeout`], retries and backoff included (D29).
+//! - With a [`CallMeter`] ([`LlmPrimitives::with_meter`]), every request is reserved against it
+//!   after the prompt cap and before it is sent, and settled with the reply (D46 f): a refusal is
+//!   [`PrimitiveError::Budget`] with nothing sent. The meter only ever refuses more; the request
+//!   still goes only through [`LlmClient::complete`] and the guard.
 //! - Errors are fixed strings (an HTTP status number at most): never the inner error's text,
 //!   the prompt or the key. Guard refusals and a stopped run are [`PrimitiveError::Budget`],
 //!   model refusals [`PrimitiveError::Refused`] (D17, D26).
@@ -39,7 +43,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 use arc_core::Value;
-use arc_llm::wire::{Message, StopReason};
+use arc_llm::wire::{Message, MessagesRequest, MessagesResponse, StopReason};
 use arc_llm::{LlmClient, LlmError, Role, TransportError};
 use tokio::runtime::{Handle, RuntimeFlavor};
 
@@ -63,6 +67,22 @@ pub const SMART_CONVERT_PROMPT: &str = "Convert the JSON value below to the targ
 /// How much longer than `call_timeout` the calling thread waits for the spawned request before
 /// aborting it (D25, D29): the in-task timeout normally answers first.
 pub const CALL_GRACE: Duration = Duration::from_secs(1);
+
+/// A per-call cost meter in front of [`LlmClient::complete`] (D46 f): `arc-build` meters a
+/// build's primitive calls against its per-build cap through it (arc-host cannot depend on
+/// arc-build). It can only refuse a call or account for it; it never sends anything.
+pub trait CallMeter: Send + Sync + fmt::Debug {
+    /// Reserves `request` (exactly as it will be sent), or refuses it (`None`): the request is
+    /// then not sent and the guest gets `llm("budget")`.
+    fn reserve(&self, request: &MessagesRequest) -> Option<Box<dyn MeterTicket>>;
+}
+
+/// One reserved call of a [`CallMeter`]. Dropped without [`MeterTicket::settle`] (a timed-out,
+/// aborted or never-run call), the meter keeps its reservation's estimate.
+pub trait MeterTicket: Send {
+    /// The call finished: the reply, or `None` when the client returned an error.
+    fn settle(self: Box<Self>, reply: Option<&MessagesResponse>);
+}
 
 /// Which role answers a primitive, and its output token cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,6 +173,7 @@ pub struct LlmPrimitives {
     client: Arc<LlmClient>,
     handle: Handle,
     config: LlmPrimitivesConfig,
+    meter: Option<Arc<dyn CallMeter>>,
 }
 
 impl fmt::Debug for LlmPrimitives {
@@ -161,6 +182,7 @@ impl fmt::Debug for LlmPrimitives {
         f.debug_struct("LlmPrimitives")
             .field("paid", &self.client.is_paid())
             .field("config", &self.config)
+            .field("metered", &self.meter.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -204,7 +226,15 @@ impl LlmPrimitives {
             client,
             handle,
             config,
+            meter: None,
         })
+    }
+
+    /// The same, with every request reserved against `meter` before it is sent (D46 f).
+    #[must_use]
+    pub fn with_meter(mut self, meter: Arc<dyn CallMeter>) -> Self {
+        self.meter = Some(meter);
+        self
     }
 
     /// The settings in use.
@@ -228,12 +258,20 @@ impl LlmPrimitives {
             .request(Vec::new(), vec![Message::user(prompt)])
             .map_err(|_| llm("invalid role configuration"))?;
         request.max_tokens = settings.max_tokens;
+        let ticket = match &self.meter {
+            Some(meter) => Some(meter.reserve(&request).ok_or(PrimitiveError::Budget)?),
+            None => None,
+        };
         let timeout = self.config.call_timeout;
         let client = Arc::clone(&self.client);
         let (tx, rx) = mpsc::sync_channel(1);
         // A panic inside the task (no timer, runtime shutting down) drops `tx`: `Disconnected`.
         let task = self.handle.spawn(async move {
             let outcome = tokio::time::timeout(timeout, client.complete(role, request)).await;
+            // A timeout drops the ticket unsettled: the meter keeps the estimate.
+            if let (Some(ticket), Ok(result)) = (ticket, &outcome) {
+                ticket.settle(result.as_ref().ok());
+            }
             // The caller may have given up already; nothing to do then.
             let _ = tx.send(outcome);
         });

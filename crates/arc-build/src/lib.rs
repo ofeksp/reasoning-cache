@@ -25,8 +25,9 @@
 //! accepted function is registered in the library (D41).
 //!
 //! **Cost cap** (D43): every B and J call of one build is metered against one shared
-//! [`BuildBudget`] with cap [`BuilderConfig::max_build_cost`], on top of the budget guard. Calls a
-//! dispatched candidate makes through the caller's `Primitives` are not yet metered (slice 06). A
+//! [`BuildBudget`] with cap [`BuilderConfig::max_build_cost`], on top of the budget guard. Under
+//! [`build_cache`], the calls dispatched functions make through `Primitives` are metered too
+//! (D46 f); a caller of `implement` with its own `HostEnv` supplies its own primitives. A
 //! call whose maximum cost at the bundled prices does not fit in what is left is not sent
 //! ([`CostCapError`]); a reply is charged its actual cost, a failed or dropped call its
 //! estimate. `implement` also removes the components of the failed candidates it built.
@@ -43,11 +44,17 @@
 //! and every component digest-checked before it is compiled (§2.2.1 registration, §2.2.2
 //! lookup).
 //!
+//! **Driver** (D46, [`build_cache`]): the whole §2.2.1 pipeline in one call, from the three texts
+//! to a saved store, with the store-directory lock, the component sweep, whole-pipeline retries
+//! after a failed root validation and every model call (primitives included) under one budget.
+//!
 //! The pipeline is async; it calls the sync `arc-host` through `spawn_blocking` (D25, D37).
 
 pub mod artifacts;
 pub mod config;
 pub mod cost;
+pub mod display;
+mod driver;
 mod error;
 pub mod implement;
 pub mod judge;
@@ -65,6 +72,8 @@ pub use artifacts::{
 };
 pub use config::{BuilderConfig, ConfigError, Granularity};
 pub use cost::{BuildBudget, BuildBudgetError, CostCapError};
+pub use display::{CUT_MARKER, MAX_DISPLAY_BYTES, display_safe};
+pub use driver::{BuildEnv, BuildError, BuildFailure, BuildOutcome, LOCK_FILE, build_cache};
 pub use error::{Phase, PhaseError};
 pub use implement::{Candidate, Feedback, HostEnv, HostFault, ImplementError, Stage};
 pub use judge::{CandidateRun, Judge, MAX_CRITIQUES, Reference, Verdict};

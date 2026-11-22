@@ -43,7 +43,7 @@ use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
 use crate::artifacts::{Analysis, PlannedFunction};
-use crate::cost::CostCapError;
+use crate::cost::{CostCapError, PrimitiveMeter};
 use crate::error::{Phase, PhaseError};
 use crate::judge::{CandidateRun, Judge, Reference, Verdict};
 use crate::library::{FunctionLibrary, LibraryEntry, ReuseHit};
@@ -71,6 +71,8 @@ pub struct HostEnv {
     cache_dir: PathBuf,
     build_fn: BuildFn,
     narration_fn: NarrationFn,
+    /// The build's primitive meter, when its executor has metered `LlmPrimitives` (D46 f).
+    meter: Option<Arc<PrimitiveMeter>>,
 }
 
 impl HostEnv {
@@ -92,7 +94,21 @@ impl HostEnv {
             cache_dir,
             build_fn: build_component,
             narration_fn: narration::check,
+            meter: None,
         }
+    }
+
+    /// The same, building into `cache_dir`.
+    pub(crate) fn in_dir(mut self, cache_dir: PathBuf) -> Self {
+        self.cache_dir = cache_dir;
+        self
+    }
+
+    /// The same, with `meter` checked around every run (D46 f); `build_fn` builds candidates.
+    pub(crate) fn metered(mut self, meter: Option<Arc<PrimitiveMeter>>, build_fn: BuildFn) -> Self {
+        self.meter = meter;
+        self.build_fn = build_fn;
+        self
     }
 
     /// The same, with `context` for each dispatch's `Context`.
@@ -195,6 +211,20 @@ pub enum HostFault {
     /// A blocking host task panicked or was cancelled.
     #[error("a blocking host task failed: {0}")]
     Task(#[from] tokio::task::JoinError),
+}
+
+/// Why a run ended without a checked result (D46 f): a host fault, or a primitive call the
+/// build cost cap refused during that run (it ends the build; never feedback).
+#[derive(Debug)]
+pub(crate) enum RunError {
+    Host(HostFault),
+    CostCap(CostCapError),
+}
+
+impl From<HostFault> for RunError {
+    fn from(e: HostFault) -> Self {
+        Self::Host(e)
+    }
 }
 
 /// Why Phase 5 found no candidate for a function.
@@ -411,10 +441,9 @@ impl Builder {
             let reused = offered
                 .iter()
                 .find(|h| reply.reuse.as_ref() == Some(&h.description));
-            let outcome = target
-                .try_candidate(&reply, reused, env, registry, cfg, &mut cleanup)
+            let outcome = (target.try_candidate(&reply, reused, env, registry, cfg, &mut cleanup))
                 .await
-                .map_err(host)?;
+                .map_err(|e| run_error(function(), e))?;
             let found = match outcome {
                 Ok((component, module, digest, run)) => {
                     let verdict = (judge.judge(&run, &reference).await)
@@ -679,7 +708,7 @@ impl Target<'_> {
         registry: &Arc<FunctionRegistry>,
         cfg: &BuilderConfig,
         cleanup: &mut Cleanup,
-    ) -> Result<Result<Accepted, Vec<Feedback>>, HostFault> {
+    ) -> Result<Result<Accepted, Vec<Feedback>>, RunError> {
         let Some(hit) = reused else {
             return self.attempt(reply, env, registry, cfg, cleanup).await;
         };
@@ -697,7 +726,7 @@ impl Target<'_> {
         registry: &Arc<FunctionRegistry>,
         cfg: &BuilderConfig,
         cleanup: &mut Cleanup,
-    ) -> Result<Result<Accepted, Vec<Feedback>>, HostFault> {
+    ) -> Result<Result<Accepted, Vec<Feedback>>, RunError> {
         let (source, gate, build_config, dir, build_fn) = (
             reply.source.clone().unwrap_or_default(),
             Arc::clone(&env.gate),
@@ -723,7 +752,8 @@ impl Target<'_> {
         }
         let source = reply.source.clone().unwrap_or_default();
         let (narration_cfg, check) = (cfg.clone(), env.narration_fn);
-        let narration = blocking(move || check(&source, &narration_cfg)).await??;
+        let narration =
+            (blocking(move || check(&source, &narration_cfg)).await?).map_err(HostFault::from)?;
         // Narration problems first, so the feedback cap never drops them behind many gate
         // errors (D39 c: both are reported in the same iteration).
         let mut found: Vec<Feedback> = narration
@@ -765,7 +795,7 @@ impl Target<'_> {
         module: &Arc<CacheModule>,
         env: &HostEnv,
         registry: &Arc<FunctionRegistry>,
-    ) -> Result<Result<CandidateRun, Vec<Feedback>>, HostFault> {
+    ) -> Result<Result<CandidateRun, Vec<Feedback>>, RunError> {
         run_function(self.function, module, self.payload(reply), env, registry).await
     }
 }
@@ -773,15 +803,19 @@ impl Target<'_> {
 /// Runs `module` as the planned `function` on `payload` in a fresh `Context` over the env's
 /// embedder, with `registry` and the env's executor, and checks what it wrote (D39 c): every
 /// planned output stored under exactly its description, at least one depth-0 narration line.
-/// `Ok(Err(feedback))` when the function's code failed a check, `Err` on a host fault. Shared
-/// by Phase 5 and root validation (D44 c).
+/// `Ok(Err(feedback))` when the function's code failed a check, `Err` on a host fault or when
+/// the build cap refused a primitive call of this run (D46 f; checked first, whatever the run
+/// returned). Shared by Phase 5 and root validation (D44 c).
 pub(crate) async fn run_function(
     function: &PlannedFunction,
     module: &Arc<CacheModule>,
     payload: Outputs,
     env: &HostEnv,
     registry: &Arc<FunctionRegistry>,
-) -> Result<Result<CandidateRun, Vec<Feedback>>, HostFault> {
+) -> Result<Result<CandidateRun, Vec<Feedback>>, RunError> {
+    let refused = || env.meter.as_ref().and_then(|m| m.take_refusal());
+    // A refusal is scoped to the run that made it.
+    refused();
     let (exec, registry, embedder, context) = (
         Arc::clone(&env.executor),
         Arc::clone(registry),
@@ -801,6 +835,9 @@ pub(crate) async fn run_function(
         ))
     })
     .await??;
+    if let Some(e) = refused() {
+        return Err(RunError::CostCap(e));
+    }
     let invocation = match invoked {
         Ok(invocation) => invocation,
         Err(e) => return Ok(Err(vec![run_feedback(e)?])),
@@ -833,6 +870,18 @@ pub(crate) async fn run_function(
         outputs: Value::Object(invocation.outputs),
         narration: invocation.narration.into_iter().map(|n| n.text).collect(),
     }))
+}
+
+/// Maps a [`RunError`] of a Phase 5 run: a refused primitive is a cost-cap error (D46 f).
+fn run_error(function: String, e: RunError) -> ImplementError {
+    match e {
+        RunError::Host(source) => ImplementError::Host { function, source },
+        RunError::CostCap(source) => ImplementError::CostCap {
+            function,
+            phase: Phase::Primitive { stage: None },
+            source: Box::new(source),
+        },
+    }
 }
 
 /// Maps a B or J (`judge`) [`PhaseError`]: a build-budget refusal is its own error (D43 f).
