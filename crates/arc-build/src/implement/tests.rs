@@ -1700,20 +1700,92 @@ fn previous_cut_is_tight_for_every_cap() {
         source: Some("a".repeat(20_000)),
         test_inputs: Some(json!({FIRST: 3, SECOND: 4})),
     };
-    let mut over = Vec::new();
+    // M4/07b M1: an ASCII source is cut to exactly the cap, not just within it.
+    let mut off = Vec::new();
     for cap in (512..12_000).step_by(13) {
         let shown = bounded_previous(&reply, cap);
         let sent = prompts::escape(&serde_json::to_string(&shown).unwrap()).len();
-        if sent > cap {
-            over.push((cap, sent));
+        if sent != cap {
+            off.push((cap, sent));
         }
     }
     assert!(
-        over.is_empty(),
-        "{} caps exceeded, e.g. {:?}",
-        over.len(),
-        over.first()
+        off.is_empty(),
+        "{} caps not met exactly, e.g. {:?}",
+        off.len(),
+        off.first()
     );
+}
+
+/// M4/07b M1: `test_inputs` are replaced by the note exactly when they alone take more than a
+/// quarter of the cap as sent.
+#[test]
+fn previous_test_inputs_are_kept_up_to_a_quarter_of_the_cap() {
+    let cap = 4096;
+    let shown = |inputs: &Value| {
+        let reply = SourceReply {
+            reuse: None,
+            source: Some("fn f() {}".to_owned()),
+            test_inputs: Some(inputs.clone()),
+        };
+        bounded_previous(&reply, cap)["test_inputs"].clone()
+    };
+    // `{"k":"…"}` is the text plus 8 bytes.
+    let sized = |n: usize| json!({"k": "x".repeat(n - 8)});
+    for (n, kept) in [
+        (20, true),
+        (cap / 4, true),
+        (cap / 4 + 1, false),
+        (cap / 2, false),
+    ] {
+        let inputs = sized(n);
+        assert_eq!(sent_len(&inputs), n);
+        if kept {
+            assert_eq!(shown(&inputs), inputs, "{n} bytes are kept");
+        } else {
+            assert!(shown(&inputs).is_string(), "{n} bytes are replaced");
+        }
+    }
+}
+
+/// M4/07b M1: a cut feedback message fills the room the count entry leaves exactly.
+#[test]
+fn cut_feedback_fills_its_room_exactly() {
+    for cap in [MIN_FEEDBACK_BYTES, 1000, 4097, 32 * 1024] {
+        let capped = cap_feedback(vec![feedback(Stage::Build, "x".repeat(100_000))], cap);
+        let reserved = sent_len(&dropped_entry(Stage::Narration, 1)) + 1;
+        assert_eq!(sent_len(&capped), cap - reserved, "cap {cap}");
+    }
+}
+
+/// M4/07b M1: `fit_prefix` returns the longest prefix whose escaped JSON string body fits
+/// `room`, for every class of character the escape treats differently, and `None` below 16.
+#[test]
+fn fit_prefix_is_the_longest_escaped_prefix() {
+    let body = |t: &str| prompts::escape(&serde_json::to_string(t).unwrap()).len() - 2;
+    for c in [
+        'a', ' ', '~', '\u{7f}', '\u{1}', '\u{1f}', '"', '\\', '\n', '\u{8}', '<', 'é', '€',
+    ] {
+        let text: String = std::iter::repeat_n(c, 200).collect();
+        let unit = body(&c.to_string());
+        assert_eq!(fit_prefix(&text, 15), None, "{c:?}");
+        for room in 16..80 {
+            let kept = fit_prefix(&text, room).unwrap();
+            let len = body(kept);
+            assert!(len <= room && len + unit > room, "{c:?} room {room}: {len}");
+        }
+    }
+    let mixed = "a\u{1}<\"é ".repeat(40);
+    for room in 16..120 {
+        let kept = fit_prefix(&mixed, room).unwrap();
+        let next = mixed[kept.len()..].chars().next().unwrap();
+        let len = body(kept);
+        assert!(
+            len <= room && len + body(&next.to_string()) > room,
+            "room {room}: {len}"
+        );
+    }
+    assert_eq!(fit_prefix("short", 16), Some("short"));
 }
 
 // ---- 03b: J in the loop, reuse search, registration (D41) ----
