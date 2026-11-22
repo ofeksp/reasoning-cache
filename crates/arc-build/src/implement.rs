@@ -19,7 +19,15 @@
 //! stay paid. The library changes only in one step after J passes (copy-on-write, D41 e):
 //! dropping the future earlier, or during registration, leaves it exactly as it was, and the
 //! accepted candidate is discarded.
+//!
+//! **Cost and cleanup** (D43): every B and J call is metered against the build's
+//! [`crate::BuildBudget`]; a refusal ends the loop ([`ImplementError::CostCap`]). When
+//! `implement` returns, on every path, or its future is dropped, the components this call
+//! built are removed from the cache directory, except the accepted one and any library
+//! entry's; a file that existed before the call is never removed. Removal is best-effort. A
+//! build still running in a blocking task when the future is dropped can leave its one file.
 
+use std::collections::BTreeSet;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,8 +41,10 @@ use arc_host::{
 use arc_llm::Role;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
 
 use crate::artifacts::{Analysis, PlannedFunction};
+use crate::cost::CostCapError;
 use crate::error::{Phase, PhaseError};
 use crate::judge::{CandidateRun, Judge, Reference, Verdict};
 use crate::library::{FunctionLibrary, LibraryEntry, ReuseHit};
@@ -229,6 +239,18 @@ pub enum ImplementError {
         #[source]
         source: Box<PhaseError>,
     },
+    /// The build budget refused a B or J call (D43 f); nothing was sent and nothing goes to
+    /// B as feedback.
+    #[error("function {function:?}: {phase}: {source}")]
+    CostCap {
+        /// The function id.
+        function: String,
+        /// Whose call was refused: [`Phase::Implementation`] (B) or [`Phase::Judge`].
+        phase: Phase,
+        /// The refusal (boxed: its `PricingError` would make every `ImplementError` large).
+        #[source]
+        source: Box<CostCapError>,
+    },
     /// A B call failed, or B's reply stayed invalid (D37 rules).
     #[error("function {function:?}: {source}")]
     Builder {
@@ -322,8 +344,9 @@ impl Builder {
     /// outputs with narration of its own and is passed by `judge`, at most
     /// [`BuilderConfig::max_function_iterations`] candidates; that one is registered in
     /// `library` under its planned description. `transcript` is S's visible solution (D20).
-    /// Before any B call: the planned description must not be registered yet, every planned
-    /// callee must resolve exactly, and the registry's threshold must be the executor's.
+    /// Before any B call: `judge` must share this builder's budget, the planned description
+    /// must not be registered yet, every planned callee must resolve exactly, and the
+    /// registry's threshold must be the executor's.
     ///
     /// A failed registration (an embedding error) is a host fault after the paid B and J
     /// calls; the library is then unchanged and still usable. On cancellation see the module
@@ -338,6 +361,12 @@ impl Builder {
         library: &mut FunctionLibrary,
     ) -> Result<Candidate, ImplementError> {
         let target = self.target(analysis, transcript, function_id)?;
+        if !Arc::ptr_eq(self.budget(), judge.budget()) {
+            return Err(ImplementError::InvalidInput {
+                function: function_id.to_owned(),
+                problems: vec!["the judge must share the builder's build budget".to_owned()],
+            });
+        }
         let cfg = self.config();
         let function = || function_id.to_owned();
         let host = |source| ImplementError::Host {
@@ -346,6 +375,10 @@ impl Builder {
         };
         let description = &target.function.description;
         target.check_callees(env, library).await?;
+        let mut cleanup = Cleanup {
+            built: Vec::new(),
+            keep: library.components().collect(),
+        };
         let k = cfg.reuse_candidates;
         let hits = library.search(description, k).await.map_err(host)?;
         let (shown, dropped) = bound_hits(&hits, cfg.max_reuse_bytes);
@@ -361,7 +394,8 @@ impl Builder {
                 .as_ref()
                 .map(|p| bounded_previous(p, cfg.max_reply_bytes));
             let data = target.data(previous.as_ref(), &problems, (&shown, dropped));
-            let asker = Asker::new(self.client(), cfg, Role::Builder, Phase::Implementation);
+            let (client, budget) = (self.client(), self.budget());
+            let asker = Asker::new(client, cfg, budget, Role::Builder, Phase::Implementation);
             let reply = asker
                 .ask(
                     prompts::system(prompts::IMPLEMENT),
@@ -372,26 +406,19 @@ impl Builder {
                     },
                 )
                 .await
-                .map_err(|source| ImplementError::Builder {
-                    function: function(),
-                    source: Box::new(source),
-                })?;
+                .map_err(|e| phase_error(function(), e, false))?;
             let registry = library.registry();
             let reused = offered
                 .iter()
                 .find(|h| reply.reuse.as_ref() == Some(&h.description));
             let outcome = target
-                .try_candidate(&reply, reused, env, registry, cfg)
+                .try_candidate(&reply, reused, env, registry, cfg, &mut cleanup)
                 .await
                 .map_err(host)?;
             let found = match outcome {
                 Ok((component, module, run)) => {
-                    let verdict = judge.judge(&run, &reference).await.map_err(|source| {
-                        ImplementError::Judge {
-                            function: function(),
-                            source: Box::new(source),
-                        }
-                    })?;
+                    let verdict = (judge.judge(&run, &reference).await)
+                        .map_err(|e| phase_error(function(), e, true))?;
                     match verdict {
                         Verdict::Pass => {
                             let source = reused.map_or_else(
@@ -410,6 +437,7 @@ impl Builder {
                                 run,
                             };
                             target.register(&candidate, library).await.map_err(host)?;
+                            cleanup.keep.insert(candidate.component.clone());
                             return Ok(candidate);
                         }
                         Verdict::Fail { critiques, .. } => critiques
@@ -649,9 +677,10 @@ impl Target<'_> {
         env: &HostEnv,
         registry: &Arc<FunctionRegistry>,
         cfg: &BuilderConfig,
+        cleanup: &mut Cleanup,
     ) -> Result<Result<Accepted, Vec<Feedback>>, HostFault> {
         let Some(hit) = reused else {
-            return self.attempt(reply, env, registry, cfg).await;
+            return self.attempt(reply, env, registry, cfg, cleanup).await;
         };
         let run = self.dispatch(reply, &hit.module, env, registry).await?;
         Ok(run.map(|run| (hit.entry.component.clone(), Arc::clone(&hit.module), run)))
@@ -665,6 +694,7 @@ impl Target<'_> {
         env: &HostEnv,
         registry: &Arc<FunctionRegistry>,
         cfg: &BuilderConfig,
+        cleanup: &mut Cleanup,
     ) -> Result<Result<Accepted, Vec<Feedback>>, HostFault> {
         let (source, gate, build_config, dir, build_fn) = (
             reply.source.clone().unwrap_or_default(),
@@ -673,7 +703,22 @@ impl Target<'_> {
             env.cache_dir.clone(),
             env.build_fn,
         );
-        let built = blocking(move || build_fn(&source, &gate, &dir, &build_config)).await?;
+        // The build's content-addressed output (D35), checked before the build: a file that
+        // was already there is not this call's to remove (D43 h).
+        // Any other path the build returns is never removed.
+        let expected = dir.join(format!("{}.wasm", hex::encode(Sha256::digest(&source))));
+        let probe = expected.clone();
+        let (existed, built) = blocking(move || {
+            // Fail closed: only "not found" counts as absent, so an unreadable entry is
+            // never this call's to remove.
+            let existed = !matches!(probe.symlink_metadata(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+            (existed, build_fn(&source, &gate, &dir, &build_config))
+        })
+        .await?;
+        if !existed && built.as_ref().is_ok_and(|path| *path == expected) {
+            cleanup.built.push(expected);
+        }
         let source = reply.source.clone().unwrap_or_default();
         let (narration_cfg, check) = (cfg.clone(), env.narration_fn);
         let narration = blocking(move || check(&source, &narration_cfg)).await??;
@@ -771,6 +816,46 @@ impl Target<'_> {
             narration: invocation.narration.into_iter().map(|n| n.text).collect(),
         };
         Ok(Ok(run))
+    }
+}
+
+/// Maps a B or J (`judge`) [`PhaseError`]: a build-budget refusal is its own error (D43 f).
+fn phase_error(function: String, e: PhaseError, judge: bool) -> ImplementError {
+    let source = Box::new(match e {
+        PhaseError::CostCap { phase, source } => {
+            let source = Box::new(source);
+            return ImplementError::CostCap {
+                function,
+                phase,
+                source,
+            };
+        }
+        e => e,
+    });
+    if judge {
+        ImplementError::Judge { function, source }
+    } else {
+        ImplementError::Builder { function, source }
+    }
+}
+
+/// The components one `implement` call built (D43 h). Dropping it (on return, on every
+/// path, or with the dropped future) removes each one not in `keep` (the accepted
+/// candidate's and the library entries' components); best-effort, errors are ignored and do
+/// not stop the remaining removals. The synchronous `remove_file` on the async worker is
+/// deliberate: at most `max_function_iterations` unlink calls, no blocking task to outlive a
+/// dropped future.
+struct Cleanup {
+    built: Vec<PathBuf>,
+    keep: BTreeSet<PathBuf>,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        for path in self.built.iter().filter(|p| !self.keep.contains(*p)) {
+            // A missing file is fine; a failed removal leaves one leftover (D43 h).
+            std::fs::remove_file(path).ok();
+        }
     }
 }
 

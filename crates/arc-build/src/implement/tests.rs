@@ -13,14 +13,15 @@ use arc_llm::{
     BudgetConfig, BudgetError, BudgetGuard, FakeTransport, LlmClient, LlmError, MicroUsd,
     RoleConfigs,
 };
-use sha2::{Digest as _, Sha256};
 
 use super::*;
 use crate::artifacts::{Decomposition, Isolation, Operation, Parameter, Parameters, Plan};
 use crate::config::{Granularity, MAX_REUSE_CANDIDATES, MIN_FEEDBACK_BYTES, MIN_REUSE_BYTES};
 use crate::error::Phase;
 use crate::judge::MAX_CRITIQUES;
-use crate::phases::tests::{body, data_section, private_tempdir, script, system_text, texts};
+use crate::phases::tests::{
+    body, budget, data_section, private_tempdir, script, system_text, texts,
+};
 
 const ADD_RS: &str = include_str!("../../../../guests/gsm8k/add.rs");
 const MULTIPLY_RS: &str = include_str!("../../../../guests/gsm8k/multiply.rs");
@@ -137,8 +138,14 @@ fn build_config() -> FunctionBuildConfig {
     config
 }
 
-/// The real build, skipped when this exact source was already built into the cache (same
-/// gate check first, same output path as `build_function`).
+/// `<cache>/<sha256 of source>.wasm`, where `build_function` writes a source's component.
+fn wasm_path(cache: &Path, source: &str) -> PathBuf {
+    cache.join(format!("{}.wasm", hex::encode(Sha256::digest(source))))
+}
+
+/// The real build into the shared [`cache_dir`], skipped when this exact source was already
+/// built there (same gate check first), then copied to `cache` (each test's own directory,
+/// so the loop's cleanup, D43 h, never removes a shared file) unless it is already there.
 fn memo_build(
     source: &str,
     gate: &SourceGate,
@@ -146,11 +153,15 @@ fn memo_build(
     config: &FunctionBuildConfig,
 ) -> Result<PathBuf, HostError> {
     gate.check(source).map_err(HostError::SourceRejected)?;
-    let dest = cache.join(format!("{}.wasm", hex::encode(Sha256::digest(source))));
-    if dest.is_file() {
-        return Ok(dest);
+    let shared = wasm_path(&cache_dir(), source);
+    if !shared.is_file() {
+        build_function_with_config(source, gate, &cache_dir(), config)?;
     }
-    build_function_with_config(source, gate, cache, config)
+    let dest = wasm_path(cache, source);
+    if !dest.exists() {
+        std::fs::copy(&shared, &dest).unwrap();
+    }
+    Ok(dest)
 }
 
 fn no_build(
@@ -180,6 +191,8 @@ type Existing<'a> = (&'a str, &'a str, &'a [&'a str], &'a [&'a str]);
 /// A host environment plus what goes into the fresh library of each call.
 struct Env {
     host: HostEnv,
+    /// The host's cache directory (this test's own).
+    cache: tempfile::TempDir,
     registry_host: HostConfig,
     existing: Vec<(String, Arc<CacheModule>, LibraryEntry)>,
 }
@@ -255,16 +268,18 @@ fn env_full(
             ((*desc).to_owned(), module, entry)
         })
         .collect();
+    let cache = private_tempdir();
     let mut host = HostEnv::new(
         exec,
         embedder,
         SourceGate::default(),
         build_config(),
-        cache_dir(),
+        cache.path().to_owned(),
     );
     host.build_fn = memo_build;
     Env {
         host,
+        cache,
         registry_host: registry_host.clone(),
         existing,
     }
@@ -362,7 +377,13 @@ fn cfg(iterations: u32, retries: u32) -> BuilderConfig {
 }
 
 fn builder_with(fake: &Arc<FakeTransport>, roles: RoleConfigs, cfg: BuilderConfig) -> Builder {
-    Builder::new(Arc::new(LlmClient::fake(roles, Arc::clone(fake))), cfg).unwrap()
+    let budget = budget(&cfg);
+    Builder::new(
+        Arc::new(LlmClient::fake(roles, Arc::clone(fake))),
+        cfg,
+        budget,
+    )
+    .unwrap()
 }
 
 fn helper_reply(source: &str, first: &Value, second: &Value) -> String {
@@ -385,10 +406,12 @@ fn fail(critiques: &[&str]) -> String {
     json!({"pass": false, "critiques": critiques}).to_string()
 }
 
-fn judge_with(fake: &Arc<FakeTransport>, cfg: BuilderConfig) -> Judge {
+/// A judge over `fake` sharing `b`'s build budget (D43 a).
+fn judge_with(b: &Builder, fake: &Arc<FakeTransport>, cfg: BuilderConfig) -> Judge {
     Judge::new(
         Arc::new(LlmClient::fake(RoleConfigs::defaults(), Arc::clone(fake))),
         cfg,
+        Arc::clone(b.budget()),
     )
     .unwrap()
 }
@@ -435,7 +458,7 @@ async fn run_with(
     library: &mut FunctionLibrary,
 ) -> Result<Candidate, ImplementError> {
     let b = builder_with(b_fake, RoleConfigs::defaults(), cfg.clone());
-    let j = judge_with(j_fake, cfg);
+    let j = judge_with(&b, j_fake, cfg);
     b.implement(&analysis(), TRANSCRIPT, function, env, &j, library)
         .await
 }
@@ -494,7 +517,7 @@ fn stages(feedback: &[Feedback]) -> Vec<Stage> {
 async fn request_uses_builder_role_and_data_section() {
     let mut roles = RoleConfigs::defaults();
     let b = roles.get_mut(Role::Builder);
-    b.model = "builder-model-x".into();
+    b.model = "claude-haiku-5-5".into();
     b.effort = Effort::Low;
     b.max_tokens = NonZeroU32::new(777).unwrap();
     roles.get_mut(Role::Judge).model = "judge-model-x".into();
@@ -510,7 +533,7 @@ async fn request_uses_builder_role_and_data_section() {
             TRANSCRIPT,
             "add",
             &e,
-            &judge_with(&j_fake, cfg(5, 0)),
+            &judge_with(&builder, &j_fake, cfg(5, 0)),
             &mut e.library(),
         )
         .await
@@ -519,7 +542,7 @@ async fn request_uses_builder_role_and_data_section() {
     let reqs = fake.requests();
     assert_eq!(reqs.len(), 2);
     for req in &reqs {
-        assert_eq!(req.model, "builder-model-x");
+        assert_eq!(req.model, "claude-haiku-5-5");
         assert_eq!(req.max_tokens.get(), 777);
         assert_eq!(req.output_config.as_ref().unwrap().effort, Effort::Low);
         let system = system_text(req);
@@ -691,7 +714,8 @@ async fn test_inputs_keys_must_match_inputs() {
 
 #[tokio::test]
 async fn helper_passes_first_try() {
-    let (r, reqs) = implement("add", &[&add_reply()], cfg(5, 2), &env()).await;
+    let env = env();
+    let (r, reqs) = implement("add", &[&add_reply()], cfg(5, 2), &env).await;
     let c = r.unwrap();
     assert_eq!(reqs.len(), 1);
     assert_eq!(c.function, "add");
@@ -1118,7 +1142,7 @@ fn paid_client(fake: &Arc<FakeTransport>, dir: &tempfile::TempDir) -> LlmClient 
 
 fn paid_builder(fake: &Arc<FakeTransport>, dir: &tempfile::TempDir) -> Builder {
     let client = paid_client(fake, dir);
-    Builder::new(Arc::new(client), cfg(5, 2)).unwrap()
+    Builder::new(Arc::new(client), cfg(5, 2), budget(&cfg(5, 2))).unwrap()
 }
 
 #[tokio::test]
@@ -1127,8 +1151,9 @@ async fn budget_refusal_stops_the_loop() {
     script(&fake, &[&add_reply(), &add_reply()]);
     let dir = private_tempdir();
     let e = env_no_build();
-    let j = judge_with(&Arc::new(FakeTransport::new()), cfg(5, 2));
-    let err = paid_builder(&fake, &dir)
+    let b = paid_builder(&fake, &dir);
+    let j = judge_with(&b, &Arc::new(FakeTransport::new()), cfg(5, 2));
+    let err = b
         .implement(&analysis(), TRANSCRIPT, "add", &e, &j, &mut e.library())
         .await
         .unwrap_err();
@@ -1378,7 +1403,7 @@ async fn invalid_input_makes_no_b_call() {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[&add_reply()]);
     let b = builder_with(&fake, RoleConfigs::defaults(), cfg(5, 0));
-    let judge = judge_with(&fake, cfg(5, 0));
+    let judge = judge_with(&b, &fake, cfg(5, 0));
     let e = env_no_build();
     let mut library = e.library();
     let long = "x".repeat(BuilderConfig::default().max_transcript_bytes + 1);
@@ -1831,8 +1856,9 @@ async fn judge_error_stops_without_registration() {
     script(&b_fake, &[&add_reply(), &add_reply()]);
     script(&j_fake, &[PASS]);
     let dir = private_tempdir();
-    let j = Judge::new(Arc::new(paid_client(&j_fake, &dir)), cfg(5, 2)).unwrap();
     let b = builder_with(&b_fake, RoleConfigs::defaults(), cfg(5, 2));
+    let budget = Arc::clone(b.budget());
+    let j = Judge::new(Arc::new(paid_client(&j_fake, &dir)), cfg(5, 2), budget).unwrap();
     let mut library = env.library();
     let r = b
         .implement(&analysis(), TRANSCRIPT, "add", &env, &j, &mut library)
@@ -2127,6 +2153,8 @@ async fn registration_embedding_failure_registers_nothing() {
             }) if panics => assert_eq!(function, "add"),
             other => panic!("expected a registration host fault, got {other:?}"),
         }
+        // The discarded candidate's component is removed (D43 h).
+        assert_eq!(wasm_files(env.cache.path()), Vec::<PathBuf>::new());
         assert_eq!((b_fake.calls(), j_fake.calls()), (1, 1));
         assert!(
             library.entry(ADD_DESC).is_none(),
@@ -2427,4 +2455,363 @@ async fn build_environment_errors_are_host_faults() {
         }
         assert_eq!((o.b.len(), o.j.len(), o.library.len()), (1, 0, 0));
     }
+}
+
+// ---- the build cost cap and candidate cleanup (D43) ----
+
+/// The `.wasm` files in `dir`.
+fn wasm_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "wasm"))
+        .collect();
+    files.sort();
+    files
+}
+
+/// A reply with `text` that used 100 input and `output` output tokens on Opus 5.5.
+fn costly(text: &str, output: u64) -> String {
+    json!({
+        "id": "msg_test", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+        "content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
+        "usage": {"input_tokens": 100, "output_tokens": output},
+    })
+    .to_string()
+}
+
+/// The actual cost of a [`costly`] reply with `output` tokens ([`body`] uses 50).
+fn cost_of(output: u64) -> u64 {
+    let usage: arc_llm::wire::Usage =
+        serde_json::from_value(json!({"input_tokens": 100, "output_tokens": output})).unwrap();
+    arc_llm::PriceTable::bundled()
+        .unwrap()
+        .cost(&usage, "claude-opus-5-5")
+        .total()
+        .0
+}
+
+/// What the build budget reserves for `req`.
+fn estimate(req: &MessagesRequest) -> u64 {
+    arc_llm::PriceTable::bundled()
+        .unwrap()
+        .max_cost(req)
+        .unwrap()
+        .0
+}
+
+const ISO_REPLY: &str =
+    r#"{"input": "Maya picks 24 apples, then half as many.", "expected_output": "36"}"#;
+
+/// Phase 1 on the builder (one [`body`] reply), then the loop for `add` with raw B and J
+/// replies, all on one budget with cap `cap`: the result and B's and J's requests (Phase 1's
+/// first).
+async fn after_phase_one(
+    cap: u64,
+    b_raw: &[String],
+    j_raw: &[String],
+    env: &Env,
+) -> (
+    Result<Candidate, ImplementError>,
+    Vec<MessagesRequest>,
+    Vec<MessagesRequest>,
+) {
+    let (b_fake, j_fake) = (
+        Arc::new(FakeTransport::new()),
+        Arc::new(FakeTransport::new()),
+    );
+    script(&b_fake, &[ISO_REPLY]);
+    for r in b_raw {
+        b_fake.push_raw(r.clone());
+    }
+    for r in j_raw {
+        j_fake.push_raw(r.clone());
+    }
+    let mut c = cfg(5, 0);
+    c.max_build_cost = MicroUsd(cap);
+    let b = builder_with(&b_fake, RoleConfigs::defaults(), c.clone());
+    let j = judge_with(&b, &j_fake, c);
+    b.isolate("How many apples?", TRANSCRIPT).await.unwrap();
+    let r = b
+        .implement(&analysis(), TRANSCRIPT, "add", env, &j, &mut env.library())
+        .await;
+    (r, b_fake.requests(), j_fake.requests())
+}
+
+#[tokio::test]
+async fn cost_cap_ends_loop() {
+    let reply = cost_of(50);
+    let ok = |text: &str| body(text, "end_turn");
+    let (failing, add) = (ok(&modal("err")), ok(&add_reply()));
+    // The (deterministic) requests, measured on a large budget.
+    let e = env();
+    let replies = [failing.clone(), add.clone()];
+    let (r, b, j) = after_phase_one(10_000_000, &replies, &[ok(PASS)], &e).await;
+    assert_eq!(r.unwrap().iterations, 2);
+    let (second_b, first_j) = (estimate(&b[2]), estimate(&j[0]));
+
+    // B's second candidate does not fit after Phase 1 and the first candidate: a typed
+    // error, not feedback; no further call; the failed candidate's component is removed.
+    let e = env();
+    let cap = 2 * reply + second_b - 1;
+    let (r, b, j) = after_phase_one(cap, &replies, &[ok(PASS)], &e).await;
+    match r {
+        Err(ImplementError::CostCap {
+            function,
+            phase: Phase::Implementation,
+            source,
+        }) => {
+            assert_eq!(function, "add");
+            assert!(
+                matches!(*source, CostCapError::OverCap { .. }),
+                "{source:?}"
+            );
+        }
+        other => panic!("expected a cost-cap refusal of B, got {other:?}"),
+    }
+    assert_eq!((b.len(), j.len()), (2, 0));
+    assert_eq!(feedback_of(&b[1]), [], "the first candidate's request");
+    assert_eq!(wasm_files(e.cache.path()), Vec::<PathBuf>::new());
+
+    // J's member does not fit after Phase 1 and a dear candidate: refused, the candidate's
+    // component removed, nothing registered.
+    let e = env();
+    let cap = reply + cost_of(10_000) + first_j - 1;
+    let dear = [costly(&add_reply(), 10_000)];
+    let (r, b, j) = after_phase_one(cap, &dear, &[ok(PASS)], &e).await;
+    assert!(
+        matches!(
+            r,
+            Err(ImplementError::CostCap {
+                phase: Phase::Judge { member: Some(0) },
+                ..
+            })
+        ),
+        "{r:?}"
+    );
+    assert_eq!((b.len(), j.len()), (2, 0));
+    assert_eq!(wasm_files(e.cache.path()), Vec::<PathBuf>::new());
+}
+
+#[tokio::test]
+async fn failed_candidates_cleaned_up() {
+    let env = env();
+    let variant = format!("{MODAL_RS}\n// SECOND-VARIANT-SENTINEL\n");
+    let second = helper_reply(&variant, &json!("err"), &json!(0));
+    let replies = [modal("err"), second, add_reply()];
+    let replies: Vec<&str> = replies.iter().map(String::as_str).collect();
+    let (r, reqs) = implement("add", &replies, cfg(5, 0), &env).await;
+    let c = r.unwrap();
+    assert_eq!(c.iterations, 3);
+    // Both failed candidates were built and ran.
+    assert_eq!(feedback_of(&reqs[1])[0].0, "run");
+    assert_eq!(feedback_of(&reqs[2])[0].0, "run");
+    let accepted = wasm_path(env.cache.path(), ADD_RS);
+    assert_eq!(c.component, accepted);
+    assert_eq!(wasm_files(env.cache.path()), [accepted]);
+}
+
+#[tokio::test]
+async fn cleanup_on_failure_paths() {
+    // Iteration cap exhausted (one source built once, run twice).
+    let e = env();
+    let (r, reqs) = implement("add", &[&modal("err"), &modal("trap")], cfg(2, 0), &e).await;
+    exhausted(r, 2);
+    assert_eq!(feedback_of(&reqs[1])[0].0, "run");
+    assert_eq!(wasm_files(e.cache.path()), Vec::<PathBuf>::new());
+
+    // A J error after a candidate passed every check.
+    let e = env();
+    let o = run("add", &[&add_reply()], &[], cfg(5, 0), &e).await;
+    assert!(
+        matches!(o.result, Err(ImplementError::Judge { .. })),
+        "{:?}",
+        o.result
+    );
+    assert_eq!(o.j.len(), 1);
+    assert_eq!(wasm_files(e.cache.path()), Vec::<PathBuf>::new());
+
+    // A file that existed before the call is untouched.
+    let e = env();
+    let gate = SourceGate::default();
+    let before = memo_build(MODAL_RS, &gate, e.cache.path(), &build_config()).unwrap();
+    let bytes = std::fs::read(&before).unwrap();
+    let (r, _) = implement("add", &[&modal("err")], cfg(1, 0), &e).await;
+    exhausted(r, 1);
+    assert_eq!(std::fs::read(&before).unwrap(), bytes);
+
+    // A library entry's component, missing when the call starts and built by it, is kept.
+    let e = env();
+    let mut library = e.library();
+    let component = wasm_path(e.cache.path(), MODAL_RS);
+    let (_, module) = built(&e.executor, MODAL_RS);
+    let entry = LibraryEntry {
+        source: MODAL_RS.to_owned(),
+        inputs: vec![FIRST.to_owned(), SECOND.to_owned()],
+        outputs: vec!["the sum".to_owned()],
+        component: component.clone(),
+    };
+    library.insert("count the apples in a basket", module, entry);
+    assert!(!component.exists());
+    let (b_fake, j_fake) = (
+        Arc::new(FakeTransport::new()),
+        Arc::new(FakeTransport::new()),
+    );
+    script(&b_fake, &[&modal("err")]);
+    let r = run_with(&b_fake, &j_fake, "add", cfg(1, 0), &e, &mut library).await;
+    exhausted(r, 1);
+    assert_eq!(wasm_files(e.cache.path()), [component]);
+}
+
+/// Before building `add`'s source, replaces `MODAL_RS`'s component in `cache` with a
+/// non-empty directory, so removing it fails.
+fn unremovable_modal(
+    source: &str,
+    gate: &SourceGate,
+    cache: &Path,
+    config: &FunctionBuildConfig,
+) -> Result<PathBuf, HostError> {
+    if source == ADD_RS {
+        let modal = wasm_path(cache, MODAL_RS);
+        std::fs::remove_file(&modal).unwrap();
+        std::fs::create_dir(&modal).unwrap();
+        std::fs::write(modal.join("keep"), "x").unwrap();
+    }
+    memo_build(source, gate, cache, config)
+}
+
+#[tokio::test]
+async fn removal_failure_keeps_result() {
+    let mut env = env();
+    env.build_fn = unremovable_modal;
+    // Two failed candidates: the first one's removal fails, the second's still happens.
+    let variant = format!("{MODAL_RS}\n// REMOVABLE-VARIANT-SENTINEL\n");
+    let replies = [
+        modal("err"),
+        helper_reply(&variant, &json!("err"), &json!(0)),
+        add_reply(),
+    ];
+    let replies: Vec<&str> = replies.iter().map(String::as_str).collect();
+    let (r, _) = implement("add", &replies, cfg(5, 0), &env).await;
+    let c = r.unwrap();
+    assert_eq!(c.iterations, 3);
+    assert!(c.component.is_file());
+    let modal = wasm_path(env.cache.path(), MODAL_RS);
+    assert!(modal.is_dir(), "the removal failed");
+    assert!(
+        !wasm_path(env.cache.path(), &variant).exists(),
+        "a failed removal does not stop the next one"
+    );
+}
+
+#[tokio::test]
+async fn two_implements_share_budget() {
+    // Measured on a large budget: one accepted `add` costs one B and one J reply, and the
+    // next call's first B request has a fixed estimate.
+    let reply = cost_of(50);
+    let env = env();
+    let (b_fake, j_fake) = (
+        Arc::new(FakeTransport::new()),
+        Arc::new(FakeTransport::new()),
+    );
+    script(&b_fake, &[&add_reply(), &add_reply()]);
+    script(&j_fake, &[PASS, PASS]);
+    let b = builder_with(&b_fake, RoleConfigs::defaults(), cfg(5, 0));
+    let judge = judge_with(&b, &j_fake, cfg(5, 0));
+    let (mut first, mut second) = (env.library(), env.library());
+    let plan = analysis();
+    b.implement(&plan, TRANSCRIPT, "add", &env, &judge, &mut first)
+        .await
+        .unwrap();
+    b.implement(&plan, TRANSCRIPT, "add", &env, &judge, &mut second)
+        .await
+        .unwrap();
+    assert_eq!(b.budget().spent().0, 4 * reply);
+    let next = estimate(&b_fake.requests()[1]);
+
+    // The first call's spend leaves too little for the second call's first B request.
+    let (b_fake, j_fake) = (
+        Arc::new(FakeTransport::new()),
+        Arc::new(FakeTransport::new()),
+    );
+    script(&b_fake, &[&add_reply(), &add_reply()]);
+    script(&j_fake, &[PASS, PASS]);
+    let mut c = cfg(5, 0);
+    c.max_build_cost = MicroUsd(2 * reply + next - 1);
+    let b = builder_with(&b_fake, RoleConfigs::defaults(), c.clone());
+    let judge = judge_with(&b, &j_fake, c);
+    let (mut first, mut second) = (env.library(), env.library());
+    let plan = analysis();
+    b.implement(&plan, TRANSCRIPT, "add", &env, &judge, &mut first)
+        .await
+        .unwrap();
+    let r = b
+        .implement(&plan, TRANSCRIPT, "add", &env, &judge, &mut second)
+        .await;
+    assert!(
+        matches!(
+            r,
+            Err(ImplementError::CostCap {
+                phase: Phase::Implementation,
+                ..
+            })
+        ),
+        "{r:?}"
+    );
+    assert_eq!((b_fake.calls(), j_fake.calls()), (1, 1));
+}
+
+#[tokio::test]
+async fn cleanup_on_drop() {
+    let env = env();
+    let b_fake = Arc::new(FakeTransport::new());
+    let j_fake = Arc::new(FakeTransport::new().with_delay(Duration::from_secs(3600)));
+    script(&b_fake, &[&add_reply()]);
+    script(&j_fake, &[PASS]);
+    let b = builder_with(&b_fake, RoleConfigs::defaults(), cfg(5, 0));
+    let j = judge_with(&b, &j_fake, cfg(5, 0));
+    let (a, mut library) = (analysis(), env.library());
+    let path = wasm_path(env.cache.path(), ADD_RS);
+    let mut call = Box::pin(b.implement(&a, TRANSCRIPT, "add", &env, &j, &mut library));
+    let judge_asked = async {
+        while j_fake.calls() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        r = &mut call => panic!("J cannot answer: {r:?}"),
+        () = judge_asked => {}
+    }
+    assert!(path.is_file(), "built before J was asked");
+    drop(call);
+    assert!(!path.exists());
+    assert!(library.is_empty());
+}
+
+#[tokio::test]
+async fn judge_must_share_budget() {
+    let (b_fake, j_fake) = (
+        Arc::new(FakeTransport::new()),
+        Arc::new(FakeTransport::new()),
+    );
+    script(&b_fake, &[&add_reply()]);
+    script(&j_fake, &[PASS]);
+    let b = builder_with(&b_fake, RoleConfigs::defaults(), cfg(5, 0));
+    let client = Arc::new(LlmClient::fake(
+        RoleConfigs::defaults(),
+        Arc::clone(&j_fake),
+    ));
+    let j = Judge::new(client, cfg(5, 0), budget(&cfg(5, 0))).unwrap();
+    let e = env_no_build();
+    let r = b
+        .implement(&analysis(), TRANSCRIPT, "add", &e, &j, &mut e.library())
+        .await;
+    match r {
+        Err(ImplementError::InvalidInput { function, problems }) => {
+            assert_eq!(function, "add");
+            assert!(problems[0].contains("budget"), "{problems:?}");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert_eq!((b_fake.calls(), j_fake.calls()), (0, 0));
 }

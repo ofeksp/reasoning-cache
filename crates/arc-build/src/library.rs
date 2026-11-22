@@ -74,6 +74,11 @@ impl FunctionLibrary {
         self.entries.get(description)
     }
 
+    /// Every entry's component path (D43 h: never removed by cleanup).
+    pub(crate) fn components(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.entries.values().map(|e| e.component.clone())
+    }
+
     /// The number of registered descriptions.
     pub fn len(&self) -> usize {
         self.entries.len()

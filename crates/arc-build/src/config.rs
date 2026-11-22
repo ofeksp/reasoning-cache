@@ -1,7 +1,9 @@
 //! [`BuilderConfig`]: B's planning granularity, format retries and the size caps (D8, D37),
 //! plus the judge committee and the static narration check of Phase 5 (D38) and the Phase 5
-//! candidate loop (D39) with its reuse search (D41).
+//! candidate loop (D39) with its reuse search (D41), and the per-build cost cap (D43).
 
+use arc_llm::MicroUsd;
+use arc_llm::budget::MONTHLY_CEILING;
 use serde::{Deserialize, Serialize};
 
 /// How finely Phase 4 splits the computation into functions (§2.2.1 Phase 4). The paper names
@@ -100,6 +102,14 @@ pub struct BuilderConfig {
     /// sources are cut and hits dropped to fit. Default 64 KiB, at least
     /// [`MIN_REUSE_BYTES`] (D41 b).
     pub max_reuse_bytes: usize,
+    /// Most one build may spend on model calls: every B and J call (B's Phases 1–4 and
+    /// format re-asks, Phase 5 candidates, every J member), at the bundled prices, on top of
+    /// the budget guard's caps (PLAN M4's cost cap). Each call reserves its maximum cost first
+    /// and is refused if it does not fit ([`crate::BuildBudget`], whose cap must equal this).
+    /// Not yet metered: calls a dispatched candidate makes through the caller-supplied
+    /// `Primitives` (slice 06). Default $10; at least one micro-dollar, at most
+    /// [`MONTHLY_CEILING`] (D43).
+    pub max_build_cost: MicroUsd,
 }
 
 impl Default for BuilderConfig {
@@ -124,6 +134,7 @@ impl Default for BuilderConfig {
             max_function_io: 16,
             reuse_candidates: 3,
             max_reuse_bytes: 64 * 1024,
+            max_build_cost: MicroUsd(10_000_000),
         }
     }
 }
@@ -175,6 +186,20 @@ pub enum ConfigError {
         /// The configured value.
         value: usize,
     },
+    /// `max_build_cost` is above [`MONTHLY_CEILING`].
+    #[error("builder config: max_build_cost {value} is above {MONTHLY_CEILING}")]
+    BuildCostTooHigh {
+        /// The configured value.
+        value: MicroUsd,
+    },
+    /// The build budget's cap differs from `max_build_cost` (D43 a: the cap has one value).
+    #[error("builder config: max_build_cost {config} differs from the build budget's cap {budget}")]
+    BudgetCapMismatch {
+        /// The configured `max_build_cost`.
+        config: MicroUsd,
+        /// The budget's cap.
+        budget: MicroUsd,
+    },
 }
 
 impl BuilderConfig {
@@ -182,7 +207,8 @@ impl BuilderConfig {
     /// [`MAX_FORMAT_RETRIES_CEILING`], `max_function_iterations` at most
     /// [`MAX_FUNCTION_ITERATIONS_CEILING`], `judge_committee_size` at most [`MAX_COMMITTEE_SIZE`],
     /// `reuse_candidates` (which may be 0) at most [`MAX_REUSE_CANDIDATES`] and
-    /// `max_reuse_bytes` at least [`MIN_REUSE_BYTES`].
+    /// `max_reuse_bytes` at least [`MIN_REUSE_BYTES`], `max_build_cost` at most
+    /// [`MONTHLY_CEILING`].
     pub fn validate(&self) -> Result<(), ConfigError> {
         let caps = [
             ("max_query_bytes", self.max_query_bytes),
@@ -213,6 +239,10 @@ impl BuilderConfig {
             ("max_feedback_bytes", self.max_feedback_bytes),
             ("max_function_io", self.max_function_io),
             ("max_reuse_bytes", self.max_reuse_bytes),
+            (
+                "max_build_cost",
+                usize::try_from(self.max_build_cost.0).unwrap_or(usize::MAX),
+            ),
         ];
         if let Some((field, _)) = caps.into_iter().find(|(_, v)| *v == 0) {
             return Err(ConfigError::Zero { field });
@@ -247,6 +277,11 @@ impl BuilderConfig {
                 value: self.max_reuse_bytes,
             });
         }
+        if self.max_build_cost > MONTHLY_CEILING {
+            return Err(ConfigError::BuildCostTooHigh {
+                value: self.max_build_cost,
+            });
+        }
         Ok(())
     }
 }
@@ -271,7 +306,23 @@ mod tests {
         assert_eq!(c.max_function_io, 16);
         assert_eq!(c.reuse_candidates, 3);
         assert_eq!(c.max_reuse_bytes, 64 * 1024);
+        assert_eq!(c.max_build_cost, MicroUsd(10_000_000));
         assert_eq!(c.validate(), Ok(()));
+    }
+
+    #[test]
+    fn max_build_cost_validated() {
+        let mut c = BuilderConfig::default();
+        c.max_build_cost = MicroUsd::ZERO;
+        let field = "max_build_cost";
+        assert_eq!(c.validate(), Err(ConfigError::Zero { field }));
+        c.max_build_cost = MicroUsd(1);
+        assert_eq!(c.validate(), Ok(()));
+        c.max_build_cost = MONTHLY_CEILING;
+        assert_eq!(c.validate(), Ok(()));
+        let value = MONTHLY_CEILING.saturating_add(MicroUsd(1));
+        c.max_build_cost = value;
+        assert_eq!(c.validate(), Err(ConfigError::BuildCostTooHigh { value }));
     }
 
     #[test]

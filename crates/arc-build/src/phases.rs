@@ -13,6 +13,7 @@ use crate::artifacts::{
     Analysis, Decomposition, Isolation, Parameters, Plan, PlanReply, ToolDescription,
 };
 use crate::config::{BuilderConfig, ConfigError};
+use crate::cost::BuildBudget;
 use crate::error::{Phase, PhaseError};
 use crate::{prompts, validate};
 
@@ -25,18 +26,34 @@ pub(crate) const EMPTY_REPLY: &str = "(empty reply)";
 
 /// Runs B's analysis phases. Every call goes through the shared [`LlmClient`] with
 /// `Role::Builder` and that role's config (model, effort, `max_tokens`; D9), so the budget
-/// guard covers all of them.
+/// guard covers all of them, and each is metered against the build's `budget` (D43).
 #[derive(Debug, Clone)]
 pub struct Builder {
     client: Arc<LlmClient>,
     config: BuilderConfig,
+    budget: Arc<BuildBudget>,
 }
 
 impl Builder {
-    /// A builder over `client`; fails if `config` is invalid ([`BuilderConfig::validate`]).
-    pub fn new(client: Arc<LlmClient>, config: BuilderConfig) -> Result<Self, ConfigError> {
-        config.validate()?;
-        Ok(Self { client, config })
+    /// A builder over `client` whose calls are metered against `budget` (the build's one
+    /// budget, shared with its [`crate::Judge`]); fails if `config` is invalid
+    /// ([`BuilderConfig::validate`]) or its `max_build_cost` is not the budget's cap.
+    pub fn new(
+        client: Arc<LlmClient>,
+        config: BuilderConfig,
+        budget: Arc<BuildBudget>,
+    ) -> Result<Self, ConfigError> {
+        budget.check(&config)?;
+        Ok(Self {
+            client,
+            config,
+            budget,
+        })
+    }
+
+    /// The build budget its calls are metered against (D43 g: spent and reserved).
+    pub fn budget(&self) -> &Arc<BuildBudget> {
+        &self.budget
     }
 
     /// The config in use.
@@ -211,17 +228,25 @@ impl Builder {
         data: &Value,
         check: impl Fn(R) -> (T, Vec<String>),
     ) -> Result<T, PhaseError> {
-        let asker = Asker::new(&self.client, &self.config, Role::Builder, phase);
+        let asker = Asker::new(
+            &self.client,
+            &self.config,
+            &self.budget,
+            Role::Builder,
+            phase,
+        );
         asker.ask(prompts::system(task), data, check).await
     }
 }
 
 /// One model role's parse -> validate -> re-ask loop (D37), shared by B's phases and the judge
 /// J (D38): every call uses `role` and that role's config and goes through
-/// [`LlmClient::complete`] (the budget guard).
+/// [`LlmClient::complete`] (the budget guard), after reserving its maximum cost against the
+/// build `budget` (D43).
 pub(crate) struct Asker<'a> {
     client: &'a LlmClient,
     config: &'a BuilderConfig,
+    budget: &'a BuildBudget,
     role: Role,
     phase: Phase,
 }
@@ -230,12 +255,14 @@ impl<'a> Asker<'a> {
     pub(crate) fn new(
         client: &'a LlmClient,
         config: &'a BuilderConfig,
+        budget: &'a BuildBudget,
         role: Role,
         phase: Phase,
     ) -> Self {
         Self {
             client,
             config,
+            budget,
             role,
             phase,
         }
@@ -243,7 +270,9 @@ impl<'a> Asker<'a> {
 
     /// Ask, then parse and validate the reply; re-ask with the reply and its problems at most
     /// `max_format_retries` times. `check` turns the parsed reply into the result and its
-    /// problems. Client errors, truncation and oversized replies end the loop at once.
+    /// problems. Client errors, truncation, oversized replies and build-budget refusals end
+    /// the loop at once. Every reply is charged to the budget before it is inspected; a client
+    /// error, or a dropped future, charges the call's full estimate (D43 c).
     pub(crate) async fn ask<R: DeserializeOwned, T>(
         &self,
         system: String,
@@ -261,11 +290,11 @@ impl<'a> Asker<'a> {
             let req = role
                 .request(system.clone(), messages.clone())
                 .map_err(|source| PhaseError::Request { phase, source })?;
-            let resp = self
-                .client
-                .complete(self.role, req)
-                .await
-                .map_err(|source| PhaseError::Llm { phase, source })?;
+            let reservation = (self.budget.reserve(&req))
+                .map_err(|source| PhaseError::CostCap { phase, source })?;
+            let resp = self.client.complete(self.role, req).await;
+            reservation.settle(resp.as_ref().ok());
+            let resp = resp.map_err(|source| PhaseError::Llm { phase, source })?;
             if resp.stop_reason == StopReason::MaxTokens {
                 return Err(PhaseError::Truncated { phase });
             }

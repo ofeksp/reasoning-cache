@@ -57,9 +57,15 @@ pub(crate) fn script(fake: &FakeTransport, replies: &[&str]) {
     }
 }
 
+/// A fresh build budget with `cfg`'s cap.
+pub(crate) fn budget(cfg: &BuilderConfig) -> Arc<BuildBudget> {
+    Arc::new(BuildBudget::new(cfg).unwrap())
+}
+
 fn builder_with(fake: &Arc<FakeTransport>, roles: RoleConfigs, cfg: BuilderConfig) -> Builder {
     let client = LlmClient::fake(roles, Arc::clone(fake));
-    Builder::new(Arc::new(client), cfg).unwrap()
+    let budget = budget(&cfg);
+    Builder::new(Arc::new(client), cfg, budget).unwrap()
 }
 
 fn builder(fake: &Arc<FakeTransport>, cfg: BuilderConfig) -> Builder {
@@ -233,7 +239,7 @@ async fn analyze_runs_the_four_phases_in_order() {
 async fn request_uses_builder_role() {
     let mut roles = RoleConfigs::defaults();
     let b_cfg = roles.get_mut(Role::Builder);
-    b_cfg.model = "builder-model-x".into();
+    b_cfg.model = "claude-haiku-5-5".into();
     b_cfg.effort = Effort::Low;
     b_cfg.max_tokens = NonZeroU32::new(1234).unwrap();
     // A transcript that tries to close the data section early.
@@ -248,7 +254,7 @@ async fn request_uses_builder_role() {
     let reqs = fake.requests();
     assert_eq!(reqs.len(), 4);
     for req in &reqs {
-        assert_eq!(req.model, "builder-model-x");
+        assert_eq!(req.model, "claude-haiku-5-5");
         assert_eq!(req.max_tokens.get(), 1234);
         assert_eq!(req.output_config.as_ref().unwrap().effort, Effort::Low);
         let system = system_text(req);
@@ -454,7 +460,7 @@ fn paid_builder(fake: &Arc<FakeTransport>, dir: &tempfile::TempDir, run_cap: u64
     let guard = BudgetGuard::for_tests(config).unwrap();
     let client = LlmClient::fake_paid(RoleConfigs::defaults(), Arc::clone(fake), guard);
     assert!(client.is_paid());
-    Builder::new(Arc::new(client), retries(2)).unwrap()
+    Builder::new(Arc::new(client), retries(2), budget(&retries(2))).unwrap()
 }
 
 #[tokio::test]
@@ -638,8 +644,9 @@ async fn invalid_config_is_rejected_by_new() {
     let fake = Arc::new(FakeTransport::new());
     let client = Arc::new(LlmClient::fake(RoleConfigs::defaults(), fake));
     let mut cfg = BuilderConfig::default();
+    let budget = budget(&BuilderConfig::default());
     cfg.max_depth = 0;
-    assert!(Builder::new(client, cfg).is_err());
+    assert!(Builder::new(client, cfg, budget).is_err());
 }
 
 // ---- round 1 ----
