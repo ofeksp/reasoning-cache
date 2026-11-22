@@ -11,6 +11,11 @@ use arc_embed::{EmbedError, Embedder, Embedding, FlatIndex};
 use crate::error::ContextError;
 use crate::value::{Outputs, Value};
 
+/// Most texts [`Layer::from_map`] hands the embedder in one call (D51), well under
+/// EmbeddingGemma's default `max_batch` of 256, so a large `do` payload is never refused for
+/// its batch size.
+pub const MAX_EMBED_BATCH: usize = 64;
+
 /// One memory layer (§2.1; D11): `description → value` entries plus a flat cosine
 /// index (D10) over the descriptions' embeddings.
 ///
@@ -76,9 +81,10 @@ impl Layer {
     /// from its payload (§2.1; D11). Also lets a returned output dict be searched
     /// with [`Layer::load`], as in the paper's Figure 2.
     ///
-    /// The layer takes the embedder's dimension. All keys are embedded with a single
-    /// batched [`Embedder::embed`] call (none for an empty map), and entries are
-    /// inserted in `map`'s iteration order (see [`Outputs`]).
+    /// The layer takes the embedder's dimension. The keys are embedded in batched
+    /// [`Embedder::embed`] calls of at most [`MAX_EMBED_BATCH`] texts each (none for an
+    /// empty map; D51), and entries are inserted in `map`'s iteration order (see
+    /// [`Outputs`]). Atomic: if any batch fails, no layer is returned.
     ///
     /// # Errors
     /// [`ContextError::Embed`] if the embedder reports dimension 0 (checked before
@@ -93,22 +99,27 @@ impl Layer {
         if layer.dim() == 0 {
             return Err(EmbedError::InvalidDimension(0).into());
         }
-        let keys: Vec<&str> = map.keys().map(String::as_str).collect();
-        let embeddings = embedder.embed(&keys)?;
-        if embeddings.len() != keys.len() {
-            return Err(EmbedError::BadOutputCount {
-                expected: keys.len(),
-                got: embeddings.len(),
-            }
-            .into());
-        }
+        let entries: Vec<(&String, &Value)> = map.iter().collect();
         layer.entries.reserve(map.len());
-        for ((description, value), embedding) in map.iter().zip(embeddings) {
-            layer.index.insert((), embedding)?;
-            layer.entries.push(Entry {
-                description: description.clone(),
-                value: value.clone(),
-            });
+        // Each batch is checked and inserted before the next is requested, so a bad batch
+        // costs no further embedder call.
+        for chunk in entries.chunks(MAX_EMBED_BATCH) {
+            let keys: Vec<&str> = chunk.iter().map(|(k, _)| k.as_str()).collect();
+            let batch = embedder.embed(&keys)?;
+            if batch.len() != chunk.len() {
+                return Err(EmbedError::BadOutputCount {
+                    expected: chunk.len(),
+                    got: batch.len(),
+                }
+                .into());
+            }
+            for (&(description, value), embedding) in chunk.iter().zip(batch) {
+                layer.index.insert((), embedding)?;
+                layer.entries.push(Entry {
+                    description: description.clone(),
+                    value: value.clone(),
+                });
+            }
         }
         Ok(layer)
     }
@@ -803,5 +814,101 @@ mod tests {
         layer.retain(|_| false);
         assert!(layer.is_empty());
         assert!(layer.load(&gone, -1.0).unwrap().is_none());
+    }
+
+    /// Refuses any batch above [`MAX_EMBED_BATCH`] (like EmbeddingGemma's `max_batch`), counts
+    /// calls, and fails the call numbered `fail_at` (1-based) when set.
+    #[derive(Debug)]
+    struct BatchLimited {
+        inner: FakeEmbedder,
+        calls: AtomicUsize,
+        fail_at: Option<usize>,
+    }
+
+    impl BatchLimited {
+        fn new(fail_at: Option<usize>) -> Self {
+            Self {
+                inner: fake(),
+                calls: AtomicUsize::new(0),
+                fail_at,
+            }
+        }
+    }
+
+    impl Embedder for BatchLimited {
+        fn dim(&self) -> usize {
+            self.inner.dim()
+        }
+
+        fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if texts.len() > MAX_EMBED_BATCH || self.fail_at == Some(call) {
+                return Err(EmbedError::backend("batch refused"));
+            }
+            self.inner.embed(texts)
+        }
+    }
+
+    #[test]
+    fn from_map_chunks_keys_into_bounded_batches() {
+        // M1-triage m1 (slice M4/13 D3).
+        const { assert!(MAX_EMBED_BATCH <= 64) };
+        let n = 3 * MAX_EMBED_BATCH + 5;
+        let map: Outputs = (0..n)
+            .map(|i| (format!("payloadkey{i}"), json!(i)))
+            .collect();
+        let limited = BatchLimited::new(None);
+        let layer = Layer::from_map(&limited, &map).unwrap();
+        assert_eq!(limited.calls.load(Ordering::SeqCst), 4);
+        // The same layer as one batch: same order, and row by row the embedding one direct
+        // `embed` call over all keys gives.
+        let got: Vec<_> = layer.iter().collect();
+        let want: Vec<_> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        assert_eq!(got, want);
+        let keys: Vec<&str> = map.keys().map(String::as_str).collect();
+        let direct = fake().embed(&keys).unwrap();
+        let rows: Vec<&Embedding> = layer.index.iter().map(|((), e)| e).collect();
+        assert_eq!(rows.len(), direct.len());
+        for (i, (row, want)) in rows.iter().zip(&direct).enumerate() {
+            assert_eq!(*row, want, "row {i}");
+        }
+        // Atomic: a failing chunk (the third) gives no layer, and no later chunk is embedded.
+        let failing = BatchLimited::new(Some(3));
+        assert!(matches!(
+            Layer::from_map(&failing, &map),
+            Err(ContextError::Embed(_))
+        ));
+        assert_eq!(failing.calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_bad_first_batch_stops_before_the_next() {
+        // Wrong-dimension vectors in the first batch: refused after that one call.
+        let lying = LyingEmbedder {
+            claimed: DIM,
+            inner: CountingEmbedder::new(DIM / 2),
+        };
+        let map: Outputs = (0..2 * MAX_EMBED_BATCH)
+            .map(|i| (format!("key{i}"), json!(i)))
+            .collect();
+        assert!(matches!(
+            Layer::from_map(&lying, &map),
+            Err(ContextError::Embed(_))
+        ));
+        assert_eq!(lying.inner.calls(), 1);
+    }
+
+    #[test]
+    fn context_enter_with_a_failing_chunk_pushes_nothing() {
+        let map: Outputs = (0..2 * MAX_EMBED_BATCH)
+            .map(|i| (format!("key {i}"), json!(i)))
+            .collect();
+        let mut ctx = crate::Context::new(
+            std::sync::Arc::new(BatchLimited::new(Some(2))),
+            crate::ContextConfig::default(),
+        )
+        .unwrap();
+        assert!(ctx.enter(&map).is_err());
+        assert_eq!(ctx.depth(), 1);
     }
 }

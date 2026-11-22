@@ -3,9 +3,11 @@
 //! Targets: `"integer"`, `"number"`, `"string"`, `"boolean"` (exact, lower-case). Strings are
 //! trimmed. A numeric string is JSON number syntax with optional `,` thousands separators in
 //! groups of three and an optional trailing `%` (a fraction, `"50%"` → 0.5, unless
-//! `HostConfig::convert_percent_as_fraction` is off). `"integer"` accepts a number with no
-//! fractional part (within ±2^53 for floats); `"boolean"` accepts `true`/`yes`/`y`/`1` and
-//! `false`/`no`/`n`/`0` (any case) and the numbers 1 and 0. `null`, arrays and objects never
+//! `HostConfig::convert_percent_as_fraction` is off). `"integer"` accepts a JSON number with no
+//! fractional part (within ±2^53 for floats) and a numeric string whose decimal value is
+//! exactly an integer in `i64`/`u64`, decided from its digits (D51); `"boolean"` accepts
+//! `true`/`yes`/`y`/`1` and `false`/`no`/`n`/`0` (any case) and the numbers 1 and 0 (`1.0`,
+//! `0.0` and `-0.0` included). `null`, arrays and objects never
 //! convert. Anything else fails, and `smart-convert` then asks the model.
 
 use arc_core::Value;
@@ -36,7 +38,10 @@ pub(crate) fn convert(
     };
     match target {
         "number" => number(value).map(Value::Number),
-        "integer" => number(value).and_then(|n| integral(&n)).map(Value::Number),
+        "integer" => match value {
+            Value::String(s) => exact_integer(s, percent_as_fraction).map(Value::Number),
+            other => number(other).and_then(|n| integral(&n)).map(Value::Number),
+        },
         "boolean" => boolean(value).map(Value::Bool),
         "string" => match value {
             Value::String(s) => Ok(Value::String(s.clone())),
@@ -69,9 +74,11 @@ fn boolean(value: &Value) -> Result<bool, ConvertError> {
     let fail = ConvertError::Failed("not a boolean word");
     match value {
         Value::Bool(b) => Ok(*b),
-        Value::Number(n) => match n.as_u64() {
-            Some(1) => Ok(true),
-            Some(0) => Ok(false),
+        // `1.0`, `0.0` and `-0.0` too, like `1` and `0` (M3-triage m3, D51); a float pattern
+        // compares with `==`, so `0.0` also matches `-0.0`.
+        Value::Number(n) => match n.as_f64() {
+            Some(1.0) => Ok(true),
+            Some(0.0) => Ok(false),
             _ => Err(fail),
         },
         Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
@@ -100,6 +107,76 @@ fn parse_number(text: &str, percent_as_fraction: bool) -> Result<Number, Convert
         .map(|f| f / 100.0)
         .and_then(Number::from_f64)
         .ok_or(fail)
+}
+
+/// A numeric string's exact integer value (M3-triage m2, D51): the decimal number its digits
+/// denote, after the thousands rule and, for a trailing `%` read as a fraction, an exact shift
+/// by two places, if that is an integer within `i64` (or `u64` when non-negative). Never goes
+/// through `f64`, and takes time linear in the string's length whatever its exponent.
+fn exact_integer(text: &str, percent_as_fraction: bool) -> Result<Number, ConvertError> {
+    let fail = || ConvertError::Failed("not an integer");
+    let syntax = || ConvertError::Failed("not a numeric string");
+    let text = text.trim();
+    let (text, shift) = match text.strip_suffix('%') {
+        Some(rest) => (rest.trim_end(), if percent_as_fraction { 2 } else { 0 }),
+        None => (text, 0),
+    };
+    let plain = strip_thousands(text).ok_or_else(syntax)?;
+    let (negative, rest) = match plain.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, plain.as_str()),
+    };
+    let (mantissa, exponent) = match rest.split_once(['e', 'E']) {
+        Some((m, e)) => (m, Some(e)),
+        None => (rest, None),
+    };
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    // JSON number syntax: no leading zero, digits on both sides of a point, signed exponent.
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let bad_frac = mantissa.contains('.') && !digits(frac);
+    if !digits(int) || (int.len() > 1 && int.starts_with('0')) || bad_frac {
+        return Err(syntax());
+    }
+    let exp = match exponent {
+        None => 0,
+        Some(e) => {
+            let (sign, d) = match e.strip_prefix('-') {
+                Some(d) => (-1, d),
+                None => (1, e.strip_prefix('+').unwrap_or(e)),
+            };
+            if !digits(d) {
+                return Err(syntax());
+            }
+            let n = d.bytes().fold(0i64, |n, b| {
+                n.saturating_mul(10).saturating_add(i64::from(b - b'0'))
+            });
+            sign * n
+        }
+    };
+    // The value is 0.<significant> x 10^point once leading zeros are dropped.
+    let joined = [int, frac].concat();
+    let unpadded = joined.trim_start_matches('0');
+    let significant = unpadded.trim_end_matches('0');
+    if significant.is_empty() {
+        return Ok(Number::from(0u8));
+    }
+    let len = |s: &str| i64::try_from(s.len()).unwrap_or(i64::MAX);
+    let point = len(int)
+        .saturating_sub(len(&joined) - len(unpadded))
+        .saturating_add(exp)
+        .saturating_sub(shift);
+    // An integer has every significant digit left of the point; u64 has at most 20 digits.
+    let zeros = usize::try_from(point.saturating_sub(len(significant))).map_err(|_| fail())?;
+    if point > 20 {
+        return Err(fail());
+    }
+    let whole = format!("{significant}{}", "0".repeat(zeros));
+    let number = if negative {
+        format!("-{whole}").parse::<i64>().map(Number::from)
+    } else {
+        whole.parse::<u64>().map(Number::from)
+    };
+    number.map_err(|_| fail())
 }
 
 /// `text` without its `,` thousands separators, or `None` if they are not in groups of three
@@ -232,5 +309,86 @@ mod tests {
         assert_eq!(convert(&json!("50%"), "number", false), Ok(json!(50)));
         assert_eq!(convert(&json!("50%"), "integer", false), Ok(json!(50)));
         assert_eq!(convert(&json!("12.5%"), "number", false), Ok(json!(12.5)));
+    }
+
+    #[test]
+    fn numeric_strings_to_integer_are_exact() {
+        // M3-triage m2 (slice M4/13 F1): decided from the digits, not the f64 rounding.
+        let fail = Err(ConvertError::Failed(""));
+        let cases = [
+            ("1.00000000000000001", fail.clone()),
+            ("1.000", Ok(json!(1))),
+            ("1.5e1", Ok(json!(15))),
+            ("1.5E+1", Ok(json!(15))),
+            ("1e-1", fail.clone()),
+            ("100%", Ok(json!(1))),
+            ("100.00000000000000001%", fail.clone()),
+            ("50%", fail.clone()),
+            ("250%", fail.clone()),
+            ("1,000%", Ok(json!(10))),
+            ("9007199254740993.0", Ok(json!(9_007_199_254_740_993_u64))),
+            ("9007199254740993", Ok(json!(9_007_199_254_740_993_u64))),
+            ("-0.0", Ok(json!(0))),
+            ("-0", Ok(json!(0))),
+            ("0e5", Ok(json!(0))),
+            ("0.000e-999999999", Ok(json!(0))),
+            ("120e-1", Ok(json!(12))),
+            ("0.5e1", Ok(json!(5))),
+            ("00012", fail.clone()), // not JSON number syntax
+            ("1.", fail.clone()),
+            (".5", fail.clone()),
+            ("1e", fail.clone()),
+            ("1e+", fail.clone()),
+            ("1,234.5e1", Ok(json!(12345))),
+            ("18446744073709551615", Ok(json!(u64::MAX))),
+            ("18446744073709551616", fail.clone()),
+            ("-9223372036854775808", Ok(json!(i64::MIN))),
+            ("-9223372036854775809", fail.clone()),
+            ("-1.5e1", Ok(json!(-15))),
+            ("1e19", Ok(json!(10_000_000_000_000_000_000_u64))),
+            ("1e20", fail.clone()),
+            ("1e999999999", fail.clone()),
+            ("1e-999999999", fail.clone()),
+            ("1e99999999999999999999999", fail.clone()),
+        ];
+        for (text, expected) in cases {
+            let got = convert(&json!(text), "integer", true);
+            match (&got, &expected) {
+                (Err(ConvertError::Failed(_)), Err(ConvertError::Failed(_))) => {}
+                _ => assert_eq!(got, expected, "convert({text:?}, integer)"),
+            }
+        }
+        // Without the percent rule the number before `%` is kept, exactly.
+        assert_eq!(convert(&json!("50.0%"), "integer", false), Ok(json!(50)));
+        // JSON numbers keep the f64 rule (no arbitrary precision, D51).
+        assert_eq!(convert(&json!(3.0), "integer", true), Ok(json!(3)));
+        assert!(convert(&json!(3.5), "integer", true).is_err());
+    }
+
+    #[test]
+    fn huge_exponents_are_refused_without_expanding_digits() {
+        // A non-linear implementation (expanding the exponent into digits) would hang or OOM.
+        let long = format!("1e{}", "9".repeat(100_000));
+        for text in [long.as_str(), "1e-999999999999", "1e999999999999"] {
+            assert!(
+                convert(&json!(text), "integer", true).is_err(),
+                "{text:.20}"
+            );
+        }
+    }
+
+    #[test]
+    fn whole_floats_convert_to_boolean() {
+        // M3-triage m3 (slice M4/13 F2).
+        for (n, b) in [
+            (json!(1.0), true),
+            (json!(0.0), false),
+            (json!(-0.0), false),
+        ] {
+            assert_eq!(convert(&n, "boolean", true), Ok(json!(b)), "{n}");
+        }
+        for n in [json!(1.5), json!(2.0), json!(-1.0), json!(0.1)] {
+            assert!(convert(&n, "boolean", true).is_err(), "{n}");
+        }
     }
 }

@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arc_embed::Embedder;
 
 use crate::error::ContextError;
-use crate::layer::Layer;
+use crate::layer::{Layer, LoadHit};
 use crate::value::{Outputs, Value};
 
 /// Source of process-unique [`Context`] ids, so a [`Frame`] can name its context.
@@ -202,6 +202,25 @@ impl Context {
     /// [`ContextError::Embed`] if embedding the query fails or has the wrong
     /// dimension.
     pub fn load(&self, query: &str) -> Result<Option<Loaded>, ContextError> {
+        Ok(self.load_ref(query)?.map(|(layer, hit)| Loaded {
+            description: hit.description.to_owned(),
+            value: hit.value.clone(),
+            score: hit.score,
+            layer,
+        }))
+    }
+
+    /// [`Context::load`] without copying: the hit borrows the matching entry, with the index
+    /// of its layer counted from the root (0 = root). Same semantics (D12, D49): the query is
+    /// embedded once and the first layer from the top with a hit wins. A caller that may not
+    /// use the value (a host whose byte budget refuses it, slice M4/13) pays no copy for it.
+    ///
+    /// # Blocking
+    /// As [`Context::load`].
+    ///
+    /// # Errors
+    /// As [`Context::load`].
+    pub fn load_ref(&self, query: &str) -> Result<Option<(usize, LoadHit<'_>)>, ContextError> {
         let q = self.embedder.embed_one(query)?;
         let top_down = self
             .above
@@ -212,12 +231,7 @@ impl Context {
             .chain(std::iter::once((0, &self.root)));
         for (index, layer) in top_down {
             if let Some(hit) = layer.load(&q, self.config.load_min_score)? {
-                return Ok(Some(Loaded {
-                    description: hit.description.to_owned(),
-                    value: hit.value.clone(),
-                    score: hit.score,
-                    layer: index,
-                }));
+                return Ok(Some((index, hit)));
             }
         }
         Ok(None)
@@ -1111,5 +1125,77 @@ mod tests {
         assert!(!dbg.contains("swordfish"), "{dbg}");
         assert!(!dbg.contains("secret"), "{dbg}");
         let _ = c.exit(frame);
+    }
+
+    /// `load_ref` as an owned [`Loaded`], for comparing with [`Context::load`].
+    fn owned_ref(c: &Context, query: &str) -> Option<Loaded> {
+        c.load_ref(query).unwrap().map(|(layer, hit)| Loaded {
+            description: hit.description.to_owned(),
+            value: hit.value.clone(),
+            score: hit.score,
+            layer,
+        })
+    }
+
+    #[test]
+    fn load_ref_matches_load() {
+        // M1-triage M3 (slice M4/13 A1): the borrowed lookup has `load`'s D12 semantics.
+        let e = TestEmbedder::new();
+        let mut c = Context::new(e.clone(), ContextConfig::default()).unwrap();
+        c.store("the area of the rectangle", json!(12)).unwrap();
+        c.store("crimson apple hue", json!("red")).unwrap();
+        let mid = c
+            .enter(&outputs(&[("the area of the square", json!(9))]))
+            .unwrap();
+        let top = c
+            .enter(&outputs(&[("an unrelated basket count", json!(3))]))
+            .unwrap();
+        let queries = [
+            "the area of the rectangle", // most local scope wins: the square, layer 1
+            "crimson apple hue",         // falls through to the root
+            "an unrelated basket count", // top layer
+            "zebra quantum harmonica",   // miss
+        ];
+        for q in queries {
+            let before = e.calls();
+            let borrowed = owned_ref(&c, q);
+            assert_eq!(e.calls(), before + 1, "{q}: embedded once");
+            assert_eq!(borrowed, c.load(q).unwrap(), "{q}");
+        }
+        let (layer, hit) = c.load_ref("the area of the rectangle").unwrap().unwrap();
+        assert_eq!((layer, hit.value), (1, &json!(9)));
+        let (layer, hit) = c.load_ref("crimson apple hue").unwrap().unwrap();
+        assert_eq!((layer, hit.value), (0, &json!("red")));
+        assert!(c.load_ref("zebra quantum harmonica").unwrap().is_none());
+        c.exit(top).unwrap();
+        c.exit(mid).unwrap();
+        e.set_failing(true);
+        assert!(matches!(c.load_ref("x"), Err(ContextError::Embed(_))));
+    }
+
+    #[test]
+    fn load_ref_uses_the_d49_threshold_rule() {
+        // The `load_hits_a_few_ulps_below_threshold` case through the borrowed lookup.
+        let e: Arc<dyn Embedder> = Arc::new(FakeEmbedder::new(768).unwrap());
+        let mut c = Context::new(Arc::clone(&e), ContextConfig::default()).unwrap();
+        c.store("side length", json!(5)).unwrap();
+        let callee = c.enter(&outputs(&[("side length", json!(7))])).unwrap();
+        let (layer, hit) = c.load_ref("length apples").unwrap().unwrap();
+        assert_eq!(hit.score.to_bits(), 0x3eff_ffff, "{}", hit.score);
+        assert_eq!((layer, hit.value), (1, &json!(7)));
+        assert_eq!(
+            owned_ref(&c, "length apples"),
+            c.load("length apples").unwrap()
+        );
+        c.exit(callee).unwrap();
+        let mut strict = Context::new(
+            e,
+            ContextConfig {
+                load_min_score: 0.6,
+            },
+        )
+        .unwrap();
+        strict.store("side length", json!(5)).unwrap();
+        assert!(strict.load_ref("length apples").unwrap().is_none());
     }
 }
