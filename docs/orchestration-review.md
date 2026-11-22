@@ -160,3 +160,75 @@ MUTANTS_JOBS=4 scripts/mutants 79`: 116 mutants in 13 min (baseline 47 s build +
 (`bounded_previous` 4, `cap_feedback` 1, `fit_prefix` 7: the control-character escape-size
 branch and its boundaries). The manual review had not found these. Follow-up for slice M4/07 (builder hardening):
 triage the 12 (some boundary mutants may be equivalent) and add killing tests.
+
+# Orchestration review 3 (2026-11-22)
+
+Comparison of our setup with cursor's pstack plugin (`github.com/cursor/plugins`, `pstack/`:
+skills `interrogate`, `blast-radius`, `arena`, `swarm`, `correct`, `create-verification-skill`,
+`show-me-your-work`, `statechart`, the `poteto-mode` worker rules and the Autopilot-full, Feature
+and Session pickup playbooks), plus a look at how Codex has done here. The user went through each
+proposal (pros, cons, evidence) on a private decision page and recorded a decision per item; the
+notes below fold in their comments. **Nothing here is applied yet**: a lead applies the adopted
+items, and `docs/ORCHESTRATION.md` changes only then.
+
+pstack agrees with most of our principles already (scripts decide, evidence or drop it, files are
+the memory, a cross-vendor second opinion). What it adds is stricter proof of findings, a stop line
+for review scope, design drafts in parallel, and turning repeated lessons into tools.
+
+## Adopted (user, 2026-11-22)
+| Id | Change | Why | Main cost or risk |
+|---|---|---|---|
+| D1 | **`scripts/wait-pr`** waits on a PR: head past a SHA, or a done marker. The implementer's last act is a PR comment `ready <sha>` after its gate passes; the script waits for that marker on the current head. It tries `gh event listen` first and falls back to a 10 s poll. Each rule in ORCHESTRATION.md gets a short enforcer tag at its end (`[hook]`, `[script]`, `[settings]`, `[none]`) instead of a separate table. | Leads rediscovered how to wait for a resumed implementer in 5 notes (M3/04, M4/02, M4/08, M4/03c, M4/05). Polling the head alone gave false "done" signals (M4/03b, M4/05). `[none]` tags show the rules that rely on memory. | A script every lead depends on; `gh event listen` is in preview. |
+| D2 | **Every finding states its proof level**: cited (`file:line`), walked (failure traced step by step), ran (a failing test, mutant or PoC), reproduced (real CLI or e2e). A blocker or major needs "ran", or a stated reason why it can't be run (API design, doc drift, paper semantics). | Mutants and measured PoCs carried most majors and made triage quick (review 1; M3/05b; M4/03a). | Longer rust/spec reviews; a trivial "ran" script still needs reading. |
+| D3 | **Findings outside the slice become follow-ups.** A finding blocks the slice only if the diff introduced it, the spec's criteria cover it, or the diff newly reaches an existing bug. Others go to a follow-ups list in PLAN.md. Money and sandbox slices keep today's bar. **When they are done** (user's question): the milestone-end integration review goes through the list. Security or money items, and items the next milestone builds on, become a fix slice before the next milestone starts. The rest stay tagged with the milestone that will touch that code. More than 5 open mid-milestone → a cleanup slice right away. | Slices grew in review: M4/01 by about a third, M4/03a by 120 lines. Same pattern as M4/10 fixing the M1–M3 Codex findings. | M2 found that splitting after review costs more than it saves; follow-up debt if the list isn't worked. |
+| D4 | **Several design drafts for one-way-door slices** (a trust boundary, WIT or on-disk formats, an open decision, or a slice the lead calls hard): Codex writes one draft and a Claude agent another, before the spec. The lead picks a base, folds in the rest, and records what it rejected in a new "alternatives considered" field of `docs/slices/TEMPLATE.md`. Codex also reviews the written spec (X3). Trial on the next such slice, then keep or drop. | The costliest mistakes started in specs: M3/06 (prescribed mechanism), M4/05 (trust model; nearly doubled the slice), M4/03c (two sources of truth for one cap). | About 2 extra runs per qualifying slice; drafts without code can be speculative. |
+| D5 | **`docs/paper-notes.md`**: the paper's construction and invocation details in our own words, each point citing its section. Leads read it instead of re-fetching arXiv. Before merging it is reviewed by Codex with the paper supplied (X4) and by `reviewer-spec` running on Fable. | M4/04: every lead re-fetches the paper; suggested then, never done. The user's concern: a wrong summary would be wrong everywhere, hence two independent reviewers against the source. | Must be kept in step with ARCHITECTURE decisions that deviate from the paper; no excerpts (copyright). |
+| D7 | **Question the spec when round 2 fails in the same place** (pstack: Attack the Premise). If round-2 majors land where round-1 majors were, the lead writes down the assumption both fixes shared and checks it against the spec, then amends the spec or escalates. One sentence in Slice cycle step 5. | M4/03c: a spec amendment kept the slice to two rounds. | Rarely fires. |
+| D8 | **`scripts/watch-leads`**, run by the manager in the background. It exits, and so wakes the manager, only when a lead's branch or PR has had no push, commit or comment for 90 minutes, printing which lead and since when. The manager restarts it after it fires and after starting a lead. (The user's idea: a background command uses no context while things are healthy.) | Nobody watches for stuck leads today (user). The 90-minute threshold sits above the longest normal quiet stretch (a mutants run plus a 17-min gate). | False positives on unusually long runs; needs the lead branch names from `manager.md`. |
+
+## Deferred
+- **D6 `verify-arc` project skill** (pstack `create-verification-skill`): build `arc`, drive its flows on
+  replayed fixtures, keep the output, with a doctor check. Revisit at the end of M4: PR #98 adds
+  `arc build`, the first real flow, and the M4 demo can be the skill's first run.
+- **D9 transcript condenser in `scripts/`**: write it at the next transcript review instead of
+  maintaining it unused.
+
+## Codex (recommended; no decision recorded yet)
+The user asked where Codex reviews would help more. Its record here so far:
+- M1–M3 milestone review: 53 findings, none refuted, but inflated severities. 4 blockers and 29
+  majors were claimed; 3 majors were left after triage (`docs/handoffs/manager.md`).
+- PR #90: 9 of 10 findings confirmed, at least 5 that no Claude reviewer raised (gateway JSON
+  arrays, lossy UTF-8, the D48 bound, retry-after over 60 s); most downgraded from major to minor.
+- PR #95: all 4 majors accepted. PR #98 (open): 8 majors, including a FIFO that blocks `--replay`
+  and U+001F in `--store` splitting `CARGO_ENCODED_RUSTFLAGS`.
+- Nearly every PR report ends at about 7 minors: the findings are real, their sizes are not.
+
+| Id | Change | Recommendation |
+|---|---|---|
+| X1 | Codex in round 1 of **every** code slice, not only sandbox, generated-code, secrets or money slices. If the ChatGPT plan quota becomes a problem, limit it to slices over about 300 production lines. | Adopt, together with X2 |
+| X2 | Calibrate `scripts/codex-review`'s prompt: a severity rubric (blocker = a merge ships a security, money or correctness break on a reachable path; major = a wrong result or missing bound a test can show; otherwise minor), "no findings is a valid result", at most 3 minors on PR reviews, D2 proof tags. | Adopt |
+| X3 | A `spec` mode in `scripts/codex-review`; Codex reviews the spec next to `reviewer-spec` on D4 slices. | Adopt for D4 slices only |
+| X4 | `scripts/codex-review` fetches the paper (pinned arXiv URL and version, fail closed) into Codex's read-only worktree, outside git, removed on cleanup; Codex itself stays offline. Used for D5, milestone reviews and X3 specs with paper semantics. | Adopt |
+| X5 | At milestone end Codex reads `docs/milestones/M<n>.md` with the handoffs, `owner-questions.md` and PLAN, and returns at most 5 decisions or weak claims for an "Attention" section of the report page (pstack `show-me-your-work`). | Try at the end of M4 |
+
+**Where Codex should not run:** round 2 and fix checks (it starts fresh each run and re-raises
+findings the lead already dismissed; resumed Claude reviewers take 1–3 min); gates, tests, CI or
+hooks (not deterministic, quota not metered by the budget guard); as a reviewer of record or merge
+vote (see the inflated severities); docs-only, handoff and notes PRs (except D5); test strength
+(`scripts/mutants` does it deterministically); writing code or specs that land (it has no hooks,
+and two authors would split ownership); anything that needs secrets, the network or paid calls.
+
+## Rejected (user, 2026-11-22)
+| Id | pstack idea | Why not here |
+|---|---|---|
+| R1 | Fresh subagents for every fix round | Resumed round-1 reviewers take 1–3 min, and round 2 still found new majors (#36, #43). |
+| R2 | Merge without a rebase unless trunk can affect the patch | One workspace and lockfile make "can't affect" hard to judge; `merge-pr`'s "head contains main" can't be wrong, it only costs gate time. |
+| R3 | Multi-vendor panels on every review and design question | Codex where it pays (above) covers the value; more panels mostly add triage noise. |
+| R4 | TLA+ statecharts | Java and TLC plus a model to keep in step; `proptest` state-machine tests are the Rust-native route if needed. |
+| R5 | Style skills (comment-sicko, unslop, TypeScript practices) | They fight the paper-fidelity doc-comment rule and target problems we don't have. |
+
+## Applying it
+One lead, docs and scripts only: D1, D2, D3, D7, D8 in `docs/ORCHESTRATION.md`, the agent files and
+`scripts/`; D4's template field; X2–X4 in `scripts/codex-review` once decided. D5 is its own docs
+slice (writing and reviewing the notes). D3's follow-ups list starts with the M4 integration
+review.
