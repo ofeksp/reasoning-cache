@@ -18,7 +18,7 @@ use serde::de::IgnoredAny;
 use serde_json::{Map, Value};
 use toml::Spanned;
 
-use crate::wire::{CacheCreation, MessagesRequest, TokenUsage, Usage};
+use crate::wire::{MessagesRequest, TokenUsage, Usage};
 
 /// Environment variable naming a price table file that replaces the bundled one.
 pub const PRICES_PATH_ENV: &str = "ARC_PRICES_PATH";
@@ -232,12 +232,12 @@ struct Tokens {
 }
 
 impl Tokens {
-    fn of(t: &TokenUsage, breakdown: Option<CacheCreation>) -> Self {
+    fn of(t: &TokenUsage, cache_write: (u64, u64)) -> Self {
         Self {
             input: t.input_tokens,
             output: t.output_tokens,
             cache_read: t.cache_read_tokens(),
-            cache_write: t.cache_write_split(breakdown),
+            cache_write,
         }
     }
     /// Prompt tokens for tier selection: input + cache writes + cache reads (D15).
@@ -389,7 +389,7 @@ impl PriceTable {
     /// (conservative, even where the API does not bill them). Otherwise the top-level
     /// usage is priced at `served_model` (the response's `model`). Each attempt is billed
     /// entirely at the tier its own prompt size selects (D15); cache writes use
-    /// [`TokenUsage::cache_write_split`]. Then the multipliers for its non-standard
+    /// [`Usage::cache_write_split`]. Then the multipliers for its non-standard
     /// `service_tier` / `inference_geo` / `speed` (the iteration's own value, else the
     /// top-level one) apply to the whole attempt. See [`CallCost`] for what is flagged.
     ///
@@ -403,7 +403,7 @@ impl PriceTable {
         match usage.iterations.as_deref() {
             Some(iterations) if !iterations.is_empty() => {
                 for it in iterations {
-                    let t = Tokens::of(&it.tokens, it.cache_creation);
+                    let t = Tokens::of(&it.tokens, it.cache_write_split());
                     self.attempt(&mut cost, &it.model, &t, [&it.extra, &usage.extra]);
                 }
                 if !self.models.contains_key(served_model) {
@@ -411,7 +411,7 @@ impl PriceTable {
                 }
             }
             _ => {
-                let t = Tokens::of(&usage.tokens, usage.cache_creation);
+                let t = Tokens::of(&usage.tokens, usage.cache_write_split());
                 self.attempt(&mut cost, served_model, &t, [&usage.extra, &usage.extra]);
             }
         }

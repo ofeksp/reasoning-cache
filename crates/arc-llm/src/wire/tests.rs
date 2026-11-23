@@ -425,41 +425,32 @@ fn usage(v: Value) -> Usage {
 fn cache_write_split_prefers_breakdown_and_defaults_to_1h() {
     // Breakdown present: it is used as-is.
     assert_eq!(
-        fixture("thinking_text")
-            .usage
-            .tokens
-            .cache_write_split(fixture("thinking_text").usage.cache_creation),
+        fixture("thinking_text").usage.cache_write_split(),
         (0, 2048)
     );
     let u = usage(json!({"input_tokens": 1, "output_tokens": 1,
         "cache_creation_input_tokens": 30,
         "cache_creation": {"ephemeral_5m_input_tokens": 10, "ephemeral_1h_input_tokens": 20}}));
-    assert_eq!(u.tokens.cache_write_split(u.cache_creation), (10, 20));
+    assert_eq!(u.cache_write_split(), (10, 20));
 
     // Breakdown absent: everything is billed at the (dearer) 1h rate.
     let u =
         usage(json!({"input_tokens": 1, "output_tokens": 1, "cache_creation_input_tokens": 70}));
-    assert_eq!(u.tokens.cache_write_split(u.cache_creation), (0, 70));
-    assert_eq!(
-        fixture("text")
-            .usage
-            .tokens
-            .cache_write_split(fixture("text").usage.cache_creation),
-        (0, 0)
-    );
+    assert_eq!(u.cache_write_split(), (0, 70));
+    assert_eq!(fixture("text").usage.cache_write_split(), (0, 0));
 
     // Breakdown sums to less than the total: the leftover is priced at the 1h rate,
     // so nothing goes unpriced.
     let u = usage(json!({"input_tokens": 1, "output_tokens": 1,
         "cache_creation_input_tokens": 999,
         "cache_creation": {"ephemeral_5m_input_tokens": 3, "ephemeral_1h_input_tokens": 4}}));
-    assert_eq!(u.tokens.cache_write_split(u.cache_creation), (3, 4 + 992));
+    assert_eq!(u.cache_write_split(), (3, 4 + 992));
 
     // Breakdown sums to more than the total: the breakdown is used as-is.
     let u = usage(json!({"input_tokens": 1, "output_tokens": 1,
         "cache_creation_input_tokens": 5,
         "cache_creation": {"ephemeral_5m_input_tokens": 3, "ephemeral_1h_input_tokens": 4}}));
-    assert_eq!(u.tokens.cache_write_split(u.cache_creation), (3, 4));
+    assert_eq!(u.cache_write_split(), (3, 4));
 }
 
 #[test]
@@ -469,14 +460,14 @@ fn iteration_cache_write_split_and_extra_fields() {
         "cache_creation": {"ephemeral_5m_input_tokens": 5, "ephemeral_1h_input_tokens": 4},
         "service_tier": "standard"});
     let it: UsageIteration = serde_json::from_value(with.clone()).unwrap();
-    assert_eq!(it.tokens.cache_write_split(it.cache_creation), (5, 4));
+    assert_eq!(it.cache_write_split(), (5, 4));
     assert_eq!(it.extra["service_tier"], json!("standard"));
     assert_eq!(serde_json::to_value(&it).unwrap(), with);
 
     let without = json!({"type": "message", "model": "m", "input_tokens": 1, "output_tokens": 1,
         "cache_creation_input_tokens": 9});
     let it: UsageIteration = serde_json::from_value(without).unwrap();
-    assert_eq!(it.tokens.cache_write_split(it.cache_creation), (0, 9));
+    assert_eq!(it.cache_write_split(), (0, 9));
 }
 
 #[test]

@@ -594,7 +594,7 @@ impl TokenUsage {
     /// [`TokenUsage::cache_write_tokens`] in all. The level's `cache_creation` `breakdown`
     /// is used as given; any part of the total it does not cover, or all of it when there is
     /// no breakdown, counts at the dearer 1h rate (conservative, spec 02).
-    pub fn cache_write_split(&self, breakdown: Option<CacheCreation>) -> (u64, u64) {
+    pub(crate) fn cache_write_split(&self, breakdown: Option<CacheCreation>) -> (u64, u64) {
         let total = self.cache_write_tokens();
         breakdown.map_or((0, total), |c| {
             let (m5, h1) = (c.ephemeral_5m_input_tokens, c.ephemeral_1h_input_tokens);
@@ -603,6 +603,20 @@ impl TokenUsage {
                 h1.saturating_add(total.saturating_sub(m5.saturating_add(h1))),
             )
         })
+    }
+}
+
+impl Usage {
+    /// Cache writes as `(5m, 1h)` for pricing, from this level's own `cache_creation`.
+    pub fn cache_write_split(&self) -> (u64, u64) {
+        self.tokens.cache_write_split(self.cache_creation)
+    }
+}
+
+impl UsageIteration {
+    /// Cache writes as `(5m, 1h)` for pricing, from this attempt's own `cache_creation`.
+    pub fn cache_write_split(&self) -> (u64, u64) {
+        self.tokens.cache_write_split(self.cache_creation)
     }
 }
 
