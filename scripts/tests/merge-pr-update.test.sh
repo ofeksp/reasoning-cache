@@ -8,8 +8,7 @@
 # nothing is pushed anywhere but the throwaway origin.
 # Run: scripts/tests/merge-pr-update.test.sh
 set -euo pipefail
-# Nothing of an enclosing git hook, gate, gate-pr or merge-pr reaches this test or the throwaway
-# repos and gates below (A14, tooling/03 r4): scripts/lib/env-reset.sh. What it needs, it sets.
+# Nothing of an enclosing git hook, gate, gate-pr or merge-pr reaches this test (A14, tooling/03).
 . "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset
 here="$(cd "$(dirname "$0")" && pwd)"
 scripts="$(cd "$here/.." && pwd)"

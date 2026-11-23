@@ -87,6 +87,12 @@ ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; shift; local f; for f in "$@"; do [[ -e "$f" ]] && sed 's/^/     /' "$f"; done; fail=1; }
 waitfile() { local i=0; while [[ ! -e "$1" ]]; do sleep 0.05; i=$((i + 1)); ((i < 1200)) || return 1; done; }
 alive() { kill -0 "$1" 2>/dev/null; }
+dead() { ! alive "$1"; }
+nowaiter() { ! pgrep -f "$1" >/dev/null; } # <pattern>: no process whose arguments match it
+# within <seconds> <command...>: 0 once <command> succeeds, 1 if not within <seconds> (waiter checks:
+# the bound, well below hold_pl's 600 s, only decides a hung case, not a loaded machine; quality/06).
+within() { local end=$((SECONDS + $1)); shift; until "$@"; do ((SECONDS < end)) || return 1; sleep 0.1; done; }
+bound=90
 # backdate <path...>: set every file under <path> (symlinks themselves, not their targets) to 2020.
 backdate() { find "$@" -exec touch -h -t 202001010000 {} + 2>/dev/null; }
 # dayold <path...>: every file under <path> written a day ago (neither recent nor idle).
@@ -648,14 +654,10 @@ for knob in CLEAN_TEST_HOLD CLEAN_TEST_HOLD_RENAMED; do
   kill -9 "$ipid"; wait "$ipid" 2>/dev/null || true
   rm -rf "$hd"
   # The waiting deletion (a perl process holding the target's locks, its arguments naming the
-  # target) is gone within 5 s.
-  freed=0
-  for i in $(seq 1 50); do
-    if ! pgrep -f "wt/intr-$knob/target" >/dev/null; then freed=1; break; fi
-    sleep 0.1
-  done
-  ((freed)) && ok "B7: $knob: after kill -9, the waiter ends once its dir is gone (its locks with it)" ||
-    bad "B7: $knob: the waiting deletion is still running 5 s after the hold dir went away: $(pgrep -fl "wt/intr-$knob/target")" "$t/intr.out"
+  # target) ends.
+  within "$bound" nowaiter "wt/intr-$knob/target" &&
+    ok "B7: $knob: after kill -9, the waiter ends once its dir is gone (its locks with it)" ||
+    bad "B7: $knob: the waiting deletion is still running $bound s after the hold dir went away: $(pgrep -fl "wt/intr-$knob/target")" "$t/intr.out"
 done
 
 # Each end condition of the waiter on its own (reviewer-tests round 2, m2).
@@ -666,10 +668,8 @@ hd="$t/rholddir1"; mkdir -p "$hd"
 cpid=$!; pids+=("$cpid")
 waitfile "$hd/hold.held" || bad "B7 (a): never waited" "$t/rh1.out"
 rm -rf "$hd"
-done1=0
-for i in $(seq 1 50); do alive "$cpid" || { done1=1; break; }; sleep 0.1; done
-((done1)) && ok "B7: hold dir removed while clean-targets runs: it finishes within 5 s" ||
-  bad "B7 (a): clean-targets still waiting 5 s after the hold dir went away" "$t/rh1.out"
+within "$bound" dead "$cpid" && ok "B7: hold dir removed while clean-targets runs: it finishes" ||
+  bad "B7 (a): clean-targets still waiting $bound s after the hold dir went away" "$t/rh1.out"
 wait "$cpid" 2>/dev/null || true
 # (b) clean-targets killed, the hold dir kept: the waiter ends by itself.
 mkwt rhold2 --old; mktarget "$wts/rhold2/target"; backdate "$wts/rhold2"
@@ -678,10 +678,8 @@ hd="$t/rholddir2"; mkdir -p "$hd"
 cpid=$!; pids+=("$cpid")
 waitfile "$hd/hold.held" || bad "B7 (b): never waited" "$t/rh2.out"
 kill -9 "$cpid"; wait "$cpid" 2>/dev/null || true
-freed=0
-for i in $(seq 1 50); do pgrep -f "wt/rhold2/target" >/dev/null || { freed=1; break; }; sleep 0.1; done
-((freed)) && ok "B7: clean-targets killed, hold dir kept: the waiter ends within 5 s" ||
-  bad "B7 (b): waiter still running 5 s after clean-targets died: $(pgrep -fl "wt/rhold2/target")" "$t/rh2.out"
+within "$bound" nowaiter "wt/rhold2/target" && ok "B7: clean-targets killed, hold dir kept: the waiter ends" ||
+  bad "B7 (b): waiter still running $bound s after clean-targets died: $(pgrep -fl "wt/rhold2/target")" "$t/rh2.out"
 rm -rf "$hd"
 
 # --- B3: a gate-pr run waiting for a slot is kept; B4: gate-pr target cap -----------------------

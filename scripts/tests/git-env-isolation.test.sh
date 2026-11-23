@@ -9,11 +9,8 @@
 # target variables (CARGO_TARGET_DIR, CARGO_BUILD_TARGET_DIR, CARGO_BUILD_BUILD_DIR) to a sentinel
 # dir, which must stay empty: no test writes a stamp or build into the caller's target. Likewise
 # GATE_SCRIPT_FAILED_DIR, which gate-pr exports (tooling/03 r4): no test's inner gate keeps its
-# failures in the caller's dir. The rest of an enclosing gate's environment is hostile too, one
-# variable per family the shared reset clears (scripts/lib/env-reset.sh, quality/06): a stale
-# merge-pr authorisation, a slot wait, pre-commit/pre-push hook values and CARGO_INCREMENTAL.
-# The controls also check that reset directly (each family and cargo variable cleared, the job
-# cap and an unrelated variable kept).
+# failures in the caller's dir. The rest is hostile too: a variable of each family that
+# scripts/lib/env-reset.sh clears (quality/06), which the controls also check directly.
 # Two built-in leaky fake tests (a hook written, a worktree added) must be caught, so the snapshot
 # is known to see those writes.
 # Run: scripts/tests/git-env-isolation.test.sh   (a few minutes: it runs every other test in turn)
@@ -123,8 +120,7 @@ if [[ "$mode" != --case ]]; then
     fi
   done
 fi
-# The shared reset itself: every family and cargo variable and a git variable go; the job cap and
-# an unrelated variable stay.
+# The shared reset itself: each family, cargo and git variable goes; the job cap and the rest stay.
 if [[ "$mode" != --case ]]; then
   left="$(env -i PATH="$PATH" GIT_DIR="$s/.git" GIT_WORK_TREE="$s" GATE_Q06=1 MERGE_PR_Q06=1 \
     PRE_COMMIT_Q06=1 PRE_PUSH_Q06=1 CARGO_INCREMENTAL=1 CARGO_TARGET_DIR=x CARGO_BUILD_TARGET_DIR=x \

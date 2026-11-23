@@ -55,9 +55,8 @@
 # after 10 s): all descendants, their process groups and, on Linux, their session, so a guest
 # build or test in a group of its own goes too, and the lock is free. Inside, the gate runs under
 # a second supervisor that stops it the same way after GATE_LINUX_TIMEOUT seconds (a FAIL naming
-# the limit), and stops what it left behind when it ends. The supervisor and the guest program are
-# scripts/lib/gate-linux-supervisor.pl and gate-linux-guest.sh, read beside this script (never
-# from the gated commit, which may predate them) and passed to the guest as arguments.
+# the limit), and stops what it left behind when it ends. Both programs, scripts/lib/gate-linux-*,
+# are read beside this script (never from the gated commit) and passed to the guest as arguments.
 #
 # Self-test (no VM; fake limactl and a fake guest on this machine): scripts/test-gate-linux
 set -euo pipefail

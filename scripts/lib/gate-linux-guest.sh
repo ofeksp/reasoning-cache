@@ -1,11 +1,9 @@
 # shellcheck shell=bash
-# The guest side of scripts/gate-linux. gate-linux reads this file from beside itself on the host
-# (never from the commit it gates; the guest checkout is that commit) and passes its text to the
-# guest, which runs it under the supervisor as `bash -c "$guest" gate-linux <args>`: $1 sha,
-# $2 level, $3 umask, $4 checkout, $5 bundle, $6 adopt, $7 lock, $8 seconds to wait for the lock,
-# $9 the gate's free-disk floor in GB, $10 the gate's time limit in seconds, $11 the supervisor
-# (perl). Its last line is the architecture; its exit status is the gate's (or 80+ for a setup
-# failure).
+# scripts/gate-linux's guest side, sent as text from beside gate-linux (the guest checkout is the
+# gated commit), run under the supervisor as `bash -c "$guest" gate-linux <args>`: $1 sha, $2 level,
+# $3 umask, $4 checkout, $5 bundle, $6 adopt, $7 lock, $8 seconds to wait for the lock, $9 the
+# gate's free-disk floor in GB, $10 the gate's time limit in seconds, $11 the supervisor (perl).
+# Its last line is the architecture; its exit status is the gate's (or 80+ for a setup failure).
 set -uo pipefail
 sha="$1" level="$2" mask="$3" dir="$4" bundle="$5" adopt="$6" lock="$7" wait="$8" minfree="$9"
 limit="${10}" super="${11}"

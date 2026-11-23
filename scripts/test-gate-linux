@@ -16,8 +16,7 @@
 #
 # Usage: scripts/test-gate-linux   (exit 0 if every case passes)
 set -uo pipefail
-# Nothing of an enclosing git hook, gate, gate-pr or merge-pr reaches this test or the throwaway
-# repos and gate-linux runs below (A14, tooling/03 r4): scripts/lib/env-reset.sh.
+# Nothing of an enclosing git hook, gate, gate-pr or merge-pr reaches this test (A14, tooling/03).
 . "$(dirname "$0")/lib/env-reset.sh" && gate_env_reset
 
 gate_linux="$(cd "$(dirname "$0")" && pwd)/gate-linux"
@@ -156,9 +155,8 @@ check "argument: default level is linux" eval '[[ $rc == 0 && $last == *"PASS li
 (cd "$repo" && "$gate_linux" HEAD test) >"$out" 2>&1; rc=$? last="$(tail -n 1 "$out")"
 check "argument: explicit level passed to the gate" eval '[[ $rc == 0 && "$(cat "$fake/gate-level")" == test ]]'
 
-# The guest programs (quality/06, B7 (c)): files beside gate-linux that pass a syntax check (the
-# supervisor as the `perl -e` text it is sent as), read from there and never from the gated commit,
-# which here has no copy of them; missing or unreadable, the run fails before any limactl call.
+# The guest programs (quality/06 B7 (c)) pass a syntax check (the supervisor as `perl -e` text), are
+# read beside gate-linux, not from the gated commit, and fail the run before limactl if unreadable.
 lib="$(dirname "$gate_linux")/lib" rc="" last="(syntax)"; : >"$out"
 check "guest programs: perl -c and bash -n pass" eval \
   'perl -c -e "$(cat "$lib/gate-linux-supervisor.pl")" 2>/dev/null && bash -n "$lib/gate-linux-guest.sh"'

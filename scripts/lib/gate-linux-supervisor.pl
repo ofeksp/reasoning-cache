@@ -1,7 +1,6 @@
-# The supervisor of scripts/gate-linux (slice tooling/02, B14). gate-linux reads this file from
-# beside itself on the host (never from the commit it gates) and passes its text to the guest,
-# which runs it as `perl -e "$super" <timeout> <watch> <cmd...>` (so: no `#!` line): runs <cmd>
-# in a new session. <watch> = 1: fd 3 is the host connection; on EOF the run is stopped (exit
+# scripts/gate-linux's supervisor (tooling/02 B14), sent as text from beside gate-linux, run in the
+# guest as `perl -e "$super" <timeout> <watch> <cmd...>` (no `#!` line): runs <cmd> in a new
+# session. <watch> = 1: fd 3 is the host connection; on EOF the run is stopped (exit
 # 125). <timeout> > 0: after that many seconds the run is stopped (prints timeout=<s>, exit 124).
 # Stopping = TERM to every process of the run (descendants of <cmd>, their process groups, and
 # its session where `ps -o sid` works), up to 10 s, then KILL. Otherwise it exits with <cmd>'s
