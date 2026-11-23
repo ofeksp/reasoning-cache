@@ -117,29 +117,9 @@ run_test() {
   fetch_guest_deps
   step "tests (excluding e2e)"
   cargo nextest run --workspace --all-features --locked --no-tests=pass -E 'not binary(/^e2e/)'
-  # Doctests with every feature except `arc-host/test-support`: `arc-host` must not export its
-  # test-support fakes without it (D26; the compile_fail doctest in crates/arc-host/src/lib.rs).
-  # The other features keep the dependencies' features as in the step above, so wasmtime and
-  # cranelift are not compiled a second time (a separate `-p arc-host` run did; tooling/02, B8).
-  local features
-  features="$(doc_features)" || { echo "gate: cannot list the workspace features" >&2; return 1; }
-  step "doctests (all features except arc-host/test-support: $features)"
-  cargo test --workspace --features "$features" --locked --doc
-}
-
-# Every feature of every workspace member as <crate>/<feature>, except `default` and
-# `arc-host/test-support` (D26), comma-separated.
-doc_features() {
-  cargo metadata --format-version 1 --no-deps --locked | perl -MJSON::PP -0777 -ne '
-    my $m = decode_json($_); my @f;
-    for my $p (sort { $a->{name} cmp $b->{name} } @{$m->{packages}}) {
-      for my $f (sort keys %{$p->{features}}) {
-        next if $f eq "default" || ($p->{name} eq "arc-host" && $f eq "test-support");
-        push @f, "$p->{name}/$f";
-      }
-    }
-    @f or die "no features found\n";
-    print join(",", @f), "\n";'
+  step "doctests"; cargo test --workspace --all-features --locked --doc
+  # Without features: `arc-host` must not export its test-support fakes (D26).
+  step "doctests (arc-host, no features)"; cargo test -p arc-host --locked --doc
 }
 
 run_full() {

@@ -32,8 +32,6 @@ cat >"$t/bin/cargo" <<'EOF'
 #!/usr/bin/env bash
 printf '%s|jobs=%s|nt=%s|rt=%s\n' "$*" "${CARGO_BUILD_JOBS:-}" "${NEXTEST_TEST_THREADS:-}" "${RUST_TEST_THREADS:-}" >>"$STUB_LOG"
 [[ "${1:-}" == -V ]] && echo "cargo 0.0.0 (stub)"
-# scripts/gate lists the workspace features for its doctest step (tooling/02, B8).
-[[ "${1:-}" == metadata ]] && echo '{"packages":[{"name":"stub","features":{"f":[]}}]}'
 if [[ "${1:-}" == nextest ]]; then
   if [[ -n "${STUB_ORPHAN:-}" ]]; then
     (exec sleep 30) >/dev/null 2>&1 </dev/null &
