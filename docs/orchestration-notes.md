@@ -195,3 +195,9 @@ the orchestration. Sources for that review:
   regex, so a space-separated file list (as ORCHESTRATION.md's wording suggests) matches nothing
   useful. Suggested change: run mutant tests with `--no-fail-fast` (or skip the known timing
   tests) in `scripts/mutants`, and document `MUTANTS_ONLY` as an alternation regex.
+
+- M4/14 (2026-11-23): agents of different sessions share the session scratchpad. reviewer-tests'
+  write to `report.md` was refused and `gh pr comment --body-file` then posted another session's
+  file of the same name (the #103 security review) on #107. Suggested change: the reviewer agent
+  files say to write reports to a uniquely named file inside the reviewer's `scripts/review-copy`
+  directory and to check the posted comment's first line.

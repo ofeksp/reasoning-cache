@@ -27,6 +27,16 @@ pub enum HostError {
     /// The bytes are not a valid component for this engine. Embeds nothing from the input.
     #[error("invalid component")]
     InvalidComponent,
+    /// A core function body of a valid component exceeds
+    /// `HostConfig::max_function_body_bytes`, refused before native compilation (D29, D55 e).
+    /// Embeds the largest body's size and the limit only.
+    #[error("a function body is {size} bytes, limit is {max}")]
+    FunctionTooLarge {
+        /// Size of the largest function body.
+        size: usize,
+        /// The configured limit.
+        max: usize,
+    },
     /// The component imports something outside the allowlist (D28). Embeds the first offending
     /// import name in sorted order, a validated component-model name, capped at
     /// 256 bytes (longer names end in `…[truncated]`).
@@ -138,10 +148,34 @@ pub enum HostError {
         /// What is wrong.
         problem: &'static str,
     },
+    /// The work directory of `build_function` holds a `cargo-home-v2` the host may not remove
+    /// (D55 i): no ownership marker, not this user's, group or world writable, or not a real
+    /// directory. It was left untouched and nothing was built. Embeds the path.
+    #[error(
+        "{} {problem}, so arc-host will not remove it: remove it yourself or choose another \
+         work directory",
+        path.display()
+    )]
+    ForeignCargoHome {
+        /// The `cargo-home-v2` directory.
+        path: PathBuf,
+        /// What is wrong, e.g. "has no arc-host marker (`.arc-host-cargo-home`)".
+        problem: &'static str,
+    },
     /// The pinned toolchain of `build_function` could not be resolved or was refused when the
     /// `FunctionBuildConfig` was created (D40); nothing was built or written.
     #[error("build toolchain: {0}")]
     Toolchain(#[from] ToolchainError),
+    /// A host path a build hands cargo (in an argument or the environment) contains an ASCII
+    /// control character, or `PATH` an entry with `:` (D55): it could split
+    /// `CARGO_ENCODED_RUSTFLAGS` (U+001F) or `PATH` into extra entries, so nothing is run.
+    /// Names which path; the path itself is not embedded.
+    #[error("the {which} path handed to cargo contains a control character (or `:` in PATH)")]
+    UnsafeBuildPath {
+        /// `"work directory"`, `"target directory"`, `"manifest"`, `"CARGO_HOME"`,
+        /// `"rustc"`, `"cargo"`, `"PATH"` or `"wasm linker"`.
+        which: &'static str,
+    },
     /// The build's process group used more resident memory than
     /// `BuildOptions::max_rss_bytes` and was killed by the RSS watchdog (D40). Embeds the
     /// measured sum and the cap. `group_killed` as in [`HostError::BuildTimeout`].
@@ -278,6 +312,24 @@ pub enum RegistryProblem {
     /// The cached `.crate` does not match the `Cargo.lock` SHA-256: possible tampering.
     #[error("the cached .crate does not match the Cargo.lock checksum")]
     ChecksumMismatch,
+    /// The `.crate` or index entry is not a regular file (a FIFO, a device, a directory, or a
+    /// symlink to one): refused without reading it (D55).
+    #[error("the {what} in the registry cache is not a regular file")]
+    NotRegularFile {
+        /// `".crate"` or `"index entry"`.
+        what: &'static str,
+    },
+    /// The `.crate` or index entry is larger than its cap (D55), checked before it is read and
+    /// again while reading. Embeds the sizes only.
+    #[error("the {what} in the registry cache is {size} bytes, limit is {max}")]
+    TooLarge {
+        /// `".crate"` or `"index entry"`.
+        what: &'static str,
+        /// Its size (at least `max + 1` if it grew while being read).
+        size: u64,
+        /// The cap.
+        max: u64,
+    },
     /// The embedded template lockfile is malformed or names a non-crates.io source (a host
     /// bug, not input).
     #[error("template lockfile: {0}")]

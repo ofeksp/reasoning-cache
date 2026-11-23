@@ -19,6 +19,11 @@ pub struct HostConfig {
     /// Largest component accepted by [`crate::CacheModule::compile`], checked before parsing
     /// (D29 addition, default 16 MiB; a guest built from `guests/` is ~60–130 KiB).
     pub max_component_bytes: usize,
+    /// Largest core function body accepted by [`crate::CacheModule::compile`], checked on the
+    /// validated binary before native compilation (D29 addition, D55 e, default 1 MiB; the
+    /// GSM8K guests' largest is 6.1 KiB): one huge function is Cranelift's worst case in time
+    /// and memory (two of ~7.4 MB took 122 s and +17 GiB).
+    pub max_function_body_bytes: usize,
     /// Fuel for one top-level invocation, shared by everything it runs (D29, default 100 M).
     /// Running out is [`crate::ExecError::OutOfFuel`].
     pub fuel_per_invocation: u64,
@@ -184,6 +189,7 @@ impl Default for HostConfig {
     fn default() -> Self {
         Self {
             max_component_bytes: 16 * 1024 * 1024,
+            max_function_body_bytes: 1024 * 1024,
             fuel_per_invocation: 100_000_000,
             epoch_tick: Duration::from_millis(10),
             guest_time_budget: Duration::from_secs(5),
@@ -230,6 +236,7 @@ impl HostConfig {
     pub fn validate(&self) -> Result<(), HostError> {
         let zero = [
             ("max_component_bytes", self.max_component_bytes == 0),
+            ("max_function_body_bytes", self.max_function_body_bytes == 0),
             ("fuel_per_invocation", self.fuel_per_invocation == 0),
             ("epoch_tick", self.epoch_tick.is_zero()),
             ("guest_time_budget", self.guest_time_budget.is_zero()),
@@ -368,6 +375,17 @@ pub(crate) const DISABLED_PROPOSALS: WasmFeatures = WasmFeatures::THREADS
     .union(WasmFeatures::CM_NESTED_NAMES)
     .union(WasmFeatures::CM_FORWARD);
 
+/// The wasm features every [`HostEngine`] validates with: wasmtime 50.0.3's Cranelift default
+/// (`WASM3` plus `COMPONENT_MODEL`, with this crate's `wasmtime` features) minus
+/// [`DISABLED_PROPOSALS`]. `CacheModule::compile`'s contract precheck validates with it
+/// before native compilation (D55); a test checks it against the engine's effective set
+/// through wasmtime's compatibility hash.
+pub(crate) fn engine_features() -> WasmFeatures {
+    WasmFeatures::WASM3
+        .union(WasmFeatures::COMPONENT_MODEL)
+        .difference(DISABLED_PROPOSALS)
+}
+
 /// A `wasmtime` engine configured for cache functions (D25).
 ///
 /// Fuel metering and epoch interruption are always on, so every guest runs under a fuel and a
@@ -376,6 +394,10 @@ pub(crate) const DISABLED_PROPOSALS: WasmFeatures = WasmFeatures::THREADS
 pub struct HostEngine {
     engine: Engine,
     config: HostConfig,
+    /// How many times [`crate::CacheModule::compile`] reached wasmtime's compilation with this
+    /// engine (tests only: the D55 precheck must refuse before it).
+    #[cfg(test)]
+    pub(crate) compiles: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Guard region after (and before) each linear memory's reservation (M3/06, D29): small,
@@ -416,6 +438,8 @@ impl HostEngine {
         Ok(Self {
             engine,
             config: config.clone(),
+            #[cfg(test)]
+            compiles: std::sync::Arc::default(),
         })
     }
 

@@ -98,8 +98,8 @@ struct Gsm8k {
     exec: Executor,
     registry: Arc<FunctionRegistry>,
     embedder: Arc<dyn Embedder>,
-    /// `(file, component bytes, build time)`.
-    builds: Vec<(&'static str, usize, Duration)>,
+    /// `(file, component bytes, largest core function body, build time)`.
+    builds: Vec<(&'static str, usize, usize, Duration)>,
 }
 
 impl Gsm8k {
@@ -117,7 +117,12 @@ impl Gsm8k {
             let built = build(file);
             let module = CacheModule::compile(exec.engine(), &built.wasm).unwrap();
             registry.register(description, Arc::new(module)).unwrap();
-            builds.push((file, built.wasm.len(), built.build_time));
+            builds.push((
+                file,
+                built.wasm.len(),
+                largest_body(&built.wasm),
+                built.build_time,
+            ));
         }
         Self {
             exec,
@@ -366,6 +371,32 @@ fn solves_twice_as_many() {
     caller.finish();
 }
 
+/// M4/14 H1 (M3-triage m4): every GSM8K function returns a JSON integer only for an exactly
+/// integral value, so a result within 1e-9 of an integer stays a float. The spec's example:
+/// morning 1, fraction 5e-10 gives the float 1.0000000005 (the old fixture rounded the
+/// fraction, the product and the sum and returned the integer 1); and morning 10^9 gives
+/// 1000000000.5. Not through `solve`: its byte-stat check assumes integer amounts.
+#[test]
+fn near_integer_fraction_stays_a_float() {
+    let g = Gsm8k::new();
+    for (morning, expected) in [
+        (json!(1), 1.000_000_000_5),
+        (json!(1_000_000_000), 1_000_000_000.5),
+    ] {
+        let mut caller = g.caller();
+        let payload = outputs(&[(MORNING_KEY, morning.clone()), (FRACTION_KEY, json!(5e-10))]);
+        let inv = g
+            .exec
+            .call(&mut caller.ctx, &g.registry, QUERY, &payload)
+            .unwrap();
+        caller.check();
+        assert_exercised(&inv.stats);
+        assert_eq!(total(&inv), &json!(expected), "morning {morning}");
+        assert!(total(&inv).is_f64(), "morning {morning}");
+        caller.finish();
+    }
+}
+
 #[test]
 fn narration_trace_shape() {
     let g = Gsm8k::new();
@@ -404,6 +435,17 @@ fn unrelated_query_misses() {
     );
     assert!(matches!(result, Err(ExecError::NotFound(_))), "{result:?}");
     caller.finish();
+}
+
+/// The size of the largest core function body in `wasm` (D29 `max_function_body_bytes`).
+fn largest_body(wasm: &[u8]) -> usize {
+    let mut largest = 0;
+    for payload in wasmparser::Parser::new(0).parse_all(wasm) {
+        if let wasmparser::Payload::CodeSectionEntry(body) = payload.unwrap() {
+            largest = largest.max(body.as_bytes().len());
+        }
+    }
+    largest
 }
 
 /// A measured quantity and the default of the cap that bounds it (D29).
@@ -570,13 +612,24 @@ fn calibration_headroom() {
         }
         eprintln!("run stats: {:?}", inv.stats);
     }
-    for (file, bytes, time) in &g.builds {
+    let max_wasm_bytes = FunctionBuildConfig::new(Path::new("/unused")).max_wasm_bytes;
+    for (file, bytes, body, time) in &g.builds {
         worst.push(Row {
             cap: "max_component_bytes",
             measured: *bytes as f64,
             default: config.max_component_bytes as f64,
         });
-        eprintln!("built gsm8k/{file}: {bytes} bytes in {time:?}");
+        worst.push(Row {
+            cap: "FunctionBuildConfig::max_wasm_bytes",
+            measured: *bytes as f64,
+            default: max_wasm_bytes as f64,
+        });
+        worst.push(Row {
+            cap: "max_function_body_bytes",
+            measured: *body as f64,
+            default: config.max_function_body_bytes as f64,
+        });
+        eprintln!("built gsm8k/{file}: {bytes} bytes (largest function body {body}) in {time:?}");
     }
     caller.finish();
     // Two caps not in `InvocationStats`: the components the executor keeps linked (the

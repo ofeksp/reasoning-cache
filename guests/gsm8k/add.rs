@@ -8,11 +8,11 @@ fn err(e: Error) -> String {
     e.to_string()
 }
 
-/// An integral number as a JSON integer (e.g. 72, not 72.0), anything else as a float.
+/// An exactly integral number with |x| < 2^53 (exact in a JSON double) as a JSON integer
+/// (e.g. 72, not 72.0), anything else, a value within 1e-9 of an integer included, as a float.
 fn number_json(x: f64) -> Value {
-    let rounded = x.round();
-    if (x - rounded).abs() < 1e-9 && rounded.abs() < 9.0e15 {
-        json!(rounded as i64)
+    if x.fract() == 0.0 && x.abs() < 9_007_199_254_740_992.0 {
+        json!(x as i64)
     } else {
         json!(x)
     }

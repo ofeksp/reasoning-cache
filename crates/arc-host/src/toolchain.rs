@@ -14,7 +14,7 @@
 //! linked for the host by `cc`) comes only from fixed system directories ([`CC_DIRS`]), unless
 //! the operator gives a `cc` directory ([`Toolchain::from_parts`]). An operator may also give a
 //! sysroot ([`Toolchain::from_sysroot`]). Either way the same checks run before any build:
-//! everything below the sysroot (symlinks checked at their targets, not followed into), the
+//! everything below the sysroot (which may hold no symlink at all, D55 a), the
 //! `cc` directory and `cc` are owned by this user or root and not group or world writable; no path contains `:`, `"`, `\` or a control character; `rustc` and `cargo` report
 //! the pinned version; the sysroot has the `wasm32-wasip2` standard library.
 
@@ -107,6 +107,15 @@ pub enum ToolchainError {
         .0.display()
     )]
     ForeignOwner(PathBuf),
+    /// The sysroot holds a symlink (D55 a): a checked symlink can still be re-pointed through
+    /// a directory outside the sysroot after the check, so none is accepted. Embeds the
+    /// symlink.
+    #[error(
+        "{} is a symlink inside the toolchain's sysroot, so the toolchain is refused; replace \
+         it with what it points to",
+        .0.display()
+    )]
+    SymlinkInSysroot(PathBuf),
 }
 
 impl ToolchainError {
@@ -387,14 +396,18 @@ pub(crate) fn trusted_as(path: &Path, euid: u32) -> Result<(), ToolchainError> {
     }
 }
 
-/// [`trusted`] for `dir` and everything below it. A symlink is checked at its target but not
-/// descended into, so a symlink loop cannot recurse.
+/// [`trusted`] for `dir` and everything below it, which may hold no symlink (D55 a): a
+/// symlink is refused, not followed, so the walk is bounded by the tree and cannot loop.
 fn trusted_tree(dir: &Path) -> Result<(), ToolchainError> {
     trusted(dir)?;
     for entry in std::fs::read_dir(dir).map_err(missing(dir))? {
         let entry = entry.map_err(missing(dir))?;
         let path = entry.path();
-        if entry.file_type().map_err(missing(&path))?.is_dir() {
+        let kind = entry.file_type().map_err(missing(&path))?;
+        if kind.is_symlink() {
+            return Err(ToolchainError::SymlinkInSysroot(path));
+        }
+        if kind.is_dir() {
             trusted_tree(&path)?;
         } else {
             trusted(&path)?;
