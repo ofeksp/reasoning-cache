@@ -51,41 +51,56 @@ D10-D13, D23, D25, D27, D29, D51. Semantics unchanged.
 1. **Layer entries live in the index.** `Layer` has one collection: each entry's description and
    value are stored in the same index row as its embedding. The "layer index and entries out of
    sync" internal error and the mask in `retain` are gone. Public behaviour of `Layer` is
-   unchanged: insertion order (iteration, `into_outputs`), earlier entry wins score ties,
+   unchanged: entry order (iteration, `into_outputs`: `from_map` in the payload's iteration
+   order, which is `Outputs`' order (`value.rs:14-17`), then `store` appends), earlier entry wins
+   score ties,
    overwrite of an exact description keeps its position and calls no embedder, `retain` keeps
    order and embeddings and calls no embedder, all error cases and their order as today.
 2. **`FlatIndex` gains only narrow key access**: in-place mutable access to keys (not to
    embeddings), and a consuming iteration over keys in insertion order. No public way to change
-   an embedding or reorder entries is added.
+   an embedding or reorder entries is added. The mutable access's doc says the caller must not
+   change the part of the key its embedding was computed from; `Layer` keeps that invariant in
+   its types (its entry's description is not reachable mutably from outside `Layer`, and
+   `Layer` changes only the value in place), shown by a test that an overwrite keeps the
+   description and its search results.
 3. **`Embedding` clones share storage.** Cloning an `Embedding` (and so cloning a `FlatIndex`,
    `Layer` or `DescriptionRegistry`) does not copy vector components; the clones are still
    independent values (no interior mutability). `Embedding`'s invariants (non-empty, finite,
    unit length) and its public API (`new`, `as_slice`, `dim`, `dot`, `PartialEq`, `Debug`) are
-   unchanged.
+   unchanged. `Embedding::new` allocates the shared buffer once, with no extra full copy of the
+   components beyond today's normalised `Vec`.
 4. **`FunctionRegistry` is a type alias** for `DescriptionRegistry<Arc<CacheModule>>`, and an
    empty one is built from the host config (`HostConfig` factory taking the embedder), with
    `min_score = do_min_score` and the same `RegistryError::InvalidThreshold` on a bad value.
    The doc that used to sit on the wrapper (D13 many-to-one, `Clone` keeps embeddings, threshold
    source of truth with `ExecError::RegistryThreshold`) lives on the alias or the factory once.
+   Intra-doc links to `FunctionRegistry::new` (`arc-host/src/exec.rs:462`,
+   `arc-build/src/library.rs:63`, and any other) point at the factory; `cargo doc` warnings
+   for broken links are not introduced.
    Every caller uses the factory or `DescriptionRegistry` directly; `ExecError::RegistryThreshold`
    still refuses a registry built with another threshold.
 5. **Nested `do` moves its payload into the callee's layer.** After `do`'s checks pass, the
    parsed payload's keys and values become the callee layer's entries without being copied.
    Unchanged: the embedder sees the keys in batches of at most `MAX_EMBED_BATCH` (64) in payload
-   order (D51); if any batch fails, nothing is pushed and the context is as before (no partial
-   layer); every D29 charge, check and their order in `prepare`, and the `max_stored_bytes`
-   payload charge given back on every exit path. The invariant is carried by the API (a caller
-   that wants to keep its payload clones it visibly at its own call site), not by a convention
-   or a flag. The top-level `Executor::invoke`/`call`/`invoke_named` keep their `&Outputs`
-   signatures.
+   iteration order (D51); if any batch fails, nothing is pushed and the context is as before (no
+   partial layer), and `do` returns the same host fault that aborts the invocation as today
+   (no scope is pushed on that path, as today); every D29 charge, check and their order in
+   `prepare`; and the `max_stored_bytes` payload charge given back on every exit path once the
+   scope is pushed. The invariant is carried by the API (a caller that wants to keep its payload
+   clones it visibly at its own call site), not by a convention or a flag. The public
+   `Context::with_payload` follows `Context::enter`'s payload signature. The top-level
+   `Executor::invoke`/`call`/`invoke_named` keep their `&Outputs` signatures.
 6. **Docs.** `arc-core`'s crate overview (`lib.rs`) and its `Cargo.toml` `description` say what
    the crate holds today (values, layers, context, description registry, the threshold rule)
    and that the runtime primitives live in `arc-host` (D25). `Context::enter` no longer says
    "one batch"; it links to `Layer::from_map` for the batching and atomicity rule, which is
-   stated only there. ARCHITECTURE text that names `FunctionRegistry::new` is updated to the
-   factory (wording only).
-7. **Net reduction.** The PR lists before/after line counts for every touched file (production
-   and test separately); production lines go down overall.
+   stated only there. `DescriptionRegistry`'s `Clone` doc no longer says it copies the stored
+   embeddings (it shares them). ARCHITECTURE text that names `FunctionRegistry::new` is updated
+   to the factory (wording only).
+7. **Net reduction.** The PR lists before/after line counts for every touched file, production
+   and test separately (production = a file's lines above its `#[cfg(test)] mod tests`, or the
+   whole file outside `tests/` dirs and `src/tests/`; test = the rest); production lines go
+   down overall.
 
 ## Bounds
 None: no limit, budget or charge changes. Criterion 5 keeps the D51 batch bound and the D29
@@ -111,13 +126,18 @@ Mutation-confirmed: the PR shows each fails on a hand-made mutant of the code it
   keep covering atomicity and the stop-on-failure rule).
 - `arc_host` constructor: a `HostConfig` with an out-of-range `do_min_score` makes the factory
   return `RegistryError::InvalidThreshold` (move or adapt the existing test, if one exists).
+- `arc_core::layer::tests::store_overwrites_exact_description` (exists): also asserts the
+  description and a search hit on it are unchanged after the overwrite (criterion 2).
 
 Existing tests that must keep passing with only API-forced edits: all of `arc-core`'s layer,
 context and registry tests (notably `from_map_chunks_keys_into_bounded_batches`,
 `store_overwrites_exact_description`, `ties_prefer_earlier_entry`, `retain_keeps_embeddings`,
 `overwrite_then_append_stays_in_sync`), `arc-host` dispatch tests
 (`do_payload_counts_against_stored_bytes`, `do_payload_bytes_released_on_return`,
-`validate_rejects_a_bad_do_min_score`), and the `*_alloc.rs` binaries.
+`validate_rejects_a_bad_do_min_score`), and the `*_alloc.rs` binaries. API-forced edits are expected at about 30 test and doctest call
+sites of `Context::enter`, `Context::with_payload`, `Layer::from_map` and
+`FunctionRegistry::new` (arc-core unit tests and doctests, `arc-core/tests/reexports.rs`,
+arc-host unit tests and `tests/*.rs`, arc-build tests).
 
 ## Platform-specific tests
 None.
@@ -136,4 +156,11 @@ take `Outputs` by value) with borrowed callers cloning at the call site, rather 
 a borrowed variant side by side; the implementer may pick another if it is no larger.
 
 ## Spec review
-Pending.
+`reviewer-spec` on `docs/slices/quality/04-core.md` at `bd7930581f854c0d6f6ba617a3c25775f2538b5d`:
+0 blocker, 0 major, 6 minor (cited), all folded in
+(https://github.com/ofeksp/reasoning-cache/pull/122#issuecomment-7111780039): the stale-key
+invariant on `FlatIndex` mutable keys (criterion 2), `Context::with_payload` and the test call
+sites (criterion 5, tests), the `enter`-failure path's charge wording (criterion 5),
+`Embedding::new`'s allocation (criterion 3), the `DescriptionRegistry` `Clone` doc and dangling
+`FunctionRegistry::new` links (criteria 4, 6), payload order is `Outputs`' order, and the
+production/test line-count rule (criterion 7).
