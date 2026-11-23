@@ -80,7 +80,10 @@ n/a (infrastructure: money guard and replay, D18, D34, D48, D50).
   and out is unchanged: an absent cache field stays absent on re-serialisation, an explicit 0
   stays 0, unknown fields still land in each level's `extra` (and are not duplicated there),
   `iterations`, `model`, `type` stay where they are. Input that fails to decode today still
-  fails (for example a missing or non-integer `input_tokens`, a `null` cache field), so
+  fails and input that decodes today still decodes (for example a missing or non-integer
+  `input_tokens` fails; a `null` cache field decodes as absent, at both levels; a
+  `cache_creation` object with an unknown member that `serde_json` cannot buffer, such as
+  `1e400` or a lone surrogate escape, still decodes), so
   `usage_from_body` and the `Undecodable` settlement path see the same results. Every committed
   fixture under `crates/arc-llm/tests/fixtures/` replays and prices exactly as before. The Rust
   field paths change (for example `usage.input_tokens` becomes a path through the shared
@@ -90,6 +93,14 @@ n/a (infrastructure: money guard and replay, D18, D34, D48, D50).
 - [ ] Docs: rustdoc and `docs/ARCHITECTURE.md` match the code: D34 and D48 (i), which list
   the `sent: true` post-send failures, name A3's non-UTF-8 success body; text that names moved
   items or the fabricated-error path is updated. No new decision is needed; if one is, use D57.
+
+- [ ] **Round-1 amendment (scanner split secret, D50 b):** a configured secret split across
+  two values of the same field (for example two response text blocks) is refused
+  (`SecretDetected`, nothing written) and `may_contain` is true for it, also when the first
+  value starts with a JSON value (a quoted word, an array) that the nested scan decodes. Every
+  input the recorder refused before is still refused. Pre-existing bug (identical on `main`),
+  found by Codex round 1 and confirmed by the security reviewer (PR #117 addendum); fixed here
+  because this slice owns the scanner and the money/secrets rule fixes every confirmed major.
 
 ## Bounds
 None excluded. The scan keeps exactly the D50 b bounds (`SCAN_WORK_PER_BYTE`,
@@ -126,6 +137,12 @@ Binding tests are mutation-confirmed (the PR shows each fails on a hand-made mut
 
 ## Platform-specific tests
 none
+
+- Round 1 additions: `finish` returns every record error (two record failures, two errors);
+  each committed replay fixture's settled micro-dollar charge (and the fallback fixture's
+  per-model amounts) is pinned; the split-secret cases from the security addendum (`"w" sk-a`,
+  `["w"] sk-a` + rest of key) are refused and redacted; `cache_creation` with `"x": 1e400`
+  settles.
 
 ## Out of scope
 - Other B2 items (component filename, capped read, request byte count, token-nesting walk):
