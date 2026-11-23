@@ -19,7 +19,7 @@ fn scan_work_is_bounded() {
 
     // Linear: the work stays within the bound (old code: ~16 KiB copied per item).
     let mut scan = Scan::new(limit);
-    scan.text(&body).unwrap();
+    scan.body(&body).unwrap();
     assert!(!scan.incomplete, "work {} > {limit}", scan.work);
     assert!(scan.work <= 8 * body.len(), "work {}", scan.work);
     // Memory is bounded by the same count.
@@ -30,7 +30,7 @@ fn scan_work_is_bounded() {
 
     // Over the bound: refused, before allocating past it.
     let mut tight = Scan::new(scan.work - 1);
-    assert!(tight.text(&body).is_err());
+    assert!(tight.body(&body).is_err());
     assert!(tight.incomplete);
     assert!(tight.work < scan.work);
 
@@ -53,7 +53,7 @@ fn worst_case_scan_shape_is_recorded() {
         body = json!({ body: "" }).to_string();
     }
     let mut scan = Scan::new(usize::MAX);
-    scan.text(&body).unwrap();
+    scan.body(&body).unwrap();
     let ratio = scan.work / body.len();
     assert!(ratio >= 24, "ratio {ratio}: not the worst case");
     assert!(scan.work <= scan_limit(body.len()), "work {}", scan.work);
@@ -171,7 +171,7 @@ fn unescape_worst_case_shape_is_recorded() {
     }
     let body = ok_body(&text);
     let mut scan = Scan::new(usize::MAX);
-    assert!(scan.text(&body).is_ok());
+    assert!(scan.body(&body).is_ok());
     let ratio = scan.work / body.len();
     assert!(ratio > 26, "ratio {ratio}: not past the old bound");
     assert!(scan.work <= scan_limit(body.len()), "work {}", scan.work);
@@ -186,9 +186,9 @@ fn unescape_worst_case_shape_is_recorded() {
 pub(crate) fn body_work(body: &str, view: bool) -> usize {
     let mut scan = Scan::new(usize::MAX);
     let _ = if view {
-        scan.text(body)
+        scan.body(body)
     } else {
-        scan.json(body, 0, 0)
+        scan.parse(body, 0, 0, Role::Other)
     };
     scan.work
 }
@@ -263,7 +263,11 @@ fn rebuilt_text_agrees_with_the_reader() {
     ] {
         let body = blocks_body(&content);
         let expected = reader_text(&body).unwrap_or_else(|| panic!("{name}: does not decode"));
-        assert_eq!(rebuilt(&body), [expected, thinking.to_owned()], "{name}");
+        assert_eq!(
+            rebuilt(&body),
+            nonempty([expected, thinking.to_owned()]),
+            "{name}"
+        );
     }
     // Repeated members (raw JSON): the last `type` decides, the last member counts.
     for (name, content, thinking) in [
@@ -296,14 +300,23 @@ fn rebuilt_text_agrees_with_the_reader() {
     ] {
         let body = raw_body(content);
         let expected = reader_text(&body).unwrap_or_else(|| panic!("{name}: does not decode"));
-        assert_eq!(rebuilt(&body), [expected, thinking.to_owned()], "{name}");
+        assert_eq!(
+            rebuilt(&body),
+            nonempty([expected, thinking.to_owned()]),
+            "{name}"
+        );
     }
+}
+
+/// `views` without the empty ones (the scan keeps no empty view).
+fn nonempty(views: [String; 2]) -> Vec<String> {
+    views.into_iter().filter(|v| !v.is_empty()).collect()
 }
 
 /// The rebuilt `[text, thinking]` of a body that decodes (an empty view is not kept).
 fn rebuilt(body: &str) -> Vec<String> {
     let mut scan = Scan::new(usize::MAX);
-    scan.text(body).unwrap();
+    scan.body(body).unwrap();
     scan.bodies
 }
 
@@ -319,7 +332,7 @@ fn rebuilt_view_worst_case_shape_is_recorded() {
     }
     let body = ok_body(&text);
     let mut scan = Scan::new(usize::MAX);
-    assert!(scan.text(&body).is_ok());
+    assert!(scan.body(&body).is_ok());
     let ratio = scan.work / body.len();
     assert!(ratio >= 57, "ratio {ratio}: not the worst case");
     // Tests minor 1: the bound is tight (within 8 of the measured worst case).
@@ -365,7 +378,7 @@ fn cut_member_charges_are_counted() {
     let pad = |n: usize| format!(r#"{{"content":[{{"type":"text","text":{}""#, " ".repeat(n));
     let limit = body_work(&pad(0), true);
     let mut padded = Scan::new(limit);
-    assert!(padded.text(&pad(64 * 1024)).is_err());
+    assert!(padded.body(&pad(64 * 1024)).is_err());
     assert!(padded.incomplete, "whitespace walk not charged");
 }
 
@@ -374,7 +387,7 @@ fn cut_member_charges_are_counted() {
 fn empty_rebuilt_views_do_not_grow_at_zero_budget() {
     let mut scan = Scan::new(0);
     for _ in 0..100 {
-        assert!(scan.text("{}").is_ok());
+        assert!(scan.body("{}").is_ok());
     }
     assert_eq!(scan.work, 0);
     assert!(scan.bodies.is_empty(), "{}", scan.bodies.len());

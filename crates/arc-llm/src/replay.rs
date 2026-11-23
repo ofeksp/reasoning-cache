@@ -376,9 +376,10 @@ impl Transport for ReplayTransport {
 /// - per response body (any status), the text its readers rebuild: the `text` members of
 ///   the top-level `content` blocks of type `text` joined in order (what
 ///   `MessagesResponse::text()` returns), and separately the `thinking` members of the
-///   `thinking` blocks, from every block that can be read even when the body does not fully
-///   decode; each is also decoded as JSON and unescaped like any decoded string, so a key
-///   split across two text blocks is caught whatever lies between them.
+///   `thinking` blocks (a repeated member: the last one, as the reader keeps), from every
+///   block that can be read even when the body does not fully decode; each is also decoded
+///   as JSON and unescaped like any decoded string (in buffers of its own), so a key split
+///   across two text blocks is caught whatever lies between them.
 ///
 /// The scan's work (bytes of decoded strings visited, appended to the concatenations, and
 /// field names looked up or copied), and so its memory, is bounded by
@@ -580,7 +581,7 @@ impl<T: Transport> RecordingTransport<T> {
             .is_err();
         for r in &fixture.responses {
             // A body we cannot decode may hide escaped text (unicode escapes ...).
-            unscannable |= scan.text(&r.body).is_err() && r.body.contains('\\');
+            unscannable |= scan.body(&r.body).is_err() && r.body.contains('\\');
         }
         if unscannable || scan.incomplete {
             return Err(RecordError::Unscannable {

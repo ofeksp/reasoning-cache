@@ -44,7 +44,7 @@ pub(crate) fn may_contain(text: &str, secret: &str) -> bool {
 /// [`may_contain`] with the scan bound `limit`.
 fn may_contain_within(text: &str, secret: &str, limit: usize) -> bool {
     let mut scan = Scan::new(limit);
-    let failed = scan.text(text).is_err();
+    let failed = scan.body(text).is_err();
     (failed && (scan.incomplete || text.contains('\\')))
         || scan.texts().chain([text]).any(|s| s.contains(secret))
 }
@@ -118,14 +118,15 @@ pub(crate) struct Scan {
     unescaped: String,
     /// The body being scanned: what its readers rebuild, `[text, thinking]` (D50 b).
     rebuilt: [String; 2],
-    /// The open content block: the lengths of `rebuilt` at its start, and whether a `type`
-    /// member named each view.
+    /// The open block: `rebuilt` lengths at its start, and which views its `type` names.
     block: Option<([usize; 2], [bool; 2])>,
-    /// The view whose string member is being read, so a string cut off by the end of the
-    /// input still counts.
+    /// The view whose string member is being read (a string the input ends inside counts).
     member: Option<usize>,
-    /// Per body scanned, its rebuilt texts: text, then thinking.
+    /// Per body scanned, its nonempty rebuilt texts: text, then thinking.
     bodies: Vec<String>,
+    /// The views of the rebuilt texts (nested JSON, unescaped), kept apart from the views
+    /// above so their strings never sit between halves those join.
+    rebuilt_views: Vec<String>,
     /// Bytes visited, appended, and field names looked up or copied.
     work: usize,
     limit: usize,
@@ -146,6 +147,7 @@ impl Scan {
             block: None,
             member: None,
             bodies: Vec::new(),
+            rebuilt_views: Vec::new(),
             work: 0,
             limit,
             incomplete: false,
@@ -156,7 +158,8 @@ impl Scan {
     /// readers rebuild (D50 b): the `text` members of the `content` blocks of type `text`
     /// in order, as `MessagesResponse::text()` joins them, and the same for `thinking`, from
     /// every block that can be read, including a string the readable input ends inside.
-    pub(crate) fn text(&mut self, text: &str) -> Result<(), serde_json::Error> {
+    /// Repeated members follow the reader: the last `type` decides, the last member counts.
+    pub(crate) fn body(&mut self, text: &str) -> Result<(), serde_json::Error> {
         let result = self.parse(text, 0, 0, Role::Body);
         let member = self.member.take();
         if let (Err(e), Some(view), false) = (&result, member, self.incomplete) {
@@ -164,9 +167,19 @@ impl Scan {
         }
         self.end_block();
         for s in std::mem::take(&mut self.rebuilt) {
-            // The views of any decoded string: nested JSON and the unescaped copy.
-            self.views(&s, 0, 0).map_err(de::Error::custom)?;
+            if s.is_empty() {
+                continue;
+            }
+            // The views of any decoded string, in buffers of their own, on the same budget.
+            let mut own = Scan::new(self.limit.saturating_sub(self.work));
+            let views = own.views(&s, 0, 0);
+            self.work = self.work.saturating_add(own.work);
+            self.incomplete |= own.incomplete;
+            views.map_err(de::Error::custom)?;
             self.bodies.push(s);
+            let texts = [own.all, own.unescaped].into_iter().chain(own.by_field);
+            let texts = texts.chain(own.by_level.into_values());
+            self.rebuilt_views.extend(texts.filter(|t| !t.is_empty()));
         }
         result
     }
@@ -194,13 +207,21 @@ impl Scan {
         };
         let (before, tail) = (head.get(..quote), head.get(quote + 1..));
         let (before, tail) = (before.unwrap_or_default(), tail.unwrap_or_default());
-        if before.trim_end().ends_with(':') {
+        let trimmed = before.trim_end();
+        self.charge(before.len().saturating_sub(trimmed.len()))?;
+        if trimmed.ends_with(':') {
             self.charge(tail.len().saturating_mul(2))?;
-            if let Some(r) = self.rebuilt.get_mut(view) {
-                r.push_str(&unescape(tail));
-            }
+            self.set_member(view, &unescape(tail));
         }
         Ok(())
+    }
+
+    /// Make `s` the open block's `view` member (the last one wins, as in the reader).
+    fn set_member(&mut self, view: usize, s: &str) {
+        if let (Some(r), Some((marks, _))) = (self.rebuilt.get_mut(view), &self.block) {
+            r.truncate(marks.get(view).copied().unwrap_or_default());
+            r.push_str(s);
+        }
     }
 
     /// Close the open content block: drop what it added to a view its `type` did not name.
@@ -219,22 +240,16 @@ impl Scan {
         match (role, &mut self.block) {
             (Role::Type, Some((_, typed))) => {
                 for (typed, name) in typed.iter_mut().zip(VIEWS) {
-                    *typed |= s == name;
+                    *typed = s == name;
                 }
             }
             (Role::Member(view), _) => {
                 self.charge(s.len())?;
-                if let Some(r) = self.rebuilt.get_mut(view) {
-                    r.push_str(s);
-                }
+                self.set_member(view, s);
             }
             _ => {}
         }
         Ok(())
-    }
-
-    fn json(&mut self, text: &str, field: usize, depth: u8) -> Result<(), serde_json::Error> {
-        self.parse(text, field, depth, Role::Other)
     }
 
     fn parse(
@@ -297,7 +312,8 @@ impl Scan {
     fn views(&mut self, s: &str, field: usize, depth: u8) -> Result<(), &'static str> {
         // Not JSON (or partly): what was visited stays, which only adds to the check. A scan
         // stopped by a bound is not "not JSON": it stops the whole scan.
-        let decoded = depth < MAX_NESTED_JSON && self.json(s, field, depth + 1).is_ok();
+        let decoded =
+            depth < MAX_NESTED_JSON && self.parse(s, field, depth + 1, Role::Other).is_ok();
         if self.incomplete {
             return Err(INCOMPLETE);
         }
@@ -314,7 +330,12 @@ impl Scan {
     pub(crate) fn texts(&self) -> impl Iterator<Item = &str> {
         [self.all.as_str(), self.unescaped.as_str()]
             .into_iter()
-            .chain(self.bodies.iter().map(String::as_str))
+            .chain(
+                self.bodies
+                    .iter()
+                    .chain(&self.rebuilt_views)
+                    .map(String::as_str),
+            )
             .chain(
                 self.by_field
                     .iter()
@@ -457,8 +478,10 @@ impl<'de> Visitor<'de> for Strings<'_> {
                 },
                 _ => Role::Other,
             };
-            if let Role::Member(view) = role {
-                self.scan.member = Some(view);
+            match (role, &mut self.scan.block) {
+                (Role::Member(view), _) => self.scan.member = Some(view),
+                (Role::Type, Some((_, typed))) => *typed = [false; 2], // the last one decides
+                _ => {}
             }
             map.next_value_seed(Strings {
                 scan: &mut *self.scan,
