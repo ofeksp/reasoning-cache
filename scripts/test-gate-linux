@@ -156,6 +156,26 @@ check "argument: default level is linux" eval '[[ $rc == 0 && $last == *"PASS li
 (cd "$repo" && "$gate_linux" HEAD test) >"$out" 2>&1; rc=$? last="$(tail -n 1 "$out")"
 check "argument: explicit level passed to the gate" eval '[[ $rc == 0 && "$(cat "$fake/gate-level")" == test ]]'
 
+# The guest programs (quality/06, B7 (c)): files beside gate-linux that pass a syntax check (the
+# supervisor as the `perl -e` text it is sent as), read from there and never from the gated commit,
+# which here has no copy of them; missing or unreadable, the run fails before any limactl call.
+lib="$(dirname "$gate_linux")/lib" rc="" last="(syntax)"; : >"$out"
+check "guest programs: perl -c and bash -n pass" eval \
+  'perl -c -e "$(cat "$lib/gate-linux-supervisor.pl")" 2>/dev/null && bash -n "$lib/gate-linux-guest.sh"'
+check "guest programs: not in the gated commit" eval '! git -C "$repo" cat-file -e "$sha:scripts/lib"'
+check "guest programs: a commit without them is gated" run 0 "PASS fast $sha" GATE_LINUX_CHECKOUT='~/src/old'
+mkdir -p "$root/host"; cp "$gate_linux" "$root/host/"
+for f in gate-linux-supervisor.pl gate-linux-guest.sh; do
+  for how in missing unreadable; do
+    rm -rf "$root/host/lib" "$log"; cp -R "$lib" "$root/host/lib"
+    if [[ $how == missing ]]; then rm "$root/host/lib/$f"; else chmod 000 "$root/host/lib/$f"; fi
+    (cd "$repo" && "$root/host/gate-linux" HEAD fast) >"$out" 2>&1; rc=$? last="$(tail -n 1 "$out")"
+    check "guest programs: $how $f fails first, named" eval \
+      '[[ $rc == 1 && $last == *"FAIL fast $sha"*"setup failed"* && ! -e $log ]] && grep -q "read .*/$f" "$out"'
+    chmod 644 "$root/host/lib/$f" 2>/dev/null
+  done
+done
+
 mkdir -p "$home/src/other"; : >"$home/src/other/keep"
 check "checkout: non-empty unmarked dir refused" run 94 "FAIL fast" GATE_LINUX_CHECKOUT='~/src/other'
 check "checkout: refused dir untouched" test -f "$home/src/other/keep" -a ! -e "$home/src/other/.git"
