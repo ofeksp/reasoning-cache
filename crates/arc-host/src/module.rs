@@ -85,24 +85,38 @@ impl Footprint {
 }
 
 /// The [`Footprint`] of `component` (compiled from `wasm`): memories and tables from
-/// `wasmtime`, core instantiations counted in the binary (`wasmtime` does not expose them).
-///
-/// `None` when it cannot be counted exactly: a nested component (it may be instantiated any
-/// number of times), an imported core module, or a `canon lower` of a function the component
-/// lifts itself (`wasmtime` then adds a hidden adapter instance). [`CacheModule::compile`]
-/// rejects such components, so every compiled module has an exact footprint.
+/// `wasmtime`, core instantiations counted in the binary ([`counted_instances`]).
+/// [`CacheModule::compile`] rejects a component without one, so every compiled module has an
+/// exact footprint.
 fn footprint(component: &Component, wasm: &[u8]) -> Option<Footprint> {
+    let required = component.resources_required()?;
+    Some(Footprint {
+        instances: counted_instances(wasm)?,
+        memories: required.num_memories,
+        tables: required.num_tables,
+    })
+}
+
+/// The core instantiations in `wasm`, counted in the binary (`wasmtime` does not expose them).
+///
+/// `None` when they cannot be counted exactly: a nested component (it may be instantiated any
+/// number of times), an imported core module, or a `canon lower` of a function the component
+/// lifts itself (`wasmtime` then adds a hidden adapter instance, and wasmtime 50.0.3 panics on
+/// such an adapter between two memories, security round 2 L1). Pure wasmparser, so
+/// [`precheck`] runs it before compiling.
+fn counted_instances(wasm: &[u8]) -> Option<u32> {
     use wasmparser::{
         CanonicalFunction, ComponentAlias, ComponentExternalKind as Kind, ComponentInstance,
         ComponentTypeRef, Instance, Parser, Payload,
     };
-    let required = component.resources_required()?;
     let mut instances = 0u32;
     // Per component function and component instance: whether it is (or holds) a function
     // this component lifted, as opposed to an import.
     let (mut funcs, mut component_instances) = (Vec::<bool>::new(), Vec::<bool>::new());
     let lifted = |space: &[bool], i: u32| space.get(usize::try_from(i).ok()?).copied();
-    for payload in Parser::new(0).parse_all(wasm) {
+    let mut parser = Parser::new(0);
+    parser.set_features(engine_features());
+    for payload in parser.parse_all(wasm) {
         match payload.ok()? {
             Payload::ComponentSection { .. } => return None,
             Payload::InstanceSection(section) => {
@@ -182,11 +196,7 @@ fn footprint(component: &Component, wasm: &[u8]) -> Option<Footprint> {
             _ => {}
         }
     }
-    Some(Footprint {
-        instances,
-        memories: required.num_memories,
-        tables: required.num_tables,
-    })
+    Some(instances)
 }
 
 impl CacheModule {
@@ -201,7 +211,8 @@ impl CacheModule {
     /// version; otherwise this returns [`HostError::ForbiddenImport`] with the first offending
     /// name in sorted order. The only export must be `run: func() -> result<_, string>` (D26);
     /// otherwise [`HostError::BadExports`]. A component whose instantiation footprint the host
-    /// cannot count exactly (D29) is [`HostError::UncountableComponent`].
+    /// cannot count exactly (D29) is [`HostError::UncountableComponent`] (its binary part also
+    /// before native compilation).
     pub fn compile(engine: &HostEngine, wasm: &[u8]) -> Result<Self, HostError> {
         let max = engine.config().max_component_bytes;
         if wasm.len() > max {
@@ -284,7 +295,9 @@ fn bad_export_count(found: usize) -> HostError {
 /// when it translates the component. Then a core function body over `max_body` bytes is
 /// `FunctionTooLarge`, and the component's own (top-level) imports and exports give the same
 /// errors as the checks after compiling: the first forbidden import in sorted order, then an
-/// export set other than one `run` function. `run`'s full signature, and everything else, is
+/// export set other than one `run` function, then a component [`counted_instances`] cannot
+/// count (`UncountableComponent`; wasmtime can panic compiling one, security round 2 L1).
+/// `run`'s full signature, and everything else, is
 /// still checked after compiling.
 fn precheck(wasm: &[u8], max_body: usize) -> Result<(), HostError> {
     use wasmparser::{
@@ -355,10 +368,13 @@ fn precheck(wasm: &[u8], max_body: usize) -> Result<(), HostError> {
         });
     }
     match exports.as_slice() {
-        [("run", ComponentExternalKind::Func)] => Ok(()),
-        [("run", _)] => Err(bad_run()),
-        _ => Err(bad_export_count(exports.len())),
+        [("run", ComponentExternalKind::Func)] => {}
+        [("run", _)] => return Err(bad_run()),
+        _ => return Err(bad_export_count(exports.len())),
     }
+    counted_instances(wasm)
+        .map(drop)
+        .ok_or(HostError::UncountableComponent)
 }
 
 /// Every import of `component` outside the allowlist (or not an instance), sorted.

@@ -348,3 +348,27 @@ fn own_per_source_name_is_created_exclusively() {
     }
     assert_eq!(std::fs::read(upper.join("sentinel")).unwrap(), b"x");
 }
+
+/// reviewer-tests L-R2-3: only an existing entry is the typed "already exists" error; any other
+/// failure to create the per-source directory (here EACCES) stays an Io error naming it.
+#[test]
+fn per_source_create_failure_other_than_exists_is_io() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if rustix::process::geteuid().as_raw() == 0 {
+        return;
+    }
+    let s = setup();
+    build(&s, &source(1), &Recording::new(Outcome::Ok)).unwrap();
+    std::fs::set_permissions(&s.root, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let b = Recording::new(Outcome::Ok);
+    let r = build(&s, &source(1), &b);
+    std::fs::set_permissions(&s.root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    match r {
+        Err(HostError::Io { path, source: e }) => {
+            assert_eq!(path, digest_dir(&s.root, &source(1)));
+            assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        other => panic!("expected Io, got {other:?}"),
+    }
+    assert_eq!(b.seen.into_inner(), []);
+}

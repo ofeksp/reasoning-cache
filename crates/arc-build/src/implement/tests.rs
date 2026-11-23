@@ -1114,6 +1114,10 @@ fn classification_is_by_type() {
             HostError::ComponentTooLarge { size: 2, max: 1 },
             Stage::Component,
         ),
+        (
+            HostError::FunctionTooLarge { size: 2, max: 1 },
+            Stage::Component,
+        ),
     ];
     for (e, stage) in feedback_cases {
         let fb = host_feedback(e).unwrap();

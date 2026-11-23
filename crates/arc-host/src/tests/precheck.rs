@@ -346,3 +346,67 @@ fn function_body_over_the_cap_is_refused_without_compiling() {
         })
     ));
 }
+
+/// E4 / reviewer-tests L-R2-1: the cap is on the largest body, not the last one parsed (a
+/// 202-byte body followed by a 3-byte one is still refused).
+#[test]
+fn function_body_cap_uses_the_largest_not_the_last_body() {
+    let extra = format!("(core module (func {}) (func nop))", "nop ".repeat(200));
+    let wasm = lifted_run("(result (result (error string)))", "(result i32)", &extra);
+    let engine = crate::HostEngine::new(&HostConfig {
+        max_function_body_bytes: 201,
+        ..HostConfig::default()
+    })
+    .unwrap();
+    match CacheModule::compile(&engine, &wasm) {
+        Err(HostError::FunctionTooLarge { size, max }) => assert_eq!((size, max), (202, 201)),
+        other => panic!("expected FunctionTooLarge, got {other:?}"),
+    }
+    assert_eq!(compiles(&engine), 0, "compiled before the refusal");
+}
+
+/// Security round 2 L1 (reviewer-security proof of concept): a component that lifts a core function with
+/// one memory and lowers it into another instance with a second memory makes wasmtime 50.0.3
+/// generate a two-memory adapter and panic validating it (`translate/adapt.rs`). The precheck
+/// refuses such a `canon lower` of a function the component lifts itself as
+/// `UncountableComponent` before compiling; control: the same component without the lower
+/// passes the precheck and compiles.
+#[test]
+fn lowering_a_lifted_function_is_refused_before_compiling() {
+    let poc = |lower: bool| {
+        let fields = (0..20).fold(String::new(), |s, j| s + &format!(r#" (field "x{j}" u8)"#));
+        let lowered = if lower {
+            r#"(core func $l (canon lower (func $g) (memory (core memory $mi "mem"))))
+               (core module $B (import "m" "f" (func (param i32))))
+               (core instance $b (instantiate $B (with "m" (instance (export "f" (func $l))))))"#
+        } else {
+            ""
+        };
+        wat::parse_str(format!(
+            r#"(component
+                 (core module $A
+                   (memory (export "mem") 1)
+                   (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 8)
+                   (func (export "run"))
+                   (func (export "f") (param i32)))
+                 (core instance $a (instantiate $A))
+                 (core module $M (memory (export "mem") 1))
+                 (core instance $mi (instantiate $M))
+                 (func $run (canon lift (core func $a "run")))
+                 (type $r (record{fields}))
+                 (func $g (param "x" $r)
+                   (canon lift (core func $a "f") (memory (core memory $a "mem")) (realloc (core func $a "realloc"))))
+                 {lowered}
+                 (export "run" (func $run)))"#
+        ))
+        .unwrap()
+    };
+    let engine = engine();
+    assert!(matches!(
+        CacheModule::compile(&engine, &poc(true)),
+        Err(HostError::UncountableComponent)
+    ));
+    assert_eq!(compiles(&engine), 0, "compiled before the refusal");
+    let r = CacheModule::compile(&engine, &poc(false));
+    assert_eq!(compiles(&engine), 1, "control: compiled ({r:?})");
+}

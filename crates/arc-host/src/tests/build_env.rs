@@ -729,3 +729,42 @@ fn built_wasm_over_4_mib_is_refused_before_it_is_read() {
     let built = build_component_with(ECHO, &gate, &cache, &config, &SizedWasm(4 << 20)).unwrap();
     assert_eq!(built.bytes.len(), 4 << 20);
 }
+
+/// F1 / reviewer-tests L-R2-2: the error names the role of each value the cargo command
+/// carries (`--config`, `CARGO_HOME`, `RUSTC`, `PATH`, the work and target directories), and a
+/// control character in an environment key is refused too.
+#[test]
+fn check_command_names_every_role() {
+    use crate::function_build::check_command;
+    for (key, role) in [
+        ("CARGO_ENCODED_RUSTFLAGS", "work directory"),
+        ("CARGO_TARGET_DIR", "target directory"),
+        ("CARGO_BUILD_BUILD_DIR", "target directory"),
+        ("CARGO_HOME", "CARGO_HOME"),
+        ("RUSTC", "rustc"),
+        ("PATH", "PATH"),
+    ] {
+        let mut cmd = std::process::Command::new("/bin/cargo");
+        cmd.env(key, "a\u{1f}b");
+        match check_command(&cmd) {
+            Err(HostError::UnsafeBuildPath { which }) => assert_eq!(which, role, "{key}"),
+            other => panic!("{key}: got {other:?}"),
+        }
+    }
+    let mut cmd = std::process::Command::new("/bin/cargo");
+    cmd.arg("--config").arg("x\u{1f}");
+    match check_command(&cmd) {
+        Err(HostError::UnsafeBuildPath { which }) => {
+            assert_eq!(which, "cargo --config value (wasm linker)");
+        }
+        other => panic!("--config: got {other:?}"),
+    }
+    let mut cmd = std::process::Command::new("/bin/cargo");
+    cmd.env("A\u{1f}B", "clean");
+    assert!(matches!(
+        check_command(&cmd),
+        Err(HostError::UnsafeBuildPath {
+            which: "environment"
+        })
+    ));
+}
