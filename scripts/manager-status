@@ -2,7 +2,8 @@
 # Facts a manager needs at the start of a session or after a compaction, in one command
 # (docs/ORCHESTRATION.md, Manager; the /manager skill runs it first). It only gathers facts and
 # changes nothing: manager leases, open PRs against the lead assignments recorded in
-# docs/handoffs/manager.md, the next free decision number, gate slot holders, load and free disk.
+# docs/handoffs/manager.md, proposals waiting for triage (docs/proposals/), the next free decision
+# number, gate slot holders, load and free disk.
 #
 # Usage: scripts/manager-status [--track <t>]
 #   --track <t>  the track whose lease this session should hold (default `main`)
@@ -13,8 +14,9 @@
 # open, or an open PR no assignment covers.
 #
 # Exit codes: 0 printed (with or without `check:` lines); 1 gh could not list PRs; 64 usage.
-# Test knobs: MANAGER_STATUS_HANDOFF (handoff file), MANAGER_STATUS_NEXT_DECISION (command run
-# instead of scripts/next-decision, which fetches and calls gh).
+# Test knobs: MANAGER_STATUS_HANDOFF (handoff file), MANAGER_STATUS_PROPOSALS (proposals dir),
+# MANAGER_STATUS_NEXT_DECISION (command run instead of scripts/next-decision, which fetches and
+# calls gh).
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -30,6 +32,7 @@ done
 
 root="$(git rev-parse --show-toplevel)"
 handoff="${MANAGER_STATUS_HANDOFF:-$root/docs/handoffs/manager.md}"
+proposals="${MANAGER_STATUS_PROPOSALS:-$root/docs/proposals}"
 base="${XDG_CACHE_HOME:-}"
 [[ "$base" == /* ]] || base="$HOME/.cache"
 
@@ -87,6 +90,20 @@ for i in ${open_nums[@]+"${!open_nums[@]}"}; do
   for b in ${assigned_branches[@]+"${assigned_branches[@]}"}; do [[ "$b" == "${open_branches[$i]}" ]] && covered=1; done
   [[ -n "$covered" ]] || echo "check: open PR #$o has no lead assignment (another session's, or a lost lead?)"
 done
+
+echo "-- proposals ($proposals)"
+any=""
+for f in "$proposals"/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-*.md; do
+  [[ -e "$f" ]] || continue
+  status="$(sed -n 's/^\*\*Status:\*\* *//p' "$f" | head -n 1)"
+  case "$status" in
+    proposed*) echo "check: proposal $(basename "$f") awaits triage"; any=1 ;;
+    needs-user*) echo "   $(basename "$f"): $status"; any=1 ;;
+    accepted* | declined* | done*) ;;
+    *) echo "check: proposal $(basename "$f") has no valid **Status:** line"; any=1 ;;
+  esac
+done
+[[ -n "$any" ]] || echo "   none open"
 
 echo "-- decisions"
 nd="${MANAGER_STATUS_NEXT_DECISION:-$here/next-decision}"

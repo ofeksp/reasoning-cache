@@ -6,6 +6,7 @@ into other files; point here.
 
 ```
 user
+ ├─ discussion sessions   any number of app sessions: talk ideas through, hand them over as docs/proposals/
  └─ manager      main Claude Code session: owns PLAN.md, approves and merges, reports each milestone
      └─ lead     background subagent (`lead`), one per slice, own worktree
          ├─ implementer   foreground nested subagent, own worktree
@@ -298,6 +299,26 @@ to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; i
   compaction (the user keeps the manager under ~40% context, which the manager can't see, so it
   checkpoints often rather than waiting to be asked), makes sure nothing lives only in its conversation, and once that is on `main`
   ends its message with "Safe to compact." After a compact it runs `/manager` again first.
+
+## Discussion sessions
+Every session that holds no manager lease and was not spawned as a lead, implementer or reviewer.
+Any number may run; they only read, so they cost little machine time. Their rules are in
+`CLAUDE.md` (Sessions that aren't the manager).
+- **Handoff is a file.** An idea the user wants built becomes `docs/proposals/<date>-<slug>.md`
+  (`docs/proposals/README.md`: format, statuses), written with `/propose`
+  (`.claude/skills/propose/`), merged by the writing session through `merge-pr` (gate `docs`,
+  standing approval), then announced to the manager in one short message (the lease record names
+  the manager's app session). `[none]`
+- **The user's decisions are quoted, not summarised.** The proposal lists them with dates. A
+  proposal is not the user's approval for anything reserved to the user: the manager confirms
+  those with the user directly.
+- **The manager triages** proposals at its start and at each checkpoint (`scripts/manager-status`
+  lists `proposed` ones; `[script]`): accept (a `PLAN.md` row or slice, and the status line names
+  it), `needs-user` (parked in `docs/owner-questions.md` with what is needed), or decline with the
+  reason. It sets the status in its `PLAN.md` PR. An accepted proposal is input to the lead's
+  spec, not the spec.
+- A discussion session changes code or rules only when the user asks it to in that session; the
+  change then goes through a PR the manager approves like any other.
 
 ## Milestone end (the manager)
 After the milestone's last slice merges:

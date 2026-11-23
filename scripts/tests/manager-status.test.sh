@@ -5,9 +5,17 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 script="$here/../manager-status"
-bin="$(mktemp -d)"; export STUB_DIR XDG_CACHE_HOME MANAGER_STATUS_HANDOFF MANAGER_STATUS_NEXT_DECISION
+bin="$(mktemp -d)"; export STUB_DIR XDG_CACHE_HOME MANAGER_STATUS_HANDOFF MANAGER_STATUS_NEXT_DECISION MANAGER_STATUS_PROPOSALS
 STUB_DIR="$(mktemp -d)"; XDG_CACHE_HOME="$(mktemp -d)"
 MANAGER_STATUS_HANDOFF="$STUB_DIR/manager.md"; MANAGER_STATUS_NEXT_DECISION="$bin/next-decision"
+MANAGER_STATUS_PROPOSALS="$STUB_DIR/proposals"; mkdir -p "$MANAGER_STATUS_PROPOSALS"
+prop() { printf '# Proposal: x\n\n**Status:** %s\n' "$2" >"$MANAGER_STATUS_PROPOSALS/$1"; }
+prop 2026-11-23-new-idea.md proposed
+prop 2026-11-22-old.md "accepted (PLAN row M5/02)"
+prop 2026-11-21-ask.md "needs-user: spends API money"
+prop 2026-11-20-gone.md "declined: duplicate"
+prop 2026-11-19-broken.md "maybe"
+prop TEMPLATE.md proposed
 sleeper=""
 cleanup() { [[ -z "$sleeper" ]] || { kill "$sleeper" 2>/dev/null; wait "$sleeper" 2>/dev/null; } || true
   rm -rf "$bin" "$STUB_DIR" "$XDG_CACHE_HOME"; }
@@ -47,6 +55,12 @@ hasnt "paragraph ends at the blank line" "outside=pr:99"
 hasnt "template text ignored" "label=pr:<n>"
 has "watch-leads args" "watch-leads args: q01=pr:7@1700000000 q02=pr:8@1700000000 q03=branch:quality/03@1700000001"
 has "next decision" "next free: D60"
+has "proposed one awaits triage" "check: proposal 2026-11-23-new-idea.md awaits triage"
+has "needs-user shown" "2026-11-21-ask.md: needs-user: spends API money"
+hasnt "accepted one hidden" "2026-11-22-old.md"
+hasnt "declined one hidden" "2026-11-20-gone.md"
+has "bad status flagged" "check: proposal 2026-11-19-broken.md has no valid"
+hasnt "template ignored" "TEMPLATE.md"
 has "no leases" "no manager leases"
 has "slots free" "all free"
 hasnt "no session check outside a session" "this session"
@@ -71,11 +85,13 @@ has "--track is checked" "check: track quality: nobody holds the lease"
 
 printf '#!/usr/bin/env bash\necho "boom" >&2; exit 2\n' >"$bin/next-decision"
 echo "no assignments here" >"$MANAGER_STATUS_HANDOFF"
+rm -f "$MANAGER_STATUS_PROPOSALS"/*
 echo '[]' >"$STUB_DIR/prs.json"
 run
 has "next-decision failure flagged" "check: next-decision failed: boom"
 has "no open PRs" "   none"
 has "no assignments" "none recorded"
+has "no open proposals" "none open"
 touch "$STUB_DIR/fail"
 run
 [[ "$got" == 1 ]] && echo "ok   gh failure -> exit 1" || { echo "FAIL gh failure exit $got"; fail=1; }

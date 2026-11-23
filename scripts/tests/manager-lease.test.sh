@@ -13,6 +13,7 @@ cleanup() {
 }
 trap cleanup EXIT
 lease="$XDG_CACHE_HOME/reasoning-cache/manager-leases/main.lease"
+unset CLAUDE_CODE_HOST_SESSION_ID
 fail=0
 
 session() { sleep 600 & pids+=("$!"); last_pid=$!; } # starts a fake session process
@@ -29,7 +30,12 @@ session; a=$last_pid
 session; b=$last_pid
 
 as A "$a" check;                    expect "check before acquire -> nobody holds" 5 "nobody holds"
+export CLAUDE_CODE_HOST_SESSION_ID=local_appA
 TZ=America/New_York LC_ALL=C as A "$a" acquire; expect "first acquire" 0 "acquired"
+unset CLAUDE_CODE_HOST_SESSION_ID
+grep -q "^app_session=local_appA$" "$lease" && echo "ok   lease records the app session id" ||
+  { echo "FAIL app session id"; fail=1; }
+as B "$b" check;                    expect "holder shown with its app session" 4 "session A (app session local_appA)"
 grep -q "^session=A$" "$lease" && grep -q "^pid=$a$" "$lease" && echo "ok   lease records the holder" ||
   { echo "FAIL lease record"; cat "$lease"; fail=1; }
 as A "$a" acquire;                  expect "same session re-acquires" 0 "already held"
