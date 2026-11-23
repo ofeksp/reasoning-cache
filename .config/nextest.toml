@@ -16,6 +16,12 @@
 # alone, 10–13 s with one `yes` per CPU at load average 93–107.)
 # As below: 195–227 s warm (3 runs), 201 s cold; the `function-build` chain (150 s) is the
 # critical path.
+# tooling/03 (12-core Mac, `scripts/gate test`, whole workspace, non-e2e, 6 test threads): before,
+# 438 s warm / 567 s cold, nearly all Cranelift compiling guest components at opt-level 0. With the
+# Wasm compiler stack optimised in the dev/test profile (root `Cargo.toml`, B2), each gsm8k
+# source built once per `e2e_gsm8k` run, and arc-build's memoised test builds in one warm target
+# (B3): 218 s cold (load 7, 289 s without the arc-build change); the e2e and A1-A3 numbers are in
+# PR #113.
 [test-groups]
 # `tests::function` builds and the replayed `e2e_gsm8k` binary share `target/guests-fn-work`
 # (one host `CARGO_HOME` path, so cargo stays warm) and `target/guests-fn`; D35's work- and

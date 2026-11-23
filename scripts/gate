@@ -2,7 +2,8 @@
 # Deterministic quality gates. Levels are cumulative:
 #
 #   fast  formatting, clippy (-D warnings), unused deps            ~seconds   pre-commit, any agent, any time
-#   test  fast + unit/integration tests + doctests (no network)    ~10 min    pre-push, implementer done, task done
+#   test  fast + unit/integration tests + doctests (no network)    ~5-7 min   pre-push, implementer done, task done
+#         + script tests (scripts/lib/script-pool.sh: bounded pool, own process groups)
 #   full  test + e2e (replayed LLM fixtures) + cargo-deny + secret
 #         scan of full history + release build                     ~minutes   CI, before merge
 #   docs  secret scan of full history only                       ~seconds   CI for PRs that touch only docs

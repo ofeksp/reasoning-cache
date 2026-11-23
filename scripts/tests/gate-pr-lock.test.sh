@@ -196,6 +196,12 @@ set +e; (exec "$gate_pr" 7 test) >"$t/e.out" 2>&1; re=$?; set -e
 set +e; (exec env GATE_PR_TARGET_DIR="$t3" "$gate_pr" 7 test) >"$t/f.out" 2>&1; rf=$?; set -e
 [[ $re == 0 && $rf == 0 ]] && grep -q PASS "$t/f.out" && [[ ! -e "$t3/gate-stamp" ]] &&
   ok "gate-pr writes no pass stamp in the shared target" || bad "A3: exits $re/$rf, $(ls -R "$t3" 2>&1 | head -5)" "$t/f.out"
+# tooling/03 B1: the comment carries the gate's phase summary (the block after "Phase times").
+body="$(awk '/^\*\*gate-pr:\*\*/ { f = 1 } f' "$t/e.out")"
+summary="$(awk '/Phase times/ { f = 1 } f' <<<"$body")"
+grep -q "phase times, slowest first (total" <<<"$summary" && grep -Eq "^  [0-9]+\.[0-9]s  tests \(excluding e2e\)" <<<"$summary" &&
+  grep -Eq "^  [0-9]+\.[0-9]s  rustfmt" <<<"$summary" && ok "B1: the gate-pr comment includes the phase summary" ||
+  bad "B1: no phase summary in the comment" "$t/e.out"
 
 # --- A gate that found no free slot is reported as busy, not as a failure of the head.
 mkdir -p "$XDG_CACHE_HOME/reasoning-cache/gate-slots"

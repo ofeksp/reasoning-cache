@@ -84,12 +84,26 @@ now="$(gh pr view "$n" --json headRefOid --jq .headRefOid)"
 moved=""
 [[ "$now" == "$head" ]] || moved=$'\n\n'"**The PR head moved to \`$now\` during the run: this result is for \`$head\` only.**"
 
+# The gate's phase summary (slice tooling/03, B1): its last "phase times" block, up to the failed
+# phase on a failure.
+phases="$(sed $'s/\x1b\\[[0-9;]*m//g' "$log" | awk '
+  /^\[gate:[a-z]+\] phase times/ { buf = $0; on = 1; next }
+  on && /^  [0-9]/ { buf = buf "\n" $0; next }
+  { on = 0 }
+  END { print buf }' | tr '`' "'")"
+
 body="$(cat <<EOF
 **gate-pr:** \`scripts/gate $level\` **$result** on head \`$head\`
 
 - Host: $(uname -sm), $(rustc -V), clean worktree at the exact head
 - Local log: \`$log\`
 - Duration: about $mins min$moved
+
+Phase times:
+
+\`\`\`
+${phases:-(none recorded)}
+\`\`\`
 
 <details><summary>Last 25 lines of the log</summary>
 
