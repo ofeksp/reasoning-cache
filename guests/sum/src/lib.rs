@@ -3,9 +3,7 @@
 use arc_guest::Value;
 
 fn number(query: &str) -> Result<i64, String> {
-    let entry = arc_guest::load(query)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("nothing matches {query:?}"))?;
+    let entry = arc_guest::load(query)?.ok_or_else(|| format!("nothing matches {query:?}"))?;
     entry
         .value
         .as_i64()
@@ -15,8 +13,8 @@ fn number(query: &str) -> Result<i64, String> {
 /// The semantic function.
 pub fn run() -> Result<(), String> {
     let sum = number("the first number")? + number("the second number")?;
-    arc_guest::store("the sum of the numbers", &Value::from(sum)).map_err(|e| e.to_string())?;
-    arc_guest::narrate(&format!("added the two numbers: {sum}")).map_err(|e| e.to_string())
+    arc_guest::store("the sum of the numbers", &Value::from(sum))?;
+    arc_guest::narrate(&format!("added the two numbers: {sum}")).map_err(String::from)
 }
 
 arc_guest::export_function!(run);

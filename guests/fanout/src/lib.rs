@@ -15,7 +15,7 @@ pub fn run() -> Result<(), String> {
         }
         done += 1;
     };
-    arc_guest::narrate(&format!("{done} calls, then {refusal}")).map_err(|e| e.to_string())
+    arc_guest::narrate(&format!("{done} calls, then {refusal}")).map_err(String::from)
 }
 
 arc_guest::export_function!(run);

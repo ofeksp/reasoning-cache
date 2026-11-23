@@ -11,31 +11,29 @@ fn err(e: impl ToString) -> String {
 
 /// The semantic function.
 pub fn run() -> Result<(), String> {
-    arc_guest::narrate("calling the doubler").map_err(err)?;
+    arc_guest::narrate("calling the doubler")?;
     let payload: Value = r#"{"the number": 7}"#.parse().map_err(err)?;
-    let outputs = arc_guest::call("double a number", &payload).map_err(err)?;
+    let outputs = arc_guest::call("double a number", &payload)?;
     let hit = outputs
         .load("doubled")
         .map_err(err)?
         .ok_or("the outputs have nothing like 'doubled'")?;
     let value: Value = hit.value.parse().map_err(err)?;
-    arc_guest::store("the result", &value).map_err(err)?;
+    arc_guest::store("the result", &value)?;
     let exact = match outputs.get("the doubled number").map_err(err)? {
         Some(text) => text.parse().map_err(err)?,
         None => Value::Null,
     };
     let all: Value = outputs.to_json().map_err(err)?.parse().map_err(err)?;
-    let visible = arc_guest::load("the doubled number")
-        .map_err(err)?
-        .is_some();
+    let visible = arc_guest::load("the doubled number")?.is_some();
     let saw = Value::Array(vec![
         Value::from(hit.description),
         exact,
         all,
         Value::from(visible),
     ]);
-    arc_guest::store("what the caller saw", &saw).map_err(err)?;
-    arc_guest::narrate("done").map_err(err)
+    arc_guest::store("what the caller saw", &saw)?;
+    arc_guest::narrate("done").map_err(String::from)
 }
 
 arc_guest::export_function!(run);

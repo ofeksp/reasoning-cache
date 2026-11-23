@@ -33,13 +33,12 @@ fn flood(mut f: impl FnMut(u64) -> Result<(), arc_guest::HostError>) -> (u64, &'
 }
 
 fn report(what: &str, (accepted, refusal): (u64, &str)) -> Result<(), String> {
-    arc_guest::narrate(&format!("{what}: {accepted} then {refusal}")).map_err(|e| e.to_string())
+    arc_guest::narrate(&format!("{what}: {accepted} then {refusal}")).map_err(String::from)
 }
 
 /// The semantic function.
 pub fn run() -> Result<(), String> {
-    let mode = arc_guest::load("the flood mode")
-        .map_err(|e| e.to_string())?
+    let mode = arc_guest::load("the flood mode")?
         .ok_or("no flood mode")?
         .value;
     let mib = format!("\"{}\"", "x".repeat(1024 * 1024 - 2));

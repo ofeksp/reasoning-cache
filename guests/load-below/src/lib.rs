@@ -5,11 +5,9 @@ use arc_guest::Value;
 
 /// The semantic function.
 pub fn run() -> Result<(), String> {
-    let entry = arc_guest::load("the secret in the root layer")
-        .map_err(|e| e.to_string())?
-        .ok_or("nothing found below")?;
-    arc_guest::store("the copied secret", &entry.value).map_err(|e| e.to_string())?;
-    arc_guest::store("a scratch note", &Value::from("scratch")).map_err(|e| e.to_string())
+    let entry = arc_guest::load("the secret in the root layer")?.ok_or("nothing found below")?;
+    arc_guest::store("the copied secret", &entry.value)?;
+    arc_guest::store("a scratch note", &Value::from("scratch")).map_err(String::from)
 }
 
 arc_guest::export_function!(run);

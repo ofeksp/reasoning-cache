@@ -17,7 +17,7 @@ fn attempt(description: &str, json: &str) -> Result<(), String> {
         Ok(()) => "accepted",
         Err(e) => kind(&arc_guest::Error::Host(e)),
     };
-    arc_guest::narrate(&format!("{description}: {text}")).map_err(|e| e.to_string())
+    arc_guest::narrate(&format!("{description}: {text}")).map_err(String::from)
 }
 
 /// The semantic function.
@@ -26,7 +26,7 @@ pub fn run() -> Result<(), String> {
     attempt("deep", &deep)?;
     let big = format!("\"{}\"", "x".repeat(2 * 1024 * 1024));
     attempt("big", &big)?;
-    arc_guest::store("still running", &arc_guest::Value::from(true)).map_err(|e| e.to_string())
+    arc_guest::store("still running", &arc_guest::Value::from(true)).map_err(String::from)
 }
 
 arc_guest::export_function!(run);

@@ -85,15 +85,12 @@ fn step(op: &Value) -> Result<Value, String> {
 }
 
 fn record(key: &str, outcome: &Value) -> Result<(), String> {
-    arc_guest::store(key, outcome).map_err(|e| e.to_string())
+    arc_guest::store(key, outcome).map_err(String::from)
 }
 
 /// The semantic function.
 pub fn run() -> Result<(), String> {
-    let script = arc_guest::load("the script")
-        .map_err(|e| e.to_string())?
-        .ok_or("no script")?
-        .value;
+    let script = arc_guest::load("the script")?.ok_or("no script")?.value;
     let ops = script.as_array().ok_or("the script is not an array")?;
     for (k, op) in ops.iter().enumerate() {
         if let Some([n, inner]) = op
