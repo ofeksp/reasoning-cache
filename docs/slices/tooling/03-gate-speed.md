@@ -7,8 +7,8 @@ code in `crates/*/tests` and `#[cfg(test)]` helpers; no production code); paper 
 no; sandbox, generated code, network, secrets, money or `unsafe`: no (guest builds in tests keep
 the production `BuildOptions` and sandbox)
 **Reviewers:** tests, rust (Rust test code and script quality), codex
-**Size:** about 300 lines (scripts ~170, Rust test helpers ~70, config ~40), excluding tests of the
-scripts and docs
+**Size:** about 400 lines (scripts ~250, Rust test helpers ~100, config ~50), excluding tests of
+the scripts and docs. If it grows past ~450, B6-B8 (script pool and leaks) move to a slice 03b.
 
 **One-way door:** no. What the merge gate proves is unchanged; every change that would weaken it
 is an open decision for the owner (O1-O3 below) and out of scope until decided.
@@ -86,8 +86,8 @@ Where the time goes:
   because `-p arc-host` without features resolves different features of shared dependencies
   (hashbrown, indexmap, serde_json, ...), not because of wasmtime's own features.
   `cargo test --workspace --doc --features arc-embed/onnx` resolves the `--all-features` graph
-  minus `arc-host/test-support` and ran in 5 s warm, 6 s cold, without a rebuild (whether it still
-  proves D26 is criterion B5).
+  minus `arc-host/test-support` and ran in 5 s warm, 6 s cold, without a rebuild, but a `--workspace`
+  doctest is the variant tooling/02 tried and reverted (item 6), so the extra build stays.
 
 ## Ranked improvements
 Savings are estimates from the measurements above, for a cold merge gate unless stated.
@@ -97,27 +97,32 @@ Savings are estimates from the measurements above, for a cold merge gate unless 
 | 1 | Optimise the Wasm compiler stack in the dev/test profile (B2) | measured: nextest −287 s warm / −310 s cold, e2e −30 to −36 s; costs +16 s compile when cold | low: dependency code only; workspace crates keep opt-level 0 and debug assertions | none |
 | 2 | Script tests concurrently in a bounded pool, the A14 reruns included (B6) | ~250-280 s (378 → ~100-130) | medium: timing assertions in the script tests under load | none (A14 still reruns every test) |
 | 3 | Build each gsm8k fixture source once per run in `e2e_gsm8k` (B3) | ~120-150 s | low | none if the real build path and options stay |
-| 4 | arc-build test builds share their warm dependency target (B3) | cold: tens of seconds; warm: none | low | none if the per-source default stays covered |
+| 4 | arc-build test builds stop compiling their dependencies from scratch on every memo miss (B3) | cold: unmeasured (store tests ~22 s each cold after #1, mostly such builds); warm: none | medium: a shared warm target brings back the D35 target-lock queue for tests that now build in parallel (watchdog) | none if the per-source default stays covered |
 | 5 | Narrow the serial `function-build` group to what needs it (B4) | measured warm 26 s after #1; cold unknown | medium: lock waits counted in the watchdog when cold | none |
-| 6 | D26 check without a second wasmtime build (B5) | ~15 s cold, ~0 warm; one fewer wasmtime copy on disk | low | none if the check still fails on a mutation |
+| 6 | D26 check without a second wasmtime build | ~15 s cold, ~0 warm | **drops the guard**: tried and reverted in tooling/02 (B8; `scripts/tests/gate-doc-features.test.sh`): any `--workspace` doctest unifies features, so a member that enables `arc-host/test-support` makes the `compile_fail` doctest vanish while the gate stays green | **not in this slice** (too little gain) |
 | 7 | Kill each script test's process group; stubs end on their own (B7) | no time; stops CPU burn and confusing `ps` | low | none |
 | 8 | Per-phase timings in every gate run and in the gate-pr comment (B1) | none directly; keeps the numbers visible | none | none |
-| - | Duplicate pre-push `test` + merge `full` on the same tree | ~5 min per merge after #1-#6 | **changes guarantees** | open decision O1 |
-| - | Shared dependency cache (sccache / prebuilt deps target) for cold merge gates | ~1-2 min per merge after #1-#6 (cold compile is ~3 min of the gate) | **re-opens cross-PR contamination** | open decision O2 |
+| - | Duplicate pre-push `test` + merge `full` on the same tree | ~5 min per merge after this slice | **changes guarantees** | open decision O1 |
+| - | Shared dependency cache (sccache / prebuilt deps target) for cold merge gates | ~1-2 min per merge after this slice (cold compile is ~3 min of the gate) | **re-opens cross-PR contamination** | open decision O2 |
 | - | Narrow git-env-isolation to a static check + one representative | CPU only once #2 runs it in parallel | changes A14's guarantee | open decision O3 |
 | - | Not worth it now: lld/mold (macOS `ld` is not on the critical path), `split-debuginfo` (macOS dev default already unpacked; debug is line-tables only), codegen-units, gitleaks/cargo-deny (3.5 s together), nextest thread re-tuning (revisit after #1-#5), wasmtime `parallel-compilation` (adds rayon to the runtime; measure after #1 if needed), reusing compiled modules in `tests::dispatch` (31 s of test time left after #1) | | | |
 
-Expected after #1-#8: cold `gate full` about 9-10 min (clippy ×3 ~70 s, test build ~60 s, nextest
-~180 s, doctests ~5 s, script tests ~120 s, e2e ~80 s, release ~65 s, rest ~10 s); warm `gate test`
+Expected after #1-#5, #7, #8: cold `gate full` about 9-10 min (clippy ×3 ~70 s, test build ~60 s, nextest
+~180 s, doctests ~20 s, script tests ~120 s, e2e ~80-110 s, release ~65 s, rest ~10 s); warm `gate test`
 about 5 min. A merge about 15 min instead of 37.
 
 ## Acceptance criteria
 Scripts run on macOS bash 3.2 and Linux bash 5 (as slices 01/02). The set of tests, doctests,
 script tests (in both their normal and A14 modes) and checks that `gate test` and `gate full` run
-stays the same; nothing is skipped, ignored or moved to `live`.
+stays the same; nothing is skipped, ignored or moved to `live`. The PR shows this: the
+`cargo nextest list` test ids (e2e and non-e2e), the doctest commands, and the script-test cases
+(path and mode, normal or A14) before and after are identical.
 
 **Speed** (measured by the implementer on this Mac with `GATE_SLOTS=2`, the default caps, and the
-load average recorded; before/after per phase in the PR, from B1's output; at least two runs each)
+load average recorded; before/after per phase in the PR, from B1's output; the median of at least
+three runs each, none of them with a load average above 12 at start. The targets are estimates from
+the measurements above: if one is missed with every behaviour criterion met, the implementer
+reports the numbers and the lead decides, rather than adding scope)
 - [ ] A1. A cold `scripts/gate-pr <n> full` (fresh target, as `merge-pr` runs it after #111) takes
   at most 12 min (before: 23 min measured, 21-22 min in gate-pr comments).
 - [ ] A2. `scripts/gate test` in a worktree that already passed it, after a one-line change to a
@@ -131,26 +136,35 @@ load average recorded; before/after per phase in the PR, from B1's output; at le
   print it too, up to the failed phase.
 - [ ] B2. In the dev/test profile, the Wasm compiler stack that compiles guest components in tests
   (wasmtime and Cranelift with the crates they compile through) is built optimised; workspace crates
-  keep opt-level 0 with debug assertions and overflow checks. The release profile is unchanged.
+  keep opt-level 0 with debug assertions and overflow checks. The release profile is unchanged. A
+  check in the gate (or a script test) fails when `Cargo.lock` contains a Cranelift/wasmtime
+  compiler crate the optimised set does not cover, so a wasmtime bump cannot silently drop it. No
+  test expectation changes because of the profile (the PR lists any test asserting on time, stack,
+  fuel or CPU limits and shows it passing).
 - [ ] B3. Guest builds that tests repeat are shared without changing what is built:
-  - `e2e_gsm8k` builds each of its gsm8k sources at most once per nextest run, through the real
+  - `e2e_gsm8k` builds each of its gsm8k sources at most once per gate run (one nextest
+    invocation; tests run in separate processes, so the mechanism decides how a "run" is
+    identified, e.g. like arc-host's per-run fixture marker), through the real
     build path with the production `BuildOptions`, and every test still gets its own executor,
     registry and caller. A shared result that is missing, partial or does not match its source is
     rebuilt or fails the test by name; it is never used.
-  - arc-build's test build helper shares one warm dependency target, as its comment says.
+  - arc-build's test build helper no longer compiles the guest dependencies from scratch on every
+    memo miss, as its comment intends. Kept only if a cold `gate test` shows the non-e2e nextest
+    phase shorter and no watchdog kill (the D35 target lock serialises builds into one target).
   - The production default of building each source in its own target stays covered by at least one
     test (named in the PR).
-- [ ] B4. A test stays in a serial nextest group only if it needs it (named reason in
-  `.config/nextest.toml`); every arc-build/arc-host test keeps a watchdog. A cold `gate test`
-  (fresh `target/`) passes three times in a row with no watchdog kill, with another gate holding the
-  other slot during at least one of them.
-- [ ] B5. The D26 property is still checked by the gate: if `arc-host` exported `FakePrimitives`
-  **or** `PrimitiveCall` without its `test-support` feature, `gate test` fails (both shown by
-  mutation in the PR). The check no longer code-generates a second debug copy of wasmtime/Cranelift.
+- [ ] B4. Optional, only if measured worth it after B2/B3: a test stays in a serial nextest group
+  only if it needs it (named reason in `.config/nextest.toml`); every arc-build/arc-host test keeps
+  a watchdog. Evidence: five cold `gate test` runs (fresh `target/`) with no watchdog kill, another
+  gate holding the other slot during at least two of them, and the cold nextest phase shorter than
+  without the change.
+- [ ] B5. The featureless `cargo test -p arc-host --doc` (D26) stays as it is (item 6: dropping
+  it was tried and reverted in tooling/02).
 - [ ] B6. Script tests (`scripts/tests/*.test.sh`, `.claude/hooks/*.test.sh`, and the A14 reruns of
   git-env-isolation) run concurrently, at most a bounded number at once (derived from the slot's job
   cap, at least 1; CI gets a fixed default), long tests started first. A failing test makes the
-  phase fail, naming the test and pointing to its output; the others' output is not printed. A
+  phase fail, naming the test and pointing to its output; the others' output is not printed. Each
+  A14 rerun case (one per script test) is its own job in the same pool, not a nested pool. A
   killed gate (slot holder dead) starts no new script test. Each test still runs with the GIT_DIR
   family unset, and A14's guarantees (its two control cases, the sentinel checks, `scripts/test-
   gate-linux` included) are unchanged.
@@ -159,10 +173,11 @@ load average recorded; before/after per phase in the PR, from B1's output; at le
   that left processes behind on a pass fails, naming them. Every stub or fixture that waits for a
   release file (gate-slots, gate-pr-lock, clean-targets `sleepy`, test-gate-linux, merge-pr-cleanup's
   cwd holder) also ends by itself when its test directory is gone or after a deadline, so a
-  `kill -9` of the whole gate leaks nothing that runs forever. Shown by a test with a deliberately
-  leaky child.
+  `kill -9` of the whole gate leaks nothing that runs forever: within that deadline (seconds, not
+  minutes) no process of the test is left. Shown by a test with a deliberately leaky child.
 - [ ] B8. The script tests' timing assertions hold under the parallel run: `gate test` passes
-  three times in a row with another gate holding the other slot (B4's runs count).
+  five times in a row, at least two of them with another gate holding the other slot (A1-A3's and
+  B4's runs count).
 - [ ] B9. `docs/ORCHESTRATION.md` (the "about 10 min" figures, the B8-not-achieved note under
   Build folders) and the measurement comments in `.config/nextest.toml` state the new numbers.
 
@@ -180,13 +195,14 @@ n/a
 ## Tests to add first
 - `scripts/tests/gate-script-pool.test.sh` (or in an existing gate test): a failing fake script test
   fails the phase and names it; the pool never exceeds its bound; a leaky fake test is caught and
-  leaves no process (`pgrep -g` empty), also after `kill -9` of the gate; a dead slot holder starts
-  no new test.
+  leaves no process (`pgrep -g` empty at once after a normal end; within the stub deadline after
+  `kill -9` of the gate); a dead slot holder starts no new test.
 - Phase-timing output (B1): a fake gate run prints a duration for each phase and the summary,
   also on failure.
 - `e2e_gsm8k` shared fixture: three builds in a fresh run however many tests run; a partial or
   mismatching record is rebuilt or fails by name (B3).
-- D26 mutations (B5) and the per-source build default (B3) shown in the PR, mutation-confirmed.
+- The per-source build default (B3) and the compiler-crate coverage check (B2) shown in the PR,
+  mutation-confirmed.
 - git-env-isolation still catches its two control cases when run through the pool.
 
 ## Platform-specific tests
@@ -226,6 +242,7 @@ n/a
   compiled modules in `tests::dispatch`, the slow `source_gate` nesting test (10 s, a binary search
   would do): candidates for a later slice if A1-A3 are missed.
 - `merge-pr`'s cold default itself (PR #111).
+- The D26 check (item 6, B5): unchanged.
 
 ## Alternatives considered
 Not a one-way-door slice, but the duplicate-run and cache questions touch what the merge gate
@@ -243,4 +260,14 @@ plus merge (A1 and A2 are set per run instead, since slot waits make an end-to-e
 unguaranteeable).
 
 ## Spec review
-Pending.
+`reviewer-spec` on `cb369a5dcf5e123b8177eaf99660f47d00157a76`:
+https://github.com/ofeksp/reasoning-cache/pull/113#issuecomment-7097453699 (0 blocker, 4 major,
+8 minor; the measurement table checked consistent). Changed: B5 no longer replaces the
+featureless D26 doctest (M1: tooling/02 reverted exactly that; item 6 dropped); the unchanged-set
+invariant now needs before/after test ids, doctest commands and script cases in the PR (M2); A14
+reruns are jobs of the same pool and A3 is stated as an estimate with the lead deciding on a miss
+(M3); B3's arc-build bullet is kept only if cold nextest improves without watchdog kills, its D35
+lock risk named in item 4 (M4); B2 gains a compiler-crate coverage check and a no-expectation-change
+rule (m1, m2); speed runs are a median of three below a load cap (m3); e2e estimate widened (m4);
+B3 says what "per run" means (m5); B7's no-leftover check has a deadline (m6); B4 is optional with
+five cold runs and B8 five runs (m7); size ~400 with a split point (m8).
