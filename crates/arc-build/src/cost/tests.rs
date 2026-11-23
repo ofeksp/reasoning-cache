@@ -4,12 +4,12 @@
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
-use arc_llm::wire::{Message, MessagesRequest, SystemBlock, Usage};
-use arc_llm::{FakeTransport, LlmClient, LlmError, MicroUsd, PriceTable, Role, RoleConfigs};
+use arc_llm::wire::{Message, MessagesRequest, SystemBlock};
+use arc_llm::{FakeTransport, LlmClient, LlmError, MicroUsd, Role, RoleConfigs};
 use serde_json::json;
 
 use super::*;
-use crate::phases::tests::{body, script};
+use crate::test_support::{PASS, body, cost_of, costly, estimate, script};
 use crate::{Builder, CandidateRun, Judge, Phase, PhaseError, Reference, Verdict};
 
 const QUERY: &str = "Ann picks 3 apples, then 4 apples. How many in all?";
@@ -20,7 +20,6 @@ const DECOMP: &str = r#"{"operations": [{"id": "o1",
   "description": "add the morning and afternoon apples",
   "inputs": ["apples in the morning", "apples in the afternoon"],
   "children": [], "reusable": true}]}"#;
-const PASS: &str = r#"{"pass": true, "critiques": []}"#;
 
 /// No re-asks, cap `cap` micro-dollars.
 fn cfg(cap: u64) -> BuilderConfig {
@@ -52,35 +51,9 @@ fn judge(fake: &Arc<FakeTransport>, budget: &Arc<BuildBudget>) -> Judge {
     Judge::new(client, cfg(budget.cap().0), Arc::clone(budget)).unwrap()
 }
 
-fn prices() -> PriceTable {
-    PriceTable::bundled().unwrap()
-}
-
-/// What the build budget reserves for `req`.
-fn estimate(req: &MessagesRequest) -> MicroUsd {
-    prices().max_cost(req).unwrap()
-}
-
 /// The actual cost of a [`body`] reply (100 input and 50 output tokens on Opus 5.5).
 fn reply_cost() -> MicroUsd {
     cost_of(50)
-}
-
-/// The actual cost of 100 input and `output` output tokens on Opus 5.5.
-fn cost_of(output: u64) -> MicroUsd {
-    let usage: Usage =
-        serde_json::from_value(json!({"input_tokens": 100, "output_tokens": output})).unwrap();
-    prices().cost(&usage, "claude-opus-5-5").total()
-}
-
-/// A reply with `text` that used 100 input and `output` output tokens on Opus 5.5.
-fn costly(text: &str, output: u64) -> String {
-    json!({
-        "id": "msg_test", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
-        "content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
-        "usage": {"input_tokens": 100, "output_tokens": output},
-    })
-    .to_string()
 }
 
 fn request() -> MessagesRequest {

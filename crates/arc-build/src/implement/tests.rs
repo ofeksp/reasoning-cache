@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use arc_embed::{EmbedError, Embedding, FakeEmbedder};
+use arc_embed::FakeEmbedder;
 use arc_host::{HostConfig, SourceError};
 use arc_llm::wire::{Effort, MessageRole, MessagesRequest};
 use arc_llm::{
@@ -16,28 +16,16 @@ use arc_llm::{
 use sha2::{Digest as _, Sha256};
 
 use super::*;
-use crate::artifacts::{Decomposition, Isolation, Operation, Parameter, Parameters, Plan};
-use crate::config::{Granularity, MAX_REUSE_CANDIDATES, MIN_FEEDBACK_BYTES, MIN_REUSE_BYTES};
+use crate::config::{MAX_REUSE_CANDIDATES, MIN_FEEDBACK_BYTES, MIN_REUSE_BYTES};
 use crate::error::Phase;
 use crate::judge::MAX_CRITIQUES;
-use crate::phases::tests::{
-    body, budget, data_section, private_tempdir, script, system_text, texts,
+use crate::test_support::{
+    ADD_AGAIN, ADD_DESC, ADD_RS, ENTRY_RS, Env, Existing, FIRST, FRACTION, FailOn, MORNING,
+    MULTIPLY_DESC, MULTIPLY_RS, PASS, ROOT_DESC, SECOND, TRANSCRIPT, analysis, body, budget,
+    build_config, builder_with, built, cache_dir, cargo_home, component_at, cost_of, costly, data,
+    data_section, env_full, env_with, estimate, fail, helper_reply, judge_with, memo_build,
+    private_tempdir, script, system_text, texts, wasm_path,
 };
-
-pub(crate) const ADD_RS: &str = include_str!("../../../../guests/gsm8k/add.rs");
-pub(crate) const MULTIPLY_RS: &str = include_str!("../../../../guests/gsm8k/multiply.rs");
-pub(crate) const ENTRY_RS: &str = include_str!("../../../../guests/gsm8k/entry.rs");
-
-pub(crate) const ROOT_DESC: &str =
-    "compute the total picked when the afternoon amount is a fraction of the morning amount";
-pub(crate) const MULTIPLY_DESC: &str = "multiply a quantity by a fraction";
-pub(crate) const ADD_DESC: &str = "add two quantities";
-pub(crate) const MORNING: &str = "apples picked in the morning";
-pub(crate) const FRACTION: &str = "fraction picked in the afternoon relative to the morning";
-const FIRST: &str = "first quantity to add";
-const SECOND: &str = "second quantity to add";
-pub(crate) const TRANSCRIPT: &str =
-    "TRANSCRIPT-SENTINEL: 24 * 0.5 = 12; 24 + 12 = 36. The answer is 36.";
 
 /// A helper (planned as `add`) whose behaviour the first input selects, so one build serves
 /// every run-stage test. The narration check passes (4 sites, 6 decision points).
@@ -85,132 +73,6 @@ pub fn run() -> Result<(), String> {
 }
 "#;
 
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
-/// Built components are cached by source under a directory named after everything else that
-/// goes into a build (template, SDK, WIT, `rustc -V`, the default build options), so a stale
-/// component is never reused.
-fn cache_dir() -> PathBuf {
-    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let key = KEY.get_or_init(|| {
-        let mut h = Sha256::new();
-        for part in [
-            include_str!("../../../../guests/template/Cargo.toml"),
-            include_str!("../../../../guests/template/Cargo.lock"),
-            include_str!("../../../../guests/template/src/lib.rs"),
-            include_str!("../../../../guests/arc-guest/Cargo.toml"),
-            include_str!("../../../../guests/arc-guest/src/lib.rs"),
-            include_str!("../../../../wit/arc-cache.wit"),
-        ] {
-            h.update(part.as_bytes());
-        }
-        let rustc = std::process::Command::new("rustc")
-            .arg("-V")
-            .output()
-            .unwrap();
-        h.update(&rustc.stdout);
-        let options = FunctionBuildConfig::new(Path::new("/")).build;
-        h.update(format!("{options:?}").as_bytes());
-        hex::encode(h.finalize())
-    });
-    workspace_root()
-        .join("target/arc-build-fn")
-        .join(&key[..16])
-}
-
-pub(crate) fn cargo_home() -> PathBuf {
-    std::env::var_os("CARGO_HOME")
-        .filter(|h| !h.is_empty())
-        .map_or_else(
-            || Path::new(&std::env::var_os("HOME").unwrap()).join(".cargo"),
-            PathBuf::from,
-        )
-}
-
-/// Shares `arc-host`'s function-build directories, so the template's dependencies stay warm
-/// (the `function-build` nextest group serialises these builds). `target_per_source` off
-/// (tooling/03, B3): with the production default (on, D40) every memo miss compiled the guest
-/// dependencies from scratch in a fresh per-source target. The default stays covered by
-/// `arc-host`'s `tests::per_source` and `tests::limits` tests and by this crate's probe tests.
-pub(crate) fn build_config() -> FunctionBuildConfig {
-    let root = workspace_root();
-    let mut config = FunctionBuildConfig::new(&cache_dir());
-    config.target_dir = root.join("target/guests-fn");
-    config.work_dir = root.join("target/guests-fn-work");
-    config.target_per_source = false;
-    config.registry_source = cargo_home();
-    config
-}
-
-/// `<cache>/<sha256 of source>.wasm`, where `build_function` writes a source's component.
-fn wasm_path(cache: &Path, source: &str) -> PathBuf {
-    cache.join(format!("{}.wasm", hex::encode(Sha256::digest(source))))
-}
-
-/// The real build into the shared [`cache_dir`], skipped when this exact source was already
-/// built there (same gate check first), then copied to `cache` (each test's own directory,
-/// so the loop's cleanup, D43 h, never removes a shared file) unless it is already there.
-pub(crate) fn memo_build(
-    source: &str,
-    gate: &SourceGate,
-    cache: &Path,
-    config: &FunctionBuildConfig,
-) -> Result<BuiltComponent, HostError> {
-    gate.check(source).map_err(HostError::SourceRejected)?;
-    let shared = wasm_path(&cache_dir(), source);
-    let mut parent = std::fs::DirBuilder::new();
-    std::os::unix::fs::DirBuilderExt::mode(parent.recursive(true), 0o700);
-    parent.create(cache_dir()).unwrap();
-    // M4/07b L2: one process builds a source while the others wait for its result. Without
-    // this lock every test process that finds the shared file missing builds the same source
-    // itself, all queued on the build directories' D35 `flock`: on a cold cache ten store
-    // tests built the same four sources ten times, and a `function-build` test behind them
-    // (`driver::tests::d1_…`) waited past its 180 s watchdog. Released when `_lock` drops
-    // (or the process dies). The `<sha>.lock` file stays beside each memoised component; it
-    // never ends in `.wasm`, so nothing that lists components counts it.
-    let _lock = {
-        let path = shared.with_extension("lock");
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).truncate(false).write(true);
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let file = options.open(path).unwrap();
-        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).unwrap();
-        file
-    };
-    if !shared.is_file() {
-        // Guest builds are not byte-reproducible: build into a private directory and link the
-        // result in without replacing. Under the memo lock only one process builds each
-        // source; the no-replace link still keeps the shared bytes fixed if a writer that
-        // skips this lock (or a crashed earlier run) got there first.
-        let mut fresh = tempfile::Builder::new();
-        fresh.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
-        let fresh = fresh.prefix(".build-").tempdir_in(cache_dir()).unwrap();
-        let built = build_component(source, gate, fresh.path(), config)?;
-        match std::fs::hard_link(&built.path, &shared) {
-            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => panic!("{e}"),
-            _ => {}
-        }
-    }
-    let dest = wasm_path(cache, source);
-    if !dest.exists() {
-        std::fs::copy(&shared, &dest).unwrap();
-    }
-    Ok(component_at(dest))
-}
-
-/// What `build_component` returns for the component at `path`.
-pub(crate) fn component_at(path: PathBuf) -> BuiltComponent {
-    let bytes = std::fs::read(&path).unwrap();
-    let digest = ComponentDigest(Sha256::digest(&bytes).into());
-    BuiltComponent {
-        path,
-        digest,
-        bytes,
-    }
-}
-
 fn no_build(
     _: &str,
     _: &SourceGate,
@@ -218,135 +80,6 @@ fn no_build(
     _: &FunctionBuildConfig,
 ) -> Result<BuiltComponent, HostError> {
     panic!("nothing may be built")
-}
-
-/// The shared, never-replaced component of `source` (built once per build key).
-pub(crate) fn shared_component(source: &str) -> PathBuf {
-    memo_build(
-        source,
-        &SourceGate::default(),
-        &cache_dir(),
-        &build_config(),
-    )
-    .unwrap()
-    .path
-}
-
-pub(crate) fn built(exec: &Executor, source: &str) -> (PathBuf, Arc<CacheModule>) {
-    let built = memo_build(
-        source,
-        &SourceGate::default(),
-        &cache_dir(),
-        &build_config(),
-    )
-    .unwrap();
-    let module = CacheModule::compile(exec.engine(), &built.bytes).unwrap();
-    (built.path, Arc::new(module))
-}
-
-/// A function already in the library: description, source, inputs, outputs.
-type Existing<'a> = (&'a str, &'a str, &'a [&'a str], &'a [&'a str]);
-
-/// A host environment plus what goes into the fresh library of each call.
-pub(crate) struct Env {
-    host: HostEnv,
-    /// The host's cache directory (this test's own).
-    cache: tempfile::TempDir,
-    registry_host: HostConfig,
-    existing: Vec<(String, Arc<CacheModule>, LibraryEntry)>,
-}
-
-impl Env {
-    /// A fresh library holding the environment's existing functions.
-    pub(crate) fn library(&self) -> FunctionLibrary {
-        let embedder = Arc::clone(&self.host.embedder);
-        let mut library = FunctionLibrary::new(embedder, &self.registry_host).unwrap();
-        for (desc, module, entry) in &self.existing {
-            library.insert(desc, Arc::clone(module), entry.clone());
-        }
-        library
-    }
-}
-
-impl std::ops::Deref for Env {
-    type Target = HostEnv;
-    fn deref(&self) -> &HostEnv {
-        &self.host
-    }
-}
-
-impl std::ops::DerefMut for Env {
-    fn deref_mut(&mut self) -> &mut HostEnv {
-        &mut self.host
-    }
-}
-
-fn strs(v: &[String]) -> Vec<&str> {
-    v.iter().map(String::as_str).collect()
-}
-
-/// An environment with `callees` (description, source) in the library, with their planned
-/// inputs and outputs.
-pub(crate) fn env_with(
-    host: &HostConfig,
-    registry_host: &HostConfig,
-    callees: &[(&str, &str)],
-) -> Env {
-    let plan = analysis().plan;
-    let io: Vec<(Vec<&str>, Vec<&str>)> = callees
-        .iter()
-        .map(|(desc, _)| {
-            let f = plan.functions.iter().find(|f| f.description == *desc);
-            f.map_or((vec![], vec![]), |f| (strs(&f.inputs), strs(&f.outputs)))
-        })
-        .collect();
-    let existing: Vec<Existing> = callees
-        .iter()
-        .zip(&io)
-        .map(|((d, s), (i, o))| (*d, *s, i.as_slice(), o.as_slice()))
-        .collect();
-    let embedder: Arc<dyn Embedder> = Arc::new(FakeEmbedder::new(256).unwrap());
-    env_full(host, registry_host, embedder, &existing)
-}
-
-/// An environment over `embedder` with `existing` functions in the library.
-fn env_full(
-    host: &HostConfig,
-    registry_host: &HostConfig,
-    embedder: Arc<dyn Embedder>,
-    existing: &[Existing],
-) -> Env {
-    let exec = Arc::new(Executor::new(host).unwrap());
-    let existing = existing
-        .iter()
-        .map(|(desc, source, inputs, outputs)| {
-            let (component, module) = built(&exec, source);
-            let strings = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect();
-            let entry = LibraryEntry {
-                source: (*source).to_owned(),
-                inputs: strings(inputs),
-                outputs: strings(outputs),
-                component,
-                digest: module.digest(),
-            };
-            ((*desc).to_owned(), module, entry)
-        })
-        .collect();
-    let cache = private_tempdir();
-    let mut host = HostEnv::new(
-        exec,
-        embedder,
-        SourceGate::default(),
-        build_config(),
-        cache.path().to_owned(),
-    );
-    host.build_fn = memo_build;
-    Env {
-        host,
-        cache,
-        registry_host: registry_host.clone(),
-        existing,
-    }
 }
 
 /// An environment whose library holds `existing` functions.
@@ -366,96 +99,11 @@ fn env_no_build() -> Env {
     env
 }
 
-fn planned(
-    id: &str,
-    desc: &str,
-    inputs: &[&str],
-    outputs: &[&str],
-    calls: &[&str],
-) -> PlannedFunction {
-    let strings = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect();
-    PlannedFunction {
-        id: id.into(),
-        description: desc.into(),
-        inputs: strings(inputs),
-        outputs: strings(outputs),
-        calls: strings(calls),
-    }
-}
-
-pub(crate) fn analysis() -> Analysis {
-    let param = |description: &str, value: Value| Parameter {
-        description: description.into(),
-        value,
-        format_example: "3".into(),
-        valid_range: "a non-negative number".into(),
-    };
-    Analysis {
-        isolation: Isolation {
-            input: "Maya picks apples.".into(),
-            expected_output: "36".into(),
-        },
-        decomposition: Decomposition {
-            operations: vec![Operation {
-                id: "o1".into(),
-                description: "add the apples".into(),
-                inputs: vec![MORNING.into()],
-                children: vec![],
-                reusable: false,
-            }],
-        },
-        parameters: Parameters {
-            template: "TEMPLATE-SENTINEL Maya picks {{1}} apples, then {{2}} times as many.".into(),
-            parameters: vec![param(MORNING, json!(24)), param(FRACTION, json!(0.5))],
-        },
-        plan: Plan {
-            functions: vec![
-                planned(
-                    "total",
-                    ROOT_DESC,
-                    &[MORNING, FRACTION],
-                    &["total apples picked"],
-                    &["multiply", "add"],
-                ),
-                planned(
-                    "multiply",
-                    MULTIPLY_DESC,
-                    &["quantity to multiply", "fraction to multiply by"],
-                    &["the product"],
-                    &[],
-                ),
-                planned("add", ADD_DESC, &[FIRST, SECOND], &["the sum"], &[]),
-            ],
-            order: vec!["multiply".into(), "add".into(), "total".into()],
-            root: "total".into(),
-            granularity: Granularity::Medium,
-        },
-    }
-}
-
 pub(crate) fn cfg(iterations: u32, retries: u32) -> BuilderConfig {
     let mut c = BuilderConfig::default();
     c.max_function_iterations = iterations;
     c.max_format_retries = retries;
     c
-}
-
-pub(crate) fn builder_with(
-    fake: &Arc<FakeTransport>,
-    roles: RoleConfigs,
-    cfg: BuilderConfig,
-) -> Builder {
-    let budget = budget(&cfg);
-    Builder::new(
-        Arc::new(LlmClient::fake(roles, Arc::clone(fake))),
-        cfg,
-        budget,
-    )
-    .unwrap()
-}
-
-pub(crate) fn helper_reply(source: &str, first: &Value, second: &Value) -> String {
-    json!({"source": source, "test_inputs": {FIRST: first, SECOND: second}}).to_string()
 }
 
 fn add_reply() -> String {
@@ -464,24 +112,6 @@ fn add_reply() -> String {
 
 fn modal(mode: &str) -> String {
     helper_reply(MODAL_RS, &json!(mode), &json!(0))
-}
-
-/// J's passing verdict.
-pub(crate) const PASS: &str = r#"{"pass": true, "critiques": []}"#;
-
-/// J's failing verdict with `critiques`.
-pub(crate) fn fail(critiques: &[&str]) -> String {
-    json!({"pass": false, "critiques": critiques}).to_string()
-}
-
-/// A judge over `fake` sharing `b`'s build budget (D43 a).
-pub(crate) fn judge_with(b: &Builder, fake: &Arc<FakeTransport>, cfg: BuilderConfig) -> Judge {
-    Judge::new(
-        Arc::new(LlmClient::fake(RoleConfigs::defaults(), Arc::clone(fake))),
-        cfg,
-        Arc::clone(b.budget()),
-    )
-    .unwrap()
 }
 
 /// One run of the loop: its result, B's and J's requests and the library afterwards.
@@ -542,12 +172,6 @@ async fn implement(
     let passes = vec![PASS; replies.len()];
     let o = run(function, replies, &passes, cfg, env).await;
     (o.result, o.b)
-}
-
-/// The data object of a request's first user message.
-pub(crate) fn data(req: &MessagesRequest) -> Value {
-    let user = &texts(req)[0].1;
-    serde_json::from_str(data_section(user).trim()).unwrap()
 }
 
 fn feedback_of(req: &MessagesRequest) -> Vec<(String, String)> {
@@ -1870,8 +1494,6 @@ fn fit_prefix_is_the_longest_escaped_prefix() {
 
 // ---- 03b: J in the loop, reuse search, registration (D41) ----
 
-pub(crate) const ADD_AGAIN: &str = "add two numbers together";
-
 /// `ADD_RS` already in the library under another wording, with `add`'s planned I/O.
 fn env_with_add_again() -> Env {
     env_lib(&[(ADD_AGAIN, ADD_RS, &[FIRST, SECOND], &["the sum"])])
@@ -2294,24 +1916,6 @@ fn no_narration_check(_: &str, _: &BuilderConfig) -> Result<Vec<String>, Narrati
 
 // ---- Round-1 review (PR 81) ----
 
-/// A [`FakeEmbedder`] that fails (or, when `.2`, panics) once on one text, then works.
-#[derive(Debug)]
-struct FailOnce(&'static str, std::sync::atomic::AtomicBool, bool);
-
-impl Embedder for FailOnce {
-    fn dim(&self) -> usize {
-        256
-    }
-
-    fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
-        if texts.contains(&self.0) && self.1.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            assert!(!self.2, "FAIL-ONCE panics on purpose");
-            return Err(EmbedError::ZeroNorm);
-        }
-        FakeEmbedder::new(256)?.embed(texts)
-    }
-}
-
 /// D41 e: a failed registration registers nothing and leaves the library usable: the
 /// same library then accepts and registers the function.
 #[tokio::test]
@@ -2325,11 +1929,7 @@ async fn registration_embedding_failure_registers_nothing() {
         (&[][..], true),
         (&[add_again][..], true),
     ] {
-        let embedder: Arc<dyn Embedder> = Arc::new(FailOnce(
-            ADD_DESC,
-            std::sync::atomic::AtomicBool::new(true),
-            panics,
-        ));
+        let embedder: Arc<dyn Embedder> = Arc::new(FailOn::once(ADD_DESC, panics));
         let env = env_full(&host, &host, embedder, existing);
         // No reuse search, so the first embedding of the planned description is the
         // registration's.
@@ -2607,27 +2207,10 @@ async fn already_registered_description_fails_before_b() {
     assert_eq!((o.b.len(), o.j.len(), o.library.len()), (0, 0, 1));
 }
 
-/// A [`FakeEmbedder`] that fails on one text.
-#[derive(Debug)]
-struct FailOn(&'static str);
-
-impl Embedder for FailOn {
-    fn dim(&self) -> usize {
-        256
-    }
-
-    fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
-        if texts.contains(&self.0) {
-            return Err(EmbedError::ZeroNorm);
-        }
-        FakeEmbedder::new(256)?.embed(texts)
-    }
-}
-
 #[tokio::test]
 async fn reuse_search_embedding_failure_is_host_fault() {
     let host = HostConfig::default();
-    let embedder: Arc<dyn Embedder> = Arc::new(FailOn(ADD_DESC));
+    let embedder: Arc<dyn Embedder> = Arc::new(FailOn::new(ADD_DESC));
     let env = env_full(
         &host,
         &host,
@@ -2705,36 +2288,6 @@ fn wasm_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// A reply with `text` that used 100 input and `output` output tokens on Opus 5.5.
-pub(crate) fn costly(text: &str, output: u64) -> String {
-    json!({
-        "id": "msg_test", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
-        "content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
-        "usage": {"input_tokens": 100, "output_tokens": output},
-    })
-    .to_string()
-}
-
-/// The actual cost of a [`costly`] reply with `output` tokens ([`body`] uses 50).
-pub(crate) fn cost_of(output: u64) -> u64 {
-    let usage: arc_llm::wire::Usage =
-        serde_json::from_value(json!({"input_tokens": 100, "output_tokens": output})).unwrap();
-    arc_llm::PriceTable::bundled()
-        .unwrap()
-        .cost(&usage, "claude-opus-5-5")
-        .total()
-        .0
-}
-
-/// What the build budget reserves for `req`.
-pub(crate) fn estimate(req: &MessagesRequest) -> u64 {
-    arc_llm::PriceTable::bundled()
-        .unwrap()
-        .max_cost(req)
-        .unwrap()
-        .0
-}
-
 const ISO_REPLY: &str =
     r#"{"input": "Maya picks 24 apples, then half as many.", "expected_output": "36"}"#;
 
@@ -2775,7 +2328,7 @@ async fn after_phase_one(
 
 #[tokio::test]
 async fn cost_cap_ends_loop() {
-    let reply = cost_of(50);
+    let reply = cost_of(50).0;
     let ok = |text: &str| body(text, "end_turn");
     let (failing, add) = (ok(&modal("err")), ok(&add_reply()));
     // The (deterministic) requests, measured on a large budget.
@@ -2783,7 +2336,7 @@ async fn cost_cap_ends_loop() {
     let replies = [failing.clone(), add.clone()];
     let (r, b, j) = after_phase_one(10_000_000, &replies, &[ok(PASS)], &e).await;
     assert_eq!(r.unwrap().iterations, 2);
-    let (second_b, first_j) = (estimate(&b[2]), estimate(&j[0]));
+    let (second_b, first_j) = (estimate(&b[2]).0, estimate(&j[0]).0);
 
     // B's second candidate does not fit after Phase 1 and the first candidate: a typed
     // error, not feedback; no further call; the failed candidate's component is removed.
@@ -2811,7 +2364,7 @@ async fn cost_cap_ends_loop() {
     // J's member does not fit after Phase 1 and a dear candidate: refused, the candidate's
     // component removed, nothing registered.
     let e = env();
-    let cap = reply + cost_of(10_000) + first_j - 1;
+    let cap = reply + cost_of(10_000).0 + first_j - 1;
     let dear = [costly(&add_reply(), 10_000)];
     let (r, b, j) = after_phase_one(cap, &dear, &[ok(PASS)], &e).await;
     assert!(
@@ -2944,7 +2497,7 @@ async fn removal_failure_keeps_result() {
 async fn two_implements_share_budget() {
     // Measured on a large budget: one accepted `add` costs one B and one J reply, and the
     // next call's first B request has a fixed estimate.
-    let reply = cost_of(50);
+    let reply = cost_of(50).0;
     let env = env();
     let (b_fake, j_fake) = (
         Arc::new(FakeTransport::new()),
@@ -2963,7 +2516,7 @@ async fn two_implements_share_budget() {
         .await
         .unwrap();
     assert_eq!(b.budget().spent().0, 4 * reply);
-    let next = estimate(&b_fake.requests()[1]);
+    let next = estimate(&b_fake.requests()[1]).0;
 
     // The first call's spend leaves too little for the second call's first B request.
     let (b_fake, j_fake) = (
@@ -3327,7 +2880,7 @@ async fn the_probe_ignores_a_stricter_caller_gate() {
 /// is refused before any call.
 #[tokio::test]
 async fn phase_5_measures_the_transcript_as_sent() {
-    use crate::phases::tests::MIXED;
+    use crate::test_support::MIXED;
     let env = env_no_build();
     let t = format!("{TRANSCRIPT}{MIXED}");
     let mut c = cfg(1, 0);

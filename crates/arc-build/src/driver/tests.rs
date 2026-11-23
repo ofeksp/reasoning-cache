@@ -1,6 +1,6 @@
 //! `build_cache` (D46) on scripted fakes: B and T share the `models` fake (Phases 1–4, Phase 5
 //! sources, then T's extractions), J has its own, the primitives client its own. Candidates are
-//! built with the implement tests' memoised real build, copied into each test's store.
+//! built with the shared memoised real build (`test_support`), copied into each test's store.
 
 // `BuilderConfig` and `LlmPrimitivesConfig` are `#[non_exhaustive]`; tests set fields on defaults.
 #![allow(
@@ -26,17 +26,14 @@ use crate::artifacts::{Analysis, Parameter};
 use crate::display::{CUT_MARKER, MAX_DISPLAY_BYTES};
 use crate::implement::Feedback;
 use crate::implement::Stage;
-use crate::implement::tests::{
-    ADD_RS, ENTRY_RS, FRACTION, MORNING, MULTIPLY_RS, PASS, ROOT_DESC, TRANSCRIPT, analysis,
-    build_config, cost_of, data, fail, helper_reply, memo_build,
-};
-use crate::phases::tests::{private_tempdir, script};
 use crate::prompts;
 use crate::store::LoadEnv;
+use crate::test_support::{
+    ADD_RS, ENTRY_RS, FRACTION, GOLDEN, MORNING, MULTIPLY_RS, PASS, QUERY, ROOT_DESC, TRANSCRIPT,
+    analysis, build_config, cost_of, data, fail, helper_reply, memo_build, private_tempdir, script,
+    seed_texts,
+};
 
-const QUERY: &str = "QUERY-SENTINEL Maya picks 24 apples in the morning and 0.5 times as many \
-                     in the afternoon. How many apples does she pick?";
-const GOLDEN: &str = "GOLDEN-SENTINEL 36";
 const HAIKU: &str = "claude-haiku-5-5";
 
 /// The entry function, calling `lm` once whenever the morning amount is not 24 (the default
@@ -55,14 +52,6 @@ fn root_lm_rs() -> String {
         );
     assert!(source.contains("host::lm"));
     source
-}
-
-fn texts() -> RootTexts<'static> {
-    RootTexts {
-        query: QUERY,
-        transcript: TRANSCRIPT,
-        golden: GOLDEN,
-    }
 }
 
 /// Phases 1–4 replies for `a`.
@@ -154,7 +143,7 @@ impl Rig {
     }
 
     async fn build(&self) -> Result<BuildOutcome, BuildFailure> {
-        build_cache(texts(), &self.store(), self.key(), &self.env).await
+        build_cache(seed_texts(), &self.store(), self.key(), &self.env).await
     }
 
     fn requests(&self) -> (usize, usize, usize) {
@@ -249,7 +238,7 @@ async fn d1_builds_saves_and_reports_a_loadable_cache() {
     planned.sort();
     assert_eq!(functions, planned);
     // Every call charged its actual cost at the bundled prices (15 replies of 100/50 tokens).
-    assert_eq!(out.spent, MicroUsd(15 * cost_of(50)));
+    assert_eq!(out.spent, MicroUsd(15 * cost_of(50).0));
     // Bottom-up: Phase 5 asked for multiply, add, then the root.
     let reqs = rig.models.requests();
     let asked: Vec<Value> = reqs[4..7]
@@ -288,7 +277,7 @@ async fn d2_caller_errors_are_refused_before_any_call() {
             "the query is empty",
             Box::new(|_| RootTexts {
                 query: "  ",
-                ..texts()
+                ..seed_texts()
             }),
         ),
         (
@@ -296,7 +285,7 @@ async fn d2_caller_errors_are_refused_before_any_call() {
             "the golden label is empty",
             Box::new(|_| RootTexts {
                 golden: "",
-                ..texts()
+                ..seed_texts()
             }),
         ),
         (
@@ -304,7 +293,7 @@ async fn d2_caller_errors_are_refused_before_any_call() {
             "the transcript is at least 67 bytes as sent, over the cap of 8",
             Box::new(|e| {
                 e.builder.max_transcript_bytes = 8;
-                texts()
+                seed_texts()
             }),
         ),
         (
@@ -312,7 +301,7 @@ async fn d2_caller_errors_are_refused_before_any_call() {
             "the golden label is at least 18 bytes as sent, over the cap of 8",
             Box::new(|e| {
                 e.builder.max_text_bytes = 8;
-                texts()
+                seed_texts()
             }),
         ),
         (
@@ -320,7 +309,7 @@ async fn d2_caller_errors_are_refused_before_any_call() {
             "build_attempts must be at least 1",
             Box::new(|e| {
                 e.builder.build_attempts = 0;
-                texts()
+                seed_texts()
             }),
         ),
         (
@@ -328,7 +317,7 @@ async fn d2_caller_errors_are_refused_before_any_call() {
             "build_attempts 4 is above 3",
             Box::new(|e| {
                 e.builder.build_attempts = 4;
-                texts()
+                seed_texts()
             }),
         ),
         (
@@ -336,7 +325,7 @@ async fn d2_caller_errors_are_refused_before_any_call() {
             "min_score",
             Box::new(|e| {
                 e.entry_min_score = 2.0;
-                texts()
+                seed_texts()
             }),
         ),
         (
@@ -347,7 +336,7 @@ async fn d2_caller_errors_are_refused_before_any_call() {
                 p.call_timeout = Duration::ZERO;
                 let client = e.primitives.as_ref().unwrap().0.clone();
                 e.primitives = Some((client, p));
-                texts()
+                seed_texts()
             }),
         ),
         (
@@ -355,7 +344,7 @@ async fn d2_caller_errors_are_refused_before_any_call() {
             "invalid host config: max_primitive_calls",
             Box::new(|e| {
                 e.host.max_primitive_calls = 0;
-                texts()
+                seed_texts()
             }),
         ),
     ];
@@ -397,7 +386,7 @@ async fn d2_caller_errors_are_refused_before_any_call() {
     );
     fs::remove_file(rig.store()).unwrap();
     fs::set_permissions(&real, fs::Permissions::from_mode(0o770)).unwrap();
-    let e = err(build_cache(texts(), &real, rig.key(), &rig.env).await);
+    let e = err(build_cache(seed_texts(), &real, rig.key(), &rig.env).await);
     assert!(
         matches!(&e.error, BuildError::StoreDir(s) if matches!(**s, StoreError::UnsafeDir { problem: FileProblem::Writable, .. })),
         "{e:?}"
@@ -444,7 +433,7 @@ async fn d3_lock_and_manifest_refusals_and_release() {
         Arc::clone(&delayed),
     ));
     let store = slow.store();
-    let pending = build_cache(texts(), &store, slow.key(), &env);
+    let pending = build_cache(seed_texts(), &store, slow.key(), &env);
     assert!(
         tokio::time::timeout(Duration::from_millis(300), pending)
             .await
@@ -457,7 +446,7 @@ async fn d3_lock_and_manifest_refusals_and_release() {
     fs::write(&target, b"").unwrap();
     fs::remove_file(store.join(LOCK_FILE)).unwrap();
     std::os::unix::fs::symlink(&target, store.join(LOCK_FILE)).unwrap();
-    let e = err(build_cache(texts(), &store, slow.key(), &slow.env).await);
+    let e = err(build_cache(seed_texts(), &store, slow.key(), &slow.env).await);
     assert!(
         matches!(&e.error, BuildError::StoreDir(s) if matches!(**s, StoreError::UnsafeFile { problem: FileProblem::Symlink, .. })),
         "{e:?}"
@@ -489,7 +478,7 @@ async fn d4_root_failure_fails_once_or_is_retried_with_an_attempt_index() {
         other => panic!("{other:?}"),
     }
     assert!(e.to_string().contains("STAGE1-CRITIQUE"), "{e}");
-    assert_eq!(e.spent, MicroUsd(11 * cost_of(50)));
+    assert_eq!(e.spent, MicroUsd(11 * cost_of(50).0));
     assert!(!rig.store().join(MANIFEST_FILE).exists());
     assert!(rig.wasm_files().is_empty(), "{:?}", rig.wasm_files());
     assert!(rig.store().join(LOCK_FILE).is_file());
@@ -606,7 +595,7 @@ async fn d6_sweep_keeps_pre_existing_files_and_listed_components() {
     let mut models = attempt_replies(&analysis(), ENTRY_RS);
     models.push(extracted(24));
     rig2.script(&models, &[PASS; 5]);
-    let out = ok(build_cache(texts(), &store, rig2.key(), &rig2.env).await);
+    let out = ok(build_cache(seed_texts(), &store, rig2.key(), &rig2.env).await);
     assert_eq!(out.attempts, 1);
     let mut expected: BTreeSet<OsString> = [MULTIPLY_RS, ADD_RS, ENTRY_RS]
         .iter()
@@ -630,7 +619,7 @@ async fn m1_m2_m4_primitive_calls_in_phase_5_and_root_runs_are_charged() {
     let out = ok(rig.build().await);
     // The root's Phase 5 run, its Stage 1 run and its Stage 2 run each called `lm` once.
     assert_eq!(rig.requests(), (8, 5, 3));
-    assert_eq!(out.spent, MicroUsd(13 * cost_of(50) + 3 * haiku_cost()));
+    assert_eq!(out.spent, MicroUsd(13 * cost_of(50).0 + 3 * haiku_cost()));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -936,7 +925,7 @@ async fn d6_a_dropped_future_sweeps_built_components_and_unlocks() {
         &[PASS, PASS],
     );
     let store = rig.store();
-    let mut pending = Box::pin(build_cache(texts(), &store, rig.key(), &env));
+    let mut pending = Box::pin(build_cache(seed_texts(), &store, rig.key(), &env));
     let deadline = Instant::now() + Duration::from_secs(150);
     while slow.calls() == 0 {
         assert!(Instant::now() < deadline, "the primitive was never called");
@@ -1035,7 +1024,7 @@ async fn d6_a_future_dropped_during_the_save_leaves_a_loadable_store() {
     models.push(extracted(24));
     rig.script(&models, &[PASS; 5]);
     let store = rig.store();
-    let mut pending = Box::pin(build_cache(texts(), &store, rig.key(), &rig.env));
+    let mut pending = Box::pin(build_cache(seed_texts(), &store, rig.key(), &rig.env));
     let b = Arc::clone(&barrier);
     let mut saved = tokio::task::spawn_blocking(move || {
         b.wait();
@@ -1425,7 +1414,7 @@ async fn run_lm_root(
 /// the cap passes (Phase 1 is asked), one escaped byte more is refused with nothing sent.
 #[tokio::test(flavor = "multi_thread")]
 async fn up_front_texts_are_measured_as_sent() {
-    use crate::phases::tests::MIXED;
+    use crate::test_support::MIXED;
     let (q, t) = (format!("{QUERY}{MIXED}"), format!("{TRANSCRIPT}{MIXED}"));
     let g = format!("{GOLDEN}{MIXED}");
     let mut rig = Rig::new(cfg(1));
@@ -1501,7 +1490,7 @@ async fn a_save_past_the_wall_time_is_a_success() {
     let barrier = Arc::new(std::sync::Barrier::new(2));
     rig.env.after_save = Some(Arc::clone(&barrier));
     let store = rig.store();
-    let pending = build_cache(texts(), &store, rig.key(), &rig.env);
+    let pending = build_cache(seed_texts(), &store, rig.key(), &rig.env);
     let release = async {
         let b = Arc::clone(&barrier);
         tokio::task::spawn_blocking(move || {
@@ -1530,7 +1519,7 @@ fn a_runtime_without_timers_is_refused_up_front() {
     let rig = Rig::new(cfg(1));
     rig.script(&attempt_replies(&analysis(), ENTRY_RS), &[PASS; 8]);
     let rt = tokio::runtime::Builder::new_multi_thread().build().unwrap();
-    let e = err(rt.block_on(build_cache(texts(), &rig.store(), rig.key(), &rig.env)));
+    let e = err(rt.block_on(build_cache(seed_texts(), &rig.store(), rig.key(), &rig.env)));
     assert!(
         matches!(&e.error, BuildError::InvalidInput { problems }
             if problems.iter().any(|p| p.contains("time driver"))),

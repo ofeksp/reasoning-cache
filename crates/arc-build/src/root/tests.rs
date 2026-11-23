@@ -12,19 +12,15 @@ use arc_llm::{FakeTransport, LlmClient, RoleConfigs};
 use super::*;
 use crate::BuilderConfig;
 use crate::implement::Stage;
-use crate::implement::tests::{
-    ADD_DESC, ADD_RS, ENTRY_RS, Env, FRACTION, MORNING, MULTIPLY_DESC, MULTIPLY_RS, PASS,
-    ROOT_DESC, TRANSCRIPT, analysis, builder_with, cost_of, data, env_with, estimate, fail,
-    judge_with,
+use crate::test_support::{
+    ADD_DESC, ADD_RS, ENTRY_RS, Env, FRACTION, FailOn, GOLDEN, MORNING, MULTIPLY_DESC, MULTIPLY_RS,
+    PASS, QUERY, ROOT_DESC, TRANSCRIPT, analysis, body, budget, builder_with, cost_of, data,
+    env_with, estimate, fail, judge_with, script, seed_texts, system_text, texts,
 };
-use crate::phases::tests::{body, budget, script, system_text, texts};
 
-const QUERY: &str = "QUERY-SENTINEL Maya picks 24 apples in the morning and 0.5 times as many \
-                     in the afternoon. How many apples does she pick?";
-const GOLDEN: &str = "GOLDEN-SENTINEL 36";
 const TOTAL: &str = "total apples picked";
 
-/// The analysis of the implement tests, with distinct format examples (to check slot order).
+/// The seed analysis (`test_support`), with distinct format examples (to check slot order).
 fn root_analysis() -> Analysis {
     let mut a = analysis();
     a.parameters.parameters[1].format_example = "0.5".into();
@@ -84,15 +80,6 @@ impl Case<'_> {
             transcript: self.transcript,
             golden: self.golden,
         }
-    }
-}
-
-/// The seed problem's texts.
-fn seed_texts() -> RootTexts<'static> {
-    RootTexts {
-        query: QUERY,
-        transcript: TRANSCRIPT,
-        golden: GOLDEN,
     }
 }
 
@@ -418,9 +405,9 @@ async fn t_calls_metered_by_build_budget() {
     };
     let (r, t, j) = run(10_000_000).await;
     passed(r);
-    let (j_est, t_est) = (estimate(&j[0]), estimate(&t[0]));
+    let (j_est, t_est) = (estimate(&j[0]).0, estimate(&t[0]).0);
     // After Stage 1, J's reply is charged its actual cost; the cap leaves less than T needs.
-    let cap = cost_of(50) + t_est - 1;
+    let cap = cost_of(50).0 + t_est - 1;
     assert!(cap >= j_est, "Stage 1's J call must fit");
     let (r, t, j) = run(cap).await;
     match r {
@@ -884,30 +871,13 @@ async fn golden_checked_against_judge_caps_before_the_run() {
     assert_eq!((o.t.len(), o.j.len()), (0, 0));
 }
 
-/// Fails to embed one text.
-#[derive(Debug)]
-struct FailOn(&'static str);
-
-impl Embedder for FailOn {
-    fn dim(&self) -> usize {
-        256
-    }
-
-    fn embed(&self, texts: &[&str]) -> Result<Vec<arc_embed::Embedding>, arc_embed::EmbedError> {
-        if texts.contains(&self.0) {
-            return Err(arc_embed::EmbedError::ZeroNorm);
-        }
-        FakeEmbedder::new(256)?.embed(texts)
-    }
-}
-
 #[tokio::test]
 async fn registration_embedding_failure_changes_nothing() {
     let env = env();
     let o = validate(&[&phase3_reply()], &[PASS, PASS], cfg(1, 0), &env).await;
     let root = passed(o.result);
     // The template embeds; the query (registered second, on the copy) does not.
-    let mut entries = EntryPoints::new(Arc::new(FailOn(QUERY)), 0.5).unwrap();
+    let mut entries = EntryPoints::new(Arc::new(FailOn::new(QUERY)), 0.5).unwrap();
     let before = Arc::clone(entries.registry());
     let err = entries.register(&root).await.unwrap_err();
     assert!(
@@ -935,8 +905,8 @@ fn entry_points_threshold_is_validated() {
 /// exactly at the caps passes, one escaped byte more is refused before any T or J call.
 #[tokio::test]
 async fn escaped_texts_at_the_cap() {
-    use crate::phases::tests::MIXED;
     use crate::prompts::sent_text_len;
+    use crate::test_support::MIXED;
     let env = env();
     let (q, t) = (format!("{QUERY}{MIXED}"), format!("{TRANSCRIPT}{MIXED}"));
     let mut c = cfg(1, 0);

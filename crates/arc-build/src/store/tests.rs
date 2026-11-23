@@ -1,6 +1,6 @@
 //! Store tests (D45, M4/05): save, load and every refusal of the slice's criteria S1–S3, L1–L7,
 //! plus the signed manifest and the store key (D45 c, review round 1). The library holds the
-//! gsm8k fixture functions (real components, built once and shared with the implement tests),
+//! gsm8k fixture functions (real components, built once by `test_support`'s memoised build),
 //! copied into each test's own private store directory, and an alias (D41 c, D13 many → one);
 //! the entry points come from a real `validate_root` with scripted T and J. Each fixture signs
 //! with its own key in its own private directory, never the user's.
@@ -15,20 +15,20 @@
 )]
 
 use arc_core::Outputs;
-use arc_embed::{EmbedError, Embedding, FakeEmbedder};
+use arc_embed::FakeEmbedder;
 use arc_host::{FunctionBuildConfig, FunctionRegistry, HostConfig};
 use arc_llm::{FakeTransport, RoleConfigs};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::implement::tests::{
-    ADD_AGAIN, ADD_DESC, ADD_RS, ENTRY_RS, FRACTION, MORNING, MULTIPLY_DESC, MULTIPLY_RS, PASS,
-    ROOT_DESC, TRANSCRIPT, analysis, builder_with, judge_with, shared_component,
-};
 use crate::implement::{HostEnv, run_function};
-use crate::phases::tests::{private_tempdir, script};
 use crate::prompts::sent_text_len;
 use crate::root::{RootTexts, RootValidation};
+use crate::test_support::{
+    ADD_AGAIN, ADD_DESC, ADD_RS, ENTRY_RS, FRACTION, FailOn, MORNING, MULTIPLY_DESC, MULTIPLY_RS,
+    PASS, ROOT_DESC, TRANSCRIPT, analysis, builder_with, judge_with, private_tempdir, script,
+    shared_component,
+};
 
 const QUERY: &str = "STORE-QUERY Maya picks 24 apples in the morning and 0.5 times as many in \
                      the afternoon. How many apples does she pick?";
@@ -1436,23 +1436,6 @@ fn key_creation_race_yields_one_key() {
     assert!(keys.iter().all(|k| k.sign(b"m") == first));
 }
 
-/// An embedder that fails on one text.
-#[derive(Debug)]
-struct FailOn(&'static str);
-
-impl Embedder for FailOn {
-    fn dim(&self) -> usize {
-        256
-    }
-
-    fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
-        if texts.contains(&self.0) {
-            return Err(EmbedError::ZeroNorm);
-        }
-        FakeEmbedder::new(256)?.embed(texts)
-    }
-}
-
 /// L7: a refusal at the last step (the last key's embedding) or in the last component returns
 /// only an error, and the store still loads in full afterwards.
 #[tokio::test]
@@ -1460,7 +1443,7 @@ async fn load_is_all_or_nothing() {
     let f = fixture().await;
     f.save();
     let mut env = f.load_env();
-    env.embedder = Arc::new(FailOn(QUERY));
+    env.embedder = Arc::new(FailOn::new(QUERY));
     assert!(matches!(f.store().load(&env), Err(StoreError::Registry(_))));
     let last = (FUNCTIONS.iter())
         .map(|(_, s)| component_file_name(s))

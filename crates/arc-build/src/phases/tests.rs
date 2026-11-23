@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arc_llm::wire::{Effort, InputBlock, MessageRole, MessagesRequest};
+use arc_llm::wire::{Effort, MessageRole};
 use arc_llm::{
     BudgetConfig, BudgetError, BudgetGuard, FakeTransport, LlmClient, LlmError, MicroUsd, Role,
     RoleConfigs,
@@ -14,6 +14,10 @@ use serde_json::json;
 
 use super::*;
 use crate::config::Granularity;
+use crate::test_support::{
+    MIXED, body, budget, builder_with, data_section, fenced, private_tempdir, script, system_text,
+    texts,
+};
 
 const QUERY: &str = "QUERY-SENTINEL: Ann picks 3 apples, then 4 apples. How many in all?";
 const TRANSCRIPT: &str = "TRANSCRIPT-SENTINEL: 3 + 4 = 7. The answer is 7.";
@@ -38,36 +42,6 @@ const PLAN: &str = r#"{"functions": [
    "outputs": ["sum of the counts"], "calls": []}],
   "order": ["add", "root"], "root": "root"}"#;
 
-pub(crate) fn body(text: &str, stop: &str) -> String {
-    json!({
-        "id": "msg_test", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
-        "content": [{"type": "text", "text": text}], "stop_reason": stop,
-        "usage": {"input_tokens": 100, "output_tokens": 50},
-    })
-    .to_string()
-}
-
-pub(crate) fn fenced(json: &str) -> String {
-    format!("Here is the artifact.\n\n```json\n{json}\n```\n\nDone.")
-}
-
-pub(crate) fn script(fake: &FakeTransport, replies: &[&str]) {
-    for r in replies {
-        fake.push_raw(body(r, "end_turn"));
-    }
-}
-
-/// A fresh build budget with `cfg`'s cap.
-pub(crate) fn budget(cfg: &BuilderConfig) -> Arc<BuildBudget> {
-    Arc::new(BuildBudget::new(cfg).unwrap())
-}
-
-fn builder_with(fake: &Arc<FakeTransport>, roles: RoleConfigs, cfg: BuilderConfig) -> Builder {
-    let client = LlmClient::fake(roles, Arc::clone(fake));
-    let budget = budget(&cfg);
-    Builder::new(Arc::new(client), cfg, budget).unwrap()
-}
-
 fn builder(fake: &Arc<FakeTransport>, cfg: BuilderConfig) -> Builder {
     builder_with(fake, RoleConfigs::defaults(), cfg)
 }
@@ -86,55 +60,6 @@ fn decomp() -> Decomposition {
 }
 fn params() -> Parameters {
     serde_json::from_str(PARAMS).unwrap()
-}
-
-pub(crate) fn texts(req: &MessagesRequest) -> Vec<(MessageRole, String)> {
-    req.messages
-        .iter()
-        .map(|m| {
-            let text = m
-                .content
-                .iter()
-                .filter_map(|b| match b {
-                    InputBlock::Text { text, .. } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect();
-            (m.role, text)
-        })
-        .collect()
-}
-
-pub(crate) fn system_text(req: &MessagesRequest) -> String {
-    req.system
-        .iter()
-        .flatten()
-        .map(|b| {
-            serde_json::to_value(b).unwrap()["text"]
-                .as_str()
-                .unwrap()
-                .to_owned()
-        })
-        .collect()
-}
-
-/// A temporary directory only its owner can use (0700 on unix), whatever the umask: the
-/// budget guard refuses a group- or world-writable ledger directory (`UnsafeLedger`).
-pub(crate) fn private_tempdir() -> tempfile::TempDir {
-    let mut builder = tempfile::Builder::new();
-    #[cfg(unix)]
-    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
-    builder.tempdir().unwrap()
-}
-
-/// The text between the data markers of the (only) user message; asserts it is delimited.
-pub(crate) fn data_section(user: &str) -> &str {
-    assert_eq!(user.matches(prompts::DATA_OPEN).count(), 1, "{user}");
-    assert_eq!(user.matches(prompts::DATA_CLOSE).count(), 1, "{user}");
-    let start = user.find(prompts::DATA_OPEN).unwrap() + prompts::DATA_OPEN.len();
-    let end = user.find(prompts::DATA_CLOSE).unwrap();
-    assert!(start <= end);
-    &user[start..end]
 }
 
 #[track_caller]
@@ -1085,10 +1010,6 @@ fn free_field_is_top_level_only() {
     let problem = "operations[0] must be a JSON object";
     assert_eq!(parse(other_field, Some("parameters")).unwrap_err(), problem);
 }
-
-/// Mixed text for the escaped-size boundary tests (X1): `<` (six bytes as sent), `"` and `\`
-/// (two each), a control character (six), a two-byte character and a plain one.
-pub(crate) const MIXED: &str = "<\"\\\u{1}\u{e9}x";
 
 /// X1: the escaped size of a text is its real JSON string encoding in the data section.
 #[test]

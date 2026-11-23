@@ -13,12 +13,11 @@ use arc_llm::{
 use serde_json::json;
 
 use super::*;
-use crate::phases::tests::{
-    body, budget, data_section, fenced, private_tempdir, script, system_text, texts,
-};
 use crate::prompts;
+use crate::test_support::{
+    PASS, body, budget, data_section, fenced, private_tempdir, script, system_text, texts,
+};
 
-const PASS: &str = r#"{"pass": true, "critiques": []}"#;
 const FAIL: &str = r#"{"pass": false, "critiques": ["CRITIQUE-A: the sum should be 7, not 8"]}"#;
 
 fn run() -> CandidateRun {
@@ -264,7 +263,7 @@ async fn member_requests_are_distinct() {
 /// exactly at the cap passes, one escaped byte more is refused before any call.
 #[tokio::test]
 async fn text_caps_and_the_run_cap_are_as_sent() {
-    use crate::phases::tests::MIXED;
+    use crate::test_support::MIXED;
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[PASS]);
     let mut c = cfg(1, 0);
