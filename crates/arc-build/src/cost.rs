@@ -7,29 +7,137 @@
 //! `spent + in flight + estimate` would exceed the cap. After the call the reply's actual cost
 //! (`PriceTable::cost`, D16) replaces the reservation; a failed or dropped call keeps its
 //! estimate charged. Free (fake, replay) clients are metered the same way.
+//!
+//! The same budget holds the build's pipeline counters (D52 e): every B, J and T call, its
+//! request and reply bytes, and every candidate build are counted against
+//! [`BuilderConfig::caps`], checked before the cost reservation, so a cap refusal reserves
+//! nothing. After a cap error the budget is closed: every later call, build or primitive call
+//! of the build is refused.
 
+use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use arc_host::{CallMeter, MeterTicket};
 use arc_llm::wire::{MessagesRequest, MessagesResponse};
-use arc_llm::{MicroUsd, PriceTable, PricingError};
+use arc_llm::{MicroUsd, PriceTable, PricingError, Role};
 
-use crate::config::{BuilderConfig, ConfigError};
+use crate::config::{BuilderConfig, ConfigError, PipelineCaps};
 
 /// The per-build spend cap shared by the [`crate::Builder`] and [`crate::Judge`] of one build
 /// (D43 a). Role-agnostic: any model call can be metered against it.
 #[derive(Debug)]
 pub struct BuildBudget {
     cap: MicroUsd,
+    caps: PipelineCaps,
     prices: PriceTable,
     state: Mutex<Spend>,
 }
 
-/// Settled spend and the estimates of calls in flight.
+/// Settled spend, the estimates of calls in flight, the pipeline counters and the first cap
+/// error, after which everything is refused.
 #[derive(Debug, Default, Clone, Copy)]
 struct Spend {
     spent: MicroUsd,
     reserved: MicroUsd,
+    usage: PipelineUsage,
+    closed: Option<CapExceeded>,
+}
+
+/// One pipeline cap of [`PipelineCaps`] (D52 e).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Cap {
+    /// `max_builder_calls`.
+    BuilderCalls,
+    /// `max_judge_calls`.
+    JudgeCalls,
+    /// `max_target_calls`.
+    TargetCalls,
+    /// `max_candidate_builds`.
+    CandidateBuilds,
+    /// `max_prompt_bytes`.
+    PromptBytes,
+    /// `max_response_bytes`.
+    ResponseBytes,
+    /// `max_wall_time` (limit and use in milliseconds).
+    WallTime,
+    /// Not a cap: `build_cache` returned or its future was dropped, so the build is over and
+    /// a dispatch still running gets no further model call (limit and use: elapsed ms).
+    Ended,
+}
+
+impl fmt::Display for Cap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Cap::BuilderCalls => "max_builder_calls",
+            Cap::JudgeCalls => "max_judge_calls",
+            Cap::TargetCalls => "max_target_calls",
+            Cap::CandidateBuilds => "max_candidate_builds",
+            Cap::PromptBytes => "max_prompt_bytes",
+            Cap::ResponseBytes => "max_response_bytes",
+            Cap::WallTime => "max_wall_time (ms)",
+            Cap::Ended => "build ended (ms)",
+        })
+    }
+}
+
+/// A pipeline cap ended the build (D52 e): nothing over it was sent or built. `used` is what
+/// was used when it refused (a call or build cap: the limit itself; the response bytes: the
+/// total received, over the limit; the prompt bytes: the total before the refused request).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("pipeline cap {cap}: limit {limit}, used {used}")]
+#[non_exhaustive]
+pub struct CapExceeded {
+    /// Which cap.
+    pub cap: Cap,
+    /// Its configured limit.
+    pub limit: u64,
+    /// The amount used.
+    pub used: u64,
+}
+
+/// What one build used of its pipeline caps (D52 e): B, J and T calls sent, candidate builds
+/// started, request and reply bytes, and (from `build_cache`) the wall time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct PipelineUsage {
+    /// B calls sent.
+    pub builder_calls: u32,
+    /// J calls sent.
+    pub judge_calls: u32,
+    /// T calls sent.
+    pub target_calls: u32,
+    /// Candidate builds started.
+    pub candidate_builds: u32,
+    /// Bytes of the requests as sent.
+    pub prompt_bytes: u64,
+    /// Bytes of the replies' content blocks as received.
+    pub response_bytes: u64,
+    /// Wall time of the build (zero from [`BuildBudget::usage`]; `build_cache` measures it).
+    pub elapsed: Duration,
+}
+
+impl fmt::Display for PipelineUsage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} B, {} J and {} T calls, {} builds, {} prompt and {} response bytes, {:.1} s",
+            self.builder_calls,
+            self.judge_calls,
+            self.target_calls,
+            self.candidate_builds,
+            self.prompt_bytes,
+            self.response_bytes,
+            self.elapsed.as_secs_f64()
+        )
+    }
+}
+
+/// `used` of `cap` refused at `limit`, latched: everything later is refused with the first
+/// refusal.
+fn refuse(spend: &mut Spend, cap: Cap, limit: u64, used: u64) -> CapExceeded {
+    *spend.closed.get_or_insert(CapExceeded { cap, limit, used })
 }
 
 /// A model call the build budget refused; nothing was sent (D43 b).
@@ -54,6 +162,9 @@ pub enum CostCapError {
     /// fail closed.
     #[error("build cost cap: cannot bound the call's cost: {0}")]
     Estimate(#[source] PricingError),
+    /// A pipeline cap refused the call, or one already ended the build (D52 e).
+    #[error("{0}")]
+    Pipeline(CapExceeded),
 }
 
 /// Why a [`BuildBudget`] could not be created.
@@ -74,6 +185,7 @@ impl BuildBudget {
         config.validate()?;
         Ok(Self {
             cap: config.max_build_cost,
+            caps: config.caps,
             prices: PriceTable::bundled()?,
             state: Mutex::default(),
         })
@@ -94,6 +206,66 @@ impl BuildBudget {
         self.lock().reserved
     }
 
+    /// The pipeline counters so far (D52 e; `elapsed` is zero).
+    pub fn usage(&self) -> PipelineUsage {
+        self.lock().usage
+    }
+
+    /// Ends the build with `refusal` (the wall-time cap or the build's end, D52 e): every later
+    /// call, build and primitive call is refused. A refusal already latched is kept.
+    pub(crate) fn close(&self, refusal: CapExceeded) {
+        self.lock().closed.get_or_insert(refusal);
+    }
+
+    /// Refuses everything once a cap ended the build, or once the replies' bytes are over
+    /// their cap (the reply that crossed it was accepted: it is already paid).
+    fn open(&self, spend: &mut Spend) -> Result<(), CapExceeded> {
+        if let Some(refusal) = spend.closed {
+            return Err(refusal);
+        }
+        let (used, limit) = (spend.usage.response_bytes, self.caps.max_response_bytes);
+        if used > limit {
+            return Err(refuse(spend, Cap::ResponseBytes, limit, used));
+        }
+        Ok(())
+    }
+
+    /// Counts one candidate build, or refuses it (D52 e) before anything starts.
+    pub(crate) fn start_build(&self) -> Result<(), CapExceeded> {
+        let mut spend = self.lock();
+        self.open(&mut spend)?;
+        let (used, limit) = (spend.usage.candidate_builds, self.caps.max_candidate_builds);
+        if used >= limit {
+            let refusal = refuse(&mut spend, Cap::CandidateBuilds, limit.into(), used.into());
+            return Err(refusal);
+        }
+        spend.usage.candidate_builds += 1;
+        Ok(())
+    }
+
+    /// The call counter of `role` and its cap. Only B, J and T are asked through the build;
+    /// any other role would count as B.
+    fn calls<'a>(&self, usage: &'a mut PipelineUsage, role: Role) -> (Cap, &'a mut u32, u32) {
+        let caps = &self.caps;
+        match role {
+            Role::Judge => (
+                Cap::JudgeCalls,
+                &mut usage.judge_calls,
+                caps.max_judge_calls,
+            ),
+            Role::Target => (
+                Cap::TargetCalls,
+                &mut usage.target_calls,
+                caps.max_target_calls,
+            ),
+            Role::Builder | Role::Source | Role::Generator => (
+                Cap::BuilderCalls,
+                &mut usage.builder_calls,
+                caps.max_builder_calls,
+            ),
+        }
+    }
+
     /// The counters hold no invariant a panic could break halfway.
     fn lock(&self) -> MutexGuard<'_, Spend> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -103,6 +275,9 @@ impl BuildBudget {
     /// [`crate::Builder`] or [`crate::Judge`] never runs with a cap other than its config's.
     pub(crate) fn check(&self, config: &BuilderConfig) -> Result<(), ConfigError> {
         config.validate()?;
+        if config.caps != self.caps {
+            return Err(ConfigError::CapsMismatch);
+        }
         if config.max_build_cost != self.cap {
             return Err(ConfigError::BudgetCapMismatch {
                 config: config.max_build_cost,
@@ -112,26 +287,50 @@ impl BuildBudget {
         Ok(())
     }
 
-    /// Reserves `request`'s maximum cost, or refuses it (D43 b). The check and the
-    /// reservation are one step under the lock, so concurrent calls cannot jointly overshoot.
+    /// Counts `role`'s call and reserves `request`'s maximum cost, or refuses it (D43 b,
+    /// D52 e): the pipeline caps first (`role`'s calls, the request's bytes as serialised, the
+    /// replies' bytes so far), then the cost, so a cap refusal reserves nothing. The checks,
+    /// the count and the reservation are one step under the lock, so concurrent calls cannot
+    /// jointly overshoot.
     pub(crate) fn reserve(
         &self,
+        role: Role,
         request: &MessagesRequest,
     ) -> Result<Reservation<'_>, CostCapError> {
+        let sent = serde_json::to_vec(request).map_or(u64::MAX, |v| v.len() as u64);
         Ok(Reservation {
             budget: self,
-            estimate: self.reserve_estimate(request)?,
+            estimate: self.reserve_estimate(request, Some((role, sent)))?,
             actual: None,
         })
     }
 
-    /// [`Self::reserve`]'s check and reservation: the reserved estimate.
-    fn reserve_estimate(&self, request: &MessagesRequest) -> Result<MicroUsd, CostCapError> {
-        let estimate = self
-            .prices
-            .max_cost(request)
-            .map_err(CostCapError::Estimate)?;
+    /// [`Self::reserve`]'s checks and reservation: the reserved estimate. A primitive call
+    /// (`call: None`) is not counted, but is refused once the build is closed.
+    fn reserve_estimate(
+        &self,
+        request: &MessagesRequest,
+        call: Option<(Role, u64)>,
+    ) -> Result<MicroUsd, CostCapError> {
+        let estimate = self.prices.max_cost(request);
         let mut spend = self.lock();
+        self.open(&mut spend).map_err(CostCapError::Pipeline)?;
+        if let Some((role, sent)) = call {
+            let prompt = spend.usage.prompt_bytes;
+            let (cap, used, limit) = self.calls(&mut spend.usage, role);
+            let refusal = if *used >= limit {
+                Some((cap, limit.into(), u64::from(*used)))
+            } else if prompt.saturating_add(sent) > self.caps.max_prompt_bytes {
+                Some((Cap::PromptBytes, self.caps.max_prompt_bytes, prompt))
+            } else {
+                None
+            };
+            if let Some((cap, limit, used)) = refusal {
+                let refusal = refuse(&mut spend, cap, limit, used);
+                return Err(CostCapError::Pipeline(refusal));
+            }
+        }
+        let estimate = estimate.map_err(CostCapError::Estimate)?;
         let total = spend.spent.saturating_add(spend.reserved);
         if total.saturating_add(estimate) > self.cap {
             return Err(CostCapError::OverCap {
@@ -142,7 +341,18 @@ impl BuildBudget {
             });
         }
         spend.reserved = spend.reserved.saturating_add(estimate);
+        if let Some((role, sent)) = call {
+            *self.calls(&mut spend.usage, role).1 += 1;
+            spend.usage.prompt_bytes = spend.usage.prompt_bytes.saturating_add(sent);
+        }
         Ok(estimate)
+    }
+
+    /// Adds a reply's content blocks, as received, to the response bytes (D52 e).
+    fn received(&self, reply: &MessagesResponse) {
+        let len = serde_json::to_vec(&reply.content).map_or(u64::MAX, |v| v.len() as u64);
+        let mut spend = self.lock();
+        spend.usage.response_bytes = spend.usage.response_bytes.saturating_add(len);
     }
 
     /// `reply`'s actual cost at the bundled prices (D16), or `None` without a reply.
@@ -170,9 +380,12 @@ pub(crate) struct Reservation<'a> {
 
 impl Reservation<'_> {
     /// Charges the reply's actual cost at the bundled prices (D16), or the full estimate when
-    /// the call failed (`None`).
+    /// the call failed (`None`), and counts the reply's bytes (D52 e).
     pub(crate) fn settle(mut self, reply: Option<&MessagesResponse>) {
         self.actual = self.budget.actual(reply);
+        if let Some(reply) = reply {
+            self.budget.received(reply);
+        }
     }
 }
 
@@ -220,7 +433,7 @@ impl CallMeter for PrimitiveMeter {
         if self.lock_refusal().is_some() {
             return None;
         }
-        match self.budget.reserve_estimate(request) {
+        match self.budget.reserve_estimate(request, None) {
             Ok(estimate) => Some(Box::new(Ticket {
                 budget: Arc::clone(&self.budget),
                 estimate,

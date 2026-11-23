@@ -139,8 +139,8 @@ impl Judge {
     }
 
     /// Refuses the case (no call made) when a part is over its cap or blank. The transcript
-    /// and expected answer are measured raw, as in Phases 1-4 (a transcript B accepted is
-    /// never refused here; escaped, it can reach 6x its cap, slice 07). The run is measured
+    /// and expected answer are measured as sent (escaped, D52 g), as in Phases 1-4, so a
+    /// transcript B accepted is never refused here and none sent exceeds its cap. The run is measured
     /// as sent: JSON-escaped, every `<` as six bytes ([`prompts::escape`]).
     fn check_case(&self, run: &CandidateRun, reference: &Reference) -> Result<(), PhaseError> {
         self.check_reference(reference)?;

@@ -41,6 +41,13 @@ $ <command>
 - **What you will see at its end:** <the demo we expect>
 - **Needs from you:** <spend, credentials, downloads, decisions, with dates; or nothing>
 
+## Attention
+Up to five things to look at before trusting this report, from a Codex read of the committed draft
+(`scripts/codex-review attention`) that the manager checked: claims stronger than their evidence,
+decisions made without you, deferred risks, skipped verification. Zero is fine. Reviewed by:
+<model>, draft commit <sha>.
+- <item: the line it concerns, what is wrong or missing>
+
 ## Alignment questions
 At most three, where the manager wants a direction check. Say for each one whether work waits for
 the answer (only must-wait items do) and what the manager will do by default.

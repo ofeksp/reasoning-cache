@@ -39,15 +39,16 @@ syn.workspace = true
 # The store's manifest is replaced by temp file + rename (D45).
 tempfile.workspace = true
 thiserror.workspace = true
-# `spawn_blocking` for the synchronous host calls of Phase 5 (D25, D39).
-tokio = { workspace = true, features = ["rt"] }
+# `spawn_blocking` for the synchronous host calls of Phase 5 (D25, D39); `time` for the
+# wall-time cap (D52 e).
+tokio = { workspace = true, features = ["rt", "time"] }
 
 [dev-dependencies]
 # The e2e test's store key at an explicit path (`StoreKey::at`).
 arc-build = { workspace = true, features = ["test-support"] }
 # The paid fake client (`LlmClient::fake_paid`, guard required) for the budget test.
 arc-llm = { workspace = true, features = ["test-support"] }
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }
 
 [lints]
 workspace = true

@@ -13,17 +13,19 @@ and paper concepts behave as the paper describes. Examples: `load` searches cont
 top-down, `do` pushes an isolated layer and pops it, entry points map many-to-one onto root
 descriptions.
 
-Report each finding as: severity (blocker/major/minor) · file:line · what is wrong · the
-evidence (spec line, paper section, or concrete failing scenario). No evidence, no finding.
+Report each finding as: severity (blocker/major/minor) · proof level (cited / walked / ran /
+reproduced; `docs/ORCHESTRATION.md`, principle 4) · file:line · what is wrong · the evidence
+(spec line, paper section, or concrete failing scenario). No evidence, no finding.
 If everything is fine, say so in one line.
 
 If you need to edit files (a PoC, a scratch test), make your own copy with
-`scripts/review-copy <n> <your-agent-name>` and work only there. Never edit, check out or
+`scripts/review-copy <n> <your-agent-name> <sha>` (the SHA from your brief; it refuses a moved
+head) and work only there. Never edit, check out or
 commit in the lead's worktree. Keep scratch files in a subdirectory named after yourself.
 
 Post the full report as one PR comment (`gh pr comment <n> --body-file -`; this and a `scripts/review-copy` copy
 are the only writes you may make). Return to the lead at most ~15 lines: counts by severity, one line per
-blocker/major (file:line + problem), and the comment URL. The headline severity must equal the
+blocker/major (file:line, problem, proof level), and the comment URL. The headline severity must equal the
 worst finding.
 
 **Spec review (before any code exists).** When the lead gives you only a spec, review the spec

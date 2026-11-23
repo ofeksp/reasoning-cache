@@ -1,12 +1,12 @@
 # Slice 07a: pipeline-wide caps, environment vs source build faults, escaped transcript bound (M4)
 
-**Branch:** `m4/07a-pipeline-caps` **Depends on:** 07b (merged first; both touch `arc-build`)
+**Branch:** `m4/07a-pipeline-caps` **Depends on:** 07b (merged, PR #97); 13 (PR #96, for P1/P2: `ExecError::EntryPayload`)
 **Classification:** code; paper semantics or money: yes (caps bound every paid B/J/T call of a
 build; §2.2.1 Phase 5's "structured feedback" must not carry environment failures); sandbox,
 generated code, network, secrets, money or `unsafe`: yes (money: new hard stops on paid calls;
 generated code: build failures of untrusted source are classified)
 **Reviewers:** tests, rust, security, spec (money: full round 2 for all four)
-**Size:** about 380 production lines, excluding tests and docs: caps (config, one shared
+**Size:** about 390 production lines, excluding tests and docs: caps (config, one shared
 counter consulted before every B/J/T call and every candidate build, wall-time deadline, typed
 error, reporting) about 230, environment/source split about 110, escaped transcript bound
 about 40. If it runs past ~500, stop and tell the lead (the wall-time cap can split off).
@@ -111,6 +111,16 @@ sent"), D39 (d) (feedback vs host fault), D41, D43, D44, D46 (c) (`Exhausted` no
   backslash, a control character, multi-byte UTF-8): exactly at the cap passes, one escaped
   byte more is refused before any call. D37/D38 are amended; D52 records that the 128 KiB/32 KiB
   defaults now admit less text with many escaped characters (unchanged for plain prose).
+
+**Slice-13 follow-ups (manager, 2026-11-22; `docs/handoffs/M4-13-host-import-budgets.md`)**
+- [ ] P1. A candidate run that fails because a payload is over slice 13's entry-payload
+  limits (`ExecError::EntryPayload`, e.g. a model-written helper `test_inputs` value that is
+  too large) is feedback to B, stage `run`, like the other D39 d run failures, not a host
+  fault. D39 d's classification is amended. Test: an oversized `test_inputs` value goes back to
+  B as `run` feedback and the next candidate is requested.
+- [ ] P2. Slice 13 counts entry-payload keys in the embed stats. Every arc-build assertion on
+  embed counts, costs or stats is checked against that; any that changed meaning is fixed and
+  listed in the PR (none changed is also a result, stated with the grep used).
 
 ## Bounds
 - Model calls dispatched functions make through `Primitives` (lm/extract during candidate

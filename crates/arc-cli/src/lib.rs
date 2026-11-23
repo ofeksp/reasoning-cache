@@ -1,0 +1,84 @@
+//! `arc`: the CPU-ARC demo CLI (D53).
+//!
+//! - `arc` prints the resolved role → model table.
+//! - `arc build` runs the construction pipeline of paper §2.2.1 ([`arc_build::build_cache`]) on
+//!   three input files, on the free replay client (`--replay DIR`) or, only through the live
+//!   gating of the M2 budget guard, on the paid client, and prints the outcome or the failure
+//!   with every untrusted string escaped ([`arc_build::display_safe`]).
+//!
+//! `main.rs` only hands the arguments and the environment to [`run`]. Output never panics: a
+//! closed stdout or stderr (`arc | head`) is ignored, so the exit code stays 0, 1, 2 or 130.
+
+mod args;
+mod build;
+mod env;
+mod input;
+
+use std::ffi::OsString;
+use std::io::Write as _;
+use std::process::ExitCode;
+
+use arc_build::display_safe;
+
+use crate::args::{BUILD_HELP, Command, USAGE, parse};
+pub use crate::build::{BuildEnvError, EMBEDDER_NOTICE, build_env};
+pub use crate::env::Env;
+
+/// Writes `text` to stdout. A write error (a closed pipe) is ignored: there is nobody left to
+/// tell, and it must not become a panic.
+fn say(text: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
+}
+
+/// Writes `text` and a newline to stderr, ignoring a write error as [`say`] does.
+pub(crate) fn note(text: &str) {
+    let _ = writeln!(std::io::stderr().lock(), "{text}");
+}
+
+/// Runs `arc` on `args` (without the program name) and the environment `env`, printing to
+/// stdout and stderr. Exit code 0 on success, 1 when a build or its setup failed (or an
+/// `ARC_*`/`ANTHROPIC_*` variable is not UTF-8), 2 on a usage error, 130 after SIGINT/SIGTERM.
+pub fn run(args: Vec<OsString>, env: &Env) -> ExitCode {
+    let command = match parse(args) {
+        Ok(command) => command,
+        Err(e) => {
+            note(&format!("arc: {e}\n{USAGE}"));
+            return ExitCode::from(2);
+        }
+    };
+    let lookup = |k: &str| env.get(k);
+    match command {
+        Command::Help => say(USAGE),
+        Command::BuildHelp => say(BUILD_HELP),
+        Command::Roles => {
+            if let Err(e) = env.check() {
+                note(&format!("arc: {e}"));
+                return ExitCode::from(1);
+            }
+            say(&roles(&lookup));
+        }
+        Command::Build(build_args) => {
+            let result = env
+                .check()
+                .map_err(build::RunError::from)
+                .and_then(|()| build::run(&build_args, &lookup));
+            if let Err(e) = result {
+                note(&format!("arc build: {}", e.message));
+                return ExitCode::from(e.code);
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// The role table; model names come from the environment and are escaped.
+fn roles(lookup: &dyn Fn(&str) -> Option<String>) -> String {
+    let mut lines = vec!["CPU-ARC demo: model roles".to_owned()];
+    for role in arc_llm::Role::ALL {
+        let model = display_safe(&role.resolve_model(lookup));
+        lines.push(format!("  {role} ({role:?}): {model}"));
+    }
+    lines.push(String::new());
+    lines.join("\n")
+}

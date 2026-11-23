@@ -312,12 +312,18 @@ impl Builder {
         let texts = [
             ("query", query, cfg.max_query_bytes),
             ("transcript", transcript, cfg.max_transcript_bytes),
-            ("golden label", golden, cfg.max_text_bytes),
+            // Also J's expected answer (`max_query_bytes`), as in `build_cache` (D52 g).
+            (
+                "golden label",
+                golden,
+                cfg.max_text_bytes.min(cfg.max_query_bytes),
+            ),
         ];
         for (what, text, cap) in texts {
-            if text.len() > cap {
-                let len = text.len();
-                problems.push(format!("the {what} is {len} bytes, over the cap of {cap}"));
+            if let Some(len) = prompts::over_cap(text, cap) {
+                problems.push(format!(
+                    "the {what} is at least {len} bytes as sent, over the cap of {cap}"
+                ));
             } else if text.trim().is_empty() {
                 problems.push(format!("the {what} is empty"));
             }
@@ -389,9 +395,20 @@ impl Root<'_> {
         payload: Outputs,
     ) -> Result<Option<RootFailReason>, RootError> {
         let registry = self.library.registry();
-        let run = run_function(self.function, &self.module, payload, self.env, registry);
+        let run = run_function(
+            self.function,
+            &self.module,
+            payload,
+            self.env,
+            registry,
+            false,
+        );
         let run = run.await.map_err(|e| match e {
             RunError::Host(source) => RootError::Host { source },
+            // Not produced here (`fixed_payload` is off); a host fault if it ever were.
+            RunError::FixedPayload(e) => RootError::Host {
+                source: HostFault::Exec(e),
+            },
             RunError::CostCap(source) => RootError::CostCap {
                 phase: Phase::Primitive { stage: Some(stage) },
                 source: Box::new(source),

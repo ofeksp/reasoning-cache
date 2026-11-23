@@ -260,52 +260,46 @@ async fn member_requests_are_distinct() {
     }
 }
 
+/// X1: the transcript and expected answer are measured as sent (escaped), as in Phases 1-4:
+/// exactly at the cap passes, one escaped byte more is refused before any call.
 #[tokio::test]
-async fn text_caps_are_raw_and_the_run_cap_is_as_sent() {
+async fn text_caps_and_the_run_cap_are_as_sent() {
+    use crate::phases::tests::MIXED;
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[PASS]);
     let mut c = cfg(1, 0);
-    c.max_transcript_bytes = 6;
-    c.max_query_bytes = 6;
+    let sent = crate::prompts::sent_text_len(MIXED);
+    c.max_transcript_bytes = sent;
+    c.max_query_bytes = sent;
     // The run's narration holds one `<`: as sent it is five bytes longer than raw.
     let raw_run = serde_json::to_string(&run()).unwrap().len();
     c.max_judge_case_bytes = raw_run + 4;
     let j = judge(&fake, c);
-    // The transcript and expected answer are measured raw, as in Phases 1-4, so a
-    // transcript B accepted is never refused by J: six `<` fit a cap of 6.
     let mut small_run = run();
     small_run.narration[0] = small_run.narration[0].replace('<', "_");
     let at_cap = Reference {
-        transcript: "<<<<<<".to_owned(),
-        expected_answer: Some("<<<<<<".to_owned()),
+        transcript: MIXED.to_owned(),
+        expected_answer: Some(MIXED.to_owned()),
     };
     assert_eq!(j.judge(&small_run, &at_cap).await.unwrap(), Verdict::Pass);
     let mut over = at_cap.clone();
-    over.transcript.push('<');
+    over.transcript.push('x');
     let err = j.judge(&small_run, &over).await.unwrap_err();
     assert!(
         matches!(
             err,
-            PhaseError::InputTooLarge {
-                what: "transcript",
-                len: 7,
-                cap: 6,
-                ..
-            }
+            PhaseError::InputTooLarge { what: "transcript", len, cap, .. }
+                if len == sent + 1 && cap == sent
         ),
         "{err:?}"
     );
     let mut over = at_cap.clone();
-    over.expected_answer = Some("<<<<<<<".to_owned());
+    over.expected_answer = Some(format!("{MIXED}x"));
     let err = j.judge(&small_run, &over).await.unwrap_err();
     assert!(
         matches!(
             err,
-            PhaseError::InputTooLarge {
-                what: "expected answer",
-                len: 7,
-                ..
-            }
+            PhaseError::InputTooLarge { what: "expected answer", len, .. } if len == sent + 1
         ),
         "{err:?}"
     );

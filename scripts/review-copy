@@ -11,15 +11,23 @@
 # CARGO_INCREMENTAL=0 by hand there).
 # The copy is removed by scripts/clean-targets once its PR is merged or closed, or it is idle.
 #
-# Usage: scripts/review-copy <n> <agent-name>     prints the copy's path
+# Usage: scripts/review-copy <n> <agent-name> [<expected-sha>]     prints the copy's path
+#   <expected-sha>  the full SHA the lead gave you (the one `scripts/wait-pr` printed). Refuses
+#                   (exit 1, no copy) if the PR head is not that SHA, so every reviewer in a round
+#                   examines the same commit. Reviewers always pass it.
 set -euo pipefail
 
-n="${1:?usage: scripts/review-copy <n> <agent-name>}"
-agent="${2:?usage: scripts/review-copy <n> <agent-name>}"
+usage="usage: scripts/review-copy <n> <agent-name> [<expected-sha>]"
+n="${1:?$usage}"
+agent="${2:?$usage}"
+expected="${3:-}"
 [[ "$n" =~ ^[0-9]+$ ]] || { echo "PR number must be numeric: $n" >&2; exit 64; }
 [[ "$agent" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "agent name: letters, digits, - and _ only" >&2; exit 64; }
+[[ -z "$expected" || "$expected" =~ ^[0-9a-f]{40}$ ]] || { echo "expected SHA must be 40 hex digits; $usage" >&2; exit 64; }
 
 head="$(gh pr view "$n" --json headRefOid --jq .headRefOid)"
+[[ -z "$expected" || "$head" == "$expected" ]] ||
+  { echo "PR #$n head is $head, not the expected $expected: no copy made (ask the lead)" >&2; exit 1; }
 git fetch --quiet origin "pull/$n/head"
 [[ "$(git rev-parse FETCH_HEAD)" == "$head" ]] || { echo "PR #$n head moved; retry" >&2; exit 1; }
 
