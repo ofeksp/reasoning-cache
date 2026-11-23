@@ -1083,6 +1083,34 @@ async fn failed_call_settlement_table() {
     assert_eq!(kinds(&path), ["reserve", "release"]);
 }
 
+/// Round 1: a reply whose `cache_creation` holds an unknown member `serde_json` cannot
+/// buffer (`1e400`) still decodes and settles at its actual cost.
+#[tokio::test]
+async fn odd_cache_creation_member_still_settles() {
+    let (_d, path) = ledger();
+    let g = roomy(&path);
+    let probe = Probe::new(&g, false);
+    let cc = r#""cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0,"x":1e400}"#;
+    let mut body = ok_body(HAIKU).to_string();
+    body = body.replace(
+        r#""input_tokens":120"#,
+        &format!(r#""input_tokens":120,{cc}"#),
+    );
+    assert!(body.contains("1e400"), "{body}");
+    probe.push(Ok(RawReply { body }));
+    let client = LlmClient::guarded(RoleConfigs::defaults(), probe.clone(), g);
+    let resp = client
+        .complete(Role::Target, req(Role::Target))
+        .await
+        .unwrap();
+    assert_eq!(kinds(&path), ["reserve", "settle"]);
+    assert_eq!(
+        lines(&path)[1]["cost_micro_usd"],
+        json!(cost(&ok_body(HAIKU)).total().0)
+    );
+    assert_eq!(resp.text(), "4");
+}
+
 #[tokio::test]
 async fn sent_attempt_keeps_reservation_open_when_latched() {
     let (_d, path) = ledger();
@@ -1506,6 +1534,34 @@ async fn failed_release_latches() {
         ["reserve"],
         "release never written; held open"
     );
+}
+
+/// reviewer-tests M1: `finish` returns every record error, not just the first.
+#[tokio::test]
+async fn finish_returns_every_record_error() {
+    let mut body = ok_body(HAIKU);
+    body["content"][0]["text"] = json!(format!("your key is {SENTINEL}"));
+    let tpl = ResponseTemplate::new(200)
+        .set_body_json(&body)
+        .set_delay(Duration::from_millis(300));
+    let server = server_answering(tpl).await;
+    let (_d, path) = ledger();
+    let fixtures = crate::test_util::private_tempdir();
+    let t = http(&server.uri(), Duration::from_secs(10));
+    let dir = Some(fixtures.path().to_owned());
+    let client = LlmClient::live(RoleConfigs::defaults(), t, roomy(&path), dir).unwrap();
+    let (a, b) = tokio::join!(
+        client.complete(Role::Target, req(Role::Target)),
+        client.complete(Role::Target, req(Role::Target)),
+    );
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(received(&server).await.len(), 2);
+    let err = client.finish().await.unwrap_err();
+    let LlmError::Record { errors, .. } = &err else {
+        panic!("expected Record, got {err:?}");
+    };
+    assert_eq!(errors.len(), 2, "{errors:?}");
 }
 
 #[tokio::test]

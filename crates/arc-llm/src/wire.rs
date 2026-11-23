@@ -551,6 +551,10 @@ pub struct Usage {
     /// The token counters (flattened: same JSON fields as before).
     #[serde(flatten)]
     pub tokens: TokenUsage,
+    /// Cache writes split by TTL (deserialised directly, not through the flatten buffer, so
+    /// its unknown members are skipped unread).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation: Option<CacheCreation>,
     /// Per-attempt usage (refusals, fallbacks; D16).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iterations: Option<Vec<UsageIteration>>,
@@ -575,9 +579,6 @@ pub struct TokenUsage {
     /// Tokens read from the cache, as sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_input_tokens: Option<u64>,
-    /// Cache writes split by TTL.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_creation: Option<CacheCreation>,
 }
 
 impl TokenUsage {
@@ -590,12 +591,12 @@ impl TokenUsage {
         self.cache_read_input_tokens.unwrap_or(0)
     }
     /// Cache writes as `(5m, 1h)` for pricing, never fewer than
-    /// [`TokenUsage::cache_write_tokens`] in all. The `cache_creation` breakdown is used as
-    /// given; any part of the total it does not cover, or all of it when there is no
-    /// breakdown, counts at the dearer 1h rate (conservative, spec 02).
-    pub fn cache_write_split(&self) -> (u64, u64) {
+    /// [`TokenUsage::cache_write_tokens`] in all. The level's `cache_creation` `breakdown`
+    /// is used as given; any part of the total it does not cover, or all of it when there is
+    /// no breakdown, counts at the dearer 1h rate (conservative, spec 02).
+    pub fn cache_write_split(&self, breakdown: Option<CacheCreation>) -> (u64, u64) {
         let total = self.cache_write_tokens();
-        self.cache_creation.map_or((0, total), |c| {
+        breakdown.map_or((0, total), |c| {
             let (m5, h1) = (c.ephemeral_5m_input_tokens, c.ephemeral_1h_input_tokens);
             (
                 m5,
@@ -625,6 +626,9 @@ pub struct UsageIteration {
     /// The attempt's token counters (flattened: same JSON fields as before).
     #[serde(flatten)]
     pub tokens: TokenUsage,
+    /// Cache writes split by TTL (deserialised directly, as in [`Usage`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation: Option<CacheCreation>,
     /// Fields this crate does not model (declared after `tokens`, which takes its own).
     #[serde(flatten)]
     pub extra: Map<String, Value>,

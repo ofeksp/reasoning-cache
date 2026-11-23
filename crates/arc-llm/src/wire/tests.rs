@@ -193,7 +193,7 @@ fn parses_plain_text_and_thinking() {
     ));
     assert_eq!(r.usage.tokens.cache_write_tokens(), 2048);
     assert_eq!(r.usage.tokens.cache_read_tokens(), 4096);
-    let cc = r.usage.tokens.cache_creation.unwrap();
+    let cc = r.usage.cache_creation.unwrap();
     assert_eq!(
         (cc.ephemeral_5m_input_tokens, cc.ephemeral_1h_input_tokens),
         (0, 2048)
@@ -425,32 +425,41 @@ fn usage(v: Value) -> Usage {
 fn cache_write_split_prefers_breakdown_and_defaults_to_1h() {
     // Breakdown present: it is used as-is.
     assert_eq!(
-        fixture("thinking_text").usage.tokens.cache_write_split(),
+        fixture("thinking_text")
+            .usage
+            .tokens
+            .cache_write_split(fixture("thinking_text").usage.cache_creation),
         (0, 2048)
     );
     let u = usage(json!({"input_tokens": 1, "output_tokens": 1,
         "cache_creation_input_tokens": 30,
         "cache_creation": {"ephemeral_5m_input_tokens": 10, "ephemeral_1h_input_tokens": 20}}));
-    assert_eq!(u.tokens.cache_write_split(), (10, 20));
+    assert_eq!(u.tokens.cache_write_split(u.cache_creation), (10, 20));
 
     // Breakdown absent: everything is billed at the (dearer) 1h rate.
     let u =
         usage(json!({"input_tokens": 1, "output_tokens": 1, "cache_creation_input_tokens": 70}));
-    assert_eq!(u.tokens.cache_write_split(), (0, 70));
-    assert_eq!(fixture("text").usage.tokens.cache_write_split(), (0, 0));
+    assert_eq!(u.tokens.cache_write_split(u.cache_creation), (0, 70));
+    assert_eq!(
+        fixture("text")
+            .usage
+            .tokens
+            .cache_write_split(fixture("text").usage.cache_creation),
+        (0, 0)
+    );
 
     // Breakdown sums to less than the total: the leftover is priced at the 1h rate,
     // so nothing goes unpriced.
     let u = usage(json!({"input_tokens": 1, "output_tokens": 1,
         "cache_creation_input_tokens": 999,
         "cache_creation": {"ephemeral_5m_input_tokens": 3, "ephemeral_1h_input_tokens": 4}}));
-    assert_eq!(u.tokens.cache_write_split(), (3, 4 + 992));
+    assert_eq!(u.tokens.cache_write_split(u.cache_creation), (3, 4 + 992));
 
     // Breakdown sums to more than the total: the breakdown is used as-is.
     let u = usage(json!({"input_tokens": 1, "output_tokens": 1,
         "cache_creation_input_tokens": 5,
         "cache_creation": {"ephemeral_5m_input_tokens": 3, "ephemeral_1h_input_tokens": 4}}));
-    assert_eq!(u.tokens.cache_write_split(), (3, 4));
+    assert_eq!(u.tokens.cache_write_split(u.cache_creation), (3, 4));
 }
 
 #[test]
@@ -460,14 +469,14 @@ fn iteration_cache_write_split_and_extra_fields() {
         "cache_creation": {"ephemeral_5m_input_tokens": 5, "ephemeral_1h_input_tokens": 4},
         "service_tier": "standard"});
     let it: UsageIteration = serde_json::from_value(with.clone()).unwrap();
-    assert_eq!(it.tokens.cache_write_split(), (5, 4));
+    assert_eq!(it.tokens.cache_write_split(it.cache_creation), (5, 4));
     assert_eq!(it.extra["service_tier"], json!("standard"));
     assert_eq!(serde_json::to_value(&it).unwrap(), with);
 
     let without = json!({"type": "message", "model": "m", "input_tokens": 1, "output_tokens": 1,
         "cache_creation_input_tokens": 9});
     let it: UsageIteration = serde_json::from_value(without).unwrap();
-    assert_eq!(it.tokens.cache_write_split(), (0, 9));
+    assert_eq!(it.tokens.cache_write_split(it.cache_creation), (0, 9));
 }
 
 #[test]
@@ -646,8 +655,62 @@ fn usage_json_round_trips_and_rejects_as_before() {
     assert!(serde_json::from_str::<Usage>(dup).is_err());
     let dup = r#"{"type": "message", "model": "m", "input_tokens": 1, "output_tokens": 2, "output_tokens": 3}"#;
     assert!(serde_json::from_str::<UsageIteration>(dup).is_err());
-    // A `null` cache counter reads as absent (and is dropped on re-serialisation).
-    let null = json!({"input_tokens": 1, "output_tokens": 2, "cache_read_input_tokens": null});
-    let usage: Usage = serde_json::from_value(null).unwrap();
-    assert_eq!(serde_json::to_value(&usage).unwrap(), levels[0]);
+    // A `null` cache counter reads as absent (and is dropped on re-serialisation), at both
+    // levels and through `usage_from_body`.
+    for f in ["cache_read_input_tokens", "cache_creation_input_tokens"] {
+        let mut null = levels[0].clone();
+        null[f] = Value::Null;
+        let usage: Usage = serde_json::from_value(null.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&usage).unwrap(), levels[0], "{f}");
+        let iteration: UsageIteration = serde_json::from_value(it(&null)).unwrap();
+        assert_eq!(
+            serde_json::to_value(&iteration).unwrap(),
+            it(&levels[0]),
+            "{f}"
+        );
+        let mut nested = levels[0].clone();
+        nested["iterations"] = json!([it(&null)]);
+        let served = usage_from_body(&body(nested)).unwrap();
+        let its = served.usage.iterations.unwrap();
+        assert_eq!(its[0].tokens.cache_read_input_tokens, None, "{f}");
+        assert_eq!(its[0].tokens.cache_creation_input_tokens, None, "{f}");
+        let served = usage_from_body(&body(null)).unwrap();
+        assert_eq!(
+            serde_json::to_value(&served.usage).unwrap(),
+            levels[0],
+            "{f}"
+        );
+    }
+}
+
+/// Round 1: `cache_creation` is deserialised directly (not buffered), so an unknown member
+/// `serde_json` cannot buffer (a number out of `f64` range, a lone surrogate escape) is
+/// skipped as before, at the top level and inside an iteration.
+#[test]
+fn cache_creation_unknown_members_are_skipped_unbuffered() {
+    let bs = char::from(0x5c_u8);
+    for odd in [
+        "1e400",
+        "-1e400",
+        r#"{"y":[1e400]}"#,
+        &format!(r#""{bs}ud800""#),
+    ] {
+        let cc =
+            format!(r#"{{"ephemeral_5m_input_tokens":1,"ephemeral_1h_input_tokens":2,"x":{odd}}}"#);
+        let it = format!(
+            r#"{{"type":"message","model":"m","input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":3,"cache_creation":{cc}}}"#
+        );
+        let top = format!(
+            r#"{{"input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":3,"cache_creation":{cc},"iterations":[{it}]}}"#
+        );
+        let usage: Usage = serde_json::from_str(&top).unwrap_or_else(|e| panic!("{odd}: {e}"));
+        let split = |c: Option<CacheCreation>| {
+            c.map(|c| (c.ephemeral_5m_input_tokens, c.ephemeral_1h_input_tokens))
+        };
+        assert_eq!(split(usage.cache_creation), Some((1, 2)), "{odd}");
+        let its = usage.iterations.unwrap();
+        assert_eq!(split(its[0].cache_creation), Some((1, 2)), "{odd}");
+        let body = format!(r#"{{"model":"m","usage":{top}}}"#);
+        assert!(usage_from_body(&body).is_some(), "{odd}");
+    }
 }

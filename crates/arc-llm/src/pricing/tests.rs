@@ -332,6 +332,7 @@ fn attempts_first(u: &Usage) -> Usage {
     let it = &u.iterations.as_ref().unwrap()[0];
     Usage {
         tokens: it.tokens,
+        cache_creation: it.cache_creation,
         ..Usage::default()
     }
 }

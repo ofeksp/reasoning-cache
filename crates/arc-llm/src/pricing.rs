@@ -18,7 +18,7 @@ use serde::de::IgnoredAny;
 use serde_json::{Map, Value};
 use toml::Spanned;
 
-use crate::wire::{MessagesRequest, TokenUsage, Usage};
+use crate::wire::{CacheCreation, MessagesRequest, TokenUsage, Usage};
 
 /// Environment variable naming a price table file that replaces the bundled one.
 pub const PRICES_PATH_ENV: &str = "ARC_PRICES_PATH";
@@ -232,12 +232,12 @@ struct Tokens {
 }
 
 impl Tokens {
-    fn of(t: &TokenUsage) -> Self {
+    fn of(t: &TokenUsage, breakdown: Option<CacheCreation>) -> Self {
         Self {
             input: t.input_tokens,
             output: t.output_tokens,
             cache_read: t.cache_read_tokens(),
-            cache_write: t.cache_write_split(),
+            cache_write: t.cache_write_split(breakdown),
         }
     }
     /// Prompt tokens for tier selection: input + cache writes + cache reads (D15).
@@ -403,7 +403,7 @@ impl PriceTable {
         match usage.iterations.as_deref() {
             Some(iterations) if !iterations.is_empty() => {
                 for it in iterations {
-                    let t = Tokens::of(&it.tokens);
+                    let t = Tokens::of(&it.tokens, it.cache_creation);
                     self.attempt(&mut cost, &it.model, &t, [&it.extra, &usage.extra]);
                 }
                 if !self.models.contains_key(served_model) {
@@ -411,7 +411,7 @@ impl PriceTable {
                 }
             }
             _ => {
-                let t = Tokens::of(&usage.tokens);
+                let t = Tokens::of(&usage.tokens, usage.cache_creation);
                 self.attempt(&mut cost, served_model, &t, [&usage.extra, &usage.extra]);
             }
         }
