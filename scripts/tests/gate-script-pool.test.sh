@@ -5,9 +5,9 @@
 # Its own HOME, TMPDIR and XDG_CACHE_HOME; no real build runs.
 # Run: scripts/tests/gate-script-pool.test.sh
 set -euo pipefail
-# Under a git hook git exports GIT_DIR etc.; clear them so the throwaway repos below are the ones
-# git acts on, never the real repository (A14).
-unset $(git rev-parse --local-env-vars)
+# Nothing of an enclosing git hook, gate, gate-pr or merge-pr reaches this test or the throwaway
+# repos and gates below (A14, tooling/03 r4): scripts/lib/env-reset.sh. What it needs, it sets.
+. "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset
 here="$(cd "$(dirname "$0")" && pwd)"
 t="$(cd "$(mktemp -d)" && pwd -P)"
 pids=()
@@ -16,14 +16,7 @@ cleanup() {
   rm -rf "$t"
 }
 trap cleanup EXIT
-unset CI GATE_SLOT_HELD GATE_SLOT_OWNER CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS \
-  CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR GATE_SLOT_WAIT GATE_NO_STAMP \
-  GATE_PR_TARGET_DIR RUSTFLAGS GATE_POLL_INTERVAL GATE_REPORT_INTERVAL GATE_SCRIPT_JOBS STUB_FAIL
-# Hermetic against an enclosing gate, gate-pr, merge-pr or pre-push hook (tooling/03 r4): none of
-# their knobs (GATE_*, MERGE_PR_*, PRE_COMMIT_*, PRE_PUSH_*) or build redirections reach the
-# throwaway gates below; what this test needs, it sets itself.
-unset $(env | sed -nE 's/^((GATE|MERGE_PR|PRE_COMMIT|PRE_PUSH)_[A-Za-z0-9_]*)=.*/\1/p') CARGO_INCREMENTAL \
-  CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
+unset CI CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS RUSTFLAGS STUB_FAIL
 export HOME="$t/home" XDG_CACHE_HOME="$t/cache" TMPDIR="$t/tmp" GATE_SLOTS=1 GATE_MIN_FREE_GB=0
 export GATE_POLL_INTERVAL=0.1 MARKS="$t/marks"
 # The slot's job cap the pool is clamped to: high enough for every bound used below, on any host.

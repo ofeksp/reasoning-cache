@@ -9,15 +9,19 @@
 # Jobs run concurrently, at most the slot's cargo job cap (CARGO_BUILD_JOBS; 4 in CI without it)
 # at once, or fewer with GATE_SCRIPT_JOBS (a larger value is clamped to the cap), longest first:
 # `# gate-weight: <seconds>` in a test file (its rough serial duration; default 5) orders them.
-# Each runs through scripts/lib/run-in-group in a process group of its own, with the GIT_DIR
-# family unset, and the GATE_*, MERGE_PR_*, PRE_COMMIT_*, PRE_PUSH_* and cargo target/incremental
-# variables of an enclosing gate, gate-pr or hook too, stdin from /dev/null, and its output in
+# Each runs through scripts/lib/run-in-group in a process group of its own, with nothing of an
+# enclosing gate, gate-pr or hook in its environment (gate_env_reset, scripts/lib/env-reset.sh:
+# the GIT_DIR family, GATE_*, MERGE_PR_*, PRE_COMMIT_*, PRE_PUSH_*, the cargo target/incremental
+# variables; the job cap stays), stdin from /dev/null, and its output in
 # <target>/gate-script-tests/<name>.out. After a failure no new job starts; the running ones
 # finish, then the phase fails naming each failed job and its output file (the last lines of it
 # are shown; passing jobs' output is not). With GATE_SCRIPT_FAILED_DIR set (scripts/gate-pr: next
 # to its log, so it outlives the throwaway worktree) a failed job's whole output is copied there
 # and that copy is named. The pool stops (and run-in-group stops each running test's group) as
 # soon as the gate's shell or its slot holder is gone.
+
+# shellcheck source=env-reset.sh
+. scripts/lib/env-reset.sh
 
 # Seconds run-in-group gives a test's leftover processes after TERM before KILL (B7; a leftover
 # fails the test whatever this is).
@@ -36,7 +40,7 @@ gate_script_jobs() {
   local f line listing wfile args tab=$'\t'
   for f in "$@"; do
     if grep -qx '# gate-jobs: split' "$f"; then
-      listing="$( (unset $(git rev-parse --local-env-vars); "$f" --gate-jobs) </dev/null)" ||
+      listing="$( (gate_env_reset; "$f" --gate-jobs) </dev/null)" ||
         { echo "gate: $f --gate-jobs failed" >&2; return 1; }
       while IFS= read -r line; do
         [[ -z "$line" ]] && continue
@@ -97,11 +101,7 @@ gate_script_pool() {
       local argv=()
       [[ -n "${argss[next]}" ]] && IFS="$tab" read -r -a argv <<<"${argss[next]}"
       (
-        unset $(git rev-parse --local-env-vars)
-        # Nothing of the enclosing gate, gate-pr, merge-pr or hook reaches a test (tooling/03 r4):
-        # their knobs and build redirections. The job cap (CARGO_BUILD_JOBS, test threads) stays.
-        unset $(env | sed -nE 's/^((GATE|MERGE_PR|PRE_COMMIT|PRE_PUSH)_[A-Za-z0-9_]*)=.*/\1/p') \
-          CARGO_INCREMENTAL CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
+        gate_env_reset # nothing of the enclosing gate, gate-pr, merge-pr or hook (tooling/03 r4)
         exec perl "$lib/run-in-group" "$owner" "$gate_script_grace" "${files[next]}" ${argv[@]+"${argv[@]}"}
       ) >"$out/${names[next]}.out" 2>&1 </dev/null &
       pids[next]=$!
