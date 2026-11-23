@@ -42,7 +42,8 @@ mkdir -p "$slots"
 cat >"$t/bin/gh" <<'EOF'
 #!/usr/bin/env bash
 echo "gh $*" >>"$STUB/calls"
-[[ -e "$STUB/fail" ]] && { echo "gh: simulated failure" >&2; exit 1; }
+# A failing call may still have printed something: print the answer, then fail.
+[[ -e "$STUB/fail" ]] && { [[ "$1 $2" == "pr list" ]] && cat "$STUB/prs"; echo "gh: simulated failure" >&2; exit 1; }
 case "$1 $2" in
   "pr list") cat "$STUB/prs" 2>/dev/null ;;
   "pr view")
@@ -140,6 +141,10 @@ mkwt gone --push
 mkwt gone2 --push
 # B2: never pushed, no PR -> kept.
 mkwt fresh
+# B2: at a commit that is in origin/main (the base) but is no merged PR's head -> kept.
+g -C "$repo" worktree add -q -b behind "$wts/behind" "$base"
+# B2: at a merged PR's head that never reached origin/main (gh says merged, git disagrees) -> kept.
+mkwt notinmain --push
 # B2 idle: everything dated 2020 -> deleted; with an untracked file, so B5 lists it as dirty.
 mkwt idle --old
 echo scratch >"$wts/idle/untracked.txt"
@@ -157,7 +162,7 @@ mkwt owntarget --old
 mkdir -p "$wts/owntarget/.cargo"
 printf '[build]\ntarget-dir = "elsewhere"\n' >"$wts/owntarget/.cargo/config.toml"
 
-for w in merged renamed detached moved open gone gone2 fresh idle usecargo useslot staleslot usecwd usefresh owntarget; do
+for w in merged renamed detached moved open gone gone2 fresh behind notinmain idle usecargo useslot staleslot usecwd usefresh owntarget; do
   mktarget "$wts/$w/target"
 done
 # The idle ones: every file of the worktree dated 2020 too.
@@ -185,9 +190,10 @@ tab="$(printf '\t')"
   echo "4${tab}MERGED${tab}slice/renamed${tab}$(tip renamed)${tab}false"
   echo "5${tab}MERGED${tab}detached${tab}$(tip detached)${tab}false"
   echo "6${tab}MERGED${tab}fork-branch${tab}$(tip moved)${tab}true"
-  echo "11${tab}MERGED${tab}x${tab}$base${tab}false"
-  echo "12${tab}OPEN${tab}y${tab}$base${tab}false"
-  echo "13${tab}OPEN${tab}z${tab}$base${tab}false"
+  echo "7${tab}MERGED${tab}notinmain${tab}$(tip notinmain)${tab}false"
+  echo "11${tab}MERGED${tab}x${tab}0123456789abcdef0123456789abcdef01234567${tab}false"
+  echo "12${tab}OPEN${tab}y${tab}0123456789abcdef0123456789abcdef01234567${tab}false"
+  echo "13${tab}OPEN${tab}z${tab}0123456789abcdef0123456789abcdef01234567${tab}false"
 } >"$STUB/prs"
 
 # Review copies: PR 11 merged -> deleted; PR 12 open and recent -> kept; PR 13 open but idle ->
@@ -314,12 +320,24 @@ rm -f "$STUB/fail"
   bad "B2: idle kept" "$t/nogh.out"
 decoys_ok && ok "Bounds: decoys survive (no gh)" || bad "Bounds: decoy touched (no gh)" "$t/nogh.out"
 
+# --- Facts fail closed: origin/main missing -> merged and gone are not cleaned --------------------
+mainref="$(g -C "$t/origin.git" rev-parse refs/heads/main)"
+g -C "$t/origin.git" update-ref -d refs/heads/main
+run_ct nomain.out --gate-pr-cap-gb 100
+g -C "$t/origin.git" update-ref refs/heads/main "$mainref"
+[[ $rc != 0 ]] && exists "$wts/merged/target/debug/deps/libbig.rlib" && grep -qi "warning.*origin/main" "$t/nomain.out" &&
+  ok "facts: origin/main missing -> merged kept, warning, non-zero exit" || bad "facts: no origin/main, exit $rc" "$t/nomain.out"
+
 # --- A normal run -------------------------------------------------------------------------------
 run_ct run.out --gate-pr-cap-gb 100
 [[ $rc == 0 ]] && ok "normal run exits 0" || bad "normal run exited $rc" "$t/run.out"
 [[ ! -e "$wts/merged/target" && -f "$wts/merged/merged.txt" ]] && ok "B2: merged (PR merged at the tip) target deleted, worktree kept" ||
   bad "B2: merged target" "$t/run.out"
 exists "$wts/moved/target/debug/deps/libbig.rlib" && ok "B2: merged PR at another SHA than the tip (and a cross-repository PR at the tip): kept" || bad "B2: moved deleted" "$t/run.out"
+exists "$wts/behind/target/debug/deps/libbig.rlib" && ok "B2: a commit in origin/main that is no merged PR's head: kept" ||
+  bad "B2: behind deleted" "$t/run.out"
+exists "$wts/notinmain/target/debug/deps/libbig.rlib" && ok "B2: a merged PR's head that is not in origin/main: kept" ||
+  bad "B2: notinmain deleted" "$t/run.out"
 [[ ! -e "$wts/renamed/target" && ! -e "$wts/detached/target" ]] &&
   ok "B2: merged at the tip under another local branch name, or detached: deleted" || bad "B2: renamed/detached kept" "$t/run.out"
 exists "$wts/open/target/debug/deps/libbig.rlib" && ok "B2: open, recently built: kept" || bad "B2: open deleted" "$t/run.out"
