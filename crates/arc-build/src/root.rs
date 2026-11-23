@@ -297,11 +297,7 @@ impl Builder {
     fn root_inputs<'a>(
         &self,
         analysis: &'a Analysis,
-        RootTexts {
-            query,
-            transcript,
-            golden,
-        }: RootTexts<'_>,
+        texts: RootTexts<'_>,
         reference: &Reference,
         judge: &Judge,
         library: &FunctionLibrary,
@@ -309,32 +305,15 @@ impl Builder {
         let cfg = self.config();
         let mut problems = validate::parameters(&analysis.parameters, cfg);
         problems.extend(validate::plan(&analysis.plan, &analysis.parameters, cfg));
-        let texts = [
-            ("query", query, cfg.max_query_bytes),
-            ("transcript", transcript, cfg.max_transcript_bytes),
-            // Also J's expected answer (`max_query_bytes`), as in `build_cache` (D52 g).
-            (
-                "golden label",
-                golden,
-                cfg.max_text_bytes.min(cfg.max_query_bytes),
-            ),
-        ];
-        for (what, text, cap) in texts {
-            if let Some(len) = prompts::over_cap(text, cap) {
-                problems.push(format!(
-                    "the {what} is at least {len} bytes as sent, over the cap of {cap}"
-                ));
-            } else if text.trim().is_empty() {
-                problems.push(format!("the {what} is empty"));
-            }
-        }
+        // As in `build_cache` (D52 g).
+        problems.extend(prompts::root_text_problems(texts, cfg));
         if let Err(e) = judge.check_reference(reference) {
             problems.push(e.to_string());
         }
         if !Arc::ptr_eq(self.budget(), judge.budget()) {
             problems.push("the judge must share the builder's build budget".to_owned());
         }
-        if analysis.parameters.template == query {
+        if analysis.parameters.template == texts.query {
             problems
                 .push("the template is the query itself: the entry keys must differ".to_owned());
         }

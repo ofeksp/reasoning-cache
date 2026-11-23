@@ -507,27 +507,8 @@ fn timer_enabled() -> bool {
 fn check_inputs(texts: RootTexts<'_>, env: &BuildEnv) -> Result<(), BuildError> {
     let cfg = &env.builder;
     cfg.validate().map_err(BuildError::Config)?;
-    let mut problems = Vec::new();
-    // As sent (escaped, D52 g), as every phase measures them; the golden label is also J's
-    // expected answer (`max_query_bytes`).
-    let checks = [
-        ("query", texts.query, cfg.max_query_bytes),
-        ("transcript", texts.transcript, cfg.max_transcript_bytes),
-        (
-            "golden label",
-            texts.golden,
-            cfg.max_text_bytes.min(cfg.max_query_bytes),
-        ),
-    ];
-    for (what, text, cap) in checks {
-        if let Some(len) = prompts::over_cap(text, cap) {
-            problems.push(format!(
-                "the {what} is at least {len} bytes as sent, over the cap of {cap}"
-            ));
-        } else if text.trim().is_empty() {
-            problems.push(format!("the {what} is empty"));
-        }
-    }
+    // As sent (escaped, D52 g), as every phase measures them.
+    let mut problems = prompts::root_text_problems(texts, cfg);
     if let Err(e) = env.host.validate() {
         problems.push(e.to_string());
     }

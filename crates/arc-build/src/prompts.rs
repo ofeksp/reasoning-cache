@@ -9,6 +9,9 @@
 
 use serde_json::Value;
 
+use crate::BuilderConfig;
+use crate::root::RootTexts;
+
 /// Opens the data section of a user message.
 pub const DATA_OPEN: &str = "<untrusted-data>";
 /// Closes the data section of a user message.
@@ -228,6 +231,25 @@ pub(crate) fn text_problem(what: &str, text: &str, cap: usize) -> Option<String>
             .is_empty()
             .then(|| format!("the {what} is empty"))
     }
+}
+
+/// The problems with a root's texts (D44 b, D52 g), in this order: the query
+/// (`max_query_bytes`), the transcript (`max_transcript_bytes`) and the golden label, which is
+/// also J's expected answer (`min(max_text_bytes, max_query_bytes)`). `build_cache`'s up-front
+/// check and root validation both use it.
+pub(crate) fn root_text_problems(texts: RootTexts<'_>, cfg: &BuilderConfig) -> Vec<String> {
+    [
+        ("query", texts.query, cfg.max_query_bytes),
+        ("transcript", texts.transcript, cfg.max_transcript_bytes),
+        (
+            "golden label",
+            texts.golden,
+            cfg.max_text_bytes.min(cfg.max_query_bytes),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(what, text, cap)| text_problem(what, text, cap))
+    .collect()
 }
 
 /// Bytes `c` takes in a JSON string as `serde_json` writes it, `<` as six.
