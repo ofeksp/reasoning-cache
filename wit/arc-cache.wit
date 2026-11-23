@@ -10,9 +10,12 @@ interface host {
     not-found(string), invalid-json(string),
     /// A per-invocation limit (D29) refused the call. The budget for JSON returned to the
     /// guest (`max_returned_bytes`) is special: once one JSON return is refused, the budget is
-    /// used up for the rest of the invocation, for the whole `do` tree. Every later `load`
-    /// (callee payload loads included), `outputs` read, `convert`/`smart-convert`/`extract`/
-    /// `invoke-tool` result and `lm` call then gets `limit` as well.
+    /// used up for the rest of the invocation, for the whole `do` tree. Every later read that
+    /// would return JSON (a `load` or `outputs` hit, callee payload loads included, `to-json`,
+    /// a `convert` or `smart-convert` result) then gets `limit`, while a miss (`load`,
+    /// `outputs.load` or `outputs.get` finding nothing) still returns `none`; the model- and
+    /// tool-backed calls (`lm`, `extract`, `smart-convert`'s model fallback, `invoke-tool`) get
+    /// `limit` before they run.
     limit(string),
     callee-failed(string), unsupported(string), llm(string),
   }
