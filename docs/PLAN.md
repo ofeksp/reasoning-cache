@@ -43,7 +43,7 @@ Dependencies: M1 → M3 → M4 → M5 → M6. M2 runs in parallel with M1 (diffe
 **Quality track (user, 2026-11-23):** a whole-repo review for simplicity, reuse, design and
 Rust quality (`docs/reviews/quality-2026-11-triage.md`) runs as slices `docs/slices/quality/`
 before the M4 integration review. Wave 1 done (01 #116, 02 #117, 03 #118); wave 2: 04 #122 and 08 #123
-done, 06 #124 merging, 07 running, then 05.
+done, 06 #124 done, 07 running, then 05.
 
 ## Follow-ups
 Confirmed findings deferred out of a slice (`docs/ORCHESTRATION.md`, Slice cycle step 5). The
