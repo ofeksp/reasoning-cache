@@ -7,9 +7,11 @@
 # jobs, one per line, `<file whose gate-weight applies><TAB><arg>[<TAB><arg>...]`, and each line
 # runs as `<test> <args>` (git-env-isolation: its control cases, and one A14 rerun per script test).
 # Jobs run concurrently, at most the slot's cargo job cap (CARGO_BUILD_JOBS; 4 in CI without it)
-# at once, or fewer with GATE_SCRIPT_JOBS (a larger value is clamped to the cap), longest first: `# gate-weight: <seconds>` in a test file (its rough
-# serial duration; default 5) orders them. Each runs through scripts/lib/run-in-group in a process
-# group of its own, with the GIT_DIR family unset and stdin from /dev/null, its output in
+# at once, or fewer with GATE_SCRIPT_JOBS (a larger value is clamped to the cap), longest first:
+# `# gate-weight: <seconds>` in a test file (its rough serial duration; default 5) orders them.
+# Each runs through scripts/lib/run-in-group in a process group of its own, with the GIT_DIR
+# family unset, and the GATE_*, MERGE_PR_*, PRE_COMMIT_*, PRE_PUSH_* and cargo target/incremental
+# variables of an enclosing gate, gate-pr or hook too, stdin from /dev/null, and its output in
 # <target>/gate-script-tests/<name>.out. After a failure no new job starts; the running ones
 # finish, then the phase fails naming each failed job and its output file (the last lines of it
 # are shown; passing jobs' output is not). With GATE_SCRIPT_FAILED_DIR set (scripts/gate-pr: next
@@ -96,6 +98,10 @@ gate_script_pool() {
       [[ -n "${argss[next]}" ]] && IFS="$tab" read -r -a argv <<<"${argss[next]}"
       (
         unset $(git rev-parse --local-env-vars)
+        # Nothing of the enclosing gate, gate-pr, merge-pr or hook reaches a test (tooling/03 r4):
+        # their knobs and build redirections. The job cap (CARGO_BUILD_JOBS, test threads) stays.
+        unset $(env | sed -nE 's/^((GATE|MERGE_PR|PRE_COMMIT|PRE_PUSH)_[A-Za-z0-9_]*)=.*/\1/p') \
+          CARGO_INCREMENTAL CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
         exec perl "$lib/run-in-group" "$owner" "$gate_script_grace" "${files[next]}" ${argv[@]+"${argv[@]}"}
       ) >"$out/${names[next]}.out" 2>&1 </dev/null &
       pids[next]=$!

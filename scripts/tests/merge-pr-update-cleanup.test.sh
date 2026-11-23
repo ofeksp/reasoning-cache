@@ -16,6 +16,11 @@ trap 'rm -rf "$t"' EXIT
 unset CI GATE_SLOT_HELD GATE_SLOT_OWNER GATE_SLOT_WAIT GATE_NO_STAMP GATE_PR_TARGET_DIR \
   CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR MERGE_PR_UPDATE_TRIES \
   MERGE_PR_UPDATE_AUTH GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL EMAIL
+# Hermetic against an enclosing gate, gate-pr, merge-pr or pre-push hook (tooling/03 r4): none of
+# their knobs (GATE_*, MERGE_PR_*, PRE_COMMIT_*, PRE_PUSH_*) or build redirections reach the
+# throwaway gates below; what this test needs, it sets itself.
+unset $(env | sed -nE 's/^((GATE|MERGE_PR|PRE_COMMIT|PRE_PUSH)_[A-Za-z0-9_]*)=.*/\1/p') CARGO_INCREMENTAL \
+  CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
 export HOME="$t/home" XDG_CACHE_HOME="$t/cache" TMPDIR="$t/tmp" STUB="$t/stub" MARKS="$t/marks"
 export GIT_CONFIG_NOSYSTEM=1 MERGE_PR_HEAD_WAIT=5
 mkdir -p "$HOME" "$TMPDIR" "$t/bin" "$STUB" "$MARKS"

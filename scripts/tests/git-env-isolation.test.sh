@@ -7,7 +7,9 @@
 # index, status, worktree files, linked worktrees, and every file of its git dir except objects,
 # reflogs and the index (config, hooks, FETCH_HEAD, ...). The same runs also set the caller's cargo
 # target variables (CARGO_TARGET_DIR, CARGO_BUILD_TARGET_DIR, CARGO_BUILD_BUILD_DIR) to a sentinel
-# dir, which must stay empty: no test writes a stamp or build into the caller's target.
+# dir, which must stay empty: no test writes a stamp or build into the caller's target. Likewise
+# GATE_SCRIPT_FAILED_DIR, which gate-pr exports (tooling/03 r4): no test's inner gate keeps its
+# failures in the caller's dir.
 # Two built-in leaky fake tests (a hook written, a worktree added) must be caught, so the snapshot
 # is known to see those writes.
 # Run: scripts/tests/git-env-isolation.test.sh   (a few minutes: it runs every other test in turn)
@@ -40,10 +42,10 @@ case "$mode" in
 esac
 t="$(cd "$(mktemp -d)" && pwd -P)"
 trap 'rm -rf "$t"' EXIT
-s="$t/sentinel" ct="$t/caller-target"
+s="$t/sentinel" ct="$t/caller-target" cf="$t/caller-failed"
 
 mk_sentinel() {
-  rm -rf "$s" "$ct" "$t/leak-wt"
+  rm -rf "$s" "$ct" "$cf" "$t/leak-wt"
   git init -q "$s"
   echo keep >"$s/file"
   git -C "$s" add -A
@@ -82,7 +84,7 @@ check() {
   before="$(snap)"
   set +e
   GIT_DIR="$s/.git" GIT_WORK_TREE="$s" CARGO_TARGET_DIR="$ct" CARGO_BUILD_TARGET_DIR="$ct" \
-    CARGO_BUILD_BUILD_DIR="$ct" bash "$f" >"$t/$name.out" 2>&1
+    CARGO_BUILD_BUILD_DIR="$ct" GATE_SCRIPT_FAILED_DIR="$cf" bash "$f" >"$t/$name.out" 2>&1
   rc=$?
   set -e
   after="$(snap)"
@@ -92,6 +94,9 @@ check() {
     return 1
   elif [[ -e "$ct" ]]; then
     echo "$name wrote into the caller's cargo target: $(find "$ct" | head -3 | tr '\n' ' ')"
+    return 1
+  elif [[ -e "$cf" ]]; then
+    echo "$name wrote into the caller's GATE_SCRIPT_FAILED_DIR (gate-pr's kept failures): $(find "$cf" | head -3 | tr '\n' ' ')"
     return 1
   elif [[ $rc != 0 ]]; then
     echo "$name exited $rc with GIT_DIR/GIT_WORK_TREE and the cargo target variables set"

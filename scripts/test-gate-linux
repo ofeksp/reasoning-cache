@@ -19,6 +19,11 @@ set -uo pipefail
 # Under a git hook git exports GIT_DIR etc.; clear them so the throwaway repos below (and the
 # gate-linux runs on them) are the ones git acts on, never the invoking repository (A14).
 unset $(git rev-parse --local-env-vars)
+# Hermetic against an enclosing gate, gate-pr, merge-pr or pre-push hook (tooling/03 r4): none of
+# their knobs (GATE_*, MERGE_PR_*, PRE_COMMIT_*, PRE_PUSH_*) or build redirections reach the
+# throwaway gates below; what this test needs, it sets itself.
+unset $(env | sed -nE 's/^((GATE|MERGE_PR|PRE_COMMIT|PRE_PUSH)_[A-Za-z0-9_]*)=.*/\1/p') CARGO_INCREMENTAL \
+  CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
 
 gate_linux="$(cd "$(dirname "$0")" && pwd)/gate-linux"
 root="$(mktemp -d "${TMPDIR:-/tmp}/test-gate-linux.XXXXXX")"

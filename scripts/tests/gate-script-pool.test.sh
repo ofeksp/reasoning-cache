@@ -19,6 +19,11 @@ trap cleanup EXIT
 unset CI GATE_SLOT_HELD GATE_SLOT_OWNER CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS \
   CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR GATE_SLOT_WAIT GATE_NO_STAMP \
   GATE_PR_TARGET_DIR RUSTFLAGS GATE_POLL_INTERVAL GATE_REPORT_INTERVAL GATE_SCRIPT_JOBS STUB_FAIL
+# Hermetic against an enclosing gate, gate-pr, merge-pr or pre-push hook (tooling/03 r4): none of
+# their knobs (GATE_*, MERGE_PR_*, PRE_COMMIT_*, PRE_PUSH_*) or build redirections reach the
+# throwaway gates below; what this test needs, it sets itself.
+unset $(env | sed -nE 's/^((GATE|MERGE_PR|PRE_COMMIT|PRE_PUSH)_[A-Za-z0-9_]*)=.*/\1/p') CARGO_INCREMENTAL \
+  CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
 export HOME="$t/home" XDG_CACHE_HOME="$t/cache" TMPDIR="$t/tmp" GATE_SLOTS=1 GATE_MIN_FREE_GB=0
 export GATE_POLL_INTERVAL=0.1 MARKS="$t/marks"
 # The slot's job cap the pool is clamped to: high enough for every bound used below, on any host.
@@ -189,6 +194,19 @@ rm -rf "$r/target"
   ok "B6: with GATE_SCRIPT_FAILED_DIR the whole failing output survives the target and is the path named" ||
   bad "B6: kept output (exit $rc)" "$t/kept.txt"
 rm "$r/scripts/tests/broken.test.sh"; commit "$r"
+
+# --- r4: nothing gate-pr / merge-pr / a hook exports reaches a script test; the job cap does ----
+r="$(mkrepo hostile)"
+fake "$r" envdump.test.sh 'env | grep -E "^(GATE_|MERGE_PR_|PRE_COMMIT_|PRE_PUSH_|CARGO_INCREMENTAL=|CARGO_TARGET_DIR=|CARGO_BUILD_TARGET_DIR=|CARGO_BUILD_BUILD_DIR=)" >"$MARKS/leaked-env" || true
+echo "jobs=${CARGO_BUILD_JOBS-unset}" >"$MARKS/jobs-env"'
+commit "$r"
+gate "$r" "$t/hostile.out" GATE_SCRIPT_FAILED_DIR="$t/hostile-failed" GATE_NO_STAMP=1 GATE_PR_TARGET_DIR="$t/hostile-pr" \
+  GATE_PR_NO_COMMENT=1 MERGE_PR_UPDATE_AUTH="$t/hostile-auth" MERGE_PR_UPDATE_TRIES=1 MERGE_PR_HEAD_WAIT=1 \
+  PRE_COMMIT_TO_REF=0000 PRE_PUSH_LS_REMOTE_TIMEOUT=1 CARGO_INCREMENTAL=1 CARGO_TARGET_DIR="$t/hostile-target" \
+  CARGO_BUILD_TARGET_DIR="$t/hostile-target" CARGO_BUILD_BUILD_DIR="$t/hostile-target" CARGO_BUILD_JOBS=3
+[[ $rc == 0 && ! -s "$MARKS/leaked-env" && "$(cat "$MARKS/jobs-env")" == "jobs=3" ]] &&
+  ok "r4: the gate's, gate-pr's, merge-pr's and the hook's variables do not reach a script test; the job cap does" ||
+  bad "r4: leaked into a script test (exit $rc)" "$MARKS/leaked-env" "$MARKS/jobs-env" "$t/hostile.out"
 
 # --- B6: split tests (A14 reruns) are jobs of the same pool --------------------------------------
 r="$(mkrepo split)"
