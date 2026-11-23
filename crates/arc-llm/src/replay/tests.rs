@@ -769,8 +769,23 @@ fn recording_refuses_hidden_secrets() {
             two_blocks("sk-a", "nt-api03-SECRETVALUE"),
             false,
         ),
+        // Round 1 (security addendum): the first block starts with a JSON value the nested
+        // scan decodes; its strings must not split the field's concatenation.
+        (
+            "split across blocks, after a quoted word",
+            two_blocks(r#""w" sk-a"#, "nt-api03-SECRETVALUE"),
+            false,
+        ),
+        (
+            "split across blocks, after an array",
+            two_blocks(r#"["w"] sk-a"#, "nt-api03-SECRETVALUE"),
+            false,
+        ),
     ];
     for (name, body, unscannable) in cases {
+        if !unscannable {
+            assert!(may_contain(&body, KEY), "{name}: kept body");
+        }
         let dir = crate::test_util::private_tempdir();
         let fake = FakeTransport::new();
         fake.push_raw(body.clone());

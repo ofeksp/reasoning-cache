@@ -16,12 +16,12 @@ const MAX_NESTED_JSON: u8 = 4;
 const MAX_JSON_DEPTH: usize = 100;
 
 /// Scan work allowed per byte of fixture text (D50 b): each nesting level decodes at most
-/// the bytes of the level above, and each decoded byte costs at most 5 (visited, appended
-/// to two concatenations, and for an object key also looked up and copied once as a field
+/// the bytes of the level above, and each decoded byte costs at most 6 (visited, appended
+/// to three concatenations, and for an object key also looked up and copied once as a field
 /// name), plus 1 for a leniently unescaped copy when a string is not decoded completely
 /// (broken JSON is partly decoded and also unescaped, at every level); so no fixture can
-/// need more than 6 × (1 + [`MAX_NESTED_JSON`]) per byte.
-pub(crate) const SCAN_WORK_PER_BYTE: usize = 6 * (1 + MAX_NESTED_JSON as usize);
+/// need more than 7 × (1 + [`MAX_NESTED_JSON`]) per byte.
+pub(crate) const SCAN_WORK_PER_BYTE: usize = 7 * (1 + MAX_NESTED_JSON as usize);
 /// Scan work allowed on top of [`SCAN_WORK_PER_BYTE`] (D50 b).
 pub(crate) const SCAN_WORK_BASE: usize = 64 * 1024;
 
@@ -95,8 +95,12 @@ pub(crate) struct Scan {
     all: String,
     /// Field name → index into `by_field`; each name is looked up once per object member.
     fields: HashMap<String, usize>,
-    /// Per field, its decoded strings in order (index 0: keys and top-level strings).
+    /// Per field, its decoded strings in order (index 0: keys and top-level strings),
+    /// including the strings decoded from inside them.
     by_field: Vec<String>,
+    /// Per field and nesting level, only the strings found at that level, so strings decoded
+    /// from inside one value never split the next value of the field (D50 b).
+    by_level: HashMap<(usize, u8), String>,
     /// Leniently unescaped copies of strings with a backslash that were not decoded.
     unescaped: String,
     /// Bytes visited, appended, and field names looked up or copied.
@@ -113,6 +117,7 @@ impl Scan {
             all: String::new(),
             fields: HashMap::from([(String::new(), 0)]),
             by_field: vec![String::new()],
+            by_level: HashMap::new(),
             unescaped: String::new(),
             work: 0,
             limit,
@@ -165,11 +170,12 @@ impl Scan {
 
     /// Take the decoded string `s` found under `field`; scan it as JSON too, if it is.
     fn string(&mut self, s: &str, field: usize, depth: u8) -> Result<(), &'static str> {
-        self.charge(s.len().saturating_mul(3))?;
+        self.charge(s.len().saturating_mul(4))?;
         self.all.push_str(s);
         if let Some(v) = self.by_field.get_mut(field) {
             v.push_str(s);
         }
+        self.by_level.entry((field, depth)).or_default().push_str(s);
         // Not JSON (or partly): what was visited stays, which only adds to the check. A scan
         // stopped by a bound is not "not JSON": it stops the whole scan.
         let decoded = depth < MAX_NESTED_JSON && self.json(s, field, depth + 1).is_ok();
@@ -189,7 +195,12 @@ impl Scan {
     pub(crate) fn texts(&self) -> impl Iterator<Item = &str> {
         [self.all.as_str(), self.unescaped.as_str()]
             .into_iter()
-            .chain(self.by_field.iter().map(String::as_str))
+            .chain(
+                self.by_field
+                    .iter()
+                    .chain(self.by_level.values())
+                    .map(String::as_str),
+            )
     }
 }
 

@@ -371,7 +371,8 @@ impl Transport for ReplayTransport {
 /// - strings that are themselves JSON, decoded and scanned again (up to 4 levels deep);
 /// - the concatenation of all decoded strings, and of the values of each field name (e.g.
 ///   every `text` block, in order; array items count under the array's field), so a key
-///   split across strings is caught.
+///   split across strings is caught (also per nesting level, so JSON decoded from inside one
+///   value cannot split a key across the next).
 ///
 /// The scan's work (bytes of decoded strings visited, appended to the concatenations, and
 /// field names looked up or copied), and so its memory, is bounded by

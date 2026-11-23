@@ -21,7 +21,8 @@ fn scan_work_is_bounded() {
     assert!(scan.work <= 8 * body.len(), "work {}", scan.work);
     // Memory is bounded by the same count.
     let names: usize = scan.fields.keys().map(String::len).sum();
-    let held = scan.all.len() + names + scan.by_field.iter().map(String::len).sum::<usize>();
+    let fields = scan.by_field.iter().chain(scan.by_level.values());
+    let held = scan.all.len() + names + fields.map(String::len).sum::<usize>();
     assert!(held <= scan.work, "held {held} > work {}", scan.work);
 
     // Over the bound: refused, before allocating past it.
