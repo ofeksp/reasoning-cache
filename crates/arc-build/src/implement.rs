@@ -1021,17 +1021,28 @@ async fn blocking<T: Send + 'static>(
 /// Marks a previous source the host cut to its size bound.
 const CUT_MARK: &str = "\n// … [the host cut the rest of this file]";
 
+/// What the host shows instead of a part of the previous candidate too large to repeat.
+const OMITTED: &str = "(omitted by the host: too large to repeat)";
+
 /// The previous candidate as B sees it again, at most `cap` bytes as sent (escaped, every `<`
-/// six bytes): its source cut with [`CUT_MARK`] to fit, its `test_inputs` replaced by a note
-/// when they alone take more than a quarter of `cap`.
+/// six bytes): its source cut with [`CUT_MARK`] to fit, or a reused description that does not
+/// fit replaced by [`OMITTED`]; its `test_inputs` replaced by [`OMITTED`] when they alone take
+/// more than a quarter of `cap`.
 fn bounded_previous(reply: &Checked<'_>, cap: usize) -> Value {
     let mut inputs = json!(reply.inputs.test());
     if !inputs.is_null() && sent_len(&inputs) > cap / 4 {
-        inputs = json!("(omitted by the host: too large to repeat)");
+        inputs = json!(OMITTED);
     }
     let source = match &reply.choice {
         // A reuse reply: the offered description B named (at most `max_text_bytes`).
-        Choice::Reused(hit) => return json!({"reuse": hit.description, "test_inputs": inputs}),
+        Choice::Reused(hit) => {
+            let whole = json!({"reuse": hit.description, "test_inputs": inputs});
+            return if sent_len(&whole) <= cap {
+                whole
+            } else {
+                json!({"reuse": OMITTED, "test_inputs": inputs})
+            };
+        }
         Choice::Written(source) => source,
     };
     let whole = json!({"source": source, "test_inputs": inputs});

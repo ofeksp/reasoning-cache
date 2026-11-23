@@ -2515,6 +2515,38 @@ async fn reused_function_still_needs_own_narration() {
     assert_eq!(o.j.len(), 0, "not judged");
 }
 
+/// quality/07 item 5: after a failed reuse reply whose `{"reuse", "test_inputs"}` is over
+/// `max_reply_bytes` as sent (every `<` six bytes), B's next `previous` is within the cap and
+/// names the reuse with the host's omission note; the `test_inputs` are kept. An arm exactly
+/// at the cap is shown whole.
+#[tokio::test]
+async fn previous_reuse_is_bounded_as_sent() {
+    let long = format!("{ADD_AGAIN} {}", "<".repeat(400));
+    let env = env_lib(&[(long.as_str(), MODAL_RS, &[FIRST, SECOND], &["the sum"])]);
+    let reuse = reuse_reply(&long, &json!("missing"), &json!(0));
+    let arm = json!({"reuse": long, "test_inputs": {FIRST: "missing", SECOND: 0}});
+    let arm_len = prompts::escape(&arm.to_string()).len();
+    let previous_at = async |cap: usize| {
+        assert!(reuse.len() <= cap, "the reply itself fits: {}", reuse.len());
+        let mut c = cfg(5, 0);
+        c.max_reply_bytes = cap;
+        let o = run("add", &[&reuse, &add_reply()], &[PASS], c, &env).await;
+        assert_eq!(o.result.unwrap().reused, None);
+        let fb = feedback_of(&o.b[1]);
+        assert_eq!(fb[0].0, "outputs", "the reuse was offered and failed");
+        let previous = data(&o.b[1])["previous"].clone();
+        let sent = prompts::escape(&previous.to_string()).len();
+        assert!(sent <= cap, "{cap}: {sent}: {previous}");
+        previous
+    };
+    let omitted = json!({"reuse": "(omitted by the host: too large to repeat)",
+                         "test_inputs": {FIRST: "missing", SECOND: 0}});
+    assert!(arm_len > 2048, "{arm_len}");
+    assert_eq!(previous_at(2048).await, omitted);
+    assert_eq!(previous_at(arm_len - 1).await, omitted);
+    assert_eq!(previous_at(arm_len).await, arm);
+}
+
 #[tokio::test]
 async fn reuse_rejected_then_written() {
     // The reused function stores none of the planned outputs: feedback, then a written
