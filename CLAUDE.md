@@ -62,10 +62,11 @@ A change is done only when `scripts/gate test` passes. Never bypass hooks (`--no
   their decision.
 
 ## Layout
-- `crates/arc-core`: semantic functions, Context layers, registries, primitives
-- `crates/arc-embed`: embedder trait, EmbeddingGemma (ONNX today; `candle` + v1 per D33), vector index
+- `crates/arc-core`: Context layers, description registries (data only; primitives run in `arc-host`, D25)
+- `crates/arc-embed`: embedder trait + fake, vector index, EmbeddingGemma (ONNX loader disabled per D49; `candle` + v1 per D33)
 - `crates/arc-llm`: roles S/B/T/G/J, Anthropic client, record/replay
-- `crates/arc-host`: cache execution host (wasmtime components, import allowlist, guest build)
+- `crates/arc-host`: cache execution host (wasmtime components, import allowlist, primitives, guest build)
+- `crates/arc-build`: construction pipeline B (§2.2.1 phases, Phase 5 loop, root validation, signed cache store)
 - `crates/arc-cli`: `arc` binary
 - `guests/`: separate `wasm32-wasip2` workspace (guest SDK `arc-guest`, test fixtures)
 - `wit/`: `arc-cache.wit`, the host/guest contract
