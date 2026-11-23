@@ -2,7 +2,7 @@
 # Fake `gh` for the script tests. Reads canned JSON from $STUB_DIR and applies --jq with jq, so
 # the scripts' real filters run. Files: repo (owner/name), pr.json (gh pr view fields),
 # comments.json (issue comments array), branch-<name>.json, fail (any gh call exits 1),
-# fail-pr (only `gh pr view` exits 1),
+# fail-pr (only `gh pr view` exits 1), prs.json (`gh pr list` array; missing = []),
 # move-head-on-comments (holds a SHA: after serving the comments, pr.json's head becomes it, to
 # simulate a push between two calls), delay-repo (seconds `gh repo view` sleeps),
 # calls (each call's arguments are appended here).
@@ -19,6 +19,9 @@ case "${args[0]} ${args[1]:-}" in
   "pr view")
     [[ -e "$d/fail-pr" ]] && { echo "stub-gh: pr view failing" >&2; exit 1; }
     n="${args[2]}"; f="$d/pr-$n.json"; [[ -e "$f" ]] || f="$d/pr.json"
+    jq -r "$jqf" "$f" ;;
+  "pr list")
+    f="$d/prs.json"; [[ -e "$f" ]] || { echo '[]' >"$d/prs.json"; }
     jq -r "$jqf" "$f" ;;
   "pr comment")
     f=""; for ((i = 0; i < ${#args[@]}; i++)); do [[ "${args[$i]}" == --body-file ]] && f="${args[$((i + 1))]}"; done
