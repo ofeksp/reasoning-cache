@@ -33,10 +33,14 @@ fn shared_target() -> PathBuf {
 }
 
 /// The default config for `cache`, with the shared target directory and a work directory of
-/// its own (under `cache`).
+/// its own (under `cache`). The target-size cap is lifted: the shared target persists across
+/// runs in a checkout and grows (e.g. when the managed cargo home path changes, cargo rebuilds
+/// deps next to the old ones), so the default 2 GiB cap could fire first and flip a test that
+/// asserts success or another refusal. Tests of the cap set their own target and cap.
 fn private_config(cache: &Path) -> FunctionBuildConfig {
     let mut config = FunctionBuildConfig::new(cache);
     config.target_dir = shared_target();
+    config.max_target_bytes = u64::MAX;
     config.registry_source = real_cargo_home();
     config
 }
