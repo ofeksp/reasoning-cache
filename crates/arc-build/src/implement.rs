@@ -42,12 +42,11 @@ use arc_core::{Context, ContextConfig, ContextError, Outputs, RegistryError, Val
 use arc_embed::Embedder;
 use arc_host::{
     BuiltComponent, CacheModule, ComponentDigest, ExecError, Executor, FunctionBuildConfig,
-    FunctionRegistry, HostError, SourceGate, build_component,
+    FunctionRegistry, HostError, SourceGate, build_component, function_build::component_file_name,
 };
 use arc_llm::Role;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha2::{Digest as _, Sha256};
 
 use crate::artifacts::{Analysis, PlannedFunction};
 use crate::cost::{BuildBudget, CostCapError, PrimitiveMeter};
@@ -775,7 +774,7 @@ impl Target<'_> {
         // The build's content-addressed output (D35), checked before the build: a file that
         // was already there is not this call's to remove (D43 h).
         // Any other path the build returns is never removed.
-        let expected = dir.join(format!("{}.wasm", hex::encode(Sha256::digest(&source))));
+        let expected = dir.join(component_file_name(&source));
         let probe = expected.clone();
         let (existed, built) = blocking(move || {
             // Fail closed: only "not found" counts as absent, so an unreadable entry is

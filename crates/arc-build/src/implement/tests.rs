@@ -13,6 +13,7 @@ use arc_llm::{
     BudgetConfig, BudgetError, BudgetGuard, FakeTransport, LlmClient, LlmError, MicroUsd,
     RoleConfigs,
 };
+use sha2::{Digest as _, Sha256};
 
 use super::*;
 use crate::artifacts::{Decomposition, Isolation, Operation, Parameter, Parameters, Plan};

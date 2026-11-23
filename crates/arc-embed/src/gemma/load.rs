@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::fs::File;
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -90,27 +89,20 @@ pub(super) struct ModelFiles {
 /// Opens `path` once, checks through that handle that it is a regular file of at
 /// most `max_bytes`, and reads it from the same handle.
 fn read_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
-    let mut file = File::open(path).map_err(|e| format!("not found: {e}"))?;
+    let file = File::open(path).map_err(|e| format!("not found: {e}"))?;
     let meta = file.metadata().map_err(|e| format!("cannot stat: {e}"))?;
     if !meta.is_file() {
         return Err("not found: not a regular file".to_owned());
     }
-    if meta.len() > max_bytes {
-        return Err(format!(
-            "{} bytes exceeds max_file_bytes {max_bytes}",
-            meta.len()
-        ));
-    }
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    // `take` keeps a file that grows after the check within the ceiling.
-    (&mut file)
-        .take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("cannot read: {e}"))?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
-        return Err(format!("exceeds max_file_bytes {max_bytes}"));
-    }
-    Ok(bytes)
+    crate::read_capped(file, max_bytes, Some(meta.len()))
+        .map_err(|e| format!("cannot read: {e}"))?
+        .map_err(|crate::OverCap { size }| {
+            if meta.len() > max_bytes {
+                format!("{size} bytes exceeds max_file_bytes {max_bytes}")
+            } else {
+                format!("exceeds max_file_bytes {max_bytes}")
+            }
+        })
 }
 
 /// Reads every pinned file in `dir` once, checks its digest, and refuses unpinned
@@ -514,10 +506,9 @@ mod tests {
         let f = dir.join("f");
         std::fs::write(&f, b"abc").unwrap();
         assert_eq!(read_capped(&f, 3).unwrap(), b"abc");
-        assert!(
-            read_capped(&f, 2)
-                .unwrap_err()
-                .contains("exceeds max_file_bytes 2")
+        assert_eq!(
+            read_capped(&f, 2).unwrap_err(),
+            "3 bytes exceeds max_file_bytes 2"
         );
         assert!(
             read_capped(&dir, 100)

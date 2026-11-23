@@ -8,12 +8,14 @@
 //! That backend is **disabled** (D49): `GemmaEmbedder::from_dir` always fails with
 //! [`EmbedError::BackendDisabled`] until the candle backend (D33) replaces it.
 
+mod capped;
 mod embedder;
 mod fake;
 #[cfg(feature = "onnx")]
 mod gemma;
 mod index;
 
+pub use capped::{OverCap, read_capped};
 pub use embedder::{EmbedError, Embedder, Embedding};
 pub use fake::FakeEmbedder;
 #[cfg(feature = "onnx")]

@@ -12,7 +12,8 @@ use super::{engine, private_tempdir, workspace_root};
 use crate::function_build::{
     ARC_GUEST_WORKSPACE, BuildJob, Builder, CARGO_HOME_DIR, CARGO_HOME_MARKER, CRATES_IO_DIR,
     CargoBuilder, GENERATED_RS, TEMPLATE_FILES, TEMPLATE_MANIFEST, ambient_cargo_config,
-    build_component_with, build_function_with, foreign_home_problem, index_entry, locked_crates,
+    build_component_with, build_function_with, component_file_name, foreign_home_problem,
+    index_entry, is_component_file_name, locked_crates,
 };
 use crate::source_gate::tests::ACCEPTED_FIXTURES;
 use crate::{CacheModule, FunctionBuildConfig, HostError, RegistryProblem, SourceGate};
@@ -1210,6 +1211,64 @@ fn returned_digest_is_of_written_bytes() {
         built.digest.to_string(),
         hex::encode(Sha256::digest(b"BUILT-BYTES"))
     );
+}
+
+/// quality/07 item 1: the on-disk name of a source's component (D35), a known answer computed
+/// outside the code under test: `printf 'pub fn run() {}' | shasum -a 256`.
+#[test]
+fn component_file_name_known_answer() {
+    assert_eq!(
+        component_file_name("pub fn run() {}"),
+        "f20dc6b094dbfa11312e0c95b1a94853cc62ed4e480b79df16f173ee125fd6a0.wasm"
+    );
+}
+
+/// quality/07 item 1: the recogniser accepts exactly 64 lower-case hex digits and `.wasm`.
+#[test]
+fn component_file_name_recogniser_is_exact() {
+    let known = "f20dc6b094dbfa11312e0c95b1a94853cc62ed4e480b79df16f173ee125fd6a0.wasm";
+    assert!(is_component_file_name(known));
+    assert!(is_component_file_name(&component_file_name("anything")));
+    assert!(is_component_file_name(&format!(
+        "{}.wasm",
+        "0123456789abcdef".repeat(4)
+    )));
+    for bad in [
+        known.to_ascii_uppercase(),
+        known.replacen('f', "F", 1),
+        format!("{}.wasm", "a".repeat(63)),
+        format!("{}.wasm", "a".repeat(65)),
+        "a".repeat(64),
+        format!("{}.wasn", "a".repeat(64)),
+        format!("{}.wasm.tmp", "a".repeat(64)),
+        format!("{}.WASM", "a".repeat(64)),
+        format!("{}g.wasm", "a".repeat(63)),
+        format!("{}-.wasm", "a".repeat(63)),
+        format!(".{}.wasm", "a".repeat(64)),
+        ".wasm".to_owned(),
+    ] {
+        assert!(!is_component_file_name(&bad), "{bad}");
+    }
+}
+
+/// quality/07 item 1: the component is named by its source's hash, a different value from its
+/// [`crate::ComponentDigest`], the hash of the compiled bytes.
+#[test]
+fn component_name_is_source_hash_not_byte_digest() {
+    let dir = private_tempdir();
+    let cache = dir.path().join("cache");
+    let built = build_component_with(
+        echo_source(),
+        &SourceGate::default(),
+        &cache,
+        &config(&cache),
+        &FakeWasm(b"BUILT-BYTES"),
+    )
+    .unwrap();
+    let name = built.path.file_name().unwrap().to_str().unwrap();
+    assert_eq!(name, component_file_name(echo_source()));
+    assert_ne!(name, format!("{}.wasm", built.digest));
+    assert_eq!(built.path, cache.join(name));
 }
 
 /// H2: the component file is `0600` even under a umask that allows group and world access.

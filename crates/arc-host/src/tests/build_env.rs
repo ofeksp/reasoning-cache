@@ -254,35 +254,6 @@ fn registry_files_over_the_cap_are_refused() {
     }
 }
 
-/// A reader that fails the test if it is read at all.
-struct Unread;
-
-impl std::io::Read for Unread {
-    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-        panic!("read although the declared size is over the cap")
-    }
-}
-
-/// D2: the bounded read behind the registry copy (and cargo's `.wasm`) refuses a declared size
-/// over the cap without reading, and stops a file that grows past the cap during the read at
-/// `max + 1` bytes (here an endless reader that declared 10 bytes).
-#[test]
-fn bounded_read_caps_declared_and_actual_size() {
-    use crate::function_build::read_bounded;
-    assert_eq!(read_bounded(Unread, 101, 100).unwrap().unwrap_err(), 101);
-    assert_eq!(
-        read_bounded(std::io::repeat(7), 10, 100)
-            .unwrap()
-            .unwrap_err(),
-        101,
-        "a growing file is cut at max + 1"
-    );
-    assert_eq!(
-        read_bounded(&[7u8; 100][..], 100, 100).unwrap().unwrap(),
-        vec![7u8; 100]
-    );
-}
-
 /// A fake sysroot whose `cargo` touches `marker` when it builds (its `-V` passes the pinned
 /// version check), with a `cc` directory.
 fn recording_toolchain(dir: &Path, marker: &Path) -> Toolchain {

@@ -43,13 +43,14 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use arc_embed::{OverCap, read_capped};
 use sha2::{Digest as _, Sha256};
 
 use crate::ComponentDigest;
@@ -403,6 +404,30 @@ pub fn build_function_with_config(
     build_component(source, gate, cache_dir, config).map(|built| built.path)
 }
 
+/// The file name [`build_component`] gives `source`'s component in the cache directory (D35):
+/// `<64 lower-case hex digits of sha256(source)>.wasm`. A hash of the source, not of the
+/// compiled bytes ([`ComponentDigest`]).
+pub fn component_file_name(source: &str) -> String {
+    format!("{}.wasm", source_digest(source))
+}
+
+/// `sha256(source)` in lower-case hex: the stem of [`component_file_name`] and of the
+/// per-source target directory.
+fn source_digest(source: &str) -> String {
+    hex::encode(Sha256::digest(source))
+}
+
+/// Whether `name` is a [`component_file_name`]: exactly 64 lower-case hex digits and `.wasm`.
+pub fn is_component_file_name(name: &str) -> bool {
+    name.strip_suffix(".wasm")
+        .is_some_and(|h| is_lower_hex_digest(h.as_bytes()))
+}
+
+/// Exactly 64 lower-case hex digits: a SHA-256 as [`hex::encode`] writes it.
+fn is_lower_hex_digest(hex: &[u8]) -> bool {
+    hex.len() == 64 && hex.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// A component [`build_component`] wrote (D45 e): where, the SHA-256 of exactly the bytes it
 /// wrote, and those bytes, so a caller compiles what was digested instead of re-reading the
 /// file.
@@ -464,7 +489,7 @@ pub(crate) fn build_component_with(
         return Err(HostError::AmbientCargoConfig(found));
     }
     let toolchain = config.toolchain.as_ref().map_err(Clone::clone)?;
-    let digest = hex::encode(Sha256::digest(source));
+    let digest = source_digest(source);
     // Checked on this handle; the component is written through it (D55).
     let (cache_handle, cache_canonical) = open_private_dir(cache_dir)?;
     let work_dir = private_dir(&config.work_dir)?;
@@ -518,7 +543,7 @@ pub(crate) fn build_component_with(
         bytes
     };
 
-    let name = format!("{digest}.wasm");
+    let name = component_file_name(source);
     write_at(&cache_handle, cache_dir, &name, &bytes, &NEXT_TEMP)?;
     Ok(BuiltComponent {
         path: cache_dir.join(&name),
@@ -539,30 +564,13 @@ fn read_wasm(wasm: &Path, max: u64) -> Result<Vec<u8>, HostError> {
     if !meta.is_file() {
         return Err(HostError::MissingArtifact(wasm.to_owned()));
     }
-    read_bounded(file, meta.len(), max)
+    read_capped(file, max, Some(meta.len()))
         .map_err(io_at(wasm))?
-        .map_err(|size| HostError::BuildOutputTooLarge {
+        .map_err(|OverCap { size }| HostError::BuildOutputTooLarge {
             what: "component",
             size,
             max,
         })
-}
-
-/// Reads `reader`, whose metadata declared `declared` bytes, refusing more than `max`: a
-/// declared size over it is `Err(declared)` without reading; otherwise at most `max + 1` bytes
-/// are read, so a file that grew past the cap is `Err(max + 1)`.
-pub(crate) fn read_bounded(
-    reader: impl std::io::Read,
-    declared: u64,
-    max: u64,
-) -> std::io::Result<Result<Vec<u8>, u64>> {
-    if declared > max {
-        return Ok(Err(declared));
-    }
-    let mut bytes = Vec::new();
-    reader.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
-    let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    Ok(if read > max { Err(read) } else { Ok(bytes) })
 }
 
 fn io_at(path: &Path) -> impl FnOnce(std::io::Error) -> HostError + use<> {
@@ -663,9 +671,7 @@ fn create_per_source(own: PathBuf) -> Result<RemoveOnDrop, HostError> {
 fn is_per_source_name(name: &OsStr) -> bool {
     (name.as_encoded_bytes())
         .strip_prefix(PER_SOURCE_PREFIX.as_bytes())
-        .is_some_and(|hex| {
-            hex.len() == 64 && hex.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        })
+        .is_some_and(is_lower_hex_digest)
 }
 
 /// Removes every real directory of `target_root` named like a per-source target
@@ -974,9 +980,9 @@ fn read_registry_file(
     if !meta.is_file() {
         return Err(RegistryProblem::NotRegularFile { what });
     }
-    read_bounded(file, meta.len(), max)
+    read_capped(file, max, Some(meta.len()))
         .map_err(missing)?
-        .map_err(|size| RegistryProblem::TooLarge { what, size, max })
+        .map_err(|OverCap { size }| RegistryProblem::TooLarge { what, size, max })
 }
 
 /// Writes the embedded template files, the `arc-guest` workspace stub and `source` as

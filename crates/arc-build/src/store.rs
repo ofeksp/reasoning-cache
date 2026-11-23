@@ -25,13 +25,14 @@ mod key;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arc_core::{DescriptionRegistry, RegistryError, Value};
-use arc_embed::Embedder;
+use arc_embed::{Embedder, OverCap, read_capped};
+use arc_host::function_build::component_file_name as component_name;
 use arc_host::{CacheModule, ComponentDigest, Executor, HostError, SourceError, SourceGate};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
@@ -719,11 +720,6 @@ fn check_entries(manifest: &Manifest, cfg: &BuilderConfig) -> Result<(), StoreEr
     Ok(())
 }
 
-/// `sha256(source).wasm`, the only name `build_component` gives a component (D35).
-fn component_name(source: &str) -> String {
-    format!("{}.wasm", hex::encode(Sha256::digest(source)))
-}
-
 /// A digest given as exactly 64 lower-case hex digits.
 fn parse_digest(hex_digest: &str) -> Option<ComponentDigest> {
     let lower = (hex_digest.bytes()).all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
@@ -796,22 +792,10 @@ fn open_in(dir: &Dir, name: &str, forbidden: u32) -> Result<(File, fs::Metadata)
 /// then by a bounded read through it).
 fn read_file(dir: &Dir, name: &str, max: u64) -> Result<Vec<u8>, StoreError> {
     let (file, meta) = open_in(dir, name, 0o022)?;
-    let path = || dir.path.join(name);
-    let mut bytes = Vec::new();
-    if meta.len() <= max {
-        (file.take(max.saturating_add(1)))
-            .read_to_end(&mut bytes)
-            .map_err(|e| io_at(&path())(e))?;
-    }
-    let size = (meta.len()).max(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-    if size > max {
-        return Err(StoreError::TooLarge {
-            path: path(),
-            size,
-            max,
-        });
-    }
-    Ok(bytes)
+    let path = dir.path.join(name);
+    read_capped(file, max, Some(meta.len()))
+        .map_err(io_at(&path))?
+        .map_err(|OverCap { size }| StoreError::TooLarge { path, size, max })
 }
 
 pub(crate) fn io_at(path: &Path) -> impl FnOnce(std::io::Error) -> StoreError + use<> {
