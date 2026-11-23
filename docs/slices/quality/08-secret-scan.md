@@ -34,15 +34,25 @@ n/a (infrastructure; D50 b, d).
   reconstructed text is built from every `content` element that can be read: elements whose
   `type` is `text` (resp. `thinking`) contribute their string `text` (resp. `thinking`) members,
   whatever other elements look like, and an element cut off by the end of readable input
-  contributes the members read before the cut. Non-string members are ignored. If the top level
-  has more than one `content` member, each one's elements count, in document order.
+  contributes the members read before the cut, **including the prefix of a string the input
+  ends inside** (a kept `Decode` body is truncated, often mid-string; valid escapes in that
+  prefix decoded). Non-string members are ignored. An element with several `text` (resp.
+  `thinking`) members contributes all of them in order; an element counts as `text` (resp.
+  `thinking`) if any of its `type` members says so. If the top level has more than one
+  `content` member, each one's elements count, in document order.
+- Text and thinking are **separate** views, not interleaved: no reader joins them (D20: `text()`
+  never includes thinking), so a key split across a text and a thinking block is out of scope.
 
 ## Acceptance criteria
 - [ ] **Recorder.** Before every write, the reconstructed text (and the thinking view) of every
-  2xx response body in the fixture is checked against the same markers as every other text
-  (`sk-ant-`, `x-api-key` in any case, every given secret); a hit is
-  `RecordError::SecretDetected` and nothing is written. Applying it to non-2xx bodies too is
-  allowed.
+  response body in the fixture (any status) is checked against the same markers as every other
+  text (`sk-ant-`, `x-api-key` in any case, every given secret); a hit is
+  `RecordError::SecretDetected` and nothing is written.
+- [ ] **Same views as any decoded string.** The reconstructed text is not only checked
+  literally: like every other decoded string it is also decoded as JSON when it is JSON (within
+  the existing nesting limit) and gets the leniently unescaped view when it holds a backslash.
+  So a key split as `{"k":"sk\u002d` / `ant-api03-X"}` across two text blocks is caught, as it
+  is inside one block.
 - [ ] **Live redactor.** `may_contain` (and so the kept `Decode` body redaction, D50 d) also
   returns true when the reconstructed text (or the thinking view) of the body contains the key.
 - [ ] Both work on partly decodable bodies as defined above. Where a body cannot be read at all,
@@ -59,7 +69,14 @@ n/a (infrastructure; D50 b, d).
   re-derived and stated in `scan.rs` (`SCAN_WORK_PER_BYTE` and its comment) and in D50 (b): what
   a reconstructed byte costs, at which nesting levels the view applies, and the resulting worst
   case per fixture byte. A test pins the worst case for the new view (as
-  `worst_case_scan_shape_is_recorded` does for the existing ones).
+  `worst_case_scan_shape_is_recorded` does for the existing ones). The recorder overflow test
+  uses a `with_scan_limit` value between the fixture's cost without the new view and its cost
+  with it (both pinned), so it fails if the view is not charged. `may_contain`'s conservative
+  `true` on overflow is tested at whatever level the implementer exposes (a crate-private
+  limit parameter is fine).
+- [ ] **Agrees with the reader.** For bodies that fully decode, the reconstructed text equals
+  `decode_response(..).text()` (a differential test over several bodies: text only, mixed
+  known/unknown blocks, a fallback block, escapes and non-ASCII).
 - [ ] **Docs.** The "known gap" / "pending a follow-up" exclusion is removed from D50 (b) and
   from the `RecordingTransport` rustdoc, which instead lists the reconstructed-text view among
   the checks; D50 (d) says `may_contain` covers it. Amend D50 in place (no new decision number;
@@ -67,9 +84,10 @@ n/a (infrastructure; D50 b, d).
 
 ## Bounds
 - The reconstructed-text view: bounded by the scan's work budget `scan_limit(fixture bytes)`
-  (D50 b), re-derived in this slice; tested by the new worst-case pin and by a test that a body
-  whose reconstruction would exceed a small fixed limit (`with_scan_limit`) is `Unscannable` and
-  `may_contain` is true for it.
+  (D50 b), re-derived in this slice; tested by the new worst-case pin and the overflow tests in
+  the bound criterion.
+- A key split across a text block and a thinking block: excluded (no reader joins them, D20);
+  documented in D50 (b) with that reason.
 
 ## Validation rules for model output
 The slice reads model output (response bodies) only to check it for secrets; it never accepts or
@@ -97,8 +115,12 @@ mutant). Names are suggestions; the behaviour is binding.
   decodes; `text()` joins the halves).
 - `replay::tests::split_secret_in_partly_decodable_body_is_refused`: the repro plus a later
   element that fails the full decode (a known type with bad fields) still refuses; and
-  `scan::tests::may_contain_split_secret_in_truncated_body`: the repro body cut off after the
-  second half's closing quote (no backslash anywhere) makes `may_contain` true.
+  `scan::tests::may_contain_split_secret_in_truncated_body`: the repro body cut off (no
+  backslash anywhere) both after the second half's closing quote and **inside** the second
+  half's string, after the key's last character, makes `may_contain` true.
+- `replay::tests::escaped_split_secret_across_text_blocks_is_refused`: the
+  `{"k":"sk\u002d` / `ant-api03-X"}` split (recorder and `may_contain`).
+- The differential test in "Agrees with the reader".
 - `replay::tests::split_secret_across_thinking_blocks_is_refused`: the thinking view.
 - `replay::tests::ordinary_reply_with_unknown_blocks_still_records`: no false refusal.
 - The bound tests above.
@@ -120,4 +142,11 @@ n/a (not a one-way door). Rejected in the brief/handoff: a third per-shape conca
 (two such patches in #117 each left a shape open); keeping the exclusion.
 
 ## Spec review
-Pending.
+`reviewer-spec` on `docs/slices/quality/08-secret-scan.md` at
+`cf8049e418e14dcaa77cd518afae33444d7c1382`: 0 blockers, 3 majors, 3 minors
+(https://github.com/ofeksp/reasoning-cache/pull/123#issuecomment-7111779308). All taken:
+mid-string truncation now counts (definition, test); the reconstructed text gets the nested-JSON
+and unescaped views (criterion, test); the overflow tests are made non-vacuous; duplicate
+members specified; differential test against `text()` added; text/thinking interleaving
+excluded with its reason; the non-2xx option made binding (every body). Size estimate is likely
+low; the 200-line stop rule stands.
