@@ -518,15 +518,16 @@ impl Builder {
         })
     }
 
-    /// The target, after checking the analysis ([`Builder::analysis_problems`]), the transcript
-    /// and the function id.
+    /// The target, after re-validating the analysis and the transcript.
     fn target<'a>(
         &self,
         analysis: &'a Analysis,
         transcript: &'a str,
         function_id: &str,
     ) -> Result<Target<'a>, ImplementError> {
-        let (cfg, mut problems) = (self.config(), self.analysis_problems(analysis));
+        let cfg = self.config();
+        let mut problems = validate::parameters(&analysis.parameters, cfg);
+        problems.extend(validate::plan(&analysis.plan, &analysis.parameters, cfg));
         if let Err(e) = check_len(
             Phase::Implementation,
             "transcript",

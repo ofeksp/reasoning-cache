@@ -34,10 +34,6 @@ pub struct Builder {
     budget: Arc<BuildBudget>,
     /// The 0-based build attempt from the second one on (D46 c), in Phase 1's data section.
     attempt: Option<u8>,
-    /// Skips the parameter and plan validation of `implement` and `validate_root`
-    /// ([`Self::analysis_problems`]): set only by [`Self::for_attempt`]. Such a builder must be
-    /// given only the analysis its own `analyze` returned (Phases 3 and 4 checked it).
-    trusts_analysis: bool,
 }
 
 impl Builder {
@@ -55,31 +51,16 @@ impl Builder {
             config,
             budget,
             attempt: None,
-            trusts_analysis: false,
         })
     }
 
     /// This builder for the 0-based build `attempt` (D46 c): from the second attempt on, Phase
     /// 1's data section carries `attempt`, so each attempt has its own record/replay fixture
-    /// and first attempts stay byte-identical. Host-written, never read from a model. Its
-    /// `implement` and `validate_root` skip the parameter and plan validation: give them only
-    /// the analysis this builder's own `analyze` returned, as the driver does.
+    /// and first attempts stay byte-identical. Host-written, never read from a model.
     pub(crate) fn for_attempt(&self, attempt: u8) -> Self {
         let mut b = self.clone();
         b.attempt = (attempt > 0).then_some(attempt);
-        b.trusts_analysis = true;
         b
-    }
-
-    /// An analysis's parameter and plan problems (D44 b); none when the builder trusts its
-    /// analysis ([`Self::for_attempt`]).
-    pub(crate) fn analysis_problems(&self, a: &Analysis) -> Vec<String> {
-        if self.trusts_analysis {
-            return Vec::new();
-        }
-        let mut problems = validate::parameters(&a.parameters, &self.config);
-        problems.extend(validate::plan(&a.plan, &a.parameters, &self.config));
-        problems
     }
 
     /// The build budget its calls are metered against (D43 g: spent and reserved).

@@ -3353,47 +3353,6 @@ async fn the_build_cap_is_checked_before_each_build() {
     }
 }
 
-/// quality/01 B1(b): `implement` refuses an analysis whose parameters (a template without
-/// slots) or plan (valid parameters, the order reversed) are invalid, before any call; a
-/// `build_cache` attempt's builder (`for_attempt`, given only what its own `analyze` returned)
-/// does not validate the parameters and plan again, so the same analysis proceeds.
-#[tokio::test]
-async fn only_a_callers_analysis_is_validated_again() {
-    let env = env();
-    let mut bad_parameters = analysis();
-    bad_parameters.parameters.template = "no slots at all".into();
-    let mut bad_plan = analysis();
-    bad_plan.plan.order.reverse();
-    for (a, needle) in [(bad_parameters, "slot"), (bad_plan, "in the order")] {
-        let fake = Arc::new(FakeTransport::new());
-        script(&fake, &[&add_reply(), PASS]);
-        let b = builder_with(&fake, RoleConfigs::defaults(), cfg(5, 0));
-        let judge = judge_with(&b, &fake, cfg(5, 0));
-        let mut library = env.library();
-        let r = b
-            .implement(&a, TRANSCRIPT, "add", &env, &judge, &mut library)
-            .await;
-        match r {
-            Err(ImplementError::InvalidInput { problems, .. }) => {
-                assert!(problems.iter().any(|p| p.contains(needle)), "{problems:?}");
-            }
-            other => panic!("{needle}: expected InvalidInput, got {other:?}"),
-        }
-        assert_eq!(fake.calls(), 0);
-        let attempt = b.for_attempt(0);
-        let c = (attempt.implement(&a, TRANSCRIPT, "add", &env, &judge, &mut library))
-            .await
-            .unwrap();
-        assert_eq!((c.function.as_str(), fake.calls()), ("add", 2));
-        // The checks of the input that are not the analysis's still run on the driver's path.
-        let r = (attempt.implement(&a, TRANSCRIPT, "nope", &env, &judge, &mut library)).await;
-        assert!(
-            matches!(r, Err(ImplementError::InvalidInput { .. })),
-            "{r:?}"
-        );
-    }
-}
-
 /// quality/01 m1: the re-ask problems of a Phase 5 reply keep their order: the choice's
 /// problem first, then the test inputs' (missing inputs, then extra keys).
 #[tokio::test]
