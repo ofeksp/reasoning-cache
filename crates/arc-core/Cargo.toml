@@ -1,6 +1,6 @@
 [package]
 name = "arc-core"
-description = "Core ARC abstractions: semantic functions, context layers, registries, runtime primitives."
+description = "Core ARC data structures: values, memory layers, the context stack, the description registry and its threshold rule (runtime primitives live in arc-host)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

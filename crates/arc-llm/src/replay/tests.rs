@@ -1181,3 +1181,385 @@ fn success_with_retry_after_is_refused() {
 }
 
 // ---- PR #95 round 3 ----
+
+// ---- quality/08: the reconstructed-text view (D50 b, d) ----
+
+/// The two halves of the key a split hides (no marker in either half alone).
+pub(crate) const HALVES: [&str; 2] = ["sk-a", "nt-api03-SECRETVALUE"];
+
+/// The whole key the halves form, as the live client would hold it.
+pub(crate) fn split_key() -> String {
+    HALVES.concat()
+}
+
+/// A 2xx body whose `content` is `content` (keys sorted, so `content` comes first).
+pub(crate) fn blocks_body(content: &Value) -> String {
+    json!({
+        "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-haiku-5-5",
+        "content": content,
+        "stop_reason": "end_turn", "usage": {"input_tokens": 3, "output_tokens": 2},
+    })
+    .to_string()
+}
+
+/// `[text half 1, between, text half 2]`.
+pub(crate) fn split_around(between: &Value) -> String {
+    blocks_body(&json!([
+        {"type": "text", "text": HALVES[0]},
+        between,
+        {"type": "text", "text": HALVES[1]},
+    ]))
+}
+
+/// What `MessagesResponse::text()` rebuilds from a body that decodes.
+pub(crate) fn reader_text(body: &str) -> Option<String> {
+    let reply = RawReply {
+        body: body.to_owned(),
+    };
+    crate::wire::decode_response(&reply).ok().map(|r| r.text())
+}
+
+/// The recorder refuses `body` (`SecretDetected`, nothing written, latched) and the live
+/// redactor would replace it.
+fn assert_split_refused(name: &str, body: &str, key: &str) {
+    let (errors, written, latched) = record_one(body, SECRET);
+    assert!(!written, "{name}: written");
+    assert!(
+        matches!(errors.as_slice(), [RecordError::SecretDetected { .. }]),
+        "{name}: {errors:?}"
+    );
+    assert!(latched, "{name}: not latched");
+    assert!(may_contain(body, key), "{name}: kept body not redacted");
+}
+
+/// PR #117 security round 2: an unknown block with a nested `text` member between two
+/// text blocks no longer hides the key `text()` rebuilds.
+#[test]
+fn split_secret_around_unknown_block_nested_text_is_refused() {
+    let body = split_around(&json!({"type": "mystery", "data": {"text": "w"}}));
+    assert_eq!(reader_text(&body), Some(split_key()));
+    assert_split_refused("unknown block", &body, &split_key());
+}
+
+/// The same with a realistic unknown block: a tool result holding its own text block.
+#[test]
+fn split_secret_around_unknown_tool_result_block_is_refused() {
+    let between = json!({"type": "server_tool_result", "content": [{"type": "text", "text": "w"}]});
+    let body = split_around(&between);
+    assert_eq!(reader_text(&body), Some(split_key()));
+    assert_split_refused("tool result", &body, &split_key());
+}
+
+/// A known non-text block (it decodes) with an extra nested `text` member.
+#[test]
+fn split_secret_around_known_block_extra_text_is_refused() {
+    let between =
+        json!({"type": "thinking", "thinking": "", "signature": "s", "meta": {"text": "w"}});
+    let body = split_around(&between);
+    assert_eq!(reader_text(&body), Some(split_key()));
+    assert_split_refused("known block", &body, &split_key());
+}
+
+/// A body whose full decode fails still gets the view: a later known block with bad
+/// fields, or a duplicate key.
+#[test]
+fn split_secret_in_partly_decodable_body_is_refused() {
+    let bad = blocks_body(&json!([
+        {"type": "text", "text": HALVES[0]},
+        {"type": "mystery", "data": {"text": "w"}},
+        {"type": "text", "text": HALVES[1]},
+        {"type": "text", "text": 5},
+    ]));
+    assert_eq!(reader_text(&bad), None);
+    assert_split_refused("bad later block", &bad, &split_key());
+    let dup = split_around(&json!({"type": "mystery", "data": {"text": "w"}})).replacen(
+        r#""id":"msg_1""#,
+        r#""id":"msg_1","id":"msg_2""#,
+        1,
+    );
+    assert_eq!(reader_text(&dup), None);
+    assert_split_refused("duplicate key", &dup, &split_key());
+}
+
+/// The rebuilt text gets the views of any decoded string: JSON decoded, so an escaped key
+/// split across two text blocks is caught as it is inside one.
+#[test]
+fn escaped_split_secret_across_text_blocks_is_refused() {
+    let bs = char::from(0x5c_u8);
+    let body = blocks_body(&json!([
+        {"type": "text", "text": format!(r#"{{"k":"sk{bs}u002d"#)},
+        {"type": "text", "text": r#"ant-api03-X"}"#},
+    ]));
+    assert_split_refused("escaped split", &body, "sk-ant-api03-X");
+}
+
+/// The thinking view, separate from the text one.
+#[test]
+fn split_secret_across_thinking_blocks_is_refused() {
+    let body = blocks_body(&json!([
+        {"type": "thinking", "thinking": HALVES[0], "signature": "s"},
+        {"type": "mystery", "data": {"thinking": "w"}},
+        {"type": "thinking", "thinking": HALVES[1], "signature": "s"},
+    ]));
+    assert_split_refused("thinking", &body, &split_key());
+}
+
+/// No false refusal: unknown blocks, thinking blocks and several text blocks without a
+/// marker still record, and the kept body is not redacted.
+#[test]
+fn ordinary_reply_with_unknown_blocks_still_records() {
+    let body = blocks_body(&json!([
+        {"type": "thinking", "thinking": "let me see", "signature": "s"},
+        {"type": "text", "text": "Here is the answer: "},
+        {"type": "server_tool_result", "content": [{"type": "text", "text": "w"}]},
+        {"type": "mystery", "data": {"text": "x", "thinking": "y"}},
+        {"type": "text", "text": "42, as {\"k\": \"v\"} shows. C:\\dir"},
+        {"type": "redacted_thinking", "data": "abc"},
+    ]));
+    let (errors, written, _) = record_one(&body, SECRET);
+    assert_eq!(errors, []);
+    assert!(written);
+    assert!(!may_contain(&body, &split_key()));
+    assert!(!may_contain(&body, SECRET));
+}
+
+/// The rebuilt view is charged: a scan limit between the fixture's cost without the view
+/// and its cost with it is `Unscannable`; the cost with it records.
+#[test]
+fn over_budget_rebuilt_view_is_unscannable() {
+    // Pinned: the whole fixture's scan work with the view, and what the view adds.
+    const WITH_VIEW: usize = 1_473;
+    const VIEW: usize = 35;
+    let body = blocks_body(&json!([
+        {"type": "text", "text": "ordinary words, "},
+        {"type": "text", "text": "more ordinary words"},
+    ]));
+    let work = crate::scan::tests::body_work;
+    assert_eq!(work(&body, true) - work(&body, false), VIEW, "view cost");
+    let run = |limit: usize| {
+        let dir = crate::test_util::private_tempdir();
+        let fake = FakeTransport::new();
+        fake.push_raw(body.clone());
+        let rec = recorder(fake, dir.path()).with_scan_limit(limit);
+        let req = t_request("q");
+        assert_eq!(block_on(rec.send(&req)).unwrap().body, body);
+        (rec.take_record_errors(), files_in(dir.path()).len())
+    };
+    assert_eq!(run(WITH_VIEW), (vec![], 1), "with the view");
+    let key = request_key(&t_request("q")).unwrap();
+    for limit in [WITH_VIEW - 1, WITH_VIEW - VIEW / 2, WITH_VIEW - VIEW] {
+        let unscannable = vec![RecordError::Unscannable { key: key.clone() }];
+        assert_eq!(run(limit), (unscannable, 0), "limit {limit}");
+    }
+}
+
+// ---- PR #123 round 1 ----
+
+/// A 2xx body whose content array is the raw JSON `content`, members exactly as written
+/// (`json!` sorts keys and drops repeated ones).
+pub(crate) fn raw_body(content: &str) -> String {
+    String::from(r#"{"id":"msg_1","type":"message","role":"assistant","model":"m","content":["#)
+        + content
+        + r#"],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}"#
+}
+
+/// The block `{"type": ty, member: s}` as raw JSON.
+pub(crate) fn raw_block(ty: &str, member: &str, s: &str) -> String {
+    let s = serde_json::to_string(s).unwrap();
+    String::from(r#"{"type":""#) + ty + r#"",""# + member + r#"":"# + &s + "}"
+}
+
+/// Security round 1 major, Codex 1: repeated members follow the reader (last wins), so a
+/// decoy `text` or `type` member cannot split the key `text()` returns.
+#[test]
+fn duplicate_block_text_matches_reader_and_refuses_recording() {
+    let [a, b] = HALVES;
+    let first = raw_block("text", "text", a);
+    let dup_text = format!(r#"{{"type":"text","text":"w","text":"{b}"}}"#);
+    let dup_type = r#"{"type":"text","type":"mystery","text":"w"}"#;
+    for (name, content) in [
+        ("repeated text", [first.as_str(), &dup_text].join(",")),
+        (
+            "repeated type",
+            [first.as_str(), dup_type, &raw_block("text", "text", b)].join(","),
+        ),
+    ] {
+        let body = raw_body(&content);
+        assert_eq!(reader_text(&body), Some(split_key()), "{name}");
+        assert_split_refused(name, &body, &split_key());
+    }
+}
+
+/// The same in the thinking view.
+#[test]
+fn duplicate_thinking_members_follow_the_reader() {
+    let [a, b] = HALVES;
+    let first = raw_block("thinking", "thinking", a);
+    let dup = format!(r#"{{"type":"thinking","thinking":"w","thinking":"{b}","signature":"s"}}"#);
+    assert_split_refused("thinking", &raw_body(&[first, dup].join(",")), &split_key());
+}
+
+/// Codex 2: the rebuilt views must not append into the per-field concatenations, where
+/// their strings would sit between halves found across responses.
+#[test]
+fn rebuilt_scan_preserves_cross_response_field_secret() {
+    let secret = "LEFTRIGHT";
+    let one = raw_body(
+        &[
+            raw_block("text", "text", r#"{"p":"."}"#),
+            raw_block("mystery", "data", r#"{"p":"LEFT"}"#),
+        ]
+        .join(","),
+    );
+    let two = raw_body(&raw_block("text", "text", r#"{"p":"RIGHT"}"#));
+    let dir = crate::test_util::private_tempdir();
+    let fake = FakeTransport::new();
+    fake.push_raw(one.clone()).push_raw(two);
+    let rec = recorder_with(fake, dir.path(), secret);
+    let req = t_request("q");
+    block_on(rec.send(&req)).unwrap();
+    assert_eq!(rec.take_record_errors(), []);
+    block_on(rec.send(&req)).unwrap();
+    let key = request_key(&req).unwrap();
+    assert_eq!(
+        rec.take_record_errors(),
+        [RecordError::SecretDetected { key }]
+    );
+    assert_eq!(bodies(&read_fixture(dir.path(), &req)), [one]);
+}
+
+/// Codex 5: a non-2xx body in a fixture (read back from disk) whose split key is visible
+/// only in its rebuilt text refuses the next write.
+#[test]
+fn non_2xx_body_split_secret_is_refused() {
+    let dir = crate::test_util::private_tempdir();
+    let fake = FakeTransport::new();
+    fake.push_raw(ok_body("one")).push_raw(ok_body("two"));
+    let rec = recorder(fake, dir.path());
+    let req = t_request("q");
+    block_on(rec.send(&req)).unwrap();
+    assert_eq!(rec.take_record_errors(), []);
+    let path = fixture_path(dir.path(), &request_key(&req).unwrap());
+    let mut fx: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let split = split_around(&json!({"type": "mystery", "data": {"text": "w"}}));
+    fx["responses"][0] = json!({"status": 500, "body": split});
+    fs::write(&path, fx.to_string()).unwrap();
+    block_on(rec.send(&req)).unwrap();
+    let key = request_key(&req).unwrap();
+    assert_eq!(
+        rec.take_record_errors(),
+        [RecordError::SecretDetected { key }]
+    );
+    assert_eq!(bodies(&read_fixture(dir.path(), &req)), [split]);
+}
+
+/// Tests minor 4: a key only the JSON decode of the rebuilt text reveals (two levels of
+/// JSON, then the unescaped copy of the inner string).
+#[test]
+fn doubly_nested_split_needs_the_json_view() {
+    let bs = char::from(0x5c_u8);
+    let inner = json!({"j": format!("sk{bs}u002dant-api03-X")}).to_string();
+    let outer = json!({ "k": inner }).to_string();
+    let (t1, t2) = outer.split_at(outer.find("ant-api03").unwrap());
+    let body = blocks_body(&json!([{"type": "text", "text": t1}, {"type": "text", "text": t2}]));
+    assert_split_refused("doubly nested", &body, "sk-ant-api03-X");
+}
+
+// ---- PR #123 round 2 ----
+
+/// `rebuilt` (a text that holds `HALVES` joined) split across two text blocks before
+/// `api03`.
+fn split_in_two_text_blocks(rebuilt: &str) -> String {
+    let (t1, t2) = rebuilt.split_at(rebuilt.find("api03").unwrap());
+    raw_body(&[raw_block("text", "text", t1), raw_block("text", "text", t2)].join(","))
+}
+
+/// Tests major, security minor 1: a repeated member whose last value is not a string
+/// drops the earlier decoy, as the reader does (`thinking: null` decodes to `None`).
+#[test]
+fn non_string_last_member_drops_the_decoy() {
+    let [a, b] = HALVES;
+    let sig = |s: String| s.replace('}', r#","signature":"s"}"#);
+    let t = |s| sig(raw_block("thinking", "thinking", s));
+    let mid = r#"{"type":"thinking","thinking":"w","thinking":null,"signature":"s"}"#;
+    let body = raw_body(&[t(a), mid.to_owned(), t(b)].join(","));
+    let reply = RawReply { body: body.clone() };
+    let thinking: String = crate::wire::decode_response(&reply)
+        .unwrap()
+        .content
+        .iter()
+        .filter_map(|c| match c {
+            crate::wire::ContentBlock::Thinking { thinking, .. } => thinking.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(thinking, split_key());
+    assert_split_refused("thinking null", &body, &split_key());
+    let mid = r#"{"type":"text","text":"w","text":null}"#;
+    let body = raw_body(
+        &[
+            raw_block("text", "text", a),
+            mid.to_owned(),
+            raw_block("text", "text", b),
+        ]
+        .join(","),
+    );
+    assert_split_refused("text null", &body, &split_key());
+}
+
+/// Security minor 2: the rebuilt views concatenate across the bodies of a fixture, as
+/// the other views do: a key split across responses, one half also split across blocks.
+#[test]
+fn rebuilt_views_join_across_responses() {
+    let one = raw_body(
+        &[
+            raw_block("text", "text", r#"{"p":"#),
+            raw_block("text", "text", r#""sk-a"}"#),
+        ]
+        .join(","),
+    );
+    let two = raw_body(&raw_block(
+        "text",
+        "text",
+        r#"{"p":"nt-api03-SECRETVALUE"}"#,
+    ));
+    let dir = crate::test_util::private_tempdir();
+    let fake = FakeTransport::new();
+    fake.push_raw(one.clone()).push_raw(two);
+    let rec = recorder(fake, dir.path());
+    let req = t_request("q");
+    block_on(rec.send(&req)).unwrap();
+    assert_eq!(rec.take_record_errors(), []);
+    block_on(rec.send(&req)).unwrap();
+    let key = request_key(&req).unwrap();
+    assert_eq!(
+        rec.take_record_errors(),
+        [RecordError::SecretDetected { key }]
+    );
+    assert_eq!(bodies(&read_fixture(dir.path(), &req)), [one]);
+}
+
+/// Tests minor: each view of the rebuilt text is needed. All-strings: a value then the
+/// next key.
+#[test]
+fn rebuilt_view_all_strings() {
+    let body = split_in_two_text_blocks(r#"{"a":"sk-a","nt-api03-SECRETVALUE":1}"#);
+    assert_split_refused("all", &body, &split_key());
+}
+
+/// Per field: one field's values at depth 2, then depth 1.
+#[test]
+fn rebuilt_view_per_field() {
+    let inner = serde_json::to_string(r#"{"k":"sk-a","p":"pad"}"#).unwrap();
+    let body = split_in_two_text_blocks(&format!(r#"{{"k":[{inner},"nt-api03-SECRETVALUE"]}}"#));
+    assert_split_refused("by field", &body, &split_key());
+}
+
+/// Per level: both halves at depth 2, in two nested strings.
+#[test]
+fn rebuilt_view_per_level() {
+    let one = serde_json::to_string(r#"{"k":"sk-a"}"#).unwrap();
+    let two = serde_json::to_string(r#"{"k":"nt-api03-SECRETVALUE"}"#).unwrap();
+    let body = split_in_two_text_blocks(&format!(r#"{{"k":[{one},{two}]}}"#));
+    assert_split_refused("by level", &body, &split_key());
+}

@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# One manager per track (docs/ORCHESTRATION.md, Manager). A manager session takes the lease for
+# its track before it acts as the manager, and checks it at the start of every manager turn that
+# could spawn, approve or merge. Today there is one track, `main`; more tracks need the rules in
+# ORCHESTRATION.md first (a shared lead budget, a merge lock), not just a second lease.
+#
+# Usage: scripts/manager-lease acquire [--track <t>] [--take-over]
+#        scripts/manager-lease check   [--track <t>]
+#        scripts/manager-lease release [--track <t>]
+#        scripts/manager-lease status
+#   <t>          track name, [a-z0-9][a-z0-9-]{0,31}; default `main`
+#   --take-over  take a lease another live session holds. Only on the user's say-so: that session
+#                then fails `check` and must stop acting as the manager.
+#
+# The record also keeps CLAUDE_CODE_HOST_SESSION_ID (the desktop app's `local_…` id, when set), so
+# other sessions can message the manager (`/propose`).
+# A holder is a Claude Code session: CLAUDE_CODE_SESSION_ID, and CLAUDE_PID with that process's
+# start time. A lease whose process is gone (or was replaced by another one with the same pid) is
+# stale and free. Re-acquiring from the same session id refreshes the pid (a resumed session).
+# An idle session's process can stay alive, so a lease can outlive the work: --take-over is for that.
+#
+# Leases live in ${XDG_CACHE_HOME:-~/.cache}/reasoning-cache/manager-leases/<t>.lease (this
+# machine only, like the gate slots).
+#
+# Exit codes: 0 ok (acquire: held now; check: this session holds it; release: released or not
+# held; status: printed); 3 another live session holds it (printed); 4 check: another live
+# session holds it (stop acting as the manager); 5 check: nobody holds it (acquire again);
+# 64 usage; 1 other errors (no session identity, lock trouble).
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=lib/gate-lib.sh
+source "$here/lib/gate-lib.sh"
+
+usage() { sed -n '7,13p' "$0" >&2; exit 64; }
+die() { echo "manager-lease: $*" >&2; exit 1; }
+
+cmd="${1:-}"; [[ $# -gt 0 ]] && shift
+track=main take_over=""
+while (($#)); do
+  case "$1" in
+    --track) track="${2:-}"; shift 2 || usage ;;
+    --take-over) take_over=1; shift ;;
+    *) usage ;;
+  esac
+done
+case "$cmd" in acquire | check | release | status) ;; *) usage ;; esac
+[[ "$track" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || usage
+[[ -z "$take_over" || "$cmd" == acquire ]] || usage
+
+base="${XDG_CACHE_HOME:-}"
+[[ "$base" == /* ]] || base="$HOME/.cache" # a relative XDG_CACHE_HOME is ignored (XDG spec)
+dir="$base/reasoning-cache/manager-leases"
+mkdir -p "$dir" || die "cannot create $dir"
+lease="$dir/$track.lease"
+
+# The start time is the pid's identity, so it must print the same in every session: fixed locale
+# and time zone (lstart follows LC_TIME and TZ).
+proc_start() { { LC_ALL=C TZ=UTC ps -o lstart= -p "$1" 2>/dev/null || true; } | sed 's/^ *//; s/ *$//'; }
+field() { sed -n "s/^$1=//p" "$2" 2>/dev/null | head -n 1; }
+
+# describe <file>: one line about the holder in <file>.
+describe() {
+  local app
+  app="$(field app_session "$1")"
+  printf 'session %s%s, pid %s, worktree %s, since %s' "$(field session "$1")" \
+    "${app:+ (app session $app)}" "$(field pid "$1")" "$(field worktree "$1")" "$(field acquired "$1")"
+}
+
+# holder_state <file>: none | mine | live | stale
+holder_state() {
+  local f="$1" s p st
+  [[ -s "$f" ]] || { echo none; return; }
+  s="$(field session "$f")" p="$(field pid "$f")" st="$(field started "$f")"
+  if [[ -n "${me_session:-}" && "$s" == "$me_session" ]]; then echo mine; return; fi
+  if gate_pid_alive "$p" && [[ -n "$st" && "$(proc_start "$p")" == "$st" ]]; then echo live
+  else echo stale; fi
+}
+
+if [[ "$cmd" == status ]]; then
+  me_session="${CLAUDE_CODE_SESSION_ID:-}"
+  found=""
+  for f in "$dir"/*.lease; do
+    [[ -e "$f" ]] || continue
+    t="$(basename "$f" .lease)"
+    case "$(holder_state "$f")" in
+      none) continue ;;
+      mine) st="held by this session" ;;
+      live) st="held" ;;
+      stale) st="stale (holder gone, free)" ;;
+    esac
+    found=1
+    echo "track $t: $st: $(describe "$f")"
+  done
+  [[ -n "$found" ]] || echo "no manager leases"
+  exit 0
+fi
+
+me_session="${CLAUDE_CODE_SESSION_ID:-}"
+me_pid="${CLAUDE_PID:-}"
+[[ -n "$me_session" && "$me_pid" =~ ^[0-9]+$ ]] ||
+  die "needs CLAUDE_CODE_SESSION_ID and CLAUDE_PID (run it from a Claude Code session)"
+me_started="$(proc_start "$me_pid")"
+[[ -n "$me_started" ]] || die "CLAUDE_PID $me_pid is not a running process"
+
+# The read-modify-write runs under an flock on fd 7 (released when this script exits).
+exec 7>>"$dir/.lock" || die "cannot open $dir/.lock"
+tries=0
+while :; do
+  rc=0; gate_trylock 7 || rc=$?
+  ((rc == 0)) && break
+  ((rc == 1)) || die "cannot lock $dir/.lock (exit $rc)"
+  tries=$((tries + 1)); ((tries < 100)) || die "$dir/.lock busy for 10 s"
+  sleep 0.1
+done
+
+write_lease() {
+  {
+    echo "session=$me_session"
+    echo "app_session=${CLAUDE_CODE_HOST_SESSION_ID:-}"
+    echo "pid=$me_pid"
+    echo "started=$me_started"
+    echo "worktree=$(pwd -P)"
+    echo "acquired=$(gate_now)"
+  } >"$lease.$$.tmp" && mv "$lease.$$.tmp" "$lease"
+}
+
+state="$(holder_state "$lease")"
+case "$cmd" in
+  acquire)
+    case "$state" in
+      none) write_lease; echo "manager-lease: track $track acquired" ;;
+      mine) write_lease; echo "manager-lease: track $track already held by this session (refreshed)" ;;
+      stale) echo "manager-lease: track $track: replacing a stale lease ($(describe "$lease"))"
+        write_lease; echo "manager-lease: track $track acquired" ;;
+      live)
+        if [[ -n "$take_over" ]]; then
+          echo "manager-lease: track $track: taking over from $(describe "$lease")"
+          write_lease; echo "manager-lease: track $track acquired (taken over)"
+        else
+          echo "manager-lease: track $track is held by another live session: $(describe "$lease")"
+          echo "manager-lease: don't act as its manager. Ask the user; take over only on their say-so (--take-over)."
+          exit 3
+        fi ;;
+    esac ;;
+  check)
+    case "$state" in
+      mine) echo "manager-lease: track $track: held by this session" ;;
+      live) echo "manager-lease: track $track is held by another session ($(describe "$lease")): stop acting as its manager and tell the user"
+        exit 4 ;;
+      *) echo "manager-lease: track $track: nobody holds the lease (acquire it again)"; exit 5 ;;
+    esac ;;
+  release)
+    case "$state" in
+      mine | stale) rm -f "$lease"; echo "manager-lease: track $track released" ;;
+      none) echo "manager-lease: track $track: no lease" ;;
+      live) echo "manager-lease: track $track is held by another session ($(describe "$lease")): not released"
+        exit 3 ;;
+    esac ;;
+esac

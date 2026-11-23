@@ -202,6 +202,17 @@ the orchestration. Sources for that review:
   files say to write reports to a uniquely named file inside the reviewer's `scripts/review-copy`
   directory and to check the posted comment's first line.
 
+- Manager entry point and parallel managers (2026-11-23, side session): the manager had no entry
+  point (leads have `lead.md`) and nothing stopped two sessions from both acting as manager, each
+  owning `PLAN.md`/`manager.md`, picking the next slice and counting its own 3-lead cap. Checked
+  options: sub-managers as subagents fit the 3-level nesting limit, but an interactive subagent
+  waits for its children (one turn for hours, no user steering) and adds a layer that does the same
+  job; peer managers per track work only with a machine-wide lead budget, a merge lock and separate
+  D-ranges, and buy no throughput while 3 leads already fill the 2 gate slots (load ~18 on 12
+  cores, 3–8 h per code slice). Change made: `/manager` skill, `scripts/manager-lease` (per-track
+  lease, one track `main`), `scripts/manager-status`. Revisit peer tracks only for a CPU-light
+  second track (design review, reports).
+
 - quality/06 (2026-11-24): an implementer's hand mutant of `scripts/clean-targets` (waiter end
   conditions removed) leaked an orphan process that outlived its test; other slices' merge gates
   running `clean-targets.test.sh` matched it through a machine-wide `pgrep -f` suffix pattern and

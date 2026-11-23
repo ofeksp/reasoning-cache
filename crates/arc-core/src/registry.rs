@@ -88,7 +88,7 @@ impl<T> Copy for Resolved<'_, T> {}
 /// assert!(functions.resolve("zebra xylophone")?.is_none());
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-/// `Clone` copies the stored embeddings: a clone re-embeds nothing, and registering on it
+/// `Clone` shares the stored embeddings: a clone re-embeds nothing, and registering on it
 /// leaves the original unchanged (copy-on-write registration, D41 e).
 #[derive(Clone)]
 pub struct DescriptionRegistry<T> {
@@ -364,7 +364,8 @@ mod tests {
         r
     }
 
-    /// A clone keeps the embeddings (nothing re-embedded) and is independent of the original.
+    /// A clone shares the embeddings (nothing re-embedded or copied) and is independent of the
+    /// original.
     #[test]
     fn clone_reuses_embeddings_and_is_independent() {
         let embedder = Counting::new();
@@ -375,6 +376,10 @@ mod tests {
         let before = embedder.counts();
         let mut copy = original.clone();
         assert_eq!(embedder.counts(), before, "cloning embeds nothing");
+        let buffers = |r: &DescriptionRegistry<i32>| -> Vec<*const f32> {
+            r.index.iter().map(|(_, e)| e.as_slice().as_ptr()).collect()
+        };
+        assert_eq!(buffers(&copy), buffers(&original), "vectors are shared");
         copy.register("count the apples in a basket", 2).unwrap();
         assert_eq!((original.len(), copy.len()), (1, 2));
         assert!(original.get_exact("count the apples in a basket").is_none());

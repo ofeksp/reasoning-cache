@@ -60,10 +60,10 @@ impl FunctionLibrary {
     /// `config.do_min_score` (it must be the executor's, D39 b).
     ///
     /// # Errors
-    /// As [`FunctionRegistry::new`].
+    /// As [`HostConfig::function_registry`].
     pub fn new(embedder: Arc<dyn Embedder>, config: &HostConfig) -> Result<Self, RegistryError> {
         Ok(Self {
-            registry: Arc::new(FunctionRegistry::new(embedder, config)?),
+            registry: Arc::new(config.function_registry(embedder)?),
             entries: IndexMap::new(),
         })
     }

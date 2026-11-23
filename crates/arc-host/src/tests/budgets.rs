@@ -17,10 +17,7 @@ use wasmtime::component::Resource;
 use super::invoke::{DIM, assert_ctx_unchanged, entries, module, outputs, two_layer_ctx_with};
 use crate::bindings::arc::cache::host::{Host, HostOutputs};
 use crate::imports::{HostState, OutputsRep, WitError, test_state, test_state_with};
-use crate::{
-    ENTRY_FUNCTION, ExecError, Executor, FakePrimitives, FunctionRegistry, HostConfig,
-    PrimitiveCall,
-};
+use crate::{ENTRY_FUNCTION, ExecError, Executor, FakePrimitives, HostConfig, PrimitiveCall};
 
 fn limit<T: std::fmt::Debug>(r: &Result<T, WitError>) -> bool {
     matches!(r, Err(WitError::Limit(_)))
@@ -75,7 +72,7 @@ fn outputs_load_charges_the_description_with_the_value() {
         config.max_returned_bytes = budget;
         let mut s = test_state(&config);
         let written = outputs(&[(d, json!("v".repeat(100)))]);
-        let layer = Layer::from_map(s.ctx.embedder().as_ref(), &written).unwrap();
+        let layer = Layer::from_map(s.ctx.embedder().as_ref(), written).unwrap();
         let rep = s.push_outputs(layer).unwrap();
         let first = HostOutputs::load(&mut s, handle(rep), d.into()).unwrap();
         let serialised = s.serialised_bytes;
@@ -211,7 +208,7 @@ fn outputs_get_with_a_description_over_the_text_limit_is_limit() {
     config.max_text_bytes = 8;
     let mut s = test_state(&config);
     let written = outputs(&[("a", json!(1))]);
-    let layer = Layer::from_map(s.ctx.embedder().as_ref(), &written).unwrap();
+    let layer = Layer::from_map(s.ctx.embedder().as_ref(), written).unwrap();
     let rep = s.push_outputs(layer).unwrap();
     assert!(limit(
         &HostOutputs::get(&mut s, handle(rep), "x".repeat(9)).unwrap()
@@ -273,8 +270,11 @@ fn admit(config: &HostConfig, dim: usize, payload: &Outputs) -> Result<(), ExecE
     let embedder = Counting::new(dim);
     let (mut ctx, frame, root) = two_layer_ctx_with(embedder.clone());
     let outer = entries(&ctx);
-    let registry =
-        Arc::new(FunctionRegistry::new(Arc::new(FakeEmbedder::new(DIM).unwrap()), config).unwrap());
+    let registry = Arc::new(
+        config
+            .function_registry(Arc::new(FakeEmbedder::new(DIM).unwrap()))
+            .unwrap(),
+    );
     let before = embedder.calls();
     let result = exec.invoke(&mut ctx, &registry, &echo, payload).map(|_| ());
     if result.is_err() {
@@ -405,7 +405,9 @@ fn entry_payload_keys_count_against_the_guests_embed_budget() {
     let exec = Executor::new(&config).unwrap();
     let script = module(&exec, "script");
     let registry = Arc::new(
-        FunctionRegistry::new(Arc::new(FakeEmbedder::new(DIM).unwrap()), &config).unwrap(),
+        config
+            .function_registry(Arc::new(FakeEmbedder::new(DIM).unwrap()))
+            .unwrap(),
     );
     let run = |loads: usize| {
         let mut payload = outputs(&[("the script", json!([{"repeat": [loads, {"load": "x"}]}]))]);
@@ -524,7 +526,7 @@ fn call_admits_the_payload_before_resolving() {
     config.max_text_bytes = 40;
     let exec = Executor::new(&config).unwrap();
     let embedder = Counting::new(DIM);
-    let mut registry = FunctionRegistry::new(embedder.clone(), &config).unwrap();
+    let mut registry = config.function_registry(embedder.clone()).unwrap();
     registry
         .register("narrate the word echo", Arc::new(module(&exec, "echo")))
         .unwrap();
@@ -578,7 +580,7 @@ fn huge_borrowed_value_is_refused_without_serialising() {
     config.max_returned_bytes = 4096;
     let mut s = test_state(&config);
     let big = outputs(&[("blob", json!("x".repeat(1 << 20)))]);
-    let layer = Layer::from_map(s.ctx.embedder().as_ref(), &big).unwrap();
+    let layer = Layer::from_map(s.ctx.embedder().as_ref(), big).unwrap();
     let rep = s.push_outputs(layer).unwrap();
     assert!(limit(
         &HostOutputs::get(&mut s, handle(rep), "blob".into()).unwrap()
@@ -599,13 +601,12 @@ fn deeply_nested_borrowed_value_is_refused_without_recursion() {
         // Too deep is not too long: the budget is not used up.
         assert_eq!(s.stats().returned_bytes, 0);
         let nested = outputs(&[("nested", deep(200_000))]);
-        let layer = Layer::from_map(s.ctx.embedder().as_ref(), &nested).unwrap();
+        let layer = Layer::from_map(s.ctx.embedder().as_ref(), nested).unwrap();
         let rep = s.push_outputs(layer).unwrap();
         assert!(limit(
             &HostOutputs::get(&mut s, handle(rep), "nested".into()).unwrap()
         ));
         assert!(limit(&HostOutputs::to_json(&mut s, handle(rep)).unwrap()));
-        drop(nested);
     });
 }
 
@@ -618,7 +619,9 @@ fn deeply_nested_root_value_is_refused_by_a_guest_load() {
         let exec = Executor::new(&config).unwrap();
         let script = module(&exec, "script");
         let registry = Arc::new(
-            FunctionRegistry::new(Arc::new(FakeEmbedder::new(DIM).unwrap()), &config).unwrap(),
+            config
+                .function_registry(Arc::new(FakeEmbedder::new(DIM).unwrap()))
+                .unwrap(),
         );
         let embedder = Arc::new(FakeEmbedder::new(DIM).unwrap());
         let mut ctx = arc_core::Context::new(embedder, arc_core::ContextConfig::default()).unwrap();
@@ -649,7 +652,7 @@ fn reviewer_borrowed_value_depth_boundary() {
     assert_eq!(hit.value, "[[[null]]]");
     assert!(limit(&Host::load(&mut s, "depth four".into()).unwrap()));
     let written = outputs(&[("two", deep(2)), ("three", deep(3))]);
-    let layer = Layer::from_map(s.ctx.embedder().as_ref(), &written).unwrap();
+    let layer = Layer::from_map(s.ctx.embedder().as_ref(), written).unwrap();
     let rep = s.push_outputs(layer).unwrap();
     assert_eq!(
         HostOutputs::get(&mut s, handle(rep), "three".into())
@@ -660,7 +663,7 @@ fn reviewer_borrowed_value_depth_boundary() {
     );
     assert!(limit(&HostOutputs::to_json(&mut s, handle(rep)).unwrap()));
     let ok = outputs(&[("two", deep(2))]);
-    let layer = Layer::from_map(s.ctx.embedder().as_ref(), &ok).unwrap();
+    let layer = Layer::from_map(s.ctx.embedder().as_ref(), ok).unwrap();
     let rep = s.push_outputs(layer).unwrap();
     assert_eq!(
         HostOutputs::to_json(&mut s, handle(rep)).unwrap().unwrap(),

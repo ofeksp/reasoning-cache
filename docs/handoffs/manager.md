@@ -8,7 +8,7 @@ compaction checkpoints (`docs/ORCHESTRATION.md`, Manager).
 Last updated: 2026-11-23, final checkpoint: all M4 slices merged (main at `6da0a89`).
 
 ## Start here (resumed manager, M4 slices done)
-Reread `CLAUDE.md`, `docs/ORCHESTRATION.md` (now with orchestration review 3, #100: `wait-pr`,
+Start with `/manager` (takes the manager lease, runs `scripts/manager-status`). Reread `CLAUDE.md`, `docs/ORCHESTRATION.md` (now with orchestration review 3, #100: `wait-pr`,
 `watch-leads`, Codex v3; and #104: gates share 2 machine-wide slots, `gate-pr`/`merge-pr` exit 75
 when busy, a 30 GB free-disk floor), this file and `docs/owner-questions.md`. The M4 plan of record
 is `docs/slices/M4/README.md`.
@@ -132,7 +132,8 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
   findings are candidates; the M1–M3 run had 0 refuted but inflated severities (53 findings,
   3 majors after triage), hence the calibrated prompt (v3).
 - **Active lead assignments** for `scripts/watch-leads` (label=pr:<n>|branch:<b>@<start epoch>):
-  none recorded yet; add one line per lead when spawning it, remove it at merge.
+  none recorded yet; add one line per lead when spawning it, remove it at merge. Keep them in this
+  paragraph (no blank line before them): `scripts/manager-status` reads them from here.
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user

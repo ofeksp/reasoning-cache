@@ -5,6 +5,8 @@
 //! not fix normalisation or the index metric. Decision D10 (`docs/ARCHITECTURE.md`):
 //! embedders return L2-normalised vectors, so similarity is cosine = inner product.
 
+use std::sync::Arc;
+
 /// Errors produced while building embeddings or running an embedder.
 ///
 /// Messages never include the embedded text (it may be user data); only lengths
@@ -70,8 +72,11 @@ impl EmbedError {
 ///
 /// Because every `Embedding` has unit length, [`Embedding::dot`] is the cosine
 /// similarity.
+///
+/// The components are immutable and shared: a clone (and so a clone of an index or registry
+/// holding it) copies a pointer, not the vector.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Embedding(Vec<f32>);
+pub struct Embedding(Arc<[f32]>);
 
 impl Embedding {
     /// Normalises `values` to unit L2 length.
@@ -96,8 +101,10 @@ impl Embedding {
         if norm == 0.0 || !norm.is_finite() {
             return Err(EmbedError::ZeroNorm);
         }
+        // `vec::IntoIter` + `map` is `TrustedLen`, so the shared buffer is allocated once, at its
+        // final size.
         #[allow(clippy::cast_possible_truncation)] // unit-range values fit in f32
-        let unit: Vec<f32> = values
+        let unit: Arc<[f32]> = values
             .into_iter()
             .map(|x| (f64::from(x) / norm) as f32)
             .collect();
@@ -200,6 +207,24 @@ mod tests {
         let big = Embedding::new(vec![1e20, 1e20]).unwrap();
         assert!((norm(big.as_slice()) - 1.0).abs() < NORM_TOLERANCE);
         assert!(big.as_slice().iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn clone_shares_components() {
+        let e = Embedding::new(vec![3.0, 4.0, 12.0]).unwrap();
+        let copy = e.clone();
+        assert_eq!(copy, e);
+        assert!(
+            std::ptr::eq(copy.as_slice().as_ptr(), e.as_slice().as_ptr()),
+            "a clone must share the component buffer"
+        );
+        // Equal contents built separately compare equal but are not shared.
+        let other = Embedding::new(vec![3.0, 4.0, 12.0]).unwrap();
+        assert_eq!(other, e);
+        assert!(!std::ptr::eq(
+            other.as_slice().as_ptr(),
+            e.as_slice().as_ptr()
+        ));
     }
 
     #[test]

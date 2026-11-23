@@ -41,7 +41,7 @@ impl Fixture {
 
     fn with_exec(exec: Executor, fake: Arc<FakePrimitives>) -> Self {
         let embedder = Arc::new(FakeEmbedder::new(DIM).unwrap());
-        let mut registry = FunctionRegistry::new(embedder, exec.config()).unwrap();
+        let mut registry = exec.config().function_registry(embedder).unwrap();
         registry
             .register(PRIMS, Arc::new(module(&exec, "use-primitives")))
             .unwrap();
