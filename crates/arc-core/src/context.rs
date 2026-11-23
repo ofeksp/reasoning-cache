@@ -906,6 +906,28 @@ mod tests {
     }
 
     #[test]
+    fn enter_moves_payload_into_the_layer() {
+        let mut c = ctx();
+        let big = "x".repeat(4096);
+        let ptr = big.as_ptr();
+        let mut payload = Outputs::new();
+        payload.insert("a big payload input".into(), Value::String(big));
+        let frame = c.enter(payload).unwrap();
+        let Some(Value::String(s)) = c.top().get_exact("a big payload input") else {
+            panic!("payload missing")
+        };
+        assert!(
+            std::ptr::eq(s.as_ptr(), ptr),
+            "Context::enter copied the payload"
+        );
+        let out = c.exit(frame).unwrap().into_outputs();
+        assert!(matches!(
+            out.get("a big payload input"),
+            Some(Value::String(s)) if std::ptr::eq(s.as_ptr(), ptr)
+        ));
+    }
+
+    #[test]
     fn enter_rejects_wrong_dim_embeddings() {
         let e = Arc::new(LyingDimEmbedder(FakeEmbedder::new(DIM / 2).unwrap()));
         let mut c = Context::new(e, ContextConfig::default()).unwrap();

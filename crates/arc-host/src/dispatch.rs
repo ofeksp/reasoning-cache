@@ -44,7 +44,7 @@ pub(crate) struct Callee {
     /// The registered description it resolved to (narration label, §2.2.2 IS4).
     description: String,
     module: Arc<CacheModule>,
-    payload: Outputs,
+    pub(crate) payload: Outputs,
     /// The payload's JSON text length, charged to `max_stored_bytes` until the frame exits.
     payload_bytes: usize,
 }
@@ -177,7 +177,7 @@ pub(crate) fn prepare(
 
 /// Pushes the callee's layer, pre-populated with the payload moved into it (§2.1; D11, D23),
 /// and its scope.
-fn enter(s: &mut HostState, callee: Callee) -> wasmtime::Result<Frame> {
+pub(crate) fn enter(s: &mut HostState, callee: Callee) -> wasmtime::Result<Frame> {
     let frame = s
         .ctx
         .enter(callee.payload)

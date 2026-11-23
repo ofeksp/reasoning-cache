@@ -297,6 +297,40 @@ fn validate_rejects_a_bad_do_min_score() {
 }
 
 #[test]
+fn do_enter_moves_the_parsed_payload() {
+    let config = HostConfig::default();
+    let exec = executor_with(&config);
+    let mut s = crate::imports::test_state(&config);
+    let mut registry = config
+        .function_registry(Arc::new(FakeEmbedder::new(64).unwrap()))
+        .unwrap();
+    registry
+        .register("echo the payload", Arc::new(module(&exec, "echo")))
+        .unwrap();
+    s.registry = Arc::new(registry);
+    let payload = format!("{{\"a big input\": \"{}\"}}", "x".repeat(4096));
+    let callee = crate::dispatch::prepare(&mut s, "echo the payload", &payload)
+        .unwrap()
+        .unwrap_or_else(|e| panic!("refused: {e:?}"));
+    let (key, value) = callee.payload.iter().next().unwrap();
+    let Value::String(parsed) = value else {
+        panic!("not a string: {value:?}")
+    };
+    let (key_ptr, value_ptr) = (key.as_ptr(), parsed.as_ptr());
+    let frame = crate::dispatch::enter(&mut s, callee).unwrap();
+    let (held_key, held) = s.ctx.top().iter().next().unwrap();
+    assert!(
+        std::ptr::eq(held_key.as_ptr(), key_ptr),
+        "do copied a payload key"
+    );
+    assert!(
+        matches!(held, Value::String(h) if std::ptr::eq(h.as_ptr(), value_ptr)),
+        "do copied its payload"
+    );
+    crate::dispatch::exit(&mut s, frame).unwrap();
+}
+
+#[test]
 fn function_registry_factory_takes_do_min_score() {
     let embedder: Arc<dyn Embedder> = Arc::new(FakeEmbedder::new(DIM).unwrap());
     for score in [f32::NAN, 1.01, -1.01] {

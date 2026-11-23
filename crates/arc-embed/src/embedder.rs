@@ -101,7 +101,8 @@ impl Embedding {
         if norm == 0.0 || !norm.is_finite() {
             return Err(EmbedError::ZeroNorm);
         }
-        // An exact-size iterator, so the shared buffer is allocated once, at its final size.
+        // `vec::IntoIter` + `map` is `TrustedLen`, so the shared buffer is allocated once, at its
+        // final size.
         #[allow(clippy::cast_possible_truncation)] // unit-range values fit in f32
         let unit: Arc<[f32]> = values
             .into_iter()

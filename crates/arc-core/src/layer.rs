@@ -209,7 +209,8 @@ impl Layer {
     }
 
     /// Keeps only the entries whose description satisfies `keep`, in their order, with
-    /// their embeddings (no embedder call). `keep` is called once per entry, in order.
+    /// their embeddings (no embedder call). `keep` is called once per entry, in order;
+    /// a panic in `keep` may leave the layer partly filtered.
     ///
     /// The host uses it to cut a popped callee layer down to its written set before
     /// returning it as outputs (D27), so the caller can `load` from them without
