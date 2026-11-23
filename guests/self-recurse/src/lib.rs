@@ -16,9 +16,9 @@ pub fn run() -> Result<(), String> {
                 None => Value::from(0),
             };
             let below = below.as_i64().ok_or("levels below is not an integer")? + 1;
-            arc_guest::store("levels below", &Value::from(below)).map_err(|e| e.to_string())
+            arc_guest::store("levels below", &Value::from(below)).map_err(String::from)
         }
-        Err(HostError::Limit(_)) => arc_guest::narrate("refused: limit").map_err(|e| e.to_string()),
+        Err(HostError::Limit(_)) => arc_guest::narrate("refused: limit").map_err(String::from),
         Err(e) => Err(arc_guest::Error::Host(e).to_string()),
     }
 }
