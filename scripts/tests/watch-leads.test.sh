@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# gate-weight: 10
 # Tests for scripts/watch-leads against a fake gh (scripts/tests/stub-gh). Run: scripts/tests/watch-leads.test.sh
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"

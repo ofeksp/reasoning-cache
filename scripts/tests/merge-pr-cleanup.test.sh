@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# gate-weight: 8
 # Tests for the post-merge cleanup in scripts/merge-pr (slice tooling/02, B1) and for "no
 # incremental data" in scripts/gate-pr and scripts/review-copy copies (B10). A throwaway origin
 # serves refs/pull/<n>/head, a stub gh reports heads and merges, and the PR heads carry a stub
@@ -114,7 +115,8 @@ for d in review-a-5 review-b-5 review-a-15 review-a-6 review-x-8 review-busy-5 r
 done
 # G3: copies of PR 5 in use: one being written now, one with a reviewer's process in a subdirectory.
 echo now >"$tmp/review-busy-5/sub/draft.md"
-(cd "$tmp/review-cwd-5/sub" && exec sleep 300) &
+# Ends by itself once the test dir or this shell is gone, or after 5 min (tooling/03, B7).
+(cd "$tmp/review-cwd-5/sub" && exec perl -e 'for (1 .. 3000) { exit 0 unless -d $ARGV[0] && kill(0, $ARGV[1]); select(undef, undef, undef, 0.1) }' "$t" $$) &
 cwdpid=$!
 # G1: a linked worktree named like a copy of PR 5, with uncommitted work: never a review copy.
 g -C "$repo" worktree add -q --detach "$tmp/review-wip-5" main

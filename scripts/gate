@@ -52,7 +52,40 @@ if [[ "$level" == live && "${ARC_LIVE:-}" != "1" ]]; then
   echo "live gate spends real money: set ARC_LIVE=1 to confirm" >&2; exit 2
 fi
 
-step() { gate_slot_owner_check "$*"; printf '\n\033[1;34m[gate:%s]\033[0m %s\n' "$level" "$*"; }
+# shellcheck source=lib/script-pool.sh
+. scripts/lib/script-pool.sh
+
+# Phase timings (slice tooling/03, B1): every `step` starts a phase and ends the previous one,
+# printing "[gate:<level>] <seconds>s  <phase>"; the body's EXIT trap (phase_summary) prints all
+# phases slowest first, on a failure up to the failed phase (marked). scripts/gate-pr copies that
+# summary into its PR comment.
+gate_phases=()       # "<seconds><TAB><phase>" of the ended phases
+gate_phase_name=""   # the running phase
+gate_phase_t0=""
+gate_clock() { perl -MTime::HiRes=time -e 'printf "%.1f\n", time'; }
+phase_end() { # [suffix]
+  [[ -n "$gate_phase_name" ]] || return 0
+  local d
+  d="$(awk -v a="$gate_phase_t0" -v b="$(gate_clock)" 'BEGIN { printf "%.1f", b - a }')"
+  gate_phases+=("$d	$gate_phase_name${1:-}")
+  printf '[gate:%s] %ss  %s%s\n' "$level" "$d" "$gate_phase_name" "${1:-}"
+  gate_phase_name=""
+}
+phase_summary() { # $1 = the exit status of the gate body
+  local rc="$1" total order="slowest first"
+  if ((rc != 0)); then phase_end "  <- FAILED (exit $rc)"; order="up to the failure, slowest first"; else phase_end; fi
+  ((${#gate_phases[@]})) || return 0
+  total="$(printf '%s\n' "${gate_phases[@]}" | awk -F '\t' '{ s += $1 } END { printf "%.1f", s }')"
+  printf '\n[gate:%s] phase times, %s (total %ss):\n' "$level" "$order" "$total"
+  printf '%s\n' "${gate_phases[@]}" | LC_ALL=C sort -t "$(printf '\t')" -k1,1nr |
+    awk -F '\t' '{ printf "  %ss  %s\n", $1, $2 }'
+}
+step() {
+  gate_slot_owner_check "$*"
+  phase_end
+  printf '\n\033[1;34m[gate:%s]\033[0m %s\n' "$level" "$*"
+  if [[ "$*" != PASS ]]; then gate_phase_name="$*" gate_phase_t0="$(gate_clock)"; fi
+}
 need() { command -v "$1" >/dev/null 2>&1 || { echo "missing tool: $1 (run scripts/bootstrap.sh)" >&2; exit 127; }; }
 
 guests=(--manifest-path guests/Cargo.toml)
@@ -120,13 +153,10 @@ run_test() {
   step "doctests"; cargo test --workspace --all-features --locked --doc
   # Without features: `arc-host` must not export its test-support fakes (D26).
   step "doctests (arc-host, no features)"; cargo test -p arc-host --locked --doc
-  # Orchestration scripts and hooks, against fakes (no network, no gh, no models).
-  local t
-  for t in scripts/tests/*.test.sh .claude/hooks/*.test.sh; do
-    [[ -f "$t" ]] || continue # a pattern that matched nothing (e.g. a test repo with no tests)
-    # Unset the GIT_DIR family a git hook exports, so tests never touch this repository.
-    step "script test: $t"; (unset $(git rev-parse --local-env-vars); "$t") >/dev/null || { echo "FAILED: $t (run it for details)" >&2; return 1; }
-  done
+  # Orchestration scripts and hooks, against fakes (no network, no gh, no models), concurrently
+  # in a bounded pool, each in its own process group with the GIT_DIR family a git hook exports
+  # unset, so tests never touch this repository (scripts/lib/script-pool.sh).
+  step "script tests"; gate_script_tests
 }
 
 run_full() {
@@ -149,12 +179,14 @@ run_live() {
 
 if [[ "$level" == docs ]]; then
   # Not cumulative: docs-only changes have nothing for the Rust gates to check.
+  trap 'phase_summary $?' EXIT
   step "gitleaks (full history)"; need gitleaks; gitleaks git --redact --no-banner .
   step "PASS"; exit 0
 fi
 
 if [[ "$level" == linux ]]; then
   # Not cumulative, no stamp: the Linux-specific part of `test`, for scripts/gate-linux.
+  trap 'phase_summary $?' EXIT
   need cargo-nextest
   step "clippy (${linux_crates[*]})"
   cargo clippy "${linux_crates[@]}" --all-targets --all-features --locked -- -D warnings
@@ -182,7 +214,11 @@ run_levels() {
   step "PASS"
 }
 
-if [[ "$level" == fast || -n "${CI:-}" ]]; then run_levels; exit; fi
+if [[ "$level" == fast || -n "${CI:-}" ]]; then
+  set +e
+  (trap 'phase_summary $?' EXIT; set -e; run_levels)
+  exit $?
+fi
 
 # test|full|live, not CI: take a slot (fd 9); then, before any cargo call, cap and check the disk.
 if gate_slot_acquire "$level"; then
@@ -193,7 +229,7 @@ fi
 # does not keep it (A7). Each phase (step) first checks that the slot holder is still alive
 # (gate_slot_owner_check).
 set +e
-(set -e; gate_slot_cap; gate_disk_check "$(gate_target_dir)"; run_levels) 9>&-
+(trap 'phase_summary $?' EXIT; set -e; gate_slot_cap; gate_disk_check "$(gate_target_dir)"; run_levels) 9>&-
 rc=$?
 set -e
 exit "$rc"

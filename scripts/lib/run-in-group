@@ -1,0 +1,91 @@
+#!/usr/bin/env perl
+# run-in-group <owner-pid> <grace-seconds> <command> [args...]
+#
+# Runs <command> in a process group of its own (macOS has no setsid(1)) and supervises it for
+# scripts/gate's script-test pool (slice tooling/03, B6/B7):
+#   - when <command> ends, any process still in its group gets <grace-seconds> to end by itself,
+#     then the group is stopped (TERM, then KILL after 2 s). If processes were left behind, they
+#     are listed on stderr ("left processes behind") and a passing command fails (exit 1);
+#   - when <owner-pid> (the gate) dies, or this supervisor gets TERM, INT or HUP, the group is
+#     stopped at once and the exit status is 143.
+# Otherwise the exit status is <command>'s (128 + signal if it was killed).
+# A process that leaves the group on purpose (setpgrp/setsid) is not seen here; such processes
+# must end by themselves (the stubs in the script tests check their directory and a deadline).
+use strict;
+use warnings;
+use POSIX qw(:sys_wait_h setpgid);
+use Time::HiRes qw(sleep time);
+
+@ARGV >= 3 or do { print STDERR "usage: run-in-group <owner-pid> <grace-seconds> <command> [args...]\n"; exit 64 };
+my ($owner, $grace, @cmd) = @ARGV;
+$owner =~ /^\d+$/ && $grace =~ /^\d+(\.\d+)?$/ or do { print STDERR "run-in-group: bad owner pid or grace\n"; exit 64 };
+
+my $pid = fork();
+defined $pid or do { print STDERR "run-in-group: fork: $!\n"; exit 70 };
+if ($pid == 0) {
+  # The parent may have made this process its group's leader already (then macOS may refuse).
+  setpgid(0, 0) or getpgrp() == $$ or do { print STDERR "run-in-group: setpgid: $!\n"; POSIX::_exit(70) };
+  exec { $cmd[0] } @cmd or do { print STDERR "run-in-group: cannot run $cmd[0]: $!\n"; POSIX::_exit(127) };
+}
+# Also from the parent, so the group exists before any signal below targets it (the child may
+# already have exec'd, then this fails harmlessly).
+setpgid($pid, $pid);
+
+# The live (non-zombie) processes of the group, as "pid command" lines.
+sub members {
+  my @left;
+  open(my $ps, '-|', 'ps', '-A', '-o', 'pid=,pgid=,stat=,command=') or return ();
+  while (my $line = <$ps>) {
+    my ($p, $g, $stat, $command) = $line =~ /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/ or next;
+    next if $g != $pid || $stat =~ /^Z/;
+    push @left, "$p $command";
+  }
+  close $ps;
+  return @left;
+}
+
+sub stop_group {
+  kill 'TERM', -$pid;
+  my $end = time + 2;
+  while (time < $end) {
+    waitpid($pid, WNOHANG);
+    return unless members();
+    sleep 0.1;
+  }
+  kill 'KILL', -$pid;
+  waitpid($pid, WNOHANG);
+}
+
+my $stopping = 0;
+sub stop_and_exit {
+  my ($why) = @_;
+  exit 143 if $stopping++;
+  print STDERR "run-in-group: $why: stopping the test's process group $pid\n";
+  stop_group();
+  exit 143;
+}
+$SIG{$_} = sub { stop_and_exit("got SIG$_[0]") } for qw(TERM INT HUP);
+
+my $status;
+my $next_owner_check = 0;
+while (1) {
+  my $r = waitpid($pid, WNOHANG);
+  if ($r == $pid) { $status = $?; last }
+  if ($r < 0) { $status = 127 << 8; last }
+  if ($owner && time >= $next_owner_check) {
+    stop_and_exit("the gate (pid $owner) is gone") unless kill(0, $owner);
+    $next_owner_check = time + 0.5;
+  }
+  sleep 0.1;
+}
+my $rc = ($status & 127) ? 128 + ($status & 127) : $status >> 8;
+
+my @left = members();
+my $end = time + $grace;
+while (@left && time < $end) { sleep 0.1; @left = members() }
+if (@left) {
+  print STDERR "run-in-group: the test left processes behind (stopped now):\n", map { "  $_\n" } @left;
+  stop_group();
+  $rc ||= 1;
+}
+exit $rc;

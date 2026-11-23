@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# gate-weight: 12
 # Tests for the shared-target lock in scripts/gate-pr (slice tooling/01, A1-A3). A throwaway origin
 # serves refs/pull/<n>/head; a fake gh (below) reports the heads. PRs 8 and 9 carry a stub
 # scripts/gate driven by STUB_MODE; PR 7 carries the real scripts/gate with a stub cargo.
@@ -21,7 +22,7 @@ unset CI GATE_SLOT_HELD GATE_SLOT_OWNER CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RU
   CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR GATE_SLOT_WAIT GATE_NO_STAMP \
   GATE_PR_TARGET_DIR RUSTFLAGS GATE_POLL_INTERVAL GATE_REPORT_INTERVAL
 export HOME="$t/home" XDG_CACHE_HOME="$t/cache" TMPDIR="$t/tmp" GATE_SLOTS=1 GATE_MIN_FREE_GB=0
-export GATE_POLL_INTERVAL=0.1 GATE_REPORT_INTERVAL=1 GATE_PR_NO_COMMENT=1 MARKS="$t" STUB="$t/gh"
+export GATE_POLL_INTERVAL=0.1 GATE_REPORT_INTERVAL=1 GATE_PR_NO_COMMENT=1 MARKS="$t" STUB="$t/gh" TEST_PID=$$
 mkdir -p "$HOME" "$TMPDIR" "$t/bin" "$STUB"
 
 # Minimal fake gh: `gh pr view <n> ...` prints the head recorded in $STUB/head-<n>. With
@@ -32,7 +33,7 @@ cat >"$t/bin/gh" <<'EOF'
 case "$1 $2" in
   "pr view")
     if [[ -e "$STUB/hold-view-$3" ]] && grep -q "^end" "$MARKS/order" 2>/dev/null; then
-      : >"$MARKS/view-held"; while [[ ! -e "$MARKS/view.release" ]]; do sleep 0.05; done
+      : >"$MARKS/view-held"; w=0; while [[ ! -e "$MARKS/view.release" ]] && [[ -d "$MARKS" ]] && kill -0 "$TEST_PID" 2>/dev/null && ((w++ < 1200)); do sleep 0.05; done
     fi
     cat "$STUB/head-$3" ;;
   "pr comment") cat >>"$STUB/posted" ;;
@@ -69,10 +70,10 @@ id="${STUB_ID:-x}"
 echo "start $id" >>"$MARKS/order"
 echo "$id ctd=${CARGO_TARGET_DIR-unset} cbtd=${CARGO_BUILD_TARGET_DIR-unset} bdir=${CARGO_BUILD_BUILD_DIR-unset} pwd=$(pwd -P)" >>"$MARKS/env"
 case "${STUB_MODE:-}" in
-  hold) : >"$MARKS/$id.started"; while [ ! -e "$MARKS/$id.release" ]; do sleep 0.05; done ;;
+  hold) : >"$MARKS/$id.started"; w=0; while [ ! -e "$MARKS/$id.release" ] && [ -d "$MARKS" ] && kill -0 "$TEST_PID" 2>/dev/null && [ $w -lt 1200 ]; do sleep 0.05; w=$((w + 1)); done ;;
   orphan)
-    (while [ ! -e "$MARKS/$id.release" ]; do sleep 0.05; done; echo "child-exit $id" >>"$MARKS/order") >/dev/null 2>&1 </dev/null &
-    echo $$ >"$MARKS/$id.gate"; : >"$MARKS/$id.started"; exec sleep 60 ;;
+    (w=0; while [ ! -e "$MARKS/$id.release" ] && [ -d "$MARKS" ] && kill -0 "$TEST_PID" 2>/dev/null && [ $w -lt 1200 ]; do sleep 0.05; w=$((w + 1)); done; echo "child-exit $id" >>"$MARKS/order") >/dev/null 2>&1 </dev/null &
+    echo $$ >"$MARKS/$id.gate"; : >"$MARKS/$id.started"; exec perl -e 'for (1 .. 600) { exit 0 unless -d $ENV{MARKS} && kill(0, $ENV{TEST_PID}); select(undef, undef, undef, 0.1) }' ;;
 esac
 echo "end $id" >>"$MARKS/order"
 EOF

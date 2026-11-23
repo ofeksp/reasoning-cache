@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# gate-weight: 20
 # Tests for scripts/wait-pr against a fake gh (scripts/tests/stub-gh). Run: scripts/tests/wait-pr.test.sh
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"

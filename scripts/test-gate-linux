@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# gate-weight: 40
 # Self-test of scripts/gate-linux without a VM: a fake `limactl` runs the "guest" commands on
 # this machine with HOME set to a throwaway directory, and the commit under test is a throwaway
 # repository whose `scripts/gate` is a stub steered by FAKE_GATE. Not part of `scripts/gate`
@@ -99,12 +100,16 @@ cat >"$repo/scripts/gate" <<'EOF'
 echo $$ >"$FAKE_DIR/gate.pid"
 echo "${GATE_MIN_FREE_GB-unset}" >"$FAKE_DIR/gate-min-free"
 echo "$1" >"$FAKE_DIR/gate-level"
+# Sleeps $ARGV[0] seconds, or less once $FAKE_DIR or the test (FAKE_TEST_PID) is gone.
+wait_pl='my $end = time + $ARGV[0]; while (time < $end) {
+  exit 0 unless -d $ENV{FAKE_DIR} && kill(0, $ENV{FAKE_TEST_PID}); select(undef, undef, undef, 0.1) }'
 case "${FAKE_GATE:-pass}" in
   pass) exit 0 ;;
   fail) exit 3 ;;
-  sleep) sleep "${FAKE_GATE_SLEEP:-3}" & echo $! >"$FAKE_DIR/gate-child.pid"; wait ;;
+  # The children below end by themselves once the test dir or the test is gone (tooling/03, B7).
+  sleep) perl -e "$wait_pl" "${FAKE_GATE_SLEEP:-3}" & echo $! >"$FAKE_DIR/gate-child.pid"; wait ;;
   # A child in a process group of its own (as nextest runs tests, or a guest build).
-  group) perl -e 'setpgrp(0, 0); sleep 120' & echo $! >"$FAKE_DIR/gate-child.pid"; wait ;;
+  group) perl -e "setpgrp(0, 0); $wait_pl" 120 & echo $! >"$FAKE_DIR/gate-child.pid"; wait ;;
   dirty) : >untracked-by-the-gate ;;
   switch) git checkout --quiet --detach HEAD~1 ;;
   stray) sleep 20 </dev/null >/dev/null 2>&1 & ;;
@@ -117,7 +122,7 @@ git -C "$repo" add -A
 git -C "$repo" -c user.name=t -c user.email=t@t commit --quiet -m two
 sha="$(git -C "$repo" rev-parse HEAD)"
 
-export FAKE_DIR="$fake" FAKE_HOME="$home" FAKE_GUESTBIN="$guestbin" PATH="$bin:$PATH"
+export FAKE_DIR="$fake" FAKE_HOME="$home" FAKE_GUESTBIN="$guestbin" PATH="$bin:$PATH" FAKE_TEST_PID=$$
 lockfile="$home/.cache/gate-linux.lock"
 pass=0 failed=0 out="$root/out.txt"
 

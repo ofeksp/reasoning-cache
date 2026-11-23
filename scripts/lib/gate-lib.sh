@@ -34,7 +34,8 @@ gate_check_uint() {
   [[ "$v" =~ ^[0-9]+$ && ${#v} -le $2 ]] || gate_die_usage "$1 must be a non-negative integer, not '$v'"
 }
 
-# Validates GATE_SLOTS (1..64), GATE_SLOT_WAIT, GATE_MIN_FREE_GB and the test knobs.
+# Validates GATE_SLOTS (1..64), GATE_SLOT_WAIT, GATE_MIN_FREE_GB, GATE_SCRIPT_JOBS (1..999) and
+# the test knobs.
 gate_validate_env() {
   gate_check_uint GATE_SLOT_WAIT 9
   gate_check_uint GATE_MIN_FREE_GB 9
@@ -42,6 +43,10 @@ gate_validate_env() {
   local s="${GATE_SLOTS:-}"
   if [[ -n "$s" ]] && ! [[ "$s" =~ ^[0-9]{1,2}$ && 10#$s -ge 1 && 10#$s -le 64 ]]; then
     gate_die_usage "GATE_SLOTS must be an integer from 1 to 64, not '$s'"
+  fi
+  local j="${GATE_SCRIPT_JOBS:-}"
+  if [[ -n "$j" ]] && ! [[ "$j" =~ ^[0-9]{1,3}$ && 10#$j -ge 1 ]]; then
+    gate_die_usage "GATE_SCRIPT_JOBS must be an integer from 1 to 999, not '$j'"
   fi
   local p="${GATE_POLL_INTERVAL:-}"
   [[ -z "$p" || "$p" =~ ^[0-9]{1,4}(\.[0-9]{1,3})?$ ]] || gate_die_usage "GATE_POLL_INTERVAL must be a number of seconds, not '$p'"

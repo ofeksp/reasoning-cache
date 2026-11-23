@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# gate-weight: 100
 # Tests for scripts/clean-targets (slice tooling/02, B2-B6, the "in use", "facts fail closed" and
 # "path safety" rules, Bounds). Everything lives in a throwaway directory: its own HOME, TMPDIR and
 # XDG_CACHE_HOME, a throwaway origin, a main checkout with linked worktrees, and a stub gh. One
@@ -17,7 +18,14 @@ real_cargo="$(rustup which cargo 2>/dev/null || command -v cargo)"
 real_rustc="$(rustup which rustc 2>/dev/null || command -v rustc)"
 t="$(cd "$(mktemp -d)" && pwd -P)"
 pids=()
+# Perl for a fixture process that holds something until killed: it also ends by itself once this
+# test's dir or this shell is gone, or after 10 min, so a killed test leaves nothing running
+# (slice tooling/03, B7).
+hold_pl='for (1 .. 6000) { exit 0 unless -d $ENV{HOLD_DIR} && kill(0, $ENV{HOLD_PID}); select(undef, undef, undef, 0.1) }'
+export HOLD_DIR="$t" HOLD_PID=$$
 cleanup() {
+  # Release the held cargo build first: killed, it would orphan its build script.
+  : >"$t/cargo.release" 2>/dev/null || true
   local p; for p in ${pids[@]+"${pids[@]}"}; do kill -9 "$p" 2>/dev/null || true; done
   wait 2>/dev/null || true
   chmod -R u+w "$t" 2>/dev/null || true
@@ -332,7 +340,15 @@ echo 'pub fn f() {}' >"$crate/src/lib.rs"
 cat >"$crate/build.rs" <<EOF
 fn main() {
     std::fs::write("$t/cargo.started", "").unwrap();
-    while !std::path::Path::new("$t/cargo.release").exists() {
+    // Also ends once the test's dir or its shell is gone, or after 10 min (tooling/03, B7).
+    let alive = || std::process::Command::new("kill").args(["-0", "$$"]).status().is_ok_and(|s| s.success());
+    for i in 0..12000 {
+        if std::path::Path::new("$t/cargo.release").exists() || !std::path::Path::new("$t").is_dir() {
+            break;
+        }
+        if i % 20 == 0 && !alive() {
+            break;
+        }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
@@ -349,23 +365,23 @@ backdate "$wts/usecargo/target" # only the lock keeps it, not fresh files
 # A live gate slot naming useslot: a holder that keeps the slot's flock and records its own pid.
 perl -e 'use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die;
   truncate($f, 0); print $f "pid=$$ level=test start=2026-11-23T00:00:00 worktree=$ARGV[1]\n"; close STDOUT;
-  $f->flush; open(my $m, ">", "$ARGV[0].ready") or die; close $m; sleep 600' "$slots/slot-1" "$wts/useslot" &
+  $f->flush; open(my $m, ">", "$ARGV[0].ready") or die; close $m; '"$hold_pl" "$slots/slot-1" "$wts/useslot" &
 spid=$!; pids+=("$spid")
 waitfile "$slots/slot-1.ready" || bad "fixture: slot holder never started"
 # A stale slot record (dead pid, lock free) naming staleslot: not in use.
 echo "pid=999999 level=test start=2026-11-23T00:00:00 worktree=$wts/staleslot" >"$slots/slot-2"
 # A process with its cwd in a subdirectory of usecwd (as tests run in their crate dir).
-(cd "$wts/usecwd/crates/x" && exec sleep 600) &
+(cd "$wts/usecwd/crates/x" && exec perl -e "$hold_pl") &
 wpid=$!; pids+=("$wpid")
 # A file deep in usefresh's target rewritten in place (no directory mtime changes).
 touch "$wts/usefresh/target/debug/deps/libbig.rlib"
 # A held build lock under a target triple of usetriple.
 perl -e 'use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die;
-  open(my $m, ">", $ARGV[1]) or die; close $m; sleep 600' "$wts/usetriple/target/x86_64-unknown-linux-gnu/debug/.cargo-lock" "$t/triple.raw" &
+  open(my $m, ">", $ARGV[1]) or die; close $m; '"$hold_pl" "$wts/usetriple/target/x86_64-unknown-linux-gnu/debug/.cargo-lock" "$t/triple.raw" &
 tpid=$!; pids+=("$tpid")
 waitfile "$t/triple.raw" || bad "fixture: triple lock holder never started"
 # A process in a subdirectory of the in-use review copy review-rt-22.
-(cd "$tmp/review-rt-22/sub" && exec sleep 600) &
+(cd "$tmp/review-rt-22/sub" && exec perl -e "$hold_pl") &
 cpid22=$!; pids+=("$cpid22")
 
 # --- B6: --dry-run deletes nothing --------------------------------------------------------------
@@ -545,7 +561,7 @@ exists "$wts/nolsof/target/debug/deps/libbig.rlib" && grep -F "$wts/nolsof" "$t/
 # --- G3: TMPDIR as a symlinked (logical) path; lsof reports physical paths -------------------------
 ln -s "$tmp" "$t/tmplink"
 rcopy review-ln-23
-(cd "$t/tmplink/review-ln-23/sub" && exec sleep 600) &
+(cd "$t/tmplink/review-ln-23/sub" && exec perl -e "$hold_pl") &
 lnpid=$!; pids+=("$lnpid")
 set +e; (cd "$repo" && TMPDIR="$t/tmplink" exec "$scripts/clean-targets" --gate-pr-cap-gb 100) >"$t/alias.out" 2>&1; set -e
 [[ -d "$tmp/review-ln-23" ]] && grep -F "review-ln-23" "$t/alias.out" | grep -qi "current directory" &&
@@ -607,7 +623,7 @@ set +e; wait "$rpid"; rr=$?; wait "$bpid"; rb=$?; set -e
 g -C "$repo" push -q origin "$base:refs/pull/31/head"
 echo "$base" >"$STUB/head-31"
 perl -e 'use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die;
-  open(my $m, ">", "$ARGV[0].raw") or die; close $m; sleep 600' "$slots/slot-1" &
+  open(my $m, ">", "$ARGV[0].raw") or die; close $m; '"$hold_pl" "$slots/slot-1" &
 hpid=$!; pids+=("$hpid")
 waitfile "$slots/slot-1.raw" || bad "fixture: raw slot holder never started"
 (cd "$repo" && exec "$repo/scripts/gate-pr" 31 test) >"$t/gpwait.out" 2>&1 &
@@ -625,7 +641,7 @@ set +e; wait "$gpid"; rg=$?; set -e
 
 # B4: with the target lock held, the trim is skipped with a message.
 perl -e 'use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die;
-  open(my $m, ">", "$ARGV[0].raw") or die; close $m; sleep 600' "$gpt.lock" &
+  open(my $m, ">", "$ARGV[0].raw") or die; close $m; '"$hold_pl" "$gpt.lock" &
 lpid=$!; pids+=("$lpid")
 waitfile "$gpt.lock.raw" || bad "fixture: target lock holder never started"
 run_ct cap-held.out --gate-pr-cap-gb 0
