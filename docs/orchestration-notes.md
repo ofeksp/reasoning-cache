@@ -220,3 +220,8 @@ the orchestration. Sources for that review:
   Suggested change: the implementer and reviewer agent files say that after a hand mutant of a
   shared script they kill every process under their scratch dirs and check none is left (`pgrep`
   on the dir) before running anything else; script tests never match processes machine-wide.
+- **(quality/05 lead) Reviewers must not touch the lead's worktree's branch.** In quality/07 a
+  resumed reviewer switched branches in the lead's worktree and left it detached. Suggested
+  change: the reviewer agent files say "never `git switch`/`checkout`/`reset`/`stash` in a
+  worktree you did not create; read other revisions with `git show <sha>:<path>` or work in a
+  `scripts/review-copy`", and the lead checks `git status` and the branch before every push.
