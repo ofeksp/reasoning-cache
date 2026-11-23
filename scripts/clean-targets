@@ -246,10 +246,15 @@ delete_dir() {
     sub hold { my $h = shift or return; if (open(my $m, ">", "$h.held")) { close $m }
       select(undef, undef, undef, 0.05) until -e $h; }
     hold($ENV{CLEAN_TEST_HOLD});
+    # Ignore-everything file, so the renamed dir (and an interrupted deletion) never shows up in
+    # git status or the gate stamp key; removed last.
+    my $ign = "$dir/.gitignore";
+    if (open(my $g, ">", $ign)) { print $g "*\n"; close $g } else { print STDERR "cannot write $ign: $!\n"; exit 2 }
     my $gone = dirname($dir) . "/." . basename($dir) . ".clean-targets-$$";
     rename($dir, $gone) or do { print STDERR "rename $dir: $!\n"; exit 2 };
     hold($ENV{CLEAN_TEST_HOLD_RENAMED});
     my %lock = map { (index($_, "$dir/") == 0 ? $gone . substr($_, length $dir) : $_) => 1 } @locks;
+    $lock{"$gone/.gitignore"} = 1;
     my $rm = sub {
       my $p = $File::Find::name;
       return if $lock{$p};
@@ -340,15 +345,20 @@ wt_target() {
   echo "$t"
 }
 
-# review_copy <dir>: a copy made by scripts/review-copy (name, .review-head, no .git, not a
-# registered worktree, owned, real dir). Prints why not (return 1) for a dir with such a name.
+# review_copy <dir>: a copy made by scripts/review-copy (name, a .review-head holding a 40-hex
+# SHA, no .git anywhere in it, neither it nor anything below it a registered worktree, owned, real
+# dir). Prints why not (return 1) for a dir with such a name.
 review_copy() {
-  local d="$1" name="${1##*/}"
+  local d="$1" name="${1##*/}" head g
   [[ "$name" =~ ^review-[A-Za-z0-9_-]+-[0-9]+$ && -d "$d" && ! -L "$d" ]] || return 1
+  head="$(head -n 1 "$d/.review-head" 2>/dev/null || true)"
+  g="$(find "$d" -name .git -print 2>/dev/null | head -n 1)"
   if [[ ! -O "$d" ]]; then echo "not owned by you"
   elif [[ ! -f "$d/.review-head" ]]; then echo "no .review-head (not made by scripts/review-copy)"
-  elif [[ -e "$d/.git" ]]; then echo "a git checkout"
+  elif ! [[ "$head" =~ ^[0-9a-f]{40}$ ]]; then echo ".review-head does not hold a commit SHA"
   elif registered "$d"; then echo "a registered worktree"
+  elif grep -qF -- "$d/" "$wt_list"; then echo "holds a registered worktree ($(grep -F -- "$d/" "$wt_list" | head -n 1))"
+  elif [[ -n "$g" ]]; then echo "holds a git checkout ($g)"
   else return 0; fi
   return 1
 }

@@ -25,7 +25,15 @@ git fetch --quiet origin "pull/$n/head"
 
 dir="${TMPDIR:-/tmp}"
 dir="${dir%/}/review-$agent-$n"
-rm -rf "$dir"
+# Replace only a previous copy of this script's (a .review-head, no .git anywhere in it); refuse
+# anything else at that path.
+if [[ -e "$dir" || -L "$dir" ]]; then
+  if [[ -L "$dir" || ! -d "$dir" || ! -f "$dir/.review-head" || -n "$(find "$dir" -name .git -print 2>/dev/null | head -n 1)" ]]; then
+    echo "review-copy: $dir exists and is not a previous review copy (no .review-head, or it holds a .git); not replaced" >&2
+    exit 1
+  fi
+  rm -rf "$dir"
+fi
 mkdir -p "$dir"
 index="$(mktemp "${TMPDIR:-/tmp}/review-index.XXXXXX")"
 trap 'rm -f "$index"' EXIT

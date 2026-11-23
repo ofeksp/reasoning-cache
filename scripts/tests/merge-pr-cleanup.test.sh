@@ -110,7 +110,7 @@ g -C "$repo" worktree add -q "$wts/h" feat9
 for w in a c d p e f g h; do mktarget "$wts/$w/target"; done
 mktarget "$repo/target"
 for d in review-a-5 review-b-5 review-a-15 review-a-6 review-x-8 review-busy-5 review-cwd-5; do
-  mkdir -p "$tmp/$d/sub"; echo x >"$tmp/$d/file"; echo 0 >"$tmp/$d/.review-head"; backdate "$tmp/$d"
+  mkdir -p "$tmp/$d/sub"; echo x >"$tmp/$d/file"; echo 0123456789abcdef0123456789abcdef01234567 >"$tmp/$d/.review-head"; backdate "$tmp/$d"
 done
 # G3: copies of PR 5 in use: one being written now, one with a reviewer's process in a subdirectory.
 echo now >"$tmp/review-busy-5/sub/draft.md"
@@ -216,5 +216,18 @@ g -C "$repo" rev-parse HEAD >"$STUB/head-11"
 copy="$(cd "$repo" && "$repo/scripts/review-copy" 11 rev 2>"$t/rc11.err" | tail -n 1)"
 [[ -L "$copy/.cargo" && -z "$(ls -A "$t/outside")" ]] && grep -qi "warning" "$t/rc11.err" &&
   ok "G13: a tracked .cargo symlink: nothing written through it (with a warning)" || bad "G13: wrote through the link: $(ls -A "$t/outside")" "$t/rc11.err"
+
+# C4: review-copy replaces only its own previous copy; any other dir at that path is refused, intact.
+set +e; (cd "$repo" && "$repo/scripts/review-copy" 5 rev) >"$t/rc-again.out" 2>&1; ragain=$?; set -e
+[[ $ragain == 0 && -f "$tmp/review-rev-5/.review-head" ]] && ok "C4: a previous review copy is replaced" || bad "C4: rerun exit $ragain" "$t/rc-again.out"
+g init -q "$tmp/review-mine-5"; echo 0123456789abcdef0123456789abcdef01234567 >"$tmp/review-mine-5/.review-head"
+echo precious >"$tmp/review-mine-5/work.txt"
+mkdir -p "$tmp/review-notes-5"; echo precious >"$tmp/review-notes-5/notes.md"
+for a in mine notes; do
+  set +e; (cd "$repo" && "$repo/scripts/review-copy" 5 "$a") >"$t/rc-$a.out" 2>&1; ra=$?; set -e
+  [[ $ra != 0 ]] && ok "C4: review-copy refuses to replace review-$a-5 (exit $ra)" || bad "C4: review-$a-5 replaced" "$t/rc-$a.out"
+done
+[[ -f "$tmp/review-mine-5/work.txt" && -d "$tmp/review-mine-5/.git" && -f "$tmp/review-notes-5/notes.md" ]] &&
+  ok "C4: the refused dirs are intact" || bad "C4: refused dirs touched"
 
 exit "$fail"

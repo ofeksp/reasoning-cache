@@ -381,8 +381,26 @@ has dry.out "would delete $wts/merged/target" && has dry.out "would delete $wts/
 [[ $rc == 0 ]] && ok "B6: --dry-run exits 0 when every fact was established" || bad "B6: dry-run exit $rc" "$t/dry.out"
 
 # --- --after-merge: provenance (G1) and its own fact checks -------------------------------------
+# C1 (reviewer-tests X-NEST): a real copy holding a registered worktree, one holding a clone, and
+# C3: a copy whose .review-head is not a 40-hex SHA. All kept, in both modes.
+rcopy review-nest-11
+g -C "$repo" worktree add -q --detach "$tmp/review-nest-11/wt" "$base"
+echo precious >"$tmp/review-nest-11/wt/uncommitted.txt"
+backdate "$tmp/review-nest-11"
+rcopy review-clone-11
+g init -q "$tmp/review-clone-11/deep/repo"; echo precious >"$tmp/review-clone-11/deep/repo/work.txt"
+backdate "$tmp/review-clone-11"
+rcopy review-badhead-11; echo junk >"$tmp/review-badhead-11/.review-head"; backdate "$tmp/review-badhead-11"
+nested_ok() {
+  [[ -f "$tmp/review-nest-11/wt/uncommitted.txt" && -f "$tmp/review-clone-11/deep/repo/work.txt" &&
+    -f "$tmp/review-badhead-11/file" ]]
+}
 echo "MERGED${tab}x${tab}$FAKE${tab}false" >"$STUB/view-11"
 run_ct am11.out --after-merge 11 "$FAKE"
+nested_ok && grep -F "review-nest-11" "$t/am11.out" | grep -qi "worktree" && grep -F "review-clone-11" "$t/am11.out" | grep -q ".git" &&
+  ok "C1: --after-merge keeps a copy holding a registered worktree or a clone" || bad "C1: nested worktree/clone deleted" "$t/am11.out"
+grep -F "review-badhead-11" "$t/am11.out" | grep -qi "SHA" && ok "C3: a copy whose .review-head is not a SHA is skipped" ||
+  bad "C3: bad .review-head" "$t/am11.out"
 [[ $rc == 0 && ! -e "$tmp/review-ok-11" ]] && ok "--after-merge 11 deletes the PR's real review copy" || bad "after-merge 11, exit $rc" "$t/am11.out"
 decoys_ok && grep -F "$tmp/review-wip-11" "$t/am11.out" | grep -qi "worktree\|review-head\|git checkout" &&
   ok "G1: --after-merge keeps a linked worktree, a git checkout and a dir without .review-head named like copies" ||
@@ -550,6 +568,12 @@ rm -f "$t/hold2" "$t/hold2.held"
 (cd "$repo" && CLEAN_TEST_HOLD_RENAMED="$t/hold2" exec "$scripts/clean-targets" --gate-pr-cap-gb 100) >"$t/rename.out" 2>&1 &
 rnpid=$!; pids+=("$rnpid")
 waitfile "$t/hold2.held" || bad "G7: deletion never reached the renamed state" "$t/rename.out"
+# C2: the renamed-aside dir is invisible to git while it exists (an interrupted deletion never
+# dirties git status or the stamp key).
+[[ -n "$(find "$wts/newprofile" -maxdepth 1 -name '.target.clean-targets-*')" ]] &&
+  ! g -C "$wts/newprofile" status --porcelain --untracked-files=all | grep -q "clean-targets" &&
+  ok "C2: git status does not show the renamed-aside dir" ||
+  bad "C2: renamed dir visible: $(g -C "$wts/newprofile" status --porcelain --untracked-files=all | grep clean-targets | head -3)"
 (cd "$crate" && exec env CARGO_HOME="$t/cargo-home" RUSTC="$real_rustc" CARGO_TARGET_DIR="$wts/newprofile/target" \
   "$real_cargo" build --offline --release -q) >"$t/rename-build.log" 2>&1 || bad "G7: release build failed" "$t/rename-build.log"
 touch "$t/hold2"
@@ -629,5 +653,7 @@ g -C "$repo" config --replace-all remote.origin.fetch '+refs/heads/*:refs/remote
 exists "$wts/narrow/target/debug/deps/libbig.rlib" && ok "G10: an upstream outside origin's fetch refspec is not gone" ||
   bad "G10: narrow refspec" "$t/narrow.out"
 
+nested_ok && ok "C1/C3: the nested worktree, the nested clone and the bad-head copy survive every full run" ||
+  bad "C1/C3: deleted in a full run"
 decoys_ok && ok "Bounds: decoys survive every run" || bad "Bounds: decoy touched at the end"
 exit "$fail"
