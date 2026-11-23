@@ -14,7 +14,7 @@ Rules for every slice here:
   and the PR states the before/after line counts for the touched files.
 - Parallel leads only in different crates (`docs/ORCHESTRATION.md`, Manager), 3 at most.
 
-## Wave 1 (parallel, disjoint crates)
+## Wave 1 (parallel, disjoint crates): done, PRs #116, #117, #118
 
 | # | Slice | Crates | Triage items | Reviewers |
 |---|---|---|---|---|
@@ -22,7 +22,10 @@ Rules for every slice here:
 | 02 | arc-llm: strict UTF-8 success bodies, run latch on the client, single-match attempt settlement, JSON scanner out of `replay.rs`, one `TokenUsage` | arc-llm | A3, B4, B2 (`TokenUsage` only) | tests, rust, security |
 | 03 | arc-host + guests + clean-targets: race-free cache-lock test, admit a payload once, `InvocationStats` in `HostState`, guest `?` on SDK errors, WIT `limit` comment, `clean-targets` option combinations | arc-host, guests, wit (comment only), scripts/clean-targets | A4, A5, B5, B8 (WIT) | tests, rust, security |
 
-## Wave 2 (after wave 1 merges)
+## Wave 2
+
+Order: 04, 06 and 08 in parallel (disjoint crates); then 07; then 05 last, so it reworks tests
+after the refactors that change them.
 
 | # | Slice | Crates | Triage items |
 |---|---|---|---|
@@ -30,3 +33,4 @@ Rules for every slice here:
 | 05 | Test infrastructure: committed CLI replay fixtures written through `RecordingTransport`, `arc-build` `test_support` and a narrower nextest build group, host fixture reuse, shared fake embedders and ledger readers | tests across crates | B6 |
 | 06 | scripts: one env-reset helper, opt-profile policy as a Rust test, `gate-linux` guest programs as files | scripts | B7 |
 | 07 | One owner per shared contract: component filename, token-nesting walk, capped read, request byte count | arc-host, arc-build, arc-llm, arc-embed, arc-cli | B2 (rest); approved by the owner 2026-11-23 (cross-crate design) |
+| 08 | Secret scan also covers the text `decode_response(..).text()` rebuilds (closes the D50 (b) split-secret exclusion from #117) | arc-llm | PLAN Follow-ups |
