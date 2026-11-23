@@ -297,6 +297,11 @@ fn rebuilt_text_agrees_with_the_reader() {
             r#"{"type":"thinking","thinking":"no","thinking":"t","signature":"s"}"#,
             "t",
         ),
+        (
+            "thinking null last",
+            r#"{"type":"thinking","thinking":"no","thinking":null,"signature":"s"}"#,
+            "",
+        ),
     ] {
         let body = raw_body(content);
         let expected = reader_text(&body).unwrap_or_else(|| panic!("{name}: does not decode"));

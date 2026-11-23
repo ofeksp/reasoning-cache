@@ -1464,3 +1464,102 @@ fn doubly_nested_split_needs_the_json_view() {
     let body = blocks_body(&json!([{"type": "text", "text": t1}, {"type": "text", "text": t2}]));
     assert_split_refused("doubly nested", &body, "sk-ant-api03-X");
 }
+
+// ---- PR #123 round 2 ----
+
+/// `rebuilt` (a text that holds `HALVES` joined) split across two text blocks before
+/// `api03`.
+fn split_in_two_text_blocks(rebuilt: &str) -> String {
+    let (t1, t2) = rebuilt.split_at(rebuilt.find("api03").unwrap());
+    raw_body(&[raw_block("text", "text", t1), raw_block("text", "text", t2)].join(","))
+}
+
+/// Tests major, security minor 1: a repeated member whose last value is not a string
+/// drops the earlier decoy, as the reader does (`thinking: null` decodes to `None`).
+#[test]
+fn non_string_last_member_drops_the_decoy() {
+    let [a, b] = HALVES;
+    let sig = |s: String| s.replace('}', r#","signature":"s"}"#);
+    let t = |s| sig(raw_block("thinking", "thinking", s));
+    let mid = r#"{"type":"thinking","thinking":"w","thinking":null,"signature":"s"}"#;
+    let body = raw_body(&[t(a), mid.to_owned(), t(b)].join(","));
+    let reply = RawReply { body: body.clone() };
+    let thinking: String = crate::wire::decode_response(&reply)
+        .unwrap()
+        .content
+        .iter()
+        .filter_map(|c| match c {
+            crate::wire::ContentBlock::Thinking { thinking, .. } => thinking.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(thinking, split_key());
+    assert_split_refused("thinking null", &body, &split_key());
+    let mid = r#"{"type":"text","text":"w","text":null}"#;
+    let body = raw_body(
+        &[
+            raw_block("text", "text", a),
+            mid.to_owned(),
+            raw_block("text", "text", b),
+        ]
+        .join(","),
+    );
+    assert_split_refused("text null", &body, &split_key());
+}
+
+/// Security minor 2: the rebuilt views concatenate across the bodies of a fixture, as
+/// the other views do: a key split across responses, one half also split across blocks.
+#[test]
+fn rebuilt_views_join_across_responses() {
+    let one = raw_body(
+        &[
+            raw_block("text", "text", r#"{"p":"#),
+            raw_block("text", "text", r#""sk-a"}"#),
+        ]
+        .join(","),
+    );
+    let two = raw_body(&raw_block(
+        "text",
+        "text",
+        r#"{"p":"nt-api03-SECRETVALUE"}"#,
+    ));
+    let dir = crate::test_util::private_tempdir();
+    let fake = FakeTransport::new();
+    fake.push_raw(one.clone()).push_raw(two);
+    let rec = recorder(fake, dir.path());
+    let req = t_request("q");
+    block_on(rec.send(&req)).unwrap();
+    assert_eq!(rec.take_record_errors(), []);
+    block_on(rec.send(&req)).unwrap();
+    let key = request_key(&req).unwrap();
+    assert_eq!(
+        rec.take_record_errors(),
+        [RecordError::SecretDetected { key }]
+    );
+    assert_eq!(bodies(&read_fixture(dir.path(), &req)), [one]);
+}
+
+/// Tests minor: each view of the rebuilt text is needed. All-strings: a value then the
+/// next key.
+#[test]
+fn rebuilt_view_all_strings() {
+    let body = split_in_two_text_blocks(r#"{"a":"sk-a","nt-api03-SECRETVALUE":1}"#);
+    assert_split_refused("all", &body, &split_key());
+}
+
+/// Per field: one field's values at depth 2, then depth 1.
+#[test]
+fn rebuilt_view_per_field() {
+    let inner = serde_json::to_string(r#"{"k":"sk-a","p":"pad"}"#).unwrap();
+    let body = split_in_two_text_blocks(&format!(r#"{{"k":[{inner},"nt-api03-SECRETVALUE"]}}"#));
+    assert_split_refused("by field", &body, &split_key());
+}
+
+/// Per level: both halves at depth 2, in two nested strings.
+#[test]
+fn rebuilt_view_per_level() {
+    let one = serde_json::to_string(r#"{"k":"sk-a"}"#).unwrap();
+    let two = serde_json::to_string(r#"{"k":"nt-api03-SECRETVALUE"}"#).unwrap();
+    let body = split_in_two_text_blocks(&format!(r#"{{"k":[{one},{two}]}}"#));
+    assert_split_refused("by level", &body, &split_key());
+}
