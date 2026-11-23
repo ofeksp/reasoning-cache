@@ -15,6 +15,7 @@ mod isolation;
 mod limits;
 #[cfg(feature = "llm")]
 mod llm;
+mod opt_profile;
 mod per_source;
 mod precheck;
 mod primitives;

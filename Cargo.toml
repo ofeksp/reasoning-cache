@@ -121,9 +121,9 @@ debug = false
 # The Wasm compiler stack, optimised in the dev/test profile (tooling/03, B2): tests compile guest
 # components with wasmtime/Cranelift, and at opt-level 0 that compile was most of the test time
 # (12-core Mac, warm nextest 438 s -> 151 s with these). Dependencies only: the workspace crates
-# keep opt-level 0, debug assertions and overflow checks. scripts/lib/check-opt-profile (run by
-# scripts/tests/opt-profile.test.sh) fails when Cargo.lock gains a compiler crate not listed here
-# or exempted there.
+# keep opt-level 0, debug assertions and overflow checks. The test opt_profile_this_repository
+# (crates/arc-host/src/tests/opt_profile.rs) fails when Cargo.lock gains a compiler crate not
+# listed here or exempted there.
 [profile.dev.package.cranelift-assembler-x64]
 opt-level = 2
 [profile.dev.package.cranelift-bforest]
