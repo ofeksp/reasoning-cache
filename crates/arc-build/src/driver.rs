@@ -379,9 +379,10 @@ fn is_component_name(name: &str) -> bool {
 
 /// §2.2.1 end to end for `(query, transcript, golden)` (D46): builds the cache and saves it,
 /// signed with `key`, in `store_dir`. Caller errors, an unsafe store directory, a held lock or
-/// an existing manifest are refused before any model call. Only a failed root validation is
-/// retried, from Phase 1 with a fresh library, up to `build_attempts` (blind: B is not shown
-/// the failure). Every B, J, T and primitive call is metered against one [`BuildBudget`], and
+/// an existing manifest are refused before any model call. A failed root validation or an
+/// [`ImplementError::Exhausted`] function starts the next attempt while attempts remain
+/// (`build_attempts`, D52 h), from Phase 1 with a fresh library (blind: B is not shown the
+/// failure); every other error ends the build. Every B, J, T and primitive call is metered against one [`BuildBudget`], and
 /// the build's B, J and T calls, their bytes, its candidate builds and its wall time until the
 /// save starts are capped ([`BuilderConfig::caps`], D52 e). The wall-time cap needs a runtime
 /// with tokio's time driver (refused as invalid input otherwise).
