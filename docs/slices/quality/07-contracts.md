@@ -67,8 +67,9 @@ n/a (refactor; D30, D35, D38, D39, D43, D52 e unchanged in behaviour).
    walk (same separator rules as today) and the large-stack parse thread (stack size and run
    ceiling defined once). Callers supply their depth and run limits; a requested run above the
    ceiling is clamped to it for both callers. The source gate and the narration check both use
-   it, and neither crate keeps its own walk or its own thread spawn. The thread name stays a
-   caller parameter (`arc-source-gate`, `arc-narration-check`), and a spawn failure reaches the
+   it, and neither crate keeps its own walk or its own thread spawn. Each caller's thread keeps
+   its name (`arc-source-gate`, `arc-narration-check`), chosen from a closed set so no name can
+   make the spawn panic (amended after round 1, Codex finding 1), and a spawn failure reaches the
    caller with its `io::Error` and a panic as a distinct fault, so each caller's mapping stays
    as today. Every diagnostic either
    caller emits today is unchanged in text, construct and position (gate: span-based
