@@ -27,6 +27,7 @@ use crate::implement::tests::{
 };
 use crate::implement::{HostEnv, run_function};
 use crate::phases::tests::{private_tempdir, script};
+use crate::prompts::sent_text_len;
 use crate::root::{RootTexts, RootValidation};
 
 const QUERY: &str = "STORE-QUERY Maya picks 24 apples in the morning and 0.5 times as many in \
@@ -1271,6 +1272,43 @@ async fn load_rechecks_entry_parameters() {
             Err(StoreError::EntryInvalid { problems, .. }) => assert_ne!(problems.len(), 0),
             other => panic!("{case}: expected EntryInvalid, got {other:?}"),
         }
+    }
+}
+
+/// quality/01 A2: the loader measures an entry's query as sent (D52 g), as the builder does:
+/// a query of `<`s that fits `max_query_bytes` by raw length but not as sent (six bytes each)
+/// is refused, naming the cap; the same query loads under a cap it fits as sent.
+#[tokio::test]
+async fn loader_measures_entry_query_as_sent() {
+    let f = fixture().await;
+    f.save();
+    let cap = f.config.max_query_bytes;
+    let query = "<".repeat(cap / 6 + 1);
+    assert!(query.len() <= cap && sent_text_len(&query) > cap);
+    f.edit(|m| m["entry_points"][0]["query"] = json!(query));
+    match f.load() {
+        Err(StoreError::EntryInvalid { problems, .. }) => assert_eq!(
+            problems,
+            [format!(
+                "the query is at least {} bytes as sent, over the cap of {cap}",
+                sent_text_len(&query)
+            )]
+        ),
+        other => panic!("expected EntryInvalid, got {other:?}"),
+    }
+    let mut config = (*f.config).clone();
+    config.max_query_bytes = sent_text_len(&query);
+    let env = LoadEnv {
+        config: Arc::new(config),
+        ..f.load_env()
+    };
+    f.store().load(&env).unwrap();
+    f.edit(|m| m["entry_points"][0]["query"] = json!(" \n"));
+    match f.load() {
+        Err(StoreError::EntryInvalid { problems, .. }) => {
+            assert_eq!(problems, ["the query is empty"]);
+        }
+        other => panic!("expected EntryInvalid, got {other:?}"),
     }
 }
 

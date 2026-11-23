@@ -461,8 +461,9 @@ fn timeout_after_send_stays_reserved() {
     for err in kept {
         let (_d, path) = ledger();
         let g = guard(config(&path, "run", e, u64::MAX));
-        let r = g.reserve(Role::Source, &req(Role::Source)).unwrap();
-        r.settle_failed(&err).unwrap();
+        assert!(!err.is_definitely_unbilled(), "{err:?}");
+        // Held open: the client drops the reservation unsettled.
+        drop(g.reserve(Role::Source, &req(Role::Source)).unwrap());
         assert_eq!(kinds(&path), ["reserve"], "{err:?}");
         assert_eq!(spent_after(&g), e, "{err:?}");
     }
@@ -487,8 +488,9 @@ fn connect_failure_before_send_is_released() {
     for err in released {
         let (_d, path) = ledger();
         let g = guard(config(&path, "run", e, u64::MAX));
+        assert!(err.is_definitely_unbilled(), "{err:?}");
         let r = g.reserve(Role::Source, &req(Role::Source)).unwrap();
-        r.settle_failed(&err).unwrap();
+        r.release().unwrap();
         assert_eq!(kinds(&path), ["reserve", "release"], "{err:?}");
         assert_eq!(lines(&path)[1]["cost_micro_usd"], 0);
         let again = g.reserve(Role::Source, &req(Role::Source)).unwrap();
@@ -1271,13 +1273,9 @@ fn every_written_line_reads_back() {
         .settle(&served("bad\n", &flagged))
         .unwrap_err();
     assert!(matches!(err, BudgetError::Flagged { .. }), "{err:?}");
-    let net = TransportError::Network {
-        message: "dns".into(),
-        sent: false,
-    };
     g.reserve(Role::Target, &req(Role::Target))
         .unwrap()
-        .settle_failed(&net)
+        .release()
         .unwrap();
     let _open = g.reserve(Role::Judge, &req(Role::Judge)).unwrap();
     assert_eq!(

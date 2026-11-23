@@ -136,10 +136,7 @@ fn step(
 
 /// The semantic function.
 pub fn run() -> Result<(), String> {
-    let script = arc_guest::load("the script")
-        .map_err(|e| e.to_string())?
-        .ok_or("no script")?
-        .value;
+    let script = arc_guest::load("the script")?.ok_or("no script")?.value;
     let ops = script.as_array().ok_or("the script is not an array")?;
     let mut handles = Vec::new();
     let mut held = Vec::new();

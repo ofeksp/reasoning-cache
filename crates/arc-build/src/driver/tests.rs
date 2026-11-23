@@ -31,6 +31,7 @@ use crate::implement::tests::{
     build_config, cost_of, data, fail, helper_reply, memo_build,
 };
 use crate::phases::tests::{private_tempdir, script};
+use crate::prompts;
 use crate::store::LoadEnv;
 
 const QUERY: &str = "QUERY-SENTINEL Maya picks 24 apples in the morning and 0.5 times as many \

@@ -292,7 +292,7 @@ fn max_cost_upper_bounds_actual() {
     // fixture's prompt (in tokens), capped at the fixture's output.
     for name in FIXTURES {
         let r = fixture(name);
-        let u = &r.usage;
+        let u = &r.usage.tokens;
         let prompt = u.input_tokens + u.cache_read_tokens() + u.cache_write_tokens();
         let prompt = usize::try_from(prompt).unwrap();
         let out = u32::try_from(u.output_tokens.max(1)).unwrap();
@@ -300,7 +300,7 @@ fn max_cost_upper_bounds_actual() {
             "fallback" => request(OPUS, &"x".repeat(prompt), out, &[SONNET]),
             _ => request(&r.model, &"x".repeat(prompt), out, &[]),
         };
-        let actual = t.cost(u, &r.model).total();
+        let actual = t.cost(&r.usage, &r.model).total();
         assert!(t.max_cost(&req).unwrap() >= actual, "{name}");
     }
 
@@ -331,10 +331,7 @@ fn max_cost_upper_bounds_actual() {
 fn attempts_first(u: &Usage) -> Usage {
     let it = &u.iterations.as_ref().unwrap()[0];
     Usage {
-        input_tokens: it.input_tokens,
-        output_tokens: it.output_tokens,
-        cache_creation_input_tokens: it.cache_creation_input_tokens,
-        cache_read_input_tokens: it.cache_read_input_tokens,
+        tokens: it.tokens,
         cache_creation: it.cache_creation,
         ..Usage::default()
     }

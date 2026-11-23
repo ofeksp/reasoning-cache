@@ -30,10 +30,10 @@ pub fn run() -> Result<(), String> {
             Err(e) => break kind(&e),
         }
     };
-    let store = |d: &str, v: Value| arc_guest::store(d, &v).map_err(|e| e.to_string());
+    let store = |d: &str, v: Value| arc_guest::store(d, &v);
     store("the long line result", Value::from(long_result))?;
     store("the number of accepted lines", Value::from(accepted))?;
-    store("the refusal", Value::from(stop))
+    store("the refusal", Value::from(stop)).map_err(String::from)
 }
 
 arc_guest::export_function!(run);

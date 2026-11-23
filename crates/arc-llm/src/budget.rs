@@ -562,8 +562,8 @@ fn month_of(ts: Timestamp) -> (i16, i8) {
     (d.year(), d.month())
 }
 
-/// A held estimate. Settle it with the response, or [`Reservation::settle_failed`] on a
-/// transport error. Dropped unsettled, it stays counted at its estimate (conservative).
+/// A held estimate. Settle it with the response, or [`Reservation::release`] it after an
+/// unbilled failure. Dropped unsettled, it stays counted at its estimate (conservative).
 #[must_use = "an unsettled reservation stays counted at its full estimate"]
 #[derive(Debug)]
 pub(crate) struct Reservation {
@@ -644,19 +644,14 @@ impl Reservation {
         })
     }
 
-    /// The call failed. Released at cost 0 only when the request provably was not
-    /// processed: an API error status ([`TransportError::Api`]) or a network failure before
-    /// sending (`Network { sent: false }`). Anything else (`sent: true`, `Decode`, `Io`, …)
-    /// may have been billed, so the reservation stays open at its estimate (D18).
-    pub(crate) fn settle_failed(self, err: &TransportError) -> Result<(), BudgetError> {
-        match err {
-            TransportError::Api { .. } | TransportError::Network { sent: false, .. } => {
-                let model = self.model.clone();
-                self.record(Kind::Release, &model, &CallCost::default())
-                    .map(drop)
-            }
-            _ => Ok(()),
-        }
+    /// Release at cost 0: the call provably was not processed
+    /// ([`TransportError::is_definitely_unbilled`], or a stop before any billed attempt).
+    /// A failure that may have been billed is never released: drop the reservation, and it
+    /// stays open at its estimate (D18).
+    pub(crate) fn release(self) -> Result<(), BudgetError> {
+        let model = self.model.clone();
+        self.record(Kind::Release, &model, &CallCost::default())
+            .map(drop)
     }
 
     fn settle_usage(self, usage: &Usage, served_model: &str) -> Result<CallCost, BudgetError> {
