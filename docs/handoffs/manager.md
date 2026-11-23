@@ -5,37 +5,51 @@ in flight and not yet captured by `PLAN.md`, `ARCHITECTURE.md` or the milestone 
 manager can be compacted or respawned without losing state. Update it once per milestone and at
 compaction checkpoints (`docs/ORCHESTRATION.md`, Manager).
 
-Last updated: 2026-11-22, third compaction checkpoint late in M4 (main at `77d1682`).
+Last updated: 2026-11-23, final checkpoint: all M4 slices merged (main at `6da0a89`).
 
-## Start here (resumed manager, mid-M4)
-Reread `CLAUDE.md`, `docs/ORCHESTRATION.md` (rules from #82: `merge-pr` is the only gate run,
-spec review, `scripts/mutants`, `scripts/codex-review`), this file and `docs/owner-questions.md`.
-The M4 plan of record is `docs/slices/M4/README.md`.
+## Start here (resumed manager, M4 slices done)
+Reread `CLAUDE.md`, `docs/ORCHESTRATION.md` (now with orchestration review 3, #100: `wait-pr`,
+`watch-leads`, Codex v3; and #104: gates share 2 machine-wide slots, `gate-pr`/`merge-pr` exit 75
+when busy, a 30 GB free-disk floor), this file and `docs/owner-questions.md`. The M4 plan of record
+is `docs/slices/M4/README.md`.
 
-**User's instructions for the rest of M4 (2026-11-22).** Finish M4 completely. Only **after** M4
-is done: (1) a proper **design review** with the user (agenda includes `docs/ideas.md` I3, a cheap
-`live-lite` gate), then (2) think about live runs. Do not propose or ask about paid runs before
-both. Stop before the M4 integration review (see "Stop point" below).
+**User's instructions (2026-11-22).** Finish M4 completely. Only **after** M4 is done: (1) a proper
+**design review** with the user (agenda includes `docs/ideas.md` I3, a cheap `live-lite` gate), then
+(2) think about live runs. Do not propose or ask about paid runs before both.
 
-**M4 state.** Merged: 00, 01, 02, 03a–c, 04 (D44), 05 (D45), 06a (#87, D46), 07b (#97, D52), 08,
-09, 10 (#90, D48), 11 (#95, D50), 12 (#91, D49), 13 (#96, D51). In flight (background leads; their
-PRs and branches persist; if a lead does not report, spawn a fresh `lead` with the PR/branch):
-- **06b** `arc build` CLI (arc-cli, D53): PR #98. Round 3 re-checks done; final push asked for:
-  sound `--store` check (no `missing/../link` bypass), split C1's stdout cases (166 s vs 180 s),
-  join reader threads instead of a 200 ms sleep, second-signal message mentions a background guest
-  build. Then the approval request.
-- **07a** pipeline-wide caps (arc-build, amends D52 or D54): spec reviewed
-  (`docs/slices/M4/07a-pipeline-caps.md`), implementing; also maps `ExecError::EntryPayload` to
-  `Stage::Run` feedback (from 13) and checks arc-build stat assertions against entry-payload embeds.
-- **14** build-env and compile limits (arc-host, D55): just started. Includes 06b's L4 arc-host side
-  (control characters in compiler flags, re-lookup gap) and 07b's D52 (c) handle-based accesses.
-**Stop point (user, 2026-11-22): stop once 06b, 07a and 14 are merged, BEFORE the M4 integration
-review.** Then write the final checkpoint and prune finished agents' `target/` dirs. The user clears
-the context and updates the orchestration first; only then does the M4 end (integration review with
-`reviewer-spec` + `reviewer-security` + `scripts/codex-review milestone M4`, the report page
-`docs/milestones/M4.md` as an Artifact) run, under the updated orchestration.
+**M4 state: every slice is merged.** 00, 01, 02, 03a–c, 04 (D44), 05 (D45), 06a (#87, D46),
+06b (#98, D53), 07a (#103, D52 e–i), 07b (#97, D52), 08, 09, 10 (#90, D48), 11 (#95, D50),
+12 (#91, D49), 13 (#96, D51), 14 (#107, D55). D54 was not used. Handoffs per slice in
+`docs/handoffs/M4-*.md`.
 
-**Lessons from today (fold into the M4 report and orchestration notes).**
+**Stopped here on purpose (user, 2026-11-22).** The manager stopped before the M4 integration
+review. The user clears the context and updates the orchestration first. Next, under the updated
+orchestration: the M4 end (integration review with `reviewer-spec` + `reviewer-security` +
+`scripts/codex-review milestone M4`, then the report page `docs/milestones/M4.md` as an Artifact),
+then the design review, then live runs.
+
+**Decisions the manager took in the last slices (record in the M4 report).**
+- 14 / D55: generated components are capped at 4 MiB (`FunctionBuildConfig::max_wasm_bytes`),
+  plus 1 MiB per function body; `HostConfig::max_component_bytes` stays 16 MiB. Measured: a
+  ~16 MiB component took 122 s and +17 GiB to compile; GSM8K's is 123 KiB.
+- 14: the managed cargo home moved to `cargo-home-v2` with an ownership marker, so old checkouts
+  need no manual step (an old unmarked `cargo-home` is left alone, about 29 MiB of junk).
+
+**Residuals going into the integration review** (details in each slice handoff):
+- 07a: a primitive call already holding a build ticket may still send once after `build_cache`
+  returns (cost-capped; needs cancellation in arc-host/arc-llm). Calibrate the pipeline cap
+  defaults in M5. Response-byte counting misses unknown provider fields.
+- 14: compile deadline in a child process and the swapped work-dir ancestor go to the M5 container
+  slice; optional `catch_unwind` around compilation.
+- 06b: the ledger's `eprintln!` may panic on a closed stderr (not verified as fixed; D50 already
+  covers the replay FIFO/regular-file reads and API-key redaction).
+- Flaky under load: `do_guest_time_is_shared` ("no spin of about 62.5ms found") failed once and
+  passed on re-run; its calibration step may need the fix its budget got.
+- Deferred past M4 (from M4-12): the candle `with_checksum_file` bound and the `url = "2.5.9"` floor.
+- Stray comment on #107 (issuecomment-7087726640) is #103's security review, posted there by
+  mistake through the shared scratchpad; left in place.
+
+**Lessons from M4's last days (fold into the M4 report and orchestration notes).**
 - Cold-cache timeouts: `merge-pr` gates in a fresh worktree; fixed by 07b (memoised guest builds,
   scoped watchdogs). Disk filled twice from agent worktrees' `target/` (5–9 GB each): delete
   finished agents' `target/` dirs, not their worktrees.
@@ -45,6 +59,12 @@ the context and updates the orchestration first; only then does the M4 end (inte
   implementers died of stream stalls after pushing; check their worktree for unpushed commits.
 - Parallel slices all append decision rows at the table end: expect an `ARCHITECTURE.md` conflict
   on each main merge; keep both rows in D-number order.
+- Merging main into a branch can break it without a textual conflict (07a + 06b: a new struct
+  field and a bigger future in arc-cli). `merge-pr` catches it, but budget a fix push.
+- GitHub can lag a few seconds behind a push: `merge-pr` then sees the old head and refuses.
+  Wait until `gh pr view --json headRefOid` shows the pushed SHA.
+- Another session's PRs move main during a 5-minute gate; `merge-pr` refuses and the branch needs
+  one more main merge.
 
 **Paid calls.** The user bought $20 of API credits and put the key in `.env` (the manager has not
 read it). Auto-reload off, no Console limit (Q2). Included $200 arrives about 2026-11-27. Nothing
