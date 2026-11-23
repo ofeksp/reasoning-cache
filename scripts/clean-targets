@@ -1,0 +1,448 @@
+#!/usr/bin/env bash
+# Free disk taken by cargo build folders (slice tooling/02). Deletes only build output and
+# throwaway copies; never a worktree, a branch or an uncommitted file.
+#
+# Usage: scripts/clean-targets [--dry-run] [--days N] [--gate-pr-cap-gb N]
+#        scripts/clean-targets --after-merge <pr> <full-head-sha> [--dry-run]   (run by merge-pr)
+#
+# A full run deletes:
+#   - the target/ of a linked worktree of this repository (never the main checkout's) whose branch
+#     is merged (gh reports a merged, same-repository PR whose head is that branch at exactly its
+#     tip, and the tip is in origin/main), gone (its upstream on origin was deleted: the pruned
+#     fetch no longer has it), or idle (no commit and no file in the worktree written for N days);
+#   - review copies ($TMPDIR/review-<agent>-<pr>, scripts/review-copy) whose PR is merged or closed
+#     or that are idle for N days;
+#   - leftovers of dead scripts/gate-pr runs ($TMPDIR/gate-pr-<pr>.*: dir, .log, .alive), and
+#     deregisters their git worktrees; a log whose dir is already gone only once idle for N days;
+#   - the contents of the gate-pr target (~/.cache/reasoning-cache/gate-pr-target) when it is above
+#     --gate-pr-cap-gb (default 20); the next gate-pr run builds cold. Its lock file stays.
+# It then lists stale worktrees (merged, gone, or no commit and no build for N days) with their
+# branch, last activity and uncommitted / unpushed state, for the owner to decide. It never
+# removes a worktree.
+#
+# --after-merge <pr> <sha>: only the target/ of every linked worktree that has PR <pr>'s head
+# branch checked out at <sha>, and that PR's review copies; nothing for a cross-repository PR.
+#
+# In use (skipped, with the reason): a cargo build lock held anywhere in it (any profile or
+# target triple); a gate slot held by a live gate whose record names that directory or worktree;
+# the gate-pr target's lock held, or a gate-pr dir whose run is alive (its .alive lock held); a
+# process (other than this one and its parents) whose current directory is inside it or its
+# worktree; or a file in it written in the last CLEAN_RECENT_MIN minutes (default 15). Deletion
+# holds the dir's cargo locks (and the gate-pr target lock) and removes the lock files last, so a
+# cargo build that starts meanwhile waits for the deletion and then builds.
+#
+# Facts fail closed: merged and gone need a fresh `git fetch --prune origin` and origin/main;
+# merged and closed also need gh. When a fact is missing those deletions are skipped with a
+# warning and the exit status is 1. Paths: only real directories (not symlinks) of the shapes
+# above, owned by the user (TMPDIR entries); never /, $HOME or an ancestor of it. A worktree whose
+# target is a symlink or whose .cargo config sets its own target dir is skipped.
+#
+# Never run it while a slice task is running (docs/ORCHESTRATION.md, Milestone end); the in-use
+# rule is the backstop. Exit: 0 done, 1 a fact or a deletion failed, 64 usage.
+# Test knob: CLEAN_TEST_HOLD=<file> makes each deletion wait, holding its locks, until <file> exists.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=lib/gate-lib.sh
+. "$here/lib/gate-lib.sh"
+
+usage() { sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p;}' "$0"; }
+die64() { echo "clean-targets: $*" >&2; exit 64; }
+
+dry=0 days=7 cap=20 mode=all pr="" sha=""
+num() { [[ "${2:-}" =~ ^[0-9]{1,6}$ ]] || die64 "$1 needs a whole number (at most 6 digits), not '${2:-}'"; }
+while (($#)); do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --dry-run) dry=1 ;;
+    --days) num --days "${2:-}"; days=$((10#$2)); shift
+      ((days >= 1)) || die64 "--days must be at least 1" ;;
+    --gate-pr-cap-gb) num --gate-pr-cap-gb "${2:-}"; cap=$((10#$2)); shift ;;
+    --after-merge)
+      mode=after-merge pr="${2:-}" sha="${3:-}"
+      [[ "$pr" =~ ^[0-9]{1,9}$ ]] || die64 "--after-merge needs a PR number, not '$pr'"
+      [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || die64 "--after-merge needs the full 40-character head SHA, not '$sha'"
+      shift 2 ;;
+    *) die64 "unknown argument: $1 (see --help)" ;;
+  esac
+  shift
+done
+recent="${CLEAN_RECENT_MIN:-15}"
+[[ "$recent" =~ ^[0-9]{1,6}$ ]] && ((10#$recent >= 1)) ||
+  die64 "CLEAN_RECENT_MIN must be a whole number of minutes from 1, not '$recent'"
+recent=$((10#$recent))
+
+repo="$(git rev-parse --show-toplevel)" || exit 1
+repo="$(cd "$repo" && pwd -P)"
+# Work from /, so this script's own children never have their cwd in a worktree (in-use rule).
+cd /
+G() { git -C "$repo" "$@"; }
+
+rc=0
+warn() { echo "clean-targets: warning: $*" >&2; rc=1; }
+say() { echo "clean-targets: $*"; }
+work="$(mktemp -d "${TMPDIR:-/tmp}/clean-targets.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+
+phys() { (cd "$1" 2>/dev/null && pwd -P); }
+home_p="$(phys "$HOME" || printf '%s' "$HOME")"
+tmp_p="$(phys "${TMPDIR:-/tmp}" || true)"
+gpt_path="$(gate_cache_home)/reasoning-cache/gate-pr-target"
+slot_dir="$(gate_slot_dir)"
+
+# This process and its parents: their cwd does not make a directory "in use" (merge-pr runs from
+# the worktree whose target it cleans).
+self_pids=" "
+p=$$
+while [[ "$p" =~ ^[0-9]+$ ]] && ((p > 1)); do
+  self_pids+="$p "
+  p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')" || break
+done
+
+# ---------------------------------------------------------------------------------------------
+# Path safety
+
+# refused <path>: prints why and returns 0 when <path> must never be deleted.
+refused() {
+  local p="$1"
+  if [[ -z "$p" || "$p" != /* ]]; then echo "not an absolute path"
+  elif [[ "$p" == / || "$p" == "$home_p" || "$p" == "$HOME" ]]; then echo "/ or HOME"
+  elif [[ "$home_p/" == "$p"/* || "$HOME/" == "$p"/* ]]; then echo "an ancestor of HOME"
+  elif [[ -L "$p" ]]; then echo "a symlink"
+  elif [[ ! -d "$p" ]]; then echo "not a directory"
+  elif [[ "$(phys "$p")" != "$p" ]]; then echo "not a physical path"
+  else return 1; fi
+}
+
+# ---------------------------------------------------------------------------------------------
+# In use
+
+# lock_state <file>: 0 = some process holds a lock on it, 1 = free, 2 = cannot tell.
+lock_state() {
+  perl -e 'use Fcntl qw(:flock); open(my $f, "<", $ARGV[0]) or exit 2;
+    flock($f, LOCK_EX | LOCK_NB) and exit 1; exit(($!{EWOULDBLOCK} || $!{EAGAIN}) ? 0 : 2)' "$1"
+}
+# cargo_locks <dir>: the lock files cargo (and the tests' own locks) keep in a target, any profile
+# or target triple, as found under <dir>.
+cargo_locks() {
+  find "$1" -maxdepth 6 -type f \( -name .cargo-lock -o -name .cargo-build-lock -o \
+    -name .cargo-artifact-lock -o -name '*.lock' \) 2>/dev/null
+}
+# cwds: "pid path" for every process whose cwd can be read. Fails when none can be listed.
+cwds() {
+  local out="$work/cwds"
+  if command -v lsof >/dev/null 2>&1; then
+    lsof -n -P -w -d cwd -Fpn 2>/dev/null | awk '/^p/ { pid = substr($0, 2) } /^n/ { print pid " " substr($0, 2) }' >"$out" || true
+  elif [[ -d /proc/self ]]; then
+    local d l
+    : >"$out"
+    for d in /proc/[0-9]*; do l="$(readlink "$d/cwd" 2>/dev/null)" && echo "${d#/proc/} $l" >>"$out"; done
+  fi
+  [[ -s "$out" ]] || return 1
+  cat "$out"
+}
+
+# in_use <dir> <scope> <kind>: prints the reason and returns 0 when <dir> is in use. <scope> is
+# the directory whose processes and gate slots count (the worktree for a target). <kind>:
+# target | gate-pr-target | gate-pr-dir | copy.
+in_use() {
+  local dir="$1" scope="$2" kind="$3" f s rec pid wt line path
+  while IFS= read -r f; do
+    s=0; lock_state "$f" || s=$?
+    ((s == 1)) && continue
+    ((s == 0)) && { echo "a cargo build (or test) holds the lock $f"; return 0; }
+    echo "cannot check the lock $f"; return 0
+  done < <(cargo_locks "$dir")
+  for f in "$slot_dir"/slot-*; do
+    [[ -f "$f" && "${f##*/}" =~ ^slot-[0-9]+$ ]] || continue
+    rec="$(head -n 1 "$f" 2>/dev/null || true)"
+    pid="$(printf '%s' "$rec" | sed -n 's/^pid=\([0-9][0-9]*\) .*/\1/p')"
+    wt="$(printf '%s' "$rec" | sed -n 's/^pid=[0-9]* level=[^ ]* start=[^ ]* worktree=\(.*\)$/\1/p')"
+    [[ -n "$wt" && ( "$wt" == "$scope" || "$wt" == "$scope"/* ) ]] || continue
+    gate_pid_alive "$pid" || continue
+    s=0; lock_state "$f" || s=$?
+    ((s == 1)) && continue
+    echo "gate slot ${f##*/} is held by a live gate (pid $pid) in $wt"; return 0
+  done
+  case "$kind" in
+    gate-pr-target)
+      if [[ -e "$dir.lock" ]]; then
+        s=0; lock_state "$dir.lock" || s=$?
+        ((s == 1)) || { echo "the gate-pr target lock $dir.lock is held by a gate-pr run"; return 0; }
+      fi ;;
+    gate-pr-dir)
+      if [[ -e "$dir.alive" ]]; then
+        s=0; lock_state "$dir.alive" || s=$?
+        ((s == 1)) || { echo "its gate-pr run is alive ($dir.alive is held)"; return 0; }
+      fi ;;
+  esac
+  cwds >"$work/cwd-now" || { echo "cannot list the processes' current directories (lsof or /proc)"; return 0; }
+  while IFS= read -r line; do
+    pid="${line%% *}" path="${line#* }"
+    [[ "$self_pids" == *" $pid "* ]] && continue
+    if [[ "$path" == "$scope" || "$path" == "$scope"/* ]]; then
+      echo "process $pid has its current directory in $path"; return 0
+    fi
+  done <"$work/cwd-now"
+  f="$(find "$dir" -mmin "-$recent" -print 2>/dev/null | head -n 1)"
+  [[ -z "$f" ]] || { echo "written in the last $recent min (CLEAN_RECENT_MIN): $f"; return 0; }
+  return 1
+}
+
+# ---------------------------------------------------------------------------------------------
+# Deleting
+
+freed_kb=0
+size_kb() { du -sk "$1" 2>/dev/null | awk '{ print $1 }' | grep -E '^[0-9]+$' || echo 0; }
+gb() { awk -v k="$1" 'BEGIN { printf "%.1f GB", k / 1048576 }'; }
+
+# delete_dir <dir> <scope> <kind> <why> [extra-lock...]: delete <dir> unless it is in use. Holds
+# every cargo lock in it (and the extra locks, e.g. the gate-pr target lock, created if missing)
+# for the whole deletion and removes the lock files inside <dir> last. Returns 0 when deleted (or
+# would be, with --dry-run), 1 when skipped or failed.
+delete_dir() {
+  local dir="$1" scope="$2" kind="$3" why="$4" reason kb out s
+  shift 4
+  if reason="$(refused "$dir")"; then warn "refusing to delete $dir: $reason"; return 1; fi
+  if reason="$(in_use "$dir" "$scope" "$kind")"; then echo "skip $dir: in use: $reason"; return 1; fi
+  kb="$(size_kb "$dir")"
+  if ((dry)); then
+    echo "would delete $dir ($why, $(gb "$kb"))"
+    freed_kb=$((freed_kb + kb)); return 0
+  fi
+  local locks=()
+  while IFS= read -r out; do locks+=("$out"); done < <(cargo_locks "$dir")
+  s=0
+  out="$(perl -e '
+    use strict; use warnings; use Fcntl qw(:flock); use File::Find;
+    my ($dir, @locks) = @ARGV; my @held;
+    for my $l (@locks) {
+      open(my $f, ">>", $l) or do { print STDERR "cannot open $l: $!\n"; exit 2 };
+      if (!flock($f, LOCK_EX | LOCK_NB)) {
+        if ($!{EWOULDBLOCK} || $!{EAGAIN}) { print "$l\n"; exit 3 }
+        print STDERR "flock $l: $!\n"; exit 2;
+      }
+      push @held, $f;
+    }
+    if (my $h = $ENV{CLEAN_TEST_HOLD}) {
+      if (open(my $m, ">", "$h.held")) { close $m }
+      select(undef, undef, undef, 0.05) until -e $h;
+    }
+    my %lock = map { $_ => 1 } @locks;
+    my $rm = sub {
+      my $p = $File::Find::name;
+      return if $lock{$p};
+      if (!-l $p && -d _) { rmdir $p } else { unlink $p }
+    };
+    finddepth({ wanted => $rm, no_chdir => 1 }, $dir);
+    for my $l (@locks) { unlink $l if index($l, "$dir/") == 0 }
+    finddepth({ wanted => sub { my $p = $File::Find::name; rmdir $p if !-l $p && -d _ }, no_chdir => 1 }, $dir)
+      if -d $dir;
+    exit((-e $dir || -l $dir) ? 4 : 0);
+  ' "$dir" ${locks[@]+"${locks[@]}"} "$@")" || s=$?
+  case "$s" in
+    0) echo "deleted $dir ($why, $(gb "$kb"))"; freed_kb=$((freed_kb + kb)); return 0 ;;
+    3) echo "skip $dir: in use: a cargo build (or gate-pr run) took the lock $out"; return 1 ;;
+    4) freed_kb=$((freed_kb + kb - $(size_kb "$dir"))); warn "could not delete all of $dir"; return 1 ;;
+    *) warn "could not delete $dir (exit $s)"; return 1 ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------------------------
+# Facts
+
+# The repository's worktrees (porcelain), parallel arrays; index 0 is the main checkout.
+wt_path=() wt_head=() wt_branch=()
+while IFS= read -r line; do
+  case "$line" in
+    "worktree "*) wt_path+=("${line#worktree }"); wt_head+=(""); wt_branch+=("") ;;
+    "HEAD "*) wt_head[${#wt_head[@]} - 1]="${line#HEAD }" ;;
+    "branch refs/heads/"*) wt_branch[${#wt_branch[@]} - 1]="${line#branch refs/heads/}" ;;
+  esac
+done < <(G worktree list --porcelain)
+((${#wt_path[@]} > 0)) || { echo "clean-targets: cannot list the worktrees of $repo" >&2; exit 1; }
+main_p="$(phys "${wt_path[0]}" || printf '%s' "${wt_path[0]}")"
+
+# wt_target_ok <i>: prints the worktree's physical target path, or why it is skipped (return 1).
+wt_target() {
+  local w t c
+  w="$(phys "${wt_path[$1]}")" || { echo "worktree ${wt_path[$1]} is missing"; return 1; }
+  [[ "$w" != "$main_p" ]] || { echo "the main checkout"; return 1; }
+  t="$w/target"
+  [[ -L "$t" ]] && { echo "$t is a symlink"; return 1; }
+  for c in "$w/.cargo/config.toml" "$w/.cargo/config"; do
+    if [[ -f "$c" ]] && grep -Eq '^[[:space:]]*target-dir[[:space:]]*=' "$c"; then
+      echo "$w sets its own target dir ($c)"; return 1
+    fi
+  done
+  echo "$t"
+}
+
+if [[ "$mode" == after-merge ]]; then
+  view=""
+  if ! view="$(cd "$repo" && gh pr view "$pr" --json state,headRefName,headRefOid,isCrossRepository \
+    --jq '[.state, .headRefName, .headRefOid, .isCrossRepository] | @tsv')"; then
+    warn "gh pr view $pr failed: nothing cleaned"; exit "$rc"
+  fi
+  IFS=$'\t' read -r state branch oid cross <<<"$view" || true
+  if [[ "$cross" != false ]]; then say "PR #$pr is from another repository (or unknown): nothing to clean"; exit 0; fi
+  if [[ "$state" != MERGED || "$oid" != "$sha" || -z "$branch" ]]; then
+    warn "PR #$pr is $state at ${oid:-?}, not merged at $sha: nothing cleaned"; exit "$rc"
+  fi
+  for ((i = 1; i < ${#wt_path[@]}; i++)); do
+    [[ "${wt_branch[$i]}" == "$branch" && "${wt_head[$i]}" == "$sha" ]] || continue
+    if ! tgt="$(wt_target "$i")"; then echo "skip ${wt_path[$i]}: $tgt"; continue; fi
+    [[ -d "$tgt" ]] || continue
+    delete_dir "$tgt" "${tgt%/target}" target "PR #$pr merged at $sha" || true
+  done
+  if [[ -n "$tmp_p" && "$tmp_p" != / && "$tmp_p" != "$home_p" ]]; then
+    for d in "$tmp_p"/review-*-"$pr"; do
+      name="${d##*/}"
+      [[ -d "$d" && ! -L "$d" && -O "$d" && "$name" =~ ^review-[A-Za-z0-9_-]+-[0-9]+$ && "${name##*-}" == "$pr" ]] || continue
+      delete_dir "$d" "$d" copy "review copy of merged PR #$pr" || true
+    done
+  fi
+  if ((dry)); then say "would free $(gb "$freed_kb")"; else say "freed $(gb "$freed_kb")"; fi
+  exit "$rc"
+fi
+
+git_ok=1
+if ! G fetch --prune --quiet origin; then
+  git_ok=0; warn "git fetch --prune origin failed: merged and gone worktrees are not cleaned"
+elif ! G rev-parse --verify --quiet refs/remotes/origin/main >/dev/null; then
+  git_ok=0; warn "origin/main is missing: merged and gone worktrees are not cleaned"
+fi
+gh_ok=1
+prs="$work/prs"
+if ! (cd "$repo" && gh pr list --state all --limit 1000 \
+  --json number,state,headRefName,headRefOid,isCrossRepository \
+  --jq '.[] | [.number, .state, .headRefName, .headRefOid, .isCrossRepository] | @tsv') >"$prs"; then
+  gh_ok=0; warn "gh pr list failed: merged worktrees and merged or closed review copies are not cleaned"
+fi
+
+# merged_pr <branch> <tip>: prints the number of a merged same-repository PR whose head is <branch>
+# at exactly <tip>, when <tip> is in origin/main.
+merged_pr() {
+  ((git_ok && gh_ok)) || return 1
+  local n
+  n="$(awk -F'\t' -v b="$1" -v o="$2" '$2 == "MERGED" && $3 == b && $4 == o && $5 == "false" { print $1; exit }' "$prs")"
+  [[ -n "$n" ]] && G merge-base --is-ancestor "$2" refs/remotes/origin/main 2>/dev/null && echo "$n"
+}
+# gone <branch>: its upstream is a branch of origin that the pruned fetch no longer has.
+gone() {
+  ((git_ok)) || return 1
+  local remote merge
+  remote="$(G config --get "branch.$1.remote" 2>/dev/null)" || return 1
+  merge="$(G config --get "branch.$1.merge" 2>/dev/null)" || return 1
+  [[ "$remote" == origin && "$merge" == refs/heads/* ]] || return 1
+  ! G rev-parse --verify --quiet "refs/remotes/origin/${merge#refs/heads/}" >/dev/null
+}
+# quiet_for <dir> <days>: no file under <dir> written in <days> days.
+quiet_for() { [[ -z "$(find "$1" -mmin "-$(($2 * 1440))" -print 2>/dev/null | head -n 1)" ]]; }
+now=$(date +%s)
+# commit_old <worktree>: its HEAD commit is older than --days.
+commit_time() { git -C "$1" log -1 --format=%ct HEAD 2>/dev/null || echo 0; }
+
+# ---------------------------------------------------------------------------------------------
+# Worktree targets (B2)
+
+# gate_pr_dir <path>: a scripts/gate-pr worktree in TMPDIR, handled as a whole below (B3).
+gate_pr_dir() { [[ -n "$tmp_p" && "${1%/*}" == "$tmp_p" && "${1##*/}" =~ ^gate-pr-[0-9]+\.[A-Za-z0-9]+$ ]]; }
+
+for ((i = 1; i < ${#wt_path[@]}; i++)); do
+  gate_pr_dir "$(phys "${wt_path[$i]}" || true)" && continue
+  if ! tgt="$(wt_target "$i")"; then
+    [[ "$tgt" == *"is missing" ]] || echo "skip ${wt_path[$i]}: $tgt"
+    continue
+  fi
+  [[ -d "$tgt" ]] || continue
+  w="${tgt%/target}" b="${wt_branch[$i]}" why=""
+  if [[ -n "$b" ]] && n="$(merged_pr "$b" "${wt_head[$i]}")"; then why="branch $b merged (PR #$n)"
+  elif [[ -n "$b" ]] && gone "$b"; then why="branch $b gone on origin"
+  elif (($(commit_time "$w") < now - days * 86400)) && quiet_for "$w" "$days"; then why="idle for $days days"
+  fi
+  [[ -n "$why" ]] || continue
+  delete_dir "$tgt" "$w" target "$why" || true
+done
+
+# ---------------------------------------------------------------------------------------------
+# Review copies and gate-pr leftovers under $TMPDIR (B3)
+
+if [[ -z "$tmp_p" || "$tmp_p" == / || "$tmp_p" == "$home_p" ]]; then
+  warn "TMPDIR (${TMPDIR:-/tmp}) is missing, / or HOME: review copies and gate-pr leftovers not cleaned"
+else
+  for d in "$tmp_p"/review-*-*; do
+    name="${d##*/}"
+    [[ "$name" =~ ^review-[A-Za-z0-9_-]+-[0-9]+$ && -d "$d" && ! -L "$d" && -O "$d" ]] || continue
+    n="${name##*-}" why=""
+    state="$( ((gh_ok)) && awk -F'\t' -v n="$n" '$1 == n { print $2; exit }' "$prs")" || state=""
+    case "$state" in
+      MERGED) why="review copy of merged PR #$n" ;;
+      CLOSED) why="review copy of closed PR #$n" ;;
+    esac
+    [[ -n "$why" ]] || ! quiet_for "$d" "$days" || why="review copy idle for $days days"
+    [[ -n "$why" ]] || continue
+    delete_dir "$d" "$d" copy "$why" || true
+  done
+  pruned=0
+  for d in "$tmp_p"/gate-pr-*; do
+    name="${d##*/}"
+    [[ "$name" =~ ^gate-pr-[0-9]+\.[A-Za-z0-9]+$ && -d "$d" && ! -L "$d" && -O "$d" ]] || continue
+    if delete_dir "$d" "$d" gate-pr-dir "leftover of a dead gate-pr run"; then
+      ((dry)) || { rm -f "$d.log" "$d.alive"; pruned=1; }
+    fi
+  done
+  for f in "$tmp_p"/gate-pr-*.log "$tmp_p"/gate-pr-*.alive; do
+    name="${f##*/}" d="${f%.*}"
+    [[ "$name" =~ ^gate-pr-[0-9]+\.[A-Za-z0-9]+\.(log|alive)$ && -f "$f" && ! -L "$f" && -O "$f" && ! -e "$d" ]] || continue
+    if [[ "$f" == *.alive ]]; then s=0; lock_state "$f" || s=$?; ((s == 1)) || continue; fi
+    quiet_for "$f" "$days" || continue
+    if ((dry)); then echo "would delete $f (gate-pr leftover idle for $days days)"; else rm -f "$f" && echo "deleted $f (gate-pr leftover idle for $days days)"; fi
+  done
+  if ((pruned)); then G worktree prune || warn "git worktree prune failed"; fi
+fi
+
+# ---------------------------------------------------------------------------------------------
+# gate-pr target above the cap (B4)
+
+if [[ -e "$gpt_path" || -L "$gpt_path" ]]; then
+  gpt="$(phys "$(dirname "$gpt_path")")/${gpt_path##*/}"
+  if [[ -L "$gpt_path" ]]; then
+    warn "the gate-pr target $gpt_path is a symlink: not trimmed"
+  else
+    kb="$(size_kb "$gpt")"
+    if ((kb > cap * 1048576)); then
+      say "the gate-pr target $gpt is $(gb "$kb"), above the cap of $cap GB (--gate-pr-cap-gb)"
+      delete_dir "$gpt" "$gpt" gate-pr-target "gate-pr target above $cap GB; the next gate-pr run builds cold" "$gpt.lock" || true
+    fi
+  fi
+fi
+
+# ---------------------------------------------------------------------------------------------
+# Stale worktrees: listed, never deleted (B5)
+
+listed=0
+for ((i = 1; i < ${#wt_path[@]}; i++)); do
+  w="$(phys "${wt_path[$i]}")" || continue
+  [[ "$w" != "$main_p" ]] && ! gate_pr_dir "$w" || continue
+  b="${wt_branch[$i]}" why=""
+  ct="$(commit_time "$w")"
+  built="$( [[ -d "$w/target" && ! -L "$w/target" ]] && find "$w/target" -maxdepth 3 -print0 2>/dev/null |
+    perl -0ne 'chomp; my @s = lstat; $m = $s[9] if @s && $s[9] > ($m // 0); END { print $m // 0 }' || echo 0)"
+  if [[ -n "$b" ]] && n="$(merged_pr "$b" "${wt_head[$i]}")"; then why="merged (PR #$n)"
+  elif [[ -n "$b" ]] && gone "$b"; then why="gone on origin"
+  elif ((ct < now - days * 86400 && built < now - days * 86400)); then why="no commit and no build for $days days"
+  fi
+  [[ -n "$why" ]] || continue
+  if ((!listed)); then say "stale worktrees (listed only; remove one yourself with git worktree remove):"; listed=1; fi
+  last=$((ct > built ? ct : built))
+  last="$(perl -e 'my @t = localtime($ARGV[0]); printf "%04d-%02d-%02d %02d:%02d", $t[5] + 1900, $t[4] + 1, @t[3, 2, 1]' "$last")"
+  dirty=no
+  [[ -z "$(git -C "$w" status --porcelain 2>/dev/null)" ]] || dirty=yes
+  unpushed="$(git -C "$w" rev-list --count HEAD --not --remotes 2>/dev/null || echo unknown)"
+  echo "  $w"
+  echo "    branch ${b:-(detached)}: $why; last activity $last"
+  echo "    uncommitted changes: $dirty; unpushed commits: $unpushed"
+done
+
+if ((dry)); then say "would free $(gb "$freed_kb")"; else say "freed $(gb "$freed_kb")"; fi
+exit "$rc"
