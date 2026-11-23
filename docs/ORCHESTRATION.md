@@ -259,6 +259,16 @@ to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; i
   suggested change), in the slice PR.
 
 ## Manager
+- **One manager per track; one track today (`main`).** A session becomes the manager with
+  `/manager` (`.claude/skills/manager/SKILL.md`): it takes the track's lease
+  (`scripts/manager-lease acquire`), reads the files below and runs `scripts/manager-status`. A
+  second session asking for a held lease is refused (exit 3) and asks the user; `--take-over` only
+  on the user's say-so. Before spawning, approving, merging or editing `PLAN.md`/`manager.md`, the
+  manager runs `scripts/manager-lease check`: it stops if another session holds the lease (exit 4)
+  and acquires it again if nobody does (exit 5). `[script]` for the
+  lease, `[none]` for honouring it. More tracks would also need a machine-wide lead budget and a
+  merge lock (the 2 gate slots are the bottleneck, not manager attention), so don't open one
+  without changing these rules first.
 - Owns `docs/PLAN.md`; never writes production code. Responsible for the code and the PRs.
 - **Spawns one lead per slice** (`subagent_type: "lead"`, `isolation: "worktree"`, background).
   Brief: the slice or milestone row, the relevant ARCHITECTURE sections, the latest handoff, the
@@ -267,7 +277,7 @@ to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; i
   replaced from the latest handoff and the open PR.
 - **Watches leads.** After spawning a lead, (re)start one background `scripts/watch-leads` with
   every active assignment (`<label>=pr:<n>@<start>` or `branch:<b>`; the list lives in
-  `manager.md`). It is silent while leads show activity. Exit 10 lists overdue leads: inspect each
+  `manager.md`, and `scripts/manager-status` prints it with the PRs it no longer matches). It is silent while leads show activity. Exit 10 lists overdue leads: inspect each
   (PR, branch, task output) before replacing it; after inspecting an overdue lead that is fine,
   restart with `--ack <label>`. Exit 11 is a monitoring failure, not a stuck lead. Restart it
   after every exit. `[script]`
@@ -287,8 +297,7 @@ to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; i
 - **Checkpoints**: updates `docs/handoffs/manager.md` at each milestone end and before a
   compaction (the user keeps the manager under ~40% context, which the manager can't see, so it
   checkpoints often rather than waiting to be asked), makes sure nothing lives only in its conversation, and once that is on `main`
-  ends its message with "Safe to compact." After a compact it rereads `manager.md` and
-  `owner-questions.md` first.
+  ends its message with "Safe to compact." After a compact it runs `/manager` again first.
 
 ## Milestone end (the manager)
 After the milestone's last slice merges:

@@ -1,8 +1,8 @@
 # CLAUDE.md
 
 Rust implementation of CPU-ARC (arXiv:2611.09891). Read `docs/ARCHITECTURE.md` before
-designing anything, and `docs/ORCHESTRATION.md` if you were spawned as a manager, lead,
-implementer or reviewer.
+designing anything, and `docs/ORCHESTRATION.md` if you were spawned as a lead, implementer or
+reviewer. A session becomes the manager only through `/manager` (`.claude/skills/manager/`).
 
 ## Commands
 - Gates (single source of truth, see `docs/ORCHESTRATION.md#gates`):
