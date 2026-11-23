@@ -1,5 +1,7 @@
 use super::*;
-use crate::wire::{ContentBlock, Message, MessageRole, StopReason, Usage, decode_response};
+use crate::wire::{
+    ContentBlock, Message, MessageRole, StopReason, TokenUsage, Usage, decode_response,
+};
 use crate::{Role, RoleConfig};
 use pollster::block_on;
 
@@ -18,8 +20,11 @@ fn response(text: &str) -> MessagesResponse {
         stop_reason: StopReason::EndTurn,
         stop_details: None,
         usage: Usage {
-            input_tokens: 1,
-            output_tokens: 2,
+            tokens: TokenUsage {
+                input_tokens: 1,
+                output_tokens: 2,
+                ..TokenUsage::default()
+            },
             ..Usage::default()
         },
         extra: serde_json::Map::new(),

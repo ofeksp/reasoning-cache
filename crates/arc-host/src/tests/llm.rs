@@ -845,7 +845,7 @@ impl MeterTicket for Ticket {
     fn settle(mut self: Box<Self>, reply: Option<&arc_llm::wire::MessagesResponse>) {
         self.settled = true;
         let entry = reply.map_or("settle none".to_owned(), |r| {
-            format!("settle {}", r.usage.output_tokens)
+            format!("settle {}", r.usage.tokens.output_tokens)
         });
         self.log.lock().unwrap().push(entry);
     }

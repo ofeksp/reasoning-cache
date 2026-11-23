@@ -179,9 +179,9 @@ fn parses_plain_text_and_thinking() {
     let r = fixture("text");
     assert_eq!(r.text(), "Hello, world.");
     assert_eq!(r.stop_reason, StopReason::EndTurn);
-    assert_eq!(r.usage.cache_read_input_tokens, None);
-    assert_eq!(r.usage.cache_read_tokens(), 0);
-    assert_eq!(r.usage.cache_write_tokens(), 0);
+    assert_eq!(r.usage.tokens.cache_read_input_tokens, None);
+    assert_eq!(r.usage.tokens.cache_read_tokens(), 0);
+    assert_eq!(r.usage.tokens.cache_write_tokens(), 0);
     assert!(!r.is_refusal());
 
     let r = fixture("thinking_text");
@@ -191,9 +191,9 @@ fn parses_plain_text_and_thinking() {
         r.content[1],
         ContentBlock::RedactedThinking { .. }
     ));
-    assert_eq!(r.usage.cache_write_tokens(), 2048);
-    assert_eq!(r.usage.cache_read_tokens(), 4096);
-    let cc = r.usage.cache_creation.unwrap();
+    assert_eq!(r.usage.tokens.cache_write_tokens(), 2048);
+    assert_eq!(r.usage.tokens.cache_read_tokens(), 4096);
+    let cc = r.usage.tokens.cache_creation.unwrap();
     assert_eq!(
         (cc.ephemeral_5m_input_tokens, cc.ephemeral_1h_input_tokens),
         (0, 2048)
@@ -241,12 +241,15 @@ fn parses_fallback_iterations() {
     assert_eq!(it.len(), 2);
     assert_eq!(it[0].kind, IterationKind::Message);
     assert_eq!(it[0].model, "claude-opus-5-5");
-    assert_eq!(it[0].cache_read_tokens(), 0);
+    assert_eq!(it[0].tokens.cache_read_tokens(), 0);
     assert_eq!(it[1].kind, IterationKind::FallbackMessage);
     assert_eq!(it[1].model, "claude-sonnet-5");
-    assert_eq!((it[1].input_tokens, it[1].output_tokens), (40, 30));
-    assert_eq!(it[1].cache_read_tokens(), 10);
-    assert_eq!(it[1].cache_write_tokens(), 0);
+    assert_eq!(
+        (it[1].tokens.input_tokens, it[1].tokens.output_tokens),
+        (40, 30)
+    );
+    assert_eq!(it[1].tokens.cache_read_tokens(), 10);
+    assert_eq!(it[1].tokens.cache_write_tokens(), 0);
 }
 
 #[test]
@@ -422,32 +425,32 @@ fn usage(v: Value) -> Usage {
 fn cache_write_split_prefers_breakdown_and_defaults_to_1h() {
     // Breakdown present: it is used as-is.
     assert_eq!(
-        fixture("thinking_text").usage.cache_write_split(),
+        fixture("thinking_text").usage.tokens.cache_write_split(),
         (0, 2048)
     );
     let u = usage(json!({"input_tokens": 1, "output_tokens": 1,
         "cache_creation_input_tokens": 30,
         "cache_creation": {"ephemeral_5m_input_tokens": 10, "ephemeral_1h_input_tokens": 20}}));
-    assert_eq!(u.cache_write_split(), (10, 20));
+    assert_eq!(u.tokens.cache_write_split(), (10, 20));
 
     // Breakdown absent: everything is billed at the (dearer) 1h rate.
     let u =
         usage(json!({"input_tokens": 1, "output_tokens": 1, "cache_creation_input_tokens": 70}));
-    assert_eq!(u.cache_write_split(), (0, 70));
-    assert_eq!(fixture("text").usage.cache_write_split(), (0, 0));
+    assert_eq!(u.tokens.cache_write_split(), (0, 70));
+    assert_eq!(fixture("text").usage.tokens.cache_write_split(), (0, 0));
 
     // Breakdown sums to less than the total: the leftover is priced at the 1h rate,
     // so nothing goes unpriced.
     let u = usage(json!({"input_tokens": 1, "output_tokens": 1,
         "cache_creation_input_tokens": 999,
         "cache_creation": {"ephemeral_5m_input_tokens": 3, "ephemeral_1h_input_tokens": 4}}));
-    assert_eq!(u.cache_write_split(), (3, 4 + 992));
+    assert_eq!(u.tokens.cache_write_split(), (3, 4 + 992));
 
     // Breakdown sums to more than the total: the breakdown is used as-is.
     let u = usage(json!({"input_tokens": 1, "output_tokens": 1,
         "cache_creation_input_tokens": 5,
         "cache_creation": {"ephemeral_5m_input_tokens": 3, "ephemeral_1h_input_tokens": 4}}));
-    assert_eq!(u.cache_write_split(), (3, 4));
+    assert_eq!(u.tokens.cache_write_split(), (3, 4));
 }
 
 #[test]
@@ -457,14 +460,14 @@ fn iteration_cache_write_split_and_extra_fields() {
         "cache_creation": {"ephemeral_5m_input_tokens": 5, "ephemeral_1h_input_tokens": 4},
         "service_tier": "standard"});
     let it: UsageIteration = serde_json::from_value(with.clone()).unwrap();
-    assert_eq!(it.cache_write_split(), (5, 4));
+    assert_eq!(it.tokens.cache_write_split(), (5, 4));
     assert_eq!(it.extra["service_tier"], json!("standard"));
     assert_eq!(serde_json::to_value(&it).unwrap(), with);
 
     let without = json!({"type": "message", "model": "m", "input_tokens": 1, "output_tokens": 1,
         "cache_creation_input_tokens": 9});
     let it: UsageIteration = serde_json::from_value(without).unwrap();
-    assert_eq!(it.cache_write_split(), (0, 9));
+    assert_eq!(it.tokens.cache_write_split(), (0, 9));
 }
 
 #[test]
@@ -590,6 +593,13 @@ fn usage_json_round_trips_and_rejects_as_before() {
         let iteration: UsageIteration = serde_json::from_value(it(u)).unwrap();
         assert_eq!(serde_json::to_value(&iteration).unwrap(), it(u));
     }
+    // Absent and explicit zero stay apart in the shared struct, at both levels.
+    let absent: Usage = serde_json::from_value(levels[0].clone()).unwrap();
+    let zero: UsageIteration = serde_json::from_value(it(&levels[1])).unwrap();
+    assert_eq!(absent.tokens.cache_read_input_tokens, None);
+    assert_eq!(zero.tokens.cache_read_input_tokens, Some(0));
+    assert_eq!(zero.tokens.cache_creation_input_tokens, Some(0));
+    assert_eq!(absent.tokens.cache_read_tokens(), 0);
     let mut full = levels[2].clone();
     full["iterations"] = json!([it(&levels[1]), it(&levels[2])]);
     let usage: Usage = serde_json::from_value(full.clone()).unwrap();
