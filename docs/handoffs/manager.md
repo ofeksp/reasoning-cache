@@ -5,7 +5,7 @@ in flight and not yet captured by `PLAN.md`, `ARCHITECTURE.md` or the milestone 
 manager can be compacted or respawned without losing state. Update it once per milestone and at
 compaction checkpoints (`docs/ORCHESTRATION.md`, Manager).
 
-Last updated: 2026-11-23, final checkpoint: all M4 slices merged (main at `6da0a89`).
+Last updated: 2026-11-24, checkpoint mid quality track (wave 2: 04, 08 merged; 06 merging; 07 running).
 
 ## Start here (resumed manager, M4 slices done)
 Start with `/manager` (takes the manager lease, runs `scripts/manager-status`). Reread `CLAUDE.md`, `docs/ORCHESTRATION.md` (now with orchestration review 3, #100: `wait-pr`,
@@ -25,8 +25,31 @@ is `docs/slices/M4/README.md`.
 **Quality track first (user, 2026-11-23).** The user asked for a whole-repo quality review
 (Codex, 7 passes) and then to fix it with parallel leads, before the M4 integration review.
 Plan: `docs/slices/quality/README.md`; triage: `docs/reviews/quality-2026-11-triage.md`.
-Wave 1 merged 2026-11-23 (#116, #117, #118; D56-D58 unused). Wave 2 reserves D59 (04), D60 (06),
-D61 (08).
+- Merged: 01 #116, 02 #117, 03 #118, 04 #122, 08 #123 (no D-numbers used). Also merged from a
+  side session, with the user's OK: #121 (`/manager`, manager lease, `manager-status`) and #125
+  (discussion sessions, `/propose`, `docs/proposals/`).
+- 06 #124 (scripts): approved, merge gate started 2026-11-24 on `361fe3f`. If it is not merged,
+  rerun `scripts/merge-pr --update 124 <head>`.
+- 07 (one owner per shared contract, owner-approved): lead running in this manager session as a
+  background subagent (agent id `a80aba664c28bb59e`, reach it with SendMessage), branch
+  `quality/07-contracts`, D61 reserved. It may split into 07a/07b.
+- 05 (test infrastructure) last, after 07. Estimate given to the user: about 5-7 h for the rest.
+  If the user wants it sooner, cut 05 to the CLI e2e fixtures and the arc-build test_support +
+  nextest group.
+- After the track: update `docs/slices/quality/README.md` and PLAN's quality note, then go back to
+  the M4 end below.
+
+**Manager calls in the quality track (keep them consistent).**
+- No runtime mode flags or invariants held only by a doc comment: #116's `trusts_analysis` was
+  dropped on that ground. A net line reduction is required for production code, not for tests
+  (06's +23 from reviewer-requested tests accepted; no `gate_test_env` exception).
+- #123: accepted a scan work bound of 64 units/byte (worst case about 6 GiB at the 96 MiB fixture
+  cap, user-run record jobs only).
+- Nested-agent notifications (implementers, reviewers) often reach the manager instead of the
+  lead: forward them to the lead with SendMessage.
+- Merge gates: start one `merge-pr` at a time when leads are gating; `clean-targets.test.sh` B7
+  failures came from a leaked waiter process (fixed in #124's test, which now tracks by PID). If
+  B7 fails again, check `pgrep -fl 'perl -e'` for orphans before blaming code.
 
 **Stopped here on purpose (user, 2026-11-22).** The manager stopped before the M4 integration
 review. The user clears the context and updates the orchestration first. Next, under the updated
@@ -132,8 +155,9 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
   findings are candidates; the M1–M3 run had 0 refuted but inflated severities (53 findings,
   3 majors after triage), hence the calibrated prompt (v3).
 - **Active lead assignments** for `scripts/watch-leads` (label=pr:<n>|branch:<b>@<start epoch>):
-  none recorded yet; add one line per lead when spawning it, remove it at merge. Keep them in this
+  add one line per lead when spawning it, remove it at merge. Keep them in this
   paragraph (no blank line before them): `scripts/manager-status` reads them from here.
+  q07=branch:quality/07-contracts@1795472931 q06=pr:124@1795472931
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user

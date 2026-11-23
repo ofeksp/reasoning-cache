@@ -42,8 +42,8 @@ Dependencies: M1 → M3 → M4 → M5 → M6. M2 runs in parallel with M1 (diffe
 
 **Quality track (user, 2026-11-23):** a whole-repo review for simplicity, reuse, design and
 Rust quality (`docs/reviews/quality-2026-11-triage.md`) runs as slices `docs/slices/quality/`
-before the M4 integration review. Wave 1 done (01 #116, 02 #117, 03 #118); wave 2: 04, 06, 08 in
-parallel, then 07, then 05.
+before the M4 integration review. Wave 1 done (01 #116, 02 #117, 03 #118); wave 2: 04 #122 and 08 #123
+done, 06 #124 merging, 07 running, then 05.
 
 ## Follow-ups
 Confirmed findings deferred out of a slice (`docs/ORCHESTRATION.md`, Slice cycle step 5). The
@@ -56,6 +56,5 @@ them. A sixth open row mid-milestone triggers a cleanup slice.
 | `git-env-isolation.test.sh` checks only `GATE_SCRIPT_FAILED_DIR` stays unused; nothing tests that each script test that starts an inner gate/`gate-pr`/`merge-pr` clears the other `GATE_*`/`MERGE_PR_*`/`PRE_COMMIT_*`/cargo target variables itself (the pool strips them centrally, which is tested). Patch in reviewer-tests' #113 comment 7103998762. | Slice tooling/03 (PR #113) reviewer-tests minor | Minor; central stripping already covers gate runs | Next tooling slice |
 | Guest fixtures in `guests/gsm8k/` keep their own `err` helpers instead of `?` on SDK errors: arc-build tests patch those sources by exact string replacement. | Slice quality/03 (PR #118) lead | Needs the arc-build test fixtures changed first | quality/05 |
 | After a failed reuse, the `previous` B sees on the next try is not measured against `max_reply_bytes` (still bounded by `max_text_bytes`, ~6 KiB at defaults). Test outline `previous_reuse_is_bounded_as_sent`. | Slice quality/01 (PR #116) Codex major → minor | Pre-existing | quality/07 or the next arc-build slice |
-| Secret split across two `text` blocks with another block's nested `text` between them still records (known exclusion in D50 (b)). Fix: also scan `decode_response(..).text()`. Repro in reviewer-security's #117 comment 7109878808. | Slice quality/02 (PR #117) reviewer-security major | Pre-existing on main; not adjacent strings, so the per-level fix can't see it | quality/08 |
-| `clean-targets.test.sh` B7 (a) gives clean-targets 5 s to finish after its hold dir goes away; it failed a `gate full` while two gates and a mutants run shared the machine. | merge-pr of #116 (first try) | Timing flake, passed on retry | quality/06 |
+| `opt_profile` policy test misses a profile key written as a URL-form package ID spec (`"path+file:///…#0.1.0"`), which Cargo applies to the member; the old AWK checker had the same gap. | Slice quality/06 (PR #124) reviewer-tests round-2 minor | Pre-existing | Next tooling slice touching repo policy tests |
 | Script-test phase is near its 150 s budget (136 s on #113's final head, 148-189 s under load); `clean-targets.test.sh` alone is ~110 s. Split it if the phase drifts back over. | Slice tooling/03 (PR #113) A3 | Target met on the final head | Next tooling slice, if A3 drifts |
