@@ -18,7 +18,7 @@ use crate::bindings::arc::cache::host::{Host, HostOutputs, Loaded};
 use crate::convert::{ConvertError, convert};
 use crate::module::Footprint;
 use crate::primitives::PrimitiveError;
-use crate::{FunctionRegistry, HostConfig, Primitives};
+use crate::{FunctionRegistry, HostConfig, InvocationStats, Primitives};
 
 pub(crate) use crate::bindings::arc::cache::host::HostError as WitError;
 
@@ -217,47 +217,27 @@ pub(crate) struct HostState {
     pub(crate) pres: Arc<crate::exec::PreCache>,
     /// The model- and tool-backed primitives (§2.1; D26).
     primitives: Arc<dyn Primitives>,
-    /// Calls into `primitives` so far (`max_primitive_calls`, D29).
-    primitive_calls: usize,
-    /// Time spent inside `primitives` so far (`max_primitive_time`, D29).
-    primitive_time: Duration,
+    /// The per-invocation counters (D29), the running totals the limits are checked against
+    /// and the peaks reported. [`Self::stats`] fills in the values it derives (guest time,
+    /// memory and table peaks, narration count); fuel is the executor's.
+    stats: InvocationStats,
     /// The entry function's call scope.
     entry: Scope,
     /// Active `do` callees' scopes, outermost first; the last one is running (D23).
     callees: Vec<Scope>,
-    /// Distinct descriptions stored so far in the whole tree (`max_stored_entries`, D29).
-    stored_entries: usize,
     /// Stored bytes so far in the whole tree (`max_stored_bytes`, D29); a popped callee's
     /// entries are not given back, an overwrite in the same layer replaces the old size.
     stored_bytes: usize,
     /// JSON text bytes of the payloads of live `do` callee frames (`max_stored_bytes`, D29),
     /// given back when each frame exits.
     payload_bytes: usize,
-    /// Bytes of guest-import arguments so far (`max_import_arg_bytes`, D29).
-    import_arg_bytes: usize,
-    /// Embedder calls caused by imports so far (`max_embed_calls`, D29).
-    embed_calls: usize,
-    /// Bytes of text handed to the embedder by imports so far (`max_embed_bytes`, D29).
-    embed_bytes: usize,
     /// Where the last value refused by `json_out` stopped serialising (bytes written).
     #[cfg(test)]
     pub(crate) returned_stopped_at: Option<usize>,
-    /// JSON bytes handed to the parser so far (`max_parsed_json_bytes`, D29).
-    parsed_bytes: usize,
-    /// JSON bytes returned to the guest so far (`max_returned_bytes`, D29).
-    returned_bytes: usize,
     pub(crate) narration: Vec<NarrationEntry>,
-    narration_bytes: usize,
     /// Live `outputs` handles by rep (`max_outputs_handles`, D29).
     outputs: BTreeMap<u32, OutputsSlot>,
     next_rep: u32,
-    /// Instances, memories and tables instantiated so far, as the host counts them
-    /// ([`Footprint`]; `max_instances`, `max_memories`, `max_tables`, D29).
-    instantiated: Footprint,
-    /// Peaks for [`crate::InvocationStats`].
-    max_depth: usize,
-    peak_outputs: usize,
-    peak_stored: usize,
     /// Bytes serialised for the guest so far, refused or not (tests: nothing is serialised
     /// beyond the returned-bytes budget).
     #[cfg(test)]
@@ -265,8 +245,6 @@ pub(crate) struct HostState {
     pub(crate) config: HostConfig,
     pub(crate) limiter: Limiter,
     started: Instant,
-    /// Time spent inside host imports, excluded from the guest-time budget (D29).
-    host_time: Duration,
     #[cfg(test)]
     pub(crate) hooks: TestHooks,
 }
@@ -312,34 +290,21 @@ impl HostState {
             registry,
             pres,
             primitives,
-            primitive_calls: 0,
-            primitive_time: Duration::ZERO,
+            stats: InvocationStats::default(),
             entry,
             callees: Vec::new(),
-            stored_entries: 0,
             stored_bytes: 0,
             payload_bytes: 0,
-            import_arg_bytes: 0,
-            embed_calls: 0,
-            embed_bytes: 0,
             #[cfg(test)]
             returned_stopped_at: None,
-            parsed_bytes: 0,
-            returned_bytes: 0,
             narration: Vec::new(),
-            narration_bytes: 0,
             outputs: BTreeMap::new(),
             next_rep: 0,
-            instantiated: Footprint::default(),
-            max_depth: 0,
-            peak_outputs: 0,
-            peak_stored: 0,
             #[cfg(test)]
             serialised_bytes: 0,
             config: config.clone(),
             limiter: Limiter::new(config),
             started: Instant::now(),
-            host_time: Duration::ZERO,
             #[cfg(test)]
             hooks: TestHooks::default(),
         }
@@ -387,7 +352,7 @@ impl HostState {
             written: BTreeMap::new(),
             payload_bytes,
         });
-        self.max_depth = self.max_depth.max(self.callees.len());
+        self.stats.peak_call_depth = self.stats.peak_call_depth.max(self.callees.len());
     }
 
     /// Ends the running callee's scope, gives back its payload bytes (D29) and frees the
@@ -421,7 +386,7 @@ impl HostState {
             )));
         }
         self.payload_bytes = self.payload_bytes.saturating_add(len);
-        self.peak_stored = self.peak_stored.max(total);
+        self.stats.peak_stored_bytes = self.stats.peak_stored_bytes.max(total);
         Ok(())
     }
 
@@ -431,14 +396,14 @@ impl HostState {
     /// guest time and `max_total_memory_bytes`).
     pub(crate) fn charge_args(&mut self, args: &[&str]) -> Result<(), WitError> {
         let len = args.iter().fold(0usize, |n, a| n.saturating_add(a.len()));
-        let total = self.import_arg_bytes.saturating_add(len);
+        let total = self.stats.import_arg_bytes.saturating_add(len);
         let max = self.config.max_import_arg_bytes;
         if total > max {
             return Err(WitError::Limit(format!(
                 "this invocation would pass {total} bytes of import arguments, limit is {max}"
             )));
         }
-        self.import_arg_bytes = total;
+        self.stats.import_arg_bytes = total;
         Ok(())
     }
 
@@ -465,7 +430,7 @@ impl HostState {
         self.next_rep = next;
         let scope = self.call_depth();
         self.outputs.insert(rep, OutputsSlot { scope, layer });
-        self.peak_outputs = self.peak_outputs.max(self.outputs.len());
+        self.stats.peak_outputs_handles = self.stats.peak_outputs_handles.max(self.outputs.len());
         Ok(rep)
     }
 
@@ -477,42 +442,38 @@ impl HostState {
         if self.hooks.skip_count_check {
             return true;
         }
-        let after = self.instantiated.plus(footprint);
+        let after = self.instantiated().plus(footprint);
         after.instances <= self.config.max_instances
             && after.memories <= self.config.max_memories
             && after.tables <= self.config.max_tables
     }
 
+    /// Instances, memories and tables instantiated so far, as the host counts them.
+    fn instantiated(&self) -> Footprint {
+        let s = &self.stats;
+        Footprint {
+            instances: s.instances,
+            memories: s.memories,
+            tables: s.tables,
+        }
+    }
+
     /// Counts a successful instantiation.
     pub(crate) fn count_instantiation(&mut self, footprint: Footprint) {
-        self.instantiated = self.instantiated.plus(footprint);
+        let after = self.instantiated().plus(footprint);
+        (self.stats.instances, self.stats.memories, self.stats.tables) =
+            (after.instances, after.memories, after.tables);
     }
 
     /// What this invocation used so far (D29), except fuel, which the store holds.
-    pub(crate) fn stats(&self) -> crate::InvocationStats {
-        crate::InvocationStats {
-            fuel_used: 0,
+    pub(crate) fn stats(&self) -> InvocationStats {
+        InvocationStats {
             guest_time: self.guest_time(),
-            host_time: self.host_time,
-            instances: self.instantiated.instances,
-            memories: self.instantiated.memories,
-            tables: self.instantiated.tables,
             peak_memory_bytes: self.limiter.peak_memory,
             total_memory_bytes: self.limiter.total_memory,
             peak_table_elements: self.limiter.peak_table_elements,
-            peak_call_depth: self.max_depth,
-            peak_outputs_handles: self.peak_outputs,
-            returned_bytes: self.returned_bytes,
-            parsed_json_bytes: self.parsed_bytes,
-            embed_calls: self.embed_calls,
-            embed_bytes: self.embed_bytes,
-            import_arg_bytes: self.import_arg_bytes,
-            stored_entries: self.stored_entries,
-            peak_stored_bytes: self.peak_stored,
             narration_entries: self.narration.len(),
-            narration_bytes: self.narration_bytes,
-            primitive_calls: self.primitive_calls,
-            primitive_time: self.primitive_time,
+            ..self.stats.clone()
         }
     }
 
@@ -528,14 +489,14 @@ impl HostState {
     /// Counts `len` bytes of JSON returned to the guest against `max_returned_bytes` (D29), or
     /// refuses them. Copying values out happens in host time, outside the guest-time budget.
     pub(crate) fn charge_returned(&mut self, len: usize) -> Result<(), WitError> {
-        let total = self.returned_bytes.saturating_add(len);
+        let total = self.stats.returned_bytes.saturating_add(len);
         let max = self.config.max_returned_bytes;
         if total > max {
             return Err(WitError::Limit(format!(
                 "this invocation would return {total} JSON bytes, limit is {max}"
             )));
         }
-        self.returned_bytes = total;
+        self.stats.returned_bytes = total;
         Ok(())
     }
 
@@ -543,8 +504,8 @@ impl HostState {
     /// within the limits, to `max_embed_calls` and `max_embed_bytes`, as a `do` payload's keys
     /// are charged for its callee (D51).
     pub(crate) fn count_entry_keys(&mut self, keys: usize, bytes: usize) {
-        self.embed_calls = self.embed_calls.saturating_add(keys);
-        self.embed_bytes = self.embed_bytes.saturating_add(bytes);
+        self.stats.embed_calls = self.stats.embed_calls.saturating_add(keys);
+        self.stats.embed_bytes = self.stats.embed_bytes.saturating_add(bytes);
     }
 
     /// Counts embedding `text` against `max_embed_calls` and `max_embed_bytes` (D29), or
@@ -563,47 +524,47 @@ impl HostState {
             (n.saturating_add(1), len.saturating_add(t.len()))
         });
         let max = self.config.max_embed_calls;
-        let calls = self.embed_calls.saturating_add(n);
+        let calls = self.stats.embed_calls.saturating_add(n);
         if calls > max {
             return Err(WitError::Limit(format!(
                 "this invocation would make {calls} embedder calls, limit is {max}"
             )));
         }
         let max = self.config.max_embed_bytes;
-        let bytes = self.embed_bytes.saturating_add(len);
+        let bytes = self.stats.embed_bytes.saturating_add(len);
         if bytes > max {
             return Err(WitError::Limit(format!(
                 "this invocation would embed {bytes} bytes of text, limit is {max}"
             )));
         }
-        self.embed_calls = calls;
-        self.embed_bytes = bytes;
+        self.stats.embed_calls = calls;
+        self.stats.embed_bytes = bytes;
         Ok(())
     }
 
     /// Counts `len` JSON bytes against `max_parsed_json_bytes` (D29), or refuses them.
     pub(crate) fn charge_parse(&mut self, len: usize) -> Result<(), WitError> {
-        let total = self.parsed_bytes.saturating_add(len);
+        let total = self.stats.parsed_json_bytes.saturating_add(len);
         let max = self.config.max_parsed_json_bytes;
         if total > max {
             return Err(WitError::Limit(format!(
                 "this invocation would parse {total} JSON bytes, limit is {max}"
             )));
         }
-        self.parsed_bytes = total;
+        self.stats.parsed_json_bytes = total;
         Ok(())
     }
 
     /// Wall time since the invocation started, minus time spent inside host imports (D29).
     pub(crate) fn guest_time(&self) -> Duration {
-        self.started.elapsed().saturating_sub(self.host_time)
+        self.started.elapsed().saturating_sub(self.stats.host_time)
     }
 
     /// Runs one import body, adding its duration to the host time (D29).
     pub(crate) fn timed<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
         let start = Instant::now();
         let result = body(self);
-        self.host_time = self.host_time.saturating_add(start.elapsed());
+        self.stats.host_time = self.stats.host_time.saturating_add(start.elapsed());
         result
     }
 
@@ -913,7 +874,7 @@ impl HostState {
         self.text_limit("description", description)?;
         let previous = self.scope().written.get(description).copied();
         let max_entries = self.config.max_stored_entries;
-        if previous.is_none() && self.stored_entries >= max_entries {
+        if previous.is_none() && self.stats.stored_entries >= max_entries {
             return Err(WitError::Limit(format!(
                 "this invocation stored {max_entries} descriptions, the limit"
             )));
@@ -998,10 +959,13 @@ impl Host for HostState {
                 .store(&description, value)
                 .map_err(|e| fault("store", e))?;
             if s.scope_mut().written.insert(description, size).is_none() {
-                s.stored_entries += 1;
+                s.stats.stored_entries += 1;
             }
             s.stored_bytes = total;
-            s.peak_stored = s.peak_stored.max(total.saturating_add(s.payload_bytes));
+            s.stats.peak_stored_bytes = s
+                .stats
+                .peak_stored_bytes
+                .max(total.saturating_add(s.payload_bytes));
             Ok(Ok(()))
         })
     }
@@ -1027,6 +991,7 @@ impl Host for HostState {
             }
             let function = s.scope().function.clone();
             let bytes = s
+                .stats
                 .narration_bytes
                 .saturating_add(function.len())
                 .saturating_add(text.len());
@@ -1036,7 +1001,7 @@ impl Host for HostState {
                     "narration would be {bytes} bytes, limit is {max_bytes}"
                 ))));
             }
-            s.narration_bytes = bytes;
+            s.stats.narration_bytes = bytes;
             let depth = s.call_depth();
             s.narration.push(NarrationEntry::new(depth, function, text));
             Ok(Ok(()))
@@ -1065,7 +1030,7 @@ impl Host for HostState {
             if s.charge_returned(text.len()).is_err() {
                 // As for a refused value (`returned`): the budget is used up, so the next
                 // primitive is refused before it is called (D51).
-                s.returned_bytes = max;
+                s.stats.returned_bytes = max;
                 return Err(WitError::Limit(format!(
                     "this invocation would return {} more bytes of lm text, over the \
                      returned-bytes limit of {max}",
@@ -1184,35 +1149,35 @@ impl HostState {
         call: impl FnOnce(&dyn Primitives) -> Result<R, PrimitiveError>,
     ) -> Result<R, WitError> {
         let max_calls = self.config.max_primitive_calls;
-        if self.primitive_calls >= max_calls {
+        if self.stats.primitive_calls >= max_calls {
             return Err(WitError::Limit(format!(
                 "this invocation made {max_calls} primitive calls, the limit"
             )));
         }
         let max_time = self.config.max_primitive_time;
-        if self.primitive_time >= max_time {
+        if self.stats.primitive_time >= max_time {
             return Err(WitError::Limit(format!(
                 "this invocation spent {:?} in primitive calls, limit is {max_time:?}",
-                self.primitive_time
+                self.stats.primitive_time
             )));
         }
         let max_returned = self.config.max_returned_bytes;
-        if self.returned_bytes >= max_returned {
+        if self.stats.returned_bytes >= max_returned {
             return Err(WitError::Limit(format!(
                 "this invocation returned {max_returned} bytes, the limit"
             )));
         }
         let max_parsed = self.config.max_parsed_json_bytes;
-        if json_reply && self.parsed_bytes >= max_parsed {
+        if json_reply && self.stats.parsed_json_bytes >= max_parsed {
             return Err(WitError::Limit(format!(
                 "this invocation parsed {max_parsed} JSON bytes, the limit"
             )));
         }
-        self.primitive_calls += 1;
+        self.stats.primitive_calls += 1;
         let primitives = Arc::clone(&self.primitives);
         let start = Instant::now();
         let result = call(primitives.as_ref());
-        self.primitive_time = self.primitive_time.saturating_add(start.elapsed());
+        self.stats.primitive_time = self.stats.primitive_time.saturating_add(start.elapsed());
         result.map_err(|e| e.into_wit(self.config.max_text_bytes))
     }
 
@@ -1238,7 +1203,7 @@ impl HostState {
             )));
         }
         self.charge_parse(text.len()).inspect_err(|_| {
-            self.parsed_bytes = self.config.max_parsed_json_bytes;
+            self.stats.parsed_json_bytes = self.config.max_parsed_json_bytes;
         })?;
         parse_json(text, &self.config).map_err(|e| match e {
             WitError::Limit(msg) => WitError::InvalidJson(format!("model output: {msg}")),
@@ -1258,7 +1223,7 @@ impl HostState {
     fn returned_room(&self) -> usize {
         self.config
             .max_returned_bytes
-            .saturating_sub(self.returned_bytes)
+            .saturating_sub(self.stats.returned_bytes)
     }
 
     /// Charges text serialised within [`Self::returned_room`] to `max_returned_bytes`, or turns
@@ -1276,7 +1241,7 @@ impl HostState {
             // A refusal uses up the budget (the guest asked for more than was left), so the
             // host's serialisation work over the whole invocation stays within
             // `max_returned_bytes`: every later value stops at its first write (D29).
-            self.returned_bytes = max;
+            self.stats.returned_bytes = max;
             WitError::Limit(format!(
                 "this invocation would return more than {max} JSON bytes, the limit"
             ))

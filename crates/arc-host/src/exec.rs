@@ -127,6 +127,9 @@ pub struct Executor {
     /// Test hooks copied into each invocation's state.
     #[cfg(test)]
     pub(crate) hooks: TestHooks,
+    /// Entry payload admissions run so far (D51).
+    #[cfg(test)]
+    admissions: std::sync::atomic::AtomicUsize,
 }
 
 impl Executor {
@@ -177,6 +180,8 @@ impl Executor {
             ticker_alive,
             #[cfg(test)]
             hooks: TestHooks::default(),
+            #[cfg(test)]
+            admissions: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -194,6 +199,12 @@ impl Executor {
     #[cfg(test)]
     pub(crate) fn pres(&self) -> &PreCache {
         &self.pres
+    }
+
+    /// Entry payload admissions run so far (D51).
+    #[cfg(test)]
+    pub(crate) fn admissions(&self) -> usize {
+        self.admissions.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// A handle that dies when the ticker thread exits.
@@ -230,8 +241,10 @@ impl Executor {
     /// before anything is embedded or run;
     /// [`ExecError::NotFound`] if nothing scores at least `HostConfig::do_min_score` (within
     /// `arc_core::SCORE_TOLERANCE`, D49);
-    /// [`ExecError::Host`] if embedding the description fails; otherwise as
-    /// [`Executor::invoke_named`].
+    /// [`ExecError::Host`] if embedding the description fails; then
+    /// [`ExecError::WrongEngine`] and [`ExecError::DescriptionTooLong`] for the resolved
+    /// function and its registered description; otherwise as [`Executor::invoke_named`]. The
+    /// payload is admitted once, before resolving.
     pub fn call(
         &self,
         ctx: &mut Context,
@@ -241,9 +254,8 @@ impl Executor {
     ) -> Result<Invocation, ExecError> {
         self.check_description(description)?;
         self.check_registry(registry)?;
-        // Before resolving, so a refused payload costs no embedder call (D51);
-        // `invoke_named` repeats this cheap, bounded check.
-        self.admit(ctx, payload)?;
+        // Before resolving, so a refused payload costs no embedder call (D51).
+        let admitted = self.admit(ctx, payload)?;
         let resolved = registry
             .resolve(description)
             .map_err(|e| ExecError::Host(e.to_string()))?
@@ -251,7 +263,9 @@ impl Executor {
         let Some((function, module)) = resolved else {
             return Err(ExecError::NotFound(cap_name(description)));
         };
-        self.invoke_named(ctx, registry, &module, payload, &function)
+        self.check_engine(&module)?;
+        self.check_description(&function)?;
+        self.run_admitted(ctx, registry, &module, payload, &function, admitted)
     }
 
     /// Runs `module` in a new layer of `ctx` pre-populated with `payload` (§2.1 `do`; D11)
@@ -298,13 +312,27 @@ impl Executor {
         payload: &Outputs,
         description: &str,
     ) -> Result<Invocation, ExecError> {
-        let engine = self.engine.engine();
-        if !Engine::same(engine, module.component().engine()) {
-            return Err(ExecError::WrongEngine);
-        }
+        self.check_engine(module)?;
         self.check_description(description)?;
         self.check_registry(registry)?;
-        let (keys, key_bytes) = self.admit(ctx, payload)?;
+        let admitted = self.admit(ctx, payload)?;
+        self.run_admitted(ctx, registry, module, payload, description, admitted)
+    }
+}
+
+impl Executor {
+    /// [`Executor::invoke_named`] after its caller checks, with `payload` admitted once by
+    /// [`Executor::admit`] as `(keys, key_bytes)`.
+    fn run_admitted(
+        &self,
+        ctx: &mut Context,
+        registry: &Arc<FunctionRegistry>,
+        module: &CacheModule,
+        payload: &Outputs,
+        description: &str,
+        (keys, key_bytes): (usize, usize),
+    ) -> Result<Invocation, ExecError> {
+        let engine = self.engine.engine();
         let pre = self.pres.get(engine, module)?;
         // A placeholder that stands in the caller's slot while its `Context` is inside the
         // store (`Store<T>` needs `T: 'static`). It has an empty root layer and is never used.
@@ -361,9 +389,16 @@ impl Executor {
             stats: used,
         })
     }
-}
 
-impl Executor {
+    /// `module` must have been compiled by this executor's engine.
+    fn check_engine(&self, module: &CacheModule) -> Result<(), ExecError> {
+        if Engine::same(self.engine.engine(), module.component().engine()) {
+            Ok(())
+        } else {
+            Err(ExecError::WrongEngine)
+        }
+    }
+
     /// A description must fit `HostConfig::max_text_bytes`: every narration entry carries it,
     /// and [`Executor::call`] would embed it.
     fn check_description(&self, description: &str) -> Result<(), ExecError> {
@@ -382,6 +417,9 @@ impl Executor {
     /// length, key count and key bytes against the embed budgets). Returns the key count and
     /// key bytes, which the invocation's embed budgets are then charged with.
     fn admit(&self, ctx: &Context, payload: &Outputs) -> Result<(usize, usize), ExecError> {
+        #[cfg(test)]
+        self.admissions
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let c = self.config();
         let (dim, max_embed_calls) = (ctx.embedder().dim(), c.max_embed_calls);
         // An overflow is over any cap.
@@ -516,8 +554,6 @@ pub(crate) struct PreCache {
     lru: Mutex<Lru>,
     #[cfg(test)]
     links: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
-    links_under_lock: std::sync::atomic::AtomicUsize,
     /// Runs after linking, before re-locking (concurrency tests).
     #[cfg(test)]
     after_link: Mutex<Option<AfterLink>>,
@@ -586,8 +622,6 @@ impl PreCache {
             #[cfg(test)]
             links: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
-            links_under_lock: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
             after_link: Mutex::new(None),
         }
     }
@@ -623,16 +657,8 @@ impl PreCache {
 
 #[cfg(test)]
 impl PreCache {
-    /// Counts a link, and whether the lock was held when it started.
     fn record_link(&self) {
-        use std::sync::atomic::Ordering::SeqCst;
-        self.links.fetch_add(1, SeqCst);
-        if matches!(
-            self.lru.try_lock(),
-            Err(std::sync::TryLockError::WouldBlock)
-        ) {
-            self.links_under_lock.fetch_add(1, SeqCst);
-        }
+        self.links.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub(crate) fn links(&self) -> usize {
@@ -660,11 +686,6 @@ impl PreCache {
         if let Some(hook) = hook {
             hook();
         }
-    }
-
-    pub(crate) fn links_under_lock(&self) -> usize {
-        self.links_under_lock
-            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub(crate) fn len(&self) -> usize {
