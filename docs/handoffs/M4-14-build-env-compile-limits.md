@@ -22,6 +22,11 @@ D52 c point at it). Closes M3 triage M7–M11, m4, m6; PR #98 security L4 and Co
 - The managed cargo home is now `<work_dir>/cargo-home-v2` with a marker file. Old
   `cargo-home` directories (no marker) are left on disk untouched (~29 MiB each, harmless); a
   marker-less `cargo-home-v2` is refused as `ForeignCargoHome`.
+- The move to `cargo-home-v2` changes cargo's fingerprints, so a persistent shared test target
+  (`target/guests-fn-work`, `target_per_source = false`) rebuilds deps next to the old ones and
+  can pass the 2 GiB target cap once; the first gate-linux run on 281fc8a failed that way. Test
+  configs now set `max_target_bytes = u64::MAX` (984eb31); a production shared target empties
+  itself at the cap.
 - Every symlink in the toolchain sysroot is now refused (rustup toolchains contain none, on
   macOS and in the Lima VM); a distro toolchain with symlinks needs an explicit unpacked copy.
 - Generated components are capped at 4 MiB (`FunctionBuildConfig::max_wasm_bytes`) and 1 MiB per
