@@ -129,12 +129,16 @@ pub(crate) fn cargo_home() -> PathBuf {
 }
 
 /// Shares `arc-host`'s function-build directories, so the template's dependencies stay warm
-/// (the `function-build` nextest group serialises these builds).
+/// (the `function-build` nextest group serialises these builds). `target_per_source` off
+/// (tooling/03, B3): with the production default (on, D40) every memo miss compiled the guest
+/// dependencies from scratch in a fresh per-source target. The default stays covered by
+/// `arc-host`'s `tests::per_source` and `tests::limits` tests and by this crate's probe tests.
 pub(crate) fn build_config() -> FunctionBuildConfig {
     let root = workspace_root();
     let mut config = FunctionBuildConfig::new(&cache_dir());
     config.target_dir = root.join("target/guests-fn");
     config.work_dir = root.join("target/guests-fn-work");
+    config.target_per_source = false;
     config.registry_source = cargo_home();
     config
 }
