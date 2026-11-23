@@ -372,20 +372,27 @@ impl Transport for ReplayTransport {
 /// - the concatenation of all decoded strings, and of the values of each field name (e.g.
 ///   every `text` member, in order; array items count under the array's field), so a key
 ///   split across strings is caught (also per nesting level, so JSON decoded from inside one
-///   value cannot split a key across the next), unless another string of the same field
-///   name and level falls between the halves (see the exclusions below).
+///   value cannot split a key across the next);
+/// - per response body (any status), the text its readers rebuild: the `text` members of
+///   the top-level `content` blocks of type `text` joined in order (what
+///   `MessagesResponse::text()` returns), and separately the `thinking` members of the
+///   `thinking` blocks (in a block, a repeated `type`, `text` or `thinking` member counts
+///   only by its last value, as the reader keeps), from every block that can be read even
+///   when the body does not fully decode; each is also decoded as JSON and unescaped like
+///   any decoded string (in buffers of its own, joined across responses), so a key split
+///   across two text blocks is caught whatever lies between them.
 ///
 /// The scan's work (bytes of decoded strings visited, appended to the concatenations, and
-/// field names looked up or copied), and so its memory, is bounded by
-/// `scan::SCAN_WORK_PER_BYTE` × fixture size + `SCAN_WORK_BASE` (D50 b). A body the scan
+/// field names looked up or copied) is bounded by `scan::SCAN_WORK_PER_BYTE` × fixture
+/// size plus `SCAN_WORK_BASE` (D50 b), and its memory is proportional to it. A body the scan
 /// cannot see completely (over that bound, arrays or objects nested more than 100 deep, or
 /// not valid JSON but containing a backslash) is refused ([`RecordError::Unscannable`]). A
 /// fixture over the replay read cap is refused ([`RecordError::TooLarge`]) before it is
 /// serialised past the cap. Escaped text that is not decoded further also gets a leniently
 /// unescaped copy checked (once). Documented exclusions, **not** detected: base64, doubly
-/// escaped or otherwise re-encoded keys; and a key split across two values whose halves are
-/// separated, in the same field name at the same level, by a string from another block (for
-/// example an unknown block's nested `text` between two text blocks; pending a follow-up).
+/// escaped or otherwise re-encoded keys; and a key split across a text block and a thinking
+/// block (no reader joins them, D20); a block cut off before its `type` (the API sends it
+/// first).
 ///
 /// **`send` always returns the inner result unchanged**, so a paid reply is never lost to a
 /// failed write. Record failures are collected (a record run must check
@@ -576,7 +583,7 @@ impl<T: Transport> RecordingTransport<T> {
             .is_err();
         for r in &fixture.responses {
             // A body we cannot decode may hide escaped text (unicode escapes ...).
-            unscannable |= scan.text(&r.body).is_err() && r.body.contains('\\');
+            unscannable |= scan.body(&r.body).is_err() && r.body.contains('\\');
         }
         if unscannable || scan.incomplete {
             return Err(RecordError::Unscannable {
