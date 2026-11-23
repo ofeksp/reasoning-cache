@@ -8,7 +8,7 @@ reserved and not used; D52 (g) got one sentence: the store loader uses the as-se
 ## Next
 1. Proposed deferral (PR #116 lead triage comment, round 1): a failed **reuse** reply's
    `previous` is not measured against `max_reply_bytes` (`implement.rs` `bounded_previous`,
-   reuse arm). Pre-existing; bounded by `max_text_bytes` raw (about 6 KiB as sent at the
+   reuse arm). Accepted by the manager (PLAN Follow-ups). Pre-existing; bounded by `max_text_bytes` raw (about 6 KiB as sent at the
    defaults, against a 128 KiB `max_reply_bytes`). Fix in the next arc-build slice (quality/05
    or the M4 integration-review fix slice): measure as sent, replace an oversize description
    with an omission note, test `previous_reuse_is_bounded_as_sent`.
@@ -21,11 +21,11 @@ reserved and not used; D52 (g) got one sentence: the store loader uses the as-se
    error types.
 
 ## Gotchas
-- The net line reduction is small (4993 -> 4991 over the touched files): the checked
-  candidate and the `trusts_analysis` flag cost about what they removed. A typed
-  `ValidatedAnalysis` (security's suggestion) was tried first and cost ~30 lines; the flag is
-  documented on `Builder::for_attempt` instead. Anyone adding an in-crate caller of
-  `for_attempt` must pass only that builder's own `analyze` output.
+- B1(b) dropped by the manager: a runtime trust flag costs more clarity than the
+  re-validation it saves. The driver still re-validates the plan per function and at root
+  validation (cheap). If it is ever revisited, carry the proof in a type (a crate-private
+  `CheckedAnalysis` only `analyze` can construct), never a boolean on the Clone-able `Builder`.
+- Net line reduction over the touched files: 4993 -> 4975.
 - `scripts/mutants` on arc-build source rebuilds the wasm stack per mutant: scope it to the
   changed files and prefer the pure unit tests.
 

@@ -77,7 +77,9 @@ paper concept changes. D39, D41, D44, D45, D46 c, D52 g/h.
   next iteration (byte-identical JSON, bounded as today, after a build, run, narration or judge
   failure), the feedback, the accepted `Candidate`
   fields, the cleanup of built components, and the order and count of model calls and builds.
-- [ ] **B1(b).** Within one `build_cache` attempt, after `analyze` returns, the plan and
+- [ ] **B1(b). Dropped by the manager (PR #116 review): a runtime trust flag costs more
+  clarity than the re-validation it saves; the driver keeps re-validating per function.**
+  Original criterion, kept for the record: Within one `build_cache` attempt, after `analyze` returns, the plan and
   parameters are not validated again: not per planned function and not at root validation
   (`analyze`'s own Phase 3/4 checks are unchanged).
   The public `Builder::implement` and `Builder::validate_root` still validate their whole input
@@ -161,3 +163,6 @@ bare-object call site (~476) added to A1 and its tests; the Unicode-whitespace r
 loader's new message pinned; B1(c)'s "no other copy" narrowed to the three-text list in
 driver/root/store, with problem order pinned; B1(b) reworded ("not again after `analyze`");
 B8 says "while attempts remain"; `previous` pinned byte-identical.
+
+Manager review of the diff (after round 2): B1(b) dropped, see its criterion; the
+`trusts_analysis` flag and its two tests were reverted at `5cdb3c9`.
