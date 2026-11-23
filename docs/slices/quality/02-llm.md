@@ -135,14 +135,14 @@ Binding tests are mutation-confirmed (the PR shows each fails on a hand-made mut
 - Scanner: existing `replay/tests.rs` scanner tests move with the module (internals beside the
   scanner, end-to-end recorder tests stay); none deleted, none weakened.
 
-## Platform-specific tests
-none
-
 - Round 1 additions: `finish` returns every record error (two record failures, two errors);
   each committed replay fixture's settled micro-dollar charge (and the fallback fixture's
   per-model amounts) is pinned; the split-secret cases from the security addendum (`"w" sk-a`,
   `["w"] sk-a` + rest of key) are refused and redacted; `cache_creation` with `"x": 1e400`
   settles.
+
+## Platform-specific tests
+none
 
 ## Out of scope
 - Other B2 items (component filename, capped read, request byte count, token-nesting walk):
