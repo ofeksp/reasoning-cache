@@ -30,8 +30,8 @@ use crate::prompts;
 use crate::store::LoadEnv;
 use crate::test_support::{
     ADD_RS, ENTRY_RS, FRACTION, GOLDEN, MORNING, MULTIPLY_RS, PASS, QUERY, ROOT_DESC, TRANSCRIPT,
-    analysis, build_config, cost_of, data, fail, helper_reply, memo_build, private_tempdir, script,
-    seed_texts,
+    analysis, build_config, cost_of, data, fail, helper_reply, memo_build, patched,
+    private_tempdir, script, seed_texts,
 };
 
 const HAIKU: &str = "claude-haiku-5-5";
@@ -40,18 +40,17 @@ const HAIKU: &str = "claude-haiku-5-5";
 /// Phase 3 value), so a test picks the runs that make a primitive call by its Phase 3 value
 /// and T's extracted value.
 fn root_lm_rs() -> String {
-    let source = ENTRY_RS
-        .replace(
-            "use arc_guest::{Error, Outputs, Value, call, load, narrate, store};",
-            "use arc_guest::{Error, Outputs, Value, call, host, load, narrate, store};",
-        )
-        .replace(
-            "    let product = call(",
-            "    if morning != 24.0 {\n        let said = host::lm(\"say yes\");\n        \
-             narrate(&format!(\"lm said {said:?}\")).map_err(err)?;\n    }\n\n    let product = call(",
-        );
-    assert!(source.contains("host::lm"));
-    source
+    let source = patched(
+        ENTRY_RS,
+        "use arc_guest::{Error, Outputs, Value, call, load, narrate, store};",
+        "use arc_guest::{Error, Outputs, Value, call, host, load, narrate, store};",
+    );
+    patched(
+        &source,
+        "    let product = call(",
+        "    if morning != 24.0 {\n        let said = host::lm(\"say yes\");\n        \
+         narrate(&format!(\"lm said {said:?}\"))?;\n    }\n\n    let product = call(",
+    )
 }
 
 /// Phases 1–4 replies for `a`.
@@ -870,12 +869,11 @@ async fn d4_exhausted_attempts_report_the_last_failure() {
 
 /// The lm call of `root_lm_rs`, made to fail the run with the host's error (`?`).
 fn root_lm_propagating() -> String {
-    let root = root_lm_rs().replace(
+    patched(
+        &root_lm_rs(),
         "let said = host::lm(\"say yes\");",
-        "let said = host::lm(\"say yes\").map_err(|e| err(Error::Host(e)))?;",
-    );
-    assert!(root.contains("Error::Host(e)))?"));
-    root
+        "let said = host::lm(\"say yes\").map_err(Error::Host)?;",
+    )
 }
 
 fn refusing_primitives(rig: &mut Rig) {

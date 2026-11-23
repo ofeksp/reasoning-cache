@@ -114,6 +114,15 @@ pub(crate) const ADD_RS: &str = include_str!("../../../guests/gsm8k/add.rs");
 pub(crate) const MULTIPLY_RS: &str = include_str!("../../../guests/gsm8k/multiply.rs");
 pub(crate) const ENTRY_RS: &str = include_str!("../../../guests/gsm8k/entry.rs");
 
+/// `source` with `from` replaced by `to`. `from` must occur exactly once, so a patch can never
+/// silently leave the source as it was (or change more than the one place it names).
+#[track_caller]
+pub(crate) fn patched(source: &str, from: &str, to: &str) -> String {
+    let n = source.matches(from).count();
+    assert_eq!(n, 1, "{from:?} occurs {n} times in the source, not once");
+    source.replacen(from, to, 1)
+}
+
 pub(crate) const ROOT_DESC: &str =
     "compute the total picked when the afternoon amount is a fraction of the morning amount";
 pub(crate) const MULTIPLY_DESC: &str = "multiply a quantity by a fraction";
