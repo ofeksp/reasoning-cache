@@ -10,9 +10,9 @@ use sha2::{Digest as _, Sha256};
 
 use super::{engine, private_tempdir, workspace_root};
 use crate::function_build::{
-    ARC_GUEST_WORKSPACE, BuildJob, Builder, CRATES_IO_DIR, CargoBuilder, GENERATED_RS,
-    TEMPLATE_FILES, TEMPLATE_MANIFEST, ambient_cargo_config, build_component_with,
-    build_function_with, index_entry, locked_crates,
+    ARC_GUEST_WORKSPACE, BuildJob, Builder, CARGO_HOME_DIR, CARGO_HOME_MARKER, CRATES_IO_DIR,
+    CargoBuilder, GENERATED_RS, TEMPLATE_FILES, TEMPLATE_MANIFEST, ambient_cargo_config,
+    build_component_with, build_function_with, foreign_home_problem, index_entry, locked_crates,
 };
 use crate::source_gate::tests::ACCEPTED_FIXTURES;
 use crate::{CacheModule, FunctionBuildConfig, HostError, RegistryProblem, SourceGate};
@@ -33,10 +33,14 @@ fn shared_target() -> PathBuf {
 }
 
 /// The default config for `cache`, with the shared target directory and a work directory of
-/// its own (under `cache`).
+/// its own (under `cache`). The target-size cap is lifted: the shared target persists across
+/// runs in a checkout and grows (e.g. when the managed cargo home path changes, cargo rebuilds
+/// deps next to the old ones), so the default 2 GiB cap could fire first and flip a test that
+/// asserts success or another refusal. Tests of the cap set their own target and cap.
 fn private_config(cache: &Path) -> FunctionBuildConfig {
     let mut config = FunctionBuildConfig::new(cache);
     config.target_dir = shared_target();
+    config.max_target_bytes = u64::MAX;
     config.registry_source = real_cargo_home();
     config
 }
@@ -191,7 +195,7 @@ fn build_function_rejected_never_reaches_cargo() {
         .collect();
     assert_eq!(
         left,
-        BTreeSet::from([".lock".to_owned(), "cargo-home".to_owned()])
+        BTreeSet::from([".lock".to_owned(), CARGO_HOME_DIR.to_owned()])
     );
     let before = files_below(&cache);
 
@@ -449,7 +453,10 @@ fn host_cargo_home_holds_only_verified_registry_files() {
     )
     .unwrap();
 
-    let mut expected = BTreeSet::from([format!("registry/index/{CRATES_IO_DIR}/config.json")]);
+    let mut expected = BTreeSet::from([
+        CARGO_HOME_MARKER.to_owned(),
+        format!("registry/index/{CRATES_IO_DIR}/config.json"),
+    ]);
     for krate in locked_crates().unwrap() {
         expected.insert(format!(
             "registry/cache/{CRATES_IO_DIR}/{}-{}.crate",
@@ -758,7 +765,7 @@ fn build_function_refuses_oversized_component() {
     ) {
         Err(HostError::BuildOutputTooLarge { what, size, max }) => {
             assert_eq!(what, "component");
-            assert_eq!(max, 16 << 20);
+            assert_eq!(max, 4 << 20, "E4: generated components are capped at 4 MiB");
             assert!(size > 1 << 26, "{size}");
         }
         other => panic!("expected BuildOutputTooLarge, got {other:?}"),
@@ -993,7 +1000,7 @@ fn build_function_hides_host_paths_and_ignores_ancestor_manifests() {
         "work dir in module"
     );
     assert!(
-        contains(&bytes, b"/build/cargo-home/registry/src/"),
+        contains(&bytes, b"/build/cargo-home-v2/registry/src/"),
         "control: no remapped path"
     );
 
@@ -1097,7 +1104,7 @@ impl Drop for Umask {
     }
 }
 
-fn mode_of(path: &Path) -> u32 {
+pub(super) fn mode_of(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::symlink_metadata(path)
         .unwrap()
@@ -1275,4 +1282,246 @@ fn read_wasm_refuses_symlinked_or_fifo_output() {
         }
         assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
     }
+}
+
+/// Fails without running cargo: `prepare_cargo_home` has already run when it is called.
+struct NoCargo;
+
+impl Builder for NoCargo {
+    fn build(&self, _: &BuildJob<'_>) -> Result<PathBuf, HostError> {
+        Err(HostError::MissingArtifact(PathBuf::new()))
+    }
+}
+
+/// A config whose work and target directories are under `dir` (created `0700` whatever the
+/// umask), and its host `CARGO_HOME` path.
+fn home_config(dir: &Path) -> (FunctionBuildConfig, PathBuf) {
+    let mut config = private_config(&dir.join("cache"));
+    config.work_dir = dir.join("work");
+    config.target_dir = dir.join("target");
+    super::private_dir_all(&config.work_dir);
+    let home = config.work_dir.join(CARGO_HOME_DIR);
+    (config, home)
+}
+
+/// Runs a build that stops at the builder; returns its error.
+fn build_until_cargo(dir: &Path, config: &FunctionBuildConfig) -> HostError {
+    let gate = SourceGate::default();
+    build_function_with(echo_source(), &gate, &dir.join("cache"), config, &NoCargo).unwrap_err()
+}
+
+fn reached_cargo(e: &HostError) -> bool {
+    matches!(e, HostError::MissingArtifact(_))
+}
+
+/// The `problem` of a `ForeignCargoHome`, after checking it names `home`.
+fn foreign_problem(e: HostError, home: &Path) -> &'static str {
+    match e {
+        HostError::ForeignCargoHome { path, problem } => {
+            assert_eq!(path, home.canonicalize().unwrap());
+            problem
+        }
+        other => panic!("expected ForeignCargoHome, got {other:?}"),
+    }
+}
+
+/// J1: a host `CARGO_HOME` without the marker is never deleted or modified; the build fails
+/// with a typed error naming it and saying what to do.
+#[test]
+fn unmarked_cargo_home_survives_and_is_refused() {
+    let dir = private_tempdir();
+    let (config, home) = home_config(dir.path());
+    super::private_dir_all(&home);
+    std::fs::write(home.join("credentials.toml"), "mine").unwrap();
+    let err = build_until_cargo(dir.path(), &config);
+    let text = err.to_string();
+    assert!(foreign_problem(err, &home).contains(CARGO_HOME_MARKER));
+    assert!(text.contains("remove it"), "{text}");
+    assert_eq!(
+        files_below(&home),
+        BTreeSet::from(["credentials.toml".to_owned()])
+    );
+    assert_eq!(
+        std::fs::read(home.join("credentials.toml")).unwrap(),
+        b"mine"
+    );
+}
+
+/// J3: the host `CARGO_HOME` is `cargo-home-v2`, so a work directory holding an old
+/// marker-less `cargo-home` (an arc-host from before the marker) builds without a manual step,
+/// and the old directory is left exactly as it was.
+#[test]
+fn old_unmarked_cargo_home_is_left_alone() {
+    assert_eq!(CARGO_HOME_DIR, "cargo-home-v2");
+    let dir = private_tempdir();
+    let (config, home) = home_config(dir.path());
+    let old = config.work_dir.join("cargo-home");
+    super::private_dir_all(&old.join("registry/cache"));
+    std::fs::write(old.join("registry/cache/x.crate"), "old").unwrap();
+    assert!(reached_cargo(&build_until_cargo(dir.path(), &config)));
+    assert!(home.join(CARGO_HOME_MARKER).is_file());
+    assert_eq!(
+        files_below(&old),
+        BTreeSet::from(["registry/cache/x.crate".to_owned()])
+    );
+    assert_eq!(
+        std::fs::read(old.join("registry/cache/x.crate")).unwrap(),
+        b"old"
+    );
+}
+
+/// J1: a host-created home carries the marker and is recreated from scratch on every build
+/// (D35 (2)), subtrees included.
+#[test]
+fn marked_cargo_home_is_recreated() {
+    let dir = private_tempdir();
+    let (config, home) = home_config(dir.path());
+    let marker = home.join(CARGO_HOME_MARKER);
+    assert!(reached_cargo(&build_until_cargo(dir.path(), &config)));
+    assert!(marker.symlink_metadata().unwrap().is_file());
+    std::fs::write(home.join("stale"), "x").unwrap();
+    super::private_dir_all(&home.join("deep/er"));
+    std::fs::write(home.join("deep/er/stale"), "x").unwrap();
+    assert!(reached_cargo(&build_until_cargo(dir.path(), &config)));
+    assert!(!home.join("stale").exists());
+    assert!(!home.join("deep").exists());
+    assert!(marker.symlink_metadata().unwrap().is_file());
+}
+
+/// Triage 1 (rust review major): removing a marked home deletes the marker last, so a removal
+/// that stops part-way (here: an entry it cannot delete; in production a crash) leaves a
+/// marked home that the next build removes. The undeletable entry is chosen so that `readdir`
+/// returns it after the marker (a removal deleting entries in `readdir` order would have
+/// deleted the marker before failing).
+#[test]
+fn interrupted_cargo_home_removal_keeps_the_marker() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if rustix::process::geteuid().as_raw() == 0 {
+        return; // root deletes the entry anyway
+    }
+    let dir = private_tempdir();
+    let (config, home) = home_config(dir.path());
+    assert!(reached_cargo(&build_until_cargo(dir.path(), &config)));
+    let candidates: Vec<String> = (0..256).map(|n| format!("blocker-{n}")).collect();
+    for name in &candidates {
+        super::private_dir_all(&home.join(name));
+        std::fs::write(home.join(name).join("f"), "x").unwrap();
+    }
+    let order: Vec<String> = std::fs::read_dir(&home)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    let marker_at = order.iter().position(|n| n == CARGO_HOME_MARKER).unwrap();
+    let blocker = order[marker_at..]
+        .iter()
+        .find(|n| candidates.contains(n))
+        .expect("no candidate after the marker in readdir order")
+        .clone();
+    for name in candidates.iter().filter(|n| **n != blocker) {
+        std::fs::remove_dir_all(home.join(name)).unwrap();
+    }
+    let locked = home.join(&blocker);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let err = build_until_cargo(dir.path(), &config);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(err, HostError::Io { .. }), "{err:?}");
+    assert!(
+        home.join(CARGO_HOME_MARKER).is_file(),
+        "the marker went before the rest"
+    );
+    assert!(reached_cargo(&build_until_cargo(dir.path(), &config)));
+    assert!(!locked.exists());
+}
+
+/// Triage 1: an empty unmarked home (what a crash between its `mkdir` and the marker leaves)
+/// is reclaimed, not refused.
+#[test]
+fn empty_unmarked_cargo_home_is_reclaimed() {
+    let dir = private_tempdir();
+    let (config, home) = home_config(dir.path());
+    super::private_dir_all(&home);
+    assert!(reached_cargo(&build_until_cargo(dir.path(), &config)));
+    assert!(home.join(CARGO_HOME_MARKER).is_file());
+}
+
+/// Triage 2 (Codex M2): a marked home that is group or world writable (another user could have
+/// planted the marker) is refused untouched, like one not owned by this user.
+#[test]
+fn shared_cargo_home_is_refused_even_when_marked() {
+    use std::os::unix::fs::PermissionsExt as _;
+    for mode in [0o770, 0o702] {
+        let dir = private_tempdir();
+        let (config, home) = home_config(dir.path());
+        super::private_dir_all(&home);
+        std::fs::write(home.join(CARGO_HOME_MARKER), "").unwrap();
+        std::fs::write(home.join("theirs"), "t").unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(mode)).unwrap();
+        let problem = foreign_problem(build_until_cargo(dir.path(), &config), &home);
+        assert_eq!(problem, "is group or world writable", "{mode:o}");
+        assert_eq!(
+            files_below(&home),
+            BTreeSet::from([CARGO_HOME_MARKER.to_owned(), "theirs".to_owned()])
+        );
+    }
+    let euid = rustix::process::geteuid().as_raw();
+    assert_eq!(foreign_home_problem(euid, 0o40700, euid), None);
+    assert_eq!(
+        foreign_home_problem(euid + 1, 0o40700, euid),
+        Some("is not owned by this user")
+    );
+}
+
+/// J1: neither a marker that is a symlink nor a home that is a symlink (to a directory holding
+/// a real marker) counts as host-created; nothing behind either is touched.
+#[test]
+fn planted_marker_symlinks_do_not_count() {
+    let dir = private_tempdir();
+    let (config, home) = home_config(dir.path());
+    let elsewhere = dir.path().join("elsewhere");
+    super::private_dir_all(&elsewhere);
+    std::fs::write(elsewhere.join(CARGO_HOME_MARKER), "").unwrap();
+    std::fs::write(elsewhere.join("keep"), "k").unwrap();
+    let foreign = |e| matches!(e, HostError::ForeignCargoHome { .. });
+
+    // The marker is a symlink to a real marker file.
+    super::private_dir_all(&home);
+    let marker = home.join(CARGO_HOME_MARKER);
+    std::os::unix::fs::symlink(elsewhere.join(CARGO_HOME_MARKER), &marker).unwrap();
+    std::fs::write(home.join("keep"), "k").unwrap();
+    assert!(foreign(build_until_cargo(dir.path(), &config)));
+    assert!(home.join("keep").exists());
+    assert!(marker.symlink_metadata().unwrap().is_symlink());
+
+    // The home itself is a symlink to a directory with a real marker.
+    std::fs::remove_dir_all(&home).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &home).unwrap();
+    assert!(foreign(build_until_cargo(dir.path(), &config)));
+    assert!(home.symlink_metadata().unwrap().is_symlink());
+    assert_eq!(
+        files_below(&elsewhere),
+        BTreeSet::from([CARGO_HOME_MARKER.to_owned(), "keep".to_owned()])
+    );
+}
+
+/// reviewer-tests L6: the marker is written before any registry file, so a build failing in
+/// the registry copy leaves a home the next build recreates.
+#[test]
+fn failed_registry_copy_leaves_a_recreatable_cargo_home() {
+    let dir = private_tempdir();
+    let base = dir.path().canonicalize().unwrap();
+    let user = base.join("user-home");
+    copy_registry(&user);
+    let krate = &locked_crates().unwrap()[0];
+    let file = (user.join("registry/cache").join(CRATES_IO_DIR))
+        .join(format!("{}-{}.crate", krate.name, krate.version));
+    let original = std::fs::read(&file).unwrap();
+    std::fs::write(&file, b"tampered").unwrap();
+    let (mut config, _) = home_config(&base);
+    config.registry_source = user.clone();
+    match build_until_cargo(&base, &config) {
+        HostError::Registry { .. } => {}
+        other => panic!("expected Registry, got {other:?}"),
+    }
+    std::fs::write(&file, original).unwrap();
+    assert!(reached_cargo(&build_until_cargo(&base, &config)));
 }

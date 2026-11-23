@@ -4,6 +4,7 @@
 
 mod budgets;
 mod build;
+mod build_env;
 mod calibration;
 mod dispatch;
 mod fixture;
@@ -15,6 +16,7 @@ mod limits;
 #[cfg(feature = "llm")]
 mod llm;
 mod per_source;
+mod precheck;
 mod primitives;
 mod proposals;
 mod reservation;

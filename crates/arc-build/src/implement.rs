@@ -1087,9 +1087,9 @@ fn host_feedback(e: HostError) -> Result<Vec<Feedback>, HostFault> {
         HostError::GuestBuild(_)
         | HostError::BuildTimeout { .. }
         | HostError::BuildOutputTooLarge { .. } => vec![feedback(Stage::Build, e.to_string())],
-        HostError::ForbiddenImport { .. } | HostError::ComponentTooLarge { .. } => {
-            vec![feedback(Stage::Component, e.to_string())]
-        }
+        HostError::ForbiddenImport { .. }
+        | HostError::ComponentTooLarge { .. }
+        | HostError::FunctionTooLarge { .. } => vec![feedback(Stage::Component, e.to_string())],
         // The build environment (D40): fail closed, never a paid iteration for B (D41).
         e @ (HostError::Toolchain(_) | HostError::BuildMemoryExceeded { .. }) => {
             return Err(e.into());
