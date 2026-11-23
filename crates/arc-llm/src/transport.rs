@@ -122,6 +122,13 @@ impl TransportError {
         }
     }
 
+    /// Whether the request provably was not processed, so it was not billed: an API error
+    /// status, or a network failure before sending. Anything else (`sent: true`, `Decode`,
+    /// `Io`, …) may have been billed (D18).
+    pub(crate) fn is_definitely_unbilled(&self) -> bool {
+        matches!(self, Self::Api { .. } | Self::Network { sent: false, .. })
+    }
+
     /// A [`TransportError::Decode`] for `body`, truncated to [`MAX_DECODE_BODY`].
     pub fn decode(err: &serde_json::Error, body: &str) -> Self {
         TransportError::Decode {

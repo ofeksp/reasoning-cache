@@ -179,9 +179,9 @@ fn parses_plain_text_and_thinking() {
     let r = fixture("text");
     assert_eq!(r.text(), "Hello, world.");
     assert_eq!(r.stop_reason, StopReason::EndTurn);
-    assert_eq!(r.usage.cache_read_input_tokens, None);
-    assert_eq!(r.usage.cache_read_tokens(), 0);
-    assert_eq!(r.usage.cache_write_tokens(), 0);
+    assert_eq!(r.usage.tokens.cache_read_input_tokens, None);
+    assert_eq!(r.usage.tokens.cache_read_tokens(), 0);
+    assert_eq!(r.usage.tokens.cache_write_tokens(), 0);
     assert!(!r.is_refusal());
 
     let r = fixture("thinking_text");
@@ -191,8 +191,8 @@ fn parses_plain_text_and_thinking() {
         r.content[1],
         ContentBlock::RedactedThinking { .. }
     ));
-    assert_eq!(r.usage.cache_write_tokens(), 2048);
-    assert_eq!(r.usage.cache_read_tokens(), 4096);
+    assert_eq!(r.usage.tokens.cache_write_tokens(), 2048);
+    assert_eq!(r.usage.tokens.cache_read_tokens(), 4096);
     let cc = r.usage.cache_creation.unwrap();
     assert_eq!(
         (cc.ephemeral_5m_input_tokens, cc.ephemeral_1h_input_tokens),
@@ -241,12 +241,15 @@ fn parses_fallback_iterations() {
     assert_eq!(it.len(), 2);
     assert_eq!(it[0].kind, IterationKind::Message);
     assert_eq!(it[0].model, "claude-opus-5-5");
-    assert_eq!(it[0].cache_read_tokens(), 0);
+    assert_eq!(it[0].tokens.cache_read_tokens(), 0);
     assert_eq!(it[1].kind, IterationKind::FallbackMessage);
     assert_eq!(it[1].model, "claude-sonnet-5");
-    assert_eq!((it[1].input_tokens, it[1].output_tokens), (40, 30));
-    assert_eq!(it[1].cache_read_tokens(), 10);
-    assert_eq!(it[1].cache_write_tokens(), 0);
+    assert_eq!(
+        (it[1].tokens.input_tokens, it[1].tokens.output_tokens),
+        (40, 30)
+    );
+    assert_eq!(it[1].tokens.cache_read_tokens(), 10);
+    assert_eq!(it[1].tokens.cache_write_tokens(), 0);
 }
 
 #[test]
@@ -563,4 +566,142 @@ fn request_max_tokens_is_nonzero_and_serialises_as_a_number() {
         serde_json::to_value(&req).unwrap()["max_tokens"],
         json!(2048)
     );
+}
+
+/// `TokenUsage`: `Usage` and `UsageIteration` JSON re-serialises unchanged (absent cache
+/// fields stay absent, explicit zeros stay, unknown fields once, in `extra`), and input that
+/// does not decode still does not, for the guard's `usage_from_body` too.
+#[test]
+fn usage_json_round_trips_and_rejects_as_before() {
+    let cc = json!({"ephemeral_5m_input_tokens": 1, "ephemeral_1h_input_tokens": 2});
+    let levels = [
+        json!({"input_tokens": 1, "output_tokens": 2}),
+        json!({"input_tokens": 1, "output_tokens": 2,
+            "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}),
+        json!({"input_tokens": 1, "output_tokens": 2, "cache_creation_input_tokens": 3,
+            "cache_read_input_tokens": 4, "cache_creation": cc, "service_tier": "standard"}),
+    ];
+    let it = |u: &Value| {
+        let mut it = u.clone();
+        it["type"] = json!("fallback_message");
+        it["model"] = json!("m");
+        it
+    };
+    for u in &levels {
+        let usage: Usage = serde_json::from_value(u.clone()).unwrap();
+        assert_eq!(&serde_json::to_value(&usage).unwrap(), u);
+        let iteration: UsageIteration = serde_json::from_value(it(u)).unwrap();
+        assert_eq!(serde_json::to_value(&iteration).unwrap(), it(u));
+    }
+    // Absent and explicit zero stay apart in the shared struct, at both levels.
+    let absent: Usage = serde_json::from_value(levels[0].clone()).unwrap();
+    let zero: UsageIteration = serde_json::from_value(it(&levels[1])).unwrap();
+    assert_eq!(absent.tokens.cache_read_input_tokens, None);
+    assert_eq!(zero.tokens.cache_read_input_tokens, Some(0));
+    assert_eq!(zero.tokens.cache_creation_input_tokens, Some(0));
+    assert_eq!(absent.tokens.cache_read_tokens(), 0);
+    let mut full = levels[2].clone();
+    full["iterations"] = json!([it(&levels[1]), it(&levels[2])]);
+    let usage: Usage = serde_json::from_value(full.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&usage).unwrap(), full);
+    assert_eq!(
+        usage.extra,
+        json!({"service_tier": "standard"})
+            .as_object()
+            .unwrap()
+            .clone()
+    );
+    let iterations = usage.iterations.unwrap();
+    assert!(iterations[0].extra.is_empty(), "{:?}", iterations[0].extra);
+    assert_eq!(iterations[1].extra.len(), 1);
+
+    let body = |u: Value| json!({"model": "m", "usage": u}).to_string();
+    for bad in [
+        json!({"output_tokens": 2}),
+        json!({"input_tokens": "1", "output_tokens": 2}),
+        json!({"input_tokens": 1.5, "output_tokens": 2}),
+        json!({"input_tokens": -1, "output_tokens": 2}),
+        json!({"input_tokens": null, "output_tokens": 2}),
+        json!({"input_tokens": 1, "output_tokens": 2, "cache_read_input_tokens": "0"}),
+        json!({"input_tokens": 1, "output_tokens": 2,
+            "cache_creation": {"ephemeral_5m_input_tokens": 1}}),
+        json!({"input_tokens": 1, "output_tokens": 2, "iterations": [{"input_tokens": 1}]}),
+        json!({"input_tokens": 1, "output_tokens": 2, "iterations": [{"type": "message",
+            "model": "m", "input_tokens": 1, "output_tokens": 2, "cache_creation_input_tokens": -1}]}),
+    ] {
+        assert!(
+            serde_json::from_value::<Usage>(bad.clone()).is_err(),
+            "{bad}"
+        );
+        if bad.get("iterations").is_none() {
+            assert!(
+                serde_json::from_value::<UsageIteration>(it(&bad)).is_err(),
+                "{bad}"
+            );
+        }
+        assert_eq!(usage_from_body(&body(bad.clone())), None, "{bad}");
+    }
+    // Duplicate counters are rejected at both levels.
+    let dup = r#"{"input_tokens": 1, "output_tokens": 2, "input_tokens": 3}"#;
+    assert!(serde_json::from_str::<Usage>(dup).is_err());
+    let dup = r#"{"type": "message", "model": "m", "input_tokens": 1, "output_tokens": 2, "output_tokens": 3}"#;
+    assert!(serde_json::from_str::<UsageIteration>(dup).is_err());
+    // A `null` cache counter reads as absent (and is dropped on re-serialisation), at both
+    // levels and through `usage_from_body`.
+    for f in ["cache_read_input_tokens", "cache_creation_input_tokens"] {
+        let mut null = levels[0].clone();
+        null[f] = Value::Null;
+        let usage: Usage = serde_json::from_value(null.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&usage).unwrap(), levels[0], "{f}");
+        let iteration: UsageIteration = serde_json::from_value(it(&null)).unwrap();
+        assert_eq!(
+            serde_json::to_value(&iteration).unwrap(),
+            it(&levels[0]),
+            "{f}"
+        );
+        let mut nested = levels[0].clone();
+        nested["iterations"] = json!([it(&null)]);
+        let served = usage_from_body(&body(nested)).unwrap();
+        let its = served.usage.iterations.unwrap();
+        assert_eq!(its[0].tokens.cache_read_input_tokens, None, "{f}");
+        assert_eq!(its[0].tokens.cache_creation_input_tokens, None, "{f}");
+        let served = usage_from_body(&body(null)).unwrap();
+        assert_eq!(
+            serde_json::to_value(&served.usage).unwrap(),
+            levels[0],
+            "{f}"
+        );
+    }
+}
+
+/// Round 1: `cache_creation` is deserialised directly (not buffered), so an unknown member
+/// `serde_json` cannot buffer (a number out of `f64` range, a lone surrogate escape) is
+/// skipped as before, at the top level and inside an iteration.
+#[test]
+fn cache_creation_unknown_members_are_skipped_unbuffered() {
+    let bs = char::from(0x5c_u8);
+    for odd in [
+        "1e400",
+        "-1e400",
+        r#"{"y":[1e400]}"#,
+        &format!(r#""{bs}ud800""#),
+    ] {
+        let cc =
+            format!(r#"{{"ephemeral_5m_input_tokens":1,"ephemeral_1h_input_tokens":2,"x":{odd}}}"#);
+        let it = format!(
+            r#"{{"type":"message","model":"m","input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":3,"cache_creation":{cc}}}"#
+        );
+        let top = format!(
+            r#"{{"input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":3,"cache_creation":{cc},"iterations":[{it}]}}"#
+        );
+        let usage: Usage = serde_json::from_str(&top).unwrap_or_else(|e| panic!("{odd}: {e}"));
+        let split = |c: Option<CacheCreation>| {
+            c.map(|c| (c.ephemeral_5m_input_tokens, c.ephemeral_1h_input_tokens))
+        };
+        assert_eq!(split(usage.cache_creation), Some((1, 2)), "{odd}");
+        let its = usage.iterations.unwrap();
+        assert_eq!(split(its[0].cache_creation), Some((1, 2)), "{odd}");
+        let body = format!(r#"{{"model":"m","usage":{top}}}"#);
+        assert!(usage_from_body(&body).is_some(), "{odd}");
+    }
 }
