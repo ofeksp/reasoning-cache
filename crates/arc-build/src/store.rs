@@ -46,7 +46,7 @@ use crate::artifacts::{Parameter, Parameters};
 use crate::library::{FunctionLibrary, LibraryEntry};
 use crate::narration::{self, NarrationError};
 use crate::root::{EntryPoints, EntryRecord, ParameterSpec};
-use crate::{BuilderConfig, validate};
+use crate::{BuilderConfig, prompts, validate};
 
 /// The manifest's file name in the store directory.
 pub const MANIFEST_FILE: &str = "manifest.json";
@@ -673,7 +673,8 @@ fn check_functions(
 
 /// Checks the entries (L6, D44 b): unique keys (a template equal to its query is a
 /// duplicate), a listed root with the same component and digest, a template whose slots match
-/// the parameters ([`validate::parameters`]) and a non-blank query within `max_query_bytes`.
+/// the parameters ([`validate::parameters`]) and a non-blank query within `max_query_bytes` as
+/// sent, the builder's rule ([`prompts::text_problem`], D52 g).
 fn check_entries(manifest: &Manifest, cfg: &BuilderConfig) -> Result<(), StoreError> {
     let functions: BTreeMap<&str, &FunctionJson> = (manifest.functions.iter())
         .map(|f| (f.description.as_str(), f))
@@ -709,10 +710,11 @@ fn check_entries(manifest: &Manifest, cfg: &BuilderConfig) -> Result<(), StoreEr
                 .collect(),
         };
         let mut problems = validate::parameters(&parameters, cfg);
-        if e.query.trim().is_empty() || e.query.len() > cfg.max_query_bytes {
-            let cap = cfg.max_query_bytes;
-            problems.push(format!("the query is blank or over the cap of {cap} bytes"));
-        }
+        problems.extend(prompts::text_problem(
+            "query",
+            &e.query,
+            cfg.max_query_bytes,
+        ));
         if !problems.is_empty() {
             return Err(StoreError::EntryInvalid { template, problems });
         }
