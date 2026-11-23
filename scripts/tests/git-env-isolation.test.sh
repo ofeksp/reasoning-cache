@@ -131,10 +131,13 @@ if [[ "$mode" != --case ]]; then
   [[ "$left" == "$want" ]] && echo "ok   env-reset.sh clears git's, each gate family's and the cargo variables; keeps the rest" ||
     { echo "FAIL env-reset.sh left: $left(want: $want)"; fail=1; }
   # A test whose env-reset.sh loads but cannot reset stops at once (test-gate-linux: no set -e).
-  nh="$t/nohelper"; mkdir -p "$nh"; cp -R "$here/../test-gate-linux" "$here/../gate-linux" "$here/../lib" "$nh/"
-  : >"$nh/lib/env-reset.sh"; check "$nh/test-gate-linux" >"$t/why" 2>&1 || true
-  grep -q "^test-gate-linux exited" "$t/why" && echo "ok   with an empty env-reset.sh a test stops, sentinel untouched" ||
-    { echo "FAIL with an empty env-reset.sh: $(head -1 "$t/why")"; fail=1; }
+  # Skipped in a copy of this test without test-gate-linux (gate-script-pool's throwaway repo).
+  nh="$t/nohelper"
+  if mkdir -p "$nh" && cp -R "$here/../test-gate-linux" "$here/../gate-linux" "$here/../lib" "$nh/" 2>/dev/null; then
+    : >"$nh/lib/env-reset.sh"; check "$nh/test-gate-linux" >"$t/why" 2>&1 || true
+    grep -q "^test-gate-linux exited" "$t/why" && echo "ok   with an empty env-reset.sh a test stops, sentinel untouched" ||
+      { echo "FAIL with an empty env-reset.sh: $(head -1 "$t/why")"; fail=1; }
+  fi
 fi
 [[ "$mode" == --controls ]] && exit "$fail"
 if [[ "$mode" == --case ]]; then list="$2"; else list="$(cases)"; fi
