@@ -8,12 +8,37 @@ license.workspace = true
 publish.workspace = true
 repository.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "arc"
 path = "src/main.rs"
 
 [dependencies]
+# `arc build` runs the driver (M4/06b, D53).
+arc-build.workspace = true
+# `FakeEmbedder` until M5 (D33, D53 e).
+arc-embed.workspace = true
+# `FunctionBuildConfig` and `LlmPrimitivesConfig` for the build environment.
+arc-host = { workspace = true, features = ["llm"] }
 arc-llm.workspace = true
+# The default store directory: the state dir `StoreKey::user` and the D18 ledger use.
+dirs.workspace = true
+hex.workspace = true
+lexopt.workspace = true
+# Inputs are opened non-blocking (a FIFO without a writer is refused, not waited on).
+rustix.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+# `StoreKey::at`: the build tests' store key at an explicit path.
+arc-build = { workspace = true, features = ["test-support"] }
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 
 [lints]
 workspace = true

@@ -247,8 +247,8 @@ fn concurrent_reservations_respect_cap() {
     let e = estimate(&req);
     // Two that fit alone but not together: the second is refused while the first is held.
     let b = budget(2 * e.0 - 1);
-    let first = b.reserve(&req).unwrap();
-    match b.reserve(&req) {
+    let first = b.reserve(Role::Builder, &req).unwrap();
+    match b.reserve(Role::Builder, &req) {
         Err(CostCapError::OverCap {
             spent,
             in_flight,
@@ -268,7 +268,7 @@ fn concurrent_reservations_respect_cap() {
             .map(|_| {
                 s.spawn(|| {
                     start.wait();
-                    let r = b.reserve(&req);
+                    let r = b.reserve(Role::Builder, &req);
                     held.wait();
                     r.is_ok()
                 })
@@ -456,7 +456,7 @@ fn arithmetic_saturates() {
     let e = estimate(&req);
     let b = budget(arc_llm::budget::MONTHLY_CEILING.0);
     // A reply priced at the largest amount: spent reaches the top.
-    let mut r = b.reserve(&req).unwrap();
+    let mut r = b.reserve(Role::Builder, &req).unwrap();
     r.actual = Some(MicroUsd(u64::MAX));
     drop(r);
     assert_eq!(b.spent(), MicroUsd(u64::MAX));
@@ -468,7 +468,7 @@ fn arithmetic_saturates() {
     });
     assert_eq!(b.spent(), MicroUsd(u64::MAX), "saturated");
     // Every later call is refused: spent + estimate does not wrap under the cap.
-    match b.reserve(&req) {
+    match b.reserve(Role::Builder, &req) {
         Err(CostCapError::OverCap { spent, .. }) => assert_eq!(spent, MicroUsd(u64::MAX)),
         other => panic!("expected a refusal, got {other:?}"),
     }
@@ -476,11 +476,14 @@ fn arithmetic_saturates() {
 
     // Spent saturated while a reservation is in flight: `spent + reserved` does not wrap.
     let b = budget(arc_llm::budget::MONTHLY_CEILING.0);
-    let held = b.reserve(&req).unwrap();
-    let mut r = b.reserve(&req).unwrap();
+    let held = b.reserve(Role::Builder, &req).unwrap();
+    let mut r = b.reserve(Role::Builder, &req).unwrap();
     r.actual = Some(MicroUsd(u64::MAX));
     drop(r);
-    assert!(matches!(b.reserve(&req), Err(CostCapError::OverCap { .. })));
+    assert!(matches!(
+        b.reserve(Role::Builder, &req),
+        Err(CostCapError::OverCap { .. })
+    ));
     drop(held);
 }
 
@@ -505,4 +508,184 @@ fn primitive_meter_latches_a_refusal_until_taken() {
     assert_eq!(meter.budget.reserved(), estimate(&small));
     drop(ticket);
     assert_eq!(meter.budget.spent(), estimate(&small));
+}
+
+/// A budget with a large cost cap and `caps`.
+fn capped(caps: PipelineCaps) -> BuildBudget {
+    let mut c = cfg(10_000_000);
+    c.caps = caps;
+    BuildBudget::new(&c).unwrap()
+}
+
+fn reply(text: &str) -> MessagesResponse {
+    serde_json::from_str(&body(text, "end_turn")).unwrap()
+}
+
+fn sent(req: &MessagesRequest) -> u64 {
+    serde_json::to_vec(req).unwrap().len() as u64
+}
+
+#[track_caller]
+fn refused(r: Result<Reservation<'_>, CostCapError>) -> CapExceeded {
+    match r {
+        Err(CostCapError::Pipeline(c)) => c,
+        other => panic!("expected a pipeline cap refusal, got {other:?}"),
+    }
+}
+
+/// C1/C3: each role's calls count against its own cap; the refused call reserves nothing;
+/// the counter stays at the limit; the refusal latches (C4b: calls, builds, primitives).
+#[test]
+fn call_caps_count_per_role_and_latch() {
+    use arc_host::CallMeter as _;
+    let mut caps = PipelineCaps::default();
+    (
+        caps.max_builder_calls,
+        caps.max_judge_calls,
+        caps.max_target_calls,
+    ) = (2, 1, 1);
+    let b = Arc::new(capped(caps));
+    let req = request();
+    for role in [Role::Builder, Role::Builder, Role::Judge, Role::Target] {
+        b.reserve(role, &req).unwrap().settle(None);
+    }
+    let u = b.usage();
+    assert_eq!((u.builder_calls, u.judge_calls, u.target_calls), (2, 1, 1));
+    assert_eq!(u.prompt_bytes, 4 * sent(&req));
+    let spent = b.spent();
+    let refusal = refused(b.reserve(Role::Builder, &req));
+    assert_eq!(
+        refusal,
+        CapExceeded {
+            cap: Cap::BuilderCalls,
+            limit: 2,
+            used: 2
+        }
+    );
+    assert_eq!((b.reserved(), b.spent()), (MicroUsd::ZERO, spent));
+    assert_eq!(b.usage(), u, "nothing counted for the refused call");
+    // Latched: J, a build and a primitive call are refused with the same error.
+    assert_eq!(refused(b.reserve(Role::Judge, &req)), refusal);
+    assert_eq!(b.start_build(), Err(refusal));
+    let meter = PrimitiveMeter::new(Arc::clone(&b));
+    assert!(meter.reserve(&req).is_none());
+    assert!(matches!(meter.take_refusal(), Some(CostCapError::Pipeline(c)) if c == refusal));
+    // J's and T's own caps.
+    let b = capped(caps);
+    b.reserve(Role::Judge, &req).unwrap();
+    assert_eq!(refused(b.reserve(Role::Judge, &req)).cap, Cap::JudgeCalls);
+    let b = capped(caps);
+    b.reserve(Role::Target, &req).unwrap();
+    let t = refused(b.reserve(Role::Target, &req));
+    assert_eq!((t.cap, t.limit, t.used), (Cap::TargetCalls, 1, 1));
+}
+
+/// C3: prompt bytes are the serialised request; exactly at the cap passes, one byte over is
+/// refused before anything is reserved.
+#[test]
+fn prompt_bytes_cap_is_inclusive() {
+    let req = request();
+    let mut caps = PipelineCaps::default();
+    caps.max_prompt_bytes = 2 * sent(&req);
+    let b = capped(caps);
+    b.reserve(Role::Builder, &req).unwrap();
+    b.reserve(Role::Judge, &req).unwrap();
+    assert_eq!(b.usage().prompt_bytes, caps.max_prompt_bytes);
+    let mut small = request();
+    small.messages = vec![Message::user("")];
+    let r = refused(b.reserve(Role::Target, &small));
+    assert_eq!(
+        (r.cap, r.limit, r.used),
+        (Cap::PromptBytes, 2 * sent(&req), 2 * sent(&req))
+    );
+    assert_eq!(b.usage().target_calls, 0);
+}
+
+/// C3: a reply that brings the response bytes over the cap is accepted and charged; the next
+/// call or build is refused. A total exactly at the cap is fine.
+#[test]
+fn response_bytes_over_the_cap_end_the_build_before_the_next_call() {
+    let req = request();
+    let one = serde_json::to_vec(&reply("ok").content).unwrap().len() as u64;
+    let mut caps = PipelineCaps::default();
+    caps.max_response_bytes = 2 * one;
+    let b = capped(caps);
+    for _ in 0..2 {
+        b.reserve(Role::Builder, &req)
+            .unwrap()
+            .settle(Some(&reply("ok")));
+    }
+    assert_eq!(b.usage().response_bytes, 2 * one);
+    let over = b.reserve(Role::Judge, &req).unwrap();
+    over.settle(Some(&reply("ok")));
+    assert_eq!(
+        b.spent(),
+        MicroUsd(3 * reply_cost().0),
+        "the crossing reply is charged"
+    );
+    let r = refused(b.reserve(Role::Builder, &req));
+    assert_eq!(
+        (r.cap, r.limit, r.used),
+        (Cap::ResponseBytes, 2 * one, 3 * one)
+    );
+    assert_eq!(b.start_build(), Err(r));
+}
+
+/// C3: when both a cap and the cost cap would refuse, the cap error is reported; C1: builds
+/// count against their own cap.
+#[test]
+fn cap_refusal_takes_precedence_and_builds_are_counted() {
+    let req = request();
+    let mut c = cfg(estimate(&req).0);
+    c.caps.max_builder_calls = 1;
+    c.caps.max_candidate_builds = 1;
+    let b = BuildBudget::new(&c).unwrap();
+    let held = b.reserve(Role::Builder, &req).unwrap();
+    // A second call fits neither the B cap nor the cost cap.
+    assert_eq!(
+        refused(b.reserve(Role::Builder, &req)).cap,
+        Cap::BuilderCalls
+    );
+    drop(held);
+    let b = BuildBudget::new(&c).unwrap();
+    assert_eq!(b.start_build(), Ok(()));
+    let r = b.start_build().unwrap_err();
+    assert_eq!((r.cap, r.limit, r.used), (Cap::CandidateBuilds, 1, 1));
+    assert_eq!(b.usage().candidate_builds, 1);
+}
+
+/// C4b: the driver's wall-time refusal closes the budget for every later call.
+#[test]
+fn a_closed_budget_refuses_everything() {
+    use arc_host::CallMeter as _;
+    let b = Arc::new(capped(PipelineCaps::default()));
+    let wall = CapExceeded {
+        cap: Cap::WallTime,
+        limit: 10,
+        used: 11,
+    };
+    b.close(wall);
+    let req = request();
+    assert_eq!(refused(b.reserve(Role::Target, &req)), wall);
+    assert_eq!(b.start_build(), Err(wall));
+    let meter = PrimitiveMeter::new(Arc::clone(&b));
+    assert!(meter.reserve(&req).is_none());
+    assert!(matches!(meter.take_refusal(), Some(CostCapError::Pipeline(c)) if c == wall));
+    assert_eq!(b.usage(), PipelineUsage::default());
+}
+
+/// D52 e: the builder's and judge's caps must be the budget's.
+#[test]
+fn caps_must_match_the_budget() {
+    let b = Arc::new(capped(PipelineCaps::default()));
+    let mut other = cfg(10_000_000);
+    other.caps.max_judge_calls = 7;
+    let client = Arc::new(LlmClient::fake(
+        RoleConfigs::defaults(),
+        Arc::new(FakeTransport::new()),
+    ));
+    let err = Builder::new(Arc::clone(&client), other.clone(), Arc::clone(&b)).unwrap_err();
+    assert_eq!(err, ConfigError::CapsMismatch);
+    let err = Judge::new(client, other, b).unwrap_err();
+    assert_eq!(err, ConfigError::CapsMismatch);
 }

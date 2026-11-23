@@ -39,3 +39,11 @@ fixtures for $0. The M2 budget guard enforces it.
 | M7 | Stretch | Compilation mode; T fine-tuning; Batch API for eval (50% off) | todo |
 
 Dependencies: M1 → M3 → M4 → M5 → M6. M2 runs in parallel with M1 (different crates).
+
+## Follow-ups
+Confirmed findings deferred out of a slice (`docs/ORCHESTRATION.md`, Slice cycle step 5). The
+manager adds a row when it approves the deferral; the milestone-end integration review schedules
+them. A sixth open row mid-milestone triggers a cleanup slice.
+
+| Finding | Source | Why deferred | Target |
+|---|---|---|---|

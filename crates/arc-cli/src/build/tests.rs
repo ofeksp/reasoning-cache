@@ -1,0 +1,625 @@
+//! `arc build`'s logic in process (D53): the client choice, the default store directory, the
+//! failure printer, and `--primitives` reaching the build (C8) on one scripted fake client that
+//! serves B, J, T and the primitives, as the CLI's one client does. Candidates are built for
+//! real, in the shared warm `target/guests-fn` directories of the other build tests.
+
+#![allow(clippy::unwrap_used, clippy::panic, clippy::too_many_lines)]
+
+use std::cell::RefCell;
+use std::os::unix::fs::PermissionsExt as _;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use arc_build::{RootFailReason, RootFailure, RootStage};
+use arc_llm::FakeTransport;
+use serde_json::{Value, json};
+
+use super::*;
+
+const ROOT_LM_RS: &str = include_str!("../../tests/data/root_lm.rs");
+const ROOT: &str =
+    "compute the total picked when the afternoon amount is a fraction of the morning amount";
+const MORNING: &str = "apples picked in the morning";
+const FRACTION: &str = "fraction picked in the afternoon relative to the morning";
+const TOTAL: &str = "total apples picked";
+const QUERY: &str = "Maya picks 24 apples in the morning and 0.5 times as many in the \
+                     afternoon. How many apples does she pick in total?";
+const TEMPLATE: &str = "Maya picks {{1}} apples in the morning and {{2}} times as many in the \
+                        afternoon. How many apples does she pick in total?";
+const TRANSCRIPT: &str = "In the afternoon she picks 24 * 0.5 = 12 apples. In total she picks \
+                          24 + 12 = 36 apples. The answer is 36.";
+const GOLDEN: &str = "36";
+const PASS: &str = r#"{"pass": true, "critiques": []}"#;
+const PRIMITIVE_REPLY: &str = "PRIMITIVE-REPLY-SENTINEL";
+
+fn private_tempdir() -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    builder.permissions(std::fs::Permissions::from_mode(0o700));
+    builder.tempdir().unwrap()
+}
+
+fn reply(text: &str) -> String {
+    json!({
+        "id": "msg_test", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+        "content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
+        "usage": {"input_tokens": 100, "output_tokens": 50},
+    })
+    .to_string()
+}
+
+/// Every reply of a one-function build of `source`, in the order the one client is asked: B's
+/// Phases 1–4 and source, J on the Phase 5 run, J on Stage 1, then T and J per Stage 2 round
+/// (3, the default); `primitive` before each run's J when the root calls `lm`.
+fn script(source: &str, primitive: Option<&str>) -> Vec<String> {
+    let param = |description: &str, value: Value, example: &str| {
+        json!({"description": description, "value": value, "format_example": example,
+               "valid_range": "a non-negative number"})
+    };
+    let mut replies = vec![
+        json!({"input": QUERY, "expected_output": GOLDEN}).to_string(),
+        json!({"operations": [{"id": "o1", "description": "add the morning and afternoon apples",
+                               "inputs": [MORNING, FRACTION], "children": [], "reusable": false}]})
+        .to_string(),
+        json!({"template": TEMPLATE,
+               "parameters": [param(MORNING, json!(24), "3"), param(FRACTION, json!(0.5), "0.5")]})
+        .to_string(),
+        json!({
+            "functions": [{"id": "total", "description": ROOT, "inputs": [MORNING, FRACTION],
+                           "outputs": [TOTAL], "calls": []}],
+            "order": ["total"], "root": "total",
+        })
+        .to_string(),
+        json!({ "source": source }).to_string(),
+    ];
+    let run = |replies: &mut Vec<String>| {
+        replies.extend(primitive.map(str::to_owned));
+        replies.push(PASS.to_owned());
+    };
+    run(&mut replies);
+    run(&mut replies);
+    for _ in 0..3 {
+        replies.push(json!({"parameters": {MORNING: 24, FRACTION: 0.5}}).to_string());
+        run(&mut replies);
+    }
+    replies
+}
+
+fn cargo_home() -> PathBuf {
+    std::env::var_os("CARGO_HOME")
+        .filter(|h| !h.is_empty())
+        .map_or_else(
+            || Path::new(&std::env::var_os("HOME").unwrap()).join(".cargo"),
+            PathBuf::from,
+        )
+}
+
+/// Shares the function-build directories of the other build tests, so dependencies stay warm.
+fn warm_build_config(store: &Path) -> FunctionBuildConfig {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut config = FunctionBuildConfig::new(store);
+    // Its own shared target (`target_per_source` off: warm after the first build), so the
+    // per-source sweep of the other tests' `target/guests-fn` never meets it.
+    config.target_dir = root.join("target/arc-cli-fn");
+    config.work_dir = root.join("target/guests-fn-work");
+    config.target_per_source = false;
+    config.registry_source = cargo_home();
+    config
+}
+
+fn build_args(primitives: bool) -> BuildArgs {
+    BuildArgs {
+        query: "q".into(),
+        transcript: "t".into(),
+        golden: "g".into(),
+        store: None,
+        replay: None,
+        primitives,
+    }
+}
+
+/// Runs `execute` with `args` on one fake scripted with `replies`; returns the fake, stdout and
+/// the result.
+async fn build_with(
+    args: &BuildArgs,
+    replies: &[String],
+) -> (Arc<FakeTransport>, String, Result<(), String>) {
+    let dir = private_tempdir();
+    let store = dir.path().join("store");
+    let fake = Arc::new(FakeTransport::new());
+    for r in replies {
+        fake.push_raw(reply(r));
+    }
+    let client = Arc::new(LlmClient::fake(RoleConfigs::defaults(), Arc::clone(&fake)));
+    let key = StoreKey::at(&dir.path().join("key/store.key")).unwrap();
+    let inputs = Inputs {
+        query: QUERY.to_owned(),
+        transcript: TRANSCRIPT.to_owned(),
+        golden: GOLDEN.to_owned(),
+    };
+    let mut out = Vec::new();
+    let result = execute(
+        args,
+        &inputs,
+        &store,
+        client,
+        key,
+        warm_build_config(&store),
+        &mut out,
+    )
+    .await;
+    (fake, String::from_utf8(out).unwrap(), result)
+}
+
+fn requests_text(fake: &FakeTransport) -> Vec<String> {
+    let requests = fake.requests();
+    requests
+        .iter()
+        .map(|r| serde_json::to_string(r).unwrap())
+        .collect()
+}
+
+/// C8: with `--primitives` the root's `lm` call gets the scripted reply through the build's one
+/// client (each run consumes one, the build succeeds and J sees the reply); without it the same
+/// call returns `unsupported` and no primitive request is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn c8_primitives_reach_the_build_only_with_the_flag() {
+    let with = script(ROOT_LM_RS, Some(PRIMITIVE_REPLY));
+    let (fake, out, result) = build_with(&build_args(true), &with).await;
+    result.unwrap_or_else(|e| panic!("build with --primitives failed: {e}"));
+    assert_eq!(fake.calls(), with.len(), "every scripted reply is consumed");
+    let texts = requests_text(&fake);
+    assert_eq!(
+        texts.iter().filter(|t| t.contains("say yes")).count(),
+        5,
+        "one lm call per run"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains(PRIMITIVE_REPLY)),
+        "J sees the primitive's reply"
+    );
+    assert!(!texts.iter().any(|t| t.contains("Unsupported")));
+    assert!(out.contains(&format!("function: {ROOT}")), "{out}");
+
+    let without = script(ROOT_LM_RS, None);
+    let (fake, _, result) = build_with(&build_args(false), &without).await;
+    result.unwrap_or_else(|e| panic!("build without --primitives failed: {e}"));
+    assert_eq!(fake.calls(), without.len());
+    let texts = requests_text(&fake);
+    assert!(
+        !texts.iter().any(|t| t.contains("say yes")),
+        "no primitive request"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("Unsupported")),
+        "the run saw `unsupported`"
+    );
+}
+
+/// The replay path never constructs the paid client nor reads the live gate (C4, D53 b).
+#[test]
+fn replay_never_reads_the_live_gate() {
+    let dir = private_tempdir();
+    let asked = RefCell::new(Vec::new());
+    let lookup = |k: &str| {
+        asked.borrow_mut().push(k.to_owned());
+        None
+    };
+    let client = client(Some(dir.path()), &lookup).unwrap();
+    assert!(!client.is_paid());
+    let asked = asked.borrow();
+    for live in ["ARC_LIVE", "ANTHROPIC_API_KEY", "ARC_BUDGET_USD"] {
+        assert!(!asked.iter().any(|k| k == live), "{live} read: {asked:?}");
+    }
+}
+
+/// Without `--replay` and without `ARC_LIVE=1`, the live gate refuses (C2): the lookup returns
+/// nothing, so nothing could be sent.
+#[test]
+fn without_replay_the_live_gate_refuses() {
+    let e = client(None, &|_| None).unwrap_err();
+    for needed in [
+        "ARC_LIVE=1",
+        "ANTHROPIC_API_KEY",
+        "ARC_BUDGET_USD",
+        "--replay",
+    ] {
+        assert!(e.contains(needed), "{e}");
+    }
+}
+
+/// C6: the default store depends only on the query bytes.
+#[test]
+fn the_default_store_depends_only_on_the_query() {
+    let base = Path::new("/base");
+    let digest = hex::encode(Sha256::digest(b"query one"));
+    assert_eq!(
+        default_store_dir(base, "query one"),
+        base.join(format!("reasoning-cache/caches/{}", &digest[..16]))
+    );
+    assert_eq!(
+        default_store_dir(base, "query one"),
+        default_store_dir(base, "query one")
+    );
+    assert_ne!(
+        default_store_dir(base, "query one"),
+        default_store_dir(base, "query one ")
+    );
+}
+
+/// E1: model-written failure text, keys and paths printed by the failure printer are escaped and
+/// cut; a refused store says how to proceed.
+#[test]
+fn the_failure_printer_escapes_and_cuts() {
+    let evil = "bad\u{1b}[31m\u{9b}\u{7f}\u{202e}\u{2028}x";
+    let escaped = "bad\\u{1b}[31m\\u{9b}\\u{7f}\\u{202e}\\u{2028}x";
+    let failure = BuildFailure {
+        error: BuildError::RootFailed {
+            failure: Box::new(RootFailure {
+                stage: RootStage::Correctness,
+                reason: RootFailReason::JudgeFailed {
+                    member: 0,
+                    critiques: vec![evil.to_owned(), "y".repeat(1000)],
+                },
+                extracted: None,
+            }),
+            attempts: 1,
+        },
+        attempts: 1,
+        spent: MicroUsd(1),
+        usage: arc_build::PipelineUsage::default(),
+    };
+    let text = failure_text(&failure);
+    assert!(text.contains(escaped), "{text}");
+    assert!(text.contains(arc_build::CUT_MARKER), "{text}");
+    assert!(
+        !text.chars().any(|c| c.is_control() && c != '\n'),
+        "{text:?}"
+    );
+    assert!(!text.contains('\u{202e}') && !text.contains('\u{2028}'));
+
+    let dir = PathBuf::from(format!("/tmp/{evil}"));
+    let failure = BuildFailure {
+        error: BuildError::ManifestExists { dir },
+        attempts: 0,
+        spent: MicroUsd::ZERO,
+        usage: arc_build::PipelineUsage::default(),
+    };
+    let text = failure_text(&failure);
+    assert!(text.contains("--store"), "{text}");
+    assert!(text.contains(&format!("remove /tmp/{escaped}")), "{text}");
+    assert!(
+        !text.chars().any(|c| c.is_control() && c != '\n'),
+        "{text:?}"
+    );
+}
+
+/// The reason behind the live gate's refusal is printed, not only the CLI's hint.
+#[test]
+fn the_live_gate_refusal_keeps_its_reason() {
+    let e = client(None, &|_| None).unwrap_err();
+    assert!(
+        e.contains("ARC_LIVE=1 is required for paid API calls"),
+        "{e}"
+    );
+}
+
+/// The "how to run live" hint is only for the gate and the variables it names; any other setup
+/// error is printed as itself, escaped, with its causes.
+#[test]
+fn the_live_hint_is_only_for_the_missing_gate_variables() {
+    const HINT: &str = "live runs need ARC_LIVE=1, ANTHROPIC_API_KEY and ARC_BUDGET_USD";
+    for e in [
+        LlmError::Setup(SetupError::NotLive),
+        LlmError::Setup(SetupError::MissingKey),
+        LlmError::Budget(BudgetError::NoRunCap),
+    ] {
+        let text = live_setup_error(&e);
+        assert!(text.starts_with(HINT), "{text}");
+        assert!(text.ends_with(&e.to_string()), "{text}");
+    }
+    let e = LlmError::Setup(SetupError::BadTimeout {
+        value: "x\u{1b}".to_owned(),
+    });
+    assert_eq!(
+        live_setup_error(&e),
+        // `{value:?}` escapes the control character; `display_safe` then escapes its `\`.
+        "live client: ARC_HTTP_TIMEOUT_SECS=\"x\\\\u{1b}\": expected whole seconds > 0"
+    );
+    let e = LlmError::Setup(SetupError::Recorder(
+        arc_llm::replay::RecordError::NoSecrets,
+    ));
+    assert_eq!(
+        live_setup_error(&e),
+        "live client: cannot record fixtures: recording needs at least one secret (the API \
+         key), and none may be empty"
+    );
+}
+
+/// D53 b / D43: the CLI's build environment keeps the default builder config (the $10
+/// per-build cap), with and without primitives.
+#[test]
+fn build_env_keeps_the_default_build_cap() {
+    let dir = private_tempdir();
+    let client = Arc::new(LlmClient::replay(RoleConfigs::defaults(), dir.path()));
+    for primitives in [false, true] {
+        let env = build_env(
+            Arc::clone(&client),
+            FunctionBuildConfig::new(dir.path()),
+            primitives,
+        )
+        .unwrap();
+        assert_eq!(env.builder, BuilderConfig::default());
+        assert_eq!(env.primitives.is_some(), primitives);
+    }
+}
+
+/// D53 d: a refused `Locked` store says to wait or pass another store.
+#[test]
+fn a_locked_store_says_how_to_proceed() {
+    let failure = BuildFailure {
+        error: BuildError::Locked {
+            dir: "/tmp/s".into(),
+        },
+        attempts: 0,
+        spent: MicroUsd::ZERO,
+        usage: arc_build::PipelineUsage::default(),
+    };
+    let text = failure_text(&failure);
+    assert!(
+        text.ends_with(
+            "\nanother build is using this store: wait for it to finish, or pass another \
+             --store DIR"
+        ),
+        "{text}"
+    );
+}
+
+/// D53 f / E1: the success lines escape the store path, the entry keys and the descriptions,
+/// and cut long values.
+#[test]
+fn the_success_printer_escapes_and_cuts() {
+    let evil = "a\\b\u{1b}[31m\u{9b}\u{2028}";
+    let escaped = display_safe(evil);
+    assert!(escaped.contains("\\u{1b}"), "{escaped}");
+    let long = "z".repeat(1000);
+    let mut out = Vec::new();
+    write_outcome_lines(
+        &PathBuf::from(format!("/s/{evil}")),
+        &[format!("k{evil}"), long.clone()],
+        &[format!("f{evil}")],
+        2,
+        MicroUsd(18_200),
+        &mut out,
+    )
+    .unwrap();
+    let out = String::from_utf8(out).unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "cache built (paper §2.2.1)");
+    assert_eq!(lines[1], format!("store: /s/{escaped}"));
+    assert_eq!(lines[2], format!("entry key: k{escaped}"));
+    assert!(
+        lines[3].starts_with("entry key: zzz") && lines[3].ends_with(arc_build::CUT_MARKER),
+        "{}",
+        lines[3]
+    );
+    assert!(lines[3].len() < long.len());
+    assert_eq!(lines[4], format!("function: f{escaped}"));
+    assert_eq!(lines[5], "attempts: 2");
+    assert_eq!(lines[6], "spent: $0.018200 (bundled prices)");
+    assert!(
+        !out.chars()
+            .any(|c| (c.is_control() && c != '\n') || c == '\u{2028}')
+    );
+}
+
+/// A store path with a control character (U+001F splits `CARGO_ENCODED_RUSTFLAGS`) is refused,
+/// escaped; a relative path is checked against the working directory.
+#[test]
+fn a_store_path_with_a_control_character_is_refused() {
+    for evil in ["s\u{1f}t", "s\u{1b}t", "s\u{7f}t", "s\u{85}t", "s\nt"] {
+        let e = check_store_path(&PathBuf::from(format!("/tmp/{evil}"))).unwrap_err();
+        assert!(e.contains("contains a control character"), "{e}");
+        assert!(!e.chars().any(char::is_control), "{e:?}");
+        assert!(e.contains(&format!("/tmp/{}", display_safe(evil))), "{e}");
+    }
+    check_store_path(Path::new("/tmp/s\u{2028}t")).unwrap();
+    check_store_path(Path::new("relative/store")).unwrap();
+    let e = check_store_path(Path::new("rel\u{1f}")).unwrap_err();
+    assert!(e.contains("store directory /"), "absolute: {e}");
+}
+
+/// Ending the run: a client still shared after the build is an internal error, not a panic; a
+/// free client ends with nothing to report.
+#[tokio::test(flavor = "multi_thread")]
+async fn finishing_needs_the_only_handle_of_the_client() {
+    let dir = private_tempdir();
+    let client = Arc::new(LlmClient::replay(RoleConfigs::defaults(), dir.path()));
+    let held = Arc::clone(&client);
+    let e = finish(client).await.unwrap_err();
+    assert!(
+        e.starts_with("internal error: the model client is still in use"),
+        "{e}"
+    );
+    finish(held).await.unwrap();
+}
+
+/// A recording error after the build: the cache was saved but the recording is incomplete
+/// (or, after a failed build, both are reported), escaped.
+#[test]
+fn an_incomplete_recording_is_reported_after_the_build() {
+    let e = LlmError::Record {
+        errors: vec![arc_llm::replay::RecordError::Io {
+            key: "k1".to_owned(),
+            message: "disk full\u{1b}".to_owned(),
+        }],
+        report: None,
+    };
+    let error = finish_error(&e);
+    assert_eq!(
+        error,
+        "the recording is incomplete: 1 fixture(s) not recorded: fixture k1: disk full\\u{1b}"
+    );
+    assert_eq!(
+        unfinished(Ok(Path::new("/s\u{1b}")), &error),
+        format!("the cache was saved in /s\\u{{1b}}, but {error}")
+    );
+    assert_eq!(
+        unfinished(Err("build: failed"), &error),
+        format!("build: failed\nalso: {error}")
+    );
+    let other = finish_error(&LlmError::Setup(SetupError::NoRuntime));
+    assert!(other.starts_with("ending the run failed: "), "{other}");
+}
+
+/// `execute` ends the client after the build: with a second handle held, it reports that the
+/// run could not be ended (here after a build that fails on its first, unscripted call).
+#[tokio::test(flavor = "multi_thread")]
+async fn execute_ends_the_client_after_the_build() {
+    let dir = private_tempdir();
+    let store = dir.path().join("store");
+    let fake = Arc::new(FakeTransport::new());
+    let client = Arc::new(LlmClient::fake(RoleConfigs::defaults(), fake));
+    let held = Arc::clone(&client);
+    let key = StoreKey::at(&dir.path().join("key/store.key")).unwrap();
+    let inputs = Inputs {
+        query: QUERY.to_owned(),
+        transcript: TRANSCRIPT.to_owned(),
+        golden: GOLDEN.to_owned(),
+    };
+    let mut out = Vec::new();
+    let e = execute(
+        &build_args(false),
+        &inputs,
+        &store,
+        client,
+        key,
+        warm_build_config(&store),
+        &mut out,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        e.contains("\nalso: internal error: the model client is still in use"),
+        "{e}"
+    );
+    drop(held);
+}
+
+/// A drop flag: set when the build future is dropped.
+struct Dropped(Arc<AtomicBool>);
+
+impl Drop for Dropped {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+fn pending_build(flag: &Arc<AtomicBool>) -> impl Future<Output = Result<(), String>> + use<> {
+    let guard = Dropped(Arc::clone(flag));
+    async move {
+        let _guard = guard;
+        std::future::pending::<()>().await;
+        Ok(())
+    }
+}
+
+/// A stop drops the running build and returns the signal; a stop that is ready wins over a
+/// build that is also done; without a stop the build's own result is returned. The real
+/// signals are tested through the binary (`e2e_build_cli`), so this process never installs the
+/// exit-on-second-signal handler.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_drops_the_build_and_returns_the_signal() {
+    let flag = Arc::new(AtomicBool::new(false));
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        until_stopped(pending_build(&flag), async { "SIGINT" }),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the stop did not end the build"));
+    assert_eq!(result, Err("SIGINT"));
+    assert!(flag.load(Ordering::SeqCst), "not dropped");
+    let both = until_stopped(async { Ok(()) }, async { "SIGTERM" }).await;
+    assert_eq!(both, Err("SIGTERM"));
+    let result = until_stopped(async { Err("own".to_owned()) }, std::future::pending()).await;
+    assert_eq!(result, Ok(Err("own".to_owned())));
+}
+
+/// After an interrupt the store is looked at once the runtime has drained: a manifest the
+/// build saved means the cache was saved (D46 e); none, or one that was there before, means the
+/// build was stopped. Either way the exit code is 130.
+#[test]
+fn an_interrupt_reports_what_is_on_disk() {
+    let dir = private_tempdir();
+    let store = dir.path().join("s\u{1b}");
+    std::fs::create_dir(&store).unwrap();
+    let stopped = interrupted("SIGINT", &store, false);
+    assert_eq!(
+        stopped,
+        RunError {
+            message: "interrupted (SIGINT); the build was stopped and its new components \
+                      removed"
+                .to_owned(),
+            code: 130,
+        }
+    );
+    std::fs::write(store.join(MANIFEST_FILE), "{}").unwrap();
+    let saved = interrupted("SIGTERM", &store, false);
+    assert_eq!(saved.code, 130);
+    assert_eq!(
+        saved.message,
+        format!(
+            "interrupted (SIGTERM) after the cache was saved in {}",
+            display_safe(&store.display().to_string())
+        )
+    );
+    assert!(!saved.message.contains('\u{1b}'));
+    assert_eq!(interrupted("SIGINT", &store, true), stopped);
+}
+
+/// A symlinked ancestor whose target holds a control character is refused too: arc-host builds
+/// under the canonical path.
+#[test]
+fn a_store_behind_a_symlink_to_a_control_character_is_refused() {
+    let dir = private_tempdir();
+    let target = dir.path().join("a\u{1f}b");
+    std::fs::create_dir(&target).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    for store in [link.join("s"), link.join("s/t"), link.clone()] {
+        let e = check_store_path(&store).unwrap_err();
+        assert!(
+            e.starts_with("store directory (resolved) ")
+                && e.contains("a\\u{1f}b")
+                && e.contains("contains a control character"),
+            "{e}"
+        );
+    }
+    let plain = dir.path().join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    std::os::unix::fs::symlink(&plain, dir.path().join("ok")).unwrap();
+    check_store_path(&dir.path().join("ok/s/t")).unwrap();
+}
+
+/// Security L4: nothing after a missing component is resolved, so `missing/../link/store` would
+/// pass the check and the driver would create the store inside `link`'s target. Any `..`
+/// component is refused, escaped, before anything is created.
+#[test]
+fn a_store_path_with_a_parent_component_is_refused() {
+    let dir = private_tempdir();
+    let target = dir.path().join("x\u{1f}y");
+    std::fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&target, dir.path().join("link")).unwrap();
+    let store = dir.path().join("missing/../link/store2");
+    let e = check_store_path(&store).unwrap_err();
+    assert!(
+        e.starts_with("store directory ") && e.contains("missing/../link/store2"),
+        "{e}"
+    );
+    assert!(
+        e.contains("`..`") && e.contains("pass another --store DIR"),
+        "{e}"
+    );
+    assert!(!dir.path().join("missing").exists());
+    let e = check_store_path(Path::new("a\u{1b}/../s")).unwrap_err();
+    assert!(e.contains("a\\u{1b}/../s") && !e.contains('\u{1b}'), "{e}");
+}

@@ -120,6 +120,13 @@ run_test() {
   step "doctests"; cargo test --workspace --all-features --locked --doc
   # Without features: `arc-host` must not export its test-support fakes (D26).
   step "doctests (arc-host, no features)"; cargo test -p arc-host --locked --doc
+  # Orchestration scripts and hooks, against fakes (no network, no gh, no models).
+  local t
+  for t in scripts/tests/*.test.sh .claude/hooks/*.test.sh; do
+    [[ -f "$t" ]] || continue # a pattern that matched nothing (e.g. a test repo with no tests)
+    # Unset the GIT_DIR family a git hook exports, so tests never touch this repository.
+    step "script test: $t"; (unset $(git rev-parse --local-env-vars); "$t") >/dev/null || { echo "FAILED: $t (run it for details)" >&2; return 1; }
+  done
 }
 
 run_full() {

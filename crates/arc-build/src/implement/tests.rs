@@ -1,5 +1,5 @@
 // `BuilderConfig` is `#[non_exhaustive]`; tests set fields on defaults.
-#![allow(clippy::field_reassign_with_default)]
+#![allow(clippy::field_reassign_with_default, clippy::many_single_char_names)]
 
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -887,8 +887,10 @@ async fn forbidden_import_is_feedback() {
     assert!(fb[0].1.contains("forbidden import: wasi:"), "{fb:?}");
 }
 
+/// E1: a build timeout the known-good probe hits too (the environment cannot build anything
+/// in time) is a host fault, not a paid iteration for B.
 #[tokio::test]
-async fn build_timeout_is_feedback() {
+async fn build_timeout_in_a_slow_environment_is_a_host_fault() {
     let mut env = env();
     env.build_fn = build_component;
     let mut build = build_config();
@@ -896,10 +898,24 @@ async fn build_timeout_is_feedback() {
     env.build = Arc::new(build);
     let source = format!("// TIMEOUT-TEST\n{ADD_RS}");
     let reply = helper_reply(&source, &json!(3), &json!(4));
-    let (r, _) = implement("add", &[&reply], cfg(1, 0), &env).await;
-    let fb = exhausted(r, 1);
-    assert_eq!(stages(&fb), [Stage::Build], "{fb:?}");
-    assert!(fb[0].message.contains("timed out"), "{fb:?}");
+    let (r, reqs) = implement("add", &[&reply, &reply], cfg(5, 0), &env).await;
+    assert_eq!(reqs.len(), 1);
+    match r {
+        Err(ImplementError::Host {
+            source: HostFault::Environment { candidate, probe },
+            ..
+        }) => {
+            assert!(
+                matches!(*candidate, HostError::BuildTimeout { .. }),
+                "{candidate:?}"
+            );
+            assert!(
+                matches!(*probe, HostError::BuildTimeout { .. }),
+                "{probe:?}"
+            );
+        }
+        other => panic!("expected an environment fault, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -1131,6 +1147,11 @@ fn classification_is_by_type() {
         ExecError::Timeout,
         ExecError::ResourceLimit("memory"),
         ExecError::Trap("x".into()),
+        ExecError::EntryPayload {
+            limit: "max_json_bytes",
+            size: 2,
+            max: 1,
+        },
     ] {
         assert_eq!(run_feedback(e).unwrap().stage, Stage::Run);
     }
@@ -1141,8 +1162,60 @@ fn classification_is_by_type() {
         ExecError::NotFound("x".into()),
         ExecError::RegistryThreshold,
         ExecError::DescriptionTooLong { len: 2, max: 1 },
+        ExecError::EmbeddingMemory {
+            dim: 2,
+            max_embed_calls: 2,
+            bytes: 16,
+            max: 1,
+        },
     ] {
         assert!(matches!(run_feedback(e), Err(HostFault::Exec(_))));
+    }
+}
+
+/// P1: a helper `test_inputs` value over the host's entry-payload limits (`ExecError::
+/// EntryPayload`, D51) goes back to B as `run` feedback and the next candidate is requested.
+#[tokio::test]
+async fn an_oversized_test_input_is_run_feedback() {
+    let mut host = HostConfig::default();
+    host.max_json_bytes = 256;
+    let env = env_with(&host, &host, &[]);
+    let big = helper_reply(ADD_RS, &json!("9".repeat(400)), &json!(4));
+    let (r, reqs) = implement("add", &[&big, &add_reply()], cfg(5, 0), &env).await;
+    assert_eq!(r.unwrap().iterations, 2);
+    assert_eq!(reqs.len(), 2, "the next candidate was asked for");
+    let fb = feedback_of(&reqs[1]);
+    assert_eq!(fb.len(), 1, "{fb:?}");
+    assert_eq!(fb[0].0, "run", "{fb:?}");
+    assert!(fb[0].1.contains("max_json_bytes"), "{fb:?}");
+}
+
+/// P1 (round 2): the root runs with the Phase 3 values, which no candidate can change: over
+/// the entry-payload limits they end the loop at once (`Exhausted` after one candidate, so the
+/// driver's retry re-plans), never feedback for another B call.
+#[tokio::test]
+async fn the_roots_oversized_phase_3_values_end_the_loop_at_once() {
+    let mut host = HostConfig::default();
+    host.max_json_bytes = 16;
+    let callees = [(MULTIPLY_DESC, MULTIPLY_RS), (ADD_DESC, ADD_RS)];
+    let env = env_with(&host, &host, &callees);
+    let reply = json!({"source": ENTRY_RS}).to_string();
+    let (r, reqs) = implement("total", &[&reply, &reply], cfg(5, 0), &env).await;
+    assert_eq!(reqs.len(), 1, "no further B call");
+    match r {
+        Err(ImplementError::Exhausted {
+            function,
+            iterations,
+            feedback,
+        }) => {
+            assert_eq!((function.as_str(), iterations), ("total", 1));
+            assert_eq!(stages(&feedback), [Stage::Run], "{feedback:?}");
+            assert!(
+                feedback[0].message.contains("max_json_bytes"),
+                "{feedback:?}"
+            );
+        }
+        other => panic!("expected Exhausted at once, got {other:?}"),
     }
 }
 
@@ -2975,4 +3048,303 @@ async fn compiles_returned_bytes_and_records_their_digest() {
         std::fs::read(&candidate.component).unwrap(),
         b"REPLACED-NOT-WASM"
     );
+}
+
+/// A toolchain that passes `Toolchain::from_parts` (it reports the pinned version) but whose
+/// `cargo` fails every build, printing `ENV-BROKEN-SENTINEL`: `/bin/sh` scripts only.
+fn broken_toolchain(dir: &Path) -> arc_host::Toolchain {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    let real = build_config();
+    let out = std::process::Command::new(real.toolchain().unwrap().rustc())
+        .arg("-vV")
+        .output()
+        .unwrap();
+    let info = String::from_utf8(out.stdout).unwrap();
+    let release = info
+        .lines()
+        .find_map(|l| l.strip_prefix("release: "))
+        .unwrap();
+    let file = |path: &Path, body: &str, mode: u32| {
+        let mut parent = std::fs::DirBuilder::new();
+        parent.recursive(true).mode(0o700);
+        parent.create(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let sys = dir.join("sysroot");
+    let cargo = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"-V\" ]; then echo \"cargo {release} (fake)\"; exit 0; fi\n\
+         echo ENV-BROKEN-SENTINEL >&2\nexit 101\n"
+    );
+    file(&sys.join("bin/cargo"), &cargo, 0o700);
+    let rustc = format!(
+        "#!/bin/sh\necho \"rustc {release} (fake)\"\necho \"release: {release}\"\n\
+         echo \"host: fake-host\"\n"
+    );
+    file(&sys.join("bin/rustc"), &rustc, 0o700);
+    file(
+        &sys.join("lib/rustlib/wasm32-wasip2/lib/libstd-fake.rlib"),
+        "",
+        0o600,
+    );
+    let linker = sys.join("lib/rustlib/fake-host/bin/wasm-component-ld");
+    file(&linker, "#!/bin/sh\nexit 1\n", 0o700);
+    file(&dir.join("cc/cc"), "#!/bin/sh\nexit 1\n", 0o700);
+    arc_host::Toolchain::from_parts(&sys, &dir.join("cc")).unwrap()
+}
+
+/// E1: in a build environment where every build fails, the first failed candidate ends the
+/// loop as a host fault after one B call; the failure text reaches no B request.
+#[tokio::test]
+async fn a_broken_environment_is_a_host_fault() {
+    let dir = private_tempdir();
+    let mut env = env();
+    env.build_fn = build_component;
+    let mut build =
+        FunctionBuildConfig::with_toolchain(env.cache.path(), broken_toolchain(dir.path()));
+    build.work_dir = dir.path().join("work");
+    build.target_dir = dir.path().join("target");
+    build.registry_source = cargo_home();
+    env.build = Arc::new(build);
+    let (r, reqs) = implement("add", &[&add_reply(), &add_reply()], cfg(5, 2), &env).await;
+    assert_eq!(reqs.len(), 1, "no further B call");
+    match r {
+        Err(ImplementError::Host {
+            function,
+            source: HostFault::Environment { candidate, probe },
+        }) => {
+            assert_eq!(function, "add");
+            let (candidate, probe) = (candidate.to_string(), probe.to_string());
+            assert!(candidate.contains("ENV-BROKEN-SENTINEL"), "{candidate}");
+            assert!(probe.contains("ENV-BROKEN-SENTINEL"), "{probe}");
+        }
+        other => panic!("expected an environment fault, got {other:?}"),
+    }
+    for req in &reqs {
+        let sent = serde_json::to_string(req).unwrap();
+        assert!(!sent.contains("ENV-BROKEN-SENTINEL"));
+    }
+    // Nothing of the failed build or the probe is left in the cache directory.
+    assert_eq!(std::fs::read_dir(env.cache.path()).unwrap().count(), 0);
+}
+
+/// One probe build `flaky_build` saw.
+#[derive(Debug, Clone)]
+struct ProbeSeen {
+    /// Its output directory.
+    dir: PathBuf,
+    /// The output directory's permission bits.
+    mode: u32,
+    /// Whether it got a fresh per-source target.
+    fresh: bool,
+}
+
+/// The probes `flaky_build` saw, by fixture tag (see [`flaky_env`]), so tests sharing one
+/// process never see each other's probes.
+static PROBES: std::sync::Mutex<Vec<(u64, ProbeSeen)>> = std::sync::Mutex::new(Vec::new());
+
+/// An environment built with `flaky_build`, tagged `tag`: the tag is subtracted from the
+/// build config's `max_wasm_bytes` (no test component is near the limit), which every probe
+/// carries into `flaky_build`.
+fn flaky_env(tag: u64) -> Env {
+    let mut env = env();
+    env.build_fn = flaky_build;
+    let mut build = FunctionBuildConfig::clone(&env.build);
+    build.max_wasm_bytes -= tag;
+    env.build = Arc::new(build);
+    env
+}
+
+/// The probes the fixture tagged `tag` saw.
+fn probes_seen(tag: u64, env: &Env) -> Vec<ProbeSeen> {
+    let max = env.build.max_wasm_bytes;
+    assert_eq!(build_config().max_wasm_bytes - max, tag);
+    let seen = PROBES.lock().unwrap();
+    (seen.iter())
+        .filter(|(t, _)| *t == max)
+        .map(|(_, p)| p.clone())
+        .collect()
+}
+
+/// The source gate first (as the real build); then fails sources marked `// FLAKY` as a
+/// compile error would, `RT-BIG` as too large and `RT-SLOW` as timed out; builds the rest
+/// (the probe included, recording it) with [`memo_build`].
+fn flaky_build(
+    source: &str,
+    gate: &SourceGate,
+    cache: &Path,
+    config: &FunctionBuildConfig,
+) -> Result<BuiltComponent, HostError> {
+    use std::os::unix::fs::PermissionsExt as _;
+    gate.check(source).map_err(HostError::SourceRejected)?;
+    if source == PROBE_RS {
+        let mode = std::fs::metadata(cache).unwrap().permissions().mode() & 0o777;
+        let seen = ProbeSeen {
+            dir: cache.to_owned(),
+            mode,
+            fresh: config.target_per_source,
+        };
+        PROBES.lock().unwrap().push((config.max_wasm_bytes, seen));
+    } else if source.contains("// FLAKY") {
+        return Err(HostError::GuestBuild("FLAKY-COMPILE-ERROR".into()));
+    } else if source.contains("RT-BIG") {
+        return Err(HostError::BuildOutputTooLarge {
+            what: "component",
+            size: 2,
+            max: 1,
+        });
+    } else if source.contains("RT-SLOW") {
+        return Err(HostError::BuildTimeout {
+            after: Duration::from_secs(1),
+            group_killed: true,
+        });
+    }
+    memo_build(source, gate, cache, config)
+}
+
+/// E1/E2, Bounds: with a working environment a failed build is still feedback, verbatim;
+/// exactly one probe per failed candidate build (none for a gate rejection), each in its own
+/// private (`0700`) directory with a fresh target, none left behind and none in the cache
+/// directory.
+#[tokio::test]
+async fn a_failed_build_in_a_working_environment_is_feedback_and_probed_once() {
+    assert_eq!(SourceGate::default().check(PROBE_RS), Ok(()));
+    let env = flaky_env(1);
+    let flaky = helper_reply(&format!("// FLAKY\n{ADD_RS}"), &json!(3), &json!(4));
+    let gated = helper_reply(&format!("{HASHMAP_ADD}{ADD_RS}"), &json!(3), &json!(4));
+    let replies = [&flaky, &gated, &flaky, &add_reply()];
+    let replies: Vec<&str> = replies.iter().map(|s| s.as_str()).collect();
+    let (r, reqs) = implement("add", &replies, cfg(5, 0), &env).await;
+    assert_eq!(r.unwrap().iterations, 4);
+    for i in [1, 3] {
+        let fb = feedback_of(&reqs[i]);
+        assert_eq!(fb.len(), 1, "{fb:?}");
+        assert_eq!(fb[0].0, "build");
+        assert!(fb[0].1.contains("FLAKY-COMPILE-ERROR"), "{fb:?}");
+    }
+    let probes = probes_seen(1, &env);
+    assert_eq!(probes.len(), 2, "one probe per failed build: {probes:?}");
+    assert_ne!(probes[0].dir, probes[1].dir);
+    for p in &probes {
+        assert!(!p.dir.exists(), "probe output left at {:?}", p.dir);
+        assert!(!p.dir.starts_with(env.cache.path()));
+        assert_eq!(p.mode, 0o700, "{p:?}");
+        assert!(p.fresh, "{p:?}");
+    }
+    let probe_file = wasm_path(env.cache.path(), PROBE_RS);
+    assert!(!probe_file.exists());
+}
+
+/// E1 (reviewer-tests m1): `BuildOutputTooLarge` is feedback without a probe; a timeout in a
+/// working environment is feedback after exactly one probe; the probe gets a fresh target
+/// even when the candidates share one (`target_per_source` off).
+#[tokio::test]
+async fn probe_set_and_fresh_target() {
+    let mut env = flaky_env(3);
+    let mut build = FunctionBuildConfig::clone(&env.build);
+    build.target_per_source = false;
+    env.build = Arc::new(build);
+    let big = helper_reply(&format!("// RT-BIG\n{ADD_RS}"), &json!(3), &json!(4));
+    let slow = helper_reply(&format!("// RT-SLOW\n{ADD_RS}"), &json!(3), &json!(4));
+    let ok = add_reply();
+    let replies: Vec<&str> = vec![big.as_str(), slow.as_str(), ok.as_str()];
+    let (r, reqs) = implement("add", &replies, cfg(5, 0), &env).await;
+    assert_eq!(r.unwrap().iterations, 3);
+    let fb = feedback_of(&reqs[1]);
+    assert_eq!(fb[0].0, "build", "{fb:?}");
+    let fb = feedback_of(&reqs[2]);
+    assert_eq!(fb[0].0, "build", "{fb:?}");
+    assert!(fb[0].1.contains("timed out"), "{fb:?}");
+    let probes = probes_seen(3, &env);
+    assert_eq!(
+        probes.len(),
+        1,
+        "one probe, for the timeout only: {probes:?}"
+    );
+    assert!(probes[0].fresh);
+}
+
+/// E1b (rust M1, Codex m1, security n2): the probe is trusted host source, built with the
+/// default D30 gate: a caller's stricter gate that rejects it (here forbidding `narrate`)
+/// does not turn a candidate's compile error into a broken environment.
+#[tokio::test]
+async fn the_probe_ignores_a_stricter_caller_gate() {
+    let strict = SourceGate::default().with_forbidden("narrate");
+    assert!(strict.check(PROBE_RS).is_err());
+    let candidate = "// FLAKY\npub fn run() -> Result<(), String> {\n    Ok(())\n}\n";
+    assert_eq!(strict.check(candidate), Ok(()));
+    let mut env = flaky_env(4);
+    env.gate = Arc::new(strict);
+    let reply = helper_reply(candidate, &json!(3), &json!(4));
+    let (r, _) = implement("add", &[&reply], cfg(1, 0), &env).await;
+    let fb = exhausted(r, 1);
+    assert!(
+        fb.iter()
+            .any(|f| f.stage == Stage::Build && f.message.contains("FLAKY-COMPILE-ERROR")),
+        "{fb:?}"
+    );
+    assert_eq!(probes_seen(4, &env).len(), 1);
+}
+
+/// X1: Phase 5 measures the transcript as sent: at the cap B is asked, one escaped byte more
+/// is refused before any call.
+#[tokio::test]
+async fn phase_5_measures_the_transcript_as_sent() {
+    use crate::phases::tests::MIXED;
+    let env = env_no_build();
+    let t = format!("{TRANSCRIPT}{MIXED}");
+    let mut c = cfg(1, 0);
+    c.max_transcript_bytes = prompts::sent_text_len(&t);
+    for (transcript, calls) in [(t.clone(), 1), (format!("{t}x"), 0)] {
+        let (b_fake, j_fake) = (
+            Arc::new(FakeTransport::new()),
+            Arc::new(FakeTransport::new()),
+        );
+        script(&b_fake, &["not json"]);
+        let b = builder_with(&b_fake, RoleConfigs::defaults(), c.clone());
+        let j = judge_with(&b, &j_fake, c.clone());
+        let mut library = env.library();
+        let r = b
+            .implement(&analysis(), &transcript, "add", &env, &j, &mut library)
+            .await;
+        assert_eq!(b_fake.calls(), calls);
+        match (calls, r) {
+            (1, Err(ImplementError::Builder { .. })) => {}
+            (0, Err(ImplementError::InvalidInput { problems, .. })) => {
+                assert!(
+                    problems.iter().any(|p| p.contains("transcript")),
+                    "{problems:?}"
+                );
+            }
+            (_, other) => panic!("{other:?}"),
+        }
+    }
+}
+
+/// C3/C7: a candidate build over the build cap is not started; the loop ends with the cap
+/// error (never feedback).
+#[tokio::test]
+async fn the_build_cap_is_checked_before_each_build() {
+    let env = flaky_env(2);
+    let flaky = helper_reply(&format!("// FLAKY\n{ADD_RS}"), &json!(3), &json!(4));
+    let mut c = cfg(5, 0);
+    c.caps.max_candidate_builds = 1;
+    let (r, reqs) = implement("add", &[&flaky, &add_reply()], c, &env).await;
+    assert_eq!(reqs.len(), 2, "the second candidate was asked for");
+    match r {
+        Err(ImplementError::CostCap {
+            phase: Phase::Implementation,
+            source,
+            ..
+        }) => match *source {
+            CostCapError::Pipeline(cap) => {
+                assert_eq!(
+                    (cap.cap, cap.limit, cap.used),
+                    (crate::Cap::CandidateBuilds, 1, 1)
+                );
+            }
+            other => panic!("{other:?}"),
+        },
+        other => panic!("expected the build cap, got {other:?}"),
+    }
 }

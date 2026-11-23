@@ -230,7 +230,7 @@ async fn run_root(f: &Fixture, library: &FunctionLibrary) -> crate::judge::Candi
     let payload: Outputs = (a.parameters.parameters.iter())
         .map(|p| (p.description.clone(), p.value.clone()))
         .collect();
-    let run = run_function(root, module, payload, &f.env, library.registry());
+    let run = run_function(root, module, payload, &f.env, library.registry(), false);
     run.await.unwrap().unwrap()
 }
 

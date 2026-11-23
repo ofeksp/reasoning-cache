@@ -3,7 +3,11 @@
 //! built with the implement tests' memoised real build, copied into each test's store.
 
 // `BuilderConfig` and `LlmPrimitivesConfig` are `#[non_exhaustive]`; tests set fields on defaults.
-#![allow(clippy::field_reassign_with_default, clippy::too_many_lines)]
+#![allow(
+    clippy::field_reassign_with_default,
+    clippy::too_many_lines,
+    clippy::many_single_char_names
+)]
 
 use std::ffi::OsString;
 use std::num::NonZeroU32;
@@ -17,6 +21,7 @@ use arc_llm::{FakeTransport, Role, RoleConfigs};
 use serde_json::json;
 
 use super::*;
+use crate::PipelineCaps;
 use crate::artifacts::{Analysis, Parameter};
 use crate::display::{CUT_MARKER, MAX_DISPLAY_BYTES};
 use crate::implement::Feedback;
@@ -295,7 +300,7 @@ async fn d2_caller_errors_are_refused_before_any_call() {
         ),
         (
             "long transcript",
-            "the transcript is 67 bytes, over the cap of 8",
+            "the transcript is at least 67 bytes as sent, over the cap of 8",
             Box::new(|e| {
                 e.builder.max_transcript_bytes = 8;
                 texts()
@@ -303,7 +308,7 @@ async fn d2_caller_errors_are_refused_before_any_call() {
         ),
         (
             "long golden",
-            "the golden label is 18 bytes, over the cap of 8",
+            "the golden label is at least 18 bytes as sent, over the cap of 8",
             Box::new(|e| {
                 e.builder.max_text_bytes = 8;
                 texts()
@@ -537,24 +542,7 @@ fn faulty_build(
 async fn d5_other_errors_are_not_retried() {
     let mut c = cfg(1);
     c.build_attempts = 3;
-    // Exhausted: a source the gate rejects, one iteration.
-    let mut exhausted = c.clone();
-    exhausted.max_function_iterations = 1;
-    let rig = Rig::new(exhausted);
-    let mut models = analysis_replies(&analysis());
-    models.push(
-        json!({"source": "use std::collections::HashMap;\n",
-                       "test_inputs": {"quantity to multiply": 1, "fraction to multiply by": 1}})
-        .to_string(),
-    );
-    models.extend(attempt_replies(&analysis(), ENTRY_RS));
-    rig.script(&models, &[PASS; 8]);
-    let e = err(rig.build().await);
-    assert!(
-        matches!(&e.error, BuildError::Implement(i) if matches!(**i, ImplementError::Exhausted { .. })),
-        "{e:?}"
-    );
-    assert_eq!((rig.requests(), e.attempts), ((5, 0, 0), 1));
+    // `Exhausted` is retried since D52 h (`exhausted_is_retried_blindly`).
 
     // A cost-cap refusal of B's first call.
     let mut tiny = c.clone();
@@ -756,6 +744,7 @@ fn e1_untrusted_text_is_escaped_and_cut_in_display() {
         functions: vec![],
         attempts: 1,
         spent: MicroUsd::ZERO,
+        usage: PipelineUsage::default(),
     };
     check(&outcome.to_string());
 
@@ -787,12 +776,18 @@ fn e1_untrusted_text_is_escaped_and_cut_in_display() {
         critique,
         feedback,
         key,
+        BuildError::Cap(CapExceeded {
+            cap: Cap::WallTime,
+            limit: 1,
+            used: 2,
+        }),
     ];
     for error in errors {
         let failure = BuildFailure {
             error,
             attempts: 1,
             spent: MicroUsd::ZERO,
+            usage: PipelineUsage::default(),
         };
         let mut next: Option<&dyn std::error::Error> = Some(&failure);
         let mut depth = 0;
@@ -803,7 +798,11 @@ fn e1_untrusted_text_is_escaped_and_cut_in_display() {
         }
         // `BuildFailure` prints its error and has no source; no variant has one either.
         assert_eq!(depth, 1, "{failure:?}");
-        assert!(failure.to_string().contains("evil"), "{failure}");
+        let carries_text = !matches!(failure.error, BuildError::Cap(_));
+        assert!(
+            !carries_text || failure.to_string().contains("evil"),
+            "{failure}"
+        );
     }
 
     // A 1 KiB field is cut to 256 bytes plus the marker.
@@ -937,12 +936,9 @@ async fn d6_a_dropped_future_sweeps_built_components_and_unlocks() {
     );
     let store = rig.store();
     let mut pending = Box::pin(build_cache(texts(), &store, rig.key(), &env));
-    let deadline = std::time::Instant::now() + Duration::from_secs(150);
+    let deadline = Instant::now() + Duration::from_secs(150);
     while slow.calls() == 0 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the primitive was never called"
-        );
+        assert!(Instant::now() < deadline, "the primitive was never called");
         tokio::select! {
             r = &mut pending => panic!("build ended early: {:?}", r.err()),
             () = tokio::time::sleep(Duration::from_millis(50)) => {}
@@ -1056,10 +1052,10 @@ async fn d6_a_future_dropped_during_the_save_leaves_a_loadable_store() {
     })
     .await
     .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match lock_store(&store) {
-            Err(BuildError::Locked { .. }) if std::time::Instant::now() < deadline => {
+            Err(BuildError::Locked { .. }) if Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             Err(BuildError::ManifestExists { .. }) => break,
@@ -1076,4 +1072,596 @@ async fn d6_a_future_dropped_during_the_save_leaves_a_loadable_store() {
         .map(|s| wasm_name(s))
         .collect();
     assert_eq!(rig.wasm_files(), listed);
+}
+
+/// Bytes of the requests a fake received, serialised as sent (C3's prompt-byte measure).
+fn prompt_bytes(fakes: &[&FakeTransport]) -> u64 {
+    let len = |r: &arc_llm::wire::MessagesRequest| serde_json::to_vec(r).unwrap().len() as u64;
+    fakes
+        .iter()
+        .flat_map(|f| f.requests())
+        .map(|r| len(&r))
+        .sum()
+}
+
+/// Bytes of a scripted reply's content blocks as received (C3's response-byte measure).
+fn reply_bytes(text: &str) -> u64 {
+    json!([{"type": "text", "text": text}]).to_string().len() as u64
+}
+
+/// The d1 workload with the lm-calling root (morning 26), two rounds: 7 B, 6 J, 2 T calls,
+/// 3 builds; the root is dispatched four times (Phase 5, Stage 1, two rounds), each one `lm`.
+fn usage_rig(caps: PipelineCaps) -> (Rig, Vec<String>) {
+    let mut c = cfg(2);
+    c.caps = caps;
+    let rig = Rig::new(c);
+    let mut models = attempt_replies(&analysis_with(26), &root_lm_rs());
+    models.extend([extracted(26), extracted(26)]);
+    rig.script(&models, &[PASS; 6]);
+    for _ in 0..4 {
+        rig.prims.push_raw(haiku_reply("yes"));
+    }
+    (rig, models)
+}
+
+/// C6 (`outcome_reports_usage`), C1/C3 boundary: the counters of a successful build match the
+/// fakes' requests and the scripted replies; a build whose every cap is exactly its use
+/// succeeds with the same usage; Bounds: dispatches ≤ builds + attempts × (1 + N).
+#[tokio::test(flavor = "multi_thread")]
+async fn outcome_reports_usage_and_caps_at_their_use_succeed() {
+    let (rig, models) = usage_rig(PipelineCaps::default());
+    let out = ok(rig.build().await);
+    assert_eq!(rig.requests(), (9, 6, 4));
+    let u = out.usage;
+    assert_eq!(
+        (
+            u.builder_calls,
+            u.judge_calls,
+            u.target_calls,
+            u.candidate_builds
+        ),
+        (7, 6, 2, 3)
+    );
+    assert_eq!(u.prompt_bytes, prompt_bytes(&[&rig.models, &rig.judge]));
+    let replies: u64 = models.iter().map(|r| reply_bytes(r)).sum::<u64>() + 6 * reply_bytes(PASS);
+    assert_eq!(u.response_bytes, replies);
+    assert!(u.elapsed > Duration::ZERO);
+    // Dispatches: two helpers once each, the root four times (one `lm` each, no primitive call
+    // counted against the B/J/T caps); bounded by builds + reuse (0) + attempts × (1 + N).
+    let dispatches = 2 + u32::try_from(rig.prims.calls()).unwrap();
+    assert!(dispatches <= u.candidate_builds + u32::from(out.attempts) * (1 + 2));
+    assert!(
+        out.to_string().contains("7 B, 6 J and 2 T calls, 3 builds"),
+        "{out}"
+    );
+
+    let exact = PipelineCaps {
+        max_builder_calls: u.builder_calls,
+        max_judge_calls: u.judge_calls,
+        max_target_calls: u.target_calls,
+        max_candidate_builds: u.candidate_builds,
+        max_prompt_bytes: u.prompt_bytes,
+        max_response_bytes: u.response_bytes,
+        ..PipelineCaps::default()
+    };
+    let (rig, _) = usage_rig(exact);
+    let again = ok(rig.build().await);
+    assert_eq!(
+        again.usage,
+        PipelineUsage {
+            elapsed: again.usage.elapsed,
+            ..u
+        }
+    );
+}
+
+/// A cap set, the cap it hits, its limit and use, and the B/T and J calls sent.
+type CapCase = (PipelineCaps, Cap, u64, u64, (usize, usize));
+
+/// C1/C3/C5 (each cap): a run that would exceed a cap ends with the typed cap error naming it,
+/// its counter at the limit, the refused call not sent; never retried (`build_attempts` 3).
+#[tokio::test(flavor = "multi_thread")]
+async fn each_cap_ends_the_build_before_the_call_that_would_exceed_it() {
+    let (rig, models) = usage_rig(PipelineCaps::default());
+    let full = ok(rig.build().await).usage;
+    // B1-4, B5 build J1, B6 build J2, B7 build J3, J4, T1 J5, T2 J6.
+    let t2 = reply_bytes(&models[8]);
+    let j6 = reply_bytes(PASS);
+    let last_j = serde_json::to_vec(&rig.judge.requests()[5]).unwrap().len() as u64;
+    let through_j5 = full.response_bytes - t2 - j6;
+    let d = PipelineCaps::default();
+    let cases: [CapCase; 6] = [
+        (
+            PipelineCaps {
+                max_builder_calls: 6,
+                ..d
+            },
+            Cap::BuilderCalls,
+            6,
+            6,
+            (6, 2),
+        ),
+        (
+            PipelineCaps {
+                max_judge_calls: 5,
+                ..d
+            },
+            Cap::JudgeCalls,
+            5,
+            5,
+            (9, 5),
+        ),
+        (
+            PipelineCaps {
+                max_target_calls: 1,
+                ..d
+            },
+            Cap::TargetCalls,
+            1,
+            1,
+            (8, 5),
+        ),
+        (
+            PipelineCaps {
+                max_candidate_builds: 2,
+                ..d
+            },
+            Cap::CandidateBuilds,
+            2,
+            2,
+            (7, 2),
+        ),
+        (
+            PipelineCaps {
+                max_prompt_bytes: full.prompt_bytes - 1,
+                ..d
+            },
+            Cap::PromptBytes,
+            full.prompt_bytes - 1,
+            full.prompt_bytes - last_j,
+            (9, 5),
+        ),
+        // J5's reply crosses the cap: accepted, and T2 is not sent.
+        (
+            PipelineCaps {
+                max_response_bytes: through_j5 - 1,
+                ..d
+            },
+            Cap::ResponseBytes,
+            through_j5 - 1,
+            through_j5,
+            (8, 5),
+        ),
+    ];
+    for (caps, cap, limit, used, calls) in cases {
+        let (mut rig, _) = usage_rig(caps);
+        rig.env.builder.build_attempts = 3;
+        let e = err(rig.build().await);
+        let expected = CapExceeded { cap, limit, used };
+        assert!(
+            matches!(e.error, BuildError::Cap(c) if c == expected) && e.attempts == 1,
+            "{cap}: {e:?}"
+        );
+        let (m, j, _) = rig.requests();
+        assert_eq!((m, j), calls, "{cap}: the refused call was not sent");
+        let u = e.usage;
+        match cap {
+            Cap::BuilderCalls => assert_eq!(u.builder_calls, 6),
+            Cap::JudgeCalls => assert_eq!(u.judge_calls, 5),
+            Cap::TargetCalls => assert_eq!(u.target_calls, 1),
+            Cap::CandidateBuilds => assert_eq!(u.candidate_builds, 2),
+            Cap::PromptBytes => assert!(u.prompt_bytes <= limit),
+            _ => assert_eq!(u.response_bytes, used),
+        }
+        assert!(e.to_string().contains(&cap.to_string()), "{e}");
+        assert!(rig.wasm_files().is_empty(), "{cap}: swept");
+        assert!(!rig.store().join(MANIFEST_FILE).exists());
+    }
+}
+
+/// E4: an `Exhausted` function is retried by `build_attempts` from Phase 1, blind (nothing of
+/// the failure reaches a later request); when the last attempt ends `Exhausted`, the build
+/// fails with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn exhausted_is_retried_blindly() {
+    let gated = json!({"source": "use std::collections::HashMap;\n// GATED-SENTINEL\n",
+                       "test_inputs": {"quantity to multiply": 1, "fraction to multiply by": 1}})
+    .to_string();
+    let mut c = cfg(1);
+    c.max_function_iterations = 1;
+    c.build_attempts = 2;
+    let rig = Rig::new(c.clone());
+    let mut models = analysis_replies(&analysis());
+    models.push(gated.clone());
+    models.extend(attempt_replies(&analysis(), ENTRY_RS));
+    models.push(extracted(24));
+    rig.script(&models, &[PASS; 5]);
+    let out = ok(rig.build().await);
+    assert_eq!((out.attempts, rig.requests()), (2, (13, 5, 0)));
+    let reqs = rig.models.requests();
+    assert_eq!(data(&reqs[5])["attempt"], json!(1));
+    for req in &reqs[5..] {
+        let sent = serde_json::to_string(req).unwrap();
+        assert!(!sent.contains("GATED-SENTINEL"));
+    }
+    // Both attempts exhausted: the build fails with the last one.
+    let rig = Rig::new(c);
+    let mut models = analysis_replies(&analysis());
+    models.push(gated.clone());
+    models.extend(analysis_replies(&analysis()));
+    models.push(gated);
+    rig.script(&models, &[]);
+    let e = err(rig.build().await);
+    assert!(
+        matches!(&e.error, BuildError::Implement(i) if matches!(**i, ImplementError::Exhausted { .. })),
+        "{e:?}"
+    );
+    assert_eq!((e.attempts, rig.requests()), (2, (10, 0, 0)));
+}
+
+/// C2: a plan over `max_functions` (D37) is refused before any Phase 5 call.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_over_max_functions_is_refused_before_phase_5() {
+    let mut c = cfg(1);
+    c.max_functions = 2;
+    c.max_format_retries = 0;
+    let rig = Rig::new(c);
+    rig.script(&attempt_replies(&analysis(), ENTRY_RS), &[PASS; 4]);
+    let e = err(rig.build().await);
+    assert!(
+        matches!(&e.error, BuildError::Phase(p)
+            if matches!(**p, PhaseError::Invalid { phase: Phase::Planning, .. })),
+        "{e:?}"
+    );
+    assert!(e.to_string().contains("more than the cap of 2"), "{e}");
+    assert_eq!(rig.requests(), (4, 0, 0));
+    assert_eq!(e.usage.candidate_builds, 0);
+}
+
+/// A rig whose B (and T) never answers within the test.
+fn hanging_rig(wall: Duration) -> (Rig, Arc<FakeTransport>) {
+    let mut c = cfg(1);
+    c.caps.max_wall_time = wall;
+    let mut rig = Rig::new(c);
+    let slow = Arc::new(FakeTransport::new().with_delay(Duration::from_secs(600)));
+    slow.push_raw(haiku_reply("late"));
+    rig.env.models = Arc::new(LlmClient::fake(RoleConfigs::defaults(), Arc::clone(&slow)));
+    (rig, slow)
+}
+
+/// C4 (`wall_time_cap_returns_in_time`): B never answers; the build returns the wall-time cap
+/// error within the wall time plus 1 s of the call, swept and unlocked.
+#[tokio::test(flavor = "multi_thread")]
+async fn wall_time_cap_returns_in_time() {
+    let (rig, slow) = hanging_rig(Duration::from_secs(1));
+    let store = rig.store();
+    let started = Instant::now();
+    let mut pending = Box::pin(rig.build());
+    while slow.calls() == 0 {
+        tokio::select! {
+            r = &mut pending => panic!("build ended early: {:?}", r.err()),
+            () = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+    }
+    // A component the build "made" while it ran: the sweep must remove it.
+    let stray: OsString = format!("{}.wasm", "a".repeat(64)).into();
+    fs::write(store.join(&stray), b"x").unwrap();
+    let e = err(pending.await);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(2), "returned after {took:?}");
+    match e.error {
+        BuildError::Cap(CapExceeded {
+            cap: Cap::WallTime,
+            limit: 1000,
+            used,
+        }) => assert!((1000..2000).contains(&used), "{used}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(e.usage.elapsed >= Duration::from_secs(1));
+    assert_eq!(e.usage.builder_calls, 1);
+    assert!(rig.wasm_files().is_empty(), "swept: {:?}", rig.wasm_files());
+    drop(lock_store(&store).unwrap());
+}
+
+/// C4b: after the wall-time cap error, a dispatched function's primitive call through the
+/// build's own metered executor is refused and never sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_primitive_call_after_the_wall_time_cap() {
+    let (mut rig, _slow) = hanging_rig(Duration::from_millis(200));
+    let host_out = Arc::new(std::sync::Mutex::new(None));
+    rig.env.host_out = Some(Arc::clone(&host_out));
+    rig.prims.push_raw(haiku_reply("yes"));
+    let e = err(rig.build().await);
+    assert!(
+        matches!(
+            e.error,
+            BuildError::Cap(CapExceeded {
+                cap: Cap::WallTime,
+                ..
+            })
+        ),
+        "{e:?}"
+    );
+    match run_lm_root(&rig, &host_out).await {
+        Err(crate::implement::RunError::CostCap(CostCapError::Pipeline(c))) => {
+            assert_eq!(c.cap, Cap::WallTime);
+        }
+        other => panic!("expected the closed budget's refusal, got {other:?}"),
+    }
+    assert_eq!(rig.prims.calls(), 0, "no primitive call was sent");
+}
+
+/// Runs the root that calls `lm` (morning 26) through the build's host environment, as a
+/// dispatch still running after `build_cache` returned would.
+async fn run_lm_root(
+    rig: &Rig,
+    host_out: &HostOut,
+) -> Result<Result<crate::judge::CandidateRun, Vec<Feedback>>, crate::implement::RunError> {
+    let (host, executor) = host_out.lock().unwrap().take().unwrap();
+    let built = memo_build(
+        &root_lm_rs(),
+        &SourceGate::default(),
+        rig.dir.path(),
+        &build_config(),
+    );
+    let compiled = arc_host::CacheModule::compile(executor.engine(), &built.unwrap().bytes);
+    let module = Arc::new(compiled.unwrap());
+    let a = analysis_with(26);
+    let root = a
+        .plan
+        .functions
+        .iter()
+        .find(|f| f.id == a.plan.root)
+        .unwrap();
+    let payload = (a.parameters.parameters.iter())
+        .map(|p| (p.description.clone(), p.value.clone()))
+        .collect();
+    let library = FunctionLibrary::new(Arc::clone(&rig.env.embedder), &rig.env.host).unwrap();
+    crate::implement::run_function(root, &module, payload, &host, library.registry(), false).await
+}
+
+/// X1: the up-front check measures the query, transcript and golden label as sent; exactly at
+/// the cap passes (Phase 1 is asked), one escaped byte more is refused with nothing sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn up_front_texts_are_measured_as_sent() {
+    use crate::phases::tests::MIXED;
+    let (q, t) = (format!("{QUERY}{MIXED}"), format!("{TRANSCRIPT}{MIXED}"));
+    let g = format!("{GOLDEN}{MIXED}");
+    let mut rig = Rig::new(cfg(1));
+    rig.env.builder.max_query_bytes = prompts::sent_text_len(&q);
+    rig.env.builder.max_transcript_bytes = prompts::sent_text_len(&t);
+    rig.env.builder.max_text_bytes = prompts::sent_text_len(&g);
+    let key = rig.key();
+    let at = RootTexts {
+        query: &q,
+        transcript: &t,
+        golden: &g,
+    };
+    let e = err(build_cache(at, &rig.store(), key, &rig.env).await);
+    assert!(matches!(e.error, BuildError::Phase(_)), "{e:?}");
+    assert_eq!(rig.requests(), (1, 0, 0));
+    let (q1, t1, g1) = (format!("{q}x"), format!("{t}x"), format!("{g}x"));
+    let over = [
+        RootTexts { query: &q1, ..at },
+        RootTexts {
+            transcript: &t1,
+            ..at
+        },
+        RootTexts { golden: &g1, ..at },
+    ];
+    for texts in over {
+        let e = err(build_cache(texts, &rig.store(), rig.key(), &rig.env).await);
+        assert!(
+            matches!(&e.error, BuildError::InvalidInput { problems }
+                if problems.iter().any(|p| p.contains("as sent"))),
+            "{e:?}"
+        );
+    }
+    assert_eq!(rig.requests(), (1, 0, 0));
+}
+
+// ---- Round-1 review of PR #103 ----
+
+/// X1 (reviewer-tests M1): a golden label within `max_text_bytes` but over `max_query_bytes`
+/// (J's expected-answer cap) is refused before any call, not at root validation after
+/// Phases 1–5.
+#[tokio::test(flavor = "multi_thread")]
+async fn golden_over_the_query_cap_is_refused_up_front() {
+    let mut rig = Rig::new(cfg(1));
+    rig.env.builder.max_query_bytes = prompts::sent_text_len(QUERY);
+    let g = "y".repeat(prompts::sent_text_len(QUERY) + 1);
+    assert!(g.len() <= rig.env.builder.max_text_bytes);
+    rig.script(&attempt_replies(&analysis(), ENTRY_RS), &[PASS; 8]);
+    let texts = RootTexts {
+        query: QUERY,
+        transcript: TRANSCRIPT,
+        golden: &g,
+    };
+    let e = err(build_cache(texts, &rig.store(), rig.key(), &rig.env).await);
+    assert!(matches!(e.error, BuildError::InvalidInput { .. }), "{e:?}");
+    assert_eq!(rig.requests(), (0, 0, 0));
+}
+
+/// C4 (reviewer-tests M2): once the save has started the deadline is not enforced: a save
+/// held past the wall time still reports the written manifest as a success. Tokio's clock is
+/// paused (a current-thread runtime, so no primitives client): it does not move while a
+/// blocking task runs, so the pipeline takes no tokio time whatever the machine's load; the
+/// test moves the clock past the deadline while the save is held.
+#[tokio::test(start_paused = true)]
+async fn a_save_past_the_wall_time_is_a_success() {
+    let wall = Duration::from_secs(3600);
+    let mut c = cfg(1);
+    c.caps.max_wall_time = wall;
+    let mut rig = Rig::new(c);
+    rig.env.primitives = None;
+    let mut models = attempt_replies(&analysis(), ENTRY_RS);
+    models.push(extracted(24));
+    rig.script(&models, &[PASS; 5]);
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    rig.env.after_save = Some(Arc::clone(&barrier));
+    let store = rig.store();
+    let pending = build_cache(texts(), &store, rig.key(), &rig.env);
+    let release = async {
+        let b = Arc::clone(&barrier);
+        tokio::task::spawn_blocking(move || {
+            b.wait();
+        })
+        .await
+        .unwrap();
+        // In the save: the deadline passes before the save task returns.
+        tokio::time::advance(wall * 2).await;
+        let b = Arc::clone(&barrier);
+        tokio::task::spawn_blocking(move || {
+            b.wait();
+        })
+        .await
+        .unwrap();
+    };
+    let (out, ()) = tokio::join!(pending, release);
+    ok(out);
+    assert!(store.join(MANIFEST_FILE).exists());
+}
+
+/// C4 (rust m2, reviewer-tests survivor): a runtime without tokio's time driver cannot enforce
+/// the wall time: refused up front, before any call (not a panic mid-pipeline).
+#[test]
+fn a_runtime_without_timers_is_refused_up_front() {
+    let rig = Rig::new(cfg(1));
+    rig.script(&attempt_replies(&analysis(), ENTRY_RS), &[PASS; 8]);
+    let rt = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+    let e = err(rt.block_on(build_cache(texts(), &rig.store(), rig.key(), &rig.env)));
+    assert!(
+        matches!(&e.error, BuildError::InvalidInput { problems }
+            if problems.iter().any(|p| p.contains("time driver"))),
+        "{e:?}"
+    );
+    assert_eq!(rig.requests(), (0, 0, 0));
+}
+
+/// C3 "a typed cap error naming the cap": the message names each cap by its config field.
+#[test]
+fn cap_errors_name_the_cap() {
+    let names = [
+        (Cap::BuilderCalls, "max_builder_calls"),
+        (Cap::JudgeCalls, "max_judge_calls"),
+        (Cap::TargetCalls, "max_target_calls"),
+        (Cap::CandidateBuilds, "max_candidate_builds"),
+        (Cap::PromptBytes, "max_prompt_bytes"),
+        (Cap::ResponseBytes, "max_response_bytes"),
+        (Cap::WallTime, "max_wall_time (ms)"),
+        (Cap::Ended, "build ended (ms)"),
+    ];
+    for (cap, name) in names {
+        let e = BuildError::Cap(CapExceeded {
+            cap,
+            limit: 6,
+            used: 7,
+        });
+        assert_eq!(
+            e.to_string(),
+            format!("build: pipeline cap {name}: limit 6, used 7")
+        );
+    }
+}
+
+/// C4b (security m1): a caller that drops the build future (its own timeout, Ctrl-C) ends the
+/// build too: a dispatch still running gets no further primitive call.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_primitive_call_after_the_build_future_is_dropped() {
+    let (mut rig, slow) = hanging_rig(Duration::from_secs(600));
+    let host_out = Arc::new(std::sync::Mutex::new(None));
+    rig.env.host_out = Some(Arc::clone(&host_out));
+    rig.prims.push_raw(haiku_reply("yes"));
+    let mut pending = Box::pin(rig.build());
+    while slow.calls() == 0 {
+        tokio::select! {
+            r = &mut pending => panic!("build ended early: {:?}", r.err()),
+            () = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+    }
+    drop(pending);
+    match run_lm_root(&rig, &host_out).await {
+        Err(crate::implement::RunError::CostCap(CostCapError::Pipeline(c))) => {
+            assert_eq!(c.cap, Cap::Ended);
+        }
+        other => panic!("expected the ended build's refusal, got {other:?}"),
+    }
+    assert_eq!(rig.prims.calls(), 0, "no primitive call was sent");
+}
+
+/// C4 (Codex M3): the wall time counts from the call; setup that used it all admits no model
+/// call (the timeout would otherwise poll the pipeline once before looking at the clock).
+#[tokio::test(flavor = "multi_thread")]
+async fn setup_past_the_wall_time_admits_no_model_call() {
+    let mut c = cfg(1);
+    c.caps.max_wall_time = Duration::from_nanos(1);
+    let rig = Rig::new(c);
+    let mut models = attempt_replies(&analysis(), ENTRY_RS);
+    models.push(extracted(24));
+    rig.script(&models, &[PASS; 5]);
+    let e = err(rig.build().await);
+    assert!(
+        matches!(
+            e.error,
+            BuildError::Cap(CapExceeded {
+                cap: Cap::WallTime,
+                ..
+            })
+        ),
+        "{e:?}"
+    );
+    assert_eq!(rig.requests(), (0, 0, 0));
+    assert_eq!(e.usage.builder_calls, 0);
+}
+
+/// C6 (Codex m3): a refusal after setup started (here an unsafe store directory, found after
+/// the executor was made) reports the time it took, not zero.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preflight_refusal_reports_its_elapsed_time() {
+    let rig = Rig::new(cfg(1));
+    let store = rig.store();
+    fs::create_dir(&store).unwrap();
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o777)).unwrap();
+    let e = err(rig.build().await);
+    assert!(matches!(e.error, BuildError::StoreDir(_)), "{e:?}");
+    assert!(e.usage.elapsed > Duration::ZERO);
+    assert_eq!(rig.requests(), (0, 0, 0));
+}
+
+/// Takes 8 s per candidate build, longer than the wall time below, then builds it.
+fn sleepy_build(
+    source: &str,
+    gate: &SourceGate,
+    cache: &Path,
+    config: &FunctionBuildConfig,
+) -> Result<BuiltComponent, HostError> {
+    std::thread::sleep(Duration::from_secs(8));
+    memo_build(source, gate, cache, config)
+}
+
+/// C4 (spec m2): the wall-time cap returns within the wall time plus 1 s also while a
+/// candidate build is in flight.
+#[tokio::test(flavor = "multi_thread")]
+async fn wall_time_cap_returns_in_time_with_a_build_in_flight() {
+    let mut c = cfg(1);
+    c.caps.max_wall_time = Duration::from_secs(3);
+    let mut rig = Rig::new(c);
+    rig.env.build_fn = sleepy_build;
+    rig.script(&attempt_replies(&analysis(), ENTRY_RS), &[PASS; 8]);
+    let started = Instant::now();
+    let e = err(rig.build().await);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(4), "returned after {took:?}");
+    assert!(
+        matches!(
+            e.error,
+            BuildError::Cap(CapExceeded {
+                cap: Cap::WallTime,
+                ..
+            })
+        ),
+        "{e:?}"
+    );
+    // A build was started and, taking 8 s, was still running at the 3 s deadline.
+    assert_eq!(e.usage.candidate_builds, 1);
 }

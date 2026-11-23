@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Fake `gh` for the script tests. Reads canned JSON from $STUB_DIR and applies --jq with jq, so
+# the scripts' real filters run. Files: repo (owner/name), pr.json (gh pr view fields),
+# comments.json (issue comments array), branch-<name>.json, fail (any gh call exits 1),
+# fail-pr (only `gh pr view` exits 1),
+# move-head-on-comments (holds a SHA: after serving the comments, pr.json's head becomes it, to
+# simulate a push between two calls), delay-repo (seconds `gh repo view` sleeps),
+# calls (each call's arguments are appended here).
+set -euo pipefail
+d="${STUB_DIR:?}"
+printf '%s\n' "$*" >>"$d/calls"
+[[ -e "$d/fail" ]] && { echo "stub-gh: failing" >&2; exit 1; }
+jqf="." args=()
+while (($#)); do
+  case "$1" in --jq) jqf="$2"; shift 2 ;; *) args+=("$1"); shift ;; esac
+done
+case "${args[0]} ${args[1]:-}" in
+  "repo view") [[ -e "$d/delay-repo" ]] && sleep "$(cat "$d/delay-repo")"; echo "${STUB_REPO:-o/r}"; exit 0 ;;
+  "pr view")
+    [[ -e "$d/fail-pr" ]] && { echo "stub-gh: pr view failing" >&2; exit 1; }
+    n="${args[2]}"; f="$d/pr-$n.json"; [[ -e "$f" ]] || f="$d/pr.json"
+    jq -r "$jqf" "$f" ;;
+  "pr comment")
+    f=""; for ((i = 0; i < ${#args[@]}; i++)); do [[ "${args[$i]}" == --body-file ]] && f="${args[$((i + 1))]}"; done
+    [[ -n "$f" ]] || { echo "stub-gh: pr comment needs --body-file" >&2; exit 1; }
+    cat "$f" >>"$d/posted"; echo "https://example.invalid/comment" ;;
+  "api "*)
+    path="${args[1]}"
+    case "$path" in
+      */issues/*/comments) jq -r "$jqf" "$d/comments.json"
+        if [[ -e "$d/move-head-on-comments" ]]; then
+          jq --arg h "$(cat "$d/move-head-on-comments")" '.headRefOid = $h' "$d/pr.json" >"$d/pr.json.tmp"
+          mv "$d/pr.json.tmp" "$d/pr.json"
+        fi ;;
+      */branches/*) b="${path##*/branches/}"; f="$d/branch-$b.json"
+        [[ -e "$f" ]] || { echo '{"message":"Branch not found"}'; echo "gh: Branch not found (HTTP 404)" >&2; exit 1; }
+        jq -r "$jqf" "$f" ;;
+      *) echo "stub-gh: unhandled api $path" >&2; exit 1 ;;
+    esac ;;
+  *) echo "stub-gh: unhandled: ${args[*]}" >&2; exit 1 ;;
+esac
