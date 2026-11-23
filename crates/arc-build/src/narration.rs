@@ -23,17 +23,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
-use proc_macro2::{Spacing, TokenStream, TokenTree};
+use arc_host::parse_limits::{
+    Exceeded, MAX_RUN_CEILING, NestingLimits, ParseThreadError, on_parse_thread,
+};
+use proc_macro2::TokenStream;
 use syn::visit::{self, Visit};
 use syn::{Expr, ExprCall, Ident, Item, ItemFn, Lit, UseTree};
 
 use crate::BuilderConfig;
-
-/// Most tokens that may nest without a separator (summed over enclosing groups): `syn`
-/// recurses at most once per token, so this bounds its depth whatever the bracket depth.
-/// The same bound as the source gate's (`arc-host`, D30), with the same parse stack.
-const MAX_RUN: usize = 1024;
-const PARSE_STACK_BYTES: usize = 128 << 20;
 
 /// A fault of the host, not of B's source: the check could not run.
 #[derive(Debug, thiserror::Error)]
@@ -60,18 +57,11 @@ pub fn check(source: &str, config: &BuilderConfig) -> Result<Vec<String>, Narrat
             "the source is {len} bytes, over the cap of {cap}"
         )]);
     }
-    let result = std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .name("arc-narration-check".to_owned())
-            .stack_size(PARSE_STACK_BYTES)
-            .spawn_scoped(scope, || check_here(source, config))
-            .map(std::thread::ScopedJoinHandle::join)
-    });
-    match result {
-        Ok(Ok(Ok(()))) => Ok(Vec::new()),
-        Ok(Ok(Err(problem))) => Ok(vec![problem]),
-        Err(e) => Err(NarrationError::Spawn(e)),
-        Ok(Err(_)) => Err(NarrationError::Internal),
+    match on_parse_thread("arc-narration-check", || check_here(source, config)) {
+        Ok(Ok(())) => Ok(Vec::new()),
+        Ok(Err(problem)) => Ok(vec![problem]),
+        Err(ParseThreadError::Spawn(e)) => Err(NarrationError::Spawn(e)),
+        Err(ParseThreadError::Panicked) => Err(NarrationError::Internal),
     }
 }
 
@@ -133,46 +123,18 @@ fn check_here(source: &str, config: &BuilderConfig) -> Result<(), String> {
     }
 }
 
-/// Rejects brackets nested deeper than `max_depth`, or more than [`MAX_RUN`] tokens nesting
-/// without a `;`, a `=>`, or a `,` outside generics and closure parameters (iterative).
+/// Rejects brackets nested deeper than `max_depth`, or more than [`MAX_RUN_CEILING`] tokens
+/// nesting without a `;`, a `=>`, or a `,` outside generics and closure parameters: the D30
+/// gate's walk ([`NestingLimits`]), with this check's messages.
 fn nesting(tokens: &TokenStream, max_depth: usize) -> Result<(), String> {
-    // Per open group: its tokens, the run of the enclosing groups, this group's run, whether a
-    // `<` or `|` makes a `,` not end the run, and whether the last token was a joint `=`.
-    let mut stack = vec![(tokens.clone().into_iter(), 0, 0, false, false)];
-    while let Some((iter, base, run, nested, joint_eq)) = stack.last_mut() {
-        let Some(tt) = iter.next() else {
-            stack.pop();
-            continue;
-        };
-        *run += 1;
-        let total = *base + *run;
-        if total > MAX_RUN {
-            return Err(format!(
-                "more than {MAX_RUN} tokens nest without a `;`: split the expression into \
-                 statements"
-            ));
-        }
-        let after_eq = std::mem::take(joint_eq);
-        match &tt {
-            TokenTree::Punct(p) => match p.as_char() {
-                ';' => (*run, *nested) = (0, false),
-                '>' if after_eq => (*run, *nested) = (0, false),
-                ',' if !*nested => *run = 0,
-                '<' | '|' => *nested = true,
-                '=' => *joint_eq = p.spacing() == Spacing::Joint,
-                _ => {}
-            },
-            TokenTree::Group(g) => {
-                // `stack.len()` is the depth the new group would have.
-                if stack.len() > max_depth {
-                    return Err(format!("brackets nest deeper than {max_depth} levels"));
-                }
-                stack.push((g.stream().into_iter(), total, 0, false, false));
-            }
-            TokenTree::Ident(_) | TokenTree::Literal(_) => {}
-        }
-    }
-    Ok(())
+    let limits = NestingLimits::new(max_depth, MAX_RUN_CEILING);
+    limits.check(tokens).map_err(|e| match e {
+        Exceeded::Run(_) => format!(
+            "more than {} tokens nest without a `;`: split the expression into statements",
+            limits.max_run()
+        ),
+        Exceeded::Depth(_) => format!("brackets nest deeper than {max_depth} levels"),
+    })
 }
 
 /// Whether a `use arc_guest::narrate` or `use arc_guest::{.., narrate, ..}` is in the file.
