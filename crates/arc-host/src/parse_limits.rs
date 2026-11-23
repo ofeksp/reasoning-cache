@@ -123,7 +123,7 @@ pub enum ParseThread {
 
 impl ParseThread {
     /// The thread's name.
-    pub fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::SourceGate => "arc-source-gate",
             Self::NarrationCheck => "arc-narration-check",

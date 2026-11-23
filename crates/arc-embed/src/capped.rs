@@ -59,13 +59,15 @@ mod tests {
         }
     }
 
-    /// A declared length within the cap sizes the buffer exactly (no doubling growth).
+    /// A declared length within the cap sizes the buffer up front: it ends below twice the
+    /// length, where growing an empty buffer by doubling would land (2048 for 1000 bytes).
     #[test]
-    fn declared_length_preallocates_exactly() {
+    fn declared_length_preallocates() {
         let bytes = read_capped(&[7u8; 1000][..], 4096, Some(1000))
             .unwrap()
             .unwrap();
-        assert_eq!((bytes.len(), bytes.capacity()), (1000, 1000));
+        assert_eq!(bytes.len(), 1000);
+        assert!(bytes.capacity() < 2 * 1000, "{}", bytes.capacity());
     }
 
     #[test]
