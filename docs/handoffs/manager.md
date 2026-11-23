@@ -5,7 +5,7 @@ in flight and not yet captured by `PLAN.md`, `ARCHITECTURE.md` or the milestone 
 manager can be compacted or respawned without losing state. Update it once per milestone and at
 compaction checkpoints (`docs/ORCHESTRATION.md`, Manager).
 
-Last updated: 2026-11-24, checkpoint mid quality track (wave 2: 04, 08 merged; 06 merging; 07 running).
+Last updated: 2026-11-24, quality track: 07 merged, 05 (last slice) running.
 
 ## Start here (resumed manager, M4 slices done)
 Start with `/manager` (takes the manager lease, runs `scripts/manager-status`). Reread `CLAUDE.md`, `docs/ORCHESTRATION.md` (now with orchestration review 3, #100: `wait-pr`,
@@ -29,12 +29,15 @@ Plan: `docs/slices/quality/README.md`; triage: `docs/reviews/quality-2026-11-tri
   side session, with the user's OK: #121 (`/manager`, manager lease, `manager-status`) and #125
   (discussion sessions, `/propose`, `docs/proposals/`).
 - 06 #124 (scripts): merged 2026-11-24 at `361fe3f`.
-- 07 (one owner per shared contract, owner-approved): lead running in this manager session as a
-  background subagent (agent id `a80aba664c28bb59e`, reach it with SendMessage), branch
-  `quality/07-contracts`, D61 reserved. It may split into 07a/07b.
-- 05 (test infrastructure) last, after 07. Estimate given to the user: about 5-7 h for the rest.
-  If the user wants it sooner, cut 05 to the CLI e2e fixtures and the arc-build test_support +
-  nextest group.
+- 07 #126 (one owner per shared contract): merged 2026-11-24 at `c810995`. D61 not used.
+  Manager call: accepted +71 production lines (track rule is net reduction) because the growth is
+  the documented shared modules plus a real fix (reuse `previous` now bounded); round 1's -4
+  came from compaction the reviewers rejected. Don't trade clarity for a line count.
+- 05 (test infrastructure, last): lead running in this manager session as a background subagent
+  (agent id `a767bb00240180926`), branch `quality/05-tests`, D62 reserved. If the user wants it
+  sooner, cut 05 to the CLI e2e fixtures and the arc-build test_support + nextest group.
+- GitHub Actions is blocked by a billing limit (jobs never start); merges rely on `merge-pr`'s
+  local gate per the temporary Actions rule.
 - After the track: update `docs/slices/quality/README.md` and PLAN's quality note, then go back to
   the M4 end below.
 
@@ -156,7 +159,7 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
 - **Active lead assignments** for `scripts/watch-leads` (label=pr:<n>|branch:<b>@<start epoch>):
   add one line per lead when spawning it, remove it at merge. Keep them in this
   paragraph (no blank line before them): `scripts/manager-status` reads them from here.
-  q07=branch:quality/07-contracts@1795472931
+  q05=branch:quality/05-tests@1795476554
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user
