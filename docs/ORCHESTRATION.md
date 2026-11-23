@@ -6,6 +6,7 @@ into other files; point here.
 
 ```
 user
+ ├─ discussion sessions   any number of app sessions: talk ideas through, hand them over as docs/proposals/
  └─ manager      main Claude Code session: owns PLAN.md, approves and merges, reports each milestone
      └─ lead     background subagent (`lead`), one per slice, own worktree
          ├─ implementer   foreground nested subagent, own worktree
@@ -259,6 +260,16 @@ to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; i
   suggested change), in the slice PR.
 
 ## Manager
+- **One manager per track; one track today (`main`).** A session becomes the manager with
+  `/manager` (`.claude/skills/manager/SKILL.md`): it takes the track's lease
+  (`scripts/manager-lease acquire`), reads the files below and runs `scripts/manager-status`. A
+  second session asking for a held lease is refused (exit 3) and asks the user; `--take-over` only
+  on the user's say-so. Before spawning, approving, merging or editing `PLAN.md`/`manager.md`, the
+  manager runs `scripts/manager-lease check`: it stops if another session holds the lease (exit 4)
+  and acquires it again if nobody does (exit 5). `[script]` for the
+  lease, `[none]` for honouring it. More tracks would also need a machine-wide lead budget and a
+  merge lock (the 2 gate slots are the bottleneck, not manager attention), so don't open one
+  without changing these rules first.
 - Owns `docs/PLAN.md`; never writes production code. Responsible for the code and the PRs.
 - **Spawns one lead per slice** (`subagent_type: "lead"`, `isolation: "worktree"`, background).
   Brief: the slice or milestone row, the relevant ARCHITECTURE sections, the latest handoff, the
@@ -267,7 +278,7 @@ to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; i
   replaced from the latest handoff and the open PR.
 - **Watches leads.** After spawning a lead, (re)start one background `scripts/watch-leads` with
   every active assignment (`<label>=pr:<n>@<start>` or `branch:<b>`; the list lives in
-  `manager.md`). It is silent while leads show activity. Exit 10 lists overdue leads: inspect each
+  `manager.md`, and `scripts/manager-status` prints it with the PRs it no longer matches). It is silent while leads show activity. Exit 10 lists overdue leads: inspect each
   (PR, branch, task output) before replacing it; after inspecting an overdue lead that is fine,
   restart with `--ack <label>`. Exit 11 is a monitoring failure, not a stuck lead. Restart it
   after every exit. `[script]`
@@ -287,8 +298,27 @@ to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; i
 - **Checkpoints**: updates `docs/handoffs/manager.md` at each milestone end and before a
   compaction (the user keeps the manager under ~40% context, which the manager can't see, so it
   checkpoints often rather than waiting to be asked), makes sure nothing lives only in its conversation, and once that is on `main`
-  ends its message with "Safe to compact." After a compact it rereads `manager.md` and
-  `owner-questions.md` first.
+  ends its message with "Safe to compact." After a compact it runs `/manager` again first.
+
+## Discussion sessions
+Every session that holds no manager lease and was not spawned as a lead, implementer or reviewer.
+Any number may run; they only read, so they cost little machine time. Their rules are in
+`CLAUDE.md` (Sessions that aren't the manager).
+- **Handoff is a file.** An idea the user wants built becomes `docs/proposals/<date>-<slug>.md`
+  (`docs/proposals/README.md`: format, statuses), written with `/propose`
+  (`.claude/skills/propose/`), merged by the writing session through `merge-pr` (gate `docs`,
+  standing approval), then announced to the manager in one short message (the lease record names
+  the manager's app session). `[none]`
+- **The user's decisions are quoted, not summarised.** The proposal lists them with dates. A
+  proposal is not the user's approval for anything reserved to the user: the manager confirms
+  those with the user directly.
+- **The manager triages** proposals at its start and at each checkpoint (`scripts/manager-status`
+  lists `proposed` ones; `[script]`): accept (a `PLAN.md` row or slice, and the status line names
+  it), `needs-user` (parked in `docs/owner-questions.md` with what is needed), or decline with the
+  reason. It sets the status in its `PLAN.md` PR. An accepted proposal is input to the lead's
+  spec, not the spec.
+- A discussion session changes code or rules only when the user asks it to in that session; the
+  change then goes through a PR the manager approves like any other.
 
 ## Milestone end (the manager)
 After the milestone's last slice merges:
