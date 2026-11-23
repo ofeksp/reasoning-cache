@@ -233,3 +233,56 @@ One lead, docs and scripts only: D1, D2, D3, D7, D8 in `docs/ORCHESTRATION.md`, 
 Milestone end. D5 is its own docs
 slice (writing and reviewing the notes). D3's follow-ups list starts with the M4 integration
 review.
+
+## Applied (2026-11-22)
+Before implementing, Codex (`gpt-6.2-astra`, read-only, at `9744b7b`) reviewed the plan; most of
+its 13 points changed the design. Differences from the tables above:
+- **D1:** `scripts/wait-pr` polls only. `gh event listen` has no comment event, and a missed event
+  would hang a healthy wait. The marker is `ready <full-sha> <token>`: the lead gives each
+  assignment a token, so a marker from an earlier round never matches. It is a coordination
+  signal, not evidence (every agent posts as the same account). The slice PR is opened at spec
+  time, so the marker and spec comments have a home.
+- **D3:** CLAUDE.md's approval rule changed from "evidenced findings resolved" to "every confirmed
+  finding has a disposition", or the two rules would contradict each other. Leads propose
+  deferrals; the manager, who owns PLAN.md, records them in its new Follow-ups table. The sixth
+  open item mid-milestone triggers the cleanup slice.
+- **D4/X3:** the brief and the spec are committed before Codex sees them (`codex-review draft` and
+  `spec` take a path and a commit). Drafts are input; the lead owns the text, and an open decision
+  still goes to the owner.
+- **D8:** `scripts/watch-leads` takes the active assignments explicitly (kept in `manager.md`),
+  counts only activity it observed (head changes, new comments or reviews), keeps its
+  observations across restarts, reports all overdue leads at once, and exits 11 for a monitoring
+  failure instead of calling a lead idle.
+- **X2:** proof level is independent of severity; Codex, read-only, reports *cited* or *walked*
+  and never claims *ran*. The three-minor cap applies to its PR reviews only.
+- **X4:** the script fetches arXiv's HTML for 2611.09891v1, checks a pinned SHA-256, and converts
+  it to text in a private directory outside the review tree; any failure stops before Codex
+  starts. The read-only sandbox does not stop Codex reading other files on the machine, so every
+  report is now secret-scanned before it is saved or posted. Restricting what Codex can read is
+  not possible with the current CLI flags; it stays a known limit.
+- **X5:** a separate `attention` mode runs on the committed draft report, after the integration
+  review, since the report doesn't exist when the milestone code review runs.
+- **X1 extras:** `codex-review pr --head <sha>` refuses a moved head and keeps (not posts) a report
+  whose head moved during the run; a repeated run with the same inputs reuses the report; the
+  fallback model is tried only when the default is unavailable; quota exhaustion is exit 75.
+- **Tests:** `scripts/tests/*.test.sh` (fake `gh`, `codex`, `curl`) and the hook tests now run in
+  `gate test`, since the Rust gates and mutants never exercise shell scripts.
+- **Codex review of #100** (at `c9ff94d`; the success-path paper test was dismissed, since it
+  would need an override of the pinned digest):
+  - B1: `codex-review` requires `codex login status` to report a ChatGPT login before any model
+    call and refuses an API-key login (no OpenAI API credits); API-key variables are removed from
+    Codex's environment.
+  - B2: a Codex failure prints a fixed message and the path of the log, copied mode 600 next to
+    the reports; the log itself is never printed.
+  - B3: the report scan uses `gitleaks --ignore-gitleaks-allow`, so model output can't suppress
+    its own finding.
+  - B4: saved reports are keyed on a hash of mode, label, path, PR, SHA, model, effort and prompt
+    version.
+  - B5: `codex-review.test.sh` uses a stand-in gitleaks where none is installed (the Lima guest).
+  - B6: `wait-pr` re-reads the head after a marker matches; `review-copy <n> <agent> <sha>`
+    refuses a moved head, and reviewers get the SHA wait-pr printed.
+  - M1: `wait-pr`'s deadline starts before the repository lookup (single gh calls stay unbounded:
+    macOS has no `timeout`).
+  - M2: a saved report goes through the same final head check as a fresh one before posting.
+  - M3: quota exhaustion and a missing model are read from the log's last 5 lines only.
+  - M4: `watch-leads --ack <label>` restarts the clock of an overdue lead the manager accepted.

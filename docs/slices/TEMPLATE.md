@@ -3,10 +3,12 @@
 **Branch:** `<milestone>/<nn>-<name>` **Depends on:** <slices or none>
 **Classification:** <code | docs>; <paper semantics or money: yes/no>; <sandbox, generated code,
 network, secrets, money or `unsafe`: yes/no>
-**Reviewers:** tests, rust [, security] [, spec] [, codex] (from the classification;
+**Reviewers:** tests, rust, codex [, security] [, spec] (from the classification;
 `docs/ORCHESTRATION.md`, Reviewers)
 **Size:** about <n> production lines, excluding tests and docs (target: about 400; split
 hardening into its own slice)
+
+**One-way door:** <yes: trust boundary / WIT or on-disk format / open decision / hard | no>
 
 ## Goal
 <one or two sentences>
@@ -45,6 +47,12 @@ evidence before approval: the approval-time CI run, or `scripts/gate-linux <head
 ## Out of scope
 - <explicitly not in this slice>
 
+## Alternatives considered
+One-way-door slices only (`docs/ORCHESTRATION.md`, Slice cycle step 1): the drafts (Codex and
+Claude, from brief `<path>` at `<sha>`), the base chosen and why, what was folded in from the
+others, what was rejected and why. Otherwise "n/a".
+
 ## Spec review
-<`reviewer-spec` comment URL or summary, and what changed because of it (`docs/ORCHESTRATION.md`,
-Slice cycle step 2)>
+<spec path and full SHA reviewed; the `reviewer-spec` outcome (and the Codex `spec` outcome on
+one-way-door slices): comment URL or summary, and what changed because of it
+(`docs/ORCHESTRATION.md`, Slice cycle step 2)>
