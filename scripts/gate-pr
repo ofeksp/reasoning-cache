@@ -14,6 +14,8 @@
 #                             is gone; a waiter prints the holder. Lock order: this target lock,
 #                             then the gate's slot (scripts/lib/gate-lib.sh).
 #   GATE_PR_NO_COMMENT=1      print the result but don't post it
+# A failed script test's whole output is kept in <dir>.failed/ next to the log (GATE_SCRIPT_FAILED_DIR,
+# tooling/03), since <dir> itself is removed at the end.
 # The gate runs with GATE_NO_STAMP=1 (a throwaway worktree has no use for a pass stamp) and
 # CARGO_INCREMENTAL=0 (incremental data only helps the next build of the same tree; slice
 # tooling/02, B10).
@@ -66,7 +68,7 @@ set +e
 # nothing redirects the build to an unlocked shared dir.
 if [[ -n "${GATE_PR_TARGET_DIR:-}" ]]; then build_target="$gate_target_path"; else build_target="$dir/target"; fi
 (cd "$dir" && env -u CARGO_BUILD_TARGET_DIR CARGO_TARGET_DIR="$build_target" \
-  CARGO_BUILD_BUILD_DIR="$build_target" CARGO_INCREMENTAL=0 GATE_NO_STAMP=1 scripts/gate "$level") 2>&1 | tee "$log"
+  CARGO_BUILD_BUILD_DIR="$build_target" CARGO_INCREMENTAL=0 GATE_NO_STAMP=1 GATE_SCRIPT_FAILED_DIR="$dir.failed" scripts/gate "$level") 2>&1 | tee "$log"
 status=${PIPESTATUS[0]}
 set -e
 if [[ -n "${GATE_PR_TARGET_DIR:-}" ]]; then exec 8>&-; fi
@@ -84,12 +86,26 @@ now="$(gh pr view "$n" --json headRefOid --jq .headRefOid)"
 moved=""
 [[ "$now" == "$head" ]] || moved=$'\n\n'"**The PR head moved to \`$now\` during the run: this result is for \`$head\` only.**"
 
+# The gate's phase summary (slice tooling/03, B1): its last "phase times" block, up to the failed
+# phase on a failure.
+phases="$(sed $'s/\x1b\\[[0-9;]*m//g' "$log" | awk '
+  /^\[gate:[a-z]+\] phase times/ { buf = $0; on = 1; next }
+  on && /^  [0-9]/ { buf = buf "\n" $0; next }
+  { on = 0 }
+  END { print buf }' | tr '`' "'")"
+
 body="$(cat <<EOF
 **gate-pr:** \`scripts/gate $level\` **$result** on head \`$head\`
 
 - Host: $(uname -sm), $(rustc -V), clean worktree at the exact head
 - Local log: \`$log\`
 - Duration: about $mins min$moved
+
+Phase times:
+
+\`\`\`
+${phases:-(none recorded)}
+\`\`\`
 
 <details><summary>Last 25 lines of the log</summary>
 

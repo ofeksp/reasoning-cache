@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# gate-weight: 12
 # Tests for the shared-target lock in scripts/gate-pr (slice tooling/01, A1-A3). A throwaway origin
 # serves refs/pull/<n>/head; a fake gh (below) reports the heads. PRs 8 and 9 carry a stub
 # scripts/gate driven by STUB_MODE; PR 7 carries the real scripts/gate with a stub cargo.
@@ -20,8 +21,13 @@ trap cleanup EXIT
 unset CI GATE_SLOT_HELD GATE_SLOT_OWNER CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS \
   CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR GATE_SLOT_WAIT GATE_NO_STAMP \
   GATE_PR_TARGET_DIR RUSTFLAGS GATE_POLL_INTERVAL GATE_REPORT_INTERVAL
+# Hermetic against an enclosing gate, gate-pr, merge-pr or pre-push hook (tooling/03 r4): none of
+# their knobs (GATE_*, MERGE_PR_*, PRE_COMMIT_*, PRE_PUSH_*) or build redirections reach the
+# throwaway gates below; what this test needs, it sets itself.
+unset $(env | sed -nE 's/^((GATE|MERGE_PR|PRE_COMMIT|PRE_PUSH)_[A-Za-z0-9_]*)=.*/\1/p') CARGO_INCREMENTAL \
+  CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
 export HOME="$t/home" XDG_CACHE_HOME="$t/cache" TMPDIR="$t/tmp" GATE_SLOTS=1 GATE_MIN_FREE_GB=0
-export GATE_POLL_INTERVAL=0.1 GATE_REPORT_INTERVAL=1 GATE_PR_NO_COMMENT=1 MARKS="$t" STUB="$t/gh"
+export GATE_POLL_INTERVAL=0.1 GATE_REPORT_INTERVAL=1 GATE_PR_NO_COMMENT=1 MARKS="$t" STUB="$t/gh" TEST_PID=$$
 mkdir -p "$HOME" "$TMPDIR" "$t/bin" "$STUB"
 
 # Minimal fake gh: `gh pr view <n> ...` prints the head recorded in $STUB/head-<n>. With
@@ -32,7 +38,7 @@ cat >"$t/bin/gh" <<'EOF'
 case "$1 $2" in
   "pr view")
     if [[ -e "$STUB/hold-view-$3" ]] && grep -q "^end" "$MARKS/order" 2>/dev/null; then
-      : >"$MARKS/view-held"; while [[ ! -e "$MARKS/view.release" ]]; do sleep 0.05; done
+      : >"$MARKS/view-held"; w=0; while [[ ! -e "$MARKS/view.release" ]] && [[ -d "$MARKS" ]] && kill -0 "$TEST_PID" 2>/dev/null && ((w++ < 1200)); do sleep 0.05; done
     fi
     cat "$STUB/head-$3" ;;
   "pr comment") cat >>"$STUB/posted" ;;
@@ -68,11 +74,12 @@ cat >"$repo/scripts/gate" <<'EOF'
 id="${STUB_ID:-x}"
 echo "start $id" >>"$MARKS/order"
 echo "$id ctd=${CARGO_TARGET_DIR-unset} cbtd=${CARGO_BUILD_TARGET_DIR-unset} bdir=${CARGO_BUILD_BUILD_DIR-unset} pwd=$(pwd -P)" >>"$MARKS/env"
+echo "$id failed=${GATE_SCRIPT_FAILED_DIR-unset} pwd=$(pwd -P)" >>"$MARKS/faileddir"
 case "${STUB_MODE:-}" in
-  hold) : >"$MARKS/$id.started"; while [ ! -e "$MARKS/$id.release" ]; do sleep 0.05; done ;;
+  hold) : >"$MARKS/$id.started"; w=0; while [ ! -e "$MARKS/$id.release" ] && [ -d "$MARKS" ] && kill -0 "$TEST_PID" 2>/dev/null && [ $w -lt 1200 ]; do sleep 0.05; w=$((w + 1)); done ;;
   orphan)
-    (while [ ! -e "$MARKS/$id.release" ]; do sleep 0.05; done; echo "child-exit $id" >>"$MARKS/order") >/dev/null 2>&1 </dev/null &
-    echo $$ >"$MARKS/$id.gate"; : >"$MARKS/$id.started"; exec sleep 60 ;;
+    (w=0; while [ ! -e "$MARKS/$id.release" ] && [ -d "$MARKS" ] && kill -0 "$TEST_PID" 2>/dev/null && [ $w -lt 1200 ]; do sleep 0.05; w=$((w + 1)); done; echo "child-exit $id" >>"$MARKS/order") >/dev/null 2>&1 </dev/null &
+    echo $$ >"$MARKS/$id.gate"; : >"$MARKS/$id.started"; exec perl -e 'for (1 .. 600) { exit 0 unless -d $ENV{MARKS} && kill(0, $ENV{TEST_PID}); select(undef, undef, undef, 0.1) }' ;;
 esac
 echo "end $id" >>"$MARKS/order"
 EOF
@@ -195,6 +202,18 @@ set +e; (exec "$gate_pr" 7 test) >"$t/e.out" 2>&1; re=$?; set -e
 set +e; (exec env GATE_PR_TARGET_DIR="$t3" "$gate_pr" 7 test) >"$t/f.out" 2>&1; rf=$?; set -e
 [[ $re == 0 && $rf == 0 ]] && grep -q PASS "$t/f.out" && [[ ! -e "$t3/gate-stamp" ]] &&
   ok "gate-pr writes no pass stamp in the shared target" || bad "A3: exits $re/$rf, $(ls -R "$t3" 2>&1 | head -5)" "$t/f.out"
+# tooling/03 B6: gate-pr keeps failed script-test output next to its log, outside the worktree
+# it removes: GATE_SCRIPT_FAILED_DIR=<worktree dir>.failed.
+line="$(head -n 1 "$t/faileddir" 2>/dev/null)"
+fdir="$(sed -n 's/.* failed=\([^ ]*\) .*/\1/p' <<<"$line")" wdir="${line##* pwd=}"
+[[ -n "$fdir" && "$fdir" == "$wdir.failed" ]] && ok "B6: gate-pr points the gate's kept failing output to <its dir>.failed" ||
+  bad "B6: GATE_SCRIPT_FAILED_DIR from gate-pr: '$line'" "$t/faileddir"
+# tooling/03 B1: the comment carries the gate's phase summary (the block after "Phase times").
+body="$(awk '/^\*\*gate-pr:\*\*/ { f = 1 } f' "$t/e.out")"
+summary="$(awk '/^Phase times:/ { f = 1 } /<details>/ { f = 0 } f' <<<"$body")"
+grep -q "phase times, slowest first (total" <<<"$summary" && grep -Eq "^  [0-9]+\.[0-9]s  tests \(excluding e2e\)" <<<"$summary" &&
+  grep -Eq "^  [0-9]+\.[0-9]s  rustfmt" <<<"$summary" && ok "B1: the gate-pr comment includes the phase summary" ||
+  bad "B1: no phase summary in the comment" "$t/e.out"
 
 # --- A gate that found no free slot is reported as busy, not as a failure of the head.
 mkdir -p "$XDG_CACHE_HOME/reasoning-cache/gate-slots"

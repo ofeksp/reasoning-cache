@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# gate-weight: 100
 # Tests for scripts/clean-targets (slice tooling/02, B2-B6, the "in use", "facts fail closed" and
 # "path safety" rules, Bounds). Everything lives in a throwaway directory: its own HOME, TMPDIR and
 # XDG_CACHE_HOME, a throwaway origin, a main checkout with linked worktrees, and a stub gh. One
@@ -17,7 +18,14 @@ real_cargo="$(rustup which cargo 2>/dev/null || command -v cargo)"
 real_rustc="$(rustup which rustc 2>/dev/null || command -v rustc)"
 t="$(cd "$(mktemp -d)" && pwd -P)"
 pids=()
+# Perl for a fixture process that holds something until killed: it also ends by itself once this
+# test's dir or this shell is gone, or after 10 min, so a killed test leaves nothing running
+# (slice tooling/03, B7).
+hold_pl='for (1 .. 6000) { exit 0 unless -d $ENV{HOLD_DIR} && kill(0, $ENV{HOLD_PID}); select(undef, undef, undef, 0.1) }'
+export HOLD_DIR="$t" HOLD_PID=$$
 cleanup() {
+  # Release the held cargo build first: killed, it would orphan its build script.
+  : >"$t/cargo.release" 2>/dev/null || true
   local p; for p in ${pids[@]+"${pids[@]}"}; do kill -9 "$p" 2>/dev/null || true; done
   wait 2>/dev/null || true
   chmod -R u+w "$t" 2>/dev/null || true
@@ -28,6 +36,11 @@ unset CI GATE_SLOT_HELD GATE_SLOT_OWNER CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RU
   CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR GATE_SLOT_WAIT GATE_NO_STAMP \
   GATE_PR_TARGET_DIR RUSTFLAGS GATE_POLL_INTERVAL GATE_REPORT_INTERVAL CLEAN_RECENT_MIN \
   CARGO_INCREMENTAL CARGO_HOME RUSTUP_TOOLCHAIN CLEAN_TEST_HOLD
+# Hermetic against an enclosing gate, gate-pr, merge-pr or pre-push hook (tooling/03 r4): none of
+# their knobs (GATE_*, MERGE_PR_*, PRE_COMMIT_*, PRE_PUSH_*) or build redirections reach the
+# throwaway gates below; what this test needs, it sets itself.
+unset $(env | sed -nE 's/^((GATE|MERGE_PR|PRE_COMMIT|PRE_PUSH)_[A-Za-z0-9_]*)=.*/\1/p') CARGO_INCREMENTAL \
+  CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
 export HOME="$t/home" XDG_CACHE_HOME="$t/cache" TMPDIR="$t/tmp" GATE_SLOTS=1 GATE_MIN_FREE_GB=0
 export GATE_POLL_INTERVAL=0.1 GATE_REPORT_INTERVAL=1 GATE_PR_NO_COMMENT=1 STUB="$t/stub"
 mkdir -p "$HOME" "$TMPDIR" "$t/bin" "$STUB"
@@ -332,7 +345,15 @@ echo 'pub fn f() {}' >"$crate/src/lib.rs"
 cat >"$crate/build.rs" <<EOF
 fn main() {
     std::fs::write("$t/cargo.started", "").unwrap();
-    while !std::path::Path::new("$t/cargo.release").exists() {
+    // Also ends once the test's dir or its shell is gone, or after 10 min (tooling/03, B7).
+    let alive = || std::process::Command::new("kill").args(["-0", "$$"]).status().is_ok_and(|s| s.success());
+    for i in 0..12000 {
+        if std::path::Path::new("$t/cargo.release").exists() || !std::path::Path::new("$t").is_dir() {
+            break;
+        }
+        if i % 20 == 0 && !alive() {
+            break;
+        }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
@@ -349,23 +370,23 @@ backdate "$wts/usecargo/target" # only the lock keeps it, not fresh files
 # A live gate slot naming useslot: a holder that keeps the slot's flock and records its own pid.
 perl -e 'use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die;
   truncate($f, 0); print $f "pid=$$ level=test start=2026-11-23T00:00:00 worktree=$ARGV[1]\n"; close STDOUT;
-  $f->flush; open(my $m, ">", "$ARGV[0].ready") or die; close $m; sleep 600' "$slots/slot-1" "$wts/useslot" &
+  $f->flush; open(my $m, ">", "$ARGV[0].ready") or die; close $m; '"$hold_pl" "$slots/slot-1" "$wts/useslot" &
 spid=$!; pids+=("$spid")
 waitfile "$slots/slot-1.ready" || bad "fixture: slot holder never started"
 # A stale slot record (dead pid, lock free) naming staleslot: not in use.
 echo "pid=999999 level=test start=2026-11-23T00:00:00 worktree=$wts/staleslot" >"$slots/slot-2"
 # A process with its cwd in a subdirectory of usecwd (as tests run in their crate dir).
-(cd "$wts/usecwd/crates/x" && exec sleep 600) &
+(cd "$wts/usecwd/crates/x" && exec perl -e "$hold_pl") &
 wpid=$!; pids+=("$wpid")
 # A file deep in usefresh's target rewritten in place (no directory mtime changes).
 touch "$wts/usefresh/target/debug/deps/libbig.rlib"
 # A held build lock under a target triple of usetriple.
 perl -e 'use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die;
-  open(my $m, ">", $ARGV[1]) or die; close $m; sleep 600' "$wts/usetriple/target/x86_64-unknown-linux-gnu/debug/.cargo-lock" "$t/triple.raw" &
+  open(my $m, ">", $ARGV[1]) or die; close $m; '"$hold_pl" "$wts/usetriple/target/x86_64-unknown-linux-gnu/debug/.cargo-lock" "$t/triple.raw" &
 tpid=$!; pids+=("$tpid")
 waitfile "$t/triple.raw" || bad "fixture: triple lock holder never started"
 # A process in a subdirectory of the in-use review copy review-rt-22.
-(cd "$tmp/review-rt-22/sub" && exec sleep 600) &
+(cd "$tmp/review-rt-22/sub" && exec perl -e "$hold_pl") &
 cpid22=$!; pids+=("$cpid22")
 
 # --- B6: --dry-run deletes nothing --------------------------------------------------------------
@@ -545,7 +566,7 @@ exists "$wts/nolsof/target/debug/deps/libbig.rlib" && grep -F "$wts/nolsof" "$t/
 # --- G3: TMPDIR as a symlinked (logical) path; lsof reports physical paths -------------------------
 ln -s "$tmp" "$t/tmplink"
 rcopy review-ln-23
-(cd "$t/tmplink/review-ln-23/sub" && exec sleep 600) &
+(cd "$t/tmplink/review-ln-23/sub" && exec perl -e "$hold_pl") &
 lnpid=$!; pids+=("$lnpid")
 set +e; (cd "$repo" && TMPDIR="$t/tmplink" exec "$scripts/clean-targets" --gate-pr-cap-gb 100) >"$t/alias.out" 2>&1; set -e
 [[ -d "$tmp/review-ln-23" ]] && grep -F "review-ln-23" "$t/alias.out" | grep -qi "current directory" &&
@@ -603,11 +624,59 @@ set +e; wait "$rpid"; rr=$?; wait "$bpid"; rb=$?; set -e
 [[ $rb == 0 && -d "$wts/racing/target/debug" ]] && ok "race: after the deletion the waiting build succeeds" ||
   bad "race: build exit $rb (clean-targets exit $rr)" "$t/race1.log" "$t/race.out"
 
+# --- tooling/03 B7: an interrupted test's CLEAN_TEST_HOLD(_RENAMED) waiter ends by itself -------
+# kill -9 of clean-targets while its deletion waits; once the hold file's dir is gone the waiter
+# exits and frees the target's cargo lock.
+for knob in CLEAN_TEST_HOLD CLEAN_TEST_HOLD_RENAMED; do
+  mkwt "intr-$knob" --old; mktarget "$wts/intr-$knob/target"; backdate "$wts/intr-$knob"
+  hd="$t/holddir-$knob"; mkdir -p "$hd"
+  (cd "$repo" && exec env "$knob=$hd/hold" "$scripts/clean-targets" --gate-pr-cap-gb 100) >"$t/intr.out" 2>&1 &
+  ipid=$!; pids+=("$ipid")
+  waitfile "$hd/hold.held" || bad "B7: $knob: the deletion never waited" "$t/intr.out"
+  kill -9 "$ipid"; wait "$ipid" 2>/dev/null || true
+  rm -rf "$hd"
+  # The waiting deletion (a perl process holding the target's locks, its arguments naming the
+  # target) is gone within 5 s.
+  freed=0
+  for i in $(seq 1 50); do
+    if ! pgrep -f "wt/intr-$knob/target" >/dev/null; then freed=1; break; fi
+    sleep 0.1
+  done
+  ((freed)) && ok "B7: $knob: after kill -9, the waiter ends once its dir is gone (its locks with it)" ||
+    bad "B7: $knob: the waiting deletion is still running 5 s after the hold dir went away: $(pgrep -fl "wt/intr-$knob/target")" "$t/intr.out"
+done
+
+# Each end condition of the waiter on its own (reviewer-tests round 2, m2).
+# (a) clean-targets alive, the hold file's dir removed: the deletion goes on at once.
+mkwt rhold1 --old; mktarget "$wts/rhold1/target"; backdate "$wts/rhold1"
+hd="$t/rholddir1"; mkdir -p "$hd"
+(cd "$repo" && exec env CLEAN_TEST_HOLD="$hd/hold" "$scripts/clean-targets" --gate-pr-cap-gb 100) >"$t/rh1.out" 2>&1 &
+cpid=$!; pids+=("$cpid")
+waitfile "$hd/hold.held" || bad "B7 (a): never waited" "$t/rh1.out"
+rm -rf "$hd"
+done1=0
+for i in $(seq 1 50); do alive "$cpid" || { done1=1; break; }; sleep 0.1; done
+((done1)) && ok "B7: hold dir removed while clean-targets runs: it finishes within 5 s" ||
+  bad "B7 (a): clean-targets still waiting 5 s after the hold dir went away" "$t/rh1.out"
+wait "$cpid" 2>/dev/null || true
+# (b) clean-targets killed, the hold dir kept: the waiter ends by itself.
+mkwt rhold2 --old; mktarget "$wts/rhold2/target"; backdate "$wts/rhold2"
+hd="$t/rholddir2"; mkdir -p "$hd"
+(cd "$repo" && exec env CLEAN_TEST_HOLD="$hd/hold" "$scripts/clean-targets" --gate-pr-cap-gb 100) >"$t/rh2.out" 2>&1 &
+cpid=$!; pids+=("$cpid")
+waitfile "$hd/hold.held" || bad "B7 (b): never waited" "$t/rh2.out"
+kill -9 "$cpid"; wait "$cpid" 2>/dev/null || true
+freed=0
+for i in $(seq 1 50); do pgrep -f "wt/rhold2/target" >/dev/null || { freed=1; break; }; sleep 0.1; done
+((freed)) && ok "B7: clean-targets killed, hold dir kept: the waiter ends within 5 s" ||
+  bad "B7 (b): waiter still running 5 s after clean-targets died: $(pgrep -fl "wt/rhold2/target")" "$t/rh2.out"
+rm -rf "$hd"
+
 # --- B3: a gate-pr run waiting for a slot is kept; B4: gate-pr target cap -----------------------
 g -C "$repo" push -q origin "$base:refs/pull/31/head"
 echo "$base" >"$STUB/head-31"
 perl -e 'use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die;
-  open(my $m, ">", "$ARGV[0].raw") or die; close $m; sleep 600' "$slots/slot-1" &
+  open(my $m, ">", "$ARGV[0].raw") or die; close $m; '"$hold_pl" "$slots/slot-1" &
 hpid=$!; pids+=("$hpid")
 waitfile "$slots/slot-1.raw" || bad "fixture: raw slot holder never started"
 (cd "$repo" && exec "$repo/scripts/gate-pr" 31 test) >"$t/gpwait.out" 2>&1 &
@@ -625,7 +694,7 @@ set +e; wait "$gpid"; rg=$?; set -e
 
 # B4: with the target lock held, the trim is skipped with a message.
 perl -e 'use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die;
-  open(my $m, ">", "$ARGV[0].raw") or die; close $m; sleep 600' "$gpt.lock" &
+  open(my $m, ">", "$ARGV[0].raw") or die; close $m; '"$hold_pl" "$gpt.lock" &
 lpid=$!; pids+=("$lpid")
 waitfile "$gpt.lock.raw" || bad "fixture: target lock holder never started"
 run_ct cap-held.out --gate-pr-cap-gb 0

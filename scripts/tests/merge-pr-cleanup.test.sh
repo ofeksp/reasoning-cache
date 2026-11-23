@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# gate-weight: 8
 # Tests for the post-merge cleanup in scripts/merge-pr (slice tooling/02, B1) and for "no
 # incremental data" in scripts/gate-pr and scripts/review-copy copies (B10). A throwaway origin
 # serves refs/pull/<n>/head, a stub gh reports heads and merges, and the PR heads carry a stub
@@ -18,6 +19,11 @@ unset CI GATE_SLOT_HELD GATE_SLOT_OWNER CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RU
   CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR GATE_SLOT_WAIT GATE_NO_STAMP \
   GATE_PR_TARGET_DIR RUSTFLAGS GATE_POLL_INTERVAL GATE_REPORT_INTERVAL CLEAN_RECENT_MIN \
   CARGO_INCREMENTAL CARGO_HOME RUSTUP_TOOLCHAIN CLEAN_TEST_HOLD STUB_GATE
+# Hermetic against an enclosing gate, gate-pr, merge-pr or pre-push hook (tooling/03 r4): none of
+# their knobs (GATE_*, MERGE_PR_*, PRE_COMMIT_*, PRE_PUSH_*) or build redirections reach the
+# throwaway gates below; what this test needs, it sets itself.
+unset $(env | sed -nE 's/^((GATE|MERGE_PR|PRE_COMMIT|PRE_PUSH)_[A-Za-z0-9_]*)=.*/\1/p') CARGO_INCREMENTAL \
+  CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
 export HOME="$t/home" XDG_CACHE_HOME="$t/cache" TMPDIR="$t/tmp" GATE_SLOTS=1 GATE_MIN_FREE_GB=0
 export GATE_POLL_INTERVAL=0.1 GATE_PR_NO_COMMENT=1 STUB="$t/stub" MARKS="$t"
 mkdir -p "$HOME" "$TMPDIR" "$t/bin" "$STUB"
@@ -114,7 +120,8 @@ for d in review-a-5 review-b-5 review-a-15 review-a-6 review-x-8 review-busy-5 r
 done
 # G3: copies of PR 5 in use: one being written now, one with a reviewer's process in a subdirectory.
 echo now >"$tmp/review-busy-5/sub/draft.md"
-(cd "$tmp/review-cwd-5/sub" && exec sleep 300) &
+# Ends by itself once the test dir or this shell is gone, or after 5 min (tooling/03, B7).
+(cd "$tmp/review-cwd-5/sub" && exec perl -e 'for (1 .. 3000) { exit 0 unless -d $ARGV[0] && kill(0, $ARGV[1]); select(undef, undef, undef, 0.1) }' "$t" $$) &
 cwdpid=$!
 # G1: a linked worktree named like a copy of PR 5, with uncommitted work: never a review copy.
 g -C "$repo" worktree add -q --detach "$tmp/review-wip-5" main

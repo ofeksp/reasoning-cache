@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# gate-weight: 4
 # Tests for scripts/codex-review with fake gh, codex and curl, in a throwaway git repo. Nothing
 # reaches the network or a model. Run: scripts/tests/codex-review.test.sh
 set -euo pipefail

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# gate-weight: 20
 # Tests for the machine-wide gate slots, the job cap and the disk floor in scripts/gate (slice
 # tooling/01, A4-A8, A10). Stub cargo/rustc on PATH; the gate runs in a throwaway repo with its
 # own HOME, so no real build runs and no stamp lands in a real target.
@@ -20,8 +21,13 @@ trap cleanup EXIT
 unset CI GATE_SLOT_HELD GATE_SLOT_OWNER CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS \
   CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR GATE_SLOT_WAIT GATE_NO_STAMP \
   GATE_PR_TARGET_DIR RUSTFLAGS GATE_POLL_INTERVAL GATE_REPORT_INTERVAL
+# Hermetic against an enclosing gate, gate-pr, merge-pr or pre-push hook (tooling/03 r4): none of
+# their knobs (GATE_*, MERGE_PR_*, PRE_COMMIT_*, PRE_PUSH_*) or build redirections reach the
+# throwaway gates below; what this test needs, it sets itself.
+unset $(env | sed -nE 's/^((GATE|MERGE_PR|PRE_COMMIT|PRE_PUSH)_[A-Za-z0-9_]*)=.*/\1/p') CARGO_INCREMENTAL \
+  CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
 export HOME="$t/home" XDG_CACHE_HOME="$t/cache" TMPDIR="$t/tmp" GATE_SLOTS=1 GATE_MIN_FREE_GB=0
-export GATE_POLL_INTERVAL=0.1 GATE_REPORT_INTERVAL=1 STUB_LOG="$t/cargo.log" MARKS="$t"
+export GATE_POLL_INTERVAL=0.1 GATE_REPORT_INTERVAL=1 STUB_LOG="$t/cargo.log" MARKS="$t" TEST_PID=$$
 mkdir -p "$HOME" "$TMPDIR" "$t/bin"
 slots="$XDG_CACHE_HOME/reasoning-cache/gate-slots"
 
@@ -42,7 +48,8 @@ if [[ "${1:-}" == nextest ]]; then
   fi
   if [[ -n "${STUB_HOLD:-}" ]]; then
     : >"$MARKS/$STUB_HOLD.started"
-    while [[ ! -e "$MARKS/$STUB_HOLD.release" ]]; do sleep 0.05; done
+    # Ends by itself once the test dir or the test is gone, or after 60 s (tooling/03, B7).
+    w=0; while [[ ! -e "$MARKS/$STUB_HOLD.release" ]] && [[ -d "$MARKS" ]] && kill -0 "$TEST_PID" 2>/dev/null && ((w++ < 1200)); do sleep 0.05; done
   fi
 fi
 exit 0
@@ -68,7 +75,7 @@ use_df() {
     recording) printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"$DF_LOG"\nexec "$REAL_DF" "$@"\n' >"$t/bin/df" ;;
     failing) printf '#!/bin/sh\necho "df: simulated failure" >&2\nexit 1\n' >"$t/bin/df" ;;
     # blocking: with DF_BLOCK set, mark df.started (pid in df.pid) and hang until df.release.
-    blocking) printf '#!/bin/sh\nif [ -n "$DF_BLOCK" ]; then echo $$ >"$MARKS/df.pid"; : >"$MARKS/df.started"\n  while [ ! -e "$MARKS/df.release" ]; do sleep 0.05; done; fi\nexec "$REAL_DF" "$@"\n' >"$t/bin/df" ;;
+    blocking) printf '#!/bin/sh\nif [ -n "$DF_BLOCK" ]; then echo $$ >"$MARKS/df.pid"; : >"$MARKS/df.started"\n  w=0; while [ ! -e "$MARKS/df.release" ] && [ -d "$MARKS" ] && kill -0 "$TEST_PID" 2>/dev/null && [ $w -lt 1200 ]; do sleep 0.05; w=$((w + 1)); done; fi\nexec "$REAL_DF" "$@"\n' >"$t/bin/df" ;;
   esac
   chmod +x "$t/bin/df"; : >"$DF_LOG"
 }

@@ -45,18 +45,29 @@ the agents' judgement). A rule that keeps being broken with `[none]` is the next
 | Level | Adds | When | Enforced by |
 |---|---|---|---|
 | `fast` | fmt, clippy `-D warnings`, machete | every commit | pre-commit hook |
-| `test` | tests and doctests (fakes/replay, no network); `scripts/tests/*.test.sh` and hook tests against fakes; about 10 min | implementer done; every push | `SubagentStop` hook (implementer, checks the pass stamp), pre-push hook |
+| `test` | tests and doctests (fakes/replay, no network); `scripts/tests/*.test.sh` and hook tests against fakes, in a bounded parallel pool; about 5-7 min (tooling/03) | implementer done; every push (except `merge-pr --update`'s own push, Hooks) | `SubagentStop` hook (implementer, checks the pass stamp), pre-push hook |
 | `full` | e2e on replayed fixtures, cargo-deny, gitleaks full history, release build | every code PR, on its exact head, at merge | `scripts/merge-pr`, which runs it before merging |
 | `docs` | **not cumulative:** gitleaks full history only | PRs touching only `docs/**`, `**/*.md`, `.claude/agents/**` | `scripts/merge-pr`; `docs.yml` in CI |
 | `live` | e2e against the real API, budget-capped (`ARC_BUDGET_USD`, default $5) | only the user, by hand | `ARC_LIVE=1`, denied to agents |
 
 **Merging.** `scripts/merge-pr <n> <full-sha>` checks that the PR head is still that SHA, runs
 `scripts/gate-pr <n> full` (`docs` for a docs-only PR) on it in a clean worktree (posting the
-result as a PR comment), and merges with `--match-head-commit` only if the gate passed. It is the
+result as a PR comment, with the gate's per-phase times), and merges with `--match-head-commit` only if
+the gate passed. It is the
 only way PRs merge (settings deny a direct `gh pr merge`; there is no branch protection), and it
 refuses a code PR whose head doesn't contain the latest `main`, before and after the gate run, so
 the gated tree is the tree that lands. `[script]` A gate comment posted by anyone else is not
-evidence.
+evidence. **The manager merges with `scripts/merge-pr --update <n> <full-sha>`** (tooling/03, owner
+decision O1 (d); plain `merge-pr` when the head already contains `main`): it merges the latest
+`origin/main` into the approved head in a throwaway worktree as the repository's git user, pushes
+that update commit only if the PR branch is still exactly the approved head (a lease; never forced
+past another push, no tags), then gates and merges exactly that head. A docs-only PR gets no update
+commit (plain `merge-pr`). A conflict stops it with the paths (the lead merges `main` in by hand);
+if `main` moves before or during the gate it updates and gates again, at most
+`MERGE_PR_UPDATE_TRIES` (3) attempts; a head moved by anyone else stops it. After the merge it also
+frees the target/ of worktrees at the approved head. Its own push skips the pre-push `gate test`
+(Hooks); the `gate fast` it runs instead builds cold in the throwaway worktree, outside the gate
+slots but with a slot's job cap (about 1-2 min of clippy, on every update attempt).
 Standing exception to "the manager merges": a PR that only touches `docs/handoffs/` and/or appends
 to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; it tells the manager.
 
@@ -82,7 +93,7 @@ to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; i
 - `SubagentStop` (implementer): passes at once when the working tree has a matching pass stamp
   (the pre-push hook's rule, `gate_stamp_matches` in `scripts/lib/gate-lib.sh`); otherwise it
   blocks with "run `scripts/gate test` in the background, wait for it, stop again". It never runs
-  the gate itself: a queued ~10 min gate would hit the hook timeout, and a killed hook lets the
+  the gate itself: a queued 5-7 min gate would hit the hook timeout, and a killed hook lets the
   agent stop unchecked. A second stop after a block is let through (pre-push and `merge-pr` are
   the backstop).
 - `PreToolUse` (Bash): `.claude/hooks/no-verify-hook.sh` refuses git commands that skip hooks
@@ -92,11 +103,24 @@ to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; i
 - **Pass stamp:** a passing `gate test` stamps the working tree's hash; the pre-push hook skips
   the gate when the pushed tree matches. Commit what you tested and push; don't re-run by hand.
 - **Pre-push** runs `gate test` through the slot queue like any other run (no time limit unless
-  `GATE_SLOT_WAIT` is set); the stamp skip is unchanged.
+  `GATE_SLOT_WAIT` is set); the stamp skip is unchanged. **`merge-pr --update` skip** (tooling/03,
+  owner decision O1 (d)): for `merge-pr --update`'s own push of its update commit the hook runs
+  `gate fast` instead of `gate test`, says so with the SHA and writes no stamp, only when all hold:
+  a one-shot authorisation from that `merge-pr` run (`MERGE_PR_UPDATE_AUTH`, a file in a
+  `merge-pr-auth.*` dir, owned, not a symlink) names exactly this SHA, previous remote head and
+  branch, and the `merge-pr` process it names is alive and an ancestor of the hook (only then is it
+  used up, so a leftover variable or file authorises nothing); and the pushed commit has exactly two
+  parents, the remote branch head first and the remote's live `main` (`git ls-remote`, not the
+  local `origin/main` ref) or an ancestor of it second, with the conflict-free merge of the two as
+  its tree. Anything else runs `gate test`. This guards against accidents, not against a same-user
+  agent forging it (such an agent can forge a pass stamp too): the guarantee is that the head is
+  never merged without `gate full` passing on it. `[hook]`
 
 **Running gates on one machine** (slice tooling/01; mechanism and lock order in
 `scripts/lib/gate-lib.sh`). None of this applies when `CI` is set.
-- **`gate test` takes about 10 minutes.** Agents run it in the background (Bash with
+- **`gate test` takes about 5-7 minutes** (tooling/03: the Wasm compiler stack is optimised in
+  the dev/test profile, script tests run in a bounded pool; each run prints its per-phase times and
+  a summary). Agents run it in the background (Bash with
   `run_in_background`) and wait for its completion notification instead of polling or re-running.
 - **Slots.** `gate test|full|live` holds one of `GATE_SLOTS` (default 2, 1..64) machine-wide slots
   for the whole run. When all are busy it waits, printing the holders (pid, worktree, level, start
@@ -161,7 +185,8 @@ to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; i
   Never run it while a slice task is running (the in-use rule is a backstop, not a licence).
   `gate-pr` and review copies build without incremental data; dev builds carry line tables only
   (dependencies none). The featureless `cargo test -p arc-host --doc` step (D26) stays, so
-  wasmtime/cranelift are still built twice for tests (B8 not achieved without crate changes).
+  wasmtime/cranelift are still built twice for tests (B8 not achieved without crate changes; about
+  25 s of a cold gate, tooling/03 item 6).
 - **gate-linux time limit.** The whole guest side of a run (lock wait, checkout, gate) runs under a
   supervisor that stops every process of the run (descendants, their process groups, the session)
   when the host side exits, and the gate under one that does the same after `GATE_LINUX_TIMEOUT`
@@ -206,8 +231,9 @@ to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; i
    itself. If round-2 majors land where round-1 majors were, stop fixing: write down the
    assumption both fixes shared and check it against the spec, then amend the spec (within the
    lead's authority) or escalate.
-6. **Finish.** Commit the slice handoff (`docs/handoffs/TEMPLATE.md`) on the branch, merge the
-   latest `main` in, start the approval-time CI run if required (Gates), and end the turn with
+6. **Finish.** Commit the slice handoff (`docs/handoffs/TEMPLATE.md`) on the branch, merge `main`
+   in only to resolve conflicts (and after a `merge-pr --update` conflict refusal; bringing a branch
+   up to date is `merge-pr --update`'s job, and its update commit needs no handoff change), start the approval-time CI run if required (Gates), and end the turn with
    the approval request: PR link, full head SHA, criteria → code + test mapping, review outcome,
    CI run if any. The lead is then done: the manager merges, and resumes the lead only if the
    merge gate fails or changes are needed. If the head changes after that, the lead updates the
@@ -251,7 +277,7 @@ to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; i
   `unwrap`/`expect`/`panic!`/`unsafe`/`#[allow`, deps via `[workspace.dependencies]`,
   `deny.toml`, ARCHITECTURE rows match the claims), and security sign-off where the matrix
   requires it. If the PR adds a decision, it re-runs `scripts/next-decision` to rule out a
-  collision. Then it runs `scripts/merge-pr <n> <full-sha>` in the background and updates
+  collision. Then it runs `scripts/merge-pr --update <n> <full-sha>` in the background and updates
   `PLAN.md`. A failed gate goes back to the lead. Don't answer a lead notification that asks for nothing.
   When a sixth follow-up opens mid-milestone, schedule a cleanup slice right away.
 - **Keeps working without asking**: next slice, next milestone, merges, checkpoints. Only the

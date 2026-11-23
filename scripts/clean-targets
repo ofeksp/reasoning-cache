@@ -3,7 +3,8 @@
 # throwaway copies; never a worktree, a branch or an uncommitted file.
 #
 # Usage: scripts/clean-targets [--dry-run] [--days N] [--gate-pr-cap-gb N]
-#        scripts/clean-targets --after-merge <pr> <full-head-sha> [--dry-run]   (run by merge-pr)
+#        scripts/clean-targets --after-merge <pr> <full-head-sha> [--also-head <sha>]... [--dry-run]
+#                                                                         (run by merge-pr)
 #
 # A full run deletes:
 #   - the target/ of a linked worktree of this repository (never the main checkout's) that is
@@ -25,7 +26,9 @@
 #
 # --after-merge <pr> <sha>: only the target/ of every linked worktree whose HEAD is <sha> (PR
 # <pr>'s merged head, on any local branch or detached), and that PR's review copies; nothing for
-# a cross-repository PR.
+# a cross-repository PR. --also-head <sha> (merge-pr --update, tooling/03): also the worktrees at
+# <sha>, an earlier head of the PR that the merged head contains (the approved head before
+# merge-pr's update commit); a <sha> the merged head does not contain is skipped with a warning.
 #
 # In use (skipped, with the reason): a cargo build lock held anywhere in it (any profile or
 # target triple); a gate slot held by a live gate whose record names that directory or worktree;
@@ -58,7 +61,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 usage() { sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p;}' "$0"; }
 die64() { echo "clean-targets: $*" >&2; exit 64; }
 
-dry=0 days=7 cap=20 mode=all pr="" sha=""
+dry=0 days=7 cap=20 mode=all pr="" sha="" also=()
 num() { [[ "${2:-}" =~ ^[0-9]{1,6}$ ]] || die64 "$1 needs a whole number (at most 6 digits), not '${2:-}'"; }
 while (($#)); do
   case "$1" in
@@ -72,6 +75,9 @@ while (($#)); do
       [[ "$pr" =~ ^[0-9]{1,9}$ ]] || die64 "--after-merge needs a PR number, not '$pr'"
       [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || die64 "--after-merge needs the full 40-character head SHA, not '$sha'"
       shift 2 ;;
+    --also-head)
+      [[ "${2:-}" =~ ^[0-9a-f]{40}$ ]] || die64 "--also-head needs a full 40-character SHA, not '${2:-}'"
+      also+=("$2"); shift ;;
     *) die64 "unknown argument: $1 (see --help)" ;;
   esac
   shift
@@ -232,7 +238,7 @@ delete_dir() {
   local locks=()
   while IFS= read -r out; do locks+=("$out"); done < <(cargo_locks "$dir")
   s=0
-  out="$(perl -e '
+  out="$(CLEAN_TARGETS_PID=$$ perl -e '
     use strict; use warnings; use Fcntl qw(:flock); use File::Find; use File::Basename;
     my ($dir, @locks) = @ARGV; my @held;
     for my $l (@locks) {
@@ -243,8 +249,12 @@ delete_dir() {
       }
       push @held, $f;
     }
+    # The test-knob wait also ends once the dir of <file> or this clean-targets run is gone, or after 120 s
+    # (tooling/03, B7), so an interrupted test leaves no waiter holding the locks.
+    my $parent = $ENV{CLEAN_TARGETS_PID} || getppid();
     sub hold { my $h = shift or return; if (open(my $m, ">", "$h.held")) { close $m }
-      select(undef, undef, undef, 0.05) until -e $h; }
+      my $d = dirname($h);
+      for (1 .. 2400) { last if -e $h || !-d $d || !kill(0, $parent); select(undef, undef, undef, 0.05) } }
     hold($ENV{CLEAN_TEST_HOLD});
     # Ignore-everything file, so the renamed dir (and an interrupted deletion) never shows up in
     # git status or the gate stamp key; removed last.
@@ -378,11 +388,19 @@ if [[ "$mode" == after-merge ]]; then
   if [[ "$state" != MERGED || "$oid" != "$sha" || -z "$branch" ]]; then
     warn "PR #$pr is $state at ${oid:-?}, not merged at $sha: nothing cleaned"; exit "$rc"
   fi
+  heads=("$sha")
+  for h in ${also[@]+"${also[@]}"}; do
+    if G merge-base --is-ancestor "$h" "$sha" 2>/dev/null; then heads+=("$h")
+    else warn "--also-head $h: not contained in the merged head $sha (or unknown here): its worktrees are kept"; fi
+  done
   for ((i = 1; i < ${#wt_path[@]}; i++)); do
-    [[ "${wt_head[$i]}" == "$sha" ]] || continue
+    hit=""
+    for h in "${heads[@]}"; do [[ "${wt_head[$i]}" == "$h" ]] && hit="$h"; done
+    [[ -n "$hit" ]] || continue
     if ! tgt="$(wt_target "$i")"; then echo "skip ${wt_path[$i]}: $tgt"; continue; fi
     [[ -d "$tgt" ]] || continue
-    delete_dir "$tgt" "${tgt%/target}" target "PR #$pr merged at $sha" || true
+    why="PR #$pr merged at $sha"; [[ "$hit" == "$sha" ]] || why="$why (contains its earlier head $hit)"
+    delete_dir "$tgt" "${tgt%/target}" target "$why" || true
   done
   if [[ -n "$tmp_p" && "$tmp_p" != / && "$tmp_p" != "$home_p" ]]; then
     for d in "$tmp_p"/review-*-"$pr"; do

@@ -72,9 +72,13 @@ fn cargo_home() -> PathBuf {
 /// One cache function, built through `build_function` exactly as M4's builder output will be.
 struct Built {
     wasm: Vec<u8>,
-    build_time: Duration,
+    /// `None` when this process reused the run's shared build ([`shared_build`]).
+    build_time: Option<Duration>,
 }
 
+/// The component of `guests/gsm8k/<file>`, built at most once per nextest run (tooling/03, B3):
+/// every test process of the run shares it through [`shared_build`] under `target/e2e-gsm8k-run`.
+/// The build itself is the real one, with the production `BuildOptions`.
 fn build(file: &str) -> Built {
     let root = workspace_root();
     let source = std::fs::read_to_string(root.join("guests/gsm8k").join(file)).unwrap();
@@ -84,13 +88,163 @@ fn build(file: &str) -> Built {
     config.target_dir = root.join("target/guests-fn");
     config.work_dir = root.join("target/guests-fn-work");
     config.registry_source = cargo_home();
-    let start = Instant::now();
-    let path = build_function_with_config(&source, &SourceGate::default(), &cache, &config)
-        .unwrap_or_else(|e| panic!("building gsm8k/{file}: {e}"));
-    Built {
-        wasm: std::fs::read(path).unwrap(),
-        build_time: start.elapsed(),
+    let max_bytes = config.max_wasm_bytes;
+    let mut build_time = None;
+    let wasm = shared_build(
+        &root.join("target/e2e-gsm8k-run"),
+        run_id(),
+        file,
+        &source,
+        max_bytes,
+        || {
+            let start = Instant::now();
+            let path = build_function_with_config(&source, &SourceGate::default(), &cache, &config)
+                .unwrap_or_else(|e| panic!("building gsm8k/{file}: {e}"));
+            build_time = Some(start.elapsed());
+            std::fs::read(path).unwrap()
+        },
+    );
+    Built { wasm, build_time }
+}
+
+/// nextest's id of this run (one UUID in every test process of a `cargo nextest run`), or a
+/// process-unique id (plain `cargo test`), so a record of an earlier run is never trusted.
+fn run_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        std::env::var("NEXTEST_RUN_ID")
+            .ok()
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                format!("process-{}-{nanos}", std::process::id())
+            })
+    })
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+/// The longest record [`shared_build`] writes or reads: a run id (nextest's is a 36-character
+/// UUID) and two hex digests. A longer file is corrupt and is never read past this.
+const MAX_RECORD_BYTES: u64 = 1024;
+
+/// Runs older than this lose their shared builds (their directory) to the next run.
+const STALE_RUN: Duration = Duration::from_hours(24);
+
+/// The component of `source` (named `name`) for run `run`, shared by every process of the run
+/// through `dir` (tooling/03, B3). Each run has its own directory `<dir>/run-<sha256 of run>`, so
+/// an overlapping run never replaces another's builds. Under the exclusive lock `<dir>/lock`, a
+/// record `<name>.built` ("<run>\n<sha256 of source>\n<sha256 of component>", read at most
+/// [`MAX_RECORD_BYTES`]) and the component `<name>.wasm` written by this run for exactly this
+/// source are reused; anything else (no record, another source, a missing, truncated, oversized
+/// or altered component, an oversized record) is never used: `build` runs and its bytes replace
+/// both, each published by rename. The lock is held until the bytes are read, so no reader sees
+/// a partial write. Run directories untouched for [`STALE_RUN`] are removed.
+fn shared_build(
+    dir: &Path,
+    run: &str,
+    name: &str,
+    source: &str,
+    max_bytes: u64,
+    build: impl FnOnce() -> Vec<u8>,
+) -> Vec<u8> {
+    std::fs::create_dir_all(dir).unwrap();
+    let lock = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(dir.join("lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let run_dir = dir.join(format!("run-{}", &sha256_hex(run.as_bytes())[..16]));
+    std::fs::create_dir_all(&run_dir).unwrap();
+    // Marks this run's directory as in use (its mtime), so the cleanup below keeps it.
+    std::fs::write(run_dir.join("used"), b"").unwrap();
+    remove_stale_runs(dir, &run_dir);
+    let record = run_dir.join(format!("{name}.built"));
+    let wasm = run_dir.join(format!("{name}.wasm"));
+    let source_digest = sha256_hex(source.as_bytes());
+    if let Some(bytes) = reusable(&record, &wasm, run, &source_digest, max_bytes) {
+        return bytes;
     }
+    let bytes = build();
+    let publish = |path: &Path, contents: &[u8]| {
+        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+        std::fs::write(&tmp, contents).unwrap();
+        std::fs::rename(&tmp, path).unwrap();
+    };
+    // The record goes last: until it names this run, the component is not trusted.
+    let _ = std::fs::remove_file(&record);
+    publish(&wasm, &bytes);
+    let line = format!("{run}\n{source_digest}\n{}", sha256_hex(&bytes));
+    publish(&record, line.as_bytes());
+    bytes
+}
+
+/// Removes the `run-*` directories in `dir` other than `keep` whose `used` mark is older than
+/// [`STALE_RUN`] (or missing and the directory itself that old). Best effort.
+fn remove_stale_runs(dir: &Path, keep: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_run = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("run-"));
+        if !is_run || path == keep {
+            continue;
+        }
+        let used = std::fs::metadata(path.join("used")).or_else(|_| std::fs::metadata(&path));
+        let stale = used
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > STALE_RUN);
+        if stale {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// The shared component, if its record (at most [`MAX_RECORD_BYTES`]) is this run's, for this
+/// source, and the component is exactly what the record says (read at most `max_bytes` + 1
+/// bytes).
+fn reusable(
+    record: &Path,
+    wasm: &Path,
+    run: &str,
+    source_digest: &str,
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut raw = Vec::new();
+    std::fs::File::open(record)
+        .ok()?
+        .take(MAX_RECORD_BYTES + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > MAX_RECORD_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(raw).ok()?;
+    let mut lines = text.lines();
+    let (r, s, w) = (lines.next()?, lines.next()?, lines.next()?);
+    if r != run || s != source_digest || lines.next().is_some() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(wasm)
+        .ok()?
+        .take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= max_bytes && sha256_hex(&bytes) == w).then_some(bytes)
 }
 
 /// One executor and one registry with the three functions, for every run of a test.
@@ -99,7 +253,7 @@ struct Gsm8k {
     registry: Arc<FunctionRegistry>,
     embedder: Arc<dyn Embedder>,
     /// `(file, component bytes, largest core function body, build time)`.
-    builds: Vec<(&'static str, usize, usize, Duration)>,
+    builds: Vec<(&'static str, usize, usize, Option<Duration>)>,
 }
 
 impl Gsm8k {
@@ -629,7 +783,11 @@ fn calibration_headroom() {
             measured: *body as f64,
             default: config.max_function_body_bytes as f64,
         });
-        eprintln!("built gsm8k/{file}: {bytes} bytes (largest function body {body}) in {time:?}");
+        let how = time.map_or_else(
+            || "shared by an earlier test of this run".to_owned(),
+            |t| format!("built in {t:?}"),
+        );
+        eprintln!("gsm8k/{file}: {bytes} bytes (largest function body {body}), {how}");
     }
     caller.finish();
     // Two caps not in `InvocationStats`: the components the executor keeps linked (the
@@ -662,4 +820,239 @@ fn calibration_headroom() {
         }
     }
     assert!(over.is_empty(), "e2e uses more than 1/10 of: {over:#?}");
+}
+
+// --- The per-run shared build (tooling/03, B3) ----------------------------------------------
+
+/// Counts the builds `shared_build` asks for, across processes: one line per build in `log`.
+fn counting(log: &Path, bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut f = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(log)
+        .unwrap();
+    writeln!(f, "build {}", std::process::id()).unwrap();
+    bytes.to_vec()
+}
+
+fn count(log: &Path) -> usize {
+    std::fs::read_to_string(log).map_or(0, |t| t.lines().count())
+}
+
+const SOURCES: [(&str, &str); 3] = [
+    ("entry.rs", "fn entry() {}"),
+    ("multiply.rs", "fn multiply() {}"),
+    ("add.rs", "fn add() {}"),
+];
+
+/// Runs only as a child of `shared_build_runs_each_source_once_across_processes`: asks for the
+/// three sources from `ARC_SHARE_DIR` in run `ARC_SHARE_RUN`.
+#[test]
+fn shared_build_child() {
+    let (Some(dir), Ok(run)) = (
+        std::env::var_os("ARC_SHARE_DIR"),
+        std::env::var("ARC_SHARE_RUN"),
+    ) else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    for (name, source) in SOURCES {
+        let got = shared_build(&dir, &run, name, source, 1 << 20, || {
+            // Slow, so the other processes queue on the lock meanwhile.
+            std::thread::sleep(Duration::from_millis(200));
+            counting(&dir.join("log"), source.as_bytes())
+        });
+        assert_eq!(got, source.as_bytes(), "{name}");
+    }
+}
+
+/// Four test processes of one run, each asking for the three sources: three builds in all;
+/// a new run builds again.
+#[test]
+fn shared_build_runs_each_source_once_across_processes() {
+    let dir = tempfile::tempdir().unwrap();
+    let run_children = |run: &str| {
+        let children: Vec<_> = (0..4)
+            .map(|_| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["shared_build_child", "--exact", "--test-threads=1"])
+                    .env("ARC_SHARE_DIR", dir.path())
+                    .env("ARC_SHARE_RUN", run)
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for mut c in children {
+            assert!(c.wait().unwrap().success());
+        }
+    };
+    run_children("run-1");
+    assert_eq!(count(&dir.path().join("log")), 3, "one build per source");
+    run_children("run-2");
+    assert_eq!(count(&dir.path().join("log")), 6, "a new run builds again");
+}
+
+/// What is shared is used only when it is this run's, for this source, and intact; anything else
+/// is rebuilt (and the rebuilt bytes are what the caller gets).
+#[test]
+fn shared_build_rebuilds_a_record_it_cannot_trust() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let log = d.join("log");
+    let get = |run: &str, source: &str| {
+        shared_build(d, run, "entry.rs", source, 64, || {
+            counting(&log, source.as_bytes())
+        })
+    };
+    assert_eq!(get("r", "one"), b"one");
+    assert_eq!(get("r", "one"), b"one");
+    assert_eq!(count(&log), 1, "reused within the run");
+
+    assert_eq!(get("r", "two"), b"two");
+    assert_eq!(count(&log), 2, "another source is rebuilt");
+
+    let run_dir = d.join(format!("run-{}", &sha256_hex(b"r")[..16]));
+    let wasm = run_dir.join("entry.rs.wasm");
+    std::fs::write(&wasm, b"tw").unwrap(); // truncated
+    assert_eq!(get("r", "two"), b"two");
+    assert_eq!(count(&log), 3, "a truncated component is rebuilt");
+
+    std::fs::write(&wasm, b"twx").unwrap(); // same length, other bytes
+    assert_eq!(get("r", "two"), b"two");
+    assert_eq!(count(&log), 4, "an altered component is rebuilt");
+
+    std::fs::remove_file(&wasm).unwrap();
+    assert_eq!(get("r", "two"), b"two");
+    assert_eq!(count(&log), 5, "a missing component is rebuilt");
+
+    let record = run_dir.join("entry.rs.built");
+    let text = std::fs::read_to_string(&record).unwrap();
+    std::fs::write(&record, text.lines().take(2).collect::<Vec<_>>().join("\n")).unwrap();
+    assert_eq!(get("r", "two"), b"two");
+    assert_eq!(count(&log), 6, "a partial record is rebuilt");
+
+    // A component over the size cap is never reused, even when its record matches.
+    let big = "x".repeat(65);
+    assert_eq!(get("r", &big), big.as_bytes());
+    assert_eq!(get("r", &big), big.as_bytes());
+    assert_eq!(
+        count(&log),
+        8,
+        "a component over the size cap is never reused"
+    );
+
+    // A record that is far too long is not read (bounded) and is rebuilt.
+    assert_eq!(get("r", "two"), b"two");
+    let built = count(&log);
+    std::fs::write(&record, "x".repeat(1 << 20)).unwrap();
+    assert_eq!(get("r", "two"), b"two");
+    assert_eq!(count(&log), built + 1, "an oversized record is rebuilt");
+
+    // Another run builds for itself and does not evict this run's build (A, B, A: two builds).
+    let before = count(&log);
+    assert_eq!(get("other-run", "two"), b"two");
+    assert_eq!(get("r", "two"), b"two");
+    assert_eq!(get("other-run", "two"), b"two");
+    assert_eq!(
+        count(&log),
+        before + 1,
+        "overlapping runs keep their own builds"
+    );
+}
+
+/// A run directory left by a run more than a day ago is removed; a recent one is kept.
+#[test]
+fn shared_build_removes_stale_runs_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let old = d.join("run-0000000000000000");
+    let recent = d.join("run-1111111111111111");
+    for r in [&old, &recent] {
+        std::fs::create_dir_all(r).unwrap();
+        std::fs::write(r.join("used"), b"").unwrap();
+    }
+    let two_days = std::time::SystemTime::now() - Duration::from_hours(48);
+    std::fs::File::options()
+        .write(true)
+        .open(old.join("used"))
+        .unwrap()
+        .set_modified(two_days)
+        .unwrap();
+    shared_build(d, "now", "entry.rs", "src", 64, || b"src".to_vec());
+    assert!(!old.exists(), "a stale run's directory is removed");
+    assert!(recent.exists(), "a recent run's directory is kept");
+}
+
+/// The run id is nextest's run id when nextest runs the tests (one id for every test process of
+/// a run), else unique to this process: never a constant, so a record of an earlier run is not
+/// trusted.
+#[test]
+fn run_id_is_this_runs_id() {
+    match std::env::var("NEXTEST_RUN_ID") {
+        Ok(id) if !id.is_empty() => assert_eq!(run_id(), id),
+        _ => assert!(
+            run_id().starts_with(&format!("process-{}-", std::process::id())),
+            "{}",
+            run_id()
+        ),
+    }
+}
+
+/// The record read is bounded (from reviewer-tests round 2): a record that never ends (a FIFO
+/// whose writer stays open) is given up on after `MAX_RECORD_BYTES` + 1 bytes and rebuilt,
+/// instead of hanging (or, for a symlink to `/dev/zero`, eating memory).
+#[test]
+fn shared_build_record_read_is_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().to_path_buf();
+    let run_dir = d.join(format!("run-{}", &sha256_hex(b"r")[..16]));
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let record = run_dir.join("entry.rs.built");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&record)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let writer_path = record.clone();
+    // The writer: 4 KiB, then keeps the FIFO open for 30 s.
+    std::thread::spawn(move || {
+        use std::io::Write as _;
+        let mut f = std::fs::File::options()
+            .write(true)
+            .open(&writer_path)
+            .unwrap();
+        let _ = f.write_all(&[b'x'; 4096]);
+        std::thread::sleep(Duration::from_secs(30));
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let got = shared_build(&d, "r", "entry.rs", "src", 64, || b"built".to_vec());
+        let _ = tx.send(got);
+    });
+    let got = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("shared_build hung reading an endless record: the read is not bounded");
+    assert_eq!(got, b"built");
+}
+
+/// A run directory without a `used` mark is judged by its own age (from reviewer-tests round 2):
+/// removed when older than a day.
+#[test]
+fn shared_build_removes_stale_run_without_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let old = d.join("run-2222222222222222");
+    std::fs::create_dir_all(&old).unwrap();
+    let two_days = std::time::SystemTime::now() - Duration::from_hours(48);
+    std::fs::File::open(&old)
+        .unwrap()
+        .set_modified(two_days)
+        .unwrap();
+    shared_build(d, "now", "entry.rs", "src", 64, || b"src".to_vec());
+    assert!(
+        !old.exists(),
+        "an old run directory without a used mark is removed"
+    );
 }
