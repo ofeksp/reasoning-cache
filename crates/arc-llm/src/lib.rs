@@ -11,6 +11,7 @@ pub mod fake;
 mod http;
 pub mod pricing;
 pub mod replay;
+mod scan;
 pub mod transport;
 pub mod wire;
 

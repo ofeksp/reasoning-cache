@@ -373,3 +373,57 @@ fn padded_or_empty_key_is_refused() {
     }
     assert!(HttpTransport::new("https://api.anthropic.com", key(), DEFAULT_TIMEOUT).is_ok());
 }
+
+/// A3: a 2xx reply that is valid JSON except one invalid UTF-8 byte inside a text string.
+/// Returns the bad body and the same body without that byte (valid UTF-8).
+pub(crate) fn non_utf8_reply() -> (Vec<u8>, String) {
+    let body = |text: &[u8]| {
+        let mut b = br#"{"id":"msg_test","type":"message","role":"assistant","model":"claude-haiku-5-5","content":[{"type":"text","text":""#.to_vec();
+        b.extend_from_slice(text);
+        b.extend_from_slice(
+            br#""}],"stop_reason":"end_turn","usage":{"input_tokens":120,"output_tokens":30}}"#,
+        );
+        b
+    };
+    let valid = String::from_utf8(body(b"4")).unwrap();
+    (body(b"4\xff"), valid)
+}
+
+/// A3: a 2xx body that is not UTF-8 is a failure after sending (never decoded lossily);
+/// the error carries no body bytes, and a recorder writes nothing for it. A valid body is
+/// returned and recorded unchanged.
+#[tokio::test]
+async fn non_utf8_success_body_is_a_sent_failure_and_not_recorded() {
+    let (bad, valid) = non_utf8_reply();
+    for (status, body, ok) in [
+        (200, bad.clone(), false),
+        (201, bad, false),
+        (200, valid.clone().into_bytes(), true),
+    ] {
+        let server = MockServer::start().await;
+        let tpl = ResponseTemplate::new(status).set_body_raw(body, "application/json");
+        Mock::given(method("POST"))
+            .respond_with(tpl)
+            .mount(&server)
+            .await;
+        let dir = crate::test_util::private_tempdir();
+        let t = HttpTransport::new(&server.uri(), key(), DEFAULT_TIMEOUT).unwrap();
+        let rec = RecordingTransport::new(t, dir.path(), vec![key()]).unwrap();
+        let out = rec.send(&req()).await;
+        assert_eq!(rec.take_record_errors(), [], "{status}");
+        let written = std::fs::read_dir(dir.path()).unwrap().count();
+        if ok {
+            assert_eq!(out.unwrap().body, valid);
+            assert_eq!(written, 1);
+        } else {
+            assert_eq!(
+                out.unwrap_err(),
+                TransportError::Network {
+                    message: format!("HTTP {status} body is not UTF-8"),
+                    sent: true,
+                }
+            );
+            assert_eq!(written, 0, "{status}: nothing recorded");
+        }
+    }
+}

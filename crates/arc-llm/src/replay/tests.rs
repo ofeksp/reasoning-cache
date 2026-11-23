@@ -1,5 +1,6 @@
 use super::*;
 use crate::fake::FakeTransport;
+use crate::scan::may_contain;
 use crate::wire::{CacheTtl, Effort, Message, SystemBlock, ThinkingDisplay};
 use crate::{Role, RoleConfig};
 use pollster::block_on;
@@ -7,7 +8,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/replay");
-const SECRET: &str = "test-secret-value-42";
+pub(crate) const SECRET: &str = "test-secret-value-42";
 
 fn t_request(text: &str) -> MessagesRequest {
     RoleConfig::default_for(Role::Target)
@@ -16,7 +17,7 @@ fn t_request(text: &str) -> MessagesRequest {
 }
 
 /// A 2xx body whose text block is `text`, JSON-escaped as the API would send it.
-fn ok_body(text: &str) -> String {
+pub(crate) fn ok_body(text: &str) -> String {
     json!({
         "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-haiku-5-5",
         "content": [{"type": "text", "text": text}],
@@ -768,8 +769,23 @@ fn recording_refuses_hidden_secrets() {
             two_blocks("sk-a", "nt-api03-SECRETVALUE"),
             false,
         ),
+        // Round 1 (security addendum): the first block starts with a JSON value the nested
+        // scan decodes; its strings must not split the field's concatenation.
+        (
+            "split across blocks, after a quoted word",
+            two_blocks(r#""w" sk-a"#, "nt-api03-SECRETVALUE"),
+            false,
+        ),
+        (
+            "split across blocks, after an array",
+            two_blocks(r#"["w"] sk-a"#, "nt-api03-SECRETVALUE"),
+            false,
+        ),
     ];
     for (name, body, unscannable) in cases {
+        if !unscannable {
+            assert!(may_contain(&body, KEY), "{name}: kept body");
+        }
         let dir = crate::test_util::private_tempdir();
         let fake = FakeTransport::new();
         fake.push_raw(body.clone());
@@ -802,7 +818,7 @@ fn recording_refuses_hidden_secrets() {
 
 /// Records `body` for one request with `secret`; returns the record errors, whether a file
 /// was written and whether the run latched.
-fn record_one(body: &str, secret: &str) -> (Vec<RecordError>, bool, bool) {
+pub(crate) fn record_one(body: &str, secret: &str) -> (Vec<RecordError>, bool, bool) {
     let dir = crate::test_util::private_tempdir();
     let fake = FakeTransport::new();
     fake.push_raw(body.to_owned());
@@ -839,43 +855,6 @@ fn duplicate_member_hides_no_escaped_secret() {
         );
         assert!(latched, "{name}: not latched");
     }
-}
-
-/// M2-triage M7's quadratic shape: a text block holding nested JSON whose array items
-/// inherit a long field name. It is scanned in linear work (or refused), never quadratic.
-#[test]
-fn scan_work_is_bounded() {
-    let field = "f".repeat(16 * 1024);
-    let items = vec!["a"; 16 * 1024];
-    let nested = json!({ field: items }).to_string();
-    let body = ok_body(&nested);
-    assert!(body.len() > 64 * 1024, "{}", body.len());
-    let limit = scan_limit(body.len() + 1024);
-
-    // Linear: the work stays within the bound (old code: ~16 KiB copied per item).
-    let mut scan = Scan::new(limit);
-    scan.text(&body).unwrap();
-    assert!(!scan.incomplete, "work {} > {limit}", scan.work);
-    assert!(scan.work <= 8 * body.len(), "work {}", scan.work);
-    // Memory is bounded by the same count.
-    let names: usize = scan.fields.keys().map(String::len).sum();
-    let held = scan.all.len() + names + scan.by_field.iter().map(String::len).sum::<usize>();
-    assert!(held <= scan.work, "held {held} > work {}", scan.work);
-
-    // Over the bound: refused, before allocating past it.
-    let mut tight = Scan::new(scan.work - 1);
-    assert!(tight.text(&body).is_err());
-    assert!(tight.incomplete);
-    assert!(tight.work < scan.work);
-
-    // Through the recorder: written, and so is a normal reply of similar size.
-    let (errors, written, _) = record_one(&body, SECRET);
-    assert_eq!(errors, [], "quadratic shape");
-    assert!(written);
-    let normal = ok_body(&"plain words ".repeat(6 * 1024));
-    let (errors, written, _) = record_one(&normal, SECRET);
-    assert_eq!(errors, [], "normal reply");
-    assert!(written);
 }
 
 /// A body whose scan exceeds the bound is `Unscannable`: nothing written, reply returned,
@@ -925,7 +904,7 @@ fn split_key_across_array_items_is_caught() {
 // ---- PR #95 round 1 ----
 
 /// `SECRET` with every `-` as a JSON `u002d` escape.
-fn escaped_secret() -> String {
+pub(crate) fn escaped_secret() -> String {
     SECRET.replace('-', &format!("{}u002d", char::from(0x5c_u8)))
 }
 
@@ -993,24 +972,6 @@ fn request_too_deep_to_replay_is_not_written() {
     assert_eq!(rec.take_record_errors(), []);
     let replayed = block_on(ReplayTransport::new(dir.path()).send(&ok)).unwrap();
     assert_eq!(replayed.body, ok_body("ok"));
-}
-
-/// rust m1: the worst-case shape (object keys holding the next level, five levels deep)
-/// is scanned within the bound, and is near the documented 25 units per byte.
-#[test]
-fn worst_case_scan_shape_is_recorded() {
-    let mut body = "x".repeat(200 * 1024);
-    for _ in 0..5 {
-        body = json!({ body: "" }).to_string();
-    }
-    let mut scan = Scan::new(usize::MAX);
-    scan.text(&body).unwrap();
-    let ratio = scan.work / body.len();
-    assert!(ratio >= 24, "ratio {ratio}: not the worst case");
-    assert!(scan.work <= scan_limit(body.len()), "work {}", scan.work);
-    let (errors, written, _) = record_one(&body, SECRET);
-    assert_eq!(errors, []);
-    assert!(written);
 }
 
 /// rust m3: when a session's first response for a key cannot be written, an older
@@ -1153,26 +1114,6 @@ fn fixture_exactly_at_cap_is_written() {
     }
 }
 
-/// tests M1, m4: `may_contain` keeps a key-free body, and drops a non-JSON body that hides
-/// an escaped key after the parse error.
-#[test]
-fn may_contain_branches() {
-    let key = "KEY-abc-123";
-    let bs = char::from(0x5c_u8);
-    let enc = key.replace('-', &format!("{bs}u002d"));
-    assert!(!may_contain(r#"{"a":"fine"}"#, key), "key-free JSON kept");
-    assert!(
-        !may_contain(r#"{"a": tru, "b": "fine"}"#, key),
-        "key-free non-JSON kept"
-    );
-    assert!(
-        may_contain(&format!(r#"{{"a": tru, "b": "{enc}"}}"#), key),
-        "escaped key after a parse error"
-    );
-    assert!(may_contain(&format!(r#"{{"b": "{enc}"}}"#), key));
-    assert!(may_contain(&format!("plain {key}"), key));
-}
-
 /// tests m5: JSON embedded many levels deep in a reply is still recorded (the scan stops
 /// decoding at `MAX_NESTED_JSON`).
 #[test]
@@ -1187,63 +1128,6 @@ fn deep_string_embedded_json_is_still_recorded() {
 }
 
 // ---- PR #95 round 2 ----
-
-/// tests m1: embedded text that starts as JSON but breaks before a member holding an
-/// escaped secret; security i1: an escaped secret in prose. Both are caught by the lenient
-/// unescaped view, and neither code nor LaTeX with backslashes is refused.
-#[test]
-fn escaped_secret_in_broken_json_or_prose_is_caught() {
-    let enc = escaped_secret();
-    let bs = char::from(0x5c_u8);
-    let marker = format!("key sk{bs}u002dant{bs}u002dapi03-abc");
-    for (name, text) in [
-        (
-            "broken embedded JSON",
-            format!(r#"{{"a": tru, "k": "{enc}"}}"#),
-        ),
-        ("prose", format!(r#"the value is "{enc}" as asked"#)),
-        ("marker in prose", marker),
-        (
-            "surrogate pair before it",
-            format!("{bs}ud83d{bs}ude00 then {enc}"),
-        ),
-    ] {
-        let (errors, written, latched) = record_one(&ok_body(&text), SECRET);
-        assert!(!written, "{name}: written");
-        assert!(
-            matches!(errors.as_slice(), [RecordError::SecretDetected { .. }]),
-            "{name}: {errors:?}"
-        );
-        assert!(latched, "{name}");
-        // The kept-body check looks for the configured key only, not the markers.
-        let has_key = name != "marker in prose";
-        assert_eq!(
-            may_contain(&ok_body(&text), SECRET),
-            has_key,
-            "{name}: kept body"
-        );
-    }
-    for (name, text) in [
-        (
-            "LaTeX",
-            format!("{bs}frac{{a}}{{b}} + {bs}usepackage{{x}} {bs}u12"),
-        ),
-        (
-            "code",
-            format!(r#"printf("%d{bs}n", x); s = "a{bs}"b"; p = "C:{bs}{bs}dir""#),
-        ),
-    ] {
-        let (errors, written, _) = record_one(&ok_body(&text), SECRET);
-        assert_eq!(errors, [], "{name}");
-        assert!(written, "{name}");
-    }
-    // Escapes built with `bs` at runtime, so no tooling unescapes them here.
-    let input = format!("a{bs}u002db{bs}n{bs}q{bs}u12{bs}ud83d{bs}ude00{bs}{bs}");
-    let expected = format!("a-b\n{bs}q{bs}u12{}{bs}", char::from_u32(0x1f600).unwrap());
-    assert_eq!(unescape(&input), expected);
-    let lone = format!("{bs}ud83d!");
-    assert_eq!(unescape(&lone), lone, "a lone surrogate is kept as is");
-}
 
 /// Kills the `NotFound` guard in `remove_stale`: when the older fixture cannot be removed,
 /// the error says so.
@@ -1297,44 +1181,3 @@ fn success_with_retry_after_is_refused() {
 }
 
 // ---- PR #95 round 3 ----
-
-/// Every simple JSON escape decodes (security: a configured secret may hold these).
-#[test]
-fn unescape_decodes_every_simple_escape() {
-    let bs = char::from(0x5c_u8);
-    let input: String = [b'"', b'/', 0x5c, b'b', b'f', b'n', b'r', b't']
-        .map(|b| format!("{bs}{}", char::from(b)))
-        .concat();
-    let expected: String = [
-        '"',
-        '/',
-        bs,
-        char::from(8),
-        char::from(12),
-        '\n',
-        '\r',
-        '\t',
-    ]
-    .iter()
-    .collect();
-    assert_eq!(unescape(&input), expected);
-}
-
-/// The contrived worst case for the bound: broken JSON whose key holds the next level and
-/// has a backslash, so every level is both visited and unescaped. It is recorded.
-#[test]
-fn unescape_worst_case_shape_is_recorded() {
-    let mut text = format!("{}{}", "x".repeat(200 * 1024), char::from(0x5c_u8));
-    for _ in 0..5 {
-        text = format!("{{{}: tru", serde_json::to_string(&text).unwrap());
-    }
-    let body = ok_body(&text);
-    let mut scan = Scan::new(usize::MAX);
-    assert!(scan.text(&body).is_ok());
-    let ratio = scan.work / body.len();
-    assert!(ratio > 26, "ratio {ratio}: not past the old bound");
-    assert!(scan.work <= scan_limit(body.len()), "work {}", scan.work);
-    let (errors, written, _) = record_one(&body, SECRET);
-    assert_eq!(errors, []);
-    assert!(written);
-}

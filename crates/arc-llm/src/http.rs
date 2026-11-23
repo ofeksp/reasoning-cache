@@ -202,13 +202,19 @@ impl HttpTransport {
             .and_then(|s| s.trim().parse::<u64>().ok())
             .map(Duration::from_secs);
         let bytes = self.read_body(resp).await?;
+        let code = status.as_u16();
         if status.is_success() {
-            let body = String::from_utf8_lossy(&bytes).into_owned();
-            return Ok(RawReply { body });
+            // A reply is the API's only as sent: a non-UTF-8 body is never decoded lossily,
+            // and it came after sending, so it may be billed (A3, D34, D48).
+            return String::from_utf8(bytes)
+                .map(|body| RawReply { body })
+                .map_err(|_| TransportError::Network {
+                    message: format!("HTTP {code} body is not UTF-8"),
+                    sent: true,
+                });
         }
         // An error body is the API's only as sent: invalid UTF-8 is a non-API body (D48).
         let body = String::from_utf8(bytes).unwrap_or_default();
-        let code = status.as_u16();
         if status.is_redirection() {
             // Never followed. A gateway may have forwarded (and billed) the call before
             // answering, e.g. 303 See Other, so it counts as sent: not retried, held open.

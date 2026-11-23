@@ -545,11 +545,30 @@ pub struct StopDetails {
     pub recommended_model: Option<String>,
 }
 
-/// Token usage for a call. The cache counters are `Option` so an absent field stays
-/// absent on re-serialisation; read them through [`Usage::cache_write_tokens`] and
-/// [`Usage::cache_read_tokens`], which default to 0.
+/// Token usage for a call: the shared counters plus per-attempt usage.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
+    /// The token counters (flattened: same JSON fields as before).
+    #[serde(flatten)]
+    pub tokens: TokenUsage,
+    /// Cache writes split by TTL (deserialised directly, not through the flatten buffer, so
+    /// its unknown members are skipped unread).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation: Option<CacheCreation>,
+    /// Per-attempt usage (refusals, fallbacks; D16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iterations: Option<Vec<UsageIteration>>,
+    /// Fields this crate does not model (declared after `tokens`, which takes its own).
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// The token counters of a call ([`Usage`]) or of one attempt ([`UsageIteration`]). The
+/// cache counters are `Option` so an absent field stays absent on re-serialisation; read
+/// them through [`TokenUsage::cache_write_tokens`] and [`TokenUsage::cache_read_tokens`],
+/// which default to 0.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
     /// Uncached input tokens.
     pub input_tokens: u64,
     /// Output tokens (thinking included).
@@ -560,18 +579,9 @@ pub struct Usage {
     /// Tokens read from the cache, as sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_input_tokens: Option<u64>,
-    /// Cache writes split by TTL.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_creation: Option<CacheCreation>,
-    /// Per-attempt usage (refusals, fallbacks; D16).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub iterations: Option<Vec<UsageIteration>>,
-    /// Fields this crate does not model.
-    #[serde(flatten)]
-    pub extra: Map<String, Value>,
 }
 
-impl Usage {
+impl TokenUsage {
     /// `cache_creation_input_tokens`, 0 when absent.
     pub fn cache_write_tokens(&self) -> u64 {
         self.cache_creation_input_tokens.unwrap_or(0)
@@ -580,11 +590,33 @@ impl Usage {
     pub fn cache_read_tokens(&self) -> u64 {
         self.cache_read_input_tokens.unwrap_or(0)
     }
-    /// Cache writes as `(5m, 1h)` for pricing. If `cache_creation` is present its two
-    /// fields are used, and any shortfall against [`Usage::cache_write_tokens`] is added to
-    /// the 1h side; otherwise the whole total counts at the 1h rate (conservative, spec 02).
+    /// Cache writes as `(5m, 1h)` for pricing, never fewer than
+    /// [`TokenUsage::cache_write_tokens`] in all. The level's `cache_creation` `breakdown`
+    /// is used as given; any part of the total it does not cover, or all of it when there is
+    /// no breakdown, counts at the dearer 1h rate (conservative, spec 02).
+    pub(crate) fn cache_write_split(&self, breakdown: Option<CacheCreation>) -> (u64, u64) {
+        let total = self.cache_write_tokens();
+        breakdown.map_or((0, total), |c| {
+            let (m5, h1) = (c.ephemeral_5m_input_tokens, c.ephemeral_1h_input_tokens);
+            (
+                m5,
+                h1.saturating_add(total.saturating_sub(m5.saturating_add(h1))),
+            )
+        })
+    }
+}
+
+impl Usage {
+    /// Cache writes as `(5m, 1h)` for pricing, from this level's own `cache_creation`.
     pub fn cache_write_split(&self) -> (u64, u64) {
-        write_split(self.cache_creation, self.cache_write_tokens())
+        self.tokens.cache_write_split(self.cache_creation)
+    }
+}
+
+impl UsageIteration {
+    /// Cache writes as `(5m, 1h)` for pricing, from this attempt's own `cache_creation`.
+    pub fn cache_write_split(&self) -> (u64, u64) {
+        self.tokens.cache_write_split(self.cache_creation)
     }
 }
 
@@ -605,50 +637,15 @@ pub struct UsageIteration {
     pub kind: IterationKind,
     /// Model that ran this attempt.
     pub model: String,
-    /// Uncached input tokens.
-    pub input_tokens: u64,
-    /// Output tokens.
-    pub output_tokens: u64,
-    /// Tokens written to the cache, as sent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_creation_input_tokens: Option<u64>,
-    /// Tokens read from the cache, as sent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_read_input_tokens: Option<u64>,
-    /// Cache writes split by TTL.
+    /// The attempt's token counters (flattened: same JSON fields as before).
+    #[serde(flatten)]
+    pub tokens: TokenUsage,
+    /// Cache writes split by TTL (deserialised directly, as in [`Usage`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation: Option<CacheCreation>,
-    /// Fields this crate does not model.
+    /// Fields this crate does not model (declared after `tokens`, which takes its own).
     #[serde(flatten)]
     pub extra: Map<String, Value>,
-}
-
-impl UsageIteration {
-    /// `cache_creation_input_tokens`, 0 when absent.
-    pub fn cache_write_tokens(&self) -> u64 {
-        self.cache_creation_input_tokens.unwrap_or(0)
-    }
-    /// `cache_read_input_tokens`, 0 when absent.
-    pub fn cache_read_tokens(&self) -> u64 {
-        self.cache_read_input_tokens.unwrap_or(0)
-    }
-    /// Cache writes as `(5m, 1h)`; see [`Usage::cache_write_split`].
-    pub fn cache_write_split(&self) -> (u64, u64) {
-        write_split(self.cache_creation, self.cache_write_tokens())
-    }
-}
-
-/// `(5m, 1h)` cache-write tokens, never fewer than `total` in all. The `cache_creation`
-/// breakdown is used as given; any part of the total it does not cover, or all of it when
-/// there is no breakdown, counts at the dearer 1h rate (conservative, spec 02).
-fn write_split(breakdown: Option<CacheCreation>, total: u64) -> (u64, u64) {
-    breakdown.map_or((0, total), |c| {
-        let (m5, h1) = (c.ephemeral_5m_input_tokens, c.ephemeral_1h_input_tokens);
-        (
-            m5,
-            h1.saturating_add(total.saturating_sub(m5.saturating_add(h1))),
-        )
-    })
 }
 
 /// Kind of a usage iteration. Unknown values are kept in [`IterationKind::Other`].
