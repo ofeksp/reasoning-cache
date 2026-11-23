@@ -335,6 +335,25 @@ for v in abc 0 -5 1.5; do
 done
 run_ct help.out --help
 [[ $rc == 0 ]] && has help.out "--dry-run" && ok "B6: --help prints the usage" || bad "B6: --help exited $rc" "$t/help.out"
+# Options of the other mode (quality/03, A4), "<args>|<options the message names>": refused
+# before any discovery, so outside a git repository too.
+mkdir -p "$t/nogit"
+for row in "--also-head $base|--also-head --after-merge" "--dry-run --also-head $base|--also-head --after-merge" \
+  "--after-merge 5 $base --days 7|--days --after-merge" "--days 7 --after-merge 5 $base|--days --after-merge" \
+  "--after-merge 5 $base --gate-pr-cap-gb 20|--gate-pr-cap-gb --after-merge" \
+  "--after-merge 5 $base --after-merge 6 $base|--after-merge"; do
+  args="${row%|*}" named=1
+  # shellcheck disable=SC2086 # split on purpose
+  set +e; (cd "$t/nogit" && GIT_CEILING_DIRECTORIES="$t" exec "$scripts/clean-targets" $args) >"$t/opt.out" 2>&1; rc=$?; set -e
+  for o in ${row#*|}; do has opt.out "$o" || named=0; done
+  [[ $rc == 64 && $named == 1 ]] && ok "A4: '${args//$base/<sha>}' exits 64 naming ${row#*|}" ||
+    bad "A4: '${args//$base/<sha>}' exited $rc" "$t/opt.out"
+done
+calls="$(cat "$STUB/calls" 2>/dev/null || true)"
+run_ct alsohead.out --also-head "$base"
+[[ $rc == 64 && "$(cat "$STUB/calls" 2>/dev/null || true)" == "$calls" ]] &&
+  exists "$wts/merged/target/debug/deps/libbig.rlib" && exists "$wts/idle/target/debug/deps/libbig.rlib" &&
+  ok "A4: --also-head without --after-merge deletes nothing and calls no gh" || bad "A4: --also-head alone (rc $rc)" "$t/alsohead.out"
 
 # --- In-use conditions --------------------------------------------------------------------------
 # A real cargo build into usecargo's target, held in build.rs until $t/cargo.release exists.

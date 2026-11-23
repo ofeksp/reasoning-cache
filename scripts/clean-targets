@@ -5,6 +5,8 @@
 # Usage: scripts/clean-targets [--dry-run] [--days N] [--gate-pr-cap-gb N]
 #        scripts/clean-targets --after-merge <pr> <full-head-sha> [--also-head <sha>]... [--dry-run]
 #                                                                         (run by merge-pr)
+# --days and --gate-pr-cap-gb belong to a full run, --also-head to --after-merge (given once);
+# options of the other mode are a usage error (exit 64).
 #
 # A full run deletes:
 #   - the target/ of a linked worktree of this repository (never the main checkout's) that is
@@ -61,16 +63,17 @@ here="$(cd "$(dirname "$0")" && pwd)"
 usage() { sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p;}' "$0"; }
 die64() { echo "clean-targets: $*" >&2; exit 64; }
 
-dry=0 days=7 cap=20 mode=all pr="" sha="" also=()
+dry=0 days=7 cap=20 mode=all pr="" sha="" also=() full=()
 num() { [[ "${2:-}" =~ ^[0-9]{1,6}$ ]] || die64 "$1 needs a whole number (at most 6 digits), not '${2:-}'"; }
 while (($#)); do
   case "$1" in
     -h|--help) usage; exit 0 ;;
     --dry-run) dry=1 ;;
-    --days) num --days "${2:-}"; days=$((10#$2)); shift
+    --days) num --days "${2:-}"; days=$((10#$2)); shift; full+=(--days)
       ((days >= 1)) || die64 "--days must be at least 1" ;;
-    --gate-pr-cap-gb) num --gate-pr-cap-gb "${2:-}"; cap=$((10#$2)); shift ;;
+    --gate-pr-cap-gb) num --gate-pr-cap-gb "${2:-}"; cap=$((10#$2)); shift; full+=(--gate-pr-cap-gb) ;;
     --after-merge)
+      [[ "$mode" == all ]] || die64 "--after-merge may be given only once"
       mode=after-merge pr="${2:-}" sha="${3:-}"
       [[ "$pr" =~ ^[0-9]{1,9}$ ]] || die64 "--after-merge needs a PR number, not '$pr'"
       [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || die64 "--after-merge needs the full 40-character head SHA, not '$sha'"
@@ -82,6 +85,11 @@ while (($#)); do
   esac
   shift
 done
+if [[ "$mode" == after-merge ]]; then
+  ((${#full[@]} == 0)) || die64 "${full[0]} applies to a full run, not with --after-merge"
+else
+  ((${#also[@]} == 0)) || die64 "--also-head applies only with --after-merge"
+fi
 recent="${CLEAN_RECENT_MIN:-15}"
 [[ "$recent" =~ ^[0-9]{1,6}$ ]] && ((10#$recent >= 1)) ||
   die64 "CLEAN_RECENT_MIN must be a whole number of minutes from 1, not '$recent'"
