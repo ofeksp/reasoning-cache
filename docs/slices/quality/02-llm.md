@@ -35,8 +35,8 @@ Source: `docs/reviews/quality-2026-11-triage.md` A3, B2, B4; `docs/reviews/quali
   the recorder's `check` and by the live client's `Redactor::transport` (`client.rs:289`).
   Note: the two callers' "incomplete scan" rules are **not** identical (recorder:
   `scan.text(body).is_err() && body.contains('\\')` plus a global `scan.incomplete`; redactor:
-  `failed && (incomplete || contains('\\'))`). Unify them only where provably equivalent;
-  otherwise keep both as they are.
+  `failed && (incomplete || contains('\\'))`). This slice is a **pure move**: both rules stay
+  exactly as they are, each with its current caller (spec review minor 2).
 - **`TokenUsage` (B2):** confirmed. `Usage` and `UsageIteration` (`wire.rs:552-626`) repeat
   four token fields (`input_tokens`, `output_tokens`, `cache_creation_input_tokens`,
   `cache_read_input_tokens`) plus `cache_creation`, with the same serde rules and the same three
@@ -68,22 +68,28 @@ n/a (infrastructure: money guard and replay, D18, D34, D48, D50).
   error still takes precedence over the transport error, as today. The returned error is the
   original transport error (or `RunStopped`), not a copy or a fabricated one. No settlement
   path constructs a `TransportError` that the transport did not return, and a held-open outcome
-  schedules no guard task.
+  writes nothing to the ledger and runs no guard work.
 - [ ] **Scanner module:** the bounded JSON scan (D50 b: work and depth bounds, escape
-  decoding, field-name handling) lives in one private module used by the recorder and the
-  redactor; `replay.rs` keeps fixtures, the forbidden markers and `RecordError` mapping.
-  Every recorder decision (write, `Unscannable`, `SecretDetected`, `TooLarge`) and every
-  redactor decision (`may_contain`) is the same for every input as before.
+  decoding, field-name handling, `may_contain`, `scan_limit`) moves verbatim into one private
+  module used by the recorder and the redactor; `replay.rs` keeps fixtures, the forbidden
+  markers, `check` and `RecordError` mapping. No logic in the moved code changes (only paths,
+  visibility and imports), and every existing scanner, recorder and redactor test passes
+  unchanged apart from its module path.
 - [ ] **`TokenUsage`:** the token counters and their accessors are defined once and shared by
   `Usage` and `UsageIteration`; pricing derives an attempt's tokens through one path. JSON in
   and out is unchanged: an absent cache field stays absent on re-serialisation, an explicit 0
   stays 0, unknown fields still land in each level's `extra` (and are not duplicated there),
-  `iterations`, `model`, `type` stay where they are. Every committed fixture under
-  `crates/arc-llm/tests/fixtures/` replays and prices exactly as before.
-- [ ] Net production line count of the touched files goes down; the PR states before/after
-  counts per file.
-- [ ] Docs: rustdoc and any `docs/ARCHITECTURE.md` text that names moved items or the
-  fabricated-error path still match the code. No new decision is needed; if one is, use D57.
+  `iterations`, `model`, `type` stay where they are. Input that fails to decode today still
+  fails (for example a missing or non-integer `input_tokens`, a `null` cache field), so
+  `usage_from_body` and the `Undecodable` settlement path see the same results. Every committed
+  fixture under `crates/arc-llm/tests/fixtures/` replays and prices exactly as before. The Rust
+  field paths change (for example `usage.input_tokens` becomes a path through the shared
+  struct); every caller in arc-llm, its tests and the one arc-host test line are updated.
+- [ ] Net production line count of `crates/arc-llm/src/` (non-test files, the new scanner
+  module included) goes down; the PR states before/after counts per file and the total.
+- [ ] Docs: rustdoc and `docs/ARCHITECTURE.md` match the code: D34 and D48 (i), which list
+  the `sent: true` post-send failures, name A3's non-UTF-8 success body; text that names moved
+  items or the fabricated-error path is updated. No new decision is needed; if one is, use D57.
 
 ## Bounds
 None excluded. The scan keeps exactly the D50 b bounds (`SCAN_WORK_PER_BYTE`,
@@ -103,12 +109,16 @@ Binding tests are mutation-confirmed (the PR shows each fails on a hand-made mut
   invalid UTF-8 byte inside a text string: the call fails (not a reply), one send (no retry),
   ledger is reserve-only (open). Fails on `main` (lossy decoding returns a reply).
 - `arc-llm` recorder test: the same body through `RecordingTransport` writes no fixture.
-- Settlement table test (may extend an existing one): for each failed outcome (stopped,
-  `Api`, `Network { sent: false }`, `Network { sent: true }`, `Decode`) the ledger shows
-  release vs open as in the criterion; a ledger failure on release still latches and wins.
+- Settlement table test (may extend an existing one, through the client with a fake transport
+  and a ledger in a temp dir): for each failed outcome (stopped, `Api`, `Network { sent:
+  false }`, `Network { sent: true }`, `Decode`) the ledger shows release vs reserve-only as in
+  the criterion. "Stopped" is reached by latching the run (for example a record failure or a
+  stop-worthy guard error from another client of the same run) between a retryable unbilled
+  attempt and its retry. A ledger failure on release still latches and its error wins.
 - `TokenUsage` round-trip: `Usage` and `UsageIteration` JSON with absent cache fields, explicit
   zeros, `cache_creation` present/absent and an unknown field each re-serialise byte-equal
-  (as `serde_json::Value`) and the unknown field appears once, in `extra`.
+  (as `serde_json::Value`) and the unknown field appears once, in `extra`; the rejection cases
+  above still fail to decode.
 - Stop: the existing drop test (`client/tests.rs` around 1737) and record-failure latch tests
   must keep passing unchanged.
 - Scanner: existing `replay/tests.rs` scanner tests move with the module (internals beside the
@@ -128,4 +138,11 @@ none
 n/a
 
 ## Spec review
-<filled after review>
+`docs/slices/quality/02-llm.md` at `041e01c47d045c228538f208a45303747e02139f`, `reviewer-spec`:
+0 blockers, 0 majors, 5 minors
+(https://github.com/ofeksp/reasoning-cache/pull/117#issuecomment-7108494172). It confirmed the
+latch redundancy, the settlement table and the flatten feasibility (field order: shared struct
+before `extra`). All five minors folded in: D34/D48 (i) named in the docs criterion; the scanner
+is a pure move; the line measure is the whole `src/` total; `TokenUsage` states the field-path
+change and adds rejection cases; settlement stated as ledger behaviour with the "stopped" route
+named.
