@@ -8,6 +8,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use arc_core::{Outputs, Value};
 use arc_embed::{EmbedError, Embedder, Embedding, FakeEmbedder};
@@ -16,9 +17,10 @@ use wasmtime::component::ResourceType;
 use wasmtime::component::types::ComponentItem;
 
 use super::invoke::{
-    DIM, assert_ctx_unchanged, entries, executor_with, module, outputs, two_layer_ctx_with,
+    DIM, assert_ctx_unchanged, entries, executor_with, module, outputs, two_layer_ctx_with, within,
 };
 use crate::bindings::arc::cache::host::HostOutputs;
+use crate::exec::{LinkStage, PreCache};
 use crate::imports::OutputsRep;
 use crate::{
     CacheModule, ENTRY_FUNCTION, ExecError, Executor, FunctionRegistry, HostConfig, HostError,
@@ -786,6 +788,56 @@ fn call_admits_the_entry_payload_once() {
     assert_eq!(embeds(&invoked.stats), expected);
 }
 
+/// A fixture whose registry holds `echo` under `description`, compiled by another executor.
+fn foreign_fixture(config: &HostConfig, description: &str) -> Fixture {
+    let (exec, other) = (executor_with(config), executor_with(config));
+    let embedder = Arc::new(CountingEmbedder::default());
+    let mut registry = FunctionRegistry::new(embedder.clone(), config).unwrap();
+    registry
+        .register(description, Arc::new(module(&other, "echo")))
+        .unwrap();
+    Fixture {
+        exec,
+        registry: Arc::new(registry),
+        embedder,
+        registered: Vec::new(),
+    }
+}
+
+#[test]
+fn call_rejects_a_resolved_module_from_another_engine() {
+    let f = foreign_fixture(&HostConfig::default(), "narrate the word echo");
+    assert_eq!(
+        f.call("narrate the word echo", &Outputs::new())
+            .unwrap_err(),
+        ExecError::WrongEngine
+    );
+    // The engine is checked before the resolved description's length.
+    let mut config = HostConfig::default();
+    config.max_text_bytes = 25;
+    let f = foreign_fixture(&config, "double the given number please");
+    assert_eq!(
+        f.call("double the given number", &Outputs::new())
+            .unwrap_err(),
+        ExecError::WrongEngine
+    );
+}
+
+#[test]
+fn stats_report_the_derived_values() {
+    // Guest time, memory and table peaks and the narration count are filled in when the
+    // stats are taken, not stored with the counters.
+    let f = Fixture::new(&HostConfig::default(), &[]);
+    let inv = f
+        .run("double", &outputs(&[("the number", json!(3))]))
+        .unwrap();
+    let s = &inv.stats;
+    assert_eq!((s.narration_entries, inv.narration.len()), (1, 1));
+    assert!(s.peak_memory_bytes > 0 && s.total_memory_bytes >= s.peak_memory_bytes);
+    assert!(s.peak_table_elements > 0);
+    assert!(s.guest_time > Duration::ZERO);
+}
+
 #[test]
 fn call_refuses_a_resolved_description_over_the_text_limit() {
     // The query fits `max_text_bytes`; the registered description it resolves to, which every
@@ -837,11 +889,11 @@ fn do_guest_time_is_shared() {
     // that happened often enough at load 55-107 that one early stall let a fresh-budget-per-
     // callee mutant pass the `count <= CALLEES / 2` bound in 5 of 15 runs.
     const CALLEES: usize = 96;
-    let budget = std::time::Duration::from_millis(1000);
+    let budget = Duration::from_millis(1000);
     let mut config = HostConfig::default();
     config.fuel_per_invocation = 1_000_000_000_000;
     config.guest_time_budget = budget;
-    config.epoch_tick = std::time::Duration::from_millis(1);
+    config.epoch_tick = Duration::from_millis(1);
     // The default instance, memory and table caps fit the entry function plus 127 callees,
     // so only guest time can stop the run (a cap would end it as `ExecError::Guest`).
     let f = script_fixture(&config);
@@ -1319,30 +1371,32 @@ fn registry_threshold_negative_zero() {
 
 // --- M3/05b: binding additions from handoff M3-05a ------------------------------------------
 
-/// How long a test waits for another thread before it fails, so a lock held where it must not
-/// be fails the test instead of hanging it.
-const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a paused caller waits to be resumed before it gives up and goes on.
+const WAIT: Duration = Duration::from_secs(5);
 
-/// A pause in [`crate::exec::PreCache`]'s link hook: the **first** linking caller reports on
-/// `linked`, after linking and before re-locking, then waits until [`LinkPause::resume`] or for
-/// [`WAIT`] at most, so every wait in these tests is bounded.
+/// How long the test thread waits for a concurrent cache scenario. It never calls into the
+/// cache or joins a worker itself ([`within`]), so even a deadlocked cache fails the test.
+const DEADLINE: Duration = Duration::from_secs(10);
+
+/// A pause in [`PreCache`]'s link hook: the **first** caller to reach `stage` (where it holds
+/// no lock) reports on `paused`, then waits until [`LinkPause::resume`] or for [`WAIT`] at most.
 struct LinkPause {
-    linked: mpsc::Receiver<()>,
+    paused: mpsc::Receiver<()>,
     resume: mpsc::Sender<()>,
     /// Set when the paused caller's wait ran out instead of being resumed.
     timed_out: Arc<AtomicBool>,
 }
 
 impl LinkPause {
-    fn install(pres: &crate::exec::PreCache) -> Self {
-        let (linked_tx, linked) = mpsc::channel();
+    fn install(pres: &PreCache, stage: LinkStage) -> Self {
+        let (paused_tx, paused) = mpsc::channel();
         let (resume, resume_rx) = mpsc::channel::<()>();
         let resume_rx = Mutex::new(resume_rx);
         let (first, timed_out) = (AtomicBool::new(true), Arc::new(AtomicBool::new(false)));
         let flag = Arc::clone(&timed_out);
-        pres.set_after_link(Arc::new(move || {
-            if first.swap(false, Ordering::SeqCst) {
-                linked_tx.send(()).unwrap();
+        pres.set_link_hook(Arc::new(move |at| {
+            if at == stage && first.swap(false, Ordering::SeqCst) {
+                paused_tx.send(()).unwrap();
                 let waited = resume_rx.lock().unwrap().recv_timeout(WAIT);
                 if waited == Err(mpsc::RecvTimeoutError::Timeout) {
                     flag.store(true, Ordering::SeqCst);
@@ -1350,81 +1404,90 @@ impl LinkPause {
             }
         }));
         Self {
-            linked,
+            paused,
             resume,
             timed_out,
         }
     }
 
-    /// Waits (bounded) until the first caller has linked and paused.
-    fn wait_linked(&self) {
-        self.linked
+    /// Waits (bounded) until the first caller has paused.
+    fn wait_paused(&self) {
+        self.paused
             .recv_timeout(WAIT)
-            .expect("the first caller links and pauses");
+            .expect("the first caller reaches the pause");
     }
 
     fn resume(&self) {
         // The paused caller may already have given up waiting.
         let _ = self.resume.send(());
     }
+
+    fn timed_out(&self) -> bool {
+        self.timed_out.load(Ordering::SeqCst)
+    }
 }
 
 #[test]
 fn component_cache_links_outside_the_lock() {
-    // While one caller is paused after linking, before it re-locks, another caller looks up,
-    // links and inserts into the same cache. If the lock were held across linking and the
-    // pause, this caller would block until the pause ran out (bounded by `WAIT`) and then hit
-    // the first caller's entry: it would not link, and the pause would have timed out.
-    let f = script_fixture(&HostConfig::default());
-    let module = f.module("echo");
-    let engine = f.exec.engine().engine();
-    let pres = f.exec.pres();
-    let pause = LinkPause::install(pres);
-    std::thread::scope(|scope| {
-        let first = scope.spawn(|| pres.get(engine, &module).map(drop));
-        pause.wait_linked();
-        pres.get(engine, &module).unwrap();
-        let second_linked = (pres.links(), pres.kept_existing());
-        pause.resume();
-        first.join().unwrap().unwrap();
-        assert!(
-            !pause.timed_out.load(Ordering::SeqCst),
-            "the second caller waited for the paused one: the lock is held across linking"
-        );
-        assert_eq!(
-            second_linked,
-            (2, 0),
-            "the second caller linked and inserted"
-        );
+    // While one caller is paused in the middle of linking, or after linking and before it
+    // re-locks, another caller looks up, links and inserts into the same cache. If the lock
+    // were held at the pause, this caller would block until the pause ran out (`WAIT`) and
+    // then hit the first caller's entry, or block for good (a deadlock fails at `DEADLINE`).
+    let f = Fixture::new(&HostConfig::default(), &[]);
+    let (engine, module) = (f.exec.engine().engine().clone(), f.module("echo"));
+    within(DEADLINE, move || {
+        for stage in [LinkStage::Linking, LinkStage::Linked] {
+            let pres = PreCache::new(8);
+            let pause = LinkPause::install(&pres, stage);
+            std::thread::scope(|scope| {
+                let first = scope.spawn(|| pres.get(&engine, &module).map(drop));
+                pause.wait_paused();
+                pres.get(&engine, &module).unwrap();
+                let second_linked = (pres.links(), pres.kept_existing());
+                pause.resume();
+                first.join().unwrap().unwrap();
+                assert!(
+                    !pause.timed_out(),
+                    "{stage:?}: the second caller waited for the paused one: the lock is held"
+                );
+                assert_eq!(
+                    second_linked,
+                    (2, 0),
+                    "{stage:?}: the second caller inserted"
+                );
+            });
+            // The first caller re-locked, found the second one's entry and kept it.
+            assert_eq!((pres.kept_existing(), pres.len()), (1, 1), "{stage:?}");
+            pres.get(&engine, &module).unwrap();
+            assert_eq!(pres.links(), 2, "{stage:?}: later uses hit the kept entry");
+        }
     });
-    // The first caller re-locked, found the second one's entry and kept it.
-    assert_eq!(
-        pres.kept_existing(),
-        1,
-        "the already-linked branch was taken"
-    );
-    assert_eq!(pres.len(), 1, "one result kept");
-    f.run("echo", &Outputs::new()).unwrap();
-    assert_eq!(pres.links(), 2, "later uses hit the kept entry");
 }
 
 #[test]
 fn component_cache_poisoned_during_concurrent_use_recovers() {
     let f = script_fixture(&HostConfig::default());
     let module = f.module("echo");
-    let engine = f.exec.engine().engine();
-    let pres = f.exec.pres();
-    let pause = LinkPause::install(pres);
-    std::thread::scope(|scope| {
-        let user = scope.spawn(|| pres.get(engine, &module).map(drop));
-        // While that user is between linking and re-locking, another thread panics holding
-        // the lock.
-        pause.wait_linked();
-        pres.poison();
-        pause.resume();
-        user.join().unwrap().unwrap();
+    let (pres, engine) = (Arc::clone(f.exec.pres()), f.exec.engine().engine().clone());
+    let digest = module.digest();
+    within(DEADLINE, move || {
+        let pause = LinkPause::install(&pres, LinkStage::Linked);
+        std::thread::scope(|scope| {
+            let user = scope.spawn(|| pres.get(&engine, &module).map(drop));
+            // While that user is between linking and re-locking, another thread panics
+            // holding the lock.
+            pause.wait_paused();
+            pres.poison();
+            pause.resume();
+            user.join().unwrap().unwrap();
+        });
+        assert!(
+            !pause.timed_out(),
+            "the user was still paused when the lock was poisoned"
+        );
     });
-    assert!(pres.contains(&module.digest()));
+    let (pres, engine) = (f.exec.pres(), f.exec.engine().engine());
+    assert!(pres.contains(&digest));
     // Later users on several threads: cached lookups, new links and whole invocations.
     std::thread::scope(|scope| {
         let users: Vec<_> = ["sum", "double", "script", "fanout"]

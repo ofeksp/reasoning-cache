@@ -194,7 +194,7 @@ impl Executor {
 
     /// The component cache.
     #[cfg(test)]
-    pub(crate) fn pres(&self) -> &PreCache {
+    pub(crate) fn pres(&self) -> &Arc<PreCache> {
         &self.pres
     }
 
@@ -287,7 +287,7 @@ impl Executor {
     /// does not link against this host; [`ExecError::Host`] for a host-side fault.
     /// [`ExecError::WrongEngine`], [`ExecError::DescriptionTooLong`] (over
     /// `HostConfig::max_text_bytes`, since every narration entry carries it),
-    /// [`ExecError::EmbeddingMemory`] and then [`ExecError::EntryPayload`] (a `payload` a
+    /// [`ExecError::RegistryThreshold`], [`ExecError::EmbeddingMemory`] and then [`ExecError::EntryPayload`] (a `payload` a
     /// guest's `do` could not carry, D51) are caller errors found before anything runs: the
     /// embedder is not called and `ctx` is untouched. An admitted payload's keys count against
     /// `HostConfig::max_embed_calls` and `max_embed_bytes`, as a `do` payload's do.
@@ -312,8 +312,7 @@ impl Executor {
 }
 
 impl Executor {
-    /// [`Executor::invoke_named`] after its caller checks, with `payload` admitted once by
-    /// [`Executor::admit`] as `(keys, key_bytes)`.
+    /// [`Executor::invoke_named`] after its caller checks, with `payload` admitted once.
     fn run_admitted(
         &self,
         ctx: &mut Context,
@@ -321,7 +320,7 @@ impl Executor {
         module: &CacheModule,
         payload: &Outputs,
         description: &str,
-        (keys, key_bytes): (usize, usize),
+        Admitted { keys, key_bytes }: Admitted,
     ) -> Result<Invocation, ExecError> {
         let engine = self.engine.engine();
         let pre = self.pres.get(engine, module)?;
@@ -405,9 +404,8 @@ impl Executor {
 
     /// The checks on the caller's context and entry payload before anything runs (D51): the
     /// embedding memory cap first, then the `do` payload rules of D29 (nesting, JSON size, key
-    /// length, key count and key bytes against the embed budgets). Returns the key count and
-    /// key bytes, which the invocation's embed budgets are then charged with.
-    fn admit(&self, ctx: &Context, payload: &Outputs) -> Result<(usize, usize), ExecError> {
+    /// length, key count and key bytes against the embed budgets).
+    fn admit(&self, ctx: &Context, payload: &Outputs) -> Result<Admitted, ExecError> {
         #[cfg(test)]
         self.hooks.admissions.fetch_add(1, Ordering::SeqCst);
         let c = self.config();
@@ -454,7 +452,10 @@ impl Executor {
         if key_bytes > c.max_embed_bytes {
             return refuse("max_embed_bytes", key_bytes, c.max_embed_bytes);
         }
-        Ok((payload.len(), key_bytes))
+        Ok(Admitted {
+            keys: payload.len(),
+            key_bytes,
+        })
     }
 
     /// `HostConfig::do_min_score` is the single source of truth for the `do` threshold (D13,
@@ -473,6 +474,14 @@ impl Executor {
             Err(ExecError::RegistryThreshold)
         }
     }
+}
+
+/// An entry payload [`Executor::admit`] accepted (D51), built only there: its key count and key
+/// bytes, charged once to the invocation's embed budgets.
+#[derive(Debug)]
+struct Admitted {
+    keys: usize,
+    key_bytes: usize,
 }
 
 impl Drop for Executor {
@@ -544,13 +553,23 @@ pub(crate) struct PreCache {
     lru: Mutex<Lru>,
     #[cfg(test)]
     links: std::sync::atomic::AtomicUsize,
-    /// Runs after linking, before re-locking (concurrency tests).
+    /// Runs right before linking and right after it, before re-locking (concurrency tests).
     #[cfg(test)]
-    after_link: Mutex<Option<AfterLink>>,
+    link_hook: Mutex<Option<LinkHook>>,
 }
 
 #[cfg(test)]
-pub(crate) type AfterLink = Arc<dyn Fn() + Send + Sync>;
+pub(crate) type LinkHook = Arc<dyn Fn(LinkStage) + Send + Sync>;
+
+/// Where [`PreCache::get`] runs its test hook: in the middle of linking (the `Linker` built,
+/// `instantiate_pre` not run yet), or after linking, before re-locking. The lock is held at
+/// neither.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinkStage {
+    Linking,
+    Linked,
+}
 
 type Pre = SemanticFunctionPre<HostState>;
 
@@ -612,7 +631,7 @@ impl PreCache {
             #[cfg(test)]
             links: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
-            after_link: Mutex::new(None),
+            link_hook: Mutex::new(None),
         }
     }
 
@@ -631,24 +650,35 @@ impl PreCache {
         if let Some(pre) = self.lock().get(&digest) {
             return Ok(pre);
         }
-        #[cfg(test)]
-        self.record_link();
         let pre = linker(engine, module).and_then(|linker| {
+            #[cfg(test)]
+            self.at_link(LinkStage::Linking);
             linker
                 .instantiate_pre(module.component())
                 .and_then(SemanticFunctionPre::new)
                 .map_err(|e| ExecError::Instantiate(cap_name(&e.to_string())))
         })?;
         #[cfg(test)]
-        self.run_after_link();
+        self.at_link(LinkStage::Linked);
         Ok(self.lock().insert(digest, pre, self.max))
     }
 }
 
 #[cfg(test)]
 impl PreCache {
-    fn record_link(&self) {
-        self.links.fetch_add(1, Ordering::SeqCst);
+    /// Counts a link (at [`LinkStage::Linking`]) and runs the link hook, if any.
+    fn at_link(&self, stage: LinkStage) {
+        if stage == LinkStage::Linking {
+            self.links.fetch_add(1, Ordering::SeqCst);
+        }
+        let hook = self
+            .link_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook(stage);
+        }
     }
 
     pub(crate) fn links(&self) -> usize {
@@ -659,23 +689,12 @@ impl PreCache {
         self.lock().kept_existing
     }
 
-    /// Sets the hook that runs after linking, before re-locking.
-    pub(crate) fn set_after_link(&self, hook: AfterLink) {
+    /// Sets the hook that runs at each [`LinkStage`].
+    pub(crate) fn set_link_hook(&self, hook: LinkHook) {
         *self
-            .after_link
+            .link_hook
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(hook);
-    }
-
-    fn run_after_link(&self) {
-        let hook = self
-            .after_link
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        if let Some(hook) = hook {
-            hook();
-        }
     }
 
     pub(crate) fn len(&self) -> usize {

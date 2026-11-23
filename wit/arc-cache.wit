@@ -9,8 +9,9 @@ interface host {
   variant host-error {
     not-found(string), invalid-json(string),
     /// A per-invocation limit (D29) refused the call. The budget for JSON returned to the
-    /// guest (`max_returned_bytes`) is special: once one JSON return is refused, the budget is
-    /// used up for the rest of the invocation, for the whole `do` tree. Every later read that
+    /// guest (`max_returned_bytes`) is special: once a JSON return is refused for exceeding the
+    /// bytes left in it, the budget is used up for the rest of the invocation, for the whole
+    /// `do` tree (a value refused for its nesting depth leaves the budget as it was). Every later read that
     /// would return JSON (a `load` or `outputs` hit, callee payload loads included, `to-json`,
     /// a `convert` or `smart-convert` result) then gets `limit`, while a miss (`load`,
     /// `outputs.load` or `outputs.get` finding nothing) still returns `none`; the model- and
