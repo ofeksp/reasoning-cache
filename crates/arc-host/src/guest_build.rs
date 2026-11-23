@@ -106,13 +106,23 @@ pub fn build_guest(
     target_dir: &Path,
     options: &BuildOptions,
 ) -> Result<PathBuf, HostError> {
+    build_guest_with(manifest, package, target_dir, options, |k| {
+        std::env::var_os(k)
+    })
+}
+
+/// [`build_guest`] with the inherited variables read through `lookup` (tests). The built
+/// command is checked for control characters before cargo is spawned (D55 f).
+pub(crate) fn build_guest_with(
+    manifest: &Path,
+    package: &str,
+    target_dir: &Path,
+    options: &BuildOptions,
+    lookup: impl Fn(&str) -> Option<OsString> + Copy,
+) -> Result<PathBuf, HostError> {
     let (manifest, target_dir) = prepare(manifest, package, target_dir)?;
-    crate::function_build::check_cargo_paths(&[
-        ("manifest", manifest.as_os_str(), b""),
-        ("target directory", target_dir.as_os_str(), b""),
-    ])?;
-    let lookup = |k: &str| std::env::var_os(k);
     let cmd = build_command(&manifest, package, &target_dir, lookup);
+    crate::function_build::check_command(&cmd)?;
     let redact = redaction_dirs(&manifest, &target_dir, lookup);
     finish(
         &run_group(cmd, options)?,

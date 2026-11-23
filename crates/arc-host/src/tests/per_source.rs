@@ -309,3 +309,42 @@ fn switch_off_uses_the_shared_target() {
     assert_eq!(b.seen.into_inner()[0].0, s.root);
     assert!(s.root.join("wasm32-wasip2/release/cache_fn.wasm").is_file());
 }
+
+/// Triage 7 (Codex M1, C1/C3): this source's per-source directory is created exclusively after
+/// the leftover sweep. A pre-existing lowercase one (an interrupted build of this source) is a
+/// leftover: swept, and the build gets a fresh directory. The uppercase spelling of the real
+/// digest is not a per-source name, so the sweep keeps it; on a case-insensitive file system
+/// (macOS by default) it is the same directory as the lowercase name, and the build refuses
+/// with the typed error instead of handing cargo its contents (or removing them afterwards).
+#[test]
+fn own_per_source_name_is_created_exclusively() {
+    let s = setup();
+    let own = digest_dir(&s.root, &source(1));
+    private_dir_all(&own.join("release"));
+    std::fs::write(own.join("release/stale"), "x").unwrap();
+    build(&s, &source(1), &Recording::new(Outcome::Ok)).unwrap();
+    assert!(!own.exists());
+
+    let upper = s.root.join(format!(
+        "fn-{}",
+        hex::encode_upper(Sha256::digest(source(1)))
+    ));
+    private_dir_all(&upper);
+    std::fs::write(upper.join("sentinel"), "x").unwrap();
+    let case_insensitive = own.exists();
+    let b = Recording::new(Outcome::Ok);
+    let r = build(&s, &source(1), &b);
+    if case_insensitive {
+        match r {
+            Err(HostError::UnsafeWorkDir { path, problem }) => {
+                assert_eq!(path, own);
+                assert!(problem.contains("remove it"), "{problem}");
+            }
+            other => panic!("expected UnsafeWorkDir, got {other:?}"),
+        }
+        assert!(b.seen.into_inner().is_empty(), "the builder ran");
+    } else {
+        r.unwrap();
+    }
+    assert_eq!(std::fs::read(upper.join("sentinel")).unwrap(), b"x");
+}

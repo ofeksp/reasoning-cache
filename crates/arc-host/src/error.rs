@@ -27,6 +27,16 @@ pub enum HostError {
     /// The bytes are not a valid component for this engine. Embeds nothing from the input.
     #[error("invalid component")]
     InvalidComponent,
+    /// A core function body of a valid component exceeds
+    /// `HostConfig::max_function_body_bytes`, refused before native compilation (D29, D55 e).
+    /// Embeds the largest body's size and the limit only.
+    #[error("a function body is {size} bytes, limit is {max}")]
+    FunctionTooLarge {
+        /// Size of the largest function body.
+        size: usize,
+        /// The configured limit.
+        max: usize,
+    },
     /// The component imports something outside the allowlist (D28). Embeds the first offending
     /// import name in sorted order, a validated component-model name, capped at
     /// 256 bytes (longer names end in `…[truncated]`).
@@ -138,15 +148,20 @@ pub enum HostError {
         /// What is wrong.
         problem: &'static str,
     },
-    /// The work directory of `build_function` holds a `cargo-home` the host did not create (no
-    /// ownership marker, D55); it was left untouched and nothing was built. Embeds the path.
+    /// The work directory of `build_function` holds a `cargo-home-v2` the host may not remove
+    /// (D55 i): no ownership marker, not this user's, group or world writable, or not a real
+    /// directory. It was left untouched and nothing was built. Embeds the path.
     #[error(
-        "{} was not created by arc-host (no {marker} marker) and is never deleted: move it away \
-         or choose another work directory",
-        .0.display(),
-        marker = crate::function_build::CARGO_HOME_MARKER
+        "{} {problem}, so arc-host will not remove it: remove it yourself or choose another \
+         work directory",
+        path.display()
     )]
-    ForeignCargoHome(PathBuf),
+    ForeignCargoHome {
+        /// The `cargo-home-v2` directory.
+        path: PathBuf,
+        /// What is wrong, e.g. "has no arc-host marker (`.arc-host-cargo-home`)".
+        problem: &'static str,
+    },
     /// The pinned toolchain of `build_function` could not be resolved or was refused when the
     /// `FunctionBuildConfig` was created (D40); nothing was built or written.
     #[error("build toolchain: {0}")]

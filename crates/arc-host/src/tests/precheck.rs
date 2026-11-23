@@ -135,3 +135,214 @@ fn precheck_features_are_the_engines() {
     let fewer = engine_features().difference(WasmFeatures::SIMD);
     assert_ne!(hash_of(&real), hash_of(&explicit(fewer)), "control");
 }
+
+/// L1 (reviewer-tests): a nested component's own import and export are not the component's;
+/// it stays `UncountableComponent` (as before the precheck), not `ForbiddenImport` or
+/// `BadExports` answered from the inner names.
+#[test]
+fn nested_component_imports_and_exports_are_not_counted() {
+    let inner = r#"(component $inner
+        (import "x" (func $f))
+        (export "y" (func $f)))"#;
+    let wasm = lifted_run("(result (result (error string)))", "(result i32)", inner);
+    match compile_err(&wasm) {
+        HostError::UncountableComponent => {}
+        e => panic!("expected UncountableComponent, got {e:?}"),
+    }
+}
+
+/// L2 (reviewer-tests): a `run` function with the wrong signature keeps its own message
+/// (checked after compiling).
+#[test]
+fn wrong_run_signature_keeps_its_message() {
+    let wasm = lifted_run("(result (result (error u32)))", "(result i32)", "");
+    match compile_err(&wasm) {
+        HostError::BadExports(m) => assert_eq!(m, "`run` must be `func() -> result<_, string>`"),
+        e => panic!("expected BadExports, got {e:?}"),
+    }
+}
+
+/// Reads one LEB128 `u32` at `*at`, advancing it.
+fn read_leb(bytes: &[u8], at: &mut usize) -> u32 {
+    let (mut value, mut shift) = (0u32, 0);
+    loop {
+        let b = bytes[*at];
+        *at += 1;
+        value |= u32::from(b & 0x7f) << shift;
+        if b & 0x80 == 0 {
+            return value;
+        }
+        shift += 7;
+    }
+}
+
+fn write_leb(out: &mut Vec<u8>, value: usize) {
+    let mut value = u32::try_from(value).unwrap();
+    loop {
+        let b = u8::try_from(value & 0x7f).unwrap();
+        value >>= 7;
+        if value == 0 {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+/// `wasm` with every top-level (instance) import name re-encoded with the `0x02`
+/// discriminator (a name carrying options, here none): only valid with `CM_IMPLEMENTS` or
+/// `CM_CANON_NAMES`, both off in the engine.
+fn with_optioned_import_names(wasm: &[u8]) -> Vec<u8> {
+    const IMPORT_SECTION: u8 = 10;
+    let mut out = wasm[..8].to_vec();
+    let mut at = 8;
+    while at < wasm.len() {
+        let id = wasm[at];
+        at += 1;
+        let size = read_leb(wasm, &mut at) as usize;
+        let body = &wasm[at..at + size];
+        at += size;
+        let mut section = body.to_vec();
+        if id == IMPORT_SECTION {
+            let mut pos = 0;
+            let count = read_leb(body, &mut pos) as usize;
+            section.clear();
+            write_leb(&mut section, count);
+            for _ in 0..count {
+                assert_eq!(body[pos], 0x00, "a plain name");
+                pos += 1;
+                let len = read_leb(body, &mut pos) as usize;
+                section.push(0x02);
+                write_leb(&mut section, len);
+                section.extend_from_slice(&body[pos..pos + len]);
+                section.push(0x00); // no options
+                pos += len;
+                assert_eq!(body[pos], 0x05, "an instance import");
+                section.push(body[pos]);
+                pos += 1;
+                let idx = read_leb(body, &mut pos) as usize;
+                write_leb(&mut section, idx);
+            }
+            assert_eq!(pos, body.len());
+        }
+        out.push(id);
+        write_leb(&mut out, section.len());
+        out.extend_from_slice(&section);
+    }
+    out
+}
+
+/// E0 (Codex M5): the precheck parses with the engine's features too, not only validates with
+/// them. A forbidden import whose name uses the `0x02` discriminator (an encoding only
+/// `CM_IMPLEMENTS`/`CM_CANON_NAMES` admit) is `InvalidComponent`, as wasmtime answers, not
+/// `ForbiddenImport`. Controls: the plain encoding is `ForbiddenImport`, and the re-encoded
+/// bytes validate when parsed with every feature.
+#[test]
+fn parser_uses_the_engine_features() {
+    let plain =
+        wat::parse_str(r#"(component (import "wasi:random/random@0.2.12" (instance)))"#).unwrap();
+    assert!(matches!(
+        compile_err(&plain),
+        HostError::ForbiddenImport { .. }
+    ));
+    let optioned = with_optioned_import_names(&plain);
+    let engine = engine();
+    assert!(
+        wasmtime::component::Component::from_binary(engine.engine(), &optioned).is_err(),
+        "wasmtime must refuse the 0x02 name"
+    );
+    let mut all = wasmparser::Validator::new_with_features(WasmFeatures::all());
+    assert!(
+        all.validate_all(&optioned).is_ok(),
+        "control: a parser with every feature reads it as a plain name"
+    );
+    match CacheModule::compile(&engine, &optioned) {
+        Err(HostError::InvalidComponent) => {}
+        other => panic!("expected InvalidComponent, got {other:?}"),
+    }
+    assert_eq!(compiles(&engine), 0);
+}
+
+/// E0 (Codex M6): an import wasmtime refuses when it translates the component (a top-level
+/// component import) stays `InvalidComponent`, not `ForbiddenImport`. Differential against
+/// the pinned engine for every top-level import kind: where `Component::from_binary` fails,
+/// `compile` answers `InvalidComponent`; where it succeeds, the import is `ForbiddenImport`.
+#[test]
+fn imports_wasmtime_cannot_translate_are_invalid() {
+    let engine = engine();
+    for (kind, item) in [
+        ("component", "(component)"),
+        ("core module", "(core module)"),
+        ("func", "(func)"),
+        ("instance", "(instance)"),
+        ("type", "(type (sub resource))"),
+    ] {
+        let wasm = wat::parse_str(format!(r#"(component (import "x:y/z" {item}))"#)).unwrap();
+        let translates =
+            wasmtime::component::Component::from_binary(engine.engine(), &wasm).is_ok();
+        match (translates, CacheModule::compile(&engine, &wasm)) {
+            (false, Err(HostError::InvalidComponent))
+            | (true, Err(HostError::ForbiddenImport { .. })) => {}
+            (t, other) => panic!("{kind} (wasmtime translates: {t}): got {other:?}"),
+        }
+        if kind == "component" {
+            assert!(
+                !translates,
+                "the pinned wasmtime translates a component import"
+            );
+        }
+    }
+}
+
+/// A component whose (uninstantiated) core module has one function of `nops` `nop`s, besides
+/// a valid `run`: that body is `nops + 2` bytes (locals count, the `nop`s, `end`).
+fn with_body_of(nops: usize) -> Vec<u8> {
+    let extra = format!("(core module (func {}))", "nop ".repeat(nops));
+    lifted_run("(result (result (error string)))", "(result i32)", &extra)
+}
+
+/// E4 / triage 6 (security M1): one core function body over
+/// `HostConfig::max_function_body_bytes` is refused before Cranelift (the engine's compile
+/// counter stays at zero) with `FunctionTooLarge`; a body at the cap compiles. Invalid bytes
+/// are still `InvalidComponent` first. The default cap is 1 MiB; zero is refused.
+#[test]
+fn function_body_over_the_cap_is_refused_without_compiling() {
+    assert_eq!(HostConfig::default().max_function_body_bytes, 1 << 20);
+    let wasm = with_body_of(200);
+    let with_cap = |max_function_body_bytes| {
+        crate::HostEngine::new(&HostConfig {
+            max_function_body_bytes,
+            ..HostConfig::default()
+        })
+        .unwrap()
+    };
+    let at_cap = with_cap(202);
+    CacheModule::compile(&at_cap, &wasm).unwrap();
+    assert_eq!(compiles(&at_cap), 1, "control: compiled");
+    let over = with_cap(201);
+    match CacheModule::compile(&over, &wasm) {
+        Err(HostError::FunctionTooLarge { size, max }) => assert_eq!((size, max), (202, 201)),
+        other => panic!("expected FunctionTooLarge, got {other:?}"),
+    }
+    assert_eq!(compiles(&over), 0, "compiled before the refusal");
+    let invalid = wat::parse_str(format!(
+        "(component (core module (func (result i32) {})))",
+        "nop ".repeat(300)
+    ))
+    .unwrap();
+    assert!(matches!(
+        CacheModule::compile(&over, &invalid),
+        Err(HostError::InvalidComponent)
+    ));
+    let zero = HostConfig {
+        max_function_body_bytes: 0,
+        ..HostConfig::default()
+    };
+    assert!(matches!(
+        zero.validate(),
+        Err(HostError::InvalidConfig {
+            field: "max_function_body_bytes",
+            ..
+        })
+    ));
+}

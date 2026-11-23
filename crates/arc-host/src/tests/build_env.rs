@@ -434,3 +434,298 @@ fn failed_component_write_leaves_no_temp_file() {
         .collect();
     assert_eq!(left, [std::ffi::OsString::from(&name)]);
 }
+
+/// F1 (Codex m5): the check runs on what `prepare` hands cargo after canonicalising, not on
+/// the spelling a caller gave. A clean target path whose symlinked ancestor canonicalises into
+/// a directory named with U+001F is refused before the recording cargo runs; control: the
+/// same job with a plain target runs it.
+#[test]
+fn cargo_builder_checks_the_canonical_paths() {
+    use crate::function_build::CargoBuilder;
+    let dir = private_tempdir();
+    let base = dir.path().canonicalize().unwrap();
+    let marker = base.join("cargo-ran");
+    let toolchain = recording_toolchain(&base, &marker);
+    let work = base.join("work");
+    private_dir_all(&work);
+    let manifest = work.join("Cargo.toml");
+    std::fs::write(&manifest, "").unwrap();
+    let options = BuildOptions::default();
+    let run = |target: &Path| {
+        CargoBuilder.build(&BuildJob {
+            manifest: &manifest,
+            package: "cache-fn",
+            target_dir: target,
+            toolchain: &toolchain,
+            cargo_home: &work,
+            work_dir: &work,
+            cache_dir: &work,
+            options: &options,
+        })
+    };
+    assert!(matches!(
+        run(&base.join("plain")),
+        Err(HostError::GuestBuild(_))
+    ));
+    assert!(marker.exists(), "control: cargo did not run");
+    std::fs::remove_file(&marker).unwrap();
+    private_dir_all(&base.join("t\u{1f}y"));
+    std::os::unix::fs::symlink(base.join("t\u{1f}y"), base.join("clean")).unwrap();
+    let clean = base.join("clean/target");
+    assert!(!clean.as_os_str().as_encoded_bytes().contains(&0x1f));
+    match run(&clean) {
+        Err(HostError::UnsafeBuildPath { which }) => assert_eq!(which, "target directory"),
+        other => panic!("expected UnsafeBuildPath, got {other:?}"),
+    }
+    assert!(!marker.exists(), "cargo was spawned");
+}
+
+/// F1 / triage 11: the check reads the built command back, so a value added to it anywhere
+/// (an argument, an environment variable, the program) is checked without a list to update.
+#[test]
+fn every_value_of_the_cargo_command_is_checked() {
+    use crate::function_build::check_command;
+    let clean = || {
+        let mut cmd = std::process::Command::new("/bin/cargo");
+        cmd.arg("build").env("CARGO_HOME", "/h");
+        cmd
+    };
+    check_command(&clean()).unwrap();
+    let mut env = clean();
+    env.env("SOMETHING_NEW", "a\u{1f}b");
+    let mut arg = clean();
+    arg.arg("--manifest-path").arg("/m\n");
+    let mut later = clean();
+    later.arg("--new-flag").arg("x\u{7f}");
+    let program = std::process::Command::new("/bin/car\u{1f}go");
+    for (cmd, which) in [
+        (env, "environment"),
+        (arg, "manifest"),
+        (later, "argument"),
+        (program, "cargo"),
+    ] {
+        match check_command(&cmd) {
+            Err(HostError::UnsafeBuildPath { which: w }) => assert_eq!(w, which),
+            other => panic!("{which}: expected UnsafeBuildPath, got {other:?}"),
+        }
+    }
+}
+
+/// F1 / reviewer-tests L5: `build_guest` refuses before spawning cargo: a recording `cargo`
+/// first on the inherited `PATH` never runs for a target with a control character; control:
+/// it runs for a plain target.
+#[test]
+fn build_guest_refuses_before_cargo_runs() {
+    use crate::guest_build::build_guest_with;
+    let dir = private_tempdir();
+    let base = dir.path().canonicalize().unwrap();
+    let marker = base.join("cargo-ran");
+    let bin = base.join("bin");
+    script(
+        &bin.join("cargo"),
+        &format!(": > '{}'\nexit 1\n", marker.display()),
+    );
+    let manifest = super::workspace_root().join("guests/Cargo.toml");
+    let path = bin.clone().into_os_string();
+    let lookup = |k: &str| (k == "PATH").then(|| path.clone());
+    let options = BuildOptions::default();
+    let r = build_guest_with(&manifest, "echo", &base.join("plain"), &options, lookup);
+    assert!(matches!(r, Err(HostError::GuestBuild(_))), "{r:?}");
+    assert!(marker.exists(), "control: the recording cargo did not run");
+    std::fs::remove_file(&marker).unwrap();
+    for bad in ["\u{1f}", "\n"] {
+        let target = base.join(format!("t{bad}y"));
+        match build_guest_with(&manifest, "echo", &target, &options, lookup) {
+            Err(HostError::UnsafeBuildPath { which }) => assert_eq!(which, "target directory"),
+            other => panic!("{bad:?}: expected UnsafeBuildPath, got {other:?}"),
+        }
+        assert!(!marker.exists(), "{bad:?}: cargo was spawned");
+    }
+}
+
+/// An open handle on the private directory `dir`.
+fn dir_handle(dir: &Path) -> std::os::fd::OwnedFd {
+    use rustix::fs::{Mode, OFlags};
+    rustix::fs::open(dir, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap()
+}
+
+/// Triage 8 (rust review minor 2, Codex m2): a temp name taken by an earlier, killed write
+/// (same pid and counter) is left alone and the next name tried; the write succeeds. When
+/// every attempt collides, the error names a temp file, not the component.
+#[test]
+fn temp_name_collisions_retry_and_never_touch_the_entry() {
+    use crate::function_build::write_at;
+    use std::sync::atomic::AtomicU64;
+    let dir = private_tempdir();
+    let cache = dir.path().canonicalize().unwrap().join("cache");
+    private_dir_all(&cache);
+    let handle = dir_handle(&cache);
+    let pid = std::process::id();
+    let temp = |n: u64| cache.join(format!(".c.wasm.{pid}.{n}.tmp"));
+    for n in 0..3 {
+        std::fs::write(temp(n), format!("left {n}")).unwrap();
+    }
+    write_at(&handle, &cache, "c.wasm", b"BYTES", &AtomicU64::new(0)).unwrap();
+    assert_eq!(std::fs::read(cache.join("c.wasm")).unwrap(), b"BYTES");
+    for n in 0..3 {
+        assert_eq!(
+            std::fs::read(temp(n)).unwrap(),
+            format!("left {n}").as_bytes()
+        );
+    }
+    assert!(!temp(3).exists(), "the used temp file is renamed away");
+    for n in 0..64 {
+        std::fs::write(cache.join(format!(".d.wasm.{pid}.{}.tmp", 100 + n)), "x").unwrap();
+    }
+    match write_at(&handle, &cache, "d.wasm", b"B", &AtomicU64::new(100)) {
+        Err(HostError::Io { path, source }) => {
+            assert_eq!(source.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(path.parent(), Some(cache.as_path()));
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(
+                name.starts_with(".d.wasm.") && name.rsplit('.').next() == Some("tmp"),
+                "{name}"
+            );
+        }
+        other => panic!("expected Io, got {other:?}"),
+    }
+    assert!(!cache.join("d.wasm").exists());
+}
+
+/// reviewer-tests L3: the temp file is never written through a symlink planted under its name:
+/// the symlinks are skipped like any taken name, their targets are untouched, and the
+/// component is a regular file.
+#[test]
+fn component_temp_file_is_never_written_through_a_symlink() {
+    use crate::function_build::write_at;
+    use std::sync::atomic::AtomicU64;
+    let dir = private_tempdir();
+    let base = dir.path().canonicalize().unwrap();
+    let cache = base.join("cache");
+    private_dir_all(&cache);
+    let decoy = base.join("decoy");
+    std::fs::write(&decoy, b"decoy").unwrap();
+    let pid = std::process::id();
+    let temp = |n: u64| cache.join(format!(".c.wasm.{pid}.{n}.tmp"));
+    for n in 0..2 {
+        std::os::unix::fs::symlink(&decoy, temp(n)).unwrap();
+    }
+    std::os::unix::fs::symlink(base.join("dangling"), temp(2)).unwrap();
+    let handle = dir_handle(&cache);
+    write_at(&handle, &cache, "c.wasm", b"BYTES", &AtomicU64::new(0)).unwrap();
+    assert_eq!(std::fs::read(&decoy).unwrap(), b"decoy");
+    assert!(!base.join("dangling").exists());
+    let landed = std::fs::symlink_metadata(cache.join("c.wasm")).unwrap();
+    assert!(landed.is_file());
+    assert_eq!(std::fs::read(cache.join("c.wasm")).unwrap(), b"BYTES");
+}
+
+/// Triage 9 (Codex m3): the component is exactly `0600` even under a umask that masks the
+/// owner's bits (creation alone would give `0400`). The umask is process-wide, so this runs
+/// only where each test has a process of its own (nextest).
+#[test]
+fn component_is_0600_under_an_owner_masking_umask() {
+    use crate::function_build::write_at;
+    use std::sync::atomic::AtomicU64;
+    if std::env::var_os("NEXTEST_EXECUTION_MODE").as_deref() != Some("process-per-test".as_ref()) {
+        eprintln!("skipped: needs nextest's process-per-test mode");
+        return;
+    }
+    let dir = private_tempdir();
+    let cache = dir.path().canonicalize().unwrap().join("cache");
+    private_dir_all(&cache);
+    let handle = dir_handle(&cache);
+    let old = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o277));
+    let written = write_at(&handle, &cache, "c.wasm", b"BYTES", &AtomicU64::new(0));
+    let control = cache.join("control");
+    let made = std::fs::File::create(&control);
+    rustix::process::umask(old);
+    written.unwrap();
+    made.unwrap();
+    assert_eq!(
+        super::function::mode_of(&control),
+        0o400,
+        "control: the umask masks"
+    );
+    assert_eq!(super::function::mode_of(&cache.join("c.wasm")), 0o600);
+    assert_eq!(std::fs::read(cache.join("c.wasm")).unwrap(), b"BYTES");
+}
+
+/// reviewer-tests L4: the cache-directory handle, open while cargo runs, is not inherited by
+/// cargo (`O_CLOEXEC`). The fake `cargo` lists the directories among its open descriptors by
+/// inode. Binding on Linux, where std does not close inherited descriptors; on macOS std's
+/// `posix_spawn` closes them anyway.
+#[test]
+fn cache_dir_handle_is_not_inherited_by_cargo() {
+    use std::os::unix::fs::MetadataExt as _;
+    let dir = private_tempdir();
+    let base = dir.path().canonicalize().unwrap();
+    let fds = base.join("fds");
+    let s = fake_sysroot(&base.join("sys"), PINNED_TOOLCHAIN, PINNED_TOOLCHAIN, true);
+    let body = format!(
+        "if [ \"$1\" = -V ]; then echo 'cargo {PINNED_TOOLCHAIN} (0000000 2026-01-01)'; exit 0; fi\n\
+         for f in /dev/fd/*; do if [ -d \"$f\" ]; then ls -idL \"$f\" >> '{0}'; fi; done\n\
+         : >> '{0}'\nexit 1\n",
+        fds.display()
+    );
+    script(&s.join("bin/cargo"), &body);
+    let cc = base.join("cc-bin");
+    script(&cc.join("cc"), "exit 1\n");
+    let toolchain = Toolchain::from_parts(&s, &cc).unwrap();
+    let cache = base.join("cache");
+    let mut config = FunctionBuildConfig::with_toolchain(&cache, toolchain);
+    config.registry_source = real_cargo_home();
+    let _ = build_function_with_config(ECHO, &SourceGate::default(), &cache, &config);
+    let seen = std::fs::read_to_string(&fds).expect("the fake cargo did not run");
+    let ino = std::fs::metadata(&cache).unwrap().ino().to_string();
+    let leaked: Vec<&str> = seen
+        .lines()
+        .filter(|l| l.split_whitespace().next() == Some(ino.as_str()))
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "cargo inherited the cache-dir handle: {leaked:?}"
+    );
+}
+
+/// Writes a sparse `.wasm` of the given length as cargo's output.
+struct SizedWasm(u64);
+
+impl Builder for SizedWasm {
+    fn build(&self, job: &BuildJob<'_>) -> Result<PathBuf, HostError> {
+        let wasm = job.target_dir.join("sized.wasm");
+        std::fs::File::create(&wasm)
+            .unwrap()
+            .set_len(self.0)
+            .unwrap();
+        Ok(wasm)
+    }
+}
+
+/// E4 (manager, 2026-11-23): generated components are capped at 4 MiB by default
+/// (`FunctionBuildConfig::max_wasm_bytes`), checked on the `.wasm` before it is read, so
+/// before anything compiles it; at the cap it is accepted. The stored-component cap
+/// (`HostConfig::max_component_bytes`) stays 16 MiB.
+#[test]
+fn built_wasm_over_4_mib_is_refused_before_it_is_read() {
+    let dir = private_tempdir();
+    let base = dir.path().canonicalize().unwrap();
+    let (cache, config) = private_config(&base, &real_cargo_home());
+    assert_eq!(config.max_wasm_bytes, 4 << 20);
+    assert_eq!(crate::HostConfig::default().max_component_bytes, 16 << 20);
+    let gate = SourceGate::default();
+    let over = SizedWasm((4 << 20) + 1);
+    match build_component_with(ECHO, &gate, &cache, &config, &over) {
+        Err(HostError::BuildOutputTooLarge { what, size, max }) => {
+            assert_eq!((what, size, max), ("component", (4 << 20) + 1, 4 << 20));
+        }
+        other => panic!("expected BuildOutputTooLarge, got {other:?}"),
+    }
+    let names: Vec<_> = std::fs::read_dir(&cache)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, [".build"], "nothing written to the cache");
+    let built = build_component_with(ECHO, &gate, &cache, &config, &SizedWasm(4 << 20)).unwrap();
+    assert_eq!(built.bytes.len(), 4 << 20);
+}

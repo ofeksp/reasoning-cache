@@ -194,7 +194,9 @@ impl CacheModule {
     ///
     /// Bytes over `HostConfig::max_component_bytes` are [`HostError::ComponentTooLarge`]
     /// (checked before parsing); bytes that do not validate are
-    /// [`HostError::InvalidComponent`]. Every import must be an instance named
+    /// [`HostError::InvalidComponent`]; a core function body over
+    /// `HostConfig::max_function_body_bytes` is [`HostError::FunctionTooLarge`] (both before
+    /// native compilation, D55 e). Every import must be an instance named
     /// `arc:cache/host@0.1.0` or one of the 14 std-baseline WASI interfaces at a `0.2.x`
     /// version; otherwise this returns [`HostError::ForbiddenImport`] with the first offending
     /// name in sorted order. The only export must be `run: func() -> result<_, string>` (D26);
@@ -208,14 +210,8 @@ impl CacheModule {
                 max,
             });
         }
-        precheck(wasm)?;
-        #[cfg(test)]
-        engine
-            .compiles
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        // The wasmtime error is dropped: its messages can quote names from the input.
-        let component = Component::from_binary(engine.engine(), wasm)
-            .map_err(|_| HostError::InvalidComponent)?;
+        precheck(wasm, engine.config().max_function_body_bytes)?;
+        let component = compile_native(engine, wasm)?;
         let ty = component.component_type();
 
         if let Some(name) = forbidden_imports(engine, &component).first() {
@@ -259,6 +255,17 @@ impl CacheModule {
     }
 }
 
+/// wasmtime's validation and native (Cranelift) compilation of `wasm`: the only call into it,
+/// so the test-only, engine-scoped counter it bumps sees every compilation (D55 e).
+fn compile_native(engine: &HostEngine, wasm: &[u8]) -> Result<Component, HostError> {
+    #[cfg(test)]
+    engine
+        .compiles
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // The wasmtime error is dropped: its messages can quote names from the input.
+    Component::from_binary(engine.engine(), wasm).map_err(|_| HostError::InvalidComponent)
+}
+
 /// `run` is exported but is not `func() -> result<_, string>` (D26).
 fn bad_run() -> HostError {
     HostError::BadExports("`run` must be `func() -> result<_, string>`".into())
@@ -269,27 +276,34 @@ fn bad_export_count(found: usize) -> HostError {
     HostError::BadExports(format!("expected exactly one export `run`, found {found}"))
 }
 
-/// The import/export contract (D26, D28) checked on the binary alone, **before** wasmtime's
-/// native compilation (D55, M3-triage M11). The bytes are validated first with wasmparser, the
-/// parser wasmtime uses, and the engine's exact feature set ([`engine_features`]), function
-/// bodies included, so bytes wasmtime would reject are still `InvalidComponent`. Then the
-/// component's own (top-level) imports and exports give the same errors as the checks after
-/// compiling: the first forbidden import in sorted order, then an export set other than one
-/// `run` function. `run`'s signature, and everything else, is still checked after compiling.
-fn precheck(wasm: &[u8]) -> Result<(), HostError> {
+/// The import/export contract (D26, D28) and the function-size cap (D29) checked on the binary
+/// alone, **before** wasmtime's native compilation (D55 e, M3-triage M11). The bytes are parsed
+/// and validated with wasmparser, the parser wasmtime uses, and the engine's exact feature set
+/// ([`engine_features`]), function bodies included, so bytes wasmtime would reject are still
+/// `InvalidComponent`; so is a top-level component import, which the pinned wasmtime refuses
+/// when it translates the component. Then a core function body over `max_body` bytes is
+/// `FunctionTooLarge`, and the component's own (top-level) imports and exports give the same
+/// errors as the checks after compiling: the first forbidden import in sorted order, then an
+/// export set other than one `run` function. `run`'s full signature, and everything else, is
+/// still checked after compiling.
+fn precheck(wasm: &[u8], max_body: usize) -> Result<(), HostError> {
     use wasmparser::{
         ComponentExternalKind, ComponentTypeRef, Encoding, FuncValidatorAllocations, Parser,
         Payload, ValidPayload, Validator,
     };
     let invalid = |_| HostError::InvalidComponent;
     let mut validator = Validator::new_with_features(engine_features());
+    let mut parser = Parser::new(0);
+    parser.set_features(engine_features());
     let mut allocations = FuncValidatorAllocations::default();
     let (mut imports, mut exports) = (Vec::new(), Vec::new());
+    let (mut largest_body, mut untranslatable) = (0, false);
     // 1 inside the component itself, more inside a nested module or component.
     let mut depth = 0u32;
-    for payload in Parser::new(0).parse_all(wasm) {
+    for payload in parser.parse_all(wasm) {
         let payload = payload.map_err(invalid)?;
         if let ValidPayload::Func(func, body) = validator.payload(&payload).map_err(invalid)? {
+            largest_body = largest_body.max(body.as_bytes().len());
             let mut func = func.into_validator(std::mem::take(&mut allocations));
             func.validate(&body).map_err(invalid)?;
             allocations = func.into_allocations();
@@ -304,6 +318,9 @@ fn precheck(wasm: &[u8]) -> Result<(), HostError> {
             Payload::ComponentImportSection(section) if depth == 1 => {
                 for import in section {
                     let import = import.map_err(invalid)?;
+                    // wasmtime 50.0.3 `ComponentItemDef::from_import`: "root-level component
+                    // imports are not supported".
+                    untranslatable |= matches!(import.ty, ComponentTypeRef::Component(_));
                     let instance = matches!(import.ty, ComponentTypeRef::Instance(_));
                     imports.push((import.name.name, instance));
                 }
@@ -316,6 +333,15 @@ fn precheck(wasm: &[u8]) -> Result<(), HostError> {
             }
             _ => {}
         }
+    }
+    if untranslatable {
+        return Err(HostError::InvalidComponent);
+    }
+    if largest_body > max_body {
+        return Err(HostError::FunctionTooLarge {
+            size: largest_body,
+            max: max_body,
+        });
     }
     let mut forbidden: Vec<&str> = imports
         .into_iter()
