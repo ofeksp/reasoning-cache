@@ -116,17 +116,15 @@ pub(crate) struct Scan {
     by_level: HashMap<(usize, u8), String>,
     /// Leniently unescaped copies of strings with a backslash that were not decoded.
     unescaped: String,
-    /// The body being scanned: what its readers rebuild, `[text, thinking]` (D50 b).
+    /// What readers rebuild from each body, `[text, thinking]`, joined across bodies (D50 b).
     rebuilt: [String; 2],
     /// The open block: `rebuilt` lengths at its start, and which views its `type` names.
     block: Option<([usize; 2], [bool; 2])>,
     /// The view whose string member is being read (a string the input ends inside counts).
     member: Option<usize>,
-    /// Per body scanned, its nonempty rebuilt texts: text, then thinking.
-    bodies: Vec<String>,
-    /// The views of the rebuilt texts (nested JSON, unescaped), kept apart from the views
-    /// above so their strings never sit between halves those join.
-    rebuilt_views: Vec<String>,
+    /// The views of each body's rebuilt texts (nested JSON, unescaped), joined across bodies
+    /// but apart from the views above, so their strings never sit between halves those join.
+    of_rebuilt: Option<Box<Scan>>,
     /// Bytes visited, appended, and field names looked up or copied.
     work: usize,
     limit: usize,
@@ -146,8 +144,7 @@ impl Scan {
             rebuilt: Default::default(),
             block: None,
             member: None,
-            bodies: Vec::new(),
-            rebuilt_views: Vec::new(),
+            of_rebuilt: None,
             work: 0,
             limit,
             incomplete: false,
@@ -158,28 +155,30 @@ impl Scan {
     /// readers rebuild (D50 b): the `text` members of the `content` blocks of type `text`
     /// in order, as `MessagesResponse::text()` joins them, and the same for `thinking`, from
     /// every block that can be read, including a string the readable input ends inside.
-    /// Repeated members follow the reader: the last `type` decides, the last member counts.
+    /// Repeated members follow the reader: in a block, only the last `type`, `text` and
+    /// `thinking` member counts (a non-string one contributes nothing).
     pub(crate) fn body(&mut self, text: &str) -> Result<(), serde_json::Error> {
+        let starts = self.rebuilt.each_ref().map(String::len);
         let result = self.parse(text, 0, 0, Role::Body);
         let member = self.member.take();
         if let (Err(e), Some(view), false) = (&result, member, self.incomplete) {
             self.cut_member(text, e, view).map_err(de::Error::custom)?;
         }
         self.end_block();
-        for s in std::mem::take(&mut self.rebuilt) {
+        for (rebuilt, start) in self.rebuilt.iter().zip(starts) {
+            let s = rebuilt.get(start..).unwrap_or_default();
             if s.is_empty() {
                 continue;
             }
             // The views of any decoded string, in buffers of their own, on the same budget.
-            let mut own = Scan::new(self.limit.saturating_sub(self.work));
-            let views = own.views(&s, 0, 0);
+            let own = self
+                .of_rebuilt
+                .get_or_insert_with(|| Box::new(Scan::new(0)));
+            (own.work, own.limit) = (0, self.limit.saturating_sub(self.work));
+            let views = own.views(s, 0, 0);
             self.work = self.work.saturating_add(own.work);
             self.incomplete |= own.incomplete;
             views.map_err(de::Error::custom)?;
-            self.bodies.push(s);
-            let texts = [own.all, own.unescaped].into_iter().chain(own.by_field);
-            let texts = texts.chain(own.by_level.into_values());
-            self.rebuilt_views.extend(texts.filter(|t| !t.is_empty()));
         }
         result
     }
@@ -328,20 +327,18 @@ impl Scan {
 
     /// Every text the secret check runs on.
     pub(crate) fn texts(&self) -> impl Iterator<Item = &str> {
-        [self.all.as_str(), self.unescaped.as_str()]
+        let rebuilt = self.of_rebuilt.iter().flat_map(|s| s.own_texts());
+        self.own_texts().chain(rebuilt)
+    }
+
+    /// The texts of this scan's own buffers (the one list of them).
+    fn own_texts(&self) -> impl Iterator<Item = &str> {
+        let fields = self.by_field.iter().chain(self.by_level.values());
+        [&self.all, &self.unescaped]
             .into_iter()
-            .chain(
-                self.bodies
-                    .iter()
-                    .chain(&self.rebuilt_views)
-                    .map(String::as_str),
-            )
-            .chain(
-                self.by_field
-                    .iter()
-                    .chain(self.by_level.values())
-                    .map(String::as_str),
-            )
+            .chain(&self.rebuilt)
+            .chain(fields)
+            .map(String::as_str)
     }
 }
 
@@ -478,10 +475,13 @@ impl<'de> Visitor<'de> for Strings<'_> {
                 },
                 _ => Role::Other,
             };
-            match (role, &mut self.scan.block) {
-                (Role::Member(view), _) => self.scan.member = Some(view),
-                (Role::Type, Some((_, typed))) => *typed = [false; 2], // the last one decides
-                _ => {}
+            // The last member decides, whatever its value (a non-string one: nothing).
+            if let Role::Member(view) = role {
+                self.scan.set_member(view, "");
+                self.scan.member = Some(view);
+            }
+            if let (Role::Type, Some((_, typed))) = (role, &mut self.scan.block) {
+                *typed = [false; 2];
             }
             map.next_value_seed(Strings {
                 scan: &mut *self.scan,

@@ -263,11 +263,7 @@ fn rebuilt_text_agrees_with_the_reader() {
     ] {
         let body = blocks_body(&content);
         let expected = reader_text(&body).unwrap_or_else(|| panic!("{name}: does not decode"));
-        assert_eq!(
-            rebuilt(&body),
-            nonempty([expected, thinking.to_owned()]),
-            "{name}"
-        );
+        assert_eq!(rebuilt(&body), [expected, thinking.to_owned()], "{name}");
     }
     // Repeated members (raw JSON): the last `type` decides, the last member counts.
     for (name, content, thinking) in [
@@ -305,24 +301,15 @@ fn rebuilt_text_agrees_with_the_reader() {
     ] {
         let body = raw_body(content);
         let expected = reader_text(&body).unwrap_or_else(|| panic!("{name}: does not decode"));
-        assert_eq!(
-            rebuilt(&body),
-            nonempty([expected, thinking.to_owned()]),
-            "{name}"
-        );
+        assert_eq!(rebuilt(&body), [expected, thinking.to_owned()], "{name}");
     }
 }
 
-/// `views` without the empty ones (the scan keeps no empty view).
-fn nonempty(views: [String; 2]) -> Vec<String> {
-    views.into_iter().filter(|v| !v.is_empty()).collect()
-}
-
-/// The rebuilt `[text, thinking]` of a body that decodes (an empty view is not kept).
-fn rebuilt(body: &str) -> Vec<String> {
+/// The rebuilt `[text, thinking]` of a body that decodes.
+fn rebuilt(body: &str) -> [String; 2] {
     let mut scan = Scan::new(usize::MAX);
     scan.body(body).unwrap();
-    scan.bodies
+    scan.rebuilt
 }
 
 /// The worst case for the new view: one text block holding broken JSON whose key holds
@@ -395,5 +382,6 @@ fn empty_rebuilt_views_do_not_grow_at_zero_budget() {
         assert!(scan.body("{}").is_ok());
     }
     assert_eq!(scan.work, 0);
-    assert!(scan.bodies.is_empty(), "{}", scan.bodies.len());
+    assert!(scan.of_rebuilt.is_none());
+    assert_eq!(scan.rebuilt, [String::new(), String::new()]);
 }

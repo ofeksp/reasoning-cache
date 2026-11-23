@@ -376,21 +376,23 @@ impl Transport for ReplayTransport {
 /// - per response body (any status), the text its readers rebuild: the `text` members of
 ///   the top-level `content` blocks of type `text` joined in order (what
 ///   `MessagesResponse::text()` returns), and separately the `thinking` members of the
-///   `thinking` blocks (a repeated member: the last one, as the reader keeps), from every
-///   block that can be read even when the body does not fully decode; each is also decoded
-///   as JSON and unescaped like any decoded string (in buffers of its own), so a key split
+///   `thinking` blocks (in a block, a repeated `type`, `text` or `thinking` member counts
+///   only by its last value, as the reader keeps), from every block that can be read even
+///   when the body does not fully decode; each is also decoded as JSON and unescaped like
+///   any decoded string (in buffers of its own, joined across responses), so a key split
 ///   across two text blocks is caught whatever lies between them.
 ///
 /// The scan's work (bytes of decoded strings visited, appended to the concatenations, and
-/// field names looked up or copied), and so its memory, is bounded by
-/// `scan::SCAN_WORK_PER_BYTE` × fixture size + `SCAN_WORK_BASE` (D50 b). A body the scan
+/// field names looked up or copied) is bounded by `scan::SCAN_WORK_PER_BYTE` × fixture
+/// size plus `SCAN_WORK_BASE` (D50 b), and its memory is proportional to it. A body the scan
 /// cannot see completely (over that bound, arrays or objects nested more than 100 deep, or
 /// not valid JSON but containing a backslash) is refused ([`RecordError::Unscannable`]). A
 /// fixture over the replay read cap is refused ([`RecordError::TooLarge`]) before it is
 /// serialised past the cap. Escaped text that is not decoded further also gets a leniently
 /// unescaped copy checked (once). Documented exclusions, **not** detected: base64, doubly
 /// escaped or otherwise re-encoded keys; and a key split across a text block and a thinking
-/// block (no reader joins them, D20).
+/// block (no reader joins them, D20); a block cut off before its `type` (the API sends it
+/// first).
 ///
 /// **`send` always returns the inner result unchanged**, so a paid reply is never lost to a
 /// failed write. Record failures are collected (a record run must check
