@@ -619,6 +619,28 @@ set +e; wait "$rpid"; rr=$?; wait "$bpid"; rb=$?; set -e
 [[ $rb == 0 && -d "$wts/racing/target/debug" ]] && ok "race: after the deletion the waiting build succeeds" ||
   bad "race: build exit $rb (clean-targets exit $rr)" "$t/race1.log" "$t/race.out"
 
+# --- tooling/03 B7: an interrupted test's CLEAN_TEST_HOLD(_RENAMED) waiter ends by itself -------
+# kill -9 of clean-targets while its deletion waits; once the hold file's dir is gone the waiter
+# exits and frees the target's cargo lock.
+for knob in CLEAN_TEST_HOLD CLEAN_TEST_HOLD_RENAMED; do
+  mkwt "intr-$knob" --old; mktarget "$wts/intr-$knob/target"; backdate "$wts/intr-$knob"
+  hd="$t/holddir-$knob"; mkdir -p "$hd"
+  (cd "$repo" && exec env "$knob=$hd/hold" "$scripts/clean-targets" --gate-pr-cap-gb 100) >"$t/intr.out" 2>&1 &
+  ipid=$!; pids+=("$ipid")
+  waitfile "$hd/hold.held" || bad "B7: $knob: the deletion never waited" "$t/intr.out"
+  kill -9 "$ipid"; wait "$ipid" 2>/dev/null || true
+  rm -rf "$hd"
+  # The waiting deletion (a perl process holding the target's locks, its arguments naming the
+  # target) is gone within 5 s.
+  freed=0
+  for i in $(seq 1 50); do
+    if ! pgrep -f "wt/intr-$knob/target" >/dev/null; then freed=1; break; fi
+    sleep 0.1
+  done
+  ((freed)) && ok "B7: $knob: after kill -9, the waiter ends once its dir is gone (its locks with it)" ||
+    bad "B7: $knob: the waiting deletion is still running 5 s after the hold dir went away: $(pgrep -fl "wt/intr-$knob/target")" "$t/intr.out"
+done
+
 # --- B3: a gate-pr run waiting for a slot is kept; B4: gate-pr target cap -----------------------
 g -C "$repo" push -q origin "$base:refs/pull/31/head"
 echo "$base" >"$STUB/head-31"

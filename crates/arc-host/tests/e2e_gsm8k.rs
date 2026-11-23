@@ -129,13 +129,22 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(sha2::Sha256::digest(bytes))
 }
 
+/// The longest record [`shared_build`] writes or reads: a run id (nextest's is a 36-character
+/// UUID) and two hex digests. A longer file is corrupt and is never read past this.
+const MAX_RECORD_BYTES: u64 = 1024;
+
+/// Runs older than this lose their shared builds (their directory) to the next run.
+const STALE_RUN: Duration = Duration::from_hours(24);
+
 /// The component of `source` (named `name`) for run `run`, shared by every process of the run
-/// through `dir` (tooling/03, B3): under the exclusive lock `<dir>/lock`, a record
-/// `<dir>/<name>.built` ("<run>\n<sha256 of source>\n<sha256 of component>") and the component
-/// `<dir>/<name>.wasm` written by this run for exactly this source are reused; anything else
-/// (no record, another run, another source, a missing, truncated, oversized or altered
-/// component) is never used: `build` runs and its bytes replace both, each published by rename.
-/// The lock is held until the bytes are read, so no reader sees a partial write.
+/// through `dir` (tooling/03, B3). Each run has its own directory `<dir>/run-<sha256 of run>`, so
+/// an overlapping run never replaces another's builds. Under the exclusive lock `<dir>/lock`, a
+/// record `<name>.built` ("<run>\n<sha256 of source>\n<sha256 of component>", read at most
+/// [`MAX_RECORD_BYTES`]) and the component `<name>.wasm` written by this run for exactly this
+/// source are reused; anything else (no record, another source, a missing, truncated, oversized
+/// or altered component, an oversized record) is never used: `build` runs and its bytes replace
+/// both, each published by rename. The lock is held until the bytes are read, so no reader sees
+/// a partial write. Run directories untouched for [`STALE_RUN`] are removed.
 fn shared_build(
     dir: &Path,
     run: &str,
@@ -151,8 +160,13 @@ fn shared_build(
         .open(dir.join("lock"))
         .unwrap();
     lock.lock().unwrap();
-    let record = dir.join(format!("{name}.built"));
-    let wasm = dir.join(format!("{name}.wasm"));
+    let run_dir = dir.join(format!("run-{}", &sha256_hex(run.as_bytes())[..16]));
+    std::fs::create_dir_all(&run_dir).unwrap();
+    // Marks this run's directory as in use (its mtime), so the cleanup below keeps it.
+    std::fs::write(run_dir.join("used"), b"").unwrap();
+    remove_stale_runs(dir, &run_dir);
+    let record = run_dir.join(format!("{name}.built"));
+    let wasm = run_dir.join(format!("{name}.wasm"));
     let source_digest = sha256_hex(source.as_bytes());
     if let Some(bytes) = reusable(&record, &wasm, run, &source_digest, max_bytes) {
         return bytes;
@@ -171,8 +185,36 @@ fn shared_build(
     bytes
 }
 
-/// The shared component, if its record is this run's, for this source, and the component is
-/// exactly what the record says (read at most `max_bytes` + 1 bytes).
+/// Removes the `run-*` directories in `dir` other than `keep` whose `used` mark is older than
+/// [`STALE_RUN`] (or missing and the directory itself that old). Best effort.
+fn remove_stale_runs(dir: &Path, keep: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_run = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("run-"));
+        if !is_run || path == keep {
+            continue;
+        }
+        let used = std::fs::metadata(path.join("used")).or_else(|_| std::fs::metadata(&path));
+        let stale = used
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > STALE_RUN);
+        if stale {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// The shared component, if its record (at most [`MAX_RECORD_BYTES`]) is this run's, for this
+/// source, and the component is exactly what the record says (read at most `max_bytes` + 1
+/// bytes).
 fn reusable(
     record: &Path,
     wasm: &Path,
@@ -181,7 +223,16 @@ fn reusable(
     max_bytes: u64,
 ) -> Option<Vec<u8>> {
     use std::io::Read as _;
-    let text = std::fs::read_to_string(record).ok()?;
+    let mut raw = Vec::new();
+    std::fs::File::open(record)
+        .ok()?
+        .take(MAX_RECORD_BYTES + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > MAX_RECORD_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(raw).ok()?;
     let mut lines = text.lines();
     let (r, s, w) = (lines.next()?, lines.next()?, lines.next()?);
     if r != run || s != source_digest || lines.next().is_some() {
@@ -862,7 +913,8 @@ fn shared_build_rebuilds_a_record_it_cannot_trust() {
     assert_eq!(get("r", "two"), b"two");
     assert_eq!(count(&log), 2, "another source is rebuilt");
 
-    let wasm = d.join("entry.rs.wasm");
+    let run_dir = d.join(format!("run-{}", &sha256_hex(b"r")[..16]));
+    let wasm = run_dir.join("entry.rs.wasm");
     std::fs::write(&wasm, b"tw").unwrap(); // truncated
     assert_eq!(get("r", "two"), b"two");
     assert_eq!(count(&log), 3, "a truncated component is rebuilt");
@@ -875,7 +927,7 @@ fn shared_build_rebuilds_a_record_it_cannot_trust() {
     assert_eq!(get("r", "two"), b"two");
     assert_eq!(count(&log), 5, "a missing component is rebuilt");
 
-    let record = d.join("entry.rs.built");
+    let record = run_dir.join("entry.rs.built");
     let text = std::fs::read_to_string(&record).unwrap();
     std::fs::write(&record, text.lines().take(2).collect::<Vec<_>>().join("\n")).unwrap();
     assert_eq!(get("r", "two"), b"two");
@@ -891,7 +943,59 @@ fn shared_build_rebuilds_a_record_it_cannot_trust() {
         "a component over the size cap is never reused"
     );
 
+    // A record that is far too long is not read (bounded) and is rebuilt.
+    assert_eq!(get("r", "two"), b"two");
+    let built = count(&log);
+    std::fs::write(&record, "x".repeat(1 << 20)).unwrap();
+    assert_eq!(get("r", "two"), b"two");
+    assert_eq!(count(&log), built + 1, "an oversized record is rebuilt");
+
+    // Another run builds for itself and does not evict this run's build (A, B, A: two builds).
+    let before = count(&log);
     assert_eq!(get("other-run", "two"), b"two");
     assert_eq!(get("r", "two"), b"two");
-    assert_eq!(count(&log), 10, "another run's record is not trusted");
+    assert_eq!(get("other-run", "two"), b"two");
+    assert_eq!(
+        count(&log),
+        before + 1,
+        "overlapping runs keep their own builds"
+    );
+}
+
+/// A run directory left by a run more than a day ago is removed; a recent one is kept.
+#[test]
+fn shared_build_removes_stale_runs_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let old = d.join("run-0000000000000000");
+    let recent = d.join("run-1111111111111111");
+    for r in [&old, &recent] {
+        std::fs::create_dir_all(r).unwrap();
+        std::fs::write(r.join("used"), b"").unwrap();
+    }
+    let two_days = std::time::SystemTime::now() - Duration::from_hours(48);
+    std::fs::File::options()
+        .write(true)
+        .open(old.join("used"))
+        .unwrap()
+        .set_modified(two_days)
+        .unwrap();
+    shared_build(d, "now", "entry.rs", "src", 64, || b"src".to_vec());
+    assert!(!old.exists(), "a stale run's directory is removed");
+    assert!(recent.exists(), "a recent run's directory is kept");
+}
+
+/// The run id is nextest's run id when nextest runs the tests (one id for every test process of
+/// a run), else unique to this process: never a constant, so a record of an earlier run is not
+/// trusted.
+#[test]
+fn run_id_is_this_runs_id() {
+    match std::env::var("NEXTEST_RUN_ID") {
+        Ok(id) if !id.is_empty() => assert_eq!(run_id(), id),
+        _ => assert!(
+            run_id().starts_with(&format!("process-{}-", std::process::id())),
+            "{}",
+            run_id()
+        ),
+    }
 }

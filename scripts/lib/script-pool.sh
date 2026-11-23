@@ -6,17 +6,19 @@
 # file has the line `# gate-jobs: split` is not run as a whole: `<test> --gate-jobs` prints its
 # jobs, one per line, `<file whose gate-weight applies><TAB><arg>[<TAB><arg>...]`, and each line
 # runs as `<test> <args>` (git-env-isolation: its control cases, and one A14 rerun per script test).
-# Jobs run concurrently, at most GATE_SCRIPT_JOBS at once (default: the slot's cargo job cap,
-# CARGO_BUILD_JOBS; 4 in CI), longest first: `# gate-weight: <seconds>` in a test file (its rough
+# Jobs run concurrently, at most the slot's cargo job cap (CARGO_BUILD_JOBS; 4 in CI without it)
+# at once, or fewer with GATE_SCRIPT_JOBS (a larger value is clamped to the cap), longest first: `# gate-weight: <seconds>` in a test file (its rough
 # serial duration; default 5) orders them. Each runs through scripts/lib/run-in-group in a process
 # group of its own, with the GIT_DIR family unset and stdin from /dev/null, its output in
 # <target>/gate-script-tests/<name>.out. After a failure no new job starts; the running ones
 # finish, then the phase fails naming each failed job and its output file (the last lines of it
-# are shown; passing jobs' output is not). The pool stops (and run-in-group stops each running
-# test's group) as soon as the gate's shell or its slot holder is gone.
+# are shown; passing jobs' output is not). With GATE_SCRIPT_FAILED_DIR set (scripts/gate-pr: next
+# to its log, so it outlives the throwaway worktree) a failed job's whole output is copied there
+# and that copy is named. The pool stops (and run-in-group stops each running test's group) as
+# soon as the gate's shell or its slot holder is gone.
 
-# Seconds a finished test's leftover processes get to end by themselves before they count as
-# leaked (B7).
+# Seconds run-in-group gives a test's leftover processes after TERM before KILL (B7; a leftover
+# fails the test whatever this is).
 gate_script_grace=2
 
 # gate_script_weight <file>: its `# gate-weight: <n>` (first one), default 5.
@@ -77,7 +79,7 @@ gate_script_pool() {
   gate_script_pool_stop() { # stop every running job (its supervisor stops the test's group)
     local j
     for ((j = 0; j < n; j++)); do
-      [[ -n "${pids[j]:-}" && -z "${done_[j]:-}" ]] && kill -TERM "${pids[j]}" 2>/dev/null
+      if [[ -n "${pids[j]:-}" && -z "${done_[j]:-}" ]]; then kill -TERM "${pids[j]}" 2>/dev/null || true; fi
     done
     wait 2>/dev/null || true
   }
@@ -117,9 +119,15 @@ gate_script_pool() {
   done
   trap - INT TERM HUP
   ((${#failed[@]} == 0)) && return 0
+  local kept="" path
+  if [[ -n "${GATE_SCRIPT_FAILED_DIR:-}" ]] && mkdir -p "$GATE_SCRIPT_FAILED_DIR" 2>/dev/null; then
+    kept="$GATE_SCRIPT_FAILED_DIR"
+  fi
   for i in "${failed[@]}"; do
+    path="$out/${names[i]}.out"
+    if [[ -n "$kept" ]] && cp "$path" "$kept/${names[i]}.out" 2>/dev/null; then path="$kept/${names[i]}.out"; fi
     {
-      echo "FAILED: ${labels[i]} (exit ${done_[i]}); its output: $out/${names[i]}.out"
+      echo "FAILED: ${labels[i]} (exit ${done_[i]}); its output: $path"
       echo "--- last 30 lines of it:"
       tail -n 30 "$out/${names[i]}.out" | sed 's/^/  | /'
     } >&2
@@ -135,10 +143,13 @@ gate_script_tests() {
     [[ -f "$f" ]] && tests+=("$f") # a pattern that matched nothing (a test repo with no tests)
   done
   ((${#tests[@]})) || { echo "  no script tests"; return 0; }
-  if [[ -n "${GATE_SCRIPT_JOBS:-}" ]]; then max=$((10#$GATE_SCRIPT_JOBS))
-  elif [[ -n "${CI:-}" ]]; then max=4
-  else max="${CARGO_BUILD_JOBS:-1}"; fi
-  [[ "$max" =~ ^[0-9]+$ ]] && ((max >= 1)) || max=1
+  local cap
+  if [[ -n "${CARGO_BUILD_JOBS:-}" ]]; then cap="$CARGO_BUILD_JOBS"
+  elif [[ -n "${CI:-}" ]]; then cap=4
+  else cap=1; fi
+  [[ "$cap" =~ ^[0-9]{1,4}$ ]] && ((10#$cap >= 1)) || cap=1
+  max=$((10#$cap))
+  if [[ -n "${GATE_SCRIPT_JOBS:-}" ]] && ((10#$GATE_SCRIPT_JOBS < max)); then max=$((10#$GATE_SCRIPT_JOBS)); fi
   jobs="$(gate_script_jobs "${tests[@]}")" || return 1
   out="$(gate_target_dir)/gate-script-tests"
   [[ "$out" == /* ]] || out="$PWD/$out"

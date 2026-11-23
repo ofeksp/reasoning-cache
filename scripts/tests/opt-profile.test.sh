@@ -61,6 +61,30 @@ printf '\n[profile.test]\nopt-level = 1\n' >>"$d/Cargo.toml"
 run "$d"
 [[ $rc == 1 ]] && grep -q "profile.test" "$t/out" && ok "an opt-level in [profile.test] fails" || bad "test profile, exit $rc" "$t/out"
 
+# The effective test-build settings (tooling/03 review): a test-profile override that turns a
+# compiler crate's optimisation off, and package overrides of a workspace member.
+d="$(variant testpkg)"
+printf '\n[profile.test.package.cranelift-codegen]\nopt-level = 0\n' >>"$d/Cargo.toml"
+run "$d"
+[[ $rc == 1 ]] && grep -q "cranelift-codegen" "$t/out" && ok "[profile.test.package.<compiler crate>] opt-level = 0 fails, named" || bad "test package override, exit $rc" "$t/out"
+d="$(variant testpkgok)"
+printf '\n[profile.test.package.regalloc2]\nopt-level = 3\n' >>"$d/Cargo.toml"
+run "$d"
+[[ $rc == 0 ]] && ok "[profile.test.package.<compiler crate>] opt-level = 3 still counts as optimised" || bad "test package opt 3, exit $rc" "$t/out"
+for key in "opt-level = 3" "debug-assertions = false" "overflow-checks = false"; do
+  for prof in dev test; do
+    d="$(variant "member-$prof")"
+    printf '\n[profile.%s.package.arc-host]\n%s\n' "$prof" "$key" >>"$d/Cargo.toml"
+    run "$d"
+    [[ $rc == 1 ]] && grep -q "arc-host" "$t/out" && ok "[profile.$prof.package.arc-host] $key (a workspace member) fails, named" ||
+      bad "member override $prof '$key', exit $rc" "$t/out"
+  done
+done
+d="$(variant teststar)"
+printf '\n[profile.test.package."*"]\noverflow-checks = false\n' >>"$d/Cargo.toml"
+run "$d"
+[[ $rc == 1 ]] && ok "[profile.test.package.\"*\"] overflow-checks = false fails" || bad "test star, exit $rc" "$t/out"
+
 d="$(variant nolock)"; rm "$d/Cargo.lock"
 run "$d"
 [[ $rc == 1 ]] && ok "a missing Cargo.lock fails" || bad "no lock, exit $rc" "$t/out"

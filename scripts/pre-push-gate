@@ -8,15 +8,20 @@
 #     writes no stamp, because merge-pr runs `gate full` on exactly that head before any merge.
 #     All of these must hold, otherwise `gate test` runs as usual:
 #       * MERGE_PR_UPDATE_AUTH names an authorisation file merge-pr wrote for this push
-#         ("sha=<to> from=<remote head before> branch=<refs/heads/...>"). The hook renames it
-#         away before reading it, so it authorises one push only: a variable left in a shell's
-#         environment, or a file without the variable, authorises nothing;
+#         (`<tmp>/merge-pr-auth.<x>/auth`: "sha=<to> from=<remote head before> branch=<refs/heads/..>
+#         pid=<merge-pr>"), a regular file (not a symlink) owned by this user, whose merge-pr pid
+#         is alive and an ancestor of this hook. Only then is it consumed (renamed away), so it
+#         authorises one push: a variable left in a shell's environment, or a file without the
+#         variable, authorises nothing, and no other file is ever touched;
 #       * the pushed ref (prek: PRE_COMMIT_TO_REF, PRE_COMMIT_FROM_REF, PRE_COMMIT_REMOTE_BRANCH)
 #         is exactly the one authorised;
 #       * the pushed commit has exactly two parents, the first the remote branch's head before the
-#         push, the second contained in origin/main as fetched, and its tree is the conflict-free
-#         merge of the two (git merge-tree), so no extra change rides along.
-#     prek hands a hook only the first pushed ref; merge-pr pushes exactly one.
+#         push, the second the remote's main as it is now (`git ls-remote`, not the local
+#         origin/main ref) or an ancestor of it, and its tree is the conflict-free merge of the two
+#         (git merge-tree), so no extra change rides along.
+#     This guards against accidents, not against a same-user forger (who can also forge a pass
+#     stamp): `gate full` on the exact head before any merge is the guarantee.
+#     prek hands a hook only the first pushed ref; merge-pr pushes exactly one, without tags.
 # Never in CI. Otherwise `gate test` queues for a gate slot like any other run (no time limit
 # unless GATE_SLOT_WAIT is set).
 set -euo pipefail
@@ -26,22 +31,35 @@ gate=scripts/gate
 
 if [[ -n "${CI:-}" ]]; then exec "$gate" test; fi
 
+# is_ancestor_pid <pid>: 0 when <pid> is this process or one of its ancestors.
+is_ancestor_pid() {
+  local p=$$ i
+  for ((i = 0; i < 64; i++)); do
+    [[ "$p" == "$1" ]] && return 0
+    p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')"
+    [[ "$p" =~ ^[0-9]+$ && "$p" -gt 1 ]] || return 1
+  done
+  return 1
+}
+
 # update_push: 0 when this push is merge-pr --update's authorised, clean update push (above).
 update_push() {
-  local auth="${MERGE_PR_UPDATE_AUTH:-}" used rec sha from branch to parents merged tree
+  local auth="${MERGE_PR_UPDATE_AUTH:-}" rec sha from branch pid to parents merged tree remote live
   [[ -n "$auth" ]] || return 1
   say() { echo "[pre-push-gate] not skipping gate test for merge-pr --update: $*"; }
-  if [[ "$auth" != /* || ! -f "$auth" || -L "$auth" || ! -O "$auth" ]]; then
-    say "no usable authorisation at $auth (already used?)"; return 1
+  if [[ "$auth" != /*/merge-pr-auth.*/auth || ! -f "$auth" || -L "$auth" || ! -O "$auth" ]]; then
+    say "no usable authorisation at $auth (already used, not merge-pr's, a symlink or not yours)"; return 1
   fi
-  used="$auth.used.$$"
-  mv "$auth" "$used" 2>/dev/null || { say "the authorisation was taken by another push"; return 1; }
-  rec="$(head -n 1 "$used")"; rm -f "$used"
+  rec="$(head -c 512 "$auth" | head -n 1)"
   sha="$(sed -n 's/^sha=\([0-9a-f]\{40\}\) .*/\1/p' <<<"$rec")"
   from="$(sed -n 's/.* from=\([0-9a-f]\{40\}\) .*/\1/p' <<<"$rec")"
-  branch="$(sed -n 's/.* branch=\(refs\/heads\/[^ ]*\)$/\1/p' <<<"$rec")"
+  branch="$(sed -n 's/.* branch=\(refs\/heads\/[^ ]*\) .*/\1/p' <<<"$rec")"
+  pid="$(sed -n 's/.* pid=\([0-9]\{1,9\}\)$/\1/p' <<<"$rec")"
+  [[ -n "$sha" && -n "$from" && -n "$branch" && -n "$pid" ]] || { say "malformed authorisation"; return 1; }
+  is_ancestor_pid "$pid" || { say "the authorisation's merge-pr (pid $pid) is not running this push"; return 1; }
+  mv "$auth" "$auth.used.$$" 2>/dev/null || { say "the authorisation was taken by another push"; return 1; }
+  rm -f "$auth.used.$$"
   to="${PRE_COMMIT_TO_REF:-}"
-  [[ -n "$sha" && -n "$from" && -n "$branch" ]] || { say "malformed authorisation"; return 1; }
   [[ "$to" == "$sha" ]] || { say "pushing ${to:-?}, authorised $sha"; return 1; }
   [[ "${PRE_COMMIT_FROM_REF:-}" == "$from" && "${PRE_COMMIT_REMOTE_BRANCH:-}" == "$branch" ]] ||
     { say "the push is not the authorised update of $branch from $from"; return 1; }
@@ -49,8 +67,11 @@ update_push() {
   read -r -a parents <<<"$parents"
   ((${#parents[@]} == 3)) || { say "$to does not have exactly two parents"; return 1; }
   [[ "${parents[1]}" == "$from" ]] || { say "the first parent of $to is not the branch head $from"; return 1; }
-  git merge-base --is-ancestor "${parents[2]}" refs/remotes/origin/main 2>/dev/null ||
-    { say "the second parent of $to is not in origin/main"; return 1; }
+  remote="${PRE_COMMIT_REMOTE_NAME:-origin}"
+  live="$(git ls-remote "$remote" refs/heads/main 2>/dev/null | cut -f1)"
+  [[ "$live" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$live^{commit}" 2>/dev/null &&
+    git merge-base --is-ancestor "${parents[2]}" "$live" 2>/dev/null ||
+    { say "the second parent of $to is not in $remote's main as it is now (${live:-unreadable})"; return 1; }
   merged="$(git merge-tree --write-tree "${parents[1]}" "${parents[2]}" 2>/dev/null | head -n 1)" ||
     { say "the two parents of $to do not merge without conflicts"; return 1; }
   tree="$(git rev-parse "$to^{tree}")"

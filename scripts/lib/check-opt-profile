@@ -2,12 +2,14 @@
 # Checks the dev/test profile of the Cargo workspace in <dir> (default: the current directory)
 # against its Cargo.lock (slice tooling/03, B2):
 #   - every Wasm compiler-stack crate in Cargo.lock (the name patterns below) is either built
-#     optimised in the dev/test profile (`[profile.dev.package.<name>]` with `opt-level` 1-3) or
-#     exempt below with a reason, so a wasmtime bump that adds a crate cannot silently leave it
-#     unoptimised;
+#     optimised in test builds or exempt below with a reason, so a wasmtime bump that adds a
+#     crate cannot silently leave it unoptimised. The effective setting is the test profile's:
+#     `[profile.test.package.<name>]` if it sets `opt-level`, else `[profile.dev.package.<name>]`
+#     (the test profile inherits dev); it must be 1-3, s or z;
 #   - the workspace crates keep opt-level 0 with debug assertions and overflow checks: no
-#     `opt-level`, `debug-assertions` or `overflow-checks` in `[profile.dev]`, `[profile.test]` or
-#     `[profile.dev.package."*"]`.
+#     `opt-level`, `debug-assertions` or `overflow-checks` in `[profile.dev]`, `[profile.test]`,
+#     their `package."*"` tables, or a `package.<member>` table of a workspace member (a
+#     Cargo.lock package without a `source`).
 # Exit 0 when it holds, 1 (naming each problem) when not, 64 on usage errors.
 # Run by scripts/tests/opt-profile.test.sh (gate test).
 set -euo pipefail
@@ -37,8 +39,15 @@ exempt() {
   esac
 }
 
-# Package names in Cargo.lock.
+# Package names in Cargo.lock, and the workspace members among them (no `source`).
 locked="$(awk '/^\[\[package\]\]/ { p = 1; next } p && /^name = "/ { sub(/^name = "/, ""); sub(/".*/, ""); print; p = 0 }' "$lock" | sort -u)"
+members="$(awk '
+  function flush() { if (name != "" && !src) print name; name = ""; src = 0 }
+  /^\[\[package\]\]/ { flush(); next }
+  /^name = "/ { name = $0; sub(/^name = "/, "", name); sub(/".*/, "", name); next }
+  /^source = / { src = 1 }
+  END { flush() }' "$lock" | sort -u)"
+is_member() { grep -qxF -- "$1" <<<"$members"; }
 
 # Cargo.toml: for each `[profile...]` table, the keys we care about. Prints "<table> <key> <value>".
 settings="$(awk '
@@ -55,13 +64,20 @@ problem() { echo "check-opt-profile: $*" >&2; fail=1; }
 while read -r table key value; do
   [[ -z "$table" ]] && continue
   case "$table" in
-    profile.dev | profile.test | "profile.dev.package.*")
+    profile.dev | profile.test | "profile.dev.package.*" | "profile.test.package.*")
       problem "[$table] sets $key = $value: the workspace crates must keep the dev defaults (opt-level 0, debug assertions, overflow checks)" ;;
+    profile.dev.package.* | profile.test.package.*)
+      if is_member "${table#profile.*.package.}"; then
+        problem "[$table] sets $key = $value for workspace member ${table#profile.*.package.}: the workspace crates must keep the dev defaults (opt-level 0, debug assertions, overflow checks)"
+      fi ;;
   esac
 done <<<"$settings"
 
-optimised() { # <name>: 0 when [profile.dev.package.<name>] sets opt-level 1, 2, 3, s or z
-  printf '%s\n' "$settings" | awk -v t="profile.dev.package.$1" '$1 == t && $2 == "opt-level" && $3 ~ /^([123]|s|z)$/ { f = 1 } END { exit !f }'
+optimised() { # <name>: 0 when the test build's opt-level for <name> is 1, 2, 3, s or z
+  printf '%s\n' "$settings" | awk -v d="profile.dev.package.$1" -v t="profile.test.package.$1" '
+    $2 == "opt-level" && $1 == t { tv = $3; ts = 1 }
+    $2 == "opt-level" && $1 == d { dv = $3; ds = 1 }
+    END { v = ts ? tv : (ds ? dv : ""); exit !(v ~ /^([123]|s|z)$/) }'
 }
 
 covered=0

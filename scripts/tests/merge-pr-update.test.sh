@@ -40,6 +40,12 @@ head() { git --git-dir="$ORIGIN" rev-parse "refs/heads/$b"; }
 case "$1 $2" in
   "pr view")
     git --git-dir="$ORIGIN" update-ref "refs/pull/$n/head" "refs/heads/$b"
+    if [[ "$*" == *headRefName* && -e "$STUB/move-main-on-name" ]]; then
+      rm -f "$STUB/move-main-on-name"; w="$(mktemp -d)"; git clone -q "$ORIGIN" "$w/c"
+      (cd "$w/c" && echo "$RANDOM" >"name-$RANDOM.txt" && git add -A &&
+        git -c user.name=m -c user.email=m@m.invalid commit -qm "main moves" && git push -q origin HEAD:main)
+      rm -rf "$w"
+    fi
     if [[ "$*" == *headRefName* ]]; then printf '%s\t%s\n' "$b" "$(cat "$STUB/cross-$n" 2>/dev/null || echo false)"
     elif [[ -s "$STUB/stale-head" ]]; then cat "$STUB/stale-head"
     else head; fi ;;
@@ -122,7 +128,7 @@ feature() {
   g -C "$c" rev-parse HEAD; rm -rf "$c"
 }
 branch_head() { git --git-dir="$origin" rev-parse refs/heads/feat; }
-reset_marks() { rm -f "$MARKS"/*.calls "$STUB"/merged "$STUB"/gate-fail "$STUB"/gate-busy "$STUB"/move-main "$STUB"/move-head "$STUB"/stale-head; }
+reset_marks() { rm -f "$MARKS"/*.calls "$STUB"/merged "$STUB"/gate-fail "$STUB"/gate-busy "$STUB"/move-main "$STUB"/move-head "$STUB"/stale-head "$STUB"/move-main-on-name; }
 # merge <out> [args...]: run merge-pr from the repo's main checkout; sets $rc.
 merge() {
   local out="$1"; shift
@@ -145,9 +151,10 @@ mk_merge() { # <first parent> <second parent> [extra file]: prints the merge com
   g -C "$w" rev-parse HEAD; g -C "$repo" worktree remove --force "$w"
 }
 U="$(mk_merge "$head" "$main1")"
-auth() { # <sha> [from] [branch]: a fresh authorisation file; prints its path
-  local d; d="$(mktemp -d)"
-  printf 'sha=%s from=%s branch=%s\n' "$1" "${2:-$head}" "${3:-refs/heads/feat}" >"$d/auth"
+auth() { # <sha> [from] [branch] [pid]: a fresh authorisation file, as merge-pr writes it, bound
+  # to this test shell (an ancestor of the hook) unless [pid] says otherwise; prints its path
+  local d; d="$(mktemp -d "$TMPDIR/merge-pr-auth.XXXXXX")"
+  printf 'sha=%s from=%s branch=%s pid=%s\n' "$1" "${2:-$head}" "${3:-refs/heads/feat}" "${4:-$$}" >"$d/auth"
   printf '%s\n' "$d/auth"
 }
 hook() { # <out> <to> [env...]: run pre-push-gate in a worktree at <to>, as a push of <to> to feat
@@ -222,6 +229,42 @@ hook branch.out "$U" MERGE_PR_UPDATE_AUTH="$a"
 a="$(auth "$U" "$main1")"
 hook from.out "$U" MERGE_PR_UPDATE_AUTH="$a"
 [[ "$(level_run)" == test ]] && ok "D6: an authorisation naming another previous head runs gate test" || bad "D6: from ran '$(level_run)'" "$t/from.out"
+# The remote branch is not at the authorised previous head (it is at an ancestor, so the push is
+# still a fast-forward and carries $head along): no skip.
+a="$(auth "$U")"
+hook behind.out "$U" MERGE_PR_UPDATE_AUTH="$a" PRE_COMMIT_FROM_REF="$(g -C "$repo" rev-parse "$head~1")"
+[[ "$(level_run)" == test ]] && ok "D6: remote branch head before the push is not the first parent: gate test" ||
+  bad "D6: remote at head~1 ran '$(level_run)'" "$t/behind.out"
+# A symlink to a real authorisation, a record no running merge-pr wrote (no pid, an unrelated
+# live pid), and a file outside a merge-pr-auth dir: gate test; that file is left untouched.
+real="$(auth "$U")"; d="$(mktemp -d "$TMPDIR/merge-pr-auth.XXXXXX")"; ln -s "$real" "$d/auth"
+hook symlink.out "$U" MERGE_PR_UPDATE_AUTH="$d/auth"
+[[ "$(level_run)" == test && -e "$real" ]] && ok "D6: a symlinked authorisation runs gate test" || bad "D6: symlink ran '$(level_run)'" "$t/symlink.out"
+d="$(mktemp -d "$TMPDIR/merge-pr-auth.XXXXXX")"
+printf 'sha=%s from=%s branch=refs/heads/feat\n' "$U" "$head" >"$d/auth"
+hook nopid.out "$U" MERGE_PR_UPDATE_AUTH="$d/auth"
+[[ "$(level_run)" == test ]] && ok "D6: a standalone record (no merge-pr pid) runs gate test" || bad "D6: no pid ran '$(level_run)'" "$t/nopid.out"
+(exec sleep 60) & stranger=$!
+a="$(auth "$U" "$head" refs/heads/feat "$stranger")"
+hook stranger.out "$U" MERGE_PR_UPDATE_AUTH="$a"
+kill "$stranger" 2>/dev/null || true; wait "$stranger" 2>/dev/null || true
+[[ "$(level_run)" == test && -e "$a" ]] && ok "D6: an authorisation bound to a process that is not running the push runs gate test, unconsumed" ||
+  bad "D6: stranger pid ran '$(level_run)'" "$t/stranger.out"
+mkdir -p "$t/precious"; printf 'sha=%s from=%s branch=refs/heads/feat pid=%s\n' "$U" "$head" "$$" >"$t/precious/auth"
+hook precious.out "$U" MERGE_PR_UPDATE_AUTH="$t/precious/auth"
+[[ "$(level_run)" == test && -f "$t/precious/auth" ]] && ok "D6: a file outside a merge-pr-auth dir runs gate test and is left untouched" ||
+  bad "D6: other file ran '$(level_run)'" "$t/precious.out"
+# The local origin/main ref rewritten to a commit that is not on the remote: the second parent
+# is checked against the remote's live main, so no skip.
+evil="$(g -C "$repo" commit-tree "$(g -C "$repo" rev-parse "$main1^{tree}")" -p "$main1" -m evil)"
+real_main="$(g -C "$repo" rev-parse refs/remotes/origin/main)"
+g -C "$repo" update-ref refs/remotes/origin/main "$evil"
+evilmerge="$(mk_merge "$head" "$evil")"
+a="$(auth "$evilmerge")"
+hook evil.out "$evilmerge" MERGE_PR_UPDATE_AUTH="$a"
+g -C "$repo" update-ref refs/remotes/origin/main "$real_main"
+[[ "$(level_run)" == test ]] && ok "D6: a second parent only in a rewritten local origin/main (not the remote's main) runs gate test" ||
+  bad "D6: forged origin/main ran '$(level_run)'" "$t/evil.out"
 
 # =================================================================================================
 # D1/D2/D7: a clean update, gated and merged.
@@ -250,7 +293,8 @@ else bad "D1: clean update, exit $rc" "$t/clean.out"; fi
   ok "D2/D7: gate-pr full ran on exactly the pushed head, then the merge matched that head" || bad "D2: gate/merge" "$MARKS/gate-pr.calls" "$STUB/merged" "$t/clean.out"
 [[ "$(worktrees)" == "$before_wt" && -z "$(find "$TMPDIR" -maxdepth 1 -name 'merge-pr-update*' 2>/dev/null)" ]] &&
   ok "D1: the throwaway worktree is gone" || bad "D1: worktrees $(worktrees) (before $before_wt)" "$t/clean.out"
-[[ -e "$MARKS/clean.calls" ]] && ok "D2: post-merge cleanup ran" || bad "D2: no cleanup" "$t/clean.out"
+grep -q -- "--after-merge 9 $U --also-head $head" "$MARKS/clean.calls" 2>/dev/null &&
+  ok "D2: post-merge cleanup gets the merged head and the approved head it updated" || bad "D2: cleanup args" "$MARKS/clean.calls" "$t/clean.out"
 
 # Already up to date: nothing created or pushed; plain merge-pr.
 reset_marks
@@ -349,5 +393,71 @@ newer="$(feature f10b.txt newer "$head")"
 merge stale.out --update 9 "$head"
 [[ $rc != 0 && "$(branch_head)" == "$newer" && ! -e "$MARKS/gate-pr.calls" && ! -e "$STUB/merged" ]] &&
   ok "D2: the branch moved meanwhile: the push is refused (no force), nothing gated or merged" || bad "D2: stale, exit $rc" "$t/stale.out"
+
+# =================================================================================================
+# Round-1 review cases.
+# The update push carries no tags, even with push.followTags and an unpublished annotated tag.
+reset_marks
+head="$(feature f11.txt eleven)"
+on_main m11.txt eleven >/dev/null
+g -C "$repo" fetch -q origin
+git -C "$repo" config push.followTags true
+g -C "$repo" tag -a -m "not for the remote" unpublished-tag "$head"
+merge tags.out --update 9 "$head"
+git -C "$repo" config --unset push.followTags
+[[ $rc == 0 && -z "$(git --git-dir="$origin" tag -l unpublished-tag)" ]] &&
+  ok "D2: the update push publishes no tag (push.followTags set, annotated tag on the head)" || bad "D2: tags, exit $rc" "$t/tags.out"
+# The branch rewound to an ancestor of the approved head: the push is refused (lease), the branch
+# stays rewound, nothing gated or merged.
+reset_marks
+head="$(feature f12.txt twelve)"
+on_main m12.txt twelve >/dev/null
+g -C "$repo" fetch -q origin
+c="$t/side"; rm -rf "$c"; g clone -q "$origin" "$c"; g -C "$c" push -q -f origin "$head~1:refs/heads/feat"; rm -rf "$c"
+echo "$head" >"$STUB/stale-head"
+merge rewound.out --update 9 "$head"
+[[ $rc != 0 && "$(branch_head)" == "$(g -C "$repo" rev-parse "$head~1")" && ! -e "$MARKS/gate-pr.calls" && ! -e "$STUB/merged" ]] &&
+  ok "D2: a branch rewound meanwhile is not fast-forwarded: push refused, nothing gated or merged" || bad "D2: rewound, exit $rc" "$t/rewound.out"
+# A GIT_DIR exported by the caller (another repository) is ignored.
+reset_marks
+head="$(feature f13.txt thirteen)"
+on_main m13.txt thirteen >/dev/null
+g init -q "$t/callerrepo"; (cd "$t/callerrepo" && echo c >c && g add -A && g commit -qm caller)
+caller_head="$(g -C "$t/callerrepo" rev-parse HEAD)"
+g -C "$repo" fetch -q origin
+set +e; (cd "$repo" && GIT_DIR="$t/callerrepo/.git" GIT_WORK_TREE="$t/callerrepo" exec "$repo/scripts/merge-pr" --update 9 "$head") >"$t/gitdir.out" 2>&1; rc=$?; set -e
+U="$(branch_head)"
+[[ $rc == 0 && "$(g -C "$t/callerrepo" rev-parse HEAD)" == "$caller_head" && "$(git --git-dir="$origin" rev-parse "$U^1")" == "$head" ]] &&
+  ok "D1: a GIT_DIR exported by the caller is ignored (the caller's repo untouched, the update made from the approved head)" ||
+  bad "D1: GIT_DIR, exit $rc" "$t/gitdir.out"
+# MERGE_PR_HEAD_WAIT: malformed values exit 64; GitHub not showing the pushed head is reported as such.
+for v in x '0+a[1]' -1; do
+  set +e; (cd "$repo" && MERGE_PR_HEAD_WAIT="$v" exec "$repo/scripts/merge-pr" --update 9 "$U") >"$t/hw.out" 2>&1; rc=$?; set -e
+  [[ $rc == 64 ]] || bad "MERGE_PR_HEAD_WAIT=$v exit $rc (want 64)" "$t/hw.out"
+done
+reset_marks
+head="$(feature f14.txt fourteen)"
+on_main m14.txt fourteen >/dev/null
+echo "$head" >"$STUB/stale-head"
+set +e; (cd "$repo" && MERGE_PR_HEAD_WAIT=1 exec "$repo/scripts/merge-pr" --update 9 "$head") >"$t/hwait.out" 2>&1; rc=$?; set -e
+[[ $rc == 1 && ! -e "$MARKS/gate-pr.calls" ]] && grep -q "does not show the pushed" "$t/hwait.out" && ! grep -q "FAILED" "$t/hwait.out" &&
+  ok "D2: GitHub not showing the pushed head in time is reported as that, not as a gate failure" || bad "D2: head wait, exit $rc" "$t/hwait.out"
+# A docs-only PR: no update commit (plain merge-pr: warn only), gate docs on the approved head.
+reset_marks
+head="$(feature README.md "docs only")"
+on_main m15.txt fifteen >/dev/null
+merge docs.out --update 9 "$head"
+[[ $rc == 0 && "$(branch_head)" == "$head" && ! -e "$MARKS/gate.calls" && "$(cat "$MARKS/gate-pr.calls")" == "docs $head" ]] &&
+  ok "D1: a docs-only PR gets no update commit (its gate is docs, never after a skipped gate test)" || bad "D1: docs-only, exit $rc" "$t/docs.out" "$MARKS/gate-pr.calls"
+# main moves after the update but before the gate: the head lacks main, so another update.
+reset_marks
+head="$(feature f16.txt sixteen)"
+on_main m16.txt sixteen >/dev/null
+touch "$STUB/move-main-on-name"
+merge pregate.out --update 9 "$head"
+U2="$(branch_head)"
+[[ $rc == 0 && "$(cat "$MARKS/gate-pr.calls")" == "full $U2" && "$(git --git-dir="$origin" rev-parse "$U2^1")" != "$head" ]] &&
+  grep -q "does not include the latest origin/main" "$t/pregate.out" &&
+  ok "D5: main moving between the update and the gate: a second update commit, one gate run, merged" || bad "D5: pre-gate move, exit $rc" "$t/pregate.out" "$MARKS/gate-pr.calls"
 
 exit "$fail"

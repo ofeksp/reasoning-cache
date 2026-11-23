@@ -60,10 +60,14 @@ the gated tree is the tree that lands. `[script]` A gate comment posted by anyon
 evidence. **The manager merges with `scripts/merge-pr --update <n> <full-sha>`** (tooling/03, owner
 decision O1 (d); plain `merge-pr` when the head already contains `main`): it merges the latest
 `origin/main` into the approved head in a throwaway worktree as the repository's git user, pushes
-that update commit fast-forward only (refused if the branch moved), then gates and merges exactly
-that head. A conflict stops it with the paths (the lead merges `main` in by hand); if `main` moves
-during the gate it updates and gates again, at most `MERGE_PR_UPDATE_TRIES` (3) attempts; a head
-moved by anyone else stops it. Its own push skips the pre-push `gate test` (Hooks).
+that update commit only if the PR branch is still exactly the approved head (a lease; never forced
+past another push, no tags), then gates and merges exactly that head. A docs-only PR gets no update
+commit (plain `merge-pr`). A conflict stops it with the paths (the lead merges `main` in by hand);
+if `main` moves before or during the gate it updates and gates again, at most
+`MERGE_PR_UPDATE_TRIES` (3) attempts; a head moved by anyone else stops it. After the merge it also
+frees the target/ of worktrees at the approved head. Its own push skips the pre-push `gate test`
+(Hooks); the `gate fast` it runs instead builds cold in the throwaway worktree, outside the gate
+slots but with a slot's job cap (about 1-2 min of clippy, on every update attempt).
 Standing exception to "the manager merges": a PR that only touches `docs/handoffs/` and/or appends
 to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; it tells the manager.
 
@@ -102,11 +106,15 @@ to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; i
   `GATE_SLOT_WAIT` is set); the stamp skip is unchanged. **`merge-pr --update` skip** (tooling/03,
   owner decision O1 (d)): for `merge-pr --update`'s own push of its update commit the hook runs
   `gate fast` instead of `gate test`, says so with the SHA and writes no stamp, only when all hold:
-  a one-shot authorisation from that `merge-pr` run names exactly this SHA, previous remote head and
-  branch (`MERGE_PR_UPDATE_AUTH`; used up by the push, so a leftover variable or file authorises
-  nothing), and the pushed commit has exactly two parents, the remote branch head first and a commit
-  in `origin/main` second, with the conflict-free merge of the two as its tree. That head is never
-  merged without `gate full` passing on it. Anything else runs `gate test`. `[hook]`
+  a one-shot authorisation from that `merge-pr` run (`MERGE_PR_UPDATE_AUTH`, a file in a
+  `merge-pr-auth.*` dir, owned, not a symlink) names exactly this SHA, previous remote head and
+  branch, and the `merge-pr` process it names is alive and an ancestor of the hook (only then is it
+  used up, so a leftover variable or file authorises nothing); and the pushed commit has exactly two
+  parents, the remote branch head first and the remote's live `main` (`git ls-remote`, not the
+  local `origin/main` ref) or an ancestor of it second, with the conflict-free merge of the two as
+  its tree. Anything else runs `gate test`. This guards against accidents, not against a same-user
+  agent forging it (such an agent can forge a pass stamp too): the guarantee is that the head is
+  never merged without `gate full` passing on it. `[hook]`
 
 **Running gates on one machine** (slice tooling/01; mechanism and lock order in
 `scripts/lib/gate-lib.sh`). None of this applies when `CI` is set.

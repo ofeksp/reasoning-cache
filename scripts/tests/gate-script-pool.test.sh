@@ -21,6 +21,8 @@ unset CI GATE_SLOT_HELD GATE_SLOT_OWNER CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RU
   GATE_PR_TARGET_DIR RUSTFLAGS GATE_POLL_INTERVAL GATE_REPORT_INTERVAL GATE_SCRIPT_JOBS STUB_FAIL
 export HOME="$t/home" XDG_CACHE_HOME="$t/cache" TMPDIR="$t/tmp" GATE_SLOTS=1 GATE_MIN_FREE_GB=0
 export GATE_POLL_INTERVAL=0.1 MARKS="$t/marks"
+# The slot's job cap the pool is clamped to: high enough for every bound used below, on any host.
+export CARGO_BUILD_JOBS=16
 mkdir -p "$HOME" "$TMPDIR" "$t/bin" "$MARKS"
 
 # Stub toolchain. STUB_FAIL=<word>: the cargo call whose arguments contain <word> fails.
@@ -28,6 +30,11 @@ cat >"$t/bin/cargo" <<'EOF'
 #!/usr/bin/env bash
 [[ "${1:-}" == -V ]] && echo "cargo 0.0.0 (stub)"
 [[ -n "${STUB_FAIL:-}" && "$*" == *"$STUB_FAIL"* ]] && { echo "stub cargo: failing $*" >&2; exit 3; }
+# STUB_HOLD=1: `cargo nextest` marks nextest.held and waits (at most 30 s) for nextest.release.
+if [[ -n "${STUB_HOLD:-}" && "${1:-}" == nextest ]]; then
+  : >"$MARKS/nextest.held"; i=0
+  while [[ ! -e "$MARKS/nextest.release" && -d "$MARKS" ]] && ((i++ < 600)); do sleep 0.05; done
+fi
 exit 0
 EOF
 printf '#!/bin/sh\necho "rustc 0.0.0 (stub)"\n' >"$t/bin/rustc"
@@ -151,12 +158,19 @@ max="$(sort -n "$MARKS/concurrency" | tail -n 1)"
 gate "$r" "$t/pool3.out" GATE_SCRIPT_JOBS=9 GIT_DIR="$r/.git" GIT_WORK_TREE="$r"
 [[ $rc == 0 ]] && grep -q "GIT_DIR=unset" "$MARKS/short2.test.sh.env" &&
   ok "B6: a GIT_DIR exported by the caller is unset for each test" || bad "B6: GIT_DIR exported (exit $rc)" "$t/pool3.out" "$MARKS/short2.test.sh.env"
+# GATE_SCRIPT_JOBS above the slot's job cap is clamped to the cap.
+: >"$MARKS/concurrency"
+gate "$r" "$t/pool4.out" CARGO_BUILD_JOBS=1 GATE_SCRIPT_JOBS=3
+max="$(sort -n "$MARKS/concurrency" | tail -n 1)"
+[[ $rc == 0 && "$max" == 1 ]] && ok "B6: GATE_SCRIPT_JOBS=3 with a job cap of 1 runs one test at a time" ||
+  bad "B6: clamp, exit $rc, max $max" "$t/pool4.out"
 for v in 0 x -1; do
   gate "$r" "$t/bad.out" GATE_SCRIPT_JOBS="$v"
   [[ $rc == 64 ]] || bad "B6: GATE_SCRIPT_JOBS=$v exit $rc (want 64)" "$t/bad.out"
 done
 
-fake "$r" broken.test.sh 'echo secret-noise-of-broken; echo "FAIL something"; exit 1'
+fake "$r" broken.test.sh 'echo FIRST-LINE-OF-BROKEN; for i in $(seq 1 40); do echo "filler $i"; done
+echo secret-noise-of-broken; echo "FAIL something"; exit 1'
 commit "$r"
 gate "$r" "$t/fail.out" GATE_SCRIPT_JOBS=3
 strip "$t/fail.out" >"$t/fail.txt"
@@ -167,6 +181,13 @@ outfile="$r/target/gate-script-tests/broken.test.sh.out"
 ! grep -q passing-noise "$t/fail.txt" && ok "B6: the other tests' output is not printed on a failure" || bad "B6: others' output printed" "$t/fail.txt"
 grep -q "  | secret-noise-of-broken" "$t/fail.txt" && ok "B6: the failing test's last lines are shown" || bad "B6: no tail of the failing output" "$t/fail.txt"
 grep -q "script tests.*FAILED" "$t/fail.txt" && ok "B1: the failed phase is the script-test phase" || bad "B1: phase not marked" "$t/fail.txt"
+# GATE_SCRIPT_FAILED_DIR (gate-pr: next to its log): the whole failing output is kept there and named.
+gate "$r" "$t/kept.out" GATE_SCRIPT_JOBS=3 GATE_SCRIPT_FAILED_DIR="$t/kept"
+strip "$t/kept.out" >"$t/kept.txt"
+rm -rf "$r/target"
+[[ $rc != 0 ]] && grep -qF "its output: $t/kept/broken.test.sh.out" "$t/kept.txt" && grep -q FIRST-LINE-OF-BROKEN "$t/kept/broken.test.sh.out" &&
+  ok "B6: with GATE_SCRIPT_FAILED_DIR the whole failing output survives the target and is the path named" ||
+  bad "B6: kept output (exit $rc)" "$t/kept.txt"
 rm "$r/scripts/tests/broken.test.sh"; commit "$r"
 
 # --- B6: split tests (A14 reruns) are jobs of the same pool --------------------------------------
@@ -220,6 +241,56 @@ pg="$(cat "$MARKS/leaky.test.sh.pid")"
   ok "B7: a passing test that leaves a process behind fails, naming it" || bad "B7: leaky (exit $rc)" "$t/leak.out" "$r/target/gate-script-tests/leaky.test.sh.out"
 [[ -z "$(group_members "$pg")" ]] && ! running "$(cat "$MARKS/leaky-child.pid")" &&
   ok "B7: right after the gate, nothing of the leaky test's process group is left" || bad "B7: left: $(group_members "$pg")"
+
+# A child that ends a second after its passing test is a leftover too (judged at once, not after
+# a grace period).
+r="$(mkrepo leak1s)"
+fake "$r" brief.test.sh '(exec sleep 1) >/dev/null 2>&1 </dev/null &
+exit 0'
+commit "$r"
+gate "$r" "$t/leak1.out" GATE_SCRIPT_JOBS=2
+[[ $rc != 0 ]] && grep -q "FAILED: scripts/tests/brief.test.sh" "$t/leak1.out" && grep -q "sleep 1" "$r/target/gate-script-tests/brief.test.sh.out" &&
+  ok "B7: a passing test that leaves a one-second child fails, naming it" || bad "B7: 1 s leftover (exit $rc)" "$t/leak1.out" "$r/target/gate-script-tests/brief.test.sh.out"
+# run-in-group with a ps that fails: the test fails and its group is still stopped.
+mkdir -p "$t/badps"; printf '#!/bin/sh
+exit 1
+' >"$t/badps/ps"; chmod +x "$t/badps/ps"
+set +e
+PATH="$t/badps:$PATH" perl "$here/../lib/run-in-group" $$ 1 bash -c '(exec sleep 30) </dev/null >/dev/null 2>&1 & echo $! >"$MARKS/badps-child.pid"; exit 0' >"$t/badps.out" 2>&1
+rc=$?; set -e
+sleep 0.2
+[[ $rc != 0 ]] && grep -q "cannot read the process table" "$t/badps.out" && ! running "$(cat "$MARKS/badps-child.pid")" &&
+  ok "B7: when ps fails, the test fails and its group is stopped anyway" || bad "B7: failing ps (exit $rc)" "$t/badps.out"
+
+# --- B6: the slot holder (an enclosing gate / gate-pr) dies mid-phase: no new script test ------
+r="$(mkrepo slotholder)"
+rm -f "$MARKS/release" "$MARKS/second.test.sh.pid"
+fake "$r" first.test.sh 'i=0; while [ ! -e "$MARKS/release" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done' '# gate-weight: 99'
+fake "$r" second.test.sh 'exit 0'
+commit "$r"
+slotdir="$(mkdir -p "$XDG_CACHE_HOME/reasoning-cache/gate-slots" && cd "$XDG_CACHE_HOME/reasoning-cache/gate-slots" && pwd -P)"
+(exec sleep 120) & holder=$!; pids+=("$holder")
+(cd "$r" && exec env GATE_SCRIPT_JOBS=1 GATE_SLOT_HELD="$slotdir" GATE_SLOT_OWNER="$holder" scripts/gate test) >"$t/sh.out" 2>&1 </dev/null &
+gpid=$!; pids+=("$gpid")
+waitfile "$MARKS/first.test.sh.pid" || bad "B6: first never started" "$t/sh.out"
+kill -9 "$holder"; wait "$holder" 2>/dev/null || true
+touch "$MARKS/release"
+set +e; wait "$gpid"; rc=$?; set -e
+[[ $rc != 0 && ! -e "$MARKS/second.test.sh.pid" ]] && ok "B6: a dead slot holder: the pool starts no new script test" ||
+  bad "B6: slot holder dead, exit $rc, second started: $([[ -e "$MARKS/second.test.sh.pid" ]] && echo yes || echo no)" "$t/sh.out"
+# The slot holder dies during a phase that then passes: that phase is not marked FAILED.
+rm -f "$MARKS/nextest.held" "$MARKS/nextest.release"
+(exec sleep 120) & holder=$!; pids+=("$holder")
+(cd "$r" && exec env STUB_HOLD=1 GATE_SLOT_HELD="$slotdir" GATE_SLOT_OWNER="$holder" scripts/gate test) >"$t/lost.out" 2>&1 </dev/null &
+gpid=$!; pids+=("$gpid")
+waitfile "$MARKS/nextest.held" || bad "B1: nextest never held" "$t/lost.out"
+kill -9 "$holder"; wait "$holder" 2>/dev/null || true
+touch "$MARKS/nextest.release"
+set +e; wait "$gpid"; rc=$?; set -e
+strip "$t/lost.out" >"$t/lost.txt"
+[[ $rc != 0 ]] && grep -q "slot holder" "$t/lost.txt" && ! grep -q "FAILED" "$t/lost.txt" &&
+  grep -Eq "^  [0-9]+\.[0-9]s  tests \(excluding e2e\)$" "$t/lost.txt" &&
+  ok "B1: a slot lost during a phase that passes: that phase is not marked FAILED" || bad "B1: lost slot (exit $rc)" "$t/lost.txt"
 
 # --- B6: the pool itself starts nothing once its gate (owner pid) is gone ----------------------
 r="$(mkrepo deadowner)"

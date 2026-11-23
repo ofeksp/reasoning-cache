@@ -82,8 +82,9 @@ phase_summary() { # $1 = the exit status of the gate body
     awk -F '\t' '{ printf "  %ss  %s\n", $1, $2 }'
 }
 step() {
-  gate_slot_owner_check "$*"
+  # End the finished phase first: a lost slot is not that phase's failure.
   phase_end
+  gate_slot_owner_check "$*"
   printf '\n\033[1;34m[gate:%s]\033[0m %s\n' "$level" "$*"
   if [[ "$*" != PASS ]]; then gate_phase_name="$*" gate_phase_t0="$(gate_clock)"; fi
 }

@@ -3,9 +3,10 @@
 #
 # Runs <command> in a process group of its own (macOS has no setsid(1)) and supervises it for
 # scripts/gate's script-test pool (slice tooling/03, B6/B7):
-#   - when <command> ends, any process still in its group gets <grace-seconds> to end by itself,
-#     then the group is stopped (TERM, then KILL after 2 s). If processes were left behind, they
-#     are listed on stderr ("left processes behind") and a passing command fails (exit 1);
+#   - when <command> ends, the group is looked at once (after a 0.3 s settle): any process still
+#     in it is listed on stderr ("left processes behind"), a passing command fails (exit 1), and
+#     the group is stopped (TERM, then KILL after <grace-seconds>). If the process table cannot
+#     be read, the command fails too and the group is stopped the same way;
 #   - when <owner-pid> (the gate) dies, or this supervisor gets TERM, INT or HUP, the group is
 #     stopped at once and the exit status is 143.
 # Otherwise the exit status is <command>'s (128 + signal if it was killed).
@@ -31,25 +32,31 @@ if ($pid == 0) {
 # already have exec'd, then this fails harmlessly).
 setpgid($pid, $pid);
 
-# The live (non-zombie) processes of the group, as "pid command" lines.
+# The live (non-zombie) processes of the group, as "pid command" lines: (1, @lines), or (0) when
+# the process table cannot be read (ps missing or failing), and the group must be assumed busy.
 sub members {
   my @left;
-  open(my $ps, '-|', 'ps', '-A', '-o', 'pid=,pgid=,stat=,command=') or return ();
+  my $n = 0;
+  open(my $ps, '-|', 'ps', '-A', '-o', 'pid=,pgid=,stat=,command=') or return (0);
   while (my $line = <$ps>) {
     my ($p, $g, $stat, $command) = $line =~ /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/ or next;
+    $n++;
     next if $g != $pid || $stat =~ /^Z/;
     push @left, "$p $command";
   }
-  close $ps;
-  return @left;
+  (close($ps) && $n > 0) or return (0);
+  return (1, @left);
 }
 
+# TERM the group, give it up to <grace> seconds (all of it when the table cannot be read), then
+# KILL whatever is left.
 sub stop_group {
   kill 'TERM', -$pid;
-  my $end = time + 2;
+  my $end = time + $grace;
   while (time < $end) {
     waitpid($pid, WNOHANG);
-    return unless members();
+    my ($ok, @left) = members();
+    return if $ok && !@left;
     sleep 0.1;
   }
   kill 'KILL', -$pid;
@@ -80,10 +87,16 @@ while (1) {
 }
 my $rc = ($status & 127) ? 128 + ($status & 127) : $status >> 8;
 
-my @left = members();
-my $end = time + $grace;
-while (@left && time < $end) { sleep 0.1; @left = members() }
-if (@left) {
+# The verdict is the first look, after a short settle for processes the test already told to end
+# (stubs poll their release file every 0.05-0.1 s): anything still in the group then is a
+# leftover, however soon it would have ended. The grace period is only for stopping them.
+sleep 0.3;
+my ($ok, @left) = members();
+if (!$ok) {
+  print STDERR "run-in-group: cannot read the process table (ps failed): the test fails, its group is stopped\n";
+  stop_group();
+  $rc ||= 1;
+} elsif (@left) {
   print STDERR "run-in-group: the test left processes behind (stopped now):\n", map { "  $_\n" } @left;
   stop_group();
   $rc ||= 1;

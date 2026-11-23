@@ -69,6 +69,7 @@ cat >"$repo/scripts/gate" <<'EOF'
 id="${STUB_ID:-x}"
 echo "start $id" >>"$MARKS/order"
 echo "$id ctd=${CARGO_TARGET_DIR-unset} cbtd=${CARGO_BUILD_TARGET_DIR-unset} bdir=${CARGO_BUILD_BUILD_DIR-unset} pwd=$(pwd -P)" >>"$MARKS/env"
+echo "$id failed=${GATE_SCRIPT_FAILED_DIR-unset} pwd=$(pwd -P)" >>"$MARKS/faileddir"
 case "${STUB_MODE:-}" in
   hold) : >"$MARKS/$id.started"; w=0; while [ ! -e "$MARKS/$id.release" ] && [ -d "$MARKS" ] && kill -0 "$TEST_PID" 2>/dev/null && [ $w -lt 1200 ]; do sleep 0.05; w=$((w + 1)); done ;;
   orphan)
@@ -196,6 +197,12 @@ set +e; (exec "$gate_pr" 7 test) >"$t/e.out" 2>&1; re=$?; set -e
 set +e; (exec env GATE_PR_TARGET_DIR="$t3" "$gate_pr" 7 test) >"$t/f.out" 2>&1; rf=$?; set -e
 [[ $re == 0 && $rf == 0 ]] && grep -q PASS "$t/f.out" && [[ ! -e "$t3/gate-stamp" ]] &&
   ok "gate-pr writes no pass stamp in the shared target" || bad "A3: exits $re/$rf, $(ls -R "$t3" 2>&1 | head -5)" "$t/f.out"
+# tooling/03 B6: gate-pr keeps failed script-test output next to its log, outside the worktree
+# it removes: GATE_SCRIPT_FAILED_DIR=<worktree dir>.failed.
+line="$(head -n 1 "$t/faileddir" 2>/dev/null)"
+fdir="$(sed -n 's/.* failed=\([^ ]*\) .*/\1/p' <<<"$line")" wdir="${line##* pwd=}"
+[[ -n "$fdir" && "$fdir" == "$wdir.failed" ]] && ok "B6: gate-pr points the gate's kept failing output to <its dir>.failed" ||
+  bad "B6: GATE_SCRIPT_FAILED_DIR from gate-pr: '$line'" "$t/faileddir"
 # tooling/03 B1: the comment carries the gate's phase summary (the block after "Phase times").
 body="$(awk '/^\*\*gate-pr:\*\*/ { f = 1 } f' "$t/e.out")"
 summary="$(awk '/^Phase times:/ { f = 1 } /<details>/ { f = 0 } f' <<<"$body")"
