@@ -29,4 +29,4 @@ Rules for every slice here:
 | 04 | `Layer` stores `FlatIndex<Entry>`, `Embedding` as `Arc<[f32]>`, `FunctionRegistry` alias, consuming frame entry, arc-core doc drift | arc-core, arc-embed, arc-host (registry, dispatch) | B3, B8 (core docs) |
 | 05 | Test infrastructure: committed CLI replay fixtures written through `RecordingTransport`, `arc-build` `test_support` and a narrower nextest build group, host fixture reuse, shared fake embedders and ledger readers | tests across crates | B6 |
 | 06 | scripts: one env-reset helper, opt-profile policy as a Rust test, `gate-linux` guest programs as files | scripts | B7 |
-| 07 | One owner per shared contract: component filename, token-nesting walk, capped read, request byte count | arc-host, arc-build, arc-llm, arc-embed, arc-cli | B2 (rest); needs the owner's OK (cross-crate design) |
+| 07 | One owner per shared contract: component filename, token-nesting walk, capped read, request byte count | arc-host, arc-build, arc-llm, arc-embed, arc-cli | B2 (rest); approved by the owner 2026-11-23 (cross-crate design) |
