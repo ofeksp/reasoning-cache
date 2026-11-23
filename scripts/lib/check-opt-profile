@@ -49,13 +49,37 @@ members="$(awk '
   END { flush() }' "$lock" | sort -u)"
 is_member() { grep -qxF -- "$1" <<<"$members"; }
 
-# Cargo.toml: for each `[profile...]` table, the keys we care about. Prints "<table> <key> <value>".
+# Cargo.toml: every opt-level / debug-assertions / overflow-checks setting under `profile.`,
+# whichever TOML form sets it: a key in a `[profile...]` table, a dotted key (`package.x.opt-level`
+# in `[profile.dev]`, or `profile.dev.opt-level` before any table) or an inline table
+# (`x = { opt-level = 2 }` in `[profile.dev.package]`). Prints "<table> <key> <value>" with
+# quotes removed. A nested inline table is not understood and is reported as unreadable.
 settings="$(awk '
-  /^[ \t]*\[/ { t = $0; sub(/^[ \t]*\[/, "", t); sub(/\][ \t]*(#.*)?$/, "", t); gsub(/"/, "", t); next }
-  t ~ /^profile\./ && /^[ \t]*(opt-level|debug-assertions|overflow-checks)[ \t]*=/ {
-    k = $0; sub(/[ \t]*=.*/, "", k); gsub(/[ \t]/, "", k)
-    v = $0; sub(/^[^=]*=[ \t]*/, "", v); sub(/[ \t]*(#.*)?$/, "", v); gsub(/"/, "", v)
-    print t, k, v
+  function emit(path, v) {
+    gsub(/"/, "", path); gsub(/[ \t]/, "", path); gsub(/"/, "", v); gsub(/^[ \t]+|[ \t]+$/, "", v)
+    if (path !~ /^profile\./) return
+    n = split(path, part, ".")
+    key = part[n]
+    if (key != "opt-level" && key != "debug-assertions" && key != "overflow-checks") return
+    tbl = part[1]; for (i = 2; i < n; i++) tbl = tbl "." part[i]
+    print tbl, key, v
+  }
+  /^[ \t]*#/ || /^[ \t]*$/ { next }
+  /^[ \t]*\[/ { t = $0; sub(/^[ \t]*\[+/, "", t); sub(/\]+[ \t]*(#.*)?$/, "", t); gsub(/["[:space:]]/, "", t); next }
+  /=/ {
+    k = $0; sub(/=.*/, "", k); gsub(/[ \t]/, "", k)
+    v = $0; sub(/^[^=]*=[ \t]*/, "", v); sub(/[ \t]*#[^"}]*$/, "", v)
+    prefix = (t == "" ? k : t "." k)
+    if (v ~ /^\{/) {
+      inner = v; sub(/^\{/, "", inner); sub(/\}[ \t]*$/, "", inner)
+      if (inner ~ /\{/) { if (prefix ~ /^"?profile/) print "unreadable", prefix, "nested-inline-table"; next }
+      m = split(inner, kv, ",")
+      for (j = 1; j <= m; j++) {
+        if (kv[j] !~ /=/) continue
+        kk = kv[j]; sub(/=.*/, "", kk); vv = kv[j]; sub(/^[^=]*=/, "", vv)
+        emit(prefix "." kk, vv)
+      }
+    } else emit(prefix, v)
   }' "$toml")"
 
 fail=0
@@ -63,6 +87,7 @@ problem() { echo "check-opt-profile: $*" >&2; fail=1; }
 
 while read -r table key value; do
   [[ -z "$table" ]] && continue
+  if [[ "$table" == unreadable ]]; then problem "cannot read the setting $key (a nested inline table): write it as a [profile...] table"; continue; fi
   case "$table" in
     profile.dev | profile.test | "profile.dev.package.*" | "profile.test.package.*")
       problem "[$table] sets $key = $value: the workspace crates must keep the dev defaults (opt-level 0, debug assertions, overflow checks)" ;;

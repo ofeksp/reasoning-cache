@@ -999,3 +999,60 @@ fn run_id_is_this_runs_id() {
         ),
     }
 }
+
+/// The record read is bounded (from reviewer-tests round 2): a record that never ends (a FIFO
+/// whose writer stays open) is given up on after `MAX_RECORD_BYTES` + 1 bytes and rebuilt,
+/// instead of hanging (or, for a symlink to `/dev/zero`, eating memory).
+#[test]
+fn shared_build_record_read_is_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().to_path_buf();
+    let run_dir = d.join(format!("run-{}", &sha256_hex(b"r")[..16]));
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let record = run_dir.join("entry.rs.built");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&record)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let writer_path = record.clone();
+    // The writer: 4 KiB, then keeps the FIFO open for 30 s.
+    std::thread::spawn(move || {
+        use std::io::Write as _;
+        let mut f = std::fs::File::options()
+            .write(true)
+            .open(&writer_path)
+            .unwrap();
+        let _ = f.write_all(&[b'x'; 4096]);
+        std::thread::sleep(Duration::from_secs(30));
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let got = shared_build(&d, "r", "entry.rs", "src", 64, || b"built".to_vec());
+        let _ = tx.send(got);
+    });
+    let got = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("shared_build hung reading an endless record: the read is not bounded");
+    assert_eq!(got, b"built");
+}
+
+/// A run directory without a `used` mark is judged by its own age (from reviewer-tests round 2):
+/// removed when older than a day.
+#[test]
+fn shared_build_removes_stale_run_without_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let old = d.join("run-2222222222222222");
+    std::fs::create_dir_all(&old).unwrap();
+    let two_days = std::time::SystemTime::now() - Duration::from_hours(48);
+    std::fs::File::open(&old)
+        .unwrap()
+        .set_modified(two_days)
+        .unwrap();
+    shared_build(d, "now", "entry.rs", "src", 64, || b"src".to_vec());
+    assert!(
+        !old.exists(),
+        "an old run directory without a used mark is removed"
+    );
+}

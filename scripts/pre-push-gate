@@ -68,7 +68,16 @@ update_push() {
   ((${#parents[@]} == 3)) || { say "$to does not have exactly two parents"; return 1; }
   [[ "${parents[1]}" == "$from" ]] || { say "the first parent of $to is not the branch head $from"; return 1; }
   remote="${PRE_COMMIT_REMOTE_NAME:-origin}"
-  live="$(git ls-remote "$remote" refs/heads/main 2>/dev/null | cut -f1)"
+  # A remote name, never an option or a URL (security round 2, I6), read within
+  # PRE_PUSH_LS_REMOTE_TIMEOUT seconds (default 30; I8): either failing means `gate test`.
+  [[ "$remote" =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ ]] || { say "unexpected remote name '$remote'"; return 1; }
+  local secs="${PRE_PUSH_LS_REMOTE_TIMEOUT:-30}"
+  [[ "$secs" =~ ^[0-9]{1,4}$ ]] || secs=30
+  # git and whatever it starts (ssh, upload-pack) run in a group of their own, killed on timeout.
+  live="$(perl -e 'my $t = shift; my $p = fork() // exit 127;
+    if (!$p) { setpgrp(0, 0); exec @ARGV or exit 127 }
+    $SIG{ALRM} = sub { kill "KILL", -$p; exit 124 }; alarm $t; waitpid($p, 0); exit($? >> 8)' \
+    "$secs" git ls-remote -- "$remote" refs/heads/main 2>/dev/null | cut -f1)" || live=""
   [[ "$live" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$live^{commit}" 2>/dev/null &&
     git merge-base --is-ancestor "${parents[2]}" "$live" 2>/dev/null ||
     { say "the second parent of $to is not in $remote's main as it is now (${live:-unreadable})"; return 1; }

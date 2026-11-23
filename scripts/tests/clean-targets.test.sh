@@ -641,6 +641,32 @@ for knob in CLEAN_TEST_HOLD CLEAN_TEST_HOLD_RENAMED; do
     bad "B7: $knob: the waiting deletion is still running 5 s after the hold dir went away: $(pgrep -fl "wt/intr-$knob/target")" "$t/intr.out"
 done
 
+# Each end condition of the waiter on its own (reviewer-tests round 2, m2).
+# (a) clean-targets alive, the hold file's dir removed: the deletion goes on at once.
+mkwt rhold1 --old; mktarget "$wts/rhold1/target"; backdate "$wts/rhold1"
+hd="$t/rholddir1"; mkdir -p "$hd"
+(cd "$repo" && exec env CLEAN_TEST_HOLD="$hd/hold" "$scripts/clean-targets" --gate-pr-cap-gb 100) >"$t/rh1.out" 2>&1 &
+cpid=$!; pids+=("$cpid")
+waitfile "$hd/hold.held" || bad "B7 (a): never waited" "$t/rh1.out"
+rm -rf "$hd"
+done1=0
+for i in $(seq 1 50); do alive "$cpid" || { done1=1; break; }; sleep 0.1; done
+((done1)) && ok "B7: hold dir removed while clean-targets runs: it finishes within 5 s" ||
+  bad "B7 (a): clean-targets still waiting 5 s after the hold dir went away" "$t/rh1.out"
+wait "$cpid" 2>/dev/null || true
+# (b) clean-targets killed, the hold dir kept: the waiter ends by itself.
+mkwt rhold2 --old; mktarget "$wts/rhold2/target"; backdate "$wts/rhold2"
+hd="$t/rholddir2"; mkdir -p "$hd"
+(cd "$repo" && exec env CLEAN_TEST_HOLD="$hd/hold" "$scripts/clean-targets" --gate-pr-cap-gb 100) >"$t/rh2.out" 2>&1 &
+cpid=$!; pids+=("$cpid")
+waitfile "$hd/hold.held" || bad "B7 (b): never waited" "$t/rh2.out"
+kill -9 "$cpid"; wait "$cpid" 2>/dev/null || true
+freed=0
+for i in $(seq 1 50); do pgrep -f "wt/rhold2/target" >/dev/null || { freed=1; break; }; sleep 0.1; done
+((freed)) && ok "B7: clean-targets killed, hold dir kept: the waiter ends within 5 s" ||
+  bad "B7 (b): waiter still running 5 s after clean-targets died: $(pgrep -fl "wt/rhold2/target")" "$t/rh2.out"
+rm -rf "$hd"
+
 # --- B3: a gate-pr run waiting for a slot is kept; B4: gate-pr target cap -----------------------
 g -C "$repo" push -q origin "$base:refs/pull/31/head"
 echo "$base" >"$STUB/head-31"

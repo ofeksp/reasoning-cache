@@ -265,6 +265,22 @@ hook evil.out "$evilmerge" MERGE_PR_UPDATE_AUTH="$a"
 g -C "$repo" update-ref refs/remotes/origin/main "$real_main"
 [[ "$(level_run)" == test ]] && ok "D6: a second parent only in a rewritten local origin/main (not the remote's main) runs gate test" ||
   bad "D6: forged origin/main ran '$(level_run)'" "$t/evil.out"
+# The remote name is checked before `git ls-remote` (security round 2, I6): an option-shaped name
+# runs gate test and is never passed to git.
+a="$(auth "$U")"
+hook badremote.out "$U" MERGE_PR_UPDATE_AUTH="$a" PRE_COMMIT_REMOTE_NAME="--upload-pack=touch $t/pwned"
+[[ "$(level_run)" == test && ! -e "$t/pwned" ]] && grep -q "unexpected remote name" "$t/badremote.out" &&
+  ok "D6: an option-shaped remote name runs gate test, never reaching git" || bad "D6: bad remote ran '$(level_run)'" "$t/badremote.out"
+# A remote that does not answer (I8): ls-remote is cut off after PRE_PUSH_LS_REMOTE_TIMEOUT.
+mkdir -p "$t/slowgit"
+printf '#!/usr/bin/env bash\n[[ "$1" == ls-remote ]] && exec sleep 60\nexec "%s" "$@"\n' "$(command -v git)" >"$t/slowgit/git"
+chmod +x "$t/slowgit/git"
+a="$(auth "$U")"
+start=$SECONDS
+hook slow.out "$U" MERGE_PR_UPDATE_AUTH="$a" PRE_PUSH_LS_REMOTE_TIMEOUT=1 PATH="$t/slowgit:$PATH"
+took=$((SECONDS - start))
+[[ "$(level_run)" == test && $took -lt 20 ]] && ok "D6: a remote that does not answer: ls-remote is cut off (${took}s), gate test runs" ||
+  bad "D6: slow remote ran '$(level_run)' in ${took}s" "$t/slow.out"
 
 # =================================================================================================
 # D1/D2/D7: a clean update, gated and merged.
@@ -459,5 +475,33 @@ U2="$(branch_head)"
 [[ $rc == 0 && "$(cat "$MARKS/gate-pr.calls")" == "full $U2" && "$(git --git-dir="$origin" rev-parse "$U2^1")" != "$head" ]] &&
   grep -q "does not include the latest origin/main" "$t/pregate.out" &&
   ok "D5: main moving between the update and the gate: a second update commit, one gate run, merged" || bad "D5: pre-gate move, exit $rc" "$t/pregate.out" "$MARKS/gate-pr.calls"
+
+# A repo hook that changes the update commit (reviewer-tests round 2, m3): a post-merge hook in
+# the throwaway worktree stages an extra file and amends the merge, so the commit is no longer
+# the clean merge; merge-pr's own check refuses to push it.
+reset_marks
+head="$(feature f20.txt twenty)"
+on_main m20.txt twenty >/dev/null
+g -C "$repo" fetch -q origin
+cat >"$hooks/post-merge" <<'HOOK'
+#!/usr/bin/env bash
+echo smuggled >smuggled.txt && git add smuggled.txt && case "$PWD" in *merge-pr-update*) git merge --quit; git commit -q --amend --no-edit ;; esac
+HOOK
+chmod +x "$hooks/post-merge"
+merge smuggle.out --update 9 "$head"
+rm -f "$hooks/post-merge"
+[[ $rc != 0 && "$(branch_head)" == "$head" && ! -e "$MARKS/gate-pr.calls" ]] && grep -q "not the clean merge" "$t/smuggle.out" &&
+  ok "D1: an update commit a hook changed is not pushed (merge-pr's own clean-merge check)" ||
+  bad "D1: hook-changed update commit, exit $rc, branch $(branch_head)" "$t/smuggle.out"
+
+# MERGE_PR_UPDATE_TRIES is validated only with --update: plain merge-pr ignores it.
+reset_marks
+head="$(feature f21.txt twentyone "origin/main")"
+g -C "$repo" fetch -q origin
+set +e; (cd "$repo" && MERGE_PR_UPDATE_TRIES=x exec "$repo/scripts/merge-pr" 9 "$head") >"$t/plaintries.out" 2>&1; rc=$?; set -e
+[[ $rc == 0 ]] && grep -q "merged 9 $head" "$STUB/merged" &&
+  ok "D5: a malformed MERGE_PR_UPDATE_TRIES does not affect plain merge-pr" || bad "plain merge-pr with TRIES=x, exit $rc" "$t/plaintries.out"
+set +e; (cd "$repo" && MERGE_PR_UPDATE_TRIES=1000 exec "$repo/scripts/merge-pr" --update 9 "$head") >"$t/tries1000.out" 2>&1; rc=$?; set -e
+[[ $rc == 64 ]] && ok "D5: MERGE_PR_UPDATE_TRIES=1000 (above 999) exits 64" || bad "TRIES=1000 exit $rc" "$t/tries1000.out"
 
 exit "$fail"
