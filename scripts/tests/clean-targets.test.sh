@@ -53,7 +53,13 @@ esac
 EOF
 # Stub toolchain for the gate-pr runs (the real scripts/gate runs in the PR checkout).
 printf '#!/bin/sh\necho "rustc 0.0.0 (stub)"\n' >"$t/bin/rustc"
-printf '#!/usr/bin/env bash\n[[ "${1:-}" == -V ]] && echo "cargo 0.0.0 (stub)"\nexit 0\n' >"$t/bin/cargo"
+cat >"$t/bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+[[ "${1:-}" == -V ]] && echo "cargo 0.0.0 (stub)"
+# scripts/gate lists the workspace features for its doctest step (tooling/02, B8).
+[[ "${1:-}" == metadata ]] && echo '{"packages":[{"name":"stub","features":{"f":[]}}]}'
+exit 0
+EOF
 printf '#!/bin/sh\nexit 0\n' >"$t/bin/cargo-nextest"
 cp "$t/bin/cargo-nextest" "$t/bin/cargo-machete"
 cp "$t/bin/cargo-nextest" "$t/bin/zig"

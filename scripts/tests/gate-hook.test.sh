@@ -25,6 +25,8 @@ cat >"$t/bin/cargo" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$STUB_LOG"
 [[ "${1:-}" == -V ]] && echo "cargo 0.0.0 (stub)"
+# scripts/gate lists the workspace features for its doctest step (tooling/02, B8).
+[[ "${1:-}" == metadata ]] && echo '{"packages":[{"name":"stub","features":{"f":[]}}]}'
 exit 0
 EOF
 printf '#!/bin/sh\necho "rustc 0.0.0 (stub)"\n' >"$t/bin/rustc"
