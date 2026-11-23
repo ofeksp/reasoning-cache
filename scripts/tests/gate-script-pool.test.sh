@@ -165,6 +165,7 @@ outfile="$r/target/gate-script-tests/broken.test.sh.out"
   grep -q "secret-noise-of-broken" "$outfile" && ok "B6: a failing test fails the phase, named, pointing to its output" ||
   bad "B6: failing test (exit $rc)" "$t/fail.txt"
 ! grep -q passing-noise "$t/fail.txt" && ok "B6: the other tests' output is not printed on a failure" || bad "B6: others' output printed" "$t/fail.txt"
+grep -q "  | secret-noise-of-broken" "$t/fail.txt" && ok "B6: the failing test's last lines are shown" || bad "B6: no tail of the failing output" "$t/fail.txt"
 grep -q "script tests.*FAILED" "$t/fail.txt" && ok "B1: the failed phase is the script-test phase" || bad "B1: phase not marked" "$t/fail.txt"
 rm "$r/scripts/tests/broken.test.sh"; commit "$r"
 
@@ -219,6 +220,18 @@ pg="$(cat "$MARKS/leaky.test.sh.pid")"
   ok "B7: a passing test that leaves a process behind fails, naming it" || bad "B7: leaky (exit $rc)" "$t/leak.out" "$r/target/gate-script-tests/leaky.test.sh.out"
 [[ -z "$(group_members "$pg")" ]] && ! running "$(cat "$MARKS/leaky-child.pid")" &&
   ok "B7: right after the gate, nothing of the leaky test's process group is left" || bad "B7: left: $(group_members "$pg")"
+
+# --- B6: the pool itself starts nothing once its gate (owner pid) is gone ----------------------
+r="$(mkrepo deadowner)"
+fake "$r" never.test.sh 'exit 0'
+commit "$r"
+(exec sleep 0) & dead=$!; wait "$dead"
+set +e
+(cd "$r" && . scripts/lib/gate-lib.sh && . scripts/lib/script-pool.sh &&
+  gate_script_pool 2 "$t/deadowner-out" "$dead" <<<"$(gate_script_jobs scripts/tests/never.test.sh)") >"$t/deadowner.out" 2>&1
+rc=$?; set -e
+[[ $rc != 0 && ! -e "$MARKS/never.test.sh.pid" ]] && grep -q "gone" "$t/deadowner.out" &&
+  ok "B6: with its gate dead, the pool starts no script test" || bad "B6: dead owner (exit $rc)" "$t/deadowner.out"
 
 # --- B6/B7: kill -9 of the gate: the running test's group is stopped, no new test starts -------
 r="$(mkrepo kill)"
