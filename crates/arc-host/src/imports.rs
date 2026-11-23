@@ -266,6 +266,8 @@ pub(crate) struct TestHooks {
     /// Makes `do` skip its instance/memory/table count check, so wasmtime's own (untyped)
     /// count error is what stops a callee.
     pub(crate) skip_count_check: bool,
+    /// Counts the executor's entry payload admissions (D51).
+    pub(crate) admissions: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl HostState {

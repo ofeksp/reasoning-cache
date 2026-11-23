@@ -772,12 +772,13 @@ fn call_admits_the_entry_payload_once() {
         &[("double the given number", "double")],
     );
     let payload = outputs(&[("the number", json!(3))]);
-    let before = f.exec.admissions();
+    let admissions = || f.exec.hooks.admissions.load(Ordering::SeqCst);
+    let before = admissions();
     let called = f.call("double the given number", &payload).unwrap();
-    assert_eq!(f.exec.admissions() - before, 1, "admissions per call");
-    let before = f.exec.admissions();
+    assert_eq!(admissions() - before, 1, "admissions per call");
+    let before = admissions();
     let invoked = f.run("double", &payload).unwrap();
-    assert_eq!(f.exec.admissions() - before, 1, "admissions per invoke");
+    assert_eq!(admissions() - before, 1, "admissions per invoke");
     // The key, the guest's `load` query and its new description: one embed each.
     let embeds = |s: &crate::InvocationStats| (s.embed_calls, s.embed_bytes);
     let expected = (3, "the number".len() * 2 + "the doubled number".len());

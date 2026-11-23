@@ -10,6 +10,8 @@
 use std::collections::BTreeMap;
 #[cfg(test)]
 use std::sync::Weak;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -127,9 +129,6 @@ pub struct Executor {
     /// Test hooks copied into each invocation's state.
     #[cfg(test)]
     pub(crate) hooks: TestHooks,
-    /// Entry payload admissions run so far (D51).
-    #[cfg(test)]
-    admissions: std::sync::atomic::AtomicUsize,
 }
 
 impl Executor {
@@ -180,8 +179,6 @@ impl Executor {
             ticker_alive,
             #[cfg(test)]
             hooks: TestHooks::default(),
-            #[cfg(test)]
-            admissions: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -199,12 +196,6 @@ impl Executor {
     #[cfg(test)]
     pub(crate) fn pres(&self) -> &PreCache {
         &self.pres
-    }
-
-    /// Entry payload admissions run so far (D51).
-    #[cfg(test)]
-    pub(crate) fn admissions(&self) -> usize {
-        self.admissions.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// A handle that dies when the ticker thread exits.
@@ -418,8 +409,7 @@ impl Executor {
     /// key bytes, which the invocation's embed budgets are then charged with.
     fn admit(&self, ctx: &Context, payload: &Outputs) -> Result<(usize, usize), ExecError> {
         #[cfg(test)]
-        self.admissions
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.hooks.admissions.fetch_add(1, Ordering::SeqCst);
         let c = self.config();
         let (dim, max_embed_calls) = (ctx.embedder().dim(), c.max_embed_calls);
         // An overflow is over any cap.
@@ -658,11 +648,11 @@ impl PreCache {
 #[cfg(test)]
 impl PreCache {
     fn record_link(&self) {
-        self.links.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.links.fetch_add(1, Ordering::SeqCst);
     }
 
     pub(crate) fn links(&self) -> usize {
-        self.links.load(std::sync::atomic::Ordering::SeqCst)
+        self.links.load(Ordering::SeqCst)
     }
 
     pub(crate) fn kept_existing(&self) -> usize {
