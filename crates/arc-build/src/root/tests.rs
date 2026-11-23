@@ -1,5 +1,5 @@
 // `BuilderConfig` is `#[non_exhaustive]`; tests set fields on defaults.
-#![allow(clippy::field_reassign_with_default)]
+#![allow(clippy::field_reassign_with_default, clippy::many_single_char_names)]
 
 use std::num::NonZeroU32;
 
@@ -875,6 +875,9 @@ async fn golden_checked_against_judge_caps_before_the_run() {
                 problems.iter().any(|p| p.contains("expected answer")),
                 "{problems:?}"
             );
+            // Root's own check takes the same min as `build_cache` (D52 g).
+            let own = format!("the golden label is at least {} bytes", golden.len());
+            assert!(problems.iter().any(|p| p.starts_with(&own)), "{problems:?}");
         }
         other => panic!("expected InvalidInput, got {other:?}"),
     }
@@ -926,4 +929,49 @@ fn entry_points_threshold_is_validated() {
         );
     }
     assert!(EntryPoints::new(embedder(), 1.0).is_ok());
+}
+
+/// X1: root validation measures the query, transcript and golden label as sent (escaped):
+/// exactly at the caps passes, one escaped byte more is refused before any T or J call.
+#[tokio::test]
+async fn escaped_texts_at_the_cap() {
+    use crate::phases::tests::MIXED;
+    use crate::prompts::sent_text_len;
+    let env = env();
+    let (q, t) = (format!("{QUERY}{MIXED}"), format!("{TRANSCRIPT}{MIXED}"));
+    let mut c = cfg(1, 0);
+    c.max_query_bytes = sent_text_len(&q);
+    c.max_transcript_bytes = sent_text_len(&t);
+    // The golden label is also J's expected answer: J's `max_query_bytes` binds it here.
+    let g = format!(
+        "{}{MIXED}",
+        "y".repeat(c.max_query_bytes - sent_text_len(MIXED))
+    );
+    assert!(sent_text_len(&g) <= c.max_text_bytes);
+    let case = |query, transcript, golden| Case {
+        query,
+        transcript,
+        golden,
+        ..Case::default()
+    };
+    let at_cap = case(&q, &t, &g);
+    let o = validate_case(&at_cap, &[&phase3_reply()], &[PASS, PASS], c.clone(), &env).await;
+    passed(o.result);
+    let (q1, t1, g1) = (format!("{q}x"), format!("{t}x"), format!("{g}x"));
+    let over = [
+        (case(&q1, &t, &g), c.max_query_bytes),
+        (case(&q, &t1, &g), c.max_transcript_bytes),
+        (case(&q, &t, &g1), c.max_query_bytes),
+    ];
+    for (case, cap) in &over {
+        let o = validate_case(case, &[&phase3_reply()], &[PASS, PASS], c.clone(), &env).await;
+        match &o.result {
+            Err(RootError::InvalidInput { problems }) => {
+                let len = format!("{} bytes", cap + 1);
+                assert!(problems.iter().any(|p| p.contains(&len)), "{problems:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!((o.t.len(), o.j.len()), (0, 0));
+    }
 }

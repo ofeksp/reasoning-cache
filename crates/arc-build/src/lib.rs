@@ -70,8 +70,8 @@ pub use artifacts::{
     Analysis, Decomposition, Isolation, Operation, Parameter, Parameters, Plan, PlannedFunction,
     ToolDescription,
 };
-pub use config::{BuilderConfig, ConfigError, Granularity};
-pub use cost::{BuildBudget, BuildBudgetError, CostCapError};
+pub use config::{BuilderConfig, ConfigError, Granularity, PipelineCaps};
+pub use cost::{BuildBudget, BuildBudgetError, Cap, CapExceeded, CostCapError, PipelineUsage};
 pub use display::{CUT_MARKER, MAX_DISPLAY_BYTES, display_safe};
 pub use driver::{BuildEnv, BuildError, BuildFailure, BuildOutcome, LOCK_FILE, build_cache};
 pub use error::{Phase, PhaseError};

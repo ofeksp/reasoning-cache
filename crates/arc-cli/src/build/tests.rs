@@ -266,6 +266,7 @@ fn the_failure_printer_escapes_and_cuts() {
         },
         attempts: 1,
         spent: MicroUsd(1),
+        usage: arc_build::PipelineUsage::default(),
     };
     let text = failure_text(&failure);
     assert!(text.contains(escaped), "{text}");
@@ -281,6 +282,7 @@ fn the_failure_printer_escapes_and_cuts() {
         error: BuildError::ManifestExists { dir },
         attempts: 0,
         spent: MicroUsd::ZERO,
+        usage: arc_build::PipelineUsage::default(),
     };
     let text = failure_text(&failure);
     assert!(text.contains("--store"), "{text}");
@@ -360,6 +362,7 @@ fn a_locked_store_says_how_to_proceed() {
         },
         attempts: 0,
         spent: MicroUsd::ZERO,
+        usage: arc_build::PipelineUsage::default(),
     };
     let text = failure_text(&failure);
     assert!(

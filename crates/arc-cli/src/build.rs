@@ -309,7 +309,7 @@ pub(crate) fn run(
             function_build,
             &mut stdout,
         );
-        until_stopped(build, stop).await
+        until_stopped(Box::pin(build), stop).await
     });
     // Dropping the runtime waits for its blocking tasks: a guest build still running after an
     // interrupt ends under its own timeout and watchdog, not orphaned (a second signal exits
