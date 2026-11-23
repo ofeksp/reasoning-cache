@@ -10,7 +10,9 @@ untrusted model-written source; item 4 is the build budget's money path)
 needed; if the implementer's diff passes ~400 production lines it stops and tells the lead,
 who splits into 07a (items 1, 2) and 07b (items 3-5).
 
-**One-way door:** no. Behaviour-preserving refactor: no WIT, manifest, on-disk name, fixture or
+**One-way door:** no. Behaviour-preserving refactor, except item 5, the one deliberate
+behaviour change (a PLAN follow-up; it cannot fire at the default caps, since the reuse arm is
+bounded by `max_text_bytes`, about 6 KiB as sent, against a 128 KiB `max_reply_bytes`): no WIT, manifest, on-disk name, fixture or
 ledger format change; no open decision; the gate's rules are unchanged, only their owner moves
 (a known-answer test pins the on-disk component name).
 
@@ -39,7 +41,7 @@ Lead confirmation against the code at `8578ddc` (all hold):
 - **3 Capped read.** Five variants of "refuse a declared size over the cap, read at most
   cap + 1 bytes, refuse growth past the cap": `function_build.rs` `read_bounded` ~554,
   `arc-build/src/store.rs` `read_file` ~798, `arc-llm/src/replay.rs` ~260,
-  `arc-embed/src/gemma/load.rs` `read_capped` ~92 (feature `gemma`), `arc-cli/src/input.rs`
+  `arc-embed/src/gemma/load.rs` `read_capped` ~92 (feature `onnx`), `arc-cli/src/input.rs`
   `read_bounded` ~56 (no declared-size check; its sparse-file test needs the `take` bound).
 - **4 Request bytes.** `cost.rs` `reserve` (~300) serialises the request into a `Vec` only for
   its length; `reserve_estimate` then calls `PriceTable::max_cost`, which serialises it again
@@ -65,7 +67,10 @@ n/a (refactor; D30, D35, D38, D39, D43, D52 e unchanged in behaviour).
    walk (same separator rules as today) and the large-stack parse thread (stack size and run
    ceiling defined once). Callers supply their depth and run limits; a requested run above the
    ceiling is clamped to it for both callers. The source gate and the narration check both use
-   it, and neither crate keeps its own walk or its own thread spawn. Every diagnostic either
+   it, and neither crate keeps its own walk or its own thread spawn. The thread name stays a
+   caller parameter (`arc-source-gate`, `arc-narration-check`), and a spawn failure reaches the
+   caller with its `io::Error` and a panic as a distinct fault, so each caller's mapping stays
+   as today. Every diagnostic either
    caller emits today is unchanged in text, construct and position (gate: span-based
    `SourceError`s with the D30 reasons, fail-closed `source gate` errors on spawn failure or
    panic; narration: its problem strings, `NarrationError::Spawn` / `Internal`). D39 holds: a
@@ -73,7 +78,8 @@ n/a (refactor; D30, D35, D38, D39, D43, D52 e unchanged in behaviour).
 3. **Capped read, one owner where the crate graph allows.** One function reads from any
    `Read` with a byte cap and an optional declared length: a declared length over the cap is
    refused without reading; otherwise at most cap + 1 bytes are read and more than cap is
-   refused; the refusal carries the size seen (declared, or the bytes read). It lives in
+   refused; the refusal carries the size seen (the declared length when that is over the cap,
+   else the number of bytes read, at most cap + 1). It lives in
    `arc-embed`, the lowest workspace crate that `arc-host`, `arc-build`, `arc-cli` and
    `arc-embed` already depend on (no new dependency edge, std only, not behind a feature).
    The four callers in those crates use it. `arc-llm`'s replay loader keeps its own read,
@@ -82,16 +88,21 @@ n/a (refactor; D30, D35, D38, D39, D43, D52 e unchanged in behaviour).
    type, owner/mode and symlink rules, UTF-8 decoding and each caller's error types and texts
    stay at the call sites, unchanged.
 4. **Request byte count, one serialisation.** A build reservation serialises the request once:
-   the byte count `arc-build` checks against `max_prompt_bytes` and adds to `prompt_bytes` is
+   the count is taken before and independently of the pricing result (a model-lookup error in
+   pricing must not skip or reorder it), and the byte count `arc-build` checks against `max_prompt_bytes` and adds to `prompt_bytes` is
    the same count the price estimate uses, produced by `arc-llm`'s counting writer; reply
    bytes are counted the same way, without a buffer. The counted values equal
    `serde_json::to_vec(..).len()` as today. The refusal order is unchanged: call-count cap,
-   prompt-bytes cap, pricing error, cost cap; a cap refusal reserves nothing; a request whose
-   serialisation fails is refused by the prompt-bytes cap as today. `PriceTable::max_cost`'s
+   prompt-bytes cap, pricing error, cost cap; a cap refusal reserves nothing and closes the
+   build as today (`refuse`); a request whose serialisation fails counts as `u64::MAX` bytes
+   and is refused by the prompt-bytes cap as today. Any `arc-llm` API added for this is the
+   smallest public surface that does the job (the PR names it). `PriceTable::max_cost`'s
    public behaviour (used by `BudgetGuard`) is unchanged.
 5. **Reuse `previous` bounded.** The `previous` value shown to B after a failed reuse reply is
-   at most `max_reply_bytes` as sent, like the written-source arm: an oversize description is
-   replaced by a host omission note (the `test_inputs` rule is unchanged).
+   at most `max_reply_bytes` as sent whenever the arm with the note fits (as for the
+   written-source arm): when `{"reuse": description, "test_inputs": …}` is over the cap, the
+   description is replaced by the host note `(omitted by the host: too large to repeat)`, the
+   text already used for oversize `test_inputs` (the `test_inputs` rule is unchanged).
 6. **Net reduction.** The PR states before/after line counts of every touched production file
    (production code, excluding tests), and the total goes down.
 7. `docs/ARCHITECTURE.md`: D38's sentence that ties narration's nesting rule to D30 names the
@@ -103,7 +114,7 @@ n/a (refactor; D30, D35, D38, D39, D43, D52 e unchanged in behaviour).
   covered by the existing worst-construct tests in `source_gate`.
 
 ## Validation rules for model output
-No rule is added or changed. The rules that move owner (must behave identically):
+No rule is added or changed, except item 5. The rules that move owner (must behave identically):
 - Pre-parse limits on B's source (gate and narration): more than `max_run` (≤ 1024) tokens
   nesting without `;`, `=>`, or a `,` outside a run containing `<` or `|`, summed over
   enclosing groups: rejected with each caller's existing message; group depth over the
@@ -133,10 +144,12 @@ Binding tests are mutation-confirmed (the PR names the mutant each one kills).
   equal `serde_json::to_vec(..).len()` computed in the test; precedence: a request over the
   prompt-bytes cap with an unknown model is a pipeline refusal, not an estimate error; a call
   over its role's call cap with an oversize request is the call-count refusal; nothing is
-  reserved on either.
+  reserved on either; a request whose serialisation fails is a prompt-bytes refusal, if such a
+  request can be built (otherwise the PR says why it cannot).
 - `arc_build::implement` tests: `previous_reuse_is_bounded_as_sent`: a failed reuse reply
   whose description makes the reuse arm exceed a small `max_reply_bytes`; the next B request's
-  `previous` is within the cap and carries the omission note.
+  `previous` is within the cap and its `reuse` is the omission note. It fails on the code at
+  `8578ddc`.
 
 ## Platform-specific tests
 - none new. The capped read touches `arc-cli`'s Unix FIFO/sparse-file tests and the store's
@@ -156,4 +169,10 @@ keeps a copy) and a new leaf crate (covers all five, but adds a crate and edges,
 the brief) were considered; `arc-embed` covers four of five with no new edge.
 
 ## Spec review
-(filled in after step 2)
+`reviewer-spec` on this file at `4d9be1e7339acdd76d063bb25e27511c5c06ae58`: 0 blocker, 0
+major, 5 minor (https://github.com/ofeksp/reasoning-cache/pull/126#issuecomment-7114781652).
+All folded in: item 5 labelled as the one deliberate change with a fixed note text and a
+fit condition, its test must fail on old code; item 4 counts independently of pricing, keeps
+`u64::MAX` on a failed serialisation and the `refuse` close, names any new `arc-llm` API;
+item 3 feature corrected to `onnx` and the size-seen rule stated; item 2 keeps thread names
+and the spawn/panic fault split per caller. Codex spec review not run (not a one-way door).
