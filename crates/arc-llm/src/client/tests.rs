@@ -772,6 +772,8 @@ struct Probe {
     replies: Mutex<VecDeque<Result<RawReply, TransportError>>>,
     calls: AtomicUsize,
     sent_while_latched: AtomicUsize,
+    /// Set while sending (see [`Probe::arm`]).
+    armed: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 impl Probe {
@@ -782,7 +784,14 @@ impl Probe {
             replies: Mutex::default(),
             calls: AtomicUsize::new(0),
             sent_while_latched: AtomicUsize::new(0),
+            armed: Mutex::default(),
         })
+    }
+
+    /// Set `flag` while sending: with a client's `panic_after_guard_work`, any guard work
+    /// after the send panics (and latches the run).
+    fn arm(&self, flag: &Arc<AtomicBool>) {
+        *self.armed.lock().unwrap() = Some(Arc::clone(flag));
     }
 
     fn push(&self, reply: Result<RawReply, TransportError>) {
@@ -810,6 +819,9 @@ impl Transport for Probe {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if self.latch_on_send {
                 latch.set(reason("latched by the probe".into()));
+            }
+            if let Some(flag) = &*self.armed.lock().unwrap() {
+                flag.store(true, Ordering::SeqCst);
             }
             let next = self.replies.lock().unwrap().pop_front();
             next.unwrap_or_else(|| Err(TransportError::Io("probe: no reply".into())))
@@ -992,6 +1004,82 @@ async fn latch_rechecked_before_a_retry_releases_unbilled_reservation() {
         .unwrap_err();
     assert!(stopped(&err).contains("probe"));
     assert_eq!(probe.calls(), 1, "the retry was not sent");
+    assert_eq!(kinds(&path), ["reserve", "release"]);
+}
+
+/// The settlement table of a failed paid call (D18, D34): a stop before an attempt, an
+/// `Api` error and `Network { sent: false }` release at 0; `sent: true`, `Decode` and `Io`
+/// stay open at their estimate, writing nothing and running no guard work (the probe arms
+/// `panic_after_guard_work`, so any guard work after the send would panic and latch). The
+/// error returned is the transport's own. A failed release: `failed_release_latches`.
+#[tokio::test]
+async fn failed_call_settlement_table() {
+    let net = |sent| TransportError::Network {
+        message: "net".into(),
+        sent,
+    };
+    let cases = [
+        (
+            TransportError::Api {
+                status: 400,
+                error_type: "invalid_request_error".into(),
+                message: String::new(),
+                request_id: None,
+                retry_after: None,
+            },
+            true,
+        ),
+        (net(false), true),
+        (net(true), false),
+        (
+            TransportError::Decode {
+                message: "eof".into(),
+                body: String::new(),
+            },
+            false,
+        ),
+        (TransportError::Io("disk".into()), false),
+    ];
+    for (failure, released) in cases {
+        let (_d, path) = ledger();
+        let g = roomy(&path);
+        let probe = Probe::new(&g, false);
+        probe.push(Err(failure.clone()));
+        let client =
+            LlmClient::guarded(RoleConfigs::defaults(), probe.clone(), g).with_max_retries(0);
+        if !released {
+            probe.arm(&client.panic_after_guard_work);
+        }
+        let err = client
+            .complete(Role::Target, req(Role::Target))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, LlmError::Transport(e) if *e == failure),
+            "{failure:?}: {err:?}"
+        );
+        let expected: &[&str] = if released {
+            &["reserve", "release"]
+        } else {
+            &["reserve"]
+        };
+        assert_eq!(kinds(&path), expected, "{failure:?}");
+        assert!(client.latch.get().is_none(), "{failure:?}: latched");
+        assert_eq!(probe.calls(), 1);
+    }
+    // Stopped: the run latches between a retryable unbilled attempt and its retry.
+    let (_d, path) = ledger();
+    let g = roomy(&path);
+    let probe = Probe::new(&g, true);
+    probe.push(Err(overloaded()));
+    let (sleep, _) = recorded_sleep();
+    let client = LlmClient::guarded(RoleConfigs::defaults(), probe.clone(), g).with_sleep(sleep);
+    let err = client
+        .complete(Role::Target, req(Role::Target))
+        .await
+        .unwrap_err();
+    assert!(stopped(&err).contains("probe"), "{err:?}");
+    assert_eq!(probe.calls(), 1);
     assert_eq!(kinds(&path), ["reserve", "release"]);
 }
 
@@ -1668,7 +1756,7 @@ impl HoldsSettlement {
 async fn wait_for_latch(client: &LlmClient, path: &Path) -> StopReason {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
-        if let Some(reason) = client.stop.latch.get() {
+        if let Some(reason) = client.latch.get() {
             return reason;
         }
         assert!(
@@ -1931,6 +2019,30 @@ async fn array_shaped_error_bodies_are_non_api() {
         assert_eq!(received(&server).await.len(), 1, "{body}");
         assert_eq!(kinds(&path), ["reserve"], "{body}: reservation left open");
     }
+}
+
+/// A3 regression: a 200 whose body is valid JSON except one invalid UTF-8 byte inside a
+/// text string is not a reply. It fails after sending: one send, no retry, and the
+/// reservation stays open at its estimate (D18, D48).
+#[tokio::test]
+async fn non_utf8_success_body_is_held_open_and_not_retried() {
+    let (bad, _) = crate::http::tests::non_utf8_reply();
+    let tpl = ResponseTemplate::new(200).set_body_raw(bad, "application/json");
+    let server = server_answering(tpl).await;
+    let (_d, path) = ledger();
+    let (client, sleeps) = live(&server.uri(), roomy(&path));
+    let err = client
+        .complete(Role::Target, req(Role::Target))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, LlmError::Transport(TransportError::Network { sent: true, message }) if message == "HTTP 200 body is not UTF-8"),
+        "{err:?}"
+    );
+    assert!(!err.is_retryable());
+    assert_eq!(received(&server).await.len(), 1);
+    assert!(sleeps.lock().unwrap().is_empty());
+    assert_eq!(kinds(&path), ["reserve"], "held open at its estimate");
 }
 
 #[tokio::test]

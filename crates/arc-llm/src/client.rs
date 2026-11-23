@@ -228,24 +228,6 @@ impl Drop for LatchOnUnwind {
     }
 }
 
-/// What stops a run: its latch, and (record mode) an unwritten fixture. Owned, so the
-/// retried attempt future is `'static` (and so `Send`).
-#[derive(Debug, Clone)]
-struct Stop {
-    latch: Arc<Latch>,
-    recorder: Option<Arc<RecordingTransport<HttpTransport>>>,
-}
-
-impl Stop {
-    /// The latched reason; an unwritten fixture latches first.
-    fn reason(&self) -> Option<StopReason> {
-        if let Some(e) = self.recorder.as_ref().and_then(|r| r.first_record_error()) {
-            self.latch.set(Arc::new(e));
-        }
-        self.latch.get()
-    }
-}
-
 fn reason(message: String) -> StopReason {
     Arc::from(Box::<dyn Error + Send + Sync>::from(message))
 }
@@ -398,7 +380,9 @@ pub struct LlmClient {
     sleep: SleepFn,
     /// `sleep` is tokio's, so `complete` first checks the runtime has a timer (D48).
     probe_timer: bool,
-    stop: Stop,
+    /// The run's stop latch (paid: shared per run id, and set by its recorder on a failed
+    /// write; free: this client's own).
+    latch: Arc<Latch>,
     /// Live clients: keeps the API key out of errors and the ledger (D50 d).
     redactor: Option<Arc<Redactor>>,
     #[cfg(test)]
@@ -420,7 +404,7 @@ impl fmt::Debug for LlmClient {
             .field("transport", transport)
             .field("guard", &guard)
             .field("max_retries", &self.max_retries)
-            .field("stopped", &self.stop.latch.get())
+            .field("stopped", &self.latch.get())
             .finish_non_exhaustive()
     }
 }
@@ -428,17 +412,9 @@ impl fmt::Debug for LlmClient {
 impl LlmClient {
     fn new(roles: RoleConfigs, mode: Mode) -> Self {
         let sleep: SleepFn = Arc::new(|d| Box::pin(tokio::time::sleep(d)));
-        let stop = match &mode {
-            Mode::Free(_) => Stop {
-                latch: Arc::default(),
-                recorder: None,
-            },
-            Mode::Paid {
-                guard, recorder, ..
-            } => Stop {
-                latch: latch_for(&guard.config().run_id),
-                recorder: recorder.clone(),
-            },
+        let latch = match &mode {
+            Mode::Free(_) => Arc::default(),
+            Mode::Paid { guard, .. } => latch_for(&guard.config().run_id),
         };
         Self {
             roles,
@@ -446,7 +422,7 @@ impl LlmClient {
             max_retries: DEFAULT_MAX_RETRIES,
             sleep,
             probe_timer: true,
-            stop,
+            latch,
             redactor: None,
             #[cfg(test)]
             fail_next_blocking: AtomicBool::new(false),
@@ -668,7 +644,7 @@ impl LlmClient {
         if self.probe_timer && !timer_enabled() {
             return Err(SetupError::NoRuntime.into());
         }
-        if let Some(reason) = self.stop.reason() {
+        if let Some(reason) = self.latch.get() {
             return Err(LlmError::RunStopped { reason });
         }
         let (transport, guard) = match &self.mode {
@@ -691,30 +667,23 @@ impl LlmClient {
         let reservation = self
             .guard_work(move || Ok(guard.reserve(role, &to_price)?.redacting(key)))
             .await?;
-        let failed = match self.send(Arc::clone(transport), req).await {
+        // Only unbilled outcomes are retried, so every attempt before the last one was
+        // unbilled and the last outcome alone decides: an unbilled failure, or a stop seen
+        // before an attempt, releases; anything else stays open at its estimate (D18).
+        let err = match self.send(Arc::clone(transport), req).await {
             Ok(raw) => {
                 let (resp, cost) = self
                     .guard_work(move || reservation.settle_reply(&raw))
                     .await?;
                 return refusal_check(resp, cost);
             }
-            Err(Attempt::Failed(err)) => Err(LlmError::Transport(err)),
-            Err(Attempt::Stopped(reason)) => Err(LlmError::RunStopped { reason }),
+            Err(Attempt::Failed(e)) if !e.is_definitely_unbilled() => return Err(e.into()),
+            Err(Attempt::Failed(e)) => e.into(),
+            Err(Attempt::Stopped(reason)) => LlmError::RunStopped { reason },
         };
-        // Only unbilled outcomes (`Api`, `Network { sent: false }`) are retried, so every
-        // attempt before the last one was unbilled, and the last outcome alone decides:
-        // `settle_failed` releases an unbilled one and keeps anything else open. A stop seen
-        // before an attempt follows only unbilled attempts, so it releases.
-        let err = match &failed {
-            Err(LlmError::Transport(e)) => e.clone(),
-            _ => TransportError::Network {
-                message: "run stopped before sending".to_owned(),
-                sent: false,
-            },
-        };
-        self.guard_work(move || reservation.settle_failed(&err))
-            .await?;
-        failed
+        // A release that fails stops the run (`guard_work`) and its error wins.
+        self.guard_work(move || reservation.release()).await?;
+        Err(err)
     }
 
     /// Send with retries. Before every attempt, a latched stop ends the loop.
@@ -729,11 +698,12 @@ impl LlmClient {
             .with_max_times(self.max_retries)
             .with_jitter();
         let sleep = Arc::clone(&self.sleep);
-        let stop = self.stop.clone();
+        let latch = Arc::clone(&self.latch);
         let attempt = move || {
-            let (stop, transport, req) = (stop.clone(), Arc::clone(&transport), Arc::clone(&req));
+            let (latch, transport, req) =
+                (Arc::clone(&latch), Arc::clone(&transport), Arc::clone(&req));
             async move {
-                if let Some(reason) = stop.reason() {
+                if let Some(reason) = latch.get() {
                     return Err(Attempt::Stopped(reason));
                 }
                 transport.send(&req).await.map_err(Attempt::Failed)
@@ -756,7 +726,7 @@ impl LlmClient {
         &self,
         f: impl FnOnce() -> Result<T, BudgetError> + Send + 'static,
     ) -> Owned<Result<T, LlmError>> {
-        let latch = Arc::clone(&self.stop.latch);
+        let latch = Arc::clone(&self.latch);
         let unwinding = LatchOnUnwind(Arc::clone(&latch));
         #[cfg(test)]
         let panic_after = Arc::clone(&self.panic_after_guard_work);
@@ -785,7 +755,7 @@ impl LlmClient {
         &self,
         f: impl FnOnce() -> T + Send + 'static,
     ) -> Owned<Result<T, LlmError>> {
-        let latch = Arc::clone(&self.stop.latch);
+        let latch = Arc::clone(&self.latch);
         #[cfg(test)]
         let fail = self.fail_next_blocking.swap(false, Ordering::SeqCst);
         Box::pin(async move {
@@ -827,7 +797,7 @@ impl LlmClient {
             _ => Vec::new(),
         };
         if let Some(first) = errors.first() {
-            self.stop.latch.set(Arc::new(first.clone()));
+            self.latch.set(Arc::new(first.clone()));
         }
         let report = self.budget_report().await;
         if errors.is_empty() {

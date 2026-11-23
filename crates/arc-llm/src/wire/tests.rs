@@ -564,3 +564,80 @@ fn request_max_tokens_is_nonzero_and_serialises_as_a_number() {
         json!(2048)
     );
 }
+
+/// `TokenUsage`: `Usage` and `UsageIteration` JSON re-serialises unchanged (absent cache
+/// fields stay absent, explicit zeros stay, unknown fields once, in `extra`), and input that
+/// does not decode still does not, for the guard's `usage_from_body` too.
+#[test]
+fn usage_json_round_trips_and_rejects_as_before() {
+    let cc = json!({"ephemeral_5m_input_tokens": 1, "ephemeral_1h_input_tokens": 2});
+    let levels = [
+        json!({"input_tokens": 1, "output_tokens": 2}),
+        json!({"input_tokens": 1, "output_tokens": 2,
+            "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}),
+        json!({"input_tokens": 1, "output_tokens": 2, "cache_creation_input_tokens": 3,
+            "cache_read_input_tokens": 4, "cache_creation": cc, "service_tier": "standard"}),
+    ];
+    let it = |u: &Value| {
+        let mut it = u.clone();
+        it["type"] = json!("fallback_message");
+        it["model"] = json!("m");
+        it
+    };
+    for u in &levels {
+        let usage: Usage = serde_json::from_value(u.clone()).unwrap();
+        assert_eq!(&serde_json::to_value(&usage).unwrap(), u);
+        let iteration: UsageIteration = serde_json::from_value(it(u)).unwrap();
+        assert_eq!(serde_json::to_value(&iteration).unwrap(), it(u));
+    }
+    let mut full = levels[2].clone();
+    full["iterations"] = json!([it(&levels[1]), it(&levels[2])]);
+    let usage: Usage = serde_json::from_value(full.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&usage).unwrap(), full);
+    assert_eq!(
+        usage.extra,
+        json!({"service_tier": "standard"})
+            .as_object()
+            .unwrap()
+            .clone()
+    );
+    let iterations = usage.iterations.unwrap();
+    assert!(iterations[0].extra.is_empty(), "{:?}", iterations[0].extra);
+    assert_eq!(iterations[1].extra.len(), 1);
+
+    let body = |u: Value| json!({"model": "m", "usage": u}).to_string();
+    for bad in [
+        json!({"output_tokens": 2}),
+        json!({"input_tokens": "1", "output_tokens": 2}),
+        json!({"input_tokens": 1.5, "output_tokens": 2}),
+        json!({"input_tokens": -1, "output_tokens": 2}),
+        json!({"input_tokens": null, "output_tokens": 2}),
+        json!({"input_tokens": 1, "output_tokens": 2, "cache_read_input_tokens": "0"}),
+        json!({"input_tokens": 1, "output_tokens": 2,
+            "cache_creation": {"ephemeral_5m_input_tokens": 1}}),
+        json!({"input_tokens": 1, "output_tokens": 2, "iterations": [{"input_tokens": 1}]}),
+        json!({"input_tokens": 1, "output_tokens": 2, "iterations": [{"type": "message",
+            "model": "m", "input_tokens": 1, "output_tokens": 2, "cache_creation_input_tokens": -1}]}),
+    ] {
+        assert!(
+            serde_json::from_value::<Usage>(bad.clone()).is_err(),
+            "{bad}"
+        );
+        if bad.get("iterations").is_none() {
+            assert!(
+                serde_json::from_value::<UsageIteration>(it(&bad)).is_err(),
+                "{bad}"
+            );
+        }
+        assert_eq!(usage_from_body(&body(bad.clone())), None, "{bad}");
+    }
+    // Duplicate counters are rejected at both levels.
+    let dup = r#"{"input_tokens": 1, "output_tokens": 2, "input_tokens": 3}"#;
+    assert!(serde_json::from_str::<Usage>(dup).is_err());
+    let dup = r#"{"type": "message", "model": "m", "input_tokens": 1, "output_tokens": 2, "output_tokens": 3}"#;
+    assert!(serde_json::from_str::<UsageIteration>(dup).is_err());
+    // A `null` cache counter reads as absent (and is dropped on re-serialisation).
+    let null = json!({"input_tokens": 1, "output_tokens": 2, "cache_read_input_tokens": null});
+    let usage: Usage = serde_json::from_value(null).unwrap();
+    assert_eq!(serde_json::to_value(&usage).unwrap(), levels[0]);
+}
