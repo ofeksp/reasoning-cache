@@ -1,7 +1,8 @@
 use super::*;
 use crate::replay::RecordError;
 use crate::replay::tests::{
-    HALVES, SECRET, blocks_body, escaped_secret, ok_body, reader_text, record_one, split_key,
+    HALVES, SECRET, blocks_body, escaped_secret, ok_body, raw_block, raw_body, reader_text,
+    record_one, split_key,
 };
 use serde_json::json;
 
@@ -216,6 +217,12 @@ fn may_contain_split_secret_in_truncated_body() {
     let nested = body.replace(r#""text":"nt"#, r#""text":{"x":"nt"#);
     let end = nested.find(HALVES[1]).unwrap() + HALVES[1].len();
     assert!(!may_contain(&nested[..end], &split_key()));
+    // Tests minor 3: the thinking view of a cut body.
+    let mid = r#"{"type":"mystery","data":{"thinking":"w"}}"#;
+    let thinking = |s| raw_block("thinking", "thinking", s);
+    let body = raw_body(&[thinking(a), mid.into(), thinking(b)].join(","));
+    let end = body.find(b).unwrap() + b.len();
+    assert!(may_contain(&body[..end], &split_key()), "thinking cut");
 }
 
 /// For bodies that decode, the rebuilt text is what `MessagesResponse::text()` returns,
@@ -256,10 +263,48 @@ fn rebuilt_text_agrees_with_the_reader() {
     ] {
         let body = blocks_body(&content);
         let expected = reader_text(&body).unwrap_or_else(|| panic!("{name}: does not decode"));
-        let mut scan = Scan::new(usize::MAX);
-        scan.text(&body).unwrap();
-        assert_eq!(scan.bodies, [expected, thinking.to_owned()], "{name}");
+        assert_eq!(rebuilt(&body), [expected, thinking.to_owned()], "{name}");
     }
+    // Repeated members (raw JSON): the last `type` decides, the last member counts.
+    for (name, content, thinking) in [
+        ("text twice", r#"{"type":"text","text":"a","text":"b"}"#, ""),
+        (
+            "type text last",
+            r#"{"type":"mystery","type":"text","text":"c"}"#,
+            "",
+        ),
+        (
+            "type text first",
+            r#"{"type":"text","type":"mystery","text":"no"}"#,
+            "",
+        ),
+        (
+            "non-string type last",
+            r#"{"type":"text","type":5,"text":"no"}"#,
+            "",
+        ),
+        (
+            "non-string text first",
+            r#"{"type":"text","text":5,"text":"d"}"#,
+            "",
+        ),
+        (
+            "thinking twice",
+            r#"{"type":"thinking","thinking":"no","thinking":"t","signature":"s"}"#,
+            "t",
+        ),
+    ] {
+        let body = raw_body(content);
+        let expected = reader_text(&body).unwrap_or_else(|| panic!("{name}: does not decode"));
+        assert_eq!(rebuilt(&body), [expected, thinking.to_owned()], "{name}");
+    }
+}
+
+/// The rebuilt `[text, thinking]` of a body that decodes (an empty view is not kept).
+fn rebuilt(body: &str) -> Vec<String> {
+    let mut scan = Scan::new(usize::MAX);
+    scan.text(body).unwrap();
+    scan.bodies
 }
 
 /// The worst case for the new view: one text block holding broken JSON whose key holds
@@ -277,6 +322,11 @@ fn rebuilt_view_worst_case_shape_is_recorded() {
     assert!(scan.text(&body).is_ok());
     let ratio = scan.work / body.len();
     assert!(ratio >= 57, "ratio {ratio}: not the worst case");
+    // Tests minor 1: the bound is tight (within 8 of the measured worst case).
+    assert!(
+        ratio + 8 >= SCAN_WORK_PER_BYTE,
+        "ratio {ratio}: bound too loose"
+    );
     assert!(scan.work <= scan_limit(body.len()), "work {}", scan.work);
     let (errors, written, _) = record_one(&body, SECRET);
     assert_eq!(errors, []);
@@ -299,4 +349,33 @@ fn may_contain_is_conservative_when_the_view_overflows() {
         without + (with - without) / 2
     ));
     assert!(may_contain_within(&body, SECRET, with - 1));
+}
+
+/// Codex 3, tests minor 5: locating a cut string is charged: the lines before the cut,
+/// the whitespace before its opening quote and the cut prefix (pinned on a multi-line
+/// body), and a scan over the bound is conservative.
+#[test]
+fn cut_member_charges_are_counted() {
+    const CUT_WORK: usize = 166;
+    let body = "{\n\"id\":\"msg_1\",\n\"content\":[{\"type\":\"text\",\"text\":\"abcdef";
+    assert_eq!(body_work(body, true), CUT_WORK);
+    assert!(!may_contain_within(body, SECRET, CUT_WORK));
+    assert!(may_contain_within(body, SECRET, CUT_WORK - 1));
+    // Whitespace before the opening quote of a string cut right after it.
+    let pad = |n: usize| format!(r#"{{"content":[{{"type":"text","text":{}""#, " ".repeat(n));
+    let limit = body_work(&pad(0), true);
+    let mut padded = Scan::new(limit);
+    assert!(padded.text(&pad(64 * 1024)).is_err());
+    assert!(padded.incomplete, "whitespace walk not charged");
+}
+
+/// Codex 4: a body with nothing to rebuild retains nothing, even at a zero budget.
+#[test]
+fn empty_rebuilt_views_do_not_grow_at_zero_budget() {
+    let mut scan = Scan::new(0);
+    for _ in 0..100 {
+        assert!(scan.text("{}").is_ok());
+    }
+    assert_eq!(scan.work, 0);
+    assert!(scan.bodies.is_empty(), "{}", scan.bodies.len());
 }

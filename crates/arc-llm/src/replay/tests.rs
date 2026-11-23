@@ -1352,3 +1352,115 @@ fn over_budget_rebuilt_view_is_unscannable() {
         assert_eq!(run(limit), (unscannable, 0), "limit {limit}");
     }
 }
+
+// ---- PR #123 round 1 ----
+
+/// A 2xx body whose content array is the raw JSON `content`, members exactly as written
+/// (`json!` sorts keys and drops repeated ones).
+pub(crate) fn raw_body(content: &str) -> String {
+    String::from(r#"{"id":"msg_1","type":"message","role":"assistant","model":"m","content":["#)
+        + content
+        + r#"],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}"#
+}
+
+/// The block `{"type": ty, member: s}` as raw JSON.
+pub(crate) fn raw_block(ty: &str, member: &str, s: &str) -> String {
+    let s = serde_json::to_string(s).unwrap();
+    String::from(r#"{"type":""#) + ty + r#"",""# + member + r#"":"# + &s + "}"
+}
+
+/// Security round 1 major, Codex 1: repeated members follow the reader (last wins), so a
+/// decoy `text` or `type` member cannot split the key `text()` returns.
+#[test]
+fn duplicate_block_text_matches_reader_and_refuses_recording() {
+    let [a, b] = HALVES;
+    let first = raw_block("text", "text", a);
+    let dup_text = format!(r#"{{"type":"text","text":"w","text":"{b}"}}"#);
+    let dup_type = r#"{"type":"text","type":"mystery","text":"w"}"#;
+    for (name, content) in [
+        ("repeated text", [first.as_str(), &dup_text].join(",")),
+        (
+            "repeated type",
+            [first.as_str(), dup_type, &raw_block("text", "text", b)].join(","),
+        ),
+    ] {
+        let body = raw_body(&content);
+        assert_eq!(reader_text(&body), Some(split_key()), "{name}");
+        assert_split_refused(name, &body, &split_key());
+    }
+}
+
+/// The same in the thinking view.
+#[test]
+fn duplicate_thinking_members_follow_the_reader() {
+    let [a, b] = HALVES;
+    let first = raw_block("thinking", "thinking", a);
+    let dup = format!(r#"{{"type":"thinking","thinking":"w","thinking":"{b}","signature":"s"}}"#);
+    assert_split_refused("thinking", &raw_body(&[first, dup].join(",")), &split_key());
+}
+
+/// Codex 2: the rebuilt views must not append into the per-field concatenations, where
+/// their strings would sit between halves found across responses.
+#[test]
+fn rebuilt_scan_preserves_cross_response_field_secret() {
+    let secret = "LEFTRIGHT";
+    let one = raw_body(
+        &[
+            raw_block("text", "text", r#"{"p":"."}"#),
+            raw_block("mystery", "data", r#"{"p":"LEFT"}"#),
+        ]
+        .join(","),
+    );
+    let two = raw_body(&raw_block("text", "text", r#"{"p":"RIGHT"}"#));
+    let dir = crate::test_util::private_tempdir();
+    let fake = FakeTransport::new();
+    fake.push_raw(one.clone()).push_raw(two);
+    let rec = recorder_with(fake, dir.path(), secret);
+    let req = t_request("q");
+    block_on(rec.send(&req)).unwrap();
+    assert_eq!(rec.take_record_errors(), []);
+    block_on(rec.send(&req)).unwrap();
+    let key = request_key(&req).unwrap();
+    assert_eq!(
+        rec.take_record_errors(),
+        [RecordError::SecretDetected { key }]
+    );
+    assert_eq!(bodies(&read_fixture(dir.path(), &req)), [one]);
+}
+
+/// Codex 5: a non-2xx body in a fixture (read back from disk) whose split key is visible
+/// only in its rebuilt text refuses the next write.
+#[test]
+fn non_2xx_body_split_secret_is_refused() {
+    let dir = crate::test_util::private_tempdir();
+    let fake = FakeTransport::new();
+    fake.push_raw(ok_body("one")).push_raw(ok_body("two"));
+    let rec = recorder(fake, dir.path());
+    let req = t_request("q");
+    block_on(rec.send(&req)).unwrap();
+    assert_eq!(rec.take_record_errors(), []);
+    let path = fixture_path(dir.path(), &request_key(&req).unwrap());
+    let mut fx: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let split = split_around(&json!({"type": "mystery", "data": {"text": "w"}}));
+    fx["responses"][0] = json!({"status": 500, "body": split});
+    fs::write(&path, fx.to_string()).unwrap();
+    block_on(rec.send(&req)).unwrap();
+    let key = request_key(&req).unwrap();
+    assert_eq!(
+        rec.take_record_errors(),
+        [RecordError::SecretDetected { key }]
+    );
+    assert_eq!(bodies(&read_fixture(dir.path(), &req)), [split]);
+}
+
+/// Tests minor 4: a key only the JSON decode of the rebuilt text reveals (two levels of
+/// JSON, then the unescaped copy of the inner string).
+#[test]
+fn doubly_nested_split_needs_the_json_view() {
+    let bs = char::from(0x5c_u8);
+    let inner = json!({"j": format!("sk{bs}u002dant-api03-X")}).to_string();
+    let outer = json!({ "k": inner }).to_string();
+    let (t1, t2) = outer.split_at(outer.find("ant-api03").unwrap());
+    let body = blocks_body(&json!([{"type": "text", "text": t1}, {"type": "text", "text": t2}]));
+    assert_split_refused("doubly nested", &body, "sk-ant-api03-X");
+}
