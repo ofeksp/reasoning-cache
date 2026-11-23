@@ -269,7 +269,7 @@ impl Redactor {
             }
             TransportError::Decode { message, body } => {
                 self.text(message);
-                if crate::replay::may_contain(body, self.0.expose_secret()) {
+                if crate::scan::may_contain(body, self.0.expose_secret()) {
                     REDACTED.clone_into(body);
                 }
             }
