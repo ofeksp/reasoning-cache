@@ -336,27 +336,15 @@ pub enum ImplementError {
 
 /// B's Phase 5 reply (D39 a, D41 c): exactly one of `source` and `reuse`. Each field is
 /// `None` when absent; a present value (even `null`) is checked.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SourceReply {
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, deserialize_with = "present")]
     source: Option<String>,
     /// The description of an offered reuse candidate.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, deserialize_with = "present")]
     reuse: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, deserialize_with = "present")]
     test_inputs: Option<Value>,
 }
 
@@ -367,15 +355,37 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(d).map(Some)
 }
 
-impl SourceReply {
-    /// The helper's test inputs, when they are an object.
-    fn inputs(&self) -> Option<&Outputs> {
-        self.test_inputs.as_ref().and_then(Value::as_object)
+/// A [`SourceReply`] that passed [`Target::check_reply`]: B's choice and what it runs on.
+struct Checked<'h> {
+    choice: Choice<'h>,
+    inputs: Inputs,
+}
+
+/// A written source, or the offered reuse hit B named (D41 c).
+enum Choice<'h> {
+    Written(String),
+    Reused(&'h ReuseHit),
+}
+
+/// The payload (D39 b): the planned root's Phase 3 values, or a helper's `test_inputs`.
+#[derive(Clone)]
+enum Inputs {
+    Phase3(Outputs),
+    Test(Outputs),
+}
+
+impl Inputs {
+    /// B's `test_inputs` (none for the root).
+    fn test(&self) -> Option<&Outputs> {
+        match self {
+            Self::Phase3(_) => None,
+            Self::Test(inputs) => Some(inputs),
+        }
     }
 }
 
-/// A candidate that passed 03a's checks: its component, module and run (D39 c).
-/// An accepted candidate's component path, module, build-returned digest (D45 e) and run.
+/// A candidate that passed 03a's checks: its component path, module, build-returned digest
+/// (D45 e) and run (D39 c).
 type Accepted = (PathBuf, Arc<CacheModule>, ComponentDigest, CandidateRun);
 
 /// What one candidate is checked with: the host, the callees' registry, the config and the
@@ -445,7 +455,7 @@ impl Builder {
             transcript: transcript.to_owned(),
             expected_answer: None,
         };
-        let mut last: Option<SourceReply> = None;
+        let mut last: Option<Checked<'_>> = None;
         let mut problems = Vec::new();
         for iteration in 1..=cfg.max_function_iterations {
             let previous = last
@@ -454,23 +464,13 @@ impl Builder {
             let data = target.data(previous.as_ref(), &problems, (&shown, dropped));
             let (client, budget) = (self.client(), self.budget());
             let asker = Asker::new(client, cfg, budget, Role::Builder, Phase::Implementation);
-            let reply = asker
-                .ask(
-                    prompts::system(prompts::IMPLEMENT),
-                    &data,
-                    |r: SourceReply| {
-                        let problems = target.reply_problems(&r, offered);
-                        (r, problems)
-                    },
-                )
-                .await
+            let check = |r| target.check_reply(r, offered);
+            let reply = (asker
+                .ask(prompts::system(prompts::IMPLEMENT), &data, check)
+                .await)
                 .map_err(|e| phase_error(function(), e, false))?;
-            let registry = library.registry();
-            let reused = offered
-                .iter()
-                .find(|h| reply.reuse.as_ref() == Some(&h.description));
-            let checks = Checks(env, registry, cfg, self.budget());
-            let outcome = (target.try_candidate(&reply, reused, &checks, &mut cleanup))
+            let checks = Checks(env, library.registry(), cfg, self.budget());
+            let outcome = (target.try_candidate(&reply, &checks, &mut cleanup))
                 .await
                 .map_err(|e| run_error(function(), e, iteration))?;
             let found = match outcome {
@@ -479,16 +479,18 @@ impl Builder {
                         .map_err(|e| phase_error(function(), e, true))?;
                     match verdict {
                         Verdict::Pass => {
-                            let source = reused.map_or_else(
-                                || reply.source.clone().unwrap_or_default(),
-                                |h| h.entry.source.clone(),
-                            );
+                            let (source, reused) = match reply.choice {
+                                Choice::Written(source) => (source, None),
+                                Choice::Reused(hit) => {
+                                    (hit.entry.source.clone(), Some(hit.description.clone()))
+                                }
+                            };
                             let candidate = Candidate {
                                 function: function(),
                                 digest,
-                                test_inputs: reply.inputs().cloned(),
+                                test_inputs: reply.inputs.test().cloned(),
                                 source,
-                                reused: reused.map(|h| h.description.clone()),
+                                reused,
                                 component,
                                 module,
                                 iterations: iteration,
@@ -667,35 +669,38 @@ impl Target<'_> {
         })
     }
 
-    /// D39 (a), D41 (c): a non-blank source or the description of one of the `offered`
-    /// reuse candidates, not both; `test_inputs` absent for the root, and for any other
-    /// function present with exactly its planned input descriptions.
-    fn reply_problems(&self, reply: &SourceReply, offered: &[ReuseHit]) -> Vec<String> {
-        let mut problems = Vec::new();
-        match (&reply.source, &reply.reuse) {
-            (Some(_), Some(_)) => problems.push("give either source or reuse, not both".to_owned()),
-            (None, None) => problems.push(
+    /// D39 (a), D41 (c): a non-blank source or the description of one of the `offered` reuse
+    /// candidates, not both; `test_inputs` absent for the root, and for any other function
+    /// present with exactly its planned input descriptions. Else every problem, in that order.
+    fn check_reply<'h>(
+        &self,
+        reply: SourceReply,
+        offered: &'h [ReuseHit],
+    ) -> Result<Checked<'h>, Vec<String>> {
+        let choice = match (reply.source, reply.reuse) {
+            (Some(_), Some(_)) => Err("give either source or reuse, not both".to_owned()),
+            (None, None) => Err(
                 "give source (the whole Rust file) or reuse (an offered function's description)"
                     .to_owned(),
             ),
-            (Some(source), None) if source.trim().is_empty() => {
-                problems.push("source is empty".to_owned());
-            }
+            (Some(source), None) if source.trim().is_empty() => Err("source is empty".to_owned()),
+            (Some(source), None) => Ok(Choice::Written(source)),
             (None, Some(_)) if offered.is_empty() => {
-                problems.push("no existing function was offered: write source".to_owned());
+                Err("no existing function was offered: write source".to_owned())
             }
-            (None, Some(d)) if !offered.iter().any(|h| &h.description == d) => {
-                let d = validate::quote(d);
-                problems.push(format!("reuse {d} is not one of the offered functions"));
+            (None, Some(d)) => (offered.iter().find(|h| h.description == d))
+                .map(Choice::Reused)
+                .ok_or_else(|| {
+                    let d = validate::quote(&d);
+                    format!("reuse {d} is not one of the offered functions")
+                }),
+        };
+        let mut problems: Vec<String> = choice.as_ref().err().cloned().into_iter().collect();
+        let inputs = match (reply.test_inputs, self.root) {
+            (Some(_), true) => Err("the root function runs with the parameters: omit test_inputs"),
+            (None, false) => {
+                Err("test_inputs is missing: give the value of each input description")
             }
-            _ => {}
-        }
-        match (&reply.test_inputs, self.root) {
-            (Some(_), true) => problems
-                .push("the root function runs with the parameters: omit test_inputs".to_owned()),
-            (None, false) => problems.push(
-                "test_inputs is missing: give the value of each input description".to_owned(),
-            ),
             (Some(Value::Object(given)), false) => {
                 let inputs = &self.function.inputs;
                 for input in inputs.iter().filter(|i| !given.contains_key(*i)) {
@@ -706,58 +711,62 @@ impl Target<'_> {
                     let key = validate::quote(key);
                     problems.push(format!("test_inputs has {key}, which is not an input"));
                 }
+                Ok(Inputs::Test(given))
             }
-            (Some(_), false) => problems
-                .push("test_inputs must be an object: input description -> value".to_owned()),
-            (None, true) => {}
-        }
-        problems
-    }
-
-    /// The payload (D39 b): the Phase 3 parameters for the root, else B's `test_inputs`.
-    fn payload(&self, reply: &SourceReply) -> Outputs {
-        if self.root {
-            let params = &self.analysis.parameters.parameters;
-            params
-                .iter()
-                .map(|p| (p.description.clone(), p.value.clone()))
-                .collect()
-        } else {
-            reply.inputs().cloned().unwrap_or_default()
+            (Some(_), false) => Err("test_inputs must be an object: input description -> value"),
+            (None, true) => Ok(Inputs::Phase3(
+                (self.analysis.parameters.parameters.iter())
+                    .map(|p| (p.description.clone(), p.value.clone()))
+                    .collect(),
+            )),
+        };
+        problems.extend(inputs.as_ref().err().map(|p| (*p).to_owned()));
+        match (choice, inputs) {
+            (Ok(choice), Ok(inputs)) if problems.is_empty() => Ok(Checked { choice, inputs }),
+            _ => Err(problems),
         }
     }
 
-    /// A reused candidate is dispatched as it is (D41 c); a written one goes through every
-    /// check first.
+    /// One candidate (D39 c, D41 c): a written one is built and goes through every check
+    /// first, a reused one is taken as it is; either is then dispatched with the payload (D39
+    /// b: the Phase 3 values for the root, else B's `test_inputs`) and what it wrote checked.
     async fn try_candidate(
         &self,
-        reply: &SourceReply,
-        reused: Option<&ReuseHit>,
+        reply: &Checked<'_>,
         checks: &Checks<'_>,
         cleanup: &mut Cleanup,
     ) -> Result<Result<Accepted, Vec<Feedback>>, RunError> {
-        let Some(hit) = reused else {
-            return self.attempt(reply, checks, cleanup).await;
+        let (component, module, digest) = match &reply.choice {
+            Choice::Written(source) => match self.build(source, checks, cleanup).await? {
+                Ok(built) => built,
+                Err(found) => return Ok(Err(found)),
+            },
+            Choice::Reused(h) => (
+                h.entry.component.clone(),
+                Arc::clone(&h.module),
+                h.entry.digest,
+            ),
         };
-        let run = (self.dispatch(reply, &hit.module, checks.0, checks.1)).await?;
-        let (component, module) = (hit.entry.component.clone(), Arc::clone(&hit.module));
-        Ok(run.map(|run| (component, module, hit.entry.digest, run)))
+        let (Inputs::Phase3(payload) | Inputs::Test(payload)) = reply.inputs.clone();
+        let Checks(env, registry, ..) = *checks;
+        let run = run_function(self.function, &module, payload, env, registry, self.root).await?;
+        Ok(run.map(|run| (component, module, digest, run)))
     }
 
-    /// One written candidate through every check (D39 c): `Ok(Err(feedback))` when B's code
-    /// failed one, `Err` on a host fault, a broken build environment (D52 f) or a refused
+    /// Builds a written candidate through every check (D39 c): `Ok(Err(feedback))` when B's
+    /// code failed one, `Err` on a host fault, a broken build environment (D52 f) or a refused
     /// build (the build cap, D52 e: counted before the build starts).
-    async fn attempt(
+    async fn build(
         &self,
-        reply: &SourceReply,
+        written: &str,
         checks: &Checks<'_>,
         cleanup: &mut Cleanup,
-    ) -> Result<Result<Accepted, Vec<Feedback>>, RunError> {
-        let Checks(env, registry, cfg, budget) = *checks;
+    ) -> Result<Result<(PathBuf, Arc<CacheModule>, ComponentDigest), Vec<Feedback>>, RunError> {
+        let Checks(env, _, cfg, budget) = *checks;
         let cap = |c| RunError::CostCap(CostCapError::Pipeline(c));
         budget.start_build().map_err(cap)?;
         let (source, gate, build_config, dir, build_fn) = (
-            reply.source.clone().unwrap_or_default(),
+            written.to_owned(),
             Arc::clone(&env.gate),
             Arc::clone(&env.build),
             env.cache_dir.clone(),
@@ -779,7 +788,7 @@ impl Target<'_> {
         if !existed && built.as_ref().is_ok_and(|b| b.path == expected) {
             cleanup.built.push(expected);
         }
-        let source = reply.source.clone().unwrap_or_default();
+        let source = written.to_owned();
         let (narration_cfg, check) = (cfg.clone(), env.narration_fn);
         let narration =
             (blocking(move || check(&source, &narration_cfg)).await?).map_err(HostFault::from)?;
@@ -821,21 +830,7 @@ impl Target<'_> {
             Ok(module) => Arc::new(module),
             Err(e) => return Ok(Err(host_feedback(e)?)),
         };
-        let run = self.dispatch(reply, &module, env, registry).await?;
-        Ok(run.map(|run| (path, module, digest, run)))
-    }
-
-    /// Dispatches `module` with the payload (D39 b) and checks what it wrote (D39 c), for a
-    /// written or a reused candidate (D41 c).
-    async fn dispatch(
-        &self,
-        reply: &SourceReply,
-        module: &Arc<CacheModule>,
-        env: &HostEnv,
-        registry: &Arc<FunctionRegistry>,
-    ) -> Result<Result<CandidateRun, Vec<Feedback>>, RunError> {
-        let payload = self.payload(reply);
-        run_function(self.function, module, payload, env, registry, self.root).await
+        Ok(Ok((path, module, digest)))
     }
 }
 
@@ -1030,14 +1025,15 @@ const CUT_MARK: &str = "\n// … [the host cut the rest of this file]";
 /// The previous candidate as B sees it again, at most `cap` bytes as sent (escaped, every `<`
 /// six bytes): its source cut with [`CUT_MARK`] to fit, its `test_inputs` replaced by a note
 /// when they alone take more than a quarter of `cap`.
-fn bounded_previous(reply: &SourceReply, cap: usize) -> Value {
-    let mut inputs = reply.test_inputs.clone();
-    if inputs.as_ref().is_some_and(|v| sent_len(v) > cap / 4) {
-        inputs = Some(json!("(omitted by the host: too large to repeat)"));
+fn bounded_previous(reply: &Checked<'_>, cap: usize) -> Value {
+    let mut inputs = json!(reply.inputs.test());
+    if !inputs.is_null() && sent_len(&inputs) > cap / 4 {
+        inputs = json!("(omitted by the host: too large to repeat)");
     }
-    let Some(source) = &reply.source else {
-        // A reuse reply: an offered description (at most `max_text_bytes`).
-        return json!({"reuse": reply.reuse, "test_inputs": inputs});
+    let source = match &reply.choice {
+        // A reuse reply: the offered description B named (at most `max_text_bytes`).
+        Choice::Reused(hit) => return json!({"reuse": hit.description, "test_inputs": inputs}),
+        Choice::Written(source) => source,
     };
     let whole = json!({"source": source, "test_inputs": inputs});
     if sent_len(&whole) <= cap {

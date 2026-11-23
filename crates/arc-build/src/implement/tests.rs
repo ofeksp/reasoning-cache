@@ -1755,14 +1755,18 @@ async fn a_similar_description_is_not_the_planned_callee() {
     }
 }
 
+/// A checked written candidate with these test inputs (an object), for `bounded_previous`.
+fn written(source: &str, test_inputs: &Value) -> Checked<'static> {
+    Checked {
+        choice: Choice::Written(source.to_owned()),
+        inputs: Inputs::Test(test_inputs.as_object().unwrap().clone()),
+    }
+}
+
 #[test]
 fn previous_with_huge_test_inputs_is_bounded() {
     let cap = 8192;
-    let reply = SourceReply {
-        reuse: None,
-        source: Some(ADD_RS.to_owned()),
-        test_inputs: Some(json!({FIRST: "<".repeat(7000), SECOND: 4})),
-    };
+    let reply = written(ADD_RS, &json!({FIRST: "<".repeat(7000), SECOND: 4}));
     let shown = bounded_previous(&reply, cap);
     let sent = prompts::escape(&serde_json::to_string(&shown).unwrap()).len();
     assert!(sent <= cap, "sent {sent} > {cap}");
@@ -1778,11 +1782,7 @@ fn previous_with_huge_test_inputs_is_bounded() {
 
 #[test]
 fn previous_cut_is_tight_for_every_cap() {
-    let reply = SourceReply {
-        reuse: None,
-        source: Some("a".repeat(20_000)),
-        test_inputs: Some(json!({FIRST: 3, SECOND: 4})),
-    };
+    let reply = written(&"a".repeat(20_000), &json!({FIRST: 3, SECOND: 4}));
     // M4/07b M1: an ASCII source is cut to exactly the cap, not just within it.
     let mut off = Vec::new();
     for cap in (512..12_000).step_by(13) {
@@ -1806,11 +1806,7 @@ fn previous_cut_is_tight_for_every_cap() {
 fn previous_test_inputs_are_kept_up_to_a_quarter_of_the_cap() {
     let cap = 4096;
     let shown = |inputs: &Value| {
-        let reply = SourceReply {
-            reuse: None,
-            source: Some("fn f() {}".to_owned()),
-            test_inputs: Some(inputs.clone()),
-        };
+        let reply = written("fn f() {}", inputs);
         bounded_previous(&reply, cap)["test_inputs"].clone()
     };
     // `{"k":"…"}` is the text plus 8 bytes.
@@ -3354,5 +3350,36 @@ async fn the_build_cap_is_checked_before_each_build() {
             other => panic!("{other:?}"),
         },
         other => panic!("expected the build cap, got {other:?}"),
+    }
+}
+
+/// quality/01 m1: the re-ask problems of a Phase 5 reply keep their order: the choice's
+/// problem first, then the test inputs' (missing inputs, then extra keys).
+#[tokio::test]
+async fn reply_problems_keep_their_order() {
+    let cases = [
+        (
+            json!({"source": ADD_RS, "reuse": "x"}),
+            vec![
+                "give either source or reuse, not both".to_owned(),
+                "test_inputs is missing: give the value of each input description".to_owned(),
+            ],
+        ),
+        (
+            json!({"source": " ", "test_inputs": {FIRST: 3, "extra": 1}}),
+            vec![
+                "source is empty".to_owned(),
+                format!("test_inputs has no value for the input \"{SECOND}\""),
+                "test_inputs has \"extra\", which is not an input".to_owned(),
+            ],
+        ),
+    ];
+    for (bad, want) in cases {
+        let bad = bad.to_string();
+        let (r, _) = implement("add", &[&bad, &bad], cfg(5, 1), &env_no_build()).await;
+        match builder_err(r.unwrap_err(), "add") {
+            PhaseError::Invalid { problems, .. } => assert_eq!(problems, want),
+            other => panic!("expected Invalid, got {other:?}"),
+        }
     }
 }

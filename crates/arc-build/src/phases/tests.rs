@@ -1169,3 +1169,51 @@ async fn escaped_texts_at_the_cap() {
     }
     assert_eq!(fake.calls(), 3, "no call for an oversized input");
 }
+
+/// quality/01 A1: multibyte prose before and after a fenced reply parses exactly as the same
+/// reply with ASCII prose (it used to panic slicing at a non-char boundary).
+#[test]
+fn fenced_reply_with_multibyte_prose_parses() {
+    let parse = |text: &str| parse_artifact::<Value>(text, None);
+    let json = r#"{"a": 1}"#;
+    let ascii = format!("Here's the plan e.\n```json\n{json}\n```\nThat's it, ok!");
+    let multi = format!(
+        "Here\u{2019}s the plan \u{e9}.\n```json\n{json}\n```\nThat\u{2019}s it, \u{1f600}!"
+    );
+    assert_eq!(parse(&multi), parse(&ascii));
+    assert_eq!(parse(&multi).unwrap(), json!({"a": 1}));
+    // The same errors, too: JSON-looking prose next to the block.
+    let bad_ascii = format!("x {{\"b\": 2}}\n```json\n{json}\n```\n");
+    let bad_multi = format!("\u{2019} {{\"b\": 2}}\n```json\n{json}\n```\n\u{e9}");
+    assert_eq!(parse(&bad_multi), parse(&bad_ascii));
+    assert_eq!(parse(&bad_multi).unwrap_err(), MORE_THAN_ONE);
+    let bad_after = format!("\u{e9}\n```json\n{json}\n```\n\u{2019}[\u{3000}\"x\"]");
+    assert_eq!(parse(&bad_after).unwrap_err(), MORE_THAN_ONE);
+}
+
+/// quality/01 A1: multibyte prose after a bare object gives the same error as ASCII prose.
+#[test]
+fn bare_object_with_multibyte_prose_after_it() {
+    let parse = |text: &str| parse_artifact::<Value>(text, None);
+    let ascii = parse(r#"{"a": 1} That's it e"#);
+    let multi = parse("{\"a\": 1} That\u{2019}s it \u{e9}\u{1f600}");
+    assert_eq!(multi, ascii);
+    assert!(multi.unwrap_err().starts_with("text after the JSON object"));
+    assert_eq!(
+        parse("{\"a\": 1} \u{2019}{\"b\": 2}").unwrap_err(),
+        MORE_THAN_ONE
+    );
+}
+
+/// quality/01 A1: the "looks like JSON" rule still sees `{"`/`["` right after a multibyte
+/// char, and skips a Unicode-whitespace gap as `str::trim_start` does.
+#[test]
+fn looks_like_json_next_to_multibyte_chars() {
+    assert!(looks_like_json("\u{2019}{\""));
+    assert!(looks_like_json("\u{e9}[\""));
+    assert!(looks_like_json("\u{1f600}[]"));
+    assert!(looks_like_json("{\u{3000}\""));
+    assert!(looks_like_json("\u{2019}[\u{3000}\u{a0}{"));
+    assert!(!looks_like_json("\u{2019}{\u{e9}\""));
+    assert!(!looks_like_json("caf\u{e9} {{1}} [1] \u{2019}"));
+}
