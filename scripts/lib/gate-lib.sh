@@ -207,6 +207,8 @@ gate_disk_check() {
     cat >&2 <<EOF
 gate: only ${gb} GB free on the filesystem holding $probe (the cargo target dir or its nearest
 existing parent); GATE_MIN_FREE_GB is ${min}. Not building. Free space first, e.g.:
+  - scripts/clean-targets --dry-run, then scripts/clean-targets (finished worktrees' target/
+    dirs, old review copies, gate-pr leftovers, an oversized gate-pr target)
   - target/ dirs of finished worktrees (cargo clean there, or git worktree remove the worktree)
   - the gate-pr target: $(gate_cache_home)/reasoning-cache/gate-pr-target
 EOF

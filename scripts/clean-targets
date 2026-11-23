@@ -6,10 +6,12 @@
 #        scripts/clean-targets --after-merge <pr> <full-head-sha> [--dry-run]   (run by merge-pr)
 #
 # A full run deletes:
-#   - the target/ of a linked worktree of this repository (never the main checkout's) whose branch
-#     is merged (gh reports a merged, same-repository PR whose head is that branch at exactly its
-#     tip, and the tip is in origin/main), gone (its upstream on origin was deleted: the pruned
-#     fetch no longer has it), or idle (no commit and no file in the worktree written for N days);
+#   - the target/ of a linked worktree of this repository (never the main checkout's) that is
+#     merged (gh reports a merged, same-repository PR whose head commit is exactly the worktree's
+#     HEAD, and that commit is in origin/main; the local branch name may differ from the PR's head
+#     branch, as with `git push origin HEAD:<slice-branch>`, or be detached), whose branch is gone
+#     (its upstream on origin was deleted: the pruned fetch no longer has it), or that is idle (no
+#     commit and no file in the worktree written for N days);
 #   - review copies ($TMPDIR/review-<agent>-<pr>, scripts/review-copy) whose PR is merged or closed
 #     or that are idle for N days;
 #   - leftovers of dead scripts/gate-pr runs ($TMPDIR/gate-pr-<pr>.*: dir, .log, .alive), and
@@ -20,8 +22,9 @@
 # branch, last activity and uncommitted / unpushed state, for the owner to decide. It never
 # removes a worktree.
 #
-# --after-merge <pr> <sha>: only the target/ of every linked worktree that has PR <pr>'s head
-# branch checked out at <sha>, and that PR's review copies; nothing for a cross-repository PR.
+# --after-merge <pr> <sha>: only the target/ of every linked worktree whose HEAD is <sha> (PR
+# <pr>'s merged head, on any local branch or detached), and that PR's review copies; nothing for
+# a cross-repository PR.
 #
 # In use (skipped, with the reason): a cargo build lock held anywhere in it (any profile or
 # target triple); a gate slot held by a live gate whose record names that directory or worktree;
@@ -289,7 +292,7 @@ if [[ "$mode" == after-merge ]]; then
     warn "PR #$pr is $state at ${oid:-?}, not merged at $sha: nothing cleaned"; exit "$rc"
   fi
   for ((i = 1; i < ${#wt_path[@]}; i++)); do
-    [[ "${wt_branch[$i]}" == "$branch" && "${wt_head[$i]}" == "$sha" ]] || continue
+    [[ "${wt_head[$i]}" == "$sha" ]] || continue
     if ! tgt="$(wt_target "$i")"; then echo "skip ${wt_path[$i]}: $tgt"; continue; fi
     [[ -d "$tgt" ]] || continue
     delete_dir "$tgt" "${tgt%/target}" target "PR #$pr merged at $sha" || true
@@ -319,13 +322,13 @@ if ! (cd "$repo" && gh pr list --state all --limit 1000 \
   gh_ok=0; warn "gh pr list failed: merged worktrees and merged or closed review copies are not cleaned"
 fi
 
-# merged_pr <branch> <tip>: prints the number of a merged same-repository PR whose head is <branch>
-# at exactly <tip>, when <tip> is in origin/main.
+# merged_pr <tip>: prints the number of a merged same-repository PR whose head commit is exactly
+# <tip>, when <tip> is in origin/main.
 merged_pr() {
   ((git_ok && gh_ok)) || return 1
   local n
-  n="$(awk -F'\t' -v b="$1" -v o="$2" '$2 == "MERGED" && $3 == b && $4 == o && $5 == "false" { print $1; exit }' "$prs")"
-  [[ -n "$n" ]] && G merge-base --is-ancestor "$2" refs/remotes/origin/main 2>/dev/null && echo "$n"
+  n="$(awk -F'\t' -v o="$1" '$2 == "MERGED" && $4 == o && $5 == "false" { print $1; exit }' "$prs")"
+  [[ -n "$n" ]] && G merge-base --is-ancestor "$1" refs/remotes/origin/main 2>/dev/null && echo "$n"
 }
 # gone <branch>: its upstream is a branch of origin that the pruned fetch no longer has.
 gone() {
@@ -356,7 +359,7 @@ for ((i = 1; i < ${#wt_path[@]}; i++)); do
   fi
   [[ -d "$tgt" ]] || continue
   w="${tgt%/target}" b="${wt_branch[$i]}" why=""
-  if [[ -n "$b" ]] && n="$(merged_pr "$b" "${wt_head[$i]}")"; then why="branch $b merged (PR #$n)"
+  if n="$(merged_pr "${wt_head[$i]}")"; then why="merged: PR #$n at its HEAD"
   elif [[ -n "$b" ]] && gone "$b"; then why="branch $b gone on origin"
   elif (($(commit_time "$w") < now - days * 86400)) && quiet_for "$w" "$days"; then why="idle for $days days"
   fi
@@ -428,7 +431,7 @@ for ((i = 1; i < ${#wt_path[@]}; i++)); do
   ct="$(commit_time "$w")"
   built="$( [[ -d "$w/target" && ! -L "$w/target" ]] && find "$w/target" -maxdepth 3 -print0 2>/dev/null |
     perl -0ne 'chomp; my @s = lstat; $m = $s[9] if @s && $s[9] > ($m // 0); END { print $m // 0 }' || echo 0)"
-  if [[ -n "$b" ]] && n="$(merged_pr "$b" "${wt_head[$i]}")"; then why="merged (PR #$n)"
+  if n="$(merged_pr "${wt_head[$i]}")"; then why="merged (PR #$n at its HEAD)"
   elif [[ -n "$b" ]] && gone "$b"; then why="gone on origin"
   elif ((ct < now - days * 86400 && built < now - days * 86400)); then why="no commit and no build for $days days"
   fi

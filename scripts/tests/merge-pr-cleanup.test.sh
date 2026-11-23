@@ -94,17 +94,20 @@ s6="$(pr 6 feat6)"
 s7="$(pr 7 feat7 true)"
 s8="$(pr 8 feat8)"
 s9="$(pr 9 feat9)"
-# Worktrees: PR 5's branch at the head (merge-pr runs from it), another branch at the same SHA,
-# a detached checkout of that SHA; PR 6's branch one commit behind the head; PR 7/8/9 at the head.
+# Worktrees: PR 5's branch at the head (merge-pr runs from it), another local branch at the same
+# SHA (as when an implementer pushes HEAD:<slice-branch>), a detached checkout of that SHA, and
+# PR 5's parent commit on a third branch; PR 6's branch one commit behind the head; PR 7/8/9 at
+# the head.
 g -C "$repo" worktree add -q "$wts/a" feat5
 g -C "$repo" worktree add -q -b other5 "$wts/c" "$s5"
 g -C "$repo" worktree add -q --detach "$wts/d" "$s5"
+g -C "$repo" worktree add -q -b parent5 "$wts/p" "$s5~1"
 g -C "$repo" worktree add -q "$wts/e" feat6
 g -C "$wts/e" reset -q --hard HEAD~1
 g -C "$repo" worktree add -q "$wts/f" feat7
 g -C "$repo" worktree add -q "$wts/g" feat8
 g -C "$repo" worktree add -q "$wts/h" feat9
-for w in a c d e f g h; do mktarget "$wts/$w/target"; done
+for w in a c d p e f g h; do mktarget "$wts/$w/target"; done
 mktarget "$repo/target"
 for d in review-a-5 review-b-5 review-a-15 review-a-6 review-x-8; do
   mkdir -p "$tmp/$d"; echo x >"$tmp/$d/file"; backdate "$tmp/$d"
@@ -133,9 +136,11 @@ merge 5 "$s5" "$wts/a"
   bad "B1: worktree a" "$t/merge-5.out"
 [[ ! -e "$tmp/review-a-5" && ! -e "$tmp/review-b-5" ]] && ok "B1: the PR's review copies are deleted" || bad "B1: review copies of 5" "$t/merge-5.out"
 [[ -e "$tmp/review-a-15/file" && -e "$tmp/review-a-6/file" ]] && ok "B1: other PRs' review copies stay" || bad "B1: other review copies" "$t/merge-5.out"
-has_target "$wts/c" && has_target "$wts/d" && has_target "$repo" &&
-  ok "B1: another branch at that SHA, a detached checkout of it and the main checkout keep their targets" ||
-  bad "B1: c/d/main" "$t/merge-5.out"
+[[ ! -e "$wts/c/target" && ! -e "$wts/d/target" ]] &&
+  ok "B1: another local branch at the merged SHA and a detached checkout of it lose their targets" ||
+  bad "B1: c/d" "$t/merge-5.out"
+has_target "$wts/p" && has_target "$repo" && ok "B1: a worktree at another commit and the main checkout keep their targets" ||
+  bad "B1: p/main" "$t/merge-5.out"
 grep -q "inc=0" "$t/gate-env" && ! grep -q "inc=unset" "$t/gate-env" &&
   ok "B10: gate-pr runs the gate with CARGO_INCREMENTAL=0" || bad "B10: gate env" "$t/gate-env"
 

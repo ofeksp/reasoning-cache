@@ -124,6 +124,11 @@ tip() { g -C "$wts/$1" rev-parse HEAD; }
 
 # B2 merged: a merged PR at the tip (merged into origin main) -> deleted.
 mkwt merged --push
+# B2 merged under another name: the local branch differs from the PR's head branch (pushed with
+# HEAD:<slice-branch>), and a detached checkout of a merged head -> both deleted.
+mkwt renamed --push
+mkwt detached --push
+g -C "$wts/detached" checkout -q --detach
 # B2: a merged PR whose head is an older commit than the tip -> kept.
 mkwt moved --push
 moved_old="$(tip moved)"
@@ -152,7 +157,7 @@ mkwt owntarget --old
 mkdir -p "$wts/owntarget/.cargo"
 printf '[build]\ntarget-dir = "elsewhere"\n' >"$wts/owntarget/.cargo/config.toml"
 
-for w in merged moved open gone gone2 fresh idle usecargo useslot staleslot usecwd usefresh owntarget; do
+for w in merged renamed detached moved open gone gone2 fresh idle usecargo useslot staleslot usecwd usefresh owntarget; do
   mktarget "$wts/$w/target"
 done
 # The idle ones: every file of the worktree dated 2020 too.
@@ -168,6 +173,8 @@ mktarget "$repo/target"
 # "GitHub": PR 1 (merged) merged into main, branch gone deleted, PR heads recorded for gh.
 g -C "$t/hub" fetch -q origin
 g -C "$t/hub" merge -q --no-ff -m "Merge PR 1" "origin/merged"
+g -C "$t/hub" merge -q --no-ff -m "Merge PR 4" "origin/renamed"
+g -C "$t/hub" merge -q --no-ff -m "Merge PR 5" "origin/detached"
 g -C "$t/hub" push -q origin main
 g -C "$t/hub" push -q origin --delete gone gone2 usefresh
 tab="$(printf '\t')"
@@ -175,6 +182,9 @@ tab="$(printf '\t')"
   echo "1${tab}MERGED${tab}merged${tab}$(tip merged)${tab}false"
   echo "2${tab}MERGED${tab}moved${tab}$moved_old${tab}false"
   echo "3${tab}OPEN${tab}open${tab}$(tip open)${tab}false"
+  echo "4${tab}MERGED${tab}slice/renamed${tab}$(tip renamed)${tab}false"
+  echo "5${tab}MERGED${tab}detached${tab}$(tip detached)${tab}false"
+  echo "6${tab}MERGED${tab}fork-branch${tab}$(tip moved)${tab}true"
   echo "11${tab}MERGED${tab}x${tab}$base${tab}false"
   echo "12${tab}OPEN${tab}y${tab}$base${tab}false"
   echo "13${tab}OPEN${tab}z${tab}$base${tab}false"
@@ -309,7 +319,9 @@ run_ct run.out --gate-pr-cap-gb 100
 [[ $rc == 0 ]] && ok "normal run exits 0" || bad "normal run exited $rc" "$t/run.out"
 [[ ! -e "$wts/merged/target" && -f "$wts/merged/merged.txt" ]] && ok "B2: merged (PR merged at the tip) target deleted, worktree kept" ||
   bad "B2: merged target" "$t/run.out"
-exists "$wts/moved/target/debug/deps/libbig.rlib" && ok "B2: merged PR at another SHA than the tip: kept" || bad "B2: moved deleted" "$t/run.out"
+exists "$wts/moved/target/debug/deps/libbig.rlib" && ok "B2: merged PR at another SHA than the tip (and a cross-repository PR at the tip): kept" || bad "B2: moved deleted" "$t/run.out"
+[[ ! -e "$wts/renamed/target" && ! -e "$wts/detached/target" ]] &&
+  ok "B2: merged at the tip under another local branch name, or detached: deleted" || bad "B2: renamed/detached kept" "$t/run.out"
 exists "$wts/open/target/debug/deps/libbig.rlib" && ok "B2: open, recently built: kept" || bad "B2: open deleted" "$t/run.out"
 exists "$wts/fresh/target/debug/deps/libbig.rlib" && ok "B2: never pushed, no PR: kept" || bad "B2: fresh deleted" "$t/run.out"
 exists "$repo/target/debug/deps/libbig.rlib" && ok "B2: the main checkout's target is never deleted" || bad "B2: main target deleted" "$t/run.out"
