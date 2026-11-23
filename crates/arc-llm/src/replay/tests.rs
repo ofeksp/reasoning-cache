@@ -1181,3 +1181,174 @@ fn success_with_retry_after_is_refused() {
 }
 
 // ---- PR #95 round 3 ----
+
+// ---- quality/08: the reconstructed-text view (D50 b, d) ----
+
+/// The two halves of the key a split hides (no marker in either half alone).
+pub(crate) const HALVES: [&str; 2] = ["sk-a", "nt-api03-SECRETVALUE"];
+
+/// The whole key the halves form, as the live client would hold it.
+pub(crate) fn split_key() -> String {
+    HALVES.concat()
+}
+
+/// A 2xx body whose `content` is `content` (keys sorted, so `content` comes first).
+pub(crate) fn blocks_body(content: &Value) -> String {
+    json!({
+        "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-haiku-5-5",
+        "content": content,
+        "stop_reason": "end_turn", "usage": {"input_tokens": 3, "output_tokens": 2},
+    })
+    .to_string()
+}
+
+/// `[text half 1, between, text half 2]`.
+pub(crate) fn split_around(between: &Value) -> String {
+    blocks_body(&json!([
+        {"type": "text", "text": HALVES[0]},
+        between,
+        {"type": "text", "text": HALVES[1]},
+    ]))
+}
+
+/// What `MessagesResponse::text()` rebuilds from a body that decodes.
+pub(crate) fn reader_text(body: &str) -> Option<String> {
+    let reply = RawReply {
+        body: body.to_owned(),
+    };
+    crate::wire::decode_response(&reply).ok().map(|r| r.text())
+}
+
+/// The recorder refuses `body` (`SecretDetected`, nothing written, latched) and the live
+/// redactor would replace it.
+fn assert_split_refused(name: &str, body: &str, key: &str) {
+    let (errors, written, latched) = record_one(body, SECRET);
+    assert!(!written, "{name}: written");
+    assert!(
+        matches!(errors.as_slice(), [RecordError::SecretDetected { .. }]),
+        "{name}: {errors:?}"
+    );
+    assert!(latched, "{name}: not latched");
+    assert!(may_contain(body, key), "{name}: kept body not redacted");
+}
+
+/// PR #117 security round 2: an unknown block with a nested `text` member between two
+/// text blocks no longer hides the key `text()` rebuilds.
+#[test]
+fn split_secret_around_unknown_block_nested_text_is_refused() {
+    let body = split_around(&json!({"type": "mystery", "data": {"text": "w"}}));
+    assert_eq!(reader_text(&body), Some(split_key()));
+    assert_split_refused("unknown block", &body, &split_key());
+}
+
+/// The same with a realistic unknown block: a tool result holding its own text block.
+#[test]
+fn split_secret_around_unknown_tool_result_block_is_refused() {
+    let between = json!({"type": "server_tool_result", "content": [{"type": "text", "text": "w"}]});
+    let body = split_around(&between);
+    assert_eq!(reader_text(&body), Some(split_key()));
+    assert_split_refused("tool result", &body, &split_key());
+}
+
+/// A known non-text block (it decodes) with an extra nested `text` member.
+#[test]
+fn split_secret_around_known_block_extra_text_is_refused() {
+    let between =
+        json!({"type": "thinking", "thinking": "", "signature": "s", "meta": {"text": "w"}});
+    let body = split_around(&between);
+    assert_eq!(reader_text(&body), Some(split_key()));
+    assert_split_refused("known block", &body, &split_key());
+}
+
+/// A body whose full decode fails still gets the view: a later known block with bad
+/// fields, or a duplicate key.
+#[test]
+fn split_secret_in_partly_decodable_body_is_refused() {
+    let bad = blocks_body(&json!([
+        {"type": "text", "text": HALVES[0]},
+        {"type": "mystery", "data": {"text": "w"}},
+        {"type": "text", "text": HALVES[1]},
+        {"type": "text", "text": 5},
+    ]));
+    assert_eq!(reader_text(&bad), None);
+    assert_split_refused("bad later block", &bad, &split_key());
+    let dup = split_around(&json!({"type": "mystery", "data": {"text": "w"}})).replacen(
+        r#""id":"msg_1""#,
+        r#""id":"msg_1","id":"msg_2""#,
+        1,
+    );
+    assert_eq!(reader_text(&dup), None);
+    assert_split_refused("duplicate key", &dup, &split_key());
+}
+
+/// The rebuilt text gets the views of any decoded string: JSON decoded, so an escaped key
+/// split across two text blocks is caught as it is inside one.
+#[test]
+fn escaped_split_secret_across_text_blocks_is_refused() {
+    let bs = char::from(0x5c_u8);
+    let body = blocks_body(&json!([
+        {"type": "text", "text": format!(r#"{{"k":"sk{bs}u002d"#)},
+        {"type": "text", "text": r#"ant-api03-X"}"#},
+    ]));
+    assert_split_refused("escaped split", &body, "sk-ant-api03-X");
+}
+
+/// The thinking view, separate from the text one.
+#[test]
+fn split_secret_across_thinking_blocks_is_refused() {
+    let body = blocks_body(&json!([
+        {"type": "thinking", "thinking": HALVES[0], "signature": "s"},
+        {"type": "mystery", "data": {"thinking": "w"}},
+        {"type": "thinking", "thinking": HALVES[1], "signature": "s"},
+    ]));
+    assert_split_refused("thinking", &body, &split_key());
+}
+
+/// No false refusal: unknown blocks, thinking blocks and several text blocks without a
+/// marker still record, and the kept body is not redacted.
+#[test]
+fn ordinary_reply_with_unknown_blocks_still_records() {
+    let body = blocks_body(&json!([
+        {"type": "thinking", "thinking": "let me see", "signature": "s"},
+        {"type": "text", "text": "Here is the answer: "},
+        {"type": "server_tool_result", "content": [{"type": "text", "text": "w"}]},
+        {"type": "mystery", "data": {"text": "x", "thinking": "y"}},
+        {"type": "text", "text": "42, as {\"k\": \"v\"} shows. C:\\dir"},
+        {"type": "redacted_thinking", "data": "abc"},
+    ]));
+    let (errors, written, _) = record_one(&body, SECRET);
+    assert_eq!(errors, []);
+    assert!(written);
+    assert!(!may_contain(&body, &split_key()));
+    assert!(!may_contain(&body, SECRET));
+}
+
+/// The rebuilt view is charged: a scan limit between the fixture's cost without the view
+/// and its cost with it is `Unscannable`; the cost with it records.
+#[test]
+fn over_budget_rebuilt_view_is_unscannable() {
+    // Pinned: the whole fixture's scan work with the view, and what the view adds.
+    const WITH_VIEW: usize = 100_000;
+    const VIEW: usize = 1_000;
+    let body = blocks_body(&json!([
+        {"type": "text", "text": "ordinary words, "},
+        {"type": "text", "text": "more ordinary words"},
+    ]));
+    let work = crate::scan::tests::body_work;
+    assert_eq!(work(&body, true) - work(&body, false), VIEW, "view cost");
+    let run = |limit: usize| {
+        let dir = crate::test_util::private_tempdir();
+        let fake = FakeTransport::new();
+        fake.push_raw(body.clone());
+        let rec = recorder(fake, dir.path()).with_scan_limit(limit);
+        let req = t_request("q");
+        assert_eq!(block_on(rec.send(&req)).unwrap().body, body);
+        (rec.take_record_errors(), files_in(dir.path()).len())
+    };
+    assert_eq!(run(WITH_VIEW), (vec![], 1), "with the view");
+    let key = request_key(&t_request("q")).unwrap();
+    for limit in [WITH_VIEW - 1, WITH_VIEW - VIEW / 2, WITH_VIEW - VIEW] {
+        let unscannable = vec![RecordError::Unscannable { key: key.clone() }];
+        assert_eq!(run(limit), (unscannable, 0), "limit {limit}");
+    }
+}

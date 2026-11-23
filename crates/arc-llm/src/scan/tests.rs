@@ -1,6 +1,9 @@
 use super::*;
 use crate::replay::RecordError;
-use crate::replay::tests::{SECRET, escaped_secret, ok_body, record_one};
+use crate::replay::tests::{
+    HALVES, SECRET, blocks_body, escaped_secret, ok_body, reader_text, record_one, split_around,
+    split_key,
+};
 use serde_json::json;
 
 /// M2-triage M7's quadratic shape: a text block holding nested JSON whose array items
@@ -175,4 +178,117 @@ fn unescape_worst_case_shape_is_recorded() {
     let (errors, written, _) = record_one(&body, SECRET);
     assert_eq!(errors, []);
     assert!(written);
+}
+
+// ---- quality/08: the reconstructed-text view (D50 b, d) ----
+
+/// The scan work for one body, with or without the reconstructed-text view (tests).
+pub(crate) fn body_work(body: &str, view: bool) -> usize {
+    let mut scan = Scan::new(usize::MAX);
+    let _ = if view {
+        scan.text(body)
+    } else {
+        scan.json(body, 0, 0)
+    };
+    scan.work
+}
+
+/// A kept `Decode` body is truncated, often mid-string: cut after the second half's
+/// closing quote, or inside its string after the key's last character, the rebuilt text
+/// still holds the key. No backslash anywhere, so the conservative rule does not apply.
+#[test]
+fn may_contain_split_secret_in_truncated_body() {
+    let body = split_around(&json!({"type": "mystery", "data": {"text": "w"}}));
+    assert!(!body.contains(char::from(0x5c_u8)));
+    let end = body.find(HALVES[1]).unwrap() + HALVES[1].len();
+    for (name, cut) in [("after the quote", end + 1), ("inside the string", end)] {
+        let kept = &body[..cut];
+        assert!(serde_json::from_str::<serde_json::Value>(kept).is_err());
+        assert!(may_contain(kept, &split_key()), "{name}");
+    }
+    // A cut before the key is complete does not invent it.
+    assert!(!may_contain(&body[..end - 1], &split_key()));
+}
+
+/// For bodies that decode, the rebuilt text is what `MessagesResponse::text()` returns,
+/// and the thinking view joins the thinking blocks.
+#[test]
+fn rebuilt_text_agrees_with_the_reader() {
+    let fallback = json!({"type": "fallback", "from": {"model": "a"}, "to": {"model": "b"},
+        "trigger": {"type": "refusal"}, "text": "not text"});
+    let bs = char::from(0x5c_u8);
+    for (name, content, thinking) in [
+        ("text only", json!([{"type": "text", "text": "one"}]), ""),
+        (
+            "mixed known and unknown",
+            json!([
+                {"type": "text", "text": "a", "meta": {"text": "no"}},
+                {"type": "thinking", "thinking": "t1", "signature": "s", "text": "no"},
+                {"type": "mystery", "text": "no", "content": [{"type": "text", "text": "no"}]},
+                {"type": "text", "text": "b"},
+                {"type": "thinking", "thinking": "t2", "signature": "s"},
+                {"type": "redacted_thinking", "data": "no"},
+            ]),
+            "t1t2",
+        ),
+        (
+            "fallback block",
+            json!([{"type": "text", "text": "x"}, fallback, {"type": "text", "text": "y"}]),
+            "",
+        ),
+        (
+            "escapes and non-ASCII",
+            json!([
+                {"type": "text", "text": format!("q\"{bs}\n\u{e9}\u{1f600}")},
+                {"type": "text", "text": "\t."},
+            ]),
+            "",
+        ),
+        ("no content", json!([]), ""),
+    ] {
+        let body = blocks_body(&content);
+        let expected = reader_text(&body).unwrap_or_else(|| panic!("{name}: does not decode"));
+        let mut scan = Scan::new(usize::MAX);
+        scan.text(&body).unwrap();
+        assert_eq!(scan.bodies, [expected, thinking.to_owned()], "{name}");
+    }
+}
+
+/// The worst case for the new view: one text block holding broken JSON whose key holds
+/// the next level and has a backslash, four levels deep, so every level is decoded and
+/// unescaped, both as the block's string and as the rebuilt text. It is near the
+/// documented bound, past the bound before the view (35), and recorded.
+#[test]
+fn rebuilt_view_worst_case_shape_is_recorded() {
+    let mut text = format!("{}{}", "x".repeat(200 * 1024), char::from(0x5c_u8));
+    for _ in 0..4 {
+        text = format!("{{{}: tru", serde_json::to_string(&text).unwrap());
+    }
+    let body = ok_body(&text);
+    let mut scan = Scan::new(usize::MAX);
+    assert!(scan.text(&body).is_ok());
+    let ratio = scan.work / body.len();
+    assert!(ratio >= 1, "ratio {ratio}: not the worst case");
+    assert!(scan.work <= scan_limit(body.len()), "work {}", scan.work);
+    let (errors, written, _) = record_one(&body, SECRET);
+    assert_eq!(errors, []);
+    assert!(written);
+}
+
+/// `may_contain` is conservative when the view takes the scan over its bound.
+#[test]
+fn may_contain_is_conservative_when_the_view_overflows() {
+    let body = blocks_body(&json!([
+        {"type": "text", "text": "ordinary words, "},
+        {"type": "text", "text": "more ordinary words"},
+    ]));
+    let (with, without) = (body_work(&body, true), body_work(&body, false));
+    assert!(without < with);
+    assert!(!may_contain_within(&body, SECRET, with));
+    assert!(may_contain_within(
+        &body,
+        SECRET,
+        without + (with - without) / 2
+    ));
+    assert!(may_contain_within(&body, SECRET, with - 1));
 }

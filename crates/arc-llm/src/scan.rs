@@ -30,7 +30,12 @@ pub(crate) const SCAN_WORK_BASE: usize = 64 * 1024;
 /// cannot see all of `text` (not valid JSON but containing a backslash, too deep, or over
 /// the scan bound).
 pub(crate) fn may_contain(text: &str, secret: &str) -> bool {
-    let mut scan = Scan::new(scan_limit(text.len()));
+    may_contain_within(text, secret, scan_limit(text.len()))
+}
+
+/// [`may_contain`] with the scan bound `limit`.
+fn may_contain_within(text: &str, secret: &str, limit: usize) -> bool {
+    let mut scan = Scan::new(limit);
     let failed = scan.text(text).is_err();
     (failed && (scan.incomplete || text.contains('\\')))
         || scan.texts().chain([text]).any(|s| s.contains(secret))
@@ -103,6 +108,7 @@ pub(crate) struct Scan {
     by_level: HashMap<(usize, u8), String>,
     /// Leniently unescaped copies of strings with a backslash that were not decoded.
     unescaped: String,
+    bodies: Vec<String>,
     /// Bytes visited, appended, and field names looked up or copied.
     work: usize,
     limit: usize,
@@ -119,6 +125,7 @@ impl Scan {
             by_field: vec![String::new()],
             by_level: HashMap::new(),
             unescaped: String::new(),
+            bodies: Vec::new(),
             work: 0,
             limit,
             incomplete: false,
@@ -195,6 +202,7 @@ impl Scan {
     pub(crate) fn texts(&self) -> impl Iterator<Item = &str> {
         [self.all.as_str(), self.unescaped.as_str()]
             .into_iter()
+            .chain(self.bodies.iter().map(String::as_str))
             .chain(
                 self.by_field
                     .iter()
@@ -309,4 +317,4 @@ impl<'de> Visitor<'de> for Strings<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
