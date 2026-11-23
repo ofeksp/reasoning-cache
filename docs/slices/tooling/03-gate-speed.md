@@ -1,17 +1,20 @@
 # Slice 03: gate speed (tooling)
 
-**Branch:** `tooling/03-gate-speed` **Depends on:** PR #111 (merge gates run cold; the "before"
-numbers below are cold)
+**Branch:** `tooling/03-gate-speed` **Depends on:** PR #111 (merged; merge gates run cold, the
+"before" numbers below are cold)
 **Classification:** tooling (scripts, `.config/nextest.toml`, root `Cargo.toml` profile, test-only
 code in `crates/*/tests` and `#[cfg(test)]` helpers; no production code); paper semantics or money:
 no; sandbox, generated code, network, secrets, money or `unsafe`: no (guest builds in tests keep
 the production `BuildOptions` and sandbox)
-**Reviewers:** tests, rust (Rust test code and script quality), codex
-**Size:** about 400 lines (scripts ~250, Rust test helpers ~100, config ~50), excluding tests of
-the scripts and docs. If it grows past ~450, B6-B8 (script pool and leaks) move to a slice 03b.
+**Reviewers:** tests, rust (Rust test code and script quality), codex, security (D: the pre-push
+`gate test` skip for `merge-pr --update` is a hook-bypass path)
+**Size:** about 600 lines (scripts ~450 including `merge-pr --update` and the pre-push skip,
+Rust test helpers ~100, config ~50), excluding tests of the scripts and docs. Over the ~400 target
+because of the owner's O1 addition (D); kept in one PR (#113) at the manager's instruction.
 
-**One-way door:** no. What the merge gate proves is unchanged; every change that would weaken it
-is an open decision for the owner (O1-O3 below) and out of scope until decided.
+**One-way door:** no. What the merge gate proves is unchanged. The owner decided O1-O3
+(2026-11-23, "Owner decisions" below); the only new path, the O1 pre-push skip, gives up the early
+`gate test` only for a push whose `gate full` runs on the same head before any merge.
 
 ## Goal
 Bring a merge (the lead's last push running `scripts/gate test`, then `scripts/merge-pr` running a
@@ -118,6 +121,9 @@ stays the same; nothing is skipped, ignored or moved to `live`. The PR shows thi
 `cargo nextest list` test ids (e2e and non-e2e), the doctest commands, and the script-test cases
 (path and mode, normal or A14) before and after are identical.
 
+The owner's O1 (d) (`merge-pr --update`, criteria D1-D9) is the one deliberate change to when
+`gate test` runs; it is covered by D7.
+
 **Speed** (measured by the implementer on this Mac with `GATE_SLOTS=2`, the default caps, and the
 load average recorded; before/after per phase in the PR, from B1's output; the median of at least
 three runs each, none of them with a load average above 12 at start. The targets are estimates from
@@ -181,11 +187,71 @@ reports the numbers and the lead decides, rather than adding scope)
 - [ ] B9. `docs/ORCHESTRATION.md` (the "about 10 min" figures, the B8-not-achieved note under
   Build folders) and the measurement comments in `.config/nextest.toml` state the new numbers.
 
+**`merge-pr --update` (O1 (d), owner decision)**
+"The previous head" is the PR head `merge-pr` was given; "the update commit" is the merge commit
+`--update` creates.
+- [ ] D1. `scripts/merge-pr --update <n> <full-sha>` checks that PR `<n>`'s head is `<full-sha>`
+  (as today), then, in its own throwaway worktree (never the caller's checkout or index), merges the
+  latest `origin/main` into that head. The update commit has exactly two parents, the previous head
+  first and `origin/main` second, its tree is exactly git's conflict-free merge of the two, and its
+  author and committer are the git user configured for the repository (never a test identity or
+  one taken from the PR). If the head already contains `origin/main`, nothing is created or pushed
+  and it continues as plain `merge-pr`.
+- [ ] D2. It pushes the update commit to the PR's head branch as a fast-forward only (never a force
+  push); if the branch moved meanwhile, the push is refused and nothing is merged. It then runs
+  everything plain `merge-pr` does (docs-only classification, main-ancestry checks before and after,
+  `gate-pr` with the cold `gate full`, or `docs`, on exactly the pushed head,
+  `--match-head-commit` that head, post-merge cleanup), with the pushed head as the approved SHA.
+- [ ] D3. A merge conflict aborts cleanly: nothing is committed or pushed, the throwaway worktree is
+  removed, the exit status is non-zero and the message names the conflicting paths and says to
+  merge `main` in by hand.
+- [ ] D4. When `gate full` (or `docs`) fails on the pushed head, nothing is merged (exit 1, as
+  today); the update commit stays on the PR branch.
+- [ ] D5. When `origin/main` moves during the gate run, it does not merge that head (the existing
+  "origin/main moved during the gate run" refusal is reported), merges the new `main` into the head
+  it pushed, and repeats D1-D4, at most `MERGE_PR_UPDATE_TRIES` attempts in all (default 3, a
+  malformed value exits 64); after the last it exits non-zero without merging. When the PR head
+  moves for any other reason (someone else pushed), it stops at once with the existing
+  head-moved message and merges nothing. Exit 75 (no free gate slot) still passes through
+  unchanged and is not retried.
+- [ ] D6. The pre-push hook skips `gate test` for a push (running `gate fast` instead, and saying
+  so with the pushed SHA) only when all of these hold; otherwise it runs `gate test` as today:
+  - the push comes from `merge-pr --update`'s own push of that commit (a one-shot authorisation
+    that names the exact SHA and cannot be reused for another push or another SHA; how it is
+    passed is the implementer's choice, but a variable left in a shell's environment, or a marker
+    left on disk after the push, must not authorise a later push);
+  - exactly one ref is pushed, and the pushed commit is the update commit described in D1: two
+    parents, the first being the remote branch's head before the push, the second contained in
+    `origin/main` as fetched, and a tree identical to the conflict-free merge of the two (so no
+    extra change and no hand-resolved conflict rides along).
+  It writes no pass stamp.
+- [ ] D7. Nothing `gate test` checks is lost: an update push that skipped `gate test` is never
+  merged without `gate full` passing on that exact head (D2, D4, D5).
+- [ ] D8. `docs/ORCHESTRATION.md` says who uses it: the manager merges with
+  `scripts/merge-pr --update <n> <full-sha>` (or plain `merge-pr` when the head already contains
+  `main`); a lead's Finish step no longer has to merge `main` in only to bring the branch up to date
+  (it still does to resolve conflicts, and after a D3 refusal), and the update commit does not
+  require the handoff to be amended. The Gates table and Hooks list name the skip and its
+  conditions; `scripts/merge-pr --help`/usage comment documents `--update`.
+- [ ] D9. Tests (stub `gh`, a throwaway origin repo, stub gate), each mutation-confirmed:
+  - the skip is refused on an ordinary push (no authorisation), on a push of a different SHA than
+    the one authorised, on a reused authorisation, and when the update commit carries an extra
+    change (tree differs from the clean merge) or has the wrong parents;
+  - an authorised clean update push runs `gate fast` and not `gate test`;
+  - no merge when `gate full` fails on the pushed head;
+  - `main` moving during the gate leads to a new update commit and a second gate run, and the
+    attempt limit ends it without merging;
+  - a conflict aborts with nothing pushed and no worktree left;
+  - a head moved by someone else stops without merging;
+  - the update commit's author and committer are the configured git user.
+
 ## Bounds
 - Script-test pool: bounded by the slot's job cap (B6), tested by a fake-test run that records the
   maximum concurrency.
 - Stub wait loops: bounded by a deadline and by their directory's existence (B7), tested by the
   leaky-child test.
+- `merge-pr --update` retries: bounded by `MERGE_PR_UPDATE_TRIES` (default 3, D5), tested by the
+  main-keeps-moving case (D9).
 - e2e shared fixtures: reads bounded by the existing build/component size caps, tested by the
   corrupted-record case (B3).
 
@@ -204,12 +270,21 @@ n/a
 - The per-source build default (B3) and the compiler-crate coverage check (B2) shown in the PR,
   mutation-confirmed.
 - git-env-isolation still catches its two control cases when run through the pool.
+- `merge-pr --update` and the pre-push skip: the D9 cases, first.
 
 ## Platform-specific tests
 - Process groups and the pool (B6, B7): macOS (no `setsid`) and Linux behave differently. Evidence:
   `scripts/gate-linux <head-sha> test` (Actions is down) with its result line in the PR.
 
-## Out of scope (open decisions for the owner, not for this slice)
+## Owner decisions (2026-11-23, via the manager)
+- **O1: a new option, (d).** `scripts/merge-pr --update` merges the latest `main` into the PR and
+  gates and merges that exact head in one step; only its own update push skips the pre-push
+  `gate test` (still running `gate fast`). Criteria D1-D9.
+- **O2: (a)**, no shared dependency cache.
+- **O3: keep** the full git-env-isolation rerun (B6 runs it in the pool).
+
+The options as presented to the owner, for the record:
+
 - **O1. The duplicate run.** The lead's final push (after merging `main` in) runs `gate test` in its
   worktree; `merge-pr` then runs a cold `gate full` on the same head. After this slice the first
   costs about 5 min. A pass-stamp hit already skips it when the tested tree is pushed unchanged.
@@ -238,6 +313,7 @@ n/a
   dynamic rerun. Once B6 runs the reruns in parallel this saves CPU, not much wall time, and weakens
   A14 from "proved for every test" to "checked by pattern". Lead's recommendation: keep the full
   rerun.
+## Out of scope
 - Linker changes, sccache, wasmtime `parallel-compilation`, nextest thread re-tuning, reusing
   compiled modules in `tests::dispatch`, the slow `source_gate` nesting test (10 s, a binary search
   would do): candidates for a later slice if A1-A3 are missed.
@@ -260,6 +336,8 @@ plus merge (A1 and A2 are set per run instead, since slot waits make an end-to-e
 unguaranteeable).
 
 ## Spec review
+D1-D9, the owner decisions and the security reviewer were added after the spec review, at the
+owner's direction (manager, 2026-11-23); the code review round covers them.
 `reviewer-spec` on `cb369a5dcf5e123b8177eaf99660f47d00157a76`:
 https://github.com/ofeksp/reasoning-cache/pull/113#issuecomment-7097453699 (0 blocker, 4 major,
 8 minor; the measurement table checked consistent). Changed: B5 no longer replaces the
