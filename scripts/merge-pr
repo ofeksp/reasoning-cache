@@ -5,10 +5,11 @@
 # updates the local checkout. Running it is the manager's approval; it decides nothing by itself.
 #
 # Usage: scripts/merge-pr <n> <full-40-char-head-sha>
-#   GATE_PR_TARGET_DIR=<dir>  cargo target dir for the gate (default: a persistent one under
-#                             ~/.cache, so the gate builds incrementally; the source is still a
-#                             clean checkout of the exact head). Concurrent merge-pr runs take
-#                             turns on it (gate-pr's target lock), so each tests its own head.
+#   GATE_PR_TARGET_DIR=<dir>  share a warm cargo target dir across merge gates (concurrent runs
+#                             take turns on it via gate-pr's target lock). Default: unset, so the
+#                             gate builds cold in the throwaway worktree's own target/ and no build
+#                             output of another PR can leak into the result (owner, 2026-11-23:
+#                             a cold merge gate took ~21 min vs 13-28 min warm, and saves ~25 GB).
 # After a successful merge it runs `scripts/clean-targets --after-merge <n> <sha>` (slice
 # tooling/02, B1): deletes the target/ of every linked worktree whose HEAD is <sha> (on any local
 # branch or detached; this one included) and the PR's review copies, skipping anything in use. A
@@ -52,7 +53,6 @@ fi
 
 # shellcheck source=lib/gate-lib.sh
 . "$repo/scripts/lib/gate-lib.sh"
-export GATE_PR_TARGET_DIR="${GATE_PR_TARGET_DIR:-$(gate_cache_home)/reasoning-cache/gate-pr-target}"
 echo "merge-pr: running gate $level on PR #$n head $sha before merging"
 status=0
 "$repo/scripts/gate-pr" "$n" "$level" "$sha" || status=$?

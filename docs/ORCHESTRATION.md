@@ -123,7 +123,8 @@ to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; i
   `CARGO_BUILD_TARGET_DIR`, else `target`, or its nearest existing parent) has less than
   `GATE_MIN_FREE_GB` (default 30) free, naming what to delete (finished worktrees' `target/`, the
   gate-pr target). If `df` fails, it warns and builds.
-- **gate-pr target lock.** With `GATE_PR_TARGET_DIR` (always set by `merge-pr`), `gate-pr` holds
+- **gate-pr target lock.** With `GATE_PR_TARGET_DIR` (opt-in; `merge-pr` leaves it unset, so merge gates build cold: owner,
+  2026-11-23), `gate-pr` holds
   the lock `<dir>.lock` (`<dir>` resolved to its physical path, which is also where the gate
   builds, cargo's build dir included, so a symlinked or trailing-slash alias is the same lock)
   from before the head is checked out (cargo decides freshness by mtime, so sources checked out
