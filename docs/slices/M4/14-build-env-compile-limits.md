@@ -36,7 +36,8 @@ D40 are this project's).
   every case the version probes (`rustc -vV`,
   `cargo -V`) are not run for a sysroot whose symlinked subtree holds a group- or
   world-writable file. A symlink cycle terminates (no unbounded recursion).
-- [ ] A2. A file symlink keeps today's behaviour (checked at its target).
+- [ ] A2. ~~A file symlink keeps today's behaviour (checked at its target).~~ Amended after
+  round 1 (Codex M3, security L1): every symlink in the sysroot tree is refused, D55 (a).
 
 **B. Failed builds and the target size cap (M3-triage M9).**
 - [ ] B1. With `target_per_source = false`, a build that fails (builder error or timeout) after
