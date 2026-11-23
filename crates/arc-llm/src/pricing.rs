@@ -500,13 +500,35 @@ impl PriceTable {
     /// `fallback_multiplier` and flagged, which stops the run after that one call, so the
     /// overshoot is bounded to one call.
     pub fn max_cost(&self, request: &MessagesRequest) -> Result<MicroUsd, PricingError> {
+        self.max_cost_counted(request).1
+    }
+
+    /// [`Self::max_cost`] and the byte count it priced, from one serialisation: the count is
+    /// [`json_len`] of `request` (`None` if it does not serialise), taken whatever the pricing
+    /// outcome, so a caller that also caps the request's bytes checks the bytes it is charged
+    /// for (D52 e).
+    pub fn max_cost_counted(
+        &self,
+        request: &MessagesRequest,
+    ) -> (Option<u64>, Result<MicroUsd, PricingError>) {
+        let bytes = json_len(request);
+        let count = bytes.as_ref().ok().copied();
+        (count, self.bound(request, bytes))
+    }
+
+    /// [`Self::max_cost`] of `request`, whose serialised length is `bytes`. An unknown model
+    /// is reported before a serialisation error.
+    fn bound(
+        &self,
+        request: &MessagesRequest,
+        bytes: Result<u64, serde_json::Error>,
+    ) -> Result<MicroUsd, PricingError> {
         let fallbacks = request.fallbacks.iter().flatten().map(|f| f.model.as_str());
         let models = std::iter::once(request.model.as_str())
             .chain(fallbacks)
             .map(|m| self.model(m))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut bytes = ByteCount(0);
-        serde_json::to_writer(&mut bytes, request).map_err(PricingError::Serialize)?;
+        let bytes = bytes.map_err(PricingError::Serialize)?;
         let output = u64::from(request.max_tokens.get());
         let opaque = request
             .messages
@@ -518,7 +540,7 @@ impl PriceTable {
         let prompt = u64::try_from(opaque)
             .unwrap_or(u64::MAX)
             .saturating_mul(per_opaque)
-            .saturating_add(bytes.0);
+            .saturating_add(bytes);
         Ok(models
             .into_iter()
             .map(|m| {
@@ -582,6 +604,14 @@ fn push_unique(list: &mut Vec<String>, item: String) {
     if !list.contains(&item) {
         list.push(item);
     }
+}
+
+/// The length of `value` serialised as JSON, `serde_json::to_vec(value)?.len()`, counted
+/// without keeping the bytes (saturating at `u64::MAX`).
+pub fn json_len(value: &(impl serde::Serialize + ?Sized)) -> Result<u64, serde_json::Error> {
+    let mut bytes = ByteCount(0);
+    serde_json::to_writer(&mut bytes, value)?;
+    Ok(bytes.0)
 }
 
 /// Counts serialised bytes without keeping them.

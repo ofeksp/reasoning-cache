@@ -19,7 +19,7 @@ pub use budget::{BudgetConfig, BudgetError, BudgetGuard, RunReport};
 pub use client::{LlmClient, LlmError, SetupError, StopReason};
 pub use config::{ConfigError, RoleConfig, RoleConfigs};
 pub use fake::FakeTransport;
-pub use pricing::{CallCost, MicroUsd, PriceTable, PricingError};
+pub use pricing::{CallCost, MicroUsd, PriceTable, PricingError, json_len};
 pub use replay::{RecordingTransport, ReplayTransport};
 pub use transport::{Transport, TransportError};
 
