@@ -522,3 +522,6 @@ impl EntryPoints {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod pure_tests;
