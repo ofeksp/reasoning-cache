@@ -12,9 +12,7 @@ use std::sync::Arc;
 
 use arc_core::{Context, ContextConfig, Outputs, Value};
 use arc_embed::FakeEmbedder;
-use arc_host::{
-    BuildOptions, CacheModule, ExecError, Executor, FunctionRegistry, HostConfig, build_guest,
-};
+use arc_host::{BuildOptions, CacheModule, ExecError, Executor, HostConfig, build_guest};
 use serde_json::json;
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
@@ -54,7 +52,7 @@ fn refused_load_does_not_copy_the_value() {
     let exec = Executor::new(&config).unwrap();
     let embedder = Arc::new(FakeEmbedder::new(256).unwrap());
     let script = module(&exec, "script");
-    let registry = Arc::new(FunctionRegistry::new(embedder.clone(), &config).unwrap());
+    let registry = Arc::new(config.function_registry(embedder.clone()).unwrap());
     let mut ctx = Context::new(embedder, ContextConfig::default()).unwrap();
     ctx.store("enormous blob payload", Value::String("x".repeat(BIG)))
         .unwrap();

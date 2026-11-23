@@ -25,8 +25,8 @@ use super::invoke::{DIM, module, outputs};
 use super::private_tempdir;
 use crate::llm::map_error;
 use crate::{
-    CALL_GRACE, CallMeter, Executor, FunctionRegistry, HostConfig, LlmPrimitives,
-    LlmPrimitivesConfig, LlmPrimitivesError, MeterTicket, PrimitiveError, Primitives,
+    CALL_GRACE, CallMeter, Executor, HostConfig, LlmPrimitives, LlmPrimitivesConfig,
+    LlmPrimitivesError, MeterTicket, PrimitiveError, Primitives,
 };
 
 const HAIKU: &str = "claude-haiku-5-5";
@@ -403,7 +403,7 @@ fn llm_paid_reply_goes_through_the_guard() {
 fn run_guest(prims: LlmPrimitives, ops: &Value) -> Value {
     let exec = Executor::with_primitives(&HostConfig::default(), Arc::new(prims)).unwrap();
     let embedder = Arc::new(FakeEmbedder::new(DIM).unwrap());
-    let registry = Arc::new(FunctionRegistry::new(embedder.clone(), exec.config()).unwrap());
+    let registry = Arc::new(exec.config().function_registry(embedder.clone()).unwrap());
     let mut ctx = Context::new(embedder, ContextConfig::default()).unwrap();
     let module = module(&exec, "use-primitives");
     let payload = outputs(&[("the script", ops.clone())]);

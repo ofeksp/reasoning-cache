@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Facts a manager needs at the start of a session or after a compaction, in one command
+# (docs/ORCHESTRATION.md, Manager; the /manager skill runs it first). It only gathers facts and
+# changes nothing: manager leases, open PRs against the lead assignments recorded in
+# docs/handoffs/manager.md, proposals waiting for triage (docs/proposals/), the next free decision
+# number, gate slot holders, load and free disk.
+#
+# Usage: scripts/manager-status [--track <t>]
+#   --track <t>  the track whose lease this session should hold (default `main`)
+#
+# Lead assignments are the `<label>=pr:<n>[@<epoch>]` / `<label>=branch:<b>[@<epoch>]` tokens in
+# the "Active lead assignments" paragraph of docs/handoffs/manager.md (the arguments for
+# scripts/watch-leads). Lines marked `check:` need a look: an assignment whose PR is no longer
+# open, or an open PR no assignment covers.
+#
+# Exit codes: 0 printed (with or without `check:` lines); 1 gh could not list PRs; 64 usage.
+# Test knobs: MANAGER_STATUS_HANDOFF (handoff file), MANAGER_STATUS_PROPOSALS (proposals dir),
+# MANAGER_STATUS_NEXT_DECISION (command run instead of scripts/next-decision, which fetches and
+# calls gh).
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+usage() { sed -n '7,8p' "$0" >&2; exit 64; }
+track=main
+while (($#)); do
+  case "$1" in
+    --track) track="${2:-}"; shift 2 || usage ;;
+    *) usage ;;
+  esac
+done
+[[ "$track" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || usage
+
+root="$(git rev-parse --show-toplevel)"
+handoff="${MANAGER_STATUS_HANDOFF:-$root/docs/handoffs/manager.md}"
+proposals="${MANAGER_STATUS_PROPOSALS:-$root/docs/proposals}"
+base="${XDG_CACHE_HOME:-}"
+[[ "$base" == /* ]] || base="$HOME/.cache"
+
+echo "== manager status $(date '+%Y-%m-%d %H:%M')"
+
+echo "-- manager leases"
+"$here/manager-lease" status | sed 's/^/   /'
+if [[ -n "${CLAUDE_CODE_SESSION_ID:-}" ]]; then
+  rc=0; line="$("$here/manager-lease" check --track "$track" 2>&1)" || rc=$?
+  if ((rc == 0)); then echo "   this session holds track $track"
+  else echo "check: ${line#manager-lease: }"; fi
+fi
+
+echo "-- open PRs"
+prs="$(gh pr list --state open --limit 100 --json number,headRefName,headRefOid,title \
+  --jq '.[] | "\(.number)\t\(.headRefOid[0:10])\t\(.headRefName)\t\(.title[0:70])"')" ||
+  { echo "manager-status: gh could not list open PRs" >&2; exit 1; }
+open_nums=() open_branches=()
+if [[ -z "$prs" ]]; then echo "   none"
+else
+  while IFS=$'\t' read -r n sha branch title; do
+    open_nums+=("$n") open_branches+=("$branch")
+    printf '   #%s %s %s: %s\n' "$n" "$sha" "$branch" "$title"
+  done <<<"$prs"
+fi
+
+echo "-- lead assignments ($handoff)"
+assign=""
+if [[ -f "$handoff" ]]; then
+  assign="$(awk '/Active lead assignments/ { on = 1 } on && /^[[:space:]]*$/ { exit } on' "$handoff" |
+    grep -oE '[A-Za-z0-9._-]+=(pr:[0-9]+|branch:[A-Za-z0-9._/-]+)(@[0-9]+)?' || true)"
+else
+  echo "check: $handoff not found"
+fi
+assigned_prs=() assigned_branches=()
+if [[ -z "$assign" ]]; then echo "   none recorded"
+else
+  while read -r a; do
+    target="${a#*=}"; target="${target%@*}"
+    note=""
+    if [[ "$target" == pr:* ]]; then
+      n="${target#pr:}"; assigned_prs+=("$n")
+      is_open=""; for o in ${open_nums[@]+"${open_nums[@]}"}; do [[ "$o" == "$n" ]] && is_open=1; done
+      [[ -n "$is_open" ]] || note=" <- PR not open (merged or closed): remove the assignment"
+    else
+      assigned_branches+=("${target#branch:}")
+    fi
+    if [[ -n "$note" ]]; then echo "check: $a$note"; else echo "   $a"; fi
+  done <<<"$assign"
+  echo "   watch-leads args: $(tr '\n' ' ' <<<"$assign")"
+fi
+for i in ${open_nums[@]+"${!open_nums[@]}"}; do
+  o="${open_nums[$i]}" covered=""
+  for n in ${assigned_prs[@]+"${assigned_prs[@]}"}; do [[ "$n" == "$o" ]] && covered=1; done
+  for b in ${assigned_branches[@]+"${assigned_branches[@]}"}; do [[ "$b" == "${open_branches[$i]}" ]] && covered=1; done
+  [[ -n "$covered" ]] || echo "check: open PR #$o has no lead assignment (another session's, or a lost lead?)"
+done
+
+echo "-- proposals ($proposals)"
+any=""
+for f in "$proposals"/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-*.md; do
+  [[ -e "$f" ]] || continue
+  status="$(sed -n 's/^\*\*Status:\*\* *//p' "$f" | head -n 1)"
+  case "$status" in
+    proposed*) echo "check: proposal $(basename "$f") awaits triage"; any=1 ;;
+    needs-user*) echo "   $(basename "$f"): $status"; any=1 ;;
+    accepted* | declined* | done*) ;;
+    *) echo "check: proposal $(basename "$f") has no valid **Status:** line"; any=1 ;;
+  esac
+done
+[[ -n "$any" ]] || echo "   none open"
+
+echo "-- decisions"
+nd="${MANAGER_STATUS_NEXT_DECISION:-$here/next-decision}"
+if out="$("$nd" 2>&1)"; then sed 's/^/   /' <<<"$out"
+else echo "check: next-decision failed: $(tail -n 1 <<<"$out")"; fi
+
+echo "-- gate slots"
+slots="$base/reasoning-cache/gate-slots"
+any=""
+for f in "$slots"/slot-*; do
+  [[ -e "$f" ]] || continue
+  rec="$(head -n 1 "$f" 2>/dev/null || true)"
+  [[ -n "$rec" ]] || continue
+  pid="$(sed -n 's/.*pid=\([0-9][0-9]*\).*/\1/p' <<<"$rec")"
+  if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then echo "   $(basename "$f"): busy: $rec"; any=1; fi
+done
+[[ -n "$any" ]] || echo "   all free"
+
+echo "-- machine"
+echo "   load: $(sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | sed 's/^ *//; s/ *$//' ||
+  cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || echo unknown) on $(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo '?') cpus"
+echo "   free disk: $(df -Ph "$root" | awk 'NR == 2 { print $4 }') on $root's filesystem (gates need ${GATE_MIN_FREE_GB:-30} GB)"

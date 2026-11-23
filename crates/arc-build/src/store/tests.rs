@@ -16,7 +16,7 @@
 
 use arc_core::Outputs;
 use arc_embed::{EmbedError, Embedding, FakeEmbedder};
-use arc_host::{FunctionBuildConfig, HostConfig};
+use arc_host::{FunctionBuildConfig, FunctionRegistry, HostConfig};
 use arc_llm::{FakeTransport, RoleConfigs};
 use serde_json::{Value, json};
 

@@ -12,9 +12,7 @@ use std::sync::Arc;
 
 use arc_core::{Context, ContextConfig, Outputs, Value};
 use arc_embed::FakeEmbedder;
-use arc_host::{
-    BuildOptions, CacheModule, ExecError, Executor, FunctionRegistry, HostConfig, build_guest,
-};
+use arc_host::{BuildOptions, CacheModule, ExecError, Executor, HostConfig, build_guest};
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
 #[global_allocator]
@@ -53,7 +51,7 @@ fn refused_entry_payload_is_not_serialised_whole() {
     let exec = Executor::new(&config).unwrap();
     let embedder = Arc::new(FakeEmbedder::new(64).unwrap());
     let echo = module(&exec, "echo");
-    let registry = Arc::new(FunctionRegistry::new(embedder.clone(), &config).unwrap());
+    let registry = Arc::new(config.function_registry(embedder.clone()).unwrap());
     let mut ctx = Context::new(embedder, ContextConfig::default()).unwrap();
     // Warm-up: links the component.
     exec.invoke(&mut ctx, &registry, &echo, &Outputs::new())

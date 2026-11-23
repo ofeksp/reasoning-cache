@@ -26,7 +26,7 @@ pub const MAX_EMBED_BATCH: usize = 64;
 /// let e = FakeEmbedder::new(256)?;
 /// let mut payload = Outputs::new();
 /// payload.insert("the width of the rectangle".into(), Value::from(3));
-/// let mut layer = Layer::from_map(&e, &payload)?;
+/// let mut layer = Layer::from_map(&e, payload)?;
 /// layer.store(&e, "the area of the rectangle", Value::from(12))?;
 ///
 /// let hit = layer.load(&e.embed_one("rectangle area")?, 0.5)?.expect("a match");
@@ -35,10 +35,9 @@ pub const MAX_EMBED_BATCH: usize = 64;
 /// ```
 #[derive(Clone)]
 pub struct Layer {
-    /// One index row per entry, in the same order (`Hit::position` = entry index;
-    /// entries are removed only by [`Layer::retain`], which removes the rows too).
-    index: FlatIndex<()>,
-    entries: Vec<Entry>,
+    /// Each entry lives in its own index row, beside its description's embedding, in
+    /// insertion order.
+    index: FlatIndex<Entry>,
 }
 
 /// Prints only the shape: values and embeddings may be large or sensitive.
@@ -51,6 +50,8 @@ impl std::fmt::Debug for Layer {
     }
 }
 
+/// Private, so only `Layer` reaches its row through [`FlatIndex::keys_mut`], and it changes
+/// only `value` there: `description` always matches its row's embedding.
 #[derive(Debug, Clone)]
 struct Entry {
     description: String,
@@ -73,7 +74,6 @@ impl Layer {
     pub fn new(dim: usize) -> Self {
         Self {
             index: FlatIndex::new(dim),
-            entries: Vec::new(),
         }
     }
 
@@ -81,7 +81,8 @@ impl Layer {
     /// from its payload (§2.1; D11). Also lets a returned output dict be searched
     /// with [`Layer::load`], as in the paper's Figure 2.
     ///
-    /// The layer takes the embedder's dimension. The keys are embedded in batched
+    /// The layer takes the embedder's dimension and `map`'s keys and values, moved, not
+    /// copied (a caller that keeps its map passes a clone). The keys are embedded in batched
     /// [`Embedder::embed`] calls of at most [`MAX_EMBED_BATCH`] texts each (none for an
     /// empty map; D51), and entries are inserted in `map`'s iteration order (see
     /// [`Outputs`]). Atomic: if any batch fails, no layer is returned.
@@ -90,20 +91,20 @@ impl Layer {
     /// [`ContextError::Embed`] if the embedder reports dimension 0 (checked before
     /// embedding), fails, returns the wrong number of embeddings, or returns
     /// embeddings of a dimension other than the one it reports.
-    pub fn from_map(embedder: &dyn Embedder, map: &Outputs) -> Result<Self, ContextError> {
+    pub fn from_map(embedder: &dyn Embedder, map: Outputs) -> Result<Self, ContextError> {
         let mut layer = Self::new(embedder.dim());
-        if map.is_empty() {
-            return Ok(layer);
-        }
         // A 0-dim layer accepts no entries; fail before a (possibly paid) call.
-        if layer.dim() == 0 {
+        if layer.dim() == 0 && !map.is_empty() {
             return Err(EmbedError::InvalidDimension(0).into());
         }
-        let entries: Vec<(&String, &Value)> = map.iter().collect();
-        layer.entries.reserve(map.len());
+        let mut entries = map.into_iter();
         // Each batch is checked and inserted before the next is requested, so a bad batch
         // costs no further embedder call.
-        for chunk in entries.chunks(MAX_EMBED_BATCH) {
+        loop {
+            let chunk: Vec<(String, Value)> = entries.by_ref().take(MAX_EMBED_BATCH).collect();
+            if chunk.is_empty() {
+                return Ok(layer);
+            }
             let keys: Vec<&str> = chunk.iter().map(|(k, _)| k.as_str()).collect();
             let batch = embedder.embed(&keys)?;
             if batch.len() != chunk.len() {
@@ -113,15 +114,12 @@ impl Layer {
                 }
                 .into());
             }
-            for (&(description, value), embedding) in chunk.iter().zip(batch) {
-                layer.index.insert((), embedding)?;
-                layer.entries.push(Entry {
-                    description: description.clone(),
-                    value: value.clone(),
-                });
+            for ((description, value), embedding) in chunk.into_iter().zip(batch) {
+                layer
+                    .index
+                    .insert(Entry { description, value }, embedding)?;
             }
         }
-        Ok(layer)
     }
 
     /// Stores `value` under `description` (§2.1 `store`; D11).
@@ -148,29 +146,18 @@ impl Layer {
             }
             .into());
         }
-        if let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|e| e.description == description)
-        {
+        if let Some(entry) = self.index.keys_mut().find(|e| e.description == description) {
             entry.value = value;
             return Ok(());
         }
         let embedding = embedder.embed_one(description)?;
-        self.index.insert((), embedding)?;
-        self.entries.push(Entry {
-            description: description.to_owned(),
-            value,
-        });
-        Ok(())
+        let description = description.to_owned();
+        Ok(self.index.insert(Entry { description, value }, embedding)?)
     }
 
     /// The value stored under exactly `description`, without similarity search.
     pub fn get_exact(&self, description: &str) -> Option<&Value> {
-        self.entries
-            .iter()
-            .find(|e| e.description == description)
-            .map(|e| &e.value)
+        self.iter().find(|(d, _)| *d == description).map(|(_, v)| v)
     }
 
     /// The entry whose description is most similar to `query` (§2.1 `load` within one
@@ -183,30 +170,20 @@ impl Layer {
     ///
     /// # Errors
     /// [`ContextError::Embed`] with [`EmbedError::DimensionMismatch`] if
-    /// `query.dim() != self.dim()`, even when the layer is empty;
-    /// [`ContextError::Internal`] if the index and entries are out of sync (a bug).
+    /// `query.dim() != self.dim()`, even when the layer is empty.
     pub fn load(
         &self,
         query: &Embedding,
         min_score: f32,
     ) -> Result<Option<LoadHit<'_>>, ContextError> {
-        let Some(hit) = self.index.best(query)? else {
-            return Ok(None);
-        };
-        if !crate::score::meets_threshold(hit.score, min_score) {
-            return Ok(None);
-        }
-        let entry = self
-            .entries
-            .get(hit.position)
-            .ok_or(ContextError::Internal(
-                "layer index and entries out of sync",
-            ))?;
-        Ok(Some(LoadHit {
-            description: &entry.description,
-            value: &entry.value,
-            score: hit.score,
-        }))
+        let hit = self.index.best(query)?;
+        Ok(hit
+            .filter(|hit| crate::score::meets_threshold(hit.score, min_score))
+            .map(|hit| LoadHit {
+                description: &hit.key.description,
+                value: &hit.key.value,
+                score: hit.score,
+            }))
     }
 
     /// The embedding dimension this layer accepts.
@@ -216,44 +193,37 @@ impl Layer {
 
     /// The number of entries.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.index.len()
     }
 
     /// Whether the layer has no entries.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.index.is_empty()
     }
 
     /// `(description, value)` pairs in insertion order.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&str, &Value)> {
-        self.entries
+        self.index
             .iter()
-            .map(|e| (e.description.as_str(), &e.value))
+            .map(|(e, _)| (e.description.as_str(), &e.value))
     }
 
     /// Keeps only the entries whose description satisfies `keep`, in their order, with
-    /// their embeddings (no embedder call). `keep` is called once per entry, in order.
+    /// their embeddings (no embedder call). `keep` is called once per entry, in order;
+    /// a panic in `keep` may leave the layer partly filtered.
     ///
     /// The host uses it to cut a popped callee layer down to its written set before
     /// returning it as outputs (D27), so the caller can `load` from them without
     /// re-embedding (§2.1, Figure 2).
     pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
-        let mask: Vec<bool> = self.entries.iter().map(|e| keep(&e.description)).collect();
-        // Index rows and entries are in the same order, and `Vec::retain` visits each
-        // element once, in order, so the mask lines up with both.
-        let mut rows = mask.iter();
-        self.index
-            .remove_where(|()| !rows.next().copied().unwrap_or(false));
-        let mut entries = mask.iter();
-        self.entries
-            .retain(|_| entries.next().copied().unwrap_or(false));
+        self.index.remove_where(|e| !keep(&e.description));
     }
 
     /// Consumes the layer and returns its entries as an output dict (§2.1), e.g. the
     /// callee's outputs when its layer is popped (D11).
     pub fn into_outputs(self) -> Outputs {
-        self.entries
-            .into_iter()
+        self.index
+            .into_keys()
             .map(|e| (e.description, e.value))
             .collect()
     }
@@ -326,7 +296,7 @@ mod tests {
             ("whether the basket is full", json!(true)),
         ]);
 
-        let layer = Layer::from_map(&e, &map).unwrap();
+        let layer = Layer::from_map(&e, map.clone()).unwrap();
 
         assert_eq!(e.calls(), 1, "all keys must be embedded in one batch");
         assert_eq!(layer.len(), map.len());
@@ -345,11 +315,32 @@ mod tests {
         }
 
         // An empty map gives an empty layer of the embedder's dimension, no call.
-        let empty = Layer::from_map(&e, &Outputs::new()).unwrap();
+        let empty = Layer::from_map(&e, Outputs::new()).unwrap();
         assert!(empty.is_empty());
         assert_eq!(empty.len(), 0);
         assert_eq!(empty.dim(), DIM);
         assert_eq!(e.calls(), 1);
+    }
+
+    #[test]
+    fn from_map_moves_values() {
+        let big = "x".repeat(4096);
+        let key = "a long description of the payload input".to_owned();
+        let (value_ptr, key_ptr) = (big.as_ptr(), key.as_ptr());
+        let mut map = Outputs::new();
+        map.insert(key, Value::String(big));
+        let layer = Layer::from_map(&fake(), map).unwrap();
+        let (description, value) = layer.iter().next().unwrap();
+        assert!(std::ptr::eq(description.as_ptr(), key_ptr), "key copied");
+        let Value::String(s) = value else {
+            panic!("not a string: {value:?}")
+        };
+        assert!(std::ptr::eq(s.as_ptr(), value_ptr), "value copied");
+        // And out again without a copy.
+        let out = layer.into_outputs();
+        let (k, v) = out.iter().next().unwrap();
+        assert!(std::ptr::eq(k.as_ptr(), key_ptr));
+        assert!(matches!(v, Value::String(s) if std::ptr::eq(s.as_ptr(), value_ptr)));
     }
 
     #[test]
@@ -360,6 +351,8 @@ mod tests {
         layer.store(&e, "the side length", json!(2)).unwrap();
         layer.store(&e, "the number of apples", json!(7)).unwrap();
         assert_eq!(e.calls(), 2);
+        let q = e.inner.embed_one("the side length").unwrap();
+        let score = layer.load(&q, 0.9).unwrap().unwrap().score;
 
         layer.store(&e, "the side length", json!(5)).unwrap();
 
@@ -372,8 +365,12 @@ mod tests {
         );
         assert_eq!(layer.get_exact("the side length"), Some(&json!(5)));
         assert_eq!(layer.get_exact("the number of apples"), Some(&json!(7)));
-        let q = e.inner.embed_one("the side length").unwrap();
-        assert_eq!(layer.load(&q, 0.9).unwrap().unwrap().value, &json!(5));
+        // The description and its embedding are untouched: the same hit, same score.
+        let hit = layer.load(&q, 0.9).unwrap().unwrap();
+        assert_eq!(
+            (hit.description, hit.value, hit.score.to_bits()),
+            ("the side length", &json!(5), score.to_bits())
+        );
 
         // Exact means exact: a case variant is a new entry.
         layer.store(&e, "The side length", json!(9)).unwrap();
@@ -392,7 +389,7 @@ mod tests {
             ("the area of the rectangle", json!(20)),
             ("the length of the side", json!(4)),
         ]);
-        let layer = Layer::from_map(&e, &map).unwrap();
+        let layer = Layer::from_map(&e, map).unwrap();
         let q = e.embed_one("rectangle area").unwrap();
         let expected = q
             .dot(&e.embed_one("the area of the rectangle").unwrap())
@@ -539,7 +536,7 @@ mod tests {
             }
         }
         let map = outputs(&[("a", json!(1)), ("b", json!(2))]);
-        let err = Layer::from_map(&Short(fake()), &map).unwrap_err();
+        let err = Layer::from_map(&Short(fake()), map).unwrap_err();
         assert!(matches!(
             err,
             ContextError::Embed(EmbedError::BadOutputCount {
@@ -684,7 +681,7 @@ mod tests {
             inner: CountingEmbedder::new(32),
         };
         let map = outputs(&[("a", json!(1)), ("b", json!(2))]);
-        let err = Layer::from_map(&liar, &map).unwrap_err();
+        let err = Layer::from_map(&liar, map).unwrap_err();
         assert!(matches!(
             err,
             ContextError::Embed(EmbedError::DimensionMismatch {
@@ -711,7 +708,7 @@ mod tests {
             claimed: 0,
             inner: CountingEmbedder::new(32),
         };
-        let err = Layer::from_map(&liar, &outputs(&[("a", json!(1))])).unwrap_err();
+        let err = Layer::from_map(&liar, outputs(&[("a", json!(1))])).unwrap_err();
         assert!(matches!(
             err,
             ContextError::Embed(EmbedError::InvalidDimension(0))
@@ -741,10 +738,10 @@ mod tests {
             ("nested data", json!({"k": [1, null, "s"]})),
             ("nothing", Value::Null),
         ]);
-        let layer = Layer::from_map(&e, &map).unwrap();
+        let layer = Layer::from_map(&e, map.clone()).unwrap();
         assert_eq!(layer.into_outputs(), map);
 
-        let mut layer = Layer::from_map(&e, &map).unwrap();
+        let mut layer = Layer::from_map(&e, map.clone()).unwrap();
         layer.store(&e, "the answer", json!(43)).unwrap();
         layer.store(&e, "a new output", json!("new")).unwrap();
         let mut want = map.clone();
@@ -763,7 +760,7 @@ mod tests {
             ("the height of the rectangle", json!(4)),
             ("a list of apple colours", json!(["red"])),
         ]);
-        let mut layer = Layer::from_map(&e, &map).unwrap();
+        let mut layer = Layer::from_map(&e, map).unwrap();
         layer
             .store(&e, "the area of the rectangle", json!(12))
             .unwrap();
@@ -858,7 +855,7 @@ mod tests {
             .map(|i| (format!("payloadkey{i}"), json!(i)))
             .collect();
         let limited = BatchLimited::new(None);
-        let layer = Layer::from_map(&limited, &map).unwrap();
+        let layer = Layer::from_map(&limited, map.clone()).unwrap();
         assert_eq!(limited.calls.load(Ordering::SeqCst), 4);
         // The same layer as one batch: same order, and row by row the embedding one direct
         // `embed` call over all keys gives.
@@ -867,7 +864,7 @@ mod tests {
         assert_eq!(got, want);
         let keys: Vec<&str> = map.keys().map(String::as_str).collect();
         let direct = fake().embed(&keys).unwrap();
-        let rows: Vec<&Embedding> = layer.index.iter().map(|((), e)| e).collect();
+        let rows: Vec<&Embedding> = layer.index.iter().map(|(_, e)| e).collect();
         assert_eq!(rows.len(), direct.len());
         for (i, (row, want)) in rows.iter().zip(&direct).enumerate() {
             assert_eq!(*row, want, "row {i}");
@@ -875,7 +872,7 @@ mod tests {
         // Atomic: a failing chunk (the third) gives no layer, and no later chunk is embedded.
         let failing = BatchLimited::new(Some(3));
         assert!(matches!(
-            Layer::from_map(&failing, &map),
+            Layer::from_map(&failing, map),
             Err(ContextError::Embed(_))
         ));
         assert_eq!(failing.calls.load(Ordering::SeqCst), 3);
@@ -892,7 +889,7 @@ mod tests {
             .map(|i| (format!("key{i}"), json!(i)))
             .collect();
         assert!(matches!(
-            Layer::from_map(&lying, &map),
+            Layer::from_map(&lying, map),
             Err(ContextError::Embed(_))
         ));
         assert_eq!(lying.inner.calls(), 1);
@@ -908,7 +905,7 @@ mod tests {
             crate::ContextConfig::default(),
         )
         .unwrap();
-        assert!(ctx.enter(&map).is_err());
+        assert!(ctx.enter(map).is_err());
         assert_eq!(ctx.depth(), 1);
     }
 }
