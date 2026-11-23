@@ -38,10 +38,16 @@ n/a (infrastructure; D50 b, d).
   ends inside** (a kept `Decode` body is truncated, often mid-string; valid escapes in that
   prefix decoded). Non-string members are ignored. Repeated members follow the reader: the last
   `type` member of an element decides its type, and its last `text` (resp. `thinking`) member is
-  the one it contributes (the reader decodes each block through a `Value`, where the last value
+  the one it contributes, even when that last member is not a string (a `null` or other
+  non-string last member contributes nothing and drops the earlier ones, as in the reader) (the reader decodes each block through a `Value`, where the last value
   wins; adding every value instead would put a decoy string between a key's halves: security
   round 1, comment 7113076037). If the top level has more than one
   `content` member, each one's elements count, in document order.
+- The text (resp. thinking) views of all response bodies of one fixture are also concatenated
+  across bodies, in order (as the other per-field views already are), kept apart from the
+  original views' buffers.
+- An element cut off before its `type` member is read contributes nothing (excluded: the API
+  sends `type` first in every block; recorded in D50 b).
 - Text and thinking are **separate** views, not interleaved: no reader joins them (D20: `text()`
   never includes thinking), so a key split across a text and a thinking block is out of scope.
 
@@ -159,3 +165,9 @@ low; the 200-line stop rule stands.
 Amended after round 1 (security major, comment 7113076037): repeated members follow the reader
 (last wins), replacing the spec-review rule "all of them / any `type`", which let a decoy string
 split a key.
+
+Amended after round 2 (tests major / security minor, comments 7113773514, 7113622010): the
+assumption both repeated-member fixes shared is "the view follows the reader's per-block
+semantics"; round 2 found one more place it did not (a non-string last member), so the rule now
+says so explicitly. Also: rebuilt views concatenate across bodies of a fixture; a block cut
+before its `type` is a recorded exclusion. Size counts code lines (doc comments excluded).
