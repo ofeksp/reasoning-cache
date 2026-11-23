@@ -230,7 +230,7 @@ set +e
 (cd "$r" && . scripts/lib/gate-lib.sh && . scripts/lib/script-pool.sh &&
   gate_script_pool 2 "$t/deadowner-out" "$dead" <<<"$(gate_script_jobs scripts/tests/never.test.sh)") >"$t/deadowner.out" 2>&1
 rc=$?; set -e
-[[ $rc != 0 && ! -e "$MARKS/never.test.sh.pid" ]] && grep -q "gone" "$t/deadowner.out" &&
+[[ $rc != 0 && ! -e "$MARKS/never.test.sh.pid" && ! -e "$t/deadowner-out/never.test.sh.out" ]] && grep -q "gone" "$t/deadowner.out" &&
   ok "B6: with its gate dead, the pool starts no script test" || bad "B6: dead owner (exit $rc)" "$t/deadowner.out"
 
 # --- B6/B7: kill -9 of the gate: the running test's group is stopped, no new test starts -------
