@@ -12,9 +12,7 @@ use std::sync::Arc;
 
 use arc_core::{Context, ContextConfig, Outputs, Value};
 use arc_embed::FakeEmbedder;
-use arc_host::{
-    BuildOptions, CacheModule, Executor, FunctionRegistry, HostConfig, Invocation, build_guest,
-};
+use arc_host::{BuildOptions, CacheModule, Executor, HostConfig, Invocation, build_guest};
 use serde_json::json;
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
@@ -64,7 +62,7 @@ fn callee_written_set_is_not_serialised_when_the_handle_is_created() {
     let embedder = Arc::new(FakeEmbedder::new(256).unwrap());
     let flood = Arc::new(module(&exec, "host-flood"));
     let script = module(&exec, "script");
-    let mut registry = FunctionRegistry::new(embedder.clone(), &config).unwrap();
+    let mut registry = config.function_registry(embedder.clone()).unwrap();
     registry
         .register("flood the host", Arc::clone(&flood))
         .unwrap();

@@ -81,9 +81,10 @@ fn call(
     if !Engine::same(store.engine(), callee.module.component().engine()) {
         return Err(wasmtime::Error::new(Abort(ExecError::WrongEngine)));
     }
-    let frame = store.data_mut().timed(|s| enter(s, &callee))?;
+    let module = Arc::clone(&callee.module);
+    let frame = store.data_mut().timed(|s| enter(s, callee))?;
     // The callee's own time is guest time: only the host work around it is timed.
-    let ran = run(&mut store, &callee.module);
+    let ran = run(&mut store, &module);
     let exited = store.data_mut().timed(|s| exit(s, frame));
     // A broken invariant while exiting wins over the callee's outcome (as in `Executor`).
     let (scope, mut layer) = exited?;
@@ -174,13 +175,14 @@ pub(crate) fn prepare(
     }))
 }
 
-/// Pushes the callee's layer, pre-populated with the payload (§2.1; D11, D23), and its scope.
-fn enter(s: &mut HostState, callee: &Callee) -> wasmtime::Result<Frame> {
+/// Pushes the callee's layer, pre-populated with the payload moved into it (§2.1; D11, D23),
+/// and its scope.
+fn enter(s: &mut HostState, callee: Callee) -> wasmtime::Result<Frame> {
     let frame = s
         .ctx
-        .enter(&callee.payload)
+        .enter(callee.payload)
         .map_err(|e| wasmtime::Error::new(HostFault(format!("do: {e}"))))?;
-    s.push_scope(callee.description.clone(), callee.payload_bytes);
+    s.push_scope(callee.description, callee.payload_bytes);
     Ok(frame)
 }
 

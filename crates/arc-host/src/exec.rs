@@ -328,7 +328,7 @@ impl Executor {
         // store (`Store<T>` needs `T: 'static`). It has an empty root layer and is never used.
         let placeholder =
             Context::new(Arc::clone(ctx.embedder()), ctx.config()).map_err(|e| host_fault(&e))?;
-        let frame = ctx.enter(payload).map_err(|e| host_fault(&e))?;
+        let frame = ctx.enter(payload.clone()).map_err(|e| host_fault(&e))?;
         let original = std::mem::replace(ctx, placeholder);
         let mut state = HostState::new(
             original,
@@ -459,8 +459,8 @@ impl Executor {
     }
 
     /// `HostConfig::do_min_score` is the single source of truth for the `do` threshold (D13,
-    /// D29): [`FunctionRegistry::new`] takes it from the config, and the executor refuses a
-    /// registry built with another value.
+    /// D29): [`HostConfig::function_registry`] takes it from the config, and the executor
+    /// refuses a registry built with another value.
     fn check_registry(&self, registry: &FunctionRegistry) -> Result<(), ExecError> {
         // Plain `==`: `-0.0` and `0.0` are one threshold; NaN is refused by `validate`.
         #[expect(

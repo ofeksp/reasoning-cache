@@ -11,7 +11,7 @@ use arc_embed::FakeEmbedder;
 
 use super::invoke::{DIM, executor_with, module};
 use crate::engine::engine_config;
-use crate::{ExecError, FunctionRegistry, HostConfig, MEMORY_GUARD_BYTES};
+use crate::{ExecError, HostConfig, MEMORY_GUARD_BYTES};
 
 /// Virtual size of this process in KiB: on Linux `VmSize` from `/proc/self/status` (no `ps`
 /// needed, M3-triage m6), elsewhere `/bin/ps -o vsz=`. Panics if it cannot measure, so the test
@@ -56,7 +56,7 @@ fn fan_out_vsz() -> (u64, u64) {
     let config = HostConfig::default();
     let exec = executor_with(&config);
     let embedder = Arc::new(FakeEmbedder::new(DIM).unwrap());
-    let mut registry = FunctionRegistry::new(embedder.clone(), exec.config()).unwrap();
+    let mut registry = exec.config().function_registry(embedder.clone()).unwrap();
     registry
         .register("double the given number", Arc::new(module(&exec, "double")))
         .unwrap();
@@ -122,7 +122,7 @@ fn reservation_memory_cap_still_enforced() {
     config.max_memory_bytes = 4 * 1024 * 1024;
     let exec = executor_with(&config);
     let embedder = Arc::new(FakeEmbedder::new(DIM).unwrap());
-    let registry = Arc::new(FunctionRegistry::new(embedder.clone(), exec.config()).unwrap());
+    let registry = Arc::new(exec.config().function_registry(embedder.clone()).unwrap());
     let mut ctx = Context::new(embedder, ContextConfig::default()).unwrap();
     let err = exec
         .invoke(&mut ctx, &registry, &module(&exec, "grow"), &Outputs::new())

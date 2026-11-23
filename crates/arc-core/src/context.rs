@@ -69,7 +69,7 @@ pub struct Loaded {
 /// # use arc_core::{Context, ContextConfig, Outputs};
 /// # use arc_embed::FakeEmbedder;
 /// # let mut ctx = Context::new(Arc::new(FakeEmbedder::new(8).unwrap()), ContextConfig::default()).unwrap();
-/// let frame = ctx.enter(&Outputs::new()).unwrap();
+/// let frame = ctx.enter(Outputs::new()).unwrap();
 /// ctx.exit(frame).unwrap();
 /// ctx.exit(frame).unwrap(); // use of moved value
 /// ```
@@ -99,7 +99,7 @@ pub struct Frame {
 /// payload.insert("the width of the rectangle".into(), Value::from(3));
 ///
 /// // `do` as a closure ...
-/// let (width, callee) = ctx.with_payload(&payload, |ctx| {
+/// let (width, callee) = ctx.with_payload(payload.clone(), |ctx| {
 ///     let width = ctx.load_required("rectangle width")?.value;
 ///     ctx.store("the area of the rectangle", Value::from(12))?;
 ///     Ok::<_, ContextError>(width)
@@ -108,7 +108,7 @@ pub struct Frame {
 /// assert_eq!(callee.get_exact("the area of the rectangle"), Some(&Value::from(12)));
 ///
 /// // ... or as an explicit frame (async bodies, wasm host imports).
-/// let frame = ctx.enter(&payload)?;
+/// let frame = ctx.enter(payload)?;
 /// ctx.store("the area of the rectangle", Value::from(12))?;
 /// let callee = ctx.exit(frame)?;
 /// assert_eq!(callee.len(), 2);
@@ -251,16 +251,17 @@ impl Context {
         })
     }
 
-    /// Pushes a layer pre-populated with `payload` (§2.1 `do`; D11, see
-    /// [`Layer::from_map`]) and returns the [`Frame`] that exits it (D23).
+    /// Pushes a layer pre-populated with `payload`, moved into it (§2.1 `do`; D11), and
+    /// returns the [`Frame`] that exits it (D23). [`Layer::from_map`] states how the keys are
+    /// batched and why a failure leaves no layer.
     ///
     /// # Blocking
-    /// Embeds the payload keys synchronously on the CPU (D10), in one batch; async
-    /// callers should use `spawn_blocking`.
+    /// Embeds the payload keys synchronously on the CPU (D10); async callers should use
+    /// `spawn_blocking`.
     ///
     /// # Errors
     /// [`ContextError::Embed`] if embedding fails; nothing is pushed.
-    pub fn enter(&mut self, payload: &Outputs) -> Result<Frame, ContextError> {
+    pub fn enter(&mut self, payload: Outputs) -> Result<Frame, ContextError> {
         let layer_id = self.next_layer_id;
         // Checked before embedding, so an overflow never spends an embed call.
         let next_layer_id = layer_id
@@ -331,7 +332,7 @@ impl Context {
     /// frame).
     pub fn with_payload<R, E: From<ContextError>>(
         &mut self,
-        payload: &Outputs,
+        payload: Outputs,
         f: impl FnOnce(&mut Context) -> Result<R, E>,
     ) -> Result<(R, Layer), E> {
         let frame = self.enter(payload)?;
@@ -499,7 +500,7 @@ mod tests {
         let mut c = ctx();
         c.store("the area of the rectangle", json!(12)).unwrap();
         let frame = c
-            .enter(&outputs(&[(
+            .enter(outputs(&[(
                 "the area of the rectangle in square metres",
                 json!(99),
             )]))
@@ -558,9 +559,9 @@ mod tests {
         c.store("the number of apples in the basket", json!(7))
             .unwrap();
         let _f1 = c
-            .enter(&outputs(&[("the colour of the sky", json!("blue"))]))
+            .enter(outputs(&[("the colour of the sky", json!("blue"))]))
             .unwrap();
-        let _f2 = c.enter(&empty()).unwrap();
+        let _f2 = c.enter(empty()).unwrap();
         c.store("a list of prime numbers", json!([2, 3, 5]))
             .unwrap();
         assert_eq!(c.depth(), 3);
@@ -616,9 +617,9 @@ mod tests {
         ];
         let mut frames = Vec::new();
         for (i, d) in descriptions.iter().enumerate() {
-            frames.push(c.enter(&outputs(&[(d, json!(i))])).unwrap());
+            frames.push(c.enter(outputs(&[(d, json!(i))])).unwrap());
         }
-        frames.push(c.enter(&empty()).unwrap());
+        frames.push(c.enter(empty()).unwrap());
         assert_eq!(c.depth(), 7);
 
         let before = e.calls();
@@ -654,7 +655,7 @@ mod tests {
     #[test]
     fn store_goes_to_top_and_exits_with_it() {
         let mut c = ctx();
-        let frame = c.enter(&empty()).unwrap();
+        let frame = c.enter(empty()).unwrap();
         c.store("the area of the rectangle", json!(12)).unwrap();
         assert_eq!(c.top().len(), 1);
         assert!(c.load("the area of the rectangle").unwrap().is_some());
@@ -673,11 +674,11 @@ mod tests {
     fn outer_exit_truncates_live_inner_frames() {
         let mut c = ctx();
         let outer = c
-            .enter(&outputs(&[("the width of the rectangle", json!(3))]))
+            .enter(outputs(&[("the width of the rectangle", json!(3))]))
             .unwrap();
         c.store("outer result", json!("o")).unwrap();
-        let inner = c.enter(&outputs(&[("inner input", json!(1))])).unwrap();
-        let _innermost = c.enter(&empty()).unwrap();
+        let inner = c.enter(outputs(&[("inner input", json!(1))])).unwrap();
+        let _innermost = c.enter(empty()).unwrap();
         assert_eq!(c.depth(), 4);
 
         let layer = c.exit(outer).unwrap();
@@ -692,10 +693,10 @@ mod tests {
     #[test]
     fn dropped_frame_cleaned_up_by_enclosing_exit() {
         let mut c = ctx();
-        let base = c.enter(&empty()).unwrap();
+        let base = c.enter(empty()).unwrap();
         let before = c.depth();
-        let outer = c.enter(&outputs(&[("x", json!(1))])).unwrap();
-        let inner = c.enter(&outputs(&[("y", json!(2))])).unwrap();
+        let outer = c.enter(outputs(&[("x", json!(1))])).unwrap();
+        let inner = c.enter(outputs(&[("y", json!(2))])).unwrap();
         drop(inner);
         assert_eq!(c.depth(), before + 2, "dropping does not pop");
 
@@ -709,13 +710,13 @@ mod tests {
     #[test]
     fn stale_frame_at_reused_depth_is_gone() {
         let mut c = ctx();
-        let outer = c.enter(&empty()).unwrap();
-        let stale = c.enter(&outputs(&[("old", json!(0))])).unwrap();
+        let outer = c.enter(empty()).unwrap();
+        let stale = c.enter(outputs(&[("old", json!(0))])).unwrap();
         c.exit(outer).unwrap(); // removes `stale`'s layer too
 
         // New layers at the same depths as `outer` and `stale`.
-        let outer2 = c.enter(&empty()).unwrap();
-        let fresh = c.enter(&outputs(&[("new", json!(1))])).unwrap();
+        let outer2 = c.enter(empty()).unwrap();
+        let fresh = c.enter(outputs(&[("new", json!(1))])).unwrap();
         assert_eq!(c.depth(), 3);
 
         assert!(matches!(c.exit(stale), Err(ContextError::FrameGone)));
@@ -732,8 +733,8 @@ mod tests {
     fn foreign_frame_rejected() {
         let mut a = ctx();
         let mut b = ctx();
-        let fa = a.enter(&outputs(&[("a", json!(1))])).unwrap();
-        let fb = b.enter(&outputs(&[("b", json!(2))])).unwrap();
+        let fa = a.enter(outputs(&[("a", json!(1))])).unwrap();
+        let fb = b.enter(outputs(&[("b", json!(2))])).unwrap();
 
         let Err(ContextError::ForeignFrame(fa)) = b.exit(fa) else {
             panic!("expected ForeignFrame");
@@ -758,7 +759,7 @@ mod tests {
 
         // Ok: payload visible, store lands in the callee layer, depth restored.
         let (r, layer) = c
-            .with_payload(&payload, |c| -> Result<_, CalleeError> {
+            .with_payload(payload.clone(), |c| -> Result<_, CalleeError> {
                 assert_eq!(c.depth(), 2);
                 let w = c.load_required("the width of the rectangle")?;
                 assert_eq!(w.layer, 1);
@@ -780,7 +781,7 @@ mod tests {
         assert!(c.load("the width of the rectangle").unwrap().is_none());
 
         // Err: depth restored, error passed through.
-        let res = c.with_payload(&payload, |c| -> Result<(), CalleeError> {
+        let res = c.with_payload(payload.clone(), |c| -> Result<(), CalleeError> {
             c.store("partial work", json!(1))?;
             Err(CalleeError::Failed)
         });
@@ -790,11 +791,11 @@ mod tests {
 
         // Leak: f enters frames and never exits them.
         let ((), layer) = c
-            .with_payload(&payload, |c| -> Result<(), CalleeError> {
+            .with_payload(payload.clone(), |c| -> Result<(), CalleeError> {
                 c.store("the area of the rectangle", json!(12))?;
-                let _leaked = c.enter(&empty())?;
+                let _leaked = c.enter(empty())?;
                 c.store("leaked", json!(0))?;
-                drop(c.enter(&empty())?);
+                drop(c.enter(empty())?);
                 Ok(())
             })
             .unwrap();
@@ -807,8 +808,8 @@ mod tests {
         assert!(layer.get_exact("leaked").is_none());
 
         // Leak + Err.
-        let res = c.with_payload(&payload, |c| -> Result<(), CalleeError> {
-            let _leaked = c.enter(&empty())?;
+        let res = c.with_payload(payload, |c| -> Result<(), CalleeError> {
+            let _leaked = c.enter(empty())?;
             Err(CalleeError::Failed)
         });
         assert!(matches!(res, Err(CalleeError::Failed)));
@@ -822,8 +823,8 @@ mod tests {
         let payload = outputs(&[("x", json!(1))]);
 
         // f exits a captured enclosing frame, which removes with_payload's layer.
-        let outer = c.enter(&empty()).unwrap();
-        let res = c.with_payload(&payload, move |c| -> Result<(), CalleeError> {
+        let outer = c.enter(empty()).unwrap();
+        let res = c.with_payload(payload.clone(), move |c| -> Result<(), CalleeError> {
             c.exit(outer)?;
             Err(CalleeError::Failed)
         });
@@ -831,8 +832,8 @@ mod tests {
         assert_eq!(c.depth(), 1);
 
         // Same misuse with Ok: the exit error surfaces.
-        let outer = c.enter(&empty()).unwrap();
-        let res = c.with_payload(&payload, move |c| -> Result<(), CalleeError> {
+        let outer = c.enter(empty()).unwrap();
+        let res = c.with_payload(payload, move |c| -> Result<(), CalleeError> {
             c.exit(outer)?;
             Ok(())
         });
@@ -850,11 +851,11 @@ mod tests {
         let inner = outputs(&[("the width of the rectangle", json!(5))]);
 
         let ((), outer_layer) = c
-            .with_payload(&outer, |c| -> Result<(), CalleeError> {
+            .with_payload(outer, |c| -> Result<(), CalleeError> {
                 let w = c.load_required("the width of the rectangle")?;
                 assert_eq!(w.value, json!(3));
 
-                let (inner_w, inner_layer) = c.with_payload(&inner, |c| {
+                let (inner_w, inner_layer) = c.with_payload(inner, |c| {
                     assert_eq!(c.depth(), 3);
                     let w = c.load_required("the width of the rectangle")?;
                     assert_eq!(w.layer, 2);
@@ -885,11 +886,14 @@ mod tests {
         let payload = outputs(&[("x", json!(1))]);
         e.set_failing(true);
 
-        assert!(matches!(c.enter(&payload), Err(ContextError::Embed(_))));
+        assert!(matches!(
+            c.enter(payload.clone()),
+            Err(ContextError::Embed(_))
+        ));
         assert_eq!(c.depth(), 1);
 
         let mut ran = false;
-        let res = c.with_payload(&payload, |_| -> Result<(), CalleeError> {
+        let res = c.with_payload(payload, |_| -> Result<(), CalleeError> {
             ran = true;
             Ok(())
         });
@@ -905,7 +909,7 @@ mod tests {
     fn enter_rejects_wrong_dim_embeddings() {
         let e = Arc::new(LyingDimEmbedder(FakeEmbedder::new(DIM / 2).unwrap()));
         let mut c = Context::new(e, ContextConfig::default()).unwrap();
-        let err = c.enter(&outputs(&[("x", json!(1))])).unwrap_err();
+        let err = c.enter(outputs(&[("x", json!(1))])).unwrap_err();
         assert!(matches!(
             err,
             ContextError::Embed(EmbedError::DimensionMismatch { .. })
@@ -917,7 +921,7 @@ mod tests {
     fn store_embed_failure_leaves_layer_unchanged() {
         let e = TestEmbedder::new();
         let mut c = Context::new(e.clone(), ContextConfig::default()).unwrap();
-        let frame = c.enter(&outputs(&[("x", json!(1))])).unwrap();
+        let frame = c.enter(outputs(&[("x", json!(1))])).unwrap();
         e.set_failing(true);
         assert!(matches!(
             c.store("y", json!(2)),
@@ -932,13 +936,13 @@ mod tests {
     #[test]
     fn stale_frame_below_top_leaves_stack_unchanged() {
         let mut c = ctx();
-        let outer = c.enter(&empty()).unwrap();
-        let stale = c.enter(&empty()).unwrap(); // depth 3
+        let outer = c.enter(empty()).unwrap();
+        let stale = c.enter(empty()).unwrap(); // depth 3
         c.exit(outer).unwrap();
 
-        let a = c.enter(&outputs(&[("a", json!(1))])).unwrap();
-        let b = c.enter(&outputs(&[("b", json!(2))])).unwrap();
-        let d = c.enter(&outputs(&[("d", json!(3))])).unwrap();
+        let a = c.enter(outputs(&[("a", json!(1))])).unwrap();
+        let b = c.enter(outputs(&[("b", json!(2))])).unwrap();
+        let d = c.enter(outputs(&[("d", json!(3))])).unwrap();
         assert_eq!(c.depth(), 4);
 
         // `stale` points at depth 3, below the top, now held by `b`.
@@ -957,8 +961,8 @@ mod tests {
         // tells them apart.
         let mut a = ctx();
         let mut b = ctx();
-        let fa = a.enter(&empty()).unwrap(); // depth 2, layer id 0
-        let b_frames: Vec<Frame> = (0..3).map(|_| b.enter(&empty()).unwrap()).collect();
+        let fa = a.enter(empty()).unwrap(); // depth 2, layer id 0
+        let b_frames: Vec<Frame> = (0..3).map(|_| b.enter(empty()).unwrap()).collect();
         assert_eq!(b.depth(), 4);
         assert!(matches!(b.exit(fa), Err(ContextError::ForeignFrame(_))));
         assert_eq!(b.depth(), 4, "ForeignFrame must not truncate");
@@ -967,10 +971,10 @@ mod tests {
         // A layer id that matches none of B's.
         let mut a2 = ctx();
         for _ in 0..5 {
-            let f = a2.enter(&empty()).unwrap();
+            let f = a2.enter(empty()).unwrap();
             a2.exit(f).unwrap();
         }
-        let fa2 = a2.enter(&empty()).unwrap(); // depth 2, layer id 5
+        let fa2 = a2.enter(empty()).unwrap(); // depth 2, layer id 5
         assert!(matches!(b.exit(fa2), Err(ContextError::ForeignFrame(_))));
         assert_eq!(b.depth(), 4);
         assert_eq!(a2.depth(), 2);
@@ -984,15 +988,15 @@ mod tests {
     #[test]
     fn with_payload_exits_frame_when_f_panics() {
         let mut c = ctx();
-        let base = c.enter(&outputs(&[("base input", json!(0))])).unwrap();
+        let base = c.enter(outputs(&[("base input", json!(0))])).unwrap();
         let before = c.depth();
 
         let caught = std::panic::catch_unwind(AssertUnwindSafe(|| {
             c.with_payload(
-                &outputs(&[("x", json!(1))]),
+                outputs(&[("x", json!(1))]),
                 |c| -> Result<(), CalleeError> {
                     c.store("half-written", json!(1))?;
-                    let _inner = c.enter(&empty())?;
+                    let _inner = c.enter(empty())?;
                     panic!("callee panicked");
                 },
             )
@@ -1014,20 +1018,20 @@ mod tests {
         let mut c = ctx();
         let payload = outputs(&[("x", json!(1))]);
 
-        let outer = c.enter(&empty()).unwrap();
-        let res = c.with_payload(&payload, move |c| -> Result<(), CalleeError> {
+        let outer = c.enter(empty()).unwrap();
+        let res = c.with_payload(payload.clone(), move |c| -> Result<(), CalleeError> {
             c.exit(outer)?;
-            drop(c.enter(&outputs(&[("orphan one", json!(1))]))?);
+            drop(c.enter(outputs(&[("orphan one", json!(1))]))?);
             Err(CalleeError::Failed)
         });
         assert!(matches!(res, Err(CalleeError::Failed)), "hides FrameGone");
         assert_eq!(c.depth(), 2, "orphan remains");
         assert_eq!(c.top().get_exact("orphan one"), Some(&json!(1)));
 
-        let outer = c.enter(&empty()).unwrap(); // depth 3
-        let res = c.with_payload(&payload, move |c| -> Result<(), CalleeError> {
+        let outer = c.enter(empty()).unwrap(); // depth 3
+        let res = c.with_payload(payload, move |c| -> Result<(), CalleeError> {
             c.exit(outer)?;
-            drop(c.enter(&outputs(&[("orphan two", json!(2))]))?);
+            drop(c.enter(outputs(&[("orphan two", json!(2))]))?);
             Ok(())
         });
         assert!(matches!(
@@ -1077,7 +1081,7 @@ mod tests {
         let e: Arc<dyn Embedder> = Arc::new(FakeEmbedder::new(768).unwrap());
         let mut c = Context::new(Arc::clone(&e), ContextConfig::default()).unwrap();
         c.store("side length", json!(5)).unwrap();
-        let callee = c.enter(&outputs(&[("side length", json!(7))])).unwrap();
+        let callee = c.enter(outputs(&[("side length", json!(7))])).unwrap();
         // 0.49999997 against the default 0.5: the callee's own layer must win.
         let hit = c.load("length apples").unwrap().unwrap();
         assert_eq!(hit.score.to_bits(), 0x3eff_ffff, "{}", hit.score);
@@ -1118,7 +1122,7 @@ mod tests {
         let mut c = ctx();
         c.store("a secret description", json!("hunter2")).unwrap();
         let frame = c
-            .enter(&outputs(&[("another secret", json!("swordfish"))]))
+            .enter(outputs(&[("another secret", json!("swordfish"))]))
             .unwrap();
         let dbg = format!("{c:?} {frame:?}");
         assert!(!dbg.contains("hunter2"), "{dbg}");
@@ -1145,10 +1149,10 @@ mod tests {
         c.store("the area of the rectangle", json!(12)).unwrap();
         c.store("crimson apple hue", json!("red")).unwrap();
         let mid = c
-            .enter(&outputs(&[("the area of the square", json!(9))]))
+            .enter(outputs(&[("the area of the square", json!(9))]))
             .unwrap();
         let top = c
-            .enter(&outputs(&[("an unrelated basket count", json!(3))]))
+            .enter(outputs(&[("an unrelated basket count", json!(3))]))
             .unwrap();
         let queries = [
             "the area of the rectangle", // most local scope wins: the square, layer 1
@@ -1179,7 +1183,7 @@ mod tests {
         let e: Arc<dyn Embedder> = Arc::new(FakeEmbedder::new(768).unwrap());
         let mut c = Context::new(Arc::clone(&e), ContextConfig::default()).unwrap();
         c.store("side length", json!(5)).unwrap();
-        let callee = c.enter(&outputs(&[("side length", json!(7))])).unwrap();
+        let callee = c.enter(outputs(&[("side length", json!(7))])).unwrap();
         let (layer, hit) = c.load_ref("length apples").unwrap().unwrap();
         assert_eq!(hit.score.to_bits(), 0x3eff_ffff, "{}", hit.score);
         assert_eq!((layer, hit.value), (1, &json!(7)));

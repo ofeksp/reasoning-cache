@@ -63,7 +63,7 @@ impl Fixture {
     fn new(config: &HostConfig, functions: &[(&str, &str)]) -> Self {
         let exec = executor_with(config);
         let embedder = Arc::new(CountingEmbedder::default());
-        let mut registry = FunctionRegistry::new(embedder.clone(), config).unwrap();
+        let mut registry = config.function_registry(embedder.clone()).unwrap();
         let mut registered = Vec::new();
         for (description, package) in functions {
             let module = Arc::new(module(&exec, package));
@@ -294,6 +294,26 @@ fn validate_rejects_a_bad_do_min_score() {
             other => panic!("{score}: expected InvalidConfig, got {other:?}"),
         }
     }
+}
+
+#[test]
+fn function_registry_factory_takes_do_min_score() {
+    let embedder: Arc<dyn Embedder> = Arc::new(FakeEmbedder::new(DIM).unwrap());
+    for score in [f32::NAN, 1.01, -1.01] {
+        let mut config = HostConfig::default();
+        config.do_min_score = score;
+        match config.function_registry(embedder.clone()) {
+            Err(arc_core::RegistryError::InvalidThreshold { min_score }) => {
+                assert_eq!(min_score.to_bits(), score.to_bits());
+            }
+            other => panic!("{score}: expected InvalidThreshold, got {other:?}"),
+        }
+    }
+    let mut config = HostConfig::default();
+    config.do_min_score = 0.25;
+    let registry = config.function_registry(embedder).unwrap();
+    assert!(registry.is_empty());
+    assert_eq!(registry.min_score().to_bits(), 0.25_f32.to_bits());
 }
 
 #[test]
@@ -737,7 +757,7 @@ fn registry_with_another_threshold_is_refused() {
     let f = script_fixture(&HostConfig::default());
     let mut other = HostConfig::default();
     other.do_min_score = 0.3;
-    let registry = Arc::new(FunctionRegistry::new(f.embedder.clone(), &other).unwrap());
+    let registry = Arc::new(other.function_registry(f.embedder.clone()).unwrap());
     let module = f.module("echo");
     let (mut ctx, frame, root) = two_layer_ctx_with(f.embedder.clone());
     let outer = entries(&ctx);
@@ -792,7 +812,7 @@ fn call_admits_the_entry_payload_once() {
 fn foreign_fixture(config: &HostConfig, description: &str) -> Fixture {
     let (exec, other) = (executor_with(config), executor_with(config));
     let embedder = Arc::new(CountingEmbedder::default());
-    let mut registry = FunctionRegistry::new(embedder.clone(), config).unwrap();
+    let mut registry = config.function_registry(embedder.clone()).unwrap();
     registry
         .register(description, Arc::new(module(&other, "echo")))
         .unwrap();
@@ -996,7 +1016,7 @@ fn many_descriptions_map_to_one_module() {
     let config = HostConfig::default();
     let f = Fixture::new(&config, &[]);
     let double = Arc::new(f.module("double"));
-    let mut registry = FunctionRegistry::new(f.embedder.clone(), &config).unwrap();
+    let mut registry = config.function_registry(f.embedder.clone()).unwrap();
     registry
         .register("double the given number", Arc::clone(&double))
         .unwrap();
@@ -1335,10 +1355,10 @@ fn callee_store_counts_its_live_payload() {
 #[test]
 fn exit_rejects_depth_mismatch() {
     let mut s = crate::imports::test_state(&HostConfig::default());
-    let frame = s.ctx.enter(&Outputs::new()).unwrap();
+    let frame = s.ctx.enter(Outputs::new()).unwrap();
     s.push_scope("a callee".into(), 0);
     // Something left a layer behind on top of the callee's.
-    let _stray = s.ctx.enter(&Outputs::new()).unwrap();
+    let _stray = s.ctx.enter(Outputs::new()).unwrap();
     let depth = s.ctx.depth();
     let Err(err) = crate::dispatch::exit(&mut s, frame) else {
         panic!("a depth mismatch must fault");
@@ -1360,7 +1380,7 @@ fn registry_threshold_negative_zero() {
         config.do_min_score = exec_score;
         let f = script_fixture(&config);
         config.do_min_score = registry_score;
-        let registry = Arc::new(FunctionRegistry::new(f.embedder.clone(), &config).unwrap());
+        let registry = Arc::new(config.function_registry(f.embedder.clone()).unwrap());
         let module = f.module("echo");
         let (mut ctx, _frame, _) = two_layer_ctx_with(f.embedder.clone());
         f.exec
@@ -1665,7 +1685,7 @@ fn big_outputs(budget: usize) -> (crate::imports::HostState, u32) {
     let big: Outputs = (0..8)
         .map(|i| (format!("big value {i}"), json!("x".repeat(100_000))))
         .collect();
-    let layer = arc_core::Layer::from_map(s.ctx.embedder().as_ref(), &big).unwrap();
+    let layer = arc_core::Layer::from_map(s.ctx.embedder().as_ref(), big).unwrap();
     let rep = s.push_outputs(layer).unwrap();
     (s, rep)
 }
@@ -1694,7 +1714,7 @@ fn outputs_reads_serialise_only_within_the_returned_budget() {
     assert!(s.serialised_bytes <= 10_000, "{}", s.serialised_bytes);
     let after_refusal = s.serialised_bytes;
     let small = outputs(&[("a small value", json!([1, 2, 3]))]);
-    let layer = arc_core::Layer::from_map(s.ctx.embedder().as_ref(), &small).unwrap();
+    let layer = arc_core::Layer::from_map(s.ctx.embedder().as_ref(), small).unwrap();
     let small = s.push_outputs(layer).unwrap();
     assert_limit(&HostOutputs::to_json(&mut s, handle(small)).unwrap());
     assert_eq!(
@@ -1704,7 +1724,7 @@ fn outputs_reads_serialise_only_within_the_returned_budget() {
 
     // Within the budget a value is returned whole and charged.
     let (mut s, _) = big_outputs(10_000);
-    let layer = arc_core::Layer::from_map(s.ctx.embedder().as_ref(), &small_set()).unwrap();
+    let layer = arc_core::Layer::from_map(s.ctx.embedder().as_ref(), small_set()).unwrap();
     let small = s.push_outputs(layer).unwrap();
     assert_eq!(
         HostOutputs::to_json(&mut s, handle(small))

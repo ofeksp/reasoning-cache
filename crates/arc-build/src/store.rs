@@ -32,9 +32,7 @@ use std::sync::Arc;
 
 use arc_core::{DescriptionRegistry, RegistryError, Value};
 use arc_embed::Embedder;
-use arc_host::{
-    CacheModule, ComponentDigest, Executor, FunctionRegistry, HostError, SourceError, SourceGate,
-};
+use arc_host::{CacheModule, ComponentDigest, Executor, HostError, SourceError, SourceGate};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
@@ -500,7 +498,10 @@ impl CacheStore {
         };
 
         let embedder = &env.embedder;
-        let mut registry = FunctionRegistry::new(Arc::clone(embedder), env.executor.config())?;
+        let mut registry = env
+            .executor
+            .config()
+            .function_registry(Arc::clone(embedder))?;
         let mut entries = Vec::with_capacity(manifest.functions.len());
         for f in &manifest.functions {
             let (module, digest) = module_of(&f.component)?;
