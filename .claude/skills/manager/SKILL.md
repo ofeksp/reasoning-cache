@@ -16,6 +16,8 @@ that one disagree, that one wins.
    flight), `docs/owner-questions.md`, and the `docs/PLAN.md` rows you are working on.
 3. **Facts:** `scripts/manager-status`. Every `check:` line needs a look (PR, branch, task output)
    before you act on it; an open PR without an assignment may be another session's work.
+   Proposals awaiting triage (`docs/proposals/`) get a decision per `docs/ORCHESTRATION.md`,
+   Discussion sessions.
 4. **Watcher:** if leads are active, restart one background `scripts/watch-leads` with the
    arguments `manager-status` printed.
 5. Continue from `manager.md`, "Start here".

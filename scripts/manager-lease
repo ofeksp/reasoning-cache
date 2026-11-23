@@ -12,6 +12,8 @@
 #   --take-over  take a lease another live session holds. Only on the user's say-so: that session
 #                then fails `check` and must stop acting as the manager.
 #
+# The record also keeps CLAUDE_CODE_HOST_SESSION_ID (the desktop app's `local_…` id, when set), so
+# other sessions can message the manager (`/propose`).
 # A holder is a Claude Code session: CLAUDE_CODE_SESSION_ID, and CLAUDE_PID with that process's
 # start time. A lease whose process is gone (or was replaced by another one with the same pid) is
 # stale and free. Re-acquiring from the same session id refreshes the pid (a resumed session).
@@ -59,8 +61,10 @@ field() { sed -n "s/^$1=//p" "$2" 2>/dev/null | head -n 1; }
 
 # describe <file>: one line about the holder in <file>.
 describe() {
-  printf 'session %s, pid %s, worktree %s, since %s' "$(field session "$1")" "$(field pid "$1")" \
-    "$(field worktree "$1")" "$(field acquired "$1")"
+  local app
+  app="$(field app_session "$1")"
+  printf 'session %s%s, pid %s, worktree %s, since %s' "$(field session "$1")" \
+    "${app:+ (app session $app)}" "$(field pid "$1")" "$(field worktree "$1")" "$(field acquired "$1")"
 }
 
 # holder_state <file>: none | mine | live | stale
@@ -113,6 +117,7 @@ done
 write_lease() {
   {
     echo "session=$me_session"
+    echo "app_session=${CLAUDE_CODE_HOST_SESSION_ID:-}"
     echo "pid=$me_pid"
     echo "started=$me_started"
     echo "worktree=$(pwd -P)"

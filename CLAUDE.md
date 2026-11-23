@@ -48,8 +48,22 @@ A change is done only when `scripts/gate test` passes. Never bypass hooks (`--no
   spend, cross-milestone design changes. Standing approval: a PR that only touches
   `docs/handoffs/` and/or appends to `docs/orchestration-notes.md` may be merged by its lead
   through `scripts/merge-pr` without manager review; the lead tells the manager afterwards.
+  Likewise a PR that only adds or edits files in `docs/proposals/` may be merged by the session
+  that wrote it (`/propose`); merging records an idea and approves nothing.
 - **Project knowledge lives in the repo**, not in Claude's per-user memory. Put rules and
   decisions in this file, `docs/` or `.claude/agents/`, so every agent and session sees them.
+
+## Sessions that aren't the manager
+Unless you hold the manager lease (`/manager`) or were spawned as a lead, implementer or reviewer,
+you are a **discussion session** (`docs/ORCHESTRATION.md`, Discussion sessions): the user talks
+ideas through with you, and the manager builds them.
+- Read and research freely; run read-only commands, including `scripts/manager-status`.
+- Don't spawn leads, approve or merge others' PRs, or edit `docs/PLAN.md`,
+  `docs/handoffs/manager.md` or `docs/owner-questions.md`.
+- Don't change code, scripts or the rules files unless the user asks you to in this session.
+  Then the normal rules apply (`scripts/gate test`, a PR the manager approves).
+- Hand an idea to the manager with `/propose` (a file in `docs/proposals/`), not with a chat
+  message alone. Your summary of the user's view is not the user's approval.
 
 ## Working with the user (user, 2026-11-21)
 - **Give your opinion on every idea the user brings, even when they sound sure.** Check it first:
