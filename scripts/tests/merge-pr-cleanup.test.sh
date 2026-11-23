@@ -109,9 +109,16 @@ g -C "$repo" worktree add -q "$wts/g" feat8
 g -C "$repo" worktree add -q "$wts/h" feat9
 for w in a c d p e f g h; do mktarget "$wts/$w/target"; done
 mktarget "$repo/target"
-for d in review-a-5 review-b-5 review-a-15 review-a-6 review-x-8; do
-  mkdir -p "$tmp/$d"; echo x >"$tmp/$d/file"; backdate "$tmp/$d"
+for d in review-a-5 review-b-5 review-a-15 review-a-6 review-x-8 review-busy-5 review-cwd-5; do
+  mkdir -p "$tmp/$d/sub"; echo x >"$tmp/$d/file"; echo 0 >"$tmp/$d/.review-head"; backdate "$tmp/$d"
 done
+# G3: copies of PR 5 in use: one being written now, one with a reviewer's process in a subdirectory.
+echo now >"$tmp/review-busy-5/sub/draft.md"
+(cd "$tmp/review-cwd-5/sub" && exec sleep 300) &
+cwdpid=$!
+# G1: a linked worktree named like a copy of PR 5, with uncommitted work: never a review copy.
+g -C "$repo" worktree add -q --detach "$tmp/review-wip-5" main
+echo wip >"$tmp/review-wip-5/uncommitted.txt"; backdate "$tmp/review-wip-5"
 
 # merge <n> <sha> <from-dir> [env...]: run merge-pr; sets $rc.
 merge() {
@@ -136,6 +143,13 @@ merge 5 "$s5" "$wts/a"
   bad "B1: worktree a" "$t/merge-5.out"
 [[ ! -e "$tmp/review-a-5" && ! -e "$tmp/review-b-5" ]] && ok "B1: the PR's review copies are deleted" || bad "B1: review copies of 5" "$t/merge-5.out"
 [[ -e "$tmp/review-a-15/file" && -e "$tmp/review-a-6/file" ]] && ok "B1: other PRs' review copies stay" || bad "B1: other review copies" "$t/merge-5.out"
+[[ -f "$tmp/review-busy-5/sub/draft.md" ]] && grep -F "review-busy-5" "$t/merge-5.out" | grep -qi "written in the last" &&
+  ok "G3: a review copy of the merged PR written just now is kept" || bad "G3: busy copy deleted" "$t/merge-5.out"
+[[ -d "$tmp/review-cwd-5" ]] && grep -F "review-cwd-5" "$t/merge-5.out" | grep -qi "current directory" &&
+  ok "G3: a review copy of the merged PR with a process inside is kept" || bad "G3: in-use copy deleted" "$t/merge-5.out"
+kill -9 "$cwdpid" 2>/dev/null || true; wait "$cwdpid" 2>/dev/null || true
+[[ -f "$tmp/review-wip-5/uncommitted.txt" ]] && ok "G1: a worktree named like a copy of the merged PR survives" ||
+  bad "G1: review-wip-5 deleted" "$t/merge-5.out"
 [[ ! -e "$wts/c/target" && ! -e "$wts/d/target" ]] &&
   ok "B1: another local branch at the merged SHA and a detached checkout of it lose their targets" ||
   bad "B1: c/d" "$t/merge-5.out"
@@ -192,5 +206,15 @@ echo "$scfg" >"$STUB/head-10"
 copy="$(cd "$repo" && "$repo/scripts/review-copy" 10 rev 2>"$t/rc10.err" | tail -n 1)"
 [[ "$(cat "$copy/.cargo/config.toml")" == "$(printf '[build]\njobs = 1')" ]] && grep -qi "warning" "$t/rc10.err" &&
   ok "B10: a tracked cargo config is left unchanged (with a warning)" || bad "B10: tracked config" "$t/rc10.err" "$copy/.cargo/config.toml"
+# G13: a head whose .cargo is a symlink: nothing is written through it.
+g -C "$repo" switch -q -c withlink main
+mkdir -p "$t/outside"
+ln -s "$t/outside" "$repo/.cargo"
+(cd "$repo" && g add -A && g commit -qm link)
+g -C "$repo" push -q origin "withlink:refs/pull/11/head"
+g -C "$repo" rev-parse HEAD >"$STUB/head-11"
+copy="$(cd "$repo" && "$repo/scripts/review-copy" 11 rev 2>"$t/rc11.err" | tail -n 1)"
+[[ -L "$copy/.cargo" && -z "$(ls -A "$t/outside")" ]] && grep -qi "warning" "$t/rc11.err" &&
+  ok "G13: a tracked .cargo symlink: nothing written through it (with a warning)" || bad "G13: wrote through the link: $(ls -A "$t/outside")" "$t/rc11.err"
 
 exit "$fail"

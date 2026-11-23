@@ -36,18 +36,29 @@ cache="$XDG_CACHE_HOME/reasoning-cache"
 slots="$cache/gate-slots"
 mkdir -p "$slots"
 
-# Stub gh. `pr list` prints $STUB/prs (the TSV clean-targets asks for with --jq); `pr view <n>`
-# prints $STUB/view-<n> when the call asks for several fields, else the head in $STUB/head-<n>.
-# $STUB/fail makes every call fail.
+# Stub gh. `pr list` prints the first --limit lines of $STUB/prs (the TSV clean-targets asks for
+# with --jq); with --search <sha> the numbers of the merged same-repo PRs at that head. `pr view
+# <n>` prints $STUB/view-<n> for the after-merge query, the state from $STUB/prs for `--json
+# state`, else the head in $STUB/head-<n>. $STUB/fail makes every call fail.
 cat >"$t/bin/gh" <<'EOF'
 #!/usr/bin/env bash
 echo "gh $*" >>"$STUB/calls"
 # A failing call may still have printed something: print the answer, then fail.
 [[ -e "$STUB/fail" ]] && { [[ "$1 $2" == "pr list" ]] && cat "$STUB/prs"; echo "gh: simulated failure" >&2; exit 1; }
 case "$1 $2" in
-  "pr list") cat "$STUB/prs" 2>/dev/null ;;
+  "pr list")
+    lim=1000000 search="" prev=""
+    for a in "$@"; do
+      case "$prev" in --limit) lim="$a" ;; --search) search="$a" ;; esac
+      prev="$a"
+    done
+    if [[ -n "$search" ]]; then
+      awk -F'\t' -v s="$search" '$2 == "MERGED" && $4 == s && $5 == "false" { print $1 }' "$STUB/prs"
+    else head -n "$lim" "$STUB/prs" 2>/dev/null; fi ;;
   "pr view")
-    if [[ "$*" == *headRefName* ]]; then cat "$STUB/view-$3"; else cat "$STUB/head-$3"; fi ;;
+    if [[ "$*" == *headRefName* ]]; then cat "$STUB/view-$3"
+    elif [[ "$*" == *"--json state "* ]]; then awk -F'\t' -v n="$3" '$1 == n { print $2 }' "$STUB/prs"
+    else cat "$STUB/head-$3"; fi ;;
   "pr comment") cat >/dev/null ;;
   *) echo "stub gh: unhandled: $*" >&2; exit 1 ;;
 esac
@@ -57,8 +68,6 @@ printf '#!/bin/sh\necho "rustc 0.0.0 (stub)"\n' >"$t/bin/rustc"
 cat >"$t/bin/cargo" <<'EOF'
 #!/usr/bin/env bash
 [[ "${1:-}" == -V ]] && echo "cargo 0.0.0 (stub)"
-# scripts/gate lists the workspace features for its doctest step (tooling/02, B8).
-[[ "${1:-}" == metadata ]] && echo '{"packages":[{"name":"stub","features":{"f":[]}}]}'
 exit 0
 EOF
 printf '#!/bin/sh\nexit 0\n' >"$t/bin/cargo-nextest"
@@ -89,8 +98,11 @@ ct() { "$scripts/clean-targets" "$@"; }
 # run_ct <out> [args...]: run clean-targets from the main checkout; sets $rc.
 run_ct() {
   local out="$1"; shift
-  set +e; (cd "$repo" && exec "$scripts/clean-targets" "$@") >"$t/$out" 2>&1; rc=$?; set -e
+  # A low open-file limit, as in a default macOS Terminal (G6: never open every lock file).
+  set +e; (ulimit -n 200 2>/dev/null; cd "$repo" && exec "$scripts/clean-targets" "$@") >"$t/$out" 2>&1; rc=$?; set -e
 }
+# rcopy <name>: a review copy as scripts/review-copy makes it (.review-head, no .git), a day old.
+rcopy() { mkdir -p "$tmp/$1/sub" "$tmp/$1/target/debug"; echo x >"$tmp/$1/file"; echo "$FAKE" >"$tmp/$1/.review-head"; dayold "$tmp/$1"; }
 has() { grep -qF -- "$2" "$t/$1"; }
 
 # --- the repositories --------------------------------------------------------------------------
@@ -110,6 +122,8 @@ g clone -q "$t/origin.git" "$t/hub"
 
 wts="$t/wt"
 mkdir -p "$wts"
+tab="$(printf '\t')"
+FAKE=0123456789abcdef0123456789abcdef01234567
 # mkwt <name> [--old] [--push]: worktree $wts/<name> on a new branch <name> with one commit of its
 # own (dated 2020 with --old), pushed with upstream on --push.
 mkwt() {
@@ -157,16 +171,57 @@ mkwt usecwd --old
 mkwt usefresh --push
 # Path safety: a worktree whose target is a symlink (to a decoy) is skipped.
 mkwt symlink --old
-# A worktree that sets its own target dir is skipped.
+# A worktree that sets its own target dir is skipped (G11: also as a dotted key, in a parent
+# dir's config, or when git tracks files under target/).
 mkwt owntarget --old
 mkdir -p "$wts/owntarget/.cargo"
 printf '[build]\ntarget-dir = "elsewhere"\n' >"$wts/owntarget/.cargo/config.toml"
+mkwt dotted --old
+mkdir -p "$wts/dotted/.cargo"
+printf 'build.target-dir = "out"\n' >"$wts/dotted/.cargo/config.toml"
+mkdir -p "$t/wtp/.cargo"; printf '[build]\ntarget-dir = "/elsewhere"\n' >"$t/wtp/.cargo/config.toml"
+g -C "$repo" worktree add -q -b parentcfg "$t/wtp/parentcfg" "$base"
+mkwt trackedtarget --old
+mkdir -p "$wts/trackedtarget/target"; echo keep >"$wts/trackedtarget/target/keep.txt"
+(cd "$wts/trackedtarget" && g add -f target/keep.txt && old g commit -qm tracked)
+# G2: a registered worktree moved away by hand; another repository's checkout now sits at its path.
+mkwt movedaway --old
+mv "$wts/movedaway" "$t/movedaway-real"
+g init -q "$wts/movedaway"; echo other >"$wts/movedaway/other.txt"
+(cd "$wts/movedaway" && g add -A && old g commit -qm other)
+# G10: a never-pushed branch created from another remote branch (tracks it), and a branch that
+# tracks its own name on a remote other than origin: neither is gone when those branches go.
+g -C "$t/hub" branch othersrc main && g -C "$t/hub" push -q origin othersrc
+g -C "$repo" fetch -q origin
+g -C "$repo" worktree add -q -b tracksother "$wts/tracksother" origin/othersrc
+g -C "$repo" remote add fork "$t/origin.git"
+mkwt forkremote
+g -C "$wts/forkremote" push -q -u fork forkremote
+# Idle rule: every file old but a recent commit -> not idle, kept.
+mkwt recentcommit
+# Held build lock under a target triple (every profile and triple counts).
+mkwt usetriple --old
+# G15: merged, but its PR is past the end of a truncated gh list.
+mkwt oldmerged --push
+# G12: an unrelated registered worktree whose dir is gone keeps its record.
+g -C "$repo" worktree add -q --detach "$t/vanishing" "$base"
+rm -rf "$t/vanishing"
 
-for w in merged renamed detached moved open gone gone2 fresh behind notinmain idle usecargo useslot staleslot usecwd usefresh owntarget; do
+for w in merged renamed detached moved open gone gone2 fresh behind notinmain idle usecargo useslot staleslot usecwd \
+  usefresh owntarget dotted trackedtarget movedaway tracksother forkremote recentcommit usetriple oldmerged; do
   mktarget "$wts/$w/target"
 done
+mktarget "$t/wtp/parentcfg/target"
+mkdir -p "$wts/usetriple/target/x86_64-unknown-linux-gnu/debug" "$wts/usecwd/crates/x"
+: >"$wts/usetriple/target/x86_64-unknown-linux-gnu/debug/.cargo-lock"
+# 300 rustc incremental session locks in a merged target (G6: not held, so no fd exhaustion).
+for i in $(seq 1 300); do mkdir -p "$wts/merged/target/debug/incremental/c$i"; : >"$wts/merged/target/debug/incremental/c$i/s-$i.lock"; done
+# A leftover of an interrupted deletion (dead pid) in idle: the next run removes it (G7).
+mkdir -p "$wts/idle/.target.clean-targets-999999/debug"; echo x >"$wts/idle/.target.clean-targets-999999/debug/f"
 # The idle ones: every file of the worktree dated 2020 too.
-for w in idle usecargo useslot staleslot usecwd symlink owntarget; do backdate "$wts/$w"; done
+for w in idle usecargo useslot staleslot usecwd symlink owntarget dotted trackedtarget movedaway recentcommit \
+  usetriple; do backdate "$wts/$w"; done
+backdate "$t/wtp" "$t/movedaway-real" "$wts/merged/target"
 # Recently built (fresh files) for the kept, non-idle ones.
 touch "$wts/open/target/debug/deps/libbig.rlib" "$wts/moved/target/debug/deps/libbig.rlib" \
   "$wts/fresh/target/debug/deps/libbig.rlib"
@@ -181,8 +236,9 @@ g -C "$t/hub" merge -q --no-ff -m "Merge PR 1" "origin/merged"
 g -C "$t/hub" merge -q --no-ff -m "Merge PR 4" "origin/renamed"
 g -C "$t/hub" merge -q --no-ff -m "Merge PR 5" "origin/detached"
 g -C "$t/hub" push -q origin main
-g -C "$t/hub" push -q origin --delete gone gone2 usefresh
-tab="$(printf '\t')"
+g -C "$t/hub" merge -q --no-ff -m "Merge PR 40" "origin/oldmerged"
+g -C "$t/hub" push -q origin main
+g -C "$t/hub" push -q origin --delete gone gone2 usefresh othersrc forkremote
 {
   echo "1${tab}MERGED${tab}merged${tab}$(tip merged)${tab}false"
   echo "2${tab}MERGED${tab}moved${tab}$moved_old${tab}false"
@@ -191,18 +247,37 @@ tab="$(printf '\t')"
   echo "5${tab}MERGED${tab}detached${tab}$(tip detached)${tab}false"
   echo "6${tab}MERGED${tab}fork-branch${tab}$(tip moved)${tab}true"
   echo "7${tab}MERGED${tab}notinmain${tab}$(tip notinmain)${tab}false"
-  echo "11${tab}MERGED${tab}x${tab}0123456789abcdef0123456789abcdef01234567${tab}false"
-  echo "12${tab}OPEN${tab}y${tab}0123456789abcdef0123456789abcdef01234567${tab}false"
-  echo "13${tab}OPEN${tab}z${tab}0123456789abcdef0123456789abcdef01234567${tab}false"
+  echo "11${tab}MERGED${tab}x${tab}$FAKE${tab}false"
+  echo "12${tab}OPEN${tab}y${tab}$FAKE${tab}false"
+  echo "13${tab}OPEN${tab}z${tab}$FAKE${tab}false"
+  echo "21${tab}MERGED${tab}r21${tab}$FAKE${tab}false"
+  echo "22${tab}MERGED${tab}r22${tab}$FAKE${tab}false"
+  echo "23${tab}MERGED${tab}r23${tab}$FAKE${tab}false"
+
 } >"$STUB/prs"
 
 # Review copies: PR 11 merged -> deleted; PR 12 open and recent -> kept; PR 13 open but idle ->
 # deleted. A dir that only looks similar (no PR number) is out of scope.
 for d in review-rt-11 review-rt-12 review-rt-13 review-decoy; do
   mkdir -p "$tmp/$d/target/debug"; echo x >"$tmp/$d/file"; : >"$tmp/$d/target/debug/.cargo-lock"
+  echo "$FAKE" >"$tmp/$d/.review-head"
 done
 backdate "$tmp/review-rt-13" "$tmp/review-decoy"
 dayold "$tmp/review-rt-11" "$tmp/review-rt-12"
+# G1: dirs named like a copy of merged PR 11 that review-copy did not make: a linked worktree with
+# uncommitted work, a plain git checkout (with a .review-head), a dir without .review-head; and a
+# gate-pr-named dir without gate-pr's .alive marker. All survive every run.
+g -C "$repo" worktree add -q --detach "$tmp/review-wip-11" "$base"
+echo "work in progress" >"$tmp/review-wip-11/uncommitted.txt"
+g init -q "$tmp/review-git-11"; echo "$FAKE" >"$tmp/review-git-11/.review-head"; echo w >"$tmp/review-git-11/work.txt"
+mkdir -p "$tmp/review-nohead-11"; echo w >"$tmp/review-nohead-11/notes.md"
+mkdir -p "$tmp/gate-pr-22.ZzZz99"; echo w >"$tmp/gate-pr-22.ZzZz99/notes.md"
+backdate "$tmp/review-wip-11" "$tmp/review-git-11" "$tmp/review-nohead-11" "$tmp/gate-pr-22.ZzZz99"
+# A valid copy of PR 11 (deleted by the --after-merge 11 run below).
+rcopy review-ok-11
+# G3: copies of merged PRs in use: one written just now, one with a process in a subdirectory.
+rcopy review-rt-21; echo now >"$tmp/review-rt-21/sub/draft.md"
+rcopy review-rt-22
 # Decoys out of scope: a target under HOME, a target dir directly in TMPDIR.
 mktarget "$HOME/target"
 mktarget "$tmp/target"
@@ -225,7 +300,9 @@ backdate "$gpt"
 decoys_ok() {
   [[ -f "$t/decoy/inner/file" && -L "$wts/symlink/target" && -f "$repo/target/debug/deps/libbig.rlib" &&
     -f "$HOME/target/debug/deps/libbig.rlib" && -f "$tmp/target/debug/deps/libbig.rlib" &&
-    -f "$tmp/review-decoy/file" && -f "$wts/owntarget/target/debug/deps/libbig.rlib" ]]
+    -f "$tmp/review-decoy/file" && -f "$wts/owntarget/target/debug/deps/libbig.rlib" &&
+    -f "$tmp/review-wip-11/uncommitted.txt" && -f "$tmp/review-git-11/work.txt" &&
+    -f "$tmp/review-nohead-11/notes.md" && -f "$tmp/gate-pr-22.ZzZz99/notes.md" ]]
 }
 exists() { [[ -e "$1" ]]; }
 for w in merged moved open gone fresh idle; do
@@ -277,11 +354,19 @@ spid=$!; pids+=("$spid")
 waitfile "$slots/slot-1.ready" || bad "fixture: slot holder never started"
 # A stale slot record (dead pid, lock free) naming staleslot: not in use.
 echo "pid=999999 level=test start=2026-11-23T00:00:00 worktree=$wts/staleslot" >"$slots/slot-2"
-# A process with its cwd inside usecwd.
-(cd "$wts/usecwd" && exec sleep 600) &
+# A process with its cwd in a subdirectory of usecwd (as tests run in their crate dir).
+(cd "$wts/usecwd/crates/x" && exec sleep 600) &
 wpid=$!; pids+=("$wpid")
-# A fresh file in usefresh's target.
-touch "$wts/usefresh/target/debug/fresh"
+# A file deep in usefresh's target rewritten in place (no directory mtime changes).
+touch "$wts/usefresh/target/debug/deps/libbig.rlib"
+# A held build lock under a target triple of usetriple.
+perl -e 'use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die;
+  open(my $m, ">", $ARGV[1]) or die; close $m; sleep 600' "$wts/usetriple/target/x86_64-unknown-linux-gnu/debug/.cargo-lock" "$t/triple.raw" &
+tpid=$!; pids+=("$tpid")
+waitfile "$t/triple.raw" || bad "fixture: triple lock holder never started"
+# A process in a subdirectory of the in-use review copy review-rt-22.
+(cd "$tmp/review-rt-22/sub" && exec sleep 600) &
+cpid22=$!; pids+=("$cpid22")
 
 # --- B6: --dry-run deletes nothing --------------------------------------------------------------
 snapshot() { (cd "$t" && find wt tmp cache repo/target home decoy -print 2>/dev/null | LC_ALL=C sort); }
@@ -295,6 +380,20 @@ has dry.out "would delete $wts/merged/target" && has dry.out "would delete $wts/
   ok "B6: --dry-run lists what it would delete and the space it would free" || bad "B6: dry-run listing" "$t/dry.out"
 [[ $rc == 0 ]] && ok "B6: --dry-run exits 0 when every fact was established" || bad "B6: dry-run exit $rc" "$t/dry.out"
 
+# --- --after-merge: provenance (G1) and its own fact checks -------------------------------------
+echo "MERGED${tab}x${tab}$FAKE${tab}false" >"$STUB/view-11"
+run_ct am11.out --after-merge 11 "$FAKE"
+[[ $rc == 0 && ! -e "$tmp/review-ok-11" ]] && ok "--after-merge 11 deletes the PR's real review copy" || bad "after-merge 11, exit $rc" "$t/am11.out"
+decoys_ok && grep -F "$tmp/review-wip-11" "$t/am11.out" | grep -qi "worktree\|review-head\|git checkout" &&
+  ok "G1: --after-merge keeps a linked worktree, a git checkout and a dir without .review-head named like copies" ||
+  bad "G1: after-merge deleted a non-copy" "$t/am11.out"
+echo "OPEN${tab}y${tab}$FAKE${tab}false" >"$STUB/view-12"
+run_ct am12.out --after-merge 12 "$FAKE"
+[[ $rc != 0 && -f "$tmp/review-rt-12/file" ]] && ok "--after-merge of a PR that is not merged: nothing deleted, exit 1" || bad "after-merge 12, exit $rc" "$t/am12.out"
+echo "MERGED${tab}z${tab}$base${tab}false" >"$STUB/view-13"
+run_ct am13.out --after-merge 13 "$FAKE"
+[[ $rc != 0 && -f "$tmp/review-rt-13/file" ]] && ok "--after-merge at another SHA than the PR's head: nothing deleted, exit 1" || bad "after-merge 13, exit $rc" "$t/am13.out"
+
 # --- Facts fail closed: no origin -> merged and gone are not cleaned, exit non-zero --------------
 g -C "$repo" remote set-url origin "$t/no-such-origin.git"
 run_ct nofetch.out --gate-pr-cap-gb 100
@@ -305,7 +404,7 @@ g -C "$repo" remote set-url origin "$t/origin.git"
 decoys_ok && ok "Bounds: decoys survive (no fetch)" || bad "Bounds: decoy touched (no fetch)" "$t/nofetch.out"
 
 # (That run deleted the merged review copy: gh worked. Put it back for the next one.)
-mkdir -p "$tmp/review-rt-11/target/debug"; echo x >"$tmp/review-rt-11/file"; dayold "$tmp/review-rt-11"
+rcopy review-rt-11
 
 # --- Facts fail closed: gh fails -> merged worktree and merged review copy kept -------------------
 touch "$STUB/fail"
@@ -354,9 +453,32 @@ check_kept usecargo "cargo build"
 check_kept useslot "gate slot"
 check_kept usecwd "current directory"
 check_kept usefresh "written in the last"
+check_kept usetriple "cargo build"
+grep -F "$tmp/review-rt-21" "$t/run.out" | grep -qi "written in the last" && [[ -f "$tmp/review-rt-21/sub/draft.md" ]] &&
+  ok "G3: a review copy of a merged PR written just now is kept" || bad "G3: busy copy" "$t/run.out"
+grep -F "$tmp/review-rt-22" "$t/run.out" | grep -qi "current directory" && [[ -d "$tmp/review-rt-22" ]] &&
+  ok "G3: a review copy of a merged PR with a process in a subdirectory is kept" || bad "G3: cwd copy" "$t/run.out"
+exists "$wts/merged/target" || ok "G6: a target with 300 incremental locks is deleted under ulimit -n 200"
+exists "$wts/merged/target" && bad "G6: merged target with many locks kept" "$t/run.out"
+[[ ! -e "$wts/idle/.target.clean-targets-999999" ]] && ok "G7: a leftover of an interrupted deletion is removed" ||
+  bad "G7: leftover kept" "$t/run.out"
+for w in dotted trackedtarget movedaway tracksother forkremote recentcommit; do
+  exists "$wts/$w/target/debug/deps/libbig.rlib" || bad "kept: $w target deleted" "$t/run.out"
+done
+exists "$t/wtp/parentcfg/target/debug/deps/libbig.rlib" || bad "kept: parentcfg target deleted" "$t/run.out"
+grep -F "$wts/dotted" "$t/run.out" | grep -q "target-dir" && grep -F "$t/wtp/parentcfg" "$t/run.out" | grep -q "target-dir" &&
+  grep -F "$wts/trackedtarget" "$t/run.out" | grep -q "tracks files under target" && [[ -f "$wts/trackedtarget/target/keep.txt" ]] &&
+  ok "G11: dotted target-dir, a parent dir's config and tracked files under target/ skip the worktree" || bad "G11" "$t/run.out"
+grep -F "$wts/movedaway" "$t/run.out" | grep -qi "not this repository" &&
+  ok "G2: the checkout at a moved worktree's old path (another repository) keeps its target" || bad "G2" "$t/run.out"
+exists "$wts/tracksother/target/debug/deps/libbig.rlib" && exists "$wts/forkremote/target/debug/deps/libbig.rlib" &&
+  ok "G10: a branch tracking another branch, or its own name on another remote, is not gone" || bad "G10" "$t/run.out"
+exists "$wts/recentcommit/target/debug/deps/libbig.rlib" && ok "idle: old files but a recent commit is not idle" || bad "idle: recentcommit deleted" "$t/run.out"
+g -C "$repo" worktree list --porcelain | grep -qF "$t/vanishing" && ok "G12: an unrelated unavailable worktree keeps its record" ||
+  bad "G12: unrelated worktree record pruned" "$t/run.out"
 grep -F "$wts/symlink/target" "$t/run.out" | grep -qi "symlink" && ok "path safety: a symlinked target is skipped with a reason" ||
   bad "path safety: symlink not reported" "$t/run.out"
-grep -F "$wts/owntarget" "$t/run.out" | grep -qi "target dir" && ok "path safety: a worktree with its own target dir is skipped" ||
+grep -F "$wts/owntarget" "$t/run.out" | grep -q "target-dir" && ok "path safety: a worktree with its own target dir is skipped" ||
   bad "path safety: owntarget not reported" "$t/run.out"
 decoys_ok && ok "Bounds/path safety: decoys, the symlink's target and the main checkout's target survive" || bad "Bounds: decoy touched" "$t/run.out"
 [[ ! -e "$tmp/review-rt-11" ]] && ok "B3: review copy of a merged PR deleted" || bad "B3: review-rt-11 kept" "$t/run.out"
@@ -381,11 +503,60 @@ exists "$wts/merged/merged.txt" && exists "$wts/idle/idle.txt" && ok "B5: no wor
 
 # Released in-use conditions: the same fixtures are now deleted (so the conditions were what kept them).
 touch "$t/cargo.release"; wait "$cpid" || bad "fixture: the real cargo build failed" "$t/cargo.log"
-kill -9 "$spid" "$wpid" 2>/dev/null || true; wait "$spid" "$wpid" 2>/dev/null || true
+kill -9 "$spid" "$wpid" "$tpid" "$cpid22" 2>/dev/null || true; wait "$spid" "$wpid" "$tpid" "$cpid22" 2>/dev/null || true
 backdate "$wts/usecargo/target" "$wts/usefresh/target"
+dayold "$tmp/review-rt-21"
 run_ct release.out --gate-pr-cap-gb 100
-[[ ! -e "$wts/usecargo/target" && ! -e "$wts/useslot/target" && ! -e "$wts/usecwd/target" && ! -e "$wts/usefresh/target" ]] &&
+[[ ! -e "$wts/usecargo/target" && ! -e "$wts/useslot/target" && ! -e "$wts/usecwd/target" && ! -e "$wts/usefresh/target" &&
+  ! -e "$wts/usetriple/target" && ! -e "$tmp/review-rt-21" && ! -e "$tmp/review-rt-22" ]] &&
   ok "in use: once released, the same targets are deleted (control)" || bad "in use: control" "$t/release.out"
+
+# --- G14: in a full run, the invoking shell's cwd keeps its worktree in use -----------------------
+mkwt callercwd --old; mktarget "$wts/callercwd/target"; backdate "$wts/callercwd"
+set +e; (ulimit -n 200; cd "$wts/callercwd" && "$scripts/clean-targets" --gate-pr-cap-gb 100) >"$t/caller.out" 2>&1; set -e
+exists "$wts/callercwd/target/debug/deps/libbig.rlib" && grep -F "$wts/callercwd" "$t/caller.out" | grep -qi "current directory" &&
+  ok "G14: a full run does not exempt its caller's cwd" || bad "G14: caller's worktree target deleted" "$t/caller.out"
+
+# --- lsof failing: in use, fail closed --------------------------------------------------------------
+mkwt nolsof --old; mktarget "$wts/nolsof/target"; backdate "$wts/nolsof"
+mkdir -p "$t/nolsof-bin"; printf '#!/bin/sh\nexit 1\n' >"$t/nolsof-bin/lsof"; chmod +x "$t/nolsof-bin/lsof"
+set +e; (cd "$repo" && PATH="$t/nolsof-bin:$PATH" exec "$scripts/clean-targets" --gate-pr-cap-gb 100) >"$t/nolsof.out" 2>&1; set -e
+exists "$wts/nolsof/target/debug/deps/libbig.rlib" && grep -F "$wts/nolsof" "$t/nolsof.out" | grep -qi "cannot list" &&
+  ok "in use: when no process cwd can be listed, the target is kept" || bad "in use: lsof failure" "$t/nolsof.out"
+
+# --- G3: TMPDIR as a symlinked (logical) path; lsof reports physical paths -------------------------
+ln -s "$tmp" "$t/tmplink"
+rcopy review-ln-23
+(cd "$t/tmplink/review-ln-23/sub" && exec sleep 600) &
+lnpid=$!; pids+=("$lnpid")
+set +e; (cd "$repo" && TMPDIR="$t/tmplink" exec "$scripts/clean-targets" --gate-pr-cap-gb 100) >"$t/alias.out" 2>&1; set -e
+[[ -d "$tmp/review-ln-23" ]] && grep -F "review-ln-23" "$t/alias.out" | grep -qi "current directory" &&
+  ok "G3: TMPDIR via a symlink: a copy with a process inside is kept (physical paths compared)" || bad "G3: alias" "$t/alias.out"
+kill -9 "$lnpid" 2>/dev/null || true; wait "$lnpid" 2>/dev/null || true
+
+# --- G15: a truncated gh list: PRs past its end are asked for directly ------------------------------
+rcopy review-rt-41
+# Appended past CLEAN_GH_LIMIT=3: found only by asking gh directly.
+echo "40${tab}MERGED${tab}oldmerged${tab}$(tip oldmerged)${tab}false" >>"$STUB/prs"
+echo "41${tab}MERGED${tab}r41${tab}$FAKE${tab}false" >>"$STUB/prs"
+set +e; (cd "$repo" && CLEAN_GH_LIMIT=3 exec "$scripts/clean-targets" --gate-pr-cap-gb 100) >"$t/limit.out" 2>&1; set -e
+[[ ! -e "$wts/oldmerged/target" && ! -e "$tmp/review-rt-41" ]] &&
+  ok "G15: a merged worktree and a merged PR's copy past the end of the list are still recognised" || bad "G15" "$t/limit.out"
+
+# --- G7: a build into a new profile during a deletion lands in a fresh target, untouched ----------
+mkwt newprofile --old
+mktarget "$wts/newprofile/target"; backdate "$wts/newprofile"
+rm -f "$t/hold2" "$t/hold2.held"
+(cd "$repo" && CLEAN_TEST_HOLD_RENAMED="$t/hold2" exec "$scripts/clean-targets" --gate-pr-cap-gb 100) >"$t/rename.out" 2>&1 &
+rnpid=$!; pids+=("$rnpid")
+waitfile "$t/hold2.held" || bad "G7: deletion never reached the renamed state" "$t/rename.out"
+(cd "$crate" && exec env CARGO_HOME="$t/cargo-home" RUSTC="$real_rustc" CARGO_TARGET_DIR="$wts/newprofile/target" \
+  "$real_cargo" build --offline --release -q) >"$t/rename-build.log" 2>&1 || bad "G7: release build failed" "$t/rename-build.log"
+touch "$t/hold2"
+wait "$rnpid" || true
+[[ -n "$(find "$wts/newprofile/target/release" -name 'libsleepy*.rlib' 2>/dev/null)" ]] &&
+  [[ -z "$(find "$wts/newprofile" -maxdepth 1 -name '.target.clean-targets-*')" ]] &&
+  ok "G7: the old target was moved aside and deleted; the new build's output is intact" || bad "G7: new build damaged" "$t/rename.out"
 
 # --- A cargo build that starts during a deletion waits for it, then builds ----------------------
 mkwt racing --old
@@ -400,7 +571,7 @@ touch "$crate/src/lib.rs" # make the next build do work
 (cd "$crate" && exec env CARGO_HOME="$t/cargo-home" RUSTC="$real_rustc" CARGO_TARGET_DIR="$wts/racing/target" \
   "$real_cargo" build --offline) >"$t/race1.log" 2>&1 &
 bpid=$!; pids+=("$bpid")
-sleep 2
+i=0; until grep -qi "blocking" "$t/race1.log" 2>/dev/null || ((i++ > 200)); do sleep 0.1; done
 alive "$bpid" && grep -qi "blocking" "$t/race1.log" && ok "race: a cargo build started during the deletion waits for its lock" ||
   bad "race: cargo did not wait" "$t/race1.log"
 touch "$t/hold"
@@ -438,9 +609,13 @@ exists "$gpt/debug/deps/libbig.rlib" && grep -qi "gate-pr.*lock\|lock.*gate-pr" 
   ok "B4: gate-pr target above the cap with its lock held: skipped with a message" || bad "B4: held" "$t/cap-held.out"
 kill -9 "$lpid" 2>/dev/null || true; wait "$lpid" 2>/dev/null || true
 rm -f "$gpt.lock.raw"
-run_ct cap.out --gate-pr-cap-gb 0
+# (G5) with a du that prints its total and then fails, as on an unreadable subdirectory.
+mkdir -p "$t/du-bin"; printf '#!/bin/sh\n"%s" "$@"\nexit 1\n' "$(command -v du)" >"$t/du-bin/du"; chmod +x "$t/du-bin/du"
+set +e; (cd "$repo" && PATH="$t/du-bin:$PATH" exec "$scripts/clean-targets" --gate-pr-cap-gb 0) >"$t/cap.out" 2>&1; set -e
 [[ ! -e "$gpt/debug" && -e "$gpt.lock" ]] && ok "B4: gate-pr target above the cap emptied; its lock file survives" ||
   bad "B4: trim: $(ls -R "$gpt" 2>&1 | head -5)" "$t/cap.out"
+grep -q "freed" "$t/cap.out" && ! grep -qi "syntax error" "$t/cap.out" && ok "G5: a failing du still gives one size; the run completes" ||
+  bad "G5: failing du" "$t/cap.out"
 set +e; (cd "$repo" && GATE_PR_TARGET_DIR="$gpt" exec "$repo/scripts/gate-pr" 31 test) >"$t/gpafter.out" 2>&1; rg=$?; set -e
 [[ $rg == 0 ]] && ok "B4: the next gate-pr run on the trimmed target works" || bad "B4: gate-pr after trim exit $rg" "$t/gpafter.out"
 
