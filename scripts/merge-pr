@@ -9,6 +9,10 @@
 #                             ~/.cache, so the gate builds incrementally; the source is still a
 #                             clean checkout of the exact head). Concurrent merge-pr runs take
 #                             turns on it (gate-pr's target lock), so each tests its own head.
+# After a successful merge it runs `scripts/clean-targets --after-merge <n> <sha>` (slice
+# tooling/02, B1): deletes the target/ of every linked worktree with the PR's head branch checked
+# out at <sha> (this one included) and the PR's review copies, skipping anything in use. A
+# failure there is reported and does not change the exit status: the merge already happened.
 set -euo pipefail
 
 n="${1:?usage: scripts/merge-pr <n> <full-head-sha>}"
@@ -68,6 +72,13 @@ if [[ "$level" == full ]]; then
 fi
 gh pr merge "$n" --merge --match-head-commit "$sha"
 echo "merge-pr: merged PR #$n at head $sha (gate $level passed on that head)"
+
+# Free the merged PR's build folders. Best-effort: the merge stands whatever happens here.
+cleanup_rc=0
+"$repo/scripts/clean-targets" --after-merge "$n" "$sha" || cleanup_rc=$?
+if ((cleanup_rc != 0)); then
+  echo "merge-pr: warning: post-merge cleanup failed (exit $cleanup_rc); PR #$n is merged" >&2
+fi
 
 # Update the local refs. Concurrent fetches in other worktrees can race on ref locks
 # ("cannot lock ref"), so retry once.

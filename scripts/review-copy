@@ -4,6 +4,11 @@
 # checkout of every tracked file (via a throwaway index, so `export-ignore` attributes don't
 # drop files) with no .git, and cargo uses its own target dir inside it.
 # (A2/B6 in docs/orchestration-review.md)
+# Cargo in the copy writes no incremental compilation data (slice tooling/02, B10): the copy gets
+# an untracked .cargo/config.toml with `[build] incremental = false`. If the head tracks its own
+# .cargo/config.toml (or .cargo/config), that file is left exactly as checked out and a warning
+# says incremental data stays on (set CARGO_INCREMENTAL=0 by hand there).
+# The copy is removed by scripts/clean-targets once its PR is merged or closed, or it is idle.
 #
 # Usage: scripts/review-copy <n> <agent-name>     prints the copy's path
 set -euo pipefail
@@ -27,5 +32,11 @@ GIT_INDEX_FILE="$index" git read-tree "$head"
 GIT_INDEX_FILE="$index" git checkout-index --all --prefix="$dir/"
 rm -f "$index"
 printf '%s\n' "$head" >"$dir/.review-head"
+if [[ -e "$dir/.cargo/config.toml" || -e "$dir/.cargo/config" ]]; then
+  echo "review-copy: warning: the head tracks a cargo config; left as is, so incremental compilation stays on (CARGO_INCREMENTAL=0 turns it off)" >&2
+else
+  mkdir -p "$dir/.cargo"
+  printf '# Written by scripts/review-copy (not tracked): a throwaway copy needs no incremental data.\n[build]\nincremental = false\n' >"$dir/.cargo/config.toml"
+fi
 echo "review-copy: PR #$n head $head"
 echo "$dir"
