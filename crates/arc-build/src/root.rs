@@ -31,8 +31,8 @@ use crate::error::{Phase, PhaseError};
 use crate::implement::{Feedback, HostEnv, HostFault, RunError, run_function};
 use crate::judge::{Judge, Reference, Verdict};
 use crate::library::FunctionLibrary;
-use crate::phases::{Asker, Builder};
-use crate::{prompts, validate};
+use crate::phases::{Asker, Builder, checked};
+use crate::{BuilderConfig, prompts, validate};
 
 /// One parameter as T sees it and an entry record keeps it: no value (D44 e, h). A store
 /// manifest keeps it with the same fields (D45 b).
@@ -102,6 +102,23 @@ pub struct RootTexts<'a> {
     pub transcript: &'a str,
     /// The golden label: J's expected answer.
     pub golden: &'a str,
+}
+
+impl RootTexts<'_> {
+    /// For `build_cache` and root validation (D44 b, D52 g; [`prompts::sent_text_problem`]): the
+    /// query (`max_query_bytes`), the transcript (`max_transcript_bytes`), then the golden
+    /// label, also J's expected answer (`min(max_text_bytes, max_query_bytes)`).
+    pub(crate) fn problems(self, cfg: &BuilderConfig) -> Vec<String> {
+        let golden_cap = cfg.max_text_bytes.min(cfg.max_query_bytes);
+        [
+            ("query", self.query, cfg.max_query_bytes),
+            ("transcript", self.transcript, cfg.max_transcript_bytes),
+            ("golden label", self.golden, golden_cap),
+        ]
+        .into_iter()
+        .filter_map(|(what, text, cap)| prompts::sent_text_problem(what, text, cap))
+        .collect()
+    }
 }
 
 /// Which stage failed (D44 g).
@@ -297,11 +314,7 @@ impl Builder {
     fn root_inputs<'a>(
         &self,
         analysis: &'a Analysis,
-        RootTexts {
-            query,
-            transcript,
-            golden,
-        }: RootTexts<'_>,
+        texts: RootTexts<'_>,
         reference: &Reference,
         judge: &Judge,
         library: &FunctionLibrary,
@@ -309,32 +322,14 @@ impl Builder {
         let cfg = self.config();
         let mut problems = validate::parameters(&analysis.parameters, cfg);
         problems.extend(validate::plan(&analysis.plan, &analysis.parameters, cfg));
-        let texts = [
-            ("query", query, cfg.max_query_bytes),
-            ("transcript", transcript, cfg.max_transcript_bytes),
-            // Also J's expected answer (`max_query_bytes`), as in `build_cache` (D52 g).
-            (
-                "golden label",
-                golden,
-                cfg.max_text_bytes.min(cfg.max_query_bytes),
-            ),
-        ];
-        for (what, text, cap) in texts {
-            if let Some(len) = prompts::over_cap(text, cap) {
-                problems.push(format!(
-                    "the {what} is at least {len} bytes as sent, over the cap of {cap}"
-                ));
-            } else if text.trim().is_empty() {
-                problems.push(format!("the {what} is empty"));
-            }
-        }
+        problems.extend(texts.problems(cfg));
         if let Err(e) = judge.check_reference(reference) {
             problems.push(e.to_string());
         }
         if !Arc::ptr_eq(self.budget(), judge.budget()) {
             problems.push("the judge must share the builder's build budget".to_owned());
         }
-        if analysis.parameters.template == query {
+        if analysis.parameters.template == texts.query {
             problems
                 .push("the template is the query itself: the entry keys must differ".to_owned());
         }
@@ -376,7 +371,7 @@ impl Builder {
             Asker::new(client, cfg, budget, Role::Target, phase).with_free_field("parameters");
         let reply = asker.ask(prompts::extract_system(), &data, |r: ExtractionReply| {
             let problems = extraction_problems(&r.parameters, specs);
-            (r.parameters, problems)
+            checked((r.parameters, problems))
         });
         match reply.await {
             Ok(values) => Ok(Ok(values)),

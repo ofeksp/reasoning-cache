@@ -2,7 +2,7 @@
 
 /// The semantic function.
 pub fn run() -> Result<(), String> {
-    arc_guest::narrate("echo").map_err(|e| e.to_string())
+    arc_guest::narrate("echo").map_err(String::from)
 }
 
 arc_guest::export_function!(run);

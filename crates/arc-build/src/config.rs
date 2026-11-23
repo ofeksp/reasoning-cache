@@ -193,9 +193,10 @@ pub struct BuilderConfig {
     /// Phase 5: "repeated N times"; the paper gives no N). Default 3, at least 1, at most
     /// [`MAX_EXTRACTION_ROUND_TRIPS`]; D8 says calibrate later (D44 d).
     pub extraction_round_trips: u8,
-    /// Whole-pipeline attempts of one `build_cache` (§2.2.1 gives no retry policy): only a
-    /// failed root validation starts the next attempt, from Phase 1 with a fresh library.
-    /// Default 1 (no retry), at least 1, at most [`MAX_BUILD_ATTEMPTS`] (D46 c).
+    /// Whole-pipeline attempts of one `build_cache` (§2.2.1 gives no retry policy): a failed
+    /// root validation or an `ImplementError::Exhausted` function (D52 h) starts the next
+    /// attempt while attempts remain, from Phase 1 with a fresh library; every other error
+    /// ends the build. Default 1 (no retry), at least 1, at most [`MAX_BUILD_ATTEMPTS`] (D46 c).
     pub build_attempts: u8,
     /// Pipeline-wide caps of one `build_cache` run (D52 e). The [`crate::BuildBudget`] counts
     /// against its own config's caps, which a builder's or judge's config must equal.

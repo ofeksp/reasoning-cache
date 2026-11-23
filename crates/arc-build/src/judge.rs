@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use crate::config::{BuilderConfig, ConfigError};
 use crate::cost::BuildBudget;
 use crate::error::{Phase, PhaseError};
-use crate::phases::{Asker, check_len};
+use crate::phases::{Asker, check_len, checked};
 use crate::{prompts, validate};
 
 /// Most critiques one failing verdict may carry (D38).
@@ -180,12 +180,13 @@ impl Judge {
         Ok(())
     }
 
-    /// The critiques of a valid verdict (empty for a pass) and its problems.
-    fn check_verdict(&self, v: VerdictReply) -> (Vec<String>, Vec<String>) {
+    /// The critiques of a valid verdict (empty for a pass), or its problems.
+    fn check_verdict(&self, v: VerdictReply) -> Result<Vec<String>, Vec<String>> {
         let n = v.critiques.len();
         if v.pass && n > 0 {
-            let problem = format!("a pass carries no critiques, but this one has {n}");
-            return (v.critiques, vec![problem]);
+            return Err(vec![format!(
+                "a pass carries no critiques, but this one has {n}"
+            )]);
         }
         let mut problems = Vec::new();
         if !v.pass && n == 0 {
@@ -203,7 +204,7 @@ impl Judge {
                 .enumerate()
                 .filter_map(|(i, c)| validate::text_problem(format_args!("critique {i}"), c, cap)),
         );
-        (v.critiques, problems)
+        checked((v.critiques, problems))
     }
 }
 

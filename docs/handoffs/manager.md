@@ -25,7 +25,8 @@ is `docs/slices/M4/README.md`.
 **Quality track first (user, 2026-11-23).** The user asked for a whole-repo quality review
 (Codex, 7 passes) and then to fix it with parallel leads, before the M4 integration review.
 Plan: `docs/slices/quality/README.md`; triage: `docs/reviews/quality-2026-11-triage.md`.
-Reserved decision numbers: D56 (quality/01), D57 (quality/02), D58 (quality/03).
+Wave 1 merged 2026-11-23 (#116, #117, #118; D56-D58 unused). Wave 2 reserves D59 (04), D60 (06),
+D61 (08).
 
 **Stopped here on purpose (user, 2026-11-22).** The manager stopped before the M4 integration
 review. The user clears the context and updates the orchestration first. Next, under the updated

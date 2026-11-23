@@ -250,8 +250,14 @@ impl Builder {
             Role::Builder,
             phase,
         );
+        let check = |reply| checked(check(reply));
         asker.ask(prompts::system(task), data, check).await
     }
+}
+
+/// `value` when `problems` is empty, else the problems ([`Asker::ask`]'s check).
+pub(crate) fn checked<T>((value, problems): (T, Vec<String>)) -> Result<T, Vec<String>> {
+    problems.is_empty().then_some(value).ok_or(problems)
 }
 
 /// One model role's parse -> validate -> re-ask loop (D37), shared by B's phases and the judge
@@ -293,15 +299,15 @@ impl<'a> Asker<'a> {
     }
 
     /// Ask, then parse and validate the reply; re-ask with the reply and its problems at most
-    /// `max_format_retries` times. `check` turns the parsed reply into the result and its
-    /// problems. Client errors, truncation, oversized replies and build-budget refusals end
-    /// the loop at once. Every reply is charged to the budget before it is inspected; a client
-    /// error, or a dropped future, charges the call's full estimate (D43 c).
+    /// `max_format_retries` times. `check` turns the parsed reply into the result, or its
+    /// problems ([`checked`]). Client errors, truncation, oversized replies and build-budget
+    /// refusals end the loop at once. Every reply is charged to the budget before it is
+    /// inspected; a client error, or a dropped future, charges the call's full estimate (D43 c).
     pub(crate) async fn ask<R: DeserializeOwned, T>(
         &self,
         system: String,
         data: &Value,
-        check: impl Fn(R) -> (T, Vec<String>),
+        check: impl Fn(R) -> Result<T, Vec<String>>,
     ) -> Result<T, PhaseError> {
         let phase = self.phase;
         let role = self.client.roles().get(self.role);
@@ -328,14 +334,9 @@ impl<'a> Asker<'a> {
                 let len = text.len();
                 return Err(PhaseError::ReplyTooLarge { phase, len, cap });
             }
-            let problems = match parse_artifact::<R>(&text, self.free) {
-                Ok(reply) => {
-                    let (artifact, problems) = check(reply);
-                    if problems.is_empty() {
-                        return Ok(artifact);
-                    }
-                    problems
-                }
+            let problems = match parse_artifact::<R>(&text, self.free).map(&check) {
+                Ok(Ok(artifact)) => return Ok(artifact),
+                Ok(Err(problems)) => problems,
                 Err(problem) => vec![problem],
             };
             let problems = summarize(problems, cap);
@@ -532,13 +533,14 @@ fn extract_json(text: &str) -> Result<Value, String> {
 
 /// Whether `s` has a `{` that opens a JSON object (followed by `"` or `}`) or a `[` that opens
 /// a JSON array (followed by `"`, `{`, `[` or `]`), so prose such as `{{1}}` or `[1]` does not
-/// count.
+/// count. The gap after the bracket is skipped as [`str::trim_start`] does (Unicode
+/// whitespace); any prose, multibyte included, may surround it.
 fn looks_like_json(s: &str) -> bool {
     s.char_indices().any(|(i, c)| {
-        let next = s[i + 1..].trim_start();
+        let next = || s[i + c.len_utf8()..].trim_start();
         match c {
-            '{' => next.starts_with(['"', '}']),
-            '[' => next.starts_with(['"', '{', '[', ']']),
+            '{' => next().starts_with(['"', '}']),
+            '[' => next().starts_with(['"', '{', '[', ']']),
             _ => false,
         }
     })

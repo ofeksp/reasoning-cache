@@ -70,7 +70,7 @@ use crate::root::{
 use crate::store::{
     self, CacheStore, Dir, FileProblem, MANIFEST_FILE, StoreError, StoreKey, io_at,
 };
-use crate::{BuilderConfig, ConfigError, prompts};
+use crate::{BuilderConfig, ConfigError};
 
 /// The lock file in the store directory (D46 d): empty, never listed in or read by a manifest.
 pub const LOCK_FILE: &str = ".arc-build.lock";
@@ -377,12 +377,14 @@ fn is_component_name(name: &str) -> bool {
 
 /// §2.2.1 end to end for `(query, transcript, golden)` (D46): builds the cache and saves it,
 /// signed with `key`, in `store_dir`. Caller errors, an unsafe store directory, a held lock or
-/// an existing manifest are refused before any model call. Only a failed root validation is
-/// retried, from Phase 1 with a fresh library, up to `build_attempts` (blind: B is not shown
-/// the failure). Every B, J, T and primitive call is metered against one [`BuildBudget`], and
-/// the build's B, J and T calls, their bytes, its candidate builds and its wall time until the
-/// save starts are capped ([`BuilderConfig::caps`], D52 e). The wall-time cap needs a runtime
-/// with tokio's time driver (refused as invalid input otherwise).
+/// an existing manifest are refused before any model call. A failed root validation or an
+/// [`ImplementError::Exhausted`] function starts the next attempt while attempts remain
+/// (`build_attempts`, D52 h), from Phase 1 with a fresh library (blind: B is not shown the
+/// failure); every other error ends the build. Every B, J, T and primitive call is metered
+/// against one [`BuildBudget`], and the build's B, J and T calls, their bytes, its candidate
+/// builds and its wall time until the save starts are capped ([`BuilderConfig::caps`], D52 e).
+/// The wall-time cap needs a runtime with tokio's time driver (refused as invalid input
+/// otherwise).
 ///
 /// # Errors
 /// [`BuildFailure`]: the [`BuildError`], the attempts started, the spend and the usage.
@@ -507,27 +509,8 @@ fn timer_enabled() -> bool {
 fn check_inputs(texts: RootTexts<'_>, env: &BuildEnv) -> Result<(), BuildError> {
     let cfg = &env.builder;
     cfg.validate().map_err(BuildError::Config)?;
-    let mut problems = Vec::new();
-    // As sent (escaped, D52 g), as every phase measures them; the golden label is also J's
-    // expected answer (`max_query_bytes`).
-    let checks = [
-        ("query", texts.query, cfg.max_query_bytes),
-        ("transcript", texts.transcript, cfg.max_transcript_bytes),
-        (
-            "golden label",
-            texts.golden,
-            cfg.max_text_bytes.min(cfg.max_query_bytes),
-        ),
-    ];
-    for (what, text, cap) in checks {
-        if let Some(len) = prompts::over_cap(text, cap) {
-            problems.push(format!(
-                "the {what} is at least {len} bytes as sent, over the cap of {cap}"
-            ));
-        } else if text.trim().is_empty() {
-            problems.push(format!("the {what} is empty"));
-        }
-    }
+    // As sent (escaped, D52 g), as every phase measures them.
+    let mut problems = texts.problems(cfg);
     if let Err(e) = env.host.validate() {
         problems.push(e.to_string());
     }
@@ -662,14 +645,9 @@ async fn run(
                 }
             })?;
         for id in &analysis.plan.order {
-            let implemented = builder.implement(
-                &analysis,
-                texts.transcript,
-                id,
-                &p.host,
-                &p.judge,
-                &mut library,
-            );
+            let (transcript, host, judge) = (texts.transcript, &p.host, &p.judge);
+            let implemented =
+                builder.implement(&analysis, transcript, id, host, judge, &mut library);
             match implemented.await {
                 Ok(_) => {}
                 // B failed on feedback it was given: a fresh plan may decompose differently.

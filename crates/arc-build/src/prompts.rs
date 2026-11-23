@@ -216,6 +216,17 @@ pub fn over_cap(text: &str, cap: usize) -> Option<usize> {
     Some(sent_text_len(text)).filter(|&len| len > cap)
 }
 
+/// The problem with one caller text (D44 b, D52 g), if any: over `cap` as sent
+/// ([`over_cap`]), or empty after trimming.
+pub(crate) fn sent_text_problem(what: &str, text: &str, cap: usize) -> Option<String> {
+    let problem = match over_cap(text, cap) {
+        Some(len) => format!("at least {len} bytes as sent, over the cap of {cap}"),
+        None if text.trim().is_empty() => "empty".to_owned(),
+        None => return None,
+    };
+    Some(format!("the {what} is {problem}"))
+}
+
 /// Bytes `c` takes in a JSON string as `serde_json` writes it, `<` as six.
 pub(crate) fn sent_char_len(c: char) -> usize {
     match c {
