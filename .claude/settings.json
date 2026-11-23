@@ -46,7 +46,7 @@
           {
             "type": "command",
             "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/gate-hook.sh test",
-            "timeout": 600
+            "timeout": 60
           }
         ]
       }
