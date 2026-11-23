@@ -207,7 +207,8 @@ fn registry_files_over_the_cap_are_refused() {
     ] {
         let original = std::fs::read(path).unwrap();
         let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
-        file.set_len(max + 1).unwrap();
+        // Far over the cap, so the refusal must carry the declared size (not `max + 1`).
+        file.set_len(2 * max).unwrap();
         drop(file);
         let (cache, config) = private_config(&base.join(format!("run-{what}")), &user);
         match build_function_with(ECHO, &SourceGate::default(), &cache, &config, &fake()) {
@@ -222,7 +223,7 @@ fn registry_files_over_the_cap_are_refused() {
             }) => {
                 assert_eq!(
                     (p.as_str(), w, size, m),
-                    (package.as_str(), what, max + 1, max)
+                    (package.as_str(), what, 2 * max, max)
                 );
             }
             other => panic!("{what}: expected TooLarge, got {other:?}"),

@@ -32,7 +32,7 @@ use std::sync::Arc;
 
 use arc_core::{DescriptionRegistry, RegistryError, Value};
 use arc_embed::{Embedder, OverCap, read_capped};
-use arc_host::function_build::component_file_name as component_name;
+use arc_host::function_build::component_file_name;
 use arc_host::{CacheModule, ComponentDigest, Executor, HostError, SourceError, SourceGate};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
@@ -399,7 +399,7 @@ impl CacheStore {
         let mut functions = Vec::new();
         let mut checked = BTreeSet::new();
         for (description, entry) in library.entries() {
-            let name = component_name(&entry.source);
+            let name = component_file_name(&entry.source);
             let parent = entry.component.parent().and_then(|p| p.canonicalize().ok());
             if entry.component.file_name() != Some(name.as_ref())
                 || parent != Some(canonical.clone())
@@ -615,7 +615,7 @@ fn entries_json(
             template: (*template).to_owned(),
             query: (*query).to_owned(),
             root: record.root.clone(),
-            component: component_name(&root.source),
+            component: component_file_name(&root.source),
             digest: record.digest.to_string(),
             parameters: record.parameters.clone(),
         });
@@ -642,7 +642,7 @@ fn check_functions(
             let (what, value) = (DuplicateKind::Description, description);
             return Err(StoreError::Duplicate { what, value });
         }
-        if f.component != component_name(&f.source) {
+        if f.component != component_file_name(&f.source) {
             return Err(StoreError::BadComponentName { description });
         }
         let Some(digest) = parse_digest(&f.digest) else {

@@ -5,7 +5,8 @@
 use std::io::Read;
 
 /// [`read_capped`] refused the input: it is over the cap.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("{size} bytes is over the cap")]
 pub struct OverCap {
     /// The size seen: the declared length when that is over the cap, else the bytes read
     /// (at most the cap + 1).
@@ -23,7 +24,8 @@ pub fn read_capped(
     if let Some(size) = declared.filter(|&d| d > cap) {
         return Ok(Err(OverCap { size }));
     }
-    let mut bytes = Vec::new();
+    // Within the cap here, so the declared length bounds the allocation.
+    let mut bytes = Vec::with_capacity(declared.and_then(|d| usize::try_from(d).ok()).unwrap_or(0));
     reader.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
     let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     Ok(if size > cap {
@@ -55,6 +57,15 @@ mod tests {
             self.0 += buf.len() as u64;
             Ok(buf.len())
         }
+    }
+
+    /// A declared length within the cap sizes the buffer exactly (no doubling growth).
+    #[test]
+    fn declared_length_preallocates_exactly() {
+        let bytes = read_capped(&[7u8; 1000][..], 4096, Some(1000))
+            .unwrap()
+            .unwrap();
+        assert_eq!((bytes.len(), bytes.capacity()), (1000, 1000));
     }
 
     #[test]

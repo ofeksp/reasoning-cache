@@ -500,31 +500,35 @@ impl PriceTable {
     /// `fallback_multiplier` and flagged, which stops the run after that one call, so the
     /// overshoot is bounded to one call.
     pub fn max_cost(&self, request: &MessagesRequest) -> Result<MicroUsd, PricingError> {
-        self.max_cost_counted(request).1
+        self.bound(request, || json_len(request))
     }
 
     /// [`Self::max_cost`] and the bytes it priced ([`json_len`], `None` if `request` does not
-    /// serialise), from one serialisation, counted whatever the pricing outcome (D52 e).
+    /// serialise), from one serialisation. Unlike [`Self::max_cost`], it counts before any
+    /// model lookup, so the count is there whatever the pricing outcome (a build caps a
+    /// request's bytes before it reports a pricing error, D52 e).
     pub fn max_cost_counted(
         &self,
         request: &MessagesRequest,
     ) -> (Option<u64>, Result<MicroUsd, PricingError>) {
         let bytes = json_len(request);
-        (bytes.as_ref().ok().copied(), self.bound(request, bytes))
+        let count = bytes.as_ref().ok().copied();
+        (count, self.bound(request, || bytes))
     }
 
-    /// [`Self::max_cost`] of `request`, serialised in `bytes`; an unknown model comes first.
+    /// [`Self::max_cost`] of `request`: every model is looked up first, and only then are the
+    /// request's serialised bytes taken from `bytes`.
     fn bound(
         &self,
         request: &MessagesRequest,
-        bytes: Result<u64, serde_json::Error>,
+        bytes: impl FnOnce() -> Result<u64, serde_json::Error>,
     ) -> Result<MicroUsd, PricingError> {
         let fallbacks = request.fallbacks.iter().flatten().map(|f| f.model.as_str());
         let models = std::iter::once(request.model.as_str())
             .chain(fallbacks)
             .map(|m| self.model(m))
             .collect::<Result<Vec<_>, _>>()?;
-        let bytes = bytes.map_err(PricingError::Serialize)?;
+        let bytes = bytes().map_err(PricingError::Serialize)?;
         let output = u64::from(request.max_tokens.get());
         let opaque = request
             .messages

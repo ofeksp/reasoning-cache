@@ -12,10 +12,10 @@ use super::*;
 fn walk(source: &str, depth: usize, run: usize) -> Result<(), (&'static str, usize)> {
     let tokens = TokenStream::from_str(source).unwrap();
     check_nesting(&tokens, depth, run).map_err(|e| match e {
-        Exceeded::Depth(s) => ("depth", s.start().column + 1),
-        Exceeded::Run(s, applied) => {
-            assert_eq!(applied, run.min(MAX_RUN_CEILING), "the applied run limit");
-            ("run", s.start().column + 1)
+        Exceeded::Depth { at } => ("depth", at.start().column + 1),
+        Exceeded::Run { at, limit } => {
+            assert_eq!(limit, run.min(MAX_RUN_CEILING), "the applied run limit");
+            ("run", at.start().column + 1)
         }
     })
 }
@@ -80,19 +80,28 @@ fn a_run_above_the_ceiling_is_clamped() {
     ));
 }
 
+/// The thread names are a closed set, so no caller can pass one `std::thread::Builder` panics
+/// on (an interior NUL); each runs `f` and returns its value.
 #[test]
-fn parse_thread_returns_the_value_on_a_named_thread() {
-    let name = on_parse_thread("arc-test-parse", || {
-        std::thread::current().name().map(str::to_owned)
-    })
-    .unwrap();
-    assert_eq!(name.as_deref(), Some("arc-test-parse"));
+fn parse_threads_carry_the_callers_names() {
+    for (thread, expected) in [
+        (ParseThread::SourceGate, "arc-source-gate"),
+        (ParseThread::NarrationCheck, "arc-narration-check"),
+    ] {
+        let name =
+            on_parse_thread(thread, || std::thread::current().name().map(str::to_owned)).unwrap();
+        assert_eq!(name.as_deref(), Some(expected));
+    }
 }
 
 #[test]
 fn parse_thread_reports_a_panic_as_its_own_fault() {
-    let r = on_parse_thread("arc-test-panic", || -> u8 { panic!("a host bug") });
+    let r = on_parse_thread(ParseThread::SourceGate, || -> u8 { panic!("a host bug") });
     assert!(matches!(r, Err(ParseThreadError::Panicked)), "{r:?}");
+    assert_eq!(
+        r.unwrap_err().to_string(),
+        "the parse thread panicked (a host bug)"
+    );
 }
 
 /// Recursion that keeps a 16 KiB frame per level: `n` levels need at least `n` × 16 KiB of
@@ -114,7 +123,7 @@ fn deep(n: usize) -> u64 {
 #[allow(clippy::cast_possible_truncation)]
 fn parse_thread_has_the_large_stack() {
     let n = 1024;
-    let sum = on_parse_thread("arc-test-stack", || deep(n)).unwrap();
+    let sum = on_parse_thread(ParseThread::NarrationCheck, || deep(n)).unwrap();
     let expected: u64 = (1..=n).map(|i| u64::from(i as u8)).sum();
     assert_eq!(sum, expected);
 }

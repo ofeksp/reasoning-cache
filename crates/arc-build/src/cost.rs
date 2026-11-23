@@ -288,10 +288,11 @@ impl BuildBudget {
     }
 
     /// Counts `role`'s call and reserves `request`'s maximum cost, or refuses it (D43 b,
-    /// D52 e): the pipeline caps first (`role`'s calls, the request's bytes as priced, counted
-    /// whatever the pricing outcome, `u64::MAX` if unserialisable; the replies' bytes so far), then the pricing error, then the cost, so a cap refusal reserves
-    /// nothing. The checks, the count and the reservation are one step under the lock, so
-    /// concurrent calls cannot jointly overshoot.
+    /// D52 e): the pipeline caps first (`role`'s calls; the request's bytes as priced, counted
+    /// whatever the pricing outcome and `u64::MAX` if it does not serialise; the replies' bytes
+    /// so far), then the pricing error, then the cost, so a cap refusal reserves nothing. The
+    /// checks, the count and the reservation are one step under the lock, so concurrent calls
+    /// cannot jointly overshoot.
     pub(crate) fn reserve(
         &self,
         role: Role,

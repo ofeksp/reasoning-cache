@@ -510,6 +510,13 @@ mod tests {
             read_capped(&f, 2).unwrap_err(),
             "3 bytes exceeds max_file_bytes 2"
         );
+        // Far over the cap the message names the declared size, not the bounded read's 3.
+        let big = dir.join("big");
+        std::fs::write(&big, b"0123456789").unwrap();
+        assert_eq!(
+            read_capped(&big, 2).unwrap_err(),
+            "10 bytes exceeds max_file_bytes 2"
+        );
         assert!(
             read_capped(&dir, 100)
                 .unwrap_err()

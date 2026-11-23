@@ -557,10 +557,13 @@ fn nesting_depth_limit() {
 
 #[test]
 fn deep_bracket_nesting_does_not_overflow() {
-    let n = 200_000;
+    // Within the size cap, so the walk itself (not the size check) refuses it.
+    let n = 100_000;
     let src = body(&format!("let _x = {}1{};", "[".repeat(n), "]".repeat(n)));
+    assert!(src.len() <= SourceGate::default().max_source_bytes());
     let errors = gate_errors(&src);
     assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert_eq!(errors[0].construct, "nesting depth");
 }
 
 /// Constructs that make `syn` recurse without brackets, at the largest size the gate accepts

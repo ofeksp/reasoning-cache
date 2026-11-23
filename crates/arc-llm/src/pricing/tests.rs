@@ -935,3 +935,22 @@ fn max_cost_counted_counts_independently_of_pricing() {
         Err(PricingError::UnknownModel(_))
     ));
 }
+
+/// quality/07 round 2: pricing looks every model up before it counts the request's bytes, so
+/// [`PriceTable::max_cost`] does not serialise a request it refuses for an unknown model.
+#[test]
+fn models_are_looked_up_before_the_bytes_are_counted() {
+    let t = with_sonnet();
+    for req in [
+        request("no-such-model", "hello", 10, &[]),
+        request(OPUS, "hello", 10, &["no-such-fallback"]),
+    ] {
+        let r = t.bound(&req, || panic!("counted before the model lookup"));
+        assert!(matches!(r, Err(PricingError::UnknownModel(_))), "{r:?}");
+    }
+    let req = request(OPUS, "hello", 10, &[SONNET]);
+    assert_eq!(
+        t.bound(&req, || json_len(&req)).unwrap(),
+        t.max_cost(&req).unwrap()
+    );
+}
