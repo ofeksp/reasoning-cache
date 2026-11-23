@@ -619,5 +619,15 @@ grep -q "freed" "$t/cap.out" && ! grep -qi "syntax error" "$t/cap.out" && ok "G5
 set +e; (cd "$repo" && GATE_PR_TARGET_DIR="$gpt" exec "$repo/scripts/gate-pr" 31 test) >"$t/gpafter.out" 2>&1; rg=$?; set -e
 [[ $rg == 0 ]] && ok "B4: the next gate-pr run on the trimmed target works" || bad "B4: gate-pr after trim exit $rg" "$t/gpafter.out"
 
+# --- G10: an upstream that origin's fetch refspec does not cover is never "gone" ------------------
+mkwt narrow --push
+mktarget "$wts/narrow/target"
+g -C "$repo" config --replace-all remote.origin.fetch '+refs/heads/main:refs/remotes/origin/main'
+g -C "$repo" update-ref -d refs/remotes/origin/narrow # missing locally, though origin still has it
+run_ct narrow.out --gate-pr-cap-gb 100
+g -C "$repo" config --replace-all remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+exists "$wts/narrow/target/debug/deps/libbig.rlib" && ok "G10: an upstream outside origin's fetch refspec is not gone" ||
+  bad "G10: narrow refspec" "$t/narrow.out"
+
 decoys_ok && ok "Bounds: decoys survive every run" || bad "Bounds: decoy touched at the end"
 exit "$fail"
