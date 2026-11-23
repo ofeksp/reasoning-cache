@@ -532,13 +532,14 @@ fn extract_json(text: &str) -> Result<Value, String> {
 
 /// Whether `s` has a `{` that opens a JSON object (followed by `"` or `}`) or a `[` that opens
 /// a JSON array (followed by `"`, `{`, `[` or `]`), so prose such as `{{1}}` or `[1]` does not
-/// count.
+/// count. The gap after the bracket is skipped as [`str::trim_start`] does (Unicode
+/// whitespace); any prose, multibyte included, may surround it.
 fn looks_like_json(s: &str) -> bool {
     s.char_indices().any(|(i, c)| {
-        let next = s[i + 1..].trim_start();
+        let next = || s[i + c.len_utf8()..].trim_start();
         match c {
-            '{' => next.starts_with(['"', '}']),
-            '[' => next.starts_with(['"', '{', '[', ']']),
+            '{' => next().starts_with(['"', '}']),
+            '[' => next().starts_with(['"', '{', '[', ']']),
             _ => false,
         }
     })
