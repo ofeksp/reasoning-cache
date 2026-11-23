@@ -36,9 +36,11 @@ n/a (infrastructure; D50 b, d).
   whatever other elements look like, and an element cut off by the end of readable input
   contributes the members read before the cut, **including the prefix of a string the input
   ends inside** (a kept `Decode` body is truncated, often mid-string; valid escapes in that
-  prefix decoded). Non-string members are ignored. An element with several `text` (resp.
-  `thinking`) members contributes all of them in order; an element counts as `text` (resp.
-  `thinking`) if any of its `type` members says so. If the top level has more than one
+  prefix decoded). Non-string members are ignored. Repeated members follow the reader: the last
+  `type` member of an element decides its type, and its last `text` (resp. `thinking`) member is
+  the one it contributes (the reader decodes each block through a `Value`, where the last value
+  wins; adding every value instead would put a decoy string between a key's halves: security
+  round 1, comment 7113076037). If the top level has more than one
   `content` member, each one's elements count, in document order.
 - Text and thinking are **separate** views, not interleaved: no reader joins them (D20: `text()`
   never includes thinking), so a key split across a text and a thinking block is out of scope.
@@ -118,6 +120,9 @@ mutant). Names are suggestions; the behaviour is binding.
   `scan::tests::may_contain_split_secret_in_truncated_body`: the repro body cut off (no
   backslash anywhere) both after the second half's closing quote and **inside** the second
   half's string, after the key's last character, makes `may_contain` true.
+- Duplicate members (security round 1): `{"type":"text","text":"w","text":"<second half>"}`
+  after `text "<first half>"`, and a middle block `{"type":"text","type":"mystery","text":"w"}`,
+  are refused and `may_contain` is true; the differential test covers duplicate members.
 - `replay::tests::escaped_split_secret_across_text_blocks_is_refused`: the
   `{"k":"sk\u002d` / `ant-api03-X"}` split (recorder and `may_contain`).
 - The differential test in "Agrees with the reader".
@@ -150,3 +155,7 @@ and unescaped views (criterion, test); the overflow tests are made non-vacuous; 
 members specified; differential test against `text()` added; text/thinking interleaving
 excluded with its reason; the non-2xx option made binding (every body). Size estimate is likely
 low; the 200-line stop rule stands.
+
+Amended after round 1 (security major, comment 7113076037): repeated members follow the reader
+(last wins), replacing the spec-review rule "all of them / any `type`", which let a decoy string
+split a key.
