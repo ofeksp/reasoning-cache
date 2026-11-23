@@ -47,3 +47,4 @@ them. A sixth open row mid-milestone triggers a cleanup slice.
 
 | Finding | Source | Why deferred | Target |
 |---|---|---|---|
+| Gate too slow: a merge costs ~25 min (pre-push `gate test` ~12 + `merge-pr` `gate full` 13+). (1) nextest grew from ~200 s to 536 s in M4: `arc-build` `store::tests`/`driver::tests` each compile a wasm guest (15-32 s each); share one prebuilt component per test binary or fake the build where compiling is not under test (overlaps the #95 follow-up: those tests are not in the `function-build` group). (2) script tests run serially and `git-env-isolation.test.sh` reruns all of them; parallelise and narrow it. (3) script tests leak child processes (fake `scripts/gate test` loops, `clean-targets.test.sh`'s `sleepy` build script; 7 found alive 5-15 h later): kill the process group on exit. | Manager, PR #111 merge timing (2026-11-23) | Owner: wanted, not now (2026-11-23) | Tooling slice C, when the owner schedules it |
