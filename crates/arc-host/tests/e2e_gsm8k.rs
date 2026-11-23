@@ -261,7 +261,7 @@ impl Gsm8k {
         let config = HostConfig::default();
         let exec = Executor::new(&config).unwrap();
         let embedder: Arc<dyn Embedder> = Arc::new(FakeEmbedder::new(DIM).unwrap());
-        let mut registry = FunctionRegistry::new(Arc::clone(&embedder), &config).unwrap();
+        let mut registry = config.function_registry(Arc::clone(&embedder)).unwrap();
         let mut builds = Vec::new();
         for (description, file) in [
             (ENTRY, "entry.rs"),
@@ -294,7 +294,7 @@ impl Gsm8k {
         ctx.store("an unrelated count of pears", json!(5)).unwrap();
         let root = entries(&ctx);
         let frame = ctx
-            .enter(&outputs(&[("the weather today", json!("sunny"))]))
+            .enter(outputs(&[("the weather today", json!("sunny"))]))
             .unwrap();
         let outer = entries(&ctx);
         Caller {

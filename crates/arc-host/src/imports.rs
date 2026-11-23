@@ -1400,9 +1400,9 @@ pub(crate) fn test_state_with(
     primitives: Arc<dyn Primitives>,
 ) -> HostState {
     let embedder = Arc::new(arc_embed::FakeEmbedder::new(64).unwrap());
-    let registry = Arc::new(FunctionRegistry::new(embedder.clone(), config).unwrap());
+    let registry = Arc::new(config.function_registry(embedder.clone()).unwrap());
     let mut ctx = Context::new(embedder, arc_core::ContextConfig::default()).unwrap();
-    let frame = ctx.enter(&arc_core::Outputs::new()).unwrap();
+    let frame = ctx.enter(arc_core::Outputs::new()).unwrap();
     HostState::new(
         ctx,
         frame,

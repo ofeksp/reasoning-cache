@@ -100,7 +100,8 @@ impl<K> FlatIndex<K> {
     }
 
     /// Removes every entry whose key matches `pred`, keeping the relative order of
-    /// the rest. Returns how many entries were removed.
+    /// the rest. `pred` is called once per entry, in order. Returns how many entries were
+    /// removed.
     pub fn remove_where(&mut self, mut pred: impl FnMut(&K) -> bool) -> usize {
         let before = self.entries.len();
         self.entries.retain(|(key, _)| !pred(key));
@@ -181,6 +182,19 @@ impl<K> FlatIndex<K> {
     /// The entries in insertion order.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&K, &Embedding)> {
         self.entries.iter().map(|(k, e)| (k, e))
+    }
+
+    /// The keys in insertion order, mutably; embeddings and order stay as they are.
+    ///
+    /// The caller must not change the part of a key its embedding was computed from (e.g.
+    /// a description), or searches would rank that entry by a stale embedding.
+    pub fn keys_mut(&mut self) -> impl ExactSizeIterator<Item = &mut K> {
+        self.entries.iter_mut().map(|(k, _)| k)
+    }
+
+    /// Consumes the index and returns its keys in insertion order.
+    pub fn into_keys(self) -> impl ExactSizeIterator<Item = K> {
+        self.entries.into_iter().map(|(k, _)| k)
     }
 }
 
@@ -565,6 +579,50 @@ mod tests {
         assert_eq!(index.remove_where(|_| true), 4);
         assert!(index.is_empty());
         assert_eq!(index.remove_where(|_| true), 0);
+    }
+
+    #[test]
+    fn keys_mut_edits_in_place() {
+        let index = angled(&[("a", 10.0), ("b", 40.0), ("c", 80.0)]);
+        let mut edited: FlatIndex<(&str, u32)> = FlatIndex::new(2);
+        for (key, e) in index.iter() {
+            edited.insert((*key, 0), e.clone()).unwrap();
+        }
+        let q = emb(&[1.0, 0.3]);
+        let ranked = |i: &FlatIndex<(&'static str, u32)>| -> Vec<(&str, usize, u32)> {
+            let hits = i.search(&q, 3).unwrap();
+            hits.iter()
+                .map(|h| (h.key.0, h.position, h.score.to_bits()))
+                .collect()
+        };
+        let before = ranked(&edited);
+        for (i, key) in edited.keys_mut().enumerate() {
+            key.1 = u32::try_from(i).unwrap() + 1;
+        }
+        assert_eq!(edited.len(), 3);
+        let keys: Vec<_> = edited.iter().map(|(k, _)| *k).collect();
+        assert_eq!(
+            keys,
+            [("a", 1), ("b", 2), ("c", 3)],
+            "order kept, edits applied"
+        );
+        for ((_, e), (_, want)) in edited.iter().zip(index.iter()) {
+            assert_eq!(e, want, "embeddings unchanged");
+        }
+        assert_eq!(ranked(&edited), before, "search results unchanged");
+    }
+
+    #[test]
+    fn into_keys_in_insertion_order() {
+        let mut index = angled(&[("d", 120.0), ("a", 10.0), ("c", 80.0), ("b", 40.0)]);
+        let keys: Vec<&str> = index.clone().into_keys().collect();
+        assert_eq!(keys, ["d", "a", "c", "b"]);
+        assert_eq!(index.clone().into_keys().len(), 4);
+
+        assert_eq!(index.remove_where(|k| *k == "a"), 1);
+        let keys: Vec<&str> = index.into_keys().collect();
+        assert_eq!(keys, ["d", "c", "b"]);
+        assert_eq!(FlatIndex::<u8>::new(2).into_keys().count(), 0);
     }
 
     #[test]

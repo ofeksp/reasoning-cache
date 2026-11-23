@@ -40,7 +40,9 @@ pub(super) fn module(exec: &Executor, package: &str) -> CacheModule {
 /// An empty function registry: every `do` is `not-found`.
 fn no_functions(exec: &Executor) -> Arc<FunctionRegistry> {
     Arc::new(
-        FunctionRegistry::new(Arc::new(FakeEmbedder::new(DIM).unwrap()), exec.config()).unwrap(),
+        exec.config()
+            .function_registry(Arc::new(FakeEmbedder::new(DIM).unwrap()))
+            .unwrap(),
     )
 }
 
@@ -107,7 +109,7 @@ pub(super) fn two_layer_ctx_with(
         .unwrap();
     ctx.store("an unrelated root fact", json!(1)).unwrap();
     let root = entries(&ctx);
-    let frame = ctx.enter(&outputs(&[("an outer fact", json!(7))])).unwrap();
+    let frame = ctx.enter(outputs(&[("an outer fact", json!(7))])).unwrap();
     (ctx, frame, root)
 }
 
