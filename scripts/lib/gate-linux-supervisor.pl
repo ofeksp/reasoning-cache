@@ -1,10 +1,9 @@
-# scripts/gate-linux's supervisor (tooling/02 B14), sent as text from beside gate-linux, run in the
-# guest as `perl -e "$super" <timeout> <watch> <cmd...>` (no `#!` line): runs <cmd> in a new
-# session. <watch> = 1: fd 3 is the host connection; on EOF the run is stopped (exit
-# 125). <timeout> > 0: after that many seconds the run is stopped (prints timeout=<s>, exit 124).
-# Stopping = TERM to every process of the run (descendants of <cmd>, their process groups, and
-# its session where `ps -o sid` works), up to 10 s, then KILL. Otherwise it exits with <cmd>'s
-# status after a TERM to what <cmd> left behind.
+# scripts/gate-linux's supervisor (B14), sent as text, run in the guest as `perl -e "$super"
+# <timeout> <watch> <cmd...>` (no `#!` line): runs <cmd> in a new session. <watch> = 1: fd 3 is the
+# host connection; on EOF the run is stopped (exit 125). <timeout> > 0: after that many seconds the
+# run is stopped (prints timeout=<s>, exit 124). Stopping = TERM to every process of the run
+# (descendants of <cmd>, their process groups, and its session where `ps -o sid` works), up to
+# 10 s, then KILL. Otherwise it exits with <cmd>'s status after a TERM to what <cmd> left behind.
 use strict; use warnings; use POSIX qw(:sys_wait_h setsid);
 my ($timeout, $watch) = (shift @ARGV, shift @ARGV);
 my $host;

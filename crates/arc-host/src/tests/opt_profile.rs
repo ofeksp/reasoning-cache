@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 
 use toml::{Table, Value};
 
-use super::workspace_root;
+use super::workspace_toml;
 
 /// The Wasm compiler stack: Cranelift, wasmtime and the crates they compile through.
 fn is_compiler_stack(name: &str) -> bool {
@@ -81,7 +81,7 @@ fn profile_problems(manifest: &Table, lock: &Table) -> (Vec<String>, Vec<String>
         for (pkg, settings) in sub(table, "package").into_iter().flatten() {
             let whose = if pkg == "*" {
                 ""
-            } else if members.contains(pkg) {
+            } else if members.contains(pkg.split(['@', ':']).next().unwrap_or(pkg)) {
                 " for a workspace member"
             } else {
                 continue;
@@ -123,10 +123,8 @@ fn profile_problems(manifest: &Table, lock: &Table) -> (Vec<String>, Vec<String>
 /// This repository's profile holds the policy, and it optimises the compiler stack.
 #[test]
 fn opt_profile_this_repository() {
-    let read = |f: &str| -> Table {
-        toml::from_str(&std::fs::read_to_string(workspace_root().join(f)).unwrap()).unwrap()
-    };
-    let (problems, covered) = profile_problems(&read("Cargo.toml"), &read("Cargo.lock"));
+    let (problems, covered) =
+        profile_problems(&workspace_toml("Cargo.toml"), &workspace_toml("Cargo.lock"));
     assert!(problems.is_empty(), "{}", problems.join("\n"));
     for name in ["wasmtime", "cranelift-codegen", "regalloc2"] {
         assert!(covered.iter().any(|c| c == name), "{name}: {covered:?}");
@@ -156,8 +154,15 @@ fn lock(extra: &str) -> Table {
 #[rustfmt::skip]
 const CASES: &[(&str, &str, &str, &[&str])] = &[
     ("base", "{C}", "", &[]),
-    ("an uncovered cranelift crate", "{C}", "cranelift-x", &["Cargo.lock has cranelift-x,"]),
-    ("an uncovered wasmtime crate", "{C}", "wasmtime-x", &["Cargo.lock has wasmtime-x,"]),
+    ("integer 1 is optimised", "{R}opt-level = 1", "", &[]),
+    ("\"z\" is optimised", "{R}opt-level = \"z\"", "", &[]),
+    ("string \"1\" is optimised", "{R}opt-level = \"1\"", "", &[]),
+    ("string \"3\" is optimised", "{R}opt-level = \"3\"", "", &[]),
+    ("each pattern prefix and name, uncovered", "{C}",
+        "cranelift-x wasmtime-x pulley-x gimli object target-lexicon wasmparser",
+        &["has cranelift-x,", "has wasmtime-x,", "has pulley-x,", "has gimli,", "has object,",
+            "has target-lexicon,", "has wasmparser,"]),
+    ("a non-stack lookalike passes", "{C}", "gimli-x objects xregalloc2", &[]),
     ("an exempt crate passes unoptimised", "{C}", "pulley-interpreter", &[]),
     ("a compiler crate without a table", "{G}", "", &["Cargo.lock has regalloc2,"]),
     ("a missing opt-level", "{R}debug = true", "", &["Cargo.lock has regalloc2,"]),
@@ -200,6 +205,15 @@ const CASES: &[(&str, &str, &str, &[&str])] = &[
     ("a nested inline table covers",
         "[profile.dev]\npackage = { regalloc2 = { opt-level = 2 }, \
          cranelift-codegen = { opt-level = 2 } }", "", &[]),
+    // Package ID specs: a versioned key names the member; it never counts as compiler coverage.
+    ("a member as name@version",
+        "{C}[profile.test.package.\"arc-host@1.0.0\"]\noverflow-checks = false",
+        "", &["[profile.test.package.arc-host@1.0.0] sets overflow-checks for a workspace member"]),
+    ("a member as name:version", "{C}[profile.dev.package.\"arc-host:1.0.0\"]\nopt-level = 3", "",
+        &["[profile.dev.package.arc-host:1.0.0] sets opt-level for a workspace member"]),
+    ("a versioned key does not cover",
+        "{G}[profile.dev.package.\"regalloc2@1.0.0\"]\nopt-level = 2",
+        "", &["Cargo.lock has regalloc2,"]),
     ("an inline table covers", "{G}[profile.dev.package]\nregalloc2 = { opt-level = 2 }", "", &[]),
     ("a dotted key covers", "[profile.dev]\npackage.regalloc2.opt-level = 2\n{G}", "", &[]),
 ];
@@ -213,37 +227,11 @@ fn opt_profile_fixtures() {
             .replace("{R}", "{G}[profile.dev.package.regalloc2]\n")
             .replace("{G}", codegen)
     };
-    let mut cases: Vec<_> = CASES
-        .iter()
-        .map(|&(name, m, extra, named)| (name.to_owned(), fill(m), extra, named.to_vec()))
-        .collect();
-    // Each workspace key in each workspace table and in each profile's member table.
-    let mut generated = Vec::new();
-    for key in [
-        "opt-level = 1",
-        "debug-assertions = false",
-        "overflow-checks = false",
-    ] {
-        for prof in ["dev", "test"] {
-            for (table, whose) in [
-                ("", ":"),
-                (".package.\"*\"", ":"),
-                (".package.arc-host", " for"),
-            ] {
-                let k = key.split(' ').next().unwrap_or(key);
-                let named = format!("[profile.{prof}{}] sets {k}{whose}", table.replace('"', ""));
-                generated.push((named, format!("[profile.{prof}{table}]\n{key}\n{both}")));
-            }
-        }
-    }
-    for (named, manifest) in &generated {
-        cases.push((named.clone(), manifest.clone(), "", vec![named.as_str()]));
-    }
     let mut failed = Vec::new();
-    for (name, manifest, extra, named) in cases {
-        let manifest: Table = toml::from_str(&manifest).unwrap_or_else(|e| panic!("{name}: {e}"));
+    // A case that names nothing must pass; any other must fail naming each string.
+    let mut check = |name: &str, manifest: &str, extra: &str, named: &[&str]| {
+        let manifest: Table = toml::from_str(manifest).unwrap_or_else(|e| panic!("{name}: {e}"));
         let (problems, _) = profile_problems(&manifest, &lock(extra));
-        // A case that names nothing must pass; any other must fail naming each string.
         let ok = if named.is_empty() {
             problems.is_empty()
         } else {
@@ -251,6 +239,26 @@ fn opt_profile_fixtures() {
         };
         if !ok {
             failed.push(format!("{name}: got {problems:#?}"));
+        }
+    };
+    for &(name, m, extra, named) in CASES {
+        check(name, &fill(m), extra, named);
+    }
+    // Each workspace key in each workspace table and in each profile's member table.
+    for key in ["opt-level", "debug-assertions", "overflow-checks"] {
+        for prof in ["dev", "test"] {
+            for (table, whose) in [
+                ("", ":"),
+                (".package.\"*\"", ":"),
+                (".package.arc-host", " for"),
+            ] {
+                let named = format!(
+                    "[profile.{prof}{}] sets {key}{whose}",
+                    table.replace('"', "")
+                );
+                let manifest = format!("[profile.{prof}{table}]\n{key} = 1\n{both}");
+                check(&named, &manifest, "", &[&named]);
+            }
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));

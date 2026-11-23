@@ -101,12 +101,14 @@ sha="$(git rev-parse --verify --quiet "$ref^{commit}")" || { echo "unknown ref: 
 [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "could not resolve $ref to a full SHA" >&2; exit 1; }
 
 setup_failed="gate-linux: FAIL $level $sha linux/unknown (umask $mask, setup failed)"
-# The guest programs, from beside this script (an older gated commit has no copy of them).
-for f in gate-linux-supervisor.pl gate-linux-guest.sh; do
-  [[ -f "$lib/$f" && -r "$lib/$f" ]] ||
-    { echo "gate-linux: cannot read $lib/$f" >&2; echo "$setup_failed"; exit 1; }
-done
-super="$(cat "$lib/gate-linux-supervisor.pl")" guest="$(cat "$lib/gate-linux-guest.sh")"
+# The guest programs, from beside this script (an older gated commit has no copy of them), each
+# read on its own and refused if empty, before any limactl call.
+no_prog() { echo "gate-linux: cannot read $1 (missing, unreadable or empty)" >&2
+  echo "$setup_failed"; exit 1; }
+f="$lib/gate-linux-supervisor.pl"
+[[ -s $f ]] && super="$(cat "$f")" && [[ -n $super ]] || no_prog "$f"
+f="$lib/gate-linux-guest.sh"
+[[ -s $f ]] && guest="$(cat "$f")" && [[ -n $guest ]] || no_prog "$f"
 
 command -v limactl >/dev/null || { echo "missing tool: limactl" >&2; exit 127; }
 status="$(limactl list --format '{{.Status}}' "$inst" 2>/dev/null)" ||
@@ -176,7 +178,6 @@ git -C "$bare" bundle create --quiet "$tmp/gate-linux.bundle" refs/heads/gate-li
 copied=1
 limactl copy "$tmp/gate-linux.bundle" "$inst:$guest_bundle" >/dev/null
 
-
 log="$tmp/guest.log"
 echo "gate-linux: $inst, $sha, level $level, umask $mask, time limit ${timeout}s" >&2
 # The guest's stdin is a fifo whose only writer is this shell (fd 7, opened after the guest
@@ -186,11 +187,11 @@ fifo="$tmp/host-alive"
 mkfifo "$fifo"
 {
   s=0
-  # shellcheck disable=SC2016 # expanded by the guest shell
-  limactl shell --workdir / "$inst" -- bash -c 'exec perl -e "$1" 0 1 bash -c "$2" "${@:3}" 3<&0 </dev/null' \
-    gate-linux-host "$super" "$guest" gate-linux "$sha" "$level" "$mask" \
-    "$checkout" "$guest_bundle" "${GATE_LINUX_ADOPT:-0}" "$lock" "$wait" "$minfree" "$timeout" \
-    "$super" <"$fifo" 2>&1 || s=$?
+  # shellcheck disable=SC2016 # expanded by the guest shell; $1 (the supervisor) is the guest's $11
+  limactl shell --workdir / "$inst" -- \
+    bash -c 'exec perl -e "$1" 0 1 bash -c "$2" "${@:3}" "$1" 3<&0 </dev/null' gate-linux-host \
+    "$super" "$guest" gate-linux "$sha" "$level" "$mask" "$checkout" "$guest_bundle" \
+    "${GATE_LINUX_ADOPT:-0}" "$lock" "$wait" "$minfree" "$timeout" <"$fifo" 2>&1 || s=$?
   echo "$s" >"$tmp/guest.rc"
 } | tee "$log" &
 guest_job=$!
@@ -201,9 +202,11 @@ set -e
 rc="$(cat "$tmp/guest.rc" 2>/dev/null || echo 1)"
 arch="$(sed -n 's/^arch=//p' "$log" | tail -n 1)"
 limit_hit="$(sed -n 's/^timeout=//p' "$log" | tail -n 1)"
+why=""
+# A PASS needs the guest's last line too (arch=): a guest program that never ran is a FAIL.
+if (( rc == 0 )) && [[ -z "$arch" ]]; then rc=1 why=", no arch= line from the guest"; fi
 verdict=PASS
 (( rc == 0 )) || verdict=FAIL
-why=""
-[[ -z "$limit_hit" ]] || why=", timed out after ${limit_hit}s (GATE_LINUX_TIMEOUT)"
+[[ -z "$limit_hit" ]] || why="$why, timed out after ${limit_hit}s (GATE_LINUX_TIMEOUT)"
 result="gate-linux: $verdict $level $sha linux/${arch:-unknown} (umask $mask, exit $rc$why)"
 exit "$rc"

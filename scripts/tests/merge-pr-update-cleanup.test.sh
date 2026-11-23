@@ -6,8 +6,7 @@
 # old target/. After --update that target is freed too, as after a plain merge-pr.
 # Run: scripts/tests/merge-pr-update-cleanup.test.sh
 set -euo pipefail
-# Nothing of an enclosing git hook, gate, gate-pr or merge-pr reaches this test (A14, tooling/03).
-. "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset
+. "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset || exit 1
 here="$(cd "$(dirname "$0")" && pwd)"
 scripts="$(cd "$here/.." && pwd)"
 t="$(cd "$(mktemp -d)" && pwd -P)"

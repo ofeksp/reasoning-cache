@@ -21,7 +21,7 @@
 # soon as the gate's shell or its slot holder is gone.
 
 # shellcheck source=env-reset.sh
-. scripts/lib/env-reset.sh
+. scripts/lib/env-reset.sh || { echo "gate: cannot load scripts/lib/env-reset.sh" >&2; exit 1; }
 
 # Seconds run-in-group gives a test's leftover processes after TERM before KILL (B7; a leftover
 # fails the test whatever this is).
@@ -40,7 +40,7 @@ gate_script_jobs() {
   local f line listing wfile args tab=$'\t'
   for f in "$@"; do
     if grep -qx '# gate-jobs: split' "$f"; then
-      listing="$( (gate_env_reset; "$f" --gate-jobs) </dev/null)" ||
+      listing="$( (gate_env_reset && "$f" --gate-jobs) </dev/null)" ||
         { echo "gate: $f --gate-jobs failed" >&2; return 1; }
       while IFS= read -r line; do
         [[ -z "$line" ]] && continue
@@ -101,7 +101,7 @@ gate_script_pool() {
       local argv=()
       [[ -n "${argss[next]}" ]] && IFS="$tab" read -r -a argv <<<"${argss[next]}"
       (
-        gate_env_reset # nothing of the enclosing gate, gate-pr, merge-pr or hook (tooling/03 r4)
+        gate_env_reset || exit 1 # nothing of the enclosing gate, gate-pr, merge-pr or hook
         exec perl "$lib/run-in-group" "$owner" "$gate_script_grace" "${files[next]}" ${argv[@]+"${argv[@]}"}
       ) >"$out/${names[next]}.out" 2>&1 </dev/null &
       pids[next]=$!

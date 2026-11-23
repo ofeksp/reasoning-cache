@@ -7,8 +7,7 @@
 # Stub cargo logs its arguments; the gate runs in a throwaway repo.
 # Run: scripts/tests/gate-doc-features.test.sh
 set -euo pipefail
-# Nothing of an enclosing git hook, gate, gate-pr or merge-pr reaches this test (A14, tooling/03).
-. "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset
+. "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset || exit 1
 here="$(cd "$(dirname "$0")" && pwd)"
 t="$(cd "$(mktemp -d)" && pwd -P)"
 trap 'rm -rf "$t"' EXIT

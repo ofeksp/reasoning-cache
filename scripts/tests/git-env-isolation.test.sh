@@ -77,8 +77,8 @@ git worktree add -q --detach "$t/leak-wt" HEAD
 EOF
 
 # What else an enclosing gate, merge-pr or hook may export (tooling/03 r4).
-hostile=(MERGE_PR_UPDATE_AUTH=/nonexistent/auth MERGE_PR_UPDATE_TRIES=0 GATE_SLOT_WAIT=1
-  GATE_NO_STAMP=1 PRE_PUSH_LS_REMOTE_TIMEOUT=0 PRE_COMMIT_TO_REF=refs/heads/q06-hostile
+hostile=(MERGE_PR_UPDATE_AUTH=/nonexistent/auth MERGE_PR_UPDATE_TRIES=0 GATE_SLOT_WAIT=1 GATE_LINUX_ADOPT=1
+  GATE_LINUX_LOCK_WAIT=0 GATE_NO_STAMP=1 PRE_PUSH_LS_REMOTE_TIMEOUT=0 PRE_COMMIT_TO_REF=refs/heads/q06-hostile
   PRE_COMMIT_FROM_REF=0000000000000000000000000000000000000000 CARGO_INCREMENTAL=1)
 
 fail=0
@@ -130,6 +130,11 @@ if [[ "$mode" != --case ]]; then
   want="CARGO_BUILD_JOBS=3 NEXTEST_TEST_THREADS=3 Q06_OTHER=1 RUST_TEST_THREADS=3 "
   [[ "$left" == "$want" ]] && echo "ok   env-reset.sh clears git's, each gate family's and the cargo variables; keeps the rest" ||
     { echo "FAIL env-reset.sh left: $left(want: $want)"; fail=1; }
+  # A test whose env-reset.sh loads but cannot reset stops at once (test-gate-linux: no set -e).
+  nh="$t/nohelper"; mkdir -p "$nh"; cp -R "$here/../test-gate-linux" "$here/../gate-linux" "$here/../lib" "$nh/"
+  : >"$nh/lib/env-reset.sh"; check "$nh/test-gate-linux" >"$t/why" 2>&1 || true
+  grep -q "^test-gate-linux exited" "$t/why" && echo "ok   with an empty env-reset.sh a test stops, sentinel untouched" ||
+    { echo "FAIL with an empty env-reset.sh: $(head -1 "$t/why")"; fail=1; }
 fi
 [[ "$mode" == --controls ]] && exit "$fail"
 if [[ "$mode" == --case ]]; then list="$2"; else list="$(cases)"; fi

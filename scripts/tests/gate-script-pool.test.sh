@@ -5,8 +5,7 @@
 # Its own HOME, TMPDIR and XDG_CACHE_HOME; no real build runs.
 # Run: scripts/tests/gate-script-pool.test.sh
 set -euo pipefail
-# Nothing of an enclosing git hook, gate, gate-pr or merge-pr reaches this test (A14, tooling/03).
-. "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset
+. "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset || exit 1
 here="$(cd "$(dirname "$0")" && pwd)"
 t="$(cd "$(mktemp -d)" && pwd -P)"
 pids=()
