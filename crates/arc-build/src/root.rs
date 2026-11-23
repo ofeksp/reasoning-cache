@@ -31,8 +31,8 @@ use crate::error::{Phase, PhaseError};
 use crate::implement::{Feedback, HostEnv, HostFault, RunError, run_function};
 use crate::judge::{Judge, Reference, Verdict};
 use crate::library::FunctionLibrary;
-use crate::phases::{Asker, Builder};
-use crate::{prompts, validate};
+use crate::phases::{Asker, Builder, checked};
+use crate::{BuilderConfig, prompts, validate};
 
 /// One parameter as T sees it and an entry record keeps it: no value (D44 e, h). A store
 /// manifest keeps it with the same fields (D45 b).
@@ -102,6 +102,23 @@ pub struct RootTexts<'a> {
     pub transcript: &'a str,
     /// The golden label: J's expected answer.
     pub golden: &'a str,
+}
+
+impl RootTexts<'_> {
+    /// For `build_cache` and root validation (D44 b, D52 g; [`prompts::sent_text_problem`]): the
+    /// query (`max_query_bytes`), the transcript (`max_transcript_bytes`), then the golden
+    /// label, also J's expected answer (`min(max_text_bytes, max_query_bytes)`).
+    pub(crate) fn problems(self, cfg: &BuilderConfig) -> Vec<String> {
+        let golden_cap = cfg.max_text_bytes.min(cfg.max_query_bytes);
+        [
+            ("query", self.query, cfg.max_query_bytes),
+            ("transcript", self.transcript, cfg.max_transcript_bytes),
+            ("golden label", self.golden, golden_cap),
+        ]
+        .into_iter()
+        .filter_map(|(what, text, cap)| prompts::sent_text_problem(what, text, cap))
+        .collect()
+    }
 }
 
 /// Which stage failed (D44 g).
@@ -302,11 +319,8 @@ impl Builder {
         judge: &Judge,
         library: &FunctionLibrary,
     ) -> Result<(&'a PlannedFunction, Arc<CacheModule>, PathBuf), RootError> {
-        let cfg = self.config();
-        let mut problems = validate::parameters(&analysis.parameters, cfg);
-        problems.extend(validate::plan(&analysis.plan, &analysis.parameters, cfg));
-        // As in `build_cache` (D52 g).
-        problems.extend(prompts::root_text_problems(texts, cfg));
+        let (cfg, mut problems) = (self.config(), self.analysis_problems(analysis));
+        problems.extend(texts.problems(cfg));
         if let Err(e) = judge.check_reference(reference) {
             problems.push(e.to_string());
         }
@@ -355,7 +369,7 @@ impl Builder {
             Asker::new(client, cfg, budget, Role::Target, phase).with_free_field("parameters");
         let reply = asker.ask(prompts::extract_system(), &data, |r: ExtractionReply| {
             let problems = extraction_problems(&r.parameters, specs);
-            (r.parameters, problems)
+            checked((r.parameters, problems))
         });
         match reply.await {
             Ok(values) => Ok(Ok(values)),

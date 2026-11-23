@@ -673,8 +673,7 @@ fn check_functions(
 
 /// Checks the entries (L6, D44 b): unique keys (a template equal to its query is a
 /// duplicate), a listed root with the same component and digest, a template whose slots match
-/// the parameters ([`validate::parameters`]) and a non-blank query within `max_query_bytes` as
-/// sent, the builder's rule ([`prompts::text_problem`], D52 g).
+/// the parameters ([`validate::parameters`]) and the query ([`prompts::sent_text_problem`], D52 g).
 fn check_entries(manifest: &Manifest, cfg: &BuilderConfig) -> Result<(), StoreError> {
     let functions: BTreeMap<&str, &FunctionJson> = (manifest.functions.iter())
         .map(|f| (f.description.as_str(), f))
@@ -710,11 +709,8 @@ fn check_entries(manifest: &Manifest, cfg: &BuilderConfig) -> Result<(), StoreEr
                 .collect(),
         };
         let mut problems = validate::parameters(&parameters, cfg);
-        problems.extend(prompts::text_problem(
-            "query",
-            &e.query,
-            cfg.max_query_bytes,
-        ));
+        let query = prompts::sent_text_problem("query", &e.query, cfg.max_query_bytes);
+        problems.extend(query);
         if !problems.is_empty() {
             return Err(StoreError::EntryInvalid { template, problems });
         }

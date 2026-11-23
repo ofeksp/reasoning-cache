@@ -3356,3 +3356,39 @@ async fn the_build_cap_is_checked_before_each_build() {
         other => panic!("expected the build cap, got {other:?}"),
     }
 }
+
+/// quality/01 B1(b): `implement` refuses an analysis whose parameters are invalid, before any
+/// call; a `build_cache` attempt's builder (`for_attempt`, given only what its own `analyze`
+/// returned) does not validate the parameters and plan again, so the same analysis proceeds.
+#[tokio::test]
+async fn only_a_callers_analysis_is_validated_again() {
+    let env = env();
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[&add_reply(), PASS]);
+    let b = builder_with(&fake, RoleConfigs::defaults(), cfg(5, 0));
+    let judge = judge_with(&b, &fake, cfg(5, 0));
+    let mut a = analysis();
+    a.parameters.template = "no slots at all".into();
+    let mut library = env.library();
+    let r = b
+        .implement(&a, TRANSCRIPT, "add", &env, &judge, &mut library)
+        .await;
+    match r {
+        Err(ImplementError::InvalidInput { problems, .. }) => {
+            assert!(problems.iter().any(|p| p.contains("slot")), "{problems:?}");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert_eq!(fake.calls(), 0);
+    let attempt = b.for_attempt(0);
+    let c = (attempt.implement(&a, TRANSCRIPT, "add", &env, &judge, &mut library))
+        .await
+        .unwrap();
+    assert_eq!((c.function.as_str(), fake.calls()), ("add", 2));
+    // The checks of the input that are not the analysis's still run on the driver's path.
+    let r = (attempt.implement(&a, TRANSCRIPT, "nope", &env, &judge, &mut library)).await;
+    assert!(
+        matches!(r, Err(ImplementError::InvalidInput { .. })),
+        "{r:?}"
+    );
+}

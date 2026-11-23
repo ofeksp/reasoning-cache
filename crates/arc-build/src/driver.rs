@@ -63,6 +63,8 @@ use crate::implement::{BuildFn, HostEnv, ImplementError};
 use crate::judge::Judge;
 use crate::library::FunctionLibrary;
 use crate::phases::Builder;
+#[cfg(test)]
+use crate::prompts;
 use crate::root::{
     EntryPointError, EntryPoints, RootError, RootFailReason, RootFailure, RootStage, RootTexts,
     RootValidation,
@@ -70,7 +72,7 @@ use crate::root::{
 use crate::store::{
     self, CacheStore, Dir, FileProblem, MANIFEST_FILE, StoreError, StoreKey, io_at,
 };
-use crate::{BuilderConfig, ConfigError, prompts};
+use crate::{BuilderConfig, ConfigError};
 
 /// The lock file in the store directory (D46 d): empty, never listed in or read by a manifest.
 pub const LOCK_FILE: &str = ".arc-build.lock";
@@ -508,7 +510,7 @@ fn check_inputs(texts: RootTexts<'_>, env: &BuildEnv) -> Result<(), BuildError> 
     let cfg = &env.builder;
     cfg.validate().map_err(BuildError::Config)?;
     // As sent (escaped, D52 g), as every phase measures them.
-    let mut problems = prompts::root_text_problems(texts, cfg);
+    let mut problems = texts.problems(cfg);
     if let Err(e) = env.host.validate() {
         problems.push(e.to_string());
     }
@@ -643,14 +645,9 @@ async fn run(
                 }
             })?;
         for id in &analysis.plan.order {
-            let implemented = builder.implement(
-                &analysis,
-                texts.transcript,
-                id,
-                &p.host,
-                &p.judge,
-                &mut library,
-            );
+            let (transcript, host, judge) = (texts.transcript, &p.host, &p.judge);
+            let implemented =
+                builder.implement(&analysis, transcript, id, host, judge, &mut library);
             match implemented.await {
                 Ok(_) => {}
                 // B failed on feedback it was given: a fresh plan may decompose differently.

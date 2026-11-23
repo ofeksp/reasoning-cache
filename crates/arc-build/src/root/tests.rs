@@ -982,18 +982,16 @@ async fn escaped_texts_at_the_cap() {
 /// transcript, golden label.
 #[test]
 fn root_text_rule() {
-    use crate::prompts::{root_text_problems, sent_text_len};
+    use crate::prompts::sent_text_len;
     let mut c = BuilderConfig::default();
     (c.max_query_bytes, c.max_transcript_bytes, c.max_text_bytes) = (20, 30, 12);
     let rule = |query, transcript, golden, c: &BuilderConfig| {
-        root_text_problems(
-            RootTexts {
-                query,
-                transcript,
-                golden,
-            },
-            c,
-        )
+        let texts = RootTexts {
+            query,
+            transcript,
+            golden,
+        };
+        texts.problems(c)
     };
     let over = |what, text: &str, cap| {
         let len = sent_text_len(text);
@@ -1027,4 +1025,37 @@ fn root_text_rule() {
     c.max_query_bytes = 20;
     let g = "<<x".to_owned();
     assert_eq!(rule("q", "t", &g, &c), [over("golden label", &g, 12)]);
+}
+
+/// quality/01 B1(b): `invalid_parameters_are_caller_error`'s analysis (the template lost a
+/// slot), given to a `build_cache` attempt's builder (`for_attempt`, the driver's path), is
+/// not validated again: root validation runs and passes. The root texts are still checked.
+#[tokio::test]
+async fn an_analyzed_analysis_is_not_validated_again() {
+    let env = env();
+    let mut a = root_analysis();
+    a.parameters.template = "TEMPLATE-SENTINEL Maya picks {{1}} apples.".into();
+    let run = |texts: RootTexts<'static>| {
+        let (t_fake, j_fake) = (
+            Arc::new(FakeTransport::new()),
+            Arc::new(FakeTransport::new()),
+        );
+        script(&t_fake, &[&phase3_reply()]);
+        script(&j_fake, &[PASS, PASS]);
+        let b = builder_with(&t_fake, RoleConfigs::defaults(), cfg(1, 0)).for_attempt(0);
+        let j = judge_with(&b, &j_fake, cfg(1, 0));
+        let (a, env, library) = (&a, &env, env.library());
+        async move { b.validate_root(a, texts, env, &j, &library).await }
+    };
+    passed(run(seed_texts()).await);
+    let blank = RootTexts {
+        query: " ",
+        ..seed_texts()
+    };
+    match run(blank).await {
+        Err(RootError::InvalidInput { problems }) => {
+            assert_eq!(problems, ["the query is empty"]);
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
 }

@@ -9,9 +9,6 @@
 
 use serde_json::Value;
 
-use crate::BuilderConfig;
-use crate::root::RootTexts;
-
 /// Opens the data section of a user message.
 pub const DATA_OPEN: &str = "<untrusted-data>";
 /// Closes the data section of a user message.
@@ -221,35 +218,13 @@ pub fn over_cap(text: &str, cap: usize) -> Option<usize> {
 
 /// The problem with one caller text (D44 b, D52 g), if any: over `cap` as sent
 /// ([`over_cap`]), or empty after trimming.
-pub(crate) fn text_problem(what: &str, text: &str, cap: usize) -> Option<String> {
-    if let Some(len) = over_cap(text, cap) {
-        Some(format!(
-            "the {what} is at least {len} bytes as sent, over the cap of {cap}"
-        ))
-    } else {
-        text.trim()
-            .is_empty()
-            .then(|| format!("the {what} is empty"))
-    }
-}
-
-/// The problems with a root's texts (D44 b, D52 g), in this order: the query
-/// (`max_query_bytes`), the transcript (`max_transcript_bytes`) and the golden label, which is
-/// also J's expected answer (`min(max_text_bytes, max_query_bytes)`). `build_cache`'s up-front
-/// check and root validation both use it.
-pub(crate) fn root_text_problems(texts: RootTexts<'_>, cfg: &BuilderConfig) -> Vec<String> {
-    [
-        ("query", texts.query, cfg.max_query_bytes),
-        ("transcript", texts.transcript, cfg.max_transcript_bytes),
-        (
-            "golden label",
-            texts.golden,
-            cfg.max_text_bytes.min(cfg.max_query_bytes),
-        ),
-    ]
-    .into_iter()
-    .filter_map(|(what, text, cap)| text_problem(what, text, cap))
-    .collect()
+pub(crate) fn sent_text_problem(what: &str, text: &str, cap: usize) -> Option<String> {
+    let problem = match over_cap(text, cap) {
+        Some(len) => format!("at least {len} bytes as sent, over the cap of {cap}"),
+        None if text.trim().is_empty() => "empty".to_owned(),
+        None => return None,
+    };
+    Some(format!("the {what} is {problem}"))
 }
 
 /// Bytes `c` takes in a JSON string as `serde_json` writes it, `<` as six.
