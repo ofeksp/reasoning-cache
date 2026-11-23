@@ -60,7 +60,7 @@ cp "$scripts/merge-pr" "$scripts/gate-pr" "$scripts/clean-targets" "$scripts/rev
 cp -R "$scripts/lib" "$repo/scripts/lib"
 cat >"$repo/scripts/gate" <<'EOF'
 #!/usr/bin/env bash
-echo "level=$1 inc=${CARGO_INCREMENTAL-unset}" >>"$MARKS/gate-env"
+echo "level=$1 inc=${CARGO_INCREMENTAL-unset} ctd=${CARGO_TARGET_DIR-unset}" >>"$MARKS/gate-env"
 [[ "${STUB_GATE:-}" == fail ]] && exit 1
 exit 0
 EOF
@@ -157,6 +157,12 @@ has_target "$wts/p" && has_target "$repo" && ok "B1: a worktree at another commi
   bad "B1: p/main" "$t/merge-5.out"
 grep -q "inc=0" "$t/gate-env" && ! grep -q "inc=unset" "$t/gate-env" &&
   ok "B10: gate-pr runs the gate with CARGO_INCREMENTAL=0" || bad "B10: gate env" "$t/gate-env"
+# Cold merge gates (owner, 2026-11-23): with no GATE_PR_TARGET_DIR, merge-pr's gate builds in the
+# throwaway gate-pr worktree's own target/, never a shared one under the cache.
+grep -Eq "ctd=$tmp/gate-pr-[0-9]+\.[^/ ]+/target$" "$t/gate-env" && ! grep -q "ctd=$XDG_CACHE_HOME" "$t/gate-env" &&
+  ok "merge-pr builds cold in the gate-pr worktree's target/" || bad "merge-pr target dir" "$t/gate-env"
+[[ ! -e "$XDG_CACHE_HOME/reasoning-cache/gate-pr-target" ]] &&
+  ok "merge-pr creates no shared gate-pr target" || bad "a shared gate-pr target was created"
 
 # --- B1: the PR branch checked out at another SHA is untouched -----------------------------------
 merge 6 "$s6" "$repo"
