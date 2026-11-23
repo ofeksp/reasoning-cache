@@ -40,6 +40,10 @@ fixtures for $0. The M2 budget guard enforces it.
 
 Dependencies: M1 → M3 → M4 → M5 → M6. M2 runs in parallel with M1 (different crates).
 
+**Quality track (user, 2026-11-23):** a whole-repo review for simplicity, reuse, design and
+Rust quality (`docs/reviews/quality-2026-11-triage.md`) runs as slices `docs/slices/quality/`
+before the M4 integration review. Wave 1 (01 arc-build, 02 arc-llm, 03 arc-host): in progress.
+
 ## Follow-ups
 Confirmed findings deferred out of a slice (`docs/ORCHESTRATION.md`, Slice cycle step 5). The
 manager adds a row when it approves the deferral; the milestone-end integration review schedules
