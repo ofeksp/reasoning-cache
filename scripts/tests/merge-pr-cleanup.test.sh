@@ -6,24 +6,15 @@
 # scripts/gate (STUB_GATE=fail makes it fail). Its own HOME, TMPDIR and XDG_CACHE_HOME.
 # Run: scripts/tests/merge-pr-cleanup.test.sh
 set -euo pipefail
-# Under a git hook git exports GIT_DIR etc.; clear them so the throwaway repos below are the ones
-# git acts on, never the real repository (B12).
-unset $(git rev-parse --local-env-vars)
+. "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset || exit 1
 here="$(cd "$(dirname "$0")" && pwd)"
 scripts="$(cd "$here/.." && pwd)"
 real_cargo="$(rustup which cargo 2>/dev/null || command -v cargo)"
 real_rustc="$(rustup which rustc 2>/dev/null || command -v rustc)"
 t="$(cd "$(mktemp -d)" && pwd -P)"
 trap '[[ -n "${KEEP:-}" ]] || rm -rf "$t"' EXIT
-unset CI GATE_SLOT_HELD GATE_SLOT_OWNER CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS \
-  CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR GATE_SLOT_WAIT GATE_NO_STAMP \
-  GATE_PR_TARGET_DIR RUSTFLAGS GATE_POLL_INTERVAL GATE_REPORT_INTERVAL CLEAN_RECENT_MIN \
-  CARGO_INCREMENTAL CARGO_HOME RUSTUP_TOOLCHAIN CLEAN_TEST_HOLD STUB_GATE
-# Hermetic against an enclosing gate, gate-pr, merge-pr or pre-push hook (tooling/03 r4): none of
-# their knobs (GATE_*, MERGE_PR_*, PRE_COMMIT_*, PRE_PUSH_*) or build redirections reach the
-# throwaway gates below; what this test needs, it sets itself.
-unset $(env | sed -nE 's/^((GATE|MERGE_PR|PRE_COMMIT|PRE_PUSH)_[A-Za-z0-9_]*)=.*/\1/p') CARGO_INCREMENTAL \
-  CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
+unset CI CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS RUSTFLAGS CLEAN_RECENT_MIN \
+  CARGO_HOME RUSTUP_TOOLCHAIN CLEAN_TEST_HOLD STUB_GATE
 export HOME="$t/home" XDG_CACHE_HOME="$t/cache" TMPDIR="$t/tmp" GATE_SLOTS=1 GATE_MIN_FREE_GB=0
 export GATE_POLL_INTERVAL=0.1 GATE_PR_NO_COMMENT=1 STUB="$t/stub" MARKS="$t"
 mkdir -p "$HOME" "$TMPDIR" "$t/bin" "$STUB"

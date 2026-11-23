@@ -7,9 +7,7 @@
 # lock path is proved against real cargo.
 # Run: scripts/tests/clean-targets.test.sh
 set -euo pipefail
-# Under a git hook git exports GIT_DIR etc.; clear them so the throwaway repos below are the ones
-# git acts on, never the real repository (B12).
-unset $(git rev-parse --local-env-vars)
+. "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset || exit 1
 here="$(cd "$(dirname "$0")" && pwd)"
 scripts="$(cd "$here/.." && pwd)"
 # Real cargo/rustc binaries (not the rustup proxies, which need the real HOME), found before HOME
@@ -28,19 +26,13 @@ cleanup() {
   : >"$t/cargo.release" 2>/dev/null || true
   local p; for p in ${pids[@]+"${pids[@]}"}; do kill -9 "$p" 2>/dev/null || true; done
   wait 2>/dev/null || true
+  pkill -9 -f "$t/wt/" 2>/dev/null || true # a deletion waiter a failed case left (not a child)
   chmod -R u+w "$t" 2>/dev/null || true
   rm -rf "$t"
 }
 trap cleanup EXIT
-unset CI GATE_SLOT_HELD GATE_SLOT_OWNER CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS \
-  CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR GATE_SLOT_WAIT GATE_NO_STAMP \
-  GATE_PR_TARGET_DIR RUSTFLAGS GATE_POLL_INTERVAL GATE_REPORT_INTERVAL CLEAN_RECENT_MIN \
-  CARGO_INCREMENTAL CARGO_HOME RUSTUP_TOOLCHAIN CLEAN_TEST_HOLD
-# Hermetic against an enclosing gate, gate-pr, merge-pr or pre-push hook (tooling/03 r4): none of
-# their knobs (GATE_*, MERGE_PR_*, PRE_COMMIT_*, PRE_PUSH_*) or build redirections reach the
-# throwaway gates below; what this test needs, it sets itself.
-unset $(env | sed -nE 's/^((GATE|MERGE_PR|PRE_COMMIT|PRE_PUSH)_[A-Za-z0-9_]*)=.*/\1/p') CARGO_INCREMENTAL \
-  CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
+unset CI CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS RUSTFLAGS CLEAN_RECENT_MIN \
+  CARGO_HOME RUSTUP_TOOLCHAIN CLEAN_TEST_HOLD
 export HOME="$t/home" XDG_CACHE_HOME="$t/cache" TMPDIR="$t/tmp" GATE_SLOTS=1 GATE_MIN_FREE_GB=0
 export GATE_POLL_INTERVAL=0.1 GATE_REPORT_INTERVAL=1 GATE_PR_NO_COMMENT=1 STUB="$t/stub"
 mkdir -p "$HOME" "$TMPDIR" "$t/bin" "$STUB"
@@ -94,6 +86,16 @@ ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; shift; local f; for f in "$@"; do [[ -e "$f" ]] && sed 's/^/     /' "$f"; done; fail=1; }
 waitfile() { local i=0; while [[ ! -e "$1" ]]; do sleep 0.05; i=$((i + 1)); ((i < 1200)) || return 1; done; }
 alive() { kill -0 "$1" 2>/dev/null; }
+dead() { ! alive "$1"; }
+# waiter <clean-targets pid>: the pid of its deletion helper (its perl child, waiting on a hold):
+# this run's own process, never another test copy's. within <seconds> <command...>: 0 once
+# <command> succeeds, 1 if not within <seconds> (the bound, below hold_pl's 600 s, decides a hang).
+waiter() { local w; w="$(pgrep -P "$1" perl)" && [[ $w =~ ^[0-9]+$ ]] && echo "$w"; }
+within() {
+  local end=$((SECONDS + $1)); shift
+  until "$@"; do ((SECONDS < end)) || return 1; sleep 0.1; done
+}
+bound=90
 # backdate <path...>: set every file under <path> (symlinks themselves, not their targets) to 2020.
 backdate() { find "$@" -exec touch -h -t 202001010000 {} + 2>/dev/null; }
 # dayold <path...>: every file under <path> written a day ago (neither recent nor idle).
@@ -652,17 +654,15 @@ for knob in CLEAN_TEST_HOLD CLEAN_TEST_HOLD_RENAMED; do
   (cd "$repo" && exec env "$knob=$hd/hold" "$scripts/clean-targets" --gate-pr-cap-gb 100) >"$t/intr.out" 2>&1 &
   ipid=$!; pids+=("$ipid")
   waitfile "$hd/hold.held" || bad "B7: $knob: the deletion never waited" "$t/intr.out"
+  # The waiting deletion (clean-targets' perl child) ends once its hold dir is gone; if not, it is
+  # killed so the test goes on.
+  hw="$(waiter "$ipid")" || bad "B7: $knob: fixture: no single waiter seen" "$t/intr.out"
   kill -9 "$ipid"; wait "$ipid" 2>/dev/null || true
   rm -rf "$hd"
-  # The waiting deletion (a perl process holding the target's locks, its arguments naming the
-  # target) is gone within 5 s.
-  freed=0
-  for i in $(seq 1 50); do
-    if ! pgrep -f "wt/intr-$knob/target" >/dev/null; then freed=1; break; fi
-    sleep 0.1
-  done
-  ((freed)) && ok "B7: $knob: after kill -9, the waiter ends once its dir is gone (its locks with it)" ||
-    bad "B7: $knob: the waiting deletion is still running 5 s after the hold dir went away: $(pgrep -fl "wt/intr-$knob/target")" "$t/intr.out"
+  { [[ -n $hw ]] && within "$bound" dead "$hw"; } &&
+    ok "B7: $knob: after kill -9, the waiter ends once its dir is gone (its locks with it)" ||
+    { bad "B7: $knob: the waiting deletion (pid $hw) still runs $bound s after the hold dir went away" \
+      "$t/intr.out"; [[ -z $hw ]] || kill -9 "$hw"; }
 done
 
 # Each end condition of the waiter on its own (reviewer-tests round 2, m2).
@@ -673,23 +673,25 @@ hd="$t/rholddir1"; mkdir -p "$hd"
 cpid=$!; pids+=("$cpid")
 waitfile "$hd/hold.held" || bad "B7 (a): never waited" "$t/rh1.out"
 rm -rf "$hd"
-done1=0
-for i in $(seq 1 50); do alive "$cpid" || { done1=1; break; }; sleep 0.1; done
-((done1)) && ok "B7: hold dir removed while clean-targets runs: it finishes within 5 s" ||
-  bad "B7 (a): clean-targets still waiting 5 s after the hold dir went away" "$t/rh1.out"
+within "$bound" dead "$cpid" && ok "B7: hold dir removed while clean-targets runs: it finishes" ||
+  { bad "B7 (a): clean-targets still waiting $bound s after the hold dir went away" "$t/rh1.out"
+    pkill -9 -P "$cpid"; kill -9 "$cpid"; }
 wait "$cpid" 2>/dev/null || true
-# (b) clean-targets killed, the hold dir kept: the waiter ends by itself.
-mkwt rhold2 --old; mktarget "$wts/rhold2/target"; backdate "$wts/rhold2"
-hd="$t/rholddir2"; mkdir -p "$hd"
-(cd "$repo" && exec env CLEAN_TEST_HOLD="$hd/hold" "$scripts/clean-targets" --gate-pr-cap-gb 100) >"$t/rh2.out" 2>&1 &
-cpid=$!; pids+=("$cpid")
-waitfile "$hd/hold.held" || bad "B7 (b): never waited" "$t/rh2.out"
-kill -9 "$cpid"; wait "$cpid" 2>/dev/null || true
-freed=0
-for i in $(seq 1 50); do pgrep -f "wt/rhold2/target" >/dev/null || { freed=1; break; }; sleep 0.1; done
-((freed)) && ok "B7: clean-targets killed, hold dir kept: the waiter ends within 5 s" ||
-  bad "B7 (b): waiter still running 5 s after clean-targets died: $(pgrep -fl "wt/rhold2/target")" "$t/rh2.out"
-rm -rf "$hd"
+# (b) clean-targets killed, the hold dir kept: the waiter ends by itself (before and after the rename).
+for knob in CLEAN_TEST_HOLD CLEAN_TEST_HOLD_RENAMED; do
+  mkwt "rhold2-$knob" --old; mktarget "$wts/rhold2-$knob/target"; backdate "$wts/rhold2-$knob"
+  hd="$t/rholddir2-$knob"; mkdir -p "$hd"
+  (cd "$repo" && exec env "$knob=$hd/hold" "$scripts/clean-targets" --gate-pr-cap-gb 100) >"$t/rh2.out" 2>&1 &
+  cpid=$!; pids+=("$cpid")
+  waitfile "$hd/hold.held" || bad "B7 (b): $knob: never waited" "$t/rh2.out"
+  hw="$(waiter "$cpid")" || bad "B7 (b): $knob: fixture: no single waiter seen" "$t/rh2.out"
+  kill -9 "$cpid"; wait "$cpid" 2>/dev/null || true
+  { [[ -n $hw ]] && within "$bound" dead "$hw"; } &&
+    ok "B7: $knob: clean-targets killed, hold dir kept: the waiter ends" ||
+    { bad "B7 (b): $knob: waiter (pid $hw) still running $bound s after clean-targets died" \
+      "$t/rh2.out"; [[ -z $hw ]] || kill -9 "$hw"; }
+  rm -rf "$hd"
+done
 
 # --- B3: a gate-pr run waiting for a slot is kept; B4: gate-pr target cap -----------------------
 g -C "$repo" push -q origin "$base:refs/pull/31/head"

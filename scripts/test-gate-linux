@@ -16,14 +16,7 @@
 #
 # Usage: scripts/test-gate-linux   (exit 0 if every case passes)
 set -uo pipefail
-# Under a git hook git exports GIT_DIR etc.; clear them so the throwaway repos below (and the
-# gate-linux runs on them) are the ones git acts on, never the invoking repository (A14).
-unset $(git rev-parse --local-env-vars)
-# Hermetic against an enclosing gate, gate-pr, merge-pr or pre-push hook (tooling/03 r4): none of
-# their knobs (GATE_*, MERGE_PR_*, PRE_COMMIT_*, PRE_PUSH_*) or build redirections reach the
-# throwaway gates below; what this test needs, it sets itself.
-unset $(env | sed -nE 's/^((GATE|MERGE_PR|PRE_COMMIT|PRE_PUSH)_[A-Za-z0-9_]*)=.*/\1/p') CARGO_INCREMENTAL \
-  CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
+. "$(dirname "$0")/lib/env-reset.sh" && gate_env_reset || exit 1
 
 gate_linux="$(cd "$(dirname "$0")" && pwd)/gate-linux"
 root="$(mktemp -d "${TMPDIR:-/tmp}/test-gate-linux.XXXXXX")"
@@ -160,6 +153,38 @@ check "argument: LIMA_INSTANCE starting with - refused" test "$rc" = 64
 check "argument: default level is linux" eval '[[ $rc == 0 && $last == *"PASS linux"* && "$(cat "$fake/gate-level")" == linux ]]'
 (cd "$repo" && "$gate_linux" HEAD test) >"$out" 2>&1; rc=$? last="$(tail -n 1 "$out")"
 check "argument: explicit level passed to the gate" eval '[[ $rc == 0 && "$(cat "$fake/gate-level")" == test ]]'
+
+# The guest programs (quality/06 B7 (c)) pass a syntax check (the supervisor as `perl -e` text, no
+# `#!`), are read beside gate-linux, not from the gated commit, and fail the run before limactl if
+# missing, unreadable, empty or failing to read (a cat that fails only for the file in FAIL_CAT).
+lib="$(dirname "$gate_linux")/lib" rc="" last="(syntax)"; : >"$out"
+check "guest programs: perl -c and bash -n pass" eval '! grep -q "^#!" "$lib/gate-linux-supervisor.pl" &&
+  perl -c -e "$(cat "$lib/gate-linux-supervisor.pl")" 2>/dev/null && bash -n "$lib/gate-linux-guest.sh"'
+check "guest programs: not in the gated commit" eval '! git -C "$repo" cat-file -e "$sha:scripts/lib"'
+check "guest programs: a commit without them is gated" run 0 "PASS fast $sha" GATE_LINUX_CHECKOUT='~/src/old'
+mkdir -p "$root/host" "$root/catbin"; cp "$gate_linux" "$root/host/"
+printf '#!/bin/sh\ncase "$*" in *"$FAIL_CAT"*) exit 1 ;; esac\nexec /bin/cat "$@"\n' >"$root/catbin/cat"
+chmod +x "$root/catbin/cat"
+for f in gate-linux-supervisor.pl gate-linux-guest.sh; do
+  for how in missing unreadable empty failed-read; do
+    rm -rf "$root/host/lib" "$log"; cp -R "$lib" "$root/host/lib"; h="$root/host/lib/$f" fc=/nonexistent
+    case $how in
+      missing) rm "$h" ;; empty) : >"$h" ;; failed-read) fc="$f" ;;
+      unreadable) chmod 000 "$h"
+        if [[ -r $h ]]; then echo "skip guest programs: unreadable $f (still readable: root?)"; continue; fi ;;
+    esac
+    (cd "$repo" && FAIL_CAT="$fc" PATH="$root/catbin:$PATH" "$root/host/gate-linux" HEAD fast) >"$out" 2>&1
+    rc=$? last="$(tail -n 1 "$out")"
+    check "guest programs: $how $f fails first, named" eval \
+      '[[ $rc == 1 && $last == *"FAIL fast $sha"*"setup failed"* && ! -e $log ]] && grep -q "read .*/$f" "$out"'
+    chmod 644 "$h" 2>/dev/null
+  done
+done
+# A guest program that exits 0 without its last line (arch=) never ran the gate: FAIL.
+echo 'exit 0' >"$root/host/lib/gate-linux-guest.sh"
+(cd "$repo" && GATE_LINUX_CHECKOUT='~/src/old' "$root/host/gate-linux" HEAD fast) >"$out" 2>&1
+rc=$? last="$(tail -n 1 "$out")"
+check "guest programs: exit 0 without arch= is FAIL" eval '[[ $rc == 1 && $last == *"FAIL fast"*"no arch="* ]]'
 
 mkdir -p "$home/src/other"; : >"$home/src/other/keep"
 check "checkout: non-empty unmarked dir refused" run 94 "FAIL fast" GATE_LINUX_CHECKOUT='~/src/other'

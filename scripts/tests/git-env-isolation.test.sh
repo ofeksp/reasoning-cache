@@ -9,7 +9,8 @@
 # target variables (CARGO_TARGET_DIR, CARGO_BUILD_TARGET_DIR, CARGO_BUILD_BUILD_DIR) to a sentinel
 # dir, which must stay empty: no test writes a stamp or build into the caller's target. Likewise
 # GATE_SCRIPT_FAILED_DIR, which gate-pr exports (tooling/03 r4): no test's inner gate keeps its
-# failures in the caller's dir.
+# failures in the caller's dir. The rest is hostile too: a variable of each family that
+# scripts/lib/env-reset.sh clears (quality/06), which the controls also check directly.
 # Two built-in leaky fake tests (a hook written, a worktree added) must be caught, so the snapshot
 # is known to see those writes.
 # Run: scripts/tests/git-env-isolation.test.sh   (a few minutes: it runs every other test in turn)
@@ -75,6 +76,11 @@ cat >"$t/leak-worktree.test.sh" <<EOF
 git worktree add -q --detach "$t/leak-wt" HEAD
 EOF
 
+# What else an enclosing gate, merge-pr or hook may export (tooling/03 r4).
+hostile=(MERGE_PR_UPDATE_AUTH=/nonexistent/auth MERGE_PR_UPDATE_TRIES=0 GATE_SLOT_WAIT=1 GATE_LINUX_ADOPT=1
+  GATE_LINUX_LOCK_WAIT=0 GATE_NO_STAMP=1 PRE_PUSH_LS_REMOTE_TIMEOUT=0 PRE_COMMIT_TO_REF=refs/heads/q06-hostile
+  PRE_COMMIT_FROM_REF=0000000000000000000000000000000000000000 CARGO_INCREMENTAL=1)
+
 fail=0
 # check <file>: 0 when the test passed and left the sentinels untouched; prints why otherwise.
 check() {
@@ -84,7 +90,7 @@ check() {
   before="$(snap)"
   set +e
   GIT_DIR="$s/.git" GIT_WORK_TREE="$s" CARGO_TARGET_DIR="$ct" CARGO_BUILD_TARGET_DIR="$ct" \
-    CARGO_BUILD_BUILD_DIR="$ct" GATE_SCRIPT_FAILED_DIR="$cf" bash "$f" >"$t/$name.out" 2>&1
+    CARGO_BUILD_BUILD_DIR="$ct" GATE_SCRIPT_FAILED_DIR="$cf" env "${hostile[@]}" bash "$f" >"$t/$name.out" 2>&1
   rc=$?
   set -e
   after="$(snap)"
@@ -99,7 +105,7 @@ check() {
     echo "$name wrote into the caller's GATE_SCRIPT_FAILED_DIR (gate-pr's kept failures): $(find "$cf" | head -3 | tr '\n' ' ')"
     return 1
   elif [[ $rc != 0 ]]; then
-    echo "$name exited $rc with GIT_DIR/GIT_WORK_TREE and the cargo target variables set"
+    echo "$name exited $rc with GIT_DIR/GIT_WORK_TREE, the cargo target variables and a hostile gate environment set"
     grep -E '^FAIL' "$t/$name.out" | sed 's/^/     /' || true
     return 1
   fi
@@ -113,6 +119,25 @@ if [[ "$mode" != --case ]]; then
       echo "ok   control: $(basename "$f") is caught ($(head -1 "$t/why"))"
     fi
   done
+fi
+# The shared reset itself: each family, cargo and git variable goes; the job cap and the rest stay.
+if [[ "$mode" != --case ]]; then
+  left="$(env -i PATH="$PATH" GIT_DIR="$s/.git" GIT_WORK_TREE="$s" GATE_Q06=1 MERGE_PR_Q06=1 \
+    PRE_COMMIT_Q06=1 PRE_PUSH_Q06=1 CARGO_INCREMENTAL=1 CARGO_TARGET_DIR=x CARGO_BUILD_TARGET_DIR=x \
+    CARGO_BUILD_BUILD_DIR=x CARGO_BUILD_JOBS=3 NEXTEST_TEST_THREADS=3 RUST_TEST_THREADS=3 Q06_OTHER=1 \
+    bash -c '. "$1" && gate_env_reset && env' x "$here/../lib/env-reset.sh" 2>&1 |
+    grep -vE '^(PATH|PWD|SHLVL|_)=' | LC_ALL=C sort | tr '\n' ' ')"
+  want="CARGO_BUILD_JOBS=3 NEXTEST_TEST_THREADS=3 Q06_OTHER=1 RUST_TEST_THREADS=3 "
+  [[ "$left" == "$want" ]] && echo "ok   env-reset.sh clears git's, each gate family's and the cargo variables; keeps the rest" ||
+    { echo "FAIL env-reset.sh left: $left(want: $want)"; fail=1; }
+  # A test whose env-reset.sh loads but cannot reset stops at once (test-gate-linux: no set -e).
+  # Skipped in a copy of this test without test-gate-linux (gate-script-pool's throwaway repo).
+  nh="$t/nohelper"
+  if mkdir -p "$nh" && cp -R "$here/../test-gate-linux" "$here/../gate-linux" "$here/../lib" "$nh/" 2>/dev/null; then
+    : >"$nh/lib/env-reset.sh"; check "$nh/test-gate-linux" >"$t/why" 2>&1 || true
+    grep -q "^test-gate-linux exited" "$t/why" && echo "ok   with an empty env-reset.sh a test stops, sentinel untouched" ||
+      { echo "FAIL with an empty env-reset.sh: $(head -1 "$t/why")"; fail=1; }
+  fi
 fi
 [[ "$mode" == --controls ]] && exit "$fail"
 if [[ "$mode" == --case ]]; then list="$2"; else list="$(cases)"; fi

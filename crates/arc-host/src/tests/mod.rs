@@ -15,6 +15,7 @@ mod isolation;
 mod limits;
 #[cfg(feature = "llm")]
 mod llm;
+mod opt_profile;
 mod per_source;
 mod precheck;
 mod primitives;
@@ -113,6 +114,13 @@ fn private_helpers_ignore_the_umask() {
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// A workspace file (path relative to the root) parsed as TOML; a failure names the file.
+fn workspace_toml(path: &str) -> toml::Table {
+    let text = std::fs::read_to_string(workspace_root().join(path));
+    toml::from_str(&text.unwrap_or_else(|e| panic!("{path}: {e}")))
+        .unwrap_or_else(|e| panic!("{path}: {e}"))
 }
 
 /// The shared fixture target directory (`tests::fixture` guards it).

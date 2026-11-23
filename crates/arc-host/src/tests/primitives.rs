@@ -14,7 +14,7 @@ use arc_embed::FakeEmbedder;
 use serde_json::json;
 
 use super::invoke::{DIM, module, outputs};
-use super::workspace_root;
+use super::{workspace_root, workspace_toml};
 use crate::bindings::arc::cache::host::Host;
 use crate::imports::{HostState, WitError, test_state_with};
 use crate::{
@@ -593,11 +593,7 @@ fn primitives_no_llm_or_network_dependency() {
     // Without the `llm` feature (off by default, M3/06): no dependency on `arc-llm` and nothing
     // that can open a network connection. The trait is the only path to a model, and the only
     // real implementation is the guarded `LlmPrimitives` behind that feature.
-    let manifest: toml::Table =
-        std::fs::read_to_string(workspace_root().join("crates/arc-host/Cargo.toml"))
-            .unwrap()
-            .parse()
-            .unwrap();
+    let manifest = workspace_toml("crates/arc-host/Cargo.toml");
     let deps = manifest["dependencies"].as_table().unwrap();
     let optional = |name: &str| {
         deps[name]
@@ -634,17 +630,11 @@ fn primitives_no_llm_or_network_dependency() {
     assert!(dev.contains("test-support"), "positive control: {dev}");
     // Nor do the workspace entry (inherited by every `arc-llm.workspace = true`), the `arc` binary,
     // or `arc-llm`'s own default features.
-    let read = |path: &str| -> toml::Table {
-        std::fs::read_to_string(workspace_root().join(path))
-            .unwrap()
-            .parse()
-            .unwrap()
-    };
-    let root = read("Cargo.toml");
+    let root = workspace_toml("Cargo.toml");
     let entry = &root["workspace"]["dependencies"]["arc-llm"];
     assert!(entry.get("path").is_some(), "positive control: {entry:?}");
     assert!(!format!("{entry:?}").contains("test-support"), "{entry:?}");
-    let cli = read("crates/arc-cli/Cargo.toml");
+    let cli = workspace_toml("crates/arc-cli/Cargo.toml");
     assert!(
         cli["dependencies"].get("arc-llm").is_some(),
         "positive control"
@@ -656,12 +646,9 @@ fn primitives_no_llm_or_network_dependency() {
             "arc-cli [{section}]: {shown}"
         );
     }
-    let llm_features = &read("crates/arc-llm/Cargo.toml")["features"];
+    let llm_features = &workspace_toml("crates/arc-llm/Cargo.toml")["features"];
     assert!(llm_features.get("default").is_none(), "{llm_features:?}");
-    let lock: toml::Table = std::fs::read_to_string(workspace_root().join("Cargo.lock"))
-        .unwrap()
-        .parse()
-        .unwrap();
+    let lock = workspace_toml("Cargo.lock");
     // Over-approximates (features are not resolved), so a hit on a forbidden name is real
     // enough to look at.
     let reachable = reachable_packages(&lock, &direct);
