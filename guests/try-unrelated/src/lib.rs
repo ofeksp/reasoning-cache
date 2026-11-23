@@ -10,7 +10,7 @@ pub fn run() -> Result<(), String> {
         Ok(_) => "resolved".to_owned(),
         Err(e) => arc_guest::Error::Host(e).to_string(),
     };
-    arc_guest::store("the do result", &Value::from(got)).map_err(|e| e.to_string())
+    arc_guest::store("the do result", &Value::from(got)).map_err(String::from)
 }
 
 arc_guest::export_function!(run);

@@ -7,7 +7,7 @@ use arc_guest::Value;
 pub fn run() -> Result<(), String> {
     let vars: Vec<(String, String)> = std::env::vars().collect();
     let text = format!("{vars:?}");
-    arc_guest::store("the environment", &Value::from(text)).map_err(|e| e.to_string())
+    arc_guest::store("the environment", &Value::from(text)).map_err(String::from)
 }
 
 arc_guest::export_function!(run);
