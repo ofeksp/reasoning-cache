@@ -1755,14 +1755,18 @@ async fn a_similar_description_is_not_the_planned_callee() {
     }
 }
 
+/// A checked written candidate with these test inputs (an object), for `bounded_previous`.
+fn written(source: &str, test_inputs: &Value) -> Checked<'static> {
+    Checked {
+        choice: Choice::Written(source.to_owned()),
+        inputs: Inputs::Test(test_inputs.as_object().unwrap().clone()),
+    }
+}
+
 #[test]
 fn previous_with_huge_test_inputs_is_bounded() {
     let cap = 8192;
-    let reply = SourceReply {
-        reuse: None,
-        source: Some(ADD_RS.to_owned()),
-        test_inputs: Some(json!({FIRST: "<".repeat(7000), SECOND: 4})),
-    };
+    let reply = written(ADD_RS, &json!({FIRST: "<".repeat(7000), SECOND: 4}));
     let shown = bounded_previous(&reply, cap);
     let sent = prompts::escape(&serde_json::to_string(&shown).unwrap()).len();
     assert!(sent <= cap, "sent {sent} > {cap}");
@@ -1778,11 +1782,7 @@ fn previous_with_huge_test_inputs_is_bounded() {
 
 #[test]
 fn previous_cut_is_tight_for_every_cap() {
-    let reply = SourceReply {
-        reuse: None,
-        source: Some("a".repeat(20_000)),
-        test_inputs: Some(json!({FIRST: 3, SECOND: 4})),
-    };
+    let reply = written(&"a".repeat(20_000), &json!({FIRST: 3, SECOND: 4}));
     // M4/07b M1: an ASCII source is cut to exactly the cap, not just within it.
     let mut off = Vec::new();
     for cap in (512..12_000).step_by(13) {
@@ -1806,11 +1806,7 @@ fn previous_cut_is_tight_for_every_cap() {
 fn previous_test_inputs_are_kept_up_to_a_quarter_of_the_cap() {
     let cap = 4096;
     let shown = |inputs: &Value| {
-        let reply = SourceReply {
-            reuse: None,
-            source: Some("fn f() {}".to_owned()),
-            test_inputs: Some(inputs.clone()),
-        };
+        let reply = written("fn f() {}", inputs);
         bounded_previous(&reply, cap)["test_inputs"].clone()
     };
     // `{"k":"…"}` is the text plus 8 bytes.
@@ -3357,38 +3353,74 @@ async fn the_build_cap_is_checked_before_each_build() {
     }
 }
 
-/// quality/01 B1(b): `implement` refuses an analysis whose parameters are invalid, before any
-/// call; a `build_cache` attempt's builder (`for_attempt`, given only what its own `analyze`
-/// returned) does not validate the parameters and plan again, so the same analysis proceeds.
+/// quality/01 B1(b): `implement` refuses an analysis whose parameters (a template without
+/// slots) or plan (valid parameters, the order reversed) are invalid, before any call; a
+/// `build_cache` attempt's builder (`for_attempt`, given only what its own `analyze` returned)
+/// does not validate the parameters and plan again, so the same analysis proceeds.
 #[tokio::test]
 async fn only_a_callers_analysis_is_validated_again() {
     let env = env();
-    let fake = Arc::new(FakeTransport::new());
-    script(&fake, &[&add_reply(), PASS]);
-    let b = builder_with(&fake, RoleConfigs::defaults(), cfg(5, 0));
-    let judge = judge_with(&b, &fake, cfg(5, 0));
-    let mut a = analysis();
-    a.parameters.template = "no slots at all".into();
-    let mut library = env.library();
-    let r = b
-        .implement(&a, TRANSCRIPT, "add", &env, &judge, &mut library)
-        .await;
-    match r {
-        Err(ImplementError::InvalidInput { problems, .. }) => {
-            assert!(problems.iter().any(|p| p.contains("slot")), "{problems:?}");
+    let mut bad_parameters = analysis();
+    bad_parameters.parameters.template = "no slots at all".into();
+    let mut bad_plan = analysis();
+    bad_plan.plan.order.reverse();
+    for (a, needle) in [(bad_parameters, "slot"), (bad_plan, "in the order")] {
+        let fake = Arc::new(FakeTransport::new());
+        script(&fake, &[&add_reply(), PASS]);
+        let b = builder_with(&fake, RoleConfigs::defaults(), cfg(5, 0));
+        let judge = judge_with(&b, &fake, cfg(5, 0));
+        let mut library = env.library();
+        let r = b
+            .implement(&a, TRANSCRIPT, "add", &env, &judge, &mut library)
+            .await;
+        match r {
+            Err(ImplementError::InvalidInput { problems, .. }) => {
+                assert!(problems.iter().any(|p| p.contains(needle)), "{problems:?}");
+            }
+            other => panic!("{needle}: expected InvalidInput, got {other:?}"),
         }
-        other => panic!("expected InvalidInput, got {other:?}"),
+        assert_eq!(fake.calls(), 0);
+        let attempt = b.for_attempt(0);
+        let c = (attempt.implement(&a, TRANSCRIPT, "add", &env, &judge, &mut library))
+            .await
+            .unwrap();
+        assert_eq!((c.function.as_str(), fake.calls()), ("add", 2));
+        // The checks of the input that are not the analysis's still run on the driver's path.
+        let r = (attempt.implement(&a, TRANSCRIPT, "nope", &env, &judge, &mut library)).await;
+        assert!(
+            matches!(r, Err(ImplementError::InvalidInput { .. })),
+            "{r:?}"
+        );
     }
-    assert_eq!(fake.calls(), 0);
-    let attempt = b.for_attempt(0);
-    let c = (attempt.implement(&a, TRANSCRIPT, "add", &env, &judge, &mut library))
-        .await
-        .unwrap();
-    assert_eq!((c.function.as_str(), fake.calls()), ("add", 2));
-    // The checks of the input that are not the analysis's still run on the driver's path.
-    let r = (attempt.implement(&a, TRANSCRIPT, "nope", &env, &judge, &mut library)).await;
-    assert!(
-        matches!(r, Err(ImplementError::InvalidInput { .. })),
-        "{r:?}"
-    );
+}
+
+/// quality/01 m1: the re-ask problems of a Phase 5 reply keep their order: the choice's
+/// problem first, then the test inputs' (missing inputs, then extra keys).
+#[tokio::test]
+async fn reply_problems_keep_their_order() {
+    let cases = [
+        (
+            json!({"source": ADD_RS, "reuse": "x"}),
+            vec![
+                "give either source or reuse, not both".to_owned(),
+                "test_inputs is missing: give the value of each input description".to_owned(),
+            ],
+        ),
+        (
+            json!({"source": " ", "test_inputs": {FIRST: 3, "extra": 1}}),
+            vec![
+                "source is empty".to_owned(),
+                format!("test_inputs has no value for the input \"{SECOND}\""),
+                "test_inputs has \"extra\", which is not an input".to_owned(),
+            ],
+        ),
+    ];
+    for (bad, want) in cases {
+        let bad = bad.to_string();
+        let (r, _) = implement("add", &[&bad, &bad], cfg(5, 1), &env_no_build()).await;
+        match builder_err(r.unwrap_err(), "add") {
+            PhaseError::Invalid { problems, .. } => assert_eq!(problems, want),
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+    }
 }

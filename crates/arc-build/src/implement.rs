@@ -355,11 +355,10 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(d).map(Some)
 }
 
-/// A [`SourceReply`] that passed [`Target::check_reply`]: B's choice and its test inputs
-/// (`None` exactly for the root, which runs with the Phase 3 values, D39 b).
+/// A [`SourceReply`] that passed [`Target::check_reply`]: B's choice and what it runs on.
 struct Checked<'h> {
     choice: Choice<'h>,
-    test_inputs: Option<Outputs>,
+    inputs: Inputs,
 }
 
 /// A written source, or the offered reuse hit B named (D41 c).
@@ -368,18 +367,19 @@ enum Choice<'h> {
     Reused(&'h ReuseHit),
 }
 
-impl From<Checked<'_>> for SourceReply {
-    /// The reply as B sent it, for `previous` (an offered description is the one B named).
-    fn from(c: Checked<'_>) -> Self {
-        let (source, reuse) = match c.choice {
-            Choice::Written(source) => (Some(source), None),
-            Choice::Reused(hit) => (None, Some(hit.description.clone())),
-        };
-        let test_inputs = c.test_inputs.map(Value::Object);
-        Self {
-            source,
-            reuse,
-            test_inputs,
+/// The payload (D39 b): the planned root's Phase 3 values, or a helper's `test_inputs`.
+#[derive(Clone)]
+enum Inputs {
+    Phase3(Outputs),
+    Test(Outputs),
+}
+
+impl Inputs {
+    /// B's `test_inputs` (none for the root).
+    fn test(&self) -> Option<&Outputs> {
+        match self {
+            Self::Phase3(_) => None,
+            Self::Test(inputs) => Some(inputs),
         }
     }
 }
@@ -455,7 +455,7 @@ impl Builder {
             transcript: transcript.to_owned(),
             expected_answer: None,
         };
-        let mut last: Option<SourceReply> = None;
+        let mut last: Option<Checked<'_>> = None;
         let mut problems = Vec::new();
         for iteration in 1..=cfg.max_function_iterations {
             let previous = last
@@ -488,7 +488,7 @@ impl Builder {
                             let candidate = Candidate {
                                 function: function(),
                                 digest,
-                                test_inputs: reply.test_inputs,
+                                test_inputs: reply.inputs.test().cloned(),
                                 source,
                                 reused,
                                 component,
@@ -509,7 +509,7 @@ impl Builder {
                 Err(found) => found,
             };
             problems = cap_feedback(found, cfg.max_feedback_bytes);
-            last = Some(reply.into());
+            last = Some(reply);
         }
         Err(ImplementError::Exhausted {
             function: function(),
@@ -695,7 +695,7 @@ impl Target<'_> {
                 }),
         };
         let mut problems: Vec<String> = choice.as_ref().err().cloned().into_iter().collect();
-        let test_inputs = match (reply.test_inputs, self.root) {
+        let inputs = match (reply.test_inputs, self.root) {
             (Some(_), true) => Err("the root function runs with the parameters: omit test_inputs"),
             (None, false) => {
                 Err("test_inputs is missing: give the value of each input description")
@@ -710,17 +710,18 @@ impl Target<'_> {
                     let key = validate::quote(key);
                     problems.push(format!("test_inputs has {key}, which is not an input"));
                 }
-                Ok(Some(given))
+                Ok(Inputs::Test(given))
             }
             (Some(_), false) => Err("test_inputs must be an object: input description -> value"),
-            (None, true) => Ok(None),
+            (None, true) => Ok(Inputs::Phase3(
+                (self.analysis.parameters.parameters.iter())
+                    .map(|p| (p.description.clone(), p.value.clone()))
+                    .collect(),
+            )),
         };
-        problems.extend(test_inputs.as_ref().err().map(|p| (*p).to_owned()));
-        match (choice, test_inputs) {
-            (Ok(choice), Ok(test_inputs)) if problems.is_empty() => Ok(Checked {
-                choice,
-                test_inputs,
-            }),
+        problems.extend(inputs.as_ref().err().map(|p| (*p).to_owned()));
+        match (choice, inputs) {
+            (Ok(choice), Ok(inputs)) if problems.is_empty() => Ok(Checked { choice, inputs }),
             _ => Err(problems),
         }
     }
@@ -745,13 +746,7 @@ impl Target<'_> {
                 h.entry.digest,
             ),
         };
-        let payload = match &reply.test_inputs {
-            Some(inputs) => inputs.clone(),
-            // The root: the Phase 3 values (D39 b).
-            None => (self.analysis.parameters.parameters.iter())
-                .map(|p| (p.description.clone(), p.value.clone()))
-                .collect(),
-        };
+        let (Inputs::Phase3(payload) | Inputs::Test(payload)) = reply.inputs.clone();
         let Checks(env, registry, ..) = *checks;
         let run = run_function(self.function, &module, payload, env, registry, self.root).await?;
         Ok(run.map(|run| (component, module, digest, run)))
@@ -1029,14 +1024,15 @@ const CUT_MARK: &str = "\n// … [the host cut the rest of this file]";
 /// The previous candidate as B sees it again, at most `cap` bytes as sent (escaped, every `<`
 /// six bytes): its source cut with [`CUT_MARK`] to fit, its `test_inputs` replaced by a note
 /// when they alone take more than a quarter of `cap`.
-fn bounded_previous(reply: &SourceReply, cap: usize) -> Value {
-    let mut inputs = reply.test_inputs.clone();
-    if inputs.as_ref().is_some_and(|v| sent_len(v) > cap / 4) {
-        inputs = Some(json!("(omitted by the host: too large to repeat)"));
+fn bounded_previous(reply: &Checked<'_>, cap: usize) -> Value {
+    let mut inputs = json!(reply.inputs.test());
+    if !inputs.is_null() && sent_len(&inputs) > cap / 4 {
+        inputs = json!("(omitted by the host: too large to repeat)");
     }
-    let Some(source) = &reply.source else {
-        // A reuse reply: an offered description (at most `max_text_bytes`).
-        return json!({"reuse": reply.reuse, "test_inputs": inputs});
+    let source = match &reply.choice {
+        // A reuse reply: the offered description B named (at most `max_text_bytes`).
+        Choice::Reused(hit) => return json!({"reuse": hit.description, "test_inputs": inputs}),
+        Choice::Written(source) => source,
     };
     let whole = json!({"source": source, "test_inputs": inputs});
     if sent_len(&whole) <= cap {

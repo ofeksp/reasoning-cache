@@ -1027,34 +1027,69 @@ fn root_text_rule() {
     assert_eq!(rule("q", "t", &g, &c), [over("golden label", &g, 12)]);
 }
 
-/// quality/01 B1(b): `invalid_parameters_are_caller_error`'s analysis (the template lost a
-/// slot), given to a `build_cache` attempt's builder (`for_attempt`, the driver's path), is
-/// not validated again: root validation runs and passes. The root texts are still checked.
+/// quality/01 B1(b): an analysis with invalid parameters (`invalid_parameters_are_caller_error`'s
+/// template that lost a slot) or an invalid plan (valid parameters, the order reversed) is
+/// refused by a caller's builder, but given to a `build_cache` attempt's builder
+/// (`for_attempt`, the driver's path) it is not validated again: root validation runs and
+/// passes. The root texts are still checked there.
 #[tokio::test]
 async fn an_analyzed_analysis_is_not_validated_again() {
     let env = env();
-    let mut a = root_analysis();
-    a.parameters.template = "TEMPLATE-SENTINEL Maya picks {{1}} apples.".into();
-    let run = |texts: RootTexts<'static>| {
-        let (t_fake, j_fake) = (
-            Arc::new(FakeTransport::new()),
-            Arc::new(FakeTransport::new()),
-        );
-        script(&t_fake, &[&phase3_reply()]);
-        script(&j_fake, &[PASS, PASS]);
-        let b = builder_with(&t_fake, RoleConfigs::defaults(), cfg(1, 0)).for_attempt(0);
-        let j = judge_with(&b, &j_fake, cfg(1, 0));
-        let (a, env, library) = (&a, &env, env.library());
-        async move { b.validate_root(a, texts, env, &j, &library).await }
+    let mut bad_parameters = root_analysis();
+    bad_parameters.parameters.template = "TEMPLATE-SENTINEL Maya picks {{1}} apples.".into();
+    let mut bad_plan = root_analysis();
+    bad_plan.plan.order.reverse();
+    for (a, needle) in [(bad_parameters, "slot"), (bad_plan, "in the order")] {
+        let run = |texts: RootTexts<'static>, attempt: bool| {
+            let (t_fake, j_fake) = (
+                Arc::new(FakeTransport::new()),
+                Arc::new(FakeTransport::new()),
+            );
+            script(&t_fake, &[&phase3_reply()]);
+            script(&j_fake, &[PASS, PASS]);
+            let b = builder_with(&t_fake, RoleConfigs::defaults(), cfg(1, 0));
+            let b = if attempt { b.for_attempt(0) } else { b };
+            let j = judge_with(&b, &j_fake, cfg(1, 0));
+            let (a, env, library) = (&a, &env, env.library());
+            async move { b.validate_root(a, texts, env, &j, &library).await }
+        };
+        match run(seed_texts(), false).await {
+            Err(RootError::InvalidInput { problems }) => {
+                assert!(problems.iter().any(|p| p.contains(needle)), "{problems:?}");
+            }
+            other => panic!("{needle}: expected InvalidInput, got {other:?}"),
+        }
+        passed(run(seed_texts(), true).await);
+        let blank = RootTexts {
+            query: " ",
+            ..seed_texts()
+        };
+        match run(blank, true).await {
+            Err(RootError::InvalidInput { problems }) => {
+                assert_eq!(problems, ["the query is empty"]);
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+}
+
+/// quality/01 m2: root validation reports the analysis's problems first, then the texts'.
+#[tokio::test]
+async fn root_problem_order() {
+    let env = env();
+    let mut bad_plan = root_analysis();
+    bad_plan.plan.root = "nope".into();
+    let case = Case {
+        analysis: bad_plan,
+        query: "  ",
+        ..Case::default()
     };
-    passed(run(seed_texts()).await);
-    let blank = RootTexts {
-        query: " ",
-        ..seed_texts()
-    };
-    match run(blank).await {
+    let o = validate_case(&case, &[&phase3_reply()], &[PASS, PASS], cfg(1, 0), &env).await;
+    match o.result {
         Err(RootError::InvalidInput { problems }) => {
-            assert_eq!(problems, ["the query is empty"]);
+            assert!(problems.len() >= 2, "{problems:?}");
+            let last = problems.last().map(String::as_str);
+            assert_eq!(last, Some("the query is empty"), "{problems:?}");
         }
         other => panic!("expected InvalidInput, got {other:?}"),
     }

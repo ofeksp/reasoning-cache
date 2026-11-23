@@ -34,8 +34,10 @@ pub struct Builder {
     budget: Arc<BuildBudget>,
     /// The 0-based build attempt from the second one on (D46 c), in Phase 1's data section.
     attempt: Option<u8>,
-    /// A `build_cache` attempt's builder ([`Self::for_attempt`], [`Self::analysis_problems`]).
-    analyzed: bool,
+    /// Skips the parameter and plan validation of `implement` and `validate_root`
+    /// ([`Self::analysis_problems`]): set only by [`Self::for_attempt`]. Such a builder must be
+    /// given only the analysis its own `analyze` returned (Phases 3 and 4 checked it).
+    trusts_analysis: bool,
 }
 
 impl Builder {
@@ -53,24 +55,26 @@ impl Builder {
             config,
             budget,
             attempt: None,
-            analyzed: false,
+            trusts_analysis: false,
         })
     }
 
     /// This builder for the 0-based build `attempt` (D46 c): from the second attempt on, Phase
     /// 1's data section carries `attempt`, so each attempt has its own record/replay fixture
-    /// and first attempts stay byte-identical. Host-written, never read from a model.
+    /// and first attempts stay byte-identical. Host-written, never read from a model. Its
+    /// `implement` and `validate_root` skip the parameter and plan validation: give them only
+    /// the analysis this builder's own `analyze` returned, as the driver does.
     pub(crate) fn for_attempt(&self, attempt: u8) -> Self {
         let mut b = self.clone();
         b.attempt = (attempt > 0).then_some(attempt);
-        b.analyzed = true;
+        b.trusts_analysis = true;
         b
     }
 
-    /// An analysis's parameter and plan problems (D44 b); none for a `build_cache` attempt's
-    /// builder, given only what its own `analyze` returned (Phases 3 and 4 checked it).
+    /// An analysis's parameter and plan problems (D44 b); none when the builder trusts its
+    /// analysis ([`Self::for_attempt`]).
     pub(crate) fn analysis_problems(&self, a: &Analysis) -> Vec<String> {
-        if self.analyzed {
+        if self.trusts_analysis {
             return Vec::new();
         }
         let mut problems = validate::parameters(&a.parameters, &self.config);

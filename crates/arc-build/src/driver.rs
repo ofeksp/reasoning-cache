@@ -63,8 +63,6 @@ use crate::implement::{BuildFn, HostEnv, ImplementError};
 use crate::judge::Judge;
 use crate::library::FunctionLibrary;
 use crate::phases::Builder;
-#[cfg(test)]
-use crate::prompts;
 use crate::root::{
     EntryPointError, EntryPoints, RootError, RootFailReason, RootFailure, RootStage, RootTexts,
     RootValidation,
@@ -382,10 +380,11 @@ fn is_component_name(name: &str) -> bool {
 /// an existing manifest are refused before any model call. A failed root validation or an
 /// [`ImplementError::Exhausted`] function starts the next attempt while attempts remain
 /// (`build_attempts`, D52 h), from Phase 1 with a fresh library (blind: B is not shown the
-/// failure); every other error ends the build. Every B, J, T and primitive call is metered against one [`BuildBudget`], and
-/// the build's B, J and T calls, their bytes, its candidate builds and its wall time until the
-/// save starts are capped ([`BuilderConfig::caps`], D52 e). The wall-time cap needs a runtime
-/// with tokio's time driver (refused as invalid input otherwise).
+/// failure); every other error ends the build. Every B, J, T and primitive call is metered
+/// against one [`BuildBudget`], and the build's B, J and T calls, their bytes, its candidate
+/// builds and its wall time until the save starts are capped ([`BuilderConfig::caps`], D52 e).
+/// The wall-time cap needs a runtime with tokio's time driver (refused as invalid input
+/// otherwise).
 ///
 /// # Errors
 /// [`BuildFailure`]: the [`BuildError`], the attempts started, the spend and the usage.
