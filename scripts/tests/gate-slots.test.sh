@@ -5,9 +5,7 @@
 # own HOME, so no real build runs and no stamp lands in a real target.
 # Run: scripts/tests/gate-slots.test.sh
 set -euo pipefail
-# Under a git hook git exports GIT_DIR etc.; clear them so the throwaway repos below are the ones
-# git acts on, never the real repository (A14).
-unset $(git rev-parse --local-env-vars)
+. "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset || exit 1
 here="$(cd "$(dirname "$0")" && pwd)"
 t="$(cd "$(mktemp -d)" && pwd -P)"
 pids=() ids=()
@@ -17,15 +15,8 @@ cleanup() {
   rm -rf "$t"
 }
 trap cleanup EXIT
-# Isolate from an enclosing gate (gate test runs these tests while it holds a slot) and from CI.
-unset CI GATE_SLOT_HELD GATE_SLOT_OWNER CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS \
-  CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR GATE_SLOT_WAIT GATE_NO_STAMP \
-  GATE_PR_TARGET_DIR RUSTFLAGS GATE_POLL_INTERVAL GATE_REPORT_INTERVAL
-# Hermetic against an enclosing gate, gate-pr, merge-pr or pre-push hook (tooling/03 r4): none of
-# their knobs (GATE_*, MERGE_PR_*, PRE_COMMIT_*, PRE_PUSH_*) or build redirections reach the
-# throwaway gates below; what this test needs, it sets itself.
-unset $(env | sed -nE 's/^((GATE|MERGE_PR|PRE_COMMIT|PRE_PUSH)_[A-Za-z0-9_]*)=.*/\1/p') CARGO_INCREMENTAL \
-  CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
+# Isolate from CI and from the job cap of the slot the enclosing gate holds.
+unset CI CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS RUSTFLAGS
 export HOME="$t/home" XDG_CACHE_HOME="$t/cache" TMPDIR="$t/tmp" GATE_SLOTS=1 GATE_MIN_FREE_GB=0
 export GATE_POLL_INTERVAL=0.1 GATE_REPORT_INTERVAL=1 STUB_LOG="$t/cargo.log" MARKS="$t" TEST_PID=$$
 mkdir -p "$HOME" "$TMPDIR" "$t/bin"

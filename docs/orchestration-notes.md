@@ -212,3 +212,11 @@ the orchestration. Sources for that review:
   cores, 3–8 h per code slice). Change made: `/manager` skill, `scripts/manager-lease` (per-track
   lease, one track `main`), `scripts/manager-status`. Revisit peer tracks only for a CPU-light
   second track (design review, reports).
+
+- quality/06 (2026-11-24): an implementer's hand mutant of `scripts/clean-targets` (waiter end
+  conditions removed) leaked an orphan process that outlived its test; other slices' merge gates
+  running `clean-targets.test.sh` matched it through a machine-wide `pgrep -f` suffix pattern and
+  failed (#121, #123). Fixed in #124 (tests scope to their own PIDs, EXIT trap kills leftovers).
+  Suggested change: the implementer and reviewer agent files say that after a hand mutant of a
+  shared script they kill every process under their scratch dirs and check none is left (`pgrep`
+  on the dir) before running anything else; script tests never match processes machine-wide.

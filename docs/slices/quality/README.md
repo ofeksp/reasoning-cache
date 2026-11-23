@@ -24,7 +24,7 @@ Rules for every slice here:
 
 ## Wave 2
 
-Order: 04, 06 and 08 in parallel (disjoint crates); then 07; then 05 last, so it reworks tests
+Order: 04, 06 and 08 in parallel (disjoint crates; 04 #122, 08 #123 and 06 #124 merged); then 07; then 05 last, so it reworks tests
 after the refactors that change them.
 
 | # | Slice | Crates | Triage items |
