@@ -201,3 +201,11 @@ the orchestration. Sources for that review:
   file of the same name (the #103 security review) on #107. Suggested change: the reviewer agent
   files say to write reports to a uniquely named file inside the reviewer's `scripts/review-copy`
   directory and to check the posted comment's first line.
+
+- quality/06 (2026-11-24): an implementer's hand mutant of `scripts/clean-targets` (waiter end
+  conditions removed) leaked an orphan process that outlived its test; other slices' merge gates
+  running `clean-targets.test.sh` matched it through a machine-wide `pgrep -f` suffix pattern and
+  failed (#121, #123). Fixed in #124 (tests scope to their own PIDs, EXIT trap kills leftovers).
+  Suggested change: the implementer and reviewer agent files say that after a hand mutant of a
+  shared script they kill every process under their scratch dirs and check none is left (`pgrep`
+  on the dir) before running anything else; script tests never match processes machine-wide.
