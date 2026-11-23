@@ -20,7 +20,8 @@ raw evidence `docs/reviews/quality-2026-11-codex.md`, "Pass: build", findings 1-
 Lead confirmation against the code at `610f8ff` (all hold):
 - A1: `phases.rs` `looks_like_json` computes `s[i + 1..]` for every char before matching it;
   for a multibyte char at `i`, `i + 1` is not a char boundary, so the slice panics. It runs on
-  the prose before and after a fenced reply (`phases.rs` ~497, ~524), i.e. on B/T/J output.
+  the text after a bare object (`phases.rs` ~476) and on the prose before and after a fenced
+  reply (~497, ~524), i.e. on B/T/J output.
 - A2: `store.rs` `check_entries` refuses an entry query with `e.query.len() > max_query_bytes`
   (raw length); `driver.rs` `check_inputs` and `root.rs` root validation use
   `prompts::over_cap` (as sent, D52 g). A query of N `<` chars (6 bytes each as sent) with
@@ -42,33 +43,43 @@ Lead confirmation against the code at `610f8ff` (all hold):
 paper concept changes. D39, D41, D44, D45, D46 c, D52 g/h.
 
 ## Acceptance criteria
-- [ ] **A1.** A reply whose prose before or after the single fenced JSON block contains
-  multibyte characters (e.g. `’`, `é`, an emoji) parses exactly as the same reply with ASCII
-  prose: no panic, same value or same error. The "more than one JSON value in the prose" rule
-  (`looks_like_json`) is otherwise unchanged, including next to multibyte characters (a `{"`
-  after `’` still counts). No other char-boundary slice on model output remains in
+- [ ] **A1.** A reply whose prose before or after the single fenced JSON block, or after a
+  bare JSON object, contains multibyte characters (e.g. `’`, `é`, an emoji) parses exactly as
+  the same reply with ASCII prose: no panic, same value or same error. The "looks like more
+  JSON" rule (`looks_like_json`) is otherwise unchanged, including next to multibyte
+  characters (a `{"` right after `’` still counts) and its whitespace rule (the gap between
+  `{`/`[` and the next char is skipped by Unicode whitespace, as `str::trim_start` does today,
+  so `{` + U+3000 + `"` still counts). No other char-boundary slice on model output remains in
   `crates/arc-build/src` (the implementer checks and says so in the PR).
 - [ ] **A2.** The store loader refuses an entry whose query is over `max_query_bytes` **as
   sent** (D52 g), the same rule and the same measure the builder uses up front and at root
-  validation; a blank query is still refused. The refusal is still
-  `StoreError::EntryInvalid` with a problem that names the cap (and, as the builder's message
-  does, the size as sent or its raw lower bound).
+  validation; a blank query is still refused. The refusal is still `StoreError::EntryInvalid`,
+  and its problem text is the shared rule's message for the query: "the query is at least
+  {len} bytes as sent, over the cap of {cap}" or "the query is empty" (replacing the combined
+  "blank or over the cap" text; the store test that pinned it is updated, and the PR says so).
 - [ ] **B1(c).** One rule owns the root-text checks: the three texts (query against
   `max_query_bytes`; transcript against `max_transcript_bytes`; golden label against
   `min(max_text_bytes, max_query_bytes)`), each "over the cap as sent" or "empty", with the
   current messages. `build_cache`'s up-front check and root validation use it; the store
-  loader uses its single-text part for the entry query. No other copy of that list or message
-  remains in arc-build.
+  loader uses its single-text part for the entry query. No other copy of the three-text list
+  remains in `driver.rs`, `root.rs` or `store.rs`. Out of this criterion: the per-phase,
+  per-text checks that report through their own error types (`phases.rs` ~201 and ~378,
+  `judge.rs` ~178, `implement.rs` ~529); they already use `prompts::over_cap` and stay. The
+  order of the problems reported is unchanged: in root validation, parameter and plan problems,
+  then the texts in the order query, transcript, golden label, then the rest; in
+  `build_cache`'s check, the texts in that order, then what follows today.
 - [ ] **B1(a).** Phase 5's reply check yields a checked candidate (written source, or one of
   the offered reuse hits; and, for a non-root function, the checked test inputs) that the rest
   of the iteration uses directly: no `unwrap_or_default()` (or other default/fallback) for a
   value the reply check already proved, no second search of the offered hits, and one shared
   dispatch → judge → register path for written and reused candidates. Unchanged: the JSON reply
   shape B is asked for, every re-ask problem message, the `previous` candidate B sees on the
-  next iteration (the same JSON, bounded as today), the feedback, the accepted `Candidate`
+  next iteration (byte-identical JSON, bounded as today, after a build, run, narration or judge
+  failure), the feedback, the accepted `Candidate`
   fields, the cleanup of built components, and the order and count of model calls and builds.
-- [ ] **B1(b).** Within one `build_cache` attempt the plan and parameters are validated once
-  (Phase 4's own check in `analyze`), not again per planned function or at root validation.
+- [ ] **B1(b).** Within one `build_cache` attempt, after `analyze` returns, the plan and
+  parameters are not validated again: not per planned function and not at root validation
+  (`analyze`'s own Phase 3/4 checks are unchanged).
   The public `Builder::implement` and `Builder::validate_root` still validate their whole input
   (parameters, plan, transcript, function id; root texts) and refuse an invalid one exactly as
   today. Checks that depend on the library as it grows (callees registered, the description
@@ -76,7 +87,7 @@ paper concept changes. D39, D41, D44, D45, D46 c, D52 g/h.
   of use on both paths.
 - [ ] **B8.** The docs of `build_cache` and `BuilderConfig::build_attempts` say that a root
   validation failure **or** an `ImplementError::Exhausted` function starts the next attempt
-  (D52 h), and that every other error ends the build.
+  while attempts remain (D52 h), and that every other error ends the build.
 - [ ] **Docs.** `docs/ARCHITECTURE.md` D52 (g) names the store loader among the users of the
   as-sent rule (one appended sentence: "quality/01: the store loader's entry-query check uses
   the same rule"). No new decision number is needed; D56 is reserved if one turns out to be.
@@ -107,8 +118,10 @@ mutant):
 - `arc-build` phases tests, `fenced_reply_with_multibyte_prose_parses` (name free): a fenced
   JSON reply with `’` (and another multibyte char) in the prose before **and** after the fence
   parses to the same value as the ASCII version. Fails (panics) before the A1 fix.
-- `arc-build` phases tests: `looks_like_json` still detects `{"` / `["` right after a
-  multibyte char (so a fix that skips multibyte neighbourhoods is caught).
+- `arc-build` phases tests: the same for a bare object followed by multibyte prose (the
+  ~476 path), and `looks_like_json` still detects `{"` / `["` right after a
+  multibyte char and across a Unicode-whitespace gap (so a fix that skips multibyte
+  neighbourhoods or only ASCII whitespace is caught).
 - `arc-build` store tests, `loader_measures_entry_query_as_sent` (name free): a saved store
   whose entry query fits `max_query_bytes` by raw length but not as sent (e.g. many `<`) is
   refused on load with `EntryInvalid` naming the cap; the same query under a cap it fits as sent
@@ -141,4 +154,10 @@ none.
 n/a (not a one-way door).
 
 ## Spec review
-Pending.
+`reviewer-spec` on this file at `6b320fbfeb01d11efa4d87a84eb4062009a565f0`: minor (0 blocker,
+0 major, 5 minor), confirmations hold
+(https://github.com/ofeksp/reasoning-cache/pull/116#issuecomment-7108463538). All taken: the
+bare-object call site (~476) added to A1 and its tests; the Unicode-whitespace rule pinned; the
+loader's new message pinned; B1(c)'s "no other copy" narrowed to the three-text list in
+driver/root/store, with problem order pinned; B1(b) reworded ("not again after `analyze`");
+B8 says "while attempts remain"; `previous` pinned byte-identical.
