@@ -796,9 +796,7 @@ impl LlmClient {
             } => rec.take_record_errors(),
             _ => Vec::new(),
         };
-        if let Some(first) = errors.first() {
-            self.latch.set(Arc::new(first.clone()));
-        }
+        // Each of `errors` already latched the run when the recorder failed to write it.
         let report = self.budget_report().await;
         if errors.is_empty() {
             return report;
