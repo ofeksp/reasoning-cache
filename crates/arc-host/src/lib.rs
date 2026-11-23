@@ -44,6 +44,7 @@ mod imports;
 #[cfg(feature = "llm")]
 mod llm;
 mod module;
+pub mod parse_limits;
 mod primitives;
 mod registry;
 mod rss;

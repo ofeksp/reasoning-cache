@@ -30,15 +30,9 @@ use std::str::FromStr;
 use proc_macro2::{Delimiter, Ident, Spacing, Span, TokenStream, TokenTree};
 use syn::visit::{self, Visit};
 
-/// Stack of the thread that parses. `syn` recurses once per nesting level, and its debug-build
-/// frames are large (≈ 16–40 KiB per `A<A<…>>` level); [`limits_exceeded`] bounds the levels to
-/// about [`MAX_RUN_CEILING`]. A test parses the worst constructs at that bound; they need under
-/// 32 MiB in a debug build.
-const PARSE_STACK_BYTES: usize = 128 << 20;
-
-/// Upper bound on `max_run` whatever a caller configures: the parse stack is sized for it.
-/// It also bounds the group depth, since every group counts one token towards the run.
-const MAX_RUN_CEILING: usize = 1024;
+use crate::parse_limits::{
+    Exceeded, MAX_RUN_CEILING, ParseThread, ParseThreadError, check_nesting, on_parse_thread,
+};
 
 /// One rejected construct in a generated source file (D30). Its text is meant for the builder
 /// (B) to read and fix: it names the construct and why it is not allowed.
@@ -290,12 +284,8 @@ impl SourceGate {
                 ),
             }]);
         }
-        let result = std::thread::scope(|scope| {
-            std::thread::Builder::new()
-                .name("arc-source-gate".to_owned())
-                .stack_size(PARSE_STACK_BYTES)
-                .spawn_scoped(scope, || self.check_on_this_thread(source))
-                .map(std::thread::ScopedJoinHandle::join)
+        let result = on_parse_thread(ParseThread::SourceGate, || {
+            self.check_on_this_thread(source)
         });
         let internal = |reason: String| {
             vec![SourceError {
@@ -306,11 +296,11 @@ impl SourceGate {
             }]
         };
         let mut errors = match result {
-            Ok(Ok(errors)) => errors,
-            Err(e) => internal(format!(
+            Ok(errors) => errors,
+            Err(ParseThreadError::Spawn(e)) => internal(format!(
                 "the gate thread could not start ({e}); the file is rejected"
             )),
-            Ok(Err(_)) => {
+            Err(ParseThreadError::Panicked) => {
                 internal("the gate failed internally (a host bug); the file is rejected".to_owned())
             }
         };
@@ -333,15 +323,17 @@ impl SourceGate {
                 return out.0;
             }
         };
-        let max_run = self.max_run.min(MAX_RUN_CEILING);
-        match limits_exceeded(&tokens, self.max_depth, max_run) {
-            None => {}
-            Some((span, Limit::Depth)) => {
+        match check_nesting(&tokens, self.max_depth, self.max_run) {
+            Ok(()) => {}
+            Err(Exceeded::Depth { at: span }) => {
                 let reason = format!("brackets nest deeper than {} levels (D30)", self.max_depth);
                 out.push(span, "nesting depth", reason);
                 return out.0;
             }
-            Some((span, Limit::Run)) => {
+            Err(Exceeded::Run {
+                at: span,
+                limit: max_run,
+            }) => {
                 let reason = format!(
                     "more than {max_run} tokens nest without a `;`, a `=>` (or a `,` outside \
                      generics and closure parameters); split the expression into statements (D30)"
@@ -713,92 +705,6 @@ fn keyword_reason(name: &str) -> String {
               `mod x { … }` inline (D30)"
             .to_owned(),
     }
-}
-
-/// Which pre-parse limit a token stream exceeds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Limit {
-    /// Brackets nest deeper than `max_depth`.
-    Depth,
-    /// More than `max_run` tokens nest without a separator (see [`limits_exceeded`]).
-    Run,
-}
-
-/// Iterative check of the two pre-parse limits, so a hostile file cannot overflow the stack
-/// here or in `syn`, which recurses once per nesting level.
-///
-/// Depth: groups nested deeper than `max_depth`. Run: `syn` also nests *without* brackets
-/// (`!!!!x`, `a = b = c`, `A<A<…>>`, `&&&T`, `|| || x`), at most one level per token. So for
-/// every token the gate adds up, over the token and all its enclosing groups, the tokens since
-/// the last separator at that level, and rejects the file past `max_run`. `;` and `=>` always
-/// separate (`=>` only ends a match arm's pattern or guard, which `syn` has finished parsing,
-/// and the arm's body starts afresh); `,` separates only in a run without `<` or `|` (inside
-/// generics or closure parameters a comma does not end the nesting).
-fn limits_exceeded(
-    stream: &TokenStream,
-    max_depth: usize,
-    max_run: usize,
-) -> Option<(Span, Limit)> {
-    struct Level {
-        tokens: proc_macro2::token_stream::IntoIter,
-        /// Run length of the enclosing levels when this group opened.
-        base: usize,
-        /// Tokens since the last separator at this level.
-        run: usize,
-        /// Whether this run contains `<` or `|`, so a comma does not end it.
-        nested: bool,
-        /// Whether the previous token was a `=` joined to the next one (`=>` starts).
-        joint_eq: bool,
-    }
-    let mut stack = vec![Level {
-        tokens: stream.clone().into_iter(),
-        base: 0,
-        run: 0,
-        nested: false,
-        joint_eq: false,
-    }];
-    while let Some(level) = stack.last_mut() {
-        let Some(tt) = level.tokens.next() else {
-            stack.pop();
-            continue;
-        };
-        level.run += 1;
-        let total = level.base + level.run;
-        if total > max_run {
-            return Some((tt.span(), Limit::Run));
-        }
-        let joint_eq = std::mem::take(&mut level.joint_eq);
-        match &tt {
-            TokenTree::Punct(p) => match p.as_char() {
-                ';' => {
-                    level.run = 0;
-                    level.nested = false;
-                }
-                '>' if joint_eq => {
-                    level.run = 0;
-                    level.nested = false;
-                }
-                ',' if !level.nested => level.run = 0,
-                '<' | '|' => level.nested = true,
-                '=' => level.joint_eq = p.spacing() == Spacing::Joint,
-                _ => {}
-            },
-            TokenTree::Group(g) => {
-                if stack.len() > max_depth {
-                    return Some((g.span(), Limit::Depth));
-                }
-                stack.push(Level {
-                    tokens: g.stream().into_iter(),
-                    base: total,
-                    run: 0,
-                    nested: false,
-                    joint_eq: false,
-                });
-            }
-            TokenTree::Ident(_) | TokenTree::Literal(_) => {}
-        }
-    }
-    None
 }
 
 /// Collected errors with positions taken from spans.

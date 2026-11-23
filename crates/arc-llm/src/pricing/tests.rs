@@ -897,3 +897,60 @@ fn cross_role_echo_bound() {
         }
     }
 }
+
+/// quality/07 item 4: [`json_len`] is the length `serde_json::to_vec` gives, in bytes (not
+/// characters), without a buffer.
+#[test]
+fn json_len_is_the_serialised_byte_length() {
+    let req = request(OPUS, "héllo ✓ \"quoted\" <tag>", 1_000, &[HAIKU]);
+    assert_eq!(json_len(&req).unwrap(), bytes(&req));
+    let text = json!(["é", {"k": "✓"}]);
+    assert_eq!(json_len(&text).unwrap(), 18);
+    assert_eq!(
+        json_len(&text).unwrap(),
+        serde_json::to_vec(&text).unwrap().len() as u64
+    );
+    assert_eq!(json_len("").unwrap(), 2);
+}
+
+/// quality/07 item 4: [`PriceTable::max_cost_counted`] counts the request once and prices it
+/// with that count: the count is there even when pricing fails, and the estimate is
+/// [`PriceTable::max_cost`]'s.
+#[test]
+fn max_cost_counted_counts_independently_of_pricing() {
+    let t = committed();
+    let req = request(OPUS, "hello ✓", 1_000, &[HAIKU]);
+    let (count, estimate) = t.max_cost_counted(&req);
+    assert_eq!(count, Some(bytes(&req)));
+    assert_eq!(estimate.unwrap(), t.max_cost(&req).unwrap());
+    let unknown = request("no-such-model", "hello ✓", 1_000, &[]);
+    let (count, estimate) = t.max_cost_counted(&unknown);
+    assert_eq!(count, Some(bytes(&unknown)));
+    assert!(
+        matches!(estimate, Err(PricingError::UnknownModel(ref m)) if m == "no-such-model"),
+        "{estimate:?}"
+    );
+    assert!(matches!(
+        t.max_cost(&unknown),
+        Err(PricingError::UnknownModel(_))
+    ));
+}
+
+/// quality/07 round 2: pricing looks every model up before it counts the request's bytes, so
+/// [`PriceTable::max_cost`] does not serialise a request it refuses for an unknown model.
+#[test]
+fn models_are_looked_up_before_the_bytes_are_counted() {
+    let t = with_sonnet();
+    for req in [
+        request("no-such-model", "hello", 10, &[]),
+        request(OPUS, "hello", 10, &["no-such-fallback"]),
+    ] {
+        let r = t.bound(&req, || panic!("counted before the model lookup"));
+        assert!(matches!(r, Err(PricingError::UnknownModel(_))), "{r:?}");
+    }
+    let req = request(OPUS, "hello", 10, &[SONNET]);
+    assert_eq!(
+        t.bound(&req, || json_len(&req)).unwrap(),
+        t.max_cost(&req).unwrap()
+    );
+}

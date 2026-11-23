@@ -3,11 +3,12 @@
 //! on the opened handle, and no file is read beyond `cap + 1` bytes.
 
 use std::fs::File;
-use std::io::{self, Read as _};
+use std::io;
 use std::os::unix::fs::FileTypeExt as _;
 use std::path::Path;
 
 use arc_build::display_safe;
+use arc_embed::read_capped;
 use rustix::fs::{Mode, OFlags};
 
 /// Why an input file was refused. `Display` escapes the I/O error text.
@@ -64,14 +65,10 @@ pub(crate) fn read_bounded(path: &Path, cap: usize) -> Result<String, InputError
     if !file_type.is_file() {
         return Err(InputError::NotRegular(kind(file_type)));
     }
-    let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
-    let mut bytes = Vec::new();
-    file.take(limit)
-        .read_to_end(&mut bytes)
-        .map_err(InputError::Read)?;
-    if bytes.len() > cap {
-        return Err(InputError::TooLarge { cap });
-    }
+    // No declared length: the bounded read alone refuses an over-cap or growing file.
+    let limit = u64::try_from(cap).unwrap_or(u64::MAX);
+    let bytes = (read_capped(file, limit, None).map_err(InputError::Read)?)
+        .map_err(|_| InputError::TooLarge { cap })?;
     String::from_utf8(bytes).map_err(|_| InputError::NotUtf8)
 }
 

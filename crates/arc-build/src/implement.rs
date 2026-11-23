@@ -42,12 +42,11 @@ use arc_core::{Context, ContextConfig, ContextError, Outputs, RegistryError, Val
 use arc_embed::Embedder;
 use arc_host::{
     BuiltComponent, CacheModule, ComponentDigest, ExecError, Executor, FunctionBuildConfig,
-    FunctionRegistry, HostError, SourceGate, build_component,
+    FunctionRegistry, HostError, SourceGate, build_component, function_build::component_file_name,
 };
 use arc_llm::Role;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha2::{Digest as _, Sha256};
 
 use crate::artifacts::{Analysis, PlannedFunction};
 use crate::cost::{BuildBudget, CostCapError, PrimitiveMeter};
@@ -775,7 +774,7 @@ impl Target<'_> {
         // The build's content-addressed output (D35), checked before the build: a file that
         // was already there is not this call's to remove (D43 h).
         // Any other path the build returns is never removed.
-        let expected = dir.join(format!("{}.wasm", hex::encode(Sha256::digest(&source))));
+        let expected = dir.join(component_file_name(&source));
         let probe = expected.clone();
         let (existed, built) = blocking(move || {
             // Fail closed: only "not found" counts as absent, so an unreadable entry is
@@ -1022,17 +1021,28 @@ async fn blocking<T: Send + 'static>(
 /// Marks a previous source the host cut to its size bound.
 const CUT_MARK: &str = "\n// … [the host cut the rest of this file]";
 
+/// What the host shows instead of a part of the previous candidate too large to repeat.
+const OMITTED: &str = "(omitted by the host: too large to repeat)";
+
 /// The previous candidate as B sees it again, at most `cap` bytes as sent (escaped, every `<`
-/// six bytes): its source cut with [`CUT_MARK`] to fit, its `test_inputs` replaced by a note
-/// when they alone take more than a quarter of `cap`.
+/// six bytes): its source cut with [`CUT_MARK`] to fit, or a reused description that does not
+/// fit replaced by [`OMITTED`]; its `test_inputs` replaced by [`OMITTED`] when they alone take
+/// more than a quarter of `cap`.
 fn bounded_previous(reply: &Checked<'_>, cap: usize) -> Value {
     let mut inputs = json!(reply.inputs.test());
     if !inputs.is_null() && sent_len(&inputs) > cap / 4 {
-        inputs = json!("(omitted by the host: too large to repeat)");
+        inputs = json!(OMITTED);
     }
     let source = match &reply.choice {
         // A reuse reply: the offered description B named (at most `max_text_bytes`).
-        Choice::Reused(hit) => return json!({"reuse": hit.description, "test_inputs": inputs}),
+        Choice::Reused(hit) => {
+            let whole = json!({"reuse": hit.description, "test_inputs": inputs});
+            return if sent_len(&whole) <= cap {
+                whole
+            } else {
+                json!({"reuse": OMITTED, "test_inputs": inputs})
+            };
+        }
         Choice::Written(source) => source,
     };
     let whole = json!({"source": source, "test_inputs": inputs});

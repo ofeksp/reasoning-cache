@@ -654,6 +654,76 @@ fn cap_refusal_takes_precedence_and_builds_are_counted() {
     assert_eq!(b.usage().candidate_builds, 1);
 }
 
+/// quality/07 item 4: the counted prompt and response bytes are the serialised lengths, in
+/// bytes (not characters).
+#[test]
+fn counted_bytes_equal_the_serialised_lengths() {
+    let b = capped(PipelineCaps::default());
+    let mut req = request();
+    req.messages = vec![Message::user("héllo ✓ \"q\" <x>")];
+    let answer = reply("é ✓ \"q\" <y>");
+    b.reserve(Role::Builder, &req)
+        .unwrap()
+        .settle(Some(&answer));
+    let u = b.usage();
+    assert_eq!(
+        u.prompt_bytes,
+        serde_json::to_vec(&req).unwrap().len() as u64
+    );
+    assert_eq!(
+        u.response_bytes,
+        serde_json::to_vec(&answer.content).unwrap().len() as u64
+    );
+}
+
+/// quality/07 item 4: the prompt-bytes cap comes before the pricing error. An over-cap
+/// request for an unknown model is a pipeline refusal that reserves and counts nothing and
+/// closes the build; within the cap the same request is the pricing error.
+#[test]
+fn prompt_bytes_cap_precedes_a_pricing_error() {
+    let mut req = request();
+    req.model = "no-such-model".into();
+    let mut caps = PipelineCaps::default();
+    caps.max_prompt_bytes = sent(&req) - 1;
+    let b = capped(caps);
+    let r = refused(b.reserve(Role::Builder, &req));
+    assert_eq!(
+        (r.cap, r.limit, r.used),
+        (Cap::PromptBytes, sent(&req) - 1, 0)
+    );
+    assert_eq!((b.reserved(), b.spent()), (MicroUsd::ZERO, MicroUsd::ZERO));
+    assert_eq!(b.usage(), PipelineUsage::default());
+    assert_eq!(b.start_build(), Err(r), "the refusal closes the build");
+    let b = capped(PipelineCaps::default());
+    assert!(
+        matches!(
+            b.reserve(Role::Builder, &req),
+            Err(CostCapError::Estimate(PricingError::UnknownModel(_)))
+        ),
+        "within the cap: the pricing error"
+    );
+    assert_eq!(b.usage(), PipelineUsage::default());
+}
+
+/// quality/07 item 4: the call-count cap comes before the prompt-bytes cap: a call over its
+/// role's cap with an over-cap request is the call-count refusal, and reserves nothing.
+#[test]
+fn call_cap_precedes_the_prompt_bytes_cap() {
+    let req = request();
+    let mut caps = PipelineCaps::default();
+    caps.max_builder_calls = 1;
+    caps.max_prompt_bytes = sent(&req) + 10;
+    let b = capped(caps);
+    b.reserve(Role::Builder, &req).unwrap().settle(None);
+    let (spent, usage) = (b.spent(), b.usage());
+    let mut big = request();
+    big.messages = vec![Message::user("x".repeat(100))];
+    let r = refused(b.reserve(Role::Builder, &big));
+    assert_eq!((r.cap, r.limit, r.used), (Cap::BuilderCalls, 1, 1));
+    assert_eq!((b.reserved(), b.spent()), (MicroUsd::ZERO, spent));
+    assert_eq!(b.usage(), usage);
+}
+
 /// C4b: the driver's wall-time refusal closes the budget for every later call.
 #[test]
 fn a_closed_budget_refuses_everything() {

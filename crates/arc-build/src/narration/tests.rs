@@ -305,6 +305,24 @@ fn deeply_nested_source_is_rejected_without_parsing() {
     assert!(p[0].contains("nest deeper than 5"), "{p:?}");
 }
 
+/// quality/07 item 2: narration's run limit through the shared walk is the D30 ceiling, 1024
+/// tokens, with this check's own message. `pub fn run () {}` is five tokens and `let _x =` three
+/// more before the `-`s; `1` and `;` end the run.
+#[test]
+fn run_limit_is_the_ceiling_with_narrations_message() {
+    let src = |n: usize| {
+        format!(
+            "{IMPORT}pub fn run() {{ narrate(\"x\"); let _x = {}1; }}",
+            "-".repeat(n)
+        )
+    };
+    passes(&src(1024 - 10));
+    assert_eq!(
+        problems(&src(1024 - 9)),
+        ["more than 1024 tokens nest without a `;`: split the expression into statements"]
+    );
+}
+
 #[test]
 fn long_unbracketed_chain_is_rejected_without_overflow() {
     // `syn` recurses once per prefix operator; no brackets are involved.

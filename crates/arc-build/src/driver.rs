@@ -50,7 +50,7 @@ use arc_core::ContextConfig;
 use arc_embed::Embedder;
 use arc_host::{
     CallMeter, Executor, FunctionBuildConfig, HostConfig, LlmPrimitives, LlmPrimitivesConfig,
-    NoPrimitives, Primitives, SourceGate, build_component,
+    NoPrimitives, Primitives, SourceGate, build_component, function_build::is_component_file_name,
 };
 use arc_llm::{LlmClient, MicroUsd};
 use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags};
@@ -362,17 +362,11 @@ fn components(dir: &File) -> std::io::Result<BTreeSet<String>> {
     for entry in rustix::fs::Dir::read_from(dir)? {
         let entry = entry?;
         let name = entry.file_name().to_str().unwrap_or_default();
-        if is_component_name(name) {
+        if is_component_file_name(name) {
             names.insert(name.to_owned());
         }
     }
     Ok(names)
-}
-
-/// Exactly 64 lower-case hex digits and `.wasm`.
-fn is_component_name(name: &str) -> bool {
-    name.strip_suffix(".wasm")
-        .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
 /// §2.2.1 end to end for `(query, transcript, golden)` (D46): builds the cache and saves it,

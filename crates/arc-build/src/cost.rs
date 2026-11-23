@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use arc_host::{CallMeter, MeterTicket};
 use arc_llm::wire::{MessagesRequest, MessagesResponse};
-use arc_llm::{MicroUsd, PriceTable, PricingError, Role};
+use arc_llm::{MicroUsd, PriceTable, PricingError, Role, json_len};
 
 use crate::config::{BuilderConfig, ConfigError, PipelineCaps};
 
@@ -288,31 +288,31 @@ impl BuildBudget {
     }
 
     /// Counts `role`'s call and reserves `request`'s maximum cost, or refuses it (D43 b,
-    /// D52 e): the pipeline caps first (`role`'s calls, the request's bytes as serialised, the
-    /// replies' bytes so far), then the cost, so a cap refusal reserves nothing. The checks,
-    /// the count and the reservation are one step under the lock, so concurrent calls cannot
-    /// jointly overshoot.
+    /// D52 e): the pipeline caps first (`role`'s calls; the request's bytes as priced, counted
+    /// whatever the pricing outcome and `u64::MAX` if it does not serialise; the replies' bytes
+    /// so far), then the pricing error, then the cost, so a cap refusal reserves nothing. The
+    /// checks, the count and the reservation are one step under the lock, so concurrent calls
+    /// cannot jointly overshoot.
     pub(crate) fn reserve(
         &self,
         role: Role,
         request: &MessagesRequest,
     ) -> Result<Reservation<'_>, CostCapError> {
-        let sent = serde_json::to_vec(request).map_or(u64::MAX, |v| v.len() as u64);
+        let (sent, estimate) = self.prices.max_cost_counted(request);
         Ok(Reservation {
             budget: self,
-            estimate: self.reserve_estimate(request, Some((role, sent)))?,
+            estimate: self.reserve_estimate(estimate, Some((role, sent.unwrap_or(u64::MAX))))?,
             actual: None,
         })
     }
 
-    /// [`Self::reserve`]'s checks and reservation: the reserved estimate. A primitive call
-    /// (`call: None`) is not counted, but is refused once the build is closed.
+    /// [`Self::reserve`]'s checks and reservation of `estimate`: the reserved estimate. A
+    /// primitive call (`call: None`) is not counted, but is refused once the build is closed.
     fn reserve_estimate(
         &self,
-        request: &MessagesRequest,
+        estimate: Result<MicroUsd, PricingError>,
         call: Option<(Role, u64)>,
     ) -> Result<MicroUsd, CostCapError> {
-        let estimate = self.prices.max_cost(request);
         let mut spend = self.lock();
         self.open(&mut spend).map_err(CostCapError::Pipeline)?;
         if let Some((role, sent)) = call {
@@ -350,7 +350,7 @@ impl BuildBudget {
 
     /// Adds a reply's content blocks, as received, to the response bytes (D52 e).
     fn received(&self, reply: &MessagesResponse) {
-        let len = serde_json::to_vec(&reply.content).map_or(u64::MAX, |v| v.len() as u64);
+        let len = json_len(&reply.content).unwrap_or(u64::MAX);
         let mut spend = self.lock();
         spend.usage.response_bytes = spend.usage.response_bytes.saturating_add(len);
     }
@@ -433,7 +433,8 @@ impl CallMeter for PrimitiveMeter {
         if self.lock_refusal().is_some() {
             return None;
         }
-        match self.budget.reserve_estimate(request, None) {
+        let estimate = self.budget.prices.max_cost(request);
+        match self.budget.reserve_estimate(estimate, None) {
             Ok(estimate) => Some(Box::new(Ticket {
                 budget: Arc::clone(&self.budget),
                 estimate,

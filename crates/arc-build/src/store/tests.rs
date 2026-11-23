@@ -97,7 +97,7 @@ impl Fixture {
     }
 
     fn component(&self, source: &str) -> PathBuf {
-        self.dir.path().join(component_name(source))
+        self.dir.path().join(component_file_name(source))
     }
 
     /// The manifest's function record index for `description`.
@@ -134,7 +134,7 @@ fn library_in(
     let mut modules: BTreeMap<&str, Arc<CacheModule>> = BTreeMap::new();
     for (desc, source) in FUNCTIONS {
         // Copy first, then compile what is in the store, so module and file always agree.
-        let dest = dir.join(component_name(source));
+        let dest = dir.join(component_file_name(source));
         if !dest.exists() {
             fs::copy(shared_component(source), &dest).unwrap();
             fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)).unwrap();
@@ -315,7 +315,7 @@ async fn round_trip_resolves_and_dispatches() {
         assert_eq!(rec["source"], source);
         assert_eq!(rec["inputs"], json!(entry.inputs));
         assert_eq!(rec["outputs"], json!(entry.outputs));
-        assert_eq!(rec["component"], component_name(source));
+        assert_eq!(rec["component"], component_file_name(source));
         assert_eq!(rec["digest"], entry.digest.to_string());
     }
     let e = &m["entry_points"][0];
@@ -325,7 +325,7 @@ async fn round_trip_resolves_and_dispatches() {
         (Some(template().as_str()), Some(QUERY))
     );
     assert_eq!(e["root"], ROOT_DESC);
-    assert_eq!(e["component"], component_name(ENTRY_RS));
+    assert_eq!(e["component"], component_file_name(ENTRY_RS));
 
     let loaded = f.load().unwrap();
     let (before, after) = (f.library.registry(), loaded.library.registry());
@@ -629,7 +629,7 @@ async fn save_refuses_foreign_or_mismatched_component() {
     let other = private_tempdir();
     fs::copy(
         f.component(ADD_RS),
-        other.path().join(component_name(ADD_RS)),
+        other.path().join(component_file_name(ADD_RS)),
     )
     .unwrap();
     let relocate = |dir: PathBuf| {
@@ -641,7 +641,7 @@ async fn save_refuses_foreign_or_mismatched_component() {
     };
     let renamed = |d: &str, e: &mut LibraryEntry| {
         if d == ADD_DESC {
-            e.component = e.component.with_file_name(component_name(MULTIPLY_RS));
+            e.component = e.component.with_file_name(component_file_name(MULTIPLY_RS));
         }
     };
     let nested = f.dir.path().join("sub");
@@ -659,7 +659,7 @@ async fn save_refuses_foreign_or_mismatched_component() {
         }
         assert!(!f.manifest_path().exists(), "{case}");
     }
-    let multiply = component_name(MULTIPLY_RS);
+    let multiply = component_file_name(MULTIPLY_RS);
     // An entry digest that is not the module's (the bytes on disk differ too).
     let wrong = f.library_in(|d, e| {
         if d == MULTIPLY_DESC {
@@ -707,7 +707,7 @@ async fn save_refuses_module_digest_mismatch() {
         library.insert(desc, module, entry.clone());
     }
     let err = f.try_save(&library, &f.entries).unwrap_err();
-    let multiply = component_name(MULTIPLY_RS);
+    let multiply = component_file_name(MULTIPLY_RS);
     assert!(
         matches!(err, StoreError::DigestMismatch(ref n) if *n == multiply),
         "{err:?}"
@@ -870,7 +870,7 @@ async fn load_refuses_unsafe_dir() {
 async fn load_refuses_bad_component_names() {
     let f = fixture().await;
     f.save();
-    let name = component_name(ADD_RS);
+    let name = component_file_name(ADD_RS);
     let hex = name.trim_end_matches(".wasm").to_owned();
     let i = f.function_index(ADD_DESC);
     for bad in [
@@ -882,7 +882,7 @@ async fn load_refuses_bad_component_names() {
         format!("{}.wasm", hex.to_uppercase()),
         format!("{hex}.wat"),
         hex.clone(),
-        component_name(MULTIPLY_RS),
+        component_file_name(MULTIPLY_RS),
     ] {
         f.edit(|m| m["functions"][i]["component"] = json!(bad));
         match f.load() {
@@ -904,7 +904,7 @@ async fn load_refuses_symlinked_component() {
     let inside = f.dir.path().join("inside-copy.wasm");
     fs::copy(&target, &inside).unwrap();
     let outside_dir = private_tempdir();
-    let outside = outside_dir.path().join(component_name(ADD_RS));
+    let outside = outside_dir.path().join(component_file_name(ADD_RS));
     fs::copy(&target, &outside).unwrap();
     for to in [&inside, &outside] {
         fs::remove_file(&target).unwrap();
@@ -944,7 +944,7 @@ async fn digest_mismatch_is_refused_before_compile() {
     fs::copy(f.component(MULTIPLY_RS), &target).unwrap();
     CacheModule::compile(f.exec.engine(), &fs::read(&target).unwrap()).unwrap();
     let err = f.load().unwrap_err();
-    let add = component_name(ADD_RS);
+    let add = component_file_name(ADD_RS);
     assert!(
         matches!(err, StoreError::DigestMismatch(ref n) if *n == add),
         "{err:?}"
@@ -1004,7 +1004,7 @@ async fn oversized_component_is_refused() {
 async fn stray_files_are_not_loaded() {
     let f = fixture().await;
     f.save();
-    let stray = f.dir.path().join(component_name("// a stray source"));
+    let stray = f.dir.path().join(component_file_name("// a stray source"));
     fs::copy(f.component(ADD_RS), &stray).unwrap();
     fs::set_permissions(&stray, fs::Permissions::from_mode(0o000)).unwrap();
     let garbage = f.dir.path().join("garbage.wasm");
@@ -1031,7 +1031,7 @@ fn swap_source(f: &Fixture, source: &str) {
     let i = f.function_index(ADD_DESC);
     f.edit(|m| {
         m["functions"][i]["source"] = json!(source);
-        m["functions"][i]["component"] = json!(component_name(source));
+        m["functions"][i]["component"] = json!(component_file_name(source));
         m["functions"][i]["digest"] = json!(hex::encode(Sha256::digest(&bytes)));
     });
 }
@@ -1083,6 +1083,12 @@ async fn manifest_cap_and_schema_refusals() {
         .unwrap();
     match (f.store().with_max_manifest_bytes(len - 1)).load(&f.load_env()) {
         Err(StoreError::TooLarge { size, max, .. }) => assert_eq!((size, max), (len, len - 1)),
+        other => panic!("expected TooLarge, got {other:?}"),
+    }
+    // Far over the cap the refusal names the declared size, not the bounded read's `max + 1`
+    // (quality/07: the store passes the file's length to the capped read).
+    match (f.store().with_max_manifest_bytes(len / 2)).load(&f.load_env()) {
+        Err(StoreError::TooLarge { size, max, .. }) => assert_eq!((size, max), (len, len / 2)),
         other => panic!("expected TooLarge, got {other:?}"),
     }
     let saved = fs::read(f.manifest_path()).unwrap();
@@ -1171,12 +1177,14 @@ async fn manifest_cap_and_schema_refusals() {
     f.edit(|m| m["entry_points"][0]["digest"] = json!("ab".repeat(32)));
     assert_entry_err(f.load(), EntryProblem::RootMismatch);
     reset();
-    f.edit(|m| m["entry_points"][0]["component"] = json!(component_name(ADD_RS)));
+    f.edit(|m| m["entry_points"][0]["component"] = json!(component_file_name(ADD_RS)));
     assert_entry_err(f.load(), EntryProblem::RootMismatch);
     reset();
     f.edit(move |m| m["functions"][alias]["digest"] = json!("cd".repeat(32)));
     let r = f.load();
-    assert!(matches!(r, Err(StoreError::ConflictingDigest(ref n)) if *n == component_name(ADD_RS)));
+    assert!(
+        matches!(r, Err(StoreError::ConflictingDigest(ref n)) if *n == component_file_name(ADD_RS))
+    );
     for bad in [
         "AB".repeat(32),
         "ab".repeat(31),
@@ -1455,7 +1463,7 @@ async fn load_is_all_or_nothing() {
     env.embedder = Arc::new(FailOn(QUERY));
     assert!(matches!(f.store().load(&env), Err(StoreError::Registry(_))));
     let last = (FUNCTIONS.iter())
-        .map(|(_, s)| component_name(s))
+        .map(|(_, s)| component_file_name(s))
         .max()
         .unwrap();
     let path = f.dir.path().join(&last);
