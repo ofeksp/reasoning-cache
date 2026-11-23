@@ -30,7 +30,8 @@ Track rules: `docs/slices/quality/README.md`.
   `err` helpers there breaks `arc-build` tests, and slice 01 owns `arc-build` right now. So this
   slice adds the SDK conversion and uses it in the cargo guest fixtures; the GSM8K guests (and
   the copies in `arc-build` tests and `arc-cli/tests/data/root*.rs`) are a proposed deferral to
-  wave 2 slice 05 (test infrastructure, which touches those suites), recorded in the PR.
+  wave 2 slice 05 (test infrastructure, which touches those suites; its README row does not list
+  this yet), proposed in the PR for the manager to record in `docs/PLAN.md`, Follow-ups.
 
 ## Goal
 Make the cache-lock test deterministic, reject `clean-targets` option combinations that do not
@@ -50,14 +51,19 @@ n/a (refactor of D29 limits, D51 entry admission, D30/D26 guest SDK; no paper se
   **fails within a bounded wait** (a few seconds), it does not hang. Mutation-confirmed: holding
   the cache lock across linking and the pause makes it fail.
 - [ ] The other `component_cache_*` tests keep their assertions except the removed counter, and
-  run the same number of threads or fewer.
+  run the same number of threads or fewer. No test that pauses a caller in the link hook may
+  hang under the mutation above: each such wait is bounded, or the new test replaces the
+  overlapping one (`component_cache_concurrent_first_use_keeps_one_link`).
 
 **A4: `clean-targets` option combinations**
 - [ ] `--also-head <sha>` without `--after-merge` exits 64 with a message naming both options,
   before any repository discovery, `gh` or `git fetch` call, and deletes nothing (an otherwise
   eligible target in the test fixture survives).
-- [ ] `--days` and `--gate-pr-cap-gb` together with `--after-merge` exit 64 with a message
-  naming the conflicting options, before any discovery.
+- [ ] `--days` or `--gate-pr-cap-gb` (either one, any valid value, the default value included)
+  given with `--after-merge` exits 64 with a message naming the conflicting options, before any
+  discovery. A second `--after-merge` exits 64 as well (today the later one silently wins).
+- [ ] "Before any discovery" is shown by running each rejected combination from a directory
+  that is not a git repository: it still exits 64 with the option message, not a git error.
 - [ ] Accepted combinations are unchanged: `--after-merge <pr> <sha> [--also-head <sha>]...
   [--dry-run]` (what `merge-pr` passes) and the full-run options in any order.
 - [ ] The usage text states the rule. `clean-targets.test.sh` covers the three new cases in its
@@ -80,8 +86,12 @@ n/a (refactor of D29 limits, D51 entry admission, D30/D26 guest SDK; no paper se
 **B5: one counter representation**
 - [ ] Every counter that `InvocationStats` reports and the host accumulates directly is stored
   once (in an `InvocationStats` value in the store state, or another single owner), not as a
-  parallel field copied at snapshot time. Values derived at snapshot time (fuel, memory and
-  table peaks from the limiter, narration count, guest time) may stay derived.
+  parallel field copied at snapshot time. Accumulated directly: primitive calls and time, host
+  time, embed calls and bytes, import-argument bytes, stored entries, returned and parsed JSON
+  bytes, narration bytes, call-depth, outputs-handle and stored-bytes peaks, and the
+  instance/memory/table counts (these may stay in their `Footprint` if the snapshot copies one
+  value, not three fields). Values derived at snapshot time (fuel, memory and table peaks from
+  the limiter, narration count, guest time) may stay derived.
 - [ ] Every reported stat has the same value as before for the same invocation (the existing
   stats and limit tests pass unchanged); limits are still enforced against the same running
   totals; live balances that are not stats (live `do` payload bytes, live handles) stay separate
@@ -92,8 +102,10 @@ n/a (refactor of D29 limits, D51 entry admission, D30/D26 guest SDK; no paper se
 - [ ] `arc_guest::Error` converts into `String` with its existing `Display` text, so a guest's
   `run() -> Result<(), String>` can apply `?` to SDK results.
 - [ ] The cargo guest fixtures under `guests/*/src` use it where they now only stringify an SDK
-  error; their per-crate `err` helpers that do only that are removed. Fixtures that inspect a
-  specific `HostError` or parse raw JSON keep their explicit handling.
+  `Error`; a per-crate `err` helper is removed when every remaining use is such an `Error`.
+  Calls that return the generated `HostError` directly (`outputs.get`/`to-json`, raw `host::*`),
+  `.parse()` errors, and fixtures that inspect a specific `HostError` keep explicit handling (a
+  helper may stay for those).
 - [ ] The error text a guest returns is byte-identical to before for every fixture (tests that
   match guest error text pass unchanged). `guests/gsm8k/` is not changed (deferral above).
 
@@ -104,6 +116,9 @@ n/a (refactor of D29 limits, D51 entry admission, D30/D26 guest SDK; no paper se
   refused before they run. Comment only: the WIT types and every test are unchanged.
 
 **All**
+- [ ] Known cost, accepted: the SDK and WIT are embedded in `function_build.rs` and hashed into
+  the `arc-build` test component cache key, so this slice makes the next test run rebuild those
+  components cold once. No committed fixture depends on their text.
 - [ ] `scripts/gate test` passes (it formats, lints and builds the guests workspace for
   `wasm32-wasip2`).
 - [ ] The PR states before/after line counts for every touched file and is a net reduction for
@@ -142,4 +157,11 @@ none (no Linux-only code touched; `gate-linux` not needed).
 n/a
 
 ## Spec review
-<filled after review>
+`reviewer-spec` on `docs/slices/quality/03-host.md` at `603c096266c25b82ba448bf927c5d93f73e708d9`:
+0 blocker, 0 major, 6 minor (https://github.com/ofeksp/reasoning-cache/pull/118#issuecomment-7108503828).
+Error order and the gsm8k cut confirmed against the code. Changed: bounded waits for every
+link-hook pause test (1); which `err` helpers go (2); the embedded-SDK rebuild cost (3);
+`clean-targets` rejects each wrong-mode option alone, defaults included, and a repeated
+`--after-merge`, tested outside a git repo (4); counters classified stored vs derived (5); the
+deferral's target is named as not yet in slice 05's row (6). No Codex spec run (not a one-way
+door).
