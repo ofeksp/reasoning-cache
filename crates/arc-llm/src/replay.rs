@@ -372,8 +372,13 @@ impl Transport for ReplayTransport {
 /// - the concatenation of all decoded strings, and of the values of each field name (e.g.
 ///   every `text` member, in order; array items count under the array's field), so a key
 ///   split across strings is caught (also per nesting level, so JSON decoded from inside one
-///   value cannot split a key across the next), unless another string of the same field
-///   name and level falls between the halves (see the exclusions below).
+///   value cannot split a key across the next);
+/// - per response body (any status), the text its readers rebuild: the `text` members of
+///   the top-level `content` blocks of type `text` joined in order (what
+///   `MessagesResponse::text()` returns), and separately the `thinking` members of the
+///   `thinking` blocks, from every block that can be read even when the body does not fully
+///   decode; each is also decoded as JSON and unescaped like any decoded string, so a key
+///   split across two text blocks is caught whatever lies between them.
 ///
 /// The scan's work (bytes of decoded strings visited, appended to the concatenations, and
 /// field names looked up or copied), and so its memory, is bounded by
@@ -383,9 +388,8 @@ impl Transport for ReplayTransport {
 /// fixture over the replay read cap is refused ([`RecordError::TooLarge`]) before it is
 /// serialised past the cap. Escaped text that is not decoded further also gets a leniently
 /// unescaped copy checked (once). Documented exclusions, **not** detected: base64, doubly
-/// escaped or otherwise re-encoded keys; and a key split across two values whose halves are
-/// separated, in the same field name at the same level, by a string from another block (for
-/// example an unknown block's nested `text` between two text blocks; pending a follow-up).
+/// escaped or otherwise re-encoded keys; and a key split across a text block and a thinking
+/// block (no reader joins them, D20).
 ///
 /// **`send` always returns the inner result unchanged**, so a paid reply is never lost to a
 /// failed write. Record failures are collected (a record run must check

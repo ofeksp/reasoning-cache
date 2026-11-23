@@ -1,6 +1,7 @@
 //! The bounded JSON string scan behind the recorder's secret check and the live client's
 //! kept-body redaction (D50 b, d): every decoded string, the concatenations the check runs
-//! on, and a leniently unescaped view, in work and depth bounded by the fixture size.
+//! on, the text readers rebuild from a response body, and a leniently unescaped view, in
+//! work and depth bounded by the fixture size.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -19,14 +20,21 @@ const MAX_JSON_DEPTH: usize = 100;
 /// the bytes of the level above, and each decoded byte costs at most 6 (visited, appended
 /// to three concatenations, and for an object key also looked up and copied once as a field
 /// name), plus 1 for a leniently unescaped copy when a string is not decoded completely
-/// (broken JSON is partly decoded and also unescaped, at every level); so no fixture can
-/// need more than 7 × (1 + [`MAX_NESTED_JSON`]) per byte.
-pub(crate) const SCAN_WORK_PER_BYTE: usize = 7 * (1 + MAX_NESTED_JSON as usize);
+/// (broken JSON is partly decoded and also unescaped, at every level): 7 per level.
+/// The rebuilt text of a body (a top-level level-0 view) holds at most the bytes of its
+/// block members, which are values, not keys: such a byte costs 4 as a string, 1 to copy
+/// into the rebuilt text and 1 to unescape each (the string and the rebuilt text), so level 0
+/// stays at 7, plus 1 per byte for locating where a cut-off body stops (once per body).
+/// The rebuilt text is then decoded as JSON like any string, so levels 1 to
+/// [`MAX_NESTED_JSON`] may be decoded twice (14 per byte); so no fixture can need more
+/// than 8 + 14 × [`MAX_NESTED_JSON`] = 64 per byte.
+pub(crate) const SCAN_WORK_PER_BYTE: usize = 8 + 14 * MAX_NESTED_JSON as usize;
 /// Scan work allowed on top of [`SCAN_WORK_PER_BYTE`] (D50 b).
 pub(crate) const SCAN_WORK_BASE: usize = 64 * 1024;
 
 /// Whether `text` may hold `secret` (the live client's key, D50 d): literally, in any
-/// string the recorder's scan decodes or concatenates, or (conservatively) when the scan
+/// string the recorder's scan decodes or concatenates (the text readers rebuild from the
+/// body included, even from a body cut off mid-string), or (conservatively) when the scan
 /// cannot see all of `text` (not valid JSON but containing a backslash, too deep, or over
 /// the scan bound).
 pub(crate) fn may_contain(text: &str, secret: &str) -> bool {
@@ -108,6 +116,15 @@ pub(crate) struct Scan {
     by_level: HashMap<(usize, u8), String>,
     /// Leniently unescaped copies of strings with a backslash that were not decoded.
     unescaped: String,
+    /// The body being scanned: what its readers rebuild, `[text, thinking]` (D50 b).
+    rebuilt: [String; 2],
+    /// The open content block: the lengths of `rebuilt` at its start, and whether a `type`
+    /// member named each view.
+    block: Option<([usize; 2], [bool; 2])>,
+    /// The view whose string member is being read, so a string cut off by the end of the
+    /// input still counts.
+    member: Option<usize>,
+    /// Per body scanned, its rebuilt texts: text, then thinking.
     bodies: Vec<String>,
     /// Bytes visited, appended, and field names looked up or copied.
     work: usize,
@@ -125,6 +142,9 @@ impl Scan {
             by_field: vec![String::new()],
             by_level: HashMap::new(),
             unescaped: String::new(),
+            rebuilt: Default::default(),
+            block: None,
+            member: None,
             bodies: Vec::new(),
             work: 0,
             limit,
@@ -132,18 +152,105 @@ impl Scan {
         }
     }
 
-    /// Scan the JSON `text`, top-level strings under field 0.
+    /// Scan the response body `text`, top-level strings under field 0, and the text its
+    /// readers rebuild (D50 b): the `text` members of the `content` blocks of type `text`
+    /// in order, as `MessagesResponse::text()` joins them, and the same for `thinking`, from
+    /// every block that can be read, including a string the readable input ends inside.
     pub(crate) fn text(&mut self, text: &str) -> Result<(), serde_json::Error> {
-        self.json(text, 0, 0)
+        let result = self.parse(text, 0, 0, Role::Body);
+        let member = self.member.take();
+        if let (Err(e), Some(view), false) = (&result, member, self.incomplete) {
+            self.cut_member(text, e, view).map_err(de::Error::custom)?;
+        }
+        self.end_block();
+        for s in std::mem::take(&mut self.rebuilt) {
+            // The views of any decoded string: nested JSON and the unescaped copy.
+            self.views(&s, 0, 0).map_err(de::Error::custom)?;
+            self.bodies.push(s);
+        }
+        result
+    }
+
+    /// The prefix of the `view` member string that the input `text` ends inside (it fails
+    /// with `e` there): from the last quote, if a `:` precedes it, up to where it fails. An
+    /// escaped quote may cut it short, but a body that is not valid JSON and holds a
+    /// backslash is refused anyway (D50 b, d).
+    fn cut_member(
+        &mut self,
+        text: &str,
+        e: &serde_json::Error,
+        view: usize,
+    ) -> Result<(), &'static str> {
+        let lines = text.split_inclusive('\n').take(e.line().saturating_sub(1));
+        let start: usize = lines.map(str::len).sum();
+        self.charge(start)?;
+        let mut end = start.saturating_add(e.column()).min(text.len());
+        while !text.is_char_boundary(end) {
+            end = end.saturating_sub(1);
+        }
+        let head = text.get(..end).unwrap_or_default();
+        let Some(quote) = head.rfind('"') else {
+            return Ok(());
+        };
+        let (before, tail) = (head.get(..quote), head.get(quote + 1..));
+        let (before, tail) = (before.unwrap_or_default(), tail.unwrap_or_default());
+        if before.trim_end().ends_with(':') {
+            self.charge(tail.len().saturating_mul(2))?;
+            if let Some(r) = self.rebuilt.get_mut(view) {
+                r.push_str(&unescape(tail));
+            }
+        }
+        Ok(())
+    }
+
+    /// Close the open content block: drop what it added to a view its `type` did not name.
+    fn end_block(&mut self) {
+        if let Some((marks, typed)) = self.block.take() {
+            for ((r, mark), typed) in self.rebuilt.iter_mut().zip(marks).zip(typed) {
+                if !typed {
+                    r.truncate(mark);
+                }
+            }
+        }
+    }
+
+    /// Take `s`, the string at `role` in a body, into the rebuilt text.
+    fn rebuild(&mut self, role: Role, s: &str) -> Result<(), &'static str> {
+        match (role, &mut self.block) {
+            (Role::Type, Some((_, typed))) => {
+                for (typed, name) in typed.iter_mut().zip(VIEWS) {
+                    *typed |= s == name;
+                }
+            }
+            (Role::Member(view), _) => {
+                self.charge(s.len())?;
+                if let Some(r) = self.rebuilt.get_mut(view) {
+                    r.push_str(s);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn json(&mut self, text: &str, field: usize, depth: u8) -> Result<(), serde_json::Error> {
+        self.parse(text, field, depth, Role::Other)
+    }
+
+    fn parse(
+        &mut self,
+        text: &str,
+        field: usize,
+        depth: u8,
+        role: Role,
+    ) -> Result<(), serde_json::Error> {
         let mut de = serde_json::Deserializer::from_str(text);
         Strings {
             scan: self,
             field,
             depth,
             nest: 0,
+            role,
         }
         .deserialize(&mut de)?;
         de.end()
@@ -183,6 +290,11 @@ impl Scan {
             v.push_str(s);
         }
         self.by_level.entry((field, depth)).or_default().push_str(s);
+        self.views(s, field, depth)
+    }
+
+    /// Scan `s` as JSON too, if it is, else check its unescaped copy if it has escapes.
+    fn views(&mut self, s: &str, field: usize, depth: u8) -> Result<(), &'static str> {
         // Not JSON (or partly): what was visited stays, which only adds to the check. A scan
         // stopped by a bound is not "not JSON": it stops the whole scan.
         let decoded = depth < MAX_NESTED_JSON && self.json(s, field, depth + 1).is_ok();
@@ -212,6 +324,22 @@ impl Scan {
     }
 }
 
+/// The block types whose members readers join, in view order (D50 b, D20).
+const VIEWS: [&str; 2] = ["text", "thinking"];
+
+/// Where a value sits in a response body, for the rebuilt text (D50 b): the body, a
+/// top-level `content` member, an element of it (a block), a block's `type` member, a
+/// block's `text` (0) or `thinking` (1) member, or anywhere else.
+#[derive(Clone, Copy)]
+enum Role {
+    Body,
+    Content,
+    Block,
+    Type,
+    Member(usize),
+    Other,
+}
+
 /// Visits every string of one JSON value: every member of every object (a repeated name
 /// included, unlike a `Value`), object keys under field 0, array items under the array's
 /// field. `nest` counts the arrays and objects around it.
@@ -220,6 +348,7 @@ pub(crate) struct Strings<'a> {
     field: usize,
     depth: u8,
     nest: usize,
+    role: Role,
 }
 
 impl<'a> Strings<'a> {
@@ -229,11 +358,15 @@ impl<'a> Strings<'a> {
             field: 0,
             depth: 0,
             nest: 0,
+            role: Role::Other,
         }
     }
 
     /// The nesting of this array's or object's members, or an error past [`MAX_JSON_DEPTH`].
     fn enter<E: de::Error>(&mut self) -> Result<usize, E> {
+        if let Role::Member(_) = self.role {
+            self.scan.member = None; // not a string: contributes nothing
+        }
         if self.nest >= MAX_JSON_DEPTH {
             self.scan.incomplete = true;
             return Err(E::custom(INCOMPLETE));
@@ -280,18 +413,24 @@ impl<'de> Visitor<'de> for Strings<'_> {
     fn visit_str<E: de::Error>(self, s: &str) -> Result<(), E> {
         self.scan
             .string(s, self.field, self.depth)
+            .and_then(|()| self.scan.rebuild(self.role, s))
             .map_err(E::custom)
     }
 
     fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<(), A::Error> {
         let nest = self.enter()?;
         let (field, depth) = (self.field, self.depth);
+        let role = match self.role {
+            Role::Content => Role::Block,
+            _ => Role::Other,
+        };
         while seq
             .next_element_seed(Strings {
                 scan: &mut *self.scan,
                 field,
                 depth,
                 nest,
+                role,
             })?
             .is_some()
         {}
@@ -300,17 +439,38 @@ impl<'de> Visitor<'de> for Strings<'_> {
 
     fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
         let nest = self.enter()?;
+        if let Role::Block = self.role {
+            let marks = self.scan.rebuilt.each_ref().map(String::len);
+            self.scan.block = Some((marks, [false; 2]));
+        }
         while let Some(key) = map.next_key::<String>()? {
             self.scan
                 .string(&key, 0, self.depth)
                 .map_err(de::Error::custom)?;
             let field = self.scan.field(&key).map_err(de::Error::custom)?;
+            let role = match (self.role, key.as_str()) {
+                (Role::Body, "content") => Role::Content,
+                (Role::Block, "type") => Role::Type,
+                (Role::Block, name) => match VIEWS.iter().position(|v| *v == name) {
+                    Some(view) => Role::Member(view),
+                    None => Role::Other,
+                },
+                _ => Role::Other,
+            };
+            if let Role::Member(view) = role {
+                self.scan.member = Some(view);
+            }
             map.next_value_seed(Strings {
                 scan: &mut *self.scan,
                 field,
                 depth: self.depth,
                 nest,
+                role,
             })?;
+            self.scan.member = None;
+        }
+        if let Role::Block = self.role {
+            self.scan.end_block();
         }
         Ok(())
     }

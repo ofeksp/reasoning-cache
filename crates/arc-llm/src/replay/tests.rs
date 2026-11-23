@@ -1328,8 +1328,8 @@ fn ordinary_reply_with_unknown_blocks_still_records() {
 #[test]
 fn over_budget_rebuilt_view_is_unscannable() {
     // Pinned: the whole fixture's scan work with the view, and what the view adds.
-    const WITH_VIEW: usize = 100_000;
-    const VIEW: usize = 1_000;
+    const WITH_VIEW: usize = 1_473;
+    const VIEW: usize = 35;
     let body = blocks_body(&json!([
         {"type": "text", "text": "ordinary words, "},
         {"type": "text", "text": "more ordinary words"},

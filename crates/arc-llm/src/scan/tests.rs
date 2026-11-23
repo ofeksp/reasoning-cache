@@ -1,8 +1,7 @@
 use super::*;
 use crate::replay::RecordError;
 use crate::replay::tests::{
-    HALVES, SECRET, blocks_body, escaped_secret, ok_body, reader_text, record_one, split_around,
-    split_key,
+    HALVES, SECRET, blocks_body, escaped_secret, ok_body, reader_text, record_one, split_key,
 };
 use serde_json::json;
 
@@ -196,9 +195,14 @@ pub(crate) fn body_work(body: &str, view: bool) -> usize {
 /// A kept `Decode` body is truncated, often mid-string: cut after the second half's
 /// closing quote, or inside its string after the key's last character, the rebuilt text
 /// still holds the key. No backslash anywhere, so the conservative rule does not apply.
+/// Members in the API's order (`type` first), unlike `json!`'s sorted keys.
 #[test]
 fn may_contain_split_secret_in_truncated_body() {
-    let body = split_around(&json!({"type": "mystery", "data": {"text": "w"}}));
+    let [a, b] = HALVES;
+    let body = format!(
+        r#"{{"id":"msg_1","content":[{{"type":"text","text":"{a}"}},{{"type":"mystery","data":{{"text":"w"}}}},{{"type":"text","text":"{b}"}}],"usage":{{}}}}"#
+    );
+    assert!(serde_json::from_str::<serde_json::Value>(&body).is_ok());
     assert!(!body.contains(char::from(0x5c_u8)));
     let end = body.find(HALVES[1]).unwrap() + HALVES[1].len();
     for (name, cut) in [("after the quote", end + 1), ("inside the string", end)] {
@@ -206,8 +210,12 @@ fn may_contain_split_secret_in_truncated_body() {
         assert!(serde_json::from_str::<serde_json::Value>(kept).is_err());
         assert!(may_contain(kept, &split_key()), "{name}");
     }
-    // A cut before the key is complete does not invent it.
+    // A cut before the key is complete does not invent it, nor does a cut inside a
+    // non-string `text` member.
     assert!(!may_contain(&body[..end - 1], &split_key()));
+    let nested = body.replace(r#""text":"nt"#, r#""text":{"x":"nt"#);
+    let end = nested.find(HALVES[1]).unwrap() + HALVES[1].len();
+    assert!(!may_contain(&nested[..end], &split_key()));
 }
 
 /// For bodies that decode, the rebuilt text is what `MessagesResponse::text()` returns,
@@ -268,7 +276,7 @@ fn rebuilt_view_worst_case_shape_is_recorded() {
     let mut scan = Scan::new(usize::MAX);
     assert!(scan.text(&body).is_ok());
     let ratio = scan.work / body.len();
-    assert!(ratio >= 1, "ratio {ratio}: not the worst case");
+    assert!(ratio >= 57, "ratio {ratio}: not the worst case");
     assert!(scan.work <= scan_limit(body.len()), "work {}", scan.work);
     let (errors, written, _) = record_one(&body, SECRET);
     assert_eq!(errors, []);
