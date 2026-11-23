@@ -18,6 +18,8 @@
 #                               (it is marked, and later runs reuse it without this)
 #   GATE_LINUX_UMASK=<octal>    umask the gate runs under (default: 022; 002 is Ubuntu's default)
 #   GATE_LINUX_LOCK_WAIT=<s>    how long to wait for another run's lock (default: 1800; then FAIL)
+#   GATE_LINUX_TIMEOUT=<s>      how long the guest's gate may run (default: 5400); past it the gate
+#                               is stopped and the run is a FAIL naming the limit
 #   GATE_LINUX_MIN_FREE_GB=<n>  free-disk floor in GB for the guest's gate, passed to it as
 #                               GATE_MIN_FREE_GB (default: 5; the host's GATE_MIN_FREE_GB is not
 #                               used: the guest disk is small and its target/ is always warm)
@@ -46,6 +48,15 @@
 # stop. Nothing in the guest is touched besides the checkout, ~/.cache/gate-linux.lock,
 # ~/.cache/gate-linux-no-hooks (empty) and the bundle file.
 #
+# Nothing of a run outlives it in the guest (slice tooling/02, B14). The whole guest side (lock
+# wait, checkout, gate) runs under a perl supervisor that watches the host side: its stdin is a
+# pipe only this script's shell holds open, so it reaches EOF when the host side is killed,
+# interrupted or loses limactl/ssh. Then every process of the run is stopped (TERM, then KILL
+# after 10 s): all descendants, their process groups and, on Linux, their session, so a guest
+# build or test in a group of its own goes too, and the lock is free. Inside, the gate runs under
+# a second supervisor that stops it the same way after GATE_LINUX_TIMEOUT seconds (a FAIL naming
+# the limit), and stops what it left behind when it ends.
+#
 # Self-test (no VM; fake limactl and a fake guest on this machine): scripts/test-gate-linux
 set -euo pipefail
 
@@ -69,6 +80,10 @@ mask="${GATE_LINUX_UMASK:-022}"
 lock="~/.cache/gate-linux.lock"
 wait="${GATE_LINUX_LOCK_WAIT:-1800}"
 [[ "$wait" =~ ^[0-9]{1,6}$ ]] || { echo "bad GATE_LINUX_LOCK_WAIT: $wait" >&2; exit 64; }
+timeout="${GATE_LINUX_TIMEOUT:-5400}"
+[[ "$timeout" =~ ^[0-9]{1,9}$ ]] && ((10#$timeout >= 1)) ||
+  { echo "bad GATE_LINUX_TIMEOUT (whole seconds, at least 1): $timeout" >&2; exit 64; }
+timeout=$((10#$timeout))
 # Validated like the host gate's GATE_MIN_FREE_GB (same function).
 # shellcheck source=lib/gate-lib.sh
 . "$(cd "$(dirname "$0")" && pwd)/lib/gate-lib.sh"
@@ -89,12 +104,18 @@ status="$(limactl list --format '{{.Status}}' "$inst" 2>/dev/null)" ||
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/gate-linux.XXXXXX")"
 guest_bundle="/tmp/gate-linux-$sha.$$.bundle"
-started="" copied=""
+started="" copied="" guest_job=""
 # Replaced by the gate's result; any earlier failure (VM start, bundle, copy) ends with this.
 result="gate-linux: FAIL $level $sha linux/unknown (umask $mask, setup failed)"
 cleanup() {
-  local rc=$?
+  local rc=$? i=0
   trap - EXIT INT TERM HUP
+  # Closing the guest's stdin tells its supervisor the host side is gone: it stops the gate, and
+  # the guest shell exits and frees the lock. Wait (bounded) for that before probing the lock.
+  exec 7>&-
+  if [[ -n "$guest_job" ]]; then
+    while kill -0 "$guest_job" 2>/dev/null && ((i++ < 300)); do sleep 0.1; done
+  fi
   rm -rf "$tmp"
   if [[ -n "$copied" ]]; then
     limactl shell --workdir / "$inst" -- rm -f "$guest_bundle" >/dev/null 2>&1 || true
@@ -145,13 +166,93 @@ git -C "$bare" bundle create --quiet "$tmp/gate-linux.bundle" refs/heads/gate-li
 copied=1
 limactl copy "$tmp/gate-linux.bundle" "$inst:$guest_bundle" >/dev/null
 
+# Supervisor (B14), run in the guest as `perl -e "$super" <timeout> <watch> <cmd...>`: runs <cmd>
+# in a new session. <watch> = 1: fd 3 is the host connection; on EOF the run is stopped (exit
+# 125). <timeout> > 0: after that many seconds the run is stopped (prints timeout=<s>, exit 124).
+# Stopping = TERM to every process of the run (descendants of <cmd>, their process groups, and
+# its session where `ps -o sid` works), up to 10 s, then KILL. Otherwise it exits with <cmd>'s
+# status after a TERM to what <cmd> left behind.
+super='
+use strict; use warnings; use POSIX qw(:sys_wait_h setsid);
+my ($timeout, $watch) = (shift @ARGV, shift @ARGV);
+my $host;
+if ($watch) { open($host, "<&=", 3) or die "gate-linux: no host connection on fd 3: $!\n" }
+my $pid = fork;
+defined $pid or die "gate-linux: fork: $!\n";
+if ($pid == 0) { setsid(); POSIX::close(3) if $watch; exec { $ARGV[0] } @ARGV; die "gate-linux: exec $ARGV[0]: $!\n" }
+sub run_pids {
+  my (%kids, %sid, %seen);
+  my @rows = `ps -A -o pid= -o ppid= -o sid= 2>/dev/null`;
+  my $with_sid = ($? == 0 && @rows);
+  @rows = `ps -A -o pid= -o ppid= 2>/dev/null` unless $with_sid;
+  for (@rows) {
+    my ($p, $pp, $s) = split;
+    next unless defined $pp;
+    push @{$kids{$pp}}, $p;
+    $sid{$p} = $s if $with_sid && defined $s;
+  }
+  my @q = ($pid);
+  while (@q) { my $p = shift @q; next if $seen{$p}++; push @q, @{$kids{$p} || []} }
+  if ($with_sid) { $seen{$_} = 1 for grep { $sid{$_} == $pid } keys %sid }
+  delete $seen{$$};
+  return keys %seen;
+}
+sub signal_run {
+  my ($sig, @p) = @_;
+  my $own = getpgrp(0);
+  my %g = map { (getpgrp($_) => 1) } @p;
+  kill $sig, @p;
+  kill $sig, map { -$_ } grep { $_ > 1 && $_ != $own } keys %g;
+}
+sub stop_run {
+  my @p = run_pids();
+  signal_run("TERM", @p);
+  my $end = time + 10;
+  while (time < $end) {
+    waitpid($pid, WNOHANG);
+    last unless grep { kill 0, $_ } @p, run_pids();
+    select(undef, undef, undef, 0.1);
+  }
+  signal_run("KILL", @p, run_pids());
+  waitpid($pid, 0);
+}
+my $deadline = $timeout > 0 ? time + $timeout : 0;
+my ($why, $status, $open) = ("", 0, $watch ? 1 : 0);
+while (1) {
+  if (waitpid($pid, WNOHANG) == $pid) { $status = $?; last }
+  if ($deadline && time >= $deadline) { $why = "timeout"; last }
+  if ($open) {
+    my $rin = ""; vec($rin, fileno($host), 1) = 1;
+    if (select(my $rout = $rin, undef, undef, 0.2) > 0) {
+      my $n = sysread($host, my $buf, 4096);
+      if (!$n) { $why = "host"; last }
+    }
+  } else { select(undef, undef, undef, 0.2) }
+}
+if ($why) {
+  stop_run();
+  if ($why eq "timeout") {
+    print STDERR "gate-linux: the gate ran longer than GATE_LINUX_TIMEOUT (${timeout}s): stopped\n";
+    print "timeout=$timeout\n";
+    exit 124;
+  }
+  print STDERR "gate-linux: the host side is gone: run stopped\n";
+  exit 125;
+}
+signal_run("TERM", run_pids());
+kill "TERM", -$pid;
+exit(WIFEXITED($status) ? WEXITSTATUS($status) : 128 + WTERMSIG($status));
+'
+
 # Runs in the guest: $1 sha, $2 level, $3 umask, $4 checkout, $5 bundle, $6 adopt, $7 lock,
-# $8 seconds to wait for the lock, $9 the gate's free-disk floor in GB.
+# $8 seconds to wait for the lock, $9 the gate's free-disk floor in GB, $10 the gate's time limit
+# in seconds, $11 the supervisor (perl).
 # Its last line is the architecture; its exit status is the gate's (or 80+ for a setup failure).
 # shellcheck disable=SC2016 # expanded by the guest shell
 guest='
 set -uo pipefail
 sha="$1" level="$2" mask="$3" dir="$4" bundle="$5" adopt="$6" lock="$7" wait="$8" minfree="$9"
+limit="${10}" super="${11}"
 fail() { echo "gate-linux: $2" >&2; exit "$1"; }
 case "$dir" in "~/"*) dir="$HOME/${dir#\~/}" ;; esac
 case "$lock" in "~/"*) lock="$HOME/${lock#\~/}" ;; esac
@@ -206,8 +307,9 @@ verify "before the gate" || exit 98
 umask "$mask"
 echo "gate-linux: scripts/gate $level at $sha in $dir, umask $(umask), GATE_MIN_FREE_GB=$minfree, $(rustc -V)"
 # fd 9 (the lock) is closed for the gate, so a stray process it leaves behind cannot keep the
-# lock after this shell exits.
-GATE_MIN_FREE_GB="$minfree" scripts/gate "$level" </dev/null 9>&-
+# lock after this shell exits. Its supervisor enforces the time limit (B14); the host side is
+# watched by the supervisor around this whole script.
+GATE_MIN_FREE_GB="$minfree" perl -e "$super" "$limit" 0 scripts/gate "$level" </dev/null 9>&-
 rc=$?
 verify "after the gate" || rc=99
 echo "arch=$(uname -m)"
@@ -215,14 +317,32 @@ exit "$rc"
 '
 
 log="$tmp/guest.log"
-echo "gate-linux: $inst, $sha, level $level, umask $mask" >&2
+echo "gate-linux: $inst, $sha, level $level, umask $mask, time limit ${timeout}s" >&2
+# The guest's stdin is a fifo whose only writer is this shell (fd 7, opened after the guest
+# pipeline was started, so neither limactl nor tee holds it): when this shell exits, killed or
+# not, the guest sees EOF and stops its gate (B14).
+fifo="$tmp/host-alive"
+mkfifo "$fifo"
+{
+  s=0
+  # shellcheck disable=SC2016 # expanded by the guest shell
+  limactl shell --workdir / "$inst" -- bash -c 'exec perl -e "$1" 0 1 bash -c "$2" "${@:3}" 3<&0 </dev/null' \
+    gate-linux-host "$super" "$guest" gate-linux "$sha" "$level" "$mask" \
+    "$checkout" "$guest_bundle" "${GATE_LINUX_ADOPT:-0}" "$lock" "$wait" "$minfree" "$timeout" \
+    "$super" <"$fifo" 2>&1 || s=$?
+  echo "$s" >"$tmp/guest.rc"
+} | tee "$log" &
+guest_job=$!
+exec 7>"$fifo"
 set +e
-limactl shell --workdir / "$inst" -- bash -c "$guest" gate-linux "$sha" "$level" "$mask" \
-  "$checkout" "$guest_bundle" "${GATE_LINUX_ADOPT:-0}" "$lock" "$wait" "$minfree" 2>&1 | tee "$log"
-rc=${PIPESTATUS[0]}
+wait "$guest_job"
 set -e
+rc="$(cat "$tmp/guest.rc" 2>/dev/null || echo 1)"
 arch="$(sed -n 's/^arch=//p' "$log" | tail -n 1)"
+limit_hit="$(sed -n 's/^timeout=//p' "$log" | tail -n 1)"
 verdict=PASS
 (( rc == 0 )) || verdict=FAIL
-result="gate-linux: $verdict $level $sha linux/${arch:-unknown} (umask $mask, exit $rc)"
+why=""
+[[ -z "$limit_hit" ]] || why=", timed out after ${limit_hit}s (GATE_LINUX_TIMEOUT)"
+result="gate-linux: $verdict $level $sha linux/${arch:-unknown} (umask $mask, exit $rc$why)"
 exit "$rc"

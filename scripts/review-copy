@@ -4,6 +4,12 @@
 # checkout of every tracked file (via a throwaway index, so `export-ignore` attributes don't
 # drop files) with no .git, and cargo uses its own target dir inside it.
 # (A2/B6 in docs/orchestration-review.md)
+# Cargo in the copy writes no incremental compilation data (slice tooling/02, B10): the copy gets
+# an untracked .cargo/config.toml with `[build] incremental = false`. If the head tracks its own
+# .cargo/config.toml (or .cargo/config), or .cargo or that file is a symlink, nothing is written
+# there (never through a link) and a warning says incremental data stays on (set
+# CARGO_INCREMENTAL=0 by hand there).
+# The copy is removed by scripts/clean-targets once its PR is merged or closed, or it is idle.
 #
 # Usage: scripts/review-copy <n> <agent-name> [<expected-sha>]     prints the copy's path
 #   <expected-sha>  the full SHA the lead gave you (the one `scripts/wait-pr` printed). Refuses
@@ -27,7 +33,15 @@ git fetch --quiet origin "pull/$n/head"
 
 dir="${TMPDIR:-/tmp}"
 dir="${dir%/}/review-$agent-$n"
-rm -rf "$dir"
+# Replace only a previous copy of this script's (a .review-head, no .git anywhere in it); refuse
+# anything else at that path.
+if [[ -e "$dir" || -L "$dir" ]]; then
+  if [[ -L "$dir" || ! -d "$dir" || ! -f "$dir/.review-head" || -n "$(find "$dir" -name .git -print 2>/dev/null | head -n 1)" ]]; then
+    echo "review-copy: $dir exists and is not a previous review copy (no .review-head, or it holds a .git); not replaced" >&2
+    exit 1
+  fi
+  rm -rf "$dir"
+fi
 mkdir -p "$dir"
 index="$(mktemp "${TMPDIR:-/tmp}/review-index.XXXXXX")"
 trap 'rm -f "$index"' EXIT
@@ -35,5 +49,11 @@ GIT_INDEX_FILE="$index" git read-tree "$head"
 GIT_INDEX_FILE="$index" git checkout-index --all --prefix="$dir/"
 rm -f "$index"
 printf '%s\n' "$head" >"$dir/.review-head"
+if [[ -L "$dir/.cargo" || -L "$dir/.cargo/config.toml" || -e "$dir/.cargo/config.toml" || -e "$dir/.cargo/config" ]]; then
+  echo "review-copy: warning: the head tracks a cargo config (or a .cargo symlink); left as is, so incremental compilation stays on (CARGO_INCREMENTAL=0 turns it off)" >&2
+else
+  mkdir -p "$dir/.cargo"
+  printf '# Written by scripts/review-copy (not tracked): a throwaway copy needs no incremental data.\n[build]\nincremental = false\n' >"$dir/.cargo/config.toml"
+fi
 echo "review-copy: PR #$n head $head"
 echo "$dir"

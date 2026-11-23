@@ -9,8 +9,9 @@
 # the lock (a second run waits; a held lock times out), a stray process of the gate not keeping
 # the lock, stopping the VM only if this run started it (also after a failed start or with an
 # unreachable guest, not while another run holds the lock), the final line on setup failure and
-# interrupt, the disk floor (GATE_LINUX_MIN_FREE_GB) reaching the guest's gate, and argument
-# validation.
+# interrupt, the disk floor (GATE_LINUX_MIN_FREE_GB) reaching the guest's gate, the guest's gate
+# stopping when the host side is killed or GATE_LINUX_TIMEOUT runs out (slice tooling/02, B14),
+# and argument validation.
 #
 # Usage: scripts/test-gate-linux   (exit 0 if every case passes)
 set -uo pipefail
@@ -95,12 +96,15 @@ repo="$root/repo"
 mkdir -p "$repo/scripts"
 cat >"$repo/scripts/gate" <<'EOF'
 #!/usr/bin/env bash
+echo $$ >"$FAKE_DIR/gate.pid"
 echo "${GATE_MIN_FREE_GB-unset}" >"$FAKE_DIR/gate-min-free"
 echo "$1" >"$FAKE_DIR/gate-level"
 case "${FAKE_GATE:-pass}" in
   pass) exit 0 ;;
   fail) exit 3 ;;
-  sleep) sleep "${FAKE_GATE_SLEEP:-3}" ;;
+  sleep) sleep "${FAKE_GATE_SLEEP:-3}" & echo $! >"$FAKE_DIR/gate-child.pid"; wait ;;
+  # A child in a process group of its own (as nextest runs tests, or a guest build).
+  group) perl -e 'setpgrp(0, 0); sleep 120' & echo $! >"$FAKE_DIR/gate-child.pid"; wait ;;
   dirty) : >untracked-by-the-gate ;;
   switch) git checkout --quiet --detach HEAD~1 ;;
   stray) sleep 20 </dev/null >/dev/null 2>&1 & ;;
@@ -244,6 +248,82 @@ for bad in -1 abc 1.5 " 5" 1234567890; do
   check "disk floor: malformed '$bad' exits 64" run 64 "GATE_LINUX_MIN_FREE_GB" GATE_LINUX_CHECKOUT='~/src/rc' GATE_LINUX_MIN_FREE_GB="$bad"
   check "disk floor: malformed '$bad' touches no VM" eval '! logged shell && ! logged copy && [[ ! -e "$fake/gate-min-free" ]]'
 done
+
+# B14: the host side killed (kill -9) -> the guest's gate and its children stop, the lock is free.
+running
+gone() { ! kill -0 "$1" 2>/dev/null; }
+# stopped_within <seconds>: the fake gate and its child are both gone within that time.
+stopped_within() {
+  local i=0 g c
+  g="$(cat "$fake/gate.pid" 2>/dev/null)" c="$(cat "$fake/gate-child.pid" 2>/dev/null)"
+  [[ -n "$g" && -n "$c" ]] || return 1
+  while ! { gone "$g" && gone "$c"; }; do sleep 0.1; i=$((i + 1)); ((i < $1 * 10)) || return 1; done
+}
+lock_free() { "$flock_bin" -n "$lockfile" true; }
+rm -f "$fake/gate.pid" "$fake/gate-child.pid"
+(cd "$repo" && GATE_LINUX_CHECKOUT='~/src/rc' FAKE_GATE=sleep FAKE_GATE_SLEEP=120 \
+  exec "$gate_linux" HEAD fast) >"$out" 2>&1 &
+host=$!
+i=0; while [[ ! -s "$fake/gate-child.pid" ]] && ((i++ < 200)); do sleep 0.1; done
+rc="" last="(host killed)"
+check "host killed: the fake guest gate was running" eval '[[ -s "$fake/gate-child.pid" ]] && ! lock_free'
+kill -9 "$host"; wait "$host" 2>/dev/null
+check "host killed: the guest's gate and its child stop" stopped_within 20
+i=0; until lock_free || ((i++ > 100)); do sleep 0.1; done
+check "host killed: the lock is free" lock_free
+
+# B14: a gate past GATE_LINUX_TIMEOUT is stopped and the run is a FAIL naming the limit.
+rm -f "$fake/gate.pid" "$fake/gate-child.pid"
+check "timeout: FAIL naming the limit" run 124 "timed out after 2s (GATE_LINUX_TIMEOUT)" \
+  GATE_LINUX_CHECKOUT='~/src/rc' FAKE_GATE=sleep FAKE_GATE_SLEEP=120 GATE_LINUX_TIMEOUT=2
+check "timeout: the guest's gate and its child are stopped" stopped_within 5
+check "timeout: the lock is free" lock_free
+check "timeout: a run within the limit passes" run 0 "PASS" GATE_LINUX_CHECKOUT='~/src/rc' GATE_LINUX_TIMEOUT=30
+for bad in abc 0 -1 1.5 1234567890; do
+  rm -f "$log"
+  check "timeout: malformed '$bad' exits 64" run 64 "GATE_LINUX_TIMEOUT" GATE_LINUX_CHECKOUT='~/src/rc' GATE_LINUX_TIMEOUT="$bad"
+  check "timeout: malformed '$bad' touches no VM" eval '! logged shell && ! logged copy'
+done
+
+# B14/G8: a child of the gate in a process group of its own is stopped too (timeout, host killed).
+rm -f "$fake/gate.pid" "$fake/gate-child.pid"
+began=$(date +%s)
+check "own group, timeout: FAIL naming the limit" run 124 "timed out after 2s" \
+  GATE_LINUX_CHECKOUT='~/src/rc' FAKE_GATE=group GATE_LINUX_TIMEOUT=2
+took=$(( $(date +%s) - began ))
+# A surviving child would hold the output pipe and keep the run going until its sleep ends.
+check "own group, timeout: the run ends promptly (${took}s), its child in another group stopped" \
+  eval '((took < 30)) && stopped_within 1'
+rm -f "$fake/gate.pid" "$fake/gate-child.pid"
+(cd "$repo" && GATE_LINUX_CHECKOUT='~/src/rc' FAKE_GATE=group exec "$gate_linux" HEAD fast) >"$out" 2>&1 &
+host=$!
+i=0; while [[ ! -s "$fake/gate-child.pid" ]] && ((i++ < 200)); do sleep 0.1; done
+kill -9 "$host"; wait "$host" 2>/dev/null
+rc="" last="(host killed, own group)"
+check "own group, host killed: the gate and its child in another group are stopped" stopped_within 20
+i=0; until lock_free || ((i++ > 100)); do sleep 0.1; done
+check "own group, host killed: the lock is free" lock_free
+
+# B14/G9: a run queued behind another whose host side dies never takes the lock or runs its gate.
+rm -f "$fake/gate-level" "$fake/gate.pid" "$fake/gate-child.pid"
+(cd "$repo" && GATE_LINUX_CHECKOUT='~/src/rc' FAKE_GATE=sleep FAKE_GATE_SLEEP=4 \
+  exec "$gate_linux" HEAD fast) >"$root/first.txt" 2>&1 &
+first=$!
+i=0; while [[ ! -s "$fake/gate-child.pid" ]] && ((i++ < 200)); do sleep 0.1; done
+# An untracked file in the checkout: a queued run that got as far as its checkout would clean it.
+: >"$home/src/rc/queued-marker"
+(cd "$repo" && GATE_LINUX_CHECKOUT='~/src/rc' exec "$gate_linux" HEAD test) >"$out" 2>&1 &
+queued=$!
+i=0; until grep -q "waiting up to" "$out" 2>/dev/null || ((i++ > 100)); do sleep 0.1; done
+kill -9 "$queued"; wait "$queued" 2>/dev/null
+wait "$first"
+sleep 2
+rc="" last="(queued host killed)"
+check "queued, host killed: it said it was waiting" grep -q "waiting up to" "$out"
+check "queued, host killed: its gate never ran (the level is the first run's)" eval '[[ "$(cat "$fake/gate-level")" == fast ]]'
+check "queued, host killed: it never touched the checkout" test -e "$home/src/rc/queued-marker"
+rm -f "$home/src/rc/queued-marker"
+check "queued, host killed: the lock is free" lock_free
 
 # An interrupted run says so on its last line.
 running

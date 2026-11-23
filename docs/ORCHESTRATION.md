@@ -141,6 +141,31 @@ to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; i
   through without merging: that says nothing about the head.
 - Malformed `GATE_SLOTS`, `GATE_SLOT_WAIT`, `GATE_MIN_FREE_GB` or `GATE_LINUX_MIN_FREE_GB` exit
   64 (the last two: up to 9 digits). An empty value counts as unset.
+- **Build folders (tooling/02).** `merge-pr`, after a successful merge, deletes the `target/` of
+  every linked worktree whose HEAD is the merged SHA (any local branch or detached; its own included)
+  and the PR's review copies (`clean-targets --after-merge`; a failure there is only reported).
+  `scripts/clean-targets [--dry-run] [--days 7] [--gate-pr-cap-gb 20]` deletes the `target/` of
+  linked worktrees that are merged (gh: a merged PR whose head commit is exactly the worktree's
+  HEAD, which is in `origin/main`, whatever the local branch is called), gone (the branch tracked
+  its own name on `origin`, which is now deleted) or idle for `--days`; review copies (made by
+  `review-copy`: `.review-head`, no `.git`, not a worktree) of merged or closed PRs or idle ones;
+  dead `gate-pr` leftovers (marked by gate-pr's `.alive`); and empties the gate-pr target above
+  the cap. It lists stale worktrees and never removes one, nor the main checkout's target, nor a
+  target that git tracks files in or that a cargo config (in the worktree or a parent dir) may
+  move. Anything in use is skipped with the reason: a cargo build lock held, a live gate's slot
+  naming it, the gate-pr target lock or a live `gate-pr`'s `.alive` lock, a process with its cwd
+  inside, a file written in the last `CLEAN_RECENT_MIN` (15) minutes. A deletion renames the dir
+  aside under its locks first, so a build that starts meanwhile gets a fresh dir. Merged/gone/closed
+  need a fresh `fetch --prune` and `gh`; without them those deletions are skipped and it exits 1.
+  Never run it while a slice task is running (the in-use rule is a backstop, not a licence).
+  `gate-pr` and review copies build without incremental data; dev builds carry line tables only
+  (dependencies none). The featureless `cargo test -p arc-host --doc` step (D26) stays, so
+  wasmtime/cranelift are still built twice for tests (B8 not achieved without crate changes).
+- **gate-linux time limit.** The whole guest side of a run (lock wait, checkout, gate) runs under a
+  supervisor that stops every process of the run (descendants, their process groups, the session)
+  when the host side exits, and the gate under one that does the same after `GATE_LINUX_TIMEOUT`
+  seconds (default 5400; a FAIL naming the limit), so `~/.cache/gate-linux.lock` is never held by
+  an orphan and a dead host's queued run never touches the checkout.
 
 ## Slice cycle (the lead)
 1. **Spec.** First lead of a milestone: split it into slices in `docs/slices/<m>/README.md`.
@@ -259,7 +284,9 @@ After the milestone's last slice merges:
 3. **Tell the user** in one short message: the link and the alignment questions. Then start the
    next milestone. Wait only if an alignment question is a must-wait item, or the user asked to
    be consulted first. Answers (in chat or as comments on the page) go into the repo.
-4. Checkpoint (`manager.md`, `scripts/ci-usage`).
+4. Checkpoint (`manager.md`, `scripts/ci-usage`), and free disk: `scripts/clean-targets --dry-run`,
+   then `scripts/clean-targets` when no slice task is running (never during one). Decide on the
+   stale worktrees it lists (remove them by hand with `git worktree remove`).
 
 ## Reviewers
 Fresh context, spec + diff only (not the implementer's reasoning). Each posts its full report as
