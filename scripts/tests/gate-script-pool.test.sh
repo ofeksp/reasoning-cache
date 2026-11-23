@@ -41,6 +41,8 @@ ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; shift; local f; for f in "$@"; do [[ -e "$f" ]] && sed 's/^/     /' "$f"; done; fail=1; }
 waitfile() { local i=0; while [[ ! -e "$1" ]]; do sleep 0.05; i=$((i + 1)); ((i < 600)) || return 1; done; }
 alive() { kill -0 "$1" 2>/dev/null; }
+# running <pid>: alive and not a zombie (a killed process may wait a moment to be reaped).
+running() { local s; s="$(ps -o stat= -p "$1" 2>/dev/null)" && [[ -n "$s" && "$s" != Z* ]]; }
 # group_members <pgid>: the live (non-zombie) processes in process group <pgid>.
 group_members() { ps -A -o pid=,pgid=,stat=,command= | awk -v g="$1" '$2 == g && $3 !~ /^Z/'; }
 # group_gone <pgid> <seconds>: 0 once no process of <pgid> is left, 1 after <seconds>.
@@ -215,7 +217,7 @@ pg="$(cat "$MARKS/leaky.test.sh.pid")"
   grep -q "left processes behind" "$r/target/gate-script-tests/leaky.test.sh.out" &&
   grep -q "sleep 30" "$r/target/gate-script-tests/leaky.test.sh.out" &&
   ok "B7: a passing test that leaves a process behind fails, naming it" || bad "B7: leaky (exit $rc)" "$t/leak.out" "$r/target/gate-script-tests/leaky.test.sh.out"
-[[ -z "$(group_members "$pg")" ]] && ! alive "$(cat "$MARKS/leaky-child.pid")" &&
+[[ -z "$(group_members "$pg")" ]] && ! running "$(cat "$MARKS/leaky-child.pid")" &&
   ok "B7: right after the gate, nothing of the leaky test's process group is left" || bad "B7: left: $(group_members "$pg")"
 
 # --- B6/B7: kill -9 of the gate: the running test's group is stopped, no new test starts -------
@@ -232,7 +234,7 @@ gpid=$!; pids+=("$gpid")
 waitfile "$MARKS/hold-child.pid" || bad "B7: the holding test never started" "$t/kill.out"
 pg="$(cat "$MARKS/hold.test.sh.pid")"
 kill -9 "$gpid"; wait "$gpid" 2>/dev/null || true
-group_gone "$pg" 5 && ! alive "$pg" && ! alive "$(cat "$MARKS/hold-child.pid")" && ok "B7: kill -9 of the gate stops its running test's process group within seconds" ||
+group_gone "$pg" 5 && ! running "$pg" && ! running "$(cat "$MARKS/hold-child.pid")" && ok "B7: kill -9 of the gate stops its running test's process group within seconds" ||
   bad "B7: left after kill -9: $(group_members "$pg")"
 sleep 1.5
 [[ ! -e "$MARKS/second.test.sh.pid" ]] && ok "B6: a killed gate starts no new script test" || bad "B6: a test started after the gate died" "$MARKS/order"
@@ -246,7 +248,7 @@ waitfile "$MARKS/hold-child.pid" || bad "B7: the holding test never started (gro
 pg="$(cat "$MARKS/hold.test.sh.pid")"
 kill -9 -- "-$gpid"; wait "$gpid" 2>/dev/null || true
 mv "$MARKS" "$MARKS.gone"
-group_gone "$pg" 5 && ! alive "$pg" && ! alive "$(cat "$MARKS.gone/hold-child.pid")" && ok "B7: after kill -9 of the whole gate, a waiting stub ends once its directory is gone" ||
+group_gone "$pg" 5 && ! running "$pg" && ! running "$(cat "$MARKS.gone/hold-child.pid")" && ok "B7: after kill -9 of the whole gate, a waiting stub ends once its directory is gone" ||
   bad "B7: left after a group kill: $(group_members "$pg")"
 mv "$MARKS.gone" "$MARKS"
 

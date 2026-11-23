@@ -4,7 +4,18 @@
 # PR) in a clean worktree, and merges with --match-head-commit only if that gate passed. Then it
 # updates the local checkout. Running it is the manager's approval; it decides nothing by itself.
 #
-# Usage: scripts/merge-pr <n> <full-40-char-head-sha>
+# Usage: scripts/merge-pr [--update] <n> <full-40-char-head-sha>
+#   --update  (slice tooling/03, D1-D5; owner decision O1 (d)) first bring the head up to date:
+#             in a throwaway worktree (never the caller's checkout or index), merge the latest
+#             origin/main into <sha> as the repository's configured git user, push that update
+#             commit (two parents: <sha>, origin/main) to the PR branch as a fast-forward (never
+#             forced; refused if the branch moved), then gate and merge exactly that head as
+#             below. Its own push skips the pre-push `gate test` (scripts/pre-push-gate runs
+#             `gate fast`): `gate full` runs on that head before any merge. A head that already
+#             contains origin/main gets no update commit. A merge conflict stops with the paths
+#             (merge main in by hand). If origin/main moves during the gate run, it merges the new
+#             main into the head it pushed and gates again, at most MERGE_PR_UPDATE_TRIES
+#             attempts in all (default 3). A head moved by anyone else stops it at once.
 #   GATE_PR_TARGET_DIR=<dir>  share a warm cargo target dir across merge gates (concurrent runs
 #                             take turns on it via gate-pr's target lock). Default: unset, so the
 #                             gate builds cold in the throwaway worktree's own target/ and no build
@@ -16,66 +27,176 @@
 # failure there is reported and does not change the exit status: the merge already happened.
 set -euo pipefail
 
-n="${1:?usage: scripts/merge-pr <n> <full-head-sha>}"
-sha="${2:?usage: scripts/merge-pr <n> <full-head-sha>}"
+usage="usage: scripts/merge-pr [--update] <n> <full-head-sha>"
+if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
+  sed -n '2,/^set -euo/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'; exit 0
+fi
+update=0
+if [[ "${1:-}" == --update ]]; then update=1; shift; fi
+n="${1:?$usage}"
+sha="${2:?$usage}"
 [[ "$n" =~ ^[0-9]+$ ]] || { echo "PR number must be numeric: $n" >&2; exit 64; }
 [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || {
   echo "need the full 40-character head SHA (--match-head-commit rejects short ones): $sha" >&2
   exit 64
 }
+tries="${MERGE_PR_UPDATE_TRIES:-3}"
+[[ "$tries" =~ ^[0-9]{1,3}$ ]] && ((10#$tries >= 1)) ||
+  { echo "MERGE_PR_UPDATE_TRIES must be an integer from 1 to 999, not '$tries'" >&2; exit 64; }
+tries=$((10#$tries))
 
 repo="$(git rev-parse --show-toplevel)"
-head="$(gh pr view "$n" --json headRefOid --jq .headRefOid)"
-[[ "$head" == "$sha" ]] || {
-  echo "merge-pr: PR #$n head is $head, not the approved $sha: nothing merged" >&2; exit 1; }
+pr_head() { gh pr view "$n" --json headRefOid --jq .headRefOid; }
+head_moved() { # <seen> <expected>
+  echo "merge-pr: PR #$n head is $1, not the approved $2: nothing merged" >&2; exit 1
+}
+head="$(pr_head)"
+[[ "$head" == "$sha" ]] || head_moved "$head" "$sha"
 
-git fetch --quiet origin main "pull/$n/head"
+# ---------------------------------------------------------------------------------------------
+# --update: merge origin/main into the head in a throwaway worktree and push it (D1-D3).
+upd_wt="" upd_auth="" upd_new=""
+upd_cleanup() {
+  if [[ -n "$upd_wt" ]]; then git worktree remove --force "$upd_wt" >/dev/null 2>&1 || rm -rf "$upd_wt"; fi
+  if [[ -n "$upd_auth" ]]; then rm -rf "$upd_auth"; fi
+  upd_wt="" upd_auth=""
+}
+trap upd_cleanup EXIT
 
-# Docs-only = every changed path matches. Keep this list identical to scripts/pr-check and
-# .github/workflows/docs.yml.
-level=docs
-files="$(git diff --name-only --no-renames "origin/main...$sha")"
-[[ -n "$files" ]] || level=full
-while IFS= read -r f; do
-  [[ -z "$f" ]] && continue
-  case "$f" in docs/* | *.md | .claude/agents/*) ;; *) level=full ;; esac
-done <<<"$files"
-
-# A code PR must contain the latest main, so the gated tree is the tree that lands (the merge
-# commit adds nothing). Docs-only PRs only warn.
-if ! git merge-base --is-ancestor origin/main "$sha"; then
-  if [[ "$level" == full ]]; then
-    echo "merge-pr: $sha does not include the latest origin/main: merge main in first; nothing merged" >&2
+# update_head <cur>: sets upd_new to the head to gate: <cur> when it already contains
+# origin/main, else the pushed update commit. Exits on a conflict or a refused push.
+update_head() {
+  local cur="$1" main branch cross wt name email new conflicts i seen
+  git fetch --quiet origin main "pull/$n/head"
+  if git merge-base --is-ancestor origin/main "$cur"; then
+    echo "merge-pr: $cur already contains origin/main: no update commit" >&2
+    upd_new="$cur"; return 0
+  fi
+  main="$(git rev-parse origin/main)"
+  IFS=$'\t' read -r branch cross < <(gh pr view "$n" --json headRefName,isCrossRepository \
+    --jq '[.headRefName, (.isCrossRepository | tostring)] | @tsv')
+  [[ -n "$branch" && "$cross" == false ]] || {
+    echo "merge-pr: --update pushes only to a branch of this repository (PR #$n: '$branch', cross-repository $cross): merge main in by hand; nothing merged" >&2
+    exit 1; }
+  name="$(git config user.name || true)" email="$(git config user.email || true)"
+  [[ -n "$name" && -n "$email" ]] || {
+    echo "merge-pr: --update needs user.name and user.email configured for this repository; nothing merged" >&2
+    exit 1; }
+  wt="$(mktemp -d "${TMPDIR:-/tmp}/merge-pr-update-$n.XXXXXX")"
+  rmdir "$wt"; upd_wt="$wt"
+  git worktree add --quiet --detach "$wt" "$cur"
+  # The configured user, never an identity from the environment (or the PR).
+  if ! (cd "$wt" && env -u GIT_AUTHOR_NAME -u GIT_AUTHOR_EMAIL -u GIT_AUTHOR_DATE -u GIT_COMMITTER_NAME \
+    -u GIT_COMMITTER_EMAIL -u GIT_COMMITTER_DATE -u EMAIL git -c user.name="$name" -c user.email="$email" \
+    merge --quiet --no-ff --no-edit -m "Merge origin/main into $branch (merge-pr --update)" "$main") >/dev/null 2>&1; then
+    conflicts="$(cd "$wt" && git diff --name-only --diff-filter=U | sed 's/^/  /')"
+    (cd "$wt" && git merge --abort) >/dev/null 2>&1 || true
+    upd_cleanup
+    {
+      echo "merge-pr: merging origin/main ($main) into $cur conflicts in:"
+      printf '%s\n' "${conflicts:-  (no paths reported)}"
+      echo "merge-pr: merge main in by hand, push, and run merge-pr again; nothing committed, pushed or merged"
+    } >&2
     exit 1
   fi
-  echo "merge-pr: warning: docs-only $sha does not include the latest origin/main" >&2
-fi
+  new="$(git -C "$wt" rev-parse HEAD)"
+  # A one-shot authorisation for exactly this push (scripts/pre-push-gate consumes it).
+  upd_auth="$(mktemp -d "${TMPDIR:-/tmp}/merge-pr-auth.XXXXXX")"
+  printf 'sha=%s from=%s branch=refs/heads/%s\n' "$new" "$cur" "$branch" >"$upd_auth/auth"
+  echo "merge-pr: pushing the update commit $new (origin/main $main merged into $cur) to $branch" >&2
+  if ! (cd "$wt" && MERGE_PR_UPDATE_AUTH="$upd_auth/auth" git push --quiet origin "$new:refs/heads/$branch") >&2; then
+    upd_cleanup
+    echo "merge-pr: the push of $new to $branch was refused (the branch moved, or the pre-push hook failed); nothing merged" >&2
+    exit 1
+  fi
+  upd_cleanup
+  # Wait until GitHub shows the pushed head (the PR head and refs/pull/<n>/head).
+  for ((i = 0; i < 10#${MERGE_PR_HEAD_WAIT:-60}; i++)); do
+    seen="$(pr_head)"
+    [[ "$seen" == "$new" && "$(git ls-remote origin "refs/pull/$n/head" | cut -f1)" == "$new" ]] && break
+    [[ "$seen" == "$cur" || "$seen" == "$new" ]] || head_moved "$seen" "$new"
+    sleep 1
+  done
+  upd_new="$new"
+}
 
-# shellcheck source=lib/gate-lib.sh
-. "$repo/scripts/lib/gate-lib.sh"
-echo "merge-pr: running gate $level on PR #$n head $sha before merging"
-status=0
-"$repo/scripts/gate-pr" "$n" "$level" "$sha" || status=$?
-if ((status == 75)); then
-  # gate-pr ran nothing: every gate slot stayed busy for GATE_SLOT_WAIT. Not a verdict on the head.
-  echo "merge-pr: gate $level not run on $sha: all gate slots busy; nothing merged, rerun" >&2; exit 75
-elif ((status != 0)); then
-  echo "merge-pr: gate $level FAILED on $sha: nothing merged" >&2; exit 1
-fi
+# ---------------------------------------------------------------------------------------------
+# gate_and_merge <sha>: everything plain merge-pr does for an approved head. Sets merged=<sha> when
+# it merged, gm_retry=1 when origin/main moved (or the head lacks it) and --update may retry;
+# exits otherwise. Called plainly (never in a condition), so errexit applies inside.
+gate_and_merge() {
+  local sha="$1" level files f status
+  git fetch --quiet origin main "pull/$n/head"
+  # Docs-only = every changed path matches. Keep this list identical to scripts/pr-check and
+  # .github/workflows/docs.yml.
+  level=docs
+  files="$(git diff --name-only --no-renames "origin/main...$sha")"
+  [[ -n "$files" ]] || level=full
+  while IFS= read -r f; do
+    [[ -z "$f" ]] && continue
+    case "$f" in docs/* | *.md | .claude/agents/*) ;; *) level=full ;; esac
+  done <<<"$files"
 
-# Main may have moved during the gate run; then the gated tree is no longer what would land.
-if [[ "$level" == full ]]; then
-  git fetch --quiet origin main
-  git merge-base --is-ancestor origin/main "$sha" || {
-    echo "merge-pr: origin/main moved during the gate run: merge main in again; nothing merged" >&2
-    exit 1; }
-fi
-gh pr merge "$n" --merge --match-head-commit "$sha"
-echo "merge-pr: merged PR #$n at head $sha (gate $level passed on that head)"
+  # A code PR must contain the latest main, so the gated tree is the tree that lands (the merge
+  # commit adds nothing). Docs-only PRs only warn.
+  if ! git merge-base --is-ancestor origin/main "$sha"; then
+    if [[ "$level" == full ]]; then
+      echo "merge-pr: $sha does not include the latest origin/main: merge main in first; nothing merged" >&2
+      ((update)) && { gm_retry=1; return 0; }
+      exit 1
+    fi
+    echo "merge-pr: warning: docs-only $sha does not include the latest origin/main" >&2
+  fi
+
+  echo "merge-pr: running gate $level on PR #$n head $sha before merging"
+  status=0
+  "$repo/scripts/gate-pr" "$n" "$level" "$sha" || status=$?
+  if ((status == 75)); then
+    # gate-pr ran nothing: every gate slot stayed busy for GATE_SLOT_WAIT. Not a verdict on the head.
+    echo "merge-pr: gate $level not run on $sha: all gate slots busy; nothing merged, rerun" >&2; exit 75
+  elif ((status != 0)); then
+    echo "merge-pr: gate $level FAILED on $sha: nothing merged" >&2; exit 1
+  fi
+
+  local now; now="$(pr_head)"
+  [[ "$now" == "$sha" ]] || head_moved "$now" "$sha"
+  # Main may have moved during the gate run; then the gated tree is no longer what would land.
+  if [[ "$level" == full ]]; then
+    git fetch --quiet origin main
+    if ! git merge-base --is-ancestor origin/main "$sha"; then
+      echo "merge-pr: origin/main moved during the gate run: merge main in again; nothing merged" >&2
+      ((update)) && { gm_retry=1; return 0; }
+      exit 1
+    fi
+  fi
+  gh pr merge "$n" --merge --match-head-commit "$sha"
+  echo "merge-pr: merged PR #$n at head $sha (gate $level passed on that head)"
+  merged="$sha"
+}
+
+merged="" cur="$sha" attempt=0
+while :; do
+  attempt=$((attempt + 1))
+  if ((update)); then
+    if ((attempt > 1)); then
+      now="$(pr_head)"; [[ "$now" == "$cur" ]] || head_moved "$now" "$cur"
+    fi
+    update_head "$cur"; cur="$upd_new"
+  fi
+  gm_retry=0
+  gate_and_merge "$cur"
+  [[ -n "$merged" ]] && break
+  ((gm_retry)) || { echo "merge-pr: internal error: neither merged nor retrying" >&2; exit 1; }
+  if ((attempt >= tries)); then
+    echo "merge-pr: origin/main kept moving: gave up after $attempt attempts (MERGE_PR_UPDATE_TRIES); nothing merged" >&2
+    exit 1
+  fi
+  echo "merge-pr: --update: attempt $((attempt + 1)) of $tries: merging the new origin/main into $cur" >&2
+done
 
 # Free the merged PR's build folders. Best-effort: the merge stands whatever happens here.
 cleanup_rc=0
-"$repo/scripts/clean-targets" --after-merge "$n" "$sha" || cleanup_rc=$?
+"$repo/scripts/clean-targets" --after-merge "$n" "$merged" || cleanup_rc=$?
 if ((cleanup_rc != 0)); then
   echo "merge-pr: warning: post-merge cleanup failed (exit $cleanup_rc); PR #$n is merged" >&2
 fi

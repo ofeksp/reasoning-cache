@@ -1,16 +1,69 @@
 #!/usr/bin/env bash
-# Pre-push hook entry (.pre-commit-config.yaml): run `scripts/gate test`, unless a passing
-# `gate test` (or higher) already ran on exactly the tree being pushed with the same toolchain
-# (the pass stamp written by scripts/gate, B8 in docs/orchestration-review.md).
-# Skips only on an exact match, only when the working tree equals the pushed commit's tree,
-# and never in CI. Otherwise `gate test` queues for a gate slot like any other run (no time
-# limit unless GATE_SLOT_WAIT is set).
+# Pre-push hook entry (.pre-commit-config.yaml): run `scripts/gate test`, unless
+#   - a passing `gate test` (or higher) already ran on exactly the tree being pushed with the same
+#     toolchain (the pass stamp written by scripts/gate, B8 in docs/orchestration-review.md):
+#     only on an exact match, only when the working tree equals the pushed commit's tree; or
+#   - the push is `scripts/merge-pr --update`'s own push of its update commit (slice tooling/03,
+#     D6; owner decision O1 (d)): then it runs `gate fast` instead, says so with the SHA, and
+#     writes no stamp, because merge-pr runs `gate full` on exactly that head before any merge.
+#     All of these must hold, otherwise `gate test` runs as usual:
+#       * MERGE_PR_UPDATE_AUTH names an authorisation file merge-pr wrote for this push
+#         ("sha=<to> from=<remote head before> branch=<refs/heads/...>"). The hook renames it
+#         away before reading it, so it authorises one push only: a variable left in a shell's
+#         environment, or a file without the variable, authorises nothing;
+#       * the pushed ref (prek: PRE_COMMIT_TO_REF, PRE_COMMIT_FROM_REF, PRE_COMMIT_REMOTE_BRANCH)
+#         is exactly the one authorised;
+#       * the pushed commit has exactly two parents, the first the remote branch's head before the
+#         push, the second contained in origin/main as fetched, and its tree is the conflict-free
+#         merge of the two (git merge-tree), so no extra change rides along.
+#     prek hands a hook only the first pushed ref; merge-pr pushes exactly one.
+# Never in CI. Otherwise `gate test` queues for a gate slot like any other run (no time limit
+# unless GATE_SLOT_WAIT is set).
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
 gate=scripts/gate
 
 if [[ -n "${CI:-}" ]]; then exec "$gate" test; fi
+
+# update_push: 0 when this push is merge-pr --update's authorised, clean update push (above).
+update_push() {
+  local auth="${MERGE_PR_UPDATE_AUTH:-}" used rec sha from branch to parents merged tree
+  [[ -n "$auth" ]] || return 1
+  say() { echo "[pre-push-gate] not skipping gate test for merge-pr --update: $*"; }
+  if [[ "$auth" != /* || ! -f "$auth" || -L "$auth" || ! -O "$auth" ]]; then
+    say "no usable authorisation at $auth (already used?)"; return 1
+  fi
+  used="$auth.used.$$"
+  mv "$auth" "$used" 2>/dev/null || { say "the authorisation was taken by another push"; return 1; }
+  rec="$(head -n 1 "$used")"; rm -f "$used"
+  sha="$(sed -n 's/^sha=\([0-9a-f]\{40\}\) .*/\1/p' <<<"$rec")"
+  from="$(sed -n 's/.* from=\([0-9a-f]\{40\}\) .*/\1/p' <<<"$rec")"
+  branch="$(sed -n 's/.* branch=\(refs\/heads\/[^ ]*\)$/\1/p' <<<"$rec")"
+  to="${PRE_COMMIT_TO_REF:-}"
+  [[ -n "$sha" && -n "$from" && -n "$branch" ]] || { say "malformed authorisation"; return 1; }
+  [[ "$to" == "$sha" ]] || { say "pushing ${to:-?}, authorised $sha"; return 1; }
+  [[ "${PRE_COMMIT_FROM_REF:-}" == "$from" && "${PRE_COMMIT_REMOTE_BRANCH:-}" == "$branch" ]] ||
+    { say "the push is not the authorised update of $branch from $from"; return 1; }
+  parents="$(git rev-list --parents -n 1 "$to")"
+  read -r -a parents <<<"$parents"
+  ((${#parents[@]} == 3)) || { say "$to does not have exactly two parents"; return 1; }
+  [[ "${parents[1]}" == "$from" ]] || { say "the first parent of $to is not the branch head $from"; return 1; }
+  git merge-base --is-ancestor "${parents[2]}" refs/remotes/origin/main 2>/dev/null ||
+    { say "the second parent of $to is not in origin/main"; return 1; }
+  merged="$(git merge-tree --write-tree "${parents[1]}" "${parents[2]}" 2>/dev/null | head -n 1)" ||
+    { say "the two parents of $to do not merge without conflicts"; return 1; }
+  tree="$(git rev-parse "$to^{tree}")"
+  [[ -n "$merged" && "$merged" == "$tree" ]] ||
+    { say "the tree of $to is not the clean merge of its parents (an extra change?)"; return 1; }
+}
+
+if update_push; then
+  echo "[pre-push-gate] merge-pr --update push of ${PRE_COMMIT_TO_REF}: a clean merge of origin/main into" \
+    "${PRE_COMMIT_FROM_REF}; running gate fast instead of gate test (merge-pr runs gate full on this head" \
+    "before merging; no pass stamp)"
+  exec "$gate" fast
+fi
 
 # shellcheck source=lib/gate-lib.sh
 . scripts/lib/gate-lib.sh
