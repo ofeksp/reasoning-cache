@@ -31,7 +31,7 @@ use proc_macro2::{Delimiter, Ident, Spacing, Span, TokenStream, TokenTree};
 use syn::visit::{self, Visit};
 
 use crate::parse_limits::{
-    Exceeded, MAX_RUN_CEILING, NestingLimits, ParseThreadError, on_parse_thread,
+    Exceeded, MAX_RUN_CEILING, ParseThreadError, check_nesting, on_parse_thread,
 };
 
 /// One rejected construct in a generated source file (D30). Its text is meant for the builder
@@ -321,16 +321,14 @@ impl SourceGate {
                 return out.0;
             }
         };
-        let limits = NestingLimits::new(self.max_depth, self.max_run);
-        let max_run = limits.max_run();
-        match limits.check(&tokens) {
+        match check_nesting(&tokens, self.max_depth, self.max_run) {
             Ok(()) => {}
             Err(Exceeded::Depth(span)) => {
                 let reason = format!("brackets nest deeper than {} levels (D30)", self.max_depth);
                 out.push(span, "nesting depth", reason);
                 return out.0;
             }
-            Err(Exceeded::Run(span)) => {
+            Err(Exceeded::Run(span, max_run)) => {
                 let reason = format!(
                     "more than {max_run} tokens nest without a `;`, a `=>` (or a `,` outside \
                      generics and closure parameters); split the expression into statements (D30)"

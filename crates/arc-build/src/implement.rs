@@ -1037,11 +1037,8 @@ fn bounded_previous(reply: &Checked<'_>, cap: usize) -> Value {
         // A reuse reply: the offered description B named (at most `max_text_bytes`).
         Choice::Reused(hit) => {
             let whole = json!({"reuse": hit.description, "test_inputs": inputs});
-            return if sent_len(&whole) <= cap {
-                whole
-            } else {
-                json!({"reuse": OMITTED, "test_inputs": inputs})
-            };
+            let shown = (sent_len(&whole) <= cap).then_some(whole);
+            return shown.unwrap_or_else(|| json!({"reuse": OMITTED, "test_inputs": inputs}));
         }
         Choice::Written(source) => source,
     };

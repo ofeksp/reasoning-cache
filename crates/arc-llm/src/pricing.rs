@@ -503,21 +503,17 @@ impl PriceTable {
         self.max_cost_counted(request).1
     }
 
-    /// [`Self::max_cost`] and the byte count it priced, from one serialisation: the count is
-    /// [`json_len`] of `request` (`None` if it does not serialise), taken whatever the pricing
-    /// outcome, so a caller that also caps the request's bytes checks the bytes it is charged
-    /// for (D52 e).
+    /// [`Self::max_cost`] and the bytes it priced ([`json_len`], `None` if `request` does not
+    /// serialise), from one serialisation, counted whatever the pricing outcome (D52 e).
     pub fn max_cost_counted(
         &self,
         request: &MessagesRequest,
     ) -> (Option<u64>, Result<MicroUsd, PricingError>) {
         let bytes = json_len(request);
-        let count = bytes.as_ref().ok().copied();
-        (count, self.bound(request, bytes))
+        (bytes.as_ref().ok().copied(), self.bound(request, bytes))
     }
 
-    /// [`Self::max_cost`] of `request`, whose serialised length is `bytes`. An unknown model
-    /// is reported before a serialisation error.
+    /// [`Self::max_cost`] of `request`, serialised in `bytes`; an unknown model comes first.
     fn bound(
         &self,
         request: &MessagesRequest,

@@ -408,13 +408,7 @@ pub fn build_function_with_config(
 /// `<64 lower-case hex digits of sha256(source)>.wasm`. A hash of the source, not of the
 /// compiled bytes ([`ComponentDigest`]).
 pub fn component_file_name(source: &str) -> String {
-    format!("{}.wasm", source_digest(source))
-}
-
-/// `sha256(source)` in lower-case hex: the stem of [`component_file_name`] and of the
-/// per-source target directory.
-fn source_digest(source: &str) -> String {
-    hex::encode(Sha256::digest(source))
+    format!("{}.wasm", hex::encode(Sha256::digest(source)))
 }
 
 /// Whether `name` is a [`component_file_name`]: exactly 64 lower-case hex digits and `.wasm`.
@@ -489,7 +483,7 @@ pub(crate) fn build_component_with(
         return Err(HostError::AmbientCargoConfig(found));
     }
     let toolchain = config.toolchain.as_ref().map_err(Clone::clone)?;
-    let digest = source_digest(source);
+    let digest = hex::encode(Sha256::digest(source));
     // Checked on this handle; the component is written through it (D55).
     let (cache_handle, cache_canonical) = open_private_dir(cache_dir)?;
     let work_dir = private_dir(&config.work_dir)?;

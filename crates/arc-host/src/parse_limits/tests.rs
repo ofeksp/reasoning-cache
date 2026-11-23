@@ -11,12 +11,13 @@ use super::*;
 /// the token it stopped at.
 fn walk(source: &str, depth: usize, run: usize) -> Result<(), (&'static str, usize)> {
     let tokens = TokenStream::from_str(source).unwrap();
-    NestingLimits::new(depth, run)
-        .check(&tokens)
-        .map_err(|e| match e {
-            Exceeded::Depth(s) => ("depth", s.start().column + 1),
-            Exceeded::Run(s) => ("run", s.start().column + 1),
-        })
+    check_nesting(&tokens, depth, run).map_err(|e| match e {
+        Exceeded::Depth(s) => ("depth", s.start().column + 1),
+        Exceeded::Run(s, applied) => {
+            assert_eq!(applied, run.min(MAX_RUN_CEILING), "the applied run limit");
+            ("run", s.start().column + 1)
+        }
+    })
 }
 
 fn idents(n: usize) -> String {
@@ -71,11 +72,12 @@ fn depth_at_the_limit_passes_and_one_over_fails() {
 #[test]
 fn a_run_above_the_ceiling_is_clamped() {
     assert_eq!(MAX_RUN_CEILING, 1024);
-    assert_eq!(NestingLimits::new(7, usize::MAX).max_run(), MAX_RUN_CEILING);
-    assert_eq!(NestingLimits::new(7, 5).max_run(), 5);
-    assert_eq!(NestingLimits::new(7, 5).max_depth(), 7);
     assert_eq!(walk(&idents(1024), 128, 5000), Ok(()));
     assert!(matches!(walk(&idents(1025), 128, 5000), Err(("run", _))));
+    assert!(matches!(
+        walk(&idents(1025), 128, usize::MAX),
+        Err(("run", _))
+    ));
 }
 
 #[test]

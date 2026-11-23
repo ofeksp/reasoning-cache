@@ -1,7 +1,6 @@
-//! A read with a byte cap, shared by every workspace crate that reads an untrusted file into
-//! memory (the host's build outputs and registry files, the cache store, the CLI's inputs and
-//! the model loader). It lives here because `arc-embed` is the lowest crate they all depend
-//! on. Opening, file-type and owner checks, decoding and error texts stay with each caller.
+//! A read with a byte cap for the workspace crates that read a file into memory; here because
+//! `arc-embed` is the lowest crate they all depend on. Opening and checking the file, decoding
+//! and error texts stay with each caller.
 
 use std::io::Read;
 
@@ -13,10 +12,9 @@ pub struct OverCap {
     pub size: u64,
 }
 
-/// Reads `reader` to its end, refusing more than `cap` bytes. A `declared` length (a file's
-/// metadata) over `cap` is refused without reading; otherwise at most `cap + 1` bytes are read,
-/// so an input that is longer than it declared, or declared nothing, and runs past the cap is
-/// refused with `cap + 1`. The outer error is the reader's.
+/// Reads `reader` to its end, refusing more than `cap` bytes: a `declared` length (a file's
+/// metadata) over `cap` without reading, else after reading at most `cap + 1` bytes. The outer
+/// error is the reader's.
 pub fn read_capped(
     reader: impl Read,
     cap: u64,

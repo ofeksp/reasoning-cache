@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
 use arc_host::parse_limits::{
-    Exceeded, MAX_RUN_CEILING, NestingLimits, ParseThreadError, on_parse_thread,
+    Exceeded, MAX_RUN_CEILING, ParseThreadError, check_nesting, on_parse_thread,
 };
 use proc_macro2::TokenStream;
 use syn::visit::{self, Visit};
@@ -70,7 +70,14 @@ fn check_here(source: &str, config: &BuilderConfig) -> Result<(), String> {
         |line: usize, e: &dyn std::fmt::Display| format!("parse error at line {line}: {e}");
     let tokens =
         TokenStream::from_str(source).map_err(|e| parse_error(e.span().start().line, &e))?;
-    nesting(&tokens, config.max_narration_source_depth)?;
+    // The D30 gate's walk, at its run ceiling, with this check's messages.
+    let depth = config.max_narration_source_depth;
+    check_nesting(&tokens, depth, MAX_RUN_CEILING).map_err(|e| match e {
+        Exceeded::Run(_, run) => format!(
+            "more than {run} tokens nest without a `;`: split the expression into statements"
+        ),
+        Exceeded::Depth(_) => format!("brackets nest deeper than {depth} levels"),
+    })?;
     let file =
         syn::parse2::<syn::File>(tokens).map_err(|e| parse_error(e.span().start().line, &e))?;
 
@@ -121,20 +128,6 @@ fn check_here(source: &str, config: &BuilderConfig) -> Result<(), String> {
     } else {
         Ok(())
     }
-}
-
-/// Rejects brackets nested deeper than `max_depth`, or more than [`MAX_RUN_CEILING`] tokens
-/// nesting without a `;`, a `=>`, or a `,` outside generics and closure parameters: the D30
-/// gate's walk ([`NestingLimits`]), with this check's messages.
-fn nesting(tokens: &TokenStream, max_depth: usize) -> Result<(), String> {
-    let limits = NestingLimits::new(max_depth, MAX_RUN_CEILING);
-    limits.check(tokens).map_err(|e| match e {
-        Exceeded::Run(_) => format!(
-            "more than {} tokens nest without a `;`: split the expression into statements",
-            limits.max_run()
-        ),
-        Exceeded::Depth(_) => format!("brackets nest deeper than {max_depth} levels"),
-    })
 }
 
 /// Whether a `use arc_guest::narrate` or `use arc_guest::{.., narrate, ..}` is in the file.

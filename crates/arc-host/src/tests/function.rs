@@ -1214,12 +1214,17 @@ fn returned_digest_is_of_written_bytes() {
 }
 
 /// quality/07 item 1: the on-disk name of a source's component (D35), a known answer computed
-/// outside the code under test: `printf 'pub fn run() {}' | shasum -a 256`.
+/// outside the code under test: `printf 'pub fn run() {}' | shasum -a 256`, and the same with
+/// `'pub fn run() {}\n'` (the source's bytes exactly, whitespace included).
 #[test]
 fn component_file_name_known_answer() {
     assert_eq!(
         component_file_name("pub fn run() {}"),
         "f20dc6b094dbfa11312e0c95b1a94853cc62ed4e480b79df16f173ee125fd6a0.wasm"
+    );
+    assert_eq!(
+        component_file_name("pub fn run() {}\n"),
+        "e768a5a9fc60f28420c16e273f146bab45c8dbd1abe6523b878250e20e71e5fc.wasm"
     );
 }
 

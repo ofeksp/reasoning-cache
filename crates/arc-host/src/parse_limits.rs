@@ -1,9 +1,8 @@
 //! The pre-parse limits on model-written source and the large-stack thread `syn` parses it on,
-//! shared by the D30 source gate ([`crate::SourceGate`]) and `arc-build`'s narration check
-//! (D38, which ties its nesting rule to D30). Each caller supplies its limits, maps an
-//! [`Exceeded`] or a [`ParseThreadError`] to its own diagnostics, and names its thread.
+//! shared by the D30 source gate and `arc-build`'s narration check (D38 c ties its rule to
+//! D30). Each caller supplies its limits and thread name and keeps its own diagnostics.
 
-use proc_macro2::{Span, TokenStream, TokenTree};
+use proc_macro2::{Spacing, Span, TokenStream, TokenTree};
 
 /// Upper bound on the run limit whatever a caller asks for: [`on_parse_thread`]'s stack is
 /// sized for it. It also bounds the group depth, since every group counts one token towards
@@ -11,109 +10,68 @@ use proc_macro2::{Span, TokenStream, TokenTree};
 pub const MAX_RUN_CEILING: usize = 1024;
 
 /// Stack of the thread that parses. `syn` recurses once per nesting level, and its debug-build
-/// frames are large (≈ 16–40 KiB per `A<A<…>>` level); [`NestingLimits::check`] bounds the
-/// levels to about [`MAX_RUN_CEILING`]. A source gate test parses the worst constructs at that
-/// bound; they need under 32 MiB in a debug build.
+/// frames are large (≈ 16–40 KiB per `A<A<…>>` level); [`check_nesting`] bounds the levels to
+/// about [`MAX_RUN_CEILING`]. A source gate test parses the worst constructs at that bound;
+/// they need under 32 MiB in a debug build.
 const PARSE_STACK_BYTES: usize = 128 << 20;
 
-/// A depth and run limit for [`NestingLimits::check`]; the run is at most [`MAX_RUN_CEILING`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NestingLimits {
-    max_depth: usize,
-    max_run: usize,
-}
-
-/// Which pre-parse limit a token stream exceeds, at the token where it did.
+/// Which limit of [`check_nesting`] a token stream exceeds, at the token where it did.
 #[derive(Debug, Clone, Copy)]
 pub enum Exceeded {
-    /// Brackets nest deeper than [`NestingLimits::max_depth`]: the group that would.
+    /// Brackets nest deeper than the depth limit: the group that would.
     Depth(Span),
-    /// More than [`NestingLimits::max_run`] tokens nest without a separator: the first token
-    /// past it.
-    Run(Span),
+    /// More tokens than the run limit applied (the second field) nest without a separator.
+    Run(Span, usize),
 }
 
-impl NestingLimits {
-    /// `max_depth` groups and `max_run` tokens, the run clamped to [`MAX_RUN_CEILING`].
-    pub fn new(max_depth: usize, max_run: usize) -> Self {
-        Self {
-            max_depth,
-            max_run: max_run.min(MAX_RUN_CEILING),
-        }
-    }
-
-    /// The deepest group nesting allowed.
-    pub fn max_depth(self) -> usize {
-        self.max_depth
-    }
-
-    /// The longest run allowed (at most [`MAX_RUN_CEILING`]).
-    pub fn max_run(self) -> usize {
-        self.max_run
-    }
-
-    /// Iterative check of the two limits, so a hostile file cannot overflow the stack here or
-    /// in `syn`, which recurses once per nesting level.
-    ///
-    /// Depth: groups nested deeper than `max_depth`. Run: `syn` also nests *without* brackets
-    /// (`!!!!x`, `a = b = c`, `A<A<…>>`, `&&&T`, `|| || x`), at most one level per token. So for
-    /// every token this adds up, over the token and all its enclosing groups, the tokens since
-    /// the last separator at that level, and fails past `max_run`. `;` and `=>` always
-    /// separate (`=>` only ends a match arm's pattern or guard, which `syn` has finished
-    /// parsing, and the arm's body starts afresh); `,` separates only in a run without `<` or
-    /// `|` (inside generics or closure parameters a comma does not end the nesting).
-    pub fn check(self, stream: &TokenStream) -> Result<(), Exceeded> {
-        struct Level {
-            tokens: proc_macro2::token_stream::IntoIter,
-            /// Run length of the enclosing levels when this group opened.
-            base: usize,
-            /// Tokens since the last separator at this level.
-            run: usize,
-            /// Whether this run contains `<` or `|`, so a comma does not end it.
-            nested: bool,
-            /// Whether the previous token was a `=` joined to the next one (`=>` starts).
-            joint_eq: bool,
-        }
-        let level = |tokens: &TokenStream, base| Level {
-            tokens: tokens.clone().into_iter(),
-            base,
-            run: 0,
-            nested: false,
-            joint_eq: false,
+/// Iterative check of the two pre-parse limits, so a hostile file cannot overflow the stack
+/// here or in `syn`, which recurses once per nesting level; `max_run` is clamped to
+/// [`MAX_RUN_CEILING`].
+///
+/// Depth: groups nested deeper than `depth`. Run: `syn` also nests *without* brackets
+/// (`!!!!x`, `a = b = c`, `A<A<…>>`, `&&&T`, `|| || x`), at most one level per token. So for
+/// every token this adds up, over the token and all its enclosing groups, the tokens since the
+/// last separator at that level, and fails past `max_run`. `;` and `=>` always separate (`=>`
+/// only ends a match arm's pattern or guard, which `syn` has finished parsing, and the arm's
+/// body starts afresh); `,` separates only in a run without `<` or `|` (inside generics or
+/// closure parameters a comma does not end the nesting).
+pub fn check_nesting(tokens: &TokenStream, depth: usize, max_run: usize) -> Result<(), Exceeded> {
+    let max_run = max_run.min(MAX_RUN_CEILING);
+    // Per open group: its tokens, the run of the enclosing groups when it opened, its own run
+    // since its last separator, whether a `<` or `|` in that run keeps a `,` from ending it,
+    // and whether the last token was a `=` joined to the next (a `=>` starts).
+    let mut stack = vec![(tokens.clone().into_iter(), 0, 0, false, false)];
+    while let Some((iter, base, run, nested, joint_eq)) = stack.last_mut() {
+        let Some(tt) = iter.next() else {
+            stack.pop();
+            continue;
         };
-        let mut stack = vec![level(stream, 0)];
-        while let Some(top) = stack.last_mut() {
-            let Some(tt) = top.tokens.next() else {
-                stack.pop();
-                continue;
-            };
-            top.run += 1;
-            let total = top.base + top.run;
-            if total > self.max_run {
-                return Err(Exceeded::Run(tt.span()));
-            }
-            let joint_eq = std::mem::take(&mut top.joint_eq);
-            match &tt {
-                TokenTree::Punct(p) => match p.as_char() {
-                    ';' => (top.run, top.nested) = (0, false),
-                    '>' if joint_eq => (top.run, top.nested) = (0, false),
-                    ',' if !top.nested => top.run = 0,
-                    '<' | '|' => top.nested = true,
-                    '=' => top.joint_eq = p.spacing() == proc_macro2::Spacing::Joint,
-                    _ => {}
-                },
-                TokenTree::Group(g) => {
-                    // `stack.len()` is the depth the new group would have.
-                    if stack.len() > self.max_depth {
-                        return Err(Exceeded::Depth(g.span()));
-                    }
-                    stack.push(level(&g.stream(), total));
-                }
-                TokenTree::Ident(_) | TokenTree::Literal(_) => {}
-            }
+        *run += 1;
+        let total = *base + *run;
+        if total > max_run {
+            return Err(Exceeded::Run(tt.span(), max_run));
         }
-        Ok(())
+        let after_eq = std::mem::take(joint_eq);
+        match &tt {
+            TokenTree::Punct(p) => match p.as_char() {
+                ';' => (*run, *nested) = (0, false),
+                '>' if after_eq => (*run, *nested) = (0, false),
+                ',' if !*nested => *run = 0,
+                '<' | '|' => *nested = true,
+                '=' => *joint_eq = p.spacing() == Spacing::Joint,
+                _ => {}
+            },
+            TokenTree::Group(g) => {
+                // `stack.len()` is the depth the new group would have.
+                if stack.len() > depth {
+                    return Err(Exceeded::Depth(g.span()));
+                }
+                stack.push((g.stream().into_iter(), total, 0, false, false));
+            }
+            TokenTree::Ident(_) | TokenTree::Literal(_) => {}
+        }
     }
+    Ok(())
 }
 
 /// Why [`on_parse_thread`] has no value: a host fault, not a fault of the source.
@@ -125,9 +83,8 @@ pub enum ParseThreadError {
     Panicked,
 }
 
-/// Runs `f` on a scoped thread named `name` with the parse stack (`syn` is recursive) and
-/// returns its value. **Blocks** until the thread ends; from async code call it through
-/// `spawn_blocking` (D25).
+/// Runs `f` on a scoped thread named `name` with the parse stack and returns its value.
+/// **Blocks** until the thread ends; from async code call it through `spawn_blocking` (D25).
 pub fn on_parse_thread<T: Send>(
     name: &str,
     f: impl FnOnce() -> T + Send,
