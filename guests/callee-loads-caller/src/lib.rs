@@ -17,26 +17,25 @@ fn err(e: impl ToString) -> String {
 pub fn run() -> Result<(), String> {
     // Only an exact hit means a caller below stored it (another entry may score above the
     // threshold).
-    if let Some(secret) = arc_guest::load("the caller's secret").map_err(err)?
+    if let Some(secret) = arc_guest::load("the caller's secret")?
         && secret.description == "the caller's secret"
     {
-        return arc_guest::store("the secret seen by the callee", &secret.value).map_err(err);
+        return arc_guest::store("the secret seen by the callee", &secret.value)
+            .map_err(String::from);
     }
-    arc_guest::store("the caller's secret", &Value::from("s3cret")).map_err(err)?;
+    arc_guest::store("the caller's secret", &Value::from("s3cret"))?;
     let outputs = arc_guest::call(
         "copy the caller's secret",
         &Value::Object(Default::default()),
-    )
-    .map_err(err)?;
+    )?;
     let returned = match outputs.get("the secret seen by the callee").map_err(err)? {
         Some(text) => text.parse().map_err(err)?,
         None => Value::Null,
     };
-    arc_guest::store("the secret returned", &returned).map_err(err)?;
-    let visible = arc_guest::load("the secret seen by the callee")
-        .map_err(err)?
+    arc_guest::store("the secret returned", &returned)?;
+    let visible = arc_guest::load("the secret seen by the callee")?
         .is_some_and(|hit| hit.description == "the secret seen by the callee");
-    arc_guest::store("callee store visible", &Value::from(visible)).map_err(err)
+    arc_guest::store("callee store visible", &Value::from(visible)).map_err(String::from)
 }
 
 arc_guest::export_function!(run);

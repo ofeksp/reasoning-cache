@@ -21,7 +21,7 @@ pub fn run() -> Result<(), String> {
             format!("{}: {e}", kind(&e))
         }
     };
-    arc_guest::narrate(&text).map_err(|e| e.to_string())
+    arc_guest::narrate(&text).map_err(String::from)
 }
 
 arc_guest::export_function!(run);

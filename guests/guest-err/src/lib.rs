@@ -3,7 +3,7 @@
 
 /// The semantic function.
 pub fn run() -> Result<(), String> {
-    arc_guest::narrate("about to fail").map_err(|e| e.to_string())?;
+    arc_guest::narrate("about to fail")?;
     // Two-byte characters, so the host must cut on a char boundary.
     Err(format!("guest failure: {}", "é".repeat(40_000)))
 }

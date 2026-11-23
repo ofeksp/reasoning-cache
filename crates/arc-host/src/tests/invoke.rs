@@ -153,14 +153,25 @@ fn checked_named(
 }
 
 /// Runs `f` on another thread and fails the test if it takes longer than `limit`, so a broken
-/// timeout or ticker turns into a red test rather than a hung job.
-fn within<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 'static) -> T {
+/// timeout, ticker or lock turns into a red test rather than a hung job. The calling thread
+/// only waits on a channel; a stuck `f` is left behind.
+pub(super) fn within<T: Send + 'static>(
+    limit: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> T {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(f());
     });
-    rx.recv_timeout(limit)
-        .unwrap_or_else(|_| panic!("did not finish within {limit:?}"))
+    match rx.recv_timeout(limit) {
+        Ok(value) => value,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("did not finish within {limit:?}")
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("the worker panicked (its message is above)")
+        }
+    }
 }
 
 fn checked(

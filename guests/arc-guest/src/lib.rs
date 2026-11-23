@@ -67,6 +67,14 @@ impl core::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// The [`Display`](core::fmt::Display) text, so `run() -> Result<(), String>` can apply `?` to
+/// the helpers' results.
+impl From<Error> for String {
+    fn from(e: Error) -> Self {
+        e.to_string()
+    }
+}
+
 /// One context entry returned by [`load`].
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
