@@ -63,7 +63,9 @@ D55 e).
   or D60 c states that a stored component that slow is refused and why. A zero value is refused
   by `HostConfig` validation (`InvalidConfig`), and `None` is not offered: the limits are
   mandatory.
-- [ ] A7. **Lift A10 (pending the manager: see Escalated).** a live `arc build` that passes every 02a container check is no longer
+- [ ] A7. **Lift A10, only if 02b has already merged** (manager decision 2026-11-24, option 2:
+  whichever of 02b and 02c merges last lifts it and carries this criterion; if 02b has not merged,
+  A7 moves to 02b's spec and 02c leaves A10 in place). a live `arc build` that passes every 02a container check is no longer
   refused for D55 (e). The A10 message and its test are removed, and a test shows a live build
   with a working fake container environment reaching the client. No other refusal from 02a
   changes.
@@ -132,13 +134,9 @@ Mutation-confirmed.
 - Changing the D55 (e) caps.
 - 02b's staging and cancellation.
 
-## Escalated to the manager
-- **A7 (lifting A10).** `docs/PLAN.md` lists C6 and D52 i(3) (slice 02b), with the container and
-  the post-M4 design review, as prerequisites of the first live B run (spec review M1). Options:
-  (1) 02c lifts A10, and 02b is accepted as fail-closed hardening that may follow (both 02b
-  issues fail closed by digest and spend nothing); (2) A10 is lifted by whichever of 02b and 02c
-  merges last; (3) a separate one-line slice lifts it after both. Lead's recommendation: (2).
-  Until decided, A7 is not implemented.
+## Decided by the manager
+- A7: option 2 (2026-11-24). D60 records it (02a's `docs/ARCHITECTURE.md` row, amended when this
+  slice lands).
 
 ## Alternatives considered
 n/a (not a one-way door). Options (1), (3) and (4) of the 02a escalation were rejected by the
