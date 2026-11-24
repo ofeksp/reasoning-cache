@@ -17,6 +17,12 @@ use crate::embedder::EmbedError;
 /// per-text memory and CPU ceiling.
 const MAX_BYTES_PER_TOKEN: usize = 8;
 
+/// The only special-token kinds `encode` turns into their ids: kitoken's `Priority`, which the
+/// `tokenizers` converter gives the added tokens *not* marked `special`. Control and unknown
+/// kinds (every `special` added token) are plain text (D21). Passed explicitly rather than as
+/// `false`, whose meaning depends on the converter's metadata.
+const ENCODED_SPECIALS: &[kitoken::SpecialTokenKind] = &[kitoken::SpecialTokenKind::Priority];
+
 /// Token ids and attention mask, both row-major `[batch, seq]` and right-padded.
 #[derive(Debug, PartialEq)]
 pub(super) struct Tokens {
@@ -59,14 +65,16 @@ impl TextTokenizer {
         }
         let mut definition = kitoken::Definition::from_tokenizers_slice(json)
             .map_err(|e| backend_err("cannot convert tokenizer.json", e))?;
-        // D21: a literal special-token string (`<bos>`, `<eos>`, `<pad>`, `<start_of_turn>`, ...)
-        // is plain text. kitoken would still cut the text at it ("extract") before the BPE, so a
-        // preceding space could not merge with `<` (` <` is one Gemma token): ids would differ
-        // from Hugging Face's `encode_special_tokens = True`. Not extracting the control-kind
-        // specials (which `encode` never emits) leaves the text whole, as HF does (M5/01b).
-        // Non-special added tokens (`Priority`) stay single tokens on both sides.
+        // D21: a literal special-token string (`<bos>`, `<eos>`, `<pad>`, `<unk>`,
+        // `<start_of_turn>`, ...) is plain text. kitoken would still cut the text at it
+        // ("extract") before the BPE, so a preceding space could not merge with `<` (` <` is one
+        // Gemma token): ids would differ from Hugging Face's `encode_special_tokens = True`. Not
+        // extracting the control- and unknown-kind specials (which `encode` never emits from
+        // their literal text; the unknown id still comes from the unknown-piece fallback) leaves
+        // the text whole, as HF does (M5/01b). Non-special added tokens (`Priority`) stay single
+        // tokens on both sides.
         for special in &mut definition.specials {
-            if special.kind != kitoken::SpecialTokenKind::Priority {
+            if !ENCODED_SPECIALS.contains(&special.kind) {
                 special.extract = false;
             }
         }
@@ -116,7 +124,7 @@ impl TextTokenizer {
             .map(|text| {
                 let capped = &text[..text.floor_char_boundary(max_bytes)];
                 // The tokenizer's error may quote the input, so it is not passed on.
-                let ids = self.inner.encode(capped, false).map_err(|_| {
+                let ids = self.inner.encode(capped, ENCODED_SPECIALS).map_err(|_| {
                     EmbedError::backend(format!("tokenizing {} texts failed", inputs.len()))
                 })?;
                 let body = ids.into_iter().take(room).map(i64::from);
