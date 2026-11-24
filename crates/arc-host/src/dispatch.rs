@@ -52,7 +52,7 @@ pub(crate) struct Callee {
 /// §2.1 `do(description, payload)`.
 ///
 /// Recoverable refusals are returned to the guest (D31): a description or payload key over
-/// `max_text_bytes`, a payload that is not a JSON object (`invalid-json`) or over the JSON
+/// `max_text_bytes` or `max_embed_text_bytes` (D60 e), a payload that is not a JSON object (`invalid-json`) or over the JSON
 /// limits, no registered function scoring `do_min_score` within `arc_core::SCORE_TOLERANCE`
 /// (D49) (`not-found`), depth past
 /// `max_call_depth`, any per-invocation cap (`limit`), a callee whose instantiation would pass
@@ -65,7 +65,9 @@ pub(crate) struct Callee {
 /// call to resolve `description` plus one per payload key (`max_embed_calls`, and their text
 /// to `max_embed_bytes`), one `outputs` handle (`max_outputs_handles`), and the payload's
 /// JSON text against `max_stored_bytes` while the callee's frame lives, given back when it
-/// exits on every path (ok, `Err`, trap).
+/// exits on every path (ok, `Err`, trap). The resolve and the batched key call each run within
+/// the shared `max_embed_time`; once it is spent the invocation aborts as
+/// `ExecError::ResourceLimit` (D60 e).
 fn call(
     mut store: StoreContextMut<'_, HostState>,
     description: &str,
@@ -111,7 +113,7 @@ pub(crate) fn prepare(
 ) -> wasmtime::Result<Result<Callee, WitError>> {
     if let Err(e) = s
         .charge_args(&[description, payload])
-        .and_then(|()| s.text_limit("description", description))
+        .and_then(|()| s.embed_text_limit("description", description))
     {
         return Ok(Err(e));
     }
@@ -133,7 +135,7 @@ pub(crate) fn prepare(
     };
     if let Some(e) = payload
         .keys()
-        .find_map(|k| s.text_limit("payload description", k).err())
+        .find_map(|k| s.embed_text_limit("payload description", k).err())
     {
         return Ok(Err(e));
     }
@@ -141,8 +143,8 @@ pub(crate) fn prepare(
         return Ok(Err(e));
     }
     let registry = Arc::clone(&s.registry);
-    let resolved = registry
-        .resolve(description)
+    let resolved = s
+        .embedding(|_| registry.resolve(description))?
         .map_err(|e| wasmtime::Error::new(HostFault(format!("do: {e}"))))?;
     let Some(hit) = resolved else {
         return Ok(Err(WitError::NotFound(description.to_owned())));
@@ -177,11 +179,16 @@ pub(crate) fn prepare(
 
 /// Pushes the callee's layer, pre-populated with the payload moved into it (§2.1; D11, D23),
 /// and its scope.
+///
+/// The payload's keys are embedded in one batched call, within `max_embed_time` (D60 e); an
+/// empty payload embeds nothing and needs no embedding time.
 pub(crate) fn enter(s: &mut HostState, callee: Callee) -> wasmtime::Result<Frame> {
-    let frame = s
-        .ctx
-        .enter(callee.payload)
-        .map_err(|e| wasmtime::Error::new(HostFault(format!("do: {e}"))))?;
+    let entered = if callee.payload.is_empty() {
+        s.ctx.enter(callee.payload)
+    } else {
+        s.embedding(|s| s.ctx.enter(callee.payload))?
+    };
+    let frame = entered.map_err(|e| wasmtime::Error::new(HostFault(format!("do: {e}"))))?;
     s.push_scope(callee.description, callee.payload_bytes);
     Ok(frame)
 }

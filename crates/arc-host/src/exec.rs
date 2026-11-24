@@ -104,6 +104,9 @@ pub struct InvocationStats {
     pub primitive_calls: usize,
     /// Wall time inside `Primitives` (`max_primitive_time`).
     pub primitive_time: Duration,
+    /// Wall time of embedder calls caused by imports (`max_embed_time`, D60 e): measured
+    /// around each call, so a `load`'s span includes its vector search.
+    pub embed_time: Duration,
 }
 
 /// Runs cache functions (D25): owns the [`HostEngine`], its epoch ticker and the limits.
@@ -404,7 +407,8 @@ impl Executor {
 
     /// The checks on the caller's context and entry payload before anything runs (D51): the
     /// embedding memory cap first, then the `do` payload rules of D29 (nesting, JSON size, key
-    /// length, key count and key bytes against the embed budgets).
+    /// length against `max_text_bytes` and `max_embed_text_bytes` (D60 e), key count and key
+    /// bytes against the embed budgets).
     fn admit(&self, ctx: &Context, payload: &Outputs) -> Result<Admitted, ExecError> {
         #[cfg(test)]
         self.hooks.admissions.fetch_add(1, Ordering::SeqCst);
@@ -442,6 +446,13 @@ impl Executor {
             .find(|&n| n > c.max_text_bytes)
         {
             return refuse("max_text_bytes", len, c.max_text_bytes);
+        }
+        if let Some(len) = payload
+            .keys()
+            .map(String::len)
+            .find(|&n| n > c.max_embed_text_bytes)
+        {
+            return refuse("max_embed_text_bytes", len, c.max_embed_text_bytes);
         }
         if payload.len() > max_embed_calls {
             return refuse("max_embed_calls", payload.len(), max_embed_calls);

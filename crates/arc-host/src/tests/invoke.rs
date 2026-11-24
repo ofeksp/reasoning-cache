@@ -69,6 +69,8 @@ pub(super) struct CountingEmbedder {
     texts: Mutex<Vec<String>>,
     /// [`Self::WORK`], [`Self::FAIL`] (return an error) or [`Self::PANIC`].
     mode: AtomicU8,
+    /// Sleeps this long in every call (a slow embedder, D60 e).
+    delay: Mutex<Duration>,
 }
 
 impl CountingEmbedder {
@@ -82,7 +84,13 @@ impl CountingEmbedder {
             calls: AtomicUsize::new(0),
             texts: Mutex::default(),
             mode: AtomicU8::new(Self::WORK),
+            delay: Mutex::default(),
         })
+    }
+
+    /// Every later call sleeps `delay` first.
+    pub(super) fn set_delay(&self, delay: Duration) {
+        *self.delay.lock().unwrap() = delay;
     }
 
     pub(super) fn set(&self, mode: u8) {
@@ -105,6 +113,7 @@ impl Embedder for CountingEmbedder {
 
     fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(*self.delay.lock().unwrap());
         self.texts
             .lock()
             .unwrap()

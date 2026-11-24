@@ -188,7 +188,34 @@ pub struct HostConfig {
     /// it allows stay bounded); also the longest the timer sleeps and the most it waits for
     /// its stderr line.
     pub compile_poll_interval: Duration,
+    /// Longest text a guest may hand the embedder, per text (D60 e, default 2000 bytes,
+    /// **uncalibrated**; set in `engine.rs`'s `DEFAULT_MAX_EMBED_TEXT_BYTES`): a `load` or `outputs.load` query, a
+    /// newly stored description, a `do` description and each `do` payload key (each text of
+    /// the batched key call), and each key of the entry payload. Checked before the embedder
+    /// runs, alongside [`HostConfig::max_text_bytes`]; over it, the guest gets
+    /// `host-error::limit` naming this field (the entry payload: `ExecError::EntryPayload`).
+    /// The host never truncates a text itself.
+    pub max_embed_text_bytes: usize,
+    /// Most wall time spent in embedder calls caused by the guest's imports per invocation,
+    /// summed over the whole `do` tree (D60 e, default 60 s, **uncalibrated**; set in
+    /// `engine.rs`'s `DEFAULT_MAX_EMBED_TIME`). Embedding is host time, excluded from
+    /// [`HostConfig::guest_time_budget`], so it has its own cap, like
+    /// [`HostConfig::max_primitive_time`]. Checked before each embedder call: once it is spent,
+    /// no further call starts and the invocation fails with
+    /// [`crate::ExecError::ResourceLimit`]. A call in progress is not interrupted, so the worst
+    /// case is this plus one call on a text of [`HostConfig::max_embed_text_bytes`].
+    pub max_embed_time: Duration,
 }
+
+/// Default [`HostConfig::max_embed_text_bytes`] (D60 e). **Uncalibrated** until M5/05 measures
+/// EmbeddingGemma's bytes-to-token ratio: 2000 bytes fit v1's 2048-token context whatever the
+/// ratio, because a token covers at least one byte (byte fallback) and the default similarity
+/// prefix and the two specials take well under 48 tokens.
+pub(crate) const DEFAULT_MAX_EMBED_TEXT_BYTES: usize = 2000;
+
+/// Default [`HostConfig::max_embed_time`] (D60 e). **Uncalibrated** until M5/05 measures the
+/// real embedder's time per call.
+pub(crate) const DEFAULT_MAX_EMBED_TIME: Duration = Duration::from_secs(60);
 
 /// Largest accepted [`HostConfig::max_json_depth`]. `serde_json` refuses input nested 128 deep
 /// on its own, which would reach the guest as `invalid-json` instead of `limit`.
@@ -241,6 +268,8 @@ impl Default for HostConfig {
             max_compile_time: Duration::from_secs(600),
             max_compile_rss_growth: 4 * 1024 * 1024 * 1024,
             compile_poll_interval: Duration::from_millis(100),
+            max_embed_text_bytes: DEFAULT_MAX_EMBED_TEXT_BYTES,
+            max_embed_time: DEFAULT_MAX_EMBED_TIME,
         }
     }
 }
@@ -295,6 +324,8 @@ impl HostConfig {
                 "compile_poll_interval",
                 self.compile_poll_interval.is_zero(),
             ),
+            ("max_embed_text_bytes", self.max_embed_text_bytes == 0),
+            ("max_embed_time", self.max_embed_time.is_zero()),
         ];
         if let Some((field, _)) = zero.iter().find(|(_, is_zero)| *is_zero) {
             return Err(HostError::InvalidConfig {
