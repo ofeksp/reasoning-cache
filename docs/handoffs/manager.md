@@ -5,7 +5,7 @@ in flight and not yet captured by `PLAN.md`, `ARCHITECTURE.md` or the milestone 
 manager can be compacted or respawned without losing state. Update it once per milestone and at
 compaction checkpoints (`docs/ORCHESTRATION.md`, Manager).
 
-Last updated: 2026-11-24, M4 integration review done and triaged; report not written (user).
+Last updated: 2026-11-24, M4 closed: report `docs/milestones/M4.md` (page https://claude.ai/artifact/7BuWVz8MCXimujtNA3Wseb), D56 decided by the user.
 
 ## Start here (resumed manager, M4 slices done)
 Start with `/manager` (takes the manager lease, runs `scripts/manager-status`). Reread `CLAUDE.md`, `docs/ORCHESTRATION.md` (now with orchestration review 3, #100: `wait-pr`,
@@ -52,22 +52,14 @@ Plan: `docs/slices/quality/README.md`; triage: `docs/reviews/quality-2026-11-tri
   failures came from a leaked waiter process (fixed in #124's test, which now tracks by PID). If
   B7 fails again, check `pgrep -fl 'perl -e'` for orphans before blaming code.
 
-**M4 integration review done, stopped before the report (user, 2026-11-24).** Reviews at main
-`b3d6dab`: `docs/reviews/M4-integration-spec.md`, `M4-integration-security.md`, `M4-codex.md`
-(gpt-6.2-astra) and the consolidated `docs/reviews/M4-triage.md`. No blocker or major after triage
-(Codex's 5 blockers + 12 majors re-rated to 12 minors + 5 nits), so no fix slice is required before
-M4 closes; the triage proposes a cleanup slice (three groups) before M5's first live B run, and one
-open choice (spec m2: Stage 2 re-judging identical evidence, D44 d, affects J spend). The user wants
-to discuss the M4 report in a new session before it is written: don't write
-`docs/milestones/M4.md` or start M5/design review until then.
-Residual put back (dropped by slice 14): D52 (i)(3) compiler-lock cancellation / staged publish
-(triage C6) goes to the M5 container slice.
-
-**Stopped here on purpose (user, 2026-11-22).** The manager stopped before the M4 integration
-review. The user clears the context and updates the orchestration first. Next, under the updated
-orchestration: the M4 end (integration review with `reviewer-spec` + `reviewer-security` +
-`scripts/codex-review milestone M4`, then the report page `docs/milestones/M4.md` as an Artifact),
-then the design review, then live runs.
+**M4 closed (2026-11-24).** The user discussed the integration review with the manager. Report:
+`docs/milestones/M4.md` (page https://claude.ai/artifact/7BuWVz8MCXimujtNA3Wseb). Decided by the user: **D56**, Stage 2 reuses J's
+verdict for byte-identical evidence (triage spec m2). Next, in order: the **M4 cleanup slice** (triage
+groups 1–3 + D56; `docs/reviews/M4-triage.md`, Proposed fix-slice grouping), the docs PR for spec
+nits n1–n5, the **post-M4 design review with the user** (agenda: `docs/ideas.md` I3, a cheap
+`live-lite` gate), then M5. The report's alignment questions ask whether the cleanup slice may start
+before the design review (default yes) and whether C10 goes into it (default yes). C4, C6 and
+D52 (i)(3) (compiler-lock cancellation / staged publish) go to the M5 container slice.
 
 **Decisions the manager took in the last slices (record in the M4 report).**
 - 14 / D55: generated components are capped at 4 MiB (`FunctionBuildConfig::max_wasm_bytes`),
