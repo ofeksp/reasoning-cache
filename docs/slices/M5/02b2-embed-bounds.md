@@ -1,7 +1,7 @@
 # Slice 02b2: embedding bounds inside guest `do`/`load` (M5)
 
-**Branch:** `m5/02b2-embed-bounds` **Depends on:** none in code. Numbers come from M5/05 (the
-measured EmbeddingGemma cost per call and the model's context).
+**Branch:** `m5/02b2-embed-bounds` **Depends on:** none in code. The defaults are marked uncalibrated until M5/05 measures
+EmbeddingGemma's cost per call and its bytes-to-token ratio.
 **Merge order:** whichever of 02b and 02b2 merges last carries A7 (lifting 02a's A10), per the
 manager's decision of 2026-11-24.
 **Classification:** code; paper semantics or money: money no; sandbox, generated code, network,
@@ -9,7 +9,7 @@ secrets, money or `unsafe`: **yes** (host work that guest code can trigger)
 **Reviewers:** security, rust, tests, spec, codex (round 1)
 **Size:** about 120 production lines, in `arc-host` only: `src/engine.rs` (`HostConfig`), the
 embedder call sites (`src/dispatch.rs`, `src/imports.rs` and the `load` primitive), `src/exec.rs`
-(the invocation deadline). No `arc-build`, `arc-cli` or `arc-embed` edits.
+(the invocation's embedding budget). No `arc-build`, `arc-cli` or `arc-embed` edits.
 
 **One-way door:** no.
 
@@ -26,39 +26,48 @@ real EmbeddingGemma (M5/05), a single call can take minutes.
 description). The paper sets no limits on these. They are this project's (D29, D51).
 
 ## Acceptance criteria
-- [ ] A1. **Per-call text cap.** One embedder call from guest work (`do` resolving a
-  description, `do` keys, `load`) refuses text over `HostConfig::max_embed_text_bytes`. The
-  default is tied to the real model's context, using the M5/05 lead's measured number. The
-  refusal comes before the embedder runs, as the existing D29 refusals do (the same error
-  family, naming the limit). It is never truncated silently.
-- [ ] A2. **Deadline covers embedding.** The invocation's D29 wall-time deadline counts time
-  spent in embedder calls: no embedder call starts once the deadline has passed. An invocation
-  whose embedder time takes it past the deadline fails with the existing timeout error (the
-  guest's code caused it, so arc-build's existing classification applies unchanged), not later
-  than the end of the call in progress.
-- [ ] A3. **Per-call worst case.** D60 e records the measured worst-case time of one call at
-  `max_embed_text_bytes` with the real model (from M5/05), and so the effective overshoot of A2.
-  The defaults keep that overshoot within the D29 deadline's order of magnitude, or D60 e says
-  why not.
-- [ ] A4. Zero values are refused by `HostConfig::validate`. Existing limits (`max_embed_calls`,
-  `max_embed_bytes`, D51 memory) are unchanged, and D60 e says whether their defaults still make
-  sense with the measured per-call cost.
+- [ ] A1. **Per-text cap tied to the model.** Every text guest work hands to the embedder is
+  refused over a per-text byte cap before the embedder runs. That covers `load`,
+  `outputs.load`, `store`, `outputs.store`, `do`'s description resolve, and `do`'s payload keys,
+  each key text of the batched call included. The refusal uses the existing error family and
+  names the limit; nothing is truncated silently by the host. Today that cap is
+  `max_text_bytes` (64 KiB). Its default (or a separate embedding cap, if it must differ) is set
+  so that a text at the cap fits the model's context, from the M5/05 lead's measured bytes-to-token
+  ratio. It is marked **uncalibrated** until those numbers arrive. Texts under the cap that the
+  tokenizer still truncates are recorded in D60 e.
+- [ ] A2. **Embedding time budget.** Host-import time is excluded from the guest-time budget
+  (D29), so the total wall time of embedder calls in one invocation (the whole `do` tree) gets
+  its own budget, `HostConfig::max_embed_time`, on the pattern of `max_primitive_time`. It is
+  checked before each embedder call, so no call starts once it is spent. The time of a call in
+  progress counts when it ends. Past the budget, the invocation fails with an error that
+  arc-build already treats as caused by the guest's code (the guest timeout, or a variant
+  `run_feedback` feeds back), so a slow embedder costs a Phase 5 attempt; that is accepted. If a
+  new error is needed and arc-build's classification would have to change, the implementer stops
+  and tells the lead.
+- [ ] A3. **Worst case.** D60 e records the measured time of one embedder call on a text at the
+  A1 cap with the real model (from M5/05, **uncalibrated** until then), and so A2's overshoot:
+  one call past the budget. The `max_embed_time` default is set from it. It is not testable on
+  the fake; it is a recorded measurement.
+- [ ] A4. Zero values are refused by `HostConfig::validate`. `max_embed_calls`, `max_embed_bytes`
+  and D51 memory are unchanged, and D60 e says whether their defaults still make sense with the
+  measured per-call cost.
 
 ## Bounds
-- One embedder call in progress cannot be interrupted. Its time is bounded by A1's cap times
-  the measured per-call rate (A3), with a test on the fake embedder (a slow fake) showing no
-  further call starts.
+- An embedder call in progress cannot be interrupted. Its time is bounded by A1's cap times the
+  measured rate (A3, a measurement). The fake-embedder test shows no further call starts.
 
 ## Validation rules for model output
-- Text handed to the embedder from guest calls: at most `max_embed_text_bytes` per call (A1),
-  refused with an error naming the limit.
+- Text handed to the embedder from guest calls: at most the A1 cap per text, refused with an
+  error naming the limit.
 
 ## Tests to add first
 All on the fake embedder, made slow or counting.
-- A1: text at the cap passes; text one byte over is refused, and the embedder is never called.
-  The test covers each call site: description, key and `load`.
-- A2: with a slow fake embedder, an invocation whose embedding passes the deadline fails with the
-  timeout error. No embedder call starts after the deadline (a counting fake).
+- A1: for each call site (`load`, `outputs.load`, `store`, `outputs.store`, the `do` resolve,
+  the `do` keys), text at the cap passes and one byte over is refused with zero embedder calls.
+- A2: with a slow fake, the budget is spent across several calls in a `do` tree. The
+  invocation fails with the guest-caused error, and a counting fake shows no call started after
+  the budget. arc-build classifies it as feedback (an existing `run_feedback` test, or a new one
+  in arc-host's terms).
 - A4: zero values are refused.
 
 ## Platform-specific tests
@@ -72,4 +81,11 @@ none
 n/a (not a one-way door).
 
 ## Spec review
-(to be filled)
+`reviewer-spec` on `8a1d6e1adc48a9968ba851cfe3c7a4b784e8704e`: 0 blockers, 3 majors, 4 minors
+(https://github.com/ofeksp/reasoning-cache/pull/161#issuecomment-7146931046). Changes:
+- A2 now names its own clock: a per-invocation embedding time budget, because host-import time
+  is outside the D29 guest budget. Its error class must be one arc-build already feeds back.
+- A1 is per text, the batched key call included, built on the existing `max_text_bytes`.
+- All six call sites are listed.
+- The defaults are marked uncalibrated, and A3 is a measurement, not a fake test.
+- A slow embedder costing a Phase 5 attempt is accepted explicitly.
