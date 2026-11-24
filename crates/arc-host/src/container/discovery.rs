@@ -3,9 +3,11 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use super::runner::{Call, End, Runner};
 use super::{CALL, ContainerError, INPUTS_LABEL, inputs_label, tail};
+use crate::toolchain::owner_mode_problem;
 
 /// Directories searched for `docker`, then `podman` (A5), in this order; the runtime CLI's
 /// `PATH` is its own directory and those of these that pass the same check (B3).
@@ -33,21 +35,10 @@ pub(crate) struct Runtime {
     pub(crate) cli_path: OsString,
 }
 
-/// Why a runtime file or ancestor with `uid` and `mode` could be swapped by another user (A5):
-/// owned by neither this user nor root, or world writable (sticky or not). Group-writable is
-/// accepted (D60 residual).
-pub(crate) fn owner_problem(uid: u32, mode: u32, euid: u32) -> Option<&'static str> {
-    if uid != euid && uid != 0 {
-        Some("is owned by another user")
-    } else if mode & 0o002 != 0 {
-        Some("is world writable")
-    } else {
-        None
-    }
-}
-
 /// Checks `path` (canonical) and each ancestor down to `trust_root` (in production `/`; tests
-/// stop at a directory they own, so where the test binary lives does not matter).
+/// stop at a directory they own, so where the test binary lives does not matter): each must be
+/// owned by this user or root and not world writable, sticky or not (A5; group-writable is
+/// accepted, D60 residual).
 fn check_ancestors(path: &Path, trust_root: &Path) -> Result<(), ContainerError> {
     use std::os::unix::fs::MetadataExt as _;
     let euid = rustix::process::geteuid().as_raw();
@@ -57,7 +48,11 @@ fn check_ancestors(path: &Path, trust_root: &Path) -> Result<(), ContainerError>
             path: p.to_owned(),
             problem: format!("cannot be checked ({e})"),
         })?;
-        if let Some(problem) = owner_problem(meta.uid(), meta.mode(), euid) {
+        if let Some(problem) = owner_mode_problem(meta.uid(), meta.mode(), euid, 0o002) {
+            let problem = match problem {
+                "owner" => "is owned by another user",
+                _ => "is world writable",
+            };
             return Err(ContainerError::UnsafeRuntime {
                 path: p.to_owned(),
                 problem: problem.to_owned(),
@@ -84,10 +79,12 @@ fn kind_of(path: &Path) -> Option<Kind> {
 /// `docker` then `podman` in `dirs`; symlinks followed to the real file, which and whose
 /// ancestors (down to `trust_root`) are checked. The kind comes from the name found or given,
 /// else from the real file's (a link may name another file). The CLI's `PATH` is the runtime's
-/// own directory and the [`RUNTIME_DIRS`] that pass the same check.
+/// own directory and those of `fixed` ([`RUNTIME_DIRS`] in production) that pass the same
+/// check.
 pub(crate) fn find_runtime(
     override_: Option<&str>,
     dirs: &[&Path],
+    fixed: &[&Path],
     trust_root: &Path,
 ) -> Result<Runtime, ContainerError> {
     let given = match override_ {
@@ -116,10 +113,7 @@ pub(crate) fn find_runtime(
         .or_else(|| kind_of(&path))
         .ok_or_else(|| ContainerError::UnknownRuntime(path.clone()))?;
     let own = path.parent().map(Path::to_path_buf);
-    let fixed = RUNTIME_DIRS
-        .iter()
-        .map(PathBuf::from)
-        .filter_map(|d| d.canonicalize().ok());
+    let fixed = fixed.iter().filter_map(|d| d.canonicalize().ok());
     let mut dirs: Vec<PathBuf> = Vec::new();
     for dir in own.into_iter().chain(fixed) {
         if !dirs.contains(&dir) && check_ancestors(&dir, trust_root).is_ok() {
@@ -146,12 +140,44 @@ pub(crate) struct CallFailure {
     pub(crate) why: String,
     /// Whether the CLI exited non-zero (as opposed to no answer, no start).
     pub(crate) exited: bool,
+    /// Whether the call was cancelled ([`super::ContainerJobs::stop_all`]).
+    pub(crate) cancelled: bool,
 }
 
 impl From<CallFailure> for ContainerError {
     fn from(f: CallFailure) -> Self {
         Self::Engine(format!("`{}` failed: {}", f.what, f.why))
     }
+}
+
+/// The one mapping of how a runtime call other than a build ended: its stdout on exit 0, else
+/// why it failed (the escaped stderr tail of a non-zero exit, or what went wrong).
+pub(crate) fn call_result(end: End, what: &str, timeout: Duration) -> Result<Vec<u8>, CallFailure> {
+    let fail = |why: String, exited, cancelled| CallFailure {
+        what: what.to_owned(),
+        why,
+        exited,
+        cancelled,
+    };
+    Err(match end {
+        End::Exited {
+            code: Some(0),
+            stdout,
+            ..
+        } => return Ok(stdout),
+        End::Exited { code, stderr, .. } => {
+            fail(format!("exit {code:?}: {}", tail(&stderr)), true, false)
+        }
+        End::TimedOut => fail(format!("no answer within {timeout:?}"), false, false),
+        End::OutputHeld => fail(
+            "its output stayed open after it exited".to_owned(),
+            false,
+            false,
+        ),
+        End::Overflow { .. } => fail("output over its cap".to_owned(), false, false),
+        End::Cancelled => fail("interrupted".to_owned(), false, true),
+        End::Io(e) => fail(format!("could not be run ({e})"), false, false),
+    })
 }
 
 /// One bounded runtime call other than a run: its trimmed stdout on exit 0.
@@ -166,19 +192,13 @@ pub(crate) fn short_call(
         args: args.iter().map(OsString::from).collect(),
         env: env.to_vec(),
     };
-    let (why, exited) = match runner.run(&call, None, CALL, &AtomicBool::new(false)) {
-        End::Exited {
-            code: Some(0),
-            stdout,
-            ..
-        } => return Ok(String::from_utf8_lossy(&stdout).trim().to_owned()),
-        End::Exited { stderr, .. } => (tail(&stderr), true),
-        End::TimedOut => (format!("no answer within {:?}", CALL.timeout), false),
-        End::Overflow { .. } => ("output over its cap".to_owned(), false),
-        End::Cancelled | End::Io(_) => ("could not be run".to_owned(), false),
-    };
     let what = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
-    Err(CallFailure { what, why, exited })
+    let stdout = call_result(
+        runner.run(&call, None, CALL, &AtomicBool::new(false)),
+        &what,
+        CALL.timeout,
+    )?;
+    Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
 }
 
 /// The runtime CLI's whole environment (B3): the fixed `PATH`, then for docker the endpoint

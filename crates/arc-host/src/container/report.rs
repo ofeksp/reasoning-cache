@@ -115,6 +115,38 @@ pub(crate) fn overflow(stdout: &[u8], limits: &Limits) -> HostError {
     }
 }
 
+/// The outcome of a build whose runtime CLI exited (B6 to B8). An OOM kill wins: a count in
+/// the reply decides alone (the engine is not asked); only when the reply has no count
+/// (`unknown`) or no valid reply came is `engine_oom` (the engine's `.State.OOMKilled`, read
+/// before removal) asked. An unknown OOM state is an engine fault.
+pub(crate) fn classify(
+    code: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+    limits: &Limits,
+    engine_oom: impl FnOnce() -> Option<bool>,
+) -> Result<Vec<u8>, HostError> {
+    let reply = parse_reply(code, stdout, stderr, limits);
+    let oom = match reply.as_ref().map(|r| r.oom) {
+        Ok(Some(kills)) => Some(kills > 0),
+        Ok(None) | Err(_) => engine_oom(),
+    };
+    if oom == Some(true) {
+        return Err(HostError::ContainerOutOfMemory {
+            limit: limits.memory,
+        });
+    }
+    let reply = reply?;
+    if oom.is_none() {
+        return Err(engine(
+            "the OOM state of the build is unknown",
+            code,
+            stderr,
+        ));
+    }
+    outcome(&reply, stderr, limits)
+}
+
 /// A well-formed reply without an OOM kill, as the build's result (B6, B7).
 pub(crate) fn outcome(
     reply: &Reply<'_>,

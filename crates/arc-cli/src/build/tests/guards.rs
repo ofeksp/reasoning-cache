@@ -53,7 +53,13 @@ struct Ran {
 /// `run` over `vars` with `check` as the container check and the key in a temp directory.
 fn run_checked(args: &BuildArgs, vars: &[(&str, &str)], check: ContainerCheck<'_>) -> Ran {
     let keys = private_tempdir();
-    run_full(args, vars, &keys.path().join("reasoning-cache"), check)
+    run_full(
+        args,
+        vars,
+        &keys.path().join("reasoning-cache"),
+        check,
+        &watch_signals,
+    )
 }
 
 /// A container check that fails the test: replayed builds and refusals before it never call it.
@@ -67,6 +73,7 @@ fn run_full(
     vars: &[(&str, &str)],
     key_dir: &Path,
     check: ContainerCheck<'_>,
+    signals: Signals<'_>,
 ) -> Ran {
     let asked = RefCell::new(Vec::new());
     let (keyed, checked) = (Cell::new(false), Cell::new(false));
@@ -85,7 +92,7 @@ fn run_full(
         checked.set(true);
         check(config, jobs)
     };
-    let result = run_with_key(args, &lookup, &key, &counted);
+    let result = run_with_key(args, &lookup, &key, &counted, signals);
     Ran {
         result,
         asked: asked.into_inner(),
@@ -100,7 +107,7 @@ fn run_keyed(
     vars: &[(&str, &str)],
     key_dir: &Path,
 ) -> (Result<(), RunError>, Vec<String>) {
-    let ran = run_full(args, vars, key_dir, &no_check);
+    let ran = run_full(args, vars, key_dir, &no_check, &watch_signals);
     (ran.result, ran.asked)
 }
 
@@ -415,6 +422,43 @@ fn c4_an_interrupt_during_the_container_checks_removes_the_probe() {
     preflight(&dir.path().join("store"), &|_| None, &check, &|| None).unwrap();
 }
 
+/// Round 2 m6 (C4): through `run_with_key`, the first signal during the container checks
+/// reaches `preflight` (the installed handler's receiver is polled): the probe is removed and
+/// the run exits 130 without the A10 refusal; nothing is created or sent.
+#[test]
+fn c4_run_with_key_polls_the_signal_during_the_container_checks() {
+    let engine = FakeEngine::working().with_blocking("probe", Duration::from_secs(60));
+    let dir = private_tempdir();
+    let args = live_args(dir.path());
+    let check = |c: &FunctionBuildConfig, j: &ContainerJobs| engine.check_in(c, j);
+    let signals = || {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let engine = engine.clone();
+        std::thread::spawn(move || {
+            wait_started(&engine, "probe");
+            let _ = tx.send("SIGINT");
+        });
+        Ok(rx)
+    };
+    let start = std::time::Instant::now();
+    let ran = run_full(
+        &args,
+        &LIVE_VARS,
+        &dir.path().join("keys"),
+        &check,
+        &signals,
+    );
+    let e = ran.result.as_ref().unwrap_err();
+    assert_eq!(e.code, INTERRUPTED, "{}", e.message);
+    assert!(
+        e.message.contains("during the container checks"),
+        "{}",
+        e.message
+    );
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert_eq!(engine.removed(), engine.jobs("probe"));
+    assert_nothing_created(dir.path(), &ran);
+}
 // ---- C: the store must not hold the signing key (D58 c) -------------------------------------
 
 /// `<dir>/st<U+202E>ate/reasoning-cache`, created as `StoreKey::user` creates it.

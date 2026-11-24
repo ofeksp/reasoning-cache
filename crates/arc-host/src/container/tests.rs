@@ -11,19 +11,23 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use super::discovery::{CallFailure, find_runtime, owner_problem, parse_image};
-use super::report::{check_probe, outcome, overflow, parse_reply};
+use super::discovery::{CallFailure, find_runtime, parse_image};
+use super::report::{self, check_probe, overflow};
 use super::runner::{Bounds, Call, End, RealRunner, Runner};
 use super::testing::{
     FAKE_IMAGE_ID, FakeEngine, Recorded, Responder, exited, fake_runtime, fake_wasm, good_probe,
     is_run,
 };
 use super::*;
+use crate::toolchain::owner_mode_problem;
 use crate::{FunctionBuildConfig, HostError, SourceGate, build_component};
 
 mod real_engine;
 
 const SOURCE: &str = "pub fn run() -> Result<(), String> {\n    Ok(())\n}\n";
+
+/// The fixed directories of the runtime CLI's PATH in tests: none outside the test's root.
+const FIXED: [&Path; 0] = [];
 
 /// A `0700` temp dir and its canonical path, the trust root of the A5 tests: the ancestor
 /// check stops there, so where the test binary or `TMPDIR` lives does not matter.
@@ -108,23 +112,26 @@ fn a5_docker_then_podman_in_the_fixed_directory_order() {
     executable(&b.join("docker"));
     executable(&a.join("podman"));
     let dirs = [a.as_path(), b.as_path()];
-    let found = find_runtime(None, &dirs, &root).unwrap();
+    let found = find_runtime(None, &dirs, &FIXED, &root).unwrap();
     assert_eq!(
         (found.path.clone(), found.kind),
         (b.join("docker"), Kind::Docker)
     );
-    // The CLI's PATH: the runtime's own directory first, then fixed directories only.
+    // The CLI's PATH: the runtime's own directory, then the fixed directories that pass the
+    // same check (a world-writable one is left out), never anything else.
+    let (good, open) = (root.join("fixed-good"), root.join("fixed-open"));
+    for d in [&good, &open] {
+        std::fs::create_dir(d).unwrap();
+    }
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let fixed = [open.as_path(), good.as_path(), b.as_path()];
+    let found = find_runtime(None, &dirs, &fixed, &root).unwrap();
     let path: Vec<PathBuf> = std::env::split_paths(&found.cli_path).collect();
-    assert_eq!(path[0], b);
-    let fixed: Vec<PathBuf> = RUNTIME_DIRS
-        .iter()
-        .filter_map(|d| Path::new(d).canonicalize().ok())
-        .collect();
-    assert!(path[1..].iter().all(|p| fixed.contains(p)), "{path:?}");
+    assert_eq!(path, [b.clone(), good.clone()]);
     std::fs::remove_file(b.join("docker")).unwrap();
-    let found = find_runtime(None, &dirs, &root).unwrap();
+    let found = find_runtime(None, &dirs, &FIXED, &root).unwrap();
     assert_eq!((found.path, found.kind), (a.join("podman"), Kind::Podman));
-    let e = find_runtime(None, &[root.as_path()], &root).unwrap_err();
+    let e = find_runtime(None, &[root.as_path()], &FIXED, &root).unwrap_err();
     let text = e.to_string();
     for needle in ["docker", "podman", "colima", RUNTIME_VAR] {
         assert!(text.contains(needle), "{needle}: {text}");
@@ -139,7 +146,7 @@ fn a5_override_is_absolute_symlinks_are_followed_and_the_kind_is_the_given_name(
     let link = root.join("bin/docker");
     std::fs::create_dir_all(link.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink("../app/Contents/Resources/com.docker.cli", &link).unwrap();
-    let found = find_runtime(Some(link.to_str().unwrap()), &[], &root).unwrap();
+    let found = find_runtime(Some(link.to_str().unwrap()), &[], &FIXED, &root).unwrap();
     assert_eq!((found.path, found.kind), (real.clone(), Kind::Docker));
     // A link with another name to a real file named podman: the real name decides.
     let real_podman = root.join("libexec/podman");
@@ -147,13 +154,13 @@ fn a5_override_is_absolute_symlinks_are_followed_and_the_kind_is_the_given_name(
     let alias = root.join("bin/containers");
     std::os::unix::fs::symlink(&real_podman, &alias).unwrap();
     assert_eq!(
-        find_runtime(Some(alias.to_str().unwrap()), &[], &root)
+        find_runtime(Some(alias.to_str().unwrap()), &[], &FIXED, &root)
             .unwrap()
             .kind,
         Kind::Podman
     );
     for bad in ["", "docker", "./docker", "bin/docker"] {
-        let e = find_runtime(Some(bad), &[root.as_path()], &root).unwrap_err();
+        let e = find_runtime(Some(bad), &[root.as_path()], &FIXED, &root).unwrap_err();
         assert!(
             matches!(e, ContainerError::BadRuntimeVar(_)),
             "{bad:?}: {e}"
@@ -162,9 +169,9 @@ fn a5_override_is_absolute_symlinks_are_followed_and_the_kind_is_the_given_name(
     }
     let other = root.join("bin/runc");
     executable(&other);
-    let e = find_runtime(Some(other.to_str().unwrap()), &[], &root).unwrap_err();
+    let e = find_runtime(Some(other.to_str().unwrap()), &[], &FIXED, &root).unwrap_err();
     assert!(matches!(e, ContainerError::UnknownRuntime(_)), "{e}");
-    let e = find_runtime(Some("/nonexistent/docker"), &[], &root).unwrap_err();
+    let e = find_runtime(Some("/nonexistent/docker"), &[], &FIXED, &root).unwrap_err();
     assert!(matches!(e, ContainerError::UnsafeRuntime { .. }), "{e}");
 }
 
@@ -175,7 +182,12 @@ fn a5_world_writable_file_or_ancestor_is_refused_group_writable_is_not() {
         let open = root.join(format!("open-{mode:o}"));
         executable(&open.join("deep/docker"));
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(mode)).unwrap();
-        let result = find_runtime(Some(open.join("deep/docker").to_str().unwrap()), &[], &root);
+        let result = find_runtime(
+            Some(open.join("deep/docker").to_str().unwrap()),
+            &[],
+            &FIXED,
+            &root,
+        );
         if accepted {
             result.unwrap();
         } else {
@@ -187,20 +199,21 @@ fn a5_world_writable_file_or_ancestor_is_refused_group_writable_is_not() {
     let file = root.join("f/docker");
     executable(&file);
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o757)).unwrap();
-    let e = find_runtime(Some(file.to_str().unwrap()), &[], &root).unwrap_err();
+    let e = find_runtime(Some(file.to_str().unwrap()), &[], &FIXED, &root).unwrap_err();
     assert!(e.to_string().contains("world writable"), "{e}");
 }
 
 #[test]
 fn a5_owner_must_be_this_user_or_root() {
-    assert_eq!(owner_problem(501, 0o755, 501), None);
-    assert_eq!(owner_problem(0, 0o40775, 501), None, "root, group writable");
+    assert_eq!(owner_mode_problem(501, 0o755, 501, 0o002), None);
     assert_eq!(
-        owner_problem(502, 0o755, 501),
-        Some("is owned by another user")
+        owner_mode_problem(0, 0o40775, 501, 0o002),
+        None,
+        "root, group writable"
     );
-    assert_eq!(owner_problem(0, 0o41777, 501), Some("is world writable"));
-    assert_eq!(owner_problem(501, 0o002, 501), Some("is world writable"));
+    assert_eq!(owner_mode_problem(502, 0o755, 501, 0o002), Some("owner"));
+    assert_eq!(owner_mode_problem(0, 0o41777, 501, 0o002), Some("writable"));
+    assert_eq!(owner_mode_problem(501, 0o002, 501, 0o002), Some("writable"));
 }
 
 // ---- A6, A7: engine and image --------------------------------------------------------------
@@ -328,6 +341,7 @@ fn a7_a_missing_image_is_refused_with_the_setup_command_other_failures_are_the_e
         what: "image inspect".into(),
         why: "no such image".into(),
         exited: false,
+        cancelled: false,
     }))
     .unwrap_err();
     assert!(
@@ -512,10 +526,25 @@ fn a8_the_probe_container_is_removed_whatever_happens() {
     // An unconfirmed removal names the probe's job.
     let engine = engine_with(on("rm", || End::TimedOut));
     let e = check_err(&engine);
-    let ContainerError::Unconfirmed(job) = &e else {
+    let ContainerError::Unconfirmed { job, cause } = &e else {
         panic!("{e}")
     };
-    assert_eq!(*job, engine.jobs("probe")[0]);
+    assert_eq!(
+        (job.as_str(), cause.as_str()),
+        (engine.jobs("probe")[0].as_str(), "finished")
+    );
+    // The probe's own failure is kept when its removal is not confirmed either.
+    let engine = engine_with(on_run("probe", || {
+        End::Io(std::io::Error::other("spawn failed"))
+    }));
+    engine
+        .runner()
+        .push(on("rm", || End::Io(std::io::Error::other("spawn failed"))));
+    let e = check_err(&engine);
+    assert!(
+        matches!(&e, ContainerError::Unconfirmed { cause, .. } if cause.contains("spawn failed")),
+        "{e}"
+    );
 }
 
 #[test]
@@ -956,14 +985,10 @@ fn reply(head: &str, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The outcome of a reply whose OOM count is in it (as `classify` reaches it).
+/// The production decision ([`report::classify`]) for a run that exited with `code`, `stdout`
+/// and `stderr`, on an engine that saw no OOM kill.
 fn read(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Result<Vec<u8>, HostError> {
-    let l = limits();
-    let reply = parse_reply(code, stdout, stderr, &l)?;
-    if reply.oom.is_some_and(|n| n > 0) {
-        return Err(HostError::ContainerOutOfMemory { limit: l.memory });
-    }
-    outcome(&reply, stderr, &l)
+    report::classify(code, stdout, stderr, &limits(), || Some(false))
 }
 
 #[test]
@@ -1348,7 +1373,7 @@ fn c2_a_detached_holder_of_the_output_does_not_stretch_the_call() {
         bounded(Duration::from_secs(60)),
         &AtomicBool::new(false),
     );
-    assert!(matches!(end, End::TimedOut), "{end:?}");
+    assert!(matches!(end, End::OutputHeld), "{end:?}");
     assert!(
         start.elapsed() < Duration::from_secs(15),
         "{:?}",
@@ -1390,9 +1415,12 @@ fn c4_the_real_runner_stops_at_the_cancel_flag_and_never_starts_after_it() {
     let marker = path.join("started");
     let script = runtime_script(&path, &format!("touch '{}'; sleep 30", marker.display()));
     let cancel = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&cancel);
+    let (flag, seen) = (Arc::clone(&cancel), marker.clone());
     let setter = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(300));
+        // Cancel once the CLI is running (whatever the machine's load).
+        while !seen.exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         flag.store(true, Ordering::Relaxed);
     });
     let start = Instant::now();
@@ -1587,4 +1615,150 @@ fn d2_the_label_covers_every_context_file_and_the_written_context_matches() {
         renamed[i].0.push('x');
         assert!(seen.insert(digest(&renamed)), "name {i}");
     }
+}
+
+// ---- Round 2 (reviewer-tests N1, m1-m4; rust r2-m1; security i3) ----------------------------
+
+/// N1: the OOM count in the reply decides alone, through `build_component` and `classify`:
+/// the engine is not asked and its `false` cannot turn the kill into compiler output.
+#[test]
+fn rt_b8_the_reply_oom_count_wins_over_the_engine_flag() {
+    for stdout in [&b"ARC-REPLY failed 1 0\n"[..], b"ARC-REPLY ok 3 0\n"] {
+        let (engine, result) = build_ending(stdout, b"false");
+        let e = result.unwrap_err();
+        assert!(matches!(e, HostError::ContainerOutOfMemory { .. }), "{e}");
+        assert!(
+            !engine.calls().iter().any(|c| c[0] == "container"),
+            "engine not asked"
+        );
+    }
+    let asked = std::cell::Cell::new(false);
+    let r = report::classify(Some(0), b"ARC-REPLY ok 0 5\n\0asmX", b"", &limits(), || {
+        asked.set(true);
+        Some(true)
+    });
+    assert_eq!(r.unwrap(), b"\0asmX");
+    assert!(!asked.get(), "a count of 0 decides too");
+}
+
+/// m1 (B9): a stderr flood is kept within twice the tail plus one read, and the tail is exact.
+#[test]
+fn rt_b9_a_stderr_flood_is_kept_within_twice_the_tail() {
+    let data: Vec<u8> = (0..(1u32 << 20)).map(|i| (i % 251) as u8).collect();
+    let mut peak = 0;
+    let tail = crate::guest_build::drain_tail(std::io::Cursor::new(data.clone()), 1024, &mut peak);
+    assert!(peak <= 2 * 1024 + 8192, "{peak}");
+    assert_eq!(tail, data[data.len() - 1024..]);
+}
+
+/// m2 (C3): a frame larger than a pipe buffer reaches the CLI whole.
+#[test]
+fn rt_c3_a_large_frame_reaches_the_cli_whole() {
+    let (_dir, path) = private_dir();
+    let script = runtime_script(&path, "sleep 0.3; head -c 1048576 | wc -c");
+    let frame = vec![120u8; 1 << 20];
+    let end = RealRunner.run(
+        &script_call(&script),
+        Some(&frame),
+        bounded(Duration::from_secs(20)),
+        &AtomicBool::new(false),
+    );
+    let End::Exited {
+        code: Some(0),
+        stdout,
+        ..
+    } = end
+    else {
+        panic!("{end:?}")
+    };
+    assert_eq!(String::from_utf8_lossy(&stdout).trim(), "1048576");
+}
+
+/// m3 (C2): output that closes shortly after the CLI exits is drained, not cut.
+#[test]
+fn rt_c2_output_closing_shortly_after_exit_is_drained() {
+    let (_dir, path) = private_dir();
+    let script = runtime_script(&path, "(sleep 0.5; printf late >&2) >/dev/null & printf ok");
+    let end = RealRunner.run(
+        &script_call(&script),
+        None,
+        bounded(Duration::from_secs(20)),
+        &AtomicBool::new(false),
+    );
+    let End::Exited {
+        code: Some(0),
+        stdout,
+        stderr,
+    } = end
+    else {
+        panic!("{end:?}")
+    };
+    assert_eq!(
+        (stdout.as_slice(), stderr.as_slice()),
+        (&b"ok"[..], &b"late"[..])
+    );
+}
+
+/// r2-m1: the pipes are read at full speed (20 MB of stderr is not throttled by the poll).
+#[test]
+fn rt_b9_a_stderr_flood_is_read_at_full_speed() {
+    let (_dir, path) = private_dir();
+    let script = runtime_script(&path, "head -c 20000000 /dev/zero >&2; printf ok");
+    let start = Instant::now();
+    let end = RealRunner.run(
+        &script_call(&script),
+        None,
+        bounded(Duration::from_secs(20)),
+        &AtomicBool::new(false),
+    );
+    assert!(matches!(end, End::Exited { code: Some(0), .. }), "{end:?}");
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+/// m4 (A6, A7): the `info` and `image inspect` templates are the ones the parsers expect.
+#[test]
+fn rt_a7_the_engine_is_asked_with_the_expected_templates() {
+    let engine = FakeEngine::working();
+    let (_dir, path) = private_dir();
+    engine.check(&config(&path)).unwrap();
+    let calls = engine.calls();
+    let image = calls.iter().find(|c| c[0] == "image").unwrap();
+    let want = format!("{{{{.Id}}}} {{{{index .Config.Labels \"{INPUTS_LABEL}\"}}}}");
+    assert_eq!(
+        image[..],
+        ["image", "inspect", "--format", want.as_str(), IMAGE]
+    );
+    let info = calls.iter().find(|c| c[0] == "info").unwrap();
+    assert_eq!(
+        info[..],
+        ["info", "--format", "{{.MemTotal}} {{.NCPU}} false"]
+    );
+    let podman = FakeEngine::working();
+    let jobs = ContainerJobs::default();
+    let runner = Box::new(Arc::clone(podman.runner()));
+    let _ = ContainerBuild::check_with(
+        runner,
+        fake_runtime(Kind::Podman),
+        &|_| None,
+        &config(&path),
+        &jobs,
+    );
+    let info = podman.calls().into_iter().find(|c| c[0] == "info").unwrap();
+    let want = "{{.Host.MemTotal}} {{.Host.CPUs}} {{.Host.ServiceIsRemote}}";
+    assert_eq!(info[..], ["info", "--format", want]);
+}
+
+/// Security i3: output held open past the CLI's exit is the engine's fault, never a
+/// `BuildTimeout` fed to B; the container is still removed.
+#[test]
+fn rt_c2_output_held_after_exit_is_an_engine_error() {
+    let engine = engine_with(on_run("build", || End::OutputHeld));
+    let (dir, cfg) = build_with(&engine);
+    let e = build_component(SOURCE, &SourceGate::default(), &dir.join("cache"), &cfg).unwrap_err();
+    assert!(matches!(e, HostError::ContainerEngine(_)), "{e}");
+    assert_eq!(engine.removed().last(), engine.jobs("build").last());
 }

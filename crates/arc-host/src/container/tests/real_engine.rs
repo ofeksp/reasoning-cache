@@ -208,6 +208,7 @@ fn real_engine_killing_the_client_mid_compile_ends_the_container_long_before_its
     let _ = child.wait();
     let took = wait_until(Duration::from_secs(30), || !running(build, &job));
     eprintln!("container ended {took:?} after the client was killed (deadline 310 s)");
+    assert_killed(build, &job);
     assert!(build.remove(&job));
 }
 
@@ -228,6 +229,7 @@ fn real_engine_the_in_container_deadline_ends_a_run_whose_client_is_stopped() {
     rustix::process::kill_process(pid, rustix::process::Signal::CONT).unwrap();
     child.kill().unwrap();
     let _ = child.wait();
+    assert_killed(build, &job);
     assert!(build.remove(&job));
 }
 
@@ -290,4 +292,23 @@ fn real_engine_a_stderr_flood_leaves_no_engine_log() {
         "the engine kept a log"
     );
     assert!(build.remove(&job));
+}
+
+/// The container of `job` ended by a kill (exit 137: `timeout -s KILL` or the entry killed by
+/// its stdin watcher), not by a normal finish.
+fn assert_killed(build: &ContainerBuild, job: &str) {
+    let code = runtime(
+        build,
+        &[
+            "container",
+            "inspect",
+            "--format",
+            "{{.State.ExitCode}}",
+            job,
+        ],
+    );
+    assert_eq!(
+        code, "137",
+        "the container finished on its own, not by a kill"
+    );
 }

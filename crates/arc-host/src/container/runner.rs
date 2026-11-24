@@ -3,11 +3,14 @@
 //! engine.
 
 use std::ffi::OsString;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+use crate::guest_build::read_tail;
 
 /// One runtime CLI invocation: the canonical program, its argv and its **whole** environment
 /// (nothing is inherited, B3).
@@ -36,8 +39,11 @@ pub(crate) enum End {
         stdout: Vec<u8>,
         stderr: Vec<u8>,
     },
-    /// Past the timeout (or a process still held the output open past it); the CLI was killed.
+    /// Past the timeout; the CLI was killed.
     TimedOut,
+    /// The CLI exited, but a process outside its group held its output open past [`DRAIN`]:
+    /// the engine's or the runtime's fault, never the build's (security review i3).
+    OutputHeld,
     /// More than `stdout_cap` bytes on stdout; the CLI was killed. `stdout` is the first
     /// `stdout_cap` bytes.
     Overflow { stdout: Vec<u8> },
@@ -56,63 +62,19 @@ pub(crate) trait Runner: Send + Sync + std::fmt::Debug {
     fn run(&self, call: &Call, stdin: Option<&[u8]>, bounds: Bounds, cancel: &AtomicBool) -> End;
 }
 
-/// Longest sleep of the polling loop.
+/// How often the CLI's exit, the cancel flag and the deadline are checked (the pipes are read
+/// by their own threads at full speed).
 const TICK: Duration = Duration::from_millis(20);
-/// How long the output may stay open after the CLI exited (a helper outside its process group
-/// holding a pipe); past it, or past the deadline, the run is [`End::TimedOut`].
-const DRAIN: Duration = Duration::from_secs(5);
+/// How long the output may stay open after the CLI exited; past it the run is
+/// [`End::OutputHeld`] and the reader threads are left to end when the pipe closes.
+pub(crate) const DRAIN: Duration = Duration::from_secs(5);
 
 /// The real [`Runner`]: the CLI in its own process group (so a Ctrl-C at the terminal reaches
-/// `arc` only), from `/`, with exactly the call's environment. One thread: the pipes are
-/// non-blocking and pumped by the polling loop, so nothing outlives the call.
+/// `arc` only), from `/`, with exactly the call's environment; stdout and stderr are read by
+/// threads (stdout up to its cap plus one byte, stderr through `read_tail`), stdin is written
+/// by a thread that then holds it open until the call returns.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct RealRunner;
-
-/// A non-blocking pipe being drained into `kept`.
-struct Pipe<R> {
-    pipe: Option<R>,
-    kept: Vec<u8>,
-}
-
-impl<R: Read> Pipe<R> {
-    /// Reads what is available. `cap`: stop at more than `cap` bytes (returns true, overflow);
-    /// `tail`: keep only the last `tail` bytes.
-    fn pump(&mut self, cap: Option<usize>, tail: usize) -> bool {
-        let mut buf = [0u8; 8192];
-        while let Some(pipe) = &mut self.pipe {
-            match pipe.read(&mut buf) {
-                Ok(0) => self.pipe = None,
-                Ok(n) => {
-                    self.kept.extend_from_slice(&buf[..n]);
-                    if let Some(cap) = cap
-                        && self.kept.len() > cap
-                    {
-                        self.kept.truncate(cap);
-                        return true;
-                    }
-                    if cap.is_none() && self.kept.len() > tail.saturating_mul(2) {
-                        self.kept.drain(..self.kept.len() - tail);
-                    }
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(_) => self.pipe = None,
-            }
-        }
-        false
-    }
-
-    fn tail(mut self, tail: usize) -> Vec<u8> {
-        let start = self.kept.len().saturating_sub(tail);
-        self.kept.split_off(start)
-    }
-}
-
-fn nonblocking<F: std::os::fd::AsFd>(f: F) -> std::io::Result<F> {
-    let flags = rustix::fs::fcntl_getfl(&f)?;
-    rustix::fs::fcntl_setfl(&f, flags | rustix::fs::OFlags::NONBLOCK)?;
-    Ok(f)
-}
 
 /// `call` as a command: its own process group, from `/`, exactly its environment, piped output
 /// and stdin piped when `piped_stdin`, else `/dev/null`.
@@ -133,6 +95,24 @@ fn command(call: &Call, piped_stdin: bool) -> Command {
     cmd
 }
 
+/// Reads at most `cap + 1` bytes of `r` on a thread (one more than `cap` is an overflow).
+fn read_prefix(r: impl Read + Send + 'static, cap: usize) -> JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let _ = r.take(cap as u64 + 1).read_to_end(&mut kept);
+        kept
+    })
+}
+
+/// The thread's result if it has finished, else `None` (never blocks).
+fn finished(h: &mut Option<JoinHandle<Vec<u8>>>) -> Option<Vec<u8>> {
+    if h.as_ref().is_some_and(JoinHandle::is_finished) {
+        h.take().and_then(|h| h.join().ok())
+    } else {
+        None
+    }
+}
+
 impl Runner for RealRunner {
     fn run(&self, call: &Call, stdin: Option<&[u8]>, bounds: Bounds, cancel: &AtomicBool) -> End {
         if cancel.load(Ordering::Relaxed) {
@@ -143,54 +123,33 @@ impl Runner for RealRunner {
             Err(e) => return End::Io(e),
         };
         let pid = rustix::process::Pid::from_child(&child);
-        let kill = |child: &mut std::process::Child| {
-            // Unreaped here, so the group id is still ours: anything left in the group goes too.
-            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-            let _ = child.kill();
-            child.wait()
-        };
-        let pipes = (
-            child.stdin.take().map(nonblocking).transpose(),
-            child.stdout.take().map(nonblocking).transpose(),
-            child.stderr.take().map(nonblocking).transpose(),
-        );
-        let (mut input, out, err) = match pipes {
-            (Ok(i), Ok(o), Ok(e)) => (i, o, e),
-            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
-                let _ = kill(&mut child);
-                return End::Io(e);
-            }
-        };
-        let (mut out, mut err) = (
-            Pipe {
-                pipe: out,
-                kept: Vec::new(),
-            },
-            Pipe {
-                pipe: err,
-                kept: Vec::new(),
-            },
-        );
-        let mut pending = stdin.unwrap_or_default();
+        // The writer holds stdin open until `_hold` is dropped at the end of this function.
+        let (_hold, release) = std::sync::mpsc::channel::<()>();
+        if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
+            let bytes = bytes.to_vec();
+            std::thread::spawn(move || {
+                let _ = pipe.write_all(&bytes);
+                let _ = release.recv();
+            });
+        }
+        let mut out = child
+            .stdout
+            .take()
+            .map(|r| read_prefix(r, bounds.stdout_cap));
+        let mut err = child.stderr.take().map(|r| read_tail(r, bounds.stderr_cap));
+        let (mut stdout, mut stderr) = (None, None);
         let start = Instant::now();
         let deadline = start.checked_add(bounds.timeout).unwrap_or(start);
         let mut drain_until: Option<Instant> = None;
         let stop = loop {
-            if let Some(pipe) = &mut input
-                && !pending.is_empty()
-            {
-                match pipe.write(pending) {
-                    Ok(n) => pending = &pending[n..],
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                    Err(_) => pending = &[],
-                }
-            }
-            if out.pump(Some(bounds.stdout_cap), 0) {
+            stdout = stdout.or_else(|| finished(&mut out));
+            stderr = stderr.or_else(|| finished(&mut err));
+            if let Some(bytes) = stdout.as_mut().filter(|b| b.len() > bounds.stdout_cap) {
+                bytes.truncate(bounds.stdout_cap);
                 break Some(End::Overflow {
-                    stdout: std::mem::take(&mut out.kept),
+                    stdout: std::mem::take(bytes),
                 });
             }
-            err.pump(None, bounds.stderr_cap);
             if drain_until.is_none() {
                 use rustix::process::{WaitId, WaitIdOptions, waitid};
                 let opts = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
@@ -202,27 +161,32 @@ impl Runner for RealRunner {
                     Err(e) => break Some(End::Io(e.into())),
                 }
             }
-            if drain_until.is_some() && out.pipe.is_none() && err.pipe.is_none() {
+            if drain_until.is_some() && out.is_none() && err.is_none() {
                 break None;
             }
             if cancel.load(Ordering::Relaxed) {
                 break Some(End::Cancelled);
             }
             let now = Instant::now();
-            if now >= deadline || drain_until.is_some_and(|d| now >= d) {
+            if drain_until.is_some_and(|d| now >= d) {
+                break Some(End::OutputHeld);
+            }
+            if now >= deadline {
                 break Some(End::TimedOut);
             }
             std::thread::sleep(TICK);
         };
-        drop(input);
-        let status = kill(&mut child);
+        // Unreaped until here, so the group id is still ours: anything left in the group goes.
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        let _ = child.kill();
+        let status = child.wait();
         match (stop, status) {
             (Some(end), _) => end,
             (None, Err(e)) => End::Io(e),
             (None, Ok(status)) => End::Exited {
                 code: status.code(),
-                stdout: out.kept,
-                stderr: err.tail(bounds.stderr_cap),
+                stdout: stdout.unwrap_or_default(),
+                stderr: stderr.unwrap_or_default(),
             },
         }
     }

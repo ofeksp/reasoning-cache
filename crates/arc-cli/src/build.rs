@@ -246,6 +246,11 @@ const REMOVED_HOST_BUILD_ENV: &str = "ARC_ALLOW_HOST_BUILD";
 pub(crate) type ContainerCheck<'a> =
     &'a dyn Fn(&FunctionBuildConfig, &ContainerJobs) -> Result<ContainerBuild, ContainerError>;
 
+/// Installs the signal handlers and returns the receiver of the first signal's name
+/// ([`watch_signals`] in `arc build`; a scripted channel in tests).
+pub(crate) type Signals<'a> =
+    &'a dyn Fn() -> io::Result<tokio::sync::oneshot::Receiver<&'static str>>;
+
 /// Polls for the first signal: `Some(name)` once it arrived (consumed), else `None`.
 pub(crate) type SignalPoll<'a> = &'a (dyn Fn() -> Option<&'static str> + Sync);
 
@@ -424,9 +429,10 @@ pub(crate) fn run(
     args: &BuildArgs,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<(), RunError> {
-    run_with_key(args, lookup, &user_key, &|config, jobs| {
+    let check = |config: &FunctionBuildConfig, jobs: &ContainerJobs| {
         ContainerBuild::check(lookup, config, jobs)
-    })
+    };
+    run_with_key(args, lookup, &user_key, &check, &watch_signals)
 }
 
 /// The per-user store key (`StoreKey::user`).
@@ -434,13 +440,14 @@ fn user_key() -> Result<StoreKey, String> {
     StoreKey::user().map_err(|e| format!("store key: {}", safe(&e)))
 }
 
-/// [`run`] with the key step and the container check injected (tests use a key in a temp
-/// directory, never the user's, and a fake engine).
+/// [`run`] with the key step, the container check and the signal source injected (tests use a
+/// key in a temp directory, never the user's, a fake engine and a scripted first signal).
 pub(crate) fn run_with_key(
     args: &BuildArgs,
     lookup: &dyn Fn(&str) -> Option<String>,
     key: &dyn Fn() -> Result<StoreKey, String>,
     containers: ContainerCheck<'_>,
+    signals: Signals<'_>,
 ) -> Result<(), RunError> {
     let inputs = Inputs::read(args)?;
     let store_dir = match &args.store {
@@ -453,9 +460,8 @@ pub(crate) fn run_with_key(
     };
     check_store_path(&store_dir)?;
     // Installed before the container checks, so a Ctrl-C during the probe removes it (C4).
-    let first_signal = std::sync::Mutex::new(
-        watch_signals().map_err(|e| format!("signal handlers: {}", safe(&e)))?,
-    );
+    let first_signal =
+        std::sync::Mutex::new(signals().map_err(|e| format!("signal handlers: {}", safe(&e)))?);
     let poll = || {
         let mut rx = first_signal
             .lock()

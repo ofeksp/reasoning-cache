@@ -38,8 +38,8 @@ use crate::HostError;
 use crate::function_build::{ARC_GUEST_WORKSPACE, FunctionBuildConfig, TEMPLATE_FILES};
 use crate::guest_build::PINNED_TOOLCHAIN;
 use discovery::{
-    Kind, RUNTIME_DIRS, Runtime, client_env, find_runtime, image_format, parse_image, parse_info,
-    short_call,
+    Kind, RUNTIME_DIRS, Runtime, call_result, client_env, find_runtime, image_format, parse_image,
+    parse_info, short_call,
 };
 use runner::{Bounds, Call, End, RealRunner, Runner};
 
@@ -169,8 +169,16 @@ pub enum ContainerError {
         need: u64,
     },
     /// The probe container could not be confirmed removed (C2).
-    #[error("removing the probe container {0} was not confirmed: it may still be running")]
-    Unconfirmed(String),
+    #[error(
+        "removing the probe container {job} was not confirmed (it may still be running); the \
+         probe itself: {cause}"
+    )]
+    Unconfirmed {
+        /// The probe's job identity.
+        job: String,
+        /// How the probe run itself ended.
+        cause: String,
+    },
     /// [`ContainerJobs::stop_all`] ran (an interrupt): no container starts any more.
     #[error("interrupted: no container is started any more")]
     Interrupted,
@@ -423,7 +431,8 @@ impl ContainerBuild {
         jobs: &ContainerJobs,
     ) -> Result<Self, ContainerError> {
         let dirs: Vec<&Path> = RUNTIME_DIRS.iter().map(Path::new).collect();
-        let runtime = find_runtime(lookup(RUNTIME_VAR).as_deref(), &dirs, Path::new("/"))?;
+        let root = Path::new("/");
+        let runtime = find_runtime(lookup(RUNTIME_VAR).as_deref(), &dirs, &dirs, root)?;
         Self::check_with(Box::new(RealRunner), runtime, lookup, config, jobs)
     }
 
@@ -501,32 +510,23 @@ impl ContainerBuild {
         let call = self.run_call(&job.name, limits, &["probe", &as_kib]);
         let end = self.inner.runner.run(&call, Some(&[]), PROBE, &job.cancel);
         let removed = self.remove(&job.name);
-        let report = match end {
-            End::Exited {
-                code: Some(0),
-                stdout,
-                ..
-            } => Ok(String::from_utf8_lossy(&stdout).into_owned()),
-            End::Exited { code, stderr, .. } => Err(ContainerError::Engine(format!(
-                "probe run exited {code:?}: {}",
-                tail(&stderr)
-            ))),
-            End::Cancelled => Err(ContainerError::Interrupted),
-            End::TimedOut => Err(ContainerError::Engine(
-                "probe run: no answer in time".to_owned(),
-            )),
-            End::Overflow { .. } => Err(ContainerError::Engine(
-                "probe run: output over its cap".to_owned(),
-            )),
-            End::Io(e) => Err(ContainerError::Engine(format!(
-                "probe run could not start: {e}"
-            ))),
-        };
+        let report = call_result(end, "probe run", PROBE.timeout);
         if !removed {
             self.inner.jobs.unconfirmed(&job.name);
-            return Err(ContainerError::Unconfirmed(job.name.clone()));
+            let cause = report
+                .as_ref()
+                .map_or_else(|f| f.why.clone(), |_| "finished".to_owned());
+            return Err(ContainerError::Unconfirmed {
+                job: job.name.clone(),
+                cause,
+            });
         }
-        report::check_probe(&report?, limits, self.inner.cpus).map_err(ContainerError::Isolation)
+        let report = match report {
+            Ok(stdout) => String::from_utf8_lossy(&stdout).into_owned(),
+            Err(f) if f.cancelled => return Err(ContainerError::Interrupted),
+            Err(f) => return Err(f.into()),
+        };
+        report::check_probe(&report, limits, self.inner.cpus).map_err(ContainerError::Isolation)
     }
 
     /// The runtime call that starts a container as job `job` running `entry.sh <command>`
@@ -592,23 +592,21 @@ impl ContainerBuild {
         }
     }
 
-    /// Kills and removes job `job` by its identity (C1); whether that is confirmed.
+    /// Kills and removes job `job` by its identity (C1); whether that is confirmed (exit 0, or
+    /// the engine says the container is already gone).
     fn remove(&self, job: &str) -> bool {
         let call = self.call(vec!["rm".into(), "--force".into(), job.into()]);
         let bounds = Bounds {
             timeout: GRACE,
             ..CALL
         };
-        match self
+        let end = self
             .inner
             .runner
-            .run(&call, None, bounds, &AtomicBool::new(false))
-        {
-            End::Exited { code: Some(0), .. } => true,
-            End::Exited { stderr, .. } => String::from_utf8_lossy(&stderr)
-                .to_ascii_lowercase()
-                .contains("no such container"),
-            _ => false,
+            .run(&call, None, bounds, &AtomicBool::new(false));
+        match call_result(end, "rm", GRACE) {
+            Ok(_) => true,
+            Err(f) => f.exited && f.why.to_ascii_lowercase().contains("no such container"),
         }
     }
 
@@ -650,11 +648,8 @@ impl ContainerBuild {
                 problem: "the limits differ from those ContainerBuild::check verified",
             });
         }
-        let job = self
-            .inner
-            .jobs
-            .start()
-            .map_err(|e| HostError::ContainerEngine(e.to_string()))?;
+        let job =
+            (self.inner.jobs.start()).map_err(|e| HostError::ContainerEngine(e.to_string()))?;
         let (max_source, as_kib) = (max_source.to_string(), limits.as_kib().to_string());
         let call = self.run_call(&job.name, &limits, &["build", &max_source, &as_kib]);
         let mut frame = format!("ARC-SOURCE {}\n", source.len()).into_bytes();
@@ -669,39 +664,42 @@ impl ContainerBuild {
             .inner
             .runner
             .run(&call, Some(&frame), bounds, &job.cancel);
+        let engine = |what: &str| Err(HostError::ContainerEngine(what.to_owned()));
         let (result, cause) = match end {
             End::Exited {
                 code,
                 stdout,
                 stderr,
-            } => (
-                self.classify(&job.name, code, &stdout, &stderr, &limits),
-                "finished",
-            ),
-            End::TimedOut => (
-                Err(HostError::BuildTimeout {
-                    after: limits.timeout,
-                    group_killed: true,
-                }),
-                "timed out",
+            } => {
+                let oom = || self.engine_oom(&job.name);
+                (
+                    report::classify(code, &stdout, &stderr, &limits, oom),
+                    "finished",
+                )
+            }
+            End::TimedOut => {
+                let after = limits.timeout;
+                (
+                    Err(HostError::BuildTimeout {
+                        after,
+                        group_killed: true,
+                    }),
+                    "timed out",
+                )
+            }
+            End::OutputHeld => (
+                engine("the runtime exited, but something held its output open"),
+                "output held open",
             ),
             End::Overflow { stdout } => (
                 Err(report::overflow(&stdout, &limits)),
                 "output over its cap",
             ),
-            End::Cancelled => (
-                Err(HostError::ContainerEngine(
-                    "the build was interrupted".to_owned(),
-                )),
-                "interrupted",
-            ),
-            End::Io(source) => (
-                Err(HostError::Io {
-                    path: self.inner.runtime.path.clone(),
-                    source,
-                }),
-                "the runtime failed",
-            ),
+            End::Cancelled => (engine("the build was interrupted"), "interrupted"),
+            End::Io(source) => {
+                let path = self.inner.runtime.path.clone();
+                (Err(HostError::Io { path, source }), "the runtime failed")
+            }
         };
         if !self.remove(&job.name) {
             self.inner.jobs.unconfirmed(&job.name);
@@ -711,36 +709,5 @@ impl ContainerBuild {
             });
         }
         result
-    }
-
-    /// The outcome of a build whose runtime CLI exited (B6 to B8): an OOM kill (in the reply,
-    /// or the engine's state when the reply has no count or none came) wins; then the reply.
-    fn classify(
-        &self,
-        job: &str,
-        code: Option<i32>,
-        stdout: &[u8],
-        stderr: &[u8],
-        limits: &Limits,
-    ) -> Result<Vec<u8>, HostError> {
-        let reply = report::parse_reply(code, stdout, stderr, limits);
-        let oom = match &reply {
-            Ok(r) if r.oom.is_some() => r.oom.map(|n| n > 0),
-            _ => self.engine_oom(job),
-        };
-        if oom == Some(true) {
-            return Err(HostError::ContainerOutOfMemory {
-                limit: limits.memory,
-            });
-        }
-        let reply = reply?;
-        if oom.is_none() {
-            return Err(report::engine(
-                "the OOM state of the build is unknown",
-                code,
-                stderr,
-            ));
-        }
-        report::outcome(&reply, stderr, limits)
     }
 }
