@@ -37,8 +37,8 @@ pub(super) const GEMMA_LIKE: &str = r#"{
   "model": {"type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": null,
     "end_of_word_suffix": null, "fuse_unk": false, "byte_fallback": false, "ignore_merges": false,
     "vocab": {"a": 0, "b": 1, "ab": 2, "<bos>": 3, "<eos>": 4, "<": 5, "e": 6, "o": 7, "s": 8, ">": 9,
-              "<pad>": 10, "é": 12, "<start_of_turn>": 13, "<unused>": 14},
-    "merges": [["a", "b"]]}
+              "<pad>": 10, ">a": 11, "é": 12, "<start_of_turn>": 13, "<unused>": 14},
+    "merges": [["a", "b"], [">", "a"]]}
 }"#;
 
 /// Architecture of the tiny model. The values differ from each other on purpose (query scale
