@@ -814,7 +814,7 @@ fn stored_request(v: &Value) -> MessagesRequest {
             .as_array()
             .map(|s| s.iter().map(|b| SystemBlock::text(text(b))).collect()),
         thinking: Some(Thinking::Adaptive { display }),
-        output_config: Some(OutputConfig { effort }),
+        output_config: Some(OutputConfig::effort(effort)),
         cache_control: None,
         fallbacks: v["fallbacks"].as_array().map(|f| {
             f.iter()
@@ -953,4 +953,142 @@ fn models_are_looked_up_before_the_bytes_are_counted() {
         t.bound(&req, || json_len(&req)).unwrap(),
         t.max_cost(&req).unwrap()
     );
+}
+
+// M5/03 (D61 d): the structured-output allowance in the max-cost estimate.
+
+/// Opus at exactly 1 and Haiku at exactly 3 micro-dollars per prompt token, nothing per
+/// output token, no server-default multiplier: `max_cost` in micro-dollars is then the
+/// prompt-token bound times each model's rate, summed over the chain.
+fn unit_table(structured: Option<&str>) -> String {
+    let tier = |m: &str, rate: &str| {
+        format!(
+            "[[models.\"{m}\".tiers]]\nmax_prompt_tokens = \"inf\"\ninput = {rate}\noutput = 0\n\
+             cache_read = 0\ncache_write_5m = 0\ncache_write_1h = 0\n"
+        )
+    };
+    let head = structured.map_or_else(String::new, |n| format!("structured_output_tokens = {n}\n"));
+    format!(
+        "{head}[modifiers]\nserver_default_bound = 1.0\n{}{}",
+        tier(OPUS, "1.0"),
+        tier(HAIKU, "3.0")
+    )
+}
+
+fn structured(fallbacks: &[&str], schema: &crate::SchemaValue) -> MessagesRequest {
+    let mut cfg = RoleConfig::default_for(Role::Judge);
+    cfg.fallbacks = fallbacks.iter().map(|m| (*m).to_owned()).collect();
+    cfg.structured_request(
+        vec![],
+        vec![Message::user("judge this")],
+        &crate::JsonSchema::checked(schema).unwrap(),
+    )
+    .unwrap()
+}
+
+fn small_schema() -> crate::SchemaValue {
+    crate::SchemaValue::object([("pass", crate::SchemaValue::boolean())])
+}
+
+fn large_schema() -> crate::SchemaValue {
+    use crate::SchemaValue;
+    SchemaValue::object([
+        ("pass", SchemaValue::boolean()),
+        ("critiques", SchemaValue::array(SchemaValue::string())),
+    ])
+}
+
+#[test]
+fn max_cost_adds_structured_output_tokens() {
+    let t = PriceTable::from_toml_str(&unit_table(None)).unwrap();
+    assert_eq!(t.structured_output_tokens(), 4096, "default");
+    let (small, large) = (
+        structured(&[], &small_schema()),
+        structured(&[], &large_schema()),
+    );
+    let bytes = |r: &MessagesRequest| json_len(r).unwrap();
+    // The formatted request's own bytes (schema included) plus the allowance.
+    assert_eq!(t.max_cost(&small).unwrap().0, bytes(&small) + 4096);
+    assert_eq!(t.max_cost(&large).unwrap().0, bytes(&large) + 4096);
+    // Two schemas of different size differ by their byte difference.
+    assert!(bytes(&large) > bytes(&small));
+    assert_eq!(
+        t.max_cost(&large).unwrap().0 - t.max_cost(&small).unwrap().0,
+        bytes(&large) - bytes(&small)
+    );
+    // Once per model in the fallback chain, each at its own dearest prompt rate.
+    let chain = structured(&[HAIKU], &small_schema());
+    let per_model = bytes(&chain) + 4096;
+    assert_eq!(t.max_cost(&chain).unwrap().0, per_model + 3 * per_model);
+    assert_eq!(
+        t.max_cost_counted(&chain).1.unwrap(),
+        t.max_cost(&chain).unwrap()
+    );
+    // The configured value is used.
+    let t = PriceTable::from_toml_str(&unit_table(Some("10"))).unwrap();
+    assert_eq!(t.max_cost(&small).unwrap().0, bytes(&small) + 10);
+    // On the bundled table: priced at Opus's dearest prompt rate ($8/MTok, 1h cache write)
+    // times the server-default bound 1.1, each estimate rounded up once.
+    let bundled = committed();
+    assert_eq!(bundled.structured_output_tokens(), 4096);
+    let mut plain = small.clone();
+    plain.output_config = Some(crate::wire::OutputConfig::effort(crate::wire::Effort::High));
+    let delta = bundled.max_cost(&small).unwrap().0 - bundled.max_cost(&plain).unwrap().0;
+    let extra = bytes(&small) - bytes(&plain) + 4096;
+    let at_dearest = |tokens: u64| (tokens * 88).div_ceil(10);
+    assert!(
+        (at_dearest(extra) - 1..=at_dearest(extra) + 1).contains(&delta),
+        "{delta} vs {}",
+        at_dearest(extra)
+    );
+}
+
+#[test]
+fn max_cost_without_format_unchanged() {
+    let t = PriceTable::from_toml_str(&unit_table(Some("777"))).unwrap();
+    let plain = RoleConfig::default_for(Role::Judge)
+        .request(vec![], vec![Message::user("judge this")])
+        .unwrap();
+    assert_eq!(plain.format(), None);
+    assert_eq!(t.max_cost(&plain).unwrap().0, json_len(&plain).unwrap());
+    let mut cfg = RoleConfig::default_for(Role::Judge);
+    cfg.fallbacks = vec![HAIKU.to_owned()];
+    let chain = cfg
+        .request(vec![], vec![Message::user("judge this")])
+        .unwrap();
+    assert_eq!(t.max_cost(&chain).unwrap().0, 4 * json_len(&chain).unwrap());
+}
+
+#[test]
+fn structured_output_tokens_setting_is_validated() {
+    for ok in ["1", "4096", "1000000", "1_000"] {
+        let t = PriceTable::from_toml_str(&unit_table(Some(ok))).unwrap();
+        assert_eq!(
+            t.structured_output_tokens(),
+            ok.replace('_', "").parse::<u64>().unwrap()
+        );
+    }
+    for bad in ["0", "1000001", "9223372036854775807"] {
+        let err = PriceTable::from_toml_str(&unit_table(Some(bad))).unwrap_err();
+        assert!(
+            matches!(&err, PricingError::Invalid { reason, .. } if reason.contains("structured_output_tokens")),
+            "{bad}: {err:?}"
+        );
+    }
+    for malformed in [
+        "-1",
+        "4096.5",
+        "\"4096\"",
+        "inf",
+        "true",
+        "18446744073709551616",
+    ] {
+        let err = PriceTable::from_toml_str(&unit_table(Some(malformed))).unwrap_err();
+        assert!(
+            matches!(err, PricingError::Parse { .. }),
+            "{malformed}: {err:?}"
+        );
+    }
+    // The committed file sets it explicitly.
+    assert!(COMMITTED.contains("\nstructured_output_tokens = 4096\n"));
 }

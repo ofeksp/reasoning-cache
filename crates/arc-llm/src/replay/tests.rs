@@ -1570,3 +1570,98 @@ fn rebuilt_view_per_level() {
     let body = split_in_two_text_blocks(&format!(r#"{{"k":[{one},{two}]}}"#));
     assert_split_refused("by level", &body, &split_key());
 }
+
+// M5/03 (D61): structured outputs.
+use crate::{JsonSchema, SchemaValue};
+
+/// A format changes the key, and so do a different schema and the same properties in another
+/// order (the order reaches the canonical key through `required`, which the schema check
+/// binds to property order). A request without a format keeps its key: the committed S
+/// fixture's file name is still its key, and it still replays.
+#[test]
+fn key_depends_on_format() {
+    let cfg = RoleConfig::default_for(Role::Judge);
+    let msgs = || vec![Message::user("judge")];
+    let pass = || ("pass", SchemaValue::boolean());
+    let critiques = || ("critiques", SchemaValue::array(SchemaValue::string()));
+    let structured = |schema: SchemaValue| {
+        cfg.structured_request(vec![], msgs(), &JsonSchema::new(schema).unwrap())
+            .unwrap()
+    };
+    let plain = cfg.request(vec![], msgs()).unwrap();
+    let a = structured(SchemaValue::object([pass(), critiques()]));
+    let other = structured(SchemaValue::object([pass()]));
+    let reordered = structured(SchemaValue::object([critiques(), pass()]));
+    let keys: Vec<String> = [&plain, &a, &other, &reordered]
+        .iter()
+        .map(|r| request_key(r).unwrap())
+        .collect();
+    let distinct: BTreeSet<_> = keys.iter().collect();
+    assert_eq!(distinct.len(), 4, "{keys:?}");
+    // Building the same schema again gives the same key.
+    let again = structured(SchemaValue::object([pass(), critiques()]));
+    assert_eq!(request_key(&again).unwrap(), keys[1]);
+
+    // A recorded structured fixture replays for its own request, and the reordered request
+    // misses it.
+    let dir = crate::test_util::private_tempdir();
+    write_fixture(dir.path(), &keys[1], &fixture(&a, 200, ok_body("{}")));
+    let replay = ReplayTransport::new(dir.path());
+    assert_eq!(block_on(replay.send(&a)).unwrap().body, ok_body("{}"));
+    assert!(matches!(
+        block_on(replay.send(&reordered)),
+        Err(TransportError::ReplayMiss { .. })
+    ));
+
+    // Unformatted keys are unchanged: the committed fixture is found under its file name.
+    let s = RoleConfig::default_for(Role::Source)
+        .request(
+            vec![SystemBlock::text("You are a careful problem solver.")],
+            vec![Message::user("What is 17 * 23? End with 'Answer: <n>'.")],
+        )
+        .unwrap();
+    assert_eq!(
+        request_key(&s).unwrap(),
+        "666781037d84916d99620daa06d72c3690b94253cea493a7a65c6c35feb09daa"
+    );
+    assert!(block_on(ReplayTransport::new(FIXTURES).send(&s)).is_ok());
+    assert_eq!(request_key(&t_request("hi")).unwrap(), GOLDEN_KEY);
+}
+
+/// D61 h (review round 1): schemas that differ only in `$defs` member order, or in keyword
+/// order inside one node, mean the same thing, and they share a replay key (and a fixture).
+/// Property order, which steers what the model writes, still changes the key.
+#[test]
+fn semantically_identical_schemas_share_a_key() {
+    let cfg = RoleConfig::default_for(Role::Judge);
+    let key = |text: &str| {
+        let schema = JsonSchema::parse(text).unwrap();
+        let req = cfg
+            .structured_request(vec![], vec![Message::user("q")], &schema)
+            .unwrap();
+        (
+            serde_json::to_string(&req).unwrap(),
+            request_key(&req).unwrap(),
+        )
+    };
+    let root = r##""type":"object","properties":{"a":{"$ref":"#/$defs/x"},"b":{"$ref":"#/$defs/y"}},"required":["a","b"],"additionalProperties":false"##;
+    let (bytes_xy, key_xy) = key(&format!(
+        r#"{{{root},"$defs":{{"x":{{"type":"string"}},"y":{{"type":"number"}}}}}}"#
+    ));
+    let (bytes_yx, key_yx) = key(&format!(
+        r#"{{{root},"$defs":{{"y":{{"type":"number"}},"x":{{"type":"string"}}}}}}"#
+    ));
+    assert_ne!(bytes_xy, bytes_yx);
+    assert_eq!(key_xy, key_yx, "$defs order is not part of the key");
+    let (_, keyword_order) = key(
+        r##"{"additionalProperties":false,"required":["a","b"],"type":"object","properties":{"a":{"$ref":"#/$defs/x"},"b":{"$ref":"#/$defs/y"}},"$defs":{"x":{"type":"string"},"y":{"type":"number"}}}"##,
+    );
+    assert_eq!(
+        keyword_order, key_xy,
+        "keyword order is not part of the key"
+    );
+    let (_, property_order) = key(
+        r##"{"type":"object","properties":{"b":{"$ref":"#/$defs/y"},"a":{"$ref":"#/$defs/x"}},"required":["b","a"],"additionalProperties":false,"$defs":{"x":{"type":"string"},"y":{"type":"number"}}}"##,
+    );
+    assert_ne!(property_order, key_xy, "property order is part of the key");
+}

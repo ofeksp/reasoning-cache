@@ -6,7 +6,7 @@ use crate::http::tests::{dead_port, raw_server};
 use crate::pricing::{MicroUsd, PriceTable};
 use crate::test_util::{Fixed, kinds, lines};
 use crate::transport::{SendFuture, sealed};
-use crate::wire::{ContentBlock, InputBlock, Message, MessageRole};
+use crate::wire::{ContentBlock, FallbackEntry, InputBlock, Message, MessageRole};
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, VecDeque};
@@ -2556,4 +2556,152 @@ async fn key_free_model_keeps_its_case_in_the_ledger() {
     let (client, _) = live(&server.uri(), roomy(&path));
     let _ = client.complete(Role::Target, req(Role::Target)).await;
     assert_eq!(lines(&path)[1]["model"], json!(model));
+}
+
+// M5/03 (D61 c): structured requests and the supported-model set.
+
+fn verdict_schema() -> crate::SchemaValue {
+    use crate::SchemaValue;
+    SchemaValue::object([
+        ("pass", SchemaValue::boolean()),
+        ("critiques", SchemaValue::array(SchemaValue::string())),
+    ])
+}
+
+fn unsupported(err: &ConfigError) -> &str {
+    match err {
+        ConfigError::StructuredOutputUnsupported { model } => model,
+        other => panic!("expected StructuredOutputUnsupported, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn structured_request_refused_for_unsupported_model_and_fallback() {
+    let schema = crate::JsonSchema::new(verdict_schema()).unwrap();
+    let msgs = || vec![Message::user("judge this")];
+
+    // At build time: an unsupported primary model, then an unsupported fallback.
+    let mut cfg = RoleConfig::default_for(Role::Judge);
+    cfg.model = "claude-sonnet-5".into();
+    let err = cfg.structured_request(vec![], msgs(), &schema).unwrap_err();
+    assert_eq!(unsupported(&err), "claude-sonnet-5");
+    assert!(err.to_string().contains("claude-sonnet-5"), "{err}");
+    let mut cfg = RoleConfig::default_for(Role::Judge);
+    cfg.fallbacks = vec![HAIKU.into(), "claude-opus-5".into()];
+    let err = cfg.structured_request(vec![], msgs(), &schema).unwrap_err();
+    assert_eq!(unsupported(&err), "claude-opus-5");
+
+    // At send time, for a structured request changed after it was built: refused before
+    // any reservation or transport call, on a paid client.
+    let (_d, path) = ledger();
+    let fake = Arc::new(FakeTransport::paid_for_test());
+    fake.push_raw(ok_body(OPUS).to_string());
+    let client = LlmClient::guarded(RoleConfigs::defaults(), fake.clone(), roomy(&path));
+    let good = RoleConfig::default_for(Role::Judge)
+        .structured_request(vec![], msgs(), &schema)
+        .unwrap();
+    let mut bad_model = good.clone();
+    bad_model.model = "claude-sonnet-5".into();
+    let mut bad_fallback = good.clone();
+    bad_fallback.fallbacks = Some(vec![FallbackEntry {
+        model: "claude-opus-5".into(),
+    }]);
+    for (r, model) in [
+        (bad_model, "claude-sonnet-5"),
+        (bad_fallback, "claude-opus-5"),
+    ] {
+        let err = client.complete(Role::Judge, r).await.unwrap_err();
+        let LlmError::Config(e) = &err else {
+            panic!("{err:?}");
+        };
+        assert_eq!(unsupported(e), model);
+    }
+    assert_eq!(fake.calls(), 0, "nothing sent");
+    assert_eq!(kinds(&path), [""; 0], "nothing reserved");
+    // Not a run stop: the supported request still goes through.
+    client.complete(Role::Judge, good).await.unwrap();
+    assert_eq!(fake.calls(), 1);
+    assert_eq!(kinds(&path), ["reserve", "settle"]);
+
+    // Free clients refuse it too, before sending.
+    let free = Arc::new(FakeTransport::new());
+    let client = LlmClient::fake(RoleConfigs::defaults(), free.clone());
+    let mut r = RoleConfig::default_for(Role::Target)
+        .structured_request(vec![], msgs(), &schema)
+        .unwrap();
+    r.model = "claude-haiku-5".into();
+    let err = client.complete(Role::Target, r).await.unwrap_err();
+    assert!(matches!(err, LlmError::Config(_)), "{err:?}");
+    assert_eq!(free.calls(), 0);
+    // An unstructured request on that model is not this check's business.
+    let mut plain = req(Role::Target);
+    plain.model = "claude-haiku-5".into();
+    free.push_raw(ok_body("claude-haiku-5").to_string());
+    client.complete(Role::Target, plain).await.unwrap();
+}
+
+#[tokio::test]
+async fn structured_requests_pass_on_opus_and_haiku_for_every_role() {
+    let schema = crate::JsonSchema::new(verdict_schema()).unwrap();
+    let (_d, path) = ledger();
+    let fake = Arc::new(FakeTransport::paid_for_test());
+    let client = LlmClient::guarded(RoleConfigs::defaults(), fake.clone(), roomy(&path));
+    let mut sent = 0;
+    for role in Role::ALL {
+        for model in [OPUS, HAIKU] {
+            // Haiku for every role is the `live-lite` shape.
+            let mut cfg = RoleConfig::default_for(role);
+            cfg.model = model.into();
+            let r = cfg
+                .structured_request(vec![], vec![Message::user("q")], &schema)
+                .unwrap();
+            assert!(r.format().is_some());
+            fake.push_raw(ok_body(model).to_string());
+            client.complete(role, r).await.unwrap();
+            sent += 1;
+        }
+    }
+    // Opus with a Haiku fallback is a supported chain.
+    let mut cfg = RoleConfig::default_for(Role::Builder);
+    cfg.fallbacks = vec![HAIKU.into()];
+    let r = cfg
+        .structured_request(vec![], vec![Message::user("q")], &schema)
+        .unwrap();
+    fake.push_raw(ok_body(OPUS).to_string());
+    client.complete(Role::Builder, r).await.unwrap();
+    assert_eq!(fake.calls(), sent + 1);
+}
+
+/// Review round 1 (PR #151): a model or fallback string that contains the live key does not
+/// carry it into `StructuredOutputUnsupported` (D50 d), and nothing is sent.
+#[tokio::test]
+async fn structured_model_error_redacts_key() {
+    let (_d, path) = ledger();
+    let server = server_answering(ResponseTemplate::new(200).set_body_json(ok_body(OPUS))).await;
+    let (client, _) = live(&server.uri(), roomy(&path));
+    let schema = crate::JsonSchema::new(verdict_schema()).unwrap();
+    let good = RoleConfig::default_for(Role::Judge)
+        .structured_request(vec![], vec![Message::user("q")], &schema)
+        .unwrap();
+    let mut in_model = good.clone();
+    in_model.model = format!("model-{SENTINEL}\"-x");
+    let mut in_fallback = good;
+    in_fallback.fallbacks = Some(vec![FallbackEntry {
+        model: format!("fb-{SENTINEL}"),
+    }]);
+    for r in [in_model, in_fallback] {
+        let err = client.complete(Role::Judge, r).await.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                LlmError::Config(ConfigError::StructuredOutputUnsupported { .. })
+            ),
+            "{err:?}"
+        );
+        assert_no_key(&err.to_string(), "Display");
+        assert_no_key(&format!("{err:?}"), "Debug");
+        assert!(err.to_string().contains(REDACTED), "{err}");
+    }
+    assert!(received(&server).await.is_empty(), "nothing sent");
+    assert_eq!(kinds(&path), [""; 0], "nothing reserved");
 }
