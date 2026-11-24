@@ -6,8 +6,8 @@ use std::sync::Arc;
 use arc_llm::wire::{ContentBlock, InputBlock, Message, MessageRole, StopReason, SystemBlock};
 use arc_llm::{LlmClient, Role};
 use serde::Serialize;
-use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde::de::{DeserializeOwned, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Number, Value, json};
 
 use crate::artifacts::{
     Analysis, Decomposition, Isolation, Parameters, Plan, PlanReply, ToolDescription,
@@ -292,15 +292,16 @@ impl<'a> Asker<'a> {
     }
 
     /// The same, with the top-level field `key` of every reply exempt from the positional
-    /// check (its value is free JSON: T's `parameters`, D44 f).
+    /// check (its value is free JSON: T's `parameters`, D44 f; Phase 5's `test_inputs`,
+    /// D57 a).
     pub(crate) fn with_free_field(mut self, key: &'static str) -> Self {
         self.free = Some(key);
         self
     }
 
     /// Ask, then parse and validate the reply; re-ask with the reply and its problems at most
-    /// `max_format_retries` times. `check` turns the parsed reply into the result, or its
-    /// problems ([`checked`]). Client errors, truncation, oversized replies and build-budget
+    /// `max_format_retries` times (the problems in the re-ask's data section, D57 c). `check`
+    /// turns the parsed reply into the result, or its problems ([`checked`]). Client errors, truncation, oversized replies and build-budget
     /// refusals end the loop at once. Every reply is charged to the budget before it is
     /// inspected; a client error, or a dropped future, charges the call's full estimate (D43 c).
     pub(crate) async fn ask<R: DeserializeOwned, T>(
@@ -359,10 +360,9 @@ impl<'a> Asker<'a> {
                 role: MessageRole::Assistant,
                 content,
             });
-            let listed = format!("- {}\n", problems.join("\n- "));
             messages.push(Message {
                 role: MessageRole::User,
-                content: vec![text_block(prompts::reask(&listed))],
+                content: vec![text_block(prompts::reask(&problems))],
             });
         }
     }
@@ -398,32 +398,41 @@ fn text_block(text: String) -> InputBlock {
     }
 }
 
-/// Room kept for the "… and N more problems" line (at most 41 bytes, plus "- " and a newline).
+/// Bytes of the re-ask's data object around its problems: `{"problems":[` and `]}` (D57 c).
+const LIST_FRAME_BYTES: usize = r#"{"problems":[]}"#.len();
+
+/// Room kept for the "… and N more problems" element: at most 42 bytes of text (a 20-digit
+/// count), its two quotes and a comma.
 const MORE_LINE_BYTES: usize = 48;
 
-/// Bytes `p` takes as a listed line ("- ", the text, a newline).
-fn listed_len(p: &str) -> usize {
-    p.len() + 3
+/// Bytes `p` takes as an element of the re-ask's list as sent: its escaped JSON string
+/// ([`prompts::sent_text_len`]), its two quotes and one comma.
+fn sent_item_len(p: &str) -> usize {
+    prompts::sent_text_len(p).saturating_add(3)
 }
 
-/// At most [`MAX_PROBLEMS`] problems, at most `cap` bytes as listed (each line counted with
-/// its "- " and newline). When something is cut, the kept problems fit in
-/// `cap - MORE_LINE_BYTES` and one line counts the rest, so the whole list still fits in
-/// `cap` for any `cap >= MORE_LINE_BYTES`.
+/// At most [`MAX_PROBLEMS`] problems, at most `cap` bytes as sent: the re-ask's data object
+/// `{"problems": [...]}` with every `<` escaped (D37, D57 c). When something is cut, the kept
+/// problems fit in `cap - LIST_FRAME_BYTES - MORE_LINE_BYTES` and one line counts the rest, so
+/// the whole list still fits in `cap` for any `cap >= MIN_REPLY_BYTES` (D57 d). A problem
+/// larger than the room left is dropped and counted, not cut.
 fn summarize(problems: Vec<String>, cap: usize) -> Vec<String> {
     let total = problems.len();
-    let all: usize = problems.iter().map(|p| listed_len(p)).sum();
+    let items = problems.iter().map(|p| sent_item_len(p));
+    // The last element has no comma.
+    let all = items.fold(LIST_FRAME_BYTES, usize::saturating_add) - usize::from(total > 0);
     if total <= MAX_PROBLEMS && all <= cap {
         return problems;
     }
-    let budget = cap.saturating_sub(MORE_LINE_BYTES);
+    let budget = cap.saturating_sub(LIST_FRAME_BYTES + MORE_LINE_BYTES);
     let mut kept = Vec::new();
     let mut bytes = 0;
     for p in problems.into_iter().take(MAX_PROBLEMS) {
-        if bytes + listed_len(&p) > budget {
+        let len = sent_item_len(&p);
+        if bytes + len > budget {
             break;
         }
-        bytes += listed_len(&p);
+        bytes += len;
         kept.push(p);
     }
     kept.push(format!("… and {} more problems", total - kept.len()));
@@ -442,13 +451,22 @@ const MORE_THAN_ONE: &str =
 /// fields and wrong types. "JSON next to the block" is any `{` followed by `"` or `}`, or `[`
 /// followed by `"`, `{`, `[` or `]`, in the prose around the block: prose that happens to
 /// look like that (e.g. "an empty {} object") is a false rejection, which costs a re-ask but
-/// never accepts a wrong artifact (accepted in review, D37). The top-level field `free`, if
-/// any, is not checked for positional structs (free JSON, D44 f).
+/// never accepts a wrong artifact (accepted in review, D37). Then, in this order (D57 b): a
+/// member name repeated in any object of the artifact (compared after unescaping; the first
+/// repeat in document order is named); the positional check, which skips the top-level field
+/// `free`, if any (free JSON: T's `parameters`, D44 f; Phase 5's `test_inputs`, D57 a); typed
+/// deserialisation.
 pub(crate) fn parse_artifact<R: DeserializeOwned>(
     text: &str,
     free: Option<&str>,
 ) -> Result<R, String> {
-    let value = extract_json(text)?;
+    let Unique { value, duplicate } = extract_json(text)?;
+    if let Some(name) = duplicate {
+        let name = validate::quote(&name);
+        return Err(format!(
+            "duplicate key {name} in the JSON artifact: write each member name once"
+        ));
+    }
     let problem = match &value {
         Value::Object(map) => (map.iter())
             .filter(|(key, _)| Some(key.as_str()) != free)
@@ -461,14 +479,23 @@ pub(crate) fn parse_artifact<R: DeserializeOwned>(
     serde_json::from_value(value).map_err(|e| format!("the JSON artifact does not match: {e}"))
 }
 
-fn extract_json(text: &str) -> Result<Value, String> {
+/// The extracted JSON value of a reply, and the first member name repeated in one of its
+/// objects (document order), if any (D57 b).
+struct Unique {
+    value: Value,
+    duplicate: Option<String>,
+}
+
+/// D37's extraction rules; the value is parsed as a [`Unique`], so a duplicate is noted but
+/// reported only after these rules pass.
+fn extract_json(text: &str) -> Result<Unique, String> {
     const FENCE: &str = "```";
     let does_not_match = |e: serde_json::Error| format!("the JSON artifact does not match: {e}");
     let whole = text.trim();
     // A reply that starts with `{` is a bare object: parse it as one, so its own syntax error
     // is reported (even when a string in it holds ```).
     if whole.starts_with('{') {
-        let mut stream = serde_json::Deserializer::from_str(whole).into_iter::<Value>();
+        let mut stream = serde_json::Deserializer::from_str(whole).into_iter::<Unique>();
         return match stream.next() {
             Some(Ok(value)) => {
                 let rest = &whole[stream.byte_offset()..];
@@ -508,7 +535,7 @@ fn extract_json(text: &str) -> Result<Value, String> {
         ));
     }
     let body = &after[tag_len..];
-    let mut stream = serde_json::Deserializer::from_str(body).into_iter::<Value>();
+    let mut stream = serde_json::Deserializer::from_str(body).into_iter::<Unique>();
     let value = match stream.next() {
         None => return Err("the ```json block is empty".to_owned()),
         Some(Err(e)) if e.is_eof() => return Err("unclosed ```json block".to_owned()),
@@ -525,10 +552,87 @@ fn extract_json(text: &str) -> Result<Value, String> {
     if tail.contains(FENCE) || looks_like_json(tail) {
         return Err(MORE_THAN_ONE.to_owned());
     }
-    if !value.is_object() {
+    if !value.value.is_object() {
         return Err("the artifact must be a JSON object".to_owned());
     }
     Ok(value)
+}
+
+impl<'de> serde::Deserialize<'de> for Unique {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut duplicate = None;
+        let value = UniqueSeed(&mut duplicate).deserialize(d)?;
+        Ok(Self { value, duplicate })
+    }
+}
+
+/// Builds a [`Value`] as `serde_json` does, noting the first repeated member name in
+/// document order (D57 b). Recursion is bounded by `serde_json`'s nesting limit (128), memory
+/// by the reply cap (D37).
+struct UniqueSeed<'a>(&'a mut Option<String>);
+
+impl<'de> DeserializeSeed<'de> for UniqueSeed<'_> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for UniqueSeed<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(Number::from_f64(v).map_or(Value::Null, Value::Number))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Value, E> {
+        Ok(Value::String(v))
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(UniqueSeed(&mut *self.0))? {
+            items.push(item);
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut object = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if self.0.is_none() && object.contains_key(&key) {
+                *self.0 = Some(key.clone());
+            }
+            let value = map.next_value_seed(UniqueSeed(&mut *self.0))?;
+            object.insert(key, value);
+        }
+        Ok(Value::Object(object))
+    }
 }
 
 /// Whether `s` has a `{` that opens a JSON object (followed by `"` or `}`) or a `[` that opens

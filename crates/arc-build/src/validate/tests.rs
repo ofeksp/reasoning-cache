@@ -208,6 +208,57 @@ fn parameters_reject_stray_closing_braces() {
     );
 }
 
+/// D57 e (C14): the template check is linear for every template and records at most
+/// `MAX_PROBLEMS` problems plus one line counting the rest exactly; stray `}}` is reported
+/// once. Each case runs on a helper thread and fails, not hangs, past a generous bound.
+#[test]
+fn template_scan_is_linear_and_its_problems_bounded() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    const LEN: usize = 4 * 1024 * 1024;
+    let check = |template: String| {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(check_params(&params(&template, two())));
+        });
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("the template check took more than 10 s")
+    };
+    let missing = |k: usize| format!("slot {{{{{k}}}}} is missing from the template");
+    let stray = "the template has a stray \"}}\" outside a slot".to_owned();
+    // Only `}}`: one stray problem, then the two missing slots.
+    let p = check("}}".repeat(LEN / 2));
+    assert_eq!(p, vec![stray.clone(), missing(1), missing(2)]);
+    let p = check("}} {{1}} }} {{2}} }}".to_owned());
+    assert_eq!(p, vec![stray]);
+    // Every `{{` (or slot) a problem: 20 kept, then the exact count of the rest.
+    for (unit, first) in [
+        ("{{", "malformed slot"),
+        ("{{}}", "malformed slot"),
+        ("{{99}}", "outside 1..=2"),
+    ] {
+        let units = LEN / unit.len();
+        let p = check(unit.repeat(units));
+        let total = units + 2;
+        assert_eq!(p.len(), MAX_PROBLEMS + 1, "{unit}: {:?}", &p[..3]);
+        assert!(
+            p[..MAX_PROBLEMS].iter().all(|m| m.contains(first)),
+            "{unit}"
+        );
+        let more = format!("… and {} more template problems", total - MAX_PROBLEMS);
+        assert_eq!(p[MAX_PROBLEMS], more, "{unit}");
+    }
+    // At the cap: every problem kept, no counting line; one more: counted.
+    let few = format!("{{{{1}}}} {}", "{{x}} ".repeat(19));
+    let p = check(few);
+    assert_eq!(p.len(), 20, "{p:?}");
+    assert_eq!(p[19], missing(2));
+    let over = format!("{{{{1}}}} {}", "{{x}} ".repeat(20));
+    let p = check(over);
+    assert_eq!(p.len(), 21, "{p:?}");
+    assert_eq!(p[20], "… and 1 more template problems");
+}
+
 #[test]
 fn parameters_reject_zero_parameters() {
     one_problem(
