@@ -1476,7 +1476,14 @@ fn c4_stop_all_kills_the_running_build_waits_for_its_removal_and_refuses_new_one
         start.elapsed() < Duration::from_secs(10),
         "returned promptly"
     );
+    // Refused: by the table, or (M5/02b, D60 d) by the build's own cancel flag, which is the
+    // running job's flag and so was set by `stop_all`.
     let e = build_component(SOURCE, &SourceGate::default(), &cache, &cfg).unwrap_err();
+    let refused =
+        matches!(e, HostError::BuildCancelled) || e.to_string().contains("no container is started");
+    assert!(refused, "{e}");
+    let fresh = cfg.with_cancel(crate::function_build::BuildCancel::default());
+    let e = build_component(SOURCE, &SourceGate::default(), &cache, &fresh).unwrap_err();
     assert!(e.to_string().contains("no container is started"), "{e}");
     assert_eq!(engine.builds_started(), 1);
 }
