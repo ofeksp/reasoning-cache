@@ -623,3 +623,5 @@ fn a_store_path_with_a_parent_component_is_refused() {
     let e = check_store_path(Path::new("a\u{1b}/../s")).unwrap_err();
     assert!(e.contains("a\\u{1b}/../s") && !e.contains('\u{1b}'), "{e}");
 }
+
+mod fixtures;
