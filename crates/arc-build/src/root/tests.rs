@@ -15,7 +15,8 @@ use crate::implement::Stage;
 use crate::test_support::{
     ADD_DESC, ADD_RS, ENTRY_RS, Env, FRACTION, FailOn, GOLDEN, MORNING, MULTIPLY_DESC, MULTIPLY_RS,
     PASS, QUERY, ROOT_DESC, TRANSCRIPT, analysis, body, budget, builder_with, cost_of, data,
-    env_with, estimate, fail, judge_with, script, seed_texts, system_text, texts,
+    env_with, estimate, extracted, fail, judge_with, phase3_reply, script, seed_texts, system_text,
+    texts,
 };
 
 const TOTAL: &str = "total apples picked";
@@ -47,15 +48,6 @@ fn cfg(rounds: u8, retries: u32) -> BuilderConfig {
     c.extraction_round_trips = rounds;
     c.max_format_retries = retries;
     c
-}
-
-/// T's reply with these values.
-fn extracted(morning: &Value, fraction: &Value) -> String {
-    json!({"parameters": {MORNING: morning, FRACTION: fraction}}).to_string()
-}
-
-fn phase3_reply() -> String {
-    extracted(&json!(24), &json!(0.5))
 }
 
 /// One validation: its result and T's and J's requests.
@@ -262,7 +254,7 @@ async fn stage1_fail_makes_no_t_call() {
 
 #[tokio::test]
 async fn stage2_runs_on_extracted_values() {
-    let t = extracted(&json!(10), &json!(0.5));
+    let t = extracted(10, 0.5);
     let o = validate(&[&t], &[PASS, PASS], cfg(1, 0), &env()).await;
     passed(o.result);
     let run = judged(&o.j[1]);
@@ -275,7 +267,7 @@ async fn extracted_values_are_free_json() {
     // A value shaped like an artifact list is T's value, not a positional artifact: it is not
     // re-asked, the root runs on it and fails, which ends Stage 2 with the values.
     let odd = json!({"children": [1, 2]});
-    let t = extracted(&odd, &json!(0.5));
+    let t = extracted(&odd, 0.5);
     let o = validate(&[&t, &t], &[PASS, PASS], cfg(2, 2), &env()).await;
     let f = failed(o.result);
     assert_eq!(f.stage, RootStage::Extraction { round: 0 });
@@ -954,3 +946,5 @@ async fn root_problem_order() {
         other => panic!("expected InvalidInput, got {other:?}"),
     }
 }
+
+mod pure_tests;

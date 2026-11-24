@@ -65,9 +65,8 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 # (M4/06a) build through the
 # same directories (cached by source under `target/arc-build-fn`, so a warm run builds only the
 # failing candidates); `e2e_build` builds its three sources for real. The filter names test
-# modules, never single tests: a test that builds no guest goes in a `pure_tests` module, either
-# beside its suite (`implement::pure_tests`, no access to the suite's helpers) or inside it
-# (`implement::tests::pure_tests`, using them), and every `pure_tests` module is excluded.
+# modules, never single tests: a test that builds no guest goes in its suite's `pure_tests`
+# child module (`implement::tests::pure_tests`, sharing the suite's helpers), which is excluded.
 [[profile.default.overrides]]
 filter = 'package(arc-build) & (test(/^implement::tests::/) | test(/^driver::tests::/) | test(/^root::tests::/) | binary(e2e_build)) & !test(/::pure_tests::/)'
 test-group = 'function-build'

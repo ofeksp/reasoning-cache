@@ -25,14 +25,26 @@ use crate::implement::{HostEnv, run_function};
 use crate::prompts::sent_text_len;
 use crate::root::{RootTexts, RootValidation};
 use crate::test_support::{
-    ADD_AGAIN, ADD_DESC, ADD_RS, ENTRY_RS, FRACTION, FailOn, MORNING, MULTIPLY_DESC, MULTIPLY_RS,
-    PASS, ROOT_DESC, TRANSCRIPT, analysis, builder_with, judge_with, private_tempdir, script,
-    shared_component,
+    ADD_AGAIN, ADD_DESC, ADD_RS, ENTRY_RS, FailOn, MULTIPLY_DESC, MULTIPLY_RS, PASS, ROOT_DESC,
+    TRANSCRIPT, analysis, build_config, builder_with, cache_dir, judge_with, memo_build,
+    phase3_reply, private_tempdir, script,
 };
 
 const QUERY: &str = "STORE-QUERY Maya picks 24 apples in the morning and 0.5 times as many in \
                      the afternoon. How many apples does she pick?";
 const GOLDEN: &str = "36";
+
+/// The shared, never-replaced component of `source` (built once per build key).
+pub(crate) fn shared_component(source: &str) -> PathBuf {
+    memo_build(
+        source,
+        &SourceGate::default(),
+        &cache_dir(),
+        &build_config(),
+    )
+    .unwrap()
+    .path
+}
 
 /// A built cache in its own private store directory, with its own key.
 struct Fixture {
@@ -181,8 +193,7 @@ async fn fixture() -> Fixture {
         Arc::new(FakeTransport::new()),
         Arc::new(FakeTransport::new()),
     );
-    let values = json!({"parameters": {MORNING: 24, FRACTION: 0.5}}).to_string();
-    script(&t, &[&values]);
+    script(&t, &[&phase3_reply()]);
     script(&j, &[PASS, PASS]);
     let mut config = BuilderConfig::default();
     config.extraction_round_trips = 1;

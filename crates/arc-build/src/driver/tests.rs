@@ -27,8 +27,8 @@ use crate::implement::Feedback;
 use crate::prompts;
 use crate::store::LoadEnv;
 use crate::test_support::{
-    ADD_RS, ENTRY_RS, FRACTION, GOLDEN, MORNING, MULTIPLY_RS, PASS, QUERY, ROOT_DESC, TRANSCRIPT,
-    analysis, build_config, cost_of, data, fail, helper_reply, memo_build, patched,
+    ADD_RS, ENTRY_RS, GOLDEN, MULTIPLY_RS, PASS, QUERY, ROOT_DESC, TRANSCRIPT, analysis,
+    build_config, cost_of, data, extracted, fail, helper_reply, memo_build, patched,
     private_tempdir, script, seed_texts,
 };
 
@@ -85,11 +85,6 @@ fn attempt_replies(a: &Analysis, root: &str) -> Vec<String> {
     replies.push(helper_reply(ADD_RS, &json!(3), &json!(4)));
     replies.push(json!({ "source": root }).to_string());
     replies
-}
-
-/// T's reply with this morning amount.
-fn extracted(morning: i64) -> String {
-    json!({"parameters": {MORNING: morning, FRACTION: 0.5}}).to_string()
 }
 
 /// One build's fakes and environment.
@@ -217,7 +212,7 @@ fn haiku_reply(text: &str) -> String {
 async fn d1_builds_saves_and_reports_a_loadable_cache() {
     let rig = Rig::new(cfg(2));
     let mut models = attempt_replies(&analysis(), ENTRY_RS);
-    models.extend([extracted(24), extracted(24)]);
+    models.extend([extracted(24, 0.5), extracted(24, 0.5)]);
     rig.script(&models, &[PASS; 6]);
     let out = ok(rig.build().await);
     // Phases 1–4, three sources, two T rounds; J: three functions, stage 1, two rounds.
@@ -348,7 +343,7 @@ async fn d2_caller_errors_are_refused_before_any_call() {
     for (what, needle, setup) in cases {
         let mut rig = Rig::new(cfg(1));
         let mut models = attempt_replies(&analysis(), ENTRY_RS);
-        models.push(extracted(24));
+        models.push(extracted(24, 0.5));
         rig.script(&models, &[PASS; 5]);
         let t = setup(&mut rig.env);
         let e = err(build_cache(t, &rig.store(), rig.key(), &rig.env).await);
@@ -366,7 +361,7 @@ async fn d2_caller_errors_are_refused_before_any_call() {
     // The same setup builds.
     let rig = Rig::new(cfg(1));
     let mut models = attempt_replies(&analysis(), ENTRY_RS);
-    models.push(extracted(24));
+    models.push(extracted(24, 0.5));
     rig.script(&models, &[PASS; 5]);
     ok(rig.build().await);
 
@@ -424,7 +419,7 @@ async fn d4_root_failure_fails_once_or_is_retried_with_an_attempt_index() {
     // Stage 2 fails (T's values make J fail), one attempt.
     let rig = Rig::new(cfg(1));
     let mut models = attempt_replies(&analysis(), ENTRY_RS);
-    models.push(extracted(25));
+    models.push(extracted(25, 0.5));
     rig.script(&models, &[PASS, PASS, PASS, PASS, &fail(&["wrong"])]);
     let e = err(rig.build().await);
     assert!(
@@ -440,7 +435,7 @@ async fn d4_root_failure_fails_once_or_is_retried_with_an_attempt_index() {
     let rig = Rig::new(c);
     let mut models = attempt_replies(&analysis(), ENTRY_RS);
     models.extend(attempt_replies(&analysis(), ENTRY_RS));
-    models.push(extracted(24));
+    models.push(extracted(24, 0.5));
     let critique = fail(&["try again"]);
     rig.script(
         &models,
@@ -476,14 +471,14 @@ async fn d6_sweep_keeps_pre_existing_files_and_listed_components() {
     fs::write(store.join(&stray), b"not a component").unwrap();
     // A failed build: only the stray stays.
     let mut models = attempt_replies(&analysis(), ENTRY_RS);
-    models.push(extracted(24));
+    models.push(extracted(24, 0.5));
     rig.script(&models, &[PASS, PASS, PASS, &fail(&["no"])]);
     err(rig.build().await);
     assert_eq!(rig.wasm_files(), BTreeSet::from([stray.clone()]));
     // A successful build: the listed components and the stray.
     let rig2 = Rig::new(cfg(1));
     let mut models = attempt_replies(&analysis(), ENTRY_RS);
-    models.push(extracted(24));
+    models.push(extracted(24, 0.5));
     rig2.script(&models, &[PASS; 5]);
     let out = ok(build_cache(seed_texts(), &store, rig2.key(), &rig2.env).await);
     assert_eq!(out.attempts, 1);
@@ -501,7 +496,7 @@ async fn m1_m2_m4_primitive_calls_in_phase_5_and_root_runs_are_charged() {
     let root = root_lm_rs();
     let a = analysis_with(26);
     let mut models = attempt_replies(&a, &root);
-    models.push(extracted(26));
+    models.push(extracted(26, 0.5));
     rig.script(&models, &[PASS; 5]);
     for _ in 0..3 {
         rig.prims.push_raw(haiku_reply("yes"));
@@ -529,7 +524,7 @@ async fn m3_a_refused_primitive_ends_the_build_naming_the_function_or_stage() {
     refusing(&mut rig);
     let root = root_lm_rs();
     let mut models = attempt_replies(&analysis_with(26), &root);
-    models.push(extracted(26));
+    models.push(extracted(26, 0.5));
     rig.script(&models, &[PASS; 5]);
     rig.prims.push_raw(haiku_reply("never"));
     let e = err(rig.build().await);
@@ -552,7 +547,7 @@ async fn m3_a_refused_primitive_ends_the_build_naming_the_function_or_stage() {
     let mut rig = Rig::new(cfg(2));
     refusing(&mut rig);
     let mut models = attempt_replies(&analysis(), &root);
-    models.extend([extracted(26), extracted(26)]);
+    models.extend([extracted(26, 0.5), extracted(26, 0.5)]);
     rig.script(&models, &[PASS; 6]);
     let e = err(rig.build().await);
     assert!(
@@ -582,7 +577,7 @@ async fn d4_retry_success_sweeps_a_first_attempt_only_component() {
     // The first attempt's root source differs from the second's.
     let mut models = attempt_replies(&analysis(), &root_lm_rs());
     models.extend(attempt_replies(&analysis(), ENTRY_RS));
-    models.push(extracted(24));
+    models.push(extracted(24, 0.5));
     let critique = fail(&["try again"]);
     rig.script(
         &models,
@@ -633,11 +628,16 @@ async fn d4_exhausted_attempts_report_the_last_failure() {
 
 /// The lm call of `root_lm_rs`, made to fail the run with the host's error (`?`).
 fn root_lm_propagating() -> String {
-    patched(
+    let root = patched(
         &root_lm_rs(),
         "let said = host::lm(\"say yes\");",
         "let said = host::lm(\"say yes\").map_err(Error::Host)?;",
-    )
+    );
+    assert!(
+        root.contains("map_err(Error::Host)?;"),
+        "the guest propagates the refusal"
+    );
+    root
 }
 
 fn refusing_primitives(rig: &mut Rig) {
@@ -657,7 +657,7 @@ async fn m3_a_refusal_the_guest_propagates_is_still_the_cost_cap_error() {
     let mut models = attempt_replies(&analysis_with(26), &root_lm_propagating());
     // What B would be asked for next if the refusal became feedback.
     models.push(json!({ "source": ENTRY_RS }).to_string());
-    models.push(extracted(26));
+    models.push(extracted(26, 0.5));
     rig.script(&models, &[PASS; 6]);
     let e = err(rig.build().await);
     assert!(
@@ -728,7 +728,7 @@ async fn d6_a_failed_save_sweeps_every_component() {
     let mut rig = Rig::new(cfg(1));
     rig.env = rig.env.clone().with_build_fn(build_then_break_store);
     let mut models = attempt_replies(&analysis(), &root_lm_rs());
-    models.push(extracted(24));
+    models.push(extracted(24, 0.5));
     rig.script(&models, &[PASS; 5]);
     let e = err(rig.build().await);
     fs::set_permissions(rig.store(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -744,7 +744,7 @@ async fn d6_a_future_dropped_during_the_save_leaves_a_loadable_store() {
     let barrier = Arc::new(std::sync::Barrier::new(2));
     rig.env.after_save = Some(Arc::clone(&barrier));
     let mut models = attempt_replies(&analysis(), ENTRY_RS);
-    models.push(extracted(24));
+    models.push(extracted(24, 0.5));
     rig.script(&models, &[PASS; 5]);
     let store = rig.store();
     let mut pending = Box::pin(build_cache(seed_texts(), &store, rig.key(), &rig.env));
@@ -809,7 +809,7 @@ fn usage_rig(caps: PipelineCaps) -> (Rig, Vec<String>) {
     c.caps = caps;
     let rig = Rig::new(c);
     let mut models = attempt_replies(&analysis_with(26), &root_lm_rs());
-    models.extend([extracted(26), extracted(26)]);
+    models.extend([extracted(26, 0.5), extracted(26, 0.5)]);
     rig.script(&models, &[PASS; 6]);
     for _ in 0..4 {
         rig.prims.push_raw(haiku_reply("yes"));
@@ -987,7 +987,7 @@ async fn exhausted_is_retried_blindly() {
     let mut models = analysis_replies(&analysis());
     models.push(gated.clone());
     models.extend(attempt_replies(&analysis(), ENTRY_RS));
-    models.push(extracted(24));
+    models.push(extracted(24, 0.5));
     rig.script(&models, &[PASS; 5]);
     let out = ok(rig.build().await);
     assert_eq!((out.attempts, rig.requests()), (2, (13, 5, 0)));
@@ -1095,7 +1095,7 @@ async fn a_save_past_the_wall_time_is_a_success() {
     let mut rig = Rig::new(c);
     rig.env.primitives = None;
     let mut models = attempt_replies(&analysis(), ENTRY_RS);
-    models.push(extracted(24));
+    models.push(extracted(24, 0.5));
     rig.script(&models, &[PASS; 5]);
     let barrier = Arc::new(std::sync::Barrier::new(2));
     rig.env.after_save = Some(Arc::clone(&barrier));

@@ -1186,6 +1186,3 @@ fn fit_prefix(text: &str, room: usize) -> Option<&str> {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod pure_tests;

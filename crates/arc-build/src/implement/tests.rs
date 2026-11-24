@@ -608,47 +608,6 @@ async fn own_empty_narration_is_feedback() {
     assert!(fb[0].message.contains("narrated nothing itself"), "{fb:?}");
 }
 
-#[tokio::test]
-async fn host_fault_stops_without_feedback() {
-    // An unsafe work directory (world writable): a build infrastructure fault.
-    let dir = private_tempdir();
-    let work = dir.path().join("work");
-    std::fs::create_dir(&work).unwrap();
-    std::fs::set_permissions(&work, std::os::unix::fs::PermissionsExt::from_mode(0o777)).unwrap();
-    let mut env = env();
-    env.build_fn = build_component;
-    let mut build = build_config();
-    build.work_dir = work;
-    env.build = Arc::new(build);
-    let (r, reqs) = implement("add", &[&add_reply(), &add_reply()], cfg(5, 2), &env).await;
-    assert_eq!(reqs.len(), 1);
-    match r {
-        Err(ImplementError::Host {
-            function,
-            source: HostFault::Build(HostError::UnsafeWorkDir { .. }),
-        }) => assert_eq!(function, "add"),
-        other => panic!("expected an UnsafeWorkDir host fault, got {other:?}"),
-    }
-
-    // A registry whose threshold differs from the executor's: a caller error, found before
-    // any B call.
-    let mut other = HostConfig::default();
-    other.do_min_score = 0.9;
-    let env = env_with(&HostConfig::default(), &other, &[]);
-    let (r, reqs) = implement("add", &[&add_reply(), &add_reply()], cfg(5, 2), &env).await;
-    assert_eq!(reqs.len(), 0);
-    assert!(
-        matches!(
-            r,
-            Err(ImplementError::Host {
-                source: HostFault::Exec(ExecError::RegistryThreshold),
-                ..
-            })
-        ),
-        "{r:?}"
-    );
-}
-
 /// P1: a helper `test_inputs` value over the host's entry-payload limits (`ExecError::
 /// EntryPayload`, D51) goes back to B as `run` feedback and the next candidate is requested.
 #[tokio::test]

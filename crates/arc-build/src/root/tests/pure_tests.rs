@@ -1,8 +1,6 @@
-//! Root validation's text rule and entry-point threshold: tests that build no guest component.
-//! They live outside `root::tests` so the one-at-a-time `function-build` nextest group, which
-//! names that module (`.config/nextest.toml`), does not queue them behind the guest builds.
-
-use arc_embed::FakeEmbedder;
+//! Root validation's text rule and entry-point threshold: tests that build no guest component. The one-at-a-time
+//! `function-build` nextest group excludes every `pure_tests` module (`.config/nextest.toml`),
+//! so they do not queue behind the guest builds.
 
 use super::*;
 

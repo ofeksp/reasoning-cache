@@ -31,13 +31,18 @@ use crate::{BuilderConfig, Judge, prompts};
 
 // ---- scripted replies and request readers ----
 
-pub(crate) fn body(text: &str, stop: &str) -> String {
+/// A message reply with `text` that used 100 input and `output` output tokens on Opus 5.5.
+fn reply(text: &str, stop: &str, output: u64) -> String {
     json!({
         "id": "msg_test", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
         "content": [{"type": "text", "text": text}], "stop_reason": stop,
-        "usage": {"input_tokens": 100, "output_tokens": 50},
+        "usage": {"input_tokens": 100, "output_tokens": output},
     })
     .to_string()
+}
+
+pub(crate) fn body(text: &str, stop: &str) -> String {
+    reply(text, stop, 50)
 }
 
 pub(crate) fn fenced(json: &str) -> String {
@@ -118,6 +123,7 @@ pub(crate) const ENTRY_RS: &str = include_str!("../../../guests/gsm8k/entry.rs")
 /// silently leave the source as it was (or change more than the one place it names).
 #[track_caller]
 pub(crate) fn patched(source: &str, from: &str, to: &str) -> String {
+    assert_ne!(from, to, "a patch must change the source");
     let n = source.matches(from).count();
     assert_eq!(n, 1, "{from:?} occurs {n} times in the source, not once");
     source.replacen(from, to, 1)
@@ -258,18 +264,6 @@ pub(crate) fn component_at(path: PathBuf) -> BuiltComponent {
         digest,
         bytes,
     }
-}
-
-/// The shared, never-replaced component of `source` (built once per build key).
-pub(crate) fn shared_component(source: &str) -> PathBuf {
-    memo_build(
-        source,
-        &SourceGate::default(),
-        &cache_dir(),
-        &build_config(),
-    )
-    .unwrap()
-    .path
 }
 
 pub(crate) fn built(exec: &Executor, source: &str) -> (PathBuf, Arc<CacheModule>) {
@@ -508,12 +502,7 @@ pub(crate) const ADD_AGAIN: &str = "add two numbers together";
 
 /// A reply with `text` that used 100 input and `output` output tokens on Opus 5.5.
 pub(crate) fn costly(text: &str, output: u64) -> String {
-    json!({
-        "id": "msg_test", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
-        "content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
-        "usage": {"input_tokens": 100, "output_tokens": output},
-    })
-    .to_string()
+    reply(text, "end_turn", output)
 }
 
 /// The actual cost of a [`costly`] reply with `output` tokens ([`body`] uses 50).
@@ -540,6 +529,16 @@ pub(crate) fn estimate(req: &MessagesRequest) -> MicroUsd {
 pub(crate) const QUERY: &str = "QUERY-SENTINEL Maya picks 24 apples in the morning and 0.5 times \
                                 as many in the afternoon. How many apples does she pick?";
 pub(crate) const GOLDEN: &str = "GOLDEN-SENTINEL 36";
+
+/// T's extraction reply with these values.
+pub(crate) fn extracted(morning: impl serde::Serialize, fraction: impl serde::Serialize) -> String {
+    json!({"parameters": {MORNING: morning, FRACTION: fraction}}).to_string()
+}
+
+/// T's extraction reply with the seed problem's (Phase 3) values.
+pub(crate) fn phase3_reply() -> String {
+    extracted(24, 0.5)
+}
 
 /// The seed problem's texts.
 pub(crate) fn seed_texts() -> RootTexts<'static> {
@@ -594,4 +593,27 @@ impl Embedder for FailOn {
         }
         FakeEmbedder::new(256)?.embed(texts)
     }
+}
+
+#[test]
+#[should_panic(expected = "occurs 0 times")]
+fn patched_refuses_an_absent_target() {
+    let _ = patched("let sum = first + second;", "first * second", "x");
+}
+
+#[test]
+#[should_panic(expected = "occurs 2 times")]
+fn patched_refuses_a_repeated_target() {
+    let _ = patched("narrate(a)?; narrate(b)?;", ")?;", ").ok();");
+}
+
+#[test]
+#[should_panic(expected = "a patch must change the source")]
+fn patched_refuses_a_no_op_replacement() {
+    let _ = patched("a + b; c", "a + b", "a + b");
+}
+
+#[test]
+fn patched_replaces_the_one_target() {
+    assert_eq!(patched("a + b; c", "a + b", "b + a"), "b + a; c");
 }
