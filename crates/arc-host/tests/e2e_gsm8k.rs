@@ -30,7 +30,7 @@ use arc_core::{Context, ContextConfig, Outputs, Value};
 use arc_embed::{Embedder, FakeEmbedder};
 use arc_host::{
     CacheModule, ExecError, Executor, FunctionBuildConfig, FunctionRegistry, HostConfig,
-    Invocation, InvocationStats, NarrationEntry, SourceGate, build_function_with_config,
+    Invocation, InvocationStats, NarrationEntry, SourceGate, build_component,
 };
 use serde_json::json;
 
@@ -98,10 +98,12 @@ fn build(file: &str) -> Built {
         max_bytes,
         || {
             let start = Instant::now();
-            let path = build_function_with_config(&source, &SourceGate::default(), &cache, &config)
+            // M5/02b: the build's bytes, not a published file (the cache persists across runs
+            // and publishing never replaces a component a previous run left, D60 d).
+            let built = build_component(&source, &SourceGate::default(), &cache, &config)
                 .unwrap_or_else(|e| panic!("building gsm8k/{file}: {e}"));
             build_time = Some(start.elapsed());
-            std::fs::read(path).unwrap()
+            built.bytes
         },
     );
     Built { wasm, build_time }

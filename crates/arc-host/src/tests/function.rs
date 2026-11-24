@@ -306,9 +306,11 @@ fn build_function_is_deterministic_per_source() {
     let cache = dir.path().join("cache");
     let config = config(&cache);
     let gate = SourceGate::default();
+    // The path is per source. M5/02b: a rebuild is not always byte-identical, and publishing
+    // never replaces, so the second build is only built (its path compared), not published.
     let a = build_function_with(echo_source(), &gate, &cache, &config, &CargoBuilder).unwrap();
-    let b = build_function_with(echo_source(), &gate, &cache, &config, &CargoBuilder).unwrap();
-    assert_eq!(a, b);
+    let b = build_component_with(echo_source(), &gate, &cache, &config, &CargoBuilder).unwrap();
+    assert_eq!(a, b.path);
     let other = echo_source().replace("echo", "other");
     let c = build_function_with(&other, &gate, &cache, &config, &CargoBuilder).unwrap();
     assert_ne!(a, c);
