@@ -5,7 +5,7 @@ in flight and not yet captured by `PLAN.md`, `ARCHITECTURE.md` or the milestone 
 manager can be compacted or respawned without losing state. Update it once per milestone and at
 compaction checkpoints (`docs/ORCHESTRATION.md`, Manager).
 
-Last updated: 2026-11-24, design review done; M5 leads next after the cleanup slice.
+Last updated: 2026-11-24, M4 cleanup done (#143); M5 leads 01 (real weights), 02, 03 active.
 
 ## Start here (resumed manager, M4 slices done)
 Start with `/manager` (takes the manager lease, runs `scripts/manager-status`). Reread `CLAUDE.md`, `docs/ORCHESTRATION.md` (now with orchestration review 3, #100: `wait-pr`,
@@ -58,9 +58,12 @@ Plan: `docs/slices/quality/README.md`; triage: `docs/reviews/quality-2026-11-tri
   Their assignment lines are below. After the compact, restart `scripts/watch-leads` with the args
   `scripts/manager-status` prints. If the lead agents are gone after the compact, inspect their
   branches and PRs and replace them from the handoffs.
-- **M5/01 real embedder merged (#145, D59) without its real-weight part**: `HF_TOKEN` gets 401
-  (likely pasted twice; the user is away and agents can't open `.env`). When the user says it is
-  fixed, resume the M5/01 lead for the PLAN Follow-up row (it is idle, not watched).
+- **M4 cleanup done:** 15b merged as #143 at `8cef4fb` (gate full). K and L follow-ups closed.
+- **M5/01 real-weight part resumed** (user fixed `HF_TOKEN`, 2026-11-24): the M5/01 lead opens a new
+  arc-embed-only PR. Add its assignment line when the PR exists.
+- **M5/02 container (D60) and M5/03 schema replies (D61) leads spawned 2026-11-24.** Both may need
+  `arc-build`: each must tell the manager its files before implementing there; sequence them (03a is
+  `arc-llm` only). After 03: 04 `live-lite` (asks the user before each run), 05 embedder wiring.
 - **Design review done (2026-11-24).** Decisions are in `docs/PLAN.md`, Post-M4 design review
   (M5 order, Q6 after `live-lite`, Haiku `live-lite` asked each time, no cache sharing before M7,
   Q1 answered). Agentic-roles proposal (#140): schema-enforced replies go first in the `arc-llm`
@@ -190,7 +193,8 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
 - **Active lead assignments** for `scripts/watch-leads` (label=pr:<n>|branch:<b>@<start epoch>):
   add one line per lead when spawning it, remove it at merge. Keep them in this
   paragraph (no blank line before them): `scripts/manager-status` reads them from here.
-  - m4-15=pr:143@1795521967 (lead M4/15, 15b: arc-build plus arc-core/arc-cli/arc-llm edits, D57; 15a merged as #134)
+  - m5-02=branch:m5/02-container@1795533804 (lead M5/02 container, D60)
+  - m5-03=branch:m5/03-schema-replies@1795533804 (lead M5/03 schema replies, D61)
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user
