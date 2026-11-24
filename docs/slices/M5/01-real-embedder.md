@@ -51,8 +51,22 @@ templates). Each public item of the backend cites the section it serves in its d
   - `2_Dense/model.safetensors` (9,437,272): `c327f2acb00149676ade24a75e11eb6ebbd367f9ee050267ba56829d2979f702`
   - `3_Dense/model.safetensors` (9,437,272): `ffb6cc5162e11e2ce6bc2367e121ee3bbbc4e82e1ee26826bd7573d4948d81b8`
   - `tokenizer.json` (33,385,008): `6852f8d561078cc0cebe70ca03c5bfdd0d60a45f9d2e0e1e4cc05b68e9ec329e`
-  Small non-LFS files the backend reads (for example `config.json`, `1_Pooling/config.json`) are
-  pinned with the digest of the bytes downloaded from that same revision.
+  The four small non-LFS files the backend reads have no LFS digest; their bytes must hash (as a
+  git blob, `git hash-object`) to the blob ids the Hugging Face API lists for that revision, and
+  their SHA-256 is then pinned:
+  - `config.json` (1,488 bytes): blob `aca32ef8dacddfbe15dc12c0427a9153d5c2b0f4`
+  - `1_Pooling/config.json` (312): blob `70ac42bce1699d89f19c011133cf97dfada83127`
+  - `2_Dense/config.json` (134): blob `be375637bcca11d03dbf71bf83914fd48e8c55ee`
+  - `3_Dense/config.json` (134): blob `732de4b90bee82e9050fd5467c4aa5e9d088d004`
+  These eight files are the whole pinned set. The model directory is flat: the fetch script
+  stores each under a fixed plain local name (the implementer picks the names, e.g.
+  `dense1.safetensors`), so the loader never walks subdirectories.
+- D33 notes, "Verification before trusting it" (decided with D33): a committed reference fixture
+  from pinned sentence-transformers (f32, CPU) with token ids, final vectors and a few per-layer
+  hidden states; tokenizer id parity except the D21 literal-special-token difference; per-layer
+  max abs diff ≤ 1e-4; final cosine ≥ 0.9999; batched vs single and padded vs unpadded agree;
+  Matryoshka truncation matches; 100% top-1 neighbour agreement. This slice implements that plan
+  (A17), with the card scores (A8) as an extra check.
 
 ## Acceptance criteria
 State of the default build:
@@ -61,17 +75,20 @@ State of the default build:
   with a reason that names `scripts/fetch-model.sh`; nothing in the default test run reads
   `models/` or `.env`.
 - [ ] A2. The ONNX backend is gone: no `onnx` feature, no `ort` dependency (workspace or crate),
-  no `BackendDisabled` path for the real backend. The backend sits behind one cargo feature of
+  no `BackendDisabled` refusal (the public `EmbedError::BackendDisabled` variant is removed; no
+  other crate uses it). The backend sits behind one cargo feature of
   `arc-embed` (off by default, so crates that do not ask for it do not build candle); the gates'
   `--all-features` runs compile, lint and test it.
 
 Loading (§3.4; D33 notes):
 - [ ] A3. `GemmaEmbedder::from_dir(dir, config)` loads only when every file it reads is pinned in
-  the config and its SHA-256 matches, and the directory holds no other regular file (`*.part`
-  ignored, as today). A missing pin, a digest mismatch, an unpinned extra file, a missing file, a
-  non-regular file (FIFO, directory, device) and a file over `max_file_bytes` are each a typed
-  error naming the file, returned before any model bytes are parsed. A FIFO in the directory does
-  not block the loader (the test returns, it does not hang).
+  the config and its SHA-256 matches, and the directory holds no other entry (`*.part` files
+  ignored, as today; a subdirectory or symlink is an unexpected entry). A missing pin, a digest
+  mismatch, an unpinned extra file, an unexpected subdirectory, a missing file, a model file that
+  is a symlink, a non-regular file (FIFO, directory, device) and a file over `max_file_bytes` are
+  each a typed error naming the file, returned before any model bytes are parsed. A FIFO in the
+  directory does not block the loader (the test returns, it does not hang). The default
+  `max_file_bytes` drops to 2 GiB (the largest real file is 1.21 GB).
 - [ ] A4. Each model file is opened once and the bytes that were hashed are the bytes that are
   parsed; no path is re-opened after its digest check, and the safetensors are loaded through
   candle's safe buffered/slice loaders (no `unsafe`, no mmap).
@@ -85,23 +102,33 @@ Loading (§3.4; D33 notes):
   and does not block (M4/12 residual).
 - [ ] A7. The model's architecture values (layers, heads, head dim, hidden size, sliding window,
   RoPE bases, vocabulary, max positions, Dense shapes, pooling mode) come from the pinned
-  configuration files and tensor shapes, and anything the backend does not implement (an unknown
-  pooling mode, `include_prompt` other than the supported value, a tensor with an unexpected
-  name, shape or dtype, float16 weights) is an error at load, not silently ignored.
+  configuration files and tensor shapes, and anything the backend does not implement (a pooling
+  mode other than mean, an `include_prompt` value other than the one in the pinned
+  `1_Pooling/config.json`, a Dense layer with bias or a non-identity activation, a tensor with an
+  unexpected name, shape or dtype, float16 weights, a tokenizer vocabulary larger than the
+  embedding table) is an error at load, not silently ignored.
+- [ ] A7b. Attention follows D33 notes: bidirectional (no causal mask), padding positions masked,
+  and on the sliding-window layers a symmetric window as in Hugging Face's bidirectional Gemma 3
+  (`sliding_window // 2 + 1` per side, or whatever the pinned transformers code does, cited in
+  the doc comment); the other layers attend globally. RoPE base, query scaling and norms per layer
+  type come from the config. Shown offline on a tiny model whose sequence is longer than its
+  window, against an independent naive reference computed in the test.
 
 Embedding (§3.4, §2.1, §2.2.2; D10, D21):
 - [ ] A8. Parity with the model card (real weights, `#[ignore]`): with the card's asymmetric
   prompts (`task: search result | query: ` for the query, `title: none | text: ` for documents),
   the card's query "Which planet is known as the Red Planet?" against its four documents gives
   cosine scores within 2e-3 of `[0.3011, 0.6359, 0.4930, 0.4889]` and in the same order. The test
-  prints the four scores and the top-2 margin.
+  prints the four scores and the top-2 margin. It loads the weights once and gets the query and
+  document embedders from that one load (`with_purpose` handles share the weights).
 - [ ] A9. Output vectors are L2-normalised `Embedding`s of the configured dimension; Matryoshka
   512/256/128 truncates the 768-d vector and then normalises (D21), so the truncated vector equals
-  the normalised prefix of the full one.
+  the normalised prefix of the full one. A forward pass that yields a NaN, infinite or zero-norm
+  vector is a typed error, never an `Embedding`.
 - [ ] A10. Batching and padding do not change results: a text embedded alone and inside a batch of
-  texts of different lengths gives vectors whose cosine is at least 0.99999; repeating the same
-  call gives bit-identical vectors. Shown on a small model offline, and on the real weights in an
-  ignored test.
+  texts of different lengths gives vectors whose cosine is at least 0.99999. Within one process,
+  the same embedder on the same input twice gives bit-identical vectors. Shown on a small model
+  offline, and on the real weights in an ignored test.
 - [ ] A11. The existing limits keep their meaning, with the model's own maximum: a text longer than
   `max_tokens` is truncated (default and cap = the pinned config's max positions, 2048 for v1); a
   batch over `max_batch` is an error; sub-batches stay within `max_batch_tokens` padded tokens;
@@ -117,8 +144,9 @@ Supply chain and docs:
 - [ ] A14. `cargo deny check` passes with the candle tree: at most the one reviewed `paste` ignore
   that D33 notes allow (RUSTSEC-2024-0436, reason and review date), `unmaintained = "all"` set
   explicitly, and any new license only if already on the allow list or justified in the PR. The
-  workspace floor `url = "2.5.9"` is raised (M4/12 residual). New dependencies are declared in
-  `[workspace.dependencies]`.
+  cargo-deny version CI installs is pinned to the local one (`.github/workflows/ci.yml` installs
+  it unpinned today; D33 notes assign this to this slice). The workspace floor `url = "2.5.9"` is
+  raised (M4/12 residual). New dependencies are declared in `[workspace.dependencies]`.
 - [ ] A15. `docs/ARCHITECTURE.md`: a D59 row records this slice's choices (feature name, pinned
   revision and file set, pooling and Dense head, max tokens, parity tolerance, offline test
   model, ONNX removal); D21, "D3 notes", "D33 notes", the arc-embed layout line and the crate
@@ -128,15 +156,29 @@ Supply chain and docs:
   `scripts/fetch-model.sh` (token from `.env`, never echoed), runs the ignored real-weight tests,
   and pastes their command and output (scores, margin, timings) into a PR comment. An auth
   failure is reported, not worked around.
+- [ ] A17. Reference fixture (D33 notes' verification plan): a committed script with pinned
+  versions (sentence-transformers, transformers, torch; f32, CPU, run once in an isolated
+  virtualenv outside the repo's build) writes a committed fixture of about 200 texts (short and
+  long, including several longer than the 512-token sliding window and some with literal
+  `<bos>`/`<eos>`), with their token ids, final 768-d vectors, and per-layer hidden states for a
+  few short texts. Ignored real-weight tests check: token ids equal the fixture's except the D21
+  literal-special-token texts (listed in the test); per-layer max abs diff ≤ 1e-4; final cosine
+  ≥ 0.9999 per text; Matryoshka 512/256/128 against the fixture's truncated-then-normalised
+  vectors; 100% top-1 nearest-neighbour agreement over the fixture. The fixture stays small (a
+  few MB at most; per-layer states only for the few short texts) and holds no secret. If the
+  reference environment cannot be set up on this machine, the implementer stops and reports to
+  the lead, who escalates the deviation from D33 notes to the manager; it is not silently
+  dropped.
 
 ## Bounds
-- Model file reads: bounded by `max_file_bytes` per file (default 8 GiB) and by the pinned file
-  set (no unpinned file is read); tested by A3's oversize and extra-file tests.
+- Model file reads: bounded by `max_file_bytes` per file (default 2 GiB) and by the pinned file
+  set (no unpinned file is read), so at most 8 × `max_file_bytes` is read before a tampered file
+  is refused (its digest needs all its bytes); tested by A3's oversize and extra-file tests.
 - Checksum file read: bounded by its fixed cap; tested by A6.
 - Per-call compute and memory: bounded by `max_batch`, `max_tokens` and `max_batch_tokens`
   (activation memory per sub-batch); tested by A11's tests on the small model.
-- Peak load memory (file bytes plus tensors, about twice the 1.2 GB weights while loading): bounded
-  by the pinned file sizes; not separately tested.
+- Peak load memory (file bytes plus tensors, about twice the 1.2 GB weights while loading):
+  bounded by `max_file_bytes` per file as above; not separately tested.
 
 ## Validation rules for model output
 n/a (no LLM output is parsed). Untrusted-file rules for the model directory are A3, A4 and A7.
@@ -152,12 +194,13 @@ Names are indicative; the behaviour is binding.
   - A7 refusals (unknown pooling, wrong tensor shape or dtype, float16);
   - A9 normalisation and Matryoshka prefix rule; A10 batch/padding invariance and repeatability;
   - A11 truncation, batch cap, sub-batch budget, literal special tokens;
-  - a reference check of the forward pass on the tiny model against values computed independently
-    in the test (for example one attention layer or the pooling + Dense head by hand), so a wrong
-    mask, window, RoPE base or norm in the encoder fails offline, not only in the ignored test.
+  - a reference check of the whole forward pass on the tiny model (at least one sliding and one
+    global layer, a sequence longer than the window, a padded batch) against a naive reference
+    computed independently in the test, so a wrong mask, window, RoPE base, scaling or norm fails
+    offline, not only in the ignored tests (A7b).
 - `with_checksum_file` cap and FIFO tests (A6).
 - `FlatIndex` top-2 score test (A13), if none exists.
-- Ignored, real weights: A8 parity; A10 on the real model; a smoke test that one load embeds two
+- Ignored, real weights: A17 fixture checks; A8 parity; A10 on the real model; a smoke test that one load embeds two
   related and one unrelated sentence with the related pair scoring highest, printing all scores.
 
 ## Platform-specific tests
@@ -175,4 +218,18 @@ macOS, and `gate fast` cross-lints Linux.
 n/a (not a one-way door; the runtime choice is D33's).
 
 ## Spec review
-<to be filled after `reviewer-spec` runs on the committed spec>
+`reviewer-spec` on `docs/slices/M5/01-real-embedder.md` at
+`a87a6b4747af92f109c11ac78b3e00d41b89bbc5`: 0 blockers, 3 majors, 6 minors
+(https://github.com/ofeksp/reasoning-cache/pull/145#issuecomment-7130866047). All taken:
+- M1 (no attention rule; the card texts never reach the window): added A7b and a whole-pass
+  offline reference with a sequence longer than the window; A17's fixture has long texts.
+- M2 (D33 notes' verification plan dropped): added it as A17, with an escalation path if the
+  reference environment cannot be set up.
+- M3 (A3 refused the Dense subdirectories): the directory is flat with fixed local names; a
+  subdirectory or symlink is an unexpected entry.
+- m1 memory bound restated (`max_file_bytes`, default lowered to 2 GiB); m2 the eight files are
+  listed, small files cross-checked against the API's git blob ids; m3 cargo-deny CI pin added to
+  A14; m4 one load with `with_purpose` handles, `include_prompt` from the pinned config; m5
+  bit-identity scoped to one process and input; m6 non-finite/zero-norm output and vocabulary
+  size checks added. `BackendDisabled` is removed (A2).
+Size grows by the fixture script and tests, not by production code.
