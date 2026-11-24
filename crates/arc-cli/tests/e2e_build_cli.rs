@@ -3,7 +3,7 @@
 //! touch the user's state dir), the real `CARGO_HOME` and `RUSTUP_HOME` (guest builds copy the
 //! registry and resolve the pinned toolchain from them), `PATH`, and nothing else: no `ARC_LIVE`,
 //! `ANTHROPIC_API_KEY`, `ARC_BUDGET_USD` or model overrides. No test calls the network: the only
-//! successful build is replayed from fixtures this test writes from a scripted fake run.
+//! successful build is replayed from the committed fixtures (`committed_fixtures`).
 //! Test binaries named `e2e*` run in `scripts/gate full` (see docs/ORCHESTRATION.md).
 
 // A test binary: its helpers may unwrap and panic.
@@ -18,20 +18,13 @@ use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use arc_build::{CacheStore, LOCK_FILE, LoadEnv, RootTexts, StoreKey, build_cache};
+use arc_build::{CacheStore, LOCK_FILE, LoadEnv, StoreKey};
 use arc_embed::{EMBEDDING_DIM, Embedder, FakeEmbedder};
-use arc_host::{Executor, FunctionBuildConfig, HostConfig, SourceGate};
-use arc_llm::replay::{Fixture, Recorded, key_of};
-use arc_llm::{FakeTransport, LlmClient, RoleConfigs};
-use serde_json::{Value, json};
+use arc_host::{Executor, HostConfig, SourceGate};
 use sha2::{Digest as _, Sha256};
 
-const ROOT_RS: &str = include_str!("data/root.rs");
 const ROOT: &str =
     "compute the total picked when the afternoon amount is a fraction of the morning amount";
-const MORNING: &str = "apples picked in the morning";
-const FRACTION: &str = "fraction picked in the afternoon relative to the morning";
-const TOTAL: &str = "total apples picked";
 const QUERY: &str = "Maya picks 24 apples in the morning and 0.5 times as many in the \
                      afternoon. How many apples does she pick in total?";
 const TEMPLATE: &str = "Maya picks {{1}} apples in the morning and {{2}} times as many in the \
@@ -39,7 +32,6 @@ const TEMPLATE: &str = "Maya picks {{1}} apples in the morning and {{2}} times a
 const TRANSCRIPT: &str = "In the afternoon she picks 24 * 0.5 = 12 apples. In total she picks \
                           24 + 12 = 36 apples. The answer is 36.";
 const GOLDEN: &str = "36";
-const PASS: &str = r#"{"pass": true, "critiques": []}"#;
 const TIMEOUT: Duration = Duration::from_secs(150);
 
 /// A temp directory only its owner can use, whatever the umask.
@@ -193,120 +185,12 @@ fn assert_fails_with(output: &Output, needles: &[&str]) {
     }
 }
 
-fn reply(text: &str) -> String {
-    json!({
-        "id": "msg_test", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
-        "content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
-        "usage": {"input_tokens": 100, "output_tokens": 50},
-    })
-    .to_string()
-}
-
-/// B's Phases 1–4 and source of a one-function build, J on the Phase 5 run and Stage 1, then
-/// T and J per Stage 2 round (3, the default).
-fn script() -> Vec<String> {
-    let param = |description: &str, value: Value, example: &str| {
-        json!({"description": description, "value": value, "format_example": example,
-               "valid_range": "a non-negative number"})
-    };
-    let mut replies = vec![
-        json!({"input": QUERY, "expected_output": GOLDEN}).to_string(),
-        json!({"operations": [{"id": "o1", "description": "add the morning and afternoon apples",
-                               "inputs": [MORNING, FRACTION], "children": [], "reusable": false}]})
-        .to_string(),
-        json!({"template": TEMPLATE,
-               "parameters": [param(MORNING, json!(24), "3"), param(FRACTION, json!(0.5), "0.5")]})
-        .to_string(),
-        json!({
-            "functions": [{"id": "total", "description": ROOT, "inputs": [MORNING, FRACTION],
-                           "outputs": [TOTAL], "calls": []}],
-            "order": ["total"], "root": "total",
-        })
-        .to_string(),
-        json!({ "source": ROOT_RS }).to_string(),
-        PASS.to_owned(),
-        PASS.to_owned(),
-    ];
-    for _ in 0..3 {
-        replies.push(json!({"parameters": {MORNING: 24, FRACTION: 0.5}}).to_string());
-        replies.push(PASS.to_owned());
-    }
-    replies
-}
-
-/// The replay fixtures of the build `arc build` makes: the same build environment
-/// (`arc_cli::build_env`) on a scripted fake, its requests paired with the scripted bodies.
-/// Only the candidate build directories differ (warm, shared), which no request carries.
-/// Returns the key of the first request's fixture.
-fn write_fixtures(dir: &Path) -> String {
-    let (fake, replies) = fake_build(&script());
-    let requests = fake.requests();
-    assert_eq!(requests.len(), replies.len());
-    let first = fixture_key(&serde_json::to_value(&requests[0]).unwrap());
-    // Fixture format version 2 (D50 a): a key's n-th lookup replays its n-th response, so a
-    // request sent more than once gets one response per send, in order.
-    let mut fixtures: BTreeMap<String, Fixture> = BTreeMap::new();
-    for (request, body) in requests.iter().zip(replies) {
-        let request = serde_json::to_value(request).unwrap();
-        let recorded = Recorded {
-            status: 200,
-            body,
-            retry_after: None,
-        };
-        fixtures
-            .entry(key_of(&request))
-            .or_insert_with(|| Fixture {
-                v: 2,
-                request,
-                responses: Vec::new(),
-            })
-            .responses
-            .push(recorded);
-    }
-    for (key, fixture) in fixtures {
-        let path = dir.join(format!("{key}.json"));
-        std::fs::write(path, serde_json::to_string(&fixture).unwrap()).unwrap();
-    }
-    first
-}
-
-fn fixture_key(request: &Value) -> String {
-    key_of(request)
-}
-
-/// Runs the build `arc build` makes (the same `arc_cli::build_env`) on a fake scripted with
-/// `script`; returns the fake and the scripted bodies. A short script ends the build early.
-fn fake_build(script: &[String]) -> (Arc<FakeTransport>, Vec<String>) {
-    let scratch = private_tempdir();
-    let store = scratch.path().join("store");
-    let fake = Arc::new(FakeTransport::new());
-    let replies: Vec<String> = script.iter().map(|r| reply(r)).collect();
-    for r in &replies {
-        fake.push_raw(r.clone());
-    }
-    let client = Arc::new(LlmClient::fake(RoleConfigs::defaults(), Arc::clone(&fake)));
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut function_build = FunctionBuildConfig::new(&store);
-    function_build.target_dir = root.join("target/arc-cli-fn");
-    function_build.work_dir = root.join("target/guests-fn-work");
-    function_build.target_per_source = false;
-    function_build.registry_source = real_var("CARGO_HOME", ".cargo");
-    let env = arc_cli::build_env(client, function_build, false).unwrap();
-    let texts = RootTexts {
-        query: QUERY,
-        transcript: TRANSCRIPT,
-        golden: GOLDEN,
-    };
-    let key = StoreKey::at(&scratch.path().join("key/store.key")).unwrap();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let result = runtime.block_on(build_cache(texts, &store, key, &env));
-    if !script.is_empty() {
-        result.unwrap_or_else(|e| panic!("fixture build failed: {e}"));
-    }
-    (fake, replies)
+/// The committed replay fixtures of the one-function build (`tests/fixtures/build`), written
+/// by the recorder from a scripted run of the same build (`arc-cli`'s ignored
+/// `build::tests::fixtures::regenerate_the_committed_build_fixtures`, which says how to run it).
+/// A request change fails these tests with a replay miss until they are regenerated.
+fn committed_fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/build")
 }
 
 /// C1: a replayed build exits 0, prints the store, both entry keys, the function, attempts and
@@ -314,8 +198,7 @@ fn fake_build(script: &[String]) -> (Arc<FakeTransport>, Vec<String>) {
 #[test]
 fn c1_a_replayed_build_prints_its_outcome_and_the_store_loads() {
     let sandbox = Sandbox::new();
-    let fixtures = sandbox.dir("fixtures");
-    write_fixtures(&fixtures);
+    let fixtures = committed_fixtures();
     let store = sandbox.file("store");
     let output = sandbox.build(&[
         os("--replay"),
@@ -364,8 +247,7 @@ fn c1_a_replayed_build_prints_its_outcome_and_the_store_loads() {
 #[test]
 fn c1_a_stdout_error_after_the_save_keeps_the_cache() {
     let sandbox = Sandbox::new();
-    let fixtures = sandbox.dir("fixtures");
-    write_fixtures(&fixtures);
+    let fixtures = committed_fixtures();
 
     // The reader of stdout went away (`arc build … | head`): the saved cache is still a
     // success (exit 0), not "writing the outcome failed".
@@ -1061,9 +943,7 @@ impl HeldStore {
 #[test]
 fn c1_a_second_signal_exits_at_once() {
     use rustix::process::Signal;
-    let fixtures_sandbox = Sandbox::new();
-    let fixtures = fixtures_sandbox.dir("fixtures");
-    write_fixtures(&fixtures);
+    let fixtures = committed_fixtures();
     for (first, second, name) in [
         (Signal::INT, Signal::INT, "SIGINT"),
         (Signal::TERM, Signal::TERM, "SIGTERM"),
@@ -1097,8 +977,7 @@ fn c1_a_second_signal_exits_at_once() {
 #[test]
 fn c1_the_first_signal_stops_the_build_and_exits_130() {
     let sandbox = Sandbox::new();
-    let fixtures = sandbox.dir("fixtures");
-    write_fixtures(&fixtures);
+    let fixtures = committed_fixtures();
     let mut held = HeldStore::new(&sandbox);
     let store = held.store.clone();
     let mut arc = Running::spawn(&mut build_command(&sandbox, &fixtures, &store));

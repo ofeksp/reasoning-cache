@@ -222,16 +222,54 @@ fn checksum_mismatch_is_an_error() {
         err.contains(&format!("unpinned file \"{MODEL_DATA_FILE}\"")),
         "{err}"
     );
+}
 
-    // Correct digests pass; a `*.part` download in progress is ignored. Loading then
-    // fails on the bogus tokenizer, as an error and before ONNX Runtime is touched.
+/// Correct digests pass (one pinned in upper case) and each verified file comes back in its
+/// own field; a `*.part` download in progress is ignored.
+#[test]
+fn verified_files_come_back_in_their_own_fields() {
+    let tmp = temp_dir();
+    let dir = tmp.path();
+    for (f, bytes) in [
+        (MODEL_FILE, "model"),
+        (TOKENIZER_FILE, "tokenizer"),
+        (MODEL_DATA_FILE, "weights"),
+    ] {
+        std::fs::write(dir.join(f), bytes).unwrap();
+    }
     std::fs::write(dir.join("model.onnx_data.part"), b"partial").unwrap();
-    let all = pinned(&[
-        (MODEL_FILE, ABC_SHA256),
-        (TOKENIZER_FILE, &ABC_SHA256.to_uppercase()),
-        (MODEL_DATA_FILE, ABC_SHA256),
+    // `shasum -a 256` of each file's contents.
+    let config = pinned(&[
+        (
+            MODEL_FILE,
+            "9372c470eeadd5ecd9c3c74c2b3cb633f8e2f2fad799250a0f70d652b6b825e4",
+        ),
+        (
+            TOKENIZER_FILE,
+            "5F97E3774C51EDD1D63706C2EC3826C564A067794770CDAB0F8C4797971CACF9",
+        ),
+        (
+            MODEL_DATA_FILE,
+            "9a129038d9a00aed0cf6a7ea059ca50a813449061ab87848cf1a13eafdf33b2c",
+        ),
     ]);
-    let err = load_err(dir, all);
+    let files = load::read_model_dir(dir, config.sha256(), config.max_file_bytes).unwrap();
+    assert_eq!(files.model, b"model");
+    assert_eq!(files.tokenizer, b"tokenizer");
+    let weights: Arc<[u8]> = Arc::from(b"weights".as_slice());
+    assert_eq!(files.external, [(MODEL_DATA_FILE.to_owned(), weights)]);
+}
+
+/// Verified files go on to the tokenizer: a bogus `tokenizer.json` is its error, before ONNX
+/// Runtime is touched.
+#[test]
+fn a_verified_bogus_tokenizer_is_an_error() {
+    let tmp = temp_dir();
+    for f in [MODEL_FILE, TOKENIZER_FILE] {
+        std::fs::write(tmp.path().join(f), b"abc").unwrap();
+    }
+    let both = pinned(&[(MODEL_FILE, ABC_SHA256), (TOKENIZER_FILE, ABC_SHA256)]);
+    let err = load_err(tmp.path(), both);
     assert!(
         !err.contains("checksum") && !err.contains("unpinned"),
         "{err}"

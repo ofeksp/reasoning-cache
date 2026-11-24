@@ -78,7 +78,7 @@ Spec review recommended splitting now; the lead agreed. Two PRs on this one spec
 - **05b** (its own PR, branch `quality/05b-tests`, after 05a merges): items 1, 4, 6. Item 1
   needs item 5 merged (`root.rs` is part of the recorded requests). The manager is told before
   05b is implemented.
-Items 7 and 8 apply to both PRs.
+Items 7 and 8 apply to both PRs. Status: 05a merged (#129, `5a3c31c`); 05b PR #130.
 
 ## Acceptance criteria
 1. **(05b) CLI replay fixtures are committed and written by the recorder.** The `arc build`
@@ -127,7 +127,10 @@ Items 7 and 8 apply to both PRs.
    (`crates/arc-host/src/tests/{dispatch,primitives}.rs`), running a package the fixture
    registered uses the registered module; `script_registered` is gone. The footprint tests
    compile each package once per test and vary limits on fresh stores. Tests that deliberately
-   compile (hand-written WAT, build tests) are unchanged. The PR gives
+   compile (hand-written WAT, build tests) are unchanged. Exception (05b triage):
+   `memory_and_table_counts_are_refused_recoverably` compiles once per limit case, since each
+   case needs its own executor (limits live in the engine's `HostConfig`, and a module from
+   another engine is refused); sharing would need a production change. The PR gives
    `cargo nextest run -p arc-host -E 'test(/^tests::(dispatch|primitives)::/)'` wall time
    before and after on the same machine.
 5. **(05a) gsm8k guests use `?` on SDK errors.** `guests/gsm8k/*.rs` and
@@ -166,6 +169,10 @@ Items 7 and 8 apply to both PRs.
    into production (required: no change, or a net reduction with no test-only switch) and test
    code (required: a net reduction, excluding committed fixture data). No compaction to hit a
    number (one statement per line, no merged helpers that obscure a case).
+   **Amendment (05b triage):** the item 1 generator, writer and their tests are new test code the
+   criterion did not budget for, and round 1 added robustness to them (escaped-value scan, atomic
+   swap, drift guard, per-value tests). 05b's test code is therefore a net increase (the
+   duplicated code is still gone); the lead flags it to the manager rather than compact.
 
 ## Bounds
 none (no budget, limit or cap changes).

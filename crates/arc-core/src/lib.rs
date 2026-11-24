@@ -13,6 +13,9 @@ mod registry;
 mod score;
 mod value;
 
+#[cfg(test)]
+mod test_support;
+
 pub use context::{Context, ContextConfig, Frame, Loaded};
 pub use error::ContextError;
 pub use layer::{Layer, LoadHit, MAX_EMBED_BATCH};

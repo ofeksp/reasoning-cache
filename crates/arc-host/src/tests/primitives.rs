@@ -18,17 +18,19 @@ use super::{workspace_root, workspace_toml};
 use crate::bindings::arc::cache::host::Host;
 use crate::imports::{HostState, WitError, test_state_with};
 use crate::{
-    ENTRY_FUNCTION, Executor, FakePrimitives, FunctionRegistry, HostConfig, HostError,
+    CacheModule, ENTRY_FUNCTION, Executor, FakePrimitives, FunctionRegistry, HostConfig, HostError,
     PrimitiveCall, PrimitiveError, Primitives,
 };
 
 /// The `use-primitives` guest is registered under this description for nested `do`.
 const PRIMS: &str = "run a script of primitive calls";
 
-/// An executor over `fake` plus a registry holding the `use-primitives` guest.
+/// An executor over `fake` plus a registry holding the `use-primitives` guest, compiled once
+/// and run from there.
 struct Fixture {
     exec: Executor,
     registry: Arc<FunctionRegistry>,
+    module: Arc<CacheModule>,
     fake: Arc<FakePrimitives>,
 }
 
@@ -42,12 +44,12 @@ impl Fixture {
     fn with_exec(exec: Executor, fake: Arc<FakePrimitives>) -> Self {
         let embedder = Arc::new(FakeEmbedder::new(DIM).unwrap());
         let mut registry = exec.config().function_registry(embedder).unwrap();
-        registry
-            .register(PRIMS, Arc::new(module(&exec, "use-primitives")))
-            .unwrap();
+        let module = Arc::new(module(&exec, "use-primitives"));
+        registry.register(PRIMS, Arc::clone(&module)).unwrap();
         Self {
             exec,
             registry: Arc::new(registry),
+            module,
             fake,
         }
     }
@@ -56,13 +58,12 @@ impl Fixture {
     fn script(&self, ops: &Value) -> BTreeMap<String, Value> {
         let embedder = Arc::new(FakeEmbedder::new(DIM).unwrap());
         let mut ctx = arc_core::Context::new(embedder, arc_core::ContextConfig::default()).unwrap();
-        let module = module(&self.exec, "use-primitives");
         let inv = self
             .exec
             .invoke(
                 &mut ctx,
                 &self.registry,
-                &module,
+                &self.module,
                 &outputs(&[("the script", ops.clone())]),
             )
             .unwrap();

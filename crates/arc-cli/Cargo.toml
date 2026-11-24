@@ -36,6 +36,8 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "
 [dev-dependencies]
 # `StoreKey::at`: the build tests' store key at an explicit path.
 arc-build = { workspace = true, features = ["test-support"] }
+# The committed replay fixtures' writer gives the recorder a sentinel secret.
+secrecy.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

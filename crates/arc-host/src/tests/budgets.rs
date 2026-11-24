@@ -7,14 +7,15 @@
 #![allow(clippy::field_reassign_with_default)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arc_core::{Layer, Outputs, Value};
-use arc_embed::{EmbedError, Embedder, Embedding, FakeEmbedder};
+use arc_embed::FakeEmbedder;
 use serde_json::json;
 use wasmtime::component::Resource;
 
-use super::invoke::{DIM, assert_ctx_unchanged, entries, module, outputs, two_layer_ctx_with};
+use super::invoke::{
+    CountingEmbedder, DIM, assert_ctx_unchanged, entries, module, outputs, two_layer_ctx_with,
+};
 use crate::bindings::arc::cache::host::{Host, HostOutputs};
 use crate::imports::{HostState, OutputsRep, WitError, test_state, test_state_with};
 use crate::{ENTRY_FUNCTION, ExecError, Executor, FakePrimitives, HostConfig, PrimitiveCall};
@@ -230,44 +231,13 @@ fn outputs_get_with_a_description_over_the_text_limit_is_limit() {
 
 // D, E. Entry-payload admission and the embedding memory cap (M3-triage M2, M1-triage M5).
 
-/// A [`FakeEmbedder`] of any dimension that counts `embed` calls.
-#[derive(Debug)]
-struct Counting {
-    inner: FakeEmbedder,
-    calls: AtomicUsize,
-}
-
-impl Counting {
-    fn new(dim: usize) -> Arc<Self> {
-        Arc::new(Self {
-            inner: FakeEmbedder::new(dim).unwrap(),
-            calls: AtomicUsize::new(0),
-        })
-    }
-
-    fn calls(&self) -> usize {
-        self.calls.load(Ordering::SeqCst)
-    }
-}
-
-impl Embedder for Counting {
-    fn dim(&self) -> usize {
-        self.inner.dim()
-    }
-
-    fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        self.inner.embed(texts)
-    }
-}
-
 /// Invokes `echo` with `payload` under `config` in a two-layer context over a counting
 /// embedder of dimension `dim`; checks that a refusal left the embedder untouched and the
 /// context unchanged.
 fn admit(config: &HostConfig, dim: usize, payload: &Outputs) -> Result<(), ExecError> {
     let exec = Executor::new(config).unwrap();
     let echo = module(&exec, "echo");
-    let embedder = Counting::new(dim);
+    let embedder = CountingEmbedder::new(dim);
     let (mut ctx, frame, root) = two_layer_ctx_with(embedder.clone());
     let outer = entries(&ctx);
     let registry = Arc::new(
@@ -525,7 +495,7 @@ fn call_admits_the_payload_before_resolving() {
     let mut config = HostConfig::default();
     config.max_text_bytes = 40;
     let exec = Executor::new(&config).unwrap();
-    let embedder = Counting::new(DIM);
+    let embedder = CountingEmbedder::new(DIM);
     let mut registry = config.function_registry(embedder.clone()).unwrap();
     registry
         .register("narrate the word echo", Arc::new(module(&exec, "echo")))

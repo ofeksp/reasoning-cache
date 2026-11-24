@@ -259,13 +259,11 @@ impl<T> DescriptionRegistry<T> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use arc_embed::{EmbedError, Embedder, Embedding, FakeEmbedder};
 
     use super::*;
-
-    const DIM: usize = 256;
+    use crate::test_support::{CountingEmbedder, DIM};
 
     fn fake() -> Arc<dyn Embedder> {
         Arc::new(FakeEmbedder::new(DIM).unwrap())
@@ -273,67 +271,6 @@ mod tests {
 
     fn registry<T>(embedder: Arc<dyn Embedder>, min_score: f32) -> DescriptionRegistry<T> {
         DescriptionRegistry::new(embedder, min_score).unwrap()
-    }
-
-    /// Wraps `FakeEmbedder`, counts `embed` calls and embedded texts, and fails every
-    /// call after the first `ok_calls`.
-    #[derive(Debug)]
-    struct Counting {
-        inner: FakeEmbedder,
-        calls: AtomicUsize,
-        texts: AtomicUsize,
-        ok_calls: usize,
-    }
-
-    impl Counting {
-        fn new() -> Arc<Self> {
-            Self::failing_after(usize::MAX)
-        }
-
-        fn failing_after(ok_calls: usize) -> Arc<Self> {
-            Arc::new(Self {
-                inner: FakeEmbedder::new(DIM).unwrap(),
-                calls: AtomicUsize::new(0),
-                texts: AtomicUsize::new(0),
-                ok_calls,
-            })
-        }
-
-        fn counts(&self) -> (usize, usize) {
-            (
-                self.calls.load(Ordering::SeqCst),
-                self.texts.load(Ordering::SeqCst),
-            )
-        }
-    }
-
-    impl Embedder for Counting {
-        fn dim(&self) -> usize {
-            self.inner.dim()
-        }
-
-        fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
-            let before = self.calls.fetch_add(1, Ordering::SeqCst);
-            self.texts.fetch_add(texts.len(), Ordering::SeqCst);
-            if before >= self.ok_calls {
-                return Err(EmbedError::backend("boom"));
-            }
-            self.inner.embed(texts)
-        }
-    }
-
-    /// Always fails, to check that a failed `register` leaves the registry unchanged.
-    #[derive(Debug)]
-    struct Failing;
-
-    impl Embedder for Failing {
-        fn dim(&self) -> usize {
-            DIM
-        }
-
-        fn embed(&self, _texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
-            Err(EmbedError::backend("boom"))
-        }
     }
 
     /// Claims `DIM` but returns 3-d vectors, so the index rejects every insert.
@@ -368,7 +305,7 @@ mod tests {
     /// original.
     #[test]
     fn clone_reuses_embeddings_and_is_independent() {
-        let embedder = Counting::new();
+        let embedder = Arc::new(CountingEmbedder::new(DIM));
         let mut original = registry(embedder.clone(), 0.0);
         original
             .register("compute the area of a rectangle", 1)
@@ -497,7 +434,8 @@ mod tests {
 
     #[test]
     fn failed_embed_leaves_registry_unchanged() {
-        let mut r: DescriptionRegistry<u8> = registry(Arc::new(Failing), 0.0);
+        let mut r: DescriptionRegistry<u8> =
+            registry(Arc::new(CountingEmbedder::failing_after(0)), 0.0);
         assert!(matches!(r.register("x", 1), Err(RegistryError::Embed(_))));
         assert!(r.is_empty());
         assert_eq!(r.get_exact("x"), None);
@@ -603,7 +541,7 @@ mod tests {
 
     #[test]
     fn embed_call_counts() {
-        let counter = Counting::new();
+        let counter = Arc::new(CountingEmbedder::new(DIM));
         let mut r = registry(counter.clone(), 0.3);
 
         r.register("compute the area of a rectangle", 1).unwrap();
@@ -627,7 +565,7 @@ mod tests {
 
     #[test]
     fn zero_k_and_empty_do_not_embed() {
-        let counter = Counting::new();
+        let counter = Arc::new(CountingEmbedder::new(DIM));
         let mut r = registry(counter.clone(), 0.0);
         assert!(r.resolve("q").unwrap().is_none());
         assert!(r.search("q", 3).unwrap().is_empty());
@@ -641,7 +579,7 @@ mod tests {
 
     #[test]
     fn query_embed_error_propagates() {
-        let counter = Counting::failing_after(1);
+        let counter = Arc::new(CountingEmbedder::failing_after(1));
         let mut r = registry(counter.clone(), 0.0);
         r.register("compute the area of a rectangle", 1).unwrap();
         assert!(matches!(
