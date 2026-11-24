@@ -12,19 +12,16 @@ use arc_llm::{FakeTransport, LlmClient, RoleConfigs};
 use super::*;
 use crate::BuilderConfig;
 use crate::implement::Stage;
-use crate::implement::tests::{
-    ADD_DESC, ADD_RS, ENTRY_RS, Env, FRACTION, MORNING, MULTIPLY_DESC, MULTIPLY_RS, PASS,
-    ROOT_DESC, TRANSCRIPT, analysis, builder_with, cost_of, data, env_with, estimate, fail,
-    judge_with,
+use crate::test_support::{
+    ADD_DESC, ADD_RS, ENTRY_RS, Env, FRACTION, FailOn, GOLDEN, MORNING, MULTIPLY_DESC, MULTIPLY_RS,
+    PASS, QUERY, ROOT_DESC, TRANSCRIPT, analysis, body, budget, builder_with, cost_of, data,
+    env_with, estimate, extracted, fail, judge_with, phase3_reply, script, seed_texts, system_text,
+    texts,
 };
-use crate::phases::tests::{body, budget, script, system_text, texts};
 
-const QUERY: &str = "QUERY-SENTINEL Maya picks 24 apples in the morning and 0.5 times as many \
-                     in the afternoon. How many apples does she pick?";
-const GOLDEN: &str = "GOLDEN-SENTINEL 36";
 const TOTAL: &str = "total apples picked";
 
-/// The analysis of the implement tests, with distinct format examples (to check slot order).
+/// The seed analysis (`test_support`), with distinct format examples (to check slot order).
 fn root_analysis() -> Analysis {
     let mut a = analysis();
     a.parameters.parameters[1].format_example = "0.5".into();
@@ -53,15 +50,6 @@ fn cfg(rounds: u8, retries: u32) -> BuilderConfig {
     c
 }
 
-/// T's reply with these values.
-fn extracted(morning: &Value, fraction: &Value) -> String {
-    json!({"parameters": {MORNING: morning, FRACTION: fraction}}).to_string()
-}
-
-fn phase3_reply() -> String {
-    extracted(&json!(24), &json!(0.5))
-}
-
 /// One validation: its result and T's and J's requests.
 struct Out {
     result: Result<RootValidation, RootError>,
@@ -84,15 +72,6 @@ impl Case<'_> {
             transcript: self.transcript,
             golden: self.golden,
         }
-    }
-}
-
-/// The seed problem's texts.
-fn seed_texts() -> RootTexts<'static> {
-    RootTexts {
-        query: QUERY,
-        transcript: TRANSCRIPT,
-        golden: GOLDEN,
     }
 }
 
@@ -275,7 +254,7 @@ async fn stage1_fail_makes_no_t_call() {
 
 #[tokio::test]
 async fn stage2_runs_on_extracted_values() {
-    let t = extracted(&json!(10), &json!(0.5));
+    let t = extracted(10, 0.5);
     let o = validate(&[&t], &[PASS, PASS], cfg(1, 0), &env()).await;
     passed(o.result);
     let run = judged(&o.j[1]);
@@ -288,7 +267,7 @@ async fn extracted_values_are_free_json() {
     // A value shaped like an artifact list is T's value, not a positional artifact: it is not
     // re-asked, the root runs on it and fails, which ends Stage 2 with the values.
     let odd = json!({"children": [1, 2]});
-    let t = extracted(&odd, &json!(0.5));
+    let t = extracted(&odd, 0.5);
     let o = validate(&[&t, &t], &[PASS, PASS], cfg(2, 2), &env()).await;
     let f = failed(o.result);
     assert_eq!(f.stage, RootStage::Extraction { round: 0 });
@@ -418,9 +397,9 @@ async fn t_calls_metered_by_build_budget() {
     };
     let (r, t, j) = run(10_000_000).await;
     passed(r);
-    let (j_est, t_est) = (estimate(&j[0]), estimate(&t[0]));
+    let (j_est, t_est) = (estimate(&j[0]).0, estimate(&t[0]).0);
     // After Stage 1, J's reply is charged its actual cost; the cap leaves less than T needs.
-    let cap = cost_of(50) + t_est - 1;
+    let cap = cost_of(50).0 + t_est - 1;
     assert!(cap >= j_est, "Stage 1's J call must fit");
     let (r, t, j) = run(cap).await;
     match r {
@@ -884,30 +863,13 @@ async fn golden_checked_against_judge_caps_before_the_run() {
     assert_eq!((o.t.len(), o.j.len()), (0, 0));
 }
 
-/// Fails to embed one text.
-#[derive(Debug)]
-struct FailOn(&'static str);
-
-impl Embedder for FailOn {
-    fn dim(&self) -> usize {
-        256
-    }
-
-    fn embed(&self, texts: &[&str]) -> Result<Vec<arc_embed::Embedding>, arc_embed::EmbedError> {
-        if texts.contains(&self.0) {
-            return Err(arc_embed::EmbedError::ZeroNorm);
-        }
-        FakeEmbedder::new(256)?.embed(texts)
-    }
-}
-
 #[tokio::test]
 async fn registration_embedding_failure_changes_nothing() {
     let env = env();
     let o = validate(&[&phase3_reply()], &[PASS, PASS], cfg(1, 0), &env).await;
     let root = passed(o.result);
     // The template embeds; the query (registered second, on the copy) does not.
-    let mut entries = EntryPoints::new(Arc::new(FailOn(QUERY)), 0.5).unwrap();
+    let mut entries = EntryPoints::new(Arc::new(FailOn::new(QUERY)), 0.5).unwrap();
     let before = Arc::clone(entries.registry());
     let err = entries.register(&root).await.unwrap_err();
     assert!(
@@ -918,25 +880,12 @@ async fn registration_embedding_failure_changes_nothing() {
     assert!(entries.registry().is_empty());
 }
 
-#[test]
-fn entry_points_threshold_is_validated() {
-    let embedder = || -> Arc<dyn Embedder> { Arc::new(FakeEmbedder::new(256).unwrap()) };
-    for bad in [f32::NAN, 1.5, -1.5] {
-        let r = EntryPoints::new(embedder(), bad);
-        assert!(
-            matches!(r, Err(RegistryError::InvalidThreshold { .. })),
-            "{bad}"
-        );
-    }
-    assert!(EntryPoints::new(embedder(), 1.0).is_ok());
-}
-
 /// X1: root validation measures the query, transcript and golden label as sent (escaped):
 /// exactly at the caps passes, one escaped byte more is refused before any T or J call.
 #[tokio::test]
 async fn escaped_texts_at_the_cap() {
-    use crate::phases::tests::MIXED;
     use crate::prompts::sent_text_len;
+    use crate::test_support::MIXED;
     let env = env();
     let (q, t) = (format!("{QUERY}{MIXED}"), format!("{TRANSCRIPT}{MIXED}"));
     let mut c = cfg(1, 0);
@@ -976,57 +925,6 @@ async fn escaped_texts_at_the_cap() {
     }
 }
 
-/// quality/01 B1(c): the one root-text rule. Each text is measured as sent (a raw length under
-/// its cap does not save it), a blank one is empty, the golden label is held to the smaller of
-/// `max_text_bytes` and `max_query_bytes`, and the problems come in the order query,
-/// transcript, golden label.
-#[test]
-fn root_text_rule() {
-    use crate::prompts::sent_text_len;
-    let mut c = BuilderConfig::default();
-    (c.max_query_bytes, c.max_transcript_bytes, c.max_text_bytes) = (20, 30, 12);
-    let rule = |query, transcript, golden, c: &BuilderConfig| {
-        let texts = RootTexts {
-            query,
-            transcript,
-            golden,
-        };
-        texts.problems(c)
-    };
-    let over = |what, text: &str, cap| {
-        let len = sent_text_len(text);
-        assert!(text.len() <= cap && len > cap, "{what}");
-        format!("the {what} is at least {len} bytes as sent, over the cap of {cap}")
-    };
-    let (q, t, g) = ("<".repeat(4), "\"".repeat(16), "\\".repeat(7));
-    assert_eq!(
-        rule(&q, &t, &g, &c),
-        [
-            over("query", &q, 20),
-            over("transcript", &t, 30),
-            over("golden label", &g, 12),
-        ]
-    );
-    assert_eq!(
-        rule(" ", "\n\t", "\u{3000}", &c),
-        [
-            "the query is empty",
-            "the transcript is empty",
-            "the golden label is empty"
-        ]
-    );
-    let at_cap = "g".repeat(12);
-    assert_eq!(rule("q", "t", &at_cap, &c), Vec::<String>::new());
-    // The golden label against the smaller cap, whichever it is.
-    let g = "<xx".to_owned();
-    assert_eq!(rule("q", "t", &g, &c), Vec::<String>::new());
-    c.max_query_bytes = 7;
-    assert_eq!(rule("q", "t", &g, &c), [over("golden label", &g, 7)]);
-    c.max_query_bytes = 20;
-    let g = "<<x".to_owned();
-    assert_eq!(rule("q", "t", &g, &c), [over("golden label", &g, 12)]);
-}
-
 /// quality/01 m2: root validation reports the analysis's problems first, then the texts'.
 #[tokio::test]
 async fn root_problem_order() {
@@ -1048,3 +946,5 @@ async fn root_problem_order() {
         other => panic!("expected InvalidInput, got {other:?}"),
     }
 }
+
+mod pure_tests;

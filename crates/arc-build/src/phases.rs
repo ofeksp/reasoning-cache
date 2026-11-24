@@ -577,4 +577,4 @@ fn positional_field(key: &str, child: &Value) -> Option<String> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;

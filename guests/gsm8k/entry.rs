@@ -5,10 +5,6 @@
 use arc_guest::{Error, Outputs, Value, call, load, narrate, store};
 use serde_json::json;
 
-fn err(e: Error) -> String {
-    e.to_string()
-}
-
 /// An exactly integral number with |x| < 2^53 (exact in a JSON double) as a JSON integer (e.g.
 /// 72, not 72.0), anything else as a float: a value merely close to an integer stays a float.
 fn number_json(x: f64) -> Value {
@@ -21,9 +17,7 @@ fn number_json(x: f64) -> Value {
 
 /// The number stored under the best match for `query` in the context.
 fn context_number(query: &str) -> Result<f64, String> {
-    let entry = load(query)
-        .map_err(err)?
-        .ok_or_else(|| format!("no context entry matches {query:?}"))?;
+    let entry = load(query)?.ok_or_else(|| format!("no context entry matches {query:?}"))?;
     entry
         .value
         .as_f64()
@@ -34,7 +28,7 @@ fn context_number(query: &str) -> Result<f64, String> {
 fn output_number(outputs: &Outputs, query: &str) -> Result<f64, String> {
     let loaded = outputs
         .load(query)
-        .map_err(|e| err(Error::from(e)))?
+        .map_err(Error::from)?
         .ok_or_else(|| format!("no output matches {query:?}"))?;
     let value: Value = serde_json::from_str(&loaded.value).map_err(|e| e.to_string())?;
     value
@@ -47,8 +41,7 @@ pub fn run() -> Result<(), String> {
     let fraction = context_number("fraction picked in the afternoon relative to the morning")?;
     narrate(&format!(
         "Maya picks {morning} apples in the morning and {fraction} times as many in the afternoon."
-    ))
-    .map_err(err)?;
+    ))?;
 
     let product = call(
         "multiply a number by a fraction",
@@ -56,10 +49,9 @@ pub fn run() -> Result<(), String> {
             "quantity to multiply": number_json(morning),
             "fraction to multiply by": number_json(fraction),
         }),
-    )
-    .map_err(err)?;
+    )?;
     let afternoon = output_number(&product, "the product")?;
-    narrate(&format!("In the afternoon she picks {afternoon} apples.")).map_err(err)?;
+    narrate(&format!("In the afternoon she picks {afternoon} apples."))?;
 
     let sum = call(
         "add the two quantities together",
@@ -67,9 +59,9 @@ pub fn run() -> Result<(), String> {
             "first quantity to add": number_json(morning),
             "second quantity to add": number_json(afternoon),
         }),
-    )
-    .map_err(err)?;
+    )?;
     let total = output_number(&sum, "the sum")?;
-    narrate(&format!("In total she picks {total} apples.")).map_err(err)?;
-    store("total apples picked", &number_json(total)).map_err(err)
+    narrate(&format!("In total she picks {total} apples."))?;
+    store("total apples picked", &number_json(total))?;
+    Ok(())
 }

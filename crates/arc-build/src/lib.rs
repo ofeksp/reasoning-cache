@@ -64,6 +64,8 @@ mod phases;
 pub mod prompts;
 pub mod root;
 pub mod store;
+#[cfg(test)]
+mod test_support;
 pub mod validate;
 
 pub use artifacts::{
