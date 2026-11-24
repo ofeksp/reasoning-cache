@@ -52,6 +52,12 @@ anything is sent. Until the host's compile of a built component is bounded (D55 
 build is refused after these checks pass. A --replay build compiles on the host as before and
 needs no container runtime.
 
+Exit status: 0 on success, 1 when the build or its setup failed, 2 on a usage error, 130 after
+Ctrl-C or SIGTERM. The host compiles each component natively under a watchdog (D60 c): if one
+compile runs longer than 600 s, or grows this process's resident memory by more than 8 GiB, the
+process is killed by SIGKILL (shell status 137) right after one line on stderr naming the limit;
+nothing is cleaned up first.
+
 Embeddings: until M5 a fake embedder is used, so B's reuse search ranks the library by noise,
 and the loader re-embeds every description when the cache is loaded.
 ";
@@ -308,6 +314,19 @@ mod tests {
         );
         assert!(BUILD_HELP.contains("fake embedder"));
         assert!(BUILD_HELP.contains("re-embeds"));
+    }
+
+    /// M5/02c B1: `arc build --help` documents the compile watchdog's exit status and its
+    /// limits, which are `HostConfig`'s defaults.
+    #[test]
+    fn build_help_names_the_watchdog_exit_status() {
+        assert!(BUILD_HELP.contains("killed by SIGKILL (shell status 137)"));
+        let limits = arc_host::HostConfig::default();
+        let secs = format!("longer than {} s", limits.max_compile_time.as_secs());
+        let gib = format!("more than {} GiB", limits.max_compile_rss_growth >> 30);
+        assert!(BUILD_HELP.contains(&secs), "{secs}");
+        assert!(BUILD_HELP.contains(&gib), "{gib}");
+        assert!(BUILD_HELP.contains("130 after\nCtrl-C"));
     }
 
     #[test]

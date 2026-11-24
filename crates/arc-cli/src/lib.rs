@@ -39,6 +39,8 @@ pub(crate) fn note(text: &str) {
 /// Runs `arc` on `args` (without the program name) and the environment `env`, printing to
 /// stdout and stderr. Exit code 0 on success, 1 when a build or its setup failed (or an
 /// `ARC_*`/`ANTHROPIC_*` variable is not UTF-8), 2 on a usage error, 130 after SIGINT/SIGTERM.
+/// A native compile past the compile watchdog's limits does not return: `arc-host` ends the
+/// process with SIGKILL (D60 c).
 pub fn run(args: Vec<OsString>, env: &Env) -> ExitCode {
     let command = match parse(args) {
         Ok(command) => command,

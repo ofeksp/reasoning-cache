@@ -213,6 +213,11 @@ impl CacheModule {
     /// otherwise [`HostError::BadExports`]. A component whose instantiation footprint the host
     /// cannot count exactly (D29) is [`HostError::UncountableComponent`] (its binary part also
     /// before native compilation).
+    ///
+    /// The native compilation runs under the compile watchdog (D60 c): past
+    /// `HostConfig::max_compile_time`, or when this process's resident memory grows by more
+    /// than `HostConfig::max_compile_rss_growth`, the **process ends** with SIGKILL after one
+    /// line on stderr. A watchdog that cannot start is [`HostError::CompileWatchdog`].
     pub fn compile(engine: &HostEngine, wasm: &[u8]) -> Result<Self, HostError> {
         let max = engine.config().max_component_bytes;
         if wasm.len() > max {
@@ -273,8 +278,11 @@ fn compile_native(engine: &HostEngine, wasm: &[u8]) -> Result<Component, HostErr
     engine
         .compiles
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    // The wasmtime error is dropped: its messages can quote names from the input.
-    Component::from_binary(engine.engine(), wasm).map_err(|_| HostError::InvalidComponent)
+    // Under the compile watchdog (D60 c): past its deadline or memory cap the process ends.
+    let limits = crate::watchdog::Limits::of(engine.config());
+    crate::watchdog::watched(limits, || Component::from_binary(engine.engine(), wasm))?
+        // The wasmtime error is dropped: its messages can quote names from the input.
+        .map_err(|_| HostError::InvalidComponent)
 }
 
 /// `run` is exported but is not `func() -> result<_, string>` (D26).

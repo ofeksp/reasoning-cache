@@ -1,6 +1,6 @@
-//! Resident memory of a process group, for the build's RSS watchdog (D40). Linux reads
-//! `/proc/<pid>/stat`; macOS (and other Unixes) run `/bin/ps -A -o pgid=,rss=`. A process
-//! that exits while it is being read is skipped.
+//! Resident memory of a process group, for the build's RSS watchdog (D40), and of this
+//! process, for the compile watchdog (D60 c). Linux reads `/proc/<pid>/stat`; macOS (and other
+//! Unixes) run `/bin/ps`. A process that exits while it is being read is skipped.
 
 use std::io;
 
@@ -72,4 +72,57 @@ pub(crate) fn sum_ps(output: &str, pgid: i32) -> u64 {
             (group == pgid).then_some(kib.saturating_mul(1024))
         })
         .fold(0, u64::saturating_add)
+}
+
+/// Longest a measurement of [`self_rss`] may take before it fails (the compile watchdog then
+/// ends the process, D60 c).
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub(crate) const SELF_RSS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The resident set size, in bytes, of this process alone (the compile watchdog, D60 c).
+#[cfg(target_os = "linux")]
+pub(crate) fn self_rss() -> io::Result<u64> {
+    let page = u64::try_from(rustix::param::page_size()).unwrap_or(4096);
+    let stat = std::fs::read_to_string("/proc/self/stat")?;
+    let (_, pages) =
+        parse_stat(&stat).ok_or_else(|| io::Error::other("unparseable /proc/self/stat"))?;
+    Ok(pages.saturating_mul(page))
+}
+
+/// The resident set size, in bytes, of this process alone (the compile watchdog, D60 c):
+/// `ps -o rss= -p <pid>`, killed and an error after [`SELF_RSS_TIMEOUT`].
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn self_rss() -> io::Result<u64> {
+    use std::io::Read as _;
+    let pid = rustix::process::getpid().as_raw_nonzero().get().to_string();
+    let mut child = std::process::Command::new(SOURCE)
+        .args(["-o", "rss=", "-p", &pid])
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if start.elapsed() > SELF_RSS_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    let mut out = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        stdout.read_to_string(&mut out)?;
+    }
+    if !status.success() {
+        return Err(io::Error::other(format!("ps failed: {status}")));
+    }
+    out.trim()
+        .parse::<u64>()
+        .map(|kib| kib.saturating_mul(1024))
+        .map_err(|_| io::Error::other("unparseable ps output"))
 }

@@ -22,6 +22,7 @@ mod primitives;
 mod proposals;
 mod reservation;
 mod toolchain;
+mod watchdog;
 
 use std::path::{Path, PathBuf};
 
