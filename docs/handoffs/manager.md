@@ -5,7 +5,7 @@ in flight and not yet captured by `PLAN.md`, `ARCHITECTURE.md` or the milestone 
 manager can be compacted or respawned without losing state. Update it once per milestone and at
 compaction checkpoints (`docs/ORCHESTRATION.md`, Manager).
 
-Last updated: 2026-11-24, checkpoint before a compact; design review next (user).
+Last updated: 2026-11-24, design review done; M5 leads next after the cleanup slice.
 
 ## Start here (resumed manager, M4 slices done)
 Start with `/manager` (takes the manager lease, runs `scripts/manager-status`). Reread `CLAUDE.md`, `docs/ORCHESTRATION.md` (now with orchestration review 3, #100: `wait-pr`,
@@ -58,7 +58,12 @@ Plan: `docs/slices/quality/README.md`; triage: `docs/reviews/quality-2026-11-tri
   Their assignment lines are below. After the compact, restart `scripts/watch-leads` with the args
   `scripts/manager-status` prints. If the lead agents are gone after the compact, inspect their
   branches and PRs and replace them from the handoffs.
-- **Next with the user: the post-M4 design review** (the user asked to start it right after the
+- **Design review done (2026-11-24).** Decisions are in `docs/PLAN.md`, Post-M4 design review
+  (M5 order, Q6 after `live-lite`, Haiku `live-lite` asked each time, no cache sharing before M7,
+  Q1 answered). Next: once the cleanup leads merge, spawn the container, embedder and `live-lite`
+  leads in parallel (each with its own D-number); check `HF_TOKEN` exists before the embedder
+  lead downloads weights (never print it).
+- **Was next: the post-M4 design review** (the user asked to start it right after the
   compact). Agenda:
   1. `docs/ideas.md` I3 (`live-lite`; now an M5 slice by the user's decision).
   2. The Q6 spike before the M5 specs are frozen (report attention item 1).

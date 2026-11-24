@@ -61,6 +61,20 @@ the M5 slice specs; each lead records the one it implements as a D-row.
   money, percent, …) next to its valid range; misses and fallbacks to S are logged for offline
   review. Nothing changes the cache at run time.
 
+**Post-M4 design review (user, 2026-11-24).**
+- **M5 order:** after the M4 cleanup, three parallel slices in different crates: the container,
+  the real embedder, and `live-lite`. Then the Q6 spike, then IS1–IS4 + `serve()`, then the dev-set
+  calibration and `e2e_mvp`.
+- **Q6 spike timing:** after `live-lite` has checked the plumbing, and before the IS1–IS4 /
+  `serve()` specs are frozen. The container, embedder and `live-lite` specs may be written now.
+  The manager asks again with the exact figure before running it.
+- **`live-lite` shape:** all roles on Haiku (role model override), hard cap about $0.25 per run
+  under the budget guard and D43. It runs only when the user asks in the session (same rule as
+  `gate live`); no standing approval.
+- **Cache sharing (D45):** not a goal before M7. Keep the per-user key; revisit after M6 if wanted.
+- **Q1:** the user accepts the Gemma terms and adds `HF_TOKEN` to `.env`; the ~1.2 GB download is
+  approved, so the embedder slice tests with the real weights.
+
 Dependencies: M1 → M3 → M4 → M5 → M6. M2 runs in parallel with M1 (different crates).
 
 **Quality track (user, 2026-11-23):** a whole-repo review for simplicity, reuse, design and

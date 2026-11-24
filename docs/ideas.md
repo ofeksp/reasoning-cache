@@ -111,6 +111,9 @@ repeat the same question shape are exactly where this pays off.
 
 ## I3. Cheap `live-lite` gate on cheaper models (2026-11-22)
 
+**Status: accepted (user, 2026-11-24)** as an M5 slice: all roles on Haiku, about $0.25 cap per
+run, run only when the user asks. See `docs/PLAN.md`, Post-M4 design review.
+
 **Owner's idea.** For live tests, use cheaper models than Opus (Sonnet or even Haiku), maybe
 as a `live-lite` gate. **Agenda item for the design review after M4** (the owner wants no
 live runs before M4 is finished and that review is done).
