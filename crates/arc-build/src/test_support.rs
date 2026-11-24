@@ -130,6 +130,15 @@ pub(crate) fn data_section(user: &str) -> &str {
     &user[start..end]
 }
 
+/// The problems a re-ask user turn lists in its data section (D57 c): the section's one JSON
+/// object, `{"problems": [...]}`.
+pub(crate) fn reask_problems(user: &str) -> Vec<String> {
+    let data: Value = serde_json::from_str(data_section(user).trim()).unwrap();
+    let map = data.as_object().unwrap();
+    assert_eq!(map.len(), 1, "{data}");
+    serde_json::from_value(map["problems"].clone()).unwrap()
+}
+
 /// Mixed text for the escaped-size boundary tests (X1): `<` (six bytes as sent), `"` and `\`
 /// (two each), a control character (six), a two-byte character and a plain one.
 pub(crate) const MIXED: &str = "<\"\\\u{1}\u{e9}x";

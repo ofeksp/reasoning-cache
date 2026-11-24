@@ -45,6 +45,10 @@ pub const MAX_REUSE_CANDIDATES: usize = 8;
 /// Smallest `max_reuse_bytes` a config may ask for (D41 b).
 pub const MIN_REUSE_BYTES: usize = 1024;
 
+/// Smallest `max_reply_bytes` a config may ask for (D37, D57 d): no useful artifact fits in
+/// less, and a re-ask's problem list with its counting line always fits in it.
+pub const MIN_REPLY_BYTES: usize = 1024;
+
 /// Most Stage 2 extraction round trips a config may ask for (D44 d): each one is up to
 /// `1 + max_format_retries` paid T calls and a J committee.
 pub const MAX_EXTRACTION_ROUND_TRIPS: u8 = 10;
@@ -280,6 +284,12 @@ pub enum ConfigError {
         /// The configured value.
         value: usize,
     },
+    /// `max_reply_bytes` is below [`MIN_REPLY_BYTES`] (D57 d).
+    #[error("builder config: max_reply_bytes {value} is below {MIN_REPLY_BYTES}")]
+    ReplyCapTooSmall {
+        /// The configured value.
+        value: usize,
+    },
     /// `max_build_cost` is above [`MONTHLY_CEILING`].
     #[error("builder config: max_build_cost {value} is above {MONTHLY_CEILING}")]
     BuildCostTooHigh {
@@ -322,7 +332,8 @@ impl BuilderConfig {
     /// [`MAX_FORMAT_RETRIES_CEILING`], `max_function_iterations` at most
     /// [`MAX_FUNCTION_ITERATIONS_CEILING`], `judge_committee_size` at most [`MAX_COMMITTEE_SIZE`],
     /// `reuse_candidates` (which may be 0) at most [`MAX_REUSE_CANDIDATES`] and
-    /// `max_reuse_bytes` at least [`MIN_REUSE_BYTES`], `max_build_cost` at most
+    /// `max_reuse_bytes` at least [`MIN_REUSE_BYTES`], `max_reply_bytes` at least
+    /// [`MIN_REPLY_BYTES`] (D57 d), `max_build_cost` at most
     /// [`MONTHLY_CEILING`], `extraction_round_trips` at most [`MAX_EXTRACTION_ROUND_TRIPS`],
     /// `build_attempts` at most [`MAX_BUILD_ATTEMPTS`], `caps.max_wall_time` at most
     /// [`MAX_WALL_TIME`]; every pipeline cap ([`PipelineCaps`]) at
@@ -331,7 +342,6 @@ impl BuilderConfig {
         let caps = [
             ("max_query_bytes", self.max_query_bytes),
             ("max_transcript_bytes", self.max_transcript_bytes),
-            ("max_reply_bytes", self.max_reply_bytes),
             ("max_operations", self.max_operations),
             ("max_depth", self.max_depth),
             ("max_functions", self.max_functions),
@@ -398,6 +408,10 @@ impl BuilderConfig {
             return Err(ConfigError::TooManyReuseCandidates {
                 value: self.reuse_candidates,
             });
+        }
+        if self.max_reply_bytes < MIN_REPLY_BYTES {
+            let value = self.max_reply_bytes;
+            return Err(ConfigError::ReplyCapTooSmall { value });
         }
         if self.max_reuse_bytes < MIN_REUSE_BYTES {
             return Err(ConfigError::ReuseCapTooSmall {
@@ -554,10 +568,9 @@ mod tests {
 
     #[test]
     fn invalid_config_rejected() {
-        let fields: [(&str, fn(&mut BuilderConfig)); 16] = [
+        let fields: [(&str, fn(&mut BuilderConfig)); 15] = [
             ("max_query_bytes", |c| c.max_query_bytes = 0),
             ("max_transcript_bytes", |c| c.max_transcript_bytes = 0),
-            ("max_reply_bytes", |c| c.max_reply_bytes = 0),
             ("max_operations", |c| c.max_operations = 0),
             ("max_depth", |c| c.max_depth = 0),
             ("max_functions", |c| c.max_functions = 0),
@@ -644,5 +657,26 @@ mod tests {
                 value: MIN_REUSE_BYTES - 1
             })
         );
+    }
+
+    /// D57 d (C15): `max_reply_bytes` has a 1 KiB minimum (zero included), so a re-ask's
+    /// problem list always fits it.
+    #[test]
+    fn max_reply_bytes_below_one_kib_is_refused() {
+        let mut c = BuilderConfig::default();
+        for value in [0, 1, 48, MIN_REPLY_BYTES - 1] {
+            c.max_reply_bytes = value;
+            let err = c.validate().unwrap_err();
+            assert_eq!(err, ConfigError::ReplyCapTooSmall { value });
+            let text = err.to_string();
+            assert!(
+                text.contains("max_reply_bytes") && text.contains("1024"),
+                "{text}"
+            );
+        }
+        c.max_reply_bytes = MIN_REPLY_BYTES;
+        assert_eq!(c.validate(), Ok(()));
+        assert_eq!(MIN_REPLY_BYTES, 1024);
+        assert_eq!(BuilderConfig::default().max_reply_bytes, 128 * 1024);
     }
 }

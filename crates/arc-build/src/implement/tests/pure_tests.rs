@@ -796,7 +796,8 @@ async fn truncated_reply_stops_the_loop() {
 
     // An oversized reply: an error at once, not parsed or built.
     let mut c = cfg(5, 2);
-    c.max_reply_bytes = 64;
+    c.max_reply_bytes = 1024;
+    assert!(add_reply().len() > 1024, "{}", add_reply().len());
     let (r, reqs) = implement("add", &[&add_reply(), &add_reply()], c, &env_no_build()).await;
     let err = builder_err(r.unwrap_err(), "add");
     assert!(matches!(err, PhaseError::ReplyTooLarge { .. }), "{err:?}");

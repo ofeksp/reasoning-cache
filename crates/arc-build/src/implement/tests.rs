@@ -21,7 +21,7 @@ use crate::test_support::{
     MULTIPLY_DESC, MULTIPLY_RS, PASS, ROOT_DESC, SECOND, TRANSCRIPT, analysis, body, budget,
     build_config, builder_with, built, cache_dir, cargo_home, component_at, cost_of, costly, data,
     data_section, env_full, env_with, estimate, fail, helper_reply, judge_with, memo_build,
-    paid_client, patched, private_tempdir, script, system_text, texts, wasm_path,
+    paid_client, patched, private_tempdir, reask_problems, script, system_text, texts, wasm_path,
 };
 
 /// A helper (planned as `add`) whose behaviour the first input selects, so one build serves
@@ -370,7 +370,11 @@ async fn invalid_replies_are_reasked() {
         // The re-ask carries the problem.
         let reask = &texts(&reqs[1]);
         assert_eq!(reask.len(), 3);
-        assert!(reask[2].1.contains(needle), "{needle}: {}", reask[2].1);
+        let problems = reask_problems(&reask[2].1);
+        assert!(
+            problems.iter().any(|p| p.contains(needle)),
+            "{needle}: {problems:?}"
+        );
         invalid_after_retries(r, function, needle);
     }
 }
@@ -398,6 +402,20 @@ async fn helper_passes_first_try() {
     let bytes = std::fs::read(&c.component).unwrap();
     assert_eq!(c.digest.0, <[u8; 32]>::from(Sha256::digest(&bytes)));
     assert_eq!(c.module.digest(), c.digest);
+}
+
+/// D57 a (C5): a helper whose `test_inputs` hold a list-shaped value (`children`, a
+/// struct-list key elsewhere) gets past parsing to dispatch on the first reply: no re-ask.
+#[tokio::test]
+async fn helper_with_list_shaped_test_inputs_is_accepted() {
+    let env = env();
+    let first = json!({"children": [3, 4]});
+    let reply = helper_reply(MODAL_RS, &first, &json!(4));
+    let (r, reqs) = implement("add", &[&reply], cfg(5, 0), &env).await;
+    let c = r.unwrap();
+    assert_eq!(reqs.len(), 1, "no re-ask");
+    assert_eq!(c.iterations, 1);
+    assert_eq!(c.run.inputs, json!({FIRST: first, SECOND: 4}));
 }
 
 #[tokio::test]
