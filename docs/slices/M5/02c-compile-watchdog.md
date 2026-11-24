@@ -46,9 +46,11 @@ D55 e).
   interval after the measurement that shows it. Overlapping compiles share one baseline and one
   cap, so the bound does not multiply with the number of compiles. It is measured on growth, not
   total RSS, because the process may already hold the embedder's weights. Growth from other work
-  during a compile counts too (conservative, fail closed). A failed measurement, or a watchdog
-  that cannot start, ends the process or refuses the compile with an error: never an unwatched
-  compile.
+  during a compile counts too (conservative, fail closed). Three consecutive failed measurements
+  (amended after review round 1: a single transient failure, e.g. a failed `ps` spawn, no longer
+  kills a healthy build; deadlines stay enforced throughout, and D60 c states the unmetered
+  window), or a watchdog that cannot start, end the process or refuse the compile with an error:
+  never an unwatched compile.
 - [ ] A4. A compile that finishes within both limits returns exactly what it returns today. The
   watchdog adds no error variant on the success path, and it stops when the compile returns or
   fails, so it cannot fire afterwards.
