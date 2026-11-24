@@ -93,10 +93,21 @@ pub(crate) fn self_rss() -> io::Result<u64> {
 /// `ps -o rss= -p <pid>`, killed and an error after [`SELF_RSS_TIMEOUT`].
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn self_rss() -> io::Result<u64> {
-    use std::io::Read as _;
     let pid = rustix::process::getpid().as_raw_nonzero().get().to_string();
-    let mut child = std::process::Command::new(SOURCE)
-        .args(["-o", "rss=", "-p", &pid])
+    kib_from(SOURCE, &["-o", "rss=", "-p", &pid], SELF_RSS_TIMEOUT)
+}
+
+/// Runs `program` with `args` and a cleared environment and reads one size in KiB from its
+/// stdout, as bytes; the program is killed and the call is `TimedOut` after `timeout`.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub(crate) fn kib_from(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> io::Result<u64> {
+    use std::io::Read as _;
+    let mut child = std::process::Command::new(program)
+        .args(args)
         .env_clear()
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -107,7 +118,7 @@ pub(crate) fn self_rss() -> io::Result<u64> {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if start.elapsed() > SELF_RSS_TIMEOUT {
+        if start.elapsed() > timeout {
             let _ = child.kill();
             let _ = child.wait();
             return Err(io::Error::from(io::ErrorKind::TimedOut));

@@ -172,17 +172,21 @@ pub struct HostConfig {
     /// Longest wall time one native compile of a component may take inside
     /// [`crate::CacheModule::compile`] (D60 c, default 600 s: the slowest component measured
     /// within the caps takes 77 s at 4 MiB and 300 s at 16 MiB). Past it the compile watchdog
-    /// ends the process (SIGKILL), at most one [`HostConfig::compile_poll_interval`] (plus one
-    /// measurement) later.
+    /// ends the process (SIGKILL): its timer wakes 1 ms past the earliest deadline, and the
+    /// stderr line may then take one [`HostConfig::compile_poll_interval`]; a compile that
+    /// returns past its deadline ends the process too.
     pub max_compile_time: Duration,
     /// Most growth of this process's resident memory over its value when the first of the
-    /// currently running compiles started (D60 c, default 8 GiB: the largest compile measured
-    /// within the caps grows it by about 3.3 GiB, D55 e). Shared by overlapping compiles. Past it the compile
-    /// watchdog ends the process (SIGKILL), at most one poll interval after the measurement.
+    /// currently running compiles started (D60 c, default 4 GiB: the largest growth measured
+    /// within the caps is about 3.3 GiB, D55 e). Overlapping compiles share this one cap.
+    /// Swapped or compressed memory is not resident and does not count. Past it the compile
+    /// watchdog ends the process (SIGKILL), at most one poll interval after the measurement
+    /// that shows it.
     pub max_compile_rss_growth: u64,
-    /// How often the compile watchdog checks the deadline and measures resident memory (D60 c,
-    /// default 100 ms, at least 10 ms and at most 1 s, so its cost (one `ps` of ~12 ms on
-    /// macOS) and the overshoot it allows stay bounded).
+    /// How often the compile watchdog measures resident memory (D60 c, default 100 ms, at
+    /// least 10 ms and at most 1 s, so its cost (one `ps` of ~12 ms on macOS) and the overshoot
+    /// it allows stay bounded); also the longest the timer sleeps and the most it waits for
+    /// its stderr line.
     pub compile_poll_interval: Duration,
 }
 
@@ -235,7 +239,7 @@ impl Default for HostConfig {
             max_embed_bytes: 16 * 1024 * 1024,
             max_embedding_memory_bytes: 64 * 1024 * 1024,
             max_compile_time: Duration::from_secs(600),
-            max_compile_rss_growth: 8 * 1024 * 1024 * 1024,
+            max_compile_rss_growth: 4 * 1024 * 1024 * 1024,
             compile_poll_interval: Duration::from_millis(100),
         }
     }

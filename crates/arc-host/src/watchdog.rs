@@ -3,15 +3,21 @@
 //! growth of this process's resident memory. Past either one the process ends with SIGKILL
 //! after a best-effort line on stderr (fail closed); no destructor or `atexit` handler runs.
 //!
-//! One monitor thread polls every running compile: each has its own deadline, and all share
-//! one memory baseline (taken when the first of the currently running compiles started) and
-//! the smallest cap among them. The thread exits when no compile runs. The clock, the RSS
-//! source and the terminator sit behind [`Probe`], so unit tests drive [`Watchdog::poll`] with
-//! fakes and a recording terminator; only the child-process test reaches the real one.
+//! While any compile runs, two threads watch: a **timer** that wakes at the earliest deadline
+//! (or one poll interval, whichever is sooner, and whenever a compile registers or ends), and
+//! a **sampler** that measures RSS once per poll interval outside the state lock, so a slow
+//! measurement never delays a deadline. Each compile has its own deadline; all share one
+//! memory baseline (taken when the first of the currently running compiles started) and the
+//! smallest cap among them. A compile that ends past its deadline is treated as exceeded too.
+//! The clock, the RSS source and the terminator sit behind [`Probe`], so unit tests drive the
+//! checks with fakes and a recording terminator; only the child-process tests reach the real
+//! one.
 
 use std::io;
-use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
+
+use rustix::process::{Pid, Signal};
 
 use crate::{HostConfig, HostError};
 
@@ -19,8 +25,10 @@ use crate::{HostConfig, HostError};
 pub(crate) const MIN_POLL: Duration = Duration::from_millis(10);
 /// Longest accepted [`HostConfig::compile_poll_interval`].
 pub(crate) const MAX_POLL: Duration = Duration::from_secs(1);
-/// How long the terminator waits for its stderr line before ending the process anyway.
-pub(crate) const STDERR_GRACE: Duration = Duration::from_millis(100);
+/// Consecutive failed RSS measurements that end the process (fewer are tolerated, D60 c).
+pub(crate) const MAX_FAILED_MEASUREMENTS: u32 = 3;
+/// How long past the earliest deadline the timer wakes, so `elapsed > deadline` holds.
+const TIMER_SLACK: Duration = Duration::from_millis(1);
 
 /// The limits of one compile, from its engine's [`HostConfig`].
 #[derive(Debug, Clone, Copy)]
@@ -45,8 +53,16 @@ pub(crate) trait Probe {
     fn now(&self) -> Instant;
     /// Resident memory of this process, in bytes.
     fn rss(&self) -> io::Result<u64>;
-    /// Ends the process after writing `line`; only test probes return.
-    fn terminate(&self, line: &str);
+    /// Ends the process after writing `line`, waiting at most `grace` for it; only test probes
+    /// return.
+    fn terminate(&self, line: &str, grace: Duration);
+}
+
+/// The watching threads [`Watchdog::begin`] may have to start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Task {
+    Timer,
+    Sampler,
 }
 
 #[derive(Debug)]
@@ -61,7 +77,17 @@ struct State {
     baseline: u64,
     running: Vec<Running>,
     next_id: u64,
-    monitor: bool,
+    /// Bumped whenever a new baseline is taken, so a measurement started before it is dropped.
+    generation: u64,
+    failures: u32,
+    timer: bool,
+    sampler: bool,
+}
+
+impl State {
+    fn min_poll(&self) -> Option<Duration> {
+        self.running.iter().map(|r| r.limits.poll).min()
+    }
 }
 
 /// The registry of running compiles.
@@ -69,6 +95,7 @@ struct State {
 pub(crate) struct Watchdog<P> {
     probe: P,
     state: Mutex<State>,
+    wake: Condvar,
 }
 
 impl<P: Probe> Watchdog<P> {
@@ -76,6 +103,7 @@ impl<P: Probe> Watchdog<P> {
         Self {
             probe,
             state: Mutex::default(),
+            wake: Condvar::new(),
         }
     }
 
@@ -88,22 +116,36 @@ impl<P: Probe> Watchdog<P> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Ends the process for `what`; if the (test) terminator returns, the threads stop.
+    fn fire(&self, state: &mut State, what: &str) {
+        let grace = state.min_poll().unwrap_or(MIN_POLL);
+        self.probe.terminate(&line(what), grace);
+        state.timer = false;
+        state.sampler = false;
+    }
+
     /// Registers a compile starting now and returns its id. The first of the running
-    /// compiles takes the memory baseline; when no monitor runs, `start_monitor` starts one
-    /// (under the lock, so no other compile can count on a monitor that failed to start). A
-    /// baseline that cannot be measured or a monitor that cannot start refuses the compile.
+    /// compiles takes the memory baseline; `start` starts each watching thread that is not
+    /// running (under the lock, so no compile counts on a thread that failed to start). A
+    /// baseline that cannot be measured or a thread that cannot start refuses the compile.
     pub(crate) fn begin(
         &self,
         limits: Limits,
-        start_monitor: impl FnOnce() -> io::Result<()>,
+        mut start: impl FnMut(Task) -> io::Result<()>,
     ) -> Result<u64, HostError> {
         let mut state = self.state();
         if state.running.is_empty() {
             state.baseline = self.probe.rss().map_err(HostError::CompileWatchdog)?;
+            state.generation = state.generation.wrapping_add(1);
+            state.failures = 0;
         }
-        if !state.monitor {
-            start_monitor().map_err(HostError::CompileWatchdog)?;
-            state.monitor = true;
+        if !state.timer {
+            start(Task::Timer).map_err(HostError::CompileWatchdog)?;
+            state.timer = true;
+        }
+        if !state.sampler {
+            start(Task::Sampler).map_err(HostError::CompileWatchdog)?;
+            state.sampler = true;
         }
         let id = state.next_id;
         state.next_id = state.next_id.wrapping_add(1);
@@ -113,58 +155,174 @@ impl<P: Probe> Watchdog<P> {
             started,
             limits,
         });
+        self.wake.notify_all();
         Ok(id)
     }
 
-    /// Unregisters compile `id`, so it can no longer fire.
+    /// Unregisters compile `id`, so it can no longer fire; a compile that ran past its
+    /// deadline is exceeded (A2), even though it returned between two checks.
     pub(crate) fn end(&self, id: u64) {
-        self.state().running.retain(|r| r.id != id);
+        let mut state = self.state();
+        let now = self.probe.now();
+        if let Some(r) = state.running.iter().find(|r| r.id == id) {
+            let elapsed = now.saturating_duration_since(r.started);
+            if elapsed > r.limits.deadline {
+                let what = deadline_text(r.limits.deadline, elapsed);
+                self.fire(&mut state, &what);
+            }
+        }
+        state.running.retain(|r| r.id != id);
+        self.wake.notify_all();
     }
 
-    /// One poll: terminates on the first limit exceeded, else returns how long to sleep, or
-    /// `None` (and the monitor stops) when no compile runs. The lock is held while terminating,
-    /// so no compile can end and nothing can unregister meanwhile.
-    pub(crate) fn poll(&self) -> Option<Duration> {
-        let mut state = self.state();
-        if state.running.is_empty() {
-            state.monitor = false;
+    /// The timer's check: fires on the first deadline exceeded, else returns how long to wait
+    /// (until just past the earliest deadline, at most the shortest poll interval), or `None`
+    /// (and the timer stops) when no compile runs.
+    fn check_deadlines(&self, state: &mut State) -> Option<Duration> {
+        if state.running.is_empty() || !state.timer {
+            state.timer = false;
             return None;
         }
         let now = self.probe.now();
+        let mut wait = state.min_poll()?;
         for r in &state.running {
             let elapsed = now.saturating_duration_since(r.started);
-            if elapsed > r.limits.deadline {
-                self.probe.terminate(&line(&format!(
-                    "compile time limit {:?} exceeded (elapsed {elapsed:?})",
-                    r.limits.deadline
-                )));
+            // `None` exactly when `elapsed > deadline`.
+            let Some(left) = r.limits.deadline.checked_sub(elapsed) else {
+                let what = deadline_text(r.limits.deadline, elapsed);
+                self.fire(state, &what);
                 return None;
-            }
+            };
+            wait = wait.min(left.saturating_add(TIMER_SLACK));
         }
-        let cap = state.running.iter().map(|r| r.limits.growth).min()?;
-        match self.probe.rss() {
-            Ok(rss) if rss.saturating_sub(state.baseline) > cap => {
-                self.probe.terminate(&line(&format!(
-                    "compile memory growth limit {cap} bytes exceeded (growth {} bytes)",
-                    rss.saturating_sub(state.baseline)
-                )));
-                None
-            }
-            Ok(_) => state.running.iter().map(|r| r.limits.poll).min(),
-            Err(e) => {
-                self.probe.terminate(&line(&format!(
-                    "resident memory measurement failed ({})",
-                    e.kind()
-                )));
-                None
-            }
+        Some(wait)
+    }
+
+    /// One timer check under the lock (tests).
+    #[cfg(test)]
+    pub(crate) fn timer_step(&self) -> Option<Duration> {
+        self.check_deadlines(&mut self.state())
+    }
+
+    /// The timer thread: checks, then waits on the condition variable (woken when a compile
+    /// registers or ends) until the next check.
+    fn run_timer(&self) {
+        let mut state = self.state();
+        while let Some(wait) = self.check_deadlines(&mut state) {
+            state = self
+                .wake
+                .wait_timeout(state, wait)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
     }
+
+    /// One sampler step: measures RSS outside the lock, then, if the same compiles' baseline
+    /// still holds, fires when the growth is over the smallest cap or after
+    /// [`MAX_FAILED_MEASUREMENTS`] consecutive failures. Returns the pause before the next
+    /// step, or `None` (and the sampler stops) when no compile runs.
+    pub(crate) fn sample(&self) -> Option<Duration> {
+        let generation = {
+            let mut state = self.state();
+            if state.running.is_empty() || !state.sampler {
+                state.sampler = false;
+                return None;
+            }
+            state.generation
+        };
+        let measured = self.probe.rss();
+        let mut state = self.state();
+        if state.running.is_empty() || !state.sampler {
+            state.sampler = false;
+            return None;
+        }
+        if state.generation != generation {
+            // Every compile it was taken for has returned: measure again for the new ones.
+            return Some(Duration::ZERO);
+        }
+        let cap = state.running.iter().map(|r| r.limits.growth).min()?;
+        match measured {
+            Ok(rss) => {
+                state.failures = 0;
+                let growth = rss.saturating_sub(state.baseline);
+                if growth > cap {
+                    let what = format!(
+                        "compile memory growth limit {cap} bytes exceeded (growth {growth} bytes)"
+                    );
+                    self.fire(&mut state, &what);
+                    return None;
+                }
+            }
+            Err(e) => {
+                state.failures = state.failures.saturating_add(1);
+                if state.failures >= MAX_FAILED_MEASUREMENTS {
+                    let what = format!(
+                        "resident memory measurement failed {} times in a row ({})",
+                        state.failures,
+                        e.kind()
+                    );
+                    self.fire(&mut state, &what);
+                    return None;
+                }
+            }
+        }
+        state.min_poll()
+    }
+
+    /// The sampler thread.
+    fn run_sampler(&self) {
+        while let Some(pause) = self.sample() {
+            std::thread::sleep(pause);
+        }
+    }
+}
+
+fn deadline_text(deadline: Duration, elapsed: Duration) -> String {
+    format!("compile time limit {deadline:?} exceeded (elapsed {elapsed:?})")
 }
 
 /// The stderr line for `what` (B1): no component bytes, no paths.
 pub(crate) fn line(what: &str) -> String {
     format!("arc: compile watchdog: {what}; ending the process with SIGKILL")
+}
+
+/// Process groups of running host builds (`guest_build::run_group`), killed before the
+/// watchdog ends the process, since their wall timeout is a thread of this process (D60 c).
+static BUILD_GROUPS: Mutex<Vec<Pid>> = Mutex::new(Vec::new());
+
+fn build_groups() -> MutexGuard<'static, Vec<Pid>> {
+    BUILD_GROUPS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A registered build process group, unregistered on drop. Drop it before the group's leader
+/// is reaped, so a group kill can never reach a reused id.
+#[derive(Debug)]
+pub(crate) struct BuildGroup(Pid);
+
+impl BuildGroup {
+    pub(crate) fn register(leader: Pid) -> Self {
+        build_groups().push(leader);
+        Self(leader)
+    }
+}
+
+impl Drop for BuildGroup {
+    fn drop(&mut self) {
+        let mut groups = build_groups();
+        if let Some(at) = groups.iter().position(|&p| p == self.0) {
+            groups.swap_remove(at);
+        }
+    }
+}
+
+/// SIGKILLs every registered build process group and returns the registry still locked, so
+/// none is unregistered (and reaped) afterwards.
+pub(crate) fn kill_build_groups() -> MutexGuard<'static, Vec<Pid>> {
+    let groups = build_groups();
+    for &leader in groups.iter() {
+        let _ = rustix::process::kill_process_group(leader, Signal::KILL);
+    }
+    groups
 }
 
 /// The real clock, RSS source and terminator.
@@ -180,7 +338,8 @@ impl Probe for Real {
         crate::rss::self_rss()
     }
 
-    fn terminate(&self, line: &str) {
+    fn terminate(&self, line: &str, grace: Duration) {
+        let _groups = kill_build_groups();
         // The write runs on its own thread, so a full pipe cannot hold the end back past the
         // grace; it bypasses std's stderr lock (`write` on fd 2), which another thread may hold.
         let text = format!("{line}\n").into_bytes();
@@ -198,10 +357,15 @@ impl Probe for Real {
             let _ = done.send(());
         });
         if writer.is_ok() {
-            let _ = written.recv_timeout(STDERR_GRACE);
+            let _ = written.recv_timeout(grace);
         }
-        let _ =
-            rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
+        // On macOS `kill` can return before the signal lands: wait for it rather than
+        // reaching `abort` (SIGABRT would race it). Only a failed `kill` aborts.
+        if rustix::process::kill_process(rustix::process::getpid(), Signal::KILL).is_ok() {
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
         std::process::abort();
     }
 }
@@ -230,16 +394,14 @@ pub(crate) fn watched_by<P: Probe + Send + Sync, T>(
     limits: Limits,
     compile: impl FnOnce() -> T,
 ) -> Result<T, HostError> {
-    let id = watchdog.begin(limits, || {
+    let id = watchdog.begin(limits, |task| {
+        let (name, run): (&str, fn(&Watchdog<P>)) = match task {
+            Task::Timer => ("arc-compile-timer", Watchdog::run_timer),
+            Task::Sampler => ("arc-compile-sampler", Watchdog::run_sampler),
+        };
         std::thread::Builder::new()
-            .name("arc-compile-watchdog".into())
-            .spawn(move || {
-                let mut pause = Some(limits.poll);
-                while let Some(next) = pause {
-                    std::thread::sleep(next);
-                    pause = watchdog.poll();
-                }
-            })
+            .name(name.into())
+            .spawn(move || run(watchdog))
             .map(drop)
     })?;
     let registration = Registration(watchdog, id);

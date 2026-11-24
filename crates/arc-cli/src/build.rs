@@ -337,9 +337,9 @@ pub(crate) fn live_compile_gate() -> Result<(), String> {
         return Ok(());
     }
     Err(
-        "the container build environment is ready, but live builds stay refused until the \
-         host's compile of a built component is bounded (D55 e); nothing was sent. Pass \
-         --replay DIR for a free replayed build"
+        "the container build environment is ready, but live builds stay refused until slice \
+         M5/02b (build staging and cancellation) lands; the compile bound of D55 e is in place \
+         (D60 c); nothing was sent. Pass --replay DIR for a free replayed build"
             .to_owned(),
     )
 }

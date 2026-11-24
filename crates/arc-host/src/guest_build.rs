@@ -201,6 +201,9 @@ pub(crate) fn run_group(cmd: Command, options: &BuildOptions) -> Result<GroupRun
     let mut next_rss = Instant::now();
     // cargo leads its own group, so its pid is the group id.
     let pid = rustix::process::Pid::from_child(&child);
+    // Killed by the compile watchdog before it ends the process (D60 c); unregistered before
+    // cargo is reaped.
+    let group = crate::watchdog::BuildGroup::register(pid);
     loop {
         // Exited, but not reaped yet (`NOWAIT`): until it is, its pid (the group id) cannot be
         // reused, so the group kill below cannot hit another group.
@@ -209,6 +212,7 @@ pub(crate) fn run_group(cmd: Command, options: &BuildOptions) -> Result<GroupRun
         match waitid(WaitId::Pid(pid), opts) {
             Ok(Some(_)) => break,
             Ok(None) if Instant::now() >= deadline => {
+                drop(group);
                 let group_killed = kill_group(&mut child);
                 return Err(HostError::BuildTimeout {
                     after: options.timeout,
@@ -217,6 +221,7 @@ pub(crate) fn run_group(cmd: Command, options: &BuildOptions) -> Result<GroupRun
             }
             Ok(None) => {}
             Err(errno) => {
+                drop(group);
                 kill_group(&mut child);
                 return Err(HostError::Io {
                     path: program,
@@ -230,6 +235,7 @@ pub(crate) fn run_group(cmd: Command, options: &BuildOptions) -> Result<GroupRun
             next_rss = Instant::now().checked_add(interval).unwrap_or(deadline);
             match crate::rss::group_rss(pid.as_raw_nonzero().get()) {
                 Ok(rss) if rss > max => {
+                    drop(group);
                     let group_killed = kill_group(&mut child);
                     return Err(HostError::BuildMemoryExceeded {
                         rss,
@@ -240,6 +246,7 @@ pub(crate) fn run_group(cmd: Command, options: &BuildOptions) -> Result<GroupRun
                 Ok(_) => {}
                 Err(source) => {
                     // Fail closed: a build the watchdog cannot measure does not go on.
+                    drop(group);
                     kill_group(&mut child);
                     return Err(HostError::Io {
                         path: PathBuf::from(crate::rss::SOURCE),
@@ -253,6 +260,7 @@ pub(crate) fn run_group(cmd: Command, options: &BuildOptions) -> Result<GroupRun
     // A group member that outlived cargo (and may hold its pipes open) goes too; cargo is still
     // an unreaped zombie here, so the group id is still ours (ESRCH if no member is left).
     let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    drop(group);
     let status = child.wait().map_err(|source| HostError::Io {
         path: program,
         source,

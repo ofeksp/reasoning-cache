@@ -3,45 +3,66 @@
 //! exercised in child processes by `tests/compile_watchdog.rs`.
 
 use std::io;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::watchdog::{Limits, MAX_POLL, MIN_POLL, Probe, Watchdog, line, watched_by};
+use crate::watchdog::{
+    BuildGroup, Limits, MAX_FAILED_MEASUREMENTS, MAX_POLL, MIN_POLL, Probe, Task, Watchdog,
+    kill_build_groups, line, watched_by,
+};
 use crate::{HostConfig, HostError};
 
-/// A clock moved by hand, an RSS value set by hand (`None`: the measurement fails) and a
-/// terminator that records its line and returns.
+type Hook = Box<dyn FnOnce() + Send>;
+
+/// A clock moved by hand (or the real one), an RSS value set by hand (`None`: the measurement
+/// fails) that may take real time, a hook run once inside the next measurement, and a
+/// terminator that records its line, its grace and when it was called, and returns.
 struct Fake {
     start: Instant,
+    real_clock: bool,
     offset: Mutex<Duration>,
     rss: Mutex<Option<u64>>,
-    lines: Mutex<Vec<String>>,
+    rss_delay: Mutex<Duration>,
+    hook: Mutex<Option<Hook>>,
+    fired: Mutex<Vec<(String, Duration, Instant)>>,
 }
 
 impl Fake {
     fn new(rss: u64) -> Self {
         Self {
             start: Instant::now(),
+            real_clock: false,
             offset: Mutex::new(Duration::ZERO),
             rss: Mutex::new(Some(rss)),
-            lines: Mutex::default(),
+            rss_delay: Mutex::new(Duration::ZERO),
+            hook: Mutex::default(),
+            fired: Mutex::default(),
         }
     }
 }
 
 impl Probe for Fake {
     fn now(&self) -> Instant {
+        if self.real_clock {
+            return Instant::now();
+        }
         self.start + *self.offset.lock().unwrap()
     }
     fn rss(&self) -> io::Result<u64> {
+        let hook = self.hook.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        std::thread::sleep(*self.rss_delay.lock().unwrap());
         self.rss
             .lock()
             .unwrap()
             .ok_or_else(|| io::Error::other("x"))
     }
-    fn terminate(&self, line: &str) {
-        self.lines.lock().unwrap().push(line.to_owned());
+    fn terminate(&self, line: &str, grace: Duration) {
+        let fired = (line.to_owned(), grace, Instant::now());
+        self.fired.lock().unwrap().push(fired);
     }
 }
 
@@ -49,32 +70,47 @@ fn dog(rss: u64) -> Watchdog<Fake> {
     Watchdog::new(Fake::new(rss))
 }
 
+/// A watchdog that lives for the rest of the test process (its threads may outlive the test).
+fn leaked(probe: Fake) -> &'static Watchdog<Fake> {
+    Box::leak(Box::new(Watchdog::new(probe)))
+}
+
 fn at(w: &Watchdog<Fake>, offset: Duration) {
-    *probe(w).offset.lock().unwrap() = offset;
+    *w.probe().offset.lock().unwrap() = offset;
 }
 
 fn set_rss(w: &Watchdog<Fake>, rss: Option<u64>) {
-    *probe(w).rss.lock().unwrap() = rss;
-}
-
-fn probe(w: &Watchdog<Fake>) -> &Fake {
-    w.probe()
+    *w.probe().rss.lock().unwrap() = rss;
 }
 
 fn lines(w: &Watchdog<Fake>) -> Vec<String> {
-    probe(w).lines.lock().unwrap().clone()
+    w.probe()
+        .fired
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|f| f.0.clone())
+        .collect()
 }
 
 fn limits(deadline_ms: u64, growth: u64) -> Limits {
     Limits {
         deadline: Duration::from_millis(deadline_ms),
         growth,
-        poll: Duration::from_millis(100),
+        poll: 100 * MS,
     }
 }
 
 fn begin(w: &Watchdog<Fake>, l: Limits) -> u64 {
-    w.begin(l, || Ok(())).unwrap()
+    w.begin(l, |_| Ok(())).unwrap()
+}
+
+/// Counts the threads `begin` asks for.
+fn counting(started: &AtomicUsize) -> impl FnMut(Task) -> io::Result<()> + '_ {
+    |_| {
+        started.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
 }
 
 const MS: Duration = Duration::from_millis(1);
@@ -82,17 +118,25 @@ const NS: Duration = Duration::from_nanos(1);
 /// No line: the terminator was not called.
 const NONE: [String; 0] = [];
 
-/// A2: the deadline fires once the compile has run longer than it, not before.
+/// A2: the deadline fires once the compile has run longer than it, not before, and the timer
+/// waits until just past the earliest deadline (at most one poll interval).
 #[test]
 fn deadline_fires_past_the_deadline_and_not_before() {
     let w = dog(1000);
     at(&w, 5 * MS);
     begin(&w, limits(1000, u64::MAX));
+    assert_eq!(w.timer_step(), Some(100 * MS), "one poll interval");
+    at(&w, 5 * MS + 950 * MS);
+    assert_eq!(
+        w.timer_step(),
+        Some(51 * MS),
+        "until 1 ms past the deadline"
+    );
     at(&w, 5 * MS + Duration::from_secs(1));
-    assert_eq!(w.poll(), Some(100 * MS), "at the deadline: still running");
+    assert_eq!(w.timer_step(), Some(MS), "at the deadline: still running");
     assert_eq!(lines(&w), NONE);
     at(&w, 5 * MS + Duration::from_secs(1) + NS);
-    assert_eq!(w.poll(), None);
+    assert_eq!(w.timer_step(), None);
     assert_eq!(
         lines(&w),
         [line(
@@ -101,18 +145,37 @@ fn deadline_fires_past_the_deadline_and_not_before() {
     );
 }
 
+/// A2 (Codex blocker): a compile that passes its deadline between two checks and then returns
+/// is exceeded when it ends, never a success; one that ends in time is not.
+#[test]
+fn completion_after_deadline_before_next_poll_terminates() {
+    let w = leaked(Fake::new(1000));
+    let l = limits(1000, u64::MAX);
+    watched_by(w, l, || at(w, Duration::from_secs(1))).unwrap();
+    assert_eq!(lines(w), NONE, "ended at the deadline");
+    let base = Duration::from_secs(10);
+    at(w, base);
+    watched_by(w, l, || at(w, base + Duration::from_secs(1) + NS)).unwrap();
+    assert_eq!(
+        lines(w),
+        [line(
+            "compile time limit 1s exceeded (elapsed 1.000000001s)"
+        )]
+    );
+}
+
 /// A3: growth over the cap fires, growth at the cap does not; the baseline is the RSS when the
-/// compile started, not when the watchdog was made or first polled.
+/// first running compile started, and a compile starting while another runs shares it.
 #[test]
 fn growth_over_the_cap_fires_from_the_compile_start_baseline() {
     let w = dog(100);
     set_rss(&w, Some(1000));
     begin(&w, limits(60_000, 4000));
     set_rss(&w, Some(5000));
-    assert_eq!(w.poll(), Some(100 * MS), "growth 4000 is at the cap");
+    assert_eq!(w.sample(), Some(100 * MS), "growth 4000 is at the cap");
     assert_eq!(lines(&w), NONE);
     set_rss(&w, Some(5001));
-    assert_eq!(w.poll(), None);
+    assert_eq!(w.sample(), None);
     assert_eq!(
         lines(&w),
         [line(
@@ -120,13 +183,12 @@ fn growth_over_the_cap_fires_from_the_compile_start_baseline() {
         )]
     );
 
-    // A compile that starts while another runs shares the first one's baseline.
     let w = dog(1000);
     begin(&w, limits(60_000, 1000));
     set_rss(&w, Some(1800));
     begin(&w, limits(60_000, 1000));
     set_rss(&w, Some(2001));
-    assert_eq!(w.poll(), None);
+    assert_eq!(w.sample(), None);
     assert_eq!(
         lines(&w),
         [line(
@@ -135,52 +197,109 @@ fn growth_over_the_cap_fires_from_the_compile_start_baseline() {
     );
 }
 
-/// A3: a failed measurement while a compile runs fires; one at the start refuses the compile,
-/// which is then not registered.
+/// A3, A4 (Codex M3, rust m2): RSS is measured outside the lock; a measurement taken for
+/// compiles that all returned meanwhile is dropped, not acted on against the new compile's
+/// baseline.
 #[test]
-fn failed_measurement_fires_or_refuses() {
+fn measurement_for_returned_compiles_is_dropped() {
+    let w = leaked(Fake::new(1000));
+    let first = begin(w, limits(60_000, 100));
+    set_rss(w, Some(5000));
+    *w.probe().hook.lock().unwrap() = Some(Box::new(move || {
+        w.end(first);
+        // The new compile's baseline is the 5000 it measures now.
+        begin(w, limits(60_000, 100));
+    }));
+    assert_eq!(w.sample(), Some(Duration::ZERO), "dropped, measure again");
+    assert_eq!(lines(w), NONE);
+    assert_eq!(
+        w.sample(),
+        Some(100 * MS),
+        "no growth over the new baseline"
+    );
+    assert_eq!(lines(w), NONE);
+}
+
+/// A3 (security m1, rust m3): fewer than `MAX_FAILED_MEASUREMENTS` consecutive failures are
+/// tolerated and a success resets the count; that many in a row end the process.
+#[test]
+fn consecutive_failed_measurements_fire() {
+    assert_eq!(MAX_FAILED_MEASUREMENTS, 3);
     let w = dog(1000);
     begin(&w, limits(60_000, 4000));
     set_rss(&w, None);
-    assert_eq!(w.poll(), None);
+    assert_eq!(w.sample(), Some(100 * MS));
+    assert_eq!(w.sample(), Some(100 * MS));
+    set_rss(&w, Some(1000));
+    assert_eq!(w.sample(), Some(100 * MS), "a success resets the count");
+    set_rss(&w, None);
+    assert_eq!(w.sample(), Some(100 * MS));
+    assert_eq!(w.sample(), Some(100 * MS));
+    assert_eq!(lines(&w), NONE);
+    assert_eq!(w.sample(), None);
     assert_eq!(
         lines(&w),
-        [line("resident memory measurement failed (other error)")]
+        [line(
+            "resident memory measurement failed 3 times in a row (other error)"
+        )]
     );
+}
 
+/// A3: a baseline that cannot be measured refuses the compile, which is then not registered.
+#[test]
+fn failed_baseline_refuses() {
     let w = dog(1000);
     set_rss(&w, None);
     let started = AtomicUsize::new(0);
-    let refused = w.begin(limits(1, 1), || {
-        started.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    });
+    let refused = w.begin(limits(1, 1), counting(&started));
     assert!(matches!(refused, Err(HostError::CompileWatchdog(_))));
     assert_eq!(started.load(Ordering::SeqCst), 0);
     set_rss(&w, Some(1000));
     at(&w, Duration::from_secs(9));
-    assert_eq!(w.poll(), None, "nothing registered");
+    assert_eq!(w.timer_step(), None, "nothing registered");
+    assert_eq!(w.sample(), None, "nothing registered");
     assert_eq!(lines(&w), NONE);
 }
 
-/// A3: a monitor that cannot start refuses the compile; the next compile tries again.
+/// A3: a watching thread that cannot start refuses the compile; the next compile tries again,
+/// and both threads serve every compile.
 #[test]
-fn monitor_that_cannot_start_refuses() {
-    let w = dog(1000);
-    let refused = w.begin(limits(1, 1), || Err(io::Error::other("no thread")));
-    assert!(matches!(refused, Err(HostError::CompileWatchdog(_))));
-    let started = AtomicUsize::new(0);
-    let start = || {
-        started.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    };
-    w.begin(limits(1, 1), start).unwrap();
-    w.begin(limits(1, 1), start).unwrap();
-    assert_eq!(started.load(Ordering::SeqCst), 1, "one monitor for both");
+fn watching_thread_that_cannot_start_refuses() {
+    for failing in [Task::Timer, Task::Sampler] {
+        let w = dog(1000);
+        let refused = w.begin(limits(1, 1), |task| {
+            if task == failing {
+                Err(io::Error::other("no thread"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(refused, Err(HostError::CompileWatchdog(_))));
+        let started = AtomicUsize::new(0);
+        w.begin(limits(1, 1), counting(&started)).unwrap();
+        w.begin(limits(1, 1), counting(&started)).unwrap();
+        let expected = if failing == Task::Timer { 2 } else { 1 };
+        assert_eq!(started.load(Ordering::SeqCst), expected, "{failing:?}");
+    }
 }
 
-/// A4: an ended compile can no longer fire, and the monitor stops once nothing runs; the next
-/// compile starts a new one and takes a new baseline.
+/// Rust n1: once the (test) terminator returns, the threads stop and the next compile starts
+/// new ones.
+#[test]
+fn threads_restart_after_a_returning_terminator() {
+    let w = dog(1000);
+    begin(&w, limits(1000, u64::MAX));
+    at(&w, Duration::from_secs(2));
+    assert_eq!(w.timer_step(), None);
+    assert_eq!(w.sample(), None, "the sampler stopped too");
+    let started = AtomicUsize::new(0);
+    w.begin(limits(60_000, u64::MAX), counting(&started))
+        .unwrap();
+    assert_eq!(started.load(Ordering::SeqCst), 2);
+}
+
+/// A4: an ended compile can no longer fire, and the threads stop once nothing runs; the next
+/// compile starts new ones and takes a new baseline.
 #[test]
 fn ended_compile_cannot_fire() {
     let w = dog(1000);
@@ -188,23 +307,20 @@ fn ended_compile_cannot_fire() {
     w.end(id);
     at(&w, Duration::from_secs(10));
     set_rss(&w, Some(1 << 40));
-    assert_eq!(w.poll(), None, "the monitor stops");
+    assert_eq!(w.timer_step(), None, "the timer stops");
+    assert_eq!(w.sample(), None, "the sampler stops");
     assert_eq!(lines(&w), NONE);
     let started = AtomicUsize::new(0);
-    w.begin(limits(60_000, 10), || {
-        started.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(started.load(Ordering::SeqCst), 1, "a new monitor");
-    assert_eq!(w.poll(), Some(100 * MS), "new baseline: no growth");
+    w.begin(limits(60_000, 10), counting(&started)).unwrap();
+    assert_eq!(started.load(Ordering::SeqCst), 2, "new threads");
+    assert_eq!(w.sample(), Some(100 * MS), "new baseline: no growth");
 }
 
 /// A4: [`watched_by`] returns the compile's own result, on success and on error, and the
 /// compile is unregistered afterwards, also when it unwinds.
 #[test]
 fn watched_returns_the_result_and_unregisters() {
-    let w: &'static Watchdog<Fake> = Box::leak(Box::new(dog(1000)));
+    let w = leaked(Fake::new(1000));
     let l = limits(1000, 10);
     assert_eq!(watched_by(w, l, || Ok::<u8, u8>(7)).unwrap(), Ok(7));
     assert_eq!(watched_by(w, l, || Err::<u8, u8>(3)).unwrap(), Err(3));
@@ -212,12 +328,13 @@ fn watched_returns_the_result_and_unregisters() {
     assert!(unwound.is_err());
     at(w, Duration::from_secs(10));
     set_rss(w, Some(1 << 40));
-    assert_eq!(w.poll(), None, "nothing is registered");
+    assert_eq!(w.timer_step(), None, "nothing is registered");
+    assert_eq!(w.sample(), None, "nothing is registered");
     assert_eq!(lines(w), NONE);
 }
 
 /// A5: concurrent compiles each have their own deadline and share one baseline and the
-/// smallest cap; the poll interval is the shortest.
+/// smallest cap; the poll interval is the shortest, and so is the stderr grace (Codex M4).
 #[test]
 fn concurrent_compiles_have_own_deadlines_and_share_the_cap() {
     let w = dog(1000);
@@ -228,35 +345,36 @@ fn concurrent_compiles_have_own_deadlines_and_share_the_cap() {
     b_limits.poll = 30 * MS;
     begin(&w, b_limits);
     set_rss(&w, Some(1500));
-    assert_eq!(w.poll(), None, "growth 500 over a's cap of 100");
+    assert_eq!(w.sample(), None, "growth 500 over a's cap of 100");
+    let fired = w.probe().fired.lock().unwrap().clone();
     assert_eq!(
-        lines(&w),
-        [line(
-            "compile memory growth limit 100 bytes exceeded (growth 500 bytes)"
-        )]
+        fired.iter().map(|f| (f.0.clone(), f.1)).collect::<Vec<_>>(),
+        [(
+            line("compile memory growth limit 100 bytes exceeded (growth 500 bytes)"),
+            30 * MS
+        )],
+        "the grace is the shortest poll interval"
     );
 
     let w = dog(1000);
     let a = begin(&w, limits(1000, 100));
     at(&w, 500 * MS);
-    let mut b_limits = limits(5000, 1000);
-    b_limits.poll = 30 * MS;
     begin(&w, b_limits);
     set_rss(&w, Some(1500));
     w.end(a);
     assert_eq!(
-        w.poll(),
+        w.sample(),
         Some(30 * MS),
         "b alone: cap 1000, baseline still 1000"
     );
     at(&w, Duration::from_millis(5500));
     assert_eq!(
-        w.poll(),
-        Some(30 * MS),
+        w.timer_step(),
+        Some(MS),
         "b's own deadline is 5 s from its start"
     );
     at(&w, Duration::from_millis(5500) + NS);
-    assert_eq!(w.poll(), None);
+    assert_eq!(w.timer_step(), None);
     assert_eq!(
         lines(&w),
         [line(
@@ -269,7 +387,7 @@ fn concurrent_compiles_have_own_deadlines_and_share_the_cap() {
     at(&w, 500 * MS);
     begin(&w, limits(5000, u64::MAX));
     at(&w, Duration::from_secs(1) + NS);
-    assert_eq!(w.poll(), None);
+    assert_eq!(w.timer_step(), None);
     assert_eq!(
         lines(&w),
         [line(
@@ -278,13 +396,92 @@ fn concurrent_compiles_have_own_deadlines_and_share_the_cap() {
     );
 }
 
+/// The first deadline line fired, and how long after `from` it fired.
+fn first_fired(w: &Watchdog<Fake>, from: Instant) -> (String, Duration) {
+    let fired = w.probe().fired.lock().unwrap();
+    let (text, _, when) = fired.first().expect("the terminator was not called");
+    (text.clone(), when.saturating_duration_since(from))
+}
+
+/// A2 (Codex M2): a compile that registers while the timer sleeps a 1 s interval for another
+/// compile wakes it, so its 20 ms deadline is detected about then, not up to 1 s later.
+#[test]
+fn shorter_interval_registration_wakes_sleeping_monitor() {
+    let mut probe = Fake::new(1000);
+    probe.real_clock = true;
+    let w = leaked(probe);
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let slow = Limits {
+        deadline: Duration::from_secs(60),
+        growth: u64::MAX,
+        poll: MAX_POLL,
+    };
+    let first = std::thread::spawn(move || watched_by(w, slow, || wait.recv()).unwrap());
+    std::thread::sleep(100 * MS);
+    let fast = Limits {
+        deadline: 20 * MS,
+        growth: u64::MAX,
+        poll: MIN_POLL,
+    };
+    let start = Instant::now();
+    watched_by(w, fast, || std::thread::sleep(400 * MS)).unwrap();
+    let (text, after) = first_fired(w, start);
+    release.send(()).unwrap();
+    first.join().unwrap().unwrap();
+    assert!(text.contains("compile time limit 20ms exceeded"), "{text}");
+    assert!(after < 200 * MS, "detected {after:?} after the start");
+}
+
+/// A2 (Codex M3): an RSS measurement that takes 600 ms does not delay the deadline check.
+#[test]
+fn slow_rss_does_not_delay_deadline() {
+    let mut probe = Fake::new(1000);
+    probe.real_clock = true;
+    let w = leaked(probe);
+    let fast = Limits {
+        deadline: 30 * MS,
+        growth: u64::MAX,
+        poll: MIN_POLL,
+    };
+    // Every measurement is slow (the baseline's too, but it is taken before the compile starts).
+    *w.probe().rss_delay.lock().unwrap() = 600 * MS;
+    let started = Arc::new(Mutex::new(None));
+    let s = Arc::clone(&started);
+    watched_by(w, fast, || {
+        *s.lock().unwrap() = Some(Instant::now());
+        std::thread::sleep(400 * MS);
+    })
+    .unwrap();
+    let start = started.lock().unwrap().unwrap();
+    let (text, after) = first_fired(w, start);
+    assert!(text.contains("compile time limit 30ms exceeded"), "{text}");
+    assert!(after < 200 * MS, "detected {after:?} after the start");
+}
+
+/// Codex M5: the terminator's first step SIGKILLs every registered build process group.
+#[test]
+fn registered_build_groups_are_killed() {
+    use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = rustix::process::Pid::from_child(&child);
+    let group = BuildGroup::register(pid);
+    drop(kill_build_groups());
+    let status = child.wait().unwrap();
+    drop(group);
+    assert_eq!(status.signal(), Some(9));
+}
+
 /// A6: the limits are mandatory: zero is refused, and the poll interval has a floor and a
 /// ceiling. The defaults are D60 c's.
 #[test]
 fn compile_limits_are_validated() {
     let d = HostConfig::default();
     assert_eq!(d.max_compile_time, Duration::from_secs(600));
-    assert_eq!(d.max_compile_rss_growth, 8 << 30);
+    assert_eq!(d.max_compile_rss_growth, 4 << 30);
     assert_eq!(d.compile_poll_interval, 100 * MS);
     let field = |c: HostConfig| match c.validate() {
         Err(HostError::InvalidConfig { field, .. }) => field,
@@ -341,4 +538,65 @@ fn line_text() {
 #[test]
 fn self_rss_measures_this_process() {
     assert!(crate::rss::self_rss().unwrap() > 1 << 20);
+}
+
+/// The macOS measurement's timeout (tests m-1): a program that does not exit is killed and the
+/// call is `TimedOut`, so a hung `ps` cannot park the sampler.
+#[test]
+fn rss_command_times_out() {
+    let start = Instant::now();
+    let err = crate::rss::kib_from("/bin/sleep", &["10"], 300 * MS).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(
+        crate::rss::kib_from("/bin/echo", &["12"], Duration::from_secs(5)).unwrap(),
+        12 * 1024
+    );
+}
+
+/// The child half of [`self_rss_excludes_the_process_group`]: holds 512 MiB resident.
+#[test]
+fn rt_rss_hog() {
+    if std::env::var_os("ARC_RT_RSS_HOG").is_none() {
+        return;
+    }
+    let hog = vec![1_u8; 512 << 20];
+    println!("READY {}", hog.iter().map(|&b| u64::from(b)).sum::<u64>());
+    std::thread::sleep(Duration::from_secs(30));
+}
+
+/// A3 (tests m-3, Codex m7): the watchdog measures this process, not its process group: a
+/// child in the same group that alone grows by 512 MiB does not count.
+#[test]
+fn self_rss_excludes_the_process_group() {
+    use std::io::BufRead as _;
+    let before = crate::rss::self_rss().unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tests::watchdog::rt_rss_hog",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("ARC_RT_RSS_HOG", "1")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = io::BufReader::new(child.stdout.take().unwrap());
+    let mut l = String::new();
+    while out.read_line(&mut l).unwrap() > 0 && !l.contains("READY") {
+        l.clear();
+    }
+    let with_child = crate::rss::self_rss().unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(l.contains("READY"), "the hog did not start");
+    assert!(
+        with_child < before + (256 << 20),
+        "self_rss counted the child: {before} -> {with_child}"
+    );
 }

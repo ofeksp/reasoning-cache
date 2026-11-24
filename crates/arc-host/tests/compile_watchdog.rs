@@ -15,10 +15,12 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use arc_host::{CacheModule, HostConfig, HostEngine};
+use arc_host::{BuildOptions, CacheModule, HostConfig, HostEngine, build_guest};
 
 /// Set in the child to the scenario it runs.
 const CHILD_VAR: &str = "ARC_WATCHDOG_CHILD";
+/// The `deadline-build` scenario's directory (the fake cargo writes its pid there).
+const DIR_VAR: &str = "ARC_WATCHDOG_DIR";
 
 /// LEB128 of `value`.
 fn leb(out: &mut Vec<u8>, mut value: usize) {
@@ -137,13 +139,16 @@ fn slow_component() -> Vec<u8> {
     component_holding(&core_module(4, &stack_body(1_000_000)))
 }
 
-/// The scenario's limits: `deadline` fires at the first poll, `memory` at the first poll that
-/// sees one more resident byte than the baseline.
+/// The scenario's limits: the deadline ones fire at the timer's first check (1 ms after the
+/// compile starts), `memory` at the first measurement that sees one more resident byte than
+/// the baseline.
 fn child_config(scenario: &str) -> HostConfig {
     let mut config = HostConfig::default();
     config.compile_poll_interval = Duration::from_millis(10);
     match scenario {
-        "deadline" | "deadline-blocked" => config.max_compile_time = Duration::from_nanos(1),
+        "deadline" | "deadline-blocked" | "deadline-build" => {
+            config.max_compile_time = Duration::from_nanos(1);
+        }
         "memory" => config.max_compile_rss_growth = 1,
         other => panic!("unknown scenario {other}"),
     }
@@ -169,6 +174,23 @@ fn child_entry() {
         });
         std::thread::sleep(Duration::from_millis(200));
     }
+    if scenario == "deadline-build" {
+        // A host build whose `cargo` (the fake on PATH) writes its pid and then sleeps.
+        let dir = std::path::PathBuf::from(std::env::var(DIR_VAR).unwrap());
+        let target = dir.join("target");
+        std::thread::spawn(move || {
+            let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+            let _ = build_guest(&manifest, "x", &target, &BuildOptions::default());
+        });
+        let start = Instant::now();
+        while !dir.join("pid").exists() {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "the build did not start"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
     let result = CacheModule::compile(&engine, &wasm);
     // Reaching this line means the watchdog did not end the process.
     println!("CHILD-SURVIVED {}", result.is_ok());
@@ -186,10 +208,16 @@ struct ChildRun {
 /// Runs [`child_entry`] in a child process for `scenario`; `read_stderr` false leaves the
 /// child's stderr pipe unread. The child must end within 120 s.
 fn run_child(scenario: &str, read_stderr: bool) -> ChildRun {
+    run_child_with(scenario, read_stderr, &[])
+}
+
+/// [`run_child`] with extra environment variables.
+fn run_child_with(scenario: &str, read_stderr: bool, env: &[(&str, &str)]) -> ChildRun {
     let exe = std::env::current_exe().unwrap();
     let mut child = Command::new(exe)
         .args(["--exact", "child_entry", "--nocapture", "--test-threads=1"])
         .env(CHILD_VAR, scenario)
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -263,6 +291,26 @@ fn deadline_ends_the_process() {
         line.ends_with("); ending the process with SIGKILL"),
         "{line}"
     );
+    // A2 (tests m-2): detected within one poll interval of the deadline (loose for load).
+    let elapsed = line
+        .split("(elapsed ")
+        .nth(1)
+        .and_then(|r| r.split(')').next())
+        .unwrap();
+    assert!(
+        debug_ms(elapsed) < 200.0,
+        "fired {elapsed} after the deadline"
+    );
+}
+
+/// Milliseconds in a `Duration`'s `Debug` text (`12ns`, `3.5µs`, `1.2ms`, `2s`).
+fn debug_ms(text: &str) -> f64 {
+    for (unit, per_ms) in [("ns", 1e-6), ("µs", 1e-3), ("ms", 1.0), ("s", 1e3)] {
+        if let Some(v) = text.strip_suffix(unit) {
+            return v.parse::<f64>().unwrap() * per_ms;
+        }
+    }
+    panic!("not a duration: {text}")
 }
 
 /// A3, B1: growth of this process's resident memory over the cap ends the process likewise.
@@ -294,8 +342,8 @@ fn memory_growth_ends_the_process() {
 }
 
 /// B1: with stderr a full pipe and std's stderr lock held by another thread, the process
-/// still ends, within the stderr grace of the first poll (the bound here is loose: it covers
-/// the child's start, its 200 ms of filling and a loaded machine).
+/// still ends, within the stderr grace (one poll interval) of the detection (the bound here
+/// is loose: it covers the child's start, its 200 ms of filling and a loaded machine).
 #[test]
 fn process_ends_with_stderr_blocked() {
     let run = run_child("deadline-blocked", false);
@@ -306,7 +354,54 @@ fn process_ends_with_stderr_blocked() {
         run.stdout
     );
     assert!(!run.stdout.contains("CHILD-SURVIVED"), "{}", run.stdout);
-    assert!(run.elapsed < Duration::from_secs(60), "{:?}", run.elapsed);
+    assert!(run.elapsed < Duration::from_secs(5), "{:?}", run.elapsed);
+}
+
+/// Codex M5: when the watchdog ends the process, a running host build's process group (its
+/// `cargo`, here a fake that sleeps) is killed first, so it does not outlive its supervisor.
+#[test]
+fn host_build_group_dies_with_the_process() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let cargo = bin.join("cargo");
+    let pid_file = dir.path().join("pid");
+    std::fs::write(
+        &cargo,
+        format!(
+            "#!/bin/sh\necho $$ > '{}'\nexec /bin/sleep 60\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let dir_text = dir.path().display().to_string();
+    let run = run_child_with(
+        "deadline-build",
+        true,
+        &[("PATH", &path), (DIR_VAR, &dir_text)],
+    );
+    assert_eq!((run.signal, run.code), (Some(9), None), "{}", run.stderr);
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let pid = rustix::process::Pid::from_raw(pid).unwrap();
+    let start = Instant::now();
+    while rustix::process::test_kill_process(pid).is_ok() {
+        if start.elapsed() > Duration::from_secs(3) {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            panic!("the build's cargo outlived the watchdog's exit");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Makes one measured core module.

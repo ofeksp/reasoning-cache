@@ -19,7 +19,8 @@ usage:
 
 A build without --replay is paid and compiles model-written Rust in a container: it needs a
 container runtime (docker or podman; macOS: colima) with the image from scripts/container-image,
-and ARC_LIVE=1, ANTHROPIC_API_KEY and ARC_BUDGET_USD. Live builds stay refused until D55 (e).
+and ARC_LIVE=1, ANTHROPIC_API_KEY and ARC_BUDGET_USD. Live builds stay refused until slice
+M5/02b (build staging and cancellation) lands.
 ";
 
 /// `arc build --help` (D53).
@@ -48,15 +49,15 @@ in a fresh container (D60), so it also needs a local container runtime and the b
   then:  scripts/container-image   (builds and labels the image; the only step online)
 docker is searched for, then podman, in /usr/local/bin, /opt/homebrew/bin, /usr/bin, /bin and
 /opt/local/bin; ARC_CONTAINER_RUNTIME=/absolute/path picks another. Every check runs before
-anything is sent. Until the host's compile of a built component is bounded (D55 e), a live
-build is refused after these checks pass. A --replay build compiles on the host as before and
-needs no container runtime.
+anything is sent. A live build is still refused after these checks pass, until slice M5/02b
+(build staging and cancellation) lands; the compile bound D55 e asked for is in place (D60 c,
+below). A --replay build compiles on the host as before and needs no container runtime.
 
 Exit status: 0 on success, 1 when the build or its setup failed, 2 on a usage error, 130 after
 Ctrl-C or SIGTERM. The host compiles each component natively under a watchdog (D60 c): if one
-compile runs longer than 600 s, or grows this process's resident memory by more than 8 GiB, the
+compile runs longer than 600 s, or grows this process's resident memory by more than 4 GiB, the
 process is killed by SIGKILL (shell status 137) right after one line on stderr naming the limit;
-nothing is cleaned up first.
+running host builds are killed first, nothing else is cleaned up.
 
 Embeddings: until M5 a fake embedder is used, so B's reuse search ranks the library by noise,
 and the loader re-embeds every description when the cache is loaded.
@@ -327,6 +328,23 @@ mod tests {
         assert!(BUILD_HELP.contains(&secs), "{secs}");
         assert!(BUILD_HELP.contains(&gib), "{gib}");
         assert!(BUILD_HELP.contains("130 after\nCtrl-C"));
+    }
+
+    /// M5/02c (spec m1, Codex m8): the help and the A10 refusal no longer say the native
+    /// compile is unbounded; they name 02b as what live builds still wait for.
+    #[test]
+    fn live_refusal_names_02b_not_an_unbounded_compile() {
+        let refusal = crate::build::live_compile_gate().unwrap_err();
+        for text in [USAGE, BUILD_HELP, refusal.as_str()] {
+            let flat = text.replace('\n', " ");
+            assert!(
+                flat.contains("M5/02b (build staging and cancellation)"),
+                "{text}"
+            );
+            assert!(!flat.contains("is bounded (D55 e)"), "{text}");
+            assert!(!flat.contains("until D55 (e)"), "{text}");
+        }
+        assert!(refusal.contains("D55 e") && refusal.contains("nothing was sent"));
     }
 
     #[test]
