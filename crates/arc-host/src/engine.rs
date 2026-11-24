@@ -169,6 +169,25 @@ pub struct HostConfig {
     /// one charged embed call; the root context and the registry are the trusted caller's. An
     /// invocation over it is refused before anything runs (`ExecError::EmbeddingMemory`).
     pub max_embedding_memory_bytes: usize,
+    /// Longest wall time one native compile of a component may take inside
+    /// [`crate::CacheModule::compile`] (D60 c, default 600 s: the slowest component measured
+    /// within the caps takes 77 s at 4 MiB and 300 s at 16 MiB). Past it the compile watchdog
+    /// ends the process (SIGKILL): its timer wakes 1 ms past the earliest deadline, and the
+    /// stderr line may then take one [`HostConfig::compile_poll_interval`]; a compile that
+    /// returns past its deadline ends the process too.
+    pub max_compile_time: Duration,
+    /// Most growth of this process's resident memory over its value when the first of the
+    /// currently running compiles started (D60 c, default 4 GiB: the largest growth measured
+    /// within the caps is about 3.3 GiB, D55 e). Overlapping compiles share this one cap.
+    /// Swapped or compressed memory is not resident and does not count. Past it the compile
+    /// watchdog ends the process (SIGKILL), at most one poll interval after the measurement
+    /// that shows it.
+    pub max_compile_rss_growth: u64,
+    /// How often the compile watchdog measures resident memory (D60 c, default 100 ms, at
+    /// least 10 ms and at most 1 s, so its cost (one `ps` of ~12 ms on macOS) and the overshoot
+    /// it allows stay bounded); also the longest the timer sleeps and the most it waits for
+    /// its stderr line.
+    pub compile_poll_interval: Duration,
 }
 
 /// Largest accepted [`HostConfig::max_json_depth`]. `serde_json` refuses input nested 128 deep
@@ -219,6 +238,9 @@ impl Default for HostConfig {
             max_import_arg_bytes: 64 * 1024 * 1024,
             max_embed_bytes: 16 * 1024 * 1024,
             max_embedding_memory_bytes: 64 * 1024 * 1024,
+            max_compile_time: Duration::from_secs(600),
+            max_compile_rss_growth: 4 * 1024 * 1024 * 1024,
+            compile_poll_interval: Duration::from_millis(100),
         }
     }
 }
@@ -228,8 +250,8 @@ impl HostConfig {
     /// [`MAX_JSON_DEPTH_LIMIT`], [`HostConfig::max_instances`] and [`HostConfig::max_memories`]
     /// must fit a full-depth `do` chain ([`GUEST_INSTANCES`] and [`GUEST_MEMORIES`] times
     /// [`HostConfig::max_call_depth`] + 1), [`HostConfig::do_min_score`] must lie in `[-1, 1]`,
-    /// and [`HostConfig::epoch_tick`] may not exceed
-    /// [`HostConfig::guest_time_budget`].
+    /// [`HostConfig::epoch_tick`] may not exceed [`HostConfig::guest_time_budget`], and
+    /// [`HostConfig::compile_poll_interval`] must lie between 10 ms and 1 s.
     ///
     /// # Errors
     /// [`HostError::InvalidConfig`] naming the first offending field.
@@ -266,6 +288,12 @@ impl HostConfig {
             (
                 "max_embedding_memory_bytes",
                 self.max_embedding_memory_bytes == 0,
+            ),
+            ("max_compile_time", self.max_compile_time.is_zero()),
+            ("max_compile_rss_growth", self.max_compile_rss_growth == 0),
+            (
+                "compile_poll_interval",
+                self.compile_poll_interval.is_zero(),
             ),
         ];
         if let Some((field, _)) = zero.iter().find(|(_, is_zero)| *is_zero) {
@@ -306,6 +334,13 @@ impl HostConfig {
             return Err(HostError::InvalidConfig {
                 field: "do_min_score",
                 problem: "must be a cosine score in [-1, 1]",
+            });
+        }
+        let poll = self.compile_poll_interval;
+        if !(crate::watchdog::MIN_POLL..=crate::watchdog::MAX_POLL).contains(&poll) {
+            return Err(HostError::InvalidConfig {
+                field: "compile_poll_interval",
+                problem: "must lie between 10 ms and 1 s",
             });
         }
         if self.epoch_tick > self.guest_time_budget {

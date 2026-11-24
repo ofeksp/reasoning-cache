@@ -136,6 +136,11 @@ pub enum HostError {
         /// What is wrong.
         problem: &'static str,
     },
+    /// The compile watchdog could not start (D60 c): this process's resident memory could not
+    /// be measured, or its monitor thread could not be spawned. The compile was refused, never
+    /// run unwatched. Embeds the I/O error only.
+    #[error("cannot start the compile watchdog")]
+    CompileWatchdog(#[source] std::io::Error),
     /// The epoch ticker thread of an [`crate::Executor`] could not be started.
     #[error("cannot start the epoch ticker thread")]
     Ticker(#[source] std::io::Error),

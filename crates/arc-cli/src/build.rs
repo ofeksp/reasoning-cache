@@ -326,8 +326,9 @@ pub(crate) fn live_build_config(
     Ok(config.with_container(container))
 }
 
-/// Whether a live build may run (M5/02 A10): not until the in-process compile of a built
-/// component is bounded (D55 e) or the owner amends D55 (e).
+/// Whether a live build may run (M5/02 A10). M5/02c bounds the in-process compile (D60 c);
+/// the refusal is lifted by whichever of M5/02b and M5/02c merges last (D60, manager decision
+/// 2026-11-24, option 2).
 const LIVE_COMPILE_BOUNDED: bool = false;
 
 /// Refuses a live build once its container checks passed (M5/02 A10, D55 e).
@@ -336,9 +337,9 @@ pub(crate) fn live_compile_gate() -> Result<(), String> {
         return Ok(());
     }
     Err(
-        "the container build environment is ready, but live builds stay refused until the \
-         host's compile of a built component is bounded (D55 e); nothing was sent. Pass \
-         --replay DIR for a free replayed build"
+        "the container build environment is ready, but live builds stay refused until slice \
+         M5/02b (build staging and cancellation) lands; the compile bound of D55 e is in place \
+         (D60 c); nothing was sent. Pass --replay DIR for a free replayed build"
             .to_owned(),
     )
 }
