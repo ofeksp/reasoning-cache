@@ -425,6 +425,12 @@ impl BudgetGuard {
         &self.inner.config
     }
 
+    /// The bundled price table the guard settles with (the call log prices an undecodable
+    /// settled reply with it, D62).
+    pub(crate) fn prices(&self) -> Arc<PriceTable> {
+        Arc::clone(&self.inner.prices)
+    }
+
     /// The price table's `opaque_block_tokens` (D24): no paid `max_tokens` may exceed it.
     pub(crate) fn opaque_block_tokens(&self) -> u64 {
         self.inner.prices.opaque_block_tokens()
@@ -592,7 +598,6 @@ impl Reservation {
     }
 
     /// The held maximum cost.
-    #[cfg(test)]
     pub(crate) fn estimate(&self) -> MicroUsd {
         self.estimate
     }

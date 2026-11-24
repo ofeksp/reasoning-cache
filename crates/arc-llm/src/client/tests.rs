@@ -2705,3 +2705,5 @@ async fn structured_model_error_redacts_key() {
     assert!(received(&server).await.is_empty(), "nothing sent");
     assert_eq!(kinds(&path), [""; 0], "nothing reserved");
 }
+
+mod call_log;
