@@ -345,12 +345,70 @@ fn refused(path: &Path, r: Refusal) -> BudgetError {
     }
 }
 
-#[expect(
-    clippy::print_stderr,
-    reason = "manager-required one-line notice when a new ledger file is created"
-)]
+/// The manager-required one-line notice when a new ledger file is created, on stderr (in
+/// tests, on the writer [`notice_sink::install`] put on this thread, if any).
 fn notice_created(path: &Path) {
-    eprintln!("arc: created budget ledger {}", path.display());
+    #[cfg(test)]
+    if notice_sink::with(|out| write_notice(out, path)) {
+        return;
+    }
+    write_notice(&mut io::stderr().lock(), path);
+}
+
+/// Test seam: the writer the creation notice goes to on this thread instead of stderr.
+#[cfg(test)]
+pub(super) mod notice_sink {
+    use std::cell::RefCell;
+    use std::io::Write;
+
+    thread_local!(static SINK: RefCell<Option<Box<dyn Write>>> = const { RefCell::new(None) });
+
+    pub(in crate::budget) fn install(out: Box<dyn Write>) {
+        SINK.with(|s| *s.borrow_mut() = Some(out));
+    }
+
+    pub(in crate::budget) fn remove() {
+        SINK.with(|s| *s.borrow_mut() = None);
+    }
+
+    /// Runs `f` on the installed writer; `false` if there is none.
+    pub(super) fn with(f: impl FnOnce(&mut dyn Write)) -> bool {
+        SINK.with(|s| match s.borrow_mut().as_mut() {
+            Some(out) => {
+                f(out.as_mut());
+                true
+            }
+            None => false,
+        })
+    }
+}
+
+/// Writes the creation notice for `path` to `out` (D58 d). A write error (stderr on a closed
+/// pipe) is ignored: the notice is informational and must never become a panic. The path is
+/// escaped as `arc_build::display_safe` escapes (control and Unicode format characters, the
+/// backslash), so it cannot move the cursor, inject terminal sequences or reorder the line.
+pub(super) fn write_notice(out: &mut dyn Write, path: &Path) {
+    let mut text = String::new();
+    for c in path.display().to_string().chars() {
+        if c == '\\' {
+            text.push_str("\\\\");
+        } else if c.is_control() || is_format_char(c) {
+            let _ =
+                std::fmt::Write::write_fmt(&mut text, format_args!("\\u{{{:x}}}", u32::from(c)));
+        } else {
+            text.push(c);
+        }
+    }
+    let _ = writeln!(out, "arc: created budget ledger {text}");
+}
+
+/// Unicode format characters (category Cf) and U+2028/U+2029: the D37 set `display_safe`
+/// escapes (arc-llm cannot depend on arc-build).
+fn is_format_char(c: char) -> bool {
+    use icu_properties::CodePointMapData;
+    use icu_properties::props::GeneralCategory;
+    matches!(c, '\u{2028}' | '\u{2029}')
+        || CodePointMapData::<GeneralCategory>::new().get(c) == GeneralCategory::Format
 }
 
 /// Test seam: make the next append on this thread fail part-way.

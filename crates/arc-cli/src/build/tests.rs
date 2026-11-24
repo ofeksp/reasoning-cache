@@ -625,3 +625,4 @@ fn a_store_path_with_a_parent_component_is_refused() {
 }
 
 mod fixtures;
+mod guards;

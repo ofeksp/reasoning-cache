@@ -268,7 +268,14 @@ fn miss_is_an_error() {
     let key = request_key(&req).unwrap();
     assert_eq!(err, TransportError::ReplayMiss { key: key.clone() });
     let msg = err.to_string();
-    assert!(msg.contains(&key) && msg.contains("ARC_RECORD=1"), "{msg}");
+    // E1 (M4/16): names the key and the missing file, and no longer tells every reader to
+    // re-record live.
+    assert!(
+        msg.contains(&key) && msg.contains(&format!("{key}.json")),
+        "{msg}"
+    );
+    assert!(msg.contains("matches no recorded fixture"), "{msg}");
+    assert!(!msg.contains("ARC_RECORD=1"), "{msg}");
     assert_eq!(files_in(dir.path()), Vec::<PathBuf>::new());
 }
 

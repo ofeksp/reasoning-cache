@@ -807,9 +807,10 @@ fn build_function_caps_the_target_dir() {
     assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
 }
 
-/// `RLIMIT_CPU` kills a compiler spinning in const evaluation (the gate accepts
-/// `#[allow(long_running_const_eval)]`) well before the wall-clock timeout. Linux and macOS
-/// both enforce it.
+/// `RLIMIT_CPU` kills a compiler spinning in const evaluation well before the wall-clock
+/// timeout. Linux and macOS both enforce it. The default gate refuses
+/// `#[allow(long_running_const_eval)]` (M4/16 A, D58 a), so the source gets past a gate widened
+/// through the test-only seam; no production API can do that (A4).
 #[test]
 fn build_function_cpu_limit_kills_a_spinning_compiler() {
     let _heavy = super::heavy_lock();
@@ -821,15 +822,11 @@ fn build_function_cpu_limit_kills_a_spinning_compiler() {
     let source = "#[allow(long_running_const_eval)]\nconst SPIN: u64 = {\n    let mut i = 0_u64;\n    \
                   loop {\n        i = i.wrapping_add(1);\n        if i == 0 {\n            break i;\n        }\n    }\n};\n\n\
                   pub fn run() -> Result<(), String> {\n    arc_guest::narrate(&format!(\"{SPIN}\")).map_err(|e| e.to_string())\n}\n";
-    SourceGate::default().check(source).unwrap();
+    assert!(SourceGate::default().check(source).is_err());
+    let gate = SourceGate::default().with_lint_allowed_for_tests("long_running_const_eval");
+    gate.check(source).unwrap();
     let start = std::time::Instant::now();
-    match build_function_with(
-        source,
-        &SourceGate::default(),
-        &cache,
-        &config,
-        &CargoBuilder,
-    ) {
+    match build_function_with(source, &gate, &cache, &config, &CargoBuilder) {
         // The compiler ended by SIGXCPU (signal 24 on Linux and macOS), not SIGKILL or a timeout.
         Err(HostError::GuestBuild(log)) => {
             assert!(log.contains("(signal: 24"), "{log}");

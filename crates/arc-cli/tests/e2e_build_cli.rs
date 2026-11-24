@@ -33,6 +33,8 @@ const TRANSCRIPT: &str = "In the afternoon she picks 24 * 0.5 = 12 apples. In to
                           24 + 12 = 36 apples. The answer is 36.";
 const GOLDEN: &str = "36";
 const TIMEOUT: Duration = Duration::from_secs(150);
+/// The live build's host-build opt-in (M4/16 B, D58 b).
+const HOST_OPT_IN: &str = "ARC_ALLOW_HOST_BUILD";
 
 /// A temp directory only its owner can use, whatever the umask.
 fn private_tempdir() -> tempfile::TempDir {
@@ -112,12 +114,18 @@ impl Sandbox {
 
     /// `arc build` on the three files plus `extra`.
     fn build(&self, extra: &[&OsStr]) -> Output {
+        run(&mut self.build_command(extra))
+    }
+
+    /// The command [`Self::build`] runs.
+    fn build_command(&self, extra: &[&OsStr]) -> Command {
         let mut cmd = self.arc();
         cmd.arg("build");
         for name in ["query", "transcript", "golden"] {
             cmd.arg(format!("--{name}")).arg(self.file(name));
         }
-        run(cmd.args(extra))
+        cmd.args(extra);
+        cmd
     }
 
     /// Every path under `HOME` (none: no store, no key, no ledger was created).
@@ -200,15 +208,13 @@ fn c1_a_replayed_build_prints_its_outcome_and_the_store_loads() {
     let sandbox = Sandbox::new();
     let fixtures = committed_fixtures();
     let store = sandbox.file("store");
-    let output = sandbox.build(&[
-        os("--replay"),
-        fixtures.as_os_str(),
-        os("--store"),
-        store.as_os_str(),
-    ]);
+    // M4/16 B5: a replayed build does not interpret ARC_ALLOW_HOST_BUILD (a malformed value
+    // does not stop it) and prints no host-build warning.
+    let output = run(build_command(&sandbox, &fixtures, &store).env(HOST_OPT_IN, "yes"));
     let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
     assert!(output.status.success(), "{stderr}");
     assert!(stderr.contains(arc_cli::EMBEDDER_NOTICE), "{stderr}");
+    assert!(!stderr.contains(HOST_OPT_IN), "{stderr}");
     let store_line = format!("store: {}", store.display());
     for line in [
         store_line.as_str(),
@@ -296,26 +302,114 @@ fn build_command(sandbox: &Sandbox, fixtures: &Path, store: &Path) -> Command {
 }
 
 /// C2: without `--replay` and without `ARC_LIVE=1` the live gate refuses before anything is
-/// sent or created.
+/// sent or created. With `ARC_ALLOW_HOST_BUILD=1` (M4/16 B2b), so it is the live gate that
+/// refuses; the opt-in's one-line warning comes first (B4).
 #[test]
 fn c2_a_live_build_without_arc_live_is_refused() {
     let sandbox = Sandbox::new();
-    let output = sandbox.build(&[]);
+    let output = run(sandbox.build_command(&[]).env(HOST_OPT_IN, "1"));
     assert_eq!(output.status.code(), Some(1));
     assert_fails_with(
         &output,
         &[
-            "ARC_LIVE=1",
+            "live runs need ARC_LIVE=1",
             "ANTHROPIC_API_KEY",
             "ARC_BUDGET_USD",
             "--replay",
         ],
+    );
+    let stderr = text(&output.stderr);
+    let warnings: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.starts_with("warning: ARC_ALLOW_HOST_BUILD=1"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{stderr}");
+    assert!(
+        warnings[0].contains("on this machine") && warnings[0].contains("container"),
+        "{stderr}"
     );
     assert!(
         sandbox.home_entries().is_empty(),
         "{:?}",
         sandbox.home_entries()
     );
+}
+
+/// M4/16 B1/B2: without `ARC_ALLOW_HOST_BUILD=1` a live build is refused before the client,
+/// even with the live variables set (a sentinel key; a bad `ARC_HTTP_TIMEOUT_SECS` is a
+/// tripwire that stops a broken guard before any request or ledger): nothing is created and
+/// it is not the live gate's refusal.
+#[test]
+fn a_live_build_without_the_host_opt_in_is_refused_first() {
+    let sandbox = Sandbox::new();
+    for opt_in in [None, Some("0")] {
+        for live in [true, false] {
+            let mut cmd = sandbox.build_command(&[]);
+            if live {
+                cmd.env("ARC_LIVE", "1")
+                    .env("ANTHROPIC_API_KEY", "sk-ant-SENTINEL-not-a-real-key")
+                    .env("ARC_BUDGET_USD", "1")
+                    .env("ARC_HTTP_TIMEOUT_SECS", "tripwire");
+            }
+            if let Some(value) = opt_in {
+                cmd.env(HOST_OPT_IN, value);
+            }
+            let output = run(&mut cmd);
+            assert_eq!(output.status.code(), Some(1));
+            assert_fails_with(
+                &output,
+                &[
+                    "compiles model-written Rust on this machine",
+                    "ARC_ALLOW_HOST_BUILD=1",
+                    "--replay DIR",
+                ],
+            );
+            let stderr = text(&output.stderr);
+            assert!(!stderr.contains("live runs need"), "{stderr}");
+            assert!(!stderr.contains("ARC_HTTP_TIMEOUT_SECS"), "{stderr}");
+            assert!(!stderr.contains("warning:"), "{stderr}");
+            sandbox.assert_home_empty();
+        }
+    }
+    // B3: a malformed value is an error naming the variable, never read as either.
+    let output = run(sandbox.build_command(&[]).env(HOST_OPT_IN, "true"));
+    assert_eq!(output.status.code(), Some(1));
+    assert_fails_with(&output, &["ARC_ALLOW_HOST_BUILD must be 0 or 1"]);
+    sandbox.assert_home_empty();
+}
+
+/// M4/16 C1 (amended in review round 1): `--store` naming the per-user key's directory under
+/// the state base (here the sandbox's) or an ancestor of it is refused once the key exists and
+/// before the build: nothing but the key (and its directories) is created, no lock file.
+#[test]
+fn a_store_holding_the_signing_key_is_refused_before_the_build() {
+    let sandbox = Sandbox::new();
+    let replay = sandbox.dir("replay");
+    for store in [
+        sandbox.state_base().join("reasoning-cache"),
+        sandbox.state_base(),
+        sandbox.home.path().to_path_buf(),
+    ] {
+        let output = sandbox.build(&[
+            os("--replay"),
+            replay.as_os_str(),
+            os("--store"),
+            store.as_os_str(),
+        ]);
+        assert_eq!(output.status.code(), Some(1));
+        assert_fails_with(
+            &output,
+            &[
+                &format!("store directory {}", store.display()),
+                "would contain the signing key",
+            ],
+        );
+        assert!(!text(&output.stderr).contains("building into"));
+        let key = sandbox.state_base().join("reasoning-cache/store.key");
+        let entries = sandbox.home_entries();
+        assert!(entries.iter().all(|e| key.starts_with(e)), "{entries:?}");
+        assert!(key.is_file());
+    }
 }
 
 /// C3: bad inputs and bad arguments are refused, naming the problem, before any client, store
@@ -565,6 +659,7 @@ fn build_help_explains_the_fake_embedder() {
         "{stdout}"
     );
     assert!(stdout.contains("ARC_LIVE=1"), "{stdout}");
+    assert!(stdout.contains("ARC_ALLOW_HOST_BUILD=1"), "{stdout}");
 }
 
 /// `arc --help` prints the usage and exits 0.
@@ -577,6 +672,11 @@ fn help_prints_the_usage() {
         let stdout = text(&output.stdout);
         assert!(stdout.starts_with("usage:\n"), "{stdout}");
         assert!(stdout.contains("arc build --query FILE"), "{stdout}");
+        // M4/16 B5: the host-build opt-in next to the live variables.
+        assert!(
+            stdout.contains("ARC_ALLOW_HOST_BUILD=1, ARC_LIVE=1"),
+            "{stdout}"
+        );
     }
 }
 
@@ -589,7 +689,13 @@ fn a_flag_taken_as_a_value_is_a_usage_error() {
     let output = sandbox.build(&[os("--store"), os("--replay"), replay.as_os_str()]);
     assert_eq!(output.status.code(), Some(2));
     assert_fails_with(&output, &["--store: the value --replay looks like a flag"]);
-    assert!(!text(&output.stderr).contains("ARC_LIVE"));
+    // The usage names the live variables (M4/16 B5); neither live refusal is printed.
+    let stderr = text(&output.stderr);
+    assert!(!stderr.contains("live runs need"), "{stderr}");
+    assert!(
+        !stderr.contains("compiles model-written Rust on this machine,"),
+        "{stderr}"
+    );
     assert!(
         sandbox.home_entries().is_empty(),
         "{:?}",

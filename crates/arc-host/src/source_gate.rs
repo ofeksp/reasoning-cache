@@ -71,6 +71,7 @@ pub struct SourceGate {
     macros: BTreeSet<String>,
     macro_crates: BTreeSet<String>,
     forbidden: BTreeSet<String>,
+    allowed_lints: BTreeSet<String>,
     max_source_bytes: usize,
     max_depth: usize,
     max_run: usize,
@@ -98,7 +99,8 @@ impl SourceGate {
     pub fn derives(&self) -> &BTreeSet<String> {
         &self.derives
     }
-    /// Attributes allowed besides `derive` and `doc` (whose arguments are checked).
+    /// Attributes allowed besides `derive` and `doc` (whose arguments are checked); `allow`
+    /// is among them, and its arguments are checked against [`Self::allowed_lints`].
     pub fn attributes(&self) -> &BTreeSet<String> {
         &self.attributes
     }
@@ -113,6 +115,11 @@ impl SourceGate {
     /// Identifiers that fail the file in any position (also as a variable or path segment).
     pub fn forbidden(&self) -> &BTreeSet<String> {
         &self.forbidden
+    }
+    /// Lints an `#[allow(..)]` may name besides any `clippy::<lint>` (D58 a). Fixed: no
+    /// public method widens it.
+    pub fn allowed_lints(&self) -> &BTreeSet<String> {
+        &self.allowed_lints
     }
     /// Maximum source size in bytes, checked before anything else (256 KiB).
     pub fn max_source_bytes(&self) -> usize {
@@ -158,9 +165,19 @@ impl SourceGate {
     /// Allows the attribute `#[name…]` with any arguments (sign-off required, D30). Refuses
     /// forbidden names and attributes that are never safe: `cfg_attr` (smuggles any other
     /// attribute), `path`, `link*`, `no_mangle`, `export_name`, `unsafe`, `used`, `naked`,
-    /// `doc` and `derive` (whose arguments the gate checks itself), and `cfg`.
+    /// `doc` and `derive` (whose arguments the gate checks itself), and `cfg`; and the lint
+    /// levels `expect`, `warn`, `deny` and `forbid`, which could re-enable a lint the
+    /// `allow` allowlist keeps out (D58 a).
     pub fn with_attribute(mut self, name: &str) -> Result<Self, UnsafeExtension> {
         self.extensible("attribute", name)?;
+        if matches!(name, "expect" | "warn" | "deny" | "forbid") {
+            return Err(UnsafeExtension {
+                kind: "attribute",
+                name: name.to_owned(),
+                reason: "lint levels other than `allow` are never allowed: they could allow \
+                         `long_running_const_eval` (D58 a)",
+            });
+        }
         let never = matches!(
             name,
             "cfg_attr"
@@ -202,6 +219,14 @@ impl SourceGate {
         self.macros.insert(name.to_owned());
         Ok(self)
     }
+    /// Lets `#[allow(lint)]` name `lint` (tests only, M4/16 A4: the CPU-limit test needs a
+    /// spinning compiler; no production API widens the lint allowlist, D58 a).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_lint_allowed_for_tests(mut self, lint: &str) -> Self {
+        self.allowed_lints.insert(lint.to_owned());
+        self
+    }
     /// Forbids one more identifier everywhere.
     #[must_use]
     pub fn with_forbidden(mut self, name: &str) -> Self {
@@ -235,12 +260,23 @@ impl Default for SourceGate {
                             file module_path line column asm global_asm \
                             HashMap HashSet RandomState",
             ),
+            allowed_lints: set(ALLOWED_LINTS),
             max_source_bytes: 256 * 1024,
             max_depth: 128,
             max_run: MAX_RUN_CEILING,
         }
     }
 }
+
+/// The lints `#[allow(..)]` may name (D58 a): only lints that cannot change what rustc does
+/// with the code, never `long_running_const_eval`, whose deny-by-default stop is what ends a
+/// looping `const` evaluation. Keeping it in force bounds each const evaluation; the total
+/// compile time of a file is bounded by the build's CPU limit and timeout (D29, D40), not by
+/// the gate.
+const ALLOWED_LINTS: &str = "dead_code unused unused_variables unused_mut unused_imports \
+                             unused_assignments unused_parens unused_braces unreachable_code \
+                             unreachable_patterns non_snake_case non_camel_case_types \
+                             non_upper_case_globals";
 
 /// Why a forbidden identifier is rejected (D28, D30).
 fn forbidden_reason(name: &str) -> String {
@@ -523,6 +559,23 @@ impl SourceGate {
                 }
                 _ => vec![("#[derive]".to_owned(), self.derive_reason())],
             },
+            "allow" => match (tts.get(1), tts.len()) {
+                (Some(TokenTree::Group(g)), 2) if g.delimiter() == Delimiter::Parenthesis => {
+                    self.allow_items(g.stream()).into_iter().collect()
+                }
+                _ => {
+                    let form = match tts.get(1..).unwrap_or_default() {
+                        [] => AllowForm::Bare,
+                        [TokenTree::Punct(eq), TokenTree::Literal(lit)] if eq.as_char() == '=' => {
+                            AllowForm::Value(Some(lit.to_string()))
+                        }
+                        [TokenTree::Punct(eq), ..] if eq.as_char() == '=' => AllowForm::Value(None),
+                        [TokenTree::Group(g)] => AllowForm::Group(g.to_string()),
+                        _ => AllowForm::Other,
+                    };
+                    vec![(form.construct(), self.allow_reason())]
+                }
+            },
             "doc" => {
                 let literal = match tts.as_slice() {
                     [_, TokenTree::Punct(eq), TokenTree::Literal(lit)] if eq.as_char() == '=' => {
@@ -569,12 +622,139 @@ impl SourceGate {
         problems
     }
 
+    /// Checks the arguments of `#[allow(..)]` (D58 a): each must be an allowlisted lint or a
+    /// two-segment `clippy::<lint>` path, all plain (not raw) identifiers; one trailing comma
+    /// is accepted, an empty list or item is not. Shared by both passes, so they agree. Returns
+    /// the first refused argument only: one diagnostic per attribute, however long the list.
+    fn allow_items(&self, stream: TokenStream) -> Option<(String, String)> {
+        let mut items: Vec<Vec<TokenTree>> = vec![Vec::new()];
+        for tt in stream {
+            match (&tt, items.last_mut()) {
+                (TokenTree::Punct(p), _) if p.as_char() == ',' => items.push(Vec::new()),
+                (_, Some(item)) => item.push(tt),
+                (_, None) => {}
+            }
+        }
+        if items.len() > 1 && items.last().is_some_and(Vec::is_empty) {
+            items.pop();
+        }
+        let plain = |id: &Ident| !ident_name(id).1;
+        let colon = |p: &proc_macro2::Punct| p.as_char() == ':';
+        // A lint name, never a keyword (strict or reserved) or `_` (`clippy::fn` is not a
+        // lint path).
+        let lint_name = |id: &Ident| {
+            let name = id.to_string();
+            plain(id) && name != "_" && !is_keyword(&name) && !is_reserved_keyword(&name)
+        };
+        for item in &items {
+            let ok = match item.as_slice() {
+                [TokenTree::Ident(lint)] => {
+                    plain(lint) && self.allowed_lints.contains(&lint.to_string())
+                }
+                [
+                    TokenTree::Ident(tool),
+                    TokenTree::Punct(a),
+                    TokenTree::Punct(b),
+                    TokenTree::Ident(lint),
+                ] => {
+                    plain(tool)
+                        && *tool == "clippy"
+                        && colon(a)
+                        && a.spacing() == Spacing::Joint
+                        && colon(b)
+                        && lint_name(lint)
+                }
+                _ => false,
+            };
+            if !ok {
+                let text: String = item.iter().map(ToString::to_string).collect();
+                let construct = format!("#[allow({})]", escape_controls(&text));
+                return Some((construct, self.allow_reason()));
+            }
+        }
+        None
+    }
+
+    fn allow_reason(&self) -> String {
+        format!(
+            "`allow` may name only these lints, as plain names: {}, or `clippy::<lint>`; \
+             other lints (such as `long_running_const_eval`), `reason = …` and other lint \
+             levels are not allowed (D58 a)",
+            self.allowed_lints
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+
     fn derive_reason(&self) -> String {
         format!(
             "`derive` may name only these traits, as bare names: {} (D30)",
             self.derives.iter().cloned().collect::<Vec<_>>().join(", ")
         )
     }
+}
+
+/// The shape of an `allow` attribute that is not `allow(..)`, for its refusal (D58 a).
+enum AllowForm {
+    /// `#[allow]`.
+    Bare,
+    /// `#[allow = value]`: the literal's text, or `None` for anything else.
+    Value(Option<String>),
+    /// `#[allow[..]]` or `#[allow{..}]`: the group's text.
+    Group(String),
+    /// Anything else.
+    Other,
+}
+
+impl AllowForm {
+    /// The construct named in the refusal, with the value escaped.
+    fn construct(&self) -> String {
+        match self {
+            Self::Bare => "#[allow]".to_owned(),
+            Self::Value(Some(value)) => format!("#[allow = {}]", escape_controls(value)),
+            Self::Value(None) => "#[allow = …]".to_owned(),
+            Self::Group(group) => format!("#[allow{}]", escape_controls(group)),
+            Self::Other => "#[allow …]".to_owned(),
+        }
+    }
+}
+
+/// The token text of `expr` if it is a plain literal (not `true`/`false`, which are
+/// identifiers to the token pass), so both passes name the same value.
+fn lit_text(expr: &syn::Expr) -> Option<String> {
+    let syn::Expr::Lit(syn::ExprLit { lit, attrs }) = expr else {
+        return None;
+    };
+    if !attrs.is_empty() {
+        return None;
+    }
+    let token = match lit {
+        syn::Lit::Str(l) => l.token(),
+        syn::Lit::ByteStr(l) => l.token(),
+        syn::Lit::CStr(l) => l.token(),
+        syn::Lit::Byte(l) => l.token(),
+        syn::Lit::Char(l) => l.token(),
+        syn::Lit::Int(l) => l.token(),
+        syn::Lit::Float(l) => l.token(),
+        syn::Lit::Verbatim(l) => l.clone(),
+        _ => return None,
+    };
+    Some(token.to_string())
+}
+
+/// `text` with control characters in `\u{..}` notation.
+fn escape_controls(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 const INNER_ATTR_REASON: &str =
@@ -639,6 +819,13 @@ fn macro_path(tts: &[TokenTree], i: usize) -> Vec<String> {
     }
     segments.reverse();
     segments
+}
+
+/// Reserved Rust keywords (not yet used by the language; `macro`, `gen` and `yield` are in
+/// [`is_keyword`]): never a lint name.
+fn is_reserved_keyword(name: &str) -> bool {
+    const RESERVED: &str = "abstract become box do final override priv try typeof unsized virtual";
+    RESERVED.split_whitespace().any(|k| k == name)
 }
 
 /// Rust keywords: they are never macro names (a raw `r#kw!` is treated as a macro).
@@ -761,6 +948,37 @@ impl AstPass<'_> {
         let name = ident_name(id).0;
         match name.as_str() {
             "derive" => self.derive(attr, span),
+            "allow" => {
+                let problems = match &attr.meta {
+                    syn::Meta::List(list)
+                        if matches!(list.delimiter, syn::MacroDelimiter::Paren(_)) =>
+                    {
+                        self.gate
+                            .allow_items(list.tokens.clone())
+                            .into_iter()
+                            .collect()
+                    }
+                    meta => {
+                        let form = match meta {
+                            syn::Meta::Path(_) => AllowForm::Bare,
+                            syn::Meta::NameValue(nv) => AllowForm::Value(lit_text(&nv.value)),
+                            syn::Meta::List(list) => {
+                                let delimiter = match list.delimiter {
+                                    syn::MacroDelimiter::Paren(_) => Delimiter::Parenthesis,
+                                    syn::MacroDelimiter::Brace(_) => Delimiter::Brace,
+                                    syn::MacroDelimiter::Bracket(_) => Delimiter::Bracket,
+                                };
+                                let group = proc_macro2::Group::new(delimiter, list.tokens.clone());
+                                AllowForm::Group(group.to_string())
+                            }
+                        };
+                        vec![(form.construct(), self.gate.allow_reason())]
+                    }
+                };
+                for (construct, reason) in problems {
+                    self.out.push(span, &construct, reason);
+                }
+            }
             "doc" => {
                 let literal = matches!(
                     &attr.meta,

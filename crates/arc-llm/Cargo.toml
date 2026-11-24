@@ -20,6 +20,7 @@ reqwest.workspace = true
 tokio = { workspace = true, features = ["rt", "time"] }
 dirs.workspace = true
 hex.workspace = true
+icu_properties.workspace = true
 jiff.workspace = true
 secrecy.workspace = true
 serde.workspace = true
