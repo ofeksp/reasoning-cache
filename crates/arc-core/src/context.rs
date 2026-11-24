@@ -351,54 +351,12 @@ impl Context {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     use arc_embed::{EmbedError, Embedding, FakeEmbedder};
     use serde_json::json;
 
     use super::*;
-
-    const DIM: usize = 256;
-
-    /// Wraps [`FakeEmbedder`]: counts `embed` calls and fails them while `fail` is set.
-    #[derive(Debug)]
-    struct TestEmbedder {
-        inner: FakeEmbedder,
-        calls: AtomicUsize,
-        fail: AtomicBool,
-    }
-
-    impl TestEmbedder {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                inner: FakeEmbedder::new(DIM).unwrap(),
-                calls: AtomicUsize::new(0),
-                fail: AtomicBool::new(false),
-            })
-        }
-
-        fn calls(&self) -> usize {
-            self.calls.load(Ordering::SeqCst)
-        }
-
-        fn set_failing(&self, fail: bool) {
-            self.fail.store(fail, Ordering::SeqCst);
-        }
-    }
-
-    impl Embedder for TestEmbedder {
-        fn dim(&self) -> usize {
-            self.inner.dim()
-        }
-
-        fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            if self.fail.load(Ordering::SeqCst) {
-                return Err(EmbedError::backend("flaky"));
-            }
-            self.inner.embed(texts)
-        }
-    }
+    use crate::test_support::{CountingEmbedder, DIM, outputs};
 
     /// Reports [`DIM`] but returns half-length vectors.
     #[derive(Debug)]
@@ -420,13 +378,6 @@ mod tests {
             ContextConfig::default(),
         )
         .unwrap()
-    }
-
-    fn outputs(pairs: &[(&str, Value)]) -> Outputs {
-        pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), v.clone()))
-            .collect()
     }
 
     fn empty() -> Outputs {
@@ -604,7 +555,7 @@ mod tests {
 
     #[test]
     fn query_embedded_once() {
-        let e = TestEmbedder::new();
+        let e = Arc::new(CountingEmbedder::new(DIM));
         let mut c = Context::new(e.clone(), ContextConfig::default()).unwrap();
         // Layer 1 holds the target; the layers above share no token with the query,
         // so only layer 1 can answer it (M1-triage m5).
@@ -881,10 +832,10 @@ mod tests {
 
     #[test]
     fn enter_embed_failure_pushes_nothing_and_skips_f() {
-        let e = TestEmbedder::new();
+        let e = Arc::new(CountingEmbedder::new(DIM));
         let mut c = Context::new(e.clone(), ContextConfig::default()).unwrap();
         let payload = outputs(&[("x", json!(1))]);
-        e.set_failing(true);
+        e.set_ok_calls(0);
 
         assert!(matches!(
             c.enter(payload.clone()),
@@ -941,17 +892,17 @@ mod tests {
 
     #[test]
     fn store_embed_failure_leaves_layer_unchanged() {
-        let e = TestEmbedder::new();
+        let e = Arc::new(CountingEmbedder::new(DIM));
         let mut c = Context::new(e.clone(), ContextConfig::default()).unwrap();
         let frame = c.enter(outputs(&[("x", json!(1))])).unwrap();
-        e.set_failing(true);
+        e.set_ok_calls(0);
         assert!(matches!(
             c.store("y", json!(2)),
             Err(ContextError::Embed(_))
         ));
         assert_eq!(c.top().len(), 1);
         assert!(c.top().get_exact("y").is_none());
-        e.set_failing(false);
+        e.set_ok_calls(usize::MAX);
         assert_eq!(c.exit(frame).unwrap().len(), 1);
     }
 
@@ -1125,10 +1076,10 @@ mod tests {
 
     #[test]
     fn query_embed_failure_is_an_error_not_a_miss() {
-        let e = TestEmbedder::new();
+        let e = Arc::new(CountingEmbedder::new(DIM));
         let mut c = Context::new(e.clone(), ContextConfig::default()).unwrap();
         c.store("the area of the rectangle", json!(12)).unwrap();
-        e.set_failing(true);
+        e.set_ok_calls(0);
         assert!(matches!(
             c.load("the area of the rectangle"),
             Err(ContextError::Embed(_))
@@ -1166,7 +1117,7 @@ mod tests {
     #[test]
     fn load_ref_matches_load() {
         // M1-triage M3 (slice M4/13 A1): the borrowed lookup has `load`'s D12 semantics.
-        let e = TestEmbedder::new();
+        let e = Arc::new(CountingEmbedder::new(DIM));
         let mut c = Context::new(e.clone(), ContextConfig::default()).unwrap();
         c.store("the area of the rectangle", json!(12)).unwrap();
         c.store("crimson apple hue", json!("red")).unwrap();
@@ -1195,7 +1146,7 @@ mod tests {
         assert!(c.load_ref("zebra quantum harmonica").unwrap().is_none());
         c.exit(top).unwrap();
         c.exit(mid).unwrap();
-        e.set_failing(true);
+        e.set_ok_calls(0);
         assert!(matches!(c.load_ref("x"), Err(ContextError::Embed(_))));
     }
 

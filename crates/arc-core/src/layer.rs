@@ -237,49 +237,10 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-
-    const DIM: usize = 256;
-
-    /// Wraps [`FakeEmbedder`] and counts `embed` calls.
-    #[derive(Debug)]
-    struct CountingEmbedder {
-        inner: FakeEmbedder,
-        calls: AtomicUsize,
-    }
-
-    impl CountingEmbedder {
-        fn new(dim: usize) -> Self {
-            Self {
-                inner: FakeEmbedder::new(dim).unwrap(),
-                calls: AtomicUsize::new(0),
-            }
-        }
-
-        fn calls(&self) -> usize {
-            self.calls.load(Ordering::SeqCst)
-        }
-    }
-
-    impl Embedder for CountingEmbedder {
-        fn dim(&self) -> usize {
-            self.inner.dim()
-        }
-
-        fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            self.inner.embed(texts)
-        }
-    }
+    use crate::test_support::{CountingEmbedder, DIM, outputs};
 
     fn fake() -> FakeEmbedder {
         FakeEmbedder::new(DIM).unwrap()
-    }
-
-    fn outputs(pairs: &[(&str, Value)]) -> Outputs {
-        pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), v.clone()))
-            .collect()
     }
 
     fn descriptions(layer: &Layer) -> Vec<&str> {
