@@ -182,6 +182,57 @@ fn names(dir: &Path) -> Vec<String> {
     names
 }
 
+/// B7 (M5/03, D61 h): every committed B Phase 1-4, J and T request carries its schema
+/// (`output_config.format.type == "json_schema"`) and every reply it recorded is one bare JSON
+/// object; B's Phase 5 request carries no format (D61 g). A stale fixture (an unformatted
+/// request, a fenced reply) fails here before `e2e_build_cli` misses it.
+#[test]
+fn committed_fixtures_are_structured() {
+    let mut seen = std::collections::BTreeMap::<&str, usize>::new();
+    for entry in std::fs::read_dir(committed_dir()).unwrap() {
+        let path = entry.unwrap().path();
+        let fixture: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let request = &fixture["request"];
+        let system = request["system"][0]["text"].as_str().unwrap();
+        let format = &request["output_config"]["format"];
+        let role = match system.split_whitespace().nth(2) {
+            Some("B,") if system.contains("Phase 5, implementation") => "B5",
+            Some("B,") => "B,",
+            Some("J,") => "J,",
+            Some("T,") => "T,",
+            other => panic!("{}: unknown role {other:?}", path.display()),
+        };
+        *seen.entry(role).or_default() += 1;
+        if role == "B5" {
+            assert!(
+                format.is_null(),
+                "{}: Phase 5 sends no format",
+                path.display()
+            );
+            continue;
+        }
+        assert_eq!(format["type"], "json_schema", "{}", path.display());
+        assert!(format["schema"].is_object(), "{}", path.display());
+        for response in fixture["responses"].as_array().unwrap() {
+            let body: Value = serde_json::from_str(response["body"].as_str().unwrap()).unwrap();
+            let texts: Vec<&str> = (body["content"].as_array().unwrap().iter())
+                .filter(|b| b["type"] == "text")
+                .map(|b| b["text"].as_str().unwrap())
+                .collect();
+            let [text] = texts[..] else {
+                panic!("{}: {} text blocks", path.display(), texts.len());
+            };
+            assert!(text.trim().starts_with('{'), "{}: {text}", path.display());
+            let object: serde_json::Map<String, Value> = serde_json::from_str(text).unwrap();
+            assert!(!object.is_empty(), "{}", path.display());
+        }
+    }
+    // Phases 1-4, J, three T rounds, Phase 5.
+    let want = [("B,", 4), ("B5", 1), ("J,", 1), ("T,", 3)];
+    assert_eq!(seen, want.into_iter().collect());
+}
+
 /// The written directory replaces the target whole (the stale file is gone) and replays each
 /// request's replies in order, a repeated request getting one per send.
 #[tokio::test]
