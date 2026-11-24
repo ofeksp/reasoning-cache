@@ -117,7 +117,10 @@ Items 7 and 8 apply to both PRs.
    escaped prefixes, reply bounds, cost arithmetic) live in modules the filter does not name, so
    a new pure test lands outside the group by default, and the filter lists no individual test
    names for membership. Every exact-name filter left in the file (`test(=…)`) names an existing
-   test. The PR lists, from `cargo nextest list`, the arc-build tests in the group before and
+   test. Pure tests may sit in a child module of a suite's test module (sharing its private
+   helpers) as long as the filter excludes that module by name. `store::tests` stays outside
+   the group as today (its builds go through the memo under the raised watchdog; adding it would
+   change scheduling, not duplication). The PR lists, from `cargo nextest list`, the arc-build tests in the group before and
    after (name diff), names each test that left it, and reports one cold-cache
    `scripts/gate test` run (fresh `target/`) after the change.
 4. **(05b) Host tests reuse compiled guests.** In the arc-host dispatch and primitives fixtures
