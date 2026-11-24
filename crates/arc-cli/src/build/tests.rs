@@ -417,14 +417,14 @@ fn the_success_printer_escapes_and_cuts() {
 #[test]
 fn a_store_path_with_a_control_character_is_refused() {
     for evil in ["s\u{1f}t", "s\u{1b}t", "s\u{7f}t", "s\u{85}t", "s\nt"] {
-        let e = check_store_path(&PathBuf::from(format!("/tmp/{evil}"))).unwrap_err();
+        let e = check_store_path(&PathBuf::from(format!("/tmp/{evil}")), None).unwrap_err();
         assert!(e.contains("contains a control character"), "{e}");
         assert!(!e.chars().any(char::is_control), "{e:?}");
         assert!(e.contains(&format!("/tmp/{}", display_safe(evil))), "{e}");
     }
-    check_store_path(Path::new("/tmp/s\u{2028}t")).unwrap();
-    check_store_path(Path::new("relative/store")).unwrap();
-    let e = check_store_path(Path::new("rel\u{1f}")).unwrap_err();
+    check_store_path(Path::new("/tmp/s\u{2028}t"), None).unwrap();
+    check_store_path(Path::new("relative/store"), None).unwrap();
+    let e = check_store_path(Path::new("rel\u{1f}"), None).unwrap_err();
     assert!(e.contains("store directory /"), "absolute: {e}");
 }
 
@@ -586,7 +586,7 @@ fn a_store_behind_a_symlink_to_a_control_character_is_refused() {
     let link = dir.path().join("link");
     std::os::unix::fs::symlink(&target, &link).unwrap();
     for store in [link.join("s"), link.join("s/t"), link.clone()] {
-        let e = check_store_path(&store).unwrap_err();
+        let e = check_store_path(&store, None).unwrap_err();
         assert!(
             e.starts_with("store directory (resolved) ")
                 && e.contains("a\\u{1f}b")
@@ -597,7 +597,7 @@ fn a_store_behind_a_symlink_to_a_control_character_is_refused() {
     let plain = dir.path().join("plain");
     std::fs::create_dir(&plain).unwrap();
     std::os::unix::fs::symlink(&plain, dir.path().join("ok")).unwrap();
-    check_store_path(&dir.path().join("ok/s/t")).unwrap();
+    check_store_path(&dir.path().join("ok/s/t"), None).unwrap();
 }
 
 /// Security L4: nothing after a missing component is resolved, so `missing/../link/store` would
@@ -610,7 +610,7 @@ fn a_store_path_with_a_parent_component_is_refused() {
     std::fs::create_dir(&target).unwrap();
     std::os::unix::fs::symlink(&target, dir.path().join("link")).unwrap();
     let store = dir.path().join("missing/../link/store2");
-    let e = check_store_path(&store).unwrap_err();
+    let e = check_store_path(&store, None).unwrap_err();
     assert!(
         e.starts_with("store directory ") && e.contains("missing/../link/store2"),
         "{e}"
@@ -620,8 +620,9 @@ fn a_store_path_with_a_parent_component_is_refused() {
         "{e}"
     );
     assert!(!dir.path().join("missing").exists());
-    let e = check_store_path(Path::new("a\u{1b}/../s")).unwrap_err();
+    let e = check_store_path(Path::new("a\u{1b}/../s"), None).unwrap_err();
     assert!(e.contains("a\\u{1b}/../s") && !e.contains('\u{1b}'), "{e}");
 }
 
 mod fixtures;
+mod guards;

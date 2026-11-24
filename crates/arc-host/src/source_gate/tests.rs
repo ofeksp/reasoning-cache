@@ -847,3 +847,5 @@ fn each_pass_rejects_on_its_own() {
         assert_eq!(gate.ast_pass_only(src), [], "{src}");
     }
 }
+
+mod allow;

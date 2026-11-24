@@ -345,12 +345,37 @@ fn refused(path: &Path, r: Refusal) -> BudgetError {
     }
 }
 
-#[expect(
-    clippy::print_stderr,
-    reason = "manager-required one-line notice when a new ledger file is created"
-)]
+/// The manager-required one-line notice when a new ledger file is created, on stderr.
 fn notice_created(path: &Path) {
-    eprintln!("arc: created budget ledger {}", path.display());
+    write_notice(&mut io::stderr().lock(), path);
+}
+
+/// Writes the creation notice for `path` to `out` (D58 d). A write error (stderr on a closed
+/// pipe) is ignored: the notice is informational and must never become a panic. The path is
+/// escaped as `arc_build::display_safe` escapes (control and Unicode format characters, the
+/// backslash), so it cannot move the cursor, inject terminal sequences or reorder the line.
+pub(super) fn write_notice(out: &mut dyn Write, path: &Path) {
+    let mut text = String::new();
+    for c in path.display().to_string().chars() {
+        if c == '\\' {
+            text.push_str("\\\\");
+        } else if c.is_control() || is_format_char(c) {
+            let _ =
+                std::fmt::Write::write_fmt(&mut text, format_args!("\\u{{{:x}}}", u32::from(c)));
+        } else {
+            text.push(c);
+        }
+    }
+    let _ = writeln!(out, "arc: created budget ledger {text}");
+}
+
+/// Unicode format characters (category Cf) and U+2028/U+2029: the D37 set `display_safe`
+/// escapes (arc-llm cannot depend on arc-build).
+fn is_format_char(c: char) -> bool {
+    use icu_properties::CodePointMapData;
+    use icu_properties::props::GeneralCategory;
+    matches!(c, '\u{2028}' | '\u{2029}')
+        || CodePointMapData::<GeneralCategory>::new().get(c) == GeneralCategory::Format
 }
 
 /// Test seam: make the next append on this thread fail part-way.

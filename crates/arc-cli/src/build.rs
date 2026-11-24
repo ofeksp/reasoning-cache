@@ -1,7 +1,8 @@
-//! `arc build` (D53): input files, the store path check, then the client (the live gate refuses
-//! here), the toolchain check, then the store key, then [`build_cache`] (paper §2.2.1, via the
-//! 06a driver, D46). So an argument, input, environment, store-path, client or toolchain error
-//! leaves no store directory and no key file behind, and nothing is sent.
+//! `arc build` (D53): input files, the store path check, the host-build opt-in of a live build
+//! (D58 b), then the client (the live gate refuses here), the toolchain check, then the store
+//! key, then [`build_cache`] (paper §2.2.1, via the 06a driver, D46). So an argument, input,
+//! environment, store-path, opt-in, client or toolchain error leaves no store directory and no
+//! key file behind, and nothing is sent.
 //!
 //! The only paid path is [`LlmClient::live_from_env`] (the M2 guard, D48) passed into
 //! [`build_cache`], whose D43 cap applies on top; `--replay` builds [`LlmClient::replay`] and
@@ -10,9 +11,10 @@
 //! drops the build future, so the driver's cleanup and the guest build's limits still run; a
 //! second one exits at once (exit 130 either way).
 
+use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use arc_build::store::MANIFEST_FILE;
@@ -81,11 +83,14 @@ pub(crate) fn default_store_dir(base: &Path, query: &str) -> PathBuf {
 /// (symlinks resolved): the guest build passes the canonical path to the compiler inside
 /// `CARGO_ENCODED_RUSTFLAGS`, where U+001F separates arguments. A `..` component is refused,
 /// since nothing after a missing component is resolved here.
-pub(crate) fn check_store_path(store: &Path) -> Result<(), String> {
-    if store
-        .components()
-        .any(|c| c == std::path::Component::ParentDir)
-    {
+///
+/// The store must also not be the per-user signing key's directory (`<key_base>/reasoning-cache`,
+/// as `StoreKey::user` and the D18 ledger use) or an ancestor of it (D58 c): compared after
+/// canonicalizing both, by file identity where they exist and case-insensitively past that, so
+/// a case variant may be refused falsely but never missed. `key_base` `None` (no state
+/// directory) skips this check; the key step then fails as before.
+pub(crate) fn check_store_path(store: &Path, key_base: Option<&Path>) -> Result<(), String> {
+    if store.components().any(|c| c == Component::ParentDir) {
         return Err(format!(
             "store directory {}: the path has a `..` component; pass another --store DIR",
             safe_path(store)
@@ -98,7 +103,54 @@ pub(crate) fn check_store_path(store: &Path) -> Result<(), String> {
     if canonical != absolute {
         check_path_text(&canonical, " (resolved)")?;
     }
+    if let Some(base) = key_base
+        && holds_key_dir(&absolute, &base.join("reasoning-cache"))
+    {
+        return Err(format!(
+            "store directory {}: it is or contains the directory of the per-user signing key, so \
+             the store would contain the signing key; pass another --store DIR",
+            safe_path(store)
+        ));
+    }
     Ok(())
+}
+
+/// Whether the store directory `store` (absolute) is `key_dir` or one of its ancestors. The
+/// existing part of each is canonicalized; where the store's existing part is the same file
+/// (device and inode) as `key_dir` or one of its existing ancestors, the store's missing
+/// components must match `key_dir`'s next ones, compared ignoring case (a false refusal is
+/// acceptable, a miss is not, D58 c). Existing components are compared by identity, so case,
+/// Unicode normalization and firmlinks cannot hide them.
+fn holds_key_dir(store: &Path, key_dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(key_dir) = std::path::absolute(key_dir) else {
+        return false;
+    };
+    let (store_existing, store_rest) = split_existing(store);
+    let Ok(store_meta) = store_existing.metadata() else {
+        return false;
+    };
+    let key_dir = canonical_prefix(&key_dir);
+    let key_parts: Vec<&OsStr> = key_dir.iter().collect();
+    (1..=key_parts.len()).any(|n| {
+        let ancestor: PathBuf = key_parts[..n].iter().collect();
+        let same = ancestor
+            .metadata()
+            .is_ok_and(|m| (m.dev(), m.ino()) == (store_meta.dev(), store_meta.ino()));
+        same && store_rest.len() <= key_parts.len() - n
+            && store_rest
+                .iter()
+                .zip(&key_parts[n..])
+                .all(|(a, b)| loose_eq(a, b))
+    })
+}
+
+/// Path components equal ignoring case (ASCII case, or Unicode lowercase for other text; D58 c).
+fn loose_eq(a: &OsStr, b: &OsStr) -> bool {
+    match (a.to_str(), b.to_str()) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase(),
+        _ => a == b,
+    }
 }
 
 fn check_path_text(path: &Path, what: &str) -> Result<(), String> {
@@ -120,21 +172,48 @@ fn check_path_text(path: &Path, what: &str) -> Result<(), String> {
 /// canonicalized and joined with the rest (the store directory is created later; the path has
 /// no `..`, see [`check_store_path`]).
 fn canonical_prefix(absolute: &Path) -> PathBuf {
-    let mut existing = absolute;
-    let mut rest = Vec::new();
-    loop {
-        if let Ok(mut canonical) = existing.canonicalize() {
-            canonical.extend(rest.iter().rev());
-            return canonical;
-        }
-        match (existing.parent(), existing.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name);
-                existing = parent;
+    let (mut canonical, rest) = split_existing(absolute);
+    canonical.extend(rest);
+    canonical
+}
+
+/// `absolute`'s nearest existing ancestor (or itself), canonicalized, and the components
+/// after it; `(absolute, [])` if nothing can be canonicalized. A dangling symlink on the way
+/// is followed (its target joined to its canonical directory, `..` taken lexically), at most
+/// 40 times, so a store or key directory behind one is compared where it would be created.
+fn split_existing(absolute: &Path) -> (PathBuf, Vec<OsString>) {
+    let mut path = absolute.to_path_buf();
+    for _ in 0..40 {
+        let mut existing = path.as_path();
+        let mut rest: Vec<OsString> = Vec::new();
+        let followed = loop {
+            if let Ok(canonical) = existing.canonicalize() {
+                rest.reverse();
+                return (canonical, rest);
             }
-            _ => return absolute.to_path_buf(),
-        }
+            let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+                return (absolute.to_path_buf(), Vec::new());
+            };
+            if let (Ok(target), Ok(dir)) = (std::fs::read_link(existing), parent.canonicalize()) {
+                let mut followed = dir;
+                for part in target.components() {
+                    match part {
+                        Component::ParentDir => {
+                            followed.pop();
+                        }
+                        Component::CurDir => {}
+                        other => followed.push(other),
+                    }
+                }
+                followed.extend(rest.iter().rev());
+                break followed;
+            }
+            rest.push(name.to_owned());
+            existing = parent;
+        };
+        path = followed;
     }
+    (absolute.to_path_buf(), Vec::new())
 }
 
 /// The build environment `arc build` uses (D53 b, c, e): `client` serves B, J and T; with
@@ -209,6 +288,37 @@ pub(crate) fn live_setup_error(e: &LlmError) -> String {
     }
 }
 
+/// The live build's opt-in to compiling model-written Rust on this machine (D58 b).
+const HOST_BUILD_ENV: &str = "ARC_ALLOW_HOST_BUILD";
+
+/// Printed (stderr) before a live build that `ARC_ALLOW_HOST_BUILD=1` let through (D58 b).
+pub(crate) const HOST_BUILD_WARNING: &str = "warning: ARC_ALLOW_HOST_BUILD=1: this live build \
+    compiles model-written Rust on this machine, without the container build environment (M5)";
+
+/// The host-build opt-in of a live build (D58 b), checked before the client: `1` lets it
+/// through with [`HOST_BUILD_WARNING`], `0` or unset refuses, any other value is an error
+/// (never read as either). A replayed build (`replay`) never reads the variable. A stopgap
+/// until the M5 container build environment.
+pub(crate) fn host_build_gate(
+    replay: bool,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<&'static str>, String> {
+    if replay {
+        return Ok(None);
+    }
+    match lookup(HOST_BUILD_ENV).as_deref() {
+        Some("1") => Ok(Some(HOST_BUILD_WARNING)),
+        None | Some("0") => Err("a live build compiles model-written Rust on this machine, \
+             without the container build environment (M5); set ARC_ALLOW_HOST_BUILD=1 to \
+             accept that, or pass --replay DIR for a free replayed build"
+            .to_owned()),
+        Some(_) => Err(format!(
+            "{HOST_BUILD_ENV} must be 0 or 1 (1 allows a live build on this machine; 0 or unset \
+             refuses it)"
+        )),
+    }
+}
+
 /// The one client of the build (D53 b): replay with `--replay`, else the paid client, which
 /// only the live gating can construct.
 pub(crate) fn client(
@@ -265,7 +375,8 @@ pub(crate) const INTERRUPTED: u8 = 130;
 pub(crate) const STOPPING: &str =
     "arc build: stopping: cleaning up the build; press Ctrl-C again to exit now";
 
-/// `arc build` in the order of D53: inputs, store path, client, toolchain, store key, build.
+/// `arc build` in the order of D53 (amended by D58 b): inputs, store path, host-build opt-in
+/// (live only), client, toolchain, store key, build.
 pub(crate) fn run(
     args: &BuildArgs,
     lookup: &dyn Fn(&str) -> Option<String>,
@@ -279,7 +390,10 @@ pub(crate) fn run(
             &inputs.query,
         ),
     };
-    check_store_path(&store_dir)?;
+    check_store_path(&store_dir, state_base().as_deref())?;
+    if let Some(warning) = host_build_gate(args.replay.is_some(), lookup)? {
+        note(warning);
+    }
     let client = client(args.replay.as_deref(), lookup)?;
     let function_build = FunctionBuildConfig::new(&store_dir);
     check_toolchain(&function_build)?;
