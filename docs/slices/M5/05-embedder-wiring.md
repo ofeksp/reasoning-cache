@@ -106,7 +106,10 @@ project's choice.
   files only, profile must match); a record of another profile, or a non-regular entry at a
   record's name, is an error. Files are written whole (temporary file, then a publish that never
   replaces an existing file), so a crash leaves no half file under a final name. To regenerate,
-  record into an empty directory. Records hold no text, so recording needs no secret scan.
+  record into an empty directory. Records hold no text, but they are not secret-free: a
+  record name is an unsalted hash of the text (a guessable secret can be confirmed offline) and
+  embeddings can be partly inverted to text. So only record runs over test inputs meant to be
+  committed (the committed fixtures, the dev set); never record a run over private data.
 - **(g) Order and failure.** The embedder is set up after the inputs, the store path and the
   signal handlers, and **before** the container probe of a live build, the client, the toolchain
   check, the store key and the store-vs-key check. Any setup failure (bad combination, missing or
