@@ -839,8 +839,8 @@ fn unsupported_tensors_are_refused_at_load() {
 
 #[test]
 fn a_tokenizer_larger_than_the_embedding_table_is_refused() {
-    // The tiny tokenizer produces ids up to 12; a 12-row table is one short, 13 rows fit.
-    for (vocab, ok) in [(12, false), (13, true)] {
+    // The tiny tokenizer produces ids up to 14; a 14-row table is one short, 15 rows fit.
+    for (vocab, ok) in [(14, false), (15, true)] {
         let spec = Spec {
             vocab,
             ..Spec::default()
@@ -1519,6 +1519,14 @@ fn tiny_model_matches_transformers_reference() {
     let vectors = fixture["vectors"].as_array().unwrap();
     assert_eq!(texts.len(), vectors.len());
     assert_ne!(texts.len(), 0);
+    // Literal special tokens (`<eos>ab`, `x<bos>y`, `<start_of_turn>user hi`, `<pad>`) are plain
+    // text on both sides (HF `encode_special_tokens`, D21); a non-special added token
+    // (`<unused>`) stays one token on both sides. Every id is compared below (tests n1).
+    let literal = texts
+        .iter()
+        .filter(|t| t["literal_special"] == true)
+        .count();
+    assert!(literal >= 5, "{literal} literal-special texts");
     for (k, (t, want_vec)) in texts.iter().zip(vectors).enumerate() {
         let text = t["text"].as_str().unwrap();
         let want_ids: Vec<i64> = t["ids"]

@@ -88,9 +88,18 @@ fetch() { # url, output file, size: the token goes to curl on stdin, never argv
   # `-q` (first) ignores any curlrc, so no user config can add a trace of the request. curl does
   # not forward the Authorization header to another host on a redirect (the LFS CDN). The body
   # is cut at size + 1 bytes even without a Content-Length, then checked for the exact size.
-  printf 'header = "Authorization: Bearer %s"\n' "$HF_TOKEN" |
-    curl -q --config - --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 \
-      --max-filesize "$3" "$1" | head -c "$(($3 + 1))" >"$2"
+  # No `--retry`: curl writing to a pipe cannot rewind, so a retried transfer would append a
+  # second copy of the bytes. Retries are whole new attempts instead, each into a truncated file.
+  local attempt
+  for attempt in 1 2 3; do
+    if printf 'header = "Authorization: Bearer %s"\n' "$HF_TOKEN" |
+      curl -q --config - --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+        --max-filesize "$3" "$1" | head -c "$(($3 + 1))" >"$2"; then
+      return 0
+    fi
+    [[ $attempt == 3 ]] || say "retrying (attempt $((attempt + 1)) of 3)"
+  done
+  return 1
 }
 
 check_dest

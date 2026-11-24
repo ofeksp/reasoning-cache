@@ -114,8 +114,10 @@ def texts():
 
 
 def tiny_texts():
-    """Texts in the tiny tokenizer's vocabulary (a, b, ab, é): longer than its 3-token window."""
-    return ["a b ab a b a ab b a a b é", "b a", "ab ab a é b a", "a"], set()
+    """Texts in the tiny tokenizer's vocabulary (a, b, ab, é), longer than its 3-token window,
+    and texts with literal special or added tokens (D21: plain text on both sides)."""
+    specials = ["<eos>ab", "x<bos>y", "<start_of_turn>user hi", "a <unused> b", "<pad>"]
+    return ["a b ab a b a ab b a a b é", "b a", "ab ab a é b a", "a"] + specials, set(specials)
 
 
 def sha256(path):

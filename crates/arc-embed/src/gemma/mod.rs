@@ -109,8 +109,8 @@ pub struct GemmaConfig {
     /// tensor at the default). Must be at least the effective `max_tokens`. Default 16384.
     ///
     /// Attention scratch is quadratic in the row length and is bounded separately: scores and
-    /// softmax run one row at a time, about `(3 × heads + 1) × max_tokens² × 4` bytes, which for
-    /// v1's defaults (3 heads, 2048 tokens) is about 168 MB per call, independent of this budget
+    /// softmax run one row at a time, about `(2 × heads + 1) × max_tokens² × 4` bytes, which for
+    /// v1's defaults (3 heads, 2048 tokens) is about 117 MB per call, independent of this budget
     /// (spec Bounds, D59).
     pub max_batch_tokens: usize,
     /// Largest model-directory file read into memory (§3.4 model files). Default 2 GiB (the
@@ -374,7 +374,8 @@ struct Loaded {
 ///
 /// Cloning is cheap and shares the loaded weights; [`GemmaEmbedder::with_purpose`] gives a
 /// handle that uses the other task prefix. `embed` is synchronous and CPU-bound (D10); the
-/// model is immutable, so concurrent calls do not lock each other.
+/// model is immutable, so concurrent calls do not lock each other. `embed` blocks the calling
+/// thread for the whole forward pass: from async code run it with `tokio::task::spawn_blocking`.
 #[derive(Clone)]
 pub struct GemmaEmbedder {
     loaded: Arc<Loaded>,
@@ -518,6 +519,9 @@ impl Embedder for GemmaEmbedder {
         self.config.dim
     }
 
+    /// Runs the whole forward pass on the calling thread: CPU-bound and blocking (D10), seconds
+    /// for a long batch. Async callers must not call it on an executor thread; use
+    /// `tokio::task::spawn_blocking` (or another blocking pool), as [`Embedder`] says.
     fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
         let (loaded, config) = (&self.loaded, &self.config);
         let Some(rows) = prepare(config, &loaded.tokenizer, config.purpose, texts)? else {

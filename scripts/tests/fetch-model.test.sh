@@ -28,6 +28,10 @@ url="${*: -1}"
 key="${url#*/resolve/*/}"
 key="${key//\//_}"
 if [[ -f "$SERVE/$key.stream" ]]; then yes 0123456789 | head -c 5000000 || exit 23; exit 0; fi
+# `<key>.flaky`: the first request sends half the body and fails (curl 18, partial file).
+if [[ -f "$SERVE/$key.flaky" ]]; then
+  rm "$SERVE/$key.flaky"; head -c 700 "$SERVE/$key"; exit 18
+fi
 [[ -f "$SERVE/$key" ]] || { echo "curl: (22) The requested URL returned error: 404" >&2; exit 22; }
 cat "$SERVE/$key"
 STUB
@@ -118,5 +122,14 @@ grep -q "git blob id mismatch for pooling.json" "$t/out" || fail "6: $(cat "$t/o
 reset; serve_configs; printf '{}' >"$t/serve/2_Dense_config.json"
 HF_TOKEN="$sentinel" run "$script"
 grep -q "size mismatch for dense1.json" "$t/out" || fail "6b: $(cat "$t/out")"
+
+# 7. A failed transfer is retried as a fresh attempt into a truncated file: no duplicate bytes
+#    (security n7), and curl itself never retries into the pipe.
+reset; serve_configs; : >"$t/serve/config.json.flaky"
+HF_TOKEN="$sentinel" run "$script"
+grep -q "retrying (attempt 2 of 3)" "$t/out" || fail "7: $(cat "$t/out")"
+grep -q "download failed: tokenizer.json" "$t/out" || fail "7: config.json must verify: $(cat "$t/out")"
+if grep -qx -- "--retry" "$t"/calls/argv.*; then fail "7: curl must not retry into a pipe"; fi
+no_sentinel 7
 
 echo "fetch-model tests passed"

@@ -560,7 +560,8 @@ impl Model {
     /// intermediate state: the scaled embeddings, each layer's output, then the final norm.
     ///
     /// Attention runs one batch row at a time, so its scratch is about
-    /// `(3 × heads + 1) × seq² × 4` bytes whatever the batch size (see
+    /// `(2 × heads + 1) × seq² × 4` bytes (two `heads × seq²` score tensors
+    /// live at once, plus the window mask) whatever the batch size (see
     /// [`super::GemmaConfig::max_batch_tokens`]).
     pub(super) fn encode(
         &self,
@@ -639,7 +640,8 @@ impl Model {
         let q = heads_first(layer.q.forward(x)?, a.heads, Some(&layer.q_norm))?;
         let k = heads_first(layer.k.forward(x)?, a.kv_heads, Some(&layer.k_norm))?;
         let v = heads_first(layer.v.forward(x)?, a.kv_heads, None)?;
-        let q = rope.apply(&q)?;
+        // Scaled before the scores matmul: the scale touches `seq × head_dim`, not `seq²`.
+        let q = (rope.apply(&q)? * a.query_scale)?;
         let k = rope.apply(&k)?;
         let groups = a.heads / a.kv_heads;
         let repeat = |t: Tensor| -> candle_core::Result<Tensor> {
@@ -659,7 +661,6 @@ impl Model {
                 .narrow(0, b, 1)?
                 .contiguous()?
                 .matmul(&kt.narrow(0, b, 1)?)?
-                .affine(a.query_scale, 0.0)?
                 .broadcast_add(&padding.narrow(0, b, 1)?)?;
             if let Some(w) = window {
                 scores = scores.broadcast_add(w)?;
