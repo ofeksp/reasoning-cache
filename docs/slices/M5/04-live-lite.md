@@ -10,7 +10,7 @@ review: `reviewer-spec`.
 **Size:** about 350 production lines: `arc-build` public T-extraction entry and read-only
 schema access (about 30–50, manager OK 2026-11-24), the run driver and report in a test-support
 location (about 200; implementer's choice where, see A11), `scripts/gate` `live lite` mode (about 40),
-possibly a small `arc-llm` addition for per-call usage (about 50). Tests and docs excluded.
+an `arc-llm` opt-in, bounded call log for per-call usage (about 130 as landed). Tests and docs excluded.
 
 **One-way door:** no. It adds no new path to the API: every call goes through the existing
 `LlmClient` paid path (M2 guard, D18/D48) and the D43 build budget. No WIT, on-disk format or
@@ -38,7 +38,9 @@ conditions on the `arc-build` entry (2026-11-24, A9).
 ## Acceptance criteria
 **Opt-in and reach**
 - [ ] A1. The only entry point is `scripts/gate live lite` (A3a). `scripts/gate live` with no
-  argument keeps today's behaviour (cumulative, then all live e2e tests); any other argument after
+  argument keeps today's behaviour (cumulative, then all live e2e tests), except that both live
+  paths now run nextest with `--retries 0` (round-1 triage, Codex B1: a retry would start a
+  second paid run under a fresh run id); any other argument after
   `live` is a usage error (exit 64). `live lite` refuses (exit 2, message names
   `ARC_LIVE=1`, no cargo invocation) unless `ARC_LIVE=1`. It is not cumulative: it runs no
   other level, and no other level (`fast`, `test`, `full`, `docs`, `linux`, `--stamp-key`), no
@@ -73,10 +75,11 @@ conditions on the `arc-build` entry (2026-11-24, A9).
   equivalent, the real guard, a temp ledger):
   (a) a run whose replies would cost more than the cap is refused before the call that would
   cross it is sent; total settled spend stays ≤ cap, except for D48's one-reply overshoot;
-  (b) two figures, computed by a test from the run's actual requests and fixed `max_tokens`,
+  (b) two figures (B's carried artifacts at their worst-case size as sent, `<` escaping
+  included; round-2 triage), computed by a test from the run's actual requests and fixed `max_tokens`,
   bundled prices, `server_default_bound` included, and printed for the manager to quote to the
   user:
-  - **worst-case spend**: every planned call (A7, A10), every allowed re-ask, every reply at its
+  - **worst-case spend**: every planned call (A7, A10; no re-asks, A7), every reply at its
     full `max_tokens`, priced with `PriceTable::cost` at the tier the prompt falls in. It must
     be ≤ $0.25;
   - **largest single reservation** (`PriceTable::max_cost` of the dearest call, dearest tier).
@@ -89,7 +92,8 @@ conditions on the `arc-build` entry (2026-11-24, A9).
   the environment holds; the per-role `max_tokens` and effort are fixed constants of the run.
   Proved with a fake transport that records each request's model, `max_tokens` and fallbacks
   under an environment that sets every override to something else. Fixed values: effort `low`
-  for every role; `max_tokens` S 2048, B 4096, J 1024, T 1024, calibration calls 64;
+  for every role; `max_tokens` S 2048, B 4096, J 1024, T 1024, calibration calls 256 (raised from 64 in round-2 triage, so a
+  conforming minimal object fits);
   `max_reply_bytes` 8 KiB (D62 b, stricter than a build); D43 build budget = the run cap. The
   implementer may change a value only if A5 (b) requires it, and the PR states the reason.
   A6 also masks the other variables `live_from_env` reads (spec review m1). Recording is off
@@ -111,9 +115,11 @@ conditions on the `arc-build` entry (2026-11-24, A9).
   B phase is skipped when an earlier one failed, and reported as skipped). Every structured
   reply must pass D61 f's checks and the host validators exactly as in a build (no relaxed
   path). Each call's outcome is one of: pass; schema failure (`PhaseError::Schema`); validator
-  failure after re-asks (`Invalid`); **truncated** (`max_tokens`, its own outcome, so a token
+  failure (`Invalid`); reply too large (over the 8 KiB cap); **truncated** (`max_tokens`, its own outcome, so a token
   limit is never mistaken for format drift); refused; cost-cap or guard refusal; transport or
-  API error; skipped. The test passes only if every role passed. Otherwise it fails and lists
+  API error; unknown stop reason (`other`); skipped. A truncated *calibration* call is reported
+  as truncated, but it does not fail the run: calibration reads only `usage` (round-2 triage).
+  The test passes only if every role passed. Otherwise it fails and lists
   each role's outcome. **Amended in round-1 triage (2026-11-25):** the run sets
   `max_format_retries = 0`, so a reply that fails a host validator is reported as `Invalid` (with
   a note that a build would re-ask) instead of being re-asked. With no re-asks, no thinking
@@ -154,7 +160,7 @@ conditions on the `arc-build` entry (2026-11-24, A9).
 - [ ] A9. `arc-build` gains one public way to run a single T extraction of a query against
   Phase 3 parameters, documented as existing for `live-lite` and citing §2.2.1 root validation
   Stage 2. It takes the same `LlmClient` and `BuildBudget` the builder holds (no new client, no
-  path around the M2 guard or the D43 budget), runs the same checks and re-asks as Stage 2's
+  path around the M2 guard or the D43 budget), runs the same checks and re-asks (as configured; live-lite configures none) as Stage 2's
   extraction, and sends a request **byte-identical** to Stage 2's for the same inputs and round
   (a test pins it: the recorded request of the new entry equals Stage 2's, and the committed
   `arc-cli` build fixtures' keys are unchanged). Read-only public access to the reply schemas
@@ -175,8 +181,8 @@ conditions on the `arc-build` entry (2026-11-24, A9).
 - Money: bounded by A4's cap (guard reserve-before-send, D18/D48) and the D43 build budget;
   tested by A5. The only overshoot is D48's one reply above its estimate, after which every
   call is refused.
-- Calls: bounded by the fixed plan (A7, A10) and `max_format_retries` (default 2), tested by A5
-  (b)'s count. No loop depends on model output beyond D37's bounded re-ask.
+- Calls: bounded by the fixed plan (A7, A10) with `max_format_retries = 0` (no re-asks), tested by
+  A5 (b)'s count. No loop depends on model output.
 - Time: each call is bounded by the client's HTTP timeout (`ARC_HTTP_TIMEOUT_SECS`) and retry
   cap; no new unbounded wait.
 - Report size: per-call lines only, no reply bodies (A8).
