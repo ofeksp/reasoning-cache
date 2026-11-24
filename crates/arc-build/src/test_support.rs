@@ -647,3 +647,10 @@ fn patched_refuses_a_no_op_replacement() {
 fn patched_replaces_the_one_target() {
     assert_eq!(patched("a + b; c", "a + b", "b + a"), "b + a; c");
 }
+
+/// A store key in its own private temp directory (kept for the process), for tests that only
+/// need some key that is not near their store.
+pub(crate) fn scratch_key() -> crate::StoreKey {
+    let dir = private_tempdir().keep();
+    crate::StoreKey::at(&dir.join("store.key")).unwrap()
+}

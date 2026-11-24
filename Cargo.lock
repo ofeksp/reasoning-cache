@@ -65,6 +65,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hex",
  "hmac",
+ "icu_properties",
  "indexmap",
  "proc-macro2",
  "rustix",

@@ -40,7 +40,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 pub use key::StoreKey;
-pub(crate) use key::check_holds_no_key;
 
 use crate::artifacts::{Parameter, Parameters};
 use crate::display::display_safe;
@@ -207,6 +206,15 @@ pub enum StoreError {
         store: PathBuf,
         /// The key's directory.
         key_dir: PathBuf,
+    },
+    /// The store path has a `..` component (D58 c); nothing was created.
+    #[error(
+        "cache store {}: the path has a `..` component",
+        display_safe(&path.display().to_string())
+    )]
+    ParentTraversal {
+        /// The store directory as given.
+        path: PathBuf,
     },
     /// There is no per-user state (or data) directory for the key.
     #[error("cache store: no per-user state directory for the store key")]
@@ -410,8 +418,9 @@ impl CacheStore {
         entry_points: &EntryPoints,
         executor: &Executor,
     ) -> Result<(), StoreError> {
-        check_holds_no_key(&self.dir, self.key.dir())?;
+        self.key.check_store_dir(&self.dir)?;
         let dir = open_dir(&self.dir, true)?;
+        self.key.check_open_store(&dir.fd, &dir.path)?;
         let max = max_component_bytes(executor);
         let canonical = dir.path.canonicalize().map_err(io_at(&dir.path))?;
         let mut functions = Vec::new();

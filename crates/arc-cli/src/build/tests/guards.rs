@@ -58,7 +58,7 @@ fn run_keyed(
     };
     let key = || {
         let key = StoreKey::at(&key_dir.join("store.key")).map_err(|e| e.to_string())?;
-        Ok((key, Some(key_dir.to_path_buf())))
+        Ok(key)
     };
     let result = run_with_key(args, &lookup, &key);
     (result, asked.into_inner())
@@ -195,9 +195,15 @@ fn key_dir_in(dir: &Path) -> PathBuf {
     key_dir
 }
 
+/// `check_store_holds_no_key` with the key at `<key_dir>/store.key` (created if missing).
+fn checked_in(store: &Path, key_dir: &Path) -> Result<(), String> {
+    let key = StoreKey::at(&key_dir.join("store.key")).unwrap();
+    check_store_holds_no_key(store, &key)
+}
+
 #[track_caller]
 fn assert_key_refusal(store: &Path, key_dir: &Path) {
-    let e = check_store_holds_no_key(store, key_dir).unwrap_err();
+    let e = checked_in(store, key_dir).unwrap_err();
     assert!(
         e.contains("would contain the signing key") && e.contains("pass another --store DIR"),
         "{}: {e}",
@@ -281,8 +287,7 @@ fn c1_case_and_unicode_aliases_are_refused_where_they_are_the_key_directory() {
         if std::fs::metadata(&alias).is_ok() {
             assert_key_refusal(&alias, &key_dir);
         } else {
-            check_store_holds_no_key(&alias, &key_dir)
-                .unwrap_or_else(|e| panic!("{}: {e}", alias.display()));
+            checked_in(&alias, &key_dir).unwrap_or_else(|e| panic!("{}: {e}", alias.display()));
         }
     }
 }
@@ -306,8 +311,7 @@ fn c2_stores_beside_or_inside_the_key_directory_are_accepted() {
         base.join("reasoning-cache-2"),
         dir.path().join("elsewhere"),
     ] {
-        check_store_holds_no_key(&store, &key_dir)
-            .unwrap_or_else(|e| panic!("{}: {e}", store.display()));
+        checked_in(&store, &key_dir).unwrap_or_else(|e| panic!("{}: {e}", store.display()));
     }
 }
 
@@ -319,10 +323,16 @@ fn c1_a_store_that_cannot_be_checked_is_refused() {
     let key_dir = key_dir_in(dir.path());
     let file = dir.path().join("file");
     std::fs::write(&file, "x").unwrap();
-    let e = check_store_holds_no_key(&file.join("store"), &key_dir).unwrap_err();
+    let e = checked_in(&file.join("store"), &key_dir).unwrap_err();
     assert!(e.contains("cannot check"), "{e}");
-    let e = check_store_holds_no_key(dir.path(), &dir.path().join("missing")).unwrap_err();
-    assert!(e.contains("cannot find the signing key's directory"), "{e}");
+    // The key's directory removed after the key was read: its parent is still refused
+    // (where the OS still resolves `..` of the removed directory) or the walk fails; either
+    // way a refusal.
+    let gone = dir.path().join("gone");
+    let key = StoreKey::at(&gone.join("store.key")).unwrap();
+    std::fs::remove_dir_all(&gone).unwrap();
+    let e = check_store_holds_no_key(dir.path(), &key).unwrap_err();
+    assert!(e.contains("pass another --store DIR"), "{e}");
 }
 
 /// C1 through `run`: a replayed build into the key directory or an ancestor is refused after

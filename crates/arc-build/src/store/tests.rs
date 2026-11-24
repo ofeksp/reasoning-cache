@@ -1515,8 +1515,7 @@ async fn store_holding_the_key_directory_is_refused() {
     std::os::unix::fs::symlink(&key_dir, &to_key).unwrap();
     let to_root = aliases.path().join("to-root");
     std::os::unix::fs::symlink(&root, &to_root).unwrap();
-    let dotted = key_dir.join("..").join("keys");
-    for dir in [&key_dir, &root, &to_key, &to_root, &dotted] {
+    for dir in [&key_dir, &root, &to_key, &to_root] {
         let before = (files_in(&key_dir), files_in(&root));
         let r = CacheStore::new(dir, f.key.clone()).save(&f.library, &f.entries, &f.exec);
         match &r {
@@ -1534,6 +1533,14 @@ async fn store_holding_the_key_directory_is_refused() {
             "nothing written"
         );
     }
+    // A `..` component is refused before anything is created (Codex 2, round 1).
+    let dotted = key_dir.join("new").join("..");
+    let r = CacheStore::new(&dotted, f.key.clone()).save(&f.library, &f.entries, &f.exec);
+    assert!(
+        matches!(r, Err(StoreError::ParentTraversal { .. })),
+        "{r:?}"
+    );
+    assert!(!key_dir.join("new").exists());
     // The paths are shown display-safe.
     let odd = aliases.path().join("odd\u{1b}[2J");
     std::os::unix::fs::symlink(&key_dir, &odd).unwrap();
@@ -1563,4 +1570,42 @@ async fn blank_valid_range_is_saved_empty() {
     assert_eq!(params[1]["valid_range"], json!(""), "{m}");
     assert_eq!(params[0]["valid_range"], json!("a non-negative number"));
     f.load().unwrap();
+}
+
+/// Round 1 (security minor, Codex 1): the key's directory is compared by the identity it had
+/// when the key was read. Renamed, with another directory now at its old path, it is still
+/// refused as a store (or an ancestor of it), before a manifest is written; the replacement at
+/// the old path is not the key's directory.
+#[tokio::test]
+async fn save_refuses_a_replaced_key_directory() {
+    let f = fixture().await;
+    let key_dir = f.key.dir().to_owned();
+    let root = key_dir.parent().unwrap().to_owned();
+    let moved = root.join("moved");
+    fs::rename(&key_dir, &moved).unwrap();
+    fs::create_dir(&key_dir).unwrap();
+    fs::set_permissions(&key_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    for dir in [&moved, &root] {
+        let r = CacheStore::new(dir, f.key.clone()).save(&f.library, &f.entries, &f.exec);
+        assert!(
+            matches!(r, Err(StoreError::HoldsKey { .. })),
+            "{}: {r:?}",
+            dir.display()
+        );
+        assert!(!dir.join(MANIFEST_FILE).exists());
+    }
+    let r = CacheStore::new(&key_dir, f.key.clone()).save(&f.library, &f.entries, &f.exec);
+    assert!(!matches!(r, Err(StoreError::HoldsKey { .. })), "{r:?}");
+    // The check on the directory as opened: a store opened after the path check refuses too.
+    let opened = File::open(&moved).unwrap();
+    let r = f.key.check_open_store(&opened, &moved);
+    assert!(matches!(r, Err(StoreError::HoldsKey { .. })), "{r:?}");
+}
+
+/// Round 1 (tests m3): the user's key directory is `<state dir>/reasoning-cache`.
+#[test]
+fn the_user_key_directory_is_under_the_state_dir() {
+    let dir = StoreKey::user_dir().unwrap();
+    assert!(dir.ends_with("reasoning-cache"), "{}", dir.display());
+    assert!(dir.parent().is_some_and(|p| !p.as_os_str().is_empty()));
 }

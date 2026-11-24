@@ -56,7 +56,9 @@ use arc_llm::{LlmClient, MicroUsd};
 use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
 
-use crate::cost::{BuildBudget, Cap, CapExceeded, CostCapError, PipelineUsage, PrimitiveMeter, ms};
+use crate::cost::{
+    BuildBudget, Cap, CapExceeded, CostCapError, PipelineUsage, PrimitiveMeter, SpendSnapshot, ms,
+};
 use crate::display::display_safe;
 use crate::error::{Phase, PhaseError};
 use crate::implement::{BuildFn, HostEnv, ImplementError};
@@ -428,9 +430,8 @@ pub async fn build_cache(
     // running in a blocking task gets no further model call (D52 e). Dropped after the save.
     let _ended = EndOnDrop(Arc::clone(&p.budget), start);
     // Before the store directory or its lock file is created (D58 c).
-    store::check_holds_no_key(store_dir, key.dir())
-        .map_err(|e| refused(BuildError::StoreDir(Box::new(e))))?;
-    let guard = lock_store(store_dir).map_err(refused)?;
+    (key.check_store_dir(store_dir)).map_err(|e| refused(BuildError::StoreDir(Box::new(e))))?;
+    let guard = lock_store(store_dir, &key).map_err(refused)?;
     let store_dir = guard.dir.path.clone();
     p.host = p.host.in_dir(store_dir.clone());
     #[cfg(test)]
@@ -449,7 +450,7 @@ pub async fn build_cache(
     // The build is over: close the budget, then read spent and reserved as one snapshot, so a
     // primitive call still settling is counted once, in one of the two (D57 j).
     p.budget.close(ended(start));
-    let (spent, reserved) = p.budget.spent_and_reserved();
+    let SpendSnapshot { spent, reserved } = p.budget.spent_and_reserved();
     let mut usage = p.budget.usage();
     usage.elapsed = start.elapsed();
     let (library, entries) = saved.map_err(|e| failure(e, attempts, (spent, reserved), usage))?;
@@ -555,12 +556,15 @@ fn check_inputs(texts: RootTexts<'_>, env: &BuildEnv) -> Result<(), BuildError> 
 /// `0600`, a regular file owned by this user), refuses a directory that holds a manifest and
 /// records its components for the sweep (D46 d, e); a listing error refuses the build. The
 /// manifest check and the listing go through the directory handle.
-fn lock_store(store_dir: &Path) -> Result<StoreGuard, BuildError> {
+fn lock_store(store_dir: &Path, key: &StoreKey) -> Result<StoreGuard, BuildError> {
     let dir_error = |e| BuildError::StoreDir(Box::new(e));
     (fs::DirBuilder::new().recursive(true).mode(0o700))
         .create(store_dir)
         .map_err(|e| dir_error(io_at(store_dir)(e)))?;
     let dir = store::open_dir(store_dir, false).map_err(dir_error)?;
+    // The directory as opened, before the lock file is created in it (D58 c).
+    key.check_open_store(&dir.fd, &dir.path)
+        .map_err(dir_error)?;
     let path = dir.path.join(LOCK_FILE);
     let unsafe_file = |problem| {
         dir_error(StoreError::UnsafeFile {

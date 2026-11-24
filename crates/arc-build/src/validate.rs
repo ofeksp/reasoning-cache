@@ -17,6 +17,9 @@ use arc_core::Value;
 
 use crate::artifacts::{Decomposition, Isolation, Operation, Parameters, Plan};
 use crate::config::BuilderConfig;
+use icu_properties::CodePointMapData;
+use icu_properties::props::GeneralCategory;
+
 use crate::phases::{MAX_PROBLEMS, more_line};
 use crate::{judge, prompts};
 
@@ -24,7 +27,7 @@ use crate::{judge, prompts};
 pub const MAX_ID_BYTES: usize = 64;
 
 /// Phase 1: input and expected output must be non-blank, and the expected output within the
-/// cap J applies to an expected answer as sent ([`judge::expected_answer_cap`]), since it is
+/// cap J applies to an expected answer as sent (`max_query_bytes`, one rule with J's), since it is
 /// the root's Phase 5 reference (D41 d, D57 k).
 pub fn isolation(iso: &Isolation, cfg: &BuilderConfig) -> Vec<String> {
     let mut problems = Vec::new();
@@ -109,7 +112,8 @@ impl<'a> OpWalk<'a> {
 /// slot may repeat), no slot outside `1..=n` and no other `{{` or `}}`; descriptions
 /// well-formed and unique; format examples well-formed; valid-range notes may be blank but are
 /// otherwise well-formed. A slot is `{{`, digits without a leading zero, `}}`. The template's
-/// own problems (stray, malformed, out-of-range and missing slots) are capped (D57 e).
+/// own problems (stray, malformed, out-of-range and missing slots) are capped (D57 e). It does
+/// not apply the whole-problem rule, which needs the isolated input: [`parameters_for`] does.
 pub fn parameters(p: &Parameters, cfg: &BuilderConfig) -> Vec<String> {
     let n = p.parameters.len();
     if n == 0 {
@@ -152,7 +156,7 @@ pub fn parameters(p: &Parameters, cfg: &BuilderConfig) -> Vec<String> {
 /// Phase 3 for an analysis: [`parameters`], plus §2.2.1 Phase 3's exclusion of the whole
 /// problem as a parameter (D57 f): a template with no literal text left once its slots are
 /// removed is refused when the isolated `input` (Phase 1) has more than one sentence
-/// ([`several_sentences`]).
+/// (a sentence end followed by more text; the heuristic is D57 f's).
 pub fn parameters_for(p: &Parameters, input: &str, cfg: &BuilderConfig) -> Vec<String> {
     let mut problems = parameters(p, cfg);
     if !literal_text_left(&p.template) && several_sentences(input) {
@@ -191,28 +195,20 @@ const WIDE_ENDS: [char; 3] = ['\u{3002}', '\u{FF01}', '\u{FF1F}'];
 
 /// The documented heuristic for "more than one sentence" (D57 f): a sentence end followed by
 /// more non-whitespace text. A sentence end is a run of `.`, `!`, `?` and the [`WIDE_ENDS`],
-/// with any closing quotes or brackets after it; an ASCII end needs whitespace after that, a
+/// with any closing brackets or quotes after it (Unicode close punctuation Pe, final quotes Pf,
+/// and the ASCII `"` and `'`); an ASCII end needs whitespace after that, a
 /// run holding a full-width end does not. So `3.5`, `$2.50`, a trailing `e.g.` and a single
 /// question are one sentence; `Mr. Lee buys 3 apples` is two (a false rejection, accepted:
 /// it only refuses a slots-only template and costs one re-ask).
 pub(crate) fn several_sentences(input: &str) -> bool {
     let is_end = |c: char| matches!(c, '.' | '!' | '?') || WIDE_ENDS.contains(&c);
     let is_closer = |c: char| {
-        matches!(
-            c,
-            '"' | '\''
-                | ')'
-                | ']'
-                | '}'
-                | '\u{2019}'
-                | '\u{201D}'
-                | '\u{00BB}'
-                | '\u{300D}'
-                | '\u{300F}'
-                | '\u{3011}'
-                | '\u{FF09}'
-                | '\u{FF3D}'
-        )
+        let category = CodePointMapData::<GeneralCategory>::new().get(c);
+        matches!(c, '"' | '\'')
+            || matches!(
+                category,
+                GeneralCategory::ClosePunctuation | GeneralCategory::FinalPunctuation
+            )
     };
     let mut rest = input;
     while let Some(at) = rest.find(is_end) {
@@ -557,11 +553,12 @@ fn value_problems(id: &str, description: &str, params: &Parameters) -> Vec<Strin
             Value::Number(n) => {
                 let exact = (n.as_i64().map(i128::from)).or_else(|| n.as_u64().map(i128::from));
                 let value = n.as_f64();
-                // An integer is compared exactly with integer numerals (2^53 + 1 is not 2^53)
-                // and by value with the others (`1000.0`, `1e3`); a float by value (D57 o).
-                let hit = numerals.iter().any(|numeral| match (exact, numeral.exact) {
-                    (Some(i), Some(j)) => i == j,
-                    _ => value == Some(numeral.value),
+                // An integer matches exactly the numerals with an integral value, however
+                // written (`1000`, `1000.0`, `1e3`; 2^53 + 1 is not 2^53); a float by value
+                // (D57 o).
+                let hit = numerals.iter().any(|numeral| match exact {
+                    Some(i) => numeral.exact == Some(i),
+                    None => value == Some(numeral.value),
                 });
                 hit.then(|| n.to_string())
             }
@@ -583,8 +580,8 @@ fn value_problems(id: &str, description: &str, params: &Parameters) -> Vec<Strin
     problems
 }
 
-/// One numeral of a description: its value, and the exact integer when it is written as one
-/// (no fraction, no exponent).
+/// One numeral of a description: its value, and its exact value when that is an integer
+/// (`1000`, `1,000`, `1000.0`, `1e3`, `9007199254740993e0`), computed from its digits.
 struct Numeral {
     value: f64,
     exact: Option<i128>,
@@ -650,9 +647,7 @@ fn numerals(text: &str) -> Vec<Numeral> {
         }
         let negative =
             before == Some('-') && !text[..start - 1].chars().next_back().is_some_and(word);
-        let exact = (!fraction && !exponent)
-            .then(|| num.parse::<i128>().ok())
-            .flatten();
+        let exact = exact_integer(&num);
         if let Ok(v) = num.parse::<f64>() {
             out.push(Numeral {
                 value: if negative { -v } else { v },
@@ -661,6 +656,33 @@ fn numerals(text: &str) -> Vec<Numeral> {
         }
     }
     out
+}
+
+/// The exact integer a numeral (`digits[.digits][e[+-]digits]`, as [`numerals`] collects it)
+/// denotes, if it is one that fits an `i128`: trailing zeros cover a negative exponent, and a
+/// positive one multiplies, never through `f64`.
+fn exact_integer(num: &str) -> Option<i128> {
+    let (mantissa, exp) = match num.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i64>().ok()?),
+        None => (num, 0),
+    };
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let mut digits = format!("{int}{frac}");
+    let mut exp = exp.checked_sub(i64::try_from(frac.len()).ok()?)?;
+    while exp < 0 {
+        digits.strip_suffix('0')?;
+        digits.pop();
+        exp += 1;
+    }
+    let mut value = if digits.is_empty() {
+        0
+    } else {
+        digits.parse::<i128>().ok()?
+    };
+    for _ in 0..exp.min(40) {
+        value = value.checked_mul(10)?;
+    }
+    (exp <= 40 || value == 0).then_some(value)
 }
 
 /// Whether `needle` occurs in `hay` as a standalone token: not inside a word, and not as the

@@ -1108,6 +1108,22 @@ async fn revalidation_refuses_a_whole_problem_parameter() {
         other => panic!("expected InvalidInput, got {other:?}"),
     }
     assert_eq!((o.t.len(), o.j.len()), (0, 0));
+    // Round 1 (Codex 3): the isolation is re-validated too: a blank isolated input (which
+    // would hide the input's sentences) is refused, with nothing sent.
+    let mut case = Case::default();
+    case.analysis.isolation.input = "  ".into();
+    case.analysis.parameters.template = "{{1}} {{2}}".into();
+    let o = validate_case(&case, &[&phase3_reply()], &[PASS; 2], cfg(1, 0), &env).await;
+    match o.result {
+        Err(RootError::InvalidInput { problems }) => {
+            assert!(
+                problems.iter().any(|p| p == "input is empty"),
+                "{problems:?}"
+            );
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert_eq!((o.t.len(), o.j.len()), (0, 0));
     // B (C12): more parameters than `max_function_io` too.
     let mut c = cfg(1, 0);
     c.max_function_io = 1;
@@ -1147,6 +1163,31 @@ async fn blank_valid_range_is_sent_and_stored_empty() {
         assert_eq!(specs[1]["valid_range"], json!(""));
         assert_eq!(specs[0]["valid_range"], json!("a non-negative number"));
     }
+}
+
+/// G (D56, round 1 spec minor): a run at J's case cap is judged once and reused: with the cap
+/// at exactly the run's size as sent, Stage 1 passes and both Stage 2 rounds reuse it; one
+/// byte less and J refuses the case before any call.
+#[tokio::test]
+async fn reuse_holds_at_the_judge_case_cap() {
+    let env = env();
+    let t = phase3_reply();
+    let o = validate(&[&t], &[PASS], cfg(1, 0), &env).await;
+    passed(o.result);
+    let size = prompts::escape(&serde_json::to_string(&judged(&o.j[0])).unwrap()).len();
+    let mut c = cfg(2, 0);
+    c.max_judge_case_bytes = size;
+    let o = validate(&[&t, &t], &[PASS; 3], c.clone(), &env).await;
+    passed(o.result);
+    assert_eq!((o.t.len(), o.j.len()), (2, 1));
+    c.max_judge_case_bytes = size - 1;
+    let o = validate(&[&t, &t], &[PASS; 3], c, &env).await;
+    assert!(
+        matches!(o.result, Err(RootError::Model { .. })),
+        "{:?}",
+        o.result
+    );
+    assert_eq!(o.j.len(), 0);
 }
 
 mod pure_tests;

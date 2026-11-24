@@ -548,6 +548,34 @@ async fn oversized_root_reference_is_refused_before_any_call() {
     assert_eq!((b_fake.calls(), j_fake.calls()), (1, 1));
 }
 
+/// M4/15b A (round 1, tests m2): Phase 5 re-checks the whole-problem rule before any call.
+#[tokio::test]
+async fn phase5_refuses_a_whole_problem_parameter() {
+    let env = env();
+    let mut a = analysis();
+    a.isolation.input = "Maya picks 24 apples. How many?".into();
+    a.parameters.template = "{{1}} {{2}}".into();
+    let (b_fake, j_fake) = (
+        Arc::new(FakeTransport::new()),
+        Arc::new(FakeTransport::new()),
+    );
+    let c = cfg(5, 0);
+    let b = builder_with(&b_fake, RoleConfigs::defaults(), c.clone());
+    let j = judge_with(&b, &j_fake, c);
+    let mut library = env.library();
+    let r = b
+        .implement(&a, TRANSCRIPT, "add", &env, &j, &mut library)
+        .await;
+    match r {
+        Err(ImplementError::InvalidInput { problems, .. }) => assert!(
+            (problems.iter()).any(|p| p.starts_with("the template has no text besides its slots")),
+            "{problems:?}"
+        ),
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert_eq!((b_fake.calls(), j_fake.calls()), (0, 0));
+}
+
 const HASHMAP_ADD: &str = "use std::collections::HashMap;\n// GATE-TEST\n";
 
 #[tokio::test]

@@ -188,6 +188,11 @@ fn slots_only_template_rules() {
         ("{{1}}", "玛雅摘了3个苹果。她有多少个？", true),
         ("{{1}}", "玛雅摘了3个苹果！她有多少个", true),
         ("{{1}}", "玛雅摘了3个苹果？她呢", true),
+        // Closing brackets and quotes by Unicode category (Pe, Pf), not a list (round 1).
+        ("{{1}}", "〈答えは三つ。〉", false),
+        ("{{1}}", "〈答えは三つ。〉次の文です。", true),
+        ("{{1}}", "She said “stop.” Then she left.", true),
+        ("{{1}}", "She said “stop.”", false),
         // An abbreviation followed by a space counts as a sentence end (accepted).
         ("{{1}}", "Mr. Lee buys 3 apples", true),
         // One sentence: no end followed by more text.
@@ -237,6 +242,14 @@ fn slots_only_template_rules() {
     assert!(literal_text_left("{{01}}"));
     assert!(literal_text_left("{{1"));
     assert!(!literal_text_left("{{1}}{{2}}"));
+    assert!(!literal_text_left("{{10}}"));
+    // A two-digit slot in a slots-only template is still only slots (round 1, tests m1).
+    let ten: Vec<Parameter> = (1..=10)
+        .map(|k| param(&format!("value {k}"), json!(k)))
+        .collect();
+    let slots: Vec<String> = (1..=10).map(|k| format!("{{{{{k}}}}}")).collect();
+    let problems = parameters_for(&params(&slots.join(" "), ten), "A b. C d?", &cfg());
+    one_problem(&problems, &[refused]);
     // The plain Phase 3 check (store loads) does not apply the rule.
     assert_eq!(check_params(&params("{{1}}", one())), NONE);
 }
@@ -1012,6 +1025,20 @@ fn exponents_and_large_integers_in_value_independence() {
             "cap at 9,007,199,254,740,993",
         ),
         (json!(0), "start at -0"),
+        // Integral decimal and exponent forms are compared exactly (round 1, Codex 5).
+        (
+            json!(9_007_199_254_740_993_u64),
+            "cap at 9007199254740993e0",
+        ),
+        (
+            json!(9_007_199_254_740_993_u64),
+            "cap at 9007199254740993.0",
+        ),
+        (
+            json!(9_007_199_254_740_993_u64),
+            "cap at 90071992547409.93e2",
+        ),
+        (json!(1000), "cap at 10000e-1"),
     ] {
         assert_eq!(found(value.clone(), desc).len(), 1, "{value} in {desc:?}");
     }
@@ -1019,6 +1046,16 @@ fn exponents_and_large_integers_in_value_independence() {
         // 2^53 + 1 is not 2^53, though both are the same f64.
         (json!(9_007_199_254_740_993_u64), "cap at 9007199254740992"),
         (json!(9_007_199_254_740_992_u64), "cap at 9007199254740993"),
+        (
+            json!(9_007_199_254_740_993_u64),
+            "cap at 9007199254740992e0",
+        ),
+        (
+            json!(9_007_199_254_740_993_u64),
+            "cap at 9007199254740992.0",
+        ),
+        (json!(1000), "cap at 1000.5"),
+        (json!(1000), "cap at 1e999"),
         (json!(1000), "add 1e4 units"),
         (json!(1000), "add 1e3x units"),
         (json!(3), "add 3eggs"),

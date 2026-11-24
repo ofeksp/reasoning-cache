@@ -327,7 +327,8 @@ impl Builder {
     ) -> Result<(&'a PlannedFunction, Arc<CacheModule>, PathBuf), RootError> {
         let cfg = self.config();
         let (input, params) = (&analysis.isolation.input, &analysis.parameters);
-        let mut problems = validate::parameters_for(params, input, cfg);
+        let mut problems = validate::isolation(&analysis.isolation, cfg);
+        problems.extend(validate::parameters_for(params, input, cfg));
         problems.extend(validate::plan(&analysis.plan, params, cfg));
         problems.extend(texts.problems(cfg));
         if let Err(e) = judge.check_reference(reference) {

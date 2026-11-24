@@ -183,7 +183,7 @@ fn d6_components_are_exactly_64_lower_hex_and_listing_is_fail_closed() {
 #[test]
 fn d3_the_lock_fd_is_close_on_exec() {
     let d = private_tempdir();
-    let guard = lock_store(&d.path().join("store")).unwrap();
+    let guard = lock_store(&d.path().join("store"), &crate::test_support::scratch_key()).unwrap();
     let flags = rustix::io::fcntl_getfd(&guard.lock).unwrap();
     assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
 }
@@ -288,7 +288,7 @@ async fn d3_lock_and_manifest_refusals_and_release() {
     let rig = Rig::new(cfg(1));
     rig.script(&attempt_replies(&analysis(), ENTRY_RS), &[PASS; 4]);
     // Held by another build in this process.
-    let held = lock_store(&rig.store()).unwrap();
+    let held = lock_store(&rig.store(), &crate::test_support::scratch_key()).unwrap();
     let e = err(rig.build().await);
     assert!(matches!(e.error, BuildError::Locked { .. }), "{e:?}");
     assert_eq!(rig.requests(), (0, 0, 0));
@@ -310,7 +310,7 @@ async fn d3_lock_and_manifest_refusals_and_release() {
             .is_err()
     );
     assert_eq!(delayed.calls(), 1, "the build was mid-call");
-    drop(lock_store(&store).unwrap());
+    drop(lock_store(&store, &crate::test_support::scratch_key()).unwrap());
     // A symlinked lock file.
     let target = slow.dir.path().join("elsewhere");
     fs::write(&target, b"").unwrap();
@@ -496,5 +496,5 @@ async fn wall_time_cap_returns_in_time() {
     assert!(e.usage.elapsed >= Duration::from_secs(1));
     assert_eq!(e.usage.builder_calls, 1);
     assert!(rig.wasm_files().is_empty(), "swept: {:?}", rig.wasm_files());
-    drop(lock_store(&store).unwrap());
+    drop(lock_store(&store, &crate::test_support::scratch_key()).unwrap());
 }

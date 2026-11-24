@@ -173,6 +173,15 @@ pub enum CostCapError {
     Pipeline(CapExceeded),
 }
 
+/// [`BuildBudget::spent_and_reserved`]: both figures from one lock (D57 j).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpendSnapshot {
+    /// Settled spend.
+    pub spent: MicroUsd,
+    /// Estimates of the calls in flight.
+    pub reserved: MicroUsd,
+}
+
 /// Why a [`BuildBudget`] could not be created.
 #[derive(Debug, thiserror::Error)]
 pub enum BuildBudgetError {
@@ -214,9 +223,12 @@ impl BuildBudget {
 
     /// Settled spend and the estimates of the calls in flight, read together under one lock,
     /// so a call settling meanwhile is in exactly one of the two (D57 j).
-    pub fn spent_and_reserved(&self) -> (MicroUsd, MicroUsd) {
+    pub fn spent_and_reserved(&self) -> SpendSnapshot {
         let spend = self.lock();
-        (spend.spent, spend.reserved)
+        SpendSnapshot {
+            spent: spend.spent,
+            reserved: spend.reserved,
+        }
     }
 
     /// The pipeline counters so far (D52 e; `elapsed` is zero).

@@ -404,7 +404,7 @@ async fn d2_caller_errors_are_refused_before_any_call() {
     assert!(!real.join(LOCK_FILE).exists());
     // A missing store directory and its ancestors are created 0700.
     let nested = rig.dir.path().join("a/b/store");
-    let guard = lock_store(&nested).unwrap();
+    let guard = lock_store(&nested, &rig.key()).unwrap();
     for dir in [rig.dir.path().join("a"), nested.clone()] {
         let mode = fs::metadata(&dir).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
@@ -617,7 +617,7 @@ async fn d4_retry_success_sweeps_a_first_attempt_only_component() {
         "the first attempt's root is swept"
     );
     // The lock is released after a success: a later build reaches the manifest check.
-    let again = lock_store(&rig.store());
+    let again = lock_store(&rig.store(), &crate::test_support::scratch_key());
     assert!(
         matches!(again, Err(BuildError::ManifestExists { .. })),
         "{:?}",
@@ -727,7 +727,7 @@ async fn d6_a_dropped_future_sweeps_built_components_and_unlocks() {
     drop(pending);
     assert!(rig.wasm_files().is_empty(), "{:?}", rig.wasm_files());
     assert!(!store.join(MANIFEST_FILE).exists());
-    drop(lock_store(&store).unwrap());
+    drop(lock_store(&store, &crate::test_support::scratch_key()).unwrap());
 }
 
 /// Builds as `memo_build`, then makes the store group-writable once the root is built, so the
@@ -757,7 +757,7 @@ async fn d6_a_failed_save_sweeps_every_component() {
     assert!(matches!(e.error, BuildError::Store(_)), "{e:?}");
     assert!(rig.wasm_files().is_empty(), "{:?}", rig.wasm_files());
     assert!(!rig.store().join(MANIFEST_FILE).exists());
-    drop(lock_store(&rig.store()).unwrap());
+    drop(lock_store(&rig.store(), &crate::test_support::scratch_key()).unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -780,7 +780,10 @@ async fn d6_a_future_dropped_during_the_save_leaves_a_loadable_store() {
     }
     // The manifest is written; the save task holds the guard. Drop the build, then release it.
     drop(pending);
-    assert!(matches!(lock_store(&store), Err(BuildError::Locked { .. })));
+    assert!(matches!(
+        lock_store(&store, &crate::test_support::scratch_key()),
+        Err(BuildError::Locked { .. })
+    ));
     let b = Arc::clone(&barrier);
     tokio::task::spawn_blocking(move || {
         b.wait();
@@ -789,7 +792,7 @@ async fn d6_a_future_dropped_during_the_save_leaves_a_loadable_store() {
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        match lock_store(&store) {
+        match lock_store(&store, &crate::test_support::scratch_key()) {
             Err(BuildError::Locked { .. }) if Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -1225,14 +1228,33 @@ async fn a_store_holding_the_key_directory_is_refused_up_front() {
         assert!(!store.join(LOCK_FILE).exists());
         assert_eq!((e.attempts, e.spent), (0, MicroUsd::ZERO));
     }
+    // Codex 2 (round 1): `..` over a missing component would resolve into the key directory
+    // once created: refused before anything is created.
+    let dotted = key.dir().join("new").join("..");
+    let e = err(build_cache(seed_texts(), &dotted, key.clone(), &rig.env).await);
+    assert!(
+        matches!(&e.error, BuildError::StoreDir(s) if matches!(**s, StoreError::ParentTraversal { .. })),
+        "{e:?}"
+    );
+    assert!(!key.dir().join("new").exists());
+    assert!(!key.dir().join(LOCK_FILE).exists());
+    // The directory as opened is checked again before the lock file (a path swapped after the
+    // first check): `lock_store` alone refuses the key's directory.
+    let locked = lock_store(key.dir(), &key);
+    assert!(
+        matches!(&locked, Err(BuildError::StoreDir(s)) if matches!(**s, StoreError::HoldsKey { .. })),
+        "{:?}",
+        locked.err()
+    );
+    assert!(!key.dir().join(LOCK_FILE).exists());
     assert_eq!(rig.requests(), (0, 0, 0));
 }
 
 /// M4/15b E (C8): a wall-time stop while the root's Phase 5 run holds a primitive call in its
 /// blocking dispatch reports that call's estimate as reserved, next to the settled spend, and
 /// shows it; spent plus reserved is what the build can still be charged. The memoised builds
-/// are warmed first, so the wall time only has to cover Phases 1–4, three cached builds and
-/// their dispatches; the primitive call outlasts it.
+/// are warmed first; the wall time starts short and doubles only when this machine did not
+/// reach the primitive call within it (round 1, n3), and the call outlasts it.
 #[tokio::test(flavor = "multi_thread")]
 async fn timeout_reports_reserved_in_flight_spend() {
     let root = root_lm_rs();
@@ -1240,15 +1262,60 @@ async fn timeout_reports_reserved_in_flight_spend() {
     for source in [MULTIPLY_RS, ADD_RS, root.as_str()] {
         memo_build(source, &SourceGate::default(), warm.path(), &build_config()).unwrap();
     }
-    let wall = Duration::from_secs(10);
+    for secs in [1, 2, 4, 8, 16] {
+        let wall = Duration::from_secs(secs);
+        let mut c = cfg(1);
+        c.caps.max_wall_time = wall;
+        let mut rig = Rig::new(c);
+        let slow = Arc::new(FakeTransport::new().with_delay(wall + Duration::from_secs(1)));
+        slow.push_raw(haiku_reply("late"));
+        let client = Arc::new(LlmClient::fake(RoleConfigs::defaults(), Arc::clone(&slow)));
+        rig.env.primitives = Some((client, LlmPrimitivesConfig::default()));
+        rig.script(&attempt_replies(&analysis_with(26), &root), &[PASS; 5]);
+        let e = err(rig.build().await);
+        assert!(
+            matches!(
+                e.error,
+                BuildError::Cap(CapExceeded {
+                    cap: Cap::WallTime,
+                    ..
+                })
+            ),
+            "{e:?}"
+        );
+        if slow.calls() == 0 && secs < 16 {
+            continue; // The wall time ended before the root ran: try a longer one.
+        }
+        assert_eq!(slow.calls(), 1, "the root's primitive call was in flight");
+        assert!(e.reserved > MicroUsd::ZERO, "{e:?}");
+        // Phases 1–4, three sources and two J calls settled; the primitive is only reserved.
+        assert_eq!(rig.requests().0, 7);
+        assert_eq!(e.spent, MicroUsd(9 * cost_of(50).0));
+        let shown = e.to_string();
+        let note = format!(
+            "spent {} (+{} still reserved by calls in flight)",
+            e.spent, e.reserved
+        );
+        assert!(shown.contains(&note), "{shown}");
+        return;
+    }
+}
+
+/// M4/15b H (C7, round 1 tests m4): `build_cache` gives the budget its deadline, so a call
+/// after the wall time is refused even when tokio's timer has not fired. Tokio's clock is
+/// paused (it does not move while a blocking build runs) while each build takes 3 s of real
+/// time past a 2 s cap: the first J call after the first build is refused and never sent.
+#[tokio::test(start_paused = true)]
+async fn a_call_past_the_deadline_is_refused_before_the_timer_fires() {
     let mut c = cfg(1);
-    c.caps.max_wall_time = wall;
+    c.caps.max_wall_time = Duration::from_secs(2);
     let mut rig = Rig::new(c);
-    let slow = Arc::new(FakeTransport::new().with_delay(wall + Duration::from_secs(3)));
-    slow.push_raw(haiku_reply("late"));
-    let client = Arc::new(LlmClient::fake(RoleConfigs::defaults(), Arc::clone(&slow)));
-    rig.env.primitives = Some((client, LlmPrimitivesConfig::default()));
-    rig.script(&attempt_replies(&analysis_with(26), &root), &[PASS; 5]);
+    rig.env.primitives = None;
+    rig.env.build_fn = |source, gate, cache, config| {
+        std::thread::sleep(Duration::from_secs(3));
+        memo_build(source, gate, cache, config)
+    };
+    rig.script(&attempt_replies(&analysis(), ENTRY_RS), &[PASS; 5]);
     let e = err(rig.build().await);
     assert!(
         matches!(
@@ -1260,17 +1327,46 @@ async fn timeout_reports_reserved_in_flight_spend() {
         ),
         "{e:?}"
     );
-    assert_eq!(slow.calls(), 1, "the root's primitive call was in flight");
-    assert!(e.reserved > MicroUsd::ZERO, "{e:?}");
-    // Phases 1–4, three sources and two J calls settled; the primitive call is only reserved.
-    assert_eq!(rig.requests().0, 7);
-    assert_eq!(e.spent, MicroUsd(9 * cost_of(50).0));
-    let shown = e.to_string();
-    let note = format!(
-        "spent {} (+{} still reserved by calls in flight)",
-        e.spent, e.reserved
+    assert_eq!(rig.requests(), (5, 0, 0), "no J call after the deadline");
+    assert_eq!(e.usage.candidate_builds, 1);
+}
+
+/// M4/15b G (D56, round 1 Codex 6): a Stage 2 round with the same parameters and outputs as
+/// Stage 1 but different narration (the primitive answers differently) is judged, and J's
+/// fail fails the round.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_narration_only_difference_is_judged() {
+    let rig = Rig::new(cfg(1));
+    let mut models = attempt_replies(&analysis_with(26), &root_lm_rs());
+    models.push(extracted(26, 0.5));
+    let critique = fail(&["NARRATION-CRITIQUE"]);
+    rig.script(&models, &[PASS, PASS, PASS, PASS, &critique]);
+    for said in ["yes", "yes", "no"] {
+        rig.prims.push_raw(haiku_reply(said));
+    }
+    let e = err(rig.build().await);
+    match &e.error {
+        BuildError::RootFailed { failure, .. } => {
+            assert_eq!(failure.stage, RootStage::Extraction { round: 0 });
+        }
+        other => panic!("{other:?}"),
+    }
+    let j = rig.judge.requests();
+    assert_eq!(j.len(), 5);
+    let (stage1, stage2) = (&data(&j[3])["function"], &data(&j[4])["function"]);
+    assert_eq!(stage1["inputs"], stage2["inputs"]);
+    assert_eq!(stage1["outputs"], stage2["outputs"]);
+    assert_ne!(stage1["narration"], stage2["narration"]);
+    let said = |run: &Value, word: &str| {
+        let lines = run["narration"].as_array().unwrap();
+        lines
+            .iter()
+            .any(|l| l.as_str().unwrap().contains(&format!("{word:?}")))
+    };
+    assert!(
+        said(stage1, "yes") && said(stage2, "no"),
+        "{stage1} / {stage2}"
     );
-    assert!(shown.contains(&note), "{shown}");
 }
 
 mod pure_tests;
