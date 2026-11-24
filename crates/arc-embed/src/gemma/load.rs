@@ -89,7 +89,8 @@ fn check_entries(dir: &Path, sha256: &BTreeMap<String, String>) -> Result<(), Em
     for (seen, entry) in entries.enumerate() {
         if seen >= MAX_MODEL_DIR_ENTRIES {
             return Err(EmbedError::backend(format!(
-                "model directory {shown} has more than {MAX_MODEL_DIR_ENTRIES} entries"
+                "model directory {:?} has more than {MAX_MODEL_DIR_ENTRIES} entries",
+                shown.to_string()
             )));
         }
         let entry = entry.map_err(|e| backend_err(format!("cannot list {shown}"), e))?;

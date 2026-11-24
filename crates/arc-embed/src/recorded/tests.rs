@@ -132,6 +132,11 @@ fn record_key_is_domain_tagged_and_length_prefixed() {
     assert_eq!(key, crate::pins::sha256_hex(&manual));
     assert_eq!(record_file_name("abc"), format!("{key}.json"));
     assert_ne!(record_key(""), record_key("\0"));
+    // One literal name under the D63 key format, so a change to it cannot go unnoticed.
+    assert_eq!(
+        record_file_name("abc"),
+        "b7848be269ee42f4be6b0cfe96c3d78f6330c815706e1ef9c3c93e7af987758f.json"
+    );
 }
 
 /// A3: recording returns the inner vectors unchanged for new texts; replay gives the same bits
@@ -141,7 +146,7 @@ fn record_then_replay_is_bit_identical() {
     let (_tmp, dir) = records_dir();
     let p = profile(128);
     let inner = Scripted::new(128);
-    let rec = RecordingEmbedder::new(inner.clone(), &p, &dir).unwrap();
+    let rec = RecordingEmbedder::with_profile(inner.clone(), &p, &dir).unwrap();
     let texts = ["beta", "alpha", "beta", "", "gamma ✓"];
     let recorded = rec.embed(&texts).unwrap();
     // The inner embedder saw each distinct text once, in first-occurrence order.
@@ -159,8 +164,8 @@ fn record_then_replay_is_bit_identical() {
     );
     assert_eq!(
         std::fs::read_dir(&dir).unwrap().count(),
-        4,
-        "one file per text"
+        5,
+        "one file per text, and the marker"
     );
 
     let replay = RecordedEmbedder::open(&dir, &p).unwrap();
@@ -187,7 +192,7 @@ fn recorded_vector_wins_over_a_fresh_one() {
     let (_tmp, dir) = records_dir();
     let p = profile(128);
     let inner = Scripted::new(128);
-    let rec = RecordingEmbedder::new(inner.clone(), &p, &dir).unwrap();
+    let rec = RecordingEmbedder::with_profile(inner.clone(), &p, &dir).unwrap();
     let batch = rec.embed(&["x", "y"]).unwrap();
     let fresh_single = inner.single("x");
     assert_ne!(
@@ -209,7 +214,7 @@ fn recorded_vector_wins_over_a_fresh_one() {
     assert_eq!(bits(&mixed[1..2]), bits(&[inner.single("z")]));
     // From before: a new recorder over the same directory.
     let inner2 = Scripted::new(128);
-    let again = RecordingEmbedder::new(inner2.clone(), &p, &dir).unwrap();
+    let again = RecordingEmbedder::with_profile(inner2.clone(), &p, &dir).unwrap();
     assert_eq!(bits(&again.embed(&["x"]).unwrap()), bits(&batch[..1]));
     assert_eq!(inner2.calls().len(), 0);
     // Replay agrees.
@@ -264,7 +269,7 @@ fn each_malformed_record_is_refused() {
     let dir = tmp.path().join("emb\nrecords");
     std::fs::create_dir(&dir).unwrap();
     let p = profile(128);
-    RecordingEmbedder::new(Scripted::new(128), &p, &dir)
+    RecordingEmbedder::with_profile(Scripted::new(128), &p, &dir)
         .unwrap()
         .embed(&["t"])
         .unwrap();
@@ -390,11 +395,62 @@ fn each_malformed_record_is_refused() {
                 )
             },
         ),
+        (
+            "positional array",
+            Box::new(|j: &mut Value| {
+                let o = j.as_object().unwrap();
+                let order = [
+                    "format",
+                    "version",
+                    "profile",
+                    "key",
+                    "text_bytes",
+                    "dim",
+                    "vector",
+                ];
+                *j = Value::Array(order.iter().map(|k| o[*k].clone()).collect());
+            }),
+            |e| {
+                matches!(
+                    e,
+                    RecordError::Invalid {
+                        problem: RecordProblem::NotAnObject,
+                        ..
+                    }
+                )
+            },
+        ),
+        (
+            "profile not hex",
+            set("profile", Value::from("Z".repeat(64))),
+            |e| {
+                matches!(
+                    e,
+                    RecordError::Invalid {
+                        problem: RecordProblem::ProfileId,
+                        ..
+                    }
+                )
+            },
+        ),
+        (
+            "key of another text",
+            set("key", Value::from(record_key("u"))),
+            |e| {
+                matches!(
+                    e,
+                    RecordError::Invalid {
+                        problem: RecordProblem::Key,
+                        ..
+                    }
+                )
+            },
+        ),
         ("unknown field", set("text", Value::from("x")), |e| {
             matches!(
                 e,
                 RecordError::Invalid {
-                    problem: RecordProblem::Parse(_),
+                    problem: RecordProblem::Parse { .. },
                     ..
                 }
             )
@@ -408,7 +464,7 @@ fn each_malformed_record_is_refused() {
                 matches!(
                     e,
                     RecordError::Invalid {
-                        problem: RecordProblem::Parse(_),
+                        problem: RecordProblem::Parse { .. },
                         ..
                     }
                 )
@@ -418,7 +474,7 @@ fn each_malformed_record_is_refused() {
             matches!(
                 e,
                 RecordError::Invalid {
-                    problem: RecordProblem::Parse(_),
+                    problem: RecordProblem::Parse { .. },
                     ..
                 }
             )
@@ -430,7 +486,7 @@ fn each_malformed_record_is_refused() {
                 matches!(
                     e,
                     RecordError::Invalid {
-                        problem: RecordProblem::Format { .. },
+                        problem: RecordProblem::Format,
                         ..
                     }
                 )
@@ -440,7 +496,7 @@ fn each_malformed_record_is_refused() {
             matches!(
                 e,
                 RecordError::Invalid {
-                    problem: RecordProblem::Format { version: 2, .. },
+                    problem: RecordProblem::Format,
                     ..
                 }
             )
@@ -467,7 +523,7 @@ fn each_malformed_record_is_refused() {
         edit(&mut j);
         write_json(&dir, "t", &j);
         let replay = RecordedEmbedder::open(&dir, &p).unwrap();
-        let recording = RecordingEmbedder::new(Scripted::new(128), &p, &dir).unwrap();
+        let recording = RecordingEmbedder::with_profile(Scripted::new(128), &p, &dir).unwrap();
         for (side, err) in [
             ("replay", replay.embed(&["t"]).unwrap_err()),
             ("record", recording.embed(&["t"]).unwrap_err()),
@@ -514,7 +570,7 @@ fn each_malformed_record_is_refused() {
 fn cap_edge_and_non_regular_entries() {
     let (tmp, dir) = records_dir();
     let p = profile(768);
-    RecordingEmbedder::new(Scripted::new(768), &p, &dir)
+    RecordingEmbedder::with_profile(Scripted::new(768), &p, &dir)
         .unwrap()
         .embed(&["t"])
         .unwrap();
@@ -546,7 +602,7 @@ fn cap_edge_and_non_regular_entries() {
                 if side == "replay" {
                     RecordedEmbedder::open(&d, &p2).unwrap().embed(&["t"])
                 } else {
-                    RecordingEmbedder::new(Scripted::new(768), &p2, &d)
+                    RecordingEmbedder::with_profile(Scripted::new(768), &p2, &d)
                         .unwrap()
                         .embed(&["t"])
                 }
@@ -584,7 +640,7 @@ fn cap_edge_and_non_regular_entries() {
         std::os::unix::fs::symlink(&dir, &link).unwrap();
         assert_eq!(dir_problem(&link), DirProblem::Symlink);
         assert!(matches!(
-            RecordingEmbedder::new(Scripted::new(768), &p, &link).map(|_| ()),
+            RecordingEmbedder::with_profile(Scripted::new(768), &p, &link).map(|_| ()),
             Err(EmbedError::Record(RecordError::Directory {
                 problem: DirProblem::Symlink,
                 ..
@@ -595,24 +651,18 @@ fn cap_edge_and_non_regular_entries() {
     assert_eq!(dir_problem(&tmp.path().join("absent")), DirProblem::Missing);
 }
 
-/// A4: a record of another profile is a distinct error naming both ids, not a miss; an empty
-/// directory is a miss naming only the key and the byte length.
+/// A4: a directory or record of another profile is a distinct error naming both ids, not a
+/// miss; an empty directory is a miss naming only the key and the byte length.
 #[test]
 fn profile_mismatch_is_not_a_miss() {
     let (_tmp, dir) = records_dir();
     let p768 = profile(768);
-    RecordingEmbedder::new(Scripted::new(768), &p768, &dir)
+    RecordingEmbedder::with_profile(Scripted::new(768), &p768, &dir)
         .unwrap()
         .embed(&["question"])
         .unwrap();
     let p256 = profile(256);
-    let err = record_err(
-        RecordedEmbedder::open(&dir, &p256)
-            .unwrap()
-            .embed(&["question"])
-            .unwrap_err(),
-    );
-    match &err {
+    let both_ids = |err: RecordError| match err {
         RecordError::ProfileMismatch {
             expected, found, ..
         } => {
@@ -620,19 +670,27 @@ fn profile_mismatch_is_not_a_miss() {
             assert_eq!(found, p768.id().as_str());
         }
         other => panic!("{other:?}"),
-    }
-    // Recording under the other profile refuses it too, and writes nothing.
-    let err = record_err(
-        RecordingEmbedder::new(Scripted::new(256), &p256, &dir)
+    };
+    // The marker binds the directory: both readers refuse it when they open it.
+    both_ids(record_err(
+        RecordedEmbedder::open(&dir, &p256).map(drop).unwrap_err(),
+    ));
+    both_ids(record_err(
+        RecordingEmbedder::with_profile(Scripted::new(256), &p256, &dir)
+            .map(drop)
+            .unwrap_err(),
+    ));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    // Without the marker, the record itself is refused, by replay and by recording.
+    std::fs::remove_file(dir.join(PROFILE_MARKER)).unwrap();
+    both_ids(record_err(
+        RecordedEmbedder::open(&dir, &p256)
             .unwrap()
             .embed(&["question"])
             .unwrap_err(),
-    );
-    assert!(
-        matches!(err, RecordError::ProfileMismatch { .. }),
-        "{err:?}"
-    );
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    ));
+    let rec = RecordingEmbedder::with_profile(Scripted::new(256), &p256, &dir).unwrap();
+    both_ids(record_err(rec.embed(&["question"]).unwrap_err()));
 
     let (_tmp2, empty) = records_dir();
     let err = record_err(
@@ -650,6 +708,268 @@ fn profile_mismatch_is_not_a_miss() {
     );
 }
 
+/// Codex r1 M2: one profile per directory holds for disjoint texts too: a recorder of another
+/// profile is refused before it adds anything.
+#[test]
+fn disjoint_texts_cannot_mix_profiles() {
+    let (_tmp, dir) = records_dir();
+    let p768 = profile(768);
+    RecordingEmbedder::with_profile(Scripted::new(768), &p768, &dir)
+        .unwrap()
+        .embed(&["alpha"])
+        .unwrap();
+    let marker = std::fs::read_to_string(dir.join(PROFILE_MARKER)).unwrap();
+    assert_eq!(marker, format!("{}\n", p768.id()));
+    let err = record_err(
+        RecordingEmbedder::with_profile(Scripted::new(256), &profile(256), &dir)
+            .map(drop)
+            .unwrap_err(),
+    );
+    assert!(
+        matches!(err, RecordError::ProfileMismatch { .. }),
+        "{err:?}"
+    );
+    assert!(!dir.join(record_file_name("beta")).exists());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    // A malformed or oversized marker is refused, not taken as unbound.
+    for bad in [b"not hex\n".to_vec(), vec![b'a'; 64], vec![b'a'; 200]] {
+        std::fs::write(dir.join(PROFILE_MARKER), &bad).unwrap();
+        for err in [
+            RecordedEmbedder::open(&dir, &p768).map(drop).unwrap_err(),
+            RecordingEmbedder::with_profile(Scripted::new(768), &p768, &dir)
+                .map(drop)
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(
+                    record_err(err),
+                    RecordError::Invalid {
+                        problem: RecordProblem::ProfileId,
+                        ..
+                    } | RecordError::File {
+                        problem: ModelFileProblem::TooLarge { .. },
+                        ..
+                    }
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+}
+
+/// Codex r1 M3: a record moved to another text's name (same byte length) is refused, by replay
+/// and by recording.
+#[test]
+fn swapped_equal_length_records_are_refused() {
+    let (_tmp, dir) = records_dir();
+    let p = profile(128);
+    RecordingEmbedder::with_profile(Scripted::new(128), &p, &dir)
+        .unwrap()
+        .embed(&["cat", "dog"])
+        .unwrap();
+    let (cat, dog) = (
+        dir.join(record_file_name("cat")),
+        dir.join(record_file_name("dog")),
+    );
+    let tmp = dir.join("swap");
+    std::fs::rename(&cat, &tmp).unwrap();
+    std::fs::rename(&dog, &cat).unwrap();
+    std::fs::rename(&tmp, &dog).unwrap();
+    for err in [
+        RecordedEmbedder::open(&dir, &p)
+            .unwrap()
+            .embed(&["cat"])
+            .unwrap_err(),
+        RecordingEmbedder::with_profile(Scripted::new(128), &p, &dir)
+            .unwrap()
+            .embed(&["dog"])
+            .unwrap_err(),
+    ] {
+        assert!(matches!(
+            record_err(err),
+            RecordError::Invalid {
+                problem: RecordProblem::Key,
+                ..
+            }
+        ));
+    }
+}
+
+/// Codex r1 blocker: after the directory is renamed and its path replaced by a symlink, the
+/// recorder and the replayer keep using the directory they opened; the symlink's target gets
+/// nothing.
+#[cfg(unix)]
+#[test]
+fn recording_stays_in_opened_directory() {
+    let (tmp, dir) = records_dir();
+    let p = profile(128);
+    let rec = RecordingEmbedder::with_profile(Scripted::new(128), &p, &dir).unwrap();
+    let first = rec.embed(&["before"]).unwrap();
+    let replay = RecordedEmbedder::open(&dir, &p).unwrap();
+    let moved = tmp.path().join("moved");
+    std::fs::rename(&dir, &moved).unwrap();
+    let target = tmp.path().join("target");
+    std::fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&target, &dir).unwrap();
+    rec.embed(&["after"]).unwrap();
+    assert!(moved.join(record_file_name("after")).exists());
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+    // The replayer reads from the opened directory too (the target is empty, yet it finds both).
+    assert_eq!(bits(&replay.embed(&["before"]).unwrap()), bits(&first));
+    assert!(replay.embed(&["after"]).is_ok());
+}
+
+/// Codex r1 M4: a profile whose records would not fit the cap cannot record; and the writer
+/// refuses an oversize record before writing anything.
+#[test]
+fn oversize_profile_cannot_publish() {
+    let (_tmp, dir) = records_dir();
+    let mut p = profile(768);
+    p.dim = 1024;
+    let err = record_err(
+        RecordingEmbedder::with_profile(Scripted::new(1024), &p, &dir)
+            .map(drop)
+            .unwrap_err(),
+    );
+    assert!(matches!(err, RecordError::UnsupportedProfile(_)), "{err:?}");
+    let mut zero = profile(128);
+    zero.max_batch = 0;
+    assert!(matches!(
+        RecordedEmbedder::open(&dir, &zero).map(drop),
+        Err(EmbedError::Record(RecordError::UnsupportedProfile(_)))
+    ));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    // The writer's own cap check: a 1024-d record (8192 hex digits plus metadata).
+    let records = Records {
+        shown: dir.clone(),
+        handle: RecordDir::open(&dir).unwrap(),
+        profile: p.id(),
+        dim: 1024,
+        max_batch: 1,
+    };
+    let err = records
+        .write("big", Scripted::new(1024).single("big"))
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RecordError::Oversize {
+                max: RECORD_MAX_BYTES,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        0,
+        "nothing written"
+    );
+}
+
+/// Security r1 m2: a record file with a second hard link is refused (it could be some other
+/// file of the same file system).
+#[cfg(unix)]
+#[test]
+fn hard_linked_records_are_refused() {
+    let (tmp, dir) = records_dir();
+    let p = profile(128);
+    RecordingEmbedder::with_profile(Scripted::new(128), &p, &dir)
+        .unwrap()
+        .embed(&["t"])
+        .unwrap();
+    std::fs::hard_link(dir.join(record_file_name("t")), tmp.path().join("other")).unwrap();
+    let err = record_err(
+        RecordedEmbedder::open(&dir, &p)
+            .unwrap()
+            .embed(&["t"])
+            .unwrap_err(),
+    );
+    assert!(
+        matches!(
+            err,
+            RecordError::File {
+                problem: ModelFileProblem::HardLinked { links: 2 },
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+/// Tests r1 m3: a records path that cannot be inspected (its parent is a regular file) is a
+/// distinct error, not "missing".
+#[test]
+fn uninspectable_dir_is_not_missing() {
+    let (tmp, _dir) = records_dir();
+    let file = tmp.path().join("plain");
+    std::fs::write(&file, b"x").unwrap();
+    match record_err(
+        RecordedEmbedder::open(file.join("embeddings"), &profile(128))
+            .map(drop)
+            .unwrap_err(),
+    ) {
+        RecordError::Directory { problem, .. } => {
+            assert!(matches!(problem, DirProblem::Io(_)), "{problem:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Tests r1 m2: the recorder reports the profile's dimension and refuses wrong inner output
+/// without writing a record.
+#[test]
+fn recording_reports_dim_and_refuses_bad_inner_output() {
+    #[derive(Debug)]
+    struct Bad(usize, usize);
+    impl Embedder for Bad {
+        fn dim(&self) -> usize {
+            128
+        }
+        fn embed(&self, _texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
+            (0..self.0)
+                .map(|_| Embedding::new(vec![1.0; self.1]))
+                .collect()
+        }
+    }
+    for (count, dim) in [(1, 128), (3, 128), (2, 64)] {
+        let (_tmp, dir) = records_dir();
+        let rec = RecordingEmbedder::with_profile(Arc::new(Bad(count, dim)), &profile(128), &dir)
+            .unwrap();
+        assert_eq!(rec.dim(), 128);
+        let err = rec.embed(&["a", "b"]).unwrap_err();
+        if dim == 64 {
+            assert!(
+                matches!(
+                    err,
+                    EmbedError::DimensionMismatch {
+                        expected: 128,
+                        got: 64
+                    }
+                ),
+                "{err:?}"
+            );
+        } else {
+            assert!(
+                matches!(err, EmbedError::BadOutputCount { expected: 2, got } if got == count),
+                "{err:?}"
+            );
+        }
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(names.len(), 1, "{count} {dim}: only the marker");
+    }
+}
+
+/// Tests r1 nit: every file the records code opens is close-on-exec.
+#[cfg(unix)]
+#[test]
+fn record_handles_are_close_on_exec() {
+    let (_tmp, dir) = records_dir();
+    let handle = RecordDir::open(&dir).unwrap();
+    let flags = rustix::io::fcntl_getfd(handle.fd()).unwrap();
+    assert!(flags.contains(rustix::io::FdFlags::CLOEXEC), "{flags:?}");
+}
+
 /// A4: replay and recording refuse `max_batch + 1` texts before reading anything, and accept
 /// `max_batch`, duplicates allowed.
 #[test]
@@ -658,7 +978,7 @@ fn batch_limit_matches_live() {
     let mut p = profile(128);
     p.max_batch = 3;
     let inner = Scripted::new(128);
-    let rec = RecordingEmbedder::new(inner.clone(), &p, &dir).unwrap();
+    let rec = RecordingEmbedder::with_profile(inner.clone(), &p, &dir).unwrap();
     assert!(rec.embed(&["a", "a", "b"]).is_ok());
     let err = record_err(rec.embed(&["c", "d", "e", "f"]).unwrap_err());
     assert_eq!(err, RecordError::BatchTooLarge { got: 4, max: 3 });
@@ -679,7 +999,7 @@ fn batch_limit_matches_live() {
 fn unrelated_files_are_not_read() {
     let (_tmp, dir) = records_dir();
     let p = profile(128);
-    let recorded = RecordingEmbedder::new(Scripted::new(128), &p, &dir)
+    let recorded = RecordingEmbedder::with_profile(Scripted::new(128), &p, &dir)
         .unwrap()
         .embed(&["one", "two"])
         .unwrap();
@@ -713,7 +1033,7 @@ fn records_and_errors_hold_no_text() {
     let p = profile(128);
     // Secret-shaped, assembled at run time so the secret scan does not flag the source.
     let secret = &format!("{}-{}-SENTINEL-do-not-leak-0123456789", "sk-ant", "api03");
-    let rec = RecordingEmbedder::new(Scripted::new(128), &p, &dir).unwrap();
+    let rec = RecordingEmbedder::with_profile(Scripted::new(128), &p, &dir).unwrap();
     rec.embed(&[secret, "plain"]).unwrap();
     for entry in std::fs::read_dir(&dir).unwrap() {
         let entry = entry.unwrap();
@@ -736,17 +1056,36 @@ fn records_and_errors_hold_no_text() {
     assert!(!msg.contains("SENTINEL"), "{msg}");
     assert!(msg.contains(&record_key(&missed)), "{msg}");
     assert!(msg.contains(&missed.len().to_string()), "{msg}");
-    // Every refusal of a recorded text leaves the text out too.
-    write_json(&dir, secret, &Value::from("garbage"));
-    for err in [
-        RecordedEmbedder::open(&dir, &p)
-            .unwrap()
-            .embed(&[secret])
-            .unwrap_err(),
-        rec.embed(&[secret]).unwrap_err(),
+    // Every refusal of a recorded text leaves the text out too, and no refusal echoes what a
+    // record file says: a sentinel (with a newline and an escape) as the profile id, as an
+    // unknown field's name, as a mistyped value, and as the whole file.
+    let good = read_json(&dir, secret);
+    let hostile = format!("{secret}\n\u{1b}[2Kerror: forged");
+    let mut as_profile = good.clone();
+    as_profile["profile"] = Value::from(hostile.clone());
+    let mut as_field = good.clone();
+    as_field[hostile.as_str()] = Value::from(1);
+    let mut as_value = good.clone();
+    as_value["dim"] = Value::from(hostile.clone());
+    for corrupt in [
+        Value::from("garbage"),
+        as_profile,
+        as_field,
+        as_value,
+        Value::from(hostile),
     ] {
-        let msg = format!("{} {err:?}", chain(&err));
-        assert!(!msg.contains("SENTINEL"), "{msg}");
+        write_json(&dir, secret, &corrupt);
+        for err in [
+            RecordedEmbedder::open(&dir, &p)
+                .unwrap()
+                .embed(&[secret])
+                .unwrap_err(),
+            rec.embed(&[secret]).unwrap_err(),
+        ] {
+            let msg = format!("{} {err:?}", chain(&err));
+            assert!(!msg.contains("SENTINEL"), "{msg}");
+            assert!(!msg.contains("forged") && !msg.contains('\u{1b}'), "{msg}");
+        }
     }
 }
 
@@ -760,7 +1099,7 @@ fn recording_over_a_fifo_returns_promptly() {
     mkfifo(&dir.join(record_file_name("piped")));
     let d = dir.clone();
     let err = promptly(move || {
-        RecordingEmbedder::new(Scripted::new(128), &p, &d)
+        RecordingEmbedder::with_profile(Scripted::new(128), &p, &d)
             .unwrap()
             .embed(&["piped"])
             .unwrap_err()
@@ -780,9 +1119,9 @@ fn recording_over_a_fifo_returns_promptly() {
 fn publish_never_replaces_an_existing_record() {
     let (_tmp, dir) = records_dir();
     let p = profile(128);
-    let first = RecordingEmbedder::new(Scripted::new(128), &p, &dir).unwrap();
+    let first = RecordingEmbedder::with_profile(Scripted::new(128), &p, &dir).unwrap();
     let x = first.embed(&["x", "y"]).unwrap();
-    let records = Records::open(dir.clone(), &p).unwrap();
+    let records = Records::open(dir.clone(), &p, true).unwrap();
     let other = Scripted::new(128).single("x");
     assert_ne!(bits(std::slice::from_ref(&other)), bits(&x[..1]));
     let used = records.write("x", other).unwrap();
@@ -793,14 +1132,14 @@ fn publish_never_replaces_an_existing_record() {
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(names.len(), 2, "{names:?}");
+    assert_eq!(names.len(), 3, "{names:?} (two records, the marker)");
 }
 
 #[test]
 fn recording_checks_the_inner_dimension() {
     let (_tmp, dir) = records_dir();
     assert!(matches!(
-        RecordingEmbedder::new(Scripted::new(256), &profile(128), &dir).map(|_| ()),
+        RecordingEmbedder::with_profile(Scripted::new(256), &profile(128), &dir).map(|_| ()),
         Err(EmbedError::DimensionMismatch {
             expected: 128,
             got: 256

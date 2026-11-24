@@ -1824,3 +1824,28 @@ fn a_loaded_profile_names_purpose_limit_and_pins() {
     assert_eq!(shorter.profile().max_tokens, query.max_tokens() - 1);
     assert_ne!(shorter.profile().id(), profile.id());
 }
+
+/// Tests r1 m4, Codex r1 7: non-default prefixes reach a loaded handle's profile, and two loads
+/// that differ in one prefix have different ids.
+#[test]
+fn a_loaded_profile_names_its_prefixes() {
+    let dir = tiny_dir();
+    let mut config = dir.config.clone();
+    config.query_prefix = "q: ".into();
+    config.document_prefix = "d: ".into();
+    let e = load_within_timeout(dir.path(), config.clone()).unwrap();
+    let p = e.profile();
+    assert_eq!((p.query_prefix(), p.document_prefix()), ("q: ", "d: "));
+    let doc = e.with_purpose(EmbedPurpose::Document);
+    assert_eq!(doc.profile().purpose(), EmbedPurpose::Document);
+    assert_eq!(doc.profile().document_prefix(), "d: ");
+    for change in [
+        |c: &mut GemmaConfig| c.query_prefix.push('x'),
+        |c: &mut GemmaConfig| c.document_prefix.push('x'),
+    ] {
+        let mut other = config.clone();
+        change(&mut other);
+        let o = load_within_timeout(dir.path(), other).unwrap();
+        assert_ne!(o.profile().id(), p.id());
+    }
+}

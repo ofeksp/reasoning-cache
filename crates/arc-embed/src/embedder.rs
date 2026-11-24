@@ -113,6 +113,13 @@ pub enum ModelFileProblem {
     /// The file is not a regular file (FIFO, directory, device), seen through the open handle.
     #[error("not a regular file")]
     NotRegular,
+    /// The file has more than one hard link (record files only, D63 e: a hard link could make
+    /// a record name read some other file of the same file system).
+    #[error("has {links} hard links, expected 1")]
+    HardLinked {
+        /// The link count seen through the open handle.
+        links: u64,
+    },
     /// The file is larger than the cap.
     #[error("{size} bytes exceeds the cap of {max} bytes")]
     TooLarge {

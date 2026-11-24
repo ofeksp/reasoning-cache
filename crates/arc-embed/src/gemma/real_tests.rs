@@ -419,6 +419,8 @@ fn bits(v: &[Embedding]) -> Vec<Vec<u32>> {
 
 /// A7: recording the model card's texts in one batch and then each alone returns the batch bits
 /// both times; replay returns the same bits, and the replayed scores equal the recorded ones.
+/// How many fresh single-text vectors differ in their bits from the batch ones is only printed
+/// (it depends on the CPU); the asserted claim is that the recorded bits win either way.
 #[test]
 #[ignore = "needs the real weights: run scripts/fetch-model.sh first"]
 fn real_recorded_batch_then_alone() {
@@ -433,8 +435,8 @@ fn real_recorded_batch_then_alone() {
         "Jupiter, the largest planet in our solar system, has a prominent red spot.",
         "Saturn, famous for its rings, is sometimes mistaken for the Red Planet.",
     ];
-    let inner: Arc<dyn Embedder> = Arc::new(e.clone());
-    let recording = RecordingEmbedder::new(Arc::clone(&inner), &profile, tmp.path()).unwrap();
+    let recording = RecordingEmbedder::gemma(e, tmp.path()).unwrap();
+    assert_eq!(recording.profile_id(), &profile.id());
     let batch = recording.embed(&texts).unwrap();
     let fresh_alone: Vec<Embedding> = texts.iter().map(|t| e.embed_one(t).unwrap()).collect();
     let differing = bits(&batch)
@@ -447,7 +449,7 @@ fn real_recorded_batch_then_alone() {
         texts.len()
     );
     // Alone, through this recorder and through a new one over the same directory.
-    let again = RecordingEmbedder::new(inner, &profile, tmp.path()).unwrap();
+    let again = RecordingEmbedder::gemma(e, tmp.path()).unwrap();
     for (i, t) in texts.iter().enumerate() {
         assert_eq!(bits(&recording.embed(&[t]).unwrap()), bits(&batch[i..=i]));
         assert_eq!(bits(&again.embed(&[t]).unwrap()), bits(&batch[i..=i]));

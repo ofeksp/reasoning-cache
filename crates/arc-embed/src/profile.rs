@@ -10,8 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-
-use serde::Serialize;
+use std::fmt::Write as _;
 
 use crate::embedder::EmbedError;
 use crate::pins::{MODEL_ID, MODEL_REVISION, pinned_sha256, sha256_hex};
@@ -49,8 +48,7 @@ const PROFILE_VERSION: u32 = 1;
 
 /// Which side of a retrieval pair a text is on (§2.2.2 IS1's incoming problem vs §2.1's stored
 /// descriptions); selects the task prefix (D21).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EmbedPurpose {
     /// A search query (default): prefixed with the query prefix.
     #[default]
@@ -84,40 +82,40 @@ impl fmt::Display for ProfileId {
 /// Every setting that changes a vector (D63 d). Two embedders with equal profiles turn a text
 /// into the same vector (up to the low bits that differ between batch shapes and CPUs, D21);
 /// recorded vectors are only replayed under the profile they were recorded with (D63 e).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[non_exhaustive]
+///
+/// Only [`EmbeddingProfile::pinned_gemma`] and `GemmaEmbedder::profile` make one, so a profile
+/// always describes a real configuration (a supported dimension, `max_batch` of at least 1);
+/// callers read it through the getters and cannot edit it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmbeddingProfile {
-    /// The model ([`MODEL_ID`] for the pinned weights).
-    pub model_id: String,
-    /// The model revision ([`MODEL_REVISION`] for the pinned weights).
-    pub revision: String,
-    /// Lowercase SHA-256 by model file name, sorted (the pins the weights were checked against).
-    pub pins: BTreeMap<String, String>,
-    /// Output dimension (Matryoshka truncation, D21).
-    pub dim: usize,
-    /// Prefix of [`EmbedPurpose::Query`] texts.
-    pub query_prefix: String,
-    /// Prefix of [`EmbedPurpose::Document`] texts.
-    pub document_prefix: String,
-    /// The purpose the embedder actually embeds with (its effective prefix).
-    pub purpose: EmbedPurpose,
-    /// The resolved tokens-per-text limit (a number, never "the model's default").
-    pub max_tokens: usize,
-    /// Most texts per `embed` call; a replay refuses more, as the live embedder does.
-    pub max_batch: usize,
-    /// Most padded tokens per forward pass.
-    pub max_batch_tokens: usize,
-    /// [`BACKEND_VERSION`] for this crate's Gemma backend.
-    pub backend_version: String,
+    pub(crate) model_id: String,
+    pub(crate) revision: String,
+    pub(crate) pins: BTreeMap<String, String>,
+    pub(crate) dim: usize,
+    pub(crate) query_prefix: String,
+    pub(crate) document_prefix: String,
+    pub(crate) purpose: EmbedPurpose,
+    pub(crate) max_tokens: usize,
+    pub(crate) max_batch: usize,
+    pub(crate) max_batch_tokens: usize,
+    pub(crate) backend_version: String,
 }
 
-/// The canonical encoding: a format tag and version ahead of every field, in a fixed order.
-#[derive(Serialize)]
-struct Canonical<'a> {
-    format: &'static str,
-    version: u32,
-    #[serde(flatten)]
-    profile: &'a EmbeddingProfile,
+/// Appends `s` as a JSON string: `"` and `\` escaped, every control character as `\u00XX`,
+/// everything else as its UTF-8 bytes. Infallible, so the encoding never collapses.
+fn push_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if u32::from(c) < 0x20 || c == '\u{7f}' => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 impl EmbeddingProfile {
@@ -147,22 +145,128 @@ impl EmbeddingProfile {
         })
     }
 
+    /// The model ([`MODEL_ID`] for the pinned weights).
+    pub fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    /// The model revision ([`MODEL_REVISION`] for the pinned weights).
+    pub fn revision(&self) -> &str {
+        &self.revision
+    }
+
+    /// Lowercase SHA-256 by model file name (the pins the weights were checked against).
+    pub fn pins(&self) -> &BTreeMap<String, String> {
+        &self.pins
+    }
+
+    /// Output dimension (Matryoshka truncation, D21).
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// Prefix of [`EmbedPurpose::Query`] texts.
+    pub fn query_prefix(&self) -> &str {
+        &self.query_prefix
+    }
+
+    /// Prefix of [`EmbedPurpose::Document`] texts.
+    pub fn document_prefix(&self) -> &str {
+        &self.document_prefix
+    }
+
+    /// The purpose the embedder actually embeds with (its effective prefix).
+    pub fn purpose(&self) -> EmbedPurpose {
+        self.purpose
+    }
+
+    /// The resolved tokens-per-text limit (a number, never "the model's default").
+    pub fn max_tokens(&self) -> usize {
+        self.max_tokens
+    }
+
+    /// Most texts per `embed` call; a replay refuses more, as the live embedder does.
+    pub fn max_batch(&self) -> usize {
+        self.max_batch
+    }
+
+    /// Most padded tokens per forward pass.
+    pub fn max_batch_tokens(&self) -> usize {
+        self.max_batch_tokens
+    }
+
+    /// [`BACKEND_VERSION`] for this crate's Gemma backend.
+    pub fn backend_version(&self) -> &str {
+        &self.backend_version
+    }
+
     /// The canonical encoding: compact JSON with the format tag and version first, then every
-    /// field in declaration order, the pins sorted by name.
+    /// field in a fixed order, the pins sorted by name. Written by hand, so it cannot fail.
     pub fn canonical(&self) -> Vec<u8> {
-        let canonical = Canonical {
-            format: PROFILE_FORMAT,
-            version: PROFILE_VERSION,
-            profile: self,
+        let mut out = String::new();
+        let key = |out: &mut String, k: &str| {
+            if out.is_empty() {
+                out.push('{');
+            } else {
+                out.push(',');
+            }
+            push_json_string(out, k);
+            out.push(':');
         };
-        // Strings, integers, a sorted map and a unit enum: serialising cannot fail.
-        serde_json::to_vec(&canonical).unwrap_or_default()
+        key(&mut out, "format");
+        push_json_string(&mut out, PROFILE_FORMAT);
+        key(&mut out, "version");
+        out.push_str(&PROFILE_VERSION.to_string());
+        key(&mut out, "model_id");
+        push_json_string(&mut out, &self.model_id);
+        key(&mut out, "revision");
+        push_json_string(&mut out, &self.revision);
+        key(&mut out, "pins");
+        out.push('{');
+        for (i, (file, digest)) in self.pins.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_json_string(&mut out, file);
+            out.push(':');
+            push_json_string(&mut out, digest);
+        }
+        out.push('}');
+        key(&mut out, "dim");
+        out.push_str(&self.dim.to_string());
+        key(&mut out, "query_prefix");
+        push_json_string(&mut out, &self.query_prefix);
+        key(&mut out, "document_prefix");
+        push_json_string(&mut out, &self.document_prefix);
+        key(&mut out, "purpose");
+        push_json_string(
+            &mut out,
+            match self.purpose {
+                EmbedPurpose::Query => "query",
+                EmbedPurpose::Document => "document",
+            },
+        );
+        key(&mut out, "max_tokens");
+        out.push_str(&self.max_tokens.to_string());
+        key(&mut out, "max_batch");
+        out.push_str(&self.max_batch.to_string());
+        key(&mut out, "max_batch_tokens");
+        out.push_str(&self.max_batch_tokens.to_string());
+        key(&mut out, "backend_version");
+        push_json_string(&mut out, &self.backend_version);
+        out.push('}');
+        out.into_bytes()
     }
 
     /// The SHA-256 of [`EmbeddingProfile::canonical`].
     pub fn id(&self) -> ProfileId {
         ProfileId(sha256_hex(&self.canonical()))
     }
+}
+
+/// Whether `s` is a profile id or record key: exactly 64 lowercase hex digits.
+pub(crate) fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[cfg(test)]
@@ -239,6 +343,25 @@ mod tests {
         std::mem::swap(&mut swapped.query_prefix, &mut swapped.document_prefix);
         swapped.purpose = EmbedPurpose::Query;
         assert_ne!(swapped.id(), query.id());
+    }
+
+    /// The hand-written encoding escapes quotes, backslashes and control characters, so no
+    /// prefix can forge another field (security r1 i3: the encoding cannot fail or collapse).
+    #[test]
+    fn strings_are_escaped_in_the_encoding() {
+        let mut p = base();
+        p.query_prefix = "a\"b\\c\n\u{1}\u{7f}é".into();
+        let text = String::from_utf8(p.canonical()).unwrap();
+        assert!(
+            text.contains(r#""query_prefix":"a\"b\\c\u000a\u0001\u007fé","#),
+            "{text}"
+        );
+        let mut forged = base();
+        forged.query_prefix = r#"x","document_prefix":"y"#.into();
+        let mut plain = base();
+        plain.query_prefix = "x".into();
+        plain.document_prefix = "y".into();
+        assert_ne!(forged.canonical(), plain.canonical());
     }
 
     #[test]

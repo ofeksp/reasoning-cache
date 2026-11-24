@@ -47,7 +47,24 @@ pub fn read_capped(
 /// unless `follow`, without following a final symlink (`O_NOFOLLOW`), then checks through
 /// the handle that it is a regular file (D33 notes; M2-triage m4).
 #[cfg(unix)]
+#[cfg_attr(
+    not(feature = "gemma"),
+    allow(
+        dead_code,
+        reason = "the model loader and the checksum file use it (gemma)"
+    )
+)]
 pub(crate) fn open_regular(
+    path: &Path,
+    follow: bool,
+) -> Result<(File, Metadata), ModelFileProblem> {
+    open_regular_at(rustix::fs::CWD, path, follow)
+}
+
+/// [`open_regular`] relative to the directory `dir` (the records directory held open, D63 e).
+#[cfg(unix)]
+pub(crate) fn open_regular_at(
+    dir: impl std::os::fd::AsFd,
     path: &Path,
     follow: bool,
 ) -> Result<(File, Metadata), ModelFileProblem> {
@@ -57,7 +74,7 @@ pub(crate) fn open_regular(
     if !follow {
         flags |= OFlags::NOFOLLOW;
     }
-    let fd = rustix::fs::open(path, flags, Mode::empty()).map_err(|e| match e {
+    let fd = rustix::fs::openat(dir, path, flags, Mode::empty()).map_err(|e| match e {
         Errno::NOENT => ModelFileProblem::Missing,
         // `O_NOFOLLOW` on a symlink: ELOOP (Linux, macOS), EMLINK (FreeBSD).
         Errno::LOOP | Errno::MLINK if !follow => ModelFileProblem::Symlink,
@@ -76,6 +93,13 @@ pub(crate) fn open_regular(
 /// Non-Unix fallback: refuses a symlink (unless `follow`) and a non-regular file; Windows has
 /// no FIFOs that `File::open` would block on.
 #[cfg(not(unix))]
+#[cfg_attr(
+    not(feature = "gemma"),
+    allow(
+        dead_code,
+        reason = "the model loader and the checksum file use it (gemma)"
+    )
+)]
 pub(crate) fn open_regular(
     path: &Path,
     follow: bool,
@@ -98,13 +122,30 @@ pub(crate) fn open_regular(
 }
 
 /// Opens `path` once ([`open_regular`]) and reads it whole from that handle, refusing more
-/// than `max_bytes`.
+/// than `max_bytes`. (Without `gemma` on Unix only the tests use it: the records are read
+/// relative to their open directory.)
+#[cfg_attr(
+    all(unix, not(feature = "gemma")),
+    allow(
+        dead_code,
+        reason = "the model loader and the checksum file use it (gemma)"
+    )
+)]
 pub(crate) fn read_regular(
     path: &Path,
     max_bytes: u64,
     follow: bool,
 ) -> Result<Vec<u8>, ModelFileProblem> {
     let (file, meta) = open_regular(path, follow)?;
+    read_open(file, &meta, max_bytes)
+}
+
+/// Reads an opened regular file whole, refusing more than `max_bytes`.
+pub(crate) fn read_open(
+    file: File,
+    meta: &Metadata,
+    max_bytes: u64,
+) -> Result<Vec<u8>, ModelFileProblem> {
     read_capped(file, max_bytes, Some(meta.len()))
         .map_err(|e| ModelFileProblem::Io(e.to_string()))?
         .map_err(|OverCap { size }| ModelFileProblem::TooLarge {
@@ -228,6 +269,18 @@ mod tests {
             read_regular(&dir.join("absent"), 100, false).unwrap_err(),
             ModelFileProblem::Missing
         );
+    }
+
+    /// Tests r1 nit: the handle `open_regular` returns is close-on-exec.
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_sets_cloexec() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("f");
+        std::fs::write(&f, b"abc").unwrap();
+        let (file, _) = open_regular(&f, false).unwrap();
+        let flags = rustix::io::fcntl_getfd(&file).unwrap();
+        assert!(flags.contains(rustix::io::FdFlags::CLOEXEC), "{flags:?}");
     }
 
     #[cfg(unix)]
