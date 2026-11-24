@@ -60,8 +60,10 @@ Plan: `docs/slices/quality/README.md`; triage: `docs/reviews/quality-2026-11-tri
   branches and PRs and replace them from the handoffs.
 - **Design review done (2026-11-24).** Decisions are in `docs/PLAN.md`, Post-M4 design review
   (M5 order, Q6 after `live-lite`, Haiku `live-lite` asked each time, no cache sharing before M7,
-  Q1 answered). Next: once the cleanup leads merge, spawn the container, embedder and `live-lite`
-  leads in parallel (each with its own D-number); check `HF_TOKEN` exists before the embedder
+  Q1 answered). Agentic-roles proposal (#140): schema-enforced replies go first in the `arc-llm`
+  track, before `live-lite`; B-as-agent is decided after the M5 live run. Next: once the cleanup
+  leads merge, spawn the container, embedder and `arc-llm` (schemas, then `live-lite`) leads in
+  parallel (each with its own D-number); check `HF_TOKEN` exists before the embedder
   lead downloads weights (never print it).
 - **Was next: the post-M4 design review** (the user asked to start it right after the
   compact). Agenda:
