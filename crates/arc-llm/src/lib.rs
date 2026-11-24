@@ -5,6 +5,7 @@
 //! configuration in [`config`], and the sealed [`Transport`] trait in [`transport`].
 
 pub mod budget;
+pub mod call_log;
 pub mod client;
 pub mod config;
 pub mod escape;
@@ -18,6 +19,7 @@ pub mod transport;
 pub mod wire;
 
 pub use budget::{BudgetConfig, BudgetError, BudgetGuard, RunReport};
+pub use call_log::CallRecord;
 pub use client::{LlmClient, LlmError, SetupError, StopReason};
 pub use config::{ConfigError, RoleConfig, RoleConfigs};
 pub use fake::FakeTransport;

@@ -1,0 +1,818 @@
+//! The `live-lite` run (D62, slice M5/04): one short call per role on Haiku 5.5, a hard cap of
+//! $0.25, and a per-call token and cost report for calibrating D61 d. Shared by the ignored live
+//! test `e2e_live_lite` (the real API, started only by the user through
+//! `scripts/gate live lite`) and the fake proofs in `live_lite_fake` (in `gate test`). It is a
+//! test module: no crate ships a runner.
+//!
+//! It adds no path to the API: every call goes through [`LlmClient::complete`] (the M2 guard,
+//! D18/D48), and every B, J and T call also through the build's [`BuildBudget`] (D43), whose cap
+//! is the run's cap.
+//!
+//! # Plan (A7)
+//! In order, each attempted whatever failed before it:
+//! 1. S solves the seed query (free text): passes on `end_turn` with non-empty text.
+//! 2. B's Phases 1–4 (§2.2.1), structured; a phase after a failed one is skipped.
+//! 3. J judges a fixed run (committee of one, §2.2.1 Phase 5, §3.4), structured.
+//! 4. T extracts the Phase 3 parameters from the query ([`Builder::extract_parameters`], §2.2.1
+//!    root validation Stage 2, §2.2.2 IS2), structured, positional `values`.
+//! 5. Calibration (A10): per reply schema (Phases 1–4, J, T) one call with the format and one
+//!    without, same short texts, `max_tokens` [`CALIBRATION_MAX_TOKENS`]; only usage is read.
+//!
+//! Structured replies pass D61 f's checks and the host validators exactly as in a build, with
+//! the default `max_format_retries`; the only build setting changed is `max_reply_bytes`
+//! ([`REPLY_BYTES`], D62: it bounds what a re-ask echoes, which A5 b's worst case needs).
+//!
+//! # Report format (A8, A10)
+//! Printed at the end of every run, pass or fail. No model text: only roles, phases, statuses
+//! and numbers; error texts go through [`display_safe`]. Lines, in order:
+//! ```text
+//! live-lite report (D62): model claude-haiku-5-5, cap $0.250000
+//! call <n> <role> <step> a<attempt> served=<model|-> in=<n|-> out=<n|-> cache_read=<n|-> cache_write=<n|-> bytes=<n|-> format=<no|yes schema_bytes=<n> excess=<n|->> stop=<reason|-> reserved=<$|-> cost=<$|->
+//! role <S|B|J|T> calls=<n> reasks=<n> in=<n> out=<n> cache_read=<n> cache_write=<n> cost=<$>
+//! total calls=<n> reasks=<n> in=<n> out=<n> cache_read=<n> cache_write=<n> cost=<$>
+//! guard:
+//! <RunReport, as it displays>
+//! calibration: structured_output_tokens=<N> max_excess=<n|-> (call <n>) over_n=<none|call list>
+//! calibration pair <schema> schema_bytes=<n> with=<prompt|-> without=<prompt|-> diff=<n|->
+//! calibration note: measured on claude-haiku-5-5 only; N also applies to claude-opus-5-5 ...
+//! outcome <role> <step>: <outcome>
+//! plumbing: <ok | problem; problem ...>
+//! result: <PASS | FAIL (<role> <step>: <outcome>; ...)>
+//! ```
+//! `<prompt>` is the total prompt tokens, `input + cache_read + cache_write` (D15); `excess` is
+//! that minus the request's serialised bytes, the D61 d quantity `structured_output_tokens` (N)
+//! must cover. `reasks` counts calls after a phase's first.
+
+// Shared by two test binaries, each using a part of it.
+#![allow(dead_code)]
+
+use std::fmt::{self, Write as _};
+use std::ops::Range;
+use std::sync::Arc;
+
+use arc_build::{
+    BuildBudget, Builder, BuilderConfig, CandidateRun, Judge, ParameterSpec, Phase, PhaseError,
+    Reference, RootError, display_safe,
+};
+use arc_llm::wire::{Message, StopReason, SystemBlock};
+use arc_llm::{
+    BudgetError, CallRecord, JsonSchema, LlmClient, LlmError, MicroUsd, PriceTable, Role,
+};
+use serde_json::json;
+
+/// The run's hard cap ($0.25, A4): the guard's run cap and the build budget are
+/// `min(ARC_BUDGET_USD, LIVE_LITE_CAP)`. No environment variable raises it.
+pub(crate) const LIVE_LITE_CAP: MicroUsd = MicroUsd(250_000);
+/// The one model of every request (A6).
+pub(crate) const MODEL: &str = "claude-haiku-5-5";
+/// The effort of every role (A6).
+pub(crate) const EFFORT: &str = "low";
+/// `max_tokens` of the calibration calls (A6, A10).
+pub(crate) const CALIBRATION_MAX_TOKENS: u32 = 64;
+/// `max_reply_bytes` of the run's builder config (D62): a structured reply or a re-ask's problem
+/// list is at most this long, so A5 (b)'s worst case is bounded. The default (128 KiB) lets
+/// two re-asks echo 512 KiB, past the cap on their own.
+pub(crate) const REPLY_BYTES: usize = 8 * 1024;
+
+/// `max_tokens` of `role`'s calls (A6). G makes no call; it gets T's value.
+pub(crate) const fn max_tokens(role: Role) -> u32 {
+    match role {
+        Role::Source => 2048,
+        Role::Builder => 4096,
+        Role::Judge | Role::Target | Role::Generator => 1024,
+    }
+}
+
+/// Variables passed through as the environment has them (A6): the opt-in, the key (sent only
+/// to the default API host, since `ANTHROPIC_BASE_URL` is masked), the HTTP timeout, the D18
+/// monthly cap and the ledger lock wait.
+pub(crate) const PASSED: [&str; 5] = [
+    "ARC_LIVE",
+    "ANTHROPIC_API_KEY",
+    "ARC_HTTP_TIMEOUT_SECS",
+    "ARC_MONTHLY_BUDGET_USD",
+    "ARC_LEDGER_LOCK_TIMEOUT_SECS",
+];
+/// The per-run cap variable, clamped to [`LIVE_LITE_CAP`].
+pub(crate) const BUDGET_ENV: &str = "ARC_BUDGET_USD";
+
+/// The environment `live_from_env` (and the fakes) read in a `live-lite` run (A4, A6): the
+/// [`PASSED`] variables as `env` has them; `ARC_BUDGET_USD` at most $0.25 (unset stays unset,
+/// so `live_from_env` refuses, A2; a malformed value is passed on, so it is refused too); every
+/// role's model, effort and `max_tokens` pinned ([`MODEL`], [`EFFORT`], [`max_tokens`]); every
+/// other variable unset, whatever `env` holds (`ARC_RECORD`, `ARC_FIXTURES_DIR`,
+/// `ANTHROPIC_BASE_URL`, `ARC_RUN_ID`, ...).
+pub(crate) fn lookup(env: impl Fn(&str) -> Option<String>) -> impl Fn(&str) -> Option<String> {
+    move |k: &str| {
+        if PASSED.contains(&k) {
+            return env(k);
+        }
+        if k == BUDGET_ENV {
+            return env(k).map(|v| clamp(&v));
+        }
+        Role::ALL.into_iter().find_map(|role| {
+            if k == role.env_name("MODEL") {
+                Some(MODEL.to_owned())
+            } else if k == role.env_name("EFFORT") {
+                Some(EFFORT.to_owned())
+            } else if k == role.env_name("MAX_TOKENS") {
+                Some(max_tokens(role).to_string())
+            } else {
+                None
+            }
+        })
+    }
+}
+
+/// `value` (dollars, as `ARC_BUDGET_USD` takes them) at most [`LIVE_LITE_CAP`]; a value that is
+/// not plain dollars is returned unchanged, for the guard to refuse.
+fn clamp(value: &str) -> String {
+    match dollars(value) {
+        Some(v) => {
+            let v = v.min(LIVE_LITE_CAP.0);
+            format!("{}.{:06}", v / 1_000_000, v % 1_000_000)
+        }
+        None => value.to_owned(),
+    }
+}
+
+/// Dollars like `5` or `0.25` (at most 6 decimals, the guard's format) in micro-dollars,
+/// saturating: any amount too large to count is above the cap anyway.
+fn dollars(value: &str) -> Option<u64> {
+    let t = value.trim();
+    let (whole, frac) = t.split_once('.').unwrap_or((t, ""));
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if whole.is_empty() || !digits(whole) || !digits(frac) || frac.len() > 6 {
+        return None;
+    }
+    let frac: u64 = format!("{frac:0<6}").parse().ok()?;
+    let whole = whole.parse::<u64>().unwrap_or(u64::MAX);
+    Some(whole.saturating_mul(1_000_000).saturating_add(frac))
+}
+
+/// The seed problem (`e2e_build`, the committed build fixtures).
+pub(crate) const QUERY: &str = "Maya picks 24 apples in the morning and 0.5 times as many in the \
+                         afternoon. How many apples does she pick in total?";
+/// S's visible solution of [`QUERY`].
+pub(crate) const TRANSCRIPT: &str = "In the afternoon she picks 24 * 0.5 = 12 apples. In total she \
+                              picks 24 + 12 = 36 apples. The answer is 36.";
+/// The golden label.
+pub(crate) const GOLDEN: &str = "36";
+/// The seed's parameters and root.
+pub(crate) const MORNING: &str = "apples picked in the morning";
+pub(crate) const FRACTION: &str = "fraction picked in the afternoon relative to the morning";
+pub(crate) const TOTAL: &str = "total apples picked";
+pub(crate) const ROOT: &str =
+    "compute the total picked when the afternoon amount is a fraction of the morning amount";
+/// S's system prompt.
+pub(crate) const S_SYSTEM: &str = "Solve the math word problem. Show your steps briefly and end with \
+                            \"The answer is N.\"";
+/// The calibration calls' texts (A10).
+pub(crate) const CAL_SYSTEM: &str = "Reply with a short JSON object.";
+pub(crate) const CAL_USER: &str = "Write any short reply.";
+
+/// T's fixed Phase 3 parameters (A7 4). `ParameterSpec` is non-exhaustive: it is read from
+/// its serialised form, as a store manifest keeps it (D45 b).
+pub(crate) fn specs() -> Vec<ParameterSpec> {
+    let spec = |description: &str, example: &str| {
+        json!({"description": description, "format_example": example,
+               "valid_range": "a non-negative number"})
+    };
+    let specs = json!([spec(MORNING, "3"), spec(FRACTION, "0.5")]);
+    serde_json::from_value(specs).unwrap_or_default()
+}
+
+/// J's fixed case (A7 3): the seed root's correct run and its reference.
+pub(crate) fn judge_case() -> (CandidateRun, Reference) {
+    let run = CandidateRun {
+        description: ROOT.to_owned(),
+        inputs: json!({MORNING: 24, FRACTION: 0.5}),
+        outputs: json!({TOTAL: 36}),
+        narration: vec![
+            "afternoon apples: 24 * 0.5 = 12".to_owned(),
+            "total apples: 24 + 12 = 36".to_owned(),
+        ],
+    };
+    let reference = Reference {
+        transcript: TRANSCRIPT.to_owned(),
+        expected_answer: Some(GOLDEN.to_owned()),
+    };
+    (run, reference)
+}
+
+/// The builder config of the run: the defaults, the run's cap as the D43 build budget, and
+/// [`REPLY_BYTES`].
+pub(crate) fn builder_config(cap: MicroUsd) -> BuilderConfig {
+    let mut c = BuilderConfig::default();
+    c.max_build_cost = cap;
+    c.max_reply_bytes = REPLY_BYTES;
+    c
+}
+
+/// How one step (one call and its re-asks) ended (A7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// It passed.
+    Pass,
+    /// The reply failed the structural check (`PhaseError::Schema`).
+    Schema(String),
+    /// The reply stayed invalid after its re-asks (`PhaseError::Invalid`).
+    Invalid {
+        /// Calls made.
+        attempts: u32,
+        /// The first problem, display-safe.
+        first: String,
+    },
+    /// Stopped at `max_tokens`: its own outcome, never format drift.
+    Truncated,
+    /// A structured reply above [`REPLY_BYTES`].
+    TooLarge,
+    /// The model refused.
+    Refused,
+    /// The build budget, the guard or the run's stop latch refused it.
+    CapRefused(String),
+    /// A transport or API error.
+    Transport(String),
+    /// Not attempted, an earlier phase failed.
+    Skipped,
+    /// Anything else (a request the host refused to build), display-safe.
+    Other(String),
+}
+
+impl fmt::Display for Outcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Outcome::Pass => f.write_str("pass"),
+            Outcome::Schema(e) => write!(f, "schema failure: {e}"),
+            Outcome::Invalid { attempts, first } => {
+                write!(f, "invalid after {attempts} attempts: {first}")
+            }
+            Outcome::Truncated => f.write_str("truncated (max_tokens)"),
+            Outcome::TooLarge => f.write_str("reply too large"),
+            Outcome::Refused => f.write_str("refused"),
+            Outcome::CapRefused(e) => write!(f, "cost-cap or guard refusal: {e}"),
+            Outcome::Transport(e) => write!(f, "transport or API error: {e}"),
+            Outcome::Skipped => f.write_str("skipped"),
+            Outcome::Other(e) => write!(f, "error: {e}"),
+        }
+    }
+}
+
+fn safe(e: &impl fmt::Display) -> String {
+    display_safe(&e.to_string())
+}
+
+/// The outcome of a client error.
+pub(crate) fn llm_outcome(e: &LlmError) -> Outcome {
+    match e {
+        LlmError::Refused { .. } => Outcome::Refused,
+        // A 2xx body that does not decode is the API's fault, not a refusal.
+        LlmError::Budget(BudgetError::Undecodable { .. }) | LlmError::Transport(_) => {
+            Outcome::Transport(safe(e))
+        }
+        LlmError::Budget(_) | LlmError::RunStopped { .. } => Outcome::CapRefused(safe(e)),
+        _ => Outcome::Other(safe(e)),
+    }
+}
+
+/// The outcome of a phase, J or T error.
+pub(crate) fn phase_outcome(e: &PhaseError) -> Outcome {
+    match e {
+        PhaseError::Schema { .. } => Outcome::Schema(safe(e)),
+        PhaseError::Invalid {
+            attempts, problems, ..
+        } => Outcome::Invalid {
+            attempts: *attempts,
+            first: problems
+                .first()
+                .map_or_else(String::new, |p| display_safe(p)),
+        },
+        PhaseError::Truncated { .. } => Outcome::Truncated,
+        PhaseError::ReplyTooLarge { .. } => Outcome::TooLarge,
+        PhaseError::CostCap { .. } => Outcome::CapRefused(safe(e)),
+        PhaseError::Llm { source, .. } => llm_outcome(source),
+        _ => Outcome::Other(safe(e)),
+    }
+}
+
+/// What a step was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// S's solve: one call, free text.
+    Solve,
+    /// A structured B, J or T call with its re-asks.
+    Structured,
+    /// A calibration call: one call, usage only.
+    Calibration,
+}
+
+/// One step of the plan and the calls it made (indices into the call log).
+#[derive(Debug, Clone)]
+pub(crate) struct Step {
+    /// The role.
+    pub(crate) role: Role,
+    /// The step's name, e.g. `phase 2` or `cal T with`.
+    pub(crate) name: String,
+    /// What it was.
+    pub(crate) kind: Kind,
+    /// How it ended.
+    pub(crate) outcome: Outcome,
+    /// Its calls in the call log.
+    pub(crate) calls: Range<usize>,
+}
+
+/// A finished run: its steps, the client's call log, the report and the verdict.
+#[derive(Debug)]
+pub(crate) struct Run {
+    /// The plan's steps, in order.
+    pub(crate) steps: Vec<Step>,
+    /// Every call, in order.
+    pub(crate) log: Vec<CallRecord>,
+    /// The printed report.
+    pub(crate) report: String,
+    /// The plumbing problems (A7), empty when it holds.
+    pub(crate) plumbing: Vec<String>,
+    /// Whether every step passed and the plumbing holds.
+    pub(crate) passed: bool,
+}
+
+/// Records each step's calls as a range of the client's call log.
+struct Steps<'a> {
+    client: &'a LlmClient,
+    steps: Vec<Step>,
+}
+
+impl Steps<'_> {
+    fn mark(&self) -> usize {
+        self.client.call_log().len()
+    }
+
+    fn push(&mut self, role: Role, name: &str, kind: Kind, start: usize, outcome: Outcome) {
+        let calls = start..self.mark();
+        let name = name.to_owned();
+        self.steps.push(Step {
+            role,
+            name,
+            kind,
+            outcome,
+            calls,
+        });
+    }
+}
+
+/// Run the plan on `client` (which must have its call log on) with the run's `cap`, and build
+/// the report. Never panics; every failure is an outcome.
+pub(crate) async fn run(client: Arc<LlmClient>, cap: MicroUsd) -> Run {
+    let mut steps = Steps {
+        client: &client,
+        steps: Vec::new(),
+    };
+    let cfg = builder_config(cap);
+    let setup = BuildBudget::new(&cfg)
+        .map(Arc::new)
+        .map_err(|e| safe(&e))
+        .and_then(|budget| {
+            let b = Builder::new(Arc::clone(&client), cfg.clone(), Arc::clone(&budget));
+            let j = Judge::new(Arc::clone(&client), cfg.clone(), budget);
+            Ok((b.map_err(|e| safe(&e))?, j.map_err(|e| safe(&e))?))
+        });
+
+    // 1. S.
+    let start = steps.mark();
+    let outcome = solve(&client).await;
+    steps.push(Role::Source, "solve", Kind::Solve, start, outcome);
+
+    match &setup {
+        Ok((builder, judge)) => {
+            analyze(&mut steps, builder).await;
+            let start = steps.mark();
+            let (case, reference) = judge_case();
+            let outcome = match judge.judge(&case, &reference).await {
+                Ok(_) => Outcome::Pass,
+                Err(e) => phase_outcome(&e),
+            };
+            steps.push(Role::Judge, "verdict", Kind::Structured, start, outcome);
+            let start = steps.mark();
+            let outcome = match builder.extract_parameters(QUERY, &specs(), 0).await {
+                Ok(Ok(_)) => Outcome::Pass,
+                Ok(Err(problems)) => Outcome::Invalid {
+                    attempts: 1 + cfg.max_format_retries,
+                    first: problems
+                        .first()
+                        .map_or_else(String::new, |p| display_safe(p)),
+                },
+                Err(RootError::Model { source }) => phase_outcome(&source),
+                Err(e @ RootError::CostCap { .. }) => Outcome::CapRefused(safe(&e)),
+                Err(e) => Outcome::Other(safe(&e)),
+            };
+            steps.push(Role::Target, "extraction", Kind::Structured, start, outcome);
+            calibrate(&mut steps, builder, judge).await;
+        }
+        Err(e) => {
+            for (role, name) in [(Role::Builder, "phases"), (Role::Judge, "verdict")] {
+                let start = steps.mark();
+                steps.push(
+                    role,
+                    name,
+                    Kind::Structured,
+                    start,
+                    Outcome::Other(e.clone()),
+                );
+            }
+        }
+    }
+    let steps = steps.steps;
+    let log = client.call_log();
+    let guard = client.budget_report().await;
+    let guard = guard.map_err(|e| safe(&e));
+    let plumbing = plumbing(&log, guard.as_ref());
+    let passed = plumbing.is_empty() && steps.iter().all(|s| s.outcome == Outcome::Pass);
+    let report = report(cap, &steps, &log, guard.as_ref(), &plumbing, passed);
+    Run {
+        steps,
+        log,
+        report,
+        plumbing,
+        passed,
+    }
+}
+
+/// S's solve: `end_turn` and non-empty text.
+async fn solve(client: &LlmClient) -> Outcome {
+    let system = vec![SystemBlock::text(S_SYSTEM)];
+    let req = match client
+        .roles()
+        .get(Role::Source)
+        .request(system, vec![Message::user(QUERY)])
+    {
+        Ok(req) => req,
+        Err(e) => return Outcome::Other(safe(&e)),
+    };
+    match client.complete(Role::Source, req).await {
+        Ok(r) if r.stop_reason == StopReason::MaxTokens => Outcome::Truncated,
+        Ok(r) if r.stop_reason == StopReason::EndTurn && !r.text().trim().is_empty() => {
+            Outcome::Pass
+        }
+        Ok(r) => Outcome::Other(format!(
+            "stop reason {} with {} text bytes",
+            display_safe(&String::from(r.stop_reason.clone())),
+            r.text().len()
+        )),
+        Err(e) => llm_outcome(&e),
+    }
+}
+
+/// B's Phases 1–4, chained; a phase after a failed one is skipped.
+async fn analyze(steps: &mut Steps<'_>, b: &Builder) {
+    let names = ["phase 1", "phase 2", "phase 3", "phase 4"];
+    let push = |steps: &mut Steps<'_>, i: usize, start, r: Result<(), PhaseError>| {
+        let outcome = r.map_or_else(|e| phase_outcome(&e), |()| Outcome::Pass);
+        steps.push(Role::Builder, names[i], Kind::Structured, start, outcome);
+    };
+    let start = steps.mark();
+    let isolation = b.isolate(QUERY, TRANSCRIPT).await;
+    let iso = isolation.as_ref().ok().cloned();
+    push(steps, 0, start, isolation.map(drop));
+    let mut dec = None;
+    if let Some(iso) = &iso {
+        let start = steps.mark();
+        let r = b.decompose(QUERY, TRANSCRIPT, iso).await;
+        dec = r.as_ref().ok().cloned();
+        push(steps, 1, start, r.map(drop));
+    }
+    let mut params = None;
+    if let (Some(iso), Some(dec)) = (&iso, &dec) {
+        let start = steps.mark();
+        let r = b.recognize_parameters(iso, dec).await;
+        params = r.as_ref().ok().cloned();
+        push(steps, 2, start, r.map(drop));
+    }
+    if let (Some(iso), Some(dec), Some(params)) = (&iso, &dec, &params) {
+        let start = steps.mark();
+        let r = b.plan(TRANSCRIPT, iso, dec, params, &[]).await;
+        push(steps, 3, start, r.map(drop));
+    }
+    let done = steps
+        .steps
+        .iter()
+        .filter(|s| s.role == Role::Builder)
+        .count();
+    for name in &names[done..] {
+        let start = steps.mark();
+        steps.push(
+            Role::Builder,
+            name,
+            Kind::Structured,
+            start,
+            Outcome::Skipped,
+        );
+    }
+}
+
+/// The calibration schemas (A10 2), with the role each is sent as.
+pub(crate) fn calibration_schemas<'a>(
+    b: &'a Builder,
+    j: &'a Judge,
+) -> Vec<(&'static str, Role, &'a JsonSchema)> {
+    let phases = [
+        ("phase 1", Phase::Isolation),
+        ("phase 2", Phase::Decomposition),
+        ("phase 3", Phase::Parameters),
+        ("phase 4", Phase::Planning),
+    ];
+    let mut out: Vec<_> = (phases.into_iter())
+        .filter_map(|(name, p)| Some((name, Role::Builder, b.reply_schema(p)?)))
+        .collect();
+    out.push(("J", Role::Judge, j.reply_schema()));
+    if let Some(t) = b.reply_schema(Phase::Extraction { round: 0 }) {
+        out.push(("T", Role::Target, t));
+    }
+    out
+}
+
+/// A10 2: per schema, one call with the format and one without.
+async fn calibrate(steps: &mut Steps<'_>, b: &Builder, j: &Judge) {
+    let client = steps.client;
+    for (name, role, schema) in calibration_schemas(b, j) {
+        let mut cfg = client.roles().get(role).clone();
+        cfg.max_tokens = std::num::NonZeroU32::MIN.saturating_add(CALIBRATION_MAX_TOKENS - 1);
+        for with in [true, false] {
+            let system = vec![SystemBlock::text(CAL_SYSTEM)];
+            let messages = vec![Message::user(CAL_USER)];
+            let req = if with {
+                cfg.structured_request(system, messages, schema)
+            } else {
+                cfg.request(system, messages)
+            };
+            let start = steps.mark();
+            let outcome = match req {
+                Ok(req) => match client.complete(role, req).await {
+                    Ok(_) => Outcome::Pass,
+                    Err(e) => llm_outcome(&e),
+                },
+                Err(e) => Outcome::Other(safe(&e)),
+            };
+            let step = format!("cal {name} {}", if with { "with" } else { "without" });
+            steps.push(role, &step, Kind::Calibration, start, outcome);
+        }
+    }
+}
+
+/// Total prompt tokens of a reply (D15): input + cache read + cache write.
+pub(crate) fn prompt_tokens(c: &CallRecord) -> Option<u64> {
+    let t = &c.usage.as_ref()?.tokens;
+    Some(
+        t.input_tokens
+            .saturating_add(t.cache_read_tokens())
+            .saturating_add(t.cache_write_tokens()),
+    )
+}
+
+/// The D61 d excess of a structured call: total prompt tokens − the request's bytes.
+pub(crate) fn excess(c: &CallRecord) -> Option<i128> {
+    c.schema.as_ref()?;
+    Some(i128::from(prompt_tokens(c)?) - i128::from(c.request_bytes?))
+}
+
+/// A served model as the report prints it: the ledger's character rule, else `<invalid>`.
+fn model_name(m: &str) -> String {
+    let ok = |b: u8| b.is_ascii_alphanumeric() || b"._:@-".contains(&b);
+    if !m.is_empty() && m.len() <= 128 && m.bytes().all(ok) {
+        m.to_owned()
+    } else {
+        "<invalid>".to_owned()
+    }
+}
+
+/// A7's plumbing rule: every reply carries usage; no charge above its reservation; the guard's
+/// call counts per role equal the calls the report lists; no reservation left open.
+pub(crate) fn plumbing(
+    log: &[CallRecord],
+    guard: Result<&Option<arc_llm::RunReport>, &String>,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (i, c) in log.iter().enumerate() {
+        let n = i + 1;
+        if c.replied && c.usage.is_none() {
+            problems.push(format!("call {n}: a reply without usage"));
+        }
+        if let (Some(cost), Some(reserved)) = (c.cost, c.reservation)
+            && cost > reserved
+        {
+            problems.push(format!(
+                "call {n} ({}): charged {cost} above its reservation {reserved}",
+                c.role
+            ));
+        }
+    }
+    match guard {
+        Ok(Some(report)) => {
+            for role in Role::ALL {
+                let listed = log
+                    .iter()
+                    .filter(|c| c.role == role && c.reservation.is_some())
+                    .count();
+                let stats = report.role(role);
+                if u64::from(stats.calls) != listed as u64 {
+                    problems.push(format!(
+                        "role {role}: the guard counts {} calls, the report lists {listed}",
+                        stats.calls
+                    ));
+                }
+                if stats.open > 0 {
+                    problems.push(format!(
+                        "role {role}: {} reservations left open",
+                        stats.open
+                    ));
+                }
+            }
+        }
+        Ok(None) => problems.push("no guard report: not a paid client".to_owned()),
+        Err(e) => problems.push(format!("the guard report failed: {e}")),
+    }
+    problems
+}
+
+fn opt(v: Option<impl fmt::Display>) -> String {
+    v.map_or_else(|| "-".to_owned(), |v| v.to_string())
+}
+
+/// Token and cost sums of some calls.
+#[derive(Default)]
+struct Sums {
+    calls: usize,
+    reasks: usize,
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    cost: MicroUsd,
+}
+
+impl Sums {
+    fn add(&mut self, c: &CallRecord) {
+        self.calls += 1;
+        self.reasks += usize::from(c.messages > 1);
+        if let Some(u) = &c.usage {
+            self.input += u.tokens.input_tokens;
+            self.output += u.tokens.output_tokens;
+            self.cache_read += u.tokens.cache_read_tokens();
+            self.cache_write += u.tokens.cache_write_tokens();
+        }
+        self.cost = self.cost + c.cost.unwrap_or(MicroUsd::ZERO);
+    }
+}
+
+impl fmt::Display for Sums {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "calls={} reasks={} in={} out={} cache_read={} cache_write={} cost={}",
+            self.calls,
+            self.reasks,
+            self.input,
+            self.output,
+            self.cache_read,
+            self.cache_write,
+            self.cost
+        )
+    }
+}
+
+/// One call's report line (format in the module docs); `n` is 1-based.
+fn call_line(n: usize, step: &Step, c: &CallRecord) -> String {
+    let u = c.usage.as_ref().map(|u| u.tokens);
+    let format = match (&c.schema, excess(c)) {
+        (Some(schema), over) => {
+            format!("yes schema_bytes={} excess={}", schema.len(), opt(over))
+        }
+        (None, _) => "no".to_owned(),
+    };
+    let stop_reason = (c.stop_reason.clone()).map(|r| display_safe(&String::from(r)));
+    format!(
+        "call {n} {} {} a{} served={} in={} out={} cache_read={} cache_write={} bytes={} \
+         format={format} stop={} reserved={} cost={}",
+        step.role,
+        step.name,
+        c.messages.div_ceil(2),
+        opt(c.served_model.as_deref().map(model_name)),
+        opt(u.map(|u| u.input_tokens)),
+        opt(u.map(|u| u.output_tokens)),
+        opt(u.map(|u| u.cache_read_tokens())),
+        opt(u.map(|u| u.cache_write_tokens())),
+        opt(c.request_bytes),
+        opt(stop_reason),
+        opt(c.reservation),
+        opt(c.cost),
+    )
+}
+
+/// The report (format in the module docs).
+pub(crate) fn report(
+    cap: MicroUsd,
+    steps: &[Step],
+    log: &[CallRecord],
+    guard: Result<&Option<arc_llm::RunReport>, &String>,
+    plumbing: &[String],
+    passed: bool,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "live-lite report (D62): model {MODEL}, cap {cap}");
+    for step in steps {
+        for i in step.calls.clone() {
+            if let Some(c) = log.get(i) {
+                let _ = writeln!(out, "{}", call_line(i + 1, step, c));
+            }
+        }
+    }
+    let mut total = Sums::default();
+    for role in [Role::Source, Role::Builder, Role::Judge, Role::Target] {
+        let mut sums = Sums::default();
+        for c in log.iter().filter(|c| c.role == role) {
+            sums.add(c);
+        }
+        let _ = writeln!(out, "role {role} {sums}");
+    }
+    for c in log {
+        total.add(c);
+    }
+    let _ = writeln!(out, "total {total}");
+    let _ = writeln!(out, "guard:");
+    let _ = match guard {
+        Ok(Some(r)) => writeln!(out, "{r}"),
+        Ok(None) => writeln!(out, "(free client: no guard)"),
+        Err(e) => writeln!(out, "(report failed: {e})"),
+    };
+    let n = PriceTable::bundled().map_or(0, |p| p.structured_output_tokens());
+    let excesses: Vec<(usize, i128)> = (log.iter().enumerate())
+        .filter_map(|(i, c)| Some((i + 1, excess(c)?)))
+        .collect();
+    let max = excesses.iter().max_by_key(|(_, e)| *e);
+    let over: Vec<String> = (excesses.iter())
+        .filter(|(_, e)| *e > i128::from(n))
+        .map(|(i, _)| i.to_string())
+        .collect();
+    let _ = writeln!(
+        out,
+        "calibration: structured_output_tokens={n} max_excess={} over_n={}",
+        max.map_or_else(|| "-".to_owned(), |(i, e)| format!("{e} (call {i})")),
+        if over.is_empty() {
+            "none".to_owned()
+        } else {
+            over.join(",")
+        },
+    );
+    let cal = |name: &str| {
+        let step = steps.iter().find(|s| s.name == name)?;
+        log.get(step.calls.clone().next()?)
+    };
+    for schema in ["phase 1", "phase 2", "phase 3", "phase 4", "J", "T"] {
+        let with = cal(&format!("cal {schema} with"));
+        let without = cal(&format!("cal {schema} without"));
+        let (p_with, p_without) = (
+            with.and_then(prompt_tokens),
+            without.and_then(prompt_tokens),
+        );
+        let diff = p_with
+            .zip(p_without)
+            .map(|(a, b)| i128::from(a) - i128::from(b));
+        let bytes = with.and_then(|c| c.schema.as_ref()).map(String::len);
+        let _ = writeln!(
+            out,
+            "calibration pair {schema} schema_bytes={} with={} without={} diff={}",
+            opt(bytes),
+            opt(p_with),
+            opt(p_without),
+            opt(diff),
+        );
+    }
+    let _ = writeln!(
+        out,
+        "calibration note: measured on {MODEL} only; N also applies to claude-opus-5-5, whose \
+         injected prompt and tokenizer may differ (checked at Q6)"
+    );
+    for s in steps {
+        let _ = writeln!(out, "outcome {} {}: {}", s.role, s.name, s.outcome);
+    }
+    let _ = writeln!(
+        out,
+        "plumbing: {}",
+        if plumbing.is_empty() {
+            "ok".to_owned()
+        } else {
+            plumbing.join("; ")
+        }
+    );
+    let failed: Vec<String> = (steps.iter())
+        .filter(|s| s.outcome != Outcome::Pass)
+        .map(|s| format!("{} {}: {}", s.role, s.name, s.outcome))
+        .collect();
+    let _ = if passed {
+        writeln!(out, "result: PASS")
+    } else if failed.is_empty() {
+        writeln!(out, "result: FAIL (plumbing)")
+    } else {
+        writeln!(out, "result: FAIL ({})", failed.join("; "))
+    };
+    out
+}

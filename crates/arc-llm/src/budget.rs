@@ -592,7 +592,6 @@ impl Reservation {
     }
 
     /// The held maximum cost.
-    #[cfg(test)]
     pub(crate) fn estimate(&self) -> MicroUsd {
         self.estimate
     }

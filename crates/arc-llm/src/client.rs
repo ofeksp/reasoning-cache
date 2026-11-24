@@ -39,6 +39,7 @@ use secrecy::{ExposeSecret, SecretString};
 
 use crate::Role;
 use crate::budget::{BudgetError, BudgetGuard, RunReport};
+use crate::call_log::CallRecord;
 use crate::config::{ConfigError, RoleConfigs, check_structured_models};
 use crate::fake::FakeTransport;
 use crate::http::{API_KEY_ENV, BASE_URL_ENV, HttpTransport, TIMEOUT_ENV};
@@ -388,6 +389,8 @@ pub struct LlmClient {
     latch: Arc<Latch>,
     /// Live clients: keeps the API key out of errors and the ledger (D50 d).
     redactor: Option<Arc<Redactor>>,
+    /// The per-call observations, when on ([`Self::with_call_log`], D62).
+    call_log: Option<Arc<Mutex<Vec<CallRecord>>>>,
     #[cfg(test)]
     fail_next_blocking: AtomicBool,
     /// Test hook: guard work panics after it ran (read when the task runs).
@@ -427,6 +430,7 @@ impl LlmClient {
             probe_timer: true,
             latch,
             redactor: None,
+            call_log: None,
             #[cfg(test)]
             fail_next_blocking: AtomicBool::new(false),
             #[cfg(test)]
@@ -576,6 +580,22 @@ impl LlmClient {
         self.fail_next_blocking.store(true, Ordering::SeqCst);
     }
 
+    /// Keep a [`CallRecord`] of every [`Self::complete`] that reaches an outcome, read with
+    /// [`Self::call_log`] (D62, `live-lite`'s per-call report). It only observes: the calls
+    /// take the same path, guard included.
+    #[must_use]
+    pub fn with_call_log(mut self) -> Self {
+        self.call_log = Some(Arc::default());
+        self
+    }
+
+    /// The calls recorded so far, in order; empty unless [`Self::with_call_log`] is on.
+    pub fn call_log(&self) -> Vec<CallRecord> {
+        self.call_log.as_ref().map_or_else(Vec::new, |log| {
+            log.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        })
+    }
+
     /// Per-role request settings; build requests with [`crate::RoleConfig::request`].
     pub fn roles(&self) -> &RoleConfigs {
         &self.roles
@@ -632,7 +652,16 @@ impl LlmClient {
         role: Role,
         req: MessagesRequest,
     ) -> Result<MessagesResponse, LlmError> {
-        let out = self.complete_unredacted(role, req).await;
+        let mut record = self.call_log.as_ref().map(|_| CallRecord::of(role, &req));
+        let out = self.complete_unredacted(role, req, record.as_mut()).await;
+        if let (Some(log), Some(mut record)) = (&self.call_log, record) {
+            if let (Some(r), Some(model)) = (&self.redactor, record.served_model.as_mut()) {
+                r.text(model);
+            }
+            log.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(record);
+        }
         out.map_err(|mut e| {
             if let Some(r) = &self.redactor {
                 r.llm(&mut e);
@@ -645,6 +674,7 @@ impl LlmClient {
         &self,
         role: Role,
         req: MessagesRequest,
+        mut record: Option<&mut CallRecord>,
     ) -> Result<MessagesResponse, LlmError> {
         if tokio::runtime::Handle::try_current().is_err() {
             return Err(SetupError::NoRuntime.into());
@@ -669,7 +699,11 @@ impl LlmClient {
                     Err(Attempt::Failed(e)) => return Err(e.into()),
                     Err(Attempt::Stopped(reason)) => return Err(LlmError::RunStopped { reason }),
                 };
-                return refusal_check(wire::decode_response(&raw)?, CallCost::default());
+                if let Some(rec) = record {
+                    observe(rec, &raw);
+                }
+                let resp = wire::decode_response(&raw)?;
+                return refusal_check(resp, CallCost::default());
             }
         };
         let req = Arc::new(req);
@@ -678,14 +712,31 @@ impl LlmClient {
         let reservation = self
             .guard_work(move || Ok(guard.reserve(role, &to_price)?.redacting(key)))
             .await?;
+        if let Some(rec) = record.as_deref_mut() {
+            rec.reservation = Some(reservation.estimate());
+        }
         // Only unbilled outcomes are retried, so every attempt before the last one was
         // unbilled and the last outcome alone decides: an unbilled failure, or a stop seen
         // before an attempt, releases; anything else stays open at its estimate (D18).
         let err = match self.send(Arc::clone(transport), req).await {
             Ok(raw) => {
-                let (resp, cost) = self
+                if let Some(rec) = record.as_deref_mut() {
+                    observe(rec, &raw);
+                }
+                let settled = self
                     .guard_work(move || reservation.settle_reply(&raw))
-                    .await?;
+                    .await;
+                if let Some(rec) = record {
+                    rec.cost = match &settled {
+                        Ok((_, cost)) => Some(cost.total()),
+                        Err(LlmError::Budget(
+                            BudgetError::EstimateExceeded { cost, .. }
+                            | BudgetError::Flagged { cost, .. },
+                        )) => Some(*cost),
+                        Err(_) => None,
+                    };
+                }
+                let (resp, cost) = settled?;
                 return refusal_check(resp, cost);
             }
             Err(Attempt::Failed(e)) if !e.is_definitely_unbilled() => return Err(e.into()),
@@ -814,6 +865,21 @@ impl LlmClient {
         }
         let report = report.ok().flatten().map(Box::new);
         Err(LlmError::Record { errors, report })
+    }
+}
+
+/// The reply half of `rec` from a 2xx body: the decoded reply, or (undecodable) its model and
+/// usage alone.
+fn observe(rec: &mut CallRecord, raw: &RawReply) {
+    rec.replied = true;
+    match wire::decode_response(raw) {
+        Ok(resp) => rec.reply(&resp),
+        Err(_) => {
+            if let Some(served) = wire::usage_from_body(&raw.body) {
+                rec.served_model = Some(served.model);
+                rec.usage = Some(served.usage);
+            }
+        }
     }
 }
 

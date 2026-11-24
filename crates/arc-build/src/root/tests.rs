@@ -1296,4 +1296,5 @@ async fn a_narration_only_difference_is_judged_in_stage2() {
     assert_ne!(stage1["narration"], stage2["narration"]);
 }
 
+mod entry;
 mod pure_tests;

@@ -14,6 +14,8 @@ reviewer. A session becomes the manager only through `/manager` (`.claude/skills
   - `scripts/gate docs`: secret scan only; CI runs it instead of `full` for PRs that touch only
     `docs/**`, `**/*.md` or `.claude/agents/**` (saves Actions minutes)
   - `scripts/gate live`: real API, costs money. **Never run unless the user asked in this session.**
+  - `scripts/gate live lite`: one short real call per role on Haiku, cap $0.25 (D62); not cumulative.
+    Only the user, by hand, with `ARC_LIVE=1`; agents never run it (the `gate live` deny covers it).
 - Format: `cargo fmt --all` · Build: `cargo build --workspace --locked`
 
 A change is done only when `scripts/gate test` passes. Never bypass hooks (`--no-verify`).

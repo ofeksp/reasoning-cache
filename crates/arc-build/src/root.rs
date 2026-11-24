@@ -293,7 +293,7 @@ impl Builder {
             .collect();
         for round in 0..self.config().extraction_round_trips {
             let stage = RootStage::Extraction { round };
-            let extracted = match self.extract(query, &specs, round).await? {
+            let extracted = match self.extract_parameters(query, &specs, round).await? {
                 Ok(values) => values,
                 Err(problems) => {
                     return failed(stage, RootFailReason::ExtractionInvalid { problems }, None);
@@ -363,9 +363,15 @@ impl Builder {
         }
     }
 
-    /// One Stage 2 extraction by T (D44 e, f): `Ok(Err(problems))` when T's reply stayed
-    /// invalid after its retries (the round fails).
-    async fn extract(
+    /// One root-validation Stage 2 extraction by T (§2.2.1 end of Phase 5, §2.2.2 IS2; D44
+    /// e, f): T extracts `specs`' values from the raw `query` in round `round`, positionally,
+    /// through the builder's client and build budget, with Stage 2's checks and re-asks. It is
+    /// the very call [`Self::validate_root`] makes per round, so for the same inputs and round
+    /// the requests are byte-identical. `Ok(Err(problems))` when T's reply stayed invalid after
+    /// its retries (the round fails); a build-budget refusal is [`RootError::CostCap`], any
+    /// other T failure [`RootError::Model`]. Public for the `live-lite` gate (D62), which runs
+    /// one extraction with no compiled root; a build uses [`Self::validate_root`].
+    pub async fn extract_parameters(
         &self,
         query: &str,
         specs: &[ParameterSpec],
