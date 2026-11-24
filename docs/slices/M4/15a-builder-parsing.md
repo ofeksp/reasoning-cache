@@ -42,9 +42,14 @@ tree-shaped data.
   fenced form. Today the last member silently wins (`{"pass":false,"pass":true,"critiques":[]}`
   is read as a pass).
 - [ ] The problem names the repeated name, quoted the way other problems quote model text
-  (`validate::quote`: escaped, bounded), and says it is a duplicate. Two names that are equal
-  only after JSON unescaping (`"pass"` and `"pass"`) are duplicates.
-- [ ] This happens before typed deserialisation and before the positional check, for every role
+  (`validate::quote`: escaped, bounded), and says it is a duplicate. One problem is reported:
+  the first repeated name in document order. Two names that are equal
+  only after JSON unescaping (`"pass"` and `"p\u0061ss"`) are duplicates.
+- [ ] Order of checks: D37's extraction rules first (no JSON, syntax error, trailing data, second
+  block, non-object), so a reply that breaks one of them gets that problem as today, even if it
+  also has a duplicate; then the duplicate check on the extracted object; then the positional
+  check; then typed deserialisation. So the duplicate check happens before typed
+  deserialisation and before the positional check, for every role
   that uses the shared re-ask loop (B in Phases 1–5, J, T), so no typed artifact is ever built
   from a reply with duplicates.
 - [ ] Everything D37 rejected before is still rejected with the same problem text (syntax error,
@@ -56,31 +61,38 @@ tree-shaped data.
   identical for every re-ask of every phase and role (no problem, count, phase or model text in
   it), and the problem list as a JSON value inside the same `<untrusted-data>` …
   `</untrusted-data>` section and with the same escaping as D37's first user message (every `<`
-  written as `<`), so a problem quoting model text can never close the section or read as
+  written as `\u003c`), so a problem quoting model text can never close the section or read as
   host instructions.
 - [ ] The fixed text tells the model that the data section lists the problems with its previous
   reply and that it must reply again with one corrected JSON object only.
 - [ ] The echoed assistant turn is unchanged (B's reply, all content blocks, or the
   `(empty reply)` placeholder).
+- [ ] The data section of the re-ask holds one JSON object with exactly one member,
+  `"problems"`: an array of strings, in order.
 - [ ] The problem list in the re-ask is the same list as in `PhaseError::Invalid` after the last
   attempt (at most `MAX_PROBLEMS` (20) problems plus the line counting the rest), and it is
   bounded: the problem list as sent (its JSON text after the `<` escape) is at most
   `max_reply_bytes` bytes, for every problem text (quotes, backslashes, control characters, `<`,
-  multibyte), counted including the line counting the rest.
+  multibyte), counted including the line counting the rest. (As today, a single problem longer
+  than the room left is dropped and counted rather than cut; at the 1 KiB minimum the counting
+  line always fits.)
 
 **D. Minimum reply cap (C15).**
 - [ ] `BuilderConfig::validate` refuses `max_reply_bytes` below 1 KiB (1024) with a config error
   that names the field and the minimum, so the guarantee in C (the list fits the cap) holds for
   every accepted config. The default (128 KiB) and the other caps are unchanged.
 
-**E. Linear template scan (C14).**
-- [ ] Phase 3's template check takes time linear in the template's length: a template of
-  4 MiB made only of `}}` (or only of `{{`, or alternating) is checked well within a second in a
-  release build and within a few seconds in a debug build (today `}}` × 65,536 takes 636 ms in
-  release, quadratic).
-- [ ] A template with stray `}}` gets the stray-`}}` problem once, however many there are. All
-  other template problems and their texts are unchanged (missing slot, out-of-range slot,
-  leading zero, unclosed or stray `{{`), with the same results on every existing template test.
+**E. Linear template scan with bounded problems (C14).**
+- [ ] Phase 3's template check takes time linear in the template's length for every template:
+  4 MiB made only of `}}`, only of `{{`, of `{{}}` repeated, or of `{{99}}` repeated is checked
+  within a few seconds in a debug build (today `}}` × 65,536 takes 636 ms in release, and both
+  the `}}`-only and the `{{`-only cases rescan the remainder on every step, quadratic).
+- [ ] The memory it uses for problems is bounded: a template with stray `}}` gets the
+  stray-`}}` problem once, however many there are; and the template check records at most
+  `MAX_PROBLEMS` (20) problems, followed by one line that counts the further template problems
+  exactly (wording the implementer's, the count required). The texts of the problems it does
+  record are unchanged (missing slot, out-of-range slot, leading zero, unclosed or stray `{{`),
+  with the same results on every existing template test.
 
 **F. Records.**
 - [ ] `docs/ARCHITECTURE.md`: D57 (a)–(e) record the choices above (status `proposed (M4/15a)`);
@@ -92,11 +104,14 @@ tree-shaped data.
 
 ## Bounds
 - Duplicate detection memory and time: bounded by `max_reply_bytes` (the reply is refused
-  before parsing when larger, D37) and the nesting limit; tested by a reply of the maximum size
-  made of many small objects, which is parsed (no stack overflow) and refused or accepted.
+  before parsing when larger, D37) and the nesting limit; tested by a reply near the default
+  cap made of many small objects and nested to the limit: with one duplicate at the end it is
+  refused naming that duplicate, without it it passes the duplicate check (no stack overflow
+  either way).
 - The re-ask problem list: bounded by `MAX_PROBLEMS` and `max_reply_bytes` as sent (C); tested
   by problem lists made of escape-heavy text at the minimum cap (1 KiB) and at the default.
-- Template scan: linear in the template, which is bounded by `max_reply_bytes`; tested by E.
+- Template scan: linear in the template, which is bounded by `max_reply_bytes`; problems
+  recorded capped at `MAX_PROBLEMS` plus one counting line; tested by E.
 
 ## Validation rules for model output
 All in the shared re-ask loop (`phases.rs`), applied to B, J and T replies:
@@ -108,7 +123,8 @@ All in the shared re-ask loop (`phases.rs`), applied to B, J and T replies:
 - Re-ask: the problem list (model text included) goes only into the escaped data section; the
   instruction text is a constant.
 - `max_reply_bytes` ≥ 1024 (config, not model output; listed because it bounds the re-ask list).
-- Template: stray `}}` reported once; scan linear.
+- Template: stray `}}` reported once; at most 20 template problems plus an exact count of the
+  rest; scan linear.
 
 ## Tests to add first
 Binding tests are mutation-confirmed (`scripts/mutants`, or a hand-made mutant noted in the PR).
@@ -122,7 +138,7 @@ Binding tests are mutation-confirmed (`scripts/mutants`, or a hand-made mutant n
 - `phases::tests::duplicate_member_is_refused_bare_and_fenced`: `{"pass":false,"pass":true,
   "critiques":[]}` bare and fenced is refused with the duplicate problem naming `pass`; so are a
   duplicate in a nested object, in T's free `parameters` object, in a parameter `value`, in
-  `test_inputs`, and the escaped-equal pair `"pass"`/`"pass"`.
+  `test_inputs`, and the escaped-equal pair `"pass"`/`"p\u0061ss"`.
 - `judge::tests::duplicate_pass_member_is_reasked_not_passed`: a J reply with duplicate `pass`
   members is re-asked, and if J repeats it until the retries run out the judge errors (never a
   pass).
@@ -139,9 +155,18 @@ Binding tests are mutation-confirmed (`scripts/mutants`, or a hand-made mutant n
   most the cap and the counting line is present when something was cut.
 - `config::tests::max_reply_bytes_below_one_kib_is_refused`: 1023 refused naming the field,
   1024 accepted.
-- `validate::tests::stray_close_braces_are_reported_once_in_linear_time`: 4 MiB of `}}` gives
-  exactly one stray problem and finishes within a generous time bound (a few seconds in debug;
-  a quadratic scan takes far longer); the same for 4 MiB of `{{` and of `{{}}`.
+- Existing tests that set `max_reply_bytes` below 1 KiB (values 8, 64 and 700 in the phase,
+  implement and root tests; the zero case in `config.rs`'s table) are moved to caps ≥ 1024 with
+  inputs scaled so they still test what they tested (the zero case becomes a below-minimum
+  case).
+- `validate::tests::template_scan_is_linear_and_its_problems_bounded`: 4 MiB of `}}` gives
+  exactly one stray problem; 4 MiB of `{{`, of `{{}}` and of `{{99}}` give at most 20 problems
+  plus a counting line with the exact remainder. Each case runs on a helper thread and the test
+  fails (does not hang) if it has not finished within a generous bound (e.g. 10 s,
+  `recv_timeout`); a quadratic scan takes minutes.
+- `phases::tests::duplicate_check_is_bounded`: the Bounds case above.
+- `phases::tests::extraction_errors_win_over_duplicates`: a reply with a duplicate and trailing
+  text, and one with a duplicate and a second block, get the extraction problem.
 
 ## Platform-specific tests
 none.
@@ -159,9 +184,20 @@ n/a (not a one-way door). Choices the triage left open, recorded in D57:
   anywhere, and T's `parameters` keys are descriptions where a duplicate would silently drop a
   value).
 - C15 minimum: 1 KiB rather than the 48-byte `MORE_LINE_BYTES` floor (no useful artifact fits
-  in less, and it leaves room for at least one real problem next to the counting line).
+  in less, and the counting line always fits; a single huge problem is still dropped and
+  counted, as today).
+- C14: cap the template problems at the scan (20 plus a count) rather than only deduplicating
+  stray `}}`, so no template makes the check collect millions of strings.
 - C1 bound measured as sent (escaped) rather than as listed, since the list is now sent inside
   the escaped section.
 
 ## Spec review
-Pending.
+`reviewer-spec` on `792693f8c87cf1e1607869b98fc97abd43be8e32`
+(https://github.com/ofeksp/reasoning-cache/pull/134#issuecomment-7125207643): 0 blockers,
+1 major, 6 minors, all fixed in the next commit. Major: `{{`-only templates were a second
+quadratic path and the template problems were unbounded (E now caps them at 20 plus an exact
+count and requires linear time for every template). Minors: lost `\u` escapes restored; the
+re-ask data shape named (`{"problems": [...]}`); the 1 KiB claim corrected (a single huge
+problem is dropped and counted); check order and "first duplicate" stated; timing test fails
+on a helper-thread timeout instead of hanging, the duplicate bound test has outcomes; existing
+tests with caps below 1 KiB listed.
