@@ -34,6 +34,9 @@ pub(super) struct TextTokenizer {
     start: Vec<i64>,
     end: Vec<i64>,
     pad: i64,
+    /// One more than the largest token id the tokenizer can produce (model vocabulary, added
+    /// tokens, template and pad ids); the embedding table must have at least this many rows.
+    id_bound: usize,
     /// Maximum tokens per text, specials included.
     max_tokens: usize,
 }
@@ -46,6 +49,8 @@ impl TextTokenizer {
         let (start, end) = template(value.get("post_processor").unwrap_or(&Value::Null))
             .map_err(EmbedError::backend)?;
         let pad = pad_id(&value).map_err(EmbedError::backend)?;
+        let id_bound = id_bound(&value, start.iter().chain(&end).chain([&pad]))
+            .map_err(EmbedError::backend)?;
         if max_tokens <= start.len() + end.len() {
             return Err(EmbedError::backend(format!(
                 "max_tokens {max_tokens} leaves no room for text"
@@ -60,8 +65,14 @@ impl TextTokenizer {
             start,
             end,
             pad,
+            id_bound,
             max_tokens,
         })
+    }
+
+    /// One more than the largest token id this tokenizer can produce.
+    pub(super) fn id_bound(&self) -> usize {
+        self.id_bound
     }
 
     /// [`TextTokenizer::encode`] then [`TextTokenizer::pad`] (tests only).
@@ -192,6 +203,46 @@ fn template_processing(post: &Value) -> Result<(Vec<i64>, Vec<i64>), String> {
     } else {
         Err("single template has no sequence".into())
     }
+}
+
+/// One more than the largest id in the model vocabulary (a `{piece: id}` map, or a list whose
+/// index is the id), the added tokens and `extra` (template and pad ids). Negative ids are an
+/// error.
+fn id_bound<'a>(tokenizer: &Value, extra: impl Iterator<Item = &'a i64>) -> Result<usize, String> {
+    let bad = || "tokenizer has a negative or oversized token id".to_owned();
+    let mut bound = match tokenizer.pointer("/model/vocab") {
+        Some(Value::Object(map)) => {
+            let mut max = 0_usize;
+            for id in map.values() {
+                let id = id
+                    .as_u64()
+                    .and_then(|i| usize::try_from(i).ok())
+                    .ok_or_else(bad)?;
+                max = max.max(id.saturating_add(1));
+            }
+            max
+        }
+        Some(Value::Array(list)) => list.len(),
+        _ => return Err("tokenizer.json has no model vocabulary".to_owned()),
+    };
+    for token in tokenizer
+        .get("added_tokens")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let id = token
+            .get("id")
+            .and_then(Value::as_u64)
+            .and_then(|i| usize::try_from(i).ok())
+            .ok_or_else(bad)?;
+        bound = bound.max(id.saturating_add(1));
+    }
+    for &id in extra {
+        let id = usize::try_from(id).map_err(|_| bad())?;
+        bound = bound.max(id.saturating_add(1));
+    }
+    Ok(bound)
 }
 
 /// The pad id: `padding.pad_id` if set, else the added token `<pad>`.

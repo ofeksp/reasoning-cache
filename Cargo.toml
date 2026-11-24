@@ -21,11 +21,13 @@ arc-core = { path = "crates/arc-core" }
 arc-embed = { path = "crates/arc-embed" }
 arc-host = { path = "crates/arc-host" }
 arc-llm = { path = "crates/arc-llm" }
-# ONNX Runtime bindings. Only prereleases of 2.x exist. `load-dynamic`: nothing is
-# downloaded or linked at build time; the runtime dylib is loaded at run time (D3 notes).
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-22"] }
-# Safe `getuid` / `geteuid` and `O_NOFOLLOW`: ONNX Runtime dylib and budget ledger ownership
-# checks (Unix only).
+# EmbeddingGemma v1 on the CPU (D33, D59): tensors and the few nn ops (RoPE, softmax) the
+# encoder needs. No default features: no CUDA, Metal, MKL or Accelerate. Safetensors are read
+# only from in-memory bytes (`candle_core::safetensors::load_buffer`), never mmap.
+candle-core = { version = "=0.11.1", default-features = false }
+candle-nn = { version = "=0.11.1", default-features = false }
+# Safe `getuid` / `geteuid`, `O_NOFOLLOW` and `O_NONBLOCK`: budget ledger ownership checks and the
+# model-file opens of `arc-embed` (Unix only).
 rustix = { version = "1.1", default-features = false, features = ["fs", "param", "process", "std"] }
 dirs = "7.0.0"
 # OS randomness for the cache store's per-user MAC key (D45). Already in the tree.
@@ -65,7 +67,7 @@ backon = { version = "1.6.0", default-features = false, features = ["std"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
 tokio = { version = "1.54.1", default-features = false }
 # URL host parsing (already in the tree via reqwest), for the loopback check.
-url = "2.5.8"
+url = "2.5.9"
 # Local mock HTTP server for transport tests (dev only, binds 127.0.0.1).
 wiremock = "0.6.5"
 kitoken = { version = "0.11.1", default-features = false, features = ["std", "convert-tokenizers", "normalization", "regex-unicode"] }

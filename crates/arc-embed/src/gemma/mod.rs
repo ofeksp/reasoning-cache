@@ -1,45 +1,66 @@
-//! EmbeddingGemma 2 backend for [`Embedder`], running in-process on CPU via ONNX
-//! Runtime (paper §2.2.2 and §3.4: EmbeddingGemma, 768-d; decisions D3, D10, D21).
+//! EmbeddingGemma v1 (`google/embeddinggemma-300m`) backend for [`Embedder`], running
+//! in-process on the CPU with candle (paper §3.4: EmbeddingGemma, 768-d, used by §2.1 `load`
+//! and §2.2.2 IS1; decisions D10, D21, D33, D59).
 //!
-//! **Disabled (D49):** [`GemmaEmbedder::from_dir`] always fails with
-//! [`EmbedError::BackendDisabled`] until the candle backend (D33) replaces this one, so
-//! no ONNX model is ever loaded (the loader lacks the D3 external-data gate). The
-//! crate-private loader, checksum, tokenizer and pooling code below stays compiled and
-//! tested for the candle backend to reuse.
-//!
-//! The library never downloads anything: `scripts/fetch-model.sh` puts the ONNX export
-//! and `tokenizer.json` under `models/`, and the private loader reads every file once,
-//! checks it against a pinned SHA-256, and loads from those same bytes. ONNX Runtime
-//! would be loaded at run time (`ort`'s `load-dynamic`) from an absolute,
-//! permission-checked path (see `load`), so nothing is fetched at build time either.
+//! The library never downloads anything: `scripts/fetch-model.sh` puts the eight pinned model
+//! files under `models/`, and [`GemmaEmbedder::from_dir`] reads each of them once, checks it
+//! against its pinned SHA-256 and refuses anything else in the directory before parsing a byte
+//! (see `load`). The network is a bidirectional Gemma 3 encoder with masked mean pooling and
+//! the two Dense layers of the model card's sentence-transformers pipeline (see `model`).
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-
-use ort::session::Session;
-use ort::value::Tensor;
+use std::path::Path;
+use std::sync::Arc;
 
 use crate::embedder::{EmbedError, Embedder, Embedding};
 
 mod load;
+mod model;
+#[cfg(test)]
+mod real_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tiny;
 mod tokenize;
 
+pub use load::CHECKSUM_FILE_MAX_BYTES;
 use load::backend_err;
+use model::{Model, ModelBytes, candle_err};
 use tokenize::{TextTokenizer, Tokens};
 
-/// ONNX graph file inside the model directory.
-pub const MODEL_FILE: &str = "model.onnx";
-/// External weights of the ONNX graph, if the export has them. Like every other
-/// file in the model directory, it must be pinned.
-pub const MODEL_DATA_FILE: &str = "model.onnx_data";
-/// Hugging Face tokenizer file inside the model directory.
+/// The encoder's `config.json` (repo `config.json`).
+pub const CONFIG_FILE: &str = "config.json";
+/// The encoder's weights (repo `model.safetensors`).
+pub const WEIGHTS_FILE: &str = "model.safetensors";
+/// Hugging Face tokenizer (repo `tokenizer.json`).
 pub const TOKENIZER_FILE: &str = "tokenizer.json";
+/// Pooling config (repo `1_Pooling/config.json`).
+pub const POOLING_FILE: &str = "pooling.json";
+/// First Dense layer's config (repo `2_Dense/config.json`).
+pub const DENSE1_CONFIG_FILE: &str = "dense1.json";
+/// First Dense layer's weights (repo `2_Dense/model.safetensors`).
+pub const DENSE1_WEIGHTS_FILE: &str = "dense1.safetensors";
+/// Second Dense layer's config (repo `3_Dense/config.json`).
+pub const DENSE2_CONFIG_FILE: &str = "dense2.json";
+/// Second Dense layer's weights (repo `3_Dense/model.safetensors`).
+pub const DENSE2_WEIGHTS_FILE: &str = "dense2.safetensors";
 
-/// Matryoshka dimensions EmbeddingGemma 2 is trained for (model card; D3 notes).
+/// Every file the backend reads: the whole flat model directory (`*.part` aside). Each must be
+/// pinned (D59).
+pub const MODEL_FILES: [&str; 8] = [
+    CONFIG_FILE,
+    WEIGHTS_FILE,
+    TOKENIZER_FILE,
+    POOLING_FILE,
+    DENSE1_CONFIG_FILE,
+    DENSE1_WEIGHTS_FILE,
+    DENSE2_CONFIG_FILE,
+    DENSE2_WEIGHTS_FILE,
+];
+
+/// Matryoshka dimensions EmbeddingGemma is trained for (model card; D3 notes, D21).
 pub const MATRYOSHKA_DIMS: [usize; 4] = [768, 512, 256, 128];
 
 /// The model card's sentence-similarity prompt, the default for both purposes (D21).
@@ -55,19 +76,7 @@ pub enum EmbedPurpose {
     Document,
 }
 
-/// How the per-text vector is read from the ONNX outputs (D21).
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Pooling {
-    /// The graph already pools (and projects, like the model card's
-    /// sentence-transformers pipeline): the named output is `[batch, hidden]`.
-    ModelOutput(String),
-    /// Masked mean over the named `[batch, seq, hidden]` output. Only for exports
-    /// without the pooling head; it skips the card's projection layer.
-    Mean(String),
-}
-
-/// Configuration of a [`GemmaEmbedder`]. Defaults follow the model card (D21).
+/// Configuration of a [`GemmaEmbedder`]. Defaults follow the model card (D21, D59).
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct GemmaConfig {
@@ -83,30 +92,19 @@ pub struct GemmaConfig {
     pub document_prefix: String,
     /// Prefix used by [`Embedder::embed`]; see also [`GemmaEmbedder::with_purpose`].
     pub purpose: EmbedPurpose,
-    /// Where the vector comes from in the ONNX outputs.
-    pub pooling: Pooling,
-    /// Tokens per text, specials included; longer texts are truncated. The model
-    /// accepts 8192; the default 2048 bounds CPU time and memory.
-    pub max_tokens: usize,
+    /// Tokens per text, specials included; longer texts are truncated. `None` (default) is
+    /// the model's own maximum (`max_position_embeddings`, 2048 for v1), which is also the cap:
+    /// a larger value is an error at load.
+    pub max_tokens: Option<usize>,
     /// Most texts per [`Embedder::embed`] call; larger batches are an error.
     pub max_batch: usize,
-    /// Most padded tokens (`rows × longest row`) per ONNX run. `embed` sorts texts by
+    /// Most padded tokens (`rows × longest row`) per forward pass. `embed` sorts texts by
     /// length and splits them into sub-batches within this budget, which bounds the
-    /// activation memory. Must be at least `max_tokens`. Default 16384.
+    /// activation memory. Must be at least the effective `max_tokens`. Default 16384.
     pub max_batch_tokens: usize,
-    /// Largest model-directory file read into memory. Default 8 GiB.
+    /// Largest model-directory file read into memory. Default 2 GiB (the largest v1 file is
+    /// 1.21 GB).
     pub max_file_bytes: u64,
-    /// Absolute path of the ONNX Runtime (>= 1.22) shared library; `None` uses
-    /// `ORT_DYLIB_PATH`. It must not be group/world-writable and must be owned by the
-    /// current user or root, and every ancestor directory must be owned by them and
-    /// not writable by others unless sticky (POSIX modes only; macOS ACLs are not
-    /// checked). One runtime per process: the first load wins, and a later config
-    /// naming another library is an error.
-    pub ort_dylib: Option<PathBuf>,
-    /// Optional pinned SHA-256 of that library, checked before it is loaded.
-    pub ort_dylib_sha256: Option<String>,
-    /// Intra-op threads; `None` lets ONNX Runtime decide.
-    pub intra_threads: Option<usize>,
     /// Pinned lowercase-hex SHA-256 per file name in the model directory; set via
     /// [`GemmaConfig::with_sha256`] or [`GemmaConfig::with_checksum_file`].
     sha256: BTreeMap<String, String>,
@@ -119,14 +117,10 @@ impl Default for GemmaConfig {
             query_prefix: SIMILARITY_PREFIX.to_owned(),
             document_prefix: SIMILARITY_PREFIX.to_owned(),
             purpose: EmbedPurpose::Query,
-            pooling: Pooling::ModelOutput("sentence_embedding".to_owned()),
-            max_tokens: 2048,
+            max_tokens: None,
             max_batch: 256,
             max_batch_tokens: 16_384,
-            max_file_bytes: 8 << 30,
-            ort_dylib: None,
-            ort_dylib_sha256: None,
-            intra_threads: None,
+            max_file_bytes: 2 << 30,
             sha256: BTreeMap::new(),
         }
     }
@@ -158,21 +152,28 @@ impl GemmaConfig {
     }
 
     /// Adds pinned digests from a `sha256sum`-format file (`<hex>  <file>` per line;
-    /// blank lines and `#` comments are skipped), e.g. `config/embeddinggemma-2.sha256`.
+    /// blank lines and `#` comments are skipped), e.g. `config/embeddinggemma-300m.sha256`.
+    ///
+    /// The file is opened non-blocking, must be a regular file (checked through the handle),
+    /// and is read up to [`CHECKSUM_FILE_MAX_BYTES`] (M4/12 residual).
     ///
     /// # Errors
-    /// [`EmbedError::Backend`] if the file cannot be read or a line is malformed, as in
-    /// [`GemmaConfig::with_sha256`] (an unfilled placeholder is malformed).
+    /// [`EmbedError::ModelFile`] if the file cannot be opened or read, is not a regular file
+    /// (a FIFO is refused without blocking) or is over the cap; [`EmbedError::Backend`] if it
+    /// is not UTF-8 or a line is malformed, as in [`GemmaConfig::with_sha256`].
     pub fn with_checksum_file(mut self, path: impl AsRef<Path>) -> Result<Self, EmbedError> {
         let path = path.as_ref();
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| backend_err(format!("cannot read checksum file {}", path.display()), e))?;
+        let shown = path.display().to_string();
+        let bytes = load::read_regular(path, CHECKSUM_FILE_MAX_BYTES, true)
+            .map_err(|p| load::file_err(&shown, p))?;
+        let text = String::from_utf8(bytes)
+            .map_err(|e| backend_err(format!("checksum file {shown} is not UTF-8"), e))?;
         for (n, line) in text.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let at = |e: EmbedError| backend_err(format!("{}:{}", path.display(), n + 1), e);
+            let at = |e: EmbedError| backend_err(format!("{shown}:{}", n + 1), e);
             let (hex, file) = line
                 .split_once(char::is_whitespace)
                 .ok_or_else(|| at(EmbedError::backend("expected `<sha256>  <file>`")))?;
@@ -216,19 +217,31 @@ fn prefixed(
         .collect()
 }
 
-/// Validates the dimension and batch limits of `config`.
+/// Validates the dimension and batch limits of `config` that do not depend on the model.
 fn validated(config: GemmaConfig) -> Result<GemmaConfig, EmbedError> {
     let dim = config.dim;
     let config = config.with_dim(dim)?;
     if config.max_batch == 0 {
         return Err(EmbedError::backend("max_batch must be at least 1"));
     }
-    if config.max_batch_tokens < config.max_tokens {
+    Ok(config)
+}
+
+/// The effective `max_tokens` for a model accepting `model_max` positions: the configured
+/// value (at most `model_max`) or `model_max`; it must fit `max_batch_tokens`.
+fn resolve_max_tokens(config: &GemmaConfig, model_max: usize) -> Result<usize, EmbedError> {
+    let max_tokens = config.max_tokens.unwrap_or(model_max);
+    if max_tokens > model_max {
+        return Err(EmbedError::backend(format!(
+            "max_tokens {max_tokens} exceeds the model's maximum of {model_max} positions"
+        )));
+    }
+    if config.max_batch_tokens < max_tokens {
         return Err(EmbedError::backend(
             "max_batch_tokens must be at least max_tokens",
         ));
     }
-    Ok(config)
+    Ok(max_tokens)
 }
 
 /// Checks the batch size and tokenizes into unpadded rows; `None` for an empty batch.
@@ -307,199 +320,10 @@ fn run_planned<T>(
         .collect()
 }
 
-/// EmbeddingGemma 2 on CPU via ONNX Runtime (§3.4; D3, D21).
-///
-/// **Disabled (D49):** the backend is off until the candle backend (D33) replaces it.
-/// [`GemmaEmbedder::from_dir`] always fails, so no value of this type can be built; the
-/// type and its methods stay public so downstream code keeps compiling.
-///
-/// Cloning is cheap and shares the loaded model; [`GemmaEmbedder::with_purpose`] gives
-/// a handle that uses the other task prefix. `embed` is synchronous and locks the ONNX
-/// session, so concurrent calls run one at a time (D10).
-#[derive(Clone)]
-pub struct GemmaEmbedder {
-    config: Arc<GemmaConfig>,
-    purpose: EmbedPurpose,
-    tokenizer: Arc<TextTokenizer>,
-    session: Arc<Mutex<Session>>,
-    /// External weights handed to ONNX Runtime by reference; kept alive with it.
-    _weights: Arc<Vec<(String, Arc<[u8]>)>>,
-}
-
-impl fmt::Debug for GemmaEmbedder {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GemmaEmbedder")
-            .field("config", &self.config)
-            .field("purpose", &self.purpose)
-            .finish_non_exhaustive()
-    }
-}
-
-impl GemmaEmbedder {
-    /// **Disabled (D49):** always fails with [`EmbedError::BackendDisabled`] until the
-    /// candle backend (D33) replaces this ONNX one.
-    ///
-    /// The configuration is still validated first. The refusal comes before anything
-    /// in `dir` is opened or read and before the ONNX Runtime library is loaded or a
-    /// session created, whatever `dir` holds and whatever digests `config` pins. The
-    /// ONNX loader lacks the D3 external-data gate, so it must not load a model.
-    ///
-    /// Never downloads anything.
-    ///
-    /// # Errors
-    /// [`EmbedError::InvalidDimension`] for a bad `config.dim`, [`EmbedError::Backend`]
-    /// for inconsistent batch limits, otherwise [`EmbedError::BackendDisabled`].
-    pub fn from_dir(dir: impl AsRef<Path>, config: GemmaConfig) -> Result<Self, EmbedError> {
-        // `dir` is deliberately never touched (D49 a).
-        let _ = dir;
-        validated(config)?;
-        Err(EmbedError::BackendDisabled)
-    }
-
-    /// The loader `from_dir` ran before D49, kept for the candle backend (D33) to
-    /// reuse: every pinned file is read into memory once, checked against its SHA-256,
-    /// and loaded from those bytes; an unpinned regular file in `dir` (other than
-    /// `*.part`) is refused; then the ONNX Runtime library is loaded on first use and a
-    /// session created. No public path reaches it. Its tests exercise only the checks
-    /// that fail before ONNX Runtime is touched.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "D49: the ONNX backend is disabled; kept for the candle backend (D33)"
-        )
-    )]
-    fn load_verified(dir: impl AsRef<Path>, config: GemmaConfig) -> Result<Self, EmbedError> {
-        let config = validated(config)?;
-        let files = load::read_model_dir(dir.as_ref(), &config.sha256, config.max_file_bytes)?;
-        let tokenizer = TextTokenizer::from_json(&files.tokenizer, config.max_tokens)?;
-        let session = load::load_session(&config, &files)?;
-        Ok(Self {
-            purpose: config.purpose,
-            config: Arc::new(config),
-            tokenizer: Arc::new(tokenizer),
-            session: Arc::new(Mutex::new(session)),
-            _weights: Arc::new(files.external),
-        })
-    }
-
-    /// A handle sharing this model that embeds with `purpose`'s prefix.
-    #[must_use]
-    pub fn with_purpose(&self, purpose: EmbedPurpose) -> Self {
-        Self {
-            purpose,
-            ..self.clone()
-        }
-    }
-
-    /// The configuration this embedder was loaded with.
-    pub fn config(&self) -> &GemmaConfig {
-        &self.config
-    }
-}
-
-impl Embedder for GemmaEmbedder {
-    fn dim(&self) -> usize {
-        self.config.dim
-    }
-
-    fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
-        let Some(rows) = prepare(&self.config, &self.tokenizer, self.purpose, texts)? else {
-            return Ok(Vec::new());
-        };
-        run_planned(&rows, self.config.max_batch_tokens, |batch| {
-            self.run_batch(self.tokenizer.pad(batch))
-        })
-    }
-}
-
-impl GemmaEmbedder {
-    /// Runs one padded sub-batch through the model and pools it.
-    fn run_batch(&self, tokens: Tokens) -> Result<Vec<Embedding>, EmbedError> {
-        let Tokens {
-            ids,
-            mask,
-            batch,
-            seq,
-        } = tokens;
-        let too_big = |e| backend_err("batch too large", e);
-        let shape = [
-            i64::try_from(batch).map_err(too_big)?,
-            i64::try_from(seq).map_err(too_big)?,
-        ];
-        let ort_err = |e: ort::Error| backend_err("onnx runtime", e);
-        let ids_t = Tensor::from_array((shape, ids)).map_err(ort_err)?;
-        let mask_t = Tensor::from_array((shape, mask.clone())).map_err(ort_err)?;
-
-        let mut session = self
-            .session
-            .lock()
-            .map_err(|_| EmbedError::backend("onnx session lock poisoned"))?;
-        let outputs = session
-            .run(ort::inputs!["input_ids" => ids_t, "attention_mask" => mask_t])
-            .map_err(ort_err)?;
-        let (Pooling::ModelOutput(name) | Pooling::Mean(name)) = &self.config.pooling;
-        let value = outputs
-            .get(name)
-            .ok_or_else(|| EmbedError::backend(format!("model has no output `{name}`")))?;
-        let (out_shape, data) = value.try_extract_tensor::<f32>().map_err(ort_err)?;
-        let out = postprocess(
-            &self.config.pooling,
-            self.config.dim,
-            data,
-            out_shape,
-            &mask,
-        )?;
-        if out.len() == batch {
-            Ok(out)
-        } else {
-            Err(EmbedError::BadOutputCount {
-                expected: batch,
-                got: out.len(),
-            })
-        }
-    }
-}
-
-/// Pools the raw ONNX output per text, truncates to `dim` (Matryoshka) and
-/// L2-normalises (the model card normalises after truncating). `mask` is the
-/// `[batch, seq]` attention mask that was fed to the model.
-fn postprocess(
-    pooling: &Pooling,
-    dim: usize,
-    output: &[f32],
-    shape: &[i64],
-    mask: &[i64],
-) -> Result<Vec<Embedding>, EmbedError> {
-    let bad_shape = || EmbedError::backend(format!("unexpected output shape {shape:?}"));
-    let dims: Vec<usize> = shape
-        .iter()
-        .map(|&d| usize::try_from(d))
-        .collect::<Result<_, _>>()
-        .map_err(|_| bad_shape())?;
-    if dims.iter().product::<usize>() != output.len() {
-        return Err(bad_shape());
-    }
-    let pooled: Vec<Vec<f32>> = match (pooling, dims.as_slice()) {
-        (Pooling::ModelOutput(_), &[_, hidden]) if hidden > 0 => {
-            output.chunks_exact(hidden).map(<[f32]>::to_vec).collect()
-        }
-        (Pooling::Mean(_), &[batch, seq, hidden]) if hidden > 0 && seq > 0 => {
-            if mask.len() != batch * seq {
-                return Err(EmbedError::backend(
-                    "attention mask does not match output shape",
-                ));
-            }
-            let rows = output
-                .chunks_exact(seq * hidden)
-                .zip(mask.chunks_exact(seq));
-            rows.map(|(tokens, row_mask)| masked_mean(tokens, row_mask, hidden))
-                .collect()
-        }
-        _ => return Err(bad_shape()),
-    };
-    pooled
-        .into_iter()
+/// Truncates each projected vector to `dim` (Matryoshka) and L2-normalises it (D21: the card
+/// normalises after truncating). A NaN, infinite or zero-norm vector is an error (A9).
+fn finish(rows: Vec<Vec<f32>>, dim: usize) -> Result<Vec<Embedding>, EmbedError> {
+    rows.into_iter()
         .map(|mut v| {
             if v.len() < dim {
                 return Err(EmbedError::DimensionMismatch {
@@ -513,25 +337,164 @@ fn postprocess(
         .collect()
 }
 
-/// Mean of the `hidden`-wide token vectors in `tokens` whose mask entry is non-zero
-/// (all zeros if none is).
-fn masked_mean(tokens: &[f32], mask: &[i64], hidden: usize) -> Vec<f32> {
-    let mut sum = vec![0.0_f32; hidden];
-    let mut count = 0_usize;
-    for (token, _) in tokens
-        .chunks_exact(hidden)
-        .zip(mask)
-        .filter(|(_, m)| **m != 0)
-    {
-        for (s, x) in sum.iter_mut().zip(token) {
-            *s += x;
+/// The loaded parts shared by every handle of one load.
+#[derive(Debug)]
+struct Loaded {
+    config: GemmaConfig,
+    max_tokens: usize,
+    tokenizer: TextTokenizer,
+    model: Model,
+}
+
+/// EmbeddingGemma v1 on the CPU with candle (§3.4, used by §2.1 `load` and §2.2.2 IS1; D10,
+/// D21, D33, D59).
+///
+/// Cloning is cheap and shares the loaded weights; [`GemmaEmbedder::with_purpose`] gives a
+/// handle that uses the other task prefix. `embed` is synchronous and CPU-bound (D10); the
+/// model is immutable, so concurrent calls do not lock each other.
+#[derive(Clone)]
+pub struct GemmaEmbedder {
+    loaded: Arc<Loaded>,
+    purpose: EmbedPurpose,
+}
+
+impl fmt::Debug for GemmaEmbedder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GemmaEmbedder")
+            .field("config", &self.loaded.config)
+            .field("max_tokens", &self.loaded.max_tokens)
+            .field("purpose", &self.purpose)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GemmaEmbedder {
+    /// Loads EmbeddingGemma from `dir` (§3.4; D59).
+    ///
+    /// Before anything is parsed: every file of [`MODEL_FILES`] must be pinned in `config`,
+    /// `dir` must hold nothing but those files (and `*.part` downloads), and each file is
+    /// opened once (non-blocking, no symlink), checked to be a regular file within
+    /// `max_file_bytes` and read whole, and its SHA-256 must match the pin. The bytes that were
+    /// hashed are the bytes that get parsed. Then the configs and tensors are checked against
+    /// what the backend implements. Never downloads anything.
+    ///
+    /// # Errors
+    /// [`EmbedError::InvalidDimension`] for a bad `config.dim`; [`EmbedError::ModelFile`] for a
+    /// refused file or directory entry (naming it); [`EmbedError::UnsupportedModel`] for a
+    /// config, tensor or tokenizer the backend does not implement; [`EmbedError::Backend`] for
+    /// a bad directory path, inconsistent limits or a tokenizer that cannot be read.
+    pub fn from_dir(dir: impl AsRef<Path>, config: GemmaConfig) -> Result<Self, EmbedError> {
+        let config = validated(config)?;
+        let mut files = load::read_model_dir(dir.as_ref(), &config.sha256, config.max_file_bytes)?;
+        let (config_bytes, weights) = (files.take(CONFIG_FILE), files.take(WEIGHTS_FILE));
+        let (pooling, tokenizer) = (files.take(POOLING_FILE), files.take(TOKENIZER_FILE));
+        let model = Model::load(&ModelBytes {
+            config: &config_bytes,
+            weights: &weights,
+            pooling: &pooling,
+            dense1_config: &files.take(DENSE1_CONFIG_FILE),
+            dense1_weights: &files.take(DENSE1_WEIGHTS_FILE),
+            dense2_config: &files.take(DENSE2_CONFIG_FILE),
+            dense2_weights: &files.take(DENSE2_WEIGHTS_FILE),
+        })?;
+        drop(weights);
+        if model.out_dim() < config.dim {
+            return Err(EmbedError::UnsupportedModel {
+                file: DENSE2_CONFIG_FILE.to_owned(),
+                reason: format!(
+                    "output width {} is below the configured dim {}",
+                    model.out_dim(),
+                    config.dim
+                ),
+            });
         }
-        count += 1;
+        let max_tokens = resolve_max_tokens(&config, model.arch().max_positions)?;
+        let tokenizer = TextTokenizer::from_json(&tokenizer, max_tokens)?;
+        if tokenizer.id_bound() > model.arch().vocab {
+            return Err(EmbedError::UnsupportedModel {
+                file: TOKENIZER_FILE.to_owned(),
+                reason: format!(
+                    "token ids up to {} exceed the embedding table of {} rows",
+                    tokenizer.id_bound() - 1,
+                    model.arch().vocab
+                ),
+            });
+        }
+        Ok(Self {
+            purpose: config.purpose,
+            loaded: Arc::new(Loaded {
+                config,
+                max_tokens,
+                tokenizer,
+                model,
+            }),
+        })
     }
-    #[allow(clippy::cast_precision_loss)] // exact for counts below 2^24 tokens
-    let n = count.max(1) as f32;
-    for s in &mut sum {
-        *s /= n;
+
+    /// A handle sharing this model that embeds with `purpose`'s prefix.
+    #[must_use]
+    pub fn with_purpose(&self, purpose: EmbedPurpose) -> Self {
+        Self {
+            purpose,
+            loaded: Arc::clone(&self.loaded),
+        }
     }
-    sum
+
+    /// The configuration this embedder was loaded with.
+    pub fn config(&self) -> &GemmaConfig {
+        &self.loaded.config
+    }
+
+    /// The effective tokens-per-text limit (the configured one, or the model's maximum).
+    pub fn max_tokens(&self) -> usize {
+        self.loaded.max_tokens
+    }
+
+    /// Whether `other` shares this handle's loaded weights.
+    pub fn shares_weights_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.loaded, &other.loaded)
+    }
+
+    /// Runs one padded sub-batch through the model: projected, not yet truncated or
+    /// normalised, one vector per row.
+    fn run_batch(&self, tokens: &Tokens) -> Result<Vec<Vec<f32>>, EmbedError> {
+        let (ids, mask) = to_model_inputs(tokens)?;
+        let model = &self.loaded.model;
+        let hidden = model
+            .encode(&ids, &mask, tokens.batch, tokens.seq, None)
+            .map_err(candle_err)?;
+        model
+            .pool_and_project(&hidden, &mask, tokens.batch, tokens.seq)
+            .and_then(|t| t.to_vec2::<f32>())
+            .map_err(candle_err)
+    }
+}
+
+/// Token ids as `u32` and the mask as `0/1` bytes.
+fn to_model_inputs(tokens: &Tokens) -> Result<(Vec<u32>, Vec<u8>), EmbedError> {
+    let ids = tokens
+        .ids
+        .iter()
+        .map(|&i| u32::try_from(i))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| backend_err("token id out of range", e))?;
+    let mask = tokens.mask.iter().map(|&m| u8::from(m != 0)).collect();
+    Ok((ids, mask))
+}
+
+impl Embedder for GemmaEmbedder {
+    fn dim(&self) -> usize {
+        self.loaded.config.dim
+    }
+
+    fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
+        let loaded = &self.loaded;
+        let Some(rows) = prepare(&loaded.config, &loaded.tokenizer, self.purpose, texts)? else {
+            return Ok(Vec::new());
+        };
+        let projected = run_planned(&rows, loaded.config.max_batch_tokens, |batch| {
+            self.run_batch(&loaded.tokenizer.pad(batch))
+        })?;
+        finish(projected, loaded.config.dim)
+    }
 }

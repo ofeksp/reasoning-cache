@@ -239,6 +239,26 @@ mod tests {
         index
     }
 
+    /// IS1 hook (§2.2.2; spec M5/01 A13): `search(query, 2)` returns the two best scores, best
+    /// first, so the top-2 margin is their difference. No new API is needed.
+    #[test]
+    fn search_top2_gives_best_two_scores_and_margin() {
+        let index = angled(&[
+            ("far", 90.0),
+            ("second", 30.0),
+            ("best", 10.0),
+            ("third", 60.0),
+        ]);
+        let q = emb(&[1.0, 0.0]);
+        let hits = index.search(&q, 2).unwrap();
+        assert_eq!(keys(&hits), ["best", "second"]);
+        let (best, second) = (10.0_f32.to_radians().cos(), 30.0_f32.to_radians().cos());
+        assert!((hits[0].score - best).abs() < 1e-6, "{hits:?}");
+        assert!((hits[1].score - second).abs() < 1e-6, "{hits:?}");
+        let margin = hits[0].score - hits[1].score;
+        assert!((margin - (best - second)).abs() < 1e-6, "{margin}");
+    }
+
     #[test]
     fn search_orders_by_score_desc() {
         // Inserted in an order that is neither ascending nor descending by score.

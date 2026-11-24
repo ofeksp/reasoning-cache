@@ -7,8 +7,15 @@ all-features = true
 [advisories]
 # Every RustSec advisory (vulnerability, unmaintained, unsound, yanked) fails
 # the check. To accept one, add its ID here with a reason and a review date.
+# cargo-deny 0.22.0 changed the default unmaintained scope to workspace crates only; set it
+# explicitly so unmaintained transitive crates fail too (D33 notes, D59).
+unmaintained = "all"
 ignore = [
   # { id = "RUSTSEC-0000-0000", reason = "…, revisit YYYY-MM-DD" },
+  # paste: unmaintained compile-time proc-macro (no runtime code), pulled in by candle-core
+  # 0.11.1 through gemm and tokenizers with no feature to avoid it; allowed by D33 notes for the
+  # candle backend (M5/01, D59). Reviewed 2026-11-24, revisit 2027-05-24 or on a candle bump.
+  { id = "RUSTSEC-2024-0436", reason = "paste via candle (gemm, tokenizers): unmaintained proc-macro, allowed by D33 notes; reviewed 2026-11-24, revisit 2027-05-24" },
 ]
 
 [licenses]
