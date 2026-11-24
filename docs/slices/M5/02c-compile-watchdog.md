@@ -40,38 +40,58 @@ D55 e).
 - [ ] A2. **Deadline:** if one native compile runs longer than
   `HostConfig::max_compile_time`, the process ends (B1) at most one poll interval after the
   deadline.
-- [ ] A3. **Memory:** if the process's resident memory grows during a compile by more than
-  `HostConfig::max_compile_rss_growth` over its value when that compile started, the process ends
-  (B1) at most one poll interval after the measurement that shows it. It is measured on growth,
-  not total RSS, because the process may already hold the embedder's weights. A failed
-  measurement also ends the process (fail closed, as the D40 watchdog).
+- [ ] A3. **Memory:** while any compile runs, if the resident memory of **this process** (not
+  its process group) grows by more than `HostConfig::max_compile_rss_growth` over its value when
+  the first of the currently running compiles started, the process ends (B1) at most one poll
+  interval after the measurement that shows it. Overlapping compiles share one baseline and one
+  cap, so the bound does not multiply with the number of compiles. It is measured on growth, not
+  total RSS, because the process may already hold the embedder's weights. Growth from other work
+  during a compile counts too (conservative, fail closed). A failed measurement, or a watchdog
+  that cannot start, ends the process or refuses the compile with an error: never an unwatched
+  compile.
 - [ ] A4. A compile that finishes within both limits returns exactly what it returns today. The
   watchdog adds no error variant on the success path, and it stops when the compile returns or
   fails, so it cannot fire afterwards.
-- [ ] A5. Concurrent compiles in one process are each watched with their own deadline. The
-  memory baseline may overlap; D60 c records what that means.
+- [ ] A5. Concurrent compiles in one process are each watched with their own deadline and share
+  A3's memory cap.
+- [ ] A8. **Overshoot:** D60 c states the effective ceilings (deadline plus one interval; cap
+  plus one interval's allocation, with D40's ~2 GiB/200 ms figure), and the interval has a
+  tested floor and ceiling.
 - [ ] A6. Defaults are recorded in D60 c with a measurement: the slowest and largest compile
   you can produce within the 4 MiB generated and 16 MiB stored caps (D55 e numbers as the
   starting point). The deadline must leave room for the 16 MiB stored-component rows of D55 (e),
   or D60 c states that a stored component that slow is refused and why. A zero value is refused
   by `HostConfig` validation (`InvalidConfig`), and `None` is not offered: the limits are
   mandatory.
-- [ ] A7. **Lift A10:** a live `arc build` that passes every 02a container check is no longer
+- [ ] A7. **Lift A10 (pending the manager: see Escalated).** a live `arc build` that passes every 02a container check is no longer
   refused for D55 (e). The A10 message and its test are removed, and a test shows a live build
   with a working fake container environment reaching the client. No other refusal from 02a
   changes.
 
 **B. Ending the process.**
-- [ ] B1. "Ends the process" means: one line on stderr naming which limit, its value and the
-  measurement (elapsed time or RSS growth), with no component bytes and no paths beyond what
-  `display_safe` allows. Then the process exits with a fixed, documented, non-zero status that is
-  different from 1 (refusals), 130 (interrupt) and 101 (panic), so scripts can tell them apart. No
-  destructor-dependent cleanup is relied on: file locks are released by the exit, and an
-  interrupted store or ledger is in the same state as after a second Ctrl-C (D46, D53).
-  `arc build` documents the status in `--help`.
+- [ ] B1. "Ends the process" means: a best-effort line on stderr naming which limit, its value
+  and the measurement (elapsed time or RSS growth), with no component bytes and no paths. The
+  process then ends **within a bounded time even if stderr blocks** (a full pipe, a held stderr
+  lock), and runs no destructors, `atexit` handlers or other cleanup while the compile threads
+  still run. The exit status is fixed and documented, and differs from 1 (refusals), 130
+  (interrupt) and 101 (panic). If the mechanism is an abort, that is the signal's status, and
+  `arc build --help` names it.
+- [ ] B3. **State left behind**, verified by the implementer and recorded in D60 c:
+  - File locks are released by the kernel.
+  - Live-build containers end through 02a's C3 (the client's stdin closes), not through C4.
+  - A replayed host build's cargo process group ends under its own timeout and `RLIMIT_CPU`.
+  - The M2 ledger: say whether a paid request that was answered but not yet recorded can be
+    under-counted after an abrupt exit. If it can, say whether that is pre-existing (as after
+    `kill -9`) and give the bound.
+  - The store: an interrupted save is in the state after a second Ctrl-C (D46).
 - [ ] B2. The termination path is reached only through a crate-private seam, so tests inject a
-  recording terminator and a fake clock and RSS source (no real exit in unit tests), plus one
-  real test in a child process (A-tests).
+  recording terminator and a fake clock and RSS source (no unit test and no other test binary is
+  ended by it), plus one real test in a child process.
+
+**E. Records.**
+- [ ] E1. D60 c in `docs/ARCHITECTURE.md`. D55 (e)'s "compile deadline / memory cap: not
+  in-process" paragraph is marked resolved by D60 c for the native compile. The 02a spec's
+  Escalated item is marked decided.
 
 ## Bounds
 - The watchdog's own cost is one RSS measurement per poll interval. The macOS `ps` costs ~12 ms
@@ -95,9 +115,11 @@ Mutation-confirmed.
   - Two concurrent compiles each get their own deadline (A5).
   - A zero limit and a zero interval are refused (A6).
   - The message text and the exit status (B1).
-- A child-process test: run a real compile under a tiny deadline (or a tiny growth cap) and
-  assert the documented exit status and stderr line (A2, B1). Use a hand-made valid component
-  large enough to take more than the tiny deadline.
+- A child-process test: run a real compile under limits it is certain to exceed whatever the
+  machine's speed (e.g. a deadline far below the time of one poll on a component that takes at
+  least several polls, or a growth cap of a few KiB), and assert the documented exit status and
+  stderr line (A2, A3, B1). Also run one with stderr closed or a full pipe, to show the process
+  still ends (B1).
 - `arc-cli`: A7 (A10 gone; a live build with a working fake container environment reaches the
   client), the exit status in `--help` (B1).
 
@@ -110,9 +132,25 @@ Mutation-confirmed.
 - Changing the D55 (e) caps.
 - 02b's staging and cancellation.
 
+## Escalated to the manager
+- **A7 (lifting A10).** `docs/PLAN.md` lists C6 and D52 i(3) (slice 02b), with the container and
+  the post-M4 design review, as prerequisites of the first live B run (spec review M1). Options:
+  (1) 02c lifts A10, and 02b is accepted as fail-closed hardening that may follow (both 02b
+  issues fail closed by digest and spend nothing); (2) A10 is lifted by whichever of 02b and 02c
+  merges last; (3) a separate one-line slice lifts it after both. Lead's recommendation: (2).
+  Until decided, A7 is not implemented.
+
 ## Alternatives considered
 n/a (not a one-way door). Options (1), (3) and (4) of the 02a escalation were rejected by the
 manager on 2026-11-24 (`docs/slices/M5/02-container.md`, Escalated).
 
 ## Spec review
-(to be filled)
+`reviewer-spec` on `1b88c5dee3a7b25cfe72ca69955751523e093044`: 0 blockers, 4 majors, 6 minors
+(https://github.com/ofeksp/reasoning-cache/pull/155#issuecomment-7141915889). Changes:
+- M1: A7 is escalated.
+- M2: B1 now requires a bounded end with no cleanup while the compile runs.
+- M3: A3 measures this process, not the group, with a shared baseline and cap.
+- M4: B3 lists the state left behind.
+- Minors: test binaries are never ended (B2); a watchdog that cannot start fails closed (A3);
+  overshoot is a criterion (A8); the child-process test is speed-independent; E1 covers the
+  records.
