@@ -1229,6 +1229,9 @@ fn duplicate_member_is_refused_bare_and_fenced() {
         assert_eq!(parse(text, free).unwrap_err(), dup_problem(name), "{text}");
         assert_eq!(parse(&fenced(text), free).unwrap_err(), dup_problem(name));
     }
+    // A duplicate wins over a positional problem in the same reply (checked first).
+    let both = r#"{"operations":[1],"a":1,"a":2}"#;
+    assert_eq!(parse(both, None).unwrap_err(), dup_problem("a"));
     // The same name in different objects is no duplicate.
     let ok = r#"{"a":{"k":1},"b":{"k":1},"c":[{"k":1},{"k":2}]}"#;
     assert!(parse(ok, None).is_ok());
@@ -1477,6 +1480,9 @@ fn reask_problem_list_fits_the_cap_as_sent() {
             if out != problems {
                 let kept = out.len() - 1;
                 assert_eq!(out[..kept], problems[..kept]);
+                // The kept problems leave room for a counting line of any count.
+                let room = sent_list_len(&out[..kept]) + MORE_LINE_BYTES;
+                assert!(room <= cap, "cap {cap}, n {n}, reps {reps}: {room}");
                 assert_eq!(out[kept], format!("… and {} more problems", n - kept));
             }
         }
@@ -1498,6 +1504,13 @@ fn reask_problem_list_fits_the_cap_as_sent() {
     assert_eq!(
         summarize(over, 1024),
         vec!["… and 1 more problems".to_owned()]
+    );
+    // A first problem that fits only without the room for the frame and the counting line
+    // (its list item takes 975 bytes, the room left is 1024 - 15 - 48 = 961): dropped.
+    let near: Vec<String> = vec!["x".repeat(972), "y".repeat(2000)];
+    assert_eq!(
+        summarize(near, 1024),
+        vec!["… and 2 more problems".to_owned()]
     );
     let lt: Vec<String> = vec!["<".repeat(168)];
     assert_eq!(sent_list_len(&lt), 1025);
