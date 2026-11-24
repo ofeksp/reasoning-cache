@@ -156,6 +156,36 @@ pub(crate) mod test_util {
         }
         options.open(path)?.write_all(contents.as_ref())
     }
+
+    /// A clock stopped at one instant.
+    #[derive(Debug)]
+    pub(crate) struct Fixed(pub(crate) jiff::Timestamp);
+
+    impl crate::budget::Clock for Fixed {
+        fn now(&self) -> jiff::Timestamp {
+            self.0
+        }
+    }
+
+    /// The JSON lines of the ledger at `path`; none if it does not exist.
+    pub(crate) fn lines(path: &std::path::Path) -> Vec<serde_json::Value> {
+        match std::fs::read_to_string(path) {
+            Ok(s) => s
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// The `kind` of every ledger line at `path`.
+    pub(crate) fn kinds(path: &std::path::Path) -> Vec<String> {
+        lines(path)
+            .iter()
+            .map(|l| l["kind"].as_str().unwrap().to_owned())
+            .collect()
+    }
 }
 
 #[cfg(test)]

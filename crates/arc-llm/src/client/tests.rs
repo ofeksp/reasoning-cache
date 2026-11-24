@@ -1,12 +1,12 @@
 use super::*;
 use crate::RoleConfig;
-use crate::budget::{BudgetConfig, Cap, Clock};
+use crate::budget::{BudgetConfig, Cap};
 use crate::http::HttpTransport;
 use crate::http::tests::{dead_port, raw_server};
 use crate::pricing::{MicroUsd, PriceTable};
+use crate::test_util::{Fixed, kinds, lines};
 use crate::transport::{SendFuture, sealed};
 use crate::wire::{ContentBlock, InputBlock, Message, MessageRole};
-use jiff::Timestamp;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, VecDeque};
@@ -21,14 +21,6 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const SENTINEL: &str = "SENTINEL-KEY-do-not-leak-91c3";
 const OPUS: &str = "claude-opus-5-5";
 const HAIKU: &str = "claude-haiku-5-5";
-
-#[derive(Debug)]
-struct Fixed;
-impl Clock for Fixed {
-    fn now(&self) -> Timestamp {
-        "2026-11-20T12:00:00Z".parse().unwrap()
-    }
-}
 
 /// A temp ledger (never the real per-user one) and its path.
 fn ledger() -> (tempfile::TempDir, PathBuf) {
@@ -60,7 +52,7 @@ fn guard_with_lock(
     BudgetGuard::new(
         config,
         Arc::new(PriceTable::bundled().unwrap()),
-        Arc::new(Fixed),
+        Arc::new(Fixed("2026-11-20T12:00:00Z".parse().unwrap())),
     )
 }
 
@@ -99,24 +91,6 @@ fn ok_body(model: &str) -> Value {
         "end_turn",
         &json!({"input_tokens": 120, "output_tokens": 30}),
     )
-}
-
-fn lines(path: &Path) -> Vec<Value> {
-    match std::fs::read_to_string(path) {
-        Ok(s) => s
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
-        Err(e) => panic!("{e}"),
-    }
-}
-
-fn kinds(path: &Path) -> Vec<String> {
-    lines(path)
-        .iter()
-        .map(|l| l["kind"].as_str().unwrap().to_owned())
-        .collect()
 }
 
 /// Records every backoff instead of sleeping.
@@ -908,23 +882,96 @@ async fn redirect_not_followed() {
     assert_eq!(kinds(&path), ["reserve"], "a gateway may have billed it");
 }
 
+/// A gateway's or proxy's answer the client must not take for an API reply: a named
+/// `(status, body)` case, its body's media type and the error it becomes.
+struct NonApiReply {
+    case: &'static str,
+    status: u16,
+    body: Vec<u8>,
+    media_type: &'static str,
+    message: &'static str,
+}
+
+/// D18, D48 (A3 for the success body): each answer fails after sending: one send, no retry and
+/// no sleep, and the reservation stays open at its estimate (a gateway may have billed it).
 #[tokio::test]
-async fn gateway_error_keeps_reservation_and_is_not_retried() {
-    let tpl = ResponseTemplate::new(502).set_body_string("<html>bad gateway</html>");
-    let server = server_answering(tpl).await;
-    let (_d, path) = ledger();
-    let (client, sleeps) = live(&server.uri(), roomy(&path));
-    let err = client
-        .complete(Role::Target, req(Role::Target))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&err, LlmError::Transport(TransportError::Network { sent: true, message }) if message == "HTTP 502 with non-API body"),
-        "{err:?}"
-    );
-    assert_eq!(received(&server).await.len(), 1);
-    assert!(sleeps.lock().unwrap().is_empty());
-    assert_eq!(kinds(&path), ["reserve"]);
+async fn non_api_replies_keep_the_reservation_and_are_not_retried() {
+    const JSON: &str = "application/json";
+    const NON_API_500: &str = "HTTP 500 with non-API body";
+    let gateway_json = json!({"type": "gateway_error", "error": {"type": "x", "message": "y"}});
+    let mut invalid_utf8_error =
+        br#"{"type":"error","error":{"type":"api_error","message":""#.to_vec();
+    invalid_utf8_error.extend_from_slice(b"\xff\xfe");
+    invalid_utf8_error.extend_from_slice(br#""}}"#);
+    let cases = [
+        NonApiReply {
+            case: "an HTML gateway page",
+            status: 502,
+            body: b"<html>bad gateway</html>".to_vec(),
+            media_type: "text/plain",
+            message: "HTTP 502 with non-API body",
+        },
+        NonApiReply {
+            case: "a JSON gateway error",
+            status: 500,
+            body: gateway_json.to_string().into_bytes(),
+            media_type: JSON,
+            message: NON_API_500,
+        },
+        NonApiReply {
+            case: "an error whose error is an array",
+            status: 500,
+            body: br#"{"type":"error","error":["x","y"]}"#.to_vec(),
+            media_type: JSON,
+            message: NON_API_500,
+        },
+        NonApiReply {
+            case: "an array body",
+            status: 500,
+            body: br#"["error",{"type":"x","message":"y"},null]"#.to_vec(),
+            media_type: JSON,
+            message: NON_API_500,
+        },
+        NonApiReply {
+            case: "a success body that is not UTF-8",
+            status: 200,
+            body: crate::http::tests::non_utf8_reply().0,
+            media_type: JSON,
+            message: "HTTP 200 body is not UTF-8",
+        },
+        NonApiReply {
+            case: "an error body that is not UTF-8",
+            status: 500,
+            body: invalid_utf8_error,
+            media_type: JSON,
+            message: NON_API_500,
+        },
+    ];
+    for NonApiReply {
+        case,
+        status,
+        body,
+        media_type,
+        message: expected,
+    } in cases
+    {
+        let tpl = ResponseTemplate::new(status).set_body_raw(body, media_type);
+        let server = server_answering(tpl).await;
+        let (_d, path) = ledger();
+        let (client, sleeps) = live(&server.uri(), roomy(&path));
+        let err = client
+            .complete(Role::Target, req(Role::Target))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, LlmError::Transport(TransportError::Network { sent: true, message }) if message == expected),
+            "{case}: {err:?}"
+        );
+        assert!(!err.is_retryable(), "{case}");
+        assert_eq!(received(&server).await.len(), 1, "{case}: one send");
+        assert!(sleeps.lock().unwrap().is_empty(), "{case}: no sleep");
+        assert_eq!(kinds(&path), ["reserve"], "{case}: reservation left open");
+    }
 }
 
 #[tokio::test]
@@ -2003,26 +2050,6 @@ async fn is_retryable_matches_retry_decision() {
 }
 
 #[tokio::test]
-async fn gateway_json_error_is_a_non_api_body() {
-    let body = json!({"type": "gateway_error", "error": {"type": "x", "message": "y"}});
-    let server = server_answering(ResponseTemplate::new(500).set_body_json(body)).await;
-    let (_d, path) = ledger();
-    let (client, sleeps) = live(&server.uri(), roomy(&path));
-    let err = client
-        .complete(Role::Target, req(Role::Target))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&err, LlmError::Transport(TransportError::Network { sent: true, message }) if message == "HTTP 500 with non-API body"),
-        "{err:?}"
-    );
-    assert!(!err.is_retryable());
-    assert_eq!(received(&server).await.len(), 1, "not retried");
-    assert!(sleeps.lock().unwrap().is_empty());
-    assert_eq!(kinds(&path), ["reserve"], "reservation left open");
-}
-
-#[tokio::test]
 async fn guard_task_panic_after_drop_still_latches() {
     let (_d, path) = ledger();
     let lock = Duration::from_secs(20);
@@ -2049,77 +2076,6 @@ async fn guard_task_panic_after_drop_still_latches() {
             .unwrap_err(),
     );
     assert_eq!(t.calls.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn array_shaped_error_bodies_are_non_api() {
-    for body in [
-        r#"{"type":"error","error":["x","y"]}"#,
-        r#"["error",{"type":"x","message":"y"},null]"#,
-    ] {
-        let tpl = ResponseTemplate::new(500).set_body_raw(body, "application/json");
-        let server = server_answering(tpl).await;
-        let (_d, path) = ledger();
-        let (client, _) = live(&server.uri(), roomy(&path));
-        let err = client
-            .complete(Role::Target, req(Role::Target))
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(
-                &err,
-                LlmError::Transport(TransportError::Network { sent: true, .. })
-            ),
-            "{body}: {err:?}"
-        );
-        assert_eq!(received(&server).await.len(), 1, "{body}");
-        assert_eq!(kinds(&path), ["reserve"], "{body}: reservation left open");
-    }
-}
-
-/// A3 regression: a 200 whose body is valid JSON except one invalid UTF-8 byte inside a
-/// text string is not a reply. It fails after sending: one send, no retry, and the
-/// reservation stays open at its estimate (D18, D48).
-#[tokio::test]
-async fn non_utf8_success_body_is_held_open_and_not_retried() {
-    let (bad, _) = crate::http::tests::non_utf8_reply();
-    let tpl = ResponseTemplate::new(200).set_body_raw(bad, "application/json");
-    let server = server_answering(tpl).await;
-    let (_d, path) = ledger();
-    let (client, sleeps) = live(&server.uri(), roomy(&path));
-    let err = client
-        .complete(Role::Target, req(Role::Target))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&err, LlmError::Transport(TransportError::Network { sent: true, message }) if message == "HTTP 200 body is not UTF-8"),
-        "{err:?}"
-    );
-    assert!(!err.is_retryable());
-    assert_eq!(received(&server).await.len(), 1);
-    assert!(sleeps.lock().unwrap().is_empty());
-    assert_eq!(kinds(&path), ["reserve"], "held open at its estimate");
-}
-
-#[tokio::test]
-async fn invalid_utf8_error_body_is_non_api() {
-    let mut body = br#"{"type":"error","error":{"type":"api_error","message":""#.to_vec();
-    body.extend_from_slice(b"\xff\xfe");
-    body.extend_from_slice(br#""}}"#);
-    let tpl = ResponseTemplate::new(500).set_body_raw(body, "application/json");
-    let server = server_answering(tpl).await;
-    let (_d, path) = ledger();
-    let (client, _) = live(&server.uri(), roomy(&path));
-    let err = client
-        .complete(Role::Target, req(Role::Target))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&err, LlmError::Transport(TransportError::Network { sent: true, message }) if message == "HTTP 500 with non-API body"),
-        "{err:?}"
-    );
-    assert_eq!(received(&server).await.len(), 1);
-    assert_eq!(kinds(&path), ["reserve"], "no release");
 }
 
 #[tokio::test]

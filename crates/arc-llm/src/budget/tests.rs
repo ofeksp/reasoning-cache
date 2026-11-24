@@ -1,5 +1,6 @@
 use super::*;
 use crate::RoleConfig;
+use crate::test_util::{Fixed, kinds, lines};
 use crate::wire::Message;
 use serde_json::{Value, json};
 use std::fs;
@@ -11,14 +12,6 @@ use std::time::Duration;
 const OPUS: &str = "claude-opus-5-5";
 const HAIKU: &str = "claude-haiku-5-5";
 const NOV: &str = "2026-11-20T12:00:00Z";
-
-#[derive(Debug)]
-struct Fixed(Timestamp);
-impl Clock for Fixed {
-    fn now(&self) -> Timestamp {
-        self.0
-    }
-}
 
 fn ts(s: &str) -> Timestamp {
     s.parse().unwrap()
@@ -70,24 +63,6 @@ fn ledger() -> (tempfile::TempDir, PathBuf) {
     let dir = crate::test_util::private_tempdir();
     let path = dir.path().join("runs").join("ledger.jsonl");
     (dir, path)
-}
-
-fn lines(path: &Path) -> Vec<Value> {
-    match fs::read_to_string(path) {
-        Ok(s) => s
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
-        Err(e) => panic!("{e}"),
-    }
-}
-
-fn kinds(path: &Path) -> Vec<String> {
-    lines(path)
-        .iter()
-        .map(|l| l["kind"].as_str().unwrap().to_owned())
-        .collect()
 }
 
 fn would_exceed(r: Result<Reservation, BudgetError>) -> (Cap, u64, u64, u64) {
