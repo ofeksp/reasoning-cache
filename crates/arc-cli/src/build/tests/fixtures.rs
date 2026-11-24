@@ -316,3 +316,21 @@ fn the_committed_source_reply_is_root_rs() {
     }
     assert_eq!(sources, [ROOT_RS]);
 }
+
+/// The required prefixes are the spec list, not whatever the constant holds; a value in an
+/// object key (a scripted reply's parameter name) is refused too.
+#[tokio::test]
+async fn spec_prefixes_and_keys_are_refused() {
+    assert_eq!(
+        MACHINE_PREFIXES,
+        ["/Users/", "/home/", "/private/", "/tmp/", "/var/"]
+    );
+    let dir = private_tempdir();
+    let target = stale_target(dir.path());
+    let quoted = r#"/opt/arc"ci"#.to_owned();
+    let keyed = json!({ "parameters": { format!("built in {quoted}/x"): 1 } }).to_string();
+    let e = write_fixtures(&target, vec![(request("one"), reply(&keyed))], &[quoted])
+        .await
+        .expect_err(&keyed);
+    assert!(e.contains("holds the machine-specific value"), "{e}");
+}
