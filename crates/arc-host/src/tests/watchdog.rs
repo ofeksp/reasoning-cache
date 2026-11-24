@@ -636,3 +636,59 @@ fn self_rss_excludes_the_process_group() {
         "self_rss counted the child: {before} -> {with_child}"
     );
 }
+
+/// A3 (tests round 2 M-1): when the last compile returns while the sampler measures, the
+/// sampler stops and clears its flag, so the next compile starts a new one (otherwise no later
+/// compile would get a memory check).
+#[test]
+fn sampler_stops_when_the_last_compile_returns_mid_measurement() {
+    let w = leaked(Fake::new(1000));
+    let id = begin(w, limits(60_000, 100));
+    *w.probe().hook.lock().unwrap() = Some(Box::new(move || w.end(id)));
+    assert_eq!(w.sample(), None, "nothing runs any more");
+    let started = AtomicUsize::new(0);
+    w.begin(limits(60_000, 100), counting(&started)).unwrap();
+    // A new sampler only: the timer flag is still set (no timer thread runs in this test).
+    assert_eq!(started.load(Ordering::SeqCst), 1);
+}
+
+/// B3 (tests round 2 M-2): a dropped guard leaves the registry, and only its own entry, so a
+/// later kill cannot reach a reaped (and possibly reused) group id. The ids are far above any
+/// real pid: the kill only gets ESRCH.
+#[test]
+fn dropped_build_group_is_unregistered() {
+    let groups = BuildGroups::new();
+    let a = rustix::process::Pid::from_raw(0x7fff_fff0).unwrap();
+    let b = rustix::process::Pid::from_raw(0x7fff_fff1).unwrap();
+    let ga = groups.register(a);
+    let gb = groups.register(b);
+    drop(ga);
+    {
+        let live = groups.kill_all();
+        assert!(!live.contains(&a), "a was dropped");
+        assert!(live.contains(&b), "b is still registered");
+    }
+    drop(gb);
+    assert!(groups.kill_all().is_empty());
+}
+
+/// A3 (tests round 2 m-1): failures counted for compiles that have all returned do not count
+/// toward the next compile, which takes a new baseline.
+#[test]
+fn new_baseline_resets_failure_count() {
+    let w = dog(1000);
+    let a = begin(&w, limits(60_000, 4000));
+    set_rss(&w, None);
+    assert_eq!(w.sample(), Some(100 * MS));
+    assert_eq!(w.sample(), Some(100 * MS));
+    w.end(a);
+    set_rss(&w, Some(1000));
+    begin(&w, limits(60_000, 4000));
+    set_rss(&w, None);
+    assert_eq!(
+        w.sample(),
+        Some(100 * MS),
+        "first failure of the new compile"
+    );
+    assert_eq!(lines(&w), NONE);
+}
