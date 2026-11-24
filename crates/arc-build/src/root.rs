@@ -459,8 +459,9 @@ fn extracted(values: Vec<arc_core::Value>, specs: &[ParameterSpec]) -> (Outputs,
         problems.push(p);
     }
     let mut out = Outputs::new();
+    // Values are counted from 1 in problems, as Phase 3's slots are.
     for (k, (spec, value)) in specs.iter().zip(values).enumerate() {
-        match crate::reply::decode_value(value, &format!("value {k}")) {
+        match crate::reply::decode_value(value, &format!("value {}", k + 1)) {
             Ok(value) => drop(out.insert(spec.description.clone(), value)),
             Err(problem) => problems.push(problem),
         }

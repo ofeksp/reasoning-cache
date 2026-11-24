@@ -7,7 +7,7 @@ use arc_llm::wire::{ContentBlock, MessagesResponse, StopReason};
 use arc_llm::{JsonSchema, SchemaError, SchemaValue};
 use serde_json::{Map, Value};
 
-use crate::phases::Unique;
+use crate::phases::{Unique, bare_object};
 use crate::validate::quote;
 
 /// Every reply schema of one build, built and checked ([`JsonSchema::checked`]) once, before
@@ -139,13 +139,11 @@ pub(crate) fn decode_value(value: Value, what: &str) -> Result<Value, String> {
     Ok(Value::Object(record))
 }
 
-/// The structural check of a structured reply (D61 f 2): stop reason `end_turn`; exactly one
-/// non-empty text block besides thinking and D17 fallback blocks (read directly, never through
-/// a helper that joins text blocks); its text exactly one JSON object (JSON whitespace around
-/// it allowed: no fence, prose or trailing data); no member name repeated in any object (D57 b);
-/// and the value matching `schema` exactly. The problem quotes model text only through
-/// [`quote`] (bounded, display-safe).
-pub(crate) fn structural(resp: &MessagesResponse, schema: &JsonSchema) -> Result<Value, String> {
+/// The block structure of a structured reply (D61 f 2), on the borrowed blocks (never through a
+/// helper that joins text blocks): stop reason `end_turn`; exactly one text block besides
+/// thinking and D17 fallback blocks; that text non-empty once JSON whitespace is trimmed. The
+/// sole text, untrimmed, so the caller measures it against the reply cap before parsing.
+pub(crate) fn sole_text(resp: &MessagesResponse) -> Result<&str, String> {
     if resp.stop_reason != StopReason::EndTurn {
         let stop = quote(&format!("{:?}", resp.stop_reason));
         return Err(format!("the reply stopped with {stop}, not end_turn"));
@@ -163,25 +161,30 @@ pub(crate) fn structural(resp: &MessagesResponse, schema: &JsonSchema) -> Result
         }
     }
     let &[text] = &texts[..] else {
-        return Err(format!(
-            "the reply has {} text blocks, not one",
-            texts.len()
-        ));
+        let n = texts.len();
+        return Err(format!("the reply has {n} text blocks, not one"));
     };
-    let text = text.trim_matches([' ', '\t', '\n', '\r']);
-    if text.is_empty() {
+    if text.trim_matches(JSON_WHITESPACE).is_empty() {
         return Err("the reply's text is empty".into());
     }
+    Ok(text)
+}
+
+/// JSON's whitespace (RFC 8259): the only characters allowed around the reply's object.
+const JSON_WHITESPACE: [char; 4] = [' ', '\t', '\n', '\r'];
+
+/// The rest of D61 f 2 on the sole text ([`sole_text`]): exactly one JSON object, only JSON
+/// whitespace around it (no fence, prose or trailing data); no member name repeated in any
+/// object (D57 b); the value matching `schema` exactly ([`conforms`]). The problem quotes model
+/// text only through [`quote`] (bounded, display-safe).
+pub(crate) fn parse_reply(text: &str, schema: &JsonSchema) -> Result<Value, String> {
+    let text = text.trim_matches(JSON_WHITESPACE);
     if !text.starts_with('{') {
         return Err("the reply is not one bare JSON object (no fence or prose)".into());
     }
-    let mut stream = serde_json::Deserializer::from_str(text).into_iter::<Unique>();
-    let Unique { value, duplicate } = match stream.next() {
-        Some(Ok(unique)) => unique,
-        Some(Err(e)) => return Err(format!("the reply is not valid JSON: {e}")),
-        None => return Err("the reply is empty".into()),
-    };
-    if !text[stream.byte_offset()..].is_empty() {
+    let (Unique { value, duplicate }, rest) =
+        bare_object(text).map_err(|e| format!("the reply is not valid JSON: {e}"))?;
+    if !rest.is_empty() {
         return Err("text after the JSON object".into());
     }
     if let Some(name) = duplicate {
@@ -192,10 +195,27 @@ pub(crate) fn structural(resp: &MessagesResponse, schema: &JsonSchema) -> Result
     Ok(value)
 }
 
+/// The schema keywords [`conforms`] checks (`required` and `additionalProperties` through
+/// `properties`, which a [`JsonSchema`] binds to them, D61 b; `description` is an annotation).
+/// Any other keyword fails the check closed rather than going unchecked.
+const HANDLED: [&str; 10] = [
+    "type",
+    "properties",
+    "required",
+    "additionalProperties",
+    "items",
+    "minItems",
+    "anyOf",
+    "$ref",
+    "$defs",
+    "description",
+];
+
 /// Whether `value` matches `schema`, a node of the checked schema `root` (D61 b's subset:
 /// `type` names or arrays, `properties` with every one required and nothing else allowed,
-/// `items`, `minItems`, `anyOf`, `$ref` into the root's `$defs`). A hand-written subset
-/// validator rather than a crate: see the PR. Recursion follows the schema, which is never
+/// `items`, `minItems`, `anyOf`, `$ref` into the root's `$defs`); a node with any other
+/// keyword ([`HANDLED`]), e.g. `enum`, is refused (fail closed). A hand-written subset
+/// validator rather than a crate: see D61 f. Recursion follows the schema, which is never
 /// recursive (D61 b), so its depth is bounded by the schema's, not by the reply's. The first
 /// problem is returned, located by `at` (schema names and indices only).
 pub(crate) fn conforms(
@@ -204,6 +224,14 @@ pub(crate) fn conforms(
     value: &Value,
     at: &str,
 ) -> Result<(), String> {
+    let unhandled = members(schema)
+        .iter()
+        .find(|(k, _)| !HANDLED.contains(&k.as_str()));
+    if let Some((keyword, _)) = unhandled {
+        return Err(format!(
+            "{at}: the host cannot check the schema keyword {keyword:?}"
+        ));
+    }
     if let Some(SchemaValue::String(r)) = schema.get("$ref") {
         let name = r.strip_prefix("#/$defs/").unwrap_or(r);
         let def = root.get("$defs").and_then(|d| d.get(name));
@@ -246,8 +274,15 @@ pub(crate) fn conforms(
             }
         }
         Value::Array(items) => {
-            if schema.get("minItems") == Some(&SchemaValue::Number(1.into())) && items.is_empty() {
-                return Err(format!("{at} must not be empty"));
+            if let Some(min) = schema.get("minItems") {
+                let min = match min {
+                    SchemaValue::Number(n) => n.as_u64(),
+                    _ => None,
+                };
+                let min = min.ok_or_else(|| format!("{at}: unreadable minItems in the schema"))?;
+                if (items.len() as u64) < min {
+                    return Err(format!("{at} has fewer than {min} items"));
+                }
             }
             if let Some(sub) = schema.get("items") {
                 for (i, item) in items.iter().enumerate() {
@@ -268,14 +303,14 @@ fn members(v: &SchemaValue) -> &[(String, SchemaValue)] {
     }
 }
 
-/// Whether `value` is of the JSON Schema type `name`.
+/// Whether `value` is of the JSON Schema type `name`; a type our schemas do not use
+/// (`integer`) matches nothing (fail closed).
 fn is_type(name: &str, value: &Value) -> bool {
     match name {
         "object" => value.is_object(),
         "array" => value.is_array(),
         "string" => value.is_string(),
         "number" => value.is_number(),
-        "integer" => value.is_i64() || value.is_u64(),
         "boolean" => value.is_boolean(),
         "null" => value.is_null(),
         _ => false,

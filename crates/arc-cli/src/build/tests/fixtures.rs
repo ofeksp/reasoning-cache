@@ -225,7 +225,16 @@ fn committed_fixtures_are_structured() {
             };
             assert!(text.trim().starts_with('{'), "{}: {text}", path.display());
             let object: serde_json::Map<String, Value> = serde_json::from_str(text).unwrap();
-            assert!(!object.is_empty(), "{}", path.display());
+            // Its members are exactly the schema's (all required, D61 b): an old T reply
+            // `{"parameters": {..}}` fails here.
+            let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+            let mut required: Vec<&str> = (format["schema"]["required"].as_array().unwrap())
+                .iter()
+                .map(|k| k.as_str().unwrap())
+                .collect();
+            keys.sort_unstable();
+            required.sort_unstable();
+            assert_eq!(keys, required, "{}", path.display());
         }
     }
     // Phases 1-4, J, three T rounds, Phase 5.

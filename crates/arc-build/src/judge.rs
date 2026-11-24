@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use crate::config::{BuilderConfig, ConfigError};
 use crate::cost::BuildBudget;
 use crate::error::{Phase, PhaseError};
-use crate::phases::{Asker, check_len, checked, structured_request};
+use crate::phases::{Asker, check_len, check_structured, checked};
 use crate::{prompts, validate};
 
 /// Most critiques one failing verdict may carry (D38).
@@ -193,9 +193,8 @@ impl Judge {
     /// Refuses a J model (or D17 fallback) that does not support structured outputs (D61 c),
     /// with no call; the driver runs it before a build's first paid call.
     pub(crate) fn check_models(&self) -> Result<(), PhaseError> {
-        let phase = Phase::Judge { member: None };
-        let (client, schema) = (&self.client, &self.schema);
-        structured_request(client, Role::Judge, phase, Vec::new(), Vec::new(), schema).map(drop)
+        let checks = [(Role::Judge, Phase::Judge { member: None })];
+        check_structured(&self.client, &checks, &self.schema)
     }
 
     /// The critiques of a valid verdict (empty for a pass), or its problems.

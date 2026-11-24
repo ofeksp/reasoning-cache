@@ -22,7 +22,7 @@ use serde_json::json;
 
 use super::*;
 use crate::PipelineCaps;
-use crate::artifacts::{Analysis, Parameter};
+use crate::artifacts::{Analysis, Decomposition, Parameter};
 use crate::implement::Feedback;
 use crate::prompts;
 use crate::store::LoadEnv;
@@ -41,10 +41,24 @@ fn analysis_replies(a: &Analysis) -> Vec<String> {
     });
     vec![
         serde_json::to_string(&a.isolation).unwrap(),
-        serde_json::to_string(&a.decomposition).unwrap(),
+        decomposition_reply(&a.decomposition),
         serde_json::to_string(&a.parameters).unwrap(),
         plan.to_string(),
     ]
+}
+
+/// `d` as B writes it (D61 e): an empty `children` (which the artifact omits) on every
+/// operation, as the schema requires above the depth cap (these trees are shallow).
+fn decomposition_reply(d: &Decomposition) -> String {
+    fn fill(ops: &mut Value) {
+        for op in ops.as_array_mut().into_iter().flatten() {
+            let op = op.as_object_mut().unwrap();
+            fill(op.entry("children").or_insert_with(|| json!([])));
+        }
+    }
+    let mut value = serde_json::to_value(d).unwrap();
+    fill(&mut value["operations"]);
+    value.to_string()
 }
 
 /// The analysis with the morning amount `morning` in Phase 3.

@@ -606,9 +606,10 @@ fn lock_store(store_dir: &Path, key: &StoreKey) -> Result<StoreGuard, BuildError
     })
 }
 
-/// The budget, the metered primitives, the executor, B, J (their reply schemas and structured
-/// models, D61 b, c) and the host environment (D46 b, f), all checked before the store directory is touched; the host environment's directory is set
-/// once the store is locked.
+/// The budget, the metered primitives, the executor, B, J (their reply schemas and
+/// structured models, D61 b, c) and the host environment (D46 b, f), all checked before the
+/// store directory is touched; the host environment's directory is set once the store is
+/// locked.
 fn prepare(env: &BuildEnv) -> Result<Prepared, BuildError> {
     let invalid = |problem: String| BuildError::InvalidInput {
         problems: vec![problem],

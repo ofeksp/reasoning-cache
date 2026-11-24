@@ -1061,6 +1061,26 @@ async fn critiques_are_fed_back_as_data() {
     );
 }
 
+/// D61 g: Phase 5 keeps D37's placeholder turn: an empty or blank first reply is re-asked
+/// with `EMPTY_REPLY` as B's turn, and the correction is accepted.
+#[tokio::test]
+async fn phase5_blank_reply_is_reasked_with_a_placeholder_turn() {
+    let env = env();
+    let add = add_reply();
+    for blank in ["", " \n "] {
+        let o = run("add", &[blank, &add], &[PASS], cfg(5, 1), &env).await;
+        o.result.unwrap();
+        assert_eq!(o.b.len(), 2);
+        let second = texts(&o.b[1]);
+        let placeholder = crate::phases::EMPTY_REPLY.to_owned();
+        assert_eq!(
+            second[1],
+            (MessageRole::Assistant, placeholder),
+            "{blank:?}"
+        );
+    }
+}
+
 /// A verdict that matches J's schema but breaks its consistency rule (a pass with a
 /// critique): re-asked (D61 f 3), where a reply outside the schema ends the call (D61 f 2).
 const INCONSISTENT: &str = r#"{"pass": true, "critiques": ["but wrong"]}"#;

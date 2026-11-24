@@ -15,7 +15,7 @@ use crate::artifacts::{
 use crate::config::{BuilderConfig, ConfigError};
 use crate::cost::BuildBudget;
 use crate::error::{Phase, PhaseError};
-use crate::reply::{Schemas, structural};
+use crate::reply::{Schemas, parse_reply, sole_text};
 use crate::{prompts, validate};
 
 /// Most problems listed in a re-ask or a [`PhaseError`]; the rest are counted in one line.
@@ -71,14 +71,11 @@ impl Builder {
     /// (D61 c), with no call: the driver runs it before a build's first paid call, so a T
     /// misconfiguration is not found only after B's paid phases.
     pub(crate) fn check_models(&self) -> Result<(), PhaseError> {
-        let schema = &self.schemas.isolation;
         let checks = [
             (Role::Builder, Phase::Isolation),
             (Role::Target, Phase::Extraction { round: 0 }),
         ];
-        checks.into_iter().try_for_each(|(role, phase)| {
-            structured_request(&self.client, role, phase, Vec::new(), Vec::new(), schema).map(drop)
-        })
+        check_structured(&self.client, &checks, &self.schemas.isolation)
     }
 
     /// This builder for the 0-based build `attempt` (D46 c): from the second attempt on, Phase
@@ -138,18 +135,13 @@ impl Builder {
         if let Some(attempt) = self.attempt {
             data["attempt"] = json!(attempt);
         }
+        let check = |iso: Isolation| {
+            let problems = validate::isolation(&iso, &self.config);
+            (iso, problems)
+        };
         let schema = &self.schemas.isolation;
-        self.run(
-            phase,
-            prompts::ISOLATION,
-            schema,
-            &data,
-            |iso: Isolation| {
-                let problems = validate::isolation(&iso, &self.config);
-                (iso, problems)
-            },
-        )
-        .await
+        self.run(phase, prompts::ISOLATION, schema, &data, check)
+            .await
     }
 
     /// §2.2.1 Phase 2, decomposition: S's reasoning as a hierarchy of imperative operations
@@ -165,13 +157,13 @@ impl Builder {
         let problems = validate::isolation(isolation, &self.config);
         self.check_artifact(phase, "isolation", isolation, problems)?;
         let data = json!({ "query": query, "transcript": transcript, "isolation": isolation });
-        let schema = &self.schemas.decomposition;
-        let task = prompts::decomposition(self.config.max_depth);
-        self.run(phase, &task, schema, &data, |d: Decomposition| {
+        let check = |d: Decomposition| {
             let problems = validate::decomposition(&d, &self.config);
             (d, problems)
-        })
-        .await
+        };
+        let (task, schema) = (prompts::decomposition(self.config.max_depth), &self.schemas);
+        self.run(phase, &task, &schema.decomposition, &data, check)
+            .await
     }
 
     /// §2.2.1 Phase 3, parameter recognition: the template `q({{1}}, …, {{n}})` and its
@@ -188,29 +180,24 @@ impl Builder {
         let problems = validate::decomposition(decomposition, &self.config);
         self.check_artifact(phase, "decomposition", decomposition, problems)?;
         let data = json!({ "input": isolation.input, "decomposition": decomposition });
+        let check = |mut p: Parameters| {
+            let mut problems = Vec::new();
+            for (i, param) in p.parameters.iter_mut().enumerate() {
+                let what = format!("parameter {{{{{}}}}} value", i + 1);
+                match crate::reply::decode_value(param.value.take(), &what) {
+                    Ok(value) => param.value = value,
+                    Err(problem) => problems.push(problem),
+                }
+            }
+            problems.extend(validate::parameters_for(&p, &isolation.input, &self.config));
+            for param in &mut p.parameters {
+                param.valid_range = validate::canonical_range(&param.valid_range).to_owned();
+            }
+            (p, problems)
+        };
         let schema = &self.schemas.parameters;
-        self.run(
-            phase,
-            prompts::PARAMETERS,
-            schema,
-            &data,
-            |mut p: Parameters| {
-                let mut problems = Vec::new();
-                for (i, param) in p.parameters.iter_mut().enumerate() {
-                    let what = format!("parameter {{{{{}}}}} value", i + 1);
-                    match crate::reply::decode_value(param.value.take(), &what) {
-                        Ok(value) => param.value = value,
-                        Err(problem) => problems.push(problem),
-                    }
-                }
-                problems.extend(validate::parameters_for(&p, &isolation.input, &self.config));
-                for param in &mut p.parameters {
-                    param.valid_range = validate::canonical_range(&param.valid_range).to_owned();
-                }
-                (p, problems)
-            },
-        )
-        .await
+        self.run(phase, prompts::PARAMETERS, schema, &data, check)
+            .await
     }
 
     /// §2.2.1 Phase 4, planning: functions, bottom-up order and root at the configured
@@ -247,19 +234,13 @@ impl Builder {
             "tools": tools,
             "granularity": granularity,
         });
-        let schema = &self.schemas.plan;
-        self.run(
-            phase,
-            prompts::PLANNING,
-            schema,
-            &data,
-            |reply: PlanReply| {
-                let plan = reply.at(granularity);
-                let problems = validate::plan(&plan, parameters, &self.config);
-                (plan, problems)
-            },
-        )
-        .await
+        let check = |reply: PlanReply| {
+            let plan = reply.at(granularity);
+            let problems = validate::plan(&plan, parameters, &self.config);
+            (plan, problems)
+        };
+        self.run(phase, prompts::PLANNING, &self.schemas.plan, &data, check)
+            .await
     }
 
     /// Query and transcript: non-blank and within their caps.
@@ -350,8 +331,17 @@ pub(crate) struct Asker<'a> {
     budget: &'a BuildBudget,
     role: Role,
     phase: Phase,
-    free: Option<&'static str>,
-    schema: Option<&'a JsonSchema>,
+    reply: Reply<'a>,
+}
+
+/// How [`Asker`] reads a reply: D37's free-form parse (Phase 5, D61 g), with an optional
+/// top-level field exempt from the positional check, or a schema-enforced reply (D61).
+#[derive(Clone, Copy)]
+enum Reply<'a> {
+    /// D37's parse; the field, if any, holds free JSON.
+    Free(Option<&'static str>),
+    /// The structured path: the request carries the schema, the reply is checked against it.
+    Schema(&'a JsonSchema),
 }
 
 impl<'a> Asker<'a> {
@@ -368,25 +358,24 @@ impl<'a> Asker<'a> {
             budget,
             role,
             phase,
-            free: None,
-            schema: None,
+            reply: Reply::Free(None),
         }
     }
 
     /// The same, for a structured call (D61): every request carries `schema` (re-asks too, so
     /// the prompt cache survives), and every reply passes the structural check first
-    /// ([`structural`]); a reply that fails it ends the call with [`PhaseError::Schema`], no
-    /// re-ask (D61 f 2). Only problems of the host's own rules are re-asked (D61 f 3).
+    /// ([`sole_text`], [`parse_reply`]); a reply that fails it ends the call with
+    /// [`PhaseError::Schema`], no re-ask (D61 f 2). Only problems of the host's own rules are
+    /// re-asked (D61 f 3).
     pub(crate) fn structured(mut self, schema: &'a JsonSchema) -> Self {
-        self.schema = Some(schema);
+        self.reply = Reply::Schema(schema);
         self
     }
 
-    /// The same, with the top-level field `key` of every reply exempt from the positional
-    /// check (its value is free JSON: T's `parameters`, D44 f; Phase 5's `test_inputs`,
-    /// D57 a).
+    /// The same, unstructured, with the top-level field `key` of every reply exempt from the
+    /// positional check (its value is free JSON: Phase 5's `test_inputs`, D57 a).
     pub(crate) fn with_free_field(mut self, key: &'static str) -> Self {
-        self.free = Some(key);
+        self.reply = Reply::Free(Some(key));
         self
     }
 
@@ -411,11 +400,11 @@ impl<'a> Asker<'a> {
         loop {
             attempts += 1;
             let (sys, msgs) = (system.clone(), messages.clone());
-            let req = match self.schema {
-                Some(schema) => {
+            let req = match self.reply {
+                Reply::Schema(schema) => {
                     structured_request(self.client, self.role, phase, sys, msgs, schema)?
                 }
-                None => (role.request(sys, msgs))
+                Reply::Free(_) => (role.request(sys, msgs))
                     .map_err(|source| PhaseError::Request { phase, source })?,
             };
             let reservation = (self.budget.reserve(self.role, &req))
@@ -426,23 +415,33 @@ impl<'a> Asker<'a> {
             if resp.stop_reason == StopReason::MaxTokens {
                 return Err(PhaseError::Truncated { phase });
             }
-            let text = resp.text();
             let cap = self.config.max_reply_bytes;
-            if text.len() > cap {
-                let len = text.len();
-                return Err(PhaseError::ReplyTooLarge { phase, len, cap });
-            }
-            let parsed = match self.schema {
-                Some(schema) => {
-                    let value = structural(&resp, schema)
-                        .map_err(|problem| PhaseError::Schema { phase, problem })?;
+            let too_large = |len| PhaseError::ReplyTooLarge { phase, len, cap };
+            let schema_error = |problem| PhaseError::Schema { phase, problem };
+            // Structured: the block structure and the size on the borrowed blocks, never a
+            // joined copy (D61 f 2); Phase 5 keeps D37's joined text.
+            let (parsed, blank) = match self.reply {
+                Reply::Schema(schema) => {
+                    let text = sole_text(&resp).map_err(schema_error)?;
+                    if text.len() > cap {
+                        return Err(too_large(text.len()));
+                    }
+                    let value = parse_reply(text, schema).map_err(schema_error)?;
                     // The value matched the schema, which mirrors `R`; a mismatch would be a
-                    // host bug, still refused as structural.
-                    let problem = "the reply does not fit the host's artifact type".to_owned();
-                    let parsed = serde_json::from_value::<R>(value);
-                    Ok(parsed.map_err(|_| PhaseError::Schema { phase, problem })?)
+                    // host bug (schema drift), still refused as structural.
+                    let parsed = serde_json::from_value::<R>(value).map_err(|e| {
+                        let e = validate::quote(&e.to_string());
+                        schema_error(format!("the reply does not fit the host's type: {e}"))
+                    })?;
+                    (Ok(parsed), false)
                 }
-                None => parse_artifact::<R>(&text, self.free),
+                Reply::Free(free) => {
+                    let text = resp.text();
+                    if text.len() > cap {
+                        return Err(too_large(text.len()));
+                    }
+                    (parse_artifact::<R>(&text, free), text.trim().is_empty())
+                }
             };
             let problems = match parsed.map(&check) {
                 Ok(Ok(artifact)) => return Ok(artifact),
@@ -457,7 +456,7 @@ impl<'a> Asker<'a> {
                     problems,
                 });
             }
-            let content = if text.trim().is_empty() {
+            let content = if blank {
                 vec![text_block(EMPTY_REPLY.to_owned())]
             } else {
                 resp.content
@@ -498,6 +497,18 @@ pub(crate) fn structured_request(
             }
             source => PhaseError::Request { phase, source },
         })
+}
+
+/// Refuses, with no call, a model (or D17 fallback) of any of `checks`' roles that does not
+/// support structured outputs (D61 c); the driver runs it before a build's first paid call.
+pub(crate) fn check_structured(
+    client: &LlmClient,
+    checks: &[(Role, Phase)],
+    schema: &JsonSchema,
+) -> Result<(), PhaseError> {
+    (checks.iter()).try_for_each(|&(role, phase)| {
+        structured_request(client, role, phase, Vec::new(), Vec::new(), schema).map(drop)
+    })
 }
 
 /// A text input: within `cap` as sent (escaped, [`prompts::sent_text_len`], D52 g) and not
@@ -655,10 +666,8 @@ fn extract_json(text: &str) -> Result<Unique, String> {
     // A reply that starts with `{` is a bare object: parse it as one, so its own syntax error
     // is reported (even when a string in it holds ```).
     if whole.starts_with('{') {
-        let mut stream = serde_json::Deserializer::from_str(whole).into_iter::<Unique>();
-        return match stream.next() {
-            Some(Ok(value)) => {
-                let rest = &whole[stream.byte_offset()..];
+        return match bare_object(whole) {
+            Ok((value, rest)) => {
                 if rest.trim().is_empty() {
                     Ok(value)
                 } else if rest.contains(FENCE) || looks_like_json(rest) {
@@ -671,8 +680,7 @@ fn extract_json(text: &str) -> Result<Unique, String> {
                     )
                 }
             }
-            Some(Err(e)) => Err(does_not_match(e)),
-            None => Err(NO_JSON.to_owned()),
+            Err(e) => Err(does_not_match(e)),
         };
     }
     let Some(open) = text.find(FENCE) else {
@@ -716,6 +724,18 @@ fn extract_json(text: &str) -> Result<Unique, String> {
         return Err("the artifact must be a JSON object".to_owned());
     }
     Ok(value)
+}
+
+/// The JSON object at the start of `text` (which starts with `{`), as a [`Unique`], and the
+/// text after it: D37's bare-object parse, shared with the structured check (D61 f 2).
+pub(crate) fn bare_object(text: &str) -> Result<(Unique, &str), serde_json::Error> {
+    let mut stream = serde_json::Deserializer::from_str(text).into_iter::<Unique>();
+    let value = stream.next().unwrap_or_else(|| {
+        Err(<serde_json::Error as serde::de::Error>::custom(
+            "no JSON value",
+        ))
+    })?;
+    Ok((value, &text[stream.byte_offset()..]))
 }
 
 impl<'de> serde::Deserialize<'de> for Unique {

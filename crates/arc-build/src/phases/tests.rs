@@ -709,7 +709,7 @@ async fn positional_arrays_are_invalid() {
 }
 
 #[tokio::test]
-async fn empty_reply_is_reasked_with_a_placeholder_turn() {
+async fn empty_structured_reply_is_one_call() {
     // D61 f 2: in Phases 1-4 a reply with no text block is structural, not re-asked (the
     // placeholder turn is Phase 5's, D61 g).
     let fake = Arc::new(FakeTransport::new());
@@ -939,7 +939,7 @@ async fn nested_positional_structs_are_invalid() {
 }
 
 #[tokio::test]
-async fn whitespace_reply_gets_the_placeholder_turn() {
+async fn blank_structured_reply_is_one_call() {
     // D61 f 2: a blank text block is structural in Phases 1-4 (the placeholder is Phase 5's).
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[" \n ", ISO]);

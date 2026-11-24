@@ -327,7 +327,7 @@ pub enum ConfigError {
     /// A reply schema failed the offline subset check (D61 b); a host bug, found before any
     /// call.
     #[error("builder config: a reply schema is invalid: {0}")]
-    Schema(Box<arc_llm::SchemaError>),
+    Schema(#[source] Box<arc_llm::SchemaError>),
     /// The build budget's pipeline caps differ from `caps` (D52 e: each cap has one value).
     #[error("builder config: the pipeline caps differ from the build budget's")]
     CapsMismatch,

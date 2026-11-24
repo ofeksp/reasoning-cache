@@ -40,8 +40,9 @@ pub struct Operation {
     /// The basic inputs (values from the user input) this operation consumes.
     pub inputs: Vec<String>,
     /// Sub-operations, in order. Absent at the deepest level Phase 2's schema allows, read as
-    /// none (D61 e).
-    #[serde(default)]
+    /// none (D61 e); an empty list is not written either, so the artifact handed on is never
+    /// larger than the reply it came from (the reply cap measures both).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<Operation>,
     /// Whether this is a reusable sub-computation (a candidate for its own function).
     pub reusable: bool,

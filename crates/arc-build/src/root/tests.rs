@@ -374,7 +374,7 @@ async fn invalid_extraction_is_reasked_then_fails_round() {
     let RootFailReason::ExtractionInvalid { problems } = f.reason else {
         panic!("expected an invalid extraction, got {:?}", f.reason);
     };
-    assert_eq!(problems, ["value 1 repeats the record name \"a\""]);
+    assert_eq!(problems, ["value 2 repeats the record name \"a\""]);
     assert_eq!(f.extracted, None);
     // Round 0 (one call), round 1 (1 + 2 retries); J for Stage 1 only (round 0 recovered the
     // Phase 3 values: J's pass is reused, D56).

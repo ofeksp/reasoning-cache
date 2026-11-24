@@ -9,7 +9,7 @@
       {
         "content": [
           {
-            "text": "Analyse the data below as your instructions describe.\n<untrusted-data>\n{\"decomposition\":{\"operations\":[{\"children\":[],\"description\":\"add the morning and afternoon apples\",\"id\":\"o1\",\"inputs\":[\"apples picked in the morning\",\"fraction picked in the afternoon relative to the morning\"],\"reusable\":false}]},\"input\":\"Maya picks 24 apples in the morning and 0.5 times as many in the afternoon. How many apples does she pick in total?\"}\n</untrusted-data>",
+            "text": "Analyse the data below as your instructions describe.\n<untrusted-data>\n{\"decomposition\":{\"operations\":[{\"description\":\"add the morning and afternoon apples\",\"id\":\"o1\",\"inputs\":[\"apples picked in the morning\",\"fraction picked in the afternoon relative to the morning\"],\"reusable\":false}]},\"input\":\"Maya picks 24 apples in the morning and 0.5 times as many in the afternoon. How many apples does she pick in total?\"}\n</untrusted-data>",
             "type": "text"
           }
         ],
