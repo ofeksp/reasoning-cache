@@ -128,6 +128,7 @@ dependencies = [
  "arc-core",
  "arc-embed",
  "arc-llm",
+ "getrandom 0.4.3",
  "hex",
  "proc-macro2",
  "rustix",

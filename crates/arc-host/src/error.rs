@@ -191,6 +191,33 @@ pub enum HostError {
         /// Whether the whole process group was killed.
         group_killed: bool,
     },
+    /// A container build (D60) had a process killed by the container's memory limit (the
+    /// count in its reply, or the engine's OOM state; M5/02 B8). A host fault like
+    /// [`HostError::BuildMemoryExceeded`]; it wins over the compiler failure the kill causes.
+    /// Embeds the limit only: the engine reports the kill, not a measured size.
+    #[error("container build ran out of memory: its limit of {limit} bytes killed a process")]
+    ContainerOutOfMemory {
+        /// The container memory limit.
+        limit: u64,
+    },
+    /// A container build (D60) got no valid reply: no reply, a truncated or malformed one,
+    /// bytes after it, an exit the reply does not explain, or an interrupt. The engine's
+    /// fault, never compiler output (M5/02 B7). Embeds what was wrong and the escaped tail of
+    /// the runtime's stderr.
+    #[error("container build: {0}")]
+    ContainerEngine(String),
+    /// A container build (D60) was stopped (`cause`: timed out, interrupted, …) but removing
+    /// its container was not confirmed: it may still run. Names the job identity (C2).
+    #[error(
+        "container build {cause}, and removing its container {job} was not confirmed: it may \
+         still be running; check with `docker ps -a` (or podman) and remove it"
+    )]
+    ContainerRemovalUnconfirmed {
+        /// The container's name (its job identity).
+        job: String,
+        /// Why it was being removed.
+        cause: &'static str,
+    },
 }
 
 /// An error from [`crate::Executor::invoke`]: the invocation was aborted and the caller's

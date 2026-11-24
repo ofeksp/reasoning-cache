@@ -33,7 +33,7 @@ const TRANSCRIPT: &str = "In the afternoon she picks 24 * 0.5 = 12 apples. In to
                           24 + 12 = 36 apples. The answer is 36.";
 const GOLDEN: &str = "36";
 const TIMEOUT: Duration = Duration::from_secs(150);
-/// The live build's host-build opt-in (M4/16 B, D58 b).
+/// The live build's host-build opt-in (M4/16 B, D58 b), removed by M5/02 (D60).
 const HOST_OPT_IN: &str = "ARC_ALLOW_HOST_BUILD";
 
 /// A temp directory only its owner can use, whatever the umask.
@@ -208,8 +208,8 @@ fn c1_a_replayed_build_prints_its_outcome_and_the_store_loads() {
     let sandbox = Sandbox::new();
     let fixtures = committed_fixtures();
     let store = sandbox.file("store");
-    // M4/16 B5: a replayed build does not interpret ARC_ALLOW_HOST_BUILD (a malformed value
-    // does not stop it) and prints no host-build warning.
+    // M5/02 A2, A3: a replayed build ignores the removed ARC_ALLOW_HOST_BUILD and needs no
+    // container runtime (the sandbox's PATH and fixed directories are not consulted for one).
     let output = run(build_command(&sandbox, &fixtures, &store).env(HOST_OPT_IN, "yes"));
     let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
     assert!(output.status.success(), "{stderr}");
@@ -301,81 +301,83 @@ fn build_command(sandbox: &Sandbox, fixtures: &Path, store: &Path) -> Command {
     cmd
 }
 
-/// C2: without `--replay` and without `ARC_LIVE=1` the live gate refuses before anything is
-/// sent or created. With `ARC_ALLOW_HOST_BUILD=1` (M4/16 B2b), so it is the live gate that
-/// refuses; the opt-in's one-line warning comes first (B4).
-#[test]
-fn c2_a_live_build_without_arc_live_is_refused() {
-    let sandbox = Sandbox::new();
-    let output = run(sandbox.build_command(&[]).env(HOST_OPT_IN, "1"));
-    assert_eq!(output.status.code(), Some(1));
-    assert_fails_with(
-        &output,
-        &[
-            "live runs need ARC_LIVE=1",
-            "ANTHROPIC_API_KEY",
-            "ARC_BUDGET_USD",
-            "--replay",
-        ],
-    );
-    let stderr = text(&output.stderr);
-    let warnings: Vec<&str> = stderr
-        .lines()
-        .filter(|l| l.starts_with("warning: ARC_ALLOW_HOST_BUILD=1"))
-        .collect();
-    assert_eq!(warnings.len(), 1, "{stderr}");
-    assert!(
-        warnings[0].contains("on this machine") && warnings[0].contains("container"),
-        "{stderr}"
-    );
-    assert!(
-        sandbox.home_entries().is_empty(),
-        "{:?}",
-        sandbox.home_entries()
-    );
+/// The live variables with a sentinel key, plus a tripwire: a bad `ARC_HTTP_TIMEOUT_SECS`
+/// stops a broken guard in the client before any request or ledger.
+fn live(cmd: &mut Command) -> &mut Command {
+    cmd.env("ARC_LIVE", "1")
+        .env("ANTHROPIC_API_KEY", "sk-ant-SENTINEL-not-a-real-key")
+        .env("ARC_BUDGET_USD", "1")
+        .env("ARC_HTTP_TIMEOUT_SECS", "tripwire")
 }
 
-/// M4/16 B1/B2: without `ARC_ALLOW_HOST_BUILD=1` a live build is refused before the client,
-/// even with the live variables set (a sentinel key; a bad `ARC_HTTP_TIMEOUT_SECS` is a
-/// tripwire that stops a broken guard before any request or ledger): nothing is created and
-/// it is not the live gate's refusal.
+/// M5/02 A3: `ARC_ALLOW_HOST_BUILD`, set to any value, stops a live build: it was removed and
+/// live builds run in the container. Nothing is created and it is not the live gate's refusal.
 #[test]
-fn a_live_build_without_the_host_opt_in_is_refused_first() {
+fn a3_the_removed_host_opt_in_stops_a_live_build() {
     let sandbox = Sandbox::new();
-    for opt_in in [None, Some("0")] {
-        for live in [true, false] {
-            let mut cmd = sandbox.build_command(&[]);
-            if live {
-                cmd.env("ARC_LIVE", "1")
-                    .env("ANTHROPIC_API_KEY", "sk-ant-SENTINEL-not-a-real-key")
-                    .env("ARC_BUDGET_USD", "1")
-                    .env("ARC_HTTP_TIMEOUT_SECS", "tripwire");
-            }
-            if let Some(value) = opt_in {
-                cmd.env(HOST_OPT_IN, value);
-            }
-            let output = run(&mut cmd);
-            assert_eq!(output.status.code(), Some(1));
-            assert_fails_with(
-                &output,
-                &[
-                    "compiles model-written Rust on this machine",
-                    "ARC_ALLOW_HOST_BUILD=1",
-                    "--replay DIR",
-                ],
-            );
-            let stderr = text(&output.stderr);
-            assert!(!stderr.contains("live runs need"), "{stderr}");
-            assert!(!stderr.contains("ARC_HTTP_TIMEOUT_SECS"), "{stderr}");
-            assert!(!stderr.contains("warning:"), "{stderr}");
-            sandbox.assert_home_empty();
-        }
+    for value in ["1", "0", "true"] {
+        let output = run(live(&mut sandbox.build_command(&[])).env(HOST_OPT_IN, value));
+        assert_eq!(output.status.code(), Some(1));
+        assert_fails_with(
+            &output,
+            &[
+                "ARC_ALLOW_HOST_BUILD was removed in M5/02",
+                "container build environment",
+                "scripts/container-image",
+            ],
+        );
+        let stderr = text(&output.stderr);
+        assert!(!stderr.contains("live runs need"), "{stderr}");
+        assert!(!stderr.contains("ARC_HTTP_TIMEOUT_SECS"), "{stderr}");
+        sandbox.assert_home_empty();
     }
-    // B3: a malformed value is an error naming the variable, never read as either.
-    let output = run(sandbox.build_command(&[]).env(HOST_OPT_IN, "true"));
-    assert_eq!(output.status.code(), Some(1));
-    assert_fails_with(&output, &["ARC_ALLOW_HOST_BUILD must be 0 or 1"]);
-    sandbox.assert_home_empty();
+}
+
+/// M5/02 A4, A5: a live build whose container runtime cannot be used (here a relative
+/// `ARC_CONTAINER_RUNTIME`, and one that is not docker or podman) is refused before the client,
+/// naming the variable; nothing is created or sent.
+#[test]
+fn a4_a_live_build_without_a_usable_runtime_is_refused_first() {
+    let sandbox = Sandbox::new();
+    for (value, needle) in [
+        ("docker", "ARC_CONTAINER_RUNTIME must be an absolute path"),
+        ("", "ARC_CONTAINER_RUNTIME must be an absolute path"),
+        ("/bin/sh", "not docker or podman"),
+    ] {
+        let output = run(live(&mut sandbox.build_command(&[])).env("ARC_CONTAINER_RUNTIME", value));
+        assert_eq!(output.status.code(), Some(1));
+        assert_fails_with(
+            &output,
+            &["container build environment, which is not ready", needle],
+        );
+        assert!(!text(&output.stderr).contains("live runs need"));
+        sandbox.assert_home_empty();
+    }
+}
+
+/// M5/02 D2: `arc container-context DIR` writes the image's build context and prints the
+/// image and the inputs label this binary checks.
+#[test]
+fn container_context_writes_the_labelled_context() {
+    let sandbox = Sandbox::new();
+    let dir = sandbox.file("ctx");
+    let output = run(sandbox.arc().arg("container-context").arg(&dir));
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        format!(
+            "image {}\nlabel {}\n",
+            arc_host::container::IMAGE,
+            arc_host::container::inputs_label()
+        )
+    );
+    assert!(dir.join("Containerfile").is_file() && dir.join("entry.sh").is_file());
+    let again = run(sandbox.arc().arg("container-context").arg(&dir));
+    assert_eq!(
+        again.status.code(),
+        Some(1),
+        "an existing directory is refused"
+    );
 }
 
 /// M4/16 C1 (amended in review round 1): `--store` naming the per-user key's directory under
@@ -659,7 +661,17 @@ fn build_help_explains_the_fake_embedder() {
         "{stdout}"
     );
     assert!(stdout.contains("ARC_LIVE=1"), "{stdout}");
-    assert!(stdout.contains("ARC_ALLOW_HOST_BUILD=1"), "{stdout}");
+    // M5/02 A3, E2: the removed opt-in is gone; the setup of a live build is named.
+    assert!(!stdout.contains("ARC_ALLOW_HOST_BUILD"), "{stdout}");
+    for needle in [
+        "scripts/container-image",
+        "colima",
+        "podman",
+        "ARC_CONTAINER_RUNTIME",
+        "D55 e",
+    ] {
+        assert!(stdout.contains(needle), "{needle}: {stdout}");
+    }
 }
 
 /// `arc --help` prints the usage and exits 0.
@@ -672,11 +684,13 @@ fn help_prints_the_usage() {
         let stdout = text(&output.stdout);
         assert!(stdout.starts_with("usage:\n"), "{stdout}");
         assert!(stdout.contains("arc build --query FILE"), "{stdout}");
-        // M4/16 B5: the host-build opt-in next to the live variables.
+        // M5/02 A3: what a live build needs instead of the removed opt-in.
+        assert!(!stdout.contains("ARC_ALLOW_HOST_BUILD"), "{stdout}");
         assert!(
-            stdout.contains("ARC_ALLOW_HOST_BUILD=1, ARC_LIVE=1"),
+            stdout.contains("container runtime") && stdout.contains("scripts/container-image"),
             "{stdout}"
         );
+        assert!(stdout.contains("ARC_LIVE=1"), "{stdout}");
     }
 }
 
