@@ -111,12 +111,14 @@ lists it in no lint group). So the fix must be in the source gate, not a compile
   variable next to the live variables.
 
 **C. A store that holds the signing key (Codex C2, `arc-cli/src/build.rs` `check_store_path`).**
-- [ ] C1. `arc build` refuses (exit 1, before the client and the key, as D53's other store-path
-  refusals) a store directory that is the per-user key's directory
+- [ ] C1. `arc build` refuses (exit 1, before anything is sent and before the store directory is
+  created; amended after review round 1: the refusal may come after `StoreKey::user()` has
+  created the key, as D53 allows for the driver's own refusals) a store directory that is the per-user key's directory
   (`<state dir>/reasoning-cache`, the directory `StoreKey::user` and the D18 ledger use) or an
-  ancestor of it, compared after canonicalization: through a symlinked store path or a
-  symlinked ancestor, with a trailing `/` or `.` component, and whether or not the key directory
-  exists yet. The message names the store path (escaped) and says it would contain the signing
+  ancestor of it, compared by directory identity, not path text (round 1: text comparisons of
+  not-yet-existing components missed symlinks with `..`, `..` in the state base, and case or
+  Unicode-normalization aliases): through a symlinked store path or a symlinked ancestor, with a
+  trailing `/` or `.` component, and whether or not the key directory exists before the run. The message names the store path (escaped) and says it would contain the signing
   key.
 - [ ] C2. A false refusal on a case-insensitive filesystem (a case variant of a path component)
   is acceptable; a missed refusal is not. The default store (`<state>/reasoning-cache/caches/<hash>`)
