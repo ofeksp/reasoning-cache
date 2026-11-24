@@ -93,7 +93,8 @@ D55 e).
 **E. Records.**
 - [ ] E1. D60 c in `docs/ARCHITECTURE.md`. D55 (e)'s "compile deadline / memory cap: not
   in-process" paragraph is marked resolved by D60 c for the native compile. The 02a spec's
-  Escalated item is marked decided.
+  Escalated item is marked decided. D60 records the A10 decision (option 2: whichever of 02b and
+  02c merges last lifts it).
 
 ## Bounds
 - The watchdog's own cost is one RSS measurement per poll interval. The macOS `ps` costs ~12 ms
