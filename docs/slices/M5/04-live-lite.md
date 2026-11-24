@@ -9,7 +9,7 @@ user)
 review: `reviewer-spec`.
 **Size:** about 350 production lines: `arc-build` public T-extraction entry and read-only
 schema access (about 30–50, manager OK 2026-11-24), the run driver and report in a test-support
-location (about 200; implementer's choice where, see A11), `scripts/gate` level (about 40),
+location (about 200; implementer's choice where, see A11), `scripts/gate` `live lite` mode (about 40),
 possibly a small `arc-llm` addition for per-call usage (about 50). Tests and docs excluded.
 
 **One-way door:** no. It adds no new path to the API: every call goes through the existing
@@ -37,13 +37,17 @@ conditions on the `arc-build` entry (2026-11-24, A9).
 
 ## Acceptance criteria
 **Opt-in and reach**
-- [ ] A1. The only entry point is `scripts/gate live-lite`. It refuses (exit 2, message names
+- [ ] A1. The only entry point is `scripts/gate live lite` (A3a). `scripts/gate live` with no
+  argument keeps today's behaviour (cumulative, then all live e2e tests); any other argument after
+  `live` is a usage error (exit 64). `live lite` refuses (exit 2, message names
   `ARC_LIVE=1`, no cargo invocation) unless `ARC_LIVE=1`. It is not cumulative: it runs no
   other level, and no other level (`fast`, `test`, `full`, `docs`, `linux`, `--stamp-key`), no
   hook (pre-commit, pre-push, `SubagentStop`), `scripts/gate-pr`, `scripts/merge-pr`,
-  `scripts/gate-linux` or CI workflow can reach the live-lite test (proved by a script test with
-  a stub `cargo` that records invocations, plus a static check that no hook/CI/script file names
-  the level or the test binary outside `scripts/gate` itself). It takes a gate slot like `live`.
+  `scripts/gate-linux` or CI workflow can reach the live-lite test. The one exception is `gate
+  live` (A2), which also needs `ARC_LIVE=1`. The proof is a script test with a stub `cargo` that
+  records invocations, plus a static check that no file under `.github/`, `.claude/` (hooks,
+  settings, agents), the prek/hook config or `scripts/` other than `gate` and its own test names
+  the level or the test binary. It takes a gate slot like `live`.
 - [ ] A2. The live test is `#[ignore = "live: …"]` in a test binary named `e2e_live_lite`; it
   also refuses (no call, clear error) without `ARC_LIVE=1`, the API key or the budget variable,
   i.e. the existing `LlmClient::live_from_env` refusals. `gate live` may also run it (it matches
@@ -51,9 +55,13 @@ conditions on the `arc-build` entry (2026-11-24, A9).
 - [ ] A3. Neither the script nor the test reads, sources or prints `.env` or any key value. The
   key comes from the process environment, as for `gate live` (which reads no `.env` either);
   the user exports it. The script's output and the run report never contain the key (a fake run
-  with a sentinel key asserts the report and every error lack it). No settings change: the
-  existing deny `Bash(scripts/gate live:*)` already prefixes `scripts/gate live-lite` (verify
-  and state in the PR; if it does not, escalate, do not edit settings).
+  with a sentinel key asserts the report and every error lack it).
+- [ ] A3a. Agents cannot start it. The entry point is spelled `scripts/gate live lite` (level
+  `live` plus the argument `lite`; manager decision 2026-11-24, option b of the spec-review M1
+  escalation). The existing deny `Bash(scripts/gate live:*)` in `.claude/settings.json` therefore
+  covers it, and no settings change is needed. A static test checks two things: every live entry
+  point the script accepts starts with `scripts/gate live`, and `settings.json` still denies that
+  prefix (and `ARC_LIVE=1`). The `ARC_LIVE=1` checks of A1/A2 stay.
 
 **Money**
 - [ ] A4. Per-run cap: the run's guard cap (`ARC_BUDGET_USD`'s role) is
@@ -61,19 +69,32 @@ conditions on the `arc-build` entry (2026-11-24, A9).
   variable raises; `ARC_BUDGET_USD` unset means $0.25 (the script exports it if unset). The D43
   build budget of the B/J/T calls uses the same figure. The monthly ledger (D18,
   `ARC_MONTHLY_BUDGET_USD`, `MONTHLY_CEILING`) applies unchanged.
-- [ ] A5. Cannot exceed the cap: with a paid fake transport (`LlmClient::fake_paid` or
-  equivalent, real guard, temp ledger), (a) a run whose replies would cost more than the cap is
-  refused before sending the call that would cross it, and total settled spend ≤ cap except for
-  D48's one-reply overshoot; (b) the worst-case reservation of a complete run (every planned
-  call at its `PriceTable::max_cost`, every allowed re-ask included, bundled prices,
-  `server_default_bound` included) is ≤ $0.25, computed by a test from the run's actual
-  request shapes and fixed `max_tokens`, so a normal run can never be cut short by its own cap;
-  the test prints that figure (the manager quotes it to the user).
+- [ ] A5. Cannot exceed the cap. Tested with a paid fake transport (`LlmClient::fake_paid` or
+  equivalent, the real guard, a temp ledger):
+  (a) a run whose replies would cost more than the cap is refused before the call that would
+  cross it is sent; total settled spend stays ≤ cap, except for D48's one-reply overshoot;
+  (b) two figures, computed by a test from the run's actual requests and fixed `max_tokens`,
+  bundled prices, `server_default_bound` included, and printed for the manager to quote to the
+  user:
+  - **worst-case spend**: every planned call (A7, A10), every allowed re-ask, every reply at its
+    full `max_tokens`, priced with `PriceTable::cost` at the tier the prompt falls in. It must
+    be ≤ $0.25;
+  - **largest single reservation** (`PriceTable::max_cost` of the dearest call, dearest tier).
+    Worst-case spend plus this figure must be ≤ $0.25, so the guard (which refuses when
+    spent + in flight + estimate > cap, calls being sequential) never cuts a normal run short.
+  This is a sufficient condition, stricter than the guard's own rule (spec review m3): do not
+  shrink `max_tokens` below A6's values to meet it; fail the test and report instead.
 - [ ] A6. Haiku only: every request of the run names `claude-haiku-5-5` with no D17 fallbacks,
   whatever `ARC_MODEL_<ROLE>`, `ARC_EFFORT_<ROLE>`, `ARC_MAX_TOKENS_<ROLE>` or fallback variables
   the environment holds; the per-role `max_tokens` and effort are fixed constants of the run.
   Proved with a fake transport that records each request's model, `max_tokens` and fallbacks
-  under an environment that sets every override to something else.
+  under an environment that sets every override to something else. Fixed values: effort `low`
+  for every role; `max_tokens` S 2048, B 4096, J 1024, T 1024, calibration calls 64. The
+  implementer may change a value only if A5 (b) requires it, and the PR states the reason.
+  A6 also masks the other variables `live_from_env` reads (spec review m1). Recording is off
+  whatever `ARC_RECORD`/`ARC_FIXTURES_DIR` say, so no Haiku fixtures are written.
+  `ANTHROPIC_BASE_URL` is ignored, so the key goes only to the default API host.
+  `ARC_HTTP_TIMEOUT_SECS` passes through. The same hostile-environment test covers these.
 
 **What it exercises**
 - [ ] A7. One run makes, in order, with fixed inputs (the GSM8K seed of `e2e_build`/the
@@ -88,8 +109,17 @@ conditions on the `arc-build` entry (2026-11-24, A9).
   Each role is attempted even if an earlier one failed (B failing does not skip J or T; a later
   B phase is skipped when an earlier one failed, and reported as skipped). Every structured
   reply must pass D61 f's checks and the host validators exactly as in a build (no relaxed
-  path). The test passes only if every role passed; otherwise it fails listing each role's
-  outcome. Re-asks follow the default `max_format_retries` and are counted in the report.
+  path). Each call's outcome is one of: pass; schema failure (`PhaseError::Schema`); validator
+  failure after re-asks (`Invalid`); **truncated** (`max_tokens`, its own outcome, so a token
+  limit is never mistaken for format drift); refused; cost-cap or guard refusal; transport or
+  API error; skipped. The test passes only if every role passed. Otherwise it fails and lists
+  each role's outcome. Re-asks follow the default `max_format_retries` and are counted in the
+  report.
+  Plumbing (I3) is part of the pass rule:
+  - every reply carries usage;
+  - every call's charged cost is ≤ its reservation (a breach fails the run and is named);
+  - the guard's `RunReport` call counts per role equal the calls the report lists;
+  - no reservation is left open at the end.
 - [ ] A8. Report: printed to stdout at the end of every run (pass or fail, including after a
   cap refusal), one line per call: role, phase, model served, `input_tokens`, `output_tokens`,
   cache read/write tokens as the API reported them, the request's serialised bytes, whether it
@@ -98,13 +128,22 @@ conditions on the `arc-build` entry (2026-11-24, A9).
   result (A10). The format is stable, documented in the test's doc comment, and contains no
   model text beyond role/phase/status (no reply bodies; failure problems are quoted through
   `validate::quote`/`display_safe`).
-- [ ] A10. Calibration of D61 d: for each distinct reply schema (Phase 1, 2, 3, 4, J, T) one
-  pair of small calls with the same short system and user text, one with the format and one
-  without, small fixed `max_tokens`; the report gives per schema the difference in reported
-  `input_tokens` (the injected prompt plus the schema as the API counts it), the schema's
-  serialised bytes, and the maximum over schemas next to the current `structured_output_tokens`.
-  Nothing is written to `config/prices.toml`; the manager calibrates from the report. The
-  report also flags any structured call whose actual cost exceeded its reservation (D48).
+- [ ] A10. Calibration of D61 d. The prompt token count used throughout is **total prompt
+  tokens**: `input_tokens + cache_read + cache_write`, as D15 counts them (spec review M3; the
+  injected prompt may land in the cache counters).
+  1. For every structured call (A7 and the pairs below), the report prints the D61 d quantity
+     directly: excess = total prompt tokens − the request's serialised bytes. The bound charges
+     bytes + N per model, so N must cover the largest excess. The report gives the maximum excess
+     over all structured calls next to the current `structured_output_tokens` and flags any call
+     where the excess exceeded N.
+  2. Cross-check: for each distinct reply schema (Phase 1, 2, 3, 4, J, T), one pair of small
+     calls with the same short system and user text, one with the format and one without, at the
+     `max_tokens` of A6. The report gives the difference in total prompt tokens per schema, and
+     the schema's serialised bytes.
+  Nothing is written to `config/prices.toml`; the manager calibrates from the report. The run
+  measures Haiku 5.5 only. N also applies to Opus 5.5, whose injected prompt and tokenizer may
+  differ. The report says so, and the handoff gives the manager the margin question (Opus is
+  checked at Q6).
 
 **`arc-build` entry (manager conditions, 2026-11-24)**
 - [ ] A9. `arc-build` gains one public way to run a single T extraction of a query against
@@ -124,7 +163,7 @@ conditions on the `arc-build` entry (2026-11-24, A9).
   production build of any crate). The `e2e_live_lite` test itself does nothing but build the
   live client per A4/A6 and call that driver.
 - [ ] A12. Docs: D62 row in `docs/ARCHITECTURE.md`; `CLAUDE.md` Commands and
-  `docs/ORCHESTRATION.md` Gates table gain the `live-lite` line (only the user, by hand,
+  `docs/ORCHESTRATION.md` Gates table gain the `live lite` line (only the user, by hand,
   `ARC_LIVE=1`, cap $0.25, Haiku); `scripts/gate` usage/header updated.
 
 ## Bounds
@@ -151,10 +190,15 @@ Binding tests are mutation-confirmed.
   `gate fast|test|full|docs` never invoke it (stub cargo records args); `ARC_BUDGET_USD` exported
   as 0.25 when unset; `.env` present in the tree with a sentinel is never read (the sentinel is
   absent from output). Static check: no file under `.github/`, `.githooks`/prek config,
-  `scripts/` other than `gate` and its test names `live-lite` or `e2e_live_lite`.
+  `scripts/` other than `gate` and its test names `live lite` or `e2e_live_lite`; static check of A3a (entry points start with
+  `scripts/gate live`; settings still deny that prefix and `ARC_LIVE=1`); `scripts/gate live foo`
+  exits 64.
 - Cap (A5 a): paid fake with replies priced to cross $0.25 → the crossing call is never sent,
   spend ≤ cap + one overshoot, report still printed.
-- Worst case (A5 b): computes and asserts ≤ $0.25 and prints it.
+- Worst case (A5 b): computes worst-case spend and the largest single reservation, asserts
+  both conditions, prints both figures.
+- Truncation (A7): a fake `max_tokens` stop is reported as truncated, not as a schema failure.
+- Plumbing (A7): a fake reply charged above its reservation fails the run and is named.
 - Cap clamp (A4): `ARC_BUDGET_USD=5` → guard cap $0.25; `ARC_BUDGET_USD=0.10` → $0.10.
 - Haiku only (A6): hostile overrides in env → every recorded request is Haiku, fixed
   `max_tokens`, no fallbacks.
@@ -178,11 +222,25 @@ none.
 - Server-side fallback path (Haiku refuses fallbacks, I3).
 
 ## Alternatives considered
-n/a (not a one-way door). Considered and rejected in the lead's design: a `live-lite` sub-mode of
-`gate live` (it is cumulative and would run `gate test` first, ~7 min for a cents check); an
+n/a (not a one-way door). Considered: a separate level `scripts/gate live-lite` (spec draft 1),
+rejected after spec review M1 because the existing deny may not cover it and agents cannot edit settings; `live lite` is a
+non-cumulative argument form of `live` instead (making it cumulative would run `gate test` first,
+~7 min for a cents check). Also rejected: an
 `arc live-lite` CLI subcommand (`arc-cli` is in 02c's hands, and a test binary keeps it out of
 the shipped binary); counting tokens with the free `count_tokens` endpoint for calibration (a
 second API path outside the guard).
 
 ## Spec review
-Pending.
+`reviewer-spec` on `docs/slices/M5/04-live-lite.md` at `a3aad0fbe6743556d8b094d60d775ffa2d82ae52`:
+0 blockers, 3 majors, 4 minors (PR #158 comment 7144510852). Changes:
+- M1 (the deny rule may not cover `live-lite`): escalated. The manager chose the argument form
+  `scripts/gate live lite` (A1, A3a).
+- M2 (`max_tokens` and effort unpinned; truncation hidden): values pinned in A6, truncation is its
+  own outcome in A7.
+- M3 (calibration read `input_tokens` only, and the with/without difference instead of the D61 d
+  quantity): A10 now uses total prompt tokens and reports excess = prompt tokens − request bytes
+  per structured call. Haiku-only is noted, with the Opus margin as a manager question.
+- m1: masking of record, base URL and timeout added to A6.
+- m2: `gate live` named as the one other path in A1; `.claude/` added to the static check.
+- m3: A5 (b) reworded as a sufficient condition with two figures.
+- m4: plumbing pass rule added to A7.
