@@ -24,6 +24,8 @@ struct Fake {
     offset: Mutex<Duration>,
     rss: Mutex<Option<u64>>,
     rss_delay: Mutex<Duration>,
+    /// The kind of a failed measurement.
+    rss_error: Mutex<io::ErrorKind>,
     hook: Mutex<Option<Hook>>,
     fired: Mutex<Vec<(String, Duration, Instant)>>,
 }
@@ -36,6 +38,7 @@ impl Fake {
             offset: Mutex::new(Duration::ZERO),
             rss: Mutex::new(Some(rss)),
             rss_delay: Mutex::new(Duration::ZERO),
+            rss_error: Mutex::new(io::ErrorKind::Other),
             hook: Mutex::default(),
             fired: Mutex::default(),
         }
@@ -58,7 +61,7 @@ impl Probe for Fake {
         self.rss
             .lock()
             .unwrap()
-            .ok_or_else(|| io::Error::other("x"))
+            .ok_or_else(|| io::Error::from(*self.rss_error.lock().unwrap()))
     }
     fn terminate(&self, line: &str, grace: Duration) {
         let fired = (line.to_owned(), grace, Instant::now());
@@ -691,4 +694,21 @@ fn new_baseline_resets_failure_count() {
         "first failure of the new compile"
     );
     assert_eq!(lines(&w), NONE);
+}
+
+/// A3 (lead, r5): a measurement that timed out (its whole wait unmetered) ends the process at
+/// once; only fast failures count toward the tolerance.
+#[test]
+fn timed_out_measurement_fires_at_once() {
+    let w = dog(1000);
+    begin(&w, limits(60_000, 4000));
+    set_rss(&w, None);
+    *w.probe().rss_error.lock().unwrap() = io::ErrorKind::TimedOut;
+    assert_eq!(w.sample(), None);
+    assert_eq!(
+        lines(&w),
+        [line(
+            "resident memory measurement timed out (ending at once)"
+        )]
+    );
 }

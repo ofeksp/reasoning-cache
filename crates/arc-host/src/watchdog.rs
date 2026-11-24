@@ -25,7 +25,8 @@ use crate::{HostConfig, HostError};
 pub(crate) const MIN_POLL: Duration = Duration::from_millis(10);
 /// Longest accepted [`HostConfig::compile_poll_interval`].
 pub(crate) const MAX_POLL: Duration = Duration::from_secs(1);
-/// Consecutive failed RSS measurements that end the process (fewer are tolerated, D60 c).
+/// Consecutive fast-failing RSS measurements (a failed spawn, unparseable output) that end
+/// the process; fewer are tolerated. A timed-out measurement ends it at once (D60 c).
 pub(crate) const MAX_FAILED_MEASUREMENTS: u32 = 3;
 /// How long past the earliest deadline the timer wakes, so `elapsed > deadline` holds.
 const TIMER_SLACK: Duration = Duration::from_millis(1);
@@ -252,6 +253,14 @@ impl<P: Probe> Watchdog<P> {
                     self.fire(&mut state, &what);
                     return None;
                 }
+            }
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                // A measurement that hung to its timeout left the whole wait unmetered: end now.
+                self.fire(
+                    &mut state,
+                    "resident memory measurement timed out (ending at once)",
+                );
+                return None;
             }
             Err(e) => {
                 state.failures = state.failures.saturating_add(1);
