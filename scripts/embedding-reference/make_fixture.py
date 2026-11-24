@@ -116,7 +116,10 @@ def texts():
 def tiny_texts():
     """Texts in the tiny tokenizer's vocabulary (a, b, ab, é), longer than its 3-token window,
     and texts with literal special or added tokens (D21: plain text on both sides)."""
-    specials = ["<eos>ab", "x<bos>y", "<start_of_turn>user hi", "a <unused> b", "<pad>"]
+    # `<eos>a` and `b<pad>a`: the `>a` merge spans the literal token's end, so cutting the text at
+    # the literal (as kitoken does by default) would change the ids.
+    specials = ["<eos>ab", "x<bos>y", "<start_of_turn>user hi", "a <unused> b", "<pad>",
+                "<eos>a", "b<pad>a"]
     return ["a b ab a b a ab b a a b é", "b a", "ab ab a é b a", "a"] + specials, set(specials)
 
 

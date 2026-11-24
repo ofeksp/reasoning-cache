@@ -1603,3 +1603,27 @@ fn per_row_attention_matches_single_rows() {
         assert!(cosine(v, &e.embed_one(t).unwrap()) >= 0.999_99);
     }
 }
+
+/// An id past the embedding table never reaches the model (M5/01b: v1's tokenizer lists a
+/// special token at id 262144 of a 262,144-row table).
+#[test]
+fn ids_outside_the_embedding_table_are_an_error() {
+    let tokens = |ids: Vec<i64>| Tokens {
+        mask: vec![1; ids.len()],
+        batch: 1,
+        seq: ids.len(),
+        ids,
+    };
+    assert_eq!(
+        to_model_inputs(&tokens(vec![3, 15]), 16).unwrap().0,
+        [3, 15]
+    );
+    for bad in [vec![3, 16], vec![-1, 3], vec![3, i64::MAX]] {
+        let err = to_model_inputs(&tokens(bad.clone()), 16).unwrap_err();
+        assert!(
+            chain(&err).contains("embedding table"),
+            "{bad:?}: {}",
+            chain(&err)
+        );
+    }
+}

@@ -23,6 +23,24 @@ checked by the lead. Triage: PR comment 7132125824.
   that is spec-review m6: the token is not marked special in v1's `tokenizer.json`. Then fix the
   fixture's list of literal texts, not the Rust tokenizer.
 
+## M5/01b: real weights (PR #148)
+- `scripts/fetch-model.sh` with the fixed token verified all eight pins, including the four LFS
+  digests and the four reconstructed small configs, against real bytes.
+- `make_fixture.py` wrote the A17 fixture from `models/` in about 19 s (195 texts, 4.9 MB, files
+  under 1 MB).
+- Two bugs found by the real weights, fixed with offline tests:
+  `<image_soft_token>` (special, id 262144) was past the 262,144-row table and failed every load;
+  kitoken split text at literal `<bos>`/`<eos>`/`<pad>`/`<start_of_turn>`, so 9 of 10
+  literal-special texts got other ids than Hugging Face. `<start_of_turn>` is special in v1, so
+  spec-review m6 did not apply.
+- Measured (release, Apple M-series): card scores 0.30082 / 0.63610 / 0.49270 / 0.48888 (max
+  diff 2.8e-4, same order), top-2 margin 0.1434; load 1.07 s; card query + 4 documents ~160 ms;
+  195 texts ~40 s; ids 195/195; final cosine, Matryoshka 512/256/128 worst 1.000000; top-1
+  195/195; batched vs alone 1.0000000.
+- **Open:** the per-layer 1e-4 absolute tolerance is not reachable in f32 (residual stream up to
+  1.2e5; diffs 1.8e-4 to 7.4e-2, relative at most 1.0e-6). Waiting for the manager; the threshold
+  is unchanged, so `real_fixture_vectors_and_layers` fails on that check alone.
+
 ## Next
 1. Wire the real embedder into `arc` (arc-cli) and `arc-build`, after M4/15b merges. `embed` is
    CPU-bound and blocking, so async callers use `spawn_blocking`.

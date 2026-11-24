@@ -188,19 +188,21 @@ impl Fixture {
     }
 }
 
-/// Largest absolute difference of two equally shaped matrices; NaN or infinity anywhere fails.
-fn max_abs_diff(what: &str, got: &[Vec<f32>], want: &[Vec<f32>]) -> f32 {
+/// Largest absolute difference of two equally shaped matrices, and the largest absolute
+/// reference value (for scale); NaN or infinity anywhere fails.
+fn max_abs_diff(what: &str, got: &[Vec<f32>], want: &[Vec<f32>]) -> (f32, f32) {
     assert_eq!(got.len(), want.len(), "{what}: rows");
-    let mut worst = 0.0_f32;
+    let (mut worst, mut scale) = (0.0_f32, 0.0_f32);
     for (g, w) in got.iter().zip(want) {
         assert_eq!(g.len(), w.len(), "{what}: columns");
         for (a, b) in g.iter().zip(w) {
             let d = (a - b).abs();
             assert!(d.is_finite(), "{what}: non-finite ({a} vs {b})");
             worst = worst.max(d);
+            scale = scale.max(b.abs());
         }
     }
-    worst
+    (worst, scale)
 }
 
 /// The texts with literal special-token strings, listed here (D21), and the ids that must not
@@ -232,6 +234,7 @@ fn real_fixture_token_ids() {
     assert_eq!(listed, LITERAL_SPECIAL);
     // <pad> 0, <eos> 1, <bos> 2, <start_of_turn> 105 in the v1 vocabulary.
     let control = [0_i64, 1, 2, 105];
+    let mut failures = Vec::new();
     for (text, want, literal) in &texts {
         let got = prepare(
             e.config(),
@@ -242,22 +245,30 @@ fn real_fixture_token_ids() {
         .unwrap()
         .unwrap()
         .remove(0);
-        assert_eq!(&got, want, "{text:?}");
+        if &got != want {
+            println!("ids differ for {text:?}:\n  ours {got:?}\n  ref  {want:?}");
+            failures.push(format!("{text:?}"));
+        }
         if *literal {
             let inner = &got[1..got.len() - 1];
-            assert!(
-                inner.iter().all(|id| !control.contains(id)),
-                "{text:?}: control id inside {inner:?}"
-            );
+            if inner.iter().any(|id| control.contains(id)) {
+                failures.push(format!("{text:?}: control id inside {inner:?}"));
+            }
         }
     }
-    println!("ids equal for all {} texts", texts.len());
+    println!(
+        "ids equal for {} of {} texts",
+        texts.len() - failures.len(),
+        texts.len()
+    );
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 /// A17: per-layer max abs diff (short texts, every state; one text longer than the 257-token
 /// window, layer 0), final cosine, Matryoshka and top-1 neighbours over every text.
 #[test]
 #[ignore = "needs the real weights: run scripts/fetch-model.sh first"]
+#[allow(clippy::too_many_lines)] // one report over every A17 check
 fn real_fixture_vectors_and_layers() {
     let f = fixture();
     let e = real();
@@ -273,6 +284,8 @@ fn real_fixture_vectors_and_layers() {
         trace
     };
 
+    // Every check runs and reports; the test fails at the end if any did.
+    let mut failures: Vec<String> = Vec::new();
     for i in f.meta["traced"].as_array().unwrap() {
         let i = usize::try_from(i.as_u64().unwrap()).unwrap();
         let trace = state(&texts[i].1);
@@ -280,9 +293,15 @@ fn real_fixture_vectors_and_layers() {
         assert_eq!(trace.len(), want.len(), "text {i}: states");
         for (layer, (got, want)) in trace.iter().zip(&want).enumerate() {
             let got = got.squeeze(0).unwrap().to_vec2::<f32>().unwrap();
-            let diff = max_abs_diff(&format!("text {i} state {layer}"), &got, want);
-            println!("text {i} state {layer}: max abs diff {diff:.2e}");
-            assert!(diff <= 1e-4, "text {i} state {layer}: {diff}");
+            let (diff, scale) = max_abs_diff(&format!("text {i} state {layer}"), &got, want);
+            println!(
+                "text {i} state {layer}: max abs diff {diff:.2e} (max |ref| {scale:.3e}, \
+                 relative {:.2e})",
+                diff / scale.max(f32::MIN_POSITIVE)
+            );
+            if diff > 1e-4 {
+                failures.push(format!("text {i} state {layer}: {diff:.3e}"));
+            }
         }
     }
     let long = f.index("long_traced");
@@ -295,12 +314,14 @@ fn real_fixture_vectors_and_layers() {
         .unwrap()
         .to_vec2::<f32>()
         .unwrap();
-    let diff = max_abs_diff("long text layer 0", &got, &f.rows("long_layer0"));
+    let (diff, scale) = max_abs_diff("long text layer 0", &got, &f.rows("long_layer0"));
     println!(
-        "long text ({} tokens) layer 0: max abs diff {diff:.2e}",
+        "long text ({} tokens) layer 0: max abs diff {diff:.2e} (max |ref| {scale:.3e})",
         texts[long].1.len()
     );
-    assert!(diff <= 1e-4, "long text layer 0: {diff}");
+    if diff > 1e-4 {
+        failures.push(format!("long text layer 0: {diff:.3e}"));
+    }
 
     let start = Instant::now();
     let strs: Vec<&str> = texts.iter().map(|t| t.0).collect();
@@ -316,13 +337,14 @@ fn real_fixture_vectors_and_layers() {
         .collect();
     assert_eq!(got.len(), strs.len());
     assert_eq!(want.len(), strs.len());
-    let worst = got
-        .iter()
-        .zip(&want)
-        .map(|(g, w)| cos(g, w))
-        .fold(1.0_f32, f32::min);
+    let cosines: Vec<f32> = got.iter().zip(&want).map(|(g, w)| cos(g, w)).collect();
+    let worst = cosines.iter().copied().fold(1.0_f32, f32::min);
     println!("final cosine: worst {worst:.6}");
-    assert!(worst >= 0.9999, "{worst}");
+    for (k, c) in cosines.iter().enumerate() {
+        if *c < 0.9999 {
+            failures.push(format!("final cosine {c:.6} for {:?}", strs[k]));
+        }
+    }
 
     let top1 = |set: &[Embedding], i: usize| {
         (0..set.len())
@@ -334,7 +356,9 @@ fn real_fixture_vectors_and_layers() {
         .filter(|&i| top1(&got, i) == top1(&want, i))
         .count();
     println!("top-1 neighbour agreement: {agree}/{}", got.len());
-    assert_eq!(agree, got.len());
+    if agree != got.len() {
+        failures.push(format!("top-1 agreement {agree}/{}", got.len()));
+    }
 
     for dim in [512, 256, 128] {
         let config = e.config().clone().with_dim(dim).unwrap();
@@ -350,6 +374,9 @@ fn real_fixture_vectors_and_layers() {
             }
         }
         println!("matryoshka {dim}: worst cosine {worst:.6}");
-        assert!(worst >= 0.9999, "{dim}: {worst}");
+        if worst < 0.9999 {
+            failures.push(format!("matryoshka {dim}: {worst:.6}"));
+        }
     }
+    assert!(failures.is_empty(), "{failures:#?}");
 }

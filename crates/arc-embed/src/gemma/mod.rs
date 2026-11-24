@@ -490,8 +490,8 @@ impl GemmaEmbedder {
     /// Runs one padded sub-batch through the model: projected, not yet truncated or
     /// normalised, one vector per row.
     fn run_batch(&self, tokens: &Tokens) -> Result<Vec<Vec<f32>>, EmbedError> {
-        let (ids, mask) = to_model_inputs(tokens)?;
         let model = &self.loaded.model;
+        let (ids, mask) = to_model_inputs(tokens, model.arch().vocab)?;
         let hidden = model
             .encode(&ids, &mask, tokens.batch, tokens.seq, None)
             .map_err(candle_err)?;
@@ -502,14 +502,24 @@ impl GemmaEmbedder {
     }
 }
 
-/// Token ids as `u32` and the mask as `0/1` bytes.
-fn to_model_inputs(tokens: &Tokens) -> Result<(Vec<u32>, Vec<u8>), EmbedError> {
+/// Token ids as `u32` and the mask as `0/1` bytes. An id outside the embedding table (`vocab`
+/// rows) is an error, whatever the load-time bound promised (defence in depth, M5/01b).
+fn to_model_inputs(tokens: &Tokens, vocab: usize) -> Result<(Vec<u32>, Vec<u8>), EmbedError> {
     let ids = tokens
         .ids
         .iter()
-        .map(|&i| u32::try_from(i))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| backend_err("token id out of range", e))?;
+        .map(|&i| {
+            usize::try_from(i)
+                .ok()
+                .filter(|&i| i < vocab)
+                .and_then(|i| u32::try_from(i).ok())
+                .ok_or_else(|| {
+                    EmbedError::backend(format!(
+                        "token id {i} outside the {vocab}-row embedding table"
+                    ))
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let mask = tokens.mask.iter().map(|&m| u8::from(m != 0)).collect();
     Ok((ids, mask))
 }
