@@ -1,0 +1,567 @@
+<title>Reasoning Cache Architecture Review</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* Layout: one reading column, same visual system as the M4 report. Order = what the owner asked for most: unasked points → how it works → architecture → limits → unknowns → growth. */
+:root{
+  --bg:#f3f5f8; --surface:#ffffff; --ink:#152033; --muted:#5b6678; --line:#d5dbe4;
+  --accent:#2753d6; --accent-soft:#e3eafc;
+  --done:#1f8a5b; --done-soft:#dcf2e7; --wip:#c27a00; --wip-soft:#fbefd6; --bad:#c0392b; --bad-soft:#fbe3e0; --todo:#8a94a6; --todo-soft:#eceff3;
+  --f-display:"Space Grotesk",system-ui,sans-serif; --f-body:"Inter",system-ui,sans-serif; --f-mono:"JetBrains Mono",ui-monospace,Menlo,monospace;
+}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){
+  --bg:#0f1520; --surface:#171f2d; --ink:#e6ebf3; --muted:#9aa5b8; --line:#2b3547;
+  --accent:#7d9cff; --accent-soft:#1f2b4a;
+  --done:#4cc28c; --done-soft:#173628; --wip:#f0b14a; --wip-soft:#3a2d12; --bad:#ef7b6c; --bad-soft:#3c1d1a; --todo:#7f8aa0; --todo-soft:#222a38;
+  color-scheme:dark}}
+:root[data-theme="dark"]{
+  --bg:#0f1520; --surface:#171f2d; --ink:#e6ebf3; --muted:#9aa5b8; --line:#2b3547;
+  --accent:#7d9cff; --accent-soft:#1f2b4a;
+  --done:#4cc28c; --done-soft:#173628; --wip:#f0b14a; --wip-soft:#3a2d12; --bad:#ef7b6c; --bad-soft:#3c1d1a; --todo:#7f8aa0; --todo-soft:#222a38;
+  color-scheme:dark}
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--ink);font-family:var(--f-body);font-size:15px;line-height:1.55}
+.wrap{max-width:1000px;margin:0 auto;padding-block:28px 64px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));display:grid;gap:40px}
+h1,h2,h3{font-family:var(--f-display);text-wrap:balance;margin:0;line-height:1.2}
+h1{font-size:clamp(26px,4vw,36px)} h2{font-size:22px} h3{font-size:15.5px}
+p{margin:0}
+.eyebrow{font-family:var(--f-mono);font-size:11.5px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.mono,code{font-family:var(--f-mono);font-size:.86em}
+section{display:grid;gap:14px}
+.sh{display:grid;gap:4px}
+.take{font-size:16px;max-width:72ch}
+.take b{color:var(--accent)}
+.panel{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:18px;display:grid;gap:14px;min-width:0}
+.muted{color:var(--muted)} .small{font-size:13.5px}
+.pill{display:inline-flex;align-items:center;gap:6px;font-family:var(--f-mono);font-size:11.5px;padding:2px 9px;border-radius:999px;white-space:nowrap}
+.pill::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+.p-done{background:var(--done-soft);color:var(--done)} .p-wip{background:var(--wip-soft);color:var(--wip)} .p-todo{background:var(--todo-soft);color:var(--todo)} .p-bad{background:var(--bad-soft);color:var(--bad)} .p-acc{background:var(--accent-soft);color:var(--accent)}
+.lbl{font-family:var(--f-mono);font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+figure{margin:0;display:grid;gap:8px;min-width:0}
+figcaption{font-size:13px;color:var(--muted);max-width:80ch}
+.scroll{overflow-x:auto}
+svg{display:block;max-width:100%;height:auto}
+
+/* milestone ribbon */
+.ribbon{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:4px}
+@media (max-width:760px){.ribbon{grid-template-columns:repeat(4,minmax(0,1fr))}}
+.ms{border-top:4px solid var(--line);padding:6px 4px 0;display:grid;gap:1px;min-width:0}
+.ms b{font-family:var(--f-mono);font-size:12px}
+.ms span{font-size:12px;color:var(--muted);line-height:1.3}
+.ms.done{border-top-color:var(--done)} .ms.wip{border-top-color:var(--wip)} .ms.todo{border-top-style:dashed}
+.facts{display:flex;gap:18px;flex-wrap:wrap;font-variant-numeric:tabular-nums}
+.fact{display:grid;gap:0;border-left:3px solid var(--line);padding-left:10px}
+.fact b{font-family:var(--f-display);font-size:22px}
+.fact span{font-size:12.5px;color:var(--muted)}
+
+/* ranked points */
+.ranked{display:grid;gap:10px}
+.rk{display:grid;grid-template-columns:44px minmax(0,1fr);gap:14px;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px;align-items:start}
+.rk .n{font-family:var(--f-display);font-weight:700;font-size:30px;line-height:1;color:var(--accent)}
+.rk:nth-child(-n+3) .n{color:var(--wip)}
+.rk .body{display:grid;gap:8px;min-width:0}
+.rk .tags{display:flex;gap:6px;flex-wrap:wrap}
+.rk .cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px}
+@media (max-width:700px){.rk .cols{grid-template-columns:minmax(0,1fr)}}
+.rk .cols p{font-size:14px}
+.rk .act{border-left:3px solid var(--done);padding-left:10px}
+
+/* idea strip */
+.idea{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px}
+@media (max-width:760px){.idea{grid-template-columns:minmax(0,1fr)}}
+
+/* calculator */
+.calc{display:grid;grid-template-columns:minmax(0,260px) minmax(0,1fr);gap:18px}
+@media (max-width:760px){.calc{grid-template-columns:minmax(0,1fr)}}
+.ctl{display:grid;gap:12px;align-content:start}
+.ctl label{display:grid;gap:4px;font-size:13px}
+.ctl output{font-family:var(--f-mono);font-size:12.5px;color:var(--ink)}
+.ctl input[type=range]{width:100%;accent-color:var(--accent)}
+.seg{display:flex;gap:6px;flex-wrap:wrap}
+.sb{appearance:none;font:inherit;font-size:12.5px;border:1px solid var(--line);background:var(--surface);color:var(--ink);border-radius:999px;padding:4px 11px;cursor:pointer}
+.sb[aria-pressed="true"]{background:var(--ink);color:var(--surface);border-color:var(--ink)}
+.sb:focus-visible,.tb:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.readout{display:flex;gap:18px;flex-wrap:wrap;font-variant-numeric:tabular-nums}
+.readout div{display:grid}
+.readout b{font-family:var(--f-display);font-size:24px}
+.readout span{font-size:12px;color:var(--muted)}
+
+/* architecture */
+.tabs{display:flex;gap:6px;flex-wrap:wrap}
+.tb{appearance:none;font:inherit;font-size:13px;border:1px solid var(--line);background:var(--surface);color:var(--ink);border-radius:8px;padding:6px 12px;cursor:pointer}
+.tb[aria-selected="true"]{background:var(--accent-soft);border-color:var(--accent);color:var(--accent);font-weight:600}
+#arch .node{transition:opacity .2s}
+#arch .edge{transition:opacity .2s}
+#arch[data-mode="build"] .node:not(.b),#arch[data-mode="build"] .edge:not(.b){opacity:.18}
+#arch[data-mode="serve"] .node:not(.s),#arch[data-mode="serve"] .edge:not(.s){opacity:.18}
+@media (prefers-reduced-motion:reduce){#arch .node,#arch .edge{transition:none}}
+.box{fill:var(--surface);stroke:var(--line);stroke-width:1.5}
+.box.done{stroke:var(--done)} .box.wip{stroke:var(--wip)} .box.todo{stroke:var(--todo);stroke-dasharray:6 4} .box.ext{fill:var(--bg);stroke:var(--muted);stroke-dasharray:2 3}
+.t-title{font-family:var(--f-display);font-weight:600;font-size:14px;fill:var(--ink)}
+.t-line{font-family:var(--f-body);font-size:11.5px;fill:var(--muted)}
+.t-edge{font-family:var(--f-mono);font-size:10.5px;fill:var(--muted)}
+.t-st{font-family:var(--f-mono);font-size:10px}
+.st-done{fill:var(--done)} .st-wip{fill:var(--wip)} .st-todo{fill:var(--todo)} .st-ext{fill:var(--muted)}
+.ln{stroke:var(--muted);stroke-width:1.5;fill:none}
+.ln.todo{stroke-dasharray:5 4}
+.ah{fill:var(--muted)}
+.steps{display:grid;gap:6px;counter-reset:s}
+.stp{display:grid;grid-template-columns:28px minmax(0,1fr) auto;gap:10px;align-items:center;padding:8px 12px;border:1px solid var(--line);border-radius:8px;background:var(--surface)}
+.stp .k{font-family:var(--f-mono);font-size:12px;color:var(--accent);font-weight:600}
+.stp p{font-size:14px}
+.stp p small{display:block;color:var(--muted);font-size:12.5px}
+@media (max-width:560px){.stp{grid-template-columns:24px minmax(0,1fr)}.stp .pill{grid-column:2;justify-self:start}}
+.legend{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+
+/* limits */
+.lim{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+@media (max-width:820px){.lim{grid-template-columns:minmax(0,1fr)}}
+.lc{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px;display:grid;gap:10px;align-content:start;min-width:0}
+.lc ul{margin:0;padding:0;list-style:none;display:grid;gap:9px}
+.lc li{font-size:13.5px;display:grid;gap:1px;padding-left:12px;border-left:2px solid var(--line)}
+.lc li b{font-weight:600;color:var(--ink)}
+.lc li span{color:var(--muted)}
+
+/* unknowns */
+.unk{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+@media (max-width:760px){.unk{grid-template-columns:minmax(0,1fr)}}
+.uk{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px;display:grid;gap:6px;align-content:start;min-width:0}
+.uk .hd{display:flex;justify-content:space-between;gap:10px;align-items:start}
+.uk p{font-size:13.5px;color:var(--muted)}
+.uk p.ask{color:var(--ink)}
+
+/* growth */
+.gtab{width:100%;border-collapse:collapse;font-size:13.5px}
+.gtab th{font-family:var(--f-mono);font-size:11px;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);text-align:left;padding:6px 8px;border-bottom:1px solid var(--line)}
+.gtab td{padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+.gtab td:first-child{font-family:var(--f-mono);color:var(--accent);font-weight:600;width:28px}
+.dot-plan{fill:var(--done)} .dot-idea{fill:var(--accent)} .dot-new{fill:var(--wip)}
+.dot-t{font-family:var(--f-mono);font-size:11px;font-weight:600;fill:var(--surface)}
+.ax{stroke:var(--line);stroke-width:1}
+.ax-t{font-family:var(--f-mono);font-size:10.5px;fill:var(--muted)}
+.quad{fill:var(--done-soft)}
+footer{color:var(--muted);font-size:12.5px;display:grid;gap:4px;border-top:1px solid var(--line);padding-top:14px}
+</style>
+
+<div class="wrap">
+
+<header style="display:grid;gap:14px">
+  <div class="eyebrow">reasoning-cache · architecture review · 24 Nov 2026</div>
+  <h1>Reasoning cache: architecture review</h1>
+  <p class="take">We teach a computer to <b>solve a kind of problem once with an expensive model</b>, save that reasoning as small programs, and <b>answer similar questions later on the CPU</b> for a fraction of the price.</p>
+  <div class="ribbon" aria-label="Milestones">
+    <div class="ms done"><b>M0</b><span>Setup</span></div>
+    <div class="ms done"><b>M1</b><span>Memory + search</span></div>
+    <div class="ms done"><b>M2</b><span>Models + budget</span></div>
+    <div class="ms done"><b>M3</b><span>Sandbox</span></div>
+    <div class="ms done"><b>M4</b><span>Builder</span></div>
+    <div class="ms wip"><b>M5</b><span>Serve + MVP (now)</span></div>
+    <div class="ms todo"><b>M6</b><span>Evaluation</span></div>
+    <div class="ms todo"><b>M7</b><span>Stretch</span></div>
+  </div>
+  <div class="facts">
+    <div class="fact"><b>$0</b><span>spent on the API</span></div>
+    <div class="fact"><b>0</b><span>real model replies seen</span></div>
+    <div class="fact"><b>~60</b><span>recorded design decisions</span></div>
+    <div class="fact"><b>150+</b><span>pull requests</span></div>
+  </div>
+</header>
+
+<!-- ============ 1. UNASKED ============ -->
+<section id="know">
+  <div class="sh"><div class="eyebrow">1 · What you should know that you did not ask</div>
+  <h2>Six points, most important first</h2>
+  <p class="take">The machine is well built, but <b>every number that decides if it is worth it is still a guess</b>. The top three can change the plan.</p></div>
+  <div class="ranked">
+    <div class="rk"><span class="n">1</span><div class="body">
+      <div class="tags"><span class="pill p-bad">risk to the plan</span><span class="pill p-acc">act this week</span></div>
+      <h3>Nothing has met a real model yet</h3>
+      <div class="cols"><p><b>Why.</b> Five milestones, about 60 decisions, $0 spent. Every prompt and parser was tested against hand-written fakes. Whether Opus writes Rust that compiles, what a build costs, and where the match threshold sits are all unmeasured.</p>
+      <p class="act"><b>Do.</b> When the credit lands (about 27 Nov), run <code>live-lite</code> (~$0.25) and then the first real spike (~$2–5) before more hardening. Expect the results to change the serve specs.</p></div>
+    </div></div>
+    <div class="rk"><span class="n">2</span><div class="body">
+      <div class="tags"><span class="pill p-wip">money</span><span class="pill p-todo">estimate</span></div>
+      <h3>Our test problem type is the paper's worst case for money</h3>
+      <div class="cols"><p><b>Why.</b> In the paper, GSM8K-style word problems need about <b>90 reuses</b> to pay back one build. Hard problems (AIME) need about 13. Our hit model T is Haiku, roughly <b>3× dearer per hit</b> than the paper's 1B model (estimate), so our number is higher still. See section 2.</p>
+      <p class="act"><b>Do.</b> Keep GSM8K for the MVP: it proves the mechanism. Do not judge the economics on it. Add a harder problem class in M6, and look at a small local T model (growth option 4).</p></div>
+    </div></div>
+    <div class="rk"><span class="n">3</span><div class="body">
+      <div class="tags"><span class="pill p-bad">quality</span><span class="pill p-todo">not designed yet</span></div>
+      <h3>Nothing checks a cache's answer when it serves one</h3>
+      <div class="cols"><p><b>Why.</b> A false hit gives a wrong answer with a confident explanation. The build check reruns only the <i>original</i> question, so no check yet proves the cache works on new numbers. The paper's gate is only "miss or error". Our plan says "failed answer check → S", but no answer check exists or is designed.</p>
+      <p class="act"><b>Do.</b> In the serve spec, name the checks: value types and ranges, re-render the template with the extracted values, a margin over the second-best match. Report the false-hit rate on near misses as the main MVP number.</p></div>
+    </div></div>
+    <div class="rk"><span class="n">4</span><div class="body">
+      <div class="tags"><span class="pill p-bad">quality</span><span class="pill p-todo">open question</span></div>
+      <h3>A build needs the correct answer, and real users do not supply one</h3>
+      <div class="cols"><p><b>Why.</b> Every build takes a known-good answer (the "golden" file). Benchmarks have one. Real traffic does not. If S is wrong once, the cache repeats that mistake on every reuse.</p>
+      <p class="act"><b>Do.</b> Decide the source of truth before the system leaves benchmarks. Options: two independent S solves must agree; a person confirms; build only from verified problems.</p></div>
+    </div></div>
+    <div class="rk"><span class="n">5</span><div class="body">
+      <div class="tags"><span class="pill p-wip">money</span><span class="pill p-todo">estimate</span></div>
+      <h3>$200 a month limits evaluation more than it limits cost</h3>
+      <div class="cols"><p><b>Why.</b> If a build costs $1–8 (the plan's range), one month pays for about 25–200 builds, before judges, T calls and reruns. A paper-style test needs one build per problem. Results from 5 seeds will not be statistically strong.</p>
+      <p class="act"><b>Do.</b> Before M6, fix the evaluation size and its cost. Use the Batch API (50% off) and prompt caching. Decide early if a one-time budget raise is worth it.</p></div>
+    </div></div>
+    <div class="rk"><span class="n">6</span><div class="body">
+      <div class="tags"><span class="pill p-wip">platform</span><span class="pill p-acc">decision coming</span></div>
+      <h3>Live builds stay blocked after the container, and only one machine type is tested</h3>
+      <div class="cols"><p><b>Why.</b> The container work keeps live builds refused until a limit on compile time and memory is in place (D55 e). That choice is open. CI has been down for billing since 21 Nov, so no x86 Linux run has passed. All timings come from one Apple M4 Pro.</p>
+      <p class="act"><b>Do.</b> Choose: accept today's measured compile bounds for the MVP, or add a small watchdog first (the lead's advice). Restore CI or run one x86 Linux pass before the MVP run.</p></div>
+    </div></div>
+  </div>
+</section>
+
+<!-- ============ 2. HOW IT SOLVES ============ -->
+<section id="how">
+  <div class="sh"><div class="eyebrow">2 · How it solves the problem</div>
+  <h2>Pay a lot once, then pay very little per similar question</h2>
+  <p class="take">It pays only when one kind of question comes back <b>many times</b>. Build cost and hit rate decide that. The price of a hit barely matters.</p></div>
+
+  <figure class="panel">
+    <div class="scroll"><svg viewBox="0 0 900 250" role="img" aria-label="Without a cache, every question goes to the expensive model. With a cache, the first question pays for a build, and similar questions go to the cheap cache; unrelated questions still go to the expensive model.">
+      <defs><marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker></defs>
+      <text x="20" y="22" class="t-title">Today: every question goes to S</text>
+      <g>
+        <circle cx="40" cy="60" r="13" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="40" y="64" text-anchor="middle" class="t-st" fill="var(--accent)">Q1</text>
+        <circle cx="80" cy="60" r="13" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="80" y="64" text-anchor="middle" class="t-st" fill="var(--accent)">Q2</text>
+        <circle cx="120" cy="60" r="13" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="120" y="64" text-anchor="middle" class="t-st" fill="var(--accent)">Q3</text>
+        <circle cx="160" cy="60" r="13" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="160" y="64" text-anchor="middle" class="t-st" fill="var(--accent)">Q4</text>
+        <line x1="180" y1="60" x2="268" y2="60" class="ln" marker-end="url(#a1)"/>
+        <rect x="272" y="38" width="170" height="44" rx="8" class="box ext" style="stroke:var(--wip);stroke-dasharray:none;fill:var(--wip-soft)"/>
+        <text x="357" y="57" text-anchor="middle" class="t-title">S (Opus) solves</text>
+        <text x="357" y="73" text-anchor="middle" class="t-line">full price, every time</text>
+      </g>
+      <line x1="470" y1="20" x2="470" y2="235" class="ax"/>
+      <text x="490" y="22" class="t-title">With a cache</text>
+      <g>
+        <circle cx="510" cy="60" r="13" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="510" y="64" text-anchor="middle" class="t-st" fill="var(--accent)">Q1</text>
+        <line x1="526" y1="60" x2="600" y2="60" class="ln" marker-end="url(#a1)"/>
+        <text x="563" y="52" text-anchor="middle" class="t-edge">once</text>
+        <rect x="604" y="38" width="280" height="44" rx="8" class="box" style="stroke:var(--wip);fill:var(--wip-soft)"/>
+        <text x="744" y="57" text-anchor="middle" class="t-title">S solves, B builds the cache</text>
+        <text x="744" y="73" text-anchor="middle" class="t-line">12–84× the cost of one solve</text>
+
+        <circle cx="510" cy="130" r="13" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="510" y="134" text-anchor="middle" class="t-st" fill="var(--accent)">Q2</text>
+        <circle cx="550" cy="130" r="13" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="550" y="134" text-anchor="middle" class="t-st" fill="var(--accent)">Q3</text>
+        <line x1="566" y1="130" x2="600" y2="130" class="ln" marker-end="url(#a1)"/>
+        <rect x="604" y="108" width="280" height="44" rx="8" class="box" style="stroke:var(--done);fill:var(--done-soft)"/>
+        <text x="744" y="127" text-anchor="middle" class="t-title">Cache: match, T extracts, CPU runs</text>
+        <text x="744" y="143" text-anchor="middle" class="t-line">similar question, new numbers or words</text>
+
+        <circle cx="510" cy="200" r="13" fill="var(--todo-soft)" stroke="var(--todo)"/><text x="510" y="204" text-anchor="middle" class="t-st" fill="var(--todo)">Q4</text>
+        <line x1="526" y1="200" x2="600" y2="200" class="ln" marker-end="url(#a1)"/>
+        <text x="563" y="192" text-anchor="middle" class="t-edge">miss</text>
+        <rect x="604" y="178" width="280" height="44" rx="8" class="box ext"/>
+        <text x="744" y="197" text-anchor="middle" class="t-title">Falls back to S</text>
+        <text x="744" y="213" text-anchor="middle" class="t-line">unrelated, or the cache is unsure</text>
+      </g>
+    </svg></div>
+    <figcaption>The cache is a set of small programs that B (the builder model) writes from S's worked solution. Each program carries a "narration" of its steps, so every cached answer comes with an explanation.</figcaption>
+  </figure>
+
+  <div class="idea">
+    <figure class="panel">
+      <div class="lbl">The paper's own numbers · reuses needed to pay back one build</div>
+      <svg viewBox="0 0 460 300" role="img" aria-label="Break-even reuses per benchmark from the paper: GSM8K 89, MMLU-Pro 43, MATH-500 31, SciBench 29, GPQA Diamond 26, AIME 2024 13, AIME 2026 13, AIME 2025 12.">
+        <line x1="110" y1="20" x2="110" y2="274" class="ax"/>
+        <line x1="185" y1="20" x2="185" y2="274" class="ax" stroke-dasharray="2 3"/>
+        <line x1="260" y1="20" x2="260" y2="274" class="ax" stroke-dasharray="2 3"/>
+        <line x1="335" y1="20" x2="335" y2="274" class="ax" stroke-dasharray="2 3"/>
+        <line x1="410" y1="20" x2="410" y2="274" class="ax" stroke-dasharray="2 3"/>
+        <text x="110" y="290" text-anchor="middle" class="ax-t">0</text>
+        <text x="185" y="290" text-anchor="middle" class="ax-t">25</text>
+        <text x="260" y="290" text-anchor="middle" class="ax-t">50</text>
+        <text x="335" y="290" text-anchor="middle" class="ax-t">75</text>
+        <text x="410" y="290" text-anchor="middle" class="ax-t">100</text>
+        <g class="t-line">
+          <text x="102" y="38" text-anchor="end" style="fill:var(--ink);font-weight:600">GSM8K (ours)</text><rect x="110" y="25" width="267" height="20" rx="3" fill="var(--wip)"/><text x="383" y="39" class="ax-t" style="fill:var(--ink)">89</text>
+          <text x="102" y="70" text-anchor="end">MMLU-Pro</text><rect x="110" y="57" width="129" height="20" rx="3" fill="var(--todo)"/><text x="245" y="71" class="ax-t">43</text>
+          <text x="102" y="102" text-anchor="end">MATH-500</text><rect x="110" y="89" width="93" height="20" rx="3" fill="var(--todo)"/><text x="209" y="103" class="ax-t">31</text>
+          <text x="102" y="134" text-anchor="end">SciBench</text><rect x="110" y="121" width="87" height="20" rx="3" fill="var(--todo)"/><text x="203" y="135" class="ax-t">29</text>
+          <text x="102" y="166" text-anchor="end">GPQA</text><rect x="110" y="153" width="78" height="20" rx="3" fill="var(--todo)"/><text x="194" y="167" class="ax-t">26</text>
+          <text x="102" y="198" text-anchor="end">AIME '24</text><rect x="110" y="185" width="39" height="20" rx="3" fill="var(--done)"/><text x="155" y="199" class="ax-t">13</text>
+          <text x="102" y="230" text-anchor="end">AIME '26</text><rect x="110" y="217" width="39" height="20" rx="3" fill="var(--done)"/><text x="155" y="231" class="ax-t">13</text>
+          <text x="102" y="262" text-anchor="end">AIME '25</text><rect x="110" y="249" width="36" height="20" rx="3" fill="var(--done)"/><text x="152" y="263" class="ax-t">12</text>
+        </g>
+      </svg>
+      <figcaption>Computed from the paper's Table 2 as Build× ÷ (1 − 1/Savings×). The paper states about 13 for AIME and about 90 for GSM8K (§3.6). The cache's accuracy matched or beat S on 7 of 8 sets (GSM8K: 98.0% vs 98.5%).</figcaption>
+    </figure>
+
+    <figure class="panel">
+      <div class="lbl">Our prices · try it</div>
+      <div class="ctl">
+        <div class="seg" role="group" aria-label="Presets">
+          <button class="sb" id="pg" aria-pressed="true">GSM8K-like</button>
+          <button class="sb" id="pa" aria-pressed="false">AIME-like</button>
+          <button class="sb" id="pc" aria-pressed="false">$10 build cap</button>
+        </div>
+        <label for="iS">S cost per solve <output id="oS"></output></label>
+        <input type="range" id="iS" min="0" max="100" step="1">
+        <label for="iB">Build cost, × one solve <output id="oB"></output></label>
+        <input type="range" id="iB" min="5" max="100" step="1">
+        <label for="iH">Questions in the class that hit <output id="oH"></output></label>
+        <input type="range" id="iH" min="20" max="100" step="5">
+        <label for="iT">Hit cost (T model)
+          <select id="iT"><option value="0.002">Haiku 5.5 ≈ $0.002 (ours, est.)</option><option value="0.0006">Paper's 1B ≈ $0.0006 (est.)</option></select></label>
+      </div>
+      <div class="readout"><div><b id="rBE">–</b><span>questions to break even</span></div><div><b id="rX">–</b><span>cheaper per hit</span></div></div>
+    </figure>
+  </div>
+  <figure class="panel">
+    <div class="scroll"><svg id="cc" viewBox="0 0 900 280" role="img" aria-label="Total cost as the number of similar questions grows: a straight line for always asking S, and a line that starts high and rises slowly for the cache. They cross at the break-even point."></svg></div>
+    <figcaption>Total spend as similar questions arrive. Estimates: S per solve and hit cost use the paper's GSM8K token counts (App. C) at our list prices; the plan's S figure for a long solve is $0.10. A miss costs one S solve. False hits are not priced here; they cost trust, not money.</figcaption>
+  </figure>
+</section>
+
+<!-- ============ 3. ARCHITECTURE ============ -->
+<section id="arch-s">
+  <div class="sh"><div class="eyebrow">3 · Architecture</div>
+  <h2>Two pipelines share one set of parts</h2>
+  <p class="take">The <b>build</b> side exists and is tested on replayed replies. The <b>serve</b> side is the M5 work. Model-written code only ever runs inside a sandbox.</p></div>
+  <div class="panel">
+    <div class="tabs" role="tablist" aria-label="Show a flow">
+      <button class="tb" role="tab" id="t-all" aria-selected="true" data-m="all">All parts</button>
+      <button class="tb" role="tab" id="t-build" aria-selected="false" data-m="build">Build flow</button>
+      <button class="tb" role="tab" id="t-serve" aria-selected="false" data-m="serve">Serve flow</button>
+    </div>
+    <div class="legend small"><span class="pill p-done">built</span><span class="pill p-wip">in work</span><span class="pill p-todo">planned</span><span class="pill p-acc">outside</span></div>
+    <figure>
+      <div class="scroll"><svg id="arch" data-mode="all" viewBox="0 0 970 550" role="img" aria-label="Architecture: you call the arc command; it starts the build pipeline (built) or the serve pipeline (planned). Both use, through in-process calls, the model client with the budget guard, the wasm sandbox, the embedder, the core data structures and the signed cache store. The model client calls the Anthropic API; the sandbox compiles in a container; the embedder loads local weights.">
+        <defs><marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker></defs>
+        <!-- edges -->
+        <g class="edge b s"><line x1="440" y1="48" x2="506" y2="48" class="ln" marker-end="url(#a2)"/><text x="473" y="40" text-anchor="middle" class="t-edge">asks</text></g>
+        <g class="edge b"><path d="M560,76 V100 H260 V120" class="ln" marker-end="url(#a2)"/><text x="410" y="94" text-anchor="middle" class="t-edge">arc build</text></g>
+        <g class="edge s"><path d="M690,76 V120" class="ln todo" marker-end="url(#a2)"/><text x="698" y="104" class="t-edge">arc ask (planned)</text></g>
+        <g class="edge b"><line x1="260" y1="256" x2="260" y2="290" class="ln"/></g>
+        <g class="edge s"><line x1="720" y1="256" x2="720" y2="290" class="ln todo"/></g>
+        <g class="edge b s"><line x1="111" y1="290" x2="874" y2="290" class="ln"/><text x="600" y="283" text-anchor="middle" class="t-edge">in-process calls</text>
+          <path d="M111,290 V318" class="ln" marker-end="url(#a2)"/><path d="M328,290 V318" class="ln" marker-end="url(#a2)"/><path d="M535,290 V318" class="ln" marker-end="url(#a2)"/><path d="M707,290 V318" class="ln" marker-end="url(#a2)"/><path d="M874,290 V318" class="ln" marker-end="url(#a2)"/></g>
+        <g class="edge b s"><path d="M111,440 V476" class="ln" marker-end="url(#a2)"/><text x="119" y="463" class="t-edge">paid HTTPS, capped</text></g>
+        <g class="edge b"><path d="M328,440 V476" class="ln" marker-end="url(#a2)"/><text x="336" y="463" class="t-edge">compile Rust → wasm</text></g>
+        <g class="edge s b"><path d="M535,440 V476" class="ln" marker-end="url(#a2)"/><text x="543" y="463" class="t-edge">loads</text></g>
+
+        <!-- row 1 -->
+        <g class="node b s"><rect x="250" y="20" width="190" height="56" rx="8" class="box ext"/><text x="345" y="44" text-anchor="middle" class="t-title">You, or an agent</text><text x="345" y="62" text-anchor="middle" class="t-line">a question, or a seed problem</text></g>
+        <g class="node b s"><rect x="510" y="20" width="230" height="56" rx="8" class="box done"/><text x="526" y="44" class="t-title">arc command</text><text x="726" y="44" text-anchor="end" class="t-st st-done">built</text><text x="526" y="62" class="t-line">build today; ask comes in M5</text></g>
+
+        <!-- row 2 -->
+        <g class="node b"><rect x="60" y="124" width="400" height="132" rx="8" class="box done"/><text x="76" y="148" class="t-title">Build pipeline</text><text x="444" y="148" text-anchor="end" class="t-st st-done">built · replay-tested</text>
+          <text x="76" y="172" class="t-line">B: isolate · break into steps · find values · plan</text>
+          <text x="76" y="192" class="t-line">B writes Rust → compile → run → J judges (5 tries)</text>
+          <text x="76" y="212" class="t-line">Root check: right answer, then T extracts values ×3</text>
+          <text x="76" y="232" class="t-line">Save signed cache · $10 cap per build</text></g>
+        <g class="node s"><rect x="520" y="124" width="400" height="132" rx="8" class="box todo"/><text x="536" y="148" class="t-title">Serve pipeline</text><text x="904" y="148" text-anchor="end" class="t-st st-todo">planned</text>
+          <text x="536" y="172" class="t-line">IS1 match the question to an entry key (embedding)</text>
+          <text x="536" y="192" class="t-line">IS2 T extracts the values from the question</text>
+          <text x="536" y="212" class="t-line">IS3 run the cache in the sandbox, on the CPU</text>
+          <text x="536" y="232" class="t-line">IS4 answer + narration · any doubt → ask S</text></g>
+
+        <!-- row 3 -->
+        <g class="node b s"><rect x="16" y="322" width="190" height="118" rx="8" class="box done"/><text x="30" y="345" class="t-title">Model client</text><text x="192" y="345" text-anchor="end" class="t-st st-done">built</text>
+          <text x="30" y="366" class="t-line">Roles S · B · T · J · G</text><text x="30" y="384" class="t-line">Budget guard + ledger</text><text x="30" y="402" class="t-line">Replay: tests cost $0</text><text x="30" y="420" class="t-line" style="fill:var(--wip)">Reply schemas: in work</text></g>
+        <g class="node b s"><rect x="218" y="322" width="220" height="118" rx="8" class="box done"/><text x="232" y="345" class="t-title">Sandbox</text><text x="424" y="345" text-anchor="end" class="t-st st-done">built</text>
+          <text x="232" y="366" class="t-line">wasm, run by wasmtime</text><text x="232" y="384" class="t-line">No files, network, clock</text><text x="232" y="402" class="t-line">load · do · narrate · lm …</text><text x="232" y="420" class="t-line">Source check + compiler</text></g>
+        <g class="node b s"><rect x="450" y="322" width="170" height="118" rx="8" class="box wip"/><text x="464" y="345" class="t-title">Embedder</text><text x="606" y="345" text-anchor="end" class="t-st st-wip">in work</text>
+          <text x="464" y="366" class="t-line">EmbeddingGemma 300M</text><text x="464" y="384" class="t-line">CPU, 768 numbers</text><text x="464" y="402" class="t-line">Fake one in tests</text><text x="464" y="420" class="t-line">Exact cosine search</text></g>
+        <g class="node b s"><rect x="632" y="322" width="150" height="118" rx="8" class="box done"/><text x="646" y="345" class="t-title">Core data</text><text x="768" y="345" text-anchor="end" class="t-st st-done">built</text>
+          <text x="646" y="366" class="t-line">Memory layers</text><text x="646" y="384" class="t-line">Function registry</text><text x="646" y="402" class="t-line">Entry-key registry</text><text x="646" y="420" class="t-line">Pure data, no I/O</text></g>
+        <g class="node b s"><rect x="794" y="322" width="160" height="118" rx="8" class="box done"/><text x="808" y="345" class="t-title">Cache store</text><text x="940" y="345" text-anchor="end" class="t-st st-done">built</text>
+          <text x="808" y="366" class="t-line">Signed manifest</text><text x="808" y="384" class="t-line">wasm files by hash</text><text x="808" y="402" class="t-line">Key on this machine</text><text x="808" y="420" class="t-line">Loads only for you</text></g>
+
+        <!-- row 4 -->
+        <g class="node b s"><rect x="16" y="480" width="190" height="56" rx="8" class="box ext"/><text x="111" y="503" text-anchor="middle" class="t-title">Anthropic API</text><text x="111" y="521" text-anchor="middle" class="t-line">Opus: S B J G · Haiku: T</text></g>
+        <g class="node b"><rect x="218" y="480" width="220" height="56" rx="8" class="box wip"/><text x="232" y="503" class="t-title">Build container</text><text x="424" y="503" text-anchor="end" class="t-st st-wip">in review</text><text x="232" y="521" class="t-line">docker or podman, locked down</text></g>
+        <g class="node s"><rect x="450" y="480" width="170" height="56" rx="8" class="box wip"/><text x="464" y="503" class="t-title">Model weights</text><text x="464" y="521" class="t-line">1.2 GB, pinned, not in git</text></g>
+      </svg></div>
+      <figcaption id="arch-cap">All parts. Pick a flow to light up the parts it uses. Every paid call goes through one budget guard: $10 per build, $200 per month.</figcaption>
+    </figure>
+    <div class="steps" id="steps"></div>
+  </div>
+</section>
+
+<!-- ============ 4. LIMITS ============ -->
+<section id="limits">
+  <div class="sh"><div class="eyebrow">4 · Limits</div>
+  <h2>What it cannot do, by design or by budget</h2>
+  <p class="take">A cache covers <b>one kind of problem</b>, on <b>one machine</b>, for <b>one user</b>. It only computes. It cannot look things up.</p></div>
+  <div class="lim">
+    <div class="lc"><span class="pill p-acc">technical</span><ul>
+      <li><b>One user, one machine</b><span>A cache is signed with a key on this Mac. A copied cache is refused. Sharing needs a new trust design.</span></li>
+      <li><b>Every Rust try needs a compile</b><span>About 7 s cold and 1 s warm per function here; the container adds time we have not measured. The paper's Python needs none.</span></li>
+      <li><b>Caches only compute</b><span>No files, network, clock or random. The "tool" primitive has no tools yet.</span></li>
+      <li><b>One test machine</b><span>Apple M4 Pro and an ARM Linux VM. x86 Linux never ran.</span></li>
+      <li><b>No service yet</b><span>No server, no concurrency design. Today it is a command-line tool.</span></li>
+    </ul></div>
+    <div class="lc"><span class="pill p-wip">money</span><ul>
+      <li><b>Needs repeats</b><span>About 13–90 reuses of one problem kind before a build pays back (paper §3.6).</span></li>
+      <li><b>Builds are expensive</b><span>12–84× one solve; our cap is $10 per build.</span></li>
+      <li><b>Hits cost more than in the paper</b><span>Haiku as T is roughly 3× dearer per hit than the paper's 1B model (estimate).</span></li>
+      <li><b>Small budget</b><span>$200 per month, a $20 prepaid balance until the included credit arrives.</span></li>
+    </ul></div>
+    <div class="lc"><span class="pill p-bad">the paper's approach</span><ul>
+      <li><b>No creative tasks</b><span>The authors limit it to tasks that "do not require a great deal of creativity" (§4).</span></li>
+      <li><b>One reasoning shape per cache</b><span>A question with an extra step is a different class. It should miss, but it may match.</span></li>
+      <li><b>No confidence signal</b><span>The gate is "miss or error" (Fig. 1). A wrong but well-formed answer passes.</span></li>
+      <li><b>Not measured by the paper</b><span>False hits, hit rate on real traffic, and the match threshold value.</span></li>
+      <li><b>No merging of similar functions</b><span>Left open by the authors (§4).</span></li>
+    </ul></div>
+  </div>
+</section>
+
+<!-- ============ 5. UNKNOWNS ============ -->
+<section id="unknown">
+  <div class="sh"><div class="eyebrow">5 · Not yet thought through</div>
+  <h2>Gaps I found, and the question each one raises</h2>
+  <p class="take">Most gaps sit on the <b>serve side</b> and in <b>real use</b>. The build side has been reviewed hard.</p></div>
+  <div class="unk">
+    <div class="uk"><div class="hd"><h3>Does one seed cover its class?</h3><span class="pill p-todo">unknown</span></div>
+      <p>B chooses which values are parameters. If it misses one, a variant that changes it gives a wrong answer. Only 2–3 hand-written variants test this in the MVP.</p>
+      <p class="ask">Ask: in M6, generate variants with G and count false hits, not only passes.</p></div>
+    <div class="uk"><div class="hd"><h3>Will the threshold hold as caches grow?</h3><span class="pill p-todo">unknown</span></div>
+      <p>The plan calibrates on about 10 questions with one cache. With hundreds of entry keys, near neighbours crowd each other. Today's default, 0.5, is a placeholder.</p>
+      <p class="ask">Ask: plan for a threshold per entry key, plus a minimum gap to the runner-up.</p></div>
+    <div class="uk"><div class="hd"><h3>Is the judge independent?</h3><span class="pill p-todo">unknown</span></div>
+      <p>B and J are both Opus 5.5. Two judges of the same model can share the same blind spot, so "both agree" is weaker than it looks.</p>
+      <p class="ask">Ask: try one judge on a different model in M6 and compare.</p></div>
+    <div class="uk"><div class="hd"><h3>Will Opus write Rust that compiles?</h3><span class="pill p-todo">unknown</span></div>
+      <p>The paper uses Python and gives no build success rate at all. Rust is stricter, and our sandbox forbids common tools such as HashMap.</p>
+      <p class="ask">Ask: log tries per function in the first live build; set a stop rule if it is poor.</p></div>
+    <div class="uk"><div class="hd"><h3>How fast is a hit?</h3><span class="pill p-todo">unknown</span></div>
+      <p>The cache itself ran in under 1 ms. The T call over the network probably dominates, at about a second. The real embedder's speed per question is not measured.</p>
+      <p class="ask">Ask: time each serve step in the MVP test.</p></div>
+    <div class="uk"><div class="hd"><h3>How does a cache age?</h3><span class="pill p-todo">not designed</span></div>
+      <p>A new T model can extract values differently. A cache found wrong has no "forget" path. Nothing records which model versions built a cache.</p>
+      <p class="ask">Ask: store model versions in the manifest; add a way to retire a cache.</p></div>
+    <div class="uk"><div class="hd"><h3>What do caches keep about users?</h3><span class="pill p-todo">not designed</span></div>
+      <p>The original question is saved as an entry key, and misses will be logged for review. Personal data in a question stays on disk.</p>
+      <p class="ask">Ask: decide what is kept, and for how long, before any real user data.</p></div>
+    <div class="uk"><div class="hd"><h3>What result means "it works"?</h3><span class="pill p-todo">open</span></div>
+      <p>The MVP is pass or fail on about 6 questions. That proves the parts connect. It does not prove accuracy or savings.</p>
+      <p class="ask">Ask: set M6 targets now, for example false hits below 1% and break-even under 50 reuses.</p></div>
+  </div>
+</section>
+
+<!-- ============ 6. GROWTH ============ -->
+<section id="growth">
+  <div class="sh"><div class="eyebrow">6 · Growth options</div>
+  <h2>Where the project can go next</h2>
+  <p class="take">The cheap, high-value moves are <b>evaluation savings</b> and a <b>service agents can call</b>. The big bet is <b>no model at all on a hit</b>.</p></div>
+  <div class="idea">
+    <figure class="panel">
+      <svg viewBox="0 0 460 330" role="img" aria-label="Effort against value for ten growth options; the top-left area marks low effort and high value.">
+        <rect x="50" y="20" width="185" height="135" class="quad"/>
+        <text x="58" y="36" class="ax-t" style="fill:var(--done)">do soon</text>
+        <line x1="50" y1="290" x2="440" y2="290" class="ax"/><line x1="50" y1="20" x2="50" y2="290" class="ax"/>
+        <text x="245" y="320" text-anchor="middle" class="ax-t">effort →</text>
+        <text x="16" y="155" text-anchor="middle" class="ax-t" transform="rotate(-90 16 155)">value →</text>
+        <text x="60" y="306" class="ax-t">small</text><text x="440" y="306" text-anchor="end" class="ax-t">a milestone</text>
+        <!-- x = 50 + (e-1)*97.5 ; y = 290 - (v-1)*67.5 -->
+        <g><circle cx="99" cy="121" r="12" class="dot-plan"/><text x="99" y="125" text-anchor="middle" class="dot-t">1</text></g>
+        <g><circle cx="148" cy="189" r="12" class="dot-idea"/><text x="148" y="193" text-anchor="middle" class="dot-t">2</text></g>
+        <g><circle cx="196" cy="87" r="12" class="dot-new"/><text x="196" y="91" text-anchor="middle" class="dot-t">3</text></g>
+        <g><circle cx="294" cy="87" r="12" class="dot-new"/><text x="294" y="91" text-anchor="middle" class="dot-t">4</text></g>
+        <g><circle cx="245" cy="54" r="12" class="dot-plan"/><text x="245" y="58" text-anchor="middle" class="dot-t">5</text></g>
+        <g><circle cx="196" cy="155" r="12" class="dot-new"/><text x="196" y="159" text-anchor="middle" class="dot-t">6</text></g>
+        <g><circle cx="294" cy="141" r="12" class="dot-idea"/><text x="294" y="145" text-anchor="middle" class="dot-t">7</text></g>
+        <g><circle cx="391" cy="74" r="12" class="dot-idea"/><text x="391" y="78" text-anchor="middle" class="dot-t">8</text></g>
+        <g><circle cx="342" cy="202" r="12" class="dot-idea"/><text x="342" y="206" text-anchor="middle" class="dot-t">9</text></g>
+        <g><circle cx="391" cy="155" r="12" class="dot-new"/><text x="391" y="159" text-anchor="middle" class="dot-t">10</text></g>
+      </svg>
+      <div class="legend small"><span class="pill p-done">in the plan</span><span class="pill p-acc">your ideas</span><span class="pill p-wip">new here</span></div>
+      <figcaption>Rough placement by judgement, not measured. Value assumes the MVP works.</figcaption>
+    </figure>
+    <div class="panel scroll">
+      <table class="gtab">
+        <thead><tr><th>#</th><th>Option</th><th>Why</th></tr></thead>
+        <tbody>
+          <tr><td>1</td><td>Batch API + prompt caching for evaluation</td><td>Up to 50% off; stretches the $200. Planned for M7; worth moving to M6.</td></tr>
+          <tr><td>2</td><td>Exact-format fast path (your I1)</td><td>Skips T when the question matches the template exactly. Best for machine-made traffic.</td></tr>
+          <tr><td>3</td><td>A service agents can call</td><td>A local server or tool for Claude Code and other agents. Real repeat traffic shows if it pays.</td></tr>
+          <tr><td>4</td><td>Small local T model on the CPU</td><td>The paper used a 1B model. Cheaper, faster and offline hits; fits the embedder work already done.</td></tr>
+          <tr><td>5</td><td>Many seeds, one master cache</td><td>Needed for anything past one problem kind (M6).</td></tr>
+          <tr><td>6</td><td>Learn from misses</td><td>Logged misses become a queue of new seeds to build, ranked by how often they come back.</td></tr>
+          <tr><td>7</td><td>B as a multi-turn agent</td><td>May raise build success. Decided after the first live build gives a baseline.</td></tr>
+          <tr><td>8</td><td>No model on a hit (your I4)</td><td>Hits cost almost nothing and repeat exactly. Parked until M6 numbers exist.</td></tr>
+          <tr><td>9</td><td>Share caches between people</td><td>Needs a new trust design. Not a goal before M7.</td></tr>
+          <tr><td>10</td><td>Domains beyond math</td><td>Repeated business questions and tool workflows. Needs tools in the sandbox; fit unknown.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <span>Sources: paper arXiv:2611.09891 (Table 2, §3.4–3.6, §4, Fig. 1); repo <span class="mono">docs/PLAN.md</span>, <span class="mono">docs/ARCHITECTURE.md</span> (D2, D29, D44, D45, D55, D61), <span class="mono">docs/ideas.md</span>, <span class="mono">docs/proposals/</span>, <span class="mono">config/prices.toml</span>, <span class="mono">wit/arc-cache.wit</span>.</span>
+  <span>Details for agents: <span class="mono">docs/overview/architecture-review.html</span> (this page), <span class="mono">docs/milestones/M4.md</span>, <span class="mono">docs/slices/M5/</span>. Estimates are marked; prices as of 2026-11-22.</span>
+</footer>
+</div>
+
+<script>
+(function(){
+const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+
+/* ---------- architecture flows ---------- */
+const FLOWS={
+ all:{cap:"All parts. Pick a flow to light up the parts it uses. Every paid call goes through one budget guard: $10 per build, $200 per month.",steps:[]},
+ build:{cap:"Build flow: one seed problem becomes a saved cache. Built and tested on replayed model replies; never run against a real model.",steps:[
+  ["You give three files","the problem, S's written solution, the correct answer. S's solve is not wired in yet: you supply its text.","done","built"],
+  ["B reads the solution","isolate the question, break the reasoning into steps, find the values that can change, plan the functions","done","built"],
+  ["B writes each function in Rust","the host checks the source and compiles it to wasm; on your Mac this moves into a container","wip","container in review"],
+  ["Run it in the sandbox, J judges","it must narrate its steps; a fail goes back to B, at most 5 tries","done","built"],
+  ["Check the whole cache","right answer on the seed; then T extracts the values 3 times from the same question","done","built"],
+  ["Save it signed","entry keys = the template and the original question; loads only for you","done","built"]]},
+ serve:{cap:"Serve flow: a new question gets a cache answer or falls back to S. This is the M5 work; only the sandbox run exists today.",steps:[
+  ["A new question arrives","through a new arc ask command","todo","planned"],
+  ["IS1 · match","embed the question, find the nearest entry key; below the threshold → S. Top-2 scores are logged","wip","embedder in work"],
+  ["IS2 · extract","T fills the template's values, in a checked reply format","todo","planned"],
+  ["IS3 · run","the cache runs on those values in the sandbox, on the CPU","done","sandbox built"],
+  ["IS4 · answer","the answer plus its narration; any failed or unsure step → S","todo","planned"],
+  ["Log for review","scores, misses and fallbacks, so a person can check them later","todo","planned"]]}
+};
+const PILL={done:"p-done",wip:"p-wip",todo:"p-todo"};
+function setMode(m){
+  $("#arch").setAttribute("data-mode",m);
+  $$(".tb").forEach(b=>b.setAttribute("aria-selected",String(b.dataset.m===m)));
+  $("#arch-cap").textContent=FLOWS[m].cap;
+  $("#steps").innerHTML=FLOWS[m].steps.map((s,i)=>`<div class="stp"><span class="k">${i+1}</span><p>${esc(s[0])}<small>${esc(s[1])}</small></p><span class="pill ${PILL[s[2]]}">${esc(s[3])}</span></div>`).join("");
+}
+$$(".tb").forEach(b=>b.addEventListener("click",()=>setMode(b.dataset.m)));
+setMode("all");
+
+/* ---------- break-even calculator ---------- */
+// S slider is log-scaled: 0..100 -> $0.005..$0.50
+const sFromPos=p=>0.005*Math.pow(100,p/100), posFromS=s=>Math.round(100*Math.log(s/0.005)/Math.log(100));
+const PRE={pg:{S:0.01,B:84,H:100,T:"0.002"},pa:{S:0.10,B:12,H:100,T:"0.002"},pc:{S:0.10,B:100,H:100,T:"0.002"}};
+function preset(id){const p=PRE[id];$("#iS").value=posFromS(p.S);$("#iB").value=p.B;$("#iH").value=p.H;$("#iT").value=p.T;$$(".sb").forEach(b=>b.setAttribute("aria-pressed",String(b.id===id)));draw();}
+$$(".sb").forEach(b=>b.addEventListener("click",()=>preset(b.id)));
+["#iS","#iB","#iH","#iT"].forEach(s=>$(s).addEventListener("input",()=>{$$(".sb").forEach(b=>b.setAttribute("aria-pressed","false"));draw();}));
+const money=v=>v<0.1?"$"+v.toFixed(3):v<10?"$"+v.toFixed(2):"$"+v.toFixed(0);
+function draw(){
+  const S=sFromPos(+$("#iS").value), Bx=+$("#iB").value, h=+$("#iH").value/100, hit=+$("#iT").value;
+  const B=Bx*S;
+  $("#oS").textContent=money(S); $("#oB").textContent=Bx+"× = "+money(B); $("#oH").textContent=Math.round(h*100)+"%";
+  const gain=h*(S-hit);
+  const be=gain>0?1+B/gain:Infinity;
+  $("#rBE").textContent=isFinite(be)?Math.ceil(be).toLocaleString():"never";
+  $("#rX").textContent=hit<S?(S/hit).toFixed(S/hit<10?1:0)+"×":"none";
+  const nMax=isFinite(be)?Math.min(5000,Math.max(50,Math.ceil(be*2/10)*10)):200;
+  const costS=n=>S*n, costC=n=>S+B+(n-1)*(h*hit+(1-h)*S);
+  const yMax=Math.max(costS(nMax),costC(nMax))*1.08;
+  const W=900,H=280,L=64,R=24,T=16,Bm=40,pw=W-L-R,ph=H-T-Bm;
+  const X=n=>L+pw*n/nMax, Y=v=>T+ph*(1-v/yMax);
+  let g="";
+  for(let i=0;i<=4;i++){const v=yMax*i/4;g+=`<line x1="${L}" y1="${Y(v)}" x2="${W-R}" y2="${Y(v)}" class="ax"/><text x="${L-8}" y="${Y(v)+4}" text-anchor="end" class="ax-t">${money(v)}</text>`;}
+  for(let i=0;i<=5;i++){const n=Math.round(nMax*i/5);g+=`<text x="${X(n)}" y="${H-Bm+18}" text-anchor="middle" class="ax-t">${n}</text>`;}
+  g+=`<text x="${L+pw/2}" y="${H-4}" text-anchor="middle" class="ax-t">similar questions asked</text>`;
+  g+=`<line x1="${X(0)}" y1="${Y(0)}" x2="${X(nMax)}" y2="${Y(costS(nMax))}" stroke="var(--wip)" stroke-width="2.5"/>`;
+  g+=`<line x1="${X(1)}" y1="${Y(costC(1))}" x2="${X(nMax)}" y2="${Y(costC(nMax))}" stroke="var(--done)" stroke-width="2.5"/>`;
+  g+=`<text x="${X(nMax)-6}" y="${Y(costS(nMax))-8}" text-anchor="end" class="t-line" style="fill:var(--wip);font-weight:600">always ask S</text>`;
+  g+=`<text x="${X(nMax)-6}" y="${Y(costC(nMax))+(costC(nMax)<costS(nMax)?18:-8)}" text-anchor="end" class="t-line" style="fill:var(--done);font-weight:600">build a cache</text>`;
+  if(isFinite(be)&&be<=nMax){const yb=Y(costS(be));g+=`<line x1="${X(be)}" y1="${T}" x2="${X(be)}" y2="${Y(0)}" stroke="var(--accent)" stroke-dasharray="4 4"/><circle cx="${X(be)}" cy="${yb}" r="5" fill="var(--accent)"/><text x="${X(be)+8}" y="${T+12}" class="t-line" style="fill:var(--accent);font-weight:600">break-even ≈ ${Math.ceil(be)}</text>`;}
+  $("#cc").innerHTML=g;
+}
+preset("pg");
+})();
+</script>
