@@ -212,11 +212,12 @@ pub enum RootError {
     },
 }
 
-/// T's reply (D44 f): `{"parameters": {description: value, ...}}`.
+/// T's reply (D44 f, amended by D61 e): `{"values": [V, ...]}`, one value per parameter in
+/// slot order.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExtractionReply {
-    parameters: Outputs,
+    values: Vec<arc_core::Value>,
 }
 
 /// What one validation runs with, after the caller checks.
@@ -373,13 +374,10 @@ impl Builder {
         let phase = Phase::Extraction { round };
         let data = json!({ "round": round, "query": query, "parameters": specs });
         let (client, cfg, budget) = (self.client(), self.config(), self.budget());
-        // T's values are free JSON: only the top-level `parameters` object skips the
-        // positional-artifact check (D44 f).
-        let asker =
-            Asker::new(client, cfg, budget, Role::Target, phase).with_free_field("parameters");
+        let schema = &self.schemas().extraction;
+        let asker = Asker::new(client, cfg, budget, Role::Target, phase).structured(schema);
         let reply = asker.ask(prompts::extract_system(), &data, |r: ExtractionReply| {
-            let problems = extraction_problems(&r.parameters, specs);
-            checked((r.parameters, problems))
+            checked(extracted(r.values, specs))
         });
         match reply.await {
             Ok(values) => Ok(Ok(values)),
@@ -448,20 +446,27 @@ fn evidence(run: &CandidateRun) -> Option<Vec<u8>> {
     serde_json::to_vec(run).ok()
 }
 
-/// Keys of T's reply that are missing or not a parameter description (D44 f).
-fn extraction_problems(values: &Outputs, specs: &[ParameterSpec]) -> Vec<String> {
-    let missing = (specs.iter())
-        .filter(|s| !values.contains_key(&s.description))
-        .map(|s| {
-            format!(
-                "no value for the parameter {}",
-                validate::quote(&s.description)
-            )
-        });
-    let extra = (values.keys())
-        .filter(|k| !specs.iter().any(|s| &s.description == *k))
-        .map(|k| format!("{} is not a parameter description", validate::quote(k)));
-    missing.chain(extra).collect()
+/// T's positional `values` as the payload (D61 e): `values[k-1]` under the k-th parameter's
+/// description, records decoded ([`crate::reply::decode_value`]). A wrong count or a repeated
+/// record name is a problem, re-asked (D61 f 3: no subset schema states a length).
+fn extracted(values: Vec<arc_core::Value>, specs: &[ParameterSpec]) -> (Outputs, Vec<String>) {
+    let (n, want) = (values.len(), specs.len());
+    let mut problems = Vec::new();
+    if n != want {
+        let p = format!(
+            "there are {n} values, but {want} parameters: write one value per parameter, in order"
+        );
+        problems.push(p);
+    }
+    let mut out = Outputs::new();
+    // Values are counted from 1 in problems, as Phase 3's slots are.
+    for (k, (spec, value)) in specs.iter().zip(values).enumerate() {
+        match crate::reply::decode_value(value, &format!("value {}", k + 1)) {
+            Ok(value) => drop(out.insert(spec.description.clone(), value)),
+            Err(problem) => problems.push(problem),
+        }
+    }
+    (out, problems)
 }
 
 /// A T or J [`PhaseError`]: a build-budget refusal is its own error (D43 f).

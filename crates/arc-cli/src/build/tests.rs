@@ -80,7 +80,7 @@ fn script(source: &str, primitive: Option<&str>) -> Vec<String> {
     // Three Stage 2 rounds: T recovers the Phase 3 values, so the root's run (and its primitive
     // call) repeats Stage 1's evidence and J's pass is reused: no J call (D56).
     for _ in 0..3 {
-        replies.push(json!({"parameters": {MORNING: 24, FRACTION: 0.5}}).to_string());
+        replies.push(json!({"values": [24, 0.5]}).to_string());
         replies.extend(primitive.map(str::to_owned));
     }
     replies

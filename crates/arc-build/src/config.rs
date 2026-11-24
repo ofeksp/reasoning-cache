@@ -53,6 +53,10 @@ pub const MIN_REPLY_BYTES: usize = 1024;
 /// `1 + max_format_retries` paid T calls and a J committee.
 pub const MAX_EXTRACTION_ROUND_TRIPS: u8 = 10;
 
+/// Deepest `max_depth` a config may ask for (D61 e): Phase 2's schema is unrolled one level
+/// per depth, so the cap keeps its grammar small.
+pub const MAX_DEPTH_CEILING: usize = 8;
+
 /// Most whole-pipeline attempts a config may ask for (D46 c): each one re-pays Phases 1–5 and
 /// root validation.
 pub const MAX_BUILD_ATTEMPTS: u8 = 3;
@@ -314,6 +318,16 @@ pub enum ConfigError {
         /// The configured value.
         value: Duration,
     },
+    /// `max_depth` is above [`MAX_DEPTH_CEILING`] (D61 e).
+    #[error("builder config: max_depth {value} is above {MAX_DEPTH_CEILING}")]
+    DepthTooLarge {
+        /// The configured value.
+        value: usize,
+    },
+    /// A reply schema failed the offline subset check (D61 b); a host bug, found before any
+    /// call.
+    #[error("builder config: a reply schema is invalid: {0}")]
+    Schema(#[source] Box<arc_llm::SchemaError>),
     /// The build budget's pipeline caps differ from `caps` (D52 e: each cap has one value).
     #[error("builder config: the pipeline caps differ from the build budget's")]
     CapsMismatch,
@@ -328,7 +342,8 @@ pub enum ConfigError {
 }
 
 impl BuilderConfig {
-    /// Every cap must be at least 1, `max_format_retries` at most
+    /// Every cap must be at least 1, `max_depth` at most [`MAX_DEPTH_CEILING`] (D61 e),
+    /// `max_format_retries` at most
     /// [`MAX_FORMAT_RETRIES_CEILING`], `max_function_iterations` at most
     /// [`MAX_FUNCTION_ITERATIONS_CEILING`], `judge_committee_size` at most [`MAX_COMMITTEE_SIZE`],
     /// `reuse_candidates` (which may be 0) at most [`MAX_REUSE_CANDIDATES`] and
@@ -384,11 +399,7 @@ impl BuilderConfig {
         if let Some(field) = zero.or_else(|| self.caps.zero_field()) {
             return Err(ConfigError::Zero { field });
         }
-        if self.max_format_retries > MAX_FORMAT_RETRIES_CEILING {
-            return Err(ConfigError::TooManyRetries {
-                value: self.max_format_retries,
-            });
-        }
+        self.check_ceilings()?;
         if self.max_function_iterations > MAX_FUNCTION_ITERATIONS_CEILING {
             return Err(ConfigError::TooManyIterations {
                 value: self.max_function_iterations,
@@ -437,6 +448,20 @@ impl BuilderConfig {
             return Err(ConfigError::WallTimeTooLong {
                 value: self.caps.max_wall_time,
             });
+        }
+        Ok(())
+    }
+
+    /// `max_depth` at most [`MAX_DEPTH_CEILING`] (D61 e), `max_format_retries` at most
+    /// [`MAX_FORMAT_RETRIES_CEILING`].
+    fn check_ceilings(&self) -> Result<(), ConfigError> {
+        if self.max_depth > MAX_DEPTH_CEILING {
+            let value = self.max_depth;
+            return Err(ConfigError::DepthTooLarge { value });
+        }
+        if self.max_format_retries > MAX_FORMAT_RETRIES_CEILING {
+            let value = self.max_format_retries;
+            return Err(ConfigError::TooManyRetries { value });
         }
         Ok(())
     }

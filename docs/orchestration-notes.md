@@ -230,3 +230,13 @@ the orchestration. Sources for that review:
   at `origin/main` (reflog: "checkout: moving from m4/15b-phase3-checks to origin/main"). No work
   was lost because everything was pushed. The agent-file change suggested above is still open;
   until then, leads should check the branch before every commit.
+- **(M5/03 lead) An implementer's `pkill -f gate` killed another PR's merge gate.** While
+  clearing its own stuck push in PR #152, the implementer ran `pkill -f gate`, which matched a
+  concurrent `scripts/gate-pr 148 full` run (merge-pr restarted it 9 minutes later). Suggested
+  change: deny `pkill`/`killall` with a pattern in `.claude/settings.json` for agents, and say in
+  `.claude/agents/implementer.md` that an agent kills only the PIDs it started itself.
+- **(M5/03 lead) Implementers stop before their background gate finishes.** In both PRs of
+  M5/03 the implementer ended its turn with "waiting for the gate notification" three times;
+  the lead had to resume it each time. The `SubagentStop` hook lets the second stop through.
+  Suggested change: the implementer brief (or agent file) says to wait for the gate in the
+  foreground with a bounded loop on the stamp, not to end the turn while it runs.

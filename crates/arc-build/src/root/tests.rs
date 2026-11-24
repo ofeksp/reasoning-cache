@@ -266,11 +266,11 @@ async fn stage2_runs_on_extracted_values() {
 }
 
 #[tokio::test]
-async fn extracted_values_are_free_json() {
-    // A value shaped like an artifact list is T's value, not a positional artifact: it is not
-    // re-asked, the root runs on it and fails, which ends Stage 2 with the values.
-    let odd = json!({"children": [1, 2]});
-    let t = extracted(&odd, 0.5);
+async fn extracted_values_take_the_v_shapes() {
+    // B9 (D61 e): a record, written as `{name, value}` pairs, reaches the root as an object;
+    // the root runs on it and fails, which ends Stage 2 with the values.
+    let record = json!([{"name": "children", "value": 1}, {"name": "adults", "value": 2}]);
+    let t = extracted(&record, 0.5);
     let o = validate(&[&t, &t], &[PASS, PASS], cfg(2, 2), &env()).await;
     let f = failed(o.result);
     assert_eq!(f.stage, RootStage::Extraction { round: 0 });
@@ -278,10 +278,45 @@ async fn extracted_values_are_free_json() {
         matches!(f.reason, RootFailReason::RunFailed { .. }),
         "{f:?}"
     );
-    let values = json!({MORNING: odd, FRACTION: 0.5});
+    let values = json!({MORNING: {"children": 1, "adults": 2}, FRACTION: 0.5});
     assert_eq!(f.extracted.map(Value::Object), Some(values));
     assert_eq!((o.t.len(), o.j.len()), (1, 1));
+
+    // B2, B4 (D61 f 2): a value outside `V` (an object, a list nested three deep) is a model
+    // error after one T call, not a failed round, with retries at their ceiling.
+    for odd in [json!({"children": [1, 2]}), json!([[[1]]])] {
+        let t = extracted(&odd, 0.5);
+        let ok = phase3_reply();
+        let c = cfg(1, crate::config::MAX_FORMAT_RETRIES_CEILING);
+        let o = validate(&[&t, &ok], &[PASS, PASS], c, &env()).await;
+        match o.result {
+            Err(RootError::Model { source }) => assert!(
+                matches!(
+                    *source,
+                    PhaseError::Schema {
+                        phase: Phase::Extraction { round: 0 },
+                        ..
+                    }
+                ),
+                "{source:?}"
+            ),
+            other => panic!("expected a model error, got {other:?}"),
+        }
+        assert_eq!((o.t.len(), o.j.len()), (1, 1), "{odd}");
+    }
 }
+
+/// B4 (D61 e): T's positional values map to the parameter descriptions in slot order.
+#[tokio::test]
+async fn values_map_to_descriptions_in_slot_order() {
+    let o = validate(&[&extracted(10, 0.25)], &[PASS, PASS], cfg(1, 0), &env()).await;
+    passed(o.result);
+    let run = judged(&o.j[1]);
+    assert_eq!(run["inputs"], json!({MORNING: 10, FRACTION: 0.25}));
+}
+
+/// T's reply schema (D61 e), golden.
+const T_SCHEMA: &str = r##"{"type":"object","properties":{"values":{"type":"array","items":{"$ref":"#/$defs/value"}}},"required":["values"],"additionalProperties":false,"$defs":{"scalar":{"type":["string","number","boolean","null"]},"pair":{"type":"object","properties":{"name":{"type":"string"},"value":{"$ref":"#/$defs/scalar"}},"required":["name","value"],"additionalProperties":false},"value":{"anyOf":[{"$ref":"#/$defs/scalar"},{"type":"array","items":{"$ref":"#/$defs/scalar"}},{"type":"array","items":{"type":"array","items":{"$ref":"#/$defs/scalar"}}},{"type":"array","items":{"$ref":"#/$defs/pair"}}]}}}"##;
 
 #[tokio::test]
 async fn t_request_carries_only_specs_and_round() {
@@ -298,7 +333,21 @@ async fn t_request_carries_only_specs_and_round() {
         assert!(system_text(req).starts_with("You are T"));
         let expected = json!({"round": round, "query": QUERY, "parameters": specs});
         assert_eq!(data(req), expected);
-        let sent = serde_json::to_string(req).unwrap();
+        // B1 (D61 e, g): T's schema, and a prompt describing positional values.
+        let format = serde_json::to_string(req.format().unwrap()).unwrap();
+        assert_eq!(
+            format,
+            format!(r#"{{"type":"json_schema","schema":{T_SCHEMA}}}"#)
+        );
+        let system = system_text(req);
+        assert!(!system.contains("```"), "{system}");
+        assert!(system.contains("\"values\" (array)"), "{system}");
+        assert!(
+            system.contains("in the order \"parameters\" lists them"),
+            "{system}"
+        );
+        // The schema names `value` (its `$defs`); the messages must not carry Phase 3's values.
+        let sent = serde_json::to_string(&req.messages).unwrap() + &system;
         for absent in [
             "TEMPLATE-SENTINEL",
             "TRANSCRIPT-SENTINEL",
@@ -312,44 +361,38 @@ async fn t_request_carries_only_specs_and_round() {
 
 #[tokio::test]
 async fn invalid_extraction_is_reasked_then_fails_round() {
+    // Semantic problems (D61 f 3): a wrong count, a repeated record name.
     let ok = phase3_reply();
-    let missing = json!({"parameters": {MORNING: 24}}).to_string();
-    let extra = json!({"parameters": {MORNING: 24, FRACTION: 0.5, "bogus": 1}}).to_string();
-    let misnamed = json!({"parameters": {"apples": 24, FRACTION: 0.5}}).to_string();
-    let t = [ok.as_str(), &missing, &extra, &misnamed, &ok];
+    let missing = json!({"values": [24]}).to_string();
+    let extra = json!({"values": [24, 0.5, 1]}).to_string();
+    let pairs = json!([{"name": "a", "value": 1}, {"name": "a", "value": 2}]);
+    let repeated = json!({"values": [24, pairs]}).to_string();
+    let t = [ok.as_str(), &missing, &extra, &repeated, &ok];
     let o = validate(&t, &[PASS; 4], cfg(3, 2), &env()).await;
     let f = failed(o.result);
     assert_eq!(f.stage, RootStage::Extraction { round: 1 });
     let RootFailReason::ExtractionInvalid { problems } = f.reason else {
         panic!("expected an invalid extraction, got {:?}", f.reason);
     };
-    let morning = validate::quote(MORNING);
-    assert_eq!(
-        problems,
-        [
-            format!("no value for the parameter {morning}"),
-            "\"apples\" is not a parameter description".to_owned(),
-        ]
-    );
+    assert_eq!(problems, ["value 2 repeats the record name \"a\""]);
     assert_eq!(f.extracted, None);
     // Round 0 (one call), round 1 (1 + 2 retries); J for Stage 1 only (round 0 recovered the
     // Phase 3 values: J's pass is reused, D56).
     assert_eq!((o.t.len(), o.j.len()), (4, 1));
-    let fraction = validate::quote(FRACTION);
     let reask = &texts(&o.t[2]);
     assert_eq!(reask.len(), 3);
     let problems = reask_problems(&reask[2].1);
-    assert!(
-        problems.contains(&format!("no value for the parameter {fraction}")),
-        "{problems:?}"
-    );
+    let count = "there are 1 values, but 2 parameters: write one value per parameter, in order";
+    assert_eq!(problems, [count]);
     let reask = &texts(&o.t[3]);
     assert_eq!(reask.len(), 5);
     let problems = reask_problems(&reask[4].1);
     assert!(
-        problems.contains(&"\"bogus\" is not a parameter description".to_owned()),
+        problems[0].starts_with("there are 3 values, but 2"),
         "{problems:?}"
     );
+    // The re-ask keeps the schema (D61 f 3: the prompt cache survives).
+    assert_eq!(o.t[3].format(), o.t[1].format());
 }
 
 #[tokio::test]
@@ -760,10 +803,12 @@ async fn t_error_reports_its_round() {
 #[tokio::test]
 async fn j_errors_are_errors_not_failures() {
     let env = env();
-    // J's verdict stays invalid after its retries (Stage 1).
+    // J's verdict stays invalid after its retries (Stage 1): schema-valid but inconsistent
+    // (D61 f 3).
+    let inconsistent = r#"{"pass": true, "critiques": ["but wrong"]}"#;
     let (err, t_calls, j_calls) = model_error_of(
         |f| script(f, &[&phase3_reply()]),
-        |f| script(f, &["not a verdict", "still not", "nor this"]),
+        |f| script(f, &[inconsistent; 3]),
         cfg(1, 2),
         &env,
     )

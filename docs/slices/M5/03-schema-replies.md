@@ -222,7 +222,20 @@ Sources: platform.claude.com `build-with-claude/structured-outputs`, the `claude
   `output_config.format.type == "json_schema"` and that its recorded reply text is one bare JSON
   object.
 - [ ] **B8** `docs/ARCHITECTURE.md`: a D61 row with (a)–(h), and "amended by M5/03, D61" notes in
-  D37, D38 b, D44 e/f and D57 a/b where the parse rules no longer apply to those roles.
+  D37, D38 b, D44 e/f and D57 a/b where the parse rules no longer apply to those roles. D61
+  records the three resolutions below (Resolved points), with who decided and why.
+- [ ] **B9** Record values (Resolved point 2): if a record branch of `V` fits in about 40
+  production lines and the request limits, `V` also admits a record, written on the wire as a
+  list of `{name: string, value: scalar}` pairs (fixed depth: scalar values only) and turned by
+  the host into a JSON object `{name: value}`. A repeated name in one record is a semantic
+  problem (re-asked). Tests: a record round-trips from B's Phase 3 reply and from T's `values`
+  into the same JSON object; the union and optional-property counts of every schema stay within
+  16 and 24 (offline check). If it does not fit, D61 records the record branch as the planned
+  extension with the measured reason, and the PR says so.
+- [ ] **B10** A structured-request refusal built outside the client (`RoleConfig::
+  structured_request` refusing a model) is never logged, displayed or stored by `arc-build` with
+  the client's API key in it (security round-2 info on PR #151): it is redacted, or the model
+  string is not echoed (test with a dummy key in the model name).
 
 ## Bounds
 - The injected structured-output system prompt: not measurable offline; bounded in the estimate
@@ -281,7 +294,18 @@ none.
 - Typed Phase 3 parameters (the M5 "explicit type per parameter" hook) beyond `V`; it belongs to
   the IS1–IS4 slice.
 
-## Open points for the manager (and the user where marked)
+## Resolved points (2026-11-24, relayed by the manager)
+1. **Re-ask scope:** the user was unsure and asked that the lead decide. Decision (lead, manager
+   agreeing, at the user's request): schema violations are errors with no re-ask; content checks
+   no schema can express keep the existing bounded re-ask, as (f) says. Reason: one bad value must
+   not end a whole build, and the user's rule targets format failures.
+2. **Narrower values:** accepted by the user for now, who asked whether a schema should allow
+   records. PR b checks a fixed-depth record branch of `V` and includes it if it costs about 40
+   lines or less (B9); otherwise D61 records it as the planned extension with the reason.
+3. **Budget allowance:** `structured_output_tokens` default 4096, calibrated on the first
+   `live-lite` run (a `docs/PLAN.md` follow-up, noted in the handoff).
+
+## Open points for the manager (and the user where marked) (as written before the resolutions)
 1. **(user's decision, interpretation)** (f) 3 keeps a bounded re-ask for semantic validation
    problems; only schema mismatches are errors. Alternative (Codex draft): every problem on these
    paths is one-call fatal (simpler; a semantic slip then ends the build for B Phases 1–4,
