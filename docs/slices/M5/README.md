@@ -11,7 +11,7 @@ numbers and splits are provisional until their leads write the specs.
 |---|---|---|---|---|
 | 01 | [Real embedder: EmbeddingGemma v1 on candle](01-real-embedder.md) (D33, D59) | `arc-embed`, `scripts/fetch-model.sh`, `config/` | none (parallel with the M4 cleanup) | tests, rust, security, spec, codex |
 | 02 | Container build environment (D60) (Q5, M4 entry conditions 2/5, triage C4, C6, D52 i(3)) | `arc-host`, `arc-build`, Containerfile, `scripts/` | M4/15b | security, rust, tests, spec, codex |
-| 03 | Schema-enforced replies (`output_config.format`; amends D37) | `arc-llm` | M4/15b | per its spec |
+| 03 | Schema-enforced replies (`output_config.format`; amends D37; D61) | `arc-llm` (03a), then `arc-build` call sites (03b) | M4/15b | spec, rust, tests, security, codex |
 | 04 | `live-lite` gate (Haiku, about $0.25 per run, user-started only) | `arc-llm`, `scripts/` | schema-enforced replies | per its spec |
 | 05 | Wire the real embedder into `arc` (follow-up of 01) | `arc-cli` | 01, M4/15b | per its spec |
 | — | Q6 live spike (manager, with the user's go and figure) | none | `live-lite` | n/a |
