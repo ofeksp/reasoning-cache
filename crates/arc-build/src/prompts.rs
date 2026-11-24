@@ -188,7 +188,7 @@ name (a string) and its value (a number, string, boolean or null), each name onc
 
 Reply with the JSON object only, with exactly one field:
 - \"values\" (array): the parameters' values in the order \"parameters\" lists them, one per \
-parameter: element 0 is the first parameter's value, element 1 the second's, and so on.
+parameter: value 1 is the first parameter's, value 2 the second's, and so on (counted from 1).
 If the host rejects your reply, it tells you the problems; answer again \
 with the whole corrected object.";
 

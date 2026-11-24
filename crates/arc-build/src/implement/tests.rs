@@ -1061,6 +1061,24 @@ async fn critiques_are_fed_back_as_data() {
     );
 }
 
+/// The reply cap is inclusive on Phase 5's (unstructured) path too: a reply of exactly
+/// `max_reply_bytes` is accepted, one byte more is `ReplyTooLarge`.
+#[tokio::test]
+async fn phase5_reply_at_the_cap_is_accepted() {
+    let env = env();
+    let add = add_reply();
+    let mut c = cfg(5, 0);
+    c.max_reply_bytes = add.len().max(crate::config::MIN_REPLY_BYTES);
+    let at_cap = format!("{add}{}", " ".repeat(c.max_reply_bytes - add.len()));
+    assert_eq!(at_cap.len(), c.max_reply_bytes);
+    let o = run("add", &[&at_cap], &[PASS], c.clone(), &env).await;
+    o.result.unwrap();
+    let over = format!("{at_cap} ");
+    let o = run("add", &[&over], &[PASS], c, &env).await;
+    let err = builder_err(o.result.unwrap_err(), "add");
+    assert!(matches!(err, PhaseError::ReplyTooLarge { .. }), "{err:?}");
+}
+
 /// D61 g: Phase 5 keeps D37's placeholder turn: an empty or blank first reply is re-asked
 /// with `EMPTY_REPLY` as B's turn, and the correction is accepted.
 #[tokio::test]
