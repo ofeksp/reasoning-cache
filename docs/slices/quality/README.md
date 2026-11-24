@@ -22,9 +22,9 @@ Rules for every slice here:
 | 02 | arc-llm: strict UTF-8 success bodies, run latch on the client, single-match attempt settlement, JSON scanner out of `replay.rs`, one `TokenUsage` | arc-llm | A3, B4, B2 (`TokenUsage` only) | tests, rust, security |
 | 03 | arc-host + guests + clean-targets: race-free cache-lock test, admit a payload once, `InvocationStats` in `HostState`, guest `?` on SDK errors, WIT `limit` comment, `clean-targets` option combinations | arc-host, guests, wit (comment only), scripts/clean-targets | A4, A5, B5, B8 (WIT) | tests, rust, security |
 
-## Wave 2
+## Wave 2: done, PRs #122, #123, #124, #126, #129 (05a), #130 (05b)
 
-Order: 04, 06 and 08 in parallel (disjoint crates; 04 #122, 08 #123 and 06 #124 merged); then 07; then 05 last, so it reworks tests
+Order: 04, 06 and 08 in parallel (disjoint crates); then 07; then 05 last (split into 05a/05b at spec review), so it reworks tests
 after the refactors that change them.
 
 | # | Slice | Crates | Triage items |
@@ -34,3 +34,10 @@ after the refactors that change them.
 | 06 | scripts: one env-reset helper, opt-profile policy as a Rust test, `gate-linux` guest programs as files | scripts | B7 |
 | 07 | One owner per shared contract: component filename, token-nesting walk, capped read, request byte count | arc-host, arc-build, arc-llm, arc-embed, arc-cli | B2 (rest); approved by the owner 2026-11-23 (cross-crate design) |
 | 08 | Secret scan also covers the text `decode_response(..).text()` rebuilds (closes the D50 (b) split-secret exclusion from #117) | arc-llm | PLAN Follow-ups |
+
+## Outcome (2026-11-24)
+
+All slices merged; no D-numbers used. Line-count exceptions the manager accepted: 07 +71
+production lines (shared modules plus the bounded reuse `previous` fix; a compacted -4 version
+was rejected for clarity); 05b +111 test lines (committed CLI fixtures' generator, writer and
+guards), production unchanged. Remaining follow-ups are in `docs/PLAN.md`.
