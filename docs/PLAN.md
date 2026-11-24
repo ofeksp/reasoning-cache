@@ -38,6 +38,25 @@ fixtures for $0. The M2 budget guard enforces it.
 | M6 | Evaluation | Per-sample → master cache merge (§3.4, needed for >1 seed); grown set; SAcc, CAcc, fidelity, Build×/Savings× report; then perturbations (G + 2-judge committees, unanimity) | todo |
 | M7 | Stretch | Compilation mode; T fine-tuning; Batch API for eval (50% off) | todo |
 
+**M5 spec decisions (user, 2026-11-24, from the M4 report's spec questions).** Binding inputs for
+the M5 slice specs; each lead records the one it implements as a D-row.
+- **MVP pass:** besides the 2–3 variants that must hit with the right answer and the unrelated
+  question that must miss, 1–2 **near-miss** questions (look like the seed, need different
+  reasoning) must fall back to S.
+- **IS1 threshold:** calibrated on a small hand-written dev set (~10 questions: hits, misses, near
+  misses) with the real embedder; every match score is logged. No guessed default for the MVP.
+- **`serve()` when unsure:** any failed or uncertain step (no match, extraction fails its checks,
+  cache error, failed answer check) falls back to S. An unchecked cache answer is never served.
+- **Container build environment:** a standard image definition (Containerfile), run through a
+  Docker-compatible CLI (`docker` or `podman`, auto-detected). Linux runs it natively (and CI);
+  macOS uses colima (free, Lima-based, stops when idle) or Docker Desktop. Chosen for easy setup on
+  new machines over bare Lima + nerdctl.
+- **Judges:** two J members per check, both must pass (`judge_committee_size = 2`, unanimity, D38),
+  with D56's verdict reuse.
+- **`live-lite` gate:** added to M5 as a slice: a few real, cheap model calls (cents) that check
+  real replies still fit the formats, run before any bigger paid run. Each run still needs the
+  user's go (spend rule unchanged).
+
 Dependencies: M1 → M3 → M4 → M5 → M6. M2 runs in parallel with M1 (different crates).
 
 **Quality track (user, 2026-11-23):** a whole-repo review for simplicity, reuse, design and

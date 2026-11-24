@@ -190,7 +190,10 @@ orchestration review proposals with the manager's amendments (2026-11-21); the G
 hardening in M4/08, container build env before the first live B run in M5); orchestration review 2
 (#82, 2026-11-22); Codex CLI review at every milestone end and on risky slices (2026-11-22);
 fix the confirmed M1–M3 Codex findings inside M4 (2026-11-22); finish M4 completely, then a design
-review, and only then live runs (2026-11-22).
+review, and only then live runs (2026-11-22). M5 spec decisions (2026-11-24): near misses in the MVP, IS1 threshold
+calibrated on a dev set, `serve()` always falls back to S when unsure, container = Containerfile +
+docker/podman CLI (colima on macOS), two judges with unanimity, a `live-lite` gate slice in M5
+(`docs/PLAN.md`, M5 spec decisions).
 
 ## cargo-deny version drift (fix with M5)
 cargo-deny 0.22.0 changed `advisories.unmaintained` to default to workspace scope; CI `gate full`
