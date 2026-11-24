@@ -184,12 +184,31 @@ pub enum HostError {
         if *group_killed { "" } else { " (process-group kill failed; only cargo was killed)" }
     )]
     BuildMemoryExceeded {
-        /// The process group's summed RSS when it was measured over the cap.
+        /// The process group's summed RSS when it was measured over the cap. In a container
+        /// build (D60) the container memory limit: the engine reports the kill, not a size.
         rss: u64,
         /// The configured cap.
         max: u64,
         /// Whether the whole process group was killed.
         group_killed: bool,
+    },
+    /// A container build (D60) got no valid reply: no reply, a truncated or malformed one,
+    /// bytes after it, an exit the reply does not explain, or an interrupt. The engine's
+    /// fault, never compiler output (M5/02 B7). Embeds what was wrong and the escaped tail of
+    /// the runtime's stderr.
+    #[error("container build: {0}")]
+    ContainerEngine(String),
+    /// A container build (D60) was stopped (`cause`: timed out, interrupted, …) but removing
+    /// its container was not confirmed: it may still run. Names the job identity (C2).
+    #[error(
+        "container build {cause}, and removing its container {job} was not confirmed: it may \
+         still be running; check with `docker ps -a` (or podman) and remove it"
+    )]
+    ContainerRemovalUnconfirmed {
+        /// The container's name (its job identity).
+        job: String,
+        /// Why it was being removed.
+        cause: &'static str,
     },
 }
 

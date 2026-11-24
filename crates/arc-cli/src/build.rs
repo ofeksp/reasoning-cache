@@ -1,10 +1,11 @@
-//! `arc build` (D53): input files, the store path check, the host-build opt-in of a live build
-//! (D58 b), then the client (the live gate refuses here), the toolchain check, then the store
-//! key, the store-vs-key-directory check (D58 c), then [`build_cache`] (paper §2.2.1, via the
-//! 06a driver, D46). So an argument, input, environment, store-path, opt-in, client or
-//! toolchain error leaves no store directory and no key file behind, and nothing is sent; a
-//! store holding the key directory is refused after the key exists but before anything is
-//! sent or created.
+//! `arc build` (D53): input files, the store path check, for a live build the container build
+//! environment (D60, replacing D58 b's opt-in) and then the D55 (e) refusal (M5/02 A10), the
+//! client (the live gate refuses here), the toolchain check (replayed builds, which compile on
+//! the host), then the store key, the store-vs-key-directory check (D58 c), then
+//! [`build_cache`] (paper §2.2.1, via the 06a driver, D46). So an argument, input,
+//! environment, store-path, container, client or toolchain error leaves no store directory and
+//! no key file behind, and nothing is sent; a store holding the key directory is refused after
+//! the key exists but before anything is sent or created.
 //!
 //! The only paid path is [`LlmClient::live_from_env`] (the M2 guard, D48) passed into
 //! [`build_cache`], whose D43 cap applies on top; `--replay` builds [`LlmClient::replay`] and
@@ -24,7 +25,7 @@ use arc_build::{
     build_cache, display_safe,
 };
 use arc_embed::{EMBEDDING_DIM, Embedder, FakeEmbedder};
-use arc_host::{FunctionBuildConfig, LlmPrimitivesConfig};
+use arc_host::{ContainerBuild, ContainerError, FunctionBuildConfig, LlmPrimitivesConfig};
 use arc_llm::{BudgetError, LlmClient, LlmError, MicroUsd, RoleConfigs, SetupError};
 use sha2::{Digest as _, Sha256};
 
@@ -235,35 +236,68 @@ pub(crate) fn live_setup_error(e: &LlmError) -> String {
     }
 }
 
-/// The live build's opt-in to compiling model-written Rust on this machine (D58 b).
-const HOST_BUILD_ENV: &str = "ARC_ALLOW_HOST_BUILD";
+/// The host-build opt-in that M5/02 removed (D58 b, replaced by D60).
+const REMOVED_HOST_BUILD_ENV: &str = "ARC_ALLOW_HOST_BUILD";
 
-/// Printed (stderr) before a live build that `ARC_ALLOW_HOST_BUILD=1` let through (D58 b).
-pub(crate) const HOST_BUILD_WARNING: &str = "warning: ARC_ALLOW_HOST_BUILD=1: this live build \
-    compiles model-written Rust on this machine, without the container build environment (M5)";
+/// Checks the container environment of a live build for a config (D60): `ContainerBuild::check`
+/// in `arc build`, a fake engine in tests.
+pub(crate) type ContainerCheck<'a> =
+    &'a dyn Fn(&FunctionBuildConfig) -> Result<ContainerBuild, ContainerError>;
 
-/// The host-build opt-in of a live build (D58 b), checked before the client: `1` lets it
-/// through with [`HOST_BUILD_WARNING`], `0` or unset refuses, any other value is an error
-/// (never read as either). A replayed build (`replay`) never reads the variable. A stopgap
-/// until the M5 container build environment.
-pub(crate) fn host_build_gate(
-    replay: bool,
+/// A live build's config (D60; M5/02 A1, A3 to A9), before the client: the removed opt-in, set
+/// to any value, is an error; then `check` checks the container environment for the container
+/// defaults (no host toolchain is resolved), and every build of the run compiles in it. A
+/// failure names the problem and the fix; nothing is sent or created.
+pub(crate) fn live_build_config(
+    store_dir: &Path,
     lookup: &dyn Fn(&str) -> Option<String>,
-) -> Result<Option<&'static str>, String> {
-    if replay {
-        return Ok(None);
+    check: ContainerCheck<'_>,
+) -> Result<FunctionBuildConfig, String> {
+    if lookup(REMOVED_HOST_BUILD_ENV).is_some() {
+        return Err(format!(
+            "{REMOVED_HOST_BUILD_ENV} was removed in M5/02: live builds now always compile in \
+             the container build environment; unset it (setup: {})",
+            arc_host::container::SETUP_COMMAND
+        ));
     }
-    match lookup(HOST_BUILD_ENV).as_deref() {
-        Some("1") => Ok(Some(HOST_BUILD_WARNING)),
-        None | Some("0") => Err("a live build compiles model-written Rust on this machine, \
-             without the container build environment (M5); set ARC_ALLOW_HOST_BUILD=1 to \
-             accept that, or pass --replay DIR for a free replayed build"
-            .to_owned()),
-        Some(_) => Err(format!(
-            "{HOST_BUILD_ENV} must be 0 or 1 (1 allows a live build on this machine; 0 or unset \
-             refuses it)"
-        )),
+    let config = FunctionBuildConfig::for_container(store_dir);
+    let container = check(&config).map_err(|e| {
+        format!(
+            "a live build compiles model-written Rust in the container build environment, which \
+             is not ready (nothing was sent): {}",
+            safe_chain(&e)
+        )
+    })?;
+    Ok(config.with_container(container))
+}
+
+/// Whether a live build may run (M5/02 A10): not until the in-process compile of a built
+/// component is bounded (D55 e) or the owner amends D55 (e).
+const LIVE_COMPILE_BOUNDED: bool = false;
+
+/// Refuses a live build once its container checks passed (M5/02 A10, D55 e).
+pub(crate) fn live_compile_gate() -> Result<(), String> {
+    if LIVE_COMPILE_BOUNDED {
+        return Ok(());
     }
+    Err(
+        "the container build environment is ready, but live builds stay refused until the \
+         host's compile of a built component is bounded (D55 e); nothing was sent. Pass \
+         --replay DIR for a free replayed build"
+            .to_owned(),
+    )
+}
+
+/// On an interrupt (C4): kills and removes the containers of this run's builds and refuses new
+/// ones; a note naming any whose removal was not confirmed.
+pub(crate) fn stop_containers(container: Option<&ContainerBuild>) -> Option<String> {
+    let unconfirmed = container.map_or_else(Vec::new, ContainerBuild::stop_all);
+    (!unconfirmed.is_empty()).then(|| {
+        format!(
+            "; removing build container(s) {} was not confirmed: they may still be running",
+            unconfirmed.join(", ")
+        )
+    })
 }
 
 /// The one client of the build (D53 b): replay with `--replay`, else the paid client, which
@@ -322,13 +356,16 @@ pub(crate) const INTERRUPTED: u8 = 130;
 pub(crate) const STOPPING: &str =
     "arc build: stopping: cleaning up the build; press Ctrl-C again to exit now";
 
-/// `arc build` in the order of D53 (amended by D58 b, c): inputs, store path, host-build opt-in
-/// (live only), client, toolchain, store key, store vs key directory, build.
+/// `arc build` in the order of D53 (amended by D58 c and D60): inputs, store path, then for a
+/// live build the container environment and the D55 (e) refusal (A10), client, toolchain
+/// (replay only: a live build needs none, A9), store key, store vs key directory, build.
 pub(crate) fn run(
     args: &BuildArgs,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<(), RunError> {
-    run_with_key(args, lookup, &user_key)
+    run_with_key(args, lookup, &user_key, &|config| {
+        ContainerBuild::check(lookup, config)
+    })
 }
 
 /// The per-user store key (`StoreKey::user`).
@@ -336,11 +373,13 @@ fn user_key() -> Result<StoreKey, String> {
     StoreKey::user().map_err(|e| format!("store key: {}", safe(&e)))
 }
 
-/// [`run`] with the key step injected (tests use a key in a temp directory, never the user's).
+/// [`run`] with the key step and the container check injected (tests use a key in a temp
+/// directory, never the user's, and a fake engine).
 pub(crate) fn run_with_key(
     args: &BuildArgs,
     lookup: &dyn Fn(&str) -> Option<String>,
     key: &dyn Fn() -> Result<StoreKey, String>,
+    containers: ContainerCheck<'_>,
 ) -> Result<(), RunError> {
     let inputs = Inputs::read(args)?;
     let store_dir = match &args.store {
@@ -352,12 +391,22 @@ pub(crate) fn run_with_key(
         ),
     };
     check_store_path(&store_dir)?;
-    if let Some(warning) = host_build_gate(args.replay.is_some(), lookup)? {
-        note(warning);
+    let live = match args.replay {
+        Some(_) => None,
+        None => Some(live_build_config(&store_dir, lookup, containers)?),
+    };
+    if live.is_some() {
+        live_compile_gate()?;
     }
     let client = client(args.replay.as_deref(), lookup)?;
-    let function_build = FunctionBuildConfig::new(&store_dir);
-    check_toolchain(&function_build)?;
+    let function_build = if let Some(config) = live {
+        config
+    } else {
+        let config = FunctionBuildConfig::new(&store_dir);
+        check_toolchain(&config)?;
+        config
+    };
+    let container = function_build.container().cloned();
     let key = key()?;
     check_store_holds_no_key(&store_dir, &key)?;
     let had_manifest = store_dir.join(MANIFEST_FILE).exists();
@@ -387,13 +436,22 @@ pub(crate) fn run_with_key(
         );
         until_stopped(Box::pin(build), stop).await
     });
-    // Dropping the runtime waits for its blocking tasks: a guest build still running after an
-    // interrupt ends under its own timeout and watchdog, not orphaned (a second signal exits
-    // at once instead, `watch_signals`).
+    // After an interrupt, a container build's container is killed and removed first (C4), so
+    // its blocked build thread returns. Dropping the runtime waits for its blocking tasks: a
+    // host guest build still running ends under its own timeout and watchdog, not orphaned (a
+    // second signal exits at once instead, `watch_signals`).
+    let unconfirmed = outcome
+        .is_err()
+        .then(|| stop_containers(container.as_ref()))
+        .flatten();
     drop(runtime);
     match outcome {
         Ok(result) => result.map_err(RunError::from),
-        Err(signal) => Err(interrupted(signal, &store_dir, had_manifest)),
+        Err(signal) => {
+            let mut e = interrupted(signal, &store_dir, had_manifest);
+            e.message.extend(unconfirmed);
+            Err(e)
+        }
     }
 }
 

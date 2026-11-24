@@ -116,6 +116,10 @@ pub enum ToolchainError {
         .0.display()
     )]
     SymlinkInSysroot(PathBuf),
+    /// The config builds in the container (D60, `FunctionBuildConfig::for_container`), so no
+    /// host toolchain was resolved; a host build with it is refused.
+    #[error("no host toolchain: this config builds in the container (D60)")]
+    NotUsed,
 }
 
 impl ToolchainError {

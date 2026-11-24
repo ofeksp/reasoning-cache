@@ -1,0 +1,37 @@
+# The image of the container build environment (D60, M5/02). Built only by
+# `scripts/container-image`, which writes this build context with `arc container-context`
+# (an explicit list of files: no .env, target/ or .git) and labels the image with the digest
+# of exactly those bytes. Building the image is the only step that uses the network.
+#
+# PLACEHOLDER DIGEST: the base must be pinned by digest. The all-zero digest below is a
+# placeholder, not a real image; `scripts/container-image` refuses to build while it is all
+# zeros. Replace it with the digest of rust:1.100.0-slim-bookworm, checked by hand, e.g. with
+# `docker buildx imagetools inspect docker.io/library/rust:1.100.0-slim-bookworm`.
+FROM docker.io/library/rust:1.100.0-slim-bookworm@sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+# Exactly the pinned toolchain (the base's) and the wasm32-wasip2 std; stable links to its
+# cargo/rustc and wasm linker for the entry script; the C compiler of the locked build scripts
+# (cc, from the base) and coreutils' timeout (PID 1 of every run) must be present.
+RUN rustup target add wasm32-wasip2 \
+ && test "$(rustc --version | cut -d' ' -f2)" = "1.100.0" \
+ && sysroot="$(rustc --print sysroot)" \
+ && host="$(rustc -vV | sed -n 's/^host: //p')" \
+ && mkdir -p /opt/arc \
+ && ln -s "$sysroot" /opt/arc/toolchain \
+ && ln -s "$sysroot/lib/rustlib/$host/bin/wasm-component-ld" /opt/arc/wasm-component-ld \
+ && test -x /opt/arc/wasm-component-ld \
+ && command -v cc && command -v timeout && command -v dd
+
+COPY guests /opt/arc/guests
+COPY wit /opt/arc/wit
+COPY entry.sh /opt/arc/entry.sh
+
+# The template's locked crates, each checked against Cargo.lock's checksum (`--locked`);
+# cargo re-checks the vendored files against `.cargo-checksum.json` at every build.
+RUN CARGO_HOME=/tmp/vendor-home cargo vendor --locked --versioned-dirs \
+        --manifest-path /opt/arc/guests/template/Cargo.toml /opt/arc/vendor >/dev/null \
+ && rm -rf /tmp/vendor-home \
+ && chmod 0555 /opt/arc/entry.sh \
+ && chmod -R a+rX,go-w /opt/arc
+
+USER 65534:65534

@@ -479,7 +479,7 @@ pub(crate) fn redacted_tail(log: &[u8], mut dirs: Vec<(PathBuf, &str)>, cap: usi
 }
 
 /// Reads `r` to the end on a thread, keeping only the last `cap` bytes.
-fn read_tail(mut r: impl Read + Send + 'static, cap: usize) -> JoinHandle<Vec<u8>> {
+pub(crate) fn read_tail(mut r: impl Read + Send + 'static, cap: usize) -> JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
         let mut kept = Vec::new();
         let mut buf = [0u8; 8192];

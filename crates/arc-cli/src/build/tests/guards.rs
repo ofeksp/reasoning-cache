@@ -1,11 +1,16 @@
-//! Live-run guards (M4/16 B, C; D58 b, c): a live build needs `ARC_ALLOW_HOST_BUILD=1` before
-//! the client is built, and a store directory that is or contains the signing key's directory
-//! is refused. No test here builds a paid client or touches the real state directory, even
-//! with a guard broken: every run goes through `run_with_key` with a key in a temp directory,
-//! and stops at a refusal before the client (the lookup records what it was asked), at the
-//! live gate's own refusal (no key, so no ledger), at the [`LIVE_VARS`] tripwire, or (replayed
-//! from an empty directory) at a replay miss. `run`'s use of the real state base is tested
-//! through the binary with a temporary `HOME` (`e2e_build_cli`).
+//! Live-run guards (M5/02 A; D60, D58 c): a live build checks the container build environment
+//! before the client is built and is then refused until D55 (e) (A10); the removed
+//! `ARC_ALLOW_HOST_BUILD` is an error; a store directory that is or contains the signing key's
+//! directory is refused. No test here builds a paid client or touches the real state
+//! directory, even with a guard broken: every run goes through `run_with_key` with a key in a
+//! temp directory and a fake container check, and stops at a refusal before the client (the
+//! lookup records what it was asked), at the [`LIVE_VARS`] tripwire, or (replayed from an
+//! empty directory) at a replay miss. `run`'s use of the real state base is tested through the
+//! binary with a temporary `HOME` (`e2e_build_cli`).
+
+use std::cell::Cell;
+
+use arc_host::container::testing::FakeEngine;
 
 use super::*;
 
@@ -36,20 +41,35 @@ fn live_args(dir: &Path) -> BuildArgs {
     }
 }
 
-/// `run` over `vars`, with the key in a temp directory; returns the result and every variable
-/// name it looked up.
-fn run_with(args: &BuildArgs, vars: &[(&str, &str)]) -> (Result<(), RunError>, Vec<String>) {
-    let keys = private_tempdir();
-    run_keyed(args, vars, &keys.path().join("reasoning-cache"))
+/// What a test run saw: the result, every variable looked up, whether the key step and the
+/// container check ran, and the key directory.
+struct Ran {
+    result: Result<(), RunError>,
+    asked: Vec<String>,
+    keyed: bool,
+    checked: bool,
 }
 
-/// [`run_with`] with the key (and its directory) at `key_dir`.
-fn run_keyed(
+/// `run` over `vars` with `check` as the container check and the key in a temp directory.
+fn run_checked(args: &BuildArgs, vars: &[(&str, &str)], check: ContainerCheck<'_>) -> Ran {
+    let keys = private_tempdir();
+    run_full(args, vars, &keys.path().join("reasoning-cache"), check)
+}
+
+/// A container check that fails the test: replayed builds and refusals before it never call it.
+fn no_check(_: &FunctionBuildConfig) -> Result<ContainerBuild, ContainerError> {
+    panic!("the container environment was checked")
+}
+
+/// [`run_checked`] with the key (and its directory) at `key_dir`.
+fn run_full(
     args: &BuildArgs,
     vars: &[(&str, &str)],
     key_dir: &Path,
-) -> (Result<(), RunError>, Vec<String>) {
+    check: ContainerCheck<'_>,
+) -> Ran {
     let asked = RefCell::new(Vec::new());
+    let (keyed, checked) = (Cell::new(false), Cell::new(false));
     let lookup = |k: &str| {
         asked.borrow_mut().push(k.to_owned());
         vars.iter()
@@ -57,133 +77,317 @@ fn run_keyed(
             .map(|(_, v)| (*v).to_owned())
     };
     let key = || {
+        keyed.set(true);
         let key = StoreKey::at(&key_dir.join("store.key")).map_err(|e| e.to_string())?;
         Ok(key)
     };
-    let result = run_with_key(args, &lookup, &key);
-    (result, asked.into_inner())
+    let counted = |config: &FunctionBuildConfig| {
+        checked.set(true);
+        check(config)
+    };
+    let result = run_with_key(args, &lookup, &key, &counted);
+    Ran {
+        result,
+        asked: asked.into_inner(),
+        keyed: keyed.get(),
+        checked: checked.get(),
+    }
 }
 
-/// B1/B2: without `ARC_ALLOW_HOST_BUILD=1` a live build is refused (exit 1) before the client:
-/// no live variable is read, no store is created; with the live variables set it is still this
-/// refusal (not the live gate) that stops the run.
+/// `run_full` for a replayed build into a store holding the key (C section).
+fn run_keyed(
+    args: &BuildArgs,
+    vars: &[(&str, &str)],
+    key_dir: &Path,
+) -> (Result<(), RunError>, Vec<String>) {
+    let ran = run_full(args, vars, key_dir, &no_check);
+    (ran.result, ran.asked)
+}
+
+/// Nothing of the run is left: no store, no key (its directory), no live variable read (so no
+/// client, no ledger, no request).
+#[track_caller]
+fn assert_nothing_created(dir: &Path, ran: &Ran) {
+    assert!(!dir.join("store").exists());
+    assert!(!ran.keyed, "the store key was created");
+    for name in LIVE_NAMES {
+        assert!(
+            !ran.asked.iter().any(|k| k == name),
+            "{name} read: {:?}",
+            ran.asked
+        );
+    }
+}
+
+// ---- A: the container build environment (M5/02, D60) ---------------------------------------
+
+/// A3: `ARC_ALLOW_HOST_BUILD` set to any value is an error for a live build, before the
+/// container check and the client; a replayed build ignores it.
 #[test]
-fn b1_a_live_build_without_the_host_opt_in_is_refused_before_the_client() {
-    for opt_in in [None, Some("0")] {
+fn a3_the_removed_host_opt_in_is_an_error_for_a_live_build() {
+    for value in ["1", "0", "", "yes", "\u{1b}1"] {
         for live in [true, false] {
             let dir = private_tempdir();
             let args = live_args(dir.path());
             let mut vars: Vec<(&str, &str)> = if live { LIVE_VARS.to_vec() } else { vec![] };
-            vars.extend(opt_in.map(|v| (OPT_IN, v)));
-            let (result, asked) = run_with(&args, &vars);
-            let e = result.unwrap_err();
+            vars.push((OPT_IN, value));
+            let ran = run_checked(&args, &vars, &no_check);
+            let e = ran.result.as_ref().unwrap_err();
             assert_eq!(e.code, 1);
             for needle in [
-                "ARC_ALLOW_HOST_BUILD=1",
-                "--replay DIR",
-                "model-written Rust",
-                "on this machine",
+                "ARC_ALLOW_HOST_BUILD was removed in M5/02",
                 "container",
+                "scripts/container-image",
             ] {
                 assert!(e.message.contains(needle), "{needle}: {}", e.message);
             }
-            assert!(!e.message.contains("live runs need"), "{}", e.message);
-            for name in LIVE_NAMES {
-                assert!(!asked.iter().any(|k| k == name), "{name} read: {asked:?}");
-            }
-            assert!(asked.iter().any(|k| k == OPT_IN), "{asked:?}");
-            assert!(!dir.path().join("store").exists());
+            assert!(!e.message.chars().any(char::is_control), "{:?}", e.message);
+            assert_nothing_created(dir.path(), &ran);
         }
     }
+    // Replayed: the variable is not looked at; the build goes on to its replay miss.
+    let dir = private_tempdir();
+    let mut args = live_args(dir.path());
+    let replay = dir.path().join("replay");
+    std::fs::create_dir(&replay).unwrap();
+    args.replay = Some(replay);
+    let ran = run_checked(&args, &[(OPT_IN, "1")], &no_check);
+    let e = ran.result.unwrap_err();
+    assert!(!e.message.contains("removed"), "{}", e.message);
+    assert!(!ran.asked.iter().any(|k| k == OPT_IN), "{:?}", ran.asked);
 }
 
-/// B3: a value other than `0` or `1` is an error naming the variable and the accepted values,
-/// never read as either; the client is not built.
+/// A4: each container refusal exits 1 naming the problem and the fix, before the client:
+/// nothing is sent, no store, key or ledger is created.
 #[test]
-fn b3_a_malformed_host_opt_in_is_an_error() {
-    for value in ["", "yes", " 1", "1 ", "true", "01", "2", "\u{1b}1"] {
+fn a4_each_container_refusal_creates_nothing_and_sends_nothing() {
+    type Refusal = fn() -> ContainerError;
+    let refusals: Vec<(Refusal, &str)> = vec![
+        (|| ContainerError::NoRuntime, "colima"),
+        (
+            || ContainerError::BadRuntimeVar("docker".into()),
+            "ARC_CONTAINER_RUNTIME must be an absolute path",
+        ),
+        (
+            || ContainerError::RemoteEngine("tcp://1.2.3.4:2375".into()),
+            "remote engines",
+        ),
+        (
+            || ContainerError::Engine("`info` failed: no answer".into()),
+            "colima start",
+        ),
+        (|| ContainerError::ImageMissing, "scripts/container-image"),
+        (
+            || ContainerError::ImageStale {
+                found: "x".into(),
+                expected: "y".into(),
+            },
+            "scripts/container-image",
+        ),
+        (
+            || ContainerError::Isolation("pids limit".into()),
+            "cgroup controllers",
+        ),
+        (
+            || ContainerError::EngineMemory {
+                have: 2 << 30,
+                need: 6 << 30,
+            },
+            "colima start --memory",
+        ),
+    ];
+    for (refusal, fix) in refusals {
         let dir = private_tempdir();
         let args = live_args(dir.path());
-        let mut vars = LIVE_VARS.to_vec();
-        vars.push((OPT_IN, value));
-        let (result, asked) = run_with(&args, &vars);
-        let e = result.unwrap_err();
+        let check = |_: &FunctionBuildConfig| Err(refusal());
+        let ran = run_checked(&args, &LIVE_VARS, &check);
+        let e = ran.result.as_ref().unwrap_err();
         assert_eq!(e.code, 1);
+        assert!(e.message.contains(fix), "{fix}: {}", e.message);
         assert!(
-            e.message.contains("ARC_ALLOW_HOST_BUILD must be 0 or 1"),
-            "{value:?}: {}",
-            e.message
-        );
-        assert!(!e.message.contains("model-written Rust"), "{}", e.message);
-        assert!(!e.message.chars().any(char::is_control), "{:?}", e.message);
-        for name in LIVE_NAMES {
-            assert!(!asked.iter().any(|k| k == name), "{name} read: {asked:?}");
-        }
-        assert!(!dir.path().join("store").exists());
-    }
-}
-
-/// B2b: with the opt-in the live gate still refuses as before, with its hint.
-#[test]
-fn b2b_with_the_opt_in_the_live_gate_still_refuses() {
-    for vars in [vec![(OPT_IN, "1")], vec![(OPT_IN, "1"), ("ARC_LIVE", "1")]] {
-        let dir = private_tempdir();
-        let args = live_args(dir.path());
-        let (result, asked) = run_with(&args, &vars);
-        let e = result.unwrap_err();
-        assert!(
-            e.message
-                .starts_with("live runs need ARC_LIVE=1, ANTHROPIC_API_KEY and ARC_BUDGET_USD"),
+            e.message.contains("container build environment"),
             "{}",
             e.message
         );
-        assert!(asked.iter().any(|k| k == "ARC_LIVE"), "{asked:?}");
-        assert!(!dir.path().join("store").exists());
+        assert!(e.message.contains("nothing was sent"), "{}", e.message);
+        assert!(ran.checked);
+        assert_nothing_created(dir.path(), &ran);
     }
 }
 
-/// B4/B5: the opt-in gives one warning line for a live build; a replayed build never reads
-/// the variable (a malformed value does not stop it) and gets no warning.
+/// A1, A9, A10: with a fully working (fake) container environment the live path checks it for
+/// a container config that resolved no host toolchain, then is still refused naming D55 (e):
+/// zero requests (no live variable read, so no client), no store, key or ledger.
 #[test]
-fn b4_b5_the_host_build_gate_warns_live_and_ignores_replay() {
-    let asked = &RefCell::new(Vec::new());
-    let lookup = |value: &'static str| {
-        move |k: &str| {
-            asked.borrow_mut().push(k.to_owned());
-            (k == OPT_IN).then(|| value.to_owned())
-        }
+fn a1_a9_a10_a_working_container_environment_is_still_refused_for_d55_e() {
+    let engine = FakeEngine::working();
+    let dir = private_tempdir();
+    let args = live_args(dir.path());
+    let seen = RefCell::new(None);
+    let check = |config: &FunctionBuildConfig| {
+        *seen.borrow_mut() = Some(matches!(
+            config.toolchain(),
+            Err(arc_host::ToolchainError::NotUsed)
+        ));
+        engine.check(config)
     };
-    let warning = host_build_gate(false, &lookup("1")).unwrap().unwrap();
-    assert_eq!(warning, HOST_BUILD_WARNING);
-    assert_eq!(warning.lines().count(), 1);
-    assert!(
-        warning.contains("on this machine") && warning.contains("container"),
-        "{warning}"
-    );
-    asked.borrow_mut().clear();
-    for value in ["yes", "0", "1", ""] {
-        assert_eq!(host_build_gate(true, &lookup(value)), Ok(None));
+    let ran = run_checked(&args, &LIVE_VARS, &check);
+    let e = ran.result.as_ref().unwrap_err();
+    assert_eq!(e.code, 1);
+    for needle in [
+        "D55 e",
+        "nothing was sent",
+        "--replay DIR",
+        "container build environment is ready",
+    ] {
+        assert!(e.message.contains(needle), "{needle}: {}", e.message);
     }
-    assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
+    assert!(
+        !e.message.contains("toolchain"),
+        "A9: not a toolchain refusal: {}",
+        e.message
+    );
+    assert_eq!(*seen.borrow(), Some(true), "A9: no host toolchain resolved");
+    assert_nothing_created(dir.path(), &ran);
+    // A1, A8: the engine was checked, the probe ran, and no build container was started.
+    let calls = engine.calls();
+    assert!(
+        calls.iter().any(|c| c.last().is_some_and(|a| a == "probe")),
+        "{calls:?}"
+    );
+    assert_eq!(engine.builds_started(), 0);
 }
 
-/// B2 order (review round 1, tests m3): the inputs and the store path are checked before the
-/// host opt-in is read.
+/// A1: the live config builds in the checked container (every candidate and the D52 f probe
+/// go through `build_component` with it).
 #[test]
-fn inputs_and_store_path_are_checked_before_the_host_opt_in() {
+fn a1_the_live_config_builds_in_the_container() {
+    let engine = FakeEngine::working();
+    let dir = private_tempdir();
+    let config =
+        live_build_config(&dir.path().join("store"), &|_| None, &|c| engine.check(c)).unwrap();
+    let container = config.container().expect("container mode");
+    assert_eq!(container.image_id(), engine_image_id(&engine));
+    let built = arc_host::build_component(
+        "pub fn run() -> Result<(), String> {\n    Ok(())\n}\n",
+        &arc_host::SourceGate::default(),
+        &dir.path().join("cache"),
+        &config,
+    )
+    .unwrap();
+    assert!(built.bytes.starts_with(b"\0asm"));
+    assert_eq!(engine.builds_started(), 1);
+}
+
+/// The image ID the fake engine's `image inspect` reported.
+fn engine_image_id(engine: &FakeEngine) -> String {
+    let calls = engine.calls();
+    let run = calls.iter().find(|c| c[0] == "run").unwrap();
+    run.iter()
+        .find(|a| a.starts_with("sha256:"))
+        .unwrap()
+        .clone()
+}
+
+/// A2: a replayed build never checks (looks for, runs or inspects) a container runtime: the
+/// check panics if called; the run goes on to its replay miss.
+#[test]
+fn a2_a_replayed_build_never_touches_the_container_runtime() {
+    let dir = private_tempdir();
+    let mut args = live_args(dir.path());
+    let replay = dir.path().join("replay");
+    std::fs::create_dir(&replay).unwrap();
+    args.replay = Some(replay);
+    let ran = run_checked(&args, &[], &no_check);
+    assert!(!ran.checked);
+    let e = ran.result.unwrap_err();
+    assert!(!e.message.contains("container"), "{}", e.message);
+    assert!(
+        !ran.asked
+            .iter()
+            .any(|k| k == arc_host::container::RUNTIME_VAR)
+    );
+}
+
+/// Order (D53): the inputs and the store path are checked before the container environment.
+#[test]
+fn inputs_and_store_path_are_checked_before_the_container() {
     let dir = private_tempdir();
     let mut args = live_args(dir.path());
     args.store = Some(dir.path().join("a\u{1f}b"));
-    let (result, asked) = run_with(&args, &[]);
-    let e = result.unwrap_err();
-    assert!(e.message.contains("control character"), "{}", e.message);
-    assert!(!asked.iter().any(|k| k == OPT_IN), "{asked:?}");
+    let ran = run_checked(&args, &[], &no_check);
+    assert!(
+        ran.result
+            .unwrap_err()
+            .message
+            .contains("control character")
+    );
     let mut args = live_args(dir.path());
     args.query = dir.path().join("missing");
-    let (result, asked) = run_with(&args, &[]);
-    let e = result.unwrap_err();
-    assert!(e.message.contains("--query"), "{}", e.message);
-    assert!(!asked.iter().any(|k| k == OPT_IN), "{asked:?}");
+    let ran = run_checked(&args, &[], &no_check);
+    assert!(ran.result.unwrap_err().message.contains("--query"));
+}
+
+/// C4: on the interrupt the containers of the run's builds are killed and removed before
+/// `arc build` exits 130, so a blocked build thread returns; no new container starts after.
+#[test]
+fn c4_an_interrupt_stops_the_running_container_build() {
+    let engine = FakeEngine::working().with_blocking_builds(Duration::from_secs(60));
+    let dir = private_tempdir();
+    let config =
+        live_build_config(&dir.path().join("store"), &|_| None, &|c| engine.check(c)).unwrap();
+    let container = config.container().cloned();
+    let cache = dir.path().join("cache");
+    let thread = {
+        let (config, cache) = (config.clone(), cache.clone());
+        std::thread::spawn(move || {
+            arc_host::build_component(
+                "pub fn run() -> Result<(), String> {\n    Ok(())\n}\n",
+                &arc_host::SourceGate::default(),
+                &cache,
+                &config,
+            )
+        })
+    };
+    let start = std::time::Instant::now();
+    while engine.builds_started() == 0 {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        stop_containers(container.as_ref()),
+        None,
+        "removal confirmed"
+    );
+    let e = interrupted("SIGINT", &dir.path().join("store"), false);
+    assert_eq!(e.code, INTERRUPTED);
+    assert!(
+        thread.join().unwrap().is_err(),
+        "the blocked build returned"
+    );
+    assert!(start.elapsed() < Duration::from_secs(10));
+    let calls = engine.calls();
+    let job = calls
+        .iter()
+        .filter(|c| c[0] == "run" && c.iter().any(|a| a == "build"))
+        .find_map(|c| {
+            c.iter()
+                .find_map(|a| a.strip_prefix("--name=").map(str::to_owned))
+        })
+        .unwrap();
+    assert!(
+        calls.iter().any(|c| *c == ["rm", "--force", job.as_str()]),
+        "{calls:?}"
+    );
+    // No new container after the interrupt.
+    let again = arc_host::build_component(
+        "pub fn run() -> Result<(), String> {\n    Ok(())\n}\n",
+        &arc_host::SourceGate::default(),
+        &cache,
+        &config,
+    );
+    assert!(again.is_err());
+    assert_eq!(engine.builds_started(), 1);
 }
 
 // ---- C: the store must not hold the signing key (D58 c) -------------------------------------
