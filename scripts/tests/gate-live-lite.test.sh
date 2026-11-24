@@ -131,6 +131,11 @@ last="$(tail -n 1 "$STUB_LOG")"
 [[ $rc == 0 ]] && grep -q "^fmt --all -- --check" "$STUB_LOG" && grep -q "^nextest run --workspace .* -E not binary" "$STUB_LOG" &&
   [[ "$last" == "nextest run --workspace --all-features --locked --no-tests=pass --run-ignored only -E binary(/^e2e/) --test-threads 1 --retries 0|budget=5|leak=no" ]] &&
   ok "plain live: cumulative, then all e2e ignored tests, no retries, cap 5" || bad "plain live changed" "$t/live.out" "$STUB_LOG"
+run livekey env ARC_LIVE=1 ARC_BUDGET_USD="$sentinel" scripts/gate live
+grep -q "$sentinel" "$t/livekey.out" && bad "plain live printed ARC_BUDGET_USD's value" "$t/livekey.out" ||
+  ok "plain live never prints an invalid ARC_BUDGET_USD"
+grep -q 'budget cap ARC_BUDGET_USD (invalid)' "$t/livekey.out" && grep -q 'budget cap \$5' "$t/live.out" &&
+  ok "plain live prints a valid cap and labels an invalid one" || bad "plain live's cap label" "$t/livekey.out" "$t/live.out"
 run livenl scripts/gate live
 [[ $rc == 2 && $(calls) == 0 ]] && ok "plain live without ARC_LIVE=1: exit 2" || bad "plain live refusal" "$t/livenl.out"
 
@@ -166,6 +171,12 @@ done < <(find "$root/.github" "$root/.claude" "$root/.config" "$root/scripts" "$
 grep -Eq 'run-ignored|ignored *=' "$root/.config/nextest.toml" &&
   bad ".config/nextest.toml configures ignored tests" "$root/.config/nextest.toml" ||
   ok ".config/nextest.toml runs no ignored tests"
+f="$root/.config/nextest.toml"
+live_line=$(grep -n "binary(=e2e_live_lite)" "$f" | head -1 | cut -d: -f1)
+pkg_line=$(grep -n "^filter = 'package(arc-build)'$" "$f" | head -1 | cut -d: -f1)
+[[ -n "$live_line" && -n "$pkg_line" && "$live_line" -lt "$pkg_line" ]] &&
+  ok "e2e_live_lite's runner timeout precedes the arc-build watchdog (first match wins)" ||
+  bad "e2e_live_lite's override comes after the arc-build watchdog" "$f"
 grep -A2 "binary(=e2e_live_lite)" "$root/.config/nextest.toml" | grep -q "slow-timeout" &&
   ok "nextest gives e2e_live_lite its own runner timeout" || bad "no runner timeout for e2e_live_lite"
 [[ ! -s "$hits" ]] && ok "nothing under .github, .claude, .config, scripts or the hook config names live lite" ||

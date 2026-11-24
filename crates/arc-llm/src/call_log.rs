@@ -9,7 +9,9 @@ use serde_json::Value;
 
 use crate::Role;
 use crate::pricing::{MicroUsd, json_len};
-use crate::wire::{MessagesRequest, MessagesResponse, OutputFormat, StopReason, Usage};
+use crate::wire::{
+    IterationKind, MessagesRequest, MessagesResponse, OutputFormat, StopReason, Usage,
+};
 
 /// Most records a call log keeps.
 pub const CALL_LOG_CAP: usize = 1024;
@@ -94,11 +96,15 @@ impl CallRecord {
         }
     }
 
-    /// Apply `scrub` to every string the record holds that came from a caller's config or
-    /// the API (models, fallbacks, an unknown stop reason, usage's extra fields and
-    /// iterations): a live client passes its key redactor (D50 d).
+    /// Apply `scrub` to every string the record holds: the requested model, fallbacks, the
+    /// schema, the served model, an unknown stop reason, and usage's extra fields and
+    /// iterations (their models, unknown kinds and extra fields). A live client passes its key
+    /// redactor (D50 d).
     pub(crate) fn scrub(&mut self, scrub: &dyn Fn(&mut String)) {
         scrub(&mut self.model);
+        if let Some(s) = self.schema.as_mut() {
+            scrub(s);
+        }
         self.fallbacks.iter_mut().for_each(scrub);
         if let Some(m) = self.served_model.as_mut() {
             scrub(m);
@@ -110,6 +116,9 @@ impl CallRecord {
             u.extra.values_mut().for_each(|v| strings(v, scrub));
             for it in u.iterations.iter_mut().flatten() {
                 scrub(&mut it.model);
+                if let IterationKind::Other(k) = &mut it.kind {
+                    scrub(k);
+                }
                 it.extra.values_mut().for_each(|v| strings(v, scrub));
             }
         }

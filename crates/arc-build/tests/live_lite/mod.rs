@@ -16,7 +16,8 @@
 //! 4. T extracts the Phase 3 parameters from the query ([`Builder::extract_parameters`], §2.2.1
 //!    root validation Stage 2, §2.2.2 IS2), structured, positional `values`.
 //! 5. Calibration (A10): per reply schema (Phases 1–4, J, T) one call with the format and one
-//!    without, same short texts, `max_tokens` [`CALIBRATION_MAX_TOKENS`]; only usage is read.
+//!    without, same short texts, `max_tokens` [`CALIBRATION_MAX_TOKENS`]; only usage is read, so a
+//!    truncated calibration call is listed as truncated but does not fail the run.
 //!
 //! Structured replies pass D61 f's checks and the host validators exactly as in a build. Two
 //! build settings are fixed for the run (A6, D62): `max_format_retries` 0, so a reply a host
@@ -76,10 +77,12 @@ pub(crate) const MODEL: &str = "claude-haiku-5-5";
 /// The effort of every role (A6).
 pub(crate) const EFFORT: &str = "low";
 /// `max_tokens` of the calibration calls (A6, A10).
-pub(crate) const CALIBRATION_MAX_TOKENS: u32 = 64;
+pub(crate) const CALIBRATION_MAX_TOKENS: u32 = 256;
 /// `max_reply_bytes` of the run's builder config (A6, D62 b): a structured reply, and so each
-/// artifact a later phase carries, is at most this long, which bounds A5 (b)'s worst case.
-pub(crate) const REPLY_BYTES: usize = 8 * 1024;
+/// artifact a later phase carries, is at most this long, which bounds A5 (b)'s worst case. 4 KiB:
+/// with a carried artifact at its largest as sent (six bytes per byte), 6 KiB and 8 KiB break
+/// A5 (b), and 5 KiB leaves B Phase 4 just under Haiku's 100k-token tier.
+pub(crate) const REPLY_BYTES: usize = 4 * 1024;
 /// `max_format_retries` of the run (A7 as amended, D62): no re-asks.
 pub(crate) const FORMAT_RETRIES: u32 = 0;
 
@@ -372,6 +375,16 @@ pub(crate) struct Step {
     pub(crate) calls: Range<usize>,
 }
 
+impl Step {
+    /// Whether this step fails the run: any outcome but a pass, except a truncated calibration
+    /// call, which still reports the usage calibration reads (it is listed as truncated).
+    pub(crate) fn fails(&self) -> bool {
+        let truncated_calibration =
+            self.kind == Kind::Calibration && self.outcome == Outcome::Truncated;
+        self.outcome != Outcome::Pass && !truncated_calibration
+    }
+}
+
 /// A finished run: its steps, the client's call log, the report and the verdict.
 #[derive(Debug)]
 pub(crate) struct Run {
@@ -460,9 +473,10 @@ pub(crate) async fn run(client: Arc<LlmClient>, cap: MicroUsd) -> Run {
             calibrate(&mut steps, builder, judge).await;
         }
         Err(e) => {
-            // Every planned step is reported, refused by the setup error (A7 as amended).
+            // Every planned step is reported, stopped by the setup error (A7 as amended); it is
+            // a setup error, not a cap refusal, whatever caused it.
             let start = steps.mark();
-            let refused = || Outcome::CapRefused(format!("setup: {e}"));
+            let refused = || Outcome::Other(format!("setup: {e}"));
             for name in PHASES {
                 steps.push(Role::Builder, name, Kind::Structured, start, refused());
             }
@@ -491,7 +505,7 @@ pub(crate) async fn run(client: Arc<LlmClient>, cap: MicroUsd) -> Run {
     if dropped > 0 {
         plumbing.push(format!("{dropped} calls were not logged (log full)"));
     }
-    let passed = plumbing.is_empty() && steps.iter().all(|s| s.outcome == Outcome::Pass);
+    let passed = plumbing.is_empty() && !steps.iter().any(Step::fails);
     let report = report(cap, &steps, &log, guard.as_ref(), &plumbing, passed);
     Run {
         steps,
@@ -900,7 +914,7 @@ pub(crate) fn report(
         }
     );
     let failed: Vec<String> = (steps.iter())
-        .filter(|s| s.outcome != Outcome::Pass)
+        .filter(|s| s.fails())
         .map(|s| format!("{} {}: {}", s.role, s.name, s.outcome))
         .collect();
     let _ = if passed {

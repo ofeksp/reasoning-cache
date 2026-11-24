@@ -187,9 +187,16 @@ run_full() {
   step "release build"; cargo build --workspace --release --locked
 }
 
+# ARC_BUDGET_USD as a step line shows it: only a plain dollar amount, never another value (a
+# misplaced key must not reach the output).
+budget_label() {
+  if [[ "${ARC_BUDGET_USD:-}" =~ ^[0-9]+(\.[0-9]{1,6})?$ ]]; then printf '$%s' "$ARC_BUDGET_USD"
+  else printf 'ARC_BUDGET_USD (invalid)'; fi
+}
+
 run_live() {
   export ARC_BUDGET_USD="${ARC_BUDGET_USD:-5}"
-  step "live e2e (budget cap \$${ARC_BUDGET_USD})"
+  step "live e2e (budget cap $(budget_label))"
   # No runner retries: a retried test is a new process with a new run id, so a new cap (D62).
   cargo nextest run --workspace --all-features --locked --no-tests=pass \
     --run-ignored only -E 'binary(/^e2e/)' --test-threads 1 --retries 0

@@ -10,6 +10,8 @@ mod live_lite;
 use std::os::unix::fs::PermissionsExt as _;
 use std::sync::Arc;
 
+use arc_build::{BuildBudget, Builder, Phase};
+use arc_llm::wire::SystemBlock;
 use arc_llm::wire::{
     CacheCreation, Effort, InputBlock, Message, MessagesRequest, TokenUsage, Usage,
 };
@@ -426,6 +428,10 @@ fn carried_artifacts(name: &str) -> usize {
     }
 }
 
+/// The most one byte of a reply grows when the host sends it again: a `<` becomes the six-byte
+/// JSON escape (`prompts::escape`), and so does a control character.
+const SENT_EXPANSION: usize = 6;
+
 /// `req` with `pad` more bytes in its first message: an earlier artifact at its largest.
 fn padded(req: &MessagesRequest, pad: usize) -> MessagesRequest {
     let mut r = req.clone();
@@ -494,24 +500,20 @@ fn worst_cost_covers_us_inference_default() {
     assert!(worst.0 * 10 >= base.0 * 11, "{worst} vs {base}");
 }
 
-/// A5 (b): the worst-case spend and the largest single reservation of the run's actual
-/// requests, B's carried artifacts at the reply cap, printed for the manager to quote. With no
-/// re-asks (A7 as amended) every call of the plan is one request, so this is a bound on the
-/// plan: the only unbounded inputs left are `<` characters in carried artifacts, each sent as a
-/// six-byte escape.
-#[tokio::test(flavor = "multi_thread")]
-async fn worst_case_fits_the_cap() {
-    let r = fake_run(&BASE, &happy(|_| usage(100, 20))).await;
-    assert!(r.run.passed, "{}", r.run.report);
+/// A5 (b)'s two figures over the run's actual requests `reqs` (by step), B's carried
+/// artifacts at `reply_bytes` each as written, sent at their largest (`SENT_EXPANSION`):
+/// (worst-case spend, largest single reservation, the dearest step, calls).
+fn worst_case(
+    steps: &[live_lite::Step],
+    reqs: &[MessagesRequest],
+    reply_bytes: usize,
+) -> (MicroUsd, MicroUsd, String, usize) {
     let prices = PriceTable::bundled().unwrap();
-    let config = live_lite::builder_config(r.cap);
-    assert_eq!(config.max_format_retries, 0);
-    let reqs = r.fake.requests();
     let (mut spend, mut largest, mut calls) = (MicroUsd::ZERO, MicroUsd::ZERO, 0);
     let mut dearest = String::new();
-    for step in &r.run.steps {
+    for step in steps {
         for i in step.calls.clone() {
-            let pad = carried_artifacts(&step.name) * config.max_reply_bytes;
+            let pad = carried_artifacts(&step.name) * reply_bytes * SENT_EXPANSION;
             let req = padded(&reqs[i], pad);
             calls += 1;
             spend = spend + worst_cost(&prices, &req);
@@ -522,6 +524,22 @@ async fn worst_case_fits_the_cap() {
             }
         }
     }
+    (spend, largest, dearest, calls)
+}
+
+/// A5 (b): the worst-case spend and the largest single reservation of the run's actual
+/// requests, printed for the manager to quote. With no re-asks (A7 as amended) every call of
+/// the plan is one request, and B's carried artifacts are padded to the reply cap at their
+/// largest as sent (every byte a six-byte escape), so this is a bound on the plan. It also
+/// shows why the reply cap is 4 KiB: at 6 KiB the condition fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn worst_case_fits_the_cap() {
+    let r = fake_run(&BASE, &happy(|_| usage(100, 20))).await;
+    assert!(r.run.passed, "{}", r.run.report);
+    let config = live_lite::builder_config(r.cap);
+    assert_eq!(config.max_format_retries, 0);
+    let reqs = r.fake.requests();
+    let (spend, largest, dearest, calls) = worst_case(&r.run.steps, &reqs, config.max_reply_bytes);
     println!(
         "A5 (b): worst-case spend {spend} over {calls} calls; largest single reservation \
          {largest} ({dearest}); sum {}; cap {}",
@@ -536,6 +554,11 @@ async fn worst_case_fits_the_cap() {
     assert!(
         spend + largest <= live_lite::LIVE_LITE_CAP,
         "worst-case spend {spend} + largest reservation {largest}"
+    );
+    let (spend6, largest6, _, _) = worst_case(&r.run.steps, &reqs, 6 * 1024);
+    assert!(
+        spend6 + largest6 > live_lite::LIVE_LITE_CAP,
+        "a 6 KiB cap would fit too: {spend6} + {largest6}"
     );
 }
 
@@ -755,7 +778,7 @@ async fn haiku_only_whatever_the_environment() {
         for i in step.calls.clone() {
             let req = &reqs[i];
             let want = match step.kind {
-                Kind::Calibration => 64,
+                Kind::Calibration => 256,
                 _ => live_lite::max_tokens(step.role),
             };
             assert_eq!(req.model, "claude-haiku-5-5", "{}", step.name);
@@ -903,6 +926,8 @@ fn setup_errors_name_variables_not_values() {
         "ARC_BUDGET_USD",
         "ARC_MONTHLY_BUDGET_USD",
         "ARC_HTTP_TIMEOUT_SECS",
+        "ARC_LEDGER_LOCK_TIMEOUT_SECS",
+        "ARC_LIVE",
     ] {
         let mut pairs = vec![
             ("ARC_LIVE", "1"),
@@ -951,12 +976,12 @@ async fn build_budget_is_the_run_cap() {
     );
 }
 
-/// Tests m2, spec m1: the 8 KiB reply cap reaches the run's builder, and the outcome keeps the
+/// Tests m2, spec m1: the 4 KiB reply cap reaches the run's builder, and the outcome keeps the
 /// length and the cap.
 #[tokio::test(flavor = "multi_thread")]
 async fn reply_cap_reaches_the_builder() {
     let mut replies = happy(|_| usage(100, 20));
-    let critique = "c".repeat(9 * 1024);
+    let critique = "c".repeat(5 * 1024);
     let verdict = json!({"pass": false, "critiques": [critique]}).to_string();
     replies[5] = reply(&verdict, "end_turn", &usage(100, 20));
     let r = fake_run(&BASE, &replies).await;
@@ -965,13 +990,13 @@ async fn reply_cap_reaches_the_builder() {
         o,
         &Outcome::TooLarge {
             len: verdict.len(),
-            cap: 8192
+            cap: 4096
         }
     );
     assert!(
         r.run
             .report
-            .contains(&format!("reply too large ({} > 8192 bytes)", verdict.len()))
+            .contains(&format!("reply too large ({} > 4096 bytes)", verdict.len()))
     );
 }
 
@@ -997,17 +1022,25 @@ async fn refusal_is_its_own_outcome() {
     assert_eq!(outcome(&r.run, Role::Judge, "verdict"), &Outcome::Refused);
 }
 
-/// Codex B6: a truncated calibration call is truncated, not a pass.
+/// Codex B6, round-2 amendment: a truncated calibration call is reported as truncated, but it
+/// does not fail the run (calibration reads only usage, which it still has).
 #[tokio::test(flavor = "multi_thread")]
-async fn truncated_calibration_is_truncated() {
+async fn truncated_calibration_is_reported_but_passes() {
     let mut replies = happy(|_| usage(100, 20));
-    replies[9] = reply("{", "max_tokens", &usage(100, 64));
+    replies[9] = reply("{", "max_tokens", &usage(100, 256));
     let r = fake_run(&BASE, &replies).await;
     assert_eq!(
         outcome(&r.run, Role::Builder, "cal phase 2 with"),
         &Outcome::Truncated
     );
-    assert!(!r.run.passed);
+    assert!(
+        r.run
+            .report
+            .contains("outcome B cal phase 2 with: truncated (max_tokens)")
+    );
+    assert!(r.run.passed, "{}", r.run.report);
+    assert!(r.run.report.ends_with("result: PASS\n"));
+    assert_eq!(live_lite::CALIBRATION_MAX_TOKENS, 256);
 }
 
 /// Codex M6, rust m2: a setup failure (a zero cap) reports every planned step, with no call.
@@ -1024,9 +1057,17 @@ async fn zero_cap_reports_every_planned_step() {
         .filter(|l| l.starts_with("outcome "))
         .count();
     assert_eq!(outcomes, 19);
+    let names: Vec<String> = (r.run.steps.iter())
+        .map(|s| format!("{} {}", s.role, s.name))
+        .collect();
+    let passing = fake_run(&BASE, &happy(|_| usage(100, 20))).await;
+    let want: Vec<String> = (passing.run.steps.iter())
+        .map(|s| format!("{} {}", s.role, s.name))
+        .collect();
+    assert_eq!(names, want, "every planned step, by role and name");
     for s in &r.run.steps[1..] {
         assert!(
-            matches!(&s.outcome, Outcome::CapRefused(e) if e.starts_with("setup: ")),
+            matches!(&s.outcome, Outcome::Other(e) if e.starts_with("setup: ")),
             "{} {}: {:?}",
             s.role,
             s.name,
@@ -1100,4 +1141,49 @@ async fn full_call_log_fails_the_run() {
         run.plumbing
     );
     assert_eq!(fake.calls(), 0);
+}
+
+/// Reviewer-tests r2 m2: the live client turns its call log on (a structured request to a model
+/// without structured outputs is refused before the guard, D61 c, and still logged; no network).
+#[tokio::test(flavor = "multi_thread")]
+async fn live_client_logs_its_calls() {
+    let pairs = [
+        (concat!("ARC_", "LIVE"), "1"),
+        ("ANTHROPIC_API_KEY", SENTINEL),
+        ("ARC_BUDGET_USD", "0.25"),
+    ];
+    let (client, cap) = live_lite::live_client(env(&pairs)).unwrap();
+    let client = Arc::new(client);
+    let cfg = live_lite::builder_config(cap);
+    let budget = Arc::new(BuildBudget::new(&cfg).unwrap());
+    let b = Builder::new(Arc::clone(&client), cfg, budget).unwrap();
+    let schema = b.reply_schema(Phase::Isolation).unwrap();
+    let role = client.roles().get(Role::Builder).clone();
+    let msgs = vec![Message::user("u")];
+    let mut req = role
+        .structured_request(vec![SystemBlock::text("s")], msgs, schema)
+        .unwrap();
+    req.model = "claude-2.1".to_owned();
+    assert!(client.complete(Role::Builder, req).await.is_err());
+    assert_eq!(
+        client.call_log().len(),
+        1,
+        "live_client must turn the call log on"
+    );
+}
+
+/// Reviewer-tests r2 m3: T refused by the build budget is a cost-cap refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_build_budget_refusal_is_cap_refused() {
+    let lookup = live_lite::lookup(env(&[("ARC_BUDGET_USD", "0.25")]));
+    let roles = RoleConfigs::resolve(&lookup).unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let client = LlmClient::fake(roles, Arc::clone(&fake)).with_call_log();
+    let run = live_lite::run(Arc::new(client), MicroUsd(1)).await;
+    let t = outcome(&run, Role::Target, "extraction");
+    assert!(
+        matches!(t, Outcome::CapRefused(e) if e.contains("cost cap")),
+        "{}",
+        run.report
+    );
 }

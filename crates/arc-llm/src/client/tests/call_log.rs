@@ -201,12 +201,22 @@ async fn live_client_redacts_every_string() {
         &format!("weird-{SENTINEL}"),
         &json!({"input_tokens": 3, "output_tokens": 1, "note": format!("k {SENTINEL}")}),
     );
-    body["usage"]["iterations"] = json!([{"type": "message", "model": format!("it-{SENTINEL}"),
+    body["usage"]["iterations"] = json!([{"type": format!("kind-{SENTINEL}"),
+        "model": format!("it-{SENTINEL}"),
         "input_tokens": 3, "output_tokens": 1, "x": [SENTINEL]}]);
     let server = server_answering(ResponseTemplate::new(200).set_body_json(&body)).await;
     let (client, _) = live(&server.uri(), roomy(&path));
     let client = client.with_call_log();
-    let _ = client.complete(Role::Target, req(Role::Target)).await;
+    // A schema holding the key (a property name), on the structured path.
+    let schema = crate::JsonSchema::new(crate::SchemaValue::object([(
+        SENTINEL,
+        crate::SchemaValue::string(),
+    )]))
+    .unwrap();
+    let structured = RoleConfig::default_for(Role::Target)
+        .structured_request(vec![], vec![Message::user("q")], &schema)
+        .unwrap();
+    let _ = client.complete(Role::Target, structured).await;
     let mut in_model = req(Role::Source);
     in_model.model = format!("m-{SENTINEL}");
     let _ = client.complete(Role::Source, in_model).await;
@@ -224,6 +234,9 @@ async fn live_client_redacts_every_string() {
     );
     assert_eq!(log[1].model, "m-[redacted]");
     assert_eq!(log[2].fallbacks, ["fb-[redacted]"]);
+    assert!(log[0].schema.as_deref().unwrap().contains("[redacted]"));
+    let kind = &log[0].usage.as_ref().unwrap().iterations.as_ref().unwrap()[0].kind;
+    assert_eq!(kind, &wire::IterationKind::Other("kind-[redacted]".into()));
 }
 
 /// Codex M3, rust m1 (round 1): an undecodable reply whose usage the guard settled carries its
