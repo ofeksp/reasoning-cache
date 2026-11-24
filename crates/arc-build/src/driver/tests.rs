@@ -187,8 +187,7 @@ fn ok(r: Result<BuildOutcome, BuildFailure>) -> BuildOutcome {
 }
 
 fn wasm_name(source: &str) -> OsString {
-    use sha2::Digest as _;
-    format!("{}.wasm", hex::encode(sha2::Sha256::digest(source))).into()
+    arc_host::function_build::component_file_name(source).into()
 }
 
 /// A reply's cost on the primitives fake (`arc-llm` default T usage of the replies scripted).

@@ -3,20 +3,16 @@
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
-use std::time::Duration;
 
 use arc_llm::wire::{Effort, MessageRole};
-use arc_llm::{
-    BudgetConfig, BudgetError, BudgetGuard, FakeTransport, LlmClient, LlmError, MicroUsd, Role,
-    RoleConfigs,
-};
+use arc_llm::{BudgetError, FakeTransport, LlmClient, LlmError, Role, RoleConfigs};
 use serde_json::json;
 
 use super::*;
 use crate::config::Granularity;
 use crate::test_support::{
-    MIXED, body, budget, builder_with, data_section, fenced, private_tempdir, script, system_text,
-    texts,
+    MIXED, body, budget, builder_with, data_section, fenced, paid_client, private_tempdir, script,
+    system_text, texts,
 };
 
 const QUERY: &str = "QUERY-SENTINEL: Ann picks 3 apples, then 4 apples. How many in all?";
@@ -374,16 +370,7 @@ async fn retries_are_bounded() {
 // ---- failures that are not re-asked ----
 
 fn paid_builder(fake: &Arc<FakeTransport>, dir: &tempfile::TempDir, run_cap: u64) -> Builder {
-    let ledger_path = dir.path().join("ledger.jsonl");
-    let config = BudgetConfig {
-        run_cap: MicroUsd(run_cap),
-        monthly_cap: MicroUsd(100_000_000),
-        run_id: format!("arc-build-test:{}", ledger_path.display()),
-        ledger_path,
-        lock_timeout: Duration::from_secs(5),
-    };
-    let guard = BudgetGuard::for_tests(config).unwrap();
-    let client = LlmClient::fake_paid(RoleConfigs::defaults(), Arc::clone(fake), guard);
+    let client = paid_client(fake, dir, run_cap);
     assert!(client.is_paid());
     Builder::new(Arc::new(client), retries(2), budget(&retries(2))).unwrap()
 }

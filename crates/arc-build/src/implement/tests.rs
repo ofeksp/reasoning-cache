@@ -9,10 +9,7 @@ use std::time::Duration;
 use arc_embed::FakeEmbedder;
 use arc_host::{HostConfig, SourceError};
 use arc_llm::wire::{Effort, MessageRole, MessagesRequest};
-use arc_llm::{
-    BudgetConfig, BudgetError, BudgetGuard, FakeTransport, LlmClient, LlmError, MicroUsd,
-    RoleConfigs,
-};
+use arc_llm::{BudgetError, FakeTransport, LlmClient, LlmError, MicroUsd, RoleConfigs};
 use sha2::{Digest as _, Sha256};
 
 use super::*;
@@ -24,7 +21,7 @@ use crate::test_support::{
     MULTIPLY_DESC, MULTIPLY_RS, PASS, ROOT_DESC, SECOND, TRANSCRIPT, analysis, body, budget,
     build_config, builder_with, built, cache_dir, cargo_home, component_at, cost_of, costly, data,
     data_section, env_full, env_with, estimate, fail, helper_reply, judge_with, memo_build,
-    patched, private_tempdir, script, system_text, texts, wasm_path,
+    paid_client, patched, private_tempdir, script, system_text, texts, wasm_path,
 };
 
 /// A helper (planned as `add`) whose behaviour the first input selects, so one build serves
@@ -655,21 +652,8 @@ async fn the_roots_oversized_phase_3_values_end_the_loop_at_once() {
 }
 
 /// A paid fake client whose run cap refuses every call.
-fn paid_client(fake: &Arc<FakeTransport>, dir: &tempfile::TempDir) -> LlmClient {
-    let ledger_path = dir.path().join("ledger.jsonl");
-    let config = BudgetConfig {
-        run_cap: MicroUsd(1),
-        monthly_cap: MicroUsd(100_000_000),
-        run_id: format!("arc-build-implement-test:{}", ledger_path.display()),
-        ledger_path,
-        lock_timeout: Duration::from_secs(5),
-    };
-    let guard = BudgetGuard::for_tests(config).unwrap();
-    LlmClient::fake_paid(RoleConfigs::defaults(), Arc::clone(fake), guard)
-}
-
 fn paid_builder(fake: &Arc<FakeTransport>, dir: &tempfile::TempDir) -> Builder {
-    let client = paid_client(fake, dir);
+    let client = paid_client(fake, dir, 1);
     Builder::new(Arc::new(client), cfg(5, 2), budget(&cfg(5, 2))).unwrap()
 }
 
@@ -982,7 +966,7 @@ async fn judge_error_stops_without_registration() {
     let dir = private_tempdir();
     let b = builder_with(&b_fake, RoleConfigs::defaults(), cfg(5, 2));
     let budget = Arc::clone(b.budget());
-    let j = Judge::new(Arc::new(paid_client(&j_fake, &dir)), cfg(5, 2), budget).unwrap();
+    let j = Judge::new(Arc::new(paid_client(&j_fake, &dir, 1)), cfg(5, 2), budget).unwrap();
     let mut library = env.library();
     let r = b
         .implement(&analysis(), TRANSCRIPT, "add", &env, &j, &mut library)

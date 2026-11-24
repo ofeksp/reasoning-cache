@@ -6,15 +6,17 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use arc_core::Value;
 use arc_embed::{EmbedError, Embedder, Embedding, FakeEmbedder};
+use arc_host::function_build::component_file_name;
 use arc_host::{
     BuiltComponent, CacheModule, ComponentDigest, Executor, FunctionBuildConfig, HostConfig,
     HostError, SourceGate, build_component,
 };
 use arc_llm::wire::{InputBlock, MessageRole, MessagesRequest};
-use arc_llm::{FakeTransport, LlmClient, MicroUsd, RoleConfigs};
+use arc_llm::{BudgetConfig, BudgetGuard, FakeTransport, LlmClient, MicroUsd, RoleConfigs};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
@@ -53,6 +55,25 @@ pub(crate) fn script(fake: &FakeTransport, replies: &[&str]) {
     for r in replies {
         fake.push_raw(body(r, "end_turn"));
     }
+}
+
+/// A paid client over `fake`: its budget guard has a run cap of `run_cap` micro-dollars and keeps
+/// its ledger (and so its run id) in `dir`.
+pub(crate) fn paid_client(
+    fake: &Arc<FakeTransport>,
+    dir: &tempfile::TempDir,
+    run_cap: u64,
+) -> LlmClient {
+    let ledger_path = dir.path().join("ledger.jsonl");
+    let config = BudgetConfig {
+        run_cap: MicroUsd(run_cap),
+        monthly_cap: MicroUsd(100_000_000),
+        run_id: format!("arc-build-test:{}", ledger_path.display()),
+        ledger_path,
+        lock_timeout: Duration::from_secs(5),
+    };
+    let guard = BudgetGuard::for_tests(config).unwrap();
+    LlmClient::fake_paid(RoleConfigs::defaults(), Arc::clone(fake), guard)
 }
 
 /// A fresh build budget with `cfg`'s cap.
@@ -201,7 +222,7 @@ pub(crate) fn build_config() -> FunctionBuildConfig {
 
 /// `<cache>/<sha256 of source>.wasm`, where `build_function` writes a source's component.
 pub(crate) fn wasm_path(cache: &Path, source: &str) -> PathBuf {
-    cache.join(format!("{}.wasm", hex::encode(Sha256::digest(source))))
+    cache.join(component_file_name(source))
 }
 
 /// The real build into the shared [`cache_dir`], skipped when this exact source was already
