@@ -1,6 +1,7 @@
 # Proposal: Give each role the interaction it needs (B as a tool-using agent)
 
-**Status:** proposed
+**Status:** accepted in part (user, 2026-11-24): schema-enforced replies are an M5 slice before
+`live-lite` (`docs/PLAN.md`, Post-M4 design review). B as an agent is decided after the M5 live run.
 **Date:** 2026-11-24 **From:** discussion session "agent loop and tool calls per role"
 **Area:** `arc-llm` (wire types: tools, tool_use/tool_result, `output_config.format`),
 `arc-build` (phases, implement loop, judge, root validation), later M6 (G) **Starts from:**
