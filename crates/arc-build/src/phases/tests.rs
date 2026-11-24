@@ -1629,3 +1629,32 @@ async fn phase3_reask_preserves_omitted_template_count() {
         assert_eq!(list[MAX_PROBLEMS], "… and 30 more problems");
     }
 }
+
+/// Round 2: an earlier artifact handed to a phase keeps its template's exact count: Phase 4
+/// given parameters with 50 out-of-range slots refuses them, listing 20 (prefixed) and
+/// counting the other 30 exactly, before any call.
+#[tokio::test]
+async fn earlier_artifact_keeps_the_exact_template_count() {
+    let mut bad = params();
+    bad.template = format!("{{{{1}}}} {{{{2}}}}{}", " {{99}}".repeat(50));
+    let fake = Arc::new(FakeTransport::new());
+    let err = builder(&fake, retries(0))
+        .plan(TRANSCRIPT, &decomp(), &bad, &[])
+        .await
+        .unwrap_err();
+    let PhaseError::InvalidInput { problems, .. } = err else {
+        panic!("expected InvalidInput, got {err:?}")
+    };
+    assert_eq!(problems.len(), MAX_PROBLEMS + 1, "{problems:?}");
+    let listed = &problems[..MAX_PROBLEMS];
+    assert!(
+        listed.iter().all(|p| p.starts_with("parameters: ")),
+        "{problems:?}"
+    );
+    assert!(
+        listed.iter().all(|p| p.contains("outside 1..=2")),
+        "{problems:?}"
+    );
+    assert_eq!(problems[MAX_PROBLEMS], "… and 30 more problems");
+    assert_eq!(fake.calls(), 0);
+}

@@ -207,7 +207,9 @@ impl Builder {
         )
     }
 
-    /// An earlier artifact: valid, and no larger than a B reply could have made it.
+    /// An earlier artifact: valid, and no larger than a B reply could have made it. Its
+    /// problems are prefixed with `what`, except counting lines ([`more_line`]), which stay as
+    /// they are so [`summarize`] keeps their exact count (D57 e).
     fn check_artifact(
         &self,
         phase: Phase,
@@ -216,7 +218,14 @@ impl Builder {
         problems: Vec<String>,
     ) -> Result<(), PhaseError> {
         if !problems.is_empty() {
-            let problems = problems.into_iter().map(|p| format!("{what}: {p}"));
+            let prefix = |p: String| {
+                if counted(&p).is_some() {
+                    p
+                } else {
+                    format!("{what}: {p}")
+                }
+            };
+            let problems = problems.into_iter().map(prefix);
             let problems = summarize(problems.collect(), self.config.max_reply_bytes);
             return Err(PhaseError::InvalidInput { phase, problems });
         }
@@ -302,8 +311,9 @@ impl<'a> Asker<'a> {
     /// Ask, then parse and validate the reply; re-ask with the reply and its problems at most
     /// `max_format_retries` times (the problems in the re-ask's data section, D57 c). `check`
     /// turns the parsed reply into the result, or its problems ([`checked`]). Client errors,
-    /// truncation, oversized replies and build-budget refusals end the loop at once. Every reply is charged to the budget before it is
-    /// inspected; a client error, or a dropped future, charges the call's full estimate (D43 c).
+    /// truncation, oversized replies and build-budget refusals end the loop at once. Every
+    /// reply is charged to the budget before it is inspected; a client error, or a dropped
+    /// future, charges the call's full estimate (D43 c).
     pub(crate) async fn ask<R: DeserializeOwned, T>(
         &self,
         system: String,
