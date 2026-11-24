@@ -366,6 +366,10 @@ enum Choice<'h> {
     Reused(&'h ReuseHit),
 }
 
+/// Phase 5's free field (D44 f, D57 a): a helper's `test_inputs` hold any JSON, so the
+/// positional check skips it.
+pub(crate) const FREE_FIELD: &str = "test_inputs";
+
 /// The payload (D39 b): the planned root's Phase 3 values, or a helper's `test_inputs`.
 #[derive(Clone)]
 enum Inputs {
@@ -462,7 +466,8 @@ impl Builder {
                 .map(|p| bounded_previous(p, cfg.max_reply_bytes));
             let data = target.data(previous.as_ref(), &problems, (&shown, dropped));
             let (client, budget) = (self.client(), self.budget());
-            let asker = Asker::new(client, cfg, budget, Role::Builder, Phase::Implementation);
+            let asker = Asker::new(client, cfg, budget, Role::Builder, Phase::Implementation)
+                .with_free_field(FREE_FIELD);
             let check = |r| target.check_reply(r, offered);
             let reply = (asker
                 .ask(prompts::system(prompts::IMPLEMENT), &data, check)

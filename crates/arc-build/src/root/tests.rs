@@ -15,8 +15,8 @@ use crate::implement::Stage;
 use crate::test_support::{
     ADD_DESC, ADD_RS, ENTRY_RS, Env, FRACTION, FailOn, GOLDEN, MORNING, MULTIPLY_DESC, MULTIPLY_RS,
     PASS, QUERY, ROOT_DESC, TRANSCRIPT, analysis, body, budget, builder_with, cost_of, data,
-    env_with, estimate, extracted, fail, judge_with, phase3_reply, script, seed_texts, system_text,
-    texts,
+    env_with, estimate, extracted, fail, judge_with, phase3_reply, reask_problems, script,
+    seed_texts, system_text, texts,
 };
 
 const TOTAL: &str = "total apples picked";
@@ -334,17 +334,17 @@ async fn invalid_extraction_is_reasked_then_fails_round() {
     let fraction = validate::quote(FRACTION);
     let reask = &texts(&o.t[2]);
     assert_eq!(reask.len(), 3);
+    let problems = reask_problems(&reask[2].1);
     assert!(
-        reask[2]
-            .1
-            .contains(&format!("no value for the parameter {fraction}"))
+        problems.contains(&format!("no value for the parameter {fraction}")),
+        "{problems:?}"
     );
     let reask = &texts(&o.t[3]);
     assert_eq!(reask.len(), 5);
+    let problems = reask_problems(&reask[4].1);
     assert!(
-        reask[4]
-            .1
-            .contains("\"bogus\" is not a parameter description")
+        problems.contains(&"\"bogus\" is not a parameter description".to_owned()),
+        "{problems:?}"
     );
 }
 
@@ -466,9 +466,9 @@ async fn t_llm_error_is_error_not_failure() {
 
     // Oversized: not parsed, nothing dispatched or judged after it.
     let mut config = cfg(3, 2);
-    config.max_reply_bytes = 64;
-    assert!(phase3_reply().len() > 64 && PASS.len() <= 64);
-    let (err, t_calls, j_calls) = run(config, Box::new(|f| script(f, &[&phase3_reply()]))).await;
+    config.max_reply_bytes = 1024;
+    let padded = format!("{}{}", phase3_reply(), " ".repeat(1024));
+    let (err, t_calls, j_calls) = run(config, Box::new(move |f| script(f, &[&padded]))).await;
     assert!(matches!(err, PhaseError::ReplyTooLarge { .. }), "{err:?}");
     assert_eq!(err.phase(), phase);
     assert_eq!((t_calls, j_calls), (1, 1));

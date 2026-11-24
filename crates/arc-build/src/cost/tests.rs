@@ -135,11 +135,12 @@ async fn actual_cost_charged() {
 async fn rejected_reply_still_charged() {
     // Truncated, invalid JSON, oversized: each an error, each charged its actual cost.
     let mut small = cfg(10_000_000);
-    small.max_reply_bytes = 8;
+    small.max_reply_bytes = 1024;
+    let padded = format!("{ISO}{}", " ".repeat(1024));
     let cases: [(&str, &str, BuilderConfig); 3] = [
         (ISO, "max_tokens", cfg(10_000_000)),
         ("no JSON here", "end_turn", cfg(10_000_000)),
-        (ISO, "end_turn", small),
+        (&padded, "end_turn", small),
     ];
     for (text, stop, c) in cases {
         let fake = Arc::new(FakeTransport::new());

@@ -225,3 +225,8 @@ the orchestration. Sources for that review:
   change: the reviewer agent files say "never `git switch`/`checkout`/`reset`/`stash` in a
   worktree you did not create; read other revisions with `git show <sha>:<path>` or work in a
   `scripts/review-copy`", and the lead checks `git status` and the branch before every push.
+- **(M4/15 lead) The note above recurred.** During slice 15b's spec review (a read-only
+  `reviewer-spec` briefed with `git show <sha>:<path>`), the lead's worktree was found detached
+  at `origin/main` (reflog: "checkout: moving from m4/15b-phase3-checks to origin/main"). No work
+  was lost because everything was pushed. The agent-file change suggested above is still open;
+  until then, leads should check the branch before every commit.

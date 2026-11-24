@@ -19,6 +19,7 @@ use icu_properties::props::GeneralCategory;
 
 use crate::artifacts::{Decomposition, Isolation, Operation, Parameters, Plan};
 use crate::config::BuilderConfig;
+use crate::phases::{MAX_PROBLEMS, more_line};
 
 /// Longest operation or function id, in bytes.
 pub const MAX_ID_BYTES: usize = 64;
@@ -99,20 +100,20 @@ impl<'a> OpWalk<'a> {
 /// Phase 3: at least one parameter; the template holds every slot `{{1}}`..`{{n}}` (a slot
 /// may repeat), no slot outside `1..=n` and no other `{{` or `}}`; descriptions well-formed
 /// and unique; format examples well-formed; valid-range notes may be blank but are otherwise
-/// well-formed. A slot is `{{`, digits without a leading zero, `}}`.
+/// well-formed. A slot is `{{`, digits without a leading zero, `}}`. The template's own
+/// problems (stray, malformed, out-of-range and missing slots) are capped (D57 e).
 pub fn parameters(p: &Parameters, cfg: &BuilderConfig) -> Vec<String> {
     let n = p.parameters.len();
     if n == 0 {
         return vec!["there are no parameters".to_owned()];
     }
     let cap = cfg.max_text_bytes;
-    let mut problems = Vec::new();
-    let found = template_slots(&p.template, n, &mut problems);
-    for k in 1..=n {
-        if !found.contains(&k) {
-            problems.push(format!("slot {{{{{k}}}}} is missing from the template"));
-        }
+    let mut template = Capped::default();
+    let found = template_slots(&p.template, n, &mut template);
+    for (k, _) in (1..=n).zip(found).filter(|(_, used)| !used) {
+        template.push(|| format!("slot {{{{{k}}}}} is missing from the template"));
     }
+    let mut problems = template.finish();
     let mut descriptions = BTreeSet::new();
     for (i, param) in p.parameters.iter().enumerate() {
         let k = i + 1;
@@ -133,46 +134,87 @@ pub fn parameters(p: &Parameters, cfg: &BuilderConfig) -> Vec<String> {
     problems
 }
 
-/// The slots `1..=n` used in `template`; malformed, stray and out-of-range ones go to
-/// `problems`.
-fn template_slots(template: &str, n: usize, problems: &mut Vec<String>) -> BTreeSet<usize> {
-    let mut found = BTreeSet::new();
-    let mut rest = template;
-    loop {
-        let open = match (rest.find("{{"), rest.find("}}")) {
-            (None, None) => break,
-            (Some(o), None) => o,
-            (Some(o), Some(c)) if o < c => o,
-            (_, Some(c)) => {
-                problems.push("the template has a stray \"}}\" outside a slot".to_owned());
-                rest = &rest[c + 2..];
-                continue;
+/// Phase 3's template problems (D57 e): at most [`MAX_PROBLEMS`] are recorded, then one line
+/// counts the rest exactly ([`more_line`], which the re-ask's summary keeps exact); a problem
+/// past the cap is counted without being formatted.
+#[derive(Default)]
+struct Capped {
+    kept: Vec<String>,
+    more: usize,
+}
+
+impl Capped {
+    fn push(&mut self, problem: impl FnOnce() -> String) {
+        if self.kept.len() < MAX_PROBLEMS {
+            self.kept.push(problem());
+        } else {
+            self.more += 1;
+        }
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        if self.more > 0 {
+            self.kept.push(more_line(self.more));
+        }
+        self.kept
+    }
+}
+
+/// The first `{{` or `}}` in `bytes` at or after `from`: its offset, and whether it is `{{`.
+fn next_brace(bytes: &[u8], from: usize) -> Option<(usize, bool)> {
+    let at = bytes.get(from..)?;
+    let i = at.windows(2).position(|w| w == b"{{" || w == b"}}")?;
+    Some((from + i, at[i] == b'{'))
+}
+
+/// Which of the slots `1..=n` `template` uses (entry `k - 1` for `{{k}}`, so a repeated slot
+/// costs O(1)); malformed, stray and out-of-range ones go to `problems`, stray `}}` once
+/// however many there are. One pass, linear in the template
+/// (D57 e): each step resumes after the brace pair it handled, and a malformed slot's
+/// look-ahead for its own `}}` stops at the next pair, which the next step starts from.
+fn template_slots(template: &str, n: usize, problems: &mut Capped) -> Vec<bool> {
+    let bytes = template.as_bytes();
+    let mut found = vec![false; n];
+    let mut stray = false;
+    let mut from = 0;
+    while let Some((at, open)) = next_brace(bytes, from) {
+        if !open {
+            if !stray {
+                stray = true;
+                problems.push(|| "the template has a stray \"}}\" outside a slot".to_owned());
             }
-        };
-        let after = &rest[open + 2..];
+            from = at + 2;
+            continue;
+        }
+        let start = at + 2;
+        let after = &template[start..];
         let digits = after.bytes().take_while(u8::is_ascii_digit).count();
         let canonical = digits == 1 || !after.starts_with('0');
         match after[..digits].parse::<usize>() {
             Ok(k) if canonical && after[digits..].starts_with("}}") => {
-                if (1..=n).contains(&k) {
-                    found.insert(k);
+                if let Some(used) = k.checked_sub(1).and_then(|i| found.get_mut(i)) {
+                    *used = true;
                 } else {
-                    problems.push(format!(
-                        "the template has slot {{{{{k}}}}}, outside 1..={n} ({n} parameters)"
-                    ));
+                    problems.push(|| {
+                        format!(
+                            "the template has slot {{{{{k}}}}}, outside 1..={n} ({n} parameters)"
+                        )
+                    });
                 }
-                rest = &after[digits + 2..];
+                from = start + digits + 2;
             }
             _ => {
-                let shown: String = after.chars().take(12).collect();
-                problems.push(format!(
-                    "the template has a malformed slot at \"{{{{{shown}\"; write slots as \
-                     {{{{1}}}}..{{{{{n}}}}}"
-                ));
+                problems.push(|| {
+                    let shown: String = after.chars().take(12).collect();
+                    format!(
+                        "the template has a malformed slot at \"{{{{{shown}\"; write slots as \
+                         {{{{1}}}}..{{{{{n}}}}}"
+                    )
+                });
                 // Skip this slot's own `}}`, if it closes before the next `{{`.
-                rest = match (after.find("}}"), after.find("{{")) {
-                    (Some(c), o) if o.is_none_or(|o| c < o) => &after[c + 2..],
-                    _ => after,
+                from = match next_brace(bytes, start) {
+                    Some((close, false)) => close + 2,
+                    _ => start,
                 };
             }
         }
