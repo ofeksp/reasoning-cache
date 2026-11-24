@@ -1,8 +1,16 @@
 //! A read with a byte cap for the workspace crates that read a file into memory; here because
 //! `arc-embed` is the lowest crate they all depend on. Opening and checking the file, decoding
 //! and error texts stay with each caller.
+//!
+//! Also the crate's own bounded, non-blocking, no-follow file reader ([`read_regular`]), shared
+//! by the model loader (D59), the checksum parser and the recorded embeddings (D63 e); it is
+//! outside the `gemma` feature so that the recorded embedder works without candle (D63 h).
 
+use std::fs::{File, Metadata};
 use std::io::Read;
+use std::path::Path;
+
+use crate::embedder::ModelFileProblem;
 
 /// [`read_capped`] refused the input: it is over the cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -33,6 +41,76 @@ pub fn read_capped(
     } else {
         Ok(bytes)
     })
+}
+
+/// Opens `path` for reading without blocking (`O_NONBLOCK`, so a FIFO opens at once) and,
+/// unless `follow`, without following a final symlink (`O_NOFOLLOW`), then checks through
+/// the handle that it is a regular file (D33 notes; M2-triage m4).
+#[cfg(unix)]
+pub(crate) fn open_regular(
+    path: &Path,
+    follow: bool,
+) -> Result<(File, Metadata), ModelFileProblem> {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::io::Errno;
+    let mut flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY;
+    if !follow {
+        flags |= OFlags::NOFOLLOW;
+    }
+    let fd = rustix::fs::open(path, flags, Mode::empty()).map_err(|e| match e {
+        Errno::NOENT => ModelFileProblem::Missing,
+        // `O_NOFOLLOW` on a symlink: ELOOP (Linux, macOS), EMLINK (FreeBSD).
+        Errno::LOOP | Errno::MLINK if !follow => ModelFileProblem::Symlink,
+        e => ModelFileProblem::Io(e.to_string()),
+    })?;
+    let file = File::from(fd);
+    let meta = file
+        .metadata()
+        .map_err(|e| ModelFileProblem::Io(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(ModelFileProblem::NotRegular);
+    }
+    Ok((file, meta))
+}
+
+/// Non-Unix fallback: refuses a symlink (unless `follow`) and a non-regular file; Windows has
+/// no FIFOs that `File::open` would block on.
+#[cfg(not(unix))]
+pub(crate) fn open_regular(
+    path: &Path,
+    follow: bool,
+) -> Result<(File, Metadata), ModelFileProblem> {
+    let link = std::fs::symlink_metadata(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => ModelFileProblem::Missing,
+        _ => ModelFileProblem::Io(e.to_string()),
+    })?;
+    if !follow && link.file_type().is_symlink() {
+        return Err(ModelFileProblem::Symlink);
+    }
+    let file = File::open(path).map_err(|e| ModelFileProblem::Io(e.to_string()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| ModelFileProblem::Io(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(ModelFileProblem::NotRegular);
+    }
+    Ok((file, meta))
+}
+
+/// Opens `path` once ([`open_regular`]) and reads it whole from that handle, refusing more
+/// than `max_bytes`.
+pub(crate) fn read_regular(
+    path: &Path,
+    max_bytes: u64,
+    follow: bool,
+) -> Result<Vec<u8>, ModelFileProblem> {
+    let (file, meta) = open_regular(path, follow)?;
+    read_capped(file, max_bytes, Some(meta.len()))
+        .map_err(|e| ModelFileProblem::Io(e.to_string()))?
+        .map_err(|OverCap { size }| ModelFileProblem::TooLarge {
+            size,
+            max: max_bytes,
+        })
 }
 
 #[cfg(test)]
@@ -129,5 +207,40 @@ mod tests {
         }
         let e = read_capped(Failing, 100, Some(1)).unwrap_err();
         assert_eq!(e.to_string(), "boom");
+    }
+
+    #[test]
+    fn regular_reads_are_capped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let f = dir.join("f");
+        std::fs::write(&f, b"abc").unwrap();
+        assert_eq!(read_regular(&f, 3, false).unwrap(), b"abc");
+        assert_eq!(
+            read_regular(&f, 2, false).unwrap_err(),
+            ModelFileProblem::TooLarge { size: 3, max: 2 }
+        );
+        assert_eq!(
+            read_regular(dir, 100, false).unwrap_err(),
+            ModelFileProblem::NotRegular
+        );
+        assert_eq!(
+            read_regular(&dir.join("absent"), 100, false).unwrap_err(),
+            ModelFileProblem::Missing
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_refused_unless_followed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("real"), b"abc").unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+        assert_eq!(
+            read_regular(&dir.join("link"), 100, false).unwrap_err(),
+            ModelFileProblem::Symlink
+        );
+        assert_eq!(read_regular(&dir.join("link"), 100, true).unwrap(), b"abc");
     }
 }

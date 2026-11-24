@@ -6,6 +6,11 @@
 //! [`FlatIndex`] exact cosine index (§3.4; D10), and, behind the `gemma` cargo feature,
 //! `GemmaEmbedder`: EmbeddingGemma v1 (`google/embeddinggemma-300m`) running in-process on
 //! the CPU with candle (D33, D59), from pinned and verified model files.
+//!
+//! Outside the feature (D63): the compiled-in pins of those files, the [`EmbeddingProfile`] that
+//! names every setting that changes a vector, and the [`RecordedEmbedder`] /
+//! [`RecordingEmbedder`] that replay and record real vectors, so a replayed build needs no
+//! weights.
 
 mod capped;
 mod embedder;
@@ -13,17 +18,28 @@ mod fake;
 #[cfg(feature = "gemma")]
 mod gemma;
 mod index;
+mod pins;
+mod profile;
+mod recorded;
 
 pub use capped::{OverCap, read_capped};
-pub use embedder::{EmbedError, Embedder, Embedding, ModelFileProblem};
+pub use embedder::{EmbedError, Embedder, Embedding, ModelFileProblem, UNIT_TOLERANCE};
 pub use fake::FakeEmbedder;
 #[cfg(feature = "gemma")]
-pub use gemma::{
-    CHECKSUM_FILE_MAX_BYTES, CONFIG_FILE, DENSE1_CONFIG_FILE, DENSE1_WEIGHTS_FILE,
-    DENSE2_CONFIG_FILE, DENSE2_WEIGHTS_FILE, EmbedPurpose, GemmaConfig, GemmaEmbedder,
-    MATRYOSHKA_DIMS, MODEL_FILES, POOLING_FILE, TOKENIZER_FILE, WEIGHTS_FILE,
-};
+pub use gemma::{CHECKSUM_FILE_MAX_BYTES, GemmaConfig, GemmaEmbedder, MAX_MODEL_DIR_ENTRIES};
 pub use index::{FlatIndex, Hit};
+pub use pins::{
+    CONFIG_FILE, DENSE1_CONFIG_FILE, DENSE1_WEIGHTS_FILE, DENSE2_CONFIG_FILE, DENSE2_WEIGHTS_FILE,
+    MODEL_FILES, MODEL_ID, MODEL_REVISION, POOLING_FILE, TOKENIZER_FILE, WEIGHTS_FILE,
+    pinned_sha256,
+};
+pub use profile::{
+    BACKEND_VERSION, EmbedPurpose, EmbeddingProfile, MATRYOSHKA_DIMS, PINNED_MAX_TOKENS, ProfileId,
+};
+pub use recorded::{
+    DirProblem, RECORD_FORMAT, RECORD_MAX_BYTES, RECORD_VERSION, RecordError, RecordProblem,
+    RecordedEmbedder, RecordingEmbedder, record_file_name, record_key,
+};
 
 /// Full output dimension of EmbeddingGemma (v1, §3.4). It supports Matryoshka
 /// truncation to 512/256/128 as well.

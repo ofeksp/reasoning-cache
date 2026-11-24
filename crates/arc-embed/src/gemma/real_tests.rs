@@ -22,11 +22,9 @@ fn model_dir() -> PathBuf {
         .map_or_else(|| root().join("models/embeddinggemma-300m"), PathBuf::from)
 }
 
-/// The default config with the shipped pins.
+/// The pinned config: the compiled-in pins (D63 b, M5/05 A1).
 fn pinned() -> GemmaConfig {
-    GemmaConfig::default()
-        .with_checksum_file(root().join("config/embeddinggemma-300m.sha256"))
-        .unwrap()
+    GemmaConfig::pinned().unwrap()
 }
 
 /// One load of the real model per test process, shared by the tests (they print timings).
@@ -398,4 +396,110 @@ fn real_fixture_vectors_and_layers() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// ---- M5/05 (D63) ----
+
+/// A1, A2: the compiled-in pins load the real weights, and the loaded profile (its resolved
+/// token limit included) is the one computed without the weights.
+#[test]
+#[ignore = "needs the real weights: run scripts/fetch-model.sh first"]
+fn real_profile_matches_the_featureless_one() {
+    let e = real();
+    assert_eq!(e.max_tokens(), crate::PINNED_MAX_TOKENS);
+    assert_eq!(e.profile(), EmbeddingProfile::pinned_gemma(768).unwrap());
+    println!("profile {}", e.profile().id());
+}
+
+fn bits(v: &[Embedding]) -> Vec<Vec<u32>> {
+    v.iter()
+        .map(|e| e.as_slice().iter().map(|x| x.to_bits()).collect())
+        .collect()
+}
+
+/// A7: recording the model card's texts in one batch and then each alone returns the batch bits
+/// both times; replay returns the same bits, and the replayed scores equal the recorded ones.
+#[test]
+#[ignore = "needs the real weights: run scripts/fetch-model.sh first"]
+fn real_recorded_batch_then_alone() {
+    use crate::{RecordedEmbedder, RecordingEmbedder};
+    let e = real();
+    let profile = e.profile();
+    let tmp = tests::temp_dir();
+    let texts = [
+        "Which planet is known as the Red Planet?",
+        "Venus is often called Earth's twin because of its similar size and proximity.",
+        "Mars, known for its reddish appearance, is often referred to as the Red Planet.",
+        "Jupiter, the largest planet in our solar system, has a prominent red spot.",
+        "Saturn, famous for its rings, is sometimes mistaken for the Red Planet.",
+    ];
+    let inner: Arc<dyn Embedder> = Arc::new(e.clone());
+    let recording = RecordingEmbedder::new(Arc::clone(&inner), &profile, tmp.path()).unwrap();
+    let batch = recording.embed(&texts).unwrap();
+    let fresh_alone: Vec<Embedding> = texts.iter().map(|t| e.embed_one(t).unwrap()).collect();
+    let differing = bits(&batch)
+        .iter()
+        .zip(bits(&fresh_alone))
+        .filter(|(a, b)| *a != b)
+        .count();
+    println!(
+        "fresh alone vs batch: {differing} of {} vectors differ in their bits",
+        texts.len()
+    );
+    // Alone, through this recorder and through a new one over the same directory.
+    let again = RecordingEmbedder::new(inner, &profile, tmp.path()).unwrap();
+    for (i, t) in texts.iter().enumerate() {
+        assert_eq!(bits(&recording.embed(&[t]).unwrap()), bits(&batch[i..=i]));
+        assert_eq!(bits(&again.embed(&[t]).unwrap()), bits(&batch[i..=i]));
+    }
+    let replay =
+        RecordedEmbedder::open(tmp.path(), &EmbeddingProfile::pinned_gemma(768).unwrap()).unwrap();
+    let replayed = replay.embed(&texts).unwrap();
+    assert_eq!(bits(&replayed), bits(&batch));
+    let scores =
+        |v: &[Embedding]| -> Vec<u32> { v[1..].iter().map(|d| cos(&v[0], d).to_bits()).collect() };
+    assert_eq!(scores(&replayed), scores(&batch));
+    let shown: Vec<f32> = scores(&replayed).into_iter().map(f32::from_bits).collect();
+    println!("replayed card scores (similarity prompt) {shown:?}");
+}
+
+/// A7: wall time of the worst-case calls a guest `do`/`load` can cause (spec Bounds, for 02b's
+/// bound): one text that fills `max_tokens` (2048 tokens) alone, and a batch of 8 such texts.
+#[test]
+#[ignore = "needs the real weights: run scripts/fetch-model.sh first"]
+fn real_worst_case_embed_timing() {
+    let e = real();
+    let max_tokens = e.max_tokens();
+    let texts: Vec<String> = (0..8)
+        .map(|i| {
+            format!(
+                "Text {i}. {}",
+                "The committee met again to review the budget for the new library. ".repeat(400)
+            )
+        })
+        .collect();
+    let strs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let rows = prepare(e.config(), &e.loaded.tokenizer, e.purpose(), &strs)
+        .unwrap()
+        .unwrap();
+    for row in &rows {
+        assert_eq!(row.len(), max_tokens, "each text must fill max_tokens");
+    }
+    e.embed_one(strs[0]).unwrap(); // warm-up
+    let mut alone = Vec::new();
+    for t in &strs[..3] {
+        let start = Instant::now();
+        e.embed_one(t).unwrap();
+        alone.push(start.elapsed());
+    }
+    let start = Instant::now();
+    let out = e.embed(&strs).unwrap();
+    let batch = start.elapsed();
+    assert_eq!(out.len(), 8);
+    println!(
+        "worst case ({max_tokens} tokens per text, {} threads available): one text alone \
+         {alone:.2?} (3 runs); a batch of 8 {batch:.2?} ({:.2?} per text)",
+        std::thread::available_parallelism().map_or(0, std::num::NonZero::get),
+        batch / 8
+    );
 }

@@ -70,7 +70,8 @@ tokio = { version = "1.54.1", default-features = false }
 url = "2.5.9"
 # Local mock HTTP server for transport tests (dev only, binds 127.0.0.1).
 wiremock = "0.6.5"
-kitoken = { version = "0.11.1", default-features = false, features = ["std", "convert-tokenizers", "normalization", "regex-unicode"] }
+# Pinned exactly: its tokenization is part of the embedding profile (D63 d, `arc_embed::BACKEND_VERSION`).
+kitoken = { version = "=0.11.1", default-features = false, features = ["std", "convert-tokenizers", "normalization", "regex-unicode"] }
 toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
 # Wasm component runtime for cache functions (D25). No `wasmtime-wasi`: the guest gets no
 # WASI implementation, only traps (D28). Pinned exactly: the import allowlist and the

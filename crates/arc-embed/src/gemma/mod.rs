@@ -25,58 +25,20 @@ mod tests;
 mod tiny;
 mod tokenize;
 
-pub use load::CHECKSUM_FILE_MAX_BYTES;
 use load::backend_err;
+pub use load::{CHECKSUM_FILE_MAX_BYTES, MAX_MODEL_DIR_ENTRIES};
 use model::{Arch, Model, ModelBytes, candle_err};
 use tokenize::{TextTokenizer, Tokens};
 
-/// The encoder's `config.json` (repo `config.json`); §3.4 model files, D59.
-pub const CONFIG_FILE: &str = "config.json";
-/// The encoder's weights (repo `model.safetensors`); §3.4 model files, D59.
-pub const WEIGHTS_FILE: &str = "model.safetensors";
-/// Hugging Face tokenizer (repo `tokenizer.json`); §3.4 model files, D21, D59.
-pub const TOKENIZER_FILE: &str = "tokenizer.json";
-/// Pooling config (repo `1_Pooling/config.json`); §3.4 model files, D59.
-pub const POOLING_FILE: &str = "pooling.json";
-/// First Dense layer's config (repo `2_Dense/config.json`); §3.4 model files, D59.
-pub const DENSE1_CONFIG_FILE: &str = "dense1.json";
-/// First Dense layer's weights (repo `2_Dense/model.safetensors`); §3.4 model files, D59.
-pub const DENSE1_WEIGHTS_FILE: &str = "dense1.safetensors";
-/// Second Dense layer's config (repo `3_Dense/config.json`); §3.4 model files, D59.
-pub const DENSE2_CONFIG_FILE: &str = "dense2.json";
-/// Second Dense layer's weights (repo `3_Dense/model.safetensors`); §3.4 model files, D59.
-pub const DENSE2_WEIGHTS_FILE: &str = "dense2.safetensors";
-
-/// Every file the backend reads: the whole flat model directory (`*.part` aside). Each must be
-/// pinned (§3.4 embedder; D59).
-pub const MODEL_FILES: [&str; 8] = [
-    CONFIG_FILE,
-    WEIGHTS_FILE,
-    TOKENIZER_FILE,
-    POOLING_FILE,
-    DENSE1_CONFIG_FILE,
-    DENSE1_WEIGHTS_FILE,
-    DENSE2_CONFIG_FILE,
-    DENSE2_WEIGHTS_FILE,
-];
-
-/// Matryoshka dimensions EmbeddingGemma is trained for (§3.4 uses 768; model card; D3 notes,
-/// D21).
-pub const MATRYOSHKA_DIMS: [usize; 4] = [768, 512, 256, 128];
-
-/// The model card's sentence-similarity prompt, the default for both purposes (D21).
-const SIMILARITY_PREFIX: &str = "task: sentence similarity | query: ";
-
-/// Which side of a retrieval pair a text is on (§2.2.2 IS1's incoming problem vs §2.1's stored
-/// descriptions); selects the task prefix (D21).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum EmbedPurpose {
-    /// A search query (default): prefixed with [`GemmaConfig::query_prefix`].
-    #[default]
-    Query,
-    /// A stored document: prefixed with [`GemmaConfig::document_prefix`].
-    Document,
-}
+use crate::pins::{
+    CONFIG_FILE, DENSE1_CONFIG_FILE, DENSE1_WEIGHTS_FILE, DENSE2_CONFIG_FILE, DENSE2_WEIGHTS_FILE,
+    MODEL_FILES, POOLING_FILE, TOKENIZER_FILE, WEIGHTS_FILE,
+};
+use crate::profile::{
+    BACKEND_VERSION, DEFAULT_MAX_BATCH, DEFAULT_MAX_BATCH_TOKENS, EmbeddingProfile,
+    SIMILARITY_PREFIX,
+};
+use crate::profile::{EmbedPurpose, MATRYOSHKA_DIMS};
 
 /// Configuration of a [`GemmaEmbedder`], the §3.4 embedder behind §2.1 `load` and §2.2.2 IS1.
 /// Defaults follow the model card (D21, D59).
@@ -129,8 +91,8 @@ impl Default for GemmaConfig {
             document_prefix: SIMILARITY_PREFIX.to_owned(),
             purpose: EmbedPurpose::Query,
             max_tokens: None,
-            max_batch: 256,
-            max_batch_tokens: 16_384,
+            max_batch: DEFAULT_MAX_BATCH,
+            max_batch_tokens: DEFAULT_MAX_BATCH_TOKENS,
             max_file_bytes: 2 << 30,
             sha256: BTreeMap::new(),
         }
@@ -180,23 +142,27 @@ impl GemmaConfig {
             .map_err(|p| load::file_err(&shown, p))?;
         let text = String::from_utf8(bytes)
             .map_err(|e| backend_err(format!("checksum file {shown} is not UTF-8"), e))?;
-        let mut seen = std::collections::BTreeSet::new();
-        for (n, line) in text.lines().enumerate() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let at = |e: EmbedError| backend_err(format!("{shown}:{}", n + 1), e);
-            let (hex, file) = line
-                .split_once(char::is_whitespace)
-                .ok_or_else(|| at(EmbedError::backend("expected `<sha256>  <file>`")))?;
-            let file = file.trim_start().trim_start_matches('*');
-            if !seen.insert(file.to_owned()) {
-                return Err(at(EmbedError::backend(format!("{file:?} is pinned twice"))));
-            }
-            self = self.with_sha256(file, hex).map_err(at)?;
-        }
+        let pins = crate::pins::parse_checksums(&text).map_err(|e| {
+            backend_err(
+                format!("{shown}:{}", e.line),
+                EmbedError::backend(e.message),
+            )
+        })?;
+        self.sha256.extend(pins);
         Ok(self)
+    }
+
+    /// The default configuration with the compiled-in pins of the eight model files (D63 b):
+    /// `config/embeddinggemma-300m.sha256` as it was at build time. No file is read and nothing
+    /// at run time can change a pin.
+    ///
+    /// # Errors
+    /// [`EmbedError::Backend`] if the compiled-in pins do not parse (a unit test proves they do).
+    pub fn pinned() -> Result<Self, EmbedError> {
+        Ok(Self {
+            sha256: crate::pins::pinned_sha256()?,
+            ..Self::default()
+        })
     }
 
     /// The pinned digests, by file name.
@@ -361,6 +327,23 @@ fn finish(rows: Vec<Vec<f32>>, dim: usize) -> Result<Vec<Embedding>, EmbedError>
         .collect()
 }
 
+/// The profile of a handle with `config` and the resolved `max_tokens` (D63 d).
+fn profile_for(config: &GemmaConfig, max_tokens: usize) -> EmbeddingProfile {
+    EmbeddingProfile {
+        model_id: crate::pins::MODEL_ID.to_owned(),
+        revision: crate::pins::MODEL_REVISION.to_owned(),
+        pins: config.sha256.clone(),
+        dim: config.dim,
+        query_prefix: config.query_prefix.clone(),
+        document_prefix: config.document_prefix.clone(),
+        purpose: config.purpose,
+        max_tokens,
+        max_batch: config.max_batch,
+        max_batch_tokens: config.max_batch_tokens,
+        backend_version: BACKEND_VERSION.to_owned(),
+    }
+}
+
 /// The loaded parts shared by every handle of one load.
 #[derive(Debug)]
 struct Loaded {
@@ -480,6 +463,13 @@ impl GemmaEmbedder {
     /// The effective tokens-per-text limit (the configured one, or the model's maximum).
     pub fn max_tokens(&self) -> usize {
         self.loaded.max_tokens
+    }
+
+    /// The embedding profile of this handle (D63 d): its pins, dimension, prefixes, purpose,
+    /// resolved token limit, batch limits and [`BACKEND_VERSION`]. For [`GemmaConfig::pinned`]
+    /// it equals [`EmbeddingProfile::pinned_gemma`] of the same dimension.
+    pub fn profile(&self) -> EmbeddingProfile {
+        profile_for(&self.config, self.loaded.max_tokens)
     }
 
     /// Whether `other` shares this handle's loaded weights.
