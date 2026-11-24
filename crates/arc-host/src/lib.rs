@@ -53,6 +53,7 @@ pub mod source_gate;
 #[cfg(test)]
 mod tests;
 pub mod toolchain;
+mod watchdog;
 
 pub use container::{ContainerBuild, ContainerError, ContainerJobs};
 pub use engine::{

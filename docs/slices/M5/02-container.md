@@ -332,6 +332,10 @@ with pulling off; cleared environments; remove `ARC_ALLOW_HOST_BUILD`; replay st
   live builds (Q5 C makes the container required).
 
 ## Escalated to the manager (not decided here)
+**Decided (manager, 2026-11-24): option (2)** of the second item below. Slice M5/02c
+(`docs/slices/M5/02c-compile-watchdog.md`) adds the compile watchdog, recorded as D60 c; A10
+holds after 02a and is lifted by whichever of 02b and 02c merges last (D60). The two items
+below are kept as escalated.
 - **Does merging 02a open live builds? (decide before implementation.)** D55 (e) says the
   in-process Cranelift compile must be bounded "before the first live B run", and removing
   `ARC_ALLOW_HOST_BUILD` (A3) removes the only mechanical guard (spec review major 4, Codex
