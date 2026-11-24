@@ -45,7 +45,8 @@ pub struct CandidateRun {
 pub struct Reference {
     /// S's visible solution (D20), holding the matching fragment.
     pub transcript: String,
-    /// The expected answer, when known (the golden label at the root, slice 04).
+    /// The expected answer, when known: Phase 1's expected output for the root in Phase 5
+    /// (D41 d), the golden label in root validation (D44 c); `None` for a helper.
     pub expected_answer: Option<String>,
 }
 
@@ -175,7 +176,8 @@ impl Judge {
             cfg.max_transcript_bytes,
         )?;
         if let Some(expected) = &reference.expected_answer {
-            check_len(phase, "expected answer", expected, cfg.max_query_bytes)?;
+            let cap = expected_answer_cap(cfg);
+            check_len(phase, "expected answer", expected, cap)?;
         }
         Ok(())
     }
@@ -206,6 +208,13 @@ impl Judge {
         );
         checked((v.critiques, problems))
     }
+}
+
+/// The most bytes J takes an expected answer at, as sent (D52 g): `max_query_bytes`. One rule
+/// for [`Judge::check_reference`] and Phase 1, which refuses an `expected_output` over it, so
+/// the root's Phase 5 reference is never refused after a paid call (D41 d, D57 k).
+pub(crate) fn expected_answer_cap(cfg: &BuilderConfig) -> usize {
+    cfg.max_query_bytes
 }
 
 /// Bytes `value` takes in the data section. Plain data (strings and JSON values), so

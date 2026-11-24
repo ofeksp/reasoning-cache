@@ -733,3 +733,46 @@ fn caps_must_match_the_budget() {
     let err = Judge::new(client, other, b).unwrap_err();
     assert_eq!(err, ConfigError::CapsMismatch);
 }
+
+/// M4/15b H (C7): once the wall-time deadline has passed, a new reservation is refused with the
+/// wall-time cap error and no request is sent; before it, calls go through.
+#[tokio::test]
+async fn a_call_after_the_wall_time_deadline_is_refused_unsent() {
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[ISO]);
+    let open = budget(10_000_000);
+    open.set_deadline(Instant::now(), Duration::from_secs(3600));
+    let b = builder(&fake, &open);
+    b.isolate(QUERY, TRANSCRIPT).await.unwrap();
+    assert_eq!(fake.calls(), 1);
+
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[ISO]);
+    let budget = budget(10_000_000);
+    let start = Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
+    budget.set_deadline(start, Duration::from_secs(1));
+    let b = builder(&fake, &budget);
+    match b.isolate(QUERY, TRANSCRIPT).await {
+        Err(PhaseError::CostCap {
+            source: CostCapError::Pipeline(c),
+            ..
+        }) => {
+            assert_eq!((c.cap, c.limit), (Cap::WallTime, 1000));
+            assert!(c.used >= 2000, "{c:?}");
+        }
+        other => panic!("expected the wall-time refusal, got {other:?}"),
+    }
+    assert_eq!(fake.calls(), 0, "nothing was sent");
+    assert_eq!(budget.usage().builder_calls, 0);
+    assert_eq!(budget.reserved(), MicroUsd::ZERO);
+    // A primitive call is refused too, and the refusal is latched.
+    let meter = PrimitiveMeter::new(Arc::clone(&budget));
+    assert!(meter.reserve(&request()).is_none());
+    assert!(matches!(
+        meter.take_refusal(),
+        Some(CostCapError::Pipeline(CapExceeded {
+            cap: Cap::WallTime,
+            ..
+        }))
+    ));
+}

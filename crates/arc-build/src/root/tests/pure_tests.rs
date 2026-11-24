@@ -2,6 +2,8 @@
 //! `function-build` nextest group excludes every `pure_tests` module (`.config/nextest.toml`),
 //! so they do not queue behind the guest builds.
 
+use serde_json::json;
+
 use super::*;
 
 #[test]
@@ -66,4 +68,40 @@ fn root_text_rule() {
     c.max_query_bytes = 20;
     let g = "<<x".to_owned();
     assert_eq!(rule("q", "t", &g, &c), [over("golden label", &g, 12)]);
+}
+
+/// M4/15b G (D56): the evidence is the run as J sees it, compared as serialised bytes: any
+/// difference in the description, the values as written, the outputs or the narration makes
+/// it differ; an equal run gives equal evidence.
+#[test]
+fn evidence_is_the_serialised_run() {
+    let run = |inputs: Value, outputs: Value, narration: &[&str]| CandidateRun {
+        description: "root".into(),
+        inputs,
+        outputs,
+        narration: narration.iter().map(|&n| n.to_owned()).collect(),
+    };
+    let base = run(json!({"n": 3}), json!({"t": 6}), &["3 * 2 = 6"]);
+    assert_eq!(evidence(&base), evidence(&base.clone()));
+    assert_eq!(evidence(&base).unwrap(), serde_json::to_vec(&base).unwrap());
+    let differing = [
+        run(json!({"n": 3.0}), json!({"t": 6}), &["3 * 2 = 6"]),
+        run(json!({"n": 3}), json!({"t": 6.0}), &["3 * 2 = 6"]),
+        run(json!({"n": 3}), json!({"t": 6}), &["3 times 2 is 6"]),
+        run(json!({"n": 3}), json!({"t": 6}), &["3 * 2 = 6", ""]),
+        CandidateRun {
+            description: "root ".into(),
+            ..base.clone()
+        },
+    ];
+    for other in &differing {
+        assert_ne!(evidence(&base), evidence(other), "{other:?}");
+    }
+    // 0.0 and -0.0 are equal values but different evidence.
+    let (zero, negative) = (
+        run(json!({"n": 0.0}), json!({"t": 0.0}), &[]),
+        run(json!({"n": -0.0}), json!({"t": 0.0}), &[]),
+    );
+    assert_eq!(zero.inputs, negative.inputs, "equal as values");
+    assert_ne!(evidence(&zero), evidence(&negative));
 }

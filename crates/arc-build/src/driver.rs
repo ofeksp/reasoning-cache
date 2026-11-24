@@ -56,7 +56,7 @@ use arc_llm::{LlmClient, MicroUsd};
 use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
 
-use crate::cost::{BuildBudget, Cap, CapExceeded, CostCapError, PipelineUsage, PrimitiveMeter};
+use crate::cost::{BuildBudget, Cap, CapExceeded, CostCapError, PipelineUsage, PrimitiveMeter, ms};
 use crate::display::display_safe;
 use crate::error::{Phase, PhaseError};
 use crate::implement::{BuildFn, HostEnv, ImplementError};
@@ -271,19 +271,36 @@ pub enum BuildError {
     Cap(CapExceeded),
 }
 
-/// A failed build: the error, the attempts started, what the build spent and what it used of
-/// its pipeline caps (D46 h, D52 e).
+/// A failed build: the error, the attempts started, what the build spent (and still had
+/// reserved) and what it used of its pipeline caps (D46 h, D52 e, D57 j).
 #[derive(Debug, thiserror::Error)]
-#[error("{error} (attempts started: {attempts}, spent {spent}, used {usage})")]
+#[error(
+    "{error} (attempts started: {attempts}, spent {spent}{}, used {usage})",
+    reserved_note(*reserved)
+)]
 pub struct BuildFailure {
     /// Why.
     pub error: BuildError,
     /// Attempts started.
     pub attempts: u8,
-    /// The build budget's `spent()` when it ended.
+    /// The build budget's settled `spent()` when it ended.
     pub spent: MicroUsd,
+    /// The build budget's amount still reserved by calls in flight when it ended (a primitive
+    /// call held in a blocking dispatch past the wall-time cap, D52 i(1)), read with `spent`
+    /// as one snapshot after the budget was closed: `spent + reserved` bounds what the build
+    /// can still be charged. Zero when nothing was in flight (D57 j).
+    pub reserved: MicroUsd,
     /// What the build used of its pipeline caps when it ended.
     pub usage: PipelineUsage,
+}
+
+/// The reserved figure for [`BuildFailure`]'s `Display`: shown only when non-zero.
+pub(crate) fn reserved_note(reserved: MicroUsd) -> String {
+    if reserved == MicroUsd::ZERO {
+        String::new()
+    } else {
+        format!(" (+{reserved} still reserved by calls in flight)")
+    }
 }
 
 fn safe(e: &impl fmt::Display) -> String {
@@ -389,10 +406,11 @@ pub async fn build_cache(
     env: &BuildEnv,
 ) -> Result<BuildOutcome, BuildFailure> {
     let start = Instant::now();
-    let failure = |error, attempts, spent, usage| BuildFailure {
+    let failure = |error, attempts, (spent, reserved), usage| BuildFailure {
         error,
         attempts,
         spent,
+        reserved,
         usage,
     };
     let refused = |e| {
@@ -400,13 +418,18 @@ pub async fn build_cache(
             elapsed: start.elapsed(),
             ..PipelineUsage::default()
         };
-        failure(e, 0, MicroUsd::ZERO, usage)
+        failure(e, 0, (MicroUsd::ZERO, MicroUsd::ZERO), usage)
     };
     check_inputs(texts, env).map_err(refused)?;
     let mut p = prepare(env).map_err(refused)?;
+    // No reservation is admitted past the deadline, even inside one poll of the pipeline (C7).
+    p.budget.set_deadline(start, env.builder.caps.max_wall_time);
     // However the build ends (returned, or its future dropped), it is over: a dispatch still
     // running in a blocking task gets no further model call (D52 e). Dropped after the save.
     let _ended = EndOnDrop(Arc::clone(&p.budget), start);
+    // Before the store directory or its lock file is created (D58 c).
+    store::check_holds_no_key(store_dir, key.dir())
+        .map_err(|e| refused(BuildError::StoreDir(Box::new(e))))?;
     let guard = lock_store(store_dir).map_err(refused)?;
     let store_dir = guard.dir.path.clone();
     p.host = p.host.in_dir(store_dir.clone());
@@ -423,10 +446,13 @@ pub async fn build_cache(
         Ok((library, entries)) => save(env, &p, guard, key, library, entries).await,
         Err(e) => Err(e),
     };
-    let spent = p.budget.spent();
+    // The build is over: close the budget, then read spent and reserved as one snapshot, so a
+    // primitive call still settling is counted once, in one of the two (D57 j).
+    p.budget.close(ended(start));
+    let (spent, reserved) = p.budget.spent_and_reserved();
     let mut usage = p.budget.usage();
     usage.elapsed = start.elapsed();
-    let (library, entries) = saved.map_err(|e| failure(e, attempts, spent, usage))?;
+    let (library, entries) = saved.map_err(|e| failure(e, attempts, (spent, reserved), usage))?;
     Ok(BuildOutcome {
         store_dir,
         entry_keys: (entries.registry().iter())
@@ -471,11 +497,6 @@ async fn within_wall_time<T>(
     Err(BuildError::Cap(refusal))
 }
 
-/// Milliseconds, saturating.
-fn ms(d: Duration) -> u64 {
-    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
-}
-
 /// Closes the build's budget when dropped ([`Cap::Ended`], elapsed ms since the call): after
 /// `build_cache` returned or was dropped no primitive call of the build is sent (D52 e). A
 /// refusal already latched (a cap, the wall time) is kept.
@@ -483,12 +504,17 @@ struct EndOnDrop(Arc<BuildBudget>, Instant);
 
 impl Drop for EndOnDrop {
     fn drop(&mut self) {
-        let used = ms(self.1.elapsed());
-        self.0.close(CapExceeded {
-            cap: Cap::Ended,
-            limit: used,
-            used,
-        });
+        self.0.close(ended(self.1));
+    }
+}
+
+/// The build's end ([`Cap::Ended`]) after `start`, as the refusal that closes its budget.
+fn ended(start: Instant) -> CapExceeded {
+    let used = ms(start.elapsed());
+    CapExceeded {
+        cap: Cap::Ended,
+        limit: used,
+        used,
     }
 }
 
@@ -499,7 +525,8 @@ fn timer_enabled() -> bool {
     std::panic::catch_unwind(|| drop(tokio::time::sleep(Duration::ZERO))).is_ok()
 }
 
-/// Config and texts (D46 a, D44 b caps), before anything is created or sent.
+/// Config, texts (D46 a, D44 b caps) and the context config (D57 i), before anything is
+/// created or sent.
 fn check_inputs(texts: RootTexts<'_>, env: &BuildEnv) -> Result<(), BuildError> {
     let cfg = &env.builder;
     cfg.validate().map_err(BuildError::Config)?;
@@ -507,6 +534,10 @@ fn check_inputs(texts: RootTexts<'_>, env: &BuildEnv) -> Result<(), BuildError> 
     let mut problems = texts.problems(cfg);
     if let Err(e) = env.host.validate() {
         problems.push(e.to_string());
+    }
+    // The rule `Context::new` applies at the first dispatch, here before any paid phase (C9).
+    if let Err(e) = env.context.validate() {
+        problems.push(format!("invalid context config: {e}"));
     }
     if !timer_enabled() {
         problems.push("the wall-time cap needs a tokio runtime with its time driver".to_owned());

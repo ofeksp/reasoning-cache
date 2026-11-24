@@ -214,8 +214,9 @@ async fn d1_builds_saves_and_reports_a_loadable_cache() {
     models.extend([extracted(24, 0.5), extracted(24, 0.5)]);
     rig.script(&models, &[PASS; 6]);
     let out = ok(rig.build().await);
-    // Phases 1–4, three sources, two T rounds; J: three functions, stage 1, two rounds.
-    assert_eq!(rig.requests(), (9, 6, 0));
+    // Phases 1–4, three sources, two T rounds; J: three functions and stage 1 (both rounds
+    // recover the Phase 3 values, so J's pass is reused, D56).
+    assert_eq!(rig.requests(), (9, 4, 0));
     assert_eq!(out.attempts, 1);
     assert_eq!(out.store_dir, rig.store());
     let template = analysis().parameters.template;
@@ -228,8 +229,8 @@ async fn d1_builds_saves_and_reports_a_loadable_cache() {
         .collect();
     planned.sort();
     assert_eq!(functions, planned);
-    // Every call charged its actual cost at the bundled prices (15 replies of 100/50 tokens).
-    assert_eq!(out.spent, MicroUsd(15 * cost_of(50).0));
+    // Every call charged its actual cost at the bundled prices (13 replies of 100/50 tokens).
+    assert_eq!(out.spent, MicroUsd(13 * cost_of(50).0));
     // Bottom-up: Phase 5 asked for multiply, add, then the root.
     let reqs = rig.models.requests();
     let asked: Vec<Value> = reqs[4..7]
@@ -316,6 +317,23 @@ async fn d2_caller_errors_are_refused_before_any_call() {
             "min_score",
             Box::new(|e| {
                 e.entry_min_score = 2.0;
+                seed_texts()
+            }),
+        ),
+        // M4/15b D (C9): an invalid context config, before any paid phase.
+        (
+            "context score 2.0",
+            "load_min_score 2 is not a cosine score in [-1, 1]",
+            Box::new(|e| {
+                e.context.load_min_score = 2.0;
+                seed_texts()
+            }),
+        ),
+        (
+            "context score NaN",
+            "load_min_score NaN is not a cosine score in [-1, 1]",
+            Box::new(|e| {
+                e.context.load_min_score = f32::NAN;
                 seed_texts()
             }),
         ),
@@ -411,6 +429,9 @@ async fn d4_root_failure_fails_once_or_is_retried_with_an_attempt_index() {
     }
     assert!(e.to_string().contains("STAGE1-CRITIQUE"), "{e}");
     assert_eq!(e.spent, MicroUsd(11 * cost_of(50).0));
+    // M4/15b E: nothing was in flight when it ended.
+    assert_eq!(e.reserved, MicroUsd::ZERO);
+    assert!(!e.to_string().contains("reserved"), "{e}");
     assert!(!rig.store().join(MANIFEST_FILE).exists());
     assert!(rig.wasm_files().is_empty(), "{:?}", rig.wasm_files());
     assert!(rig.store().join(LOCK_FILE).is_file());
@@ -442,7 +463,8 @@ async fn d4_root_failure_fails_once_or_is_retried_with_an_attempt_index() {
     );
     let out = ok(rig.build().await);
     assert_eq!(out.attempts, 2);
-    assert_eq!(rig.requests(), (15, 9, 0));
+    // The second attempt's Stage 2 repeats its Stage 1 evidence: no J call (D56).
+    assert_eq!(rig.requests(), (15, 8, 0));
     let reqs = rig.models.requests();
     assert!(data(&reqs[0]).get("attempt").is_none());
     assert_eq!(data(&reqs[7])["attempt"], json!(1));
@@ -501,9 +523,10 @@ async fn m1_m2_m4_primitive_calls_in_phase_5_and_root_runs_are_charged() {
         rig.prims.push_raw(haiku_reply("yes"));
     }
     let out = ok(rig.build().await);
-    // The root's Phase 5 run, its Stage 1 run and its Stage 2 run each called `lm` once.
-    assert_eq!(rig.requests(), (8, 5, 3));
-    assert_eq!(out.spent, MicroUsd(13 * cost_of(50).0 + 3 * haiku_cost()));
+    // The root's Phase 5 run, its Stage 1 run and its Stage 2 run each called `lm` once; the
+    // Stage 2 run repeats Stage 1's evidence, so J's pass is reused (D56).
+    assert_eq!(rig.requests(), (8, 4, 3));
+    assert_eq!(out.spent, MicroUsd(12 * cost_of(50).0 + 3 * haiku_cost()));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -803,12 +826,14 @@ fn reply_bytes(text: &str) -> u64 {
 
 /// The d1 workload with the lm-calling root (morning 26), two rounds: 7 B, 6 J, 2 T calls,
 /// 3 builds; the root is dispatched four times (Phase 5, Stage 1, two rounds), each one `lm`.
+/// T extracts `26.0`, then `28`, so each round's evidence differs from every earlier run and J
+/// judges it (no D56 reuse in these cap tests).
 fn usage_rig(caps: PipelineCaps) -> (Rig, Vec<String>) {
     let mut c = cfg(2);
     c.caps = caps;
     let rig = Rig::new(c);
     let mut models = attempt_replies(&analysis_with(26), &root_lm_rs());
-    models.extend([extracted(26, 0.5), extracted(26, 0.5)]);
+    models.extend([extracted(26.0, 0.5), extracted(28, 0.5)]);
     rig.script(&models, &[PASS; 6]);
     for _ in 0..4 {
         rig.prims.push_raw(haiku_reply("yes"));
@@ -989,7 +1014,8 @@ async fn exhausted_is_retried_blindly() {
     models.push(extracted(24, 0.5));
     rig.script(&models, &[PASS; 5]);
     let out = ok(rig.build().await);
-    assert_eq!((out.attempts, rig.requests()), (2, (13, 5, 0)));
+    // Stage 2 repeats Stage 1's evidence: no J call for it (D56).
+    assert_eq!((out.attempts, rig.requests()), (2, (13, 4, 0)));
     let reqs = rig.models.requests();
     assert_eq!(data(&reqs[5])["attempt"], json!(1));
     for req in &reqs[5..] {
@@ -1182,6 +1208,69 @@ async fn wall_time_cap_returns_in_time_with_a_build_in_flight() {
     );
     // A build was started and, taking 8 s, was still running at the 3 s deadline.
     assert_eq!(e.usage.candidate_builds, 1);
+}
+
+/// M4/15b K (D58 c): `build_cache` refuses a store directory holding the signing key's
+/// directory before the store or its lock file is created and before any call.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_holding_the_key_directory_is_refused_up_front() {
+    let rig = Rig::new(cfg(1));
+    let key = rig.key();
+    for store in [key.dir().to_owned(), rig.dir.path().to_owned()] {
+        let e = err(build_cache(seed_texts(), &store, key.clone(), &rig.env).await);
+        assert!(
+            matches!(&e.error, BuildError::StoreDir(s) if matches!(**s, StoreError::HoldsKey { .. })),
+            "{e:?}"
+        );
+        assert!(!store.join(LOCK_FILE).exists());
+        assert_eq!((e.attempts, e.spent), (0, MicroUsd::ZERO));
+    }
+    assert_eq!(rig.requests(), (0, 0, 0));
+}
+
+/// M4/15b E (C8): a wall-time stop while the root's Phase 5 run holds a primitive call in its
+/// blocking dispatch reports that call's estimate as reserved, next to the settled spend, and
+/// shows it; spent plus reserved is what the build can still be charged. The memoised builds
+/// are warmed first, so the wall time only has to cover Phases 1–4, three cached builds and
+/// their dispatches; the primitive call outlasts it.
+#[tokio::test(flavor = "multi_thread")]
+async fn timeout_reports_reserved_in_flight_spend() {
+    let root = root_lm_rs();
+    let warm = private_tempdir();
+    for source in [MULTIPLY_RS, ADD_RS, root.as_str()] {
+        memo_build(source, &SourceGate::default(), warm.path(), &build_config()).unwrap();
+    }
+    let wall = Duration::from_secs(10);
+    let mut c = cfg(1);
+    c.caps.max_wall_time = wall;
+    let mut rig = Rig::new(c);
+    let slow = Arc::new(FakeTransport::new().with_delay(wall + Duration::from_secs(3)));
+    slow.push_raw(haiku_reply("late"));
+    let client = Arc::new(LlmClient::fake(RoleConfigs::defaults(), Arc::clone(&slow)));
+    rig.env.primitives = Some((client, LlmPrimitivesConfig::default()));
+    rig.script(&attempt_replies(&analysis_with(26), &root), &[PASS; 5]);
+    let e = err(rig.build().await);
+    assert!(
+        matches!(
+            e.error,
+            BuildError::Cap(CapExceeded {
+                cap: Cap::WallTime,
+                ..
+            })
+        ),
+        "{e:?}"
+    );
+    assert_eq!(slow.calls(), 1, "the root's primitive call was in flight");
+    assert!(e.reserved > MicroUsd::ZERO, "{e:?}");
+    // Phases 1–4, three sources and two J calls settled; the primitive call is only reserved.
+    assert_eq!(rig.requests().0, 7);
+    assert_eq!(e.spent, MicroUsd(9 * cost_of(50).0));
+    let shown = e.to_string();
+    let note = format!(
+        "spent {} (+{} still reserved by calls in flight)",
+        e.spent, e.reserved
+    );
+    assert!(shown.contains(&note), "{shown}");
 }
 
 mod pure_tests;

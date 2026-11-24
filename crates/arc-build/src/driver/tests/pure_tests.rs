@@ -100,6 +100,7 @@ fn e1_untrusted_text_is_escaped_and_cut_in_display() {
             error,
             attempts: 1,
             spent: MicroUsd::ZERO,
+            reserved: MicroUsd::ZERO,
             usage: PipelineUsage::default(),
         };
         let mut next: Option<&dyn std::error::Error> = Some(&failure);
@@ -117,6 +118,30 @@ fn e1_untrusted_text_is_escaped_and_cut_in_display() {
             "{failure}"
         );
     }
+
+    // M4/15b E (C8): the reserved figure is shown next to `spent` only when non-zero.
+    let shown = |reserved| {
+        BuildFailure {
+            error: BuildError::Cap(CapExceeded {
+                cap: Cap::WallTime,
+                limit: 1,
+                used: 2,
+            }),
+            attempts: 1,
+            spent: MicroUsd(1_500_000),
+            reserved,
+            usage: PipelineUsage::default(),
+        }
+        .to_string()
+    };
+    let none = shown(MicroUsd::ZERO);
+    assert!(none.contains("spent $1.500000, used"), "{none}");
+    assert!(!none.contains("reserved"), "{none}");
+    let some = shown(MicroUsd(250_000));
+    assert!(
+        some.contains("spent $1.500000 (+$0.250000 still reserved by calls in flight), used"),
+        "{some}"
+    );
 
     // A 1 KiB field is cut to 256 bytes plus the marker.
     let long = "\u{202e}".repeat(1024 / 3);

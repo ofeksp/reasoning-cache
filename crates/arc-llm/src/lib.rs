@@ -7,6 +7,7 @@
 pub mod budget;
 pub mod client;
 pub mod config;
+pub mod escape;
 pub mod fake;
 mod http;
 pub mod pricing;

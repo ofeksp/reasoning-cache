@@ -14,24 +14,31 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 
 use arc_core::Value;
-use icu_properties::CodePointMapData;
-use icu_properties::props::GeneralCategory;
 
 use crate::artifacts::{Decomposition, Isolation, Operation, Parameters, Plan};
 use crate::config::BuilderConfig;
 use crate::phases::{MAX_PROBLEMS, more_line};
+use crate::{judge, prompts};
 
 /// Longest operation or function id, in bytes.
 pub const MAX_ID_BYTES: usize = 64;
 
-/// Phase 1: input and expected output must be non-blank.
-pub fn isolation(iso: &Isolation) -> Vec<String> {
+/// Phase 1: input and expected output must be non-blank, and the expected output within the
+/// cap J applies to an expected answer as sent ([`judge::expected_answer_cap`]), since it is
+/// the root's Phase 5 reference (D41 d, D57 k).
+pub fn isolation(iso: &Isolation, cfg: &BuilderConfig) -> Vec<String> {
     let mut problems = Vec::new();
     if iso.input.trim().is_empty() {
         problems.push("input is empty".to_owned());
     }
+    let cap = judge::expected_answer_cap(cfg);
     if iso.expected_output.trim().is_empty() {
         problems.push("expected_output is empty".to_owned());
+    } else if let Some(len) = prompts::over_cap(&iso.expected_output, cap) {
+        problems.push(format!(
+            "expected_output is at least {len} bytes as sent, over the cap of {cap}; give only \
+             the final answer"
+        ));
     }
     problems
 }
@@ -97,15 +104,23 @@ impl<'a> OpWalk<'a> {
     }
 }
 
-/// Phase 3: at least one parameter; the template holds every slot `{{1}}`..`{{n}}` (a slot
-/// may repeat), no slot outside `1..=n` and no other `{{` or `}}`; descriptions well-formed
-/// and unique; format examples well-formed; valid-range notes may be blank but are otherwise
-/// well-formed. A slot is `{{`, digits without a leading zero, `}}`. The template's own
-/// problems (stray, malformed, out-of-range and missing slots) are capped (D57 e).
+/// Phase 3: at least one and at most `max_function_io` parameters (the root takes every
+/// parameter as an input, D39 b; D57 g); the template holds every slot `{{1}}`..`{{n}}` (a
+/// slot may repeat), no slot outside `1..=n` and no other `{{` or `}}`; descriptions
+/// well-formed and unique; format examples well-formed; valid-range notes may be blank but are
+/// otherwise well-formed. A slot is `{{`, digits without a leading zero, `}}`. The template's
+/// own problems (stray, malformed, out-of-range and missing slots) are capped (D57 e).
 pub fn parameters(p: &Parameters, cfg: &BuilderConfig) -> Vec<String> {
     let n = p.parameters.len();
     if n == 0 {
         return vec!["there are no parameters".to_owned()];
+    }
+    let max = cfg.max_function_io;
+    if n > max {
+        return vec![format!(
+            "there are {n} parameters, more than the cap of {max}: the root function takes \
+             every parameter as an input"
+        )];
     }
     let cap = cfg.max_text_bytes;
     let mut template = Capped::default();
@@ -132,6 +147,92 @@ pub fn parameters(p: &Parameters, cfg: &BuilderConfig) -> Vec<String> {
         }
     }
     problems
+}
+
+/// Phase 3 for an analysis: [`parameters`], plus §2.2.1 Phase 3's exclusion of the whole
+/// problem as a parameter (D57 f): a template with no literal text left once its slots are
+/// removed is refused when the isolated `input` (Phase 1) has more than one sentence
+/// ([`several_sentences`]).
+pub fn parameters_for(p: &Parameters, input: &str, cfg: &BuilderConfig) -> Vec<String> {
+    let mut problems = parameters(p, cfg);
+    if !literal_text_left(&p.template) && several_sentences(input) {
+        problems.push(
+            "the template has no text besides its slots, but the input has several sentences: \
+             a parameter is a value a similar problem would change, never the whole problem or \
+             a whole sentence"
+                .to_owned(),
+        );
+    }
+    problems
+}
+
+/// Whether `template` keeps a letter or digit (Unicode alphabetic or numeric, so non-Latin
+/// text counts) outside its well-formed slots (`{{`, digits without a leading zero, `}}`;
+/// D57 f).
+fn literal_text_left(template: &str) -> bool {
+    let mut rest = template;
+    while let Some(at) = rest.find("{{") {
+        if rest[..at].chars().any(char::is_alphanumeric) {
+            return true;
+        }
+        let after = &rest[at + 2..];
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        let canonical = digits == 1 || (digits > 1 && !after.starts_with('0'));
+        rest = match after[digits..].strip_prefix("}}") {
+            Some(tail) if canonical => tail,
+            _ => after,
+        };
+    }
+    rest.chars().any(char::is_alphanumeric)
+}
+
+/// The full-width sentence ends (U+3002, U+FF01, U+FF1F): no whitespace needed after them.
+const WIDE_ENDS: [char; 3] = ['\u{3002}', '\u{FF01}', '\u{FF1F}'];
+
+/// The documented heuristic for "more than one sentence" (D57 f): a sentence end followed by
+/// more non-whitespace text. A sentence end is a run of `.`, `!`, `?` and the [`WIDE_ENDS`],
+/// with any closing quotes or brackets after it; an ASCII end needs whitespace after that, a
+/// run holding a full-width end does not. So `3.5`, `$2.50`, a trailing `e.g.` and a single
+/// question are one sentence; `Mr. Lee buys 3 apples` is two (a false rejection, accepted:
+/// it only refuses a slots-only template and costs one re-ask).
+pub(crate) fn several_sentences(input: &str) -> bool {
+    let is_end = |c: char| matches!(c, '.' | '!' | '?') || WIDE_ENDS.contains(&c);
+    let is_closer = |c: char| {
+        matches!(
+            c,
+            '"' | '\''
+                | ')'
+                | ']'
+                | '}'
+                | '\u{2019}'
+                | '\u{201D}'
+                | '\u{00BB}'
+                | '\u{300D}'
+                | '\u{300F}'
+                | '\u{3011}'
+                | '\u{FF09}'
+                | '\u{FF3D}'
+        )
+    };
+    let mut rest = input;
+    while let Some(at) = rest.find(is_end) {
+        let from = &rest[at..];
+        let ends = from.trim_start_matches(is_end);
+        let after = ends.trim_start_matches(is_closer);
+        let wide = from[..from.len() - ends.len()].contains(WIDE_ENDS);
+        let next = after.trim_start();
+        if !next.is_empty() && (wide || next.len() < after.len()) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+/// A `valid_range` as it leaves Phase 3 (D57 h): a blank one (empty or whitespace only, which
+/// is allowed) is the empty string, so no later request, entry or manifest carries it.
+pub fn canonical_range(range: &str) -> &str {
+    if range.trim().is_empty() { "" } else { range }
 }
 
 /// Phase 3's template problems (D57 e): at most [`MAX_PROBLEMS`] are recorded, then one line
@@ -444,14 +545,7 @@ pub(crate) fn text_problem(what: impl Display, s: &str, cap: usize) -> Option<St
     ))
 }
 
-/// Characters that can hide, reorder or break text: every Unicode format character (general
-/// category Cf: zero-width and bidi controls, BOM, tags, …; table from `icu_properties`, so
-/// it follows the Unicode version of that crate) and the line and paragraph separators
-/// U+2028/U+2029 (category Zl/Zp, not `char::is_control`).
-pub(crate) fn is_format_char(c: char) -> bool {
-    matches!(c, '\u{2028}' | '\u{2029}')
-        || CodePointMapData::<GeneralCategory>::new().get(c) == GeneralCategory::Format
-}
+pub(crate) use arc_llm::escape::is_format_char;
 
 /// Problems for each scalar parameter value found in function `id`'s `description`.
 fn value_problems(id: &str, description: &str, params: &Parameters) -> Vec<String> {
@@ -460,10 +554,17 @@ fn value_problems(id: &str, description: &str, params: &Parameters) -> Vec<Strin
     let mut problems = Vec::new();
     for p in &params.parameters {
         let found = match &p.value {
-            Value::Number(n) => n
-                .as_f64()
-                .filter(|v| numerals.contains(v))
-                .map(|_| n.to_string()),
+            Value::Number(n) => {
+                let exact = (n.as_i64().map(i128::from)).or_else(|| n.as_u64().map(i128::from));
+                let value = n.as_f64();
+                // An integer is compared exactly with integer numerals (2^53 + 1 is not 2^53)
+                // and by value with the others (`1000.0`, `1e3`); a float by value (D57 o).
+                let hit = numerals.iter().any(|numeral| match (exact, numeral.exact) {
+                    (Some(i), Some(j)) => i == j,
+                    _ => value == Some(numeral.value),
+                });
+                hit.then(|| n.to_string())
+            }
             Value::String(s) => {
                 let s = s.trim().to_lowercase();
                 (!s.is_empty() && contains_token(&lower, &s)).then_some(s)
@@ -482,10 +583,18 @@ fn value_problems(id: &str, description: &str, params: &Parameters) -> Vec<Strin
     problems
 }
 
+/// One numeral of a description: its value, and the exact integer when it is written as one
+/// (no fraction, no exponent).
+struct Numeral {
+    value: f64,
+    exact: Option<i128>,
+}
+
 /// The value of every numeral in `text` that is not part of a word: an optional `-` (not
 /// after a letter or digit), digits with optional thousands groups (`,` + exactly three
-/// digits), an optional `.` + digits. A leading `.5` reads as 0.5.
-fn numerals(text: &str) -> Vec<f64> {
+/// digits), an optional `.` + digits, an optional exponent (`e` or `E`, an optional sign,
+/// digits; D57 o). A leading `.5` reads as 0.5.
+fn numerals(text: &str) -> Vec<Numeral> {
     let b = text.as_bytes();
     let word = |c: char| c.is_alphanumeric() || c == '_';
     let digit_at = |i: usize| b.get(i).is_some_and(u8::is_ascii_digit);
@@ -515,9 +624,20 @@ fn numerals(text: &str) -> Vec<f64> {
             num.push_str(&text[i + 1..i + 4]);
             i += 4;
         }
-        if b.get(i) == Some(&b'.') && digit_at(i + 1) {
+        let fraction = b.get(i) == Some(&b'.') && digit_at(i + 1);
+        if fraction {
             num.push('.');
             i += 1;
+            while digit_at(i) {
+                num.push(char::from(b[i]));
+                i += 1;
+            }
+        }
+        let sign = usize::from(matches!(b.get(i + 1), Some(b'+' | b'-')));
+        let exponent = matches!(b.get(i), Some(b'e' | b'E')) && digit_at(i + 1 + sign);
+        if exponent {
+            num.push_str(&text[i..i + 1 + sign]);
+            i += 1 + sign;
             while digit_at(i) {
                 num.push(char::from(b[i]));
                 i += 1;
@@ -530,8 +650,14 @@ fn numerals(text: &str) -> Vec<f64> {
         }
         let negative =
             before == Some('-') && !text[..start - 1].chars().next_back().is_some_and(word);
+        let exact = (!fraction && !exponent)
+            .then(|| num.parse::<i128>().ok())
+            .flatten();
         if let Ok(v) = num.parse::<f64>() {
-            out.push(if negative { -v } else { v });
+            out.push(Numeral {
+                value: if negative { -v } else { v },
+                exact: exact.map(|j| if negative { -j } else { j }),
+            });
         }
     }
     out

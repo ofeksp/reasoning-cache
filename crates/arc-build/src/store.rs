@@ -40,8 +40,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 pub use key::StoreKey;
+pub(crate) use key::check_holds_no_key;
 
 use crate::artifacts::{Parameter, Parameters};
+use crate::display::display_safe;
 use crate::library::{FunctionLibrary, LibraryEntry};
 use crate::narration::{self, NarrationError};
 use crate::root::{EntryPoints, EntryRecord, ParameterSpec};
@@ -191,6 +193,20 @@ pub enum StoreError {
         /// The error.
         #[source]
         source: std::io::Error,
+    },
+    /// The store directory is the signing key's directory or an ancestor of it, so the store
+    /// would contain the key (D58 c); nothing was written.
+    #[error(
+        "cache store {}: it is or contains the directory of the signing key ({}), so the store \
+         would contain the signing key",
+        display_safe(&store.display().to_string()),
+        display_safe(&key_dir.display().to_string())
+    )]
+    HoldsKey {
+        /// The store directory.
+        store: PathBuf,
+        /// The key's directory.
+        key_dir: PathBuf,
     },
     /// There is no per-user state (or data) directory for the key.
     #[error("cache store: no per-user state directory for the store key")]
@@ -379,7 +395,8 @@ impl CacheStore {
     /// Writes the signed manifest for `library` and `entry_points` (§2.2.1 registries),
     /// replacing any earlier one atomically (temp file + rename, `0600`). The directory is
     /// created `0700` if missing (its parent must exist) and checked like at load. Refused,
-    /// before anything is written: a component that is not `<dir>/<sha256 of source>.wasm`,
+    /// before anything is written: a directory that is the key's directory or an ancestor of it
+    /// ([`StoreError::HoldsKey`], D58 c), a component that is not `<dir>/<sha256 of source>.wasm`,
     /// whose module was not compiled from the bytes its entry pins, whose bytes on disk (at most
     /// the executor's `max_component_bytes`) differ, or an entry whose component or digest differ
     /// from its root's library entry, or whose keys are not its template and one query. Equal
@@ -393,6 +410,7 @@ impl CacheStore {
         entry_points: &EntryPoints,
         executor: &Executor,
     ) -> Result<(), StoreError> {
+        check_holds_no_key(&self.dir, self.key.dir())?;
         let dir = open_dir(&self.dir, true)?;
         let max = max_component_bytes(executor);
         let canonical = dir.path.canonicalize().map_err(io_at(&dir.path))?;

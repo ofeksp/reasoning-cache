@@ -162,13 +162,14 @@ fn judged(req: &MessagesRequest) -> Value {
 
 #[tokio::test]
 async fn passes_and_registers_both_keys() {
-    // N = 3 rounds, a committee of 2: 3 T calls, (1 + 3) * 2 J calls (D44 i).
+    // N = 3 rounds, a committee of 2: 3 T calls; T recovers the Phase 3 values, so only
+    // Stage 1's 2 J calls are made (D56; the D44 i bound is (1 + 3) * 2).
     let mut c = cfg(3, 2);
     c.judge_committee_size = 2;
     let t = phase3_reply();
     let env = env();
     let o = validate(&[&t, &t, &t], &[PASS; 8], c, &env).await;
-    assert_eq!((o.t.len(), o.j.len()), (3, 8));
+    assert_eq!((o.t.len(), o.j.len()), (3, 2));
     let root = passed(o.result);
     assert_eq!(root.record(), &expected_record(&env));
     assert!(root.record().component.is_file());
@@ -203,8 +204,10 @@ async fn passes_and_registers_both_keys() {
 
 #[tokio::test]
 async fn stage1_uses_phase3_values_and_golden() {
-    let o = validate(&[&phase3_reply()], &[PASS, PASS], cfg(1, 0), &env()).await;
+    // T extracts other values, so Stage 2's evidence differs and J judges it.
+    let o = validate(&[&extracted(10, 0.5)], &[PASS, PASS], cfg(1, 0), &env()).await;
     passed(o.result);
+    assert_eq!(o.j.len(), 2);
     let run = judged(&o.j[0]);
     assert_eq!(run["description"], json!(ROOT_DESC));
     assert_eq!(run["inputs"], json!({MORNING: 24, FRACTION: 0.5}));
@@ -329,8 +332,9 @@ async fn invalid_extraction_is_reasked_then_fails_round() {
         ]
     );
     assert_eq!(f.extracted, None);
-    // Round 0 (one call), round 1 (1 + 2 retries); J for Stage 1 and round 0 only.
-    assert_eq!((o.t.len(), o.j.len()), (4, 2));
+    // Round 0 (one call), round 1 (1 + 2 retries); J for Stage 1 only (round 0 recovered the
+    // Phase 3 values: J's pass is reused, D56).
+    assert_eq!((o.t.len(), o.j.len()), (4, 1));
     let fraction = validate::quote(FRACTION);
     let reask = &texts(&o.t[2]);
     assert_eq!(reask.len(), 3);
@@ -350,16 +354,18 @@ async fn invalid_extraction_is_reasked_then_fails_round() {
 
 #[tokio::test]
 async fn first_failing_round_stops_stage2() {
-    let t = phase3_reply();
+    // Different values each round, so every round is judged (D56 reuses only identical runs).
+    let t: Vec<String> = [10, 12, 14, 16, 18].map(|m| extracted(m, 0.5)).to_vec();
+    let t: Vec<&str> = t.iter().map(String::as_str).collect();
     let j = [PASS, PASS, PASS, &fail(&["round two is wrong"]), PASS, PASS];
-    let o = validate(&[t.as_str(); 5], &j, cfg(5, 2), &env()).await;
+    let o = validate(&t, &j, cfg(5, 2), &env()).await;
     let f = failed(o.result);
     assert_eq!(f.stage, RootStage::Extraction { round: 2 });
     assert!(matches!(
         f.reason,
         RootFailReason::JudgeFailed { member: 0, .. }
     ));
-    let values = json!({MORNING: 24, FRACTION: 0.5});
+    let values = json!({MORNING: 14, FRACTION: 0.5});
     assert_eq!(f.extracted.map(Value::Object), Some(values));
     assert_eq!((o.t.len(), o.j.len()), (3, 4));
 }
@@ -738,7 +744,7 @@ async fn t_error_reports_its_round() {
     let env = env();
     let (err, t_calls, j_calls) = model_error_of(
         |f| {
-            script(f, &[&phase3_reply(), &phase3_reply()]);
+            script(f, &[&extracted(10, 0.5), &extracted(12, 0.5)]);
             f.push_api_error(400, API_ERROR);
         },
         |f| script(f, &[PASS; 4]),
@@ -769,9 +775,9 @@ async fn j_errors_are_errors_not_failures() {
     assert_eq!(err.phase(), Phase::Judge { member: Some(0) });
     assert_eq!((t_calls, j_calls), (0, 3));
 
-    // A J client error in Stage 2.
+    // A J client error in Stage 2 (T's values differ from Phase 3's, so J is asked).
     let (err, t_calls, j_calls) = model_error_of(
-        |f| script(f, &[&phase3_reply()]),
+        |f| script(f, &[&extracted(10, 0.5)]),
         |f| {
             script(f, &[PASS]);
             f.push_api_error(400, API_ERROR);
@@ -944,6 +950,202 @@ async fn root_problem_order() {
             assert_eq!(last, Some("the query is empty"), "{problems:?}");
         }
         other => panic!("expected InvalidInput, got {other:?}"),
+    }
+}
+
+// ---- M4/15b ----
+
+/// One validation with the builder kept, so a test can read the build budget's counters.
+async fn validate_counted(
+    case: &Case<'_>,
+    t_replies: &[&str],
+    j_replies: &[&str],
+    cfg: BuilderConfig,
+    env: &Env,
+) -> (Out, crate::PipelineUsage) {
+    let (t_fake, j_fake) = (
+        Arc::new(FakeTransport::new()),
+        Arc::new(FakeTransport::new()),
+    );
+    script(&t_fake, t_replies);
+    script(&j_fake, j_replies);
+    let b = builder_with(&t_fake, RoleConfigs::defaults(), cfg.clone());
+    let j = judge_with(&b, &j_fake, cfg);
+    let (a, library) = (&case.analysis, env.library());
+    let result = b.validate_root(a, case.texts(), env, &j, &library).await;
+    let usage = b.budget().usage();
+    let out = Out {
+        result,
+        t: t_fake.requests(),
+        j: j_fake.requests(),
+    };
+    (out, usage)
+}
+
+/// G (D56): T recovers the Phase 3 values in every round: J is called for Stage 1 only, the
+/// build budget counts (so reserves) no Stage 2 J call, and the outcome is `Passed`.
+#[tokio::test]
+async fn stage2_reuses_a_pass_for_identical_evidence() {
+    let env = env();
+    let t = phase3_reply();
+    for committee in [1, 3] {
+        let mut c = cfg(3, 0);
+        c.judge_committee_size = committee;
+        let case = Case::default();
+        let (o, usage) = validate_counted(&case, &[&t, &t, &t], &[PASS; 12], c, &env).await;
+        let root = passed(o.result);
+        assert_eq!(root.record(), &expected_record(&env));
+        assert_eq!((o.t.len(), o.j.len()), (3, usize::from(committee)));
+        assert_eq!(
+            usage.judge_calls,
+            u32::from(committee),
+            "no Stage 2 J reservation"
+        );
+        assert_eq!(usage.target_calls, 3);
+        // Stage 1's members were the ones asked.
+        for (member, req) in o.j.iter().enumerate() {
+            assert_eq!(data(req)["member"], json!(member));
+            assert_eq!(judged(req)["inputs"], json!({MORNING: 24, FRACTION: 0.5}));
+        }
+    }
+}
+
+/// G (D56): J judges whenever the evidence differs from every run it passed, and reuses a pass
+/// for a later identical run: different values in round 0 (judged), the same again in round 1
+/// (reused); `24` vs `24.0`; `0.0` vs `-0.0`.
+#[tokio::test]
+async fn stage2_judges_when_evidence_differs() {
+    let env = env();
+    // Round 0: 10 (judged); round 1: 10 again (reused); round 2: Phase 3's 24 (reused).
+    let (ten, phase3) = (extracted(10, 0.5), phase3_reply());
+    let o = validate(&[&ten, &ten, &phase3], &[PASS; 4], cfg(3, 0), &env).await;
+    passed(o.result);
+    assert_eq!((o.t.len(), o.j.len()), (3, 2));
+    assert_eq!(
+        judged(&o.j[1])["inputs"],
+        json!({MORNING: 10, FRACTION: 0.5})
+    );
+
+    // `24.0` is not `24`: the same value written differently is judged.
+    let float = extracted(24.0, 0.5);
+    let o = validate(&[&float, &float], &[PASS; 3], cfg(2, 0), &env).await;
+    passed(o.result);
+    assert_eq!((o.t.len(), o.j.len()), (2, 2));
+    let sent = serde_json::to_string(&judged(&o.j[1])["inputs"]).unwrap();
+    assert!(sent.contains(":24.0"), "{sent}");
+
+    // `0.0` and `-0.0`: equal values, different evidence, so both are judged.
+    let (zero, negative) = (extracted(0.0, 0.5), extracted(-0.0, 0.5));
+    let o = validate(&[&zero, &negative], &[PASS; 3], cfg(2, 0), &env).await;
+    passed(o.result);
+    assert_eq!((o.t.len(), o.j.len()), (2, 3));
+    let shown: Vec<String> = (o.j[1..].iter())
+        .map(|r| serde_json::to_string(&judged(r)["inputs"]).unwrap())
+        .collect();
+    assert!(
+        shown[0].contains(":0.0") && shown[1].contains(":-0.0"),
+        "{shown:?}"
+    );
+
+    // A committee of 2 judging a differing round asks both members again.
+    let mut c = cfg(1, 0);
+    c.judge_committee_size = 2;
+    let o = validate(&[&ten], &[PASS; 4], c, &env).await;
+    passed(o.result);
+    assert_eq!(o.j.len(), 4);
+}
+
+/// G (D56): only passes are reused. A failed verdict ends validation (Stage 1: no T call;
+/// Stage 2: no later round), whether the first or a later committee member failed it.
+#[tokio::test]
+async fn a_failed_verdict_is_never_reused() {
+    let env = env();
+    let t = phase3_reply();
+    let mut c = cfg(3, 0);
+    c.judge_committee_size = 2;
+    let critique = fail(&["no"]);
+    let o = validate(
+        &[&t, &t, &t],
+        &[PASS, &critique, PASS, PASS],
+        c.clone(),
+        &env,
+    )
+    .await;
+    let f = failed(o.result);
+    assert_eq!(f.stage, RootStage::Correctness);
+    assert!(matches!(
+        f.reason,
+        RootFailReason::JudgeFailed { member: 1, .. }
+    ));
+    assert_eq!((o.t.len(), o.j.len()), (0, 2));
+
+    // Stage 2: round 0's values are judged and failed; round 1 (the same values) never runs.
+    let ten = extracted(10, 0.5);
+    let o = validate(&[&ten, &ten, &ten], &[PASS, PASS, PASS, &critique], c, &env).await;
+    let f = failed(o.result);
+    assert_eq!(f.stage, RootStage::Extraction { round: 0 });
+    assert_eq!((o.t.len(), o.j.len()), (1, 4));
+}
+
+/// A (C10): a caller-supplied analysis whose template is only slots for a multi-sentence input
+/// is refused at root validation before any call (D44 b, D57 f).
+#[tokio::test]
+async fn revalidation_refuses_a_whole_problem_parameter() {
+    let env = env();
+    let mut case = Case::default();
+    case.analysis.isolation.input = "Maya picks 24 apples. How many?".into();
+    case.analysis.parameters.template = "{{1}} {{2}}".into();
+    let o = validate_case(&case, &[&phase3_reply()], &[PASS; 2], cfg(1, 0), &env).await;
+    match o.result {
+        Err(RootError::InvalidInput { problems }) => {
+            assert!(
+                problems
+                    .iter()
+                    .any(|p| p.starts_with("the template has no text besides its slots")),
+                "{problems:?}"
+            );
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert_eq!((o.t.len(), o.j.len()), (0, 0));
+    // B (C12): more parameters than `max_function_io` too.
+    let mut c = cfg(1, 0);
+    c.max_function_io = 1;
+    let o = validate(&[&phase3_reply()], &[PASS; 2], c, &env).await;
+    match o.result {
+        Err(RootError::InvalidInput { problems }) => {
+            assert!(
+                problems
+                    .iter()
+                    .any(|p| p.contains("2 parameters, more than the cap of 1")),
+                "{problems:?}"
+            );
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert_eq!((o.t.len(), o.j.len()), (0, 0));
+}
+
+/// C (C13): a caller-supplied analysis with a blank `valid_range`: T's request and the entry
+/// record carry `""`.
+#[tokio::test]
+async fn blank_valid_range_is_sent_and_stored_empty() {
+    let env = env();
+    for blank in ["\n".repeat(1025), "  ".to_owned()] {
+        let mut case = Case::default();
+        case.analysis.parameters.parameters[1]
+            .valid_range
+            .clone_from(&blank);
+        let o = validate_case(&case, &[&phase3_reply()], &[PASS; 2], cfg(1, 0), &env).await;
+        let root = passed(o.result);
+        assert_eq!(root.record().parameters[1].valid_range, "");
+        assert_eq!(
+            root.record().parameters[0].valid_range,
+            "a non-negative number"
+        );
+        let specs = &data(&o.t[0])["parameters"];
+        assert_eq!(specs[1]["valid_range"], json!(""));
+        assert_eq!(specs[0]["valid_range"], json!("a non-negative number"));
     }
 }
 

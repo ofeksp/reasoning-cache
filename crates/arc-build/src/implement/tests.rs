@@ -445,6 +445,109 @@ async fn root_runs_with_parameters() {
     assert_eq!(d["parameters"][0]["description"], json!(MORNING));
 }
 
+/// M4/15b F (spec m1): the root's candidate is judged against Phase 1's expected output
+/// (D41 d, D57 k).
+#[tokio::test]
+async fn root_candidate_is_judged_against_phase1_expected_output() {
+    let host = HostConfig::default();
+    let env = env_with(
+        &host,
+        &host,
+        &[(MULTIPLY_DESC, MULTIPLY_RS), (ADD_DESC, ADD_RS)],
+    );
+    let reply = json!({"source": ENTRY_RS}).to_string();
+    let o = run("total", &[&reply], &[PASS], cfg(5, 0), &env).await;
+    o.result.unwrap();
+    assert_eq!(o.j.len(), 1);
+    let j = data(&o.j[0]);
+    assert_eq!(j["reference"]["transcript"], json!(TRANSCRIPT));
+    let expected = analysis().isolation.expected_output;
+    assert_eq!(j["reference"]["expected_answer"], json!(expected));
+}
+
+/// M4/15b F: a helper keeps `expected_answer: None` (D41 d).
+#[tokio::test]
+async fn root_candidate_is_judged_against_phase1_expected_output_helpers_have_no_expected_answer() {
+    let env = env();
+    let o = run("add", &[&add_reply()], &[PASS], cfg(5, 0), &env).await;
+    o.result.unwrap();
+    let j = data(&o.j[0]);
+    assert_eq!(j["reference"]["expected_answer"], Value::Null);
+    assert_eq!(j["reference"]["transcript"], json!(TRANSCRIPT));
+}
+
+/// M4/15b F: a caller-supplied analysis whose expected output J would refuse is refused for
+/// the root before any B call; a helper of the same analysis does not use it.
+#[tokio::test]
+async fn oversized_root_reference_is_refused_before_any_call() {
+    let host = HostConfig::default();
+    let env = env_with(
+        &host,
+        &host,
+        &[(MULTIPLY_DESC, MULTIPLY_RS), (ADD_DESC, ADD_RS)],
+    );
+    let c = cfg(5, 0);
+    let mut a = analysis();
+    // Within `max_query_bytes` raw, over it as sent: each `<` is six bytes (D52 g).
+    a.isolation.expected_output = "<".repeat(c.max_query_bytes / 2);
+    // Phase 1's own check refuses it as well (the same cap): checked as a caller error.
+    for function in ["total", "add"] {
+        let (b_fake, j_fake) = (
+            Arc::new(FakeTransport::new()),
+            Arc::new(FakeTransport::new()),
+        );
+        let b = builder_with(&b_fake, RoleConfigs::defaults(), c.clone());
+        let j = judge_with(&b, &j_fake, c.clone());
+        let mut library = env.library();
+        let r = b
+            .implement(&a, TRANSCRIPT, function, &env, &j, &mut library)
+            .await;
+        match r {
+            Err(ImplementError::InvalidInput { problems, .. }) => {
+                assert!(
+                    problems.iter().any(|p| p.contains("expected_output")),
+                    "{function}: {problems:?}"
+                );
+            }
+            other => panic!("{function}: expected InvalidInput, got {other:?}"),
+        }
+        assert_eq!((b_fake.calls(), j_fake.calls()), (0, 0), "{function}");
+    }
+    // A judge whose cap is smaller than the builder's: the analysis passes the builder's
+    // re-validation, J's own check refuses the root's reference before any call, and a helper
+    // (no expected answer) is not refused.
+    a.isolation.expected_output = "12345".into();
+    let mut small = c.clone();
+    small.max_query_bytes = 4;
+    let (b_fake, j_fake) = (
+        Arc::new(FakeTransport::new()),
+        Arc::new(FakeTransport::new()),
+    );
+    script(&b_fake, &[&add_reply()]);
+    script(&j_fake, &[PASS]);
+    let b = builder_with(&b_fake, RoleConfigs::defaults(), c);
+    let j = judge_with(&b, &j_fake, small);
+    let mut library = env.library();
+    let r = b
+        .implement(&a, TRANSCRIPT, "total", &env, &j, &mut library)
+        .await;
+    match r {
+        Err(ImplementError::InvalidInput { problems, .. }) => {
+            assert!(
+                problems.iter().any(|p| p.contains("expected answer")),
+                "{problems:?}"
+            );
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert_eq!((b_fake.calls(), j_fake.calls()), (0, 0));
+    let helper_env = self::env();
+    let mut library = helper_env.library();
+    let r = (b.implement(&a, TRANSCRIPT, "add", &helper_env, &j, &mut library)).await;
+    r.unwrap();
+    assert_eq!((b_fake.calls(), j_fake.calls()), (1, 1));
+}
+
 const HASHMAP_ADD: &str = "use std::collections::HashMap;\n// GATE-TEST\n";
 
 #[tokio::test]

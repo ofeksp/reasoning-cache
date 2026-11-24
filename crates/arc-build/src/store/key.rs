@@ -3,7 +3,8 @@
 use std::fs;
 use std::io::Read as _;
 use std::os::unix::fs::DirBuilderExt as _;
-use std::path::Path;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
 
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use sha2::Sha256;
@@ -15,10 +16,13 @@ const KEY_FILE: &str = "store.key";
 /// The manifest's first line: this label, the lower-case hex MAC of the rest, a newline.
 const MAC_LABEL: &[u8] = b"arc-cache-hmac-sha256 ";
 
-/// This user's 32-byte manifest key (D45 c). It never leaves the process except in its own
-/// file; `Debug` does not print it.
+/// This user's 32-byte manifest key (D45 c), with the directory it was read from. It never
+/// leaves the process except in its own file; `Debug` does not print it.
 #[derive(Clone)]
-pub struct StoreKey([u8; 32]);
+pub struct StoreKey {
+    key: [u8; 32],
+    dir: PathBuf,
+}
 
 impl std::fmt::Debug for StoreKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -36,10 +40,28 @@ impl StoreKey {
     /// [`StoreError::NoStateDir`]; the key directory or file is unsafe ([`StoreError::UnsafeDir`],
     /// [`StoreError::UnsafeFile`]); I/O or randomness errors.
     pub fn user() -> Result<Self, StoreError> {
-        let dir = dirs::state_dir()
+        Self::load_or_create(&Self::user_dir()?.join(KEY_FILE))
+    }
+
+    /// The directory [`StoreKey::user`] keeps this user's key in: `<state dir>/reasoning-cache`
+    /// (the D18 ledger's directory), whether or not it exists yet. The one place it is derived
+    /// (D58 c; `arc build` uses it too).
+    ///
+    /// # Errors
+    /// [`StoreError::NoStateDir`].
+    pub fn user_dir() -> Result<PathBuf, StoreError> {
+        let base = dirs::state_dir()
             .or_else(dirs::data_dir)
             .ok_or(StoreError::NoStateDir)?;
-        Self::load_or_create(&dir.join("reasoning-cache").join(KEY_FILE))
+        Ok(base.join("reasoning-cache"))
+    }
+
+    /// The directory this key was read from (its file's parent, as given). A [`CacheStore`]
+    /// refuses a store directory that is this directory or an ancestor of it (D58 c).
+    ///
+    /// [`CacheStore`]: crate::CacheStore
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     /// The key at `path` instead of the user's (tests only: this crate's, and other crates'
@@ -87,14 +109,14 @@ impl StoreKey {
         (file.take(32))
             .read_exact(&mut key)
             .map_err(|e| io_at(&file_path())(e))?;
-        Ok(Self(key))
+        Ok(Self { key, dir: dir.path })
     }
 
     fn mac(&self, body: &[u8]) -> Hmac<Sha256> {
         // A key shorter than the block is zero-padded to it (RFC 2104), so this is exactly
         // HMAC-SHA256 under the 32-byte key, without a fallible constructor.
         let mut padded = hmac::digest::Key::<Hmac<Sha256>>::default();
-        for (slot, byte) in padded.iter_mut().zip(self.0) {
+        for (slot, byte) in padded.iter_mut().zip(self.key) {
             *slot = byte;
         }
         let mut mac = <Hmac<Sha256>>::new(&padded);
@@ -129,6 +151,32 @@ impl StoreKey {
     }
 }
 
+/// Refuses `store` when it is `key_dir` or an ancestor of it (D58 c, M4/15b K), so a store
+/// never contains the signing key, compared by directory identity (device and inode) against
+/// the canonical `key_dir` and each of its ancestors, which covers symlinks, `..` and case or
+/// Unicode-normalization aliases. A `store` that does not exist is accepted (it is created
+/// fresh, so it cannot contain the existing key directory); any other error looking at either
+/// is a refusal (fail closed).
+pub(crate) fn check_holds_no_key(store: &Path, key_dir: &Path) -> Result<(), StoreError> {
+    let store_meta = match fs::metadata(store) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io_at(store)(e)),
+    };
+    let canonical = key_dir.canonicalize().map_err(io_at(key_dir))?;
+    let id = (store_meta.dev(), store_meta.ino());
+    for ancestor in canonical.ancestors() {
+        let meta = ancestor.metadata().map_err(io_at(ancestor))?;
+        if (meta.dev(), meta.ino()) == id {
+            return Err(StoreError::HoldsKey {
+                store: store.to_owned(),
+                key_dir: key_dir.to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Writes 32 random bytes to `<dir>/<name>`, `0600`, unless it exists (then nothing).
 fn create(dir: &Path, name: &str) -> Result<(), StoreError> {
     let mut key = [0u8; 32];
@@ -151,8 +199,11 @@ mod tests {
     /// The padded construction is exactly HMAC-SHA256 under the 32-byte key.
     #[test]
     fn mac_is_hmac_sha256() {
-        let key = StoreKey(*b"0123456789abcdef0123456789abcdef");
-        let mut reference = <Hmac<Sha256>>::new_from_slice(&key.0).unwrap();
+        let key = StoreKey {
+            key: *b"0123456789abcdef0123456789abcdef",
+            dir: std::path::PathBuf::new(),
+        };
+        let mut reference = <Hmac<Sha256>>::new_from_slice(&key.key).unwrap();
         reference.update(b"body\n");
         let tag = hex::encode(reference.finalize().into_bytes());
         let signed = key.sign(b"body\n");

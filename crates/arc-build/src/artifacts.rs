@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 use crate::config::Granularity;
 
 /// Phase 1, input–output isolation (§2.2.1): the user input and the final answer, separated
-/// from S's transcript. `expected_output` is the correctness reference of Phase 5.
+/// from S's transcript. `expected_output` is the correctness reference of Phase 5: J judges
+/// the plan's root against it (`Reference::expected_answer`, D41 d); helpers are judged against
+/// the transcript alone, and root validation checks the root against the golden label (D44 c).
+/// Phase 1 refuses one over J's expected-answer cap (D57 k).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Isolation {

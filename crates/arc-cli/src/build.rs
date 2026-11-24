@@ -362,11 +362,12 @@ pub(crate) fn run(
     run_with_key(args, lookup, &user_key)
 }
 
-/// The per-user store key (`StoreKey::user`) and its directory, as the same state base gives
-/// it (D58 c; arc-build derives it separately, a recorded coupling).
+/// The per-user store key (`StoreKey::user`) and the directory it was read from
+/// (`StoreKey::dir`, D58 c: arc-build's one derivation of it).
 fn user_key() -> Result<(StoreKey, Option<PathBuf>), String> {
     let key = StoreKey::user().map_err(|e| format!("store key: {}", safe(&e)))?;
-    Ok((key, state_base().map(|base| base.join("reasoning-cache"))))
+    let dir = key.dir().to_owned();
+    Ok((key, Some(dir)))
 }
 
 /// [`run`] with the key step injected (tests use a key in a temp directory, never the user's).

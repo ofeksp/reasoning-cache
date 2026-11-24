@@ -177,6 +177,11 @@ fn test_key() -> (tempfile::TempDir, StoreKey) {
 }
 
 async fn fixture() -> Fixture {
+    fixture_with(analysis()).await
+}
+
+/// [`fixture`] whose root was validated for analysis `a`.
+async fn fixture_with(a: crate::Analysis) -> Fixture {
     let dir = private_tempdir();
     let (key_dir, key) = test_key();
     let exec = Arc::new(Executor::new(&HostConfig::default()).unwrap());
@@ -205,7 +210,6 @@ async fn fixture() -> Fixture {
         transcript: TRANSCRIPT,
         golden: GOLDEN,
     };
-    let a = analysis();
     let validated = b.validate_root(&a, texts, &env, &judge, &library);
     let Ok(RootValidation::Passed(root)) = validated.await else {
         panic!("the fixture root did not validate");
@@ -1495,4 +1499,68 @@ async fn reuse_aliases_share_one_module() {
         m["functions"][i]["component"],
         m["functions"][j]["component"]
     );
+}
+
+// ---- M4/15b ----
+
+/// K (D58 c): a store directory that is the key's directory, an ancestor of it, or a symlinked
+/// alias of either is refused before anything is written, naming both paths; a sibling is not.
+#[tokio::test]
+async fn store_holding_the_key_directory_is_refused() {
+    let f = fixture().await;
+    let key_dir = f.key.dir().to_owned();
+    let root = key_dir.parent().unwrap().to_owned();
+    let aliases = private_tempdir();
+    let to_key = aliases.path().join("to-key");
+    std::os::unix::fs::symlink(&key_dir, &to_key).unwrap();
+    let to_root = aliases.path().join("to-root");
+    std::os::unix::fs::symlink(&root, &to_root).unwrap();
+    let dotted = key_dir.join("..").join("keys");
+    for dir in [&key_dir, &root, &to_key, &to_root, &dotted] {
+        let before = (files_in(&key_dir), files_in(&root));
+        let r = CacheStore::new(dir, f.key.clone()).save(&f.library, &f.entries, &f.exec);
+        match &r {
+            Err(e @ StoreError::HoldsKey { store, key_dir: k }) => {
+                assert_eq!((store, k), (dir, &key_dir));
+                let shown = e.to_string();
+                assert!(shown.contains(&dir.display().to_string()), "{shown}");
+                assert!(shown.contains(&key_dir.display().to_string()), "{shown}");
+            }
+            other => panic!("{}: expected HoldsKey, got {other:?}", dir.display()),
+        }
+        assert_eq!(
+            (files_in(&key_dir), files_in(&root)),
+            before,
+            "nothing written"
+        );
+    }
+    // The paths are shown display-safe.
+    let odd = aliases.path().join("odd\u{1b}[2J");
+    std::os::unix::fs::symlink(&key_dir, &odd).unwrap();
+    let r = CacheStore::new(&odd, f.key.clone()).save(&f.library, &f.entries, &f.exec);
+    let shown = r.unwrap_err().to_string();
+    assert!(
+        !shown.contains('\u{1b}') && shown.contains("odd\\u{1b}[2J"),
+        "{shown}"
+    );
+    // A sibling of the key directory (and the fixture's own store) is not refused for it.
+    let sibling = root.join("sibling");
+    let r = CacheStore::new(&sibling, f.key.clone()).save(&f.library, &f.entries, &f.exec);
+    assert!(!matches!(r, Err(StoreError::HoldsKey { .. })), "{r:?}");
+    f.save();
+    f.load().unwrap();
+}
+
+/// C (C13): a root validated with a blank `valid_range` saves `""` in the manifest, and loads.
+#[tokio::test]
+async fn blank_valid_range_is_saved_empty() {
+    let mut a = analysis();
+    a.parameters.parameters[1].valid_range = "\n".repeat(1025);
+    let f = fixture_with(a).await;
+    f.save();
+    let m = f.manifest();
+    let params = &m["entry_points"][0]["parameters"];
+    assert_eq!(params[1]["valid_range"], json!(""), "{m}");
+    assert_eq!(params[0]["valid_range"], json!("a non-negative number"));
+    f.load().unwrap();
 }

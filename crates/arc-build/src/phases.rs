@@ -92,7 +92,7 @@ impl Builder {
             .recognize_parameters(&isolation, &decomposition)
             .await?;
         let plan = self
-            .plan(transcript, &decomposition, &parameters, tools)
+            .plan(transcript, &isolation, &decomposition, &parameters, tools)
             .await?;
         Ok(Analysis {
             isolation,
@@ -112,7 +112,7 @@ impl Builder {
             data["attempt"] = json!(attempt);
         }
         self.run(phase, prompts::ISOLATION, &data, |iso: Isolation| {
-            let problems = validate::isolation(&iso);
+            let problems = validate::isolation(&iso, &self.config);
             (iso, problems)
         })
         .await
@@ -128,7 +128,7 @@ impl Builder {
     ) -> Result<Decomposition, PhaseError> {
         let phase = Phase::Decomposition;
         self.check_texts(phase, query, transcript)?;
-        let problems = validate::isolation(isolation);
+        let problems = validate::isolation(isolation, &self.config);
         self.check_artifact(phase, "isolation", isolation, problems)?;
         let data = json!({ "query": query, "transcript": transcript, "isolation": isolation });
         self.run(phase, prompts::DECOMPOSITION, &data, |d: Decomposition| {
@@ -139,20 +139,24 @@ impl Builder {
     }
 
     /// §2.2.1 Phase 3, parameter recognition: the template `q({{1}}, …, {{n}})` and its
-    /// parameters, from the isolated input and the decomposition.
+    /// parameters, from the isolated input and the decomposition. A blank `valid_range` comes
+    /// back as the empty string (D57 h).
     pub async fn recognize_parameters(
         &self,
         isolation: &Isolation,
         decomposition: &Decomposition,
     ) -> Result<Parameters, PhaseError> {
         let phase = Phase::Parameters;
-        let problems = validate::isolation(isolation);
+        let problems = validate::isolation(isolation, &self.config);
         self.check_artifact(phase, "isolation", isolation, problems)?;
         let problems = validate::decomposition(decomposition, &self.config);
         self.check_artifact(phase, "decomposition", decomposition, problems)?;
         let data = json!({ "input": isolation.input, "decomposition": decomposition });
-        self.run(phase, prompts::PARAMETERS, &data, |p: Parameters| {
-            let problems = validate::parameters(&p, &self.config);
+        self.run(phase, prompts::PARAMETERS, &data, |mut p: Parameters| {
+            let problems = validate::parameters_for(&p, &isolation.input, &self.config);
+            for param in &mut p.parameters {
+                param.valid_range = validate::canonical_range(&param.valid_range).to_owned();
+            }
             (p, problems)
         })
         .await
@@ -161,9 +165,11 @@ impl Builder {
     /// §2.2.1 Phase 4, planning: functions, bottom-up order and root at the configured
     /// granularity (D8), from the transcript, the decomposition, the parameters and the
     /// source model's `tools`. The plan must not depend on the parameters' concrete values.
+    /// `isolation` is only checked (Phase 3's rules need its input, D57 f), not sent.
     pub async fn plan(
         &self,
         transcript: &str,
+        isolation: &Isolation,
         decomposition: &Decomposition,
         parameters: &Parameters,
         tools: &[ToolDescription],
@@ -175,9 +181,11 @@ impl Builder {
             transcript,
             self.config.max_transcript_bytes,
         )?;
+        let problems = validate::isolation(isolation, &self.config);
+        self.check_artifact(phase, "isolation", isolation, problems)?;
         let problems = validate::decomposition(decomposition, &self.config);
         self.check_artifact(phase, "decomposition", decomposition, problems)?;
-        let problems = validate::parameters(parameters, &self.config);
+        let problems = validate::parameters_for(parameters, &isolation.input, &self.config);
         self.check_artifact(phase, "parameters", parameters, problems)?;
         self.check_artifact(phase, "tools", tools, Vec::new())?;
         let granularity = self.config.granularity;
