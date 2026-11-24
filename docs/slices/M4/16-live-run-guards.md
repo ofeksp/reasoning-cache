@@ -51,17 +51,33 @@ lists it in no lint group). So the fix must be in the source gate, not a compile
   function), any other lint name, a tool path other than `clippy::`, a path of more than two
   segments, a `key = value` argument (including `reason = ".."`), a literal, an empty `allow()`,
   `allow` without a list (`#[allow]`, `#[allow = ".."]`).
-- [ ] A2. The token pass and the AST pass agree: there is no spelling (raw identifier
-  `r#long_running_const_eval`, extra whitespace or a trailing comma inside the list, an `allow`
-  inside another accepted attribute's arguments) that one pass lets through and rustc honours.
-  A trailing comma after allowed arguments is accepted.
+- [ ] A2. The token pass and the AST pass agree: there is no spelling that one pass lets
+  through and rustc honours: a raw identifier as the argument (`r#long_running_const_eval`) or
+  as the attribute name (`#[r#allow(..)]`, which rustc honours: spec review m1, ran), a leading
+  `::` on the argument, extra whitespace, an `allow` inside another accepted attribute's
+  arguments or inside a macro's arguments (`vec![..]`, `matches!(..)` bodies with an attribute),
+  an `allow` on a statement, expression, field, match arm or block. A trailing comma after
+  allowed arguments is accepted.
+- [ ] A2b. The other lint-level attributes rustc honours, `expect`, `warn`, `deny` and `forbid`
+  (`#[expect(long_running_const_eval)]` also lets rustc spin: spec review m1, ran), stay refused
+  by the default gate (regression tests, plain and `r#` spellings). No `SourceGate` built
+  through the public API accepts a lint-level attribute (`allow`, `expect`, `warn`, `deny`,
+  `forbid`) with an argument outside A1's allowlist: either `with_attribute` refuses to add the
+  other four, or they get A1's argument check (implementer's choice, recorded in D58 a). No
+  public API widens the lint allowlist.
 - [ ] A3. The gate change applies wherever the default gate runs on model-written source:
   `build_function` and the store loader's re-check (the loader calls arc-host's gate; no
   `arc-build` edit). Hand-written guests (`build_guest`) are not gated, as today.
 - [ ] A4. `build_function_cpu_limit_kills_a_spinning_compiler` still proves that `RLIMIT_CPU`
   kills a compiler spinning in const evaluation. It may get the spinning source past the gate
-  only through a test-only route (for example a gate built for the test), never by widening the
-  default gate or adding a public production API that re-enables the lint.
+  only through a test-only route (a `#[cfg(test)]` seam, or a source that spins without the
+  lint, if one exists), never by widening the default gate or adding a public production API
+  that re-enables the lint (A2b).
+- [ ] A6. Compatibility: no live store exists yet (there has been no live B run), and the
+  committed replay fixtures use only `dead_code` and `clippy::*` arguments (lead's grep over
+  `crates/arc-cli/tests/fixtures`, `crates/arc-build`, `guests`), so no saved store or fixture
+  stops loading. The implementer re-checks this; a fixture that would break is reported, not
+  re-recorded (re-recording costs money).
 - [ ] A5. No compiler flag is added for this (A's measurement); if the implementer finds a flag
   that does stop the evaluation, it may be added as defence in depth with a test that shows the
   flag alone bounds the build, and recorded in D58 a.
@@ -75,15 +91,23 @@ lists it in no lint group). So the fix must be in the source gate, not a compile
   ledger file is created and nothing is sent (the order of D53 becomes inputs, store path, host
   build opt-in (live only), client, toolchain, key). Tested with the other live variables set
   (`ARC_LIVE=1`, a sentinel key, `ARC_BUDGET_USD`), so it is this refusal that stops the run and
-  not the live gate.
+  not the live gate. Without any live variable the host-build refusal comes first too.
+- [ ] B2b. With `ARC_ALLOW_HOST_BUILD=1` the live gate still refuses as before (no `ARC_LIVE`,
+  no key, no `ARC_BUDGET_USD`, with its "live runs need ..." hint). Existing tests of the live
+  gate (unit tests in `arc-cli/src/build/tests`, and
+  `e2e_build_cli.rs` `c2_a_live_build_without_arc_live_is_refused`: spec review M1) set
+  `ARC_ALLOW_HOST_BUILD=1` so they keep testing the live gate, and a new test shows the host
+  refusal wins when the opt-in is missing.
 - [ ] B3. `ARC_ALLOW_HOST_BUILD=0` or unset refuses; any value other than `0` or `1` (empty,
   `yes`, ` 1`, `true`) is an error naming the variable and the accepted values, never read as
-  either; a non-UTF-8 value is already an error by D53's environment rule (regression test).
+  either (for live builds; B5); a non-UTF-8 value is an error for every build by D53's
+  environment rule, which this slice does not change (regression test).
 - [ ] B4. With `ARC_ALLOW_HOST_BUILD=1` and a live build, a one-line warning on stderr says the
   build runs on the host without the container; nothing else changes (the live gate, the M2
   guard and the D43 cap still apply as before).
-- [ ] B5. `--replay` builds are unaffected: they never read `ARC_ALLOW_HOST_BUILD` (a malformed
-  value does not stop a replayed build) and print no warning. `arc --help` mentions the
+- [ ] B5. `--replay` builds are unaffected: they do not interpret `ARC_ALLOW_HOST_BUILD` (a
+  malformed UTF-8 value such as `yes` does not stop a replayed build; D53's non-UTF-8 rule still
+  applies to it as to every `ARC_*` variable, spec review m3) and print no warning. `arc --help` mentions the
   variable next to the live variables.
 
 **C. A store that holds the signing key (Codex C2, `arc-cli/src/build.rs` `check_store_path`).**
@@ -100,15 +124,20 @@ lists it in no lint group). So the fix must be in the source gate, not a compile
 - [ ] C3. The check is testable without the real state directory (the key directory is a
   parameter of the check, or equivalent); the production call passes the same base as
   `StoreKey::user` (`state_base()`), and when there is no state directory the check is skipped
-  (the key step then fails as today).
+  (the key step then fails as today). The key directory is derived in arc-cli and in
+  `StoreKey::user` separately (spec review m6); arc-build is out of scope, so D58 c records the
+  coupling and the handoff proposes the deferral (an arc-build accessor for the key directory
+  that arc-cli uses).
 
 **D. Ledger creation notice (Codex C17, `arc-llm/src/budget/ledger.rs`).**
 - [ ] D1. Creating a new ledger file never panics when stderr cannot be written (a closed pipe):
   the notice's write error is ignored and the ledger is created as before.
-- [ ] D2. The path in the notice has every control character (C0, DEL, C1) and the backslash
-  escaped in `display_safe`'s `\u{..}` / `\\` notation, so a path cannot move the cursor or
-  inject terminal sequences. (arc-llm cannot depend on `arc-build`; the implementer picks where
-  the escaping lives inside arc-llm.)
+- [ ] D2. The path in the notice is escaped as `display_safe` escapes (every control character
+  C0, DEL, C1, every Unicode format character of the D37 set, and the backslash, in its
+  `\u{..}` / `\\` notation; the 256-byte cut is optional for a path), so a path cannot move the
+  cursor, inject terminal sequences or reorder the line. (arc-llm cannot depend on `arc-build`;
+  the implementer picks where the escaping lives inside arc-llm and tests it against the same
+  cases as `display_safe`'s tests for these classes.)
 - [ ] D3. Both are tested through a seam that takes the writer (a writer that always fails; a
   path with ESC and a newline), not by closing the test process's stderr.
 
@@ -127,8 +156,11 @@ lists it in no lint group). So the fix must be in the source gate, not a compile
 - [ ] F1. D58 (proposed) in `docs/ARCHITECTURE.md` records: (a) the `allow` allowlist, the
   measurement that rules out `-F`, and that the source gate is the enforcement; (b)
   `ARC_ALLOW_HOST_BUILD`, its accepted values, where it sits in D53's order, that it is a
-  stopgap the M5 container slice replaces (and the trust note below), and that `--replay` is
-  operator-chosen data and stays unaffected; (c) the store-path refusal and that library
+  stopgap the M5 container slice replaces, the trust note (it is the operator's
+  acknowledgement, not a boundary against same-user code; agents cannot start a live build
+  anyway, since settings deny `ARC_LIVE=1`), and that `--replay` is operator-chosen data (a
+  fixture directory from elsewhere also compiles its recorded Rust on the host) and stays
+  unaffected; (c) the store-path refusal and that library
   callers of `CacheStore` are not covered (deferred to an `arc-build` slice); (d) the notice and
   (e) the message changes. D53's order line and D28's source-gate row (or wherever the gate's
   attribute rule is recorded) point to D58.
@@ -162,7 +194,8 @@ the machine).
   ancestor, trailing `/`, missing key dir, default store and a sibling accepted).
 - `arc_llm` ledger test: the notice through a failing writer does not panic and the ledger is
   created; the escaped path; the replay-miss message (E1).
-- The CLI's replayed e2e (`e2e_build_cli`) still passes unchanged.
+- The CLI's replayed e2e builds in `e2e_build_cli` pass unchanged; its live-gate test changes
+  per B2b.
 
 ## Platform-specific tests
 - A4's CPU-limit test is already Linux and macOS (RLIMIT_CPU). C1's symlink tests use POSIX
@@ -181,4 +214,10 @@ n/a (not a one-way door). For A the triage offered a compiler flag or an allowli
 was measured and does not work (above).
 
 ## Spec review
-Pending.
+`reviewer-spec` (sonnet) on this file at `1bde39f097712d70241d1e4a7c6597e168d838c6`: 0 blocker,
+1 major, 7 minor (https://github.com/ofeksp/reasoning-cache/pull/135#issuecomment-7125257242).
+It re-ran the `-F` measurement and confirmed it. Changes: M1 (the e2e live-gate test needs the
+opt-in) became B2b; m1 (`r#allow`, `expect`/`warn`, macro and non-item positions) became A2 and
+A2b; m2 (what `with_attribute` may do) A2b and A4; m3 (D53's non-UTF-8 rule) B3/B5; m4 (escape
+set) D2; m5 (trust note) F1 b; m6 (two derivations of the key directory) C3 and a deferral;
+m7 (saved stores) A6.
