@@ -1,7 +1,10 @@
-//! `arc build` (D53): input files, the store path check, then the client (the live gate refuses
-//! here), the toolchain check, then the store key, then [`build_cache`] (paper §2.2.1, via the
-//! 06a driver, D46). So an argument, input, environment, store-path, client or toolchain error
-//! leaves no store directory and no key file behind, and nothing is sent.
+//! `arc build` (D53): input files, the store path check, the host-build opt-in of a live build
+//! (D58 b), then the client (the live gate refuses here), the toolchain check, then the store
+//! key, the store-vs-key-directory check (D58 c), then [`build_cache`] (paper §2.2.1, via the
+//! 06a driver, D46). So an argument, input, environment, store-path, opt-in, client or
+//! toolchain error leaves no store directory and no key file behind, and nothing is sent; a
+//! store holding the key directory is refused after the key exists but before anything is
+//! sent or created.
 //!
 //! The only paid path is [`LlmClient::live_from_env`] (the M2 guard, D48) passed into
 //! [`build_cache`], whose D43 cap applies on top; `--replay` builds [`LlmClient::replay`] and
@@ -12,7 +15,7 @@
 
 use std::future::Future;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use arc_build::store::MANIFEST_FILE;
@@ -82,10 +85,7 @@ pub(crate) fn default_store_dir(base: &Path, query: &str) -> PathBuf {
 /// `CARGO_ENCODED_RUSTFLAGS`, where U+001F separates arguments. A `..` component is refused,
 /// since nothing after a missing component is resolved here.
 pub(crate) fn check_store_path(store: &Path) -> Result<(), String> {
-    if store
-        .components()
-        .any(|c| c == std::path::Component::ParentDir)
-    {
+    if store.components().any(|c| c == Component::ParentDir) {
         return Err(format!(
             "store directory {}: the path has a `..` component; pass another --store DIR",
             safe_path(store)
@@ -97,6 +97,63 @@ pub(crate) fn check_store_path(store: &Path) -> Result<(), String> {
     let canonical = canonical_prefix(&absolute);
     if canonical != absolute {
         check_path_text(&canonical, " (resolved)")?;
+    }
+    Ok(())
+}
+
+/// The store must not be the per-user signing key's directory or an ancestor of it (D58 c):
+/// checked once `key_dir` exists (after `StoreKey::user`, before the build), by directory
+/// identity. A store path that exists (symlinks followed) and is the same directory (device
+/// and inode) as the canonical `key_dir` or one of its ancestors is refused; one that does not
+/// exist is accepted (the driver creates it fresh, so it cannot contain the existing key
+/// directory); any other error looking at either is a refusal (fail closed). Comparing
+/// identities, not path text, covers symlinks, `..`, case and Unicode-normalization aliases.
+pub(crate) fn check_store_holds_no_key(store: &Path, key_dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let refuse = |why: String| {
+        Err(format!(
+            "store directory {}: {why}; pass another --store DIR",
+            safe_path(store)
+        ))
+    };
+    let store_meta = match std::fs::metadata(store) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return refuse(format!(
+                "cannot check that it does not hold the signing key: {}",
+                safe(&e)
+            ));
+        }
+    };
+    let key_dir = match key_dir.canonicalize() {
+        Ok(dir) => dir,
+        Err(e) => {
+            return refuse(format!(
+                "cannot find the signing key's directory {}: {}",
+                safe_path(key_dir),
+                safe(&e)
+            ));
+        }
+    };
+    let id = (store_meta.dev(), store_meta.ino());
+    for ancestor in key_dir.ancestors() {
+        match ancestor.metadata() {
+            Ok(meta) if (meta.dev(), meta.ino()) == id => {
+                return refuse(
+                    "it is or contains the directory of the per-user signing key, so the store \
+                     would contain the signing key"
+                        .to_owned(),
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                return refuse(format!(
+                    "cannot check that it does not hold the signing key: {}",
+                    safe(&e)
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -209,6 +266,37 @@ pub(crate) fn live_setup_error(e: &LlmError) -> String {
     }
 }
 
+/// The live build's opt-in to compiling model-written Rust on this machine (D58 b).
+const HOST_BUILD_ENV: &str = "ARC_ALLOW_HOST_BUILD";
+
+/// Printed (stderr) before a live build that `ARC_ALLOW_HOST_BUILD=1` let through (D58 b).
+pub(crate) const HOST_BUILD_WARNING: &str = "warning: ARC_ALLOW_HOST_BUILD=1: this live build \
+    compiles model-written Rust on this machine, without the container build environment (M5)";
+
+/// The host-build opt-in of a live build (D58 b), checked before the client: `1` lets it
+/// through with [`HOST_BUILD_WARNING`], `0` or unset refuses, any other value is an error
+/// (never read as either). A replayed build (`replay`) never reads the variable. A stopgap
+/// until the M5 container build environment.
+pub(crate) fn host_build_gate(
+    replay: bool,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<&'static str>, String> {
+    if replay {
+        return Ok(None);
+    }
+    match lookup(HOST_BUILD_ENV).as_deref() {
+        Some("1") => Ok(Some(HOST_BUILD_WARNING)),
+        None | Some("0") => Err("a live build compiles model-written Rust on this machine, \
+             without the container build environment (M5); set ARC_ALLOW_HOST_BUILD=1 to \
+             accept that, or pass --replay DIR for a free replayed build"
+            .to_owned()),
+        Some(_) => Err(format!(
+            "{HOST_BUILD_ENV} must be 0 or 1 (1 allows a live build on this machine; 0 or unset \
+             refuses it)"
+        )),
+    }
+}
+
 /// The one client of the build (D53 b): replay with `--replay`, else the paid client, which
 /// only the live gating can construct.
 pub(crate) fn client(
@@ -265,10 +353,27 @@ pub(crate) const INTERRUPTED: u8 = 130;
 pub(crate) const STOPPING: &str =
     "arc build: stopping: cleaning up the build; press Ctrl-C again to exit now";
 
-/// `arc build` in the order of D53: inputs, store path, client, toolchain, store key, build.
+/// `arc build` in the order of D53 (amended by D58 b, c): inputs, store path, host-build opt-in
+/// (live only), client, toolchain, store key, store vs key directory, build.
 pub(crate) fn run(
     args: &BuildArgs,
     lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), RunError> {
+    run_with_key(args, lookup, &user_key)
+}
+
+/// The per-user store key (`StoreKey::user`) and its directory, as the same state base gives
+/// it (D58 c; arc-build derives it separately, a recorded coupling).
+fn user_key() -> Result<(StoreKey, Option<PathBuf>), String> {
+    let key = StoreKey::user().map_err(|e| format!("store key: {}", safe(&e)))?;
+    Ok((key, state_base().map(|base| base.join("reasoning-cache"))))
+}
+
+/// [`run`] with the key step injected (tests use a key in a temp directory, never the user's).
+pub(crate) fn run_with_key(
+    args: &BuildArgs,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    key: &dyn Fn() -> Result<(StoreKey, Option<PathBuf>), String>,
 ) -> Result<(), RunError> {
     let inputs = Inputs::read(args)?;
     let store_dir = match &args.store {
@@ -280,10 +385,16 @@ pub(crate) fn run(
         ),
     };
     check_store_path(&store_dir)?;
+    if let Some(warning) = host_build_gate(args.replay.is_some(), lookup)? {
+        note(warning);
+    }
     let client = client(args.replay.as_deref(), lookup)?;
     let function_build = FunctionBuildConfig::new(&store_dir);
     check_toolchain(&function_build)?;
-    let key = StoreKey::user().map_err(|e| format!("store key: {}", safe(&e)))?;
+    let (key, key_dir) = key()?;
+    if let Some(key_dir) = key_dir {
+        check_store_holds_no_key(&store_dir, &key_dir)?;
+    }
     let had_manifest = store_dir.join(MANIFEST_FILE).exists();
     let first_signal = watch_signals().map_err(|e| format!("signal handlers: {}", safe(&e)))?;
     // A multi-thread runtime: the driver refuses a current-thread one with primitives (D46 d).

@@ -11,8 +11,8 @@ use serde_json::json;
 use super::*;
 use crate::prompts;
 use crate::test_support::{
-    PASS, body, budget, data_section, fenced, paid_client, private_tempdir, script, system_text,
-    texts,
+    PASS, body, budget, data_section, fenced, paid_client, private_tempdir, reask_problems, script,
+    system_text, texts,
 };
 
 const FAIL: &str = r#"{"pass": false, "critiques": ["CRITIQUE-A: the sum should be 7, not 8"]}"#;
@@ -184,26 +184,22 @@ async fn reasked(bad: &str, needle: &str) {
     let msgs = texts(&reqs[1]);
     assert_eq!(msgs.len(), 3);
     assert_eq!(msgs[1].0, MessageRole::Assistant);
+    let problems = reask_problems(&msgs[2].1);
     assert!(
-        msgs[2].1.contains(needle),
-        "{:?} lacks {needle:?}",
-        msgs[2].1
+        problems.iter().any(|p| p.contains(needle)),
+        "{problems:?} lacks {needle:?}"
     );
 }
 
 /// The problems the host lists when re-asking after `bad`.
-async fn reask_problems(bad: &str) -> Vec<String> {
+async fn problems_after(bad: &str) -> Vec<String> {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[bad, FAIL]);
     judge(&fake, cfg(1, 1))
         .judge(&run(), &reference())
         .await
         .unwrap();
-    let text = texts(&fake.requests()[1])[2].1.clone();
-    text.lines()
-        .filter_map(|l| l.strip_prefix("- "))
-        .map(str::to_owned)
-        .collect()
+    reask_problems(&texts(&fake.requests()[1])[2].1)
 }
 
 #[tokio::test]
@@ -226,7 +222,7 @@ async fn pass_with_many_critiques_gets_one_problem() {
     let nine: Vec<String> = (0..=MAX_CRITIQUES).map(|i| format!("c{i}")).collect();
     let reply = json!({"pass": true, "critiques": nine}).to_string();
     assert_eq!(
-        reask_problems(&reply).await,
+        problems_after(&reply).await,
         vec!["a pass carries no critiques, but this one has 9".to_owned()]
     );
 }
@@ -457,8 +453,8 @@ async fn truncated_verdict_is_an_error() {
 #[tokio::test]
 async fn oversized_verdict_reply_is_an_error() {
     let mut c = cfg(2, 2);
-    c.max_reply_bytes = 64;
-    let big = format!("{}{}", PASS, " ".repeat(64));
+    c.max_reply_bytes = 1024;
+    let big = format!("{}{}", PASS, " ".repeat(1024));
     let (v, calls) = verdict(&[&big, PASS, PASS], c).await;
     let err = v.unwrap_err();
     assert!(
@@ -466,7 +462,7 @@ async fn oversized_verdict_reply_is_an_error() {
             err,
             PhaseError::ReplyTooLarge {
                 phase: Phase::Judge { member: Some(0) },
-                cap: 64,
+                cap: 1024,
                 ..
             }
         ),
@@ -540,4 +536,25 @@ async fn blank_case_is_invalid_input() {
         }
     }
     assert_eq!(fake.calls(), 0);
+}
+
+/// D57 b (C3): a verdict with duplicate `pass` members is re-asked, never read as a pass; if
+/// J repeats it until the retries run out, the judge errors.
+#[tokio::test]
+async fn duplicate_pass_member_is_reasked_not_passed() {
+    let dup = r#"{"pass":false,"pass":true,"critiques":[]}"#;
+    let problem = r#"duplicate key "pass" in the JSON artifact: write each member name once"#;
+    for bad in [dup.to_owned(), fenced(dup)] {
+        assert_eq!(problems_after(&bad).await, vec![problem.to_owned()]);
+        let (v, calls) = verdict(&[&bad, &bad, PASS], cfg(1, 1)).await;
+        match v.unwrap_err() {
+            PhaseError::Invalid {
+                attempts: 2,
+                problems,
+                ..
+            } => assert_eq!(problems, vec![problem.to_owned()]),
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+        assert_eq!(calls, 2);
+    }
 }

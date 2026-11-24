@@ -76,8 +76,9 @@ pub enum TransportError {
     },
     /// A replay transport has no recording for this request.
     #[error(
-        "no recorded response for request key {key}: add fixture {key}.json, or re-record \
-         with ARC_RECORD=1 in a live run (scripts/gate live, user only)"
+        "no recorded response for request key {key}: the request matches no recorded fixture \
+         (fixture file {key}.json is missing); re-make the fixtures the way this directory was \
+         made"
     )]
     ReplayMiss {
         /// The request's replay key.

@@ -1293,3 +1293,97 @@ fn duplicate_by_model_name_is_corrupt() {
         }
     }
 }
+
+// ---- ledger creation notice (M4/16 D, D58 d) ------------------------------------------------
+
+/// A writer that always fails, like stderr on a closed pipe.
+struct Failing;
+
+impl std::io::Write for Failing {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+}
+
+/// A writer that keeps what it is given, shared with the test.
+#[derive(Clone, Default)]
+struct Captured(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// D1/D3 (review round 1, Codex 5): creating a ledger with a notice writer that always fails
+/// succeeds and creates the file; no panic.
+#[test]
+fn creating_a_ledger_with_a_failing_notice_writer_succeeds() {
+    let dir = crate::test_util::private_tempdir();
+    let path = dir.path().join("sub/ledger.jsonl");
+    ledger::notice_sink::install(Box::new(Failing));
+    let opened = Ledger::exclusive(&path, Duration::from_secs(5));
+    ledger::notice_sink::remove();
+    assert!(opened.is_ok(), "{:?}", opened.err());
+    assert!(path.is_file());
+}
+
+/// D (review round 1, tests m4): creating a ledger writes exactly one escaped notice line;
+/// opening an existing one writes none.
+#[test]
+fn creating_a_ledger_writes_the_escaped_notice() {
+    let dir = crate::test_util::private_tempdir();
+    let path = dir.path().join("a\u{1b}b/ledger.jsonl");
+    let captured = Captured::default();
+    ledger::notice_sink::install(Box::new(captured.clone()));
+    drop(Ledger::exclusive(&path, Duration::from_secs(5)).unwrap());
+    drop(Ledger::exclusive(&path, Duration::from_secs(5)).unwrap());
+    ledger::notice_sink::remove();
+    let text = String::from_utf8(captured.0.borrow().clone()).unwrap();
+    let escaped = path.display().to_string().replace('\u{1b}', "\\u{1b}");
+    assert_eq!(text, format!("arc: created budget ledger {escaped}\n"));
+}
+
+/// D1/D3: `write_notice` itself ignores a writer that always fails.
+#[test]
+fn ledger_notice_ignores_a_failing_writer() {
+    ledger::write_notice(&mut Failing, Path::new("/tmp/ledger.jsonl"));
+    let dir = crate::test_util::private_tempdir();
+    let path = dir.path().join("sub/ledger.jsonl");
+    let mut out = Vec::new();
+    ledger::write_notice(&mut out, &path);
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        format!("arc: created budget ledger {}\n", path.display())
+    );
+}
+
+/// D2/D3: the path in the notice is escaped as `display_safe` escapes: control characters
+/// (C0, DEL, C1), Unicode format characters (the D37 set, with U+2028/U+2029) and the
+/// backslash, so the notice stays one line.
+#[test]
+fn ledger_notice_escapes_the_path() {
+    let evil = "/tmp/a\u{1b}[2J\nb\u{7f}\u{9b}\u{202e}\u{200b}\u{2066}\u{feff}\u{e0001}\u{2028}\u{2029}\\c\u{0}/ledger";
+    let mut out = Vec::new();
+    ledger::write_notice(&mut out, Path::new(evil));
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(
+        out,
+        "arc: created budget ledger /tmp/a\\u{1b}[2J\\u{a}b\\u{7f}\\u{9b}\\u{202e}\\u{200b}\\u{2066}\\u{feff}\\u{e0001}\\u{2028}\\u{2029}\\\\c\\u{0}/ledger\n"
+    );
+    assert_eq!(out.lines().count(), 1);
+    // Ordinary non-ASCII text is kept.
+    let mut out = Vec::new();
+    ledger::write_notice(&mut out, Path::new("/tmp/caf\u{e9}/ledger"));
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "arc: created budget ledger /tmp/caf\u{e9}/ledger\n"
+    );
+}

@@ -13,6 +13,9 @@ usage:
   arc                 print the model role table
   arc build --query FILE --transcript FILE --golden FILE [--store DIR] [--replay DIR] [--primitives]
   arc build --help    explain the build options
+
+A build without --replay is paid and compiles model-written Rust on this machine: it needs
+ARC_ALLOW_HOST_BUILD=1, ARC_LIVE=1, ANTHROPIC_API_KEY and ARC_BUDGET_USD.
 ";
 
 /// `arc build --help` (D53).
@@ -33,7 +36,9 @@ usage: arc build --query FILE --transcript FILE --golden FILE [--store DIR] [--r
                      client, metered by the build's cost cap (off: they get `unsupported`)
 
 Without --replay the build is paid: it needs ARC_LIVE=1, ANTHROPIC_API_KEY and ARC_BUDGET_USD
-(the budget guard), and the build's own cost cap applies on top.
+(the budget guard), and the build's own cost cap applies on top. It also compiles model-written
+Rust on this machine, without the container build environment (M5), so it needs
+ARC_ALLOW_HOST_BUILD=1 to accept that (0 or unset refuses; a --replay build ignores it).
 
 Embeddings: until M5 a fake embedder is used, so B's reuse search ranks the library by noise,
 and the loader re-embeds every description when the cache is loaded.

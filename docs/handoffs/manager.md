@@ -54,7 +54,7 @@ Plan: `docs/slices/quality/README.md`; triage: `docs/reviews/quality-2026-11-tri
 
 **Checkpoint 2026-11-24 (before a compact at the user's request).**
 - **In flight:** two cleanup leads, started 2026-11-24. M4/15 (arc-build: triage groups 1+2, C10,
-  D56; PRs 15a then 15b, D57) and M4/16 (arc-host/arc-cli/arc-llm: group 3 live-run guards, D58).
+  D56; PRs 15a then 15b, D57) and M4/16 (arc-host/arc-cli/arc-llm: group 3 live-run guards, D58) merged 2026-11-24 as #135.
   Their assignment lines are below. After the compact, restart `scripts/watch-leads` with the args
   `scripts/manager-status` prints. If the lead agents are gone after the compact, inspect their
   branches and PRs and replace them from the handoffs.
@@ -187,8 +187,8 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
 - **Active lead assignments** for `scripts/watch-leads` (label=pr:<n>|branch:<b>@<start epoch>):
   add one line per lead when spawning it, remove it at merge. Keep them in this
   paragraph (no blank line before them): `scripts/manager-status` reads them from here.
-  - m4-15=branch:m4/15a-builder-parsing@1795505560 (lead M4/15, arc-build; then 15b on m4/15b-phase3-checks, D57)
-  - m4-16=branch:m4/16-live-run-guards@1795505560 (lead M4/16, arc-host/arc-cli/arc-llm, D58)
+  - m4-15=pr:143@1795521967 (lead M4/15, 15b: arc-build plus arc-core/arc-cli/arc-llm edits, D57; 15a merged as #134)
+  - m5-01=branch:m5/01-real-embedder@1795521967 (lead M5/01 real embedder, arc-embed only, D59)
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user

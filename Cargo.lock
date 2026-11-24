@@ -136,6 +136,7 @@ dependencies = [
  "backon",
  "dirs",
  "hex",
+ "icu_properties",
  "jiff",
  "pollster",
  "reqwest",
