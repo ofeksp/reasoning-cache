@@ -14,6 +14,12 @@
 # redacted_thinking block (D24). Default 16000, the largest default role max_tokens (D19).
 # It must be >= every role's max_tokens (ARC_MAX_TOKENS_<ROLE> overrides included), since
 # a block may come from another role's turn.
+#
+# Optional top-level key: `structured_output_tokens = N` (1 to 1000000, default 4096). The
+# max-cost estimate of a request with `output_config.format` (structured outputs) adds N
+# prompt tokens per model in the fallback chain for the system prompt the API injects,
+# whose size is undocumented (D61 d). Uncalibrated: `live-lite` measures it.
+structured_output_tokens = 4096
 
 # Multipliers on the whole attempt cost (all token categories, after tier selection) when
 # the response usage reports a non-standard value. Key: `<field>_<value>`, field one of

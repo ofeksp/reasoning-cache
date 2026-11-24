@@ -4,9 +4,10 @@
 use std::num::NonZeroU32;
 
 use crate::Role;
+use crate::schema::JsonSchema;
 use crate::wire::{
-    CacheTtl, Effort, FallbackEntry, Message, MessagesRequest, OutputConfig, SystemBlock, Thinking,
-    ThinkingDisplay,
+    CacheTtl, Effort, FallbackEntry, Message, MessagesRequest, OutputConfig, OutputFormat,
+    SystemBlock, Thinking, ThinkingDisplay,
 };
 
 /// Invalid role configuration. Bad values are errors, never silent defaults.
@@ -34,6 +35,40 @@ pub enum ConfigError {
         /// The primary model.
         model: String,
     },
+    /// A structured request names a model, or a D17 fallback model, that is not known to
+    /// support structured outputs (D61 c). Refused before any reservation or send.
+    #[error("model {model} is not known to support structured outputs (D61 c)")]
+    StructuredOutputUnsupported {
+        /// The model (primary or fallback) that is not in [`STRUCTURED_OUTPUT_MODELS`].
+        model: String,
+    },
+}
+
+/// Models known to support structured outputs (`output_config.format`, D61 c). Source:
+/// platform.claude.com `build-with-claude/structured-outputs`, read 2026-11-24 (Opus 5.5 and
+/// Haiku 5.5 listed). Adding a model is one line here, with its docs citation.
+pub const STRUCTURED_OUTPUT_MODELS: [&str; 2] = ["claude-opus-5-5", "claude-haiku-5-5"];
+
+/// Refuse a request that carries a format (D61 a) when its model or any fallback model is
+/// not in [`STRUCTURED_OUTPUT_MODELS`] (D61 c). A request without a format passes.
+/// [`RoleConfig::structured_request`] and [`crate::LlmClient::complete`] (before reserving
+/// or sending) both call it.
+pub fn check_structured_models(request: &MessagesRequest) -> Result<(), ConfigError> {
+    if request.format().is_none() {
+        return Ok(());
+    }
+    let fallbacks = request.fallbacks.iter().flatten().map(|f| f.model.as_str());
+    structured_models(std::iter::once(request.model.as_str()).chain(fallbacks))
+}
+
+/// The first of `models` outside [`STRUCTURED_OUTPUT_MODELS`], as an error.
+fn structured_models<'a>(mut models: impl Iterator<Item = &'a str>) -> Result<(), ConfigError> {
+    match models.find(|m| !STRUCTURED_OUTPUT_MODELS.contains(m)) {
+        Some(model) => Err(ConfigError::StructuredOutputUnsupported {
+            model: model.to_owned(),
+        }),
+        None => Ok(()),
+    }
 }
 
 /// How one role calls the API.
@@ -122,9 +157,7 @@ impl RoleConfig {
             thinking: Some(Thinking::Adaptive {
                 display: self.thinking_display,
             }),
-            output_config: Some(OutputConfig {
-                effort: self.effort,
-            }),
+            output_config: Some(OutputConfig::effort(self.effort)),
             cache_control: self.cache_ttl.map(Into::into),
             fallbacks: (!self.fallbacks.is_empty()).then(|| {
                 self.fallbacks
@@ -133,6 +166,32 @@ impl RoleConfig {
                     .collect()
             }),
         })
+    }
+
+    /// [`Self::request`] whose reply must match `schema` (structured outputs, D61): the
+    /// request-building path of every structured call. `schema` is a [`JsonSchema`], so it
+    /// already passed the offline subset check (D61 b) when the caller built it, which a
+    /// caller can do for every schema before its first paid call. It refuses a model or
+    /// fallback outside [`STRUCTURED_OUTPUT_MODELS`] (D61 c,
+    /// [`ConfigError::StructuredOutputUnsupported`]) and whatever [`Self::request`] refuses;
+    /// then it sets `output_config.format` to the schema, its property order kept (D61 a).
+    /// Nothing is reserved or sent here, so every refusal precedes the build budget (D43)
+    /// and the ledger (D18).
+    pub fn structured_request(
+        &self,
+        system: Vec<SystemBlock>,
+        messages: Vec<Message>,
+        schema: &JsonSchema,
+    ) -> Result<MessagesRequest, ConfigError> {
+        let fallbacks = self.fallbacks.iter().map(String::as_str);
+        structured_models(std::iter::once(self.model.as_str()).chain(fallbacks))?;
+        let schema = schema.clone();
+        let mut request = self.request(system, messages)?;
+        request.output_config = Some(OutputConfig {
+            effort: self.effort,
+            format: Some(OutputFormat::JsonSchema { schema }),
+        });
+        Ok(request)
     }
 }
 

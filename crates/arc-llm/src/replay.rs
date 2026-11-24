@@ -231,6 +231,15 @@ impl Recorded {
 /// SHA-256 hex (lower case) of `request` written as compact JSON. With `serde_json`'s
 /// `preserve_order` feature off (D6) objects are `BTreeMap`s, so keys are sorted and the
 /// result does not depend on struct field order; skipped `None` fields are absent.
+///
+/// A structured request's schema (D61 h) is keyed by its content, and its property order
+/// still reaches the key although `properties` is sorted here: every object schema's
+/// `required` array (an array, so kept in order) must list the properties in property order
+/// ([`crate::JsonSchema::new`]), so two schemas that differ only in order have different
+/// keys. The key does not identify the schema's exact bytes: schemas that differ only in
+/// `$defs` member order or in keyword order inside a node are semantically identical and
+/// share a key (and a fixture), which is accepted. A request without a format keeps the key
+/// it had before M5/03.
 pub fn key_of(request: &Value) -> String {
     hex::encode(Sha256::digest(request.to_string().as_bytes()))
 }

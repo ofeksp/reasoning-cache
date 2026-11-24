@@ -1603,3 +1603,93 @@ fn per_row_attention_matches_single_rows() {
         assert!(cosine(v, &e.embed_one(t).unwrap()) >= 0.999_99);
     }
 }
+
+/// An id past the embedding table never reaches the model (M5/01b: v1's tokenizer lists a
+/// special token at id 262144 of a 262,144-row table).
+#[test]
+fn ids_outside_the_embedding_table_are_an_error() {
+    let tokens = |ids: Vec<i64>| Tokens {
+        mask: vec![1; ids.len()],
+        batch: 1,
+        seq: ids.len(),
+        ids,
+    };
+    assert_eq!(
+        to_model_inputs(&tokens(vec![3, 15]), 16).unwrap().0,
+        [3, 15]
+    );
+    for bad in [vec![3, 16], vec![-1, 3], vec![3, i64::MAX]] {
+        let err = to_model_inputs(&tokens(bad.clone()), 16).unwrap_err();
+        assert!(
+            chain(&err).contains("embedding table"),
+            "{bad:?}: {}",
+            chain(&err)
+        );
+    }
+}
+
+/// The tiny tokenizer with `<unk>` as `model.unk_token` and a special added token at `unk_id`.
+fn tokenizer_with_unk(unk_id: u64, in_vocab: bool) -> serde_json::Value {
+    let mut v: serde_json::Value = serde_json::from_str(tiny::GEMMA_LIKE).unwrap();
+    v["model"]["unk_token"] = "<unk>".into();
+    if in_vocab {
+        v["model"]["vocab"]["<unk>"] = unk_id.into();
+    }
+    v["added_tokens"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": unk_id, "content": "<unk>",
+        "single_word": false, "lstrip": false, "rstrip": false, "normalized": false,
+        "special": true}));
+    v
+}
+
+/// A literal `<unk>` (kitoken's `Unknown` kind, not `Control`) is plain text too (D21), so the
+/// `>a` merge spans its end as in HF. Expected ids from HF `tokenizers` 0.23.3 with
+/// `encode_special_tokens = True` on this same JSON (`u`, `n`, `k`, `z` are unknown pieces, 15);
+/// HF's default mode gives `[3, 1, 15, 0, 4]` for `b<unk>a` (M5/01b tests m1).
+#[test]
+fn literal_unk_is_plain_text() {
+    let json = tokenizer_with_unk(15, true).to_string();
+    let t = TextTokenizer::from_json(json.as_bytes(), 32).unwrap();
+    // No spaces: with this toy `WhitespaceSplit` pre-tokenizer and an unknown token, kitoken
+    // emits the unknown id for a space where HF drops it (v1 has no such pre-tokenizer).
+    let cases: [(&str, &[i64]); 3] = [
+        ("b<unk>a", &[3, 1, 5, 15, 15, 15, 11, 4]),
+        ("<unk>", &[3, 5, 15, 15, 15, 9, 4]),
+        ("z", &[3, 15, 4]),
+    ];
+    for (text, want) in cases {
+        assert_eq!(
+            t.encode(&strings(&[text])).unwrap().remove(0),
+            want,
+            "{text:?}"
+        );
+    }
+}
+
+/// A tokenizer whose unknown token is a special added token at or past the table is refused at
+/// load: `encode` emits that id for any unknown piece (M5/01b tests m2).
+#[test]
+fn an_unknown_token_past_the_table_is_refused_at_load() {
+    for (unk_id, ok) in [(16_u64, false), (15, true)] {
+        let json = tokenizer_with_unk(unk_id, false).to_string().into_bytes();
+        let dir = tiny_dir_with(&Spec::default(), |f| {
+            f.insert(TOKENIZER_FILE, json);
+        });
+        match dir.load() {
+            Ok(e) => {
+                assert!(ok, "unk id {unk_id} must be refused");
+                assert!(e.embed_one("z").is_ok());
+            }
+            Err(e) => {
+                assert!(!ok, "unk id {unk_id}: {}", chain(&e));
+                assert!(
+                    matches!(&e, EmbedError::UnsupportedModel { file, .. } if file == TOKENIZER_FILE),
+                    "{}",
+                    chain(&e)
+                );
+            }
+        }
+    }
+}

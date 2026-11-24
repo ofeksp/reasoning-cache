@@ -40,6 +40,12 @@ const DEFAULT_SERVER_BOUND: u64 = 1_100_000;
 /// ≥ every role's `max_tokens` (including `ARC_MAX_TOKENS_<ROLE>` overrides), since a
 /// block may come from another role's turn (D24).
 const DEFAULT_OPAQUE_BLOCK_TOKENS: u64 = 16_000;
+/// Default `structured_output_tokens`: the prompt-token allowance for the system prompt the
+/// API injects into a request with `output_config.format` (D61 d). Uncalibrated (its size
+/// is undocumented); `live-lite` measures the real overshoot room.
+const DEFAULT_STRUCTURED_OUTPUT_TOKENS: u64 = 4096;
+/// Largest accepted `structured_output_tokens` (D61 d).
+pub const MAX_STRUCTURED_OUTPUT_TOKENS: u64 = 1_000_000;
 
 /// An amount of US dollars in integer micro-dollars (1 = $0.000001). Displays as dollars.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -257,6 +263,8 @@ pub struct PriceTable {
     dearest: Rates,
     /// Prompt tokens per opaque thinking block in `max_cost`, at least `max_tokens` (D24).
     opaque_block_tokens: u64,
+    /// Prompt tokens added to the estimate of a request with a format (D61 d).
+    structured_output_tokens: u64,
     /// `"<field>_<value>"` → multiplier in millionths.
     multipliers: BTreeMap<String, u64>,
     /// Multiplier in millionths for a non-standard value not in `multipliers`.
@@ -364,12 +372,22 @@ impl PriceTable {
             .collect::<Result<_, PricingError>>()?;
         let (multipliers, fallback_multiplier, server_default_bound) =
             modifiers(mods).map_err(invalid)?;
+        let structured_output_tokens = raw
+            .structured_output_tokens
+            .unwrap_or(DEFAULT_STRUCTURED_OUTPUT_TOKENS);
+        if !(1..=MAX_STRUCTURED_OUTPUT_TOKENS).contains(&structured_output_tokens) {
+            return Err(invalid(format!(
+                "structured_output_tokens = {structured_output_tokens}: expected 1 to \
+                 {MAX_STRUCTURED_OUTPUT_TOKENS}"
+            )));
+        }
         Ok(Self {
             models,
             dearest,
             opaque_block_tokens: raw
                 .opaque_block_tokens
                 .unwrap_or(DEFAULT_OPAQUE_BLOCK_TOKENS),
+            structured_output_tokens,
             multipliers,
             fallback_multiplier,
             server_default_bound,
@@ -479,6 +497,11 @@ impl PriceTable {
         self.opaque_block_tokens
     }
 
+    /// Prompt tokens [`Self::max_cost`] adds for a request with a format (D61 d).
+    pub fn structured_output_tokens(&self) -> u64 {
+        self.structured_output_tokens
+    }
+
     /// Upper bound on what `request` can cost, without a network call (D14, D24, D48).
     ///
     /// Fails with [`PricingError::UnknownModel`] before pricing anything if the requested
@@ -493,7 +516,12 @@ impl PriceTable {
     /// `max_tokens` at its dearest output rate, times `server_default_bound` (default 1.1:
     /// a workspace default can apply US-only inference without the request asking).
     /// Summed over the requested model and every fallback model, since each attempt can be
-    /// billed. `MessagesRequest` cannot express `service_tier` / `inference_geo` / `speed`.
+    /// billed. A request with `output_config.format` (structured outputs, D61 d) also
+    /// counts `structured_output_tokens` prompt tokens (default 4096, from
+    /// `config/prices.toml`) for the system prompt the API injects, so each model in the
+    /// chain is charged that allowance once at its dearest prompt rate, on top of the
+    /// request's own bytes (which include the schema); without a format nothing is added.
+    /// `MessagesRequest` cannot express `service_tier` / `inference_geo` / `speed`.
     /// `service_tier: "priority"` cannot come back for any model in the table: Priority Tier
     /// is not supported on Opus 5.5 or Haiku 5.5 (a Priority Tier request naming them fails
     /// validation). Any other unexpected non-standard value is priced by [`Self::cost`] with
@@ -537,10 +565,16 @@ impl PriceTable {
             .filter(|b| OPAQUE_TYPES.contains(&b.wire_type().unwrap_or_default()))
             .count();
         let per_opaque = self.opaque_block_tokens.max(output);
+        let structured = if request.format().is_some() {
+            self.structured_output_tokens
+        } else {
+            0
+        };
         let prompt = u64::try_from(opaque)
             .unwrap_or(u64::MAX)
             .saturating_mul(per_opaque)
-            .saturating_add(bytes);
+            .saturating_add(bytes)
+            .saturating_add(structured);
         Ok(models
             .into_iter()
             .map(|m| {
@@ -648,6 +682,8 @@ fn decimal_micros(token: &str) -> Option<u64> {
 struct RawTable {
     #[serde(default)]
     opaque_block_tokens: Option<u64>,
+    #[serde(default)]
+    structured_output_tokens: Option<u64>,
     #[serde(default)]
     modifiers: BTreeMap<String, Spanned<IgnoredAny>>,
     models: BTreeMap<String, RawModel>,

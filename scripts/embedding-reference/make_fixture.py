@@ -109,14 +109,18 @@ def texts():
         long.append(f"Document {i}: {questions[i % 10]}\n" + body[: 1200 * (i + 3)])
     specials = ["<bos>", "<eos>", "a <eos> b", "<bos> hello <eos>", "<pad><pad>",
                 "The tag <eos> ends a sequence.", "<start_of_turn>user", "x<bos>y",
-                "<eos><eos><eos>", "Use <bos> and <eos> literally."]
+                "<eos><eos><eos>", "Use <bos> and <eos> literally.", "a <unk> b",
+                "<end_of_turn>\nmodel"]
     return short + math + medium + long + specials, set(specials)
 
 
 def tiny_texts():
     """Texts in the tiny tokenizer's vocabulary (a, b, ab, é), longer than its 3-token window,
     and texts with literal special or added tokens (D21: plain text on both sides)."""
-    specials = ["<eos>ab", "x<bos>y", "<start_of_turn>user hi", "a <unused> b", "<pad>"]
+    # `<eos>a` and `b<pad>a`: the `>a` merge spans the literal token's end, so cutting the text at
+    # the literal (as kitoken does by default) would change the ids.
+    specials = ["<eos>ab", "x<bos>y", "<start_of_turn>user hi", "a <unused> b", "<pad>",
+                "<eos>a", "b<pad>a"]
     return ["a b ab a b a ab b a a b é", "b a", "ab ab a é b a", "a"] + specials, set(specials)
 
 
