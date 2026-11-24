@@ -122,8 +122,8 @@ fn models_script() -> Vec<String> {
                "test_inputs": {"first quantity to add": 24, "second quantity to add": 12}})
         .to_string(),
         json!({"source": ENTRY_RS}).to_string(),
-        json!({"parameters": {MORNING: 24, FRACTION: 0.5}}).to_string(),
-        json!({"parameters": {MORNING: 24, FRACTION: 0.5}}).to_string(),
+        json!({"values": [24, 0.5]}).to_string(),
+        json!({"values": [24, 0.5]}).to_string(),
     ]
 }
 

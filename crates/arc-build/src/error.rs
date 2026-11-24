@@ -81,7 +81,9 @@ impl PhaseError {
             | PhaseError::ReplyTooLarge { phase, .. }
             | PhaseError::InputTooLarge { phase, .. }
             | PhaseError::InvalidInput { phase, .. }
-            | PhaseError::Invalid { phase, .. } => *phase,
+            | PhaseError::Invalid { phase, .. }
+            | PhaseError::Schema { phase, .. }
+            | PhaseError::StructuredUnsupported { phase, .. } => *phase,
         }
     }
 }
@@ -156,6 +158,31 @@ pub enum PhaseError {
         phase: Phase,
         /// What is wrong.
         problems: Vec<String>,
+    },
+    /// A structured reply (B Phases 1–4, J, T) does not match its schema (D61 f 2): a stop
+    /// reason other than `end_turn`, not exactly one non-empty text block, text that is not
+    /// exactly one JSON object, a repeated member name, or a shape the schema does not allow.
+    /// Not re-asked: no further model request follows the reply, whatever
+    /// `max_format_retries` says. `problem` is display-safe (model text only through
+    /// [`crate::validate::quote`]).
+    #[error("{phase}: the reply does not match its schema (D61): {problem}")]
+    Schema {
+        /// The phase (J's member, T's round).
+        phase: Phase,
+        /// What is wrong.
+        problem: String,
+    },
+    /// The role's model, or one of its D17 fallbacks, is not known to support structured
+    /// outputs (D61 c); nothing was reserved or sent. The model name is not echoed: a
+    /// misconfigured model string could hold a secret (D61, B10).
+    #[error(
+        "{phase}: the model configured for role {role:?} (or a fallback) does not support structured outputs (D61 c)"
+    )]
+    StructuredUnsupported {
+        /// The phase.
+        phase: Phase,
+        /// The role whose configuration is refused.
+        role: arc_llm::Role,
     },
     /// Every reply was invalid (`1 + max_format_retries` of them).
     #[error("{phase}: no valid reply after {attempts} replies: {}", problems.join("; "))]

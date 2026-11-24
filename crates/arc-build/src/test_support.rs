@@ -572,9 +572,9 @@ pub(crate) const QUERY: &str = "QUERY-SENTINEL Maya picks 24 apples in the morni
                                 as many in the afternoon. How many apples does she pick?";
 pub(crate) const GOLDEN: &str = "GOLDEN-SENTINEL 36";
 
-/// T's extraction reply with these values.
+/// T's extraction reply with these values, in slot order (D61 e).
 pub(crate) fn extracted(morning: impl serde::Serialize, fraction: impl serde::Serialize) -> String {
-    json!({"parameters": {MORNING: morning, FRACTION: fraction}}).to_string()
+    json!({"values": [morning, fraction]}).to_string()
 }
 
 /// T's extraction reply with the seed problem's (Phase 3) values.

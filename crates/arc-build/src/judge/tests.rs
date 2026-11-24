@@ -130,9 +130,53 @@ async fn expected_answer_is_optional() {
 
 #[tokio::test]
 async fn single_judge_pass() {
-    let (v, calls) = verdict(&[&fenced(PASS)], cfg(1, 2)).await;
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[PASS]);
+    let v = judge(&fake, cfg(1, 2)).judge(&run(), &reference()).await;
     assert_eq!(v.unwrap(), Verdict::Pass);
-    assert_eq!(calls, 1);
+    assert_eq!(fake.calls(), 1);
+    // B1 (D61 e, g): J's request carries its verdict schema; its prompt mentions no fence.
+    let req = &fake.requests()[0];
+    let format = serde_json::to_value(req.format().unwrap()).unwrap();
+    let golden = r#"{"type":"object","properties":{"pass":{"type":"boolean"},"critiques":{"type":"array","items":{"type":"string"}}},"required":["pass","critiques"],"additionalProperties":false}"#;
+    assert_eq!(format["type"], "json_schema");
+    assert_eq!(
+        serde_json::to_string(&req.format().unwrap()).unwrap(),
+        format!(r#"{{"type":"json_schema","schema":{golden}}}"#)
+    );
+    assert!(!system_text(req).contains("```"), "{}", system_text(req));
+}
+
+/// B2 (D61 f 2): a verdict outside its schema ends the committee with one call, naming the
+/// member, with retries at their ceiling and a valid verdict left queued.
+#[tokio::test]
+async fn structural_verdicts_end_the_committee() {
+    let cases = [
+        r#"{"pass": true, "critiques": [], "score": 1}"#.to_owned(),
+        r#"{"pass": true}"#.to_owned(),
+        r#"{"pass": "yes", "critiques": []}"#.to_owned(),
+        "I think it passes.".to_owned(),
+        fenced(PASS),
+        r#"{"pass":false,"pass":true,"critiques":[]}"#.to_owned(),
+    ];
+    let mut c = cfg(2, crate::config::MAX_FORMAT_RETRIES_CEILING);
+    c.judge_committee_size = 2;
+    for bad in cases {
+        let (v, calls) = verdict(&[PASS, &bad, PASS], c.clone()).await;
+        let err = v.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PhaseError::Schema {
+                    phase: Phase::Judge { member: Some(1) },
+                    ..
+                }
+            ),
+            "{bad}: {err:?}"
+        );
+        assert_eq!(calls, 2, "{bad}: no re-ask after the malformed verdict");
+        assert!(err.to_string().contains("judge J (member 1)"), "{err}");
+    }
 }
 
 #[tokio::test]
@@ -332,20 +376,6 @@ async fn invalid_verdicts_are_reasked() {
             json!({"pass": false, "critiques": [long]}).to_string(),
             "critique 0 is 1025 bytes",
         ),
-        (
-            r#"{"pass": true, "critiques": [], "score": 1}"#.to_owned(),
-            "unknown field",
-        ),
-        (r#"{"pass": true}"#.to_owned(), "missing field"),
-        (
-            r#"{"pass": "yes", "critiques": []}"#.to_owned(),
-            "invalid type",
-        ),
-        ("I think it passes.".to_owned(), "no JSON"),
-        (
-            format!("{}\n{}", fenced(PASS), fenced(PASS)),
-            "more than one JSON block",
-        ),
     ];
     for (bad, needle) in cases {
         reasked(&bad, needle).await;
@@ -542,19 +572,14 @@ async fn blank_case_is_invalid_input() {
 /// J repeats it until the retries run out, the judge errors.
 #[tokio::test]
 async fn duplicate_pass_member_is_reasked_not_passed() {
+    // D57 b, kept by D61 f 2: a repeated member is a structural error (one call), never a pass.
     let dup = r#"{"pass":false,"pass":true,"critiques":[]}"#;
-    let problem = r#"duplicate key "pass" in the JSON artifact: write each member name once"#;
-    for bad in [dup.to_owned(), fenced(dup)] {
-        assert_eq!(problems_after(&bad).await, vec![problem.to_owned()]);
-        let (v, calls) = verdict(&[&bad, &bad, PASS], cfg(1, 1)).await;
-        match v.unwrap_err() {
-            PhaseError::Invalid {
-                attempts: 2,
-                problems,
-                ..
-            } => assert_eq!(problems, vec![problem.to_owned()]),
-            other => panic!("expected Invalid, got {other:?}"),
+    let (v, calls) = verdict(&[dup, PASS], cfg(1, 1)).await;
+    match v.unwrap_err() {
+        PhaseError::Schema { problem, .. } => {
+            assert_eq!(problem, r#"duplicate key "pass" in the reply"#);
         }
-        assert_eq!(calls, 2);
+        other => panic!("expected Schema, got {other:?}"),
     }
+    assert_eq!(calls, 1);
 }

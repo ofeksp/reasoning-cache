@@ -1061,6 +1061,48 @@ async fn critiques_are_fed_back_as_data() {
     );
 }
 
+/// The reply cap is inclusive on Phase 5's (unstructured) path too: a reply of exactly
+/// `max_reply_bytes` is accepted, one byte more is `ReplyTooLarge`.
+#[tokio::test]
+async fn phase5_reply_at_the_cap_is_accepted() {
+    let env = env();
+    let add = add_reply();
+    let mut c = cfg(5, 0);
+    c.max_reply_bytes = add.len().max(crate::config::MIN_REPLY_BYTES);
+    let at_cap = format!("{add}{}", " ".repeat(c.max_reply_bytes - add.len()));
+    assert_eq!(at_cap.len(), c.max_reply_bytes);
+    let o = run("add", &[&at_cap], &[PASS], c.clone(), &env).await;
+    o.result.unwrap();
+    let over = format!("{at_cap} ");
+    let o = run("add", &[&over], &[PASS], c, &env).await;
+    let err = builder_err(o.result.unwrap_err(), "add");
+    assert!(matches!(err, PhaseError::ReplyTooLarge { .. }), "{err:?}");
+}
+
+/// D61 g: Phase 5 keeps D37's placeholder turn: an empty or blank first reply is re-asked
+/// with `EMPTY_REPLY` as B's turn, and the correction is accepted.
+#[tokio::test]
+async fn phase5_blank_reply_is_reasked_with_a_placeholder_turn() {
+    let env = env();
+    let add = add_reply();
+    for blank in ["", " \n "] {
+        let o = run("add", &[blank, &add], &[PASS], cfg(5, 1), &env).await;
+        o.result.unwrap();
+        assert_eq!(o.b.len(), 2);
+        let second = texts(&o.b[1]);
+        let placeholder = crate::phases::EMPTY_REPLY.to_owned();
+        assert_eq!(
+            second[1],
+            (MessageRole::Assistant, placeholder),
+            "{blank:?}"
+        );
+    }
+}
+
+/// A verdict that matches J's schema but breaks its consistency rule (a pass with a
+/// critique): re-asked (D61 f 3), where a reply outside the schema ends the call (D61 f 2).
+const INCONSISTENT: &str = r#"{"pass": true, "critiques": ["but wrong"]}"#;
+
 #[tokio::test]
 async fn judge_error_stops_without_registration() {
     // Truncated: an error naming the function, no further B or J call.
@@ -1088,11 +1130,11 @@ async fn judge_error_stops_without_registration() {
     assert!(library.is_empty());
     assert!(library.registry().is_empty());
 
-    // Invalid after its retries.
+    // Invalid after its retries (schema-valid, inconsistent verdicts, D61 f 3).
     let o = run(
         "add",
         &[&add_reply(), &add_reply()],
-        &["no verdict", "no verdict", PASS],
+        &[INCONSISTENT, INCONSISTENT, PASS],
         cfg(5, 1),
         &env,
     )
@@ -1137,8 +1179,8 @@ async fn judge_error_stops_without_registration() {
 
 #[tokio::test]
 async fn iteration_cap_with_failing_judge() {
-    // Per candidate: B one invalid reply then a valid one; J member 0 invalid then pass,
-    // member 1 invalid then fail. Every count is at its D41 (f) bound.
+    // Per candidate: B one invalid reply then a valid one; J member 0 inconsistent then
+    // pass, member 1 inconsistent then fail (re-asked, D61 f 3). Every count is at its D41 (f) bound.
     let mut c = cfg(3, 1);
     c.judge_committee_size = 2;
     let invalid = r#"{"source": ""}"#;
@@ -1151,7 +1193,7 @@ async fn iteration_cap_with_failing_judge() {
     );
     let mut j_replies = Vec::new();
     for f in [&f1, &f2, &f3, &f3] {
-        j_replies.extend(["no verdict", PASS, "no verdict", f.as_str()]);
+        j_replies.extend([INCONSISTENT, PASS, INCONSISTENT, f.as_str()]);
     }
     let o = run("add", &b_replies, &j_replies, c, &env()).await;
     assert_eq!(
@@ -1879,6 +1921,15 @@ async fn removal_failure_keeps_result() {
     );
 }
 
+/// A judge whose `max_tokens` keeps its estimate (with D61 d's structured-output allowance)
+/// below B's Phase 5 estimate, so the cap below refuses B's request, not J's.
+fn small_judge(b: &Builder, fake: &Arc<FakeTransport>, cfg: BuilderConfig) -> Judge {
+    let mut roles = RoleConfigs::defaults();
+    roles.get_mut(Role::Judge).max_tokens = NonZeroU32::new(8192).unwrap();
+    let client = Arc::new(LlmClient::fake(roles, Arc::clone(fake)));
+    Judge::new(client, cfg, Arc::clone(b.budget())).unwrap()
+}
+
 #[tokio::test]
 async fn two_implements_share_budget() {
     // Measured on a large budget: one accepted `add` costs one B and one J reply, and the
@@ -1892,7 +1943,7 @@ async fn two_implements_share_budget() {
     script(&b_fake, &[&add_reply(), &add_reply()]);
     script(&j_fake, &[PASS, PASS]);
     let b = builder_with(&b_fake, RoleConfigs::defaults(), cfg(5, 0));
-    let judge = judge_with(&b, &j_fake, cfg(5, 0));
+    let judge = small_judge(&b, &j_fake, cfg(5, 0));
     let (mut first, mut second) = (env.library(), env.library());
     let plan = analysis();
     b.implement(&plan, TRANSCRIPT, "add", &env, &judge, &mut first)
@@ -1902,6 +1953,9 @@ async fn two_implements_share_budget() {
         .await
         .unwrap();
     assert_eq!(b.budget().spent().0, 4 * reply);
+    // B1 (D61 g): B's Phase 5 requests send no format; every J request sends its schema.
+    assert!(b_fake.requests().iter().all(|r| r.format().is_none()));
+    assert!(j_fake.requests().iter().all(|r| r.format().is_some()));
     let next = estimate(&b_fake.requests()[1]).0;
 
     // The first call's spend leaves too little for the second call's first B request.
@@ -1914,7 +1968,7 @@ async fn two_implements_share_budget() {
     let mut c = cfg(5, 0);
     c.max_build_cost = MicroUsd(2 * reply + next - 1);
     let b = builder_with(&b_fake, RoleConfigs::defaults(), c.clone());
-    let judge = judge_with(&b, &j_fake, c);
+    let judge = small_judge(&b, &j_fake, c);
     let (mut first, mut second) = (env.library(), env.library());
     let plan = analysis();
     b.implement(&plan, TRANSCRIPT, "add", &env, &judge, &mut first)
