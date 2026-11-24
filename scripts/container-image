@@ -29,23 +29,43 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 start=$SECONDS
 
-# Runs "$@" (stdout to $work/out) within what is left of the one deadline; past it the command
-# is stopped and the script fails.
+# How many of a failed step's last output lines are shown (M5/02b D1).
+tail_lines=60
+
+# Prints the last $tail_lines lines of the step's stdout and stderr to stderr (control
+# characters other than tab and newline removed), so a failed step can be diagnosed without
+# hunting for a scratch file.
+show_tail() {
+  local what="$1" stream
+  for stream in out err; do
+    [[ -s "$work/$stream" ]] || continue
+    echo "container-image: last $tail_lines lines of $what's std$stream:" >&2
+    tail -n "$tail_lines" "$work/$stream" | LC_ALL=C tr -d '\000-\010\013-\037\177' >&2
+  done
+}
+
+# Runs "$@" (stdout to $work/out, stderr to $work/err) within what is left of the one deadline;
+# past it the command is stopped and the script fails. A failed or stopped step shows the tail
+# of both.
 bounded() {
   local what="$1" pid
   shift
-  "$@" >"$work/out" &
+  "$@" >"$work/out" 2>"$work/err" &
   pid=$!
   while kill -0 "$pid" 2>/dev/null; do
     if ((SECONDS - start >= deadline)); then
       kill -TERM "$pid" 2>/dev/null || true
       sleep 2
       kill -KILL "$pid" 2>/dev/null || true
+      show_tail "$what"
       die "$what passed the deadline of ${deadline}s and was stopped (ARC_IMAGE_TIMEOUT)"
     fi
     sleep 1
   done
-  wait "$pid" || die "$what failed"
+  wait "$pid" || {
+    show_tail "$what"
+    die "$what failed"
+  }
 }
 
 if [[ -n "${ARC:-}" ]]; then arc=("$ARC"); else arc=(cargo run --locked --quiet -p arc-cli --); fi

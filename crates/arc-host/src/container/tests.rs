@@ -23,6 +23,7 @@ use crate::toolchain::owner_mode_problem;
 use crate::{FunctionBuildConfig, HostError, SourceGate, build_component};
 
 mod real_engine;
+mod staging;
 
 const SOURCE: &str = "pub fn run() -> Result<(), String> {\n    Ok(())\n}\n";
 
@@ -601,6 +602,9 @@ fn b1_b6_the_gated_source_goes_in_and_exactly_the_reply_bytes_are_published() {
         built.path,
         cache.join(crate::function_build::component_file_name(SOURCE))
     );
+    // M5/02b A2: the build writes nothing; publishing is the caller's step (D60 d).
+    assert!(!built.path.exists(), "the build published");
+    crate::function_build::publish_component(&cache, SOURCE, &built.bytes).unwrap();
     assert_eq!(std::fs::read(&built.path).unwrap(), expected);
     assert_eq!(built.digest.0, <[u8; 32]>::from(Sha256::digest(&expected)));
     let mode = std::fs::metadata(&built.path).unwrap().permissions().mode() & 0o777;
@@ -825,6 +829,11 @@ fn b4_b5_golden_argv_of_a_build_run() {
         "--interactive",
         "--pull=never",
         "--name=arc-build-0123",
+        "--label=org.reasoning-cache.container=build",
+        &format!(
+            "--label=org.reasoning-cache.creator={}",
+            creator::this_process()
+        ),
         "--network=none",
         "--read-only",
         "--cap-drop=ALL",
@@ -1462,7 +1471,7 @@ fn c4_stop_all_kills_the_running_build_waits_for_its_removal_and_refuses_new_one
     let job = engine.jobs("build")[0].clone();
     assert_eq!(engine.removed().last(), Some(&job));
     let e = thread.join().unwrap().unwrap_err();
-    assert!(matches!(e, HostError::ContainerEngine(_)), "{e}");
+    assert!(matches!(e, HostError::BuildCancelled), "{e}");
     assert!(
         start.elapsed() < Duration::from_secs(10),
         "returned promptly"

@@ -223,6 +223,21 @@ pub enum HostError {
         /// Why it was being removed.
         cause: &'static str,
     },
+    /// The cache directory already holds an entry under a component's name that is not exactly
+    /// the component's bytes (D60 d, M5/02b A1): a regular file with other bytes, one over the
+    /// size cap, or something else (a symlink, a directory, a FIFO). It is left untouched; never
+    /// the generated source's fault.
+    #[error("{}: {problem}; it is left untouched", .path.display())]
+    ComponentConflict {
+        /// The entry.
+        path: PathBuf,
+        /// What it is.
+        problem: &'static str,
+    },
+    /// The build was cancelled (its caller's future was dropped, D60 d, M5/02b B2): its
+    /// compiler was stopped and nothing was published.
+    #[error("the build was cancelled")]
+    BuildCancelled,
 }
 
 /// An error from [`crate::Executor::invoke`]: the invocation was aborted and the caller's

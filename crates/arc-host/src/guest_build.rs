@@ -171,6 +171,16 @@ const TICK: Duration = Duration::from_millis(20);
 /// Runs `cmd` as the leader of a new process group under `options`' rlimits, timeout and RSS
 /// watchdog; the timeout and the watchdog kill the whole group.
 pub(crate) fn run_group(cmd: Command, options: &BuildOptions) -> Result<GroupRun, HostError> {
+    run_group_with(cmd, options, None)
+}
+
+/// [`run_group`], and `cancel` once set (polled every tick, D60 d, M5/02b B2) kills the whole
+/// group too: the run then ends with [`HostError::BuildCancelled`].
+pub(crate) fn run_group_with(
+    cmd: Command,
+    options: &BuildOptions,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<GroupRun, HostError> {
     let invalid = |field, problem| HostError::InvalidConfig { field, problem };
     if options.max_rss_bytes.is_some() && options.rss_poll_interval.is_zero() {
         return Err(invalid(
@@ -211,6 +221,10 @@ pub(crate) fn run_group(cmd: Command, options: &BuildOptions) -> Result<GroupRun
         let opts = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
         match waitid(WaitId::Pid(pid), opts) {
             Ok(Some(_)) => break,
+            Ok(None) if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) => {
+                kill_group(&mut child, group);
+                return Err(HostError::BuildCancelled);
+            }
             Ok(None) if Instant::now() >= deadline => {
                 let group_killed = kill_group(&mut child, group);
                 return Err(HostError::BuildTimeout {

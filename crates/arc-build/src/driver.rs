@@ -108,6 +108,9 @@ pub struct BuildEnv {
     /// returns, so a test can drop the build future during the save.
     #[cfg(test)]
     after_save: Option<Arc<std::sync::Barrier>>,
+    /// Tests only: handed to the host environment's publications (`HostEnv::before_publish`).
+    #[cfg(test)]
+    before_publish: Option<Arc<std::sync::Barrier>>,
     /// Tests only: receives the build's host environment (its metered executor), so a test
     /// can make a primitive call through it after `build_cache` returned.
     #[cfg(test)]
@@ -137,6 +140,8 @@ impl BuildEnv {
             build_fn: build_component,
             #[cfg(test)]
             after_save: None,
+            #[cfg(test)]
+            before_publish: None,
             #[cfg(test)]
             host_out: None,
         }
@@ -467,9 +472,10 @@ pub async fn build_cache(
 }
 
 /// Runs `pipeline` until `max_wall_time` after `start` (D52 e). Past the deadline the pipeline
-/// future is dropped (an in-flight model call is abandoned, an in-flight blocking build runs to
-/// its own timeout, D39), the budget is closed so a dispatched function still running in a
-/// blocking task gets no further model call, and the wall-time cap error is returned.
+/// future is dropped (an in-flight model call is abandoned; an in-flight build is cancelled,
+/// its lock wait ended and its compiler killed, and a publication not yet started never
+/// writes, D60 d), the budget is closed so a dispatched function still running in a blocking
+/// task gets no further model call, and the wall-time cap error is returned.
 async fn within_wall_time<T>(
     start: Instant,
     env: &BuildEnv,
@@ -645,6 +651,12 @@ fn prepare(env: &BuildEnv) -> Result<Prepared, BuildError> {
     )
     .with_context_config(env.context)
     .metered(meter, env.build_fn);
+    #[cfg(test)]
+    let host = {
+        let mut host = host;
+        host.before_publish = env.before_publish.clone();
+        host
+    };
     let (builder, judge) = (
         builder.map_err(BuildError::Config)?,
         judge.map_err(BuildError::Config)?,

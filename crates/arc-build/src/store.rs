@@ -6,7 +6,7 @@
 //! registration), which IS1/IS2 match an incoming problem against (§2.2.2). It says nothing
 //! about persistence; the format and the trust model are D45.
 //!
-//! **Layout:** components stay where `build_component` wrote them,
+//! **Layout:** components stay where `publish_component` wrote them (D60 d),
 //! `<dir>/<sha256 of source>.wasm` (D35); the manifest is `<dir>/manifest.json` ([`MANIFEST_FILE`]).
 //!
 //! **Trust (D45 c):** the manifest is signed: its first line is an HMAC-SHA256 of the JSON that
@@ -414,7 +414,8 @@ impl CacheStore {
     /// before anything is written: a directory that is the key's directory or an ancestor of it
     /// ([`StoreError::HoldsKey`], D58 c), a component that is not `<dir>/<sha256 of source>.wasm`,
     /// whose module was not compiled from the bytes its entry pins, whose bytes on disk (at most
-    /// the executor's `max_component_bytes`) differ, or an entry whose component or digest differ
+    /// the executor's `max_component_bytes`) differ (every alias of a name is compared with
+    /// them, M5/02b A4), or an entry whose component or digest differ
     /// from its root's library entry, or whose keys are not its template and one query. Equal
     /// caches give byte-identical manifests.
     ///
@@ -434,7 +435,9 @@ impl CacheStore {
         let max = max_component_bytes(executor);
         let canonical = dir.path.canonicalize().map_err(io_at(&dir.path))?;
         let mut functions = Vec::new();
-        let mut checked = BTreeSet::new();
+        // The digest of each component file's bytes on disk, read once per name; every alias
+        // sharing the name is compared with it (M5/02b A4, triage C4).
+        let mut on_disk: BTreeMap<String, [u8; 32]> = BTreeMap::new();
         for (description, entry) in library.entries() {
             let name = component_file_name(&entry.source);
             let parent = entry.component.parent().and_then(|p| p.canonicalize().ok());
@@ -448,11 +451,15 @@ impl CacheStore {
             if module.map(|m| m.digest()) != Some(entry.digest) {
                 return Err(StoreError::DigestMismatch(name));
             }
-            if checked.insert(name.clone()) {
-                let bytes = read_file(&dir, &name, max)?;
-                if Sha256::digest(&bytes).as_slice() != entry.digest.0 {
-                    return Err(StoreError::DigestMismatch(name));
-                }
+            let disk = if let Some(digest) = on_disk.get(&name) {
+                *digest
+            } else {
+                let digest: [u8; 32] = Sha256::digest(read_file(&dir, &name, max)?).into();
+                on_disk.insert(name.clone(), digest);
+                digest
+            };
+            if disk != entry.digest.0 {
+                return Err(StoreError::DigestMismatch(name));
             }
             functions.push(FunctionJson {
                 description: description.to_owned(),

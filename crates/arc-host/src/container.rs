@@ -15,8 +15,12 @@
 //! (A8). Every runtime call has its own timeout and output cap; the CLI runs with a cleared
 //! environment and without the operator's client configuration (B3). Every container (probe
 //! or build) is registered in a [`ContainerJobs`] table first, so [`ContainerJobs::stop_all`]
-//! stops and removes it (C4).
+//! stops and removes it (C4); a build's own [`BuildCancel`](crate::BuildCancel) does the same
+//! for it alone (D60 d). Every container carries this project's label and its creator's
+//! identity, so [`ContainerBuild::sweep_leftovers`] can remove the exited ones an `arc` that was
+//! killed left behind (D60 d, M5/02b D2).
 
+mod creator;
 mod discovery;
 mod report;
 mod runner;
@@ -51,6 +55,12 @@ pub const RUNTIME_VAR: &str = "ARC_CONTAINER_RUNTIME";
 pub const SETUP_COMMAND: &str = "scripts/container-image";
 /// The image label holding [`inputs_label`].
 pub(crate) const INPUTS_LABEL: &str = "org.reasoning-cache.inputs";
+/// The label every probe and build container carries (value `build`, D60 d).
+pub(crate) const KIND_LABEL: &str = "org.reasoning-cache.container";
+/// The label naming a container's creating process, `<pid>@<start time>` (D60 d).
+pub(crate) const CREATOR_LABEL: &str = "org.reasoning-cache.creator";
+/// At most this many leftovers are removed by one sweep (one bounded `rm` call).
+const SWEEP_MAX: usize = 64;
 /// How long cleanup may take after a run's wall timeout (C2), and the margin of the
 /// in-container deadline over it (C3).
 pub(crate) const GRACE: Duration = Duration::from_secs(30);
@@ -228,10 +238,15 @@ impl ContainerJobs {
     /// Registers a fresh job identity (`arc-build-` and 32 hex digits from the OS), refused
     /// once [`Self::stop_all`] ran.
     fn start(&self) -> Result<Job<'_>, ContainerError> {
+        self.start_with(Arc::new(AtomicBool::new(false)))
+    }
+
+    /// [`Self::start`] with `cancel` as the job's cancel flag: a build's own
+    /// [`BuildCancel`](crate::BuildCancel) (D60 d), set also by [`Self::stop_all`].
+    fn start_with(&self, cancel: Arc<AtomicBool>) -> Result<Job<'_>, ContainerError> {
         let mut bytes = [0u8; 16];
         getrandom::fill(&mut bytes).map_err(|e| ContainerError::Io(std::io::Error::other(e)))?;
         let name = format!("arc-build-{}", hex::encode(bytes));
-        let cancel = Arc::new(AtomicBool::new(false));
         let mut jobs = self.lock();
         if jobs.stopped {
             return Err(ContainerError::Interrupted);
@@ -501,6 +516,65 @@ impl ContainerBuild {
         self.inner.jobs.stop_all()
     }
 
+    /// Removes the exited probe and build containers that an `arc` which no longer runs left
+    /// behind (D60 d, M5/02b D2; `--rm` is off for the OOM read, so a killed `arc` leaves its
+    /// container stopped). One bounded `ps` call lists the exited containers carrying
+    /// [`KIND_LABEL`]; those whose [`CREATOR_LABEL`] names a process that is gone, or a pid
+    /// reused by a process with another start time, are removed by one bounded `rm` (at most
+    /// [`SWEEP_MAX`], and without `--force`, so a container that is running by then stays).
+    /// Never a running container, one whose creator is alive, or one without both labels.
+    /// Returns the IDs removed. An engine error is the caller's to report as a warning: the
+    /// sweep is the one cleanup besides the kills by job identity (narrowing 02a C1, D60 d).
+    pub fn sweep_leftovers(&self) -> Result<Vec<String>, ContainerError> {
+        self.sweep_with(&creator::alive)
+    }
+
+    /// [`Self::sweep_leftovers`] with `alive` telling whether a creator label's process runs.
+    pub(crate) fn sweep_with(
+        &self,
+        alive: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<String>, ContainerError> {
+        let format = match self.inner.runtime.kind {
+            Kind::Docker => format!("{{{{.ID}}}} {{{{.Label \"{CREATOR_LABEL}\"}}}}"),
+            Kind::Podman => format!("{{{{.ID}}}} {{{{index .Labels \"{CREATOR_LABEL}\"}}}}"),
+        };
+        let kind = format!("label={KIND_LABEL}=build");
+        let call = |args: &[&str]| {
+            short_call(
+                &*self.inner.runner,
+                &self.inner.runtime.path,
+                &self.inner.env,
+                args,
+            )
+        };
+        let listed = call(&[
+            "ps",
+            "--all",
+            "--no-trunc",
+            "--filter",
+            &kind,
+            "--filter",
+            "status=exited",
+            "--format",
+            &format,
+        ])?;
+        let dead: Vec<String> = (listed.lines())
+            .filter_map(|line| {
+                let (id, label) = line.trim().split_once(' ')?;
+                let id_ok =
+                    !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_hexdigit());
+                (id_ok && creator::parse(label).is_some() && !alive(label)).then(|| id.to_owned())
+            })
+            .take(SWEEP_MAX)
+            .collect();
+        if !dead.is_empty() {
+            let mut args = vec!["rm"];
+            args.extend(dead.iter().map(String::as_str));
+            call(&args)?;
+        }
+        Ok(dead)
+    }
+
     /// The probe run (A8): the build's own flags, `entry.sh probe`, a fixed line format. The
     /// container is removed afterwards whatever the outcome.
     fn probe(&self) -> Result<(), ContainerError> {
@@ -546,6 +620,8 @@ impl ContainerBuild {
             "--interactive".into(),
             "--pull=never".into(),
             format!("--name={job}"),
+            format!("--label={KIND_LABEL}=build"),
+            format!("--label={CREATOR_LABEL}={}", creator::this_process()),
             "--network=none".into(),
             "--read-only".into(),
             "--cap-drop=ALL".into(),
@@ -648,8 +724,9 @@ impl ContainerBuild {
                 problem: "the limits differ from those ContainerBuild::check verified",
             });
         }
-        let job =
-            (self.inner.jobs.start()).map_err(|e| HostError::ContainerEngine(e.to_string()))?;
+        let cancel = Arc::clone(config.cancel.flag());
+        let job = (self.inner.jobs.start_with(cancel))
+            .map_err(|e| HostError::ContainerEngine(e.to_string()))?;
         let (max_source, as_kib) = (max_source.to_string(), limits.as_kib().to_string());
         let call = self.run_call(&job.name, &limits, &["build", &max_source, &as_kib]);
         let mut frame = format!("ARC-SOURCE {}\n", source.len()).into_bytes();
@@ -695,7 +772,7 @@ impl ContainerBuild {
                 Err(report::overflow(&stdout, &limits)),
                 "output over its cap",
             ),
-            End::Cancelled => (engine("the build was interrupted"), "interrupted"),
+            End::Cancelled => (Err(HostError::BuildCancelled), "cancelled"),
             End::Io(source) => {
                 let path = self.inner.runtime.path.clone();
                 (Err(HostError::Io { path, source }), "the runtime failed")

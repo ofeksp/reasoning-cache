@@ -345,12 +345,12 @@ fn build_guest_refuses_control_characters_in_its_paths() {
     }
 }
 
-/// G1 (D55, D52 c): `cache_dir` is checked on an open handle and the component is written
-/// through that handle, so re-pointing the `cache_dir` path during the build (to a fresh
-/// directory or a symlink) cannot receive it: it lands `0600` in the checked directory, and
+/// G1 (D55, D52 c), amended by M5/02b A2 (D60 d): `cache_dir` is checked on an open handle,
+/// and the build writes nothing into it: re-pointing the `cache_dir` path during the build (to
+/// a fresh directory or a symlink) receives nothing, nor does the checked directory, and
 /// `BuiltComponent::path` is still `cache_dir.join(<name>)` as passed.
 #[test]
-fn component_lands_in_the_checked_cache_dir_despite_a_swap() {
+fn a_build_writes_into_neither_the_checked_nor_a_swapped_cache_dir() {
     for swap_to_symlink in [false, true] {
         let dir = private_tempdir();
         let base = dir.path().canonicalize().unwrap();
@@ -372,13 +372,8 @@ fn component_lands_in_the_checked_cache_dir_despite_a_swap() {
             build_component_with(ECHO, &SourceGate::default(), &cache, &config, &swapper).unwrap();
         let name = format!("{}.wasm", hex::encode(Sha256::digest(ECHO)));
         assert_eq!(built.path, cache.join(&name));
-        assert_eq!(std::fs::read(checked.join(&name)).unwrap(), b"COMPONENT");
-        assert_eq!(super::function::mode_of(&checked.join(&name)), 0o600);
-        let landed: Vec<_> = std::fs::read_dir(&checked)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(landed, [std::ffi::OsString::from(&name)], "temp file left");
+        assert_eq!(built.bytes, b"COMPONENT");
+        assert_eq!(std::fs::read_dir(&checked).unwrap().count(), 0);
         assert_eq!(std::fs::read_dir(&decoy).unwrap().count(), 0);
         if !swap_to_symlink {
             assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
@@ -386,7 +381,8 @@ fn component_lands_in_the_checked_cache_dir_despite_a_swap() {
     }
 }
 
-/// G1: a failed final rename (a directory sits at the component's name) leaves no temp file.
+/// G1, amended by M5/02b A1: a directory at the component's name does not fail the build
+/// (which writes nothing); publishing refuses it, leaves it and leaves no temp file.
 #[test]
 fn failed_component_write_leaves_no_temp_file() {
     let dir = private_tempdir();
@@ -396,15 +392,18 @@ fn failed_component_write_leaves_no_temp_file() {
     private_dir_all(&cache.join(&name).join("occupied"));
     let mut config = FunctionBuildConfig::new(&base.join("cfg"));
     config.registry_source = real_cargo_home();
-    match build_component_with(ECHO, &SourceGate::default(), &cache, &config, &fake()) {
-        Err(HostError::Io { path, .. }) => assert_eq!(path, cache.join(&name)),
-        other => panic!("expected Io, got {other:?}"),
+    let built =
+        build_component_with(ECHO, &SourceGate::default(), &cache, &config, &fake()).unwrap();
+    match crate::function_build::publish_component(&cache, ECHO, &built.bytes) {
+        Err(HostError::ComponentConflict { path, .. }) => assert_eq!(path, cache.join(&name)),
+        other => panic!("expected ComponentConflict, got {other:?}"),
     }
     let left: Vec<_> = std::fs::read_dir(&cache)
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
     assert_eq!(left, [std::ffi::OsString::from(&name)]);
+    assert!(cache.join(&name).join("occupied").is_dir());
 }
 
 /// F1 (Codex m5): the check runs on what `prepare` hands cargo after canonicalising, not on
@@ -433,6 +432,7 @@ fn cargo_builder_checks_the_canonical_paths() {
             work_dir: &work,
             cache_dir: &work,
             options: &options,
+            cancel: &std::sync::atomic::AtomicBool::new(false),
         })
     };
     assert!(matches!(

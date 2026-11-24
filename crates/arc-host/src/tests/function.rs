@@ -1199,6 +1199,9 @@ fn returned_digest_is_of_written_bytes() {
         built.digest,
         crate::ComponentDigest(Sha256::digest(b"BUILT-BYTES").into())
     );
+    // M5/02b A2: building writes nothing; publishing writes exactly those bytes (D60 d).
+    assert!(!built.path.exists());
+    crate::function_build::publish_component(&cache, echo_source(), &built.bytes).unwrap();
     assert_eq!(std::fs::read(&built.path).unwrap(), b"BUILT-BYTES");
     assert_eq!(mode_of(&built.path), 0o600);
 
@@ -1287,6 +1290,7 @@ fn component_mode_is_private_under_umask_zero() {
         &FakeWasm(b"x"),
     )
     .unwrap();
+    crate::function_build::publish_component(&cache, echo_source(), &built.bytes).unwrap();
     assert_eq!(mode_of(&built.path), 0o600);
 }
 

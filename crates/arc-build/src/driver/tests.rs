@@ -727,8 +727,9 @@ async fn d6_a_dropped_future_sweeps_built_components_and_unlocks() {
     drop(lock_store(&store, &crate::test_support::scratch_key()).unwrap());
 }
 
-/// Builds as `memo_build`, then makes the store group-writable once the root is built, so the
-/// final `CacheStore::save` refuses the directory.
+/// Builds as `memo_build`; once the root is built, overwrites the component `multiply`
+/// published at its acceptance, so the final `CacheStore::save` refuses its digest (the store
+/// must stay usable for the root's own publication, M5/02b A2).
 fn build_then_break_store(
     source: &str,
     gate: &SourceGate,
@@ -737,7 +738,7 @@ fn build_then_break_store(
 ) -> Result<BuiltComponent, HostError> {
     let built = memo_build(source, gate, dir, cfg);
     if source.contains("host::lm") {
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o770)).unwrap();
+        fs::write(dir.join(wasm_name(MULTIPLY_RS)), b"TAMPERED").unwrap();
     }
     built
 }
@@ -750,7 +751,6 @@ async fn d6_a_failed_save_sweeps_every_component() {
     models.push(extracted(24, 0.5));
     rig.script(&models, &[PASS; 5]);
     let e = err(rig.build().await);
-    fs::set_permissions(rig.store(), fs::Permissions::from_mode(0o700)).unwrap();
     assert!(matches!(e.error, BuildError::Store(_)), "{e:?}");
     assert!(rig.wasm_files().is_empty(), "{:?}", rig.wasm_files());
     assert!(!rig.store().join(MANIFEST_FILE).exists());
@@ -1367,3 +1367,4 @@ async fn a_narration_only_difference_is_judged() {
 }
 
 mod pure_tests;
+mod staging;

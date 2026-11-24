@@ -28,7 +28,12 @@ cat >"$tmp/docker" <<EOF
 #!/bin/sh
 echo "\$*" >>"$tmp/calls"
 case "\$1" in
-  build) [ "\${SLOW:-}" = build ] && exec sleep 30; exit 0 ;;
+  build) [ "\${SLOW:-}" = build ] && exec sleep 30
+         if [ "\${FAIL:-}" = build ]; then
+           i=0; while [ \$i -lt 100 ]; do echo "step \$i of the engine build" >&2; i=\$((i+1)); done
+           printf 'ERROR: failed to solve\033[31m: exit code 1\n' >&2; exit 1
+         fi
+         exit 0 ;;
   image) [ "\${SLOW:-}" = inspect ] && exec sleep 30; echo 123456 ;;
 esac
 EOF
@@ -56,6 +61,16 @@ for step in context build inspect; do
   [ "$rc" = 1 ] && grep -q deadline "$tmp/out" && [ "$took" -lt 15 ] &&
     ok "the one deadline stops a hanging $step ($took s)" || { bad "deadline $step (rc $rc, $took s)"; cat "$tmp/out"; }
 done
+
+# M5/02b D1: a failed image build shows a bounded tail of the engine's output, control
+# characters removed.
+rc=$(run DIGEST="$real" FAIL=build)
+[ "$rc" = 1 ] && grep -q "the image build failed" "$tmp/out" &&
+  grep -q "ERROR: failed to solve\[31m: exit code 1" "$tmp/out" &&
+  ! grep -q "$(printf '\033')" "$tmp/out" &&
+  grep -q "step 99 of the engine build" "$tmp/out" && grep -q "step 41 of the engine build" "$tmp/out" &&
+  ! grep -q "step 40 of the engine build" "$tmp/out" &&
+  ok "a failed build shows the last 60 lines of the engine's output" || { bad "build output tail (rc $rc)"; cat "$tmp/out"; }
 
 rc=$(run DIGEST=x ARC_IMAGE_TIMEOUT=soon)
 [ "$rc" = 1 ] && grep -q "whole seconds" "$tmp/out" && ok "bad deadline refused" || bad "bad deadline"

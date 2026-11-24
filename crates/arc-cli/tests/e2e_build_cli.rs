@@ -668,7 +668,7 @@ fn build_help_explains_the_fake_embedder() {
         "colima",
         "podman",
         "ARC_CONTAINER_RUNTIME",
-        "D55 e",
+        "D60 d",
     ] {
         assert!(stdout.contains(needle), "{needle}: {stdout}");
     }
@@ -1023,8 +1023,8 @@ impl HeldStore {
     }
 
     /// Waits until `arc`'s candidate build has started in its blocking task (its `src-*`
-    /// directory exists): from then on it reaches the held lock and waits there whatever
-    /// signals arrive, since a blocking task cannot be cancelled.
+    /// directory exists): from then on it reaches the held lock and waits there until the lock
+    /// is released or the build is cancelled (M5/02b B3).
     #[track_caller]
     fn wait_until_blocked(&self, arc: &mut Running) {
         let build = self.store.join(".build");
@@ -1057,35 +1057,37 @@ impl HeldStore {
     }
 }
 
-/// Signals always end `arc`: the first SIGINT/SIGTERM prints the stopping line at once, even
-/// while the build is blocked (here a candidate build waiting on a lock the test holds, where
-/// cleanup cannot finish), and a second one exits immediately with 130.
+/// M5/02b B3 (triage C6, D60 d): the first SIGINT/SIGTERM ends `arc` even while its candidate
+/// build waits on a lock the test still holds: the dropped build future cancels the build, its
+/// lock wait ends within a poll, the runtime drains and `arc` exits 130 on its own (before
+/// M5/02b only a second signal ended it). The lock is never released here.
 #[test]
-fn c1_a_second_signal_exits_at_once() {
+fn c6_the_first_signal_ends_a_build_waiting_on_a_held_lock() {
     use rustix::process::Signal;
     let fixtures = committed_fixtures();
-    for (first, second, name) in [
-        (Signal::INT, Signal::INT, "SIGINT"),
-        (Signal::TERM, Signal::TERM, "SIGTERM"),
-    ] {
+    for (signal, name) in [(Signal::INT, "SIGINT"), (Signal::TERM, "SIGTERM")] {
         let sandbox = Sandbox::new();
-        let mut held = HeldStore::new(&sandbox);
+        let held = HeldStore::new(&sandbox);
         let mut arc = Running::spawn(&mut build_command(&sandbox, &fixtures, &held.store));
         held.wait_until_blocked(&mut arc);
-        arc.signal(first);
-        arc.wait_for("stopping: cleaning up the build; press Ctrl-C again to exit now");
-        // Still alive: the blocked build cannot be cleaned up yet.
-        std::thread::sleep(Duration::from_millis(500));
-        assert!(arc.child.try_wait().unwrap().is_none(), "{}", arc.stderr());
-        arc.signal(second);
+        let start = Instant::now();
+        arc.signal(signal);
         let status = arc.wait_exit(Duration::from_secs(30));
         assert_eq!(status.code(), Some(130), "{}", arc.stderr());
-        let again = format!("arc build: {name} again: exiting now without cleanup");
-        assert!(arc.stderr().contains(&again), "{}", arc.stderr());
-        let orphan = "a running guest build may keep going in the background, bounded by its CPU \
-                      limit";
-        assert!(arc.stderr().contains(orphan), "{}", arc.stderr());
-        held.release();
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
+        );
+        let stopped = format!("arc build: interrupted ({name}); the build was stopped");
+        assert!(arc.stderr().contains(&stopped), "{}", arc.stderr());
+        assert!(
+            !arc.stderr().contains("again: exiting now"),
+            "{}",
+            arc.stderr()
+        );
+        assert!(held.lock.is_some(), "the lock was held throughout");
+        assert!(!held.store.join("manifest.json").exists());
     }
 }
 

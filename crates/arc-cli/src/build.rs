@@ -1,7 +1,8 @@
 //! `arc build` (D53): input files, the store path check, for a live build the container build
-//! environment (D60, replacing D58 b's opt-in) and then the D55 (e) refusal (M5/02 A10), the
-//! client (the live gate refuses here), the toolchain check (replayed builds, which compile on
-//! the host), then the store key, the store-vs-key-directory check (D58 c), then
+//! environment (D60, replacing D58 b's opt-in) and the sweep of containers a killed `arc` left
+//! (D60 d; M5/02's A10 refusal was lifted by M5/02b), the client (the live gate refuses here),
+//! the toolchain check (replayed builds, which compile on the host), then the store key, the
+//! store-vs-key-directory check (D58 c), then
 //! [`build_cache`] (paper §2.2.1, via the 06a driver, D46). So an argument, input,
 //! environment, store-path, container, client or toolchain error leaves no store directory and
 //! no key file behind, and nothing is sent; a store holding the key directory is refused after
@@ -326,22 +327,21 @@ pub(crate) fn live_build_config(
     Ok(config.with_container(container))
 }
 
-/// Whether a live build may run (M5/02 A10). M5/02c bounds the in-process compile (D60 c);
-/// the refusal is lifted by whichever of M5/02b and M5/02c merges last (D60, manager decision
-/// 2026-11-24, option 2).
-const LIVE_COMPILE_BOUNDED: bool = false;
-
-/// Refuses a live build once its container checks passed (M5/02 A10, D55 e).
-pub(crate) fn live_compile_gate() -> Result<(), String> {
-    if LIVE_COMPILE_BOUNDED {
-        return Ok(());
+/// Removes the exited build containers that an `arc` which no longer runs left behind
+/// (D60 d, M5/02b D2), before the first build; an engine error is a one-line warning and never
+/// fails the build (the sweep's calls are bounded).
+pub(crate) fn sweep_leftovers(container: &ContainerBuild) {
+    match container.sweep_leftovers() {
+        Ok(removed) if removed.is_empty() => {}
+        Ok(removed) => note(&format!(
+            "arc build: removed {} stopped build container(s) left by an earlier, killed arc",
+            removed.len()
+        )),
+        Err(e) => note(&format!(
+            "warning: arc build: could not sweep leftover build containers: {}",
+            safe_chain(&e).replace('\n', " ")
+        )),
     }
-    Err(
-        "the container build environment is ready, but live builds stay refused until slice \
-         M5/02b (build staging and cancellation) lands; the compile bound of D55 e is in place \
-         (D60 c); nothing was sent. Pass --replay DIR for a free replayed build"
-            .to_owned(),
-    )
 }
 
 /// A note naming containers whose removal was not confirmed, if any.
@@ -424,7 +424,7 @@ pub(crate) const STOPPING: &str =
     "arc build: stopping: cleaning up the build; press Ctrl-C again to exit now";
 
 /// `arc build` in the order of D53 (amended by D58 c and D60): inputs, store path, then for a
-/// live build the container environment and the D55 (e) refusal (A10), client, toolchain
+/// live build the container environment and the leftover sweep (D60 d), client, toolchain
 /// (replay only: a live build needs none, A9), store key, store vs key directory, build.
 pub(crate) fn run(
     args: &BuildArgs,
@@ -473,8 +473,8 @@ pub(crate) fn run_with_key(
         Some(_) => None,
         None => Some(preflight(&store_dir, lookup, containers, &poll)?),
     };
-    if live.is_some() {
-        live_compile_gate()?;
+    if let Some(container) = live.as_ref().and_then(FunctionBuildConfig::container) {
+        sweep_leftovers(container);
     }
     let client = client(args.replay.as_deref(), lookup)?;
     let function_build = if let Some(config) = live {

@@ -21,6 +21,7 @@ mod precheck;
 mod primitives;
 mod proposals;
 mod reservation;
+mod staging;
 mod toolchain;
 mod watchdog;
 

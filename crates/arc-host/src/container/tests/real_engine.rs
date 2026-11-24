@@ -417,3 +417,60 @@ fn real_engine_measures_a_cold_gsm8k_build() {
     let _ = child.wait();
     assert!(build.remove(&job));
 }
+
+/// M5/02b D2: what a killed `arc` leaves (an exited build container labelled with a creator
+/// that is gone: a child process, labelled with its pid and real start time, then killed) is
+/// removed by the next run's sweep; an exited container of a live creator (this process), an
+/// exited unlabelled one and a running one of the dead creator stay. Cleans up after itself.
+#[test]
+#[ignore = "container: needs docker or podman and the image from scripts/container-image"]
+fn real_engine_the_sweep_removes_a_killed_arcs_stopped_container() {
+    let (_dir, path) = private_dir();
+    let cfg = real_build(config(&path.join("cache")));
+    let build = cfg.container().unwrap();
+    let mut killed = Command::new("sleep").arg("300").spawn().unwrap();
+    let pid = killed.id();
+    let dead = format!("{pid}@{}", creator::start_time(pid).unwrap());
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let name = |what: &str| format!("arc-build-sweep{}-{n}-{what}", std::process::id());
+    let image = build.image_id().to_owned();
+    let run = |what: &str, labels: &[String], command: &[&str], detach: bool| {
+        let mut args = vec!["run".to_owned(), format!("--name={}", name(what))];
+        if detach {
+            args.push("--detach".to_owned());
+        }
+        args.extend(labels.iter().map(|l| format!("--label={l}")));
+        args.push(format!("--entrypoint={}", command[0]));
+        args.push(image.clone());
+        args.extend(command[1..].iter().map(|c| (*c).to_owned()));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        runtime(build, &args);
+    };
+    let kind = format!("{KIND_LABEL}=build");
+    let label = |creator: &str| vec![kind.clone(), format!("{CREATOR_LABEL}={creator}")];
+    run("dead", &label(&dead), &["/bin/true"], false);
+    run(
+        "live",
+        &label(creator::this_process()),
+        &["/bin/true"],
+        false,
+    );
+    run("unlabelled", &[], &["/bin/true"], false);
+    run("running", &label(&dead), &["/bin/sleep", "120"], true);
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    assert!(!creator::alive(&dead), "the creator is gone");
+    let removed = build.sweep_leftovers().unwrap();
+    println!("sweep removed {removed:?}");
+    assert!(
+        !exists(build, &name("dead")),
+        "the killed arc's container stayed"
+    );
+    for what in ["live", "unlabelled", "running"] {
+        assert!(exists(build, &name(what)), "{what} was removed");
+    }
+    assert!(running(build, &name("running")));
+    for what in ["live", "unlabelled", "running"] {
+        runtime(build, &["rm", "--force", &name(what)]);
+    }
+}

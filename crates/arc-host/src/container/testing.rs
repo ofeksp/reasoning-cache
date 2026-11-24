@@ -204,6 +204,22 @@ impl FakeEngine {
         self
     }
 
+    /// Calls whose first argument is `first` (e.g. `ps`) fail: exit 1 with an engine error.
+    #[must_use]
+    pub fn with_failing(self, first: &'static str) -> Self {
+        self.runner.push(Box::new(move |call, _, _| {
+            call.args
+                .first()
+                .is_some_and(|a| a == first)
+                .then(|| End::Exited {
+                    code: Some(1),
+                    stdout: Vec::new(),
+                    stderr: b"Error response from daemon: engine error".to_vec(),
+                })
+        }));
+        self
+    }
+
     /// [`Self::with_blocking`] for build runs.
     #[must_use]
     pub fn with_blocking_builds(self, limit: Duration) -> Self {
