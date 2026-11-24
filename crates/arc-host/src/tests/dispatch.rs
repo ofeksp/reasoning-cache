@@ -6,6 +6,7 @@
 // `HostConfig` is `#[non_exhaustive]`; the tests set fields on a default one.
 #![allow(clippy::field_reassign_with_default)]
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -54,8 +55,9 @@ struct Fixture {
     exec: Executor,
     registry: Arc<FunctionRegistry>,
     embedder: Arc<CountingEmbedder>,
-    /// The registered modules by package, for [`Fixture::script_registered`].
-    registered: Vec<(String, Arc<CacheModule>)>,
+    /// Every module compiled so far, by package (the registered ones first): compiling a guest
+    /// takes about 5 s in the unoptimised test profile (12-core Mac), far longer than running it.
+    modules: Mutex<HashMap<String, Arc<CacheModule>>>,
 }
 
 impl Fixture {
@@ -64,22 +66,30 @@ impl Fixture {
         let exec = executor_with(config);
         let embedder = Arc::new(CountingEmbedder::default());
         let mut registry = config.function_registry(embedder.clone()).unwrap();
-        let mut registered = Vec::new();
+        let mut modules = HashMap::new();
         for (description, package) in functions {
-            let module = Arc::new(module(&exec, package));
-            registry.register(*description, module.clone()).unwrap();
-            registered.push(((*package).to_owned(), module));
+            let module = modules
+                .entry((*package).to_owned())
+                .or_insert_with(|| Arc::new(module(&exec, package)));
+            registry.register(*description, Arc::clone(module)).unwrap();
         }
         Self {
             exec,
             registry: Arc::new(registry),
             embedder,
-            registered,
+            modules: Mutex::new(modules),
         }
     }
 
-    fn module(&self, package: &str) -> CacheModule {
-        module(&self.exec, package)
+    /// `package` compiled for this fixture's executor, once.
+    fn module(&self, package: &str) -> Arc<CacheModule> {
+        if let Some(module) = self.modules.lock().unwrap().get(package) {
+            return Arc::clone(module);
+        }
+        // Compiled outside the lock, so threads compiling different packages do not queue.
+        let module = Arc::new(module(&self.exec, package));
+        let mut modules = self.modules.lock().unwrap();
+        Arc::clone(modules.entry(package.to_owned()).or_insert(module))
     }
 
     /// Invokes `package` as the entry function in a two-layer context and asserts the context
@@ -108,19 +118,6 @@ impl Fixture {
     /// Runs the `script` guest with `ops` as "the script".
     fn script(&self, ops: &Value) -> Result<Invocation, ExecError> {
         self.run("script", &outputs(&[("the script", ops.clone())]))
-    }
-
-    /// As [`Fixture::script`], with the entry function run from the module the fixture
-    /// registered for `script` instead of a fresh compile. Compiling the guest takes about 5 s
-    /// in the unoptimised test profile (12-core Mac), far longer than running it.
-    fn script_registered(&self, ops: &Value) -> Result<Invocation, ExecError> {
-        let (_, module) = self
-            .registered
-            .iter()
-            .find(|(package, _)| package == "script")
-            .unwrap();
-        let payload = outputs(&[("the script", ops.clone())]);
-        self.checked(|exec, ctx| exec.invoke(ctx, &self.registry, module, &payload))
     }
 }
 
@@ -392,12 +389,8 @@ fn do_fuel_is_shared() {
     // by itself. Each fixture compiles the guest once (M4/07b L5: a binary search over budgets,
     // one executor and two compiles per probe, took about 110 s alone and timed out under load).
     let roomy = script_fixture(&HostConfig::default());
-    let alone = roomy
-        .script_registered(&json!([work]))
-        .unwrap()
-        .stats
-        .fuel_used;
-    roomy.script_registered(&tree).unwrap();
+    let alone = roomy.script(&json!([work])).unwrap().stats.fuel_used;
+    roomy.script(&tree).unwrap();
     assert!(alone > 0);
     // Enough for the caller's work alone, or the callee's alone, but not for both. The two
     // assertions check that directly, so `alone` coming from the host's own count proves
@@ -405,18 +398,12 @@ fn do_fuel_is_shared() {
     let mut config = HostConfig::default();
     config.fuel_per_invocation = alone * 3 / 2;
     let f = script_fixture(&config);
-    f.script_registered(&json!([work])).unwrap();
-    assert_eq!(
-        f.script_registered(&tree).unwrap_err(),
-        ExecError::OutOfFuel
-    );
+    f.script(&json!([work])).unwrap();
+    assert_eq!(f.script(&tree).unwrap_err(), ExecError::OutOfFuel);
     // Callee first: a callee whose fuel use is given back on return must still be caught
     // (in the order above the callee runs out on its own, so a restore after it is unseen).
     let callee_first = json!([do_script(&json!([work])), work]);
-    assert_eq!(
-        f.script_registered(&callee_first).unwrap_err(),
-        ExecError::OutOfFuel
-    );
+    assert_eq!(f.script(&callee_first).unwrap_err(), ExecError::OutOfFuel);
 }
 
 #[test]
@@ -854,7 +841,7 @@ fn foreign_fixture(config: &HostConfig, description: &str) -> Fixture {
         exec,
         registry: Arc::new(registry),
         embedder,
-        registered: Vec::new(),
+        modules: Mutex::default(),
     }
 }
 
@@ -1049,7 +1036,7 @@ fn many_descriptions_map_to_one_module() {
     // D13: distinct descriptions may share one module; each resolves under its own label.
     let config = HostConfig::default();
     let f = Fixture::new(&config, &[]);
-    let double = Arc::new(f.module("double"));
+    let double = f.module("double");
     let mut registry = config.function_registry(f.embedder.clone()).unwrap();
     registry
         .register("double the given number", Arc::clone(&double))
@@ -1596,10 +1583,7 @@ fn memory_and_table_counts_are_refused_recoverably() {
     type Set = fn(&mut HostConfig);
     // Each count binding on its own (the others are far above it) is the host's recoverable
     // refusal, never wasmtime's untyped count error (which would abort as `Instantiate`).
-    let footprint = {
-        let f = script_fixture(&HostConfig::default());
-        f.module("double").footprint()
-    };
+    // Each case needs an executor of its own (the limits are its config), so compiles of its own.
     let cases: [(&str, Set); 2] = [
         ("memories", |c| c.max_memories = 20),
         ("tables", |c| c.max_tables = 40),
@@ -1613,6 +1597,7 @@ fn memory_and_table_counts_are_refused_recoverably() {
             .run("fanout", &Outputs::new())
             .unwrap_or_else(|e| panic!("{what}: {e:?}"));
         let report = &inv.narration.last().unwrap().text;
+        let footprint = f.module("double").footprint();
         let guests = match what {
             "memories" => config.max_memories / footprint.memories,
             _ => config.max_tables / footprint.tables,
@@ -1651,6 +1636,11 @@ fn footprint_matches_the_measured_counts() {
         assert_eq!(footprint.instances, crate::GUEST_INSTANCES, "{package}");
         assert_eq!(footprint.memories, crate::GUEST_MEMORIES, "{package}");
     }
+    let compiles = f.exec.engine().compiles.load(Ordering::SeqCst);
+    assert_eq!(
+        compiles, 4,
+        "each package compiled once, the registered script included"
+    );
     let hand = CacheModule::compile(f.exec.engine(), &super::good_run_wat()).unwrap();
     let footprint = hand.footprint();
     assert_eq!(
