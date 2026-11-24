@@ -161,6 +161,8 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
 - **Active lead assignments** for `scripts/watch-leads` (label=pr:<n>|branch:<b>@<start epoch>):
   add one line per lead when spawning it, remove it at merge. Keep them in this
   paragraph (no blank line before them): `scripts/manager-status` reads them from here.
+  - m4-15=branch:m4/15a-builder-parsing@1795505560 (lead M4/15, arc-build; then 15b on m4/15b-phase3-checks, D57)
+  - m4-16=branch:m4/16-live-run-guards@1795505560 (lead M4/16, arc-host/arc-cli/arc-llm, D58)
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user
