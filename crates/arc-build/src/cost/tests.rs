@@ -156,7 +156,7 @@ async fn rejected_reply_still_charged() {
             matches!(
                 err,
                 PhaseError::Truncated { .. }
-                    | PhaseError::Invalid { .. }
+                    | PhaseError::Schema { .. }
                     | PhaseError::ReplyTooLarge { .. }
             ),
             "{err:?}"
@@ -261,6 +261,8 @@ fn concurrent_reservations_respect_cap() {
     );
 }
 
+/// B6a (D61 c): a model outside the structured-output set is refused in the phase before the
+/// build budget reserves (it used to reach the estimate and fail there as an unknown model).
 #[tokio::test]
 async fn unknown_model_refused() {
     let mut roles = RoleConfigs::defaults();
@@ -275,9 +277,9 @@ async fn unknown_model_refused() {
     assert!(
         matches!(
             err,
-            PhaseError::CostCap {
-                source: CostCapError::Estimate(PricingError::UnknownModel(_)),
-                ..
+            PhaseError::StructuredUnsupported {
+                phase: Phase::Isolation,
+                role: Role::Builder,
             }
         ),
         "{err:?}"
@@ -369,13 +371,17 @@ async fn cap_spans_phases_and_judge() {
     b.decompose(QUERY, TRANSCRIPT, &iso).await.unwrap();
 }
 
+/// A Phase 1 reply that matches its schema but breaks a host rule (blank input): re-asked
+/// (D61 f 3).
+const BLANK_INPUT: &str = r#"{"input": " ", "expected_output": "7"}"#;
+
 #[tokio::test]
 async fn reask_is_metered() {
     let mut c = cfg(10_000_000);
     c.max_format_retries = 1;
     // Charged: an invalid first reply, then a valid re-ask.
     let fake = Arc::new(FakeTransport::new());
-    script(&fake, &["no JSON here", ISO]);
+    script(&fake, &[BLANK_INPUT, ISO]);
     let b = budget(10_000_000);
     let client = Arc::new(LlmClient::fake(RoleConfigs::defaults(), Arc::clone(&fake)));
     Builder::new(client, c.clone(), Arc::clone(&b))
@@ -389,7 +395,7 @@ async fn reask_is_metered() {
 
     // Refused: room for the first reply but not for the re-ask's estimate.
     let fake = Arc::new(FakeTransport::new());
-    script(&fake, &["no JSON here", ISO]);
+    script(&fake, &[BLANK_INPUT, ISO]);
     let cap = reply_cost().0 + reask.0 - 1;
     c.max_build_cost = MicroUsd(cap);
     let b = budget(cap);

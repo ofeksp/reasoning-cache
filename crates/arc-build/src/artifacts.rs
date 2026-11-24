@@ -39,7 +39,9 @@ pub struct Operation {
     pub description: String,
     /// The basic inputs (values from the user input) this operation consumes.
     pub inputs: Vec<String>,
-    /// Sub-operations, in order.
+    /// Sub-operations, in order. Absent at the deepest level Phase 2's schema allows, read as
+    /// none (D61 e).
+    #[serde(default)]
     pub children: Vec<Operation>,
     /// Whether this is a reusable sub-computation (a candidate for its own function).
     pub reusable: bool,

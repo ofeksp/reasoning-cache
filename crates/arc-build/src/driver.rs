@@ -606,8 +606,8 @@ fn lock_store(store_dir: &Path, key: &StoreKey) -> Result<StoreGuard, BuildError
     })
 }
 
-/// The budget, the metered primitives, the executor, B, J and the host environment (D46 b, f),
-/// all checked before the store directory is touched; the host environment's directory is set
+/// The budget, the metered primitives, the executor, B, J (their reply schemas and structured
+/// models, D61 b, c) and the host environment (D46 b, f), all checked before the store directory is touched; the host environment's directory is set
 /// once the store is locked.
 fn prepare(env: &BuildEnv) -> Result<Prepared, BuildError> {
     let invalid = |problem: String| BuildError::InvalidInput {
@@ -644,10 +644,18 @@ fn prepare(env: &BuildEnv) -> Result<Prepared, BuildError> {
     )
     .with_context_config(env.context)
     .metered(meter, env.build_fn);
+    let (builder, judge) = (
+        builder.map_err(BuildError::Config)?,
+        judge.map_err(BuildError::Config)?,
+    );
+    // B, T and J models support structured outputs (D61 c), checked before any paid call.
+    (builder.check_models())
+        .and_then(|()| judge.check_models())
+        .map_err(phase_error)?;
     Ok(Prepared {
-        builder: builder.map_err(BuildError::Config)?,
-        judge: judge.map_err(BuildError::Config)?,
         budget,
+        builder,
+        judge,
         host,
         executor,
         entry_points,

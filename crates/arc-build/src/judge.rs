@@ -14,14 +14,14 @@
 
 use std::sync::Arc;
 
-use arc_llm::{LlmClient, Role};
+use arc_llm::{JsonSchema, LlmClient, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::{BuilderConfig, ConfigError};
 use crate::cost::BuildBudget;
 use crate::error::{Phase, PhaseError};
-use crate::phases::{Asker, check_len, checked};
+use crate::phases::{Asker, check_len, checked, structured_request};
 use crate::{prompts, validate};
 
 /// Most critiques one failing verdict may carry (D38).
@@ -64,7 +64,8 @@ pub enum Verdict {
     },
 }
 
-/// J's reply: strict JSON, `{"pass": bool, "critiques": [string]}` (D38).
+/// J's reply: strict JSON, `{"pass": bool, "critiques": [string]}` (D38), enforced by its
+/// schema (D61 e).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct VerdictReply {
@@ -80,22 +81,28 @@ pub struct Judge {
     client: Arc<LlmClient>,
     config: BuilderConfig,
     budget: Arc<BuildBudget>,
+    /// J's verdict schema, built and checked in [`Self::new`], before any call (D61 b, e).
+    schema: Arc<JsonSchema>,
 }
 
 impl Judge {
     /// A judge over `client` whose calls are metered against `budget` (the build's one budget:
     /// [`crate::Builder::implement`] requires the builder's); fails if `config` is invalid
-    /// ([`BuilderConfig::validate`]) or its `max_build_cost` is not the budget's cap.
+    /// ([`BuilderConfig::validate`]) or its `max_build_cost` is not the budget's cap. Builds
+    /// and checks J's verdict schema here, before any call (D61 b).
     pub fn new(
         client: Arc<LlmClient>,
         config: BuilderConfig,
         budget: Arc<BuildBudget>,
     ) -> Result<Self, ConfigError> {
         budget.check(&config)?;
+        let schema = crate::reply::verdict().map_err(|e| ConfigError::Schema(e.into()))?;
+        let schema = Arc::new(schema);
         Ok(Self {
             client,
             config,
             budget,
+            schema,
         })
     }
 
@@ -129,7 +136,8 @@ impl Judge {
                 },
             });
             let (client, budget) = (&self.client, &self.budget);
-            let asker = Asker::new(client, &self.config, budget, Role::Judge, phase);
+            let asker = Asker::new(client, &self.config, budget, Role::Judge, phase)
+                .structured(&self.schema);
             let system = prompts::judge_system();
             let critiques = asker.ask(system, &data, |v| self.check_verdict(v)).await?;
             if !critiques.is_empty() {
@@ -180,6 +188,14 @@ impl Judge {
             check_len(phase, "expected answer", expected, cap)?;
         }
         Ok(())
+    }
+
+    /// Refuses a J model (or D17 fallback) that does not support structured outputs (D61 c),
+    /// with no call; the driver runs it before a build's first paid call.
+    pub(crate) fn check_models(&self) -> Result<(), PhaseError> {
+        let phase = Phase::Judge { member: None };
+        let (client, schema) = (&self.client, &self.schema);
+        structured_request(client, Role::Judge, phase, Vec::new(), Vec::new(), schema).map(drop)
     }
 
     /// The critiques of a valid verdict (empty for a pass), or its problems.

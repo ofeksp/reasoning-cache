@@ -498,3 +498,37 @@ async fn wall_time_cap_returns_in_time() {
     assert!(rig.wasm_files().is_empty(), "swept: {:?}", rig.wasm_files());
     drop(lock_store(&store, &crate::test_support::scratch_key()).unwrap());
 }
+
+/// D61 c: a B, T or J model without structured outputs is refused before the build's first
+/// paid call, so a T misconfiguration does not cost B's phases first; the model string is not
+/// echoed (B10).
+#[tokio::test(flavor = "multi_thread")]
+async fn unsupported_structured_model_refused_before_any_call() {
+    for (role, phase) in [
+        (Role::Builder, Phase::Isolation),
+        (Role::Target, Phase::Extraction { round: 0 }),
+        (Role::Judge, Phase::Judge { member: None }),
+    ] {
+        let mut rig = Rig::new(cfg(1));
+        let mut roles = RoleConfigs::defaults();
+        roles.get_mut(role).model = "sk-ant-api03-DUMMY-KEY".to_owned();
+        let judged = role == Role::Judge;
+        let fake = if judged { &rig.judge } else { &rig.models };
+        let client = Arc::new(LlmClient::fake(roles, Arc::clone(fake)));
+        if judged {
+            rig.env.judge = client;
+        } else {
+            rig.env.models = client;
+        }
+        rig.script(&attempt_replies(&analysis(), ENTRY_RS), &[PASS; 4]);
+        let e = err(rig.build().await);
+        assert!(
+            matches!(&e.error, BuildError::Phase(p)
+                if matches!(**p, PhaseError::StructuredUnsupported { phase: q, role: r }
+                    if q == phase && r == role)),
+            "{e:?}"
+        );
+        assert!(!format!("{e} {e:?}").contains("DUMMY"), "{e}");
+        assert_eq!(rig.requests(), (0, 0, 0));
+    }
+}

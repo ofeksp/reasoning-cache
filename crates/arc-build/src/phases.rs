@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use arc_llm::wire::{ContentBlock, InputBlock, Message, MessageRole, StopReason, SystemBlock};
-use arc_llm::{LlmClient, Role};
+use arc_llm::{ConfigError as LlmConfigError, JsonSchema, LlmClient, Role};
 use serde::Serialize;
 use serde::de::{DeserializeOwned, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value, json};
@@ -15,6 +15,7 @@ use crate::artifacts::{
 use crate::config::{BuilderConfig, ConfigError};
 use crate::cost::BuildBudget;
 use crate::error::{Phase, PhaseError};
+use crate::reply::{Schemas, structural};
 use crate::{prompts, validate};
 
 /// Most problems listed in a re-ask or a [`PhaseError`]; the rest are counted in one line.
@@ -32,6 +33,9 @@ pub struct Builder {
     client: Arc<LlmClient>,
     config: BuilderConfig,
     budget: Arc<BuildBudget>,
+    /// The reply schemas of B's Phases 1–4 and T, built and checked in [`Self::new`], before
+    /// any call (D61 b, e).
+    schemas: Arc<Schemas>,
     /// The 0-based build attempt from the second one on (D46 c), in Phase 1's data section.
     attempt: Option<u8>,
 }
@@ -39,18 +43,41 @@ pub struct Builder {
 impl Builder {
     /// A builder over `client` whose calls are metered against `budget` (the build's one
     /// budget, shared with its [`crate::Judge`]); fails if `config` is invalid
-    /// ([`BuilderConfig::validate`]) or its `max_build_cost` is not the budget's cap.
+    /// ([`BuilderConfig::validate`]) or its `max_build_cost` is not the budget's cap. Builds
+    /// and checks every reply schema of B's Phases 1–4 and T here, before any call (D61 b).
     pub fn new(
         client: Arc<LlmClient>,
         config: BuilderConfig,
         budget: Arc<BuildBudget>,
     ) -> Result<Self, ConfigError> {
         budget.check(&config)?;
+        let schemas = Schemas::new(config.max_depth).map_err(|e| ConfigError::Schema(e.into()))?;
+        let schemas = Arc::new(schemas);
         Ok(Self {
             client,
             config,
             budget,
+            schemas,
             attempt: None,
+        })
+    }
+
+    /// The reply schemas (D61 e).
+    pub(crate) fn schemas(&self) -> &Schemas {
+        &self.schemas
+    }
+
+    /// Refuses a B or T model (or D17 fallback) that does not support structured outputs
+    /// (D61 c), with no call: the driver runs it before a build's first paid call, so a T
+    /// misconfiguration is not found only after B's paid phases.
+    pub(crate) fn check_models(&self) -> Result<(), PhaseError> {
+        let schema = &self.schemas.isolation;
+        let checks = [
+            (Role::Builder, Phase::Isolation),
+            (Role::Target, Phase::Extraction { round: 0 }),
+        ];
+        checks.into_iter().try_for_each(|(role, phase)| {
+            structured_request(&self.client, role, phase, Vec::new(), Vec::new(), schema).map(drop)
         })
     }
 
@@ -111,10 +138,17 @@ impl Builder {
         if let Some(attempt) = self.attempt {
             data["attempt"] = json!(attempt);
         }
-        self.run(phase, prompts::ISOLATION, &data, |iso: Isolation| {
-            let problems = validate::isolation(&iso, &self.config);
-            (iso, problems)
-        })
+        let schema = &self.schemas.isolation;
+        self.run(
+            phase,
+            prompts::ISOLATION,
+            schema,
+            &data,
+            |iso: Isolation| {
+                let problems = validate::isolation(&iso, &self.config);
+                (iso, problems)
+            },
+        )
         .await
     }
 
@@ -131,7 +165,9 @@ impl Builder {
         let problems = validate::isolation(isolation, &self.config);
         self.check_artifact(phase, "isolation", isolation, problems)?;
         let data = json!({ "query": query, "transcript": transcript, "isolation": isolation });
-        self.run(phase, prompts::DECOMPOSITION, &data, |d: Decomposition| {
+        let schema = &self.schemas.decomposition;
+        let task = prompts::decomposition(self.config.max_depth);
+        self.run(phase, &task, schema, &data, |d: Decomposition| {
             let problems = validate::decomposition(&d, &self.config);
             (d, problems)
         })
@@ -152,13 +188,28 @@ impl Builder {
         let problems = validate::decomposition(decomposition, &self.config);
         self.check_artifact(phase, "decomposition", decomposition, problems)?;
         let data = json!({ "input": isolation.input, "decomposition": decomposition });
-        self.run(phase, prompts::PARAMETERS, &data, |mut p: Parameters| {
-            let problems = validate::parameters_for(&p, &isolation.input, &self.config);
-            for param in &mut p.parameters {
-                param.valid_range = validate::canonical_range(&param.valid_range).to_owned();
-            }
-            (p, problems)
-        })
+        let schema = &self.schemas.parameters;
+        self.run(
+            phase,
+            prompts::PARAMETERS,
+            schema,
+            &data,
+            |mut p: Parameters| {
+                let mut problems = Vec::new();
+                for (i, param) in p.parameters.iter_mut().enumerate() {
+                    let what = format!("parameter {{{{{}}}}} value", i + 1);
+                    match crate::reply::decode_value(param.value.take(), &what) {
+                        Ok(value) => param.value = value,
+                        Err(problem) => problems.push(problem),
+                    }
+                }
+                problems.extend(validate::parameters_for(&p, &isolation.input, &self.config));
+                for param in &mut p.parameters {
+                    param.valid_range = validate::canonical_range(&param.valid_range).to_owned();
+                }
+                (p, problems)
+            },
+        )
         .await
     }
 
@@ -196,11 +247,18 @@ impl Builder {
             "tools": tools,
             "granularity": granularity,
         });
-        self.run(phase, prompts::PLANNING, &data, |reply: PlanReply| {
-            let plan = reply.at(granularity);
-            let problems = validate::plan(&plan, parameters, &self.config);
-            (plan, problems)
-        })
+        let schema = &self.schemas.plan;
+        self.run(
+            phase,
+            prompts::PLANNING,
+            schema,
+            &data,
+            |reply: PlanReply| {
+                let plan = reply.at(granularity);
+                let problems = validate::plan(&plan, parameters, &self.config);
+                (plan, problems)
+            },
+        )
         .await
     }
 
@@ -252,11 +310,13 @@ impl Builder {
         Ok(())
     }
 
-    /// Ask B with the phase's `task`, through the shared re-ask loop ([`Asker`]).
+    /// Ask B with the phase's `task` and reply `schema` (D61), through the shared re-ask loop
+    /// ([`Asker`]).
     async fn run<R: DeserializeOwned, T>(
         &self,
         phase: Phase,
         task: &str,
+        schema: &JsonSchema,
         data: &Value,
         check: impl Fn(R) -> (T, Vec<String>),
     ) -> Result<T, PhaseError> {
@@ -266,9 +326,12 @@ impl Builder {
             &self.budget,
             Role::Builder,
             phase,
-        );
+        )
+        .structured(schema);
         let check = |reply| checked(check(reply));
-        asker.ask(prompts::system(task), data, check).await
+        asker
+            .ask(prompts::structured_system(task), data, check)
+            .await
     }
 }
 
@@ -288,6 +351,7 @@ pub(crate) struct Asker<'a> {
     role: Role,
     phase: Phase,
     free: Option<&'static str>,
+    schema: Option<&'a JsonSchema>,
 }
 
 impl<'a> Asker<'a> {
@@ -305,7 +369,17 @@ impl<'a> Asker<'a> {
             role,
             phase,
             free: None,
+            schema: None,
         }
+    }
+
+    /// The same, for a structured call (D61): every request carries `schema` (re-asks too, so
+    /// the prompt cache survives), and every reply passes the structural check first
+    /// ([`structural`]); a reply that fails it ends the call with [`PhaseError::Schema`], no
+    /// re-ask (D61 f 2). Only problems of the host's own rules are re-asked (D61 f 3).
+    pub(crate) fn structured(mut self, schema: &'a JsonSchema) -> Self {
+        self.schema = Some(schema);
+        self
     }
 
     /// The same, with the top-level field `key` of every reply exempt from the positional
@@ -336,9 +410,14 @@ impl<'a> Asker<'a> {
         let mut attempts = 0;
         loop {
             attempts += 1;
-            let req = role
-                .request(system.clone(), messages.clone())
-                .map_err(|source| PhaseError::Request { phase, source })?;
+            let (sys, msgs) = (system.clone(), messages.clone());
+            let req = match self.schema {
+                Some(schema) => {
+                    structured_request(self.client, self.role, phase, sys, msgs, schema)?
+                }
+                None => (role.request(sys, msgs))
+                    .map_err(|source| PhaseError::Request { phase, source })?,
+            };
             let reservation = (self.budget.reserve(self.role, &req))
                 .map_err(|source| PhaseError::CostCap { phase, source })?;
             let resp = self.client.complete(self.role, req).await;
@@ -353,7 +432,19 @@ impl<'a> Asker<'a> {
                 let len = text.len();
                 return Err(PhaseError::ReplyTooLarge { phase, len, cap });
             }
-            let problems = match parse_artifact::<R>(&text, self.free).map(&check) {
+            let parsed = match self.schema {
+                Some(schema) => {
+                    let value = structural(&resp, schema)
+                        .map_err(|problem| PhaseError::Schema { phase, problem })?;
+                    // The value matched the schema, which mirrors `R`; a mismatch would be a
+                    // host bug, still refused as structural.
+                    let problem = "the reply does not fit the host's artifact type".to_owned();
+                    let parsed = serde_json::from_value::<R>(value);
+                    Ok(parsed.map_err(|_| PhaseError::Schema { phase, problem })?)
+                }
+                None => parse_artifact::<R>(&text, self.free),
+            };
+            let problems = match parsed.map(&check) {
                 Ok(Ok(artifact)) => return Ok(artifact),
                 Ok(Err(problems)) => problems,
                 Err(problem) => vec![problem],
@@ -384,6 +475,29 @@ impl<'a> Asker<'a> {
             });
         }
     }
+}
+
+/// `role`'s structured request (D61 a, c): a model or D17 fallback outside the supported set is
+/// [`PhaseError::StructuredUnsupported`], which does not echo the model string (it could hold
+/// a misplaced secret, B10); any other refusal is [`PhaseError::Request`], as for an
+/// unstructured request. Nothing is reserved or sent.
+pub(crate) fn structured_request(
+    client: &LlmClient,
+    role: Role,
+    phase: Phase,
+    system: Vec<SystemBlock>,
+    messages: Vec<Message>,
+    schema: &JsonSchema,
+) -> Result<arc_llm::wire::MessagesRequest, PhaseError> {
+    let config = client.roles().get(role);
+    config
+        .structured_request(system, messages, schema)
+        .map_err(|source| match source {
+            LlmConfigError::StructuredOutputUnsupported { .. } => {
+                PhaseError::StructuredUnsupported { phase, role }
+            }
+            source => PhaseError::Request { phase, source },
+        })
 }
 
 /// A text input: within `cap` as sent (escaped, [`prompts::sent_text_len`], D52 g) and not
@@ -527,9 +641,9 @@ pub(crate) fn parse_artifact<R: DeserializeOwned>(
 
 /// The extracted JSON value of a reply, and the first member name repeated in one of its
 /// objects (document order), if any (D57 b).
-struct Unique {
-    value: Value,
-    duplicate: Option<String>,
+pub(crate) struct Unique {
+    pub(crate) value: Value,
+    pub(crate) duplicate: Option<String>,
 }
 
 /// D37's extraction rules; the value is parsed as a [`Unique`], so a duplicate is noted but
