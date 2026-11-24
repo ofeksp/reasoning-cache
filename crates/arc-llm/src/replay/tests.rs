@@ -1570,3 +1570,57 @@ fn rebuilt_view_per_level() {
     let body = split_in_two_text_blocks(&format!(r#"{{"k":[{one},{two}]}}"#));
     assert_split_refused("by level", &body, &split_key());
 }
+
+// M5/03 (D61): structured outputs.
+use crate::SchemaValue;
+
+/// A format changes the key, and so do a different schema and the same properties in another
+/// order (the order reaches the canonical key through `required`, which the schema check
+/// binds to property order). A request without a format keeps its key: the committed S
+/// fixture's file name is still its key, and it still replays.
+#[test]
+fn key_depends_on_format() {
+    let cfg = RoleConfig::default_for(Role::Judge);
+    let msgs = || vec![Message::user("judge")];
+    let pass = || ("pass", SchemaValue::boolean());
+    let critiques = || ("critiques", SchemaValue::array(SchemaValue::string()));
+    let structured = |schema: SchemaValue| cfg.structured_request(vec![], msgs(), &schema).unwrap();
+    let plain = cfg.request(vec![], msgs()).unwrap();
+    let a = structured(SchemaValue::object([pass(), critiques()]));
+    let other = structured(SchemaValue::object([pass()]));
+    let reordered = structured(SchemaValue::object([critiques(), pass()]));
+    let keys: Vec<String> = [&plain, &a, &other, &reordered]
+        .iter()
+        .map(|r| request_key(r).unwrap())
+        .collect();
+    let distinct: BTreeSet<_> = keys.iter().collect();
+    assert_eq!(distinct.len(), 4, "{keys:?}");
+    // Building the same schema again gives the same key.
+    let again = structured(SchemaValue::object([pass(), critiques()]));
+    assert_eq!(request_key(&again).unwrap(), keys[1]);
+
+    // A recorded structured fixture replays for its own request, and the reordered request
+    // misses it.
+    let dir = crate::test_util::private_tempdir();
+    write_fixture(dir.path(), &keys[1], &fixture(&a, 200, ok_body("{}")));
+    let replay = ReplayTransport::new(dir.path());
+    assert_eq!(block_on(replay.send(&a)).unwrap().body, ok_body("{}"));
+    assert!(matches!(
+        block_on(replay.send(&reordered)),
+        Err(TransportError::ReplayMiss { .. })
+    ));
+
+    // Unformatted keys are unchanged: the committed fixture is found under its file name.
+    let s = RoleConfig::default_for(Role::Source)
+        .request(
+            vec![SystemBlock::text("You are a careful problem solver.")],
+            vec![Message::user("What is 17 * 23? End with 'Answer: <n>'.")],
+        )
+        .unwrap();
+    assert_eq!(
+        request_key(&s).unwrap(),
+        "666781037d84916d99620daa06d72c3690b94253cea493a7a65c6c35feb09daa"
+    );
+    assert!(block_on(ReplayTransport::new(FIXTURES).send(&s)).is_ok());
+    assert_eq!(request_key(&t_request("hi")).unwrap(), GOLDEN_KEY);
+}

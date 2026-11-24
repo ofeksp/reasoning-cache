@@ -705,3 +705,85 @@ fn cache_creation_unknown_members_are_skipped_unbuffered() {
         assert!(usage_from_body(&body).is_some(), "{odd}");
     }
 }
+
+// M5/03 (D61): structured outputs.
+use crate::SchemaValue;
+
+/// J's verdict schema (D61 e), built in the order the model should write it.
+fn verdict_schema() -> SchemaValue {
+    SchemaValue::object([
+        ("pass", SchemaValue::boolean()),
+        ("critiques", SchemaValue::array(SchemaValue::string())),
+    ])
+}
+
+/// The format serialises inside `output_config` after `effort`, and the schema keeps the
+/// order it was built in (`pass` before `critiques`, `type` before `properties`), although
+/// `serde_json` sorts the keys of a `Value` (D6).
+#[test]
+fn format_serialises_in_built_order() {
+    let req = RoleConfig::default_for(Role::Judge)
+        .structured_request(vec![], vec![Message::user("judge")], &verdict_schema())
+        .unwrap();
+    let golden = concat!(
+        r#"{"model":"claude-opus-5-5","max_tokens":16000,"#,
+        r#""messages":[{"role":"user","content":[{"type":"text","text":"judge"}]}],"#,
+        r#""thinking":{"type":"adaptive","display":"omitted"},"#,
+        r#""output_config":{"effort":"high","format":{"type":"json_schema","schema":"#,
+        r#"{"type":"object","properties":{"pass":{"type":"boolean"},"#,
+        r#""critiques":{"type":"array","items":{"type":"string"}}},"#,
+        r#""required":["pass","critiques"],"additionalProperties":false}}}}"#,
+    );
+    assert_eq!(serde_json::to_string(&req).unwrap(), golden);
+    // The same request built by hand from the checked schema is equal.
+    let schema = JsonSchema::new(verdict_schema()).unwrap();
+    let mut by_hand = RoleConfig::default_for(Role::Judge)
+        .request(vec![], vec![Message::user("judge")])
+        .unwrap();
+    by_hand.output_config = Some(OutputConfig {
+        effort: Effort::High,
+        format: Some(OutputFormat::JsonSchema { schema }),
+    });
+    assert_eq!(by_hand, req);
+    // Another build order is another byte string.
+    let reversed = SchemaValue::object([
+        ("critiques", SchemaValue::array(SchemaValue::string())),
+        ("pass", SchemaValue::boolean()),
+    ]);
+    let other = RoleConfig::default_for(Role::Judge)
+        .structured_request(vec![], vec![Message::user("judge")], &reversed)
+        .unwrap();
+    let text = serde_json::to_string(&other).unwrap();
+    assert!(
+        text.contains(r#""properties":{"critiques":"#) && text.contains(r#"["critiques","pass"]"#),
+        "{text}"
+    );
+}
+
+/// A request without a format serialises byte for byte as before the slice. The request is
+/// the one the committed S fixture `tests/fixtures/replay/666781….json` holds: golden bytes
+/// in struct order, and equal to the stored JSON.
+#[test]
+fn no_format_is_byte_identical() {
+    let req = RoleConfig::default_for(Role::Source)
+        .request(
+            vec![SystemBlock::text("You are a careful problem solver.")],
+            vec![Message::user("What is 17 * 23? End with 'Answer: <n>'.")],
+        )
+        .unwrap();
+    assert_eq!(req.format(), None);
+    let golden = concat!(
+        r#"{"model":"claude-opus-5-5","max_tokens":16000,"#,
+        r#""messages":[{"role":"user","content":[{"type":"text","#,
+        r#""text":"What is 17 * 23? End with 'Answer: <n>'."}]}],"#,
+        r#""system":[{"type":"text","text":"You are a careful problem solver."}],"#,
+        r#""thinking":{"type":"adaptive","display":"omitted"},"#,
+        r#""output_config":{"effort":"high"}}"#,
+    );
+    assert_eq!(serde_json::to_string(&req).unwrap(), golden);
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/replay/666781037d84916d99620daa06d72c3690b94253cea493a7a65c6c35feb09daa.json"
+    ))
+    .unwrap();
+    assert_eq!(serde_json::to_value(&req).unwrap(), fixture["request"]);
+}

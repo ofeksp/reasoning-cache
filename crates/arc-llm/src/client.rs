@@ -39,7 +39,7 @@ use secrecy::{ExposeSecret, SecretString};
 
 use crate::Role;
 use crate::budget::{BudgetError, BudgetGuard, RunReport};
-use crate::config::{ConfigError, RoleConfigs};
+use crate::config::{ConfigError, RoleConfigs, check_structured_models};
 use crate::fake::FakeTransport;
 use crate::http::{API_KEY_ENV, BASE_URL_ENV, HttpTransport, TIMEOUT_ENV};
 use crate::pricing::CallCost;
@@ -594,6 +594,11 @@ impl LlmClient {
     /// opaque-block allowance ([`BudgetError::MaxTokensAboveAllowance`]); neither stops the
     /// run. Free clients send both.
     ///
+    /// **Structured requests** (D61 c): a request with `output_config.format` whose model or
+    /// any fallback model is not in [`crate::config::STRUCTURED_OUTPUT_MODELS`] is refused
+    /// with [`ConfigError::StructuredOutputUnsupported`] before reserving or sending, on
+    /// every client (paid, replay, fake); it does not stop the run.
+    ///
     /// **Stop latch** (process-wide per run id, D34, D48): a guard error that makes spend
     /// untrustworthy ([`stops_run`], at reserve, settle or release; latched by the guard
     /// task itself, so it holds even if this future is dropped), a failed guard task, or
@@ -647,6 +652,9 @@ impl LlmClient {
         if let Some(reason) = self.latch.get() {
             return Err(LlmError::RunStopped { reason });
         }
+        // A structured request whose model or fallback does not support structured outputs
+        // is refused before any reservation or send (D61 c), however it was built.
+        check_structured_models(&req)?;
         let (transport, guard) = match &self.mode {
             Mode::Paid {
                 transport, guard, ..

@@ -10,6 +10,7 @@ use std::num::NonZeroU32;
 
 use serde_json::{Map, Value};
 
+use crate::schema::JsonSchema;
 use crate::transport::{RawReply, TransportError};
 
 /// Request body for `POST /v1/messages`. Every optional field is omitted when `None`.
@@ -38,6 +39,13 @@ pub struct MessagesRequest {
     pub fallbacks: Option<Vec<FallbackEntry>>,
 }
 
+impl MessagesRequest {
+    /// The structured-output format this request carries, if any (D61 a).
+    pub fn format(&self) -> Option<&OutputFormat> {
+        self.output_config.as_ref()?.format.as_ref()
+    }
+}
+
 /// Thinking configuration. A one-variant enum so `{"type":"disabled"}` and
 /// `budget_tokens` cannot be expressed (§3.4, D9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -61,10 +69,38 @@ pub enum ThinkingDisplay {
 }
 
 /// `output_config` object.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OutputConfig {
     /// Reasoning effort; replaces the paper's thinking budget (§3.4, D9).
     pub effort: Effort,
+    /// Structured-output format (D61 a). `None` is omitted, so a request without a format
+    /// serialises byte for byte as before M5/03. Build it with
+    /// [`crate::RoleConfig::structured_request`], which also checks the model (D61 c).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<OutputFormat>,
+}
+
+impl OutputConfig {
+    /// `{"effort": <effort>}`, no format.
+    pub const fn effort(effort: Effort) -> Self {
+        Self {
+            effort,
+            format: None,
+        }
+    }
+}
+
+/// `output_config.format`: `{"type":"json_schema","schema":{..}}` (GA structured outputs,
+/// no beta header; D61 a). The schema is a [`JsonSchema`], so it passed the subset check
+/// (D61 b) and keeps its property order on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum OutputFormat {
+    /// A JSON schema the reply's text must match.
+    JsonSchema {
+        /// The checked schema.
+        schema: JsonSchema,
+    },
 }
 
 /// Reasoning effort level (§3.4 via D9).
