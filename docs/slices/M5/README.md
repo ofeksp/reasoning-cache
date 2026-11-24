@@ -10,7 +10,8 @@ numbers and splits are provisional until their leads write the specs.
 | # | Slice | Crates | Depends on | Reviewers |
 |---|---|---|---|---|
 | 01 | [Real embedder: EmbeddingGemma v1 on candle](01-real-embedder.md) (D33, D59) | `arc-embed`, `scripts/fetch-model.sh`, `config/` | none (parallel with the M4 cleanup) | tests, rust, security, spec, codex |
-| 02 | Container build environment (D60) (Q5, M4 entry conditions 2/5, triage C4, C6, D52 i(3)) | `arc-host`, `arc-build`, Containerfile, `scripts/` | M4/15b | security, rust, tests, spec, codex |
+| 02 | [Container build environment](02-container.md) (02a, D60; Q5, D40 a/e/f, D55 f/g, D58 b) | `arc-host`, `arc-cli`, `container/`, `scripts/` | M4/15b | security, rust, tests, spec, codex |
+| 02b | Build staging and cancellation (triage C4, C6, D52 i(3); outline in 02's spec) | `arc-host`, `arc-build` | 02a; sequenced with 03 in `arc-build` | per its spec |
 | 02c | Compile watchdog around `CacheModule::compile` (deadline + RSS cap, fail closed, no `unsafe`; D55 e, manager decision 2026-11-24). Live builds stay refused until it merges | `arc-host`, `arc-build` | 02 | security, rust, tests, spec |
 | 03 | Schema-enforced replies (`output_config.format`; amends D37; D61) | `arc-llm` (03a), then `arc-build` call sites (03b) | M4/15b | spec, rust, tests, security, codex |
 | 04 | `live-lite` gate (Haiku, about $0.25 per run, user-started only) | `arc-llm`, `scripts/` | schema-enforced replies | per its spec |

@@ -51,6 +51,19 @@ pub fn run(args: Vec<OsString>, env: &Env) -> ExitCode {
     match command {
         Command::Help => say(USAGE),
         Command::BuildHelp => say(BUILD_HELP),
+        Command::ContainerContext(dir) => match arc_host::container::write_context(&dir) {
+            Ok(label) => say(&format!(
+                "image {}\nlabel {label}\n",
+                arc_host::container::IMAGE
+            )),
+            Err(e) => {
+                note(&format!(
+                    "arc container-context: {}",
+                    display_safe(&e.to_string())
+                ));
+                return ExitCode::from(1);
+            }
+        },
         Command::Roles => {
             if let Err(e) = env.check() {
                 note(&format!("arc: {e}"));

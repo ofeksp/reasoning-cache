@@ -13,9 +13,13 @@ usage:
   arc                 print the model role table
   arc build --query FILE --transcript FILE --golden FILE [--store DIR] [--replay DIR] [--primitives]
   arc build --help    explain the build options
+  arc container-context DIR
+                      write the container build image's context into DIR (a new directory)
+                      and print its inputs label (used by scripts/container-image)
 
-A build without --replay is paid and compiles model-written Rust on this machine: it needs
-ARC_ALLOW_HOST_BUILD=1, ARC_LIVE=1, ANTHROPIC_API_KEY and ARC_BUDGET_USD.
+A build without --replay is paid and compiles model-written Rust in a container: it needs a
+container runtime (docker or podman; macOS: colima) with the image from scripts/container-image,
+and ARC_LIVE=1, ANTHROPIC_API_KEY and ARC_BUDGET_USD. Live builds stay refused until D55 (e).
 ";
 
 /// `arc build --help` (D53).
@@ -36,9 +40,17 @@ usage: arc build --query FILE --transcript FILE --golden FILE [--store DIR] [--r
                      client, metered by the build's cost cap (off: they get `unsupported`)
 
 Without --replay the build is paid: it needs ARC_LIVE=1, ANTHROPIC_API_KEY and ARC_BUDGET_USD
-(the budget guard), and the build's own cost cap applies on top. It also compiles model-written
-Rust on this machine, without the container build environment (M5), so it needs
-ARC_ALLOW_HOST_BUILD=1 to accept that (0 or unset refuses; a --replay build ignores it).
+(the budget guard), and the build's own cost cap applies on top. It compiles model-written Rust
+in a fresh container (D60), so it also needs a local container runtime and the build image:
+  Linux: docker or podman (rootless podman needs delegated memory, pids and cpu cgroups)
+  macOS: colima with enough memory (`colima start --memory 8`) and the docker CLI, or
+         Docker Desktop
+  then:  scripts/container-image   (builds and labels the image; the only step online)
+docker is searched for, then podman, in /usr/local/bin, /opt/homebrew/bin, /usr/bin, /bin and
+/opt/local/bin; ARC_CONTAINER_RUNTIME=/absolute/path picks another. Every check runs before
+anything is sent. Until the host's compile of a built component is bounded (D55 e), a live
+build is refused after these checks pass. A --replay build compiles on the host as before and
+needs no container runtime.
 
 Embeddings: until M5 a fake embedder is used, so B's reuse search ranks the library by noise,
 and the loader re-embeds every description when the cache is loaded.
@@ -55,6 +67,8 @@ pub(crate) enum Command {
     BuildHelp,
     /// `arc build …`.
     Build(BuildArgs),
+    /// `arc container-context DIR` (D60).
+    ContainerContext(PathBuf),
 }
 
 /// The arguments of `arc build` (D53 a).
@@ -131,6 +145,19 @@ pub(crate) fn parse(args: Vec<OsString>) -> Result<Command, UsageError> {
         None => Ok(Command::Roles),
         Some(Arg::Long("help") | Arg::Short('h')) => Ok(Command::Help),
         Some(Arg::Value(v)) if v == "build" => parse_build(&mut p),
+        Some(Arg::Value(v)) if v == "container-context" => {
+            let dir = match p.next().map_err(lex)? {
+                Some(Arg::Value(dir)) => dir
+                    .into_string()
+                    .map_err(|v| usage(format!("DIR is not valid UTF-8: {}", safe_os(&v))))?,
+                Some(other) => return Err(unexpected(&other)),
+                None => return Err(usage("missing container-context DIR".to_owned())),
+            };
+            match p.next().map_err(lex)? {
+                None => Ok(Command::ContainerContext(PathBuf::from(dir))),
+                Some(other) => Err(unexpected(&other)),
+            }
+        }
         Some(Arg::Value(v)) => Err(usage(format!("unknown subcommand {}", safe_os(&v)))),
         Some(arg) => Err(unexpected(&arg)),
     }

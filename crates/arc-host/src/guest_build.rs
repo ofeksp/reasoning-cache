@@ -479,22 +479,27 @@ pub(crate) fn redacted_tail(log: &[u8], mut dirs: Vec<(PathBuf, &str)>, cap: usi
 }
 
 /// Reads `r` to the end on a thread, keeping only the last `cap` bytes.
-fn read_tail(mut r: impl Read + Send + 'static, cap: usize) -> JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut kept = Vec::new();
-        let mut buf = [0u8; 8192];
-        while let Ok(n) = r.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            kept.extend_from_slice(&buf[..n]);
-            if kept.len() > cap.saturating_mul(2) {
-                kept.drain(..kept.len() - cap);
-            }
+pub(crate) fn read_tail(r: impl Read + Send + 'static, cap: usize) -> JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || drain_tail(r, cap, &mut 0))
+}
+
+/// Reads `r` to the end keeping only the last `cap` bytes; never holds more than `2 * cap`
+/// plus one read (the largest held is recorded in `peak`).
+pub(crate) fn drain_tail(mut r: impl Read, cap: usize, peak: &mut usize) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut buf = [0u8; 8192];
+    while let Ok(n) = r.read(&mut buf) {
+        if n == 0 {
+            break;
         }
-        let start = kept.len().saturating_sub(cap);
-        kept.split_off(start)
-    })
+        kept.extend_from_slice(&buf[..n]);
+        *peak = (*peak).max(kept.len());
+        if kept.len() > cap.saturating_mul(2) {
+            kept.drain(..kept.len() - cap);
+        }
+    }
+    let start = kept.len().saturating_sub(cap);
+    kept.split_off(start)
 }
 
 /// Kills cargo and everything it started. Returns whether the process group was killed; if

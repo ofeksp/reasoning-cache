@@ -54,6 +54,7 @@ use arc_embed::{OverCap, read_capped};
 use sha2::{Digest as _, Sha256};
 
 use crate::ComponentDigest;
+use crate::container::ContainerBuild;
 use crate::error::RegistryProblem;
 use crate::guest_build::{cargo_command, finish, prepare, redaction_dirs, run_group};
 use crate::source_gate::SourceGate;
@@ -170,9 +171,31 @@ pub struct FunctionBuildConfig {
     pub(crate) cargo_config_root: PathBuf,
     /// The pinned toolchain, resolved when the config was created (D40).
     pub(crate) toolchain: Result<Toolchain, ToolchainError>,
+    /// Set: every build compiles in this container environment instead of the host cargo
+    /// (D60); the toolchain, work and target directories and registry are then unused.
+    pub(crate) container: Option<ContainerBuild>,
 }
 
 impl FunctionBuildConfig {
+    /// The limits of [`Self::new`] for a build in the container (D60), without resolving a
+    /// host toolchain (M5/02 A9): [`Self::toolchain`] is [`ToolchainError::NotUsed`]. Give it
+    /// the checked environment with [`Self::with_container`]; until then a build is refused.
+    pub fn for_container(cache_dir: &Path) -> Self {
+        Self::with_resolved(cache_dir, Err(ToolchainError::NotUsed))
+    }
+
+    /// This config building in `container` (D60).
+    #[must_use]
+    pub fn with_container(mut self, container: ContainerBuild) -> Self {
+        self.container = Some(container);
+        self
+    }
+
+    /// The container environment the builds run in, if any (D60).
+    pub fn container(&self) -> Option<&ContainerBuild> {
+        self.container.as_ref()
+    }
+
     /// The default for `cache_dir`: work directory `<cache_dir>/.build`, target root
     /// `<cache_dir>/.build/target` with a target per source, registry copied from
     /// `$CARGO_HOME` (else `$HOME/.cargo`), timeout 300 s, `RLIMIT_CPU` 240 s,
@@ -220,6 +243,7 @@ impl FunctionBuildConfig {
             max_target_bytes: 2 << 30,
             cargo_config_root: PathBuf::from("/"),
             toolchain,
+            container: None,
         }
     }
 }
@@ -479,6 +503,13 @@ pub(crate) fn build_component_with(
     builder: &dyn Builder,
 ) -> Result<BuiltComponent, HostError> {
     gate.check(source).map_err(HostError::SourceRejected)?;
+    if let Some(container) = &config.container {
+        // D60: only the compiler moves; the cache directory is checked before the run and
+        // the reply is published as a host build's output is.
+        let (cache_handle, _) = open_private_dir(cache_dir)?;
+        let bytes = container.build(source, gate.max_source_bytes(), config)?;
+        return publish(&cache_handle, cache_dir, source, bytes);
+    }
     if let Some(found) = ambient_cargo_config(&config.cargo_config_root) {
         return Err(HostError::AmbientCargoConfig(found));
     }
@@ -537,8 +568,19 @@ pub(crate) fn build_component_with(
         bytes
     };
 
+    publish(&cache_handle, cache_dir, source, bytes)
+}
+
+/// Writes `bytes` `0600` to `<cache_dir>/<sha256 of source>.wasm` through `cache_handle`
+/// (temp file and rename, [`write_at`]) and returns them with their digest.
+fn publish(
+    cache_handle: &OwnedFd,
+    cache_dir: &Path,
+    source: &str,
+    bytes: Vec<u8>,
+) -> Result<BuiltComponent, HostError> {
     let name = component_file_name(source);
-    write_at(&cache_handle, cache_dir, &name, &bytes, &NEXT_TEMP)?;
+    write_at(cache_handle, cache_dir, &name, &bytes, &NEXT_TEMP)?;
     Ok(BuiltComponent {
         path: cache_dir.join(&name),
         digest: ComponentDigest(Sha256::digest(&bytes).into()),
@@ -738,7 +780,7 @@ fn private_dir(dir: &Path) -> Result<PathBuf, HostError> {
 /// Creates `dir` (`0700`, and missing parents `0700`) if missing, opens it without following a
 /// symlink and checks on that handle that it is a directory owned by this user, not group or
 /// world writable (D55). Returns the handle and the canonical path.
-fn open_private_dir(dir: &Path) -> Result<(OwnedFd, PathBuf), HostError> {
+pub(crate) fn open_private_dir(dir: &Path) -> Result<(OwnedFd, PathBuf), HostError> {
     use rustix::fs::{Mode, OFlags};
     use rustix::io::Errno;
     // Without trailing separators: `lstat("link/")` would resolve the symlink.
