@@ -378,10 +378,11 @@ fn a_live_build_without_the_host_opt_in_is_refused_first() {
     sandbox.assert_home_empty();
 }
 
-/// M4/16 C1: `--store` naming the per-user key's directory under the state base (here the
-/// sandbox's) is refused before the client, the key or the store exist.
+/// M4/16 C1 (amended in review round 1): `--store` naming the per-user key's directory under
+/// the state base (here the sandbox's) or an ancestor of it is refused once the key exists and
+/// before the build: nothing but the key (and its directories) is created, no lock file.
 #[test]
-fn a_store_holding_the_signing_key_is_refused_first() {
+fn a_store_holding_the_signing_key_is_refused_before_the_build() {
     let sandbox = Sandbox::new();
     let replay = sandbox.dir("replay");
     for store in [
@@ -404,7 +405,10 @@ fn a_store_holding_the_signing_key_is_refused_first() {
             ],
         );
         assert!(!text(&output.stderr).contains("building into"));
-        sandbox.assert_home_empty();
+        let key = sandbox.state_base().join("reasoning-cache/store.key");
+        let entries = sandbox.home_entries();
+        assert!(entries.iter().all(|e| key.starts_with(e)), "{entries:?}");
+        assert!(key.is_file());
     }
 }
 

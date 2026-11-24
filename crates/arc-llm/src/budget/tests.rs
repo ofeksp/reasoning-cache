@@ -1308,8 +1308,50 @@ impl std::io::Write for Failing {
     }
 }
 
-/// D1/D3: a notice that cannot be written is ignored, never a panic; a new ledger is still
-/// created through the same path.
+/// A writer that keeps what it is given, shared with the test.
+#[derive(Clone, Default)]
+struct Captured(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// D1/D3 (review round 1, Codex 5): creating a ledger with a notice writer that always fails
+/// succeeds and creates the file; no panic.
+#[test]
+fn creating_a_ledger_with_a_failing_notice_writer_succeeds() {
+    let dir = crate::test_util::private_tempdir();
+    let path = dir.path().join("sub/ledger.jsonl");
+    ledger::notice_sink::install(Box::new(Failing));
+    let opened = Ledger::exclusive(&path, Duration::from_secs(5));
+    ledger::notice_sink::remove();
+    assert!(opened.is_ok(), "{:?}", opened.err());
+    assert!(path.is_file());
+}
+
+/// D (review round 1, tests m4): creating a ledger writes exactly one escaped notice line;
+/// opening an existing one writes none.
+#[test]
+fn creating_a_ledger_writes_the_escaped_notice() {
+    let dir = crate::test_util::private_tempdir();
+    let path = dir.path().join("a\u{1b}b/ledger.jsonl");
+    let captured = Captured::default();
+    ledger::notice_sink::install(Box::new(captured.clone()));
+    drop(Ledger::exclusive(&path, Duration::from_secs(5)).unwrap());
+    drop(Ledger::exclusive(&path, Duration::from_secs(5)).unwrap());
+    ledger::notice_sink::remove();
+    let text = String::from_utf8(captured.0.borrow().clone()).unwrap();
+    let escaped = path.display().to_string().replace('\u{1b}', "\\u{1b}");
+    assert_eq!(text, format!("arc: created budget ledger {escaped}\n"));
+}
+
+/// D1/D3: `write_notice` itself ignores a writer that always fails.
 #[test]
 fn ledger_notice_ignores_a_failing_writer() {
     ledger::write_notice(&mut Failing, Path::new("/tmp/ledger.jsonl"));

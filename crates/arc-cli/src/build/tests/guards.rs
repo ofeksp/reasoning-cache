@@ -1,10 +1,11 @@
 //! Live-run guards (M4/16 B, C; D58 b, c): a live build needs `ARC_ALLOW_HOST_BUILD=1` before
 //! the client is built, and a store directory that is or contains the signing key's directory
 //! is refused. No test here builds a paid client or touches the real state directory, even
-//! with a guard broken: every `run` stops at a refusal before the client (the lookup records
-//! what it was asked), at the live gate's own refusal (no key, so no ledger) or at the
-//! [`LIVE_VARS`] tripwire. `run`'s use of the real state base is tested through the binary
-//! with a temporary `HOME` (`e2e_build_cli`).
+//! with a guard broken: every run goes through `run_with_key` with a key in a temp directory,
+//! and stops at a refusal before the client (the lookup records what it was asked), at the
+//! live gate's own refusal (no key, so no ledger), at the [`LIVE_VARS`] tripwire, or (replayed
+//! from an empty directory) at a replay miss. `run`'s use of the real state base is tested
+//! through the binary with a temporary `HOME` (`e2e_build_cli`).
 
 use super::*;
 
@@ -35,8 +36,19 @@ fn live_args(dir: &Path) -> BuildArgs {
     }
 }
 
-/// `run` over `vars`; returns the result and every variable name it looked up.
+/// `run` over `vars`, with the key in a temp directory; returns the result and every variable
+/// name it looked up.
 fn run_with(args: &BuildArgs, vars: &[(&str, &str)]) -> (Result<(), RunError>, Vec<String>) {
+    let keys = private_tempdir();
+    run_keyed(args, vars, &keys.path().join("reasoning-cache"))
+}
+
+/// [`run_with`] with the key (and its directory) at `key_dir`.
+fn run_keyed(
+    args: &BuildArgs,
+    vars: &[(&str, &str)],
+    key_dir: &Path,
+) -> (Result<(), RunError>, Vec<String>) {
     let asked = RefCell::new(Vec::new());
     let lookup = |k: &str| {
         asked.borrow_mut().push(k.to_owned());
@@ -44,7 +56,11 @@ fn run_with(args: &BuildArgs, vars: &[(&str, &str)]) -> (Result<(), RunError>, V
             .find(|(n, _)| *n == k)
             .map(|(_, v)| (*v).to_owned())
     };
-    let result = run(args, &lookup);
+    let key = || {
+        let key = StoreKey::at(&key_dir.join("store.key")).map_err(|e| e.to_string())?;
+        Ok((key, Some(key_dir.to_path_buf())))
+    };
+    let result = run_with_key(args, &lookup, &key);
     (result, asked.into_inner())
 }
 
@@ -151,18 +167,39 @@ fn b4_b5_the_host_build_gate_warns_live_and_ignores_replay() {
     assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
 }
 
-// ---- C: the store must not hold the signing key ---------------------------------------------
+/// B2 order (review round 1, tests m3): the inputs and the store path are checked before the
+/// host opt-in is read.
+#[test]
+fn inputs_and_store_path_are_checked_before_the_host_opt_in() {
+    let dir = private_tempdir();
+    let mut args = live_args(dir.path());
+    args.store = Some(dir.path().join("a\u{1f}b"));
+    let (result, asked) = run_with(&args, &[]);
+    let e = result.unwrap_err();
+    assert!(e.message.contains("control character"), "{}", e.message);
+    assert!(!asked.iter().any(|k| k == OPT_IN), "{asked:?}");
+    let mut args = live_args(dir.path());
+    args.query = dir.path().join("missing");
+    let (result, asked) = run_with(&args, &[]);
+    let e = result.unwrap_err();
+    assert!(e.message.contains("--query"), "{}", e.message);
+    assert!(!asked.iter().any(|k| k == OPT_IN), "{asked:?}");
+}
 
-/// `<dir>/st<U+202E>ate`: a state base whose name needs escaping.
-fn state_base_in(dir: &Path) -> PathBuf {
-    dir.join("st\u{202e}ate")
+// ---- C: the store must not hold the signing key (D58 c) -------------------------------------
+
+/// `<dir>/st<U+202E>ate/reasoning-cache`, created as `StoreKey::user` creates it.
+fn key_dir_in(dir: &Path) -> PathBuf {
+    let key_dir = dir.join("st\u{202e}ate").join("reasoning-cache");
+    std::fs::create_dir_all(&key_dir).unwrap();
+    key_dir
 }
 
 #[track_caller]
-fn assert_key_refusal(store: &Path, base: &Path) {
-    let e = check_store_path(store, Some(base)).unwrap_err();
+fn assert_key_refusal(store: &Path, key_dir: &Path) {
+    let e = check_store_holds_no_key(store, key_dir).unwrap_err();
     assert!(
-        e.contains("signing key") && e.contains("pass another --store DIR"),
+        e.contains("would contain the signing key") && e.contains("pass another --store DIR"),
         "{}: {e}",
         store.display()
     );
@@ -173,79 +210,144 @@ fn assert_key_refusal(store: &Path, base: &Path) {
     assert!(!e.contains('\u{202e}'), "{e:?}");
 }
 
-/// C1/C2: the key directory itself, an ancestor, through a symlinked store or a symlinked
-/// ancestor, with a trailing `/` or `.`, and a case variant (a false refusal on a
-/// case-sensitive filesystem is acceptable, a miss on a case-insensitive one is not), whether
-/// or not the key directory (or its base) exists yet.
+/// C1: the key directory, an ancestor, through a symlinked store or a symlinked ancestor,
+/// with a trailing `/` or `.`, and `..` in the key directory's own path (rust m1), all
+/// refused by identity.
 #[test]
 fn c1_a_store_that_is_or_contains_the_key_directory_is_refused() {
-    for (base_exists, key_exists) in [(true, true), (true, false), (false, false)] {
-        let dir = private_tempdir();
-        let base = state_base_in(dir.path());
-        let key_dir = base.join("reasoning-cache");
-        if key_exists {
-            std::fs::create_dir_all(&key_dir).unwrap();
-        } else if base_exists {
-            std::fs::create_dir_all(&base).unwrap();
+    let dir = private_tempdir();
+    let key_dir = key_dir_in(dir.path());
+    let base = key_dir.parent().unwrap().to_path_buf();
+    let links = dir.path().join("links");
+    std::fs::create_dir(&links).unwrap();
+    std::os::unix::fs::symlink(&key_dir, links.join("to-key")).unwrap();
+    std::os::unix::fs::symlink(&base, links.join("to-base")).unwrap();
+    std::os::unix::fs::symlink(dir.path(), links.join("to-dir")).unwrap();
+    let mut slash = key_dir.as_os_str().to_owned();
+    slash.push("/");
+    for store in [
+        key_dir.clone(),
+        PathBuf::from(slash),
+        key_dir.join("."),
+        base.clone(),
+        base.join("."),
+        dir.path().to_path_buf(),
+        PathBuf::from("/"),
+        links.join("to-key"),
+        links.join("to-base"),
+        links.join("to-base").join("reasoning-cache"),
+        links.join("to-dir").join("st\u{202e}ate"),
+    ] {
+        assert_key_refusal(&store, &key_dir);
+    }
+    let detour = dir.path().join("links/../st\u{202e}ate/reasoning-cache");
+    assert_key_refusal(&base, &detour);
+    assert_key_refusal(&key_dir, &detour);
+}
+
+/// C1 (security minor-2, Codex 1): a dangling symlink whose target has `..`, under a key base
+/// that does not exist before the run. Once `StoreKey::user` has created the key directory,
+/// the kernel resolves the store to it and the identity check refuses it.
+#[test]
+fn c1_a_symlink_with_a_parent_component_is_resolved_by_the_kernel() {
+    let dir = private_tempdir();
+    let d = dir.path();
+    std::fs::create_dir(d.join("share")).unwrap();
+    std::fs::create_dir(d.join("links")).unwrap();
+    std::os::unix::fs::symlink(d.join("share"), d.join("links/lnk")).unwrap();
+    std::os::unix::fs::symlink("lnk/../state", d.join("links/L")).unwrap();
+    let store = d.join("links/L/reasoning-cache");
+    assert!(!store.exists());
+    let key_dir = d.join("state/reasoning-cache");
+    std::fs::create_dir_all(&key_dir).unwrap();
+    assert_key_refusal(&store, &key_dir);
+    assert_key_refusal(&d.join("links/L"), &key_dir);
+}
+
+/// C1/C2 (tests m1, Codex 2): case, long-s and NFD aliases of key-directory components that
+/// did not exist before the run. Where the filesystem makes the alias the same directory
+/// (APFS), it is refused; where it does not, it is another directory and accepted.
+#[test]
+fn c1_case_and_unicode_aliases_are_refused_where_they_are_the_key_directory() {
+    let dir = private_tempdir();
+    let key_dir = dir.path().join("caf\u{e9}-state/reasoning-cache");
+    std::fs::create_dir_all(&key_dir).unwrap();
+    for alias in [
+        dir.path().join("caf\u{e9}-state/rea\u{17f}oning-cache"),
+        dir.path().join("caf\u{e9}-state/REASONING-CACHE"),
+        dir.path().join("cafe\u{301}-state/reasoning-cache"),
+        dir.path().join("CAFE\u{301}-STATE"),
+    ] {
+        if std::fs::metadata(&alias).is_ok() {
+            assert_key_refusal(&alias, &key_dir);
+        } else {
+            check_store_holds_no_key(&alias, &key_dir)
+                .unwrap_or_else(|e| panic!("{}: {e}", alias.display()));
         }
-        let links = dir.path().join("links");
-        std::fs::create_dir(&links).unwrap();
-        std::os::unix::fs::symlink(&key_dir, links.join("to-key")).unwrap();
-        std::os::unix::fs::symlink(&base, links.join("to-base")).unwrap();
-        std::os::unix::fs::symlink(dir.path(), links.join("to-dir")).unwrap();
-        let mut slash = key_dir.as_os_str().to_owned();
-        slash.push("/");
-        let mut base_slash = base.as_os_str().to_owned();
-        base_slash.push("/");
-        let stores = [
-            key_dir.clone(),
-            PathBuf::from(slash),
-            key_dir.join("."),
-            base.clone(),
-            PathBuf::from(base_slash),
-            base.join("."),
-            dir.path().to_path_buf(),
-            links.join("to-key"),
-            links.join("to-base").join("reasoning-cache"),
-            links.join("to-base"),
-            links
-                .join("to-dir")
-                .join("st\u{202e}ate")
-                .join("reasoning-cache"),
-            base.join("Reasoning-Cache"),
-            state_base_in(&links.join("to-dir")).join("REASONING-CACHE/."),
-        ];
-        for store in &stores {
-            assert_key_refusal(store, &base);
-        }
-        let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
-        assert_eq!(entries.len(), if base_exists { 2 } else { 1 });
     }
 }
 
-/// C2/C3: the default store, any other path inside the key directory or outside it is
-/// accepted; without a state base the check is skipped.
+/// C2: the default store, any other path inside the key directory or beside it, and a store
+/// that does not exist yet are accepted.
 #[test]
 fn c2_stores_beside_or_inside_the_key_directory_are_accepted() {
-    for key_exists in [true, false] {
-        let dir = private_tempdir();
-        let base = state_base_in(dir.path());
-        let key_dir = base.join("reasoning-cache");
-        if key_exists {
-            std::fs::create_dir_all(&key_dir).unwrap();
-        }
-        for store in [
-            default_store_dir(&base, QUERY),
-            key_dir.join("caches"),
-            key_dir.join("other/store"),
-            base.join("reasoning-cache-2"),
-            base.join("other"),
-            dir.path().join("elsewhere"),
-        ] {
-            check_store_path(&store, Some(&base))
-                .unwrap_or_else(|e| panic!("{}: {e}", store.display()));
-        }
-        check_store_path(&key_dir, None).unwrap();
-        check_store_path(&base, None).unwrap();
+    let dir = private_tempdir();
+    let key_dir = key_dir_in(dir.path());
+    let base = key_dir.parent().unwrap().to_path_buf();
+    let caches = key_dir.join("caches");
+    std::fs::create_dir_all(caches.join("existing")).unwrap();
+    std::fs::create_dir_all(base.join("sibling")).unwrap();
+    for store in [
+        default_store_dir(&base, QUERY),
+        caches.join("existing"),
+        caches.clone(),
+        key_dir.join("other/store"),
+        base.join("sibling"),
+        base.join("reasoning-cache-2"),
+        dir.path().join("elsewhere"),
+    ] {
+        check_store_holds_no_key(&store, &key_dir)
+            .unwrap_or_else(|e| panic!("{}: {e}", store.display()));
+    }
+}
+
+/// C1: an error other than "not found" while looking at the store or the key directory is a
+/// refusal, never an acceptance.
+#[test]
+fn c1_a_store_that_cannot_be_checked_is_refused() {
+    let dir = private_tempdir();
+    let key_dir = key_dir_in(dir.path());
+    let file = dir.path().join("file");
+    std::fs::write(&file, "x").unwrap();
+    let e = check_store_holds_no_key(&file.join("store"), &key_dir).unwrap_err();
+    assert!(e.contains("cannot check"), "{e}");
+    let e = check_store_holds_no_key(dir.path(), &dir.path().join("missing")).unwrap_err();
+    assert!(e.contains("cannot find the signing key's directory"), "{e}");
+}
+
+/// C1 through `run`: a replayed build into the key directory or an ancestor is refused after
+/// the key exists and before the build: no lock file and no manifest (the replay directory is
+/// empty, so a build that started would fail with a replay miss instead).
+#[test]
+fn c1_run_refuses_a_store_holding_the_key_before_the_build() {
+    let dir = private_tempdir();
+    let replay = dir.path().join("replay");
+    std::fs::create_dir(&replay).unwrap();
+    let keys = dir.path().join("keys");
+    let key_dir = keys.join("reasoning-cache");
+    for store in [key_dir.clone(), keys.clone()] {
+        let mut args = live_args(dir.path());
+        args.replay = Some(replay.clone());
+        args.store = Some(store.clone());
+        let (result, _) = run_keyed(&args, &[], &key_dir);
+        let e = result.unwrap_err();
+        assert!(
+            e.message.contains("would contain the signing key"),
+            "{}",
+            e.message
+        );
+        assert!(key_dir.join("store.key").is_file());
+        assert!(!store.join(arc_build::LOCK_FILE).exists());
+        assert!(!store.join(MANIFEST_FILE).exists());
     }
 }

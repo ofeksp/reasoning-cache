@@ -1,8 +1,10 @@
 //! `arc build` (D53): input files, the store path check, the host-build opt-in of a live build
 //! (D58 b), then the client (the live gate refuses here), the toolchain check, then the store
-//! key, then [`build_cache`] (paper §2.2.1, via the 06a driver, D46). So an argument, input,
-//! environment, store-path, opt-in, client or toolchain error leaves no store directory and no
-//! key file behind, and nothing is sent.
+//! key, the store-vs-key-directory check (D58 c), then [`build_cache`] (paper §2.2.1, via the
+//! 06a driver, D46). So an argument, input, environment, store-path, opt-in, client or
+//! toolchain error leaves no store directory and no key file behind, and nothing is sent; a
+//! store holding the key directory is refused after the key exists but before anything is
+//! sent or created.
 //!
 //! The only paid path is [`LlmClient::live_from_env`] (the M2 guard, D48) passed into
 //! [`build_cache`], whose D43 cap applies on top; `--replay` builds [`LlmClient::replay`] and
@@ -11,7 +13,6 @@
 //! drops the build future, so the driver's cleanup and the guest build's limits still run; a
 //! second one exits at once (exit 130 either way).
 
-use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -83,13 +84,7 @@ pub(crate) fn default_store_dir(base: &Path, query: &str) -> PathBuf {
 /// (symlinks resolved): the guest build passes the canonical path to the compiler inside
 /// `CARGO_ENCODED_RUSTFLAGS`, where U+001F separates arguments. A `..` component is refused,
 /// since nothing after a missing component is resolved here.
-///
-/// The store must also not be the per-user signing key's directory (`<key_base>/reasoning-cache`,
-/// as `StoreKey::user` and the D18 ledger use) or an ancestor of it (D58 c): compared after
-/// canonicalizing both, by file identity where they exist and case-insensitively past that, so
-/// a case variant may be refused falsely but never missed. `key_base` `None` (no state
-/// directory) skips this check; the key step then fails as before.
-pub(crate) fn check_store_path(store: &Path, key_base: Option<&Path>) -> Result<(), String> {
+pub(crate) fn check_store_path(store: &Path) -> Result<(), String> {
     if store.components().any(|c| c == Component::ParentDir) {
         return Err(format!(
             "store directory {}: the path has a `..` component; pass another --store DIR",
@@ -103,54 +98,64 @@ pub(crate) fn check_store_path(store: &Path, key_base: Option<&Path>) -> Result<
     if canonical != absolute {
         check_path_text(&canonical, " (resolved)")?;
     }
-    if let Some(base) = key_base
-        && holds_key_dir(&absolute, &base.join("reasoning-cache"))
-    {
-        return Err(format!(
-            "store directory {}: it is or contains the directory of the per-user signing key, so \
-             the store would contain the signing key; pass another --store DIR",
-            safe_path(store)
-        ));
-    }
     Ok(())
 }
 
-/// Whether the store directory `store` (absolute) is `key_dir` or one of its ancestors. The
-/// existing part of each is canonicalized; where the store's existing part is the same file
-/// (device and inode) as `key_dir` or one of its existing ancestors, the store's missing
-/// components must match `key_dir`'s next ones, compared ignoring case (a false refusal is
-/// acceptable, a miss is not, D58 c). Existing components are compared by identity, so case,
-/// Unicode normalization and firmlinks cannot hide them.
-fn holds_key_dir(store: &Path, key_dir: &Path) -> bool {
+/// The store must not be the per-user signing key's directory or an ancestor of it (D58 c):
+/// checked once `key_dir` exists (after `StoreKey::user`, before the build), by directory
+/// identity. A store path that exists (symlinks followed) and is the same directory (device
+/// and inode) as the canonical `key_dir` or one of its ancestors is refused; one that does not
+/// exist is accepted (the driver creates it fresh, so it cannot contain the existing key
+/// directory); any other error looking at either is a refusal (fail closed). Comparing
+/// identities, not path text, covers symlinks, `..`, case and Unicode-normalization aliases.
+pub(crate) fn check_store_holds_no_key(store: &Path, key_dir: &Path) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt as _;
-    let Ok(key_dir) = std::path::absolute(key_dir) else {
-        return false;
+    let refuse = |why: String| {
+        Err(format!(
+            "store directory {}: {why}; pass another --store DIR",
+            safe_path(store)
+        ))
     };
-    let (store_existing, store_rest) = split_existing(store);
-    let Ok(store_meta) = store_existing.metadata() else {
-        return false;
+    let store_meta = match std::fs::metadata(store) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return refuse(format!(
+                "cannot check that it does not hold the signing key: {}",
+                safe(&e)
+            ));
+        }
     };
-    let key_dir = canonical_prefix(&key_dir);
-    let key_parts: Vec<&OsStr> = key_dir.iter().collect();
-    (1..=key_parts.len()).any(|n| {
-        let ancestor: PathBuf = key_parts[..n].iter().collect();
-        let same = ancestor
-            .metadata()
-            .is_ok_and(|m| (m.dev(), m.ino()) == (store_meta.dev(), store_meta.ino()));
-        same && store_rest.len() <= key_parts.len() - n
-            && store_rest
-                .iter()
-                .zip(&key_parts[n..])
-                .all(|(a, b)| loose_eq(a, b))
-    })
-}
-
-/// Path components equal ignoring case (ASCII case, or Unicode lowercase for other text; D58 c).
-fn loose_eq(a: &OsStr, b: &OsStr) -> bool {
-    match (a.to_str(), b.to_str()) {
-        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase(),
-        _ => a == b,
+    let key_dir = match key_dir.canonicalize() {
+        Ok(dir) => dir,
+        Err(e) => {
+            return refuse(format!(
+                "cannot find the signing key's directory {}: {}",
+                safe_path(key_dir),
+                safe(&e)
+            ));
+        }
+    };
+    let id = (store_meta.dev(), store_meta.ino());
+    for ancestor in key_dir.ancestors() {
+        match ancestor.metadata() {
+            Ok(meta) if (meta.dev(), meta.ino()) == id => {
+                return refuse(
+                    "it is or contains the directory of the per-user signing key, so the store \
+                     would contain the signing key"
+                        .to_owned(),
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                return refuse(format!(
+                    "cannot check that it does not hold the signing key: {}",
+                    safe(&e)
+                ));
+            }
+        }
     }
+    Ok(())
 }
 
 fn check_path_text(path: &Path, what: &str) -> Result<(), String> {
@@ -172,48 +177,21 @@ fn check_path_text(path: &Path, what: &str) -> Result<(), String> {
 /// canonicalized and joined with the rest (the store directory is created later; the path has
 /// no `..`, see [`check_store_path`]).
 fn canonical_prefix(absolute: &Path) -> PathBuf {
-    let (mut canonical, rest) = split_existing(absolute);
-    canonical.extend(rest);
-    canonical
-}
-
-/// `absolute`'s nearest existing ancestor (or itself), canonicalized, and the components
-/// after it; `(absolute, [])` if nothing can be canonicalized. A dangling symlink on the way
-/// is followed (its target joined to its canonical directory, `..` taken lexically), at most
-/// 40 times, so a store or key directory behind one is compared where it would be created.
-fn split_existing(absolute: &Path) -> (PathBuf, Vec<OsString>) {
-    let mut path = absolute.to_path_buf();
-    for _ in 0..40 {
-        let mut existing = path.as_path();
-        let mut rest: Vec<OsString> = Vec::new();
-        let followed = loop {
-            if let Ok(canonical) = existing.canonicalize() {
-                rest.reverse();
-                return (canonical, rest);
+    let mut existing = absolute;
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(mut canonical) = existing.canonicalize() {
+            canonical.extend(rest.iter().rev());
+            return canonical;
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                existing = parent;
             }
-            let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
-                return (absolute.to_path_buf(), Vec::new());
-            };
-            if let (Ok(target), Ok(dir)) = (std::fs::read_link(existing), parent.canonicalize()) {
-                let mut followed = dir;
-                for part in target.components() {
-                    match part {
-                        Component::ParentDir => {
-                            followed.pop();
-                        }
-                        Component::CurDir => {}
-                        other => followed.push(other),
-                    }
-                }
-                followed.extend(rest.iter().rev());
-                break followed;
-            }
-            rest.push(name.to_owned());
-            existing = parent;
-        };
-        path = followed;
+            _ => return absolute.to_path_buf(),
+        }
     }
-    (absolute.to_path_buf(), Vec::new())
 }
 
 /// The build environment `arc build` uses (D53 b, c, e): `client` serves B, J and T; with
@@ -375,11 +353,27 @@ pub(crate) const INTERRUPTED: u8 = 130;
 pub(crate) const STOPPING: &str =
     "arc build: stopping: cleaning up the build; press Ctrl-C again to exit now";
 
-/// `arc build` in the order of D53 (amended by D58 b): inputs, store path, host-build opt-in
-/// (live only), client, toolchain, store key, build.
+/// `arc build` in the order of D53 (amended by D58 b, c): inputs, store path, host-build opt-in
+/// (live only), client, toolchain, store key, store vs key directory, build.
 pub(crate) fn run(
     args: &BuildArgs,
     lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), RunError> {
+    run_with_key(args, lookup, &user_key)
+}
+
+/// The per-user store key (`StoreKey::user`) and its directory, as the same state base gives
+/// it (D58 c; arc-build derives it separately, a recorded coupling).
+fn user_key() -> Result<(StoreKey, Option<PathBuf>), String> {
+    let key = StoreKey::user().map_err(|e| format!("store key: {}", safe(&e)))?;
+    Ok((key, state_base().map(|base| base.join("reasoning-cache"))))
+}
+
+/// [`run`] with the key step injected (tests use a key in a temp directory, never the user's).
+pub(crate) fn run_with_key(
+    args: &BuildArgs,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    key: &dyn Fn() -> Result<(StoreKey, Option<PathBuf>), String>,
 ) -> Result<(), RunError> {
     let inputs = Inputs::read(args)?;
     let store_dir = match &args.store {
@@ -390,14 +384,17 @@ pub(crate) fn run(
             &inputs.query,
         ),
     };
-    check_store_path(&store_dir, state_base().as_deref())?;
+    check_store_path(&store_dir)?;
     if let Some(warning) = host_build_gate(args.replay.is_some(), lookup)? {
         note(warning);
     }
     let client = client(args.replay.as_deref(), lookup)?;
     let function_build = FunctionBuildConfig::new(&store_dir);
     check_toolchain(&function_build)?;
-    let key = StoreKey::user().map_err(|e| format!("store key: {}", safe(&e)))?;
+    let (key, key_dir) = key()?;
+    if let Some(key_dir) = key_dir {
+        check_store_holds_no_key(&store_dir, &key_dir)?;
+    }
     let had_manifest = store_dir.join(MANIFEST_FILE).exists();
     let first_signal = watch_signals().map_err(|e| format!("signal handlers: {}", safe(&e)))?;
     // A multi-thread runtime: the driver refuses a current-thread one with primitives (D46 d).

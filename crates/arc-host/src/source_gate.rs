@@ -269,7 +269,10 @@ impl Default for SourceGate {
 }
 
 /// The lints `#[allow(..)]` may name (D58 a): only lints that cannot change what rustc does
-/// with the code, never `long_running_const_eval` (which lets a looping `const` spin rustc).
+/// with the code, never `long_running_const_eval`, whose deny-by-default stop is what ends a
+/// looping `const` evaluation. Keeping it in force bounds each const evaluation; the total
+/// compile time of a file is bounded by the build's CPU limit and timeout (D29, D40), not by
+/// the gate.
 const ALLOWED_LINTS: &str = "dead_code unused unused_variables unused_mut unused_imports \
                              unused_assignments unused_parens unused_braces unreachable_code \
                              unreachable_patterns non_snake_case non_camel_case_types \
@@ -558,9 +561,20 @@ impl SourceGate {
             },
             "allow" => match (tts.get(1), tts.len()) {
                 (Some(TokenTree::Group(g)), 2) if g.delimiter() == Delimiter::Parenthesis => {
-                    self.allow_items(g.stream())
+                    self.allow_items(g.stream()).into_iter().collect()
                 }
-                _ => vec![("#[allow]".to_owned(), self.allow_reason())],
+                _ => {
+                    let form = match tts.get(1..).unwrap_or_default() {
+                        [] => AllowForm::Bare,
+                        [TokenTree::Punct(eq), TokenTree::Literal(lit)] if eq.as_char() == '=' => {
+                            AllowForm::Value(Some(lit.to_string()))
+                        }
+                        [TokenTree::Punct(eq), ..] if eq.as_char() == '=' => AllowForm::Value(None),
+                        [TokenTree::Group(g)] => AllowForm::Group(g.to_string()),
+                        _ => AllowForm::Other,
+                    };
+                    vec![(form.construct(), self.allow_reason())]
+                }
             },
             "doc" => {
                 let literal = match tts.as_slice() {
@@ -610,8 +624,9 @@ impl SourceGate {
 
     /// Checks the arguments of `#[allow(..)]` (D58 a): each must be an allowlisted lint or a
     /// two-segment `clippy::<lint>` path, all plain (not raw) identifiers; one trailing comma
-    /// is accepted, an empty list or item is not. Shared by both passes, so they agree.
-    fn allow_items(&self, stream: TokenStream) -> Vec<(String, String)> {
+    /// is accepted, an empty list or item is not. Shared by both passes, so they agree. Returns
+    /// the first refused argument only: one diagnostic per attribute, however long the list.
+    fn allow_items(&self, stream: TokenStream) -> Option<(String, String)> {
         let mut items: Vec<Vec<TokenTree>> = vec![Vec::new()];
         for tt in stream {
             match (&tt, items.last_mut()) {
@@ -625,7 +640,8 @@ impl SourceGate {
         }
         let plain = |id: &Ident| !ident_name(id).1;
         let colon = |p: &proc_macro2::Punct| p.as_char() == ':';
-        let mut problems = Vec::new();
+        // A lint name, never a keyword or `_` (`clippy::fn` is not a lint path).
+        let lint_name = |id: &Ident| plain(id) && *id != "_" && !is_keyword(&id.to_string());
         for item in &items {
             let ok = match item.as_slice() {
                 [TokenTree::Ident(lint)] => {
@@ -642,26 +658,17 @@ impl SourceGate {
                         && colon(a)
                         && a.spacing() == Spacing::Joint
                         && colon(b)
-                        && plain(lint)
+                        && lint_name(lint)
                 }
                 _ => false,
             };
             if !ok {
                 let text: String = item.iter().map(ToString::to_string).collect();
-                let text: String = text
-                    .chars()
-                    .map(|c| {
-                        if c.is_control() {
-                            c.escape_default().to_string()
-                        } else {
-                            c.to_string()
-                        }
-                    })
-                    .collect();
-                problems.push((format!("#[allow({text})]"), self.allow_reason()));
+                let construct = format!("#[allow({})]", escape_controls(&text));
+                return Some((construct, self.allow_reason()));
             }
         }
-        problems
+        None
     }
 
     fn allow_reason(&self) -> String {
@@ -683,6 +690,67 @@ impl SourceGate {
             self.derives.iter().cloned().collect::<Vec<_>>().join(", ")
         )
     }
+}
+
+/// The shape of an `allow` attribute that is not `allow(..)`, for its refusal (D58 a).
+enum AllowForm {
+    /// `#[allow]`.
+    Bare,
+    /// `#[allow = value]`: the literal's text, or `None` for anything else.
+    Value(Option<String>),
+    /// `#[allow[..]]` or `#[allow{..}]`: the group's text.
+    Group(String),
+    /// Anything else.
+    Other,
+}
+
+impl AllowForm {
+    /// The construct named in the refusal, with the value escaped.
+    fn construct(&self) -> String {
+        match self {
+            Self::Bare => "#[allow]".to_owned(),
+            Self::Value(Some(value)) => format!("#[allow = {}]", escape_controls(value)),
+            Self::Value(None) => "#[allow = …]".to_owned(),
+            Self::Group(group) => format!("#[allow{}]", escape_controls(group)),
+            Self::Other => "#[allow …]".to_owned(),
+        }
+    }
+}
+
+/// The token text of `expr` if it is a plain literal (not `true`/`false`, which are
+/// identifiers to the token pass), so both passes name the same value.
+fn lit_text(expr: &syn::Expr) -> Option<String> {
+    let syn::Expr::Lit(syn::ExprLit { lit, attrs }) = expr else {
+        return None;
+    };
+    if !attrs.is_empty() {
+        return None;
+    }
+    let token = match lit {
+        syn::Lit::Str(l) => l.token(),
+        syn::Lit::ByteStr(l) => l.token(),
+        syn::Lit::CStr(l) => l.token(),
+        syn::Lit::Byte(l) => l.token(),
+        syn::Lit::Char(l) => l.token(),
+        syn::Lit::Int(l) => l.token(),
+        syn::Lit::Float(l) => l.token(),
+        syn::Lit::Verbatim(l) => l.clone(),
+        _ => return None,
+    };
+    Some(token.to_string())
+}
+
+/// `text` with control characters in `\u{..}` notation.
+fn escape_controls(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 const INNER_ATTR_REASON: &str =
@@ -874,9 +942,27 @@ impl AstPass<'_> {
                     syn::Meta::List(list)
                         if matches!(list.delimiter, syn::MacroDelimiter::Paren(_)) =>
                     {
-                        self.gate.allow_items(list.tokens.clone())
+                        self.gate
+                            .allow_items(list.tokens.clone())
+                            .into_iter()
+                            .collect()
                     }
-                    _ => vec![("#[allow]".to_owned(), self.gate.allow_reason())],
+                    meta => {
+                        let form = match meta {
+                            syn::Meta::Path(_) => AllowForm::Bare,
+                            syn::Meta::NameValue(nv) => AllowForm::Value(lit_text(&nv.value)),
+                            syn::Meta::List(list) => {
+                                let delimiter = match list.delimiter {
+                                    syn::MacroDelimiter::Paren(_) => Delimiter::Parenthesis,
+                                    syn::MacroDelimiter::Brace(_) => Delimiter::Brace,
+                                    syn::MacroDelimiter::Bracket(_) => Delimiter::Bracket,
+                                };
+                                let group = proc_macro2::Group::new(delimiter, list.tokens.clone());
+                                AllowForm::Group(group.to_string())
+                            }
+                        };
+                        vec![(form.construct(), self.gate.allow_reason())]
+                    }
                 };
                 for (construct, reason) in problems {
                     self.out.push(span, &construct, reason);

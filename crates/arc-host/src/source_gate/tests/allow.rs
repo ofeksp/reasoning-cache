@@ -101,9 +101,15 @@ fn allow_arguments_outside_the_allowlist_are_refused() {
         ("#[allow(,)]", "#[allow()]"),
         ("#[allow(dead_code,,unused)]", "#[allow()]"),
         ("#[allow]", "#[allow]"),
-        ("#[allow = \"dead_code\"]", "#[allow]"),
-        ("#[allow[dead_code]]", "#[allow]"),
-        ("#[allow{dead_code}]", "#[allow]"),
+        // Codex 4: the value of a malformed attribute is named.
+        ("#[allow = \"dead_code\"]", "#[allow = \"dead_code\"]"),
+        ("#[allow = 1 + 2]", "#[allow = …]"),
+        ("#[allow = true]", "#[allow = …]"),
+        ("#[allow[dead_code]]", "#[allow[dead_code]]"),
+        // Codex 4: a keyword or `_` is not a lint name.
+        ("#[allow(clippy::fn)]", "#[allow(clippy::fn)]"),
+        ("#[allow(clippy::_)]", "#[allow(clippy::_)]"),
+        ("#[allow(clippy::self)]", "#[allow(clippy::self)]"),
     ] {
         let src = format!("{attr}\nfn helper() {{}}\n{}", body(""));
         let errors = rejects(&src, construct);
@@ -209,4 +215,40 @@ fn build_function_refuses_allowed_const_eval_before_cargo() {
         other => panic!("expected SourceRejected, got {other:?}"),
     }
     assert!(!cache.exists());
+}
+
+/// Review round 1 (Codex 4): `#[allow{..}]` and an escaped value of `#[allow = ".."]` are named
+/// the same way by both passes.
+#[test]
+fn malformed_allow_attributes_name_their_value_escaped() {
+    let src = format!("#[allow{{dead_code}}]\nfn f() {{}}\n{}", body(""));
+    let errors = gate_errors(&src);
+    let construct = &errors[0].construct;
+    assert!(
+        construct.starts_with("#[allow{") && construct.contains("dead_code"),
+        "{errors:#?}"
+    );
+    both_passes_reject(&src, construct);
+    let src = format!("#[allow = \"ty\u{1b}po\"]\nfn f() {{}}\n{}", body(""));
+    rejects(&src, "#[allow = \"ty\\u{1b}po\"]");
+    both_passes_reject(&src, "#[allow = \"ty\\u{1b}po\"]");
+}
+
+/// Review round 1 (Codex 3): one diagnostic per `allow` attribute, however many arguments are
+/// refused, and it names the first.
+#[test]
+fn one_diagnostic_per_allow_attribute() {
+    let gate = SourceGate::default();
+    let list = format!("dead_code, warnings, {}", ",".repeat(10_000));
+    let tokens = TokenStream::from_str(&list).unwrap();
+    let problem = gate.allow_items(tokens).unwrap();
+    assert_eq!(problem.0, "#[allow(warnings)]");
+    let src = format!("#[allow({list})]\nfn f() {{}}\n{}", body(""));
+    for (pass, errors) in [
+        ("token", gate.token_pass_only(&src)),
+        ("ast", gate.ast_pass_only(&src)),
+    ] {
+        assert_eq!(errors.len(), 1, "{pass}: {}", errors.len());
+    }
+    assert_eq!(gate_errors(&src).len(), 1);
 }
