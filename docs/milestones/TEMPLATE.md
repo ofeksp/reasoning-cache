@@ -1,54 +1,78 @@
 # M<n>: <milestone name> (<YYYY-MM-DD>)
 
 The manager writes this at each milestone end and publishes it as a private Artifact page for
-the user (`docs/ORCHESTRATION.md`, Milestone end). Plain words first: the user should know in two
-minutes what works, what changed, and what comes next. Link details; don't paste them.
+the user (`docs/ORCHESTRATION.md`, Milestone end). The reader is the **owner**, not an agent:
+they want decisions, data flow and what comes next, not the process. Plain words, short sentences
+(ASD-STE100 style), visual and interactive on the page. Leave out review funnels, slice lists and
+process numbers; link them in the footer. Shape agreed with the user on 2026-11-24 (M4 report,
+page version 3, is the reference).
 
-**Page:** <Artifact link> · **PRs:** #<a>–#<b> · **Handoff:** `docs/handoffs/M<n>-end.md`
+**Page:** <Artifact link> · **Status:** <closed | open items>
 
-## In one paragraph
-<What the project can do now that it couldn't before, in user terms.>
+<Two or three sentences: what the system can do after this milestone, and what it still cannot.>
 
-## Demo
-<A real command and its real output, trimmed: an e2e test or the `arc` CLI on replayed fixtures.
-Say plainly what is faked (replayed fixtures, scripted models) and what is real.>
+## Look at these first
+At most three things that need the owner **before the next milestone starts**: a change to the
+next specs costs less now than after the code exists. For each one, give the item, why it matters,
+and my advice.
+1. **<item>**
+   - Why: <one or two sentences>
+   - My advice: <one sentence>
+
+## What you can do now that you could not before
+| Before M<n> | After M<n> |
+|---|---|
+| <capability> | <capability> |
+
+**Still not possible:** <the honest list, each with the milestone that brings it>.
+
+**Try it.** One real command with its real, trimmed output (the CLI or an e2e test on replayed
+fixtures). Say what is replayed and what is real, the cost, and the time.
 
 ```text
 $ <command>
 <output>
 ```
 
-## What changed against the plan and the paper
-- <scope moved in or out, slices added or split, and why>
-- <where we read the paper one way and chose something: D-number, one line>
+## How the data flows
+One concrete example traced through every step, using the real run's artifacts. Each step gives
+who acts (and whether it is a paid call), what goes in and out, and the limits that apply there.
+End with what lands on disk. On the page this is a click-through stepper. Flag anything in the
+example that is a fixture rather than real output.
+
+| # | Step | Who | What happens (example) | Limits |
+|---|---|---|---|---|
 
 ## Decisions
-- Made by the user: <list or none>
-- Made provisionally by the manager (user to confirm): <list from owner-questions.md or none>
+Tag each decision with **who made it** (the owner, or the manager and leads) and whether it is
+**hard to undo** (it shapes data on disk, a trust boundary, or later code) or a setting. Put the
+hard-to-undo ones first, under "Look at these"; mark the ones that involve money. On the page,
+make the list filterable by who and by hard to undo.
+- **Look at these** (hard to undo): <ID, one line, who>
+- **Made by you:** <list>
+- **Made by me and the leads:** a table of ID and one line each
 
-## Quality
-- Integration review: <verdict, what it found, what was fixed, what is left>
-- Known gaps and risks: <the honest list, most important first>
+## Untested bets
+Assumptions the design rests on that no test has checked yet, usually because only a paid call
+can check them. For each one, say how and when we find out.
 
-## Numbers
-| Slices | Feature PRs | Production lines | Review rounds | CI minutes (month) | API spend |
-|---|---|---|---|---|---|
-| <n> | <n> | <n> | <n> | <n> / 1,500 | $<n> |
+| Bet | Found out by | When |
+|---|---|---|
+
+## Money
+- Spent this milestone and in total.
+- Credit available, and the caps in force.
+- Expected spend for the next milestone, by run. Every paid run still needs the owner's go.
 
 ## Next: M<n+1>, <name>
-- **Goal:** <one sentence, from the PLAN row>
-- **Slices (draft):** <short list>
-- **What you will see at its end:** <the demo we expect>
-- **Needs from you:** <spend, credentials, downloads, decisions, with dates; or nothing>
+- **Goal and order:** one line, then the main steps in order (not slice IDs).
+- **Spec questions for you, before the specs are written:** at most five. For each, give the
+  options and my recommendation. Questions that must wait for the owner say so.
 
-## Attention
-Up to five things to look at before trusting this report, from a Codex read of the committed draft
-(`scripts/codex-review attention`) that the manager checked: claims stronger than their evidence,
-decisions made without you, deferred risks, skipped verification. Zero is fine. Reviewed by:
-<model>, draft commit <sha>.
-- <item: the line it concerns, what is wrong or missing>
+## Risks that change a decision
+Only risks that change what the owner decides or when. Everything else stays in the review triage.
 
-## Alignment questions
-At most three, where the manager wants a direction check. Say for each one whether work waits for
-the answer (only must-wait items do) and what the manager will do by default.
-1. <question> (default if no answer: <...>; waits: no)
+---
+Details for agents: <review triage, slices, decisions D<a>–D<b>>. The integration review and the
+Codex attention read (`scripts/codex-review attention`) still run; their confirmed items are
+folded into the sections above, not listed as their own section.
