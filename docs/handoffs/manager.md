@@ -5,7 +5,7 @@ in flight and not yet captured by `PLAN.md`, `ARCHITECTURE.md` or the milestone 
 manager can be compacted or respawned without losing state. Update it once per milestone and at
 compaction checkpoints (`docs/ORCHESTRATION.md`, Manager).
 
-Last updated: 2026-11-24, M5: 01b #148 and 03a #151 merged; 02 (#150) and 03b (#152) active.
+Last updated: 2026-11-24, M5: 01b, 02a, 03a, 03b merged; 02c (#155) and 04 `live-lite` active.
 
 ## Start here (resumed manager, M4 slices done)
 Start with `/manager` (takes the manager lease, runs `scripts/manager-status`). Reread `CLAUDE.md`, `docs/ORCHESTRATION.md` (now with orchestration review 3, #100: `wait-pr`,
@@ -70,7 +70,14 @@ Plan: `docs/slices/quality/README.md`; triage: `docs/reviews/quality-2026-11-tri
 - **Architecture review page** for the owner: https://claude.ai/artifact/FEEoW1ZNFFNcHh5vNsCjkg (source
   `docs/overview/architecture-review.html`, #153). Open owner points: where the correct answer comes from
   in real use; serve-time answer check undesigned (IS spec must define it); M6 evaluation size.
-- **Next after 02/03b:** 05 embedder wiring (arc-cli, after both), 04 `live-lite`, 02c.
+- **02a merged** (#150, after CI fix #156: CI cache dropped arc-host's cargo-home marker). **03b merged**
+  (#152; parameter values may be one-level records). A10 lift: whichever of 02b/02c merges last (manager).
+- **Leads now:** 02c compile watchdog (container lead, PR #155, arc-host/arc-cli) and 04 `live-lite`
+  (new lead, D62, arc-llm/scripts; never runs it). Next: 05 embedder wiring (arc-cli/arc-build) after 02c;
+  02b after 02c. The first `live-lite` run needs the user's go with the lead's exact command and cost.
+- **Disk:** the gate needs 30 GB free; `scripts/clean-targets` plus old worktrees' `target/` dirs (about
+  60 GB in unchecked agent worktrees remains). An implementer's `pkill -f gate` killed a merge gate once
+  (notes in `docs/orchestration-notes.md`).
 - **M5/02 container (D60) and M5/03 schema replies (D61) leads spawned 2026-11-24.** Both may need
   `arc-build`: each must tell the manager its files before implementing there; sequence them (03a is
   `arc-llm` only). After 03: 04 `live-lite` (asks the user before each run), 05 embedder wiring.
@@ -203,8 +210,8 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
 - **Active lead assignments** for `scripts/watch-leads` (label=pr:<n>|branch:<b>@<start epoch>):
   add one line per lead when spawning it, remove it at merge. Keep them in this
   paragraph (no blank line before them): `scripts/manager-status` reads them from here.
-  - m5-02=pr:150@1795546038 (lead M5/02 container, D60)
-  - m5-03=pr:152@1795546038 (lead M5/03, 03b schema call sites, D61)
+  - m5-02=pr:155@1795554110 (lead M5/02, 02c compile watchdog, D60)
+  - m5-04=branch:m5/04-live-lite@1795554110 (lead M5/04 live-lite, D62)
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user
