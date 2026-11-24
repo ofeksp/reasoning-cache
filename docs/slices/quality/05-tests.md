@@ -78,7 +78,8 @@ Spec review recommended splitting now; the lead agreed. Two PRs on this one spec
 - **05b** (its own PR, branch `quality/05b-tests`, after 05a merges): items 1, 4, 6. Item 1
   needs item 5 merged (`root.rs` is part of the recorded requests). The manager is told before
   05b is implemented.
-Items 7 and 8 apply to both PRs.
+Items 7 and 8 apply to both PRs. Status: 05a merged (#129, `5a3c31c`); 05b in progress on
+`quality/05b-tests`.
 
 ## Acceptance criteria
 1. **(05b) CLI replay fixtures are committed and written by the recorder.** The `arc build`
