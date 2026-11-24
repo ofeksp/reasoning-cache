@@ -23,9 +23,11 @@ checked by the lead. Triage: PR comment 7132125824.
   diff 3.0e-4, same order), top-2 margin 0.1434; load 1.07 s; card query + 4 documents ~160 ms;
   197 texts ~40 s; ids 197/197; final cosine, Matryoshka 512/256/128 worst 1.000000; top-1
   197/197; batched vs alone 1.0000000.
-- **Open:** the per-layer 1e-4 absolute tolerance is not reachable in f32 (residual stream up to
-  1.2e5; diffs 1.8e-4 to 7.4e-2, relative at most 1.0e-6). Waiting for the manager; the threshold
-  is unchanged, so `real_fixture_vectors_and_layers` fails on that check alone.
+- **Decided (manager, option a):** the per-layer 1e-4 absolute tolerance is not reachable in f32
+  (residual stream up to 1.2e5, one f32 step 7.8e-3 there; diffs 1.8e-4 to 7.4e-2, worst relative
+  1.0e-6), so the bound is now max abs diff ≤ 1e-5 × the state's max |ref| for every traced state
+  (the long text's layer 0 included); the final norm keeps 1e-4 absolute. Recorded in D59 as an
+  amendment to the D33 notes. All five real-weight tests pass.
 
 ## Next
 1. Wire the real embedder into `arc` (arc-cli) and `arc-build`, after M4/15b merges. `embed` is

@@ -205,6 +205,10 @@ fn max_abs_diff(what: &str, got: &[Vec<f32>], want: &[Vec<f32>]) -> (f32, f32) {
     (worst, scale)
 }
 
+/// Per-layer tolerance relative to the state's largest absolute reference value (manager,
+/// option a, M5/01b; D59 amends the D33 notes' absolute 1e-4).
+const REL_TOLERANCE: f32 = 1e-5;
+
 /// The texts with literal special-token strings, listed here (D21), and the ids that must not
 /// appear inside them.
 const LITERAL_SPECIAL: [&str; 12] = [
@@ -266,8 +270,9 @@ fn real_fixture_token_ids() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// A17: per-layer max abs diff (short texts, every state; one text longer than the 257-token
-/// window, layer 0), final cosine, Matryoshka and top-1 neighbours over every text.
+/// A17: per-layer max abs diff within 1e-5 of the state's max |ref| (short texts, every state;
+/// one text longer than the 257-token window, layer 0), the final norm within 1e-4 absolute,
+/// final cosine, Matryoshka and top-1 neighbours over every text.
 #[test]
 #[ignore = "needs the real weights: run scripts/fetch-model.sh first"]
 #[allow(clippy::too_many_lines)] // one report over every A17 check
@@ -288,11 +293,16 @@ fn real_fixture_vectors_and_layers() {
 
     // Every check runs and reports; the test fails at the end if any did.
     let mut failures: Vec<String> = Vec::new();
+    // Per-layer bound (manager, option a, M5/01b; amends D33 notes): relative to the state's
+    // largest |ref|, because the residual stream reaches |x| = 1.2e5, where one f32 step is
+    // 7.8e-3, so an absolute 1e-4 is below f32 resolution. The final norm keeps 1e-4 absolute.
+    let relative_ok = |diff: f32, scale: f32| diff <= REL_TOLERANCE * scale;
     for i in f.meta["traced"].as_array().unwrap() {
         let i = usize::try_from(i.as_u64().unwrap()).unwrap();
         let trace = state(&texts[i].1);
         let want = f.tensors[&format!("trace_{i}")].to_vec3::<f32>().unwrap();
         assert_eq!(trace.len(), want.len(), "text {i}: states");
+        let final_norm = want.len() - 1;
         for (layer, (got, want)) in trace.iter().zip(&want).enumerate() {
             let got = got.squeeze(0).unwrap().to_vec2::<f32>().unwrap();
             let (diff, scale) = max_abs_diff(&format!("text {i} state {layer}"), &got, want);
@@ -301,8 +311,13 @@ fn real_fixture_vectors_and_layers() {
                  relative {:.2e})",
                 diff / scale.max(f32::MIN_POSITIVE)
             );
-            if diff > 1e-4 {
-                failures.push(format!("text {i} state {layer}: {diff:.3e}"));
+            if !relative_ok(diff, scale) {
+                failures.push(format!(
+                    "text {i} state {layer}: {diff:.3e} > {REL_TOLERANCE:e} x {scale:.3e}"
+                ));
+            }
+            if layer == final_norm && diff > 1e-4 {
+                failures.push(format!("text {i} final norm: {diff:.3e} > 1e-4"));
             }
         }
     }
@@ -321,8 +336,10 @@ fn real_fixture_vectors_and_layers() {
         "long text ({} tokens) layer 0: max abs diff {diff:.2e} (max |ref| {scale:.3e})",
         texts[long].1.len()
     );
-    if diff > 1e-4 {
-        failures.push(format!("long text layer 0: {diff:.3e}"));
+    if !relative_ok(diff, scale) {
+        failures.push(format!(
+            "long text layer 0: {diff:.3e} > {REL_TOLERANCE:e} x {scale:.3e}"
+        ));
     }
 
     let start = Instant::now();
