@@ -5,7 +5,7 @@ in flight and not yet captured by `PLAN.md`, `ARCHITECTURE.md` or the milestone 
 manager can be compacted or respawned without losing state. Update it once per milestone and at
 compaction checkpoints (`docs/ORCHESTRATION.md`, Manager).
 
-Last updated: 2026-11-24, quality track done; next is the M4 end.
+Last updated: 2026-11-24, M4 integration review done and triaged; report not written (user).
 
 ## Start here (resumed manager, M4 slices done)
 Start with `/manager` (takes the manager lease, runs `scripts/manager-status`). Reread `CLAUDE.md`, `docs/ORCHESTRATION.md` (now with orchestration review 3, #100: `wait-pr`,
@@ -51,6 +51,17 @@ Plan: `docs/slices/quality/README.md`; triage: `docs/reviews/quality-2026-11-tri
 - Merge gates: start one `merge-pr` at a time when leads are gating; `clean-targets.test.sh` B7
   failures came from a leaked waiter process (fixed in #124's test, which now tracks by PID). If
   B7 fails again, check `pgrep -fl 'perl -e'` for orphans before blaming code.
+
+**M4 integration review done, stopped before the report (user, 2026-11-24).** Reviews at main
+`b3d6dab`: `docs/reviews/M4-integration-spec.md`, `M4-integration-security.md`, `M4-codex.md`
+(gpt-6.2-astra) and the consolidated `docs/reviews/M4-triage.md`. No blocker or major after triage
+(Codex's 5 blockers + 12 majors re-rated to 12 minors + 5 nits), so no fix slice is required before
+M4 closes; the triage proposes a cleanup slice (three groups) before M5's first live B run, and one
+open choice (spec m2: Stage 2 re-judging identical evidence, D44 d, affects J spend). The user wants
+to discuss the M4 report in a new session before it is written: don't write
+`docs/milestones/M4.md` or start M5/design review until then.
+Residual put back (dropped by slice 14): D52 (i)(3) compiler-lock cancellation / staged publish
+(triage C6) goes to the M5 container slice.
 
 **Stopped here on purpose (user, 2026-11-22).** The manager stopped before the M4 integration
 review. The user clears the context and updates the orchestration first. Next, under the updated
