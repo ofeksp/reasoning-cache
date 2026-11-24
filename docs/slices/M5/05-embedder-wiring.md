@@ -132,8 +132,8 @@ project's choice.
   amendment).
 - **(j) Not in this slice** (follow-ups, see Out of scope): recording the profile in the signed
   manifest so a later load refuses a different profile (needs a manifest v3 in `store.rs`, edited
-  by 02b, and nothing loads a cache outside tests yet: the first IS/`serve()` slice does it); a
-  time cap on embedding inside guest imports (Bounds); any threshold (D8: `do_min_score` and
+  by 02b, and nothing loads a cache outside tests yet: the first IS/`serve()` slice does it); the
+  bound on embedding inside guest imports (02b, Bounds); any threshold (D8: `do_min_score` and
   `entry_min_score` stay 0.5).
 
 ## Acceptance criteria
@@ -166,7 +166,9 @@ PR a (`arc-embed`):
   text recorded, then missed, appears in no file of the directory and in no error chain.
 - [ ] A7. With the real weights (ignored, release): recording the model-card texts in one batch
   and then each alone returns the first (batch) bits both times, replay returns the same bits,
-  and the replayed cosine scores equal the recorded ones.
+  and the replayed cosine scores equal the recorded ones. An ignored release test prints the
+  wall time of embedding one text that fills `max_tokens` (2048 tokens) alone, and of a batch
+  of 8 such texts (the worst-case per-call figures for 02b's bound); the PR posts the output.
 
 PR b (`arc-cli`):
 - [ ] B1. `arc build --replay <committed fixtures>` with no `--embedder` and no weights anywhere
@@ -218,10 +220,11 @@ PR b (`arc-cli`):
   tests), and the Gemma input cut (each text costs at most `max_tokens` tokens, D21). With the
   fake this cost nothing; with the real model the worst case is about 1,000 full-length forward
   passes per invocation (minutes). Replayed builds with `recorded` (the default) cost nothing per
-  call. Live builds stay refused until 02c (D55 e). This slice records the exposure in D63 and
-  proposes a follow-up for the first slice that enables live builds (a per-invocation embedding
-  time cap in `arc-host`, or lower embed limits); PR b reports the committed build's wall time
-  with `gemma` (B9) and one measured worst-case call (a 2048-token text) in the PR.
+  call. **05 relies on 02b's bound** (manager, 2026-11-25): 02b, which lifts the live-build
+  refusal, adds in `arc-host` a per-call text cap tied to the model's context and counts
+  embedding wall time against the guest's D29 deadline. PR a measures the worst-case per-call
+  time with the real model (one 2048-token text, release) and reports it in the PR and the
+  handoff for the 02b lead; PR b reports the committed build's wall time with `gemma` (B9).
 
 ## Validation rules for model output
 n/a: no model output is parsed. Recorded embedding files are fixture input, validated per (e)
@@ -270,8 +273,7 @@ PR b (after 02b merges):
 ## Out of scope
 - Profile in the signed manifest, and a load that refuses another profile: the first
   IS1–IS4/`serve()` slice (needs `store.rs`; proposed follow-up).
-- A time cap on embedding inside guest imports (Bounds): proposed follow-up for the slice that
-  enables live builds.
+- A bound on embedding inside guest imports (Bounds): 02b adds it (manager, 2026-11-25).
 - Any threshold (D8). Note for the calibration slice: with real embeddings, `do`/`load` at 0.5
   can resolve a paraphrase or a related description (the model card's unrelated pair scores
   0.30, related ones 0.49–0.64); Phase 5's callee check still requires exact descriptions.
