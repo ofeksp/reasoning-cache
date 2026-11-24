@@ -1076,6 +1076,20 @@ fn component_cache_is_bounded_lru() {
     assert_eq!((pres.links(), pres.len()), (5, 2));
 }
 
+/// The cache is keyed by digest: an independent compile of the same bytes is a hit, not a new
+/// link.
+#[test]
+fn component_cache_hits_an_independent_compile_of_the_same_bytes() {
+    let exec = executor_with(&HostConfig::default());
+    let wasm = super::good_run_wat();
+    let first = CacheModule::compile(exec.engine(), &wasm).unwrap();
+    let second = CacheModule::compile(exec.engine(), &wasm).unwrap();
+    let (pres, engine) = (exec.pres(), exec.engine().engine());
+    pres.get(engine, &first).unwrap();
+    pres.get(engine, &second).unwrap();
+    assert_eq!((pres.links(), pres.len()), (1, 1));
+}
+
 #[test]
 fn component_cache_recovers_from_poison() {
     let f = script_fixture(&HostConfig::default());

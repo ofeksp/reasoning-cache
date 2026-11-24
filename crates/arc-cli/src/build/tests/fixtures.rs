@@ -45,13 +45,37 @@ fn machine_values() -> Vec<String> {
     values
 }
 
+/// Every string in `value` (object keys included), and inside each string that is itself a
+/// JSON object or array (a reply body, a scripted reply's text), its strings too: so a value
+/// is seen however many times it was escaped.
+fn decoded_strings(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(s) => {
+            if let Ok(inner @ (Value::Object(_) | Value::Array(_))) = serde_json::from_str(s) {
+                decoded_strings(&inner, out);
+            }
+            out.push(s.clone());
+        }
+        Value::Array(items) => items.iter().for_each(|v| decoded_strings(v, out)),
+        Value::Object(map) => {
+            for (k, v) in map {
+                out.push(k.clone());
+                decoded_strings(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Writes the replay fixtures of `exchanges` (each request with the raw reply body it got)
 /// into `target`, replacing the directory as a whole: the recorder writes into a fresh sibling
-/// directory, which replaces `target` only if every exchange was recorded and no fixture holds
-/// a [`machine_values`] value.
+/// directory, which replaces `target` only if every exchange was recorded and no decoded string
+/// of any fixture holds one of `machine` ([`machine_values`]). The old directory is moved
+/// aside first and put back if the new one cannot be moved in.
 async fn write_fixtures(
     target: &Path,
     exchanges: Vec<(MessagesRequest, String)>,
+    machine: &[String],
 ) -> Result<(), String> {
     let parent = target.parent().ok_or("the target has no parent")?;
     let fresh = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
@@ -69,22 +93,37 @@ async fn write_fixtures(
         let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
         return Err(format!("not recorded: {}", errors.join("; ")));
     }
-    let machine = machine_values();
     for entry in std::fs::read_dir(fresh.path()).map_err(|e| e.to_string())? {
         let path = entry.map_err(|e| e.to_string())?.path();
         let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        if let Some(value) = machine.iter().find(|v| text.contains(v.as_str())) {
+        let fixture: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let mut strings = Vec::new();
+        decoded_strings(&fixture, &mut strings);
+        let found = machine
+            .iter()
+            .find(|v| strings.iter().any(|s| s.contains(v.as_str())));
+        if let Some(value) = found {
             return Err(format!(
                 "{} holds the machine-specific value {value:?}",
                 path.display()
             ));
         }
     }
-    match std::fs::remove_dir_all(target) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.to_string()),
-        _ => {}
-    }
-    std::fs::rename(fresh.keep(), target).map_err(|e| e.to_string())
+    // Removed with the old directory in it when this returns.
+    let backup = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
+    let old = backup.path().join("old");
+    let had_target = match std::fs::rename(target, &old) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.to_string()),
+    };
+    // `fresh` keeps owning its path until the rename succeeds, so a failure removes it.
+    std::fs::rename(fresh.path(), target).map_err(|e| {
+        if had_target {
+            let _ = std::fs::rename(&old, target);
+        }
+        e.to_string()
+    })
 }
 
 /// Regenerates the committed fixtures after a request change (a prompt, a role default, the
@@ -108,7 +147,9 @@ async fn regenerate_the_committed_build_fixtures() {
         .into_iter()
         .zip(replies.iter().map(|r| reply(r)))
         .collect();
-    write_fixtures(&committed_dir(), exchanges).await.unwrap();
+    write_fixtures(&committed_dir(), exchanges, &machine_values())
+        .await
+        .unwrap();
 }
 
 fn request(text: &str) -> MessagesRequest {
@@ -152,7 +193,9 @@ async fn the_writer_replaces_the_target_with_replayable_fixtures() {
         (request("two"), reply("second")),
         (request("one"), reply("third")),
     ];
-    write_fixtures(&target, exchanges).await.unwrap();
+    write_fixtures(&target, exchanges, &machine_values())
+        .await
+        .unwrap();
     assert_eq!(names(&target).len(), 2, "{:?}", names(&target));
     assert!(!target.join("stale.json").exists());
     let replay = ReplayTransport::new(&target);
@@ -173,33 +216,103 @@ async fn a_record_error_fails_the_writer() {
     let dir = private_tempdir();
     let target = stale_target(dir.path());
     let exchanges = vec![(request("one"), reply(&format!("leaked {SENTINEL}")))];
-    let e = write_fixtures(&target, exchanges).await.unwrap_err();
+    let e = write_fixtures(&target, exchanges, &machine_values())
+        .await
+        .unwrap_err();
     assert!(e.contains("secret detected"), "{e}");
     assert_eq!(names(&target), ["stale.json"]);
 }
 
-/// A fixture holding the temp dir, `HOME`, or an absolute-path prefix is refused, and the
-/// target is left as it was.
+/// A missing target is created.
+#[tokio::test]
+async fn the_writer_creates_a_missing_target() {
+    let dir = private_tempdir();
+    let target = dir.path().join("absent");
+    let exchanges = vec![(request("one"), reply("first"))];
+    write_fixtures(&target, exchanges, &machine_values())
+        .await
+        .unwrap();
+    assert_eq!(names(&target).len(), 1);
+}
+
+/// A machine value is refused wherever it sits, however it is escaped: in a request, in a
+/// reply body, and in the JSON a scripted reply's text holds (here a value with a `"`, which
+/// JSON escapes once per level); the target is left as it was.
 #[tokio::test]
 async fn a_machine_specific_value_is_refused() {
     let dir = private_tempdir();
     let target = stale_target(dir.path());
-    let temp = std::env::temp_dir().display().to_string();
-    let home = std::env::var("HOME").unwrap();
-    for text in [
-        format!("built in {temp}"),
-        format!("built in {home}"),
-        "see /Users/someone/x".to_owned(),
-        "see /home/someone/x".to_owned(),
-        "see /tmp/x".to_owned(),
-    ] {
-        let e = write_fixtures(&target, vec![(request(&text), reply("ok"))])
-            .await
-            .unwrap_err();
+    let quoted = r#"/opt/arc"ci"#.to_owned();
+    let nested = json!({ "source": format!("built in {quoted}/x") }).to_string();
+    let rows = [
+        (request(&format!("built in {quoted}/x")), reply("ok")),
+        (request("one"), reply(&format!("built in {quoted}/x"))),
+        (request("one"), reply(&nested)),
+    ];
+    let machine = [quoted];
+    for (request, body) in rows {
+        let written = write_fixtures(&target, vec![(request, body.clone())], &machine).await;
+        let e = written.expect_err(&body);
         assert!(
             e.contains("holds the machine-specific value"),
-            "{text}: {e}"
+            "{body}: {e}"
         );
+        assert_eq!(names(&target), ["stale.json"], "{body}");
+    }
+    for prefix in MACHINE_PREFIXES {
+        let text = format!("see {prefix}x");
+        let e = write_fixtures(
+            &target,
+            vec![(request(&text), reply("ok"))],
+            &machine_values(),
+        )
+        .await
+        .expect_err(&text);
+        assert!(e.contains(&format!("{prefix:?}")), "{text}: {e}");
         assert_eq!(names(&target), ["stale.json"], "{text}");
     }
+}
+
+/// Each machine value is listed on its own, not only through a prefix that covers it on this
+/// machine. `HOME` and `CARGO_HOME` count only when set and not `/`.
+#[test]
+fn every_machine_value_is_listed() {
+    let values = machine_values();
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .unwrap();
+    let mut expected = vec![
+        workspace.display().to_string(),
+        std::env::temp_dir().display().to_string(),
+    ];
+    for var in ["HOME", "CARGO_HOME"] {
+        expected.extend(std::env::var(var).ok().filter(|v| v.len() > 1));
+    }
+    expected.extend(MACHINE_PREFIXES.map(str::to_owned));
+    for value in expected {
+        assert!(values.contains(&value), "{value:?} not in {values:?}");
+    }
+}
+
+/// The replayed build compiles the source recorded in the committed Phase 5 reply, so that
+/// source must be `tests/data/root.rs` byte for byte: an edit to `root.rs` fails here until the
+/// fixtures are regenerated.
+#[test]
+fn the_committed_source_reply_is_root_rs() {
+    let mut sources = Vec::new();
+    for entry in std::fs::read_dir(committed_dir()).unwrap() {
+        let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        let fixture: Value = serde_json::from_str(&text).unwrap();
+        for response in fixture["responses"].as_array().unwrap() {
+            let body: Value = serde_json::from_str(response["body"].as_str().unwrap()).unwrap();
+            let reply = body["content"][0]["text"].as_str().unwrap();
+            if let Ok(reply) = serde_json::from_str::<Value>(reply)
+                && let Some(source) = reply.get("source")
+            {
+                sources.push(source.as_str().unwrap().to_owned());
+            }
+        }
+    }
+    assert_eq!(sources, [ROOT_RS]);
 }

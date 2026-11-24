@@ -959,10 +959,10 @@ async fn non_api_replies_keep_the_reservation_and_are_not_retried() {
         let server = server_answering(tpl).await;
         let (_d, path) = ledger();
         let (client, sleeps) = live(&server.uri(), roomy(&path));
-        let err = client
-            .complete(Role::Target, req(Role::Target))
-            .await
-            .unwrap_err();
+        let err = match client.complete(Role::Target, req(Role::Target)).await {
+            Ok(reply) => panic!("{case}: taken for a reply: {reply:?}"),
+            Err(err) => err,
+        };
         assert!(
             matches!(&err, LlmError::Transport(TransportError::Network { sent: true, message }) if message == expected),
             "{case}: {err:?}"
