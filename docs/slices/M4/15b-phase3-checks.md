@@ -7,12 +7,13 @@ changes how many paid J calls Stage 2 makes; the failure report's spend figures)
 generated code, network, secrets, money or `unsafe`: yes in the sense of the matrix (it parses
 and accepts untrusted model output, and decides when a paid call is skipped)
 **Reviewers:** tests, rust, spec, security, codex (round 1)
-**Size:** about 250 production lines, excluding tests, fixtures and docs (estimate: A 50, B 10,
-C 10, D 25 incl. arc-core, E 20, F 35, G 60, H 15, optional I 50). Crates: `arc-build`, plus
-one small addition to `arc-core` (D) and the regenerated committed replay fixtures of `arc-cli`
-(J; test data only, no `arc-cli` source). Slice 16 (another lead) edits `arc-host`, `arc-cli`
-source and `arc-llm` in parallel: this slice must not edit those, except the fixture files and
-the fixture-dependent assertions named in J.
+**Size:** about 320 production lines, excluding tests, fixtures and docs (estimate: A 50, B 10,
+C 10, D 25 incl. arc-core, E 25, F 35, G 60, K 50, L about -20 net, optional H 50). Crates:
+`arc-build`; one small addition to `arc-core` (D); in `arc-cli` the reserved figure's line (E),
+the key-directory accessor's use (K), the test literals of `BuildFailure` and the regenerated
+committed replay fixtures (J); in `arc-llm` the shared escaping (L). Slice 16 has merged
+(#135), so nothing else edits those crates now. If the implementation passes ~450 production
+lines the implementer stops and reports, and K and L move to a later arc-build slice.
 
 **One-way door:** no (no trust boundary, WIT or on-disk format changes; D56 is decided by the
 user).
@@ -20,7 +21,10 @@ user).
 ## Goal
 Fix group 2 of the M4 integration review triage (`docs/reviews/M4-triage.md`, "Proposed
 fix-slice grouping": C10, C12, C13, C9, C8, spec m1; optional C11, C7) and implement **D56**
-(decided by the user 2026-11-24). The triage entries are binding: each names the evidence and
+(decided by the user 2026-11-24). Also the two arc-build follow-ups slice 16 left in
+`docs/PLAN.md`, Follow-ups (the manager asked to fold them in): the store refusing the
+signing-key directory with a key-directory accessor (D58 c), and one copy of the
+control-character escaping. The triage entries are binding: each names the evidence and
 the fix. Decision **D57** gets parts (f) onward here (15a wrote (a)–(e)). Optional C16 (the
 `e2e_build` fidelity items) is folded into J's tests because D56 and m1 change exactly what it
 asserts.
@@ -45,13 +49,20 @@ asserts.
   that says the template has no text besides its slots while the input has several sentences.
   The same check runs wherever the analysis is re-validated (Phase 4's and Phase 5's input
   checks, `validate_root`'s D44 b), so a caller-supplied analysis cannot skip it.
+- [ ] "Letter or digit" means Unicode alphabetic or numeric characters (so non-Latin text left in
+  the template counts as literal text).
 - [ ] "More than one sentence" is a documented heuristic (D57): the input contains a sentence end
-  (`.`, `!` or `?`, possibly repeated, possibly followed by closing quotes or brackets)
-  followed by whitespace and then more non-whitespace text. So `3.5`, `$2.50`, `e.g.` at the
-  very end, and a single question are one sentence; `Maya picks 3 apples. How many?` is two.
-- [ ] Still accepted: a slots-only template for a one-sentence input; any template with literal
-  text left (e.g. `Sort {{1}} in ascending order.`, where `{{1}}` is a list); every template the
-  existing tests accept.
+  followed by more non-whitespace text, where a sentence end is `.`, `!` or `?` (possibly
+  repeated, possibly followed by closing quotes or brackets) followed by whitespace, or one of
+  the full-width ends U+3002, U+FF01, U+FF1F (no whitespace needed). So `3.5`, `$2.50`, a
+  trailing `e.g.` and a single question are one sentence; `Maya picks 3 apples. How many?` is
+  two, and so is a Chinese input with a U+3002 followed by a question. An abbreviation followed
+  by a space (`Mr. Lee buys 3 apples`) counts as two sentences: a false rejection, accepted
+  because it only refuses a slots-only template, which the prompt already forbids for such
+  input, and costs one re-ask.
+- [ ] Still accepted: a slots-only template for an input with no sentence end followed by more
+  text; any template with literal text left (e.g. `Sort {{1}} in ascending order.`, where
+  `{{1}}` is a list); every template the existing tests accept.
 
 **B. Parameter-count cap (C12).**
 - [ ] Phase 3 refuses more than `max_function_io` parameters (default 16; the root takes every
@@ -79,17 +90,25 @@ asserts.
   reserved by calls in flight when the report is made (e.g. a primitive call held in a blocking
   dispatch when the wall-time cap fires), so `spent + reserved` bounds what the build can
   still be charged. A build that ends with nothing in flight reports zero reserved.
-- [ ] The failure's `Display` (if it shows spend) shows the reserved amount when it is non-zero.
-  Printing it in the CLI is out of scope (arc-cli belongs to slice 16; recorded as a follow-up).
+- [ ] The two figures are read together, after the build budget is closed and as one consistent
+  snapshot, so a call settling between the two reads is neither counted twice nor missed.
+- [ ] Where the failure is shown with its spend (its `Display`, and `arc build`'s failure
+  output), the reserved amount is shown too when it is non-zero. Existing code that builds a
+  `BuildFailure` (arc-cli's tests) is updated.
 
 **F. Phase 1's expected output is the root's Phase 5 reference (spec m1).**
 - [ ] In Phase 5, J judges the plan's root function against `Reference { transcript,
   expected_answer: Some(<Phase 1 expected_output>) }`; helpers keep `expected_answer: None`
   (D41 d). Stage 1 and Stage 2 keep the golden label (D44 c).
 - [ ] J can never refuse that reference after a paid call: Phase 1 refuses (re-asks) an
-  `expected_output` that does not fit the cap J applies to an expected answer, and
-  `implement` for the root checks the reference against the judge's caps before its first B
-  call (a caller-supplied analysis), as an input error with no request sent.
+  `expected_output` that does not fit the cap J applies to an expected answer (today
+  `max_query_bytes` as sent, `Judge::check_reference`; one rule shared by both places, not a
+  second copy), and `implement` for the root checks the reference against the judge's caps
+  before its first B call (a caller-supplied analysis), as an input error with no request sent.
+- [ ] When S's expected output and the golden label disagree, nothing new happens: Phase 5
+  accepts a root J passes against S's answer, Stage 1 then fails it against the golden label,
+  and `build_cache` retries the attempt (D44 g, D46 c). The golden label stays the final
+  correctness check.
 - [ ] The doc at `artifacts.rs` (`Isolation`) and D41 d say what the code does.
 
 **G. D56: Stage 2 reuses J's verdict for byte-identical evidence.**
@@ -97,12 +116,12 @@ asserts.
   values with every Phase 5 check (unchanged, D44 d).
 - [ ] If a round's evidence equals, byte for byte, evidence that J (the whole committee) passed
   earlier in the same `validate_root` call (Stage 1 or an earlier round), the round passes with
-  no J call and no build-budget reservation for J. The evidence is what J is shown about the
-  run: the root's input values, its outputs and its narration (the reference is the same for
-  every round). A round label, the phase name or anything else that differs per round and is
-  not about the run does not make two runs' evidence differ.
-- [ ] If anything in the evidence differs (a value written differently, e.g. `3` vs `3.0`, a
-  different output, different narration), J judges as before. Only passes are reused; a failed
+  no J call and no build-budget reservation for J. The evidence is the run as J's request
+  shows it (today the `function` member of J's data: the root's description, input values,
+  outputs and narration), compared on its serialised bytes, not by value equality (`0.0` and
+  `-0.0` are equal values but different evidence). The reference is the same in every round.
+- [ ] If anything in the evidence differs (a value written differently, e.g. `3` vs `3.0` or
+  `0.0` vs `-0.0`, a different output, different narration), J judges as before. Only passes are reused; a failed
   verdict ends Stage 2 as today.
 - [ ] The outcome is unchanged in kind (`RootValidation::Passed`/`Failed`); the D44 i bound on
   J calls stays an upper bound. D44 d's text and D56's row say "implemented (M4/15b)" where
@@ -111,15 +130,31 @@ asserts.
 **H. Optional, in this order, only while the slice stays under ~400 production lines.**
 - [ ] C11: the Phase 4 value-independence check also finds numerals written with an exponent
   (`1e3` for 1000) and compares large integers exactly (2^53 + 1 is not 2^53).
-- [ ] C7: no new model call is reserved against the build budget once the wall-time deadline has
-  passed.
+- [ ] C7: once the wall-time deadline has passed, a new reservation against the build budget is
+  refused with the wall-time cap error and no request is sent (observable: a test whose
+  deadline has passed before a call gets that refusal and zero requests).
 Each one done is listed in the PR; one not done stays where the triage put it (no action).
+
+**K. The store refuses the signing-key directory (D58 c follow-up).**
+- [ ] `CacheStore` (library callers, not only `arc build`) refuses a store directory that is the
+  directory holding the signing key or an ancestor of it, compared on canonical paths, before
+  anything is written, with an error naming both paths (display-safe).
+- [ ] arc-build exposes the key directory's location (an accessor next to `StoreKey`), and
+  `arc build`'s store-path check uses it instead of deriving the path again; the CLI's
+  behaviour is unchanged.
+
+**L. One copy of the control-character escaping (slice 16 reviewer-rust m2).**
+- [ ] arc-build's `display_safe` and arc-llm's ledger-notice escaping are one function, in the
+  crate lower in the dependency graph (arc-build depends on arc-llm), with the existing tests of
+  both callers still passing and their output unchanged byte for byte.
 
 **I. Records.**
 - [ ] `docs/ARCHITECTURE.md`: D57 (f) onward record the choices (sentence heuristic, the count
   cap reusing `max_function_io`, blank range canonicalised, the context-config check, the
-  reserved figure, the m1 choice, D56's evidence definition), status `proposed (M4/15b)`;
-  D37 (Phase 3 rules), D41 d, D44 c/d/i and D56 amended to match.
+  reserved figure, the m1 choice, D56's evidence definition, the key-directory refusal),
+  status `proposed (M4/15b)`; D37 (Phase 3 rules), D41 d, D44 c/d/i, D56 and D58 c amended to
+  match. The PR says the two Follow-ups rows of K and L are done; the manager removes them from
+  `docs/PLAN.md`.
 
 **J. Replay fixtures and `e2e_build` (C16 folded in).**
 - [ ] `arc-build`'s `e2e_build` asserts what this slice changes: the root's Phase 5 J request
@@ -130,7 +165,7 @@ Each one done is listed in the PR; one not done stays where the triage put it (n
 - [ ] `arc-cli`'s committed build fixtures are regenerated with its ignored generator (no paid
   call; `crates/arc-cli/src/build/tests/fixtures.rs`), and the arc-cli tests that assert the
   fixture count or the demo's `spent` figure are updated to the new values. Nothing else in
-  `arc-cli` changes.
+  `arc-cli` changes beyond E and K.
 
 ## Bounds
 - Stage 2 verdict reuse: the comparison costs CPU proportional to the evidence, which is bounded
@@ -171,8 +206,12 @@ mutant noted in the PR).
   every round: J is called only for Stage 1 (committee sizes 1 and 3), the build budget reserves
   no Stage 2 J call, the outcome is `Passed`.
 - `root::tests::stage2_judges_when_evidence_differs`: different values in round 1 (J called),
-  the same values again in round 2 (reused); `3` vs `3.0`; same outputs with different
-  narration; each differing case calls J.
+  the same values again in round 2 (reused); `3` vs `3.0`; `0.0` vs `-0.0`; same outputs with
+  different narration; each differing case calls J.
+- `store::tests::store_holding_the_key_directory_is_refused`: the key directory itself and an
+  ancestor are refused (also through a symlinked alias), a sibling is accepted, nothing written.
+- The existing display-safety tests of both callers of the shared escaping (L) keep passing
+  unchanged.
 - `root::tests::a_failed_verdict_is_never_reused`.
 - `e2e_build` changes (J above).
 
@@ -183,7 +222,6 @@ none.
 - Group 1 (15a), group 3 and C17 (slice 16), C4, C6, D52 i(3) (M5 container slice), spec nits
   n1–n5 (docs PR).
 - A fix loop from root validation back to B (D44 g unchanged).
-- Printing `reserved` in the CLI (slice 16's crate; follow-up).
 - Re-tuning other prompt text (M5 live runs).
 
 ## Alternatives considered
@@ -202,4 +240,13 @@ n/a (not a one-way door). Choices left open by the triage, recorded in D57:
   values, and would be wrong for a root whose output depends on how a value is written).
 
 ## Spec review
-Pending.
+`reviewer-spec` on `181ba3328d4315316f5168b14303ea93e99c0784`
+(https://github.com/ofeksp/reasoning-cache/pull/143#issuecomment-7128212074): 0 blockers,
+1 major, 6 minors, all fixed in the next commit. Major: adding the reserved figure breaks
+arc-cli's `BuildFailure` literals, which the spec forbade touching (slice 16 has merged since,
+so arc-cli edits for E, K and the literals are now allowed). Minors: the two spend figures are
+one snapshot after close; D56's evidence is J's `function` member compared on serialised bytes
+(the round-label clause dropped, `0.0`/`-0.0` added); the sentence heuristic covers full-width
+ends, names Unicode alphanumerics and states the abbreviation false rejection; the
+S-vs-golden disagreement is stated; the Phase 1 cap shares J's rule; C7 has an observable.
+Manager's request (after the review): K and L folded in from `docs/PLAN.md`, Follow-ups.
