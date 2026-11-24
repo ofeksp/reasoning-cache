@@ -80,9 +80,9 @@ done
 # --- A1, A4: with ARC_LIVE=1, exactly one cargo call, which runs only e2e_live_lite's ignored
 # tests; not cumulative (no fmt, clippy or tests first); the cap defaults to 0.25.
 run lite env ARC_LIVE=1 scripts/gate live lite
-want="nextest run -p arc-build --all-features --locked --no-tests=fail --run-ignored only -E binary(=e2e_live_lite) --no-capture|budget=0.25|leak=no"
+want="nextest run -p arc-build --all-features --locked --no-tests=fail --run-ignored only -E binary(=e2e_live_lite) --no-capture --retries 0|budget=0.25|leak=no"
 [[ $rc == 0 && $(calls) == 1 && "$(cat "$STUB_LOG")" == "$want" ]] &&
-  ok "live lite: one cargo call, only e2e_live_lite's ignored tests, ARC_BUDGET_USD=0.25" ||
+  ok "live lite: one cargo call, only e2e_live_lite's ignored tests, no retries, ARC_BUDGET_USD=0.25" ||
   bad "live lite: exit $rc" "$t/lite.out" "$STUB_LOG"
 grep -q PASS "$t/lite.out" && ok "live lite reports PASS" || bad "live lite: no PASS" "$t/lite.out"
 run lite5 env ARC_LIVE=1 ARC_BUDGET_USD=5 scripts/gate live lite
@@ -90,10 +90,17 @@ grep -q "budget=5|" "$STUB_LOG" && [[ $(calls) == 1 ]] &&
   ok "live lite passes a set ARC_BUDGET_USD to the test (which clamps it to 0.25)" ||
   bad "live lite with ARC_BUDGET_USD=5" "$t/lite5.out" "$STUB_LOG"
 
+# --- A3 (Codex B4): a key misplaced into ARC_BUDGET_USD is passed to the test (which refuses it
+# by name) but never printed by the gate.
+run litekey env ARC_LIVE=1 ARC_BUDGET_USD="$sentinel" scripts/gate live lite
+grep -q "$sentinel" "$t/litekey.out" && bad "the gate printed ARC_BUDGET_USD's value" "$t/litekey.out" ||
+  ok "the gate never prints ARC_BUDGET_USD's value"
+
 # --- A3: .env is never read: its sentinel is in no output and no cargo environment.
 for name in nolive usage lite lite5; do
   if grep -q "$sentinel" "$t/$name.out"; then bad "the .env sentinel is in the output of $name" "$t/$name.out"; fi
 done
+sed -i.bak "/budget=$sentinel/d" "$STUB_LOG" 2>/dev/null; rm -f "$STUB_LOG.bak"
 grep -q "leak=yes" "$STUB_LOG" && bad "the .env sentinel reached cargo's environment" "$STUB_LOG" ||
   ok ".env is not read: its sentinel is in no output or cargo environment"
 
@@ -122,8 +129,8 @@ done
 run live env ARC_LIVE=1 scripts/gate live
 last="$(tail -n 1 "$STUB_LOG")"
 [[ $rc == 0 ]] && grep -q "^fmt --all -- --check" "$STUB_LOG" && grep -q "^nextest run --workspace .* -E not binary" "$STUB_LOG" &&
-  [[ "$last" == "nextest run --workspace --all-features --locked --no-tests=pass --run-ignored only -E binary(/^e2e/) --test-threads 1|budget=5|leak=no" ]] &&
-  ok "plain live: cumulative, then all e2e ignored tests, cap 5" || bad "plain live changed" "$t/live.out" "$STUB_LOG"
+  [[ "$last" == "nextest run --workspace --all-features --locked --no-tests=pass --run-ignored only -E binary(/^e2e/) --test-threads 1 --retries 0|budget=5|leak=no" ]] &&
+  ok "plain live: cumulative, then all e2e ignored tests, no retries, cap 5" || bad "plain live changed" "$t/live.out" "$STUB_LOG"
 run livenl scripts/gate live
 [[ $rc == 2 && $(calls) == 0 ]] && ok "plain live without ARC_LIVE=1: exit 2" || bad "plain live refusal" "$t/livenl.out"
 
@@ -150,9 +157,17 @@ hits="$t/hits"
 : >"$hits"
 while IFS= read -r f; do
   case "$f" in "$root/scripts/gate" | "$root/scripts/tests/gate-live-lite.test.sh") continue ;; esac
+  # nextest's config may name the binary for its runner timeout only; it must never run ignored
+  # tests (checked below).
+  [[ "$f" == "$root/.config/nextest.toml" ]] && continue
   if grep -Iq -e 'live lite' -e 'e2e_live_lite' "$f"; then echo "$f" >>"$hits"; fi
 done < <(find "$root/.github" "$root/.claude" "$root/.config" "$root/scripts" "$root/.pre-commit-config.yaml" \
   \( -path "$root/.claude/worktrees" -o -name target \) -prune -o -type f -print 2>/dev/null)
+grep -Eq 'run-ignored|ignored *=' "$root/.config/nextest.toml" &&
+  bad ".config/nextest.toml configures ignored tests" "$root/.config/nextest.toml" ||
+  ok ".config/nextest.toml runs no ignored tests"
+grep -A2 "binary(=e2e_live_lite)" "$root/.config/nextest.toml" | grep -q "slow-timeout" &&
+  ok "nextest gives e2e_live_lite its own runner timeout" || bad "no runner timeout for e2e_live_lite"
 [[ ! -s "$hits" ]] && ok "nothing under .github, .claude, .config, scripts or the hook config names live lite" ||
   bad "other files name live lite or e2e_live_lite" "$hits"
 

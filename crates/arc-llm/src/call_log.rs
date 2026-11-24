@@ -1,11 +1,36 @@
 //! Per-call observations of an [`crate::LlmClient`] (D62, the `live-lite` report): opt-in
 //! ([`crate::LlmClient::with_call_log`]), read-only, and never a way to send anything. Each
-//! [`crate::LlmClient::complete`] that runs to an outcome appends one [`CallRecord`]; a call
-//! whose future is dropped leaves none.
+//! [`crate::LlmClient::complete`] that runs to an outcome appends one [`CallRecord`] when it
+//! finishes (so concurrent calls appear in the order they finished); a call whose future is
+//! dropped leaves none. At most [`CALL_LOG_CAP`] records are kept; later ones are only counted
+//! ([`crate::LlmClient::call_log_dropped`]), so a long-lived client cannot grow it without bound.
+
+use serde_json::Value;
 
 use crate::Role;
 use crate::pricing::{MicroUsd, json_len};
 use crate::wire::{MessagesRequest, MessagesResponse, OutputFormat, StopReason, Usage};
+
+/// Most records a call log keeps.
+pub const CALL_LOG_CAP: usize = 1024;
+
+/// The records and the count of those over [`CALL_LOG_CAP`].
+#[derive(Debug, Default)]
+pub(crate) struct CallLog {
+    pub(crate) records: Vec<CallRecord>,
+    pub(crate) dropped: u64,
+}
+
+impl CallLog {
+    /// Keep `record`, or count it when the log is full.
+    pub(crate) fn push(&mut self, record: CallRecord) {
+        if self.records.len() < CALL_LOG_CAP {
+            self.records.push(record);
+        } else {
+            self.dropped = self.dropped.saturating_add(1);
+        }
+    }
+}
 
 /// One [`crate::LlmClient::complete`] call as the client saw it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,11 +94,49 @@ impl CallRecord {
         }
     }
 
+    /// Apply `scrub` to every string the record holds that came from a caller's config or
+    /// the API (models, fallbacks, an unknown stop reason, usage's extra fields and
+    /// iterations): a live client passes its key redactor (D50 d).
+    pub(crate) fn scrub(&mut self, scrub: &dyn Fn(&mut String)) {
+        scrub(&mut self.model);
+        self.fallbacks.iter_mut().for_each(scrub);
+        if let Some(m) = self.served_model.as_mut() {
+            scrub(m);
+        }
+        if let Some(StopReason::Other(s)) = self.stop_reason.as_mut() {
+            scrub(s);
+        }
+        if let Some(u) = self.usage.as_mut() {
+            u.extra.values_mut().for_each(|v| strings(v, scrub));
+            for it in u.iterations.iter_mut().flatten() {
+                scrub(&mut it.model);
+                it.extra.values_mut().for_each(|v| strings(v, scrub));
+            }
+        }
+    }
+
     /// The reply half, from a decoded reply.
     pub(crate) fn reply(&mut self, resp: &MessagesResponse) {
         self.replied = true;
         self.served_model = Some(resp.model.clone());
         self.usage = Some(resp.usage.clone());
         self.stop_reason = Some(resp.stop_reason.clone());
+    }
+}
+
+/// Apply `scrub` to every string in `v` (keys included).
+fn strings(v: &mut Value, scrub: &dyn Fn(&mut String)) {
+    match v {
+        Value::String(s) => scrub(s),
+        Value::Array(a) => a.iter_mut().for_each(|v| strings(v, scrub)),
+        Value::Object(m) => {
+            let old = std::mem::take(m);
+            for (mut k, mut v) in old {
+                scrub(&mut k);
+                strings(&mut v, scrub);
+                m.insert(k, v);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }

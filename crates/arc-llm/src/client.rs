@@ -39,7 +39,7 @@ use secrecy::{ExposeSecret, SecretString};
 
 use crate::Role;
 use crate::budget::{BudgetError, BudgetGuard, RunReport};
-use crate::call_log::CallRecord;
+use crate::call_log::{CallLog, CallRecord};
 use crate::config::{ConfigError, RoleConfigs, check_structured_models};
 use crate::fake::FakeTransport;
 use crate::http::{API_KEY_ENV, BASE_URL_ENV, HttpTransport, TIMEOUT_ENV};
@@ -390,7 +390,7 @@ pub struct LlmClient {
     /// Live clients: keeps the API key out of errors and the ledger (D50 d).
     redactor: Option<Arc<Redactor>>,
     /// The per-call observations, when on ([`Self::with_call_log`], D62).
-    call_log: Option<Arc<Mutex<Vec<CallRecord>>>>,
+    call_log: Option<Arc<Mutex<CallLog>>>,
     #[cfg(test)]
     fail_next_blocking: AtomicBool,
     /// Test hook: guard work panics after it ran (read when the task runs).
@@ -581,18 +581,29 @@ impl LlmClient {
     }
 
     /// Keep a [`CallRecord`] of every [`Self::complete`] that reaches an outcome, read with
-    /// [`Self::call_log`] (D62, `live-lite`'s per-call report). It only observes: the calls
-    /// take the same path, guard included.
+    /// [`Self::call_log`] (D62, `live-lite`'s per-call report), at most
+    /// [`crate::call_log::CALL_LOG_CAP`] of them. It only observes: the calls take the same
+    /// path, guard included. A live client's key is redacted from every string a record holds.
     #[must_use]
     pub fn with_call_log(mut self) -> Self {
         self.call_log = Some(Arc::default());
         self
     }
 
-    /// The calls recorded so far, in order; empty unless [`Self::with_call_log`] is on.
+    /// The calls recorded so far, in the order they finished; empty unless
+    /// [`Self::with_call_log`] is on.
     pub fn call_log(&self) -> Vec<CallRecord> {
         self.call_log.as_ref().map_or_else(Vec::new, |log| {
-            log.lock().unwrap_or_else(PoisonError::into_inner).clone()
+            let log = log.lock().unwrap_or_else(PoisonError::into_inner);
+            log.records.clone()
+        })
+    }
+
+    /// Calls that finished after the log was full ([`crate::call_log::CALL_LOG_CAP`]), not
+    /// recorded.
+    pub fn call_log_dropped(&self) -> u64 {
+        self.call_log.as_ref().map_or(0, |log| {
+            log.lock().unwrap_or_else(PoisonError::into_inner).dropped
         })
     }
 
@@ -655,8 +666,8 @@ impl LlmClient {
         let mut record = self.call_log.as_ref().map(|_| CallRecord::of(role, &req));
         let out = self.complete_unredacted(role, req, record.as_mut()).await;
         if let (Some(log), Some(mut record)) = (&self.call_log, record) {
-            if let (Some(r), Some(model)) = (&self.redactor, record.served_model.as_mut()) {
-                r.text(model);
+            if let Some(r) = &self.redactor {
+                record.scrub(&|s: &mut String| r.text(s));
             }
             log.lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -706,6 +717,7 @@ impl LlmClient {
                 return refusal_check(resp, CallCost::default());
             }
         };
+        let guard_prices = guard.prices();
         let req = Arc::new(req);
         let to_price = Arc::clone(&req);
         let key = self.redactor.as_ref().map(|r| r.0.clone());
@@ -733,6 +745,12 @@ impl LlmClient {
                             BudgetError::EstimateExceeded { cost, .. }
                             | BudgetError::Flagged { cost, .. },
                         )) => Some(*cost),
+                        // Settled from the usage alone: the guard charged exactly this.
+                        Err(LlmError::Budget(BudgetError::Undecodable {
+                            settled: true, ..
+                        })) => (rec.usage.as_ref())
+                            .zip(rec.served_model.as_deref())
+                            .map(|(u, m)| guard_prices.cost(u, m).total()),
                         Err(_) => None,
                     };
                 }

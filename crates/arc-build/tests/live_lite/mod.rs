@@ -18,18 +18,21 @@
 //! 5. Calibration (A10): per reply schema (Phases 1–4, J, T) one call with the format and one
 //!    without, same short texts, `max_tokens` [`CALIBRATION_MAX_TOKENS`]; only usage is read.
 //!
-//! Structured replies pass D61 f's checks and the host validators exactly as in a build, with
-//! the default `max_format_retries`; the only build setting changed is `max_reply_bytes`
-//! ([`REPLY_BYTES`], D62: it bounds what a re-ask echoes, which A5 b's worst case needs).
+//! Structured replies pass D61 f's checks and the host validators exactly as in a build. Two
+//! build settings are fixed for the run (A6, D62): `max_format_retries` 0, so a reply a host
+//! validator refuses is reported as invalid (a build would re-ask it) and no reply is ever echoed
+//! back, which makes A5 (b)'s worst case a true bound; and `max_reply_bytes` [`REPLY_BYTES`]. The
+//! D43 build budget is the run's cap. Setup that fails (for example a zero cap) still reports
+//! every planned step.
 //!
 //! # Report format (A8, A10)
 //! Printed at the end of every run, pass or fail. No model text: only roles, phases, statuses
 //! and numbers; error texts go through [`display_safe`]. Lines, in order:
 //! ```text
 //! live-lite report (D62): model claude-haiku-5-5, cap $0.250000
-//! call <n> <role> <step> a<attempt> served=<model|-> in=<n|-> out=<n|-> cache_read=<n|-> cache_write=<n|-> bytes=<n|-> format=<no|yes schema_bytes=<n> excess=<n|->> stop=<reason|-> reserved=<$|-> cost=<$|->
-//! role <S|B|J|T> calls=<n> reasks=<n> in=<n> out=<n> cache_read=<n> cache_write=<n> cost=<$>
-//! total calls=<n> reasks=<n> in=<n> out=<n> cache_read=<n> cache_write=<n> cost=<$>
+//! call <n> <role> <step> served=<model|-> in=<n|-> out=<n|-> cache_read=<n|-> cache_write=<n|-> bytes=<n|-> format=<no|yes schema_bytes=<n> excess=<n|->> stop=<reason|-> reserved=<$|-> cost=<$|->
+//! role <S|B|J|T> calls=<n> reserved=<n> refused=<n> in=<n> out=<n> cache_read=<n> cache_write=<n> cost=<$>
+//! total calls=<n> reserved=<n> refused=<n> in=<n> out=<n> cache_read=<n> cache_write=<n> cost=<$>
 //! guard:
 //! <RunReport, as it displays>
 //! calibration: structured_output_tokens=<N> max_excess=<n|-> (call <n>) over_n=<none|call list>
@@ -41,7 +44,11 @@
 //! ```
 //! `<prompt>` is the total prompt tokens, `input + cache_read + cache_write` (D15); `excess` is
 //! that minus the request's serialised bytes, the D61 d quantity `structured_output_tokens` (N)
-//! must cover. `reasks` counts calls after a phase's first.
+//! must cover. `calls` counts the calls attempted through the client, `reserved` those the guard
+//! admitted (compared with the guard's own counts), `refused` those it refused before sending;
+//! a call the build budget refused never reaches the client and shows only as an outcome.
+//! `stop` is a known stop reason's name or `other` (never the API's string). Token sums are
+//! `u128`, so no usage value can stop the report.
 
 // Shared by two test binaries, each using a part of it.
 #![allow(dead_code)]
@@ -56,7 +63,8 @@ use arc_build::{
 };
 use arc_llm::wire::{Message, StopReason, SystemBlock};
 use arc_llm::{
-    BudgetError, CallRecord, JsonSchema, LlmClient, LlmError, MicroUsd, PriceTable, Role,
+    BudgetConfig, BudgetError, CallRecord, JsonSchema, LlmClient, LlmError, MicroUsd, PriceTable,
+    Role, SetupError,
 };
 use serde_json::json;
 
@@ -69,10 +77,11 @@ pub(crate) const MODEL: &str = "claude-haiku-5-5";
 pub(crate) const EFFORT: &str = "low";
 /// `max_tokens` of the calibration calls (A6, A10).
 pub(crate) const CALIBRATION_MAX_TOKENS: u32 = 64;
-/// `max_reply_bytes` of the run's builder config (D62): a structured reply or a re-ask's problem
-/// list is at most this long, so A5 (b)'s worst case is bounded. The default (128 KiB) lets
-/// two re-asks echo 512 KiB, past the cap on their own.
+/// `max_reply_bytes` of the run's builder config (A6, D62 b): a structured reply, and so each
+/// artifact a later phase carries, is at most this long, which bounds A5 (b)'s worst case.
 pub(crate) const REPLY_BYTES: usize = 8 * 1024;
+/// `max_format_retries` of the run (A7 as amended, D62): no re-asks.
+pub(crate) const FORMAT_RETRIES: u32 = 0;
 
 /// `max_tokens` of `role`'s calls (A6). G makes no call; it gets T's value.
 pub(crate) const fn max_tokens(role: Role) -> u32 {
@@ -200,13 +209,45 @@ pub(crate) fn judge_case() -> (CandidateRun, Reference) {
     (run, reference)
 }
 
-/// The builder config of the run: the defaults, the run's cap as the D43 build budget, and
-/// [`REPLY_BYTES`].
+/// The builder config of the run: the defaults, the run's cap as the D43 build budget,
+/// [`REPLY_BYTES`] and [`FORMAT_RETRIES`].
 pub(crate) fn builder_config(cap: MicroUsd) -> BuilderConfig {
     let mut c = BuilderConfig::default();
     c.max_build_cost = cap;
     c.max_reply_bytes = REPLY_BYTES;
+    c.max_format_retries = FORMAT_RETRIES;
     c
+}
+
+/// The live client of the run and its cap, from the process environment `env` through
+/// [`lookup`] (A4, A6): `e2e_live_lite` does nothing else before [`run`]. A setup error names
+/// the variable, never its value (a misplaced key must not be printed, A3).
+pub(crate) fn live_client(
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<(LlmClient, MicroUsd), String> {
+    let env = lookup(env);
+    let client = LlmClient::live_from_env(&env).map_err(|e| setup_error(&e))?;
+    let cap = BudgetConfig::from_env(&env)
+        .map_err(|e| setup_error(&LlmError::Budget(e)))?
+        .run_cap;
+    Ok((client.with_call_log(), cap))
+}
+
+/// A setup error without any variable's value.
+fn setup_error(e: &LlmError) -> String {
+    match e {
+        LlmError::Budget(BudgetError::InvalidEnv { var, .. }) => {
+            format!("{var} is not a valid value (see scripts/gate)")
+        }
+        LlmError::Setup(SetupError::BadTimeout { .. }) => {
+            "ARC_HTTP_TIMEOUT_SECS is not whole seconds > 0".to_owned()
+        }
+        LlmError::Setup(
+            e @ (SetupError::NotLive | SetupError::MissingKey | SetupError::InvalidKey),
+        ) => e.to_string(),
+        LlmError::Budget(e @ (BudgetError::NoRunCap | BudgetError::NoLedgerDir)) => e.to_string(),
+        _ => "live client setup failed".to_owned(),
+    }
 }
 
 /// How one step (one call and its re-asks) ended (A7).
@@ -216,7 +257,8 @@ pub(crate) enum Outcome {
     Pass,
     /// The reply failed the structural check (`PhaseError::Schema`).
     Schema(String),
-    /// The reply stayed invalid after its re-asks (`PhaseError::Invalid`).
+    /// A host validator refused the reply (`PhaseError::Invalid`; with no re-asks in the run, a
+    /// build would have re-asked it).
     Invalid {
         /// Calls made.
         attempts: u32,
@@ -226,7 +268,12 @@ pub(crate) enum Outcome {
     /// Stopped at `max_tokens`: its own outcome, never format drift.
     Truncated,
     /// A structured reply above [`REPLY_BYTES`].
-    TooLarge,
+    TooLarge {
+        /// Its length in bytes.
+        len: usize,
+        /// The cap.
+        cap: usize,
+    },
     /// The model refused.
     Refused,
     /// The build budget, the guard or the run's stop latch refused it.
@@ -244,11 +291,12 @@ impl fmt::Display for Outcome {
         match self {
             Outcome::Pass => f.write_str("pass"),
             Outcome::Schema(e) => write!(f, "schema failure: {e}"),
-            Outcome::Invalid { attempts, first } => {
-                write!(f, "invalid after {attempts} attempts: {first}")
-            }
+            Outcome::Invalid { attempts, first } => write!(
+                f,
+                "invalid after {attempts} attempt(s), a build would re-ask: {first}"
+            ),
             Outcome::Truncated => f.write_str("truncated (max_tokens)"),
-            Outcome::TooLarge => f.write_str("reply too large"),
+            Outcome::TooLarge { len, cap } => write!(f, "reply too large ({len} > {cap} bytes)"),
             Outcome::Refused => f.write_str("refused"),
             Outcome::CapRefused(e) => write!(f, "cost-cap or guard refusal: {e}"),
             Outcome::Transport(e) => write!(f, "transport or API error: {e}"),
@@ -288,7 +336,10 @@ pub(crate) fn phase_outcome(e: &PhaseError) -> Outcome {
                 .map_or_else(String::new, |p| display_safe(p)),
         },
         PhaseError::Truncated { .. } => Outcome::Truncated,
-        PhaseError::ReplyTooLarge { .. } => Outcome::TooLarge,
+        PhaseError::ReplyTooLarge { len, cap, .. } => Outcome::TooLarge {
+            len: *len,
+            cap: *cap,
+        },
         PhaseError::CostCap { .. } => Outcome::CapRefused(safe(e)),
         PhaseError::Llm { source, .. } => llm_outcome(source),
         _ => Outcome::Other(safe(e)),
@@ -396,7 +447,7 @@ pub(crate) async fn run(client: Arc<LlmClient>, cap: MicroUsd) -> Run {
             let outcome = match builder.extract_parameters(QUERY, &specs(), 0).await {
                 Ok(Ok(_)) => Outcome::Pass,
                 Ok(Err(problems)) => Outcome::Invalid {
-                    attempts: 1 + cfg.max_format_retries,
+                    attempts: 1 + FORMAT_RETRIES,
                     first: problems
                         .first()
                         .map_or_else(String::new, |p| display_safe(p)),
@@ -409,15 +460,25 @@ pub(crate) async fn run(client: Arc<LlmClient>, cap: MicroUsd) -> Run {
             calibrate(&mut steps, builder, judge).await;
         }
         Err(e) => {
-            for (role, name) in [(Role::Builder, "phases"), (Role::Judge, "verdict")] {
-                let start = steps.mark();
-                steps.push(
-                    role,
-                    name,
-                    Kind::Structured,
-                    start,
-                    Outcome::Other(e.clone()),
-                );
+            // Every planned step is reported, refused by the setup error (A7 as amended).
+            let start = steps.mark();
+            let refused = || Outcome::CapRefused(format!("setup: {e}"));
+            for name in PHASES {
+                steps.push(Role::Builder, name, Kind::Structured, start, refused());
+            }
+            steps.push(Role::Judge, "verdict", Kind::Structured, start, refused());
+            steps.push(
+                Role::Target,
+                "extraction",
+                Kind::Structured,
+                start,
+                refused(),
+            );
+            for (name, role) in CALIBRATIONS {
+                for with in ["with", "without"] {
+                    let step = format!("cal {name} {with}");
+                    steps.push(role, &step, Kind::Calibration, start, refused());
+                }
             }
         }
     }
@@ -425,7 +486,11 @@ pub(crate) async fn run(client: Arc<LlmClient>, cap: MicroUsd) -> Run {
     let log = client.call_log();
     let guard = client.budget_report().await;
     let guard = guard.map_err(|e| safe(&e));
-    let plumbing = plumbing(&log, guard.as_ref());
+    let mut plumbing = plumbing(&log, guard.as_ref());
+    let dropped = client.call_log_dropped();
+    if dropped > 0 {
+        plumbing.push(format!("{dropped} calls were not logged (log full)"));
+    }
     let passed = plumbing.is_empty() && steps.iter().all(|s| s.outcome == Outcome::Pass);
     let report = report(cap, &steps, &log, guard.as_ref(), &plumbing, passed);
     Run {
@@ -455,16 +520,42 @@ async fn solve(client: &LlmClient) -> Outcome {
         }
         Ok(r) => Outcome::Other(format!(
             "stop reason {} with {} text bytes",
-            display_safe(&String::from(r.stop_reason.clone())),
+            stop_name(&r.stop_reason),
             r.text().len()
         )),
         Err(e) => llm_outcome(&e),
     }
 }
 
+/// A stop reason as the report prints it: a known name, or `other` (the API's string is never
+/// printed: it could hold anything, a misplaced key included).
+pub(crate) fn stop_name(r: &StopReason) -> &'static str {
+    match r {
+        StopReason::EndTurn => "end_turn",
+        StopReason::MaxTokens => "max_tokens",
+        StopReason::StopSequence => "stop_sequence",
+        StopReason::ToolUse => "tool_use",
+        StopReason::PauseTurn => "pause_turn",
+        StopReason::Refusal => "refusal",
+        StopReason::Other(_) => "other",
+    }
+}
+
+/// B's phases, as the steps are named.
+pub(crate) const PHASES: [&str; 4] = ["phase 1", "phase 2", "phase 3", "phase 4"];
+/// The calibration schemas, as the steps are named, with the role each is sent as.
+pub(crate) const CALIBRATIONS: [(&str, Role); 6] = [
+    ("phase 1", Role::Builder),
+    ("phase 2", Role::Builder),
+    ("phase 3", Role::Builder),
+    ("phase 4", Role::Builder),
+    ("J", Role::Judge),
+    ("T", Role::Target),
+];
+
 /// B's Phases 1–4, chained; a phase after a failed one is skipped.
 async fn analyze(steps: &mut Steps<'_>, b: &Builder) {
-    let names = ["phase 1", "phase 2", "phase 3", "phase 4"];
+    let names = PHASES;
     let push = |steps: &mut Steps<'_>, i: usize, start, r: Result<(), PhaseError>| {
         let outcome = r.map_or_else(|e| phase_outcome(&e), |()| Outcome::Pass);
         steps.push(Role::Builder, names[i], Kind::Structured, start, outcome);
@@ -547,6 +638,7 @@ async fn calibrate(steps: &mut Steps<'_>, b: &Builder, j: &Judge) {
             let start = steps.mark();
             let outcome = match req {
                 Ok(req) => match client.complete(role, req).await {
+                    Ok(r) if r.stop_reason == StopReason::MaxTokens => Outcome::Truncated,
                     Ok(_) => Outcome::Pass,
                     Err(e) => llm_outcome(&e),
                 },
@@ -637,29 +729,33 @@ fn opt(v: Option<impl fmt::Display>) -> String {
     v.map_or_else(|| "-".to_owned(), |v| v.to_string())
 }
 
-/// Token and cost sums of some calls.
+/// Token and cost sums of some calls (`u128` tokens: no usage value overflows them).
 #[derive(Default)]
 struct Sums {
     calls: usize,
-    reasks: usize,
-    input: u64,
-    output: u64,
-    cache_read: u64,
-    cache_write: u64,
+    reserved: usize,
+    input: u128,
+    output: u128,
+    cache_read: u128,
+    cache_write: u128,
     cost: MicroUsd,
 }
 
 impl Sums {
     fn add(&mut self, c: &CallRecord) {
         self.calls += 1;
-        self.reasks += usize::from(c.messages > 1);
+        self.reserved += usize::from(c.reservation.is_some());
         if let Some(u) = &c.usage {
-            self.input += u.tokens.input_tokens;
-            self.output += u.tokens.output_tokens;
-            self.cache_read += u.tokens.cache_read_tokens();
-            self.cache_write += u.tokens.cache_write_tokens();
+            self.input += u128::from(u.tokens.input_tokens);
+            self.output += u128::from(u.tokens.output_tokens);
+            self.cache_read += u128::from(u.tokens.cache_read_tokens());
+            self.cache_write += u128::from(u.tokens.cache_write_tokens());
         }
-        self.cost = self.cost + c.cost.unwrap_or(MicroUsd::ZERO);
+        self.cost = MicroUsd(
+            self.cost
+                .0
+                .saturating_add(c.cost.unwrap_or(MicroUsd::ZERO).0),
+        );
     }
 }
 
@@ -667,9 +763,10 @@ impl fmt::Display for Sums {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "calls={} reasks={} in={} out={} cache_read={} cache_write={} cost={}",
+            "calls={} reserved={} refused={} in={} out={} cache_read={} cache_write={} cost={}",
             self.calls,
-            self.reasks,
+            self.reserved,
+            self.calls - self.reserved,
             self.input,
             self.output,
             self.cache_read,
@@ -688,13 +785,12 @@ fn call_line(n: usize, step: &Step, c: &CallRecord) -> String {
         }
         (None, _) => "no".to_owned(),
     };
-    let stop_reason = (c.stop_reason.clone()).map(|r| display_safe(&String::from(r)));
+    let stop_reason = c.stop_reason.as_ref().map(stop_name);
     format!(
-        "call {n} {} {} a{} served={} in={} out={} cache_read={} cache_write={} bytes={} \
+        "call {n} {} {} served={} in={} out={} cache_read={} cache_write={} bytes={} \
          format={format} stop={} reserved={} cost={}",
         step.role,
         step.name,
-        c.messages.div_ceil(2),
         opt(c.served_model.as_deref().map(model_name)),
         opt(u.map(|u| u.input_tokens)),
         opt(u.map(|u| u.output_tokens)),
@@ -766,7 +862,7 @@ pub(crate) fn report(
         let step = steps.iter().find(|s| s.name == name)?;
         log.get(step.calls.clone().next()?)
     };
-    for schema in ["phase 1", "phase 2", "phase 3", "phase 4", "J", "T"] {
+    for (schema, _) in CALIBRATIONS {
         let with = cal(&format!("cal {schema} with"));
         let without = cal(&format!("cal {schema} without"));
         let (p_with, p_without) = (

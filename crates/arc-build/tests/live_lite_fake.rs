@@ -10,9 +10,8 @@ mod live_lite;
 use std::os::unix::fs::PermissionsExt as _;
 use std::sync::Arc;
 
-use arc_build::prompts;
 use arc_llm::wire::{
-    CacheCreation, Effort, InputBlock, Message, MessageRole, MessagesRequest, TokenUsage, Usage,
+    CacheCreation, Effort, InputBlock, Message, MessagesRequest, TokenUsage, Usage,
 };
 use arc_llm::{
     BudgetConfig, BudgetError, BudgetGuard, FakeTransport, LlmClient, LlmError, MicroUsd,
@@ -111,6 +110,16 @@ struct FakeRun {
 }
 
 async fn fake_run(pairs: &[(&str, &str)], replies: &[String]) -> FakeRun {
+    fake_run_with(pairs, replies, None).await
+}
+
+/// [`fake_run`], with `run_cap` (when set) passed to [`live_lite::run`] in place of the guard's
+/// cap, to tell the D43 build budget from the guard.
+async fn fake_run_with(
+    pairs: &[(&str, &str)],
+    replies: &[String],
+    run_cap: Option<MicroUsd>,
+) -> FakeRun {
     let lookup = live_lite::lookup(env(pairs));
     let roles = RoleConfigs::resolve(&lookup).unwrap();
     let mut config = BudgetConfig::from_env(&lookup).unwrap();
@@ -129,7 +138,7 @@ async fn fake_run(pairs: &[(&str, &str)], replies: &[String]) -> FakeRun {
         }
     }
     let client = LlmClient::fake_paid(roles, Arc::clone(&fake), guard).with_call_log();
-    let run = live_lite::run(Arc::new(client), cap).await;
+    let run = live_lite::run(Arc::new(client), run_cap.unwrap_or(cap)).await;
     println!("{}", run.report);
     FakeRun {
         run,
@@ -222,7 +231,7 @@ async fn report_lines_are_exact() {
     assert_eq!(
         line(report, "call 1 "),
         format!(
-            "call 1 S solve a1 served=claude-haiku-5-5 in=1001 out=1 cache_read=0 \
+            "call 1 S solve served=claude-haiku-5-5 in=1001 out=1 cache_read=0 \
              cache_write=0 bytes={} format=no stop=end_turn reserved={} cost={}",
             bytes(1),
             reserved(1),
@@ -246,7 +255,7 @@ async fn report_lines_are_exact() {
     assert_eq!(
         line(report, "call 3 "),
         format!(
-            "call 3 B phase 2 a1 served=claude-haiku-5-5 in=1003 out=3 cache_read=0 \
+            "call 3 B phase 2 served=claude-haiku-5-5 in=1003 out=3 cache_read=0 \
              cache_write=0 bytes={} format=yes schema_bytes={} excess={} stop=end_turn \
              reserved={} cost={}",
             bytes(3),
@@ -275,7 +284,8 @@ async fn report_lines_are_exact() {
     assert_eq!(
         line(report, "role S "),
         format!(
-            "role S calls=1 reasks=0 in=1001 out=1 cache_read=0 cache_write=0 cost={}",
+            "role S calls=1 reserved=1 refused=0 in=1001 out=1 cache_read=0 cache_write=0 \
+             cost={}",
             cost(1)
         )
     );
@@ -284,7 +294,8 @@ async fn report_lines_are_exact() {
     assert_eq!(
         line(report, "total "),
         format!(
-            "total calls=19 reasks=0 in={inputs} out=190 cache_read=120 cache_write=30 \
+            "total calls=19 reserved=19 refused=0 in={inputs} out=190 cache_read=120 \
+             cache_write=30 \
              cost={total}"
         )
     );
@@ -311,20 +322,28 @@ async fn report_lines_are_exact() {
     assert!(!report.contains(SENTINEL));
 }
 
-/// A7, A8: a re-ask (the default `max_format_retries`) is its own call line, numbered by attempt,
-/// and counted in the totals; a step that passes after a re-ask passes.
+/// A7 as amended: no re-asks; a reply a host validator refuses is `Invalid` after one attempt,
+/// with the note that a build would re-ask, and every other step still runs.
 #[tokio::test(flavor = "multi_thread")]
-async fn reasks_are_listed_and_counted() {
+async fn invalid_reply_is_not_reasked() {
     let mut replies = happy(|_| usage(100, 20));
-    let short = reply(r#"{"values": [24]}"#, "end_turn", &usage(100, 20));
-    replies.insert(6, short);
+    replies[6] = reply(r#"{"values": [24]}"#, "end_turn", &usage(100, 20));
     let r = fake_run(&BASE, &replies).await;
-    assert!(r.run.passed, "{}", r.run.report);
-    let report = &r.run.report;
-    assert!(line(report, "call 7 ").starts_with("call 7 T extraction a1 "));
-    assert!(line(report, "call 8 ").starts_with("call 8 T extraction a2 "));
-    assert!(line(report, "role T ").starts_with("role T calls=4 reasks=1 "));
-    assert!(line(report, "total ").starts_with("total calls=20 reasks=1 "));
+    assert!(!r.run.passed);
+    let t = outcome(&r.run, Role::Target, "extraction");
+    assert!(
+        matches!(t, Outcome::Invalid { attempts: 1, first } if first.starts_with("there are 1 values")),
+        "{t:?}"
+    );
+    assert!(
+        r.run
+            .report
+            .contains("invalid after 1 attempt(s), a build would re-ask")
+    );
+    let step = r.run.steps.iter().find(|s| s.name == "extraction").unwrap();
+    assert_eq!(step.calls.len(), 1);
+    assert_eq!(r.fake.calls(), 19);
+    assert_eq!(live_lite::builder_config(r.cap).max_format_retries, 0);
 }
 
 /// A10 1: a structured call whose excess is above N is flagged.
@@ -378,41 +397,52 @@ async fn cap_refuses_the_crossing_call() {
         "{}",
         r.run.report
     );
+    // Tests m6: the reserved calls reconcile with the guard on the refusal path too.
+    assert!(
+        !r.run
+            .plumbing
+            .iter()
+            .any(|p| p.contains("the guard counts")),
+        "{:?}",
+        r.run.plumbing
+    );
+    assert!(
+        r.run.report.contains("would be exceeded"),
+        "{}",
+        r.run.report
+    );
     assert!(r.run.report.contains("result: FAIL"), "{}", r.run.report);
 }
 
-/// Bytes assumed for one echoed thinking block (its signature): not host-enforced; a larger
-/// one only raises that re-ask's own reservation, which the guard still checks.
-const SIGNATURE_BYTES: usize = 4096;
+/// Earlier artifacts a B phase carries in its data section (Phase 2: isolation; 3: and the
+/// decomposition; 4: and the parameters). Each is a reply the host accepted, so at most
+/// `max_reply_bytes` as B wrote it.
+fn carried_artifacts(name: &str) -> usize {
+    match name {
+        "phase 2" => 1,
+        "phase 3" => 2,
+        "phase 4" => 3,
+        _ => 0,
+    }
+}
 
-/// A re-ask of `req` as the host builds it at its largest (A5 b): the reply echoed (a thinking
-/// block and a text block of `cap` bytes, the run's `max_reply_bytes`) and the re-ask with a
-/// problem list of `cap` bytes as sent (`summarize`'s bound, D57 c).
-fn reask(req: &MessagesRequest, cap: usize) -> MessagesRequest {
+/// `req` with `pad` more bytes in its first message: an earlier artifact at its largest.
+fn padded(req: &MessagesRequest, pad: usize) -> MessagesRequest {
     let mut r = req.clone();
-    r.messages.push(Message {
-        role: MessageRole::Assistant,
-        content: vec![
-            InputBlock::Thinking {
-                thinking: Some(String::new()),
-                signature: "s".repeat(SIGNATURE_BYTES),
-            },
-            InputBlock::Text {
-                text: "x".repeat(cap),
-                cache_control: None,
-            },
-        ],
-    });
-    let frame = json!({"problems": [""]}).to_string().len();
-    let problem = "p".repeat(cap - frame);
-    r.messages.push(Message::user(prompts::reask(&[problem])));
+    if pad > 0 {
+        r.messages[0].content.push(InputBlock::Text {
+            text: "x".repeat(pad),
+            cache_control: None,
+        });
+    }
     r
 }
 
-/// The worst-case cost of `req` (A5 b): every prompt token billed (bytes, the injected format
-/// prompt, each echoed thinking block at `max_tokens`), as 5-minute cache writes when the
-/// request caches (B) and as input otherwise, and a reply at its full `max_tokens`, priced with
-/// `PriceTable::cost` at the tier the prompt falls in.
+/// The worst-case cost of `req` (A5 b): every prompt token billed (bytes and the injected
+/// format prompt; no thinking is ever echoed, as nothing is re-asked), as 5-minute cache writes
+/// when the request caches (B) and as input otherwise, and a reply at its full `max_tokens`,
+/// priced with `PriceTable::cost` at the tier the prompt falls in, with the US-only inference
+/// multiplier `server_default_bound` covers (Codex M2).
 fn worst_cost(prices: &PriceTable, req: &MessagesRequest) -> MicroUsd {
     let m = u64::from(req.max_tokens.get());
     let format = if req.format().is_some() {
@@ -420,11 +450,10 @@ fn worst_cost(prices: &PriceTable, req: &MessagesRequest) -> MicroUsd {
     } else {
         0
     };
-    let thinking = (req.messages.iter().flat_map(|m| &m.content))
-        .filter(|b| matches!(b, InputBlock::Thinking { .. }))
-        .count() as u64;
-    let prompt = json_len(req).unwrap() + format + thinking * m;
+    let prompt = json_len(req).unwrap() + format;
     let cached = req.cache_control.is_some();
+    let mut extra = serde_json::Map::new();
+    extra.insert("inference_geo".into(), json!("us"));
     let usage = Usage {
         tokens: TokenUsage {
             input_tokens: if cached { 0 } else { prompt },
@@ -436,42 +465,60 @@ fn worst_cost(prices: &PriceTable, req: &MessagesRequest) -> MicroUsd {
             ephemeral_5m_input_tokens: prompt,
             ephemeral_1h_input_tokens: 0,
         }),
+        extra,
         ..Usage::default()
     };
-    prices.cost(&usage, live_lite::MODEL).total()
+    let cost = prices.cost(&usage, live_lite::MODEL);
+    assert_eq!(cost.nonstandard(), ["inference_geo=us"]);
+    cost.total()
+}
+
+/// Codex M2: the worst case prices the US-only inference default (1.1x).
+#[test]
+fn worst_cost_covers_us_inference_default() {
+    let req = arc_llm::RoleConfig::default_for(Role::Target)
+        .request(vec![], vec![Message::user("q".repeat(5000))])
+        .unwrap();
+    let prices = PriceTable::bundled().unwrap();
+    let plain = Usage {
+        tokens: TokenUsage {
+            input_tokens: json_len(&req).unwrap(),
+            output_tokens: u64::from(req.max_tokens.get()),
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        },
+        ..Usage::default()
+    };
+    let base = prices.cost(&plain, live_lite::MODEL).total();
+    let worst = worst_cost(&prices, &req);
+    assert!(worst.0 * 10 >= base.0 * 11, "{worst} vs {base}");
 }
 
 /// A5 (b): the worst-case spend and the largest single reservation of the run's actual
-/// requests, printed for the manager to quote.
+/// requests, B's carried artifacts at the reply cap, printed for the manager to quote. With no
+/// re-asks (A7 as amended) every call of the plan is one request, so this is a bound on the
+/// plan: the only unbounded inputs left are `<` characters in carried artifacts, each sent as a
+/// six-byte escape.
 #[tokio::test(flavor = "multi_thread")]
 async fn worst_case_fits_the_cap() {
     let r = fake_run(&BASE, &happy(|_| usage(100, 20))).await;
     assert!(r.run.passed, "{}", r.run.report);
     let prices = PriceTable::bundled().unwrap();
     let config = live_lite::builder_config(r.cap);
-    let retries = config.max_format_retries;
+    assert_eq!(config.max_format_retries, 0);
     let reqs = r.fake.requests();
     let (mut spend, mut largest, mut calls) = (MicroUsd::ZERO, MicroUsd::ZERO, 0);
     let mut dearest = String::new();
     for step in &r.run.steps {
         for i in step.calls.clone() {
-            let mut req = reqs[i].clone();
-            let attempts = if step.kind == Kind::Structured {
-                1 + retries
-            } else {
-                1
-            };
-            for attempt in 0..attempts {
-                if attempt > 0 {
-                    req = reask(&req, config.max_reply_bytes);
-                }
-                calls += 1;
-                spend = spend + worst_cost(&prices, &req);
-                let reservation = prices.max_cost(&req).unwrap();
-                if reservation > largest {
-                    largest = reservation;
-                    dearest = format!("{} {} attempt {}", step.role, step.name, attempt + 1);
-                }
+            let pad = carried_artifacts(&step.name) * config.max_reply_bytes;
+            let req = padded(&reqs[i], pad);
+            calls += 1;
+            spend = spend + worst_cost(&prices, &req);
+            let reservation = prices.max_cost(&req).unwrap();
+            if reservation > largest {
+                largest = reservation;
+                dearest = format!("{} {}", step.role, step.name);
             }
         }
     }
@@ -481,7 +528,7 @@ async fn worst_case_fits_the_cap() {
         spend + largest,
         live_lite::LIVE_LITE_CAP
     );
-    assert_eq!(calls, 1 + 4 * 3 + 3 + 3 + 12);
+    assert_eq!(calls, 1 + 4 + 1 + 1 + 12);
     assert!(
         spend <= live_lite::LIVE_LITE_CAP,
         "worst-case spend {spend}"
@@ -708,7 +755,7 @@ async fn haiku_only_whatever_the_environment() {
         for i in step.calls.clone() {
             let req = &reqs[i];
             let want = match step.kind {
-                Kind::Calibration => live_lite::CALIBRATION_MAX_TOKENS,
+                Kind::Calibration => 64,
                 _ => live_lite::max_tokens(step.role),
             };
             assert_eq!(req.model, "claude-haiku-5-5", "{}", step.name);
@@ -821,4 +868,236 @@ async fn failing_run_report_lacks_the_key() {
     assert_eq!(r.fake.calls(), 0);
     assert!(!r.run.report.contains(SENTINEL));
     assert!(r.run.report.contains("result: FAIL"));
+    // Codex B7: attempted, reserved and refused calls are shown apart, and the reserved ones
+    // reconcile with the guard (which admitted none). B's phases and J and T were refused by the
+    // build budget before reaching the client; S and the calibration calls by the guard.
+    let report = &r.run.report;
+    assert!(line(report, "role S ").starts_with("role S calls=1 reserved=0 refused=1 "));
+    assert!(line(report, "role B ").starts_with("role B calls=8 reserved=0 refused=8 "));
+    assert!(line(report, "total ").starts_with("total calls=13 reserved=0 refused=13 "));
+    assert_eq!(line(report, "plumbing: "), "plumbing: ok");
+}
+
+/// Tests M1: the live client e2e builds goes through the clamp and the masking.
+#[test]
+fn live_client_is_clamped_and_masked() {
+    let mut h = hostile();
+    h.push(("ARC_LIVE".into(), "1".into()));
+    let pairs: Vec<(&str, &str)> = h.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let (client, cap) = live_lite::live_client(env(&pairs)).unwrap();
+    assert_eq!(cap, MicroUsd(250_000));
+    for role in Role::ALL {
+        assert_eq!(client.roles().get(role).model, "claude-haiku-5-5");
+        assert_eq!(
+            client.roles().get(role).max_tokens.get(),
+            live_lite::max_tokens(role)
+        );
+    }
+    assert!(!format!("{client:?}").contains(SENTINEL));
+}
+
+/// Codex B4: a key misplaced into a setup variable is named, never printed.
+#[test]
+fn setup_errors_name_variables_not_values() {
+    for var in [
+        "ARC_BUDGET_USD",
+        "ARC_MONTHLY_BUDGET_USD",
+        "ARC_HTTP_TIMEOUT_SECS",
+    ] {
+        let mut pairs = vec![
+            ("ARC_LIVE", "1"),
+            ("ANTHROPIC_API_KEY", SENTINEL),
+            ("ARC_BUDGET_USD", "0.25"),
+        ];
+        pairs.retain(|(k, _)| *k != var);
+        pairs.push((var, SENTINEL));
+        let e = live_lite::live_client(env(&pairs)).unwrap_err();
+        assert!(e.contains(var), "{e}");
+        assert!(!e.contains(SENTINEL), "{e}");
+    }
+}
+
+/// Tests M2: plumbing alone fails the run (a free client has no guard report).
+#[tokio::test(flavor = "multi_thread")]
+async fn plumbing_alone_fails_the_run() {
+    let roles = RoleConfigs::resolve(live_lite::lookup(env(&BASE))).unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    for r in happy(|_| usage(100, 20)) {
+        fake.push_raw(r);
+    }
+    let client = LlmClient::fake(roles, Arc::clone(&fake)).with_call_log();
+    let run = live_lite::run(Arc::new(client), MicroUsd(250_000)).await;
+    assert!(
+        run.steps.iter().all(|s| s.outcome == Outcome::Pass),
+        "{}",
+        run.report
+    );
+    assert!(!run.passed);
+    assert!(
+        run.report.ends_with("result: FAIL (plumbing)\n"),
+        "{}",
+        run.report
+    );
+}
+
+/// Tests m1: the D43 build budget is the cap `run` is given, not the constant.
+#[tokio::test(flavor = "multi_thread")]
+async fn build_budget_is_the_run_cap() {
+    let r = fake_run_with(&BASE, &happy(|_| usage(100, 20)), Some(MicroUsd(15_000))).await;
+    let o = outcome(&r.run, Role::Builder, "phase 1");
+    assert!(
+        matches!(o, Outcome::CapRefused(e) if e.contains("build cost cap")),
+        "{o:?}"
+    );
+}
+
+/// Tests m2, spec m1: the 8 KiB reply cap reaches the run's builder, and the outcome keeps the
+/// length and the cap.
+#[tokio::test(flavor = "multi_thread")]
+async fn reply_cap_reaches_the_builder() {
+    let mut replies = happy(|_| usage(100, 20));
+    let critique = "c".repeat(9 * 1024);
+    let verdict = json!({"pass": false, "critiques": [critique]}).to_string();
+    replies[5] = reply(&verdict, "end_turn", &usage(100, 20));
+    let r = fake_run(&BASE, &replies).await;
+    let o = outcome(&r.run, Role::Judge, "verdict");
+    assert_eq!(
+        o,
+        &Outcome::TooLarge {
+            len: verdict.len(),
+            cap: 8192
+        }
+    );
+    assert!(
+        r.run
+            .report
+            .contains(&format!("reply too large ({} > 8192 bytes)", verdict.len()))
+    );
+}
+
+/// Tests m4: S passes only on `end_turn` with non-empty text.
+#[tokio::test(flavor = "multi_thread")]
+async fn solve_needs_end_turn_and_text() {
+    for (text, stop) in [("   ", "end_turn"), ("The answer is 36.", "stop_sequence")] {
+        let mut replies = happy(|_| usage(100, 20));
+        replies[0] = reply(text, stop, &usage(100, 20));
+        let r = fake_run(&BASE, &replies).await;
+        let o = outcome(&r.run, Role::Source, "solve");
+        assert!(matches!(o, Outcome::Other(_)), "{stop}: {o:?}");
+        assert!(!r.run.passed);
+    }
+}
+
+/// Tests m5: a refusal is its own outcome.
+#[tokio::test(flavor = "multi_thread")]
+async fn refusal_is_its_own_outcome() {
+    let mut replies = happy(|_| usage(100, 20));
+    replies[5] = reply("no", "refusal", &usage(100, 1));
+    let r = fake_run(&BASE, &replies).await;
+    assert_eq!(outcome(&r.run, Role::Judge, "verdict"), &Outcome::Refused);
+}
+
+/// Codex B6: a truncated calibration call is truncated, not a pass.
+#[tokio::test(flavor = "multi_thread")]
+async fn truncated_calibration_is_truncated() {
+    let mut replies = happy(|_| usage(100, 20));
+    replies[9] = reply("{", "max_tokens", &usage(100, 64));
+    let r = fake_run(&BASE, &replies).await;
+    assert_eq!(
+        outcome(&r.run, Role::Builder, "cal phase 2 with"),
+        &Outcome::Truncated
+    );
+    assert!(!r.run.passed);
+}
+
+/// Codex M6, rust m2: a setup failure (a zero cap) reports every planned step, with no call.
+#[tokio::test(flavor = "multi_thread")]
+async fn zero_cap_reports_every_planned_step() {
+    let pairs = [("ANTHROPIC_API_KEY", SENTINEL), ("ARC_BUDGET_USD", "0")];
+    let r = fake_run(&pairs, &happy(|_| usage(100, 20))).await;
+    assert_eq!(r.fake.calls(), 0);
+    assert_eq!(r.run.steps.len(), 19);
+    let outcomes = r
+        .run
+        .report
+        .lines()
+        .filter(|l| l.starts_with("outcome "))
+        .count();
+    assert_eq!(outcomes, 19);
+    for s in &r.run.steps[1..] {
+        assert!(
+            matches!(&s.outcome, Outcome::CapRefused(e) if e.starts_with("setup: ")),
+            "{} {}: {:?}",
+            s.role,
+            s.name,
+            s.outcome
+        );
+    }
+    assert!(!r.run.passed);
+}
+
+/// Codex M5: extreme usage values cannot stop the report.
+#[tokio::test(flavor = "multi_thread")]
+async fn extreme_usage_still_prints_the_report() {
+    let mut replies = happy(|_| usage(100, 20));
+    replies[1] = reply(&texts()[1], "end_turn", &usage(u64::MAX, u64::MAX));
+    let r = fake_run(&BASE, &replies).await;
+    assert!(!r.run.passed);
+    assert!(r.run.report.contains("result: FAIL"), "{}", r.run.report);
+    let total = line(&r.run.report, "total ");
+    assert!(
+        total.contains(&format!("in={}", u128::from(u64::MAX) + 100)),
+        "{total}"
+    );
+}
+
+/// Codex B3: an API stop reason is never printed (a known name or `other`).
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_stop_reason_is_not_printed() {
+    let mut replies = happy(|_| usage(100, 20));
+    replies[0] = reply(&texts()[0], &format!("odd-{SENTINEL}"), &usage(100, 20));
+    let r = fake_run(&BASE, &replies).await;
+    assert!(!r.run.report.contains(SENTINEL), "{}", r.run.report);
+    assert!(line(&r.run.report, "call 1 ").contains(" stop=other "));
+    assert!(line(&r.run.report, "outcome S solve: ").contains("stop reason other"));
+}
+
+/// Codex M7: a call log that overflowed fails the run (the report could not list every call).
+#[tokio::test(flavor = "multi_thread")]
+async fn full_call_log_fails_the_run() {
+    let pairs = [
+        ("ANTHROPIC_API_KEY", SENTINEL),
+        ("ARC_BUDGET_USD", "0.000001"),
+    ];
+    let lookup = live_lite::lookup(env(&pairs));
+    let roles = RoleConfigs::resolve(&lookup).unwrap();
+    let mut config = BudgetConfig::from_env(&lookup).unwrap();
+    let dir = private_tempdir();
+    config.ledger_path = dir.path().join("ledger.jsonl");
+    config.run_id = format!("live-lite-test-{}", dir.path().display());
+    let cap = config.run_cap;
+    let guard = BudgetGuard::for_tests(config).unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let client = LlmClient::fake_paid(roles, Arc::clone(&fake), guard).with_call_log();
+    let req = client
+        .roles()
+        .get(Role::Source)
+        .request(vec![], vec![Message::user("q")])
+        .unwrap();
+    for _ in 0..arc_llm::call_log::CALL_LOG_CAP {
+        client
+            .complete(Role::Source, req.clone())
+            .await
+            .unwrap_err();
+    }
+    let run = live_lite::run(Arc::new(client), cap).await;
+    assert!(!run.passed);
+    assert!(
+        run.plumbing
+            .iter()
+            .any(|p| p.ends_with("calls were not logged (log full)")),
+        "{:?}",
+        run.plumbing
+    );
+    assert_eq!(fake.calls(), 0);
 }

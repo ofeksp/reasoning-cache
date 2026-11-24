@@ -18,18 +18,11 @@ mod live_lite;
 
 use std::sync::Arc;
 
-use arc_llm::{BudgetConfig, LlmClient};
-
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "live: spends real money (cap $0.25); only the user runs it, via `ARC_LIVE=1 scripts/gate live lite`"]
 async fn live_lite() {
-    let env = live_lite::lookup(|k| std::env::var(k).ok());
-    let client = LlmClient::live_from_env(&env)
-        .unwrap_or_else(|e| panic!("live-lite setup refused: {e}"))
-        .with_call_log();
-    let cap = BudgetConfig::from_env(&env)
-        .unwrap_or_else(|e| panic!("live-lite budget: {e}"))
-        .run_cap;
+    let (client, cap) = live_lite::live_client(|k| std::env::var(k).ok())
+        .unwrap_or_else(|e| panic!("live-lite setup refused: {e}"));
     let run = live_lite::run(Arc::new(client), cap).await;
     println!("{}", run.report);
     assert!(

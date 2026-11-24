@@ -31,7 +31,7 @@ use crate::error::{Phase, PhaseError};
 use crate::implement::{Feedback, HostEnv, HostFault, RunError, run_function};
 use crate::judge::{CandidateRun, Judge, Reference, Verdict};
 use crate::library::FunctionLibrary;
-use crate::phases::{Asker, Builder, checked};
+use crate::phases::{Asker, Builder, check_len, checked};
 use crate::{BuilderConfig, prompts, validate};
 
 /// One parameter as T sees it and an entry record keeps it: no value (D44 e, h). A store
@@ -370,7 +370,10 @@ impl Builder {
     /// the requests are byte-identical. `Ok(Err(problems))` when T's reply stayed invalid after
     /// its retries (the round fails); a build-budget refusal is [`RootError::CostCap`], any
     /// other T failure [`RootError::Model`]. Public for the `live-lite` gate (D62), which runs
-    /// one extraction with no compiled root; a build uses [`Self::validate_root`].
+    /// one extraction with no compiled root; a build uses [`Self::validate_root`]. The caller
+    /// checks Stage 2 relies on come first, with no call: the query within
+    /// [`BuilderConfig::max_query_bytes`] and not blank, and no parameter description repeated
+    /// (the payload is keyed by description); [`RootError::InvalidInput`].
     pub async fn extract_parameters(
         &self,
         query: &str,
@@ -378,6 +381,19 @@ impl Builder {
         round: u8,
     ) -> Result<Result<Outputs, Vec<String>>, RootError> {
         let phase = Phase::Extraction { round };
+        let mut problems = Vec::new();
+        if let Err(e) = check_len(phase, "query", query, self.config().max_query_bytes) {
+            problems.push(e.to_string());
+        }
+        for (i, spec) in specs.iter().enumerate() {
+            if specs[..i].iter().any(|s| s.description == spec.description) {
+                let d = validate::quote(&spec.description);
+                problems.push(format!("the parameter description {d} is repeated"));
+            }
+        }
+        if !problems.is_empty() {
+            return Err(RootError::InvalidInput { problems });
+        }
         let data = json!({ "round": round, "query": query, "parameters": specs });
         let (client, cfg, budget) = (self.client(), self.config(), self.budget());
         let schema = &self.schemas().extraction;

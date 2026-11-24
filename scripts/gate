@@ -190,18 +190,22 @@ run_full() {
 run_live() {
   export ARC_BUDGET_USD="${ARC_BUDGET_USD:-5}"
   step "live e2e (budget cap \$${ARC_BUDGET_USD})"
+  # No runner retries: a retried test is a new process with a new run id, so a new cap (D62).
   cargo nextest run --workspace --all-features --locked --no-tests=pass \
-    --run-ignored only -E 'binary(/^e2e/)' --test-threads 1
+    --run-ignored only -E 'binary(/^e2e/)' --test-threads 1 --retries 0
 }
 
 # `live lite` (D62): not cumulative, one cargo call, only the ignored test of e2e_live_lite. The
 # test clamps the cap to min(ARC_BUDGET_USD, $0.25) and pins Haiku whatever the environment says.
+# The raw ARC_BUDGET_USD is never printed (a misplaced key must not reach the output); no runner
+# retries (a retry would be a new process with a new run id, so a new cap). Its runner timeout is
+# in .config/nextest.toml.
 run_live_lite() {
   export ARC_BUDGET_USD="${ARC_BUDGET_USD:-0.25}"
   need cargo-nextest
-  step "live lite (Haiku 5.5, cap min(\$${ARC_BUDGET_USD}, \$0.25))"
+  step "live lite (Haiku 5.5, cap min(ARC_BUDGET_USD, \$0.25))"
   cargo nextest run -p arc-build --all-features --locked --no-tests=fail \
-    --run-ignored only -E 'binary(=e2e_live_lite)' --no-capture
+    --run-ignored only -E 'binary(=e2e_live_lite)' --no-capture --retries 0
 }
 
 if [[ "$level" == docs ]]; then

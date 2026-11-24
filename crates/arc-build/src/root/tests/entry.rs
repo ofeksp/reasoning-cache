@@ -107,3 +107,32 @@ async fn reply_schemas_are_the_sent_ones() {
         assert_eq!(b.reply_schema(phase), None, "{phase}");
     }
 }
+
+/// Codex M4 (round 1): repeated descriptions, an oversize or blank query are refused before
+/// any call.
+#[tokio::test]
+async fn extract_parameters_checks_inputs_before_any_call() {
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[&extracted(1, 2)]);
+    let b = builder_with(&fake, RoleConfigs::defaults(), cfg(1, 0));
+    let mut specs = stage2_specs();
+    let first = specs[0].description.clone();
+    specs[1].description = first;
+    let over = "x".repeat(b.config().max_query_bytes + 1);
+    for (query, specs, want) in [
+        (QUERY, specs.as_slice(), "is repeated"),
+        (over.as_str(), &stage2_specs()[..], "query"),
+        ("   ", &stage2_specs()[..], "query is empty"),
+    ] {
+        match b.extract_parameters(query, specs, 0).await {
+            Err(RootError::InvalidInput { problems }) => {
+                assert!(problems.iter().any(|p| p.contains(want)), "{problems:?}");
+            }
+            other => panic!("expected a caller error, got {other:?}"),
+        }
+    }
+    assert_eq!(fake.calls(), 0);
+    let at_cap = "x".repeat(b.config().max_query_bytes);
+    let ok = b.extract_parameters(&at_cap, &stage2_specs(), 0).await;
+    assert!(matches!(ok, Ok(Ok(_))), "{ok:?}");
+}

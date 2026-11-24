@@ -190,3 +190,86 @@ async fn a_transport_error_is_no_reply() {
     assert!(!c.replied);
     assert!(c.reservation.is_some());
 }
+
+/// Codex B3, security m3 (round 1): every string a live client's record holds is redacted:
+/// the requested model, fallbacks, an unknown stop reason, usage's extra fields.
+#[tokio::test]
+async fn live_client_redacts_every_string() {
+    let (_d, path) = ledger();
+    let mut body = response(
+        HAIKU,
+        &format!("weird-{SENTINEL}"),
+        &json!({"input_tokens": 3, "output_tokens": 1, "note": format!("k {SENTINEL}")}),
+    );
+    body["usage"]["iterations"] = json!([{"type": "message", "model": format!("it-{SENTINEL}"),
+        "input_tokens": 3, "output_tokens": 1, "x": [SENTINEL]}]);
+    let server = server_answering(ResponseTemplate::new(200).set_body_json(&body)).await;
+    let (client, _) = live(&server.uri(), roomy(&path));
+    let client = client.with_call_log();
+    let _ = client.complete(Role::Target, req(Role::Target)).await;
+    let mut in_model = req(Role::Source);
+    in_model.model = format!("m-{SENTINEL}");
+    let _ = client.complete(Role::Source, in_model).await;
+    let mut in_fallback = req(Role::Source);
+    in_fallback.fallbacks = Some(vec![FallbackEntry {
+        model: format!("fb-{SENTINEL}"),
+    }]);
+    let _ = client.complete(Role::Source, in_fallback).await;
+    let log = client.call_log();
+    assert_eq!(log.len(), 3);
+    assert_no_key(&format!("{log:?}"), "call log");
+    assert_eq!(
+        log[0].stop_reason,
+        Some(wire::StopReason::Other("weird-[redacted]".into()))
+    );
+    assert_eq!(log[1].model, "m-[redacted]");
+    assert_eq!(log[2].fallbacks, ["fb-[redacted]"]);
+}
+
+/// Codex M3, rust m1 (round 1): an undecodable reply whose usage the guard settled carries its
+/// charge into the log, an overshoot included.
+#[tokio::test]
+async fn records_the_charge_of_an_undecodable_settled_reply() {
+    for output in [1, 5_000_000] {
+        let (_d, path) = ledger();
+        let fake = Arc::new(FakeTransport::paid_for_test());
+        let mut body = response(
+            HAIKU,
+            "end_turn",
+            &json!({"input_tokens": 10, "output_tokens": output}),
+        );
+        body["content"] = json!([{"type": "text"}, 42]);
+        fake.push_raw(body.to_string());
+        let client = logged(&fake, roomy(&path));
+        let r = req(Role::Target);
+        let err = client.complete(Role::Target, r.clone()).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LlmError::Budget(BudgetError::Undecodable { settled: true, .. })
+            ),
+            "{err:?}"
+        );
+        let usage: wire::Usage = serde_json::from_value(body["usage"].clone()).unwrap();
+        let charged = PriceTable::bundled().unwrap().cost(&usage, HAIKU).total();
+        let c = &client.call_log()[0];
+        assert_eq!(c.cost, Some(charged), "output {output}");
+        assert_eq!(c.cost > c.reservation, output > 1);
+    }
+}
+
+/// Codex M7 (round 1): the log keeps at most `CALL_LOG_CAP` records and counts the rest.
+#[tokio::test]
+async fn is_bounded_across_repeated_guard_refusals() {
+    let (_d, path) = ledger();
+    let fake = Arc::new(FakeTransport::paid_for_test());
+    let r = req(Role::Source);
+    let client = logged(&fake, guard(&path, "run", estimate(&r) - 1, 100_000_000));
+    let cap = crate::call_log::CALL_LOG_CAP;
+    for _ in 0..cap + 3 {
+        client.complete(Role::Source, r.clone()).await.unwrap_err();
+    }
+    assert_eq!(client.call_log().len(), cap);
+    assert_eq!(client.call_log_dropped(), 3);
+    assert_eq!(fake.calls(), 0);
+}
