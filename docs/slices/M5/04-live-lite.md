@@ -94,7 +94,7 @@ conditions on the `arc-build` entry (2026-11-24, A9).
   under an environment that sets every override to something else. Fixed values: effort `low`
   for every role; `max_tokens` S 2048, B 4096, J 1024, T 1024, calibration calls 256 (raised from 64 in round-2 triage, so a
   conforming minimal object fits);
-  `max_reply_bytes` 8 KiB (D62 b, stricter than a build); D43 build budget = the run cap. The
+  `max_reply_bytes` 4 KiB (D62 b, stricter than a build; lowered from 8 KiB in round-2 triage so the escaped worst case fits A5 b); D43 build budget = the run cap. The
   implementer may change a value only if A5 (b) requires it, and the PR states the reason.
   A6 also masks the other variables `live_from_env` reads (spec review m1). Recording is off
   whatever `ARC_RECORD`/`ARC_FIXTURES_DIR` say, so no Haiku fixtures are written.
@@ -115,7 +115,7 @@ conditions on the `arc-build` entry (2026-11-24, A9).
   B phase is skipped when an earlier one failed, and reported as skipped). Every structured
   reply must pass D61 f's checks and the host validators exactly as in a build (no relaxed
   path). Each call's outcome is one of: pass; schema failure (`PhaseError::Schema`); validator
-  failure (`Invalid`); reply too large (over the 8 KiB cap); **truncated** (`max_tokens`, its own outcome, so a token
+  failure (`Invalid`); reply too large (over the reply cap); **truncated** (`max_tokens`, its own outcome, so a token
   limit is never mistaken for format drift); refused; cost-cap or guard refusal; transport or
   API error; unknown stop reason (`other`); skipped. A truncated *calibration* call is reported
   as truncated, but it does not fail the run: calibration reads only `usage` (round-2 triage).
