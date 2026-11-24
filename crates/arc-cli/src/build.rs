@@ -25,7 +25,9 @@ use arc_build::{
     build_cache, display_safe,
 };
 use arc_embed::{EMBEDDING_DIM, Embedder, FakeEmbedder};
-use arc_host::{ContainerBuild, ContainerError, FunctionBuildConfig, LlmPrimitivesConfig};
+use arc_host::{
+    ContainerBuild, ContainerError, ContainerJobs, FunctionBuildConfig, LlmPrimitivesConfig,
+};
 use arc_llm::{BudgetError, LlmClient, LlmError, MicroUsd, RoleConfigs, SetupError};
 use sha2::{Digest as _, Sha256};
 
@@ -239,10 +241,57 @@ pub(crate) fn live_setup_error(e: &LlmError) -> String {
 /// The host-build opt-in that M5/02 removed (D58 b, replaced by D60).
 const REMOVED_HOST_BUILD_ENV: &str = "ARC_ALLOW_HOST_BUILD";
 
-/// Checks the container environment of a live build for a config (D60): `ContainerBuild::check`
-/// in `arc build`, a fake engine in tests.
+/// Checks the container environment of a live build for a config, its probe registered in the
+/// job table (D60): `ContainerBuild::check` in `arc build`, a fake engine in tests.
 pub(crate) type ContainerCheck<'a> =
-    &'a dyn Fn(&FunctionBuildConfig) -> Result<ContainerBuild, ContainerError>;
+    &'a dyn Fn(&FunctionBuildConfig, &ContainerJobs) -> Result<ContainerBuild, ContainerError>;
+
+/// Polls for the first signal: `Some(name)` once it arrived (consumed), else `None`.
+pub(crate) type SignalPoll<'a> = &'a (dyn Fn() -> Option<&'static str> + Sync);
+
+/// [`live_build_config`] while `signal` is polled on another thread (C4): on the first signal
+/// the job table is stopped, which cancels and removes the probe container, and the run ends
+/// with exit 130 naming any removal that was not confirmed.
+pub(crate) fn preflight(
+    store_dir: &Path,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    check: ContainerCheck<'_>,
+    signal: SignalPoll<'_>,
+) -> Result<FunctionBuildConfig, RunError> {
+    let jobs = ContainerJobs::default();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let stopped = std::sync::Mutex::new(None);
+    let result = std::thread::scope(|s| {
+        s.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Some(name) = signal() {
+                    let note = unconfirmed_note(&jobs.stop_all());
+                    *stopped
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((name, note));
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+        let result = live_build_config(store_dir, lookup, check, &jobs);
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        result
+    });
+    let stopped = stopped
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((name, note)) = stopped {
+        return Err(RunError {
+            message: format!(
+                "interrupted ({name}) during the container checks; nothing was sent{}",
+                note.unwrap_or_default()
+            ),
+            code: INTERRUPTED,
+        });
+    }
+    result.map_err(RunError::from)
+}
 
 /// A live build's config (D60; M5/02 A1, A3 to A9), before the client: the removed opt-in, set
 /// to any value, is an error; then `check` checks the container environment for the container
@@ -252,6 +301,7 @@ pub(crate) fn live_build_config(
     store_dir: &Path,
     lookup: &dyn Fn(&str) -> Option<String>,
     check: ContainerCheck<'_>,
+    jobs: &ContainerJobs,
 ) -> Result<FunctionBuildConfig, String> {
     if lookup(REMOVED_HOST_BUILD_ENV).is_some() {
         return Err(format!(
@@ -261,7 +311,7 @@ pub(crate) fn live_build_config(
         ));
     }
     let config = FunctionBuildConfig::for_container(store_dir);
-    let container = check(&config).map_err(|e| {
+    let container = check(&config, jobs).map_err(|e| {
         format!(
             "a live build compiles model-written Rust in the container build environment, which \
              is not ready (nothing was sent): {}",
@@ -288,16 +338,27 @@ pub(crate) fn live_compile_gate() -> Result<(), String> {
     )
 }
 
-/// On an interrupt (C4): kills and removes the containers of this run's builds and refuses new
-/// ones; a note naming any whose removal was not confirmed.
-pub(crate) fn stop_containers(container: Option<&ContainerBuild>) -> Option<String> {
-    let unconfirmed = container.map_or_else(Vec::new, ContainerBuild::stop_all);
+/// A note naming containers whose removal was not confirmed, if any.
+fn unconfirmed_note(unconfirmed: &[String]) -> Option<String> {
     (!unconfirmed.is_empty()).then(|| {
         format!(
-            "; removing build container(s) {} was not confirmed: they may still be running",
+            "; removing container(s) {} was not confirmed: they may still be running",
             unconfirmed.join(", ")
         )
     })
+}
+
+/// After an interrupt (C4): kills and removes the containers of this run's builds and refuses
+/// new ones, **then** drops `runtime` (which waits for its blocking tasks, so a build thread
+/// blocked on a container must have been released first). A note naming any container whose
+/// removal was not confirmed.
+pub(crate) fn stop_then_drain(
+    runtime: tokio::runtime::Runtime,
+    container: Option<&ContainerBuild>,
+) -> Option<String> {
+    let note = unconfirmed_note(&container.map_or_else(Vec::new, ContainerBuild::stop_all));
+    drop(runtime);
+    note
 }
 
 /// The one client of the build (D53 b): replay with `--replay`, else the paid client, which
@@ -363,8 +424,8 @@ pub(crate) fn run(
     args: &BuildArgs,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<(), RunError> {
-    run_with_key(args, lookup, &user_key, &|config| {
-        ContainerBuild::check(lookup, config)
+    run_with_key(args, lookup, &user_key, &|config, jobs| {
+        ContainerBuild::check(lookup, config, jobs)
     })
 }
 
@@ -391,9 +452,19 @@ pub(crate) fn run_with_key(
         ),
     };
     check_store_path(&store_dir)?;
+    // Installed before the container checks, so a Ctrl-C during the probe removes it (C4).
+    let first_signal = std::sync::Mutex::new(
+        watch_signals().map_err(|e| format!("signal handlers: {}", safe(&e)))?,
+    );
+    let poll = || {
+        let mut rx = first_signal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        rx.try_recv().ok()
+    };
     let live = match args.replay {
         Some(_) => None,
-        None => Some(live_build_config(&store_dir, lookup, containers)?),
+        None => Some(preflight(&store_dir, lookup, containers, &poll)?),
     };
     if live.is_some() {
         live_compile_gate()?;
@@ -410,7 +481,9 @@ pub(crate) fn run_with_key(
     let key = key()?;
     check_store_holds_no_key(&store_dir, &key)?;
     let had_manifest = store_dir.join(MANIFEST_FILE).exists();
-    let first_signal = watch_signals().map_err(|e| format!("signal handlers: {}", safe(&e)))?;
+    let first_signal = first_signal
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // A multi-thread runtime: the driver refuses a current-thread one with primitives (D46 d).
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -440,11 +513,12 @@ pub(crate) fn run_with_key(
     // its blocked build thread returns. Dropping the runtime waits for its blocking tasks: a
     // host guest build still running ends under its own timeout and watchdog, not orphaned (a
     // second signal exits at once instead, `watch_signals`).
-    let unconfirmed = outcome
-        .is_err()
-        .then(|| stop_containers(container.as_ref()))
-        .flatten();
-    drop(runtime);
+    let unconfirmed = if outcome.is_err() {
+        stop_then_drain(runtime, container.as_ref())
+    } else {
+        drop(runtime);
+        None
+    };
     match outcome {
         Ok(result) => result.map_err(RunError::from),
         Err(signal) => {

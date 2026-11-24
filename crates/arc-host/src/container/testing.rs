@@ -14,14 +14,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use super::discovery::{Kind, Runtime};
 use super::runner::{Bounds, Call, End, Runner};
-use super::{ContainerBuild, ContainerError, Kind, Runtime, inputs_label};
+use super::{ContainerBuild, ContainerError, ContainerJobs, inputs_label};
 use crate::FunctionBuildConfig;
 
 /// Answers one call, or `None` to fall through to the working engine.
 pub(crate) type Responder = dyn Fn(&Call, Option<&[u8]>, &AtomicBool) -> Option<End> + Send + Sync;
 
-/// One recorded call: the invocation and what was written on stdin (read by this crate's tests).
+/// One recorded call: the invocation, what was written on stdin and its bounds (read by this
+/// crate's tests).
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub(crate) struct Recorded {
@@ -63,16 +65,24 @@ pub(crate) fn flag(args: &[OsString], name: &str) -> Option<String> {
         .find_map(|a| a.to_str()?.strip_prefix(&prefix).map(str::to_owned))
 }
 
-/// What a probe of a correctly isolating engine reports for the run `args`.
+/// What a probe of a correctly isolating engine reports for the run `args`
+/// (`… probe <as KiB>`).
 pub(crate) fn good_probe(args: &[OsString]) -> String {
     let memory = flag(args, "--memory").unwrap();
     let pids = flag(args, "--pids-limit").unwrap();
     let cpus: u64 = flag(args, "--cpus").unwrap().parse().unwrap();
+    let cpu = flag(args, "--ulimit=cpu").unwrap().replace(':', " ");
+    let fsize = flag(args, "--ulimit=fsize").unwrap().replace(':', " ");
+    let as_kib: u64 = args.last().unwrap().to_str().unwrap().parse().unwrap();
     format!(
-        "uid 65534\nnet lo\nrootfs ro\nmemory.max {memory}\nmemory.swap.max 0\npids.max {pids}\n\
-         cpu.max {} 100000\nswaptotal 0\nenv PATH\nenv HOME\nenv HOSTNAME\nenv RUSTUP_HOME\n\
-         env CARGO_HOME\nenv RUST_VERSION\nend\n",
-        cpus * 100_000
+        "uid 65534\nnet lo\nrootfs ro\nmount /\nmount /proc\nmount /proc/kcore\nmount /dev/shm\n\
+         mount /sys/fs/cgroup\nmount /scratch\nmount /tmp\nmount /etc/hosts\n\
+         memory.max {memory}\nmemory.swap.max 0\npids.max {pids}\ncpu.max {} 100000\n\
+         swaptotal 0\nrlimit cpu {cpu}\nrlimit fsize {fsize}\nrlimit core 0 0\n\
+         rlimit as {as_b} {as_b}\nenv PATH\nenv HOME\nenv HOSTNAME\nenv RUSTUP_HOME\n\
+         env CARGO_HOME\nenv RUST_VERSION\nenv-ok\nend\n",
+        cpus * 100_000,
+        as_b = as_kib * 1024,
     )
 }
 
@@ -89,6 +99,11 @@ pub(crate) fn frame_source(frame: &[u8]) -> &[u8] {
     &frame[newline + 1..]
 }
 
+/// Whether `call` starts a container running `entry.sh <mode> …`.
+pub(crate) fn is_run(call: &Call, mode: &str) -> bool {
+    call.args.first().is_some_and(|a| a == "run") && call.args.iter().any(|a| a == mode)
+}
+
 impl FakeRunner {
     pub(crate) fn push(&self, responder: Box<Responder>) {
         self.overrides.lock().unwrap().push(responder);
@@ -101,7 +116,6 @@ impl FakeRunner {
 
     fn working(call: &Call, stdin: Option<&[u8]>) -> End {
         let first = call.args.first().and_then(|a| a.to_str()).unwrap_or("");
-        let last = call.args.last().and_then(|a| a.to_str()).unwrap_or("");
         match first {
             "context" => exited(0, b"unix:///var/run/docker.sock\n"),
             "info" => exited(0, b"17179869184 8 false\n"),
@@ -109,8 +123,9 @@ impl FakeRunner {
                 0,
                 format!("{FAKE_IMAGE_ID} {}\n", inputs_label()).as_bytes(),
             ),
+            "container" => exited(0, b"false\n"),
             "rm" => exited(0, b""),
-            "run" if last == "probe" => exited(0, good_probe(&call.args).as_bytes()),
+            "run" if is_run(call, "probe") => exited(0, good_probe(&call.args).as_bytes()),
             "run" => {
                 let wasm = fake_wasm(frame_source(stdin.unwrap_or_default()));
                 let mut reply = format!("ARC-REPLY ok 0 {}\n", wasm.len()).into_bytes();
@@ -129,6 +144,9 @@ impl Runner for Arc<FakeRunner> {
             stdin: stdin.map(<[u8]>::to_vec),
             bounds,
         });
+        if cancel.load(Ordering::Relaxed) {
+            return End::Cancelled;
+        }
         let overrides = self.overrides.lock().unwrap();
         for responder in overrides.iter() {
             if let Some(end) = responder(call, stdin, cancel) {
@@ -141,15 +159,20 @@ impl Runner for Arc<FakeRunner> {
 }
 
 /// The runtime the fake engine is reached through.
-pub(crate) fn fake_docker() -> Runtime {
+pub(crate) fn fake_runtime(kind: Kind) -> Runtime {
+    let name = match kind {
+        Kind::Docker => "docker",
+        Kind::Podman => "podman",
+    };
     Runtime {
-        path: PathBuf::from("/fake/bin/docker"),
-        kind: Kind::Docker,
+        path: PathBuf::from(format!("/fake/bin/{name}")),
+        kind,
+        cli_path: OsString::from("/fake/bin:/usr/bin:/bin"),
     }
 }
 
 /// A scripted engine for other crates' tests: a working local docker engine with a current
-/// image, whose build runs can be made to block until they are cancelled.
+/// image, whose build or probe runs can be made to block until they are cancelled.
 #[derive(Debug, Clone, Default)]
 pub struct FakeEngine {
     runner: Arc<FakeRunner>,
@@ -161,14 +184,12 @@ impl FakeEngine {
         Self::default()
     }
 
-    /// Build runs block until they are cancelled ([`ContainerBuild::stop_all`]) or `limit`
-    /// passes (then they report a timeout).
+    /// Runs of `entry.sh <mode>` (`build` or `probe`) block until they are cancelled
+    /// ([`ContainerJobs::stop_all`]) or `limit` passes (then they report a timeout).
     #[must_use]
-    pub fn with_blocking_builds(self, limit: Duration) -> Self {
+    pub fn with_blocking(self, mode: &'static str, limit: Duration) -> Self {
         self.runner.push(Box::new(move |call, _, cancel| {
-            let is_build = call.args.first().is_some_and(|a| a == "run")
-                && call.args.iter().any(|a| a == "build");
-            if !is_build {
+            if !is_run(call, mode) {
                 return None;
             }
             let start = std::time::Instant::now();
@@ -183,14 +204,30 @@ impl FakeEngine {
         self
     }
 
+    /// [`Self::with_blocking`] for build runs.
+    #[must_use]
+    pub fn with_blocking_builds(self, limit: Duration) -> Self {
+        self.with_blocking("build", limit)
+    }
+
     /// Checks this engine for `config` as [`ContainerBuild::check`] checks a real one.
     pub fn check(&self, config: &FunctionBuildConfig) -> Result<ContainerBuild, ContainerError> {
-        let lookup = |k: &str| (k == "PATH").then(|| "/usr/bin:/bin".to_owned());
+        self.check_in(config, &ContainerJobs::default())
+    }
+
+    /// [`Self::check`] with the probe registered in `jobs`.
+    pub fn check_in(
+        &self,
+        config: &FunctionBuildConfig,
+        jobs: &ContainerJobs,
+    ) -> Result<ContainerBuild, ContainerError> {
+        let lookup = |_: &str| None;
         ContainerBuild::check_with(
             Box::new(Arc::clone(&self.runner)),
-            fake_docker(),
+            fake_runtime(Kind::Docker),
             &lookup,
             config,
+            jobs,
         )
     }
 
@@ -207,12 +244,32 @@ impl FakeEngine {
             .collect()
     }
 
+    /// How many containers running `entry.sh <mode>` were started.
+    pub fn started(&self, mode: &str) -> usize {
+        let calls = self.runner.calls.lock().unwrap();
+        calls.iter().filter(|r| is_run(&r.call, mode)).count()
+    }
+
     /// How many build containers were started.
     pub fn builds_started(&self) -> usize {
-        self.calls()
-            .iter()
-            .filter(|c| c.first().is_some_and(|a| a == "run") && c.iter().any(|a| a == "build"))
-            .count()
+        self.started("build")
+    }
+
+    /// The job identities removed (`rm --force <job>`), in order.
+    pub fn removed(&self) -> Vec<String> {
+        (self.calls().into_iter())
+            .filter(|c| c.len() == 3 && c[0] == "rm" && c[1] == "--force")
+            .map(|c| c[2].clone())
+            .collect()
+    }
+
+    /// The job identity of each container running `entry.sh <mode>`, in order.
+    pub fn jobs(&self, mode: &str) -> Vec<String> {
+        let calls = self.runner.calls.lock().unwrap();
+        (calls.iter())
+            .filter(|r| is_run(&r.call, mode))
+            .filter_map(|r| flag(&r.call.args, "--name"))
+            .collect()
     }
 
     #[cfg(test)]

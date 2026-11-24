@@ -57,7 +57,7 @@ fn run_checked(args: &BuildArgs, vars: &[(&str, &str)], check: ContainerCheck<'_
 }
 
 /// A container check that fails the test: replayed builds and refusals before it never call it.
-fn no_check(_: &FunctionBuildConfig) -> Result<ContainerBuild, ContainerError> {
+fn no_check(_: &FunctionBuildConfig, _: &ContainerJobs) -> Result<ContainerBuild, ContainerError> {
     panic!("the container environment was checked")
 }
 
@@ -81,9 +81,9 @@ fn run_full(
         let key = StoreKey::at(&key_dir.join("store.key")).map_err(|e| e.to_string())?;
         Ok(key)
     };
-    let counted = |config: &FunctionBuildConfig| {
+    let counted = |config: &FunctionBuildConfig, jobs: &ContainerJobs| {
         checked.set(true);
-        check(config)
+        check(config, jobs)
     };
     let result = run_with_key(args, &lookup, &key, &counted);
     Ran {
@@ -199,7 +199,7 @@ fn a4_each_container_refusal_creates_nothing_and_sends_nothing() {
     for (refusal, fix) in refusals {
         let dir = private_tempdir();
         let args = live_args(dir.path());
-        let check = |_: &FunctionBuildConfig| Err(refusal());
+        let check = |_: &FunctionBuildConfig, _: &ContainerJobs| Err(refusal());
         let ran = run_checked(&args, &LIVE_VARS, &check);
         let e = ran.result.as_ref().unwrap_err();
         assert_eq!(e.code, 1);
@@ -224,12 +224,12 @@ fn a1_a9_a10_a_working_container_environment_is_still_refused_for_d55_e() {
     let dir = private_tempdir();
     let args = live_args(dir.path());
     let seen = RefCell::new(None);
-    let check = |config: &FunctionBuildConfig| {
+    let check = |config: &FunctionBuildConfig, jobs: &ContainerJobs| {
         *seen.borrow_mut() = Some(matches!(
             config.toolchain(),
             Err(arc_host::ToolchainError::NotUsed)
         ));
-        engine.check(config)
+        engine.check_in(config, jobs)
     };
     let ran = run_checked(&args, &LIVE_VARS, &check);
     let e = ran.result.as_ref().unwrap_err();
@@ -250,11 +250,7 @@ fn a1_a9_a10_a_working_container_environment_is_still_refused_for_d55_e() {
     assert_eq!(*seen.borrow(), Some(true), "A9: no host toolchain resolved");
     assert_nothing_created(dir.path(), &ran);
     // A1, A8: the engine was checked, the probe ran, and no build container was started.
-    let calls = engine.calls();
-    assert!(
-        calls.iter().any(|c| c.last().is_some_and(|a| a == "probe")),
-        "{calls:?}"
-    );
+    assert_eq!(engine.started("probe"), 1, "{:?}", engine.calls());
     assert_eq!(engine.builds_started(), 0);
 }
 
@@ -264,8 +260,13 @@ fn a1_a9_a10_a_working_container_environment_is_still_refused_for_d55_e() {
 fn a1_the_live_config_builds_in_the_container() {
     let engine = FakeEngine::working();
     let dir = private_tempdir();
-    let config =
-        live_build_config(&dir.path().join("store"), &|_| None, &|c| engine.check(c)).unwrap();
+    let config = live_build_config(
+        &dir.path().join("store"),
+        &|_| None,
+        &|c, j| engine.check_in(c, j),
+        &ContainerJobs::default(),
+    )
+    .unwrap();
     let container = config.container().expect("container mode");
     assert_eq!(container.image_id(), engine_image_id(&engine));
     let built = arc_host::build_component(
@@ -328,66 +329,90 @@ fn inputs_and_store_path_are_checked_before_the_container() {
     assert!(ran.result.unwrap_err().message.contains("--query"));
 }
 
-/// C4: on the interrupt the containers of the run's builds are killed and removed before
-/// `arc build` exits 130, so a blocked build thread returns; no new container starts after.
-#[test]
-fn c4_an_interrupt_stops_the_running_container_build() {
-    let engine = FakeEngine::working().with_blocking_builds(Duration::from_secs(60));
-    let dir = private_tempdir();
-    let config =
-        live_build_config(&dir.path().join("store"), &|_| None, &|c| engine.check(c)).unwrap();
-    let container = config.container().cloned();
-    let cache = dir.path().join("cache");
-    let thread = {
-        let (config, cache) = (config.clone(), cache.clone());
-        std::thread::spawn(move || {
-            arc_host::build_component(
-                "pub fn run() -> Result<(), String> {\n    Ok(())\n}\n",
-                &arc_host::SourceGate::default(),
-                &cache,
-                &config,
-            )
-        })
-    };
+const ECHO: &str = "pub fn run() -> Result<(), String> {\n    Ok(())\n}\n";
+
+/// Waits (at most 10 s) until `engine` started a container running `entry.sh <mode>`.
+fn wait_started(engine: &FakeEngine, mode: &str) {
     let start = std::time::Instant::now();
-    while engine.builds_started() == 0 {
-        assert!(start.elapsed() < Duration::from_secs(10));
+    while engine.started(mode) == 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "no {mode} started"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// C4: after the interrupt `stop_then_drain` kills and removes the running build's container
+/// **before** the runtime drains, so dropping the runtime (which waits for the blocked build
+/// task) returns at once instead of after the build's 60 s; no new container starts after.
+#[test]
+fn c4_an_interrupt_stops_the_running_container_build_before_the_runtime_drains() {
+    let engine = FakeEngine::working().with_blocking_builds(Duration::from_secs(60));
+    let dir = private_tempdir();
+    let check = |c: &FunctionBuildConfig, j: &ContainerJobs| engine.check_in(c, j);
+    let jobs = ContainerJobs::default();
+    let config = live_build_config(&dir.path().join("store"), &|_| None, &check, &jobs).unwrap();
+    let container = config.container().cloned();
+    let cache = dir.path().join("cache");
+    let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+    let (task_config, task_cache) = (config.clone(), cache.clone());
+    let task = runtime.spawn_blocking(move || {
+        arc_host::build_component(
+            ECHO,
+            &arc_host::SourceGate::default(),
+            &task_cache,
+            &task_config,
+        )
+    });
+    wait_started(&engine, "build");
+    let start = std::time::Instant::now();
     assert_eq!(
-        stop_containers(container.as_ref()),
+        stop_then_drain(runtime, container.as_ref()),
         None,
         "removal confirmed"
     );
-    let e = interrupted("SIGINT", &dir.path().join("store"), false);
-    assert_eq!(e.code, INTERRUPTED);
     assert!(
-        thread.join().unwrap().is_err(),
-        "the blocked build returned"
+        start.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        start.elapsed()
     );
-    assert!(start.elapsed() < Duration::from_secs(10));
-    let calls = engine.calls();
-    let job = calls
-        .iter()
-        .filter(|c| c[0] == "run" && c.iter().any(|a| a == "build"))
-        .find_map(|c| {
-            c.iter()
-                .find_map(|a| a.strip_prefix("--name=").map(str::to_owned))
-        })
-        .unwrap();
-    assert!(
-        calls.iter().any(|c| *c == ["rm", "--force", job.as_str()]),
-        "{calls:?}"
-    );
-    // No new container after the interrupt.
-    let again = arc_host::build_component(
-        "pub fn run() -> Result<(), String> {\n    Ok(())\n}\n",
-        &arc_host::SourceGate::default(),
-        &cache,
-        &config,
-    );
+    drop(task);
+    assert_eq!(engine.removed().last(), engine.jobs("build").last());
+    let again = arc_host::build_component(ECHO, &arc_host::SourceGate::default(), &cache, &config);
     assert!(again.is_err());
     assert_eq!(engine.builds_started(), 1);
+    // A removal that is not confirmed is named.
+    assert_eq!(
+        unconfirmed_note(&["arc-build-x".to_owned()]).unwrap(),
+        "; removing container(s) arc-build-x was not confirmed: they may still be running"
+    );
+}
+
+/// C4: a signal during the container checks stops and removes the probe container and ends
+/// the run with exit 130; nothing is created or sent.
+#[test]
+fn c4_an_interrupt_during_the_container_checks_removes_the_probe() {
+    let engine = FakeEngine::working().with_blocking("probe", Duration::from_secs(60));
+    let dir = private_tempdir();
+    let check = |c: &FunctionBuildConfig, j: &ContainerJobs| engine.check_in(c, j);
+    let signal = || (engine.started("probe") > 0).then_some("SIGINT");
+    let start = std::time::Instant::now();
+    let e = preflight(&dir.path().join("store"), &|_| None, &check, &signal).unwrap_err();
+    assert_eq!(e.code, INTERRUPTED);
+    assert!(
+        e.message
+            .contains("interrupted (SIGINT) during the container checks"),
+        "{}",
+        e.message
+    );
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert_eq!(engine.removed(), engine.jobs("probe"));
+    assert!(!dir.path().join("store").exists());
+    // Without a signal the checks pass.
+    let engine = FakeEngine::working();
+    let check = |c: &FunctionBuildConfig, j: &ContainerJobs| engine.check_in(c, j);
+    preflight(&dir.path().join("store"), &|_| None, &check, &|| None).unwrap();
 }
 
 // ---- C: the store must not hold the signing key (D58 c) -------------------------------------

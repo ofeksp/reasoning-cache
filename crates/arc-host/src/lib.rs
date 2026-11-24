@@ -54,7 +54,7 @@ pub mod source_gate;
 mod tests;
 pub mod toolchain;
 
-pub use container::{ContainerBuild, ContainerError};
+pub use container::{ContainerBuild, ContainerError, ContainerJobs};
 pub use engine::{
     GUEST_INSTANCES, GUEST_MEMORIES, HostConfig, HostEngine, MAX_JSON_DEPTH_LIMIT,
     MEMORY_GUARD_BYTES,

@@ -184,13 +184,21 @@ pub enum HostError {
         if *group_killed { "" } else { " (process-group kill failed; only cargo was killed)" }
     )]
     BuildMemoryExceeded {
-        /// The process group's summed RSS when it was measured over the cap. In a container
-        /// build (D60) the container memory limit: the engine reports the kill, not a size.
+        /// The process group's summed RSS when it was measured over the cap.
         rss: u64,
         /// The configured cap.
         max: u64,
         /// Whether the whole process group was killed.
         group_killed: bool,
+    },
+    /// A container build (D60) had a process killed by the container's memory limit (the
+    /// count in its reply, or the engine's OOM state; M5/02 B8). A host fault like
+    /// [`HostError::BuildMemoryExceeded`]; it wins over the compiler failure the kill causes.
+    /// Embeds the limit only: the engine reports the kill, not a measured size.
+    #[error("container build ran out of memory: its limit of {limit} bytes killed a process")]
+    ContainerOutOfMemory {
+        /// The container memory limit.
+        limit: u64,
     },
     /// A container build (D60) got no valid reply: no reply, a truncated or malformed one,
     /// bytes after it, an exit the reply does not explain, or an interrupt. The engine's

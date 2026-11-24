@@ -3,11 +3,11 @@
 # (an explicit list of files: no .env, target/ or .git) and labels the image with the digest
 # of exactly those bytes. Building the image is the only step that uses the network.
 #
-# PLACEHOLDER DIGEST: the base must be pinned by digest. The all-zero digest below is a
-# placeholder, not a real image; `scripts/container-image` refuses to build while it is all
-# zeros. Replace it with the digest of rust:1.100.0-slim-bookworm, checked by hand, e.g. with
-# `docker buildx imagetools inspect docker.io/library/rust:1.100.0-slim-bookworm`.
-FROM docker.io/library/rust:1.100.0-slim-bookworm@sha256:0000000000000000000000000000000000000000000000000000000000000000
+# The base is pinned by digest: the multi-platform OCI index of rust:1.100.0-slim-bookworm as
+# Docker Hub served it on 2026-11-24 (registry HEAD of the manifest, Docker-Content-Digest).
+# To move it, check the new digest by hand, e.g. with
+# `docker buildx imagetools inspect docker.io/library/rust:<toolchain>-slim-bookworm`.
+FROM docker.io/library/rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126
 
 # Exactly the pinned toolchain (the base's) and the wasm32-wasip2 std; stable links to its
 # cargo/rustc and wasm linker for the entry script; the C compiler of the locked build scripts

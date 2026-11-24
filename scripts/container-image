@@ -7,7 +7,8 @@
 # usage: scripts/container-image
 #   ARC_CONTAINER_RUNTIME  docker or podman by absolute path (default: docker, else podman, on PATH)
 #   ARC                    the arc binary (default: `cargo run --locked --quiet -p arc-cli --`)
-#   ARC_IMAGE_TIMEOUT      deadline of the image build in whole seconds (default 1800)
+#   ARC_IMAGE_TIMEOUT      one deadline in whole seconds for every step (writing the context,
+#                          the build, the inspect; default 1800)
 #
 # The build context is written by `arc container-context` from the copies embedded in that arc
 # binary (an explicit file list: no .env, target/ or .git), and the image is labelled with the
@@ -26,31 +27,40 @@ deadline="${ARC_IMAGE_TIMEOUT:-1800}"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
+start=$SECONDS
+
+# Runs "$@" (stdout to $work/out) within what is left of the one deadline; past it the command
+# is stopped and the script fails.
+bounded() {
+  local what="$1" pid
+  shift
+  "$@" >"$work/out" &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if ((SECONDS - start >= deadline)); then
+      kill -TERM "$pid" 2>/dev/null || true
+      sleep 2
+      kill -KILL "$pid" 2>/dev/null || true
+      die "$what passed the deadline of ${deadline}s and was stopped (ARC_IMAGE_TIMEOUT)"
+    fi
+    sleep 1
+  done
+  wait "$pid" || die "$what failed"
+}
+
 if [[ -n "${ARC:-}" ]]; then arc=("$ARC"); else arc=(cargo run --locked --quiet -p arc-cli --); fi
-"${arc[@]}" container-context "$work/context" >"$work/out" || die "arc container-context failed"
+bounded "arc container-context" "${arc[@]}" container-context "$work/context"
 image="$(sed -n 's/^image //p' "$work/out")"
 label="$(sed -n 's/^label //p' "$work/out")"
 [[ -n "$image" && "$label" =~ ^sha256:[0-9a-f]{64}$ ]] ||
   die "arc container-context printed no image and inputs label"
 if grep -Eq '^FROM .*@sha256:0{64}([[:space:]]|$)' "$work/context/Containerfile"; then
-  die "refusing to build: container/Containerfile pins its base image to the placeholder digest; \
-replace it with the real digest of the base image (see the comment there)"
+  die "refusing to build: container/Containerfile pins its base image to the all-zero \
+placeholder digest; pin the real digest of the base image (see the comment there)"
 fi
 
-echo "container-image: building $image with $runtime (deadline ${deadline}s)"
-"$runtime" build --pull --label "org.reasoning-cache.inputs=$label" --tag "$image" \
-  --file "$work/context/Containerfile" "$work/context" &
-pid=$!
-start=$SECONDS
-while kill -0 "$pid" 2>/dev/null; do
-  if ((SECONDS - start >= deadline)); then
-    kill -TERM "$pid" 2>/dev/null || true
-    sleep 2
-    kill -KILL "$pid" 2>/dev/null || true
-    die "the image build passed its deadline of ${deadline}s and was stopped (ARC_IMAGE_TIMEOUT)"
-  fi
-  sleep 1
-done
-wait "$pid" || die "the image build failed"
-size="$("$runtime" image inspect --format '{{.Size}}' "$image")" || die "cannot inspect $image"
-echo "container-image: built $image, $size bytes, inputs $label"
+echo "container-image: building $image with $runtime (one deadline of ${deadline}s for every step)"
+bounded "the image build" "$runtime" build --pull --label "org.reasoning-cache.inputs=$label" \
+  --tag "$image" --file "$work/context/Containerfile" "$work/context"
+bounded "the image inspect" "$runtime" image inspect --format '{{.Size}}' "$image"
+echo "container-image: built $image, $(cat "$work/out") bytes, inputs $label"
