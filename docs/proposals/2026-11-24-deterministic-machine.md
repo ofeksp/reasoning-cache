@@ -1,6 +1,6 @@
 # Proposal: Deterministic machine with S fallback (no LLM on the hit path)
 
-**Status:** proposed
+**Status:** declined: parked by the user (2026-11-24) as `docs/ideas.md` I4, to be decided after M6; its M5 hooks were accepted (`docs/PLAN.md`, M5 spec decisions) and its extractor starts with a no-model baseline
 **Date:** 2026-11-24 **From:** discussion session "deterministic machine research"
 **Area:** new post-M6 milestone; `arc-build` (training data, compiling), `arc-embed`
 (scorer model), invocation pipeline (M5), `arc-eval` (M6) **Starts from:** `I1` and `I2` in

@@ -56,6 +56,10 @@ the M5 slice specs; each lead records the one it implements as a D-row.
 - **`live-lite` gate:** added to M5 as a slice: a few real, cheap model calls (cents) that check
   real replies still fit the formats, run before any bigger paid run. Each run still needs the
   user's go (spend rule unchanged).
+- **Hooks for a later deterministic mode** (`docs/ideas.md` I4): IS1 logs the top two scores and
+  their margin, not only hit or miss; every Phase 3 parameter carries an explicit type (number,
+  money, percent, …) next to its valid range; misses and fallbacks to S are logged for offline
+  review. Nothing changes the cache at run time.
 
 Dependencies: M1 → M3 → M4 → M5 → M6. M2 runs in parallel with M1 (different crates).
 
