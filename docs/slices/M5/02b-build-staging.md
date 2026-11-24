@@ -1,7 +1,9 @@
 # Slice 02b: build staging, cancellation and the live-build switch (M5)
 
-**Branch:** `m5/02b-build-staging` **Depends on:** M5/02a (#150, merged) and M5/02c (#155). 02b
-merges last, so it carries A7, the lifting of 02a's A10 (manager decision 2026-11-24, option 2).
+**Branch:** `m5/02b-build-staging` **Depends on:** M5/02a (#150, merged) and M5/02c (#155). Whichever
+of 02b and 02b2 (embedding bounds, `02b2-embed-bounds.md`) merges last carries A7, the lifting
+of 02a's A10 (manager decisions 2026-11-24, option 2 and the 02b2 split). If 02b merges first,
+C1 moves to 02b2.
 **Classification:** code; paper semantics or money: money yes (it opens live builds, and it
 changes what a build can write after its deadline); sandbox, generated code, network, secrets,
 money or `unsafe`: **yes**
