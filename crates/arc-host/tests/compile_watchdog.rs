@@ -370,7 +370,7 @@ fn host_build_group_dies_with_the_process() {
     std::fs::write(
         &cargo,
         format!(
-            "#!/bin/sh\necho $$ > '{}'\nexec /bin/sleep 60\n",
+            "#!/bin/sh\necho $$ > '{}'\nexec /bin/sleep 30\n",
             pid_file.display()
         ),
     )
@@ -396,10 +396,11 @@ fn host_build_group_dies_with_the_process() {
     let pid = rustix::process::Pid::from_raw(pid).unwrap();
     let start = Instant::now();
     while rustix::process::test_kill_process(pid).is_ok() {
-        if start.elapsed() > Duration::from_secs(3) {
-            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
-            panic!("the build's cargo outlived the watchdog's exit");
-        }
+        // No kill on failure: the pid may already be reused; the fake ends on its own (30 s).
+        assert!(
+            start.elapsed() <= Duration::from_secs(3),
+            "the build's cargo outlived the watchdog's exit"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
 }

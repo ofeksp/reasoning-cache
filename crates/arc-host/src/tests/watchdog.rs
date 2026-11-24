@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::watchdog::{
-    BuildGroup, Limits, MAX_FAILED_MEASUREMENTS, MAX_POLL, MIN_POLL, Probe, Task, Watchdog,
-    kill_build_groups, line, watched_by,
+    BuildGroups, KILL_WAIT, Limits, MAX_FAILED_MEASUREMENTS, MAX_POLL, MIN_POLL, Probe, Task,
+    Watchdog, kill_then_wait, line, watched_by,
 };
 use crate::{HostConfig, HostError};
 
@@ -458,21 +458,57 @@ fn slow_rss_does_not_delay_deadline() {
     assert!(after < 200 * MS, "detected {after:?} after the start");
 }
 
-/// Codex M5: the terminator's first step SIGKILLs every registered build process group.
-#[test]
-fn registered_build_groups_are_killed() {
-    use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
-    let mut child = std::process::Command::new("/bin/sleep")
+/// A sleeping child leading its own process group.
+fn sleeping_group() -> (std::process::Child, rustix::process::Pid) {
+    use std::os::unix::process::CommandExt as _;
+    let child = std::process::Command::new("/bin/sleep")
         .arg("30")
         .process_group(0)
         .spawn()
         .unwrap();
     let pid = rustix::process::Pid::from_child(&child);
-    let group = BuildGroup::register(pid);
-    drop(kill_build_groups());
-    let status = child.wait().unwrap();
-    drop(group);
+    (child, pid)
+}
+
+/// Codex M5, rust M1: the terminator's first step SIGKILLs every group in its registry, and
+/// only those: a group registered elsewhere (another test's, here) lives on. Each guard is
+/// dropped after the kill and before its child is reaped.
+#[test]
+fn registered_build_groups_are_killed() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let (mine, other) = (BuildGroups::new(), BuildGroups::new());
+    let (mut killed, killed_pid) = sleeping_group();
+    let (mut spared, spared_pid) = sleeping_group();
+    let killed_guard = mine.register(killed_pid);
+    let spared_guard = other.register(spared_pid);
+    drop(mine.kill_all());
+    drop(killed_guard);
+    let status = killed.wait().unwrap();
     assert_eq!(status.signal(), Some(9));
+    std::thread::sleep(50 * MS);
+    let alive = spared.try_wait().unwrap().is_none();
+    let _ = spared.kill();
+    drop(spared_guard);
+    let _ = spared.wait();
+    assert!(alive, "a group of another registry was killed");
+}
+
+/// Security M1: after a `kill` that succeeded but did not end the process (PID 1 in a
+/// container ignores its own SIGKILL), the terminator waits a bounded time and returns, so
+/// the caller aborts; after a failed `kill` it returns at once.
+#[test]
+fn kill_that_does_not_land_returns_after_the_wait() {
+    let start = Instant::now();
+    kill_then_wait(|| true, 50 * MS);
+    let waited = start.elapsed();
+    assert!(
+        waited >= 50 * MS && waited < Duration::from_secs(2),
+        "{waited:?}"
+    );
+    let start = Instant::now();
+    kill_then_wait(|| false, Duration::from_secs(10));
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(KILL_WAIT, Duration::from_secs(1));
 }
 
 /// A6: the limits are mandatory: zero is refused, and the poll interval has a floor and a

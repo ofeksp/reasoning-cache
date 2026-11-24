@@ -57,7 +57,8 @@ Exit status: 0 on success, 1 when the build or its setup failed, 2 on a usage er
 Ctrl-C or SIGTERM. The host compiles each component natively under a watchdog (D60 c): if one
 compile runs longer than 600 s, or grows this process's resident memory by more than 4 GiB, the
 process is killed by SIGKILL (shell status 137) right after one line on stderr naming the limit;
-running host builds are killed first, nothing else is cleaned up.
+running host builds are killed first, nothing else is cleaned up. Where `arc` runs as PID 1 of a
+container (no --init), Linux ignores that signal and it ends with SIGABRT (status 134) ~1 s later.
 
 Embeddings: until M5 a fake embedder is used, so B's reuse search ranks the library by noise,
 and the loader re-embeds every description when the cache is loaded.
@@ -322,6 +323,7 @@ mod tests {
     #[test]
     fn build_help_names_the_watchdog_exit_status() {
         assert!(BUILD_HELP.contains("killed by SIGKILL (shell status 137)"));
+        assert!(BUILD_HELP.contains("PID 1") && BUILD_HELP.contains("SIGABRT (status 134)"));
         let limits = arc_host::HostConfig::default();
         let secs = format!("longer than {} s", limits.max_compile_time.as_secs());
         let gib = format!("more than {} GiB", limits.max_compile_rss_growth >> 30);

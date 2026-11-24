@@ -286,43 +286,66 @@ pub(crate) fn line(what: &str) -> String {
     format!("arc: compile watchdog: {what}; ending the process with SIGKILL")
 }
 
-/// Process groups of running host builds (`guest_build::run_group`), killed before the
-/// watchdog ends the process, since their wall timeout is a thread of this process (D60 c).
-static BUILD_GROUPS: Mutex<Vec<Pid>> = Mutex::new(Vec::new());
-
-fn build_groups() -> MutexGuard<'static, Vec<Pid>> {
-    BUILD_GROUPS.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// A registered build process group, unregistered on drop. Drop it before the group's leader
-/// is reaped, so a group kill can never reach a reused id.
+/// A registry of running host builds' process groups (`guest_build::run_group`), killed
+/// before the watchdog ends the process, since their wall timeout is a thread of this process
+/// (D60 c). [`BUILD_GROUPS`] is the process's; tests make their own.
 #[derive(Debug)]
-pub(crate) struct BuildGroup(Pid);
+pub(crate) struct BuildGroups(Mutex<Vec<Pid>>);
 
-impl BuildGroup {
-    pub(crate) fn register(leader: Pid) -> Self {
-        build_groups().push(leader);
-        Self(leader)
+/// The process's build groups.
+pub(crate) static BUILD_GROUPS: BuildGroups = BuildGroups::new();
+
+impl BuildGroups {
+    pub(crate) const fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<Pid>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Registers the group led by `leader` until the returned guard is dropped.
+    pub(crate) fn register(&self, leader: Pid) -> BuildGroup<'_> {
+        self.lock().push(leader);
+        BuildGroup(self, leader)
+    }
+
+    /// SIGKILLs every registered group and returns the registry still locked, so none is
+    /// unregistered (and reaped) afterwards.
+    pub(crate) fn kill_all(&self) -> MutexGuard<'_, Vec<Pid>> {
+        let groups = self.lock();
+        for &leader in groups.iter() {
+            let _ = rustix::process::kill_process_group(leader, Signal::KILL);
+        }
+        groups
     }
 }
 
-impl Drop for BuildGroup {
+/// A registered build process group, unregistered on drop. Drop it after the group is killed
+/// and before its leader is reaped, so a group kill can never reach a reused id.
+#[derive(Debug)]
+pub(crate) struct BuildGroup<'a>(&'a BuildGroups, Pid);
+
+impl Drop for BuildGroup<'_> {
     fn drop(&mut self) {
-        let mut groups = build_groups();
-        if let Some(at) = groups.iter().position(|&p| p == self.0) {
+        let mut groups = self.0.lock();
+        if let Some(at) = groups.iter().position(|&p| p == self.1) {
             groups.swap_remove(at);
         }
     }
 }
 
-/// SIGKILLs every registered build process group and returns the registry still locked, so
-/// none is unregistered (and reaped) afterwards.
-pub(crate) fn kill_build_groups() -> MutexGuard<'static, Vec<Pid>> {
-    let groups = build_groups();
-    for &leader in groups.iter() {
-        let _ = rustix::process::kill_process_group(leader, Signal::KILL);
+/// How long the terminator waits for its own SIGKILL to land before it aborts: Linux ignores
+/// a self-SIGKILL from PID 1 of a PID namespace (`docker run` without `--init`), and `kill`
+/// still succeeds.
+pub(crate) const KILL_WAIT: Duration = Duration::from_secs(1);
+
+/// Runs `kill` and, if it succeeded, waits up to `wait` for it to end the process; returns
+/// when it did not (the caller then aborts).
+pub(crate) fn kill_then_wait(kill: impl FnOnce() -> bool, wait: Duration) {
+    if kill() {
+        std::thread::sleep(wait);
     }
-    groups
 }
 
 /// The real clock, RSS source and terminator.
@@ -339,7 +362,7 @@ impl Probe for Real {
     }
 
     fn terminate(&self, line: &str, grace: Duration) {
-        let _groups = kill_build_groups();
+        let _groups = BUILD_GROUPS.kill_all();
         // The write runs on its own thread, so a full pipe cannot hold the end back past the
         // grace; it bypasses std's stderr lock (`write` on fd 2), which another thread may hold.
         let text = format!("{line}\n").into_bytes();
@@ -360,12 +383,12 @@ impl Probe for Real {
             let _ = written.recv_timeout(grace);
         }
         // On macOS `kill` can return before the signal lands: wait for it rather than
-        // reaching `abort` (SIGABRT would race it). Only a failed `kill` aborts.
-        if rustix::process::kill_process(rustix::process::getpid(), Signal::KILL).is_ok() {
-            loop {
-                std::thread::sleep(Duration::from_secs(1));
-            }
-        }
+        // reaching `abort` at once (SIGABRT would race it). Abort only if `kill` failed or the
+        // signal did not end the process within `KILL_WAIT` (PID 1 in a container).
+        kill_then_wait(
+            || rustix::process::kill_process(rustix::process::getpid(), Signal::KILL).is_ok(),
+            KILL_WAIT,
+        );
         std::process::abort();
     }
 }
