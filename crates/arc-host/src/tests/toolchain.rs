@@ -580,12 +580,12 @@ fn cc_must_be_executable() {
 /// check runs on root-owned `/usr/bin` (the `cc` directory) in every resolution above.
 #[test]
 fn foreign_owner_is_refused() {
-    assert_eq!(owner_mode_problem(501, 0o755, 501), None);
-    assert_eq!(owner_mode_problem(0, 0o755, 501), None);
-    assert_eq!(owner_mode_problem(502, 0o755, 501), Some("owner"));
-    assert_eq!(owner_mode_problem(502, 0o700, 501), Some("owner"));
-    assert_eq!(owner_mode_problem(501, 0o775, 501), Some("writable"));
-    assert_eq!(owner_mode_problem(0, 0o757, 501), Some("writable"));
+    assert_eq!(owner_mode_problem(501, 0o755, 501, 0o022), None);
+    assert_eq!(owner_mode_problem(0, 0o755, 501, 0o022), None);
+    assert_eq!(owner_mode_problem(502, 0o755, 501, 0o022), Some("owner"));
+    assert_eq!(owner_mode_problem(502, 0o700, 501, 0o022), Some("owner"));
+    assert_eq!(owner_mode_problem(501, 0o775, 501, 0o022), Some("writable"));
+    assert_eq!(owner_mode_problem(0, 0o757, 501, 0o022), Some("writable"));
 }
 
 /// A sysroot or `cc` path that cannot go into `PATH` (`:`) or cargo's TOML `--config` (`"`,

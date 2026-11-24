@@ -19,6 +19,8 @@ arc-core.workspace = true
 arc-embed.workspace = true
 arc-llm = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["rt", "time"] }
+# Container build job identities (D60, M5/02 C1).
+getrandom.workspace = true
 hex.workspace = true
 proc-macro2.workspace = true
 rustix.workspace = true

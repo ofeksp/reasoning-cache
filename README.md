@@ -28,6 +28,24 @@ cargo run -p arc-cli       # prints the role → model table
 
 The toolchain is pinned in `rust-toolchain.toml` (Rust 1.100.0, edition 2024).
 
+### Container build environment (live builds, D60)
+
+A live `arc build` compiles model-written Rust in a fresh, isolated container, never on the
+host; replayed builds (`--replay DIR`), every test and the gates need no container runtime.
+Setup, once per machine:
+
+- **Linux:** docker or podman (rootless podman needs the memory, pids and cpu cgroup
+  controllers delegated, or `arc` refuses it).
+- **macOS:** colima with the docker CLI and enough memory for one build container (about
+  6.3 GiB: `brew install colima docker && colima start --memory 8`), or Docker Desktop.
+- Then build the image: `scripts/container-image` (the only step that uses the network; run
+  it again when `arc` says the image is missing or stale).
+
+`arc` looks for `docker`, then `podman`, in `/usr/local/bin`, `/opt/homebrew/bin`, `/usr/bin`,
+`/bin` and `/opt/local/bin`; `ARC_CONTAINER_RUNTIME=/absolute/path` picks another. Remote
+engines are refused. Until the host's compile of a built component is bounded (D55 e), a
+live build is still refused after these checks pass.
+
 ## Gates
 
 `scripts/gate <level>` is used by git hooks, Claude Code agent hooks and CI alike:

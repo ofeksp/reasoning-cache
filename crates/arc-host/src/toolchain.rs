@@ -116,6 +116,10 @@ pub enum ToolchainError {
         .0.display()
     )]
     SymlinkInSysroot(PathBuf),
+    /// The config builds in the container (D60, `FunctionBuildConfig::for_container`), so no
+    /// host toolchain was resolved; a host build with it is refused.
+    #[error("no host toolchain: this config builds in the container (D60)")]
+    NotUsed,
 }
 
 impl ToolchainError {
@@ -366,11 +370,17 @@ fn canonical(path: &Path) -> Result<PathBuf, ToolchainError> {
 }
 
 /// Whether a file with owner `uid` and `mode` may be trusted by user `euid`: owned by `euid`
-/// or root, and not group or world writable.
-pub(crate) fn owner_mode_problem(uid: u32, mode: u32, euid: u32) -> Option<&'static str> {
+/// or root, and none of the `writable` mode bits set (`0o022`: group or world writable; the
+/// container runtime check uses `0o002`, D60).
+pub(crate) fn owner_mode_problem(
+    uid: u32,
+    mode: u32,
+    euid: u32,
+    writable: u32,
+) -> Option<&'static str> {
     if uid != euid && uid != 0 {
         Some("owner")
-    } else if mode & 0o022 != 0 {
+    } else if mode & writable != 0 {
         Some("writable")
     } else {
         None
@@ -386,7 +396,7 @@ fn trusted(path: &Path) -> Result<(), ToolchainError> {
 /// [`trusted`] for user `euid`.
 pub(crate) fn trusted_as(path: &Path, euid: u32) -> Result<(), ToolchainError> {
     let meta = std::fs::metadata(path).map_err(missing(path))?;
-    match owner_mode_problem(meta.uid(), meta.mode(), euid) {
+    match owner_mode_problem(meta.uid(), meta.mode(), euid, 0o022) {
         None => Ok(()),
         Some("owner") => Err(ToolchainError::ForeignOwner(path.to_owned())),
         Some(_) => Err(ToolchainError::Writable {
