@@ -89,7 +89,8 @@ conditions on the `arc-build` entry (2026-11-24, A9).
   the environment holds; the per-role `max_tokens` and effort are fixed constants of the run.
   Proved with a fake transport that records each request's model, `max_tokens` and fallbacks
   under an environment that sets every override to something else. Fixed values: effort `low`
-  for every role; `max_tokens` S 2048, B 4096, J 1024, T 1024, calibration calls 64. The
+  for every role; `max_tokens` S 2048, B 4096, J 1024, T 1024, calibration calls 64;
+  `max_reply_bytes` 8 KiB (D62 b, stricter than a build); D43 build budget = the run cap. The
   implementer may change a value only if A5 (b) requires it, and the PR states the reason.
   A6 also masks the other variables `live_from_env` reads (spec review m1). Recording is off
   whatever `ARC_RECORD`/`ARC_FIXTURES_DIR` say, so no Haiku fixtures are written.
@@ -113,8 +114,12 @@ conditions on the `arc-build` entry (2026-11-24, A9).
   failure after re-asks (`Invalid`); **truncated** (`max_tokens`, its own outcome, so a token
   limit is never mistaken for format drift); refused; cost-cap or guard refusal; transport or
   API error; skipped. The test passes only if every role passed. Otherwise it fails and lists
-  each role's outcome. Re-asks follow the default `max_format_retries` and are counted in the
-  report.
+  each role's outcome. **Amended in round-1 triage (2026-11-25):** the run sets
+  `max_format_retries = 0`, so a reply that fails a host validator is reported as `Invalid` (with
+  a note that a build would re-ask) instead of being re-asked. With no re-asks, no thinking
+  blocks are echoed back, and A5 (b)'s worst case is a true bound (Codex M1, security m2).
+  Re-asks are covered offline. Steps that a setup failure stops (for example a zero cap) are each
+  reported as refused or skipped, so the report always lists every planned step.
   Plumbing (I3) is part of the pass rule:
   - every reply carries usage;
   - every call's charged cost is ≤ its reservation (a breach fails the run and is named);
