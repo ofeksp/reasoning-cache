@@ -1219,7 +1219,11 @@ fn duplicate_member_is_refused_bare_and_fenced() {
             Some(crate::implement::FREE_FIELD),
             "x",
         ),
-        (r#"{"pass":false,"pass":true,"critiques":[]}"#, None, "pass"),
+        (
+            r#"{"pass":false,"p\u0061ss":true,"critiques":[]}"#,
+            None,
+            "pass",
+        ),
         // The first repeat in document order: inside the first `a`, before `a` repeats.
         (r#"{"a":{"b":1,"b":2},"a":3}"#, None, "b"),
         (r#"{"x":1,"x":2,"y":{"z":1,"z":2}}"#, None, "x"),
@@ -1353,15 +1357,26 @@ fn duplicate_check_is_bounded() {
         len += item.len() + 1;
         items.push(item);
     }
-    let deep = format!("{}0{}", r#"{"d":"#.repeat(120), "}".repeat(120));
-    let body = format!(r#"{{"items":[{}],"deep":{deep},"z":1"#, items.join(","));
-    let clean = format!("{body}}}");
-    let with_dup = format!(r#"{body},"z":2}}"#);
+    // `deep` nests 126 objects inside the reply's own: 127 levels, serde_json's limit (128
+    // refused); one more level is refused by that limit, not by a stack overflow.
+    let reply = |levels: usize, dup: bool| {
+        let deep = format!("{}0{}", r#"{"d":"#.repeat(levels), "}".repeat(levels));
+        let z = if dup { r#","z":2"# } else { "" };
+        format!(
+            r#"{{"items":[{}],"deep":{deep},"z":1{z}}}"#,
+            items.join(",")
+        )
+    };
+    let (clean, with_dup) = (reply(126, false), reply(126, true));
     assert!(with_dup.len() <= cap, "{}", with_dup.len());
     assert!(with_dup.len() > cap - 1500, "{}", with_dup.len());
     assert!(parse_artifact::<Value>(&clean, None).is_ok());
     let got = parse_artifact::<Value>(&with_dup, None).unwrap_err();
     assert_eq!(got, dup_problem("z"));
+    for dup in [false, true] {
+        let past = parse_artifact::<Value>(&reply(127, dup), None).unwrap_err();
+        assert!(past.contains("recursion limit exceeded"), "{past}");
+    }
 }
 
 /// The re-ask user turn after `bad` (one retry), and the error's problems after `bad` twice.
@@ -1515,4 +1530,102 @@ fn reask_problem_list_fits_the_cap_as_sent() {
     let lt: Vec<String> = vec!["<".repeat(168)];
     assert_eq!(sent_list_len(&lt), 1025);
     assert_eq!(summarize(lt, 1024).len(), 1);
+}
+
+/// Round 1 (reviewer-tests M1): the duplicate-checking parse builds exactly the `Value` a
+/// plain `serde_json` parse builds, numbers of every kind included.
+#[test]
+fn unique_value_equals_plain_value() {
+    let texts = [
+        r#"{"f":1.5,"neg":-3,"big":18446744073709551615,"min":-9223372036854775808}"#,
+        r#"{"z":-0.0,"e":1e300,"tiny":-2.5e-308,"n":null,"b":[true,false],"i":0}"#,
+        r#"{"s":"x\u00e9<\n\t\"\\\/","emoji":"\ud83d\ude00","raw":"é😀","":""}"#,
+        r#"{"o":{"k":[1,{"q":2.25,"r":[[],{}]}]},"a":[[-1,[-2,[-3.75]]]],"e":{},"l":[]}"#,
+        r#"{"u":12345678901234567890,"f2":0.1,"f3":100000000000000000000000000}"#,
+        r#"{"source":"s","test_inputs":{"a":-3,"b":[-1,2,-0.5],"c":{"d":-7}}}"#,
+    ];
+    for text in texts {
+        let plain: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            parse_artifact::<Value>(text, None).unwrap(),
+            plain,
+            "{text}"
+        );
+        let fenced_text = fenced(text);
+        assert_eq!(parse_artifact::<Value>(&fenced_text, None).unwrap(), plain);
+    }
+    let got = parse_artifact::<Value>(texts[5], Some(crate::implement::FREE_FIELD)).unwrap();
+    assert_eq!(
+        got,
+        json!({"source":"s","test_inputs":{"a":-3,"b":[-1,2,-0.5],"c":{"d":-7}}})
+    );
+}
+
+/// Round 1 (reviewer-tests m1): a problem whose list item fills the room left exactly is kept;
+/// one byte more is not.
+#[test]
+fn problem_filling_the_room_exactly_is_kept() {
+    let room = 1024 - LIST_FRAME_BYTES - MORE_LINE_BYTES;
+    let first = "x".repeat(room - 3);
+    assert_eq!(sent_item_len(&first), room);
+    let out = summarize(vec![first.clone(), "y".repeat(2000)], 1024);
+    assert_eq!(out, vec![first, "… and 1 more problems".to_owned()]);
+    assert!(sent_list_len(&out) <= 1024);
+    // Two problems that together fill the room exactly are both kept.
+    let (a, b) = ("a".repeat(400), "b".repeat(room - 406));
+    assert_eq!(sent_item_len(&a) + sent_item_len(&b), room);
+    let out = summarize(vec![a.clone(), b.clone(), "y".repeat(2000)], 1024);
+    assert_eq!(out, vec![a, b, "… and 1 more problems".to_owned()]);
+}
+
+/// Round 1 (Codex 1, reviewer-rust 1): counting lines already in a list (Phase 3's template
+/// cap) are folded into one exact count; summarizing twice changes nothing.
+#[test]
+fn counting_lines_keep_their_exact_count() {
+    let listed = vec!["a".to_owned(), more_line(30)];
+    assert_eq!(summarize(listed.clone(), 1024), listed);
+    let mut many: Vec<String> = (0..20).map(|i| format!("p{i}")).collect();
+    many.push(more_line(30));
+    many.push("late".to_owned());
+    let out = summarize(many, 1024);
+    assert_eq!(out.len(), MAX_PROBLEMS + 1);
+    assert_eq!(out[MAX_PROBLEMS], more_line(31));
+    assert_eq!(summarize(out.clone(), 1024), out);
+    // Only the exact host line counts; text around it does not.
+    for p in [
+        "x … and 3 more problems",
+        "… and 3 more problems.",
+        "… and +3 more problems",
+    ] {
+        assert_eq!(summarize(vec![p.to_owned()], 1024), vec![p.to_owned()]);
+    }
+}
+
+/// Round 1 (Codex 1): a Phase 3 reply whose template has 50 out-of-range slots: the re-ask
+/// and the final error both list 20 of them and count the other 30 exactly.
+#[tokio::test]
+async fn phase3_reask_preserves_omitted_template_count() {
+    let template = format!("Ann picks {{{{1}}}} apples.{}", " {{99}}".repeat(50));
+    let reply = json!({"template": template, "parameters": [{
+        "description": "apples picked", "value": 3, "format_example": "3", "valid_range": ""}]})
+    .to_string();
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[&reply, &reply]);
+    let err = builder(&fake, retries(1))
+        .recognize_parameters(&iso(), &decomp())
+        .await
+        .unwrap_err();
+    let PhaseError::Invalid { problems, .. } = err else {
+        panic!("expected Invalid, got {err:?}")
+    };
+    let reask = reask_problems(&texts(&fake.requests()[1]).remove(2).1);
+    for list in [&problems, &reask] {
+        assert_eq!(list.len(), MAX_PROBLEMS + 1, "{list:?}");
+        assert!(
+            list[..MAX_PROBLEMS]
+                .iter()
+                .all(|p| p.contains("outside 1..=1"))
+        );
+        assert_eq!(list[MAX_PROBLEMS], "… and 30 more problems");
+    }
 }

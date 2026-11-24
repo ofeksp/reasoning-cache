@@ -19,7 +19,7 @@ use icu_properties::props::GeneralCategory;
 
 use crate::artifacts::{Decomposition, Isolation, Operation, Parameters, Plan};
 use crate::config::BuilderConfig;
-use crate::phases::MAX_PROBLEMS;
+use crate::phases::{MAX_PROBLEMS, more_line};
 
 /// Longest operation or function id, in bytes.
 pub const MAX_ID_BYTES: usize = 64;
@@ -110,10 +110,8 @@ pub fn parameters(p: &Parameters, cfg: &BuilderConfig) -> Vec<String> {
     let cap = cfg.max_text_bytes;
     let mut template = Capped::default();
     let found = template_slots(&p.template, n, &mut template);
-    for k in 1..=n {
-        if !found.contains(&k) {
-            template.push(|| format!("slot {{{{{k}}}}} is missing from the template"));
-        }
+    for (k, _) in (1..=n).zip(found).filter(|(_, used)| !used) {
+        template.push(|| format!("slot {{{{{k}}}}} is missing from the template"));
     }
     let mut problems = template.finish();
     let mut descriptions = BTreeSet::new();
@@ -137,7 +135,8 @@ pub fn parameters(p: &Parameters, cfg: &BuilderConfig) -> Vec<String> {
 }
 
 /// Phase 3's template problems (D57 e): at most [`MAX_PROBLEMS`] are recorded, then one line
-/// counts the rest exactly; a problem past the cap is counted without being formatted.
+/// counts the rest exactly ([`more_line`], which the re-ask's summary keeps exact); a problem
+/// past the cap is counted without being formatted.
 #[derive(Default)]
 struct Capped {
     kept: Vec<String>,
@@ -155,9 +154,7 @@ impl Capped {
 
     fn finish(mut self) -> Vec<String> {
         if self.more > 0 {
-            let more = self.more;
-            self.kept
-                .push(format!("… and {more} more template problems"));
+            self.kept.push(more_line(self.more));
         }
         self.kept
     }
@@ -170,13 +167,14 @@ fn next_brace(bytes: &[u8], from: usize) -> Option<(usize, bool)> {
     Some((from + i, at[i] == b'{'))
 }
 
-/// The slots `1..=n` used in `template`; malformed, stray and out-of-range ones go to
-/// `problems`, stray `}}` once however many there are. One pass, linear in the template
+/// Which of the slots `1..=n` `template` uses (entry `k - 1` for `{{k}}`, so a repeated slot
+/// costs O(1)); malformed, stray and out-of-range ones go to `problems`, stray `}}` once
+/// however many there are. One pass, linear in the template
 /// (D57 e): each step resumes after the brace pair it handled, and a malformed slot's
 /// look-ahead for its own `}}` stops at the next pair, which the next step starts from.
-fn template_slots(template: &str, n: usize, problems: &mut Capped) -> BTreeSet<usize> {
+fn template_slots(template: &str, n: usize, problems: &mut Capped) -> Vec<bool> {
     let bytes = template.as_bytes();
-    let mut found = BTreeSet::new();
+    let mut found = vec![false; n];
     let mut stray = false;
     let mut from = 0;
     while let Some((at, open)) = next_brace(bytes, from) {
@@ -194,8 +192,8 @@ fn template_slots(template: &str, n: usize, problems: &mut Capped) -> BTreeSet<u
         let canonical = digits == 1 || !after.starts_with('0');
         match after[..digits].parse::<usize>() {
             Ok(k) if canonical && after[digits..].starts_with("}}") => {
-                if (1..=n).contains(&k) {
-                    found.insert(k);
+                if let Some(used) = k.checked_sub(1).and_then(|i| found.get_mut(i)) {
+                    *used = true;
                 } else {
                     problems.push(|| {
                         format!(

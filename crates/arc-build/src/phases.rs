@@ -301,8 +301,8 @@ impl<'a> Asker<'a> {
 
     /// Ask, then parse and validate the reply; re-ask with the reply and its problems at most
     /// `max_format_retries` times (the problems in the re-ask's data section, D57 c). `check`
-    /// turns the parsed reply into the result, or its problems ([`checked`]). Client errors, truncation, oversized replies and build-budget
-    /// refusals end the loop at once. Every reply is charged to the budget before it is
+    /// turns the parsed reply into the result, or its problems ([`checked`]). Client errors,
+    /// truncation, oversized replies and build-budget refusals end the loop at once. Every reply is charged to the budget before it is
     /// inspected; a client error, or a dropped future, charges the call's full estimate (D43 c).
     pub(crate) async fn ask<R: DeserializeOwned, T>(
         &self,
@@ -411,17 +411,44 @@ fn sent_item_len(p: &str) -> usize {
     prompts::sent_text_len(p).saturating_add(3)
 }
 
+/// The line counting `n` problems that are not listed (D57 c, e). Only the host writes it
+/// (here, and Phase 3's template cap), and every other problem text starts with its own
+/// subject, so a problem equal to this line is always such a count.
+pub(crate) fn more_line(n: usize) -> String {
+    format!("… and {n} more problems")
+}
+
+/// The count of a [`more_line`], if `p` is one.
+fn counted(p: &str) -> Option<usize> {
+    let n = p.strip_prefix("… and ")?.strip_suffix(" more problems")?;
+    if n.bytes().all(|b| b.is_ascii_digit()) {
+        n.parse().ok()
+    } else {
+        None
+    }
+}
+
 /// At most [`MAX_PROBLEMS`] problems, at most `cap` bytes as sent: the re-ask's data object
-/// `{"problems": [...]}` with every `<` escaped (D37, D57 c). When something is cut, the kept
-/// problems fit in `cap - LIST_FRAME_BYTES - MORE_LINE_BYTES` and one line counts the rest, so
-/// the whole list still fits in `cap` for any `cap >= MIN_REPLY_BYTES` (D57 d). A problem
-/// larger than the room left is dropped and counted, not cut.
+/// `{"problems": [...]}` with every `<` escaped (D37, D57 c). Counting lines already in
+/// `problems` ([`more_line`]: Phase 3's template cap, D57 e, or an earlier summary) are
+/// folded into one exact count. When something is cut or counted, the kept problems fit in
+/// `cap - LIST_FRAME_BYTES - MORE_LINE_BYTES` and one line counts the rest, so the whole list
+/// still fits in `cap` for any `cap >= MIN_REPLY_BYTES` (D57 d). A problem larger than the
+/// room left is dropped and counted, not cut.
 fn summarize(problems: Vec<String>, cap: usize) -> Vec<String> {
+    let mut omitted = 0_usize;
+    let problems: Vec<String> = (problems.into_iter())
+        .filter(|p| {
+            let n = counted(p);
+            omitted = omitted.saturating_add(n.unwrap_or(0));
+            n.is_none()
+        })
+        .collect();
     let total = problems.len();
     let items = problems.iter().map(|p| sent_item_len(p));
     // The last element has no comma.
     let all = items.fold(LIST_FRAME_BYTES, usize::saturating_add) - usize::from(total > 0);
-    if total <= MAX_PROBLEMS && all <= cap {
+    if omitted == 0 && total <= MAX_PROBLEMS && all <= cap {
         return problems;
     }
     let budget = cap.saturating_sub(LIST_FRAME_BYTES + MORE_LINE_BYTES);
@@ -435,7 +462,8 @@ fn summarize(problems: Vec<String>, cap: usize) -> Vec<String> {
         bytes += len;
         kept.push(p);
     }
-    kept.push(format!("… and {} more problems", total - kept.len()));
+    let more = (total - kept.len()).saturating_add(omitted);
+    kept.push(more_line(more));
     kept
 }
 

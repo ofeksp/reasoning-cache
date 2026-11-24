@@ -245,7 +245,7 @@ fn template_scan_is_linear_and_its_problems_bounded() {
             p[..MAX_PROBLEMS].iter().all(|m| m.contains(first)),
             "{unit}"
         );
-        let more = format!("… and {} more template problems", total - MAX_PROBLEMS);
+        let more = format!("… and {} more problems", total - MAX_PROBLEMS);
         assert_eq!(p[MAX_PROBLEMS], more, "{unit}");
     }
     // At the cap: every problem kept, no counting line; one more: counted.
@@ -256,7 +256,40 @@ fn template_scan_is_linear_and_its_problems_bounded() {
     let over = format!("{{{{1}}}} {}", "{{x}} ".repeat(20));
     let p = check(over);
     assert_eq!(p.len(), 21, "{p:?}");
-    assert_eq!(p[20], "… and 1 more template problems");
+    assert_eq!(p[20], "… and 1 more problems");
+}
+
+/// Round 1 (reviewer-tests m2): the scan resumes right after a slot's `}}`: a lone `}` after
+/// a slot is plain text, and a 3-digit slot does not swallow the slot after it.
+#[test]
+fn template_scan_resumes_after_each_slot() {
+    assert_eq!(
+        check_params(&params("Ann has {{1}}} apples and {{2}}.", two())),
+        NONE
+    );
+    let p = check_params(&params("{{123}}{{1}} {{2}}", two()));
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert!(
+        p[0].contains("{{123}}") && p[0].contains("outside 1..=2"),
+        "{p:?}"
+    );
+    let p = check_params(&params("{{12}}}}{{1}}{{2}}", two()));
+    assert_eq!(p.len(), 2, "{p:?}");
+    assert!(p[1].contains("stray"), "{p:?}");
+}
+
+/// Round 1 (Codex 2): a repeated valid slot costs O(1): many parameters, every slot used,
+/// then one slot repeated over 4 MiB, checked well within the time bound.
+#[test]
+fn repeated_valid_slots_are_cheap() {
+    let n = 2000;
+    let ps: Vec<Parameter> = (1..=n).map(|k| param(&format!("p{k}"), json!(k))).collect();
+    let slots: Vec<String> = (1..=n).map(|k| format!("{{{{{k}}}}}")).collect();
+    let mut template = slots.concat();
+    template.push_str(&"{{1}}".repeat(4 * 1024 * 1024 / 5));
+    let start = std::time::Instant::now();
+    assert_eq!(check_params(&params(&template, ps)), NONE);
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
 }
 
 #[test]
