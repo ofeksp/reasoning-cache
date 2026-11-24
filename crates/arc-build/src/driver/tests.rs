@@ -400,65 +400,6 @@ async fn d2_caller_errors_are_refused_before_any_call() {
     drop(guard);
 }
 
-/// A primitives client needs a multi-thread runtime: refused before the store is touched.
-#[tokio::test]
-async fn d2_current_thread_runtime_is_refused_with_a_primitives_client() {
-    let rig = Rig::new(cfg(1));
-    let e = err(rig.build().await);
-    assert!(e.to_string().contains("multi-thread"), "{e}");
-    assert_eq!(rig.requests(), (0, 0, 0));
-    assert!(!rig.store().exists());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn d3_lock_and_manifest_refusals_and_release() {
-    let rig = Rig::new(cfg(1));
-    rig.script(&attempt_replies(&analysis(), ENTRY_RS), &[PASS; 4]);
-    // Held by another build in this process.
-    let held = lock_store(&rig.store()).unwrap();
-    let e = err(rig.build().await);
-    assert!(matches!(e.error, BuildError::Locked { .. }), "{e:?}");
-    assert_eq!(rig.requests(), (0, 0, 0));
-    drop(held);
-    // Released after a dropped build future: the future waits on a slow B.
-    let slow = Rig::new(cfg(1));
-    let delayed = Arc::new(FakeTransport::new().with_delay(Duration::from_secs(30)));
-    script(&delayed, &["{}"]);
-    let mut env = slow.env.clone();
-    env.models = Arc::new(LlmClient::fake(
-        RoleConfigs::defaults(),
-        Arc::clone(&delayed),
-    ));
-    let store = slow.store();
-    let pending = build_cache(seed_texts(), &store, slow.key(), &env);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(300), pending)
-            .await
-            .is_err()
-    );
-    assert_eq!(delayed.calls(), 1, "the build was mid-call");
-    drop(lock_store(&store).unwrap());
-    // A symlinked lock file.
-    let target = slow.dir.path().join("elsewhere");
-    fs::write(&target, b"").unwrap();
-    fs::remove_file(store.join(LOCK_FILE)).unwrap();
-    std::os::unix::fs::symlink(&target, store.join(LOCK_FILE)).unwrap();
-    let e = err(build_cache(seed_texts(), &store, slow.key(), &slow.env).await);
-    assert!(
-        matches!(&e.error, BuildError::StoreDir(s) if matches!(**s, StoreError::UnsafeFile { problem: FileProblem::Symlink, .. })),
-        "{e:?}"
-    );
-    assert_eq!(slow.requests(), (0, 0, 0));
-    // An existing manifest, after a build that released its lock on an error.
-    fs::write(rig.store().join(MANIFEST_FILE), b"x").unwrap();
-    let e = err(rig.build().await);
-    assert!(
-        matches!(e.error, BuildError::ManifestExists { .. }),
-        "{e:?}"
-    );
-    assert_eq!(rig.requests(), (0, 0, 0));
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn d4_root_failure_fails_once_or_is_retried_with_an_attempt_index() {
     // Stage 1 fails (J), one attempt: the failure, no manifest, components swept.
@@ -523,54 +464,6 @@ fn faulty_build(
     _: &FunctionBuildConfig,
 ) -> Result<BuiltComponent, HostError> {
     Err(HostError::InvalidComponent)
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn d5_other_errors_are_not_retried() {
-    let mut c = cfg(1);
-    c.build_attempts = 3;
-    // `Exhausted` is retried since D52 h (`exhausted_is_retried_blindly`).
-
-    // A cost-cap refusal of B's first call.
-    let mut tiny = c.clone();
-    tiny.max_build_cost = MicroUsd(1);
-    let rig = Rig::new(tiny);
-    rig.script(&attempt_replies(&analysis(), ENTRY_RS), &[PASS; 4]);
-    let e = err(rig.build().await);
-    assert!(
-        matches!(
-            &e.error,
-            BuildError::CostCap {
-                phase: Phase::Isolation,
-                function: None,
-                ..
-            }
-        ),
-        "{e:?}"
-    );
-    assert_eq!((rig.requests(), e.attempts), ((0, 0, 0), 1));
-
-    // A model error in Phase 1.
-    let rig = Rig::new(c.clone());
-    rig.models.push_api_error(400, "bad request");
-    rig.script(&attempt_replies(&analysis(), ENTRY_RS), &[PASS; 4]);
-    let e = err(rig.build().await);
-    assert!(
-        matches!(&e.error, BuildError::Phase(p) if matches!(**p, PhaseError::Llm { .. })),
-        "{e:?}"
-    );
-    assert_eq!(rig.requests(), (1, 0, 0));
-
-    // A host fault.
-    let mut rig = Rig::new(c);
-    rig.env = rig.env.clone().with_build_fn(faulty_build);
-    rig.script(&attempt_replies(&analysis(), ENTRY_RS), &[PASS; 4]);
-    let e = err(rig.build().await);
-    assert!(
-        matches!(&e.error, BuildError::Implement(i) if matches!(**i, ImplementError::Host { .. })),
-        "{e:?}"
-    );
-    assert_eq!(rig.requests(), (5, 0, 0));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -813,16 +706,6 @@ async fn d6_a_dropped_future_sweeps_built_components_and_unlocks() {
     assert!(rig.wasm_files().is_empty(), "{:?}", rig.wasm_files());
     assert!(!store.join(MANIFEST_FILE).exists());
     drop(lock_store(&store).unwrap());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn d2_a_golden_label_exactly_at_its_cap_is_accepted() {
-    let mut rig = Rig::new(cfg(1));
-    rig.env.builder.max_text_bytes = GOLDEN.len();
-    let e = err(rig.build().await);
-    // Past the driver's checks: Phase 1 is asked (and finds no scripted reply).
-    assert!(matches!(e.error, BuildError::Phase(_)), "{e:?}");
-    assert_eq!(rig.requests(), (1, 0, 0));
 }
 
 /// Builds as `memo_build`, then makes the store group-writable once the root is built, so the
@@ -1129,25 +1012,6 @@ async fn exhausted_is_retried_blindly() {
     assert_eq!((e.attempts, rig.requests()), (2, (10, 0, 0)));
 }
 
-/// C2: a plan over `max_functions` (D37) is refused before any Phase 5 call.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_plan_over_max_functions_is_refused_before_phase_5() {
-    let mut c = cfg(1);
-    c.max_functions = 2;
-    c.max_format_retries = 0;
-    let rig = Rig::new(c);
-    rig.script(&attempt_replies(&analysis(), ENTRY_RS), &[PASS; 4]);
-    let e = err(rig.build().await);
-    assert!(
-        matches!(&e.error, BuildError::Phase(p)
-            if matches!(**p, PhaseError::Invalid { phase: Phase::Planning, .. })),
-        "{e:?}"
-    );
-    assert!(e.to_string().contains("more than the cap of 2"), "{e}");
-    assert_eq!(rig.requests(), (4, 0, 0));
-    assert_eq!(e.usage.candidate_builds, 0);
-}
-
 /// A rig whose B (and T) never answers within the test.
 fn hanging_rig(wall: Duration) -> (Rig, Arc<FakeTransport>) {
     let mut c = cfg(1);
@@ -1157,40 +1021,6 @@ fn hanging_rig(wall: Duration) -> (Rig, Arc<FakeTransport>) {
     slow.push_raw(haiku_reply("late"));
     rig.env.models = Arc::new(LlmClient::fake(RoleConfigs::defaults(), Arc::clone(&slow)));
     (rig, slow)
-}
-
-/// C4 (`wall_time_cap_returns_in_time`): B never answers; the build returns the wall-time cap
-/// error within the wall time plus 1 s of the call, swept and unlocked.
-#[tokio::test(flavor = "multi_thread")]
-async fn wall_time_cap_returns_in_time() {
-    let (rig, slow) = hanging_rig(Duration::from_secs(1));
-    let store = rig.store();
-    let started = Instant::now();
-    let mut pending = Box::pin(rig.build());
-    while slow.calls() == 0 {
-        tokio::select! {
-            r = &mut pending => panic!("build ended early: {:?}", r.err()),
-            () = tokio::time::sleep(Duration::from_millis(5)) => {}
-        }
-    }
-    // A component the build "made" while it ran: the sweep must remove it.
-    let stray: OsString = format!("{}.wasm", "a".repeat(64)).into();
-    fs::write(store.join(&stray), b"x").unwrap();
-    let e = err(pending.await);
-    let took = started.elapsed();
-    assert!(took < Duration::from_secs(2), "returned after {took:?}");
-    match e.error {
-        BuildError::Cap(CapExceeded {
-            cap: Cap::WallTime,
-            limit: 1000,
-            used,
-        }) => assert!((1000..2000).contains(&used), "{used}"),
-        other => panic!("{other:?}"),
-    }
-    assert!(e.usage.elapsed >= Duration::from_secs(1));
-    assert_eq!(e.usage.builder_calls, 1);
-    assert!(rig.wasm_files().is_empty(), "swept: {:?}", rig.wasm_files());
-    drop(lock_store(&store).unwrap());
 }
 
 /// C4b: after the wall-time cap error, a dispatched function's primitive call through the
@@ -1250,67 +1080,7 @@ async fn run_lm_root(
     crate::implement::run_function(root, &module, payload, &host, library.registry(), false).await
 }
 
-/// X1: the up-front check measures the query, transcript and golden label as sent; exactly at
-/// the cap passes (Phase 1 is asked), one escaped byte more is refused with nothing sent.
-#[tokio::test(flavor = "multi_thread")]
-async fn up_front_texts_are_measured_as_sent() {
-    use crate::test_support::MIXED;
-    let (q, t) = (format!("{QUERY}{MIXED}"), format!("{TRANSCRIPT}{MIXED}"));
-    let g = format!("{GOLDEN}{MIXED}");
-    let mut rig = Rig::new(cfg(1));
-    rig.env.builder.max_query_bytes = prompts::sent_text_len(&q);
-    rig.env.builder.max_transcript_bytes = prompts::sent_text_len(&t);
-    rig.env.builder.max_text_bytes = prompts::sent_text_len(&g);
-    let key = rig.key();
-    let at = RootTexts {
-        query: &q,
-        transcript: &t,
-        golden: &g,
-    };
-    let e = err(build_cache(at, &rig.store(), key, &rig.env).await);
-    assert!(matches!(e.error, BuildError::Phase(_)), "{e:?}");
-    assert_eq!(rig.requests(), (1, 0, 0));
-    let (q1, t1, g1) = (format!("{q}x"), format!("{t}x"), format!("{g}x"));
-    let over = [
-        RootTexts { query: &q1, ..at },
-        RootTexts {
-            transcript: &t1,
-            ..at
-        },
-        RootTexts { golden: &g1, ..at },
-    ];
-    for texts in over {
-        let e = err(build_cache(texts, &rig.store(), rig.key(), &rig.env).await);
-        assert!(
-            matches!(&e.error, BuildError::InvalidInput { problems }
-                if problems.iter().any(|p| p.contains("as sent"))),
-            "{e:?}"
-        );
-    }
-    assert_eq!(rig.requests(), (1, 0, 0));
-}
-
 // ---- Round-1 review of PR #103 ----
-
-/// X1 (reviewer-tests M1): a golden label within `max_text_bytes` but over `max_query_bytes`
-/// (J's expected-answer cap) is refused before any call, not at root validation after
-/// Phases 1–5.
-#[tokio::test(flavor = "multi_thread")]
-async fn golden_over_the_query_cap_is_refused_up_front() {
-    let mut rig = Rig::new(cfg(1));
-    rig.env.builder.max_query_bytes = prompts::sent_text_len(QUERY);
-    let g = "y".repeat(prompts::sent_text_len(QUERY) + 1);
-    assert!(g.len() <= rig.env.builder.max_text_bytes);
-    rig.script(&attempt_replies(&analysis(), ENTRY_RS), &[PASS; 8]);
-    let texts = RootTexts {
-        query: QUERY,
-        transcript: TRANSCRIPT,
-        golden: &g,
-    };
-    let e = err(build_cache(texts, &rig.store(), rig.key(), &rig.env).await);
-    assert!(matches!(e.error, BuildError::InvalidInput { .. }), "{e:?}");
-    assert_eq!(rig.requests(), (0, 0, 0));
-}
 
 /// C4 (reviewer-tests M2): once the save has started the deadline is not enforced: a save
 /// held past the wall time still reports the written manifest as a success. Tokio's clock is
@@ -1352,22 +1122,6 @@ async fn a_save_past_the_wall_time_is_a_success() {
     assert!(store.join(MANIFEST_FILE).exists());
 }
 
-/// C4 (rust m2, reviewer-tests survivor): a runtime without tokio's time driver cannot enforce
-/// the wall time: refused up front, before any call (not a panic mid-pipeline).
-#[test]
-fn a_runtime_without_timers_is_refused_up_front() {
-    let rig = Rig::new(cfg(1));
-    rig.script(&attempt_replies(&analysis(), ENTRY_RS), &[PASS; 8]);
-    let rt = tokio::runtime::Builder::new_multi_thread().build().unwrap();
-    let e = err(rt.block_on(build_cache(seed_texts(), &rig.store(), rig.key(), &rig.env)));
-    assert!(
-        matches!(&e.error, BuildError::InvalidInput { problems }
-            if problems.iter().any(|p| p.contains("time driver"))),
-        "{e:?}"
-    );
-    assert_eq!(rig.requests(), (0, 0, 0));
-}
-
 /// C4b (security m1): a caller that drops the build future (its own timeout, Ctrl-C) ends the
 /// build too: a dispatch still running gets no further primitive call.
 #[tokio::test(flavor = "multi_thread")]
@@ -1391,45 +1145,6 @@ async fn no_primitive_call_after_the_build_future_is_dropped() {
         other => panic!("expected the ended build's refusal, got {other:?}"),
     }
     assert_eq!(rig.prims.calls(), 0, "no primitive call was sent");
-}
-
-/// C4 (Codex M3): the wall time counts from the call; setup that used it all admits no model
-/// call (the timeout would otherwise poll the pipeline once before looking at the clock).
-#[tokio::test(flavor = "multi_thread")]
-async fn setup_past_the_wall_time_admits_no_model_call() {
-    let mut c = cfg(1);
-    c.caps.max_wall_time = Duration::from_nanos(1);
-    let rig = Rig::new(c);
-    let mut models = attempt_replies(&analysis(), ENTRY_RS);
-    models.push(extracted(24));
-    rig.script(&models, &[PASS; 5]);
-    let e = err(rig.build().await);
-    assert!(
-        matches!(
-            e.error,
-            BuildError::Cap(CapExceeded {
-                cap: Cap::WallTime,
-                ..
-            })
-        ),
-        "{e:?}"
-    );
-    assert_eq!(rig.requests(), (0, 0, 0));
-    assert_eq!(e.usage.builder_calls, 0);
-}
-
-/// C6 (Codex m3): a refusal after setup started (here an unsafe store directory, found after
-/// the executor was made) reports the time it took, not zero.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_preflight_refusal_reports_its_elapsed_time() {
-    let rig = Rig::new(cfg(1));
-    let store = rig.store();
-    fs::create_dir(&store).unwrap();
-    fs::set_permissions(&store, fs::Permissions::from_mode(0o777)).unwrap();
-    let e = err(rig.build().await);
-    assert!(matches!(e.error, BuildError::StoreDir(_)), "{e:?}");
-    assert!(e.usage.elapsed > Duration::ZERO);
-    assert_eq!(rig.requests(), (0, 0, 0));
 }
 
 /// Takes 8 s per candidate build, longer than the wall time below, then builds it.
@@ -1469,3 +1184,5 @@ async fn wall_time_cap_returns_in_time_with_a_build_in_flight() {
     // A build was started and, taking 8 s, was still running at the 3 s deadline.
     assert_eq!(e.usage.candidate_builds, 1);
 }
+
+mod pure_tests;
