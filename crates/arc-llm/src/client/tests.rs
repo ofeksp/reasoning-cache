@@ -2577,7 +2577,7 @@ fn unsupported(err: &ConfigError) -> &str {
 
 #[tokio::test]
 async fn structured_request_refused_for_unsupported_model_and_fallback() {
-    let schema = verdict_schema();
+    let schema = crate::JsonSchema::new(verdict_schema()).unwrap();
     let msgs = || vec![Message::user("judge this")];
 
     // At build time: an unsupported primary model, then an unsupported fallback.
@@ -2589,11 +2589,6 @@ async fn structured_request_refused_for_unsupported_model_and_fallback() {
     let mut cfg = RoleConfig::default_for(Role::Judge);
     cfg.fallbacks = vec![HAIKU.into(), "claude-opus-5".into()];
     let err = cfg.structured_request(vec![], msgs(), &schema).unwrap_err();
-    assert_eq!(unsupported(&err), "claude-opus-5");
-    // The model check comes before the schema check.
-    let err = cfg
-        .structured_request(vec![], msgs(), &crate::SchemaValue::string())
-        .unwrap_err();
     assert_eq!(unsupported(&err), "claude-opus-5");
 
     // At send time, for a structured request changed after it was built: refused before
@@ -2647,7 +2642,7 @@ async fn structured_request_refused_for_unsupported_model_and_fallback() {
 
 #[tokio::test]
 async fn structured_requests_pass_on_opus_and_haiku_for_every_role() {
-    let schema = verdict_schema();
+    let schema = crate::JsonSchema::new(verdict_schema()).unwrap();
     let (_d, path) = ledger();
     let fake = Arc::new(FakeTransport::paid_for_test());
     let client = LlmClient::guarded(RoleConfigs::defaults(), fake.clone(), roomy(&path));
@@ -2675,4 +2670,38 @@ async fn structured_requests_pass_on_opus_and_haiku_for_every_role() {
     fake.push_raw(ok_body(OPUS).to_string());
     client.complete(Role::Builder, r).await.unwrap();
     assert_eq!(fake.calls(), sent + 1);
+}
+
+/// Review round 1 (PR #151): a model or fallback string that contains the live key does not
+/// carry it into `StructuredOutputUnsupported` (D50 d), and nothing is sent.
+#[tokio::test]
+async fn structured_model_error_redacts_key() {
+    let (_d, path) = ledger();
+    let server = server_answering(ResponseTemplate::new(200).set_body_json(ok_body(OPUS))).await;
+    let (client, _) = live(&server.uri(), roomy(&path));
+    let schema = crate::JsonSchema::new(verdict_schema()).unwrap();
+    let good = RoleConfig::default_for(Role::Judge)
+        .structured_request(vec![], vec![Message::user("q")], &schema)
+        .unwrap();
+    let mut in_model = good.clone();
+    in_model.model = format!("model-{SENTINEL}\"-x");
+    let mut in_fallback = good;
+    in_fallback.fallbacks = Some(vec![FallbackEntry {
+        model: format!("fb-{SENTINEL}"),
+    }]);
+    for r in [in_model, in_fallback] {
+        let err = client.complete(Role::Judge, r).await.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                LlmError::Config(ConfigError::StructuredOutputUnsupported { .. })
+            ),
+            "{err:?}"
+        );
+        assert_no_key(&err.to_string(), "Display");
+        assert_no_key(&format!("{err:?}"), "Debug");
+        assert!(err.to_string().contains(REDACTED), "{err}");
+    }
+    assert!(received(&server).await.is_empty(), "nothing sent");
+    assert_eq!(kinds(&path), [""; 0], "nothing reserved");
 }

@@ -707,7 +707,7 @@ fn cache_creation_unknown_members_are_skipped_unbuffered() {
 }
 
 // M5/03 (D61): structured outputs.
-use crate::SchemaValue;
+use crate::{JsonSchema, SchemaValue};
 
 /// J's verdict schema (D61 e), built in the order the model should write it.
 fn verdict_schema() -> SchemaValue {
@@ -723,7 +723,11 @@ fn verdict_schema() -> SchemaValue {
 #[test]
 fn format_serialises_in_built_order() {
     let req = RoleConfig::default_for(Role::Judge)
-        .structured_request(vec![], vec![Message::user("judge")], &verdict_schema())
+        .structured_request(
+            vec![],
+            vec![Message::user("judge")],
+            &JsonSchema::new(verdict_schema()).unwrap(),
+        )
         .unwrap();
     let golden = concat!(
         r#"{"model":"claude-opus-5-5","max_tokens":16000,"#,
@@ -751,7 +755,11 @@ fn format_serialises_in_built_order() {
         ("pass", SchemaValue::boolean()),
     ]);
     let other = RoleConfig::default_for(Role::Judge)
-        .structured_request(vec![], vec![Message::user("judge")], &reversed)
+        .structured_request(
+            vec![],
+            vec![Message::user("judge")],
+            &JsonSchema::new(reversed).unwrap(),
+        )
         .unwrap();
     let text = serde_json::to_string(&other).unwrap();
     assert!(

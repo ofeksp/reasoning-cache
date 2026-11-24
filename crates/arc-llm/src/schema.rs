@@ -60,7 +60,15 @@ pub enum SchemaValue {
 impl SchemaValue {
     /// Parse JSON text, keeping member order. A repeated member name in any object is an
     /// error (it would be ambiguous which one the API reads).
+    /// Text over [`MAX_SCHEMA_BYTES`] is refused before it is parsed.
     pub fn parse(text: &str) -> Result<Self, SchemaError> {
+        let bytes = u64::try_from(text.len()).unwrap_or(u64::MAX);
+        if bytes > MAX_SCHEMA_BYTES {
+            return Err(SchemaError::TooLarge {
+                bytes,
+                limit: MAX_SCHEMA_BYTES,
+            });
+        }
         serde_json::from_str(text).map_err(|e| SchemaError::Parse {
             reason: e.to_string(),
         })
@@ -162,22 +170,40 @@ impl SchemaValue {
         }
     }
 
-    /// Whether any value nests deeper than `limit` levels (iterative: no recursion).
-    fn deeper_than(&self, limit: usize) -> bool {
+    /// Checks every value of the tree, iteratively (no recursion, so a tree of any depth is
+    /// refused without overflowing the stack): no nesting deeper than [`MAX_SCHEMA_DEPTH`]
+    /// (arrays and objects alike, `enum`/`const` contents included), no member name repeated
+    /// in any object (a repeat would be ambiguous on the wire and collapse in the replay
+    /// key), and every number an integer that `serde_json` holds exactly (a non-integer or an
+    /// integer outside `i64`/`u64` is an `f64`, which may not be the number written).
+    fn scan(&self) -> Result<(), SchemaError> {
         let mut stack = vec![(self, 1usize)];
         while let Some((v, depth)) = stack.pop() {
-            if depth > limit {
-                return true;
+            if depth > MAX_SCHEMA_DEPTH {
+                return Err(SchemaError::TooDeep {
+                    limit: MAX_SCHEMA_DEPTH,
+                });
             }
             match v {
                 SchemaValue::Array(items) => stack.extend(items.iter().map(|i| (i, depth + 1))),
                 SchemaValue::Object(members) => {
-                    stack.extend(members.iter().map(|(_, m)| (m, depth + 1)));
+                    let mut names = BTreeSet::new();
+                    for (name, member) in members {
+                        if !names.insert(name.as_str()) {
+                            return Err(SchemaError::DuplicateName { name: name.clone() });
+                        }
+                        stack.push((member, depth + 1));
+                    }
+                }
+                SchemaValue::Number(n) if n.is_f64() => {
+                    return Err(SchemaError::InexactNumber {
+                        value: n.to_string(),
+                    });
                 }
                 _ => {}
             }
         }
-        false
+        Ok(())
     }
 }
 
@@ -253,8 +279,9 @@ impl<'de> Visitor<'de> for OrderedVisitor {
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<SchemaValue, A::Error> {
         let mut members: Vec<(String, SchemaValue)> = Vec::new();
+        let mut seen = BTreeSet::new();
         while let Some(key) = map.next_key::<String>()? {
-            if members.iter().any(|(k, _)| *k == key) {
+            if !seen.insert(key.clone()) {
                 return Err(de::Error::custom(format!("repeated member {key:?}")));
             }
             let value = map.next_value()?;
@@ -283,7 +310,7 @@ pub enum SchemaError {
     /// The serialised schema is over [`MAX_SCHEMA_BYTES`].
     #[error("schema is {bytes} bytes, over the {limit}-byte cap")]
     TooLarge {
-        /// Serialised size.
+        /// Size of the serialised schema, or of the text given to [`SchemaValue::parse`].
         bytes: u64,
         /// [`MAX_SCHEMA_BYTES`].
         limit: u64,
@@ -360,6 +387,25 @@ pub enum SchemaError {
         /// A definition on the cycle.
         def: String,
     },
+    /// A member name repeated in one object (properties, `$defs` and keywords included).
+    #[error("member name {name:?} is repeated in one object")]
+    DuplicateName {
+        /// The repeated name.
+        name: String,
+    },
+    /// A number that is not an integer `serde_json` holds exactly (`i64` or `u64`): a
+    /// fraction, or an integer that overflowed to `f64`, may not be the number written.
+    #[error("number {value} is not an exact 64-bit integer")]
+    InexactNumber {
+        /// The number as it would be sent.
+        value: String,
+    },
+    /// A `$defs` name outside `[A-Za-z0-9_-]{1,64}` (so a `$ref` needs no pointer escaping).
+    #[error("definition name {name:?} must match [A-Za-z0-9_-]{{1,64}}")]
+    DefName {
+        /// The name.
+        name: String,
+    },
     /// A supported keyword with a malformed value or in the wrong place.
     #[error("{path}: {reason}")]
     Invalid {
@@ -380,15 +426,31 @@ impl JsonSchema {
     /// (at most [`MAX_SCHEMA_BYTES`]), an object root, only supported keywords, every object
     /// with `additionalProperties: false` and `required` listing every property in property
     /// order, `minItems` 0 or 1, no `anyOf` next to `type`/`properties`, at most
-    /// [`MAX_UNION_PROPERTIES`] unions, `$ref` only to the root's own `$defs`, no recursion.
+    /// [`MAX_UNION_PROPERTIES`] unions, `$defs` names in `[A-Za-z0-9_-]{1,64}` and `$ref`
+    /// exactly `#/$defs/<such a name>` of the root's own `$defs`, no recursion; and, over the
+    /// whole tree, no repeated member name and only exact integers as numbers.
     pub fn new(value: SchemaValue) -> Result<Self, SchemaError> {
-        if value.deeper_than(MAX_SCHEMA_DEPTH) {
-            return Err(SchemaError::TooDeep {
-                limit: MAX_SCHEMA_DEPTH,
-            });
-        }
-        let bytes = json_len(&value).map_err(|e| SchemaError::Parse {
-            reason: e.to_string(),
+        Self::check(&value)?;
+        Ok(Self(value))
+    }
+
+    /// [`Self::new`] on a borrowed tree: the check runs before the tree is cloned.
+    pub fn checked(value: &SchemaValue) -> Result<Self, SchemaError> {
+        Self::check(value)?;
+        Ok(Self(value.clone()))
+    }
+
+    /// [`SchemaValue::parse`] then [`Self::new`].
+    pub fn parse(text: &str) -> Result<Self, SchemaError> {
+        Self::new(SchemaValue::parse(text)?)
+    }
+
+    /// The check of [`Self::new`], on a borrowed tree.
+    fn check(value: &SchemaValue) -> Result<(), SchemaError> {
+        value.scan()?;
+        let bytes = json_len(value).map_err(|e| SchemaError::Invalid {
+            path: "#".to_owned(),
+            reason: format!("cannot serialise the schema: {e}"),
         })?;
         if bytes > MAX_SCHEMA_BYTES {
             return Err(SchemaError::TooLarge {
@@ -400,15 +462,14 @@ impl JsonSchema {
             return Err(SchemaError::RootNotObject);
         }
         let mut walk = Walk::default();
-        walk.node(&value, "#", true)?;
+        walk.node(value, "#", true)?;
         if walk.unions > MAX_UNION_PROPERTIES {
             return Err(SchemaError::TooManyUnions {
                 count: walk.unions,
                 limit: MAX_UNION_PROPERTIES,
             });
         }
-        walk.resolve()?;
-        Ok(Self(value))
+        walk.resolve()
     }
 
     /// The checked schema.
@@ -447,12 +508,6 @@ impl Walk {
             path: path.to_owned(),
             reason: reason.to_owned(),
         };
-        let mut seen = BTreeSet::new();
-        for (key, _) in members {
-            if !seen.insert(key.as_str()) {
-                return Err(invalid(&format!("repeated keyword {key:?}")));
-            }
-        }
         let mut ty: Option<&str> = None;
         for (key, value) in members {
             let here = format!("{path}/{}", pointer_escape(key));
@@ -509,6 +564,9 @@ impl Walk {
                         return Err(invalid("\"$defs\" must be an object"));
                     };
                     for (name, _) in defs {
+                        if !is_def_name(name) {
+                            return Err(SchemaError::DefName { name: name.clone() });
+                        }
                         self.defs.insert(name.clone());
                     }
                     for (name, schema) in defs {
@@ -634,7 +692,7 @@ impl Walk {
         for (path, reference, within) in &self.refs {
             let target = reference
                 .strip_prefix(DEFS_PREFIX)
-                .filter(|name| self.defs.contains(*name))
+                .filter(|name| is_def_name(name) && self.defs.contains(*name))
                 .ok_or_else(|| SchemaError::ExternalRef {
                     path: path.clone(),
                     reference: reference.clone(),
@@ -680,6 +738,15 @@ impl Walk {
             .get(def)
             .map_or_default(|t| t.iter().copied().collect())
     }
+}
+
+/// A `$defs` name the check accepts: `[A-Za-z0-9_-]{1,64}`, so `#/$defs/<name>` is a JSON
+/// pointer with no escaping (`/` and `~` cannot occur) and one meaning only.
+fn is_def_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// Escape a member name for a JSON pointer (RFC 6901: `~` → `~0`, `/` → `~1`).

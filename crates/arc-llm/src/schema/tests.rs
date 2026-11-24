@@ -1,25 +1,24 @@
 //! A2 (M5/03): every refusal of the offline subset check, through the request-building path
-//! (`RoleConfig::structured_request`), plus the shapes the builder will send.
+//! (`JsonSchema`, the only schema `RoleConfig::structured_request` takes), plus the shapes
+//! the builder will send.
 
 use super::*;
-use crate::config::ConfigError;
 use crate::wire::{Message, MessagesRequest};
 use crate::{Role, RoleConfig};
 
-/// Build a structured J request carrying `schema`.
-fn build(schema: &SchemaValue) -> Result<MessagesRequest, ConfigError> {
-    RoleConfig::default_for(Role::Judge).structured_request(
-        vec![],
-        vec![Message::user("judge this")],
-        schema,
-    )
+/// Check `schema` and build a structured J request carrying it.
+fn build(schema: &SchemaValue) -> Result<MessagesRequest, SchemaError> {
+    let schema = JsonSchema::checked(schema)?;
+    Ok(RoleConfig::default_for(Role::Judge)
+        .structured_request(vec![], vec![Message::user("judge this")], &schema)
+        .unwrap())
 }
 
 /// The schema error `schema` is refused with.
 fn refused(schema: &SchemaValue) -> SchemaError {
     match build(schema) {
-        Err(ConfigError::Schema(e)) => e,
-        other => panic!("expected a schema refusal, got {other:?}"),
+        Err(e) => e,
+        Ok(r) => panic!("expected a schema refusal, got {r:?}"),
     }
 }
 
@@ -230,7 +229,7 @@ fn schema_check_refuses_more_than_16_unions() {
 
 #[test]
 fn schema_check_refuses_min_items_other_than_0_or_1() {
-    for min in ["2", "-1", "1.5", "\"1\"", "100"] {
+    for min in ["2", "-1", "\"1\"", "100"] {
         let text = format!(
             r#"{{"type":"object","properties":{{"a":{{"type":"array","items":{{"type":"string"}},"minItems":{min}}}}},"required":["a"],"additionalProperties":false}}"#
         );
@@ -360,4 +359,260 @@ fn parse_keeps_member_order_and_refuses_repeats() {
         SchemaValue::parse("{"),
         Err(SchemaError::Parse { .. })
     ));
+}
+
+// Review round 1 (PR #151).
+
+/// `{"type":"object","properties":{"a":<a>},"required":["a"],"additionalProperties":false}`.
+fn with_a(a: &str) -> String {
+    format!(
+        r#"{{"type":"object","properties":{{"a":{a}}},"required":["a"],"additionalProperties":false}}"#
+    )
+}
+
+#[test]
+fn schema_check_refuses_def_names_that_need_escaping() {
+    // `a/b` referenced as `a~1b` (RFC 6901 for `a/b`) would be a self-reference the check
+    // could not see; such names are refused outright.
+    let escaped_self = parse(
+        r##"{"type":"object","properties":{"n":{"$ref":"#/$defs/a~1b"}},"required":["n"],"additionalProperties":false,
+            "$defs":{"a/b":{"$ref":"#/$defs/a~1b"},"a~1b":{"type":"string"}}}"##,
+    );
+    assert_eq!(
+        refused(&escaped_self),
+        SchemaError::DefName { name: "a/b".into() }
+    );
+    for name in ["", "a.b", "a b", "ä", "x~0", &"x".repeat(65)] {
+        let schema = SchemaValue::object([("n", SchemaValue::string())])
+            .with_defs([(name.to_owned(), SchemaValue::string())]);
+        assert_eq!(
+            refused(&schema),
+            SchemaError::DefName { name: name.into() },
+            "{name}"
+        );
+    }
+    // The longest and the widest accepted names.
+    for name in ["x".repeat(64), "Az09_-".to_owned()] {
+        let schema = SchemaValue::object([("n", SchemaValue::reference(&name))])
+            .with_defs([(name.clone(), SchemaValue::string())]);
+        build(&schema).unwrap();
+    }
+    // A pointer into a definition, or with extra segments, is not `#/$defs/<name>`.
+    for reference in [
+        "#/$defs/B/properties/c",
+        "#/$defs/B/",
+        "#/$defs/",
+        "#/$defs/B#",
+    ] {
+        let text = format!(
+            r#"{{"type":"object","properties":{{"a":{{"$ref":"{reference}"}}}},"required":["a"],"additionalProperties":false,
+                "$defs":{{"B":{{"type":"object","properties":{{"c":{{"type":"string"}}}},"required":["c"],"additionalProperties":false}}}}}}"#
+        );
+        assert!(
+            matches!(refused(&parse(&text)), SchemaError::ExternalRef { .. }),
+            "{reference}"
+        );
+    }
+}
+
+#[test]
+fn structured_request_rejects_duplicate_properties_and_defs() {
+    let props = SchemaValue::object([("x", SchemaValue::string()), ("x", SchemaValue::number())]);
+    assert_eq!(
+        refused(&props),
+        SchemaError::DuplicateName { name: "x".into() }
+    );
+    let defs = SchemaValue::object([("n", SchemaValue::reference("d"))])
+        .with_defs([("d", SchemaValue::string()), ("d", SchemaValue::number())]);
+    assert_eq!(
+        refused(&defs),
+        SchemaError::DuplicateName { name: "d".into() }
+    );
+    // A repeated keyword in a built node, and a repeat inside an `enum` value.
+    let mut node = SchemaValue::string();
+    if let SchemaValue::Object(m) = &mut node {
+        m.push(("type".into(), SchemaValue::String("number".into())));
+    }
+    assert_eq!(
+        refused(&SchemaValue::object([("a", node)])),
+        SchemaError::DuplicateName {
+            name: "type".into()
+        }
+    );
+    let value = SchemaValue::Object(vec![
+        ("k".into(), SchemaValue::Null),
+        ("k".into(), SchemaValue::Null),
+    ]);
+    let in_enum = SchemaValue::object([(
+        "a",
+        SchemaValue::Object(vec![("enum".into(), SchemaValue::Array(vec![value]))]),
+    )]);
+    assert_eq!(
+        refused(&in_enum),
+        SchemaError::DuplicateName { name: "k".into() }
+    );
+    // Parsed text with a repeat never becomes a schema.
+    assert!(matches!(
+        JsonSchema::parse(
+            r#"{"type":"object","properties":{"x":{"type":"string"},"x":{"type":"number"}},"required":["x"],"additionalProperties":false}"#
+        ),
+        Err(SchemaError::Parse { .. })
+    ));
+}
+
+#[test]
+fn oversized_schema_text_is_refused_before_parsing() {
+    // Not JSON at all: refused on size, so the parser never sees it.
+    let text = "x".repeat(16_385);
+    assert_eq!(
+        SchemaValue::parse(&text),
+        Err(SchemaError::TooLarge {
+            bytes: 16_385,
+            limit: 16_384
+        })
+    );
+    // A wide object just over the cap is refused on size as well, before the member scan.
+    let wide = format!(
+        "{{{}}}",
+        (0..2000)
+            .map(|i| format!("\"k{i}\":0"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    assert!(wide.len() > 16_384);
+    assert!(matches!(
+        SchemaValue::parse(&wide),
+        Err(SchemaError::TooLarge { .. })
+    ));
+    // Text of exactly 16,384 bytes is parsed (here: valid JSON, a long string).
+    let exact = format!("\"{}\"", "y".repeat(16_382));
+    assert_eq!(exact.len(), 16_384);
+    assert!(SchemaValue::parse(&exact).is_ok());
+}
+
+#[test]
+fn size_cap_is_16384_serialised_bytes() {
+    // Pinned in bytes, independent of `MAX_SCHEMA_BYTES`.
+    let with = |len: usize| {
+        let mut s = SchemaValue::object([("a", SchemaValue::string())]);
+        if let SchemaValue::Object(m) = &mut s {
+            m.push(("description".into(), SchemaValue::String("x".repeat(len))));
+        }
+        s
+    };
+    let base = usize::try_from(json_len(&with(0)).unwrap()).unwrap();
+    assert_eq!(json_len(&with(16_384 - base)).unwrap(), 16_384);
+    build(&with(16_384 - base)).unwrap();
+    assert_eq!(json_len(&with(16_385 - base)).unwrap(), 16_385);
+    assert!(matches!(
+        refused(&with(16_385 - base)),
+        SchemaError::TooLarge { bytes: 16_385, .. }
+    ));
+}
+
+#[test]
+fn parsed_numeric_const_keeps_exact_value() {
+    // Integers that fit `u64` or `i64` are sent exactly as written.
+    for n in ["18446744073709551615", "-9223372036854775808", "0", "7"] {
+        let schema = JsonSchema::parse(&with_a(&format!(r#"{{"const":{n}}}"#))).unwrap();
+        let req = RoleConfig::default_for(Role::Judge)
+            .structured_request(vec![], vec![Message::user("q")], &schema)
+            .unwrap();
+        let bytes = serde_json::to_string(&req).unwrap();
+        assert!(
+            bytes.contains(&format!(r#""a":{{"const":{n}}}"#)),
+            "{bytes}"
+        );
+    }
+    // Anything that becomes an f64 is refused: it may not be the number written.
+    for n in [
+        "18446744073709551617",
+        "-9223372036854775809",
+        "0.1",
+        "1.5",
+        "1e3",
+        "1.0",
+    ] {
+        for keyword in ["const", "enum"] {
+            let a = if keyword == "enum" {
+                format!(r#"{{"enum":[{n}]}}"#)
+            } else {
+                format!(r#"{{"const":{n}}}"#)
+            };
+            assert!(
+                matches!(
+                    JsonSchema::parse(&with_a(&a)),
+                    Err(SchemaError::InexactNumber { .. })
+                ),
+                "{keyword} {n}"
+            );
+        }
+    }
+    // Built numbers too.
+    let built = SchemaValue::object([(
+        "a",
+        SchemaValue::Object(vec![(
+            "const".into(),
+            SchemaValue::Number(Number::from_f64(0.5).unwrap()),
+        )]),
+    )]);
+    assert_eq!(
+        refused(&built),
+        SchemaError::InexactNumber {
+            value: "0.5".into()
+        }
+    );
+}
+
+#[test]
+fn depth_cap_is_exact_and_counts_plain_arrays() {
+    // Root (1) → properties (2) → a (3) → enum array (4) → N nested arrays: depth 4 + N.
+    let nested = |n: usize| {
+        with_a(&format!(
+            r#"{{"enum":[{}{}]}}"#,
+            "[".repeat(n),
+            "]".repeat(n)
+        ))
+    };
+    // 64 levels pass the whole check, 65 are refused, counted through plain JSON arrays
+    // inside `enum` (whose values the subset walk never visits).
+    JsonSchema::parse(&nested(MAX_SCHEMA_DEPTH - 4)).unwrap();
+    assert_eq!(
+        JsonSchema::parse(&nested(MAX_SCHEMA_DEPTH - 3)),
+        Err(SchemaError::TooDeep { limit: 64 })
+    );
+    assert_eq!(MAX_SCHEMA_DEPTH, 64);
+    // Objects count too: 64 levels of `{"k": ..}` inside `const`.
+    let objects = |n: usize| {
+        with_a(&format!(
+            r#"{{"const":{}null{}}}"#,
+            r#"{"k":"#.repeat(n),
+            "}".repeat(n)
+        ))
+    };
+    JsonSchema::parse(&objects(MAX_SCHEMA_DEPTH - 4)).unwrap();
+    assert_eq!(
+        JsonSchema::parse(&objects(MAX_SCHEMA_DEPTH - 3)),
+        Err(SchemaError::TooDeep { limit: 64 })
+    );
+}
+
+#[test]
+fn enum_and_const_only_schemas() {
+    for a in [
+        r#"{"enum":["x","y"]}"#,
+        r#"{"const":"x"}"#,
+        r#"{"enum":[null]}"#,
+    ] {
+        JsonSchema::parse(&with_a(a)).unwrap();
+    }
+    for a in [r#"{"enum":[]}"#, r#"{"enum":"x"}"#] {
+        assert!(
+            matches!(
+                JsonSchema::parse(&with_a(a)),
+                Err(SchemaError::Invalid { .. })
+            ),
+            "{a}"
+        );
+    }
 }

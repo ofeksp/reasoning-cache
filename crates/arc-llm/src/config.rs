@@ -4,7 +4,7 @@
 use std::num::NonZeroU32;
 
 use crate::Role;
-use crate::schema::{JsonSchema, SchemaError, SchemaValue};
+use crate::schema::JsonSchema;
 use crate::wire::{
     CacheTtl, Effort, FallbackEntry, Message, MessagesRequest, OutputConfig, OutputFormat,
     SystemBlock, Thinking, ThinkingDisplay,
@@ -42,9 +42,6 @@ pub enum ConfigError {
         /// The model (primary or fallback) that is not in [`STRUCTURED_OUTPUT_MODELS`].
         model: String,
     },
-    /// A structured request's schema is outside the supported subset (D61 b).
-    #[error("structured output schema refused: {0}")]
-    Schema(#[from] SchemaError),
 }
 
 /// Models known to support structured outputs (`output_config.format`, D61 c). Source:
@@ -172,22 +169,23 @@ impl RoleConfig {
     }
 
     /// [`Self::request`] whose reply must match `schema` (structured outputs, D61): the
-    /// request-building path of every structured call. In order, it refuses a model or
+    /// request-building path of every structured call. `schema` is a [`JsonSchema`], so it
+    /// already passed the offline subset check (D61 b) when the caller built it, which a
+    /// caller can do for every schema before its first paid call. It refuses a model or
     /// fallback outside [`STRUCTURED_OUTPUT_MODELS`] (D61 c,
-    /// [`ConfigError::StructuredOutputUnsupported`]), a schema that fails
-    /// [`JsonSchema::new`]'s subset check (D61 b, [`ConfigError::Schema`]), and whatever
-    /// [`Self::request`] refuses; then it sets `output_config.format` to the schema, its
-    /// property order kept (D61 a). Nothing is reserved or sent here, so every refusal
-    /// precedes the build budget (D43) and the ledger (D18).
+    /// [`ConfigError::StructuredOutputUnsupported`]) and whatever [`Self::request`] refuses;
+    /// then it sets `output_config.format` to the schema, its property order kept (D61 a).
+    /// Nothing is reserved or sent here, so every refusal precedes the build budget (D43)
+    /// and the ledger (D18).
     pub fn structured_request(
         &self,
         system: Vec<SystemBlock>,
         messages: Vec<Message>,
-        schema: &SchemaValue,
+        schema: &JsonSchema,
     ) -> Result<MessagesRequest, ConfigError> {
         let fallbacks = self.fallbacks.iter().map(String::as_str);
         structured_models(std::iter::once(self.model.as_str()).chain(fallbacks))?;
-        let schema = JsonSchema::new(schema.clone())?;
+        let schema = schema.clone();
         let mut request = self.request(system, messages)?;
         request.output_config = Some(OutputConfig {
             effort: self.effort,

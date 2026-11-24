@@ -236,7 +236,10 @@ impl Recorded {
 /// still reaches the key although `properties` is sorted here: every object schema's
 /// `required` array (an array, so kept in order) must list the properties in property order
 /// ([`crate::JsonSchema::new`]), so two schemas that differ only in order have different
-/// keys. A request without a format keeps the key it had before M5/03.
+/// keys. The key does not identify the schema's exact bytes: schemas that differ only in
+/// `$defs` member order or in keyword order inside a node are semantically identical and
+/// share a key (and a fixture), which is accepted. A request without a format keeps the key
+/// it had before M5/03.
 pub fn key_of(request: &Value) -> String {
     hex::encode(Sha256::digest(request.to_string().as_bytes()))
 }

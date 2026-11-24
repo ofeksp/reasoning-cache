@@ -1572,7 +1572,7 @@ fn rebuilt_view_per_level() {
 }
 
 // M5/03 (D61): structured outputs.
-use crate::SchemaValue;
+use crate::{JsonSchema, SchemaValue};
 
 /// A format changes the key, and so do a different schema and the same properties in another
 /// order (the order reaches the canonical key through `required`, which the schema check
@@ -1584,7 +1584,10 @@ fn key_depends_on_format() {
     let msgs = || vec![Message::user("judge")];
     let pass = || ("pass", SchemaValue::boolean());
     let critiques = || ("critiques", SchemaValue::array(SchemaValue::string()));
-    let structured = |schema: SchemaValue| cfg.structured_request(vec![], msgs(), &schema).unwrap();
+    let structured = |schema: SchemaValue| {
+        cfg.structured_request(vec![], msgs(), &JsonSchema::new(schema).unwrap())
+            .unwrap()
+    };
     let plain = cfg.request(vec![], msgs()).unwrap();
     let a = structured(SchemaValue::object([pass(), critiques()]));
     let other = structured(SchemaValue::object([pass()]));
@@ -1623,4 +1626,42 @@ fn key_depends_on_format() {
     );
     assert!(block_on(ReplayTransport::new(FIXTURES).send(&s)).is_ok());
     assert_eq!(request_key(&t_request("hi")).unwrap(), GOLDEN_KEY);
+}
+
+/// D61 h (review round 1): schemas that differ only in `$defs` member order, or in keyword
+/// order inside one node, mean the same thing, and they share a replay key (and a fixture).
+/// Property order, which steers what the model writes, still changes the key.
+#[test]
+fn semantically_identical_schemas_share_a_key() {
+    let cfg = RoleConfig::default_for(Role::Judge);
+    let key = |text: &str| {
+        let schema = JsonSchema::parse(text).unwrap();
+        let req = cfg
+            .structured_request(vec![], vec![Message::user("q")], &schema)
+            .unwrap();
+        (
+            serde_json::to_string(&req).unwrap(),
+            request_key(&req).unwrap(),
+        )
+    };
+    let root = r##""type":"object","properties":{"a":{"$ref":"#/$defs/x"},"b":{"$ref":"#/$defs/y"}},"required":["a","b"],"additionalProperties":false"##;
+    let (bytes_xy, key_xy) = key(&format!(
+        r#"{{{root},"$defs":{{"x":{{"type":"string"}},"y":{{"type":"number"}}}}}}"#
+    ));
+    let (bytes_yx, key_yx) = key(&format!(
+        r#"{{{root},"$defs":{{"y":{{"type":"number"}},"x":{{"type":"string"}}}}}}"#
+    ));
+    assert_ne!(bytes_xy, bytes_yx);
+    assert_eq!(key_xy, key_yx, "$defs order is not part of the key");
+    let (_, keyword_order) = key(
+        r##"{"additionalProperties":false,"required":["a","b"],"type":"object","properties":{"a":{"$ref":"#/$defs/x"},"b":{"$ref":"#/$defs/y"}},"$defs":{"x":{"type":"string"},"y":{"type":"number"}}}"##,
+    );
+    assert_eq!(
+        keyword_order, key_xy,
+        "keyword order is not part of the key"
+    );
+    let (_, property_order) = key(
+        r##"{"type":"object","properties":{"b":{"$ref":"#/$defs/y"},"a":{"$ref":"#/$defs/x"}},"required":["b","a"],"additionalProperties":false,"$defs":{"x":{"type":"string"},"y":{"type":"number"}}}"##,
+    );
+    assert_ne!(property_order, key_xy, "property order is part of the key");
 }

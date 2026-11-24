@@ -957,28 +957,33 @@ fn models_are_looked_up_before_the_bytes_are_counted() {
 
 // M5/03 (D61 d): the structured-output allowance in the max-cost estimate.
 
-/// Opus and Haiku at exactly 1 micro-dollar per prompt token and nothing per output token,
-/// no server-default multiplier: `max_cost` in micro-dollars is then the prompt-token bound.
+/// Opus at exactly 1 and Haiku at exactly 3 micro-dollars per prompt token, nothing per
+/// output token, no server-default multiplier: `max_cost` in micro-dollars is then the
+/// prompt-token bound times each model's rate, summed over the chain.
 fn unit_table(structured: Option<&str>) -> String {
-    let tier = |m: &str| {
+    let tier = |m: &str, rate: &str| {
         format!(
-            "[[models.\"{m}\".tiers]]\nmax_prompt_tokens = \"inf\"\ninput = 1.0\noutput = 0\n\
+            "[[models.\"{m}\".tiers]]\nmax_prompt_tokens = \"inf\"\ninput = {rate}\noutput = 0\n\
              cache_read = 0\ncache_write_5m = 0\ncache_write_1h = 0\n"
         )
     };
     let head = structured.map_or_else(String::new, |n| format!("structured_output_tokens = {n}\n"));
     format!(
         "{head}[modifiers]\nserver_default_bound = 1.0\n{}{}",
-        tier(OPUS),
-        tier(HAIKU)
+        tier(OPUS, "1.0"),
+        tier(HAIKU, "3.0")
     )
 }
 
 fn structured(fallbacks: &[&str], schema: &crate::SchemaValue) -> MessagesRequest {
     let mut cfg = RoleConfig::default_for(Role::Judge);
     cfg.fallbacks = fallbacks.iter().map(|m| (*m).to_owned()).collect();
-    cfg.structured_request(vec![], vec![Message::user("judge this")], schema)
-        .unwrap()
+    cfg.structured_request(
+        vec![],
+        vec![Message::user("judge this")],
+        &crate::JsonSchema::checked(schema).unwrap(),
+    )
+    .unwrap()
 }
 
 fn small_schema() -> crate::SchemaValue {
@@ -1011,9 +1016,10 @@ fn max_cost_adds_structured_output_tokens() {
         t.max_cost(&large).unwrap().0 - t.max_cost(&small).unwrap().0,
         bytes(&large) - bytes(&small)
     );
-    // Once per model in the fallback chain.
+    // Once per model in the fallback chain, each at its own dearest prompt rate.
     let chain = structured(&[HAIKU], &small_schema());
-    assert_eq!(t.max_cost(&chain).unwrap().0, 2 * (bytes(&chain) + 4096));
+    let per_model = bytes(&chain) + 4096;
+    assert_eq!(t.max_cost(&chain).unwrap().0, per_model + 3 * per_model);
     assert_eq!(
         t.max_cost_counted(&chain).1.unwrap(),
         t.max_cost(&chain).unwrap()
@@ -1050,7 +1056,7 @@ fn max_cost_without_format_unchanged() {
     let chain = cfg
         .request(vec![], vec![Message::user("judge this")])
         .unwrap();
-    assert_eq!(t.max_cost(&chain).unwrap().0, 2 * json_len(&chain).unwrap());
+    assert_eq!(t.max_cost(&chain).unwrap().0, 4 * json_len(&chain).unwrap());
 }
 
 #[test]

@@ -320,6 +320,9 @@ impl Redactor {
                     .for_each(|s| self.text(s));
                 self.text(served_model);
             }
+            LlmError::Config(ConfigError::StructuredOutputUnsupported { model }) => {
+                self.text(model);
+            }
             _ => {}
         }
     }
