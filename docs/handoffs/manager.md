@@ -5,7 +5,7 @@ in flight and not yet captured by `PLAN.md`, `ARCHITECTURE.md` or the milestone 
 manager can be compacted or respawned without losing state. Update it once per milestone and at
 compaction checkpoints (`docs/ORCHESTRATION.md`, Manager).
 
-Last updated: 2026-11-24, M4 closed: report `docs/milestones/M4.md` (page https://claude.ai/artifact/7BuWVz8MCXimujtNA3Wseb), D56 decided by the user.
+Last updated: 2026-11-24, design review done; M5 leads next after the cleanup slice.
 
 ## Start here (resumed manager, M4 slices done)
 Start with `/manager` (takes the manager lease, runs `scripts/manager-status`). Reread `CLAUDE.md`, `docs/ORCHESTRATION.md` (now with orchestration review 3, #100: `wait-pr`,
@@ -51,6 +51,32 @@ Plan: `docs/slices/quality/README.md`; triage: `docs/reviews/quality-2026-11-tri
 - Merge gates: start one `merge-pr` at a time when leads are gating; `clean-targets.test.sh` B7
   failures came from a leaked waiter process (fixed in #124's test, which now tracks by PID). If
   B7 fails again, check `pgrep -fl 'perl -e'` for orphans before blaming code.
+
+**Checkpoint 2026-11-24 (before a compact at the user's request).**
+- **In flight:** two cleanup leads, started 2026-11-24. M4/15 (arc-build: triage groups 1+2, C10,
+  D56; PRs 15a then 15b, D57) and M4/16 (arc-host/arc-cli/arc-llm: group 3 live-run guards, D58).
+  Their assignment lines are below. After the compact, restart `scripts/watch-leads` with the args
+  `scripts/manager-status` prints. If the lead agents are gone after the compact, inspect their
+  branches and PRs and replace them from the handoffs.
+- **Design review done (2026-11-24).** Decisions are in `docs/PLAN.md`, Post-M4 design review
+  (M5 order, Q6 after `live-lite`, Haiku `live-lite` asked each time, no cache sharing before M7,
+  Q1 answered). Agentic-roles proposal (#140): schema-enforced replies go first in the `arc-llm`
+  track, before `live-lite`; B-as-agent is decided after the M5 live run. Next: once the cleanup
+  leads merge, spawn the container, embedder and `arc-llm` (schemas, then `live-lite`) leads in
+  parallel (each with its own D-number); check `HF_TOKEN` exists before the embedder
+  lead downloads weights (never print it).
+- **Was next: the post-M4 design review** (the user asked to start it right after the
+  compact). Agenda:
+  1. `docs/ideas.md` I3 (`live-lite`; now an M5 slice by the user's decision).
+  2. The Q6 spike before the M5 specs are frozen (report attention item 1).
+  3. Whether sharing caches between people or machines is a goal before M7 (D45; item 3).
+  4. Q1 (Gemma token and download).
+  5. M5 slice order and specs from `docs/PLAN.md`, M5 spec decisions.
+  Live runs come only after the review.
+- **Report shape:** the M4 report was reworked with the user. `docs/milestones/TEMPLATE.md` has
+  the owner-focused shape (#136). The user's M5 answers are in `docs/PLAN.md` (#138).
+- **Deterministic-machine proposal** (#137): parked by the user as `docs/ideas.md` I4. Its M5
+  hooks are accepted. Tell the proposing session (`local_769917e7-…`) the outcome if not done.
 
 **M4 closed (2026-11-24).** The user discussed the integration review with the manager. Report:
 `docs/milestones/M4.md` (page https://claude.ai/artifact/7BuWVz8MCXimujtNA3Wseb). Decided by the user: **D56**, Stage 2 reuses J's
@@ -161,6 +187,8 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
 - **Active lead assignments** for `scripts/watch-leads` (label=pr:<n>|branch:<b>@<start epoch>):
   add one line per lead when spawning it, remove it at merge. Keep them in this
   paragraph (no blank line before them): `scripts/manager-status` reads them from here.
+  - m4-15=branch:m4/15a-builder-parsing@1795505560 (lead M4/15, arc-build; then 15b on m4/15b-phase3-checks, D57)
+  - m4-16=branch:m4/16-live-run-guards@1795505560 (lead M4/16, arc-host/arc-cli/arc-llm, D58)
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user
@@ -188,7 +216,10 @@ orchestration review proposals with the manager's amendments (2026-11-21); the G
 hardening in M4/08, container build env before the first live B run in M5); orchestration review 2
 (#82, 2026-11-22); Codex CLI review at every milestone end and on risky slices (2026-11-22);
 fix the confirmed M1–M3 Codex findings inside M4 (2026-11-22); finish M4 completely, then a design
-review, and only then live runs (2026-11-22).
+review, and only then live runs (2026-11-22). M5 spec decisions (2026-11-24): near misses in the MVP, IS1 threshold
+calibrated on a dev set, `serve()` always falls back to S when unsure, container = Containerfile +
+docker/podman CLI (colima on macOS), two judges with unanimity, a `live-lite` gate slice in M5
+(`docs/PLAN.md`, M5 spec decisions).
 
 ## cargo-deny version drift (fix with M5)
 cargo-deny 0.22.0 changed `advisories.unmaintained` to default to workspace scope; CI `gate full`

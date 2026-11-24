@@ -111,6 +111,9 @@ repeat the same question shape are exactly where this pays off.
 
 ## I3. Cheap `live-lite` gate on cheaper models (2026-11-22)
 
+**Status: accepted (user, 2026-11-24)** as an M5 slice: all roles on Haiku, about $0.25 cap per
+run, run only when the user asks. See `docs/PLAN.md`, Post-M4 design review.
+
 **Owner's idea.** For live tests, use cheaper models than Opus (Sonnet or even Haiku), maybe
 as a `live-lite` gate. **Agenda item for the design review after M4** (the owner wants no
 live runs before M4 is finished and that review is done).
@@ -135,3 +138,13 @@ small `max_tokens`, hard cap about $0.25 under the M2 budget guard and the D43 c
 demand, perhaps at each milestone end. It still spends money, so the CLAUDE.md rule for
 `live` applies (only when the owner asks; a standing approval under the cap is the owner's
 call). Where it would land: a small slice after M4, next to the Q6 spike.
+
+## I4. Deterministic machine with S fallback (2026-11-24)
+Parked by the user on 2026-11-24, to be decided after M6 numbers exist. The full design is in
+`docs/proposals/2026-11-24-deterministic-machine.md`: a cache hit makes no LLM call, and
+anything the machine is unsure about goes straight to S. It updates I2 (fallback straight to S,
+and any cheap deterministic CPU model allowed).
+- **Decided now (user, 2026-11-24):** if it is picked up, the first step is a **no-model
+  baseline**: a rule-based quantity parser, slot assignment by type and range, and abstention to
+  S. A trained CPU slot scorer comes only if that baseline's coverage is too low.
+- **Hooks already in M5** (user, 2026-11-24): see `docs/PLAN.md`, M5 spec decisions.
