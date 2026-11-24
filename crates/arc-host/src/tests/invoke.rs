@@ -6,8 +6,8 @@
 // `HostConfig` is `#[non_exhaustive]`; the tests set fields on a default one.
 #![allow(clippy::field_reassign_with_default)]
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_core::{Context, ContextConfig, Outputs, Value};
@@ -60,37 +60,55 @@ pub(super) fn entries(ctx: &Context) -> Vec<(String, Value)> {
         .collect()
 }
 
-/// A [`FakeEmbedder`] that can be told to fail or panic, for host-fault paths.
+/// A [`FakeEmbedder`] that counts its calls and records every text it is given, and can be
+/// told to fail or panic, for host-fault paths.
 #[derive(Debug)]
-struct SwitchEmbedder {
+pub(super) struct CountingEmbedder {
     inner: FakeEmbedder,
-    /// 0 = work, 1 = return an error, 2 = panic.
+    calls: AtomicUsize,
+    texts: Mutex<Vec<String>>,
+    /// [`Self::WORK`], [`Self::FAIL`] (return an error) or [`Self::PANIC`].
     mode: AtomicU8,
 }
 
-impl SwitchEmbedder {
-    const WORK: u8 = 0;
-    const FAIL: u8 = 1;
-    const PANIC: u8 = 2;
+impl CountingEmbedder {
+    pub(super) const WORK: u8 = 0;
+    pub(super) const FAIL: u8 = 1;
+    pub(super) const PANIC: u8 = 2;
 
-    fn new() -> Arc<Self> {
+    pub(super) fn new(dim: usize) -> Arc<Self> {
         Arc::new(Self {
-            inner: FakeEmbedder::new(DIM).unwrap(),
+            inner: FakeEmbedder::new(dim).unwrap(),
+            calls: AtomicUsize::new(0),
+            texts: Mutex::default(),
             mode: AtomicU8::new(Self::WORK),
         })
     }
 
-    fn set(&self, mode: u8) {
+    pub(super) fn set(&self, mode: u8) {
         self.mode.store(mode, Ordering::SeqCst);
+    }
+
+    pub(super) fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn texts(&self) -> Vec<String> {
+        self.texts.lock().unwrap().clone()
     }
 }
 
-impl Embedder for SwitchEmbedder {
+impl Embedder for CountingEmbedder {
     fn dim(&self) -> usize {
-        DIM
+        self.inner.dim()
     }
 
     fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.texts
+            .lock()
+            .unwrap()
+            .extend(texts.iter().map(|t| (*t).to_owned()));
         match self.mode.load(Ordering::SeqCst) {
             Self::WORK => self.inner.embed(texts),
             Self::FAIL => Err(EmbedError::InvalidDimension(0)),
@@ -1025,14 +1043,14 @@ fn table_growth_is_limited() {
 fn failed_enter_leaves_ctx_unchanged() {
     let exec = executor();
     let sum = module(&exec, "sum");
-    let embedder = SwitchEmbedder::new();
+    let embedder = CountingEmbedder::new(DIM);
     let (mut ctx, frame, root) = two_layer_ctx_with(embedder.clone());
     let outer = entries(&ctx);
-    embedder.set(SwitchEmbedder::FAIL);
+    embedder.set(CountingEmbedder::FAIL);
     let payload = outputs(&[("the first number", json!(2))]);
     let result = exec.invoke(&mut ctx, &no_functions(&exec), &sum, &payload);
     assert!(matches!(result, Err(ExecError::Host(_))), "{result:?}");
-    embedder.set(SwitchEmbedder::WORK);
+    embedder.set(CountingEmbedder::WORK);
     assert_ctx_unchanged(ctx, frame, &root, &outer, &result);
 }
 
@@ -1040,17 +1058,17 @@ fn failed_enter_leaves_ctx_unchanged() {
 fn host_fault_in_an_import_aborts_and_restores_ctx() {
     let exec = executor();
     let load_below = module(&exec, "load-below");
-    let embedder = SwitchEmbedder::new();
+    let embedder = CountingEmbedder::new(DIM);
     let (mut ctx, frame, root) = two_layer_ctx_with(embedder.clone());
     let outer = entries(&ctx);
     // An empty payload needs no embedding, so `enter` succeeds and the guest's `load` fails.
-    embedder.set(SwitchEmbedder::FAIL);
+    embedder.set(CountingEmbedder::FAIL);
     let result = exec.invoke(&mut ctx, &no_functions(&exec), &load_below, &Outputs::new());
     match &result {
         Err(ExecError::Host(msg)) => assert!(msg.starts_with("load: "), "{msg}"),
         other => panic!("expected Host, got {other:?}"),
     }
-    embedder.set(SwitchEmbedder::WORK);
+    embedder.set(CountingEmbedder::WORK);
     assert_ctx_unchanged(ctx, frame, &root, &outer, &result);
 }
 
@@ -1058,15 +1076,15 @@ fn host_fault_in_an_import_aborts_and_restores_ctx() {
 fn host_panic_unwinds_and_restores_ctx() {
     let exec = executor();
     let load_below = module(&exec, "load-below");
-    let embedder = SwitchEmbedder::new();
+    let embedder = CountingEmbedder::new(DIM);
     let (mut ctx, frame, root) = two_layer_ctx_with(embedder.clone());
     let outer = entries(&ctx);
-    embedder.set(SwitchEmbedder::PANIC);
+    embedder.set(CountingEmbedder::PANIC);
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         exec.invoke(&mut ctx, &no_functions(&exec), &load_below, &Outputs::new())
     }));
     assert!(unwound.is_err(), "the embedder's panic should propagate");
-    embedder.set(SwitchEmbedder::WORK);
+    embedder.set(CountingEmbedder::WORK);
     assert_ctx_unchanged(ctx, frame, &root, &outer, &"after unwind");
     // The executor is still usable.
     checked(&exec, &module(&exec, "echo"), &Outputs::new()).unwrap();

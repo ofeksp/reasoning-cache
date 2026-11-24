@@ -7,18 +7,19 @@
 #![allow(clippy::field_reassign_with_default)]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use arc_core::{Outputs, Value};
-use arc_embed::{EmbedError, Embedder, Embedding, FakeEmbedder};
+use arc_embed::{Embedder, FakeEmbedder};
 use serde_json::json;
 use wasmtime::component::ResourceType;
 use wasmtime::component::types::ComponentItem;
 
 use super::invoke::{
-    DIM, assert_ctx_unchanged, entries, executor_with, module, outputs, two_layer_ctx_with, within,
+    CountingEmbedder, DIM, assert_ctx_unchanged, entries, executor_with, module, outputs,
+    two_layer_ctx_with, within,
 };
 use crate::bindings::arc::cache::host::HostOutputs;
 use crate::exec::{LinkStage, PreCache};
@@ -27,28 +28,6 @@ use crate::{
     CacheModule, ENTRY_FUNCTION, ExecError, Executor, FunctionRegistry, HostConfig, HostError,
     Invocation, NarrationEntry,
 };
-
-/// A [`FakeEmbedder`] that records every text it embeds.
-#[derive(Debug, Default)]
-struct CountingEmbedder {
-    texts: Mutex<Vec<String>>,
-    calls: AtomicUsize,
-}
-
-impl Embedder for CountingEmbedder {
-    fn dim(&self) -> usize {
-        DIM
-    }
-
-    fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        self.texts
-            .lock()
-            .unwrap()
-            .extend(texts.iter().map(|t| (*t).to_owned()));
-        FakeEmbedder::new(DIM)?.embed(texts)
-    }
-}
 
 /// An executor plus a registry of guests from `guests/`.
 struct Fixture {
@@ -64,7 +43,7 @@ impl Fixture {
     /// `functions` are `(description, package)` pairs.
     fn new(config: &HostConfig, functions: &[(&str, &str)]) -> Self {
         let exec = executor_with(config);
-        let embedder = Arc::new(CountingEmbedder::default());
+        let embedder = CountingEmbedder::new(DIM);
         let mut registry = config.function_registry(embedder.clone()).unwrap();
         let mut modules = HashMap::new();
         for (description, package) in functions {
@@ -512,12 +491,12 @@ fn do_resolve_counts_as_an_embedder_call() {
         let mut config = HostConfig::default();
         config.max_embed_calls = cap;
         let f = script_fixture(&config);
-        let before = f.embedder.calls.load(Ordering::SeqCst);
+        let before = f.embedder.calls();
         assert_eq!(
             guest_err(f.script(&json!([do_script(&json!([]))]))),
             "op 0: limit"
         );
-        f.embedder.calls.load(Ordering::SeqCst) - before
+        f.embedder.calls() - before
     };
     assert_eq!(calls(3) - calls(2), 1);
 }
@@ -614,7 +593,7 @@ fn outputs_load_does_not_reembed() {
         .unwrap();
     // The loaded value itself (the script stores it as "loaded: <query>").
     assert_eq!(inv.outputs, outputs(&[("loaded: doubled", json!(14))]));
-    let texts = f.embedder.texts.lock().unwrap().clone();
+    let texts = f.embedder.texts();
     let count = |t: &str| texts.iter().filter(|x| *x == t).count();
     // The callee's store embedded its description once; `outputs.load` embedded only the
     // query.
@@ -768,7 +747,7 @@ fn do_checks_outputs_handles_before_running_the_callee() {
     assert_eq!(guest_err(f.script(&ops)), "op 1: limit");
     // "the script" is embedded for the entry payload, the entry's load, and the first `do`'s
     // payload key and callee load: 4. A second callee that ran would add 2 more.
-    let texts = f.embedder.texts.lock().unwrap().clone();
+    let texts = f.embedder.texts();
     let count = texts.iter().filter(|t| *t == "the script").count();
     assert_eq!(count, 4, "{texts:?}");
 }
@@ -796,14 +775,14 @@ fn call_checks_the_description_length_before_embedding() {
     config.max_text_bytes = 100;
     let f = Fixture::new(&config, &[("double the given number", "double")]);
     let (mut ctx, _frame, _) = two_layer_ctx_with(f.embedder.clone());
-    let before = f.embedder.calls.load(Ordering::SeqCst);
+    let before = f.embedder.calls();
     assert_eq!(
         f.exec
             .call(&mut ctx, &f.registry, &"d".repeat(101), &Outputs::new())
             .unwrap_err(),
         ExecError::DescriptionTooLong { len: 101, max: 100 }
     );
-    assert_eq!(f.embedder.calls.load(Ordering::SeqCst), before);
+    assert_eq!(f.embedder.calls(), before);
 }
 
 #[test]
@@ -832,7 +811,7 @@ fn call_admits_the_entry_payload_once() {
 /// A fixture whose registry holds `echo` under `description`, compiled by another executor.
 fn foreign_fixture(config: &HostConfig, description: &str) -> Fixture {
     let (exec, other) = (executor_with(config), executor_with(config));
-    let embedder = Arc::new(CountingEmbedder::default());
+    let embedder = CountingEmbedder::new(DIM);
     let mut registry = config.function_registry(embedder.clone()).unwrap();
     registry
         .register(description, Arc::new(module(&other, "echo")))
@@ -979,15 +958,7 @@ fn do_guest_time_is_shared() {
     assert!(sized, "no spin of about {target:?} found (last size {n})");
     // Each `do` embeds its description once, before the callee runs: started callees.
     let started = |ops: &Value| {
-        let count = || {
-            f.embedder
-                .texts
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|t| *t == SCRIPT)
-                .count()
-        };
+        let count = || f.embedder.texts().iter().filter(|t| *t == SCRIPT).count();
         let before = count();
         let result = script(ops);
         (result, count() - before)
@@ -1123,7 +1094,7 @@ fn payload_len(ops: &Value) -> usize {
 
 /// How often "the script" was embedded: 2 for an entry script, plus 2 per callee that ran.
 fn script_embeds(f: &Fixture) -> usize {
-    let texts = f.embedder.texts.lock().unwrap();
+    let texts = f.embedder.texts();
     texts.iter().filter(|t| *t == "the script").count()
 }
 
@@ -1824,9 +1795,9 @@ fn function_registry_search_top_k_ignores_threshold() {
         ],
     );
     assert!(f.registry.resolve("double a number").unwrap().is_none());
-    let before = f.embedder.calls.load(Ordering::SeqCst);
+    let before = f.embedder.calls();
     let hits = f.registry.search("double a number", 2).unwrap();
-    assert_eq!(f.embedder.calls.load(Ordering::SeqCst), before + 1);
+    assert_eq!(f.embedder.calls(), before + 1);
     assert_eq!(hits.len(), 2);
     assert!(hits[0].score >= hits[1].score);
     assert!(hits.iter().all(|h| h.score < 1.0));
@@ -1839,5 +1810,5 @@ fn function_registry_search_top_k_ignores_threshold() {
     assert!(f.registry.search("double a number", 0).unwrap().is_empty());
     let empty = Fixture::new(&config, &[]);
     assert!(empty.registry.search("anything", 3).unwrap().is_empty());
-    assert_eq!(empty.embedder.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(empty.embedder.calls(), 0);
 }
