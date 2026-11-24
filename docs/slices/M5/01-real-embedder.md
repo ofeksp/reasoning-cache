@@ -175,8 +175,15 @@ Supply chain and docs:
   set (no unpinned file is read), so at most 8 × `max_file_bytes` is read before a tampered file
   is refused (its digest needs all its bytes); tested by A3's oversize and extra-file tests.
 - Checksum file read: bounded by its fixed cap; tested by A6.
-- Per-call compute and memory: bounded by `max_batch`, `max_tokens` and `max_batch_tokens`
-  (activation memory per sub-batch); tested by A11's tests on the small model.
+- Per-call compute and memory: bounded by `max_batch`, `max_tokens` and `max_batch_tokens`;
+  tested by A11's tests on the small model. Attention scratch grows with the square of the
+  sequence length, so rows × longest row alone does not bound it (round-1 review measured 1.1 GB
+  for 8 × 2048 tokens against 292 MB for 32 × 512 at the same budget): the implementation bounds
+  the attention scratch per call too (mechanism the implementer's), and the config docs and D59
+  state the bound in bytes for the defaults (amended after round 1).
+- RoPE tables and other buffers sized from config values: built only for the effective
+  `max_tokens` (which is capped before anything is allocated), with checked arithmetic; an
+  oversized config value is a typed load error, never a panic (amended after round 1).
 - Peak load memory (file bytes plus tensors, about twice the 1.2 GB weights while loading):
   bounded by `max_file_bytes` per file as above; not separately tested.
 
