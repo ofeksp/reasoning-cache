@@ -49,7 +49,9 @@ Fields:
 /// Phase 3 task.
 pub const PARAMETERS: &str = "\
 Phase 3, parameter recognition. Find the values in the input that a similar problem would \
-change, and write the input as a template. Fields:
+change, and write the input as a template. A parameter is such a value: a number, a quantity, \
+a name, a short phrase, or a list of such values; never the whole problem, a whole sentence of \
+its narrative or several sentences. Fields:
 - \"template\" (string): the input with the k-th parameter's value replaced by {{k}}, \
 numbered from 1. Every slot {{1}}..{{n}} must appear; use no other double braces.
 - \"parameters\" (array, in slot order: element k-1 fills {{k}}). Each has:

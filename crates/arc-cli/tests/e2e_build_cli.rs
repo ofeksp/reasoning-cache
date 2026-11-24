@@ -222,9 +222,9 @@ fn c1_a_replayed_build_prints_its_outcome_and_the_store_loads() {
         &format!("entry key: {QUERY}"),
         &format!("function: {ROOT}"),
         "attempts: 1",
-        // The script's 13 replies, each 100 input and 50 output tokens, at the bundled prices
-        // of the default (Opus) roles.
-        "spent: $0.018200 (bundled prices)",
+        // The script's 10 replies (no Stage 2 J call, D56), each 100 input and 50 output
+        // tokens, at the bundled prices of the default (Opus) roles.
+        "spent: $0.014000 (bundled prices)",
     ] {
         assert!(
             stdout.lines().any(|l| l == line),

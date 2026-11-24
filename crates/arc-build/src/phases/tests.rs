@@ -121,7 +121,10 @@ async fn plan_parses_valid_reply() {
         let mut cfg = retries(0);
         cfg.granularity = Granularity::Fine;
         let b = builder(&fake, cfg);
-        let got = b.plan(TRANSCRIPT, &decomp(), &params(), &[]).await.unwrap();
+        let got = b
+            .plan(TRANSCRIPT, &iso(), &decomp(), &params(), &[])
+            .await
+            .unwrap();
         assert_eq!(got.root, "root");
         assert_eq!(got.order, ["add", "root"]);
         assert_eq!(got.functions[0].calls, ["add"]);
@@ -135,7 +138,7 @@ async fn plan_reply_may_not_set_granularity() {
     let with = PLAN.replacen('{', r#"{"granularity": "fine", "#, 1);
     script(&fake, &[&with]);
     let b = builder(&fake, retries(0));
-    let err = b.plan(TRANSCRIPT, &decomp(), &params(), &[]).await;
+    let err = b.plan(TRANSCRIPT, &iso(), &decomp(), &params(), &[]).await;
     invalid(err.unwrap_err(), Phase::Planning, 1, "granularity");
 }
 
@@ -216,7 +219,7 @@ async fn later_phases_receive_earlier_artifacts() {
         description: "looks things up".into(),
     }];
     b.recognize_parameters(&iso(), &decomp()).await.unwrap();
-    b.plan(TRANSCRIPT, &decomp(), &params(), &tools)
+    b.plan(TRANSCRIPT, &iso(), &decomp(), &params(), &tools)
         .await
         .unwrap();
     let reqs = fake.requests();
@@ -475,7 +478,7 @@ async fn oversized_transcript_makes_no_call() {
         b.isolate(&long_q, TRANSCRIPT).await.unwrap_err(),
         b.decompose(QUERY, &long_t, &iso()).await.unwrap_err(),
         b.decompose(&long_q, TRANSCRIPT, &iso()).await.unwrap_err(),
-        b.plan(&long_t, &decomp(), &params(), &[])
+        b.plan(&long_t, &iso(), &decomp(), &params(), &[])
             .await
             .unwrap_err(),
     ];
@@ -514,7 +517,7 @@ async fn invalid_earlier_artifact_makes_no_call() {
     let mut bad_params = params();
     bad_params.template = "no slots".into();
     let err = b
-        .plan(TRANSCRIPT, &decomp(), &bad_params, &[])
+        .plan(TRANSCRIPT, &iso(), &decomp(), &bad_params, &[])
         .await
         .unwrap_err();
     assert!(
@@ -785,7 +788,7 @@ async fn earlier_artifacts_are_checked_in_every_phase() {
     );
     let empty = Decomposition { operations: vec![] };
     let err = b
-        .plan(TRANSCRIPT, &empty, &params(), &[])
+        .plan(TRANSCRIPT, &iso(), &empty, &params(), &[])
         .await
         .unwrap_err();
     assert!(
@@ -798,7 +801,7 @@ async fn earlier_artifacts_are_checked_in_every_phase() {
         description: "x".repeat(BuilderConfig::default().max_reply_bytes),
     }];
     let err = b
-        .plan(TRANSCRIPT, &decomp(), &params(), &tools)
+        .plan(TRANSCRIPT, &iso(), &decomp(), &params(), &tools)
         .await
         .unwrap_err();
     assert!(
@@ -908,7 +911,7 @@ async fn nested_positional_structs_are_invalid() {
         ],
     );
     let err = builder(&fake, retries(0))
-        .plan(TRANSCRIPT, &decomp(), &params(), &[])
+        .plan(TRANSCRIPT, &iso(), &decomp(), &params(), &[])
         .await
         .unwrap_err();
     invalid(
@@ -1052,7 +1055,7 @@ async fn escaped_texts_at_the_cap() {
     let b = builder(&fake, cfg.clone());
     b.isolate(&q, &t).await.unwrap();
     b.decompose(&q, &t, &iso()).await.unwrap();
-    b.plan(&t, &decomp(), &params(), &[]).await.unwrap();
+    b.plan(&t, &iso(), &decomp(), &params(), &[]).await.unwrap();
     assert_eq!(fake.calls(), 3);
     let (t1, q1) = (format!("{t}x"), format!("{q}x"));
     // Raw within the cap, escaped one byte over: the last plain byte replaced by a quote.
@@ -1063,7 +1066,9 @@ async fn escaped_texts_at_the_cap() {
         b.isolate(&q1, &t).await.unwrap_err(),
         b.decompose(&q, &t1, &iso()).await.unwrap_err(),
         b.decompose(&q1, &t, &iso()).await.unwrap_err(),
-        b.plan(&t1, &decomp(), &params(), &[]).await.unwrap_err(),
+        b.plan(&t1, &iso(), &decomp(), &params(), &[])
+            .await
+            .unwrap_err(),
         b.isolate(&q, &raw_fits).await.unwrap_err(),
     ];
     let whats = [
@@ -1636,10 +1641,11 @@ async fn phase3_reask_preserves_omitted_template_count() {
 #[tokio::test]
 async fn earlier_artifact_keeps_the_exact_template_count() {
     let mut bad = params();
-    bad.template = format!("{{{{1}}}} {{{{2}}}}{}", " {{99}}".repeat(50));
+    // Literal text left, so the slots-only rule (D57 f) adds nothing.
+    bad.template = format!("Ann {{{{1}}}} {{{{2}}}}{}", " {{99}}".repeat(50));
     let fake = Arc::new(FakeTransport::new());
     let err = builder(&fake, retries(0))
-        .plan(TRANSCRIPT, &decomp(), &bad, &[])
+        .plan(TRANSCRIPT, &iso(), &decomp(), &bad, &[])
         .await
         .unwrap_err();
     let PhaseError::InvalidInput { problems, .. } = err else {
@@ -1657,4 +1663,144 @@ async fn earlier_artifact_keeps_the_exact_template_count() {
     );
     assert_eq!(problems[MAX_PROBLEMS], "… and 30 more problems");
     assert_eq!(fake.calls(), 0);
+}
+
+// ---- M4/15b ----
+
+/// A (C10): a template whose only slot is the whole two-sentence input is re-asked with the
+/// rule (D57 f), then a valid reply is accepted; the prompt states the rule.
+#[tokio::test]
+async fn phase3_reasks_when_the_only_slot_is_the_whole_problem() {
+    let whole = json!({"template": "{{1}}", "parameters": [{
+        "description": "the problem", "value": iso().input, "format_example": "a word problem",
+        "valid_range": "any text"}]})
+    .to_string();
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[&whole, PARAMS]);
+    let got = builder(&fake, retries(1))
+        .recognize_parameters(&iso(), &decomp())
+        .await;
+    assert_eq!(got.unwrap(), params());
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 2);
+    let problems = reask_problems(&texts(&reqs[1]).remove(2).1);
+    assert_eq!(
+        problems,
+        [
+            "the template has no text besides its slots, but the input has several sentences: a \
+          parameter is a value a similar problem would change, never the whole problem or a \
+          whole sentence"
+        ]
+    );
+    let system = system_text(&reqs[0]);
+    assert!(
+        system.contains(
+            "never the whole problem, a whole sentence of its narrative or several sentences"
+        ),
+        "{system}"
+    );
+    // The same reply for a one-sentence input is accepted.
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[&whole]);
+    let one = Isolation {
+        input: "How many apples does Ann pick in all?".into(),
+        expected_output: "7".into(),
+    };
+    let got = builder(&fake, retries(0))
+        .recognize_parameters(&one, &decomp())
+        .await;
+    assert_eq!(got.unwrap().template, "{{1}}");
+}
+
+/// A, B (C10, C12): Phase 4 re-validates the parameters against the isolated input and the
+/// count cap before any call.
+#[tokio::test]
+async fn phase4_refuses_a_whole_problem_or_too_many_parameters() {
+    let fake = Arc::new(FakeTransport::new());
+    let mut whole = params();
+    whole.template = "{{1}} {{2}}".into();
+    let err = builder(&fake, retries(0))
+        .plan(TRANSCRIPT, &iso(), &decomp(), &whole, &[])
+        .await
+        .unwrap_err();
+    let PhaseError::InvalidInput { problems, .. } = err else {
+        panic!("expected InvalidInput, got {err:?}")
+    };
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].starts_with("parameters: the template has no text besides its slots"));
+    let mut c = retries(0);
+    c.max_function_io = 1;
+    let err = builder(&fake, c)
+        .plan(TRANSCRIPT, &iso(), &decomp(), &params(), &[])
+        .await
+        .unwrap_err();
+    let PhaseError::InvalidInput { problems, .. } = err else {
+        panic!("expected InvalidInput, got {err:?}")
+    };
+    assert!(
+        problems[0].contains("2 parameters, more than the cap of 1"),
+        "{problems:?}"
+    );
+    assert_eq!(fake.calls(), 0);
+}
+
+/// B (C12): more parameters than `max_function_io` are re-asked naming the count and the cap.
+#[tokio::test]
+async fn phase3_reasks_too_many_parameters() {
+    let mut c = retries(1);
+    c.max_function_io = 1;
+    let one = json!({"template": "Ann picks {{1}} apples, then 4 apples.", "parameters": [{
+        "description": "apples in the morning", "value": 3, "format_example": "3",
+        "valid_range": "a non-negative integer"}]})
+    .to_string();
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[PARAMS, &one]);
+    let got = builder(&fake, c)
+        .recognize_parameters(&iso(), &decomp())
+        .await;
+    assert_eq!(got.unwrap().parameters.len(), 1);
+    let problems = reask_problems(&texts(&fake.requests()[1]).remove(2).1);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("there are 2 parameters, more than the cap of 1"));
+}
+
+/// C (C13): a blank `valid_range` is accepted and leaves Phase 3 as `""`.
+#[tokio::test]
+async fn phase3_canonicalises_a_blank_valid_range() {
+    for blank in ["", "  ", &"\n".repeat(1025)] {
+        let mut reply: Value = serde_json::from_str(PARAMS).unwrap();
+        reply["parameters"][1]["valid_range"] = json!(blank);
+        let fake = Arc::new(FakeTransport::new());
+        script(&fake, &[&reply.to_string()]);
+        let got = builder(&fake, retries(0))
+            .recognize_parameters(&iso(), &decomp())
+            .await
+            .unwrap();
+        assert_eq!(got.parameters[1].valid_range, "");
+        assert_eq!(got.parameters[0].valid_range, "a non-negative integer");
+    }
+}
+
+/// F (spec m1): Phase 1 re-asks an `expected_output` over J's expected-answer cap as sent
+/// (D57 k), then accepts one that fits.
+#[tokio::test]
+async fn phase1_reasks_an_expected_output_over_the_judge_cap() {
+    let mut c = retries(1);
+    c.max_query_bytes = QUERY.len();
+    let long = "7 ".repeat(QUERY.len());
+    let bad = json!({"input": iso().input, "expected_output": long}).to_string();
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[&bad, ISO]);
+    let got = builder(&fake, c).isolate(QUERY, TRANSCRIPT).await;
+    assert_eq!(got.unwrap(), iso());
+    let problems = reask_problems(&texts(&fake.requests()[1]).remove(2).1);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    let cap = QUERY.len();
+    assert!(
+        problems[0].starts_with(&format!(
+            "expected_output is at least {} bytes as sent, over the cap of {cap}",
+            2 * cap
+        )),
+        "{problems:?}"
+    );
 }

@@ -1,24 +1,38 @@
 //! The per-user key that signs cache store manifests (D45 c).
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::Read as _;
 use std::os::unix::fs::DirBuilderExt as _;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use hmac::{Hmac, KeyInit as _, Mac as _};
+use rustix::fs::AtFlags;
 use sha2::Sha256;
 
 use super::{FileProblem, StoreError, io_at, open_dir, open_in, parse_digest, private_temp};
+
+/// Most directories walked up from the key's directory to the root (D58 c); `../` this many
+/// times stays under every platform's path length limit.
+const MAX_DEPTH: usize = 256;
+
+/// A directory's identity: device and inode, as `stat` gives them.
+type Id = (rustix::fs::Dev, u64);
 
 /// The key file's name in its directory.
 const KEY_FILE: &str = "store.key";
 /// The manifest's first line: this label, the lower-case hex MAC of the rest, a newline.
 const MAC_LABEL: &[u8] = b"arc-cache-hmac-sha256 ";
 
-/// This user's 32-byte manifest key (D45 c). It never leaves the process except in its own
-/// file; `Debug` does not print it.
+/// This user's 32-byte manifest key (D45 c), with the directory it was read from. It never
+/// leaves the process except in its own file; `Debug` does not print it.
 #[derive(Clone)]
-pub struct StoreKey([u8; 32]);
+pub struct StoreKey {
+    key: [u8; 32],
+    dir: PathBuf,
+    /// The key's directory as opened, so its identity survives a rename (D58 c).
+    handle: Arc<File>,
+}
 
 impl std::fmt::Debug for StoreKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -36,10 +50,85 @@ impl StoreKey {
     /// [`StoreError::NoStateDir`]; the key directory or file is unsafe ([`StoreError::UnsafeDir`],
     /// [`StoreError::UnsafeFile`]); I/O or randomness errors.
     pub fn user() -> Result<Self, StoreError> {
-        let dir = dirs::state_dir()
+        Self::load_or_create(&Self::user_dir()?.join(KEY_FILE))
+    }
+
+    /// The directory [`StoreKey::user`] keeps this user's key in: `<state dir>/reasoning-cache`
+    /// (the D18 ledger's directory), whether or not it exists yet.
+    pub(crate) fn user_dir() -> Result<PathBuf, StoreError> {
+        let base = dirs::state_dir()
             .or_else(dirs::data_dir)
             .ok_or(StoreError::NoStateDir)?;
-        Self::load_or_create(&dir.join("reasoning-cache").join(KEY_FILE))
+        Ok(base.join("reasoning-cache"))
+    }
+
+    /// The directory this key was read from (its file's parent, as given).
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Refuses `store` as a store directory for this key (D58 c, D57 m): a path with a `..`
+    /// component ([`StoreError::ParentTraversal`], nothing after a missing component would be
+    /// resolved), or an existing directory (symlinks followed) that is the key's directory or
+    /// an ancestor of it ([`StoreError::HoldsKey`]). A store that does not exist is accepted;
+    /// any other error looking is a refusal. `arc build`, `build_cache` and
+    /// [`crate::CacheStore::save`] call it before creating anything.
+    ///
+    /// # Errors
+    /// As above, or [`StoreError::Io`].
+    pub fn check_store_dir(&self, store: &Path) -> Result<(), StoreError> {
+        if store.components().any(|c| c == Component::ParentDir) {
+            let path = store.to_owned();
+            return Err(StoreError::ParentTraversal { path });
+        }
+        match rustix::fs::stat(store) {
+            Ok(st) => self.check_store_id((st.st_dev, st.st_ino), store),
+            Err(rustix::io::Errno::NOENT) => Ok(()),
+            Err(e) => Err(io_at(store)(e.into())),
+        }
+    }
+
+    /// [`Self::check_store_dir`]'s identity check for the store directory as opened (`store`,
+    /// at `path`), so a path swapped after the first check still fails closed before anything
+    /// is written in it.
+    pub(crate) fn check_open_store(&self, store: &File, path: &Path) -> Result<(), StoreError> {
+        let st = rustix::fs::fstat(store).map_err(|e| io_at(path)(e.into()))?;
+        self.check_store_id((st.st_dev, st.st_ino), path)
+    }
+
+    /// Walks from the key's directory, as opened (so a rename or replacement of its path does
+    /// not matter), up through `..`, `../..`, … to the root, refusing `store` (device, inode) if
+    /// it is any of them. Each step is a `stat` relative to the open handle, which needs only
+    /// search permission on the ancestors, not read (a `0711` home works). Bounded by
+    /// [`MAX_DEPTH`]; deeper is a refusal, as is a failing step, which names the ancestor it could not search.
+    fn check_store_id(&self, store: Id, path: &Path) -> Result<(), StoreError> {
+        let mut rel = PathBuf::from(".");
+        let mut below = None;
+        for depth in 0..MAX_DEPTH {
+            // A step fails searching the last directory it went through: name that one.
+            let at = (self.dir.ancestors().nth(depth.saturating_sub(1)))
+                .map_or_else(|| self.dir.join(&rel), Path::to_owned);
+            let st = rustix::fs::statat(&*self.handle, &rel, AtFlags::empty())
+                .map_err(|e| io_at(&at)(e.into()))?;
+            let id = (st.st_dev, st.st_ino);
+            if below == Some(id) {
+                return Ok(()); // The root: its `..` is itself.
+            }
+            if id == store {
+                return Err(StoreError::HoldsKey {
+                    store: path.to_owned(),
+                    key_dir: self.dir.clone(),
+                });
+            }
+            below = Some(id);
+            rel = if depth == 0 {
+                PathBuf::from("..")
+            } else {
+                rel.join("..")
+            };
+        }
+        let deep = format!("the key directory is more than {MAX_DEPTH} levels below the root");
+        Err(io_at(&self.dir)(std::io::Error::other(deep)))
     }
 
     /// The key at `path` instead of the user's (tests only: this crate's, and other crates'
@@ -87,14 +176,18 @@ impl StoreKey {
         (file.take(32))
             .read_exact(&mut key)
             .map_err(|e| io_at(&file_path())(e))?;
-        Ok(Self(key))
+        Ok(Self {
+            key,
+            dir: dir.path,
+            handle: Arc::new(dir.fd),
+        })
     }
 
     fn mac(&self, body: &[u8]) -> Hmac<Sha256> {
         // A key shorter than the block is zero-padded to it (RFC 2104), so this is exactly
         // HMAC-SHA256 under the 32-byte key, without a fallible constructor.
         let mut padded = hmac::digest::Key::<Hmac<Sha256>>::default();
-        for (slot, byte) in padded.iter_mut().zip(self.0) {
+        for (slot, byte) in padded.iter_mut().zip(self.key) {
             *slot = byte;
         }
         let mut mac = <Hmac<Sha256>>::new(&padded);
@@ -151,8 +244,12 @@ mod tests {
     /// The padded construction is exactly HMAC-SHA256 under the 32-byte key.
     #[test]
     fn mac_is_hmac_sha256() {
-        let key = StoreKey(*b"0123456789abcdef0123456789abcdef");
-        let mut reference = <Hmac<Sha256>>::new_from_slice(&key.0).unwrap();
+        let key = StoreKey {
+            key: *b"0123456789abcdef0123456789abcdef",
+            dir: std::path::PathBuf::new(),
+            handle: std::sync::Arc::new(std::fs::File::open("/").unwrap()),
+        };
+        let mut reference = <Hmac<Sha256>>::new_from_slice(&key.key).unwrap();
         reference.update(b"body\n");
         let tag = hex::encode(reference.finalize().into_bytes());
         let signed = key.sign(b"body\n");

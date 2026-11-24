@@ -16,7 +16,7 @@
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arc_host::{CallMeter, MeterTicket};
 use arc_llm::wire::{MessagesRequest, MessagesResponse};
@@ -34,14 +34,15 @@ pub struct BuildBudget {
     state: Mutex<Spend>,
 }
 
-/// Settled spend, the estimates of calls in flight, the pipeline counters and the first cap
-/// error, after which everything is refused.
+/// Settled spend, the estimates of calls in flight, the pipeline counters, the first cap
+/// error, after which everything is refused, and the wall-time deadline (start, cap).
 #[derive(Debug, Default, Clone, Copy)]
 struct Spend {
     spent: MicroUsd,
     reserved: MicroUsd,
     usage: PipelineUsage,
     closed: Option<CapExceeded>,
+    deadline: Option<(Instant, Duration)>,
 }
 
 /// One pipeline cap of [`PipelineCaps`] (D52 e).
@@ -134,6 +135,11 @@ impl fmt::Display for PipelineUsage {
     }
 }
 
+/// Milliseconds, saturating.
+pub(crate) fn ms(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// `used` of `cap` refused at `limit`, latched: everything later is refused with the first
 /// refusal.
 fn refuse(spend: &mut Spend, cap: Cap, limit: u64, used: u64) -> CapExceeded {
@@ -165,6 +171,15 @@ pub enum CostCapError {
     /// A pipeline cap refused the call, or one already ended the build (D52 e).
     #[error("{0}")]
     Pipeline(CapExceeded),
+}
+
+/// [`BuildBudget::spent_and_reserved`]: both figures from one lock (D57 j).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpendSnapshot {
+    /// Settled spend.
+    pub spent: MicroUsd,
+    /// Estimates of the calls in flight.
+    pub reserved: MicroUsd,
 }
 
 /// Why a [`BuildBudget`] could not be created.
@@ -206,6 +221,16 @@ impl BuildBudget {
         self.lock().reserved
     }
 
+    /// Settled spend and the estimates of the calls in flight, read together under one lock,
+    /// so a call settling meanwhile is in exactly one of the two (D57 j).
+    pub fn spent_and_reserved(&self) -> SpendSnapshot {
+        let spend = self.lock();
+        SpendSnapshot {
+            spent: spend.spent,
+            reserved: spend.reserved,
+        }
+    }
+
     /// The pipeline counters so far (D52 e; `elapsed` is zero).
     pub fn usage(&self) -> PipelineUsage {
         self.lock().usage
@@ -217,11 +242,25 @@ impl BuildBudget {
         self.lock().closed.get_or_insert(refusal);
     }
 
-    /// Refuses everything once a cap ended the build, or once the replies' bytes are over
-    /// their cap (the reply that crossed it was accepted: it is already paid).
+    /// Sets the wall-time cap: once `wall` has passed since `start`, every later call, build
+    /// and primitive call is refused with the wall-time cap error (D52 e), so no new work
+    /// starts after the deadline even before the driver's timer fires (C7, D57 o).
+    pub(crate) fn set_deadline(&self, start: Instant, wall: Duration) {
+        self.lock().deadline = Some((start, wall));
+    }
+
+    /// Refuses everything once a cap ended the build, once the wall-time deadline has passed,
+    /// or once the replies' bytes are over their cap (the reply that crossed it was accepted:
+    /// it is already paid).
     fn open(&self, spend: &mut Spend) -> Result<(), CapExceeded> {
         if let Some(refusal) = spend.closed {
             return Err(refusal);
+        }
+        if let Some((start, wall)) = spend.deadline {
+            let used = start.elapsed();
+            if used >= wall {
+                return Err(refuse(spend, Cap::WallTime, ms(wall), ms(used)));
+            }
         }
         let (used, limit) = (spend.usage.response_bytes, self.caps.max_response_bytes);
         if used > limit {

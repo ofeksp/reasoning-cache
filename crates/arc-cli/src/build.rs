@@ -102,60 +102,29 @@ pub(crate) fn check_store_path(store: &Path) -> Result<(), String> {
 }
 
 /// The store must not be the per-user signing key's directory or an ancestor of it (D58 c):
-/// checked once `key_dir` exists (after `StoreKey::user`, before the build), by directory
-/// identity. A store path that exists (symlinks followed) and is the same directory (device
-/// and inode) as the canonical `key_dir` or one of its ancestors is refused; one that does not
-/// exist is accepted (the driver creates it fresh, so it cannot contain the existing key
-/// directory); any other error looking at either is a refusal (fail closed). Comparing
-/// identities, not path text, covers symlinks, `..`, case and Unicode-normalization aliases.
-pub(crate) fn check_store_holds_no_key(store: &Path, key_dir: &Path) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt as _;
-    let refuse = |why: String| {
-        Err(format!(
-            "store directory {}: {why}; pass another --store DIR",
-            safe_path(store)
-        ))
-    };
-    let store_meta = match std::fs::metadata(store) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => {
-            return refuse(format!(
-                "cannot check that it does not hold the signing key: {}",
-                safe(&e)
-            ));
+/// checked once the key exists (after `StoreKey::user`, before the build) by arc-build's one
+/// rule, `StoreKey::check_store_dir` (directory identity against the key's directory as opened;
+/// a store that does not exist is accepted; any other error looking is a refusal).
+pub(crate) fn check_store_holds_no_key(store: &Path, key: &StoreKey) -> Result<(), String> {
+    let why = match key.check_store_dir(store) {
+        Ok(()) => return Ok(()),
+        Err(arc_build::StoreError::HoldsKey { .. }) => {
+            "it is or contains the directory of the per-user \
+            signing key, so the store would contain the signing key"
+                .to_owned()
         }
-    };
-    let key_dir = match key_dir.canonicalize() {
-        Ok(dir) => dir,
-        Err(e) => {
-            return refuse(format!(
-                "cannot find the signing key's directory {}: {}",
-                safe_path(key_dir),
-                safe(&e)
-            ));
+        Err(arc_build::StoreError::ParentTraversal { .. }) => {
+            "the path has a `..` component, which is not allowed".to_owned()
         }
+        Err(e) => format!(
+            "cannot check that it does not hold the signing key: {}",
+            safe(&e)
+        ),
     };
-    let id = (store_meta.dev(), store_meta.ino());
-    for ancestor in key_dir.ancestors() {
-        match ancestor.metadata() {
-            Ok(meta) if (meta.dev(), meta.ino()) == id => {
-                return refuse(
-                    "it is or contains the directory of the per-user signing key, so the store \
-                     would contain the signing key"
-                        .to_owned(),
-                );
-            }
-            Ok(_) => {}
-            Err(e) => {
-                return refuse(format!(
-                    "cannot check that it does not hold the signing key: {}",
-                    safe(&e)
-                ));
-            }
-        }
-    }
-    Ok(())
+    Err(format!(
+        "store directory {}: {why}; pass another --store DIR",
+        safe_path(store)
+    ))
 }
 
 fn check_path_text(path: &Path, what: &str) -> Result<(), String> {
@@ -362,18 +331,16 @@ pub(crate) fn run(
     run_with_key(args, lookup, &user_key)
 }
 
-/// The per-user store key (`StoreKey::user`) and its directory, as the same state base gives
-/// it (D58 c; arc-build derives it separately, a recorded coupling).
-fn user_key() -> Result<(StoreKey, Option<PathBuf>), String> {
-    let key = StoreKey::user().map_err(|e| format!("store key: {}", safe(&e)))?;
-    Ok((key, state_base().map(|base| base.join("reasoning-cache"))))
+/// The per-user store key (`StoreKey::user`).
+fn user_key() -> Result<StoreKey, String> {
+    StoreKey::user().map_err(|e| format!("store key: {}", safe(&e)))
 }
 
 /// [`run`] with the key step injected (tests use a key in a temp directory, never the user's).
 pub(crate) fn run_with_key(
     args: &BuildArgs,
     lookup: &dyn Fn(&str) -> Option<String>,
-    key: &dyn Fn() -> Result<(StoreKey, Option<PathBuf>), String>,
+    key: &dyn Fn() -> Result<StoreKey, String>,
 ) -> Result<(), RunError> {
     let inputs = Inputs::read(args)?;
     let store_dir = match &args.store {
@@ -391,10 +358,8 @@ pub(crate) fn run_with_key(
     let client = client(args.replay.as_deref(), lookup)?;
     let function_build = FunctionBuildConfig::new(&store_dir);
     check_toolchain(&function_build)?;
-    let (key, key_dir) = key()?;
-    if let Some(key_dir) = key_dir {
-        check_store_holds_no_key(&store_dir, &key_dir)?;
-    }
+    let key = key()?;
+    check_store_holds_no_key(&store_dir, &key)?;
     let had_manifest = store_dir.join(MANIFEST_FILE).exists();
     let first_signal = watch_signals().map_err(|e| format!("signal handlers: {}", safe(&e)))?;
     // A multi-thread runtime: the driver refuses a current-thread one with primitives (D46 d).

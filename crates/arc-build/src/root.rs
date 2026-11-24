@@ -29,7 +29,7 @@ use crate::artifacts::{Analysis, PlannedFunction};
 use crate::cost::CostCapError;
 use crate::error::{Phase, PhaseError};
 use crate::implement::{Feedback, HostEnv, HostFault, RunError, run_function};
-use crate::judge::{Judge, Reference, Verdict};
+use crate::judge::{CandidateRun, Judge, Reference, Verdict};
 use crate::library::FunctionLibrary;
 use crate::phases::{Asker, Builder, checked};
 use crate::{BuilderConfig, prompts, validate};
@@ -228,6 +228,10 @@ struct Root<'a> {
     judge: &'a Judge,
     library: &'a FunctionLibrary,
     reference: Reference,
+    /// The evidence J (the whole committee) passed so far in this validation: each passed
+    /// run as J's request shows it (the `function` member), serialised. At most `1 + N`
+    /// entries, each bounded by the root's output and narration caps (D39 c, D29).
+    passed: Vec<Vec<u8>>,
 }
 
 impl Builder {
@@ -238,7 +242,8 @@ impl Builder {
     /// ends validation. Caller errors are reported before any model call (D44 b).
     ///
     /// At most `N × (1 + max_format_retries)` T calls and `(1 + N) × judge_committee_size ×
-    /// (1 + max_format_retries)` J calls, each metered by the build budget (D44 i).
+    /// (1 + max_format_retries)` J calls, each metered by the build budget (D44 i); a Stage 2
+    /// round whose run J already passed byte for byte makes no J call (D56).
     pub async fn validate_root(
         &self,
         analysis: &Analysis,
@@ -253,7 +258,7 @@ impl Builder {
         };
         let (function, module, component) =
             self.root_inputs(analysis, texts, &reference, judge, library)?;
-        let root = Root {
+        let mut root = Root {
             function,
             module,
             component,
@@ -261,6 +266,7 @@ impl Builder {
             judge,
             library,
             reference,
+            passed: Vec::new(),
         };
         let query = texts.query;
         let params = &analysis.parameters.parameters;
@@ -281,7 +287,7 @@ impl Builder {
             .map(|p| ParameterSpec {
                 description: p.description.clone(),
                 format_example: p.format_example.clone(),
-                valid_range: p.valid_range.clone(),
+                valid_range: validate::canonical_range(&p.valid_range).to_owned(),
             })
             .collect();
         for round in 0..self.config().extraction_round_trips {
@@ -320,8 +326,10 @@ impl Builder {
         library: &FunctionLibrary,
     ) -> Result<(&'a PlannedFunction, Arc<CacheModule>, PathBuf), RootError> {
         let cfg = self.config();
-        let mut problems = validate::parameters(&analysis.parameters, cfg);
-        problems.extend(validate::plan(&analysis.plan, &analysis.parameters, cfg));
+        let (input, params) = (&analysis.isolation.input, &analysis.parameters);
+        let mut problems = validate::isolation(&analysis.isolation, cfg);
+        problems.extend(validate::parameters_for(params, input, cfg));
+        problems.extend(validate::plan(&analysis.plan, params, cfg));
         problems.extend(texts.problems(cfg));
         if let Err(e) = judge.check_reference(reference) {
             problems.push(e.to_string());
@@ -383,9 +391,11 @@ impl Builder {
 
 impl Root<'_> {
     /// Runs the root on `payload` with Phase 5's dispatch and checks (D44 c), then has J
-    /// judge it: the failure reason, or `None` when both pass.
+    /// judge it: the failure reason, or `None` when both pass. A run whose evidence is byte
+    /// for byte one J already passed in this validation passes with no J call and no
+    /// reservation (D56); only passes are kept.
     async fn check(
-        &self,
+        &mut self,
         stage: RootStage,
         payload: Outputs,
     ) -> Result<Option<RootFailReason>, RootError> {
@@ -413,14 +423,29 @@ impl Root<'_> {
             Ok(run) => run,
             Err(feedback) => return Ok(Some(RootFailReason::RunFailed { feedback })),
         };
+        let evidence = evidence(&run);
+        if evidence.as_ref().is_some_and(|e| self.passed.contains(e)) {
+            return Ok(None);
+        }
         let verdict = self.judge.judge(&run, &self.reference).await;
         Ok(match verdict.map_err(model_error)? {
-            Verdict::Pass => None,
+            Verdict::Pass => {
+                self.passed.extend(evidence);
+                None
+            }
             Verdict::Fail { member, critiques } => {
                 Some(RootFailReason::JudgeFailed { member, critiques })
             }
         })
     }
+}
+
+/// D56's evidence: the run as J's request carries it (its `function` member: description,
+/// input values, outputs, narration), serialised, so values are compared as written (`3` is
+/// not `3.0`, `0.0` is not `-0.0`). Plain data, so serialising cannot fail; if it did, the
+/// run has no evidence and J judges it.
+fn evidence(run: &CandidateRun) -> Option<Vec<u8>> {
+    serde_json::to_vec(run).ok()
 }
 
 /// Keys of T's reply that are missing or not a parameter description (D44 f).
