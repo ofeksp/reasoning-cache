@@ -6,22 +6,8 @@ spec, Codex) and round 2 (all four) are clean at `02b4882`; the round-2 cleanup 
 checked by the lead. Triage: PR comment 7132125824.
 
 ## In flight
-- **Real-weight evidence is blocked on the Hugging Face token** (401 on `whoami-v2`; the
-  `HF_TOKEN` in `.env` is 74 characters, probably pasted twice; PR comment 7130960009). The
-  manager was told. Still open: A16 (real-weight run output), the A17 fixture generation and
-  commit, and the real halves of A8 (model-card parity) and A10. The ignored tests and the
-  fixture script (`scripts/embedding-reference/make_fixture.py`, hash-pinned requirements, venv
-  outside the repo) are committed and compile.
-- To finish once the token works:
-  1. `scripts/fetch-model.sh` with `.env` loaded (never echo it). This also checks the four LFS
-     pins against real bytes for the first time.
-  2. Run `make_fixture.py` from the venv and commit the fixture chunks.
-  3. Run the ignored tests in release (`cargo nextest run -p arc-embed --features gemma --release
-     --run-ignored only`) and paste the output in the PR.
-  4. Run round 2 again for reviewer-tests and reviewer-spec on the fixture only.
-- **Open question:** if `real_fixture_token_ids` fails only on `<start_of_turn>`-style texts,
-  that is spec-review m6: the token is not marked special in v1's `tokenizer.json`. Then fix the
-  fixture's list of literal texts, not the Rust tokenizer.
+- The real-weight part (M5/01b, PR #148) is done apart from the per-layer tolerance
+  decision below. The token works; the 01 blocker is gone.
 
 ## M5/01b: real weights (PR #148)
 - `scripts/fetch-model.sh` with the fixed token verified all eight pins, including the four LFS
@@ -50,6 +36,10 @@ checked by the lead. Triage: PR comment 7132125824.
    - `.gitignore` still lists `*.onnx`.
    - The local gate doesn't check the cargo-deny version (security n6; fails closed).
    - D59 records a directory-rename race during load as a residual; integrity is unaffected.
+   - Pin `kitoken` to an exact version (`=0.11.1`): the D21 guard relies on its internals
+     (#148 security nit; root `Cargo.toml`, left out while M4/15b merged).
+   - `id_bound` could read kitoken's parsed specials instead of the raw JSON (#148 rust nit;
+     declined for now, see PR comment).
 
 ## Gotchas
 - Reviewers spawned without isolation once ran `git checkout` in the lead's worktree and left it
@@ -62,6 +52,6 @@ checked by the lead. Triage: PR comment 7132125824.
 
 ## Resume
 ```sh
-git fetch origin && git switch --detach origin/m5/01-real-embedder
+git fetch origin && git switch --detach origin/main
 cargo nextest run -p arc-embed --features gemma
 ```
