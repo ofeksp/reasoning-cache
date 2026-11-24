@@ -1,0 +1,25 @@
+# Pinned SHA-256 digests of the EmbeddingGemma v1 files in models/embeddinggemma-300m/
+# (sha256sum format; D33, D59). Read by scripts/fetch-model.sh and by
+# arc_embed::GemmaConfig::with_checksum_file; GemmaEmbedder loads only these eight files.
+#
+# Source: google/embeddinggemma-300m at revision 57c266a740f537b4dc058e1b0cda161fd15afa75
+# (the repo's main on 2026-11-24). The model directory is flat; the local name of each file
+# and its path in the Hugging Face repo:
+#   model.safetensors   model.safetensors          (Git LFS SHA-256 from the Hub API)
+#   tokenizer.json      tokenizer.json             (Git LFS SHA-256 from the Hub API)
+#   dense1.safetensors  2_Dense/model.safetensors  (Git LFS SHA-256 from the Hub API)
+#   dense2.safetensors  3_Dense/model.safetensors  (Git LFS SHA-256 from the Hub API)
+#   config.json         config.json                (git blob aca32ef8dacddfbe15dc12c0427a9153d5c2b0f4)
+#   pooling.json        1_Pooling/config.json      (git blob 70ac42bce1699d89f19c011133cf97dfada83127)
+#   dense1.json         2_Dense/config.json        (git blob be375637bcca11d03dbf71bf83914fd48e8c55ee)
+#   dense2.json         3_Dense/config.json        (git blob 732de4b90bee82e9050fd5467c4aa5e9d088d004)
+# The four small files are not in LFS; their SHA-256 is of the bytes whose git blob id is the
+# one the Hub API lists for that revision (scripts/fetch-model.sh checks both).
+cbf5a78393b6a033e0b8a63a57549964f7ed5c6fbeb4ba0694214f36123f2fd2  model.safetensors
+6852f8d561078cc0cebe70ca03c5bfdd0d60a45f9d2e0e1e4cc05b68e9ec329e  tokenizer.json
+c327f2acb00149676ade24a75e11eb6ebbd367f9ee050267ba56829d2979f702  dense1.safetensors
+ffb6cc5162e11e2ce6bc2367e121ee3bbbc4e82e1ee26826bd7573d4948d81b8  dense2.safetensors
+8f863f76e2d9c710cc833dc92efa898c9adfd41031c786507cc6b0e49c2e3e68  config.json
+35bbd47d7fdf1e378db6130bcc668b09d1aa67a7bbf7c8f89a9c71f4cc8ebcc6  pooling.json
+0661e5e0b67b8f8408ab31ab5d073a78972fc1dc24a49992a64796557e4f9e53  dense1.json
+8c4575c49353d63fb907878856ba94384635c3b2711fd5b7439e7f71888c66fc  dense2.json

@@ -12,7 +12,7 @@ solved with only a small model, and a fraction of the cost.
 | T: target (invocation-time extraction/conversion) | Haiku 4.5, then Llama 3.2 1B | `claude-haiku-5-5` |
 | G: perturbation generator (eval) | Opus 4.5 | `claude-opus-5-5` |
 | J: judges (construction checks + eval) | Opus 4.5 (2× committees in eval) | `claude-opus-5-5` |
-| Embeddings | EmbeddingGemma (300M) + FAISS | EmbeddingGemma 2, ONNX on CPU, flat cosine index |
+| Embeddings | EmbeddingGemma (300M) + FAISS | EmbeddingGemma v1 (300M) on candle, CPU, flat cosine index |
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the design and open decisions,
 [`docs/PLAN.md`](docs/PLAN.md) for milestones, and

@@ -1,0 +1,6 @@
+# Reference environment for the EmbeddingGemma v1 fixture (spec M5/01 A17, D59).
+# Compile with: MACOSX_DEPLOYMENT_TARGET=14.0 uv pip compile --python-version 3.12 --python-platform aarch64-apple-darwin --generate-hashes --exclude-newer 2026-11-10 requirements.in -o requirements.txt
+# CPU-only torch wheels come from PyPI on macOS arm64.
+torch==2.14.1
+transformers==5.22.2
+sentence-transformers==6.2.0

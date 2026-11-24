@@ -1,6 +1,6 @@
 [package]
 name = "arc-embed"
-description = "Text embeddings (EmbeddingGemma 2 via ONNX on CPU) and vector search."
+description = "Text embeddings (EmbeddingGemma v1 on candle, CPU) and vector search."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,8 +9,9 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+candle-core = { workspace = true, optional = true }
+candle-nn = { workspace = true, optional = true }
 kitoken = { workspace = true, optional = true }
-ort = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 thiserror.workspace = true
@@ -23,11 +24,17 @@ rustix = { workspace = true, optional = true }
 
 [features]
 default = []
-# EmbeddingGemma 2 backend via ONNX Runtime (D3, D21). DISABLED (D49): `GemmaEmbedder::from_dir`
-# always fails until the candle backend (D33) replaces it; the code still compiles and its
-# loader, checksum, tokenizer and pooling parts stay tested. It would need the ONNX Runtime shared
-# library at run time (not at build time).
-onnx = ["dep:kitoken", "dep:ort", "dep:rustix", "dep:serde_json", "dep:sha2"]
+# EmbeddingGemma v1 (`google/embeddinggemma-300m`) in-process on the CPU with candle (D33, D59).
+# Off by default so crates that do not ask for it do not build candle. Weights are never
+# downloaded by the library: `scripts/fetch-model.sh` puts them in `models/`.
+gemma = [
+  "dep:candle-core",
+  "dep:candle-nn",
+  "dep:kitoken",
+  "dep:rustix",
+  "dep:serde_json",
+  "dep:sha2",
+]
 
 [lints]
 workspace = true
