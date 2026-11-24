@@ -34,8 +34,9 @@ pub(super) struct TextTokenizer {
     start: Vec<i64>,
     end: Vec<i64>,
     pad: i64,
-    /// One more than the largest token id the tokenizer can produce (model vocabulary, added
-    /// tokens, template and pad ids); the embedding table must have at least this many rows.
+    /// One more than the largest token id the tokenizer can produce (model vocabulary,
+    /// non-special added tokens, the unknown token, template and pad ids); the embedding table
+    /// must have at least this many rows.
     id_bound: usize,
     /// Maximum tokens per text, specials included.
     max_tokens: usize,
@@ -218,9 +219,10 @@ fn template_processing(post: &Value) -> Result<(Vec<i64>, Vec<i64>), String> {
 
 /// One more than the largest id the tokenizer can produce: the model vocabulary (a
 /// `{piece: id}` map, or a list whose index is the id), the non-special added tokens, and
-/// `extra` (template and pad ids). Special added tokens are left out: `encode` never produces
-/// them from text (D21: literal special-token strings are plain text), only the template and
-/// pad ids, which `extra` covers. v1's `tokenizer.json` lists the special `<image_soft_token>`
+/// `extra` (template and pad ids), and the model's unknown token (`model.unk_token`), which
+/// `encode` emits for a piece it cannot encode. Other special added tokens are left out: `encode`
+/// never produces them from text (D21: literal special-token strings are plain text), only the
+/// template and pad ids, which `extra` covers. v1's `tokenizer.json` lists the special `<image_soft_token>`
 /// at id 262144, one past its 262,144-row embedding table (M5/01b). Negative ids are an error.
 fn id_bound<'a>(tokenizer: &Value, extra: impl Iterator<Item = &'a i64>) -> Result<usize, String> {
     let bad = || "tokenizer has a negative or oversized token id".to_owned();
@@ -239,6 +241,11 @@ fn id_bound<'a>(tokenizer: &Value, extra: impl Iterator<Item = &'a i64>) -> Resu
         Some(Value::Array(list)) => list.len(),
         _ => return Err("tokenizer.json has no model vocabulary".to_owned()),
     };
+    // The unknown token is emitted by `encode` (kitoken's unknown fallback); if it is only an
+    // added token, the loop below counts it even though it is special.
+    let unk = tokenizer
+        .pointer("/model/unk_token")
+        .and_then(Value::as_str);
     for token in tokenizer
         .get("added_tokens")
         .and_then(Value::as_array)
@@ -250,7 +257,8 @@ fn id_bound<'a>(tokenizer: &Value, extra: impl Iterator<Item = &'a i64>) -> Resu
             .and_then(Value::as_u64)
             .and_then(|i| usize::try_from(i).ok())
             .ok_or_else(bad)?;
-        if token.get("special").and_then(Value::as_bool) == Some(true) {
+        let is_unk = unk.is_some() && token.get("content").and_then(Value::as_str) == unk;
+        if token.get("special").and_then(Value::as_bool) == Some(true) && !is_unk {
             continue;
         }
         bound = bound.max(id.saturating_add(1));
@@ -300,6 +308,11 @@ mod tests {
             {"id": 4, "content": "<x>", "special": false}]});
         assert_eq!(id_bound(&special, none.iter()), Ok(5));
         assert_eq!(id_bound(&special, [9_i64].iter()), Ok(10));
+        // The unknown token counts even when it is a special added token only (tests m2).
+        let unk = serde_json::json!({"model": {"vocab": [["a", 0.0]], "unk_token": "<unk>"},
+            "added_tokens": [{"id": 16, "content": "<unk>", "special": true},
+                             {"id": 20, "content": "<img>", "special": true}]});
+        assert_eq!(id_bound(&unk, none.iter()), Ok(17));
         assert_eq!(id_bound(&list, [11_i64].iter()), Ok(12));
         assert!(id_bound(&list, [-1_i64].iter()).is_err());
         assert!(id_bound(&serde_json::json!({"model": {}}), none.iter()).is_err());

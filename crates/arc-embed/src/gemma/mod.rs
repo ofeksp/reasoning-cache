@@ -511,8 +511,8 @@ fn to_model_inputs(tokens: &Tokens, vocab: usize) -> Result<(Vec<u32>, Vec<u8>),
         .map(|&i| {
             usize::try_from(i)
                 .ok()
-                .filter(|&i| i < vocab)
-                .and_then(|i| u32::try_from(i).ok())
+                .filter(|&row| row < vocab)
+                .and_then(|row| u32::try_from(row).ok())
                 .ok_or_else(|| {
                     EmbedError::backend(format!(
                         "token id {i} outside the {vocab}-row embedding table"

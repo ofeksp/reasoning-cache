@@ -109,7 +109,8 @@ def texts():
         long.append(f"Document {i}: {questions[i % 10]}\n" + body[: 1200 * (i + 3)])
     specials = ["<bos>", "<eos>", "a <eos> b", "<bos> hello <eos>", "<pad><pad>",
                 "The tag <eos> ends a sequence.", "<start_of_turn>user", "x<bos>y",
-                "<eos><eos><eos>", "Use <bos> and <eos> literally."]
+                "<eos><eos><eos>", "Use <bos> and <eos> literally.", "a <unk> b",
+                "<end_of_turn>\nmodel"]
     return short + math + medium + long + specials, set(specials)
 
 

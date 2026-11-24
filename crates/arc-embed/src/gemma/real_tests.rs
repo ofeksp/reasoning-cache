@@ -207,7 +207,7 @@ fn max_abs_diff(what: &str, got: &[Vec<f32>], want: &[Vec<f32>]) -> (f32, f32) {
 
 /// The texts with literal special-token strings, listed here (D21), and the ids that must not
 /// appear inside them.
-const LITERAL_SPECIAL: [&str; 10] = [
+const LITERAL_SPECIAL: [&str; 12] = [
     "<bos>",
     "<eos>",
     "a <eos> b",
@@ -218,6 +218,8 @@ const LITERAL_SPECIAL: [&str; 10] = [
     "x<bos>y",
     "<eos><eos><eos>",
     "Use <bos> and <eos> literally.",
+    "a <unk> b",
+    "<end_of_turn>\nmodel",
 ];
 
 /// A17: token ids equal the reference's for every text; the reference was made with literal
@@ -232,8 +234,8 @@ fn real_fixture_token_ids() {
     assert!(texts.len() >= 190, "{} texts", texts.len());
     let listed: Vec<&str> = texts.iter().filter(|t| t.2).map(|t| t.0).collect();
     assert_eq!(listed, LITERAL_SPECIAL);
-    // <pad> 0, <eos> 1, <bos> 2, <start_of_turn> 105 in the v1 vocabulary.
-    let control = [0_i64, 1, 2, 105];
+    // <pad> 0, <eos> 1, <bos> 2, <unk> 3, <start_of_turn> 105, <end_of_turn> 106 in v1.
+    let control = [0_i64, 1, 2, 3, 105, 106];
     let mut failures = Vec::new();
     for (text, want, literal) in &texts {
         let got = prepare(
