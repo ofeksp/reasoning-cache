@@ -37,17 +37,20 @@ fn iso(input: &str, out: &str) -> Isolation {
 
 #[test]
 fn isolation_valid() {
-    assert_eq!(isolation(&iso("How many apples?", "7")), NONE);
+    assert_eq!(isolation(&iso("How many apples?", "7"), &cfg()), NONE);
 }
 
 #[test]
 fn isolation_rejects_empty_input() {
-    one_problem(&isolation(&iso("  ", "7")), &["input"]);
+    one_problem(&isolation(&iso("  ", "7"), &cfg()), &["input"]);
 }
 
 #[test]
 fn isolation_rejects_empty_expected_output() {
-    one_problem(&isolation(&iso("How many?", "\n")), &["expected_output"]);
+    one_problem(
+        &isolation(&iso("How many?", "\n"), &cfg()),
+        &["expected_output"],
+    );
 }
 
 // ---- Phase 2 ----
@@ -161,6 +164,153 @@ fn parameters_valid_including_repeated_slot() {
         check_params(&params("{{1}} and {{2}}, total of {{1}}+{{2}}", two())),
         NONE
     );
+}
+
+/// M4/15b A (C10): the slots-only template rule (D57 f): refused only when no letter or digit
+/// is left outside the slots and the isolated input has a sentence end followed by more text.
+#[test]
+fn slots_only_template_rules() {
+    let one = || vec![param("the problem", json!("x"))];
+    let refused = "the template has no text besides its slots";
+    // (template, input, refused)
+    let cases: &[(&str, &str, bool)] = &[
+        // Two sentences.
+        ("{{1}}", "Maya picks 3 apples. How many?", true),
+        ("{{1}}", "Maya picks 3 apples! How many?", true),
+        ("{{1}}", "Maya picks 3 apples?! How many?", true),
+        ("{{1}}", "She said \"stop.\" Then she left.", true),
+        ("{{1}}", "Maya picks (3 apples.) How many?", true),
+        ("{{1}}", "Maya picks 3 apples.\nHow many?", true),
+        // Punctuation and whitespace are not literal text.
+        ("  {{1}} ?!", "Maya picks 3 apples. How many?", true),
+        ("({{1}}), [{{1}}].", "Maya picks 3 apples. How many?", true),
+        // Full-width ends need no whitespace.
+        ("{{1}}", "玛雅摘了3个苹果。她有多少个？", true),
+        ("{{1}}", "玛雅摘了3个苹果！她有多少个", true),
+        ("{{1}}", "玛雅摘了3个苹果？她呢", true),
+        // Closing brackets and quotes by Unicode category (Pe, Pf), not a list (round 1).
+        ("{{1}}", "〈答えは三つ。〉", false),
+        ("{{1}}", "〈答えは三つ。〉次の文です。", true),
+        ("{{1}}", "She said “stop.” Then she left.", true),
+        ("{{1}}", "She said “stop.”", false),
+        // Initial quotes close a sentence too in some languages (Pi; round 2).
+        ("{{1}}", "„Hallo.“ Er ging.", true),
+        ("{{1}}", "„Hallo.“", false),
+        ("{{1}}", "»Hallo.« Er ging.", true),
+        ("{{1}}", "«Bonjour.» Il part.", true),
+        // An abbreviation followed by a space counts as a sentence end (accepted).
+        ("{{1}}", "Mr. Lee buys 3 apples", true),
+        // One sentence: no end followed by more text.
+        ("{{1}}", "Maya picks 3.5 apples", false),
+        ("{{1}}", "Maya pays $2.50 for apples", false),
+        ("{{1}}", "Sort the list, e.g.", false),
+        ("{{1}}", "How many apples does Maya pick?", false),
+        ("{{1}}", "How many apples does Maya pick?!  ", false),
+        ("{{1}}", "How many apples?\"", false),
+        ("{{1}}", "玛雅摘了几个苹果？", false),
+        ("{{1}}", "玛雅摘了几个苹果。」", false),
+        ("{{1}}", "Maya picks 3...5 apples", false),
+        // Literal text left in the template.
+        (
+            "Sort {{1}} in ascending order.",
+            "Sort these. 3, 1, 2",
+            false,
+        ),
+        ("{{1}} x", "Maya picks 3 apples. How many?", false),
+        ("{{1}} 2", "Maya picks 3 apples. How many?", false),
+        ("{{1}}。多少", "玛雅摘了3个苹果。她有多少个？", false),
+        ("{{1}} é", "Maya picks 3 apples. How many?", false),
+        ("{{1}} ٣", "Maya picks 3 apples. How many?", false),
+    ];
+    for &(template, input, refuse) in cases {
+        let ps = if template.contains("{{2}}") {
+            two()
+        } else {
+            one()
+        };
+        let problems = parameters_for(&params(template, ps), input, &cfg());
+        let got = problems.iter().any(|p| p.contains(refused));
+        assert_eq!(got, refuse, "{template:?} for {input:?}: {problems:?}");
+        assert_eq!(
+            several_sentences(input) && !literal_text_left(template),
+            refuse
+        );
+    }
+    // The rule names what to do.
+    let problems = parameters_for(&params("{{1}}", one()), "A b. C d?", &cfg());
+    one_problem(
+        &problems,
+        &[refused, "several sentences", "never the whole problem"],
+    );
+    // A slot written wrongly is not a slot: its digits are literal text (and the template is
+    // refused for the malformed slot anyway).
+    assert!(literal_text_left("{{01}}"));
+    assert!(literal_text_left("{{1"));
+    assert!(!literal_text_left("{{1}}{{2}}"));
+    assert!(!literal_text_left("{{10}}"));
+    // A two-digit slot in a slots-only template is still only slots (round 1, tests m1).
+    let ten: Vec<Parameter> = (1..=10)
+        .map(|k| param(&format!("value {k}"), json!(k)))
+        .collect();
+    let slots: Vec<String> = (1..=10).map(|k| format!("{{{{{k}}}}}")).collect();
+    let problems = parameters_for(&params(&slots.join(" "), ten), "A b. C d?", &cfg());
+    one_problem(&problems, &[refused]);
+    // The plain Phase 3 check (store loads) does not apply the rule.
+    assert_eq!(check_params(&params("{{1}}", one())), NONE);
+}
+
+/// M4/15b B (C12): at most `max_function_io` parameters (D57 g).
+#[test]
+fn parameter_count_is_capped() {
+    let n_params = |n: usize| {
+        let ps = (1..=n)
+            .map(|k| param(&format!("value {k}"), json!(k)))
+            .collect::<Vec<_>>();
+        let slots: Vec<String> = (1..=n).map(|k| format!("x {{{{{k}}}}}")).collect();
+        let template = slots.join(" ");
+        params(&template, ps)
+    };
+    assert_eq!(check_params(&n_params(16)), NONE);
+    one_problem(
+        &check_params(&n_params(17)),
+        &["17 parameters", "cap of 16", "every parameter as an input"],
+    );
+    let mut c = cfg();
+    c.max_function_io = 2;
+    assert_eq!(parameters(&n_params(2), &c), NONE);
+    one_problem(&parameters(&n_params(3), &c), &["3 parameters", "cap of 2"]);
+    one_problem(
+        &parameters_for(&n_params(3), "one sentence", &c),
+        &["3 parameters"],
+    );
+}
+
+/// M4/15b F (spec m1): Phase 1's expected output is J's expected answer for the root, so it
+/// fits J's cap as sent (D57 k).
+#[test]
+fn isolation_caps_the_expected_output_as_j_does() {
+    let mut c = cfg();
+    c.max_query_bytes = 8;
+    assert_eq!(isolation(&iso("How many?", "12345678"), &c), NONE);
+    one_problem(
+        &isolation(&iso("How many?", "123456789"), &c),
+        &["expected_output", "9 bytes as sent", "cap of 8"],
+    );
+    // Measured as sent: each `<` is six bytes.
+    one_problem(
+        &isolation(&iso("How many?", "<<"), &c),
+        &["expected_output", "12 bytes as sent"],
+    );
+    assert_eq!(judge::expected_answer_cap(&c), 8);
+}
+
+/// M4/15b C (C13): a blank valid range leaves Phase 3 as `""`.
+#[test]
+fn blank_valid_range_is_canonical() {
+    assert_eq!(canonical_range(""), "");
+    assert_eq!(canonical_range("  "), "");
+    assert_eq!(canonical_range(&"\n".repeat(1025)), "");
+    assert_eq!(canonical_range(" a "), " a ");
 }
 
 #[test]
@@ -288,7 +438,10 @@ fn repeated_valid_slots_are_cheap() {
     let mut template = slots.concat();
     template.push_str(&"{{1}}".repeat(4 * 1024 * 1024 / 5));
     let start = std::time::Instant::now();
-    assert_eq!(check_params(&params(&template, ps)), NONE);
+    // Above the default parameter cap (D57 g), which this test is not about.
+    let mut c = cfg();
+    c.max_function_io = n;
+    assert_eq!(parameters(&params(&template, ps), &c), NONE);
     assert!(start.elapsed() < std::time::Duration::from_secs(10));
 }
 
@@ -856,4 +1009,69 @@ fn whitespace_valid_range_is_treated_like_empty() {
     ps[0].valid_range = "   ".into();
     ps[1].valid_range = String::new();
     assert_eq!(check_params(&params("{{1}} {{2}}", ps)), NONE);
+}
+
+/// M4/15b H (C11): value independence finds numerals written with an exponent and compares
+/// integers exactly (D57 o).
+#[test]
+fn exponents_and_large_integers_in_value_independence() {
+    let found = |value: Value, desc: &str| plan(&plan_with_desc(desc), &one_param(value), &cfg());
+    for (value, desc) in [
+        (json!(1000), "add 1e3 units"),
+        (json!(1000), "add 1E3 units"),
+        (json!(1000), "add 1e+3 units"),
+        (json!(1000), "add 1.0e3 units"),
+        (json!(0.001), "add 1e-3 units"),
+        (json!(-1000), "add -1e3 units"),
+        (json!(1000.0), "add 1e3 units"),
+        (json!(9_007_199_254_740_993_u64), "cap at 9007199254740993"),
+        (
+            json!(9_007_199_254_740_993_u64),
+            "cap at 9,007,199,254,740,993",
+        ),
+        (json!(0), "start at -0"),
+        // Integral decimal and exponent forms are compared exactly (round 1, Codex 5).
+        (
+            json!(9_007_199_254_740_993_u64),
+            "cap at 9007199254740993e0",
+        ),
+        (
+            json!(9_007_199_254_740_993_u64),
+            "cap at 9007199254740993.0",
+        ),
+        (
+            json!(9_007_199_254_740_993_u64),
+            "cap at 90071992547409.93e2",
+        ),
+        (json!(1000), "cap at 10000e-1"),
+        // Zero however written (round 2).
+        (json!(0), "start at 0e-5"),
+        (json!(0), "start at 0.0e-3"),
+        (json!(0), "start at 0.000"),
+        (json!(0), "start at 0e999"),
+    ] {
+        assert_eq!(found(value.clone(), desc).len(), 1, "{value} in {desc:?}");
+    }
+    for (value, desc) in [
+        // 2^53 + 1 is not 2^53, though both are the same f64.
+        (json!(9_007_199_254_740_993_u64), "cap at 9007199254740992"),
+        (json!(9_007_199_254_740_992_u64), "cap at 9007199254740993"),
+        (
+            json!(9_007_199_254_740_993_u64),
+            "cap at 9007199254740992e0",
+        ),
+        (
+            json!(9_007_199_254_740_993_u64),
+            "cap at 9007199254740992.0",
+        ),
+        (json!(1000), "cap at 1000.5"),
+        (json!(1000), "cap at 1e999"),
+        (json!(1000), "add 1e4 units"),
+        (json!(1000), "add 1e3x units"),
+        (json!(3), "add 3eggs"),
+        (json!(1000), "the e3 key"),
+        (json!(1), "add 1e units"),
+    ] {
+        assert_eq!(found(value.clone(), desc), NONE, "{value} in {desc:?}");
+    }
 }

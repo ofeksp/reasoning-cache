@@ -416,8 +416,9 @@ impl Builder {
     /// [`BuilderConfig::max_function_iterations`] candidates; that one is registered in
     /// `library` under its planned description. `transcript` is S's visible solution (D20).
     /// Before any B call: `judge` must share this builder's budget, the planned description
-    /// must not be registered yet, every planned callee must resolve exactly, and the
-    /// registry's threshold must be the executor's.
+    /// must not be registered yet, every planned callee must resolve exactly, the registry's
+    /// threshold must be the executor's, and for the root, J's reference (Phase 1's expected
+    /// output, D41 d) must pass the judge's caps.
     ///
     /// A failed registration (an embedding error) is a host fault after the paid B and J
     /// calls; the library is then unchanged and still usable. On cancellation see the module
@@ -432,12 +433,23 @@ impl Builder {
         library: &mut FunctionLibrary,
     ) -> Result<Candidate, ImplementError> {
         let target = self.target(analysis, transcript, function_id)?;
+        let invalid = |problem: String| ImplementError::InvalidInput {
+            function: function_id.to_owned(),
+            problems: vec![problem],
+        };
         if !Arc::ptr_eq(self.budget(), judge.budget()) {
-            return Err(ImplementError::InvalidInput {
-                function: function_id.to_owned(),
-                problems: vec!["the judge must share the builder's build budget".to_owned()],
-            });
+            let problem = "the judge must share the builder's build budget".to_owned();
+            return Err(invalid(problem));
         }
+        // The root is judged against Phase 1's expected output, helpers against the transcript
+        // alone (D41 d, D57 k); J's caps are checked now, so J never refuses it after a paid call.
+        let reference = Reference {
+            transcript: transcript.to_owned(),
+            expected_answer: (target.root).then(|| analysis.isolation.expected_output.clone()),
+        };
+        judge
+            .check_reference(&reference)
+            .map_err(|e| invalid(e.to_string()))?;
         let cfg = self.config();
         let function = || function_id.to_owned();
         let host = |source| ImplementError::Host {
@@ -454,10 +466,6 @@ impl Builder {
         let hits = library.search(description, k).await.map_err(host)?;
         let (shown, dropped) = bound_hits(&hits, cfg.max_reuse_bytes);
         let offered = &hits[..shown.len()];
-        let reference = Reference {
-            transcript: transcript.to_owned(),
-            expected_answer: None,
-        };
         let mut last: Option<Checked<'_>> = None;
         let mut problems = Vec::new();
         for iteration in 1..=cfg.max_function_iterations {
@@ -530,8 +538,10 @@ impl Builder {
         function_id: &str,
     ) -> Result<Target<'a>, ImplementError> {
         let cfg = self.config();
-        let mut problems = validate::parameters(&analysis.parameters, cfg);
-        problems.extend(validate::plan(&analysis.plan, &analysis.parameters, cfg));
+        let mut problems = validate::isolation(&analysis.isolation, cfg);
+        let (input, params) = (&analysis.isolation.input, &analysis.parameters);
+        problems.extend(validate::parameters_for(params, input, cfg));
+        problems.extend(validate::plan(&analysis.plan, params, cfg));
         if let Err(e) = check_len(
             Phase::Implementation,
             "transcript",

@@ -43,6 +43,22 @@ impl Default for ContextConfig {
     }
 }
 
+impl ContextConfig {
+    /// Checks the config as [`Context::new`] does (the one copy of the rule), so a caller can
+    /// refuse it before any work (M4/15b, D57 i).
+    ///
+    /// # Errors
+    /// [`ContextError::InvalidThreshold`] if `load_min_score` is NaN or outside `[-1, 1]`.
+    pub fn validate(&self) -> Result<(), ContextError> {
+        let min_score = self.load_min_score;
+        if (-1.0..=1.0).contains(&min_score) {
+            Ok(())
+        } else {
+            Err(ContextError::InvalidThreshold { min_score })
+        }
+    }
+}
+
 /// A successful [`Context::load`]: an owned copy of the matching entry.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Loaded {
@@ -135,10 +151,7 @@ impl Context {
     /// [`ContextError::InvalidThreshold`] if `config.load_min_score` is NaN or outside
     /// `[-1, 1]`.
     pub fn new(embedder: Arc<dyn Embedder>, config: ContextConfig) -> Result<Self, ContextError> {
-        let min_score = config.load_min_score;
-        if !(-1.0..=1.0).contains(&min_score) {
-            return Err(ContextError::InvalidThreshold { min_score });
-        }
+        config.validate()?;
         let root = Layer::new(embedder.dim());
         Ok(Self {
             id: NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed),
@@ -394,6 +407,39 @@ mod tests {
     impl From<ContextError> for CalleeError {
         fn from(e: ContextError) -> Self {
             Self::Context(e)
+        }
+    }
+
+    /// M4/15b D (C9): `ContextConfig::validate` is the rule `Context::new` applies, so a
+    /// preflight that calls it refuses exactly what a dispatch would.
+    #[test]
+    fn context_config_check_matches_context_new() {
+        let embedder: Arc<dyn Embedder> = Arc::new(FakeEmbedder::new(DIM).unwrap());
+        for score in [
+            -1.0,
+            -0.25,
+            0.0,
+            0.5,
+            1.0,
+            f32::NAN,
+            1.000_001,
+            -1.000_001,
+            2.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            let config = ContextConfig {
+                load_min_score: score,
+            };
+            let checked = config.validate();
+            let built = Context::new(Arc::clone(&embedder), config);
+            assert_eq!(checked.is_ok(), built.is_ok(), "{score}");
+            let valid = (-1.0..=1.0).contains(&score);
+            assert_eq!(checked.is_ok(), valid, "{score}");
+            if let (Err(a), Err(b)) = (checked, built) {
+                assert_eq!(a.to_string(), b.to_string());
+                assert!(matches!(a, ContextError::InvalidThreshold { .. }));
+            }
         }
     }
 

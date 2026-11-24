@@ -177,6 +177,11 @@ fn test_key() -> (tempfile::TempDir, StoreKey) {
 }
 
 async fn fixture() -> Fixture {
+    fixture_with(analysis()).await
+}
+
+/// [`fixture`] whose root was validated for analysis `a`.
+async fn fixture_with(a: crate::Analysis) -> Fixture {
     let dir = private_tempdir();
     let (key_dir, key) = test_key();
     let exec = Arc::new(Executor::new(&HostConfig::default()).unwrap());
@@ -205,7 +210,6 @@ async fn fixture() -> Fixture {
         transcript: TRANSCRIPT,
         golden: GOLDEN,
     };
-    let a = analysis();
     let validated = b.validate_root(&a, texts, &env, &judge, &library);
     let Ok(RootValidation::Passed(root)) = validated.await else {
         panic!("the fixture root did not validate");
@@ -1494,5 +1498,166 @@ async fn reuse_aliases_share_one_module() {
     assert_eq!(
         m["functions"][i]["component"],
         m["functions"][j]["component"]
+    );
+}
+
+// ---- M4/15b ----
+
+/// K (D58 c): a store directory that is the key's directory, an ancestor of it, or a symlinked
+/// alias of either is refused before anything is written, naming both paths; a sibling is not.
+#[tokio::test]
+async fn store_holding_the_key_directory_is_refused() {
+    let f = fixture().await;
+    let key_dir = f.key.dir().to_owned();
+    let root = key_dir.parent().unwrap().to_owned();
+    let aliases = private_tempdir();
+    let to_key = aliases.path().join("to-key");
+    std::os::unix::fs::symlink(&key_dir, &to_key).unwrap();
+    let to_root = aliases.path().join("to-root");
+    std::os::unix::fs::symlink(&root, &to_root).unwrap();
+    for dir in [&key_dir, &root, &to_key, &to_root] {
+        let before = (files_in(&key_dir), files_in(&root));
+        let r = CacheStore::new(dir, f.key.clone()).save(&f.library, &f.entries, &f.exec);
+        match &r {
+            Err(e @ StoreError::HoldsKey { store, key_dir: k }) => {
+                assert_eq!((store, k), (dir, &key_dir));
+                let shown = e.to_string();
+                assert!(shown.contains(&dir.display().to_string()), "{shown}");
+                assert!(shown.contains(&key_dir.display().to_string()), "{shown}");
+            }
+            other => panic!("{}: expected HoldsKey, got {other:?}", dir.display()),
+        }
+        assert_eq!(
+            (files_in(&key_dir), files_in(&root)),
+            before,
+            "nothing written"
+        );
+    }
+    // A `..` component is refused before anything is created (Codex 2, round 1).
+    let dotted = key_dir.join("new").join("..");
+    let r = CacheStore::new(&dotted, f.key.clone()).save(&f.library, &f.entries, &f.exec);
+    assert!(
+        matches!(r, Err(StoreError::ParentTraversal { .. })),
+        "{r:?}"
+    );
+    assert!(!key_dir.join("new").exists());
+    // The paths are shown display-safe.
+    let odd = aliases.path().join("odd\u{1b}[2J");
+    std::os::unix::fs::symlink(&key_dir, &odd).unwrap();
+    let r = CacheStore::new(&odd, f.key.clone()).save(&f.library, &f.entries, &f.exec);
+    let shown = r.unwrap_err().to_string();
+    assert!(
+        !shown.contains('\u{1b}') && shown.contains("odd\\u{1b}[2J"),
+        "{shown}"
+    );
+    // A sibling of the key directory (and the fixture's own store) is not refused for it.
+    let sibling = root.join("sibling");
+    let r = CacheStore::new(&sibling, f.key.clone()).save(&f.library, &f.entries, &f.exec);
+    assert!(!matches!(r, Err(StoreError::HoldsKey { .. })), "{r:?}");
+    f.save();
+    f.load().unwrap();
+}
+
+/// C (C13): a root validated with a blank `valid_range` saves `""` in the manifest, and loads.
+#[tokio::test]
+async fn blank_valid_range_is_saved_empty() {
+    let mut a = analysis();
+    a.parameters.parameters[1].valid_range = "\n".repeat(1025);
+    let f = fixture_with(a).await;
+    f.save();
+    let m = f.manifest();
+    let params = &m["entry_points"][0]["parameters"];
+    assert_eq!(params[1]["valid_range"], json!(""), "{m}");
+    assert_eq!(params[0]["valid_range"], json!("a non-negative number"));
+    f.load().unwrap();
+}
+
+/// Round 1 (security minor, Codex 1): the key's directory is compared by the identity it had
+/// when the key was read. Renamed, with another directory now at its old path, it is still
+/// refused as a store (or an ancestor of it), before a manifest is written; the replacement at
+/// the old path is not the key's directory.
+#[tokio::test]
+async fn save_refuses_a_replaced_key_directory() {
+    let f = fixture().await;
+    let key_dir = f.key.dir().to_owned();
+    let root = key_dir.parent().unwrap().to_owned();
+    let moved = root.join("moved");
+    fs::rename(&key_dir, &moved).unwrap();
+    fs::create_dir(&key_dir).unwrap();
+    fs::set_permissions(&key_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    for dir in [&moved, &root] {
+        let r = CacheStore::new(dir, f.key.clone()).save(&f.library, &f.entries, &f.exec);
+        assert!(
+            matches!(r, Err(StoreError::HoldsKey { .. })),
+            "{}: {r:?}",
+            dir.display()
+        );
+        assert!(!dir.join(MANIFEST_FILE).exists());
+    }
+    let r = CacheStore::new(&key_dir, f.key.clone()).save(&f.library, &f.entries, &f.exec);
+    assert!(!matches!(r, Err(StoreError::HoldsKey { .. })), "{r:?}");
+    // The check on the directory as opened: a store opened after the path check refuses too.
+    let opened = File::open(&moved).unwrap();
+    let r = f.key.check_open_store(&opened, &moved);
+    assert!(matches!(r, Err(StoreError::HoldsKey { .. })), "{r:?}");
+}
+
+/// Round 1 (tests m3): the user's key directory is `<state dir>/reasoning-cache`.
+#[test]
+fn the_user_key_directory_is_under_the_state_dir() {
+    let dir = StoreKey::user_dir().unwrap();
+    assert!(dir.ends_with("reasoning-cache"), "{}", dir.display());
+    assert!(dir.parent().is_some_and(|p| !p.as_os_str().is_empty()));
+}
+
+/// Round 2 (rust major, security minor): an ancestor of the key directory with search but no
+/// read permission (a `0711` home) does not break the check: an unrelated store passes, and the
+/// key directory and its ancestors are still refused. A failing step names its ancestor.
+#[test]
+fn a_search_only_ancestor_of_the_key_directory_is_walked() {
+    let root = private_tempdir();
+    let locked = root.path().join("locked");
+    let key = StoreKey::at(&locked.join("keys/store.key")).unwrap();
+    let other = root.path().join("other");
+    fs::create_dir(&other).unwrap();
+    for mode in [0o300, 0o311] {
+        fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+        key.check_store_dir(&other).unwrap();
+        key.check_store_dir(&root.path().join("missing")).unwrap();
+        for store in [locked.join("keys"), locked.clone(), root.path().to_owned()] {
+            let r = key.check_store_dir(&store);
+            assert!(
+                matches!(r, Err(StoreError::HoldsKey { .. })),
+                "{mode:o} {r:?}"
+            );
+        }
+    }
+    // No search permission on the ancestor: the walk fails there, naming it.
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
+    let r = key.check_store_dir(&other);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    match r {
+        Err(StoreError::Io { path, .. }) => assert_eq!(path, locked),
+        other => panic!("expected an I/O refusal naming the ancestor, got {other:?}"),
+    }
+}
+
+/// Round 2 (tests m1): `save` checks the store directory again as opened. The key directory is
+/// moved onto the store path after the path check (which saw no such directory) and before
+/// the open: the save is refused and writes no manifest.
+#[tokio::test]
+async fn save_refuses_a_key_directory_swapped_in_before_the_open() {
+    let f = fixture().await;
+    let key_dir = f.key.dir().to_owned();
+    let store = key_dir.parent().unwrap().join("fresh");
+    let (from, to) = (key_dir.clone(), store.clone());
+    BEFORE_OPEN.with(|h| *h.borrow_mut() = Some(Box::new(move || fs::rename(&from, &to).unwrap())));
+    let r = CacheStore::new(&store, f.key.clone()).save(&f.library, &f.entries, &f.exec);
+    BEFORE_OPEN.with(|h| *h.borrow_mut() = None);
+    assert!(matches!(r, Err(StoreError::HoldsKey { .. })), "{r:?}");
+    assert!(!store.join(MANIFEST_FILE).exists());
+    assert!(
+        store.join("store.key").is_file(),
+        "the key directory was swapped in"
     );
 }

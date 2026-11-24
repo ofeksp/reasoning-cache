@@ -7,11 +7,13 @@
 pub mod budget;
 pub mod client;
 pub mod config;
+pub mod escape;
 pub mod fake;
 mod http;
 pub mod pricing;
 pub mod replay;
 mod scan;
+pub mod schema;
 pub mod transport;
 pub mod wire;
 
@@ -21,6 +23,7 @@ pub use config::{ConfigError, RoleConfig, RoleConfigs};
 pub use fake::FakeTransport;
 pub use pricing::{CallCost, MicroUsd, PriceTable, PricingError, json_len};
 pub use replay::{RecordingTransport, ReplayTransport};
+pub use schema::{JsonSchema, SchemaError, SchemaValue};
 pub use transport::{Transport, TransportError};
 
 use std::fmt;

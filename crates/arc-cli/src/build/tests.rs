@@ -48,8 +48,9 @@ fn reply(text: &str) -> String {
 }
 
 /// Every reply of a one-function build of `source`, in the order the one client is asked: B's
-/// Phases 1–4 and source, J on the Phase 5 run, J on Stage 1, then T and J per Stage 2 round
-/// (3, the default); `primitive` before each run's J when the root calls `lm`.
+/// Phases 1–4 and source, J on the Phase 5 run, J on Stage 1, then T per Stage 2 round (3, the
+/// default; T recovers the Phase 3 values, so J's pass is reused, D56); `primitive` in each run
+/// (before its J, if any) when the root calls `lm`.
 fn script(source: &str, primitive: Option<&str>) -> Vec<String> {
     let param = |description: &str, value: Value, example: &str| {
         json!({"description": description, "value": value, "format_example": example,
@@ -71,15 +72,16 @@ fn script(source: &str, primitive: Option<&str>) -> Vec<String> {
         .to_string(),
         json!({ "source": source }).to_string(),
     ];
-    let run = |replies: &mut Vec<String>| {
+    // Phase 5's run and Stage 1's: each judged.
+    for _ in 0..2 {
         replies.extend(primitive.map(str::to_owned));
         replies.push(PASS.to_owned());
-    };
-    run(&mut replies);
-    run(&mut replies);
+    }
+    // Three Stage 2 rounds: T recovers the Phase 3 values, so the root's run (and its primitive
+    // call) repeats Stage 1's evidence and J's pass is reused: no J call (D56).
     for _ in 0..3 {
         replies.push(json!({"parameters": {MORNING: 24, FRACTION: 0.5}}).to_string());
-        run(&mut replies);
+        replies.extend(primitive.map(str::to_owned));
     }
     replies
 }
@@ -266,6 +268,7 @@ fn the_failure_printer_escapes_and_cuts() {
         },
         attempts: 1,
         spent: MicroUsd(1),
+        reserved: MicroUsd::ZERO,
         usage: arc_build::PipelineUsage::default(),
     };
     let text = failure_text(&failure);
@@ -282,6 +285,7 @@ fn the_failure_printer_escapes_and_cuts() {
         error: BuildError::ManifestExists { dir },
         attempts: 0,
         spent: MicroUsd::ZERO,
+        reserved: MicroUsd::ZERO,
         usage: arc_build::PipelineUsage::default(),
     };
     let text = failure_text(&failure);
@@ -291,6 +295,29 @@ fn the_failure_printer_escapes_and_cuts() {
         !text.chars().any(|c| c.is_control() && c != '\n'),
         "{text:?}"
     );
+}
+
+/// M4/15b E (C8): the failure output shows the amount still reserved by calls in flight next
+/// to the settled spend, only when it is non-zero.
+#[test]
+fn the_failure_printer_shows_reserved_spend() {
+    let failure = |reserved| BuildFailure {
+        error: BuildError::Locked {
+            dir: "/tmp/s".into(),
+        },
+        attempts: 1,
+        spent: MicroUsd(2_000_000),
+        reserved,
+        usage: arc_build::PipelineUsage::default(),
+    };
+    let text = failure_text(&failure(MicroUsd(30_000)));
+    assert!(
+        text.contains("spent $2.000000 (+$0.030000 still reserved by calls in flight)"),
+        "{text}"
+    );
+    let text = failure_text(&failure(MicroUsd::ZERO));
+    assert!(text.contains("spent $2.000000, used"), "{text}");
+    assert!(!text.contains("reserved"), "{text}");
 }
 
 /// The reason behind the live gate's refusal is printed, not only the CLI's hint.
@@ -362,6 +389,7 @@ fn a_locked_store_says_how_to_proceed() {
         },
         attempts: 0,
         spent: MicroUsd::ZERO,
+        reserved: MicroUsd::ZERO,
         usage: arc_build::PipelineUsage::default(),
     };
     let text = failure_text(&failure);
