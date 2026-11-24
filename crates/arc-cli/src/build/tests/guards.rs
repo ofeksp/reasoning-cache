@@ -351,3 +351,16 @@ fn c1_run_refuses_a_store_holding_the_key_before_the_build() {
         assert!(!store.join(MANIFEST_FILE).exists());
     }
 }
+
+/// Review round 2 (tests m5): the key directory's path is canonicalized before the identity
+/// walk, so a parent of its real location, reached only through a symlinked ancestor, is
+/// refused.
+#[test]
+fn c1_an_ancestor_of_the_real_key_dir_behind_a_symlink_is_refused() {
+    let dir = private_tempdir();
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir_all(elsewhere.join("real/state/reasoning-cache")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.join("real"), dir.path().join("home")).unwrap();
+    let key_dir = dir.path().join("home/state/reasoning-cache");
+    assert_key_refusal(&elsewhere, &key_dir);
+}

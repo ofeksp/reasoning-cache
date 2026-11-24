@@ -110,6 +110,10 @@ fn allow_arguments_outside_the_allowlist_are_refused() {
         ("#[allow(clippy::fn)]", "#[allow(clippy::fn)]"),
         ("#[allow(clippy::_)]", "#[allow(clippy::_)]"),
         ("#[allow(clippy::self)]", "#[allow(clippy::self)]"),
+        // Round 2 nit: reserved keywords are not lint names either.
+        ("#[allow(clippy::box)]", "#[allow(clippy::box)]"),
+        ("#[allow(clippy::try)]", "#[allow(clippy::try)]"),
+        ("#[allow(clippy::abstract)]", "#[allow(clippy::abstract)]"),
     ] {
         let src = format!("{attr}\nfn helper() {{}}\n{}", body(""));
         let errors = rejects(&src, construct);
@@ -251,4 +255,38 @@ fn one_diagnostic_per_allow_attribute() {
         assert_eq!(errors.len(), 1, "{pass}: {}", errors.len());
     }
     assert_eq!(gate_errors(&src).len(), 1);
+}
+
+/// Review round 2 (tests n1): an `allow` followed by punctuation other than `=` is named as
+/// "other", not as a value.
+#[test]
+fn allow_with_other_punct_is_named_as_other() {
+    let gate = SourceGate::default();
+    for attr in ["#[allow - 1]", "#[allow ! x y]"] {
+        let src = String::from(attr) + "\nstruct Helper;\n" + &body("");
+        let errors = gate.token_pass_only(&src);
+        assert!(
+            errors.iter().any(|e| e.construct == "#[allow …]"),
+            "{errors:#?}"
+        );
+        assert!(!errors.iter().any(|e| e.construct.starts_with("#[allow =")));
+    }
+}
+
+/// Review round 2 (tests n2): every literal kind as an `allow` value is named the same by
+/// both passes.
+#[test]
+fn allow_value_literals_agree_across_passes() {
+    for (attr, construct) in [
+        ("#[allow = 1]", "#[allow = 1]"),
+        ("#[allow = 1.5]", "#[allow = 1.5]"),
+        ("#[allow = b\"x\"]", "#[allow = b\"x\"]"),
+        ("#[allow = c\"x\"]", "#[allow = c\"x\"]"),
+        ("#[allow = b'x']", "#[allow = b'x']"),
+        ("#[allow = 'x']", "#[allow = 'x']"),
+    ] {
+        let src = String::from(attr) + "\nstruct Helper;\n" + &body("");
+        both_passes_reject(&src, construct);
+        assert_eq!(gate_errors(&src).len(), 1, "{attr}");
+    }
 }

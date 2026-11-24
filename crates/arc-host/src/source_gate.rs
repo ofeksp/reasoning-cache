@@ -640,8 +640,12 @@ impl SourceGate {
         }
         let plain = |id: &Ident| !ident_name(id).1;
         let colon = |p: &proc_macro2::Punct| p.as_char() == ':';
-        // A lint name, never a keyword or `_` (`clippy::fn` is not a lint path).
-        let lint_name = |id: &Ident| plain(id) && *id != "_" && !is_keyword(&id.to_string());
+        // A lint name, never a keyword (strict or reserved) or `_` (`clippy::fn` is not a
+        // lint path).
+        let lint_name = |id: &Ident| {
+            let name = id.to_string();
+            plain(id) && name != "_" && !is_keyword(&name) && !is_reserved_keyword(&name)
+        };
         for item in &items {
             let ok = match item.as_slice() {
                 [TokenTree::Ident(lint)] => {
@@ -815,6 +819,13 @@ fn macro_path(tts: &[TokenTree], i: usize) -> Vec<String> {
     }
     segments.reverse();
     segments
+}
+
+/// Reserved Rust keywords (not yet used by the language; `macro`, `gen` and `yield` are in
+/// [`is_keyword`]): never a lint name.
+fn is_reserved_keyword(name: &str) -> bool {
+    const RESERVED: &str = "abstract become box do final override priv try typeof unsized virtual";
+    RESERVED.split_whitespace().any(|k| k == name)
 }
 
 /// Rust keywords: they are never macro names (a raw `r#kw!` is treated as a macro).
