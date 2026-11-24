@@ -163,7 +163,9 @@ project's choice (D2, D5, D28, D35, D40, D55).
   host error that arc-build treats as a host fault (its catch-all), never as compiler output fed
   to B.
 - [ ] B8. A build in which the container's memory limit killed any process (cargo, a rustc
-  child, a build script) is `BuildMemoryExceeded` (a host fault, as today's watchdog), decided
+  child, a build script) is a host fault, as today's watchdog's `BuildMemoryExceeded` is (the
+  implementation uses its own `ContainerOutOfMemory` variant, which arc-build's catch-all treats
+  as a host fault, amended after review round 2), decided
   from the container's out-of-memory kill count (in the reply, or from the engine after exit),
   not from an exit code; it wins over the compiler failure the kill causes.
 - [ ] B9. Log handling: stderr is drained while the build runs (a flood cannot block the
