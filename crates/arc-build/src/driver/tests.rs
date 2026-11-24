@@ -29,27 +29,10 @@ use crate::store::LoadEnv;
 use crate::test_support::{
     ADD_RS, ENTRY_RS, GOLDEN, MULTIPLY_RS, PASS, QUERY, ROOT_DESC, TRANSCRIPT, analysis,
     build_config, cost_of, data, extracted, fail, helper_reply, memo_build, patched,
-    private_tempdir, script, seed_texts,
+    private_tempdir, root_lm_rs, script, seed_texts,
 };
 
 const HAIKU: &str = "claude-haiku-5-5";
-
-/// The entry function, calling `lm` once whenever the morning amount is not 24 (the default
-/// Phase 3 value), so a test picks the runs that make a primitive call by its Phase 3 value
-/// and T's extracted value.
-fn root_lm_rs() -> String {
-    let source = patched(
-        ENTRY_RS,
-        "use arc_guest::{Error, Outputs, Value, call, load, narrate, store};",
-        "use arc_guest::{Error, Outputs, Value, call, host, load, narrate, store};",
-    );
-    patched(
-        &source,
-        "    let product = call(",
-        "    if morning != 24.0 {\n        let said = host::lm(\"say yes\");\n        \
-         narrate(&format!(\"lm said {said:?}\"))?;\n    }\n\n    let product = call(",
-    )
-}
 
 /// Phases 1–4 replies for `a`.
 fn analysis_replies(a: &Analysis) -> Vec<String> {

@@ -113,6 +113,9 @@ pub(crate) fn check_store_holds_no_key(store: &Path, key: &StoreKey) -> Result<(
             signing key, so the store would contain the signing key"
                 .to_owned()
         }
+        Err(arc_build::StoreError::ParentTraversal { .. }) => {
+            "the path has a `..` component, which is not allowed".to_owned()
+        }
         Err(e) => format!(
             "cannot check that it does not hold the signing key: {}",
             safe(&e)

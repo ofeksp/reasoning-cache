@@ -382,7 +382,19 @@ pub(crate) fn env_full(
     embedder: Arc<dyn Embedder>,
     existing: &[Existing],
 ) -> Env {
-    let exec = Arc::new(Executor::new(host).unwrap());
+    let none: Arc<dyn arc_host::Primitives> = Arc::new(arc_host::NoPrimitives);
+    env_primitives(host, registry_host, embedder, existing, none)
+}
+
+/// [`env_full`] whose executor dispatches with `primitives`.
+pub(crate) fn env_primitives(
+    host: &HostConfig,
+    registry_host: &HostConfig,
+    embedder: Arc<dyn Embedder>,
+    existing: &[Existing],
+    primitives: Arc<dyn arc_host::Primitives>,
+) -> Env {
+    let exec = Arc::new(Executor::with_primitives(host, primitives).unwrap());
     let existing = existing
         .iter()
         .map(|(desc, source, inputs, outputs)| {
@@ -653,4 +665,21 @@ fn patched_replaces_the_one_target() {
 pub(crate) fn scratch_key() -> crate::StoreKey {
     let dir = private_tempdir().keep();
     crate::StoreKey::at(&dir.join("store.key")).unwrap()
+}
+
+/// The entry function, calling `lm` once whenever the morning amount is not 24 (the default
+/// Phase 3 value) and narrating its reply, so a test picks the runs that make a primitive call
+/// by its Phase 3 value and T's extracted value.
+pub(crate) fn root_lm_rs() -> String {
+    let source = patched(
+        ENTRY_RS,
+        "use arc_guest::{Error, Outputs, Value, call, load, narrate, store};",
+        "use arc_guest::{Error, Outputs, Value, call, host, load, narrate, store};",
+    );
+    patched(
+        &source,
+        "    let product = call(",
+        "    if morning != 24.0 {\n        let said = host::lm(\"say yes\");\n        \
+         narrate(&format!(\"lm said {said:?}\"))?;\n    }\n\n    let product = call(",
+    )
 }

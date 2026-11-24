@@ -1190,4 +1190,65 @@ async fn reuse_holds_at_the_judge_case_cap() {
     assert_eq!(o.j.len(), 0);
 }
 
+/// A `lm` primitive that answers with each of its replies in turn (round 2).
+#[derive(Debug)]
+struct InTurn(std::sync::Mutex<Vec<&'static str>>);
+
+impl arc_host::Primitives for InTurn {
+    fn lm(&self, _prompt: &str) -> Result<String, arc_host::PrimitiveError> {
+        Ok(self.0.lock().unwrap().remove(0).to_owned())
+    }
+    fn extract(&self, text: &str, d: &str) -> Result<String, arc_host::PrimitiveError> {
+        arc_host::NoPrimitives.extract(text, d)
+    }
+    fn smart_convert_fallback(
+        &self,
+        value: &Value,
+        target: &str,
+    ) -> Result<String, arc_host::PrimitiveError> {
+        arc_host::NoPrimitives.smart_convert_fallback(value, target)
+    }
+    fn invoke_tool(&self, name: &str, args: &Value) -> Result<String, arc_host::PrimitiveError> {
+        arc_host::NoPrimitives.invoke_tool(name, args)
+    }
+}
+
+/// G (D56, round 2 spec minor / Codex 6): through `validate_root`, a Stage 2 round with the
+/// same values and outputs as Stage 1 but different narration (the primitive answers
+/// differently) is judged, and J's fail fails the round.
+#[tokio::test]
+async fn a_narration_only_difference_is_judged_in_stage2() {
+    let host = HostConfig::default();
+    let embedder: Arc<dyn Embedder> = Arc::new(FakeEmbedder::new(256).unwrap());
+    let root = crate::test_support::root_lm_rs();
+    let said: Arc<dyn arc_host::Primitives> =
+        Arc::new(InTurn(std::sync::Mutex::new(vec!["yes", "no"])));
+    let env = crate::test_support::env_primitives(
+        &host,
+        &host,
+        embedder,
+        &[
+            (MULTIPLY_DESC, MULTIPLY_RS, &[], &[]),
+            (ADD_DESC, ADD_RS, &[], &[]),
+            (ROOT_DESC, &root, &[], &[]),
+        ],
+        said,
+    );
+    let mut case = Case::default();
+    case.analysis.parameters.parameters[0].value = json!(26);
+    let t = extracted(26, 0.5);
+    let o = validate_case(&case, &[&t], &[PASS, &fail(&["no"])], cfg(1, 0), &env).await;
+    let f = failed(o.result);
+    assert_eq!(f.stage, RootStage::Extraction { round: 0 });
+    assert!(
+        matches!(f.reason, RootFailReason::JudgeFailed { .. }),
+        "{f:?}"
+    );
+    assert_eq!(o.j.len(), 2);
+    let (stage1, stage2) = (judged(&o.j[0]), judged(&o.j[1]));
+    assert_eq!(stage1["inputs"], stage2["inputs"]);
+    assert_eq!(stage1["outputs"], stage2["outputs"]);
+    assert_ne!(stage1["narration"], stage2["narration"]);
+}
+
 mod pure_tests;

@@ -193,6 +193,11 @@ fn slots_only_template_rules() {
         ("{{1}}", "〈答えは三つ。〉次の文です。", true),
         ("{{1}}", "She said “stop.” Then she left.", true),
         ("{{1}}", "She said “stop.”", false),
+        // Initial quotes close a sentence too in some languages (Pi; round 2).
+        ("{{1}}", "„Hallo.“ Er ging.", true),
+        ("{{1}}", "„Hallo.“", false),
+        ("{{1}}", "»Hallo.« Er ging.", true),
+        ("{{1}}", "«Bonjour.» Il part.", true),
         // An abbreviation followed by a space counts as a sentence end (accepted).
         ("{{1}}", "Mr. Lee buys 3 apples", true),
         // One sentence: no end followed by more text.
@@ -1039,6 +1044,11 @@ fn exponents_and_large_integers_in_value_independence() {
             "cap at 90071992547409.93e2",
         ),
         (json!(1000), "cap at 10000e-1"),
+        // Zero however written (round 2).
+        (json!(0), "start at 0e-5"),
+        (json!(0), "start at 0.0e-3"),
+        (json!(0), "start at 0.000"),
+        (json!(0), "start at 0e999"),
     ] {
         assert_eq!(found(value.clone(), desc).len(), 1, "{value} in {desc:?}");
     }

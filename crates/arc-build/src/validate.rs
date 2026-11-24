@@ -195,7 +195,8 @@ const WIDE_ENDS: [char; 3] = ['\u{3002}', '\u{FF01}', '\u{FF1F}'];
 
 /// The documented heuristic for "more than one sentence" (D57 f): a sentence end followed by
 /// more non-whitespace text. A sentence end is a run of `.`, `!`, `?` and the [`WIDE_ENDS`],
-/// with any closing brackets or quotes after it (Unicode close punctuation Pe, final quotes Pf,
+/// with any closing brackets or quotes after it (Unicode close punctuation Pe, final and
+/// initial quotes Pf and Pi, since a language may close with either, e.g. German `„…“` or `»…«`,
 /// and the ASCII `"` and `'`); an ASCII end needs whitespace after that, a
 /// run holding a full-width end does not. So `3.5`, `$2.50`, a trailing `e.g.` and a single
 /// question are one sentence; `Mr. Lee buys 3 apples` is two (a false rejection, accepted:
@@ -207,7 +208,9 @@ pub(crate) fn several_sentences(input: &str) -> bool {
         matches!(c, '"' | '\'')
             || matches!(
                 category,
-                GeneralCategory::ClosePunctuation | GeneralCategory::FinalPunctuation
+                GeneralCategory::ClosePunctuation
+                    | GeneralCategory::FinalPunctuation
+                    | GeneralCategory::InitialPunctuation
             )
     };
     let mut rest = input;
@@ -669,20 +672,19 @@ fn exact_integer(num: &str) -> Option<i128> {
     let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
     let mut digits = format!("{int}{frac}");
     let mut exp = exp.checked_sub(i64::try_from(frac.len()).ok()?)?;
+    if digits.bytes().all(|b| b == b'0') {
+        return Some(0); // Zero, whatever its fraction or exponent (`0e-5`, `0.0e999`).
+    }
     while exp < 0 {
         digits.strip_suffix('0')?;
         digits.pop();
         exp += 1;
     }
-    let mut value = if digits.is_empty() {
-        0
-    } else {
-        digits.parse::<i128>().ok()?
-    };
-    for _ in 0..exp.min(40) {
+    let mut value = digits.parse::<i128>().ok()?;
+    for _ in 0..exp {
         value = value.checked_mul(10)?;
     }
-    (exp <= 40 || value == 0).then_some(value)
+    Some(value)
 }
 
 /// Whether `needle` occurs in `hay` as a standalone token: not inside a word, and not as the

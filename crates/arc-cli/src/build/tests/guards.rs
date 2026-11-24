@@ -325,6 +325,9 @@ fn c1_a_store_that_cannot_be_checked_is_refused() {
     std::fs::write(&file, "x").unwrap();
     let e = checked_in(&file.join("store"), &key_dir).unwrap_err();
     assert!(e.contains("cannot check"), "{e}");
+    // A `..` component (normally refused earlier by `check_store_path`) says so.
+    let e = checked_in(&key_dir.join("new/.."), &key_dir).unwrap_err();
+    assert!(e.contains("`..` component, which is not allowed"), "{e}");
     // The key's directory removed after the key was read: its parent is still refused
     // (where the OS still resolves `..` of the removed directory) or the walk fails; either
     // way a refusal.

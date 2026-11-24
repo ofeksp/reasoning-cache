@@ -371,6 +371,14 @@ pub struct CacheStore {
     max_manifest_bytes: u64,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests only: runs in [`CacheStore::save`] between the path check and the open, to swap
+    /// the path (D58 c).
+    pub(crate) static BEFORE_OPEN: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        std::cell::RefCell::new(None);
+}
+
 /// An opened, checked directory: its handle and its path (for messages and path-based writes).
 pub(crate) struct Dir {
     pub(crate) fd: File,
@@ -419,6 +427,8 @@ impl CacheStore {
         executor: &Executor,
     ) -> Result<(), StoreError> {
         self.key.check_store_dir(&self.dir)?;
+        #[cfg(test)]
+        BEFORE_OPEN.with(|hook| hook.borrow().as_ref().map(|f| f()));
         let dir = open_dir(&self.dir, true)?;
         self.key.check_open_store(&dir.fd, &dir.path)?;
         let max = max_component_bytes(executor);

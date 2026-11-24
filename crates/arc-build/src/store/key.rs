@@ -3,18 +3,21 @@
 use std::fs::{self, File};
 use std::io::Read as _;
 use std::os::unix::fs::DirBuilderExt as _;
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use hmac::{Hmac, KeyInit as _, Mac as _};
-use rustix::fs::{Mode, OFlags};
+use rustix::fs::AtFlags;
 use sha2::Sha256;
 
 use super::{FileProblem, StoreError, io_at, open_dir, open_in, parse_digest, private_temp};
 
-/// Most directories walked up from the key's directory to the root (D58 c).
-const MAX_DEPTH: usize = 4096;
+/// Most directories walked up from the key's directory to the root (D58 c); `../` this many
+/// times stays under every platform's path length limit.
+const MAX_DEPTH: usize = 256;
+
+/// A directory's identity: device and inode, as `stat` gives them.
+type Id = (rustix::fs::Dev, u64);
 
 /// The key file's name in its directory.
 const KEY_FILE: &str = "store.key";
@@ -78,10 +81,10 @@ impl StoreKey {
             let path = store.to_owned();
             return Err(StoreError::ParentTraversal { path });
         }
-        match fs::metadata(store) {
-            Ok(meta) => self.check_store_id((meta.dev(), meta.ino()), store),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(io_at(store)(e)),
+        match rustix::fs::stat(store) {
+            Ok(st) => self.check_store_id((st.st_dev, st.st_ino), store),
+            Err(rustix::io::Errno::NOENT) => Ok(()),
+            Err(e) => Err(io_at(store)(e.into())),
         }
     }
 
@@ -89,36 +92,43 @@ impl StoreKey {
     /// at `path`), so a path swapped after the first check still fails closed before anything
     /// is written in it.
     pub(crate) fn check_open_store(&self, store: &File, path: &Path) -> Result<(), StoreError> {
-        let meta = store.metadata().map_err(io_at(path))?;
-        self.check_store_id((meta.dev(), meta.ino()), path)
+        let st = rustix::fs::fstat(store).map_err(|e| io_at(path)(e.into()))?;
+        self.check_store_id((st.st_dev, st.st_ino), path)
     }
 
     /// Walks from the key's directory, as opened (so a rename or replacement of its path does
-    /// not matter), up through `..` to the root, refusing `store` (device, inode) if it is any
-    /// of them. Bounded by [`MAX_DEPTH`]; deeper is a refusal.
-    fn check_store_id(&self, store: (u64, u64), path: &Path) -> Result<(), StoreError> {
-        let io = |e: rustix::io::Errno| io_at(&self.dir)(e.into());
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-        let mut dir =
-            File::from(rustix::fs::openat(&*self.handle, ".", flags, Mode::empty()).map_err(io)?);
-        for _ in 0..MAX_DEPTH {
-            let meta = dir.metadata().map_err(io_at(&self.dir))?;
-            let id = (meta.dev(), meta.ino());
+    /// not matter), up through `..`, `../..`, … to the root, refusing `store` (device, inode) if
+    /// it is any of them. Each step is a `stat` relative to the open handle, which needs only
+    /// search permission on the ancestors, not read (a `0711` home works). Bounded by
+    /// [`MAX_DEPTH`]; deeper is a refusal, as is a failing step, which names the ancestor it could not search.
+    fn check_store_id(&self, store: Id, path: &Path) -> Result<(), StoreError> {
+        let mut rel = PathBuf::from(".");
+        let mut below = None;
+        for depth in 0..MAX_DEPTH {
+            // A step fails searching the last directory it went through: name that one.
+            let at = (self.dir.ancestors().nth(depth.saturating_sub(1)))
+                .map_or_else(|| self.dir.join(&rel), Path::to_owned);
+            let st = rustix::fs::statat(&*self.handle, &rel, AtFlags::empty())
+                .map_err(|e| io_at(&at)(e.into()))?;
+            let id = (st.st_dev, st.st_ino);
+            if below == Some(id) {
+                return Ok(()); // The root: its `..` is itself.
+            }
             if id == store {
                 return Err(StoreError::HoldsKey {
                     store: path.to_owned(),
                     key_dir: self.dir.clone(),
                 });
             }
-            let parent =
-                File::from(rustix::fs::openat(&dir, "..", flags, Mode::empty()).map_err(io)?);
-            let up = parent.metadata().map_err(io_at(&self.dir))?;
-            if (up.dev(), up.ino()) == id {
-                return Ok(());
-            }
-            dir = parent;
+            below = Some(id);
+            rel = if depth == 0 {
+                PathBuf::from("..")
+            } else {
+                rel.join("..")
+            };
         }
-        Err(io_at(&self.dir)(std::io::ErrorKind::InvalidData.into()))
+        let deep = format!("the key directory is more than {MAX_DEPTH} levels below the root");
+        Err(io_at(&self.dir)(std::io::Error::other(deep)))
     }
 
     /// The key at `path` instead of the user's (tests only: this crate's, and other crates'
