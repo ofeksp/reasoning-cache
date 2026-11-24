@@ -34,6 +34,9 @@ pub(super) struct TextTokenizer {
     start: Vec<i64>,
     end: Vec<i64>,
     pad: i64,
+    /// One more than the largest token id the tokenizer can produce (model vocabulary, added
+    /// tokens, template and pad ids); the embedding table must have at least this many rows.
+    id_bound: usize,
     /// Maximum tokens per text, specials included.
     max_tokens: usize,
 }
@@ -46,6 +49,8 @@ impl TextTokenizer {
         let (start, end) = template(value.get("post_processor").unwrap_or(&Value::Null))
             .map_err(EmbedError::backend)?;
         let pad = pad_id(&value).map_err(EmbedError::backend)?;
+        let id_bound = id_bound(&value, start.iter().chain(&end).chain([&pad]))
+            .map_err(EmbedError::backend)?;
         if max_tokens <= start.len() + end.len() {
             return Err(EmbedError::backend(format!(
                 "max_tokens {max_tokens} leaves no room for text"
@@ -60,8 +65,14 @@ impl TextTokenizer {
             start,
             end,
             pad,
+            id_bound,
             max_tokens,
         })
+    }
+
+    /// One more than the largest token id this tokenizer can produce.
+    pub(super) fn id_bound(&self) -> usize {
+        self.id_bound
     }
 
     /// [`TextTokenizer::encode`] then [`TextTokenizer::pad`] (tests only).
@@ -194,6 +205,46 @@ fn template_processing(post: &Value) -> Result<(Vec<i64>, Vec<i64>), String> {
     }
 }
 
+/// One more than the largest id in the model vocabulary (a `{piece: id}` map, or a list whose
+/// index is the id), the added tokens and `extra` (template and pad ids). Negative ids are an
+/// error.
+fn id_bound<'a>(tokenizer: &Value, extra: impl Iterator<Item = &'a i64>) -> Result<usize, String> {
+    let bad = || "tokenizer has a negative or oversized token id".to_owned();
+    let mut bound = match tokenizer.pointer("/model/vocab") {
+        Some(Value::Object(map)) => {
+            let mut max = 0_usize;
+            for id in map.values() {
+                let id = id
+                    .as_u64()
+                    .and_then(|i| usize::try_from(i).ok())
+                    .ok_or_else(bad)?;
+                max = max.max(id.saturating_add(1));
+            }
+            max
+        }
+        Some(Value::Array(list)) => list.len(),
+        _ => return Err("tokenizer.json has no model vocabulary".to_owned()),
+    };
+    for token in tokenizer
+        .get("added_tokens")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let id = token
+            .get("id")
+            .and_then(Value::as_u64)
+            .and_then(|i| usize::try_from(i).ok())
+            .ok_or_else(bad)?;
+        bound = bound.max(id.saturating_add(1));
+    }
+    for &id in extra {
+        let id = usize::try_from(id).map_err(|_| bad())?;
+        bound = bound.max(id.saturating_add(1));
+    }
+    Ok(bound)
+}
+
 /// The pad id: `padding.pad_id` if set, else the added token `<pad>`.
 fn pad_id(tokenizer: &Value) -> Result<i64, String> {
     if let Some(id) = tokenizer.pointer("/padding/pad_id").and_then(Value::as_i64) {
@@ -207,4 +258,28 @@ fn pad_id(tokenizer: &Value) -> Result<i64, String> {
         .find(|t| t.get("content").and_then(Value::as_str) == Some("<pad>"))
         .and_then(|t| t.get("id").and_then(Value::as_i64))
         .ok_or_else(|| "tokenizer has no pad token (padding.pad_id or <pad>)".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both vocabulary shapes: a `{piece: id}` map (BPE) and a `[[piece, score], ...]` list
+    /// (Unigram, where the index is the id); added tokens and template ids raise the bound.
+    #[test]
+    fn id_bound_reads_map_and_list_vocabularies() {
+        let none: [i64; 0] = [];
+        let map = serde_json::json!({"model": {"vocab": {"a": 0, "b": 7}}});
+        assert_eq!(id_bound(&map, none.iter()), Ok(8));
+        let list = serde_json::json!({"model": {"vocab": [["a", 0.0], ["b", -1.0], ["c", -2.0]]}});
+        assert_eq!(id_bound(&list, none.iter()), Ok(3));
+        let added = serde_json::json!({"model": {"vocab": [["a", 0.0]]},
+                                       "added_tokens": [{"id": 9, "content": "<x>"}]});
+        assert_eq!(id_bound(&added, none.iter()), Ok(10));
+        assert_eq!(id_bound(&list, [11_i64].iter()), Ok(12));
+        assert!(id_bound(&list, [-1_i64].iter()).is_err());
+        assert!(id_bound(&serde_json::json!({"model": {}}), none.iter()).is_err());
+        let negative = serde_json::json!({"model": {"vocab": {"a": -3}}});
+        assert!(id_bound(&negative, none.iter()).is_err());
+    }
 }

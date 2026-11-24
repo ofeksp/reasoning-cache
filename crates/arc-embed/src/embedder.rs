@@ -42,7 +42,7 @@ pub enum EmbedError {
         /// The number of outputs actually returned.
         got: usize,
     },
-    /// The embedding backend (e.g. the ONNX runtime, M2) failed.
+    /// The embedding backend (e.g. the candle forward pass) failed.
     ///
     /// The display message is fixed; the cause is kept as the error [`source`].
     /// Implementors must not put input text (which may be user data) into the source
@@ -51,12 +51,69 @@ pub enum EmbedError {
     /// [`source`]: std::error::Error::source
     #[error("embedding backend error")]
     Backend(#[source] Box<dyn std::error::Error + Send + Sync + 'static>),
-    /// The requested backend is disabled: in every build, the ONNX
-    /// `GemmaEmbedder` refuses to load until the candle backend replaces it (D33, D49).
-    #[error(
-        "the ONNX embedding backend is disabled (D49) until the candle backend (D33) replaces it"
-    )]
-    BackendDisabled,
+    /// A file of a model directory was refused before anything in it was parsed (D3 notes,
+    /// D33 notes, D59): not pinned, not matching its pin, missing, not a regular file, too
+    /// large, or an entry that does not belong in the directory.
+    #[error("model file {file:?}: {problem}")]
+    ModelFile {
+        /// The file (or directory entry) name inside the model directory.
+        file: String,
+        /// What is wrong with it.
+        problem: ModelFileProblem,
+    },
+    /// A verified model file describes something the backend does not implement (an
+    /// architecture value, tensor name, shape or dtype it does not support), D59.
+    #[error("model file {file:?} is not supported: {reason}")]
+    UnsupportedModel {
+        /// The file inside the model directory.
+        file: String,
+        /// What is not supported.
+        reason: String,
+    },
+}
+
+/// Why a model-directory file was refused ([`EmbedError::ModelFile`]).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ModelFileProblem {
+    /// The configuration pins no SHA-256 for a file the backend reads.
+    #[error("no pinned SHA-256")]
+    MissingPin,
+    /// The file's SHA-256 is not the pinned one.
+    #[error("checksum mismatch: expected {expected}, got {got}")]
+    DigestMismatch {
+        /// The pinned digest.
+        expected: String,
+        /// The digest of the bytes read.
+        got: String,
+    },
+    /// A regular file in the directory that is not pinned (`*.part` files are ignored).
+    #[error("unpinned file: pin it or remove it")]
+    Unpinned,
+    /// A subdirectory, symlink, FIFO, socket or device in the directory under a name the
+    /// backend does not read.
+    #[error("unexpected directory entry (not a regular file)")]
+    UnexpectedEntry,
+    /// The file does not exist.
+    #[error("missing")]
+    Missing,
+    /// The file is a symlink (model files are opened with `O_NOFOLLOW`).
+    #[error("is a symlink")]
+    Symlink,
+    /// The file is not a regular file (FIFO, directory, device), seen through the open handle.
+    #[error("not a regular file")]
+    NotRegular,
+    /// The file is larger than the cap.
+    #[error("{size} bytes exceeds the cap of {max} bytes")]
+    TooLarge {
+        /// The size seen (declared length, or the bytes read up to the cap + 1).
+        size: u64,
+        /// The cap.
+        max: u64,
+    },
+    /// Opening, inspecting or reading the file failed.
+    #[error("cannot read: {0}")]
+    Io(String),
 }
 
 impl EmbedError {
@@ -368,11 +425,11 @@ mod tests {
     #[test]
     fn backend_error_keeps_source_with_fixed_message() {
         use std::error::Error as _;
-        let err = EmbedError::backend("onnx session failed: 3 inputs");
+        let err = EmbedError::backend("forward pass failed: 3 inputs");
         assert_eq!(err.to_string(), "embedding backend error");
         assert_eq!(
             err.source().unwrap().to_string(),
-            "onnx session failed: 3 inputs"
+            "forward pass failed: 3 inputs"
         );
 
         let wrapped = EmbedError::Backend(Box::new(std::io::Error::other("model missing")));

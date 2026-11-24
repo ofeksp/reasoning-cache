@@ -77,7 +77,7 @@ ideas through with you, and the manager builds them.
 
 ## Layout
 - `crates/arc-core`: Context layers, description registries (data only; primitives run in `arc-host`, D25)
-- `crates/arc-embed`: embedder trait + fake, vector index, EmbeddingGemma (ONNX loader disabled per D49; `candle` + v1 per D33)
+- `crates/arc-embed`: embedder trait + fake, vector index, EmbeddingGemma v1 on `candle` (feature `gemma`, D33, D59; the ONNX backend is removed)
 - `crates/arc-llm`: roles S/B/T/G/J, Anthropic client, record/replay
 - `crates/arc-host`: cache execution host (wasmtime components, import allowlist, primitives, guest build)
 - `crates/arc-build`: construction pipeline B (§2.2.1 phases, Phase 5 loop, root validation, signed cache store)

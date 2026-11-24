@@ -3,29 +3,29 @@
 //! The paper uses EmbeddingGemma (768-dim) with a FAISS flat index on CPU.
 //! This crate hosts the [`Embedder`] trait and unit-length [`Embedding`] type
 //! (§2.1, §3.4; Decision D10), a deterministic [`FakeEmbedder`] for tests, the
-//! [`FlatIndex`] exact cosine index (§3.4; D10), and, behind the `onnx` cargo feature,
-//! `GemmaEmbedder`: EmbeddingGemma 2 running in-process via ONNX Runtime (D3, D21).
-//! That backend is **disabled** (D49): `GemmaEmbedder::from_dir` always fails with
-//! [`EmbedError::BackendDisabled`] until the candle backend (D33) replaces it.
+//! [`FlatIndex`] exact cosine index (§3.4; D10), and, behind the `gemma` cargo feature,
+//! `GemmaEmbedder`: EmbeddingGemma v1 (`google/embeddinggemma-300m`) running in-process on
+//! the CPU with candle (D33, D59), from pinned and verified model files.
 
 mod capped;
 mod embedder;
 mod fake;
-#[cfg(feature = "onnx")]
+#[cfg(feature = "gemma")]
 mod gemma;
 mod index;
 
 pub use capped::{OverCap, read_capped};
-pub use embedder::{EmbedError, Embedder, Embedding};
+pub use embedder::{EmbedError, Embedder, Embedding, ModelFileProblem};
 pub use fake::FakeEmbedder;
-#[cfg(feature = "onnx")]
+#[cfg(feature = "gemma")]
 pub use gemma::{
-    EmbedPurpose, GemmaConfig, GemmaEmbedder, MATRYOSHKA_DIMS, MODEL_DATA_FILE, MODEL_FILE,
-    Pooling, TOKENIZER_FILE,
+    CHECKSUM_FILE_MAX_BYTES, CONFIG_FILE, DENSE1_CONFIG_FILE, DENSE1_WEIGHTS_FILE,
+    DENSE2_CONFIG_FILE, DENSE2_WEIGHTS_FILE, EmbedPurpose, GemmaConfig, GemmaEmbedder,
+    MATRYOSHKA_DIMS, MODEL_FILES, POOLING_FILE, TOKENIZER_FILE, WEIGHTS_FILE,
 };
 pub use index::{FlatIndex, Hit};
 
-/// Full output dimension of EmbeddingGemma 2. It supports Matryoshka
+/// Full output dimension of EmbeddingGemma (v1, §3.4). It supports Matryoshka
 /// truncation to 512/256/128 as well.
 pub const EMBEDDING_DIM: usize = 768;
 
