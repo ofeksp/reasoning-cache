@@ -26,10 +26,10 @@ away. The manager owns this file. Leads add questions through the manager, not d
 ## Open
 | # | Question | Blocks | Since | Status |
 |---|---|---|---|---|
-| Q1 | Accept the Gemma terms on Hugging Face for `google/embeddinggemma-300m` and put a read token in `.env` (D33). | M5 embedding slice (weights download, ~1.2 GB, also needs your OK) | 2026-11-20 | waiting on user |
+| Q1 | Accept the Gemma terms on Hugging Face for `google/embeddinggemma-300m` and put a read token in `.env` (D33). | M5 embedding slice (weights download, ~1.2 GB, also needs your OK) | 2026-11-20 | answered 2026-11-24 (design review): the user accepts the terms and adds `HF_TOKEN` to `.env`; the ~1.2 GB download is approved |
 | Q2 | Did you set a $200/month spend limit in the Anthropic Console as a backstop to the budget guard? | nothing (recommended backstop) | 2026-11-20 | answered 2026-11-22: no Console limit; auto-reload off, so the $20 prepaid balance caps spend. Revisit (set ≤ $200/month) when the included $200 arrives |
 | Q3 | Claude API credits expected ~2026-11-27. If still missing when M4 is done, buy a small amount? | M5 live MVP run | 2026-11-20 | answered 2026-11-22: user bought $20, key in `.env`; included $200 about 2026-11-27 |
-| Q6 | Live spike when the credits arrive: run S and B's analysis phases 1–4 plus J once on the seed problem (no generated code is executed, so the Q5 container is not needed), about $2–5 under the budget guard, and record the replies as replay fixtures. Today every B/J prompt and parser is tested only against hand-written fakes. The manager asks again with the exact figure before running. | nothing blocks; de-risks M5 (real model output) | 2026-11-22 | deferred by the user (2026-11-22): no live runs until M4 is finished and the post-M4 design review is done; do not ask before then |
+| Q6 | Live spike when the credits arrive: run S and B's analysis phases 1–4 plus J once on the seed problem (no generated code is executed, so the Q5 container is not needed), about $2–5 under the budget guard, and record the replies as replay fixtures. Today every B/J prompt and parser is tested only against hand-written fakes. The manager asks again with the exact figure before running. | nothing blocks; de-risks M5 (real model output) | 2026-11-22 | timing decided 2026-11-24 (design review): after the `live-lite` slice and before the IS1–IS4/`serve()` specs are frozen; the manager still asks with the exact figure before running |
 
 ## Decided provisionally (user to confirm)
 | # | Decision | Why | How to undo | Date |

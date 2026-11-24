@@ -117,6 +117,18 @@ mod tests {
         assert!(!format!("{env:?}").contains('0'), "{env:?}");
     }
 
+    /// M4/16 B3: a non-UTF-8 `ARC_ALLOW_HOST_BUILD` is an error for every build (D53's rule,
+    /// checked before the command runs, so for replayed builds too), never read as unset.
+    #[test]
+    fn a_non_utf8_host_build_opt_in_is_an_error() {
+        let env = Env::from_vars([pair(b"ARC_ALLOW_HOST_BUILD", b"1\xff")]);
+        assert_eq!(
+            env.check().unwrap_err(),
+            "environment variable(s) not valid UTF-8: ARC_ALLOW_HOST_BUILD (fix or unset them)"
+        );
+        assert_eq!(env.get("ARC_ALLOW_HOST_BUILD"), None);
+    }
+
     #[test]
     fn utf8_values_and_other_variables_pass() {
         let env = Env::from_vars([pair(b"ARC_X", b"y"), pair(b"LANG", b"\xff")]);

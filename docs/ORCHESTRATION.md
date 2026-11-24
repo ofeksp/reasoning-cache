@@ -328,16 +328,18 @@ After the milestone's last slice merges:
    security area, plus the cross-vendor `scripts/codex-review milestone M<n>` (Codex CLI,
    `gpt-6.2-astra`; user, 2026-11-22) run at the same commit. Codex findings are candidates: a
    Claude reviewer or the manager confirms each against the code before it counts. Blockers and
-   majors become a fix slice before the milestone closes; minors go into the report, which names
-   the Codex model and commit. The review also goes through `docs/PLAN.md`, Follow-ups: security
+   majors become a fix slice before the milestone closes; minors stay in the review triage, and
+   the report names only those that change a decision for the user. The review also goes through `docs/PLAN.md`, Follow-ups: security
    or money items, and items the next milestone builds on, become a fix slice before the next
    milestone starts; the rest stay, tagged with the milestone that will touch that code.
 2. **Report.** Write `docs/milestones/M<n>.md` from `docs/milestones/TEMPLATE.md` and commit the
    draft. Run `scripts/codex-review attention M<n> docs/milestones/M<n>.md <sha>` on it; the
-   manager checks each item and puts the ones that hold (at most 5, zero is fine) in the report's
-   Attention section (trial from M4). Publish it as a private Artifact page (keep the same file
-   path, so it updates in place), and put the link in the PLAN row and `manager.md`. The demo
-   section shows real command output (tests or the CLI on replayed fixtures), not a description.
+   manager checks each item and fixes the text for the ones that hold (zero is fine; there is no
+   separate Attention section since 2026-11-24). The report is for the owner: decisions, data
+   flow, bets, money and the next milestone's spec questions (shape agreed with the user on
+   2026-11-24, see the template). Publish it as a private Artifact page (keep the same file path,
+   so it updates in place), and put the link in the PLAN row and `manager.md`. The "Try it" part
+   shows real command output (tests or the CLI on replayed fixtures), not a description.
 3. **Tell the user** in one short message: the link and the alignment questions. Then start the
    next milestone. Wait only if an alignment question is a must-wait item, or the user asked to
    be consulted first. Answers (in chat or as comments on the page) go into the repo.

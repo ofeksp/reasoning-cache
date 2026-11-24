@@ -38,6 +38,51 @@ fixtures for $0. The M2 budget guard enforces it.
 | M6 | Evaluation | Per-sample → master cache merge (§3.4, needed for >1 seed); grown set; SAcc, CAcc, fidelity, Build×/Savings× report; then perturbations (G + 2-judge committees, unanimity) | todo |
 | M7 | Stretch | Compilation mode; T fine-tuning; Batch API for eval (50% off) | todo |
 
+**M5 spec decisions (user, 2026-11-24, from the M4 report's spec questions).** Binding inputs for
+the M5 slice specs; each lead records the one it implements as a D-row.
+- **MVP pass:** besides the 2–3 variants that must hit with the right answer and the unrelated
+  question that must miss, 1–2 **near-miss** questions (look like the seed, need different
+  reasoning) must fall back to S.
+- **IS1 threshold:** calibrated on a small hand-written dev set (~10 questions: hits, misses, near
+  misses) with the real embedder; every match score is logged. No guessed default for the MVP.
+- **`serve()` when unsure:** any failed or uncertain step (no match, extraction fails its checks,
+  cache error, failed answer check) falls back to S. An unchecked cache answer is never served.
+- **Container build environment:** a standard image definition (Containerfile), run through a
+  Docker-compatible CLI (`docker` or `podman`, auto-detected). Linux runs it natively (and CI);
+  macOS uses colima (free, Lima-based, stops when idle) or Docker Desktop. Chosen for easy setup on
+  new machines over bare Lima + nerdctl.
+- **Judges:** two J members per check, both must pass (`judge_committee_size = 2`, unanimity, D38),
+  with D56's verdict reuse.
+- **`live-lite` gate:** added to M5 as a slice: a few real, cheap model calls (cents) that check
+  real replies still fit the formats, run before any bigger paid run. Each run still needs the
+  user's go (spend rule unchanged).
+- **Hooks for a later deterministic mode** (`docs/ideas.md` I4): IS1 logs the top two scores and
+  their margin, not only hit or miss; every Phase 3 parameter carries an explicit type (number,
+  money, percent, …) next to its valid range; misses and fallbacks to S are logged for offline
+  review. Nothing changes the cache at run time.
+
+**Post-M4 design review (user, 2026-11-24).**
+- **M5 order:** after the M4 cleanup, three parallel tracks in different crates: the container,
+  the real embedder, and in `arc-llm` first **schema-enforced replies** then `live-lite`. Then the
+  Q6 spike, then IS1–IS4 + `serve()`, then the dev-set calibration and `e2e_mvp`.
+- **Schema-enforced replies (user, 2026-11-24, from `docs/proposals/2026-11-24-agentic-roles.md`):**
+  an M5 slice before `live-lite`, so the paid runs test the format we keep. The wire types gain
+  `output_config.format` (and strict tools if needed); T, J and B phases 1–4 get schema-valid
+  replies, and a reply that does not match is an error, not a free-text re-ask. Amends D37 (and
+  D38b, D39a, D44e where they reuse it). The spec first checks which configured models support
+  it (Haiku too, for `live-lite`). No agent loop in this slice.
+- **B as a multi-turn agent:** decided after the M5 live run, with its fresh-request cost and
+  success as the baseline. Nothing of it is built before M6.
+- **Q6 spike timing:** after `live-lite` has checked the plumbing, and before the IS1–IS4 /
+  `serve()` specs are frozen. The container, embedder and `live-lite` specs may be written now.
+  The manager asks again with the exact figure before running it.
+- **`live-lite` shape:** all roles on Haiku (role model override), hard cap about $0.25 per run
+  under the budget guard and D43. It runs only when the user asks in the session (same rule as
+  `gate live`); no standing approval.
+- **Cache sharing (D45):** not a goal before M7. Keep the per-user key; revisit after M6 if wanted.
+- **Q1:** the user accepts the Gemma terms and adds `HF_TOKEN` to `.env`; the ~1.2 GB download is
+  approved, so the embedder slice tests with the real weights.
+
 Dependencies: M1 → M3 → M4 → M5 → M6. M2 runs in parallel with M1 (different crates).
 
 **Quality track (user, 2026-11-23):** a whole-repo review for simplicity, reuse, design and
@@ -55,6 +100,7 @@ them. A sixth open row mid-milestone triggers a cleanup slice.
 | Pre-push gate can be dodged: prek hands the hook only the first pushed ref, skips files missing from the working tree, and the hook's `files` filter skips non-Rust pushes, so a multi-ref push or a non-Rust change pushes without `gate test` (`merge-pr`'s `gate full` on the exact head still covers merges). | Slice tooling/03 (PR #113) security + Codex 2 | Pre-existing, not introduced by #113 | A tooling slice on hook robustness |
 | `git-env-isolation.test.sh` checks only `GATE_SCRIPT_FAILED_DIR` stays unused; nothing tests that each script test that starts an inner gate/`gate-pr`/`merge-pr` clears the other `GATE_*`/`MERGE_PR_*`/`PRE_COMMIT_*`/cargo target variables itself (the pool strips them centrally, which is tested). Patch in reviewer-tests' #113 comment 7103998762. | Slice tooling/03 (PR #113) reviewer-tests minor | Minor; central stripping already covers gate runs | Next tooling slice |
 | Five capped readers (`arc_embed::read_capped` plus `arc-llm`'s replay loader copy) could share one function via a std-only leaf crate; today arc-llm keeps its own copy to avoid a new crate edge. | Slice quality/07 (PR #126) lead | Needs a new crate (layering decision) | Next cross-crate cleanup, if a leaf crate is wanted for other reasons |
-| A replay miss still tells the user to re-record with `ARC_RECORD=1`, which is wrong for the CLI's committed fixtures (regenerated by the ignored generator test in `crates/arc-cli/src/build/tests/fixtures.rs`). | Slice quality/05b (PR #130) lead | Production message text, out of a tests-only slice | Next arc-llm or arc-cli slice |
 | `opt_profile` policy test misses a profile key written as a URL-form package ID spec (`"path+file:///…#0.1.0"`), which Cargo applies to the member; the old AWK checker had the same gap. | Slice quality/06 (PR #124) reviewer-tests round-2 minor | Pre-existing | Next tooling slice touching repo policy tests |
 | Script-test phase is near its 150 s budget (136 s on #113's final head, 148-189 s under load); `clean-targets.test.sh` alone is ~110 s. Split it if the phase drifts back over. | Slice tooling/03 (PR #113) A3 | Target met on the final head | Next tooling slice, if A3 drifts |
+| `CacheStore` does not refuse a store that holds the signing-key directory itself, and arc-build exposes no key-directory accessor, so arc-cli derives the path again (D58 c). | Slice M4/16 (PR #135) lead, C2 library part | arc-build is M4/15's crate | M4/15b, else the next arc-build slice |
+| Control-character escaping is duplicated: arc-llm's ledger notice has its own copy of arc-build's `display_safe` logic. | Slice M4/16 (PR #135) reviewer-rust m2 | arc-build is M4/15's crate | M4/15b, else the next arc-build slice |
