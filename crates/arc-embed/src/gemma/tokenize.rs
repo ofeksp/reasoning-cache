@@ -259,3 +259,27 @@ fn pad_id(tokenizer: &Value) -> Result<i64, String> {
         .and_then(|t| t.get("id").and_then(Value::as_i64))
         .ok_or_else(|| "tokenizer has no pad token (padding.pad_id or <pad>)".to_owned())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both vocabulary shapes: a `{piece: id}` map (BPE) and a `[[piece, score], ...]` list
+    /// (Unigram, where the index is the id); added tokens and template ids raise the bound.
+    #[test]
+    fn id_bound_reads_map_and_list_vocabularies() {
+        let none: [i64; 0] = [];
+        let map = serde_json::json!({"model": {"vocab": {"a": 0, "b": 7}}});
+        assert_eq!(id_bound(&map, none.iter()), Ok(8));
+        let list = serde_json::json!({"model": {"vocab": [["a", 0.0], ["b", -1.0], ["c", -2.0]]}});
+        assert_eq!(id_bound(&list, none.iter()), Ok(3));
+        let added = serde_json::json!({"model": {"vocab": [["a", 0.0]]},
+                                       "added_tokens": [{"id": 9, "content": "<x>"}]});
+        assert_eq!(id_bound(&added, none.iter()), Ok(10));
+        assert_eq!(id_bound(&list, [11_i64].iter()), Ok(12));
+        assert!(id_bound(&list, [-1_i64].iter()).is_err());
+        assert!(id_bound(&serde_json::json!({"model": {}}), none.iter()).is_err());
+        let negative = serde_json::json!({"model": {"vocab": {"a": -3}}});
+        assert!(id_bound(&negative, none.iter()).is_err());
+    }
+}

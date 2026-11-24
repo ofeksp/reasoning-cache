@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use candle_core::{D, DType, Device, Module, Tensor};
+use candle_core::{DType, Device, Module, Tensor};
 use candle_nn::Linear;
 use serde_json::Value;
 
@@ -38,6 +38,9 @@ pub(super) struct Arch {
     pub(super) heads: usize,
     pub(super) kv_heads: usize,
     pub(super) head_dim: usize,
+    /// `heads × head_dim` and `kv_heads × head_dim`, checked for overflow.
+    pub(super) q_width: usize,
+    pub(super) kv_width: usize,
     pub(super) intermediate: usize,
     pub(super) vocab: usize,
     pub(super) max_positions: usize,
@@ -163,16 +166,27 @@ impl Arch {
         }
         let sliding_window = positive(&v, file, "sliding_window")?;
         let query_pre_attn_scalar = finite_positive(&v, file, "query_pre_attn_scalar")?;
+        let eps = finite_positive(&v, file, "rms_norm_eps")?;
+        // The norm runs in f32: an eps that rounds to 0 there would divide by zero on a zero row.
+        #[allow(clippy::cast_possible_truncation)] // checked right here
+        if !((eps as f32) > 0.0 && eps < 1.0) {
+            return Err(unsupported(file, "`rms_norm_eps` must be in (0, 1) in f32"));
+        }
+        let too_large = || unsupported(file, "attention width overflows");
+        let q_width = heads.checked_mul(head_dim).ok_or_else(too_large)?;
+        let kv_width = kv_heads.checked_mul(head_dim).ok_or_else(too_large)?;
         Ok(Self {
             hidden: positive(&v, file, "hidden_size")?,
             layers,
             heads,
             kv_heads,
             head_dim,
+            q_width,
+            kv_width,
             intermediate: positive(&v, file, "intermediate_size")?,
             vocab: positive(&v, file, "vocab_size")?,
             max_positions: positive(&v, file, "max_position_embeddings")?,
-            eps: finite_positive(&v, file, "rms_norm_eps")?,
+            eps,
             // transformers 5.22.2 `Gemma3TextConfig.__post_init__`: with bidirectional
             // attention, `sliding_window = sliding_window // 2 + 1` (exclusive bound), and
             // `_bidirectional_window_overlay` lets a query see keys with
@@ -305,11 +319,11 @@ impl RmsNorm {
         })
     }
 
+    /// `x` must be contiguous (`candle_nn::ops::rms_norm`, which computes
+    /// `x / sqrt(mean(x²) + eps) * scale` in one pass, accumulating in f32).
+    #[allow(clippy::cast_possible_truncation)] // eps checked to stay positive in f32 at load
     fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
-        let inv = (x.sqr()?.mean_keepdim(D::Minus1)? + self.eps)?
-            .sqrt()?
-            .recip()?;
-        x.broadcast_mul(&inv)?.broadcast_mul(&self.scale)
+        candle_nn::ops::rms_norm(x, &self.scale, self.eps as f32)
     }
 }
 
@@ -323,14 +337,20 @@ struct Rope {
 
 impl Rope {
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)] // small exact ints; f32 like the reference
-    fn new(base: f64, head_dim: usize, max_positions: usize) -> Result<Self, EmbedError> {
+    /// Tables for positions `0..rows` (the effective `max_tokens`, already capped).
+    fn new(base: f64, head_dim: usize, rows: usize) -> Result<Self, EmbedError> {
         let half = head_dim / 2;
+        let len = rows
+            .checked_mul(half)
+            .filter(|&n| n <= isize::MAX as usize / 4)
+            .ok_or_else(|| unsupported(super::CONFIG_FILE, "RoPE table size overflows"))?;
+        let max_positions = rows;
         let base = base as f32;
         let inv: Vec<f32> = (0..half)
             .map(|i| 1.0 / base.powf((2 * i) as f32 / head_dim as f32))
             .collect();
-        let mut cos = Vec::with_capacity(max_positions * half);
-        let mut sin = Vec::with_capacity(max_positions * half);
+        let mut cos = Vec::with_capacity(len);
+        let mut sin = Vec::with_capacity(len);
         for p in 0..max_positions {
             for f in &inv {
                 let angle = p as f32 * f;
@@ -388,7 +408,6 @@ pub(super) struct Model {
 
 /// The verified bytes of the model files a [`Model`] is built from.
 pub(super) struct ModelBytes<'a> {
-    pub(super) config: &'a [u8],
     pub(super) weights: &'a [u8],
     pub(super) pooling: &'a [u8],
     pub(super) dense1_config: &'a [u8],
@@ -398,21 +417,37 @@ pub(super) struct ModelBytes<'a> {
 }
 
 impl Model {
-    /// Builds the network from verified bytes; every config value and tensor is checked.
+    /// Builds the network from verified bytes and the already parsed `arch` (from the same
+    /// `config.json` bytes); every config value and tensor is checked. Position tables are built
+    /// for `max_tokens` positions only (the effective limit, at most `arch.max_positions`).
     #[allow(clippy::many_single_char_names)] // h, w, b, … mirror the tensor names
-    pub(super) fn load(b: &ModelBytes<'_>) -> Result<Self, EmbedError> {
+    pub(super) fn load(
+        b: &ModelBytes<'_>,
+        arch: Arch,
+        max_tokens: usize,
+    ) -> Result<Self, EmbedError> {
         use super::{
-            CONFIG_FILE, DENSE1_CONFIG_FILE, DENSE1_WEIGHTS_FILE, DENSE2_CONFIG_FILE,
-            DENSE2_WEIGHTS_FILE, POOLING_FILE, WEIGHTS_FILE,
+            DENSE1_CONFIG_FILE, DENSE1_WEIGHTS_FILE, DENSE2_CONFIG_FILE, DENSE2_WEIGHTS_FILE,
+            POOLING_FILE, WEIGHTS_FILE,
         };
-        let arch = Arch::from_config(b.config, CONFIG_FILE)?;
+        if max_tokens == 0 || max_tokens > arch.max_positions {
+            return Err(EmbedError::backend(
+                "max_tokens must be between 1 and the model's maximum",
+            ));
+        }
         check_pooling(b.pooling, POOLING_FILE, arch.hidden)?;
         let d1 = dense_shape(b.dense1_config, DENSE1_CONFIG_FILE)?;
         let d2 = dense_shape(b.dense2_config, DENSE2_CONFIG_FILE)?;
-        if d1.0 != arch.hidden || d2.0 != d1.1 {
+        if d1.0 != arch.hidden {
+            return Err(unsupported(
+                DENSE1_CONFIG_FILE,
+                "`in_features` differs from the encoder's hidden size",
+            ));
+        }
+        if d2.0 != d1.1 {
             return Err(unsupported(
                 DENSE2_CONFIG_FILE,
-                "Dense layer widths do not chain from the encoder's hidden size",
+                "`in_features` differs from the first Dense layer's `out_features`",
             ));
         }
 
@@ -429,10 +464,10 @@ impl Model {
             let mut lin = |name: &str, out: usize, inp: usize| {
                 w.take(&p(name), &[out, inp]).map(|t| Linear::new(t, None))
             };
-            let q = lin("self_attn.q_proj", arch.heads * hd, h)?;
-            let k = lin("self_attn.k_proj", arch.kv_heads * hd, h)?;
-            let v = lin("self_attn.v_proj", arch.kv_heads * hd, h)?;
-            let o = lin("self_attn.o_proj", h, arch.heads * hd)?;
+            let q = lin("self_attn.q_proj", arch.q_width, h)?;
+            let k = lin("self_attn.k_proj", arch.kv_width, h)?;
+            let v = lin("self_attn.v_proj", arch.kv_width, h)?;
+            let o = lin("self_attn.o_proj", h, arch.q_width)?;
             let gate = lin("mlp.gate_proj", arch.intermediate, h)?;
             let up = lin("mlp.up_proj", arch.intermediate, h)?;
             let down = lin("mlp.down_proj", h, arch.intermediate)?;
@@ -472,8 +507,8 @@ impl Model {
         #[allow(clippy::cast_precision_loss)] // hidden sizes are small
         let embed_scale = f64::from((h as f32).sqrt());
         Ok(Self {
-            rope_global: Rope::new(arch.rope_global, hd, arch.max_positions)?,
-            rope_local: Rope::new(arch.rope_local, hd, arch.max_positions)?,
+            rope_global: Rope::new(arch.rope_global, hd, max_tokens)?,
+            rope_local: Rope::new(arch.rope_local, hd, max_tokens)?,
             embed,
             embed_scale,
             layers,
@@ -493,36 +528,40 @@ impl Model {
         self.out_dim
     }
 
-    /// Additive attention masks `[batch, 1, seq, seq]` for global and sliding layers: a key is
-    /// visible if it is a real token (`mask` 1) and, on a sliding layer, within the window.
-    fn masks(
-        &self,
-        mask: &[u8],
-        batch: usize,
-        seq: usize,
-    ) -> candle_core::Result<(Tensor, Tensor)> {
-        let mut global = vec![0.0_f32; batch * seq * seq];
-        let mut local = vec![0.0_f32; batch * seq * seq];
-        for b in 0..batch {
-            for q in 0..seq {
-                for k in 0..seq {
-                    let at = (b * seq + q) * seq + k;
-                    if mask[b * seq + k] == 0 {
-                        global[at] = MASKED;
-                        local[at] = MASKED;
-                    } else if q.abs_diff(k) >= self.arch.window {
-                        local[at] = MASKED;
-                    }
+    /// Additive key-padding mask of each row, `[batch, 1, 1, seq]`: 0 for a real token,
+    /// [`MASKED`] for padding.
+    fn padding_mask(mask: &[u8], batch: usize, seq: usize) -> candle_core::Result<Tensor> {
+        let v: Vec<f32> = mask
+            .iter()
+            .map(|&m| if m == 0 { MASKED } else { 0.0 })
+            .collect();
+        Tensor::from_vec(v, (batch, 1, 1, seq), &Device::Cpu)
+    }
+
+    /// Additive sliding-window mask `[1, 1, seq, seq]`: [`MASKED`] where
+    /// `abs(q - k) >= window`, or `None` when the whole sequence fits the window.
+    fn window_mask(&self, seq: usize) -> candle_core::Result<Option<Tensor>> {
+        if seq <= self.arch.window {
+            return Ok(None);
+        }
+        let mut v = vec![0.0_f32; seq * seq];
+        for q in 0..seq {
+            for k in 0..seq {
+                if q.abs_diff(k) >= self.arch.window {
+                    v[q * seq + k] = MASKED;
                 }
             }
         }
-        let t = |v| Tensor::from_vec(v, (batch, 1, seq, seq), &Device::Cpu);
-        Ok((t(global)?, t(local)?))
+        Tensor::from_vec(v, (1, 1, seq, seq), &Device::Cpu).map(Some)
     }
 
     /// The encoder's hidden states `[batch, seq, hidden]` for right-padded `ids`
     /// (`[batch, seq]`, row-major) with `mask` 1 for real tokens. With `trace`, also every
     /// intermediate state: the scaled embeddings, each layer's output, then the final norm.
+    ///
+    /// Attention runs one batch row at a time, so its scratch is about
+    /// `(3 × heads + 1) × seq² × 4` bytes whatever the batch size (see
+    /// [`super::GemmaConfig::max_batch_tokens`]).
     pub(super) fn encode(
         &self,
         ids: &[u32],
@@ -538,19 +577,24 @@ impl Model {
             .index_select(&ids_t, 0)?
             .reshape((batch, seq, a.hidden))?
             .affine(self.embed_scale, 0.0)?;
-        let (global, local) = self.masks(mask, batch, seq)?;
+        let padding = Self::padding_mask(mask, batch, seq)?;
+        let window = if a.sliding.iter().any(|&s| s) {
+            self.window_mask(seq)?
+        } else {
+            None
+        };
         if let Some(t) = trace.as_deref_mut() {
             t.push(x.clone());
         }
         for layer in &self.layers {
-            let (rope, attn_mask) = if layer.sliding {
-                (&self.rope_local, &local)
+            let (rope, window) = if layer.sliding {
+                (&self.rope_local, window.as_ref())
             } else {
-                (&self.rope_global, &global)
+                (&self.rope_global, None)
             };
             let residual = x.clone();
             let hx = layer.input_norm.forward(&x)?;
-            let attn = self.attention(layer, &hx, rope, attn_mask, batch, seq)?;
+            let attn = self.attention(layer, &hx, rope, &padding, window, batch, seq)?;
             x = (layer.post_attn_norm.forward(&attn)? + residual)?;
             let residual = x.clone();
             let hx = layer.pre_ff_norm.forward(&x)?;
@@ -569,24 +613,34 @@ impl Model {
         Ok(out)
     }
 
-    #[allow(clippy::many_single_char_names)] // q, k, v, o as in the paper's attention
+    /// Self-attention of one layer. Scores and softmax are computed one batch row at a time,
+    /// which bounds the quadratic scratch to one row's `heads × seq × seq` (spec Bounds).
+    #[allow(clippy::many_single_char_names, clippy::too_many_arguments)] // q, k, v, o
     fn attention(
         &self,
         layer: &Layer,
         x: &Tensor,
         rope: &Rope,
-        mask: &Tensor,
+        padding: &Tensor,
+        window: Option<&Tensor>,
         batch: usize,
         seq: usize,
     ) -> candle_core::Result<Tensor> {
         let a = &self.arch;
-        let split =
-            |t: Tensor, heads: usize| t.reshape((batch, seq, heads, a.head_dim))?.transpose(1, 2);
-        let q = split(layer.q.forward(x)?, a.heads)?;
-        let k = split(layer.k.forward(x)?, a.kv_heads)?;
-        let v = split(layer.v.forward(x)?, a.kv_heads)?;
-        let q = rope.apply(&layer.q_norm.forward(&q)?)?;
-        let k = rope.apply(&layer.k_norm.forward(&k)?)?;
+        // q_norm/k_norm on `[batch, seq, heads, head_dim]` (contiguous), then heads first.
+        let heads_first = |t: Tensor, heads: usize, norm: Option<&RmsNorm>| {
+            let t = t.reshape((batch, seq, heads, a.head_dim))?;
+            let t = match norm {
+                Some(n) => n.forward(&t)?,
+                None => t,
+            };
+            t.transpose(1, 2)
+        };
+        let q = heads_first(layer.q.forward(x)?, a.heads, Some(&layer.q_norm))?;
+        let k = heads_first(layer.k.forward(x)?, a.kv_heads, Some(&layer.k_norm))?;
+        let v = heads_first(layer.v.forward(x)?, a.kv_heads, None)?;
+        let q = rope.apply(&q)?;
+        let k = rope.apply(&k)?;
         let groups = a.heads / a.kv_heads;
         let repeat = |t: Tensor| -> candle_core::Result<Tensor> {
             if groups == 1 {
@@ -598,14 +652,26 @@ impl Model {
                 .reshape((batch, a.heads, seq, a.head_dim))
         };
         let (k, v) = (repeat(k)?, repeat(v.contiguous()?)?);
-        let scores = (q.contiguous()?.matmul(&k.t()?.contiguous()?)? * a.query_scale)?
-            .broadcast_add(mask)?;
-        let probs = candle_nn::ops::softmax_last_dim(&scores)?;
-        let out = probs.matmul(&v)?;
-        layer.o.forward(
-            &out.transpose(1, 2)?
-                .reshape((batch, seq, a.heads * a.head_dim))?,
-        )
+        let kt = k.t()?.contiguous()?;
+        let mut rows = Vec::with_capacity(batch);
+        for b in 0..batch {
+            let mut scores = q
+                .narrow(0, b, 1)?
+                .contiguous()?
+                .matmul(&kt.narrow(0, b, 1)?)?
+                .affine(a.query_scale, 0.0)?
+                .broadcast_add(&padding.narrow(0, b, 1)?)?;
+            if let Some(w) = window {
+                scores = scores.broadcast_add(w)?;
+            }
+            let probs = candle_nn::ops::softmax_last_dim(&scores)?;
+            drop(scores);
+            rows.push(probs.matmul(&v.narrow(0, b, 1)?)?);
+        }
+        let out = Tensor::cat(&rows, 0)?;
+        layer
+            .o
+            .forward(&out.transpose(1, 2)?.reshape((batch, seq, a.q_width))?)
     }
 
     /// Mean of the hidden states over the real tokens of each row (prompt included), then the

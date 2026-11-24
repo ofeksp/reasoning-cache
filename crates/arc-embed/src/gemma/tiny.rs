@@ -56,7 +56,7 @@ pub(super) struct Spec {
     pub(super) layer_types: Vec<&'static str>,
     pub(super) rope_global: f64,
     pub(super) rope_local: f64,
-    pub(super) query_pre_attn_scalar: f64,
+    pub(super) query_pre_attn_scalar: u32,
     pub(super) eps: f64,
     pub(super) dense: [(usize, usize); 2],
 }
@@ -75,7 +75,7 @@ impl Default for Spec {
             layer_types: vec!["sliding_attention", "full_attention", "sliding_attention"],
             rope_global: 1000.0,
             rope_local: 10.0,
-            query_pre_attn_scalar: 3.0,
+            query_pre_attn_scalar: 3,
             eps: 1e-6,
             dense: [(8, 16), (16, 768)],
         }
@@ -360,7 +360,7 @@ pub(super) fn reference(s: &Spec, ids: &[u32]) -> (Vec<Vec<f64>>, Vec<f64>) {
             })
             .collect();
         let group = s.heads / s.kv_heads;
-        let scale = 1.0 / s.query_pre_attn_scalar.sqrt();
+        let scale = 1.0 / f64::from(s.query_pre_attn_scalar).sqrt();
         let mut attn: Vec<Vec<f64>> = vec![Vec::with_capacity(s.heads * hd); n];
         for (i, out) in attn.iter_mut().enumerate() {
             #[allow(clippy::needless_range_loop)] // head also picks its kv head
@@ -432,4 +432,20 @@ pub(super) fn reference(s: &Spec, ids: &[u32]) -> (Vec<Vec<f64>>, Vec<f64>) {
     let d1 = matvec(get(&dense_weights(s, 0), "linear.weight"), &pooled);
     let d2 = matvec(get(&dense_weights(s, 1), "linear.weight"), &d1);
     (hidden, d2)
+}
+
+/// Writes the tiny model, plus a `pins.sha256` for it, into `$ARC_TINY_OUT` for
+/// `scripts/embedding-reference/make_fixture.py --tiny` (which makes `tiny-reference.json`).
+#[test]
+#[ignore = "writes the tiny model for make_fixture.py --tiny; needs ARC_TINY_OUT"]
+fn write_tiny_model() {
+    use std::fmt::Write as _;
+    let out = std::path::PathBuf::from(std::env::var_os("ARC_TINY_OUT").unwrap());
+    std::fs::create_dir_all(&out).unwrap();
+    let mut pins = String::new();
+    for (name, bytes) in &files(&Spec::default()) {
+        std::fs::write(out.join(name), bytes).unwrap();
+        writeln!(pins, "{}  {name}", sha256_hex(bytes)).unwrap();
+    }
+    std::fs::write(out.join("pins.sha256"), pins).unwrap();
 }

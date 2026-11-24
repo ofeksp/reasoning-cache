@@ -129,7 +129,9 @@ fn real_batching_and_padding_do_not_change_results() {
     assert_eq!(e.embed(&texts).unwrap(), batched);
 }
 
-/// The committed reference fixture (A17).
+/// The committed reference fixture (A17), made by `scripts/embedding-reference/make_fixture.py`
+/// from the verified files in `models/` with literal special tokens kept as plain text (D21), so
+/// ids and vectors are comparable for every text.
 struct Fixture {
     meta: Value,
     tensors: HashMap<String, Tensor>,
@@ -137,9 +139,22 @@ struct Fixture {
 
 fn fixture() -> Fixture {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/embeddinggemma");
-    let meta = serde_json::from_slice(&std::fs::read(dir.join("reference.json")).unwrap()).unwrap();
-    let bytes = std::fs::read(dir.join("reference.tensors")).unwrap();
-    let tensors = candle_core::safetensors::load_buffer(&bytes, &Device::Cpu).unwrap();
+    let meta: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("reference.json")).unwrap()).unwrap();
+    assert_eq!(
+        meta["encode_special_tokens"], true,
+        "the reference must follow D21"
+    );
+    let mut tensors = HashMap::new();
+    for (name, parts) in meta["parts"].as_object().unwrap() {
+        let mut chunks = Vec::new();
+        for k in 0..parts.as_u64().unwrap() {
+            let bytes = std::fs::read(dir.join(format!("reference-{name}.{k}.tensors"))).unwrap();
+            let mut map = candle_core::safetensors::load_buffer(&bytes, &Device::Cpu).unwrap();
+            chunks.push(map.remove(name).unwrap());
+        }
+        tensors.insert(name.clone(), Tensor::cat(&chunks, 0).unwrap());
+    }
     Fixture { meta, tensors }
 }
 
@@ -167,17 +182,57 @@ impl Fixture {
     fn rows(&self, name: &str) -> Vec<Vec<f32>> {
         self.tensors[name].to_vec2().unwrap()
     }
+
+    fn index(&self, key: &str) -> usize {
+        usize::try_from(self.meta[key].as_u64().unwrap()).unwrap()
+    }
 }
 
-/// A17: token ids equal the reference except for the D21 literal-special-token texts.
+/// Largest absolute difference of two equally shaped matrices; NaN or infinity anywhere fails.
+fn max_abs_diff(what: &str, got: &[Vec<f32>], want: &[Vec<f32>]) -> f32 {
+    assert_eq!(got.len(), want.len(), "{what}: rows");
+    let mut worst = 0.0_f32;
+    for (g, w) in got.iter().zip(want) {
+        assert_eq!(g.len(), w.len(), "{what}: columns");
+        for (a, b) in g.iter().zip(w) {
+            let d = (a - b).abs();
+            assert!(d.is_finite(), "{what}: non-finite ({a} vs {b})");
+            worst = worst.max(d);
+        }
+    }
+    worst
+}
+
+/// The texts with literal special-token strings, listed here (D21), and the ids that must not
+/// appear inside them.
+const LITERAL_SPECIAL: [&str; 10] = [
+    "<bos>",
+    "<eos>",
+    "a <eos> b",
+    "<bos> hello <eos>",
+    "<pad><pad>",
+    "The tag <eos> ends a sequence.",
+    "<start_of_turn>user",
+    "x<bos>y",
+    "<eos><eos><eos>",
+    "Use <bos> and <eos> literally.",
+];
+
+/// A17: token ids equal the reference's for every text; the reference was made with literal
+/// special tokens as plain text, and inside those texts no control id appears (D21).
 #[test]
 #[ignore = "needs the real weights: run scripts/fetch-model.sh first"]
 fn real_fixture_token_ids() {
     let f = fixture();
     let e = real();
     assert_eq!(f.meta["prompt"].as_str().unwrap(), e.config().query_prefix);
-    let (mut same, mut special_diff) = (0, 0);
-    for (text, want, literal) in f.texts() {
+    let texts = f.texts();
+    assert!(texts.len() >= 190, "{} texts", texts.len());
+    let listed: Vec<&str> = texts.iter().filter(|t| t.2).map(|t| t.0).collect();
+    assert_eq!(listed, LITERAL_SPECIAL);
+    // <pad> 0, <eos> 1, <bos> 2, <start_of_turn> 105 in the v1 vocabulary.
+    let control = [0_i64, 1, 2, 105];
+    for (text, want, literal) in &texts {
         let got = prepare(
             e.config(),
             &e.loaded.tokenizer,
@@ -187,74 +242,88 @@ fn real_fixture_token_ids() {
         .unwrap()
         .unwrap()
         .remove(0);
-        if literal {
-            special_diff += usize::from(got != want);
-        } else {
-            assert_eq!(got, want, "{text:?}");
-            same += 1;
+        assert_eq!(&got, want, "{text:?}");
+        if *literal {
+            let inner = &got[1..got.len() - 1];
+            assert!(
+                inner.iter().all(|id| !control.contains(id)),
+                "{text:?}: control id inside {inner:?}"
+            );
         }
     }
-    println!("ids equal for {same} texts; {special_diff} literal-special texts differ (D21)");
+    println!("ids equal for all {} texts", texts.len());
 }
 
-/// A17: per-layer max abs diff, final cosine, Matryoshka, top-1 neighbours.
+/// A17: per-layer max abs diff (short texts, every state; one text longer than the 257-token
+/// window, layer 0), final cosine, Matryoshka and top-1 neighbours over every text.
 #[test]
 #[ignore = "needs the real weights: run scripts/fetch-model.sh first"]
 fn real_fixture_vectors_and_layers() {
     let f = fixture();
     let e = real();
-    let texts: Vec<&str> = f.texts().iter().map(|t| t.0).collect();
-    let ids: Vec<Vec<i64>> = f.texts().into_iter().map(|t| t.1).collect();
-
-    // Per-layer states, one text at a time, on the reference's own ids.
-    for i in f.meta["traced"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|i| usize::try_from(i.as_u64().unwrap()).unwrap())
-    {
-        let row: Vec<u32> = ids[i].iter().map(|&x| u32::try_from(x).unwrap()).collect();
+    let texts = f.texts();
+    let state = |row: &[i64]| {
+        let row: Vec<u32> = row.iter().map(|&x| u32::try_from(x).unwrap()).collect();
         let mask = vec![1_u8; row.len()];
         let mut trace = Vec::new();
         e.loaded
             .model
             .encode(&row, &mask, 1, row.len(), Some(&mut trace))
             .unwrap();
-        let want = f.tensors[&format!("hidden_{i}")].to_vec3::<f32>().unwrap();
-        assert_eq!(trace.len(), want.len());
+        trace
+    };
+
+    for i in f.meta["traced"].as_array().unwrap() {
+        let i = usize::try_from(i.as_u64().unwrap()).unwrap();
+        let trace = state(&texts[i].1);
+        let want = f.tensors[&format!("trace_{i}")].to_vec3::<f32>().unwrap();
+        assert_eq!(trace.len(), want.len(), "text {i}: states");
         for (layer, (got, want)) in trace.iter().zip(&want).enumerate() {
             let got = got.squeeze(0).unwrap().to_vec2::<f32>().unwrap();
-            let diff = got
-                .iter()
-                .flatten()
-                .zip(want.iter().flatten())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0_f32, f32::max);
+            let diff = max_abs_diff(&format!("text {i} state {layer}"), &got, want);
             println!("text {i} state {layer}: max abs diff {diff:.2e}");
             assert!(diff <= 1e-4, "text {i} state {layer}: {diff}");
         }
     }
+    let long = f.index("long_traced");
+    assert!(
+        texts[long].1.len() > 257,
+        "the long trace must cross the window"
+    );
+    let got = state(&texts[long].1)[1]
+        .squeeze(0)
+        .unwrap()
+        .to_vec2::<f32>()
+        .unwrap();
+    let diff = max_abs_diff("long text layer 0", &got, &f.rows("long_layer0"));
+    println!(
+        "long text ({} tokens) layer 0: max abs diff {diff:.2e}",
+        texts[long].1.len()
+    );
+    assert!(diff <= 1e-4, "long text layer 0: {diff}");
 
     let start = Instant::now();
+    let strs: Vec<&str> = texts.iter().map(|t| t.0).collect();
     let mut got = Vec::new();
-    for chunk in texts.chunks(16) {
+    for chunk in strs.chunks(16) {
         got.extend(e.embed(chunk).unwrap());
     }
-    println!("{} texts embedded in {:.2?}", texts.len(), start.elapsed());
-    let want = f.rows("vectors");
-    let mut worst = 1.0_f32;
-    for (g, w) in got.iter().zip(&want) {
-        let w = Embedding::new(w.clone()).unwrap();
-        worst = worst.min(cos(g, &w));
-    }
+    println!("{} texts embedded in {:.2?}", strs.len(), start.elapsed());
+    let want: Vec<Embedding> = f
+        .rows("vectors")
+        .into_iter()
+        .map(|w| Embedding::new(w).unwrap())
+        .collect();
+    assert_eq!(got.len(), strs.len());
+    assert_eq!(want.len(), strs.len());
+    let worst = got
+        .iter()
+        .zip(&want)
+        .map(|(g, w)| cos(g, w))
+        .fold(1.0_f32, f32::min);
     println!("final cosine: worst {worst:.6}");
     assert!(worst >= 0.9999, "{worst}");
 
-    // Top-1 neighbour agreement over the fixture.
-    let want_e: Vec<Embedding> = want
-        .iter()
-        .map(|w| Embedding::new(w.clone()).unwrap())
-        .collect();
     let top1 = |set: &[Embedding], i: usize| {
         (0..set.len())
             .filter(|&j| j != i)
@@ -262,19 +331,21 @@ fn real_fixture_vectors_and_layers() {
             .unwrap()
     };
     let agree = (0..got.len())
-        .filter(|&i| top1(&got, i) == top1(&want_e, i))
+        .filter(|&i| top1(&got, i) == top1(&want, i))
         .count();
     println!("top-1 neighbour agreement: {agree}/{}", got.len());
     assert_eq!(agree, got.len());
 
-    // Matryoshka against the reference's truncated-then-normalised vectors.
     for dim in [512, 256, 128] {
         let config = e.config().clone().with_dim(dim).unwrap();
         let small = GemmaEmbedder::from_dir(model_dir(), config).unwrap();
         let want = f.rows(&format!("matryoshka_{dim}"));
+        assert_eq!(want.len(), strs.len());
         let mut worst = 1.0_f32;
-        for (chunk, wchunk) in texts.chunks(16).zip(want.chunks(16)) {
-            for (g, w) in small.embed(chunk).unwrap().iter().zip(wchunk) {
+        for (chunk, wchunk) in strs.chunks(16).zip(want.chunks(16)) {
+            let out = small.embed(chunk).unwrap();
+            assert_eq!(out.len(), wchunk.len());
+            for (g, w) in out.iter().zip(wchunk) {
                 worst = worst.min(cos(g, &Embedding::new(w.clone()).unwrap()));
             }
         }

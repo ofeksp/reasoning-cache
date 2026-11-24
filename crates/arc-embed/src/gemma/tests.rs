@@ -350,8 +350,8 @@ fn file_checks_come_before_parsing() {
 fn checksum_file_is_capped() {
     let tmp = temp_dir();
     let sums = tmp.path().join("model.sha256");
-    let line = format!("{ABC_SHA256}  {TOKENIZER_FILE}\n");
-    let mut text = String::from("# comment\n");
+    let line = format!("# {ABC_SHA256}  {TOKENIZER_FILE}\n");
+    let mut text = format!("{ABC_SHA256}  {TOKENIZER_FILE}\n");
     while u64::try_from(text.len() + line.len()).unwrap() <= CHECKSUM_FILE_MAX_BYTES {
         text.push_str(&line);
     }
@@ -455,6 +455,12 @@ fn checksum_file_parses_and_rejects_bad_lines() {
         format!("{ABC_SHA256}  2_Dense/model.safetensors\n"),
         format!("{ABC_SHA256}  ..\\x\n"),
         format!("{ABC_SHA256}\n"),
+        // The same file pinned twice (even to the same digest) is refused.
+        format!("{ABC_SHA256}  {WEIGHTS_FILE}\n{ABC_SHA256}  {WEIGHTS_FILE}\n"),
+        format!(
+            "{ABC_SHA256}  {WEIGHTS_FILE}\n{}  *{WEIGHTS_FILE}\n",
+            "0".repeat(64)
+        ),
     ] {
         std::fs::write(&sums, &bad).unwrap();
         assert!(
@@ -520,13 +526,19 @@ type JsonEdit = (&'static str, Box<dyn Fn(&mut serde_json::Value)>);
 #[allow(clippy::too_many_lines)] // one table of cases per config file
 fn unsupported_configs_are_refused_at_load() {
     let spec = Spec::default();
-    let config_cases: Vec<JsonEdit> = vec![
+    // (case, file that must be named, substring of the reason, edit)
+    #[allow(clippy::type_complexity)] // a table of named edits
+    let config_cases: Vec<(&str, &str, &str, Box<dyn Fn(&mut serde_json::Value)>)> = vec![
         (
             "causal",
+            CONFIG_FILE,
+            "use_bidirectional_attention",
             Box::new(|v| v["use_bidirectional_attention"] = json!(false)),
         ),
         (
             "no bidirectional flag",
+            CONFIG_FILE,
+            "use_bidirectional_attention",
             Box::new(|v| {
                 v.as_object_mut()
                     .unwrap()
@@ -535,55 +547,165 @@ fn unsupported_configs_are_refused_at_load() {
         ),
         (
             "model type",
+            CONFIG_FILE,
+            "model_type",
             Box::new(|v| v["model_type"] = json!("gemma2")),
         ),
         (
             "activation",
+            CONFIG_FILE,
+            "hidden_activation",
             Box::new(|v| v["hidden_activation"] = json!("gelu")),
         ),
-        ("bias", Box::new(|v| v["attention_bias"] = json!(true))),
+        (
+            "bias",
+            CONFIG_FILE,
+            "attention_bias",
+            Box::new(|v| v["attention_bias"] = json!(true)),
+        ),
         (
             "softcap",
+            CONFIG_FILE,
+            "attn_logit_softcapping",
             Box::new(|v| v["attn_logit_softcapping"] = json!(50.0)),
         ),
         (
             "rope scaling",
+            CONFIG_FILE,
+            "rope_scaling",
             Box::new(|v| v["rope_scaling"] = json!({"rope_type": "linear", "factor": 8.0})),
         ),
         (
             "rope parameters",
+            CONFIG_FILE,
+            "rope_parameters",
             Box::new(|v| v["rope_parameters"] = json!({})),
         ),
         (
+            "layer type",
+            CONFIG_FILE,
             "layer type",
             Box::new(|v| v["layer_types"][1] = json!("chunked_attention")),
         ),
         (
             "layer count",
+            CONFIG_FILE,
+            "layer_types",
             Box::new(|v| v["num_hidden_layers"] = json!(2)),
         ),
         (
             "missing window",
+            CONFIG_FILE,
+            "sliding_window",
             Box::new(|v| {
                 v.as_object_mut().unwrap().remove("sliding_window");
             }),
         ),
         (
+            "zero window",
+            CONFIG_FILE,
+            "sliding_window",
+            Box::new(|v| v["sliding_window"] = json!(0)),
+        ),
+        (
+            "negative window",
+            CONFIG_FILE,
+            "sliding_window",
+            Box::new(|v| v["sliding_window"] = json!(-4)),
+        ),
+        (
             "kv heads",
+            CONFIG_FILE,
+            "num_key_value_heads",
             Box::new(|v| v["num_key_value_heads"] = json!(3)),
         ),
-        ("odd head dim", Box::new(|v| v["head_dim"] = json!(3))),
-        ("vocab vs table", Box::new(|v| v["vocab_size"] = json!(17))),
-        ("hidden vs table", Box::new(|v| v["hidden_size"] = json!(6))),
+        (
+            "odd head dim",
+            CONFIG_FILE,
+            "head_dim",
+            Box::new(|v| v["head_dim"] = json!(3)),
+        ),
+        (
+            "zero eps",
+            CONFIG_FILE,
+            "rms_norm_eps",
+            Box::new(|v| v["rms_norm_eps"] = json!(0.0)),
+        ),
+        (
+            "negative eps",
+            CONFIG_FILE,
+            "rms_norm_eps",
+            Box::new(|v| v["rms_norm_eps"] = json!(-1e-6)),
+        ),
+        (
+            "eps zero in f32",
+            CONFIG_FILE,
+            "rms_norm_eps",
+            Box::new(|v| v["rms_norm_eps"] = json!(1e-50)),
+        ),
+        (
+            "eps one",
+            CONFIG_FILE,
+            "rms_norm_eps",
+            Box::new(|v| v["rms_norm_eps"] = json!(1.0)),
+        ),
+        (
+            "zero query scalar",
+            CONFIG_FILE,
+            "query_pre_attn_scalar",
+            Box::new(|v| v["query_pre_attn_scalar"] = json!(0)),
+        ),
+        (
+            "negative query scalar",
+            CONFIG_FILE,
+            "query_pre_attn_scalar",
+            Box::new(|v| v["query_pre_attn_scalar"] = json!(-1.0)),
+        ),
+        (
+            "zero rope base",
+            CONFIG_FILE,
+            "rope_theta",
+            Box::new(|v| v["rope_theta"] = json!(0.0)),
+        ),
+        (
+            "width overflow",
+            CONFIG_FILE,
+            "overflows",
+            Box::new(|v| {
+                v["num_attention_heads"] = json!(1_u64 << 40);
+                v["num_key_value_heads"] = json!(1_u64 << 40);
+                v["head_dim"] = json!(1_u64 << 40);
+            }),
+        ),
+        (
+            "query width overflow only",
+            CONFIG_FILE,
+            "overflows",
+            Box::new(|v| {
+                v["num_attention_heads"] = json!(1_u64 << 40);
+                v["num_key_value_heads"] = json!(1);
+                v["head_dim"] = json!(1_u64 << 40);
+            }),
+        ),
+        (
+            "vocab vs table",
+            WEIGHTS_FILE,
+            "embed_tokens",
+            Box::new(|v| v["vocab_size"] = json!(17)),
+        ),
+        (
+            "hidden vs table",
+            POOLING_FILE,
+            "word_embedding_dimension",
+            Box::new(|v| v["hidden_size"] = json!(6)),
+        ),
     ];
-    for (what, edit) in config_cases {
+    for (what, want_file, want_reason, edit) in config_cases {
         let mut dir = tiny_dir();
         dir.replace(CONFIG_FILE, &edited_json(&spec.config(), |v| edit(v)));
         let (file, reason) = unsupported(dir.load());
-        assert!(
-            file == CONFIG_FILE || file == WEIGHTS_FILE || file == POOLING_FILE,
-            "{what}: {file}: {reason}"
-        );
+        assert_eq!(file, want_file, "{what}: {reason}");
+        assert!(reason.contains(want_reason), "{what}: {reason}");
     }
     let pooling_cases: Vec<JsonEdit> = vec![
         (
@@ -631,7 +753,13 @@ fn unsupported_configs_are_refused_at_load() {
         );
         assert_eq!(unsupported(dir.load()).0, DENSE1_CONFIG_FILE, "{what}");
     }
-    // Widths that do not chain.
+    // Widths that do not chain: each file is named for its own mistake.
+    let mut dir = tiny_dir();
+    dir.replace(
+        DENSE1_CONFIG_FILE,
+        &serde_json::to_vec(&Spec::dense_config((12, 16))).unwrap(),
+    );
+    assert_eq!(unsupported(dir.load()).0, DENSE1_CONFIG_FILE);
     let mut dir = tiny_dir();
     dir.replace(
         DENSE2_CONFIG_FILE,
@@ -829,6 +957,18 @@ fn non_finite_or_zero_output_is_an_error() {
     dir.replace(DENSE2_WEIGHTS_FILE, &tiny::safetensors(&nan, DType::F32));
     let err = dir.load().unwrap().embed(&["a b"]).unwrap_err();
     assert!(matches!(err, EmbedError::NonFinite), "{}", chain(&err));
+    // A NaN only in a coordinate that Matryoshka truncation drops is still an error.
+    let mut nan_tail = tiny::dense_weights(&spec, 1);
+    let row = 700; // output coordinate 700 of 768; dim 128 keeps 0..128
+    nan_tail.get_mut("linear.weight").unwrap().1[row * inp] = f32::NAN;
+    dir.replace(
+        DENSE2_WEIGHTS_FILE,
+        &tiny::safetensors(&nan_tail, DType::F32),
+    );
+    let config = dir.config.clone().with_dim(128).unwrap();
+    let e = load_within_timeout(dir.path(), config).unwrap();
+    let err = e.embed(&["a b"]).unwrap_err();
+    assert!(matches!(err, EmbedError::NonFinite), "{}", chain(&err));
 }
 
 #[test]
@@ -948,6 +1088,14 @@ fn purposes_share_one_load_and_use_their_prefix() {
     let query = load_within_timeout(dir.path(), config).unwrap();
     let doc = query.with_purpose(EmbedPurpose::Document);
     assert!(query.shares_weights_with(&doc));
+    assert_eq!(query.purpose(), EmbedPurpose::Query);
+    assert_eq!(doc.purpose(), EmbedPurpose::Document);
+    assert_eq!(doc.config().purpose, EmbedPurpose::Document);
+    assert_eq!(query.config().purpose, EmbedPurpose::Query);
+    // Two loads share nothing.
+    let other = dir.load().unwrap();
+    assert!(!other.shares_weights_with(&query));
+    assert!(!doc.shares_weights_with(&other));
     let (q, d) = (query.embed_one("ab").unwrap(), doc.embed_one("ab").unwrap());
     assert!(
         cosine(&q, &d) < 0.9999,
@@ -1228,4 +1376,222 @@ fn batches_are_split_by_padded_tokens_and_keep_order() {
     // A single row longer than the budget still runs alone.
     assert_eq!(plan_batches(&[5, 50, 5], 20), [vec![0, 2], vec![1]]);
     assert_eq!(plan_batches(&[], 20), Vec::<Vec<usize>>::new());
+}
+
+// ---- Round-1 additions ----
+
+/// `max_position_embeddings` far beyond any token budget is a typed error, not a panic or a
+/// huge allocation: the `RoPE` tables are sized from the effective `max_tokens` (spec Bounds).
+#[test]
+fn oversized_position_config_returns_error() {
+    for huge in [1_u64 << 24, 1_u64 << 61, u64::MAX] {
+        let mut dir = tiny_dir();
+        dir.replace(
+            CONFIG_FILE,
+            &edited_json(&Spec::default().config(), |v| {
+                v["max_position_embeddings"] = json!(huge);
+            }),
+        );
+        let start = std::time::Instant::now();
+        let err = dir.load().unwrap_err();
+        assert!(
+            chain(&err).contains("max_batch_tokens"),
+            "{huge}: {}",
+            chain(&err)
+        );
+        // With an explicit small limit the same model loads, with tables for 16 positions.
+        let config = GemmaConfig {
+            max_tokens: Some(16),
+            ..dir.config.clone()
+        };
+        let e = load_within_timeout(dir.path(), config).unwrap();
+        assert_eq!(e.max_tokens(), 16);
+        assert!(e.embed_one("a b ab").is_ok());
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{huge}: {:?}",
+            start.elapsed()
+        );
+    }
+}
+
+/// Grouped-query attention with two KV heads (each serving two query heads) against the naive
+/// reference: a wrong head-to-KV mapping fails (tests m1).
+#[test]
+fn gqa_with_two_kv_heads_matches_reference() {
+    let spec = Spec {
+        heads: 4,
+        kv_heads: 2,
+        ..Spec::default()
+    };
+    let e = tiny_dir_with(&spec, |_| {}).load().unwrap();
+    let row: Vec<u32> = vec![3, 0, 1, 2, 0, 12, 1, 1, 2, 4];
+    let mask = vec![1_u8; row.len()];
+    let hidden = e
+        .loaded
+        .model
+        .encode(&row, &mask, 1, row.len(), None)
+        .unwrap()
+        .to_vec3::<f32>()
+        .unwrap();
+    let (want, _) = tiny::reference(&spec, &row);
+    assert_eq!(hidden[0].len(), want.len());
+    let mut worst = 0.0_f64;
+    for (got, want) in hidden[0].iter().zip(&want) {
+        assert_eq!(got.len(), want.len());
+        for (g, w) in got.iter().zip(want) {
+            let d = (f64::from(*g) - w).abs();
+            assert!(d.is_finite());
+            worst = worst.max(d);
+        }
+    }
+    assert!(worst < 1e-4, "GQA hidden max abs diff {worst}");
+}
+
+/// The committed copies of the four small pinned config files (bytes that hash to the Hub's git
+/// blob ids and to the shipped pins) parse to v1's architecture offline (tests m6, spec m4).
+#[test]
+fn real_config_files_parse_offline() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/embeddinggemma/config");
+    let shipped =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/embeddinggemma-300m.sha256");
+    let pins = GemmaConfig::default().with_checksum_file(shipped).unwrap();
+    let read = |name: &str| {
+        let bytes = std::fs::read(dir.join(name)).unwrap();
+        assert_eq!(load::sha256_hex(&bytes), pins.sha256()[name], "{name}");
+        bytes
+    };
+    let arch = Arch::from_config(&read(CONFIG_FILE), CONFIG_FILE).unwrap();
+    assert_eq!(
+        (
+            arch.hidden,
+            arch.layers,
+            arch.heads,
+            arch.kv_heads,
+            arch.head_dim
+        ),
+        (768, 24, 3, 1, 256)
+    );
+    assert_eq!(
+        (arch.q_width, arch.kv_width, arch.intermediate),
+        (768, 256, 1152)
+    );
+    assert_eq!((arch.vocab, arch.max_positions), (262_144, 2048));
+    assert_eq!(arch.window, 257, "512 // 2 + 1 (transformers 5.22.2)");
+    let globals: Vec<usize> = (0..24).filter(|&i| !arch.sliding[i]).collect();
+    assert_eq!(globals, [5, 11, 17, 23]);
+    assert!((arch.rope_global - 1e6).abs() < 1e-6 && (arch.rope_local - 1e4).abs() < 1e-9);
+    assert!((arch.query_scale - 1.0 / 16.0).abs() < 1e-12);
+    assert!((arch.eps - 1e-6).abs() < 1e-18);
+    model::check_pooling(&read(POOLING_FILE), POOLING_FILE, 768).unwrap();
+    assert_eq!(
+        model::dense_shape(&read(DENSE1_CONFIG_FILE), DENSE1_CONFIG_FILE).unwrap(),
+        (768, 3072)
+    );
+    assert_eq!(
+        model::dense_shape(&read(DENSE2_CONFIG_FILE), DENSE2_CONFIG_FILE).unwrap(),
+        (3072, 768)
+    );
+}
+
+/// The tiny model against Hugging Face transformers 5.22.2 + sentence-transformers 6.2.0 on the
+/// same bytes (`tiny-reference.json`, made by `make_fixture.py --tiny`): token ids, every traced
+/// state within 1e-4 (sequences longer than the 3-token window) and the final vectors. This is
+/// the independent check of the window, `RoPE` and norm rules that the naive reference (same
+/// author) cannot be (spec M2).
+#[test]
+fn tiny_model_matches_transformers_reference() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/embeddinggemma/tiny-reference.json");
+    let fixture: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(fixture["versions"]["transformers"], "5.22.2");
+    // The fixture was made from exactly these bytes.
+    let files = tiny::files(&Spec::default());
+    let pins = fixture["pins"].as_str().unwrap();
+    for (name, bytes) in &files {
+        assert!(
+            pins.contains(&format!("{}  {name}", load::sha256_hex(bytes))),
+            "{name}"
+        );
+    }
+    let e = tiny_dir().load().unwrap();
+    let texts = fixture["texts"].as_array().unwrap();
+    let vectors = fixture["vectors"].as_array().unwrap();
+    assert_eq!(texts.len(), vectors.len());
+    assert_ne!(texts.len(), 0);
+    for (k, (t, want_vec)) in texts.iter().zip(vectors).enumerate() {
+        let text = t["text"].as_str().unwrap();
+        let want_ids: Vec<i64> = t["ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i.as_i64().unwrap())
+            .collect();
+        let got_ids = prepare(
+            e.config(),
+            &e.loaded.tokenizer,
+            EmbedPurpose::Query,
+            &[text],
+        )
+        .unwrap()
+        .unwrap()
+        .remove(0);
+        assert_eq!(got_ids, want_ids, "{text:?}");
+        let row: Vec<u32> = got_ids.iter().map(|&i| u32::try_from(i).unwrap()).collect();
+        let mask = vec![1_u8; row.len()];
+        let mut trace = Vec::new();
+        e.loaded
+            .model
+            .encode(&row, &mask, 1, row.len(), Some(&mut trace))
+            .unwrap();
+        let want_trace = fixture["traces"][k.to_string()].as_array().unwrap();
+        assert_eq!(trace.len(), want_trace.len(), "{text:?}");
+        for (layer, (got, want)) in trace.iter().zip(want_trace).enumerate() {
+            let got = got.squeeze(0).unwrap().to_vec2::<f32>().unwrap();
+            let want = want.as_array().unwrap();
+            assert_eq!(got.len(), want.len(), "{text:?} state {layer}");
+            for (g_row, w_row) in got.iter().zip(want) {
+                let w_row = w_row.as_array().unwrap();
+                assert_eq!(g_row.len(), w_row.len());
+                for (g, w) in g_row.iter().zip(w_row) {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let w = w.as_f64().unwrap() as f32;
+                    let d = (g - w).abs();
+                    assert!(
+                        d.is_finite() && d <= 1e-4,
+                        "{text:?} state {layer}: {g} vs {w}"
+                    );
+                }
+            }
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let want_vec = Embedding::new(
+            want_vec
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_f64().unwrap() as f32)
+                .collect(),
+        )
+        .unwrap();
+        let got_vec = e.embed_one(text).unwrap();
+        assert!(cosine(&got_vec, &want_vec) >= 0.999_99, "{text:?}");
+    }
+}
+
+/// Attention scratch does not grow with the batch: a batch embeds like its rows one by one,
+/// including rows longer than the window (the per-row loop, spec Bounds).
+#[test]
+fn per_row_attention_matches_single_rows() {
+    let e = tiny_dir().load().unwrap();
+    let texts = [
+        "a b ab a b a ab b a a b é a b",
+        "b",
+        "ab ab a é b a ab ab",
+        "a a",
+    ];
+    let together = e.embed(&texts).unwrap();
+    for (t, v) in texts.iter().zip(&together) {
+        assert!(cosine(v, &e.embed_one(t).unwrap()) >= 0.999_99);
+    }
 }

@@ -27,28 +27,28 @@ mod tokenize;
 
 pub use load::CHECKSUM_FILE_MAX_BYTES;
 use load::backend_err;
-use model::{Model, ModelBytes, candle_err};
+use model::{Arch, Model, ModelBytes, candle_err};
 use tokenize::{TextTokenizer, Tokens};
 
-/// The encoder's `config.json` (repo `config.json`).
+/// The encoder's `config.json` (repo `config.json`); §3.4 model files, D59.
 pub const CONFIG_FILE: &str = "config.json";
-/// The encoder's weights (repo `model.safetensors`).
+/// The encoder's weights (repo `model.safetensors`); §3.4 model files, D59.
 pub const WEIGHTS_FILE: &str = "model.safetensors";
-/// Hugging Face tokenizer (repo `tokenizer.json`).
+/// Hugging Face tokenizer (repo `tokenizer.json`); §3.4 model files, D21, D59.
 pub const TOKENIZER_FILE: &str = "tokenizer.json";
-/// Pooling config (repo `1_Pooling/config.json`).
+/// Pooling config (repo `1_Pooling/config.json`); §3.4 model files, D59.
 pub const POOLING_FILE: &str = "pooling.json";
-/// First Dense layer's config (repo `2_Dense/config.json`).
+/// First Dense layer's config (repo `2_Dense/config.json`); §3.4 model files, D59.
 pub const DENSE1_CONFIG_FILE: &str = "dense1.json";
-/// First Dense layer's weights (repo `2_Dense/model.safetensors`).
+/// First Dense layer's weights (repo `2_Dense/model.safetensors`); §3.4 model files, D59.
 pub const DENSE1_WEIGHTS_FILE: &str = "dense1.safetensors";
-/// Second Dense layer's config (repo `3_Dense/config.json`).
+/// Second Dense layer's config (repo `3_Dense/config.json`); §3.4 model files, D59.
 pub const DENSE2_CONFIG_FILE: &str = "dense2.json";
-/// Second Dense layer's weights (repo `3_Dense/model.safetensors`).
+/// Second Dense layer's weights (repo `3_Dense/model.safetensors`); §3.4 model files, D59.
 pub const DENSE2_WEIGHTS_FILE: &str = "dense2.safetensors";
 
 /// Every file the backend reads: the whole flat model directory (`*.part` aside). Each must be
-/// pinned (D59).
+/// pinned (§3.4 embedder; D59).
 pub const MODEL_FILES: [&str; 8] = [
     CONFIG_FILE,
     WEIGHTS_FILE,
@@ -60,13 +60,15 @@ pub const MODEL_FILES: [&str; 8] = [
     DENSE2_WEIGHTS_FILE,
 ];
 
-/// Matryoshka dimensions EmbeddingGemma is trained for (model card; D3 notes, D21).
+/// Matryoshka dimensions EmbeddingGemma is trained for (§3.4 uses 768; model card; D3 notes,
+/// D21).
 pub const MATRYOSHKA_DIMS: [usize; 4] = [768, 512, 256, 128];
 
 /// The model card's sentence-similarity prompt, the default for both purposes (D21).
 const SIMILARITY_PREFIX: &str = "task: sentence similarity | query: ";
 
-/// Which side of a retrieval pair a text is on; selects the task prefix (D21).
+/// Which side of a retrieval pair a text is on (§2.2.2 IS1's incoming problem vs §2.1's stored
+/// descriptions); selects the task prefix (D21).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EmbedPurpose {
     /// A search query (default): prefixed with [`GemmaConfig::query_prefix`].
@@ -76,7 +78,8 @@ pub enum EmbedPurpose {
     Document,
 }
 
-/// Configuration of a [`GemmaEmbedder`]. Defaults follow the model card (D21, D59).
+/// Configuration of a [`GemmaEmbedder`], the §3.4 embedder behind §2.1 `load` and §2.2.2 IS1.
+/// Defaults follow the model card (D21, D59).
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct GemmaConfig {
@@ -90,7 +93,9 @@ pub struct GemmaConfig {
     /// Prefix for [`EmbedPurpose::Document`] texts. Default: the same similarity
     /// prompt; for asymmetric search use `title: none | text: `.
     pub document_prefix: String,
-    /// Prefix used by [`Embedder::embed`]; see also [`GemmaEmbedder::with_purpose`].
+    /// Prefix used by [`Embedder::embed`] of the handle this config belongs to: the one
+    /// [`GemmaEmbedder::from_dir`] returns, or the one [`GemmaEmbedder::with_purpose`] made
+    /// (whose [`GemmaEmbedder::config`] reports its own purpose).
     pub purpose: EmbedPurpose,
     /// Tokens per text, specials included; longer texts are truncated. `None` (default) is
     /// the model's own maximum (`max_position_embeddings`, 2048 for v1), which is also the cap:
@@ -99,11 +104,17 @@ pub struct GemmaConfig {
     /// Most texts per [`Embedder::embed`] call; larger batches are an error.
     pub max_batch: usize,
     /// Most padded tokens (`rows × longest row`) per forward pass. `embed` sorts texts by
-    /// length and splits them into sub-batches within this budget, which bounds the
-    /// activation memory. Must be at least the effective `max_tokens`. Default 16384.
+    /// length and splits them into sub-batches within this budget, which bounds the linear
+    /// activations (for v1 the widest, the MLP, is `max_batch_tokens × 1152 × 4` bytes ≈ 75 MB per
+    /// tensor at the default). Must be at least the effective `max_tokens`. Default 16384.
+    ///
+    /// Attention scratch is quadratic in the row length and is bounded separately: scores and
+    /// softmax run one row at a time, about `(3 × heads + 1) × max_tokens² × 4` bytes, which for
+    /// v1's defaults (3 heads, 2048 tokens) is about 168 MB per call, independent of this budget
+    /// (spec Bounds, D59).
     pub max_batch_tokens: usize,
-    /// Largest model-directory file read into memory. Default 2 GiB (the largest v1 file is
-    /// 1.21 GB).
+    /// Largest model-directory file read into memory (§3.4 model files). Default 2 GiB (the
+    /// largest v1 file is 1.21 GB).
     pub max_file_bytes: u64,
     /// Pinned lowercase-hex SHA-256 per file name in the model directory; set via
     /// [`GemmaConfig::with_sha256`] or [`GemmaConfig::with_checksum_file`].
@@ -160,7 +171,8 @@ impl GemmaConfig {
     /// # Errors
     /// [`EmbedError::ModelFile`] if the file cannot be opened or read, is not a regular file
     /// (a FIFO is refused without blocking) or is over the cap; [`EmbedError::Backend`] if it
-    /// is not UTF-8 or a line is malformed, as in [`GemmaConfig::with_sha256`].
+    /// is not UTF-8, a line is malformed, as in [`GemmaConfig::with_sha256`], or a file is
+    /// pinned twice.
     pub fn with_checksum_file(mut self, path: impl AsRef<Path>) -> Result<Self, EmbedError> {
         let path = path.as_ref();
         let shown = path.display().to_string();
@@ -168,6 +180,7 @@ impl GemmaConfig {
             .map_err(|p| load::file_err(&shown, p))?;
         let text = String::from_utf8(bytes)
             .map_err(|e| backend_err(format!("checksum file {shown} is not UTF-8"), e))?;
+        let mut seen = std::collections::BTreeSet::new();
         for (n, line) in text.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -178,6 +191,9 @@ impl GemmaConfig {
                 .split_once(char::is_whitespace)
                 .ok_or_else(|| at(EmbedError::backend("expected `<sha256>  <file>`")))?;
             let file = file.trim_start().trim_start_matches('*');
+            if !seen.insert(file.to_owned()) {
+                return Err(at(EmbedError::backend(format!("{file:?} is pinned twice"))));
+            }
             self = self.with_sha256(file, hex).map_err(at)?;
         }
         Ok(self)
@@ -321,10 +337,18 @@ fn run_planned<T>(
 }
 
 /// Truncates each projected vector to `dim` (Matryoshka) and L2-normalises it (D21: the card
-/// normalises after truncating). A NaN, infinite or zero-norm vector is an error (A9).
+/// normalises after truncating). The whole projection is checked first: a NaN or infinite
+/// component anywhere, or a zero vector, is an error (A9), even in coordinates the truncation
+/// drops.
 fn finish(rows: Vec<Vec<f32>>, dim: usize) -> Result<Vec<Embedding>, EmbedError> {
     rows.into_iter()
         .map(|mut v| {
+            if v.iter().any(|x| !x.is_finite()) {
+                return Err(EmbedError::NonFinite);
+            }
+            if v.iter().all(|&x| x == 0.0) {
+                return Err(EmbedError::ZeroNorm);
+            }
             if v.len() < dim {
                 return Err(EmbedError::DimensionMismatch {
                     expected: dim,
@@ -340,7 +364,6 @@ fn finish(rows: Vec<Vec<f32>>, dim: usize) -> Result<Vec<Embedding>, EmbedError>
 /// The loaded parts shared by every handle of one load.
 #[derive(Debug)]
 struct Loaded {
-    config: GemmaConfig,
     max_tokens: usize,
     tokenizer: TextTokenizer,
     model: Model,
@@ -355,15 +378,15 @@ struct Loaded {
 #[derive(Clone)]
 pub struct GemmaEmbedder {
     loaded: Arc<Loaded>,
-    purpose: EmbedPurpose,
+    /// This handle's configuration; `purpose` is this handle's.
+    config: Arc<GemmaConfig>,
 }
 
 impl fmt::Debug for GemmaEmbedder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GemmaEmbedder")
-            .field("config", &self.loaded.config)
+            .field("config", &self.config)
             .field("max_tokens", &self.loaded.max_tokens)
-            .field("purpose", &self.purpose)
             .finish_non_exhaustive()
     }
 }
@@ -388,15 +411,18 @@ impl GemmaEmbedder {
         let mut files = load::read_model_dir(dir.as_ref(), &config.sha256, config.max_file_bytes)?;
         let (config_bytes, weights) = (files.take(CONFIG_FILE), files.take(WEIGHTS_FILE));
         let (pooling, tokenizer) = (files.take(POOLING_FILE), files.take(TOKENIZER_FILE));
-        let model = Model::load(&ModelBytes {
-            config: &config_bytes,
+        // The limit is resolved before anything is sized from the config (spec Bounds).
+        let arch = Arch::from_config(&config_bytes, CONFIG_FILE)?;
+        let max_tokens = resolve_max_tokens(&config, arch.max_positions)?;
+        let bytes = ModelBytes {
             weights: &weights,
             pooling: &pooling,
             dense1_config: &files.take(DENSE1_CONFIG_FILE),
             dense1_weights: &files.take(DENSE1_WEIGHTS_FILE),
             dense2_config: &files.take(DENSE2_CONFIG_FILE),
             dense2_weights: &files.take(DENSE2_WEIGHTS_FILE),
-        })?;
+        };
+        let model = Model::load(&bytes, arch, max_tokens)?;
         drop(weights);
         if model.out_dim() < config.dim {
             return Err(EmbedError::UnsupportedModel {
@@ -408,7 +434,6 @@ impl GemmaEmbedder {
                 ),
             });
         }
-        let max_tokens = resolve_max_tokens(&config, model.arch().max_positions)?;
         let tokenizer = TextTokenizer::from_json(&tokenizer, max_tokens)?;
         if tokenizer.id_bound() > model.arch().vocab {
             return Err(EmbedError::UnsupportedModel {
@@ -421,9 +446,8 @@ impl GemmaEmbedder {
             });
         }
         Ok(Self {
-            purpose: config.purpose,
+            config: Arc::new(config),
             loaded: Arc::new(Loaded {
-                config,
                 max_tokens,
                 tokenizer,
                 model,
@@ -434,15 +458,22 @@ impl GemmaEmbedder {
     /// A handle sharing this model that embeds with `purpose`'s prefix.
     #[must_use]
     pub fn with_purpose(&self, purpose: EmbedPurpose) -> Self {
+        let mut config = (*self.config).clone();
+        config.purpose = purpose;
         Self {
-            purpose,
+            config: Arc::new(config),
             loaded: Arc::clone(&self.loaded),
         }
     }
 
-    /// The configuration this embedder was loaded with.
+    /// The configuration this embedder was loaded with, with this handle's purpose.
     pub fn config(&self) -> &GemmaConfig {
-        &self.loaded.config
+        &self.config
+    }
+
+    /// The purpose (task prefix) this handle embeds with (§2.2.2 IS1 vs §2.1; D21).
+    pub fn purpose(&self) -> EmbedPurpose {
+        self.config.purpose
     }
 
     /// The effective tokens-per-text limit (the configured one, or the model's maximum).
@@ -484,17 +515,17 @@ fn to_model_inputs(tokens: &Tokens) -> Result<(Vec<u32>, Vec<u8>), EmbedError> {
 
 impl Embedder for GemmaEmbedder {
     fn dim(&self) -> usize {
-        self.loaded.config.dim
+        self.config.dim
     }
 
     fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
-        let loaded = &self.loaded;
-        let Some(rows) = prepare(&loaded.config, &loaded.tokenizer, self.purpose, texts)? else {
+        let (loaded, config) = (&self.loaded, &self.config);
+        let Some(rows) = prepare(config, &loaded.tokenizer, config.purpose, texts)? else {
             return Ok(Vec::new());
         };
-        let projected = run_planned(&rows, loaded.config.max_batch_tokens, |batch| {
+        let projected = run_planned(&rows, config.max_batch_tokens, |batch| {
             self.run_batch(&loaded.tokenizer.pad(batch))
         })?;
-        finish(projected, loaded.config.dim)
+        finish(projected, config.dim)
     }
 }
