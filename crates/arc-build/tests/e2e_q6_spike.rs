@@ -22,7 +22,7 @@ mod q6_spike;
 async fn q6_spike() {
     let env = |k: &str| std::env::var(k).ok();
     let dir = q6_spike::fixtures_dir();
-    let Some((client, cap)) =
+    let Some(started) =
         q6_spike::start(env, &dir).unwrap_or_else(|e| panic!("Q6 spike setup refused: {e}"))
     else {
         println!(
@@ -33,14 +33,10 @@ async fn q6_spike() {
     };
     // `start` refused without a non-blank key, so it is set here.
     let secret = env("ANTHROPIC_API_KEY").unwrap_or_default();
-    let recording = q6_spike::Recording { dir, secret };
-    let run = q6_spike::run(client, cap, Some(recording)).await;
-    println!("{}", run.report);
-    if let Err(e) = &run.written {
-        panic!("Q6 spike: {} was not written: {e}", q6_spike::REPORT_FILE);
+    let (printed, verdict) = q6_spike::live(started, secret, dir).await;
+    // The report, or only a fixed line if it failed the secret scan (`q6_spike::output`).
+    println!("{printed}");
+    if let Err(e) = verdict {
+        panic!("{e}");
     }
-    assert!(
-        run.passed,
-        "Q6 spike failed; the report above lists each step's outcome"
-    );
 }

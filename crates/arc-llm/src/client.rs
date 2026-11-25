@@ -605,12 +605,12 @@ impl LlmClient {
     #[cfg(feature = "test-support")]
     pub fn fake_paid_recording(
         roles: RoleConfigs,
-        fake: Arc<FakeTransport>,
+        fake: impl Into<Arc<FakeTransport>>,
         guard: BudgetGuard,
         dir: impl Into<PathBuf>,
         secret: SecretString,
     ) -> Result<Self, LlmError> {
-        let rec = RecordingTransport::new(SharedFake(fake), dir, vec![secret])
+        let rec = RecordingTransport::new(SharedFake(fake.into()), dir, vec![secret])
             .map_err(SetupError::Recorder)?
             .with_latch(latch_for(&guard.config().run_id));
         let rec = Arc::new(rec);

@@ -27,6 +27,11 @@ use serde_json::{Value, json};
 const SENTINEL: &str = "SENTINEL-KEY-do-not-leak-7c3b";
 /// In S's scripted reply: B Phase 1's request must carry it (A1).
 const S_MARK: &str = "Q6-S-REPLY-MARK";
+/// In the scripted isolation, decomposition and parameters: A5 finds each carried artifact by
+/// its marker and pads it to its cap in the requests that carry it.
+const ISO_MARK: &str = "Q6ISOMARK";
+const DEC_MARK: &str = "Q6DECMARK";
+const PAR_MARK: &str = "Q6PARMARK";
 /// Phase 3's scripted parameters: T's request must carry them (A1).
 const P_MORNING: &str = "q6 apples picked before noon";
 const P_FRACTION: &str = "q6 afternoon share of the morning apples";
@@ -70,9 +75,9 @@ fn cached(write: u64, output: u64) -> Value {
 
 /// The texts of a passing run, in plan order: S, B's Phases 1–4, J, T.
 fn texts() -> Vec<String> {
-    let param = |description: &str, value: Value, example: &str| {
+    let param = |description: &str, value: Value, example: &str, range: &str| {
         json!({"description": description, "value": value, "format_example": example,
-               "valid_range": "a non-negative number"})
+               "valid_range": range})
     };
     let function = |id: &str, d: &str, inputs: &[&str], outputs: &[&str], calls: &[&str]| json!({"id": id, "description": d, "inputs": inputs, "outputs": outputs, "calls": calls});
     let (m, f) = (P_MORNING, P_FRACTION);
@@ -81,12 +86,15 @@ fn texts() -> Vec<String> {
             "{S_MARK}: in the afternoon she picks 24 * 0.5 = 12 apples, so 24 + 12 = 36 in \
              total. The answer is 36."
         ),
-        json!({"input": live_lite::QUERY, "expected_output": "36 apples"}).to_string(),
-        json!({"operations": [{"id": "o1", "description": "add the morning and afternoon apples",
+        json!({"input": live_lite::QUERY, "expected_output": format!("36 apples {ISO_MARK}")})
+            .to_string(),
+        json!({"operations": [{"id": "o1",
+                               "description": format!("add the morning and afternoon apples {DEC_MARK}"),
                                "inputs": [m, f], "reusable": false, "children": []}]})
         .to_string(),
         json!({"template": TEMPLATE,
-               "parameters": [param(m, json!(24), "3"), param(f, json!(0.5), "0.5")]})
+               "parameters": [param(m, json!(24), "3", &format!("a non-negative number {PAR_MARK}")),
+                              param(f, json!(0.5), "0.5", "a non-negative number")]})
         .to_string(),
         json!({
             "functions": [
@@ -152,39 +160,46 @@ struct FakeRun {
     _dir: tempfile::TempDir,
 }
 
-async fn fake_run(pairs: &[(&str, &str)], replies: &[String], record: bool) -> FakeRun {
-    let dir = private_tempdir();
-    let fixtures = dir.path().join("q6_spike");
-    let lookup = q6_spike::lookup(env(pairs), &fixtures);
+/// A paid fake client (the real guard on a ledger in `dir`, the fake answering `replies`), from
+/// the masked `pairs`; recording into `fixtures` through the real recorder when `record`.
+fn fake_client(
+    pairs: &[(&str, &str)],
+    replies: &[String],
+    dir: &Path,
+    fixtures: &Path,
+    record: bool,
+) -> (LlmClient, MicroUsd, Arc<FakeTransport>) {
+    let lookup = q6_spike::lookup(env(pairs), fixtures);
     let roles = RoleConfigs::resolve(&lookup).unwrap();
     let mut config = BudgetConfig::from_env(&lookup).unwrap();
-    config.ledger_path = dir.path().join("ledger.jsonl");
+    config.ledger_path = dir.join("ledger.jsonl");
     // Stop latches are process-wide per run id: one per run.
-    config.run_id = format!("{}test-{}", q6_spike::RUN_MARK, dir.path().display());
+    config.run_id = format!("{}test-{}", q6_spike::RUN_MARK, dir.display());
     let cap = config.run_cap;
     let guard = BudgetGuard::for_tests(config).unwrap();
     let fake = Arc::new(FakeTransport::new());
     for r in replies {
         fake.push_raw(r.clone());
     }
-    let (client, recording) = if record {
-        let c = LlmClient::fake_paid_recording(
-            roles,
-            Arc::clone(&fake),
-            guard,
-            &fixtures,
-            SENTINEL.into(),
-        )
-        .unwrap();
-        let r = Recording {
-            dir: fixtures.clone(),
-            secret: SENTINEL.to_owned(),
-        };
-        (c, Some(r))
+    let client = if record {
+        let secret = SENTINEL.into();
+        LlmClient::fake_paid_recording(roles, Arc::clone(&fake), guard, fixtures, secret).unwrap()
     } else {
-        (LlmClient::fake_paid(roles, Arc::clone(&fake), guard), None)
+        LlmClient::fake_paid(roles, Arc::clone(&fake), guard)
     };
-    let run = q6_spike::run(client.with_call_log(), cap, recording).await;
+    (client.with_call_log(), cap, fake)
+}
+
+async fn fake_run(pairs: &[(&str, &str)], replies: &[String], record: bool) -> FakeRun {
+    let dir = private_tempdir();
+    let fixtures = dir.path().join("q6_spike");
+    let (client, cap, fake) = fake_client(pairs, replies, dir.path(), &fixtures, record);
+    let recording = record.then(|| Recording {
+        dir: fixtures.clone(),
+        secret: SENTINEL.to_owned(),
+        lock: None,
+    });
+    let run = q6_spike::run(client, cap, recording).await;
     println!("{}", run.report);
     FakeRun {
         run,
@@ -394,13 +409,24 @@ fn a2_refuses_without_live_key_or_budget() {
         assert!(e.contains(var), "{e}");
         assert!(!e.contains(SENTINEL), "{e}");
     }
+    // Codex B4: an amount the guard cannot count is refused, never clamped to the cap.
+    let e = refused(&[
+        LIVE[0],
+        LIVE[1],
+        LIVE[2],
+        ("ARC_BUDGET_USD", "18446744073709551616"),
+    ]);
+    assert!(e.contains("ARC_BUDGET_USD"), "{e}");
     assert!(!fixtures.exists(), "a refusal creates nothing");
-    // Accepted: a client with the default roles (nothing is sent; the directory is not created).
-    let (client, cap) = q6_spike::start(env(&LIVE), &fixtures).unwrap().unwrap();
-    assert_eq!(cap, q6_spike::Q6_CAP);
-    assert!(client.is_paid());
-    assert!(!format!("{client:?}").contains(SENTINEL));
-    assert!(!fixtures.exists());
+    // Accepted: a client with the default roles; nothing is sent. The directory is claimed
+    // (its marker held) until the run is dropped.
+    let started = q6_spike::start(env(&LIVE), &fixtures).unwrap().unwrap();
+    assert_eq!(started.cap, q6_spike::Q6_CAP);
+    assert!(started.client.is_paid());
+    assert!(!format!("{:?}", started.client).contains(SENTINEL));
+    assert!(fixtures.join(q6_spike::LOCK_FILE).exists());
+    drop(started);
+    assert_eq!(std::fs::read_dir(&fixtures).unwrap().count(), 0);
 }
 
 /// Every override, record and base-URL variable, set to something else (A3).
@@ -483,12 +509,14 @@ fn a3_live_client_has_the_production_roles() {
     h.push(("ARC_LIVE".into(), "1".into()));
     h.push(("ARC_Q6_SPIKE".into(), "1".into()));
     let pairs: Vec<(&str, &str)> = h.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let (client, cap) = q6_spike::start(env(&pairs), &fixtures).unwrap().unwrap();
-    assert_eq!(cap, q6_spike::Q6_CAP);
+    let started = q6_spike::start(env(&pairs), &fixtures).unwrap().unwrap();
+    assert_eq!(started.cap, q6_spike::Q6_CAP);
     for role in Role::ALL {
-        assert_eq!(client.roles().get(role), &RoleConfig::default_for(role));
+        assert_eq!(
+            started.client.roles().get(role),
+            &RoleConfig::default_for(role)
+        );
     }
-    assert!(!fixtures.exists());
 }
 
 /// A4: the cap is `min(ARC_BUDGET_USD, $4.00)`; the build budget uses it; the run id carries the
@@ -502,7 +530,9 @@ fn a4_cap_is_clamped_and_run_id_marked() {
     assert_eq!(cap("4").unwrap(), MicroUsd(4_000_000));
     assert_eq!(cap("200").unwrap(), MicroUsd(4_000_000));
     assert_eq!(cap("4.000001").unwrap(), MicroUsd(4_000_000));
-    assert_eq!(cap("18446744073709551616").unwrap(), MicroUsd(4_000_000));
+    // Codex B4: too large to count is refused (the guard's own rule), not clamped.
+    assert!(cap("18446744073709551616").is_err());
+    assert_eq!(cap("18446744073709").unwrap(), MicroUsd(4_000_000));
     assert_eq!(cap("0.5").unwrap(), MicroUsd(500_000));
     assert!(cap("1e9").is_err());
     assert!(cap("-1").is_err());
@@ -541,46 +571,88 @@ async fn a4_tiny_cap_sends_nothing() {
         line(&r.run.report, "outcome J verdict: ").starts_with("outcome J verdict: cap tries=0")
     );
     assert_eq!(r.run.written, Ok(()));
+    // Codex M3: a recorded guard refusal cannot be replayed; replay refuses the directory.
+    let e = q6_spike::replay(&r.fixtures).await.unwrap_err();
+    assert!(e.contains("not replayable"), "{e}");
+    assert!(e.contains("do not commit"), "{e}");
+    assert!(e.contains("outcome S solve: cap tries=1"), "{e}");
 }
 
-/// Earlier B artifacts and S transcripts a step's request carries (A5): Phase 1 the transcript;
-/// 2 and the isolation; 3 the isolation and the decomposition (no transcript); 4 the transcript
-/// and all three; T Phase 3's parameters.
-fn carried(name: &str) -> (usize, usize) {
+/// One carried input of a request: its marker, its length in the scripted run, its cap, and
+/// whether it is re-sent escaped (B's artifacts are; S's transcript is capped as sent, D52 g).
+struct Carried {
+    mark: &'static str,
+    len: usize,
+    cap: usize,
+    escaped: bool,
+}
+
+/// What each step's request carries, as `phases.rs` builds it: Phase 1 the transcript; 2 the
+/// transcript and the isolation; 3 the isolation's input (the query, as large as the isolation
+/// reply allows) and the decomposition, no transcript; 4 the transcript, the decomposition and
+/// the parameters (the isolation is only checked, not sent); T Phase 3's parameters as its specs.
+fn carried(name: &str) -> Vec<Carried> {
+    let t = texts();
+    let (r, tr) = (q6_spike::REPLY_BYTES, q6_spike::TRANSCRIPT_BYTES);
+    let item = |mark, len, cap, escaped| Carried {
+        mark,
+        len,
+        cap,
+        escaped,
+    };
+    let transcript = item(S_MARK, t[0].len(), tr, false);
+    let iso = item(ISO_MARK, t[1].len(), r, true);
+    // Phase 3 carries only the isolation's input: it grows to what the isolation reply allows.
+    let input = item(live_lite::QUERY, t[1].len(), r, true);
+    let dec = item(DEC_MARK, t[2].len(), r, true);
+    let par = item(PAR_MARK, t[3].len(), r, true);
     match name {
-        "phase 1" => (1, 0),
-        "phase 2" => (1, 1),
-        "phase 3" => (0, 2),
-        "phase 4" => (1, 3),
-        "extraction" => (0, 1),
-        _ => (0, 0),
+        "phase 1" => vec![transcript],
+        "phase 2" => vec![transcript, iso],
+        "phase 3" => vec![input, dec],
+        "phase 4" => vec![transcript, dec, par],
+        "extraction" => vec![par],
+        _ => vec![],
     }
 }
 
-/// `req` with `pad` more bytes in its first message.
-fn padded(req: &MessagesRequest, pad: usize) -> MessagesRequest {
+/// `req` with each carried input at its cap: its marker replaced by enough `x`s that the item's
+/// length becomes its cap (times `expansion` for an escaped item), asserting the marker occurs
+/// exactly once and the request grows by exactly the added bytes.
+fn at_caps(req: &MessagesRequest, items: &[Carried], expansion: usize) -> MessagesRequest {
+    let before = arc_llm::json_len(req).unwrap();
+    let text = request_text(req);
+    let mut added = 0;
     let mut r = req.clone();
-    if pad > 0 {
-        r.messages[0].content.push(InputBlock::Text {
-            text: "x".repeat(pad),
-            cache_control: None,
-        });
+    for item in items {
+        assert_eq!(text.matches(item.mark).count(), 1, "{}", item.mark);
+        let target = item.cap * if item.escaped { expansion } else { 1 };
+        let fill = "x".repeat(item.mark.len() + target - item.len);
+        added += fill.len() - item.mark.len();
+        for m in &mut r.messages {
+            for b in &mut m.content {
+                if let InputBlock::Text { text, .. } = b {
+                    *text = text.replacen(item.mark, &fill, 1);
+                }
+            }
+        }
     }
+    assert_eq!(arc_llm::json_len(&r).unwrap(), before + added as u64);
     r
 }
 
 /// The guard's own worst case (`PriceTable::max_cost`, every reply at its full `max_tokens`) of
-/// the run's requests, each carried input at its cap written `expansion` bytes per byte:
-/// (sum, largest single reservation, its step).
+/// the run's requests with every carried input at its cap ([`at_caps`]): (sum, largest single
+/// reservation, its step).
 fn worst_case(r: &FakeRun, expansion: usize) -> (MicroUsd, MicroUsd, String) {
     let prices = PriceTable::bundled().unwrap();
     let reqs = r.fake.requests();
     let (mut sum, mut largest, mut dearest) = (MicroUsd::ZERO, MicroUsd::ZERO, String::new());
     for step in &r.run.steps {
         for i in step.calls.clone() {
-            let (t, a) = carried(&step.name);
-            let pad = (t * q6_spike::TRANSCRIPT_BYTES + a * q6_spike::REPLY_BYTES) * expansion;
-            let m = prices.max_cost(&padded(&reqs[i], pad)).unwrap();
+            let m = prices
+                .max_cost(&at_caps(&reqs[i], &carried(&step.name), expansion))
+                .unwrap();
             sum = sum + m;
             if m > largest {
                 largest = m;
@@ -593,13 +665,28 @@ fn worst_case(r: &FakeRun, expansion: usize) -> (MicroUsd, MicroUsd, String) {
 
 /// A5: the worst-case spend of the plan from the run's actual requests (S's reply and each
 /// carried artifact at its 8 KiB cap written without escaping, every reply at full `max_tokens`,
-/// the guard's `max_cost`) fits the cap; D62's padded figure (six bytes per carried byte) does
-/// not, and is accepted (the guard refuses any call that would pass the cap).
+/// the guard's `max_cost`) fits the cap. D62's padded figure (every carried artifact byte
+/// escaped six times; the transcript is capped as sent) does not, and is accepted (the guard
+/// refuses any call that would pass the cap).
 #[tokio::test(flavor = "multi_thread")]
 async fn a5_worst_case_fits_the_cap() {
     let r = fake_run(&BASE, &happy(), false).await;
     assert!(r.run.passed, "{}", r.run.report);
     assert_eq!(r.fake.calls(), 7);
+    // What each request carries, as built (Codex M5): Phase 4 has no isolation, Phase 3 no
+    // transcript.
+    let reqs = r.fake.requests();
+    let all = [S_MARK, ISO_MARK, DEC_MARK, PAR_MARK];
+    let carries = |i: usize| -> Vec<&str> {
+        let text = request_text(&reqs[i]);
+        all.iter().copied().filter(|m| text.contains(m)).collect()
+    };
+    assert_eq!(carries(1), [S_MARK]);
+    assert_eq!(carries(2), [S_MARK, ISO_MARK]);
+    assert_eq!(carries(3), [DEC_MARK]);
+    assert_eq!(carries(4), [S_MARK, DEC_MARK, PAR_MARK]);
+    assert_eq!(carries(6), [PAR_MARK]);
+    assert!(carries(0).is_empty() && carries(5).is_empty());
     let (sum, largest, dearest) = worst_case(&r, 1);
     let (padded, padded_largest, _) = worst_case(&r, 6);
     println!(
@@ -608,8 +695,8 @@ async fn a5_worst_case_fits_the_cap() {
         q6_spike::Q6_CAP
     );
     println!(
-        "A5: padded worst case (every carried byte escaped six times) {padded}; largest \
-         reservation {padded_largest}"
+        "A5: padded worst case (every carried artifact byte escaped six times) {padded}; \
+         largest reservation {padded_largest}"
     );
     assert!(sum <= q6_spike::Q6_CAP, "worst-case spend {sum}");
     assert!(padded > q6_spike::Q6_CAP, "padded {padded}");
@@ -684,14 +771,14 @@ async fn a6_invalid_reply_is_not_reasked() {
     assert!(!r.run.passed);
 }
 
-/// A7: a non-empty fixture directory is refused before any client exists; a file is never
-/// touched; an empty one is accepted.
+/// A7: a non-empty fixture directory is refused before any client exists; a file in it is never
+/// touched; an empty one is claimed.
 #[test]
 fn a7_non_empty_directory_is_refused() {
     let dir = private_tempdir();
     let fixtures = dir.path().join("q6_spike");
     std::fs::create_dir(&fixtures).unwrap();
-    assert!(q6_spike::start(env(&LIVE), &fixtures).unwrap().is_some());
+    drop(q6_spike::start(env(&LIVE), &fixtures).unwrap().unwrap());
     std::fs::write(fixtures.join("old.json"), "old").unwrap();
     let e = q6_spike::start(env(&LIVE), &fixtures).unwrap_err();
     assert!(e.contains("not empty"), "{e}");
@@ -699,11 +786,50 @@ fn a7_non_empty_directory_is_refused() {
         std::fs::read_to_string(fixtures.join("old.json")).unwrap(),
         "old"
     );
-    assert_eq!(std::fs::read_dir(&fixtures).unwrap().count(), 1);
+    assert_eq!(
+        std::fs::read_dir(&fixtures).unwrap().count(),
+        1,
+        "the marker was removed"
+    );
     // A file where the directory should be is refused too.
     let file = dir.path().join("file");
     std::fs::write(&file, "x").unwrap();
-    assert!(q6_spike::check_dir(&file).is_err());
+    assert!(q6_spike::claim(&file).is_err());
+}
+
+/// A7 (Codex M1): of two starters on one directory exactly one is admitted, before either sends;
+/// the other's refusal leaves the first one's marker in place; after the first run publishes its
+/// report the directory is not empty, so a later starter is refused too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a7_two_starters_admit_exactly_one() {
+    let dir = private_tempdir();
+    let fixtures = dir.path().join("q6_spike");
+    let first = q6_spike::start(env(&LIVE), &fixtures).unwrap().unwrap();
+    let e = q6_spike::start(env(&LIVE), &fixtures).unwrap_err();
+    assert!(e.contains("held by another Q6 recording"), "{e}");
+    assert!(fixtures.join(q6_spike::LOCK_FILE).exists());
+    let both = std::thread::scope(|s| {
+        let a = s.spawn(|| q6_spike::claim(&dir.path().join("race")));
+        let b = s.spawn(|| q6_spike::claim(&dir.path().join("race")));
+        [a.join().unwrap(), b.join().unwrap()]
+    });
+    assert_eq!(both.iter().filter(|r| r.is_ok()).count(), 1, "{both:?}");
+    drop(both);
+    // The first run, on a fake client, holding its claim until the report is published.
+    let (client, cap, fake) = fake_client(&BASE, &happy(), dir.path(), &fixtures, true);
+    let started = q6_spike::Started {
+        client,
+        cap,
+        lock: first.lock,
+    };
+    drop(first.client);
+    let (printed, verdict) = q6_spike::live(started, SENTINEL.to_owned(), fixtures.clone()).await;
+    assert_eq!(verdict, Ok(()), "{printed}");
+    assert_eq!(fake.calls(), 7);
+    assert!(!fixtures.join(q6_spike::LOCK_FILE).exists());
+    assert!(fixtures.join(q6_spike::REPORT_FILE).exists());
+    let e = q6_spike::start(env(&LIVE), &fixtures).unwrap_err();
+    assert!(e.contains("not empty"), "{e}");
 }
 
 /// A7: every exchange is recorded through the real recorder, and the report is written as
@@ -870,17 +996,23 @@ async fn a10_record_then_replay_reproduces_the_run() {
             .iter()
             .all(|l| !l.contains("reserved=") && !l.contains(" ms="))
     );
-    // Free: the replay reserved nothing.
+    // Free: the replay reserved nothing, and says so rather than counting refusals (Codex B5).
     assert!(
         run.log
             .iter()
             .all(|c| c.reservation.is_none() && c.cost.is_none())
     );
+    let total = line(&run.report, "total ");
+    assert!(
+        total.starts_with("total calls=7 reserved=- refused=- in="),
+        "{total}"
+    );
+    assert!(line(&r.run.report, "total ").starts_with("total calls=7 reserved=7 refused=0 "));
     assert!(run.report.contains("(free client: no guard)"));
 }
 
-/// A9: the only skip is a missing or empty directory; no `report.txt`, a replay miss or a
-/// different outcome fails.
+/// A9: the only skip is a missing or empty directory; no `report.txt`, an oversized or
+/// non-regular one, a replay miss or a different outcome fails.
 #[tokio::test(flavor = "multi_thread")]
 async fn a9_replay_skips_only_without_fixtures() {
     let dir = private_tempdir();
@@ -910,16 +1042,196 @@ async fn a9_replay_skips_only_without_fixtures() {
     };
     let e = q6_spike::check_replay(&run, &recorded).unwrap_err();
     assert!(e.contains("outcome J verdict"), "{e}");
-    // A replay miss: the T fixture removed.
+    // Codex M2: an oversized report and a FIFO without a writer are refused, never read whole
+    // or waited on.
+    let big = "x".repeat(usize::try_from(q6_spike::MAX_REPORT_BYTES).unwrap() + 1);
+    std::fs::write(&report, &big).unwrap();
+    let e = q6_spike::replay(&r.fixtures).await.unwrap_err();
+    assert!(e.contains("over"), "{e}");
+    std::fs::remove_file(&report).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&report)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let e = q6_spike::replay(&r.fixtures).await.unwrap_err();
+    assert!(e.contains("not a regular file"), "{e}");
+    std::fs::remove_file(&report).unwrap();
+    // No report.
+    assert!(q6_spike::replay(&r.fixtures).await.is_err());
     std::fs::write(&report, &saved).unwrap();
+    // Codex M4: a replay miss fails on its own, even against a report that records the same
+    // miss.
     let t_key = arc_llm::replay::request_key(&r.fake.requests()[6]).unwrap();
     std::fs::remove_file(r.fixtures.join(format!("{t_key}.json"))).unwrap();
     let Replayed::Run { run, recorded } = q6_spike::replay(&r.fixtures).await.unwrap() else {
         panic!()
     };
     let e = q6_spike::check_replay(&run, &recorded).unwrap_err();
-    assert!(e.contains("T extraction"), "{e}");
-    // No report.
-    std::fs::remove_file(&report).unwrap();
-    assert!(q6_spike::replay(&r.fixtures).await.is_err());
+    assert!(e.contains("replay miss") && e.contains("call 7 (T)"), "{e}");
+    let e = q6_spike::check_replay(&run, &run.report).unwrap_err();
+    assert!(e.contains("replay miss"), "{e}");
+    // Recorded with the miss as its outcome, the directory is refused as not replayable.
+    std::fs::write(&report, &run.report).unwrap();
+    let e = q6_spike::replay(&r.fixtures).await.unwrap_err();
+    assert!(e.contains("not replayable"), "{e}");
+}
+
+// ---- round 1 review additions ----
+
+/// Replays the fixtures with the recorded report changed (first `from` replaced by `to`).
+async fn replay_with_changed_report(fixtures: &Path, from: &str, to: &str) -> Result<(), String> {
+    let report = fixtures.join(q6_spike::REPORT_FILE);
+    let saved = std::fs::read_to_string(&report).unwrap();
+    assert!(saved.contains(from), "{from}");
+    std::fs::write(&report, saved.replacen(from, to, 1)).unwrap();
+    let Replayed::Run { run, recorded } = q6_spike::replay(fixtures).await.unwrap() else {
+        panic!()
+    };
+    std::fs::write(&report, saved).unwrap();
+    q6_spike::check_replay(&run, &recorded)
+}
+
+/// Tests m1: the n-check and prompt-cache lines are part of the replay-stable comparison (A9).
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_replay_compares_n_check_and_prompt_cache_lines() {
+    let r = fake_run(&BASE, &happy(), true).await;
+    let e = replay_with_changed_report(&r.fixtures, " status=ok", " status=over").await;
+    assert!(e.is_err(), "a changed n-check line was accepted");
+    let from = "prompt-cache B cache_write=8010";
+    let e = replay_with_changed_report(&r.fixtures, from, "prompt-cache B cache_write=1").await;
+    assert!(e.is_err(), "a changed prompt-cache line was accepted");
+}
+
+/// Tests m2: the free-client plumbing must hold for a replay to pass (A9).
+#[tokio::test(flavor = "multi_thread")]
+async fn r2_replay_plumbing_problem_fails() {
+    let r = fake_run(&BASE, &happy(), true).await;
+    let Replayed::Run { mut run, recorded } = q6_spike::replay(&r.fixtures).await.unwrap() else {
+        panic!()
+    };
+    q6_spike::check_replay(&run, &recorded).unwrap();
+    run.plumbing.push("call 1: a reply without usage".into());
+    assert!(q6_spike::check_replay(&run, &recorded).is_err());
+}
+
+/// Tests m3, Codex B3: a report that fails the secret scan is neither written nor printed by
+/// the live test's output path; only the fixed line is.
+#[tokio::test(flavor = "multi_thread")]
+async fn r3_report_failing_the_scan_is_neither_written_nor_printed() {
+    let dir = private_tempdir();
+    let fixtures = dir.path().join("q6_spike");
+    let (client, cap, _fake) = fake_client(&BASE, &happy(), dir.path(), &fixtures, true);
+    // A "secret" every report contains.
+    let secret = "q6-spike report (D65)";
+    let started = q6_spike::Started {
+        client,
+        cap,
+        lock: q6_spike::claim(&fixtures).unwrap(),
+    };
+    let (printed, verdict) = q6_spike::live(started, secret.to_owned(), fixtures.clone()).await;
+    assert_eq!(printed, q6_spike::WITHHELD);
+    assert!(!printed.contains(secret));
+    assert_eq!(verdict, Err("Q6 spike: the report failed the secret scan"));
+    assert!(!fixtures.join(q6_spike::REPORT_FILE).exists());
+}
+
+/// Codex B3: the key quoted by a validator error (Phase 3's repeated descriptions) reaches the
+/// report; the scan withholds it from stdout and from `report.txt`.
+#[tokio::test(flavor = "multi_thread")]
+async fn r3_key_in_a_validator_error_is_not_printed() {
+    let mut replies = happy();
+    let param = |v: Value| {
+        json!({"description": SENTINEL, "value": v, "format_example": "3",
+                                  "valid_range": "a non-negative number"})
+    };
+    let params = json!({"template": TEMPLATE, "parameters": [param(json!(24)), param(json!(0.5))]});
+    replies[3] = reply(OPUS, &params.to_string(), "end_turn", &cached(2000, 900));
+    let dir = private_tempdir();
+    let fixtures = dir.path().join("q6_spike");
+    let (client, cap, _fake) = fake_client(&BASE, &replies, dir.path(), &fixtures, true);
+    let started = q6_spike::Started {
+        client,
+        cap,
+        lock: q6_spike::claim(&fixtures).unwrap(),
+    };
+    let (printed, verdict) = q6_spike::live(started, SENTINEL.to_owned(), fixtures.clone()).await;
+    assert!(!printed.contains(SENTINEL), "{printed}");
+    assert!(verdict.is_err());
+    assert!(!verdict.unwrap_err().contains(SENTINEL));
+    if let Ok(text) = std::fs::read_to_string(fixtures.join(q6_spike::REPORT_FILE)) {
+        assert!(!text.contains(SENTINEL));
+    }
+}
+
+/// Tests m4: `start` returns a budget below the cap, and it reaches the build budget and the
+/// report header.
+#[tokio::test(flavor = "multi_thread")]
+async fn r4_budget_below_the_cap_propagates() {
+    let dir = private_tempdir();
+    let fixtures = dir.path().join("q6_spike");
+    let pairs = [LIVE[0], LIVE[1], LIVE[2], ("ARC_BUDGET_USD", "0.5")];
+    let started = q6_spike::start(env(&pairs), &fixtures).unwrap().unwrap();
+    assert_eq!(started.cap, MicroUsd(500_000));
+    assert_eq!(
+        q6_spike::builder_config(started.cap).max_build_cost,
+        MicroUsd(500_000)
+    );
+    let r = fake_run(&[BASE[0], ("ARC_BUDGET_USD", "0.5")], &happy(), false).await;
+    assert_eq!(r.cap, MicroUsd(500_000));
+    assert_eq!(
+        r.run.report.lines().next().unwrap(),
+        "q6-spike report (D65): cap $0.500000"
+    );
+}
+
+/// Tests m5: the variable refusals come before the directory is looked at (A2 order).
+#[test]
+fn r5_variable_refusals_come_before_the_directory_check() {
+    let dir = private_tempdir();
+    let fixtures = dir.path().join("q6_spike");
+    std::fs::create_dir(&fixtures).unwrap();
+    std::fs::write(fixtures.join("old.json"), "old").unwrap();
+    let e = q6_spike::start(env(&[LIVE[0], LIVE[2], LIVE[3]]), &fixtures).unwrap_err();
+    assert!(e.contains("ARC_LIVE"), "{e}");
+    let e = q6_spike::start(env(&[LIVE[0], LIVE[1], LIVE[3]]), &fixtures).unwrap_err();
+    assert!(e.contains("ANTHROPIC_API_KEY"), "{e}");
+    let e = q6_spike::start(env(&[LIVE[0], LIVE[1], LIVE[2]]), &fixtures).unwrap_err();
+    assert!(e.contains("ARC_BUDGET_USD"), "{e}");
+    assert!(!fixtures.join(q6_spike::LOCK_FILE).exists());
+}
+
+/// Tests m6: the `refused`, `transport` and `setup` labels.
+#[tokio::test(flavor = "multi_thread")]
+async fn r6_refused_transport_and_setup_labels() {
+    let mut replies = happy();
+    replies[0] = reply(OPUS, "no", "refusal", &usage(100, 1));
+    let r = fake_run(&BASE, &replies[..1], false).await;
+    assert!(
+        line(&r.run.report, "outcome S solve: ").starts_with("outcome S solve: refused tries=1 ("),
+        "{}",
+        r.run.report
+    );
+    let mut replies = happy();
+    replies[5] = json!({"type": "error", "error": {"type": "x", "message": "y"}}).to_string();
+    let r = fake_run(&BASE, &replies[..6], false).await;
+    assert!(
+        line(&r.run.report, "outcome J verdict: ")
+            .starts_with("outcome J verdict: transport tries=1 ("),
+        "{}",
+        r.run.report
+    );
+    assert_eq!(q6_spike::label(&Outcome::Other("setup: x".into())), "setup");
+    assert_eq!(q6_spike::label(&Outcome::Other("x".into())), "other");
+}
+
+/// Rust and spec minors: specs that do not deserialise are an error, never an empty list.
+#[test]
+fn r7_bad_specs_are_an_error() {
+    let ok = live_lite::specs_from(vec![
+        json!({"description": "d", "format_example": "1", "valid_range": "r"}),
+    ]);
+    assert_eq!(ok.unwrap().len(), 1);
+    let e = live_lite::specs_from(vec![json!({"description": 1})]).unwrap_err();
+    assert!(e.contains("Phase 3's parameters as T's specs"), "{e}");
 }

@@ -164,8 +164,10 @@ pub(crate) fn clamp_to(value: &str, cap: MicroUsd) -> String {
     }
 }
 
-/// Dollars like `5` or `0.25` (at most 6 decimals, the guard's format) in micro-dollars,
-/// saturating: any amount too large to count is above the cap anyway.
+/// Dollars like `5` or `0.25` (at most 6 decimals) in micro-dollars, checked exactly as the
+/// guard parses `ARC_BUDGET_USD` (`budget::parse_usd`): `None` for anything the guard refuses,
+/// an amount too large to count included, so [`clamp_to`] passes it on unchanged and the guard
+/// refuses it before any call (M5/06 round 1, Codex B4).
 pub(crate) fn dollars(value: &str) -> Option<u64> {
     let t = value.trim();
     let (whole, frac) = t.split_once('.').unwrap_or((t, ""));
@@ -174,8 +176,8 @@ pub(crate) fn dollars(value: &str) -> Option<u64> {
         return None;
     }
     let frac: u64 = format!("{frac:0<6}").parse().ok()?;
-    let whole = whole.parse::<u64>().unwrap_or(u64::MAX);
-    Some(whole.saturating_mul(1_000_000).saturating_add(frac))
+    let whole: u64 = whole.parse().ok()?;
+    whole.checked_mul(1_000_000)?.checked_add(frac)
 }
 
 /// The seed problem (`e2e_build`, the committed build fixtures).
@@ -231,14 +233,21 @@ pub(crate) fn judge_case() -> (CandidateRun, Reference) {
 /// T's Phase 3 specs from Phase 3's actual parameters, as root validation Stage 2 builds them
 /// (description, format example, canonical range; §2.2.1, `validate_root`). `ParameterSpec` is
 /// non-exhaustive: it is read from its serialised form.
-pub(crate) fn specs_of(params: &Parameters) -> Vec<ParameterSpec> {
+pub(crate) fn specs_of(params: &Parameters) -> Result<Vec<ParameterSpec>, String> {
     let specs: Vec<serde_json::Value> = (params.parameters.iter())
         .map(|p| {
             json!({"description": p.description, "format_example": p.format_example,
                    "valid_range": arc_build::validate::canonical_range(&p.valid_range)})
         })
         .collect();
-    serde_json::from_value(serde_json::Value::Array(specs)).unwrap_or_default()
+    specs_from(specs)
+}
+
+/// Parameter specs from their serialised form; a value that is not one is an error (never an
+/// empty list: T would then run on no parameters).
+pub(crate) fn specs_from(specs: Vec<serde_json::Value>) -> Result<Vec<ParameterSpec>, String> {
+    serde_json::from_value(serde_json::Value::Array(specs))
+        .map_err(|e| format!("Phase 3's parameters as T's specs: {}", safe(&e)))
 }
 
 /// What a run does, besides its client and cap (the run profile shared by `live-lite` and the
@@ -534,11 +543,7 @@ pub(crate) struct Executed {
 /// and build the report. Never panics; every failure is an outcome.
 pub(crate) async fn run(client: Arc<LlmClient>, cap: MicroUsd) -> Run {
     let Executed { steps, log, guard } = execute(&client, cap, &LIVE_LITE).await;
-    let mut plumbing = plumbing(&log, guard.as_ref());
-    let dropped = client.call_log_dropped();
-    if dropped > 0 {
-        plumbing.push(format!("{dropped} calls were not logged (log full)"));
-    }
+    let plumbing = run_plumbing(&client, &log, guard.as_ref(), true);
     let passed = plumbing.is_empty() && !steps.iter().any(Step::fails);
     let report = report(cap, &steps, &log, guard.as_ref(), &plumbing, passed);
     Run {
@@ -592,11 +597,12 @@ pub(crate) async fn execute(client: &Arc<LlmClient>, cap: MicroUsd, plan: &Plan)
             let specs = if plan.chained {
                 params.as_ref().map(specs_of)
             } else {
-                Some(specs())
+                Some(Ok(specs()))
             };
             let outcome = match specs {
                 None => Outcome::Skipped,
-                Some(specs) => extract(builder, &specs).await,
+                Some(Err(e)) => Outcome::Other(e),
+                Some(Ok(specs)) => extract(builder, &specs).await,
             };
             steps.push(Role::Target, "extraction", Kind::Structured, start, outcome);
             if plan.calibration {
@@ -843,6 +849,27 @@ pub(crate) fn model_name(m: &str) -> String {
     }
 }
 
+/// The plumbing problems after a run: [`plumbing`] when `guarded` (`live-lite` always: a free
+/// client is itself a problem there), else only [`call_problems`] (a free replay of the Q6
+/// spike, which has no guard); and a full call log.
+pub(crate) fn run_plumbing(
+    client: &LlmClient,
+    log: &[CallRecord],
+    guard: Result<&Option<arc_llm::RunReport>, &String>,
+    guarded: bool,
+) -> Vec<String> {
+    let mut problems = if guarded {
+        plumbing(log, guard)
+    } else {
+        call_problems(log)
+    };
+    let dropped = client.call_log_dropped();
+    if dropped > 0 {
+        problems.push(format!("{dropped} calls were not logged (log full)"));
+    }
+    problems
+}
+
 /// The per-call half of [`plumbing`], which also applies to a free client: every reply carries
 /// usage; no charge above its reservation.
 pub(crate) fn call_problems(log: &[CallRecord]) -> Vec<String> {
@@ -906,6 +933,8 @@ pub(crate) fn opt(v: Option<impl fmt::Display>) -> String {
 /// Token and cost sums of some calls (`u128` tokens: no usage value overflows them).
 #[derive(Default)]
 pub(crate) struct Sums {
+    /// A free client's calls: reserved and refused print as `-` (nothing is ever reserved).
+    free: bool,
     calls: usize,
     reserved: usize,
     input: u128,
@@ -916,6 +945,14 @@ pub(crate) struct Sums {
 }
 
 impl Sums {
+    /// Empty sums; `free` for a free client's calls.
+    pub(crate) fn new(free: bool) -> Self {
+        Self {
+            free,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn add(&mut self, c: &CallRecord) {
         self.calls += 1;
         self.reserved += usize::from(c.reservation.is_some());
@@ -935,17 +972,19 @@ impl Sums {
 
 impl fmt::Display for Sums {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (reserved, refused) = if self.free {
+            ("-".to_owned(), "-".to_owned())
+        } else {
+            (
+                self.reserved.to_string(),
+                (self.calls - self.reserved).to_string(),
+            )
+        };
         write!(
             f,
-            "calls={} reserved={} refused={} in={} out={} cache_read={} cache_write={} cost={}",
-            self.calls,
-            self.reserved,
-            self.calls - self.reserved,
-            self.input,
-            self.output,
-            self.cache_read,
-            self.cache_write,
-            self.cost
+            "calls={} reserved={reserved} refused={refused} in={} out={} cache_read={} \
+             cache_write={} cost={}",
+            self.calls, self.input, self.output, self.cache_read, self.cache_write, self.cost
         )
     }
 }
@@ -988,31 +1027,8 @@ pub(crate) fn report(
 ) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "live-lite report (D62): model {MODEL}, cap {cap}");
-    for step in steps {
-        for i in step.calls.clone() {
-            if let Some(c) = log.get(i) {
-                let _ = writeln!(out, "{}", call_line(i + 1, step, c));
-            }
-        }
-    }
-    let mut total = Sums::default();
-    for role in [Role::Source, Role::Builder, Role::Judge, Role::Target] {
-        let mut sums = Sums::default();
-        for c in log.iter().filter(|c| c.role == role) {
-            sums.add(c);
-        }
-        let _ = writeln!(out, "role {role} {sums}");
-    }
-    for c in log {
-        total.add(c);
-    }
-    let _ = writeln!(out, "total {total}");
-    let _ = writeln!(out, "guard:");
-    let _ = match guard {
-        Ok(Some(r)) => writeln!(out, "{r}"),
-        Ok(None) => writeln!(out, "(free client: no guard)"),
-        Err(e) => writeln!(out, "(report failed: {e})"),
-    };
+    write_calls(&mut out, steps, log, false);
+    write_totals(&mut out, log, guard, false);
     let n = PriceTable::bundled().map_or(0, |p| p.structured_output_tokens());
     let excesses: Vec<(usize, i128)> = (log.iter().enumerate())
         .filter_map(|(i, c)| Some((i + 1, excess(c)?)))
@@ -1064,6 +1080,64 @@ pub(crate) fn report(
     for s in steps {
         let _ = writeln!(out, "outcome {} {}: {}", s.role, s.name, s.outcome);
     }
+    write_verdict(&mut out, steps, plumbing, passed, |s| s.outcome.to_string());
+    out
+}
+
+/// The report's call lines (shared by `live-lite` and the Q6 spike): one per call, in plan
+/// order; with ` ms=<step wall time>` when `ms`.
+pub(crate) fn write_calls(out: &mut String, steps: &[Step], log: &[CallRecord], ms: bool) {
+    for step in steps {
+        for i in step.calls.clone() {
+            if let Some(c) = log.get(i) {
+                let line = call_line(i + 1, step, c);
+                let _ = if ms {
+                    writeln!(out, "{line} ms={}", step.ms)
+                } else {
+                    writeln!(out, "{line}")
+                };
+            }
+        }
+    }
+}
+
+/// The report's per-role and run totals and the guard's report (shared); `free` prints a free
+/// client's reserved and refused counts as `-`.
+pub(crate) fn write_totals(
+    out: &mut String,
+    log: &[CallRecord],
+    guard: Result<&Option<arc_llm::RunReport>, &String>,
+    free: bool,
+) {
+    for role in [Role::Source, Role::Builder, Role::Judge, Role::Target] {
+        let mut sums = Sums::new(free);
+        for c in log.iter().filter(|c| c.role == role) {
+            sums.add(c);
+        }
+        let _ = writeln!(out, "role {role} {sums}");
+    }
+    let mut total = Sums::new(free);
+    for c in log {
+        total.add(c);
+    }
+    let _ = writeln!(out, "total {total}");
+    let _ = writeln!(out, "guard:");
+    let _ = match guard {
+        Ok(Some(r)) => writeln!(out, "{r}"),
+        Ok(None) => writeln!(out, "(free client: no guard)"),
+        Err(e) => writeln!(out, "(report failed: {e})"),
+    };
+}
+
+/// The report's `plumbing:` and `result:` lines (shared); `describe` names a failed step's
+/// outcome.
+pub(crate) fn write_verdict(
+    out: &mut String,
+    steps: &[Step],
+    plumbing: &[String],
+    passed: bool,
+    describe: impl Fn(&Step) -> String,
+) {
     let _ = writeln!(
         out,
         "plumbing: {}",
@@ -1075,7 +1149,7 @@ pub(crate) fn report(
     );
     let failed: Vec<String> = (steps.iter())
         .filter(|s| s.fails())
-        .map(|s| format!("{} {}: {}", s.role, s.name, s.outcome))
+        .map(|s| format!("{} {}: {}", s.role, s.name, describe(s)))
         .collect();
     let _ = if passed {
         writeln!(out, "result: PASS")
@@ -1084,5 +1158,4 @@ pub(crate) fn report(
     } else {
         writeln!(out, "result: FAIL ({})", failed.join("; "))
     };
-    out
 }

@@ -43,7 +43,9 @@
 #![allow(dead_code)]
 
 use std::fmt::Write as _;
-use std::io::ErrorKind;
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Read as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -81,6 +83,18 @@ pub(crate) const PLAN: Plan = Plan {
 };
 /// The report's first line, up to the cap.
 const HEADER: &str = "q6-spike report (D65): cap ";
+/// The marker a recording run holds in its fixture directory (A7, round 1 Codex M1): created
+/// atomically before the emptiness check, removed after `report.txt` is published.
+pub(crate) const LOCK_FILE: &str = ".q6-recording";
+/// Largest `report.txt` replay reads (a report is a few KiB).
+pub(crate) const MAX_REPORT_BYTES: u64 = 1024 * 1024;
+/// Outcome labels a free replay cannot reproduce: a guard or build-budget refusal (`cap`), a
+/// setup error and a transport error are decided before or without a recorded reply. A model
+/// refusal (`refused`) is a recorded 2xx reply and replays.
+pub(crate) const UNREPLAYABLE: [&str; 3] = ["cap", "setup", "transport"];
+/// What the live test prints instead of a report that failed the secret scan (round 1 Codex B3).
+pub(crate) const WITHHELD: &str = "q6-spike report withheld: it failed the fixtures' secret scan, so \
+     it is neither printed nor written (D65); delete the fixture directory and check the run";
 
 /// The fixed fixture directory of the live run (A7). Only the user's run creates it.
 pub(crate) fn fixtures_dir() -> PathBuf {
@@ -126,18 +140,48 @@ pub(crate) fn lookup<E: Fn(&str) -> Option<String>>(
     }
 }
 
-/// Refuse a fixture directory that exists and is not empty (A7: fixtures of two sessions never
-/// mix; delete it to re-record). A missing or empty directory is fine. Reads only.
-pub(crate) fn check_dir(dir: &Path) -> Result<(), String> {
-    match has_entries(dir) {
-        Ok(false) => Ok(()),
-        Ok(true) => Err(format!(
+/// A recording run's hold on its fixture directory ([`LOCK_FILE`]); dropping it removes the
+/// marker.
+#[derive(Debug)]
+pub(crate) struct DirLock {
+    path: PathBuf,
+}
+
+impl Drop for DirLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// A7: take the fixture directory `dir` for one recording run, or refuse. It is created if
+/// missing, then [`LOCK_FILE`] is created atomically in it (`create_new`: of two starters,
+/// exactly one gets it), then the directory must hold nothing else (fixtures of two sessions
+/// never mix; delete it to re-record). On refusal nothing of another run is touched.
+pub(crate) fn claim(dir: &Path) -> Result<DirLock, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = dir.join(LOCK_FILE);
+    match OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            return Err(format!(
+                "{} is held by another Q6 recording ({LOCK_FILE}); if none is running, delete \
+                 the directory to re-record",
+                dir.display()
+            ));
+        }
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
+    let lock = DirLock { path };
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut others = entries.filter(|e| e.as_ref().map_or(true, |e| e.file_name() != LOCK_FILE));
+    if others.next().is_some() {
+        return Err(format!(
             "{} exists and is not empty: delete it to re-record (fixtures of two sessions must \
              not mix)",
             dir.display()
-        )),
-        Err(e) => Err(e),
+        ));
     }
+    Ok(lock)
 }
 
 /// Whether `dir` exists and holds anything (a missing directory holds nothing).
@@ -149,15 +193,27 @@ fn has_entries(dir: &Path) -> Result<bool, String> {
     }
 }
 
-/// A2, A3, A7: the live client of the run and its cap, or `None` (skip) without
-/// `ARC_Q6_SPIKE=1`. In order: the opt-in (nothing read or touched without it); then
-/// `ARC_LIVE=1`, `ANTHROPIC_API_KEY` and a valid `ARC_BUDGET_USD` (an error names the variable,
-/// never a value); then the fixture directory `dir` ([`check_dir`]); only then the client, from
-/// [`lookup`], with its call log on. Nothing is sent here.
+/// A started live run: its client (call log on), its cap and its hold on the fixture directory.
+#[derive(Debug)]
+pub(crate) struct Started {
+    /// The live client.
+    pub(crate) client: LlmClient,
+    /// `min(ARC_BUDGET_USD, Q6_CAP)`.
+    pub(crate) cap: MicroUsd,
+    /// The fixture directory's marker, held until the report is published.
+    pub(crate) lock: DirLock,
+}
+
+/// A2, A3, A7: the live client of the run, or `None` (skip) without `ARC_Q6_SPIKE=1`. In
+/// order: the opt-in (nothing read or touched without it); then `ARC_LIVE=1`,
+/// `ANTHROPIC_API_KEY` and a valid `ARC_BUDGET_USD` (an error names the variable, never a
+/// value); then the client, from [`lookup`], with its call log on (its other setup errors,
+/// named the same way); then the fixture directory `dir` ([`claim`]), so a refusal touches no
+/// file. Nothing is sent here.
 pub(crate) fn start(
     env: impl Fn(&str) -> Option<String>,
     dir: &Path,
-) -> Result<Option<(LlmClient, MicroUsd)>, String> {
+) -> Result<Option<Started>, String> {
     if env(OPT_IN).as_deref().map(str::trim) != Some("1") {
         return Ok(None);
     }
@@ -172,18 +228,37 @@ pub(crate) fn start(
     let cap = BudgetConfig::from_env(&env)
         .map_err(|e| live_lite::setup_error(&LlmError::Budget(e)))?
         .run_cap;
-    check_dir(dir)?;
+    // Every other setup refusal (timeout, monthly cap, ...) comes before the directory is
+    // touched: the client is built (nothing is sent, the recorder writes only on a reply), then
+    // the directory claimed.
     let client = LlmClient::live_from_env(&env).map_err(|e| live_lite::setup_error(&e))?;
-    Ok(Some((client.with_call_log(), cap)))
+    let lock = claim(dir)?;
+    Ok(Some(Started {
+        client: client.with_call_log(),
+        cap,
+        lock,
+    }))
 }
 
-/// Where a recording run writes its report (A7) and the secret the report is scanned for.
-#[derive(Debug, Clone)]
+/// Where a recording run writes its report (A7), the secret the report is scanned for, and the
+/// directory's marker (released after the report is published).
+#[derive(Debug)]
 pub(crate) struct Recording {
     /// The fixture directory.
     pub(crate) dir: PathBuf,
     /// The API key (never printed or written).
     pub(crate) secret: String,
+    /// The hold on `dir` ([`claim`]), if the run took one.
+    pub(crate) lock: Option<DirLock>,
+}
+
+/// Why `report.txt` was not written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WriteError {
+    /// The report failed the secret scan: it is printed nowhere ([`output`]).
+    Scan(String),
+    /// Creating or writing the file failed.
+    Io(String),
 }
 
 /// A finished spike run.
@@ -200,7 +275,21 @@ pub(crate) struct Q6Run {
     /// Whether every step passed and the plumbing holds.
     pub(crate) passed: bool,
     /// Whether `report.txt` was written (recording runs; `Ok` otherwise).
-    pub(crate) written: Result<(), String>,
+    pub(crate) written: Result<(), WriteError>,
+}
+
+/// What the live test prints: the report, unless it failed the secret scan, then only
+/// [`WITHHELD`] (the scan governs stdout as well as `report.txt`).
+pub(crate) fn output(run: &Q6Run) -> String {
+    match &run.written {
+        Ok(()) => run.report.clone(),
+        Err(WriteError::Scan(_)) => WITHHELD.to_owned(),
+        Err(WriteError::Io(e)) => format!(
+            "{}report.txt was not written: {}",
+            run.report,
+            display_safe(e)
+        ),
+    }
 }
 
 /// Run the spike's [`PLAN`] on `client` (call log on) with `cap`, then take the record errors
@@ -212,15 +301,7 @@ pub(crate) async fn run(client: LlmClient, cap: MicroUsd, recording: Option<Reco
     let client = Arc::new(client);
     let Executed { steps, log, guard } = live_lite::execute(&client, cap, &PLAN).await;
     // A free (replay) client has no guard: only the per-call half of the plumbing applies.
-    let mut plumbing = if paid {
-        live_lite::plumbing(&log, guard.as_ref())
-    } else {
-        live_lite::call_problems(&log)
-    };
-    let dropped = client.call_log_dropped();
-    if dropped > 0 {
-        plumbing.push(format!("{dropped} calls were not logged (log full)"));
-    }
+    let mut plumbing = live_lite::run_plumbing(&client, &log, guard.as_ref(), paid);
     match Arc::try_unwrap(client) {
         Ok(client) => {
             if let Err(LlmError::Record { errors, .. }) = client.finish().await {
@@ -237,10 +318,11 @@ pub(crate) async fn run(client: LlmClient, cap: MicroUsd, recording: Option<Reco
         &configs,
         &steps,
         &log,
-        guard.as_ref(),
+        (guard.as_ref(), !paid),
         &plumbing,
         passed,
     );
+    // The recording (and its directory marker) is dropped only after the report is published.
     let written = match recording {
         Some(r) => write_report(&report, &r).await,
         None => Ok(()),
@@ -253,6 +335,29 @@ pub(crate) async fn run(client: LlmClient, cap: MicroUsd, recording: Option<Reco
         passed,
         written,
     }
+}
+
+/// The live test after [`start`]: the run, recorded into `dir` (holding `started`'s marker
+/// until the report is published), and what the test prints ([`output`]) with its verdict, a
+/// fixed text that never quotes the report.
+pub(crate) async fn live(
+    started: Started,
+    secret: String,
+    dir: PathBuf,
+) -> (String, Result<(), &'static str>) {
+    let recording = Recording {
+        dir,
+        secret,
+        lock: Some(started.lock),
+    };
+    let run = run(started.client, started.cap, Some(recording)).await;
+    let verdict = match &run.written {
+        Err(WriteError::Scan(_)) => Err("Q6 spike: the report failed the secret scan"),
+        Err(WriteError::Io(_)) => Err("Q6 spike: report.txt was not written"),
+        Ok(()) if !run.passed => Err("Q6 spike failed; the report above lists each step's outcome"),
+        Ok(()) => Ok(()),
+    };
+    (output(&run), verdict)
 }
 
 /// One line per role the plan uses: model, effort, `max_tokens`, B's cache TTL.
@@ -308,47 +413,23 @@ pub(crate) fn status(excess: i128, n: u64) -> &'static str {
     }
 }
 
-/// The report (format in the module docs).
+/// The report (format in the module docs). `guard` is the guard's report and whether the
+/// client is free.
 fn report(
     cap: MicroUsd,
     configs: &str,
     steps: &[Step],
     log: &[CallRecord],
-    guard: Result<&Option<arc_llm::RunReport>, &String>,
+    guard: (Result<&Option<arc_llm::RunReport>, &String>, bool),
     plumbing: &[String],
     passed: bool,
 ) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "{HEADER}{cap}");
     out.push_str(configs);
-    // (a) calls.
-    for step in steps {
-        for i in step.calls.clone() {
-            if let Some(c) = log.get(i) {
-                let line = live_lite::call_line(i + 1, step, c);
-                let _ = writeln!(out, "{line} ms={}", step.ms);
-            }
-        }
-    }
-    // (b) totals and the guard.
-    for role in [Role::Source, Role::Builder, Role::Judge, Role::Target] {
-        let mut sums = live_lite::Sums::default();
-        for c in log.iter().filter(|c| c.role == role) {
-            sums.add(c);
-        }
-        let _ = writeln!(out, "role {role} {sums}");
-    }
-    let mut total = live_lite::Sums::default();
-    for c in log {
-        total.add(c);
-    }
-    let _ = writeln!(out, "total {total}");
-    let _ = writeln!(out, "guard:");
-    let _ = match guard {
-        Ok(Some(r)) => writeln!(out, "{r}"),
-        Ok(None) => writeln!(out, "(free client: no guard)"),
-        Err(e) => writeln!(out, "(report failed: {e})"),
-    };
+    // (a) calls; (b) totals and the guard.
+    live_lite::write_calls(&mut out, steps, log, true);
+    live_lite::write_totals(&mut out, log, guard.0, guard.1);
     n_check(&mut out, log);
     prompt_cache(&mut out, steps, log);
     // (e) outcomes.
@@ -372,26 +453,9 @@ fn report(
         };
     }
     // (f) plumbing and the verdict.
-    let _ = writeln!(
-        out,
-        "plumbing: {}",
-        if plumbing.is_empty() {
-            "ok".to_owned()
-        } else {
-            plumbing.join("; ")
-        }
-    );
-    let failed: Vec<String> = (steps.iter())
-        .filter(|s| s.fails())
-        .map(|s| format!("{} {}: {}", s.role, s.name, label(&s.outcome)))
-        .collect();
-    let _ = if passed {
-        writeln!(out, "result: PASS")
-    } else if failed.is_empty() {
-        writeln!(out, "result: FAIL (plumbing)")
-    } else {
-        writeln!(out, "result: FAIL ({})", failed.join("; "))
-    };
+    live_lite::write_verdict(&mut out, steps, plumbing, passed, |s| {
+        label(&s.outcome).to_owned()
+    });
     out
 }
 
@@ -475,11 +539,37 @@ pub(crate) async fn scan(text: &str, secret: &str) -> Result<(), String> {
 }
 
 /// A7: write `report` to `report.txt` in the fixture directory if it passes [`scan`].
-async fn write_report(report: &str, r: &Recording) -> Result<(), String> {
-    scan(report, &r.secret).await?;
-    std::fs::create_dir_all(&r.dir).map_err(|e| format!("{}: {e}", r.dir.display()))?;
+async fn write_report(report: &str, r: &Recording) -> Result<(), WriteError> {
+    scan(report, &r.secret).await.map_err(WriteError::Scan)?;
+    let io = |p: &Path, e: std::io::Error| WriteError::Io(format!("{}: {e}", p.display()));
+    std::fs::create_dir_all(&r.dir).map_err(|e| io(&r.dir, e))?;
     let path = r.dir.join(REPORT_FILE);
-    std::fs::write(&path, report).map_err(|e| format!("{}: {e}", path.display()))
+    std::fs::write(&path, report).map_err(|e| io(&path, e))
+}
+
+/// `report.txt` read bounded ([`MAX_REPORT_BYTES`]) and only from a regular file, opened
+/// without blocking or following a link (as replay reads fixtures, D50 c).
+pub(crate) fn read_report(path: &Path) -> Result<String, String> {
+    let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let flags = rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOFOLLOW;
+    let flags = i32::try_from(flags.bits()).map_err(|e| err(&e))?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+        .map_err(|e| err(&e))?;
+    let meta = file.metadata().map_err(|e| err(&e))?;
+    if !meta.is_file() {
+        return Err(err(&"not a regular file"));
+    }
+    let mut text = String::new();
+    file.take(MAX_REPORT_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| err(&e))?;
+    if text.len() as u64 > MAX_REPORT_BYTES {
+        return Err(err(&format!("over {MAX_REPORT_BYTES} bytes")));
+    }
+    Ok(text)
 }
 
 /// A9: the replay-stable part of a report (see the module docs).
@@ -523,14 +613,26 @@ pub(crate) enum Replayed {
 
 /// A9: replay the run recorded in `dir` with the same role configs ([`RoleConfigs::defaults`])
 /// and run settings ([`PLAN`], the recorded cap), offline and free. `NoFixtures` only when `dir`
-/// does not exist or is empty; a directory without `report.txt` is an error.
+/// does not exist or is empty; a directory without `report.txt` ([`read_report`]) is an error,
+/// and so is a recorded run with an outcome a replay cannot reproduce ([`UNREPLAYABLE`]).
 pub(crate) async fn replay(dir: &Path) -> Result<Replayed, String> {
     if !has_entries(dir)? {
         return Ok(Replayed::NoFixtures);
     }
     let path = dir.join(REPORT_FILE);
-    let recorded =
-        std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let recorded = read_report(&path)?;
+    let unreplayable: Vec<&str> = (recorded.lines())
+        .filter(|l| l.starts_with("outcome "))
+        .filter(|l| (UNREPLAYABLE.iter()).any(|w| l.contains(&format!(": {w} tries="))))
+        .collect();
+    if !unreplayable.is_empty() {
+        return Err(format!(
+            "{}: the recorded run is not replayable ({}); do not commit these fixtures, delete \
+             the directory",
+            path.display(),
+            unreplayable.join("; ")
+        ));
+    }
     let cap = report_cap(&recorded).ok_or_else(|| format!("{}: no cap line", path.display()))?;
     let client = LlmClient::replay(RoleConfigs::defaults(), dir).with_call_log();
     let run = run(client, cap, None).await;
@@ -543,6 +645,17 @@ pub(crate) async fn replay(dir: &Path) -> Result<Replayed, String> {
 /// A9: the replayed report reproduces the recorded one's stable part (the differing lines
 /// otherwise), and the plumbing that applies to a free client holds.
 pub(crate) fn check_replay(run: &Q6Run, recorded: &str) -> Result<(), String> {
+    // A replay miss fails on its own, whatever the recorded report says (round 1 Codex M4).
+    let misses: Vec<String> = (run.log.iter().enumerate())
+        .filter(|(_, c)| !c.replied)
+        .map(|(i, c)| format!("call {} ({})", i + 1, c.role))
+        .collect();
+    if !misses.is_empty() {
+        return Err(format!(
+            "replay miss: no recorded reply for {}",
+            misses.join(", ")
+        ));
+    }
     let (want, got) = (stable(recorded), stable(&run.report));
     if want.is_empty() {
         return Err("the recorded report has no replay-stable lines".to_owned());
