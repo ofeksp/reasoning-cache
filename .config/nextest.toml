@@ -106,6 +106,13 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 filter = 'package(arc-build) & binary(=e2e_live_lite)'
 slow-timeout = { period = "120s", terminate-after = 30 }
 
+# The Q6 spike (D65, M5/06, started only by the user with `ARC_Q6_SPIKE=1`): at most 7 sequential
+# paid calls, six on Opus 5.5 at effort `high` (5-15 minutes expected). The same one-hour
+# allowance as live-lite, for the same reason; before the package override (first match wins).
+[[profile.default.overrides]]
+filter = 'package(arc-build) & binary(=e2e_q6_spike)'
+slow-timeout = { period = "120s", terminate-after = 30 }
+
 [[profile.default.overrides]]
 filter = 'package(arc-build)'
 slow-timeout = { period = "60s", terminate-after = 3 }
