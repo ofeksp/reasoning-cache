@@ -167,10 +167,29 @@ pub(crate) struct GroupRun {
 
 /// Longest sleep of the [`run_group`] loop.
 const TICK: Duration = Duration::from_millis(20);
+/// Longest one RSS measurement may hold the [`run_group`] loop (macOS `ps`; Linux reads
+/// `/proc`).
+pub(crate) const RSS_MEASURE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Whether a failed RSS measurement is skipped (it only took too long) rather than ending the
+/// build fail closed (any other failure, as before M5/02b).
+pub(crate) fn skip_measurement(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::TimedOut
+}
 
 /// Runs `cmd` as the leader of a new process group under `options`' rlimits, timeout and RSS
 /// watchdog; the timeout and the watchdog kill the whole group.
 pub(crate) fn run_group(cmd: Command, options: &BuildOptions) -> Result<GroupRun, HostError> {
+    run_group_with(cmd, options, None)
+}
+
+/// [`run_group`], and `cancel` once set (polled every tick, D60 d, M5/02b B2) kills the whole
+/// group too: the run then ends with [`HostError::BuildCancelled`].
+pub(crate) fn run_group_with(
+    cmd: Command,
+    options: &BuildOptions,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<GroupRun, HostError> {
     let invalid = |field, problem| HostError::InvalidConfig { field, problem };
     if options.max_rss_bytes.is_some() && options.rss_poll_interval.is_zero() {
         return Err(invalid(
@@ -211,6 +230,10 @@ pub(crate) fn run_group(cmd: Command, options: &BuildOptions) -> Result<GroupRun
         let opts = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
         match waitid(WaitId::Pid(pid), opts) {
             Ok(Some(_)) => break,
+            Ok(None) if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) => {
+                kill_group(&mut child, group);
+                return Err(HostError::BuildCancelled);
+            }
             Ok(None) if Instant::now() >= deadline => {
                 let group_killed = kill_group(&mut child, group);
                 return Err(HostError::BuildTimeout {
@@ -231,7 +254,8 @@ pub(crate) fn run_group(cmd: Command, options: &BuildOptions) -> Result<GroupRun
             && Instant::now() >= next_rss
         {
             next_rss = Instant::now().checked_add(interval).unwrap_or(deadline);
-            match crate::rss::group_rss(pid.as_raw_nonzero().get()) {
+            let leader = pid.as_raw_nonzero().get();
+            match crate::rss::group_rss_bounded(leader, RSS_MEASURE_TIMEOUT) {
                 Ok(rss) if rss > max => {
                     let group_killed = kill_group(&mut child, group);
                     return Err(HostError::BuildMemoryExceeded {
@@ -241,6 +265,10 @@ pub(crate) fn run_group(cmd: Command, options: &BuildOptions) -> Result<GroupRun
                     });
                 }
                 Ok(_) => {}
+                // A measurement too slow (macOS `ps` on a loaded machine) is skipped, never a
+                // kill: the build goes on, and the cancel, timeout and next measurement are
+                // reached within `RSS_MEASURE_TIMEOUT` (M5/02b B2, Codex M4).
+                Err(e) if skip_measurement(&e) => {}
                 Err(source) => {
                     // Fail closed: a build the watchdog cannot measure does not go on.
                     kill_group(&mut child, group);

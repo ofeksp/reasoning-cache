@@ -178,9 +178,10 @@ pub(crate) fn escape_log(log: &str) -> String {
     out
 }
 
-/// Mount points a build container may have (A8, B2): the root, the two tmpfs, the engine's own
-/// `/proc`, `/sys` and `/dev` trees, the files every engine writes into `/etc` and podman's
-/// `/run/.containerenv`. Anything else (a volume, podman's `mounts.conf` secrets) is a refusal.
+/// Mount points a build container may have (A8, B2): the root, the two tmpfs, the files every
+/// engine writes into `/etc`, podman's `/run/.containerenv`, and under `/proc`, `/sys` and
+/// `/dev` only [`ENGINE_MOUNTS`]. Anything else (a volume, podman's `mounts.conf` secrets, any
+/// other mount in those trees) is a refusal (D60 d, M5/02b D3).
 fn mount_allowed(point: &str) -> bool {
     let exact = [
         "/",
@@ -191,12 +192,52 @@ fn mount_allowed(point: &str) -> bool {
         "/etc/resolv.conf",
         "/run/.containerenv",
     ];
-    let trees = ["/proc", "/sys", "/dev"];
-    exact.contains(&point)
-        || trees
-            .iter()
-            .any(|t| point == *t || point.strip_prefix(t).is_some_and(|r| r.starts_with('/')))
+    exact.contains(&point) || ENGINE_MOUNTS.contains(&point)
 }
+
+/// The engines' own mounts under `/proc`, `/sys` and `/dev` (D60 d, M5/02b D3; sources there):
+/// the base mounts and docker's (moby `oci/defaults.go`) and podman's (containers/common
+/// `pkg/config` defaults) masked and read-only paths, the devices rootless podman bind-mounts
+/// (the OCI runtime spec's default devices), and every one the 02a/02b colima runs recorded.
+pub(crate) const ENGINE_MOUNTS: [&str; 32] = [
+    // Base mounts (docker and podman; all recorded on colima).
+    "/proc",
+    "/dev",
+    "/dev/pts",
+    "/dev/mqueue",
+    "/dev/shm",
+    "/sys",
+    "/sys/fs/cgroup",
+    // Read-only paths (docker; podman adds `/proc/asound`).
+    "/proc/bus",
+    "/proc/fs",
+    "/proc/irq",
+    "/proc/sys",
+    "/proc/sysrq-trigger",
+    "/proc/asound",
+    // Masked paths (docker and podman).
+    "/proc/acpi",
+    "/proc/interrupts",
+    "/proc/kcore",
+    "/proc/keys",
+    "/proc/latency_stats",
+    "/proc/timer_list",
+    "/proc/timer_stats",
+    "/proc/sched_debug",
+    "/proc/scsi",
+    "/sys/firmware",
+    "/sys/devices/virtual/powercap",
+    // Masked paths (podman only).
+    "/sys/fs/selinux",
+    "/sys/dev/block",
+    // Default devices bind-mounted by rootless podman (OCI runtime spec, "Default Devices").
+    "/dev/null",
+    "/dev/zero",
+    "/dev/full",
+    "/dev/random",
+    "/dev/urandom",
+    "/dev/tty",
+];
 
 /// Checks the probe's report (A8): every fact must be present and in force; unknown, repeated
 /// or unparseable lines are a refusal. `cpus` is the CPU limit the run was given.

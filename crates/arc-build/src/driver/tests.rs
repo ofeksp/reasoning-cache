@@ -479,32 +479,51 @@ fn faulty_build(
     Err(HostError::InvalidComponent)
 }
 
+/// D46 e: a failed build leaves no component; a successful one leaves exactly the listed ones.
+/// M5/02b A3 (security round 1 M1): a store holding a component file it did not publish (here
+/// `multiply`'s real component planted under `add`'s name, a hand-made or copied file) is
+/// refused before any call, and the file is left as it was.
 #[tokio::test(flavor = "multi_thread")]
-async fn d6_sweep_keeps_pre_existing_files_and_listed_components() {
+async fn d6_sweep_keeps_listed_components_and_planted_ones_are_refused() {
     let rig = Rig::new(cfg(1));
     let store = rig.store();
     fs::create_dir(&store).unwrap();
     fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
-    let stray: OsString = format!("{}.wasm", "0".repeat(64)).into();
-    fs::write(store.join(&stray), b"not a component").unwrap();
-    // A failed build: only the stray stays.
+    // A failed build: nothing stays.
     let mut models = attempt_replies(&analysis(), ENTRY_RS);
     models.push(extracted(24, 0.5));
     rig.script(&models, &[PASS, PASS, PASS, &fail(&["no"])]);
     err(rig.build().await);
-    assert_eq!(rig.wasm_files(), BTreeSet::from([stray.clone()]));
-    // A successful build: the listed components and the stray.
+    assert_eq!(rig.wasm_files(), BTreeSet::new());
+    // A planted component: refused before any call, left untouched.
+    let planted = store.join(wasm_name(ADD_RS));
+    let multiply = memo_build(MULTIPLY_RS, &SourceGate::default(), &store, &build_config());
+    fs::write(&planted, &multiply.unwrap().bytes).unwrap();
     let rig2 = Rig::new(cfg(1));
     let mut models = attempt_replies(&analysis(), ENTRY_RS);
     models.push(extracted(24, 0.5));
     rig2.script(&models, &[PASS; 5]);
+    let e = err(build_cache(seed_texts(), &store, rig2.key(), &rig2.env).await);
+    assert!(
+        matches!(e.error, BuildError::LeftoverComponents { count: 1, .. }),
+        "{e:?}"
+    );
+    assert_eq!(rig2.requests(), (0, 0, 0), "refused before any call");
+    let planted_bytes = fs::read(&planted).unwrap();
+    assert_eq!(
+        planted_bytes,
+        memo_build(MULTIPLY_RS, &SourceGate::default(), &store, &build_config())
+            .unwrap()
+            .bytes
+    );
+    // Without it, a successful build: exactly the listed components.
+    fs::remove_file(&planted).unwrap();
     let out = ok(build_cache(seed_texts(), &store, rig2.key(), &rig2.env).await);
     assert_eq!(out.attempts, 1);
-    let mut expected: BTreeSet<OsString> = [MULTIPLY_RS, ADD_RS, ENTRY_RS]
+    let expected: BTreeSet<OsString> = [MULTIPLY_RS, ADD_RS, ENTRY_RS]
         .iter()
         .map(|s| wasm_name(s))
         .collect();
-    expected.insert(stray);
     assert_eq!(rig.wasm_files(), expected);
 }
 
@@ -727,8 +746,9 @@ async fn d6_a_dropped_future_sweeps_built_components_and_unlocks() {
     drop(lock_store(&store, &crate::test_support::scratch_key()).unwrap());
 }
 
-/// Builds as `memo_build`, then makes the store group-writable once the root is built, so the
-/// final `CacheStore::save` refuses the directory.
+/// Builds as `memo_build`; once the root is built, overwrites the component `multiply`
+/// published at its acceptance, so the final `CacheStore::save` refuses its digest (the store
+/// must stay usable for the root's own publication, M5/02b A2).
 fn build_then_break_store(
     source: &str,
     gate: &SourceGate,
@@ -737,7 +757,7 @@ fn build_then_break_store(
 ) -> Result<BuiltComponent, HostError> {
     let built = memo_build(source, gate, dir, cfg);
     if source.contains("host::lm") {
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o770)).unwrap();
+        fs::write(dir.join(wasm_name(MULTIPLY_RS)), b"TAMPERED").unwrap();
     }
     built
 }
@@ -750,7 +770,6 @@ async fn d6_a_failed_save_sweeps_every_component() {
     models.push(extracted(24, 0.5));
     rig.script(&models, &[PASS; 5]);
     let e = err(rig.build().await);
-    fs::set_permissions(rig.store(), fs::Permissions::from_mode(0o700)).unwrap();
     assert!(matches!(e.error, BuildError::Store(_)), "{e:?}");
     assert!(rig.wasm_files().is_empty(), "{:?}", rig.wasm_files());
     assert!(!rig.store().join(MANIFEST_FILE).exists());
@@ -1367,3 +1386,4 @@ async fn a_narration_only_difference_is_judged() {
 }
 
 mod pure_tests;
+mod staging;

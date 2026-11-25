@@ -1,5 +1,6 @@
 //! Live-run guards (M5/02 A; D60, D58 c): a live build checks the container build environment
-//! before the client is built and is then refused until D55 (e) (A10); the removed
+//! before the client is built, sweeps leftover containers and then reaches the client (M5/02b
+//! C1: 02a's A10 refusal is lifted); the removed
 //! `ARC_ALLOW_HOST_BUILD` is an error; a store directory that is or contains the signing key's
 //! directory is refused. No test here builds a paid client or touches the real state
 //! directory, even with a guard broken: every run goes through `run_with_key` with a key in a
@@ -222,11 +223,13 @@ fn a4_each_container_refusal_creates_nothing_and_sends_nothing() {
     }
 }
 
-/// A1, A9, A10: with a fully working (fake) container environment the live path checks it for
-/// a container config that resolved no host toolchain, then is still refused naming D55 (e):
-/// zero requests (no live variable read, so no client), no store, key or ledger.
+/// A1, A9; M5/02b C1, D2: with a fully working (fake) container environment the live path
+/// checks it for a container config that resolved no host toolchain, sweeps leftover
+/// containers once and then **reaches the client**: the live variables are read and the
+/// client's tripwire (a bad `ARC_HTTP_TIMEOUT_SECS`) stops it before its budget guard and any
+/// request. No store or key is created; no build container started.
 #[test]
-fn a1_a9_a10_a_working_container_environment_is_still_refused_for_d55_e() {
+fn c1_a_working_container_environment_reaches_the_client() {
     let engine = FakeEngine::working();
     let dir = private_tempdir();
     let args = live_args(dir.path());
@@ -241,24 +244,45 @@ fn a1_a9_a10_a_working_container_environment_is_still_refused_for_d55_e() {
     let ran = run_checked(&args, &LIVE_VARS, &check);
     let e = ran.result.as_ref().unwrap_err();
     assert_eq!(e.code, 1);
-    for needle in [
-        "D55 e",
-        "nothing was sent",
-        "--replay DIR",
-        "container build environment is ready",
-    ] {
-        assert!(e.message.contains(needle), "{needle}: {}", e.message);
+    assert!(e.message.contains("live client"), "{}", e.message);
+    assert!(e.message.contains("ARC_HTTP_TIMEOUT_SECS"), "{}", e.message);
+    for stale in ["D55 e", "refused until", "M5/02b"] {
+        assert!(!e.message.contains(stale), "{stale}: {}", e.message);
     }
-    assert!(
-        !e.message.contains("toolchain"),
-        "A9: not a toolchain refusal: {}",
-        e.message
-    );
+    // The tripwire stops the client before its budget guard (`ARC_BUDGET_USD`).
+    for name in ["ARC_LIVE", "ANTHROPIC_API_KEY", "ARC_HTTP_TIMEOUT_SECS"] {
+        assert!(
+            ran.asked.iter().any(|k| k == name),
+            "{name}: {:?}",
+            ran.asked
+        );
+    }
     assert_eq!(*seen.borrow(), Some(true), "A9: no host toolchain resolved");
-    assert_nothing_created(dir.path(), &ran);
-    // A1, A8: the engine was checked, the probe ran, and no build container was started.
+    assert!(!dir.path().join("store").exists());
+    assert!(!ran.keyed, "the key comes after the client");
+    // A8: the probe ran; D2: one sweep (`ps`), before the client; no build container.
     assert_eq!(engine.started("probe"), 1, "{:?}", engine.calls());
+    let ps = engine.calls().into_iter().filter(|c| c[0] == "ps").count();
+    assert_eq!(ps, 1, "{:?}", engine.calls());
     assert_eq!(engine.builds_started(), 0);
+}
+
+/// M5/02b D2: an engine error during the sweep is only a warning: the run still reaches the
+/// client, as above.
+#[test]
+fn d2_a_sweep_engine_error_does_not_stop_the_build() {
+    let engine = FakeEngine::working().with_failing("ps");
+    let dir = private_tempdir();
+    let args = live_args(dir.path());
+    let check = |c: &FunctionBuildConfig, j: &ContainerJobs| engine.check_in(c, j);
+    let ran = run_checked(&args, &LIVE_VARS, &check);
+    let e = ran.result.as_ref().unwrap_err();
+    assert!(e.message.contains("live client"), "{}", e.message);
+    assert!(ran.asked.iter().any(|k| k == "ARC_LIVE"), "{:?}", ran.asked);
+    assert!(
+        engine.calls().iter().any(|c| c[0] == "ps"),
+        "the failing sweep ran"
+    );
 }
 
 /// A1: the live config builds in the checked container (every candidate and the D52 f probe
@@ -424,7 +448,7 @@ fn c4_an_interrupt_during_the_container_checks_removes_the_probe() {
 
 /// Round 2 m6 (C4): through `run_with_key`, the first signal during the container checks
 /// reaches `preflight` (the installed handler's receiver is polled): the probe is removed and
-/// the run exits 130 without the A10 refusal; nothing is created or sent.
+/// the run exits 130 before the sweep and the client; nothing is created or sent.
 #[test]
 fn c4_run_with_key_polls_the_signal_during_the_container_checks() {
     let engine = FakeEngine::working().with_blocking("probe", Duration::from_secs(60));
@@ -649,4 +673,97 @@ fn c1_an_ancestor_of_the_real_key_dir_behind_a_symlink_is_refused() {
     std::os::unix::fs::symlink(elsewhere.join("real"), dir.path().join("home")).unwrap();
     let key_dir = dir.path().join("home/state/reasoning-cache");
     assert_key_refusal(&elsewhere, &key_dir);
+}
+
+// ---- M5/02b round 1 ---------------------------------------------------------------------------
+
+/// M5/02b A3 (tests n2, round 2): a store refused for leftover components says how to proceed.
+#[test]
+fn a_store_with_leftover_components_names_the_remedy() {
+    let failure = BuildFailure {
+        error: BuildError::LeftoverComponents {
+            dir: PathBuf::from("/s/store"),
+            count: 2,
+        },
+        attempts: 0,
+        spent: MicroUsd::ZERO,
+        reserved: MicroUsd::ZERO,
+        usage: arc_build::PipelineUsage::default(),
+    };
+    let text = failure_text(&failure);
+    assert!(text.contains("2 component file(s)"), "{text}");
+    assert!(
+        text.contains("pass another --store DIR, or remove /s/store (or its .wasm files)"),
+        "{text}"
+    );
+}
+
+/// Spec 4, tests m5 (round 1): the second signal exits at once with 130 after saying so; the
+/// first only prints the stopping line and is handed on. One signal alone never exits.
+#[tokio::test]
+async fn a_second_signal_exits_130_naming_it() {
+    let said = std::sync::Mutex::new(Vec::<String>::new());
+    let code = std::sync::Mutex::new(None);
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+    tx.send("SIGINT").await.unwrap();
+    tx.send("SIGTERM").await.unwrap();
+    let say = |s: &str| said.lock().unwrap().push(s.to_owned());
+    let exit = |c| *code.lock().unwrap() = Some(c);
+    relay_signals(rx, first_tx, say, exit).await;
+    assert_eq!(first_rx.await.unwrap(), "SIGINT");
+    let said = said.into_inner().unwrap();
+    assert_eq!(said[0], STOPPING);
+    assert!(
+        said[1].contains("SIGTERM again: exiting now without cleanup"),
+        "{said:?}"
+    );
+    assert_eq!(code.into_inner().unwrap(), Some(i32::from(INTERRUPTED)));
+    // One signal, then no more: no exit.
+    let code = std::sync::Mutex::new(None);
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let (first_tx, _first_rx) = tokio::sync::oneshot::channel();
+    tx.send("SIGINT").await.unwrap();
+    drop(tx);
+    relay_signals(rx, first_tx, |_| {}, |c| *code.lock().unwrap() = Some(c)).await;
+    assert_eq!(code.into_inner().unwrap(), None);
+}
+
+/// Codex M2 (round 1): a container removal left unconfirmed by a build that was abandoned
+/// (here cancelled, as the deadline's drop does) is still reported, naming the job, once the
+/// runtime has drained without an interrupt.
+#[test]
+fn an_unconfirmed_removal_after_the_deadline_is_reported() {
+    let engine = FakeEngine::working().with_blocking_builds(Duration::from_secs(60));
+    let dir = private_tempdir();
+    let check = |c: &FunctionBuildConfig, j: &ContainerJobs| engine.check_in(c, j);
+    let config = live_build_config(
+        &dir.path().join("store"),
+        &|_| None,
+        &check,
+        &ContainerJobs::default(),
+    )
+    .unwrap();
+    let _ = engine.clone().with_failing("rm");
+    let container = config.container().cloned();
+    let cancel = arc_host::function_build::BuildCancel::default();
+    let config = config.with_cancel(cancel.clone());
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let cache = dir.path().join("cache");
+    runtime.spawn_blocking(move || {
+        let source = "pub fn run() -> Result<(), String> {\n    Ok(())\n}\n";
+        let _ =
+            arc_host::build_component(source, &arc_host::SourceGate::default(), &cache, &config);
+    });
+    wait_started(&engine, "build");
+    cancel.cancel();
+    let note = drain_then_report(runtime, container.as_ref()).expect("no note");
+    let job = engine.jobs("build").pop().unwrap();
+    assert!(note.contains(&job), "{note}");
+    assert!(note.contains("not confirmed"), "{note}");
+    // Nothing left to report a second time.
+    assert_eq!(container.unwrap().take_unconfirmed(), Vec::<String>::new());
 }

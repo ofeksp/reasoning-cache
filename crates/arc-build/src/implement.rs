@@ -13,19 +13,33 @@
 //! next feedback. The first accepted function is registered under its planned description.
 //! Reuse, J and registration rules are D41.
 //!
-//! **Cancellation:** host work runs in `spawn_blocking` tasks, which dropping the
-//! [`Builder::implement`] future does not stop: an in-flight build keeps running (up to its
-//! timeout) and holding its work- and target-directory locks. The B and J calls already made
-//! stay paid. The library changes only in one step after J passes (copy-on-write, D41 e):
+//! **Staging and publication** (D60 d, M5/02b): a candidate's build returns its component's
+//! bytes and writes nothing (`build_component`); they stay in memory (at most
+//! `max_wasm_bytes`) through the compile, the checks and the judge, and only a candidate J
+//! passed is published under its component name (`publish_component`, which never replaces an
+//! entry), just before it is registered. A rejected candidate, and the D52 (f) probe, leave no
+//! file under a component name. A written candidate byte-identical to one whose component this
+//! environment published (any attempt of this build) is not rebuilt: the file is read (capped,
+//! never through a symlink), must still hold the digest recorded at publication, and is
+//! compiled and checked like a built one (A3, amended). A file under a component name that this
+//! environment did not publish is never reused; `build_cache` refuses a store holding one
+//! before any paid call.
+//!
+//! **Cancellation:** host work runs in `spawn_blocking` tasks. Dropping the
+//! [`Builder::implement`] future cancels the build or probe it was waiting for (each has its
+//! own `BuildCancel`): its lock wait ends and its cargo process group, or its container, is
+//! killed, so the blocking thread returns soon after (B2, B3). A publication the dropped
+//! future was waiting for has either completed or never writes (B1). The B and J calls already
+//! made stay paid. The library changes only in one step after J passes (copy-on-write, D41 e):
 //! dropping the future earlier, or during registration, leaves it exactly as it was, and the
 //! accepted candidate is discarded.
 //!
 //! **Cost and cleanup** (D43): every B and J call is metered against the build's
 //! [`crate::BuildBudget`]; a refusal ends the loop ([`ImplementError::CostCap`]). When
-//! `implement` returns, on every path, or its future is dropped, the components this call
-//! built are removed from the cache directory, except the accepted one and any library
-//! entry's; a file that existed before the call is never removed. Removal is best-effort. A
-//! build still running in a blocking task when the future is dropped can leave its one file.
+//! `implement` returns, on every path, or its future is dropped, a component this call
+//! published is removed from the cache directory unless it was registered (also when the future
+//! is dropped while the publication writes); a file that existed before the call is never
+//! removed. Removal is best-effort.
 //!
 //! **Pipeline caps** (D52 e): every candidate build is counted against the build budget's
 //! `max_candidate_builds` before it starts, as every B and J call is in the shared re-ask loop.
@@ -34,15 +48,18 @@
 //! is fed back to B only if a known-good probe source still builds in the same environment;
 //! otherwise the environment is broken and the loop ends with a host fault.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use arc_core::{Context, ContextConfig, ContextError, Outputs, RegistryError, Value};
 use arc_embed::Embedder;
+use arc_host::function_build::{
+    BuildCancel, Published, component_file_name, existing_component, publish_component,
+};
 use arc_host::{
     BuiltComponent, CacheModule, ComponentDigest, ExecError, Executor, FunctionBuildConfig,
-    FunctionRegistry, HostError, SourceGate, build_component, function_build::component_file_name,
+    FunctionRegistry, HostError, SourceGate, build_component,
 };
 use arc_llm::Role;
 use serde::{Deserialize, Serialize};
@@ -57,7 +74,8 @@ use crate::narration::{self, NarrationError};
 use crate::phases::{Asker, Builder, MAX_PROBLEMS, check_len};
 use crate::{BuilderConfig, prompts, validate};
 
-/// Builds one source file into a component (`arc_host::build_function_with_config`'s shape).
+/// Builds one source file into a component without publishing it (`arc_host::build_component`'s
+/// shape; publication is [`publish`], at acceptance).
 pub(crate) type BuildFn =
     fn(&str, &SourceGate, &Path, &FunctionBuildConfig) -> Result<BuiltComponent, HostError>;
 /// Runs the static narration check (`narration::check`'s shape).
@@ -79,6 +97,23 @@ pub struct HostEnv {
     narration_fn: NarrationFn,
     /// The build's primitive meter, when its executor has metered `LlmPrimitives` (D46 f).
     meter: Option<Arc<PrimitiveMeter>>,
+    /// The components this environment published (A3): component name -> digest. Only these
+    /// are reused; a file under a component name that is not here is never trusted.
+    published: Arc<Mutex<BTreeMap<String, ComponentDigest>>>,
+    /// Tests only: where a publication waits (M5/02b B1).
+    #[cfg(test)]
+    pub(crate) hooks: PublishHooks,
+}
+
+/// Tests only: barriers a publication waits on. `before` twice before it takes its ticket (a
+/// queued publication), `during` twice after writing while it holds the ticket (a write in
+/// progress), `after` once when it is done (the test's acknowledgement).
+#[cfg(test)]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PublishHooks {
+    pub(crate) before: Option<Arc<std::sync::Barrier>>,
+    pub(crate) during: Option<Arc<std::sync::Barrier>>,
+    pub(crate) after: Option<Arc<std::sync::Barrier>>,
 }
 
 impl HostEnv {
@@ -101,7 +136,21 @@ impl HostEnv {
             build_fn: build_component,
             narration_fn: narration::check,
             meter: None,
+            published: Arc::default(),
+            #[cfg(test)]
+            hooks: PublishHooks::default(),
         }
+    }
+
+    /// Records `source`'s component as published by this environment and registered (A3).
+    fn record(&self, source: &str, digest: ComponentDigest) {
+        lock(&self.published).insert(component_file_name(source), digest);
+    }
+
+    /// Tests only: [`Self::record`].
+    #[cfg(test)]
+    pub(crate) fn record_published(&self, source: &str, digest: ComponentDigest) {
+        self.record(source, digest);
     }
 
     /// The same, building into `cache_dir`.
@@ -387,9 +436,18 @@ impl Inputs {
     }
 }
 
-/// A candidate that passed 03a's checks: its component path, module, build-returned digest
-/// (D45 e) and run (D39 c).
-type Accepted = (PathBuf, Arc<CacheModule>, ComponentDigest, CandidateRun);
+/// A candidate's component: its path in the cache directory, its module, the digest of the
+/// bytes it was compiled from (D45 e) and, for one built by this candidate, those bytes, which
+/// are published only if the candidate is accepted (D60 d).
+struct Component {
+    path: PathBuf,
+    module: Arc<CacheModule>,
+    digest: ComponentDigest,
+    unpublished: Option<Vec<u8>>,
+}
+
+/// A candidate that passed 03a's checks: its component and run (D39 c).
+type Accepted = (Component, CandidateRun);
 
 /// What one candidate is checked with: the host, the callees' registry, the config and the
 /// build budget that counts its build (D52 e).
@@ -482,35 +540,25 @@ impl Builder {
                 .await)
                 .map_err(|e| phase_error(function(), e, false))?;
             let checks = Checks(env, library.registry(), cfg, self.budget());
-            let outcome = (target.try_candidate(&reply, &checks, &mut cleanup))
+            let outcome = (target.try_candidate(&reply, &checks))
                 .await
                 .map_err(|e| run_error(function(), e, iteration))?;
             let found = match outcome {
-                Ok((component, module, digest, run)) => {
+                Ok((built, run)) => {
                     let verdict = (judge.judge(&run, &reference).await)
                         .map_err(|e| phase_error(function(), e, true))?;
                     match verdict {
                         Verdict::Pass => {
-                            let (source, reused) = match reply.choice {
-                                Choice::Written(source) => (source, None),
-                                Choice::Reused(hit) => {
-                                    (hit.entry.source.clone(), Some(hit.description.clone()))
-                                }
-                            };
-                            let candidate = Candidate {
-                                function: function(),
-                                digest,
-                                test_inputs: reply.inputs.test().cloned(),
-                                source,
-                                reused,
-                                component,
-                                module,
-                                iterations: iteration,
-                                run,
-                            };
-                            target.register(&candidate, library).await.map_err(host)?;
-                            cleanup.keep.insert(candidate.component.clone());
-                            return Ok(candidate);
+                            let accepted = (built, run);
+                            let candidate = target.accept(
+                                env,
+                                reply,
+                                accepted,
+                                iteration,
+                                library,
+                                &mut cleanup,
+                            );
+                            return candidate.await.map_err(host);
                         }
                         Verdict::Fail { critiques, .. } => critiques
                             .into_iter()
@@ -573,6 +621,50 @@ impl Builder {
 }
 
 impl Target<'_> {
+    /// The candidate J passed (D41 e, D60 d A2): its component published at acceptance only,
+    /// never replacing, then registered and, if this call created it, recorded for reuse (A3:
+    /// only components this environment created; a library hit's component may live elsewhere).
+    async fn accept(
+        &self,
+        env: &HostEnv,
+        reply: Checked<'_>,
+        (built, run): Accepted,
+        iterations: u32,
+        library: &mut FunctionLibrary,
+        cleanup: &mut Cleanup,
+    ) -> Result<Candidate, HostFault> {
+        let (source, reused) = match reply.choice {
+            Choice::Written(source) => (source, None),
+            Choice::Reused(hit) => (hit.entry.source.clone(), Some(hit.description.clone())),
+        };
+        // Published here (`None`: reused, already recorded); a component this call created
+        // is the D43 h cleanup's until it is registered.
+        let created = match built.unpublished {
+            Some(bytes) => publish(env, &source, bytes).await?,
+            None => false,
+        };
+        if created {
+            cleanup.built.push(built.path.clone());
+        }
+        let candidate = Candidate {
+            function: self.function.id.clone(),
+            digest: built.digest,
+            test_inputs: reply.inputs.test().cloned(),
+            source,
+            reused,
+            component: built.path,
+            module: built.module,
+            iterations,
+            run,
+        };
+        self.register(&candidate, library).await?;
+        cleanup.keep.insert(candidate.component.clone());
+        if created {
+            env.record(&candidate.source, candidate.digest);
+        }
+        Ok(candidate)
+    }
+
     /// Registers the accepted `candidate` under exactly its planned description, with its
     /// source and planned I/O (D41 e).
     async fn register(
@@ -748,60 +840,62 @@ impl Target<'_> {
         &self,
         reply: &Checked<'_>,
         checks: &Checks<'_>,
-        cleanup: &mut Cleanup,
     ) -> Result<Result<Accepted, Vec<Feedback>>, RunError> {
-        let (component, module, digest) = match &reply.choice {
-            Choice::Written(source) => match self.build(source, checks, cleanup).await? {
+        let component = match &reply.choice {
+            Choice::Written(source) => match self.build(source, checks).await? {
                 Ok(built) => built,
                 Err(found) => return Ok(Err(found)),
             },
-            Choice::Reused(h) => (
-                h.entry.component.clone(),
-                Arc::clone(&h.module),
-                h.entry.digest,
-            ),
+            Choice::Reused(h) => Component {
+                path: h.entry.component.clone(),
+                module: Arc::clone(&h.module),
+                digest: h.entry.digest,
+                unpublished: None,
+            },
         };
         let (Inputs::Phase3(payload) | Inputs::Test(payload)) = reply.inputs.clone();
         let Checks(env, registry, ..) = *checks;
-        let run = run_function(self.function, &module, payload, env, registry, self.root).await?;
-        Ok(run.map(|run| (component, module, digest, run)))
+        let module = &component.module;
+        let run = run_function(self.function, module, payload, env, registry, self.root).await?;
+        Ok(run.map(|run| (component, run)))
     }
 
     /// Builds a written candidate through every check (D39 c): `Ok(Err(feedback))` when B's
-    /// code failed one, `Err` on a host fault, a broken build environment (D52 f) or a refused
-    /// build (the build cap, D52 e: counted before the build starts).
+    /// code failed one, `Err` on a host fault, a broken build environment (D52 f), a refused
+    /// build (the build cap, D52 e: counted before the build starts) or a cancelled config. A
+    /// source byte-identical to one whose component this environment published is not built
+    /// (A3, D60 d): that file is read and must still hold the recorded digest, then compiled;
+    /// any fault with it is the host's, never feedback. A build is cancelled with its config
+    /// or if this future is dropped (B2).
     async fn build(
         &self,
         written: &str,
         checks: &Checks<'_>,
-        cleanup: &mut Cleanup,
-    ) -> Result<Result<(PathBuf, Arc<CacheModule>, ComponentDigest), Vec<Feedback>>, RunError> {
+    ) -> Result<Result<Component, Vec<Feedback>>, RunError> {
         let Checks(env, _, cfg, budget) = *checks;
-        let cap = |c| RunError::CostCap(CostCapError::Pipeline(c));
-        budget.start_build().map_err(cap)?;
-        let (source, gate, build_config, dir, build_fn) = (
-            written.to_owned(),
-            Arc::clone(&env.gate),
-            Arc::clone(&env.build),
-            env.cache_dir.clone(),
-            env.build_fn,
-        );
-        // The build's content-addressed output (D35), checked before the build: a file that
-        // was already there is not this call's to remove (D43 h).
-        // Any other path the build returns is never removed.
-        let expected = dir.join(component_file_name(&source));
-        let probe = expected.clone();
-        let (existed, built) = blocking(move || {
-            // Fail closed: only "not found" counts as absent, so an unreadable entry is
-            // never this call's to remove.
-            let existed = !matches!(probe.symlink_metadata(),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound);
-            (existed, build_fn(&source, &gate, &dir, &build_config))
-        })
-        .await?;
-        if !existed && built.as_ref().is_ok_and(|b| b.path == expected) {
-            cleanup.built.push(expected);
-        }
+        let recorded = lock(&env.published)
+            .get(&component_file_name(written))
+            .copied();
+        let reused = recorded.is_some();
+        let built = if let Some(digest) = recorded {
+            Ok(reuse_published(env, written, digest).await?)
+        } else {
+            if env.build.is_cancelled() {
+                return Err(HostFault::Build(HostError::BuildCancelled).into());
+            }
+            let cap = |c| RunError::CostCap(CostCapError::Pipeline(c));
+            budget.start_build().map_err(cap)?;
+            let (config, cancel) = env.build.for_one_build();
+            let _stop = CancelOnDrop(cancel);
+            let (source, gate, dir, build_fn) = (
+                written.to_owned(),
+                Arc::clone(&env.gate),
+                env.cache_dir.clone(),
+                env.build_fn,
+            );
+            // The source gate runs once, inside the build (on this blocking thread).
+            blocking(move || build_fn(&source, &gate, &dir, &config)).await?
+        };
         let source = written.to_owned();
         let (narration_cfg, check) = (cfg.clone(), env.narration_fn);
         let narration =
@@ -837,14 +931,25 @@ impl Target<'_> {
             return Ok(Err(found));
         };
 
-        // The bytes the build digested, never the file again (D45 e).
+        // The bytes the build (or the read) digested, never the file again (D45 e); compiled
+        // under the D60 c watchdog.
         let exec = Arc::clone(&env.executor);
-        let compiled = blocking(move || CacheModule::compile(exec.engine(), &bytes)).await?;
-        let module = match compiled {
-            Ok(module) => Arc::new(module),
+        let compiled = blocking(move || {
+            CacheModule::compile(exec.engine(), &bytes).map(|module| (module, bytes))
+        })
+        .await?;
+        let (module, bytes) = match compiled {
+            Ok(compiled) => compiled,
+            // A published file that does not compile is not B's code (A3).
+            Err(e) if reused => return Err(HostFault::Build(e).into()),
             Err(e) => return Ok(Err(host_feedback(e)?)),
         };
-        Ok(Ok((path, module, digest)))
+        Ok(Ok(Component {
+            path,
+            module: Arc::new(module),
+            digest,
+            unpublished: (!reused).then_some(bytes),
+        }))
     }
 }
 
@@ -960,7 +1065,8 @@ pub fn run() -> Result<(), String> {
 }
 "#;
 
-/// Builds [`PROBE_RS`] in `env`'s build environment (D52 f): the same build function,
+/// Builds [`PROBE_RS`] in `env`'s build environment (D52 f; it publishes nothing, D60 d, and is
+/// cancelled if this future is dropped): the same build function,
 /// toolchain, work directory (cargo home, registry) and target root as the candidates, but the
 /// default D30 gate (the probe is trusted host source; a caller's stricter gate restricts B's
 /// code, not it), a fresh per-source target, and a private (`0700`) temporary directory
@@ -969,7 +1075,11 @@ pub fn run() -> Result<(), String> {
 /// against the build cap; at most one per failed candidate build.
 async fn probe_environment(env: &HostEnv) -> Result<Option<HostError>, HostFault> {
     let build_fn = env.build_fn;
-    let mut config = FunctionBuildConfig::clone(&env.build);
+    if env.build.is_cancelled() {
+        return Err(HostFault::Build(HostError::BuildCancelled));
+    }
+    let (mut config, cancel) = env.build.for_one_build();
+    let _stop = CancelOnDrop(cancel);
     config.target_per_source = true;
     blocking(move || {
         let gate = SourceGate::default();
@@ -1006,12 +1116,12 @@ fn phase_error(function: String, e: PhaseError, judge: bool) -> ImplementError {
     }
 }
 
-/// The components one `implement` call built (D43 h). Dropping it (on return, on every
-/// path, or with the dropped future) removes each one not in `keep` (the accepted
-/// candidate's and the library entries' components); best-effort, errors are ignored and do
-/// not stop the remaining removals. The synchronous `remove_file` on the async worker is
-/// deliberate: at most `max_function_iterations` unlink calls, no blocking task to outlive a
-/// dropped future.
+/// The components one `implement` call published (D43 h, D60 d: at most one, at acceptance).
+/// Dropping it (on return, on every path, or with the dropped future) removes each one not in
+/// `keep` (the registered candidate's and the library entries' components); best-effort,
+/// errors are ignored and do not stop the remaining removals. The synchronous `remove_file` on
+/// the async worker is deliberate: a few unlink calls, no blocking task to outlive a dropped
+/// future.
 struct Cleanup {
     built: Vec<PathBuf>,
     keep: BTreeSet<PathBuf>,
@@ -1024,6 +1134,124 @@ impl Drop for Cleanup {
             std::fs::remove_file(path).ok();
         }
     }
+}
+
+/// Cancels a build when dropped: with its future (B2), or after it returned (a no-op then).
+struct CancelOnDrop(BuildCancel);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// The component this environment published for `written` (A3), read back (capped, never
+/// through a symlink) and required to hold exactly the recorded `digest`; anything else is a
+/// host fault.
+async fn reuse_published(
+    env: &HostEnv,
+    written: &str,
+    digest: ComponentDigest,
+) -> Result<BuiltComponent, HostFault> {
+    let (dir, source, max) = (
+        env.cache_dir.clone(),
+        written.to_owned(),
+        env.build.max_wasm_bytes,
+    );
+    let path = env.cache_dir.join(component_file_name(written));
+    match blocking(move || existing_component(&dir, &source, max)).await?? {
+        Some(found) if found.digest == digest => Ok(found),
+        _ => Err(HostFault::Build(HostError::ComponentConflict {
+            path,
+            problem: "no longer holds the component this build published",
+        })),
+    }
+}
+
+/// The state of one publication ([`publish`]), shared by its blocking task and its future.
+enum Ticket {
+    /// The future waits; the task may write.
+    Open,
+    /// The future was dropped: the task writes nothing.
+    Closed,
+    /// The task created the component (the directory as the task opened it after publishing,
+    /// and the name in it); whoever sees it next owns it: the future (which records it for
+    /// the cleanup) or, if the future was dropped, [`CloseOnDrop`] (which removes it through
+    /// that handle). No window leaves it owned by neither.
+    Created(Option<std::os::fd::OwnedFd>, String),
+}
+
+/// Publishes an accepted candidate's component `bytes` for `source` in the cache directory
+/// (D60 d, A1, A2) in a blocking task that writes only while this future is alive (B1): the
+/// task takes a ticket lock and writes holding it; dropping this future closes the ticket
+/// under the same lock. So a publication either completes before the drop returns or, if it
+/// had not started (queued on the blocking pool), never writes; a component it created for a
+/// future that was dropped is removed by that drop. The drop waits at most for one write of
+/// at most `max_wasm_bytes`. Returns whether the file was created (else it already held these
+/// bytes).
+async fn publish(env: &HostEnv, source: &str, bytes: Vec<u8>) -> Result<bool, HostFault> {
+    let ticket = Arc::new(Mutex::new(Ticket::Open));
+    let _close = CloseOnDrop(Arc::clone(&ticket));
+    let (dir, source, task_ticket) = (env.cache_dir.clone(), source.to_owned(), ticket.clone());
+    #[cfg(test)]
+    let hooks = env.hooks.clone();
+    let published = blocking(move || {
+        #[cfg(test)]
+        if let Some(barrier) = &hooks.before {
+            barrier.wait();
+            barrier.wait();
+        }
+        let mut state = lock(&task_ticket);
+        let result = if matches!(*state, Ticket::Open) {
+            let result = publish_component(&dir, &source, &bytes);
+            if matches!(result, Ok(Published::Created)) {
+                *state = Ticket::Created(open_dir(&dir), component_file_name(&source));
+            }
+            #[cfg(test)]
+            if let Some(barrier) = &hooks.during {
+                barrier.wait();
+                barrier.wait();
+            }
+            result
+        } else {
+            Err(HostError::BuildCancelled)
+        };
+        drop(state);
+        #[cfg(test)]
+        if let Some(barrier) = &hooks.after {
+            barrier.wait();
+        }
+        result
+    });
+    published.await??;
+    // Back in this future, with no await before the caller records it: it is the owner now.
+    let state = std::mem::replace(&mut *lock(&ticket), Ticket::Open);
+    Ok(matches!(state, Ticket::Created(..)))
+}
+
+/// Closes a publication's ticket when dropped ([`publish`]), removing a component the task
+/// created that no future took over.
+struct CloseOnDrop(Arc<Mutex<Ticket>>);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        let state = std::mem::replace(&mut *lock(&self.0), Ticket::Closed);
+        // Through the directory handle (D55 g), so a swapped path cannot redirect the unlink.
+        if let Ticket::Created(Some(dir), name) = state {
+            rustix::fs::unlinkat(&dir, name.as_str(), rustix::fs::AtFlags::empty()).ok();
+        }
+    }
+}
+
+/// `dir` opened as a directory, never through a symlink (`None` if it cannot be).
+fn open_dir(dir: &Path) -> Option<std::os::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    rustix::fs::open(dir, flags, Mode::empty()).ok()
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A host call off the async runtime (D25); a panicked or cancelled task is a host fault.

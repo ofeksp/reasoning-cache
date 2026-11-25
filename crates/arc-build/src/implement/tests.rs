@@ -1847,14 +1847,14 @@ async fn cleanup_on_failure_paths() {
     assert_eq!(o.j.len(), 1);
     assert_eq!(wasm_files(e.cache.path()), Vec::<PathBuf>::new());
 
-    // A file that existed before the call is untouched.
+    // A file that existed before the call is untouched (M5/02b A3: and never reused).
     let e = env();
     let gate = SourceGate::default();
     let before = memo_build(MODAL_RS, &gate, e.cache.path(), &build_config()).unwrap();
-    let bytes = std::fs::read(&before.path).unwrap();
+    publish_component(e.cache.path(), MODAL_RS, &before.bytes).unwrap();
     let (r, _) = implement("add", &[&modal("err")], cfg(1, 0), &e).await;
     exhausted(r, 1);
-    assert_eq!(std::fs::read(&before.path).unwrap(), bytes);
+    assert_eq!(std::fs::read(&before.path).unwrap(), before.bytes);
 
     // A library entry's component, missing when the call starts and built by it, is kept.
     let e = env();
@@ -1877,48 +1877,8 @@ async fn cleanup_on_failure_paths() {
     script(&b_fake, &[&modal("err")]);
     let r = run_with(&b_fake, &j_fake, "add", cfg(1, 0), &e, &mut library).await;
     exhausted(r, 1);
-    assert_eq!(wasm_files(e.cache.path()), [component]);
-}
-
-/// Before building `add`'s source, replaces `MODAL_RS`'s component in `cache` with a
-/// non-empty directory, so removing it fails.
-fn unremovable_modal(
-    source: &str,
-    gate: &SourceGate,
-    cache: &Path,
-    config: &FunctionBuildConfig,
-) -> Result<BuiltComponent, HostError> {
-    if source == ADD_RS {
-        let modal = wasm_path(cache, MODAL_RS);
-        std::fs::remove_file(&modal).unwrap();
-        std::fs::create_dir(&modal).unwrap();
-        std::fs::write(modal.join("keep"), "x").unwrap();
-    }
-    memo_build(source, gate, cache, config)
-}
-
-#[tokio::test]
-async fn removal_failure_keeps_result() {
-    let mut env = env();
-    env.build_fn = unremovable_modal;
-    // Two failed candidates: the first one's removal fails, the second's still happens.
-    let variant = format!("{MODAL_RS}\n// REMOVABLE-VARIANT-SENTINEL\n");
-    let replies = [
-        modal("err"),
-        helper_reply(&variant, &json!("err"), &json!(0)),
-        add_reply(),
-    ];
-    let replies: Vec<&str> = replies.iter().map(String::as_str).collect();
-    let (r, _) = implement("add", &replies, cfg(5, 0), &env).await;
-    let c = r.unwrap();
-    assert_eq!(c.iterations, 3);
-    assert!(c.component.is_file());
-    let modal = wasm_path(env.cache.path(), MODAL_RS);
-    assert!(modal.is_dir(), "the removal failed");
-    assert!(
-        !wasm_path(env.cache.path(), &variant).exists(),
-        "a failed removal does not stop the next one"
-    );
+    // M5/02b A2: the failed candidate was never published, so there is nothing to keep.
+    assert_eq!(wasm_files(e.cache.path()), Vec::<PathBuf>::new());
 }
 
 /// A judge whose `max_tokens` keeps its estimate (with D61 d's structured-output allowance)
@@ -2011,7 +1971,8 @@ async fn cleanup_on_drop() {
         r = &mut call => panic!("J cannot answer: {r:?}"),
         () = judge_asked => {}
     }
-    assert!(path.is_file(), "built before J was asked");
+    // M5/02b A2: built, but published only once J passes.
+    assert!(!path.exists(), "published before J passed");
     drop(call);
     assert!(!path.exists());
     assert!(library.is_empty());
@@ -2019,25 +1980,24 @@ async fn cleanup_on_drop() {
 
 // ---- M4/05: the build-returned digest (D45 e) ----
 
-/// The real build, after which the component file is replaced by bytes that are not a
-/// component: whoever re-reads the file instead of compiling the returned bytes fails.
-fn replaced_after_build(
+/// The real build, after which bytes that are not a component are planted under its name
+/// (another writer): the publication at acceptance finds them.
+fn planted_after_build(
     source: &str,
     gate: &SourceGate,
     cache: &Path,
     config: &FunctionBuildConfig,
 ) -> Result<BuiltComponent, HostError> {
     let built = memo_build(source, gate, cache, config)?;
-    std::fs::write(&built.path, b"REPLACED-NOT-WASM").unwrap();
+    std::fs::write(&built.path, b"PLANTED-NOT-WASM").unwrap();
     Ok(built)
 }
 
-/// H2/H3: `implement` compiles the bytes the build returned, not the file, and records the
-/// build-returned digest on the candidate and the library entry.
+/// H2/H3: `implement` compiles the bytes the build returned and records their digest on the
+/// candidate and the library entry; M5/02b A2: exactly those bytes are published.
 #[tokio::test]
 async fn compiles_returned_bytes_and_records_their_digest() {
-    let mut env = env();
-    env.build_fn = replaced_after_build;
+    let env = env();
     let o = run("add", &[&add_reply()], &[PASS], cfg(1, 0), &env).await;
     let candidate = o.result.unwrap();
     let built = component_at(wasm_path(&cache_dir(), ADD_RS));
@@ -2046,9 +2006,29 @@ async fn compiles_returned_bytes_and_records_their_digest() {
     let entry = o.library.entry(ADD_DESC).unwrap();
     assert_eq!(entry.digest, built.digest);
     assert_eq!(entry.component, candidate.component);
+    assert_eq!(std::fs::read(&candidate.component).unwrap(), built.bytes);
+}
+
+/// M5/02b A1: other bytes under the component's name at acceptance are never replaced: the
+/// publication's conflict is a host fault (never feedback, no further B call), nothing is
+/// registered and the planted file is left as it was.
+#[tokio::test]
+async fn a1_a_conflicting_entry_at_publication_is_a_host_fault() {
+    let mut env = env();
+    env.build_fn = planted_after_build;
+    let o = run("add", &[&add_reply()], &[PASS], cfg(3, 0), &env).await;
+    match o.result {
+        Err(ImplementError::Host {
+            source: HostFault::Build(HostError::ComponentConflict { path, .. }),
+            ..
+        }) => assert_eq!(path, wasm_path(env.cache.path(), ADD_RS)),
+        other => panic!("expected a publication conflict, got {other:?}"),
+    }
+    assert_eq!((o.b.len(), o.j.len()), (1, 1));
+    assert!(o.library.is_empty());
     assert_eq!(
-        std::fs::read(&candidate.component).unwrap(),
-        b"REPLACED-NOT-WASM"
+        std::fs::read(wasm_path(env.cache.path(), ADD_RS)).unwrap(),
+        b"PLANTED-NOT-WASM"
     );
 }
 
@@ -2143,7 +2123,7 @@ struct ProbeSeen {
 
 /// The probes `flaky_build` saw, by fixture tag (see [`flaky_env`]), so tests sharing one
 /// process never see each other's probes.
-static PROBES: std::sync::Mutex<Vec<(u64, ProbeSeen)>> = std::sync::Mutex::new(Vec::new());
+static PROBES: Mutex<Vec<(u64, ProbeSeen)>> = Mutex::new(Vec::new());
 
 /// An environment built with `flaky_build`, tagged `tag`: the tag is subtracted from the
 /// build config's `max_wasm_bytes` (no test component is near the limit), which every probe
@@ -2317,3 +2297,4 @@ async fn the_build_cap_is_checked_before_each_build() {
 }
 
 mod pure_tests;
+mod staging;

@@ -306,9 +306,11 @@ fn build_function_is_deterministic_per_source() {
     let cache = dir.path().join("cache");
     let config = config(&cache);
     let gate = SourceGate::default();
+    // The path is per source. M5/02b: a rebuild is not always byte-identical, and publishing
+    // never replaces, so the second build is only built (its path compared), not published.
     let a = build_function_with(echo_source(), &gate, &cache, &config, &CargoBuilder).unwrap();
-    let b = build_function_with(echo_source(), &gate, &cache, &config, &CargoBuilder).unwrap();
-    assert_eq!(a, b);
+    let b = build_component_with(echo_source(), &gate, &cache, &config, &CargoBuilder).unwrap();
+    assert_eq!(a, b.path);
     let other = echo_source().replace("echo", "other");
     let c = build_function_with(&other, &gate, &cache, &config, &CargoBuilder).unwrap();
     assert_ne!(a, c);
@@ -1199,6 +1201,9 @@ fn returned_digest_is_of_written_bytes() {
         built.digest,
         crate::ComponentDigest(Sha256::digest(b"BUILT-BYTES").into())
     );
+    // M5/02b A2: building writes nothing; publishing writes exactly those bytes (D60 d).
+    assert!(!built.path.exists());
+    crate::function_build::publish_component(&cache, echo_source(), &built.bytes).unwrap();
     assert_eq!(std::fs::read(&built.path).unwrap(), b"BUILT-BYTES");
     assert_eq!(mode_of(&built.path), 0o600);
 
@@ -1287,6 +1292,7 @@ fn component_mode_is_private_under_umask_zero() {
         &FakeWasm(b"x"),
     )
     .unwrap();
+    crate::function_build::publish_component(&cache, echo_source(), &built.bytes).unwrap();
     assert_eq!(mode_of(&built.path), 0o600);
 }
 
