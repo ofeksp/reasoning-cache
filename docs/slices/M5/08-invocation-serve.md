@@ -1,6 +1,6 @@
 # Slice 08: invocation IS1–IS4 and gated `serve()` with S fallback (M5)
 
-**Branch:** `m5/08-invocation-serve` (spec, then 08b); later sub-slices `m5/08<x>-<name>`
+**Branch:** `m5/08-invocation-serve` (this spec only, PR #181); each sub-slice `m5/08<x>-<name>`, its own PR
 **Depends on:** M5/05 (embedder wiring, D63), M5/06 (Q6, D65), M5/07 (tracing, D66) merged first
 **Classification:** code; paper semantics: yes (§2.2.2, Figure 1); money: yes (T on every hit, S on
 every miss); sandbox, generated code, network, secrets, money: yes (serves model-written code on
@@ -27,9 +27,20 @@ answer check, extraction checks, cost rule, provenance or log: all of that is th
 policy (D67), recorded as such. The paper says invocation needs only T and the CPU; the T
 equivalence check (D) keeps that (no S, B or J on a hit).
 
-## Escalated decisions (manager; user where marked)
-The spec is written with the **recommended** option; the implementer starts only after the
-manager confirms each.
+## Decisions (escalated; answered by the user, 2026-11-25)
+The user answered E1–E4 on 2026-11-25 through the manager's question card, each time choosing
+the recommended option, quoted here as given:
+- E1: "B writes types (Recommended)": typed Phase 3; the user re-records Q6 after 08b merges
+  (D65 command, cap $4.00); the manager runs live-lite on the new `main`.
+- E2: "Numbers + T check (Recommended)": number pairing + exact-render fast accept + one T
+  equivalence call; `e2e_mvp` must measure near misses that keep the numbers.
+- E3: "Only between entries (Recommended)".
+- E4: "Accept + label (Recommended)": witnessed/extrapolated labels; the build-time variant check
+  (option d) goes to M6 (handoff item for `docs/PLAN.md`).
+- Manager, same day: the lead's own calls stand, except that the per-serve cap is
+  **configurable**, default $0.50 (CLAUDE.md: what the paper leaves open is configurable; E6).
+
+The options as they were put:
 
 - **E1 (user: spend).** Where the machine-checkable type and range come from.
   **(recommended) A1:** B's Phase 3 writes them (per-parameter kind, shape and bounds, a closed
@@ -80,9 +91,9 @@ manager confirms each.
   contract (E3), which catches a root that truncates where the class needs whole numbers only
   when the truncation leaves the contract.
 - **Lead decisions (recorded, not escalated):** new crate `arc-serve`; runner-up = best *other*
-  entry; cache load errors are errors (exit 1), not paid fallbacks; per-serve cap a constant
-  $0.50; S's model id declared at build or `unknown`. Each has its alternative under
-  Alternatives.
+  entry; cache load errors are errors (exit 1), not paid fallbacks; S's model id declared at
+  build or `unknown`. Each has its alternative under Alternatives. (The per-serve cap was a
+  constant in the first text; the manager made it configurable, E6.)
 
 **Terms.** An *entry* is one registered entry record with its two keys (template and seed
 query, §2.2.1); several entries may share a root function. *Other entry* means another record,
@@ -92,7 +103,7 @@ whatever its root.
 
 | # | What | Prod lines | Files (production) | Notes |
 |---|---|---|---|---|
-| 08b | Typed Phase 3 (E1: contracts, conditions, answer contract), the shared contract check, `From<&Parameter>`; the entry record is unchanged | ~350 | `crates/arc-build/src/{artifacts,phases,prompts,validate,root,lib}.rs`, `crates/arc-build/src/schema*` (Phase 3 schema), fixtures: `crates/arc-cli/tests/fixtures/build/*` regenerated free, `crates/arc-build/tests/fixtures/q6_spike/*` (E1) | PR #181 (with this spec) |
+| 08b | Typed Phase 3 (E1: contracts, conditions, answer contract), the shared contract check, `From<&Parameter>`; the entry record is unchanged | ~350 | `crates/arc-build/src/{artifacts,phases,prompts,validate,root,lib}.rs`, `crates/arc-build/src/schema*` (Phase 3 schema), fixtures: `crates/arc-cli/tests/fixtures/build/*` regenerated free, `crates/arc-build/tests/fixtures/q6_spike/*` (E1) | after #180 (tracing) |
 | 08c | Entry record gains contract, answer, tested tuples; manifest v3 with them and provenance (models, embedder profile, primitives); load refusals | ~450 | `crates/arc-build/src/{root,store,driver,lib}.rs`, `crates/arc-cli/src/{build,embedder}.rs` (pass the profile and model ids), `docs/ARCHITECTURE.md` | one version bump, so the record and the format change together (spec review M1) |
 | 08d | `arc-serve` pure core: calibration file, IS1 selection, contract and range checks, value accounting, render and fast accept, coverage label, outcome types | ~400 | new `crates/arc-serve/{Cargo.toml,src/*}`, root `Cargo.toml` (member), `crates/arc-build/src/{validate,lib}.rs` (export the D37 numeral matcher) | no model calls |
 | 08e | `serve()` wiring: session, budgets, IS2, IS3/IS4 dispatch, equivalence call, S fallback | ~400 | `crates/arc-serve/src/*`, `crates/arc-build/src/{implement,cost,lib}.rs` (public dispatch of a loaded entry, metered single call) | |
@@ -100,9 +111,10 @@ whatever its root.
 | 08a | clap replaces lexopt | ~200 | root `Cargo.toml`, `Cargo.lock`, `crates/arc-cli/{Cargo.toml,src/args.rs,src/lib.rs}`, `deny.toml` if needed | before 08g |
 | 08g | `arc serve`, `arc build --source-model`, e2e on replay, committed serve fixtures | ~250 | `crates/arc-cli/src/{serve,args,lib,build}.rs`, `crates/arc-cli/tests/{e2e_serve_cli.rs,fixtures/serve/*}`, `crates/arc-cli/tests/regenerate_embeddings.rs` | |
 
-Each sub-slice is its own PR (08b in #181 with this spec) with its own approval request and
-handoff; D67's row grows by the part each one implements. Nothing here starts before the manager's
-go on E1, E2 and the file list (tracing, D66, merges first).
+This spec lands alone in PR #181 (docs only). Each sub-slice is then its own PR with its own
+approval request and handoff; D67's row grows by the part each one implements. The file list was
+approved by the manager (2026-11-25). 08b and 08c wait for #180 (tracing, D66) to merge; 08d
+needs the contract types of 08b and an `arc-build/src` export, so it waits too.
 
 ## Acceptance criteria
 
@@ -213,7 +225,7 @@ go on E1, E2 and the file list (tracing, D66, merges first).
   the calibration); opening loads the cache (C2), and refuses before any call a T model that
   differs from the manifest's `target` (Stage 2 validated extraction with that T) and a
   calibration whose profile is not the embedder's. A different S model is allowed and reported.
-  A live session refuses a guard run cap (`ARC_BUDGET_USD`) below `MAX_SERVE_COST`, and refuses
+  A live session refuses a guard run cap (`ARC_BUDGET_USD`) below the per-serve cap (E6), and refuses
   to record exchanges (`ARC_RECORD` set): recording would keep raw questions outside the log's
   retention (F2); recording serve fixtures is the next slice's, with its own rule. Opening sends
   nothing.
@@ -245,7 +257,10 @@ go on E1, E2 and the file list (tracing, D66, merges first).
   rules under Validation. The fallback reports its reason, S's text, the answer line if any, S's
   model and the cost, plus IS1's numbers when IS1 ran. An S failure is an error (nothing
   served).
-- [ ] **E6** Money: each serve has its own cap `MAX_SERVE_COST` = $0.50 (a constant; no flag
+- [ ] **E6** Money: each serve has its own cap, `max_serve_cost` in the serve configuration,
+  default $0.50 (manager, 2026-11-25: configurable), positive and finite (`arc serve
+  --max-serve-cost USD`; a value above the guard's run cap is refused at open, so it can only
+  be raised within `ARC_BUDGET_USD`; was: a constant, no flag
   raises it, as D53). Before any call the serve computes S's worst case for this question with
   the guard's price table and keeps it aside; if it exceeds the cap the serve is refused before
   any call (`CapTooSmall`). T's calls, the equivalence call and the dispatched root's model
@@ -295,7 +310,8 @@ go on E1, E2 and the file list (tracing, D66, merges first).
 
 ### 08g: the CLI (D67 f)
 - [ ] **G1** `arc serve --question FILE --store DIR --calibration FILE [--replay DIR]
-  [--embedder gemma|recorded] [--embedding-dim N] [--log-raw-question]`: files read as D53 a
+  [--embedder gemma|recorded] [--embedding-dim N] [--max-serve-cost USD] [--log-raw-question]`:
+  files read as D53 a
   (question capped at `max_query_bytes`, calibration at 64 KiB); on a live serve the
   calibration file must be owned by the user and not group or world writable (its values decide
   which questions reach paid calls); embedder set up as D63; live = `live_from_env` behind
@@ -439,7 +455,8 @@ digest; the "guest returns the seed answer" test. **Rejected:**
 - An unsalted question hash in the log (confirmable offline) or no digest at all (no way to group
   repeats during calibration).
 - A separate exit code for a fallback: S's answer is a successful serve.
-- A `--max-serve-cost` flag (Codex): D53's rule is that no flag changes a cap.
+- A constant per-serve cap with no flag (first text, after D53's "no flag changes a cap"): the
+  manager made it configurable (E6), bounded by the guard's run cap.
 - The answer output chosen by matching the golden label (Claude draft): a coincidental match
   picks the wrong output (Codex spec review); with several outputs the entry falls back.
 - The answer kind taken from the seed's Stage 1 value (Claude draft): a whole seed answer would
