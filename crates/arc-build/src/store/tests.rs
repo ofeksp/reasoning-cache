@@ -680,6 +680,11 @@ async fn v3_round_trip_records_provenance_and_entry_fields() {
 
     let loaded = f.load().unwrap();
     assert_eq!(loaded.provenance, declared);
+    let other = provenance(None);
+    assert_ne!(
+        loaded.provenance, other,
+        "equality compares the recorded fields"
+    );
     assert_eq!(
         loaded.provenance.model(Role::Source),
         Some(("unknown", &[][..]))
