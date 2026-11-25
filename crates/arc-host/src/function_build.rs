@@ -708,10 +708,13 @@ pub fn publish_component(
     write_at(&handle, cache_dir, &name, bytes, &NEXT_TEMP)
 }
 
-/// The component already published for `source` in `cache_dir`, if any (D60 d, M5/02b A3):
+/// What is under `source`'s component name in `cache_dir`, if anything (D60 d, M5/02b A3):
 /// `<cache_dir>/<sha256 of source>.wasm` opened without following a symlink or blocking on a
 /// FIFO and read through that handle, at most `max` bytes, with its digest. Missing: `None`.
 /// A symlink, a non-regular entry or one over `max` is [`HostError::ComponentConflict`].
+/// **The bytes are not tied to `source`**: anyone who can write the directory can put any
+/// component under that name. Trust them only if they hold a digest you recorded when you
+/// published them yourself (as arc-build's reuse does).
 pub fn existing_component(
     cache_dir: &Path,
     source: &str,

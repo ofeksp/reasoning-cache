@@ -677,6 +677,27 @@ fn c1_an_ancestor_of_the_real_key_dir_behind_a_symlink_is_refused() {
 
 // ---- M5/02b round 1 ---------------------------------------------------------------------------
 
+/// M5/02b A3 (tests n2, round 2): a store refused for leftover components says how to proceed.
+#[test]
+fn a_store_with_leftover_components_names_the_remedy() {
+    let failure = BuildFailure {
+        error: BuildError::LeftoverComponents {
+            dir: PathBuf::from("/s/store"),
+            count: 2,
+        },
+        attempts: 0,
+        spent: MicroUsd::ZERO,
+        reserved: MicroUsd::ZERO,
+        usage: arc_build::PipelineUsage::default(),
+    };
+    let text = failure_text(&failure);
+    assert!(text.contains("2 component file(s)"), "{text}");
+    assert!(
+        text.contains("pass another --store DIR, or remove /s/store (or its .wasm files)"),
+        "{text}"
+    );
+}
+
 /// Spec 4, tests m5 (round 1): the second signal exits at once with 130 after saying so; the
 /// first only prints the stopping line and is handed on. One signal alone never exits.
 #[tokio::test]

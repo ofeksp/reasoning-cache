@@ -622,7 +622,8 @@ impl Builder {
 
 impl Target<'_> {
     /// The candidate J passed (D41 e, D60 d A2): its component published at acceptance only,
-    /// never replacing, then registered and, if published here, recorded for reuse (A3).
+    /// never replacing, then registered and, if this call created it, recorded for reuse (A3:
+    /// only components this environment created; a library hit's component may live elsewhere).
     async fn accept(
         &self,
         env: &HostEnv,
@@ -636,8 +637,15 @@ impl Target<'_> {
             Choice::Written(source) => (source, None),
             Choice::Reused(hit) => (hit.entry.source.clone(), Some(hit.description.clone())),
         };
-        let (unpublished, path) = (built.unpublished, &built.path);
-        let published_now = publish_accepted(env, &source, unpublished, path, cleanup).await?;
+        // Published here (`None`: reused, already recorded); a component this call created
+        // is the D43 h cleanup's until it is registered.
+        let created = match built.unpublished {
+            Some(bytes) => publish(env, &source, bytes).await?,
+            None => false,
+        };
+        if created {
+            cleanup.built.push(built.path.clone());
+        }
         let candidate = Candidate {
             function: self.function.id.clone(),
             digest: built.digest,
@@ -651,7 +659,7 @@ impl Target<'_> {
         };
         self.register(&candidate, library).await?;
         cleanup.keep.insert(candidate.component.clone());
-        if published_now {
+        if created {
             env.record(&candidate.source, candidate.digest);
         }
         Ok(candidate)
@@ -1166,10 +1174,11 @@ enum Ticket {
     Open,
     /// The future was dropped: the task writes nothing.
     Closed,
-    /// The task created the component at this path; whoever sees it next owns it: the future
-    /// (which records it for the cleanup) or, if the future was dropped, [`CloseOnDrop`]
-    /// (which removes it). No window leaves it owned by neither.
-    Created(PathBuf),
+    /// The task created the component (the directory as the task opened it after publishing,
+    /// and the name in it); whoever sees it next owns it: the future (which records it for
+    /// the cleanup) or, if the future was dropped, [`CloseOnDrop`] (which removes it through
+    /// that handle). No window leaves it owned by neither.
+    Created(Option<std::os::fd::OwnedFd>, String),
 }
 
 /// Publishes an accepted candidate's component `bytes` for `source` in the cache directory
@@ -1196,7 +1205,7 @@ async fn publish(env: &HostEnv, source: &str, bytes: Vec<u8>) -> Result<bool, Ho
         let result = if matches!(*state, Ticket::Open) {
             let result = publish_component(&dir, &source, &bytes);
             if matches!(result, Ok(Published::Created)) {
-                *state = Ticket::Created(dir.join(component_file_name(&source)));
+                *state = Ticket::Created(open_dir(&dir), component_file_name(&source));
             }
             #[cfg(test)]
             if let Some(barrier) = &hooks.during {
@@ -1217,27 +1226,7 @@ async fn publish(env: &HostEnv, source: &str, bytes: Vec<u8>) -> Result<bool, Ho
     published.await??;
     // Back in this future, with no await before the caller records it: it is the owner now.
     let state = std::mem::replace(&mut *lock(&ticket), Ticket::Open);
-    Ok(matches!(state, Ticket::Created(_)))
-}
-
-/// Publishes an accepted candidate's bytes (`None`: its component was reused) as `path`
-/// ([`publish`]); a component this call created is recorded for the D43 h cleanup. Returns
-/// whether it published (then, once registered, the caller records it as this environment's,
-/// A3; a reused one is already recorded, and a library hit's component may live elsewhere).
-async fn publish_accepted(
-    env: &HostEnv,
-    source: &str,
-    unpublished: Option<Vec<u8>>,
-    path: &Path,
-    cleanup: &mut Cleanup,
-) -> Result<bool, HostFault> {
-    let Some(bytes) = unpublished else {
-        return Ok(false);
-    };
-    if publish(env, source, bytes).await? {
-        cleanup.built.push(path.to_owned());
-    }
-    Ok(true)
+    Ok(matches!(state, Ticket::Created(..)))
 }
 
 /// Closes a publication's ticket when dropped ([`publish`]), removing a component the task
@@ -1246,10 +1235,19 @@ struct CloseOnDrop(Arc<Mutex<Ticket>>);
 
 impl Drop for CloseOnDrop {
     fn drop(&mut self) {
-        if let Ticket::Created(path) = std::mem::replace(&mut *lock(&self.0), Ticket::Closed) {
-            std::fs::remove_file(path).ok();
+        let state = std::mem::replace(&mut *lock(&self.0), Ticket::Closed);
+        // Through the directory handle (D55 g), so a swapped path cannot redirect the unlink.
+        if let Ticket::Created(Some(dir), name) = state {
+            rustix::fs::unlinkat(&dir, name.as_str(), rustix::fs::AtFlags::empty()).ok();
         }
     }
+}
+
+/// `dir` opened as a directory, never through a symlink (`None` if it cannot be).
+fn open_dir(dir: &Path) -> Option<std::os::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    rustix::fs::open(dir, flags, Mode::empty()).ok()
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

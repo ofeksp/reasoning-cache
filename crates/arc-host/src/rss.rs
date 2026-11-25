@@ -45,20 +45,6 @@ pub(crate) fn parse_stat(stat: &str) -> Option<(i32, u64)> {
     Some((fields.get(2)?.parse().ok()?, fields.get(21)?.parse().ok()?))
 }
 
-/// The summed resident set size, in bytes, of every process whose process group is `pgid`:
-/// `ps -A -o pgid=,rss=`, killed and `TimedOut` after [`GROUP_RSS_TIMEOUT`], so the build's
-/// poll loop (cancellation, timeout, kill) is never held longer (M5/02b B2, Codex M4).
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn group_rss(pgid: i32) -> io::Result<u64> {
-    let out = stdout_of(SOURCE, &["-A", "-o", "pgid=,rss="], GROUP_RSS_TIMEOUT)?;
-    Ok(sum_ps(&out, pgid))
-}
-
-/// Longest a [`group_rss`] measurement may take before it fails (the build is then killed,
-/// fail closed, D40).
-#[cfg_attr(target_os = "linux", allow(dead_code))]
-pub(crate) const GROUP_RSS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-
 /// The summed RSS (bytes) of `pgid`'s processes in `ps -o pgid=,rss=` output (RSS in KiB).
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(crate) fn sum_ps(output: &str, pgid: i32) -> u64 {
@@ -104,15 +90,61 @@ pub(crate) fn kib_from(
     args: &[&str],
     timeout: std::time::Duration,
 ) -> io::Result<u64> {
-    stdout_of(program, args, timeout)?
-        .trim()
+    use std::io::Read as _;
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if start.elapsed() > timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    let mut out = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        stdout.read_to_string(&mut out)?;
+    }
+    if !status.success() {
+        return Err(io::Error::other(format!("ps failed: {status}")));
+    }
+    out.trim()
         .parse::<u64>()
         .map(|kib| kib.saturating_mul(1024))
         .map_err(|_| io::Error::other("unparseable ps output"))
 }
 
-/// Runs `program` with `args` and a cleared environment and returns its stdout; the program is
-/// killed and the call is `TimedOut` after `timeout`; a non-zero exit is an error.
+/// [`group_rss`] for the host build's poll loop (M5/02b B2, Codex M4), never held longer
+/// than `timeout`: Linux reads `/proc` as [`group_rss`] does; macOS runs the same `ps` through
+/// [`stdout_of`], killed and `TimedOut` after `timeout`. The compile watchdog's measurement
+/// ([`self_rss`]) and [`group_rss`] are unchanged.
+#[cfg(target_os = "linux")]
+pub(crate) fn group_rss_bounded(pgid: i32, _timeout: std::time::Duration) -> io::Result<u64> {
+    group_rss(pgid)
+}
+
+/// The summed resident set size, in bytes, of every process whose process group is `pgid`, for
+/// the host build's poll loop (M5/02b B2, Codex M4): `ps -A -o pgid=,rss=` through
+/// [`stdout_of`], killed and `TimedOut` after `timeout` (before M5/02b it had no timeout). The
+/// compile watchdog's measurement ([`self_rss`], [`kib_from`]) is unchanged.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn group_rss_bounded(pgid: i32, timeout: std::time::Duration) -> io::Result<u64> {
+    let out = stdout_of(SOURCE, &["-A", "-o", "pgid=,rss="], timeout)?;
+    Ok(sum_ps(&out, pgid))
+}
+
+/// Runs `program` with `args` and a cleared environment and returns its stdout, read on a
+/// thread (so a long listing cannot fill the pipe and stall it); the program is killed and the
+/// call is `TimedOut` after `timeout`; a non-zero exit is an error (M5/02b).
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(crate) fn stdout_of(
     program: &str,
@@ -127,7 +159,6 @@ pub(crate) fn stdout_of(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()?;
-    // Read on a thread, so a long listing cannot fill the pipe and stall the program.
     let reader = child.stdout.take().map(|mut stdout| {
         std::thread::spawn(move || {
             let mut out = Vec::new();
@@ -152,7 +183,7 @@ pub(crate) fn stdout_of(
         None => String::new(),
     };
     if !status.success() {
-        return Err(io::Error::other(format!("ps failed: {status}")));
+        return Err(io::Error::other(format!("{program} failed: {status}")));
     }
     Ok(out)
 }

@@ -197,16 +197,18 @@ async fn b1_a_publication_in_progress_at_the_deadline_completes_before_the_retur
     let (d, r) = (Arc::clone(&during), Arc::clone(&released));
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(300));
-        *r.lock().unwrap() = Some(Instant::now());
+        // Released whatever happens: a failing test must fail, not hang on the barrier.
+        let at = Instant::now();
+        *r.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(at);
         d.wait();
     });
     let e = err(pending.await);
     let returned = Instant::now();
-    assert!(wall_time_cap(&e), "{e:?}");
-    let released = released
+    let released = *released
         .lock()
-        .unwrap()
-        .expect("returned before the write was released");
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(wall_time_cap(&e), "{e:?}");
+    let released = released.expect("returned before the write was released");
     assert!(returned >= released);
     assert!(
         store_entries(&store).is_empty(),

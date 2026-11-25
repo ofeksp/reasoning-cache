@@ -9,8 +9,9 @@
 //! The start time is the kernel's: Linux field 22 of `/proc/<pid>/stat` (clock ticks since
 //! boot), macOS `ps -o lstart= -p <pid>` (seconds), each turned into one word. The domain is
 //! 16 hex digits of a SHA-256 over: Linux, the pid namespace (`/proc/self/ns/pid`) and the
-//! boot id (`/proc/sys/kernel/random/boot_id`); macOS, `kern.bootsessionuuid` and
-//! `kern.hostname` (`sysctl`). Anything that cannot be read is `unknown`: an unknown start
+//! boot id (`/proc/sys/kernel/random/boot_id`); macOS (one pid namespace per host; the
+//! engine is local), `kern.bootsessionuuid` alone (`sysctl`; not the host name, which changes
+//! with the network and would orphan earlier containers). Anything that cannot be read is `unknown`: an unknown start
 //! time makes a live pid count as alive, and with an unknown domain nothing is removed.
 
 use std::sync::OnceLock;
@@ -133,11 +134,38 @@ fn domain_parts() -> Option<Vec<String>> {
     parts.iter().all(|p| !p.is_empty()).then_some(parts)
 }
 
-/// What identifies this host and boot (macOS: one pid namespace per host).
+/// What identifies this boot (macOS: one pid namespace per host, and the engine is local).
 #[cfg(not(target_os = "linux"))]
 fn domain_parts() -> Option<Vec<String>> {
-    let args = ["-n", "kern.bootsessionuuid", "kern.hostname"];
+    let args = ["-n", "kern.bootsessionuuid"];
     let text = crate::rss::stdout_of("/usr/sbin/sysctl", &args, CALL_TIMEOUT).ok()?;
     let parts: Vec<String> = text.lines().map(|l| l.trim().to_owned()).collect();
-    (parts.len() == 2 && parts.iter().all(|p| !p.is_empty())).then_some(parts)
+    (parts.len() == 1 && parts.iter().all(|p| !p.is_empty())).then_some(parts)
+}
+
+#[cfg(test)]
+mod tests {
+    /// Reviewer-tests round 2, m6: the domain is read from this host, not a constant: Linux
+    /// hashes the pid namespace (`pid:[<inode>]`) and the boot id (two distinct non-empty
+    /// parts); macOS the boot session UUID. Run on Linux too (CI).
+    #[test]
+    fn domain_parts_name_this_host_and_boot() {
+        let parts = super::domain_parts().expect("domain parts");
+        assert!(parts.iter().all(|p| !p.is_empty()), "{parts:?}");
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(parts.len(), 2, "{parts:?}");
+            assert!(parts[0].starts_with("pid:["), "{parts:?}");
+            let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+            assert_eq!(parts[1], boot.trim());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(parts.len(), 1, "{parts:?}");
+            // A UUID: 36 characters, hex and four dashes.
+            assert_eq!(parts[0].len(), 36, "{parts:?}");
+            assert_eq!(parts[0].matches('-').count(), 4, "{parts:?}");
+            assert!(parts[0].chars().all(|c| c == '-' || c.is_ascii_hexdigit()));
+        }
+    }
 }

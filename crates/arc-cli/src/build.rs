@@ -647,8 +647,9 @@ pub(crate) async fn relay_signals(
     };
     say(&format!(
         "arc build: {second} again: exiting now without cleanup; the store's lock file and new \
-         components may be left behind, and a running guest build may keep going in the \
-         background, bounded by its CPU limit"
+         components may be left behind (a later build into that store is refused until its \
+         .wasm files are removed), and a running guest build may keep going in the background, \
+         bounded by its CPU limit"
     ));
     exit(i32::from(INTERRUPTED));
 }

@@ -486,5 +486,16 @@ fn b2_the_timed_measurement_is_bounded_and_reads_long_output() {
     let script = "i=0; while [ $i -lt 20000 ]; do echo 12345678; i=$((i+1)); done";
     let long = crate::rss::stdout_of("/bin/sh", &["-c", script], Duration::from_secs(20)).unwrap();
     assert_eq!(long.len(), 20_000 * 9);
-    assert_eq!(crate::rss::GROUP_RSS_TIMEOUT, Duration::from_secs(2));
+    assert_eq!(
+        crate::guest_build::RSS_MEASURE_TIMEOUT,
+        Duration::from_secs(2)
+    );
+    // A measurement that only took too long is skipped, never a kill (a slow `ps` on a loaded
+    // Mac must not end a healthy build); any other failure still ends it (fail closed).
+    assert!(crate::guest_build::skip_measurement(
+        &std::io::ErrorKind::TimedOut.into()
+    ));
+    assert!(!crate::guest_build::skip_measurement(
+        &std::io::Error::other("ps failed")
+    ));
 }

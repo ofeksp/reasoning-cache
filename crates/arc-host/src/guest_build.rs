@@ -167,6 +167,15 @@ pub(crate) struct GroupRun {
 
 /// Longest sleep of the [`run_group`] loop.
 const TICK: Duration = Duration::from_millis(20);
+/// Longest one RSS measurement may hold the [`run_group`] loop (macOS `ps`; Linux reads
+/// `/proc`).
+pub(crate) const RSS_MEASURE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Whether a failed RSS measurement is skipped (it only took too long) rather than ending the
+/// build fail closed (any other failure, as before M5/02b).
+pub(crate) fn skip_measurement(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::TimedOut
+}
 
 /// Runs `cmd` as the leader of a new process group under `options`' rlimits, timeout and RSS
 /// watchdog; the timeout and the watchdog kill the whole group.
@@ -245,7 +254,8 @@ pub(crate) fn run_group_with(
             && Instant::now() >= next_rss
         {
             next_rss = Instant::now().checked_add(interval).unwrap_or(deadline);
-            match crate::rss::group_rss(pid.as_raw_nonzero().get()) {
+            let leader = pid.as_raw_nonzero().get();
+            match crate::rss::group_rss_bounded(leader, RSS_MEASURE_TIMEOUT) {
                 Ok(rss) if rss > max => {
                     let group_killed = kill_group(&mut child, group);
                     return Err(HostError::BuildMemoryExceeded {
@@ -255,6 +265,10 @@ pub(crate) fn run_group_with(
                     });
                 }
                 Ok(_) => {}
+                // A measurement too slow (macOS `ps` on a loaded machine) is skipped, never a
+                // kill: the build goes on, and the cancel, timeout and next measurement are
+                // reached within `RSS_MEASURE_TIMEOUT` (M5/02b B2, Codex M4).
+                Err(e) if skip_measurement(&e) => {}
                 Err(source) => {
                     // Fail closed: a build the watchdog cannot measure does not go on.
                     kill_group(&mut child, group);
