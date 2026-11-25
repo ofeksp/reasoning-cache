@@ -619,6 +619,22 @@ fn check_inputs(texts: RootTexts<'_>, env: &BuildEnv) -> Result<(), BuildError> 
     cfg.validate().map_err(BuildError::Config)?;
     // As sent (escaped, D52 g), as every phase measures them.
     let mut problems = texts.problems(cfg);
+    // D67 b (security r2 L3): a text the manifest's secret scan would refuse at the save is
+    // refused here, before any paid call; named, never echoed.
+    let secret = |t: &str| {
+        arc_llm::has_secret_marker(t)
+            || env.models.may_contain_secret(t)
+            || env.judge.may_contain_secret(t)
+    };
+    for (what, text) in [
+        ("query", texts.query),
+        ("transcript", texts.transcript),
+        ("golden label", texts.golden),
+    ] {
+        if secret(text) {
+            problems.push(format!("the {what} may hold a secret (an API key)"));
+        }
+    }
     if let Err(e) = env.host.validate() {
         problems.push(e.to_string());
     }

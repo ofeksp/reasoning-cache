@@ -312,6 +312,22 @@ async fn d2_caller_errors_are_refused_before_any_call() {
             }),
         ),
         (
+            "query naming the key header (D67 b, security r2 L3)",
+            "the query may hold a secret (an API key)",
+            Box::new(|_| RootTexts {
+                query: "Maya sends the X-API-Key header 24 times; how many headers?",
+                ..seed_texts()
+            }),
+        ),
+        (
+            "transcript with a key-like token (D67 b)",
+            "the transcript may hold a secret (an API key)",
+            Box::new(|_| RootTexts {
+                transcript: "First, sk-ant-SYNTHETIC; then 24 + 12 = 36.",
+                ..seed_texts()
+            }),
+        ),
+        (
             "embedder identity of another dimension (D67 b)",
             "the embedder identity has dimension 128, the embedder 256",
             Box::new(|e| {

@@ -483,6 +483,18 @@ pub enum StoreError {
         /// The caller's.
         expected: String,
     },
+    /// The caller's `LoadEnv` pairs an embedder identity with an embedder of another
+    /// dimension (D67 b); refused before anything is read.
+    #[error(
+        "cache store: the embedder identity has dimension {identity_dim}, but the embedder \
+         {embedder_dim}"
+    )]
+    IdentityMismatch {
+        /// `LoadEnv::embedder_identity`'s dimension.
+        identity_dim: usize,
+        /// `LoadEnv::embedder`'s dimension.
+        embedder_dim: usize,
+    },
     /// The serialised manifest may hold a secret (an API key, D67 b); nothing was written.
     #[error("cache store: the manifest may hold a secret (an API key); nothing was written")]
     SecretDetected,
@@ -746,11 +758,12 @@ impl CacheStore {
     /// `Clone`).
     pub fn load(&self, env: &LoadEnv) -> Result<LoadedCache, StoreError> {
         // D67 b: the caller's identity must be its embedder's (as the build checks).
-        let (identity, dim) = (&env.embedder_identity, env.embedder.dim());
-        if identity.dim() != dim {
-            let found = format!("profile {} (dim {})", identity.profile(), identity.dim());
-            let expected = format!("an embedder of dim {dim}");
-            return Err(StoreError::EmbedderMismatch { found, expected });
+        let (identity_dim, embedder_dim) = (env.embedder_identity.dim(), env.embedder.dim());
+        if identity_dim != embedder_dim {
+            return Err(StoreError::IdentityMismatch {
+                identity_dim,
+                embedder_dim,
+            });
         }
         let dir = open_dir(&self.dir, false)?;
         let bytes = read_file(&dir, MANIFEST_FILE, self.max_manifest_bytes)?;

@@ -746,10 +746,15 @@ async fn embedder_mismatch_is_refused_before_compile() {
     env.embedder = Arc::new(FakeEmbedder::new(128).unwrap());
     let err = f.store().load(&env).unwrap_err();
     assert!(
-        matches!(err, StoreError::EmbedderMismatch { .. }),
+        matches!(
+            err,
+            StoreError::IdentityMismatch {
+                identity_dim: 256,
+                embedder_dim: 128
+            }
+        ),
         "{err:?}"
     );
-    assert!(err.to_string().contains("an embedder of dim 128"), "{err}");
     // The manifest's own dimension changed under the same profile.
     let saved = fs::read(f.manifest_path()).unwrap();
     f.edit(|m| m["provenance"]["embedder"]["dim"] = json!(128));
