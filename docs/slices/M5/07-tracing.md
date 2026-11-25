@@ -2,19 +2,19 @@
 
 **Branch:** `m5/07-tracing` **Depends on:** none (M5/06 merged, #176; tooling/04 #175 for the
 crate assessment)
-**Classification:** code; paper semantics or money: yes (money: the stop rule ends a build early
-to save spend and decides whether live builds go on; no new paid path); sandbox, generated code,
+**Classification:** code; paper semantics or money: yes (money: the stop rule decides whether
+live builds go on; no new paid path); sandbox, generated code,
 network, secrets, money or `unsafe`: yes (money as above; secrets: trace output must never carry
 the API key; untrusted model text must not reach the terminal through it)
 **Reviewers:** tests, rust, security, spec, codex (round 1). Spec review: `reviewer-spec`.
-**Size:** about 430 production lines: the per-build summary, stop rule and early stop in
+**Size:** about 430 production lines: the per-build summary and stop rule in
 `arc-build` (about 200), spans and events in `arc-build` and `arc-llm` (about 90), `arc-host`
 spans (about 20, only if cheap, see A6), the subscriber, flag, environment variable, summary
 printing and exit status in `arc-cli` (about 110), workspace dependencies. Tests and docs
 excluded.
 
 **One-way door:** no. No WIT, on-disk or manifest format changes, no open decision, no new path
-to the API (the early stop only sends less). Trace output is for people and has no stability
+to the API. Trace output is for people and has no stability
 promise; the counts that programs act on are data in the build result (A4), not parsed from log
 lines.
 
@@ -25,16 +25,13 @@ Make a build observable before the first live B build (`docs/PLAN.md`, Post-M4 d
 roadmap item 3): `tracing` spans per B phase, per Phase 5 function and try, per model call and
 per host compile/run, shown only when asked; a per-build summary (tries per function, per-phase
 wall times) as data in the build result; and a configurable stop rule (defaults: median tries
-> 3, or > 30% of functions failing after 5 tries) that says "stop live builds" when it trips,
-and whose failure arm ends a build early once it can no longer pass (manager, 2026-11-25).
+> 3, or > 30% of functions failing after 5 tries) that says "stop live builds" when it trips.
 Adoption as the crate assessment specifies (`docs/reviews/crate-assessment-2026-11.md`,
 "tracing (with tracing-subscriber)").
 
 ## Paper reference
 n/a for new semantics. Observes §2.2.1 (Phases 1–4; Phase 5's implement → run → judge → fix
-loop; root validation Stages 1 and 2) without changing what any phase sends or accepts; the only
-behaviour change is the early stop (A6), which ends a build that the stop rule has already
-failed. The paper reports build cost (12–84× the source cost, §3.6) but no tries-per-function
+loop; root validation Stages 1 and 2) without changing what any phase sends or accepts. The paper reports build cost (12–84× the source cost, §3.6) but no tries-per-function
 figure or stop rule; both are ours (D66).
 
 ## Definitions (used by the criteria)
@@ -60,10 +57,9 @@ figure or stop rule; both are ours (D66).
   them).
 - **Failing after N tries:** a counted function that `failed`, or was `accepted` at a try
   greater than N.
-- **Failing share (per attempt):** the attempt's functions failing after N tries divided by the
-  number of functions its Phase 4 plan has (`plan.order`, including functions not started yet).
-  Planned, not started, functions are the denominator so that the share can be judged while the
-  attempt runs (A6) and does not jump to 100% when the first helper fails.
+- **Failing share:** the counted functions of all attempts that fail after N tries, divided by
+  the counted functions of all attempts (each (attempt, function) is one sample, as for the
+  median). Judged at the end of the build only.
 - **Median tries:** over the counted functions of all attempts (each (attempt, function) is one
   sample); with an even count, the mean of the two middle values (so 3 and 4 give 3.5, which is
   > 3).
@@ -92,7 +88,7 @@ figure or stop rule; both are ours (D66).
   (named for the phase); one span per Phase 5 function (fields `attempt`, `function` = the
   planned function id) with one event per try (fields `try`, `outcome` from the closed set in
   "Try"); one span for root validation with Stage 1 and each Stage 2 round (field `round`)
-  inside it; one span for the save; one event when the early stop (A6) ends a build. Every
+  inside it; one span for the save. Every
   `LlmClient::complete` call (live, replay or fake) has a span with `role`, `model`,
   `structured` (bool) and, when it ends, `outcome` (`ok` or a fixed name per error variant),
   `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `retries`,
@@ -115,19 +111,16 @@ figure or stop rule; both are ours (D66).
   share above 100 (a `ConfigError`, nothing sent), like the other builder settings; an N above
   `max_function_iterations` is allowed (then only `failed` functions count as failing) and
   documented. The verdict is `stop` with every tripped reason when the median tries is strictly
-  above its limit, or any attempt's failing share is strictly above its limit; otherwise
+  above its limit, or the failing share is strictly above its limit; otherwise
   `continue`. With no counted function the verdict is `continue` with a "nothing to judge"
   note. The verdict is computed for every build (A4), live or replayed, and never changes what a
   saved build saved.
-- [ ] **A6 Early stop (failure arm only; manager, 2026-11-25).** As soon as an attempt's count
-  of functions failing after N tries, divided by that attempt's planned function count, is
-  strictly above the failing share limit, the build ends there: no further B, J, T or primitive
-  call and no candidate build is started, no further attempt starts (this check comes before
-  D52 h's retry), nothing is saved, and the build returns a failure that names the stop rule
-  (a distinct error, not a cap or phase error) with its summary (verdict `stop`). The median arm
-  is judged only at the end of the build. A function that becomes failing because it was
-  accepted at a try above N counts at that moment (the build may stop although that function was
-  accepted). The early stop applies to live and replayed builds alike.
+- [ ] **A6 (withdrawn).** The early stop the manager asked for on 2026-11-25 was withdrawn by
+  the manager the same day, before merge: within one attempt at most one function can fail
+  (D52 h ends the attempt at the first `Exhausted` function), so with a plan of ≤ 3 functions
+  the early stop only cancelled D52 h's blind retry, and with ≥ 4 it could never fire. A
+  doomed attempt's spend is already bounded by D52 h and `build_attempts`. Both arms of the
+  stop rule are judged at the end of the build (A5); a build never stops because of the rule.
 - [ ] **A7 Host spans (only if cheap).** If it fits in about 20 lines: a span per candidate
   compile (including the compile watchdog's wait) and per component run in `arc-host`, with ids,
   durations and outcome kinds only. If not, the lead records it as a follow-up; A3 still holds
@@ -138,8 +131,8 @@ figure or stop rule; both are ours (D66).
   the verdict with its reasons and the limits used. When the verdict is `stop`, it also prints
   that live builds should stop and B's prompt (or the agentic-B proposal) be revisited
   (`docs/PLAN.md` roadmap item 3). Exit status, first match wins: 130 after a signal (unchanged);
-  **3** for an early stop (A6); 1 for any other failure, including one whose end-of-build verdict
-  is `stop` and a recording error after the save (unchanged); **3** for a saved cache whose
+  1 for any failure, including one whose verdict is `stop` and a recording error after the save
+  (unchanged); **3** for a saved cache whose
   verdict is `stop` (the cache stays saved, stdout's outcome line is unchanged); 0 otherwise.
   The D53 messages are otherwise unchanged.
 - [ ] **A9 No secrets or model text in trace output or the summary.** At every level, neither
@@ -151,8 +144,8 @@ figure or stop rule; both are ours (D66).
   kinds are fixed names, never an error's `Display` (which can carry model text). Event messages
   are fixed strings.
 - [ ] **A10 Docs.** D66 recorded in `docs/ARCHITECTURE.md` (spans and levels, `--trace` and
-  `ARC_TRACE`, the summary, the stop rule's definitions and defaults, the early stop and its
-  scope, the exit statuses); the CLI usage text mentions `--trace` / `ARC_TRACE`; `docs/PLAN.md`
+  `ARC_TRACE`, the summary, the stop rule's definitions and defaults, the withdrawn early stop
+  and why, the exit statuses); the CLI usage text mentions `--trace` / `ARC_TRACE`; `docs/PLAN.md`
   is the manager's.
 
 ## Bounds
@@ -172,15 +165,12 @@ Mutation-confirmed by default (`scripts/mutants`). Names are suggestions; behavi
 Span-capture tests use a scoped test-only subscriber (not a global one) on the test's own
 runtime; the mechanism is the implementer's.
 - `arc-build` stop rule, unit: the median (odd, even, the 3/4 → 3.5 case); the failing share at
-  exactly 30% (continue) and just above (stop), with planned-but-unstarted functions in the
-  denominator; `failed` (exhausted and refused) counted as failing; `accepted` at try 6 with
+  exactly 30% (continue) and just above (stop), counted over all attempts; `failed` (exhausted and refused) counted as failing; `accepted` at try 6 with
   N = 5 failing and at try 5 not; `interrupted` excluded; no counted functions → continue; both
   reasons reported when both trip; config validation of the three refusals.
-- `arc-build` early stop, on fake clients: a plan of 3 functions with N = 1 where the first
-  function is accepted at try 2 stops the build before any call for the second function (the
-  fake client's call count proves it), nothing is saved, the failure names the stop rule and
-  carries the summary; a 4-function plan where 1 fails (25%) runs on;
-  with `build_attempts = 2` an exhausted function that trips the share starts no second attempt.
+- `arc-build`: an exhausted function is still retried blindly under the default rule
+  (`exhausted_is_retried_blindly` unchanged from `main`), and the build's verdict counts both
+  attempts' functions.
 - `arc-build` build summary, on fake clients: a build where one helper is accepted at try 1 and
   the root at try 3 reports exactly those records, their try outcomes and `continue`; a cap that
   ends a function mid-loop gives `interrupted`; the wall-time cap keeps the records; a Phase 1–4
@@ -207,23 +197,21 @@ none (no signals, rlimits or `/proc`; the stderr tests behave the same on Linux 
 ## Out of scope
 - A persistent marker that refuses the next live build after a `stop` (manager, 2026-11-25:
   the manager and user decide whether to run more builds).
-- Stopping early on the median arm (it can only be known at the end).
+- Stopping a build in progress because of the rule (A6, withdrawn).
 - JSON trace output, OpenTelemetry, log files: stderr text only.
 - Tracing in `serve()` / IS1–IS4 (M5/08 adds those paths; it adopts the same spans).
 - Changing the Q6 spike or `live-lite` reports (they keep their own per-call `ms=`).
-- Any change to prompts, replies, fixture keys or what a build sends, other than sending less
-  after an early stop.
+- Any change to prompts, replies, fixture keys or what a build sends.
 
 ## Alternatives considered
 Not a one-way door, so no drafts. Choices recorded for review:
 - **What "stop live builds" does.** The lead's spec proposed (a) a verdict, printed summary and
   exit status 3 only, with (b) a persistent marker and (c) a mid-build abort as alternatives.
-  The manager (2026-11-25) kept (a), rejected (b), and asked for (c) on the failure arm only:
-  spending on a build that can no longer pass the rule is what the rule exists to prevent. The
-  median arm stays end-of-build.
-- **Denominator of the failing share:** the attempt's planned functions (Phase 4), not the
-  started ones: the early stop needs a denominator known from the start, and with started
-  functions a first failing helper would always read 100%.
+  The manager (2026-11-25) kept (a), rejected (b), asked for (c) on the failure arm, then
+  withdrew (c) before merge (A6: within one attempt at most one function fails, by D52 h).
+- **Denominator of the failing share:** the counted functions of all attempts. A per-attempt
+  share over the planned functions (used while the early stop existed) reduces to "one failure
+  in a plan of ≤ 3 functions" by D52 h, and would say `stop` for a build whose retry passed.
 - **Interrupted functions** are excluded rather than counted as failing: a cap or transport
   error says nothing about whether B writes working code, and counting them would make the rule
   trip on infrastructure faults. A `refused` try (B's reply failing its checks) is B's failure
@@ -240,3 +228,7 @@ records and the wall-time drop, fixed error-kind names, A7's premise (a new edge
 scoped test subscribers, which subcommands read `ARC_TRACE` and field formatting, the median-0
 and N-above-iterations validation. The manager's early-stop instruction (A6) was added in the
 same revision.
+
+Amended after round 2 (manager, 2026-11-25): the A6 early stop is withdrawn ("within-attempt
+failing share is ≤ 1 by D52 h"); the failing share is counted over all attempts at the end of the
+build; A8's early-stop exit path is gone.

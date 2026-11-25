@@ -4,8 +4,8 @@
 
 ## Next
 1. **First live B build:** read the summary `arc build` prints to stderr (per function: attempt,
-   id, outcome, tries; phase times; verdict). Exit 3 means the stop rule tripped: an early stop
-   (failure arm, nothing saved) or a saved cache whose verdict is `stop`. Then stop live builds
+   id, outcome, tries; phase times; verdict). Exit 3 means a saved cache whose verdict is `stop`
+   (a failed build exits 1 whatever its verdict; read the printed verdict). Then stop live builds
    and revisit B's prompt or the agentic-B proposal (PLAN roadmap item 3). `--trace info` (or
    `ARC_TRACE=info`) adds the span trail with busy/idle times; `debug` adds the
    `candidate_build`/`compile`/`run` spans.
@@ -25,9 +25,10 @@
   that in new capture tests.
 - The summary stays empty until a model call is reserved (`BuildBudget::reached_a_call`), so a
   build refused before any call prints no summary.
-- The early stop judges each attempt's share over its **planned** functions; the default rule
-  makes one exhausted function out of three stop the build instead of retrying
-  (`exhausted_is_retried_blindly` sets the share limit to 100% for that reason).
+- **The rule never stops a build.** The manager withdrew the mid-build early stop before merge:
+  within one attempt at most one function fails (D52 h ends the attempt at the first
+  `Exhausted`), so it only cancelled D52 h's retry. Both arms are judged at the end, over the
+  functions of all attempts.
 - GitHub returned 502s/GraphQL write errors during this slice: a push can leave the PR head
   stale (an empty commit re-triggered the sync) and reviewer comments can fail to post (the
   security round-2 result is in the lead's triage comment instead).
