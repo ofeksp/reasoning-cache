@@ -19,7 +19,7 @@ repos:
       - id: end-of-file-fixer
         # Replay fixtures exactly as the recorder writes them (no final newline), and the pinned
         # EmbeddingGemma configs byte for byte (their SHA-256 is pinned; M5/01).
-        exclude: ^(crates/arc-cli/tests/fixtures/|crates/arc-embed/tests/fixtures/embeddinggemma/config/)
+        exclude: ^(crates/arc-cli/tests/fixtures/|crates/arc-build/tests/fixtures/|crates/arc-embed/tests/fixtures/embeddinggemma/config/)
       - id: mixed-line-ending
         args: [--fix=lf]
       - id: check-merge-conflict

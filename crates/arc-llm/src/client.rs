@@ -336,8 +336,40 @@ enum Mode {
     Paid {
         transport: Arc<dyn Transport>,
         guard: BudgetGuard,
-        recorder: Option<Arc<RecordingTransport<HttpTransport>>>,
+        recorder: Option<Arc<dyn Recorder>>,
     },
+}
+
+/// A [`RecordingTransport`] whatever it wraps: the client only collects its record errors
+/// ([`LlmClient::finish`]).
+trait Recorder: Send + Sync {
+    fn take_record_errors(&self) -> Vec<RecordError>;
+}
+
+impl<T: Transport> Recorder for RecordingTransport<T> {
+    fn take_record_errors(&self) -> Vec<RecordError> {
+        RecordingTransport::take_record_errors(self)
+    }
+}
+
+/// A shared [`FakeTransport`], so a test keeps inspecting the fake a recorder wraps
+/// ([`LlmClient::fake_paid_recording`]).
+#[cfg(feature = "test-support")]
+#[derive(Debug)]
+struct SharedFake(Arc<FakeTransport>);
+
+#[cfg(feature = "test-support")]
+impl crate::transport::sealed::Sealed for SharedFake {}
+
+#[cfg(feature = "test-support")]
+impl Transport for SharedFake {
+    fn is_paid(&self) -> bool {
+        self.0.is_paid()
+    }
+
+    fn send<'a>(&'a self, req: &'a MessagesRequest) -> crate::transport::SendFuture<'a> {
+        self.0.send(req)
+    }
 }
 
 /// How a send loop ended without a reply.
@@ -509,7 +541,8 @@ impl LlmClient {
                     .map_err(SetupError::Recorder)?
                     .with_latch(latch_for(&guard.config().run_id));
                 let rec = Arc::new(rec);
-                (Arc::clone(&rec) as Arc<dyn Transport>, Some(rec))
+                let recorder: Arc<dyn Recorder> = Arc::clone(&rec) as _;
+                (rec as Arc<dyn Transport>, Some(recorder))
             }
         };
         let mode = Mode::Paid {
@@ -558,6 +591,36 @@ impl LlmClient {
             recorder,
         };
         Self::new(roles, mode)
+    }
+
+    /// [`Self::fake_paid`] in record mode, for other crates' tests (feature `test-support`;
+    /// slice M5/06, the Q6 spike's record → replay proof): every exchange with the fake is
+    /// written to `dir` by the same [`RecordingTransport`] (secret scan against `secret`, D50)
+    /// that `ARC_RECORD=1` puts over the live transport, latched to the run like it, and its
+    /// failures come back from [`Self::finish`]. Like `fake_paid` it cannot reach the network:
+    /// the only transport it takes is the fake.
+    ///
+    /// # Errors
+    /// [`SetupError::Recorder`] when `secret` is empty.
+    #[cfg(feature = "test-support")]
+    pub fn fake_paid_recording(
+        roles: RoleConfigs,
+        fake: impl Into<Arc<FakeTransport>>,
+        guard: BudgetGuard,
+        dir: impl Into<PathBuf>,
+        secret: SecretString,
+    ) -> Result<Self, LlmError> {
+        let rec = RecordingTransport::new(SharedFake(fake.into()), dir, vec![secret])
+            .map_err(SetupError::Recorder)?
+            .with_latch(latch_for(&guard.config().run_id));
+        let rec = Arc::new(rec);
+        let recorder: Arc<dyn Recorder> = Arc::clone(&rec) as _;
+        let mode = Mode::Paid {
+            transport: rec,
+            guard,
+            recorder: Some(recorder),
+        };
+        Ok(Self::new(roles, mode))
     }
 
     /// Retries after the first attempt (default [`DEFAULT_MAX_RETRIES`]).

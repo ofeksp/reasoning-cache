@@ -17,6 +17,6 @@ numbers and splits are provisional until their leads write the specs.
 | 04 | `live-lite` gate (Haiku, about $0.25 per run, user-started only) | `arc-llm`, `scripts/` | schema-enforced replies | per its spec |
 | 04b | [The manager runs live-lite](04b-live-lite-agent.md) (`scripts/live-lite`, $10/month across runs; D64) | `scripts/`, `arc-llm`, `arc-build` tests | 04 | tests, rust, security, spec, codex |
 | 05 | Wire the real embedder into `arc` (follow-up of 01) | `arc-cli` | 01, M4/15b | per its spec |
-| — | Q6 live spike (manager, with the user's go and figure) | none | `live-lite` | n/a |
+| 06 | [Q6 live spike](06-q6-spike.md), built here; the run is the user's go, asked by the manager with the figure (D65) | `arc-build` tests, `.config/nextest.toml` | 04, 04b | tests, rust, security, spec, codex |
 | — | IS1–IS4 and gated `serve()` with S fallback (top-2 scores and margin logged) | `arc-build`/`arc-cli` | Q6 | per its spec |
 | — | Dev-set calibration of the IS1 threshold (D8) and `e2e_mvp` on replayed fixtures | tests, fixtures | IS1–IS4 | per its spec |

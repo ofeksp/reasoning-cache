@@ -4,6 +4,11 @@
 //! `scripts/gate live lite`) and the fake proofs in `live_lite_fake` (in `gate test`). It is a
 //! test module: no crate ships a runner.
 //!
+//! The driver is shared with the Q6 spike (D65, slice M5/06, `q6_spike`): [`execute`] runs a
+//! [`Plan`] (reply and transcript caps, whether B reads S's actual reply and T Phase 3's
+//! actual parameters, whether calibration runs); [`run`] is `live-lite`'s plan
+//! ([`LIVE_LITE`]) and its report, unchanged.
+//!
 //! It adds no path to the API: every call goes through [`LlmClient::complete`] (the M2 guard,
 //! D18/D48), and every B, J and T call also through the build's [`BuildBudget`] (D43), whose cap
 //! is the run's cap.
@@ -57,10 +62,11 @@
 use std::fmt::{self, Write as _};
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Instant;
 
 use arc_build::{
-    BuildBudget, Builder, BuilderConfig, CandidateRun, Judge, ParameterSpec, Phase, PhaseError,
-    Reference, RootError, display_safe,
+    BuildBudget, Builder, BuilderConfig, CandidateRun, Judge, ParameterSpec, Parameters, Phase,
+    PhaseError, Reference, RootError, display_safe,
 };
 use arc_llm::wire::{Message, StopReason, SystemBlock};
 use arc_llm::{
@@ -143,18 +149,30 @@ pub(crate) fn lookup(env: impl Fn(&str) -> Option<String>) -> impl Fn(&str) -> O
 /// `value` (dollars, as `ARC_BUDGET_USD` takes them) at most [`LIVE_LITE_CAP`]; a value that is
 /// not plain dollars is returned unchanged, for the guard to refuse.
 fn clamp(value: &str) -> String {
+    clamp_to(value, LIVE_LITE_CAP)
+}
+
+/// `value` (dollars, as `ARC_BUDGET_USD` takes them) at most `cap`; a value that is not plain
+/// dollars is returned unchanged, for the guard to refuse.
+pub(crate) fn clamp_to(value: &str, cap: MicroUsd) -> String {
     match dollars(value) {
         Some(v) => {
-            let v = v.min(LIVE_LITE_CAP.0);
+            let v = v.min(cap.0);
             format!("{}.{:06}", v / 1_000_000, v % 1_000_000)
         }
-        None => value.to_owned(),
+        // Not dollars by our reading: refused by the guard whatever it would accept, so a drift
+        // between this parser and the guard's can only refuse a run, never lift the cap (fail
+        // closed; M5/06 round 2).
+        None => "invalid".to_owned(),
     }
 }
 
-/// Dollars like `5` or `0.25` (at most 6 decimals, the guard's format) in micro-dollars,
-/// saturating: any amount too large to count is above the cap anyway.
-fn dollars(value: &str) -> Option<u64> {
+/// Dollars like `5` or `0.25` (at most 6 decimals) in micro-dollars, checked exactly as the
+/// guard parses `ARC_BUDGET_USD` (`budget::parse_usd`, private to arc-llm): `None` for anything
+/// the guard refuses, an amount too large to count included, so [`clamp_to`] hands the guard an
+/// invalid value and the guard
+/// refuses it before any call (M5/06 round 1, Codex B4).
+pub(crate) fn dollars(value: &str) -> Option<u64> {
     let t = value.trim();
     let (whole, frac) = t.split_once('.').unwrap_or((t, ""));
     let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
@@ -162,8 +180,8 @@ fn dollars(value: &str) -> Option<u64> {
         return None;
     }
     let frac: u64 = format!("{frac:0<6}").parse().ok()?;
-    let whole = whole.parse::<u64>().unwrap_or(u64::MAX);
-    Some(whole.saturating_mul(1_000_000).saturating_add(frac))
+    let whole: u64 = whole.parse().ok()?;
+    whole.checked_mul(1_000_000)?.checked_add(frac)
 }
 
 /// The seed problem (`e2e_build`, the committed build fixtures).
@@ -216,14 +234,69 @@ pub(crate) fn judge_case() -> (CandidateRun, Reference) {
     (run, reference)
 }
 
+/// T's Phase 3 specs from Phase 3's actual parameters, as root validation Stage 2 builds them
+/// (description, format example, canonical range; §2.2.1, `validate_root`). `ParameterSpec` is
+/// non-exhaustive: it is read from its serialised form.
+pub(crate) fn specs_of(params: &Parameters) -> Result<Vec<ParameterSpec>, String> {
+    let specs: Vec<serde_json::Value> = (params.parameters.iter())
+        .map(|p| {
+            json!({"description": p.description, "format_example": p.format_example,
+                   "valid_range": arc_build::validate::canonical_range(&p.valid_range)})
+        })
+        .collect();
+    specs_from(specs)
+}
+
+/// Parameter specs from their serialised form; a value that is not one is an error (never an
+/// empty list: T would then run on no parameters).
+pub(crate) fn specs_from(specs: Vec<serde_json::Value>) -> Result<Vec<ParameterSpec>, String> {
+    serde_json::from_value(serde_json::Value::Array(specs))
+        .map_err(|e| format!("Phase 3's parameters as T's specs: {}", safe(&e)))
+}
+
+/// What a run does, besides its client and cap (the run profile shared by `live-lite` and the
+/// Q6 spike, D65).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Plan {
+    /// `max_reply_bytes` of the run's builder config.
+    pub(crate) reply_bytes: usize,
+    /// `max_transcript_bytes` of the run's builder config; `None` keeps the default.
+    pub(crate) transcript_bytes: Option<usize>,
+    /// B's Phases 1–4 read S's actual reply as the transcript (skipped unless S passed), and T
+    /// extracts the parameters Phase 3 returned (skipped unless Phase 3 passed); otherwise the
+    /// fixed [`TRANSCRIPT`] and [`specs`].
+    pub(crate) chained: bool,
+    /// The calibration pairs run after T.
+    pub(crate) calibration: bool,
+}
+
+/// `live-lite`'s plan (D62).
+pub(crate) const LIVE_LITE: Plan = Plan {
+    reply_bytes: REPLY_BYTES,
+    transcript_bytes: None,
+    chained: false,
+    calibration: true,
+};
+
+impl Plan {
+    /// The builder config of a run of this plan: the defaults, the run's cap as the D43 build
+    /// budget, [`FORMAT_RETRIES`], and the plan's reply and transcript caps.
+    pub(crate) fn config(&self, cap: MicroUsd) -> BuilderConfig {
+        let mut c = BuilderConfig::default();
+        c.max_build_cost = cap;
+        c.max_reply_bytes = self.reply_bytes;
+        c.max_format_retries = FORMAT_RETRIES;
+        if let Some(t) = self.transcript_bytes {
+            c.max_transcript_bytes = t;
+        }
+        c
+    }
+}
+
 /// The builder config of the run: the defaults, the run's cap as the D43 build budget,
 /// [`REPLY_BYTES`] and [`FORMAT_RETRIES`].
 pub(crate) fn builder_config(cap: MicroUsd) -> BuilderConfig {
-    let mut c = BuilderConfig::default();
-    c.max_build_cost = cap;
-    c.max_reply_bytes = REPLY_BYTES;
-    c.max_format_retries = FORMAT_RETRIES;
-    c
+    LIVE_LITE.config(cap)
 }
 
 /// The live client of the run and its cap, from the process environment `env` through
@@ -241,7 +314,7 @@ pub(crate) fn live_client(
 }
 
 /// A setup error without any variable's value.
-fn setup_error(e: &LlmError) -> String {
+pub(crate) fn setup_error(e: &LlmError) -> String {
     match e {
         LlmError::Budget(BudgetError::InvalidEnv { var, .. }) => {
             format!("{var} is not a valid value (see scripts/gate)")
@@ -274,6 +347,15 @@ pub(crate) enum Outcome {
     },
     /// Stopped at `max_tokens`: its own outcome, never format drift.
     Truncated,
+    /// An input (S's reply as B's transcript, say) over its cap; nothing was sent.
+    InputTooLarge {
+        /// Which input.
+        what: &'static str,
+        /// Its length in bytes (as sent, or a lower bound).
+        len: usize,
+        /// The cap.
+        cap: usize,
+    },
     /// A structured reply above [`REPLY_BYTES`].
     TooLarge {
         /// Its length in bytes.
@@ -304,6 +386,9 @@ impl fmt::Display for Outcome {
             ),
             Outcome::Truncated => f.write_str("truncated (max_tokens)"),
             Outcome::TooLarge { len, cap } => write!(f, "reply too large ({len} > {cap} bytes)"),
+            Outcome::InputTooLarge { what, len, cap } => {
+                write!(f, "input too large ({what}: {len} > {cap} bytes, not sent)")
+            }
             Outcome::Refused => f.write_str("refused"),
             Outcome::CapRefused(e) => write!(f, "cost-cap or guard refusal: {e}"),
             Outcome::Transport(e) => write!(f, "transport or API error: {e}"),
@@ -348,6 +433,11 @@ pub(crate) fn phase_outcome(e: &PhaseError) -> Outcome {
             cap: *cap,
         },
         PhaseError::CostCap { .. } => Outcome::CapRefused(safe(e)),
+        PhaseError::InputTooLarge { what, len, cap, .. } => Outcome::InputTooLarge {
+            what,
+            len: *len,
+            cap: *cap,
+        },
         PhaseError::Llm { source, .. } => llm_outcome(source),
         _ => Outcome::Other(safe(e)),
     }
@@ -377,6 +467,8 @@ pub(crate) struct Step {
     pub(crate) outcome: Outcome,
     /// Its calls in the call log.
     pub(crate) calls: Range<usize>,
+    /// Its wall time in milliseconds.
+    pub(crate) ms: u128,
 }
 
 impl Step {
@@ -410,49 +502,94 @@ struct Steps<'a> {
     steps: Vec<Step>,
 }
 
+/// Where a step started: the call log's length and the time.
+#[derive(Clone, Copy)]
+struct Mark {
+    call: usize,
+    at: Instant,
+}
+
 impl Steps<'_> {
-    fn mark(&self) -> usize {
-        self.client.call_log().len()
+    fn mark(&self) -> Mark {
+        Mark {
+            call: self.client.call_log().len(),
+            at: Instant::now(),
+        }
     }
 
-    fn push(&mut self, role: Role, name: &str, kind: Kind, start: usize, outcome: Outcome) {
-        let calls = start..self.mark();
+    fn push(&mut self, role: Role, name: &str, kind: Kind, start: Mark, outcome: Outcome) {
+        let calls = start.call..self.client.call_log().len();
         let name = name.to_owned();
+        let ms = start.at.elapsed().as_millis();
         self.steps.push(Step {
             role,
             name,
             kind,
             outcome,
             calls,
+            ms,
         });
     }
 }
 
-/// Run the plan on `client` (which must have its call log on) with the run's `cap`, and build
-/// the report. Never panics; every failure is an outcome.
+/// A run's steps, call log and guard report, before any report is built.
+#[derive(Debug)]
+pub(crate) struct Executed {
+    /// The plan's steps, in order.
+    pub(crate) steps: Vec<Step>,
+    /// Every call, in order.
+    pub(crate) log: Vec<CallRecord>,
+    /// The guard's report (`None` for a free client), or why it failed (display-safe).
+    pub(crate) guard: Result<Option<arc_llm::RunReport>, String>,
+}
+
+/// Run `live-lite`'s plan on `client` (which must have its call log on) with the run's `cap`,
+/// and build the report. Never panics; every failure is an outcome.
 pub(crate) async fn run(client: Arc<LlmClient>, cap: MicroUsd) -> Run {
+    let Executed { steps, log, guard } = execute(&client, cap, &LIVE_LITE).await;
+    let plumbing = run_plumbing(&client, &log, guard.as_ref(), Rule::Guarded);
+    let passed = plumbing.is_empty() && !steps.iter().any(Step::fails);
+    let report = report(cap, &steps, &log, guard.as_ref(), &plumbing, passed);
+    Run {
+        steps,
+        log,
+        report,
+        plumbing,
+        passed,
+    }
+}
+
+/// Run `plan` on `client` (which must have its call log on) with the run's `cap`: S, B's
+/// Phases 1–4, J, T and (if the plan says so) calibration, each attempted whatever failed
+/// before. Never panics; every failure is an outcome.
+pub(crate) async fn execute(client: &Arc<LlmClient>, cap: MicroUsd, plan: &Plan) -> Executed {
     let mut steps = Steps {
-        client: &client,
+        client,
         steps: Vec::new(),
     };
-    let cfg = builder_config(cap);
+    let cfg = plan.config(cap);
     let setup = BuildBudget::new(&cfg)
         .map(Arc::new)
         .map_err(|e| safe(&e))
         .and_then(|budget| {
-            let b = Builder::new(Arc::clone(&client), cfg.clone(), Arc::clone(&budget));
-            let j = Judge::new(Arc::clone(&client), cfg.clone(), budget);
+            let b = Builder::new(Arc::clone(client), cfg.clone(), Arc::clone(&budget));
+            let j = Judge::new(Arc::clone(client), cfg.clone(), budget);
             Ok((b.map_err(|e| safe(&e))?, j.map_err(|e| safe(&e))?))
         });
 
     // 1. S.
     let start = steps.mark();
-    let outcome = solve(&client).await;
+    let (outcome, solution) = solve(client).await;
     steps.push(Role::Source, "solve", Kind::Solve, start, outcome);
+    let transcript = if plan.chained {
+        solution.as_deref()
+    } else {
+        Some(TRANSCRIPT)
+    };
 
     match &setup {
         Ok((builder, judge)) => {
-            analyze(&mut steps, builder).await;
+            let params = analyze(&mut steps, builder, transcript).await;
             let start = steps.mark();
             let (case, reference) = judge_case();
             let outcome = match judge.judge(&case, &reference).await {
@@ -461,20 +598,20 @@ pub(crate) async fn run(client: Arc<LlmClient>, cap: MicroUsd) -> Run {
             };
             steps.push(Role::Judge, "verdict", Kind::Structured, start, outcome);
             let start = steps.mark();
-            let outcome = match builder.extract_parameters(QUERY, &specs(), 0).await {
-                Ok(Ok(_)) => Outcome::Pass,
-                Ok(Err(problems)) => Outcome::Invalid {
-                    attempts: 1 + FORMAT_RETRIES,
-                    first: problems
-                        .first()
-                        .map_or_else(String::new, |p| display_safe(p)),
-                },
-                Err(RootError::Model { source }) => phase_outcome(&source),
-                Err(e @ RootError::CostCap { .. }) => Outcome::CapRefused(safe(&e)),
-                Err(e) => Outcome::Other(safe(&e)),
+            let specs = if plan.chained {
+                params.as_ref().map(specs_of)
+            } else {
+                Some(Ok(specs()))
+            };
+            let outcome = match specs {
+                None => Outcome::Skipped,
+                Some(Err(e)) => Outcome::Other(e),
+                Some(Ok(specs)) => extract(builder, &specs).await,
             };
             steps.push(Role::Target, "extraction", Kind::Structured, start, outcome);
-            calibrate(&mut steps, builder, judge).await;
+            if plan.calibration {
+                calibrate(&mut steps, builder, judge).await;
+            }
         }
         Err(e) => {
             // Every planned step is reported, stopped by the setup error (A7 as amended); it is
@@ -492,36 +629,45 @@ pub(crate) async fn run(client: Arc<LlmClient>, cap: MicroUsd) -> Run {
                 start,
                 refused(),
             );
-            for (name, role) in CALIBRATIONS {
-                for with in ["with", "without"] {
-                    let step = format!("cal {name} {with}");
-                    steps.push(role, &step, Kind::Calibration, start, refused());
+            if plan.calibration {
+                for (name, role) in CALIBRATIONS {
+                    for with in ["with", "without"] {
+                        let step = format!("cal {name} {with}");
+                        steps.push(role, &step, Kind::Calibration, start, refused());
+                    }
                 }
             }
         }
     }
+    // The builder and judge hold clones of the client: dropped here, so a caller can take the
+    // client back (`Arc::try_unwrap`, then `LlmClient::finish`).
+    drop(setup);
     let steps = steps.steps;
     let log = client.call_log();
     let guard = client.budget_report().await;
     let guard = guard.map_err(|e| safe(&e));
-    let mut plumbing = plumbing(&log, guard.as_ref());
-    let dropped = client.call_log_dropped();
-    if dropped > 0 {
-        plumbing.push(format!("{dropped} calls were not logged (log full)"));
-    }
-    let passed = plumbing.is_empty() && !steps.iter().any(Step::fails);
-    let report = report(cap, &steps, &log, guard.as_ref(), &plumbing, passed);
-    Run {
-        steps,
-        log,
-        report,
-        plumbing,
-        passed,
+    Executed { steps, log, guard }
+}
+
+/// T's extraction of `specs` from [`QUERY`] (`Builder::extract_parameters`, Stage 2's path).
+async fn extract(builder: &Builder, specs: &[ParameterSpec]) -> Outcome {
+    match builder.extract_parameters(QUERY, specs, 0).await {
+        Ok(Ok(_)) => Outcome::Pass,
+        Ok(Err(problems)) => Outcome::Invalid {
+            attempts: 1 + FORMAT_RETRIES,
+            first: problems
+                .first()
+                .map_or_else(String::new, |p| display_safe(p)),
+        },
+        Err(RootError::Model { source }) => phase_outcome(&source),
+        Err(e @ RootError::CostCap { .. }) => Outcome::CapRefused(safe(&e)),
+        Err(e) => Outcome::Other(safe(&e)),
     }
 }
 
-/// S's solve: `end_turn` and non-empty text.
-async fn solve(client: &LlmClient) -> Outcome {
+/// S's solve: `end_turn` and non-empty text. On a pass, also S's reply text (B's transcript in
+/// a chained plan; never printed).
+async fn solve(client: &LlmClient) -> (Outcome, Option<String>) {
     let system = vec![SystemBlock::text(S_SYSTEM)];
     let req = match client
         .roles()
@@ -529,19 +675,22 @@ async fn solve(client: &LlmClient) -> Outcome {
         .request(system, vec![Message::user(QUERY)])
     {
         Ok(req) => req,
-        Err(e) => return Outcome::Other(safe(&e)),
+        Err(e) => return (Outcome::Other(safe(&e)), None),
     };
     match client.complete(Role::Source, req).await {
-        Ok(r) if r.stop_reason == StopReason::MaxTokens => Outcome::Truncated,
+        Ok(r) if r.stop_reason == StopReason::MaxTokens => (Outcome::Truncated, None),
         Ok(r) if r.stop_reason == StopReason::EndTurn && !r.text().trim().is_empty() => {
-            Outcome::Pass
+            (Outcome::Pass, Some(r.text()))
         }
-        Ok(r) => Outcome::Other(format!(
-            "stop reason {} with {} text bytes",
-            stop_name(&r.stop_reason),
-            r.text().len()
-        )),
-        Err(e) => llm_outcome(&e),
+        Ok(r) => (
+            Outcome::Other(format!(
+                "stop reason {} with {} text bytes",
+                stop_name(&r.stop_reason),
+                r.text().len()
+            )),
+            None,
+        ),
+        Err(e) => (llm_outcome(&e), None),
     }
 }
 
@@ -571,21 +720,30 @@ pub(crate) const CALIBRATIONS: [(&str, Role); 6] = [
     ("T", Role::Target),
 ];
 
-/// B's Phases 1–4, chained; a phase after a failed one is skipped.
-async fn analyze(steps: &mut Steps<'_>, b: &Builder) {
+/// B's Phases 1–4 on `transcript` (all skipped without one), chained; a phase after a failed
+/// one is skipped. Phase 3's parameters, if it passed.
+async fn analyze(
+    steps: &mut Steps<'_>,
+    b: &Builder,
+    transcript: Option<&str>,
+) -> Option<Parameters> {
     let names = PHASES;
     let push = |steps: &mut Steps<'_>, i: usize, start, r: Result<(), PhaseError>| {
         let outcome = r.map_or_else(|e| phase_outcome(&e), |()| Outcome::Pass);
         steps.push(Role::Builder, names[i], Kind::Structured, start, outcome);
     };
-    let start = steps.mark();
-    let isolation = b.isolate(QUERY, TRANSCRIPT).await;
-    let iso = isolation.as_ref().ok().cloned();
-    push(steps, 0, start, isolation.map(drop));
+    let mut iso = None;
+    if let Some(transcript) = transcript {
+        let start = steps.mark();
+        let isolation = b.isolate(QUERY, transcript).await;
+        iso = isolation.as_ref().ok().cloned();
+        push(steps, 0, start, isolation.map(drop));
+    }
+    let transcript = transcript.unwrap_or_default();
     let mut dec = None;
     if let Some(iso) = &iso {
         let start = steps.mark();
-        let r = b.decompose(QUERY, TRANSCRIPT, iso).await;
+        let r = b.decompose(QUERY, transcript, iso).await;
         dec = r.as_ref().ok().cloned();
         push(steps, 1, start, r.map(drop));
     }
@@ -598,7 +756,7 @@ async fn analyze(steps: &mut Steps<'_>, b: &Builder) {
     }
     if let (Some(iso), Some(dec), Some(params)) = (&iso, &dec, &params) {
         let start = steps.mark();
-        let r = b.plan(TRANSCRIPT, iso, dec, params, &[]).await;
+        let r = b.plan(transcript, iso, dec, params, &[]).await;
         push(steps, 3, start, r.map(drop));
     }
     let done = steps
@@ -616,6 +774,7 @@ async fn analyze(steps: &mut Steps<'_>, b: &Builder) {
             Outcome::Skipped,
         );
     }
+    params
 }
 
 /// The calibration schemas (A10 2), with the role each is sent as.
@@ -685,7 +844,7 @@ pub(crate) fn excess(c: &CallRecord) -> Option<i128> {
 }
 
 /// A served model as the report prints it: the ledger's character rule, else `<invalid>`.
-fn model_name(m: &str) -> String {
+pub(crate) fn model_name(m: &str) -> String {
     let ok = |b: u8| b.is_ascii_alphanumeric() || b"._:@-".contains(&b);
     if !m.is_empty() && m.len() <= 128 && m.bytes().all(ok) {
         m.to_owned()
@@ -694,12 +853,39 @@ fn model_name(m: &str) -> String {
     }
 }
 
-/// A7's plumbing rule: every reply carries usage; no charge above its reservation; the guard's
-/// call counts per role equal the calls the report lists; no reservation left open.
-pub(crate) fn plumbing(
+/// Which plumbing rule a run checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rule {
+    /// [`plumbing`]: the per-call checks and the guard's counts (a free client is a problem).
+    Guarded,
+    /// [`call_problems`] only: a free client, which has no guard.
+    PerCall,
+}
+
+/// The plumbing problems after a run: [`plumbing`] under [`Rule::Guarded`] (`live-lite` always: a free
+/// client is itself a problem there), else only [`call_problems`] (a free replay of the Q6
+/// spike, which has no guard); and a full call log.
+pub(crate) fn run_plumbing(
+    client: &LlmClient,
     log: &[CallRecord],
     guard: Result<&Option<arc_llm::RunReport>, &String>,
+    rule: Rule,
 ) -> Vec<String> {
+    let mut problems = if rule == Rule::Guarded {
+        plumbing(log, guard)
+    } else {
+        call_problems(log)
+    };
+    let dropped = client.call_log_dropped();
+    if dropped > 0 {
+        problems.push(format!("{dropped} calls were not logged (log full)"));
+    }
+    problems
+}
+
+/// The per-call half of [`plumbing`], which also applies to a free client: every reply carries
+/// usage; no charge above its reservation.
+pub(crate) fn call_problems(log: &[CallRecord]) -> Vec<String> {
     let mut problems = Vec::new();
     for (i, c) in log.iter().enumerate() {
         let n = i + 1;
@@ -715,6 +901,16 @@ pub(crate) fn plumbing(
             ));
         }
     }
+    problems
+}
+
+/// A7's plumbing rule: every reply carries usage; no charge above its reservation; the guard's
+/// call counts per role equal the calls the report lists; no reservation left open.
+pub(crate) fn plumbing(
+    log: &[CallRecord],
+    guard: Result<&Option<arc_llm::RunReport>, &String>,
+) -> Vec<String> {
+    let mut problems = call_problems(log);
     match guard {
         Ok(Some(report)) => {
             for role in Role::ALL {
@@ -743,13 +939,15 @@ pub(crate) fn plumbing(
     problems
 }
 
-fn opt(v: Option<impl fmt::Display>) -> String {
+pub(crate) fn opt(v: Option<impl fmt::Display>) -> String {
     v.map_or_else(|| "-".to_owned(), |v| v.to_string())
 }
 
 /// Token and cost sums of some calls (`u128` tokens: no usage value overflows them).
 #[derive(Default)]
-struct Sums {
+pub(crate) struct Sums {
+    /// A free client's calls: reserved and refused print as `-` (nothing is ever reserved).
+    free: bool,
     calls: usize,
     reserved: usize,
     input: u128,
@@ -760,7 +958,15 @@ struct Sums {
 }
 
 impl Sums {
-    fn add(&mut self, c: &CallRecord) {
+    /// Empty sums; `free` for a free client's calls.
+    pub(crate) fn new(free: bool) -> Self {
+        Self {
+            free,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn add(&mut self, c: &CallRecord) {
         self.calls += 1;
         self.reserved += usize::from(c.reservation.is_some());
         if let Some(u) = &c.usage {
@@ -779,23 +985,25 @@ impl Sums {
 
 impl fmt::Display for Sums {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (reserved, refused) = if self.free {
+            ("-".to_owned(), "-".to_owned())
+        } else {
+            (
+                self.reserved.to_string(),
+                (self.calls - self.reserved).to_string(),
+            )
+        };
         write!(
             f,
-            "calls={} reserved={} refused={} in={} out={} cache_read={} cache_write={} cost={}",
-            self.calls,
-            self.reserved,
-            self.calls - self.reserved,
-            self.input,
-            self.output,
-            self.cache_read,
-            self.cache_write,
-            self.cost
+            "calls={} reserved={reserved} refused={refused} in={} out={} cache_read={} \
+             cache_write={} cost={}",
+            self.calls, self.input, self.output, self.cache_read, self.cache_write, self.cost
         )
     }
 }
 
 /// One call's report line (format in the module docs); `n` is 1-based.
-fn call_line(n: usize, step: &Step, c: &CallRecord) -> String {
+pub(crate) fn call_line(n: usize, step: &Step, c: &CallRecord) -> String {
     let u = c.usage.as_ref().map(|u| u.tokens);
     let format = match (&c.schema, excess(c)) {
         (Some(schema), over) => {
@@ -832,31 +1040,8 @@ pub(crate) fn report(
 ) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "live-lite report (D62): model {MODEL}, cap {cap}");
-    for step in steps {
-        for i in step.calls.clone() {
-            if let Some(c) = log.get(i) {
-                let _ = writeln!(out, "{}", call_line(i + 1, step, c));
-            }
-        }
-    }
-    let mut total = Sums::default();
-    for role in [Role::Source, Role::Builder, Role::Judge, Role::Target] {
-        let mut sums = Sums::default();
-        for c in log.iter().filter(|c| c.role == role) {
-            sums.add(c);
-        }
-        let _ = writeln!(out, "role {role} {sums}");
-    }
-    for c in log {
-        total.add(c);
-    }
-    let _ = writeln!(out, "total {total}");
-    let _ = writeln!(out, "guard:");
-    let _ = match guard {
-        Ok(Some(r)) => writeln!(out, "{r}"),
-        Ok(None) => writeln!(out, "(free client: no guard)"),
-        Err(e) => writeln!(out, "(report failed: {e})"),
-    };
+    write_calls(&mut out, steps, log, false);
+    write_totals(&mut out, log, guard, Counts::Guard);
     let n = PriceTable::bundled().map_or(0, |p| p.structured_output_tokens());
     let excesses: Vec<(usize, i128)> = (log.iter().enumerate())
         .filter_map(|(i, c)| Some((i + 1, excess(c)?)))
@@ -908,6 +1093,73 @@ pub(crate) fn report(
     for s in steps {
         let _ = writeln!(out, "outcome {} {}: {}", s.role, s.name, s.outcome);
     }
+    write_verdict(&mut out, steps, plumbing, passed, |s| s.outcome.to_string());
+    out
+}
+
+/// The report's call lines (shared by `live-lite` and the Q6 spike): one per call, in plan
+/// order; with ` ms=<step wall time>` when `ms`.
+pub(crate) fn write_calls(out: &mut String, steps: &[Step], log: &[CallRecord], ms: bool) {
+    for step in steps {
+        for i in step.calls.clone() {
+            if let Some(c) = log.get(i) {
+                let line = call_line(i + 1, step, c);
+                let _ = if ms {
+                    writeln!(out, "{line} ms={}", step.ms)
+                } else {
+                    writeln!(out, "{line}")
+                };
+            }
+        }
+    }
+}
+
+/// How the totals print reserved and refused calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Counts {
+    /// As the guard saw them (`live-lite`'s format, any client).
+    Guard,
+    /// `-`: a free client reserves nothing, so it refuses nothing either.
+    Free,
+}
+
+/// The report's per-role and run totals and the guard's report (shared); [`Counts::Free`]
+/// prints a free client's reserved and refused counts as `-`.
+pub(crate) fn write_totals(
+    out: &mut String,
+    log: &[CallRecord],
+    guard: Result<&Option<arc_llm::RunReport>, &String>,
+    counts: Counts,
+) {
+    for role in [Role::Source, Role::Builder, Role::Judge, Role::Target] {
+        let mut sums = Sums::new(counts == Counts::Free);
+        for c in log.iter().filter(|c| c.role == role) {
+            sums.add(c);
+        }
+        let _ = writeln!(out, "role {role} {sums}");
+    }
+    let mut total = Sums::new(counts == Counts::Free);
+    for c in log {
+        total.add(c);
+    }
+    let _ = writeln!(out, "total {total}");
+    let _ = writeln!(out, "guard:");
+    let _ = match guard {
+        Ok(Some(r)) => writeln!(out, "{r}"),
+        Ok(None) => writeln!(out, "(free client: no guard)"),
+        Err(e) => writeln!(out, "(report failed: {e})"),
+    };
+}
+
+/// The report's `plumbing:` and `result:` lines (shared); `describe` names a failed step's
+/// outcome.
+pub(crate) fn write_verdict(
+    out: &mut String,
+    steps: &[Step],
+    plumbing: &[String],
+    passed: bool,
+    describe: impl Fn(&Step) -> String,
+) {
     let _ = writeln!(
         out,
         "plumbing: {}",
@@ -919,7 +1171,7 @@ pub(crate) fn report(
     );
     let failed: Vec<String> = (steps.iter())
         .filter(|s| s.fails())
-        .map(|s| format!("{} {}: {}", s.role, s.name, s.outcome))
+        .map(|s| format!("{} {}: {}", s.role, s.name, describe(s)))
         .collect();
     let _ = if passed {
         writeln!(out, "result: PASS")
@@ -928,5 +1180,4 @@ pub(crate) fn report(
     } else {
         writeln!(out, "result: FAIL ({})", failed.join("; "))
     };
-    out
 }

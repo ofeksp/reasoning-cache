@@ -727,7 +727,12 @@ fn cap_is_clamped() {
     assert_eq!(cap("0.250001").unwrap(), MicroUsd(250_000));
     assert_eq!(cap("0.10").unwrap(), MicroUsd(100_000));
     assert_eq!(cap(" 0.1 ").unwrap(), MicroUsd(100_000));
-    assert_eq!(cap("18446744073709551616").unwrap(), MicroUsd(250_000));
+    // M5/06 round 1 (Codex B4): too large to count is refused (the guard's rule), not clamped.
+    assert!(matches!(
+        cap("18446744073709551616"),
+        Err(BudgetError::InvalidEnv { .. })
+    ));
+    assert_eq!(cap("18446744073709").unwrap(), MicroUsd(250_000));
     assert!(matches!(cap("1e9"), Err(BudgetError::InvalidEnv { .. })));
     assert!(matches!(cap("-1"), Err(BudgetError::InvalidEnv { .. })));
     let unset = BudgetConfig::from_env(live_lite::lookup(env(&[])));

@@ -5,7 +5,7 @@ in flight and not yet captured by `PLAN.md`, `ARCHITECTURE.md` or the milestone 
 manager can be compacted or respawned without losing state. Update it once per milestone and at
 compaction checkpoints (`docs/ORCHESTRATION.md`, Manager).
 
-Last updated: 2026-11-25, M5: container track done (02a/02b/02b2/02c), 03, 04, 05a merged; 05b active.
+Last updated: 2026-11-25, M5: 04b merged; 06 Q6 spike merged (#176, D65); lead active: tooling/04 cleanup (#175, D66).
 
 ## Start here (resumed manager, M4 slices done)
 Start with `/manager` (takes the manager lease, runs `scripts/manager-status`). Reread `CLAUDE.md`, `docs/ORCHESTRATION.md` (now with orchestration review 3, #100: `wait-pr`,
@@ -101,6 +101,15 @@ Plan: `docs/slices/quality/README.md`; triage: `docs/reviews/quality-2026-11-tri
      tokens, `cache_read=0`), and check N=4,096 on Opus (D61 d).
   3. **Cleanup/tooling slice** (may run beside Q6 if crates don't overlap): Follow-ups rows,
      `clean-targets` gap, crate assessment.
+- **M5/06 Q6 spike merged (#176, D65, 2026-11-25):** built, not run. Expected ~$0.36 (likely
+  $0.25-0.70), worst case $3.02 over 7 calls, cap $4.00 (`min(ARC_BUDGET_USD, 4)`). The run is the
+  user's, in their shell, with no agent sessions active; exact command in
+  `docs/handoffs/M5-06-q6-spike.md`. After a PASS: commit `crates/arc-build/tests/fixtures/q6_spike/`
+  in a small PR (replayed test then runs in `gate test`), read the report (n-check vs N=4,096,
+  timings), then write the IS1–IS4 + `serve()` spec. B `cache_read=0` is by construction (Follow-up).
+  **Asked the user for the go on 2026-11-25; waiting.**
+- **tooling/04 lead active** (#175): cleanup rows + crate assessment doc (no adoption). Told it to
+  renumber D63 → D66.
 - **M5/04b done:** #165 merged (D64). First agent run of `scripts/live-lite` PASS ($0.001993; month
   $9.998 of $10 left; key not in output). The manager may run it without asking after prompt or
   schema changes. Proposals #168 (review roadmap) and #170 (ReTrace lessons) accepted (#169, #171).
@@ -242,6 +251,7 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
 - **Active lead assignments** for `scripts/watch-leads` (label=pr:<n>|branch:<b>@<start epoch>):
   add one line per lead when spawning it, remove it at merge. Keep them in this
   paragraph (no blank line before them): `scripts/manager-status` reads them from here.
+  - tooling-04=pr:175@1795600128 (cleanup/tooling lead, D66)
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user
