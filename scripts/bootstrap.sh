@@ -62,8 +62,9 @@ else
   exit 1
 fi
 
-say "Installing git hooks with $runner"
-"$runner" install --install-hooks
+# pre-commit through the runner; git's pre-push hook natively (every pushed ref; tooling/04 A2).
+say "Installing git hooks with $runner and scripts/install-hooks"
+scripts/install-hooks "$runner"
 
 # 5. Local env file.
 if [[ ! -f .env ]]; then

@@ -2,9 +2,9 @@
 # gate-weight: 15
 # Tests for `scripts/merge-pr --update` and the pre-push hook's skip for its push (slice
 # tooling/03, D1-D9; owner decision O1 (d)). A throwaway origin, a stub gh that reads PR heads from
-# that origin, a stub gate-pr and gate (they record what they were asked to run), and a git
-# pre-push hook that hands the pushed ref to scripts/pre-push-gate the way prek does
-# (PRE_COMMIT_FROM_REF, PRE_COMMIT_TO_REF, PRE_COMMIT_REMOTE_BRANCH). Its own HOME and TMPDIR;
+# that origin, a stub gate-pr and gate (they record what they were asked to run), and git's
+# pre-push hook as scripts/install-hooks installs it (scripts/git-hooks/pre-push, which hands
+# scripts/pre-push-gate git's arguments and ref lines; tooling/04 A2). Its own HOME and TMPDIR;
 # nothing is pushed anywhere but the throwaway origin.
 # Run: scripts/tests/merge-pr-update.test.sh
 set -euo pipefail
@@ -97,16 +97,11 @@ printf 'shared line 1\nshared line 2\n' >"$repo/shared.txt"
 g init -q --bare "$origin"
 g -C "$repo" remote add origin "$origin"
 g -C "$repo" push -q origin main
-# The pre-push hook, as prek runs it: the first pushed ref in PRE_COMMIT_*, then pre-push-gate.
+# git's pre-push hook, as scripts/install-hooks installs it (tooling/04 A2).
 hooks="$(git -C "$repo" rev-parse --git-path hooks)"
 case "$hooks" in /*) ;; *) hooks="$repo/$hooks" ;; esac
 mkdir -p "$hooks"
-cat >"$hooks/pre-push" <<'EOF'
-#!/usr/bin/env bash
-read -r lref lsha rref rsha || exit 0
-export PRE_COMMIT_FROM_REF="$rsha" PRE_COMMIT_TO_REF="$lsha" PRE_COMMIT_REMOTE_BRANCH="$rref" PRE_COMMIT_REMOTE_NAME="$1"
-exec scripts/pre-push-gate
-EOF
+cp "$scripts/git-hooks/pre-push" "$hooks/pre-push"
 chmod +x "$hooks/pre-push"
 
 # on_main <file> <text>: a commit on origin main (from a side clone). Prints its SHA.
@@ -134,7 +129,7 @@ merge() {
 worktrees() { git -C "$repo" worktree list --porcelain | grep -c '^worktree '; }
 
 # =================================================================================================
-# D6/D9: the pre-push hook on its own (scripts/pre-push-gate with prek's variables).
+# D6/D9: the pre-push hook on its own (scripts/pre-push-gate with git's arguments and ref line).
 reset_marks
 head="$(feature feat1.txt one)"
 main1="$(on_main main1.txt one)"
@@ -153,13 +148,16 @@ auth() { # <sha> [from] [branch] [pid]: a fresh authorisation file, as merge-pr 
   printf 'sha=%s from=%s branch=%s pid=%s\n' "$1" "${2:-$head}" "${3:-refs/heads/feat}" "${4:-$$}" >"$d/auth"
   printf '%s\n' "$d/auth"
 }
-hook() { # <out> <to> [env...]: run pre-push-gate in a worktree at <to>, as a push of <to> to feat
+# hook <out> <to> [env...]: run pre-push-gate in a worktree at <to> as git's hook runs it for a
+# push of <to> to feat: arguments <remote> <url>, the ref line on stdin. The remote's previous
+# head is $hook_from (default $head), the remote name $hook_remote (default origin).
+hook() {
   local out="$1" to="$2" w="$t/hookwt"; shift 2
   rm -rf "$w"; g -C "$repo" worktree add -q --detach "$w" "$to"
   rm -f "$MARKS/gate.calls"
   set +e
-  (cd "$w" && exec env PRE_COMMIT_FROM_REF="$head" PRE_COMMIT_TO_REF="$to" PRE_COMMIT_REMOTE_BRANCH=refs/heads/feat \
-    PRE_COMMIT_REMOTE_NAME=origin "$@" scripts/pre-push-gate) >"$t/$out" 2>&1
+  (cd "$w" && printf 'refs/heads/feat %s refs/heads/feat %s\n' "$to" "${hook_from:-$head}" |
+    exec env "$@" scripts/pre-push-gate "${hook_remote:-origin}" "$origin") >"$t/$out" 2>&1
   hrc=$?; set -e
   g -C "$repo" worktree remove --force "$w"
 }
@@ -194,7 +192,7 @@ notmain="$(mk_merge "$head" "$side")"
 a="$(auth "$notmain")"
 hook notmain.out "$notmain" MERGE_PR_UPDATE_AUTH="$a"
 [[ "$(level_run)" == test ]] && ok "D6: a second parent not in origin/main runs gate test" || bad "D6: not-main ran '$(level_run)'" "$t/notmain.out"
-single="$main1"
+single="$side" # one parent ($head), a non-docs change
 a="$(auth "$single")"
 hook single.out "$single" MERGE_PR_UPDATE_AUTH="$a"
 [[ "$(level_run)" == test ]] && ok "D6: a one-parent commit runs gate test" || bad "D6: single parent ran '$(level_run)'" "$t/single.out"
@@ -228,7 +226,7 @@ hook from.out "$U" MERGE_PR_UPDATE_AUTH="$a"
 # The remote branch is not at the authorised previous head (it is at an ancestor, so the push is
 # still a fast-forward and carries $head along): no skip.
 a="$(auth "$U")"
-hook behind.out "$U" MERGE_PR_UPDATE_AUTH="$a" PRE_COMMIT_FROM_REF="$(g -C "$repo" rev-parse "$head~1")"
+hook_from="$(g -C "$repo" rev-parse "$head~1")" hook behind.out "$U" MERGE_PR_UPDATE_AUTH="$a"
 [[ "$(level_run)" == test ]] && ok "D6: remote branch head before the push is not the first parent: gate test" ||
   bad "D6: remote at head~1 ran '$(level_run)'" "$t/behind.out"
 # A symlink to a real authorisation, a record no running merge-pr wrote (no pid, an unrelated
@@ -264,7 +262,7 @@ g -C "$repo" update-ref refs/remotes/origin/main "$real_main"
 # The remote name is checked before `git ls-remote` (security round 2, I6): an option-shaped name
 # runs gate test and is never passed to git.
 a="$(auth "$U")"
-hook badremote.out "$U" MERGE_PR_UPDATE_AUTH="$a" PRE_COMMIT_REMOTE_NAME="--upload-pack=touch $t/pwned"
+hook_remote="--upload-pack=touch $t/pwned" hook badremote.out "$U" MERGE_PR_UPDATE_AUTH="$a"
 [[ "$(level_run)" == test && ! -e "$t/pwned" ]] && grep -q "unexpected remote name" "$t/badremote.out" &&
   ok "D6: an option-shaped remote name runs gate test, never reaching git" || bad "D6: bad remote ran '$(level_run)'" "$t/badremote.out"
 # A remote that does not answer (I8): ls-remote is cut off after PRE_PUSH_LS_REMOTE_TIMEOUT.

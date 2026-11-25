@@ -1,35 +1,82 @@
 #!/usr/bin/env bash
-# Pre-push hook entry (.pre-commit-config.yaml): run `scripts/gate test`, unless
-#   - a passing `gate test` (or higher) already ran on exactly the tree being pushed with the same
-#     toolchain (the pass stamp written by scripts/gate, B8 in docs/orchestration-review.md):
-#     only on an exact match, only when the working tree equals the pushed commit's tree; or
-#   - the push is `scripts/merge-pr --update`'s own push of its update commit (slice tooling/03,
-#     D6; owner decision O1 (d)): then it runs `gate fast` instead, says so with the SHA, and
-#     writes no stamp, because merge-pr runs `gate full` on exactly that head before any merge.
-#     All of these must hold, otherwise `gate test` runs as usual:
-#       * MERGE_PR_UPDATE_AUTH names an authorisation file merge-pr wrote for this push
-#         (`<tmp>/merge-pr-auth.<x>/auth`: "sha=<to> from=<remote head before> branch=<refs/heads/..>
-#         pid=<merge-pr>"), a regular file (not a symlink) owned by this user, whose merge-pr pid
-#         is alive and an ancestor of this hook. Only then is it consumed (renamed away), so it
-#         authorises one push: a variable left in a shell's environment, or a file without the
-#         variable, authorises nothing, and no other file is ever touched;
-#       * the pushed ref (prek: PRE_COMMIT_TO_REF, PRE_COMMIT_FROM_REF, PRE_COMMIT_REMOTE_BRANCH)
-#         is exactly the one authorised;
-#       * the pushed commit has exactly two parents, the first the remote branch's head before the
-#         push, the second the remote's main as it is now (`git ls-remote`, not the local
-#         origin/main ref) or an ancestor of it, and its tree is the conflict-free merge of the two
-#         (git merge-tree), so no extra change rides along.
-#     This guards against accidents, not against a same-user forger (who can also forge a pass
-#     stamp): `gate full` on the exact head before any merge is the guarantee.
-#     prek hands a hook only the first pushed ref; merge-pr pushes exactly one, without tags.
-# Never in CI. Otherwise `gate test` queues for a gate slot like any other run (no time limit
-# unless GATE_SLOT_WAIT is set).
+# git's pre-push hook body (slice tooling/04, A2). scripts/install-hooks installs
+# scripts/git-hooks/pre-push natively, which runs this with git's arguments (<remote name>
+# <remote url>) and stdin (one "<local ref> <local sha> <remote ref> <remote sha>" line per
+# pushed ref), so every pushed ref is seen and no file pattern decides whether it runs.
+#
+# Each pushed ref is decided on its own:
+#   - a deletion (local sha all zeros) or a tag (refs/tags/*) needs nothing (tags never merge);
+#   - any other ref needs no `gate test` when its net change, `git diff --name-only --no-renames
+#     <base>...<new>` (both sides of a rename, deleted paths, a merge commit's incoming changes),
+#     is empty or docs-only (docs/**, **/*.md, .claude/agents/**: merge-pr's pr_level set).
+#     <base> is the remote's old sha when it is present here and an ancestor of the new sha (an
+#     existing branch), else the local <remote>/main remote-tracking ref (a new branch, a force
+#     push, an old sha not present here; a stale ref only widens the diff). A git error, a
+#     missing <remote>/main or a remote given as a URL means the ref needs `gate test` (fail
+#     closed).
+# A ref that needs `gate test` passes when a pass stamp of `gate test` (written by scripts/gate,
+# B8) matches the working tree and the working tree is that ref's tree (gate_stamp_matches); else,
+# when the working tree (tracked and untracked files, minus ignored ones) is that ref's tree, `gate
+# test` runs, once for all such refs, queued for a gate slot like any other run; else the push is
+# refused, naming every such ref: push it from a worktree where it is checked out.
+# Transition: until scripts/install-hooks replaced a pre-push hook that prek installed, prek runs
+# this (the gate-test entry of .pre-commit-config.yaml) with no stdin and only the first pushed
+# ref in PRE_COMMIT_*: with no ref line on stdin that one ref is judged by the rules above (the
+# other refs of such a push stay unseen). No ref line and no such variables: HEAD counts as one
+# ref that needs `gate test`.
+#
+# merge-pr --update's own push (slice tooling/03, D6; owner decision O1 (d)): `gate fast` instead
+# of all of the above, says so with the SHA, and writes no stamp, because merge-pr runs `gate full`
+# on exactly that head before any merge. All of these must hold, otherwise the rules above apply:
+#   * MERGE_PR_UPDATE_AUTH names an authorisation file merge-pr wrote for this push
+#     (`<tmp>/merge-pr-auth.<x>/auth`: "sha=<to> from=<remote head before> branch=<refs/heads/..>
+#     pid=<merge-pr>"), a regular file (not a symlink) owned by this user, whose merge-pr pid is
+#     alive and an ancestor of this hook. Only then is it consumed (renamed away), so it authorises
+#     one push: a variable left in a shell's environment, or a file without the variable,
+#     authorises nothing, and no other file is ever touched;
+#   * the push has exactly one ref line, and it is exactly the one authorised (local sha = sha,
+#     remote sha = from, remote ref = branch);
+#   * the pushed commit has exactly two parents, the first the remote branch's head before the
+#     push, the second the remote's main as it is now (`git ls-remote`, not the local origin/main
+#     ref) or an ancestor of it, and its tree is the conflict-free merge of the two (git
+#     merge-tree), so no extra change rides along.
+#   This guards against accidents, not against a same-user forger (who can also forge a pass
+#   stamp): `gate full` on the exact head before any merge is the guarantee.
+# With CI set: `gate test`, nothing else.
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
 gate=scripts/gate
 
 if [[ -n "${CI:-}" ]]; then exec "$gate" test; fi
+
+remote="${1:-}"
+say() { echo "[pre-push-gate] $*"; }
+zero() { [[ "$1" =~ ^0+$ ]]; }
+
+# The pushed refs (git's stdin). An unreadable line refuses the push.
+lrefs=() lshas=() rrefs=() rshas=()
+while IFS=' ' read -r lref lsha rref rsha extra || [[ -n "${lref:-}" ]]; do
+  [[ -z "$lref$lsha$rref$rsha${extra:-}" ]] && continue
+  if [[ -n "${extra:-}" || -z "$rref" || ! "$lsha" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ||
+    ! "$rsha" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+    echo "[pre-push-gate] push refused: unreadable ref line from git: '$lref $lsha $rref $rsha${extra:+ $extra}'" >&2
+    exit 1
+  fi
+  ((${#lrefs[@]} < 10000)) || { echo "[pre-push-gate] push refused: more than 10000 refs" >&2; exit 1; }
+  lrefs+=("$lref") lshas+=("$lsha") rrefs+=("$rref") rshas+=("$rsha")
+done
+# Transition (until scripts/install-hooks replaced a pre-push hook prek installed): prek runs
+# this with no stdin and the first pushed ref in PRE_COMMIT_*. Read only when stdin had no ref
+# line; that one ref is then judged like any other (the other refs of the push stay unseen).
+if ((${#lrefs[@]} == 0)) && [[ "${PRE_COMMIT_TO_REF:-}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ &&
+  "${PRE_COMMIT_REMOTE_BRANCH:-}" == refs/* ]]; then
+  old="${PRE_COMMIT_FROM_REF:-}"
+  [[ "$old" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || old=0000000000000000000000000000000000000000
+  say "no ref lines on stdin: the first pushed ref from the hook runner (PRE_COMMIT_*; run scripts/install-hooks to check every ref)"
+  lrefs+=("${PRE_COMMIT_LOCAL_BRANCH:-?}") lshas+=("$PRE_COMMIT_TO_REF") rrefs+=("$PRE_COMMIT_REMOTE_BRANCH") rshas+=("$old")
+  [[ -n "$remote" ]] || remote="${PRE_COMMIT_REMOTE_NAME:-}"
+fi
 
 # is_ancestor_pid <pid>: 0 when <pid> is this process or one of its ancestors.
 is_ancestor_pid() {
@@ -44,33 +91,33 @@ is_ancestor_pid() {
 
 # update_push: 0 when this push is merge-pr --update's authorised, clean update push (above).
 update_push() {
-  local auth="${MERGE_PR_UPDATE_AUTH:-}" rec sha from branch pid to parents merged tree remote live
+  local auth="${MERGE_PR_UPDATE_AUTH:-}" rec sha from branch pid to parents merged tree live
   [[ -n "$auth" ]] || return 1
-  say() { echo "[pre-push-gate] not skipping gate test for merge-pr --update: $*"; }
+  no() { echo "[pre-push-gate] merge-pr --update: not its authorised push, so no gate fast: $*"; }
   if [[ "$auth" != /*/merge-pr-auth.*/auth || ! -f "$auth" || -L "$auth" || ! -O "$auth" ]]; then
-    say "no usable authorisation at $auth (already used, not merge-pr's, a symlink or not yours)"; return 1
+    no "no usable authorisation at $auth (already used, not merge-pr's, a symlink or not yours)"; return 1
   fi
   rec="$(head -c 512 "$auth" | head -n 1)"
   sha="$(sed -n 's/^sha=\([0-9a-f]\{40\}\) .*/\1/p' <<<"$rec")"
   from="$(sed -n 's/.* from=\([0-9a-f]\{40\}\) .*/\1/p' <<<"$rec")"
   branch="$(sed -n 's/.* branch=\(refs\/heads\/[^ ]*\) .*/\1/p' <<<"$rec")"
   pid="$(sed -n 's/.* pid=\([0-9]\{1,9\}\)$/\1/p' <<<"$rec")"
-  [[ -n "$sha" && -n "$from" && -n "$branch" && -n "$pid" ]] || { say "malformed authorisation"; return 1; }
-  is_ancestor_pid "$pid" || { say "the authorisation's merge-pr (pid $pid) is not running this push"; return 1; }
-  mv "$auth" "$auth.used.$$" 2>/dev/null || { say "the authorisation was taken by another push"; return 1; }
+  [[ -n "$sha" && -n "$from" && -n "$branch" && -n "$pid" ]] || { no "malformed authorisation"; return 1; }
+  is_ancestor_pid "$pid" || { no "the authorisation's merge-pr (pid $pid) is not running this push"; return 1; }
+  mv "$auth" "$auth.used.$$" 2>/dev/null || { no "the authorisation was taken by another push"; return 1; }
   rm -f "$auth.used.$$"
-  to="${PRE_COMMIT_TO_REF:-}"
-  [[ "$to" == "$sha" ]] || { say "pushing ${to:-?}, authorised $sha"; return 1; }
-  [[ "${PRE_COMMIT_FROM_REF:-}" == "$from" && "${PRE_COMMIT_REMOTE_BRANCH:-}" == "$branch" ]] ||
-    { say "the push is not the authorised update of $branch from $from"; return 1; }
+  ((${#lrefs[@]} == 1)) || { no "the push has ${#lrefs[@]} ref lines; the authorisation covers exactly one"; return 1; }
+  to="${lshas[0]}"
+  [[ "$to" == "$sha" ]] || { no "pushing $to, authorised $sha"; return 1; }
+  [[ "${rshas[0]}" == "$from" && "${rrefs[0]}" == "$branch" ]] ||
+    { no "the push is not the authorised update of $branch from $from"; return 1; }
   parents="$(git rev-list --parents -n 1 "$to")"
   read -r -a parents <<<"$parents"
-  ((${#parents[@]} == 3)) || { say "$to does not have exactly two parents"; return 1; }
-  [[ "${parents[1]}" == "$from" ]] || { say "the first parent of $to is not the branch head $from"; return 1; }
-  remote="${PRE_COMMIT_REMOTE_NAME:-origin}"
+  ((${#parents[@]} == 3)) || { no "$to does not have exactly two parents"; return 1; }
+  [[ "${parents[1]}" == "$from" ]] || { no "the first parent of $to is not the branch head $from"; return 1; }
   # A remote name, never an option or a URL (security round 2, I6), read within
-  # PRE_PUSH_LS_REMOTE_TIMEOUT seconds (default 30; I8): either failing means `gate test`.
-  [[ "$remote" =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ ]] || { say "unexpected remote name '$remote'"; return 1; }
+  # PRE_PUSH_LS_REMOTE_TIMEOUT seconds (default 30; I8): either failing means no gate fast.
+  [[ "$remote" =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ ]] || { no "unexpected remote name '$remote'"; return 1; }
   local secs="${PRE_PUSH_LS_REMOTE_TIMEOUT:-30}"
   [[ "$secs" =~ ^[0-9]{1,4}$ ]] || secs=30
   # git and whatever it starts (ssh, upload-pack) run in a group of their own, killed on timeout.
@@ -80,29 +127,97 @@ update_push() {
     "$secs" git ls-remote -- "$remote" refs/heads/main 2>/dev/null | cut -f1)" || live=""
   [[ "$live" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$live^{commit}" 2>/dev/null &&
     git merge-base --is-ancestor "${parents[2]}" "$live" 2>/dev/null ||
-    { say "the second parent of $to is not in $remote's main as it is now (${live:-unreadable})"; return 1; }
+    { no "the second parent of $to is not in $remote's main as it is now (${live:-unreadable})"; return 1; }
   merged="$(git merge-tree --write-tree "${parents[1]}" "${parents[2]}" 2>/dev/null | head -n 1)" ||
-    { say "the two parents of $to do not merge without conflicts"; return 1; }
+    { no "the two parents of $to do not merge without conflicts"; return 1; }
   tree="$(git rev-parse "$to^{tree}")"
   [[ -n "$merged" && "$merged" == "$tree" ]] ||
-    { say "the tree of $to is not the clean merge of its parents (an extra change?)"; return 1; }
+    { no "the tree of $to is not the clean merge of its parents (an extra change?)"; return 1; }
 }
 
 if update_push; then
-  echo "[pre-push-gate] merge-pr --update push of ${PRE_COMMIT_TO_REF}: a clean merge of origin/main into" \
-    "${PRE_COMMIT_FROM_REF}; running gate fast instead of gate test (merge-pr runs gate full on this head" \
-    "before merging; no pass stamp)"
+  say "merge-pr --update push of ${lshas[0]}: a clean merge of origin/main into ${rshas[0]};" \
+    "running gate fast instead of gate test (merge-pr runs gate full on this head before merging;" \
+    "no pass stamp)"
   exec "$gate" fast
 fi
 
+# docs_only <file>: 0 when every NUL-separated path in <file> is docs-only (an empty list too).
+docs_only() {
+  local f
+  while IFS= read -r -d '' f; do
+    case "$f" in docs/* | *.md | .claude/agents/*) ;; *) say "  first non-docs path: $f"; return 1 ;; esac
+  done <"$1"
+}
+
+# The refs that need gate test: "<ref>" and "<sha>" in parallel arrays.
+need_refs=() need_shas=()
+need() { need_refs+=("$1") need_shas+=("$2"); }
+work="$(mktemp -d "${TMPDIR:-/tmp}/pre-push-gate.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+main_ref=""
+if [[ "$remote" =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ ]]; then
+  main_ref="$(git rev-parse --verify --quiet "refs/remotes/$remote/main^{commit}" 2>/dev/null)" || main_ref=""
+fi
+
+if ((${#lrefs[@]} == 0)); then
+  say "no pushed ref lines on stdin (a hook runner may have consumed them): checking HEAD"
+  need "HEAD" "$(git rev-parse --verify HEAD)"
+fi
+for ((i = 0; i < ${#lrefs[@]}; i++)); do
+  ref="${rrefs[$i]}" new="${lshas[$i]}" old="${rshas[$i]}"
+  if zero "$new"; then say "$ref: deleted, nothing to check"; continue; fi
+  case "$ref" in refs/tags/*) say "$ref: a tag, nothing to check"; continue ;; esac
+  base=""
+  if ! zero "$old" && git cat-file -e "$old^{commit}" 2>/dev/null &&
+    git merge-base --is-ancestor "$old" "$new" 2>/dev/null; then
+    base="$old"
+  elif [[ -n "$main_ref" ]]; then
+    base="$main_ref"
+  else
+    say "$ref: no base (the remote's old head is not an ancestor here and there is no local '$remote/main' ref): needs gate test"
+    need "$ref" "$new"; continue
+  fi
+  if ! git diff --name-only --no-renames -z "$base...$new" >"$work/diff" 2>"$work/diff.err"; then
+    say "$ref: git diff $base...$new failed ($(head -c 200 "$work/diff.err")): needs gate test"
+    need "$ref" "$new"; continue
+  fi
+  if docs_only "$work/diff"; then
+    say "$ref: docs-only or no change against ${base:0:12}: no gate test needed"
+  else
+    say "$ref: changes more than docs against ${base:0:12}: needs gate test"
+    need "$ref" "$new"
+  fi
+done
+
+((${#need_refs[@]})) || { say "no pushed ref needs gate test"; exit 0; }
+
 # shellcheck source=lib/gate-lib.sh
 . scripts/lib/gate-lib.sh
-pushed="${PRE_COMMIT_TO_REF:-HEAD}"
-# The stamp rule (gate_stamp_matches) is shared with the SubagentStop hook; here the working tree
-# must also be the pushed tree.
-if pushed_tree="$(git rev-parse --verify --quiet "${pushed}^{tree}")" &&
-  gate_stamp_matches "$pushed_tree"; then
-  echo "[pre-push-gate] skipping gate test: it already passed on tree $pushed_tree"
-  exit 0
+wt="$(gate_worktree_tree 2>/dev/null)" || wt=""
+run=0 refused=()
+for ((i = 0; i < ${#need_refs[@]}; i++)); do
+  ref="${need_refs[$i]}" sha="${need_shas[$i]}"
+  tree="$(git rev-parse --verify --quiet "$sha^{tree}" 2>/dev/null)" || tree=""
+  if [[ -n "$tree" ]] && gate_stamp_matches "$tree"; then
+    say "$ref: skipping gate test: it already passed on tree $tree"
+  elif [[ -n "$tree" && -n "$wt" && "$wt" == "$tree" ]]; then
+    run=1
+  else
+    refused+=("$ref ($sha)")
+  fi
+done
+if ((${#refused[@]})); then
+  {
+    echo "[pre-push-gate] push refused: gate test must pass on each ref below, and none is the"
+    echo "working tree here (a clean checkout of that commit) or has its pass stamp:"
+    printf '  %s\n' "${refused[@]}"
+    echo "Push each from a worktree where it is checked out (gate test runs there, or its pass stamp counts)."
+  } >&2
+  exit 1
 fi
-exec "$gate" test
+if ((run)); then
+  say "running gate test on the working tree (tree $wt)"
+  exec "$gate" test
+fi
+exit 0

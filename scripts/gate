@@ -118,12 +118,8 @@ stamp_file="$(gate_stamp_file)"
 # index so the real index is untouched; plus the toolchain and RUSTFLAGS. Ignored files
 # (`models/`, `.env`) are not part of the key. Read by gate_stamp_matches (scripts/lib/gate-lib.sh).
 stamp_key() {
-  local tmp tree
-  tmp="$(mktemp "${TMPDIR:-/tmp}/gate-index.XXXXXX")"
-  GIT_INDEX_FILE="$tmp" git read-tree HEAD &&
-    GIT_INDEX_FILE="$tmp" git add -A &&
-    tree="$(GIT_INDEX_FILE="$tmp" git write-tree)" || { rm -f "$tmp"; return 1; }
-  rm -f "$tmp"
+  local tree
+  tree="$(gate_worktree_tree)" || return 1
   printf '%s %s | %s | RUSTFLAGS=%s\n' "$tree" "$(rustc -V)" "$(cargo -V)" "${RUSTFLAGS:-}"
 }
 

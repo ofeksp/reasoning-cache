@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# reasoning-cache pre-push hook (scripts/install-hooks; slice tooling/04, A2).
+# git runs this with <remote name> <remote url> and one line per pushed ref on stdin; it hands
+# both, untouched, to the checked-out scripts/pre-push-gate. Installed natively (not through prek,
+# which hands a hook only the first pushed ref and runs it only when its files pattern matches).
+# Without scripts/pre-push-gate in this checkout the push is refused.
+set -euo pipefail
+top="$(git rev-parse --show-toplevel)" || exit 1
+gate="$top/scripts/pre-push-gate"
+if [[ ! -x "$gate" ]]; then
+  echo "pre-push: $gate is missing or not executable: push refused (push from a checkout that has it)" >&2
+  exit 1
+fi
+exec "$gate" "$@"
