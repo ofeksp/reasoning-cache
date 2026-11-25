@@ -132,10 +132,15 @@ needs the contract types of 08b and an `arc-build/src` export, so it waits too.
   `other_conditions: bool` when `valid_range` states any restriction, on one parameter or
   between several, that the contract and the list cannot express (e.g. "a multiple of 5";
   amended in 08b review). A condition on a `percent` slot uses its value / 100 (33 for "33%"
-  is 0.33 in `integral_product`). The whole-number test of a condition is exact for integer
-  operands; otherwise it allows only floating-point rounding error (a few ULPs of the result),
-  never half a unit, and a result too large to tell (≥ 2^52) breaks the condition (amended in
-  08b review: a relative 1e-9 admitted x.5 above 5e8). `valid_range`
+  is 0.33 in `integral_product`). The whole-number test of a condition is **exact, with no
+  floating-point tolerance**: each operand is read as the decimal JSON writes for it (the
+  shortest form that reads back to the same number, so `0.33` is 33/100) and the product or
+  quotient is decided in exact integer arithmetic; an operand with more than 18 significant
+  digits, or a result the exact arithmetic cannot hold, breaks the condition (errs towards S).
+  (Amended twice in 08b review: a relative 1e-9, then a 4-ULP tolerance, each admitted x.5 for
+  large or tiny values; both rested on the assumption that a float tolerance can decide
+  whole-numberness, which this drops.) A `mixed` seed must hold both a number and a text leaf
+  (a plain list of counts is not `mixed`). `valid_range`
   stays free text for T and for people. A name outside the listed ones is refused by the host,
   whatever the schema can express (D61's reply checker refuses `enum`, `reply.rs:214`).
 - [ ] **B2** Phase 3 validation (re-asked like D37's other problems) refuses: bounds on a
