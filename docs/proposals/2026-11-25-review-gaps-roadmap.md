@@ -1,6 +1,6 @@
 # Proposal: Roadmap for the architecture review's gaps and growth options
 
-**Status:** proposed
+**Status:** accepted: `docs/PLAN.md` M5 notes ("Roadmap from the architecture review"), M6 and M7 rows; item 7 is Q7 in `docs/owner-questions.md`
 **Date:** 2026-11-25 **From:** discussion session "architecture review follow-up (/propose)"
 **Area:** M5 serve spec (IS1–IS4, `serve()`), `arc-build` store manifest, `arc-llm` (Batch API),
 M6 and M7 scope, `docs/PLAN.md` **Starts from:** the architecture review of 2026-11-24
