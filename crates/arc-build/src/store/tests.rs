@@ -1661,3 +1661,36 @@ async fn save_refuses_a_key_directory_swapped_in_before_the_open() {
         "the key directory was swapped in"
     );
 }
+
+/// M5/02b A4 (triage C4): every alias is compared with the bytes on disk, not only the first
+/// one seen. Here `ADD_AGAIN` shares `add`'s component name but pins (and was compiled from)
+/// `multiply`'s bytes: `save` refuses it before anything is signed or written. Unreachable
+/// through `build_cache` since A3 reuses the published component, so tested on `save`.
+#[tokio::test]
+async fn a4_save_compares_every_alias_with_the_bytes_on_disk() {
+    let f = fixture().await;
+    let multiply = Arc::clone(f.library.registry().get_exact(MULTIPLY_DESC).unwrap());
+    let mut library = FunctionLibrary::new(Arc::clone(&f.embedder), f.exec.config()).unwrap();
+    for (desc, entry) in f.library.entries() {
+        let mut entry = entry.clone();
+        let module = if desc == ADD_AGAIN {
+            entry.digest = multiply.digest();
+            Arc::clone(&multiply)
+        } else {
+            Arc::clone(f.library.registry().get_exact(desc).unwrap())
+        };
+        library.insert(desc, module, entry);
+    }
+    let alias = library.entry(ADD_AGAIN).unwrap();
+    assert_eq!(alias.component, library.entry(ADD_DESC).unwrap().component);
+    assert_ne!(alias.digest, library.entry(ADD_DESC).unwrap().digest);
+    let err = f.try_save(&library, &f.entries).unwrap_err();
+    let add = component_file_name(ADD_RS);
+    assert!(
+        matches!(err, StoreError::DigestMismatch(ref n) if *n == add),
+        "{err:?}"
+    );
+    assert!(!f.manifest_path().exists(), "nothing written");
+    // Control: the fixture's own aliases (same digest) save.
+    f.save();
+}

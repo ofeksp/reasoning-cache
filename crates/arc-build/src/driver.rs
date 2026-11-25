@@ -108,6 +108,9 @@ pub struct BuildEnv {
     /// returns, so a test can drop the build future during the save.
     #[cfg(test)]
     after_save: Option<Arc<std::sync::Barrier>>,
+    /// Tests only: handed to the host environment's publications (`HostEnv::hooks`).
+    #[cfg(test)]
+    hooks: crate::implement::PublishHooks,
     /// Tests only: receives the build's host environment (its metered executor), so a test
     /// can make a primitive call through it after `build_cache` returned.
     #[cfg(test)]
@@ -137,6 +140,8 @@ impl BuildEnv {
             build_fn: build_component,
             #[cfg(test)]
             after_save: None,
+            #[cfg(test)]
+            hooks: crate::implement::PublishHooks::default(),
             #[cfg(test)]
             host_out: None,
         }
@@ -222,6 +227,20 @@ pub enum BuildError {
     ManifestExists {
         /// The store directory.
         dir: PathBuf,
+    },
+    /// The store directory holds component files but no manifest (left by an earlier build
+    /// that saved nothing, or copied in): this build never trusts or reuses them (M5/02b A3);
+    /// nothing was sent.
+    #[error(
+        "build: {} holds {count} component file(s) (`<sha256>.wasm`) but no manifest; they were \
+         not built by this build and are never reused",
+        safe(&dir.display())
+    )]
+    LeftoverComponents {
+        /// The store directory.
+        dir: PathBuf,
+        /// How many component files it holds.
+        count: usize,
     },
     /// One of B's Phases 1–4 failed.
     #[error("build: {}", safe(.0))]
@@ -467,9 +486,10 @@ pub async fn build_cache(
 }
 
 /// Runs `pipeline` until `max_wall_time` after `start` (D52 e). Past the deadline the pipeline
-/// future is dropped (an in-flight model call is abandoned, an in-flight blocking build runs to
-/// its own timeout, D39), the budget is closed so a dispatched function still running in a
-/// blocking task gets no further model call, and the wall-time cap error is returned.
+/// future is dropped (an in-flight model call is abandoned; an in-flight build is cancelled,
+/// its lock wait ended and its compiler killed, and a publication not yet started never
+/// writes, D60 d), the budget is closed so a dispatched function still running in a blocking
+/// task gets no further model call, and the wall-time cap error is returned.
 async fn within_wall_time<T>(
     start: Instant,
     env: &BuildEnv,
@@ -553,7 +573,8 @@ fn check_inputs(texts: RootTexts<'_>, env: &BuildEnv) -> Result<(), BuildError> 
 /// Creates the store directory if missing (`0700`, missing ancestors `0700`), checks it like
 /// D45 (not a symlink, owned by this user, not group/world writable), takes the exclusive,
 /// non-blocking, per-open-file lock on [`LOCK_FILE`] (opened without following symlinks,
-/// `0600`, a regular file owned by this user), refuses a directory that holds a manifest and
+/// `0600`, a regular file owned by this user), refuses a directory that holds a manifest or
+/// any component file (M5/02b A3) and
 /// records its components for the sweep (D46 d, e); a listing error refuses the build. The
 /// manifest check and the listing go through the directory handle.
 fn lock_store(store_dir: &Path, key: &StoreKey) -> Result<StoreGuard, BuildError> {
@@ -598,6 +619,12 @@ fn lock_store(store_dir: &Path, key: &StoreKey) -> Result<StoreGuard, BuildError
     }
     // Fail closed: a directory that cannot be listed is not treated as empty.
     let before = components(&dir.fd).map_err(|e| dir_error(io_at(&dir.path)(e)))?;
+    // A component file this build did not publish is never trusted or reused (M5/02b A3):
+    // refused here, before any paid call.
+    if !before.is_empty() {
+        let (dir, count) = (dir.path, before.len());
+        return Err(BuildError::LeftoverComponents { dir, count });
+    }
     Ok(StoreGuard {
         dir,
         lock,
@@ -645,6 +672,12 @@ fn prepare(env: &BuildEnv) -> Result<Prepared, BuildError> {
     )
     .with_context_config(env.context)
     .metered(meter, env.build_fn);
+    #[cfg(test)]
+    let host = {
+        let mut host = host;
+        host.hooks = env.hooks.clone();
+        host
+    };
     let (builder, judge) = (
         builder.map_err(BuildError::Config)?,
         judge.map_err(BuildError::Config)?,

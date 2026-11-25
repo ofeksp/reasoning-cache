@@ -188,7 +188,41 @@ pub struct HostConfig {
     /// it allows stay bounded); also the longest the timer sleeps and the most it waits for
     /// its stderr line.
     pub compile_poll_interval: Duration,
+    /// Longest text a guest may hand the embedder, per text (D60 e, default 2000 bytes: a text
+    /// at the cap fits EmbeddingGemma v1's 2048-token context whatever it contains, since a
+    /// token covers at least one byte; the context size is the model's, as M5/05's
+    /// measurement on the real model confirmed): a `load` or `outputs.load` query, a newly
+    /// stored description, a `do` description and each `do` payload key, and each key of the
+    /// entry payload. Counted in UTF-8 bytes and checked before the embedder runs, alongside
+    /// [`HostConfig::max_text_bytes`]; over it, the guest gets `host-error::limit` naming this
+    /// field (the entry payload: `ExecError::EntryPayload`). The host never truncates a text
+    /// itself.
+    pub max_embed_text_bytes: usize,
+    /// Most wall time spent in embedder calls per invocation: those the guest's imports cause,
+    /// summed over the whole `do` tree, plus the entry payload's keys (D60 e, default 30 s).
+    /// Calibration (M5/05, real EmbeddingGemma, release build, Apple M-series): one
+    /// 2048-token text took 1.38-1.66 s, and 1.84-2.14 s on a loaded machine; 8 such texts
+    /// took 12.85 s unloaded. 30 s is thus about 14 texts at the
+    /// [`HostConfig::max_embed_text_bytes`] cap on a loaded machine. Embedding is host time,
+    /// excluded from [`HostConfig::guest_time_budget`], so it has its own cap, like
+    /// [`HostConfig::max_primitive_time`]. Checked before each embedder call (a payload's
+    /// keys go in calls of at most 8 texts) and after it: once it is spent, no further call
+    /// starts, and the invocation fails with [`crate::ExecError::ResourceLimit`] even if the
+    /// call that spent it was the last. A call in progress is not interrupted, so the worst
+    /// case is this plus one call of 8 texts at the cap: about 17 s, derived as 8 x 2.14 s.
+    /// Only the embedder's time counts, plus, for `load`, the vector search that runs in the
+    /// same `arc_core` call.
+    pub max_embed_time: Duration,
 }
+
+/// Default [`HostConfig::max_embed_text_bytes`] (D60 e): 2000 bytes fit v1's 2048-token context
+/// whatever the text, because a token covers at least one byte (byte fallback) and the default
+/// similarity prefix and the two specials take at most 38 tokens.
+pub(crate) const DEFAULT_MAX_EMBED_TEXT_BYTES: usize = 2000;
+
+/// Default [`HostConfig::max_embed_time`] (D60 e), from M5/05's measurement: one 2048-token
+/// text takes 1.38-1.66 s, 1.84-2.14 s on a loaded machine.
+pub(crate) const DEFAULT_MAX_EMBED_TIME: Duration = Duration::from_secs(30);
 
 /// Largest accepted [`HostConfig::max_json_depth`]. `serde_json` refuses input nested 128 deep
 /// on its own, which would reach the guest as `invalid-json` instead of `limit`.
@@ -241,6 +275,8 @@ impl Default for HostConfig {
             max_compile_time: Duration::from_secs(600),
             max_compile_rss_growth: 4 * 1024 * 1024 * 1024,
             compile_poll_interval: Duration::from_millis(100),
+            max_embed_text_bytes: DEFAULT_MAX_EMBED_TEXT_BYTES,
+            max_embed_time: DEFAULT_MAX_EMBED_TIME,
         }
     }
 }
@@ -295,6 +331,8 @@ impl HostConfig {
                 "compile_poll_interval",
                 self.compile_poll_interval.is_zero(),
             ),
+            ("max_embed_text_bytes", self.max_embed_text_bytes == 0),
+            ("max_embed_time", self.max_embed_time.is_zero()),
         ];
         if let Some((field, _)) = zero.iter().find(|(_, is_zero)| *is_zero) {
             return Err(HostError::InvalidConfig {

@@ -580,6 +580,161 @@ impl HostState {
         }
         Ok(())
     }
+
+    /// [`HostState::text_limit`], then `max_embed_text_bytes` (D60 e): for a text the
+    /// embedder may be handed. A refusal names the limit; nothing is truncated.
+    pub(crate) fn embed_text_limit(&self, what: &str, text: &str) -> Result<(), WitError> {
+        self.text_limit(what, text)?;
+        let max = self.config.max_embed_text_bytes;
+        if text.len() > max {
+            return Err(WitError::Limit(format!(
+                "{what} is {} bytes, max_embed_text_bytes is {max}",
+                text.len()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Checks `max_embed_time` right before an embedder call (D60 e): once the invocation's
+    /// embedder time is spent, no call starts and the invocation aborts as
+    /// [`crate::ExecError::ResourceLimit`]. Stopping the returned clock adds the call's time
+    /// and checks again, so a call that spends the budget fails too, even as the last one.
+    pub(crate) fn embed_clock(&self) -> wasmtime::Result<EmbedClock> {
+        within_embed_time(self.stats.embed_time, self.config.max_embed_time)?;
+        Ok(EmbedClock(Instant::now()))
+    }
+
+    /// Runs one embedder call within `max_embed_time` ([`HostState::embed_clock`]).
+    pub(crate) fn embedding<R>(
+        &mut self,
+        call: impl FnOnce(&mut Self) -> R,
+    ) -> wasmtime::Result<R> {
+        let clock = self.embed_clock()?;
+        let result = call(self);
+        clock.stop(&mut self.stats, &self.config)?;
+        Ok(result)
+    }
+
+    /// Pushes a `do` callee's payload layer (§2.1; D11) with [`enter_metered`], within the
+    /// invocation's `max_embed_time` (D60 e). Over the budget nothing is pushed and the
+    /// invocation aborts; another failure (the embedder's own) is the context's error.
+    pub(crate) fn enter_payload(
+        &mut self,
+        payload: arc_core::Outputs,
+    ) -> wasmtime::Result<Result<Frame, arc_core::ContextError>> {
+        let entered = enter_metered(
+            &mut self.ctx,
+            payload,
+            self.stats.embed_time,
+            self.config.max_embed_time,
+        );
+        self.stats.embed_time = entered.spent;
+        if entered.budget_hit {
+            return Err(wasmtime::Error::new(LimitExceeded(EMBED_TIME_SPENT)));
+        }
+        Ok(entered.result)
+    }
+
+    /// Adds the embedder time of the entry payload's keys, metered by the executor before the
+    /// guest ran, to `max_embed_time` (D60 e).
+    pub(crate) fn count_entry_embed_time(&mut self, spent: Duration) {
+        self.stats.embed_time = self.stats.embed_time.saturating_add(spent);
+    }
+}
+
+/// `Err` (the [`LimitExceeded`] abort) once `spent` has reached `max_embed_time` (D60 e).
+fn within_embed_time(spent: Duration, max: Duration) -> wasmtime::Result<()> {
+    if spent >= max {
+        return Err(wasmtime::Error::new(LimitExceeded(EMBED_TIME_SPENT)));
+    }
+    Ok(())
+}
+
+/// What [`enter_metered`] did.
+pub(crate) struct MeteredEntry {
+    /// The pushed frame, or why nothing was pushed.
+    pub(crate) result: Result<Frame, arc_core::ContextError>,
+    /// The invocation's embedder time afterwards.
+    pub(crate) spent: Duration,
+    /// The budget stopped the embedding (nothing was pushed). `false` when the embedder
+    /// itself failed, even in the call that crossed the budget.
+    pub(crate) budget_hit: bool,
+}
+
+/// Pushes `payload` onto `ctx` (§2.1; D11) with its keys embedded by the context's own
+/// embedder in calls of at most [`EMBED_CHUNK`] texts, `max` checked against the embedder
+/// time before each call and after it (D60 e): no call starts once `spent` reaches `max`,
+/// and a call that reaches it stops the embedding. An empty payload embeds nothing and needs
+/// no budget. Used for `do` payloads and for the entry payload.
+pub(crate) fn enter_metered(
+    ctx: &mut Context,
+    payload: arc_core::Outputs,
+    spent: Duration,
+    max: Duration,
+) -> MeteredEntry {
+    let budget = EmbedBudget {
+        spent: std::cell::Cell::new(spent),
+        max,
+        hit: std::cell::Cell::new(false),
+    };
+    let result = ctx.enter_metered(payload, EMBED_CHUNK, &budget);
+    MeteredEntry {
+        result,
+        spent: budget.spent.get(),
+        budget_hit: budget.hit.get(),
+    }
+}
+
+/// The [`arc_core::EmbedMeter`] of [`enter_metered`].
+struct EmbedBudget {
+    /// The invocation's embedder time, this payload's calls included.
+    spent: std::cell::Cell<Duration>,
+    max: Duration,
+    /// Set when this meter stopped the embedding.
+    hit: std::cell::Cell<bool>,
+}
+
+impl EmbedBudget {
+    fn over(&self) -> Result<(), arc_embed::EmbedError> {
+        if self.spent.get() >= self.max {
+            self.hit.set(true);
+            return Err(arc_embed::EmbedError::backend(EMBED_TIME_SPENT));
+        }
+        Ok(())
+    }
+}
+
+impl arc_core::EmbedMeter for EmbedBudget {
+    fn before(&self) -> Result<(), arc_embed::EmbedError> {
+        self.over()
+    }
+
+    fn after(&self, elapsed: Duration) -> Result<(), arc_embed::EmbedError> {
+        self.spent.set(self.spent.get().saturating_add(elapsed));
+        self.over()
+    }
+}
+
+/// The [`crate::ExecError::ResourceLimit`] text of a spent `max_embed_time` (D60 e).
+pub(crate) const EMBED_TIME_SPENT: &str = "embedding time (max_embed_time)";
+
+/// Most texts per embedder call of a payload's keys (D60 e): `max_embed_time` is checked
+/// before and after each such call, so a spent budget is passed by at most one call of 8
+/// texts. M5/05 measured 12.85 s for 8 texts at 2048 tokens (unloaded) and 1.84-2.14 s per
+/// such text on a loaded machine, so about 17 s at worst (derived, 8 x 2.14 s).
+pub(crate) const EMBED_CHUNK: usize = 8;
+
+/// Times one embedder call against `max_embed_time` (D60 e); from [`HostState::embed_clock`].
+#[must_use = "stop the clock to charge the call's time"]
+pub(crate) struct EmbedClock(Instant);
+
+impl EmbedClock {
+    /// Adds the time since the clock started to `stats.embed_time`, then checks
+    /// `max_embed_time` again (D60 e): `Err` (the abort) if the call spent it.
+    fn stop(self, stats: &mut InvocationStats, config: &HostConfig) -> wasmtime::Result<()> {
+        stats.embed_time = stats.embed_time.saturating_add(self.0.elapsed());
+        within_embed_time(stats.embed_time, config.max_embed_time)
+    }
 }
 
 /// `text` cut to at most `max` bytes on a char boundary.
@@ -868,12 +1023,15 @@ fn fault(what: &str, e: impl std::fmt::Display) -> wasmtime::Error {
 }
 
 impl HostState {
-    /// The checks of `store` that come before any work: text limit, `max_stored_entries` and
+    /// The checks of `store` that come before any work: text limits (`max_text_bytes`,
+    /// `max_embed_text_bytes`), `max_stored_entries` and
     /// `max_stored_bytes` (D29), counted over the whole `do` tree together with the live `do`
     /// payloads; only an overwrite in the running scope's own layer replaces an earlier size.
     /// Returns the entry's size and the new stored total (payloads not included).
     fn admit_store(&self, description: &str, value: &str) -> Result<(usize, usize), WitError> {
-        self.text_limit("description", description)?;
+        // Every description in the top layer came through this cap or the payload-key cap,
+        // so checking an overwrite too refuses nothing that could be stored.
+        self.embed_text_limit("description", description)?;
         let previous = self.scope().written.get(description).copied();
         let max_entries = self.config.max_stored_entries;
         if previous.is_none() && self.stats.stored_entries >= max_entries {
@@ -900,14 +1058,16 @@ impl HostState {
 impl Host for HostState {
     /// §2.1 `load`: searches the layers top-down (D12), so a guest also sees its callers'
     /// layers below its payload layer (D27). A miss is `Ok(None)`. Each call embeds the query
-    /// and counts against `max_embed_calls` and `max_embed_bytes` (D29).
+    /// and counts against `max_embed_calls` and `max_embed_bytes` (D29); the query must fit
+    /// `max_embed_text_bytes`, and the call (with its search) runs within `max_embed_time`
+    /// (D60 e).
     fn load(&mut self, query: String) -> wasmtime::Result<Result<Option<Loaded>, WitError>> {
         self.timed(|s| {
             #[cfg(test)]
             s.test_delay();
             if let Err(e) = s
                 .charge_args(&[&query])
-                .and_then(|()| s.text_limit("query", &query))
+                .and_then(|()| s.embed_text_limit("query", &query))
                 .and_then(|()| s.charge_embed(&query))
             {
                 return Ok(Err(e));
@@ -915,7 +1075,10 @@ impl Host for HostState {
             // Borrowed, never copied (D51): the hit is serialised within the remaining budget,
             // so a refused value stops there instead of being copied or serialised whole.
             let room = s.returned_room();
-            let found = s.ctx.load_ref(&query).map_err(|e| fault("load", e))?;
+            let clock = s.embed_clock()?;
+            let found = s.ctx.load_ref(&query);
+            clock.stop(&mut s.stats, &s.config)?;
+            let found = found.map_err(|e| fault("load", e))?;
             let Some((_, hit)) = found else {
                 return Ok(Ok(None));
             };
@@ -932,7 +1095,9 @@ impl Host for HostState {
     /// `max_stored_bytes` of live description plus JSON text (an overwrite replaces the old
     /// size), `max_parsed_json_bytes` handed to the parser (accepted or not), and
     /// `max_embed_calls`/`max_embed_bytes` (a new description is embedded; an overwrite is
-    /// not). Both arguments are charged to `max_import_arg_bytes` first.
+    /// not). Both arguments are charged to `max_import_arg_bytes` first. The description must
+    /// fit `max_embed_text_bytes`, and embedding a new one runs within `max_embed_time`
+    /// (D60 e).
     fn store(
         &mut self,
         description: String,
@@ -952,14 +1117,16 @@ impl Host for HostState {
                 Ok(v) => v,
                 Err(e) => return Ok(Err(e)),
             };
-            if s.ctx.top().get_exact(&description).is_none()
-                && let Err(e) = s.charge_embed(&description)
-            {
-                return Ok(Err(e));
-            }
-            s.ctx
-                .store(&description, value)
-                .map_err(|e| fault("store", e))?;
+            let stored = if s.ctx.top().get_exact(&description).is_none() {
+                if let Err(e) = s.charge_embed(&description) {
+                    return Ok(Err(e));
+                }
+                s.embedding(|s| s.ctx.store(&description, value))?
+            } else {
+                // An overwrite embeds nothing (D11), so it needs no embedding time.
+                s.ctx.store(&description, value)
+            };
+            stored.map_err(|e| fault("store", e))?;
             if s.scope_mut().written.insert(description, size).is_none() {
                 s.stats.stored_entries += 1;
             }
@@ -1293,7 +1460,8 @@ impl HostState {
 /// embeddings, usable only by the call scope whose `do` created it.
 impl HostOutputs for HostState {
     /// Searches **only** this outputs layer, with the context's `load_min_score` (D12). Embeds
-    /// the query (one embedder call, `max_embed_calls`, D29) and nothing else: the outputs keep
+    /// the query (one embedder call, `max_embed_calls`, D29; within `max_embed_text_bytes`
+    /// and `max_embed_time`, D60 e) and nothing else: the outputs keep
     /// the callee's embeddings (D27). The hit's value is serialised within the remaining
     /// `max_returned_bytes` and charged to it.
     fn load(
@@ -1307,14 +1475,14 @@ impl HostOutputs for HostState {
             }
             s.outputs_slot(&self_)?;
             if let Err(e) = s
-                .text_limit("query", &query)
+                .embed_text_limit("query", &query)
                 .and_then(|()| s.charge_embed(&query))
             {
                 return Ok(Err(e));
             }
             let embedder = Arc::clone(s.ctx.embedder());
-            let q = embedder
-                .embed_one(&query)
+            let q = s
+                .embedding(|_| embedder.embed_one(&query))?
                 .map_err(|e| fault("outputs.load", e))?;
             let (min_score, room) = (s.ctx.config().load_min_score, s.returned_room());
             let slot = s.outputs_slot(&self_)?;
@@ -1399,7 +1567,23 @@ pub(crate) fn test_state_with(
     function: &str,
     primitives: Arc<dyn Primitives>,
 ) -> HostState {
-    let embedder = Arc::new(arc_embed::FakeEmbedder::new(64).unwrap());
+    test_state_embedder(
+        config,
+        function,
+        primitives,
+        Arc::new(arc_embed::FakeEmbedder::new(64).unwrap()),
+    )
+}
+
+/// Test helper: as [`test_state_with`], with `embedder` for the context and the (empty)
+/// function registry.
+#[cfg(test)]
+pub(crate) fn test_state_embedder(
+    config: &HostConfig,
+    function: &str,
+    primitives: Arc<dyn Primitives>,
+    embedder: Arc<dyn arc_embed::Embedder>,
+) -> HostState {
     let registry = Arc::new(config.function_registry(embedder.clone()).unwrap());
     let mut ctx = Context::new(embedder, arc_core::ContextConfig::default()).unwrap();
     let frame = ctx.enter(arc_core::Outputs::new()).unwrap();

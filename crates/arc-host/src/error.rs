@@ -223,6 +223,21 @@ pub enum HostError {
         /// Why it was being removed.
         cause: &'static str,
     },
+    /// The cache directory already holds an entry under a component's name that is not exactly
+    /// the component's bytes (D60 d, M5/02b A1): a regular file with other bytes, one over the
+    /// size cap, or something else (a symlink, a directory, a FIFO). It is left untouched; never
+    /// the generated source's fault.
+    #[error("{}: {problem}; it is left untouched", .path.display())]
+    ComponentConflict {
+        /// The entry.
+        path: PathBuf,
+        /// What it is.
+        problem: &'static str,
+    },
+    /// The build was cancelled (its caller's future was dropped, D60 d, M5/02b B2): its
+    /// compiler was stopped and nothing was published.
+    #[error("the build was cancelled")]
+    BuildCancelled,
 }
 
 /// An error from [`crate::Executor::invoke`]: the invocation was aborted and the caller's
@@ -245,7 +260,8 @@ pub enum ExecError {
     #[error("guest exceeded its time budget")]
     Timeout,
     /// The guest hit a store limit (D29): memory or table growth, including the store-wide
-    /// `HostConfig::max_total_memory_bytes` of a whole `do` tree. Embeds a fixed description.
+    /// `HostConfig::max_total_memory_bytes` of a whole `do` tree; or its imports spent
+    /// `HostConfig::max_embed_time` (D60 e). Embeds a fixed description.
     #[error("guest exceeded a resource limit: {0}")]
     ResourceLimit(&'static str),
     /// The guest trapped (D31): `unreachable` (where a Rust panic ends with

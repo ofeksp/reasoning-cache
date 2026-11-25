@@ -1,7 +1,8 @@
 //! `arc build` (D53): input files, the store path check, for a live build the container build
-//! environment (D60, replacing D58 b's opt-in) and then the D55 (e) refusal (M5/02 A10), the
-//! client (the live gate refuses here), the toolchain check (replayed builds, which compile on
-//! the host), then the store key, the store-vs-key-directory check (D58 c), then
+//! environment (D60, replacing D58 b's opt-in) and the sweep of containers a killed `arc` left
+//! (D60 d; M5/02's A10 refusal was lifted by M5/02b), the client (the live gate refuses here),
+//! the toolchain check (replayed builds, which compile on the host), then the store key, the
+//! store-vs-key-directory check (D58 c), then
 //! [`build_cache`] (paper §2.2.1, via the 06a driver, D46). So an argument, input,
 //! environment, store-path, container, client or toolchain error leaves no store directory and
 //! no key file behind, and nothing is sent; a store holding the key directory is refused after
@@ -326,22 +327,21 @@ pub(crate) fn live_build_config(
     Ok(config.with_container(container))
 }
 
-/// Whether a live build may run (M5/02 A10). M5/02c bounds the in-process compile (D60 c);
-/// the refusal is lifted by whichever of M5/02b and M5/02c merges last (D60, manager decision
-/// 2026-11-24, option 2).
-const LIVE_COMPILE_BOUNDED: bool = false;
-
-/// Refuses a live build once its container checks passed (M5/02 A10, D55 e).
-pub(crate) fn live_compile_gate() -> Result<(), String> {
-    if LIVE_COMPILE_BOUNDED {
-        return Ok(());
+/// Removes the exited build containers that an `arc` which no longer runs left behind
+/// (D60 d, M5/02b D2), before the first build; an engine error is a one-line warning and never
+/// fails the build (the sweep's calls are bounded).
+pub(crate) fn sweep_leftovers(container: &ContainerBuild) {
+    match container.sweep_leftovers() {
+        Ok(removed) if removed.is_empty() => {}
+        Ok(removed) => note(&format!(
+            "arc build: removed {} stopped build container(s) left by an earlier, killed arc",
+            removed.len()
+        )),
+        Err(e) => note(&format!(
+            "warning: arc build: could not sweep leftover build containers: {}",
+            safe_chain(&e).replace('\n', " ")
+        )),
     }
-    Err(
-        "the container build environment is ready, but live builds stay refused until slice \
-         M5/02b (build staging and cancellation) lands; the compile bound of D55 e is in place \
-         (D60 c); nothing was sent. Pass --replay DIR for a free replayed build"
-            .to_owned(),
-    )
 }
 
 /// A note naming containers whose removal was not confirmed, if any.
@@ -362,9 +362,21 @@ pub(crate) fn stop_then_drain(
     runtime: tokio::runtime::Runtime,
     container: Option<&ContainerBuild>,
 ) -> Option<String> {
-    let note = unconfirmed_note(&container.map_or_else(Vec::new, ContainerBuild::stop_all));
+    let mut jobs = container.map_or_else(Vec::new, ContainerBuild::stop_all);
     drop(runtime);
-    note
+    jobs.extend(container.map_or_else(Vec::new, ContainerBuild::take_unconfirmed));
+    unconfirmed_note(&jobs)
+}
+
+/// Without an interrupt: drops `runtime` (waiting for its blocking tasks, so a build abandoned
+/// at the deadline has finished removing its container), then a note naming any container
+/// whose removal was not confirmed, whoever received that error (M5/02b B2, Codex M2).
+pub(crate) fn drain_then_report(
+    runtime: tokio::runtime::Runtime,
+    container: Option<&ContainerBuild>,
+) -> Option<String> {
+    drop(runtime);
+    unconfirmed_note(&container.map_or_else(Vec::new, ContainerBuild::take_unconfirmed))
 }
 
 /// The one client of the build (D53 b): replay with `--replay`, else the paid client, which
@@ -424,7 +436,7 @@ pub(crate) const STOPPING: &str =
     "arc build: stopping: cleaning up the build; press Ctrl-C again to exit now";
 
 /// `arc build` in the order of D53 (amended by D58 c and D60): inputs, store path, then for a
-/// live build the container environment and the D55 (e) refusal (A10), client, toolchain
+/// live build the container environment and the leftover sweep (D60 d), client, toolchain
 /// (replay only: a live build needs none, A9), store key, store vs key directory, build.
 pub(crate) fn run(
     args: &BuildArgs,
@@ -473,8 +485,8 @@ pub(crate) fn run_with_key(
         Some(_) => None,
         None => Some(preflight(&store_dir, lookup, containers, &poll)?),
     };
-    if live.is_some() {
-        live_compile_gate()?;
+    if let Some(container) = live.as_ref().and_then(FunctionBuildConfig::container) {
+        sweep_leftovers(container);
     }
     let client = client(args.replay.as_deref(), lookup)?;
     let function_build = if let Some(config) = live {
@@ -523,11 +535,16 @@ pub(crate) fn run_with_key(
     let unconfirmed = if outcome.is_err() {
         stop_then_drain(runtime, container.as_ref())
     } else {
-        drop(runtime);
-        None
+        drain_then_report(runtime, container.as_ref())
     };
     match outcome {
-        Ok(result) => result.map_err(RunError::from),
+        Ok(Ok(())) => {
+            if let Some(unconfirmed) = unconfirmed {
+                note(&format!("warning: arc build{unconfirmed}"));
+            }
+            Ok(())
+        }
+        Ok(Err(message)) => Err(RunError::from(message + &unconfirmed.unwrap_or_default())),
         Err(signal) => {
             let mut e = interrupted(signal, &store_dir, had_manifest);
             e.message.extend(unconfirmed);
@@ -588,31 +605,53 @@ pub(crate) fn watch_signals() -> io::Result<tokio::sync::oneshot::Receiver<&'sta
                     }
                 };
                 let _ = ready_tx.send(Ok(()));
-                let next =
-                    async |interrupt: &mut tokio::signal::unix::Signal,
-                           terminate: &mut tokio::signal::unix::Signal| {
-                        tokio::select! {
+                let (names_tx, names_rx) = tokio::sync::mpsc::channel(4);
+                let forward = async move {
+                    loop {
+                        let name = tokio::select! {
                             Some(()) = interrupt.recv() => "SIGINT",
                             Some(()) = terminate.recv() => "SIGTERM",
                             else => std::future::pending().await,
+                        };
+                        if names_tx.send(name).await.is_err() {
+                            break;
                         }
-                    };
-                let first = next(&mut interrupt, &mut terminate).await;
-                note(STOPPING);
-                let _ = first_tx.send(first);
-                let second = next(&mut interrupt, &mut terminate).await;
-                note(&format!(
-                    "arc build: {second} again: exiting now without cleanup; the store's lock \
-                     file and new components may be left behind, and a running guest build \
-                     may keep going in the background, bounded by its CPU limit"
-                ));
-                std::process::exit(i32::from(INTERRUPTED));
+                    }
+                };
+                let exit = |code| std::process::exit(code);
+                tokio::join!(forward, relay_signals(names_rx, first_tx, note, exit));
             });
         })?;
     ready_rx
         .recv()
         .map_err(|_| io::Error::other("the signal thread ended"))??;
     Ok(first_rx)
+}
+
+/// What [`watch_signals`] does with the signal names in `names`: the first prints [`STOPPING`]
+/// at once (`say`) and is handed to `first`; a second prints that `arc` exits without cleanup
+/// and calls `exit` with [`INTERRUPTED`] (in `arc build`, `std::process::exit`).
+pub(crate) async fn relay_signals(
+    mut names: tokio::sync::mpsc::Receiver<&'static str>,
+    first: tokio::sync::oneshot::Sender<&'static str>,
+    say: impl Fn(&str),
+    exit: impl FnOnce(i32),
+) {
+    let Some(name) = names.recv().await else {
+        return;
+    };
+    say(STOPPING);
+    let _ = first.send(name);
+    let Some(second) = names.recv().await else {
+        return;
+    };
+    say(&format!(
+        "arc build: {second} again: exiting now without cleanup; the store's lock file and new \
+         components may be left behind (a later build into that store is refused until its \
+         .wasm files are removed), and a running guest build may keep going in the background, \
+         bounded by its CPU limit"
+    ));
+    exit(i32::from(INTERRUPTED));
 }
 
 /// `build`, unless `stop` completes first (checked first): then the build future is dropped
@@ -746,6 +785,10 @@ pub(crate) fn failure_text(failure: &BuildFailure) -> String {
     let hint = match &failure.error {
         BuildError::ManifestExists { dir } => format!(
             "\nto proceed, pass another --store DIR, or remove {} to rebuild it",
+            safe_path(dir)
+        ),
+        BuildError::LeftoverComponents { dir, .. } => format!(
+            "\nto proceed, pass another --store DIR, or remove {} (or its .wasm files)",
             safe_path(dir)
         ),
         BuildError::Locked { .. } => "\nanother build is using this store: wait for it to \

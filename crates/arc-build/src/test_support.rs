@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use arc_core::Value;
 use arc_embed::{EmbedError, Embedder, Embedding, FakeEmbedder};
-use arc_host::function_build::component_file_name;
+use arc_host::function_build::{component_file_name, publish_component};
 use arc_host::{
     BuiltComponent, CacheModule, ComponentDigest, Executor, FunctionBuildConfig, HostConfig,
     HostError, SourceGate, build_component,
@@ -235,8 +235,9 @@ pub(crate) fn wasm_path(cache: &Path, source: &str) -> PathBuf {
 }
 
 /// The real build into the shared [`cache_dir`], skipped when this exact source was already
-/// built there (same gate check first), then copied to `cache` (each test's own directory,
-/// so the loop's cleanup, D43 h, never removes a shared file) unless it is already there.
+/// built there (same gate check first). Like `build_component` (D60 d), nothing is written into
+/// `cache` (each test's own directory): the returned component's path is `cache`'s name for it
+/// and its bytes are the shared file's.
 pub(crate) fn memo_build(
     source: &str,
     gate: &SourceGate,
@@ -265,24 +266,19 @@ pub(crate) fn memo_build(
         file
     };
     if !shared.is_file() {
-        // Guest builds are not byte-reproducible: build into a private directory and link the
-        // result in without replacing. Under the memo lock only one process builds each
-        // source; the no-replace link still keeps the shared bytes fixed if a writer that
-        // skips this lock (or a crashed earlier run) got there first.
-        let mut fresh = tempfile::Builder::new();
-        fresh.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
-        let fresh = fresh.prefix(".build-").tempdir_in(cache_dir()).unwrap();
-        let built = build_component(source, gate, fresh.path(), config)?;
-        match std::fs::hard_link(&built.path, &shared) {
-            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => panic!("{e}"),
-            _ => {}
+        // Guest builds are not byte-reproducible: publish without replacing (D60 d). Under the
+        // memo lock only one process builds each source; the no-replace publication still
+        // keeps the shared bytes fixed if a writer that skips this lock (or a crashed earlier
+        // run) got there first.
+        let built = build_component(source, gate, &cache_dir(), config)?;
+        match publish_component(&cache_dir(), source, &built.bytes) {
+            Ok(_) | Err(HostError::ComponentConflict { .. }) => {}
+            Err(e) => panic!("{e}"),
         }
     }
-    let dest = wasm_path(cache, source);
-    if !dest.exists() {
-        std::fs::copy(&shared, &dest).unwrap();
-    }
-    Ok(component_at(dest))
+    let mut built = component_at(shared);
+    built.path = wasm_path(cache, source);
+    Ok(built)
 }
 
 /// What `build_component` returns for the component at `path`.

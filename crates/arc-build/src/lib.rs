@@ -17,8 +17,8 @@
 //! source B writes for one function.
 //!
 //! The Phase 5 candidate loop (D39, [`Builder::implement`]): B writes one planned function as
-//! one Rust file, the host builds it (`arc_host::build_function_with_config`), runs the
-//! narration check and dispatches it; every failure B's code caused goes back to B as
+//! one Rust file, the host builds it (`arc_host::build_component`; published at acceptance),
+//! runs the narration check and dispatches it; every failure B's code caused goes back to B as
 //! structured [`Feedback`], at most [`BuilderConfig::max_function_iterations`] times. B first
 //! sees the closest functions already in the build's [`FunctionLibrary`] and may reuse one;
 //! J judges every candidate that passes the checks (its critiques are feedback), and the
