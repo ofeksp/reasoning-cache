@@ -28,8 +28,9 @@ use crate::error::cap_name;
 #[cfg(test)]
 use crate::imports::TestHooks;
 use crate::imports::{
-    Abort, ENTRY_FUNCTION, GuestTimeout, HostFault, HostState, LimitExceeded, NarrationEntry,
-    TooBig, WasiStubCalled, entries_min_len, payload_json_len, truncate_text,
+    Abort, EMBED_TIME_SPENT, ENTRY_FUNCTION, GuestTimeout, HostFault, HostState, LimitExceeded,
+    NarrationEntry, TooBig, WasiStubCalled, enter_metered, entries_min_len, payload_json_len,
+    truncate_text,
 };
 use crate::module::{HOST_INTERFACE, import_allowed};
 use crate::{
@@ -104,8 +105,9 @@ pub struct InvocationStats {
     pub primitive_calls: usize,
     /// Wall time inside `Primitives` (`max_primitive_time`).
     pub primitive_time: Duration,
-    /// Wall time of embedder calls caused by imports (`max_embed_time`, D60 e): measured
-    /// around each call, so a `load`'s span includes its vector search.
+    /// Wall time of embedder calls caused by imports, plus the entry payload's keys
+    /// (`max_embed_time`, D60 e): measured around each call, so a `load`'s span includes its
+    /// vector search.
     pub embed_time: Duration,
 }
 
@@ -331,7 +333,15 @@ impl Executor {
         // store (`Store<T>` needs `T: 'static`). It has an empty root layer and is never used.
         let placeholder =
             Context::new(Arc::clone(ctx.embedder()), ctx.config()).map_err(|e| host_fault(&e))?;
-        let frame = ctx.enter(payload.clone()).map_err(|e| host_fault(&e))?;
+        // The entry payload's keys count against the invocation's `max_embed_time` too (D60 e):
+        // in arc-build they are model-written test inputs.
+        let max_embed_time = self.config().max_embed_time;
+        let entered = enter_metered(ctx, payload.clone(), Duration::ZERO, max_embed_time);
+        if entered.budget_hit {
+            return Err(ExecError::ResourceLimit(EMBED_TIME_SPENT));
+        }
+        let entry_embed_time = entered.spent;
+        let frame = entered.result.map_err(|e| host_fault(&e))?;
         let original = std::mem::replace(ctx, placeholder);
         let mut state = HostState::new(
             original,
@@ -343,6 +353,7 @@ impl Executor {
             self.config(),
         );
         state.count_entry_keys(keys, key_bytes);
+        state.count_entry_embed_time(entry_embed_time);
         #[cfg(test)]
         {
             state.hooks = self.hooks.clone();

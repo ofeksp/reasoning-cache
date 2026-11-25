@@ -16,6 +16,24 @@ use crate::value::{Outputs, Value};
 /// its batch size.
 pub const MAX_EMBED_BATCH: usize = 64;
 
+/// Called around each embedder call [`crate::Context::enter_metered`] makes, so a caller can
+/// bound the time a payload's keys take (arc-host's embedding budget, D60 e). An `Err` stops
+/// the embedding: no further call is made and nothing is pushed.
+pub trait EmbedMeter {
+    /// Before each call.
+    ///
+    /// # Errors
+    /// Any error stops the embedding before this call.
+    fn before(&self) -> Result<(), EmbedError>;
+
+    /// After each call that returned, with its wall time. Not called after a call that
+    /// failed: that error is returned as it is.
+    ///
+    /// # Errors
+    /// Any error stops the embedding after this call.
+    fn after(&self, elapsed: std::time::Duration) -> Result<(), EmbedError>;
+}
+
 /// One memory layer (§2.1; D11): `description → value` entries plus a flat cosine
 /// index (D10) over the descriptions' embeddings.
 ///
@@ -92,6 +110,18 @@ impl Layer {
     /// embedding), fails, returns the wrong number of embeddings, or returns
     /// embeddings of a dimension other than the one it reports.
     pub fn from_map(embedder: &dyn Embedder, map: Outputs) -> Result<Self, ContextError> {
+        Self::from_map_metered(embedder, map, MAX_EMBED_BATCH, None)
+    }
+
+    /// [`Layer::from_map`] with calls of at most `max_batch` texts (clamped to
+    /// `1..=MAX_EMBED_BATCH`) and `meter` around each call.
+    pub(crate) fn from_map_metered(
+        embedder: &dyn Embedder,
+        map: Outputs,
+        max_batch: usize,
+        meter: Option<&dyn EmbedMeter>,
+    ) -> Result<Self, ContextError> {
+        let max_batch = max_batch.clamp(1, MAX_EMBED_BATCH);
         let mut layer = Self::new(embedder.dim());
         // A 0-dim layer accepts no entries; fail before a (possibly paid) call.
         if layer.dim() == 0 && !map.is_empty() {
@@ -101,12 +131,19 @@ impl Layer {
         // Each batch is checked and inserted before the next is requested, so a bad batch
         // costs no further embedder call.
         loop {
-            let chunk: Vec<(String, Value)> = entries.by_ref().take(MAX_EMBED_BATCH).collect();
+            let chunk: Vec<(String, Value)> = entries.by_ref().take(max_batch).collect();
             if chunk.is_empty() {
                 return Ok(layer);
             }
             let keys: Vec<&str> = chunk.iter().map(|(k, _)| k.as_str()).collect();
+            if let Some(meter) = meter {
+                meter.before()?;
+            }
+            let start = std::time::Instant::now();
             let batch = embedder.embed(&keys)?;
+            if let Some(meter) = meter {
+                meter.after(start.elapsed())?;
+            }
             if batch.len() != chunk.len() {
                 return Err(EmbedError::BadOutputCount {
                     expected: chunk.len(),

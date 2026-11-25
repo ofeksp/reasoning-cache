@@ -615,30 +615,30 @@ impl HostState {
         Ok(result)
     }
 
-    /// Pushes a `do` callee's payload layer (§2.1; D11), its keys embedded in chunks of at
-    /// most [`EMBED_CHUNK`] texts, each checked against `max_embed_time` before it starts and
-    /// after it returns (D60 e); only the embedder's own time counts. An empty payload embeds
-    /// nothing and needs no budget. Over the budget nothing is pushed and the invocation
-    /// aborts; another failure is the context's error.
+    /// Pushes a `do` callee's payload layer (§2.1; D11) with [`enter_metered`], within the
+    /// invocation's `max_embed_time` (D60 e). Over the budget nothing is pushed and the
+    /// invocation aborts; another failure (the embedder's own) is the context's error.
     pub(crate) fn enter_payload(
         &mut self,
         payload: arc_core::Outputs,
     ) -> wasmtime::Result<Result<Frame, arc_core::ContextError>> {
-        let inner = Arc::clone(self.ctx.embedder());
-        let metered = Metered {
-            inner: inner.as_ref(),
-            spent: std::sync::Mutex::new(self.stats.embed_time),
-            max: self.config.max_embed_time,
-        };
-        let entered = self.ctx.enter_with(payload, &metered);
-        let spent = metered.spent();
-        self.stats.embed_time = spent;
-        // `Metered` fails the batch once the budget is reached, so only a failure can be over
-        // it; a payload that needed no call enters even with the budget spent.
-        if entered.is_err() {
-            within_embed_time(spent, self.config.max_embed_time)?;
+        let entered = enter_metered(
+            &mut self.ctx,
+            payload,
+            self.stats.embed_time,
+            self.config.max_embed_time,
+        );
+        self.stats.embed_time = entered.spent;
+        if entered.budget_hit {
+            return Err(wasmtime::Error::new(LimitExceeded(EMBED_TIME_SPENT)));
         }
-        Ok(entered)
+        Ok(entered.result)
+    }
+
+    /// Adds the embedder time of the entry payload's keys, metered by the executor before the
+    /// guest ran, to `max_embed_time` (D60 e).
+    pub(crate) fn count_entry_embed_time(&mut self, spent: Duration) {
+        self.stats.embed_time = self.stats.embed_time.saturating_add(spent);
     }
 }
 
@@ -650,61 +650,78 @@ fn within_embed_time(spent: Duration, max: Duration) -> wasmtime::Result<()> {
     Ok(())
 }
 
-/// The context's embedder for a `do` payload's keys (D60 e): splits each batch arc-core asks
-/// for into calls of at most [`EMBED_CHUNK`] texts, refuses a call once `spent` reaches `max`
-/// and fails the batch when a call reaches it, so `arc_core::Context::enter_with` stops and
-/// pushes nothing. [`HostState::enter_payload`] turns that into the abort.
-#[derive(Debug)]
-struct Metered<'a> {
-    inner: &'a dyn arc_embed::Embedder,
-    /// The invocation's embedder time, this call's chunks included.
-    spent: std::sync::Mutex<Duration>,
+/// What [`enter_metered`] did.
+pub(crate) struct MeteredEntry {
+    /// The pushed frame, or why nothing was pushed.
+    pub(crate) result: Result<Frame, arc_core::ContextError>,
+    /// The invocation's embedder time afterwards.
+    pub(crate) spent: Duration,
+    /// The budget stopped the embedding (nothing was pushed). `false` when the embedder
+    /// itself failed, even in the call that crossed the budget.
+    pub(crate) budget_hit: bool,
+}
+
+/// Pushes `payload` onto `ctx` (§2.1; D11) with its keys embedded by the context's own
+/// embedder in calls of at most [`EMBED_CHUNK`] texts, `max` checked against the embedder
+/// time before each call and after it (D60 e): no call starts once `spent` reaches `max`,
+/// and a call that reaches it stops the embedding. An empty payload embeds nothing and needs
+/// no budget. Used for `do` payloads and for the entry payload.
+pub(crate) fn enter_metered(
+    ctx: &mut Context,
+    payload: arc_core::Outputs,
+    spent: Duration,
     max: Duration,
-}
-
-impl Metered<'_> {
-    fn spent(&self) -> Duration {
-        *self
-            .spent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+) -> MeteredEntry {
+    let budget = EmbedBudget {
+        spent: std::cell::Cell::new(spent),
+        max,
+        hit: std::cell::Cell::new(false),
+    };
+    let result = ctx.enter_metered(payload, EMBED_CHUNK, &budget);
+    MeteredEntry {
+        result,
+        spent: budget.spent.get(),
+        budget_hit: budget.hit.get(),
     }
 }
 
-impl arc_embed::Embedder for Metered<'_> {
-    fn dim(&self) -> usize {
-        self.inner.dim()
-    }
+/// The [`arc_core::EmbedMeter`] of [`enter_metered`].
+struct EmbedBudget {
+    /// The invocation's embedder time, this payload's calls included.
+    spent: std::cell::Cell<Duration>,
+    max: Duration,
+    /// Set when this meter stopped the embedding.
+    hit: std::cell::Cell<bool>,
+}
 
-    fn embed(&self, texts: &[&str]) -> Result<Vec<arc_embed::Embedding>, arc_embed::EmbedError> {
-        let over = || arc_embed::EmbedError::backend(EMBED_TIME_SPENT);
-        let mut out = Vec::with_capacity(texts.len());
-        for chunk in texts.chunks(EMBED_CHUNK) {
-            if self.spent() >= self.max {
-                return Err(over());
-            }
-            let start = Instant::now();
-            let embedded = self.inner.embed(chunk);
-            let spent = self.spent().saturating_add(start.elapsed());
-            *self
-                .spent
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = spent;
-            out.extend(embedded?);
-            if spent >= self.max {
-                return Err(over());
-            }
+impl EmbedBudget {
+    fn over(&self) -> Result<(), arc_embed::EmbedError> {
+        if self.spent.get() >= self.max {
+            self.hit.set(true);
+            return Err(arc_embed::EmbedError::backend(EMBED_TIME_SPENT));
         }
-        Ok(out)
+        Ok(())
+    }
+}
+
+impl arc_core::EmbedMeter for EmbedBudget {
+    fn before(&self) -> Result<(), arc_embed::EmbedError> {
+        self.over()
+    }
+
+    fn after(&self, elapsed: Duration) -> Result<(), arc_embed::EmbedError> {
+        self.spent.set(self.spent.get().saturating_add(elapsed));
+        self.over()
     }
 }
 
 /// The [`crate::ExecError::ResourceLimit`] text of a spent `max_embed_time` (D60 e).
-const EMBED_TIME_SPENT: &str = "embedding time (max_embed_time)";
+pub(crate) const EMBED_TIME_SPENT: &str = "embedding time (max_embed_time)";
 
-/// Most texts per embedder call of a `do` payload's keys (D60 e): `max_embed_time` is checked
-/// before and after each such chunk, so a spent budget is passed by at most one chunk (8 texts
-/// at the cap take about 13-17 s with EmbeddingGemma, M5/05).
+/// Most texts per embedder call of a payload's keys (D60 e): `max_embed_time` is checked
+/// before and after each such call, so a spent budget is passed by at most one call of 8
+/// texts. M5/05 measured 12.85 s for 8 texts at 2048 tokens (unloaded) and 1.84-2.14 s per
+/// such text on a loaded machine, so about 17 s at worst (derived, 8 x 2.14 s).
 pub(crate) const EMBED_CHUNK: usize = 8;
 
 /// Times one embedder call against `max_embed_time` (D60 e); from [`HostState::embed_clock`].

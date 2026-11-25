@@ -432,6 +432,16 @@ fn run_script(
     delay: Duration,
     all_slow: bool,
 ) -> (Result<crate::Invocation, ExecError>, Vec<String>) {
+    run_payload(exec, &outputs(&[("the script", script)]), delay, all_slow)
+}
+
+/// As [`run_script`], with the whole entry payload given.
+fn run_payload(
+    exec: &Executor,
+    payload: &Outputs,
+    delay: Duration,
+    all_slow: bool,
+) -> (Result<crate::Invocation, ExecError>, Vec<String>) {
     let embedder = CountingEmbedder::new(DIM);
     let mut registry = exec.config().function_registry(embedder.clone()).unwrap();
     registry
@@ -440,14 +450,13 @@ fn run_script(
     let registry = Arc::new(registry);
     let (mut ctx, frame, root) = two_layer_ctx_with(embedder.clone());
     let outer = entries(&ctx);
-    let payload: Outputs = outputs(&[("the script", script)]);
     let entry = module(exec, "script");
     if !all_slow {
         embedder.set_slow_marker("slow");
     }
     embedder.set_delay(delay);
     let before = embedder.texts().len();
-    let result = exec.invoke(&mut ctx, &registry, &entry, &payload);
+    let result = exec.invoke(&mut ctx, &registry, &entry, payload);
     let texts = embedder.texts().split_off(before);
     embedder.set_delay(Duration::ZERO);
     assert_ctx_unchanged(ctx, frame, &root, &outer, &result);
@@ -493,22 +502,84 @@ fn embed_time_is_shared_by_the_do_tree() {
 }
 
 /// A2 (amended): an invocation whose last embedding passed the budget fails, though no call
-/// follows it. The `script` guest with an empty script makes one embedder call, the `load` of
-/// its script.
+/// follows it: the script's only op is one slow `load`.
 #[test]
 fn an_over_budget_last_call_fails_the_invocation() {
+    let script = json!([{"load": "slow query"}]);
     let mut c = HostConfig::default();
     c.max_embed_time = BUDGET;
-    let (result, texts) = run_script(&executor_with(&c), json!([]), SLOW, true);
+    let (result, texts) = run_script(&executor_with(&c), script.clone(), SLOW, false);
     resource_limit(&result);
-    // The entry payload's key call (the caller's), then the guest's load.
-    assert_eq!(texts, ["the script", "the script"]);
+    // The entry payload's key call, the guest's load of its script, then the slow load.
+    assert_eq!(texts, ["the script", "the script", "slow query"]);
 
     // Control: under the budget the same run succeeds.
     let mut c = HostConfig::default();
     c.max_embed_time = 4 * SLOW;
-    let (result, _) = run_script(&executor_with(&c), json!([]), SLOW, true);
+    let (result, _) = run_script(&executor_with(&c), script, SLOW, false);
     result.unwrap();
+}
+
+/// The entry payload's keys are embedded in calls of at most `EMBED_CHUNK` texts within
+/// `max_embed_time` too (D60 e): the invocation fails before the guest runs, after three of
+/// four chunks, with the caller's context unchanged.
+#[test]
+fn entry_payload_keys_are_metered_per_chunk() {
+    let chunk = crate::imports::EMBED_CHUNK;
+    let mut payload = outputs(&[("the script", json!([]))]);
+    payload.extend((1..4 * chunk).map(|i| (format!("key {i}"), json!(i))));
+    let mut c = HostConfig::default();
+    c.max_embed_time = Duration::from_millis(150);
+    let (result, texts) = run_payload(&executor_with(&c), &payload, SLOW, true);
+    resource_limit(&result);
+    // Three chunks of keys, and the guest never ran (it would load "the script").
+    assert_eq!(
+        texts.len(),
+        3 * chunk,
+        "the fourth chunk started: {texts:?}"
+    );
+
+    // Within the budget the same payload runs, and its time is in the stats.
+    let (result, _) = run_payload(&executor_with(&HostConfig::default()), &payload, SLOW, true);
+    let inv = result.unwrap();
+    assert!(inv.stats.embed_time >= 4 * SLOW, "{:?}", inv.stats);
+}
+
+/// The entry payload's key time and the guest's embedding share one budget: a slow entry key
+/// and one slow guest `load`, each under the budget alone, fail the invocation together.
+#[test]
+fn entry_payload_time_counts_toward_the_guest_budget() {
+    let payload = outputs(&[
+        ("the script", json!([{"load": "slow query"}])),
+        ("a slow entry key", json!(1)),
+    ]);
+    let mut c = HostConfig::default();
+    c.max_embed_time = Duration::from_millis(100);
+    let (result, texts) = run_payload(&executor_with(&c), &payload, SLOW, false);
+    resource_limit(&result);
+    assert_eq!(
+        texts.last().map(String::as_str),
+        Some("slow query"),
+        "{texts:?}"
+    );
+}
+
+/// An embedder failure in the call that also crosses the budget is the embedder's error (a
+/// host fault), not the guest-caused `ResourceLimit`.
+#[test]
+fn an_embedder_error_crossing_the_budget_is_a_host_fault() {
+    let payload = json!({"a payload key": 1}).to_string();
+    let (mut s, embedder, _) = state(&timed_config());
+    let callee = crate::dispatch::prepare(&mut s, CALLEE, &payload)
+        .unwrap()
+        .unwrap();
+    embedder.set_delay(SLOW);
+    embedder.set(CountingEmbedder::FAIL);
+    let Err(e) = crate::dispatch::enter(&mut s, callee) else {
+        panic!("the embedder failed, so nothing may be entered");
+    };
+    embedder.set(CountingEmbedder::WORK);
+    assert!(matches!(classify(&e), Some(ExecError::Host(_))), "{e}");
 }
 
 /// The per-text cap counts UTF-8 bytes, not characters (the 2000-byte default rests on

@@ -189,24 +189,29 @@ pub struct HostConfig {
     /// its stderr line.
     pub compile_poll_interval: Duration,
     /// Longest text a guest may hand the embedder, per text (D60 e, default 2000 bytes: a text
-    /// at the cap fits EmbeddingGemma's 2048-token context whatever it contains): a `load` or
-    /// `outputs.load` query, a newly stored description, a `do` description and each `do`
-    /// payload key, and each key of the entry payload. Counted in UTF-8 bytes and checked
-    /// before the embedder runs, alongside [`HostConfig::max_text_bytes`]; over it, the guest
-    /// gets `host-error::limit` naming this field (the entry payload:
-    /// `ExecError::EntryPayload`). The host never truncates a text itself.
+    /// at the cap fits EmbeddingGemma v1's 2048-token context whatever it contains, since a
+    /// token covers at least one byte; the context size is the model's, as M5/05's
+    /// measurement on the real model confirmed): a `load` or `outputs.load` query, a newly
+    /// stored description, a `do` description and each `do` payload key, and each key of the
+    /// entry payload. Counted in UTF-8 bytes and checked before the embedder runs, alongside
+    /// [`HostConfig::max_text_bytes`]; over it, the guest gets `host-error::limit` naming this
+    /// field (the entry payload: `ExecError::EntryPayload`). The host never truncates a text
+    /// itself.
     pub max_embed_text_bytes: usize,
-    /// Most wall time spent in embedder calls caused by the guest's imports per invocation,
-    /// summed over the whole `do` tree (D60 e, default 30 s: about 14 texts at the
-    /// [`HostConfig::max_embed_text_bytes`] cap on a loaded machine, measured in M5/05).
-    /// Embedding is host time, excluded from [`HostConfig::guest_time_budget`], so it has its
-    /// own cap, like [`HostConfig::max_primitive_time`]. Checked before each embedder call
-    /// (a `do` payload's keys go in calls of at most 8 texts) and after it: once it is spent,
-    /// no further call starts, and the invocation fails with
-    /// [`crate::ExecError::ResourceLimit`] even if the call that spent it was the last. A call
-    /// in progress is not interrupted, so the worst case is this plus one call of 8 texts at
-    /// the cap (about 17 s measured on a loaded machine). Only the embedder's time counts,
-    /// plus, for `load`, the vector search that runs in the same `arc_core` call.
+    /// Most wall time spent in embedder calls per invocation: those the guest's imports cause,
+    /// summed over the whole `do` tree, plus the entry payload's keys (D60 e, default 30 s).
+    /// Calibration (M5/05, real EmbeddingGemma, release build, Apple M-series): one
+    /// 2048-token text took 1.38-1.66 s, and 1.84-2.14 s on a loaded machine; 8 such texts
+    /// took 12.85 s unloaded. 30 s is thus about 14 texts at the
+    /// [`HostConfig::max_embed_text_bytes`] cap on a loaded machine. Embedding is host time,
+    /// excluded from [`HostConfig::guest_time_budget`], so it has its own cap, like
+    /// [`HostConfig::max_primitive_time`]. Checked before each embedder call (a payload's
+    /// keys go in calls of at most 8 texts) and after it: once it is spent, no further call
+    /// starts, and the invocation fails with [`crate::ExecError::ResourceLimit`] even if the
+    /// call that spent it was the last. A call in progress is not interrupted, so the worst
+    /// case is this plus one call of 8 texts at the cap: about 17 s, derived as 8 x 2.14 s.
+    /// Only the embedder's time counts, plus, for `load`, the vector search that runs in the
+    /// same `arc_core` call.
     pub max_embed_time: Duration,
 }
 
