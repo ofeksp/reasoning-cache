@@ -6,7 +6,7 @@
 every miss); sandbox, generated code, network, secrets, money: yes (serves model-written code on
 untrusted questions, spends, writes a local log)
 **Reviewers:** spec, tests, rust, security, codex on every code sub-slice (08a: tests, rust, codex)
-**Size:** about 2,050 production lines in seven sub-slices of 200–400 (table below)
+**Size:** about 2,250 production lines in seven sub-slices of 200–450 (table below)
 **Decision:** D67 (one row, parts a–g, each added by the sub-slice that implements it)
 
 **One-way door:** yes: the on-disk manifest (v3), a trust boundary (model and question text
@@ -32,12 +32,13 @@ The spec is written with the **recommended** option; the implementer starts only
 manager confirms each.
 
 - **E1 (user: spend).** Where the machine-checkable type and range come from.
-  **(recommended) A1:** B's Phase 3 writes them (`kind`, `min`, `max`), as the user's M5 hook asked
-  ("every Phase 3 parameter carries an explicit type … next to its valid range"). B's Phase 3 and
-  Phase 4 request bytes change, so the real Q6 fixtures (`crates/arc-build/tests/fixtures/q6_spike/`)
-  no longer replay: they must be re-recorded (about $0.06, the user's go; the manager runs the
-  command in `docs/handoffs/M5-06-q6-spike.md` after 08b merges, or 08b deletes them and
-  `q6_spike_replay` skips until then). **A2:** the host derives the kind from the seed value and
+  **(recommended) A1:** B's Phase 3 writes them (per-parameter kind, shape and bounds, a closed
+  list of cross-parameter conditions with an "other conditions" flag, and the answer's kind and
+  bounds; B1), as the user's M5 hook asked ("every Phase 3 parameter carries an explicit type …
+  next to its valid range"). B's Phase 3 and Phase 4 request bytes change, so the real Q6
+  recording (`crates/arc-build/tests/fixtures/q6_spike/`) no longer replays: 08b deletes it and
+  **the user** re-records it after the merge with D65's command (only the user runs it; hard cap
+  $4.00, expected about $0.06, as on 2026-11-25). **A2:** the host derives the kind from the seed value and
   `format_example` (integral number without `.` → integer, other number → number, string → text),
   no bounds; no spend, weaker (no sign or bounds; a coincidentally integral seed misclassifies).
   Codex proposed A2 plus host-recognised range phrases ("non-negative integer"); see Alternatives.
@@ -50,17 +51,49 @@ manager confirms each.
   would have to be dropped); (c) a host-written grammar per problem class (Codex's draft: precise,
   but hand-written per class and does not scale past the seed); (d) J (Opus) as the equivalence
   judge (about S's cost per hit, defeats ARC; kept as an M6 ablation option).
+  **Residual of the recommendation (spec review M3):** a near miss that keeps the seed's numbers
+  and changes only the relation or the unknown ("how many *more* in the morning?") passes the
+  CPU layer; only T's single equivalence verdict refuses it. Scripted T replies (G4) cannot show
+  that Haiku refuses it: that evidence is the next slice's `e2e_mvp` on recorded real T replies.
+  An extra quantity in digits or in number words is refused on the CPU alone (D4).
+- **E3 (user: the margin, roadmap item 2 and PLAN "margin from the dev set").** The MVP cache has
+  one entry, so there is no runner-up. **(recommended)** (a) the margin applies only between
+  distinct entries; with one entry it is "not applicable" and logged; it becomes real with the
+  M6 master cache. (b) Treat the threshold as the runner-up: a one-entry hit needs
+  `score ≥ min_score + min_margin` (renames the threshold; the dev set calibrates both anyway).
+  (c) Score the question against a fixed set of negative texts shipped with the calibration file
+  and require the margin over the best of them (a real runner-up, but a second artefact to
+  calibrate and keep).
+- **E4 (user: "an unchecked cache answer is never served").** The checks above verify the
+  question, the values and the answer's *shape and kind*; nothing at serve recomputes the answer
+  *value*, and Stage 2 only ever ran the seed question, so a root that is wrong away from the
+  seed values is served on a new-numbers variant (test 13 pins it). **(recommended)** (a) accept
+  it for the MVP as "checked" = the item-2 checks, label every hit `witnessed` or `extrapolated`
+  (D6), and widen the tested region with G's variants in M6. (b) Extrapolated hits fall back to
+  S (the MVP's "different numbers" variants would miss). (c) An S or J spot check of
+  extrapolated hits (costs about S per checked hit). (d) Off-seed evidence at build: Stage 2 adds
+  a round on a variant question with other values (from G or B), solved by S, which the root
+  must match; a hit away from every tested tuple still has no check, but the root was shown to
+  generalise at least once (about $0.10–0.40 more per build; M6 work with G). Already in the
+  recommendation: an entry whose B said it has conditions the host cannot check
+  (`other_conditions`) serves only witnessed tuples (D3), and the answer must fit B's answer
+  contract (E3), which catches a root that truncates where the class needs whole numbers only
+  when the truncation leaves the contract.
 - **Lead decisions (recorded, not escalated):** new crate `arc-serve`; runner-up = best *other*
-  entry; margin vacuous with one entry; tested region labels, never misses; cache load errors are
-  errors (exit 1), not paid fallbacks; per-serve cap a constant $0.50; S's model id declared at
-  build or `unknown`. Each has its alternative under Alternatives.
+  entry; cache load errors are errors (exit 1), not paid fallbacks; per-serve cap a constant
+  $0.50; S's model id declared at build or `unknown`. Each has its alternative under
+  Alternatives.
+
+**Terms.** An *entry* is one registered entry record with its two keys (template and seed
+query, §2.2.1); several entries may share a root function. *Other entry* means another record,
+whatever its root.
 
 ## Sub-slices (merge order)
 
 | # | What | Prod lines | Files (production) | Notes |
 |---|---|---|---|---|
-| 08b | Typed Phase 3 (E1), shared `From<&Parameter>`, entry record gains contract, answer, tested tuples | ~350 | `crates/arc-build/src/{artifacts,phases,prompts,validate,root,lib}.rs`, `crates/arc-build/src/schema*` (Phase 3 schema), fixtures: `crates/arc-cli/tests/fixtures/build/*` regenerated free, `crates/arc-build/tests/fixtures/q6_spike/*` (E1) | PR #181 (with this spec) |
-| 08c | Manifest v3: provenance (models, embedder profile, primitives), contract, answer, tested; load refusals | ~300 | `crates/arc-build/src/{store,driver,root,lib}.rs`, `crates/arc-cli/src/{build,embedder}.rs` (pass the profile and model ids), `docs/ARCHITECTURE.md` | |
+| 08b | Typed Phase 3 (E1: contracts, conditions, answer contract), the shared contract check, `From<&Parameter>`; the entry record is unchanged | ~350 | `crates/arc-build/src/{artifacts,phases,prompts,validate,root,lib}.rs`, `crates/arc-build/src/schema*` (Phase 3 schema), fixtures: `crates/arc-cli/tests/fixtures/build/*` regenerated free, `crates/arc-build/tests/fixtures/q6_spike/*` (E1) | PR #181 (with this spec) |
+| 08c | Entry record gains contract, answer, tested tuples; manifest v3 with them and provenance (models, embedder profile, primitives); load refusals | ~450 | `crates/arc-build/src/{root,store,driver,lib}.rs`, `crates/arc-cli/src/{build,embedder}.rs` (pass the profile and model ids), `docs/ARCHITECTURE.md` | one version bump, so the record and the format change together (spec review M1) |
 | 08d | `arc-serve` pure core: calibration file, IS1 selection, contract and range checks, value accounting, render and fast accept, coverage label, outcome types | ~400 | new `crates/arc-serve/{Cargo.toml,src/*}`, root `Cargo.toml` (member), `crates/arc-build/src/{validate,lib}.rs` (export the D37 numeral matcher) | no model calls |
 | 08e | `serve()` wiring: session, budgets, IS2, IS3/IS4 dispatch, equivalence call, S fallback | ~400 | `crates/arc-serve/src/*`, `crates/arc-build/src/{implement,cost,lib}.rs` (public dispatch of a loaded entry, metered single call) | |
 | 08f | Serve log | ~200 | `crates/arc-serve/src/log*.rs` | |
@@ -73,43 +106,63 @@ go on E1, E2 and the file list (tracing, D66, merges first).
 
 ## Acceptance criteria
 
-### 08b: typed parameters and the entry record (D67 a)
-- [ ] **B1** Phase 3's reply gives every parameter, besides today's fields, a `kind`
-  (`integer | number | money | percent | text | boolean | integer_list | number_list | text_list`)
-  and inclusive `min` and `max` (a number or null); `valid_range` stays free text (for T and for
-  people) and the prompt says cross-parameter conditions go there. The reply schema keeps D61's
-  subset (string enum, `["number","null"]`, every property required).
+### 08b: typed parameters (D67 a)
+- [ ] **B1** Phase 3's reply gives every parameter, besides today's fields, a **contract**: a
+  `kind` for its scalar leaves (`integer`, `number`, `money`, `percent`, `text`, `boolean`), a
+  `shape` (`scalar`, `list`, `table` (rows of scalars) or `record`, so §2.2.1's tables and lists
+  stay single parameters and D61's value shapes all stay describable), and inclusive `min` and
+  `max` (a number or null) for numeric leaves. At the top level the reply adds the **answer
+  contract** (the kind and bounds every valid instance's final answer has, e.g. a whole number
+  of apples) and the **conditions** between parameters from a closed list
+  (`integral_product(i, j)`, `integral_quotient(i, j)`, `at_most(i, j)`, slots by number) plus
+  `other_conditions: bool` when `valid_range` states one the list cannot express. `valid_range`
+  stays free text for T and for people. A name outside the listed ones is refused by the host,
+  whatever the schema can express (D61's reply checker refuses `enum`, `reply.rs:214`).
 - [ ] **B2** Phase 3 validation (re-asked like D37's other problems) refuses: bounds on a
-  non-numeric kind; a non-finite bound; `min > max`; a seed value that does not have its kind or
-  is outside its bounds (each list element checked); an integer outside ±2^53; a list outside
-  1..=64 elements; a text value over 256 bytes or containing `{{`. `percent` is the number before
-  `%` (25 for "25%"), `money` is in currency units (2.5 for "$2.50"), and the prompt says so.
+  non-numeric kind; a non-finite bound; `min > max`; a seed value that does not fit its contract
+  (every leaf: kind, bounds); an integer outside ±2^53; a list, table or record outside 1..=64
+  elements per level; a text leaf over 256 bytes or containing `{{`; a condition naming a slot
+  out of range or a non-numeric slot, or one the seed values break; an answer contract whose
+  bounds are inconsistent or that Phase 1's expected output (read by D37's numeral rules) breaks.
+  `percent` is the number before `%` (25 for "25%"), `money` is in currency units (2.5 for
+  "$2.50"), and the prompt says so.
 - [ ] **B3** One shared `From<&Parameter> for ParameterSpec` (applying `canonical_range`) replaces
   Stage 2's mapping and the Q6 test's own; T's request bytes are unchanged (pinned by the existing
   byte-identity test).
-- [ ] **B4** A validated root's entry record carries, besides today's fields: the per-parameter
-  contract (kind, min, max) in slot order; the **answer**: the output that is the answer and its
-  kind (integer if the Stage 1 value is an integral number, number for another number, text for
-  a string), chosen as the root's only planned output, else the one output whose Stage 1 value
-  equals the golden label by D37's value equality, else none (every serve of that entry falls
-  back, `answer-missing`); and the **tested tuples**: the distinct value tuples, in slot order,
-  that passed in Stage 1 and each passing Stage 2 round (at most `1 + N`).
+- [ ] **B4** One **contract check** (leaf kinds, bounds, sizes, ±2^53, the listed conditions) is
+  shared by B2's seed check, every Stage 2 extraction (a T value that breaks it fails the round
+  before dispatch, so no saved tuple can break its contract) and serve's D3.
 - [ ] **B5** Fixtures: the scripted `arc-cli` build fixtures and their `embeddings/` records are
-  regenerated (free, the documented commands); the Q6 fixtures per E1.
+  regenerated (free, the documented commands). The real Q6 recording is stale with A1: 08b
+  deletes it (`q6_spike_replay` then skips) and the handoff asks **the user** to re-record it
+  with D65's command right after the merge (hard cap $4.00, expected about $0.06; only the user
+  runs it, D65), and the manager to run `scripts/live-lite` (D64) on the new `main`, which sends
+  the new Phase 3 schema to Haiku. Until the re-record, `gate test` has no test on real Opus B
+  replies (accepted gap; spec review).
 
-### 08c: manifest v3 and provenance (D67 b)
+### 08c: entry record, manifest v3 and provenance (D67 b)
+- [ ] **C0** A validated root's entry record carries, besides today's fields: the parameter
+  contracts in slot order, the conditions, `other_conditions`, the answer contract, the **answer
+  output** (the root's planned output when it has exactly one; with several, none, and every
+  serve of that entry falls back with `answer-missing`: a golden-value match could pick an
+  output that only coincides with the answer, spec review), and the **tested tuples**: the
+  distinct value tuples, in slot order, that passed Stage 1 and each passing Stage 2 round (at
+  most `1 + N`).
 - [ ] **C1** `save` writes version 3: a top-level `provenance` with `models` (`source`, `builder`,
-  `judge`, `target`: the configured primary model ids of the build's clients; `source` is the id
+  `judge`, `target`: the configured model id and fallback chain (D17) of each role of the build's clients; `source` is the id
   declared by the caller, or `unknown`; never the current S default), `embedder` (`profile` as 64
   lower hex and `dim`) and `primitives` (whether dispatched functions had model primitives at
-  build); each entry adds `contract`, `answer` (output and kind, or null) and `tested`. No
+  build); each entry adds its contracts, conditions, `other_conditions`, answer contract, answer
+  output (or null) and `tested`. A model id must match `[A-Za-z0-9._:-]{1,64}` (a declared S id
+  that does not is refused) and the whole provenance passes `arc-llm`'s secret scan before it is
+  written (a hit refuses the save; spec review). No
   timestamps, so equal caches still serialise byte-identically (D45 b, D52).
 - [ ] **C2** `load`, after the MAC and before re-embedding or compiling: refuses version 2 (and any
   other) with `UnsupportedVersion` (the CLI adds "rebuild the cache"); refuses a manifest whose
   embedder profile or dimension differs from the caller's embedder (`EmbedderMismatch`, both ids
-  printed, both hex); refuses (as `EntryInvalid`) a contract that B2 would refuse, a tested tuple
-  of the wrong arity or outside its own contract, an answer output that is not one of the root's
-  planned outputs, and a model id that is blank, over 128 bytes or not printable ASCII.
+  printed, both hex); refuses (as `EntryInvalid`) a contract, condition or answer contract that
+  B2 would refuse, a tested tuple of the wrong arity or that fails B4's check, an answer output
+  that is not the root's single planned output, and a model id outside C1's pattern.
 - [ ] **C3** `BuildEnv` and `LoadEnv` carry the embedder's identity (`EmbeddingProfile` for the
   real and recorded embedders; a dimension-only test identity only under `test-support`), and
   `arc build` passes the one D63 already prints.
@@ -126,19 +179,28 @@ go on E1, E2 and the file list (tracing, D66, merges first).
   over the best other entry is below `min_margin`, or equal to it at 0 → `ambiguous-match` (a tie
   between distinct entries always misses); else a match. With one entry the margin is not
   applicable and is reported as such. Two keys of one entry never compete.
-- [ ] **D3** Contract check of T's values: integer = a JSON number with no fractional part;
-  number, money, percent = a finite number; text = a non-blank string ≤ 256 bytes without `{{`;
-  boolean; lists element-wise with 1..=64 elements; bounds inclusive, per element. A failure is
-  `value-type` or `value-range`. T is never re-asked for it.
-- [ ] **D4** Value accounting: every extracted scalar must occur in the question (numbers by D37's
-  value-equal numeral match, so `0.50`, `$2.50`, `25%`, `1,000`; plus a fixed number-word table
-  for this direction only: `half` 0.5, `twice`/`double` 2, `one`…`twenty`, `dozen` 12; text as a
-  standalone case-insensitive token), else `value-not-in-question`; and every **digit** numeral in
-  the question must equal an extracted value or a numeral of the template's literal text, else
-  `unexplained-number` (the question carries a quantity the cached reasoning ignores). Number
-  words in the question are counted and reported, never refused.
+- [ ] **D3** T's values pass B4's contract check (integer = a JSON number with no fractional
+  part within ±2^53; number, money, percent = a finite number; text = a non-blank string ≤ 256
+  bytes without `{{`; boolean; shapes and sizes per B1; bounds inclusive per leaf) and the
+  entry's listed conditions; failures are `value-type`, `value-range` and `condition`. An entry
+  with `other_conditions` serves only `witnessed` tuples (D6); an extrapolated tuple falls back
+  with `unchecked-condition`, since a condition the host cannot check could be broken (Codex:
+  a root that rounds 40 × 0.33 passes every later check). T is never re-asked.
+- [ ] **D4** Value accounting by **occurrence**: the numerals of the question (digits by D37's
+  value-equal numeral match, so `0.50`, `$2.50`, `25%`, `1,000`; and standalone words of a fixed
+  table: `half` 0.5, `twice`/`double` 2, `one`…`twenty`, `dozen` 12) and the numerals of the
+  rendering (D5: the template's literal numerals plus every numeric leaf of every slot
+  occurrence) must be **equal as multisets of values**. A question numeral with no partner is
+  `unexplained-number` (the question carries a quantity the cached reasoning ignores, even one
+  equal to a value already used, e.g. "gives away 24"); a rendering numeral with no partner is
+  `value-not-in-question` (T supplied a value the question does not hold). Text leaves must occur
+  in the question as standalone case-insensitive tokens, also `value-not-in-question`; booleans
+  are exempt. An idiom such as "one day" can cause a false miss; that errs towards S and is
+  logged (spec review M3).
 - [ ] **D5** Render: the template with each slot replaced by its value (numbers in shortest JSON
-  form, text raw, lists joined with `, `). The **fast accept** holds when the rendering equals the
+  form, text raw, booleans `true`/`false`, lists and table rows joined with `, `, a record as its
+  values in order), stopped as soon as it passes `max_query_bytes` (`render-too-large` → S; a
+  slot may repeat, so the rendering is not bounded by the template's size). The **fast accept** holds when the rendering equals the
   question after trimming and collapsing whitespace runs to one space; nothing else is normalised.
 - [ ] **D6** Coverage: `witnessed` when the value tuple equals one of the entry's tested tuples
   (numbers by value), else `extrapolated`. It is reported and logged, never a miss by itself.
@@ -151,21 +213,28 @@ go on E1, E2 and the file list (tracing, D66, merges first).
   the calibration); opening loads the cache (C2), and refuses before any call a T model that
   differs from the manifest's `target` (Stage 2 validated extraction with that T) and a
   calibration whose profile is not the embedder's. A different S model is allowed and reported.
-  Opening sends nothing.
+  A live session refuses a guard run cap (`ARC_BUDGET_USD`) below `MAX_SERVE_COST`, and refuses
+  to record exchanges (`ARC_RECORD` set): recording would keep raw questions outside the log's
+  retention (F2); recording serve fixtures is the next slice's, with its own rule. Opening sends
+  nothing.
 - [ ] **E2** One serve, in this order, cheapest first, each failure → S with its reason code:
   question checks (non-blank, ≤ `max_query_bytes`, else an input error, nothing sent); IS1 (D2);
-  IS2: T extracts with the matched entry's parameter specs at **round 0** with no re-ask, so the
-  request is byte-identical to Stage 2's round 0 for the same query (`extraction-invalid` for an
-  invalid reply, `extraction-error` for truncation, refusal or a schema failure); D3; D4; IS3:
+  IS2: T extracts with the matched entry's parameter specs at **round 0** with no re-ask, so,
+  under the build's T role config, the request is byte-identical to Stage 2's round 0 for the
+  same query (`extraction-invalid` for an invalid reply, `extraction-error` for a recorded
+  truncation, refusal or schema failure); D3; D5's size limit; D4; IS3:
   the entry's root (the exact signed component, by digest) runs in a fresh Context with the
   loaded library's registry and D29/D31 limits (`run-failed` for a guest error or a failed
   Phase 5 check, `cache-fault` for a host fault or trap); the output check (F below,
   `answer-missing`, `answer-kind`); then D5's fast accept, else the equivalence call (`not-equivalent`,
-  `equivalence-uncertain`); then a hit.
+  `equivalence-uncertain`); then a hit. **Not fallbacks:** a transport or API error, a replay
+  miss, or a guard refusal of T or S is an error (exit 1), so a missing T fixture can never be
+  hidden by a present S fixture, and a broken network does not silently become an S call.
 - [ ] **E3** Output check before serving: every planned output stored and a depth-0 narration line
-  (Phase 5's checks), the answer output present, its value of the recorded answer kind (numbers
-  finite), its JSON ≤ 1 KiB. The answer kind is the backstop for cross-parameter conditions left
-  in free text: 40 apples × 0.33 gives 13.2, not an integer → S.
+  (Phase 5's checks), the answer output present, its value within the entry's answer contract
+  (B1: kind and bounds; numbers finite), its JSON ≤ 1 KiB; else `answer-missing` or
+  `answer-kind`. The answer contract comes from B, not from the seed's value, so a seed answer
+  that happens to be whole does not refuse a fractional answer the class allows.
 - [ ] **E4** Equivalence call (T, structured, untrusted-data section `{question, rendered}`): the
   prompt asks whether both ask for the same unknown with the same quantities in the same
   relations, so the same steps solve both. Only `{"same_question": true, "differences": []}`
@@ -180,9 +249,12 @@ go on E1, E2 and the file list (tracing, D66, merges first).
   raises it, as D53). Before any call the serve computes S's worst case for this question with
   the guard's price table and keeps it aside; if it exceeds the cap the serve is refused before
   any call (`CapTooSmall`). T's calls, the equivalence call and the dispatched root's model
-  primitives (enabled only when the manifest says the cache was built with them) share the rest;
-  a refusal there → `cache-cap` → S, which can still be paid. Every call also goes through the M2
-  guard (run cap, monthly ledger).
+  primitives (enabled only when the manifest says the cache was built with them; they run on
+  the serve's client with `LlmPrimitivesConfig::default()`, i.e. T's role as at build) share the rest;
+  a refusal there → `cache-cap` → S, which can still be paid within the per-serve cap. Every call
+  also goes through the M2 guard (run cap, monthly ledger); S's share is not reserved in the
+  guard ahead of time, so if the guard refuses S (the run cap or the month is spent) the serve is
+  an error (`budget`, exit 1, reported as such), never a cache answer.
 - [ ] **E7** Returned on a hit: the entry (root description, template), the extracted values, all
   named results (IS4), the answer (output, value), the narration trace, IS1's numbers, coverage
   and cost.
@@ -193,19 +265,26 @@ go on E1, E2 and the file list (tracing, D66, merges first).
   override; tests pass a directory): UTC time in seconds, outcome, reason code, question byte
   length, a **keyed** question digest (HMAC-SHA256 under a key derived from the store key, so it
   cannot be confirmed offline like D63's record names), the embedder profile, the calibration
-  values, every key's entry index, key kind and score (at most 64, then a count), the top two
+  values, every key's score as a compact array in registration order (so every match score is
+  kept while the cache has at most 4,096 keys; above that, the top 64 and a `truncated` flag,
+  unreachable before M6's master cache), the top two
   distinct entries and their margin, the matched entry's root and template (cache text), per value
   its kind and whether it passed D3 and D4 (not the value), the unexplained-number and number-word
   counts, fast accept used, equivalence verdict, coverage, answer-kind result, T/S model ids,
-  per-role cost, and per-step milliseconds.
+  per-role cost, and per-step milliseconds. Fields that need what was not obtained (the digest
+  before the store key was read, IS1 numbers before IS1 ran) are absent, never substituted.
 - [ ] **F2** Raw text (the question, the values, the equivalence differences, S's answer line) is
-  written only when the caller enables it (`arc serve --log-raw-question`).
+  written only when the caller enables it (`arc serve --log-raw-question`). Every record, raw
+  or not, passes `arc-llm`'s secret scan before it is written; a hit drops the record's raw
+  fields and says so (a pasted key in a question is never persisted; spec review).
 - [ ] **F3** Retention: the live file is capped at 1 MiB; reaching the cap rotates it to
   `serve.1.jsonl` (replacing the old one), so the log holds at most 2 MiB; one record is at most
-  16 KiB (cut and marked). The directory is `0700`, files `0600`, opened without following links,
+  64 KiB (cut and marked). The directory is `0700`, files `0600`, opened without following links,
   checked for owner and mode as D45; concurrent writers do not interleave or lose rotations.
 - [ ] **F4** A log failure is reported on stderr and changes neither the answer nor the exit code;
-  the log is outside every store, so serving never writes a cache.
+  the log is outside every store, so serving never writes a cache: a store path equal to or
+  inside the serve-log directory is refused by `arc build` and `arc serve` (symlinks of the
+  existing parts resolved, as D53 d).
 
 ### 08a: clap (D53 amended)
 - [ ] **A1** `arc`'s parser is clap (minimal features); lexopt is gone from the workspace.
@@ -217,38 +296,44 @@ go on E1, E2 and the file list (tracing, D66, merges first).
 ### 08g: the CLI (D67 f)
 - [ ] **G1** `arc serve --question FILE --store DIR --calibration FILE [--replay DIR]
   [--embedder gemma|recorded] [--embedding-dim N] [--log-raw-question]`: files read as D53 a
-  (question capped at `max_query_bytes`); embedder set up as D63; live = `live_from_env` behind
+  (question capped at `max_query_bytes`, calibration at 64 KiB); on a live serve the
+  calibration file must be owned by the user and not group or world writable (its values decide
+  which questions reach paid calls); embedder set up as D63; live = `live_from_env` behind
   `ARC_LIVE=1`, key and `ARC_BUDGET_USD`; replay = the replay client (free, a miss is an error).
   Order: parse, environment, inputs, embedder, client (live gate), store key, open, serve; every
   refusal before the client sends nothing.
 - [ ] **G2** Output: first stdout line `outcome hit` or `outcome fallback reason=<code>`, then
-  labelled lines (entry, scores, values, answer, coverage, narration capped at 64 lines / 16 KiB,
-  cost); every untrusted string escaped (`display_safe`). Exit 0 when an answer was served (hit or
+  labelled lines (entry, scores, values, answer, coverage, the named results (at most 64, each
+  cut at 1 KiB), narration capped at 64 lines / 16 KiB, cost); every untrusted string escaped (`display_safe`). Exit 0 when an answer was served (hit or
   fallback), 1 for a setup, load or S error, 2 usage, 130 interrupted (D53 signals).
 - [ ] **G3** `arc build --source-model ID` records S's model in the manifest (C1); without it,
   `unknown`.
 - [ ] **G4** `e2e_serve_cli` on committed replay fixtures (scripted T and S replies, recorded real
-  vectors) shows a hit with the right answer for a reworded and a new-numbers variant, and a
-  fallback for an unrelated question and both near-miss kinds.
+  vectors) shows a hit with the right answer for a reworded, a new-numbers and a combined
+  variant, and a fallback for an unrelated question and both near-miss kinds.
 
 ## Bounds
 - Embedding the question: bounded by `max_query_bytes` and D59's `max_tokens`; tested by E2's input
   check test.
 - IS1 scoring of every key (no top-k): linear in keys, bounded by the manifest cap (D45 h, at most
-  about 86k keys); logged keys capped at 64 (F1 test).
+  about 86k keys); the log keeps every score up to 4,096 keys (F1 test).
 - Value accounting and render: linear in question and template bytes (both capped); no regex
   backtracking.
 - The guest run: D29 fuel, guest time, memory and D51 import budgets, unchanged.
 - Money: the per-serve cap (E6) and the M2 guard; S's share reserved first (test: a cache path
   that exhausts its share still reaches S).
-- The log: 2 MiB total, 16 KiB per record (F3 test).
+- The log: 2 MiB total, 64 KiB per record (F3 test).
+- The rendering: `max_query_bytes`, checked while it grows (D5 test with a repeated list slot).
+- The calibration file: 64 KiB before parsing (G1 test).
 - S's reply: 64 KiB of visible text; T's replies: `max_reply_bytes`.
 
 ## Validation rules for model output
-- **Phase 3 (B), new fields:** B2's rules; re-asked within `max_format_retries`, then the attempt
-  fails as today.
+- **Phase 3 (B), new fields:** B1's closed names (checked by the host, not by schema `enum`) and
+  B2's rules; re-asked within `max_format_retries`, then the attempt fails as today.
+- **T extraction at build (Stage 2):** B4's contract check after D61's checks; a failure fails the
+  round (no re-ask beyond today's).
 - **T extraction at serve:** D61 e/f (schema, positional count, record names) with **no re-ask**;
-  any failure → S. Then D3 and D4 on the values, never re-asked.
+  a recorded invalid, truncated or refused reply → S; a transport error or replay miss → error. Then D3 and D4 on the values, never re-asked.
 - **T equivalence:** strict schema `{"same_question": boolean, "differences": [string]}`, at most 8
   differences of at most 256 bytes each, the reply ≤ 4 KiB, `end_turn` required; anything else →
   `equivalence-uncertain`.
@@ -264,32 +349,53 @@ go on E1, E2 and the file list (tracing, D66, merges first).
 All free: scripted `FakeTransport` replies (T, S, B, J), a test embedder that maps exact texts to
 chosen unit vectors (exact IS1 scores) in `arc-serve`, recorded real vectors in the CLI e2e.
 Each serve test asserts the outcome, the reason code, the calls per role and the log record.
-- 08b: `phases::tests` B2 refusals one by one; a seed value outside its own bounds is re-asked;
-  `root::tests` answer selection (single output, golden match, none), tested tuples deduplicated
-  and capped; `From<&Parameter>` used by Stage 2 (T's request bytes unchanged).
-- 08c: `store::tests` v3 round trip byte-identical; v2 refused; profile and dimension mismatch
-  refused before any compile; each C2 entry refusal; `source: unknown` without a declaration.
+- 08b: `phases::tests` B1/B2 refusals one by one, through the real structured-reply path
+  (`phase3_accepts_integer_kind_and_rejects_unknown_kind`); a table parameter keeps a contract
+  (`phase3_table_parameter_survives_typed_contract`); a seed value outside its own bounds and a
+  condition the seed breaks are re-asked; an answer contract Phase 1's output breaks; Stage 2
+  fails a round whose T value breaks the contract; `From<&Parameter>` used by Stage 2 (T's
+  request bytes unchanged).
+- 08c: `root::tests` answer output (single output; several → none, even when one matches the
+  golden label: `incidental_golden_match_does_not_select_item_count`) and tested tuples
+  deduplicated and capped; `store::tests` v3 round trip byte-identical; v2 refused; profile and dimension mismatch
+  refused before any compile; each C2 entry refusal; `source: unknown` without a declaration; a
+  declared S id outside the pattern and a synthetic key in provenance refused before writing
+  (`configured_test_key_absent_from_manifest`).
 - 08d: IS1 as a pure function (one entry: margin not applicable; runner-up within margin; distinct
   tie; two keys of one entry never a runner-up; boundary per D49); D3 cases (`-3` for min 0,
-  `"twenty"` for an integer, 2.5 for an integer); D4 cases (`$2.50`, `25%`, `1,000`, `half`, a
-  hallucinated value, an extra quantity); D5 (seed question accepted, reworded not); D6; D7's
-  `compile_fail`.
+  `"twenty"` for an integer, 2.5 for an integer, 2^53 + 1, a broken `integral_product`, an
+  extrapolated tuple on an `other_conditions` entry); D4 cases (`$2.50`, `25%`, `1,000`, `half`,
+  a hallucinated value, an extra quantity, an extra quantity equal to a used value:
+  `extra_quantity_equal_to_existing_slot_falls_back`); D5 (seed question accepted, reworded not;
+  booleans; `repeated_list_slot_stops_at_render_byte_cap`); D6; D7's `compile_fail`; the
+  calibration file's refusals and its size cap.
 - 08e: (1) reworded hit: answer right, 2 T calls, 0 S; (2) the seed question: fast accept, 1 T
   call, its request bytes equal Stage 2 round 0's; (3) unrelated: 0 T, 1 S, `below-threshold`;
-  (4) extra-quantity near miss with T scripted to say "same": `unexplained-number`, no
-  equivalence call (the CPU layer stands alone); (5) different-unknown near miss: `not-equivalent`;
+  (4) extra-quantity near misses, in digits and in a number word, with T scripted to say
+  "same": `unexplained-number`, no equivalence call (the CPU layer stands alone); (5) different-unknown near miss: `not-equivalent`;
   `true` with differences: `equivalence-uncertain`; (6) bad values: `value-range`, `value-type`,
-  `value-not-in-question`, no re-ask; (7) 40 × 0.33: `answer-kind`; (8) guest error `run-failed`,
-  trap `cache-fault`; (9) T failures → S; (10) primitives exhaust the cache share → `cache-cap`, S
-  still paid; S's worst case above the cap → refused, no call; (11) S truncated, refused, empty,
-  oversized → error; (12) T model mismatch refused at open, no call; (13) a root that returns the
+  `value-not-in-question`, no re-ask; (7) 40 × 0.33: `condition` before dispatch, even with a
+  root that rounds (`fractional_apple_count_falls_back_even_if_guest_rounds`); an answer outside
+  the answer contract: `answer-kind`; a whole seed answer does not refuse a fractional answer
+  the contract allows (`integral_seed_price_allows_fractional_variant`); (8) guest error `run-failed`,
+  trap `cache-fault`; (9) recorded T failures → S; a missing T fixture with a present S fixture
+  → error, exit 1 (`missing_t_fixture_with_present_s_fixture_exits_one`); (10) primitives
+  exhaust the cache share → `cache-cap`, S still paid; S's worst case above the cap → refused,
+  no call; the guard's run headroom equal to S's estimate with T already settled → `budget`
+  error, nothing served (`fallback_with_run_headroom_equal_to_source_estimate`); (11) S
+  truncated, refused, empty, oversized → error; (12) T model mismatch refused at open, no call; a
+  live session with `ARC_RECORD` set or a run cap below the serve cap refused at open; (13) a root that returns the
   seed answer for every input is **served** on a new-numbers variant when its answer has the
   recorded kind: no check at serve recomputes the answer, and Stage 2 only ever ran the seed
   question. The test pins this behaviour and D67 records it as a residual (out of scope below).
-- 08f: rotation at the cap; modes; a symlinked log refused; raw text only with the setting; the
-  digest differs per store key; concurrent appends from two processes stay whole lines.
+- 08f: rotation at the cap; modes; a symlinked log refused; raw text only with the setting; a
+  synthetic key in a question never reaches the log, raw or not; the digest differs per store
+  key and is absent when the key was not read; all 66 scores of a 33-entry cache kept; concurrent
+  appends from two processes stay whole lines; a store inside the log directory refused
+  (`serve_log_directory_cannot_be_used_as_store`).
 - 08a: every existing `args.rs` test unchanged on clap; a clap error never printed raw.
-- 08g: `e2e_serve_cli` (G4) and the usage errors (missing `--calibration`, exit 2).
+- 08g: `e2e_serve_cli` (G4) and the usage errors (missing `--calibration`, exit 2); a live serve
+  with a group-writable calibration refused before the client.
 
 ## Platform-specific tests
 - 08f log file checks (`O_NOFOLLOW`, owner, mode, locking): Linux and macOS; evidence: the
@@ -300,7 +406,8 @@ Each serve test asserts the outcome, the reason code, the calls per role and the
   paid recording is the user's go).
 - Per-entry thresholds, master-cache merge, G variants widening the tested region (M6).
 - Serving another user's cache (D45 B), a resident service, learning from misses (M7).
-- An independent value check of the answer at serve (only J or S could give one); residual in (13).
+- An independent value check of the answer at serve (only J or S could give one); residual in (13),
+  escalated as E4.
 - Cache retirement (`arc cache rm`, M6).
 
 ## Alternatives considered
@@ -333,6 +440,36 @@ digest; the "guest returns the seed answer" test. **Rejected:**
   repeats during calibration).
 - A separate exit code for a fallback: S's answer is a successful serve.
 - A `--max-serve-cost` flag (Codex): D53's rule is that no flag changes a cap.
+- The answer output chosen by matching the golden label (Claude draft): a coincidental match
+  picks the wrong output (Codex spec review); with several outputs the entry falls back.
+- The answer kind taken from the seed's Stage 1 value (Claude draft): a whole seed answer would
+  refuse every fractional answer the class allows (Codex spec review); B states it (B1).
+- Reserving S's share in the M2 guard before T: the guard has no hold-for-later reservation;
+  a guard refusal of S is an error instead (E6).
 
 ## Spec review
-(filled in after `reviewer-spec` and `scripts/codex-review spec` on the committed spec)
+Both on the spec at `33f766e98af9b7e07366e748c7e8a56d08e7909e`; every finding was triaged and
+the text above amended in one pass (no second round, per the cycle).
+- **`reviewer-spec`** (https://github.com/ofeksp/reasoning-cache/pull/181#issuecomment-7164737744):
+  0 blockers, 4 majors, 8 minors. M1 (08b not mergeable alone: record fields before the format)
+  → the record moved to 08c with the v3 bump. M2 (one-entry margin silently amended) → E3. M3
+  (same-numbers relation change rests on one Haiku verdict) → E2's residual stated; number words
+  now counted in D4. M4 (answer value never verified) → E4. Minors: booleans (D4, D5), ±2^53 in
+  D3, named results capped in G2, "entry" defined, the answer kind now from B (E3), primitives'
+  model named (E6), fallback chains in provenance (C1), the Q6 gap stated (B5); size notes taken
+  (08c ~450 because the version bump is one change).
+- **Codex `spec`** (https://github.com/ofeksp/reasoning-cache/pull/181#issuecomment-7164892459): 8 blockers, 10 majors, 2 minors, all *walked*; all confirmed against the
+  code or the text except where noted. B1 Q6 re-record is the user's (D65), cap stated → E1, B5.
+  B2 the reply checker refuses `enum` (confirmed, `reply.rs:214`) → B1 names checked by the host.
+  B3 test 13 serves a wrong answer → kept as the user's call, E4, with a new option (d). B4 a
+  rounding root passes the answer kind → closed conditions checked before dispatch and
+  `other_conditions` entries serve witnessed tuples only (D3). B5 an extra quantity reusing a
+  numeral → occurrence (multiset) accounting (D4). B6 coincidental golden match → single-output
+  answer only (C0). B7 secrets in provenance and the raw log → id pattern and secret scan (C1,
+  F2). B8 `ARC_RECORD` on a live serve → refused (E1). M1 tables and records → `shape` (B1). M2
+  one contract check everywhere, ±2^53 → B4, D3. M3 answer kind from the seed → answer contract
+  from B (B1, E3). M4 guard headroom for S → `budget` error (E6). M5 repeated slots blow up the
+  render → render cap (D5). M6 calibration trust and size → 64 KiB, owner and mode on live (G1).
+  M7 byte identity only under equal T config → stated (E2). M8 replay miss hidden by S → errors
+  are not fallbacks (E2). M9 every score kept → compact array (F1). M10 log dir as a store →
+  refused (F4). Minors: absent fields before the key (F1), booleans (D4, D5).
