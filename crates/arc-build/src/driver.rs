@@ -73,9 +73,7 @@ use crate::root::{
 use crate::store::{
     self, CacheStore, Dir, FileProblem, MANIFEST_FILE, StoreError, StoreKey, io_at,
 };
-use crate::summary::{
-    BuildSummary, EarlyStop, FunctionOutcome, Recorder, RootResult, SummaryHandle,
-};
+use crate::summary::{BuildSummary, FunctionOutcome, Recorder, RootResult, SummaryHandle};
 use crate::{BuilderConfig, ConfigError};
 
 /// The lock file in the store directory (D46 d): empty, never listed in or read by a manifest.
@@ -302,11 +300,6 @@ pub enum BuildError {
     /// is sent after it. Never retried, never feedback.
     #[error("build: {0}")]
     Cap(CapExceeded),
-    /// The stop rule's failing-share arm ended the build early (D66 A6): an attempt's functions
-    /// failing after N tries went above the limit of its planned functions. Nothing more was
-    /// sent or built, no further attempt started and nothing was saved.
-    #[error("build: {0}")]
-    StopRule(Box<EarlyStop>),
 }
 
 /// A failed build: the error, the attempts started, what the build spent (and still had
@@ -752,8 +745,8 @@ fn prepare(env: &BuildEnv, recorder: Arc<Recorder>) -> Result<Prepared, BuildErr
 }
 
 /// The attempts (D46 c, D52 h): the whole pipeline until the root passes, an error other than
-/// a `RootFailure` or an `Exhausted` function, `build_attempts` of those, or the stop rule's
-/// early stop (D66 A6). Each attempt has its span (field `attempt`, 1-based).
+/// a `RootFailure` or an `Exhausted` function, or `build_attempts` of those. Each attempt has its
+/// span (field `attempt`, 1-based).
 async fn run(
     texts: RootTexts<'_>,
     env: &BuildEnv,
@@ -777,8 +770,7 @@ async fn run(
 }
 
 /// One attempt: Phases 1–4, Phase 5 for every planned function (each in its span, fields
-/// `attempt` and `function`), root validation. `Ok(None)` starts the next attempt. After each
-/// function the stop rule's failing share is checked first (D66 A6), before D52 h's retry.
+/// `attempt` and `function`), root validation. `Ok(None)` starts the next attempt.
 async fn run_attempt(
     texts: RootTexts<'_>,
     env: &BuildEnv,
@@ -788,7 +780,6 @@ async fn run_attempt(
 ) -> Result<Option<(FunctionLibrary, EntryPoints)>, BuildError> {
     let analysis =
         (builder.analyze(texts.query, texts.transcript, &[]).await).map_err(phase_error)?;
-    p.recorder.planned(analysis.plan.order.len());
     let mut library = FunctionLibrary::new(Arc::clone(&env.embedder), &env.host).map_err(|e| {
         BuildError::InvalidInput {
             problems: vec![e.to_string()],
@@ -803,16 +794,6 @@ async fn run_attempt(
         let implemented = builder.implement(&analysis, transcript, id, host, judge, &mut library);
         let implemented = implemented.instrument(span).await;
         p.recorder.function_ended(FunctionOutcome::of(&implemented));
-        if let Some(stop) = p.recorder.early_stop() {
-            let (failing, planned) = (stop.failing, stop.planned);
-            tracing::warn!(
-                attempt,
-                failing,
-                planned,
-                "early stop: the stop rule ended the build"
-            );
-            return Err(BuildError::StopRule(Box::new(stop)));
-        }
         match implemented {
             Ok(_) => {}
             // B failed on feedback it was given: a fresh plan may decompose differently.

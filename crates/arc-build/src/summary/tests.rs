@@ -22,16 +22,6 @@ fn record(attempt: u8, outcome: FunctionOutcome, tries: usize) -> FunctionRecord
     }
 }
 
-fn attempt(attempt: u8, planned: usize) -> AttemptSummary {
-    AttemptSummary {
-        attempt,
-        wall: Duration::ZERO,
-        planned: Some(planned),
-        phases: PhaseTimes::default(),
-        root: None,
-    }
-}
-
 fn accepted(tries: &[usize]) -> Vec<FunctionRecord> {
     tries.iter().map(|&t| record(1, Accepted, t)).collect()
 }
@@ -80,68 +70,66 @@ fn the_median_of_odd_and_even_counts() {
 
 #[test]
 fn the_median_arm_is_strictly_above_its_limit() {
-    let a = [attempt(1, 4)];
-    // 3 and 4: median 3.5 > 3.
-    let v = verdict(&median_only(3), &accepted(&[3, 4]), &a);
-    assert_eq!(
-        v,
+    let median = |halves| {
         stop(vec![StopReason::MedianTries {
-            median: MedianTries { halves: 7 }
+            median: MedianTries { halves },
         }])
-    );
+    };
+    // 3 and 4: median 3.5 > 3.
+    let v = verdict(&median_only(3), &accepted(&[3, 4]));
+    assert_eq!(v, median(7));
     assert!(v.to_string().contains("median tries 3.5"), "{v}");
     // Exactly 3: continue.
-    assert_eq!(verdict(&median_only(3), &accepted(&[3, 3]), &a), CONTINUE);
-    assert_eq!(
-        verdict(&median_only(3), &accepted(&[1, 3, 5]), &a),
-        CONTINUE
-    );
+    assert_eq!(verdict(&median_only(3), &accepted(&[3, 3])), CONTINUE);
+    assert_eq!(verdict(&median_only(3), &accepted(&[1, 3, 5])), CONTINUE);
     // Odd count, 4 > 3.
-    let v = verdict(&median_only(3), &accepted(&[1, 4, 9]), &a);
-    assert_eq!(
-        v,
-        stop(vec![StopReason::MedianTries {
-            median: MedianTries { halves: 8 }
-        }])
-    );
-    // Interrupted records are not samples: (1, 1) and a 9-try interrupted one.
+    assert_eq!(verdict(&median_only(3), &accepted(&[1, 4, 9])), median(8));
+    // Interrupted records are not samples: (1, 1) and two 9-try interrupted ones.
     let mut f = accepted(&[1, 1]);
     f.push(record(1, Interrupted, 9));
-    f.push(record(1, Interrupted, 9));
-    assert_eq!(verdict(&median_only(1), &f, &a), CONTINUE);
-    // Failed records are samples.
+    f.push(record(2, Interrupted, 9));
+    assert_eq!(verdict(&median_only(1), &f), CONTINUE);
+    // Failed records are samples, from every attempt.
     let mut f = accepted(&[1]);
     f.push(record(1, Failed, 5));
-    f.push(record(1, Failed, 5));
-    let v = verdict(&median_only(3), &f, &[attempt(1, 100)]);
-    assert_eq!(
-        v,
-        stop(vec![StopReason::MedianTries {
-            median: MedianTries { halves: 10 }
-        }])
-    );
+    f.push(record(2, Failed, 5));
+    assert_eq!(verdict(&median_only(3), &f), median(10));
 }
 
+/// The share arm: failing over counted functions of all attempts, strictly above the limit.
 #[test]
-fn the_share_arm_counts_planned_functions_and_is_strict() {
+fn the_share_arm_counts_all_attempts_and_is_strict() {
     let rule = StopRule {
         median_tries_limit: 100,
         ..StopRule::default()
     };
-    // 3 failing of 10 planned (7 not started): exactly 30%, continue.
-    let f: Vec<FunctionRecord> = (0..3).map(|_| record(1, Failed, 5)).collect();
-    assert_eq!(verdict(&rule, &f, &[attempt(1, 10)]), CONTINUE);
+    let share = |failing, counted| stop(vec![StopReason::FailingShare { failing, counted }]);
+    // 3 failing of 10 counted, over two attempts: exactly 30%, continue.
+    let mut f: Vec<FunctionRecord> = (0..3).map(|_| record(1, Failed, 5)).collect();
+    f.extend((0..7).map(|_| record(2, Accepted, 1)));
+    assert_eq!(verdict(&rule, &f), CONTINUE);
     // 3 of 9: 33% > 30%, stop.
-    assert_eq!(
-        verdict(&rule, &f, &[attempt(1, 9)]),
-        stop(vec![StopReason::FailingShare {
-            attempt: 1,
-            failing: 3,
-            planned: 9
-        }])
-    );
+    f.pop();
+    let v = verdict(&rule, &f);
+    assert_eq!(v, share(3, 9));
+    assert!(v.to_string().contains("3 of 9 function(s) failing"), "{v}");
+    // Interrupted records are neither failing nor in the denominator.
+    f.extend((0..5).map(|_| record(2, Interrupted, 9)));
+    assert_eq!(verdict(&rule, &f), share(3, 9));
+    // One exhausted function of six (attempt 1: two accepted, one failed; attempt 2: three
+    // accepted): 1/6, continue.
+    let mut f = vec![
+        record(1, Accepted, 1),
+        record(1, Accepted, 1),
+        record(1, Failed, 1),
+    ];
+    f.extend((0..3).map(|_| record(2, Accepted, 1)));
+    assert_eq!(verdict(&rule, &f), CONTINUE);
+    // A later attempt's failing function counts as much as the first's.
+    let f = vec![record(1, Accepted, 1), record(2, Failed, 1)];
+    assert_eq!(verdict(&rule, &f), share(1, 2));
     assert!(rule.share_over(31, 100) && !rule.share_over(30, 100));
-    assert!(!rule.share_over(0, 0));
+    assert!(!rule.share_over(0, 0) && !rule.share_over(1, 0));
 }
 
 #[test]
@@ -151,25 +139,23 @@ fn failing_is_failed_or_accepted_above_n() {
         failing_tries: 5,
         failing_share_percent: 30,
     };
-    let a = [attempt(1, 3)];
-    // Accepted at try 6 with N = 5 is failing (1 of 3 > 30%); at try 5 it is not.
-    let one = |outcome, tries| verdict(&rule, &[record(1, outcome, tries)], &a);
+    // One failing of three counted: 33% > 30%.
+    let one = |outcome, tries| {
+        let mut f = accepted(&[1, 1]);
+        f.push(record(1, outcome, tries));
+        verdict(&rule, &f)
+    };
     let tripped = stop(vec![StopReason::FailingShare {
-        attempt: 1,
         failing: 1,
-        planned: 3,
+        counted: 3,
     }]);
+    // Accepted at try 6 with N = 5 is failing; at try 5 it is not.
     assert_eq!(one(Accepted, 6), tripped);
     assert_eq!(one(Accepted, 5), CONTINUE);
     // Failed (exhausted or refused) at any try count is failing.
     assert_eq!(one(Failed, 1), tripped);
     // Interrupted is excluded, whatever its tries.
-    assert_eq!(
-        one(Interrupted, 9),
-        StopVerdict::Continue {
-            nothing_to_judge: true
-        }
-    );
+    assert_eq!(one(Interrupted, 9), CONTINUE);
     let r = record(1, Failed, 2);
     assert!(r.counted() && r.failing(5));
     let r = record(1, Interrupted, 9);
@@ -178,7 +164,7 @@ fn failing_is_failed_or_accepted_above_n() {
 
 #[test]
 fn nothing_counted_is_continue_with_a_note() {
-    let v = verdict(&StopRule::default(), &[], &[attempt(1, 3)]);
+    let v = verdict(&StopRule::default(), &[record(1, Interrupted, 2)]);
     assert_eq!(
         v,
         StopVerdict::Continue {
@@ -192,33 +178,25 @@ fn nothing_counted_is_continue_with_a_note() {
 }
 
 #[test]
-fn both_reasons_and_every_attempt_are_reported() {
-    let rule = StopRule::default();
-    // Attempt 1: 2 failed of 3; attempt 2: 1 accepted at 4 tries of 2 planned. Tries 5, 5, 4:
-    // median 5 > 3.
+fn both_reasons_are_reported() {
+    // Tries 5, 5, 4: median 5 > 3; 2 failed of 3 > 30%.
     let f = vec![
         record(1, Failed, 5),
         record(1, Failed, 5),
         record(2, Accepted, 4),
     ];
-    let v = verdict(&rule, &f, &[attempt(1, 3), attempt(2, 2)]);
     assert_eq!(
-        v,
+        verdict(&StopRule::default(), &f),
         stop(vec![
             StopReason::MedianTries {
                 median: MedianTries { halves: 10 }
             },
             StopReason::FailingShare {
-                attempt: 1,
                 failing: 2,
-                planned: 3
+                counted: 3
             },
         ])
     );
-    // A share is per attempt: attempt 2's 0 of 2 does not trip.
-    let f = vec![record(1, Accepted, 1), record(2, Failed, 1)];
-    let v = verdict(&rule, &f, &[attempt(1, 1), attempt(2, 4)]);
-    assert_eq!(v, CONTINUE);
 }
 
 #[test]
@@ -233,7 +211,6 @@ fn the_recorder_keeps_open_records_as_interrupted() {
     budget.mark_reached();
     rec.attempt_started(1);
     drop(rec.phase(Phase::Isolation));
-    rec.planned(2);
     rec.function_started("first");
     rec.try_started();
     rec.try_ended(TryOutcome::Build);
@@ -255,9 +232,7 @@ fn the_recorder_keeps_open_records_as_interrupted() {
     let a = &s.attempts[0];
     assert!(a.phases.isolation.is_some());
     assert_eq!(a.phases.decomposition, None);
-    assert_eq!(a.planned, Some(2));
     assert_eq!(s.save, None);
-    assert_eq!(rec.early_stop(), None);
 }
 
 /// D66 "Function record": a function ended by a refused try (B's reply invalid, truncated or a

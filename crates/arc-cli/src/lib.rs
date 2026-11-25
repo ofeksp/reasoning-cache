@@ -41,8 +41,7 @@ pub(crate) fn note(text: &str) {
 /// Runs `arc` on `args` (without the program name) and the environment `env`, printing to
 /// stdout and stderr. Exit code 0 on success, 1 when a build or its setup failed (or an
 /// `ARC_*`/`ANTHROPIC_*` variable is not UTF-8, or `ARC_TRACE` is not a level), 2 on a usage
-/// error, 3 when the stop rule ended the build early or says stop for a saved cache (D66), 130
-/// after SIGINT/SIGTERM.
+/// error, 3 when the stop rule says stop for a saved cache (D66), 130 after SIGINT/SIGTERM.
 /// A native compile past the compile watchdog's limits does not return: `arc-host` ends the
 /// process with SIGKILL (D60 c).
 pub fn run(args: Vec<OsString>, env: &Env) -> ExitCode {

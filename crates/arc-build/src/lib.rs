@@ -92,7 +92,6 @@ pub use root::{
 };
 pub use store::{CacheStore, LoadEnv, LoadedCache, StoreError, StoreKey};
 pub use summary::{
-    AttemptSummary, BuildSummary, EarlyStop, FunctionOutcome, FunctionRecord, MedianTries,
-    PhaseTimes, RootResult, RootSummary, StopReason, StopRule, StopVerdict, SummaryHandle,
-    TryOutcome,
+    AttemptSummary, BuildSummary, FunctionOutcome, FunctionRecord, MedianTries, PhaseTimes,
+    RootResult, RootSummary, StopReason, StopRule, StopVerdict, SummaryHandle, TryOutcome,
 };

@@ -214,7 +214,7 @@ pub struct BuilderConfig {
     /// When live builds should stop (D66): the median tries limit, N of "failing after N
     /// tries" and the failing share limit. Defaults 3, 5 and 30%. The median limit and N are at
     /// least 1, the share at most 100; an N above `max_function_iterations` is allowed (then
-    /// only `failed` functions count as failing). The share arm also ends a build early (A6).
+    /// only `failed` functions count as failing). Both arms are judged at the end of the build.
     pub stop_rule: StopRule,
 }
 

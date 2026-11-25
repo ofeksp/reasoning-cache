@@ -826,20 +826,14 @@ fn every_embedder_setup_failure_says_nothing_was_sent() {
     }
 }
 
-/// D66 A8: the exit status, first match wins: an early stop is 3 even when the run could not
-/// be ended; any other failure is 1 whatever its verdict; a saved cache is 1 when ending the
-/// run or writing the outcome failed, 3 when its verdict is `stop`, else 0.
+/// D66 A8: a saved cache exits 1 when ending the run or writing the outcome failed (whatever
+/// its verdict), 3 when its verdict is `stop`, else 0.
 #[test]
 fn the_exit_status_follows_the_verdict_in_order() {
-    for after_ok in [true, false] {
-        for stop in [true, false] {
-            assert_eq!(exit_code(Ended::EarlyStop, after_ok, stop), STOPPED);
-            assert_eq!(exit_code(Ended::Failed, after_ok, stop), 1);
-        }
-        assert_eq!(exit_code(Ended::Saved, false, after_ok), 1);
-    }
-    assert_eq!(exit_code(Ended::Saved, true, true), STOPPED);
-    assert_eq!(exit_code(Ended::Saved, true, false), 0);
+    assert_eq!(exit_code(false, true), 1);
+    assert_eq!(exit_code(false, false), 1);
+    assert_eq!(exit_code(true, true), STOPPED);
+    assert_eq!(exit_code(true, false), 0);
     assert_eq!(STOPPED, 3);
 }
 
@@ -857,22 +851,19 @@ fn the_summary_is_printed_after_a_model_call_with_the_stop_advice() {
     assert!(!text.contains(STOP_ADVICE), "{text}");
     ran.verdict = arc_build::StopVerdict::Stop {
         reasons: vec![arc_build::StopReason::FailingShare {
-            attempt: 1,
             failing: 2,
-            planned: 3,
+            counted: 3,
         }],
     };
     let text = summary_text(&ran).unwrap();
-    assert!(
-        text.contains("stop (attempt 1: 2 of 3 planned function(s) failing)"),
-        "{text}"
-    );
+    assert!(text.contains("stop (2 of 3 function(s) failing)"), "{text}");
     assert!(text.ends_with(STOP_ADVICE), "{text}");
 }
 
-/// D66 A8 (reviewer-tests M1): an early stop exits 3 and prints no outcome.
+/// D66 A8: a build that fails exits 1 even when its verdict is `stop` (a refused function:
+/// 1 of 1 failing), and prints no outcome.
 #[tokio::test(flavor = "multi_thread")]
-async fn rt_execute_exits_3_on_an_early_stop() {
+async fn a_failed_build_exits_1_whatever_its_verdict() {
     let s = script(ROOT_LM_RS, None);
     let mut replies = s[..4].to_vec();
     replies.extend([
@@ -882,8 +873,7 @@ async fn rt_execute_exits_3_on_an_early_stop() {
     ]);
     let (_fake, out, result) = build_with(&build_args(false), &replies).await;
     let e = result.unwrap_err();
-    assert_eq!(e.code, 3, "{e}");
-    assert!(e.message.contains("stop rule ended the build early"), "{e}");
+    assert_eq!(e.code, 1, "{e}");
     assert!(out.is_empty(), "{out}");
 }
 

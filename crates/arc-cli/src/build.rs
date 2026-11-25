@@ -394,8 +394,8 @@ pub(crate) fn check_toolchain(function_build: &FunctionBuildConfig) -> Result<()
     })
 }
 
-/// Why `arc build` failed, and its exit code: 1 for a setup or build failure, 3 for the stop
-/// rule (D66), 130 after an interrupt.
+/// Why `arc build` failed, and its exit code: 1 for a setup or build failure, 3 for a saved cache
+/// whose stop-rule verdict is `stop` (D66), 130 after an interrupt.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RunError {
     pub(crate) message: String,
@@ -416,8 +416,7 @@ impl std::fmt::Display for RunError {
     }
 }
 
-/// The exit code when the stop rule ended the build early, or says `stop` for a saved cache
-/// (D66 A8).
+/// The exit code of a saved cache whose stop-rule verdict is `stop` (D66 A8).
 pub(crate) const STOPPED: u8 = 3;
 
 /// Printed after the summary when the stop rule says `stop` (D66 A8, `docs/PLAN.md` roadmap
@@ -425,28 +424,14 @@ pub(crate) const STOPPED: u8 = 3;
 pub(crate) const STOP_ADVICE: &str = "arc build: the stop rule says stop: run no further live \
     builds until B's Phase 5 prompt (or the agentic-B proposal) has been revisited";
 
-/// How a build that ran ended, for [`exit_code`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Ended {
-    /// The stop rule's early stop (D66 A6).
-    EarlyStop,
-    /// Any other failure.
-    Failed,
-    /// A saved cache.
-    Saved,
-}
-
-/// D66 A8's exit status of a build that ran (130 after a signal is the caller's, and wins),
-/// first match wins: 3 for an early stop; 1 for any other failure (whatever its verdict), and
-/// for a saved cache whose run could not be ended or whose outcome could not be written
-/// (`after_ok` false); 3 for a saved cache whose verdict is `stop`; else 0.
-pub(crate) fn exit_code(ended: Ended, after_ok: bool, stop: bool) -> u8 {
-    match ended {
-        Ended::EarlyStop => STOPPED,
-        Ended::Failed => 1,
-        Ended::Saved if !after_ok => 1,
-        Ended::Saved if stop => STOPPED,
-        Ended::Saved => 0,
+/// D66 A8's exit status of a saved cache (130 after a signal and 1 for a failed build, whatever
+/// its verdict, are the caller's): 1 when its run could not be ended or its outcome written
+/// (`after_ok` false), 3 when its verdict is `stop`, else 0.
+pub(crate) fn exit_code(after_ok: bool, stop: bool) -> u8 {
+    match (after_ok, stop) {
+        (false, _) => 1,
+        (true, true) => STOPPED,
+        (true, false) => 0,
     }
 }
 
@@ -812,7 +797,7 @@ pub(crate) async fn execute(
             };
             let after = finished.and(written);
             let stop = outcome.summary.verdict.is_stop();
-            let code = exit_code(Ended::Saved, after.is_ok(), stop);
+            let code = exit_code(after.is_ok(), stop);
             let message = match after {
                 Err(e) => unfinished(Ok(&outcome.store_dir), &e),
                 Ok(()) if code == 0 => return Ok(()),
@@ -824,18 +809,11 @@ pub(crate) async fn execute(
             Err(RunError { message, code })
         }
         Err(failure) => {
-            let ended = match failure.error {
-                BuildError::StopRule(_) => Ended::EarlyStop,
-                _ => Ended::Failed,
-            };
-            let stop = failure.summary.verdict.is_stop();
-            let code = exit_code(ended, finished.is_ok(), stop);
             let text = failure_text(&failure);
-            let message = match finished {
+            Err(RunError::from(match finished {
                 Ok(()) => text,
                 Err(e) => unfinished(Err(&text), &e),
-            };
-            Err(RunError { message, code })
+            }))
         }
     }
 }

@@ -203,8 +203,6 @@ pub struct AttemptSummary {
     pub attempt: u8,
     /// Its wall time.
     pub wall: Duration,
-    /// Functions in its Phase 4 plan (`plan.order`); `None` before Phase 4 passed.
-    pub planned: Option<usize>,
     /// Phases 1–4.
     pub phases: PhaseTimes,
     /// Root validation, if it started.
@@ -217,7 +215,6 @@ impl AttemptSummary {
         Self {
             attempt,
             wall: Duration::ZERO,
-            planned: None,
             phases: PhaseTimes::default(),
             root: None,
         }
@@ -240,8 +237,8 @@ pub struct StopRule {
     /// N of "failing after N tries". At least 1; above `max_function_iterations` only `failed`
     /// functions count as failing.
     pub failing_tries: u32,
-    /// `stop` when an attempt's failing functions over its planned ones is strictly above this
-    /// percentage (at most 100); also ends a build early (D66 A6).
+    /// `stop` when the counted functions failing after N tries, over all counted functions, is
+    /// strictly above this percentage (at most 100).
     pub failing_share_percent: u8,
 }
 
@@ -256,10 +253,10 @@ impl Default for StopRule {
 }
 
 impl StopRule {
-    /// Whether `failing` of `planned` functions is strictly above the share limit.
-    pub(crate) fn share_over(&self, failing: usize, planned: usize) -> bool {
-        let limit = u128::from(self.failing_share_percent) * planned as u128;
-        planned > 0 && (failing as u128) * 100 > limit
+    /// Whether `failing` of `counted` functions is strictly above the share limit.
+    pub(crate) fn share_over(&self, failing: usize, counted: usize) -> bool {
+        let limit = u128::from(self.failing_share_percent) * counted as u128;
+        counted > 0 && (failing as u128) * 100 > limit
     }
 }
 
@@ -316,14 +313,12 @@ pub enum StopReason {
         /// The median.
         median: MedianTries,
     },
-    /// One attempt's failing share is above the limit.
+    /// The failing share is above the limit.
     FailingShare {
-        /// The 1-based attempt.
-        attempt: u8,
-        /// Its functions failing after N tries.
+        /// Counted functions of all attempts failing after N tries.
         failing: usize,
-        /// Its planned functions.
-        planned: usize,
+        /// Counted functions of all attempts.
+        counted: usize,
     },
 }
 
@@ -338,7 +333,7 @@ pub enum StopVerdict {
     },
     /// Stop live builds and revisit B's prompt: every tripped reason.
     Stop {
-        /// The tripped reasons (median first, then attempts in order).
+        /// The tripped reasons (median first).
         reasons: Vec<StopReason>,
     },
 }
@@ -350,28 +345,11 @@ impl StopVerdict {
     }
 }
 
-/// `attempt`'s functions failing after N tries and its planned count, if it has a plan.
-fn share(
-    rule: &StopRule,
-    functions: &[FunctionRecord],
-    a: &AttemptSummary,
-) -> Option<(usize, usize)> {
-    let failing = (functions.iter())
-        .filter(|f| f.attempt == a.attempt && f.failing(rule.failing_tries))
-        .count();
-    Some((failing, a.planned?))
-}
-
-/// The verdict of `rule` over `functions` and `attempts` (D66 A5).
-pub(crate) fn verdict(
-    rule: &StopRule,
-    functions: &[FunctionRecord],
-    attempts: &[AttemptSummary],
-) -> StopVerdict {
-    let tries: Vec<u32> = (functions.iter())
-        .filter(|f| f.counted())
-        .map(FunctionRecord::try_count)
-        .collect();
+/// The verdict of `rule` over `functions`, the records of all attempts, at the end of the
+/// build (D66 A5).
+pub(crate) fn verdict(rule: &StopRule, functions: &[FunctionRecord]) -> StopVerdict {
+    let counted: Vec<&FunctionRecord> = functions.iter().filter(|f| f.counted()).collect();
+    let tries: Vec<u32> = counted.iter().map(|f| f.try_count()).collect();
     let Some(median) = MedianTries::of(&tries) else {
         return StopVerdict::Continue {
             nothing_to_judge: true,
@@ -381,17 +359,13 @@ pub(crate) fn verdict(
     if median.above(rule.median_tries_limit) {
         reasons.push(StopReason::MedianTries { median });
     }
-    for a in attempts {
-        if let Some((failing, planned)) = share(rule, functions, a)
-            && rule.share_over(failing, planned)
-        {
-            let attempt = a.attempt;
-            reasons.push(StopReason::FailingShare {
-                attempt,
-                failing,
-                planned,
-            });
-        }
+    let failing = counted
+        .iter()
+        .filter(|f| f.failing(rule.failing_tries))
+        .count();
+    if rule.share_over(failing, counted.len()) {
+        let counted = counted.len();
+        reasons.push(StopReason::FailingShare { failing, counted });
     }
     if reasons.is_empty() {
         StopVerdict::Continue {
@@ -399,47 +373,6 @@ pub(crate) fn verdict(
         }
     } else {
         StopVerdict::Stop { reasons }
-    }
-}
-
-/// The early stop (D66 A6): an attempt's failing share went above the limit while it ran,
-/// when `function` ended `outcome` after `tries` tries.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct EarlyStop {
-    /// The 1-based attempt.
-    pub attempt: u8,
-    /// Its functions failing after N tries.
-    pub failing: usize,
-    /// Its planned functions.
-    pub planned: usize,
-    /// The function whose end tripped the rule (Phase 4's validated id).
-    pub function: String,
-    /// How that function ended.
-    pub outcome: FunctionOutcome,
-    /// Its tries.
-    pub tries: u32,
-    /// The limits in use.
-    pub rule: StopRule,
-}
-
-impl fmt::Display for EarlyStop {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "the stop rule ended the build early (D66): function {} {} after {} tr{}, so in \
-             attempt {}, {} of {} planned function(s) failed or needed more than {} tries, over \
-             the limit of {}%; nothing more was sent and nothing was saved",
-            display_safe(&self.function),
-            self.outcome.name(),
-            self.tries,
-            if self.tries == 1 { "y" } else { "ies" },
-            self.attempt,
-            self.failing,
-            self.planned,
-            self.rule.failing_tries,
-            self.rule.failing_share_percent
-        )
     }
 }
 
@@ -471,7 +404,7 @@ impl BuildSummary {
             total,
             save: None,
             rule,
-            verdict: verdict(&rule, &[], &[]),
+            verdict: verdict(&rule, &[]),
         }
     }
 
@@ -498,12 +431,8 @@ impl fmt::Display for StopVerdict {
                 StopReason::MedianTries { median } => {
                     format!("median tries {median} is above the limit")
                 }
-                StopReason::FailingShare {
-                    attempt,
-                    failing,
-                    planned,
-                } => {
-                    format!("attempt {attempt}: {failing} of {planned} planned function(s) failing")
+                StopReason::FailingShare { failing, counted } => {
+                    format!("{failing} of {counted} function(s) failing")
                 }
             })
             .collect();
@@ -539,9 +468,6 @@ impl fmt::Display for BuildSummary {
                     write!(f, "; phase {} {} ms", i + 1, ms(*d))?;
                 }
             }
-            if let Some(planned) = a.planned {
-                write!(f, "; {planned} planned function(s)")?;
-            }
             if let Some(root) = &a.root {
                 let result = match root.result {
                     RootResult::Passed => "passed",
@@ -569,7 +495,7 @@ impl fmt::Display for BuildSummary {
         write!(
             f,
             "  stop rule: {} (limits: median tries above {}, or an attempt's functions failing \
-             after {} tries above {}% of its planned functions)",
+             after {} tries above {}% of all of them)",
             self.verdict, r.median_tries_limit, r.failing_tries, r.failing_share_percent
         )
     }
@@ -685,10 +611,6 @@ impl Recorder {
         PhaseTimer(self, slot)
     }
 
-    pub(crate) fn planned(&self, planned: usize) {
-        self.attempt(|a| a.0.planned = Some(planned));
-    }
-
     pub(crate) fn function_started(&self, function: &str) {
         self.with(|s| {
             let attempt = s.attempts.last().map_or(0, |a| a.0.attempt);
@@ -753,25 +675,6 @@ impl Recorder {
         self.with(|s| s.save.iter_mut().for_each(Timed::end));
     }
 
-    /// The early stop (D66 A6): the latest attempt's functions failing after N tries, over its
-    /// planned count, strictly above the share limit, named by the function that just ended.
-    pub(crate) fn early_stop(&self) -> Option<EarlyStop> {
-        let summary = self.summary();
-        let rule = summary.rule;
-        let attempt = summary.attempts.last()?;
-        let (failing, planned) = share(&rule, &summary.functions, attempt)?;
-        let last = summary.functions.last()?;
-        rule.share_over(failing, planned).then(|| EarlyStop {
-            attempt: attempt.attempt,
-            failing,
-            planned,
-            function: last.function.clone(),
-            outcome: last.outcome,
-            tries: last.try_count(),
-            rule,
-        })
-    }
-
     /// The summary now, with the rule's verdict; open times run until now. Empty (no records)
     /// while the build has reserved no model call (D66 A4).
     pub(crate) fn summary(&self) -> BuildSummary {
@@ -805,7 +708,7 @@ impl Recorder {
                 })
                 .collect();
             BuildSummary {
-                verdict: verdict(&s.rule, &functions, &attempts),
+                verdict: verdict(&s.rule, &functions),
                 functions,
                 attempts,
                 total,

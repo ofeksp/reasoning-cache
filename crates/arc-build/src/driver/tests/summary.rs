@@ -1,4 +1,4 @@
-//! D66: the build summary (A4), the stop rule's early stop (A6), the spans and events (A3) and
+//! D66: the build summary (A4), the stop rule's verdict (A5), the spans and events (A3) and
 //! what never reaches them (A9), on scripted fakes.
 #![allow(clippy::assert_is_empty, clippy::large_futures)]
 
@@ -11,7 +11,7 @@ use super::*;
 use crate::summary::{
     BuildSummary, FunctionOutcome, Recorder, RootResult, StopReason, StopVerdict, TryOutcome,
 };
-use crate::test_support::{ADD_AGAIN, ADD_DESC, FIRST, SECOND, paid_client};
+use crate::test_support::{ADD_DESC, paid_client};
 
 use FunctionOutcome::{Accepted, Failed, Interrupted};
 
@@ -125,7 +125,7 @@ async fn a_saved_build_reports_its_records_times_and_verdict() {
     );
     assert_eq!(s.attempts.len(), 1);
     let a = &s.attempts[0];
-    assert_eq!((a.attempt, a.planned), (1, Some(3)));
+    assert_eq!(a.attempt, 1);
     let p = a.phases;
     assert!(p.isolation.is_some() && p.decomposition.is_some());
     assert!(p.parameters.is_some() && p.planning.is_some());
@@ -185,7 +185,6 @@ async fn the_wall_time_cap_keeps_the_records() {
         [(1, "multiply", Interrupted, vec![T::Interrupted])]
     );
     let a = &e.summary.attempts[0];
-    assert_eq!(a.planned, Some(3));
     assert!(a.phases.planning.is_some());
     assert!(e.summary.functions[0].wall >= Duration::from_secs(1));
     assert!(e.summary.total >= Duration::from_secs(3));
@@ -205,7 +204,6 @@ async fn a_phase_error_carries_the_phases_reached() {
     let p = s.attempts[0].phases;
     assert!(p.isolation.is_some() && p.decomposition.is_some());
     assert_eq!((p.parameters, p.planning), (None, None));
-    assert_eq!(s.attempts[0].planned, None);
     assert_eq!(
         s.verdict,
         StopVerdict::Continue {
@@ -214,14 +212,12 @@ async fn a_phase_error_carries_the_phases_reached() {
     );
 }
 
-/// A4: two attempts give per-attempt records (the share arm off, so the exhausted function
-/// is retried).
+/// A4: two attempts give per-attempt records.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_attempts_give_per_attempt_records() {
     let mut c = cfg(1);
     c.max_function_iterations = 1;
     c.build_attempts = 2;
-    c.stop_rule.failing_share_percent = 100;
     let rig = Rig::new(c);
     let mut models = analysis_replies(&analysis());
     models.push(gated());
@@ -275,149 +271,6 @@ fn gated() -> String {
     json!({"source": "use std::collections::HashMap;\n// GATED-SENTINEL\n",
            "test_inputs": {"quantity to multiply": 1, "fraction to multiply by": 1}})
     .to_string()
-}
-
-/// A6: with N = 1 the first function accepted at try 2 is failing (1 of 3 planned, over 30%):
-/// the build ends before any call for the second function, saves nothing and names the stop
-/// rule, with its summary.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_early_stop_ends_the_build_before_the_next_function() {
-    let mut c = cfg(1);
-    c.stop_rule.failing_tries = 1;
-    let rig = Rig::new(c);
-    let mut models = analysis_replies(&analysis());
-    let multiply = attempt_replies(&analysis(), ENTRY_RS)[4].clone();
-    models.extend([multiply.clone(), multiply]);
-    // Replies for the rest of the build, never asked for.
-    models.extend(attempt_replies(&analysis(), ENTRY_RS)[5..].iter().cloned());
-    models.push(extracted(24, 0.5));
-    rig.script(&models, &[&fail(&["once more"]), PASS, PASS, PASS, PASS]);
-    let (r, out) = traced(rig.build()).await;
-    let e = err(r);
-    // Phases 1–4 and two multiply candidates; J judged both; nothing for `add`.
-    assert_eq!(rig.requests(), (6, 2, 0));
-    let BuildError::StopRule(stop) = &e.error else {
-        panic!("expected the stop rule, got {e:?}");
-    };
-    assert_eq!(
-        (stop.attempt, stop.failing, stop.planned),
-        (1, 1, 3),
-        "{stop:?}"
-    );
-    let shown = e.to_string();
-    assert!(shown.contains("stop rule ended the build early"), "{e}");
-    // The function whose end tripped it, and how it ended (spec review m3).
-    assert!(
-        shown.contains("function multiply accepted after 2 tries"),
-        "{e}"
-    );
-    assert_eq!(
-        (stop.function.as_str(), stop.outcome, stop.tries),
-        ("multiply", Accepted, 2)
-    );
-    assert_eq!(
-        names(&e.summary),
-        [(1, "multiply", Accepted, vec![T::Judge, T::Accepted])]
-    );
-    assert!(matches!(
-        &e.summary.verdict,
-        StopVerdict::Stop { reasons } if reasons.contains(&StopReason::FailingShare {
-            attempt: 1, failing: 1, planned: 3
-        })
-    ));
-    assert_eq!(e.attempts, 1);
-    assert!(!rig.store().join(MANIFEST_FILE).exists());
-    assert!(rig.wasm_files().is_empty(), "{:?}", rig.wasm_files());
-    // The early stop's event.
-    let text = out.text();
-    let event = text.lines().find(|l| l.contains("early stop"));
-    let event = event.unwrap_or_else(|| panic!("no early-stop event: {text}"));
-    assert!(
-        event.contains("failing=1") && event.contains("planned=3"),
-        "{event}"
-    );
-}
-
-/// A6: with `build_attempts = 2` an exhausted function that trips the share starts no second
-/// attempt.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_exhausted_function_that_trips_the_share_is_not_retried() {
-    let mut c = cfg(1);
-    c.max_function_iterations = 1;
-    c.build_attempts = 2;
-    let rig = Rig::new(c);
-    let mut models = analysis_replies(&analysis());
-    models.push(gated());
-    models.extend(attempt_replies(&analysis(), ENTRY_RS));
-    models.push(extracted(24, 0.5));
-    rig.script(&models, &[PASS; 5]);
-    let e = err(rig.build().await);
-    assert!(matches!(e.error, BuildError::StopRule(_)), "{e:?}");
-    assert_eq!((e.attempts, rig.requests()), (1, (5, 0, 0)));
-    assert_eq!(
-        names(&e.summary),
-        [(1, "multiply", Failed, vec![T::Narration])]
-    );
-}
-
-/// The seed analysis with a fourth function, `add_again` (a reuse of `add`), that the root
-/// calls: four planned functions.
-fn four_functions() -> Analysis {
-    let mut a = analysis();
-    let mut again = (a.plan.functions.iter())
-        .find(|f| f.id == "add")
-        .unwrap()
-        .clone();
-    again.id = "add_again".into();
-    again.description = ADD_AGAIN.into();
-    a.plan.functions.push(again);
-    let root = (a.plan.functions.iter_mut())
-        .find(|f| f.id == "total")
-        .unwrap();
-    root.calls.push("add_again".into());
-    a.plan.order = vec![
-        "multiply".into(),
-        "add".into(),
-        "add_again".into(),
-        "total".into(),
-    ];
-    a
-}
-
-/// A6: 1 failing function of 4 planned (25%) runs on to the end.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_share_at_or_under_the_limit_runs_on() {
-    let mut c = cfg(1);
-    c.stop_rule.failing_tries = 1;
-    let rig = Rig::new(c);
-    let a = four_functions();
-    let base = attempt_replies(&a, ENTRY_RS);
-    let mut models = base[..5].to_vec();
-    // `add` accepted at try 2 (failing after 1 try), then `add_again` reuses it.
-    models.extend([base[5].clone(), base[5].clone()]);
-    let reuse = json!({"reuse": ADD_DESC, "test_inputs": {FIRST: 3, SECOND: 4}});
-    models.push(reuse.to_string());
-    models.push(base[6].clone());
-    models.push(extracted(24, 0.5));
-    let fails = fail(&["again"]);
-    rig.script(&models, &[PASS, &fails, PASS, PASS, PASS, PASS]);
-    let out = ok(rig.build().await);
-    assert_eq!(
-        names(&out.summary),
-        [
-            (1, "multiply", Accepted, vec![T::Accepted]),
-            (1, "add", Accepted, vec![T::Judge, T::Accepted]),
-            (1, "add_again", Accepted, vec![T::Accepted]),
-            (1, "total", Accepted, vec![T::Accepted]),
-        ]
-    );
-    assert_eq!(out.summary.attempts[0].planned, Some(4));
-    assert_eq!(
-        out.summary.verdict,
-        StopVerdict::Continue {
-            nothing_to_judge: false
-        }
-    );
 }
 
 /// A3: the span tree of one fake build has the build, attempt, Phase 1–4, Phase 5 function,
@@ -661,7 +514,7 @@ async fn primitive_calls_trace_under_their_run() {
 // ---- reviewer-tests' round-1 tests (PR #180) ----
 
 /// A Phase 5 reply that B keeps getting wrong (not JSON) ends the function as a refused try:
-/// `failed` with tries [refused], counted by the share arm, so 1 of 3 trips the early stop.
+/// `failed` with tries [refused], counted by the share arm at the end of the build.
 #[tokio::test(flavor = "multi_thread")]
 async fn rt_a_refused_reply_is_a_refused_try_and_a_failed_function() {
     let rig = Rig::new(cfg(1));
@@ -673,10 +526,20 @@ async fn rt_a_refused_reply_is_a_refused_try_and_a_failed_function() {
     ]);
     rig.script(&models, &[PASS; 4]);
     let e = err(rig.build().await);
-    assert!(matches!(e.error, BuildError::StopRule(_)), "{e:?}");
+    assert!(matches!(e.error, BuildError::Implement(_)), "{e:?}");
     assert_eq!(
         names(&e.summary),
         [(1, "multiply", Failed, vec![T::Refused])]
+    );
+    // Counted and failing: 1 of 1 at the end of the build.
+    let share = StopReason::FailingShare {
+        failing: 1,
+        counted: 1,
+    };
+    assert!(
+        matches!(&e.summary.verdict, StopVerdict::Stop { reasons } if reasons.contains(&share)),
+        "{:?}",
+        e.summary.verdict
     );
     assert_eq!(rig.requests(), (7, 0, 0));
 }
@@ -738,28 +601,8 @@ async fn rt_a_median_stop_still_saves() {
     assert_eq!(rig.load().library.len(), 3);
 }
 
-/// A6 in a later attempt: attempt 1 fails Stage 1 (no failing function), attempt 2's first
-/// function is exhausted (1 of 3): the early stop names attempt 2.
-#[tokio::test(flavor = "multi_thread")]
-async fn rt_the_early_stop_judges_the_running_attempt() {
-    let mut c = cfg(1);
-    c.max_function_iterations = 1;
-    c.build_attempts = 2;
-    let rig = Rig::new(c);
-    let mut models = attempt_replies(&analysis(), ENTRY_RS);
-    models.extend(analysis_replies(&analysis()));
-    models.push(gated());
-    rig.script(&models, &[PASS, PASS, PASS, &fail(&["no"])]);
-    let e = err(rig.build().await);
-    let BuildError::StopRule(stop) = &e.error else {
-        panic!("expected the stop rule, got {e:?}");
-    };
-    assert_eq!((stop.attempt, stop.failing, stop.planned), (2, 1, 3));
-    assert_eq!((e.attempts, rig.requests()), (2, (12, 4, 0)));
-}
-
 /// A model refusal of B in Phase 5 is B's own failure: a refused try and a failed function,
-/// which trips the early stop.
+/// counted by the share arm.
 #[tokio::test(flavor = "multi_thread")]
 async fn rt_a_model_refusal_in_phase_5_fails_the_function() {
     let rig = Rig::new(cfg(1));
@@ -774,10 +617,20 @@ async fn rt_a_model_refusal_in_phase_5_fails_the_function() {
         .to_string(),
     );
     let e = err(rig.build().await);
-    assert!(matches!(e.error, BuildError::StopRule(_)), "{e:?}");
+    assert!(matches!(e.error, BuildError::Implement(_)), "{e:?}");
     assert_eq!(
         names(&e.summary),
         [(1, "multiply", Failed, vec![T::Refused])]
+    );
+    // Counted and failing: 1 of 1 at the end of the build.
+    let share = StopReason::FailingShare {
+        failing: 1,
+        counted: 1,
+    };
+    assert!(
+        matches!(&e.summary.verdict, StopVerdict::Stop { reasons } if reasons.contains(&share)),
+        "{:?}",
+        e.summary.verdict
     );
 }
 
@@ -810,4 +663,40 @@ fn rt_the_summary_text_shows_milliseconds() {
     let text = s.to_string();
     assert!(text.contains("total: 1234 ms"), "{text}");
     assert!(text.contains("save: 56 ms"), "{text}");
+}
+
+/// A5 (manager, 2026-11-25): the share is over the counted functions of all attempts. Attempt
+/// 1: two helpers accepted, the root exhausted; attempt 2: all three accepted. 1 of 6 failing
+/// is under 30%: `continue`, and the cache is saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_exhausted_function_of_six_continues_and_saves() {
+    let mut c = cfg(1);
+    c.max_function_iterations = 1;
+    c.build_attempts = 2;
+    let rig = Rig::new(c);
+    let first = attempt_replies(&analysis(), ENTRY_RS);
+    let mut models = first[..6].to_vec();
+    models.push(json!({"source": "use std::collections::HashMap;\n"}).to_string());
+    models.extend(attempt_replies(&analysis(), ENTRY_RS));
+    models.push(extracted(24, 0.5));
+    rig.script(&models, &[PASS; 6]);
+    let out = ok(rig.build().await);
+    assert_eq!(
+        names(&out.summary),
+        [
+            (1, "multiply", Accepted, vec![T::Accepted]),
+            (1, "add", Accepted, vec![T::Accepted]),
+            (1, "total", Failed, vec![T::Narration]),
+            (2, "multiply", Accepted, vec![T::Accepted]),
+            (2, "add", Accepted, vec![T::Accepted]),
+            (2, "total", Accepted, vec![T::Accepted]),
+        ]
+    );
+    assert_eq!(
+        out.summary.verdict,
+        StopVerdict::Continue {
+            nothing_to_judge: false
+        }
+    );
+    assert!(rig.store().join(MANIFEST_FILE).exists());
 }

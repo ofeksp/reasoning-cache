@@ -82,11 +82,10 @@ was killed left behind (labelled, creator gone; an engine error is only a warnin
 
 After every build that reached a model call, a summary goes to stderr: each function's tries,
 the phase times and the stop rule's verdict (D66: stop when the median tries per function is
-above 3, or more than 30% of an attempt's planned functions failed or needed more than 5 tries).
-The second arm also ends a build early, as soon as it trips.
+above 3, or more than 30% of the functions of all attempts failed or needed more than 5 tries).
 
 Exit status: 0 on success, 1 when the build or its setup failed, 2 on a usage error, 3 when the
-stop rule ended the build early or says stop for a saved cache (it stays saved), 130 after
+stop rule says stop for a saved cache (the cache stays saved; stdout is unchanged), 130 after
 Ctrl-C or SIGTERM. The host compiles each component natively under a watchdog (D60 c): if one
 compile runs longer than 600 s, or grows this process's resident memory by more than 4 GiB, the
 process is killed by SIGKILL (shell status 137) right after one line on stderr naming the limit;
@@ -671,7 +670,7 @@ mod tests {
             "ARC_TRACE=LEVEL",
             "the flag wins",
             "a summary goes to stderr",
-            "3 when the stop rule ended the build early",
+            "3 when the stop rule says stop for a saved cache",
         ] {
             assert!(flat.contains(needle), "{needle}: {BUILD_HELP}");
         }
