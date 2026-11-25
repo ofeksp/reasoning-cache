@@ -28,8 +28,8 @@ use crate::prompts;
 use crate::store::LoadEnv;
 use crate::test_support::{
     ADD_RS, ENTRY_RS, GOLDEN, MULTIPLY_RS, PASS, QUERY, ROOT_DESC, TRANSCRIPT, analysis,
-    build_config, cost_of, data, extracted, fail, helper_reply, memo_build, patched,
-    private_tempdir, root_lm_rs, script, seed_texts,
+    build_config, cost_of, data, extracted, fail, helper_reply, memo_build, parameters_reply,
+    patched, private_tempdir, root_lm_rs, script, seed_texts,
 };
 
 const HAIKU: &str = "claude-haiku-5-5";
@@ -42,7 +42,7 @@ fn analysis_replies(a: &Analysis) -> Vec<String> {
     vec![
         serde_json::to_string(&a.isolation).unwrap(),
         decomposition_reply(&a.decomposition),
-        serde_json::to_string(&a.parameters).unwrap(),
+        parameters_reply(a),
         plan.to_string(),
     ]
 }

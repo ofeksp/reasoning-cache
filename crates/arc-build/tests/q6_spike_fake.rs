@@ -75,9 +75,11 @@ fn cached(write: u64, output: u64) -> Value {
 
 /// The texts of a passing run, in plan order: S, B's Phases 1–4, J, T.
 fn texts() -> Vec<String> {
+    // D67 a: each parameter's contract, the answer's and the conditions.
     let param = |description: &str, value: Value, example: &str, range: &str| {
+        let kind = if value.is_i64() { "integer" } else { "number" };
         json!({"description": description, "value": value, "format_example": example,
-               "valid_range": range})
+               "valid_range": range, "kind": kind, "shape": "scalar", "min": 0, "max": null})
     };
     let function = |id: &str, d: &str, inputs: &[&str], outputs: &[&str], calls: &[&str]| json!({"id": id, "description": d, "inputs": inputs, "outputs": outputs, "calls": calls});
     let (m, f) = (P_MORNING, P_FRACTION);
@@ -94,7 +96,10 @@ fn texts() -> Vec<String> {
         .to_string(),
         json!({"template": TEMPLATE,
                "parameters": [param(m, json!(24), "3", &format!("a non-negative number {PAR_MARK}")),
-                              param(f, json!(0.5), "0.5", "a non-negative number")]})
+                              param(f, json!(0.5), "0.5", "a non-negative number")],
+               "answer": {"kind": "integer", "shape": "scalar", "min": 0, "max": null},
+               "conditions": [{"name": "integral_product", "first": 1, "second": 2}],
+               "other_conditions": false})
         .to_string(),
         json!({
             "functions": [
@@ -1148,9 +1153,12 @@ async fn r3_key_in_a_validator_error_is_not_printed() {
     let mut replies = happy();
     let param = |v: Value| {
         json!({"description": SENTINEL, "value": v, "format_example": "3",
-                                  "valid_range": "a non-negative number"})
+               "valid_range": "a non-negative number",
+               "kind": "number", "shape": "scalar", "min": 0, "max": null})
     };
-    let params = json!({"template": TEMPLATE, "parameters": [param(json!(24)), param(json!(0.5))]});
+    let params = json!({"template": TEMPLATE, "parameters": [param(json!(24)), param(json!(0.5))],
+                        "answer": {"kind": "number", "shape": "scalar", "min": null, "max": null},
+                        "conditions": [], "other_conditions": false});
     replies[3] = reply(OPUS, &params.to_string(), "end_turn", &cached(2000, 900));
     let dir = private_tempdir();
     let fixtures = dir.path().join("q6_spike");

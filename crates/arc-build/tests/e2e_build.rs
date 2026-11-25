@@ -92,9 +92,12 @@ fn function(
 
 /// B's replies: Phases 1–4 and the three sources, bottom-up; then T's extractions.
 fn models_script() -> Vec<String> {
+    // D67 a: each parameter's contract, the answer's and the conditions.
     let param = |description: &str, value: Value, example: &str| {
+        let kind = if value.is_i64() { "integer" } else { "number" };
         json!({"description": description, "value": value, "format_example": example,
-               "valid_range": "a non-negative number"})
+               "valid_range": "a non-negative number",
+               "kind": kind, "shape": "scalar", "min": 0, "max": null})
     };
     vec![
         json!({"input": QUERY, "expected_output": EXPECTED}).to_string(),
@@ -102,7 +105,10 @@ fn models_script() -> Vec<String> {
                                "inputs": [MORNING, FRACTION], "children": [], "reusable": false}]})
         .to_string(),
         json!({"template": TEMPLATE,
-               "parameters": [param(MORNING, json!(24), "3"), param(FRACTION, json!(0.5), "0.5")]})
+               "parameters": [param(MORNING, json!(24), "3"), param(FRACTION, json!(0.5), "0.5")],
+               "answer": {"kind": "number", "shape": "scalar", "min": 0, "max": null},
+               "conditions": [{"name": "integral_product", "first": 1, "second": 2}],
+               "other_conditions": false})
         .to_string(),
         json!({
             "functions": [

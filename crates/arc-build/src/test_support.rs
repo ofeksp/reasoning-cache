@@ -21,7 +21,8 @@ use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
 use crate::artifacts::{
-    Analysis, Decomposition, Isolation, Operation, Parameter, Parameters, Plan, PlannedFunction,
+    Analysis, Contract, Contracts, Decomposition, Isolation, Kind, Operation, Parameter,
+    Parameters, Plan, PlannedFunction, Shape,
 };
 use crate::config::Granularity;
 use crate::cost::BuildBudget;
@@ -441,6 +442,91 @@ fn planned(
     }
 }
 
+/// The seed analysis's contracts (D67 a): the morning apples a non-negative integer, the
+/// fraction a non-negative number, the answer a non-negative number; no conditions.
+pub(crate) fn seed_contracts() -> Contracts {
+    let contract = |kind| Contract {
+        kind,
+        shape: Shape::Scalar,
+        min: Some(0.into()),
+        max: None,
+    };
+    Contracts {
+        parameters: vec![contract(Kind::Integer), contract(Kind::Number)],
+        answer: contract(Kind::Number),
+        conditions: vec![],
+        other_conditions: false,
+    }
+}
+
+/// The contract fields of a scalar or collection `value` as a test reply writes them: kind
+/// from the first leaf (a whole number is an integer), shape from the nesting, no bounds.
+fn contract_of(value: &Value) -> Value {
+    let (shape, leaf) = match value {
+        Value::Array(rows) if rows.first().is_some_and(Value::is_array) => ("table", &rows[0][0]),
+        Value::Array(items) if items.first().is_some_and(Value::is_object) => {
+            ("record", &items[0]["value"])
+        }
+        Value::Array(items) => ("list", items.first().unwrap_or(&Value::Null)),
+        leaf => ("scalar", leaf),
+    };
+    let kind = match leaf {
+        Value::Number(n) if n.as_i64().is_some() => "integer",
+        Value::Number(_) => "number",
+        Value::Bool(_) => "boolean",
+        _ => "text",
+    };
+    json!({"kind": kind, "shape": shape, "min": null, "max": null})
+}
+
+/// A Phase 3 test reply `reply` (template and parameters as before D67 a) completed with D67
+/// a's fields where it lacks them: each parameter's contract from its value
+/// ([`contract_of`]), a number answer with no bounds, no conditions.
+pub(crate) fn typed_reply(mut reply: Value) -> String {
+    if let Some(params) = reply["parameters"].as_array_mut() {
+        for p in params {
+            let contract = contract_of(&p["value"]);
+            for (k, v) in contract.as_object().into_iter().flatten() {
+                if p.get(k).is_none() {
+                    p[k] = v.clone();
+                }
+            }
+        }
+    }
+    let defaults = json!({
+        "answer": {"kind": "number", "shape": "scalar", "min": null, "max": null},
+        "conditions": [], "other_conditions": false,
+    });
+    for (k, v) in defaults.as_object().into_iter().flatten() {
+        if reply.get(k).is_none() {
+            reply[k] = v.clone();
+        }
+    }
+    reply.to_string()
+}
+
+/// `a`'s Phase 3 as B writes it (D67 a): each parameter with its contract's fields, then the
+/// answer, the conditions (slot names) and `other_conditions`.
+pub(crate) fn parameters_reply(a: &Analysis) -> String {
+    let c = &a.contracts;
+    let parameters: Vec<Value> = (a.parameters.parameters.iter().zip(&c.parameters))
+        .map(|(p, k)| {
+            let mut v = serde_json::to_value(p).unwrap();
+            let k = serde_json::to_value(k).unwrap();
+            v.as_object_mut()
+                .unwrap()
+                .extend(k.as_object().unwrap().clone());
+            v
+        })
+        .collect();
+    let conditions: Vec<Value> = (c.conditions.iter())
+        .map(|k| json!({"name": k.relation.name(), "first": k.first, "second": k.second}))
+        .collect();
+    json!({"template": a.parameters.template, "parameters": parameters, "answer": c.answer,
+           "conditions": conditions, "other_conditions": c.other_conditions})
+    .to_string()
+}
+
 pub(crate) fn analysis() -> Analysis {
     let param = |description: &str, value: Value| Parameter {
         description: description.into(),
@@ -466,6 +552,7 @@ pub(crate) fn analysis() -> Analysis {
             template: "TEMPLATE-SENTINEL Maya picks {{1}} apples, then {{2}} times as many.".into(),
             parameters: vec![param(MORNING, json!(24)), param(FRACTION, json!(0.5))],
         },
+        contracts: seed_contracts(),
         plan: Plan {
             functions: vec![
                 planned(

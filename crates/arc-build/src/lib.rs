@@ -9,6 +9,11 @@
 //! [`BuilderConfig::max_format_retries`] times. B's input is S's **visible** solution, never
 //! its thinking (D20).
 //!
+//! Phase 3 also gives each parameter a contract (kind, shape, bounds), the answer's contract and
+//! a closed list of conditions between parameters (D67 a, [`Contracts`]); the one contract check
+//! ([`validate::contract::check`]) runs on Phase 3's seed values, on every Stage 2 extraction
+//! before the root runs, and is public for serve.
+//!
 //! The query and the transcript are untrusted data: they reach B only inside the delimited
 //! data section of the user message, and the system prompt says so ([`prompts`]).
 //!
@@ -71,8 +76,8 @@ mod test_support;
 pub mod validate;
 
 pub use artifacts::{
-    Analysis, Decomposition, Isolation, Operation, Parameter, Parameters, Plan, PlannedFunction,
-    ToolDescription,
+    Analysis, Condition, Contract, Contracts, Decomposition, Isolation, Kind, Operation, Parameter,
+    Parameters, Plan, PlannedFunction, Relation, Shape, ToolDescription,
 };
 pub use config::{BuilderConfig, ConfigError, Granularity, PipelineCaps};
 pub use cost::{
@@ -95,3 +100,4 @@ pub use summary::{
     AttemptSummary, BuildSummary, FunctionOutcome, FunctionRecord, MedianTries, PhaseTimes,
     RootResult, RootSummary, StopReason, StopRule, StopVerdict, SummaryHandle, TryOutcome,
 };
+pub use validate::contract::{Violation, ViolationKind};

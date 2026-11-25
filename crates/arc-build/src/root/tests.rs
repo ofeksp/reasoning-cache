@@ -242,6 +242,9 @@ async fn stage1_fail_makes_no_t_call() {
     // A failed run (a non-number value: the guest returns Err) fails Stage 1 without J or T.
     let mut case = Case::default();
     case.analysis.parameters.parameters[0].value = json!("many");
+    // A text contract, so the caller checks (D67 a) let the guest see it.
+    let text = &mut case.analysis.contracts.parameters[0];
+    (text.kind, text.min) = (crate::artifacts::Kind::Text, None);
     let o = validate_case(&case, &[&phase3_reply()], &[PASS], cfg(3, 2), &env).await;
     let f = failed(o.result);
     assert_eq!(f.stage, RootStage::Correctness);
@@ -267,16 +270,19 @@ async fn stage2_runs_on_extracted_values() {
 
 #[tokio::test]
 async fn extracted_values_take_the_v_shapes() {
-    // B9 (D61 e): a record, written as `{name, value}` pairs, reaches the root as an object;
-    // the root runs on it and fails, which ends Stage 2 with the values.
+    // B9 (D61 e): a record, written as `{name, value}` pairs, is decoded to an object; under
+    // the seed's scalar contract it then fails the contract check before the root runs
+    // (D67 a, B4; before D67 the root ran on it and failed), which ends Stage 2 with the values.
     let record = json!([{"name": "children", "value": 1}, {"name": "adults", "value": 2}]);
     let t = extracted(&record, 0.5);
     let o = validate(&[&t, &t], &[PASS, PASS], cfg(2, 2), &env()).await;
     let f = failed(o.result);
     assert_eq!(f.stage, RootStage::Extraction { round: 0 });
-    assert!(
-        matches!(f.reason, RootFailReason::RunFailed { .. }),
-        "{f:?}"
+    assert_eq!(
+        f.reason,
+        RootFailReason::ExtractionInvalid {
+            problems: vec!["parameter {{1}} is not a scalar".to_owned()]
+        }
     );
     let values = json!({MORNING: {"children": 1, "adults": 2}, FRACTION: 0.5});
     assert_eq!(f.extracted.map(Value::Object), Some(values));
@@ -1298,3 +1304,4 @@ async fn a_narration_only_difference_is_judged_in_stage2() {
 
 mod entry;
 mod pure_tests;
+mod typed;

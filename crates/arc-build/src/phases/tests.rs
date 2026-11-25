@@ -12,7 +12,7 @@ use super::*;
 use crate::config::Granularity;
 use crate::test_support::{
     MIXED, body, budget, builder_with, data_section, fenced, paid_client, private_tempdir,
-    reask_problems, script, system_text, texts,
+    reask_problems, script, system_text, texts, typed_reply,
 };
 
 const QUERY: &str = "QUERY-SENTINEL: Ann picks 3 apples, then 4 apples. How many in all?";
@@ -27,9 +27,13 @@ const DECOMP: &str = r#"{"operations": [{"id": "o1",
 const PARAMS: &str = r#"{"template": "TEMPLATE-SENTINEL Ann picks {{1}} apples, then {{2}} apples.",
   "parameters": [
     {"description": "apples in the morning", "value": 3, "format_example": "3",
-     "valid_range": "a non-negative integer"},
+     "valid_range": "a non-negative integer",
+     "kind": "integer", "shape": "scalar", "min": 0, "max": null},
     {"description": "apples in the afternoon", "value": 4, "format_example": "4",
-     "valid_range": "a non-negative integer"}]}"#;
+     "valid_range": "a non-negative integer",
+     "kind": "integer", "shape": "scalar", "min": 0, "max": null}],
+  "answer": {"kind": "integer", "shape": "scalar", "min": 0, "max": null},
+  "conditions": [], "other_conditions": false}"#;
 const PLAN: &str = r#"{"functions": [
   {"id": "root", "description": "compute the total apples picked",
    "inputs": ["apples in the morning", "apples in the afternoon"],
@@ -54,8 +58,14 @@ fn iso() -> Isolation {
 fn decomp() -> Decomposition {
     serde_json::from_str(DECOMP).unwrap()
 }
+/// [`PARAMS`] as Phase 3 returns it: the parameters and their contracts (D67 a).
+fn typed() -> (Parameters, Contracts) {
+    let (p, c, problems) = validate::contract::split(serde_json::from_str(PARAMS).unwrap());
+    assert_eq!(problems, Vec::<String>::new());
+    (p, c.unwrap())
+}
 fn params() -> Parameters {
-    serde_json::from_str(PARAMS).unwrap()
+    typed().0
 }
 
 /// D37's parser (Phase 5 keeps it, D61 g) on `reply` as an `R`: its problem as the
@@ -131,8 +141,8 @@ async fn parameters_parse_valid_reply() {
         script(&fake, &[&reply]);
         let b = builder(&fake, retries(0));
         let got = b.recognize_parameters(&iso(), &decomp()).await.unwrap();
-        assert_eq!(got.parameters[0].value, json!(3));
-        assert_eq!(got, params());
+        assert_eq!(got.0.parameters[0].value, json!(3));
+        assert_eq!(got, typed());
     }
 }
 
@@ -699,13 +709,15 @@ async fn positional_arrays_are_invalid() {
 
     // A parameter's `value` may be a table (D61 e).
     let fake = Arc::new(FakeTransport::new());
-    let table = PARAMS.replacen(r#""value": 3"#, r#""value": [[1, 2], [3, 4]]"#, 1);
+    let table = PARAMS
+        .replacen(r#""value": 3"#, r#""value": [[1, 2], [3, 4]]"#, 1)
+        .replacen(r#""shape": "scalar""#, r#""shape": "table""#, 1);
     script(&fake, &[&table]);
     let got = builder(&fake, retries(0))
         .recognize_parameters(&iso(), &decomp())
         .await
         .unwrap();
-    assert_eq!(got.parameters[0].value, json!([[1, 2], [3, 4]]));
+    assert_eq!(got.0.parameters[0].value, json!([[1, 2], [3, 4]]));
 }
 
 #[tokio::test]
@@ -1633,9 +1645,8 @@ fn counting_lines_keep_their_exact_count() {
 #[tokio::test]
 async fn phase3_reask_preserves_omitted_template_count() {
     let template = format!("Ann picks {{{{1}}}} apples.{}", " {{99}}".repeat(50));
-    let reply = json!({"template": template, "parameters": [{
-        "description": "apples picked", "value": 3, "format_example": "3", "valid_range": ""}]})
-    .to_string();
+    let reply = typed_reply(json!({"template": template, "parameters": [{
+        "description": "apples picked", "value": 3, "format_example": "3", "valid_range": ""}]}));
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[&reply, &reply]);
     let err = builder(&fake, retries(1))
@@ -1693,16 +1704,15 @@ async fn earlier_artifact_keeps_the_exact_template_count() {
 /// rule (D57 f), then a valid reply is accepted; the prompt states the rule.
 #[tokio::test]
 async fn phase3_reasks_when_the_only_slot_is_the_whole_problem() {
-    let whole = json!({"template": "{{1}}", "parameters": [{
+    let whole = typed_reply(json!({"template": "{{1}}", "parameters": [{
         "description": "the problem", "value": iso().input, "format_example": "a word problem",
-        "valid_range": "any text"}]})
-    .to_string();
+        "valid_range": "any text"}]}));
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[&whole, PARAMS]);
     let got = builder(&fake, retries(1))
         .recognize_parameters(&iso(), &decomp())
         .await;
-    assert_eq!(got.unwrap(), params());
+    assert_eq!(got.unwrap(), typed());
     let reqs = fake.requests();
     assert_eq!(reqs.len(), 2);
     let problems = reask_problems(&texts(&reqs[1]).remove(2).1);
@@ -1731,7 +1741,7 @@ async fn phase3_reasks_when_the_only_slot_is_the_whole_problem() {
     let got = builder(&fake, retries(0))
         .recognize_parameters(&one, &decomp())
         .await;
-    assert_eq!(got.unwrap().template, "{{1}}");
+    assert_eq!(got.unwrap().0.template, "{{1}}");
 }
 
 /// A, B (C10, C12): Phase 4 re-validates the parameters against the isolated input and the
@@ -1771,16 +1781,17 @@ async fn phase4_refuses_a_whole_problem_or_too_many_parameters() {
 async fn phase3_reasks_too_many_parameters() {
     let mut c = retries(1);
     c.max_function_io = 1;
-    let one = json!({"template": "Ann picks {{1}} apples, then 4 apples.", "parameters": [{
+    let one = typed_reply(
+        json!({"template": "Ann picks {{1}} apples, then 4 apples.", "parameters": [{
         "description": "apples in the morning", "value": 3, "format_example": "3",
-        "valid_range": "a non-negative integer"}]})
-    .to_string();
+        "valid_range": "a non-negative integer"}]}),
+    );
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[PARAMS, &one]);
     let got = builder(&fake, c)
         .recognize_parameters(&iso(), &decomp())
         .await;
-    assert_eq!(got.unwrap().parameters.len(), 1);
+    assert_eq!(got.unwrap().0.parameters.len(), 1);
     let problems = reask_problems(&texts(&fake.requests()[1]).remove(2).1);
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(problems[0].contains("there are 2 parameters, more than the cap of 1"));
@@ -1798,8 +1809,8 @@ async fn phase3_canonicalises_a_blank_valid_range() {
             .recognize_parameters(&iso(), &decomp())
             .await
             .unwrap();
-        assert_eq!(got.parameters[1].valid_range, "");
-        assert_eq!(got.parameters[0].valid_range, "a non-negative integer");
+        assert_eq!(got.0.parameters[1].valid_range, "");
+        assert_eq!(got.0.parameters[0].valid_range, "a non-negative integer");
     }
 }
 
@@ -1826,3 +1837,5 @@ async fn phase1_reasks_an_expected_output_over_the_judge_cap() {
         "{problems:?}"
     );
 }
+
+mod typed;

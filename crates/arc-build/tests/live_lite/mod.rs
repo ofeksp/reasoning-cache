@@ -234,17 +234,10 @@ pub(crate) fn judge_case() -> (CandidateRun, Reference) {
     (run, reference)
 }
 
-/// T's Phase 3 specs from Phase 3's actual parameters, as root validation Stage 2 builds them
-/// (description, format example, canonical range; §2.2.1, `validate_root`). `ParameterSpec` is
-/// non-exhaustive: it is read from its serialised form.
-pub(crate) fn specs_of(params: &Parameters) -> Result<Vec<ParameterSpec>, String> {
-    let specs: Vec<serde_json::Value> = (params.parameters.iter())
-        .map(|p| {
-            json!({"description": p.description, "format_example": p.format_example,
-                   "valid_range": arc_build::validate::canonical_range(&p.valid_range)})
-        })
-        .collect();
-    specs_from(specs)
+/// T's Phase 3 specs from Phase 3's actual parameters, with the one mapping root validation
+/// Stage 2 uses (`From<&Parameter>`, D67 a; §2.2.1, `validate_root`).
+pub(crate) fn specs_of(params: &Parameters) -> Vec<ParameterSpec> {
+    params.parameters.iter().map(ParameterSpec::from).collect()
 }
 
 /// Parameter specs from their serialised form; a value that is not one is an error (never an
@@ -599,7 +592,7 @@ pub(crate) async fn execute(client: &Arc<LlmClient>, cap: MicroUsd, plan: &Plan)
             steps.push(Role::Judge, "verdict", Kind::Structured, start, outcome);
             let start = steps.mark();
             let specs = if plan.chained {
-                params.as_ref().map(specs_of)
+                params.as_ref().map(|p| Ok(specs_of(p)))
             } else {
                 Some(Ok(specs()))
             };
@@ -751,7 +744,7 @@ async fn analyze(
     if let (Some(iso), Some(dec)) = (&iso, &dec) {
         let start = steps.mark();
         let r = b.recognize_parameters(iso, dec).await;
-        params = r.as_ref().ok().cloned();
+        params = r.as_ref().ok().map(|(p, _)| p.clone());
         push(steps, 2, start, r.map(drop));
     }
     if let (Some(iso), Some(dec), Some(params)) = (&iso, &dec, &params) {

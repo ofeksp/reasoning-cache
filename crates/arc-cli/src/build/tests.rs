@@ -68,9 +68,12 @@ fn reply(text: &str) -> String {
 /// default; T recovers the Phase 3 values, so J's pass is reused, D56); `primitive` in each run
 /// (before its J, if any) when the root calls `lm`.
 fn script(source: &str, primitive: Option<&str>) -> Vec<String> {
+    // D67 a: each parameter's contract, the answer's and the conditions.
     let param = |description: &str, value: Value, example: &str| {
+        let kind = if value.is_i64() { "integer" } else { "number" };
         json!({"description": description, "value": value, "format_example": example,
-               "valid_range": "a non-negative number"})
+               "valid_range": "a non-negative number",
+               "kind": kind, "shape": "scalar", "min": 0, "max": null})
     };
     let mut replies = vec![
         json!({"input": QUERY, "expected_output": GOLDEN}).to_string(),
@@ -78,7 +81,10 @@ fn script(source: &str, primitive: Option<&str>) -> Vec<String> {
                                "inputs": [MORNING, FRACTION], "children": [], "reusable": false}]})
         .to_string(),
         json!({"template": TEMPLATE,
-               "parameters": [param(MORNING, json!(24), "3"), param(FRACTION, json!(0.5), "0.5")]})
+               "parameters": [param(MORNING, json!(24), "3"), param(FRACTION, json!(0.5), "0.5")],
+               "answer": {"kind": "integer", "shape": "scalar", "min": 0, "max": null},
+               "conditions": [{"name": "integral_product", "first": 1, "second": 2}],
+               "other_conditions": false})
         .to_string(),
         json!({
             "functions": [{"id": "total", "description": ROOT, "inputs": [MORNING, FRACTION],

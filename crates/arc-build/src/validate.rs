@@ -23,6 +23,10 @@ use icu_properties::props::GeneralCategory;
 use crate::phases::{MAX_PROBLEMS, more_line};
 use crate::{judge, prompts};
 
+pub mod contract;
+
+pub use contract::contracts;
+
 /// Longest operation or function id, in bytes.
 pub const MAX_ID_BYTES: usize = 64;
 

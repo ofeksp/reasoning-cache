@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::Instrument as _;
 
-use crate::artifacts::{Analysis, PlannedFunction};
+use crate::artifacts::{Analysis, Parameter, PlannedFunction};
 use crate::cost::CostCapError;
 use crate::error::{Phase, PhaseError};
 use crate::implement::{Feedback, HostEnv, HostFault, RunError, run_function};
@@ -47,6 +47,20 @@ pub struct ParameterSpec {
     pub format_example: String,
     /// Which values are valid.
     pub valid_range: String,
+}
+
+/// The one mapping from a Phase 3 [`Parameter`] to what T sees and an entry keeps (D44 e, D57
+/// h; D67 a): its description, its format example and its canonical valid range
+/// ([`validate::canonical_range`]); never its value. Stage 2 builds T's specs with it, so T's
+/// request is the same whoever maps the parameters.
+impl From<&Parameter> for ParameterSpec {
+    fn from(p: &Parameter) -> Self {
+        Self {
+            description: p.description.clone(),
+            format_example: p.format_example.clone(),
+            valid_range: validate::canonical_range(&p.valid_range).to_owned(),
+        }
+    }
 }
 
 /// What both entry keys of a validated root resolve to (§2.2.1 registration, D44 h).
@@ -137,7 +151,8 @@ pub enum RootStage {
 /// Why a stage failed (D44 g).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RootFailReason {
-    /// T's reply stayed invalid after its format retries (Stage 2 only): its last problems.
+    /// T's reply stayed invalid after its format retries, or its values break Phase 3's
+    /// contracts (D67 a, not re-asked; `extracted` holds them) (Stage 2 only): the problems.
     ExtractionInvalid {
         /// The problems.
         problems: Vec<String>,
@@ -288,13 +303,7 @@ impl Builder {
         if let Some(reason) = stage1.instrument(tracing::info_span!("stage1")).await? {
             return failed(RootStage::Correctness, reason, None);
         }
-        let specs: Vec<ParameterSpec> = (params.iter())
-            .map(|p| ParameterSpec {
-                description: p.description.clone(),
-                format_example: p.format_example.clone(),
-                valid_range: validate::canonical_range(&p.valid_range).to_owned(),
-            })
-            .collect();
+        let specs: Vec<ParameterSpec> = params.iter().map(ParameterSpec::from).collect();
         for round in 0..self.config().extraction_round_trips {
             let stage = RootStage::Extraction { round };
             self.note(|r| r.root_stage(stage));
@@ -306,6 +315,13 @@ impl Builder {
                         return Ok(Some((reason, None)));
                     }
                 };
+                // D67 a (B4): T's values must fit Phase 3's contracts before the root runs;
+                // never re-asked (a re-ask would coax a wrong value into range).
+                let problems = broken_contracts(analysis, &extracted);
+                if !problems.is_empty() {
+                    let reason = RootFailReason::ExtractionInvalid { problems };
+                    return Ok(Some((reason, Some(extracted))));
+                }
                 let failed = root.check(stage, extracted.clone()).await?;
                 Ok::<_, RootError>(failed.map(|reason| (reason, Some(extracted))))
             };
@@ -341,6 +357,8 @@ impl Builder {
         let (input, params) = (&analysis.isolation.input, &analysis.parameters);
         let mut problems = validate::isolation(&analysis.isolation, cfg);
         problems.extend(validate::parameters_for(params, input, cfg));
+        let contracts = validate::contracts(&analysis.contracts, params, &analysis.isolation);
+        problems.extend(contracts);
         problems.extend(validate::plan(&analysis.plan, params, cfg));
         problems.extend(texts.problems(cfg));
         if let Err(e) = judge.check_reference(reference) {
@@ -500,6 +518,17 @@ fn extracted(values: Vec<arc_core::Value>, specs: &[ParameterSpec]) -> (Outputs,
         }
     }
     (out, problems)
+}
+
+/// The contract check (D67 a, [`validate::contract::check`]) of T's `extracted` payload, read
+/// in slot order by the parameters' descriptions (a missing one is checked as `null`).
+fn broken_contracts(analysis: &Analysis, extracted: &Outputs) -> Vec<String> {
+    let null = serde_json::Value::Null;
+    let values: Vec<&serde_json::Value> = (analysis.parameters.parameters.iter())
+        .map(|p| extracted.get(&p.description).unwrap_or(&null))
+        .collect();
+    let broken = validate::contract::check(&analysis.contracts, &values);
+    broken.iter().map(ToString::to_string).collect()
 }
 
 /// A T or J [`PhaseError`]: a build-budget refusal is its own error (D43 f).
