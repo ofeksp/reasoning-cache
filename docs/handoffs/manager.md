@@ -5,7 +5,7 @@ in flight and not yet captured by `PLAN.md`, `ARCHITECTURE.md` or the milestone 
 manager can be compacted or respawned without losing state. Update it once per milestone and at
 compaction checkpoints (`docs/ORCHESTRATION.md`, Manager).
 
-Last updated: 2026-11-24, M5: 01b, 02a, 03a, 03b merged; 02c (#155) and 04 `live-lite` active.
+Last updated: 2026-11-25, M5: container track done (02a/02b/02b2/02c), 03, 04, 05a merged; 05b active.
 
 ## Start here (resumed manager, M4 slices done)
 Start with `/manager` (takes the manager lease, runs `scripts/manager-status`). Reread `CLAUDE.md`, `docs/ORCHESTRATION.md` (now with orchestration review 3, #100: `wait-pr`,
@@ -75,7 +75,17 @@ Plan: `docs/slices/quality/README.md`; triage: `docs/reviews/quality-2026-11-tri
 - **Leads now:** 02c compile watchdog (container lead, PR #155, arc-host/arc-cli) and 04 `live-lite`
   (new lead, D62, arc-llm/scripts; never runs it). Next: 05 embedder wiring (arc-cli/arc-build) after 02c;
   02b after 02c. The first `live-lite` run needs the user's go with the lead's exact command and cost.
-- **Disk:** the gate needs 30 GB free; `scripts/clean-targets` plus old worktrees' `target/` dirs (about
+- **Container track done (2026-11-25):** 02c #155, 02b2 #161, 02b #159 merged; live builds unlocked
+  (still `ARC_LIVE=1`, budget guard, D43 $10 cap; ask the user before any live build). Pre-live
+  real-engine suite passed on `b9f84fe` (9/9, colima). M5/04 `live-lite` merged #158; its first run is
+  the user's (in their shell): `(set -a; . ./.env; set +a; ARC_LIVE=1 scripts/gate live lite)`, about
+  $0.01-0.03, cap $0.25. Then calibrate D61 d from its report, then the Q6 spike (ask with the figure).
+- **M5/05a merged** #160; 05b (#163, arc-cli, target-gated `gemma`) active. The Follow-ups table has well
+  over six open rows: schedule a cleanup/tooling slice after 05b (rule: sixth row triggers one).
+- **Process:** `CLAUDE.md` now forbids kill by name/pattern (#162) after an implementer's `pkill` killed
+  a merge gate twice. Disk: free space hovers near the gate's 30 GB floor; delete finished worktrees'
+  `target/` dirs.
+- **Disk (older note):** the gate needs 30 GB free; `scripts/clean-targets` plus old worktrees' `target/` dirs (about
   60 GB in unchecked agent worktrees remains). An implementer's `pkill -f gate` killed a merge gate once
   (notes in `docs/orchestration-notes.md`).
 - **M5/02 container (D60) and M5/03 schema replies (D61) leads spawned 2026-11-24.** Both may need
@@ -210,8 +220,7 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
 - **Active lead assignments** for `scripts/watch-leads` (label=pr:<n>|branch:<b>@<start epoch>):
   add one line per lead when spawning it, remove it at merge. Keep them in this
   paragraph (no blank line before them): `scripts/manager-status` reads them from here.
-  - m5-02=pr:155@1795554110 (lead M5/02, 02c compile watchdog, D60)
-  - m5-04=branch:m5/04-live-lite@1795554110 (lead M5/04 live-lite, D62)
+  - m5-05=pr:163@1795577869 (lead M5/05, 05b embedder in arc-cli, D63)
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user
