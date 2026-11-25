@@ -60,12 +60,15 @@ D46 and D52 are this project's).
   probe (D52 f) publishes nothing. The public `build_component` no longer writes into
   `cache_dir`. Publication is a separate step that arc-build takes at acceptance; the public API
   change is recorded in D60 d.
-- [ ] A3. **Reuse.** When a written candidate's component name already exists in the store,
-  the candidate is not rebuilt. This covers a component published earlier in this build (any
-  Phase 5 attempt, spec review M1) or one an earlier build left. The existing file is read
-  (capped, no symlink), digested, compiled under the 02c watchdog and used. The candidate still
-  runs its own checks: its test inputs and its judge. A test counts `build_fn` calls (zero for
-  such a candidate) and checks that the checks still ran.
+- [ ] A3. **Reuse (amended after review round 1).** A written candidate whose source is
+  byte-identical to a component **this build published** (any Phase 5 attempt) is not rebuilt.
+  It reuses that component's bytes and digest, which this build recorded when it published them,
+  and still runs its own checks (its test inputs, its judge). A file under a component name
+  that this build did not publish is never reused and never trusted: whatever the build does
+  with such a file (refusing the store, or treating the name as a host fault) happens before
+  any paid call. A test counts `build_fn` calls (zero for the reused candidate) and checks
+  that the checks still ran. Another test plants a different source's real component under a
+  name and shows it is not accepted.
 - [ ] A4. **Aliases at save.** `save` refuses, before anything is signed or written, a library in
   which entries sharing a component name carry different digests. Every alias is compared with
   the bytes on disk, not only the first one seen. Tested on `save` directly, since A3 makes this
@@ -155,7 +158,7 @@ Mutation-confirmed.
 - D1: the script test shows the engine output tail on failure.
 - D2: fake runner.
   - Removed: an exited container with the label and a dead creator.
-  - Left alone: running ones, ones with a live creator (including a reused pid with a different
+  - Left alone: running ones, ones with a live creator, and ones created in another pid namespace or on another host sharing the engine (a reused pid with a different start time counts as a dead creator, so its container is removed; amended after review round 1). Unlabelled ones are left alone too. (Old wording: including a reused pid with a different
     start time), and unlabelled ones.
   - An engine error is only a warning.
 - D3: allowlist accept and refuse cases.
