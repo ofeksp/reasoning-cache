@@ -87,8 +87,9 @@ the longer S transcript Opus writes; schema overhead from `live-lite`'s 212–1,
 **Worst case under the run's settings** (the guard's own arithmetic, every reply at full
 `max_tokens`, S's transcript and every carried B artifact at their caps of 8 KiB, written
 without escaping): S ≈ $0.37, B Phase 1 ≈ $0.50, 2 ≈ $0.58, 3 ≈ $0.67, 4 ≈ $0.74, J ≈ $0.42, T
-≈ $0.01: **≈ $3.29**. With every carried byte escaped six times (a reply made of `<` only, D62's
-padding) it would be ≈ $6.8; the cap stops such a run early.
+≈ $0.01: **≈ $3.29** (lead's estimate; the A5 test, pricing the requests as built, gives
+**$3.023503**, largest reservation $0.630283, B Phase 4). With every carried byte escaped six times (a reply made of `<` only, D62's
+padding) it would be ≈ $6.8 (A5 test: $4.870799); the cap stops such a run early.
 
 **Per-run cap: $4.00** (`Q6_CAP`): the guard's run cap and the D43 build budget are
 `min(ARC_BUDGET_USD, $4.00)`. The monthly ledger (D18, $200) applies unchanged. A5 makes the
@@ -97,17 +98,23 @@ if it exceeds $4.00 the PR says so and the lead revisits the caps before approva
 
 ## The command the user runs (after merge, from the main checkout at `origin/main`)
 ```sh
-(set -a; . ./.env; set +a; exec env -i HOME="$HOME" PATH="$PATH" \
-  ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY" ARC_LIVE=1 ARC_Q6_SPIKE=1 ARC_BUDGET_USD=4 \
-  cargo nextest run -p arc-build --all-features --locked --no-tests=fail \
-  --run-ignored only -E 'binary(=e2e_q6_spike)' --no-capture --retries 0)
+git fetch origin && test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" \
+  && test -z "$(git status --porcelain)" \
+  && cargo nextest run -p arc-build --all-features --locked --no-run \
+  && ANTHROPIC_API_KEY="$(. ./.env; printf %s "$ANTHROPIC_API_KEY")" \
+     ARC_LIVE=1 ARC_Q6_SPIKE=1 ARC_BUDGET_USD=4 \
+     cargo nextest run -p arc-build --all-features --locked --no-tests=fail \
+     --run-ignored only -E 'binary(=e2e_q6_spike)' --no-capture --retries 0
 ```
-`env -i` hands cargo, its build scripts and the test only `HOME`, `PATH`, the key and the three
-run variables (spec review m2: plain `set -a` would export every `.env` entry, `HF_TOKEN`
-included, to every build script).
+Round 1 (security m1–m3, Codex B1/B2) replaced an `env -i` form: this one checks a clean
+`origin/main`, builds before the key is set, takes only the key from `.env` (a subshell sources it
+without exporting) as a shell assignment, so it is in no argument list, and keeps the caller's
+environment (`ARC_MONTHLY_BUDGET_USD`, `XDG_STATE_HOME`: the same ledger and monthly limit).
+The key is in the test process's environment during the run, as with `live-lite`; run it with no
+agent sessions active.
 It does not go through `scripts/gate` (a parallel tooling slice owns `scripts/`); `--retries 0`
 for the same reason as D62 (a retry is a new process, run id and cap). Agents never run it `[none]`: the settings' `ARC_LIVE=1` deny is a
-prefix rule and does not match a command that starts with `(set -a`, so the barriers are that
+prefix rule and does not match a command that starts with `git fetch`, so the barriers are that
 `.env` is unreadable to agents, the key is not in their environment (checked 2026-11-25,
 Follow-ups row of M5/04) and CLAUDE.md; the manager's D64 standing approval covers
 `scripts/live-lite` only (spec review m1). Expected wall time: 5–15 minutes (six Opus
@@ -122,8 +129,8 @@ runs in `gate test`.
   reply** as the transcript (D20), not a fixed one; J judges `live-lite`'s fixed case once
   (committee of one); T extracts the parameters **Phase 3 returned** from the seed query
   (`Builder::extract_parameters`, Stage 2's own path). No Phase 5, no generated code built or
-  run, no calibration pairs, no container. At most 7 `complete` calls (the client's own transport
-  retries inside a call are each reserved and settled by the guard, D34).
+  run, no calibration pairs, no container. At most 7 `complete` calls (the guard reserves once per
+  `complete` call; the client's transport retries inside it are not reserved separately, D34).
 - [ ] **A2 Opt-in.** The live test is `#[ignore = "live: …"]` in a test binary named
   `e2e_q6_spike`. Order: first, without `ARC_Q6_SPIKE=1` it makes no call, touches no file
   and passes with a printed "skipped" line whatever else is set, so a plain `scripts/gate live`
@@ -147,7 +154,7 @@ runs in `gate test`.
   and each carried artifact at its cap, written without escaping, every reply at full
   `max_tokens`, the guard's own `PriceTable::max_cost`), prints it and the largest single
   reservation, and asserts the sum is ≤ `Q6_CAP`. It also prints D62's padded figure (every
-  carried byte escaped six times), which exceeds the cap (~$6.8): accepted, since the guard
+  carried byte escaped six times), which exceeds the cap ($4.870799 by the A5 test): accepted, since the guard
   refuses any call that would pass the cap, so such a run stops early and spends at most $4.00
   (spec review m3). The PR quotes both numbers; the handoff repeats them with this spec's expected
   figure.
