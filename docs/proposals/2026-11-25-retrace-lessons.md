@@ -1,6 +1,6 @@
 # Proposal: Park three lessons from ReTrace (arXiv:2611.14492) until their milestone
 
-**Status:** proposed
+**Status:** accepted: linked from `docs/PLAN.md` (M5 "Roadmap from the architecture review" notes and the M6 row) as spec inputs; nothing built now
 **Date:** 2026-11-25 **From:** discussion session "ReTrace paper review"
 **Area:** M6 master-cache merge (`arc-build`), M5/M6 serve accept-or-miss decision, M6 judge
 ablation; docs only for now **Starts from:** discussion of Hou et al., *ReTrace: Distilling
