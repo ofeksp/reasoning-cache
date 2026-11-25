@@ -34,6 +34,9 @@ A change is done only when `scripts/gate test` passes. Never bypass hooks (`--no
   `cargo deny check`. Remove unused ones (machete runs in hooks).
 - **Errors**: `thiserror` in library crates, `anyhow` only in `arc-cli`. No
   `unwrap`/`expect`/`panic!` outside tests (clippy enforces this). Return errors.
+- **Processes**: all agents share one machine (other worktrees, gates, `merge-pr`). Never use
+  `pkill`, `killall` or any kill by name or pattern; kill only PIDs you started yourself. Twice a
+  pattern kill stopped another session's merge gate (2026-11-24, 2026-11-25).
 - **unsafe** is denied workspace-wide. If it is truly needed, `#[allow(unsafe_code)]` goes on
   the smallest scope with a `// SAFETY:` comment, plus a security reviewer.
 - **Paper fidelity**: when you implement a paper concept, cite the section in a doc comment.
