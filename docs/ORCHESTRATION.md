@@ -113,17 +113,21 @@ to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; i
   `scripts/bootstrap.sh`; re-run it after any `prek install` with other hook types): it hands
   `scripts/pre-push-gate` every pushed ref (git's stdin), and no file pattern decides whether it
   runs. prek installs only the pre-commit stage (a hook runner hands a hook only the first pushed
-  ref). Each pushed branch ref is judged by its net change, `git diff --name-only --no-renames
-  <base>...<new>` (base: the remote's old head when it is a local ancestor, else the local
-  `<remote>/main`; a git error, a missing `<remote>/main` or a push to a URL means "needs gate
-  test"): empty or docs-only (`docs/**`, `**/*.md`, `.claude/agents/**`) needs nothing; tags and
-  deletions need nothing. A ref that needs `gate test` passes on a matching pass stamp; else, when
-  the working tree (tracked and untracked, minus ignored) is that ref's tree, `gate test` runs once,
-  through the slot queue like any other run (no time limit unless `GATE_SLOT_WAIT` is set); else the
-  push is refused, naming every such ref: push it from a worktree where it is checked out. A
-  machine whose pre-push hook prek installed earlier runs the same script for the first pushed ref
-  only (the transitional `gate-test` entry of `.pre-commit-config.yaml`) until `scripts/install-hooks`
-  runs there. **`merge-pr --update` skip** (tooling/03,
+  ref). A checkout whose `scripts/pre-push-gate` predates that interface refuses the push. No
+  ref lines (everything up to date) means nothing to check. Each pushed branch ref is judged by
+  its net change, `git diff --name-only --no-renames <base>...<new>`: a missing local
+  `<remote>/main` (a push to a URL included) or a git error means "needs gate test"; else base is
+  the remote's old head when it is a local ancestor, else `<remote>/main`. Empty or docs-only
+  (`docs/**`, `**/*.md`, `.claude/agents/**`) needs nothing; tags and deletions need nothing. A ref
+  that needs `gate test` passes on a matching pass stamp; else, when the working tree (tracked and
+  untracked, minus ignored) is that ref's tree, `gate test` runs once, through the slot queue like
+  any other run (no time limit unless `GATE_SLOT_WAIT` is set), and the push goes through only if
+  the working tree is still that tree afterwards; else the push is refused, naming every such ref:
+  push it from a worktree where it is checked out. **Until `scripts/install-hooks` runs on a
+  machine the multi-ref dodge stays open there:** its prek-installed pre-push hook runs the same
+  script (the transitional `gate-test` entry of `.pre-commit-config.yaml`) for the first pushed
+  ref only, with a warning, basing a new branch on `<remote>/main`; `merge-pr`'s `gate full` is the
+  backstop. **`merge-pr --update` skip** (tooling/03,
   owner decision O1 (d)): for `merge-pr --update`'s own push of its update commit the hook runs
   `gate fast` instead of `gate test`, says so with the SHA and writes no stamp, only when all hold:
   a one-shot authorisation from that `merge-pr` run (`MERGE_PR_UPDATE_AUTH`, a file in a
