@@ -128,7 +128,7 @@ Plan: `docs/slices/quality/README.md`; triage: `docs/reviews/quality-2026-11-tri
   ≤ 1; the early stop killed the retry for ≤ 3 functions and never fired for ≥ 4). Stop rule now:
   median tries and failing share over all attempts, judged at build end; exit 3 for a saved cache
   with verdict `stop`. Accepted ~1,150 production lines (spec ~430): all spec/review-driven.
-  08b go sent to the M5/08 lead; add its assignment line when its PR opens.
+  08b PR #186 open (M5/08 lead, implementer round 2 in progress).
   **M5/08 spec merged (#181, D67; `docs/slices/M5/08-invocation-serve.md`):** sub-slices 08a–08g,
   each its own PR. The lead is idle until #180 (tracing) merges: then message it to start 08b
   (typed Phase 3), then 08c; 08d needs 08b. Add its assignment line when its first sub-slice PR
@@ -275,6 +275,7 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
 - **Active lead assignments** for `scripts/watch-leads` (label=pr:<n>|branch:<b>@<start epoch>):
   add one line per lead when spawning it, remove it at merge. Keep them in this
   paragraph (no blank line before them): `scripts/manager-status` reads them from here.
+  m5-08b=pr:186@1795629609
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user
