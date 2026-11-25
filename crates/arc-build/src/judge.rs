@@ -111,6 +111,11 @@ impl Judge {
         &self.budget
     }
 
+    /// J's verdict schema (D61 e), read-only, for the `live-lite` report (D62).
+    pub fn reply_schema(&self) -> &JsonSchema {
+        &self.schema
+    }
+
     /// The committee's verdict on `run` against `reference`. The case is checked against its
     /// caps before any call. Errors (client errors, truncation, oversized or persistently
     /// invalid replies) end the committee at once and are not a fail verdict.

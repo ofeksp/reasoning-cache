@@ -97,6 +97,15 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 # Cold (fresh worktree, no `target/`), before the memo lock they took up to 360 s, each process
 # building the same sources in turn behind the D35 target lock; measurements with the lock are in
 # the M4/07b PR. Killed after 3 × 60 s, like arc-host.
+# The live-lite run (D62, `scripts/gate live lite`, never run by agents): 19 sequential paid
+# calls, each bounded by the HTTP timeout and retry cap. The arc-build watchdog below would kill
+# it after 180 s, before its report; this allows an hour, enough to finish (print the report and
+# settle every reservation) unless calls hang to their full HTTP timeout and retries (600 s x 3
+# each). Must stay before the package override: nextest applies the first matching override.
+[[profile.default.overrides]]
+filter = 'package(arc-build) & binary(=e2e_live_lite)'
+slow-timeout = { period = "120s", terminate-after = 30 }
+
 [[profile.default.overrides]]
 filter = 'package(arc-build)'
 slow-timeout = { period = "60s", terminate-after = 3 }

@@ -50,6 +50,7 @@ the agents' judgement). A rule that keeps being broken with `[none]` is the next
 | `full` | e2e on replayed fixtures, cargo-deny, gitleaks full history, release build | every code PR, on its exact head, at merge | `scripts/merge-pr`, which runs it before merging |
 | `docs` | **not cumulative:** gitleaks full history only | PRs touching only `docs/**`, `**/*.md`, `.claude/agents/**` | `scripts/merge-pr`; `docs.yml` in CI |
 | `live` | e2e against the real API, budget-capped (`ARC_BUDGET_USD`, default $5) | only the user, by hand | `ARC_LIVE=1`, denied to agents |
+| `live lite` | **not cumulative:** one short call per role on Haiku 5.5, cap `min(ARC_BUDGET_USD, $0.25)`, per-call token and cost report (D62) | only the user, by hand | `ARC_LIVE=1`, denied to agents (the `scripts/gate live` deny covers it) |
 
 **Merging.** `scripts/merge-pr <n> <full-sha>` checks that the PR head is still that SHA, runs
 `scripts/gate-pr <n> full` (`docs` for a docs-only PR) on it in a clean worktree (posting the

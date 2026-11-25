@@ -87,6 +87,21 @@ impl Builder {
         b
     }
 
+    /// The reply schema `phase` sends (D61 e), read-only: Phases 1–4 and T's extraction (any
+    /// round); `None` for any other phase (J's is [`crate::Judge::reply_schema`]). For the
+    /// `live-lite` report (D62); the phases always send the schemas built in [`Self::new`].
+    pub fn reply_schema(&self, phase: Phase) -> Option<&JsonSchema> {
+        let s = &self.schemas;
+        match phase {
+            Phase::Isolation => Some(&s.isolation),
+            Phase::Decomposition => Some(&s.decomposition),
+            Phase::Parameters => Some(&s.parameters),
+            Phase::Planning => Some(&s.plan),
+            Phase::Extraction { .. } => Some(&s.extraction),
+            Phase::Judge { .. } | Phase::Implementation | Phase::Primitive { .. } => None,
+        }
+    }
+
     /// The build budget its calls are metered against (D43 g: spent and reserved).
     pub fn budget(&self) -> &Arc<BuildBudget> {
         &self.budget
