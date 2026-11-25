@@ -62,6 +62,7 @@ are #5 (deterministic false rejection in Phase 5), #10 (a paper rule missing fro
 - Home: fix/cleanup slice (builder parsing).
 
 **C4. A later build of an accepted helper's source overwrites its component: PARTIAL, minor.**
+- **Closed by M5/02b (D60 d):** publication never replaces an entry (`publish_component`), a component is reused only if this build published it, and `save` compares every alias with the bytes on disk.
 - Confirmed in part: `try_candidate` always rebuilds written source (`implement.rs:738-741`), and
   `build_component` renames over `<sha256(source)>.wasm` (`arc-host/src/function_build.rs:540`, `:635`).
 - It fails closed: `save` re-reads each component file and compares it with the pinned digest
@@ -93,6 +94,7 @@ are #5 (deterministic false rejection in Phase 5), #10 (a paper rule missing fro
 ## Codex majors (all re-rated)
 
 **C6. A held work/target lock blocks the deadline and the first Ctrl-C: DUPLICATE (D52 i(3)), minor.**
+- **Closed by M5/02b (D60 d):** the lock wait polls `try_lock` and the build's cancel flag, which a dropped build future sets, so the deadline and the first Ctrl-C end it.
 - Confirmed: `lock()` uses a blocking `File::lock` (`function_build.rs:576-583`), and
   `drop(runtime)` (`arc-cli/src/build.rs:314-317`) waits for it.
 - This is exactly D52 (i)(3). 07a handed it to slice 14 (`M4-07a-pipeline-caps.md:8-13`), but

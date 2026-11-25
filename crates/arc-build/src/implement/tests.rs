@@ -1847,7 +1847,7 @@ async fn cleanup_on_failure_paths() {
     assert_eq!(o.j.len(), 1);
     assert_eq!(wasm_files(e.cache.path()), Vec::<PathBuf>::new());
 
-    // A file that existed before the call is untouched (and, M5/02b A3, used, not rebuilt).
+    // A file that existed before the call is untouched (M5/02b A3: and never reused).
     let e = env();
     let gate = SourceGate::default();
     let before = memo_build(MODAL_RS, &gate, e.cache.path(), &build_config()).unwrap();

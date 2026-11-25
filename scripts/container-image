@@ -29,8 +29,9 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 start=$SECONDS
 
-# How many of a failed step's last output lines are shown (M5/02b D1).
+# How much of a step's output is shown (M5/02b D1): the last lines, within the last bytes.
 tail_lines=60
+tail_bytes=16384
 
 # Prints the last $tail_lines lines of the step's stdout and stderr to stderr (control
 # characters other than tab and newline removed), so a failed step can be diagnosed without
@@ -39,8 +40,11 @@ show_tail() {
   local what="$1" stream
   for stream in out err; do
     [[ -s "$work/$stream" ]] || continue
-    echo "container-image: last $tail_lines lines of $what's std$stream:" >&2
-    tail -n "$tail_lines" "$work/$stream" | LC_ALL=C tr -d '\000-\010\013-\037\177' >&2
+    echo "container-image: the end of $what's std$stream (at most $tail_lines lines, $tail_bytes bytes):" >&2
+    # Bytes first, so one huge line cannot get through (Codex M9).
+    tail -c "$tail_bytes" "$work/$stream" | tail -n "$tail_lines" |
+      LC_ALL=C tr -d '\000-\010\013-\037\177' >&2
+    echo >&2
   done
 }
 
@@ -82,5 +86,7 @@ fi
 echo "container-image: building $image with $runtime (one deadline of ${deadline}s for every step)"
 bounded "the image build" "$runtime" build --pull --label "org.reasoning-cache.inputs=$label" \
   --tag "$image" --file "$work/context/Containerfile" "$work/context"
+# The engine's output on success too (bounded as on failure).
+show_tail "the image build"
 bounded "the image inspect" "$runtime" image inspect --format '{{.Size}}' "$image"
 echo "container-image: built $image, $(cat "$work/out") bytes, inputs $label"

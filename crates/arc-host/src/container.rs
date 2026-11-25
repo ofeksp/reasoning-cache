@@ -61,6 +61,8 @@ pub(crate) const KIND_LABEL: &str = "org.reasoning-cache.container";
 pub(crate) const CREATOR_LABEL: &str = "org.reasoning-cache.creator";
 /// At most this many leftovers are removed by one sweep (one bounded `rm` call).
 const SWEEP_MAX: usize = 64;
+/// The time all creator checks of one sweep may take together (M5/02b D2, Codex M7).
+const SWEEP_CHECKS: Duration = Duration::from_secs(5);
 /// How long cleanup may take after a run's wall timeout (C2), and the margin of the
 /// in-container deadline over it (C3).
 pub(crate) const GRACE: Duration = Duration::from_secs(30);
@@ -262,6 +264,13 @@ impl ContainerJobs {
 
     fn unconfirmed(&self, job: &str) {
         self.lock().unconfirmed.push(job.to_owned());
+    }
+
+    /// The jobs whose removal was not confirmed since the last call (or [`Self::stop_all`]),
+    /// whoever received their error: a build abandoned at the deadline reports its job only
+    /// here (M5/02b B2, Codex M2).
+    pub fn take_unconfirmed(&self) -> Vec<String> {
+        std::mem::take(&mut self.lock().unconfirmed)
     }
 
     /// Stops every running container of this process and refuses new ones (C4): cancels each
@@ -516,23 +525,33 @@ impl ContainerBuild {
         self.inner.jobs.stop_all()
     }
 
+    /// [`ContainerJobs::take_unconfirmed`] on this environment's job table.
+    pub fn take_unconfirmed(&self) -> Vec<String> {
+        self.inner.jobs.take_unconfirmed()
+    }
+
     /// Removes the exited probe and build containers that an `arc` which no longer runs left
     /// behind (D60 d, M5/02b D2; `--rm` is off for the OOM read, so a killed `arc` leaves its
     /// container stopped). One bounded `ps` call lists the exited containers carrying
-    /// [`KIND_LABEL`]; those whose [`CREATOR_LABEL`] names a process that is gone, or a pid
-    /// reused by a process with another start time, are removed by one bounded `rm` (at most
+    /// [`KIND_LABEL`]; those whose [`CREATOR_LABEL`] is from this process's domain (pid
+    /// namespace and host boot, [`creator`]) and names a process that is gone, or a pid reused
+    /// by a process with another start time, are removed by one bounded `rm` (at most
     /// [`SWEEP_MAX`], and without `--force`, so a container that is running by then stays).
-    /// Never a running container, one whose creator is alive, or one without both labels.
+    /// Never a running container, one whose creator is alive, one from another domain (or with
+    /// this domain unknown), or one without both labels. The creator checks share one budget,
+    /// [`SWEEP_CHECKS`], each distinct label checked once; what is not checked in time stays.
     /// Returns the IDs removed. An engine error is the caller's to report as a warning: the
     /// sweep is the one cleanup besides the kills by job identity (narrowing 02a C1, D60 d).
     pub fn sweep_leftovers(&self) -> Result<Vec<String>, ContainerError> {
-        self.sweep_with(&creator::alive)
+        self.sweep_with(&creator::alive, SWEEP_CHECKS)
     }
 
-    /// [`Self::sweep_leftovers`] with `alive` telling whether a creator label's process runs.
+    /// [`Self::sweep_leftovers`] with `alive` telling whether a creator label's process runs,
+    /// and `budget` for all of those checks.
     pub(crate) fn sweep_with(
         &self,
         alive: &dyn Fn(&str) -> bool,
+        budget: Duration,
     ) -> Result<Vec<String>, ContainerError> {
         let format = match self.inner.runtime.kind {
             Kind::Docker => format!("{{{{.ID}}}} {{{{.Label \"{CREATOR_LABEL}\"}}}}"),
@@ -558,15 +577,30 @@ impl ContainerBuild {
             "--format",
             &format,
         ])?;
-        let dead: Vec<String> = (listed.lines())
-            .filter_map(|line| {
-                let (id, label) = line.trim().split_once(' ')?;
-                let id_ok =
-                    !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_hexdigit());
-                (id_ok && creator::parse(label).is_some() && !alive(label)).then(|| id.to_owned())
-            })
-            .take(SWEEP_MAX)
-            .collect();
+        let start = Instant::now();
+        let mut checked: BTreeMap<&str, bool> = BTreeMap::new();
+        let mut dead: Vec<String> = Vec::new();
+        for line in listed.lines() {
+            let Some((id, label)) = line.trim().split_once(' ') else {
+                continue;
+            };
+            let id_ok =
+                !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_hexdigit());
+            if !id_ok || !creator::same_domain(label) {
+                continue;
+            }
+            let is_alive = match checked.get(label) {
+                Some(known) => *known,
+                None if start.elapsed() >= budget => continue,
+                None => *checked.entry(label).or_insert_with(|| alive(label)),
+            };
+            if !is_alive {
+                dead.push(id.to_owned());
+                if dead.len() == SWEEP_MAX {
+                    break;
+                }
+            }
+        }
         if !dead.is_empty() {
             let mut args = vec!["rm"];
             args.extend(dead.iter().map(String::as_str));

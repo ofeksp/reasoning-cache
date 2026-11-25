@@ -386,3 +386,105 @@ fn b2_a_build_cancelled_before_it_starts_runs_nothing() {
         "the work directory was made"
     );
 }
+
+// ---- round 1 (M5/02b) -----------------------------------------------------------------------
+
+/// Codex M8: a Unix socket under the component name is the A1 conflict (`ENXIO` or
+/// `EOPNOTSUPP` on open), never a plain I/O error, and is left alone; so for
+/// `existing_component`.
+#[test]
+fn a1_a_unix_socket_under_the_name_is_the_conflict() {
+    // A short cache path: a socket path must fit `sun_path` (104 bytes on macOS).
+    let dir = tempfile::Builder::new()
+        .prefix("s")
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
+    let cache = dir.path().canonicalize().unwrap();
+    let path = cache.join(component_file_name(SOURCE));
+    let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let e = publish_component(&cache, SOURCE, b"BYTES").unwrap_err();
+    assert!(conflict_at(e, &path).contains("not a regular file"));
+    let e = existing_component(&cache, SOURCE, 16).unwrap_err();
+    assert!(conflict_at(e, &path).contains("not a regular file"));
+    assert!(
+        std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_socket()
+    );
+    assert_eq!(entries(&cache), [component_file_name(SOURCE)], "temp left");
+}
+
+/// Codex M3: a FIFO at the work or target lock path is refused at once (opened without
+/// blocking, then not a regular file), never waited on; the FIFO is left alone.
+#[test]
+fn b3_a_fifo_at_a_lock_path_is_refused_without_blocking() {
+    for which in ["work", "target"] {
+        let (_dir, base, cache) = base();
+        let config = fake_cargo_config(&base, "exit 1\n");
+        let lock = match which {
+            "work" => config.work_dir.join(".lock"),
+            _ => config.target_dir.join(crate::function_build::TARGET_LOCK),
+        };
+        private_dir_all(lock.parent().unwrap());
+        mkfifo(&lock);
+        let result = within(Duration::from_secs(10), move || {
+            build_component(SOURCE, &SourceGate::default(), &cache, &config)
+        });
+        match result {
+            Err(HostError::UnsafeWorkDir { path, problem }) => {
+                assert_eq!(path, lock, "{which}");
+                assert!(problem.contains("not a regular file"), "{which}: {problem}");
+            }
+            other => panic!("{which}: expected UnsafeWorkDir, got {other:?}"),
+        }
+        assert!(
+            std::fs::symlink_metadata(&lock)
+                .unwrap()
+                .file_type()
+                .is_fifo()
+        );
+    }
+}
+
+/// Codex M5: a child flag is cancelled with its parent (also when created after the parent's
+/// cancel), never the other way; cancelling one child leaves its siblings.
+#[test]
+fn b2_a_child_cancel_follows_its_parent() {
+    let parent = BuildCancel::default();
+    let (a, b) = (parent.child(), parent.child());
+    a.cancel();
+    assert!(a.is_cancelled() && !b.is_cancelled() && !parent.is_cancelled());
+    let grandchild = b.child();
+    parent.cancel();
+    assert!(b.is_cancelled() && grandchild.is_cancelled());
+    assert!(
+        parent.child().is_cancelled(),
+        "a child of a cancelled flag starts cancelled"
+    );
+    // The config's own flag is never handed out: one build's flag is a child of it.
+    let config = FunctionBuildConfig::new(Path::new("/c")).with_cancel(BuildCancel::default());
+    let (one, flag) = config.for_one_build();
+    flag.cancel();
+    assert!(one.is_cancelled() && !config.is_cancelled());
+}
+
+/// Codex M4: the macOS RSS measurement the host build's poll loop makes is bounded: the
+/// program behind it is killed and the call fails after its timeout (the build is then killed,
+/// fail closed), and a listing longer than a pipe buffer does not stall it.
+#[test]
+fn b2_the_timed_measurement_is_bounded_and_reads_long_output() {
+    let start = Instant::now();
+    let e = crate::rss::stdout_of("/bin/sleep", &["10"], Duration::from_millis(300)).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+    let script = "i=0; while [ $i -lt 20000 ]; do echo 12345678; i=$((i+1)); done";
+    let long = crate::rss::stdout_of("/bin/sh", &["-c", script], Duration::from_secs(20)).unwrap();
+    assert_eq!(long.len(), 20_000 * 9);
+    assert_eq!(crate::rss::GROUP_RSS_TIMEOUT, Duration::from_secs(2));
+}

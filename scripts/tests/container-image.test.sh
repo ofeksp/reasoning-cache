@@ -33,6 +33,10 @@ case "\$1" in
            i=0; while [ \$i -lt 100 ]; do echo "step \$i of the engine build" >&2; i=\$((i+1)); done
            printf 'ERROR: failed to solve\033[31m: exit code 1\n' >&2; exit 1
          fi
+         if [ "\${FAIL:-}" = longline ]; then
+           head -c 1048576 /dev/zero | tr '\0' x >&2; echo "LONG-LINE-END-MARKER" >&2; exit 1
+         fi
+         echo "engine says: build finished OK-MARKER" >&2
          exit 0 ;;
   image) [ "\${SLOW:-}" = inspect ] && exec sleep 30; echo 123456 ;;
 esac
@@ -53,6 +57,14 @@ rc=$(run DIGEST="$real")
 grep -q -- "build --pull --label org.reasoning-cache.inputs=$label --tag localhost/arc-guest-build:d60" "$tmp/calls" &&
   [ "$rc" = 0 ] && ok "labelled and tagged from arc container-context" || { bad "label (rc $rc)"; cat "$tmp/out" "$tmp/calls"; }
 grep -q "123456 bytes" "$tmp/out" && ok "prints the image size" || bad "size"
+grep -q "build finished OK-MARKER" "$tmp/out" && ok "shows the engine's output on success" ||
+  { bad "success output"; cat "$tmp/out"; }
+
+# M5/02b D1, Codex M9: one 1 MiB line is cut to the byte bound; its end survives.
+rc=$(run DIGEST="$real" FAIL=longline)
+size=$(wc -c <"$tmp/out" | tr -d ' ')
+[ "$rc" = 1 ] && grep -q "LONG-LINE-END-MARKER" "$tmp/out" && [ "$size" -lt 20000 ] &&
+  ok "a huge output line is bounded by bytes ($size bytes shown)" || { bad "byte bound (rc $rc, $size bytes)"; head -c 2000 "$tmp/out"; }
 
 for step in context build inspect; do
   start=$(date +%s)

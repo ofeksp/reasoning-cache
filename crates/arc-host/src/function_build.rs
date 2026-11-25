@@ -185,24 +185,55 @@ pub struct FunctionBuildConfig {
 /// a build with a config holding it ([`FunctionBuildConfig::with_cancel`]) stops waiting for
 /// the work or target lock, kills its cargo process group or its container (by job identity)
 /// within one poll, and returns [`HostError::BuildCancelled`]; one not yet started is refused.
+/// A [`Self::child`] is cancelled with its parent (and on its own), never the other way.
 #[derive(Debug, Clone, Default)]
-pub struct BuildCancel(Arc<AtomicBool>);
+pub struct BuildCancel(Arc<CancelNode>);
+
+#[derive(Debug, Default)]
+struct CancelNode {
+    flag: Arc<AtomicBool>,
+    children: std::sync::Mutex<Vec<std::sync::Weak<CancelNode>>>,
+}
 
 impl BuildCancel {
-    /// Cancels every build holding this flag; it cannot be reset.
+    /// Cancels every build holding this flag or a child of it; it cannot be reset.
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.0.flag.store(true, Ordering::Relaxed);
+        let children = std::mem::take(&mut *lock_unpoisoned(&self.0.children));
+        for child in children.iter().filter_map(std::sync::Weak::upgrade) {
+            Self(child).cancel();
+        }
     }
 
-    /// Whether [`Self::cancel`] ran.
+    /// Whether this flag (or an ancestor) was cancelled.
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.flag.load(Ordering::Relaxed)
     }
 
-    /// The shared flag (polled by the runners).
-    pub(crate) fn flag(&self) -> &Arc<AtomicBool> {
-        &self.0
+    /// A new flag cancelled when this one is (already cancelled if this one is), and on its
+    /// own without touching this one: one build's flag under its caller's (M5/02b, Codex M5).
+    #[must_use]
+    pub fn child(&self) -> Self {
+        let child = Self::default();
+        let mut children = lock_unpoisoned(&self.0.children);
+        children.retain(|c| c.strong_count() > 0);
+        children.push(Arc::downgrade(&child.0));
+        drop(children);
+        // After registering, so a concurrent `cancel` is never missed.
+        if self.is_cancelled() {
+            child.cancel();
+        }
+        child
     }
+
+    /// The flag the runners poll (set by [`Self::cancel`] on this node or an ancestor).
+    pub(crate) fn flag(&self) -> &Arc<AtomicBool> {
+        &self.0.flag
+    }
+}
+
+fn lock_unpoisoned<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl FunctionBuildConfig {
@@ -233,9 +264,18 @@ impl FunctionBuildConfig {
         self
     }
 
-    /// The cancel flag of this config's builds.
-    pub fn cancel(&self) -> &BuildCancel {
-        &self.cancel
+    /// Whether this config's builds are cancelled (they are refused before they start).
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    /// This config for one build that its caller can cancel on its own (a dropped future):
+    /// its flag is a [`BuildCancel::child`] of this config's, so cancelling this config still
+    /// stops it (M5/02b B2, Codex M5). Returns the config and the build's flag.
+    #[must_use]
+    pub fn for_one_build(&self) -> (Self, BuildCancel) {
+        let cancel = self.cancel.child();
+        (self.clone().with_cancel(cancel.clone()), cancel)
     }
 
     /// The default for `cache_dir`: work directory `<cache_dir>/.build`, target root
@@ -464,7 +504,10 @@ pub fn build_function(
 }
 
 /// [`build_function`] with an explicit configuration: [`build_component`], then
-/// [`publish_component`] (which never replaces an existing entry, D60 d).
+/// [`publish_component`] (which never replaces an existing entry, D60 d). Guest builds are not
+/// always byte-reproducible, so building a source whose component is already in `cache_dir`
+/// fails with [`HostError::ComponentConflict`] when the new bytes differ (after the compile);
+/// use [`build_component`] and publish only what you accepted.
 pub fn build_function_with_config(
     source: &str,
     gate: &SourceGate,
@@ -710,8 +753,11 @@ fn read_entry(dir: &OwnedFd, name: &str, max: u64) -> std::io::Result<Entry> {
     let file = match rustix::fs::openat(dir, name, flags, Mode::empty()) {
         Ok(fd) => File::from(fd),
         Err(Errno::NOENT) => return Ok(Entry::Missing),
-        // A symlink: `ELOOP` (some BSD file systems say `EMLINK`).
-        Err(Errno::LOOP | Errno::MLINK) => return Ok(Entry::NotRegular),
+        // A symlink: `ELOOP` (some BSD file systems say `EMLINK`); a Unix socket: `ENXIO`
+        // (Linux) or `EOPNOTSUPP` (macOS) (M5/02b A1, Codex M8).
+        Err(Errno::LOOP | Errno::MLINK | Errno::NXIO | Errno::OPNOTSUPP) => {
+            return Ok(Entry::NotRegular);
+        }
         Err(e) => return Err(e.into()),
     };
     let meta = file.metadata()?;
@@ -750,16 +796,30 @@ fn io_at(path: &Path) -> impl FnOnce(std::io::Error) -> HostError + use<> {
     move |source| HostError::Io { path, source }
 }
 
-/// Opens `path` and takes an exclusive `flock` on it, released when the file is dropped. While
-/// another holder has it, the wait polls `cancel` every [`LOCK_POLL`] and ends with
-/// [`HostError::BuildCancelled`] once it is set (D60 d, M5/02b B3, triage C6).
+/// Opens `path` (created `0600`; never through a symlink and never blocking, so a FIFO there
+/// cannot hold the build before it polls `cancel`; it must be a regular file) and takes an
+/// exclusive `flock` on it, released when the file is dropped. While another holder has it,
+/// the wait polls `cancel` every [`LOCK_POLL`] and ends with [`HostError::BuildCancelled`] once
+/// it is set (D60 d, M5/02b B3, triage C6, Codex M3).
 pub(crate) fn lock(path: &Path, cancel: &AtomicBool) -> Result<File, HostError> {
-    let file = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
-        .map_err(io_at(path))?;
+    use rustix::fs::{Mode, OFlags};
+    use rustix::io::Errno;
+    let not_regular = || HostError::UnsafeWorkDir {
+        path: path.to_owned(),
+        problem: "the lock file is not a regular file (a symlink, FIFO or other entry); \
+                  remove it",
+    };
+    let flags =
+        OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = match rustix::fs::open(path, flags, Mode::from_raw_mode(0o600)) {
+        Ok(fd) => File::from(fd),
+        // A symlink (`ELOOP`), or a FIFO without a reader (`ENXIO`).
+        Err(Errno::LOOP | Errno::NXIO | Errno::MLINK) => return Err(not_regular()),
+        Err(e) => return Err(io_at(path)(e.into())),
+    };
+    if !file.metadata().map_err(io_at(path))?.is_file() {
+        return Err(not_regular());
+    }
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(file),

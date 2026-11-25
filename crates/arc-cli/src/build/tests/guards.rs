@@ -279,6 +279,10 @@ fn d2_a_sweep_engine_error_does_not_stop_the_build() {
     let e = ran.result.as_ref().unwrap_err();
     assert!(e.message.contains("live client"), "{}", e.message);
     assert!(ran.asked.iter().any(|k| k == "ARC_LIVE"), "{:?}", ran.asked);
+    assert!(
+        engine.calls().iter().any(|c| c[0] == "ps"),
+        "the failing sweep ran"
+    );
 }
 
 /// A1: the live config builds in the checked container (every candidate and the D52 f probe
@@ -669,4 +673,76 @@ fn c1_an_ancestor_of_the_real_key_dir_behind_a_symlink_is_refused() {
     std::os::unix::fs::symlink(elsewhere.join("real"), dir.path().join("home")).unwrap();
     let key_dir = dir.path().join("home/state/reasoning-cache");
     assert_key_refusal(&elsewhere, &key_dir);
+}
+
+// ---- M5/02b round 1 ---------------------------------------------------------------------------
+
+/// Spec 4, tests m5 (round 1): the second signal exits at once with 130 after saying so; the
+/// first only prints the stopping line and is handed on. One signal alone never exits.
+#[tokio::test]
+async fn a_second_signal_exits_130_naming_it() {
+    let said = std::sync::Mutex::new(Vec::<String>::new());
+    let code = std::sync::Mutex::new(None);
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+    tx.send("SIGINT").await.unwrap();
+    tx.send("SIGTERM").await.unwrap();
+    let say = |s: &str| said.lock().unwrap().push(s.to_owned());
+    let exit = |c| *code.lock().unwrap() = Some(c);
+    relay_signals(rx, first_tx, say, exit).await;
+    assert_eq!(first_rx.await.unwrap(), "SIGINT");
+    let said = said.into_inner().unwrap();
+    assert_eq!(said[0], STOPPING);
+    assert!(
+        said[1].contains("SIGTERM again: exiting now without cleanup"),
+        "{said:?}"
+    );
+    assert_eq!(code.into_inner().unwrap(), Some(i32::from(INTERRUPTED)));
+    // One signal, then no more: no exit.
+    let code = std::sync::Mutex::new(None);
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let (first_tx, _first_rx) = tokio::sync::oneshot::channel();
+    tx.send("SIGINT").await.unwrap();
+    drop(tx);
+    relay_signals(rx, first_tx, |_| {}, |c| *code.lock().unwrap() = Some(c)).await;
+    assert_eq!(code.into_inner().unwrap(), None);
+}
+
+/// Codex M2 (round 1): a container removal left unconfirmed by a build that was abandoned
+/// (here cancelled, as the deadline's drop does) is still reported, naming the job, once the
+/// runtime has drained without an interrupt.
+#[test]
+fn an_unconfirmed_removal_after_the_deadline_is_reported() {
+    let engine = FakeEngine::working().with_blocking_builds(Duration::from_secs(60));
+    let dir = private_tempdir();
+    let check = |c: &FunctionBuildConfig, j: &ContainerJobs| engine.check_in(c, j);
+    let config = live_build_config(
+        &dir.path().join("store"),
+        &|_| None,
+        &check,
+        &ContainerJobs::default(),
+    )
+    .unwrap();
+    let _ = engine.clone().with_failing("rm");
+    let container = config.container().cloned();
+    let cancel = arc_host::function_build::BuildCancel::default();
+    let config = config.with_cancel(cancel.clone());
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let cache = dir.path().join("cache");
+    runtime.spawn_blocking(move || {
+        let source = "pub fn run() -> Result<(), String> {\n    Ok(())\n}\n";
+        let _ =
+            arc_host::build_component(source, &arc_host::SourceGate::default(), &cache, &config);
+    });
+    wait_started(&engine, "build");
+    cancel.cancel();
+    let note = drain_then_report(runtime, container.as_ref()).expect("no note");
+    let job = engine.jobs("build").pop().unwrap();
+    assert!(note.contains(&job), "{note}");
+    assert!(note.contains("not confirmed"), "{note}");
+    // Nothing left to report a second time.
+    assert_eq!(container.unwrap().take_unconfirmed(), Vec::<String>::new());
 }

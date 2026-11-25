@@ -362,9 +362,21 @@ pub(crate) fn stop_then_drain(
     runtime: tokio::runtime::Runtime,
     container: Option<&ContainerBuild>,
 ) -> Option<String> {
-    let note = unconfirmed_note(&container.map_or_else(Vec::new, ContainerBuild::stop_all));
+    let mut jobs = container.map_or_else(Vec::new, ContainerBuild::stop_all);
     drop(runtime);
-    note
+    jobs.extend(container.map_or_else(Vec::new, ContainerBuild::take_unconfirmed));
+    unconfirmed_note(&jobs)
+}
+
+/// Without an interrupt: drops `runtime` (waiting for its blocking tasks, so a build abandoned
+/// at the deadline has finished removing its container), then a note naming any container
+/// whose removal was not confirmed, whoever received that error (M5/02b B2, Codex M2).
+pub(crate) fn drain_then_report(
+    runtime: tokio::runtime::Runtime,
+    container: Option<&ContainerBuild>,
+) -> Option<String> {
+    drop(runtime);
+    unconfirmed_note(&container.map_or_else(Vec::new, ContainerBuild::take_unconfirmed))
 }
 
 /// The one client of the build (D53 b): replay with `--replay`, else the paid client, which
@@ -523,11 +535,16 @@ pub(crate) fn run_with_key(
     let unconfirmed = if outcome.is_err() {
         stop_then_drain(runtime, container.as_ref())
     } else {
-        drop(runtime);
-        None
+        drain_then_report(runtime, container.as_ref())
     };
     match outcome {
-        Ok(result) => result.map_err(RunError::from),
+        Ok(Ok(())) => {
+            if let Some(unconfirmed) = unconfirmed {
+                note(&format!("warning: arc build{unconfirmed}"));
+            }
+            Ok(())
+        }
+        Ok(Err(message)) => Err(RunError::from(message + &unconfirmed.unwrap_or_default())),
         Err(signal) => {
             let mut e = interrupted(signal, &store_dir, had_manifest);
             e.message.extend(unconfirmed);
@@ -588,31 +605,52 @@ pub(crate) fn watch_signals() -> io::Result<tokio::sync::oneshot::Receiver<&'sta
                     }
                 };
                 let _ = ready_tx.send(Ok(()));
-                let next =
-                    async |interrupt: &mut tokio::signal::unix::Signal,
-                           terminate: &mut tokio::signal::unix::Signal| {
-                        tokio::select! {
+                let (names_tx, names_rx) = tokio::sync::mpsc::channel(4);
+                let forward = async move {
+                    loop {
+                        let name = tokio::select! {
                             Some(()) = interrupt.recv() => "SIGINT",
                             Some(()) = terminate.recv() => "SIGTERM",
                             else => std::future::pending().await,
+                        };
+                        if names_tx.send(name).await.is_err() {
+                            break;
                         }
-                    };
-                let first = next(&mut interrupt, &mut terminate).await;
-                note(STOPPING);
-                let _ = first_tx.send(first);
-                let second = next(&mut interrupt, &mut terminate).await;
-                note(&format!(
-                    "arc build: {second} again: exiting now without cleanup; the store's lock \
-                     file and new components may be left behind, and a running guest build \
-                     may keep going in the background, bounded by its CPU limit"
-                ));
-                std::process::exit(i32::from(INTERRUPTED));
+                    }
+                };
+                let exit = |code| std::process::exit(code);
+                tokio::join!(forward, relay_signals(names_rx, first_tx, note, exit));
             });
         })?;
     ready_rx
         .recv()
         .map_err(|_| io::Error::other("the signal thread ended"))??;
     Ok(first_rx)
+}
+
+/// What [`watch_signals`] does with the signal names in `names`: the first prints [`STOPPING`]
+/// at once (`say`) and is handed to `first`; a second prints that `arc` exits without cleanup
+/// and calls `exit` with [`INTERRUPTED`] (in `arc build`, `std::process::exit`).
+pub(crate) async fn relay_signals(
+    mut names: tokio::sync::mpsc::Receiver<&'static str>,
+    first: tokio::sync::oneshot::Sender<&'static str>,
+    say: impl Fn(&str),
+    exit: impl FnOnce(i32),
+) {
+    let Some(name) = names.recv().await else {
+        return;
+    };
+    say(STOPPING);
+    let _ = first.send(name);
+    let Some(second) = names.recv().await else {
+        return;
+    };
+    say(&format!(
+        "arc build: {second} again: exiting now without cleanup; the store's lock file and new \
+         components may be left behind, and a running guest build may keep going in the \
+         background, bounded by its CPU limit"
+    ));
+    exit(i32::from(INTERRUPTED));
 }
 
 /// `build`, unless `stop` completes first (checked first): then the build future is dropped
@@ -746,6 +784,10 @@ pub(crate) fn failure_text(failure: &BuildFailure) -> String {
     let hint = match &failure.error {
         BuildError::ManifestExists { dir } => format!(
             "\nto proceed, pass another --store DIR, or remove {} to rebuild it",
+            safe_path(dir)
+        ),
+        BuildError::LeftoverComponents { dir, .. } => format!(
+            "\nto proceed, pass another --store DIR, or remove {} (or its .wasm files)",
             safe_path(dir)
         ),
         BuildError::Locked { .. } => "\nanother build is using this store: wait for it to \
