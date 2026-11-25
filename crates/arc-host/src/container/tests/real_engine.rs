@@ -430,7 +430,8 @@ fn real_engine_the_sweep_removes_a_killed_arcs_stopped_container() {
     let build = cfg.container().unwrap();
     let mut killed = Command::new("sleep").arg("300").spawn().unwrap();
     let pid = killed.id();
-    let dead = format!("{pid}@{}", creator::start_time(pid).unwrap());
+    let start = creator::start_time(pid).unwrap();
+    let dead = format!("{pid}@{start}@{}", creator::domain().unwrap());
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let name = |what: &str| format!("arc-build-sweep{}-{n}-{what}", std::process::id());
     let image = build.image_id().to_owned();
@@ -456,6 +457,8 @@ fn real_engine_the_sweep_removes_a_killed_arcs_stopped_container() {
         false,
     );
     run("unlabelled", &[], &["/bin/true"], false);
+    let foreign = format!("{pid}@{start}@ffffffffffffffff");
+    run("foreign", &label(&foreign), &["/bin/true"], false);
     run("running", &label(&dead), &["/bin/sleep", "120"], true);
     killed.kill().unwrap();
     killed.wait().unwrap();
@@ -466,11 +469,11 @@ fn real_engine_the_sweep_removes_a_killed_arcs_stopped_container() {
         !exists(build, &name("dead")),
         "the killed arc's container stayed"
     );
-    for what in ["live", "unlabelled", "running"] {
+    for what in ["live", "unlabelled", "running", "foreign"] {
         assert!(exists(build, &name(what)), "{what} was removed");
     }
     assert!(running(build, &name("running")));
-    for what in ["live", "unlabelled", "running"] {
+    for what in ["live", "unlabelled", "running", "foreign"] {
         runtime(build, &["rm", "--force", &name(what)]);
     }
 }
