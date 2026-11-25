@@ -845,14 +845,14 @@ fn reply_bytes(text: &str) -> u64 {
 
 /// The d1 workload with the lm-calling root (morning 26), two rounds: 7 B, 6 J, 2 T calls,
 /// 3 builds; the root is dispatched four times (Phase 5, Stage 1, two rounds), each one `lm`.
-/// T extracts `26.0`, then `28`, so each round's evidence differs from every earlier run and J
+/// T extracts `27`, then `28`, so each round's evidence differs from every earlier run and J
 /// judges it (no D56 reuse in these cap tests).
 fn usage_rig(caps: PipelineCaps) -> (Rig, Vec<String>) {
     let mut c = cfg(2);
     c.caps = caps;
     let rig = Rig::new(c);
     let mut models = attempt_replies(&analysis_with(26), &root_lm_rs());
-    models.extend([extracted(26.0, 0.5), extracted(28, 0.5)]);
+    models.extend([extracted(27, 0.5), extracted(28, 0.5)]);
     rig.script(&models, &[PASS; 6]);
     for _ in 0..4 {
         rig.prims.push_raw(haiku_reply("yes"));

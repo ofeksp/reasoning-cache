@@ -594,8 +594,9 @@ struct Numeral {
     exact: Option<i128>,
 }
 
-/// The value of every numeral in `text` that is not part of a word: an optional `-` (not
-/// after a letter or digit), digits with optional thousands groups (`,` + exactly three
+/// The value of every numeral in `text` that is not part of a word: an optional `-` or `\u{2212}`
+/// (not after a letter or digit), right before the digits or before one currency symbol
+/// (`-$5` is -5; D67 a), digits with optional thousands groups (`,` + exactly three
 /// digits), an optional `.` + digits, an optional exponent (`e` or `E`, an optional sign,
 /// digits; D57 o). A leading `.5` reads as 0.5.
 fn numerals(text: &str) -> Vec<Numeral> {
@@ -652,8 +653,15 @@ fn numerals(text: &str) -> Vec<Numeral> {
         if before.is_some_and(word) || after.is_some_and(word) {
             continue;
         }
+        // A sign right before the digits, or before one currency symbol (`-$5`); `-` or the
+        // Unicode minus, not after a word.
+        let mut back = text[..start].chars().rev().peekable();
+        let currency = |c: &char| {
+            CodePointMapData::<GeneralCategory>::new().get(*c) == GeneralCategory::CurrencySymbol
+        };
+        back.next_if(currency);
         let negative =
-            before == Some('-') && !text[..start - 1].chars().next_back().is_some_and(word);
+            matches!(back.next(), Some('-' | '\u{2212}')) && !back.next().is_some_and(word);
         let exact = exact_integer(&num);
         if let Ok(v) = num.parse::<f64>() {
             out.push(Numeral {

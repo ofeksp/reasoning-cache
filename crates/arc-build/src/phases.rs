@@ -262,7 +262,13 @@ impl Builder {
                 param.valid_range = validate::canonical_range(&param.valid_range).to_owned();
             }
             match contracts {
-                Some(c) if problems.is_empty() => Ok((p, c)),
+                Some(c) if problems.is_empty() => {
+                    // Integer seeds as JSON integers (D67 a, B4): Stage 1 runs on them.
+                    for (param, contract) in p.parameters.iter_mut().zip(&c.parameters) {
+                        validate::contract::canonicalize(contract, &mut param.value);
+                    }
+                    Ok((p, c))
+                }
                 _ => Err(problems),
             }
         };

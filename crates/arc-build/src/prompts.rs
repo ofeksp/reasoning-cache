@@ -86,12 +86,15 @@ numbered from 1. Every slot {{1}}..{{n}} must appear; use no other double braces
   - \"valid_range\" (string: which values are valid, in words),
   - \"kind\" (string): the kind of the value, or of every element of a list, table or record: \
 \"integer\" (a whole number), \"number\", \"money\" (in currency units: 2.5 for \"$2.50\"), \
-\"percent\" (the number before %: 25 for \"25%\"), \"text\" (at most 256 bytes) or \"boolean\",
+\"percent\" (the number before %: 25 for \"25%\"), \"text\" (at most 256 bytes), \"boolean\", \
+or \"mixed\" for a list, table or record whose elements differ (e.g. names beside counts: \
+each a number or a text),
   - \"shape\" (string): \"scalar\", \"list\", \"table\" (rows of scalars) or \"record\" (named \
 scalars); a list, table or record has 1 to 64 elements per level,
   - \"min\", \"max\" (number or null): inclusive bounds of every numeric element valid for any \
-similar problem (e.g. min 0 for a count), null when there is none; always null for text and \
-boolean. The value in this input must fit its own kind, shape and bounds.
+similar problem (e.g. min 0 for a count), null when there is none; always null for text, \
+boolean and mixed. The value in this input must fit its own kind, shape and bounds; record \
+field names are short texts.
 - \"answer\": the same \"kind\", \"shape\", \"min\" and \"max\" for the final answer of every \
 valid instance (e.g. kind \"integer\", min 0 for a whole number of apples); the expected output \
 must fit it.
@@ -99,9 +102,11 @@ must fit it.
 valid instance meets, each {\"name\", \"first\", \"second\"} with slot numbers (1 for {{1}}): \
 \"integral_product\" (first × second is a whole number, e.g. a fraction of a count of apples), \
 \"integral_quotient\" (first ÷ second is a whole number) or \"at_most\" (first ≤ second). The \
-values in this input must meet them. Write [] when there are none.
-- \"other_conditions\" (boolean): true when a valid_range states a condition between \
-parameters that the listed names cannot express.";
+values in this input must meet them. A percent slot counts as its value / 100 (33 for \
+\"33%\" is 0.33). At most 16; write [] when there are none.
+- \"other_conditions\" (boolean): true when a valid_range states any restriction, on one \
+parameter or between several, that the kinds, bounds and listed conditions cannot express \
+(e.g. \"a multiple of 5\").";
 
 /// Phase 4 task.
 pub const PLANNING: &str = "\

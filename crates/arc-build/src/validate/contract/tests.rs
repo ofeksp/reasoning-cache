@@ -310,7 +310,7 @@ fn answer_contract_against_the_expected_output() {
     );
     one_rule(
         &rules(c(Kind::Integer, Shape::Scalar, Some(9.0), Some(1.0)), "36"),
-        "the answer min 9 is greater",
+        "the answer min 9.0 is greater",
     );
 }
 
@@ -391,3 +391,5 @@ fn every_name_round_trips() {
         assert_eq!(serde_json::to_value(r).unwrap(), json!(r.name()));
     }
 }
+
+mod round1;

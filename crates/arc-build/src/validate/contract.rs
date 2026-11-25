@@ -1,5 +1,6 @@
-//! The parameter contracts of Phase 3 (D67 a): the one contract check ([`check`]) and Phase
-//! 3's rules for the contracts themselves ([`contracts`]).
+//! The parameter contracts of Phase 3 (D67 a): the one contract check ([`check`],
+//! [`check_outputs`]), the rules on the contracts alone ([`Contracts::problems`], what a
+//! loader can re-check) and Phase 3's rules with the seed and Phase 1 ([`contracts`]).
 //!
 //! §2.2.1 Phase 3 describes each parameter in prose (description, format example, valid range)
 //! and §2.2.2 IS2 has T extract the values from a new query; the paper checks neither value.
@@ -8,12 +9,18 @@
 //! with [`check`]: Phase 3's seed values, every Stage 2 extraction (a value that breaks it fails
 //! the round before the root runs) and, later, every value extracted at serve. One function,
 //! so the three cannot drift apart.
+//!
+//! Numbers are compared exactly: JSON integers as integers (beyond 2^53 too), a float against
+//! an integer without rounding the integer, so a bound or `at_most` never loses an order that
+//! the JSON text states.
 
+use std::cmp::Ordering;
 use std::fmt;
 
+use arc_core::Outputs;
 use serde_json::{Number, Value};
 
-use super::{numerals, quote};
+use super::{is_format_char, numerals, quote};
 use crate::artifacts::{
     Condition, ConditionReply, Contract, ContractReply, Contracts, Isolation, Kind, Parameter,
     Parameters, ParametersReply, Relation, Shape,
@@ -22,22 +29,30 @@ use crate::artifacts::{
 /// Most elements of a list, table row list, table row or record (per level).
 pub const MAX_ELEMENTS: usize = 64;
 
-/// Longest text leaf, in bytes.
+/// Longest text leaf or record field name, in bytes.
 pub const MAX_TEXT_BYTES: usize = 256;
 
 /// The largest integer magnitude (2^53): every integer up to it is exact as an `f64`.
 pub const MAX_INTEGER: u64 = 1 << 53;
 
-/// How far a product or quotient may be from a whole number and still count as one, relative
-/// to its magnitude (at least 1): `30 × 0.1` is `3.0000000000000004` in `f64`.
-pub const INTEGRAL_TOLERANCE: f64 = 1e-9;
+/// Most conditions one Phase 3 reply may list.
+pub const MAX_CONDITIONS: usize = 16;
+
+/// The floating-point rounding error a product or quotient of non-integer operands may carry
+/// and still count as whole, in ULPs of the result (`30 × 0.1` is `3.0000000000000004`): never
+/// half a unit, unlike a relative tolerance at large magnitudes.
+pub const INTEGRAL_ULPS: f64 = 4.0;
+
+/// 2^52: from here every `f64` is whole, so a non-integer result this large breaks the condition
+/// (it cannot be told from a whole number).
+const MAX_FLOAT_RESULT: f64 = 4_503_599_627_370_496.0;
 
 /// Which rule a value broke (D67 a): serve reports them as `value-type`, `value-range` and
 /// `condition`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ViolationKind {
-    /// Wrong arity, shape, size or leaf kind (an integer beyond ±2^53, a text leaf too long or
-    /// holding `{{`, a null).
+    /// Wrong arity, shape, size or leaf kind (an integer beyond ±2^53, a text leaf or record
+    /// name too long, blank, holding `{{` or a control character, a null).
     Type,
     /// A numeric leaf outside its inclusive bounds.
     Range,
@@ -68,9 +83,9 @@ impl Violation {
 }
 
 /// The contract check (D67 a, B4): `values` (slot order, records as JSON objects) against
-/// `contracts`. Per slot, the first broken rule of its value ([`check_value`]); then every
-/// condition whose two slots passed. An empty list means the values fit. A wrong number of
-/// values is one [`ViolationKind::Type`] violation and nothing else is checked.
+/// `contracts`. Per slot, the first broken rule of its value; then every condition whose two
+/// slots passed. An empty list means the values fit. A wrong number of values is one
+/// [`ViolationKind::Type`] violation and nothing else is checked.
 ///
 /// Linear in the values' leaves (at most [`MAX_ELEMENTS`]² per slot), no recursion beyond a
 /// table's two levels.
@@ -91,39 +106,73 @@ pub fn check(contracts: &Contracts, values: &[&Value]) -> Vec<Violation> {
     }
     for (i, condition) in contracts.conditions.iter().enumerate() {
         let name = condition_name(i, condition);
-        let slot = |k: usize| -> Result<Option<f64>, Violation> {
-            let at = k.checked_sub(1).filter(|&at| at < want);
-            let at = at.ok_or_else(|| {
-                let m = format!("{name} names slot {{{{{k}}}}}, outside 1..={want}");
-                Violation::new(ViolationKind::Condition, m)
-            })?;
-            let c = &contracts.parameters[at];
-            if !c.kind.is_numeric() || c.shape != Shape::Scalar {
-                let m = format!("{name} names slot {{{{{k}}}}}, which is not a numeric scalar");
-                return Err(Violation::new(ViolationKind::Condition, m));
-            }
-            Ok(ok[at].then(|| values[at].as_f64()).flatten())
-        };
-        match (slot(condition.first), slot(condition.second)) {
-            (Err(v), _) | (_, Err(v)) => out.push(v),
-            (Ok(Some(a)), Ok(Some(b))) if !holds(condition.relation, a, b) => {
-                let m = format!("the values break {name}");
-                out.push(Violation::new(ViolationKind::Condition, m));
-            }
-            _ => {}
+        if let Some(problem) = slot_problem(contracts, condition) {
+            let m = format!("{name} {problem}");
+            out.push(Violation::new(ViolationKind::Condition, m));
+            continue;
+        }
+        let (a, b) = (condition.first - 1, condition.second - 1);
+        let passed = |at: usize| ok[at].then(|| operand(&contracts.parameters[at], values[at]));
+        if let (Some(Some(x)), Some(Some(y))) = (passed(a), passed(b))
+            && !holds(condition.relation, x, y)
+        {
+            let m = format!("the values break {name}");
+            out.push(Violation::new(ViolationKind::Condition, m));
         }
     }
     out
 }
 
-/// The first rule `value` breaks under `contract` (shape and sizes, then each leaf's kind and
-/// bounds, in order), named by `what`; `None` when it fits.
-pub fn check_value(contract: &Contract, value: &Value, what: &str) -> Option<Violation> {
+/// [`check`] on T's payload `outputs` (keyed by description), read in slot order by
+/// `descriptions` (a missing one is checked as `null`). When the values fit, every `integer`
+/// leaf is rewritten as a JSON integer ([`canonicalize`]), so the root is dispatched on `3`, not
+/// `3.0`. Stage 2 and serve call this one function.
+pub fn check_outputs(
+    contracts: &Contracts,
+    descriptions: &[&str],
+    outputs: &mut Outputs,
+) -> Vec<Violation> {
+    let null = Value::Null;
+    let values: Vec<&Value> = (descriptions.iter())
+        .map(|d| outputs.get(*d).unwrap_or(&null))
+        .collect();
+    let violations = check(contracts, &values);
+    if violations.is_empty() {
+        for (d, contract) in descriptions.iter().zip(&contracts.parameters) {
+            if let Some(value) = outputs.get_mut(*d) {
+                canonicalize(contract, value);
+            }
+        }
+    }
+    violations
+}
+
+/// Rewrites every `integer` leaf of `value` (one that passed [`check`] under `contract`) as a
+/// JSON integer: `3.0`, `1e2` and `-0` become `3`, `100` and `0` (D67 a, B4). Other kinds are
+/// left as they are.
+pub fn canonicalize(contract: &Contract, value: &mut Value) {
+    if contract.kind != Kind::Integer {
+        return;
+    }
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(|v| canonicalize(contract, v)),
+        Value::Object(fields) => fields.values_mut().for_each(|v| canonicalize(contract, v)),
+        Value::Number(n) => {
+            if let Some(i) = integer(n) {
+                *n = Number::from(i);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The first rule `value` breaks under `contract` (shape and sizes, record names, then each
+/// leaf's kind and bounds, in order), named by `what`; `None` when it fits.
+fn check_value(contract: &Contract, value: &Value, what: &str) -> Option<Violation> {
     let type_error = |m: String| Some(Violation::new(ViolationKind::Type, m));
-    let shape = contract.shape.name();
-    let sized = |n: usize, of: &str| {
+    let sized = |at: &str, n: usize, of: &str| {
         (!(1..=MAX_ELEMENTS).contains(&n)).then(|| {
-            let m = format!("{what} has {n} {of}, outside 1..={MAX_ELEMENTS}");
+            let m = format!("{at} has {n} {of}, outside 1..={MAX_ELEMENTS}");
             Violation::new(ViolationKind::Type, m)
         })
     };
@@ -132,121 +181,209 @@ pub fn check_value(contract: &Contract, value: &Value, what: &str) -> Option<Vio
             type_error(format!("{what} is not a scalar"))
         }
         (Shape::Scalar, leaf) => check_leaf(contract, leaf, what),
-        (Shape::List, Value::Array(items)) => sized(items.len(), "elements").or_else(|| {
+        (Shape::List, Value::Array(items)) => sized(what, items.len(), "elements").or_else(|| {
             let mut leaves = items.iter().enumerate();
             leaves.find_map(|(j, v)| check_leaf(contract, v, &format!("{what}[{j}]")))
         }),
-        (Shape::Table, Value::Array(rows)) => sized(rows.len(), "rows").or_else(|| {
+        (Shape::Table, Value::Array(rows)) => sized(what, rows.len(), "rows").or_else(|| {
             rows.iter().enumerate().find_map(|(r, row)| {
                 let at = format!("{what}[{r}]");
                 let Value::Array(cells) = row else {
                     return type_error(format!("{at} is not a row (a list of scalars)"));
                 };
-                let size = (!(1..=MAX_ELEMENTS).contains(&cells.len())).then(|| {
-                    let n = cells.len();
-                    let m = format!("{at} has {n} cells, outside 1..={MAX_ELEMENTS}");
-                    Violation::new(ViolationKind::Type, m)
-                });
-                size.or_else(|| {
+                sized(&at, cells.len(), "cells").or_else(|| {
                     let mut leaves = cells.iter().enumerate();
                     leaves.find_map(|(j, v)| check_leaf(contract, v, &format!("{at}[{j}]")))
                 })
             })
         }),
-        (Shape::Record, Value::Object(fields)) => sized(fields.len(), "fields").or_else(|| {
-            let mut leaves = fields.iter();
-            leaves.find_map(|(name, v)| check_leaf(contract, v, &format!("{what}.{}", quote(name))))
-        }),
+        (Shape::Record, Value::Object(fields)) => {
+            sized(what, fields.len(), "fields").or_else(|| {
+                fields.iter().find_map(|(name, v)| {
+                    let at = format!("{what}.{}", quote(name));
+                    match text_problem(name) {
+                        Some(why) => type_error(format!("{what} has a field name that {why}")),
+                        None => check_leaf(contract, v, &at),
+                    }
+                })
+            })
+        }
         (Shape::List | Shape::Table | Shape::Record, _) => {
-            type_error(format!("{what} is not a {shape}"))
+            type_error(format!("{what} is not a {}", contract.shape.name()))
         }
     }
 }
 
-/// One scalar leaf: its kind, then its bounds.
+/// Why `s` is not a valid text leaf or record field name: blank, over [`MAX_TEXT_BYTES`],
+/// holding `{{` (a slot marker) or a control or format character.
+fn text_problem(s: &str) -> Option<String> {
+    if s.trim().is_empty() {
+        Some("is blank".to_owned())
+    } else if s.len() > MAX_TEXT_BYTES {
+        Some(format!("is {} bytes, over {MAX_TEXT_BYTES}", s.len()))
+    } else if s.contains("{{") {
+        Some("contains \"{{\"".to_owned())
+    } else if let Some(c) = s.chars().find(|&c| c.is_control() || is_format_char(c)) {
+        let code = u32::from(c);
+        Some(format!(
+            "contains the control or format character U+{code:04X}"
+        ))
+    } else {
+        None
+    }
+}
+
+/// One scalar leaf: its kind, then its bounds (exact).
 fn check_leaf(contract: &Contract, leaf: &Value, what: &str) -> Option<Violation> {
     let kind = contract.kind;
     let shown = || quote(&leaf.to_string());
     let type_error = |why: String| Some(Violation::new(ViolationKind::Type, why));
-    let x = match (kind, leaf) {
-        (Kind::Text, Value::String(s)) => {
-            return if s.trim().is_empty() {
-                type_error(format!("{what} is a blank text"))
-            } else if s.len() > MAX_TEXT_BYTES {
-                let n = s.len();
-                type_error(format!("{what} is {n} bytes, over {MAX_TEXT_BYTES}"))
-            } else if s.contains("{{") {
-                type_error(format!("{what} contains \"{{{{\""))
-            } else {
-                None
-            };
+    let n = match (kind, leaf) {
+        (Kind::Text | Kind::Mixed, Value::String(s)) => {
+            return text_problem(s).and_then(|why| type_error(format!("{what} {why}")));
         }
-        (Kind::Boolean, Value::Bool(_)) => return None,
-        (Kind::Integer, Value::Number(n)) => {
-            let Some(x) = integer(n) else {
-                let v = shown();
-                return type_error(format!("{what} is {v}, not an integer within ±2^53"));
-            };
-            x
+        (Kind::Boolean, Value::Bool(_)) | (Kind::Mixed, Value::Number(_)) => return None,
+        (Kind::Integer, Value::Number(n)) if integer(n).is_none() => {
+            let v = shown();
+            return type_error(format!("{what} is {v}, not an integer within ±2^53"));
         }
-        (Kind::Number | Kind::Money | Kind::Percent, Value::Number(n)) => {
-            let Some(x) = n.as_f64().filter(|x| x.is_finite()) else {
-                return type_error(format!("{what} is {}, not finite", shown()));
-            };
-            x
-        }
+        (Kind::Integer | Kind::Number | Kind::Money | Kind::Percent, Value::Number(n)) => n,
         _ => {
             let (v, k) = (shown(), kind.name());
             return type_error(format!("{what} is {v}, not of kind {k}"));
         }
     };
-    let below = contract
-        .min
-        .as_ref()
-        .and_then(Number::as_f64)
-        .filter(|&min| x < min);
-    let above = contract
-        .max
-        .as_ref()
-        .and_then(Number::as_f64)
-        .filter(|&max| x > max);
-    let (bound, name) = match (below, above) {
-        (Some(min), _) => (min, "minimum"),
-        (_, Some(max)) => (max, "maximum"),
+    let x = num(n);
+    let (bound, side) = match (&contract.min, &contract.max) {
+        (Some(min), _) if cmp(x, num(min)) == Some(Ordering::Less) => (min, "below the minimum"),
+        (_, Some(max)) if cmp(x, num(max)) == Some(Ordering::Greater) => (max, "above the maximum"),
         _ => return None,
     };
-    let side = if name == "minimum" { "below" } else { "above" };
-    let m = format!("{what} is {}, {side} the {name} {bound}", shown());
+    let m = format!("{what} is {}, {side} {bound}", shown());
     Some(Violation::new(ViolationKind::Range, m))
 }
 
-/// 2^53 as an `f64` ([`MAX_INTEGER`]).
-const MAX_INTEGER_F64: f64 = 9_007_199_254_740_992.0;
-
-/// `n` as an `f64` when it is a whole number within ±2^53 (`3.0` is one).
-fn integer(n: &Number) -> Option<f64> {
-    let whole = match (n.as_i64(), n.as_u64()) {
-        (Some(i), _) => i.unsigned_abs() <= MAX_INTEGER,
-        (None, Some(u)) => u <= MAX_INTEGER,
-        (None, None) => n
-            .as_f64()
-            .is_some_and(|x| x.fract() == 0.0 && x.abs() <= MAX_INTEGER_F64),
-    };
-    whole.then(|| n.as_f64()).flatten()
+/// `n` as an `i64` when it is a whole number within ±2^53 (`3.0`, `1e2`, `-0` are).
+fn integer(n: &Number) -> Option<i64> {
+    let max = i64::try_from(MAX_INTEGER).ok()?;
+    if let Some(i) = n.as_i64() {
+        return (i.abs() <= max).then_some(i);
+    }
+    if n.as_u64().is_some() {
+        return None; // Above i64::MAX, so beyond 2^53.
+    }
+    let x = n.as_f64()?;
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        reason = "x is whole and within ±2^53, where the cast is exact"
+    )]
+    let whole = (x.fract() == 0.0 && x.abs() <= max as f64).then_some(x as i64);
+    whole
 }
 
-/// Whether `relation(a, b)` holds.
-fn holds(relation: Relation, a: f64, b: f64) -> bool {
-    match relation {
-        Relation::IntegralProduct => integral(a * b),
-        Relation::IntegralQuotient => b != 0.0 && integral(a / b),
-        Relation::AtMost => a <= b,
+/// A JSON number, exactly: an integer as written (within `i128`), else its `f64`.
+#[derive(Debug, Clone, Copy)]
+enum Num {
+    Int(i128),
+    Float(f64),
+}
+
+fn num(n: &Number) -> Num {
+    let int = (n.as_i64().map(i128::from)).or_else(|| n.as_u64().map(i128::from));
+    int.map_or_else(|| Num::Float(n.as_f64().unwrap_or(f64::NAN)), Num::Int)
+}
+
+impl Num {
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "only the float path of a condition, which allows rounding error"
+    )]
+    fn to_f64(self) -> f64 {
+        match self {
+            Num::Int(i) => i as f64,
+            Num::Float(x) => x,
+        }
+    }
+
+    /// `self × k`, exact for an integer that does not overflow.
+    fn times(self, k: u8) -> Num {
+        match self {
+            Num::Int(i) => i
+                .checked_mul(i128::from(k))
+                .map_or_else(|| Num::Float(self.to_f64() * f64::from(k)), Num::Int),
+            Num::Float(x) => Num::Float(x * f64::from(k)),
+        }
     }
 }
 
-/// Whether `x` is a whole number, within [`INTEGRAL_TOLERANCE`].
-fn integral(x: f64) -> bool {
-    x.is_finite() && (x - x.round()).abs() <= INTEGRAL_TOLERANCE * x.abs().max(1.0)
+/// The exact order of two numbers (`None` only for a NaN, which no JSON number is).
+fn cmp(a: Num, b: Num) -> Option<Ordering> {
+    match (a, b) {
+        (Num::Int(x), Num::Int(y)) => Some(x.cmp(&y)),
+        (Num::Int(x), Num::Float(y)) => int_vs_float(x, y),
+        (Num::Float(x), Num::Int(y)) => int_vs_float(y, x).map(Ordering::reverse),
+        (Num::Float(x), Num::Float(y)) => x.partial_cmp(&y),
+    }
+}
+
+/// `i` against `x` without rounding `i` to an `f64`.
+fn int_vs_float(i: i128, x: f64) -> Option<Ordering> {
+    if !x.is_finite() {
+        return x.partial_cmp(&0.0).map(Ordering::reverse);
+    }
+    let whole = x.trunc();
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "saturating: a whole part beyond i128 still orders correctly against any i"
+    )]
+    let w = whole as i128;
+    Some(i.cmp(&w).then_with(|| 0.0_f64.total_cmp(&(x - whole))))
+}
+
+/// A numeric scalar slot's value in a condition: the number and its divisor (100 for a
+/// `percent`, whose 33 is 0.33 in a product or a comparison).
+#[derive(Debug, Clone, Copy)]
+struct Operand {
+    num: Num,
+    per: u8,
+}
+
+fn operand(contract: &Contract, value: &Value) -> Option<Operand> {
+    let per = if contract.kind == Kind::Percent {
+        100
+    } else {
+        1
+    };
+    value.as_number().map(|n| Operand { num: num(n), per })
+}
+
+/// Whether `relation(a, b)` holds. `at_most` is exact; a product or quotient of integer
+/// operands (percent ones too) is whole exactly when its fraction divides out; otherwise the
+/// `f64` result is whole within [`INTEGRAL_ULPS`] and below 2^52. A zero divisor breaks
+/// `integral_quotient`.
+fn holds(relation: Relation, a: Operand, b: Operand) -> bool {
+    if relation == Relation::AtMost {
+        let order = cmp(a.num.times(b.per), b.num.times(a.per));
+        return matches!(order, Some(Ordering::Less | Ordering::Equal));
+    }
+    let quotient = relation == Relation::IntegralQuotient;
+    let (pa, pb) = (i128::from(a.per), i128::from(b.per));
+    if let (Num::Int(ia), Num::Int(ib)) = (a.num, b.num) {
+        let (top, bottom) = if quotient {
+            (ia.checked_mul(pb), pa.checked_mul(ib))
+        } else {
+            (ia.checked_mul(ib), pa.checked_mul(pb))
+        };
+        return matches!((top, bottom), (Some(t), Some(d)) if t.checked_rem(d) == Some(0));
+    }
+    let fa = a.num.to_f64() / f64::from(a.per);
+    let fb = b.num.to_f64() / f64::from(b.per);
+    let result = if quotient { fa / fb } else { fa * fb };
+    let tolerance = INTEGRAL_ULPS * f64::EPSILON * result.abs().max(1.0);
+    result.is_finite()
+        && result.abs() < MAX_FLOAT_RESULT
+        && (result - result.round()).abs() <= tolerance
 }
 
 /// How a problem names condition `i` (from 0): `condition 1 integral_product({{1}}, {{2}})`.
@@ -256,13 +393,82 @@ fn condition_name(i: usize, condition: &Condition) -> String {
     format!("condition {number} {relation}({{{{{first}}}}}, {{{{{second}}}}})")
 }
 
+/// Why `condition` cannot be evaluated on `contracts`: a slot outside `1..=n`, or one that is
+/// not a numeric scalar.
+fn slot_problem(contracts: &Contracts, condition: &Condition) -> Option<String> {
+    let n = contracts.parameters.len();
+    [condition.first, condition.second]
+        .into_iter()
+        .find_map(
+            |k| match k.checked_sub(1).and_then(|at| contracts.parameters.get(at)) {
+                None => Some(format!("names slot {{{{{k}}}}}, outside 1..={n}")),
+                Some(c) if !c.kind.is_numeric() || c.shape != Shape::Scalar => Some(format!(
+                    "names slot {{{{{k}}}}}, which is not a numeric scalar"
+                )),
+                Some(_) => None,
+            },
+        )
+}
+
+impl Contracts {
+    /// The rules on the contracts alone (D67 a, B2, B4): bounds only on numeric kinds and
+    /// `min ≤ max` (exact), `mixed` only for a list, table or record, at most
+    /// [`MAX_CONDITIONS`] conditions, each on two numeric scalar slots in `1..=n`; the answer's
+    /// contract too. What a loader can re-check with no seed values and no Phase 1.
+    pub fn problems(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        for (i, contract) in self.parameters.iter().enumerate() {
+            let what = format!("parameter {{{{{}}}}}", i + 1);
+            problems.extend(contract_problems(contract, &what));
+        }
+        let n = self.conditions.len();
+        if n > MAX_CONDITIONS {
+            problems.push(format!(
+                "there are {n} conditions, more than the cap of {MAX_CONDITIONS}"
+            ));
+        }
+        for (i, condition) in self.conditions.iter().enumerate() {
+            if let Some(problem) = slot_problem(self, condition) {
+                problems.push(format!("{} {problem}", condition_name(i, condition)));
+            }
+        }
+        problems.extend(contract_problems(&self.answer, "the answer"));
+        problems
+    }
+}
+
+/// One contract's own rules: bounds only on numeric kinds, `min ≤ max`, `mixed` not scalar.
+fn contract_problems(c: &Contract, what: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    if c.kind == Kind::Mixed && c.shape == Shape::Scalar {
+        problems.push(format!(
+            "{what} has kind mixed, which is only for a list, table or record"
+        ));
+    }
+    if !c.kind.is_numeric() {
+        let set: Vec<&str> = [("min", &c.min), ("max", &c.max)]
+            .into_iter()
+            .filter_map(|(name, b)| b.is_some().then_some(name))
+            .collect();
+        if !set.is_empty() {
+            let (k, set) = (c.kind.name(), set.join(" and "));
+            problems.push(format!(
+                "{what} has {set}, but kind {k} has no bounds: write null"
+            ));
+        }
+    } else if let (Some(min), Some(max)) = (&c.min, &c.max)
+        && cmp(num(min), num(max)) == Some(Ordering::Greater)
+    {
+        problems.push(format!("{what} min {min} is greater than its max {max}"));
+    }
+    problems
+}
+
 /// Phase 3's rules for `contracts` (D67 a, B2), given the parameters they describe and Phase
-/// 1's `isolation`: one contract per parameter; bounds only on numeric kinds, finite, `min ≤
-/// max` (the answer's too); every condition names two numeric scalar slots in `1..=n`; then
-/// the seed values pass [`check`] (so a seed outside its own bounds, or one breaking a
-/// condition, is a problem); and a numeric answer contract fits Phase 1's expected output read
-/// by D37's numeral rules: it holds a numeral, and every numeral in it has the answer's kind
-/// and bounds.
+/// 1's `isolation`: one contract per parameter and [`Contracts::problems`]; then the seed values
+/// pass [`check`] (so a seed outside its own bounds, or one breaking a condition, is a problem);
+/// and a numeric answer contract fits Phase 1's expected output read by D37's numeral rules
+/// ([`expected_output_problem`]).
 pub fn contracts(c: &Contracts, p: &Parameters, isolation: &Isolation) -> Vec<String> {
     let n = p.parameters.len();
     if c.parameters.len() != n {
@@ -271,96 +477,66 @@ pub fn contracts(c: &Contracts, p: &Parameters, isolation: &Isolation) -> Vec<St
             "there are {m} parameter contracts for {n} parameters"
         )];
     }
-    let mut problems = Vec::new();
-    for (i, contract) in c.parameters.iter().enumerate() {
-        let what = format!("parameter {{{{{}}}}}", i + 1);
-        problems.extend(bound_problems(contract, &what));
-    }
-    for (i, condition) in c.conditions.iter().enumerate() {
-        let name = condition_name(i, condition);
-        for k in [condition.first, condition.second] {
-            match k.checked_sub(1).and_then(|at| c.parameters.get(at)) {
-                None => problems.push(format!("{name} names slot {{{{{k}}}}}, outside 1..={n}")),
-                Some(s) if !s.kind.is_numeric() || s.shape != Shape::Scalar => problems.push(
-                    format!("{name} names slot {{{{{k}}}}}, which is not a numeric scalar"),
-                ),
-                Some(_) => {}
-            }
-        }
-    }
+    let mut problems = c.problems();
     if problems.is_empty() {
         let seeds: Vec<&Value> = p.parameters.iter().map(|p| &p.value).collect();
         let seed = |v: Violation| format!("seed value: {v}; a seed value must fit its contract");
         problems.extend(check(c, &seeds).into_iter().map(seed));
-    }
-    let answer = bound_problems(&c.answer, "the answer");
-    let bounded = answer.is_empty();
-    problems.extend(answer);
-    if bounded && c.answer.kind.is_numeric() {
-        problems.extend(expected_output_problem(
-            &c.answer,
-            &isolation.expected_output,
-        ));
+        if c.answer.kind.is_numeric() {
+            problems.extend(expected_output_problem(
+                &c.answer,
+                &isolation.expected_output,
+            ));
+        }
     }
     problems
 }
 
-/// Bounds only on numeric kinds, finite, `min ≤ max`.
-fn bound_problems(c: &Contract, what: &str) -> Vec<String> {
-    let bounds = [("min", &c.min), ("max", &c.max)];
-    if !c.kind.is_numeric() {
-        let set: Vec<&str> = (bounds.iter())
-            .filter(|(_, b)| b.is_some())
-            .map(|(name, _)| *name)
-            .collect();
-        if set.is_empty() {
-            return Vec::new();
-        }
-        let (k, set) = (c.kind.name(), set.join(" and "));
-        return vec![format!(
-            "{what} has {set}, but kind {k} has no bounds: write null"
-        )];
-    }
-    let mut problems = Vec::new();
-    let mut values = [None, None];
-    for (slot, (name, bound)) in values.iter_mut().zip(bounds) {
-        let Some(n) = bound else { continue };
-        match n.as_f64().filter(|x| x.is_finite()) {
-            Some(x) => *slot = Some(x),
-            None => problems.push(format!("{what} {name} is not a finite number")),
-        }
-    }
-    if let [Some(min), Some(max)] = values
-        && min > max
-    {
-        problems.push(format!("{what} min {min} is greater than its max {max}"));
-    }
-    problems
-}
-
-/// A numeric answer contract against Phase 1's expected output (D37's numerals).
+/// A numeric answer contract against Phase 1's expected output (D37's numerals): it must hold a
+/// numeral, every numeral must be finite and within the answer's bounds (exact), and an integer
+/// answer must read as whole numerals within ±2^53, not as a fraction (`3/4`, `½`).
 fn expected_output_problem(answer: &Contract, expected: &str) -> Option<String> {
     let found = numerals(expected);
     let shown = quote(expected);
+    let k = answer.kind.name();
+    if answer.kind == Kind::Integer && has_fraction(expected) {
+        return Some(format!(
+            "the answer has kind integer, but Phase 1's expected output {shown} reads as a \
+             fraction"
+        ));
+    }
     if found.is_empty() {
-        let k = answer.kind.name();
         return Some(format!(
             "the answer has kind {k}, but Phase 1's expected output {shown} holds no number"
         ));
     }
-    let min = answer.min.as_ref().and_then(Number::as_f64);
-    let max = answer.max.as_ref().and_then(Number::as_f64);
     let breaks = found.iter().find(|n| {
         let whole = (n.exact).is_some_and(|i| i.unsigned_abs() <= u128::from(MAX_INTEGER));
-        (answer.kind == Kind::Integer && !whole)
-            || min.is_some_and(|m| n.value < m)
-            || max.is_some_and(|m| n.value > m)
+        let x = n.exact.map_or(Num::Float(n.value), Num::Int);
+        let below = (answer.min.as_ref()).is_some_and(|m| cmp(x, num(m)) == Some(Ordering::Less));
+        let above =
+            (answer.max.as_ref()).is_some_and(|m| cmp(x, num(m)) == Some(Ordering::Greater));
+        !n.value.is_finite() || (answer.kind == Kind::Integer && !whole) || below || above
     })?;
     let v = breaks.value;
     Some(format!(
         "the answer contract does not fit Phase 1's expected output {shown}: its number {v} \
          breaks the answer's kind or bounds"
     ))
+}
+
+/// Whether `text` writes a fraction: a `/` or `⁄` between digits (spaces allowed), or a
+/// vulgar fraction character (`½`).
+fn has_fraction(text: &str) -> bool {
+    let vulgar = |c: char| matches!(c, '\u{BC}'..='\u{BE}' | '\u{2150}'..='\u{215E}');
+    let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+    let solid = |c: &char| !c.is_whitespace();
+    text.chars().any(vulgar)
+        || text.char_indices().any(|(i, c)| {
+            matches!(c, '/' | '\u{2044}')
+                && digit(text[..i].chars().rev().find(solid))
+                && digit(text[i + c.len_utf8()..].chars().find(solid))
+        })
 }
 
 /// Splits B's Phase 3 reply (D67 a) into the [`Parameters`] and, when every name and slot
@@ -429,17 +605,18 @@ fn contract(c: ContractReply, what: &str, problems: &mut Vec<String>) -> Option<
     })
 }
 
-/// A [`ConditionReply`]'s name and slot numbers, checked (their range is [`contracts`]').
+/// A [`ConditionReply`]'s name and slot numbers, checked (their range is
+/// [`Contracts::problems`]'). A slot number may be spelled `1.0`.
 fn condition(i: usize, c: &ConditionReply, problems: &mut Vec<String>) -> Option<Condition> {
     let what = format!("condition {}", i + 1);
     let name = format!("{what} name");
     let relation = named(&Relation::ALL, Relation::name, &c.name, &name, problems);
     let mut slot = |n: &Number| {
-        let k = n.as_u64().and_then(|k| usize::try_from(k).ok());
-        if k.is_none() {
+        let whole = integer(n).and_then(|k| usize::try_from(k).ok());
+        if whole.is_none() {
             problems.push(format!("{what} slot {n} is not a slot number (1, 2, …)"));
         }
-        k
+        whole
     };
     let (first, second) = (slot(&c.first), slot(&c.second));
     Some(Condition {
@@ -466,5 +643,7 @@ fn named<T: Copy>(
     found
 }
 
+#[cfg(test)]
+mod reviewer_tests;
 #[cfg(test)]
 mod tests;

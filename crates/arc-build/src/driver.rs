@@ -356,6 +356,13 @@ fn failure_text(failure: &RootFailure) -> String {
         RootFailReason::ExtractionInvalid { problems } => {
             format!("T's reply stayed invalid: {}", safe_list(problems))
         }
+        RootFailReason::ContractBroken { violations } => {
+            let messages: Vec<String> = violations.iter().map(|v| v.message.clone()).collect();
+            format!(
+                "T's values break Phase 3's contracts: {}",
+                safe_list(&messages)
+            )
+        }
         RootFailReason::RunFailed { feedback } => {
             let messages: Vec<String> = feedback.iter().map(|f| f.message.clone()).collect();
             format!("the run failed: {}", safe_list(&messages))

@@ -65,8 +65,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use arc_build::{
-    BuildBudget, Builder, BuilderConfig, CandidateRun, Judge, ParameterSpec, Parameters, Phase,
-    PhaseError, Reference, RootError, display_safe,
+    BuildBudget, Builder, BuilderConfig, CandidateRun, Contracts, Judge, ParameterSpec, Parameters,
+    Phase, PhaseError, Reference, RootError, display_safe,
 };
 use arc_llm::wire::{Message, StopReason, SystemBlock};
 use arc_llm::{
@@ -592,14 +592,14 @@ pub(crate) async fn execute(client: &Arc<LlmClient>, cap: MicroUsd, plan: &Plan)
             steps.push(Role::Judge, "verdict", Kind::Structured, start, outcome);
             let start = steps.mark();
             let specs = if plan.chained {
-                params.as_ref().map(|p| Ok(specs_of(p)))
+                params.as_ref().map(|(p, c)| Ok((specs_of(p), Some(c))))
             } else {
-                Some(Ok(specs()))
+                Some(Ok::<_, String>((specs(), None)))
             };
             let outcome = match specs {
                 None => Outcome::Skipped,
                 Some(Err(e)) => Outcome::Other(e),
-                Some(Ok(specs)) => extract(builder, &specs).await,
+                Some(Ok((specs, contracts))) => extract(builder, &specs, contracts).await,
             };
             steps.push(Role::Target, "extraction", Kind::Structured, start, outcome);
             if plan.calibration {
@@ -642,10 +642,27 @@ pub(crate) async fn execute(client: &Arc<LlmClient>, cap: MicroUsd, plan: &Plan)
     Executed { steps, log, guard }
 }
 
-/// T's extraction of `specs` from [`QUERY`] (`Builder::extract_parameters`, Stage 2's path).
-async fn extract(builder: &Builder, specs: &[ParameterSpec]) -> Outcome {
+/// T's extraction of `specs` from [`QUERY`] (`Builder::extract_parameters`, Stage 2's path),
+/// then, in a chained run, Stage 2's contract check on T's values (`check_outputs`, D67 a): a
+/// value that breaks Phase 3's contracts is an invalid outcome, as Stage 2 would fail the round.
+async fn extract(
+    builder: &Builder,
+    specs: &[ParameterSpec],
+    contracts: Option<&Contracts>,
+) -> Outcome {
     match builder.extract_parameters(QUERY, specs, 0).await {
-        Ok(Ok(_)) => Outcome::Pass,
+        Ok(Ok(mut values)) => {
+            let descriptions: Vec<&str> = specs.iter().map(|s| s.description.as_str()).collect();
+            let check = arc_build::validate::contract::check_outputs;
+            let broken = contracts.map(|c| check(c, &descriptions, &mut values));
+            match broken.as_deref() {
+                Some([first, ..]) => Outcome::Invalid {
+                    attempts: 1,
+                    first: display_safe(&first.message),
+                },
+                _ => Outcome::Pass,
+            }
+        }
         Ok(Err(problems)) => Outcome::Invalid {
             attempts: 1 + FORMAT_RETRIES,
             first: problems
@@ -719,7 +736,7 @@ async fn analyze(
     steps: &mut Steps<'_>,
     b: &Builder,
     transcript: Option<&str>,
-) -> Option<Parameters> {
+) -> Option<(Parameters, Contracts)> {
     let names = PHASES;
     let push = |steps: &mut Steps<'_>, i: usize, start, r: Result<(), PhaseError>| {
         let outcome = r.map_or_else(|e| phase_outcome(&e), |()| Outcome::Pass);
@@ -744,10 +761,10 @@ async fn analyze(
     if let (Some(iso), Some(dec)) = (&iso, &dec) {
         let start = steps.mark();
         let r = b.recognize_parameters(iso, dec).await;
-        params = r.as_ref().ok().map(|(p, _)| p.clone());
+        params = r.as_ref().ok().cloned();
         push(steps, 2, start, r.map(drop));
     }
-    if let (Some(iso), Some(dec), Some(params)) = (&iso, &dec, &params) {
+    if let (Some(iso), Some(dec), Some((params, _))) = (&iso, &dec, &params) {
         let start = steps.mark();
         let r = b.plan(transcript, iso, dec, params, &[]).await;
         push(steps, 3, start, r.map(drop));

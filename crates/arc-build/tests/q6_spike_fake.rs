@@ -296,6 +296,33 @@ async fn a1_chained_run_passes_in_order() {
     );
 }
 
+/// Codex M3 (D67 a): the chained run checks T's values against Phase 3's contracts as Stage
+/// 2 does: `[40, 0.33]` breaks `integral_product(1, 2)`, so T's outcome is invalid and the
+/// run fails, though T's reply is well formed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a1_chained_run_checks_t_values_against_the_contracts() {
+    let mut replies = happy();
+    let t = json!({"values": [40, 0.33]}).to_string();
+    replies[6] = reply(HAIKU, &t, "end_turn", &usage(406, 700));
+    let r = fake_run(&BASE, &replies, false).await;
+    assert!(!r.run.passed, "{}", r.run.report);
+    assert_eq!(r.fake.calls(), 7);
+    match outcome(&r.run, Role::Target, "extraction") {
+        Outcome::Invalid { attempts: 1, first } => assert!(
+            first.contains("break condition 1 integral_product"),
+            "{first}"
+        ),
+        other => panic!("expected an invalid T outcome, got {other:?}"),
+    }
+    assert!(
+        r.run
+            .report
+            .ends_with("result: FAIL (T extraction: invalid)\n"),
+        "{}",
+        r.run.report
+    );
+}
+
 /// A1: S fails: B's phases and T are skipped (reported), J still runs.
 #[tokio::test(flavor = "multi_thread")]
 async fn a1_failed_s_skips_b_and_t() {

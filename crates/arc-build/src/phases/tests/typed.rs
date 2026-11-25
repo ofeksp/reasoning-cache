@@ -103,6 +103,7 @@ type Edit = Box<dyn FnOnce(&mut Value)>;
 
 /// B2, one refusal at a time, each through the structured reply path and re-asked.
 #[tokio::test]
+#[allow(clippy::too_many_lines, reason = "one case per rule")]
 async fn phase3_reasks_each_contract_rule() {
     let text = |r: &mut Value, k: usize, value: Value| {
         r["parameters"][k]["kind"] = json!("text");
@@ -179,6 +180,35 @@ async fn phase3_reasks_each_contract_rule() {
             Box::new(|r| r["answer"]["kind"] = json!("boolean")),
             "the answer has min, but kind boolean has no bounds",
         ),
+        (
+            // Codex M2: exact, beyond 2^53.
+            Box::new(|r| {
+                r["parameters"][0]["min"] = json!(9_007_199_254_740_993_u64);
+                r["parameters"][0]["max"] = json!(9_007_199_254_740_992_u64);
+            }),
+            "min 9007199254740993 is greater than its max 9007199254740992",
+        ),
+        (
+            Box::new(|r| {
+                r["parameters"][0]["shape"] = json!("record");
+                r["parameters"][0]["value"] = json!([{"name": "{{2}}", "value": 3}]);
+            }),
+            "has a field name that contains",
+        ),
+        (
+            Box::new(|r| {
+                let c = json!({"name": "at_most", "first": 1, "second": 2});
+                r["conditions"] = json!(vec![c; 17]);
+            }),
+            "there are 17 conditions, more than the cap of 16",
+        ),
+        (
+            Box::new(|r| {
+                r["parameters"][0]["kind"] = json!("mixed");
+                r["parameters"][0]["min"] = json!(null);
+            }),
+            "kind mixed, which is only for a list, table or record",
+        ),
     ];
     for (edit, needle) in cases {
         let problems = phase3_reask(edit).await;
@@ -211,6 +241,16 @@ async fn phase3_reasks_a_condition_the_seed_breaks() {
         second: 2,
     };
     assert_eq!(c.conditions, [at_most]);
+    // Codex M6: a slot number spelled 1.0 is slot 1, accepted in one call.
+    reply["conditions"] = json!([{"name": "at_most", "first": 1.0, "second": 2}]);
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[&reply.to_string()]);
+    let (_, c) = builder(&fake, retries(0))
+        .recognize_parameters(&iso(), &decomp())
+        .await
+        .unwrap();
+    assert_eq!(c.conditions, [at_most]);
+    assert_eq!(fake.calls(), 1);
 }
 
 /// B2: an answer contract that Phase 1's expected output breaks (a whole-number answer for
@@ -261,7 +301,12 @@ async fn phase3_prompt_states_kinds_and_conventions() {
         "\"integral_product\"",
         "\"integral_quotient\"",
         "\"at_most\"",
-        "\"other_conditions\" (boolean)",
+        "\"other_conditions\" (boolean): true when a valid_range states any restriction, on one \
+         parameter or between several",
+        "(e.g. \"a multiple of 5\")",
+        "A percent slot counts as its value / 100",
+        "\"mixed\" for a list, table or record",
+        "At most 16",
     ] {
         assert!(system.contains(needle), "{needle:?} not in {system}");
     }

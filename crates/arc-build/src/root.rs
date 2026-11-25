@@ -33,6 +33,7 @@ use crate::implement::{Feedback, HostEnv, HostFault, RunError, run_function};
 use crate::judge::{CandidateRun, Judge, Reference, Verdict};
 use crate::library::FunctionLibrary;
 use crate::phases::{Asker, Builder, check_len, checked};
+use crate::validate::contract::Violation;
 use crate::{BuilderConfig, prompts, validate};
 
 /// One parameter as T sees it and an entry record keeps it: no value (D44 e, h). A store
@@ -151,11 +152,16 @@ pub enum RootStage {
 /// Why a stage failed (D44 g).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RootFailReason {
-    /// T's reply stayed invalid after its format retries, or its values break Phase 3's
-    /// contracts (D67 a, not re-asked; `extracted` holds them) (Stage 2 only): the problems.
+    /// T's reply stayed invalid after its format retries (Stage 2 only): its last problems.
     ExtractionInvalid {
         /// The problems.
         problems: Vec<String>,
+    },
+    /// T's values break Phase 3's contracts (D67 a; Stage 2 only): the round ends before the
+    /// root runs, never re-asked; `extracted` holds the values.
+    ContractBroken {
+        /// What they break.
+        violations: Vec<Violation>,
     },
     /// The root's run failed a check (D39 c): the feedback entries.
     RunFailed {
@@ -288,9 +294,17 @@ impl Builder {
         };
         let query = texts.query;
         let params = &analysis.parameters.parameters;
-        let phase3: Outputs = (params.iter())
+        let descriptions: Vec<&str> = params.iter().map(|p| p.description.as_str()).collect();
+        let contracts = &analysis.contracts;
+        let mut phase3: Outputs = (params.iter())
             .map(|p| (p.description.clone(), p.value.clone()))
             .collect();
+        // The seeds passed `root_inputs`; this only writes integer leaves as integers (D67 a).
+        drop(validate::contract::check_outputs(
+            contracts,
+            &descriptions,
+            &mut phase3,
+        ));
         let failed = |stage, reason, extracted| {
             Ok(RootValidation::Failed(RootFailure {
                 stage,
@@ -308,7 +322,7 @@ impl Builder {
             let stage = RootStage::Extraction { round };
             self.note(|r| r.root_stage(stage));
             let round_trip = async {
-                let extracted = match self.extract_parameters(query, &specs, round).await? {
+                let mut extracted = match self.extract_parameters(query, &specs, round).await? {
                     Ok(values) => values,
                     Err(problems) => {
                         let reason = RootFailReason::ExtractionInvalid { problems };
@@ -317,9 +331,10 @@ impl Builder {
                 };
                 // D67 a (B4): T's values must fit Phase 3's contracts before the root runs;
                 // never re-asked (a re-ask would coax a wrong value into range).
-                let problems = broken_contracts(analysis, &extracted);
-                if !problems.is_empty() {
-                    let reason = RootFailReason::ExtractionInvalid { problems };
+                let check = validate::contract::check_outputs;
+                let violations = check(contracts, &descriptions, &mut extracted);
+                if !violations.is_empty() {
+                    let reason = RootFailReason::ContractBroken { violations };
                     return Ok(Some((reason, Some(extracted))));
                 }
                 let failed = root.check(stage, extracted.clone()).await?;
@@ -518,17 +533,6 @@ fn extracted(values: Vec<arc_core::Value>, specs: &[ParameterSpec]) -> (Outputs,
         }
     }
     (out, problems)
-}
-
-/// The contract check (D67 a, [`validate::contract::check`]) of T's `extracted` payload, read
-/// in slot order by the parameters' descriptions (a missing one is checked as `null`).
-fn broken_contracts(analysis: &Analysis, extracted: &Outputs) -> Vec<String> {
-    let null = serde_json::Value::Null;
-    let values: Vec<&serde_json::Value> = (analysis.parameters.parameters.iter())
-        .map(|p| extracted.get(&p.description).unwrap_or(&null))
-        .collect();
-    let broken = validate::contract::check(&analysis.contracts, &values);
-    broken.iter().map(ToString::to_string).collect()
 }
 
 /// A T or J [`PhaseError`]: a build-budget refusal is its own error (D43 f).

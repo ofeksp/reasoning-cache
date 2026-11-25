@@ -89,8 +89,9 @@ pub struct Contracts {
     pub answer: Contract,
     /// Conditions between parameters that the host checks.
     pub conditions: Vec<Condition>,
-    /// Whether `valid_range` states a condition between parameters that no [`Relation`]
-    /// expresses (so the host cannot check it).
+    /// Whether a `valid_range` states any restriction, on one parameter or between several,
+    /// that the contracts and the listed [`Relation`]s cannot express ("a multiple of 5"), so
+    /// the host cannot check it.
     pub other_conditions: bool,
 }
 
@@ -121,10 +122,13 @@ pub enum Kind {
     Money,
     /// A finite number: the number before `%` (25 for "25%").
     Percent,
-    /// A non-blank string of at most 256 bytes without `{{`.
+    /// A non-blank string of at most 256 bytes, without `{{` or control characters.
     Text,
     /// `true` or `false`.
     Boolean,
+    /// A list, table or record whose leaves differ (a name column beside counts): each leaf
+    /// a number or a text leaf; no bounds.
+    Mixed,
 }
 
 /// How a value's scalar leaves are arranged (D67 a; the value shapes of D61 e).
@@ -167,13 +171,14 @@ pub struct Condition {
 
 impl Kind {
     /// Every kind.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Integer,
         Self::Number,
         Self::Money,
         Self::Percent,
         Self::Text,
         Self::Boolean,
+        Self::Mixed,
     ];
 
     /// The name B writes.
@@ -185,12 +190,13 @@ impl Kind {
             Self::Percent => "percent",
             Self::Text => "text",
             Self::Boolean => "boolean",
+            Self::Mixed => "mixed",
         }
     }
 
     /// Whether its leaves are numbers (and may have bounds).
     pub fn is_numeric(self) -> bool {
-        !matches!(self, Self::Text | Self::Boolean)
+        !matches!(self, Self::Text | Self::Boolean | Self::Mixed)
     }
 }
 
