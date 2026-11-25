@@ -1,0 +1,17 @@
+# gitleaks configuration: the default rules, plus one narrow allowlist.
+[extend]
+useDefault = true
+
+# D63 e (M5/05): a recorded-embedding fixture names its text by `key`, the SHA-256 of the text
+# (64 lowercase hex digits, also the file's name), which the generic-api-key rule takes for a
+# credential. Allowed only for that rule, only in such a file, and only on a line that is exactly
+# the one-line record shape (fixed field order, hex-only values): any other or repeated field (a
+# `"stripe/key"`, a second `"key"`), and anything another rule finds, is still reported
+# (scripts/tests/gitleaks-embeddings.test.sh).
+[[allowlists]]
+description = "recorded-embedding record keys (SHA-256 of the text, D63 e)"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^crates/[^/]+/tests/fixtures/(.+/)?embeddings/[0-9a-f]{64}\.json$''']
+regexTarget = "line"
+regexes = ['''^\{"format":"arc-embedding-record","version":1,"profile":"[0-9a-f]{64}","key":"[0-9a-f]{64}","text_bytes":[0-9]+,"dim":(768|512|256|128),"vector":"[0-9a-f]+"\}$''']

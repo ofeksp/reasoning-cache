@@ -1,11 +1,12 @@
-//! `arc build` (D53): input files, the store path check, for a live build the container build
+//! `arc build` (D53): input files, the store path check, the embedder (D63 g: before anything
+//! that can start a container or send), for a live build the container build
 //! environment (D60, replacing D58 b's opt-in) and the sweep of containers a killed `arc` left
 //! (D60 d; M5/02's A10 refusal was lifted by M5/02b), the client (the live gate refuses here),
 //! the toolchain check (replayed builds, which compile on the host), then the store key, the
 //! store-vs-key-directory check (D58 c), then
 //! [`build_cache`] (paper §2.2.1, via the 06a driver, D46). So an argument, input,
-//! environment, store-path, container, client or toolchain error leaves no store directory and
-//! no key file behind, and nothing is sent; a store holding the key directory is refused after
+//! environment, store-path, embedder, container, client or toolchain error leaves no store
+//! directory and no key file behind, and nothing is sent; a store holding the key directory is refused after
 //! the key exists but before anything is sent or created.
 //!
 //! The only paid path is [`LlmClient::live_from_env`] (the M2 guard, D48) passed into
@@ -25,7 +26,7 @@ use arc_build::{
     BuildEnv, BuildError, BuildFailure, BuildOutcome, BuilderConfig, RootTexts, StoreKey,
     build_cache, display_safe,
 };
-use arc_embed::{EMBEDDING_DIM, Embedder, FakeEmbedder};
+use arc_embed::Embedder;
 use arc_host::{
     ContainerBuild, ContainerError, ContainerJobs, FunctionBuildConfig, LlmPrimitivesConfig,
 };
@@ -33,28 +34,16 @@ use arc_llm::{BudgetError, LlmClient, LlmError, MicroUsd, RoleConfigs, SetupErro
 use sha2::{Digest as _, Sha256};
 
 use crate::args::BuildArgs;
+use crate::embedder::{self, Selected};
 use crate::input::read_bounded;
 use crate::note;
-
-/// Printed (stderr) before every build (D53 e).
-pub const EMBEDDER_NOTICE: &str = "note: until M5 the embedder is a fake (D33): B's reuse \
-    search ranks the library by noise, and the loader re-embeds every description";
-
-/// Why [`build_env`] failed.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum BuildEnvError {
-    /// The fake embedder could not be made (escaped text).
-    #[error("embedder: {0}")]
-    Embedder(String),
-}
 
 fn safe(e: &impl std::fmt::Display) -> String {
     display_safe(&e.to_string())
 }
 
 /// `e` and its sources, each escaped, joined by `: `.
-fn safe_chain(e: &dyn std::error::Error) -> String {
+pub(crate) fn safe_chain(e: &dyn std::error::Error) -> String {
     let mut text = display_safe(&e.to_string());
     let mut source = e.source();
     while let Some(cause) = source {
@@ -65,7 +54,7 @@ fn safe_chain(e: &dyn std::error::Error) -> String {
     text
 }
 
-fn safe_path(path: &Path) -> String {
+pub(crate) fn safe_path(path: &Path) -> String {
     display_safe(&path.display().to_string())
 }
 
@@ -149,7 +138,7 @@ fn check_path_text(path: &Path, what: &str) -> Result<(), String> {
 /// `absolute` canonicalized: the path itself if it exists, else its nearest existing ancestor
 /// canonicalized and joined with the rest (the store directory is created later; the path has
 /// no `..`, see [`check_store_path`]).
-fn canonical_prefix(absolute: &Path) -> PathBuf {
+pub(crate) fn canonical_prefix(absolute: &Path) -> PathBuf {
     let mut existing = absolute;
     let mut rest = Vec::new();
     loop {
@@ -167,20 +156,17 @@ fn canonical_prefix(absolute: &Path) -> PathBuf {
     }
 }
 
-/// The build environment `arc build` uses (D53 b, c, e): `client` serves B, J and T; with
+/// The build environment `arc build` uses (D53 b, c; D63): `client` serves B, J and T; with
 /// `primitives` it also serves the dispatched functions' `lm`/`extract`/`smart-convert`
-/// (metered by the build cap, D46 f); the embedder is a [`FakeEmbedder`] until M5 (D33). The
-/// builder config is [`BuilderConfig::default`] (the D43 $10 cap).
-///
-/// # Errors
-/// The fake embedder could not be made (never with its fixed dimension).
+/// (metered by the build cap, D46 f); `embedder` (the run's one, D63 a) serves B's reuse
+/// search, registration, the store loader and the guests' `do`/`load`. The builder config is
+/// [`BuilderConfig::default`] (the D43 $10 cap).
 pub fn build_env(
     client: Arc<LlmClient>,
+    embedder: Arc<dyn Embedder>,
     function_build: FunctionBuildConfig,
     primitives: bool,
-) -> Result<BuildEnv, BuildEnvError> {
-    let embedder: Arc<dyn Embedder> =
-        Arc::new(FakeEmbedder::new(EMBEDDING_DIM).map_err(|e| BuildEnvError::Embedder(safe(&e)))?);
+) -> BuildEnv {
     let mut env = BuildEnv::new(
         Arc::clone(&client),
         Arc::clone(&client),
@@ -188,7 +174,7 @@ pub fn build_env(
         function_build,
     );
     env.primitives = primitives.then(|| (client, LlmPrimitivesConfig::default()));
-    Ok(env)
+    env
 }
 
 /// The three texts, read with the builder's caps (D53 a).
@@ -435,9 +421,10 @@ pub(crate) const INTERRUPTED: u8 = 130;
 pub(crate) const STOPPING: &str =
     "arc build: stopping: cleaning up the build; press Ctrl-C again to exit now";
 
-/// `arc build` in the order of D53 (amended by D58 c and D60): inputs, store path, then for a
-/// live build the container environment and the leftover sweep (D60 d), client, toolchain
-/// (replay only: a live build needs none, A9), store key, store vs key directory, build.
+/// `arc build` in the order of D53 (amended by D58 c, D60 and D63 g): inputs, store path,
+/// signal handlers, the embedder, then for a live build the container environment and the
+/// leftover sweep (D60 d), client, toolchain (replay only: a live build needs none, A9), store
+/// key, store vs key directory, build.
 pub(crate) fn run(
     args: &BuildArgs,
     lookup: &dyn Fn(&str) -> Option<String>,
@@ -445,7 +432,14 @@ pub(crate) fn run(
     let check = |config: &FunctionBuildConfig, jobs: &ContainerJobs| {
         ContainerBuild::check(lookup, config, jobs)
     };
-    run_with_key(args, lookup, &user_key, &check, &watch_signals)
+    run_with_key(
+        args,
+        lookup,
+        &user_key,
+        &check,
+        &watch_signals,
+        &embedder::setup,
+    )
 }
 
 /// The per-user store key (`StoreKey::user`).
@@ -453,14 +447,16 @@ fn user_key() -> Result<StoreKey, String> {
     StoreKey::user().map_err(|e| format!("store key: {}", safe(&e)))
 }
 
-/// [`run`] with the key step, the container check and the signal source injected (tests use a
-/// key in a temp directory, never the user's, a fake engine and a scripted first signal).
+/// [`run`] with the key step, the container check, the signal source and the embedder setup
+/// injected (tests use a key in a temp directory, never the user's, a fake engine, a scripted
+/// first signal and an embedder that loads without weights).
 pub(crate) fn run_with_key(
     args: &BuildArgs,
     lookup: &dyn Fn(&str) -> Option<String>,
     key: &dyn Fn() -> Result<StoreKey, String>,
     containers: ContainerCheck<'_>,
     signals: Signals<'_>,
+    embedder: embedder::Setup<'_>,
 ) -> Result<(), RunError> {
     let inputs = Inputs::read(args)?;
     let store_dir = match &args.store {
@@ -481,6 +477,24 @@ pub(crate) fn run_with_key(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         rx.try_recv().ok()
     };
+    // D63 g: the embedder before the container probe, the client, the toolchain and the key,
+    // so missing or tampered weights stop the run with nothing sent or created. The model load
+    // is not interruptible; a signal during it is honoured as soon as it returns.
+    let selected = embedder(args, &store_dir, lookup);
+    // A signal during the load wins over the load's own failure (Codex r1 M1).
+    if let Some(name) = poll() {
+        return Err(RunError {
+            message: format!(
+                "interrupted ({name}) while the embedder was set up; nothing was sent"
+            ),
+            code: INTERRUPTED,
+        });
+    }
+    let Selected {
+        embedder,
+        line: embedder_line,
+    } = selected.map_err(|e| format!("{e}; nothing was sent"))?;
+    note(&embedder_line);
     let live = match args.replay {
         Some(_) => None,
         None => Some(preflight(&store_dir, lookup, containers, &poll)?),
@@ -521,9 +535,12 @@ pub(crate) fn run_with_key(
             args,
             &inputs,
             &store_dir,
-            client,
-            key,
-            function_build,
+            Built {
+                client,
+                embedder,
+                key,
+                function_build,
+            },
             &mut stdout,
         );
         until_stopped(Box::pin(build), stop).await
@@ -668,20 +685,36 @@ pub(crate) async fn until_stopped(
     }
 }
 
+/// What a build runs with, once every check passed: the one client, the one embedder, the
+/// store key and the function-build config.
+pub(crate) struct Built {
+    pub(crate) client: Arc<LlmClient>,
+    pub(crate) embedder: Arc<dyn Embedder>,
+    pub(crate) key: StoreKey,
+    pub(crate) function_build: FunctionBuildConfig,
+}
+
 /// Builds and prints: the outcome on `out`, or the failure as the error (D53 f). The client is
 /// ended after the build, so a recording that could not be written is an error.
 pub(crate) async fn execute(
     args: &BuildArgs,
     inputs: &Inputs,
     store_dir: &Path,
-    client: Arc<LlmClient>,
-    key: StoreKey,
-    function_build: FunctionBuildConfig,
+    built: Built,
     out: &mut dyn Write,
 ) -> Result<(), String> {
-    let env = build_env(Arc::clone(&client), function_build, args.primitives)
-        .map_err(|e| e.to_string())?;
-    note(EMBEDDER_NOTICE);
+    let Built {
+        client,
+        embedder,
+        key,
+        function_build,
+    } = built;
+    let env = build_env(
+        Arc::clone(&client),
+        embedder,
+        function_build,
+        args.primitives,
+    );
     note(&format!("building into {}", safe_path(store_dir)));
     let texts = RootTexts {
         query: &inputs.query,

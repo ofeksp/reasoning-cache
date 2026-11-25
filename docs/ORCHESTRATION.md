@@ -51,7 +51,7 @@ the agents' judgement). A rule that keeps being broken with `[none]` is the next
 |---|---|---|---|
 | `fast` | fmt, clippy `-D warnings`, machete | every commit | pre-commit hook |
 | `test` | tests and doctests (fakes/replay, no network); `scripts/tests/*.test.sh` and hook tests against fakes, in a bounded parallel pool; about 5-7 min (tooling/03) | implementer done; every push (except `merge-pr --update`'s own push, Hooks) | `SubagentStop` hook (implementer, checks the pass stamp), pre-push hook |
-| `full` | e2e on replayed fixtures, cargo-deny, gitleaks full history, release build | every code PR, on its exact head, at merge | `scripts/merge-pr`, which runs it before merging |
+| `full` | e2e on replayed fixtures, `arc-cli` without the `gemma` feature (D63 h), cargo-deny, gitleaks full history, release build | every code PR, on its exact head, at merge | `scripts/merge-pr`, which runs it before merging |
 | `docs` | **not cumulative:** gitleaks full history only | PRs touching only `docs/**`, `**/*.md`, `.claude/agents/**` | `scripts/merge-pr`; `docs.yml` in CI |
 | `live` | e2e against the real API, budget-capped (`ARC_BUDGET_USD`, default $5) | only the user, by hand | `ARC_LIVE=1`, denied to agents |
 | `live lite` | **not cumulative:** one short call per role on Haiku 5.5, cap `min(ARC_BUDGET_USD, $0.25)`, per-call token and cost report (D62) | only the user, by hand | `ARC_LIVE=1`, denied to agents (the `scripts/gate live` deny covers it) |

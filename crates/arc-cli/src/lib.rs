@@ -11,6 +11,7 @@
 
 mod args;
 mod build;
+mod embedder;
 mod env;
 mod input;
 
@@ -21,7 +22,7 @@ use std::process::ExitCode;
 use arc_build::display_safe;
 
 use crate::args::{BUILD_HELP, Command, USAGE, parse};
-pub use crate::build::{BuildEnvError, EMBEDDER_NOTICE, build_env};
+pub use crate::build::build_env;
 pub use crate::env::Env;
 
 /// Writes `text` to stdout. A write error (a closed pipe) is ignored: there is nobody left to

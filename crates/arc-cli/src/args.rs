@@ -2,9 +2,10 @@
 //! error, never a panic. Argument text echoed in an error is escaped ([`display_safe`]).
 
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use arc_build::display_safe;
+use arc_embed::{EMBEDDING_DIM, MATRYOSHKA_DIMS};
 use lexopt::Arg;
 
 /// Top-level usage, printed after a usage error and by `arc --help`.
@@ -12,6 +13,7 @@ pub(crate) const USAGE: &str = "\
 usage:
   arc                 print the model role table
   arc build --query FILE --transcript FILE --golden FILE [--store DIR] [--replay DIR] [--primitives]
+            [--embedder gemma|recorded] [--embedding-dim 768|512|256|128] [--record-embeddings DIR]
   arc build --help    explain the build options
   arc container-context DIR
                       write the container build image's context into DIR (a new directory)
@@ -19,7 +21,9 @@ usage:
 
 A build without --replay is paid and compiles model-written Rust in a container: it needs a
 container runtime (docker or podman; macOS: colima) with the image from scripts/container-image,
-and ARC_LIVE=1, ANTHROPIC_API_KEY and ARC_BUDGET_USD.
+and ARC_LIVE=1, ANTHROPIC_API_KEY and ARC_BUDGET_USD. It embeds with EmbeddingGemma from local,
+pinned weights (ARC_GEMMA_DIR, else models/embeddinggemma-300m; scripts/fetch-model.sh). The
+do/load and entry-point similarity thresholds (0.5) are not yet calibrated for it (D8).
 ";
 
 /// `arc build --help` (D53).
@@ -27,6 +31,8 @@ pub(crate) const BUILD_HELP: &str = "\
 arc build: build a reasoning cache from one solved example (paper §2.2.1)
 
 usage: arc build --query FILE --transcript FILE --golden FILE [--store DIR] [--replay DIR] [--primitives]
+                 [--embedder gemma|recorded] [--embedding-dim 768|512|256|128]
+                 [--record-embeddings DIR]
 
   --query FILE       the user input (UTF-8, at most the builder's max_query_bytes)
   --transcript FILE  the source model's visible solution (at most max_transcript_bytes)
@@ -38,6 +44,22 @@ usage: arc build --query FILE --transcript FILE --golden FILE [--store DIR] [--r
                      fixture is an error, never a live call
   --primitives       let built functions call lm/extract/smart-convert through the same
                      client, metered by the build's cost cap (off: they get `unsupported`)
+  --embedder SOURCE  what turns descriptions into vectors (B's reuse search, entry points,
+                     the store loader, `do`/`load` of the built functions):
+                       gemma     EmbeddingGemma v1 on the CPU from local, pinned weights
+                                 (default without --replay)
+                       recorded  the real vectors recorded in <replay DIR>/embeddings/ (default
+                                 with --replay; only with --replay); a text with no record is
+                                 an error, never computed
+                     there is no fallback and no noise embedder
+  --embedding-dim N  768 (default), 512, 256 or 128 (Matryoshka truncation); recorded vectors
+                     of another dimension are refused
+  --record-embeddings DIR
+                     with --embedder gemma: record every vector the build embeds into DIR
+                     (created if missing; record into an empty directory), the format
+                     <replay DIR>/embeddings/ replays. Records hold no text, but a record name
+                     is an unsalted hash of its text and vectors can be partly inverted:
+                     record only test inputs meant to be committed
 
 Without --replay the build is paid: it needs ARC_LIVE=1, ANTHROPIC_API_KEY and ARC_BUDGET_USD
 (the budget guard), and the build's own cost cap applies on top. It compiles model-written Rust
@@ -59,8 +81,12 @@ process is killed by SIGKILL (shell status 137) right after one line on stderr n
 running host builds are killed first, nothing else is cleaned up. Where `arc` runs as PID 1 of a
 container (no --init), Linux ignores that signal and it ends with SIGABRT (status 134) ~1 s later.
 
-Embeddings: until M5 a fake embedder is used, so B's reuse search ranks the library by noise,
-and the loader re-embeds every description when the cache is loaded.
+Embeddings (D63): --embedder gemma reads the eight model files from ARC_GEMMA_DIR (a relative
+path is taken against the working directory; empty is an error), else models/embeddinggemma-300m
+in the working directory. Each file must match the SHA-256 pin compiled into arc; arc never
+downloads anything: scripts/fetch-model.sh fetches the files. The loader re-embeds every
+description when the cache is loaded. The similarity thresholds (do/load and entry points, 0.5)
+are not yet calibrated for the real embedder (D8).
 ";
 
 /// What to do.
@@ -93,6 +119,21 @@ pub(crate) struct BuildArgs {
     pub(crate) replay: Option<PathBuf>,
     /// `--primitives`.
     pub(crate) primitives: bool,
+    /// `--embedder`, resolved: `gemma` without `--replay`, `recorded` with it (D63 a).
+    pub(crate) embedder: EmbedderSource,
+    /// `--embedding-dim`: one of [`MATRYOSHKA_DIMS`], default [`EMBEDDING_DIM`] (D63 c).
+    pub(crate) embedding_dim: usize,
+    /// `--record-embeddings DIR` (only with `gemma`, D63 f).
+    pub(crate) record_embeddings: Option<PathBuf>,
+}
+
+/// Where `arc build`'s vectors come from (D63 a). The fake has no spelling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EmbedderSource {
+    /// EmbeddingGemma v1 from local, pinned weights.
+    Gemma,
+    /// The real vectors recorded in `<replay DIR>/embeddings/` (only with `--replay`).
+    Recorded,
 }
 
 /// A usage error; its text is already escaped.
@@ -107,6 +148,9 @@ enum Flag {
     Golden,
     Store,
     Replay,
+    Embedder,
+    EmbeddingDim,
+    RecordEmbeddings,
 }
 
 impl Flag {
@@ -117,6 +161,9 @@ impl Flag {
             Self::Golden => "--golden",
             Self::Store => "--store",
             Self::Replay => "--replay",
+            Self::Embedder => "--embedder",
+            Self::EmbeddingDim => "--embedding-dim",
+            Self::RecordEmbeddings => "--record-embeddings",
         }
     }
 }
@@ -190,6 +237,7 @@ fn separated_value(p: &mut lexopt::Parser, flag: Flag) -> Result<OsString, Usage
 fn parse_build(p: &mut lexopt::Parser) -> Result<Command, UsageError> {
     let (mut query, mut transcript, mut golden, mut store, mut replay) =
         (None, None, None, None, None);
+    let (mut embedder, mut dim, mut record) = (None, None, None);
     let mut primitives = false;
     while let Some(arg) = p.next().map_err(lex)? {
         let flag = match arg {
@@ -198,6 +246,9 @@ fn parse_build(p: &mut lexopt::Parser) -> Result<Command, UsageError> {
             Arg::Long("golden") => Flag::Golden,
             Arg::Long("store") => Flag::Store,
             Arg::Long("replay") => Flag::Replay,
+            Arg::Long("embedder") => Flag::Embedder,
+            Arg::Long("embedding-dim") => Flag::EmbeddingDim,
+            Arg::Long("record-embeddings") => Flag::RecordEmbeddings,
             Arg::Long("primitives") => {
                 if primitives {
                     return Err(usage("--primitives given more than once".to_owned()));
@@ -226,6 +277,9 @@ fn parse_build(p: &mut lexopt::Parser) -> Result<Command, UsageError> {
             Flag::Golden => &mut golden,
             Flag::Store => &mut store,
             Flag::Replay => &mut replay,
+            Flag::Embedder => &mut embedder,
+            Flag::EmbeddingDim => &mut dim,
+            Flag::RecordEmbeddings => &mut record,
         };
         if slot.replace(PathBuf::from(value)).is_some() {
             return Err(usage(format!("{} given more than once", flag.name())));
@@ -234,14 +288,69 @@ fn parse_build(p: &mut lexopt::Parser) -> Result<Command, UsageError> {
     let required = |value: Option<PathBuf>, flag: Flag| {
         value.ok_or_else(|| usage(format!("missing {} FILE", flag.name())))
     };
+    let query = required(query, Flag::Query)?;
+    let transcript = required(transcript, Flag::Transcript)?;
+    let golden = required(golden, Flag::Golden)?;
+    let embedder = embedder_source(embedder.as_deref(), replay.is_some())?;
+    let embedding_dim = embedding_dim(dim.as_deref())?;
+    if record.is_some() && embedder != EmbedderSource::Gemma {
+        return Err(usage(
+            "--record-embeddings records what the real model computes, so it needs --embedder \
+             gemma (with --replay the default is recorded)"
+                .to_owned(),
+        ));
+    }
     Ok(Command::Build(BuildArgs {
-        query: required(query, Flag::Query)?,
-        transcript: required(transcript, Flag::Transcript)?,
-        golden: required(golden, Flag::Golden)?,
+        query,
+        transcript,
+        golden,
         store,
         replay,
         primitives,
+        embedder,
+        embedding_dim,
+        record_embeddings: record,
     }))
+}
+
+/// `--embedder`, or its default: `gemma` for a live build, `recorded` with `--replay` (D63 a).
+fn embedder_source(value: Option<&Path>, replay: bool) -> Result<EmbedderSource, UsageError> {
+    let source = match value.map(|v| v.to_str().unwrap_or_default()) {
+        None if replay => EmbedderSource::Recorded,
+        None | Some("gemma") => EmbedderSource::Gemma,
+        Some("recorded") => EmbedderSource::Recorded,
+        Some(other) => {
+            return Err(usage(format!(
+                "--embedder: unknown source {}; use gemma or recorded",
+                display_safe(other)
+            )));
+        }
+    };
+    if source == EmbedderSource::Recorded && !replay {
+        return Err(usage(
+            "--embedder recorded replays <replay DIR>/embeddings/, so it needs --replay DIR"
+                .to_owned(),
+        ));
+    }
+    Ok(source)
+}
+
+/// `--embedding-dim`: one of [`MATRYOSHKA_DIMS`] in plain decimal, default [`EMBEDDING_DIM`]
+/// (D63 c).
+fn embedding_dim(value: Option<&Path>) -> Result<usize, UsageError> {
+    let Some(value) = value else {
+        return Ok(EMBEDDING_DIM);
+    };
+    let text = value.to_str().unwrap_or_default();
+    MATRYOSHKA_DIMS
+        .into_iter()
+        .find(|d| d.to_string() == text)
+        .ok_or_else(|| {
+            usage(format!(
+                "--embedding-dim: {} is not one of 768, 512, 256, 128",
+                display_safe(text)
+            ))
+        })
 }
 
 #[cfg(test)]
@@ -296,8 +405,114 @@ mod tests {
                 store: Some("s".into()),
                 replay: Some("r".into()),
                 primitives: true,
+                embedder: EmbedderSource::Recorded,
+                embedding_dim: EMBEDDING_DIM,
+                record_embeddings: None,
             }
         );
+        let mut list = REQUIRED.to_vec();
+        list.extend([
+            "--embedder",
+            "gemma",
+            "--embedding-dim=256",
+            "--record-embeddings",
+            "rec",
+        ]);
+        let b = build(&list);
+        assert_eq!(b.embedder, EmbedderSource::Gemma);
+        assert_eq!(b.embedding_dim, 256);
+        assert_eq!(b.record_embeddings, Some("rec".into()));
+    }
+
+    /// D63 a: the source defaults to `gemma` for a live build and `recorded` with `--replay`;
+    /// either can be named explicitly where it is valid.
+    #[test]
+    fn the_embedder_defaults_follow_the_llm_mode() {
+        assert_eq!(build(&REQUIRED).embedder, EmbedderSource::Gemma);
+        assert_eq!(build(&REQUIRED).embedding_dim, 768);
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--replay", "r"]);
+        assert_eq!(build(&list).embedder, EmbedderSource::Recorded);
+        list.extend(["--embedder", "gemma"]);
+        assert_eq!(build(&list).embedder, EmbedderSource::Gemma);
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--replay", "r", "--embedder", "recorded"]);
+        assert_eq!(build(&list).embedder, EmbedderSource::Recorded);
+        for dim in ["768", "512", "256", "128"] {
+            let mut list = REQUIRED.to_vec();
+            list.extend(["--embedding-dim", dim]);
+            assert_eq!(build(&list).embedding_dim.to_string(), dim);
+        }
+    }
+
+    /// B2: each bad embedder combination is a usage error (parsing happens before any input
+    /// is read).
+    #[test]
+    fn b2_embedder_usage_errors() {
+        let cases: [(&[&str], &str); 10] = [
+            (
+                &["--embedder", "recorded"],
+                "--embedder recorded replays <replay DIR>/embeddings/, so it needs --replay DIR",
+            ),
+            // With --replay the default source is `recorded`, so recording needs `gemma` named.
+            (
+                &["--replay", "r", "--record-embeddings", "d"],
+                "--record-embeddings records what the real model computes",
+            ),
+            (
+                &[
+                    "--replay",
+                    "r",
+                    "--embedder",
+                    "recorded",
+                    "--record-embeddings",
+                    "d",
+                ],
+                "needs --embedder gemma",
+            ),
+            (&["--embedder", "fake"], "--embedder: unknown source fake"),
+            (&["--embedder", "Gemma"], "--embedder: unknown source Gemma"),
+            (
+                &["--embedding-dim", "384"],
+                "--embedding-dim: 384 is not one of",
+            ),
+            (
+                &["--embedding-dim", "+768"],
+                "--embedding-dim: +768 is not one of",
+            ),
+            (
+                &["--embedding-dim", "0768"],
+                "--embedding-dim: 0768 is not one of",
+            ),
+            (
+                &["--embedder", "gemma", "--embedder", "gemma"],
+                "--embedder given more than once",
+            ),
+            (
+                &["--embedding-dim", "768", "--embedding-dim", "768"],
+                "--embedding-dim given more than once",
+            ),
+        ];
+        for (extra, needle) in cases {
+            let mut list = REQUIRED.to_vec();
+            list.extend(extra);
+            let e = err(args(&list));
+            assert!(e.contains(needle), "{extra:?}: {e}");
+        }
+        // A live build's default is `gemma`, so it may record.
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--record-embeddings", "d"]);
+        assert_eq!(build(&list).record_embeddings, Some("d".into()));
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--record-embeddings", "a", "--record-embeddings", "b"]);
+        assert_eq!(err(args(&list)), "--record-embeddings given more than once");
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--embedder", "--replay"]);
+        assert!(err(args(&list)).contains("looks like a flag"));
+        // Escaped like every echoed argument.
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--embedder", "g\u{1b}"]);
+        assert!(!err(args(&list)).contains('\u{1b}'));
     }
 
     #[test]
@@ -313,8 +528,46 @@ mod tests {
             parse(args(&["build", "--help"])).unwrap(),
             Command::BuildHelp
         );
-        assert!(BUILD_HELP.contains("fake embedder"));
         assert!(BUILD_HELP.contains("re-embeds"));
+    }
+
+    /// B8: both help texts describe the embedder flags and the weights, the thresholds are
+    /// called uncalibrated, and the fake embedder is gone.
+    #[test]
+    fn b8_help_describes_the_embedder() {
+        for needle in [
+            "--embedder",
+            "--embedding-dim",
+            "--record-embeddings",
+            "ARC_GEMMA_DIR",
+        ] {
+            assert!(USAGE.contains(needle), "{needle}: {USAGE}");
+        }
+        // Codex r1 M5: `arc --help` says the thresholds are uncalibrated too.
+        let usage = USAGE.replace('\n', " ");
+        assert!(
+            usage.contains("not yet calibrated") && usage.contains("(D8)"),
+            "{USAGE}"
+        );
+        let flat = BUILD_HELP.replace('\n', " ");
+        for needle in [
+            "--embedder SOURCE",
+            "gemma ",
+            "recorded ",
+            "--embedding-dim N",
+            "--record-embeddings DIR",
+            "ARC_GEMMA_DIR",
+            "models/embeddinggemma-300m",
+            "scripts/fetch-model.sh",
+            "not yet calibrated",
+            "(D8)",
+        ] {
+            assert!(flat.contains(needle), "{needle}: {BUILD_HELP}");
+        }
+        for text in [USAGE, BUILD_HELP] {
+            assert!(!text.contains("fake embedder"), "{text}");
+            assert!(!text.contains("until M5"), "{text}");
+        }
     }
 
     /// M5/02c B1: `arc build --help` documents the compile watchdog's exit status and its
