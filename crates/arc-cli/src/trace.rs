@@ -100,13 +100,7 @@ pub(crate) fn runtime(dispatch: Option<Dispatch>) -> std::io::Result<tokio::runt
 /// Runs `f` on this thread with `dispatch` as its default, if one.
 pub(crate) fn scoped<T>(dispatch: Option<&Dispatch>, f: impl FnOnce() -> T) -> T {
     match dispatch {
-        Some(dispatch) => tracing::dispatcher::with_default(dispatch, || {
-            // With one registered dispatcher, tracing asks the current thread's default for a
-            // callsite's interest: ask again under this one (a second invocation in one
-            // process would otherwise keep the first one's, or none's, D66).
-            tracing::callsite::rebuild_interest_cache();
-            f()
-        }),
+        Some(dispatch) => tracing::dispatcher::with_default(dispatch, f),
         None => f(),
     }
 }
