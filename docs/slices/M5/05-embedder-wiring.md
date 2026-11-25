@@ -125,13 +125,15 @@ project's choice.
   fails returns a typed error and leaves the store unchanged.
 - **(h) Cargo features (amended 2026-11-25, manager).** `arc-cli` has the real embedder **by
   default on every target where candle builds**, and not on aarch64 Linux, where candle's
-  `gemm-f16` 0.19 does not compile ("instruction requires: fullfp16"; PLAN follow-up). A
+  `gemm-f16` 0.19 does not compile ("instruction requires: fullfp16"; follow-up recorded by the manager, 2026-11-25). A
   default `arc-cli` feature `gemma` controls it; on aarch64 Linux the real embedder is left out
   even with the feature on (target-gated), so a default build there succeeds without candle.
   Profile, pins and the recorded embedder are outside the feature (PR a). A binary without the
   real embedder (`--no-default-features`, or aarch64 Linux) refuses `--embedder gemma` (so every
   live build) with a message naming the feature and, on aarch64 Linux, the reason; `recorded`
-  replays still work. The target gate goes away when the aarch64 build is fixed. The extra
+  replays still work. The target gate goes away when the aarch64 build is fixed. It covers
+  default builds only: `--all-features` gates on an aarch64 Linux host (`scripts/gate-linux`)
+  still build `arc-embed`'s own `gemma` feature and stay broken until that fix. The extra
   release-build time is measured in PR b and reported.
 - **(i) Weight directory.** `ARC_GEMMA_DIR`: a non-UTF-8 value is refused by D53's environment
   check, an empty value is an error (not "unset"), a relative path is taken against the working
@@ -278,7 +280,11 @@ PR b (after 02b merges):
   `crates/arc-cli/src/build/tests/guards.rs` (an injected embedder that loads, B4),
   `crates/arc-cli/src/build/tests/fixtures.rs` (generator documents the B9 command; the
   structure test allows `embeddings/`), new `crates/arc-cli/tests/fixtures/build/embeddings/*.json`
-- `scripts/gate` only if B7 needs a no-default-features step
+- `scripts/gate` (the B7 no-default-features and target-tree step; its row in
+  `docs/ORCHESTRATION.md`, Gates), `.gitleaks.toml` (record `key` fields only)
+- `docs/ARCHITECTURE.md` (D63 PR b part; D53's order sentence gains the embedder step)
+- `crates/arc-embed/src/recorded{.rs,/dir.rs}` only for review-round fixes to the recording
+  directory checks
 - not touched: any `arc-build` or `arc-host` file
 
 ## Out of scope
