@@ -176,9 +176,40 @@ run_test() {
   step "script tests"; gate_script_tests
 }
 
+# Prints the normal and build dependencies of a default `arc-cli` for target $1, one per line.
+arc_cli_tree() {
+  cargo tree -p arc-cli -e normal,build --target "$1" --locked --prefix none
+}
+
+# D63 h (M5/05 B7): candle stays out of a default arc-cli for aarch64 Linux (gemm-f16 does not
+# compile there) and is in one for x86_64 Linux. Resolves the dependency graph only, builds nothing.
+check_candle_gate() {
+  local tree target
+  for target in aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu; do
+    tree="$(arc_cli_tree "$target")"
+    # An empty or unresolved tree proves nothing: it must list arc-cli itself.
+    if ! grep -qE '^arc-cli ' <<<"$tree"; then
+      echo "cargo tree for $target did not resolve arc-cli (D63 h check)" >&2; return 1
+    fi
+    if [[ "$target" == aarch64-* ]] && grep -qE '^(candle-core|gemm-f16) ' <<<"$tree"; then
+      echo "a default arc-cli for aarch64 Linux depends on candle (D63 h target gate)" >&2; return 1
+    fi
+    if [[ "$target" == x86_64-* ]] && ! grep -qE '^candle-core ' <<<"$tree"; then
+      echo "a default arc-cli for x86_64 Linux lacks candle (the gemma feature)" >&2; return 1
+    fi
+  done
+}
+
 run_full() {
   step "e2e (replayed fixtures)"
   cargo nextest run --workspace --all-features --locked --no-tests=pass -E 'binary(/^e2e/)'
+  # D63 h (M5/05 B7): `arc-cli` without the real embedder: linted, and its `--embedder gemma`
+  # refusal and the recorded replay (B1) through the binary; then the target gate of candle.
+  step "arc-cli without the gemma feature (B7)"
+  cargo clippy -p arc-cli --all-targets --no-default-features --locked -- -D warnings
+  cargo nextest run -p arc-cli --no-default-features --locked --no-tests=fail \
+    -E 'binary(=e2e_build_cli) & (test(/^b1_/) | test(/^b7_/))'
+  check_candle_gate
   step "cargo-deny"; need cargo-deny; cargo deny --log-level error check
   step "cargo-deny (guests)"; cargo deny "${guests[@]}" --config deny.toml --log-level error check
   step "cargo-deny (function template)"

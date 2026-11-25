@@ -1,6 +1,6 @@
 # Slice 05: wire the real embedder into `arc` (M5)
 
-**Branch:** `m5/05-embedder-wiring` (PR a = #160: this spec and the `arc-embed` part), then
+**Branch:** `m5/05-embedder-wiring` (PR a = #160, merged at c2ea9b4: this spec and the `arc-embed` part), then
 `m5/05b-embedder-cli` (PR b: the `arc-cli` part) **Depends on:** 01 and 01b (merged); PR b also
 on 02b (PR #159), which edits the same `arc-cli` files
 **Classification:** code; paper semantics or money: yes (§2.1 `do`/`load`, §2.2.1 Phase 5 reuse
@@ -108,7 +108,13 @@ project's choice.
   files only, profile must match); a record of another profile, or a non-regular entry at a
   record's name, is an error. Files are written whole (temporary file, then a publish that never
   replaces an existing file), so a crash leaves no half file under a final name. To regenerate,
-  record into an empty directory. Records hold no text, but they are not secret-free: a
+  record into an empty directory. **In a live (paid) build the recorder never reads records**
+  (amended in PR b round-2 triage): it keeps the first vector per text in memory, only publishes
+  to `DIR`, and refuses a `DIR` that already holds a marker or records; so nothing another
+  local account can write into `DIR` (mode bits, owner or a macOS ACL) can steer a paid run.
+  Reusing existing records is only for replayed (free) builds, at the replay-directory trust
+  level of (e). `DIR` must not contain `..` or be empty, and must not be or lie inside the
+  weight directory or inside the store. Records hold no text, but they are not secret-free: a
   record name is an unsalted hash of the text (a guessable secret can be confirmed offline) and
   embeddings can be partly inverted to text. So only record runs over test inputs meant to be
   committed (the committed fixtures, the dev set); never record a run over private data.
@@ -123,12 +129,18 @@ project's choice.
   `do`/`load`) is a host fault: the build fails closed, never as B feedback or a `NotFound` the
   guest can handle, and no cache is saved. A later load of a saved store with an embedder that
   fails returns a typed error and leaves the store unchanged.
-- **(h) Cargo features.** `arc-cli` gets a `gemma` feature (`arc-embed/gemma`), **on by
-  default**. Profile, pins and the recorded embedder are outside the feature (so the bounded
-  non-blocking file reader moves out of `gemma/load.rs` and `rustix`, `sha2`, `serde_json`
-  become plain dependencies of `arc-embed`). A binary built with `--no-default-features` refuses
-  `--embedder gemma` (so every live build) with a message naming the feature; `recorded` replays
-  still work. The extra release-build time is measured in PR b and reported.
+- **(h) Cargo features (amended 2026-11-25, manager).** `arc-cli` has the real embedder **by
+  default on every target where candle builds**, and not on aarch64 Linux, where candle's
+  `gemm-f16` 0.19 does not compile ("instruction requires: fullfp16"; follow-up recorded by the manager, 2026-11-25). A
+  default `arc-cli` feature `gemma` controls it; on aarch64 Linux the real embedder is left out
+  even with the feature on (target-gated), so a default build there succeeds without candle.
+  Profile, pins and the recorded embedder are outside the feature (PR a). A binary without the
+  real embedder (`--no-default-features`, or aarch64 Linux) refuses `--embedder gemma` (so every
+  live build) with a message naming the feature and, on aarch64 Linux, the reason; `recorded`
+  replays still work. The target gate goes away when the aarch64 build is fixed. It covers
+  default builds only: `--all-features` gates on an aarch64 Linux host (`scripts/gate-linux`)
+  still build `arc-embed`'s own `gemma` feature and stay broken until that fix. The extra
+  release-build time is measured in PR b and reported.
 - **(i) Weight directory.** `ARC_GEMMA_DIR`: a non-UTF-8 value is refused by D53's environment
   check, an empty value is an error (not "unset"), a relative path is taken against the working
   directory. Messages show the directory as given joined to the working directory, escaped, not
@@ -192,13 +204,16 @@ PR b (`arc-cli`):
   runs (fake engine records no probe) and before the client is built. The existing container
   and live-gate guard tests reach their guards through an injected embedder that loads.
 - [ ] B5. A replayed build fails closed (exit 1, no cache saved, not turned into B feedback) when
-  the one missing record is (i) a text only a guest `do`/`load` embeds, all registration records
+  the one missing record is (i) a text only a guest import (`do`/`load`/`store`, which share
+  one embedder) embeds, all registration records
   present, and (ii) a registration text. Case (i) proves the guest path uses the selected
   embedder, not a fake.
 - [ ] B6. `--embedding-dim 256` against the committed 768-d records fails naming both profile
   ids, distinct from the miss of an empty embeddings directory.
-- [ ] B7. A `--no-default-features` build of `arc-cli`: `--embedder gemma` fails naming the
-  `gemma` feature; B1 still passes (a test or a gate step).
+- [ ] B7. A `--no-default-features` build of `arc-cli` (macOS): `--embedder gemma` fails naming
+  the `gemma` feature; B1 still passes (a test or a gate step). A default build for
+  `aarch64-unknown-linux-gnu` does not compile candle (`cargo tree` or a cross `cargo check`
+  shows no `candle-core` / `gemm-f16`), and one for `x86_64-unknown-linux-gnu` does.
 - [ ] B8. `--help` and `arc build --help` describe `--embedder`, `--embedding-dim`,
   `--record-embeddings`, `ARC_GEMMA_DIR` and that thresholds are not yet calibrated (D8); the
   "fake embedder" text is gone.
@@ -248,7 +263,8 @@ and A4.
   `b2_embedder_usage_errors_and_live_default`, `b3_missing_weights_send_nothing`,
   `b4_live_without_weights_stops_before_probe`, `b5_guest_only_recorded_miss_fails_closed`,
   `b5_registration_miss_fails_closed`, `b6_dimension_mismatch_names_both_profiles`, `b8_help`;
-  unit tests in `build/tests` for B10; ignored `b9_regenerate_with_real_weights`.
+  unit tests in `build/tests` for B10; ignored `b9_regenerate_with_real_weights` in the non-`e2e` binary
+  `tests/regenerate_embeddings.rs` (so `gate live` never selects it).
 - Mutation-confirmed: the profile id fields, each A4 refusal, the self-dot bound, the order
   check of B4.
 
@@ -268,11 +284,15 @@ PR a (can start now; no other slice edits these):
 PR b (after 02b merges):
 - new `crates/arc-cli/src/embedder.rs`
 - `crates/arc-cli/src/{args.rs, build.rs, lib.rs}`, `crates/arc-cli/Cargo.toml`
-- `crates/arc-cli/tests/e2e_build_cli.rs`, `crates/arc-cli/src/build/tests.rs`,
+- `crates/arc-cli/tests/{e2e_build_cli.rs, regenerate_embeddings.rs}`, `crates/arc-cli/src/build/tests.rs`,
   `crates/arc-cli/src/build/tests/guards.rs` (an injected embedder that loads, B4),
   `crates/arc-cli/src/build/tests/fixtures.rs` (generator documents the B9 command; the
   structure test allows `embeddings/`), new `crates/arc-cli/tests/fixtures/build/embeddings/*.json`
-- `scripts/gate` only if B7 needs a no-default-features step
+- `scripts/gate` (the B7 no-default-features and target-tree step; its row in
+  `docs/ORCHESTRATION.md`, Gates), `.gitleaks.toml` (record `key` fields only)
+- `docs/ARCHITECTURE.md` (D63 PR b part; D53's order sentence gains the embedder step)
+- `crates/arc-embed/src/recorded{.rs,/dir.rs}` only for review-round fixes to the recording
+  directory checks
 - not touched: any `arc-build` or `arc-host` file
 
 ## Out of scope
