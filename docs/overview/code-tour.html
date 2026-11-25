@@ -1,0 +1,755 @@
+<title>Reasoning Cache Code Tour</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* Layout: one reading column, same visual system as the architecture review (docs/overview/architecture-review.html). Order = the user's request: map → flows → choices → tests → live gates → index. Crate hues: one per crate, reused in every figure. */
+:root{
+  --bg:#f3f5f8; --surface:#ffffff; --ink:#152033; --muted:#5b6678; --line:#d5dbe4;
+  --accent:#2753d6; --accent-soft:#e3eafc;
+  --done:#1f8a5b; --done-soft:#dcf2e7; --wip:#c27a00; --wip-soft:#fbefd6; --bad:#c0392b; --bad-soft:#fbe3e0; --todo:#8a94a6; --todo-soft:#eceff3;
+  --c-cli:#6a4fc9; --c-build:#2753d6; --c-host:#b5562a; --c-llm:#1f8a5b; --c-core:#5b6678; --c-embed:#9a6a00;
+  --f-display:"Space Grotesk",system-ui,sans-serif; --f-body:"Inter",system-ui,sans-serif; --f-mono:"JetBrains Mono",ui-monospace,Menlo,monospace;
+}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){
+  --bg:#0f1520; --surface:#171f2d; --ink:#e6ebf3; --muted:#9aa5b8; --line:#2b3547;
+  --accent:#7d9cff; --accent-soft:#1f2b4a;
+  --done:#4cc28c; --done-soft:#173628; --wip:#f0b14a; --wip-soft:#3a2d12; --bad:#ef7b6c; --bad-soft:#3c1d1a; --todo:#7f8aa0; --todo-soft:#222a38;
+  --c-cli:#a892ff; --c-build:#7d9cff; --c-host:#f08a5d; --c-llm:#4cc28c; --c-core:#9aa5b8; --c-embed:#e0b04a;
+  color-scheme:dark}}
+:root[data-theme="dark"]{
+  --bg:#0f1520; --surface:#171f2d; --ink:#e6ebf3; --muted:#9aa5b8; --line:#2b3547;
+  --accent:#7d9cff; --accent-soft:#1f2b4a;
+  --done:#4cc28c; --done-soft:#173628; --wip:#f0b14a; --wip-soft:#3a2d12; --bad:#ef7b6c; --bad-soft:#3c1d1a; --todo:#7f8aa0; --todo-soft:#222a38;
+  --c-cli:#a892ff; --c-build:#7d9cff; --c-host:#f08a5d; --c-llm:#4cc28c; --c-core:#9aa5b8; --c-embed:#e0b04a;
+  color-scheme:dark}
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--ink);font-family:var(--f-body);font-size:15px;line-height:1.55}
+.wrap{max-width:1000px;margin:0 auto;padding-block:28px 64px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));display:grid;gap:44px}
+h1,h2,h3{font-family:var(--f-display);text-wrap:balance;margin:0;line-height:1.2}
+h1{font-size:clamp(26px,4vw,36px)} h2{font-size:22px} h3{font-size:15.5px}
+p{margin:0}
+a{color:var(--accent)}
+a:focus-visible,button:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.eyebrow{font-family:var(--f-mono);font-size:11.5px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+code,.mono{font-family:var(--f-mono);font-size:.86em}
+section{display:grid;gap:14px}
+.sh{display:grid;gap:4px}
+.take{font-size:16px;max-width:72ch}
+.take b{color:var(--accent)}
+.panel{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:18px;display:grid;gap:14px;min-width:0}
+.muted{color:var(--muted)} .small{font-size:13.5px}
+.lbl{font-family:var(--f-mono);font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+.pill{display:inline-flex;align-items:center;gap:6px;font-family:var(--f-mono);font-size:11.5px;padding:2px 9px;border-radius:999px;white-space:nowrap}
+.pill::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+.p-done{background:var(--done-soft);color:var(--done)} .p-wip{background:var(--wip-soft);color:var(--wip)} .p-todo{background:var(--todo-soft);color:var(--todo)} .p-acc{background:var(--accent-soft);color:var(--accent)} .p-bad{background:var(--bad-soft);color:var(--bad)}
+figure{margin:0;display:grid;gap:8px;min-width:0}
+figcaption{font-size:13px;color:var(--muted);max-width:80ch}
+.scroll{overflow-x:auto}
+svg{display:block;max-width:100%;height:auto}
+.facts{display:flex;gap:18px;flex-wrap:wrap;font-variant-numeric:tabular-nums}
+.fact{display:grid;border-left:3px solid var(--line);padding-left:10px}
+.fact b{font-family:var(--f-display);font-size:22px}
+.fact span{font-size:12.5px;color:var(--muted)}
+.tabs{display:flex;gap:6px;flex-wrap:wrap}
+.tb{appearance:none;font:inherit;font-size:13px;border:1px solid var(--line);background:var(--surface);color:var(--ink);border-radius:8px;padding:6px 12px;cursor:pointer}
+.tb[aria-selected="true"],.tb[aria-pressed="true"]{background:var(--accent-soft);border-color:var(--accent);color:var(--accent);font-weight:600}
+
+/* svg vocabulary */
+.box{fill:var(--surface);stroke:var(--line);stroke-width:1.5}
+.box.ext{fill:var(--bg);stroke:var(--muted);stroke-dasharray:3 3}
+.t-title{font-family:var(--f-display);font-weight:600;font-size:15px;fill:var(--ink)}
+.t-line{font-family:var(--f-body);font-size:11.5px;fill:var(--muted)}
+.t-mono{font-family:var(--f-mono);font-size:10.5px;fill:var(--muted)}
+.t-edge{font-family:var(--f-mono);font-size:10.5px;fill:var(--muted)}
+.ln{stroke:var(--muted);stroke-width:1.5;fill:none}
+.ln.dash{stroke-dasharray:5 4}
+.ah{fill:var(--muted)}
+.k-cli{stroke:var(--c-cli)} .k-build{stroke:var(--c-build)} .k-host{stroke:var(--c-host)} .k-llm{stroke:var(--c-llm)} .k-core{stroke:var(--c-core)} .k-embed{stroke:var(--c-embed)}
+.f-cli{fill:var(--c-cli)} .f-build{fill:var(--c-build)} .f-host{fill:var(--c-host)} .f-llm{fill:var(--c-llm)} .f-core{fill:var(--c-core)} .f-embed{fill:var(--c-embed)}
+
+/* crate map */
+#map .crate{cursor:pointer}
+#map .crate .box{stroke-width:2}
+#map .crate.sel .box{stroke-width:3.5;fill:var(--accent-soft)}
+#map .crate:hover .box{fill:var(--accent-soft)}
+.mapgrid{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:18px;align-items:start}
+@media (max-width:820px){.mapgrid{grid-template-columns:minmax(0,1fr)}}
+.detail{display:grid;gap:10px;min-width:0}
+.detail h3{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.swatch{width:12px;height:12px;border-radius:3px;display:inline-block}
+.files{list-style:none;margin:0;padding:0;display:grid;gap:6px}
+.files li{display:grid;gap:1px;padding-left:10px;border-left:2px solid var(--line);font-size:13.5px;min-width:0}
+.files li a{font-family:var(--f-mono);font-size:12.5px;overflow-wrap:anywhere}
+.files li span{color:var(--muted);font-size:12.5px}
+.chips{display:flex;gap:6px;flex-wrap:wrap}
+.chip{font-family:var(--f-mono);font-size:11.5px;border:1px solid var(--line);border-radius:6px;padding:1px 7px;color:var(--muted)}
+.sizes{display:grid;gap:7px}
+.sz{display:grid;grid-template-columns:86px minmax(0,1fr) 92px;gap:10px;align-items:center;font-size:12.5px;font-variant-numeric:tabular-nums}
+.sz .nm{font-family:var(--f-mono);font-size:12px}
+.sz .bar{display:flex;height:12px;border-radius:3px;overflow:hidden;background:var(--todo-soft)}
+.sz .bar i{display:block;height:100%}
+.sz .bar i.t{opacity:.35}
+.sz .n{color:var(--muted);text-align:right}
+
+/* flow stepper */
+.flowctl{display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:space-between}
+.stepbtns{display:flex;gap:6px}
+#flow .node{transition:opacity .2s}
+#flow .node.dim{opacity:.25}
+#flow .node.on rect{stroke-width:3;fill:var(--accent-soft)}
+@media (prefers-reduced-motion:reduce){#flow .node{transition:none}}
+.stepcard{display:grid;grid-template-columns:40px minmax(0,1fr);gap:12px;align-items:start}
+.stepcard .num{font-family:var(--f-display);font-weight:700;font-size:28px;line-height:1;color:var(--accent)}
+.stepcard .body{display:grid;gap:6px;min-width:0}
+.stepcard code{overflow-wrap:anywhere}
+.where{display:grid;gap:4px}
+.where div{font-size:13px;display:grid;grid-template-columns:78px minmax(0,1fr);gap:8px}
+.where div b{font-family:var(--f-mono);font-size:11.5px;font-weight:600}
+.where div span{min-width:0;overflow-wrap:anywhere}
+
+/* decisions */
+.dec{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+@media (max-width:760px){.dec{grid-template-columns:minmax(0,1fr)}}
+.dc{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px;display:grid;gap:8px;align-content:start;min-width:0}
+.dc .hd{display:flex;justify-content:space-between;gap:10px;align-items:baseline}
+.dc .vs{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px}
+.dc .vs div{font-size:13px;padding:6px 8px;border-radius:6px;min-width:0}
+.dc .vs .yes{background:var(--done-soft)}
+.dc .vs .no{background:var(--todo-soft);color:var(--muted)}
+.dc .vs b{display:block;font-family:var(--f-mono);font-size:10.5px;letter-spacing:.05em;text-transform:uppercase;font-weight:600}
+.dc .vs .yes b{color:var(--done)}
+.dc p{font-size:13.5px}
+.dc .path{font-family:var(--f-mono);font-size:11.5px;color:var(--muted);overflow-wrap:anywhere}
+
+/* tests */
+.testgrid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;align-items:start}
+@media (max-width:820px){.testgrid{grid-template-columns:minmax(0,1fr)}}
+.gm{width:100%;border-collapse:collapse;font-size:13px;min-width:640px}
+.gm th,.gm td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:center}
+.gm th:first-child,.gm td:first-child{text-align:left}
+.gm thead th{font-family:var(--f-mono);font-size:11.5px;font-weight:600;color:var(--muted)}
+.gm thead th button{appearance:none;font:inherit;background:none;border:1px solid var(--line);border-radius:6px;padding:2px 8px;color:var(--ink);cursor:pointer}
+.gm thead th button[aria-pressed="true"]{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
+.gm td.y::before{content:"";display:inline-block;width:10px;height:10px;border-radius:50%;background:var(--muted)}
+.gm td.y.hl::before{background:var(--accent);width:12px;height:12px}
+.gm td.hl,.gm th.hl{background:var(--accent-soft)}
+.gm tr.meta td{font-size:12px;color:var(--muted);vertical-align:top}
+.gm td small{display:block;color:var(--muted);font-size:11.5px}
+.fx{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+.fx li{display:grid;gap:2px;font-size:13.5px;padding-left:10px;border-left:2px solid var(--line);min-width:0}
+.fx li code{overflow-wrap:anywhere}
+
+/* live */
+.lsteps{display:grid;gap:6px}
+.ls{appearance:none;font:inherit;text-align:left;display:grid;grid-template-columns:30px minmax(0,1fr) auto;gap:10px;align-items:center;padding:8px 12px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--ink);cursor:pointer;width:100%}
+.ls .k{font-family:var(--f-mono);font-size:12px;color:var(--accent);font-weight:600}
+.ls p{font-size:14px;min-width:0}
+.ls p small{display:block;color:var(--muted);font-size:12.5px}
+.ls .x{font-family:var(--f-mono);font-size:11px;color:var(--muted);white-space:nowrap}
+.ls[aria-expanded="true"]{border-color:var(--accent);background:var(--accent-soft)}
+.ls-more{font-size:13.5px;padding:2px 12px 8px 52px;color:var(--ink)}
+@media (max-width:560px){.ls{grid-template-columns:24px minmax(0,1fr)}.ls .x{grid-column:2}.ls-more{padding-left:12px}}
+.term{background:#0d1320;color:#d6deeb;border-radius:10px;padding:14px 16px;font-family:var(--f-mono);font-size:12px;line-height:1.6;overflow-x:auto;white-space:pre}
+.term .c{color:#7f8aa0}
+.term .g{color:#6fd3a0}
+.term .y{color:#f0c674}
+.cmp{width:100%;border-collapse:collapse;font-size:13.5px;min-width:620px}
+.cmp th{font-family:var(--f-mono);font-size:11px;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);text-align:left;padding:6px 8px;border-bottom:1px solid var(--line)}
+.cmp td{padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+.cmp td:first-child{color:var(--muted);font-size:12.5px;white-space:nowrap}
+
+/* index */
+.idx{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+@media (max-width:760px){.idx{grid-template-columns:minmax(0,1fr)}}
+.ix{display:grid;grid-template-columns:minmax(0,1fr);gap:2px;background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:9px 12px;min-width:0}
+.ix b{font-weight:600;font-size:14px}
+.ix span{font-size:12.5px;overflow-wrap:anywhere}
+footer{color:var(--muted);font-size:12.5px;display:grid;gap:4px;border-top:1px solid var(--line);padding-top:14px}
+</style>
+
+<div class="wrap">
+
+<header style="display:grid;gap:14px">
+  <p class="eyebrow">reasoning-cache · code tour · 25 Nov 2026 · repo at main 8e3def7</p>
+  <h1>Reasoning cache: a tour of the code</h1>
+  <p class="take">The <a href="https://claude.ai/artifact/FEEoW1ZNFFNcHh5vNsCjkg">architecture review</a> explains <b>why</b> the system is shaped this way and where it stops. This page shows <b>where things live</b>: six Rust crates that depend strictly downward, one request followed through them, the choices you will bump into while reading, and how all of it is tested.</p>
+  <div class="facts">
+    <div class="fact"><b>6</b><span>Rust crates + a separate guest workspace</span></div>
+    <div class="fact"><b>~39k</b><span>production lines (≈ 56k more in tests)</span></div>
+    <div class="fact"><b>~1,750</b><span>test functions, all free (no network)</span></div>
+    <div class="fact"><b>D1–D64</b><span>recorded decisions in ARCHITECTURE.md</span></div>
+    <div class="fact"><b>7</b><span>gate levels in <code>scripts/gate</code></span></div>
+  </div>
+</header>
+
+<!-- 1 MAP -->
+<section id="s-map">
+  <div class="sh"><p class="eyebrow">1 · Map of the code</p><h2>Six crates, every arrow points down</h2></div>
+  <p class="take">The CLI sits on top, the build pipeline under it, the sandbox under that, and three foundation crates at the bottom. <b>Nothing below depends on anything above.</b> Click a crate to see what it owns and which files to open first.</p>
+  <div class="panel">
+    <div class="mapgrid">
+      <figure>
+        <div class="scroll">
+        <svg id="map" viewBox="0 0 640 470" role="img" aria-label="Crate dependency layers: arc-cli on top depends on arc-build, which depends on arc-host, which depends on arc-llm, arc-core and arc-embed; arc-core depends on arc-embed. arc-host sends sources to the build container and runs guest components through wit/arc-cache.wit.">
+          <defs><marker id="m-ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker></defs>
+          <!-- layer labels -->
+          <text class="t-mono" x="8" y="22">app</text>
+          <text class="t-mono" x="8" y="122">pipeline</text>
+          <text class="t-mono" x="8" y="222">sandbox</text>
+          <text class="t-mono" x="8" y="352">foundations</text>
+          <!-- edges -->
+          <line class="ln" x1="320" y1="72" x2="320" y2="104" marker-end="url(#m-ar)"/>
+          <line class="ln" x1="320" y1="172" x2="320" y2="204" marker-end="url(#m-ar)"/>
+          <line class="ln" x1="250" y1="272" x2="150" y2="334" marker-end="url(#m-ar)"/>
+          <text class="t-edge" x="150" y="300">llm feature</text>
+          <line class="ln" x1="320" y1="272" x2="320" y2="334" marker-end="url(#m-ar)"/>
+          <line class="ln" x1="390" y1="272" x2="490" y2="334" marker-end="url(#m-ar)"/>
+          <line class="ln" x1="390" y1="368" x2="420" y2="368" marker-end="url(#m-ar)"/>
+          <!-- side: container + guests -->
+          <line class="ln dash" x1="215" y1="238" x2="150" y2="238" marker-end="url(#m-ar)"/>
+          <text class="t-edge" x="140" y="230" text-anchor="end">source in</text>
+          <text class="t-edge" x="140" y="262" text-anchor="end">.wasm out</text>
+          <line class="ln dash" x1="425" y1="238" x2="492" y2="238" marker-end="url(#m-ar)"/>
+          <text class="t-edge" x="500" y="230">runs via</text>
+          <text class="t-edge" x="500" y="262">wit/</text>
+          <!-- boxes -->
+          <g class="crate" data-c="cli" tabindex="0" role="button" aria-label="arc-cli">
+            <rect class="box k-cli" x="215" y="14" width="210" height="58" rx="9"/>
+            <text class="t-title" x="320" y="38" text-anchor="middle">arc-cli</text>
+            <text class="t-line" x="320" y="57" text-anchor="middle">the arc binary · also uses host, llm, embed</text>
+          </g>
+          <g class="crate" data-c="build" tabindex="0" role="button" aria-label="arc-build">
+            <rect class="box k-build" x="215" y="114" width="210" height="58" rx="9"/>
+            <text class="t-title" x="320" y="138" text-anchor="middle">arc-build</text>
+            <text class="t-line" x="320" y="157" text-anchor="middle">B, J, T pipeline · also uses llm, core, embed</text>
+          </g>
+          <g class="crate" data-c="host" tabindex="0" role="button" aria-label="arc-host">
+            <rect class="box k-host" x="215" y="214" width="210" height="58" rx="9"/>
+            <text class="t-title" x="320" y="238" text-anchor="middle">arc-host</text>
+            <text class="t-line" x="320" y="257" text-anchor="middle">wasm sandbox, compiler, primitives</text>
+          </g>
+          <g class="crate" data-c="llm" tabindex="0" role="button" aria-label="arc-llm">
+            <rect class="box k-llm" x="40" y="344" width="170" height="58" rx="9"/>
+            <text class="t-title" x="125" y="368" text-anchor="middle">arc-llm</text>
+            <text class="t-line" x="125" y="387" text-anchor="middle">client, budget, replay</text>
+          </g>
+          <g class="crate" data-c="core" tabindex="0" role="button" aria-label="arc-core">
+            <rect class="box k-core" x="240" y="344" width="150" height="58" rx="9"/>
+            <text class="t-title" x="315" y="368" text-anchor="middle">arc-core</text>
+            <text class="t-line" x="315" y="387" text-anchor="middle">pure data</text>
+          </g>
+          <g class="crate" data-c="embed" tabindex="0" role="button" aria-label="arc-embed">
+            <rect class="box k-embed" x="425" y="344" width="175" height="58" rx="9"/>
+            <text class="t-title" x="512" y="368" text-anchor="middle">arc-embed</text>
+            <text class="t-line" x="512" y="387" text-anchor="middle">embedder, vector index</text>
+          </g>
+          <g class="crate" data-c="container" tabindex="0" role="button" aria-label="container/">
+            <rect class="box ext" x="20" y="214" width="120" height="58" rx="9"/>
+            <text class="t-title" x="80" y="238" text-anchor="middle">container/</text>
+            <text class="t-line" x="80" y="257" text-anchor="middle">compiler image</text>
+          </g>
+          <g class="crate" data-c="guests" tabindex="0" role="button" aria-label="guests/ and wit/">
+            <rect class="box ext" x="500" y="214" width="125" height="58" rx="9"/>
+            <text class="t-title" x="562" y="238" text-anchor="middle">guests/ + wit/</text>
+            <text class="t-line" x="562" y="257" text-anchor="middle">wasm side</text>
+          </g>
+          <g class="crate" data-c="scripts" tabindex="0" role="button" aria-label="scripts/">
+            <rect class="box ext" x="40" y="420" width="560" height="40" rx="9"/>
+            <text class="t-title" x="320" y="445" text-anchor="middle">scripts/ · gates, merge, review tooling (bash, outside cargo)</text>
+          </g>
+        </svg>
+        </div>
+        <figcaption>Solid arrows are Cargo dependencies, drawn layer to layer; each box names the lower crates it also uses directly. arc-host uses arc-llm only with its <code>llm</code> feature, which arc-build and arc-cli turn on. Dashed boxes are not Rust workspace members.</figcaption>
+      </figure>
+      <div class="detail" id="detail" aria-live="polite"></div>
+    </div>
+    <div class="sizes" id="sizes" aria-label="Lines of Rust per crate">
+      <p class="lbl">Rough size · solid = production lines, faded = test lines</p>
+    </div>
+  </div>
+</section>
+
+<!-- 2 FLOWS -->
+<section id="s-flow">
+  <div class="sh"><p class="eyebrow">2 · Follow a request through the code</p><h2>One <code>arc build</code>, step by step</h2></div>
+  <p class="take">Each row is a crate; each box is a step. Step through it to see the function that runs. The build path exists and is tested on replayed replies. The serve path is <b>planned for M5</b>: some of its parts already exist (used by the build's own checks), and <code>serve()</code> itself does not.</p>
+  <div class="panel">
+    <div class="flowctl">
+      <div class="tabs" role="tablist">
+        <button class="tb" role="tab" aria-selected="true" data-flow="build" id="ft-build">Build (arc build)</button>
+        <button class="tb" role="tab" aria-selected="false" data-flow="serve" id="ft-serve">Serve (planned, M5)</button>
+      </div>
+      <div class="stepbtns">
+        <button class="tb" id="prev" aria-label="Previous step">← Prev</button>
+        <button class="tb" id="next" aria-label="Next step">Next →</button>
+      </div>
+    </div>
+    <figure>
+      <div class="scroll"><svg id="flow" viewBox="0 0 1000 300" role="img" aria-label="Swimlane of the selected flow: rows are crates, boxes are steps, the highlighted box is the current step."></svg></div>
+      <figcaption id="flowcap"></figcaption>
+    </figure>
+    <div class="stepcard" id="stepcard" aria-live="polite"></div>
+  </div>
+</section>
+
+<!-- 3 CHOICES -->
+<section id="s-choices">
+  <div class="sh"><p class="eyebrow">3 · Key choices down the line</p><h2>Ten decisions you will bump into in the code</h2></div>
+  <p class="take">Each card names what was chosen, what lost (where the decision records a runner-up), the D-number in <code>docs/ARCHITECTURE.md</code>, and the file where it lives.</p>
+  <div class="dec" id="dec"></div>
+</section>
+
+<!-- 4 TESTS -->
+<section id="s-tests">
+  <div class="sh"><p class="eyebrow">4 · How things are tested</p><h2>Everything runs free, except one test you start by hand</h2></div>
+  <p class="take">No test touches the network. Model replies come from <b>fakes</b> (scripted in the test) or <b>replayed fixtures</b> (real-shaped replies stored as JSON). The only test that spends money is ignored by default and runs only through the live gates.</p>
+  <div class="panel">
+    <div class="testgrid">
+      <figure>
+        <svg viewBox="0 0 460 360" role="img" aria-label="Test pyramid: many unit tests at the base, integration tests, six e2e binaries on replayed fixtures, and one live test at the top; script tests, mutants and Linux checks sit beside the pyramid.">
+          <polygon points="20,340 340,340 300,268 60,268" fill="var(--done-soft)" stroke="var(--done)" stroke-width="1.5"/>
+          <text class="t-title" x="180" y="300" text-anchor="middle">unit tests</text>
+          <text class="t-line" x="180" y="320" text-anchor="middle">src/**/tests.rs · fakes · ~1,750 fns overall</text>
+          <polygon points="64,262 296,262 262,196 98,196" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.5"/>
+          <text class="t-title" x="180" y="226" text-anchor="middle">integration</text>
+          <text class="t-line" x="180" y="245" text-anchor="middle">crates/*/tests/*.rs · 8 binaries</text>
+          <polygon points="102,190 258,190 226,124 134,124" fill="var(--wip-soft)" stroke="var(--wip)" stroke-width="1.5"/>
+          <text class="t-title" x="180" y="154" text-anchor="middle">e2e*</text>
+          <text class="t-line" x="180" y="173" text-anchor="middle">replayed · 5 binaries</text>
+          <polygon points="138,118 222,118 180,40" fill="var(--bad-soft)" stroke="var(--bad)" stroke-width="1.5"/>
+          <text class="t-title" x="180" y="92" text-anchor="middle">live</text>
+          <text class="t-line" x="180" y="110" text-anchor="middle">1 test</text>
+          <text class="t-mono" x="236" y="62">real API · $ · by hand</text>
+          <!-- side column -->
+          <rect class="box" x="352" y="196" width="100" height="44" rx="7"/>
+          <text class="t-line" x="402" y="214" text-anchor="middle" style="fill:var(--ink)">script tests</text>
+          <text class="t-mono" x="402" y="230" text-anchor="middle">21 .test.sh</text>
+          <rect class="box" x="352" y="250" width="100" height="44" rx="7"/>
+          <text class="t-line" x="402" y="268" text-anchor="middle" style="fill:var(--ink)">mutants</text>
+          <text class="t-mono" x="402" y="284" text-anchor="middle">per PR, review</text>
+          <rect class="box" x="352" y="304" width="100" height="44" rx="7"/>
+          <text class="t-line" x="402" y="322" text-anchor="middle" style="fill:var(--ink)">Linux checks</text>
+          <text class="t-mono" x="402" y="338" text-anchor="middle">cross-clippy, VM</text>
+          <text class="t-mono" x="352" y="186">beside the pyramid</text>
+        </svg>
+        <figcaption>Six <code>e2e*</code> binaries exist; five run on replayed fixtures in <code>gate full</code>, and the sixth, <code>e2e_live_lite</code>, holds the one live test. Mutants (<code>scripts/mutants &lt;pr&gt;</code>) test the tests: <code>reviewer-tests</code> starts from the surviving mutants.</figcaption>
+      </figure>
+      <div style="display:grid;gap:12px;min-width:0">
+        <p class="lbl">Fakes vs replay, and where the data lives</p>
+        <ul class="fx">
+          <li><b>Scripted LLM replies</b><span class="small muted"><code>arc-llm/src/fake.rs</code> <code>FakeTransport</code>: each test lists the replies it wants.</span></li>
+          <li><b>Recorded LLM replies</b><span class="small muted"><code>arc-llm/src/replay.rs</code>: a fixture is <code>&lt;sha256 of request&gt;.json</code>; a request with no fixture fails (D50). Fixtures: <code>crates/arc-llm/tests/fixtures/{replay,wire}</code>, <code>crates/arc-cli/tests/fixtures/build</code>.</span></li>
+          <li><b>Fake embeddings</b><span class="small muted"><code>arc-embed/src/fake.rs</code> <code>FakeEmbedder</code>: deterministic vectors, no model.</span></li>
+          <li><b>Recorded real embeddings</b><span class="small muted"><code>arc-embed/src/recorded.rs</code> (D63): vectors from the real model, replayed without weights. <code>crates/arc-cli/tests/fixtures/build/embeddings</code>, <code>crates/arc-embed/tests/fixtures/embeddinggemma</code>.</span></li>
+          <li><b>Fake primitives</b><span class="small muted"><code>arc-host/src/primitives/fake.rs</code> <code>FakePrimitives</code>, exported only with the <code>test-support</code> feature (D26).</span></li>
+          <li><b>Guest fixtures</b><span class="small muted"><code>guests/forbidden-*</code>, <code>spin</code>, <code>grow</code>, <code>panic</code> …: tiny wasm crates that try to escape or exhaust the sandbox, so the host tests can prove they are stopped.</span></li>
+        </ul>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div style="display:grid;gap:4px"><h3>What each gate level runs</h3><p class="small muted">Click a level to highlight its column. The seventh level, <code>linux</code>, runs the Linux-only crates' clippy and tests inside <code>scripts/gate-linux</code>. <code>fast</code> → <code>test</code> → <code>full</code> → <code>live</code> are cumulative; <code>docs</code> and <code>live lite</code> run only their own steps. Source: <code>scripts/gate</code>.</p></div>
+    <div class="scroll">
+      <table class="gm" id="gm">
+        <thead><tr><th>step</th>
+          <th data-col="1"><button aria-pressed="false">fast</button></th>
+          <th data-col="2"><button aria-pressed="true">test</button></th>
+          <th data-col="3"><button aria-pressed="false">full</button></th>
+          <th data-col="4"><button aria-pressed="false">docs</button></th>
+          <th data-col="5"><button aria-pressed="false">live</button></th>
+          <th data-col="6"><button aria-pressed="false">live lite</button></th></tr></thead>
+        <tbody id="gmb"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div style="display:grid;gap:4px"><h3>From commit to <code>main</code></h3><p class="small muted">Hooks run the cheap gates locally; <code>scripts/merge-pr</code> is the only way a PR merges, and it gates the exact head it merges.</p></div>
+    <figure>
+      <div class="scroll">
+      <svg viewBox="0 0 980 200" role="img" aria-label="Commit runs gate fast via pre-commit; push runs gate test via pre-push unless a pass stamp matches; merge-pr checks the head SHA, optionally merges main in, runs gate full or docs in a clean worktree via gate-pr, posts the result, and merges with match-head-commit.">
+        <defs><marker id="m-ar2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker></defs>
+        <g>
+          <rect class="box" x="10" y="40" width="130" height="64" rx="8"/>
+          <text class="t-title" x="75" y="66" text-anchor="middle">git commit</text>
+          <text class="t-mono" x="75" y="88" text-anchor="middle">pre-commit: fast</text>
+          <rect class="box" x="170" y="40" width="150" height="64" rx="8"/>
+          <text class="t-title" x="245" y="66" text-anchor="middle">git push</text>
+          <text class="t-mono" x="245" y="88" text-anchor="middle">pre-push: test*</text>
+          <rect class="box" x="350" y="40" width="140" height="64" rx="8"/>
+          <text class="t-title" x="420" y="66" text-anchor="middle">review</text>
+          <text class="t-mono" x="420" y="88" text-anchor="middle">lead + reviewers</text>
+          <rect class="box" x="520" y="22" width="300" height="100" rx="8" style="stroke:var(--accent)"/>
+          <text class="t-title" x="670" y="46" text-anchor="middle">scripts/merge-pr &lt;n&gt; &lt;sha&gt;</text>
+          <text class="t-line" x="540" y="68">1 head still = sha? (--update: merge main in)</text>
+          <text class="t-line" x="540" y="86">2 gate-pr: gate full | docs in a clean worktree</text>
+          <text class="t-line" x="540" y="104">3 post result · merge --match-head-commit</text>
+          <rect class="box" x="850" y="40" width="120" height="64" rx="8" style="stroke:var(--done)"/>
+          <text class="t-title" x="910" y="76" text-anchor="middle">main</text>
+          <line class="ln" x1="140" y1="72" x2="168" y2="72" marker-end="url(#m-ar2)"/>
+          <line class="ln" x1="320" y1="72" x2="348" y2="72" marker-end="url(#m-ar2)"/>
+          <line class="ln" x1="490" y1="72" x2="518" y2="72" marker-end="url(#m-ar2)"/>
+          <line class="ln" x1="820" y1="72" x2="848" y2="72" marker-end="url(#m-ar2)"/>
+          <text class="t-mono" x="10" y="150">* skipped when a passing gate test already stamped this exact tree</text>
+          <text class="t-mono" x="10" y="170">CI: ci.yml (gate full) is started by hand once per code PR at approval; docs.yml (gate docs) runs on docs PRs;</text>
+          <text class="t-mono" x="10" y="188">audit.yml (cargo-deny advisories) runs daily. Actions is paused until the minutes reset, so merge-pr's local gate decides.</text>
+        </g>
+      </svg>
+      </div>
+      <figcaption>A gate comment posted by anyone but <code>merge-pr</code> is not evidence. Code under <code>cfg(target_os = "linux")</code> is lint-checked on macOS by <code>gate fast</code> (zig as C compiler) and run in a Linux VM by <code>scripts/gate-linux</code> while CI is down.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<!-- 5 LIVE -->
+<section id="s-live">
+  <div class="sh"><p class="eyebrow">5 · Live gates walkthrough</p><h2>How one live-lite run spends $0.002 safely</h2></div>
+  <p class="take">Live-lite sends <b>19 short real calls</b> on Haiku to check that real replies still fit the formats the code expects, under a hard <b>$0.25</b> cap. Your first run passed 19 of 19 for <b>$0.001990</b>. The new <code>scripts/live-lite</code> wrapper (D64, <a href="https://github.com/ofeksp/reasoning-cache/pull/165">PR #165</a>, merged today) lets the manager start it without the API key ever reaching an agent's shell.</p>
+
+  <div class="panel">
+    <figure>
+      <div class="scroll">
+      <svg viewBox="0 0 980 250" role="img" aria-label="Layers of a live-lite run: scripts/live-lite checks lease, tree, lock, key, ledger and the monthly cap, then runs scripts/gate live lite, which runs the e2e_live_lite test; every call goes through LlmClient and the budget guard, which reserves in the ledger before sending to the Anthropic API.">
+        <defs><marker id="m-ar3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker></defs>
+        <rect x="10" y="20" width="960" height="210" rx="12" fill="none" stroke="var(--accent)" stroke-dasharray="5 4"/>
+        <text class="t-mono" x="24" y="40" style="fill:var(--accent)">scripts/live-lite (manager only, D64) · reads .env key · $10 per UTC month across live-lite runs</text>
+        <rect x="30" y="54" width="920" height="160" rx="10" fill="none" stroke="var(--muted)" stroke-dasharray="3 3"/>
+        <text class="t-mono" x="44" y="74">scripts/gate live lite · ARC_LIVE=1 · ARC_BUDGET_USD=0.25 · one nextest call, --retries 0</text>
+        <rect class="box" x="50" y="92" width="190" height="104" rx="8"/>
+        <text class="t-title" x="145" y="116" text-anchor="middle">e2e_live_lite</text>
+        <text class="t-line" x="145" y="136" text-anchor="middle">live_lite::run()</text>
+        <text class="t-line" x="145" y="154" text-anchor="middle">pins Haiku 5.5, effort low</text>
+        <text class="t-line" x="145" y="172" text-anchor="middle">cap min(budget, $0.25)</text>
+        <rect class="box" x="290" y="92" width="170" height="104" rx="8" style="stroke:var(--c-llm)"/>
+        <text class="t-title" x="375" y="116" text-anchor="middle">LlmClient</text>
+        <text class="t-line" x="375" y="136" text-anchor="middle">::complete()</text>
+        <text class="t-line" x="375" y="154" text-anchor="middle">schema per role (D61)</text>
+        <text class="t-line" x="375" y="172" text-anchor="middle">+ build budget (D43)</text>
+        <rect class="box" x="510" y="92" width="200" height="104" rx="8" style="stroke:var(--wip)"/>
+        <text class="t-title" x="610" y="116" text-anchor="middle">budget guard</text>
+        <text class="t-line" x="610" y="136" text-anchor="middle">reserve max cost first</text>
+        <text class="t-line" x="610" y="154" text-anchor="middle">run cap + $200/month</text>
+        <text class="t-line" x="610" y="172" text-anchor="middle">settle at real cost</text>
+        <rect class="box ext" x="760" y="92" width="170" height="104" rx="8"/>
+        <text class="t-title" x="845" y="128" text-anchor="middle">Anthropic API</text>
+        <text class="t-line" x="845" y="150" text-anchor="middle">claude-haiku-5-5</text>
+        <line class="ln" x1="240" y1="144" x2="288" y2="144" marker-end="url(#m-ar3)"/>
+        <line class="ln" x1="460" y1="144" x2="508" y2="144" marker-end="url(#m-ar3)"/>
+        <line class="ln" x1="710" y1="134" x2="758" y2="134" marker-end="url(#m-ar3)"/>
+        <line class="ln" x1="758" y1="160" x2="712" y2="160" marker-end="url(#m-ar3)"/>
+        <text class="t-edge" x="734" y="126" text-anchor="middle">send</text>
+        <text class="t-edge" x="734" y="176" text-anchor="middle">usage</text>
+        <text class="t-mono" x="610" y="212" text-anchor="middle">ledger.jsonl (append-only, file lock)</text>
+      </svg>
+      </div>
+      <figcaption>Three nested layers. The wrapper adds the manager-only checks and the monthly $10; the gate level picks the one ignored test; the test sends every call through the same guarded client a real build uses. Nothing in live-lite has its own path to the API.</figcaption>
+    </figure>
+  </div>
+
+  <div class="panel">
+    <div style="display:grid;gap:4px"><h3>The wrapper's nine steps</h3><p class="small muted">Click a step for detail. A refusal at any step prints one line (never the key) and exits with its own code. Nothing is sent before step 9.</p></div>
+    <div class="lsteps" id="lsteps"></div>
+  </div>
+
+  <div class="panel">
+    <div style="display:grid;gap:4px"><h3>The 19 calls</h3><p class="small muted">One call per role through the real build code, then 12 calibration calls that measure how many prompt tokens a reply schema costs.</p></div>
+    <figure>
+      <div class="scroll">
+      <svg viewBox="0 0 960 150" role="img" aria-label="19 calls: S 1, B 4 (phases 1 to 4), J 1, T 1, then 12 calibration calls: 6 schemas, each once with the format and once without.">
+        <g id="calls"></g>
+        <text class="t-mono" x="10" y="108">role calls (7): the same prompts, schemas and validators as a build</text>
+        <text class="t-mono" x="10" y="128">calibration (12): Phases 1–4, J, T schemas · each sent with and without the format · max_tokens 256 · only usage read</text>
+      </svg>
+      </div>
+      <figcaption>Fixed for the run: <code>max_format_retries</code> 0 (a reply a validator refuses is reported, not re-asked) and a 4 KiB reply limit, so the $0.25 is a true worst case. Plan: <code>crates/arc-build/tests/live_lite/mod.rs</code>.</figcaption>
+    </figure>
+  </div>
+
+  <div class="panel">
+    <div style="display:grid;gap:4px"><h3>What the report shows</h3><p class="small muted">Printed at the end of every run, pass or fail. No model text, only roles, statuses and numbers. Line formats are from the code; the totals are from your first run, other values elided (…).</p></div>
+<div class="term"><span class="c"># one line per call: tokens in/out, cache, reply bytes, schema, stop reason, reserved vs real cost</span>
+live-lite report (D62): model claude-haiku-5-5, cap $0.250000
+call 1 S solve served=… in=… out=… … stop=… reserved=$… cost=$…
+call 2 B phase1 … format=yes schema_bytes=… excess=… …
+<span class="c">  … calls 3–19</span>
+<span class="c"># per role, then the total</span>
+role S calls=1 …    role B calls=4 …    role J calls=1 …    role T calls=1 …
+<span class="y">total calls=19 reserved=19 refused=0 … cost=$0.001990</span>
+guard:
+  <span class="c">&lt;the budget guard's own RunReport&gt;</span>
+<span class="c"># calibration: the prompt-token overhead of structured output (feeds D61 d)</span>
+calibration: structured_output_tokens=N max_excess=… (call …) over_n=…
+calibration pair &lt;schema&gt; schema_bytes=… with=… without=… diff=…
+outcome &lt;role&gt; &lt;step&gt;: …
+plumbing: ok
+<span class="g">result: PASS</span></div>
+    <p class="small muted">Then the wrapper prints this month's live-lite spend again, with what remains of the $10. Runs before PR #165 merged carry no live-lite mark in the ledger, so your first $0.001990 does not count toward the $10 (it does count toward the $200).</p>
+  </div>
+
+  <div class="panel">
+    <h3>Three ways to go live, side by side</h3>
+    <div class="scroll">
+      <table class="cmp">
+        <thead><tr><th></th><th>scripts/gate live</th><th>scripts/gate live lite</th><th>scripts/live-lite</th></tr></thead>
+        <tbody>
+          <tr><td>who starts it</td><td>only you, by hand</td><td>only you, by hand</td><td>the manager (D64)</td></tr>
+          <tr><td>runs first</td><td>all of fast, test, full</td><td>nothing else</td><td>lease, tree, lock, key, ledger, cap checks</td></tr>
+          <tr><td>tests</td><td>every <code>#[ignore = "live: …"]</code> e2e. Today that is only live-lite, so the rows below describe live tests still to come</td><td><code>e2e_live_lite</code> only</td><td>runs <code>gate live lite</code></td></tr>
+          <tr><td>models</td><td>per role from the environment (D4)</td><td>Haiku 5.5 for every role</td><td>Haiku 5.5 for every role</td></tr>
+          <tr><td>per-run cap</td><td><code>ARC_BUDGET_USD</code>, default $5</td><td>min(<code>ARC_BUDGET_USD</code>, $0.25)</td><td>$0.25, fixed</td></tr>
+          <tr><td>monthly cap</td><td>$200 (budget guard)</td><td>$200 (budget guard)</td><td>$10 for live-lite runs, inside the $200</td></tr>
+          <tr><td>API key from</td><td>your shell</td><td>your shell</td><td><code>.env</code>, parsed, passed only in the run's environment</td></tr>
+          <tr><td>agents</td><td colspan="2">denied (<code>ARC_LIVE=1</code> and <code>scripts/gate live</code> in settings)</td><td>allowed to the manager; leads and reviewers by rule only</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<!-- 6 INDEX -->
+<section id="s-index">
+  <div class="sh"><p class="eyebrow">6 · Where to find things</p><h2>I want to… → open this</h2></div>
+  <div class="idx" id="idx"></div>
+</section>
+
+<footer>
+  <p>Facts from the repository at <code>main</code> 8e3def7 (25 Nov 2026, after PR #165 merged). Line counts are rough (<code>wc -l</code> of <code>.rs</code> files; production = files outside <code>tests</code>). Source of this page: <code>docs/overview/code-tour.html</code>.</p>
+  <p>Companion: <a href="https://claude.ai/artifact/FEEoW1ZNFFNcHh5vNsCjkg">architecture review</a> (why, limits, growth).</p>
+</footer>
+</div>
+
+<script>
+(function(){
+const GH="https://github.com/ofeksp/reasoning-cache/blob/main/";
+const TREE="https://github.com/ofeksp/reasoning-cache/tree/main/";
+const esc=s=>s.replace(/&/g,"&amp;").replace(/</g,"&lt;");
+const link=(p,base)=>`<a href="${(base||GH)+p}" target="_blank" rel="noopener">${esc(p)}</a>`;
+
+/* ---------- 1 crate map ---------- */
+const C={
+ cli:{name:"arc-cli",col:"--c-cli",own:"The <code>arc</code> binary: argument parsing, environment checks, choosing live or replayed models and the real or recorded embedder, then calling the pipeline. Commands today: <code>arc</code> (role table), <code>arc build</code>, <code>arc container-context</code>.",
+  uses:["arc-build","arc-host","arc-llm","arc-embed"],prod:2595,all:6489,
+  files:[["crates/arc-cli/src/lib.rs","run(): one match over the commands"],["crates/arc-cli/src/args.rs","lexopt parser, USAGE and build help text"],["crates/arc-cli/src/build.rs","arc build: preflight, client, build_env(), calls build_cache"],["crates/arc-cli/src/embedder.rs","--embedder gemma | recorded"],["crates/arc-cli/tests/e2e_build_cli.rs","the binary end to end on replayed fixtures"]]},
+ build:{name:"arc-build",col:"--c-build",own:"Construction pipeline B (paper §2.2.1): Phases 1–4 analysis, the Phase 5 implement → run → judge loop, root validation, entry-point registration, the per-build cost cap and the signed cache store.",
+  uses:["arc-host","arc-llm","arc-core","arc-embed"],prod:8570,all:26465,
+  files:[["crates/arc-build/src/driver.rs","build_cache(): the whole build, attempts, save"],["crates/arc-build/src/phases.rs","Builder::analyze(): isolate, decompose, parameters, plan"],["crates/arc-build/src/implement.rs","Builder::implement(): the Phase 5 loop per function"],["crates/arc-build/src/root.rs","validate_root(), extract_parameters(), EntryPoints"],["crates/arc-build/src/store.rs","CacheStore::save / load, signed manifest"],["crates/arc-build/src/prompts.rs","every B, J, T prompt text"]]},
+ host:{name:"arc-host",col:"--c-host",own:"Runs model-written code safely. Checks the Rust source, compiles it (in a container for live builds), loads it as a wasm component that may import only the cache primitives, and runs it with fuel, time and memory limits. Keeps wasmtime out of arc-core (D25).",
+  uses:["arc-core","arc-embed","arc-llm (feature llm)"],prod:11818,all:32463,
+  files:[["crates/arc-host/src/lib.rs","crate overview: the whole sandbox in 30 lines"],["crates/arc-host/src/exec.rs","Executor::invoke / call: run a function on a Context"],["crates/arc-host/src/module.rs","CacheModule::compile and the import allowlist"],["crates/arc-host/src/source_gate.rs","SourceGate: what Rust B may write"],["crates/arc-host/src/function_build.rs","build_component(): gate, compile, digest, publish"],["crates/arc-host/src/container.rs","the docker/podman compile job"]]},
+ llm:{name:"arc-llm",col:"--c-llm",own:"Everything that talks to a model: the five roles (S, B, T, G, J), the Anthropic client, wire types, prices, the budget guard and its ledger, reply schemas, and record/replay transports.",
+  uses:["(no arc crates)"],prod:7121,all:16886,
+  files:[["crates/arc-llm/src/client.rs","LlmClient::complete(): the only paid path"],["crates/arc-llm/src/budget.rs","the budget guard: reserve, settle, caps"],["crates/arc-llm/src/replay.rs","record / replay transports and fixtures"],["crates/arc-llm/src/schema.rs","reply JSON schemas and their checker (D61)"],["config/prices.toml","per-model prices the guard uses"]]},
+ core:{name:"arc-core",col:"--c-core",own:"Pure data, no I/O: the Context of memory layers (§2.1), load by meaning, and description registries (function names and entry keys resolved by embedding).",
+  uses:["arc-embed"],prod:3046,all:3157,
+  files:[["crates/arc-core/src/context.rs","Context: layers, enter / exit frames, load"],["crates/arc-core/src/layer.rs","one memory layer: description → value"],["crates/arc-core/src/registry.rs","DescriptionRegistry: resolve by similarity"],["crates/arc-core/src/value.rs","Outputs (paper's dict) as serde_json"]]},
+ embed:{name:"arc-embed",col:"--c-embed",own:"The Embedder trait, a flat cosine index, the fake embedder for tests, recorded vectors for replay, and the real EmbeddingGemma v1 on candle behind the <code>gemma</code> feature.",
+  uses:["(no arc crates)"],prod:6175,all:10166,
+  files:[["crates/arc-embed/src/embedder.rs","the Embedder trait, Embedding"],["crates/arc-embed/src/index.rs","FlatIndex: exact cosine search"],["crates/arc-embed/src/gemma/mod.rs","GemmaEmbedder (candle, CPU)"],["crates/arc-embed/src/recorded.rs","recorded / recording embedders (D63)"],["crates/arc-embed/src/fake.rs","FakeEmbedder for tests"]]},
+ container:{name:"container/",col:"--muted",own:"The image live builds compile candidates in (D60): a pinned Rust toolchain, no network at run time. The host sends one gated source on stdin and reads the .wasm back. Built with <code>scripts/container-image</code>.",
+  uses:["driven by arc-host/src/container.rs"],files:[["container/Containerfile","the image definition"],["container/entry.sh","reads the source frame, runs cargo, replies"],["scripts/container-image","builds and labels the image"]]},
+ guests:{name:"guests/ + wit/",col:"--muted",own:"The wasm side, a separate <code>wasm32-wasip2</code> workspace (D30). <code>wit/arc-cache.wit</code> is the contract: a function exports <code>run</code> and may import only <code>load</code>, <code>store</code>, <code>narrate</code>, <code>do</code>, <code>lm</code>, <code>extract</code>, <code>convert</code>, <code>smart-convert</code>, <code>invoke-tool</code>.",
+  uses:["not a member of the main workspace"],files:[["wit/arc-cache.wit","the host / guest contract (D26)"],["guests/arc-guest/src/lib.rs","guest SDK every cache function links"],["guests/template/","the crate B's source is compiled in"],["guests/gsm8k/","a hand-written cache: entry, add, multiply"],["guests/forbidden-fs/","one of ~28 fixtures that try to break out"]]},
+ scripts:{name:"scripts/",col:"--muted",own:"Bash tooling outside cargo: the gates, merging, review copies, mutants and the Linux VM. <code>scripts/tests/*.test.sh</code> tests them against fakes inside <code>gate test</code>.",
+  uses:["calls cargo, git, gh"],files:[["scripts/gate","fast | test | full | docs | live | live lite"],["scripts/merge-pr","the only way a PR merges"],["scripts/gate-pr","gate a PR head in a clean worktree"],["scripts/mutants","cargo-mutants on a PR's changed lines"],["scripts/live-lite","the manager's live-lite wrapper (D64)"]]}
+};
+const det=document.getElementById("detail");
+function showCrate(k){
+  const c=C[k];
+  document.querySelectorAll("#map .crate").forEach(g=>g.classList.toggle("sel",g.dataset.c===k));
+  det.innerHTML=`<h3><span class="swatch" style="background:var(${c.col})"></span><code style="font-size:15px">${c.name}</code></h3>
+  <p class="small">${c.own}</p>
+  <div class="chips"><span class="lbl" style="align-self:center">uses</span>${c.uses.map(u=>`<span class="chip">${u}</span>`).join("")}</div>
+  ${c.prod?`<p class="small muted">≈ ${c.prod.toLocaleString()} production lines · ${(c.all-c.prod).toLocaleString()} test lines</p>`:""}
+  <p class="lbl">Open first</p>
+  <ul class="files">${c.files.map(f=>`<li>${link(f[0],f[2]||(f[0].endsWith("/")?TREE:GH))}<span>${f[1]}</span></li>`).join("")}</ul>`;
+}
+document.querySelectorAll("#map .crate").forEach(g=>{
+  g.addEventListener("click",()=>showCrate(g.dataset.c));
+  g.addEventListener("keydown",e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();showCrate(g.dataset.c);}});
+});
+showCrate("build");
+const sizes=document.getElementById("sizes");
+const max=Math.max(...["cli","build","host","llm","core","embed"].map(k=>C[k].all));
+["host","build","llm","embed","core","cli"].forEach(k=>{
+  const c=C[k];
+  sizes.insertAdjacentHTML("beforeend",`<div class="sz"><span class="nm">${c.name}</span><span class="bar"><i style="width:${c.prod/max*100}%;background:var(${c.col})"></i><i class="t" style="width:${(c.all-c.prod)/max*100}%;background:var(${c.col})"></i></span><span class="n">${(c.prod/1000).toFixed(1)}k + ${((c.all-c.prod)/1000).toFixed(1)}k</span></div>`);
+});
+
+/* ---------- 2 flows ---------- */
+const LANES={build:["arc-cli","arc-build","arc-host","arc-llm"],serve:["entry","arc-build","arc-host","arc-llm"]};
+const LCOL={"arc-cli":"--c-cli","arc-build":"--c-build","arc-host":"--c-host","arc-llm":"--c-llm","entry":"--c-cli"};
+const F={
+ build:[
+  {t:"Parse and check",lanes:[0],fn:"arc_cli::run() → args::parse()",file:"crates/arc-cli/src/lib.rs",d:"lexopt reads the arguments as OS strings (D53). Bad input exits 2 with usage; nothing is read yet.",x:"D53"},
+  {t:"Set up the build",lanes:[0,3],fn:"build::run() → preflight() → build_env()",file:"crates/arc-cli/src/build.rs",d:"Reads query, transcript and golden files; sets up the embedder (gemma or recorded); for a live build checks the container runtime and ARC_LIVE, key and budget; builds a live client or a replay client from --replay DIR.",x:"D53, D60, D63"},
+  {t:"Start the driver",lanes:[1],fn:"arc_build::build_cache()",file:"crates/arc-build/src/driver.rs",d:"Checks inputs, creates one BuildBudget (cap $10, D43) shared by every B, J, T and primitive call, locks the store directory. All of this happens before any model call.",x:"D46, D43"},
+  {t:"Phases 1–4",lanes:[1,3],fn:"Builder::analyze() → isolate, decompose, recognize_parameters, plan",file:"crates/arc-build/src/phases.rs",d:"B reads S's worked solution and returns: the core question, the steps, the parameters with types and ranges, and a plan of functions. Each reply must match its JSON schema (D61) and then pass validate.rs.",x:"D37, D61"},
+  {t:"Phase 5: write a function",lanes:[1,3],fn:"Builder::implement() → library.search()",file:"crates/arc-build/src/implement.rs",d:"For each planned function in order: search the library for one to reuse (D41), otherwise ask B for Rust source. Up to 5 candidates per function (max_function_iterations).",x:"D39, D41"},
+  {t:"Gate and compile",lanes:[1,2],fn:"narration::check + build_component() (SourceGate inside), then CacheModule::compile()",file:"crates/arc-build/src/implement.rs",d:"The source gate refuses Rust outside the allowed subset (D30). The source compiles to wasm32-wasip2 in a fresh container for live builds (D60). Loading refuses any import outside the allowlist (D28).",x:"D30, D35, D60, D28"},
+  {t:"Run and judge",lanes:[1,2,3],fn:"run_function() → Executor::invoke_named(), then Judge::judge() (judge.rs)",file:"crates/arc-build/src/implement.rs",d:"The component runs in wasmtime on the transcript's values with fuel and time limits (D29). J compares outputs and narration against the reference. A failure goes back to B as feedback for the next candidate.",x:"D29, D38, D39"},
+  {t:"Root validation",lanes:[1,2,3],fn:"Builder::validate_root() → extract_parameters()",file:"crates/arc-build/src/root.rs",d:"Stage 1: the root function must give the golden answer. Stage 2: T extracts the parameters from the question N times and the root must still pass (D44, D56). A failed root starts a fresh attempt from Phase 1.",x:"D44, D56, D52 h"},
+  {t:"Register and save",lanes:[1],fn:"EntryPoints::register() (root.rs) → CacheStore::save()",file:"crates/arc-build/src/store.rs",d:"The template and the original question become entry keys. The manifest lists every component by SHA-256 and is signed with an HMAC key kept on this machine (store/key.rs, D45). Components are stored as <sha256>.wasm.",x:"D45"}
+ ],
+ serve:[
+  {t:"Load the cache",lanes:[1,2],fn:"CacheStore::load() (exists)",file:"crates/arc-build/src/store.rs",d:"Checks the signature, re-checks every source with the source gate and recompiles the components. Exists today; e2e_build uses it to serve from disk.",x:"D45",st:"exists"},
+  {t:"IS1 match",lanes:[1],fn:"EntryPoints registry → resolve by similarity (exists)",file:"crates/arc-build/src/root.rs",d:"Embed the question and find the nearest entry key above a threshold. The threshold is not calibrated yet (D8); the M5 plan calibrates it on a ~10-question dev set and logs the top two scores.",x:"D8, D13",st:"partial"},
+  {t:"IS2 extract",lanes:[1,3],fn:"Builder::extract_parameters() (used by root validation today)",file:"crates/arc-build/src/root.rs",d:"T pulls the parameter values out of the new question in the order the entry key expects. The serve-time checks on those values (types, ranges) are part of the planned spec.",x:"D44",st:"partial"},
+  {t:"IS3 run on the CPU",lanes:[2],fn:"Executor::call() (exists)",file:"crates/arc-host/src/exec.rs",d:"Run the root function in the sandbox on the extracted values. No model call unless the cache itself uses lm or extract.",x:"D27, D29",st:"exists"},
+  {t:"IS4 check and answer",lanes:[1],fn:"serve() (planned)",file:"docs/PLAN.md",d:"Return the answer with its narration as the explanation, but only after the planned answer check: types and ranges, re-rendered template matches the question, a margin over the runner-up key.",x:"PLAN M5",st:"planned"},
+  {t:"Any doubt: ask S",lanes:[0,3],fn:"S fallback (planned)",file:"docs/PLAN.md",d:"No match, a failed extraction, a cache error or a failed check all fall back to S. An unchecked cache answer is never served. Misses are logged for review.",x:"PLAN M5",st:"planned"}
+ ]
+};
+let flow="build", step=0;
+const svg=document.getElementById("flow");
+function drawFlow(){
+  const steps=F[flow], lanes=LANES[flow], n=steps.length;
+  const x0=120, colW=(990-x0)/n, laneH=66, y0=20;
+  let s="";
+  lanes.forEach((l,i)=>{
+    const y=y0+i*laneH;
+    s+=`<rect x="0" y="${y}" width="1000" height="${laneH}" fill="${i%2?"var(--bg)":"var(--surface)"}"/>`;
+    s+=`<rect x="0" y="${y}" width="5" height="${laneH}" style="fill:var(${LCOL[l]})"/>`;
+    s+=`<text class="t-mono" x="14" y="${y+laneH/2+4}" style="fill:var(--ink)">${l==="entry"?"caller":l}</text>`;
+  });
+  // path through steps
+  let pts=steps.map((st,i)=>`${x0+colW*i+colW/2},${y0+st.lanes[0]*laneH+laneH/2}`).join(" ");
+  s+=`<polyline points="${pts}" class="ln dash" />`;
+  steps.forEach((st,i)=>{
+    const cx=x0+colW*i, lo=Math.min(...st.lanes), hi=Math.max(...st.lanes);
+    const y=y0+lo*laneH+8, h=(hi-lo+1)*laneH-16;
+    const cls=i===step?"on":"dim";
+    const planned=st.st==="planned";
+    s+=`<g class="node ${cls}" data-i="${i}" style="cursor:pointer"><rect x="${cx+6}" y="${y}" width="${colW-12}" height="${h}" rx="8" class="box" style="stroke:var(${planned?"--todo":"--accent"});${planned?"stroke-dasharray:5 4":""}"/>`;
+    st.lanes.forEach(li=>{ if(li!==lo) s+=`<circle cx="${cx+colW/2}" cy="${y0+li*laneH+laneH/2}" r="4" style="fill:var(${LCOL[lanes[li]]})"/>`; });
+    s+=`<text x="${cx+colW/2}" y="${y+18}" text-anchor="middle" class="t-title" style="font-size:13px">${i+1}</text>`;
+    const words=st.t.split(" "); let l1="",l2="";
+    words.forEach(w=>{ if((l1+" "+w).trim().length<=13&&!l2) l1=(l1+" "+w).trim(); else l2=(l2+" "+w).trim(); });
+    s+=`<text x="${cx+colW/2}" y="${y+34}" text-anchor="middle" class="t-line" style="fill:var(--ink)">${l1}</text>`;
+    if(l2) s+=`<text x="${cx+colW/2}" y="${y+48}" text-anchor="middle" class="t-line" style="fill:var(--ink)">${l2}</text>`;
+    s+=`</g>`;
+  });
+  svg.setAttribute("viewBox",`0 0 1000 ${y0*2+lanes.length*laneH}`);
+  svg.innerHTML=s;
+  svg.querySelectorAll(".node").forEach(g=>g.addEventListener("click",()=>{step=+g.dataset.i;drawFlow();}));
+  const st=steps[step];
+  const stl=st.st?` <span class="pill ${st.st==="exists"?"p-done":st.st==="partial"?"p-wip":"p-todo"}">${st.st}</span>`:"";
+  document.getElementById("stepcard").innerHTML=`<div class="num">${step+1}</div><div class="body"><h3>${st.t}${stl}</h3><p class="small">${st.d}</p><div class="where"><div><b>function</b><span><code>${esc(st.fn)}</code></span></div><div><b>file</b><span>${link(st.file)}</span></div><div><b>decisions</b><span>${st.x}</span></div></div></div>`;
+  document.getElementById("flowcap").textContent=flow==="build"
+   ?"Dots mark the other crates a step reaches: every model call goes through arc-llm (client, schema, budget guard); every candidate goes through arc-host. Steps 5–7 repeat per function, and 4–8 repeat per attempt when the root fails or a function runs out of tries (up to build_attempts)."
+   :"Planned flow from docs/PLAN.md (M5). Green steps exist today and are exercised by the build's own checks or e2e_build; dashed steps are not written yet, and which crate holds serve() is not specified yet.";
+  document.getElementById("prev").disabled=step===0;
+  document.getElementById("next").disabled=step===n-1;
+}
+document.querySelectorAll("[data-flow]").forEach(b=>b.addEventListener("click",()=>{
+  flow=b.dataset.flow; step=0;
+  document.querySelectorAll("[data-flow]").forEach(x=>x.setAttribute("aria-selected",x===b?"true":"false"));
+  drawFlow();
+}));
+document.getElementById("prev").addEventListener("click",()=>{if(step>0){step--;drawFlow();}});
+document.getElementById("next").addEventListener("click",()=>{if(step<F[flow].length-1){step++;drawFlow();}});
+drawFlow();
+
+/* ---------- 3 decisions ---------- */
+const D=[
+ ["Run model-written code as wasm components","D5, D25, D26, D28","Wasm components in wasmtime; the guest may import only the WIT primitives plus 14 inert WASI interfaces","Native cdylib + libloading (no sandbox, needs unsafe), or one crate compiled into the binary","crates/arc-host/src/module.rs (ALLOWED_WASI_INTERFACES) · wit/arc-cache.wit"],
+ ["B writes Rust, not Python","D2, D30","Rust, checked by a source gate (syn parse, allowed derives, macros and lints) before it compiles","Python, as in the paper (no compile step, no type checks)","crates/arc-host/src/source_gate.rs · guests/template/"],
+ ["Compile candidates in a container","D60, D35, D40","Live builds compile each candidate in a fresh docker/podman container; gating and publishing stay on the host","Compile on the host with an isolated cargo (allowed before D60; the opt-in was removed)","crates/arc-host/src/container.rs · container/Containerfile"],
+ ["One money gate for every paid call","D14, D18, D32, D48","Reserve the worst-case cost before sending; settle after; append-only JSONL ledger under a file lock shared by all worktrees; $200/month ceiling in code","(no runner-up recorded) a crash mid-call still counts, and a corrupt ledger fails closed","crates/arc-llm/src/budget.rs · budget/ledger.rs"],
+ ["A per-build cost cap","D43, D44, D46","BuildBudget: $10 per build over B and J (D43), T (D44) and primitive calls (D46 f), plus caps on calls, bytes and wall time (D52 e)","(no runner-up recorded) the paper gives no cap","crates/arc-build/src/cost.rs · config.rs"],
+ ["Record/replay for every model call","D50, D22","Fixtures keyed by the request's SHA-256; a missing fixture fails; hand-written wire types","Community Anthropic crates (evaluated 2026-11-20; none covered the cost fields)","crates/arc-llm/src/replay.rs · wire.rs"],
+ ["Schema-enforced replies","D61","Each role reply has a JSON schema sent with the request; a mismatch is an error; a small hand-written checker","Free-text JSON with re-asks (D37, before M5); the jsonschema crate (would echo model text)","crates/arc-llm/src/schema.rs · crates/arc-build/src/reply.rs"],
+ ["Signed cache store","D45","Manifest signed with HMAC-SHA256 by a per-user key; components bound by their SHA-256; sources re-gated on load","Trust the directory's owner and mode alone (rejected in review)","crates/arc-build/src/store.rs · store/key.rs"],
+ ["EmbeddingGemma v1 on candle","D33, D59, D63","Pure-Rust candle on the CPU, pinned weights read from memory, behind the gemma feature; recorded vectors for replay","ONNX Runtime with EmbeddingGemma 2 (D3, superseded); Qwen3-Embedding-0.6B","crates/arc-embed/src/gemma/ · recorded.rs"],
+ ["lexopt now, clap later","D53","lexopt: arguments as OS strings, no messages of its own that echo argument text","clap, planned once arc gains a second real subcommand (PLAN follow-up)","crates/arc-cli/src/args.rs"]
+];
+document.getElementById("dec").innerHTML=D.map(d=>`<div class="dc"><div class="hd"><h3>${d[0]}</h3><span class="pill p-acc">${d[1]}</span></div>
+<div class="vs"><div class="yes"><b>chosen</b>${d[2]}</div><div class="no"><b>${d[3].startsWith("(no")?"note":"runner-up"}</b>${d[3]}</div></div>
+<p class="path">${esc(d[4])}</p></div>`).join("");
+
+/* ---------- 4 gate matrix ---------- */
+const G=[
+ ["rustfmt (workspace + guests)",[1,1,1,0,1,0]],
+ ["clippy -D warnings (+ guests on wasm32)",[1,1,1,0,1,0]],
+ ["cargo-machete (unused deps)",[1,1,1,0,1,0]],
+ ["Linux cross-clippy via zig (macOS only)",[1,1,1,0,1,0]],
+ ["tests, not e2e (nextest)",[0,1,1,0,1,0]],
+ ["doctests (+ arc-host without features)",[0,1,1,0,1,0]],
+ ["script tests (scripts/tests/*.test.sh)",[0,1,1,0,1,0]],
+ ["e2e on replayed fixtures",[0,0,1,0,1,0]],
+ ["arc-cli without gemma + candle target check",[0,0,1,0,1,0]],
+ ["cargo-deny (workspace, guests, template)",[0,0,1,0,1,0]],
+ ["gitleaks, full history",[0,0,1,1,1,0]],
+ ["release build",[0,0,1,0,1,0]],
+ ["ignored live e2e, real API",[0,0,0,0,1,1]]
+];
+const META=["when","every commit","every push; implementer done","merge-pr on the exact head; CI once per code PR","docs-only PRs","only you, by hand","only you; manager via scripts/live-lite"];
+const TIME=["time","seconds","~5–7 min","minutes","seconds","minutes + $ (cap $5)","~1 min, cap $0.25"];
+const gmb=document.getElementById("gmb");
+gmb.innerHTML=G.map(r=>`<tr><td>${r[0]}</td>${r[1].map((v,i)=>`<td data-col="${i+1}" class="${v?"y":""}"></td>`).join("")}</tr>`).join("")
+ +`<tr class="meta"><td>${META[0]}</td>${META.slice(1).map((m,i)=>`<td data-col="${i+1}">${m}</td>`).join("")}</tr>`
+ +`<tr class="meta"><td>${TIME[0]}</td>${TIME.slice(1).map((m,i)=>`<td data-col="${i+1}">${m}</td>`).join("")}</tr>`;
+function hl(col){
+  document.querySelectorAll("#gm [data-col]").forEach(el=>el.classList.toggle("hl",el.dataset.col===String(col)));
+  document.querySelectorAll("#gm thead button").forEach(b=>b.setAttribute("aria-pressed",b.parentElement.dataset.col===String(col)?"true":"false"));
+}
+document.querySelectorAll("#gm thead button").forEach(b=>b.addEventListener("click",()=>hl(b.parentElement.dataset.col)));
+hl(2);
+
+/* ---------- 5 live-lite steps ---------- */
+const L=[
+ ["usage","Only --help is accepted","exit 64","The script must be started directly (its shebang runs bash -p, which ignores the caller's BASH_ENV, ENV and exported functions). `bash scripts/live-lite` is refused."],
+ ["lease","Am I the manager?","exit 5","scripts/manager-lease check must pass. It refuses other sessions and plain shells. The manager's own subagents share its session, so leads and reviewers are kept out by rule only."],
+ ["tree","Clean tree on main","exit 8","No changes, untracked or ignored cargo/rustup config files, and HEAD at or behind origin/main, because the key reaches this tree's code. Checked again right before the run."],
+ ["lock","One run at a time","exit 4","A non-blocking flock on ~/.cache/reasoning-cache/live-lite.lock. The kernel frees it when the run dies, so a crash never leaves it stuck. Nothing is ever killed."],
+ ["key","Read the key from .env","exit 7","Only ANTHROPIC_API_KEY, parsed by shell builtins, never sourced; exactly one definition, printable ASCII. A key already in the caller's shell is ignored. No message ever prints it."],
+ ["read-out build","Build the spend reader","exit 1","cargo build -p arc-llm --bin arc-live-lite-spend, about 10 s cold, without the key."],
+ ["ledger","This month's live-lite spend","exit 6","Reads the budget guard's own ledger with the guard's own month rule, counting only run ids marked live-lite-. Prints the spend and what remains of $10."],
+ ["cap","Room for one more run?","exit 3","Refused when spend + $0.25 > $10.000000, in exact micro-dollars. No variable, flag or file raises either number."],
+ ["run","scripts/gate live lite","exit 0 / 1 / 75","Under env -i with an allowlist: PATH, TERM, locale, TMPDIR, gate-slot settings, a pinned HOME, plus the key, ARC_LIVE=1 and ARC_BUDGET_USD=0.25. The gate's output is shown unfiltered (the report never contains model text). Then the spend line again."]
+];
+const ls=document.getElementById("lsteps");
+ls.innerHTML=L.map((s,i)=>`<div><button class="ls" aria-expanded="${i===8?"true":"false"}" aria-controls="lsm${i}" id="lsb${i}"><span class="k">${i+1}</span><p>${s[1]}<small>${s[0]}</small></p><span class="x">${s[2]}</span></button><p class="ls-more" id="lsm${i}" ${i===8?"":"hidden"}>${esc(s[3])}</p></div>`).join("");
+ls.querySelectorAll(".ls").forEach(b=>b.addEventListener("click",()=>{
+  const m=document.getElementById(b.getAttribute("aria-controls"));
+  const open=b.getAttribute("aria-expanded")==="true";
+  b.setAttribute("aria-expanded",open?"false":"true"); m.hidden=open;
+}));
+
+/* ---------- 19 calls strip ---------- */
+const calls=[["S","--c-cli","solve"],["B","--c-build","phase 1"],["B","--c-build","phase 2"],["B","--c-build","phase 3"],["B","--c-build","phase 4"],["J","--c-host","judge"],["T","--c-llm","extract"]];
+for(let i=0;i<12;i++) calls.push(["c","--todo",i%2?"without":"with"]);
+const cw=46, g=document.getElementById("calls"); let h="";
+calls.forEach((c,i)=>{
+  const x=10+i*(cw+4)+(i>=7?14:0);
+  h+=`<rect x="${x}" y="20" width="${cw}" height="50" rx="6" style="fill:var(${c[1]});opacity:${c[0]==="c"?(i%2?.35:.6):.9}"/>`;
+  h+=`<text x="${x+cw/2}" y="44" text-anchor="middle" class="t-title" style="fill:var(--surface);font-size:14px">${c[0]==="c"?"":c[0]}</text>`;
+  h+=`<text x="${x+cw/2}" y="86" text-anchor="middle" class="t-mono" style="font-size:9.5px">${c[2]}</text>`;
+});
+["Ph1","Ph2","Ph3","Ph4","J","T"].forEach((s,j)=>{const x=10+(7+2*j)*(cw+4)+14; h+=`<text x="${x+cw+2}" y="16" text-anchor="middle" class="t-mono" style="font-size:9.5px">${s}</text>`;});
+g.innerHTML=h;
+
+/* ---------- 6 index ---------- */
+const I=[
+ ["See every command arc has","crates/arc-cli/src/args.rs (USAGE)"],
+ ["Follow a build from the top","crates/arc-build/src/driver.rs → build_cache"],
+ ["Read or change a prompt","crates/arc-build/src/prompts.rs"],
+ ["Change a build default (tries, cost cap, judges)","crates/arc-build/src/config.rs (BuilderConfig)"],
+ ["See what a reply must look like","crates/arc-llm/src/schema.rs · crates/arc-build/src/validate.rs"],
+ ["Change which model plays a role","crates/arc-llm/src/lib.rs (Role) · config.rs · D4"],
+ ["Change prices","config/prices.toml"],
+ ["Understand the money caps","crates/arc-llm/src/budget.rs · crates/arc-build/src/cost.rs"],
+ ["See what a cache function may call","wit/arc-cache.wit"],
+ ["Change sandbox limits (fuel, time, memory)","crates/arc-host/src/engine.rs (HostConfig) · D29"],
+ ["See what Rust B is allowed to write","crates/arc-host/src/source_gate.rs"],
+ ["Read a cache by hand","guests/gsm8k/ (entry.rs, add.rs, multiply.rs)"],
+ ["Swap or fake the embedder","crates/arc-embed/src/embedder.rs · fake.rs"],
+ ["Get the embedding weights","scripts/fetch-model.sh · config/embeddinggemma-300m.sha256"],
+ ["Add a replayed test","crates/arc-llm/src/replay.rs · crates/arc-cli/tests/e2e_build_cli.rs"],
+ ["Know what a gate runs","scripts/gate (header comment) · docs/ORCHESTRATION.md#gates"],
+ ["Merge a PR","scripts/merge-pr · scripts/gate-pr"],
+ ["Look up why something is the way it is","docs/ARCHITECTURE.md (Decisions D1–D64)"]
+];
+document.getElementById("idx").innerHTML=I.map(r=>`<div class="ix"><b>${r[0]}</b><span><code>${esc(r[1])}</code></span></div>`).join("");
+})();
+</script>
