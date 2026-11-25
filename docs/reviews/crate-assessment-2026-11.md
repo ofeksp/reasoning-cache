@@ -16,7 +16,9 @@ only: nothing here is adopted. The manager schedules adoption, one crate per cha
 - **Build time:** `CARGO_BUILD_JOBS=6`, dev profile, `target/` deleted before every run, sources
   already fetched, 12-core Apple Silicon Mac, nothing else building on the machine. Baseline and
   variant build the same member: two runs each (four for schemars, interleaved with the
-  baseline, after an outlier). The delta is variant mean minus baseline mean.
+  baseline, after an outlier). The delta is variant mean minus baseline mean, except for
+  schemars: there it is the difference of medians, because one of its four runs was a 17.1 s
+  outlier, which a mean would let dominate (the recommendation does not rest on build time).
 
 | Build | Baseline runs (s) |
 |---|---|

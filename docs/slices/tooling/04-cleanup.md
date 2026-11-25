@@ -116,6 +116,11 @@ comment 7103998762.)
   `scripts/gate-pr 175 full` run on the slice's first implementation head, or of the latest merge
   gate on `main`, stated in the PR. If the phase is over 150 s, or within 10% of it, `clean-targets.test.sh` is split so that no single script test takes
   more than about 60 s, with the same cases. The PR states the before and after per-test times.
+- **Amended by the lead after round 1:** the split is done (157 s → about 55/9/39 s), but the phase
+  stayed at about 190-244 s (213 s before): it is bound by total work, not by one test (about 363 s
+  of script tests run alone, plus 367-483 s of `git-env-isolation.test.sh` rerunning every test,
+  at most 6 jobs). The 150 s budget is re-deferred as a Follow-up with these numbers; splitting
+  more tests would not move it.
 
 **A6 Every Wasm compile goes through the compile watchdog, enforced by lint.** (Follow-up row
 "`HostEngine::engine()` is public".)
