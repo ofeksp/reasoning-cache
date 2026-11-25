@@ -5,7 +5,7 @@ in flight and not yet captured by `PLAN.md`, `ARCHITECTURE.md` or the milestone 
 manager can be compacted or respawned without losing state. Update it once per milestone and at
 compaction checkpoints (`docs/ORCHESTRATION.md`, Manager).
 
-Last updated: 2026-11-25, M5: 04b merged; 06 Q6 spike merged (#176, D65); lead active: tooling/04 cleanup (#175, D66).
+Last updated: 2026-11-25, M5: 04b merged; Q6 run PASS (#176, fixtures #178), tooling/04 merged (#175); no leads active.
 
 ## Start here (resumed manager, M4 slices done)
 Start with `/manager` (takes the manager lease, runs `scripts/manager-status`). Reread `CLAUDE.md`, `docs/ORCHESTRATION.md` (now with orchestration review 3, #100: `wait-pr`,
@@ -107,9 +107,19 @@ Plan: `docs/slices/quality/README.md`; triage: `docs/reviews/quality-2026-11-tri
   `docs/handoffs/M5-06-q6-spike.md`. After a PASS: commit `crates/arc-build/tests/fixtures/q6_spike/`
   in a small PR (replayed test then runs in `gate test`), read the report (n-check vs N=4,096,
   timings), then write the IS1–IS4 + `serve()` spec. B `cache_read=0` is by construction (Follow-up).
-  **Asked the user for the go on 2026-11-25; waiting.**
-- **tooling/04 lead active** (#175): cleanup rows + crate assessment doc (no adoption). Told it to
-  renumber D63 → D66.
+  **Run by the user 2026-11-25: PASS**, $0.060960 (7 calls; Opus replies short, thinking empty),
+  n-check ok (worst 1,206 under N on Opus: keep 4,096), B cache 6,088 written / 0 read (Follow-up:
+  turn it off for Phases 1-4). S=36 correct, J pass, T `["Maya",24,0.5]`, Phase 4 graph right.
+  Fixtures merged #178 (also: end-of-file-fixer excludes arc-build fixtures). Phase 3 `valid_range`
+  can be a free-text cross-parameter constraint: IS spec must define a checkable range form.
+- **tooling/04 merged** (#175, no D-number used; D65 is the last). Native pre-push hook installed
+  here (`scripts/install-hooks` run 2026-11-25). Crate assessment `docs/reviews/crate-assessment-2026-11.md`:
+  tracing now (first), proptest next; sysinfo/insta later; cargo-fuzz needs an NCSA exception (user);
+  no schemars.
+- **Next, in order:** (1) tracing adoption slice (lead; arc-cli/arc-build/arc-llm; roadmap item 3:
+  per-phase timings, tries per function, stop rule), may run beside (2) the IS1–IS4 + `serve()` spec
+  lead (spec first; roadmap items 2, 5, 6; ReTrace idea 2; the Q6 range finding; clap). Sequence
+  their crate files. Then proptest.
 - **M5/04b done:** #165 merged (D64). First agent run of `scripts/live-lite` PASS ($0.001993; month
   $9.998 of $10 left; key not in output). The manager may run it without asking after prompt or
   schema changes. Proposals #168 (review roadmap) and #170 (ReTrace lessons) accepted (#169, #171).
@@ -251,7 +261,6 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
 - **Active lead assignments** for `scripts/watch-leads` (label=pr:<n>|branch:<b>@<start epoch>):
   add one line per lead when spawning it, remove it at merge. Keep them in this
   paragraph (no blank line before them): `scripts/manager-status` reads them from here.
-  - tooling-04=pr:175@1795600128 (cleanup/tooling lead, D66)
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user
