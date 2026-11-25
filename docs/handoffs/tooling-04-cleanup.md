@@ -15,12 +15,17 @@ Only what the next lead needs and can't get from the spec, the PR or ARCHITECTUR
    `std` only). Later with a trigger: sysinfo (next arc-host slice, macOS-only), insta (prompt
    tuning), cargo-fuzz (needs an NCSA licence exception in `deny.toml`, which is the owner's call,
    and nightly). schemars: don't (property order vs replay keys, unsupported schema keywords).
-3. Follow-ups proposed to the manager (PR #175 body):
-   - Script-test phase budget (A5) re-deferred: 190-244 s, bound by total work; about half of it is
-     `git-env-isolation.test.sh` rerunning every script test. Options: run the isolation rerun
-     only on tests that start git, or give it its own lighter mode.
-   - `audit.yml` uses `cargo-deny-action`, which brings its own cargo-deny, not the `ci.yml` pin
-     A7 checks against.
+3. Deferrals (PR #175 triage comment 7162133291; the manager records them in PLAN Follow-ups):
+   - **A5 script-test budget:** re-deferred: 190-244 s against 150 s, bound by total work; about
+     half of it is `git-env-isolation.test.sh` rerunning every script test. Options: run the
+     isolation rerun only on tests that start git, or give it its own lighter mode. Next tooling
+     slice.
+   - **prek checks only the first ref while installed** (security M1): until `scripts/install-hooks`
+     runs on a machine (item 1), the transition path checks the first pushed ref only, with a
+     warning; `merge-pr`'s `gate full` is the backstop. Closed by running item 1.
+   - **`audit.yml` cargo-deny version:** it uses `cargo-deny-action`, which brings its own
+     cargo-deny, not the `ci.yml` pin A7 checks against. Next tooling slice.
+   Also proposed:
    - `clean-targets` doesn't list finished (in `origin/main`) worktrees as stale candidates for
      removal; it only frees their `target/`.
 
