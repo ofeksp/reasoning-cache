@@ -158,8 +158,10 @@ Mutation-confirmed.
 - D1: the script test shows the engine output tail on failure.
 - D2: fake runner.
   - Removed: an exited container with the label and a dead creator.
-  - Left alone: running ones, ones with a live creator, and ones created in another pid namespace or on another host sharing the engine (a reused pid with a different start time counts as a dead creator, so its container is removed; amended after review round 1). Unlabelled ones are left alone too. (Old wording: including a reused pid with a different
-    start time), and unlabelled ones.
+  - Left alone: running ones, ones with a live creator, ones created in another pid namespace
+    or on another host sharing the engine, and unlabelled ones. A reused pid with a different
+    start time counts as a dead creator, so its container is removed (amended after review
+    round 1).
   - An engine error is only a warning.
 - D3: allowlist accept and refuse cases.
 - Real engine (ignored, run on colima before approval): a killed `arc`'s stopped container is
