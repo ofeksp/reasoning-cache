@@ -1693,3 +1693,197 @@ fn an_unknown_token_past_the_table_is_refused_at_load() {
         }
     }
 }
+
+// ---- M5/05 A1, A2: compiled-in pins, the entry limit, the profile ----
+
+/// A1: the pinned config carries exactly the compiled-in pins, which equal the checksum file.
+#[test]
+fn pinned_config_has_the_compiled_pins() {
+    let shipped =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/embeddinggemma-300m.sha256");
+    let from_file = GemmaConfig::default().with_checksum_file(shipped).unwrap();
+    let pinned = GemmaConfig::pinned().unwrap();
+    assert_eq!(pinned.sha256(), from_file.sha256());
+    assert_eq!(pinned.sha256(), &crate::pinned_sha256().unwrap());
+    assert_eq!(pinned.sha256().len(), MODEL_FILES.len());
+    let default = GemmaConfig::default();
+    assert_eq!(
+        (
+            pinned.dim,
+            pinned.max_tokens,
+            pinned.max_batch,
+            pinned.max_batch_tokens
+        ),
+        (
+            default.dim,
+            default.max_tokens,
+            default.max_batch,
+            default.max_batch_tokens
+        )
+    );
+}
+
+/// A1: the pinned config refuses a directory whose files differ from their pins, naming the
+/// first file read and both digests.
+#[test]
+fn pinned_config_refuses_wrong_bytes_naming_the_file() {
+    let tmp = temp_dir();
+    for name in MODEL_FILES {
+        std::fs::write(tmp.path().join(name), b"not the pinned bytes").unwrap();
+    }
+    let pinned = GemmaConfig::pinned().unwrap();
+    let (file, problem) = file_problem(load_within_timeout(tmp.path(), pinned.clone()));
+    assert_eq!(file, CONFIG_FILE);
+    assert_eq!(
+        problem,
+        ModelFileProblem::DigestMismatch {
+            expected: pinned.sha256()[CONFIG_FILE].clone(),
+            got: load::sha256_hex(b"not the pinned bytes"),
+        }
+    );
+    // One correct file (the committed copy of the pinned config) moves the refusal on to the
+    // next file.
+    let config_bytes = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/embeddinggemma/config/config.json"),
+    )
+    .unwrap();
+    std::fs::write(tmp.path().join(CONFIG_FILE), config_bytes).unwrap();
+    let (file, problem) = file_problem(load_within_timeout(tmp.path(), pinned));
+    assert_eq!(file, WEIGHTS_FILE);
+    assert!(
+        matches!(problem, ModelFileProblem::DigestMismatch { .. }),
+        "{problem:?}"
+    );
+}
+
+/// A1 (D63 i): the loader inspects at most 64 directory entries: 64 load, 65 are refused.
+#[test]
+fn a_directory_with_more_than_64_entries_is_refused() {
+    assert_eq!(MAX_MODEL_DIR_ENTRIES, 64);
+    let dir = tiny_dir();
+    for i in 0..(MAX_MODEL_DIR_ENTRIES - MODEL_FILES.len()) {
+        std::fs::write(dir.path().join(format!("{i}.part")), b"partial").unwrap();
+    }
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        MAX_MODEL_DIR_ENTRIES
+    );
+    dir.load().unwrap();
+    std::fs::write(dir.path().join("one-more.part"), b"partial").unwrap();
+    let err = dir.load().unwrap_err();
+    let msg = chain(&err);
+    assert!(
+        matches!(err, EmbedError::Backend(_)) && msg.contains("more than 64 entries"),
+        "{msg}"
+    );
+}
+
+/// A2: the profile of the pinned config with the pinned model's resolved token limit (from the
+/// committed copy of the pinned `config.json`) is `EmbeddingProfile::pinned_gemma`, for every
+/// dimension; so the id is the same with and without the `gemma` feature.
+#[test]
+fn pinned_config_profile_equals_the_featureless_one() {
+    let config_bytes = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/embeddinggemma/config/config.json"),
+    )
+    .unwrap();
+    let arch = Arch::from_config(&config_bytes, CONFIG_FILE).unwrap();
+    for dim in MATRYOSHKA_DIMS {
+        let config = GemmaConfig::pinned().unwrap().with_dim(dim).unwrap();
+        let max_tokens = resolve_max_tokens(&config, arch.max_positions).unwrap();
+        assert_eq!(max_tokens, crate::PINNED_MAX_TOKENS);
+        let profile = profile_for(&config, max_tokens);
+        assert_eq!(profile, EmbeddingProfile::pinned_gemma(dim).unwrap());
+        assert_eq!(
+            profile.id(),
+            EmbeddingProfile::pinned_gemma(dim).unwrap().id()
+        );
+    }
+}
+
+/// A2: a loaded handle's profile names its own purpose, its resolved token limit and its pins.
+#[test]
+fn a_loaded_profile_names_purpose_limit_and_pins() {
+    let dir = tiny_dir();
+    let query = dir.load().unwrap();
+    let profile = query.profile();
+    assert_eq!(profile.max_tokens, query.max_tokens());
+    assert_eq!(&profile.pins, query.config().sha256());
+    assert_eq!(profile.purpose, EmbedPurpose::Query);
+    assert_eq!(profile.dim, query.dim());
+    assert_eq!(profile.backend_version, BACKEND_VERSION);
+    let document = query.with_purpose(EmbedPurpose::Document);
+    assert_eq!(document.profile().purpose, EmbedPurpose::Document);
+    // Equal prefixes, but the purpose is still named (D63 d).
+    assert_ne!(document.profile().id(), profile.id());
+    let mut config = dir.config.clone();
+    config.max_tokens = Some(query.max_tokens() - 1);
+    let shorter = load_within_timeout(dir.path(), config).unwrap();
+    assert_eq!(shorter.profile().max_tokens, query.max_tokens() - 1);
+    assert_ne!(shorter.profile().id(), profile.id());
+}
+
+/// Tests r1 m4, Codex r1 7: non-default prefixes reach a loaded handle's profile, and two loads
+/// that differ in one prefix have different ids.
+#[test]
+fn a_loaded_profile_names_its_prefixes() {
+    let dir = tiny_dir();
+    let mut config = dir.config.clone();
+    config.query_prefix = "q: ".into();
+    config.document_prefix = "d: ".into();
+    let e = load_within_timeout(dir.path(), config.clone()).unwrap();
+    let p = e.profile();
+    assert_eq!((p.query_prefix(), p.document_prefix()), ("q: ", "d: "));
+    let doc = e.with_purpose(EmbedPurpose::Document);
+    assert_eq!(doc.profile().purpose(), EmbedPurpose::Document);
+    assert_eq!(doc.profile().document_prefix(), "d: ");
+    for change in [
+        |c: &mut GemmaConfig| c.query_prefix.push('x'),
+        |c: &mut GemmaConfig| c.document_prefix.push('x'),
+    ] {
+        let mut other = config.clone();
+        change(&mut other);
+        let o = load_within_timeout(dir.path(), other).unwrap();
+        assert_ne!(o.profile().id(), p.id());
+    }
+}
+
+/// Tests r2 m4: `RecordingEmbedder::gemma` records under the handle's own profile (purpose,
+/// prefixes): the marker, the vector and replay agree, and the other purpose's profile is
+/// refused.
+#[test]
+fn gemma_recorder_uses_the_handles_profile() {
+    use crate::{PROFILE_MARKER, RecordError, RecordedEmbedder, RecordingEmbedder};
+    let dir = tiny_dir();
+    let mut config = dir.config.clone();
+    config.query_prefix = "q: ".into();
+    config.document_prefix = "d: ".into();
+    let query = load_within_timeout(dir.path(), config).unwrap();
+    let doc = query.with_purpose(EmbedPurpose::Document);
+    assert_ne!(doc.profile().id(), query.profile().id());
+    let tmp = temp_dir();
+    let rec = RecordingEmbedder::gemma(&doc, tmp.path()).unwrap();
+    assert_eq!(rec.profile_id(), &doc.profile().id());
+    assert_eq!(rec.dim(), doc.dim());
+    let v = rec.embed(&["hello"]).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join(PROFILE_MARKER)).unwrap(),
+        format!("{}\n", doc.profile().id())
+    );
+    assert_eq!(v[0].as_slice(), doc.embed_one("hello").unwrap().as_slice());
+    let replay = RecordedEmbedder::open(tmp.path(), &doc.profile()).unwrap();
+    assert_eq!(
+        replay.embed(&["hello"]).unwrap()[0].as_slice(),
+        v[0].as_slice()
+    );
+    assert!(matches!(
+        RecordedEmbedder::open(tmp.path(), &query.profile()).map(drop),
+        Err(EmbedError::Record(RecordError::ProfileMismatch { .. }))
+    ));
+    assert!(matches!(
+        RecordingEmbedder::gemma(&query, tmp.path()).map(drop),
+        Err(EmbedError::Record(RecordError::ProfileMismatch { .. }))
+    ));
+}

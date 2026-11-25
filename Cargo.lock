@@ -113,8 +113,10 @@ version = "0.1.0"
 dependencies = [
  "candle-core",
  "candle-nn",
+ "hex",
  "kitoken",
  "rustix",
+ "serde",
  "serde_json",
  "sha2 0.11.1",
  "tempfile",
