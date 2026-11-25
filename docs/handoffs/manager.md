@@ -5,7 +5,7 @@ in flight and not yet captured by `PLAN.md`, `ARCHITECTURE.md` or the milestone 
 manager can be compacted or respawned without losing state. Update it once per milestone and at
 compaction checkpoints (`docs/ORCHESTRATION.md`, Manager).
 
-Last updated: 2026-11-25, M5: 04b merged; Q6 run PASS (#176, fixtures #178), tooling/04 merged (#175); M5/07 tracing merged (#180, D66); M5/08 (D67) lead starting 08b.
+Last updated: 2026-11-25, M5: 04b merged; Q6 run PASS (#176, fixtures #178), tooling/04 merged (#175); M5/07 tracing merged (#180, D66); M5/08b merged (#186, D67 a); lead starting 08c.
 
 ## Start here (resumed manager, M4 slices done)
 Start with `/manager` (takes the manager lease, runs `scripts/manager-status`). Reread `CLAUDE.md`, `docs/ORCHESTRATION.md` (now with orchestration review 3, #100: `wait-pr`,
@@ -128,7 +128,13 @@ Plan: `docs/slices/quality/README.md`; triage: `docs/reviews/quality-2026-11-tri
   ≤ 1; the early stop killed the retry for ≤ 3 functions and never fired for ≥ 4). Stop rule now:
   median tries and failing share over all attempts, judged at build end; exit 3 for a saved cache
   with verdict `stop`. Accepted ~1,150 production lines (spec ~430): all spec/review-driven.
-  08b PR #186 open (M5/08 lead, implementer round 2 in progress).
+  **M5/08b merged (#186 at 4687bd5, D67 a):** typed Phase 3 contracts (kinds incl. `mixed`, bounds,
+  conditions decided in exact decimal arithmetic after round-2 majors repeated round 1's float
+  tolerance bug; spec amended by the lead), one shared contract check (`validate/contract.rs`),
+  `From<&Parameter> for ParameterSpec` shared (follow-up closed), Q6 fixtures deleted. ~800 prod lines
+  vs ~350 est., review-driven, accepted. Go for 08c (manifest v3) sent; add its assignment line when
+  its PR opens. Pending: user re-records Q6 (D65 command, cap $4.00, ~$0.06), then commit fixtures;
+  live-lite on 4687bd5: PASS (month total $0.0045 of $10).
   **M5/08 spec merged (#181, D67; `docs/slices/M5/08-invocation-serve.md`):** sub-slices 08a–08g,
   each its own PR. The lead is idle until #180 (tracing) merges: then message it to start 08b
   (typed Phase 3), then 08c; 08d needs 08b. Add its assignment line when its first sub-slice PR
@@ -275,7 +281,6 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
 - **Active lead assignments** for `scripts/watch-leads` (label=pr:<n>|branch:<b>@<start epoch>):
   add one line per lead when spawning it, remove it at merge. Keep them in this
   paragraph (no blank line before them): `scripts/manager-status` reads them from here.
-  m5-08b=pr:186@1795629609
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user
