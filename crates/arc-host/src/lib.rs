@@ -51,6 +51,10 @@ mod registry;
 mod rss;
 pub mod source_gate;
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test fixtures compile hand-written components and read engine state directly (tooling/04 A6)"
+)]
 mod tests;
 pub mod toolchain;
 mod watchdog;

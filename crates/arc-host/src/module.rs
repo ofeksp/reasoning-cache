@@ -236,6 +236,10 @@ impl CacheModule {
             });
         }
 
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "reads the compiled component's export types; compiles nothing"
+        )]
         let exports: Vec<(&str, ComponentItem)> = ty
             .exports(engine.engine())
             .map(|(name, e)| (name, e.ty))
@@ -273,6 +277,10 @@ impl CacheModule {
 
 /// wasmtime's validation and native (Cranelift) compilation of `wasm`: the only call into it,
 /// so the test-only, engine-scoped counter it bumps sees every compilation (D55 e).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one watched compile: Component::from_binary runs inside watchdog::watched (D60 c)"
+)]
 fn compile_native(engine: &HostEngine, wasm: &[u8]) -> Result<Component, HostError> {
     #[cfg(test)]
     engine
@@ -387,6 +395,10 @@ fn precheck(wasm: &[u8], max_body: usize) -> Result<(), HostError> {
 
 /// Every import of `component` outside the allowlist (or not an instance), sorted.
 pub(crate) fn forbidden_imports(engine: &HostEngine, component: &Component) -> Vec<String> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "reads the compiled component's import types; compiles nothing"
+    )]
     let mut forbidden: Vec<String> = component
         .component_type()
         .imports(engine.engine())
