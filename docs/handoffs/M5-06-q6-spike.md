@@ -19,12 +19,15 @@
      git fetch origin && test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" \
        && test -z "$(git status --porcelain)" \
        && cargo nextest run -p arc-build --all-features --locked --no-run \
+       && test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" \
+       && test -z "$(git status --porcelain)" \
        && ANTHROPIC_API_KEY="$(. ./.env; printf %s "$ANTHROPIC_API_KEY")" \
           ARC_LIVE=1 ARC_Q6_SPIKE=1 ARC_BUDGET_USD=4 \
           cargo nextest run -p arc-build --all-features --locked --no-tests=fail \
           --run-ignored only -E 'binary(=e2e_q6_spike)' --no-capture --retries 0
      ```
-     It refuses to start unless the checkout is clean and at `origin/main`; it builds before the
+     It refuses to start unless the checkout is clean and at `origin/main`, checked again after the
+     build, right before the paid run (security round 2 m1); it builds before the
      key is set; it takes only `ANTHROPIC_API_KEY` from `.env` (the subshell sources `.env`
      without exporting it), as a shell assignment, so the key is in no program's argument list;
      everything else in the caller's environment (`ARC_MONTHLY_BUDGET_USD`, `XDG_STATE_HOME`, so

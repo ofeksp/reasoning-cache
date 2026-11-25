@@ -101,13 +101,15 @@ if it exceeds $4.00 the PR says so and the lead revisits the caps before approva
 git fetch origin && test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" \
   && test -z "$(git status --porcelain)" \
   && cargo nextest run -p arc-build --all-features --locked --no-run \
+  && test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" \
+  && test -z "$(git status --porcelain)" \
   && ANTHROPIC_API_KEY="$(. ./.env; printf %s "$ANTHROPIC_API_KEY")" \
      ARC_LIVE=1 ARC_Q6_SPIKE=1 ARC_BUDGET_USD=4 \
      cargo nextest run -p arc-build --all-features --locked --no-tests=fail \
      --run-ignored only -E 'binary(=e2e_q6_spike)' --no-capture --retries 0
 ```
 Round 1 (security m1–m3, Codex B1/B2) replaced an `env -i` form: this one checks a clean
-`origin/main`, builds before the key is set, takes only the key from `.env` (a subshell sources it
+`origin/main` before and again after the build (round 2 m1), builds before the key is set, takes only the key from `.env` (a subshell sources it
 without exporting) as a shell assignment, so it is in no argument list, and keeps the caller's
 environment (`ARC_MONTHLY_BUDGET_USD`, `XDG_STATE_HOME`: the same ledger and monthly limit).
 The key is in the test process's environment during the run, as with `live-lite`; run it with no
@@ -164,10 +166,12 @@ runs in `gate test`.
   B's input too large, not sent); everything else `BuilderConfig::default()`.
 - [ ] **A7 Recording.** Every exchange is recorded (D50 format, `RecordingTransport`'s secret
   scan) into `crates/arc-build/tests/fixtures/q6_spike/`. The live test refuses before any call
-  if that directory exists and is not empty (delete it to re-record), so fixtures of two
-  sessions never mix. A record error fails the run after its report is printed. The report of
-  A8, without model text, is also written there as `report.txt`, through the same
-  secret scan as the fixtures (a hit refuses the write and fails the run).
+  if that directory exists and is not empty (delete it to re-record), and before any call takes
+  ownership of it with an atomically created `.q6-recording` marker, so two starters cannot both
+  record and fixtures of two sessions never mix (round 1, Codex M1). A record error fails the run
+  after its report is printed. The report of A8, without model text, is also written there as
+  `report.txt`, through the same secret scan as the fixtures: a hit refuses the write, fails the
+  run and withholds the report from the output too (a fixed diagnostic only; Codex B3).
 - [ ] **A8 Report.** Printed at the end of every run, pass or fail, built from `CallRecord`s like
   `live-lite`'s (no model text; stop reasons by known name; errors through `display_safe`):
   (a) one line per call: role, step, served model, input / output / cache read / cache write
@@ -194,7 +198,10 @@ runs in `gate test`.
   the guard's `RunReport`, the guard-based plumbing checks and wall times are not compared: a
   replay client is free and never reserves or settles (`LlmClient::complete`, `Mode::Free`;
   spec review M1). The plumbing check that applies to a free client (every reply carries usage)
-  still holds.
+  still holds. Round 1 additions (Codex M2–M4): `report.txt` is read bounded and only as a
+  regular file; a recorded report with an outcome replay cannot reproduce (cap, setup, transport)
+  is refused as not replayable (a model refusal is a recorded reply and replays); any replay miss
+  fails the test on its own, whatever the report says.
 - [ ] **A10 Record → replay proof.** A fake test (in `gate test`, no network) runs the whole
   driver against scripted Opus-shaped replies with recording into a temp directory, then runs
   A9's replay over that directory and reproduces its replay-stable part, so the path
