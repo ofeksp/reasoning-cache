@@ -262,6 +262,33 @@ async fn d1_builds_saves_and_reports_a_loadable_cache() {
     );
 }
 
+/// C1 (D67 b; reviewer-tests r1 m1): the saved provenance says what this build ran with:
+/// primitives on (the rig has a primitives client) or off, J's chain from the judge client, the
+/// declared S id.
+#[tokio::test(flavor = "multi_thread")]
+async fn build_records_primitives_judge_and_source() {
+    for with_primitives in [true, false] {
+        let mut rig = Rig::new(cfg(1));
+        let mut roles = RoleConfigs::defaults();
+        roles.get_mut(Role::Judge).fallbacks = vec!["claude-haiku-5-5".into()];
+        rig.env.judge = Arc::new(LlmClient::fake(roles, Arc::clone(&rig.judge)));
+        rig.env.source_model = Some("claude-src-1".into());
+        if !with_primitives {
+            rig.env.primitives = None;
+        }
+        let mut models = attempt_replies(&analysis(), ENTRY_RS);
+        models.push(extracted(24, 0.5));
+        rig.script(&models, &[PASS; 6]);
+        ok(rig.build().await);
+        let p = rig.load().provenance;
+        assert_eq!(p.primitives(), with_primitives);
+        let judge = p.model(Role::Judge).unwrap();
+        assert_eq!(judge.1, &["claude-haiku-5-5".to_owned()][..]);
+        assert_eq!(p.model(Role::Builder).unwrap().1, &[] as &[String]);
+        assert_eq!(p.model(Role::Source).unwrap().0, "claude-src-1");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn d2_caller_errors_are_refused_before_any_call() {
     type Setup = Box<dyn Fn(&mut BuildEnv) -> RootTexts<'static>>;

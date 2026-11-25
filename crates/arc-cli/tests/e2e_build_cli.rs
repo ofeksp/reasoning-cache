@@ -348,14 +348,14 @@ fn c1_a_stdout_error_after_the_save_keeps_the_cache() {
     drop((filler, reader));
 }
 
-/// The committed records under the pinned 768-d profile (D63 e), as a replayed build's loader
-/// uses them.
 /// The identity `arc build` records for the recorded embedder: the pinned profile it prints (D63 d,
 /// D67 b C3); the loader refuses the cache under any other.
 fn recorded_identity() -> EmbedderIdentity {
     EmbedderIdentity::of(&EmbeddingProfile::pinned_gemma(EMBEDDING_DIM).unwrap())
 }
 
+/// The committed records under the pinned 768-d profile (D63 e), as a replayed build's loader
+/// uses them.
 fn recorded_embedder(fixtures: &Path) -> Arc<dyn Embedder> {
     let profile = EmbeddingProfile::pinned_gemma(EMBEDDING_DIM).unwrap();
     Arc::new(RecordedEmbedder::open(fixtures.join("embeddings"), &profile).unwrap())

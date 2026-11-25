@@ -33,7 +33,7 @@ use crate::implement::{Feedback, HostEnv, HostFault, RunError, run_function};
 use crate::judge::{CandidateRun, Judge, Reference, Verdict};
 use crate::library::FunctionLibrary;
 use crate::phases::{Asker, Builder, check_len, checked};
-use crate::validate::contract::Violation;
+use crate::validate::contract::{Violation, same_tuple};
 use crate::{BuilderConfig, prompts, validate};
 
 /// One parameter as T sees it and an entry record keeps it: no value (D44 e, h). A store
@@ -362,7 +362,8 @@ impl Builder {
             };
             let round_trip = round_trip.instrument(tracing::info_span!("stage2", round));
             match round_trip.await? {
-                Ok(tuple) if !tested.contains(&tuple) => tested.push(tuple),
+                // Distinct by value (`2` is `2.0`, D67 b).
+                Ok(tuple) if !tested.iter().any(|t| same_tuple(t, &tuple)) => tested.push(tuple),
                 Ok(_) => {}
                 Err((reason, extracted)) => return failed(stage, reason, extracted),
             }
@@ -417,9 +418,17 @@ impl Builder {
         let plan = &analysis.plan;
         let function = plan.functions.iter().find(|f| f.id == plan.root);
         let module = function.and_then(|f| {
-            let component = library.entry(&f.description)?.component.clone();
+            let entry = library.entry(&f.description)?;
+            // D67 b: the record's answer output comes from the plan, the loader checks it
+            // against the library entry's outputs, so they must agree before any call.
+            if entry.outputs != f.outputs {
+                let d = validate::quote(&f.description);
+                problems.push(format!(
+                    "the root {d} has other outputs in the library than in the plan"
+                ));
+            }
             let module = library.registry().get_exact(&f.description)?;
-            Some((Arc::clone(module), component))
+            Some((Arc::clone(module), entry.component.clone()))
         });
         match (function, module) {
             (Some(function), Some((module, component))) if problems.is_empty() => {

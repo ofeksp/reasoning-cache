@@ -168,6 +168,15 @@ async fn tested_tuples_are_distinct_in_slot_order_and_capped() {
         tested,
         &[tuple(json!(24), json!(0.5)), tuple(json!(30), json!(0.5))]
     );
+    // Equal by value in a number slot too (Codex r1 B2): `2` and `2.0` are one tuple.
+    let (two, two_f) = (extracted(12, 2), extracted(12, 2.0));
+    assert!(two_f.contains("2.0"), "{two_f}");
+    let o = validate(&[&two, &two_f], &[PASS; 4], cfg(2, 0), &env).await;
+    let tested = &passed(o.result).record().tested.clone();
+    assert_eq!(
+        tested,
+        &[tuple(json!(24), json!(0.5)), tuple(json!(12), json!(2))]
+    );
     // All distinct: 1 + N tuples, Stage 1's first, then the rounds in order.
     let replies = [extracted(30, 0.5), extracted(40, 0.25), extracted(8, 2)];
     let replies: Vec<&str> = replies.iter().map(String::as_str).collect();
@@ -234,6 +243,42 @@ async fn incidental_golden_match_does_not_select_item_count() {
         json!({"item count": 36, TOTAL: 36})
     );
     assert_eq!(root.record().answer_output, None);
+}
+
+/// D67 b (Codex r1 M6): a plan whose root outputs differ from the library entry's is refused
+/// before any call or run, since the saved record would not load.
+#[tokio::test]
+async fn root_validation_refuses_library_output_mismatch() {
+    let source = two_output_root();
+    let case = Case::default();
+    let functions = &case.analysis.plan.functions;
+    let io = |desc: &str| {
+        let f = functions.iter().find(|f| f.description == desc).unwrap();
+        (strs(&f.inputs), strs(&f.outputs))
+    };
+    let (m, a, r) = (io(MULTIPLY_DESC), io(ADD_DESC), io(ROOT_DESC));
+    let both = ["item count", TOTAL];
+    let host = HostConfig::default();
+    let env = crate::test_support::env_full(
+        &host,
+        &host,
+        Arc::new(FakeEmbedder::new(256).unwrap()),
+        &[
+            (MULTIPLY_DESC, MULTIPLY_RS, &m.0, &m.1),
+            (ADD_DESC, ADD_RS, &a.0, &a.1),
+            (ROOT_DESC, &source, &r.0, &both),
+        ],
+    );
+    assert_eq!(r.1, [TOTAL], "the plan lists one output");
+    let o = validate_case(&case, &[&phase3_reply()], &[PASS], cfg(1, 0), &env).await;
+    match o.result {
+        Err(RootError::InvalidInput { problems }) => {
+            let want = "has other outputs in the library than in the plan";
+            assert!(problems.iter().any(|p| p.contains(want)), "{problems:?}");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert_eq!((o.t.len(), o.j.len()), (0, 0));
 }
 
 fn entry_points() -> EntryPoints {
@@ -1372,7 +1417,7 @@ async fn a_narration_only_difference_is_judged_in_stage2() {
         &[
             (MULTIPLY_DESC, MULTIPLY_RS, &[], &[]),
             (ADD_DESC, ADD_RS, &[], &[]),
-            (ROOT_DESC, &root, &[], &[]),
+            (ROOT_DESC, &root, &[], &[TOTAL]),
         ],
         said,
     );
