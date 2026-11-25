@@ -1,0 +1,198 @@
+#!/usr/bin/env -S bash -p
+# Privileged mode (-p): bash ignores BASH_ENV, ENV, SHELLOPTS, BASHOPTS and exported functions, so
+# nothing the caller set can trace or hook this script. If it is run as `bash scripts/live-lite`
+# instead, tracing and traps are switched off first, before anything else runs.
+set +o xtrace +o verbose +o functrace +o errtrace
+trap - DEBUG RETURN ERR EXIT
+# shellcheck disable=SC2046 # one function name per word
+unset -f $(compgen -A function) 2>/dev/null || true
+# Nothing the wrapper starts before the allowlisted children (git, perl, the lease check) gets the
+# caller's BASH_ENV/ENV or a preloaded library.
+unset BASH_ENV ENV
+for _v in $(compgen -e); do case "$_v" in LD_* | DYLD_*) unset "$_v" ;; esac; done
+#
+# scripts/live-lite (slice M5/04b, D64): the manager's way to run the D62 live-lite check
+# (`scripts/gate live lite`: one short real call per role on Haiku, cap $0.25) without the API key
+# reaching an agent's shell, under a cap of $10 per UTC calendar month across live-lite runs.
+# Costs money. Only the manager runs it (CLAUDE.md); leads, implementers and reviewers never do
+# (a rule: the lease check below cannot tell the manager from its own subagents, D64).
+#
+# Usage: scripts/live-lite [--help]   (no other argument; non-interactive)
+#
+# Steps, in order (each refusal is one line on stderr, never the key):
+#   1. usage                 --help prints this header (exit 0); any other argument: exit 64
+#   2. lease                 `scripts/manager-lease check` must exit 0 (run with the caller's
+#                            environment, so it finds the lease `/manager` wrote); never acquires
+#   3. tree                  this working tree clean (`git status --porcelain` empty; ignored
+#                            files allowed) and HEAD = origin/main or an ancestor (local ref)
+#   4. lock                  an flock(2) on <home>/.cache/reasoning-cache/live-lite.lock, never
+#                            waited for; released by the kernel when the last holder exits (the
+#                            run inherits it), so a dead run's lock never blocks; nothing is killed
+#   5. key                   ANTHROPIC_API_KEY from this tree's top-level `.env`, parsed, never
+#                            sourced: `[export ]ANTHROPIC_API_KEY=value`, optional matching quotes
+#                            around the value, whitespace and a trailing CR ignored, blank and `#`
+#                            lines skipped; exactly one definition; no whitespace, control
+#                            character or quote inside the value. Nothing else in `.env` is used.
+#   6. read-out build        `cargo build -p arc-llm --bin arc-live-lite-spend` (no key)
+#   7. ledger                this UTC month's live-lite spend by the guard's own accounting
+#                            (`arc_llm::budget::live_lite_month_spend`, run ids marked
+#                            `live-lite-`), printed with what remains of the $10
+#   8. cap                   refused when spend + $0.25 > $10.000000 (exact micro-dollars)
+#   9. run                   `scripts/gate live lite` with ARC_LIVE=1, ARC_BUDGET_USD=0.25 and the
+#                            key; its output is printed as it prints it (no filter); then the
+#                            spend line again
+#
+# Environment (A9): every child after step 4 gets only this allowlist, never the caller's
+# environment: PATH, TERM, LANG, LC_ALL, TMPDIR, GATE_SLOTS, GATE_SLOT_WAIT, GATE_MIN_FREE_GB (as
+# the caller has them), HOME (the caller's home from the user database: dscl on macOS, getent
+# elsewhere; not $HOME), USER and LOGNAME (from `id -un`), and for the run only ANTHROPIC_API_KEY,
+# ARC_LIVE=1 and ARC_BUDGET_USD=0.25. So XDG_*, CARGO_HOME, RUSTUP_HOME, RUSTUP_TOOLCHAIN (their
+# defaults under the pinned home apply), RUSTC_WRAPPER, CARGO_*, NEXTEST_*, RUSTFLAGS, LD_*, DYLD_*,
+# BASH_ENV, ENV, SHELLOPTS, BASHOPTS, ARC_* and everything else never reach the read-out or the
+# run. The key reaches the run only through the environment (never an argument list or a file).
+# No variable, flag or file raises the $10 or the $0.25 or skips the ledger, the lock or the lease.
+#
+# Exit codes:
+#   0   run passed (or --help)
+#   1   run failed (every run exit other than 0 and 75), read-out build failed, other errors
+#   3   this month's live-lite spend + $0.25 would exceed $10
+#   4   another live-lite run holds the lock
+#   5   not the manager (`scripts/manager-lease check` failed)
+#   6   ledger unreadable or invalid (as the budget guard would refuse it)
+#   7   `.env` or ANTHROPIC_API_KEY problem
+#   8   working tree not clean, or HEAD not on origin/main
+#   64  usage
+#   75  the gate found no free slot within GATE_SLOT_WAIT (passed through)
+set -euo pipefail
+
+usage() { echo "usage: scripts/live-lite [--help]" >&2; exit 64; }
+if (($#)); then
+  [[ $# -eq 1 && "$1" == --help ]] || usage
+  sed -n '/^# scripts\/live-lite (slice/,/^set -euo pipefail$/p' "$0" | sed '$d; s/^# \{0,1\}//'
+  exit 0
+fi
+
+die() { local code="$1"; shift; echo "live-lite: $*" >&2; exit "$code"; }
+
+# git must look at this tree, whatever the caller's GIT_DIR family says.
+# shellcheck disable=SC2046 # one variable name per word
+unset $(git rev-parse --local-env-vars) CDPATH
+here="$(cd -P -- "$(dirname -- "$0")" && pwd -P)" || die 1 "cannot find the script's directory"
+root="$(git -C "$here" rev-parse --show-toplevel)" || die 1 "not in a git working tree"
+cd -P -- "$root"
+
+# --- 2. lease (the caller's environment: it must find the manager's lease)
+lease_rc=0
+env -u SHELLOPTS -u BASHOPTS "$root/scripts/manager-lease" check || lease_rc=$?
+((lease_rc == 0)) || die 5 "not the manager: scripts/manager-lease check exited $lease_rc"
+
+# --- 3. tree (A9): the key reaches this tree's code
+dirty="$(git status --porcelain)" || die 8 "cannot read the working tree's status"
+[[ -z "$dirty" ]] || die 8 "the working tree is not clean (git status --porcelain); commit or remove the changes"
+git rev-parse --verify -q refs/remotes/origin/main >/dev/null || die 8 "no origin/main ref"
+git merge-base --is-ancestor HEAD refs/remotes/origin/main ||
+  die 8 "HEAD is not origin/main or an ancestor of it"
+
+# --- pinned home: the user database, never $HOME (A9)
+user="$(id -un)" && uid="$(id -u)" || die 1 "cannot read the user name"
+case "$(uname -s)" in
+  Darwin) home="$(dscl . -read "/Users/$user" NFSHomeDirectory | sed -n 's/^NFSHomeDirectory: *//p')" || home="" ;;
+  *) home="$(getent passwd "$uid" | cut -d: -f6)" || home="" ;;
+esac
+[[ "$home" == /* && -d "$home" ]] || die 1 "cannot find the home directory of $user in the user database"
+
+# --- 4. lock: never waits; the kernel releases it when the last process holding fd 7 exits
+# shellcheck source=lib/gate-lib.sh
+. "$root/scripts/lib/gate-lib.sh"
+lockdir="$home/.cache/reasoning-cache"
+lock="$lockdir/live-lite.lock"
+mkdir -p "$lockdir" && exec 7>>"$lock" || die 1 "cannot open the lock $lock"
+lock_rc=0
+gate_trylock 7 || lock_rc=$?
+if ((lock_rc == 1)); then
+  holder="$(sed -n 's/^pid=\([0-9][0-9]*\) .*/\1/p' "$lock" 2>/dev/null | head -n 1)"
+  die 4 "another live-lite run holds the lock $lock (pid ${holder:-unknown, starting})"
+fi
+((lock_rc == 0)) || die 1 "cannot lock $lock"
+printf 'pid=%s start=%s worktree=%s\n' "$$" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$root" >"$lock"
+trap '{ : >"$lock"; } 2>/dev/null || true' EXIT
+
+# --- 5. key: parsed by builtins only (no process sees it before the run), never sourced
+envf="$root/.env"
+[[ -f "$envf" && -r "$envf" ]] || die 7 "$envf is missing or unreadable (it must define ANTHROPIC_API_KEY)"
+key="" defs=0 n=0
+ws=$' \t'
+while IFS= read -r line || [[ -n "$line" ]]; do
+  n=$((n + 1))
+  line="${line%$'\r'}"
+  line="${line#"${line%%[!$ws]*}"}"
+  line="${line%"${line##*[!$ws]}"}"
+  [[ -z "$line" || "$line" == \#* ]] && continue
+  rest="$line"
+  if [[ "$rest" == export[$ws]* ]]; then rest="${rest#export}"; rest="${rest#"${rest%%[!$ws]*}"}"; fi
+  [[ "$rest" == ANTHROPIC_API_KEY* ]] || continue
+  rest="${rest#ANTHROPIC_API_KEY}"
+  rest="${rest#"${rest%%[!$ws]*}"}"
+  [[ "$rest" == =* ]] || continue # another variable (ANTHROPIC_API_KEY_OLD=...)
+  defs=$((defs + 1))
+  ((defs == 1)) || die 7 "$envf defines ANTHROPIC_API_KEY more than once (line $n)"
+  val="${rest#=}"
+  val="${val#"${val%%[!$ws]*}"}"
+  if [[ ${#val} -ge 2 && ( ( "$val" == \"*\" ) || ( "$val" == \'*\' ) ) ]]; then
+    val="${val:1:${#val}-2}"
+  fi
+  [[ -n "$val" ]] || die 7 "ANTHROPIC_API_KEY in $envf is empty (line $n)"
+  case "$val" in *[\"\']*) die 7 "ANTHROPIC_API_KEY in $envf has a quote inside its value (line $n)" ;; esac
+  if [[ "$val" =~ [[:space:][:cntrl:]] ]]; then
+    die 7 "ANTHROPIC_API_KEY in $envf has whitespace or a control character in its value (line $n)"
+  fi
+  key="$val"
+done <"$envf"
+((defs == 1)) || die 7 "$envf does not define ANTHROPIC_API_KEY"
+unset line rest val
+
+# The allowlisted environment of every child from here on (A9); never the key.
+base_env=(HOME="$home" USER="$user" LOGNAME="$user")
+for v in PATH TERM LANG LC_ALL TMPDIR GATE_SLOTS GATE_SLOT_WAIT GATE_MIN_FREE_GB; do
+  [[ -n "${!v+x}" ]] && base_env+=("$v=${!v}")
+done
+clean() { env -i "${base_env[@]}" "$@"; }
+
+# --- 6. read-out build: after the cheap refusals, before anything is sent
+readout=(cargo run -q --locked -p arc-llm --bin arc-live-lite-spend)
+clean cargo build -q --locked -p arc-llm --bin arc-live-lite-spend ||
+  die 1 "building the ledger read-out (arc-live-lite-spend) failed; nothing was sent"
+
+cap=10000000 run=250000
+usd() { printf '$%d.%06d' $(($1 / 1000000)) $(($1 % 1000000)); }
+spend() { # prints this month's live-lite spend in micro-dollars; fails on a refused ledger
+  local out
+  out="$(clean "${readout[@]}")" || return 1
+  [[ "$out" =~ ^[0-9]{1,15}$ ]] || { echo "live-lite: unexpected read-out output" >&2; return 1; }
+  printf '%s\n' "$out"
+}
+report() {
+  local left=$((cap - $1))
+  ((left >= 0)) || left=0
+  echo "live-lite: this UTC month's live-lite spend $(usd "$1") of $(usd $cap); $(usd $left) remains"
+}
+
+# --- 7. ledger, 8. cap: while the lock is held
+spent="$(spend)" || die 6 "the budget ledger cannot be read or is invalid (see above); nothing was sent"
+report "$spent"
+if ((spent + run > cap)); then
+  die 3 "this run may cost up to $(usd $run): $(usd "$spent") + $(usd $run) would exceed the monthly live-lite cap of $(usd $cap)"
+fi
+
+# --- 9. the run: the key only through the environment, read by the child shell from a pipe
+set +e
+env -i "${base_env[@]}" ARC_LIVE=1 ARC_BUDGET_USD=0.25 bash --noprofile --norc -c \
+  'IFS= read -r ANTHROPIC_API_KEY <&3 && exec 3<&- && export ANTHROPIC_API_KEY &&
+   exec "$1/scripts/gate" live lite' live-lite "$root" 3< <(printf '%s\n' "$key")
+rc=$?
+set -e
+unset key
+case "$rc" in 0 | 75) ;; *) rc=1 ;; esac
+
+after="$(spend)" && report "$after" || echo "live-lite: the ledger could not be read after the run" >&2
+exit "$rc"

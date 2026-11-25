@@ -161,17 +161,50 @@ for rule in 'Bash(scripts/gate live:*)' 'Bash(ARC_LIVE=1:*)'; do
 done
 
 # --- A1 (static): no file under .github/, .claude/ (hooks, settings, agents), the prek/hook
-# config, .config/ or scripts/ other than the gate and this test names the level or the binary.
+# config, .config/ or scripts/ other than the gate, the manager's wrapper scripts/live-lite (D64)
+# and their tests names the level or the binary; and no hook, CI workflow, gate-pr, merge-pr,
+# gate-linux, pre-push-gate or gate library names the wrapper (M5/04b A8).
+live_hits() { # <root>: prints each offending file
+  local r="$1" f
+  while IFS= read -r f; do
+    case "$f" in
+      "$r/scripts/gate" | "$r/scripts/tests/gate-live-lite.test.sh" | "$r/scripts/live-lite" | \
+        "$r/scripts/tests/live-lite.test.sh") continue ;;
+    esac
+    # nextest's config may name the binary for its runner timeout only; it must never run ignored
+    # tests (checked below).
+    [[ "$f" == "$r/.config/nextest.toml" ]] && continue
+    if grep -Iq -e 'live lite' -e 'e2e_live_lite' "$f"; then echo "$f"; fi
+  done < <(find "$r/.github" "$r/.claude" "$r/.config" "$r/scripts" "$r/.pre-commit-config.yaml" \
+    \( -path "$r/.claude/worktrees" -o -name target \) -prune -o -type f -print 2>/dev/null)
+  while IFS= read -r f; do
+    if grep -IEq '(^|[^-[:alnum:]_])live-lite([^-[:alnum:]_.]|$)' "$f"; then echo "$f"; fi
+  done < <(find "$r/.github" "$r/.claude/hooks" "$r/.pre-commit-config.yaml" "$r/scripts/gate-pr" \
+    "$r/scripts/merge-pr" "$r/scripts/gate-linux" "$r/scripts/test-gate-linux" "$r/scripts/pre-push-gate" \
+    "$r/scripts/lib" -type f -print 2>/dev/null)
+}
 hits="$t/hits"
-: >"$hits"
-while IFS= read -r f; do
-  case "$f" in "$root/scripts/gate" | "$root/scripts/tests/gate-live-lite.test.sh") continue ;; esac
-  # nextest's config may name the binary for its runner timeout only; it must never run ignored
-  # tests (checked below).
-  [[ "$f" == "$root/.config/nextest.toml" ]] && continue
-  if grep -Iq -e 'live lite' -e 'e2e_live_lite' "$f"; then echo "$f" >>"$hits"; fi
-done < <(find "$root/.github" "$root/.claude" "$root/.config" "$root/scripts" "$root/.pre-commit-config.yaml" \
-  \( -path "$root/.claude/worktrees" -o -name target \) -prune -o -type f -print 2>/dev/null)
+live_hits "$root" >"$hits"
+# The scan itself: in a planted tree it finds each hook, workflow and script that names the level,
+# the binary or the wrapper, and lets the gate, the wrapper and their tests through.
+plant="$t/plant"
+mkdir -p "$plant/.github/workflows" "$plant/.claude/hooks" "$plant/scripts/tests" "$plant/scripts/lib"
+for f in scripts/gate scripts/live-lite scripts/tests/live-lite.test.sh scripts/tests/gate-live-lite.test.sh; do
+  echo 'scripts/gate live lite; e2e_live_lite; scripts/live-lite' >"$plant/$f"
+done
+echo 'run: scripts/live-lite' >"$plant/.github/workflows/ci.yml"
+echo '"$here/../../scripts/live-lite"' >"$plant/.claude/hooks/gate-hook.sh"
+echo 'exec ./live-lite' >"$plant/scripts/merge-pr"
+echo 'scripts/gate live lite' >"$plant/scripts/gate-pr"
+echo 'cargo nextest run -E binary(=e2e_live_lite)' >"$plant/scripts/gate-linux"
+echo '# see scripts/tests/gate-live-lite.test.sh' >"$plant/scripts/pre-push-gate"
+echo 'live-lite' >"$plant/.pre-commit-config.yaml"
+want="$(printf '%s\n' .github/workflows/ci.yml .claude/hooks/gate-hook.sh scripts/merge-pr scripts/gate-pr \
+  scripts/gate-linux .pre-commit-config.yaml | sort)"
+got="$(live_hits "$plant" | sed "s|^$plant/||" | sort -u)"
+[[ "$got" == "$want" ]] &&
+  ok "the static scan flags hooks, workflows, gate-pr, merge-pr, gate-linux naming either; allows the gate and scripts/live-lite" ||
+  bad "the static scan: got [$got], want [$want]"
 grep -Eq 'run-ignored|ignored *=' "$root/.config/nextest.toml" &&
   bad ".config/nextest.toml configures ignored tests" "$root/.config/nextest.toml" ||
   ok ".config/nextest.toml runs no ignored tests"
@@ -183,7 +216,7 @@ pkg_line=$(grep -n "^filter = 'package(arc-build)'$" "$f" | head -1 | cut -d: -f
   bad "e2e_live_lite's override comes after the arc-build watchdog" "$f"
 grep -A2 "binary(=e2e_live_lite)" "$root/.config/nextest.toml" | grep -q "slow-timeout" &&
   ok "nextest gives e2e_live_lite its own runner timeout" || bad "no runner timeout for e2e_live_lite"
-[[ ! -s "$hits" ]] && ok "nothing under .github, .claude, .config, scripts or the hook config names live lite" ||
-  bad "other files name live lite or e2e_live_lite" "$hits"
+[[ ! -s "$hits" ]] && ok "nothing under .github, .claude, .config, scripts or the hook config names live lite; no hook or CI names scripts/live-lite" ||
+  bad "other files name live lite, e2e_live_lite or scripts/live-lite" "$hits"
 
 exit "$fail"
