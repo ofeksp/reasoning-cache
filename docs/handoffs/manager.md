@@ -88,7 +88,8 @@ Plan: `docs/slices/quality/README.md`; triage: `docs/reviews/quality-2026-11-tri
   the allow rule `Bash(scripts/live-lite:*)` (ce0010f), deny list unchanged (the user kept `.env`
   unreadable on my advice). Next: Q6 spike slice (its lead computes the exact cost; ask the user before
   running), then IS1–IS4 + `serve()`. Cleanup/tooling slice still due (Follow-ups well over six rows;
-  includes the `clean-targets` gap).
+  includes the `clean-targets` gap and the crate assessment the user agreed to: tracing, proptest,
+  schemars, sysinfo, insta). clap replaces lexopt in the IS1–IS4 + `serve()` slice (PLAN Follow-ups).
 - **Process:** `CLAUDE.md` now forbids kill by name/pattern (#162) after an implementer's `pkill` killed
   a merge gate twice. Disk: free space hovers near the gate's 30 GB floor; delete finished worktrees'
   `target/` dirs.
