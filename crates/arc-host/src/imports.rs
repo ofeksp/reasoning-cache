@@ -597,39 +597,126 @@ impl HostState {
 
     /// Checks `max_embed_time` right before an embedder call (D60 e): once the invocation's
     /// embedder time is spent, no call starts and the invocation aborts as
-    /// [`crate::ExecError::ResourceLimit`]. The returned clock adds the call's time when it is
-    /// stopped.
+    /// [`crate::ExecError::ResourceLimit`]. Stopping the returned clock adds the call's time
+    /// and checks again, so a call that spends the budget fails too, even as the last one.
     pub(crate) fn embed_clock(&self) -> wasmtime::Result<EmbedClock> {
-        if self.stats.embed_time >= self.config.max_embed_time {
-            return Err(wasmtime::Error::new(LimitExceeded(EMBED_TIME_SPENT)));
-        }
+        within_embed_time(self.stats.embed_time, self.config.max_embed_time)?;
         Ok(EmbedClock(Instant::now()))
     }
 
-    /// Runs one embedder call within `max_embed_time` ([`HostState::embed_clock`]) and adds
-    /// its time.
+    /// Runs one embedder call within `max_embed_time` ([`HostState::embed_clock`]).
     pub(crate) fn embedding<R>(
         &mut self,
         call: impl FnOnce(&mut Self) -> R,
     ) -> wasmtime::Result<R> {
         let clock = self.embed_clock()?;
         let result = call(self);
-        clock.stop(&mut self.stats);
+        clock.stop(&mut self.stats, &self.config)?;
         Ok(result)
+    }
+
+    /// Pushes a `do` callee's payload layer (§2.1; D11), its keys embedded in chunks of at
+    /// most [`EMBED_CHUNK`] texts, each checked against `max_embed_time` before it starts and
+    /// after it returns (D60 e); only the embedder's own time counts. An empty payload embeds
+    /// nothing and needs no budget. Over the budget nothing is pushed and the invocation
+    /// aborts; another failure is the context's error.
+    pub(crate) fn enter_payload(
+        &mut self,
+        payload: arc_core::Outputs,
+    ) -> wasmtime::Result<Result<Frame, arc_core::ContextError>> {
+        let inner = Arc::clone(self.ctx.embedder());
+        let metered = Metered {
+            inner: inner.as_ref(),
+            spent: std::sync::Mutex::new(self.stats.embed_time),
+            max: self.config.max_embed_time,
+        };
+        let entered = self.ctx.enter_with(payload, &metered);
+        let spent = metered.spent();
+        self.stats.embed_time = spent;
+        // `Metered` fails the batch once the budget is reached, so only a failure can be over
+        // it; a payload that needed no call enters even with the budget spent.
+        if entered.is_err() {
+            within_embed_time(spent, self.config.max_embed_time)?;
+        }
+        Ok(entered)
+    }
+}
+
+/// `Err` (the [`LimitExceeded`] abort) once `spent` has reached `max_embed_time` (D60 e).
+fn within_embed_time(spent: Duration, max: Duration) -> wasmtime::Result<()> {
+    if spent >= max {
+        return Err(wasmtime::Error::new(LimitExceeded(EMBED_TIME_SPENT)));
+    }
+    Ok(())
+}
+
+/// The context's embedder for a `do` payload's keys (D60 e): splits each batch arc-core asks
+/// for into calls of at most [`EMBED_CHUNK`] texts, refuses a call once `spent` reaches `max`
+/// and fails the batch when a call reaches it, so `arc_core::Context::enter_with` stops and
+/// pushes nothing. [`HostState::enter_payload`] turns that into the abort.
+#[derive(Debug)]
+struct Metered<'a> {
+    inner: &'a dyn arc_embed::Embedder,
+    /// The invocation's embedder time, this call's chunks included.
+    spent: std::sync::Mutex<Duration>,
+    max: Duration,
+}
+
+impl Metered<'_> {
+    fn spent(&self) -> Duration {
+        *self
+            .spent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl arc_embed::Embedder for Metered<'_> {
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+
+    fn embed(&self, texts: &[&str]) -> Result<Vec<arc_embed::Embedding>, arc_embed::EmbedError> {
+        let over = || arc_embed::EmbedError::backend(EMBED_TIME_SPENT);
+        let mut out = Vec::with_capacity(texts.len());
+        for chunk in texts.chunks(EMBED_CHUNK) {
+            if self.spent() >= self.max {
+                return Err(over());
+            }
+            let start = Instant::now();
+            let embedded = self.inner.embed(chunk);
+            let spent = self.spent().saturating_add(start.elapsed());
+            *self
+                .spent
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = spent;
+            out.extend(embedded?);
+            if spent >= self.max {
+                return Err(over());
+            }
+        }
+        Ok(out)
     }
 }
 
 /// The [`crate::ExecError::ResourceLimit`] text of a spent `max_embed_time` (D60 e).
 const EMBED_TIME_SPENT: &str = "embedding time (max_embed_time)";
 
+/// Most texts per embedder call of a `do` payload's keys (D60 e): `max_embed_time` is checked
+/// before and after each such chunk, so a spent budget is passed by at most one chunk (8 texts
+/// at the cap take about 13-17 s with EmbeddingGemma, M5/05).
+pub(crate) const EMBED_CHUNK: usize = 8;
+
 /// Times one embedder call against `max_embed_time` (D60 e); from [`HostState::embed_clock`].
 #[must_use = "stop the clock to charge the call's time"]
 pub(crate) struct EmbedClock(Instant);
 
 impl EmbedClock {
-    /// Adds the time since the clock started to `stats.embed_time`.
-    fn stop(self, stats: &mut InvocationStats) {
+    /// Adds the time since the clock started to `stats.embed_time`, then checks
+    /// `max_embed_time` again (D60 e): `Err` (the abort) if the call spent it.
+    fn stop(self, stats: &mut InvocationStats, config: &HostConfig) -> wasmtime::Result<()> {
         stats.embed_time = stats.embed_time.saturating_add(self.0.elapsed());
+        within_embed_time(stats.embed_time, config.max_embed_time)
     }
 }
 
@@ -973,7 +1060,7 @@ impl Host for HostState {
             let room = s.returned_room();
             let clock = s.embed_clock()?;
             let found = s.ctx.load_ref(&query);
-            clock.stop(&mut s.stats);
+            clock.stop(&mut s.stats, &s.config)?;
             let found = found.map_err(|e| fault("load", e))?;
             let Some((_, hit)) = found else {
                 return Ok(Ok(None));

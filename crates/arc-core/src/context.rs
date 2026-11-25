@@ -275,14 +275,37 @@ impl Context {
     /// # Errors
     /// [`ContextError::Embed`] if embedding fails; nothing is pushed.
     pub fn enter(&mut self, payload: Outputs) -> Result<Frame, ContextError> {
+        let embedder = Arc::clone(&self.embedder);
+        self.enter_with(payload, embedder.as_ref())
+    }
+
+    /// As [`Context::enter`], but the payload keys are embedded by `embedder`, which must
+    /// wrap this context's own embedder: for a caller that meters or bounds each batched
+    /// [`Embedder::embed`] call (arc-host's embedding time budget, D60 e). Each batch is
+    /// requested only after the previous one returned, so a wrapper that fails a call stops
+    /// the rest; nothing is pushed then.
+    ///
+    /// # Errors
+    /// As [`Context::enter`]; [`arc_embed::EmbedError::DimensionMismatch`] (before any
+    /// embedding) if `embedder` reports another dimension than this context's embedder.
+    pub fn enter_with(
+        &mut self,
+        payload: Outputs,
+        embedder: &dyn Embedder,
+    ) -> Result<Frame, ContextError> {
+        let (expected, got) = (self.embedder.dim(), embedder.dim());
+        if expected != got {
+            return Err(arc_embed::EmbedError::DimensionMismatch { expected, got }.into());
+        }
         let layer_id = self.next_layer_id;
         // Checked before embedding, so an overflow never spends an embed call.
         let next_layer_id = layer_id
             .checked_add(1)
             .ok_or(ContextError::Internal("layer id counter overflowed"))?;
-        // `from_map` builds the layer at the embedder's dimension and rejects vectors
-        // of any other, so every pushed layer matches the root.
-        let layer = Layer::from_map(self.embedder.as_ref(), payload)?;
+        // `from_map` builds the layer at the embedder's dimension (checked equal to the
+        // root's above) and rejects vectors of any other, so every pushed layer matches the
+        // root.
+        let layer = Layer::from_map(embedder, payload)?;
         self.next_layer_id = next_layer_id;
         self.above.push((layer_id, layer));
         Ok(Frame {
@@ -1220,5 +1243,46 @@ mod tests {
         .unwrap();
         strict.store("side length", json!(5)).unwrap();
         assert!(strict.load_ref("length apples").unwrap().is_none());
+    }
+
+    /// `enter_with` embeds the keys with the given embedder (one call per batch) and
+    /// refuses one of another dimension before embedding anything.
+    #[test]
+    fn enter_with_uses_the_given_embedder() {
+        let mut ctx = Context::new(
+            Arc::new(FakeEmbedder::new(DIM).unwrap()),
+            ContextConfig::default(),
+        )
+        .unwrap();
+        let other = CountingEmbedder::new(DIM / 2);
+        let err = ctx
+            .enter_with(outputs(&[("a key", json!(1))]), &other)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ContextError::Embed(EmbedError::DimensionMismatch { expected, got })
+                    if (expected, got) == (DIM, DIM / 2)
+            ),
+            "{err:?}"
+        );
+        assert_eq!((other.calls(), ctx.depth()), (0, 1));
+
+        let counting = CountingEmbedder::new(DIM);
+        let payload: Outputs = (0..=crate::MAX_EMBED_BATCH)
+            .map(|i| (format!("key {i}"), json!(i)))
+            .collect();
+        let frame = ctx.enter_with(payload, &counting).unwrap();
+        assert_eq!(counting.counts(), (2, crate::MAX_EMBED_BATCH + 1));
+        assert_eq!(ctx.top().len(), crate::MAX_EMBED_BATCH + 1);
+        ctx.exit(frame).unwrap();
+
+        // A failing wrapper stops the batches and pushes nothing.
+        let failing = CountingEmbedder::failing_after(1);
+        let payload: Outputs = (0..3 * crate::MAX_EMBED_BATCH)
+            .map(|i| (format!("key {i}"), json!(i)))
+            .collect();
+        assert!(ctx.enter_with(payload, &failing).is_err());
+        assert_eq!((failing.calls(), ctx.depth()), (2, 1));
     }
 }

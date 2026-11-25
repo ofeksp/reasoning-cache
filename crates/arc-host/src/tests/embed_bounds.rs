@@ -230,7 +230,7 @@ const SITES: [(&str, Site); 4] = [
 ];
 
 /// The import aborted the invocation with the guest-caused `ResourceLimit` naming the budget.
-fn spent(r: wasmtime::Result<()>, what: &str) {
+fn spent<T>(r: wasmtime::Result<T>, what: &str) {
     let e = r
         .err()
         .unwrap_or_else(|| panic!("{what}: expected an abort"));
@@ -240,64 +240,169 @@ fn spent(r: wasmtime::Result<()>, what: &str) {
     }
 }
 
-/// Each site is checked before it calls the embedder: once a slow `load` spent the budget,
-/// it aborts without starting a call.
+/// Spends the budget of `s` with one slow `load`, which itself fails after its call (the
+/// check after each call).
+fn spend(s: &mut HostState, embedder: &CountingEmbedder, rep: u32) {
+    embedder.set_delay(SLOW);
+    spent(site_load(s, rep, 0), "the spending load");
+    embedder.set_delay(Duration::ZERO);
+    assert!(s.stats().embed_time >= SLOW, "{:?}", s.stats());
+}
+
+/// Each site is checked before it calls the embedder: once the budget is spent, it aborts
+/// without starting a call.
 #[test]
 fn every_site_checks_the_budget_before_embedding() {
     for (what, site) in SITES {
         let (mut s, embedder, rep) = state(&timed_config());
-        embedder.set_delay(SLOW);
-        site_load(&mut s, rep, 0).unwrap();
-        embedder.set_delay(Duration::ZERO);
-        assert!(s.stats().embed_time >= SLOW, "{what}: {:?}", s.stats());
+        spend(&mut s, &embedder, rep);
         let before = embedder.calls();
         spent(site(&mut s, rep, 1), what);
         assert_eq!(embedder.calls(), before, "{what}: a call started");
     }
 }
 
-/// Each site's call counts: one slow call there spends the budget for a later `load`.
+/// Each site's call counts, and is checked after it returns: one slow call there, over the
+/// budget, fails the import itself, even with no later embedding (A2 amended).
 #[test]
-fn every_site_charges_its_embedding_time() {
+fn every_site_charges_and_checks_after_its_call() {
     for (what, site) in SITES {
         let (mut s, embedder, rep) = state(&timed_config());
         embedder.set_delay(SLOW);
-        site(&mut s, rep, 0).unwrap_or_else(|e| panic!("{what}: {e}"));
-        embedder.set_delay(Duration::ZERO);
-        assert!(s.stats().embed_time >= SLOW, "{what}: {:?}", s.stats());
         let before = embedder.calls();
-        spent(site_load(&mut s, rep, 1), what);
-        assert_eq!(embedder.calls(), before, "{what}: a call started");
+        spent(site(&mut s, rep, 0), what);
+        assert_eq!(embedder.calls(), before + 1, "{what}: the call ran");
+        assert!(s.stats().embed_time >= SLOW, "{what}: {:?}", s.stats());
     }
 }
 
-/// The batched key call of `do` is checked and charged too.
+/// Calls within the budget pass at every site, and their time adds up.
+#[test]
+fn calls_within_the_budget_pass() {
+    let mut c = config();
+    c.max_embed_time = Duration::from_secs(60);
+    let (mut s, embedder, rep) = state(&c);
+    embedder.set_delay(Duration::from_millis(5));
+    for (n, (what, site)) in SITES.into_iter().enumerate() {
+        site(&mut s, rep, n).unwrap_or_else(|e| panic!("{what}: {e}"));
+    }
+    assert!(
+        s.stats().embed_time >= Duration::from_millis(20),
+        "{:?}",
+        s.stats()
+    );
+}
+
+/// The `do` key embedding is checked before it starts and after it returns.
 #[test]
 fn do_payload_keys_check_and_charge_the_budget() {
     let payload = json!({"a payload key": 1, "another payload key": 2}).to_string();
-    // Checked: spent by a slow load between the resolve and the key call.
+    // Checked before: spent by a slow load between the resolve and the key call.
     let (mut s, embedder, rep) = state(&timed_config());
     let callee = crate::dispatch::prepare(&mut s, CALLEE, &payload)
         .unwrap()
         .unwrap();
-    embedder.set_delay(SLOW);
-    site_load(&mut s, rep, 0).unwrap();
-    embedder.set_delay(Duration::ZERO);
-    let before = embedder.calls();
-    spent(crate::dispatch::enter(&mut s, callee).map(drop), "do keys");
+    spend(&mut s, &embedder, rep);
+    let (before, depth) = (embedder.calls(), s.ctx.depth());
+    spent(crate::dispatch::enter(&mut s, callee), "do keys");
     assert_eq!(embedder.calls(), before, "the key call started");
+    assert_eq!(s.ctx.depth(), depth, "a frame was pushed");
 
-    // Charged: a slow key call spends it for a later load.
-    let (mut s, embedder, rep) = state(&timed_config());
+    // Charged and checked after: a slow key call over the budget fails, pushing nothing.
+    let (mut s, embedder, _) = state(&timed_config());
     let callee = crate::dispatch::prepare(&mut s, CALLEE, &payload)
         .unwrap()
         .unwrap();
     embedder.set_delay(SLOW);
-    let frame = crate::dispatch::enter(&mut s, callee).unwrap();
-    embedder.set_delay(Duration::ZERO);
+    let (before, depth) = (embedder.calls(), s.ctx.depth());
+    spent(crate::dispatch::enter(&mut s, callee), "slow do keys");
+    assert_eq!(embedder.calls(), before + 1);
+    assert_eq!(s.ctx.depth(), depth, "a frame was pushed");
     assert!(s.stats().embed_time >= SLOW, "{:?}", s.stats());
+}
+
+/// The keys are embedded in chunks of at most `EMBED_CHUNK` texts, each checked before it
+/// starts and after it returns, so no chunk starts once the budget is spent.
+#[test]
+fn do_payload_keys_are_bounded_per_chunk() {
+    let chunk = crate::imports::EMBED_CHUNK;
+    assert_eq!(chunk, 8);
+    let mut c = config();
+    let delay = Duration::from_millis(60);
+    // Spent by the third chunk of four.
+    c.max_embed_time = Duration::from_millis(150);
+    let (mut s, embedder, _) = state(&c);
+    let payload: serde_json::Map<String, serde_json::Value> = (0..4 * chunk)
+        .map(|i| (format!("key {i}"), json!(i)))
+        .collect();
+    let payload = serde_json::Value::Object(payload).to_string();
+    let callee = crate::dispatch::prepare(&mut s, CALLEE, &payload)
+        .unwrap()
+        .unwrap();
+    embedder.set_delay(delay);
+    let (before, texts, depth) = (embedder.calls(), embedder.texts().len(), s.ctx.depth());
+    spent(crate::dispatch::enter(&mut s, callee), "four chunks");
+    assert_eq!(embedder.calls() - before, 3, "the fourth chunk started");
+    assert_eq!(embedder.texts().len() - texts, 3 * chunk);
+    assert_eq!(s.ctx.depth(), depth, "a frame was pushed");
+    assert!(s.stats().embed_time >= 3 * delay, "{:?}", s.stats());
+
+    // Within the budget, a payload over one arc-core batch is embedded whole, in chunks.
+    let (mut s, embedder, _) = state(&config());
+    let keys = arc_core::MAX_EMBED_BATCH + 1;
+    let payload: serde_json::Map<String, serde_json::Value> =
+        (0..keys).map(|i| (format!("key {i}"), json!(i))).collect();
+    let payload = serde_json::Value::Object(payload).to_string();
+    let callee = crate::dispatch::prepare(&mut s, CALLEE, &payload)
+        .unwrap()
+        .unwrap();
+    let before = embedder.calls();
+    let frame = crate::dispatch::enter(&mut s, callee).unwrap();
+    assert_eq!(s.ctx.top().len(), keys);
+    assert_eq!(embedder.calls() - before, keys.div_ceil(chunk));
     crate::dispatch::exit(&mut s, frame).unwrap();
-    spent(site_load(&mut s, rep, 1), "after do keys");
+}
+
+/// An empty payload embeds nothing, so a spent budget does not stop the callee entering.
+#[test]
+fn an_empty_payload_do_needs_no_budget_to_enter() {
+    let (mut s, embedder, rep) = state(&timed_config());
+    let callee = crate::dispatch::prepare(&mut s, CALLEE, "{}")
+        .unwrap()
+        .unwrap();
+    spend(&mut s, &embedder, rep);
+    let before = embedder.calls();
+    let frame = crate::dispatch::enter(&mut s, callee).expect("no embedding time needed");
+    assert_eq!(embedder.calls(), before);
+    crate::dispatch::exit(&mut s, frame).unwrap();
+}
+
+/// A resolve in an empty registry makes no embedder call, so it neither needs nor uses
+/// embedding time: the guest gets `not-found`, not an abort.
+#[test]
+fn an_empty_registry_miss_needs_no_budget() {
+    let mut c = config();
+    c.max_embed_time = Duration::from_nanos(1);
+    let embedder = CountingEmbedder::new(DIM);
+    let mut s = test_state_embedder(&c, ENTRY_FUNCTION, Arc::new(NoPrimitives), embedder.clone());
+    for _ in 0..3 {
+        let missed = crate::dispatch::prepare(&mut s, CALLEE, "{}").unwrap();
+        assert!(
+            matches!(missed, Err(WitError::NotFound(_))),
+            "{:?}",
+            missed.err()
+        );
+    }
+    assert_eq!(s.stats().embed_time, Duration::ZERO);
+    assert_eq!(embedder.calls(), 0);
+    // Still `not-found` once the budget is spent.
+    spent(site_load(&mut s, 0, 0), "a load over a 1 ns budget");
+    let missed = crate::dispatch::prepare(&mut s, CALLEE, "{}").unwrap();
+    assert!(
+        matches!(missed, Err(WitError::NotFound(_))),
+        "{:?}",
+        missed.err()
+    );
 }
 
 /// An overwrite embeds nothing, so a spent budget does not refuse it.
@@ -305,9 +410,7 @@ fn do_payload_keys_check_and_charge_the_budget() {
 fn store_overwrite_needs_no_budget() {
     let (mut s, embedder, rep) = state(&timed_config());
     site_store(&mut s, rep, 0).unwrap();
-    embedder.set_delay(SLOW);
-    site_load(&mut s, rep, 0).unwrap();
-    embedder.set_delay(Duration::ZERO);
+    spend(&mut s, &embedder, rep);
     let before = embedder.calls();
     Host::store(&mut s, "new description 0".into(), "2".into())
         .unwrap()
@@ -316,13 +419,19 @@ fn store_overwrite_needs_no_budget() {
     spent(site_store(&mut s, rep, 1), "a new description");
 }
 
-/// The script guest's description in [`do_tree`].
+/// The script guest's description in the executor tests below.
 const SCRIPT: &str = "run a script";
 
-/// Runs the `script` guest as the entry function with a `do` of itself whose script makes 20
-/// loads, on an embedder that sleeps `delay` per call, and returns the result and the number of
-/// embedder calls the guest started (the entry payload's one key call is the caller's).
-fn do_tree(exec: &Executor, delay: Duration) -> (Result<crate::Invocation, ExecError>, usize) {
+/// Runs the `script` guest as the entry function with `script` as "the script", its registry
+/// holding the `script` guest under [`SCRIPT`], on one counting embedder that sleeps `delay`
+/// in calls with a text containing "slow" (every call when `all_slow`). Returns the result and
+/// the texts embedded during the invocation.
+fn run_script(
+    exec: &Executor,
+    script: serde_json::Value,
+    delay: Duration,
+    all_slow: bool,
+) -> (Result<crate::Invocation, ExecError>, Vec<String>) {
     let embedder = CountingEmbedder::new(DIM);
     let mut registry = exec.config().function_registry(embedder.clone()).unwrap();
     registry
@@ -331,50 +440,111 @@ fn do_tree(exec: &Executor, delay: Duration) -> (Result<crate::Invocation, ExecE
     let registry = Arc::new(registry);
     let (mut ctx, frame, root) = two_layer_ctx_with(embedder.clone());
     let outer = entries(&ctx);
-    let inner = json!([{"repeat": [20, {"load": "query {i}"}]}]);
-    let script = json!([{"do": [SCRIPT, {"the script": inner}]}]);
     let payload: Outputs = outputs(&[("the script", script)]);
     let entry = module(exec, "script");
+    if !all_slow {
+        embedder.set_slow_marker("slow");
+    }
     embedder.set_delay(delay);
-    let before = embedder.calls();
+    let before = embedder.texts().len();
     let result = exec.invoke(&mut ctx, &registry, &entry, &payload);
-    let started = embedder.calls() - before - 1;
+    let texts = embedder.texts().split_off(before);
     embedder.set_delay(Duration::ZERO);
     assert_ctx_unchanged(ctx, frame, &root, &outer, &result);
-    (result, started)
+    (result, texts)
 }
 
-/// A2: the budget is spent across several calls of a `do` tree (the entry's load, the `do`
-/// resolve and key call, the callee's loads); the invocation then fails with the guest-caused
-/// `ResourceLimit` (fed back by arc-build's `run_feedback`) and no further call starts.
-#[test]
-fn embed_time_is_shared_by_the_do_tree() {
-    let delay = Duration::from_millis(30);
-    let budget = Duration::from_millis(100);
-    let mut c = HostConfig::default();
-    c.max_embed_time = budget;
-    let exec = executor_with(&c);
-    let (result, started) = do_tree(&exec, delay);
-    match &result {
+fn resource_limit(result: &Result<crate::Invocation, ExecError>) {
+    match result {
         Err(ExecError::ResourceLimit(msg)) => assert!(msg.contains("max_embed_time"), "{msg}"),
         other => panic!("expected ResourceLimit, got {other:?}"),
     }
-    // Each call takes at least `delay` and none starts once `budget` is spent, so at most
-    // ceil(budget / delay) start: the entry's load, the resolve, the key call and the callee's
-    // load of its script.
-    let most = budget.as_millis().div_ceil(delay.as_millis());
-    assert!(started <= usize::try_from(most).unwrap(), "{started} calls");
-    assert!(
-        started >= 2,
-        "{started} calls: the budget was spent across the tree"
+}
+
+/// A2: one budget for the whole `do` tree. The caller's slow `load` uses most of it; the
+/// callee's first slow `load` then passes it and fails the invocation with the guest-caused
+/// `ResourceLimit` (fed back by arc-build's `run_feedback`), so its later loads never start.
+/// A budget reset per callee would let the run succeed.
+#[test]
+fn embed_time_is_shared_by_the_do_tree() {
+    let delay = Duration::from_millis(60);
+    let callee = json!([{"repeat": [3, {"load": "slow callee query {i}"}]}]);
+    let script = json!([
+        {"load": "slow caller query"},
+        {"do": [SCRIPT, {"the script": callee}]},
+    ]);
+    let mut c = HostConfig::default();
+    c.max_embed_time = Duration::from_millis(100);
+    let (result, texts) = run_script(&executor_with(&c), script.clone(), delay, false);
+    resource_limit(&result);
+    let slow: Vec<&String> = texts.iter().filter(|t| t.contains("slow")).collect();
+    assert_eq!(
+        slow,
+        ["slow caller query", "slow callee query 0"],
+        "{texts:?}"
     );
 
     // Control: with the default budget the same tree runs every call.
     let exec = executor_with(&HostConfig::default());
-    let (result, started) = do_tree(&exec, Duration::ZERO);
+    let (result, texts) = run_script(&exec, script, delay, false);
     let inv = result.unwrap();
-    assert_eq!(started, 4 + 20);
-    assert!(inv.stats.embed_time > Duration::ZERO, "{:?}", inv.stats);
+    assert_eq!(texts.iter().filter(|t| t.contains("slow")).count(), 4);
+    assert!(inv.stats.embed_time >= 4 * delay, "{:?}", inv.stats);
+}
+
+/// A2 (amended): an invocation whose last embedding passed the budget fails, though no call
+/// follows it. The `script` guest with an empty script makes one embedder call, the `load` of
+/// its script.
+#[test]
+fn an_over_budget_last_call_fails_the_invocation() {
+    let mut c = HostConfig::default();
+    c.max_embed_time = BUDGET;
+    let (result, texts) = run_script(&executor_with(&c), json!([]), SLOW, true);
+    resource_limit(&result);
+    // The entry payload's key call (the caller's), then the guest's load.
+    assert_eq!(texts, ["the script", "the script"]);
+
+    // Control: under the budget the same run succeeds.
+    let mut c = HostConfig::default();
+    c.max_embed_time = 4 * SLOW;
+    let (result, _) = run_script(&executor_with(&c), json!([]), SLOW, true);
+    result.unwrap();
+}
+
+/// The per-text cap counts UTF-8 bytes, not characters (the 2000-byte default rests on
+/// bytes).
+#[test]
+fn the_cap_counts_bytes_not_chars() {
+    let two_byte = "\u{e9}";
+    let (mut s, embedder, _) = state(&config());
+    let before = embedder.calls();
+    let over = two_byte.repeat(CAP / 2 + 1);
+    assert_eq!((over.len(), over.chars().count()), (CAP + 2, CAP / 2 + 1));
+    let refused = Host::load(&mut s, over.clone()).unwrap();
+    assert!(
+        matches!(&refused, Err(WitError::Limit(m)) if m.contains("max_embed_text_bytes")),
+        "{refused:?}"
+    );
+    assert_eq!(embedder.calls(), before);
+    Host::load(&mut s, two_byte.repeat(CAP / 2))
+        .unwrap()
+        .unwrap();
+
+    // The entry payload's keys likewise.
+    let exec = executor_with(&config());
+    let echo = module(&exec, "echo");
+    let mut ctx =
+        arc_core::Context::new(embedder.clone(), arc_core::ContextConfig::default()).unwrap();
+    let registry = Arc::new(exec.config().function_registry(embedder.clone()).unwrap());
+    let before = embedder.calls();
+    let payload = outputs(&[(over.as_str(), json!(1))]);
+    match exec.invoke(&mut ctx, &registry, &echo, &payload) {
+        Err(ExecError::EntryPayload { limit, size, .. }) => {
+            assert_eq!((limit, size), ("max_embed_text_bytes", CAP + 2));
+        }
+        other => panic!("expected EntryPayload, got {other:?}"),
+    }
+    assert_eq!(embedder.calls(), before);
 }
 
 // A4: validation and defaults.
@@ -383,7 +553,7 @@ fn embed_time_is_shared_by_the_do_tree() {
 fn embed_bounds_are_validated() {
     let d = HostConfig::default();
     assert_eq!(d.max_embed_text_bytes, 2000);
-    assert_eq!(d.max_embed_time, Duration::from_secs(60));
+    assert_eq!(d.max_embed_time, Duration::from_secs(30));
     // Unchanged by this slice (D60 e).
     assert_eq!(d.max_embed_calls, 4096);
     assert_eq!(d.max_embed_bytes, 16 * 1024 * 1024);

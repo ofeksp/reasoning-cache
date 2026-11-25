@@ -69,8 +69,10 @@ pub(super) struct CountingEmbedder {
     texts: Mutex<Vec<String>>,
     /// [`Self::WORK`], [`Self::FAIL`] (return an error) or [`Self::PANIC`].
     mode: AtomicU8,
-    /// Sleeps this long in every call (a slow embedder, D60 e).
+    /// Sleeps this long in every call (a slow embedder, D60 e), or only in calls with a text
+    /// containing `slow_marker` when that is set.
     delay: Mutex<Duration>,
+    slow_marker: Mutex<Option<String>>,
 }
 
 impl CountingEmbedder {
@@ -85,12 +87,18 @@ impl CountingEmbedder {
             texts: Mutex::default(),
             mode: AtomicU8::new(Self::WORK),
             delay: Mutex::default(),
+            slow_marker: Mutex::default(),
         })
     }
 
     /// Every later call sleeps `delay` first.
     pub(super) fn set_delay(&self, delay: Duration) {
         *self.delay.lock().unwrap() = delay;
+    }
+
+    /// From now on only calls with a text containing `marker` sleep.
+    pub(super) fn set_slow_marker(&self, marker: &str) {
+        *self.slow_marker.lock().unwrap() = Some(marker.to_owned());
     }
 
     pub(super) fn set(&self, mode: u8) {
@@ -113,7 +121,13 @@ impl Embedder for CountingEmbedder {
 
     fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        std::thread::sleep(*self.delay.lock().unwrap());
+        let slow = match self.slow_marker.lock().unwrap().as_deref() {
+            Some(marker) => texts.iter().any(|t| t.contains(marker)),
+            None => true,
+        };
+        if slow {
+            std::thread::sleep(*self.delay.lock().unwrap());
+        }
         self.texts
             .lock()
             .unwrap()

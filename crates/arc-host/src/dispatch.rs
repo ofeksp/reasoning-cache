@@ -65,9 +65,10 @@ pub(crate) struct Callee {
 /// call to resolve `description` plus one per payload key (`max_embed_calls`, and their text
 /// to `max_embed_bytes`), one `outputs` handle (`max_outputs_handles`), and the payload's
 /// JSON text against `max_stored_bytes` while the callee's frame lives, given back when it
-/// exits on every path (ok, `Err`, trap). The resolve and the batched key call each run within
-/// the shared `max_embed_time`; once it is spent the invocation aborts as
-/// `ExecError::ResourceLimit` (D60 e).
+/// exits on every path (ok, `Err`, trap). The resolve (none in an empty registry) and each
+/// chunk of at most 8 payload keys run within the shared `max_embed_time`, checked before and
+/// after each call; once it is spent the invocation aborts as `ExecError::ResourceLimit`
+/// (D60 e).
 fn call(
     mut store: StoreContextMut<'_, HostState>,
     description: &str,
@@ -143,9 +144,13 @@ pub(crate) fn prepare(
         return Ok(Err(e));
     }
     let registry = Arc::clone(&s.registry);
-    let resolved = s
-        .embedding(|_| registry.resolve(description))?
-        .map_err(|e| wasmtime::Error::new(HostFault(format!("do: {e}"))))?;
+    // An empty registry resolves nothing without embedding, so it needs no embedding time.
+    let resolved = if registry.is_empty() {
+        Ok(None)
+    } else {
+        s.embedding(|_| registry.resolve(description))?
+    }
+    .map_err(|e| wasmtime::Error::new(HostFault(format!("do: {e}"))))?;
     let Some(hit) = resolved else {
         return Ok(Err(WitError::NotFound(description.to_owned())));
     };
@@ -180,15 +185,12 @@ pub(crate) fn prepare(
 /// Pushes the callee's layer, pre-populated with the payload moved into it (§2.1; D11, D23),
 /// and its scope.
 ///
-/// The payload's keys are embedded in one batched call, within `max_embed_time` (D60 e); an
-/// empty payload embeds nothing and needs no embedding time.
+/// The payload's keys are embedded within `max_embed_time`, checked per chunk
+/// ([`HostState::enter_payload`], D60 e).
 pub(crate) fn enter(s: &mut HostState, callee: Callee) -> wasmtime::Result<Frame> {
-    let entered = if callee.payload.is_empty() {
-        s.ctx.enter(callee.payload)
-    } else {
-        s.embedding(|s| s.ctx.enter(callee.payload))?
-    };
-    let frame = entered.map_err(|e| wasmtime::Error::new(HostFault(format!("do: {e}"))))?;
+    let frame = s
+        .enter_payload(callee.payload)?
+        .map_err(|e| wasmtime::Error::new(HostFault(format!("do: {e}"))))?;
     s.push_scope(callee.description, callee.payload_bytes);
     Ok(frame)
 }
