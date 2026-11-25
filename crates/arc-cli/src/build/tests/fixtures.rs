@@ -1,6 +1,9 @@
 //! The committed replay fixtures of `arc build`'s one-function build (`tests/fixtures/build`),
-//! which `e2e_build_cli` replays through the binary. The ignored generator below writes them
-//! through the recorder; the writer is tested on a tiny synthetic set (no guest build).
+//! which `e2e_build_cli` replays through the binary. The ignored generator below writes the LLM
+//! fixtures through the recorder; the writer is tested on a tiny synthetic set (no guest build).
+//! Their `embeddings/` records (D63 e) are written by `arc build --embedder gemma
+//! --record-embeddings` with the real weights (`e2e_build_cli`'s ignored
+//! `b9_regenerate_with_real_weights`, which says how).
 
 use std::num::NonZeroU32;
 
@@ -21,6 +24,26 @@ const MACHINE_PREFIXES: [&str; 5] = ["/Users/", "/home/", "/private/", "/tmp/", 
 
 fn committed_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/build")
+}
+
+/// The committed LLM fixtures: every entry of [`committed_dir`] but the `embeddings/` records
+/// (any other directory fails here).
+fn committed_fixture_files() -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(committed_dir()).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() == embedder::EMBEDDINGS_DIR {
+            assert!(entry.file_type().unwrap().is_dir());
+            continue;
+        }
+        assert!(
+            entry.file_type().unwrap().is_file(),
+            "{}",
+            entry.path().display()
+        );
+        files.push(entry.path());
+    }
+    files
 }
 
 /// What a fixture must not contain: the workspace path, the temp dir, `HOME`, `CARGO_HOME` and
@@ -126,11 +149,26 @@ async fn write_fixtures(
     })
 }
 
-/// Regenerates the committed fixtures after a request change (a prompt, a role default, the
+/// Regenerates the committed LLM fixtures after a request change (a prompt, a role default, the
 /// guest source), which makes the `e2e_build_cli` replay tests fail with a replay miss:
 /// `cargo nextest run -p arc-cli --lib --run-ignored only -E 'test(=build::tests::fixtures::regenerate_the_committed_build_fixtures)'`.
 /// It runs the scripted one-function build of `tests/data/root.rs` as the binary does
-/// (`execute`, so `build_env`), then records its requests and the scripted replies.
+/// (`execute`, so `build_env`, here with a test embedder: no committed request depends on the
+/// vectors, the reuse list being empty), then records its requests and the scripted replies.
+/// It replaces the whole directory, so the `embeddings/` records must then be regenerated too
+/// (M5/05 B9): with the real weights, record into an empty directory and copy it in:
+///
+/// ```text
+/// cargo build --release -p arc-cli
+/// ARC_GEMMA_DIR=<repo>/models/embeddinggemma-300m target/release/arc build \
+///   --query Q --transcript T --golden G --store <fresh dir> \
+///   --replay crates/arc-cli/tests/fixtures/build --embedder gemma \
+///   --record-embeddings <empty dir>
+/// ```
+///
+/// with Q, T, G holding `e2e_build_cli`'s `QUERY`, `TRANSCRIPT` and `GOLDEN`; then replace
+/// `tests/fixtures/build/embeddings` with `<empty dir>`. `b9_regenerate_with_real_weights` runs
+/// exactly this and compares the result with the committed records.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "regenerates committed fixtures: run by hand after a request change (see its doc)"]
 async fn regenerate_the_committed_build_fixtures() {
@@ -189,8 +227,7 @@ fn names(dir: &Path) -> Vec<String> {
 #[test]
 fn committed_fixtures_are_structured() {
     let mut seen = std::collections::BTreeMap::<&str, usize>::new();
-    for entry in std::fs::read_dir(committed_dir()).unwrap() {
-        let path = entry.unwrap().path();
+    for path in committed_fixture_files() {
         let fixture: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let request = &fixture["request"];
@@ -361,8 +398,8 @@ fn every_machine_value_is_listed() {
 #[test]
 fn the_committed_source_reply_is_root_rs() {
     let mut sources = Vec::new();
-    for entry in std::fs::read_dir(committed_dir()).unwrap() {
-        let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+    for path in committed_fixture_files() {
+        let text = std::fs::read_to_string(path).unwrap();
         let fixture: Value = serde_json::from_str(&text).unwrap();
         for response in fixture["responses"].as_array().unwrap() {
             let body: Value = serde_json::from_str(response["body"].as_str().unwrap()).unwrap();
@@ -393,4 +430,46 @@ async fn spec_prefixes_and_keys_are_refused() {
         .await
         .expect_err(&keyed);
     assert!(e.contains("holds the machine-specific value"), "{e}");
+}
+
+/// B1 (D63 e): the committed `embeddings/` records belong to one profile, the pinned 768-d
+/// one (its marker), and hold only records, each within the record cap; the texts every
+/// replayed build embeds (registration of the root and its entry points) replay from them.
+#[test]
+fn committed_embeddings_are_one_profile() {
+    use arc_embed::{
+        EmbeddingProfile, PROFILE_MARKER, RECORD_MAX_BYTES, RecordedEmbedder, record_file_name,
+    };
+    let dir = committed_dir().join(embedder::EMBEDDINGS_DIR);
+    let profile = EmbeddingProfile::pinned_gemma(EMBEDDING_DIM).unwrap();
+    let marker = std::fs::read_to_string(dir.join(PROFILE_MARKER)).unwrap();
+    assert_eq!(marker, format!("{}\n", profile.id()));
+    let mut records = Vec::new();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        if name == PROFILE_MARKER {
+            continue;
+        }
+        let stem = name
+            .strip_suffix(".json")
+            .unwrap_or_else(|| panic!("{name}"));
+        assert!(
+            stem.len() == 64
+                && stem
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "{name}"
+        );
+        let meta = entry.metadata().unwrap();
+        assert!(meta.is_file() && meta.len() <= RECORD_MAX_BYTES, "{name}");
+        records.push(name);
+    }
+    for text in [ROOT, TEMPLATE, QUERY] {
+        assert!(records.contains(&record_file_name(text)), "{text}");
+    }
+    let replay = RecordedEmbedder::open(&dir, &profile).unwrap();
+    let vectors = replay.embed(&[ROOT, TEMPLATE, QUERY]).unwrap();
+    assert_eq!(vectors.len(), 3);
+    assert!(vectors.iter().all(|v| v.dim() == EMBEDDING_DIM));
 }

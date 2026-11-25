@@ -2,8 +2,10 @@
 //! `XDG_STATE_HOME` and `XDG_DATA_HOME` (so the store key, the default store and the ledger never
 //! touch the user's state dir), the real `CARGO_HOME` and `RUSTUP_HOME` (guest builds copy the
 //! registry and resolve the pinned toolchain from them), `PATH`, and nothing else: no `ARC_LIVE`,
-//! `ANTHROPIC_API_KEY`, `ARC_BUDGET_USD` or model overrides. No test calls the network: the only
-//! successful build is replayed from the committed fixtures (`committed_fixtures`).
+//! `ANTHROPIC_API_KEY`, `ARC_BUDGET_USD`, `ARC_GEMMA_DIR` or model overrides; the working
+//! directory is the sandbox's, so no `models/` weights are found either. No test calls the
+//! network: the only successful build is replayed from the committed fixtures
+//! (`committed_fixtures`), with their recorded embeddings (D63 e).
 //! Test binaries named `e2e*` run in `scripts/gate full` (see docs/ORCHESTRATION.md).
 
 // A test binary: its helpers may unwrap and panic.
@@ -19,7 +21,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_build::{CacheStore, LOCK_FILE, LoadEnv, StoreKey};
-use arc_embed::{EMBEDDING_DIM, Embedder, FakeEmbedder};
+use arc_embed::{
+    EMBEDDING_DIM, Embedder, EmbeddingProfile, PROFILE_MARKER, RecordedEmbedder, record_file_name,
+};
 use arc_host::{Executor, HostConfig, SourceGate};
 use sha2::{Digest as _, Sha256};
 
@@ -32,6 +36,9 @@ const TEMPLATE: &str = "Maya picks {{1}} apples in the morning and {{2}} times a
 const TRANSCRIPT: &str = "In the afternoon she picks 24 * 0.5 = 12 apples. In total she picks \
                           24 + 12 = 36 apples. The answer is 36.";
 const GOLDEN: &str = "36";
+/// The root's output description: only the guest's `store` import embeds it (no registration,
+/// no entry point), so its record is reached only through a dispatched function (B5 i).
+const TOTAL: &str = "total apples picked";
 const TIMEOUT: Duration = Duration::from_secs(150);
 /// The live build's host-build opt-in (M4/16 B, D58 b), removed by M5/02 (D60).
 const HOST_OPT_IN: &str = "ARC_ALLOW_HOST_BUILD";
@@ -79,11 +86,48 @@ impl Sandbox {
         self.files.path().join(name)
     }
 
-    /// An empty `0700` directory under the files dir (a replay dir without fixtures, a store).
+    /// An empty `0700` directory under the files dir (a store, an empty weights directory).
     fn dir(&self, name: &str) -> PathBuf {
         let dir = self.file(name);
         std::fs::create_dir(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    /// A replay directory without LLM fixtures and with an empty `embeddings/` (so the recorded
+    /// embedder opens and the build goes on to its first replay miss).
+    fn replay_dir(&self) -> PathBuf {
+        let dir = self.dir("replay");
+        std::fs::create_dir(dir.join("embeddings")).unwrap();
+        dir
+    }
+
+    /// A copy of the committed fixtures (LLM fixtures and `embeddings/`) without the records of
+    /// `drop` (B5) and, with `empty_embeddings`, with no records at all (B6).
+    fn fixtures_without(&self, drop: &[&str], empty_embeddings: bool) -> PathBuf {
+        let dir = self.dir("fixtures-copy");
+        let embeddings = dir.join("embeddings");
+        std::fs::create_dir(&embeddings).unwrap();
+        let committed = committed_fixtures();
+        for entry in std::fs::read_dir(&committed).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                std::fs::copy(entry.path(), dir.join(entry.file_name())).unwrap();
+            }
+        }
+        if !empty_embeddings {
+            let dropped: Vec<String> = drop.iter().map(|t| record_file_name(t)).collect();
+            for entry in std::fs::read_dir(committed.join("embeddings")).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().into_string().unwrap();
+                if !dropped.contains(&name) {
+                    std::fs::copy(entry.path(), embeddings.join(&name)).unwrap();
+                }
+            }
+            for name in &dropped {
+                assert!(committed.join("embeddings").join(name).is_file(), "{name}");
+            }
+        }
         dir
     }
 
@@ -99,6 +143,7 @@ impl Sandbox {
     fn arc(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_arc"));
         cmd.env_clear()
+            .current_dir(self.files.path())
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", self.home.path())
             .env("XDG_STATE_HOME", self.home.path().join("state"))
@@ -213,7 +258,10 @@ fn c1_a_replayed_build_prints_its_outcome_and_the_store_loads() {
     let output = run(build_command(&sandbox, &fixtures, &store).env(HOST_OPT_IN, "yes"));
     let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
     assert!(output.status.success(), "{stderr}");
-    assert!(stderr.contains(arc_cli::EMBEDDER_NOTICE), "{stderr}");
+    assert!(
+        stderr.contains("embedder: recorded vectors from"),
+        "{stderr}"
+    );
     assert!(!stderr.contains(HOST_OPT_IN), "{stderr}");
     let store_line = format!("store: {}", store.display());
     for line in [
@@ -238,7 +286,7 @@ fn c1_a_replayed_build_prints_its_outcome_and_the_store_loads() {
         executor: Arc::new(Executor::new(&HostConfig::default()).unwrap()),
         gate: Arc::new(SourceGate::default()),
         config: Arc::new(arc_build::BuilderConfig::default()),
-        embedder: Arc::new(FakeEmbedder::new(EMBEDDING_DIM).unwrap()) as Arc<dyn Embedder>,
+        embedder: recorded_embedder(&fixtures),
         entry_min_score: 0.5,
     };
     let loaded = CacheStore::new(&store, StoreKey::at(&key_path).unwrap())
@@ -286,6 +334,13 @@ fn c1_a_stdout_error_after_the_save_keeps_the_cache() {
     drop((filler, reader));
 }
 
+/// The committed records under the pinned 768-d profile (D63 e), as a replayed build's loader
+/// uses them.
+fn recorded_embedder(fixtures: &Path) -> Arc<dyn Embedder> {
+    let profile = EmbeddingProfile::pinned_gemma(EMBEDDING_DIM).unwrap();
+    Arc::new(RecordedEmbedder::open(fixtures.join("embeddings"), &profile).unwrap())
+}
+
 /// `arc build` on the sandbox's files, replayed from `fixtures`, into `store`.
 fn build_command(sandbox: &Sandbox, fixtures: &Path, store: &Path) -> Command {
     let mut cmd = sandbox.arc();
@@ -310,47 +365,35 @@ fn live(cmd: &mut Command) -> &mut Command {
         .env("ARC_HTTP_TIMEOUT_SECS", "tripwire")
 }
 
-/// M5/02 A3: `ARC_ALLOW_HOST_BUILD`, set to any value, stops a live build: it was removed and
-/// live builds run in the container. Nothing is created and it is not the live gate's refusal.
+/// B4 (D63 g; was M5/02 A3, A4 through the binary): a live build without weights stops at the
+/// embedder step, before the container checks: neither the removed `ARC_ALLOW_HOST_BUILD` nor
+/// an unusable `ARC_CONTAINER_RUNTIME` is reached, no client is built (not the live gate's
+/// refusal, not the client's tripwire) and nothing is created. Those guards are reached through
+/// an injected embedder that loads in `build::tests::guards` (A3, A4).
 #[test]
-fn a3_the_removed_host_opt_in_stops_a_live_build() {
+fn b4_live_without_weights_stops_before_probe() {
     let sandbox = Sandbox::new();
-    for value in ["1", "0", "true"] {
-        let output = run(live(&mut sandbox.build_command(&[])).env(HOST_OPT_IN, value));
-        assert_eq!(output.status.code(), Some(1));
-        assert_fails_with(
-            &output,
-            &[
-                "ARC_ALLOW_HOST_BUILD was removed in M5/02",
-                "container build environment",
-                "scripts/container-image",
-            ],
-        );
+    let cases: [(&str, &str); 4] = [
+        (HOST_OPT_IN, "1"),
+        ("ARC_CONTAINER_RUNTIME", "docker"),
+        ("ARC_CONTAINER_RUNTIME", "/bin/sh"),
+        ("ARC_TEST_UNUSED", "x"),
+    ];
+    for (name, value) in cases {
+        let output = run(live(&mut sandbox.build_command(&[])).env(name, value));
+        assert_eq!(output.status.code(), Some(1), "{name}");
+        assert_fails_with(&output, &["--embedder gemma", "nothing was sent"]);
         let stderr = text(&output.stderr);
-        assert!(!stderr.contains("live runs need"), "{stderr}");
-        assert!(!stderr.contains("ARC_HTTP_TIMEOUT_SECS"), "{stderr}");
-        sandbox.assert_home_empty();
-    }
-}
-
-/// M5/02 A4, A5: a live build whose container runtime cannot be used (here a relative
-/// `ARC_CONTAINER_RUNTIME`, and one that is not docker or podman) is refused before the client,
-/// naming the variable; nothing is created or sent.
-#[test]
-fn a4_a_live_build_without_a_usable_runtime_is_refused_first() {
-    let sandbox = Sandbox::new();
-    for (value, needle) in [
-        ("docker", "ARC_CONTAINER_RUNTIME must be an absolute path"),
-        ("", "ARC_CONTAINER_RUNTIME must be an absolute path"),
-        ("/bin/sh", "not docker or podman"),
-    ] {
-        let output = run(live(&mut sandbox.build_command(&[])).env("ARC_CONTAINER_RUNTIME", value));
-        assert_eq!(output.status.code(), Some(1));
-        assert_fails_with(
-            &output,
-            &["container build environment, which is not ready", needle],
-        );
-        assert!(!text(&output.stderr).contains("live runs need"));
+        for later in [
+            "ARC_ALLOW_HOST_BUILD was removed",
+            "container build environment",
+            "ARC_CONTAINER_RUNTIME",
+            "live runs need",
+            "ARC_HTTP_TIMEOUT_SECS",
+            "building into",
+        ] {
+            assert!(!stderr.contains(later), "{later}: {stderr}");
+        }
         sandbox.assert_home_empty();
     }
 }
@@ -386,7 +429,7 @@ fn container_context_writes_the_labelled_context() {
 #[test]
 fn a_store_holding_the_signing_key_is_refused_before_the_build() {
     let sandbox = Sandbox::new();
-    let replay = sandbox.dir("replay");
+    let replay = sandbox.replay_dir();
     for store in [
         sandbox.state_base().join("reasoning-cache"),
         sandbox.state_base(),
@@ -419,7 +462,7 @@ fn a_store_holding_the_signing_key_is_refused_before_the_build() {
 #[test]
 fn c3_bad_inputs_and_arguments_are_refused_first() {
     let sandbox = Sandbox::new();
-    let replay = sandbox.dir("replay");
+    let replay = sandbox.replay_dir();
     let dir = sandbox.dir("a-directory");
     let fifo = sandbox.file("fifo");
     assert!(
@@ -512,7 +555,7 @@ fn c4_a_replay_miss_is_reported_and_a_query_at_its_cap_is_read() {
     let sandbox = Sandbox::new();
     let cap = arc_build::BuilderConfig::default().max_query_bytes;
     std::fs::write(sandbox.file("query"), "a".repeat(cap)).unwrap();
-    let replay = sandbox.dir("replay");
+    let replay = sandbox.replay_dir();
     let store = sandbox.file("store");
     let output = sandbox.build(&[
         os("--replay"),
@@ -531,7 +574,7 @@ fn c4_a_replay_miss_is_reported_and_a_query_at_its_cap_is_read() {
 #[test]
 fn c5_an_existing_store_is_refused_and_left_unchanged() {
     let sandbox = Sandbox::new();
-    let replay = sandbox.dir("replay");
+    let replay = sandbox.replay_dir();
     let store = sandbox.dir("store");
     std::fs::write(store.join("manifest.json"), "{\"not\": \"touched\"}").unwrap();
     std::fs::write(store.join(format!("{}.wasm", "a".repeat(64))), b"\0asm").unwrap();
@@ -576,7 +619,7 @@ fn building_into(output: &Output) -> PathBuf {
 #[test]
 fn c6_the_default_store_depends_only_on_the_query() {
     let sandbox = Sandbox::new();
-    let replay = sandbox.dir("replay");
+    let replay = sandbox.replay_dir();
     let expected = |query: &str| {
         let digest = hex::encode(Sha256::digest(query.as_bytes()));
         sandbox
@@ -605,7 +648,7 @@ fn c6_the_default_store_depends_only_on_the_query() {
 #[test]
 fn e1_control_characters_in_printed_paths_are_escaped() {
     let sandbox = Sandbox::new();
-    let replay = sandbox.dir("replay");
+    let replay = sandbox.replay_dir();
     let evil = "s\u{1b}[31m\u{7f}\u{85}\u{2028}\u{202e}t";
     let escaped = "s\\u{1b}[31m\\u{7f}\\u{85}\\u{2028}\\u{202e}t";
     let raw = |output: &Output| {
@@ -649,17 +692,26 @@ fn e1_control_characters_in_printed_paths_are_escaped() {
     assert!(!raw(&output), "{:?}", text(&output.stderr));
 }
 
-/// D53 e: `arc build --help` says the embedder is a fake and the loader re-embeds.
+/// B8 (D63; D53 e superseded): `arc build --help` describes the embedder flags, the weights and
+/// the uncalibrated thresholds; no fake embedder is mentioned.
 #[test]
-fn build_help_explains_the_fake_embedder() {
+fn b8_help() {
     let sandbox = Sandbox::new();
     let output = run(sandbox.arc().args(["build", "--help"]));
     assert!(output.status.success());
     let stdout = text(&output.stdout);
-    assert!(
-        stdout.contains("fake embedder") && stdout.contains("re-embeds"),
-        "{stdout}"
-    );
+    assert!(!stdout.contains("fake embedder"), "{stdout}");
+    for needle in [
+        "--embedder SOURCE",
+        "--embedding-dim N",
+        "--record-embeddings DIR",
+        "ARC_GEMMA_DIR",
+        "scripts/fetch-model.sh",
+        "not yet calibrated",
+        "re-embeds",
+    ] {
+        assert!(stdout.contains(needle), "{needle}: {stdout}");
+    }
     assert!(stdout.contains("ARC_LIVE=1"), "{stdout}");
     // M5/02 A3, E2: the removed opt-in is gone; the setup of a live build is named.
     assert!(!stdout.contains("ARC_ALLOW_HOST_BUILD"), "{stdout}");
@@ -684,6 +736,8 @@ fn help_prints_the_usage() {
         let stdout = text(&output.stdout);
         assert!(stdout.starts_with("usage:\n"), "{stdout}");
         assert!(stdout.contains("arc build --query FILE"), "{stdout}");
+        assert!(stdout.contains("--embedder gemma|recorded"), "{stdout}");
+        assert!(stdout.contains("ARC_GEMMA_DIR"), "{stdout}");
         // M5/02 A3: what a live build needs instead of the removed opt-in.
         assert!(!stdout.contains("ARC_ALLOW_HOST_BUILD"), "{stdout}");
         assert!(
@@ -699,7 +753,7 @@ fn help_prints_the_usage() {
 #[test]
 fn a_flag_taken_as_a_value_is_a_usage_error() {
     let sandbox = Sandbox::new();
-    let replay = sandbox.dir("replay");
+    let replay = sandbox.replay_dir();
     let output = sandbox.build(&[os("--store"), os("--replay"), replay.as_os_str()]);
     assert_eq!(output.status.code(), Some(2));
     assert_fails_with(&output, &["--store: the value --replay looks like a flag"]);
@@ -742,7 +796,7 @@ fn a_bad_input_on_the_live_path_is_reported_before_the_live_gate() {
 #[test]
 fn a_store_path_with_a_control_character_is_refused_first() {
     let sandbox = Sandbox::new();
-    let replay = sandbox.dir("replay");
+    let replay = sandbox.replay_dir();
     let store = sandbox.file("s\u{1f}t");
     let output = sandbox.build(&[
         os("--replay"),
@@ -767,7 +821,7 @@ fn a_store_path_with_a_control_character_is_refused_first() {
 #[test]
 fn an_unusable_toolchain_is_refused_before_any_model_call() {
     let sandbox = Sandbox::new();
-    let replay = sandbox.dir("replay");
+    let replay = sandbox.replay_dir();
     let empty = sandbox.dir("empty-rustup");
     let mut cmd = sandbox.arc();
     cmd.env("RUSTUP_HOME", &empty).arg("build");
@@ -790,7 +844,7 @@ fn an_unusable_toolchain_is_refused_before_any_model_call() {
 fn a_non_utf8_environment_variable_is_refused_by_name() {
     use std::os::unix::ffi::OsStringExt as _;
     let sandbox = Sandbox::new();
-    let replay = sandbox.dir("replay");
+    let replay = sandbox.replay_dir();
     for extra in [&[][..], &[os("--replay"), replay.as_os_str()][..]] {
         let mut cmd = sandbox.arc();
         cmd.env(
@@ -818,7 +872,7 @@ fn a_non_utf8_environment_variable_is_refused_by_name() {
 #[test]
 fn a_shared_store_directory_says_how_to_proceed() {
     let sandbox = Sandbox::new();
-    let replay = sandbox.dir("replay");
+    let replay = sandbox.replay_dir();
     let store = sandbox.dir("store");
     std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o777)).unwrap();
     let output = sandbox.build(&[
@@ -1119,4 +1173,447 @@ fn c1_the_first_signal_stops_the_build_and_exits_130() {
     );
     assert!(!store.join("manifest.json").exists());
     assert!(!arc.stdout().contains("cache built"), "{}", arc.stdout());
+}
+
+// ---- M5/05 PR b: the embedder (D63) ---------------------------------------------------------
+
+/// Whether this `arc` has the real embedder (D63 h): the `gemma` feature, not on aarch64 Linux.
+const HAS_GEMMA: bool = cfg!(all(
+    feature = "gemma",
+    not(all(target_arch = "aarch64", target_os = "linux"))
+));
+
+/// The id of the pinned profile of `dim` (D63 d).
+fn profile_id(dim: usize) -> String {
+    EmbeddingProfile::pinned_gemma(dim)
+        .unwrap()
+        .id()
+        .to_string()
+}
+
+/// B1: with no `--embedder` and no weights anywhere (no `ARC_GEMMA_DIR`, no `models/` in the
+/// working directory), a replayed build of the committed fixtures uses their recorded vectors:
+/// the same outcome lines as before, the `recorded` line with the short profile id, and the
+/// saved store loads with the recorded embedder. Runs in the no-default-features gate step too
+/// (B7).
+#[test]
+fn b1_replay_uses_recorded_vectors_without_weights() {
+    let sandbox = Sandbox::new();
+    let fixtures = committed_fixtures();
+    let store = sandbox.file("store");
+    assert!(!sandbox.files.path().join("models").exists());
+    let output = run(&mut build_command(&sandbox, &fixtures, &store));
+    let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+    assert!(output.status.success(), "{stderr}");
+    let line = format!(
+        "embedder: recorded vectors from {} (profile {}, dim 768)",
+        fixtures.join("embeddings").display(),
+        &profile_id(768)[..12]
+    );
+    assert!(
+        stderr.lines().any(|l| l == line),
+        "{line:?} not in: {stderr}"
+    );
+    for line in [
+        format!("entry key: {TEMPLATE}"),
+        format!("entry key: {QUERY}"),
+        format!("function: {ROOT}"),
+        "attempts: 1".to_owned(),
+        "spent: $0.014000 (bundled prices)".to_owned(),
+    ] {
+        assert!(
+            stdout.lines().any(|l| l == line),
+            "{line:?} not in: {stdout}"
+        );
+    }
+    let key_path = sandbox.state_base().join("reasoning-cache/store.key");
+    let load_env = LoadEnv {
+        executor: Arc::new(Executor::new(&HostConfig::default()).unwrap()),
+        gate: Arc::new(SourceGate::default()),
+        config: Arc::new(arc_build::BuilderConfig::default()),
+        embedder: recorded_embedder(&fixtures),
+        entry_min_score: 0.5,
+    };
+    let loaded = CacheStore::new(&store, StoreKey::at(&key_path).unwrap())
+        .load(&load_env)
+        .unwrap_or_else(|e| panic!("load failed: {e}"));
+    assert!(loaded.library.registry().get_exact(ROOT).is_some());
+}
+
+/// The non-test sources of arc-cli: every `.rs` under `src/` but the test modules
+/// (`tests.rs`, `tests/`), each cut at its first `#[cfg(test)]`.
+fn non_test_sources() -> Vec<(PathBuf, String)> {
+    let mut found = Vec::new();
+    let mut stack = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            if path.is_dir() {
+                if name != "tests" {
+                    stack.push(path);
+                }
+            } else if Path::new(&name).extension().is_some_and(|e| e == "rs") && name != "tests.rs"
+            {
+                let source = std::fs::read_to_string(&path).unwrap();
+                let code = source.split("#[cfg(test)]").next().unwrap().to_owned();
+                found.push((path, code));
+            }
+        }
+    }
+    found
+}
+
+/// B2: bad embedder flags are usage errors (exit 2) before any input is read (the input files
+/// here do not exist, which would be exit 1); a live build with no `--embedder` selects
+/// `gemma`; no non-test arc-cli code names `FakeEmbedder`.
+#[test]
+fn b2_embedder_usage_errors_and_live_default() {
+    let sandbox = Sandbox::new();
+    let replay = sandbox.replay_dir();
+    let r = replay.to_str().unwrap();
+    let cases: [(&[&str], &str); 7] = [
+        (&["--embedder", "recorded"], "needs --replay DIR"),
+        (
+            &["--replay", r, "--record-embeddings", "d"],
+            "--record-embeddings records what the real model computes",
+        ),
+        (
+            &[
+                "--replay",
+                r,
+                "--embedder",
+                "recorded",
+                "--record-embeddings",
+                "d",
+            ],
+            "needs --embedder gemma",
+        ),
+        (&["--embedder", "fake"], "--embedder: unknown source fake"),
+        (
+            &["--embedding-dim", "384"],
+            "--embedding-dim: 384 is not one of",
+        ),
+        (
+            &["--embedder", "gemma", "--embedder", "gemma"],
+            "--embedder given more than once",
+        ),
+        (
+            &["--embedding-dim", "768", "--embedding-dim", "768"],
+            "--embedding-dim given more than once",
+        ),
+    ];
+    for (extra, needle) in cases {
+        let mut cmd = sandbox.arc();
+        cmd.args(["build", "--query", "absent-q", "--transcript", "absent-t"])
+            .args(["--golden", "absent-g"])
+            .args(extra);
+        let output = run(&mut cmd);
+        assert_eq!(output.status.code(), Some(2), "{extra:?}");
+        assert_fails_with(&output, &[needle, "usage:"]);
+        assert!(!text(&output.stderr).contains("cannot open"), "{extra:?}");
+    }
+    sandbox.assert_home_empty();
+
+    // The live default is `gemma`: without weights it is the gemma setup that refuses.
+    let output = run(live(&mut sandbox.build_command(&[])));
+    assert_eq!(output.status.code(), Some(1));
+    assert_fails_with(&output, &["--embedder gemma"]);
+    sandbox.assert_home_empty();
+
+    let sources = non_test_sources();
+    assert!(sources.iter().any(|(p, _)| p.ends_with("embedder.rs")));
+    for (path, code) in sources {
+        assert!(!code.contains("FakeEmbedder"), "{}", path.display());
+    }
+}
+
+/// B3: `--embedder gemma` with missing, empty or tampered weights, live and replayed: exit 1,
+/// naming the shown directory, `ARC_GEMMA_DIR` and `scripts/fetch-model.sh` (a tampered file:
+/// the failed pin); nothing sent (no ledger, no client), no store, no key file. An empty
+/// `ARC_GEMMA_DIR` is refused. No weights are needed.
+#[cfg(all(
+    feature = "gemma",
+    not(all(target_arch = "aarch64", target_os = "linux"))
+))]
+#[test]
+fn b3_missing_weights_send_nothing() {
+    let sandbox = Sandbox::new();
+    let fixtures = committed_fixtures();
+    let cwd = sandbox.files.path().canonicalize().unwrap();
+    let empty = sandbox.dir("empty-weights");
+    let tampered = sandbox.dir("tampered-weights");
+    for name in arc_embed::MODEL_FILES {
+        std::fs::write(tampered.join(name), b"not the pinned bytes").unwrap();
+    }
+    let store = sandbox.file("store");
+    let replayed: [&OsStr; 6] = [
+        os("--replay"),
+        fixtures.as_os_str(),
+        os("--embedder"),
+        os("gemma"),
+        os("--store"),
+        store.as_os_str(),
+    ];
+    // (ARC_GEMMA_DIR, the directory as shown, extra needles)
+    let absent = sandbox.file("absent");
+    let cases: Vec<(Option<&Path>, PathBuf, Vec<String>)> = vec![
+        (None, cwd.join("models/embeddinggemma-300m"), vec![]),
+        (
+            Some(Path::new("relative/w")),
+            cwd.join("relative/w"),
+            vec![],
+        ),
+        (Some(&absent), absent.clone(), vec![]),
+        (Some(&empty), empty.clone(), vec![]),
+        (
+            Some(&tampered),
+            tampered.clone(),
+            vec![
+                format!("model file {:?}", arc_embed::MODEL_FILES[0]),
+                "checksum mismatch".to_owned(),
+            ],
+        ),
+    ];
+    for (var, shown, extra) in cases {
+        for is_live in [true, false] {
+            let mut cmd = if is_live {
+                let mut cmd = sandbox.build_command(&[]);
+                live(&mut cmd);
+                cmd
+            } else {
+                sandbox.build_command(&replayed)
+            };
+            if let Some(dir) = var {
+                cmd.env("ARC_GEMMA_DIR", dir);
+            }
+            let output = run(&mut cmd);
+            assert_eq!(output.status.code(), Some(1), "{var:?} live={is_live}");
+            let shown = format!("weights in {} cannot be used", shown.display());
+            let mut needles = vec![
+                shown.as_str(),
+                "ARC_GEMMA_DIR",
+                "scripts/fetch-model.sh",
+                "nothing was sent",
+            ];
+            needles.extend(extra.iter().map(String::as_str));
+            assert_fails_with(&output, &needles);
+            let stderr = text(&output.stderr);
+            assert!(!stderr.contains("building into"), "{stderr}");
+            assert!(!stderr.contains("live runs need"), "{stderr}");
+            assert!(!store.exists());
+            sandbox.assert_home_empty();
+        }
+    }
+    for is_live in [true, false] {
+        let mut cmd = if is_live {
+            let mut cmd = sandbox.build_command(&[]);
+            live(&mut cmd);
+            cmd
+        } else {
+            sandbox.build_command(&replayed)
+        };
+        let output = run(cmd.env("ARC_GEMMA_DIR", ""));
+        assert_eq!(output.status.code(), Some(1));
+        assert_fails_with(&output, &["ARC_GEMMA_DIR is set but empty"]);
+        sandbox.assert_home_empty();
+    }
+}
+
+/// A replayed build of `fixtures` that must fail closed on an embedding miss: exit 1 naming
+/// the missing record of `text` (its key and byte length, never the text), no cache saved, and
+/// not turned into B feedback (B would be asked again, which the replay would miss) nor a
+/// `NotFound` the guest handles (the build would go on and save).
+#[track_caller]
+fn assert_fails_closed_on_the_miss_of(sandbox: &Sandbox, fixtures: &Path, text_missed: &str) {
+    let store = sandbox.file("store");
+    let output = run(&mut build_command(sandbox, fixtures, &store));
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    let key = record_file_name(text_missed);
+    let key = key.strip_suffix(".json").unwrap();
+    let missed = format!(
+        "no recorded embedding with key {key} (for a text of {} bytes)",
+        text_missed.len()
+    );
+    assert!(stderr.contains(&missed), "{missed:?} not in: {stderr}");
+    assert!(!stderr.contains(text_missed), "the text leaked: {stderr}");
+    assert!(!stderr.contains("no recorded response"), "{stderr}");
+    assert!(!text(&output.stdout).contains("cache built"));
+    assert!(!store.join("manifest.json").exists());
+}
+
+/// B5 (i): the one missing record is of a text only a dispatched function embeds (the root's
+/// output description, through its `store` import), every registration record present: the
+/// build fails closed. So the guest path embeds with the selected (recorded) embedder: a fake
+/// would never miss.
+#[test]
+fn b5_guest_only_recorded_miss_fails_closed() {
+    let sandbox = Sandbox::new();
+    let fixtures = sandbox.fixtures_without(&[TOTAL], false);
+    for text in [ROOT, TEMPLATE, QUERY] {
+        assert!(
+            fixtures
+                .join("embeddings")
+                .join(record_file_name(text))
+                .is_file()
+        );
+    }
+    assert_fails_closed_on_the_miss_of(&sandbox, &fixtures, TOTAL);
+}
+
+/// B5 (ii): the one missing record is a registration text (the root's description): the build
+/// fails closed too.
+#[test]
+fn b5_registration_miss_fails_closed() {
+    let sandbox = Sandbox::new();
+    let fixtures = sandbox.fixtures_without(&[ROOT], false);
+    assert_fails_closed_on_the_miss_of(&sandbox, &fixtures, ROOT);
+}
+
+/// B6: `--embedding-dim 256` against the committed 768-d records is refused naming both
+/// profile ids, before anything is built; that is not the miss an empty embeddings directory
+/// gives (which names the key and no profile).
+#[test]
+fn b6_dimension_mismatch_names_both_profiles() {
+    let sandbox = Sandbox::new();
+    let fixtures = committed_fixtures();
+    let store = sandbox.file("store");
+    let output = run(build_command(&sandbox, &fixtures, &store).args(["--embedding-dim", "256"]));
+    assert_eq!(output.status.code(), Some(1));
+    let marker = fixtures.join("embeddings").join(PROFILE_MARKER);
+    let mismatch = format!(
+        "{} is of embedding profile {}, this embedder's is {}",
+        marker.display(),
+        profile_id(768),
+        profile_id(256)
+    );
+    assert_fails_with(&output, &[&mismatch]);
+    let stderr = text(&output.stderr);
+    assert!(!stderr.contains("no recorded embedding"), "{stderr}");
+    assert!(!stderr.contains("building into"), "{stderr}");
+    sandbox.assert_home_empty();
+
+    let empty = sandbox.fixtures_without(&[], true);
+    let output = run(&mut build_command(&sandbox, &empty, &store));
+    assert_eq!(output.status.code(), Some(1));
+    assert_fails_with(&output, &["no recorded embedding with key"]);
+    assert!(!text(&output.stderr).contains("is of embedding profile"));
+}
+
+/// B7: an `arc` without the real embedder (`--no-default-features`; on aarch64 Linux always)
+/// refuses `--embedder gemma`, naming the feature, with nothing created; B1 still passes there
+/// (`scripts/gate full` runs both in its no-default-features step).
+#[cfg(not(all(
+    feature = "gemma",
+    not(all(target_arch = "aarch64", target_os = "linux"))
+)))]
+#[test]
+fn b7_without_gemma_the_real_embedder_is_refused() {
+    let sandbox = Sandbox::new();
+    let fixtures = committed_fixtures();
+    let store = sandbox.file("store");
+    for extra in [&[][..], &[os("--replay"), fixtures.as_os_str()][..]] {
+        let mut cmd = sandbox.build_command(extra);
+        if extra.is_empty() {
+            live(&mut cmd);
+        }
+        let output = run(cmd.args([
+            os("--embedder"),
+            os("gemma"),
+            os("--store"),
+            store.as_os_str(),
+        ]));
+        assert_eq!(output.status.code(), Some(1));
+        assert_fails_with(
+            &output,
+            &["this arc has no real embedder", "`gemma` feature"],
+        );
+        sandbox.assert_home_empty();
+    }
+}
+
+/// The vector of a record file (D63 e: the hex of its little-endian f32 bytes).
+fn record_vector(path: &Path) -> Vec<f32> {
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let bytes = hex::decode(record["vector"].as_str().unwrap()).unwrap();
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect()
+}
+
+/// B9: regenerates the committed records with the real weights and compares them with the
+/// committed ones (same files, same marker, cosine at least 0.9999 each; bit equality is not
+/// required across machines). This is the way to regenerate them: run
+/// `cargo test --release -p arc-cli --test e2e_build_cli -- --ignored --nocapture b9_`
+/// with `ARC_GEMMA_DIR` (default: `<repo>/models/embeddinggemma-300m`), then copy the printed
+/// records directory over `tests/fixtures/build/embeddings` (the command it runs is the
+/// complete offline build of the spec: all three inputs, a fresh store, `--replay <committed
+/// fixtures> --embedder gemma --record-embeddings <empty dir>`). Without weights it says so
+/// and does nothing. No API call: the LLM side is replayed.
+#[test]
+#[ignore = "real weights (1.2 GB, local only): regenerates and compares the committed records"]
+fn b9_regenerate_with_real_weights() {
+    let weights = std::env::var_os("ARC_GEMMA_DIR").map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/embeddinggemma-300m"),
+        PathBuf::from,
+    );
+    if !HAS_GEMMA || !weights.is_dir() {
+        eprintln!(
+            "b9: skipped: no real embedder or no weights at {}",
+            weights.display()
+        );
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let fixtures = committed_fixtures();
+    let records = sandbox.file("records");
+    let store = sandbox.file("store");
+    let mut cmd = build_command(&sandbox, &fixtures, &store);
+    cmd.env("ARC_GEMMA_DIR", &weights)
+        .args([os("--embedder"), os("gemma"), os("--record-embeddings")])
+        .arg(&records);
+    let start = Instant::now();
+    let output = run(&mut cmd);
+    let wall = start.elapsed();
+    let stderr = text(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    eprintln!("b9: wall time {:.2} s; {stderr}", wall.as_secs_f64());
+    // Kept for copying (also when they differ from the committed ones): the sandbox is removed
+    // when the test ends.
+    let records = {
+        let keep = std::env::temp_dir().join(format!("arc-b9-records-{}", std::process::id()));
+        std::fs::rename(&records, &keep).unwrap();
+        eprintln!("b9: records in {}", keep.display());
+        keep
+    };
+    let names = |dir: &Path| -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    let committed = fixtures.join("embeddings");
+    assert_eq!(names(&records), names(&committed));
+    assert_eq!(
+        std::fs::read(records.join(PROFILE_MARKER)).unwrap(),
+        std::fs::read(committed.join(PROFILE_MARKER)).unwrap()
+    );
+    for name in names(&records) {
+        if name == PROFILE_MARKER {
+            continue;
+        }
+        let (fresh, old) = (
+            record_vector(&records.join(&name)),
+            record_vector(&committed.join(&name)),
+        );
+        let cosine = arc_embed::cosine_similarity(&fresh, &old).unwrap();
+        assert!(cosine >= 0.9999, "{name}: cosine {cosine}");
+    }
 }

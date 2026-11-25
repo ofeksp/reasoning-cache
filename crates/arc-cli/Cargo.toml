@@ -18,7 +18,7 @@ path = "src/main.rs"
 [dependencies]
 # `arc build` runs the driver (M4/06b, D53).
 arc-build.workspace = true
-# `FakeEmbedder` until M5 (D33, D53 e).
+# The embedding profile and the recorded embedder (D63); the real model through `gemma` below.
 arc-embed.workspace = true
 # `FunctionBuildConfig` and `LlmPrimitivesConfig` for the build environment.
 arc-host = { workspace = true, features = ["llm"] }
@@ -32,6 +32,18 @@ rustix.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+
+# The real embedder, EmbeddingGemma on candle (D63 h): only through the `gemma` feature, and
+# never on aarch64 Linux, where candle's gemm-f16 0.19 does not compile ("instruction requires:
+# fullfp16"). Remove the target gate when that build is fixed (PLAN follow-up).
+[target.'cfg(not(all(target_arch = "aarch64", target_os = "linux")))'.dependencies]
+arc-embed = { workspace = true, features = ["gemma"], optional = true }
+
+[features]
+default = ["gemma"]
+# `arc build --embedder gemma` (D63 h). Without it, or on aarch64 Linux, `gemma` is refused and
+# replays use `--embedder recorded`.
+gemma = ["dep:arc-embed"]
 
 [dev-dependencies]
 # `StoreKey::at`: the build tests' store key at an explicit path.

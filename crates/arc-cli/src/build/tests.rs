@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use arc_build::{RootFailReason, RootFailure, RootStage};
+use arc_embed::{EMBEDDING_DIM, FakeEmbedder};
 use arc_llm::FakeTransport;
 use serde_json::{Value, json};
 
@@ -36,6 +37,21 @@ fn private_tempdir() -> tempfile::TempDir {
     let mut builder = tempfile::Builder::new();
     builder.permissions(std::fs::Permissions::from_mode(0o700));
     builder.tempdir().unwrap()
+}
+
+/// The test embedder: arc-cli's own code has no fake (D63 a), the build environment in tests
+/// does.
+fn fake_embedder() -> Arc<dyn Embedder> {
+    Arc::new(FakeEmbedder::new(EMBEDDING_DIM).unwrap())
+}
+
+/// An embedder setup that loads without weights (B4: the guard tests reach their guards).
+#[allow(clippy::unnecessary_wraps, reason = "the `embedder::Setup` signature")]
+fn loads(_: &BuildArgs, _: &dyn Fn(&str) -> Option<String>) -> Result<Selected, String> {
+    Ok(Selected {
+        embedder: fake_embedder(),
+        line: "embedder: test fake".to_owned(),
+    })
 }
 
 fn reply(text: &str) -> String {
@@ -116,6 +132,9 @@ fn build_args(primitives: bool) -> BuildArgs {
         store: None,
         replay: None,
         primitives,
+        embedder: crate::args::EmbedderSource::Gemma,
+        embedding_dim: EMBEDDING_DIM,
+        record_embeddings: None,
     }
 }
 
@@ -139,16 +158,13 @@ async fn build_with(
         golden: GOLDEN.to_owned(),
     };
     let mut out = Vec::new();
-    let result = execute(
-        args,
-        &inputs,
-        &store,
+    let built = Built {
         client,
+        embedder: fake_embedder(),
         key,
-        warm_build_config(&store),
-        &mut out,
-    )
-    .await;
+        function_build: warm_build_config(&store),
+    };
+    let result = execute(args, &inputs, &store, built, &mut out).await;
     (fake, String::from_utf8(out).unwrap(), result)
 }
 
@@ -371,10 +387,10 @@ fn build_env_keeps_the_default_build_cap() {
     for primitives in [false, true] {
         let env = build_env(
             Arc::clone(&client),
+            fake_embedder(),
             FunctionBuildConfig::new(dir.path()),
             primitives,
-        )
-        .unwrap();
+        );
         assert_eq!(env.builder, BuilderConfig::default());
         assert_eq!(env.primitives.is_some(), primitives);
     }
@@ -515,17 +531,15 @@ async fn execute_ends_the_client_after_the_build() {
         golden: GOLDEN.to_owned(),
     };
     let mut out = Vec::new();
-    let e = execute(
-        &build_args(false),
-        &inputs,
-        &store,
+    let built = Built {
         client,
+        embedder: fake_embedder(),
         key,
-        warm_build_config(&store),
-        &mut out,
-    )
-    .await
-    .unwrap_err();
+        function_build: warm_build_config(&store),
+    };
+    let e = execute(&build_args(false), &inputs, &store, built, &mut out)
+        .await
+        .unwrap_err();
     assert!(
         e.contains("\nalso: internal error: the model client is still in use"),
         "{e}"
@@ -654,3 +668,62 @@ fn a_store_path_with_a_parent_component_is_refused() {
 
 mod fixtures;
 mod guards;
+
+/// B10: a signal during the model load (a slow loader, a scripted signal sent while it loads)
+/// exits 130 once the load returns: no container check, no client (no live variable read), no
+/// key file, no store.
+#[test]
+fn b10_a_signal_during_the_model_load_exits_130_with_nothing_sent() {
+    let dir = private_tempdir();
+    for (name, text) in [("q", QUERY), ("t", TRANSCRIPT), ("g", GOLDEN)] {
+        std::fs::write(dir.path().join(name), text).unwrap();
+    }
+    let args = BuildArgs {
+        query: dir.path().join("q"),
+        transcript: dir.path().join("t"),
+        golden: dir.path().join("g"),
+        store: Some(dir.path().join("store")),
+        ..build_args(false)
+    };
+    let sender = std::sync::Mutex::new(None);
+    let signals = || {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *sender.lock().unwrap() = Some(tx);
+        Ok(rx)
+    };
+    let loaded = std::cell::Cell::new(false);
+    let slow = |a: &BuildArgs, l: &dyn Fn(&str) -> Option<String>| {
+        // The signal arrives while the model loads; the load still finishes.
+        let tx = sender.lock().unwrap().take().unwrap();
+        tx.send("SIGINT").unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        loaded.set(true);
+        loads(a, l)
+    };
+    let asked = RefCell::new(Vec::new());
+    let lookup = |k: &str| {
+        asked.borrow_mut().push(k.to_owned());
+        None
+    };
+    let keyed = std::cell::Cell::new(false);
+    let key = || {
+        keyed.set(true);
+        Err("the key step ran".to_owned())
+    };
+    let check =
+        |_: &FunctionBuildConfig, _: &ContainerJobs| -> Result<ContainerBuild, ContainerError> {
+            panic!("the container environment was checked")
+        };
+    let e = run_with_key(&args, &lookup, &key, &check, &signals, &slow).unwrap_err();
+    assert!(loaded.get(), "the load was not cut short");
+    assert_eq!(e.code, INTERRUPTED, "{}", e.message);
+    assert_eq!(
+        e.message,
+        "interrupted (SIGINT) while the embedder was set up; nothing was sent"
+    );
+    assert!(!keyed.get(), "the store key was created");
+    assert!(!dir.path().join("store").exists());
+    for live in ["ARC_LIVE", "ANTHROPIC_API_KEY", "ARC_BUDGET_USD"] {
+        assert!(!asked.borrow().iter().any(|k| k == live), "{live} read");
+    }
+}

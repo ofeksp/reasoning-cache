@@ -33,6 +33,19 @@ Only what the next lead needs and can't get from the spec, the PR or ARCHITECTUR
   test inputs.
 - `gate` runs `--all-features` only; the featureless `arc-embed` tests were run by hand.
 
+## Regenerating the committed embedding records (PR b, B9)
+After a change that moves vectors (a new profile) or the texts a build embeds, regenerate
+`crates/arc-cli/tests/fixtures/build/embeddings/` with the real weights (no API call):
+```sh
+ARC_GEMMA_DIR=<repo>/models/embeddinggemma-300m \
+  cargo test --release -p arc-cli --test e2e_build_cli -- --ignored --nocapture b9_
+```
+It runs `arc build --replay <committed fixtures> --embedder gemma --record-embeddings <empty
+dir>` on the three inputs into a fresh store, compares with the committed records (cosine
+≥ 0.9999), and prints where it kept the new records; copy that directory over `embeddings/`.
+Regenerating the LLM fixtures (`build::tests::fixtures::regenerate_the_committed_build_fixtures`)
+replaces the whole directory, so run this after it.
+
 ## Resume
 ```sh
 git fetch origin && git switch --detach origin/main

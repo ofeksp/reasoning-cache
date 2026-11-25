@@ -1,0 +1,14 @@
+# gitleaks configuration: the default rules, plus one narrow allowlist.
+[extend]
+useDefault = true
+
+# D63 e (M5/05): a recorded-embedding fixture names its text by `key`, the SHA-256 of the text
+# (64 lowercase hex digits, also the file's name), which the generic-api-key rule takes for a
+# credential. Only that exact shape, only in such a file: anything else in it is still scanned.
+[[allowlists]]
+description = "recorded-embedding record keys (SHA-256 of the text, D63 e)"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^crates/[^/]+/tests/fixtures/(.+/)?embeddings/[0-9a-f]{64}\.json$''']
+regexTarget = "secret"
+regexes = ['''^[0-9a-f]{64}$''']

@@ -39,6 +39,9 @@ fn live_args(dir: &Path) -> BuildArgs {
         store: Some(dir.join("store")),
         replay: None,
         primitives: false,
+        embedder: crate::args::EmbedderSource::Gemma,
+        embedding_dim: EMBEDDING_DIM,
+        record_embeddings: None,
     }
 }
 
@@ -93,7 +96,7 @@ fn run_full(
         checked.set(true);
         check(config, jobs)
     };
-    let result = run_with_key(args, &lookup, &key, &counted, signals);
+    let result = run_with_key(args, &lookup, &key, &counted, signals, &loads);
     Ran {
         result,
         asked: asked.into_inner(),
@@ -766,4 +769,71 @@ fn an_unconfirmed_removal_after_the_deadline_is_reported() {
     assert!(note.contains("not confirmed"), "{note}");
     // Nothing left to report a second time.
     assert_eq!(container.unwrap().take_unconfirmed(), Vec::<String>::new());
+}
+
+// ---- D63 g: the embedder before the container probe and the client (M5/05 B4) -------------
+
+/// B4: a live build whose embedder cannot be set up (here `ARC_GEMMA_DIR` names an empty
+/// directory: no weights) stops at the embedder step, through the real setup: the fake engine
+/// records no call at all (no probe), no live variable is read (no client, no ledger), no key
+/// or store exists. With an embedder that loads the same run reaches the probe, so the order is
+/// what is tested, not a refusal that happens to come first.
+#[test]
+fn b4_a_live_build_without_weights_stops_before_the_probe() {
+    let engine = FakeEngine::working();
+    let dir = private_tempdir();
+    let weights = dir.path().join("no-weights");
+    std::fs::create_dir(&weights).unwrap();
+    let args = live_args(dir.path());
+    let weights_text = weights.to_str().unwrap().to_owned();
+    let mut vars = LIVE_VARS.to_vec();
+    vars.push((embedder::GEMMA_DIR_ENV, &weights_text));
+    let check = |config: &FunctionBuildConfig, jobs: &ContainerJobs| engine.check_in(config, jobs);
+    let asked = RefCell::new(Vec::new());
+    let lookup = |k: &str| {
+        asked.borrow_mut().push(k.to_owned());
+        vars.iter()
+            .find(|(n, _)| *n == k)
+            .map(|(_, v)| (*v).to_owned())
+    };
+    let keys = private_tempdir();
+    let keyed = Cell::new(false);
+    let key = || {
+        keyed.set(true);
+        StoreKey::at(&keys.path().join("store.key")).map_err(|e| e.to_string())
+    };
+    let e = run_with_key(
+        &args,
+        &lookup,
+        &key,
+        &check,
+        &watch_signals,
+        &embedder::setup,
+    )
+    .unwrap_err();
+    assert_eq!(e.code, 1, "{}", e.message);
+    if cfg!(all(
+        feature = "gemma",
+        not(all(target_arch = "aarch64", target_os = "linux"))
+    )) {
+        assert!(e.message.contains(&weights_text), "{}", e.message);
+        assert!(
+            e.message.contains("scripts/fetch-model.sh"),
+            "{}",
+            e.message
+        );
+    } else {
+        assert!(e.message.contains("`gemma` feature"), "{}", e.message);
+    }
+    assert!(engine.calls().is_empty(), "{:?}", engine.calls());
+    assert!(!keyed.get(), "the store key was created");
+    assert!(!dir.path().join("store").exists());
+    for name in LIVE_NAMES {
+        assert!(!asked.borrow().iter().any(|k| k == name), "{name} read");
+    }
+
+    // The same run with an embedder that loads goes on to the probe.
+    let ran = run_checked(&args, &LIVE_VARS, &check);
+    assert!(ran.checked);
+    assert_eq!(engine.started("probe"), 1, "{:?}", engine.calls());
 }
