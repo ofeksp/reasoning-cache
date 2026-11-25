@@ -14,9 +14,10 @@
 #         unless a human asked for it.
 #   live lite  not cumulative: only the ignored test of e2e_live_lite (D62): one short real
 #         call per role on Haiku 5.5, cap min(ARC_BUDGET_USD, $0.25) (default 0.25), and a
-#         per-call token and cost report. Costs money: needs ARC_LIVE=1. Only the user starts
-#         it, by hand; the agents' deny on `scripts/gate live` covers it. No other level,
-#         hook or script runs it (scripts/tests/gate-live-lite.test.sh).
+#         per-call token and cost report. Costs money: needs ARC_LIVE=1. The user starts it
+#         by hand (the agents' deny on `scripts/gate live` covers it); the manager only through
+#         scripts/live-lite (D64: key from .env, $10 per UTC month across live-lite runs). No
+#         other level, hook or script runs it (scripts/tests/gate-live-lite.test.sh).
 #
 # Conventions the gate relies on:
 #   - e2e test binaries are named `e2e*` (e.g. crates/<crate>/tests/e2e_build.rs)

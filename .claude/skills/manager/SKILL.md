@@ -38,7 +38,8 @@ run `scripts/manager-lease acquire` again and go on if it succeeds.
 - Subagent completion notifications sometimes reach you instead of the lead: forward them. Don't
   answer a lead notification that asks for nothing.
 - Never run `scripts/gate live` or anything that calls the paid API unless the user asked in this
-  session.
+  session. Exception (D64): you may run `scripts/live-lite` yourself (the live-lite check, $0.25
+  per run, $10 per UTC month across live-lite runs); never let a lead or other subagent run it.
 - Checkpoint `manager.md` often (the user keeps you under ~40% context, which you can't see), and
   say "Safe to compact." only once it is on `main`.
 - When the user ends your manager role, checkpoint, then `scripts/manager-lease release`.
