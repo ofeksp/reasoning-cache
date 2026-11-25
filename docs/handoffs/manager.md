@@ -123,6 +123,11 @@ Plan: `docs/slices/quality/README.md`; triage: `docs/reviews/quality-2026-11-tri
   **Spawned 2026-11-25:** both. Manager call on D66's stop rule: verdict + summary + exit status 3,
   no persistent marker; plus a mid-build abort once failed functions already exceed the threshold
   share (median-tries arm stays end-of-build).
+  **M5/08 spec merged (#181, D67; `docs/slices/M5/08-invocation-serve.md`):** sub-slices 08a–08g,
+  each its own PR. The lead is idle until #180 (tracing) merges: then message it to start 08b
+  (typed Phase 3), then 08c; 08d needs 08b. Add its assignment line when its first sub-slice PR
+  opens. After 08b merges: ask the user to re-record Q6 (D65 command, cap $4.00), then run
+  `scripts/live-lite` on the new main; add the M6 build-time variant check row to PLAN.
 - **M5/04b done:** #165 merged (D64). First agent run of `scripts/live-lite` PASS ($0.001993; month
   $9.998 of $10 left; key not in output). The manager may run it without asking after prompt or
   schema changes. Proposals #168 (review roadmap) and #170 (ReTrace lessons) accepted (#169, #171).
@@ -265,7 +270,6 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
   add one line per lead when spawning it, remove it at merge. Keep them in this
   paragraph (no blank line before them): `scripts/manager-status` reads them from here.
   - m5-07=pr:180@1795614383 (tracing lead, D66)
-  - m5-08=pr:181@1795614383 (IS1–IS4 + serve() lead, D67; spec first, no arc-cli/arc-build/arc-llm work before #180 merges)
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user
