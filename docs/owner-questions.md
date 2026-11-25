@@ -31,6 +31,8 @@ away. The manager owns this file. Leads add questions through the manager, not d
 | Q3 | Claude API credits expected ~2026-11-27. If still missing when M4 is done, buy a small amount? | M5 live MVP run | 2026-11-20 | answered 2026-11-22: user bought $20, key in `.env`; included $200 about 2026-11-27 |
 | Q6 | Live spike when the credits arrive: run S and B's analysis phases 1–4 plus J once on the seed problem (no generated code is executed, so the Q5 container is not needed), about $2–5 under the budget guard, and record the replies as replay fixtures. Today every B/J prompt and parser is tested only against hand-written fakes. The manager asks again with the exact figure before running. | nothing blocks; de-risks M5 (real model output) | 2026-11-22 | timing decided 2026-11-24 (design review): after the `live-lite` slice and before the IS1–IS4/`serve()` specs are frozen; the manager still asks with the exact figure before running |
 
+| Q7 | Size the M6 evaluation and its cost (builds × seeds × reruns against $200/month), and decide whether to ask for a one-time budget raise (roadmap item 7). The manager brings the sizing with numbers after the MVP run. | M6 start | 2026-11-25 | open |
+
 ## Decided provisionally (user to confirm)
 | # | Decision | Why | How to undo | Date |
 |---|---|---|---|---|
@@ -38,6 +40,7 @@ away. The manager owns this file. Leads add questions through the manager, not d
 ## Closed
 | # | Question | Answer | Date |
 |---|---|---|---|
+| — | Roadmap from the architecture review (proposal 2026-11-25): milestone moves, local T, targets, builds without a golden answer | Batch API → M6 and a harder seed class in M6: "Approve both". Local T: "i don't want to train or fine-tune an LLM specifically. other model types are probably fine." Targets: "Accept as starting targets". No golden answer: "I think that no human should be involved in this. And I am pretty sure that one S is enough … it becomes the correct answer, that we want to cache, when S chooses it"; then "One S, optional 2nd" (a second S at build time, disagreement → not cached; M6 measures it) | 2026-11-25 |
 | Q5 | Build environment for M4 entry conditions 2 and 5 | C: in-process hardening in M4/08 (absolute-path pinned cargo, fixed minimal PATH, RSS watchdog + RLIMIT_FSIZE, per-digest target dir); a Linux container build environment is a required slice that must merge before the first live B run in M5 (model output is untrusted even on the owner's machine). Relaxes condition 2 for M4 only. | 2026-11-21 |
 | Q4 | Block `git commit --no-verify` mechanically? | Yes (orchestration review B4, approved by the user 2026-11-21): a `PreToolUse` hook, `.claude/hooks/no-verify-hook.sh`, refuses `--no-verify` (and abbreviations), `-n` on `git commit`, and other hook-skipping forms (`core.hooksPath`, `SKIP=`, ...); the deny entries stay | 2026-11-21 |
 | — | Embedding model for M5 | EmbeddingGemma v1 on `candle` (D33) | 2026-11-20 |

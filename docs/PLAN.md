@@ -35,8 +35,8 @@ fixtures for $0. The M2 budget guard enforces it.
 | M3 | Cache execution host | D5 decided: wasm components in `wasmtime`; host primitives; run a hand-written cache end-to-end | done 2026-11-21 (handoff `docs/handoffs/M3-end.md`) |
 | M4 | Builder pipeline | B's 5 construction steps (§2.2.1) with the implement → run → judge (J) → fix loop (max-iteration and cost caps) and the static narration check; root-level validation Stage 1 (correctness) + Stage 2 (N extraction round-trips); entry-point registration of template + original input | done 2026-11-24 (slices `docs/slices/M4/README.md`; report `docs/milestones/M4.md`, page https://claude.ai/artifact/7BuWVz8MCXimujtNA3Wseb; review `docs/reviews/M4-triage.md`) |
 | M5 | Invocation + MVP | EmbeddingGemma v1 `candle` backend replacing the ONNX one (D33; weights download needs the user's OK); IS1–IS4, gated `serve()` with S fallback; **MVP e2e** (above) as an `e2e_mvp` test on replayed fixtures. Prerequisites: the **M4 cleanup slice** (triage groups 1–3 and D56, `docs/reviews/M4-triage.md`) and the container build environment (Q5, M4 entry conditions 2/5; with triage C4, C6 and D52 i(3)) before the first live B run. The post-M4 design review with the user comes before any live run | in-progress (M4 cleanup done: #134, #135, #143; 01 merged #145; 01b #148, 02a #150, 02c #155, 02b2 #161, 02b #159, 03a #151, 03b #152, 04 #158, 05a #160, 05b #163; first `live-lite` run PASS 2026-11-25 ($0.002); lead: 04b agent-run `live-lite` wrapper (D64, #165); next: Q6 spike (ask with the figure)) |
-| M6 | Evaluation | Per-sample → master cache merge (§3.4, needed for >1 seed); grown set; SAcc, CAcc, fidelity, Build×/Savings× report; then perturbations (G + 2-judge committees, unanimity) | todo |
-| M7 | Stretch | Compilation mode; T fine-tuning; Batch API for eval (50% off) | todo |
+| M6 | Evaluation | Per-sample → master cache merge (§3.4, needed for >1 seed); grown set; SAcc, CAcc, fidelity, Build×/Savings× report; then perturbations (G + 2-judge committees, unanimity). From the roadmap (proposal 2026-11-25, user 2026-11-25): **Batch API** for S baselines, T, G and J (moved from M7; not B's loop); **2 of the 5 seeds from a harder class** (MATH-500 or similar); per-entry thresholds plus a minimum margin to the runner-up; seed coverage scored by false hits as well as passes; a judge-independence ablation (same candidates through J on another model); `arc cache rm`; targets: false-hit rate < 1% on G variants, break-even < 50 reuses on the harder class; at the end, design builds without a golden answer (M7). Spec inputs: ReTrace lessons 1–3 (`docs/proposals/2026-11-25-retrace-lessons.md`) | todo |
+| M7 | Stretch | Compilation mode; builds without a golden answer (one S solve is the reference, no person involved; an optional second S at build time, disagreement → not cached; M6 measures whether it's worth keeping; user 2026-11-25); a service agents can call (after the miss-log retention rule and no-golden builds); I1 regex fast path (reuses the answer check's re-render); learn from misses; optional off-the-shelf local T (no training or fine-tuning of an LLM, user 2026-11-25; other model types are fine), only if M6 shows T is a large share of a hit's cost. *T fine-tuning dropped; Batch API moved to M6.* | todo |
 
 **M5 spec decisions (user, 2026-11-24, from the M4 report's spec questions).** Binding inputs for
 the M5 slice specs; each lead records the one it implements as a D-row.
@@ -73,6 +73,21 @@ the M5 slice specs; each lead records the one it implements as a D-row.
   it (Haiku too, for `live-lite`). No agent loop in this slice.
 - **B as a multi-turn agent:** decided after the M5 live run, with its fresh-request cost and
   success as the baseline. Nothing of it is built before M6.
+- **Roadmap from the architecture review** (proposal `docs/proposals/2026-11-25-review-gaps-roadmap.md`,
+  accepted 2026-11-25). Into the **IS1–IS4 / `serve()` spec**, before it is frozen after Q6: item 2,
+  the serve-time answer check (types and ranges, re-rendered template matches the question, a
+  margin over the runner-up; any failure → S); item 5, model IDs and embedder profile in the
+  manifest (one version bump, with the Follow-up row); item 6, miss-log retention (local,
+  size-capped, raw text only by a setting). **Before the first live B build:** item 3, tries per
+  function and per-phase timings (via `tracing`, crate assessment) and a stop rule (start: median
+  tries > 3 or > 30% of functions failing after 5 tries → stop live builds). **MVP target:** 0 of the
+  near misses served (user 2026-11-25). "Correct" for no-golden caches means agreeing with S (user).
+  **Read before writing these specs:** `docs/proposals/2026-11-25-retrace-lessons.md` (ReTrace,
+  arXiv:2611.14492): idea 2 (record each cache's tested parameter region; outside it, lower
+  confidence or miss) for the serve answer check and per-entry thresholds; idea 1 (merge seeds at
+  the Phases 1–4 analysis level, not from transcripts) for the M6 master-cache merge spec, which
+  must say which level it merges at and why; idea 3 (a CPU check of S's intermediate numbers) as
+  the no-model baseline of the M6 judge ablation.
 - **Q6 spike timing:** after `live-lite` has checked the plumbing, and before the IS1–IS4 /
   `serve()` specs are frozen. The container, embedder and `live-lite` specs may be written now.
   The manager asks again with the exact figure before running it.
@@ -114,4 +129,6 @@ them. A sixth open row mid-milestone triggers a cleanup slice.
 | Agents could run an ignored live test directly (`cargo --config 'env.ARC_LIVE="1"' test …`) if the API key were exported in the shell Claude Code inherits (today it is not). Fix needs a user settings change (deny cargo `--config` env injection) or keeping the key out of that environment. | Slice M5/04 (PR #158) security m1 / Codex B2 | Only the user can change settings | The user |
 | Embedder settings (profile id, dimension) are not yet in the signed cache manifest; `do`/`load` at score 0.5 can now resolve a paraphrase with real vectors. | Slice M5/05 (PR #160) lead | Needs `store.rs` / calibration | First IS/`serve()` slice; calibration slice |
 | `scripts/clean-targets` skips worktrees whose branch never had its own PR (implementer branches pushed to the lead's PR branch); ~165 GB of stale `target/` dirs sat there on 2026-11-25. It should treat a clean worktree whose HEAD is contained in a merged PR (or in `origin/main`) as finished. | Manager, 2026-11-25 (#163 merge gate hit the 30 GB floor) | Found outside a slice | Next tooling slice |
+| Crate assessment (user, 2026-11-25): verify cost/benefit, `cargo deny`, dependency count and build time for **tracing** (phase/call spans for live builds; highest value before the Q6 spike), **proptest** and maybe cargo-fuzz (parsers of untrusted model output: replies, source gate, escaping, capped readers), **schemars** (derive the hand-written reply schemas in `arc-llm/src/schema.rs`; check Anthropic's JSON Schema subset), **sysinfo** (replaces `/bin/ps` RSS, see the 02c row) and **insta** (prompt/help goldens). Adopt what passes, one crate per change. | Manager, 2026-11-25 (user agreed) | Needs a lead's check | Next cleanup/tooling slice |
+| Switch `arc`'s argument parser from lexopt to **clap** when the CLI gains its second subcommand. Keep D53's properties: OS-string values, a flag never taken as a separated value, and clap's error text never printed raw (`try_parse`, our escaped message); today's `args.rs` tests carry over. | Manager, 2026-11-25 (user asked) | Not worth it for one subcommand | IS1–IS4 + `serve()` slice |
 | The local gate doesn't check the cargo-deny version that CI pins (fails closed). | Slice M5/01 (PR #145) lead | Minor | Next tooling slice |
