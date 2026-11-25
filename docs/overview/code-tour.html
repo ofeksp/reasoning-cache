@@ -175,10 +175,10 @@ footer{color:var(--muted);font-size:12.5px;display:grid;gap:4px;border-top:1px s
   <p class="take">The <a href="https://claude.ai/artifact/FEEoW1ZNFFNcHh5vNsCjkg">architecture review</a> explains <b>why</b> the system is shaped this way and where it stops. This page shows <b>where things live</b>: six Rust crates that depend strictly downward, one request followed through them, the choices you will bump into while reading, and how all of it is tested.</p>
   <div class="facts">
     <div class="fact"><b>6</b><span>Rust crates + a separate guest workspace</span></div>
-    <div class="fact"><b>~39k</b><span>production lines (≈ 61k more in tests)</span></div>
+    <div class="fact"><b>~39k</b><span>production lines (≈ 56k more in tests)</span></div>
     <div class="fact"><b>~1,750</b><span>test functions, all free (no network)</span></div>
-    <div class="fact"><b>D1–D64</b><span>recorded decisions in ARCHITECTURE.md</span></div>
-    <div class="fact"><b>6</b><span>gate levels in <code>scripts/gate</code></span></div>
+    <div class="fact"><b>D1–D63</b><span>recorded decisions (D64 in PR #165)</span></div>
+    <div class="fact"><b>7</b><span>gate levels in <code>scripts/gate</code></span></div>
   </div>
 </header>
 
@@ -349,7 +349,7 @@ footer{color:var(--muted);font-size:12.5px;display:grid;gap:4px;border-top:1px s
   </div>
 
   <div class="panel">
-    <div style="display:grid;gap:4px"><h3>What each gate level runs</h3><p class="small muted">Click a level to highlight its column. <code>fast</code> → <code>test</code> → <code>full</code> → <code>live</code> are cumulative; <code>docs</code> and <code>live lite</code> run only their own steps. Source: <code>scripts/gate</code>.</p></div>
+    <div style="display:grid;gap:4px"><h3>What each gate level runs</h3><p class="small muted">Click a level to highlight its column. The seventh level, <code>linux</code>, runs the Linux-only crates' clippy and tests inside <code>scripts/gate-linux</code>. <code>fast</code> → <code>test</code> → <code>full</code> → <code>live</code> are cumulative; <code>docs</code> and <code>live lite</code> run only their own steps. Source: <code>scripts/gate</code>.</p></div>
     <div class="scroll">
       <table class="gm" id="gm">
         <thead><tr><th>step</th>
@@ -495,7 +495,7 @@ plumbing: ok
         <tbody>
           <tr><td>who starts it</td><td>only you, by hand</td><td>only you, by hand</td><td>the manager (D64, PR #165)</td></tr>
           <tr><td>runs first</td><td>all of fast, test, full</td><td>nothing else</td><td>lease, tree, lock, key, ledger, cap checks</td></tr>
-          <tr><td>tests</td><td>every <code>#[ignore = "live: …"]</code> e2e (today only live-lite; the MVP run will add more)</td><td><code>e2e_live_lite</code> only</td><td>runs <code>gate live lite</code></td></tr>
+          <tr><td>tests</td><td>every <code>#[ignore = "live: …"]</code> e2e. Today that is only live-lite, so the rows below describe live tests still to come</td><td><code>e2e_live_lite</code> only</td><td>runs <code>gate live lite</code></td></tr>
           <tr><td>models</td><td>per role from the environment (D4)</td><td>Haiku 5.5 for every role</td><td>Haiku 5.5 for every role</td></tr>
           <tr><td>per-run cap</td><td><code>ARC_BUDGET_USD</code>, default $5</td><td>min(<code>ARC_BUDGET_USD</code>, $0.25)</td><td>$0.25, fixed</td></tr>
           <tr><td>monthly cap</td><td>$200 (budget guard)</td><td>$200 (budget guard)</td><td>$10 for live-lite runs, inside the $200</td></tr>
@@ -587,10 +587,10 @@ const F={
   {t:"Start the driver",lanes:[1],fn:"arc_build::build_cache()",file:"crates/arc-build/src/driver.rs",d:"Checks inputs, creates one BuildBudget (cap $10, D43) shared by every B, J, T and primitive call, locks the store directory. All of this happens before any model call.",x:"D46, D43"},
   {t:"Phases 1–4",lanes:[1,3],fn:"Builder::analyze() → isolate, decompose, recognize_parameters, plan",file:"crates/arc-build/src/phases.rs",d:"B reads S's worked solution and returns: the core question, the steps, the parameters with types and ranges, and a plan of functions. Each reply must match its JSON schema (D61) and then pass validate.rs.",x:"D37, D61"},
   {t:"Phase 5: write a function",lanes:[1,3],fn:"Builder::implement() → library.search()",file:"crates/arc-build/src/implement.rs",d:"For each planned function in order: search the library for one to reuse (D41), otherwise ask B for Rust source. Up to 5 candidates per function (max_function_iterations).",x:"D39, D41"},
-  {t:"Gate and compile",lanes:[1,2],fn:"narration::check + SourceGate → build_component() → CacheModule::compile()",file:"crates/arc-host/src/function_build.rs",d:"The source gate refuses Rust outside the allowed subset (D30). The source compiles to wasm32-wasip2 in a fresh container for live builds (D60). Loading refuses any import outside the allowlist (D28).",x:"D30, D35, D60, D28"},
-  {t:"Run and judge",lanes:[1,2,3],fn:"run_function() → Executor::invoke() → Judge::judge()",file:"crates/arc-build/src/judge.rs",d:"The component runs in wasmtime on the transcript's values with fuel and time limits (D29). J compares outputs and narration against the reference. A failure goes back to B as feedback for the next candidate.",x:"D29, D38, D39"},
+  {t:"Gate and compile",lanes:[1,2],fn:"narration::check + build_component() (SourceGate inside), then CacheModule::compile()",file:"crates/arc-build/src/implement.rs",d:"The source gate refuses Rust outside the allowed subset (D30). The source compiles to wasm32-wasip2 in a fresh container for live builds (D60). Loading refuses any import outside the allowlist (D28).",x:"D30, D35, D60, D28"},
+  {t:"Run and judge",lanes:[1,2,3],fn:"run_function() → Executor::invoke_named(), then Judge::judge() (judge.rs)",file:"crates/arc-build/src/implement.rs",d:"The component runs in wasmtime on the transcript's values with fuel and time limits (D29). J compares outputs and narration against the reference. A failure goes back to B as feedback for the next candidate.",x:"D29, D38, D39"},
   {t:"Root validation",lanes:[1,2,3],fn:"Builder::validate_root() → extract_parameters()",file:"crates/arc-build/src/root.rs",d:"Stage 1: the root function must give the golden answer. Stage 2: T extracts the parameters from the question N times and the root must still pass (D44, D56). A failed root starts a fresh attempt from Phase 1.",x:"D44, D56, D52 h"},
-  {t:"Register and save",lanes:[1],fn:"EntryPoints::register() → CacheStore::save()",file:"crates/arc-build/src/store.rs",d:"The template and the original question become entry keys. The manifest lists every component by SHA-256 and is signed with an HMAC key kept on this machine (store/key.rs, D45). Components are stored as <sha256>.wasm.",x:"D45"}
+  {t:"Register and save",lanes:[1],fn:"EntryPoints::register() (root.rs) → CacheStore::save()",file:"crates/arc-build/src/store.rs",d:"The template and the original question become entry keys. The manifest lists every component by SHA-256 and is signed with an HMAC key kept on this machine (store/key.rs, D45). Components are stored as <sha256>.wasm.",x:"D45"}
  ],
  serve:[
   {t:"Load the cache",lanes:[1,2],fn:"CacheStore::load() (exists)",file:"crates/arc-build/src/store.rs",d:"Checks the signature, re-checks every source with the source gate and recompiles the components. Exists today; e2e_build uses it to serve from disk.",x:"D45",st:"exists"},
@@ -637,7 +637,7 @@ function drawFlow(){
   const stl=st.st?` <span class="pill ${st.st==="exists"?"p-done":st.st==="partial"?"p-wip":"p-todo"}">${st.st}</span>`:"";
   document.getElementById("stepcard").innerHTML=`<div class="num">${step+1}</div><div class="body"><h3>${st.t}${stl}</h3><p class="small">${st.d}</p><div class="where"><div><b>function</b><span><code>${esc(st.fn)}</code></span></div><div><b>file</b><span>${link(st.file)}</span></div><div><b>decisions</b><span>${st.x}</span></div></div></div>`;
   document.getElementById("flowcap").textContent=flow==="build"
-   ?"Dots mark the other crates a step reaches: every model call goes through arc-llm (client, schema, budget guard); every candidate goes through arc-host. Steps 5–7 repeat per function, and 4–8 repeat per attempt when the root fails."
+   ?"Dots mark the other crates a step reaches: every model call goes through arc-llm (client, schema, budget guard); every candidate goes through arc-host. Steps 5–7 repeat per function, and 4–8 repeat per attempt when the root fails or a function runs out of tries (up to build_attempts)."
    :"Planned flow from docs/PLAN.md (M5). Green steps exist today and are exercised by the build's own checks or e2e_build; dashed steps are not written yet, and which crate holds serve() is not specified yet.";
   document.getElementById("prev").disabled=step===0;
   document.getElementById("next").disabled=step===n-1;
@@ -657,7 +657,7 @@ const D=[
  ["B writes Rust, not Python","D2, D30","Rust, checked by a source gate (syn parse, allowed derives, macros and lints) before it compiles","Python, as in the paper (no compile step, no type checks)","crates/arc-host/src/source_gate.rs · guests/template/"],
  ["Compile candidates in a container","D60, D35, D40","Live builds compile each candidate in a fresh docker/podman container; gating and publishing stay on the host","Compile on the host with an isolated cargo (allowed before D60; the opt-in was removed)","crates/arc-host/src/container.rs · container/Containerfile"],
  ["One money gate for every paid call","D14, D18, D32, D48","Reserve the worst-case cost before sending; settle after; append-only JSONL ledger under a file lock shared by all worktrees; $200/month ceiling in code","(no runner-up recorded) a crash mid-call still counts, and a corrupt ledger fails closed","crates/arc-llm/src/budget.rs · budget/ledger.rs"],
- ["A per-build cost cap","D43","BuildBudget: $10 per build, metering B, J, T and primitive calls, plus caps on calls, bytes and wall time","(no runner-up recorded) the paper gives no cap","crates/arc-build/src/cost.rs · config.rs"],
+ ["A per-build cost cap","D43, D44, D46","BuildBudget: $10 per build over B and J (D43), T (D44) and primitive calls (D46 f), plus caps on calls, bytes and wall time (D52 e)","(no runner-up recorded) the paper gives no cap","crates/arc-build/src/cost.rs · config.rs"],
  ["Record/replay for every model call","D50, D22","Fixtures keyed by the request's SHA-256; a missing fixture fails; hand-written wire types","Community Anthropic crates (evaluated 2026-11-20; none covered the cost fields)","crates/arc-llm/src/replay.rs · wire.rs"],
  ["Schema-enforced replies","D61","Each role reply has a JSON schema sent with the request; a mismatch is an error; a small hand-written checker","Free-text JSON with re-asks (D37, before M5); the jsonschema crate (would echo model text)","crates/arc-llm/src/schema.rs · crates/arc-build/src/reply.rs"],
  ["Signed cache store","D45","Manifest signed with HMAC-SHA256 by a per-user key; components bound by their SHA-256; sources re-gated on load","Trust the directory's owner and mode alone (rejected in review)","crates/arc-build/src/store.rs · store/key.rs"],
@@ -749,7 +749,7 @@ const I=[
  ["Add a replayed test","crates/arc-llm/src/replay.rs · crates/arc-cli/tests/e2e_build_cli.rs"],
  ["Know what a gate runs","scripts/gate (header comment) · docs/ORCHESTRATION.md#gates"],
  ["Merge a PR","scripts/merge-pr · scripts/gate-pr"],
- ["Look up why something is the way it is","docs/ARCHITECTURE.md (Decisions D1–D64)"]
+ ["Look up why something is the way it is","docs/ARCHITECTURE.md (Decisions D1–D63)"]
 ];
 document.getElementById("idx").innerHTML=I.map(r=>`<div class="ix"><b>${r[0]}</b><span><code>${esc(r[1])}</code></span></div>`).join("");
 })();
