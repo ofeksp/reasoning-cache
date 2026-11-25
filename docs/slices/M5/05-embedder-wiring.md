@@ -108,7 +108,13 @@ project's choice.
   files only, profile must match); a record of another profile, or a non-regular entry at a
   record's name, is an error. Files are written whole (temporary file, then a publish that never
   replaces an existing file), so a crash leaves no half file under a final name. To regenerate,
-  record into an empty directory. Records hold no text, but they are not secret-free: a
+  record into an empty directory. **In a live (paid) build the recorder never reads records**
+  (amended in PR b round-2 triage): it keeps the first vector per text in memory, only publishes
+  to `DIR`, and refuses a `DIR` that already holds a marker or records; so nothing another
+  local account can write into `DIR` (mode bits, owner or a macOS ACL) can steer a paid run.
+  Reusing existing records is only for replayed (free) builds, at the replay-directory trust
+  level of (e). `DIR` must not contain `..` or be empty, and must not be or lie inside the
+  weight directory or inside the store. Records hold no text, but they are not secret-free: a
   record name is an unsalted hash of the text (a guessable secret can be confirmed offline) and
   embeddings can be partly inverted to text. So only record runs over test inputs meant to be
   committed (the committed fixtures, the dev set); never record a run over private data.
@@ -198,7 +204,8 @@ PR b (`arc-cli`):
   runs (fake engine records no probe) and before the client is built. The existing container
   and live-gate guard tests reach their guards through an injected embedder that loads.
 - [ ] B5. A replayed build fails closed (exit 1, no cache saved, not turned into B feedback) when
-  the one missing record is (i) a text only a guest `do`/`load` embeds, all registration records
+  the one missing record is (i) a text only a guest import (`do`/`load`/`store`, which share
+  one embedder) embeds, all registration records
   present, and (ii) a registration text. Case (i) proves the guest path uses the selected
   embedder, not a fake.
 - [ ] B6. `--embedding-dim 256` against the committed 768-d records fails naming both profile
@@ -256,7 +263,8 @@ and A4.
   `b2_embedder_usage_errors_and_live_default`, `b3_missing_weights_send_nothing`,
   `b4_live_without_weights_stops_before_probe`, `b5_guest_only_recorded_miss_fails_closed`,
   `b5_registration_miss_fails_closed`, `b6_dimension_mismatch_names_both_profiles`, `b8_help`;
-  unit tests in `build/tests` for B10; ignored `b9_regenerate_with_real_weights`.
+  unit tests in `build/tests` for B10; ignored `b9_regenerate_with_real_weights` in the non-`e2e` binary
+  `tests/regenerate_embeddings.rs` (so `gate live` never selects it).
 - Mutation-confirmed: the profile id fields, each A4 refusal, the self-dot bound, the order
   check of B4.
 
@@ -276,7 +284,7 @@ PR a (can start now; no other slice edits these):
 PR b (after 02b merges):
 - new `crates/arc-cli/src/embedder.rs`
 - `crates/arc-cli/src/{args.rs, build.rs, lib.rs}`, `crates/arc-cli/Cargo.toml`
-- `crates/arc-cli/tests/e2e_build_cli.rs`, `crates/arc-cli/src/build/tests.rs`,
+- `crates/arc-cli/tests/{e2e_build_cli.rs, regenerate_embeddings.rs}`, `crates/arc-cli/src/build/tests.rs`,
   `crates/arc-cli/src/build/tests/guards.rs` (an injected embedder that loads, B4),
   `crates/arc-cli/src/build/tests/fixtures.rs` (generator documents the B9 command; the
   structure test allows `embeddings/`), new `crates/arc-cli/tests/fixtures/build/embeddings/*.json`
