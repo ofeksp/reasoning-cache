@@ -14,7 +14,9 @@ to today's state. The trust question (an agent may spend money) was decided by t
 
 ## Goal
 Let the manager session run the D62 live-lite check itself, without the API key ever reaching an
-agent's shell and with a hard cumulative cap of $10 per UTC calendar month across live-lite runs.
+agent's shell and with a cumulative cap of $10 per UTC calendar month across live-lite runs, which
+ordinary environment settings in the caller cannot move (A4, A9). This guards against accidents and loops, not
+against a hostile same-user process (which could read `.env` itself).
 Decision **D64**.
 
 ## Background
@@ -60,6 +62,32 @@ Facts found while writing this spec (lead, 2026-11-25):
 - [ ] No other variable from `.env` reaches the run's environment. A caller-set
   `ANTHROPIC_API_KEY` is ignored (the `.env` value wins), so the run never uses a key from the
   agent's shell.
+- [ ] The wrapper's own output never echoes the run's output through a filter: the run's report
+  is printed as the run prints it, and its key safety rests on D62 (the client redacts the key
+  from every string it records; no model text is printed). The wrapper adds no redaction pass
+  (a filter process would have to hold the key).
+
+### A9 What code and environment receive the key (spec review M1, M2)
+- [ ] The run's environment is built from an allowlist, not inherited: `PATH`, `TERM`, `LANG`/
+  `LC_ALL`, `TMPDIR`, `USER`/`LOGNAME`, `HOME` (pinned, below), `CARGO_HOME`/`RUSTUP_HOME`/
+  `RUSTUP_TOOLCHAIN` only at their defaults under the pinned home, `GATE_SLOTS`/`GATE_SLOT_WAIT`/
+  `GATE_MIN_FREE_GB`, plus the fixed `ANTHROPIC_API_KEY`, `ARC_LIVE=1`, `ARC_BUDGET_USD=0.25`. In
+  particular a caller-set `RUSTC_WRAPPER`, `CARGO_BUILD_*`, `CARGO_TARGET_*_RUNNER`,
+  `CARGO_TARGET_DIR`, `NEXTEST_*`, `RUSTFLAGS`, `LD_PRELOAD`/`DYLD_*`, `BASH_ENV`/`ENV`/
+  `SHELLOPTS`/`BASHOPTS`, `ARC_MONTHLY_BUDGET_USD`, `ARC_LEDGER_LOCK_TIMEOUT_SECS`, `ARC_RUN_ID`
+  and `XDG_*` never reach the run (the last three keep their defaults). The implementer lists the
+  final allowlist in the script header and D64.
+- [ ] `HOME` is the caller's home from the user database (passwd / directory service), not the
+  caller's `HOME`; the wrapper's own ledger read-out, lock and the run all use it, with `XDG_*`
+  cleared, so changing `HOME`/`XDG_STATE_HOME`/`XDG_CACHE_HOME` cannot point any of them at a fresh
+  ledger or lock. (The lease check keeps the caller's environment: it must find the manager's
+  lease where `/manager` wrote it.)
+- [ ] The key reaches the code of the working tree that contains the script (build scripts, tests,
+  `.config/nextest.toml` run with it). The wrapper refuses unless that tree is clean
+  (`git status --porcelain` empty: no modified, staged or untracked files; ignored files allowed)
+  and its `HEAD` is `origin/main` or an ancestor of it (the local ref; no fetch). The manager runs
+  it from the main checkout. Known gap, in D64: cargo config files in the checkout's parent
+  directories and in the default `CARGO_HOME` are the user's own and are read.
 
 ### A2 The run
 - [ ] With every check passed, the wrapper runs the existing live-lite path (D62, the same cargo
@@ -68,7 +96,7 @@ Facts found while writing this spec (lead, 2026-11-25):
   ignored. Reuse `scripts/gate`'s `run_live_lite` path, not a copy of its cargo line.
 - [ ] Non-interactive (no prompt, no read from the terminal); takes no arguments except `--help`
   (any other is a usage error).
-- [ ] Before the run it prints one line with this month's live-lite spend and what remains of the
+- [ ] Before the paid run it prints one line with this month's live-lite spend and what remains of the
   $10; after the run, the same line again (or, if the ledger can't be read then, a line saying so;
   the run's own exit code is kept).
 
@@ -91,11 +119,18 @@ Facts found while writing this spec (lead, 2026-11-25):
   with the live-lite mark. Spend of other runs does not count toward the $10 (the guard's own $200
   monthly cap still covers everything).
 - [ ] Fail closed: a ledger the guard would refuse (bad line, unsafe file or directory, lock not
-  obtained in time) refuses the run. A ledger file that does not exist yet counts as $0 spent (as
+  obtained within the guard's default lock timeout) refuses the run. A ledger file that does not exist yet counts as $0 spent (as
   the guard treats it). No per-user state directory refuses.
 - [ ] The check runs while the wrapper holds its lock (A5), so two wrapper runs can't both pass it
   on the same spend. Known gap, recorded in D64: a by-hand user run started at the same moment is
   not covered by the lock; at most one such run ($0.25) can land on top.
+- [ ] Counted from this slice's merge on: earlier live-lite runs (the user's first run, $0.001990)
+  carry no mark and are not counted (D64 says so). A killed run's open reservation counts at its
+  estimate (at most $0.25 each) for the rest of its month, as the guard counts it; fail-safe,
+  cleared only by the user editing the ledger (D18).
+- [ ] The ledger read-out is the Rust accounting (A4), so it needs a build: the wrapper builds it
+  after the cheap refusals and before anything is sent; a failed build is exit 1 and nothing is
+  sent.
 - [ ] No variable, flag or file raises the $10 or $0.25, or skips the ledger check, the lock or
   the lease check (A6).
 
@@ -103,7 +138,11 @@ Facts found while writing this spec (lead, 2026-11-25):
 - [ ] A second `scripts/live-lite` started while one runs (any worktree on the machine) refuses at
   once with a one-line message naming the holder's pid; it doesn't wait.
 - [ ] A lock left by a dead run (including `kill -9`, and a pid since reused by an unrelated
-  process) does not block the next run. The wrapper never kills anything.
+  process) does not block the next run. The wrapper never kills anything. Either an OS file lock
+  released by the kernel on exit or a pid + process-start-time record (as `scripts/manager-lease`
+  does) meets this; the implementer says which.
+- [ ] The lock is held from before the ledger check until after the post-run read-out, and
+  released on every exit path.
 
 ### A6 Manager only
 - [ ] The wrapper refuses unless `scripts/manager-lease check` succeeds for the caller (exit 0).
@@ -115,18 +154,19 @@ Facts found while writing this spec (lead, 2026-11-25):
 ### A7 Exit codes (documented in `--help` and the script header)
 | Code | Meaning |
 |---|---|
-| 0 | run passed |
-| 1 | run failed (the gate's own failure, passed through as 1), or another error |
+| 0 | run passed (or `--help`) |
+| 1 | run failed (every child exit other than 0 and 75 maps to 1, so 3-8 and 64 never come from the run), read-out build failed, or another error |
 | 3 | monthly cap would be exceeded |
 | 4 | another live-lite run holds the lock |
 | 5 | not the manager (lease check failed) |
 | 6 | ledger unreadable or invalid |
 | 7 | `.env` or key problem |
+| 8 | working tree not clean or `HEAD` not on `origin/main` (A9) |
 | 64 | usage |
 | 75 | the gate found no free slot within `GATE_SLOT_WAIT` (passed through) |
 
-Refusals happen in this order, before anything is built or sent: usage, lease, lock, key, ledger,
-cap.
+Order: usage (`--help` first, exit 0), lease, tree (A9), lock, key: before anything is built.
+Then the read-out build, ledger, cap: before anything is sent.
 
 ### A8 Rules and docs
 - [ ] `CLAUDE.md` Commands: the manager may run `scripts/live-lite` (cap $0.25 per run, $10 per
@@ -145,8 +185,8 @@ cap.
 
 ## Bounds
 - Wrapper wait time: none (lock refuses at once; the gate's own slot wait is bounded by
-  `GATE_SLOT_WAIT` if set, as for any gate). The ledger read is bounded by the guard's existing
-  lock timeout (`ARC_LEDGER_LOCK_TIMEOUT_SECS`).
+  `GATE_SLOT_WAIT` if set, as for any gate). The ledger read is bounded by the guard's default
+  ledger lock timeout (the caller's `ARC_LEDGER_LOCK_TIMEOUT_SECS` is not passed, A9).
 - Money: $0.25 per run (D62 clamp) and $10 per UTC month across live-lite runs (A4), on top of the
   guard's $200 monthly cap. Nothing excluded.
 
@@ -175,6 +215,17 @@ lease check; never the real `.env`, never the network):
 - lease: check exit 4 or 5 gives exit 5 and nothing runs; the check is called with `check`, never
   `acquire`;
 - usage: any argument other than `--help` gives 64.
+- environment (A9): a caller-set `RUSTC_WRAPPER`, `BASH_ENV`, `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES`
+  and `CARGO_TARGET_<triple>_RUNNER` pointing at a marker program: the marker never runs and the
+  stub's recorded environment has none of them; `HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME` set to a
+  fresh dir by the caller do not change the ledger or lock used (the test stubs the
+  user-database lookup, e.g. with a stub tool first on `PATH`; D64 records that a deliberately
+  faked lookup is out of scope, as this is an accident guard, Goal);
+- tree (A9): a modified, a staged and an untracked file each give exit 8; `HEAD` ahead of
+  `origin/main` gives exit 8;
+- the "never in argv" and "sends no signal" checks are observed on the stubs (the stub records its
+  argv; `kill` is stubbed on `PATH` and records calls) — the wrapper's own argv is fixed by
+  construction (it takes no arguments).
 Rust tests:
 - the live-lite month read-out equals the guard's own accounting on the same ledger (settled,
   open, released, months, other runs), and refuses every ledger the guard refuses (shared code or a
@@ -202,4 +253,13 @@ side log (a second source of truth); lease check plus rule rather than rule alon
 every other session at no cost).
 
 ## Spec review
-<to fill: path, SHA, reviewer-spec outcome>
+`reviewer-spec` on `docs/slices/M5/04b-live-lite-agent.md` at
+`4ea5d313e597ad52e779447a33ec20b0749a47f0`: 0 blockers, 3 majors, 5 minors
+(https://github.com/ofeksp/reasoning-cache/pull/165#issuecomment-7155172453). All fixed in the
+spec: M1 (child environment inherited, so `RUSTC_WRAPPER` etc. get the key) → A9 allowlist and the
+clean-tree rule, exit 8; M2 (`HOME`/`XDG_*` give a fresh ledger and lock) → A9 pinned home, Goal
+reworded as an accident guard; M3 (the Rust read-out needs a build before "nothing built") → order
+split into before-build and before-send, build failure exit 1; minors 4 (lock timeout pinned), 5
+(exit mapping), 6 (pre-mark spend, killed runs' open reservations), 7 (observation method, no
+redaction pass), 8 (lock class, held through the post-run read-out). No Codex spec review (not a
+one-way door).
