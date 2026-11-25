@@ -679,6 +679,10 @@ async fn v3_round_trip_records_provenance_and_entry_fields() {
         Some(("unknown", &[][..]))
     );
     assert!(loaded.provenance.primitives());
+    assert!(
+        !provenance(None).primitives(),
+        "a build without primitives says so"
+    );
     let record = loaded.entry_points.registry().get_exact(QUERY).unwrap();
     assert_eq!(**record, good_record(&f));
     assert_eq!(record.contracts, contracts);
