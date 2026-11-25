@@ -84,6 +84,11 @@ set +e; (cd "$repo" && scripts/install-hooks) >"$t/inst1.out" 2>&1; rc=$?; set -
 set +e; (cd "$repo" && scripts/install-hooks) >"$t/inst2.out" 2>&1; rc=$?; set -e
 [[ $rc == 0 ]] && cmp -s "$hooks/pre-push" "$scripts/git-hooks/pre-push" &&
   ok "installer re-run (prek install again): the pre-push hook is kept" || bad "installer re-run: exit $rc" "$t/inst2.out"
+# An older version of its own hook (same marker on line 2, another body) is upgraded.
+printf '#!/bin/sh\n# reasoning-cache pre-push hook (scripts/install-hooks; slice tooling/04, A2).\n# an older body\nexit 0\n' >"$hooks/pre-push"
+set +e; (cd "$repo" && scripts/install-hooks) >"$t/instold.out" 2>&1; rc=$?; set -e
+[[ $rc == 0 ]] && cmp -s "$hooks/pre-push" "$scripts/git-hooks/pre-push" &&
+  ok "installer upgrades an older version of its own hook" || bad "installer upgrade: exit $rc" "$t/instold.out"
 # prek install on its own (as a bare `prek install` would) leaves it too.
 (cd "$repo" && prek install >/dev/null 2>&1) || true
 cmp -s "$hooks/pre-push" "$scripts/git-hooks/pre-push" && ok "a later plain prek install keeps the pre-push hook" ||
@@ -260,7 +265,8 @@ g checkout -q scripts/gt.sh
 
 # A worktree whose scripts/pre-push-gate predates the ref-line interface: the hook refuses.
 commit oldgate main docs/oldgate.md
-git -C "$root" show c2bcb16:scripts/pre-push-gate >scripts/pre-push-gate; g commit -qam "old pre-push-gate"
+printf '#!/usr/bin/env bash\n# an old pre-push-gate without the interface line\nexit 0\n' >scripts/pre-push-gate
+g commit -qam "old pre-push-gate"
 commit oldcode main scripts/oldcode.sh; g checkout -q main
 g worktree add -q "$t/oldwt" oldgate
 set +e; (cd "$t/oldwt" && g push origin oldgate oldcode) >"$t/old.out" 2>&1; rc=$?; set -e
