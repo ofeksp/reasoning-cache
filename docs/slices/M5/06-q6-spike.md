@@ -48,8 +48,10 @@ Not a bug in the client; a property of how B's Phases 1–4 build requests. B's 
 top-level `cache_control` (automatic caching), which places the one breakpoint on the **last
 block** of each request. Every phase's request differs from the first bytes of the prefix on:
 the injected structured-output prompt carries that phase's schema, the system prompt is
-`B_INTRO + STRUCTURED_PREAMBLE + <phase task>` (only ~700 bytes are shared, below the 512-token
-minimum cacheable prefix), and the user message is that phase's own data object. So each phase
+`B_INTRO + STRUCTURED_PREAMBLE + <phase task>` (the shared part is about 800 bytes, roughly 200
+tokens, below the 512-token minimum cacheable prefix the claude-api reference gives for Opus 5.5
+and Haiku 5.5, `shared/prompt-caching.md`, cached 2026-11-03; even an explicit breakpoint there
+would not cache), and the user message is that phase's own data object. So each phase
 writes its whole prompt (1.25× input on the 5-minute TTL) and no later request has a matching
 prefix. The only request that can read it is a **re-ask** of the same phase, which appends turns
 to the same prefix and sends the same schema (D61 f: "so the prompt cache survives"). With no
@@ -95,14 +97,20 @@ if it exceeds $4.00 the PR says so and the lead revisits the caps before approva
 
 ## The command the user runs (after merge, from the main checkout at `origin/main`)
 ```sh
-(set -a; . ./.env; set +a; ARC_LIVE=1 ARC_Q6_SPIKE=1 ARC_BUDGET_USD=4 \
+(set -a; . ./.env; set +a; exec env -i HOME="$HOME" PATH="$PATH" \
+  ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY" ARC_LIVE=1 ARC_Q6_SPIKE=1 ARC_BUDGET_USD=4 \
   cargo nextest run -p arc-build --all-features --locked --no-tests=fail \
   --run-ignored only -E 'binary(=e2e_q6_spike)' --no-capture --retries 0)
 ```
+`env -i` hands cargo, its build scripts and the test only `HOME`, `PATH`, the key and the three
+run variables (spec review m2: plain `set -a` would export every `.env` entry, `HF_TOKEN`
+included, to every build script).
 It does not go through `scripts/gate` (a parallel tooling slice owns `scripts/`); `--retries 0`
-for the same reason as D62 (a retry is a new process, run id and cap). Agents cannot run it:
-settings deny `ARC_LIVE=1` (`docs/ORCHESTRATION.md`, Principle 5), and the manager's D64
-standing approval covers `scripts/live-lite` only. Expected wall time: 5–15 minutes (six Opus
+for the same reason as D62 (a retry is a new process, run id and cap). Agents never run it `[none]`: the settings' `ARC_LIVE=1` deny is a
+prefix rule and does not match a command that starts with `(set -a`, so the barriers are that
+`.env` is unreadable to agents, the key is not in their environment (checked 2026-11-25,
+Follow-ups row of M5/04) and CLAUDE.md; the manager's D64 standing approval covers
+`scripts/live-lite` only (spec review m1). Expected wall time: 5–15 minutes (six Opus
 calls at effort `high`, sequential). Afterwards the fixtures under
 `crates/arc-build/tests/fixtures/q6_spike/` are committed in a small PR; the replayed test then
 runs in `gate test`.
@@ -114,12 +122,14 @@ runs in `gate test`.
   reply** as the transcript (D20), not a fixed one; J judges `live-lite`'s fixed case once
   (committee of one); T extracts the parameters **Phase 3 returned** from the seed query
   (`Builder::extract_parameters`, Stage 2's own path). No Phase 5, no generated code built or
-  run, no calibration pairs, no container. At most 7 paid requests (A6).
+  run, no calibration pairs, no container. At most 7 `complete` calls (the client's own transport
+  retries inside a call are each reserved and settled by the guard, D34).
 - [ ] **A2 Opt-in.** The live test is `#[ignore = "live: …"]` in a test binary named
-  `e2e_q6_spike`. It refuses before any call (an error naming the variable, never a value) unless
-  `ARC_LIVE=1`, `ANTHROPIC_API_KEY` and `ARC_BUDGET_USD` are set. Without `ARC_Q6_SPIKE=1` it
-  makes no call and passes with a printed "skipped" line, so a plain `scripts/gate live` neither
-  spends on it nor re-records its fixtures.
+  `e2e_q6_spike`. Order: first, without `ARC_Q6_SPIKE=1` it makes no call, touches no file
+  and passes with a printed "skipped" line whatever else is set, so a plain `scripts/gate live`
+  neither spends on it nor re-records its fixtures; then it refuses before any call (an error
+  naming the variable, never a value) unless `ARC_LIVE=1`, `ANTHROPIC_API_KEY` and a valid
+  `ARC_BUDGET_USD` are set; then A7's directory check.
 - [ ] **A3 Production models.** The live client is built from a masked environment: only
   `ARC_LIVE`, `ANTHROPIC_API_KEY`, `ARC_HTTP_TIMEOUT_SECS`, `ARC_MONTHLY_BUDGET_USD` and
   `ARC_LEDGER_LOCK_TIMEOUT_SECS` pass through; every `ARC_MODEL_*`, `ARC_EFFORT_*`,
@@ -134,9 +144,12 @@ runs in `gate test`.
   not count it).
 - [ ] **A5 Worst-case figure.** A fake test (in `gate test`) computes the worst-case spend of the
   plan from the run's actual requests with the assumptions stated in "Cost of one run" (S's reply
-  and each carried artifact at its cap, every reply at full `max_tokens`, the guard's own
-  `PriceTable::max_cost`), prints it and the largest single reservation, and asserts the sum is
-  ≤ `Q6_CAP`. The PR quotes both numbers; the handoff repeats them with this spec's expected
+  and each carried artifact at its cap, written without escaping, every reply at full
+  `max_tokens`, the guard's own `PriceTable::max_cost`), prints it and the largest single
+  reservation, and asserts the sum is ≤ `Q6_CAP`. It also prints D62's padded figure (every
+  carried byte escaped six times), which exceeds the cap (~$6.8): accepted, since the guard
+  refuses any call that would pass the cap, so such a run stops early and spends at most $4.00
+  (spec review m3). The PR quotes both numbers; the handoff repeats them with this spec's expected
   figure.
 - [ ] **A6 Fixed run settings.** `max_format_retries` 0 (a reply a host validator refuses is
   reported as invalid with its first problem through `display_safe`; nothing is echoed back);
@@ -146,7 +159,8 @@ runs in `gate test`.
   scan) into `crates/arc-build/tests/fixtures/q6_spike/`. The live test refuses before any call
   if that directory exists and is not empty (delete it to re-record), so fixtures of two
   sessions never mix. A record error fails the run after its report is printed. The report of
-  A8, without model text, is also written there as `report.txt`.
+  A8, without model text, is also written there as `report.txt`, through the same
+  secret scan as the fixtures (a hit refuses the write and fails the run).
 - [ ] **A8 Report.** Printed at the end of every run, pass or fail, built from `CallRecord`s like
   `live-lite`'s (no model text; stop reasons by known name; errors through `display_safe`):
   (a) one line per call: role, step, served model, input / output / cache read / cache write
@@ -154,8 +168,9 @@ runs in `gate test`.
   and the step's wall time in milliseconds; (b) per-role and run totals, and the guard's
   `RunReport`; (c) **N check**: the largest excess over all structured calls, its call, N
   (`structured_output_tokens`), and a status `ok` (< 80% of N), `close` (80–100%) or `over`
-  (> N), per model; (d) **prompt cache**: B's summed cache-write and cache-read tokens, with
-  the line "reads possible only on a re-ask; this run makes none (max_format_retries 0)";
+  (> N), per model; (d) **prompt cache**: B's summed cache-write and cache-read tokens, and
+  the number of B re-asks (0 under A6); the explanation "reads are possible only on a re-ask"
+  is printed only when both the re-asks and the reads are 0, otherwise the numbers alone;
   (e) one outcome line per planned step (pass, schema, invalid, too large, truncated, refused,
   cap, setup, transport, other, skipped) and the tries per step (always 1 here); (f) PASS only if
   every step passed and the plumbing holds as in D62 (every reply carries usage, no charge above
@@ -163,13 +178,19 @@ runs in `gate test`.
   open, no record error).
 - [ ] **A9 Replayed counterpart.** A test **not** named `e2e*` (so `gate test` runs it) replays
   the run from `crates/arc-build/tests/fixtures/q6_spike/` with the same role configs and run
-  settings, offline and free. If the directory does not exist it prints "skipped: no Q6 fixtures
-  yet" and passes; this is the only skip. If it exists, it must hold `report.txt` and every
-  planned request must be found (a replay miss fails), and the replayed report must equal the
-  recorded `report.txt` on every line except wall times and the guard/ledger lines.
+  settings, offline and free. If the directory does not exist, or exists and is empty, it
+  prints "skipped: no Q6 fixtures yet" and passes; this is the only skip. Otherwise it must hold
+  `report.txt`, every planned request must be found (a replay miss fails), and the replayed run
+  must reproduce the recorded report's **replay-stable part**: every outcome line (with tries),
+  and per call the role, step, served model, the four token counts, request, format and schema
+  bytes, excess and stop reason, plus the N-check and prompt-cache lines. Reservations, costs,
+  the guard's `RunReport`, the guard-based plumbing checks and wall times are not compared: a
+  replay client is free and never reserves or settles (`LlmClient::complete`, `Mode::Free`;
+  spec review M1). The plumbing check that applies to a free client (every reply carries usage)
+  still holds.
 - [ ] **A10 Record → replay proof.** A fake test (in `gate test`, no network) runs the whole
   driver against scripted Opus-shaped replies with recording into a temp directory, then runs
-  A9's replay over that directory and gets an identical report (same exceptions), so the path
+  A9's replay over that directory and reproduces its replay-stable part, so the path
   the user's money pays for is proven before it is used. It also proves: A2's skip and refusals;
   A3's masking (a hostile environment with model, effort, max-tokens, base-URL, run-id and
   fixture-dir overrides changes no request); A7's non-empty-directory refusal (zero transport
@@ -216,4 +237,11 @@ live test and would re-record); production `max_reply_bytes` 128 KiB (the worst 
 far above any sensible cap); re-asks on (cost ×3, nothing echoed back is the safer rule).
 
 ## Spec review
-Pending.
+`reviewer-spec` on `docs/slices/M5/06-q6-spike.md` at `72a15fc28e95890188646d1f98b8b9950bfc268b`:
+0 blocker, 1 major, 8 minor
+(https://github.com/ofeksp/reasoning-cache/pull/176#issuecomment-7159044600). All fixed in the
+next commit: M1 (replay comparison limited to the replay-stable part, A9/A10), m1 (who can run
+the command), m2 (`env -i`), m3 (padded figure stated and accepted), m4 (cache minimum sourced,
+shared-prefix size measured), m5 (A8 d conditional), m6 (`report.txt` scanned), m7 (empty
+directory skips, partial fails), m8 (`complete` calls), m9 (A2 order). No Codex spec review (not a
+one-way door).
