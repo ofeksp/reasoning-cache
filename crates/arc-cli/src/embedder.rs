@@ -73,6 +73,20 @@ pub(crate) fn check_records_location(
     weights: &Path,
     store: &Path,
 ) -> Result<(), String> {
+    // An empty path is not a directory, and a `..` component would make the comparison below
+    // lexical rather than the kernel's (as `check_store_path` refuses it for the store).
+    if records.as_os_str().is_empty() {
+        return Err("--record-embeddings: the directory is empty; name a directory".to_owned());
+    }
+    if records
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(format!(
+            "--record-embeddings {}: the path has a `..` component; name the directory without it",
+            safe_path(records)
+        ));
+    }
     let resolve =
         |p: &Path| canonical_prefix(&std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()));
     let (r, w, s) = (resolve(records), resolve(weights), resolve(store));
@@ -105,14 +119,6 @@ pub(crate) fn embed_error(e: &EmbedError) -> String {
                 s(&problem.to_string())
             )
         }
-        RecordError::UnsupportedProfile(id) => format!(
-            "embedding profile {} cannot be recorded (unsupported dimension or batch limit)",
-            s(id)
-        ),
-        RecordError::Missing { key, text_bytes } => format!(
-            "no recorded embedding with key {} (for a text of {text_bytes} bytes)",
-            s(key)
-        ),
         RecordError::ProfileMismatch {
             file,
             expected,
@@ -127,9 +133,6 @@ pub(crate) fn embed_error(e: &EmbedError) -> String {
         RecordError::Invalid { file, problem } => {
             format!("{} is invalid: {}", s(file), s(&problem.to_string()))
         }
-        RecordError::BatchTooLarge { got, max } => {
-            format!("batch of {got} texts exceeds the profile's max_batch {max}")
-        }
         RecordError::Oversize { file, size, max } => format!(
             "record {} would be {size} bytes, over the cap of {max}",
             s(file)
@@ -142,6 +145,11 @@ pub(crate) fn embed_error(e: &EmbedError) -> String {
         RecordError::UnboundRecords { dir } => format!(
             "embeddings directory {} holds records but no {PROFILE_MARKER:?} marker; record \
              into an empty directory",
+            s(dir)
+        ),
+        RecordError::NotEmpty { dir } => format!(
+            "embeddings directory {} already holds a profile marker or records; a live build \
+             records only into a directory without them",
             s(dir)
         ),
         RecordError::Write { file, message } => {
@@ -177,6 +185,13 @@ fn recorded(args: &BuildArgs) -> Result<Selected, String> {
         embedder: Arc::new(embedder),
         line,
     })
+}
+
+/// Whether a recording run reuses existing records (D63 f amended): only a replayed (free)
+/// build does; a live (paid) build's recorder is write-only, so nothing in the directory can
+/// steer it.
+pub(crate) fn recording_reuses_records(args: &BuildArgs) -> bool {
+    args.replay.is_some()
 }
 
 /// The weight directory (D63 b, i): `ARC_GEMMA_DIR` (empty is an error, not "unset"), else
@@ -238,7 +253,12 @@ mod real {
             None => (Arc::new(model), String::new()),
             Some(records) => {
                 create_records_dir(records)?;
-                let recorder = RecordingEmbedder::gemma(&model, records).map_err(|e| {
+                let recorder = if super::recording_reuses_records(args) {
+                    RecordingEmbedder::gemma(&model, records)
+                } else {
+                    RecordingEmbedder::gemma_write_only(&model, records)
+                };
+                let recorder = recorder.map_err(|e| {
                     format!(
                         "--record-embeddings {}: {}",
                         safe_path(records),
@@ -457,6 +477,53 @@ mod tests {
         check_records_location(&tmp.path().join("weights2"), &w, &s).unwrap();
     }
 
+    /// Tests r2 major, rust/security r2 m1: a `..` component cannot route the records into
+    /// the weights or the store past the location check (the kernel would follow a symlink
+    /// before the `..`, a lexical comparison would not): any `..` is refused, for both targets.
+    #[test]
+    fn rt_dotdot_does_not_bypass_the_location_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (w, s) = (tmp.path().join("weights"), tmp.path().join("store"));
+        for d in [&w, &s] {
+            std::fs::create_dir(d).unwrap();
+        }
+        // `hop` is a symlink into a deeper directory, so `hop/..` is not what it looks like.
+        let deep = w.join("a");
+        std::fs::create_dir(&deep).unwrap();
+        let hop = tmp.path().join("hop");
+        std::os::unix::fs::symlink(&deep, &hop).unwrap();
+        for records in [
+            hop.join("../rec"),
+            tmp.path().join("other/../weights/rec"),
+            tmp.path().join("other/../store/rec"),
+            s.join("x/../rec"),
+        ] {
+            let e = check_records_location(&records, &w, &s).unwrap_err();
+            assert!(
+                e.contains("has a `..` component"),
+                "{}: {e}",
+                records.display()
+            );
+        }
+    }
+
+    /// Rust r2 m2: an empty `--record-embeddings` is refused, never the working directory.
+    #[test]
+    fn an_empty_records_directory_is_refused() {
+        let e = check_records_location(Path::new(""), Path::new("w"), Path::new("s")).unwrap_err();
+        assert!(e.contains("the directory is empty"), "{e}");
+    }
+
+    /// D63 f amended: only a replayed build's recorder reuses records; a live one is
+    /// write-only.
+    #[test]
+    fn only_a_replayed_recording_reuses_records() {
+        let mut a = args(EmbedderSource::Gemma, None);
+        assert!(!recording_reuses_records(&a));
+        a.replay = Some("r".into());
+        assert!(recording_reuses_records(&a));
+    }
+
     /// Rust r1 minor, tests m1: each record error is printed from its own fields, every path
     /// escaped on its own: a long path does not cut what follows it, and nothing is garbled.
     #[test]
@@ -523,6 +590,10 @@ mod tests {
             (
                 RecordError::UnboundRecords { dir: long.clone() },
                 "record into an empty directory",
+            ),
+            (
+                RecordError::NotEmpty { dir: long.clone() },
+                "a live build records only into a directory without them",
             ),
             (
                 RecordError::Write {

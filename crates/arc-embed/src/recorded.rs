@@ -31,7 +31,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -300,6 +300,17 @@ pub enum RecordError {
         /// The directory, as given.
         dir: String,
     },
+    /// A write-only recorder (a live build, D63 f) was given a directory that already holds a
+    /// profile marker or a record: it records only into a directory without either, so nothing
+    /// in the directory can steer the run.
+    #[error(
+        "embeddings directory {dir:?} already holds a profile marker or records; a live build \
+         records only into a directory without them"
+    )]
+    NotEmpty {
+        /// The directory, as given.
+        dir: String,
+    },
     /// Writing a record or the marker failed.
     #[error("cannot write {file:?}: {message}")]
     Write {
@@ -343,6 +354,70 @@ impl Records {
     /// it must name `profile`; if there is none, `bind` writes it (a recorder), else the
     /// directory stays unbound (a replayer, whose records are still checked one by one).
     fn open(dir: PathBuf, profile: &EmbeddingProfile, bind: bool) -> Result<Self, RecordError> {
+        let records = Self::open_handle(dir, profile, bind)?;
+        if records.read_marker()?.is_none() && bind {
+            // A recorder binds only an empty directory: records without a marker are of an
+            // unknown profile (a replayer may still read them, checking each record).
+            if records
+                .handle
+                .has_records(MAX_UNBOUND_SCAN_ENTRIES, false)
+                .map_err(|problem| records.dir_error(problem))?
+            {
+                return Err(RecordError::UnboundRecords {
+                    dir: records.shown.display().to_string(),
+                });
+            }
+            if !records.publish_marker()? {
+                // Written meanwhile by another recorder: it must be ours.
+                records.read_marker()?;
+            }
+        }
+        Ok(records)
+    }
+
+    /// Opens `dir` for a write-only recorder (a live build, D63 f amended): the directory must
+    /// hold neither a profile marker nor a record (scanned by name; nothing in it is read), and
+    /// the marker is then written by this recorder, never replacing one.
+    fn open_fresh(dir: PathBuf, profile: &EmbeddingProfile) -> Result<Self, RecordError> {
+        let records = Self::open_handle(dir, profile, true)?;
+        let not_empty = || RecordError::NotEmpty {
+            dir: records.shown.display().to_string(),
+        };
+        if records
+            .handle
+            .has_records(MAX_UNBOUND_SCAN_ENTRIES, true)
+            .map_err(|problem| records.dir_error(problem))?
+        {
+            return Err(not_empty());
+        }
+        if !records.publish_marker()? {
+            return Err(not_empty());
+        }
+        Ok(records)
+    }
+
+    fn dir_error(&self, problem: DirProblem) -> RecordError {
+        RecordError::Directory {
+            dir: self.shown.display().to_string(),
+            problem,
+        }
+    }
+
+    /// Publishes this profile's marker; `false` if a marker already exists.
+    fn publish_marker(&self) -> Result<bool, RecordError> {
+        let line = format!("{}\n", self.profile);
+        self.handle
+            .publish(PROFILE_MARKER, line.as_bytes())
+            .map_err(|e| self.write_error(PROFILE_MARKER, &e))
+    }
+
+    /// Opens `dir` (a directory, not a symlink) under `profile`; a recorder's (`private`) must
+    /// be owned by this user and not group or world writable. Nothing in it is read.
+    fn open_handle(
+        dir: PathBuf,
+        profile: &EmbeddingProfile,
+        private: bool,
+    ) -> Result<Self, RecordError> {
         let id = profile.id();
         if !MATRYOSHKA_DIMS.contains(&profile.dim) || profile.max_batch == 0 {
             return Err(RecordError::UnsupportedProfile(id.to_string()));
@@ -351,7 +426,7 @@ impl Records {
             dir: dir.display().to_string(),
             problem,
         })?;
-        if bind {
+        if private {
             // Recording only: nobody else may write a directory whose records are trusted and
             // published (Codex r1 B1); checked on the handle opened above.
             handle
@@ -361,39 +436,13 @@ impl Records {
                     problem,
                 })?;
         }
-        let records = Self {
+        Ok(Self {
             shown: dir,
             handle,
             profile: id,
             dim: profile.dim,
             max_batch: profile.max_batch,
-        };
-        if records.read_marker()?.is_none() && bind {
-            // A recorder binds only an empty directory: records without a marker are of an
-            // unknown profile (a replayer may still read them, checking each record).
-            if records
-                .handle
-                .has_records(MAX_UNBOUND_SCAN_ENTRIES)
-                .map_err(|problem| RecordError::Directory {
-                    dir: records.shown.display().to_string(),
-                    problem,
-                })?
-            {
-                return Err(RecordError::UnboundRecords {
-                    dir: records.shown.display().to_string(),
-                });
-            }
-            let line = format!("{}\n", records.profile);
-            let published = records
-                .handle
-                .publish(PROFILE_MARKER, line.as_bytes())
-                .map_err(|e| records.write_error(PROFILE_MARKER, &e))?;
-            if !published {
-                // Written meanwhile by another recorder: it must be ours.
-                records.read_marker()?;
-            }
-        }
-        Ok(records)
+        })
     }
 
     /// The marker's profile id, checked against ours; `None` if there is no marker.
@@ -579,19 +628,7 @@ impl Records {
     /// the open directory, so a crash leaves no half file under a record's name.
     fn write(&self, text: &str, vector: Embedding) -> Result<Embedding, RecordError> {
         let name = record_file_name(text);
-        let bytes = self.encode(text, &vector);
-        if u64::try_from(bytes.len()).map_or(true, |n| n > RECORD_MAX_BYTES) {
-            return Err(RecordError::Oversize {
-                file: self.file(&name),
-                size: bytes.len(),
-                max: RECORD_MAX_BYTES,
-            });
-        }
-        if self
-            .handle
-            .publish(&name, &bytes)
-            .map_err(|e| self.write_error(&name, &e))?
-        {
+        if self.publish(text, &vector)? {
             return Ok(vector);
         }
         // Recorded meanwhile (another thread or process): that record wins, as any existing
@@ -600,6 +637,23 @@ impl Records {
             file: self.file(&name),
             message: "the existing record disappeared".to_owned(),
         })
+    }
+
+    /// Publishes `vector`'s record for `text` (cap checked before anything is written; whole,
+    /// never replacing); `false` if a record of that name already exists, which is not read.
+    fn publish(&self, text: &str, vector: &Embedding) -> Result<bool, RecordError> {
+        let name = record_file_name(text);
+        let bytes = self.encode(text, vector);
+        if u64::try_from(bytes.len()).map_or(true, |n| n > RECORD_MAX_BYTES) {
+            return Err(RecordError::Oversize {
+                file: self.file(&name),
+                size: bytes.len(),
+                max: RECORD_MAX_BYTES,
+            });
+        }
+        self.handle
+            .publish(&name, &bytes)
+            .map_err(|e| self.write_error(&name, &e))
     }
 }
 
@@ -673,6 +727,9 @@ impl Embedder for RecordedEmbedder {
 pub struct RecordingEmbedder {
     inner: Arc<dyn Embedder>,
     records: Records,
+    /// Write-only mode (a live build, D63 f amended): the first vector computed per text in
+    /// this run; records are published but never read.
+    written: Option<Mutex<HashMap<String, Embedding>>>,
 }
 
 impl fmt::Debug for RecordingEmbedder {
@@ -680,6 +737,7 @@ impl fmt::Debug for RecordingEmbedder {
         f.debug_struct("RecordingEmbedder")
             .field("inner", &self.inner)
             .field("records", &self.records)
+            .field("write_only", &self.written.is_some())
             .finish()
     }
 }
@@ -702,6 +760,54 @@ impl RecordingEmbedder {
     ) -> Result<Self, EmbedError> {
         let profile = inner.profile();
         Self::with_profile(Arc::new(inner.clone()), &profile, dir)
+    }
+
+    /// A write-only recorder of `inner`'s vectors into `dir` (a live, paid build; D63 f
+    /// amended): `dir` must hold neither a profile marker nor a record, the marker is written
+    /// first, each text's first vector of this run is kept in memory and published, and no
+    /// record is ever read, so nothing another account can write into `dir` steers the run (a
+    /// record that appears at a name meanwhile is left alone, and this run keeps its vector).
+    ///
+    /// # Errors
+    /// As [`RecordingEmbedder::gemma`], and [`RecordError::NotEmpty`] if `dir` holds a marker
+    /// or a record.
+    #[cfg(feature = "gemma")]
+    pub fn gemma_write_only(
+        inner: &crate::GemmaEmbedder,
+        dir: impl Into<PathBuf>,
+    ) -> Result<Self, EmbedError> {
+        let profile = inner.profile();
+        Self::with_profile_write_only(Arc::new(inner.clone()), &profile, dir)
+    }
+
+    /// [`RecordingEmbedder::gemma_write_only`] for any embedder `profile` describes
+    /// (crate-private, as [`RecordingEmbedder::with_profile`]).
+    ///
+    /// # Errors
+    /// As [`RecordingEmbedder::gemma_write_only`].
+    #[cfg_attr(
+        not(feature = "gemma"),
+        allow(
+            dead_code,
+            reason = "recording needs a real embedder (gemma); tests use it"
+        )
+    )]
+    pub(crate) fn with_profile_write_only(
+        inner: Arc<dyn Embedder>,
+        profile: &EmbeddingProfile,
+        dir: impl Into<PathBuf>,
+    ) -> Result<Self, EmbedError> {
+        if inner.dim() != profile.dim {
+            return Err(EmbedError::DimensionMismatch {
+                expected: profile.dim,
+                got: inner.dim(),
+            });
+        }
+        Ok(Self {
+            inner,
+            records: Records::open_fresh(dir.into(), profile)?,
+            written: Some(Mutex::new(HashMap::new())),
+        })
     }
 
     /// Records `inner`'s vectors under `profile`, which must describe `inner`: crate-private, so
@@ -733,6 +839,7 @@ impl RecordingEmbedder {
         Ok(Self {
             inner,
             records: Records::open(dir.into(), profile, true)?,
+            written: None,
         })
     }
 
@@ -749,6 +856,9 @@ impl Embedder for RecordingEmbedder {
 
     fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
         self.records.check_batch(texts.len())?;
+        if let Some(written) = &self.written {
+            return self.embed_write_only(written, texts);
+        }
         let mut known: HashMap<&str, Embedding> = HashMap::new();
         let mut fresh: Vec<&str> = Vec::new();
         for &text in texts {
@@ -786,6 +896,56 @@ impl Embedder for RecordingEmbedder {
                 known.get(t).cloned().ok_or(EmbedError::BadOutputCount {
                     expected: texts.len(),
                     got: known.len(),
+                })
+            })
+            .collect()
+    }
+}
+
+impl RecordingEmbedder {
+    /// Write-only `embed`: vectors of this run from memory, new ones computed once (in one
+    /// batch), kept and published; no record is read (D63 f amended).
+    fn embed_write_only(
+        &self,
+        written: &Mutex<HashMap<String, Embedding>>,
+        texts: &[&str],
+    ) -> Result<Vec<Embedding>, EmbedError> {
+        let mut memory = written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut fresh: Vec<&str> = Vec::new();
+        for &text in texts {
+            if !memory.contains_key(text) && !fresh.contains(&text) {
+                fresh.push(text);
+            }
+        }
+        if !fresh.is_empty() {
+            let computed = self.inner.embed(&fresh)?;
+            if computed.len() != fresh.len() {
+                return Err(EmbedError::BadOutputCount {
+                    expected: fresh.len(),
+                    got: computed.len(),
+                });
+            }
+            if let Some(v) = computed.iter().find(|v| v.dim() != self.records.dim) {
+                return Err(EmbedError::DimensionMismatch {
+                    expected: self.records.dim,
+                    got: v.dim(),
+                });
+            }
+            for (text, vector) in fresh.into_iter().zip(computed) {
+                // `false`: a record appeared at the name meanwhile; it is not read, and this
+                // run keeps its own vector.
+                self.records.publish(text, &vector)?;
+                memory.insert(text.to_owned(), vector);
+            }
+        }
+        texts
+            .iter()
+            .map(|t| {
+                memory.get(*t).cloned().ok_or(EmbedError::BadOutputCount {
+                    expected: texts.len(),
+                    got: memory.len(),
                 })
             })
             .collect()

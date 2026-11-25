@@ -1437,9 +1437,10 @@ fn assert_fails_closed_on_the_miss_of(sandbox: &Sandbox, fixtures: &Path, text_m
     assert!(!store.join("manifest.json").exists());
 }
 
-/// B5 (i): the one missing record is of a text only a dispatched function embeds (the root's
-/// output description, through its `store` import), every registration record present: the
-/// build fails closed. So the guest path embeds with the selected (recorded) embedder: a fake
+/// B5 (i), as amended: the one missing record is of a text only a guest import embeds (the
+/// guest imports `do`, `load` and `store` share one embedder; this is the root's output
+/// description, embedded only by its `store`), every registration record present: the build
+/// fails closed. So the guest import path embeds with the selected (recorded) embedder: a fake
 /// would never miss.
 #[test]
 fn b5_guest_only_recorded_miss_fails_closed() {

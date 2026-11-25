@@ -1421,3 +1421,175 @@ fn the_unbound_scan_is_bounded() {
     assert_eq!(recorder_dir_problem(&dir), None, "at the limit");
     assert_eq!(MAX_UNBOUND_SCAN_ENTRIES, 4096);
 }
+
+/// An embedder that gives each text another text's vector (so its records are valid but hold
+/// other bits than [`Scripted`]'s).
+#[derive(Debug)]
+struct Shifted(Arc<Scripted>);
+
+impl Embedder for Shifted {
+    fn dim(&self) -> usize {
+        self.0.dim
+    }
+
+    fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
+        Ok(texts
+            .iter()
+            .map(|t| self.0.single(&format!("{t} shifted")))
+            .collect())
+    }
+}
+
+/// A valid record of `text` under the 768-d profile, with [`Shifted`]'s vector, written in a
+/// directory of its own; returns that directory (kept alive) and the record's path.
+fn planted_record(text: &str) -> (tempfile::TempDir, PathBuf) {
+    let (tmp, dir) = records_dir();
+    RecordingEmbedder::with_profile(Arc::new(Shifted(Scripted::new(768))), &profile(768), &dir)
+        .unwrap()
+        .embed(&[text])
+        .unwrap();
+    let path = dir.join(record_file_name(text));
+    (tmp, path)
+}
+
+fn write_only(inner: Arc<dyn Embedder>, dir: &Path) -> Result<RecordingEmbedder, EmbedError> {
+    RecordingEmbedder::with_profile_write_only(inner, &profile(768), dir)
+}
+
+/// Round 2 (D63 f amended): a write-only recorder (a live build) refuses a directory holding
+/// a valid record or a profile marker, typed, before writing anything; an empty one (or one
+/// with unrelated files) is bound by its marker.
+#[test]
+fn write_only_recorder_refuses_a_directory_with_records_or_marker() {
+    let (_keep, record) = planted_record("t");
+    let (_tmp, dir) = records_dir();
+    std::fs::copy(&record, dir.join(record_file_name("t"))).unwrap();
+    let err = record_err(
+        write_only(Scripted::new(768), &dir)
+            .map(|_| ())
+            .unwrap_err(),
+    );
+    assert!(matches!(err, RecordError::NotEmpty { .. }), "{err:?}");
+    assert!(!dir.join(PROFILE_MARKER).exists(), "nothing written");
+
+    let (_tmp, dir) = records_dir();
+    let marker = format!("{}\n", profile(768).id());
+    std::fs::write(dir.join(PROFILE_MARKER), &marker).unwrap();
+    let err = record_err(
+        write_only(Scripted::new(768), &dir)
+            .map(|_| ())
+            .unwrap_err(),
+    );
+    assert!(matches!(err, RecordError::NotEmpty { .. }), "{err:?}");
+    assert!(
+        err.to_string().contains("a live build records only into"),
+        "{err}"
+    );
+
+    let (_tmp, dir) = records_dir();
+    std::fs::write(dir.join("notes.txt"), b"x").unwrap();
+    write_only(Scripted::new(768), &dir).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.join(PROFILE_MARKER)).unwrap(),
+        marker
+    );
+    // The owner and mode checks still apply.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_tmp, dir) = records_dir();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let err = record_err(
+            write_only(Scripted::new(768), &dir)
+                .map(|_| ())
+                .unwrap_err(),
+        );
+        assert!(
+            matches!(
+                err,
+                RecordError::Directory {
+                    problem: DirProblem::SharedWritable { .. },
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+}
+
+/// An embedder that plants a valid record of `text` (other bits) into the records directory
+/// the first time it is asked, then answers as [`Scripted`].
+#[derive(Debug)]
+struct Planting {
+    inner: Arc<Scripted>,
+    record: PathBuf,
+    into: PathBuf,
+}
+
+impl Embedder for Planting {
+    fn dim(&self) -> usize {
+        self.inner.dim
+    }
+
+    fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
+        if !self.into.exists() {
+            std::fs::copy(&self.record, &self.into).unwrap();
+        }
+        self.inner.embed(texts)
+    }
+}
+
+/// Round 2 (D63 f amended): a write-only recorder never reads a record. One planted at a
+/// text's name while the run computes it is left alone, and the run keeps its own vector, also
+/// on a later call (from memory, not recomputed).
+#[test]
+fn write_only_recorder_never_reads_a_record_planted_mid_run() {
+    let (_keep, record) = planted_record("t");
+    let (_tmp, dir) = records_dir();
+    let scripted = Scripted::new(768);
+    let planting = Arc::new(Planting {
+        inner: Arc::clone(&scripted),
+        record: record.clone(),
+        into: dir.join(record_file_name("t")),
+    });
+    let recorder = write_only(planting, &dir).unwrap();
+    let own = scripted.single("t");
+    let first = recorder.embed(&["t"]).unwrap();
+    assert_eq!(bits(&first), bits(std::slice::from_ref(&own)));
+    assert_eq!(
+        std::fs::read(dir.join(record_file_name("t"))).unwrap(),
+        std::fs::read(&record).unwrap(),
+        "the planted record was not replaced"
+    );
+    let again = recorder.embed(&["t", "t"]).unwrap();
+    assert_eq!(bits(&again), bits(&[own.clone(), own]));
+    assert_eq!(
+        scripted.calls(),
+        vec![vec!["t".to_owned()]],
+        "computed once"
+    );
+    // A text without a planted record is published.
+    recorder.embed(&["u"]).unwrap();
+    let replay = RecordedEmbedder::open(&dir, &profile(768)).unwrap();
+    assert_eq!(
+        bits(&replay.embed(&["u"]).unwrap()),
+        bits(&[scripted.single("u")])
+    );
+}
+
+/// Rust r2 m2: an empty records path is missing, never the working directory.
+#[test]
+fn an_empty_records_path_is_missing() {
+    for result in [
+        RecordedEmbedder::open("", &profile(768)).map(|_| ()),
+        RecordingEmbedder::with_profile(Scripted::new(768), &profile(768), "").map(|_| ()),
+        write_only(Scripted::new(768), Path::new("")).map(|_| ()),
+    ] {
+        match result.unwrap_err() {
+            EmbedError::Record(RecordError::Directory { problem, .. }) => {
+                assert_eq!(problem, DirProblem::Missing);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}

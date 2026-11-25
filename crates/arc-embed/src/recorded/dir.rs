@@ -23,17 +23,13 @@ fn classify(path: &Path, open_error: &std::io::Error) -> DirProblem {
 /// `path` without trailing separators and `.` components (Codex r1 B2): `link/` or `link/.`
 /// would make the kernel resolve a final symlink `link` despite `O_NOFOLLOW`, so they are
 /// opened (and refused) as `link`. A path ending in `..` is refused: it resolves through
-/// whatever its parent component names. An empty result is `.`.
+/// whatever its parent component names.
 fn normalized(path: &Path) -> Result<PathBuf, DirProblem> {
     if path.components().next_back() == Some(Component::ParentDir) {
         return Err(DirProblem::ParentComponent);
     }
-    let normal: PathBuf = path.components().collect();
-    Ok(if normal.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        normal
-    })
+    // An empty path stays empty (and is then missing), never `.` (rust r2 m2).
+    Ok(path.components().collect())
 }
 
 /// The error of a publish where no rename that never replaces exists.
@@ -160,10 +156,15 @@ mod unix {
             result
         }
 
-        /// Whether the directory holds a record file (a `<64 hex>.json` name), read through the
-        /// handle; stops at the first one. More than `max` entries (`.` and `..` not counted)
-        /// is [`DirProblem::TooManyEntries`].
-        pub(in crate::recorded) fn has_records(&self, max: usize) -> Result<bool, DirProblem> {
+        /// Whether the directory holds a record file (a `<64 hex>.json` name), or with `marker`
+        /// also the profile marker, by name through the handle (nothing is read); stops at the
+        /// first one. More than `max` entries (`.` and `..` not counted) is
+        /// [`DirProblem::TooManyEntries`].
+        pub(in crate::recorded) fn has_records(
+            &self,
+            max: usize,
+            marker: bool,
+        ) -> Result<bool, DirProblem> {
             let io = |e: Errno| DirProblem::Io(std::io::Error::from(e).to_string());
             let mut seen = 0usize;
             for entry in rustix::fs::Dir::read_from(&self.fd).map_err(io)? {
@@ -176,7 +177,7 @@ mod unix {
                 if seen > max {
                     return Err(DirProblem::TooManyEntries { max });
                 }
-                if super::is_record_name(&name) {
+                if super::is_record_name(&name) || (marker && name == crate::PROFILE_MARKER) {
                     return Ok(true);
                 }
             }
@@ -289,13 +290,22 @@ mod portable {
             Err(super::unsupported())
         }
 
-        pub(in crate::recorded) fn has_records(&self, max: usize) -> Result<bool, DirProblem> {
+        pub(in crate::recorded) fn has_records(
+            &self,
+            max: usize,
+            marker: bool,
+        ) -> Result<bool, DirProblem> {
             let io = |e: std::io::Error| DirProblem::Io(e.to_string());
             for (seen, entry) in std::fs::read_dir(&self.path).map_err(io)?.enumerate() {
                 if seen >= max {
                     return Err(DirProblem::TooManyEntries { max });
                 }
-                if super::is_record_name(&entry.map_err(io)?.file_name().to_string_lossy()) {
+                let name = entry
+                    .map_err(io)?
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned();
+                if super::is_record_name(&name) || (marker && name == crate::PROFILE_MARKER) {
                     return Ok(true);
                 }
             }
