@@ -80,8 +80,15 @@ Plan: `docs/slices/quality/README.md`; triage: `docs/reviews/quality-2026-11-tri
   real-engine suite passed on `b9f84fe` (9/9, colima). M5/04 `live-lite` merged #158; its first run is
   the user's (in their shell): `(set -a; . ./.env; set +a; ARC_LIVE=1 scripts/gate live lite)`, about
   $0.01-0.03, cap $0.25. Then calibrate D61 d from its report, then the Q6 spike (ask with the figure).
-- **M5/05a merged** #160; 05b (#163, arc-cli, target-gated `gemma`) active. The Follow-ups table has well
-  over six open rows: schedule a cleanup/tooling slice after 05b (rule: sixth row triggers one).
+- **M5/05 done (2026-11-25):** 05a #160, 05b #163 merged. **First `live-lite` run PASS** (user's shell,
+  19/19, $0.001990). D61 d calibration: schema overhead 212-1,448 input tokens (largest: B phase 2,
+  2,050 schema bytes); no call exceeded N=4,096 (closest 244 under); **keep 4,096** until Q6 checks
+  Opus. The user agreed agents may run `live-lite`: lead M5/04b (D64, PR #165) builds
+  `scripts/live-lite` (reads only the key, $10/month cap across runs, manager only); the user committed
+  the allow rule `Bash(scripts/live-lite:*)` (ce0010f), deny list unchanged (the user kept `.env`
+  unreadable on my advice). Next: Q6 spike slice (its lead computes the exact cost; ask the user before
+  running), then IS1–IS4 + `serve()`. Cleanup/tooling slice still due (Follow-ups well over six rows;
+  includes the `clean-targets` gap).
 - **Process:** `CLAUDE.md` now forbids kill by name/pattern (#162) after an implementer's `pkill` killed
   a merge gate twice. Disk: free space hovers near the gate's 30 GB floor; delete finished worktrees'
   `target/` dirs.
@@ -220,7 +227,7 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
 - **Active lead assignments** for `scripts/watch-leads` (label=pr:<n>|branch:<b>@<start epoch>):
   add one line per lead when spawning it, remove it at merge. Keep them in this
   paragraph (no blank line before them): `scripts/manager-status` reads them from here.
-  - m5-05=pr:163@1795577869 (lead M5/05, 05b embedder in arc-cli, D63)
+  - m5-04b=pr:165@1795590433 (lead M5/04b, agent-run live-lite wrapper, scripts/docs, D64)
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user
