@@ -1007,6 +1007,11 @@ async fn a10_record_then_replay_reproduces_the_run() {
         total.starts_with("total calls=7 reserved=- refused=- in="),
         "{total}"
     );
+    // Tests n2: every role line too.
+    for role in ["S", "B", "J", "T"] {
+        let l = line(&run.report, &format!("role {role} "));
+        assert!(l.contains(" reserved=- refused=- "), "{l}");
+    }
     assert!(line(&r.run.report, "total ").starts_with("total calls=7 reserved=7 refused=0 "));
     assert!(run.report.contains("(free client: no guard)"));
 }
@@ -1234,4 +1239,121 @@ fn r7_bad_specs_are_an_error() {
     assert_eq!(ok.unwrap().len(), 1);
     let e = live_lite::specs_from(vec![json!({"description": 1})]).unwrap_err();
     assert!(e.contains("Phase 3's parameters as T's specs"), "{e}");
+}
+
+// ---- reviewer-tests round 2 additions ----
+
+/// The live verdict fails a run that did not pass, even when report.txt was written.
+#[tokio::test(flavor = "multi_thread")]
+async fn v1_live_verdict_fails_a_failed_run() {
+    let mut replies = happy();
+    replies[6] = reply(HAIKU, r#"{"values": [24]}"#, "end_turn", &usage(100, 20));
+    let dir = private_tempdir();
+    let fixtures = dir.path().join("q6_spike");
+    let (client, cap, _fake) = fake_client(&BASE, &replies, dir.path(), &fixtures, true);
+    let started = q6_spike::Started {
+        client,
+        cap,
+        lock: q6_spike::claim(&fixtures).unwrap(),
+    };
+    let (printed, verdict) = q6_spike::live(started, SENTINEL.to_owned(), fixtures.clone()).await;
+    assert!(fixtures.join(q6_spike::REPORT_FILE).exists());
+    assert!(printed.contains("result: FAIL"), "{printed}");
+    assert_eq!(
+        verdict,
+        Err("Q6 spike failed; the report above lists each step's outcome")
+    );
+}
+
+/// The live verdict fails when report.txt could not be written (an I/O error), and the report is still printed.
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_live_verdict_fails_when_the_report_is_not_written() {
+    let dir = private_tempdir();
+    let fixtures = dir.path().join("q6_spike");
+    let (client, cap, _fake) = fake_client(&BASE, &happy(), dir.path(), &fixtures, true);
+    let lock = q6_spike::claim(&fixtures).unwrap();
+    std::fs::create_dir(fixtures.join(q6_spike::REPORT_FILE)).unwrap();
+    let started = q6_spike::Started { client, cap, lock };
+    let (printed, verdict) = q6_spike::live(started, SENTINEL.to_owned(), fixtures.clone()).await;
+    assert!(printed.contains("result: PASS"), "{printed}");
+    assert!(printed.contains("report.txt was not written"), "{printed}");
+    assert_eq!(verdict, Err("Q6 spike: report.txt was not written"));
+}
+
+/// An `ARC_BUDGET_USD` the guard refuses as too large (overflow in the micro-dollar product or sum) is refused, not clamped.
+#[test]
+fn v3_budget_overflowing_micro_dollars_is_refused() {
+    let cap = |v: &str| {
+        let l = q6_spike::lookup(env(&[("ARC_BUDGET_USD", v)]), Path::new("/x"));
+        BudgetConfig::from_env(&l).map(|c| c.run_cap)
+    };
+    assert!(cap("18446744073710").is_err());
+    assert!(cap("18446744073709.551616").is_err());
+    assert_eq!(cap("18446744073709.551615").unwrap(), MicroUsd(4_000_000));
+}
+
+/// Replay refuses a report.txt that is a symlink (NOFOLLOW, as D50 c reads fixtures).
+#[tokio::test(flavor = "multi_thread")]
+async fn v4_replay_refuses_a_symlinked_report() {
+    let r = fake_run(&BASE, &happy(), true).await;
+    let report = r.fixtures.join(q6_spike::REPORT_FILE);
+    let elsewhere = r.fixtures.parent().unwrap().join("elsewhere.txt");
+    std::fs::rename(&report, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &report).unwrap();
+    assert!(q6_spike::replay(&r.fixtures).await.is_err());
+}
+
+/// Round 2 (rust m1): a value this module cannot read as dollars reaches the guard as an
+/// invalid one, never unclamped, whatever the guard would make of it (fail closed).
+#[test]
+fn v5_unreadable_budget_fails_closed() {
+    for v in ["$5", "5_000", "1e9", "-1", "0.1234567", ""] {
+        assert_eq!(live_lite::clamp_to(v, q6_spike::Q6_CAP), "invalid", "{v:?}");
+    }
+    assert_eq!(live_lite::clamp_to("50", q6_spike::Q6_CAP), "4.000000");
+    let l = q6_spike::lookup(env(&[("ARC_BUDGET_USD", "$5")]), Path::new("/x"));
+    assert!(BudgetConfig::from_env(&l).is_err());
+}
+
+/// A7 end to end through the live test's path: a record error fails the verdict.
+#[tokio::test(flavor = "multi_thread")]
+async fn v6_live_verdict_fails_on_a_record_error() {
+    let mut replies = happy();
+    let leaked = format!("{} {SENTINEL}", texts()[0]);
+    replies[0] = reply(OPUS, &leaked, "end_turn", &usage(100, 700));
+    let dir = private_tempdir();
+    let fixtures = dir.path().join("q6_spike");
+    let (client, cap, _fake) = fake_client(&BASE, &replies, dir.path(), &fixtures, true);
+    let started = q6_spike::Started {
+        client,
+        cap,
+        lock: q6_spike::claim(&fixtures).unwrap(),
+    };
+    let (printed, verdict) = q6_spike::live(started, SENTINEL.to_owned(), fixtures.clone()).await;
+    assert!(printed.contains("record error: "), "{printed}");
+    assert!(!printed.contains(SENTINEL));
+    assert_eq!(
+        verdict,
+        Err("Q6 spike failed; the report above lists each step's outcome")
+    );
+}
+
+/// Tests n1: a recorded `setup` outcome is refused as not replayable (it may stem from the
+/// recording session's own configuration).
+#[tokio::test(flavor = "multi_thread")]
+async fn v7_recorded_setup_outcome_is_not_replayable() {
+    let r = fake_run(&BASE, &happy(), true).await;
+    let report = r.fixtures.join(q6_spike::REPORT_FILE);
+    let saved = std::fs::read_to_string(&report).unwrap();
+    let edited = saved.replace(
+        "outcome T extraction: pass tries=1",
+        "outcome T extraction: setup tries=0 (setup: x)",
+    );
+    assert_ne!(edited, saved);
+    std::fs::write(&report, edited).unwrap();
+    let e = q6_spike::replay(&r.fixtures).await.unwrap_err();
+    assert!(
+        e.contains("not replayable") && e.contains("setup tries=0"),
+        "{e}"
+    );
 }

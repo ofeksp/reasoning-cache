@@ -160,13 +160,17 @@ pub(crate) fn clamp_to(value: &str, cap: MicroUsd) -> String {
             let v = v.min(cap.0);
             format!("{}.{:06}", v / 1_000_000, v % 1_000_000)
         }
-        None => value.to_owned(),
+        // Not dollars by our reading: refused by the guard whatever it would accept, so a drift
+        // between this parser and the guard's can only refuse a run, never lift the cap (fail
+        // closed; M5/06 round 2).
+        None => "invalid".to_owned(),
     }
 }
 
 /// Dollars like `5` or `0.25` (at most 6 decimals) in micro-dollars, checked exactly as the
-/// guard parses `ARC_BUDGET_USD` (`budget::parse_usd`): `None` for anything the guard refuses,
-/// an amount too large to count included, so [`clamp_to`] passes it on unchanged and the guard
+/// guard parses `ARC_BUDGET_USD` (`budget::parse_usd`, private to arc-llm): `None` for anything
+/// the guard refuses, an amount too large to count included, so [`clamp_to`] hands the guard an
+/// invalid value and the guard
 /// refuses it before any call (M5/06 round 1, Codex B4).
 pub(crate) fn dollars(value: &str) -> Option<u64> {
     let t = value.trim();
@@ -543,7 +547,7 @@ pub(crate) struct Executed {
 /// and build the report. Never panics; every failure is an outcome.
 pub(crate) async fn run(client: Arc<LlmClient>, cap: MicroUsd) -> Run {
     let Executed { steps, log, guard } = execute(&client, cap, &LIVE_LITE).await;
-    let plumbing = run_plumbing(&client, &log, guard.as_ref(), true);
+    let plumbing = run_plumbing(&client, &log, guard.as_ref(), Rule::Guarded);
     let passed = plumbing.is_empty() && !steps.iter().any(Step::fails);
     let report = report(cap, &steps, &log, guard.as_ref(), &plumbing, passed);
     Run {
@@ -849,16 +853,25 @@ pub(crate) fn model_name(m: &str) -> String {
     }
 }
 
-/// The plumbing problems after a run: [`plumbing`] when `guarded` (`live-lite` always: a free
+/// Which plumbing rule a run checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rule {
+    /// [`plumbing`]: the per-call checks and the guard's counts (a free client is a problem).
+    Guarded,
+    /// [`call_problems`] only: a free client, which has no guard.
+    PerCall,
+}
+
+/// The plumbing problems after a run: [`plumbing`] under [`Rule::Guarded`] (`live-lite` always: a free
 /// client is itself a problem there), else only [`call_problems`] (a free replay of the Q6
 /// spike, which has no guard); and a full call log.
 pub(crate) fn run_plumbing(
     client: &LlmClient,
     log: &[CallRecord],
     guard: Result<&Option<arc_llm::RunReport>, &String>,
-    guarded: bool,
+    rule: Rule,
 ) -> Vec<String> {
-    let mut problems = if guarded {
+    let mut problems = if rule == Rule::Guarded {
         plumbing(log, guard)
     } else {
         call_problems(log)
@@ -1028,7 +1041,7 @@ pub(crate) fn report(
     let mut out = String::new();
     let _ = writeln!(out, "live-lite report (D62): model {MODEL}, cap {cap}");
     write_calls(&mut out, steps, log, false);
-    write_totals(&mut out, log, guard, false);
+    write_totals(&mut out, log, guard, Counts::Guard);
     let n = PriceTable::bundled().map_or(0, |p| p.structured_output_tokens());
     let excesses: Vec<(usize, i128)> = (log.iter().enumerate())
         .filter_map(|(i, c)| Some((i + 1, excess(c)?)))
@@ -1101,22 +1114,31 @@ pub(crate) fn write_calls(out: &mut String, steps: &[Step], log: &[CallRecord], 
     }
 }
 
-/// The report's per-role and run totals and the guard's report (shared); `free` prints a free
-/// client's reserved and refused counts as `-`.
+/// How the totals print reserved and refused calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Counts {
+    /// As the guard saw them (`live-lite`'s format, any client).
+    Guard,
+    /// `-`: a free client reserves nothing, so it refuses nothing either.
+    Free,
+}
+
+/// The report's per-role and run totals and the guard's report (shared); [`Counts::Free`]
+/// prints a free client's reserved and refused counts as `-`.
 pub(crate) fn write_totals(
     out: &mut String,
     log: &[CallRecord],
     guard: Result<&Option<arc_llm::RunReport>, &String>,
-    free: bool,
+    counts: Counts,
 ) {
     for role in [Role::Source, Role::Builder, Role::Judge, Role::Target] {
-        let mut sums = Sums::new(free);
+        let mut sums = Sums::new(counts == Counts::Free);
         for c in log.iter().filter(|c| c.role == role) {
             sums.add(c);
         }
         let _ = writeln!(out, "role {role} {sums}");
     }
-    let mut total = Sums::new(free);
+    let mut total = Sums::new(counts == Counts::Free);
     for c in log {
         total.add(c);
     }

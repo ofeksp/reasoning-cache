@@ -45,7 +45,6 @@
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read as _};
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -301,7 +300,12 @@ pub(crate) async fn run(client: LlmClient, cap: MicroUsd, recording: Option<Reco
     let client = Arc::new(client);
     let Executed { steps, log, guard } = live_lite::execute(&client, cap, &PLAN).await;
     // A free (replay) client has no guard: only the per-call half of the plumbing applies.
-    let mut plumbing = live_lite::run_plumbing(&client, &log, guard.as_ref(), paid);
+    let rule = if paid {
+        live_lite::Rule::Guarded
+    } else {
+        live_lite::Rule::PerCall
+    };
+    let mut plumbing = live_lite::run_plumbing(&client, &log, guard.as_ref(), rule);
     match Arc::try_unwrap(client) {
         Ok(client) => {
             if let Err(LlmError::Record { errors, .. }) = client.finish().await {
@@ -318,7 +322,7 @@ pub(crate) async fn run(client: LlmClient, cap: MicroUsd, recording: Option<Reco
         &configs,
         &steps,
         &log,
-        (guard.as_ref(), !paid),
+        guard.as_ref(),
         &plumbing,
         passed,
     );
@@ -413,14 +417,13 @@ pub(crate) fn status(excess: i128, n: u64) -> &'static str {
     }
 }
 
-/// The report (format in the module docs). `guard` is the guard's report and whether the
-/// client is free.
+/// The report (format in the module docs).
 fn report(
     cap: MicroUsd,
     configs: &str,
     steps: &[Step],
     log: &[CallRecord],
-    guard: (Result<&Option<arc_llm::RunReport>, &String>, bool),
+    guard: Result<&Option<arc_llm::RunReport>, &String>,
     plumbing: &[String],
     passed: bool,
 ) -> String {
@@ -429,7 +432,13 @@ fn report(
     out.push_str(configs);
     // (a) calls; (b) totals and the guard.
     live_lite::write_calls(&mut out, steps, log, true);
-    live_lite::write_totals(&mut out, log, guard.0, guard.1);
+    // A free client is exactly one without a guard report (`budget_report` is `Ok(None)`).
+    let counts = if matches!(guard, Ok(None)) {
+        live_lite::Counts::Free
+    } else {
+        live_lite::Counts::Guard
+    };
+    live_lite::write_totals(&mut out, log, guard, counts);
     n_check(&mut out, log);
     prompt_cache(&mut out, steps, log);
     // (e) outcomes.
@@ -550,14 +559,11 @@ async fn write_report(report: &str, r: &Recording) -> Result<(), WriteError> {
 /// `report.txt` read bounded ([`MAX_REPORT_BYTES`]) and only from a regular file, opened
 /// without blocking or following a link (as replay reads fixtures, D50 c).
 pub(crate) fn read_report(path: &Path) -> Result<String, String> {
+    use rustix::fs::{Mode, OFlags};
     let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
-    let flags = rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOFOLLOW;
-    let flags = i32::try_from(flags.bits()).map_err(|e| err(&e))?;
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(flags)
-        .open(path)
-        .map_err(|e| err(&e))?;
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = rustix::fs::open(path, flags, Mode::empty()).map_err(|e| err(&e))?;
+    let file = std::fs::File::from(fd);
     let meta = file.metadata().map_err(|e| err(&e))?;
     if !meta.is_file() {
         return Err(err(&"not a regular file"));
