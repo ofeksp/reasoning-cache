@@ -54,11 +54,17 @@ fn model_label(client: &LlmClient, role: Role, req: &MessagesRequest) -> String 
     }
     let mut model = configured.clone();
     client.scrub(&mut model);
-    let plain = |c: char| c.is_ascii_alphanumeric() || "._:-".contains(c);
-    if model.is_empty() || model.len() > MAX_MODEL_LEN || !model.chars().all(plain) {
-        return "(invalid)".to_owned();
+    if plain_id(&model) {
+        model
+    } else {
+        "(invalid)".to_owned()
     }
-    model
+}
+
+/// A non-empty `[A-Za-z0-9._:-]` id of at most [`MAX_MODEL_LEN`] bytes.
+fn plain_id(model: &str) -> bool {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._:-".contains(c);
+    !model.is_empty() && model.len() <= MAX_MODEL_LEN && model.chars().all(plain)
 }
 
 /// One call's span: its end fields are recorded by [`Self::finish`], or as `cancelled` when it
@@ -127,5 +133,20 @@ impl Drop for Call {
             self.span.record("outcome", "cancelled");
             self.timing();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The id check: empty and over 64 bytes are refused, 64 is shown.
+    #[test]
+    fn a_model_id_is_non_empty_plain_and_at_most_64_bytes() {
+        assert!(!plain_id(""));
+        assert!(plain_id(&"m".repeat(64)));
+        assert!(!plain_id(&"m".repeat(65)));
+        assert!(plain_id("claude-opus-5.5:x_1"));
+        assert!(!plain_id("m\u{1b}[31m") && !plain_id("a b"));
     }
 }

@@ -13,6 +13,12 @@ use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::{Layer as _, Registry};
 
+thread_local! {
+    /// A runtime thread's default-subscriber guard, dropped when the thread stops.
+    static THREAD_DEFAULT: std::cell::RefCell<Option<tracing::dispatcher::DefaultGuard>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// The variable that turns tracing on for every `arc` subcommand that runs a build.
 pub(crate) const TRACE_ENV: &str = "ARC_TRACE";
 
@@ -90,9 +96,13 @@ pub(crate) fn runtime(dispatch: Option<Dispatch>) -> std::io::Result<tokio::runt
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.enable_all();
     if let Some(dispatch) = dispatch {
-        // The thread's default until it exits with the runtime; nothing else sets one there.
+        // The thread's default from its start until it stops with the runtime.
         builder
-            .on_thread_start(move || std::mem::forget(tracing::dispatcher::set_default(&dispatch)));
+            .on_thread_start(move || {
+                let guard = tracing::dispatcher::set_default(&dispatch);
+                THREAD_DEFAULT.with(|g| *g.borrow_mut() = Some(guard));
+            })
+            .on_thread_stop(|| THREAD_DEFAULT.with(|g| drop(g.borrow_mut().take())));
     }
     builder.build()
 }

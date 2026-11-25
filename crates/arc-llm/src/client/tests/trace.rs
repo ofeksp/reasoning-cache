@@ -279,3 +279,25 @@ async fn a_dropped_call_closes_its_span_cancelled() {
         &["outcome=\"cancelled\"", "retries=0", "ms="],
     );
 }
+
+/// reviewer-tests r2 (m-r2-1): a configured model of 64 bytes is shown, one of 65 is
+/// `(invalid)`.
+#[tokio::test]
+async fn rt_the_model_label_is_capped_at_64_bytes() {
+    for (len, shown) in [(64, true), (65, false)] {
+        let model = "m".repeat(len);
+        let configured = model.clone();
+        let roles = RoleConfigs::resolve(|k| (k == "ARC_MODEL_TARGET").then(|| configured.clone()));
+        let fake = Arc::new(FakeTransport::new());
+        fake.push_raw(ok_body(HAIKU).to_string());
+        let client = LlmClient::fake(roles.unwrap(), fake);
+        let r = (client.roles().get(Role::Target)).request(vec![], vec![Message::user("hi")]);
+        let (_resp, out) = traced(client.complete(Role::Target, r.unwrap())).await;
+        let line = out.close_line();
+        if shown {
+            has(&line, &[&format!("model={model} ")]);
+        } else {
+            has(&line, &["model=(invalid)"]);
+        }
+    }
+}
