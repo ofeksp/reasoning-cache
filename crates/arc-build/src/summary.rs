@@ -494,9 +494,9 @@ impl fmt::Display for BuildSummary {
         let r = &self.rule;
         write!(
             f,
-            "  stop rule: {} (limits: median tries above {}, or an attempt's functions failing \
-             after {} tries above {}% of all of them)",
-            self.verdict, r.median_tries_limit, r.failing_tries, r.failing_share_percent
+            "  stop rule: {} (limits: median tries above {}, or more than {}% of the functions of \
+             all attempts failed or needed more than {} tries)",
+            self.verdict, r.median_tries_limit, r.failing_share_percent, r.failing_tries
         )
     }
 }

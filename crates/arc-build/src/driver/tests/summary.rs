@@ -663,6 +663,18 @@ fn rt_the_summary_text_shows_milliseconds() {
     let text = s.to_string();
     assert!(text.contains("total: 1234 ms"), "{text}");
     assert!(text.contains("save: 56 ms"), "{text}");
+    // The limits line names the share over the functions of all attempts (rust r3 m1).
+    let mut rule = crate::StopRule::default();
+    rule.failing_tries = 7;
+    let s = BuildSummary::empty(rule, Duration::ZERO);
+    assert_eq!(
+        s.to_string().lines().last(),
+        Some(
+            "  stop rule: continue (nothing to judge: no function was accepted or failed) \
+             (limits: median tries above 3, or more than 30% of the functions of all attempts \
+             failed or needed more than 7 tries)"
+        )
+    );
 }
 
 /// A5 (manager, 2026-11-25): the share is over the counted functions of all attempts. Attempt
