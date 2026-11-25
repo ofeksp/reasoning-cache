@@ -88,8 +88,8 @@ Facts found while writing this spec (lead, 2026-11-25):
   and its `HEAD` is `origin/main` or an ancestor of it (the local ref; no fetch). The manager runs
   it from the main checkout. Round-1 triage (items 1, 2): git runs with the pinned home, no
   system or global git config and none of the caller's `GIT_*` variables, `--untracked-files=all`;
-  assume-unchanged or skip-worktree index entries and ignored files under `<root>/.cargo/` are
-  refused too; the check runs again right before the paid run (after the read-out build). Exit 8.
+  assume-unchanged or skip-worktree index entries and ignored files under `<root>/.cargo/` or at
+  `<root>/rust-toolchain[.toml]` (round 2) are refused too; the check runs again right before the paid run (after the read-out build). Exit 8.
 - [ ] Round-1 triage (item 3): the read-out and the run use the pinned home's ledger, so the
   wrapper refuses (exit 6, naming both locations) when the caller's own paid runs would use
   another one: a `HOME` that resolves elsewhere, or on Linux an absolute `XDG_STATE_HOME`

@@ -360,6 +360,15 @@ set_ledger "$(reserve r1 "$lite" "$FUTURE" 9750001)"
 go cap-homelink HOME="$t/homelink"
 [[ $rc == 3 ]] && ! ran && ok "cap: a caller HOME linked to the pinned home reads the pinned ledger" ||
   bad "cap via HOME link: exit $rc" "$out"
+# Before the state directory exists, a linked or slash-ended HOME for the same home is no other
+# ledger location (the homes are resolved, then the suffix appended).
+if [[ "$(uname -s)" == Darwin ]]; then statedir="$pinned/Library"; else statedir="$pinned/.local"; fi
+for h in "$t/homelink" "$pinned/" "$t/homelink//"; do
+  rm -rf "$statedir"
+  go loc-same HOME="$h"
+  [[ $rc == 0 ]] && ran && ok "ledger location: HOME=$h (no state directory yet) is the pinned home" ||
+    bad "ledger location: HOME=$h: exit $rc" "$out"
+done
 
 # ============ A4, A9: a caller whose own ledger is elsewhere -> 6, naming both locations
 no_ledger
@@ -496,6 +505,18 @@ go tree-during-build
 [[ $rc == 8 ]] && built && ! ran && grep -q 'changed since the first check' "$out" &&
   ok "tree changed during the read-out build: exit 8, nothing run" || bad "tree during build: exit $rc" "$out"
 rm -f "$t/build-dirty" "$repo/sneaky"
+# The user's own default global gitignore under the pinned home does not hide an untracked file.
+mkdir -p "$pinned/.config/git"; printf 'sneaky.rs\n' >"$pinned/.config/git/ignore"
+echo 'fn main() {}' >"$repo/sneaky.rs"
+tree_case "pinned-home default excludes file ignoring an untracked file"
+rm -rf "$pinned/.config" "$repo/sneaky.rs"
+# A toolchain file at the root hidden by the repo's own exclude list (rustup would use it).
+for f in rust-toolchain rust-toolchain.toml; do
+  printf '%s\n' "$f" >>"$repo/.git/info/exclude"
+  printf '[toolchain]\npath = "%s/toolchain"\n' "$t" >"$repo/$f"
+  tree_case "repo-ignored $f"
+  rm -f "$repo/$f"; sed -i.bak "/^$f\$/d" "$repo/.git/info/exclude"; rm -f "$repo/.git/info/exclude.bak"
+done
 echo ahead >"$repo/file"; git -C "$repo" -c user.name=t -c user.email=t@t.invalid commit -qam ahead
 tree_case ahead
 echo more >"$repo/file"; git -C "$repo" -c user.name=t -c user.email=t@t.invalid commit -qam more

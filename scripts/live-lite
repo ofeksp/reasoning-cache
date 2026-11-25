@@ -1,10 +1,12 @@
 #!/usr/bin/env -S bash -p
 # Privileged mode (-p): bash ignores BASH_ENV, ENV, SHELLOPTS, BASHOPTS and exported functions, so
 # nothing the caller set can trace or hook this script. Started any other way (`bash
-# scripts/live-lite`), it refuses at once: the second line stops it by an expansion error, with no
-# command lookup, even if the caller exported functions named `builtin` or `exit`.
+# scripts/live-lite`), it refuses at once with exit 64. If the caller exported functions named
+# `builtin` or `exit` so that the first line does not stop it, the second does: `$!` is unset at
+# shell start and no environment variable can set it, so its expansion error ends the script with
+# no command lookup (bash's own status for that, 1 or 127, not 64).
 [[ $- == *p* ]] || { builtin echo "live-lite: run scripts/live-lite directly (its shebang starts bash -p), not through bash" >&2; builtin exit 64; }
-[[ $- == *p* ]] || ${_live_lite_needs_bash_p:?run scripts/live-lite directly, not through bash}
+[[ $- == *p* ]] || ${!:?run scripts/live-lite directly, not through bash}
 set +o xtrace +o verbose +o functrace +o errtrace
 trap - DEBUG RETURN ERR EXIT
 # Nothing the wrapper starts before the allowlisted children (git, perl, the lease check) gets the
@@ -28,7 +30,8 @@ for _v in $(compgen -e); do case "$_v" in LD_* | DYLD_*) unset "$_v" ;; esac; do
 #                            environment, so it finds the lease `/manager` wrote); never acquires
 #   3. tree                  git with the pinned home, no system or global git config and no caller
 #                            GIT_* variable: no change, staged, untracked (all, whatever the
-#                            config) or ignored file under .cargo/, no assume-unchanged or
+#                            config) or ignored file under .cargo/ or rust-toolchain[.toml] at
+#                            the root (excludes from .git/info/exclude only), no assume-unchanged or
 #                            skip-worktree entry, and HEAD = origin/main or an ancestor (local ref)
 #   4. lock                  an flock(2) on <home>/.cache/reasoning-cache/live-lite.lock, never
 #                            waited for; released by the kernel when the last holder exits (the
@@ -126,9 +129,11 @@ tree_check() { # <when>
   if grep -Eq '^([a-z]|S) ' <<<"$out"; then
     die 8 "the index has assume-unchanged or skip-worktree entries$1 (git ls-files -v); clear them"
   fi
-  out="$(vcs -C "$root" ls-files --others --ignored --exclude-standard -- .cargo)" ||
+  # Ignored files cargo or rustup would read: the checkout's cargo config, and a toolchain file at
+  # the root (rustup prefers a legacy `rust-toolchain` over the tracked `rust-toolchain.toml`).
+  out="$(vcs -C "$root" ls-files --others --ignored --exclude-standard -- .cargo rust-toolchain rust-toolchain.toml)" ||
     die 8 "cannot list ignored files"
-  [[ -z "$out" ]] || die 8 "ignored files under .cargo/$1; remove them (cargo would read them)"
+  [[ -z "$out" ]] || die 8 "ignored files under .cargo/ or a rust-toolchain file at the root$1; remove them (cargo and rustup would read them)"
   vcs -C "$root" rev-parse --verify -q refs/remotes/origin/main >/dev/null || die 8 "no origin/main ref"
   vcs -C "$root" merge-base --is-ancestor HEAD refs/remotes/origin/main ||
     die 8 "HEAD is not origin/main or an ancestor of it$1"
@@ -222,7 +227,16 @@ clean cargo build -q --locked -p arc-llm --bin arc-live-lite-spend ||
 
 # --- 7. ledger location: the read-out and the run use the pinned home's ledger, so the caller's
 # other paid runs must use the same one (dirs: HOME when set, XDG_STATE_HOME on Linux when absolute).
-phys() { (cd -P -- "$1" 2>/dev/null && pwd -P) || printf '%s\n' "$1"; }
+# phys <path>: the physical path, with symlinks, repeated and trailing slashes resolved in its
+# longest existing prefix (the state directory itself need not exist yet).
+phys() {
+  local p rest="" base
+  p="$(printf '%s' "$1" | tr -s /)"; [[ "$p" == / ]] || p="${p%/}"
+  while [[ -n "$p" && ! -d "$p" ]]; do rest="/${p##*/}$rest"; p="${p%/*}"; done
+  base="$(cd -P -- "${p:-/}" 2>/dev/null && pwd -P)" || base="${p:-/}"
+  [[ "$base" == / ]] && base=""
+  printf '%s%s\n' "$base" "$rest"
+}
 [[ -n "$caller_home" ]] || caller_home="$home"
 if [[ "$(uname -s)" == Darwin ]]; then
   mine="$caller_home/Library/Application Support" pinned="$home/Library/Application Support"
