@@ -135,6 +135,7 @@ fn build_args(primitives: bool) -> BuildArgs {
         embedder: crate::args::EmbedderSource::Gemma,
         embedding_dim: EMBEDDING_DIM,
         record_embeddings: None,
+        trace: None,
     }
 }
 
@@ -143,7 +144,7 @@ fn build_args(primitives: bool) -> BuildArgs {
 async fn build_with(
     args: &BuildArgs,
     replies: &[String],
-) -> (Arc<FakeTransport>, String, Result<(), String>) {
+) -> (Arc<FakeTransport>, String, Result<(), RunError>) {
     let dir = private_tempdir();
     let store = dir.path().join("store");
     let fake = Arc::new(FakeTransport::new());
@@ -163,6 +164,7 @@ async fn build_with(
         embedder: fake_embedder(),
         key,
         function_build: warm_build_config(&store),
+        summary: SummaryHandle::default(),
     };
     let result = execute(args, &inputs, &store, built, &mut out).await;
     (fake, String::from_utf8(out).unwrap(), result)
@@ -286,6 +288,7 @@ fn the_failure_printer_escapes_and_cuts() {
         spent: MicroUsd(1),
         reserved: MicroUsd::ZERO,
         usage: arc_build::PipelineUsage::default(),
+        summary: Box::new(BuildSummary::for_tests()),
     };
     let text = failure_text(&failure);
     assert!(text.contains(escaped), "{text}");
@@ -303,6 +306,7 @@ fn the_failure_printer_escapes_and_cuts() {
         spent: MicroUsd::ZERO,
         reserved: MicroUsd::ZERO,
         usage: arc_build::PipelineUsage::default(),
+        summary: Box::new(BuildSummary::for_tests()),
     };
     let text = failure_text(&failure);
     assert!(text.contains("--store"), "{text}");
@@ -325,6 +329,7 @@ fn the_failure_printer_shows_reserved_spend() {
         spent: MicroUsd(2_000_000),
         reserved,
         usage: arc_build::PipelineUsage::default(),
+        summary: Box::new(BuildSummary::for_tests()),
     };
     let text = failure_text(&failure(MicroUsd(30_000)));
     assert!(
@@ -407,6 +412,7 @@ fn a_locked_store_says_how_to_proceed() {
         spent: MicroUsd::ZERO,
         reserved: MicroUsd::ZERO,
         usage: arc_build::PipelineUsage::default(),
+        summary: Box::new(BuildSummary::for_tests()),
     };
     let text = failure_text(&failure);
     assert!(
@@ -536,12 +542,14 @@ async fn execute_ends_the_client_after_the_build() {
         embedder: fake_embedder(),
         key,
         function_build: warm_build_config(&store),
+        summary: SummaryHandle::default(),
     };
     let e = execute(&build_args(false), &inputs, &store, built, &mut out)
         .await
         .unwrap_err();
     assert!(
-        e.contains("\nalso: internal error: the model client is still in use"),
+        e.message
+            .contains("\nalso: internal error: the model client is still in use"),
         "{e}"
     );
     drop(held);
@@ -580,9 +588,13 @@ async fn a_stop_drops_the_build_and_returns_the_signal() {
     .unwrap_or_else(|_| panic!("the stop did not end the build"));
     assert_eq!(result, Err("SIGINT"));
     assert!(flag.load(Ordering::SeqCst), "not dropped");
-    let both = until_stopped(async { Ok(()) }, async { "SIGTERM" }).await;
+    let both = until_stopped(async { Ok::<(), String>(()) }, async { "SIGTERM" }).await;
     assert_eq!(both, Err("SIGTERM"));
-    let result = until_stopped(async { Err("own".to_owned()) }, std::future::pending()).await;
+    let result = until_stopped(
+        async { Err::<(), _>("own".to_owned()) },
+        std::future::pending(),
+    )
+    .await;
     assert_eq!(result, Ok(Err("own".to_owned())));
 }
 
@@ -812,4 +824,74 @@ fn every_embedder_setup_failure_says_nothing_was_sent() {
         assert!(!keyed.get());
         assert!(!dir.path().join("store").exists());
     }
+}
+
+/// D66 A8: a saved cache exits 1 when ending the run or writing the outcome failed (whatever
+/// its verdict), 3 when its verdict is `stop`, else 0.
+#[test]
+fn the_exit_status_follows_the_verdict_in_order() {
+    assert_eq!(exit_code(false, true), 1);
+    assert_eq!(exit_code(false, false), 1);
+    assert_eq!(exit_code(true, true), STOPPED);
+    assert_eq!(exit_code(true, false), 0);
+    assert_eq!(STOPPED, 3);
+}
+
+/// D66 A8: the summary is printed only after a build that reached a model call (an attempt
+/// started), with the stop advice when the verdict is `stop`.
+#[test]
+fn the_summary_is_printed_after_a_model_call_with_the_stop_advice() {
+    let empty = BuildSummary::for_tests();
+    assert_eq!(summary_text(&empty), None);
+    let mut ran = empty;
+    ran.attempts.push(arc_build::AttemptSummary::for_tests(1));
+    let text = summary_text(&ran).unwrap();
+    assert!(text.starts_with("build summary (D66):"), "{text}");
+    assert!(text.contains("stop rule: continue"), "{text}");
+    assert!(!text.contains(STOP_ADVICE), "{text}");
+    ran.verdict = arc_build::StopVerdict::Stop {
+        reasons: vec![arc_build::StopReason::FailingShare {
+            failing: 2,
+            counted: 3,
+        }],
+    };
+    let text = summary_text(&ran).unwrap();
+    assert!(text.contains("stop (2 of 3 function(s) failing)"), "{text}");
+    assert!(text.ends_with(STOP_ADVICE), "{text}");
+}
+
+/// D66 A8: a build that fails exits 1 even when its verdict is `stop` (a refused function:
+/// 1 of 1 failing), and prints no outcome.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_build_exits_1_whatever_its_verdict() {
+    let s = script(ROOT_LM_RS, None);
+    let mut replies = s[..4].to_vec();
+    replies.extend([
+        "not json".to_owned(),
+        "not json".to_owned(),
+        "not json".to_owned(),
+    ]);
+    let (_fake, out, result) = build_with(&build_args(false), &replies).await;
+    let e = result.unwrap_err();
+    assert_eq!(e.code, 1, "{e}");
+    assert!(out.is_empty(), "{out}");
+}
+
+/// D66 A8 (reviewer-tests M1): a saved cache whose verdict is `stop` (median 4 > 3) exits 3,
+/// the outcome stays on stdout.
+#[tokio::test(flavor = "multi_thread")]
+async fn rt_execute_exits_3_for_a_saved_cache_whose_verdict_is_stop() {
+    let s = script(ROOT_LM_RS, None);
+    let no = json!({"pass": false, "critiques": ["again"]}).to_string();
+    let mut replies = s[..5].to_vec();
+    for _ in 0..3 {
+        replies.push(no.clone());
+        replies.push(s[4].clone());
+    }
+    replies.extend(s[5..].iter().cloned());
+    let (_fake, out, result) = build_with(&build_args(false), &replies).await;
+    let e = result.unwrap_err();
+    assert_eq!(e.code, 3, "{e}");
+    assert!(e.message.contains("the stop rule says stop"), "{e}");
+    assert!(out.contains(&format!("function: {ROOT}")), "{out}");
 }

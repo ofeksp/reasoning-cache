@@ -28,6 +28,8 @@ serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
+# Spans and events (D66); the subscriber is `arc-cli`'s.
+tracing.workspace = true
 toml.workspace = true
 url.workspace = true
 
@@ -35,6 +37,8 @@ url.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
+# A scoped capturing subscriber in the span tests (D66).
+tracing-subscriber.workspace = true
 pollster.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
 wiremock.workspace = true

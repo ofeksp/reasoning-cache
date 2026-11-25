@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use arc_llm::MicroUsd;
 use arc_llm::budget::MONTHLY_CEILING;
+
+use crate::summary::StopRule;
 use serde::{Deserialize, Serialize};
 
 /// How finely Phase 4 splits the computation into functions (§2.2.1 Phase 4). The paper names
@@ -209,6 +211,11 @@ pub struct BuilderConfig {
     /// Pipeline-wide caps of one `build_cache` run (D52 e). The [`crate::BuildBudget`] counts
     /// against its own config's caps, which a builder's or judge's config must equal.
     pub caps: PipelineCaps,
+    /// When live builds should stop (D66): the median tries limit, N of "failing after N
+    /// tries" and the failing share limit. Defaults 3, 5 and 30%. The median limit and N are at
+    /// least 1, the share at most 100; an N above `max_function_iterations` is allowed (then
+    /// only `failed` functions count as failing). Both arms are judged at the end of the build.
+    pub stop_rule: StopRule,
 }
 
 impl Default for BuilderConfig {
@@ -237,6 +244,7 @@ impl Default for BuilderConfig {
             extraction_round_trips: 3,
             build_attempts: 1,
             caps: PipelineCaps::default(),
+            stop_rule: StopRule::default(),
         }
     }
 }
@@ -318,6 +326,12 @@ pub enum ConfigError {
         /// The configured value.
         value: Duration,
     },
+    /// `stop_rule.failing_share_percent` is above 100 (D66).
+    #[error("builder config: stop_rule.failing_share_percent {value} is above 100")]
+    ShareAboveHundred {
+        /// The configured value.
+        value: u8,
+    },
     /// `max_depth` is above [`MAX_DEPTH_CEILING`] (D61 e).
     #[error("builder config: max_depth {value} is above {MAX_DEPTH_CEILING}")]
     DepthTooLarge {
@@ -352,7 +366,8 @@ impl BuilderConfig {
     /// [`MONTHLY_CEILING`], `extraction_round_trips` at most [`MAX_EXTRACTION_ROUND_TRIPS`],
     /// `build_attempts` at most [`MAX_BUILD_ATTEMPTS`], `caps.max_wall_time` at most
     /// [`MAX_WALL_TIME`]; every pipeline cap ([`PipelineCaps`]) at
-    /// least 1 (the wall time non-zero).
+    /// least 1 (the wall time non-zero); the stop rule's median limit and N at least 1, its share
+    /// at most 100 (D66).
     pub fn validate(&self) -> Result<(), ConfigError> {
         let caps = [
             ("max_query_bytes", self.max_query_bytes),
@@ -444,10 +459,29 @@ impl BuilderConfig {
                 value: self.build_attempts,
             });
         }
+        self.check_stop_rule()?;
         if self.caps.max_wall_time > MAX_WALL_TIME {
             return Err(ConfigError::WallTimeTooLong {
                 value: self.caps.max_wall_time,
             });
+        }
+        Ok(())
+    }
+
+    /// The stop rule (D66): its median limit and N at least 1, its share at most 100.
+    fn check_stop_rule(&self) -> Result<(), ConfigError> {
+        let rule = &self.stop_rule;
+        if rule.median_tries_limit == 0 {
+            let field = "stop_rule.median_tries_limit";
+            return Err(ConfigError::Zero { field });
+        }
+        if rule.failing_tries == 0 {
+            let field = "stop_rule.failing_tries";
+            return Err(ConfigError::Zero { field });
+        }
+        if rule.failing_share_percent > 100 {
+            let value = rule.failing_share_percent;
+            return Err(ConfigError::ShareAboveHundred { value });
         }
         Ok(())
     }
@@ -703,5 +737,39 @@ mod tests {
         assert_eq!(c.validate(), Ok(()));
         assert_eq!(MIN_REPLY_BYTES, 1024);
         assert_eq!(BuilderConfig::default().max_reply_bytes, 128 * 1024);
+    }
+
+    /// D66 A5: the stop rule refuses a median limit of 0, an N of 0 and a share above 100; an
+    /// N above `max_function_iterations` and a share of exactly 0 or 100 are allowed.
+    #[test]
+    fn stop_rule_settings_are_validated() {
+        let with = |f: fn(&mut StopRule)| {
+            let mut c = BuilderConfig::default();
+            f(&mut c.stop_rule);
+            c.validate()
+        };
+        assert_eq!(
+            with(|r| r.median_tries_limit = 0),
+            Err(ConfigError::Zero {
+                field: "stop_rule.median_tries_limit"
+            })
+        );
+        assert_eq!(
+            with(|r| r.failing_tries = 0),
+            Err(ConfigError::Zero {
+                field: "stop_rule.failing_tries"
+            })
+        );
+        assert_eq!(
+            with(|r| r.failing_share_percent = 101),
+            Err(ConfigError::ShareAboveHundred { value: 101 })
+        );
+        assert_eq!(with(|r| r.failing_share_percent = 100), Ok(()));
+        assert_eq!(with(|r| r.failing_share_percent = 0), Ok(()));
+        assert_eq!(with(|r| r.median_tries_limit = 1), Ok(()));
+        assert_eq!(with(|r| r.failing_tries = 1), Ok(()));
+        let mut c = BuilderConfig::default();
+        c.stop_rule.failing_tries = c.max_function_iterations + 10;
+        assert_eq!(c.validate(), Ok(()));
     }
 }

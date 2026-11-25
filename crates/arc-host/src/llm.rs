@@ -50,6 +50,8 @@ use arc_core::Value;
 use arc_llm::wire::{Message, MessagesRequest, MessagesResponse, StopReason, SystemBlock};
 use arc_llm::{LlmClient, LlmError, Role, TransportError};
 use tokio::runtime::{Handle, RuntimeFlavor};
+use tracing::Instrument as _;
+use tracing::instrument::WithSubscriber as _;
 
 use crate::primitives::{PrimitiveError, Primitives};
 
@@ -283,7 +285,7 @@ impl LlmPrimitives {
         let client = Arc::clone(&self.client);
         let (tx, rx) = mpsc::sync_channel(1);
         // A panic inside the task (no timer, runtime shutting down) drops `tx`: `Disconnected`.
-        let task = self.handle.spawn(async move {
+        let call = async move {
             let outcome = tokio::time::timeout(timeout, client.complete(role, request)).await;
             // A timeout drops the ticket unsettled: the meter keeps the estimate.
             if let (Some(ticket), Ok(result)) = (ticket, &outcome) {
@@ -291,7 +293,11 @@ impl LlmPrimitives {
             }
             // The caller may have given up already; nothing to do then.
             let _ = tx.send(outcome);
-        });
+        };
+        // The caller's span and subscriber go with the call (D66): its `complete` span sits
+        // under the dispatch that made it.
+        let call = call.instrument(tracing::Span::current());
+        let task = self.handle.spawn(call.with_current_subscriber());
         let reply = match rx.recv_timeout(timeout.saturating_add(CALL_GRACE)) {
             Ok(Ok(result)) => result.map_err(|e| map_error(&e))?,
             Ok(Err(_elapsed)) => return Err(llm("timed out")),

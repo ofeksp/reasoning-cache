@@ -2707,3 +2707,5 @@ async fn structured_model_error_redacts_key() {
 }
 
 mod call_log;
+
+mod trace;

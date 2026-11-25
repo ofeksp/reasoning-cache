@@ -65,6 +65,7 @@ pub mod prompts;
 mod reply;
 pub mod root;
 pub mod store;
+mod summary;
 #[cfg(test)]
 mod test_support;
 pub mod validate;
@@ -90,3 +91,7 @@ pub use root::{
     RootFailure, RootStage, RootTexts, RootValidation, ValidatedRoot,
 };
 pub use store::{CacheStore, LoadEnv, LoadedCache, StoreError, StoreKey};
+pub use summary::{
+    AttemptSummary, BuildSummary, FunctionOutcome, FunctionRecord, MedianTries, PhaseTimes,
+    RootResult, RootSummary, StopReason, StopRule, StopVerdict, SummaryHandle, TryOutcome,
+};

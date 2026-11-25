@@ -1387,3 +1387,4 @@ async fn a_narration_only_difference_is_judged() {
 
 mod pure_tests;
 mod staging;
+mod summary;

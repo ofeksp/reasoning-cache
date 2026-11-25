@@ -58,6 +58,7 @@ fn e1_untrusted_text_is_escaped_and_cut_in_display() {
         attempts: 1,
         spent: MicroUsd::ZERO,
         usage: PipelineUsage::default(),
+        summary: BuildSummary::empty(crate::StopRule::default(), Duration::ZERO),
     };
     check(&outcome.to_string());
 
@@ -102,6 +103,10 @@ fn e1_untrusted_text_is_escaped_and_cut_in_display() {
             spent: MicroUsd::ZERO,
             reserved: MicroUsd::ZERO,
             usage: PipelineUsage::default(),
+            summary: Box::new(BuildSummary::empty(
+                crate::StopRule::default(),
+                Duration::ZERO,
+            )),
         };
         let mut next: Option<&dyn std::error::Error> = Some(&failure);
         let mut depth = 0;
@@ -131,6 +136,10 @@ fn e1_untrusted_text_is_escaped_and_cut_in_display() {
             spent: MicroUsd(1_500_000),
             reserved,
             usage: PipelineUsage::default(),
+            summary: Box::new(BuildSummary::empty(
+                crate::StopRule::default(),
+                Duration::ZERO,
+            )),
         }
         .to_string()
     };

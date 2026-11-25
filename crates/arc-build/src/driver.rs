@@ -55,6 +55,7 @@ use arc_host::{
 use arc_llm::{LlmClient, MicroUsd};
 use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
+use tracing::Instrument as _;
 
 use crate::cost::{
     BuildBudget, Cap, CapExceeded, CostCapError, PipelineUsage, PrimitiveMeter, SpendSnapshot, ms,
@@ -72,6 +73,7 @@ use crate::root::{
 use crate::store::{
     self, CacheStore, Dir, FileProblem, MANIFEST_FILE, StoreError, StoreKey, io_at,
 };
+use crate::summary::{BuildSummary, FunctionOutcome, Recorder, RootResult, SummaryHandle};
 use crate::{BuilderConfig, ConfigError};
 
 /// The lock file in the store directory (D46 d): empty, never listed in or read by a manifest.
@@ -103,6 +105,10 @@ pub struct BuildEnv {
     /// The client and settings of dispatched functions' `lm`/`extract`/`smart-convert`, metered
     /// against the build cap (D46 f). `None`: every primitive is `unsupported`.
     pub primitives: Option<(Arc<LlmClient>, LlmPrimitivesConfig)>,
+    /// Where the build records its summary (D66): a caller that may drop the build's future
+    /// (a signal) keeps a clone and reads it afterwards. `None`: a summary of its own, read
+    /// only from the outcome or failure.
+    pub summary: Option<SummaryHandle>,
     build_fn: BuildFn,
     /// Tests only: the blocking save waits on this barrier twice after `CacheStore::save`
     /// returns, so a test can drop the build future during the save.
@@ -137,6 +143,7 @@ impl BuildEnv {
             models,
             judge,
             primitives: None,
+            summary: None,
             build_fn: build_component,
             #[cfg(test)]
             after_save: None,
@@ -175,6 +182,9 @@ pub struct BuildOutcome {
     pub spent: MicroUsd,
     /// What the build used of its pipeline caps (D52 e).
     pub usage: PipelineUsage,
+    /// What the build did: tries per function, wall times and the stop rule's verdict (D66).
+    /// A `stop` verdict never changes what was saved.
+    pub summary: BuildSummary,
 }
 
 impl fmt::Display for BuildOutcome {
@@ -313,6 +323,9 @@ pub struct BuildFailure {
     pub reserved: MicroUsd,
     /// What the build used of its pipeline caps when it ended.
     pub usage: PipelineUsage,
+    /// What the build did until it ended (D66): empty for a build refused before the store
+    /// lock (no model call).
+    pub summary: Box<BuildSummary>,
 }
 
 /// The reserved figure for [`BuildFailure`]'s `Display`: shown only when non-zero.
@@ -357,6 +370,7 @@ fn failure_text(failure: &RootFailure) -> String {
 /// What one build runs with, made by the driver (D46 a, b).
 struct Prepared {
     budget: Arc<BuildBudget>,
+    recorder: Arc<Recorder>,
     builder: Builder,
     judge: Judge,
     host: HostEnv,
@@ -427,22 +441,43 @@ pub async fn build_cache(
     env: &BuildEnv,
 ) -> Result<BuildOutcome, BuildFailure> {
     let start = Instant::now();
-    let failure = |error, attempts, (spent, reserved), usage| BuildFailure {
+    // D66: the build's span lives on its future.
+    let build = build(texts, store_dir, key, env, start);
+    build.instrument(tracing::info_span!("build")).await
+}
+
+/// [`build_cache`] from `start`.
+async fn build(
+    texts: RootTexts<'_>,
+    store_dir: &Path,
+    key: StoreKey,
+    env: &BuildEnv,
+    start: Instant,
+) -> Result<BuildOutcome, BuildFailure> {
+    let rule = env.builder.stop_rule;
+    let failure = |error, attempts, (spent, reserved), usage, summary| BuildFailure {
         error,
         attempts,
         spent,
         reserved,
         usage,
+        summary: Box::new(summary),
     };
     let refused = |e| {
         let usage = PipelineUsage {
             elapsed: start.elapsed(),
             ..PipelineUsage::default()
         };
-        failure(e, 0, (MicroUsd::ZERO, MicroUsd::ZERO), usage)
+        let summary = BuildSummary::empty(rule, start.elapsed());
+        failure(e, 0, (MicroUsd::ZERO, MicroUsd::ZERO), usage, summary)
     };
     check_inputs(texts, env).map_err(refused)?;
-    let mut p = prepare(env).map_err(refused)?;
+    let recorder = (env.summary.as_ref()).map_or_else(
+        || Arc::new(Recorder::new(start, rule)),
+        |h| Arc::clone(&h.0),
+    );
+    let mut p = prepare(env, recorder).map_err(refused)?;
+    p.recorder.begin(start, rule, Arc::clone(&p.budget));
     // No reservation is admitted past the deadline, even inside one poll of the pipeline (C7).
     p.budget.set_deadline(start, env.builder.caps.max_wall_time);
     // However the build ends (returned, or its future dropped), it is over: a dispatch still
@@ -463,7 +498,13 @@ pub async fn build_cache(
     let built = within_wall_time(start, env, &p, run(texts, env, &p, &mut attempts)).await;
     // The deadline ends here: a started save always finishes (D46 e, D52 e).
     let saved = match built {
-        Ok((library, entries)) => save(env, &p, guard, key, library, entries).await,
+        Ok((library, entries)) => {
+            p.recorder.save_started();
+            let saving = save(env, &p, guard, key, library, entries);
+            let saved = saving.instrument(tracing::info_span!("save")).await;
+            p.recorder.save_ended();
+            saved
+        }
         Err(e) => Err(e),
     };
     // The build is over: close the budget, then read spent and reserved as one snapshot, so a
@@ -472,7 +513,11 @@ pub async fn build_cache(
     let SpendSnapshot { spent, reserved } = p.budget.spent_and_reserved();
     let mut usage = p.budget.usage();
     usage.elapsed = start.elapsed();
-    let (library, entries) = saved.map_err(|e| failure(e, attempts, (spent, reserved), usage))?;
+    let summary = p.recorder.summary();
+    let (library, entries) = match saved {
+        Ok(saved) => saved,
+        Err(e) => return Err(failure(e, attempts, (spent, reserved), usage, summary)),
+    };
     Ok(BuildOutcome {
         store_dir,
         entry_keys: (entries.registry().iter())
@@ -482,6 +527,7 @@ pub async fn build_cache(
         attempts,
         spent,
         usage,
+        summary,
     })
 }
 
@@ -637,7 +683,7 @@ fn lock_store(store_dir: &Path, key: &StoreKey) -> Result<StoreGuard, BuildError
 /// structured models, D61 b, c) and the host environment (D46 b, f), all checked before the
 /// store directory is touched; the host environment's directory is set once the store is
 /// locked.
-fn prepare(env: &BuildEnv) -> Result<Prepared, BuildError> {
+fn prepare(env: &BuildEnv, recorder: Arc<Recorder>) -> Result<Prepared, BuildError> {
     let invalid = |problem: String| BuildError::InvalidInput {
         problems: vec![problem],
     };
@@ -661,7 +707,8 @@ fn prepare(env: &BuildEnv) -> Result<Prepared, BuildError> {
     };
     let executor = Executor::with_primitives(&env.host, primitives);
     let executor = Arc::new(executor.map_err(|e| invalid(e.to_string()))?);
-    let builder = Builder::new(Arc::clone(&env.models), cfg.clone(), Arc::clone(&budget));
+    let builder = Builder::new(Arc::clone(&env.models), cfg.clone(), Arc::clone(&budget))
+        .map(|b| b.with_recorder(Arc::clone(&recorder)));
     let judge = Judge::new(Arc::clone(&env.judge), cfg.clone(), Arc::clone(&budget));
     let host = HostEnv::new(
         Arc::clone(&executor),
@@ -688,6 +735,7 @@ fn prepare(env: &BuildEnv) -> Result<Prepared, BuildError> {
         .map_err(phase_error)?;
     Ok(Prepared {
         budget,
+        recorder,
         builder,
         judge,
         host,
@@ -697,55 +745,88 @@ fn prepare(env: &BuildEnv) -> Result<Prepared, BuildError> {
 }
 
 /// The attempts (D46 c, D52 h): the whole pipeline until the root passes, an error other than
-/// a `RootFailure` or an `Exhausted` function, or `build_attempts` of those.
+/// a `RootFailure` or an `Exhausted` function, or `build_attempts` of those. Each attempt has its
+/// span (field `attempt`, 1-based).
 async fn run(
     texts: RootTexts<'_>,
     env: &BuildEnv,
     p: &Prepared,
     attempts: &mut u8,
 ) -> Result<(FunctionLibrary, EntryPoints), BuildError> {
-    'attempt: loop {
+    loop {
         let builder = p.builder.for_attempt(*attempts);
         *attempts += 1;
-        let analysis =
-            (builder.analyze(texts.query, texts.transcript, &[]).await).map_err(phase_error)?;
-        let mut library =
-            FunctionLibrary::new(Arc::clone(&env.embedder), &env.host).map_err(|e| {
-                BuildError::InvalidInput {
-                    problems: vec![e.to_string()],
-                }
-            })?;
-        for id in &analysis.plan.order {
-            let (transcript, host, judge) = (texts.transcript, &p.host, &p.judge);
-            let implemented =
-                builder.implement(&analysis, transcript, id, host, judge, &mut library);
-            match implemented.await {
-                Ok(_) => {}
-                // B failed on feedback it was given: a fresh plan may decompose differently.
-                // Blind, as a root failure: nothing of it reaches the next attempt (D52 h).
-                Err(ImplementError::Exhausted { .. }) if *attempts < env.builder.build_attempts => {
-                    continue 'attempt;
-                }
-                Err(e) => return Err(implement_error(e)),
-            }
+        let attempt = *attempts;
+        p.recorder.attempt_started(attempt);
+        let one = run_attempt(texts, env, p, &builder, attempt);
+        let done = one
+            .instrument(tracing::info_span!("attempt", attempt))
+            .await;
+        p.recorder.attempt_ended();
+        if let Some(built) = done? {
+            return Ok(built);
         }
-        let validated = builder.validate_root(&analysis, texts, &p.host, &p.judge, &library);
-        match validated.await.map_err(root_error)? {
-            RootValidation::Passed(root) => {
-                let mut entries = p.entry_points.clone();
-                let registered = entries.register(&root).await;
-                registered.map_err(|e| BuildError::EntryPoints(Box::new(e)))?;
-                return Ok((library, entries));
-            }
-            RootValidation::Failed(failure) if *attempts >= env.builder.build_attempts => {
-                let failure = Box::new(failure);
-                return Err(BuildError::RootFailed {
-                    failure,
-                    attempts: *attempts,
-                });
-            }
-            RootValidation::Failed(_) => {}
+    }
+}
+
+/// One attempt: Phases 1–4, Phase 5 for every planned function (each in its span, fields
+/// `attempt` and `function`), root validation. `Ok(None)` starts the next attempt.
+async fn run_attempt(
+    texts: RootTexts<'_>,
+    env: &BuildEnv,
+    p: &Prepared,
+    builder: &Builder,
+    attempt: u8,
+) -> Result<Option<(FunctionLibrary, EntryPoints)>, BuildError> {
+    let analysis =
+        (builder.analyze(texts.query, texts.transcript, &[]).await).map_err(phase_error)?;
+    let mut library = FunctionLibrary::new(Arc::clone(&env.embedder), &env.host).map_err(|e| {
+        BuildError::InvalidInput {
+            problems: vec![e.to_string()],
         }
+    })?;
+    for id in &analysis.plan.order {
+        let (transcript, host, judge) = (texts.transcript, &p.host, &p.judge);
+        p.recorder.function_started(id);
+        // The id is Phase 4's, validated (`[a-z][a-z0-9_]*`, D37): the only model-chosen
+        // string in a trace field (D66 A9).
+        let span = tracing::info_span!("implement", attempt, function = %id);
+        let implemented = builder.implement(&analysis, transcript, id, host, judge, &mut library);
+        let implemented = implemented.instrument(span).await;
+        p.recorder.function_ended(FunctionOutcome::of(&implemented));
+        match implemented {
+            Ok(_) => {}
+            // B failed on feedback it was given: a fresh plan may decompose differently.
+            // Blind, as a root failure: nothing of it reaches the next attempt (D52 h).
+            Err(ImplementError::Exhausted { .. }) if attempt < env.builder.build_attempts => {
+                return Ok(None);
+            }
+            Err(e) => return Err(implement_error(e)),
+        }
+    }
+    p.recorder.root_started();
+    let validated = builder.validate_root(&analysis, texts, &p.host, &p.judge, &library);
+    let validated = validated.await;
+    p.recorder.root_ended(match &validated {
+        Ok(RootValidation::Passed(_)) => RootResult::Passed,
+        Ok(RootValidation::Failed(_)) => RootResult::Failed,
+        Err(_) => RootResult::Ended,
+    });
+    match validated.map_err(root_error)? {
+        RootValidation::Passed(root) => {
+            let mut entries = p.entry_points.clone();
+            let registered = entries.register(&root).await;
+            registered.map_err(|e| BuildError::EntryPoints(Box::new(e)))?;
+            Ok(Some((library, entries)))
+        }
+        RootValidation::Failed(failure) if attempt >= env.builder.build_attempts => {
+            let failure = Box::new(failure);
+            Err(BuildError::RootFailed {
+                failure,
+                attempts: attempt,
+            })
+        }
+        RootValidation::Failed(_) => Ok(None),
     }
 }
 

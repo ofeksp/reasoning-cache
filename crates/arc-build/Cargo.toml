@@ -9,7 +9,8 @@ publish.workspace = true
 repository.workspace = true
 
 [features]
-# `StoreKey::at`: a store key at an explicit path, for other crates' tests (D45 c).
+# `StoreKey::at`: a store key at an explicit path, for other crates' tests (D45 c);
+# `AttemptSummary::for_tests` (D66).
 test-support = []
 
 [dependencies]
@@ -39,11 +40,15 @@ syn.workspace = true
 # The store's manifest is replaced by temp file + rename (D45).
 tempfile.workspace = true
 thiserror.workspace = true
+# Spans and events (D66); the subscriber is `arc-cli`'s.
+tracing.workspace = true
 # `spawn_blocking` for the synchronous host calls of Phase 5 (D25, D39); `time` for the
 # wall-time cap (D52 e).
 tokio = { workspace = true, features = ["rt", "time"] }
 
 [dev-dependencies]
+# A scoped capturing subscriber in the span tests (D66).
+tracing-subscriber.workspace = true
 # The e2e test's store key at an explicit path (`StoreKey::at`).
 arc-build = { workspace = true, features = ["test-support"] }
 # The paid fake client (`LlmClient::fake_paid`, guard required) for the budget test.

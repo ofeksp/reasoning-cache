@@ -12,13 +12,15 @@ repository.workspace = true
 # Exports the scripted `FakePrimitives`/`PrimitiveCall` for other crates' tests (D26).
 test-support = []
 # `LlmPrimitives`: the `Primitives` adapter over `arc_llm::LlmClient` (D25, M3/06).
-llm = ["dep:arc-llm", "dep:tokio"]
+llm = ["dep:arc-llm", "dep:tokio", "dep:tracing"]
 
 [dependencies]
 arc-core.workspace = true
 arc-embed.workspace = true
 arc-llm = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["rt", "time"] }
+# The `llm` adapter carries the caller's span and subscriber into its model-call task (D66).
+tracing = { workspace = true, optional = true }
 # Container build job identities (D60, M5/02 C1).
 getrandom.workspace = true
 hex.workspace = true

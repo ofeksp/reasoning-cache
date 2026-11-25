@@ -1527,3 +1527,163 @@ fn b7_without_gemma_the_real_embedder_is_refused() {
         sandbox.assert_home_empty();
     }
 }
+
+// ---- M5/07 (D66): tracing, the build summary and the exit status ----
+
+/// Lines a `tracing` subscriber prints: a span's close line or an event at a level.
+fn trace_lines(stderr: &str) -> Vec<&str> {
+    let levels = [" ERROR ", " WARN ", " INFO ", " DEBUG ", " TRACE "];
+    (stderr.lines())
+        .filter(|l| l.contains("time.busy=") || levels.iter().any(|lvl| l.contains(lvl)))
+        .collect()
+}
+
+/// stdout's lines but the store line (each build has its own store).
+fn outcome_lines(stdout: &str) -> Vec<&str> {
+    stdout
+        .lines()
+        .filter(|l| !l.starts_with("store: "))
+        .collect()
+}
+
+/// D66 A2, A8: without `--trace` or `ARC_TRACE` a replayed build prints no trace line but its
+/// summary; `--trace info` adds the build and phase span close lines with their busy time and
+/// leaves stdout unchanged; the summary is printed either way.
+#[test]
+fn trace_is_off_unless_asked_and_the_summary_is_printed() {
+    let sandbox = Sandbox::new();
+    let fixtures = committed_fixtures();
+    let plain = run(&mut build_command(
+        &sandbox,
+        &fixtures,
+        &sandbox.file("store-plain"),
+    ));
+    let (stdout, stderr) = (text(&plain.stdout), text(&plain.stderr));
+    assert_eq!(plain.status.code(), Some(0), "{stderr}");
+    assert_eq!(trace_lines(&stderr), [""; 0], "{stderr}");
+    for needle in [
+        "build summary (D66):",
+        "  function: attempt 1 ",
+        " accepted after 1 try [accepted]",
+        "  attempt 1: ",
+        "phase 4 ",
+        "root validation passed at stage 2",
+        "  save: ",
+        "  stop rule: continue (limits: median tries above 3",
+    ] {
+        assert!(stderr.contains(needle), "{needle:?} not in: {stderr}");
+    }
+    assert!(!stdout.contains("build summary"), "{stdout}");
+
+    let mut cmd = build_command(&sandbox, &fixtures, &sandbox.file("store-info"));
+    let traced = run(cmd.args(["--trace", "info"]));
+    let traced_err = text(&traced.stderr);
+    assert_eq!(traced.status.code(), Some(0), "{traced_err}");
+    assert_eq!(
+        outcome_lines(&text(&traced.stdout)),
+        outcome_lines(&stdout),
+        "stdout changed"
+    );
+    for close in [
+        " INFO build: arc_build::driver: close time.busy=",
+        " INFO build:attempt{attempt=1}:isolate: arc_build::phases: close time.busy=",
+        ":plan: arc_build::phases: close time.busy=",
+        ":implement{attempt=1 function=",
+        ":validate_root: arc_build::root: close time.busy=",
+        " INFO build:save: arc_build::driver: close time.busy=",
+        "complete{role=B model=",
+    ] {
+        assert!(traced_err.contains(close), "{close:?} not in: {traced_err}");
+    }
+    assert!(!traced_err.contains(" DEBUG "), "{traced_err}");
+    assert!(!traced_err.contains('\u{1b}'), "ANSI in: {traced_err:?}");
+    assert!(traced_err.contains("build summary (D66):"), "{traced_err}");
+    // Only our crates' targets.
+    for line in trace_lines(&traced_err) {
+        assert!(line.contains(": arc_"), "not ours: {line}");
+    }
+}
+
+/// D66 A2: `ARC_TRACE=debug` alone works; `--trace` beats it; a bad `--trace` is a usage error
+/// (exit 2) and a bad `ARC_TRACE` an environment error naming the variable, not the value (exit
+/// 1), both before anything is created.
+#[test]
+fn arc_trace_works_and_the_flag_wins() {
+    let sandbox = Sandbox::new();
+    let fixtures = committed_fixtures();
+    let mut cmd = build_command(&sandbox, &fixtures, &sandbox.file("store-env"));
+    let output = run(cmd.env("ARC_TRACE", "debug"));
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains(" DEBUG "), "{stderr}");
+    assert!(
+        stderr.contains("compile: arc_build::implement: close"),
+        "{stderr}"
+    );
+
+    let mut cmd = build_command(&sandbox, &fixtures, &sandbox.file("store-flag"));
+    let output = run(cmd.env("ARC_TRACE", "debug").args(["--trace", "warn"]));
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(trace_lines(&stderr), [""; 0], "{stderr}");
+
+    let sandbox = Sandbox::new();
+    let store = sandbox.file("store-bad");
+    let mut cmd = build_command(&sandbox, &fixtures, &store);
+    let output = run(cmd.args(["--trace", "loud"]));
+    assert_eq!(output.status.code(), Some(2));
+    assert_fails_with(&output, &["--trace: unknown level loud"]);
+    let mut cmd = build_command(&sandbox, &fixtures, &store);
+    let output = run(cmd.env("ARC_TRACE", "loud"));
+    assert_eq!(output.status.code(), Some(1));
+    assert_fails_with(&output, &["ARC_TRACE"]);
+    assert!(!text(&output.stderr).contains("loud"));
+    assert!(!store.exists());
+    sandbox.assert_home_empty();
+}
+
+/// D66 A9: at `--trace trace` a sentinel API key and the input files' text never reach stderr.
+#[test]
+fn no_key_or_input_text_on_stderr_at_trace() {
+    let sandbox = Sandbox::new();
+    let fixtures = committed_fixtures();
+    let mut cmd = build_command(&sandbox, &fixtures, &sandbox.file("store"));
+    let key = "sk-ant-TRACE-SENTINEL-not-a-real-key";
+    let output = run(cmd.env("ANTHROPIC_API_KEY", key).args(["--trace", "trace"]));
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains(" TRACE ") || stderr.contains(" DEBUG "),
+        "{stderr}"
+    );
+    // The golden label is "36", which a duration can contain: the transcript holds it.
+    for secret in [key, QUERY, TRANSCRIPT, TEMPLATE, ROOT, TOTAL, "Maya"] {
+        assert!(!stderr.contains(secret), "{secret:?} on stderr");
+    }
+}
+
+/// D66 A8 (reviewer-rust M1, Codex 3): a build interrupted after its model calls still prints
+/// its summary (the function in progress `interrupted` with the try it entered) and exits 130.
+#[test]
+fn an_interrupted_build_prints_its_summary() {
+    let sandbox = Sandbox::new();
+    let fixtures = committed_fixtures();
+    let mut held = HeldStore::new(&sandbox);
+    let store = held.store.clone();
+    let mut arc = Running::spawn(&mut build_command(&sandbox, &fixtures, &store));
+    held.wait_until_blocked(&mut arc);
+    arc.signal(rustix::process::Signal::INT);
+    arc.wait_for("stopping: cleaning up the build");
+    held.release();
+    let status = arc.wait_exit(TIMEOUT);
+    let stderr = arc.stderr();
+    assert_eq!(status.code(), Some(130), "{stderr}");
+    for needle in [
+        "build summary (D66):",
+        " interrupted after 1 try [interrupted]",
+        "stop rule: continue",
+        "interrupted (SIGINT)",
+    ] {
+        assert!(stderr.contains(needle), "{needle:?} not in:\n{stderr}");
+    }
+}
