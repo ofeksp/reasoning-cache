@@ -86,7 +86,14 @@ Facts found while writing this spec (lead, 2026-11-25):
   `.config/nextest.toml` run with it). The wrapper refuses unless that tree is clean
   (`git status --porcelain` empty: no modified, staged or untracked files; ignored files allowed)
   and its `HEAD` is `origin/main` or an ancestor of it (the local ref; no fetch). The manager runs
-  it from the main checkout. Known gap, in D64: cargo config files in the checkout's parent
+  it from the main checkout. Round-1 triage (items 1, 2): git runs with the pinned home, no
+  system or global git config and none of the caller's `GIT_*` variables, `--untracked-files=all`;
+  assume-unchanged or skip-worktree index entries and ignored files under `<root>/.cargo/` are
+  refused too; the check runs again right before the paid run (after the read-out build). Exit 8.
+- [ ] Round-1 triage (item 3): the read-out and the run use the pinned home's ledger, so the
+  wrapper refuses (exit 6, naming both locations) when the caller's own paid runs would use
+  another one: a `HOME` that resolves elsewhere, or on Linux an absolute `XDG_STATE_HOME`
+  elsewhere. Known gap, in D64: cargo config files in the checkout's parent
   directories and in the default `CARGO_HOME` are the user's own and are read.
 
 ### A2 The run
@@ -159,14 +166,14 @@ Facts found while writing this spec (lead, 2026-11-25):
 | 3 | monthly cap would be exceeded |
 | 4 | another live-lite run holds the lock |
 | 5 | not the manager (lease check failed) |
-| 6 | ledger unreadable or invalid |
+| 6 | ledger unreadable or invalid, or the caller's own ledger location (`HOME`, and `XDG_STATE_HOME` on Linux) differs from the pinned home's (round-1 triage item 3) |
 | 7 | `.env` or key problem |
-| 8 | working tree not clean or `HEAD` not on `origin/main` (A9) |
-| 64 | usage |
+| 8 | working tree not clean or `HEAD` not on `origin/main` (A9), checked before the lock and again right before the run |
+| 64 | usage, or not started through its shebang (`bash scripts/live-lite`: no privileged mode; round-1 triage item 10) |
 | 75 | the gate found no free slot within `GATE_SLOT_WAIT` (passed through) |
 
 Order: usage (`--help` first, exit 0), lease, tree (A9), lock, key: before anything is built.
-Then the read-out build, ledger, cap: before anything is sent.
+Then the read-out build, ledger location, ledger, cap, the tree again: before anything is sent.
 
 ### A8 Rules and docs
 - [ ] `CLAUDE.md` Commands: the manager may run `scripts/live-lite` (cap $0.25 per run, $10 per

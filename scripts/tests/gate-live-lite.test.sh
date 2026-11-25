@@ -182,6 +182,11 @@ live_hits() { # <root>: prints each offending file
   done < <(find "$r/.github" "$r/.claude/hooks" "$r/.pre-commit-config.yaml" "$r/scripts/gate-pr" \
     "$r/scripts/merge-pr" "$r/scripts/gate-linux" "$r/scripts/test-gate-linux" "$r/scripts/pre-push-gate" \
     "$r/scripts/lib" -type f -print 2>/dev/null)
+  # Hooks declared inline in the project settings (its permission rules may name the wrapper).
+  f="$r/.claude/settings.json"
+  if [[ -f "$f" ]] && jq -c '.hooks // {}' "$f" | grep -Eq '(^|[^-[:alnum:]_])live-lite([^-[:alnum:]_.]|$)'; then
+    echo "$f"
+  fi
 }
 hits="$t/hits"
 live_hits "$root" >"$hits"
@@ -197,13 +202,23 @@ echo '"$here/../../scripts/live-lite"' >"$plant/.claude/hooks/gate-hook.sh"
 echo 'exec ./live-lite' >"$plant/scripts/merge-pr"
 echo 'scripts/gate live lite' >"$plant/scripts/gate-pr"
 echo 'cargo nextest run -E binary(=e2e_live_lite)' >"$plant/scripts/gate-linux"
-echo '# see scripts/tests/gate-live-lite.test.sh' >"$plant/scripts/pre-push-gate"
+echo 'scripts/live-lite # see scripts/tests/gate-live-lite.test.sh' >"$plant/scripts/pre-push-gate"
+echo 'scripts/live-lite' >"$plant/scripts/test-gate-linux"
+echo '"$root/scripts/live-lite"' >"$plant/scripts/lib/x.sh"
 echo 'live-lite' >"$plant/.pre-commit-config.yaml"
 want="$(printf '%s\n' .github/workflows/ci.yml .claude/hooks/gate-hook.sh scripts/merge-pr scripts/gate-pr \
-  scripts/gate-linux .pre-commit-config.yaml | sort)"
+  scripts/gate-linux .pre-commit-config.yaml scripts/pre-push-gate scripts/test-gate-linux scripts/lib/x.sh \
+  .claude/settings.json | sort)"
+# Settings: an allow rule naming the wrapper is fine, an inline hook naming it is not.
+printf '%s\n' '{"permissions":{"allow":["Bash(scripts/live-lite:*)"]},' \
+  '"hooks":{"Stop":[{"hooks":[{"type":"command","command":"scripts/live-lite"}]}]}}' >"$plant/.claude/settings.json"
+okset="$t/plant-ok"; mkdir -p "$okset/.claude"
+printf '%s\n' '{"permissions":{"allow":["Bash(scripts/live-lite:*)"]},"hooks":{}}' >"$okset/.claude/settings.json"
+[[ -z "$(live_hits "$okset")" ]] && ok "an allow rule naming scripts/live-lite in settings is not flagged" ||
+  bad "the static scan flags a settings allow rule"
 got="$(live_hits "$plant" | sed "s|^$plant/||" | sort -u)"
 [[ "$got" == "$want" ]] &&
-  ok "the static scan flags hooks, workflows, gate-pr, merge-pr, gate-linux naming either; allows the gate and scripts/live-lite" ||
+  ok "the static scan flags hooks (files and settings), workflows, gate-pr, merge-pr, gate-linux, pre-push-gate, the gate library naming either; allows the gate and scripts/live-lite" ||
   bad "the static scan: got [$got], want [$want]"
 grep -Eq 'run-ignored|ignored *=' "$root/.config/nextest.toml" &&
   bad ".config/nextest.toml configures ignored tests" "$root/.config/nextest.toml" ||

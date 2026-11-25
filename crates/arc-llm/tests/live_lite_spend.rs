@@ -2,6 +2,8 @@
 //! ledger under `HOME` (the wrapper pins it and clears `XDG_*`), prints the live-lite month spend
 //! as digits, exits 6 on a ledger the guard refuses and 64 on any argument. Never the network.
 
+// The ledger's safety checks and this file's helpers are Unix-only.
+#![cfg(unix)]
 // A test binary: its helpers may unwrap and panic.
 #![allow(clippy::unwrap_used, clippy::panic)]
 

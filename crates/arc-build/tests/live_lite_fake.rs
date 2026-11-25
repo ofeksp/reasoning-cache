@@ -941,7 +941,8 @@ fn live_client_run_id_is_marked_and_ignores_arc_run_id() {
         );
     }
     let want = arc_llm::budget::live_lite_run_id();
-    assert!(arc_llm::budget::is_live_lite_run(&want), "{want}");
+    // The literal D64 records.
+    assert!(want.starts_with("live-lite-"), "{want}");
     assert!(
         want.ends_with(&format!("-{}", std::process::id())),
         "{want}"

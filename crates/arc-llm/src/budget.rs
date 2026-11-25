@@ -137,9 +137,9 @@ fn default_run_id() -> String {
 /// The prefix that marks a live-lite run's id in the ledger (D64). A default run id starts with
 /// a digit, so only [`live_lite_run_id`] (or a hand-set `ARC_RUN_ID`, which only makes the
 /// live-lite cap stricter) produces it.
-pub const LIVE_LITE_RUN_MARK: &str = "live-lite-";
+const LIVE_LITE_RUN_MARK: &str = "live-lite-";
 
-/// The run id of a live-lite run (D62, D64): [`LIVE_LITE_RUN_MARK`] and this process's default
+/// The run id of a live-lite run (D62, D64): the mark `live-lite-` and this process's default
 /// run id, so it is fixed per process and unique to it. The live-lite test sets it itself (its
 /// environment masks `ARC_RUN_ID`), whoever starts it.
 pub fn live_lite_run_id() -> String {
@@ -147,7 +147,7 @@ pub fn live_lite_run_id() -> String {
 }
 
 /// Whether `run_id` carries the live-lite mark (D64).
-pub fn is_live_lite_run(run_id: &str) -> bool {
+fn is_live_lite_run(run_id: &str) -> bool {
     run_id.starts_with(LIVE_LITE_RUN_MARK)
 }
 
@@ -155,7 +155,7 @@ pub fn is_live_lite_run(run_id: &str) -> bool {
 /// itself counts toward its monthly cap ([`BudgetGuard`]: same file, [`default_ledger_path`];
 /// same validation; open reservations at their estimate, released ones at 0, settled ones at
 /// cost; by the UTC month of each reservation, a later month counting too), restricted to run
-/// ids with [`LIVE_LITE_RUN_MARK`]. Waits at most the guard's default lock timeout (30 s; not
+/// ids with the mark `live-lite-`. Waits at most the guard's default lock timeout (30 s; not
 /// `ARC_LEDGER_LOCK_TIMEOUT_SECS`). No ledger yet is $0; creates nothing.
 ///
 /// # Errors
