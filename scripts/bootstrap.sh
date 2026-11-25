@@ -23,8 +23,12 @@ if ! command -v cargo-binstall >/dev/null 2>&1; then
   curl -L --proto '=https' --tlsv1.2 -sSf \
     https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
 fi
-say "Installing cargo-machete, cargo-deny, cargo-nextest, cargo-mutants"
-cargo binstall -y cargo-machete cargo-deny cargo-nextest cargo-mutants
+# cargo-deny at the version CI pins (.github/workflows/ci.yml; `gate full` refuses another one).
+# shellcheck source=lib/deny-pin.sh
+. scripts/lib/deny-pin.sh
+deny="$(deny_pin .github/workflows/ci.yml)" || exit 1
+say "Installing cargo-machete, cargo-deny $deny, cargo-nextest, cargo-mutants"
+cargo binstall -y cargo-machete "cargo-deny@$deny" cargo-nextest cargo-mutants
 
 # 3. gitleaks (secret scanner).
 if ! command -v gitleaks >/dev/null 2>&1; then

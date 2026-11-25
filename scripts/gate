@@ -6,6 +6,8 @@
 #         + script tests (scripts/lib/script-pool.sh: bounded pool, own process groups)
 #   full  test + e2e (replayed LLM fixtures) + cargo-deny + secret
 #         scan of full history + release build                     ~minutes   CI, before merge
+#         (first refuses a local cargo-deny other than the version .github/workflows/ci.yml
+#         pins: scripts/lib/deny-pin.sh)
 #   docs  secret scan of full history only                       ~seconds   CI for PRs that touch only docs
 #   linux not cumulative: clippy + tests + doctests of the crates   ~a minute  scripts/gate-linux (Linux VM)
 #         with Linux-only code (linux_crates below)
@@ -71,6 +73,8 @@ fi
 
 # shellcheck source=lib/script-pool.sh
 . scripts/lib/script-pool.sh
+# shellcheck source=lib/deny-pin.sh
+. scripts/lib/deny-pin.sh
 
 # Phase timings (slice tooling/03, B1): every `step` starts a phase and ends the previous one,
 # printing "[gate:<level>] <seconds>s  <phase>"; the body's EXIT trap (phase_summary) prints all
@@ -270,6 +274,10 @@ run_levels() {
   local stamp_before=""
   if [[ -n "$lite" ]]; then run_live_lite; step "PASS"; return 0; fi
   [[ "${GATE_NO_STAMP:-}" == 1 ]] || stamp_before="$(stamp_key || true)"
+  # tooling/04 A7: the cargo-deny of `full` is the version CI pins, checked before anything runs.
+  if [[ "$level" == full || "$level" == live ]]; then
+    step "cargo-deny version (the CI pin)"; deny_version_check .github/workflows/ci.yml
+  fi
   run_fast
   [[ "$level" == fast ]] && { step "PASS"; return 0; }
   run_test
