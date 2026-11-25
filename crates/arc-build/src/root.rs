@@ -296,15 +296,14 @@ impl Builder {
         let params = &analysis.parameters.parameters;
         let descriptions: Vec<&str> = params.iter().map(|p| p.description.as_str()).collect();
         let contracts = &analysis.contracts;
-        let mut phase3: Outputs = (params.iter())
-            .map(|p| (p.description.clone(), p.value.clone()))
+        // The seeds passed `root_inputs`; integer leaves are dispatched as integers (D67 a).
+        let phase3: Outputs = (params.iter().zip(&contracts.parameters))
+            .map(|(p, contract)| {
+                let mut value = p.value.clone();
+                validate::contract::canonicalize(contract, &mut value);
+                (p.description.clone(), value)
+            })
             .collect();
-        // The seeds passed `root_inputs`; this only writes integer leaves as integers (D67 a).
-        drop(validate::contract::check_outputs(
-            contracts,
-            &descriptions,
-            &mut phase3,
-        ));
         let failed = |stage, reason, extracted| {
             Ok(RootValidation::Failed(RootFailure {
                 stage,

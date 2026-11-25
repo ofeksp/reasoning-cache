@@ -38,14 +38,10 @@ pub const MAX_INTEGER: u64 = 1 << 53;
 /// Most conditions one Phase 3 reply may list.
 pub const MAX_CONDITIONS: usize = 16;
 
-/// The floating-point rounding error a product or quotient of non-integer operands may carry
-/// and still count as whole, in ULPs of the result (`30 × 0.1` is `3.0000000000000004`): never
-/// half a unit, unlike a relative tolerance at large magnitudes.
-pub const INTEGRAL_ULPS: f64 = 4.0;
-
-/// 2^52: from here every `f64` is whole, so a non-integer result this large breaks the condition
-/// (it cannot be told from a whole number).
-const MAX_FLOAT_RESULT: f64 = 4_503_599_627_370_496.0;
+/// Most significant decimal digits an operand of `integral_product` / `integral_quotient` may
+/// have (as JSON writes it); more breaks the condition. Two such mantissas multiply within
+/// `i128`.
+pub const MAX_DIGITS: usize = 18;
 
 /// Which rule a value broke (D67 a): serve reports them as `value-type`, `value-range` and
 /// `condition`.
@@ -89,6 +85,7 @@ impl Violation {
 ///
 /// Linear in the values' leaves (at most [`MAX_ELEMENTS`]² per slot), no recursion beyond a
 /// table's two levels.
+#[must_use]
 pub fn check(contracts: &Contracts, values: &[&Value]) -> Vec<Violation> {
     let want = contracts.parameters.len();
     if values.len() != want {
@@ -127,6 +124,7 @@ pub fn check(contracts: &Contracts, values: &[&Value]) -> Vec<Violation> {
 /// `descriptions` (a missing one is checked as `null`). When the values fit, every `integer`
 /// leaf is rewritten as a JSON integer ([`canonicalize`]), so the root is dispatched on `3`, not
 /// `3.0`. Stage 2 and serve call this one function.
+#[must_use]
 pub fn check_outputs(
     contracts: &Contracts,
     descriptions: &[&str],
@@ -267,7 +265,7 @@ fn check_leaf(contract: &Contract, leaf: &Value, what: &str) -> Option<Violation
 fn integer(n: &Number) -> Option<i64> {
     let max = i64::try_from(MAX_INTEGER).ok()?;
     if let Some(i) = n.as_i64() {
-        return (i.abs() <= max).then_some(i);
+        return (i.unsigned_abs() <= MAX_INTEGER).then_some(i);
     }
     if n.as_u64().is_some() {
         return None; // Above i64::MAX, so beyond 2^53.
@@ -347,43 +345,92 @@ fn int_vs_float(i: i128, x: f64) -> Option<Ordering> {
 struct Operand {
     num: Num,
     per: u8,
+    /// The value as `mantissa × 10^exponent` (percent included), `None` beyond
+    /// [`MAX_DIGITS`] significant digits.
+    decimal: Option<(i128, i32)>,
 }
 
 fn operand(contract: &Contract, value: &Value) -> Option<Operand> {
-    let per = if contract.kind == Kind::Percent {
-        100
-    } else {
-        1
-    };
-    value.as_number().map(|n| Operand { num: num(n), per })
+    let percent = contract.kind == Kind::Percent;
+    let n = value.as_number()?;
+    let decimal =
+        decimal(n).and_then(|(m, e)| Some((m, e.checked_sub(if percent { 2 } else { 0 })?)));
+    let per = if percent { 100 } else { 1 };
+    Some(Operand {
+        num: num(n),
+        per,
+        decimal,
+    })
 }
 
-/// Whether `relation(a, b)` holds. `at_most` is exact; a product or quotient of integer
-/// operands (percent ones too) is whole exactly when its fraction divides out; otherwise the
-/// `f64` result is whole within [`INTEGRAL_ULPS`] and below 2^52. A zero divisor breaks
-/// `integral_quotient`.
+/// `n` as `mantissa × 10^exponent`, read exactly from the shortest decimal JSON writes for it
+/// (`0.33` is 33 × 10^-2, never the binary `f64` behind it), trailing zeros folded into the
+/// exponent; `None` beyond [`MAX_DIGITS`] significant digits.
+fn decimal(n: &Number) -> Option<(i128, i32)> {
+    let text = n.to_string();
+    let (negative, text) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.as_str()),
+    };
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i32>().ok()?),
+        None => (text, 0),
+    };
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{int}{frac}");
+    let kept = digits.trim_end_matches('0');
+    let shift = i32::try_from(digits.len() - kept.len()).ok()?;
+    let exponent = exponent
+        .checked_sub(i32::try_from(frac.len()).ok()?)?
+        .checked_add(shift)?;
+    let significant = kept.trim_start_matches('0');
+    if significant.is_empty() {
+        return Some((0, 0));
+    }
+    if significant.len() > MAX_DIGITS {
+        return None;
+    }
+    let m: i128 = significant.parse().ok()?;
+    Some((if negative { -m } else { m }, exponent))
+}
+
+/// 10^k as an `i128`, if it fits.
+fn pow10(k: i32) -> Option<i128> {
+    10_i128.checked_pow(u32::try_from(k).ok()?)
+}
+
+/// Whether `relation(a, b)` holds, decided exactly. `at_most` compares the numbers (a percent
+/// as value / 100). A product or quotient is whole when its decimal fraction divides out
+/// ([`decimal`]); more than [`MAX_DIGITS`] significant digits in an operand, or an overflow,
+/// breaks the condition, as does a zero divisor.
 fn holds(relation: Relation, a: Operand, b: Operand) -> bool {
     if relation == Relation::AtMost {
         let order = cmp(a.num.times(b.per), b.num.times(a.per));
         return matches!(order, Some(Ordering::Less | Ordering::Equal));
     }
-    let quotient = relation == Relation::IntegralQuotient;
-    let (pa, pb) = (i128::from(a.per), i128::from(b.per));
-    if let (Num::Int(ia), Num::Int(ib)) = (a.num, b.num) {
-        let (top, bottom) = if quotient {
-            (ia.checked_mul(pb), pa.checked_mul(ib))
-        } else {
-            (ia.checked_mul(ib), pa.checked_mul(pb))
+    let (Some((ma, ea)), Some((mb, eb))) = (a.decimal, b.decimal) else {
+        return false;
+    };
+    let divides = |n: Option<i128>, d: Option<i128>| matches!((n, d), (Some(n), Some(d)) if n.checked_rem(d) == Some(0));
+    if relation == Relation::IntegralQuotient {
+        if mb == 0 {
+            return false;
+        }
+        // a / b = (ma / mb) × 10^k.
+        let Some(k) = ea.checked_sub(eb) else {
+            return false;
         };
-        return matches!((top, bottom), (Some(t), Some(d)) if t.checked_rem(d) == Some(0));
+        return if k >= 0 {
+            divides(pow10(k).and_then(|p| ma.checked_mul(p)), Some(mb))
+        } else {
+            ma == 0 || divides(Some(ma), pow10(-k).and_then(|p| mb.checked_mul(p)))
+        };
     }
-    let fa = a.num.to_f64() / f64::from(a.per);
-    let fb = b.num.to_f64() / f64::from(b.per);
-    let result = if quotient { fa / fb } else { fa * fb };
-    let tolerance = INTEGRAL_ULPS * f64::EPSILON * result.abs().max(1.0);
-    result.is_finite()
-        && result.abs() < MAX_FLOAT_RESULT
-        && (result - result.round()).abs() <= tolerance
+    // a × b = ma × mb × 10^(ea + eb).
+    let (Some(m), Some(e)) = (ma.checked_mul(mb), ea.checked_add(eb)) else {
+        return false;
+    };
+    m == 0 || e >= 0 || divides(Some(m), e.checked_neg().and_then(pow10))
 }
 
 /// How a problem names condition `i` (from 0): `condition 1 integral_product({{1}}, {{2}})`.
@@ -415,6 +462,7 @@ impl Contracts {
     /// `min ≤ max` (exact), `mixed` only for a list, table or record, at most
     /// [`MAX_CONDITIONS`] conditions, each on two numeric scalar slots in `1..=n`; the answer's
     /// contract too. What a loader can re-check with no seed values and no Phase 1.
+    #[must_use]
     pub fn problems(&self) -> Vec<String> {
         let mut problems = Vec::new();
         for (i, contract) in self.parameters.iter().enumerate() {
@@ -481,7 +529,12 @@ pub fn contracts(c: &Contracts, p: &Parameters, isolation: &Isolation) -> Vec<St
     if problems.is_empty() {
         let seeds: Vec<&Value> = p.parameters.iter().map(|p| &p.value).collect();
         let seed = |v: Violation| format!("seed value: {v}; a seed value must fit its contract");
-        problems.extend(check(c, &seeds).into_iter().map(seed));
+        let broken = check(c, &seeds);
+        let fits = broken.is_empty();
+        problems.extend(broken.into_iter().map(seed));
+        if fits {
+            problems.extend(mixed_seed_problems(c, p));
+        }
         if c.answer.kind.is_numeric() {
             problems.extend(expected_output_problem(
                 &c.answer,
@@ -490,6 +543,33 @@ pub fn contracts(c: &Contracts, p: &Parameters, isolation: &Isolation) -> Vec<St
         }
     }
     problems
+}
+
+/// A `mixed` contract whose seed holds no number leaf or no text leaf (then one kind would do):
+/// a Phase 3 problem (B1 amended; security R2-N2).
+fn mixed_seed_problems(c: &Contracts, p: &Parameters) -> Vec<String> {
+    fn leaves(v: &Value) -> Vec<&Value> {
+        match v {
+            Value::Array(items) => items.iter().flat_map(leaves).collect(),
+            Value::Object(fields) => fields.values().collect(),
+            leaf => vec![leaf],
+        }
+    }
+    (c.parameters.iter().zip(&p.parameters).enumerate())
+        .filter(|(_, (contract, _))| contract.kind == Kind::Mixed)
+        .filter_map(|(i, (_, param))| {
+            let leaves = leaves(&param.value);
+            let number = leaves.iter().any(|v| v.is_number());
+            let text = leaves.iter().any(|v| v.is_string());
+            (!(number && text)).then(|| {
+                format!(
+                    "parameter {{{{{}}}}} has kind mixed, but its value does not hold both a \
+                     number and a text: use the one kind its elements share",
+                    i + 1
+                )
+            })
+        })
+        .collect()
 }
 
 /// A numeric answer contract against Phase 1's expected output (D37's numerals): it must hold a

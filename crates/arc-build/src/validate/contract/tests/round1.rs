@@ -1,4 +1,4 @@
-//! Round-1 review fixes (PR #186): exact conditions and bounds, percent slots, `mixed`,
+//! Roun-1 review fixes (PR #186): exact conditions and bounds, percent slots, `mixed`,
 //! canonical integers, record names, control characters, the condition cap, contracts-only
 //! rules, the payload helper and the expected-output reading.
 
@@ -19,7 +19,7 @@ fn integral_conditions_admit_no_half_unit() {
     );
     assert_eq!(kinds(&quotient, &[json!(3_000_000_000_u64), json!(2)]), []);
     assert_eq!(kinds(&quotient, &[json!(-24), json!(4)]), []);
-    // A few ULPs otherwise.
+    // Non-integer operands, decided in exact decimal arithmetic.
     assert_eq!(
         kinds(&product, &[json!(1_000_000_001_u64), json!(0.5)]),
         broke
@@ -37,14 +37,120 @@ fn integral_conditions_admit_no_half_unit() {
         "5e-10 is not 0"
     );
     assert_eq!(kinds(&fq, &[json!(1_500_000_000.4), json!(1)]), broke);
-    // Integer operands stay exact past 2^52, where the float path would refuse.
+    // Whole results stay whole at any size.
     let big = two(Relation::IntegralProduct, number(), number());
     assert_eq!(kinds(&big, &[json!(1_i64 << 52), json!(3)]), []);
     let big_q = two(Relation::IntegralQuotient, number(), number());
     assert_eq!(kinds(&big_q, &[json!((1_i64 << 53) + 2), json!(1)]), []);
-    // A float result of 2^52 or more cannot be told from a whole number: it breaks.
-    assert_eq!(kinds(&product, &[json!(1_i64 << 52), json!(1.0)]), broke);
+    // Round 2: decided in exact decimal arithmetic, so a whole result is whole at any size.
+    assert_eq!(kinds(&product, &[json!(1_i64 << 52), json!(1.0)]), []);
     assert_eq!(kinds(&product, &[json!(1_i64 << 51), json!(1.5)]), []);
+}
+
+/// Round 2 (tests, spec, security): no float tolerance and no cutoff: each operand is read
+/// as the shortest decimal JSON writes (`0.33` = 33/100) and the condition is decided exactly.
+#[test]
+fn integral_conditions_are_exact_decimals() {
+    let two = |r| contracts(vec![number(), number()], vec![cond(r, 1, 2)]);
+    let (product, quotient) = (
+        two(Relation::IntegralProduct),
+        two(Relation::IntegralQuotient),
+    );
+    let broke = [ViolationKind::Condition];
+    for (a, b) in [
+        (json!((1_u64 << 50) + 1), json!(0.5)),
+        (json!(1_000_000_000_000_000.5), json!(1.0)),
+        (json!(700_000_000_000_000.5), json!(1.0)),
+        (json!(1e-10), json!(1e-10)),
+    ] {
+        assert_eq!(kinds(&product, &[a.clone(), b.clone()]), broke, "{a} × {b}");
+    }
+    assert_eq!(
+        kinds(&quotient, &[json!(0.5), json!(1e17)]),
+        broke,
+        "0.5 ÷ 1e17"
+    );
+    for (a, b) in [
+        (json!(40), json!(0.5)),
+        (json!(0.33), json!(300)),
+        (json!(1e20), json!(1e-3)),
+    ] {
+        assert_eq!(kinds(&product, &[a.clone(), b.clone()]), [], "{a} × {b}");
+    }
+    assert_eq!(kinds(&quotient, &[json!(1e20), json!(4)]), []);
+    assert_eq!(kinds(&quotient, &[json!(0.3), json!(0.1)]), []);
+    assert_eq!(
+        kinds(&quotient, &[json!(0), json!(0.7)]),
+        [],
+        "0 ÷ x is whole"
+    );
+    let pct = c(Kind::Percent, Shape::Scalar, None, None);
+    let of = contracts(
+        vec![pct, number()],
+        vec![cond(Relation::IntegralProduct, 1, 2)],
+    );
+    assert_eq!(kinds(&of, &[json!(25), json!(40)]), [], "25% of 40");
+    // More than 18 significant digits breaks the condition.
+    let nineteen = json!(1_234_567_890_123_456_789_u64);
+    assert_eq!(kinds(&product, &[nineteen, json!(1)]), broke);
+    assert_eq!(decimal(&Number::from(1_000_u64)), Some((1, 3)));
+    assert_eq!(decimal(&Number::from_f64(0.33).unwrap()), Some((33, -2)));
+    assert_eq!(
+        decimal(&Number::from_f64(-2.5e-7).unwrap()),
+        Some((-25, -8))
+    );
+}
+
+/// Rust MAJOR (round 2): `i64::MIN` is refused as an integer, not an overflow, wherever it
+/// comes from: a seed, T's payload, a condition slot.
+#[test]
+fn i64_min_is_refused_without_overflow() {
+    let min = json!(i64::MIN);
+    let int = c(Kind::Integer, Shape::Scalar, None, None);
+    let cs = contracts(vec![int.clone(), int], vec![cond(Relation::AtMost, 1, 2)]);
+    let v = check(&cs, &[&min, &json!(1)]);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0].kind, ViolationKind::Type);
+    let mut out: Outputs = serde_json::from_value(json!({"a": i64::MIN, "b": 1})).unwrap();
+    let v = check_outputs(&cs, &["a", "b"], &mut out);
+    assert_eq!(v.len(), 1, "{v:?}");
+    let seeds = params(&[min.clone(), json!(1)]);
+    let p = super::super::contracts(&cs, &seeds, &iso("3"));
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert!(p[0].starts_with("seed value: parameter {{1}}"), "{p:?}");
+    let product = contracts(
+        vec![number(), number()],
+        vec![cond(Relation::IntegralProduct, 1, 2)],
+    );
+    let broke = [ViolationKind::Condition];
+    assert_eq!(
+        kinds(&product, &[min, json!(2)]),
+        broke,
+        "19 digits: breaks, no overflow"
+    );
+}
+
+/// Security R2-N2: a `mixed` seed must hold a number and a text; otherwise one kind would do.
+#[test]
+fn a_mixed_seed_holds_a_number_and_a_text() {
+    let mixed = c(Kind::Mixed, Shape::List, None, None);
+    let cs = contracts(vec![mixed], vec![]);
+    let rules = |v: Value| super::super::contracts(&cs, &params(&[v]), &iso("3"));
+    assert_eq!(rules(json!(["a", 1])), Vec::<String>::new());
+    let table = contracts(vec![c(Kind::Mixed, Shape::Table, None, None)], vec![]);
+    let p = super::super::contracts(&table, &params(&[json!([["a", 1], ["b", 2]])]), &iso("3"));
+    assert_eq!(p, Vec::<String>::new());
+    one_rule(
+        &rules(json!([1, 2])),
+        "does not hold both a number and a text",
+    );
+    one_rule(
+        &rules(json!(["a", "b"])),
+        "does not hold both a number and a text",
+    );
+    let rec = contracts(vec![c(Kind::Mixed, Shape::Record, None, None)], vec![]);
+    let p = super::super::contracts(&rec, &params(&[json!({"n": 1})]), &iso("3"));
+    one_rule(&p, "parameter {{1}} has kind mixed");
 }
 
 /// Tests M1: a percent slot counts as value / 100 in a condition: 33% of 40 apples is 13.2.

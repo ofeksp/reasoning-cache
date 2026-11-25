@@ -308,19 +308,20 @@ async fn a1_chained_run_checks_t_values_against_the_contracts() {
     assert!(!r.run.passed, "{}", r.run.report);
     assert_eq!(r.fake.calls(), 7);
     match outcome(&r.run, Role::Target, "extraction") {
-        Outcome::Invalid { attempts: 1, first } => assert!(
+        Outcome::Contract(first) => assert!(
             first.contains("break condition 1 integral_product"),
             "{first}"
         ),
-        other => panic!("expected an invalid T outcome, got {other:?}"),
+        other => panic!("expected a contract outcome, got {other:?}"),
     }
     assert!(
         r.run
             .report
-            .ends_with("result: FAIL (T extraction: invalid)\n"),
+            .ends_with("result: FAIL (T extraction: contract)\n"),
         "{}",
         r.run.report
     );
+    assert!(!r.run.report.contains("would re-ask"), "{}", r.run.report);
 }
 
 /// A1: S fails: B's phases and T are skipped (reported), J still runs.

@@ -328,3 +328,35 @@ fn k5_answer_min_is_inclusive() {
         Vec::<String>::new()
     );
 }
+
+/// K6 (survivor 380:29): a percent in the FIRST slot on the float path is divided by 100:
+/// 33.5% of 2 is 0.67, not whole (times 100 would give 6700).
+#[test]
+fn k6_percent_first_slot_float_path() {
+    let pct = c(Kind::Percent, Shape::Scalar, None, None);
+    let k = cs(
+        vec![pct, int()],
+        cond(Relation::IntegralProduct, 1, 2),
+        int(),
+    );
+    assert_eq!(
+        kinds(&k, &[json!(33.5), json!(2)]),
+        [ViolationKind::Condition]
+    );
+    assert_eq!(kinds(&k, &[json!(12.5), json!(8)]), []);
+}
+
+/// K7 (survivor 382:35): a float-path quotient is a quotient: 6.0 / 4 = 1.5 (6.0 % 4 = 2).
+#[test]
+fn k7_float_path_quotient() {
+    let q = cs(
+        vec![num(), num()],
+        cond(Relation::IntegralQuotient, 1, 2),
+        int(),
+    );
+    assert_eq!(
+        kinds(&q, &[json!(6.0), json!(4)]),
+        [ViolationKind::Condition]
+    );
+    assert_eq!(kinds(&q, &[json!(0.3), json!(0.1)]), []);
+}

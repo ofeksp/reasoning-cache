@@ -338,6 +338,9 @@ pub(crate) enum Outcome {
         /// The first problem, display-safe.
         first: String,
     },
+    /// T's values break Phase 3's contracts (D67 a; chained runs only): a build fails the
+    /// round and never re-asks. The first violation, display-safe.
+    Contract(String),
     /// Stopped at `max_tokens`: its own outcome, never format drift.
     Truncated,
     /// An input (S's reply as B's transcript, say) over its cap; nothing was sent.
@@ -377,6 +380,12 @@ impl fmt::Display for Outcome {
                 f,
                 "invalid after {attempts} attempt(s), a build would re-ask: {first}"
             ),
+            Outcome::Contract(first) => {
+                write!(
+                    f,
+                    "breaks Phase 3's contracts, a build fails the round: {first}"
+                )
+            }
             Outcome::Truncated => f.write_str("truncated (max_tokens)"),
             Outcome::TooLarge { len, cap } => write!(f, "reply too large ({len} > {cap} bytes)"),
             Outcome::InputTooLarge { what, len, cap } => {
@@ -656,10 +665,7 @@ async fn extract(
             let check = arc_build::validate::contract::check_outputs;
             let broken = contracts.map(|c| check(c, &descriptions, &mut values));
             match broken.as_deref() {
-                Some([first, ..]) => Outcome::Invalid {
-                    attempts: 1,
-                    first: display_safe(&first.message),
-                },
+                Some([first, ..]) => Outcome::Contract(display_safe(&first.message)),
                 _ => Outcome::Pass,
             }
         }

@@ -394,6 +394,7 @@ pub(crate) fn label(o: &Outcome) -> &'static str {
         Outcome::Pass => "pass",
         Outcome::Schema(_) => "schema",
         Outcome::Invalid { .. } => "invalid",
+        Outcome::Contract(_) => "contract",
         Outcome::TooLarge { .. } | Outcome::InputTooLarge { .. } => "too large",
         Outcome::Truncated => "truncated",
         Outcome::Refused => "refused",
