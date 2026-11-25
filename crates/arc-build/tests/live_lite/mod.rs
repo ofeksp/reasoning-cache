@@ -111,13 +111,17 @@ pub(crate) const BUDGET_ENV: &str = "ARC_BUDGET_USD";
 /// The environment `live_from_env` (and the fakes) read in a `live-lite` run (A4, A6): the
 /// [`PASSED`] variables as `env` has them; `ARC_BUDGET_USD` at most $0.25 (unset stays unset,
 /// so `live_from_env` refuses, A2; a malformed value is passed on, so it is refused too); every
-/// role's model, effort and `max_tokens` pinned ([`MODEL`], [`EFFORT`], [`max_tokens`]); every
-/// other variable unset, whatever `env` holds (`ARC_RECORD`, `ARC_FIXTURES_DIR`,
-/// `ANTHROPIC_BASE_URL`, `ARC_RUN_ID`, ...).
+/// role's model, effort and `max_tokens` pinned ([`MODEL`], [`EFFORT`], [`max_tokens`]);
+/// `ARC_RUN_ID` set to the marked live-lite run id ([`arc_llm::budget::live_lite_run_id`], D64),
+/// never the caller's; every other variable unset, whatever `env` holds (`ARC_RECORD`,
+/// `ARC_FIXTURES_DIR`, `ANTHROPIC_BASE_URL`, ...).
 pub(crate) fn lookup(env: impl Fn(&str) -> Option<String>) -> impl Fn(&str) -> Option<String> {
     move |k: &str| {
         if PASSED.contains(&k) {
             return env(k);
+        }
+        if k == arc_llm::budget::RUN_ID_ENV {
+            return Some(arc_llm::budget::live_lite_run_id());
         }
         if k == BUDGET_ENV {
             return env(k).map(|v| clamp(&v));

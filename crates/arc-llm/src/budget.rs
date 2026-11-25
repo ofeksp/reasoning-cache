@@ -110,10 +110,7 @@ impl BudgetConfig {
             }
             None => DEFAULT_LOCK_TIMEOUT,
         };
-        let run_id = get(RUN_ID_ENV).unwrap_or_else(|| {
-            static RUN_ID: OnceLock<String> = OnceLock::new();
-            run_id_once(&RUN_ID, Timestamp::now)
-        });
+        let run_id = get(RUN_ID_ENV).unwrap_or_else(default_run_id);
         Ok(Self {
             run_cap,
             monthly_cap,
@@ -129,6 +126,76 @@ impl BudgetConfig {
 pub fn default_ledger_path() -> Option<PathBuf> {
     let dir = dirs::state_dir().or_else(dirs::data_dir)?;
     Some(dir.join("reasoning-cache").join("ledger.jsonl"))
+}
+
+/// This process's default run id (`<UTC timestamp>-<pid>`, fixed once per process).
+fn default_run_id() -> String {
+    static RUN_ID: OnceLock<String> = OnceLock::new();
+    run_id_once(&RUN_ID, Timestamp::now)
+}
+
+/// The prefix that marks a live-lite run's id in the ledger (D64). A default run id starts with
+/// a digit, so only [`live_lite_run_id`] (or a hand-set `ARC_RUN_ID`, which only makes the
+/// live-lite cap stricter) produces it.
+pub const LIVE_LITE_RUN_MARK: &str = "live-lite-";
+
+/// The run id of a live-lite run (D62, D64): [`LIVE_LITE_RUN_MARK`] and this process's default
+/// run id, so it is fixed per process and unique to it. The live-lite test sets it itself (its
+/// environment masks `ARC_RUN_ID`), whoever starts it.
+pub fn live_lite_run_id() -> String {
+    format!("{LIVE_LITE_RUN_MARK}{}", default_run_id())
+}
+
+/// Whether `run_id` carries the live-lite mark (D64).
+pub fn is_live_lite_run(run_id: &str) -> bool {
+    run_id.starts_with(LIVE_LITE_RUN_MARK)
+}
+
+/// This UTC calendar month's spend of live-lite runs (D64, `scripts/live-lite`): what the guard
+/// itself counts toward its monthly cap ([`BudgetGuard`]: same file, [`default_ledger_path`];
+/// same validation; open reservations at their estimate, released ones at 0, settled ones at
+/// cost; by the UTC month of each reservation, a later month counting too), restricted to run
+/// ids with [`LIVE_LITE_RUN_MARK`]. Waits at most the guard's default lock timeout (30 s; not
+/// `ARC_LEDGER_LOCK_TIMEOUT_SECS`). No ledger yet is $0; creates nothing.
+///
+/// # Errors
+/// No per-user state directory, or any ledger the guard would refuse.
+pub fn live_lite_month_spend() -> Result<MicroUsd, BudgetError> {
+    let path = default_ledger_path().ok_or(BudgetError::NoLedgerDir)?;
+    month_spend(
+        &path,
+        DEFAULT_LOCK_TIMEOUT,
+        Timestamp::now(),
+        is_live_lite_run,
+    )
+}
+
+/// The spend [`BudgetGuard::reserve`] counts for the month of `now`, over the run ids `keep`
+/// accepts, read under a shared lock (waiting at most `timeout`).
+fn month_spend(
+    path: &std::path::Path,
+    timeout: Duration,
+    now: Timestamp,
+    keep: impl Fn(&str) -> bool,
+) -> Result<MicroUsd, BudgetError> {
+    let entries = match Ledger::shared(path, timeout)? {
+        Some(mut ledger) => ledger.entries()?,
+        None => Vec::new(),
+    };
+    Ok(month_spent(&entries, month_of(now), |e| keep(&e.run_id)))
+}
+
+/// The monthly-cap rule: reservations dated in `month` or later, at their current amount.
+fn month_spent(
+    entries: &[ledger::Entry],
+    month: (i16, i8),
+    keep: impl Fn(&ledger::Entry) -> bool,
+) -> MicroUsd {
+    entries
+        .iter()
+        .filter(|e| month_of(e.ts) >= month && keep(e))
+        .map(|e| e.amount)
+        .sum()
 }
 
 /// The default run id, generated once into `cell` (process-wide in production), so every
@@ -467,7 +534,7 @@ impl BudgetGuard {
             (Cap::Run, sum(&|e| e.run_id == cfg.run_id), cfg.run_cap),
             (
                 Cap::Monthly,
-                sum(&|e| month_of(e.ts) >= month),
+                month_spent(&entries, month, |_| true),
                 cfg.monthly_cap,
             ),
         ];

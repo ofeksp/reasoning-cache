@@ -797,14 +797,11 @@ async fn haiku_only_whatever_the_environment() {
         assert_eq!(live_lite::max_tokens(role), n);
     }
     let l = live_lite::lookup(env(&pairs));
-    for masked in [
-        "ARC_RECORD",
-        "ARC_FIXTURES_DIR",
-        "ANTHROPIC_BASE_URL",
-        "ARC_RUN_ID",
-    ] {
+    for masked in ["ARC_RECORD", "ARC_FIXTURES_DIR", "ANTHROPIC_BASE_URL"] {
         assert_eq!(l(masked), None, "{masked}");
     }
+    // D64: the run id is the marked live-lite id, never the caller's `ARC_RUN_ID`.
+    assert_eq!(l("ARC_RUN_ID"), Some(arc_llm::budget::live_lite_run_id()));
     assert_eq!(l("ARC_PRICES_PATH"), None);
     assert_eq!(l("ARC_HTTP_TIMEOUT_SECS").as_deref(), Some("7"));
     assert!(!r.run.report.contains(SENTINEL));
@@ -917,6 +914,39 @@ fn live_client_is_clamped_and_masked() {
         );
     }
     assert!(!format!("{client:?}").contains(SENTINEL));
+}
+
+/// D64 (A3): the live client's guard writes under the marked live-lite run id, fixed per
+/// process, whatever `ARC_RUN_ID` the caller set (set or unset).
+#[test]
+fn live_client_run_id_is_marked_and_ignores_arc_run_id() {
+    let mut ids = Vec::new();
+    for run_id in [Some("hostile-run"), Some("live-lite-chosen"), None] {
+        let mut pairs = vec![
+            ("ARC_LIVE", "1"),
+            ("ANTHROPIC_API_KEY", SENTINEL),
+            ("ARC_BUDGET_USD", "0.25"),
+        ];
+        pairs.extend(run_id.map(|v| ("ARC_RUN_ID", v)));
+        // What `live_from_env` builds its guard from (`BudgetGuard::from_env` on the masked
+        // lookup).
+        let masked = live_lite::lookup(env(&pairs));
+        ids.push(BudgetConfig::from_env(&masked).unwrap().run_id);
+        ids.push(
+            BudgetGuard::from_env(&masked)
+                .unwrap()
+                .config()
+                .run_id
+                .clone(),
+        );
+    }
+    let want = arc_llm::budget::live_lite_run_id();
+    assert!(arc_llm::budget::is_live_lite_run(&want), "{want}");
+    assert!(
+        want.ends_with(&format!("-{}", std::process::id())),
+        "{want}"
+    );
+    assert!(ids.iter().all(|id| *id == want), "{ids:?}");
 }
 
 /// Codex B4: a key misplaced into a setup variable is named, never printed.
