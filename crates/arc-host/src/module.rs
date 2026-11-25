@@ -277,18 +277,22 @@ impl CacheModule {
 
 /// wasmtime's validation and native (Cranelift) compilation of `wasm`: the only call into it,
 /// so the test-only, engine-scoped counter it bumps sees every compilation (D55 e).
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the one watched compile: Component::from_binary runs inside watchdog::watched (D60 c)"
-)]
 fn compile_native(engine: &HostEngine, wasm: &[u8]) -> Result<Component, HostError> {
+    /// wasmtime's compile itself, called only inside `watchdog::watched` below.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the one watched compile: called only inside watchdog::watched (D60 c)"
+    )]
+    fn native(engine: &HostEngine, wasm: &[u8]) -> wasmtime::Result<Component> {
+        Component::from_binary(engine.engine(), wasm)
+    }
     #[cfg(test)]
     engine
         .compiles
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     // Under the compile watchdog (D60 c): past its deadline or memory cap the process ends.
     let limits = crate::watchdog::Limits::of(engine.config());
-    crate::watchdog::watched(limits, || Component::from_binary(engine.engine(), wasm))?
+    crate::watchdog::watched(limits, || native(engine, wasm))?
         // The wasmtime error is dropped: its messages can quote names from the input.
         .map_err(|_| HostError::InvalidComponent)
 }

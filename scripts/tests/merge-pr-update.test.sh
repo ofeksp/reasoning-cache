@@ -157,7 +157,7 @@ hook() {
   rm -f "$MARKS/gate.calls"
   set +e
   (cd "$w" && printf 'refs/heads/feat %s refs/heads/feat %s\n' "$to" "${hook_from:-$head}" |
-    exec env "$@" scripts/pre-push-gate "${hook_remote:-origin}" "$origin") >"$t/$out" 2>&1
+    exec env PRE_PUSH_GATE_HOOK=native "$@" scripts/pre-push-gate "${hook_remote:-origin}" "$origin") >"$t/$out" 2>&1
   hrc=$?; set -e
   g -C "$repo" worktree remove --force "$w"
 }
@@ -275,6 +275,15 @@ hook slow.out "$U" MERGE_PR_UPDATE_AUTH="$a" PRE_PUSH_LS_REMOTE_TIMEOUT=1 PATH="
 took=$((SECONDS - start))
 [[ "$(level_run)" == test && $took -lt 20 ]] && ok "D6: a remote that does not answer: ls-remote is cut off (${took}s), gate test runs" ||
   bad "D6: slow remote ran '$(level_run)' in ${took}s" "$t/slow.out"
+# A timeout of 0 (perl's alarm 0 would wait forever) falls back to the 30 s default; the remote
+# answers after 40 s, so a bounded wait ends first.
+printf '#!/usr/bin/env bash\n[[ "$1" == ls-remote ]] && exec sleep 40\nexec "%s" "$@"\n' "$(command -v git)" >"$t/slowgit/git"
+a="$(auth "$U")"
+start=$SECONDS
+hook slow0.out "$U" MERGE_PR_UPDATE_AUTH="$a" PRE_PUSH_LS_REMOTE_TIMEOUT=0 PATH="$t/slowgit:$PATH"
+took=$((SECONDS - start))
+[[ "$(level_run)" == test && $took -lt 38 ]] && ok "D6: PRE_PUSH_LS_REMOTE_TIMEOUT=0 falls back to the bounded default (${took}s)" ||
+  bad "D6: timeout 0 ran '$(level_run)' in ${took}s" "$t/slow0.out"
 
 # =================================================================================================
 # D1/D2/D7: a clean update, gated and merged.

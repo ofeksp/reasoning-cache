@@ -68,6 +68,7 @@ for knob in CLEAN_TEST_HOLD CLEAN_TEST_HOLD_RENAMED; do
   # The waiting deletion (clean-targets' perl child) ends once its hold dir is gone; if not, it is
   # killed so the test goes on.
   hw="$(waiter "$ipid")" || bad "B7: $knob: fixture: no single waiter seen" "$t/intr.out"
+  [[ -z "$hw" ]] || pids+=("$hw")
   kill -9 "$ipid"; wait "$ipid" 2>/dev/null || true
   rm -rf "$hd"
   { [[ -n $hw ]] && within "$bound" dead "$hw"; } &&
@@ -86,7 +87,7 @@ waitfile "$hd/hold.held" || bad "B7 (a): never waited" "$t/rh1.out"
 rm -rf "$hd"
 within "$bound" dead "$cpid" && ok "B7: hold dir removed while clean-targets runs: it finishes" ||
   { bad "B7 (a): clean-targets still waiting $bound s after the hold dir went away" "$t/rh1.out"
-    pkill -9 -P "$cpid"; kill -9 "$cpid"; }
+    hw="$(waiter "$cpid")" && kill -9 "$hw"; kill -9 "$cpid"; }
 wait "$cpid" 2>/dev/null || true
 # (b) clean-targets killed, the hold dir kept: the waiter ends by itself (before and after the rename).
 for knob in CLEAN_TEST_HOLD CLEAN_TEST_HOLD_RENAMED; do
@@ -96,6 +97,7 @@ for knob in CLEAN_TEST_HOLD CLEAN_TEST_HOLD_RENAMED; do
   cpid=$!; pids+=("$cpid")
   waitfile "$hd/hold.held" || bad "B7 (b): $knob: never waited" "$t/rh2.out"
   hw="$(waiter "$cpid")" || bad "B7 (b): $knob: fixture: no single waiter seen" "$t/rh2.out"
+  [[ -z "$hw" ]] || pids+=("$hw")
   kill -9 "$cpid"; wait "$cpid" 2>/dev/null || true
   { [[ -n $hw ]] && within "$bound" dead "$hw"; } &&
     ok "B7: $knob: clean-targets killed, hold dir kept: the waiter ends" ||

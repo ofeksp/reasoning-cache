@@ -23,6 +23,8 @@ decoys
 # G15: merged, but its PR is past the end of a truncated gh list.
 mkwt oldmerged --push
 mktarget "$wts/oldmerged/target"
+# Untracked work: so only the merged-PR lookup (G15), never the finished rule (A1), may clean it.
+echo wip >"$wts/oldmerged/wip.txt"
 g -C "$t/hub" fetch -q origin
 g -C "$t/hub" merge -q --no-ff -m "Merge PR 40" "origin/oldmerged"
 g -C "$t/hub" push -q origin main
@@ -58,11 +60,13 @@ kill -9 "$lnpid" 2>/dev/null || true; wait "$lnpid" 2>/dev/null || true
 
 # --- G15: a truncated gh list: PRs past its end are asked for directly ------------------------------
 rcopy review-rt-41
+exists "$wts/oldmerged/target/debug/deps/libbig.rlib" && ok "G15: before the case, the merged worktree's target is still there" ||
+  bad "G15: fixture: oldmerged's target already gone"
 # Appended past CLEAN_GH_LIMIT=3: found only by asking gh directly.
 echo "40${tab}MERGED${tab}oldmerged${tab}$(tip oldmerged)${tab}false" >>"$STUB/prs"
 echo "41${tab}MERGED${tab}r41${tab}$FAKE${tab}false" >>"$STUB/prs"
 set +e; (cd "$repo" && CLEAN_GH_LIMIT=3 exec "$scripts/clean-targets" --gate-pr-cap-gb 100) >"$t/limit.out" 2>&1; set -e
-[[ ! -e "$wts/oldmerged/target" && ! -e "$tmp/review-rt-41" ]] &&
+[[ ! -e "$wts/oldmerged/target" && ! -e "$tmp/review-rt-41" ]] && grep -qF "deleted $wts/oldmerged/target (merged: PR #40" "$t/limit.out" &&
   ok "G15: a merged worktree and a merged PR's copy past the end of the list are still recognised" || bad "G15" "$t/limit.out"
 
 # --- B3: a gate-pr run waiting for a slot is kept; B4: gate-pr target cap -----------------------
@@ -129,19 +133,28 @@ finwt finmodified "$base"; echo changed >>"$wts/finmodified/file"
 finwt finstaged "$base"; echo staged >"$wts/finstaged/new.txt"; g -C "$wts/finstaged" add new.txt
 mkwt finunpushed; mktarget "$wts/finunpushed/target"
 finwt finlocked "$base"; g -C "$repo" worktree lock "$wts/finlocked"
+finwt finlockedr "$base"; g -C "$repo" worktree lock --reason "on a USB disk" "$wts/finlockedr"
+# Locked after the worktrees were listed: the gh stub locks it on clean-targets' first gh call.
+finwt finlocklate "$base"
 finwt finbisect "$base"; g -C "$wts/finbisect" bisect start -q 2>/dev/null || g -C "$wts/finbisect" bisect start >/dev/null
-for op in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD; do
+for op in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD sequencer; do
   w="fin-$op"; finwt "$w" "$base"
   p="$(g -C "$wts/$w" rev-parse --path-format=absolute --git-path "$op")"
-  case "$op" in rebase-*) mkdir -p "$p" ;; *) echo "$base" >"$p" ;; esac
+  case "$op" in rebase-* | sequencer) mkdir -p "$p" ;; *) echo "$base" >"$p" ;; esac
 done
 finwt fincwd "$base"; mkdir -p "$wts/fincwd/sub"
 (cd "$wts/fincwd/sub" && exec perl -e "$hold_pl") &
 fincwd_pid=$!; pids+=("$fincwd_pid")
 finwt finfresh "$base"; touch "$wts/finfresh/target/debug/deps/libbig.rlib"
 fin_gone=(fin fintip findetached)
-fin_kept=(finuntracked finmodified finstaged finunpushed finlocked finbisect fin-rebase-merge fin-rebase-apply
-  fin-MERGE_HEAD fin-CHERRY_PICK_HEAD fin-REVERT_HEAD)
+fin_kept=(finuntracked finmodified finstaged finunpushed finlocked finlockedr finlocklate finbisect fin-rebase-merge
+  fin-rebase-apply fin-MERGE_HEAD fin-CHERRY_PICK_HEAD fin-REVERT_HEAD fin-sequencer)
+# A .gitignore in a finished target that links outside it: the deletion's marker never writes
+# through it (Codex r1 blocker 1). One symlink, one hard link, to sentinels outside the worktree.
+finwt finlink "$base"; echo keep-symlink >"$t/sentinel-sym"; ln -s "$t/sentinel-sym" "$wts/finlink/target/.gitignore"
+finwt finhard "$base"; echo keep-hard >"$t/sentinel-hard"; ln "$t/sentinel-hard" "$wts/finhard/target/.gitignore"
+backdate "$wts/finlink/target" "$wts/finhard/target"
+fin_gone+=(finlink finhard)
 
 # --dry-run reports the new reason and deletes nothing.
 run_ct findry.out --dry-run --gate-pr-cap-gb 100
@@ -155,6 +168,7 @@ g -C "$repo" remote set-url origin "$t/origin.git"
 [[ $rc != 0 && -f "$wts/fin/target/debug/deps/libbig.rlib" && -f "$wts/fintip/target/debug/deps/libbig.rlib" ]] &&
   ok "A1: the fetch fails -> finished worktrees kept, non-zero exit" || bad "A1: no fetch, exit $rc" "$t/finnofetch.out"
 
+printf '%s\n' "$wts/finlocklate" >"$STUB/lock-on-gh"
 run_ct fin.out --gate-pr-cap-gb 100
 for w in "${fin_gone[@]}"; do
   [[ ! -e "$wts/$w/target" && -d "$wts/$w" ]] && has fin.out "deleted $wts/$w/target (in origin/main" &&
@@ -172,7 +186,27 @@ for w in fincwd:"current directory" finfresh:"written in the last"; do
 done
 g -C "$repo" worktree list --porcelain | grep -qF "$wts/finlocked" && [[ -d "$wts/fin" && -d "$wts/fintip" ]] &&
   ok "A1: worktrees are never removed" || bad "A1: a worktree was removed"
+[[ "$(cat "$t/sentinel-sym")" == keep-symlink && "$(cat "$t/sentinel-hard")" == keep-hard ]] &&
+  ok "A1: a target .gitignore linked outside (symlink, hard link): the deletion never writes through it" ||
+  bad "A1: sentinel written: $(cat "$t/sentinel-sym") / $(cat "$t/sentinel-hard")" "$t/fin.out"
 kill -9 "$fincwd_pid" 2>/dev/null || true; wait "$fincwd_pid" 2>/dev/null || true
+
+# A narrow fetch refspec that leaves a stale origin/main after origin's main was rewound: the
+# finished rule reads origin's main fetched explicitly, so a commit only in the dropped history
+# is not "in origin/main" (Codex r1 major 8).
+g -C "$t/hub" fetch -q origin; g -C "$t/hub" checkout -q main; g -C "$t/hub" reset -q --hard origin/main
+echo rewound >"$t/hub/rewound.txt"; (cd "$t/hub" && g add -A && g commit -qm "to be rewound" && g push -q origin main)
+g -C "$t/hub" push -q origin main:refs/heads/narrowonly
+g -C "$repo" fetch -q origin
+dropped="$(g -C "$repo" rev-parse refs/remotes/origin/main)"
+finwt finrewound "$dropped"
+g -C "$t/hub" push -q -f origin "$dropped~1:refs/heads/main"
+g -C "$repo" config --replace-all remote.origin.fetch '+refs/heads/narrowonly:refs/remotes/origin/narrowonly'
+run_ct rewound.out --gate-pr-cap-gb 100
+g -C "$repo" config --replace-all remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+exists "$wts/finrewound/target/debug/deps/libbig.rlib" && [[ "$(g -C "$repo" rev-parse refs/remotes/origin/main)" == "$(g -C "$repo" rev-parse "$dropped~1")" ]] &&
+  ok "A1: origin's main rewound, narrow refspec: a commit only in the dropped history is not finished" ||
+  bad "A1: rewound main" "$t/rewound.out"
 exists "$repo/target/debug/deps/libbig.rlib" && ok "A1: the main checkout's target (at origin/main) is never touched" ||
   bad "A1: main checkout target deleted"
 

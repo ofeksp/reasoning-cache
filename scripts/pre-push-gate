@@ -1,29 +1,35 @@
 #!/usr/bin/env bash
+# pre-push-interface: ref-lines v1
+# (scripts/git-hooks/pre-push runs this only when the line above is present.)
 # git's pre-push hook body (slice tooling/04, A2). scripts/install-hooks installs
 # scripts/git-hooks/pre-push natively, which runs this with git's arguments (<remote name>
-# <remote url>) and stdin (one "<local ref> <local sha> <remote ref> <remote sha>" line per
-# pushed ref), so every pushed ref is seen and no file pattern decides whether it runs.
+# <remote url>), git's stdin (one "<local ref> <local sha> <remote ref> <remote sha>" line per
+# pushed ref) and PRE_PUSH_GATE_HOOK=native, so every pushed ref is seen and no file pattern
+# decides whether it runs. No ref lines (everything already up to date) means nothing to check.
+# Transition: until scripts/install-hooks replaced a pre-push hook that prek installed (or after
+# prek put one back), prek runs this (the gate-test entry of .pre-commit-config.yaml) with no
+# stdin and only the first pushed ref in PRE_COMMIT_*. That one ref is judged by the rules below,
+# with a warning that the other refs were not seen; its base is the remote's old head only when
+# PRE_COMMIT_FROM_REF is that branch's own remote-tracking ref (prek sets it to an ancestor on
+# any remote branch for a new branch), else <remote>/main. merge-pr's gate full is the backstop.
 #
 # Each pushed ref is decided on its own:
 #   - a deletion (local sha all zeros) or a tag (refs/tags/*) needs nothing (tags never merge);
 #   - any other ref needs no `gate test` when its net change, `git diff --name-only --no-renames
 #     <base>...<new>` (both sides of a rename, deleted paths, a merge commit's incoming changes),
 #     is empty or docs-only (docs/**, **/*.md, .claude/agents/**: merge-pr's pr_level set).
-#     <base> is the remote's old sha when it is present here and an ancestor of the new sha (an
-#     existing branch), else the local <remote>/main remote-tracking ref (a new branch, a force
-#     push, an old sha not present here; a stale ref only widens the diff). A git error, a
-#     missing <remote>/main or a remote given as a URL means the ref needs `gate test` (fail
-#     closed).
+#     A missing local <remote>/main remote-tracking ref (a remote given as a URL included) means
+#     the ref needs `gate test` (fail closed), whatever else holds. Otherwise <base> is the
+#     remote's old sha when it is present here and an ancestor of the new sha (an existing
+#     branch), else <remote>/main (a new branch, a force push, an old sha not present here; a
+#     stale ref only widens the diff). A git error means the ref needs `gate test`.
 # A ref that needs `gate test` passes when a pass stamp of `gate test` (written by scripts/gate,
 # B8) matches the working tree and the working tree is that ref's tree (gate_stamp_matches); else,
 # when the working tree (tracked and untracked files, minus ignored ones) is that ref's tree, `gate
-# test` runs, once for all such refs, queued for a gate slot like any other run; else the push is
-# refused, naming every such ref: push it from a worktree where it is checked out.
-# Transition: until scripts/install-hooks replaced a pre-push hook that prek installed, prek runs
-# this (the gate-test entry of .pre-commit-config.yaml) with no stdin and only the first pushed
-# ref in PRE_COMMIT_*: with no ref line on stdin that one ref is judged by the rules above (the
-# other refs of such a push stay unseen). No ref line and no such variables: HEAD counts as one
-# ref that needs `gate test`.
+# test` runs, once for all such refs, queued for a gate slot like any other run, and the push goes
+# through only if the working tree is still that tree when it passed (else refused: the gate may
+# have tested another tree); else the push is refused, naming every such ref: push it from a
+# worktree where it is checked out.
 #
 # merge-pr --update's own push (slice tooling/03, D6; owner decision O1 (d)): `gate fast` instead
 # of all of the above, says so with the SHA, and writes no stamp, because merge-pr runs `gate full`
@@ -50,8 +56,8 @@ gate=scripts/gate
 
 if [[ -n "${CI:-}" ]]; then exec "$gate" test; fi
 
-remote="${1:-}"
 say() { echo "[pre-push-gate] $*"; }
+remote="${1:-}"
 zero() { [[ "$1" =~ ^0+$ ]]; }
 
 # The pushed refs (git's stdin). An unreadable line refuses the push.
@@ -66,17 +72,22 @@ while IFS=' ' read -r lref lsha rref rsha extra || [[ -n "${lref:-}" ]]; do
   ((${#lrefs[@]} < 10000)) || { echo "[pre-push-gate] push refused: more than 10000 refs" >&2; exit 1; }
   lrefs+=("$lref") lshas+=("$lsha") rrefs+=("$rref") rshas+=("$rsha")
 done
-# Transition (until scripts/install-hooks replaced a pre-push hook prek installed): prek runs
-# this with no stdin and the first pushed ref in PRE_COMMIT_*. Read only when stdin had no ref
-# line; that one ref is then judged like any other (the other refs of the push stay unseen).
-if ((${#lrefs[@]} == 0)) && [[ "${PRE_COMMIT_TO_REF:-}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ &&
-  "${PRE_COMMIT_REMOTE_BRANCH:-}" == refs/* ]]; then
-  old="${PRE_COMMIT_FROM_REF:-}"
-  [[ "$old" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || old=0000000000000000000000000000000000000000
-  say "no ref lines on stdin: the first pushed ref from the hook runner (PRE_COMMIT_*; run scripts/install-hooks to check every ref)"
-  lrefs+=("${PRE_COMMIT_LOCAL_BRANCH:-?}") lshas+=("$PRE_COMMIT_TO_REF") rrefs+=("$PRE_COMMIT_REMOTE_BRANCH") rshas+=("$old")
+sha_re='^[0-9a-f]{40}([0-9a-f]{24})?$'
+if ((${#lrefs[@]} == 0)) && [[ "${PRE_PUSH_GATE_HOOK:-}" != native && "${PRE_COMMIT_TO_REF:-}" =~ $sha_re &&
+  "${PRE_COMMIT_REMOTE_BRANCH:-}" == refs/heads/* ]]; then
   [[ -n "$remote" ]] || remote="${PRE_COMMIT_REMOTE_NAME:-}"
+  {
+    echo "[pre-push-gate] WARNING: run by prek, which shows only the first pushed ref"
+    echo "  (${PRE_COMMIT_REMOTE_BRANCH}); any other ref of this push is NOT checked. Run scripts/install-hooks."
+  } >&2
+  old=0000000000000000000000000000000000000000
+  if [[ "${PRE_COMMIT_FROM_REF:-}" =~ $sha_re && "$remote" =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ ]] &&
+    [[ "$(git rev-parse --verify --quiet "refs/remotes/$remote/${PRE_COMMIT_REMOTE_BRANCH#refs/heads/}" 2>/dev/null)" == "$PRE_COMMIT_FROM_REF" ]]; then
+    old="$PRE_COMMIT_FROM_REF"
+  fi
+  lrefs+=("${PRE_COMMIT_LOCAL_BRANCH:-?}") lshas+=("$PRE_COMMIT_TO_REF") rrefs+=("$PRE_COMMIT_REMOTE_BRANCH") rshas+=("$old")
 fi
+if ((${#lrefs[@]} == 0)); then say "no pushed ref lines (everything up to date): nothing to check"; exit 0; fi
 
 # is_ancestor_pid <pid>: 0 when <pid> is this process or one of its ancestors.
 is_ancestor_pid() {
@@ -119,7 +130,8 @@ update_push() {
   # PRE_PUSH_LS_REMOTE_TIMEOUT seconds (default 30; I8): either failing means no gate fast.
   [[ "$remote" =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ ]] || { no "unexpected remote name '$remote'"; return 1; }
   local secs="${PRE_PUSH_LS_REMOTE_TIMEOUT:-30}"
-  [[ "$secs" =~ ^[0-9]{1,4}$ ]] || secs=30
+  # A positive number of seconds; 0 would cancel perl's alarm, so it falls back to 30 too.
+  [[ "$secs" =~ ^[0-9]{1,4}$ ]] && ((10#$secs > 0)) || secs=30
   # git and whatever it starts (ssh, upload-pack) run in a group of their own, killed on timeout.
   live="$(perl -e 'my $t = shift; my $p = fork() // exit 127;
     if (!$p) { setpgrp(0, 0); exec @ARGV or exit 127 }
@@ -160,23 +172,18 @@ if [[ "$remote" =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ ]]; then
   main_ref="$(git rev-parse --verify --quiet "refs/remotes/$remote/main^{commit}" 2>/dev/null)" || main_ref=""
 fi
 
-if ((${#lrefs[@]} == 0)); then
-  say "no pushed ref lines on stdin (a hook runner may have consumed them): checking HEAD"
-  need "HEAD" "$(git rev-parse --verify HEAD)"
-fi
 for ((i = 0; i < ${#lrefs[@]}; i++)); do
   ref="${rrefs[$i]}" new="${lshas[$i]}" old="${rshas[$i]}"
   if zero "$new"; then say "$ref: deleted, nothing to check"; continue; fi
   case "$ref" in refs/tags/*) say "$ref: a tag, nothing to check"; continue ;; esac
-  base=""
+  if [[ -z "$main_ref" ]]; then
+    say "$ref: no local '$remote/main' remote-tracking ref (or a push to a URL): needs gate test"
+    need "$ref" "$new"; continue
+  fi
+  base="$main_ref"
   if ! zero "$old" && git cat-file -e "$old^{commit}" 2>/dev/null &&
     git merge-base --is-ancestor "$old" "$new" 2>/dev/null; then
     base="$old"
-  elif [[ -n "$main_ref" ]]; then
-    base="$main_ref"
-  else
-    say "$ref: no base (the remote's old head is not an ancestor here and there is no local '$remote/main' ref): needs gate test"
-    need "$ref" "$new"; continue
   fi
   if ! git diff --name-only --no-renames -z "$base...$new" >"$work/diff" 2>"$work/diff.err"; then
     say "$ref: git diff $base...$new failed ($(head -c 200 "$work/diff.err")): needs gate test"
@@ -218,6 +225,12 @@ if ((${#refused[@]})); then
 fi
 if ((run)); then
   say "running gate test on the working tree (tree $wt)"
-  exec "$gate" test
+  "$gate" test || exit
+  # The gate may have queued for a slot and run for minutes: it must have tested the pushed tree.
+  now="$(gate_worktree_tree 2>/dev/null)" || now=""
+  if [[ "$now" != "$wt" ]]; then
+    echo "[pre-push-gate] push refused: the working tree changed while gate test ran (now ${now:-unreadable}, pushed $wt); push again" >&2
+    exit 1
+  fi
 fi
 exit 0

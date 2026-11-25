@@ -25,7 +25,8 @@ cleanup() {
   : >"$t/cargo.release" 2>/dev/null || true
   local p; for p in ${pids[@]+"${pids[@]}"}; do kill -9 "$p" 2>/dev/null || true; done
   wait 2>/dev/null || true
-  pkill -9 -f "$t/wt/" 2>/dev/null || true # a deletion waiter a failed case left (not a child)
+  # (A deletion waiter a failed case left ends by itself once $t is gone or its run died: hold_pl
+  # and the waiter's own loop; known waiters are in pids. No pattern kills.)
   chmod -R u+w "$t" 2>/dev/null || true
   rm -rf "$t"
 }
@@ -47,6 +48,8 @@ mkdir -p "$slots"
 cat >"$t/bin/gh" <<'EOF'
 #!/usr/bin/env bash
 echo "gh $*" >>"$STUB/calls"
+# $STUB/lock-on-gh names a worktree to lock when gh is first asked (after the worktree listing).
+if [[ -s "$STUB/lock-on-gh" ]]; then git worktree lock "$(cat "$STUB/lock-on-gh")" 2>/dev/null; : >"$STUB/lock-on-gh"; fi
 # A failing call may still have printed something: print the answer, then fail.
 [[ -e "$STUB/fail" ]] && { [[ "$1 $2" == "pr list" ]] && cat "$STUB/prs"; echo "gh: simulated failure" >&2; exit 1; }
 case "$1 $2" in

@@ -87,7 +87,8 @@ full weird.out DENY_VERSION=latest
 # The pin fails closed: unparsable, missing, duplicated.
 for row in "cargo-nextest,cargo-machete,cargo-deny@latest|unparsable" "cargo-nextest,cargo-machete,cargo-deny|unparsable (no version)" \
   "cargo-nextest,cargo-machete,cargo-deny@0.22|unparsable (two components)" "cargo-nextest,cargo-machete|missing" \
-  "cargo-deny@$pin,cargo-nextest,cargo-deny@$pin|duplicated" "cargo-nextest, cargo-deny@ $pin|unparsable (space)"; do
+  "cargo-deny@$pin,cargo-nextest,cargo-deny@$pin|duplicated" "cargo-nextest, cargo-deny@ $pin|unparsable (space)" \
+  "cargo-nextest # optional, cargo-deny@$pin|only in a YAML comment" "cargo-nextest,cargo-machete	#cargo-deny@$pin|only in a comment after a tab"; do
   with_pin "${row%|*}"
   full pin.out DENY_VERSION="$pin"
   [[ $rc != 0 ]] && ! anything_run && grep -qi "ci.yml" "$t/pin.out" && ok "pin ${row#*|} ('${row%|*}'): refused" ||
@@ -117,10 +118,12 @@ chmod +x "$t/bin"/*
 : >"$LOG"; set +e; bash scripts/bootstrap.sh >"$t/boot.out" 2>&1; rc=$?; set -e
 [[ $rc == 0 ]] && grep -q "^cargo binstall .*cargo-deny@$pin" "$LOG" && ok "bootstrap installs cargo-deny@$pin" ||
   bad "bootstrap: exit $rc, $(grep binstall "$LOG" || true)" "$t/boot.out"
-with_pin "cargo-nextest,cargo-deny@latest"
-: >"$LOG"; set +e; bash scripts/bootstrap.sh >"$t/boot2.out" 2>&1; rc=$?; set -e
-[[ $rc != 0 ]] && ! grep -q "cargo-deny" "$LOG" && ok "bootstrap with an unreadable pin: stops, installs no cargo-deny" ||
-  bad "bootstrap bad pin: exit $rc, $(grep binstall "$LOG" || true)" "$t/boot2.out"
+for line in "cargo-nextest,cargo-deny@latest" "cargo-nextest # optional, cargo-deny@$pin"; do
+  with_pin "$line"
+  : >"$LOG"; set +e; bash scripts/bootstrap.sh >"$t/boot2.out" 2>&1; rc=$?; set -e
+  [[ $rc != 0 ]] && ! grep -q "cargo-deny" "$LOG" && ok "bootstrap with the pin '$line': stops, installs no cargo-deny" ||
+    bad "bootstrap bad pin '$line': exit $rc, $(grep binstall "$LOG" || true)" "$t/boot2.out"
+done
 cp "$root/$wf" "$wf"
 
 exit "$fail"

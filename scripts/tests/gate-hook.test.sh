@@ -94,7 +94,7 @@ pp() {
   : >"$STUB_LOG"
   set +e
   printf 'refs/heads/main %s refs/heads/main %s\n' "$(git rev-parse HEAD)" 0000000000000000000000000000000000000000 |
-    env "$@" scripts/pre-push-gate origin "$t/no-origin" >"$t/$out" 2>&1
+    env PRE_PUSH_GATE_HOOK=native "$@" scripts/pre-push-gate origin "$t/no-origin" >"$t/$out" 2>&1
   rc=$?; set -e
 }
 # The exact line that announces a skip: "not skipping" or another word must never satisfy it

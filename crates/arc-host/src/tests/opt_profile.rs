@@ -94,6 +94,33 @@ fn package_spec(spec: &str) -> Option<(&str, Option<&str>)> {
     }
 }
 
+/// The source URL of a URL-form package ID spec (the part before `#`), `None` for `name`,
+/// `name@version` and `name:version`.
+fn spec_source(spec: &str) -> Option<&str> {
+    spec.contains("://")
+        .then(|| spec.split_once('#').map_or(spec, |(u, _)| u))
+}
+
+/// Whether a spec's source URL matches a locked package's `source` (tooling/04 r2): no URL
+/// matches any source; a URL matches when both name the same location, compared without the
+/// `<kind>+` prefix, a `?query`, a `#fragment` or a trailing `/`; a `path+`/`file:` URL matches
+/// a package without `source` (a path dependency or member) only.
+fn source_matches(spec: Option<&str>, locked: Option<&str>) -> bool {
+    fn bare(u: &str) -> &str {
+        let u = u.split(['#', '?']).next().unwrap_or(u);
+        let u = match u.split_once('+') {
+            Some((kind, rest)) if !kind.contains(':') => rest,
+            _ => u,
+        };
+        u.trim_end_matches('/')
+    }
+    match (spec, locked) {
+        (None, _) => true,
+        (Some(s), None) => s.starts_with("path+") || s.starts_with("file:"),
+        (Some(s), Some(l)) => bare(s) == bare(l),
+    }
+}
+
 /// Whether a spec's (possibly partial) version matches a locked version: equal, or equal in each
 /// component it gives (`1` and `1.0` match `1.0.3`; `1.1` does not match `1.10.0`).
 fn version_matches(spec: Option<&str>, locked: Option<&str>) -> bool {
@@ -107,7 +134,7 @@ fn version_matches(spec: Option<&str>, locked: Option<&str>) -> bool {
 /// The policy's problems for a manifest/lock pair (empty when it holds), and the compiler-stack
 /// crates it found optimised. A `package.<spec>` key is a package ID spec (tooling/04 A4,
 /// [`package_spec`]): it is a member's key when its name is a member's, whatever its version or
-/// URL, and it covers a locked compiler crate when name and version match.
+/// URL, and it covers a locked compiler crate when name, version and (for a URL spec) source match.
 fn profile_problems(manifest: &Table, lock: &Table) -> (Vec<String>, Vec<String>) {
     let mut problems = Vec::new();
     let packages: Vec<&Table> = lock
@@ -115,10 +142,10 @@ fn profile_problems(manifest: &Table, lock: &Table) -> (Vec<String>, Vec<String>
         .and_then(Value::as_array)
         .map_or_default(|a| a.iter().filter_map(Value::as_table).collect());
     let field = |p: &Table, key: &str| p.get(key).and_then(Value::as_str).map(str::to_owned);
-    // (name, version) of every locked package.
-    let locked: BTreeSet<(String, Option<String>)> = packages
+    // (name, version, source) of every locked package.
+    let locked: BTreeSet<(String, Option<String>, Option<String>)> = packages
         .iter()
-        .filter_map(|p| Some((field(p, "name")?, field(p, "version"))))
+        .filter_map(|p| Some((field(p, "name")?, field(p, "version"), field(p, "source"))))
         .collect();
     let members: BTreeSet<String> = packages
         .iter()
@@ -162,28 +189,32 @@ fn profile_problems(manifest: &Table, lock: &Table) -> (Vec<String>, Vec<String>
 
     // The opt-levels that the keys of `profile.<prof>.package` matching a locked package give it
     // (Cargo refuses two matching keys; here any one that does not optimise counts).
-    let opt_levels = |prof: &str, name: &str, version: Option<&str>| -> Vec<&Value> {
+    let opt_levels = |prof: &str, name: &str, version: Option<&str>, source: Option<&str>| {
         sub(sub(profile, prof), "package")
             .into_iter()
             .flatten()
             .filter(|(pkg, _)| {
-                package_spec(pkg).is_some_and(|(n, v)| n == name && version_matches(v, version))
+                package_spec(pkg).is_some_and(|(n, v)| {
+                    n == name
+                        && version_matches(v, version)
+                        && source_matches(spec_source(pkg), source)
+                })
             })
             .filter_map(|(_, t)| t.as_table()?.get("opt-level"))
-            .collect()
+            .collect::<Vec<&Value>>()
     };
     let mut covered = Vec::new();
-    for (crate_name, version) in locked.iter().filter(|(n, _)| is_compiler_stack(n)) {
-        let version = version.as_deref();
-        let mut levels = opt_levels("test", crate_name, version);
+    for (crate_name, version, source) in locked.iter().filter(|(n, ..)| is_compiler_stack(n)) {
+        let (version, source) = (version.as_deref(), source.as_deref());
+        let mut levels = opt_levels("test", crate_name, version, source);
         if levels.is_empty() {
-            levels = opt_levels("dev", crate_name, version);
+            levels = opt_levels("dev", crate_name, version, source);
         }
         if !levels.is_empty() && levels.iter().all(|l| optimises(Some(l))) {
             covered.push(crate_name.clone());
         } else if exempt(crate_name).is_none() {
             let shown = match version {
-                Some(v) if locked.iter().filter(|(n, _)| n == crate_name).count() > 1 => {
+                Some(v) if locked.iter().filter(|(n, ..)| n == crate_name).count() > 1 => {
                     format!("{crate_name} {v}")
                 }
                 _ => crate_name.clone(),
@@ -209,6 +240,9 @@ fn opt_profile_this_repository() {
     }
 }
 
+/// The `source` line of a crates.io package in `Cargo.lock`.
+const CRATES_IO: &str = "\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"";
+
 /// A lock with the workspace member `arc-host`, the dependency `serde`, two compiler crates and
 /// one exempt compiler crate, plus `extra`: a registry entry per name, a path entry (no
 /// `source`) for a name written `=name`; version 1.0.0, or `<v>` for an entry written `name@<v>`.
@@ -220,7 +254,7 @@ fn lock(extra: &str) -> Table {
         let (entry, version) = entry.split_once('@').unwrap_or((entry, "1.0.0"));
         let (name, source) = entry
             .strip_prefix('=')
-            .map_or((entry, "\nsource = \"registry+x\""), |n| (n, ""));
+            .map_or((entry, CRATES_IO), |n| (n, ""));
         writeln!(
             text,
             "[[package]]\nname = \"{name}\"\nversion = \"{version}\"{source}"
@@ -325,9 +359,18 @@ const CASES: &[(&str, &str, &str, &[&str])] = &[
     ("a registry URL#name@version covers",
         "{G}[profile.dev.package.\"registry+https://github.com/rust-lang/crates.io-index#regalloc2@1.0.0\"]\n\
          opt-level = 2", "", &[]),
-    ("a URL#version covers (name from the path)",
+    ("a URL spec of another registry does not cover (name@version matches)",
+        "{G}[profile.dev.package.\"registry+https://example.invalid/index#regalloc2@1.0.0\"]\n\
+         opt-level = 2", "", &["Cargo.lock has regalloc2,"]),
+    ("a URL#version of another registry does not cover (name from the path)",
         "{G}[profile.dev.package.\"registry+https://example.invalid/regalloc2#1.0\"]\nopt-level = 2",
-        "", &[]),
+        "", &["Cargo.lock has regalloc2,"]),
+    ("a path URL does not cover a registry crate",
+        "{G}[profile.dev.package.\"path+file:///w/regalloc2#1.0.0\"]\nopt-level = 2",
+        "", &["Cargo.lock has regalloc2,"]),
+    ("a kind-less crates.io URL covers",
+        "{G}[profile.dev.package.\"https://github.com/rust-lang/crates.io-index#regalloc2@1.0.0\"]\n\
+         opt-level = 2", "", &[]),
     ("another version does not cover",
         "{G}[profile.dev.package.\"regalloc2@9.9.9\"]\nopt-level = 2", "",
         &["Cargo.lock has regalloc2,"]),
@@ -339,7 +382,7 @@ const CASES: &[(&str, &str, &str, &[&str])] = &[
         "{G}[profile.dev.package.\"registry+https://example.invalid/index#regalloc2@2.0.0\"]\n\
          opt-level = 2", "", &["Cargo.lock has regalloc2,"]),
     ("a URL-spec test override turning optimisation off",
-        "{C}[profile.test.package.\"registry+https://example.invalid/index#cranelift-codegen@1.0.0\"]\n\
+        "{C}[profile.test.package.\"registry+https://github.com/rust-lang/crates.io-index#cranelift-codegen@1.0.0\"]\n\
          opt-level = 0", "", &["Cargo.lock has cranelift-codegen,"]),
     ("an inline table covers", "{G}[profile.dev.package]\nregalloc2 = { opt-level = 2 }", "", &[]),
     ("a dotted key covers", "[profile.dev]\npackage.regalloc2.opt-level = 2\n{G}", "", &[]),

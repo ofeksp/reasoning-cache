@@ -54,14 +54,16 @@ repos:
         pass_filenames: false
 
       # --- Transition only (tooling/04 A2) ---------------------------------
-      # Runs only under a pre-push hook that prek installed before scripts/install-hooks replaced
-      # it: prek hands it the first pushed ref (PRE_COMMIT_*), which scripts/pre-push-gate then
-      # judges by the same net-change rule, on every push (no files filter). The native hook
-      # never runs prek, so this entry is inert once scripts/install-hooks ran.
+      # Runs only under a pre-push hook that prek installed (before scripts/install-hooks replaced
+      # it, or put back later): prek hands scripts/pre-push-gate only the first pushed ref
+      # (PRE_COMMIT_*), which it judges by the same net-change rule on every push (no files
+      # filter), warning that the other refs were not checked. The native hook never runs prek,
+      # so this entry is inert once scripts/install-hooks ran.
       - id: gate-test
         name: gate test (first pushed ref only; run scripts/install-hooks)
         entry: scripts/pre-push-gate
         language: system
         always_run: true
+        verbose: true # its warning shows even when it passes
         pass_filenames: false
         stages: [pre-push]

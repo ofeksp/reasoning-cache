@@ -268,9 +268,17 @@ delete_dir() {
       for (1 .. 2400) { last if -e $h || !-d $d || !kill(0, $parent); select(undef, undef, undef, 0.05) } }
     hold($ENV{CLEAN_TEST_HOLD});
     # Ignore-everything file, so the renamed dir (and an interrupted deletion) never shows up in
-    # git status or the gate stamp key; removed last.
+    # git status or the gate stamp key; removed last. Written as a fresh file (O_EXCL, no
+    # symlink followed) and renamed over the entry, so a .gitignore that is a symlink or a hard
+    # link is replaced, never written through (tooling/04 r2).
     my $ign = "$dir/.gitignore";
-    if (open(my $g, ">", $ign)) { print $g "*\n"; close $g } else { print STDERR "cannot write $ign: $!\n"; exit 2 }
+    my $new = "$dir/.gitignore.clean-targets-$$";
+    use Fcntl qw(O_WRONLY O_CREAT O_EXCL O_NOFOLLOW);
+    my $g;
+    if (sysopen($g, $new, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600)) {
+      print $g "*\n"; close $g;
+      rename($new, $ign) or do { print STDERR "cannot rename $new: $!\n"; unlink $new; exit 2 };
+    } else { print STDERR "cannot write $new: $!\n"; exit 2 }
     my $gone = dirname($dir) . "/." . basename($dir) . ".clean-targets-$$";
     rename($dir, $gone) or do { print STDERR "rename $dir: $!\n"; exit 2 };
     hold($ENV{CLEAN_TEST_HOLD_RENAMED});
@@ -428,6 +436,10 @@ fi
 git_ok=1
 if ! G fetch --prune --quiet origin; then
   git_ok=0; warn "git fetch --prune origin failed: merged and gone worktrees are not cleaned"
+elif ! G fetch --quiet origin '+refs/heads/main:refs/remotes/origin/main'; then
+  # origin/main from origin's main itself, whatever the fetch refspec (a narrow one could leave
+  # a stale ref after a rewind; tooling/04 r2).
+  git_ok=0; warn "fetching origin's main into origin/main failed (or it is missing): merged, finished and gone worktrees are not cleaned"
 elif ! G rev-parse --verify --quiet refs/remotes/origin/main >/dev/null; then
   git_ok=0; warn "origin/main is missing: merged and gone worktrees are not cleaned"
 fi
@@ -455,6 +467,12 @@ merged_pr() {
   fi
   [[ "$n" =~ ^[0-9]+$ ]] && G merge-base --is-ancestor "$1" refs/remotes/origin/main 2>/dev/null && echo "$n"
 }
+# locked_now <registered path>: 0 when `git worktree list` says it is locked now (or cannot tell).
+locked_now() {
+  local out
+  out="$(G worktree list --porcelain)" || return 0
+  printf '%s\n' "$out" | awk -v p="$1" '/^worktree / { cur = substr($0, 10) } cur == p && /^locked/ { f = 1 } END { exit !f }'
+}
 # finished <i> <worktree>: tooling/04 A1. Its HEAD is contained in origin/main (ancestor or equal;
 # merge-pr merges with a merge commit, so every merged PR head is), and it is clean: nothing
 # modified, staged or untracked outside ignored files, no rebase, merge, cherry-pick, revert or
@@ -465,6 +483,8 @@ finished() {
   ((git_ok)) || return 1
   local h="${wt_head[$1]}" w="$2" f p
   [[ -z "${wt_locked[$1]}" && "$h" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || return 1
+  # Locked since the worktrees were listed (before the fetch and gh)? Read it again, now.
+  locked_now "${wt_path[$1]}" && return 1
   [[ "$(git -C "$w" rev-parse --verify --quiet HEAD 2>/dev/null)" == "$h" ]] || return 1
   G merge-base --is-ancestor "$h" refs/remotes/origin/main 2>/dev/null || return 1
   for f in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG BISECT_START sequencer; do

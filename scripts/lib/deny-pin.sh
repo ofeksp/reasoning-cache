@@ -12,7 +12,8 @@ deny_pin() {
   [[ -f "$wf" ]] || { echo "deny pin: $wf is missing" >&2; return 1; }
   while IFS= read -r line; do
     list="${line#*tool:}"
-    list="$(printf '%s' "$list" | tr -d "\"'")"
+    # A YAML comment (whitespace, then #) is not part of the value: CI never sees a pin there.
+    list="$(printf '%s' " $list" | sed 's/[[:space:]]#.*$//' | tr -d "\"'")"
     while IFS= read -r e; do
       e="$(printf '%s' "$e" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
       [[ "$e" == cargo-deny || "$e" == cargo-deny@* || "$e" == "cargo-deny "* ]] && found+=("$e")

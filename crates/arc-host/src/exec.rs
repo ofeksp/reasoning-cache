@@ -403,12 +403,13 @@ impl Executor {
     }
 
     /// `module` must have been compiled by this executor's engine.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "compares engines (Engine::same); compiles nothing"
-    )]
     fn check_engine(&self, module: &CacheModule) -> Result<(), ExecError> {
-        if Engine::same(self.engine.engine(), module.component().engine()) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "compares engines (Engine::same); compiles nothing"
+        )]
+        let raw = self.engine.engine();
+        if Engine::same(raw, module.component().engine()) {
             Ok(())
         } else {
             Err(ExecError::WrongEngine)
