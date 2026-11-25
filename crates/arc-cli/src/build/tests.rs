@@ -712,7 +712,11 @@ fn b10_a_signal_during_the_model_load_exits_130_with_nothing_sent() {
     };
     let check =
         |_: &FunctionBuildConfig, _: &ContainerJobs| -> Result<ContainerBuild, ContainerError> {
-            panic!("the container environment was checked")
+            // An error, not a panic: a broken order then fails the assertions below instead
+            // of hanging `preflight`'s signal thread.
+            Err(ContainerError::Engine(
+                "the container environment was checked".into(),
+            ))
         };
     let e = run_with_key(&args, &lookup, &key, &check, &signals, &slow).unwrap_err();
     assert!(loaded.get(), "the load was not cut short");
