@@ -81,8 +81,10 @@ project's choice.
   "the embedder is a fake" notice.
 - **(e) Recorded vectors.** `<DIR>/embeddings/` holds the records of **one** profile. One file per
   distinct embedded text, named by the SHA-256 of a domain tag and the length-prefixed exact text.
-  A record holds a format tag and version, the profile id, the text's byte length, the dimension
-  and the vector as the hex of its little-endian f32 bytes; **no plaintext** (a guest `load`
+  A marker file `embedding-profile` in the directory names its profile id; the first recorder
+  writes it (never replacing one), and every recorder and replayer checks it on open. A record
+  holds a format tag and version, the profile id, the text's key (so a record under another
+  text's name is refused), the text's byte length, the dimension and the vector as the hex of its little-endian f32 bytes; **no plaintext** (a guest `load`
   query or description could carry a secret, CLAUDE.md), so every record has the same small,
   fixed maximum size whatever the text. Replay returns, for each requested text in caller order
   (duplicates included), exactly the recorded bits; so scores from replayed vectors are the same
