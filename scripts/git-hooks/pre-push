@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# reasoning-cache pre-push hook (scripts/install-hooks; slice tooling/04, A2).
+# git runs this with <remote name> <remote url> and one line per pushed ref on stdin; it hands
+# both, untouched, to the checked-out scripts/pre-push-gate. Installed natively (not through prek,
+# which hands a hook only the first pushed ref and runs it only when its files pattern matches).
+# The push is refused when this checkout's scripts/pre-push-gate is missing or predates that
+# interface (no "# pre-push-interface: ref-lines v1" line: it would ignore the ref lines).
+set -euo pipefail
+top="$(git rev-parse --show-toplevel)" || exit 1
+gate="$top/scripts/pre-push-gate"
+if [[ ! -x "$gate" ]]; then
+  echo "pre-push: $gate is missing or not executable: push refused (push from a checkout that has it)" >&2
+  exit 1
+fi
+if ! head -n 5 "$gate" | grep -qx '# pre-push-interface: ref-lines v1'; then
+  echo "pre-push: $gate predates the ref-line interface (tooling/04 A2): push refused; merge main into this branch first" >&2
+  exit 1
+fi
+unset $(env | sed -n 's/^\(PRE_COMMIT_[A-Za-z0-9_]*\)=.*/\1/p')
+export PRE_PUSH_GATE_HOOK=native
+exec "$gate" "$@"

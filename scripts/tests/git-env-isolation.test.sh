@@ -76,10 +76,16 @@ cat >"$t/leak-worktree.test.sh" <<EOF
 git worktree add -q --detach "$t/leak-wt" HEAD
 EOF
 
-# What else an enclosing gate, merge-pr or hook may export (tooling/03 r4).
-hostile=(MERGE_PR_UPDATE_AUTH=/nonexistent/auth MERGE_PR_UPDATE_TRIES=0 GATE_SLOT_WAIT=1 GATE_LINUX_ADOPT=1
-  GATE_LINUX_LOCK_WAIT=0 GATE_NO_STAMP=1 PRE_PUSH_LS_REMOTE_TIMEOUT=0 PRE_COMMIT_TO_REF=refs/heads/q06-hostile
-  PRE_COMMIT_FROM_REF=0000000000000000000000000000000000000000 CARGO_INCREMENTAL=1)
+# What else an enclosing gate, gate-pr, merge-pr or hook may export (tooling/03 r4; tooling/04 A3:
+# the whole set of #113 comment 7103998762 and more, each with a value that changes what a test
+# sees when it does not clear it: a disk floor no machine meets, the gate-pr target and the
+# caller's target, a ref prek would hand the pre-push hook).
+hostile=(MERGE_PR_UPDATE_AUTH=/nonexistent/auth MERGE_PR_UPDATE_TRIES=0 MERGE_PR_HEAD_WAIT=0 GATE_SLOT_WAIT=1
+  GATE_LINUX_ADOPT=1 GATE_LINUX_LOCK_WAIT=0 GATE_NO_STAMP=1 GATE_MIN_FREE_GB=99999 GATE_PR_TARGET_DIR="$ct"
+  GATE_SCRIPT_JOBS=1 PRE_PUSH_LS_REMOTE_TIMEOUT=0
+  PRE_COMMIT_TO_REF=1111111111111111111111111111111111111111 PRE_COMMIT_FROM_REF=0000000000000000000000000000000000000000
+  PRE_COMMIT_REMOTE_BRANCH=refs/heads/q06-hostile PRE_COMMIT_LOCAL_BRANCH=refs/heads/q06-hostile
+  PRE_COMMIT_REMOTE_NAME=q06-hostile CARGO_INCREMENTAL=1)
 
 fail=0
 # check <file>: 0 when the test passed and left the sentinels untouched; prints why otherwise.

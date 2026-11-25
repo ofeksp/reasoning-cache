@@ -1,156 +1,16 @@
 #!/usr/bin/env bash
-# gate-weight: 100
+# gate-weight: 60
 # Tests for scripts/clean-targets (slice tooling/02, B2-B6, the "in use", "facts fail closed" and
-# "path safety" rules, Bounds). Everything lives in a throwaway directory: its own HOME, TMPDIR and
-# XDG_CACHE_HOME, a throwaway origin, a main checkout with linked worktrees, and a stub gh. One
-# fixture is checked by a real cargo build (one offline crate whose build.rs sleeps), so the build
-# lock path is proved against real cargo.
+# "path safety" rules, Bounds), part 1 of 3 (tooling/04 A5): options, --dry-run, --after-merge,
+# the facts that fail closed, and a normal run over the full fixture of worktrees, review copies,
+# gate-pr leftovers and in-use conditions (one checked by a real cargo build, so the build lock
+# path is proved against real cargo). Parts 2 and 3: clean-targets-races.test.sh,
+# clean-targets-more.test.sh; the shared fixture: clean-targets.fixture.sh.
 # Run: scripts/tests/clean-targets.test.sh
 set -euo pipefail
 . "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset || exit 1
-here="$(cd "$(dirname "$0")" && pwd)"
-scripts="$(cd "$here/.." && pwd)"
-# Real cargo/rustc binaries (not the rustup proxies, which need the real HOME), found before HOME
-# changes. Without rustup, whatever cargo/rustc are on PATH.
-real_cargo="$(rustup which cargo 2>/dev/null || command -v cargo)"
-real_rustc="$(rustup which rustc 2>/dev/null || command -v rustc)"
-t="$(cd "$(mktemp -d)" && pwd -P)"
-pids=()
-# Perl for a fixture process that holds something until killed: it also ends by itself once this
-# test's dir or this shell is gone, or after 10 min, so a killed test leaves nothing running
-# (slice tooling/03, B7).
-hold_pl='for (1 .. 6000) { exit 0 unless -d $ENV{HOLD_DIR} && kill(0, $ENV{HOLD_PID}); select(undef, undef, undef, 0.1) }'
-export HOLD_DIR="$t" HOLD_PID=$$
-cleanup() {
-  # Release the held cargo build first: killed, it would orphan its build script.
-  : >"$t/cargo.release" 2>/dev/null || true
-  local p; for p in ${pids[@]+"${pids[@]}"}; do kill -9 "$p" 2>/dev/null || true; done
-  wait 2>/dev/null || true
-  pkill -9 -f "$t/wt/" 2>/dev/null || true # a deletion waiter a failed case left (not a child)
-  chmod -R u+w "$t" 2>/dev/null || true
-  rm -rf "$t"
-}
-trap cleanup EXIT
-unset CI CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS RUSTFLAGS CLEAN_RECENT_MIN \
-  CARGO_HOME RUSTUP_TOOLCHAIN CLEAN_TEST_HOLD
-export HOME="$t/home" XDG_CACHE_HOME="$t/cache" TMPDIR="$t/tmp" GATE_SLOTS=1 GATE_MIN_FREE_GB=0
-export GATE_POLL_INTERVAL=0.1 GATE_REPORT_INTERVAL=1 GATE_PR_NO_COMMENT=1 STUB="$t/stub"
-mkdir -p "$HOME" "$TMPDIR" "$t/bin" "$STUB"
-tmp="$TMPDIR"
-cache="$XDG_CACHE_HOME/reasoning-cache"
-slots="$cache/gate-slots"
-mkdir -p "$slots"
-
-# Stub gh. `pr list` prints the first --limit lines of $STUB/prs (the TSV clean-targets asks for
-# with --jq); with --search <sha> the numbers of the merged same-repo PRs at that head. `pr view
-# <n>` prints $STUB/view-<n> for the after-merge query, the state from $STUB/prs for `--json
-# state`, else the head in $STUB/head-<n>. $STUB/fail makes every call fail.
-cat >"$t/bin/gh" <<'EOF'
-#!/usr/bin/env bash
-echo "gh $*" >>"$STUB/calls"
-# A failing call may still have printed something: print the answer, then fail.
-[[ -e "$STUB/fail" ]] && { [[ "$1 $2" == "pr list" ]] && cat "$STUB/prs"; echo "gh: simulated failure" >&2; exit 1; }
-case "$1 $2" in
-  "pr list")
-    lim=1000000 search="" prev=""
-    for a in "$@"; do
-      case "$prev" in --limit) lim="$a" ;; --search) search="$a" ;; esac
-      prev="$a"
-    done
-    if [[ -n "$search" ]]; then
-      awk -F'\t' -v s="$search" '$2 == "MERGED" && $4 == s && $5 == "false" { print $1 }' "$STUB/prs"
-    else head -n "$lim" "$STUB/prs" 2>/dev/null; fi ;;
-  "pr view")
-    if [[ "$*" == *headRefName* ]]; then cat "$STUB/view-$3"
-    elif [[ "$*" == *"--json state "* ]]; then awk -F'\t' -v n="$3" '$1 == n { print $2 }' "$STUB/prs"
-    else cat "$STUB/head-$3"; fi ;;
-  "pr comment") cat >/dev/null ;;
-  *) echo "stub gh: unhandled: $*" >&2; exit 1 ;;
-esac
-EOF
-# Stub toolchain for the gate-pr runs (the real scripts/gate runs in the PR checkout).
-printf '#!/bin/sh\necho "rustc 0.0.0 (stub)"\n' >"$t/bin/rustc"
-cat >"$t/bin/cargo" <<'EOF'
-#!/usr/bin/env bash
-[[ "${1:-}" == -V ]] && echo "cargo 0.0.0 (stub)"
-exit 0
-EOF
-printf '#!/bin/sh\nexit 0\n' >"$t/bin/cargo-nextest"
-cp "$t/bin/cargo-nextest" "$t/bin/cargo-machete"
-cp "$t/bin/cargo-nextest" "$t/bin/zig"
-chmod +x "$t/bin"/*
-export PATH="$t/bin:$PATH"
-
-fail=0
-ok() { echo "ok   $1"; }
-bad() { echo "FAIL $1"; shift; local f; for f in "$@"; do [[ -e "$f" ]] && sed 's/^/     /' "$f"; done; fail=1; }
-waitfile() { local i=0; while [[ ! -e "$1" ]]; do sleep 0.05; i=$((i + 1)); ((i < 1200)) || return 1; done; }
-alive() { kill -0 "$1" 2>/dev/null; }
-dead() { ! alive "$1"; }
-# waiter <clean-targets pid>: the pid of its deletion helper (its perl child, waiting on a hold):
-# this run's own process, never another test copy's. within <seconds> <command...>: 0 once
-# <command> succeeds, 1 if not within <seconds> (the bound, below hold_pl's 600 s, decides a hang).
-waiter() { local w; w="$(pgrep -P "$1" perl)" && [[ $w =~ ^[0-9]+$ ]] && echo "$w"; }
-within() {
-  local end=$((SECONDS + $1)); shift
-  until "$@"; do ((SECONDS < end)) || return 1; sleep 0.1; done
-}
-bound=90
-# backdate <path...>: set every file under <path> (symlinks themselves, not their targets) to 2020.
-backdate() { find "$@" -exec touch -h -t 202001010000 {} + 2>/dev/null; }
-# dayold <path...>: every file under <path> written a day ago (neither recent nor idle).
-dayold() { find "$@" -print0 | perl -0ne 'chomp; my $t = time - 86400; utime($t, $t, $_)'; }
-old() { (export GIT_AUTHOR_DATE=2020-01-01T00:00:00 GIT_COMMITTER_DATE=2020-01-01T00:00:00; "$@"); }
-g() { git -c user.name=t -c user.email=t@t.invalid -c init.defaultBranch=main "$@"; }
-# mktarget <dir>: a small fake cargo target (2 files, one of them 1 MB), backdated.
-mktarget() {
-  mkdir -p "$1/debug/deps"
-  : >"$1/debug/.cargo-lock"
-  dd if=/dev/zero of="$1/debug/deps/libbig.rlib" bs=1024 count=1024 2>/dev/null
-  backdate "$1"
-}
-ct() { "$scripts/clean-targets" "$@"; }
-# run_ct <out> [args...]: run clean-targets from the main checkout; sets $rc.
-run_ct() {
-  local out="$1"; shift
-  # A low open-file limit, as in a default macOS Terminal (G6: never open every lock file).
-  set +e; (ulimit -n 200 2>/dev/null; cd "$repo" && exec "$scripts/clean-targets" "$@") >"$t/$out" 2>&1; rc=$?; set -e
-}
-# rcopy <name>: a review copy as scripts/review-copy makes it (.review-head, no .git), a day old.
-rcopy() { mkdir -p "$tmp/$1/sub" "$tmp/$1/target/debug"; echo x >"$tmp/$1/file"; echo "$FAKE" >"$tmp/$1/.review-head"; dayold "$tmp/$1"; }
-has() { grep -qF -- "$2" "$t/$1"; }
-
-# --- the repositories --------------------------------------------------------------------------
-g init -q --bare "$t/origin.git"
-repo="$t/repo"
-g init -q "$repo"
-mkdir -p "$repo/scripts"
-cp "$scripts/gate" "$scripts/gate-pr" "$repo/scripts/"
-cp -R "$scripts/lib" "$repo/scripts/lib"
-echo base >"$repo/file"
-(cd "$repo" && g add -A && old g commit -qm base)
-g -C "$repo" remote add origin "$t/origin.git"
-g -C "$repo" push -q origin main
-base="$(g -C "$repo" rev-parse HEAD)"
-# A second clone plays "GitHub": merges and branch deletions happen there and are pushed.
-g clone -q "$t/origin.git" "$t/hub"
-
-wts="$t/wt"
-mkdir -p "$wts"
-tab="$(printf '\t')"
-FAKE=0123456789abcdef0123456789abcdef01234567
-# mkwt <name> [--old] [--push]: worktree $wts/<name> on a new branch <name> with one commit of its
-# own (dated 2020 with --old), pushed with upstream on --push.
-mkwt() {
-  local name="$1" w="$wts/$1"; shift
-  local o="" push=""
-  while (($#)); do case "$1" in --old) o=old ;; --push) push=1 ;; esac; shift; done
-  g -C "$repo" worktree add -q -b "$name" "$w" "$base"
-  echo "$name" >"$w/$name.txt"
-  (cd "$w" && g add -A && $o g commit -qm "$name")
-  [[ -z "$push" ]] || g -C "$w" push -q -u origin "$name"
-}
-tip() { g -C "$wts/$1" rev-parse HEAD; }
+# shellcheck source=clean-targets.fixture.sh
+. "$(dirname "$0")/clean-targets.fixture.sh"
 
 # B2 merged: a merged PR at the tip (merged into origin main) -> deleted.
 mkwt merged --push
@@ -170,7 +30,8 @@ mkwt gone --push
 mkwt gone2 --push
 # B2: never pushed, no PR -> kept.
 mkwt fresh
-# B2: at a commit that is in origin/main (the base) but is no merged PR's head -> kept.
+# B2: at a commit that is in origin/main (the base) but is no merged PR's head, with untracked files (this
+# fixture's base does not ignore target/), so not finished either (tooling/04 A1) -> kept.
 g -C "$repo" worktree add -q -b behind "$wts/behind" "$base"
 # B2: at a merged PR's head that never reached origin/main (gh says merged, git disagrees) -> kept.
 mkwt notinmain --push
@@ -359,30 +220,6 @@ run_ct alsohead.out --also-head "$base"
 
 # --- In-use conditions --------------------------------------------------------------------------
 # A real cargo build into usecargo's target, held in build.rs until $t/cargo.release exists.
-crate="$t/crate"
-mkdir -p "$crate/src"
-printf '[package]\nname = "sleepy"\nversion = "0.1.0"\nedition = "2021"\nbuild = "build.rs"\n\n[dependencies]\n' >"$crate/Cargo.toml"
-echo 'pub fn f() {}' >"$crate/src/lib.rs"
-cat >"$crate/build.rs" <<EOF
-fn main() {
-    std::fs::write("$t/cargo.started", "").unwrap();
-    // Also ends once the test's dir or its shell is gone, or after 10 min (tooling/03, B7).
-    let alive = || std::process::Command::new("kill").args(["-0", "$$"]).status().is_ok_and(|s| s.success());
-    for i in 0..12000 {
-        if std::path::Path::new("$t/cargo.release").exists() || !std::path::Path::new("$t").is_dir() {
-            break;
-        }
-        if i % 20 == 0 && !alive() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-}
-EOF
-cargo_build() { # <target-dir> <log>
-  (cd "$crate" && exec env CARGO_HOME="$t/cargo-home" RUSTC="$real_rustc" CARGO_TARGET_DIR="$1" \
-    "$real_cargo" build --offline -q) >"$2" 2>&1
-}
 cargo_build "$wts/usecargo/target" "$t/cargo.log" &
 cpid=$!; pids+=("$cpid")
 waitfile "$t/cargo.started" || bad "fixture: the real cargo build never reached build.rs" "$t/cargo.log"
@@ -493,7 +330,7 @@ run_ct run.out --gate-pr-cap-gb 100
 [[ ! -e "$wts/merged/target" && -f "$wts/merged/merged.txt" ]] && ok "B2: merged (PR merged at the tip) target deleted, worktree kept" ||
   bad "B2: merged target" "$t/run.out"
 exists "$wts/moved/target/debug/deps/libbig.rlib" && ok "B2: merged PR at another SHA than the tip (and a cross-repository PR at the tip): kept" || bad "B2: moved deleted" "$t/run.out"
-exists "$wts/behind/target/debug/deps/libbig.rlib" && ok "B2: a commit in origin/main that is no merged PR's head: kept" ||
+exists "$wts/behind/target/debug/deps/libbig.rlib" && ok "B2/A1: a commit in origin/main that is no merged PR's head, with untracked files: kept" ||
   bad "B2: behind deleted" "$t/run.out"
 exists "$wts/notinmain/target/debug/deps/libbig.rlib" && ok "B2: a merged PR's head that is not in origin/main: kept" ||
   bad "B2: notinmain deleted" "$t/run.out"
@@ -570,178 +407,6 @@ run_ct release.out --gate-pr-cap-gb 100
 [[ ! -e "$wts/usecargo/target" && ! -e "$wts/useslot/target" && ! -e "$wts/usecwd/target" && ! -e "$wts/usefresh/target" &&
   ! -e "$wts/usetriple/target" && ! -e "$tmp/review-rt-21" && ! -e "$tmp/review-rt-22" ]] &&
   ok "in use: once released, the same targets are deleted (control)" || bad "in use: control" "$t/release.out"
-
-# --- G14: in a full run, the invoking shell's cwd keeps its worktree in use -----------------------
-mkwt callercwd --old; mktarget "$wts/callercwd/target"; backdate "$wts/callercwd"
-set +e; (ulimit -n 200; cd "$wts/callercwd" && "$scripts/clean-targets" --gate-pr-cap-gb 100) >"$t/caller.out" 2>&1; set -e
-exists "$wts/callercwd/target/debug/deps/libbig.rlib" && grep -F "$wts/callercwd" "$t/caller.out" | grep -qi "current directory" &&
-  ok "G14: a full run does not exempt its caller's cwd" || bad "G14: caller's worktree target deleted" "$t/caller.out"
-
-# --- lsof failing: in use, fail closed --------------------------------------------------------------
-mkwt nolsof --old; mktarget "$wts/nolsof/target"; backdate "$wts/nolsof"
-mkdir -p "$t/nolsof-bin"; printf '#!/bin/sh\nexit 1\n' >"$t/nolsof-bin/lsof"; chmod +x "$t/nolsof-bin/lsof"
-set +e; (cd "$repo" && PATH="$t/nolsof-bin:$PATH" exec "$scripts/clean-targets" --gate-pr-cap-gb 100) >"$t/nolsof.out" 2>&1; set -e
-exists "$wts/nolsof/target/debug/deps/libbig.rlib" && grep -F "$wts/nolsof" "$t/nolsof.out" | grep -qi "cannot list" &&
-  ok "in use: when no process cwd can be listed, the target is kept" || bad "in use: lsof failure" "$t/nolsof.out"
-
-# --- G3: TMPDIR as a symlinked (logical) path; lsof reports physical paths -------------------------
-ln -s "$tmp" "$t/tmplink"
-rcopy review-ln-23
-(cd "$t/tmplink/review-ln-23/sub" && exec perl -e "$hold_pl") &
-lnpid=$!; pids+=("$lnpid")
-set +e; (cd "$repo" && TMPDIR="$t/tmplink" exec "$scripts/clean-targets" --gate-pr-cap-gb 100) >"$t/alias.out" 2>&1; set -e
-[[ -d "$tmp/review-ln-23" ]] && grep -F "review-ln-23" "$t/alias.out" | grep -qi "current directory" &&
-  ok "G3: TMPDIR via a symlink: a copy with a process inside is kept (physical paths compared)" || bad "G3: alias" "$t/alias.out"
-kill -9 "$lnpid" 2>/dev/null || true; wait "$lnpid" 2>/dev/null || true
-
-# --- G15: a truncated gh list: PRs past its end are asked for directly ------------------------------
-rcopy review-rt-41
-# Appended past CLEAN_GH_LIMIT=3: found only by asking gh directly.
-echo "40${tab}MERGED${tab}oldmerged${tab}$(tip oldmerged)${tab}false" >>"$STUB/prs"
-echo "41${tab}MERGED${tab}r41${tab}$FAKE${tab}false" >>"$STUB/prs"
-set +e; (cd "$repo" && CLEAN_GH_LIMIT=3 exec "$scripts/clean-targets" --gate-pr-cap-gb 100) >"$t/limit.out" 2>&1; set -e
-[[ ! -e "$wts/oldmerged/target" && ! -e "$tmp/review-rt-41" ]] &&
-  ok "G15: a merged worktree and a merged PR's copy past the end of the list are still recognised" || bad "G15" "$t/limit.out"
-
-# --- G7: a build into a new profile during a deletion lands in a fresh target, untouched ----------
-mkwt newprofile --old
-mktarget "$wts/newprofile/target"; backdate "$wts/newprofile"
-rm -f "$t/hold2" "$t/hold2.held"
-(cd "$repo" && CLEAN_TEST_HOLD_RENAMED="$t/hold2" exec "$scripts/clean-targets" --gate-pr-cap-gb 100) >"$t/rename.out" 2>&1 &
-rnpid=$!; pids+=("$rnpid")
-waitfile "$t/hold2.held" || bad "G7: deletion never reached the renamed state" "$t/rename.out"
-# C2: the renamed-aside dir is invisible to git while it exists (an interrupted deletion never
-# dirties git status or the stamp key).
-[[ -n "$(find "$wts/newprofile" -maxdepth 1 -name '.target.clean-targets-*')" ]] &&
-  ! g -C "$wts/newprofile" status --porcelain --untracked-files=all | grep -q "clean-targets" &&
-  ok "C2: git status does not show the renamed-aside dir" ||
-  bad "C2: renamed dir visible: $(g -C "$wts/newprofile" status --porcelain --untracked-files=all | grep clean-targets | head -3)"
-(cd "$crate" && exec env CARGO_HOME="$t/cargo-home" RUSTC="$real_rustc" CARGO_TARGET_DIR="$wts/newprofile/target" \
-  "$real_cargo" build --offline --release -q) >"$t/rename-build.log" 2>&1 || bad "G7: release build failed" "$t/rename-build.log"
-touch "$t/hold2"
-wait "$rnpid" || true
-[[ -n "$(find "$wts/newprofile/target/release" -name 'libsleepy*.rlib' 2>/dev/null)" ]] &&
-  [[ -z "$(find "$wts/newprofile" -maxdepth 1 -name '.target.clean-targets-*')" ]] &&
-  ok "G7: the old target was moved aside and deleted; the new build's output is intact" || bad "G7: new build damaged" "$t/rename.out"
-
-# --- A cargo build that starts during a deletion waits for it, then builds ----------------------
-mkwt racing --old
-cargo_build "$wts/racing/target" "$t/race0.log" & # build once (build.rs waits for cargo.release, which exists)
-wait $! || bad "race: first build failed" "$t/race0.log"
-backdate "$wts/racing"
-rm -f "$t/hold" "$t/hold.held" "$t/cargo.started"
-(cd "$repo" && CLEAN_TEST_HOLD="$t/hold" exec "$scripts/clean-targets" --gate-pr-cap-gb 100) >"$t/race.out" 2>&1 &
-rpid=$!; pids+=("$rpid")
-waitfile "$t/hold.held" || bad "race: deletion never held the locks" "$t/race.out"
-touch "$crate/src/lib.rs" # make the next build do work
-(cd "$crate" && exec env CARGO_HOME="$t/cargo-home" RUSTC="$real_rustc" CARGO_TARGET_DIR="$wts/racing/target" \
-  "$real_cargo" build --offline) >"$t/race1.log" 2>&1 &
-bpid=$!; pids+=("$bpid")
-i=0; until grep -qi "blocking" "$t/race1.log" 2>/dev/null || ((i++ > 200)); do sleep 0.1; done
-alive "$bpid" && grep -qi "blocking" "$t/race1.log" && ok "race: a cargo build started during the deletion waits for its lock" ||
-  bad "race: cargo did not wait" "$t/race1.log"
-touch "$t/hold"
-set +e; wait "$rpid"; rr=$?; wait "$bpid"; rb=$?; set -e
-[[ $rb == 0 && -d "$wts/racing/target/debug" ]] && ok "race: after the deletion the waiting build succeeds" ||
-  bad "race: build exit $rb (clean-targets exit $rr)" "$t/race1.log" "$t/race.out"
-
-# --- tooling/03 B7: an interrupted test's CLEAN_TEST_HOLD(_RENAMED) waiter ends by itself -------
-# kill -9 of clean-targets while its deletion waits; once the hold file's dir is gone the waiter
-# exits and frees the target's cargo lock.
-for knob in CLEAN_TEST_HOLD CLEAN_TEST_HOLD_RENAMED; do
-  mkwt "intr-$knob" --old; mktarget "$wts/intr-$knob/target"; backdate "$wts/intr-$knob"
-  hd="$t/holddir-$knob"; mkdir -p "$hd"
-  (cd "$repo" && exec env "$knob=$hd/hold" "$scripts/clean-targets" --gate-pr-cap-gb 100) >"$t/intr.out" 2>&1 &
-  ipid=$!; pids+=("$ipid")
-  waitfile "$hd/hold.held" || bad "B7: $knob: the deletion never waited" "$t/intr.out"
-  # The waiting deletion (clean-targets' perl child) ends once its hold dir is gone; if not, it is
-  # killed so the test goes on.
-  hw="$(waiter "$ipid")" || bad "B7: $knob: fixture: no single waiter seen" "$t/intr.out"
-  kill -9 "$ipid"; wait "$ipid" 2>/dev/null || true
-  rm -rf "$hd"
-  { [[ -n $hw ]] && within "$bound" dead "$hw"; } &&
-    ok "B7: $knob: after kill -9, the waiter ends once its dir is gone (its locks with it)" ||
-    { bad "B7: $knob: the waiting deletion (pid $hw) still runs $bound s after the hold dir went away" \
-      "$t/intr.out"; [[ -z $hw ]] || kill -9 "$hw"; }
-done
-
-# Each end condition of the waiter on its own (reviewer-tests round 2, m2).
-# (a) clean-targets alive, the hold file's dir removed: the deletion goes on at once.
-mkwt rhold1 --old; mktarget "$wts/rhold1/target"; backdate "$wts/rhold1"
-hd="$t/rholddir1"; mkdir -p "$hd"
-(cd "$repo" && exec env CLEAN_TEST_HOLD="$hd/hold" "$scripts/clean-targets" --gate-pr-cap-gb 100) >"$t/rh1.out" 2>&1 &
-cpid=$!; pids+=("$cpid")
-waitfile "$hd/hold.held" || bad "B7 (a): never waited" "$t/rh1.out"
-rm -rf "$hd"
-within "$bound" dead "$cpid" && ok "B7: hold dir removed while clean-targets runs: it finishes" ||
-  { bad "B7 (a): clean-targets still waiting $bound s after the hold dir went away" "$t/rh1.out"
-    pkill -9 -P "$cpid"; kill -9 "$cpid"; }
-wait "$cpid" 2>/dev/null || true
-# (b) clean-targets killed, the hold dir kept: the waiter ends by itself (before and after the rename).
-for knob in CLEAN_TEST_HOLD CLEAN_TEST_HOLD_RENAMED; do
-  mkwt "rhold2-$knob" --old; mktarget "$wts/rhold2-$knob/target"; backdate "$wts/rhold2-$knob"
-  hd="$t/rholddir2-$knob"; mkdir -p "$hd"
-  (cd "$repo" && exec env "$knob=$hd/hold" "$scripts/clean-targets" --gate-pr-cap-gb 100) >"$t/rh2.out" 2>&1 &
-  cpid=$!; pids+=("$cpid")
-  waitfile "$hd/hold.held" || bad "B7 (b): $knob: never waited" "$t/rh2.out"
-  hw="$(waiter "$cpid")" || bad "B7 (b): $knob: fixture: no single waiter seen" "$t/rh2.out"
-  kill -9 "$cpid"; wait "$cpid" 2>/dev/null || true
-  { [[ -n $hw ]] && within "$bound" dead "$hw"; } &&
-    ok "B7: $knob: clean-targets killed, hold dir kept: the waiter ends" ||
-    { bad "B7 (b): $knob: waiter (pid $hw) still running $bound s after clean-targets died" \
-      "$t/rh2.out"; [[ -z $hw ]] || kill -9 "$hw"; }
-  rm -rf "$hd"
-done
-
-# --- B3: a gate-pr run waiting for a slot is kept; B4: gate-pr target cap -----------------------
-g -C "$repo" push -q origin "$base:refs/pull/31/head"
-echo "$base" >"$STUB/head-31"
-perl -e 'use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die;
-  open(my $m, ">", "$ARGV[0].raw") or die; close $m; '"$hold_pl" "$slots/slot-1" &
-hpid=$!; pids+=("$hpid")
-waitfile "$slots/slot-1.raw" || bad "fixture: raw slot holder never started"
-(cd "$repo" && exec "$repo/scripts/gate-pr" 31 test) >"$t/gpwait.out" 2>&1 &
-gpid=$!; pids+=("$gpid")
-i=0; until grep -q "waiting for one of" "$t/gpwait.out" 2>/dev/null || ((i++ > 300)); do sleep 0.1; done
-wdir="$(find "$tmp" -maxdepth 1 -type d -name 'gate-pr-31.*' | head -1)"
-[[ -n "$wdir" ]] || bad "fixture: waiting gate-pr has no dir" "$t/gpwait.out"
-backdate "$wdir" "$wdir.log" # only the alive mark keeps it
-run_ct gpwait-ct.out --gate-pr-cap-gb 100
-[[ -n "$wdir" && -d "$wdir" ]] && grep -F "$wdir" "$t/gpwait-ct.out" | grep -qi "alive" &&
-  ok "B3: a gate-pr dir whose run waits for a slot is kept (its run is alive)" || bad "B3: waiting gate-pr dir" "$t/gpwait-ct.out"
-kill -9 "$hpid" 2>/dev/null || true; wait "$hpid" 2>/dev/null || true
-set +e; wait "$gpid"; rg=$?; set -e
-[[ $rg == 0 ]] || bad "fixture: the waiting gate-pr did not pass once the slot was free (exit $rg)" "$t/gpwait.out"
-
-# B4: with the target lock held, the trim is skipped with a message.
-perl -e 'use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die;
-  open(my $m, ">", "$ARGV[0].raw") or die; close $m; '"$hold_pl" "$gpt.lock" &
-lpid=$!; pids+=("$lpid")
-waitfile "$gpt.lock.raw" || bad "fixture: target lock holder never started"
-run_ct cap-held.out --gate-pr-cap-gb 0
-exists "$gpt/debug/deps/libbig.rlib" && grep -qi "gate-pr.*lock\|lock.*gate-pr" "$t/cap-held.out" &&
-  ok "B4: gate-pr target above the cap with its lock held: skipped with a message" || bad "B4: held" "$t/cap-held.out"
-kill -9 "$lpid" 2>/dev/null || true; wait "$lpid" 2>/dev/null || true
-rm -f "$gpt.lock.raw"
-# (G5) with a du that prints its total and then fails, as on an unreadable subdirectory.
-mkdir -p "$t/du-bin"; printf '#!/bin/sh\n"%s" "$@"\nexit 1\n' "$(command -v du)" >"$t/du-bin/du"; chmod +x "$t/du-bin/du"
-set +e; (cd "$repo" && PATH="$t/du-bin:$PATH" exec "$scripts/clean-targets" --gate-pr-cap-gb 0) >"$t/cap.out" 2>&1; set -e
-[[ ! -e "$gpt/debug" && -e "$gpt.lock" ]] && ok "B4: gate-pr target above the cap emptied; its lock file survives" ||
-  bad "B4: trim: $(ls -R "$gpt" 2>&1 | head -5)" "$t/cap.out"
-grep -q "freed" "$t/cap.out" && ! grep -qi "syntax error" "$t/cap.out" && ok "G5: a failing du still gives one size; the run completes" ||
-  bad "G5: failing du" "$t/cap.out"
-set +e; (cd "$repo" && GATE_PR_TARGET_DIR="$gpt" exec "$repo/scripts/gate-pr" 31 test) >"$t/gpafter.out" 2>&1; rg=$?; set -e
-[[ $rg == 0 ]] && ok "B4: the next gate-pr run on the trimmed target works" || bad "B4: gate-pr after trim exit $rg" "$t/gpafter.out"
-
-# --- G10: an upstream that origin's fetch refspec does not cover is never "gone" ------------------
-mkwt narrow --push
-mktarget "$wts/narrow/target"
-g -C "$repo" config --replace-all remote.origin.fetch '+refs/heads/main:refs/remotes/origin/main'
-g -C "$repo" update-ref -d refs/remotes/origin/narrow # missing locally, though origin still has it
-run_ct narrow.out --gate-pr-cap-gb 100
-g -C "$repo" config --replace-all remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
-exists "$wts/narrow/target/debug/deps/libbig.rlib" && ok "G10: an upstream outside origin's fetch refspec is not gone" ||
-  bad "G10: narrow refspec" "$t/narrow.out"
 
 nested_ok && ok "C1/C3: the nested worktree, the nested clone and the bad-head copy survive every full run" ||
   bad "C1/C3: deleted in a full run"

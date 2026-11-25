@@ -159,6 +159,10 @@ impl Executor {
     ) -> Result<Self, HostError> {
         let engine = HostEngine::new(config)?;
         let (stop, stopped) = mpsc::channel::<()>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the epoch ticker only increments the epoch; it compiles nothing"
+        )]
         let ticking = engine.engine().clone();
         let tick = config.epoch_tick;
         let alive = Arc::new(());
@@ -327,6 +331,10 @@ impl Executor {
         description: &str,
         Admitted { keys, key_bytes }: Admitted,
     ) -> Result<Invocation, ExecError> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "instantiates an already compiled CacheModule; compiles nothing"
+        )]
         let engine = self.engine.engine();
         let pre = self.pres.get(engine, module)?;
         // A placeholder that stands in the caller's slot while its `Context` is inside the
@@ -396,7 +404,12 @@ impl Executor {
 
     /// `module` must have been compiled by this executor's engine.
     fn check_engine(&self, module: &CacheModule) -> Result<(), ExecError> {
-        if Engine::same(self.engine.engine(), module.component().engine()) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "compares engines (Engine::same); compiles nothing"
+        )]
+        let raw = self.engine.engine();
+        if Engine::same(raw, module.component().engine()) {
             Ok(())
         } else {
             Err(ExecError::WrongEngine)

@@ -4,3 +4,23 @@ allow-panic-in-tests = true
 allow-print-in-tests = true
 # ".." keeps clippy's default list.
 doc-valid-idents = ["EmbeddingGemma", "FAISS", ".."]
+# Every Wasm compile goes through the compile watchdog (D60 c, M5/02c; tooling/04 A6): code compiles
+# a component only through `arc_host::CacheModule::compile`. The raw engine accessor and wasmtime's
+# compile entry points are allowed only at the existing call sites, each with
+# `#[expect(clippy::disallowed_methods, reason = "...")]` saying why it is watched or compiles
+# nothing. wasmtime's `deserialize*`/`from_trusted_file` are `unsafe` (denied workspace-wide).
+disallowed-methods = [
+  { path = "arc_host::engine::HostEngine::engine", reason = "the raw wasmtime engine can compile outside the compile watchdog (D60 c): compile with arc_host::CacheModule::compile" },
+  { path = "wasmtime::component::Component::new", reason = "compiles outside the compile watchdog (D60 c): use arc_host::CacheModule::compile" },
+  { path = "wasmtime::component::Component::from_binary", reason = "compiles outside the compile watchdog (D60 c): use arc_host::CacheModule::compile" },
+  { path = "wasmtime::component::Component::from_file", reason = "compiles outside the compile watchdog (D60 c): use arc_host::CacheModule::compile" },
+  { path = "wasmtime::Module::new", reason = "compiles outside the compile watchdog (D60 c)" },
+  { path = "wasmtime::Module::from_binary", reason = "compiles outside the compile watchdog (D60 c)" },
+  { path = "wasmtime::Module::from_file", reason = "compiles outside the compile watchdog (D60 c)" },
+  { path = "wasmtime::Engine::precompile_component", reason = "compiles outside the compile watchdog (D60 c)" },
+  { path = "wasmtime::Engine::precompile_module", reason = "compiles outside the compile watchdog (D60 c)" },
+  { path = "wasmtime::CodeBuilder::compile_component", reason = "compiles outside the compile watchdog (D60 c)" },
+  { path = "wasmtime::CodeBuilder::compile_module", reason = "compiles outside the compile watchdog (D60 c)" },
+  { path = "wasmtime::CodeBuilder::compile_component_serialized", reason = "compiles outside the compile watchdog (D60 c)" },
+  { path = "wasmtime::CodeBuilder::compile_module_serialized", reason = "compiles outside the compile watchdog (D60 c)" },
+]

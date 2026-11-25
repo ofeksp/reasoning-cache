@@ -1,9 +1,14 @@
 # Git hooks. Works with `prek` (recommended: fast, single binary) or `pre-commit`.
-#   Install: ./scripts/bootstrap.sh   (installs tools + runs `prek install`)
+#   Install: ./scripts/bootstrap.sh   (installs tools + runs scripts/install-hooks)
 #   Run all: prek run --all-files
 # Cargo/system tools are `language: system`, so they must be on PATH
 # (bootstrap.sh installs them).
-default_install_hook_types: [pre-commit, pre-push]
+# The pre-commit stage only. git's pre-push hook is installed natively by scripts/install-hooks
+# (scripts/git-hooks/pre-push -> scripts/pre-push-gate, tooling/04 A2): a hook runner hands a
+# hook only the first pushed ref and runs it only when its files pattern matches, so it must not
+# own pre-push. Never add pre-push to default_install_hook_types (scripts/tests/pre-push-hook.test.sh
+# checks).
+default_install_hook_types: [pre-commit]
 default_stages: [pre-commit]
 
 repos:
@@ -48,12 +53,17 @@ repos:
         files: '(Cargo\.toml|Cargo\.lock|deny\.toml)$'
         pass_filenames: false
 
-      # --- Pre-push only (slower) ----------------------------------------
-      # Skips when `scripts/gate test` already passed on exactly the pushed tree (B8 stamp).
+      # --- Transition only (tooling/04 A2) ---------------------------------
+      # Runs only under a pre-push hook that prek installed (before scripts/install-hooks replaced
+      # it, or put back later): prek hands scripts/pre-push-gate only the first pushed ref
+      # (PRE_COMMIT_*), which it judges by the same net-change rule on every push (no files
+      # filter), warning that the other refs were not checked. The native hook never runs prek,
+      # so this entry is inert once scripts/install-hooks ran.
       - id: gate-test
-        name: gate test (fast + unit/integration tests + doctests)
+        name: gate test (first pushed ref only; run scripts/install-hooks)
         entry: scripts/pre-push-gate
         language: system
-        files: '(\.rs|Cargo\.toml|Cargo\.lock)$'
+        always_run: true
+        verbose: true # its warning shows even when it passes
         pass_filenames: false
         stages: [pre-push]

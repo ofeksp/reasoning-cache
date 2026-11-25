@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# gate-weight: 25
+# gate-weight: 60
 # Tests for the gate's phase timings (slice tooling/03, B1) and its script-test pool (B6, B7):
 # fake script tests in a throwaway repo, run by a copy of scripts/gate with a stub toolchain.
 # Its own HOME, TMPDIR and XDG_CACHE_HOME; no real build runs.

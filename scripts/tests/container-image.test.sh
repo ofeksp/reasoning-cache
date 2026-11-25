@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# gate-weight: 20
 # Tests for scripts/container-image (M5/02 D2) against a stub arc and a stub runtime: the
 # all-zero base digest is refused before any build, the label and tag come from
 # `arc container-context`, one deadline stops a hanging context, build or inspect, and the

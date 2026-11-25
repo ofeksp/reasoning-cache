@@ -263,6 +263,20 @@ gate_target_lock() {
 # gate_stamp_file: where a passing gate test writes its stamp (scripts/gate) and the hooks read it.
 gate_stamp_file() { printf '%s/gate-stamp/test\n' "$(gate_target_dir)"; }
 
+# gate_worktree_tree: run in the repository root. Prints the tree of the working tree (tracked and
+# untracked files, minus ignored ones), via a throwaway index so the real index is untouched. The
+# first field of the stamp key (scripts/gate) and what scripts/pre-push-gate compares a pushed
+# ref's tree with.
+gate_worktree_tree() {
+  local tmp tree
+  tmp="$(mktemp "${TMPDIR:-/tmp}/gate-index.XXXXXX")" || return 1
+  GIT_INDEX_FILE="$tmp" git read-tree HEAD &&
+    GIT_INDEX_FILE="$tmp" git add -A &&
+    tree="$(GIT_INDEX_FILE="$tmp" git write-tree)" || { rm -f "$tmp"; return 1; }
+  rm -f "$tmp"
+  printf '%s\n' "$tree"
+}
+
 # gate_stamp_matches [tree]: run in the repository root. 0 when <target>/gate-stamp/test equals
 # the stamp key of the working tree (scripts/gate --stamp-key) and, if <tree> is given, the
 # working tree is that tree.

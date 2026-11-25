@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# gate-weight: 40
+# gate-weight: 60
 # Self-test of scripts/gate-linux without a VM: a fake `limactl` runs the "guest" commands on
 # this machine with HOME set to a throwaway directory, and the commit under test is a throwaway
 # repository whose `scripts/gate` is a stub steered by FAKE_GATE. Not part of `scripts/gate`

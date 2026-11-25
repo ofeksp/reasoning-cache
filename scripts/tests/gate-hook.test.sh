@@ -2,6 +2,7 @@
 # Tests for the implementer SubagentStop hook (.claude/hooks/gate-hook.sh) and the pre-push hook
 # (scripts/pre-push-gate) after slice tooling/01 (A11, A12): the stop hook never runs the gate, it
 # checks the pass stamp; the pre-push hook still skips on a stamp and otherwise queues for a slot.
+# The pre-push rules per pushed ref (tooling/04 A2) are in pre-push-hook.test.sh.
 # Run: scripts/tests/gate-hook.test.sh
 set -euo pipefail
 . "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset || exit 1
@@ -86,17 +87,30 @@ hook "{\"cwd\": \"$repo\", \"stop_hook_active\": true}"
 git checkout -q .gitignore
 
 # --- A12: pre-push skips on a matching stamp of the pushed tree...
+# pp <out> [env...]: scripts/pre-push-gate as git's hook runs it (tooling/04 A2) for a push of HEAD
+# as a new branch (no origin/main here, so it needs gate test); sets $rc.
+pp() {
+  local out="$1"; shift
+  : >"$STUB_LOG"
+  set +e
+  printf 'refs/heads/main %s refs/heads/main %s\n' "$(git rev-parse HEAD)" 0000000000000000000000000000000000000000 |
+    env PRE_PUSH_GATE_HOOK=native "$@" scripts/pre-push-gate origin "$t/no-origin" >"$t/$out" 2>&1
+  rc=$?; set -e
+}
+# The exact line that announces a skip: "not skipping" or another word must never satisfy it
+# (tooling/04 A3).
+skipped() { grep -q '^\[pre-push-gate\] refs/heads/main: skipping gate test: it already passed on tree ' "$t/$1"; }
 stamp
-: >"$STUB_LOG"
-set +e; scripts/pre-push-gate >"$t/pp.out" 2>&1; rc=$?; set -e
-[[ $rc == 0 && -z "$(builds)" ]] && grep -q skipping "$t/pp.out" && ok "pre-push: stamp skip still works" || bad "pre-push skip: exit $rc" "$t/pp.out"
+pp pp.out
+[[ $rc == 0 && -z "$(builds)" ]] && skipped pp.out && ok "pre-push: stamp skip still works" || bad "pre-push skip: exit $rc" "$t/pp.out"
 
-# --- A12: a stamp of a dirty working tree does not skip pushing HEAD (working tree != pushed tree).
+# --- A12: a stamp of a dirty working tree does not skip pushing HEAD (working tree != pushed tree);
+#     tooling/04 A2: the push is refused (gate test cannot run on a tree that is not the pushed one).
 cp .gitignore "$t/gi.bak"; echo dirty >>.gitignore
-stamp; : >"$STUB_LOG"
-set +e; scripts/pre-push-gate >"$t/pp4.out" 2>&1; rc=$?; set -e
-[[ $rc == 0 ]] && ! grep -q skipping "$t/pp4.out" && grep -q "^nextest run" "$STUB_LOG" &&
-  ok "pre-push: stamp of a dirty tree does not skip the pushed commit" || bad "pre-push dirty-tree stamp skipped (exit $rc)" "$t/pp4.out"
+stamp
+pp pp4.out
+[[ $rc != 0 ]] && ! skipped pp4.out && [[ -z "$(builds)" ]] && grep -q "push refused" "$t/pp4.out" &&
+  ok "pre-push: a stamp of a dirty tree does not skip the pushed commit (refused)" || bad "pre-push dirty-tree stamp (exit $rc)" "$t/pp4.out"
 cp "$t/gi.bak" .gitignore
 
 # --- ...and otherwise runs gate test through the slot queue.
@@ -107,12 +121,12 @@ perl -e 'use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]) or die; flock($f, LOC
 pids+=("$!")
 i=0; while [[ ! -e "$XDG_CACHE_HOME/reasoning-cache/gate-slots/slot-1.raw" ]] && ((i++ < 100)); do sleep 0.05; done
 : >"$STUB_LOG"
-set +e; GATE_SLOT_WAIT=0 scripts/pre-push-gate >"$t/pp2.out" 2>&1; rc=$?; set -e
+pp pp2.out GATE_SLOT_WAIT=0
 [[ $rc != 0 && -z "$(builds)" ]] && grep -qi busy "$t/pp2.out" && ok "pre-push: without a stamp, gate test queues for a slot" ||
   bad "pre-push queue: exit $rc" "$t/pp2.out"
 killq "${pids[@]}"
 : >"$STUB_LOG"
-set +e; scripts/pre-push-gate >"$t/pp3.out" 2>&1; rc=$?; set -e
-[[ $rc == 0 ]] && grep -q "^nextest run" "$STUB_LOG" && ok "pre-push: without a stamp, runs gate test" || bad "pre-push run: exit $rc" "$t/pp3.out"
+pp pp3.out
+[[ $rc == 0 ]] && grep -q "^nextest run" "$STUB_LOG" && ! skipped pp3.out && ok "pre-push: without a stamp, runs gate test" || bad "pre-push run: exit $rc" "$t/pp3.out"
 
 exit "$fail"
