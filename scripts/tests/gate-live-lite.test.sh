@@ -29,6 +29,8 @@ cat >"$t/bin/cargo" <<'EOF'
 leak=no; env | grep -q "SENTINEL-KEY-from-dotenv" && leak=yes
 printf '%s|budget=%s|leak=%s\n' "$*" "${ARC_BUDGET_USD-<unset>}" "$leak" >>"$STUB_LOG"
 [[ "${1:-}" == -V ]] && echo "cargo 0.0.0 (stub)"
+# `gate full` (and so `live`) first checks cargo-deny against the CI pin (tooling/04 A7).
+[[ "${1:-} ${2:-}" == "deny --version" ]] && echo "cargo-deny $DENY_PIN"
 # `gate full`'s candle target check (D63 h) needs a resolved arc-cli tree: candle only for x86_64.
 if [[ "${1:-}" == tree ]]; then
   echo "arc-cli v0.1.0"; [[ "$*" == *x86_64* ]] && echo "candle-core v0.11.1"
@@ -45,6 +47,9 @@ repo="$t/repo"
 mkdir -p "$repo/scripts"
 cp "$here/../gate" "$repo/scripts/gate"
 cp -R "$here/../lib" "$repo/scripts/lib"
+mkdir -p "$repo/.github/workflows"; cp "$root/.github/workflows/ci.yml" "$repo/.github/workflows/"
+DENY_PIN="$(bash -c '. "$1" && deny_pin "$2"' x "$here/../lib/deny-pin.sh" "$root/.github/workflows/ci.yml")"
+export DENY_PIN
 # A key in .env: the gate must never read it (A3).
 printf 'ANTHROPIC_API_KEY=%s\nARC_LIVE=1\n' "$sentinel" >"$repo/.env"
 printf '.env\n' >"$repo/.gitignore"
