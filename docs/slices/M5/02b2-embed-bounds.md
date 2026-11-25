@@ -1,6 +1,6 @@
 # Slice 02b2: embedding bounds inside guest `do`/`load` (M5)
 
-**Branch:** `m5/02b2-embed-bounds` **Depends on:** none in code. The defaults are marked uncalibrated until M5/05 measures
+**Branch:** `m5/02b2-embed-bounds` **Depends on:** none in code. The defaults were set from M5/05's measurements of
 EmbeddingGemma's cost per call and its bytes-to-token ratio.
 **Merge order:** whichever of 02b and 02b2 merges last carries A7 (lifting 02a's A10), per the
 manager's decision of 2026-11-24.
@@ -33,7 +33,7 @@ description). The paper sets no limits on these. They are this project's (D29, D
   names the limit; nothing is truncated silently by the host. Today that cap is
   `max_text_bytes` (64 KiB). Its default (or a separate embedding cap, if it must differ) is set
   so that a text at the cap fits the model's context, from the M5/05 lead's measured bytes-to-token
-  ratio. It is marked **uncalibrated** until those numbers arrive. Texts under the cap that the
+  ratio. Calibrated after review round 1 from the M5/05 lead's measurement (D60 e). Texts under the cap that the
   tokenizer still truncates are recorded in D60 e.
 - [ ] A2. **Embedding time budget.** Host-import time is excluded from the guest-time budget
   (D29), so the total wall time of embedder calls in one invocation (the whole `do` tree) gets
@@ -48,7 +48,7 @@ description). The paper sets no limits on these. They are this project's (D29, D
   new error is needed and arc-build's classification would have to change, the implementer stops
   and tells the lead.
 - [ ] A3. **Worst case.** D60 e records the measured time of one embedder call on a text at the
-  A1 cap with the real model (from M5/05, **uncalibrated** until then), and so A2's overshoot:
+  A1 cap with the real model (from M5/05; recorded in D60 e), and so A2's overshoot:
   one call (one batch) past the budget. The `max_embed_time` default is set from it. It is not testable on
   the fake; it is a recorded measurement.
 - [ ] A4. Zero values are refused by `HostConfig::validate`. `max_embed_calls`, `max_embed_bytes`
