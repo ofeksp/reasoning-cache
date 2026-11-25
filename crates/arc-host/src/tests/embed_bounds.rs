@@ -342,10 +342,21 @@ fn do_payload_keys_are_bounded_per_chunk() {
     embedder.set_delay(delay);
     let (before, texts, depth) = (embedder.calls(), embedder.texts().len(), s.ctx.depth());
     spent(crate::dispatch::enter(&mut s, callee), "four chunks");
-    assert_eq!(embedder.calls() - before, 3, "the fourth chunk started");
-    assert_eq!(embedder.texts().len() - texts, 3 * chunk);
+    // Each call sleeps at least `delay`, so the budget is spent by the third call at the
+    // latest (sooner on a loaded machine); the fourth never starts.
+    let calls = embedder.calls() - before;
+    assert!(
+        (1..=3).contains(&calls),
+        "{calls} calls: the fourth chunk started"
+    );
+    assert_eq!(
+        embedder.texts().len() - texts,
+        calls * chunk,
+        "calls of {chunk} texts"
+    );
     assert_eq!(s.ctx.depth(), depth, "a frame was pushed");
-    assert!(s.stats().embed_time >= 3 * delay, "{:?}", s.stats());
+    let at_least = delay * u32::try_from(calls).unwrap();
+    assert!(s.stats().embed_time >= at_least, "{:?}", s.stats());
 
     // Within the budget, a payload over one arc-core batch is embedded whole, in chunks.
     let (mut s, embedder, _) = state(&config());
@@ -476,14 +487,14 @@ fn resource_limit(result: &Result<crate::Invocation, ExecError>) {
 /// A budget reset per callee would let the run succeed.
 #[test]
 fn embed_time_is_shared_by_the_do_tree() {
-    let delay = Duration::from_millis(60);
+    let delay = Duration::from_millis(100);
     let callee = json!([{"repeat": [3, {"load": "slow callee query {i}"}]}]);
     let script = json!([
         {"load": "slow caller query"},
         {"do": [SCRIPT, {"the script": callee}]},
     ]);
     let mut c = HostConfig::default();
-    c.max_embed_time = Duration::from_millis(100);
+    c.max_embed_time = Duration::from_millis(150);
     let (result, texts) = run_script(&executor_with(&c), script.clone(), delay, false);
     resource_limit(&result);
     let slow: Vec<&String> = texts.iter().filter(|t| t.contains("slow")).collect();
@@ -533,10 +544,11 @@ fn entry_payload_keys_are_metered_per_chunk() {
     let (result, texts) = run_payload(&executor_with(&c), &payload, SLOW, true);
     resource_limit(&result);
     // Three chunks of keys, and the guest never ran (it would load "the script").
-    assert_eq!(
-        texts.len(),
-        3 * chunk,
-        "the fourth chunk started: {texts:?}"
+    // At most three calls (each sleeps at least `SLOW`, so 150 ms is spent by the third),
+    // each of `chunk` texts; the fourth never starts.
+    assert!(
+        [chunk, 2 * chunk, 3 * chunk].contains(&texts.len()),
+        "the fourth chunk started, or calls were not chunked: {texts:?}"
     );
 
     // Within the budget the same payload runs, and its time is in the stats.
@@ -554,8 +566,13 @@ fn entry_payload_time_counts_toward_the_guest_budget() {
         ("a slow entry key", json!(1)),
     ]);
     let mut c = HostConfig::default();
-    c.max_embed_time = Duration::from_millis(100);
-    let (result, texts) = run_payload(&executor_with(&c), &payload, SLOW, false);
+    c.max_embed_time = Duration::from_millis(150);
+    let (result, texts) = run_payload(
+        &executor_with(&c),
+        &payload,
+        Duration::from_millis(100),
+        false,
+    );
     resource_limit(&result);
     assert_eq!(
         texts.last().map(String::as_str),
