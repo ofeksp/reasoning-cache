@@ -47,7 +47,7 @@ fn fake_embedder() -> Arc<dyn Embedder> {
 
 /// An embedder setup that loads without weights (B4: the guard tests reach their guards).
 #[allow(clippy::unnecessary_wraps, reason = "the `embedder::Setup` signature")]
-fn loads(_: &BuildArgs, _: &dyn Fn(&str) -> Option<String>) -> Result<Selected, String> {
+fn loads(_: &BuildArgs, _: &Path, _: &dyn Fn(&str) -> Option<String>) -> Result<Selected, String> {
     Ok(Selected {
         embedder: fake_embedder(),
         line: "embedder: test fake".to_owned(),
@@ -670,10 +670,17 @@ mod fixtures;
 mod guards;
 
 /// B10: a signal during the model load (a slow loader, a scripted signal sent while it loads)
-/// exits 130 once the load returns: no container check, no client (no live variable read), no
-/// key file, no store.
+/// exits 130 once the load returns, whether the load then succeeds or fails (Codex r1 M1: the
+/// signal wins over the load's error): no container check, no client (no live variable read),
+/// no key file, no store.
 #[test]
 fn b10_a_signal_during_the_model_load_exits_130_with_nothing_sent() {
+    for load_fails in [false, true] {
+        b10_case(load_fails);
+    }
+}
+
+fn b10_case(load_fails: bool) {
     let dir = private_tempdir();
     for (name, text) in [("q", QUERY), ("t", TRANSCRIPT), ("g", GOLDEN)] {
         std::fs::write(dir.path().join(name), text).unwrap();
@@ -692,13 +699,16 @@ fn b10_a_signal_during_the_model_load_exits_130_with_nothing_sent() {
         Ok(rx)
     };
     let loaded = std::cell::Cell::new(false);
-    let slow = |a: &BuildArgs, l: &dyn Fn(&str) -> Option<String>| {
+    let slow = |a: &BuildArgs, s: &Path, l: &dyn Fn(&str) -> Option<String>| {
         // The signal arrives while the model loads; the load still finishes.
         let tx = sender.lock().unwrap().take().unwrap();
         tx.send("SIGINT").unwrap();
         std::thread::sleep(Duration::from_millis(200));
         loaded.set(true);
-        loads(a, l)
+        if load_fails {
+            return Err("the weights do not match their pins".to_owned());
+        }
+        loads(a, s, l)
     };
     let asked = RefCell::new(Vec::new());
     let lookup = |k: &str| {
@@ -720,7 +730,7 @@ fn b10_a_signal_during_the_model_load_exits_130_with_nothing_sent() {
         };
     let e = run_with_key(&args, &lookup, &key, &check, &signals, &slow).unwrap_err();
     assert!(loaded.get(), "the load was not cut short");
-    assert_eq!(e.code, INTERRUPTED, "{}", e.message);
+    assert_eq!(e.code, INTERRUPTED, "{load_fails}: {}", e.message);
     assert_eq!(
         e.message,
         "interrupted (SIGINT) while the embedder was set up; nothing was sent"
@@ -729,5 +739,77 @@ fn b10_a_signal_during_the_model_load_exits_130_with_nothing_sent() {
     assert!(!dir.path().join("store").exists());
     for live in ["ARC_LIVE", "ANTHROPIC_API_KEY", "ARC_BUDGET_USD"] {
         assert!(!asked.borrow().iter().any(|k| k == live), "{live} read");
+    }
+}
+
+/// Codex r1 M6: every embedder setup failure says once, at the setup boundary, that nothing
+/// was sent: a recorded one (no embeddings directory) and, with the real embedder, a refused
+/// recording directory (inside the store), each through `run_with_key` with nothing created.
+#[test]
+fn every_embedder_setup_failure_says_nothing_was_sent() {
+    let dir = private_tempdir();
+    for (name, text) in [("q", QUERY), ("t", TRANSCRIPT), ("g", GOLDEN)] {
+        std::fs::write(dir.path().join(name), text).unwrap();
+    }
+    let replay = dir.path().join("replay");
+    std::fs::create_dir(&replay).unwrap();
+    let base = BuildArgs {
+        query: dir.path().join("q"),
+        transcript: dir.path().join("t"),
+        golden: dir.path().join("g"),
+        store: Some(dir.path().join("store")),
+        ..build_args(false)
+    };
+    let mut cases = vec![(
+        BuildArgs {
+            replay: Some(replay.clone()),
+            embedder: crate::args::EmbedderSource::Recorded,
+            ..base.clone()
+        },
+        "--embedder recorded: embeddings directory",
+    )];
+    if cfg!(all(
+        feature = "gemma",
+        not(all(target_arch = "aarch64", target_os = "linux"))
+    )) {
+        cases.push((
+            BuildArgs {
+                record_embeddings: Some(dir.path().join("store/records")),
+                ..base.clone()
+            },
+            "is or is inside the store directory",
+        ));
+    }
+    for (args, needle) in cases {
+        let keyed = std::cell::Cell::new(false);
+        let key = || {
+            keyed.set(true);
+            Err("the key step ran".to_owned())
+        };
+        let check = |_: &FunctionBuildConfig,
+                     _: &ContainerJobs|
+         -> Result<ContainerBuild, ContainerError> {
+            Err(ContainerError::Engine("checked".into()))
+        };
+        let e = run_with_key(
+            &args,
+            &|_| None,
+            &key,
+            &check,
+            &watch_signals,
+            &embedder::setup,
+        )
+        .unwrap_err();
+        assert_eq!(e.code, 1, "{}", e.message);
+        assert!(e.message.contains(needle), "{needle}: {}", e.message);
+        assert_eq!(
+            e.message.matches("nothing was sent").count(),
+            1,
+            "{}",
+            e.message
+        );
+        assert!(e.message.ends_with("; nothing was sent"), "{}", e.message);
+        assert!(!keyed.get());
+        assert!(!dir.path().join("store").exists());
     }
 }

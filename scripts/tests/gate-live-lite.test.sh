@@ -29,6 +29,10 @@ cat >"$t/bin/cargo" <<'EOF'
 leak=no; env | grep -q "SENTINEL-KEY-from-dotenv" && leak=yes
 printf '%s|budget=%s|leak=%s\n' "$*" "${ARC_BUDGET_USD-<unset>}" "$leak" >>"$STUB_LOG"
 [[ "${1:-}" == -V ]] && echo "cargo 0.0.0 (stub)"
+# `gate full`'s candle target check (D63 h) needs a resolved arc-cli tree: candle only for x86_64.
+if [[ "${1:-}" == tree ]]; then
+  echo "arc-cli v0.1.0"; [[ "$*" == *x86_64* ]] && echo "candle-core v0.11.1"
+fi
 exit 0
 EOF
 printf '#!/bin/sh\necho "rustc 0.0.0 (stub)"\n' >"$t/bin/rustc"

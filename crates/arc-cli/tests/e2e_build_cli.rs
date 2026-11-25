@@ -1177,12 +1177,6 @@ fn c1_the_first_signal_stops_the_build_and_exits_130() {
 
 // ---- M5/05 PR b: the embedder (D63) ---------------------------------------------------------
 
-/// Whether this `arc` has the real embedder (D63 h): the `gemma` feature, not on aarch64 Linux.
-const HAS_GEMMA: bool = cfg!(all(
-    feature = "gemma",
-    not(all(target_arch = "aarch64", target_os = "linux"))
-));
-
 /// The id of the pinned profile of `dim` (D63 d).
 fn profile_id(dim: usize) -> String {
     EmbeddingProfile::pinned_gemma(dim)
@@ -1530,90 +1524,5 @@ fn b7_without_gemma_the_real_embedder_is_refused() {
             &["this arc has no real embedder", "`gemma` feature"],
         );
         sandbox.assert_home_empty();
-    }
-}
-
-/// The vector of a record file (D63 e: the hex of its little-endian f32 bytes).
-fn record_vector(path: &Path) -> Vec<f32> {
-    let record: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let bytes = hex::decode(record["vector"].as_str().unwrap()).unwrap();
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect()
-}
-
-/// B9: regenerates the committed records with the real weights and compares them with the
-/// committed ones (same files, same marker, cosine at least 0.9999 each; bit equality is not
-/// required across machines). This is the way to regenerate them: run
-/// `cargo test --release -p arc-cli --test e2e_build_cli -- --ignored --nocapture b9_`
-/// with `ARC_GEMMA_DIR` (default: `<repo>/models/embeddinggemma-300m`), then copy the printed
-/// records directory over `tests/fixtures/build/embeddings` (the command it runs is the
-/// complete offline build of the spec: all three inputs, a fresh store, `--replay <committed
-/// fixtures> --embedder gemma --record-embeddings <empty dir>`). Without weights it says so
-/// and does nothing. No API call: the LLM side is replayed.
-#[test]
-#[ignore = "real weights (1.2 GB, local only): regenerates and compares the committed records"]
-fn b9_regenerate_with_real_weights() {
-    let weights = std::env::var_os("ARC_GEMMA_DIR").map_or_else(
-        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/embeddinggemma-300m"),
-        PathBuf::from,
-    );
-    if !HAS_GEMMA || !weights.is_dir() {
-        eprintln!(
-            "b9: skipped: no real embedder or no weights at {}",
-            weights.display()
-        );
-        return;
-    }
-    let sandbox = Sandbox::new();
-    let fixtures = committed_fixtures();
-    let records = sandbox.file("records");
-    let store = sandbox.file("store");
-    let mut cmd = build_command(&sandbox, &fixtures, &store);
-    cmd.env("ARC_GEMMA_DIR", &weights)
-        .args([os("--embedder"), os("gemma"), os("--record-embeddings")])
-        .arg(&records);
-    let start = Instant::now();
-    let output = run(&mut cmd);
-    let wall = start.elapsed();
-    let stderr = text(&output.stderr);
-    assert!(output.status.success(), "{stderr}");
-    eprintln!("b9: wall time {:.2} s; {stderr}", wall.as_secs_f64());
-    // Kept for copying (also when they differ from the committed ones): the sandbox is removed
-    // when the test ends.
-    let records = {
-        let keep = std::env::temp_dir().join(format!("arc-b9-records-{}", std::process::id()));
-        std::fs::rename(&records, &keep).unwrap();
-        eprintln!("b9: records in {}", keep.display());
-        keep
-    };
-    let names = |dir: &Path| -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
-        names.sort();
-        names
-    };
-    let committed = fixtures.join("embeddings");
-    assert_eq!(names(&records), names(&committed));
-    assert_eq!(
-        std::fs::read(records.join(PROFILE_MARKER)).unwrap(),
-        std::fs::read(committed.join(PROFILE_MARKER)).unwrap()
-    );
-    for name in names(&records) {
-        if name == PROFILE_MARKER {
-            continue;
-        }
-        let (fresh, old) = (
-            record_vector(&records.join(&name)),
-            record_vector(&committed.join(&name)),
-        );
-        let cosine = arc_embed::cosine_similarity(&fresh, &old).unwrap();
-        assert!(cosine >= 0.9999, "{name}: cosine {cosine}");
     }
 }

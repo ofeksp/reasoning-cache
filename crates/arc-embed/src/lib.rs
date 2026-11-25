@@ -37,8 +37,9 @@ pub use profile::{
     BACKEND_VERSION, EmbedPurpose, EmbeddingProfile, MATRYOSHKA_DIMS, PINNED_MAX_TOKENS, ProfileId,
 };
 pub use recorded::{
-    DirProblem, PROFILE_MARKER, RECORD_FORMAT, RECORD_MAX_BYTES, RECORD_VERSION, RecordError,
-    RecordProblem, RecordedEmbedder, RecordingEmbedder, record_file_name, record_key,
+    DirProblem, MAX_UNBOUND_SCAN_ENTRIES, PROFILE_MARKER, RECORD_FORMAT, RECORD_MAX_BYTES,
+    RECORD_VERSION, RecordError, RecordProblem, RecordedEmbedder, RecordingEmbedder,
+    record_file_name, record_key,
 };
 
 /// Full output dimension of EmbeddingGemma (v1, §3.4). It supports Matryoshka

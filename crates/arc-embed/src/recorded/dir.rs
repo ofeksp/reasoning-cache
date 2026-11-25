@@ -2,7 +2,7 @@
 //! publish is relative to one directory handle opened without following a symlink, so swapping
 //! the path for a symlink after it was checked moves nothing elsewhere.
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use crate::embedder::ModelFileProblem;
 use crate::recorded::DirProblem;
@@ -18,6 +18,22 @@ fn classify(path: &Path, open_error: &std::io::Error) -> DirProblem {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => DirProblem::Missing,
         Err(e) => DirProblem::Io(e.to_string()),
     }
+}
+
+/// `path` without trailing separators and `.` components (Codex r1 B2): `link/` or `link/.`
+/// would make the kernel resolve a final symlink `link` despite `O_NOFOLLOW`, so they are
+/// opened (and refused) as `link`. A path ending in `..` is refused: it resolves through
+/// whatever its parent component names. An empty result is `.`.
+fn normalized(path: &Path) -> Result<PathBuf, DirProblem> {
+    if path.components().next_back() == Some(Component::ParentDir) {
+        return Err(DirProblem::ParentComponent);
+    }
+    let normal: PathBuf = path.components().collect();
+    Ok(if normal.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        normal
+    })
 }
 
 /// The error of a publish where no rename that never replaces exists.
@@ -76,11 +92,30 @@ mod unix {
     impl RecordDir {
         /// Opens `path` as a directory without following a final symlink.
         pub(in crate::recorded) fn open(path: &Path) -> Result<Self, DirProblem> {
+            let path = super::normalized(path)?;
             let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-            match rustix::fs::open(path, flags, Mode::empty()) {
+            match rustix::fs::open(&path, flags, Mode::empty()) {
                 Ok(fd) => Ok(Self { fd }),
-                Err(e) => Err(classify(path, &e.into())),
+                Err(e) => Err(classify(&path, &e.into())),
             }
+        }
+
+        /// A recorder's directory must be owned by this process's effective user and not be
+        /// writable by group or others, checked on the open handle (`fstat`).
+        pub(in crate::recorded) fn check_private(&self) -> Result<(), DirProblem> {
+            let io = |e: std::io::Error| DirProblem::Io(e.to_string());
+            let meta = File::from(self.fd.try_clone().map_err(io)?)
+                .metadata()
+                .map_err(io)?;
+            let me = rustix::process::geteuid().as_raw();
+            if meta.uid() != me {
+                return Err(DirProblem::NotOwned { owner: meta.uid() });
+            }
+            let mode = meta.mode() & 0o7777;
+            if mode & 0o022 != 0 {
+                return Err(DirProblem::SharedWritable { mode });
+            }
+            Ok(())
         }
 
         /// Reads the entry `name` inside the directory: `None` if there is none; refused if it
@@ -126,11 +161,22 @@ mod unix {
         }
 
         /// Whether the directory holds a record file (a `<64 hex>.json` name), read through the
-        /// handle; stops at the first one.
-        pub(in crate::recorded) fn has_records(&self) -> std::io::Result<bool> {
-            for entry in rustix::fs::Dir::read_from(&self.fd)? {
-                let entry = entry?;
-                if super::is_record_name(&entry.file_name().to_string_lossy()) {
+        /// handle; stops at the first one. More than `max` entries (`.` and `..` not counted)
+        /// is [`DirProblem::TooManyEntries`].
+        pub(in crate::recorded) fn has_records(&self, max: usize) -> Result<bool, DirProblem> {
+            let io = |e: Errno| DirProblem::Io(std::io::Error::from(e).to_string());
+            let mut seen = 0usize;
+            for entry in rustix::fs::Dir::read_from(&self.fd).map_err(io)? {
+                let entry = entry.map_err(io)?;
+                let name = entry.file_name().to_string_lossy();
+                if name == "." || name == ".." {
+                    continue;
+                }
+                seen += 1;
+                if seen > max {
+                    return Err(DirProblem::TooManyEntries { max });
+                }
+                if super::is_record_name(&name) {
                     return Ok(true);
                 }
             }
@@ -209,13 +255,17 @@ mod portable {
 
     impl RecordDir {
         pub(in crate::recorded) fn open(path: &Path) -> Result<Self, DirProblem> {
-            match std::fs::symlink_metadata(path) {
-                Ok(m) if m.is_dir() && !m.file_type().is_symlink() => Ok(Self {
-                    path: path.to_owned(),
-                }),
-                Ok(_) => Err(classify(path, &std::io::Error::other("not a directory"))),
-                Err(e) => Err(classify(path, &e)),
+            let path = super::normalized(path)?;
+            match std::fs::symlink_metadata(&path) {
+                Ok(m) if m.is_dir() && !m.file_type().is_symlink() => Ok(Self { path }),
+                Ok(_) => Err(classify(&path, &std::io::Error::other("not a directory"))),
+                Err(e) => Err(classify(&path, &e)),
             }
+        }
+
+        /// No ownership check without Unix permissions; recording is unsupported here anyway.
+        pub(in crate::recorded) fn check_private(&self) -> Result<(), DirProblem> {
+            Ok(())
         }
 
         pub(in crate::recorded) fn read(
@@ -239,9 +289,13 @@ mod portable {
             Err(super::unsupported())
         }
 
-        pub(in crate::recorded) fn has_records(&self) -> std::io::Result<bool> {
-            for entry in std::fs::read_dir(&self.path)? {
-                if super::is_record_name(&entry?.file_name().to_string_lossy()) {
+        pub(in crate::recorded) fn has_records(&self, max: usize) -> Result<bool, DirProblem> {
+            let io = |e: std::io::Error| DirProblem::Io(e.to_string());
+            for (seen, entry) in std::fs::read_dir(&self.path).map_err(io)?.enumerate() {
+                if seen >= max {
+                    return Err(DirProblem::TooManyEntries { max });
+                }
+                if super::is_record_name(&entry.map_err(io)?.file_name().to_string_lossy()) {
                     return Ok(true);
                 }
             }

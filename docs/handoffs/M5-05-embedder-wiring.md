@@ -38,7 +38,7 @@ After a change that moves vectors (a new profile) or the texts a build embeds, r
 `crates/arc-cli/tests/fixtures/build/embeddings/` with the real weights (no API call):
 ```sh
 ARC_GEMMA_DIR=<repo>/models/embeddinggemma-300m \
-  cargo test --release -p arc-cli --test e2e_build_cli -- --ignored --nocapture b9_
+  cargo test --release -p arc-cli --test regenerate_embeddings -- --ignored --nocapture
 ```
 It runs `arc build --replay <committed fixtures> --embedder gemma --record-embeddings <empty
 dir>` on the three inputs into a fresh store, compares with the committed records (cosine

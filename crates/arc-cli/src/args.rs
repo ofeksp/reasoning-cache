@@ -22,7 +22,8 @@ usage:
 A build without --replay is paid and compiles model-written Rust in a container: it needs a
 container runtime (docker or podman; macOS: colima) with the image from scripts/container-image,
 and ARC_LIVE=1, ANTHROPIC_API_KEY and ARC_BUDGET_USD. It embeds with EmbeddingGemma from local,
-pinned weights (ARC_GEMMA_DIR, else models/embeddinggemma-300m; scripts/fetch-model.sh).
+pinned weights (ARC_GEMMA_DIR, else models/embeddinggemma-300m; scripts/fetch-model.sh). The
+do/load and entry-point similarity thresholds (0.5) are not yet calibrated for it (D8).
 ";
 
 /// `arc build --help` (D53).
@@ -542,6 +543,12 @@ mod tests {
         ] {
             assert!(USAGE.contains(needle), "{needle}: {USAGE}");
         }
+        // Codex r1 M5: `arc --help` says the thresholds are uncalibrated too.
+        let usage = USAGE.replace('\n', " ");
+        assert!(
+            usage.contains("not yet calibrated") && usage.contains("(D8)"),
+            "{USAGE}"
+        );
         let flat = BUILD_HELP.replace('\n', " ");
         for needle in [
             "--embedder SOURCE",

@@ -13,14 +13,16 @@
 //! Linux, where candle's `gemm-f16` does not compile (D63 h; `Cargo.toml` gates the dependency
 //! the same way).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arc_build::display_safe;
-use arc_embed::{EmbedError, Embedder, EmbeddingProfile, RecordError, RecordedEmbedder};
+use arc_embed::{
+    EmbedError, Embedder, EmbeddingProfile, PROFILE_MARKER, RecordError, RecordedEmbedder,
+};
 
 use crate::args::{BuildArgs, EmbedderSource};
-use crate::build::{safe_chain, safe_path};
+use crate::build::{canonical_prefix, safe_chain, safe_path};
 
 /// The weight directory's variable (the name `scripts/fetch-model.sh` and the real-weight tests
 /// use, D63 b, i).
@@ -38,54 +40,112 @@ pub(crate) struct Selected {
     pub(crate) line: String,
 }
 
-/// Sets up the run's embedder: [`setup`] in `arc build`; tests inject one (a fake that loads,
-/// a slow loader).
+/// Sets up the run's embedder for a build into the store directory: [`setup`] in `arc build`;
+/// tests inject one (a fake that loads, a slow loader).
 pub(crate) type Setup<'a> =
-    &'a dyn Fn(&BuildArgs, &dyn Fn(&str) -> Option<String>) -> Result<Selected, String>;
+    &'a dyn Fn(&BuildArgs, &Path, &dyn Fn(&str) -> Option<String>) -> Result<Selected, String>;
 
-/// The embedder `args` select (D63 a, g). Errors are escaped messages; the caller exits 1.
+/// The embedder `args` select (D63 a, g) for a build into `store_dir`. Errors are escaped
+/// messages; the caller adds that nothing was sent and exits 1.
 pub(crate) fn setup(
     args: &BuildArgs,
+    store_dir: &Path,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Selected, String> {
     match args.embedder {
         EmbedderSource::Recorded => recorded(args),
         EmbedderSource::Gemma => {
             let (dir, shown) = gemma_dir(lookup)?;
+            if let Some(records) = &args.record_embeddings {
+                check_records_location(records, &dir, store_dir)?;
+            }
             real::gemma(args, &dir, &shown)
         }
     }
 }
 
-/// An embedder setup error, escaped. A path is escaped (and cut, D46 g) on its own, so a long
-/// path never cuts the profile ids or the problem that follow it (B6 names both ids).
+/// A `--record-embeddings` directory must not be the weight directory or inside it (the loader
+/// refuses unknown files there, and records must not mix with what they are computed from),
+/// nor inside the store directory (Codex r1 M2). Compared after resolving symlinks of the parts
+/// that exist, before anything is created.
+pub(crate) fn check_records_location(
+    records: &Path,
+    weights: &Path,
+    store: &Path,
+) -> Result<(), String> {
+    let resolve =
+        |p: &Path| canonical_prefix(&std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()));
+    let (r, w, s) = (resolve(records), resolve(weights), resolve(store));
+    let why = if r.starts_with(&w) {
+        "is or is inside the weight directory"
+    } else if r.starts_with(&s) {
+        "is or is inside the store directory"
+    } else {
+        return Ok(());
+    };
+    Err(format!(
+        "--record-embeddings {}: {why}; record into a directory of its own",
+        safe_path(records)
+    ))
+}
+
+/// An embedder setup error, escaped. Built from each record error's fields, every path and
+/// message escaped (and cut, D46 g) on its own, so a long path never cuts the profile ids or
+/// the problem that follow it (B6 names both ids).
 pub(crate) fn embed_error(e: &EmbedError) -> String {
-    match e {
-        EmbedError::Record(RecordError::ProfileMismatch {
+    let EmbedError::Record(record) = e else {
+        return safe_chain(e);
+    };
+    let s = |text: &str| display_safe(text);
+    match record {
+        RecordError::Directory { dir, problem } => {
+            format!(
+                "embeddings directory {}: {}",
+                s(dir),
+                s(&problem.to_string())
+            )
+        }
+        RecordError::UnsupportedProfile(id) => format!(
+            "embedding profile {} cannot be recorded (unsupported dimension or batch limit)",
+            s(id)
+        ),
+        RecordError::Missing { key, text_bytes } => format!(
+            "no recorded embedding with key {} (for a text of {text_bytes} bytes)",
+            s(key)
+        ),
+        RecordError::ProfileMismatch {
             file,
             expected,
             found,
-        }) => format!(
+        } => format!(
             "{} is of embedding profile {}, this embedder's is {}",
-            display_safe(file),
-            display_safe(found),
-            display_safe(expected)
+            s(file),
+            s(found),
+            s(expected)
         ),
-        EmbedError::Record(RecordError::Directory { dir, problem }) => format!(
-            "embeddings directory {}: {}",
-            display_safe(dir),
-            safe_chain(problem)
+        RecordError::File { file, problem } => format!("{}: {}", s(file), s(&problem.to_string())),
+        RecordError::Invalid { file, problem } => {
+            format!("{} is invalid: {}", s(file), s(&problem.to_string()))
+        }
+        RecordError::BatchTooLarge { got, max } => {
+            format!("batch of {got} texts exceeds the profile's max_batch {max}")
+        }
+        RecordError::Oversize { file, size, max } => format!(
+            "record {} would be {size} bytes, over the cap of {max}",
+            s(file)
         ),
-        EmbedError::Record(
-            RecordError::File { file, .. }
-            | RecordError::Invalid { file, .. }
-            | RecordError::Write { file, .. },
-        ) => {
-            // The problem without the file: `Display` puts the file first.
-            let whole = e.to_string();
-            let quoted = format!("{file:?}");
-            let rest = whole.strip_prefix(&quoted).unwrap_or(&whole);
-            format!("{}{}", display_safe(file), display_safe(rest))
+        RecordError::UnsupportedFileSystem { dir } => format!(
+            "embeddings directory {}: the file system cannot publish without replacing (no \
+             RENAME_NOREPLACE); record on a local file system",
+            s(dir)
+        ),
+        RecordError::UnboundRecords { dir } => format!(
+            "embeddings directory {} holds records but no {PROFILE_MARKER:?} marker; record \
+             into an empty directory",
+            s(dir)
+        ),
+        RecordError::Write { file, message } => {
+            format!("cannot write {}: {}", s(file), s(message))
         }
         _ => safe_chain(e),
     }
@@ -129,7 +189,7 @@ pub(crate) fn gemma_dir(
         Some(value) if value.is_empty() => {
             return Err(format!(
                 "{GEMMA_DIR_ENV} is set but empty: point it at the EmbeddingGemma weights, or \
-                 unset it to use {DEFAULT_GEMMA_DIR}; nothing was sent"
+                 unset it to use {DEFAULT_GEMMA_DIR}"
             ));
         }
         Some(value) => PathBuf::from(value),
@@ -168,7 +228,7 @@ mod real {
                 "--embedder gemma: the EmbeddingGemma weights in {shown} cannot be used: {}; \
                  fetch them with scripts/fetch-model.sh or point {GEMMA_DIR_ENV} at them (default \
                  {DEFAULT_GEMMA_DIR} in the working directory); a replayed build can use \
-                 --embedder recorded instead; nothing was sent",
+                 --embedder recorded instead",
                 safe_chain(&e)
             )
         })?;
@@ -220,6 +280,33 @@ mod real {
                 )
             })
     }
+
+    #[cfg(test)]
+    mod tests {
+        #![allow(clippy::unwrap_used)]
+
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use super::*;
+
+        /// Tests m3: a missing records directory is created with its missing parents, each
+        /// `0700`; an existing entry (here a file) is left as it is for the recorder to refuse.
+        #[test]
+        fn the_records_directory_is_created_private() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("a/b/records");
+            create_records_dir(&dir).unwrap();
+            for d in [tmp.path().join("a"), tmp.path().join("a/b"), dir.clone()] {
+                let mode = std::fs::metadata(&d).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "{}", d.display());
+            }
+            create_records_dir(&dir).unwrap();
+            let file = tmp.path().join("file");
+            std::fs::write(&file, b"x").unwrap();
+            create_records_dir(&file).unwrap();
+            assert!(file.is_file());
+        }
+    }
 }
 
 /// A binary without the real embedder (D63 h).
@@ -243,7 +330,7 @@ mod real {
         };
         Err(format!(
             "--embedder gemma: this arc has no real embedder: {why}; every live build needs it. \
-             A replayed build can use --embedder recorded; nothing was sent"
+             A replayed build can use --embedder recorded"
         ))
     }
 }
@@ -283,9 +370,11 @@ mod tests {
     fn the_weight_directory_rules() {
         let e = gemma_dir(&|k| (k == GEMMA_DIR_ENV).then(String::new)).unwrap_err();
         assert!(e.contains("ARC_GEMMA_DIR is set but empty"), "{e}");
-        let e = err(setup(&args(EmbedderSource::Gemma, None), &|k| {
-            (k == GEMMA_DIR_ENV).then(String::new)
-        }));
+        let e = err(setup(
+            &args(EmbedderSource::Gemma, None),
+            Path::new("s"),
+            &|k| (k == GEMMA_DIR_ENV).then(String::new),
+        ));
         assert!(e.contains("ARC_GEMMA_DIR is set but empty"), "{e}");
         let cwd = std::env::current_dir().unwrap();
         let (dir, shown) = gemma_dir(&|_| None).unwrap();
@@ -308,11 +397,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let e = err(setup(
             &args(EmbedderSource::Recorded, Some(dir.path())),
+            Path::new("s"),
             &|_| None,
         ));
         assert!(e.contains("embeddings") && e.contains("missing"), "{e}");
         std::fs::create_dir(dir.path().join(EMBEDDINGS_DIR)).unwrap();
-        let selected = setup(&args(EmbedderSource::Recorded, Some(dir.path())), &|_| None).unwrap();
+        let selected = setup(
+            &args(EmbedderSource::Recorded, Some(dir.path())),
+            Path::new("s"),
+            &|_| None,
+        )
+        .unwrap();
         let id = EmbeddingProfile::pinned_gemma(768).unwrap().id();
         assert!(selected.line.contains(id.short()), "{}", selected.line);
         assert!(
@@ -330,7 +425,132 @@ mod tests {
     )))]
     #[test]
     fn b7_without_gemma_the_real_embedder_is_refused() {
-        let e = err(setup(&args(EmbedderSource::Gemma, None), &|_| None));
+        let e = err(setup(
+            &args(EmbedderSource::Gemma, None),
+            Path::new("s"),
+            &|_| None,
+        ));
         assert!(e.contains("`gemma` feature"), "{e}");
+    }
+
+    /// Codex r1 M2: a recording directory equal to or inside the weight directory, or inside
+    /// the store, is refused (symlinks of existing parts resolved); a sibling is accepted.
+    #[test]
+    fn the_records_directory_is_kept_apart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (w, s) = (tmp.path().join("weights"), tmp.path().join("store"));
+        std::fs::create_dir(&w).unwrap();
+        let link = tmp.path().join("link-to-weights");
+        std::os::unix::fs::symlink(&w, &link).unwrap();
+        for (records, why) in [
+            (w.clone(), "inside the weight directory"),
+            (w.join("rec"), "inside the weight directory"),
+            (link.join("rec"), "inside the weight directory"),
+            (s.clone(), "inside the store directory"),
+            (s.join("a/rec"), "inside the store directory"),
+        ] {
+            let e = check_records_location(&records, &w, &s).unwrap_err();
+            assert!(e.contains(why), "{}: {e}", records.display());
+        }
+        check_records_location(&tmp.path().join("rec"), &w, &s).unwrap();
+        // The weights `w2` share a name prefix, not a directory.
+        check_records_location(&tmp.path().join("weights2"), &w, &s).unwrap();
+    }
+
+    /// Rust r1 minor, tests m1: each record error is printed from its own fields, every path
+    /// escaped on its own: a long path does not cut what follows it, and nothing is garbled.
+    #[test]
+    fn each_record_error_is_printed_from_its_fields() {
+        let long = format!("/{}/x\u{1b}", "d".repeat(300));
+        let id = |c: char| c.to_string().repeat(64);
+        let cases: Vec<(RecordError, &str)> = vec![
+            (
+                RecordError::Directory {
+                    dir: long.clone(),
+                    problem: arc_embed::DirProblem::Symlink,
+                },
+                ": is a symlink",
+            ),
+            (
+                RecordError::UnsupportedProfile(id('a')),
+                "cannot be recorded (unsupported dimension or batch limit)",
+            ),
+            (
+                RecordError::Missing {
+                    key: id('b'),
+                    text_bytes: 7,
+                },
+                "(for a text of 7 bytes)",
+            ),
+            (
+                RecordError::ProfileMismatch {
+                    file: long.clone(),
+                    expected: id('c'),
+                    found: id('d'),
+                },
+                "",
+            ),
+            (
+                RecordError::File {
+                    file: long.clone(),
+                    problem: arc_embed::ModelFileProblem::Symlink,
+                },
+                ": is a symlink",
+            ),
+            (
+                RecordError::Invalid {
+                    file: long.clone(),
+                    problem: arc_embed::RecordProblem::Hex,
+                },
+                " is invalid: vector is not hex",
+            ),
+            (
+                RecordError::BatchTooLarge { got: 9, max: 8 },
+                "exceeds the profile's max_batch 8",
+            ),
+            (
+                RecordError::Oversize {
+                    file: long.clone(),
+                    size: 9000,
+                    max: 8192,
+                },
+                " would be 9000 bytes, over the cap of 8192",
+            ),
+            (
+                RecordError::UnsupportedFileSystem { dir: long.clone() },
+                "record on a local file system",
+            ),
+            (
+                RecordError::UnboundRecords { dir: long.clone() },
+                "record into an empty directory",
+            ),
+            (
+                RecordError::Write {
+                    file: long.clone(),
+                    message: "disk \u{7} full".to_owned(),
+                },
+                ": disk \\u{7} full",
+            ),
+        ];
+        for (record, tail) in cases {
+            let text = embed_error(&EmbedError::Record(record.clone()));
+            assert!(text.ends_with(tail), "{record:?}: {text}");
+            assert!(!text.chars().any(char::is_control), "{text}");
+            assert!(!text.contains("\"{"), "no Debug quoting: {text}");
+            if let RecordError::ProfileMismatch { .. } = record {
+                assert!(
+                    text.ends_with(&format!("{}, this embedder's is {}", id('d'), id('c'))),
+                    "{text}"
+                );
+            }
+            if let RecordError::Write { .. } = record {
+                assert!(text.starts_with("cannot write /"), "{text}");
+            }
+        }
+        // Not a record error: the error and its causes.
+        assert_eq!(
+            embed_error(&EmbedError::InvalidDimension(3)),
+            "invalid embedding dimension 3"
+        );
     }
 }

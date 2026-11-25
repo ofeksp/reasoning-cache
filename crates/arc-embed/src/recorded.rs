@@ -57,6 +57,11 @@ pub const RECORD_MAX_BYTES: u64 = 8192;
 /// hex digits) and a newline.
 pub const PROFILE_MARKER: &str = "embedding-profile";
 
+/// Most entries (`.` and `..` not counted) a recorder looks at in a directory without a profile
+/// marker, when checking that it holds no records before binding it (D63 f): a larger one is
+/// refused with [`DirProblem::TooManyEntries`], so a huge directory cannot stall setup.
+pub const MAX_UNBOUND_SCAN_ENTRIES: usize = 4096;
+
 /// Largest profile marker read (it is 65 bytes).
 const MARKER_MAX_BYTES: u64 = 128;
 
@@ -110,6 +115,32 @@ pub enum DirProblem {
     /// a directory, ...).
     #[error("cannot open: {0}")]
     Io(String),
+    /// A recorder's directory is owned by another user (recording only, D63 f).
+    #[error("is owned by another user (uid {owner}); record into a directory you own")]
+    NotOwned {
+        /// The owner's uid.
+        owner: u32,
+    },
+    /// A recorder's directory is writable by its group or by others, so another user could
+    /// plant or swap records (recording only, D63 f).
+    #[error(
+        "is writable by group or others (mode {mode:o}); record into a directory only you can \
+         write (chmod go-w)"
+    )]
+    SharedWritable {
+        /// The permission bits.
+        mode: u32,
+    },
+    /// A recorder's markerless directory has more than [`MAX_UNBOUND_SCAN_ENTRIES`] entries:
+    /// it is not checked for unbound records further (D63 f bound).
+    #[error("has more than {max} entries; record into an empty directory")]
+    TooManyEntries {
+        /// The limit.
+        max: usize,
+    },
+    /// The path ends in `..`, which would resolve through a final symlink.
+    #[error("ends in `..`; name the directory itself")]
+    ParentComponent,
 }
 
 /// What is wrong with the contents of a record or marker file. Never quotes the file's contents.
@@ -320,6 +351,16 @@ impl Records {
             dir: dir.display().to_string(),
             problem,
         })?;
+        if bind {
+            // Recording only: nobody else may write a directory whose records are trusted and
+            // published (Codex r1 B1); checked on the handle opened above.
+            handle
+                .check_private()
+                .map_err(|problem| RecordError::Directory {
+                    dir: dir.display().to_string(),
+                    problem,
+                })?;
+        }
         let records = Self {
             shown: dir,
             handle,
@@ -332,10 +373,10 @@ impl Records {
             // unknown profile (a replayer may still read them, checking each record).
             if records
                 .handle
-                .has_records()
-                .map_err(|e| RecordError::Directory {
+                .has_records(MAX_UNBOUND_SCAN_ENTRIES)
+                .map_err(|problem| RecordError::Directory {
                     dir: records.shown.display().to_string(),
-                    problem: DirProblem::Io(e.to_string()),
+                    problem,
                 })?
             {
                 return Err(RecordError::UnboundRecords {

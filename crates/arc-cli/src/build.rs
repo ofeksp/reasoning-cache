@@ -138,7 +138,7 @@ fn check_path_text(path: &Path, what: &str) -> Result<(), String> {
 /// `absolute` canonicalized: the path itself if it exists, else its nearest existing ancestor
 /// canonicalized and joined with the rest (the store directory is created later; the path has
 /// no `..`, see [`check_store_path`]).
-fn canonical_prefix(absolute: &Path) -> PathBuf {
+pub(crate) fn canonical_prefix(absolute: &Path) -> PathBuf {
     let mut existing = absolute;
     let mut rest = Vec::new();
     loop {
@@ -480,10 +480,8 @@ pub(crate) fn run_with_key(
     // D63 g: the embedder before the container probe, the client, the toolchain and the key,
     // so missing or tampered weights stop the run with nothing sent or created. The model load
     // is not interruptible; a signal during it is honoured as soon as it returns.
-    let Selected {
-        embedder,
-        line: embedder_line,
-    } = embedder(args, lookup)?;
+    let selected = embedder(args, &store_dir, lookup);
+    // A signal during the load wins over the load's own failure (Codex r1 M1).
     if let Some(name) = poll() {
         return Err(RunError {
             message: format!(
@@ -492,6 +490,10 @@ pub(crate) fn run_with_key(
             code: INTERRUPTED,
         });
     }
+    let Selected {
+        embedder,
+        line: embedder_line,
+    } = selected.map_err(|e| format!("{e}; nothing was sent"))?;
     note(&embedder_line);
     let live = match args.replay {
         Some(_) => None,

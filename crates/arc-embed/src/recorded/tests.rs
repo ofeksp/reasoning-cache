@@ -81,6 +81,12 @@ fn records_dir() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("embeddings");
     std::fs::create_dir(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        // Private whatever the umask: a recorder refuses a shared-writable directory.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     (tmp, dir)
 }
 
@@ -1303,4 +1309,115 @@ fn unopenable_dir_is_io() {
             }
         ));
     }
+}
+
+/// The directory problem of a recorder over `dir`, or `None` if it opened.
+fn recorder_dir_problem(dir: &Path) -> Option<DirProblem> {
+    match RecordingEmbedder::with_profile(Scripted::new(768), &profile(768), dir) {
+        Ok(_) => None,
+        Err(EmbedError::Record(RecordError::Directory { problem, .. })) => Some(problem),
+        Err(other) => panic!("{other:?}"),
+    }
+}
+
+/// Codex r1 B1: a recorder refuses a records directory writable by its group or by others
+/// (checked on the opened handle), before writing anything; replaying it stays allowed.
+#[cfg(unix)]
+#[test]
+fn live_recording_refuses_shared_writable_records() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_tmp, dir) = records_dir();
+    for mode in [0o770, 0o702, 0o777, 0o720] {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(
+            recorder_dir_problem(&dir),
+            Some(DirProblem::SharedWritable { mode }),
+            "{mode:o}"
+        );
+        assert!(
+            !dir.join(PROFILE_MARKER).exists(),
+            "{mode:o}: nothing written"
+        );
+        assert!(
+            RecordedEmbedder::open(&dir, &profile(768)).is_ok(),
+            "{mode:o}"
+        );
+    }
+    for mode in [0o700, 0o755, 0o750] {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(recorder_dir_problem(&dir), None, "{mode:o}");
+    }
+    let e = DirProblem::SharedWritable { mode: 0o770 }.to_string();
+    assert!(e.contains("mode 770") && e.contains("chmod go-w"), "{e}");
+}
+
+/// Codex r1 B2: `link/` and `link/.` (a symlink to a directory with a trailing separator or
+/// `.`) are refused like `link`, by the recorder and the replayer, and the target gets
+/// nothing; a path ending in `..` is refused.
+#[cfg(unix)]
+#[test]
+fn a_symlink_with_a_trailing_separator_is_still_a_symlink() {
+    let (tmp, target) = records_dir();
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let base = link.to_str().unwrap().to_owned();
+    for spelling in [
+        base.clone(),
+        format!("{base}/"),
+        format!("{base}/."),
+        format!("{base}//./"),
+    ] {
+        let path = Path::new(&spelling);
+        assert_eq!(
+            recorder_dir_problem(path),
+            Some(DirProblem::Symlink),
+            "{spelling}"
+        );
+        match RecordedEmbedder::open(path, &profile(768))
+            .map(|_| ())
+            .unwrap_err()
+        {
+            EmbedError::Record(RecordError::Directory { problem, .. }) => {
+                assert_eq!(problem, DirProblem::Symlink, "{spelling}");
+            }
+            other => panic!("{spelling}: {other:?}"),
+        }
+    }
+    assert_eq!(
+        std::fs::read_dir(&target).unwrap().count(),
+        0,
+        "the target is untouched"
+    );
+    let up = format!("{}/..", target.join("sub").display());
+    std::fs::create_dir(target.join("sub")).unwrap();
+    assert_eq!(
+        recorder_dir_problem(Path::new(&up)),
+        Some(DirProblem::ParentComponent)
+    );
+    // A plain directory with a trailing separator still opens.
+    let plain = format!("{}/", target.display());
+    std::fs::remove_dir(target.join("sub")).unwrap();
+    assert_eq!(recorder_dir_problem(Path::new(&plain)), None);
+    assert!(target.join(PROFILE_MARKER).is_file());
+}
+
+/// Codex r1 M3: binding a markerless directory scans at most `MAX_UNBOUND_SCAN_ENTRIES`
+/// entries: at the limit (none a record) it binds, one more is refused, typed.
+#[test]
+fn the_unbound_scan_is_bounded() {
+    let (_tmp, dir) = records_dir();
+    for i in 0..MAX_UNBOUND_SCAN_ENTRIES {
+        std::fs::write(dir.join(format!("other-{i}")), b"").unwrap();
+    }
+    std::fs::write(dir.join("extra"), b"").unwrap();
+    assert_eq!(
+        recorder_dir_problem(&dir),
+        Some(DirProblem::TooManyEntries {
+            max: MAX_UNBOUND_SCAN_ENTRIES
+        })
+    );
+    assert!(!dir.join(PROFILE_MARKER).exists());
+    std::fs::remove_file(dir.join("extra")).unwrap();
+    assert_eq!(recorder_dir_problem(&dir), None, "at the limit");
+    assert_eq!(MAX_UNBOUND_SCAN_ENTRIES, 4096);
 }

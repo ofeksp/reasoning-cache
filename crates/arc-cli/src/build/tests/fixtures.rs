@@ -2,7 +2,7 @@
 //! which `e2e_build_cli` replays through the binary. The ignored generator below writes the LLM
 //! fixtures through the recorder; the writer is tested on a tiny synthetic set (no guest build).
 //! Their `embeddings/` records (D63 e) are written by `arc build --embedder gemma
-//! --record-embeddings` with the real weights (`e2e_build_cli`'s ignored
+//! --record-embeddings` with the real weights (`tests/regenerate_embeddings.rs`'s ignored
 //! `b9_regenerate_with_real_weights`, which says how).
 
 use std::num::NonZeroU32;
