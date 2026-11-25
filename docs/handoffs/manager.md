@@ -90,6 +90,24 @@ Plan: `docs/slices/quality/README.md`; triage: `docs/reviews/quality-2026-11-tri
   running), then IS1–IS4 + `serve()`. Cleanup/tooling slice still due (Follow-ups well over six rows;
   includes the `clean-targets` gap and the crate assessment the user agreed to: tracing, proptest,
   schemars, sysinfo, insta). clap replaces lexopt in the IS1–IS4 + `serve()` slice (PLAN Follow-ups).
+- **Checkpoint 2026-11-25 (late), do these next, in order:**
+  1. **Code-tour artifact lead** (docs only, no D-number) was spawned by the previous manager session
+     for the user: `docs/overview/code-tour.html`, a visual tour (crate map, `arc build` flow, key
+     choices, testing, live-gate walkthrough, "where to find things"), companion to the architecture
+     review. If its PR is open: check that a reviewer-spec pass happened, merge it (`gate docs`) and
+     give the user the artifact URL. If no PR/branch exists, the lead died with the old session:
+     respawn it from this description.
+  2. **Q6 spike slice:** spawn its lead (next D from `scripts/next-decision`). It builds a test like
+     `e2e_live_lite` on Opus (S, B phases 1–4, J once on the seed problem), records replies as replay
+     fixtures, and computes the **exact cost** from live-lite's token counts and Opus pricing. Ask
+     the user with that figure before running; the run is the user's go, not `scripts/live-lite`.
+     Also have it report whether B's prompt cache is ever read (live-lite: `cache_write` ~8.1k
+     tokens, `cache_read=0`), and check N=4,096 on Opus (D61 d).
+  3. **Cleanup/tooling slice** (may run beside Q6 if crates don't overlap): Follow-ups rows,
+     `clean-targets` gap, crate assessment.
+- **M5/04b done:** #165 merged (D64). First agent run of `scripts/live-lite` PASS ($0.001993; month
+  $9.998 of $10 left; key not in output). The manager may run it without asking after prompt or
+  schema changes. Proposals #168 (review roadmap) and #170 (ReTrace lessons) accepted (#169, #171).
 - **Process:** `CLAUDE.md` now forbids kill by name/pattern (#162) after an implementer's `pkill` killed
   a merge gate twice. Disk: free space hovers near the gate's 30 GB floor; delete finished worktrees'
   `target/` dirs.
@@ -228,7 +246,6 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
 - **Active lead assignments** for `scripts/watch-leads` (label=pr:<n>|branch:<b>@<start epoch>):
   add one line per lead when spawning it, remove it at merge. Keep them in this
   paragraph (no blank line before them): `scripts/manager-status` reads them from here.
-  - m5-04b=pr:165@1795590433 (lead M5/04b, agent-run live-lite wrapper, scripts/docs, D64)
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user
