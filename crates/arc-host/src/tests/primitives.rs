@@ -604,7 +604,7 @@ fn primitives_no_llm_or_network_dependency() {
     };
     let direct: Vec<&String> = deps.keys().filter(|d| !optional(d)).collect();
     assert!(direct.iter().any(|d| *d == "wasmtime"), "positive control");
-    assert!(optional("arc-llm") && optional("tokio"));
+    assert!(optional("arc-llm") && optional("tokio") && optional("tracing"));
     let features = manifest["features"].as_table().unwrap();
     assert!(
         !features.contains_key("default"),
@@ -612,7 +612,12 @@ fn primitives_no_llm_or_network_dependency() {
     );
     assert_eq!(
         features["llm"],
-        toml::Value::Array(vec!["dep:arc-llm".into(), "dep:tokio".into()])
+        // `tracing` (D66): the adapter carries the caller's span into its model-call task.
+        toml::Value::Array(vec![
+            "dep:arc-llm".into(),
+            "dep:tokio".into(),
+            "dep:tracing".into()
+        ])
     );
     // The paid fake (`arc-llm/test-support`) is for tests only: the normal dependency and the
     // crate's own features never turn it on (only the dev-dependency does).

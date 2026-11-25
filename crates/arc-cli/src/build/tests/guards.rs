@@ -693,10 +693,7 @@ fn a_store_with_leftover_components_names_the_remedy() {
         spent: MicroUsd::ZERO,
         reserved: MicroUsd::ZERO,
         usage: arc_build::PipelineUsage::default(),
-        summary: Box::new(BuildSummary::empty(
-            arc_build::StopRule::default(),
-            Duration::ZERO,
-        )),
+        summary: Box::new(BuildSummary::for_tests()),
     };
     let text = failure_text(&failure);
     assert!(text.contains("2 component file(s)"), "{text}");

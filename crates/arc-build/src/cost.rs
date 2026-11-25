@@ -43,6 +43,8 @@ struct Spend {
     usage: PipelineUsage,
     closed: Option<CapExceeded>,
     deadline: Option<(Instant, Duration)>,
+    /// A model call (B, J, T or primitive) was reserved, so sent (D66 A4).
+    reached: bool,
 }
 
 /// One pipeline cap of [`PipelineCaps`] (D52 e).
@@ -231,6 +233,17 @@ impl BuildBudget {
         }
     }
 
+    /// Tests only: as if a model call had been reserved.
+    #[cfg(test)]
+    pub(crate) fn mark_reached(&self) {
+        self.lock().reached = true;
+    }
+
+    /// Whether any model call (B, J, T or a primitive's) was reserved, and so sent (D66 A4).
+    pub(crate) fn reached_a_call(&self) -> bool {
+        self.lock().reached
+    }
+
     /// The pipeline counters so far (D52 e; `elapsed` is zero).
     pub fn usage(&self) -> PipelineUsage {
         self.lock().usage
@@ -380,6 +393,7 @@ impl BuildBudget {
             });
         }
         spend.reserved = spend.reserved.saturating_add(estimate);
+        spend.reached = true;
         if let Some((role, sent)) = call {
             *self.calls(&mut spend.usage, role).1 += 1;
             spend.usage.prompt_bytes = spend.usage.prompt_bytes.saturating_add(sent);

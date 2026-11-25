@@ -40,6 +40,11 @@ impl Captured {
 
 /// Runs `call` under a scoped subscriber at `trace` that writes to the returned capture.
 async fn traced<T>(call: impl Future<Output = T>) -> (T, Captured) {
+    // With a single registered dispatcher, tracing computes a callsite's interest from the
+    // registering thread's default (often none, in another test) and caches it; a second,
+    // never-default dispatcher kept alive makes it ask every live one (tests in one process).
+    static SECOND: OnceLock<tracing::Dispatch> = OnceLock::new();
+    SECOND.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::Registry::default()));
     let out = Captured::default();
     let writer = out.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -170,4 +175,107 @@ async fn a_free_call_has_its_span_and_zero_cost() {
     );
     // The reply's text ("4") is never a field.
     assert!(!out.text().contains("text"), "{}", out.text());
+}
+
+/// A9 (reviewer-tests M2): a live client's span never carries its key: not through a request
+/// that names another model (`(override)`), nor through a configured model holding the key.
+#[tokio::test]
+async fn the_span_model_field_never_carries_the_key() {
+    let (_d, path) = ledger();
+    let server = server_answering(ResponseTemplate::new(200).set_body_json(ok_body(OPUS))).await;
+    let (client, _) = live(&server.uri(), roomy(&path));
+    let mut r = req(Role::Builder);
+    r.model = format!("model-{SENTINEL}-x");
+    let (_resp, out) = traced(client.complete(Role::Builder, r)).await;
+    has(&out.close_line(), &["model=(override)"]);
+    assert_no_key(&out.text(), "trace");
+
+    let (_d, path) = ledger();
+    let model = format!("model-{SENTINEL}-x");
+    let roles = RoleConfigs::resolve(|k| (k == "ARC_MODEL_BUILDER").then(|| model.clone()));
+    let t = http(&server.uri(), Duration::from_secs(10));
+    let client = LlmClient::live(roles.unwrap(), t, roomy(&path), None).unwrap();
+    let r = (client.roles().get(Role::Builder)).request(vec![], vec![Message::user("hi")]);
+    let (_resp, out) = traced(client.complete(Role::Builder, r.unwrap())).await;
+    has(&out.close_line(), &["model=(invalid)"]);
+    assert_no_key(&out.text(), "trace");
+}
+
+/// A9 (Codex 1, security m1, spec m1): the span shows only a checked model id: a request
+/// naming another model is `(override)`, a configured model with a control character
+/// `(invalid)`; neither text reaches the output.
+#[tokio::test]
+async fn only_a_checked_model_id_reaches_the_span() {
+    let fake = Arc::new(FakeTransport::new());
+    fake.push_raw(ok_body(HAIKU).to_string());
+    let client = LlmClient::fake(RoleConfigs::defaults(), fake);
+    let mut r = req(Role::Target);
+    r.model = "PRIVATE-MODEL-SENTINEL".to_owned();
+    let (_resp, out) = traced(client.complete(Role::Target, r)).await;
+    has(&out.close_line(), &["model=(override)"]);
+    assert!(!out.text().contains("PRIVATE-MODEL-SENTINEL"));
+
+    let evil = "m\u{1b}[31mEVIL\u{2028}x";
+    let roles = RoleConfigs::resolve(|k| (k == "ARC_MODEL_TARGET").then(|| evil.to_owned()));
+    let fake = Arc::new(FakeTransport::new());
+    fake.push_raw(ok_body(HAIKU).to_string());
+    let client = LlmClient::fake(roles.unwrap(), fake);
+    let r = (client.roles().get(Role::Target)).request(vec![], vec![Message::user("hi")]);
+    let (_resp, out) = traced(client.complete(Role::Target, r.unwrap())).await;
+    has(&out.close_line(), &["model=(invalid)"]);
+    assert!(!out.text().contains('\u{1b}') && !out.text().contains("EVIL"));
+}
+
+/// A3 (Codex 2): a call settled above its estimate (`EstimateExceeded`) traces the reply's
+/// tokens and its settled charge, as the call log records them.
+#[tokio::test]
+async fn a_call_settled_above_its_estimate_traces_its_tokens_and_charge() {
+    let (_d, path) = ledger();
+    let fake = Arc::new(FakeTransport::paid_for_test());
+    let body = response(
+        HAIKU,
+        "end_turn",
+        &json!({"input_tokens": 10, "output_tokens": 5_000_000}),
+    );
+    fake.push_raw(body.to_string());
+    let client = LlmClient::guarded(RoleConfigs::defaults(), fake, roomy(&path)).with_call_log();
+    let (resp, out) = traced(client.complete(Role::Target, req(Role::Target))).await;
+    assert!(
+        matches!(
+            resp,
+            Err(LlmError::Budget(BudgetError::EstimateExceeded { .. }))
+        ),
+        "{resp:?}"
+    );
+    let charged = cost(&body).total();
+    assert_eq!(client.call_log()[0].cost, Some(charged));
+    has(
+        &out.close_line(),
+        &[
+            "outcome=\"budget\"",
+            "input_tokens=10",
+            "output_tokens=5000000",
+            &format!("cost_micro_usd={}", charged.0),
+        ],
+    );
+}
+
+/// A3 (Codex 4, rust m4): a call whose future is dropped closes its span `cancelled`, with its
+/// elapsed time and retries.
+#[tokio::test]
+async fn a_dropped_call_closes_its_span_cancelled() {
+    let fake = Arc::new(FakeTransport::new().with_delay(Duration::from_secs(600)));
+    fake.push_raw(ok_body(HAIKU).to_string());
+    let client = LlmClient::fake(RoleConfigs::defaults(), Arc::clone(&fake));
+    let call = tokio::time::timeout(
+        Duration::from_millis(50),
+        client.complete(Role::Target, req(Role::Target)),
+    );
+    let (timed_out, out) = traced(call).await;
+    assert!(timed_out.is_err(), "the call should still be pending");
+    assert_eq!(fake.calls(), 1);
+    has(
+        &out.close_line(),
+        &["outcome=\"cancelled\"", "retries=0", "ms="],
+    );
 }

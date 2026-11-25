@@ -3,11 +3,11 @@
 //! (`arc_*`) at the chosen level to stderr, without ANSI colour, with each span's busy and idle
 //! time on its close line (`FmtSpan::CLOSE`, the per-phase timings); dependencies' events
 //! (hyper, reqwest, h2, wasmtime, cranelift) are never shown. Without the flag or the variable
-//! nothing is installed and nothing is printed.
+//! nothing is installed and nothing is printed. The subscriber is scoped to one `arc build`
+//! invocation (the calling thread and every thread of its runtime), never process-global.
 
-use tracing::Level;
-use tracing::Subscriber;
-use tracing_subscriber::filter::Targets;
+use tracing::{Dispatch, Level, Subscriber};
+use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::layer::SubscriberExt as _;
@@ -59,25 +59,56 @@ pub(crate) fn level(
     }
 }
 
-/// The subscriber at `level`, writing to `writer`: the `arc_*` crates only, no ANSI, span close
-/// lines with their busy and idle time.
+/// The subscriber at `level`, writing to `writer`: targets whose crate (the part before the
+/// first `::`) is exactly one of ours, at `level` or above, no ANSI, span close lines with
+/// their busy and idle time. The `fmt` layer prints field values as they are: every field must
+/// be a fixed name, a count or a checked id (D66 A9).
 pub(crate) fn subscriber<W>(level: Level, writer: W) -> impl Subscriber + Send + Sync
 where
     W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
 {
-    let targets = Targets::new().with_targets(OURS.map(|t| (t, level)));
+    let ours = filter_fn(move |meta| {
+        let krate = meta.target().split("::").next().unwrap_or_default();
+        *meta.level() <= level && OURS.contains(&krate)
+    });
     let layer = tracing_subscriber::fmt::layer()
         .with_writer(writer)
         .with_ansi(false)
         .with_span_events(FmtSpan::CLOSE)
-        .with_filter(targets);
+        .with_filter(ours);
     Registry::default().with(layer)
 }
 
-/// Installs the stderr subscriber at `level` for the rest of the process. A subscriber already
-/// installed (a test process) is kept.
-pub(crate) fn install(level: Level) {
-    let _ = tracing::subscriber::set_global_default(subscriber(level, std::io::stderr));
+/// The stderr subscriber at `level`, if one.
+pub(crate) fn dispatch(level: Option<Level>) -> Option<Dispatch> {
+    level.map(|level| Dispatch::new(subscriber(level, std::io::stderr)))
+}
+
+/// A multi-thread runtime whose threads (workers and the blocking pool) trace to `dispatch`
+/// for their whole life; without one, they trace nowhere.
+pub(crate) fn runtime(dispatch: Option<Dispatch>) -> std::io::Result<tokio::runtime::Runtime> {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all();
+    if let Some(dispatch) = dispatch {
+        // The thread's default until it exits with the runtime; nothing else sets one there.
+        builder
+            .on_thread_start(move || std::mem::forget(tracing::dispatcher::set_default(&dispatch)));
+    }
+    builder.build()
+}
+
+/// Runs `f` on this thread with `dispatch` as its default, if one.
+pub(crate) fn scoped<T>(dispatch: Option<&Dispatch>, f: impl FnOnce() -> T) -> T {
+    match dispatch {
+        Some(dispatch) => tracing::dispatcher::with_default(dispatch, || {
+            // With one registered dispatcher, tracing asks the current thread's default for a
+            // callsite's interest: ask again under this one (a second invocation in one
+            // process would otherwise keep the first one's, or none's, D66).
+            tracing::callsite::rebuild_interest_cache();
+            f()
+        }),
+        None => f(),
+    }
 }
 
 #[cfg(test)]
@@ -159,6 +190,9 @@ mod tests {
                 tracing::error!(target: "h2", "H2-ERROR");
                 tracing::error!(target: "cranelift_codegen", "CRANELIFT-ERROR");
                 tracing::error!(target: "arcane", "OTHER-ERROR");
+                // Exact crate names, not prefixes (security n1).
+                tracing::error!(target: "arc_llm_evil", "PREFIX-ERROR");
+                tracing::error!(target: "arc_buildx::y", "PREFIX-MODULE-ERROR");
             });
             let dep = tracing::error_span!(target: "hyper", "dep_span");
             dep.in_scope(|| {});
@@ -172,6 +206,8 @@ mod tests {
             "H2-ERROR",
             "CRANELIFT-ERROR",
             "OTHER-ERROR",
+            "PREFIX-ERROR",
+            "PREFIX-MODULE-ERROR",
             "dep_span",
         ] {
             assert!(!text.contains(theirs), "{theirs}: {text}");
@@ -196,5 +232,53 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("HYPER-ERROR"), "{text}");
+    }
+
+    /// Codex 8: each invocation traces at its own level, on the calling thread, the runtime's
+    /// workers and its blocking pool, and nothing stays installed for the next one.
+    #[test]
+    fn each_invocation_traces_at_its_own_level_only() {
+        let run = |level: Option<Level>| {
+            let out = Captured::default();
+            let writer = out.clone();
+            let dispatch = level.map(|l| Dispatch::new(subscriber(l, move || writer.clone())));
+            let rt = runtime(dispatch.clone()).unwrap();
+            scoped(dispatch.as_ref(), || {
+                rt.block_on(async {
+                    tracing::info!(target: "arc_build", "MAIN-INFO");
+                    tracing::warn!(target: "arc_build", "MAIN-WARN");
+                    let worker = tokio::spawn(async {
+                        tracing::info!(target: "arc_build", "WORKER-INFO");
+                    });
+                    worker.await.unwrap();
+                    let blocking = tokio::task::spawn_blocking(|| {
+                        tracing::warn!(target: "arc_build", "BLOCKING-WARN");
+                    });
+                    blocking.await.unwrap();
+                });
+            });
+            drop(rt);
+            out
+        };
+        let text = |c: &Captured| String::from_utf8(c.0.lock().unwrap().clone()).unwrap();
+        let first = run(Some(Level::INFO));
+        let shown = text(&first);
+        for e in ["MAIN-INFO", "MAIN-WARN", "WORKER-INFO", "BLOCKING-WARN"] {
+            assert!(shown.contains(e), "{e}: {shown}");
+        }
+        let unset = run(None);
+        assert!(unset.0.lock().unwrap().is_empty());
+        let warn = run(Some(Level::WARN));
+        let shown = text(&warn);
+        assert!(
+            shown.contains("MAIN-WARN") && shown.contains("BLOCKING-WARN"),
+            "{shown}"
+        );
+        assert!(!shown.contains("INFO"), "{shown}");
+        assert_eq!(
+            text(&first).matches("MAIN-INFO").count(),
+            1,
+            "the first stayed"
+        );
     }
 }

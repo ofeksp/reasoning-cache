@@ -1319,7 +1319,14 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, HostFault> {
-    Ok(tokio::task::spawn_blocking(f).await?)
+    // The caller's span and subscriber go with the work (D66): a dispatch's primitive calls
+    // trace under their function or root stage.
+    let (dispatch, span) = (
+        tracing::dispatcher::get_default(Clone::clone),
+        tracing::Span::current(),
+    );
+    let traced = move || tracing::dispatcher::with_default(&dispatch, || span.in_scope(f));
+    Ok(tokio::task::spawn_blocking(traced).await?)
 }
 
 /// Marks a previous source the host cut to its size bound.

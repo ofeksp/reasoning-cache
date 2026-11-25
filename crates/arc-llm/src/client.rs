@@ -33,7 +33,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use backon::{ExponentialBuilder, Retryable as _};
 use secrecy::{ExposeSecret, SecretString};
@@ -737,13 +737,13 @@ impl LlmClient {
         req: MessagesRequest,
     ) -> Result<MessagesResponse, LlmError> {
         let mut record = self.call_log.as_ref().map(|_| CallRecord::of(role, &req));
-        // D66: the span lives on the future (never an entered guard across an await).
-        let (span, started) = (trace::start(self, role, &req), Instant::now());
-        let mut observed = Observed::default();
+        // D66: the span lives on the future (never an entered guard across an await); a
+        // dropped future records it `cancelled`.
+        let (call, mut observed) = trace::Call::start(self, role, &req);
         let out = (self.complete_unredacted(role, req, record.as_mut(), &mut observed))
-            .instrument(span.clone())
+            .instrument(call.span.clone())
             .await;
-        trace::finish(&span, &out, &observed, started);
+        call.finish(&out, &observed);
         if let (Some(log), Some(mut record)) = (&self.call_log, record) {
             if let Some(r) = &self.redactor {
                 record.scrub(&|s: &mut String| r.text(s));
@@ -794,8 +794,9 @@ impl LlmClient {
                 if let Some(rec) = record {
                     observe(rec, &raw);
                 }
+                observed.usage = wire::usage_from_body(&raw.body).map(|u| u.usage.tokens);
+                observed.cost = Some(MicroUsd::ZERO);
                 let resp = wire::decode_response(&raw)?;
-                observed.reply(&resp, MicroUsd::ZERO);
                 return refusal_check(resp, CallCost::default());
             }
         };
@@ -818,27 +819,28 @@ impl LlmClient {
                 if let Some(rec) = record.as_deref_mut() {
                     observe(rec, &raw);
                 }
+                let served = wire::usage_from_body(&raw.body);
                 let settled = self
                     .guard_work(move || reservation.settle_reply(&raw))
                     .await;
+                let charged = match &settled {
+                    Ok((_, cost)) => Some(cost.total()),
+                    Err(LlmError::Budget(
+                        BudgetError::EstimateExceeded { cost, .. }
+                        | BudgetError::Flagged { cost, .. },
+                    )) => Some(*cost),
+                    // Settled from the usage alone: the guard charged exactly this.
+                    Err(LlmError::Budget(BudgetError::Undecodable { settled: true, .. })) => {
+                        (served.as_ref()).map(|s| guard_prices.cost(&s.usage, &s.model).total())
+                    }
+                    Err(_) => None,
+                };
+                observed.usage = served.map(|s| s.usage.tokens);
+                observed.cost = charged;
                 if let Some(rec) = record {
-                    rec.cost = match &settled {
-                        Ok((_, cost)) => Some(cost.total()),
-                        Err(LlmError::Budget(
-                            BudgetError::EstimateExceeded { cost, .. }
-                            | BudgetError::Flagged { cost, .. },
-                        )) => Some(*cost),
-                        // Settled from the usage alone: the guard charged exactly this.
-                        Err(LlmError::Budget(BudgetError::Undecodable {
-                            settled: true, ..
-                        })) => (rec.usage.as_ref())
-                            .zip(rec.served_model.as_deref())
-                            .map(|(u, m)| guard_prices.cost(u, m).total()),
-                        Err(_) => None,
-                    };
+                    rec.cost = charged;
                 }
                 let (resp, cost) = settled?;
-                observed.reply(&resp, cost.total());
                 return refusal_check(resp, cost);
             }
             Err(Attempt::Failed(e)) if !e.is_definitely_unbilled() => return Err(e.into()),

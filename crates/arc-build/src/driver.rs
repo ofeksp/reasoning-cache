@@ -73,7 +73,9 @@ use crate::root::{
 use crate::store::{
     self, CacheStore, Dir, FileProblem, MANIFEST_FILE, StoreError, StoreKey, io_at,
 };
-use crate::summary::{BuildSummary, EarlyStop, FunctionOutcome, Recorder, RootResult};
+use crate::summary::{
+    BuildSummary, EarlyStop, FunctionOutcome, Recorder, RootResult, SummaryHandle,
+};
 use crate::{BuilderConfig, ConfigError};
 
 /// The lock file in the store directory (D46 d): empty, never listed in or read by a manifest.
@@ -105,6 +107,10 @@ pub struct BuildEnv {
     /// The client and settings of dispatched functions' `lm`/`extract`/`smart-convert`, metered
     /// against the build cap (D46 f). `None`: every primitive is `unsupported`.
     pub primitives: Option<(Arc<LlmClient>, LlmPrimitivesConfig)>,
+    /// Where the build records its summary (D66): a caller that may drop the build's future
+    /// (a signal) keeps a clone and reads it afterwards. `None`: a summary of its own, read
+    /// only from the outcome or failure.
+    pub summary: Option<SummaryHandle>,
     build_fn: BuildFn,
     /// Tests only: the blocking save waits on this barrier twice after `CacheStore::save`
     /// returns, so a test can drop the build future during the save.
@@ -139,6 +145,7 @@ impl BuildEnv {
             models,
             judge,
             primitives: None,
+            summary: None,
             build_fn: build_component,
             #[cfg(test)]
             after_save: None,
@@ -299,7 +306,7 @@ pub enum BuildError {
     /// failing after N tries went above the limit of its planned functions. Nothing more was
     /// sent or built, no further attempt started and nothing was saved.
     #[error("build: {0}")]
-    StopRule(EarlyStop),
+    StopRule(Box<EarlyStop>),
 }
 
 /// A failed build: the error, the attempts started, what the build spent (and still had
@@ -472,8 +479,12 @@ async fn build(
         failure(e, 0, (MicroUsd::ZERO, MicroUsd::ZERO), usage, summary)
     };
     check_inputs(texts, env).map_err(refused)?;
-    let recorder = Arc::new(Recorder::new(start));
+    let recorder = (env.summary.as_ref()).map_or_else(
+        || Arc::new(Recorder::new(start, rule)),
+        |h| Arc::clone(&h.0),
+    );
     let mut p = prepare(env, recorder).map_err(refused)?;
+    p.recorder.begin(start, rule, Arc::clone(&p.budget));
     // No reservation is admitted past the deadline, even inside one poll of the pipeline (C7).
     p.budget.set_deadline(start, env.builder.caps.max_wall_time);
     // However the build ends (returned, or its future dropped), it is over: a dispatch still
@@ -509,7 +520,7 @@ async fn build(
     let SpendSnapshot { spent, reserved } = p.budget.spent_and_reserved();
     let mut usage = p.budget.usage();
     usage.elapsed = start.elapsed();
-    let summary = p.recorder.summary(rule);
+    let summary = p.recorder.summary();
     let (library, entries) = match saved {
         Ok(saved) => saved,
         Err(e) => return Err(failure(e, attempts, (spent, reserved), usage, summary)),
@@ -792,7 +803,7 @@ async fn run_attempt(
         let implemented = builder.implement(&analysis, transcript, id, host, judge, &mut library);
         let implemented = implemented.instrument(span).await;
         p.recorder.function_ended(FunctionOutcome::of(&implemented));
-        if let Some(stop) = p.recorder.early_stop(&env.builder.stop_rule) {
+        if let Some(stop) = p.recorder.early_stop() {
             let (failing, planned) = (stop.failing, stop.planned);
             tracing::warn!(
                 attempt,
@@ -800,7 +811,7 @@ async fn run_attempt(
                 planned,
                 "early stop: the stop rule ended the build"
             );
-            return Err(BuildError::StopRule(stop));
+            return Err(BuildError::StopRule(Box::new(stop)));
         }
         match implemented {
             Ok(_) => {}

@@ -24,7 +24,7 @@ use std::sync::Arc;
 use arc_build::store::MANIFEST_FILE;
 use arc_build::{
     BuildEnv, BuildError, BuildFailure, BuildOutcome, BuildSummary, BuilderConfig, RootTexts,
-    StoreKey, build_cache, display_safe,
+    StoreKey, SummaryHandle, build_cache, display_safe,
 };
 use arc_embed::Embedder;
 use arc_host::{
@@ -579,33 +579,32 @@ pub(crate) fn run_with_key(
     let first_signal = first_signal
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // D66: `--trace` / `ARC_TRACE` for this invocation only, on every thread of its runtime.
+    let dispatch = crate::trace::dispatch(args.trace);
     // A multi-thread runtime: the driver refuses a current-thread one with primitives (D46 d).
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
+    let runtime = crate::trace::runtime(dispatch.clone())
         .map_err(|e| format!("tokio runtime: {}", safe(&e)))?;
-    let mut stdout = io::stdout().lock();
-    let outcome = runtime.block_on(async {
-        let stop = async move {
-            match first_signal.await {
-                Ok(signal) => signal,
-                // The signal thread is gone: nothing can stop the build any more.
-                Err(_) => std::future::pending().await,
-            }
-        };
-        let build = execute(
-            args,
-            &inputs,
-            &store_dir,
-            Built {
-                client,
-                embedder,
-                key,
-                function_build,
-            },
-            &mut stdout,
-        );
-        until_stopped(Box::pin(build), stop).await
+    let summary = SummaryHandle::default();
+    let parts = Built {
+        client,
+        embedder,
+        key,
+        function_build,
+        summary: summary.clone(),
+    };
+    let outcome = crate::trace::scoped(dispatch.as_ref(), || {
+        runtime.block_on(async {
+            let stop = async move {
+                match first_signal.await {
+                    Ok(signal) => signal,
+                    // The signal thread is gone: nothing can stop the build any more.
+                    Err(_) => std::future::pending().await,
+                }
+            };
+            let mut stdout = io::stdout().lock();
+            let build = execute(args, &inputs, &store_dir, parts, &mut stdout);
+            until_stopped(Box::pin(build), stop).await
+        })
     });
     // After an interrupt, a container build's container is killed and removed first (C4), so
     // its blocked build thread returns. Dropping the runtime waits for its blocking tasks: a
@@ -625,6 +624,10 @@ pub(crate) fn run_with_key(
         }
         Ok(Err(e)) => Err(e.noting(unconfirmed)),
         Err(signal) => {
+            // The build's future was dropped: its summary so far, from the handle (D66 A8).
+            if let Some(text) = summary_text(&summary.snapshot()) {
+                note(&text);
+            }
             let mut e = interrupted(signal, &store_dir, had_manifest);
             e.message.extend(unconfirmed);
             Err(e)
@@ -754,6 +757,8 @@ pub(crate) struct Built {
     pub(crate) embedder: Arc<dyn Embedder>,
     pub(crate) key: StoreKey,
     pub(crate) function_build: FunctionBuildConfig,
+    /// Where the build records its summary, so a signal can still print it (D66 A8).
+    pub(crate) summary: SummaryHandle,
 }
 
 /// Builds and prints: the outcome on `out`, or the failure as the error (D53 f), with the
@@ -771,13 +776,15 @@ pub(crate) async fn execute(
         embedder,
         key,
         function_build,
+        summary,
     } = built;
-    let env = build_env(
+    let mut env = build_env(
         Arc::clone(&client),
         embedder,
         function_build,
         args.primitives,
     );
+    env.summary = Some(summary);
     note(&format!("building into {}", safe_path(store_dir)));
     let texts = RootTexts {
         query: &inputs.query,

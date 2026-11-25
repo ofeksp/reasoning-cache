@@ -1661,3 +1661,29 @@ fn no_key_or_input_text_on_stderr_at_trace() {
         assert!(!stderr.contains(secret), "{secret:?} on stderr");
     }
 }
+
+/// D66 A8 (reviewer-rust M1, Codex 3): a build interrupted after its model calls still prints
+/// its summary (the function in progress `interrupted` with the try it entered) and exits 130.
+#[test]
+fn an_interrupted_build_prints_its_summary() {
+    let sandbox = Sandbox::new();
+    let fixtures = committed_fixtures();
+    let mut held = HeldStore::new(&sandbox);
+    let store = held.store.clone();
+    let mut arc = Running::spawn(&mut build_command(&sandbox, &fixtures, &store));
+    held.wait_until_blocked(&mut arc);
+    arc.signal(rustix::process::Signal::INT);
+    arc.wait_for("stopping: cleaning up the build");
+    held.release();
+    let status = arc.wait_exit(TIMEOUT);
+    let stderr = arc.stderr();
+    assert_eq!(status.code(), Some(130), "{stderr}");
+    for needle in [
+        "build summary (D66):",
+        " interrupted after 1 try [interrupted]",
+        "stop rule: continue",
+        "interrupted (SIGINT)",
+    ] {
+        assert!(stderr.contains(needle), "{needle:?} not in:\n{stderr}");
+    }
+}

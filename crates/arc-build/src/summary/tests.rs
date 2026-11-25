@@ -69,13 +69,13 @@ fn defaults_are_the_documented_limits() {
 
 #[test]
 fn the_median_of_odd_and_even_counts() {
-    assert_eq!(median_halves(&[]), None);
-    assert_eq!(median_halves(&[4]), Some(8));
-    assert_eq!(median_halves(&[5, 1, 3]), Some(6));
-    assert_eq!(median_halves(&[1, 9, 2, 8, 3]), Some(6));
+    assert_eq!(MedianTries::of(&[]).map(|m| m.halves), None);
+    assert_eq!(MedianTries::of(&[4]).map(|m| m.halves), Some(8));
+    assert_eq!(MedianTries::of(&[5, 1, 3]).map(|m| m.halves), Some(6));
+    assert_eq!(MedianTries::of(&[1, 9, 2, 8, 3]).map(|m| m.halves), Some(6));
     // Even: the mean of the two middle values, unsorted input.
-    assert_eq!(median_halves(&[4, 1, 3, 9]), Some(7));
-    assert_eq!(median_halves(&[2, 2]), Some(4));
+    assert_eq!(MedianTries::of(&[4, 1, 3, 9]).map(|m| m.halves), Some(7));
+    assert_eq!(MedianTries::of(&[2, 2]).map(|m| m.halves), Some(4));
 }
 
 #[test]
@@ -83,7 +83,12 @@ fn the_median_arm_is_strictly_above_its_limit() {
     let a = [attempt(1, 4)];
     // 3 and 4: median 3.5 > 3.
     let v = verdict(&median_only(3), &accepted(&[3, 4]), &a);
-    assert_eq!(v, stop(vec![StopReason::MedianTries { median_halves: 7 }]));
+    assert_eq!(
+        v,
+        stop(vec![StopReason::MedianTries {
+            median: MedianTries { halves: 7 }
+        }])
+    );
     assert!(v.to_string().contains("median tries 3.5"), "{v}");
     // Exactly 3: continue.
     assert_eq!(verdict(&median_only(3), &accepted(&[3, 3]), &a), CONTINUE);
@@ -93,7 +98,12 @@ fn the_median_arm_is_strictly_above_its_limit() {
     );
     // Odd count, 4 > 3.
     let v = verdict(&median_only(3), &accepted(&[1, 4, 9]), &a);
-    assert_eq!(v, stop(vec![StopReason::MedianTries { median_halves: 8 }]));
+    assert_eq!(
+        v,
+        stop(vec![StopReason::MedianTries {
+            median: MedianTries { halves: 8 }
+        }])
+    );
     // Interrupted records are not samples: (1, 1) and a 9-try interrupted one.
     let mut f = accepted(&[1, 1]);
     f.push(record(1, Interrupted, 9));
@@ -104,7 +114,12 @@ fn the_median_arm_is_strictly_above_its_limit() {
     f.push(record(1, Failed, 5));
     f.push(record(1, Failed, 5));
     let v = verdict(&median_only(3), &f, &[attempt(1, 100)]);
-    assert_eq!(v, stop(vec![StopReason::MedianTries { median_halves: 10 }]));
+    assert_eq!(
+        v,
+        stop(vec![StopReason::MedianTries {
+            median: MedianTries { halves: 10 }
+        }])
+    );
 }
 
 #[test]
@@ -190,7 +205,9 @@ fn both_reasons_and_every_attempt_are_reported() {
     assert_eq!(
         v,
         stop(vec![
-            StopReason::MedianTries { median_halves: 10 },
+            StopReason::MedianTries {
+                median: MedianTries { halves: 10 }
+            },
             StopReason::FailingShare {
                 attempt: 1,
                 failing: 2,
@@ -206,10 +223,16 @@ fn both_reasons_and_every_attempt_are_reported() {
 
 #[test]
 fn the_recorder_keeps_open_records_as_interrupted() {
-    let rec = Recorder::new(Instant::now());
+    let rule = StopRule::default();
+    let rec = Recorder::new(Instant::now(), rule);
+    // Nothing reached a model call yet: empty.
     rec.attempt_started(1);
-    rec.phase_started(Phase::Isolation);
-    rec.phase_ended(Phase::Isolation);
+    assert_eq!(rec.summary().attempts.len(), 0);
+    let budget = crate::test_support::budget(&crate::BuilderConfig::default());
+    rec.begin(Instant::now(), rule, Arc::clone(&budget));
+    budget.mark_reached();
+    rec.attempt_started(1);
+    drop(rec.phase(Phase::Isolation));
     rec.planned(2);
     rec.function_started("first");
     rec.try_started();
@@ -220,7 +243,7 @@ fn the_recorder_keeps_open_records_as_interrupted() {
     rec.function_started("second");
     rec.try_started();
     // Dropped here: the second function stays interrupted with its one try.
-    let s = rec.summary(StopRule::default());
+    let s = rec.summary();
     assert_eq!(s.functions.len(), 2);
     assert_eq!(
         s.functions[0].tries,
@@ -234,7 +257,7 @@ fn the_recorder_keeps_open_records_as_interrupted() {
     assert_eq!(a.phases.decomposition, None);
     assert_eq!(a.planned, Some(2));
     assert_eq!(s.save, None);
-    assert_eq!(rec.early_stop(&StopRule::default()), None);
+    assert_eq!(rec.early_stop(), None);
 }
 
 /// D66 "Function record": a function ended by a refused try (B's reply invalid, truncated or a

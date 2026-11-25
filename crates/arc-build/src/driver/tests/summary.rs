@@ -9,7 +9,7 @@ use tracing_subscriber::fmt::format::FmtSpan;
 
 use super::*;
 use crate::summary::{
-    BuildSummary, FunctionOutcome, RootResult, StopReason, StopVerdict, TryOutcome,
+    BuildSummary, FunctionOutcome, Recorder, RootResult, StopReason, StopVerdict, TryOutcome,
 };
 use crate::test_support::{ADD_AGAIN, ADD_DESC, FIRST, SECOND, paid_client};
 
@@ -56,6 +56,11 @@ impl Captured {
 
 /// Runs `build` under a scoped subscriber at `trace` writing to the returned capture.
 async fn traced<T>(build: impl Future<Output = T>) -> (T, Captured) {
+    // With a single registered dispatcher, tracing computes a callsite's interest from the
+    // registering thread's default (often none, in another test) and caches it; a second,
+    // never-default dispatcher kept alive makes it ask every live one (tests in one process).
+    static SECOND: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    SECOND.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::Registry::default()));
     let out = Captured::default();
     let writer = out.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -299,9 +304,16 @@ async fn the_early_stop_ends_the_build_before_the_next_function() {
         (1, 1, 3),
         "{stop:?}"
     );
+    let shown = e.to_string();
+    assert!(shown.contains("stop rule ended the build early"), "{e}");
+    // The function whose end tripped it, and how it ended (spec review m3).
     assert!(
-        e.to_string().contains("stop rule ended the build early"),
+        shown.contains("function multiply accepted after 2 tries"),
         "{e}"
+    );
+    assert_eq!(
+        (stop.function.as_str(), stop.outcome, stop.tries),
+        ("multiply", Accepted, 2)
     );
     assert_eq!(
         names(&e.summary),
@@ -500,7 +512,10 @@ async fn no_model_or_input_text_reaches_the_trace_or_the_summary() {
     let (r, out) = traced(rig.build()).await;
     let built = ok(r);
     let text = out.text();
-    assert!(text.contains("complete{"), "{text}");
+    // The trail is there (so the absence checks below see a real trace).
+    for name in ["build", "isolate", "implement", "validate_root", "complete"] {
+        assert!(!out.closed(name).is_empty(), "no {name} span: {text}");
+    }
     let summary = built.summary.to_string();
     let prompt = prompts::system(prompts::IMPLEMENT);
     let mut sentinels = vec![
@@ -520,4 +535,279 @@ async fn no_model_or_input_text_reaches_the_trace_or_the_summary() {
         assert!(!text.contains(s), "{s:?} in the trace output");
         assert!(!summary.contains(s), "{s:?} in the summary");
     }
+}
+
+/// A3 (Codex 9): the per-try events carry each try's number and outcome, in order: the root's
+/// three tries read (1, judge), (2, judge), (3, accepted).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_try_events_carry_each_try_and_its_outcome() {
+    let rig = Rig::new(cfg(1));
+    let (models, judge) = root_at_try_3();
+    let judge: Vec<&str> = judge.iter().map(String::as_str).collect();
+    rig.script(&models, &judge);
+    let (r, out) = traced(rig.build()).await;
+    ok(r);
+    let text = out.text();
+    let root: Vec<(String, String)> = (text.lines())
+        .filter(|l| l.contains("try ended") && l.contains("function=total"))
+        .map(|l| {
+            let field = |name: &str| {
+                let rest = l.split(&format!(" {name}=")).nth(1).unwrap_or("");
+                rest.split(' ')
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches('"')
+                    .to_owned()
+            };
+            (field("try"), field("outcome"))
+        })
+        .collect();
+    let want = [("1", "judge"), ("2", "judge"), ("3", "accepted")];
+    let want: Vec<(String, String)> = (want.iter())
+        .map(|(t, o)| ((*t).to_owned(), (*o).to_owned()))
+        .collect();
+    assert_eq!(root, want, "{text}");
+}
+
+/// A4 (Codex 6): a build that starts an attempt but reserves no model call (a 1 µ$ cap) has
+/// an empty summary.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_with_no_model_call_has_an_empty_summary() {
+    let mut c = cfg(1);
+    c.max_build_cost = MicroUsd(1);
+    let rig = Rig::new(c);
+    rig.script(&attempt_replies(&analysis(), ENTRY_RS), &[PASS; 5]);
+    let e = err(rig.build().await);
+    assert!(matches!(e.error, BuildError::CostCap { .. }), "{e:?}");
+    assert_eq!(rig.requests(), (0, 0, 0));
+    assert!(e.summary.attempts.is_empty() && e.summary.functions.is_empty());
+    assert_eq!(
+        e.summary.verdict,
+        StopVerdict::Continue {
+            nothing_to_judge: true
+        }
+    );
+}
+
+/// A4 (Codex 7): a phase's time starts when the phase is entered: Phase 4 refusing its input
+/// before any call still has a planning time.
+#[tokio::test]
+async fn a_phase_refused_before_its_call_still_has_its_time() {
+    let fake = Arc::new(FakeTransport::new());
+    let mut c = BuilderConfig::default();
+    c.max_transcript_bytes = 4;
+    let b = crate::test_support::builder_with(&fake, RoleConfigs::defaults(), c);
+    let (now, rule) = (Instant::now(), crate::StopRule::default());
+    let rec = Arc::new(Recorder::new(now, rule));
+    let b = b.with_recorder(Arc::clone(&rec));
+    rec.begin(now, rule, Arc::clone(b.budget()));
+    b.budget().mark_reached();
+    rec.attempt_started(1);
+    let a = analysis();
+    let planned = b.plan(
+        "too long",
+        &a.isolation,
+        &a.decomposition,
+        &a.parameters,
+        &[],
+    );
+    let e = planned.await.unwrap_err();
+    assert!(matches!(e, PhaseError::InputTooLarge { .. }), "{e:?}");
+    assert_eq!(fake.calls(), 0);
+    let p = rec.summary().attempts[0].phases;
+    assert!(p.planning.is_some() && p.isolation.is_none(), "{p:?}");
+}
+
+/// A3 (Codex 5): a dispatched function's primitive calls trace under its run: three
+/// unstructured `complete` spans of role T inside a `run` span (Phase 5) or a root stage, 15
+/// in all.
+#[tokio::test(flavor = "multi_thread")]
+async fn primitive_calls_trace_under_their_run() {
+    let rig = Rig::new(cfg(1));
+    let root = root_lm_rs();
+    let a = analysis_with(26);
+    let mut models = attempt_replies(&a, &root);
+    models.push(extracted(26, 0.5));
+    rig.script(&models, &[PASS; 5]);
+    for _ in 0..3 {
+        rig.prims.push_raw(haiku_reply("yes"));
+    }
+    let (r, out) = traced(rig.build()).await;
+    ok(r);
+    let text = out.text();
+    let complete = out.closed("complete");
+    assert_eq!(complete.len(), 15, "{text}");
+    let primitive: Vec<&String> = (complete.iter())
+        .filter(|l| l.contains("role=T") && l.contains("structured=false"))
+        .collect();
+    assert_eq!(primitive.len(), 3, "{text}");
+    assert!(
+        primitive[0].contains("implement{attempt=1 function=total}:run:complete{"),
+        "{}",
+        primitive[0]
+    );
+    assert!(
+        primitive[1].contains(":stage1:complete{"),
+        "{}",
+        primitive[1]
+    );
+    assert!(
+        primitive[2].contains(":stage2{round=0}:complete{"),
+        "{}",
+        primitive[2]
+    );
+}
+
+// ---- reviewer-tests' round-1 tests (PR #180) ----
+
+/// A Phase 5 reply that B keeps getting wrong (not JSON) ends the function as a refused try:
+/// `failed` with tries [refused], counted by the share arm, so 1 of 3 trips the early stop.
+#[tokio::test(flavor = "multi_thread")]
+async fn rt_a_refused_reply_is_a_refused_try_and_a_failed_function() {
+    let rig = Rig::new(cfg(1));
+    let mut models = analysis_replies(&analysis());
+    models.extend([
+        "not json".to_owned(),
+        "not json".to_owned(),
+        "not json".to_owned(),
+    ]);
+    rig.script(&models, &[PASS; 4]);
+    let e = err(rig.build().await);
+    assert!(matches!(e.error, BuildError::StopRule(_)), "{e:?}");
+    assert_eq!(
+        names(&e.summary),
+        [(1, "multiply", Failed, vec![T::Refused])]
+    );
+    assert_eq!(rig.requests(), (7, 0, 0));
+}
+
+/// Root validation summary: a Stage 1 failure reads `failed` at Stage 1.
+#[tokio::test(flavor = "multi_thread")]
+async fn rt_a_stage1_failure_is_recorded_at_stage_1() {
+    let rig = Rig::new(cfg(1));
+    rig.script(
+        &attempt_replies(&analysis(), ENTRY_RS),
+        &[PASS, PASS, PASS, &fail(&["no"])],
+    );
+    let e = err(rig.build().await);
+    let root = e.summary.attempts[0].root.unwrap();
+    assert_eq!(root.result, RootResult::Failed);
+    assert_eq!(root.last_stage, Some(RootStage::Correctness));
+}
+
+/// Root validation ended by an error (J has no reply for Stage 1) reads `ended`.
+#[tokio::test(flavor = "multi_thread")]
+async fn rt_a_root_error_is_recorded_as_ended() {
+    let rig = Rig::new(cfg(1));
+    rig.script(&attempt_replies(&analysis(), ENTRY_RS), &[PASS, PASS, PASS]);
+    let e = err(rig.build().await);
+    let root = e.summary.attempts[0].root.unwrap();
+    assert_eq!(root.result, RootResult::Ended, "{e:?}");
+    assert_eq!(root.last_stage, Some(RootStage::Correctness));
+}
+
+/// A5: a `stop` verdict from the median arm never changes what a saved build saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn rt_a_median_stop_still_saves() {
+    let mut c = cfg(1);
+    c.stop_rule.median_tries_limit = 1;
+    c.stop_rule.failing_share_percent = 100;
+    let rig = Rig::new(c);
+    let base = attempt_replies(&analysis(), ENTRY_RS);
+    let mut models = base[..4].to_vec();
+    models.extend([
+        base[4].clone(),
+        base[4].clone(),
+        base[5].clone(),
+        base[5].clone(),
+    ]);
+    models.push(base[6].clone());
+    models.push(extracted(24, 0.5));
+    let no = fail(&["again"]);
+    rig.script(&models, &[&no, PASS, &no, PASS, PASS, PASS, PASS]);
+    let out = ok(rig.build().await);
+    let StopVerdict::Stop { reasons } = &out.summary.verdict else {
+        panic!("{:?}", out.summary.verdict);
+    };
+    assert!(
+        matches!(reasons[..], [StopReason::MedianTries { median }]
+            if median.whole() == 2 && !median.has_half() && median.to_string() == "2"),
+        "{reasons:?}"
+    );
+    assert!(rig.store().join(MANIFEST_FILE).exists());
+    assert_eq!(rig.load().library.len(), 3);
+}
+
+/// A6 in a later attempt: attempt 1 fails Stage 1 (no failing function), attempt 2's first
+/// function is exhausted (1 of 3): the early stop names attempt 2.
+#[tokio::test(flavor = "multi_thread")]
+async fn rt_the_early_stop_judges_the_running_attempt() {
+    let mut c = cfg(1);
+    c.max_function_iterations = 1;
+    c.build_attempts = 2;
+    let rig = Rig::new(c);
+    let mut models = attempt_replies(&analysis(), ENTRY_RS);
+    models.extend(analysis_replies(&analysis()));
+    models.push(gated());
+    rig.script(&models, &[PASS, PASS, PASS, &fail(&["no"])]);
+    let e = err(rig.build().await);
+    let BuildError::StopRule(stop) = &e.error else {
+        panic!("expected the stop rule, got {e:?}");
+    };
+    assert_eq!((stop.attempt, stop.failing, stop.planned), (2, 1, 3));
+    assert_eq!((e.attempts, rig.requests()), (2, (12, 4, 0)));
+}
+
+/// A model refusal of B in Phase 5 is B's own failure: a refused try and a failed function,
+/// which trips the early stop.
+#[tokio::test(flavor = "multi_thread")]
+async fn rt_a_model_refusal_in_phase_5_fails_the_function() {
+    let rig = Rig::new(cfg(1));
+    rig.script(&analysis_replies(&analysis()), &[]);
+    rig.models.push_raw(
+        json!({
+            "id": "msg_test", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+            "content": [], "stop_reason": "refusal",
+            "stop_details": {"type": "refusal", "category": "cyber", "explanation": "no"},
+            "usage": {"input_tokens": 100, "output_tokens": 0},
+        })
+        .to_string(),
+    );
+    let e = err(rig.build().await);
+    assert!(matches!(e.error, BuildError::StopRule(_)), "{e:?}");
+    assert_eq!(
+        names(&e.summary),
+        [(1, "multiply", Failed, vec![T::Refused])]
+    );
+}
+
+/// Phase times end when the phase ends: Phases 1–4, the functions and root validation fit in
+/// their attempt, and the attempt and the save in the build.
+#[tokio::test(flavor = "multi_thread")]
+async fn rt_phase_times_end_with_their_phase() {
+    let rig = Rig::new(cfg(1));
+    let mut models = attempt_replies(&analysis(), ENTRY_RS);
+    models.push(extracted(24, 0.5));
+    rig.script(&models, &[PASS; 5]);
+    let out = ok(rig.build().await);
+    let s = &out.summary;
+    let a = &s.attempts[0];
+    let p = a.phases;
+    let phases = p.isolation.unwrap()
+        + p.decomposition.unwrap()
+        + p.parameters.unwrap()
+        + p.planning.unwrap();
+    let functions: Duration = s.functions.iter().map(|f| f.wall).sum();
+    assert!(phases + functions + a.root.unwrap().wall <= a.wall, "{s:?}");
+    assert!(a.wall + s.save.unwrap() <= s.total, "{s:?}");
+}
+
+/// The summary text shows real durations.
+#[test]
+fn rt_the_summary_text_shows_milliseconds() {
+    let mut s = BuildSummary::empty(crate::StopRule::default(), Duration::from_millis(1234));
+    s.save = Some(Duration::from_millis(56));
+    let text = s.to_string();
+    assert!(text.contains("total: 1234 ms"), "{text}");
+    assert!(text.contains("save: 56 ms"), "{text}");
 }

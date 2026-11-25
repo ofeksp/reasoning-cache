@@ -8,39 +8,39 @@
 //! (validated by Phase 4, `[a-z][a-z0-9_]*`) is its only model-chosen string (D66 A9).
 
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::cost::BuildBudget;
 use crate::display::display_safe;
 use crate::error::{Phase, PhaseError};
 use crate::implement::{ImplementError, Stage};
 use crate::root::RootStage;
 
-/// How one Phase 5 try (one candidate iteration, D39) ended (D66): B's reply refused, the
-/// [`Stage`] of the first problem the candidate had, accepted, or cut short by anything else.
+/// How one Phase 5 try (one candidate iteration, D39) ended (D66).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum TryOutcome {
-    /// B's reply did not pass its checks after the format re-asks (or was truncated, over the
-    /// reply cap, or a model refusal): it ends the function.
+    /// B's reply did not pass its checks after the format re-asks, was truncated, over the
+    /// reply cap, or a model refusal: it ends the function.
     Refused,
-    /// The source gate (D30).
+    /// The candidate's first problem was the source gate's (D30).
     Gate,
-    /// The cargo build.
+    /// … the cargo build's.
     Build,
-    /// Loading the component.
+    /// … loading the component.
     Component,
-    /// The narration check (D38).
+    /// … the narration check's (D38; listed first, D39 c).
     Narration,
-    /// The dispatch.
+    /// … the dispatch's.
     Run,
-    /// What the run wrote.
+    /// … what the run wrote.
     Outputs,
-    /// The judge J failed it.
+    /// J failed it.
     Judge,
     /// J passed it and it was registered.
     Accepted,
-    /// Cut short: a cap, a transport or host error, a judge error, cancellation.
+    /// Cut short: a cap, a transport, host or judge error, cancellation.
     Interrupted,
 }
 
@@ -75,9 +75,7 @@ impl TryOutcome {
     }
 }
 
-/// Whether B's Phase 5 reply error is B's own failure (a `refused` try): its reply stayed
-/// invalid, was truncated or over the reply cap, or the model refused. Transport, budget and
-/// request errors are not.
+/// Whether B's Phase 5 reply error is B's own failure (a `refused` try).
 pub(crate) fn refused(e: &PhaseError) -> bool {
     match e {
         PhaseError::Invalid { .. }
@@ -93,12 +91,11 @@ pub(crate) fn refused(e: &PhaseError) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum FunctionOutcome {
-    /// A candidate was accepted (reused from the library or written).
+    /// A candidate (written or reused) was accepted.
     Accepted,
-    /// `Exhausted` (including the fixed-payload early exit, D52), or ended by a refused try.
+    /// `Exhausted` (including the D52 fixed-payload exit), or ended by a refused try.
     Failed,
-    /// Ended by anything else: a cost or pipeline cap, a model transport error, a host fault,
-    /// a judge error, cancellation.
+    /// Ended by anything else: a cap, a transport, host or judge error, cancellation.
     Interrupted,
 }
 
@@ -147,10 +144,7 @@ impl FunctionRecord {
 
     /// Counted by the stop rule: `accepted` or `failed`, not `interrupted`.
     pub fn counted(&self) -> bool {
-        matches!(
-            self.outcome,
-            FunctionOutcome::Accepted | FunctionOutcome::Failed
-        )
+        self.outcome != FunctionOutcome::Interrupted
     }
 
     /// Failing after `n` tries: `failed`, or `accepted` at a try above `n`.
@@ -163,7 +157,7 @@ impl FunctionRecord {
     }
 }
 
-/// The wall times of Phases 1–4 of one attempt; a phase not reached is `None`.
+/// The wall times of Phases 1–4 of one attempt; a phase not entered is `None`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PhaseTimes {
@@ -183,7 +177,7 @@ pub struct PhaseTimes {
 pub enum RootResult {
     /// Both stages passed.
     Passed,
-    /// A stage failed (a value, D44 g): the summary's `last_stage`.
+    /// A stage failed (a value, D44 g): `last_stage`.
     Failed,
     /// A model or host error, a cap or cancellation ended it.
     Ended,
@@ -218,9 +212,8 @@ pub struct AttemptSummary {
 }
 
 impl AttemptSummary {
-    /// An attempt with no phase reached, for other crates' tests (feature `test-support`).
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn for_tests(attempt: u8) -> Self {
+    /// An attempt with no phase reached.
+    pub(crate) fn new(attempt: u8) -> Self {
         Self {
             attempt,
             wall: Duration::ZERO,
@@ -228,6 +221,12 @@ impl AttemptSummary {
             phases: PhaseTimes::default(),
             root: None,
         }
+    }
+
+    /// [`Self::new`], for other crates' tests (feature `test-support`).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_tests(attempt: u8) -> Self {
+        Self::new(attempt)
     }
 }
 
@@ -238,11 +237,11 @@ impl AttemptSummary {
 pub struct StopRule {
     /// `stop` when the median tries over counted functions is strictly above it. At least 1.
     pub median_tries_limit: u32,
-    /// N of "failing after N tries": a function `failed`, or `accepted` at a try above N. At
-    /// least 1; above `max_function_iterations` only `failed` functions count as failing.
+    /// N of "failing after N tries". At least 1; above `max_function_iterations` only `failed`
+    /// functions count as failing.
     pub failing_tries: u32,
-    /// `stop` when an attempt's failing functions over its planned ones is strictly above
-    /// this percentage; at most 100. Trips the early stop (D66 A6).
+    /// `stop` when an attempt's failing functions over its planned ones is strictly above this
+    /// percentage (at most 100); also ends a build early (D66 A6).
     pub failing_share_percent: u8,
 }
 
@@ -258,9 +257,53 @@ impl Default for StopRule {
 
 impl StopRule {
     /// Whether `failing` of `planned` functions is strictly above the share limit.
-    pub fn share_over(&self, failing: usize, planned: usize) -> bool {
+    pub(crate) fn share_over(&self, failing: usize, planned: usize) -> bool {
         let limit = u128::from(self.failing_share_percent) * planned as u128;
         planned > 0 && (failing as u128) * 100 > limit
+    }
+}
+
+/// A median of whole tries, possibly with a half (the mean of the two middle values of an even
+/// count): 3.5 is `whole() == 3`, `has_half()`. Displayed as `3` or `3.5`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MedianTries {
+    halves: u64,
+}
+
+impl MedianTries {
+    /// The median of `samples`, `None` for none.
+    pub(crate) fn of(samples: &[u32]) -> Option<Self> {
+        let mut s: Vec<u64> = samples.iter().map(|&t| u64::from(t)).collect();
+        s.sort_unstable();
+        let n = s.len();
+        let halves = match n {
+            0 => return None,
+            _ if n % 2 == 1 => 2 * s[n / 2],
+            _ => s[n / 2 - 1] + s[n / 2],
+        };
+        Some(Self { halves })
+    }
+
+    /// Its whole part.
+    pub fn whole(self) -> u64 {
+        self.halves / 2
+    }
+
+    /// Whether it is a whole number plus one half.
+    pub fn has_half(self) -> bool {
+        self.halves % 2 == 1
+    }
+
+    /// Whether it is strictly above `limit`.
+    pub fn above(self, limit: u32) -> bool {
+        self.halves > 2 * u64::from(limit)
+    }
+}
+
+impl fmt::Display for MedianTries {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let half = if self.has_half() { ".5" } else { "" };
+        write!(f, "{}{half}", self.whole())
     }
 }
 
@@ -268,10 +311,10 @@ impl StopRule {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StopReason {
-    /// The median tries is above the limit; `median_halves` is twice the median (3.5 is 7).
+    /// The median tries is above the limit.
     MedianTries {
-        /// Twice the median.
-        median_halves: u64,
+        /// The median.
+        median: MedianTries,
     },
     /// One attempt's failing share is above the limit.
     FailingShare {
@@ -307,38 +350,20 @@ impl StopVerdict {
     }
 }
 
-/// Twice the median of `samples` (the mean of the two middle values when their count is even),
-/// `None` for none.
-pub fn median_halves(samples: &[u32]) -> Option<u64> {
-    let mut s: Vec<u64> = samples.iter().map(|&t| u64::from(t)).collect();
-    s.sort_unstable();
-    let n = s.len();
-    match n {
-        0 => None,
-        _ if n % 2 == 1 => Some(2 * s[n / 2]),
-        _ => Some(s[n / 2 - 1] + s[n / 2]),
-    }
-}
-
-/// Every attempt's failing count and its planned count, for the attempts with a plan.
-fn shares(
+/// `attempt`'s functions failing after N tries and its planned count, if it has a plan.
+fn share(
     rule: &StopRule,
     functions: &[FunctionRecord],
-    attempts: &[AttemptSummary],
-) -> Vec<(u8, usize, usize)> {
-    (attempts.iter())
-        .filter_map(|a| {
-            let planned = a.planned?;
-            let failing = (functions.iter())
-                .filter(|f| f.attempt == a.attempt && f.counted() && f.failing(rule.failing_tries))
-                .count();
-            Some((a.attempt, failing, planned))
-        })
-        .collect()
+    a: &AttemptSummary,
+) -> Option<(usize, usize)> {
+    let failing = (functions.iter())
+        .filter(|f| f.attempt == a.attempt && f.failing(rule.failing_tries))
+        .count();
+    Some((failing, a.planned?))
 }
 
 /// The verdict of `rule` over `functions` and `attempts` (D66 A5).
-pub fn verdict(
+pub(crate) fn verdict(
     rule: &StopRule,
     functions: &[FunctionRecord],
     attempts: &[AttemptSummary],
@@ -347,19 +372,20 @@ pub fn verdict(
         .filter(|f| f.counted())
         .map(FunctionRecord::try_count)
         .collect();
-    let Some(median) = median_halves(&tries) else {
+    let Some(median) = MedianTries::of(&tries) else {
         return StopVerdict::Continue {
             nothing_to_judge: true,
         };
     };
     let mut reasons = Vec::new();
-    if median > 2 * u64::from(rule.median_tries_limit) {
-        reasons.push(StopReason::MedianTries {
-            median_halves: median,
-        });
+    if median.above(rule.median_tries_limit) {
+        reasons.push(StopReason::MedianTries { median });
     }
-    for (attempt, failing, planned) in shares(rule, functions, attempts) {
-        if rule.share_over(failing, planned) {
+    for a in attempts {
+        if let Some((failing, planned)) = share(rule, functions, a)
+            && rule.share_over(failing, planned)
+        {
+            let attempt = a.attempt;
             reasons.push(StopReason::FailingShare {
                 attempt,
                 failing,
@@ -376,8 +402,9 @@ pub fn verdict(
     }
 }
 
-/// The early stop (D66 A6): an attempt's failing share went above the limit while it ran.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The early stop (D66 A6): an attempt's failing share went above the limit while it ran,
+/// when `function` ended `outcome` after `tries` tries.
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EarlyStop {
     /// The 1-based attempt.
@@ -386,6 +413,12 @@ pub struct EarlyStop {
     pub failing: usize,
     /// Its planned functions.
     pub planned: usize,
+    /// The function whose end tripped the rule (Phase 4's validated id).
+    pub function: String,
+    /// How that function ended.
+    pub outcome: FunctionOutcome,
+    /// Its tries.
+    pub tries: u32,
     /// The limits in use.
     pub rule: StopRule,
 }
@@ -394,9 +427,13 @@ impl fmt::Display for EarlyStop {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "the stop rule ended the build early (D66): in attempt {}, {} of {} planned \
-             function(s) failed or needed more than {} tries, over the limit of {}%; nothing \
-             more was sent and nothing was saved",
+            "the stop rule ended the build early (D66): function {} {} after {} tr{}, so in \
+             attempt {}, {} of {} planned function(s) failed or needed more than {} tries, over \
+             the limit of {}%; nothing more was sent and nothing was saved",
+            display_safe(&self.function),
+            self.outcome.name(),
+            self.tries,
+            if self.tries == 1 { "y" } else { "ies" },
             self.attempt,
             self.failing,
             self.planned,
@@ -407,7 +444,7 @@ impl fmt::Display for EarlyStop {
 }
 
 /// What one build did (D66 A4), always present on [`crate::BuildOutcome`] and
-/// [`crate::BuildFailure`].
+/// [`crate::BuildFailure`]. Empty (no attempts, no records) when the build made no model call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct BuildSummary {
@@ -426,9 +463,8 @@ pub struct BuildSummary {
 }
 
 impl BuildSummary {
-    /// No records, `total` and the "nothing to judge" verdict: a build refused before any model
-    /// call.
-    pub fn empty(rule: StopRule, total: Duration) -> Self {
+    /// No records, `total` and the "nothing to judge" verdict.
+    pub(crate) fn empty(rule: StopRule, total: Duration) -> Self {
         Self {
             functions: Vec::new(),
             attempts: Vec::new(),
@@ -438,52 +474,40 @@ impl BuildSummary {
             verdict: verdict(&rule, &[], &[]),
         }
     }
-}
 
-fn ms(d: Duration) -> u128 {
-    d.as_millis()
-}
-
-fn halves(h: u64) -> String {
-    if h.is_multiple_of(2) {
-        format!("{}", h / 2)
-    } else {
-        format!("{}.5", h / 2)
-    }
-}
-
-fn stage_text(stage: RootStage) -> String {
-    match stage {
-        RootStage::Correctness => "stage 1".to_owned(),
-        RootStage::Extraction { round } => format!("stage 2 round {round}"),
+    /// An empty summary with the default rule, for other crates' tests (feature
+    /// `test-support`).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_tests() -> Self {
+        Self::empty(StopRule::default(), Duration::ZERO)
     }
 }
 
 impl fmt::Display for StopVerdict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Continue {
-                nothing_to_judge: true,
-            } => f.write_str("continue (nothing to judge: no function was accepted or failed)"),
-            Self::Continue { .. } => f.write_str("continue"),
-            Self::Stop { reasons } => {
-                let reasons: Vec<String> = (reasons.iter())
-                    .map(|r| match r {
-                        StopReason::MedianTries { median_halves } => {
-                            format!("median tries {} is above the limit", halves(*median_halves))
-                        }
-                        StopReason::FailingShare {
-                            attempt,
-                            failing,
-                            planned,
-                        } => format!(
-                            "attempt {attempt}: {failing} of {planned} planned function(s) failing"
-                        ),
-                    })
-                    .collect();
-                write!(f, "stop ({})", reasons.join("; "))
-            }
-        }
+        let Self::Stop { reasons } = self else {
+            return f.write_str(match self {
+                Self::Continue {
+                    nothing_to_judge: true,
+                } => "continue (nothing to judge: no function was accepted or failed)",
+                _ => "continue",
+            });
+        };
+        let reasons: Vec<String> = (reasons.iter())
+            .map(|r| match r {
+                StopReason::MedianTries { median } => {
+                    format!("median tries {median} is above the limit")
+                }
+                StopReason::FailingShare {
+                    attempt,
+                    failing,
+                    planned,
+                } => {
+                    format!("attempt {attempt}: {failing} of {planned} planned function(s) failing")
+                }
+            })
+            .collect();
+        write!(f, "stop ({})", reasons.join("; "))
     }
 }
 
@@ -491,35 +515,29 @@ impl fmt::Display for StopVerdict {
 /// ids, counts, enums and durations.
 impl fmt::Display for BuildSummary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ms = |d: Duration| d.as_millis();
         writeln!(f, "build summary (D66):")?;
         for r in &self.functions {
             let tries: Vec<&str> = r.tries.iter().map(|t| t.name()).collect();
+            let (n, s) = (r.try_count(), if r.try_count() == 1 { "y" } else { "ies" });
             writeln!(
                 f,
-                "  function: attempt {} {} {} after {} tr{} [{}] in {} ms",
+                "  function: attempt {} {} {} after {n} tr{s} [{}] in {} ms",
                 r.attempt,
                 display_safe(&r.function),
                 r.outcome.name(),
-                r.try_count(),
-                if r.try_count() == 1 { "y" } else { "ies" },
                 tries.join(", "),
                 ms(r.wall)
             )?;
         }
         for a in &self.attempts {
-            let p = &a.phases;
-            let phases: Vec<String> = [
-                ("phase 1", p.isolation),
-                ("phase 2", p.decomposition),
-                ("phase 3", p.parameters),
-                ("phase 4", p.planning),
-            ]
-            .iter()
-            .filter_map(|(name, d)| d.map(|d| format!("{name} {} ms", ms(d))))
-            .collect();
             write!(f, "  attempt {}: {} ms", a.attempt, ms(a.wall))?;
-            if !phases.is_empty() {
-                write!(f, "; {}", phases.join(", "))?;
+            let p = a.phases;
+            let phases = [p.isolation, p.decomposition, p.parameters, p.planning];
+            for (i, d) in phases.iter().enumerate() {
+                if let Some(d) = d {
+                    write!(f, "; phase {} {} ms", i + 1, ms(*d))?;
+                }
             }
             if let Some(planned) = a.planned {
                 write!(f, "; {planned} planned function(s)")?;
@@ -530,12 +548,16 @@ impl fmt::Display for BuildSummary {
                     RootResult::Failed => "failed",
                     RootResult::Ended => "ended",
                 };
-                let stage = root.last_stage.map_or_else(
-                    || "before stage 1".to_owned(),
-                    |s| format!("at {}", stage_text(s)),
-                );
-                let wall = ms(root.wall);
-                write!(f, "; root validation {result} {stage} in {wall} ms")?;
+                let stage = match root.last_stage {
+                    None => "before stage 1".to_owned(),
+                    Some(RootStage::Correctness) => "at stage 1".to_owned(),
+                    Some(RootStage::Extraction { round }) => format!("at stage 2 round {round}"),
+                };
+                write!(
+                    f,
+                    "; root validation {result} {stage} in {} ms",
+                    ms(root.wall)
+                )?;
             }
             writeln!(f)?;
         }
@@ -553,68 +575,62 @@ impl fmt::Display for BuildSummary {
     }
 }
 
-/// A start and, once it ended, an end.
+/// A start and, once it ended, an end: its wall time runs until `at` while it is open.
 #[derive(Debug, Clone, Copy)]
-struct Timed {
-    start: Instant,
-    end: Option<Instant>,
-}
+struct Timed(Instant, Option<Instant>);
 
 impl Timed {
     fn now() -> Self {
-        Self {
-            start: Instant::now(),
-            end: None,
-        }
+        Self(Instant::now(), None)
     }
 
     fn end(&mut self) {
-        self.end.get_or_insert_with(Instant::now);
+        self.1.get_or_insert_with(Instant::now);
     }
 
-    /// Until its end, or until `at` while it is still open.
     fn wall(&self, at: Instant) -> Duration {
-        self.end.unwrap_or(at).saturating_duration_since(self.start)
+        self.1.unwrap_or(at).saturating_duration_since(self.0)
     }
 }
 
-#[derive(Debug)]
-struct AttemptState {
-    attempt: u8,
-    timed: Timed,
-    planned: Option<usize>,
-    phases: [Option<Timed>; 4],
-    root: Option<(Timed, Option<RootStage>, RootResult)>,
-}
+/// One attempt as recorded: its summary (walls filled in when read) and its timers (the
+/// attempt, Phases 1–4, root validation).
+type AttemptState = (AttemptSummary, Timed, [Option<Timed>; 4], Option<Timed>);
 
 #[derive(Debug)]
-struct FunctionState {
-    attempt: u8,
-    function: String,
-    timed: Timed,
-    tries: Vec<TryOutcome>,
-    outcome: FunctionOutcome,
-}
-
-#[derive(Debug, Default)]
 struct State {
+    start: Instant,
+    rule: StopRule,
+    /// The build's budget: whether a model call was reserved (sent) at all.
+    budget: Option<Arc<BuildBudget>>,
     attempts: Vec<AttemptState>,
-    functions: Vec<FunctionState>,
+    functions: Vec<(FunctionRecord, Timed)>,
     save: Option<Timed>,
 }
 
-/// Collects a build's summary as it runs, outside the pipeline future: what it holds survives
-/// the wall-time cap dropping that future (a function in progress then reads `interrupted`
-/// with the tries it entered, and open times run until the summary is taken). Functions,
-/// phases and root validation are recorded into the latest attempt, tries into the latest
-/// function (the driver runs them one at a time).
-#[derive(Debug)]
-pub(crate) struct Recorder {
-    start: Instant,
-    state: Mutex<State>,
+impl State {
+    fn new(start: Instant, rule: StopRule) -> Self {
+        Self {
+            start,
+            rule,
+            budget: None,
+            attempts: Vec::new(),
+            functions: Vec::new(),
+            save: None,
+        }
+    }
 }
 
-/// Which slot of [`AttemptState::phases`] a phase is.
+/// Collects a build's summary as it runs, outside the pipeline future: what it holds survives
+/// the wall-time cap dropping that future and, through a [`SummaryHandle`], the caller
+/// dropping the whole build (a function in progress then reads `interrupted` with the tries it
+/// entered, and open times run until the summary is taken). Functions, phases and root
+/// validation are recorded into the latest attempt, tries into the latest function (the driver
+/// runs them one at a time).
+#[derive(Debug)]
+pub(crate) struct Recorder(Mutex<State>);
+
+/// Which slot of an attempt's phase timers a phase is.
 fn phase_slot(phase: Phase) -> Option<usize> {
     match phase {
         Phase::Isolation => Some(0),
@@ -626,107 +642,106 @@ fn phase_slot(phase: Phase) -> Option<usize> {
 }
 
 impl Recorder {
-    pub(crate) fn new(start: Instant) -> Self {
-        Self {
-            start,
-            state: Mutex::default(),
-        }
+    pub(crate) fn new(start: Instant, rule: StopRule) -> Self {
+        Self(Mutex::new(State::new(start, rule)))
     }
 
     fn with<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
-        f(&mut self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner))
+        f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    fn attempt<T>(&self, f: impl FnOnce(&mut AttemptState) -> T) -> Option<T> {
-        self.with(|s| s.attempts.last_mut().map(f))
+    fn attempt(&self, f: impl FnOnce(&mut AttemptState)) {
+        self.with(|s| s.attempts.last_mut().map(f));
     }
 
-    fn function(&self, f: impl FnOnce(&mut FunctionState)) {
+    fn function(&self, f: impl FnOnce(&mut (FunctionRecord, Timed))) {
         self.with(|s| s.functions.last_mut().map(f));
     }
 
-    pub(crate) fn attempt_started(&self, attempt: u8) {
+    /// Starts over for a build from `start` with `rule`, whose calls `budget` meters.
+    pub(crate) fn begin(&self, start: Instant, rule: StopRule, budget: Arc<BuildBudget>) {
         self.with(|s| {
-            s.attempts.push(AttemptState {
-                attempt,
-                timed: Timed::now(),
-                planned: None,
-                phases: [None; 4],
-                root: None,
-            });
+            *s = State::new(start, rule);
+            s.budget = Some(budget);
         });
     }
 
+    pub(crate) fn attempt_started(&self, attempt: u8) {
+        let state = (AttemptSummary::new(attempt), Timed::now(), [None; 4], None);
+        self.with(|s| s.attempts.push(state));
+    }
+
     pub(crate) fn attempt_ended(&self) {
-        self.attempt(|a| a.timed.end());
+        self.attempt(|a| a.1.end());
     }
 
-    pub(crate) fn phase_started(&self, phase: Phase) {
-        if let Some(i) = phase_slot(phase) {
-            self.attempt(|a| a.phases[i] = Some(Timed::now()));
+    /// Starts `phase`'s timer (Phases 1–4; others are ignored); it ends when the returned guard
+    /// is dropped (returned or cancelled).
+    pub(crate) fn phase(&self, phase: Phase) -> PhaseTimer<'_> {
+        let slot = phase_slot(phase);
+        if let Some(i) = slot {
+            self.attempt(|a| a.2[i] = Some(Timed::now()));
         }
-    }
-
-    pub(crate) fn phase_ended(&self, phase: Phase) {
-        if let Some(i) = phase_slot(phase) {
-            self.attempt(|a| a.phases[i].as_mut().map(Timed::end));
-        }
+        PhaseTimer(self, slot)
     }
 
     pub(crate) fn planned(&self, planned: usize) {
-        self.attempt(|a| a.planned = Some(planned));
+        self.attempt(|a| a.0.planned = Some(planned));
     }
 
     pub(crate) fn function_started(&self, function: &str) {
         self.with(|s| {
-            let attempt = s.attempts.last().map_or(0, |a| a.attempt);
-            s.functions.push(FunctionState {
+            let attempt = s.attempts.last().map_or(0, |a| a.0.attempt);
+            let record = FunctionRecord {
                 attempt,
                 function: function.to_owned(),
-                timed: Timed::now(),
-                tries: Vec::new(),
                 outcome: FunctionOutcome::Interrupted,
-            });
+                tries: Vec::new(),
+                wall: Duration::ZERO,
+            };
+            s.functions.push((record, Timed::now()));
         });
     }
 
     pub(crate) fn function_ended(&self, outcome: FunctionOutcome) {
         self.function(|f| {
-            f.timed.end();
-            f.outcome = outcome;
+            f.1.end();
+            f.0.outcome = outcome;
         });
     }
 
     /// A try entered: `interrupted` until [`Self::try_ended`] says otherwise.
     pub(crate) fn try_started(&self) {
-        self.function(|f| f.tries.push(TryOutcome::Interrupted));
+        self.function(|f| f.0.tries.push(TryOutcome::Interrupted));
     }
 
     pub(crate) fn try_ended(&self, outcome: TryOutcome) {
         self.function(|f| {
-            if let Some(last) = f.tries.last_mut() {
-                *last = outcome;
+            if let Some(t) = f.0.tries.last_mut() {
+                *t = outcome;
             }
         });
     }
 
     pub(crate) fn root_started(&self) {
-        self.attempt(|a| a.root = Some((Timed::now(), None, RootResult::Ended)));
+        self.attempt(|a| {
+            a.0.root = Some(RootSummary {
+                wall: Duration::ZERO,
+                last_stage: None,
+                result: RootResult::Ended,
+            });
+            a.3 = Some(Timed::now());
+        });
     }
 
     pub(crate) fn root_stage(&self, stage: RootStage) {
-        self.attempt(|a| a.root.as_mut().map(|r| r.1 = Some(stage)));
+        self.attempt(|a| a.0.root.iter_mut().for_each(|r| r.last_stage = Some(stage)));
     }
 
     pub(crate) fn root_ended(&self, result: RootResult) {
         self.attempt(|a| {
-            a.root.as_mut().map(|r| {
-                r.0.end();
-                r.2 = result;
-            })
+            a.0.root.iter_mut().for_each(|r| r.result = result);
+            a.3.iter_mut().for_each(Timed::end);
         });
     }
 
@@ -735,68 +750,100 @@ impl Recorder {
     }
 
     pub(crate) fn save_ended(&self) {
-        self.with(|s| s.save.as_mut().map(Timed::end));
+        self.with(|s| s.save.iter_mut().for_each(Timed::end));
     }
 
     /// The early stop (D66 A6): the latest attempt's functions failing after N tries, over its
-    /// planned count, strictly above the share limit.
-    pub(crate) fn early_stop(&self, rule: &StopRule) -> Option<EarlyStop> {
-        let summary = self.summary(*rule);
+    /// planned count, strictly above the share limit, named by the function that just ended.
+    pub(crate) fn early_stop(&self) -> Option<EarlyStop> {
+        let summary = self.summary();
+        let rule = summary.rule;
         let attempt = summary.attempts.last()?;
-        let shares = shares(rule, &summary.functions, std::slice::from_ref(attempt));
-        let (attempt, failing, planned) = shares.first().copied()?;
-        rule.share_over(failing, planned).then_some(EarlyStop {
-            attempt,
+        let (failing, planned) = share(&rule, &summary.functions, attempt)?;
+        let last = summary.functions.last()?;
+        rule.share_over(failing, planned).then(|| EarlyStop {
+            attempt: attempt.attempt,
             failing,
             planned,
-            rule: *rule,
+            function: last.function.clone(),
+            outcome: last.outcome,
+            tries: last.try_count(),
+            rule,
         })
     }
 
-    /// The summary now, with `rule`'s verdict; open times run until now.
-    pub(crate) fn summary(&self, rule: StopRule) -> BuildSummary {
+    /// The summary now, with the rule's verdict; open times run until now. Empty (no records)
+    /// while the build has reserved no model call (D66 A4).
+    pub(crate) fn summary(&self) -> BuildSummary {
         let at = Instant::now();
         self.with(|s| {
+            let total = at.saturating_duration_since(s.start);
+            if !s.budget.as_ref().is_some_and(|b| b.reached_a_call()) {
+                return BuildSummary::empty(s.rule, total);
+            }
             let functions: Vec<FunctionRecord> = (s.functions.iter())
-                .map(|f| FunctionRecord {
-                    attempt: f.attempt,
-                    function: f.function.clone(),
-                    outcome: f.outcome,
-                    tries: f.tries.clone(),
-                    wall: f.timed.wall(at),
+                .map(|(r, t)| FunctionRecord {
+                    wall: t.wall(at),
+                    ..r.clone()
                 })
                 .collect();
             let attempts: Vec<AttemptSummary> = (s.attempts.iter())
-                .map(|a| {
-                    let phase = |i: usize| a.phases[i].map(|t| t.wall(at));
-                    AttemptSummary {
-                        attempt: a.attempt,
-                        wall: a.timed.wall(at),
-                        planned: a.planned,
-                        phases: PhaseTimes {
-                            isolation: phase(0),
-                            decomposition: phase(1),
-                            parameters: phase(2),
-                            planning: phase(3),
-                        },
-                        root: a.root.map(|(t, last_stage, result)| RootSummary {
-                            wall: t.wall(at),
-                            last_stage,
-                            result,
-                        }),
+                .map(|(a, t, phases, root)| {
+                    let p = |i: usize| phases[i].map(|t| t.wall(at));
+                    let mut a = a.clone();
+                    a.wall = t.wall(at);
+                    a.phases = PhaseTimes {
+                        isolation: p(0),
+                        decomposition: p(1),
+                        parameters: p(2),
+                        planning: p(3),
+                    };
+                    if let (Some(r), Some(t)) = (a.root.as_mut(), root) {
+                        r.wall = t.wall(at);
                     }
+                    a
                 })
                 .collect();
-            let verdict = verdict(&rule, &functions, &attempts);
             BuildSummary {
+                verdict: verdict(&s.rule, &functions, &attempts),
                 functions,
                 attempts,
-                total: at.saturating_duration_since(self.start),
+                total,
                 save: s.save.map(|t| t.wall(at)),
-                rule,
-                verdict,
+                rule: s.rule,
             }
         })
+    }
+}
+
+/// Ends a phase's timer in the build summary when dropped (D66).
+pub(crate) struct PhaseTimer<'a>(&'a Recorder, Option<usize>);
+
+impl Drop for PhaseTimer<'_> {
+    fn drop(&mut self) {
+        if let Some(i) = self.1 {
+            self.0.attempt(|a| a.2[i].iter_mut().for_each(Timed::end));
+        }
+    }
+}
+
+/// A caller's read side of one build's summary (D66 A8): pass it in [`crate::BuildEnv`]'s
+/// `summary` and read [`Self::snapshot`] even after dropping the build's future (a signal),
+/// when no [`crate::BuildOutcome`] or [`crate::BuildFailure`] carries it. One handle per build:
+/// a build started with it starts it over.
+#[derive(Debug, Clone)]
+pub struct SummaryHandle(pub(crate) Arc<Recorder>);
+
+impl Default for SummaryHandle {
+    fn default() -> Self {
+        Self(Arc::new(Recorder::new(Instant::now(), StopRule::default())))
+    }
+}
+
+impl SummaryHandle {
+    /// The summary so far (open times run until now; empty before the first model call).
+    pub fn snapshot(&self) -> BuildSummary {
+        self.0.summary()
     }
 }
 

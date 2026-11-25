@@ -65,7 +65,7 @@ pub mod prompts;
 mod reply;
 pub mod root;
 pub mod store;
-pub mod summary;
+mod summary;
 #[cfg(test)]
 mod test_support;
 pub mod validate;
@@ -92,6 +92,7 @@ pub use root::{
 };
 pub use store::{CacheStore, LoadEnv, LoadedCache, StoreError, StoreKey};
 pub use summary::{
-    AttemptSummary, BuildSummary, EarlyStop, FunctionOutcome, FunctionRecord, PhaseTimes,
-    RootResult, RootSummary, StopReason, StopRule, StopVerdict, TryOutcome,
+    AttemptSummary, BuildSummary, EarlyStop, FunctionOutcome, FunctionRecord, MedianTries,
+    PhaseTimes, RootResult, RootSummary, StopReason, StopRule, StopVerdict, SummaryHandle,
+    TryOutcome,
 };

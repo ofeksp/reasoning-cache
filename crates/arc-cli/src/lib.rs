@@ -77,16 +77,14 @@ pub fn run(args: Vec<OsString>, env: &Env) -> ExitCode {
             }
             say(&roles(&lookup));
         }
-        Command::Build(build_args) => {
+        Command::Build(mut build_args) => {
             let result = env
                 .check()
                 .and_then(|()| trace::level(build_args.trace, &lookup))
                 .map_err(build::RunError::from)
                 .and_then(|level| {
-                    // D66: a subscriber only when asked (`--trace` or `ARC_TRACE`).
-                    if let Some(level) = level {
-                        trace::install(level);
-                    }
+                    // D66: the flag, else `ARC_TRACE`; the build's runtime traces at it.
+                    build_args.trace = level;
                     build::run(&build_args, &lookup)
                 });
             if let Err(e) = result {

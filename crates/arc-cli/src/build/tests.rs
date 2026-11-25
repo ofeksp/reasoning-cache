@@ -164,6 +164,7 @@ async fn build_with(
         embedder: fake_embedder(),
         key,
         function_build: warm_build_config(&store),
+        summary: SummaryHandle::default(),
     };
     let result = execute(args, &inputs, &store, built, &mut out).await;
     (fake, String::from_utf8(out).unwrap(), result)
@@ -287,10 +288,7 @@ fn the_failure_printer_escapes_and_cuts() {
         spent: MicroUsd(1),
         reserved: MicroUsd::ZERO,
         usage: arc_build::PipelineUsage::default(),
-        summary: Box::new(BuildSummary::empty(
-            arc_build::StopRule::default(),
-            Duration::ZERO,
-        )),
+        summary: Box::new(BuildSummary::for_tests()),
     };
     let text = failure_text(&failure);
     assert!(text.contains(escaped), "{text}");
@@ -308,10 +306,7 @@ fn the_failure_printer_escapes_and_cuts() {
         spent: MicroUsd::ZERO,
         reserved: MicroUsd::ZERO,
         usage: arc_build::PipelineUsage::default(),
-        summary: Box::new(BuildSummary::empty(
-            arc_build::StopRule::default(),
-            Duration::ZERO,
-        )),
+        summary: Box::new(BuildSummary::for_tests()),
     };
     let text = failure_text(&failure);
     assert!(text.contains("--store"), "{text}");
@@ -334,10 +329,7 @@ fn the_failure_printer_shows_reserved_spend() {
         spent: MicroUsd(2_000_000),
         reserved,
         usage: arc_build::PipelineUsage::default(),
-        summary: Box::new(BuildSummary::empty(
-            arc_build::StopRule::default(),
-            Duration::ZERO,
-        )),
+        summary: Box::new(BuildSummary::for_tests()),
     };
     let text = failure_text(&failure(MicroUsd(30_000)));
     assert!(
@@ -420,10 +412,7 @@ fn a_locked_store_says_how_to_proceed() {
         spent: MicroUsd::ZERO,
         reserved: MicroUsd::ZERO,
         usage: arc_build::PipelineUsage::default(),
-        summary: Box::new(BuildSummary::empty(
-            arc_build::StopRule::default(),
-            Duration::ZERO,
-        )),
+        summary: Box::new(BuildSummary::for_tests()),
     };
     let text = failure_text(&failure);
     assert!(
@@ -553,6 +542,7 @@ async fn execute_ends_the_client_after_the_build() {
         embedder: fake_embedder(),
         key,
         function_build: warm_build_config(&store),
+        summary: SummaryHandle::default(),
     };
     let e = execute(&build_args(false), &inputs, &store, built, &mut out)
         .await
@@ -857,7 +847,7 @@ fn the_exit_status_follows_the_verdict_in_order() {
 /// started), with the stop advice when the verdict is `stop`.
 #[test]
 fn the_summary_is_printed_after_a_model_call_with_the_stop_advice() {
-    let empty = BuildSummary::empty(arc_build::StopRule::default(), Duration::ZERO);
+    let empty = BuildSummary::for_tests();
     assert_eq!(summary_text(&empty), None);
     let mut ran = empty;
     ran.attempts.push(arc_build::AttemptSummary::for_tests(1));
@@ -866,12 +856,52 @@ fn the_summary_is_printed_after_a_model_call_with_the_stop_advice() {
     assert!(text.contains("stop rule: continue"), "{text}");
     assert!(!text.contains(STOP_ADVICE), "{text}");
     ran.verdict = arc_build::StopVerdict::Stop {
-        reasons: vec![arc_build::StopReason::MedianTries { median_halves: 7 }],
+        reasons: vec![arc_build::StopReason::FailingShare {
+            attempt: 1,
+            failing: 2,
+            planned: 3,
+        }],
     };
     let text = summary_text(&ran).unwrap();
     assert!(
-        text.contains("stop (median tries 3.5 is above the limit)"),
+        text.contains("stop (attempt 1: 2 of 3 planned function(s) failing)"),
         "{text}"
     );
     assert!(text.ends_with(STOP_ADVICE), "{text}");
+}
+
+/// D66 A8 (reviewer-tests M1): an early stop exits 3 and prints no outcome.
+#[tokio::test(flavor = "multi_thread")]
+async fn rt_execute_exits_3_on_an_early_stop() {
+    let s = script(ROOT_LM_RS, None);
+    let mut replies = s[..4].to_vec();
+    replies.extend([
+        "not json".to_owned(),
+        "not json".to_owned(),
+        "not json".to_owned(),
+    ]);
+    let (_fake, out, result) = build_with(&build_args(false), &replies).await;
+    let e = result.unwrap_err();
+    assert_eq!(e.code, 3, "{e}");
+    assert!(e.message.contains("stop rule ended the build early"), "{e}");
+    assert!(out.is_empty(), "{out}");
+}
+
+/// D66 A8 (reviewer-tests M1): a saved cache whose verdict is `stop` (median 4 > 3) exits 3,
+/// the outcome stays on stdout.
+#[tokio::test(flavor = "multi_thread")]
+async fn rt_execute_exits_3_for_a_saved_cache_whose_verdict_is_stop() {
+    let s = script(ROOT_LM_RS, None);
+    let no = json!({"pass": false, "critiques": ["again"]}).to_string();
+    let mut replies = s[..5].to_vec();
+    for _ in 0..3 {
+        replies.push(no.clone());
+        replies.push(s[4].clone());
+    }
+    replies.extend(s[5..].iter().cloned());
+    let (_fake, out, result) = build_with(&build_args(false), &replies).await;
+    let e = result.unwrap_err();
+    assert_eq!(e.code, 3, "{e}");
+    assert!(e.message.contains("the stop rule says stop"), "{e}");
+    assert!(out.contains(&format!("function: {ROOT}")), "{out}");
 }

@@ -1857,13 +1857,13 @@ impl HoldsSettlement {
 
 /// Wait (bounded) until the run of `client` is latched, without awaiting any call.
 async fn wait_for_latch(client: &LlmClient, path: &Path) -> StopReason {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(reason) = client.latch.get() {
             return reason;
         }
         assert!(
-            Instant::now() < deadline,
+            std::time::Instant::now() < deadline,
             "the guard work never latched; ledger: {:?}",
             kinds(path)
         );
