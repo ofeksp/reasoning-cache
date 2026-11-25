@@ -18,7 +18,9 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use arc_build::{BuildEnv, CacheStore, LoadEnv, RootTexts, StoreKey, build_cache};
+use arc_build::{
+    BuildEnv, CacheStore, EmbedderIdentity, LoadEnv, RootTexts, StoreKey, build_cache,
+};
 use arc_core::{Context, ContextConfig, Outputs};
 use arc_embed::{Embedder, FakeEmbedder};
 use arc_host::{Executor, FunctionBuildConfig, HostConfig, SourceGate};
@@ -175,6 +177,7 @@ async fn rebuilds_gsm8k_and_serves_it_from_disk() {
         client(&models),
         client(&judge),
         Arc::clone(&embedder),
+        EmbedderIdentity::for_tests(DIM),
         build_config(&store),
     );
     env.builder.extraction_round_trips = 2;
@@ -226,6 +229,7 @@ async fn rebuilds_gsm8k_and_serves_it_from_disk() {
         gate: Arc::new(SourceGate::default()),
         config: Arc::new(env.builder.clone()),
         embedder: Arc::clone(&embedder),
+        embedder_identity: EmbedderIdentity::for_tests(DIM),
         entry_min_score: 0.5,
     };
     let store_handle = CacheStore::new(&store, StoreKey::at(&key_path).unwrap());

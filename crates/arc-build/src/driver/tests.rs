@@ -104,8 +104,14 @@ impl Rig {
             Arc::new(LlmClient::fake(RoleConfigs::defaults(), Arc::clone(fake)))
         };
         let embedder = Arc::new(FakeEmbedder::new(256).unwrap());
-        let mut env = BuildEnv::new(client(&models), client(&judge), embedder, build_config())
-            .with_build_fn(memo_build);
+        let mut env = BuildEnv::new(
+            client(&models),
+            client(&judge),
+            embedder,
+            EmbedderIdentity::for_tests(256),
+            build_config(),
+        )
+        .with_build_fn(memo_build);
         env.builder = cfg;
         env.primitives = Some((client(&prims), LlmPrimitivesConfig::default()));
         Self {
@@ -156,6 +162,7 @@ impl Rig {
             gate: Arc::new(SourceGate::default()),
             config: Arc::new(self.env.builder.clone()),
             embedder: Arc::clone(&self.env.embedder),
+            embedder_identity: self.env.embedder_identity.clone(),
             entry_min_score: 0.5,
         };
         CacheStore::new(self.store(), self.key())
@@ -261,6 +268,30 @@ async fn d2_caller_errors_are_refused_before_any_call() {
     // Each case breaks one thing of a setup that otherwise builds (scripted in full), and must
     // be refused for that reason, with nothing sent and no store directory created.
     let cases: Vec<(&str, &str, Setup)> = vec![
+        (
+            "declared S id outside the pattern (D67 b)",
+            "a source model id is not of the form [A-Za-z0-9._:-]{1,64}",
+            Box::new(|e| {
+                e.source_model = Some("claude opus".into());
+                seed_texts()
+            }),
+        ),
+        (
+            "key-like declared S id (D67 b)",
+            "provenance: it may hold a secret (an API key)",
+            Box::new(|e| {
+                e.source_model = Some("sk-ant-api03-SYNTHETICTESTKEY".into());
+                seed_texts()
+            }),
+        ),
+        (
+            "embedder identity of another dimension (D67 b)",
+            "the embedder identity has dimension 128, the embedder 256",
+            Box::new(|e| {
+                e.embedder_identity = EmbedderIdentity::for_tests(128);
+                seed_texts()
+            }),
+        ),
         (
             "blank query",
             "the query is empty",

@@ -16,6 +16,7 @@ use arc_llm::FakeTransport;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::embedder::Selected;
 
 const ROOT_LM_RS: &str = include_str!("../../tests/data/root_lm.rs");
 const ROOT: &str =
@@ -45,11 +46,17 @@ fn fake_embedder() -> Arc<dyn Embedder> {
     Arc::new(FakeEmbedder::new(EMBEDDING_DIM).unwrap())
 }
 
+/// The fake embedder's test identity (D67 b, `test-support`).
+fn fake_identity() -> EmbedderIdentity {
+    EmbedderIdentity::for_tests(EMBEDDING_DIM)
+}
+
 /// An embedder setup that loads without weights (B4: the guard tests reach their guards).
 #[allow(clippy::unnecessary_wraps, reason = "the `embedder::Setup` signature")]
 fn loads(_: &BuildArgs, _: &Path, _: &dyn Fn(&str) -> Option<String>) -> Result<Selected, String> {
     Ok(Selected {
         embedder: fake_embedder(),
+        identity: fake_identity(),
         line: "embedder: test fake".to_owned(),
     })
 }
@@ -168,6 +175,7 @@ async fn build_with(
     let built = Built {
         client,
         embedder: fake_embedder(),
+        identity: fake_identity(),
         key,
         function_build: warm_build_config(&store),
         summary: SummaryHandle::default(),
@@ -399,6 +407,7 @@ fn build_env_keeps_the_default_build_cap() {
         let env = build_env(
             Arc::clone(&client),
             fake_embedder(),
+            fake_identity(),
             FunctionBuildConfig::new(dir.path()),
             primitives,
         );
@@ -546,6 +555,7 @@ async fn execute_ends_the_client_after_the_build() {
     let built = Built {
         client,
         embedder: fake_embedder(),
+        identity: fake_identity(),
         key,
         function_build: warm_build_config(&store),
         summary: SummaryHandle::default(),

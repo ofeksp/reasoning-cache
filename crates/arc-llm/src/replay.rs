@@ -80,6 +80,12 @@ pub enum RecordError {
 /// Substrings that never appear in a fixture (checked case-insensitively).
 const FORBIDDEN: [&str; 2] = ["sk-ant-", "x-api-key"];
 
+/// Whether `text` holds one of [`FORBIDDEN`], in any case.
+pub(crate) fn has_forbidden(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    FORBIDDEN.iter().any(|f| lower.contains(f))
+}
+
 /// A request and its recorded responses. Version 2 is
 /// `{"v": 2, "request": …, "responses": [{"status": …, "body": …}, …]}` (at least one
 /// response; an error response may add `"retry_after_secs"`); version 1
@@ -614,8 +620,7 @@ impl<T: Transport> RecordingTransport<T> {
     }
 
     fn is_secret(&self, text: &str) -> bool {
-        let lower = text.to_ascii_lowercase();
-        FORBIDDEN.iter().any(|f| lower.contains(f))
+        has_forbidden(text)
             || self
                 .secrets
                 .iter()

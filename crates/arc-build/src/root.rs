@@ -18,7 +18,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use arc_core::{DescriptionRegistry, Outputs, RegistryError};
+use arc_core::{DescriptionRegistry, Outputs, RegistryError, Value};
 use arc_embed::Embedder;
 use arc_host::{CacheModule, ComponentDigest};
 use arc_llm::Role;
@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::Instrument as _;
 
-use crate::artifacts::{Analysis, Parameter, PlannedFunction};
+use crate::artifacts::{Analysis, Contracts, Parameter, PlannedFunction};
 use crate::cost::CostCapError;
 use crate::error::{Phase, PhaseError};
 use crate::implement::{Feedback, HostEnv, HostFault, RunError, run_function};
@@ -79,6 +79,16 @@ pub struct EntryRecord {
     pub template: String,
     /// The parameter specs, in slot order (IS2's extractor reads them, §2.2.2).
     pub parameters: Vec<ParameterSpec>,
+    /// Phase 3's contracts (D67 a): per parameter in slot order, the answer's, the conditions
+    /// and `other_conditions`; serve checks extracted values with them (D67 b).
+    pub contracts: Contracts,
+    /// The root's planned output that holds the answer: its only one, or `None` when it has
+    /// several (D67 b; matching outputs against the golden label could pick one that only
+    /// coincides with the answer).
+    pub answer_output: Option<String>,
+    /// The distinct value tuples, in slot order, that passed Stage 1 and each passing Stage 2
+    /// round, in that order (at most `1 + N`; integer leaves canonical, D67 a, b).
+    pub tested: Vec<Vec<Value>>,
 }
 
 /// A root that passed Stage 1 and every Stage 2 round (D44 a). Only
@@ -92,7 +102,7 @@ pub struct EntryRecord {
 /// ```
 #[derive(Debug, Clone)]
 pub struct ValidatedRoot {
-    record: EntryRecord,
+    record: Box<EntryRecord>,
     query: String,
 }
 
@@ -239,7 +249,7 @@ pub enum RootError {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExtractionReply {
-    values: Vec<arc_core::Value>,
+    values: Vec<Value>,
 }
 
 /// What one validation runs with, after the caller checks.
@@ -297,13 +307,18 @@ impl Builder {
         let descriptions: Vec<&str> = params.iter().map(|p| p.description.as_str()).collect();
         let contracts = &analysis.contracts;
         // The seeds passed `root_inputs`; integer leaves are dispatched as integers (D67 a).
-        let phase3: Outputs = (params.iter().zip(&contracts.parameters))
+        let seed: Vec<Value> = (params.iter().zip(&contracts.parameters))
             .map(|(p, contract)| {
                 let mut value = p.value.clone();
                 validate::contract::canonicalize(contract, &mut value);
-                (p.description.clone(), value)
+                value
             })
             .collect();
+        let phase3: Outputs = (descriptions.iter().zip(&seed))
+            .map(|(d, v)| ((*d).to_owned(), v.clone()))
+            .collect();
+        // D67 b: the distinct tuples that passed, in slot order.
+        let mut tested = vec![seed];
         let failed = |stage, reason, extracted| {
             Ok(RootValidation::Failed(RootFailure {
                 stage,
@@ -325,7 +340,7 @@ impl Builder {
                     Ok(values) => values,
                     Err(problems) => {
                         let reason = RootFailReason::ExtractionInvalid { problems };
-                        return Ok(Some((reason, None)));
+                        return Ok(Err((reason, None)));
                     }
                 };
                 // D67 a (B4): T's values must fit Phase 3's contracts before the root runs;
@@ -334,24 +349,38 @@ impl Builder {
                 let violations = check(contracts, &descriptions, &mut extracted);
                 if !violations.is_empty() {
                     let reason = RootFailReason::ContractBroken { violations };
-                    return Ok(Some((reason, Some(extracted))));
+                    return Ok(Err((reason, Some(extracted))));
                 }
+                let tuple: Vec<Value> = (descriptions.iter())
+                    .map(|d| extracted.get(*d).cloned().unwrap_or(Value::Null))
+                    .collect();
                 let failed = root.check(stage, extracted.clone()).await?;
-                Ok::<_, RootError>(failed.map(|reason| (reason, Some(extracted))))
+                Ok::<_, RootError>(match failed {
+                    Some(reason) => Err((reason, Some(extracted))),
+                    None => Ok(tuple),
+                })
             };
             let round_trip = round_trip.instrument(tracing::info_span!("stage2", round));
-            if let Some((reason, extracted)) = round_trip.await? {
-                return failed(stage, reason, extracted);
+            match round_trip.await? {
+                Ok(tuple) if !tested.contains(&tuple) => tested.push(tuple),
+                Ok(_) => {}
+                Err((reason, extracted)) => return failed(stage, reason, extracted),
             }
         }
         Ok(RootValidation::Passed(ValidatedRoot {
-            record: EntryRecord {
+            record: Box::new(EntryRecord {
                 root: function.description.clone(),
                 component: root.component.clone(),
                 digest: root.module.digest(),
                 template: analysis.parameters.template.clone(),
                 parameters: specs,
-            },
+                contracts: contracts.clone(),
+                answer_output: match function.outputs.as_slice() {
+                    [only] => Some(only.clone()),
+                    _ => None,
+                },
+                tested,
+            }),
             query: query.to_owned(),
         }))
     }
@@ -514,7 +543,7 @@ fn evidence(run: &CandidateRun) -> Option<Vec<u8>> {
 /// T's positional `values` as the payload (D61 e): `values[k-1]` under the k-th parameter's
 /// description, records decoded ([`crate::reply::decode_value`]). A wrong count or a repeated
 /// record name is a problem, re-asked (D61 f 3: no subset schema states a length).
-fn extracted(values: Vec<arc_core::Value>, specs: &[ParameterSpec]) -> (Outputs, Vec<String>) {
+fn extracted(values: Vec<Value>, specs: &[ParameterSpec]) -> (Outputs, Vec<String>) {
     let (n, want) = (values.len(), specs.len());
     let mut problems = Vec::new();
     if n != want {
@@ -601,7 +630,7 @@ impl EntryPoints {
     /// a dropped future the registry is unchanged. The embedding runs in a blocking task.
     pub async fn register(&mut self, root: &ValidatedRoot) -> Result<(), EntryPointError> {
         let current = Arc::clone(&self.registry);
-        let record = Arc::new(root.record.clone());
+        let record = Arc::new(EntryRecord::clone(&root.record));
         let query = root.query.clone();
         let next = tokio::task::spawn_blocking(move || {
             let mut next = DescriptionRegistry::clone(&current);

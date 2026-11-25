@@ -20,7 +20,7 @@ use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use arc_build::{CacheStore, LOCK_FILE, LoadEnv, StoreKey};
+use arc_build::{CacheStore, EmbedderIdentity, LOCK_FILE, LoadEnv, StoreKey};
 use arc_embed::{
     EMBEDDING_DIM, Embedder, EmbeddingProfile, PROFILE_MARKER, RecordedEmbedder, record_file_name,
 };
@@ -287,12 +287,26 @@ fn c1_a_replayed_build_prints_its_outcome_and_the_store_loads() {
         gate: Arc::new(SourceGate::default()),
         config: Arc::new(arc_build::BuilderConfig::default()),
         embedder: recorded_embedder(&fixtures),
+        embedder_identity: recorded_identity(),
         entry_min_score: 0.5,
     };
     let loaded = CacheStore::new(&store, StoreKey::at(&key_path).unwrap())
         .load(&load_env)
         .unwrap_or_else(|e| panic!("load failed: {e}"));
     assert!(loaded.library.registry().get_exact(ROOT).is_some());
+    // D67 b (C1, C3): `arc build` declares no S model (`--source-model` is 08g's), so the
+    // provenance says `unknown`; it loaded under the printed recorded profile.
+    let source = loaded.provenance.model(arc_llm::Role::Source);
+    assert_eq!(source, Some(("unknown", &[][..])));
+    let other = EmbedderIdentity::of(&EmbeddingProfile::pinned_gemma(256).unwrap());
+    let refused = CacheStore::new(&store, StoreKey::at(&key_path).unwrap()).load(&LoadEnv {
+        embedder_identity: other,
+        ..load_env
+    });
+    assert!(
+        matches!(refused, Err(arc_build::StoreError::EmbedderMismatch { .. })),
+        "{refused:?}"
+    );
 }
 
 /// C1, stdout after the save: a closed stdout (`arc build … | head`) still exits 0, and any
@@ -336,6 +350,12 @@ fn c1_a_stdout_error_after_the_save_keeps_the_cache() {
 
 /// The committed records under the pinned 768-d profile (D63 e), as a replayed build's loader
 /// uses them.
+/// The identity `arc build` records for the recorded embedder: the pinned profile it prints (D63 d,
+/// D67 b C3); the loader refuses the cache under any other.
+fn recorded_identity() -> EmbedderIdentity {
+    EmbedderIdentity::of(&EmbeddingProfile::pinned_gemma(EMBEDDING_DIM).unwrap())
+}
+
 fn recorded_embedder(fixtures: &Path) -> Arc<dyn Embedder> {
     let profile = EmbeddingProfile::pinned_gemma(EMBEDDING_DIM).unwrap();
     Arc::new(RecordedEmbedder::open(fixtures.join("embeddings"), &profile).unwrap())
@@ -1226,6 +1246,7 @@ fn b1_replay_uses_recorded_vectors_without_weights() {
         gate: Arc::new(SourceGate::default()),
         config: Arc::new(arc_build::BuilderConfig::default()),
         embedder: recorded_embedder(&fixtures),
+        embedder_identity: recorded_identity(),
         entry_min_score: 0.5,
     };
     let loaded = CacheStore::new(&store, StoreKey::at(&key_path).unwrap())

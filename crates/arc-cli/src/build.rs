@@ -23,8 +23,8 @@ use std::sync::Arc;
 
 use arc_build::store::MANIFEST_FILE;
 use arc_build::{
-    BuildEnv, BuildError, BuildFailure, BuildOutcome, BuildSummary, BuilderConfig, RootTexts,
-    StoreKey, SummaryHandle, build_cache, display_safe,
+    BuildEnv, BuildError, BuildFailure, BuildOutcome, BuildSummary, BuilderConfig,
+    EmbedderIdentity, RootTexts, StoreKey, SummaryHandle, build_cache, display_safe,
 };
 use arc_embed::Embedder;
 use arc_host::{
@@ -34,7 +34,7 @@ use arc_llm::{BudgetError, LlmClient, LlmError, MicroUsd, RoleConfigs, SetupErro
 use sha2::{Digest as _, Sha256};
 
 use crate::args::BuildArgs;
-use crate::embedder::{self, Selected};
+use crate::embedder;
 use crate::input::read_bounded;
 use crate::note;
 
@@ -164,6 +164,7 @@ pub(crate) fn canonical_prefix(absolute: &Path) -> PathBuf {
 pub fn build_env(
     client: Arc<LlmClient>,
     embedder: Arc<dyn Embedder>,
+    identity: EmbedderIdentity,
     function_build: FunctionBuildConfig,
     primitives: bool,
 ) -> BuildEnv {
@@ -171,6 +172,7 @@ pub fn build_env(
         Arc::clone(&client),
         Arc::clone(&client),
         embedder,
+        identity,
         function_build,
     );
     env.primitives = primitives.then(|| (client, LlmPrimitivesConfig::default()));
@@ -537,11 +539,8 @@ pub(crate) fn run_with_key(
             code: INTERRUPTED,
         });
     }
-    let Selected {
-        embedder,
-        line: embedder_line,
-    } = selected.map_err(|e| format!("{e}; nothing was sent"))?;
-    note(&embedder_line);
+    let selected = selected.map_err(|e| format!("{e}; nothing was sent"))?;
+    note(&selected.line);
     let live = match args.replay {
         Some(_) => None,
         None => Some(preflight(&store_dir, lookup, containers, &poll)?),
@@ -572,7 +571,8 @@ pub(crate) fn run_with_key(
     let summary = SummaryHandle::default();
     let parts = Built {
         client,
-        embedder,
+        embedder: selected.embedder,
+        identity: selected.identity,
         key,
         function_build,
         summary: summary.clone(),
@@ -740,6 +740,8 @@ pub(crate) async fn until_stopped<T>(
 pub(crate) struct Built {
     pub(crate) client: Arc<LlmClient>,
     pub(crate) embedder: Arc<dyn Embedder>,
+    /// The embedder's identity (D67 b).
+    pub(crate) identity: EmbedderIdentity,
     pub(crate) key: StoreKey,
     pub(crate) function_build: FunctionBuildConfig,
     /// Where the build records its summary, so a signal can still print it (D66 A8).
@@ -759,6 +761,7 @@ pub(crate) async fn execute(
     let Built {
         client,
         embedder,
+        identity,
         key,
         function_build,
         summary,
@@ -766,6 +769,7 @@ pub(crate) async fn execute(
     let mut env = build_env(
         Arc::clone(&client),
         embedder,
+        identity,
         function_build,
         args.primitives,
     );
