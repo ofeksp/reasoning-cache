@@ -260,7 +260,8 @@ pub enum ExecError {
     #[error("guest exceeded its time budget")]
     Timeout,
     /// The guest hit a store limit (D29): memory or table growth, including the store-wide
-    /// `HostConfig::max_total_memory_bytes` of a whole `do` tree. Embeds a fixed description.
+    /// `HostConfig::max_total_memory_bytes` of a whole `do` tree; or its imports spent
+    /// `HostConfig::max_embed_time` (D60 e). Embeds a fixed description.
     #[error("guest exceeded a resource limit: {0}")]
     ResourceLimit(&'static str),
     /// The guest trapped (D31): `unreachable` (where a Rust panic ends with

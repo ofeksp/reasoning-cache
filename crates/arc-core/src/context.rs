@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arc_embed::Embedder;
 
 use crate::error::ContextError;
-use crate::layer::{Layer, LoadHit};
+use crate::layer::{EmbedMeter, Layer, LoadHit, MAX_EMBED_BATCH};
 use crate::value::{Outputs, Value};
 
 /// Source of process-unique [`Context`] ids, so a [`Frame`] can name its context.
@@ -275,6 +275,31 @@ impl Context {
     /// # Errors
     /// [`ContextError::Embed`] if embedding fails; nothing is pushed.
     pub fn enter(&mut self, payload: Outputs) -> Result<Frame, ContextError> {
+        self.push_payload(payload, MAX_EMBED_BATCH, None)
+    }
+
+    /// As [`Context::enter`], with this context's own embedder called on at most
+    /// `max_batch` keys at a time (clamped to `1..=MAX_EMBED_BATCH`) and `meter` around each
+    /// call, so a caller can bound the time the keys take (arc-host's embedding budget,
+    /// D60 e). An `Err` from `meter` stops the embedding; nothing is pushed.
+    ///
+    /// # Errors
+    /// As [`Context::enter`], plus `meter`'s error as [`ContextError::Embed`].
+    pub fn enter_metered(
+        &mut self,
+        payload: Outputs,
+        max_batch: usize,
+        meter: &dyn EmbedMeter,
+    ) -> Result<Frame, ContextError> {
+        self.push_payload(payload, max_batch, Some(meter))
+    }
+
+    fn push_payload(
+        &mut self,
+        payload: Outputs,
+        max_batch: usize,
+        meter: Option<&dyn EmbedMeter>,
+    ) -> Result<Frame, ContextError> {
         let layer_id = self.next_layer_id;
         // Checked before embedding, so an overflow never spends an embed call.
         let next_layer_id = layer_id
@@ -282,7 +307,7 @@ impl Context {
             .ok_or(ContextError::Internal("layer id counter overflowed"))?;
         // `from_map` builds the layer at the embedder's dimension and rejects vectors
         // of any other, so every pushed layer matches the root.
-        let layer = Layer::from_map(self.embedder.as_ref(), payload)?;
+        let layer = Layer::from_map_metered(self.embedder.as_ref(), payload, max_batch, meter)?;
         self.next_layer_id = next_layer_id;
         self.above.push((layer_id, layer));
         Ok(Frame {
@@ -1220,5 +1245,101 @@ mod tests {
         .unwrap();
         strict.store("side length", json!(5)).unwrap();
         assert!(strict.load_ref("length apples").unwrap().is_none());
+    }
+
+    /// Records `enter_metered`'s meter calls and refuses `before` once `stop_before` calls
+    /// were allowed (or `after` once `stop_after` returned).
+    #[derive(Default)]
+    struct Meter {
+        before: std::cell::Cell<usize>,
+        after: std::cell::Cell<usize>,
+        stop_before: Option<usize>,
+        stop_after: Option<usize>,
+    }
+
+    impl EmbedMeter for Meter {
+        fn before(&self) -> Result<(), EmbedError> {
+            if self.stop_before == Some(self.before.get()) {
+                return Err(EmbedError::backend("stop before"));
+            }
+            self.before.set(self.before.get() + 1);
+            Ok(())
+        }
+
+        fn after(&self, _elapsed: std::time::Duration) -> Result<(), EmbedError> {
+            self.after.set(self.after.get() + 1);
+            if self.stop_after == Some(self.after.get()) {
+                return Err(EmbedError::backend("stop after"));
+            }
+            Ok(())
+        }
+    }
+
+    fn keys(n: usize) -> Outputs {
+        (0..n).map(|i| (format!("key {i}"), json!(i))).collect()
+    }
+
+    /// `enter_metered` embeds with the context's own embedder in calls of at most `max_batch`
+    /// keys, with the meter around each call; a meter error stops it and pushes nothing.
+    #[test]
+    fn enter_metered_calls_the_meter_around_each_batch() {
+        let embedder = Arc::new(CountingEmbedder::new(DIM));
+        let mut ctx = Context::new(embedder.clone(), ContextConfig::default()).unwrap();
+        let meter = Meter::default();
+        let frame = ctx.enter_metered(keys(17), 8, &meter).unwrap();
+        assert_eq!(embedder.counts(), (3, 17));
+        assert_eq!((meter.before.get(), meter.after.get()), (3, 3));
+        assert_eq!(ctx.top().len(), 17);
+        ctx.exit(frame).unwrap();
+
+        // Clamped to 1..=MAX_EMBED_BATCH.
+        let meter = Meter::default();
+        let frame = ctx
+            .enter_metered(keys(MAX_EMBED_BATCH + 1), usize::MAX, &meter)
+            .unwrap();
+        assert_eq!(meter.before.get(), 2);
+        ctx.exit(frame).unwrap();
+        let meter = Meter::default();
+        let frame = ctx.enter_metered(keys(2), 0, &meter).unwrap();
+        assert_eq!(meter.before.get(), 2);
+        ctx.exit(frame).unwrap();
+
+        // `before` refusing the third call: two calls made, nothing pushed.
+        let calls = embedder.calls();
+        let meter = Meter {
+            stop_before: Some(2),
+            ..Meter::default()
+        };
+        assert!(ctx.enter_metered(keys(40), 8, &meter).is_err());
+        assert_eq!((embedder.calls() - calls, ctx.depth()), (2, 1));
+
+        // `after` refusing the first call: one call made, nothing pushed.
+        let calls = embedder.calls();
+        let meter = Meter {
+            stop_after: Some(1),
+            ..Meter::default()
+        };
+        assert!(ctx.enter_metered(keys(40), 8, &meter).is_err());
+        assert_eq!((embedder.calls() - calls, ctx.depth()), (1, 1));
+
+        // An empty payload calls neither the embedder nor the meter.
+        let meter = Meter {
+            stop_before: Some(0),
+            ..Meter::default()
+        };
+        let frame = ctx.enter_metered(Outputs::new(), 8, &meter).unwrap();
+        ctx.exit(frame).unwrap();
+    }
+
+    /// A failing embedder call is returned as it is, without `after`.
+    #[test]
+    fn enter_metered_skips_after_on_an_embedder_error() {
+        let embedder = Arc::new(CountingEmbedder::failing_after(1));
+        let mut ctx = Context::new(embedder.clone(), ContextConfig::default()).unwrap();
+        let meter = Meter::default();
+        let err = ctx.enter_metered(keys(20), 8, &meter).unwrap_err();
+        assert!(matches!(err, ContextError::Embed(_)), "{err:?}");
+        assert_eq!((meter.before.get(), meter.after.get()), (2, 1));
+        assert_eq!(ctx.depth(), 1);
     }
 }

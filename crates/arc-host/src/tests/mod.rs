@@ -7,6 +7,7 @@ mod build;
 mod build_env;
 mod calibration;
 mod dispatch;
+mod embed_bounds;
 mod fixture;
 mod fixture_lock;
 mod function;
