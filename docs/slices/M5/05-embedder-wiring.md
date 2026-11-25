@@ -1,6 +1,6 @@
 # Slice 05: wire the real embedder into `arc` (M5)
 
-**Branch:** `m5/05-embedder-wiring` (PR a = #160: this spec and the `arc-embed` part), then
+**Branch:** `m5/05-embedder-wiring` (PR a = #160, merged at c2ea9b4: this spec and the `arc-embed` part), then
 `m5/05b-embedder-cli` (PR b: the `arc-cli` part) **Depends on:** 01 and 01b (merged); PR b also
 on 02b (PR #159), which edits the same `arc-cli` files
 **Classification:** code; paper semantics or money: yes (§2.1 `do`/`load`, §2.2.1 Phase 5 reuse
@@ -123,12 +123,16 @@ project's choice.
   `do`/`load`) is a host fault: the build fails closed, never as B feedback or a `NotFound` the
   guest can handle, and no cache is saved. A later load of a saved store with an embedder that
   fails returns a typed error and leaves the store unchanged.
-- **(h) Cargo features.** `arc-cli` gets a `gemma` feature (`arc-embed/gemma`), **on by
-  default**. Profile, pins and the recorded embedder are outside the feature (so the bounded
-  non-blocking file reader moves out of `gemma/load.rs` and `rustix`, `sha2`, `serde_json`
-  become plain dependencies of `arc-embed`). A binary built with `--no-default-features` refuses
-  `--embedder gemma` (so every live build) with a message naming the feature; `recorded` replays
-  still work. The extra release-build time is measured in PR b and reported.
+- **(h) Cargo features (amended 2026-11-25, manager).** `arc-cli` has the real embedder **by
+  default on every target where candle builds**, and not on aarch64 Linux, where candle's
+  `gemm-f16` 0.19 does not compile ("instruction requires: fullfp16"; PLAN follow-up). A
+  default `arc-cli` feature `gemma` controls it; on aarch64 Linux the real embedder is left out
+  even with the feature on (target-gated), so a default build there succeeds without candle.
+  Profile, pins and the recorded embedder are outside the feature (PR a). A binary without the
+  real embedder (`--no-default-features`, or aarch64 Linux) refuses `--embedder gemma` (so every
+  live build) with a message naming the feature and, on aarch64 Linux, the reason; `recorded`
+  replays still work. The target gate goes away when the aarch64 build is fixed. The extra
+  release-build time is measured in PR b and reported.
 - **(i) Weight directory.** `ARC_GEMMA_DIR`: a non-UTF-8 value is refused by D53's environment
   check, an empty value is an error (not "unset"), a relative path is taken against the working
   directory. Messages show the directory as given joined to the working directory, escaped, not
@@ -197,8 +201,10 @@ PR b (`arc-cli`):
   embedder, not a fake.
 - [ ] B6. `--embedding-dim 256` against the committed 768-d records fails naming both profile
   ids, distinct from the miss of an empty embeddings directory.
-- [ ] B7. A `--no-default-features` build of `arc-cli`: `--embedder gemma` fails naming the
-  `gemma` feature; B1 still passes (a test or a gate step).
+- [ ] B7. A `--no-default-features` build of `arc-cli` (macOS): `--embedder gemma` fails naming
+  the `gemma` feature; B1 still passes (a test or a gate step). A default build for
+  `aarch64-unknown-linux-gnu` does not compile candle (`cargo tree` or a cross `cargo check`
+  shows no `candle-core` / `gemm-f16`), and one for `x86_64-unknown-linux-gnu` does.
 - [ ] B8. `--help` and `arc build --help` describe `--embedder`, `--embedding-dim`,
   `--record-embeddings`, `ARC_GEMMA_DIR` and that thresholds are not yet calibrated (D8); the
   "fake embedder" text is gone.
