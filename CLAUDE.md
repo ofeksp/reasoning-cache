@@ -14,6 +14,8 @@ reviewer. A session becomes the manager only through `/manager` (`.claude/skills
   - `scripts/gate docs`: secret scan only; CI runs it instead of `full` for PRs that touch only
     `docs/**`, `**/*.md` or `.claude/agents/**` (saves Actions minutes)
   - `scripts/gate live`: real API, costs money. **Never run unless the user asked in this session.**
+  - `scripts/gate live lite`: one short real call per role on Haiku, cap $0.25 (D62); not cumulative.
+    Only the user, by hand, with `ARC_LIVE=1`; agents never run it (the `gate live` deny covers it).
 - Format: `cargo fmt --all` · Build: `cargo build --workspace --locked`
 
 A change is done only when `scripts/gate test` passes. Never bypass hooks (`--no-verify`).
@@ -32,6 +34,9 @@ A change is done only when `scripts/gate test` passes. Never bypass hooks (`--no
   `cargo deny check`. Remove unused ones (machete runs in hooks).
 - **Errors**: `thiserror` in library crates, `anyhow` only in `arc-cli`. No
   `unwrap`/`expect`/`panic!` outside tests (clippy enforces this). Return errors.
+- **Processes**: all agents share one machine (other worktrees, gates, `merge-pr`). Never use
+  `pkill`, `killall` or any kill by name or pattern; kill only PIDs you started yourself. Twice a
+  pattern kill stopped another session's merge gate (2026-11-24, 2026-11-25).
 - **unsafe** is denied workspace-wide. If it is truly needed, `#[allow(unsafe_code)]` goes on
   the smallest scope with a `// SAFETY:` comment, plus a security reviewer.
 - **Paper fidelity**: when you implement a paper concept, cite the section in a doc comment.

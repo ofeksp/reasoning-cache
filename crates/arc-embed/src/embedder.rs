@@ -23,6 +23,13 @@ pub enum EmbedError {
     /// The input vector had zero L2 norm and cannot be normalised.
     #[error("embedding vector has zero norm")]
     ZeroNorm,
+    /// A vector that must already be unit length ([`Embedding::from_unit`]) is not: its self-dot
+    /// is outside `1 ± `[`UNIT_TOLERANCE`] (D49, D63 e).
+    #[error("embedding vector is not unit length (self-dot {self_dot})")]
+    NotUnit {
+        /// The self-dot (sum of squares, accumulated in f64).
+        self_dot: f64,
+    },
     /// Two vectors (or a vector and an embedder) disagree on dimension.
     #[error("dimension mismatch: expected {expected}, got {got}")]
     DimensionMismatch {
@@ -70,6 +77,9 @@ pub enum EmbedError {
         /// What is not supported.
         reason: String,
     },
+    /// A recorded embedding could not be replayed or recorded (D63 e, f).
+    #[error(transparent)]
+    Record(#[from] crate::recorded::RecordError),
 }
 
 /// Why a model-directory file was refused ([`EmbedError::ModelFile`]).
@@ -103,6 +113,13 @@ pub enum ModelFileProblem {
     /// The file is not a regular file (FIFO, directory, device), seen through the open handle.
     #[error("not a regular file")]
     NotRegular,
+    /// The file has more than one hard link (record files only, D63 e: a hard link could make
+    /// a record name read some other file of the same file system).
+    #[error("has {links} hard links, expected 1")]
+    HardLinked {
+        /// The link count seen through the open handle.
+        links: u64,
+    },
     /// The file is larger than the cap.
     #[error("{size} bytes exceeds the cap of {max} bytes")]
     TooLarge {
@@ -124,6 +141,11 @@ impl EmbedError {
         Self::Backend(message.into().into())
     }
 }
+
+/// How far a vector's self-dot may be from 1 for [`Embedding::from_unit`]: D49's score tolerance,
+/// `4 × f32::EPSILON`. Every vector [`Embedding::new`] returns meets it (normalised in f64, then
+/// each component rounded once to f32).
+pub const UNIT_TOLERANCE: f64 = 4.0 * f32::EPSILON as f64;
 
 /// A non-empty, finite, L2-normalised embedding vector (D10).
 ///
@@ -166,6 +188,27 @@ impl Embedding {
             .map(|x| (f64::from(x) / norm) as f32)
             .collect();
         Ok(Self(unit))
+    }
+
+    /// Takes `values` as they are, bit for bit, if they already form a unit vector: non-empty,
+    /// every component finite, and the self-dot (accumulated in f64) within [`UNIT_TOLERANCE`] of
+    /// one. No second normalisation, so a recorded vector replays with exactly its recorded bits
+    /// (D63 e).
+    ///
+    /// # Errors
+    /// [`EmbedError::EmptyVector`], [`EmbedError::NonFinite`], or [`EmbedError::NotUnit`].
+    pub fn from_unit(values: Vec<f32>) -> Result<Self, EmbedError> {
+        if values.is_empty() {
+            return Err(EmbedError::EmptyVector);
+        }
+        if values.iter().any(|x| !x.is_finite()) {
+            return Err(EmbedError::NonFinite);
+        }
+        let self_dot: f64 = values.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+        if (self_dot - 1.0).abs() > UNIT_TOLERANCE {
+            return Err(EmbedError::NotUnit { self_dot });
+        }
+        Ok(Self(values.into()))
     }
 
     /// The components of the vector.
@@ -434,5 +477,72 @@ mod tests {
 
         let wrapped = EmbedError::Backend(Box::new(std::io::Error::other("model missing")));
         assert_eq!(wrapped.source().unwrap().to_string(), "model missing");
+    }
+
+    /// D63 e: `from_unit` keeps the bits of every vector `new` returns (many dims and shapes),
+    /// so every genuine output meets the self-dot bound.
+    #[test]
+    fn from_unit_keeps_bits_of_genuine_outputs() {
+        let mut seed = 0x9e37_79b9_u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            f32::from(u16::try_from(seed >> 16).unwrap()) / 65_536.0 - 0.5
+        };
+        for dim in [1, 2, 3, 128, 256, 512, 768, 1000] {
+            for scale in [1e-20_f32, 1e-3, 1.0, 7.5, 1e20] {
+                let raw: Vec<f32> = (0..dim).map(|_| next() * scale).collect();
+                let Ok(e) = Embedding::new(raw) else { continue };
+                let kept = Embedding::from_unit(e.as_slice().to_vec()).unwrap();
+                let bits =
+                    |v: &Embedding| v.as_slice().iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&kept), bits(&e), "dim {dim}");
+            }
+        }
+    }
+
+    /// D63 e: the self-dot bound is `1 ± 4 × f32::EPSILON`, both sides, exactly.
+    #[test]
+    fn from_unit_bound_is_four_epsilon() {
+        let eps = f32::EPSILON;
+        let half = eps / 2.0; // the f32 spacing just below 1
+        let accepted = [1.0, 1.0 + eps, 1.0 - 2.0 * half, 1.0 - 4.0 * half];
+        for a in accepted {
+            assert!(Embedding::from_unit(vec![a]).is_ok(), "{a:e}");
+        }
+        // A self-dot of exactly 1 + 4ε (exact in f64) is inside.
+        let c = 2.0_f32.powi(-11); // c² = 2⁻²² = ε/2
+        assert!(Embedding::from_unit(vec![1.0, c, c]).is_ok());
+        // (1 + 2ε)² = 1 + 4ε + 4ε² and (1 - 5ε/2)² ≈ 1 - 5ε: just outside on each side.
+        for a in [1.0 + 2.0 * eps, 1.0 - 5.0 * half, 1.0 - 8.0 * half] {
+            assert!(
+                matches!(
+                    Embedding::from_unit(vec![a]),
+                    Err(EmbedError::NotUnit { .. })
+                ),
+                "{a:e}"
+            );
+        }
+        // A 128-d unit vector scaled to norm 0.9995 (self-dot ≈ 0.999).
+        let unit = Embedding::new((1..=128_u8).map(f32::from).collect()).unwrap();
+        let scaled: Vec<f32> = unit.as_slice().iter().map(|x| x * 0.9995).collect();
+        assert!(matches!(
+            Embedding::from_unit(scaled),
+            Err(EmbedError::NotUnit { self_dot }) if (self_dot - 0.999).abs() < 1e-4
+        ));
+        assert!(matches!(
+            Embedding::from_unit(vec![]),
+            Err(EmbedError::EmptyVector)
+        ));
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(matches!(
+                Embedding::from_unit(vec![bad, 0.0]),
+                Err(EmbedError::NonFinite)
+            ));
+        }
+        // Bits are kept: a unit vector whose components `new` would round differently.
+        let v = vec![0.6_f32, 0.8];
+        assert_eq!(Embedding::from_unit(v.clone()).unwrap().as_slice(), &v[..]);
     }
 }
