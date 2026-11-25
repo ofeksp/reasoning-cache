@@ -242,6 +242,9 @@ async fn stage1_fail_makes_no_t_call() {
     // A failed run (a non-number value: the guest returns Err) fails Stage 1 without J or T.
     let mut case = Case::default();
     case.analysis.parameters.parameters[0].value = json!("many");
+    // A text contract, so the caller checks (D67 a) let the guest see it.
+    let text = &mut case.analysis.contracts.parameters[0];
+    (text.kind, text.min) = (crate::artifacts::Kind::Text, None);
     let o = validate_case(&case, &[&phase3_reply()], &[PASS], cfg(3, 2), &env).await;
     let f = failed(o.result);
     assert_eq!(f.stage, RootStage::Correctness);
@@ -267,16 +270,22 @@ async fn stage2_runs_on_extracted_values() {
 
 #[tokio::test]
 async fn extracted_values_take_the_v_shapes() {
-    // B9 (D61 e): a record, written as `{name, value}` pairs, reaches the root as an object;
-    // the root runs on it and fails, which ends Stage 2 with the values.
+    // B9 (D61 e): a record, written as `{name, value}` pairs, is decoded to an object; under
+    // the seed's scalar contract it then fails the contract check before the root runs
+    // (D67 a, B4; before D67 the root ran on it and failed), which ends Stage 2 with the values.
     let record = json!([{"name": "children", "value": 1}, {"name": "adults", "value": 2}]);
     let t = extracted(&record, 0.5);
     let o = validate(&[&t, &t], &[PASS, PASS], cfg(2, 2), &env()).await;
     let f = failed(o.result);
     assert_eq!(f.stage, RootStage::Extraction { round: 0 });
-    assert!(
-        matches!(f.reason, RootFailReason::RunFailed { .. }),
-        "{f:?}"
+    assert_eq!(
+        f.reason,
+        RootFailReason::ContractBroken {
+            violations: vec![Violation {
+                kind: crate::ViolationKind::Type,
+                message: "parameter {{1}} is not a scalar".to_owned(),
+            }]
+        }
     );
     let values = json!({MORNING: {"children": 1, "adults": 2}, FRACTION: 0.5});
     assert_eq!(f.extracted.map(Value::Object), Some(values));
@@ -1057,7 +1066,7 @@ async fn stage2_reuses_a_pass_for_identical_evidence() {
 
 /// G (D56): J judges whenever the evidence differs from every run it passed, and reuses a pass
 /// for a later identical run: different values in round 0 (judged), the same again in round 1
-/// (reused); `24` vs `24.0`; `0.0` vs `-0.0`.
+/// (reused); `1` vs `1.0` and `0.0` vs `-0.0` in a number slot.
 #[tokio::test]
 async fn stage2_judges_when_evidence_differs() {
     let env = env();
@@ -1071,16 +1080,19 @@ async fn stage2_judges_when_evidence_differs() {
         json!({MORNING: 10, FRACTION: 0.5})
     );
 
-    // `24.0` is not `24`: the same value written differently is judged.
-    let float = extracted(24.0, 0.5);
-    let o = validate(&[&float, &float], &[PASS; 3], cfg(2, 0), &env).await;
+    // A number slot written differently is judged: `0.5` vs `0.50` are one value, but `1.0`
+    // is not `1` (D56). An integer slot's `24.0` is dispatched as `24` (D67 a), so it is the
+    // same evidence: see `typed::an_integer_written_as_a_float_is_dispatched_as_an_integer`.
+    let (one, float) = (extracted(24, 1), extracted(24, 1.0));
+    let o = validate(&[&one, &float], &[PASS; 3], cfg(2, 0), &env).await;
     passed(o.result);
-    assert_eq!((o.t.len(), o.j.len()), (2, 2));
-    let sent = serde_json::to_string(&judged(&o.j[1])["inputs"]).unwrap();
-    assert!(sent.contains(":24.0"), "{sent}");
+    assert_eq!((o.t.len(), o.j.len()), (2, 3));
+    let sent = serde_json::to_string(&judged(&o.j[2])["inputs"]).unwrap();
+    assert!(sent.contains(":1.0"), "{sent}");
 
-    // `0.0` and `-0.0`: equal values, different evidence, so both are judged.
-    let (zero, negative) = (extracted(0.0, 0.5), extracted(-0.0, 0.5));
+    // `0.0` and `-0.0` in the number slot: equal values, different evidence, so both are
+    // judged.
+    let (zero, negative) = (extracted(24, 0.0), extracted(24, -0.0));
     let o = validate(&[&zero, &negative], &[PASS; 3], cfg(2, 0), &env).await;
     passed(o.result);
     assert_eq!((o.t.len(), o.j.len()), (2, 3));
@@ -1298,3 +1310,4 @@ async fn a_narration_only_difference_is_judged_in_stage2() {
 
 mod entry;
 mod pure_tests;
+mod typed;

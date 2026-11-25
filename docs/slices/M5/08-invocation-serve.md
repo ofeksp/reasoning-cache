@@ -120,22 +120,40 @@ needs the contract types of 08b and an `arc-build/src` export, so it waits too.
 
 ### 08b: typed parameters (D67 a)
 - [ ] **B1** Phase 3's reply gives every parameter, besides today's fields, a **contract**: a
-  `kind` for its scalar leaves (`integer`, `number`, `money`, `percent`, `text`, `boolean`), a
+  `kind` for its scalar leaves (`integer`, `number`, `money`, `percent`, `text`, `boolean`, or
+  `mixed` for a list, table or record whose leaves differ, e.g. a name column beside counts:
+  each leaf a finite number or a text leaf, no bounds; amended in 08b review), a
   `shape` (`scalar`, `list`, `table` (rows of scalars) or `record`, so §2.2.1's tables and lists
   stay single parameters and D61's value shapes all stay describable), and inclusive `min` and
   `max` (a number or null) for numeric leaves. At the top level the reply adds the **answer
   contract** (the kind and bounds every valid instance's final answer has, e.g. a whole number
   of apples) and the **conditions** between parameters from a closed list
   (`integral_product(i, j)`, `integral_quotient(i, j)`, `at_most(i, j)`, slots by number) plus
-  `other_conditions: bool` when `valid_range` states one the list cannot express. `valid_range`
+  `other_conditions: bool` when `valid_range` states any restriction, on one parameter or
+  between several, that the contract and the list cannot express (e.g. "a multiple of 5";
+  amended in 08b review). A condition on a `percent` slot uses its value / 100 (33 for "33%"
+  is 0.33 in `integral_product`). The whole-number test of a condition is **exact, with no
+  floating-point tolerance**: each operand is read as the decimal JSON writes for it (the
+  shortest form that reads back to the same number, so `0.33` is 33/100) and the product or
+  quotient is decided in exact integer arithmetic; an operand with more than 18 significant
+  digits, or a result the exact arithmetic cannot hold, breaks the condition (errs towards S).
+  (Amended twice in 08b review: a relative 1e-9, then a 4-ULP tolerance, each admitted x.5 for
+  large or tiny values; both rested on the assumption that a float tolerance can decide
+  whole-numberness, which this drops.) A `mixed` seed must hold both a number and a text leaf
+  (a plain list of counts is not `mixed`). `valid_range`
   stays free text for T and for people. A name outside the listed ones is refused by the host,
   whatever the schema can express (D61's reply checker refuses `enum`, `reply.rs:214`).
 - [ ] **B2** Phase 3 validation (re-asked like D37's other problems) refuses: bounds on a
-  non-numeric kind; a non-finite bound; `min > max`; a seed value that does not fit its contract
+  non-numeric kind; `min > max` (compared exactly, integers beyond 2^53 included); a seed value
+  that does not fit its contract
   (every leaf: kind, bounds); an integer outside ±2^53; a list, table or record outside 1..=64
   elements per level; a text leaf over 256 bytes or containing `{{`; a condition naming a slot
   out of range or a non-numeric slot, or one the seed values break; an answer contract whose
-  bounds are inconsistent or that Phase 1's expected output (read by D37's numeral rules) breaks.
+  bounds are inconsistent or that Phase 1's expected output (read by D37's numeral rules; a
+  non-finite reading breaks it, and an integer answer must read as an integer numeral, not a
+  fraction) breaks; record field names that are blank, over 256 bytes, hold `{{` or control
+  characters; more than 16 conditions. A non-finite number cannot reach these rules: the JSON
+  parser refuses it, as a reply error (not re-asked). A slot number spelled `1.0` is slot 1.
   `percent` is the number before `%` (25 for "25%"), `money` is in currency units (2.5 for
   "$2.50"), and the prompt says so.
 - [ ] **B3** One shared `From<&Parameter> for ParameterSpec` (applying `canonical_range`) replaces
@@ -143,7 +161,10 @@ needs the contract types of 08b and an `arc-build/src` export, so it waits too.
   byte-identity test).
 - [ ] **B4** One **contract check** (leaf kinds, bounds, sizes, ±2^53, the listed conditions) is
   shared by B2's seed check, every Stage 2 extraction (a T value that breaks it fails the round
-  before dispatch, so no saved tuple can break its contract) and serve's D3.
+  before dispatch, so no saved tuple can break its contract) and serve's D3. An accepted
+  `integer` leaf is dispatched as a JSON integer (`3.0`, `1e2` and `-0` become `3`, `100`, `0`).
+  The rules that need only the contracts (bounds, kinds, conditions' slots) are checkable on
+  their own, without the seed or Phase 1's output, so 08c's loader can re-check a saved entry.
 - [ ] **B5** Fixtures: the scripted `arc-cli` build fixtures and their `embeddings/` records are
   regenerated (free, the documented commands). The real Q6 recording is stale with A1: 08b
   deletes it (`q6_spike_replay` then skips) and the handoff asks **the user** to re-record it

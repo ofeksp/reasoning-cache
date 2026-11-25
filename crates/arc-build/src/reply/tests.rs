@@ -12,7 +12,7 @@ use arc_llm::{FakeTransport, LlmClient, Role, RoleConfigs};
 use serde_json::json;
 
 use super::*;
-use crate::artifacts::{Decomposition, Isolation, Parameters};
+use crate::artifacts::{Decomposition, Isolation};
 use crate::config::{BuilderConfig, ConfigError, MAX_DEPTH_CEILING, MAX_FORMAT_RETRIES_CEILING};
 use crate::error::{Phase, PhaseError};
 use crate::phases::Builder;
@@ -31,9 +31,13 @@ const DECOMP: &str = r#"{"operations": [{"id": "o1", "description": "add the app
 const PARAMS: &str = r#"{"template": "Ann picks {{1}} apples, then {{2}} apples.",
   "parameters": [
     {"description": "apples in the morning", "value": 3, "format_example": "3",
-     "valid_range": "a non-negative integer"},
+     "valid_range": "a non-negative integer",
+     "kind": "integer", "shape": "scalar", "min": 0, "max": null},
     {"description": "apples in the afternoon", "value": 4, "format_example": "4",
-     "valid_range": "a non-negative integer"}]}"#;
+     "valid_range": "a non-negative integer",
+     "kind": "integer", "shape": "scalar", "min": 0, "max": null}],
+  "answer": {"kind": "integer", "shape": "scalar", "min": 0, "max": null},
+  "conditions": [], "other_conditions": false}"#;
 const PLAN: &str = r#"{"functions": [
   {"id": "root", "description": "compute the total apples picked",
    "inputs": ["apples in the morning", "apples in the afternoon"],
@@ -41,7 +45,7 @@ const PLAN: &str = r#"{"functions": [
   "order": ["root"], "root": "root"}"#;
 
 const ISOLATION_SCHEMA: &str = r#"{"type":"object","properties":{"input":{"type":"string"},"expected_output":{"type":"string"}},"required":["input","expected_output"],"additionalProperties":false}"#;
-const PARAMETERS_SCHEMA: &str = r##"{"type":"object","properties":{"template":{"type":"string"},"parameters":{"type":"array","items":{"type":"object","properties":{"description":{"type":"string"},"value":{"$ref":"#/$defs/value"},"format_example":{"type":"string"},"valid_range":{"type":"string"}},"required":["description","value","format_example","valid_range"],"additionalProperties":false}}},"required":["template","parameters"],"additionalProperties":false,"$defs":{"scalar":{"type":["string","number","boolean","null"]},"pair":{"type":"object","properties":{"name":{"type":"string"},"value":{"$ref":"#/$defs/scalar"}},"required":["name","value"],"additionalProperties":false},"value":{"anyOf":[{"$ref":"#/$defs/scalar"},{"type":"array","items":{"$ref":"#/$defs/scalar"}},{"type":"array","items":{"type":"array","items":{"$ref":"#/$defs/scalar"}}},{"type":"array","items":{"$ref":"#/$defs/pair"}}]}}}"##;
+const PARAMETERS_SCHEMA: &str = r##"{"type":"object","properties":{"template":{"type":"string"},"parameters":{"type":"array","items":{"type":"object","properties":{"description":{"type":"string"},"value":{"$ref":"#/$defs/value"},"format_example":{"type":"string"},"valid_range":{"type":"string"},"kind":{"type":"string"},"shape":{"type":"string"},"min":{"$ref":"#/$defs/bound"},"max":{"$ref":"#/$defs/bound"}},"required":["description","value","format_example","valid_range","kind","shape","min","max"],"additionalProperties":false}},"answer":{"type":"object","properties":{"kind":{"type":"string"},"shape":{"type":"string"},"min":{"$ref":"#/$defs/bound"},"max":{"$ref":"#/$defs/bound"}},"required":["kind","shape","min","max"],"additionalProperties":false},"conditions":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"first":{"type":"number"},"second":{"type":"number"}},"required":["name","first","second"],"additionalProperties":false}},"other_conditions":{"type":"boolean"}},"required":["template","parameters","answer","conditions","other_conditions"],"additionalProperties":false,"$defs":{"scalar":{"type":["string","number","boolean","null"]},"pair":{"type":"object","properties":{"name":{"type":"string"},"value":{"$ref":"#/$defs/scalar"}},"required":["name","value"],"additionalProperties":false},"value":{"anyOf":[{"$ref":"#/$defs/scalar"},{"type":"array","items":{"$ref":"#/$defs/scalar"}},{"type":"array","items":{"type":"array","items":{"$ref":"#/$defs/scalar"}}},{"type":"array","items":{"$ref":"#/$defs/pair"}}]},"bound":{"type":["number","null"]}}}"##;
 const PLAN_SCHEMA: &str = r#"{"type":"object","properties":{"functions":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"description":{"type":"string"},"inputs":{"type":"array","items":{"type":"string"}},"outputs":{"type":"array","items":{"type":"string"}},"calls":{"type":"array","items":{"type":"string"}}},"required":["id","description","inputs","outputs","calls"],"additionalProperties":false}},"order":{"type":"array","items":{"type":"string"}},"root":{"type":"string"}},"required":["functions","order","root"],"additionalProperties":false}"#;
 const DECOMPOSITION_2_SCHEMA: &str = r##"{"type":"object","properties":{"operations":{"type":"array","items":{"$ref":"#/$defs/op1"}}},"required":["operations"],"additionalProperties":false,"$defs":{"op1":{"type":"object","properties":{"id":{"type":"string"},"description":{"type":"string"},"inputs":{"type":"array","items":{"type":"string"}},"reusable":{"type":"boolean"},"children":{"type":"array","items":{"$ref":"#/$defs/op2"}}},"required":["id","description","inputs","reusable","children"],"additionalProperties":false},"op2":{"type":"object","properties":{"id":{"type":"string"},"description":{"type":"string"},"inputs":{"type":"array","items":{"type":"string"}},"reusable":{"type":"boolean"}},"required":["id","description","inputs","reusable"],"additionalProperties":false}}}"##;
 
@@ -244,7 +248,8 @@ impl Run {
     }
 
     async fn on(self, b: &Builder) -> Result<(), PhaseError> {
-        let params: Parameters = serde_json::from_str(PARAMS).unwrap();
+        let (params, _, _) =
+            crate::validate::contract::split(serde_json::from_str(PARAMS).unwrap());
         match self {
             Run::Isolation => b.isolate(QUERY, TRANSCRIPT).await.map(drop),
             Run::Parameters => b.recognize_parameters(&iso(), &decomp()).await.map(drop),
@@ -673,7 +678,7 @@ async fn semantic_problem_is_reasked_with_the_same_schema() {
     let got = builder(&fake, cfg(1))
         .recognize_parameters(&iso(), &decomp())
         .await;
-    assert_eq!(got.unwrap().parameters.len(), 2);
+    assert_eq!(got.unwrap().0.parameters.len(), 2);
     let problems = reask_problems(&texts(&fake.requests()[1])[2].1);
     assert!(
         problems.iter().any(|p| p.contains("slot {{2}} is missing")),
@@ -686,19 +691,27 @@ async fn semantic_problem_is_reasked_with_the_same_schema() {
 #[tokio::test]
 async fn record_values_round_trip_from_phase3() {
     let record = r#"[{"name": "children", "value": 1}, {"name": "adults", "value": 2}]"#;
-    let reply = PARAMS.replacen(r#""value": 3"#, &format!(r#""value": {record}"#), 1);
+    let as_record = |value: &str| {
+        PARAMS
+            .replacen(r#""value": 3"#, &format!(r#""value": {value}"#), 1)
+            .replacen(r#""shape": "scalar""#, r#""shape": "record""#, 1)
+    };
+    let reply = as_record(record);
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[&reply]);
     let got = builder(&fake, cfg(0))
         .recognize_parameters(&iso(), &decomp())
         .await
         .unwrap();
-    assert_eq!(got.parameters[0].value, json!({"children": 1, "adults": 2}));
-    assert_eq!(got.parameters[1].value, json!(4));
+    assert_eq!(
+        got.0.parameters[0].value,
+        json!({"children": 1, "adults": 2})
+    );
+    assert_eq!(got.0.parameters[1].value, json!(4));
 
     // A repeated name is semantic: re-asked.
     let dup = r#"[{"name": "a", "value": 1}, {"name": "a", "value": 2}]"#;
-    let reply = PARAMS.replacen(r#""value": 3"#, &format!(r#""value": {dup}"#), 1);
+    let reply = as_record(dup);
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[&reply, PARAMS]);
     builder(&fake, cfg(1))
@@ -712,17 +725,26 @@ async fn record_values_round_trip_from_phase3() {
     );
 }
 
-/// tests m1: a null value is a scalar of `V`, accepted.
+/// tests m1, amended by D67 a: a null value is a scalar of `V`, so it passes the schema (no
+/// structural error), but no kind admits it, so the host re-asks it.
 #[tokio::test]
-async fn a_null_value_is_accepted() {
+async fn a_null_value_passes_the_schema_and_is_reasked() {
     let reply = PARAMS.replacen(r#""value": 3"#, r#""value": null"#, 1);
     let fake = Arc::new(FakeTransport::new());
-    script(&fake, &[&reply]);
-    let got = builder(&fake, cfg(0))
+    script(&fake, &[&reply, PARAMS]);
+    let got = builder(&fake, cfg(1))
         .recognize_parameters(&iso(), &decomp())
         .await
         .unwrap();
-    assert_eq!(got.parameters[0].value, json!(null));
+    assert_eq!(got.0.parameters[0].value, json!(3));
+    let problems = reask_problems(&texts(&fake.requests()[1])[2].1);
+    assert_eq!(
+        problems,
+        [
+            "seed value: parameter {{1}} is \"null\", not of kind integer; a seed value must \
+             fit its contract"
+        ]
+    );
 }
 
 #[test]
@@ -782,7 +804,10 @@ fn every_schema_is_within_the_request_limits() {
         assert_eq!(optional, 0);
     }
     let (unions, _) = limits(&serde_json::to_value(&s.parameters).unwrap());
-    assert_eq!(unions, 2, "V: the scalar type array and the value anyOf");
+    assert_eq!(
+        unions, 3,
+        "V: the scalar type array and the value anyOf; D67 a: the bound"
+    );
 }
 
 // ---- B6a, B10: unsupported models, never echoed ----

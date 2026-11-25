@@ -75,9 +75,11 @@ fn cached(write: u64, output: u64) -> Value {
 
 /// The texts of a passing run, in plan order: S, B's Phases 1–4, J, T.
 fn texts() -> Vec<String> {
+    // D67 a: each parameter's contract, the answer's and the conditions.
     let param = |description: &str, value: Value, example: &str, range: &str| {
+        let kind = if value.is_i64() { "integer" } else { "number" };
         json!({"description": description, "value": value, "format_example": example,
-               "valid_range": range})
+               "valid_range": range, "kind": kind, "shape": "scalar", "min": 0, "max": null})
     };
     let function = |id: &str, d: &str, inputs: &[&str], outputs: &[&str], calls: &[&str]| json!({"id": id, "description": d, "inputs": inputs, "outputs": outputs, "calls": calls});
     let (m, f) = (P_MORNING, P_FRACTION);
@@ -94,7 +96,10 @@ fn texts() -> Vec<String> {
         .to_string(),
         json!({"template": TEMPLATE,
                "parameters": [param(m, json!(24), "3", &format!("a non-negative number {PAR_MARK}")),
-                              param(f, json!(0.5), "0.5", "a non-negative number")]})
+                              param(f, json!(0.5), "0.5", "a non-negative number")],
+               "answer": {"kind": "integer", "shape": "scalar", "min": 0, "max": null},
+               "conditions": [{"name": "integral_product", "first": 1, "second": 2}],
+               "other_conditions": false})
         .to_string(),
         json!({
             "functions": [
@@ -289,6 +294,34 @@ async fn a1_chained_run_passes_in_order() {
         !r.run.report.contains(S_MARK),
         "no model text in the report"
     );
+}
+
+/// Codex M3 (D67 a): the chained run checks T's values against Phase 3's contracts as Stage
+/// 2 does: `[40, 0.33]` breaks `integral_product(1, 2)`, so T's outcome is invalid and the
+/// run fails, though T's reply is well formed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a1_chained_run_checks_t_values_against_the_contracts() {
+    let mut replies = happy();
+    let t = json!({"values": [40, 0.33]}).to_string();
+    replies[6] = reply(HAIKU, &t, "end_turn", &usage(406, 700));
+    let r = fake_run(&BASE, &replies, false).await;
+    assert!(!r.run.passed, "{}", r.run.report);
+    assert_eq!(r.fake.calls(), 7);
+    match outcome(&r.run, Role::Target, "extraction") {
+        Outcome::Contract(first) => assert!(
+            first.contains("break condition 1 integral_product"),
+            "{first}"
+        ),
+        other => panic!("expected a contract outcome, got {other:?}"),
+    }
+    assert!(
+        r.run
+            .report
+            .ends_with("result: FAIL (T extraction: contract)\n"),
+        "{}",
+        r.run.report
+    );
+    assert!(!r.run.report.contains("would re-ask"), "{}", r.run.report);
 }
 
 /// A1: S fails: B's phases and T are skipped (reported), J still runs.
@@ -1148,9 +1181,12 @@ async fn r3_key_in_a_validator_error_is_not_printed() {
     let mut replies = happy();
     let param = |v: Value| {
         json!({"description": SENTINEL, "value": v, "format_example": "3",
-                                  "valid_range": "a non-negative number"})
+               "valid_range": "a non-negative number",
+               "kind": "number", "shape": "scalar", "min": 0, "max": null})
     };
-    let params = json!({"template": TEMPLATE, "parameters": [param(json!(24)), param(json!(0.5))]});
+    let params = json!({"template": TEMPLATE, "parameters": [param(json!(24)), param(json!(0.5))],
+                        "answer": {"kind": "number", "shape": "scalar", "min": null, "max": null},
+                        "conditions": [], "other_conditions": false});
     replies[3] = reply(OPUS, &params.to_string(), "end_turn", &cached(2000, 900));
     let dir = private_tempdir();
     let fixtures = dir.path().join("q6_spike");

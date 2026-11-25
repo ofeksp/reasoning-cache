@@ -28,8 +28,8 @@ use crate::prompts;
 use crate::store::LoadEnv;
 use crate::test_support::{
     ADD_RS, ENTRY_RS, GOLDEN, MULTIPLY_RS, PASS, QUERY, ROOT_DESC, TRANSCRIPT, analysis,
-    build_config, cost_of, data, extracted, fail, helper_reply, memo_build, patched,
-    private_tempdir, root_lm_rs, script, seed_texts,
+    build_config, cost_of, data, extracted, fail, helper_reply, memo_build, parameters_reply,
+    patched, private_tempdir, root_lm_rs, script, seed_texts,
 };
 
 const HAIKU: &str = "claude-haiku-5-5";
@@ -42,7 +42,7 @@ fn analysis_replies(a: &Analysis) -> Vec<String> {
     vec![
         serde_json::to_string(&a.isolation).unwrap(),
         decomposition_reply(&a.decomposition),
-        serde_json::to_string(&a.parameters).unwrap(),
+        parameters_reply(a),
         plan.to_string(),
     ]
 }
@@ -845,14 +845,14 @@ fn reply_bytes(text: &str) -> u64 {
 
 /// The d1 workload with the lm-calling root (morning 26), two rounds: 7 B, 6 J, 2 T calls,
 /// 3 builds; the root is dispatched four times (Phase 5, Stage 1, two rounds), each one `lm`.
-/// T extracts `26.0`, then `28`, so each round's evidence differs from every earlier run and J
+/// T extracts `27`, then `28`, so each round's evidence differs from every earlier run and J
 /// judges it (no D56 reuse in these cap tests).
 fn usage_rig(caps: PipelineCaps) -> (Rig, Vec<String>) {
     let mut c = cfg(2);
     c.caps = caps;
     let rig = Rig::new(c);
     let mut models = attempt_replies(&analysis_with(26), &root_lm_rs());
-    models.extend([extracted(26.0, 0.5), extracted(28, 0.5)]);
+    models.extend([extracted(27, 0.5), extracted(28, 0.5)]);
     rig.script(&models, &[PASS; 6]);
     for _ in 0..4 {
         rig.prims.push_raw(haiku_reply("yes"));

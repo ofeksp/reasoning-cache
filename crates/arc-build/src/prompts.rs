@@ -68,7 +68,8 @@ Fields:
   - \"reusable\" (boolean: true if it is a sub-computation worth reusing on its own),
   - \"children\" (array of operation objects: its sub-operations, may be empty).";
 
-/// Phase 3 task.
+/// Phase 3 task, with the parameter contracts of D67 a (kind, shape, bounds, conditions, the
+/// answer's contract).
 pub const PARAMETERS: &str = "\
 Phase 3, parameter recognition. Find the values in the input that a similar problem would \
 change, and write the input as a template. A parameter is such a value: a number, a quantity, \
@@ -78,11 +79,34 @@ its narrative or several sentences. Fields:
 numbered from 1. Every slot {{1}}..{{n}} must appear; use no other double braces.
 - \"parameters\" (array, in slot order: element k-1 fills {{k}}). Each has:
   - \"description\" (string, unique: what the value is, e.g. \"apples picked in the morning\"),
-  - \"value\": the concrete value in this input: a string, number, boolean or null; a list of \
-those (a list stays one parameter); a table as a list of such lists; or a record as a list of \
-{\"name\": string, \"value\": a string, number, boolean or null} pairs, each name once,
+  - \"value\": the concrete value in this input: a string, number or boolean; a list of those \
+(a list stays one parameter); a table as a list of such lists; or a record as a list of \
+{\"name\": string, \"value\": a string, number or boolean} pairs, each name once,
   - \"format_example\" (string, non-empty: an example of how such a value is written),
-  - \"valid_range\" (string: which values are valid).";
+  - \"valid_range\" (string: which values are valid, in words),
+  - \"kind\" (string): the kind of the value, or of every element of a list, table or record: \
+\"integer\" (a whole number), \"number\", \"money\" (in currency units: 2.5 for \"$2.50\"), \
+\"percent\" (the number before %: 25 for \"25%\"), \"text\" (at most 256 bytes), \"boolean\", \
+or \"mixed\" for a list, table or record whose elements differ (e.g. names beside counts: \
+each a number or a text),
+  - \"shape\" (string): \"scalar\", \"list\", \"table\" (rows of scalars) or \"record\" (named \
+scalars); a list, table or record has 1 to 64 elements per level,
+  - \"min\", \"max\" (number or null): inclusive bounds of every numeric element valid for any \
+similar problem (e.g. min 0 for a count), null when there is none; always null for text, \
+boolean and mixed. The value in this input must fit its own kind, shape and bounds; record \
+field names are short texts.
+- \"answer\": the same \"kind\", \"shape\", \"min\" and \"max\" for the final answer of every \
+valid instance (e.g. kind \"integer\", min 0 for a whole number of apples); the expected output \
+must fit it.
+- \"conditions\" (array): the conditions between two numeric scalar parameters that every \
+valid instance meets, each {\"name\", \"first\", \"second\"} with slot numbers (1 for {{1}}): \
+\"integral_product\" (first × second is a whole number, e.g. a fraction of a count of apples), \
+\"integral_quotient\" (first ÷ second is a whole number) or \"at_most\" (first ≤ second). The \
+values in this input must meet them. A percent slot counts as its value / 100 (33 for \
+\"33%\" is 0.33). At most 16; write [] when there are none.
+- \"other_conditions\" (boolean): true when a valid_range states any restriction, on one \
+parameter or between several, that the kinds, bounds and listed conditions cannot express \
+(e.g. \"a multiple of 5\").";
 
 /// Phase 4 task.
 pub const PLANNING: &str = "\

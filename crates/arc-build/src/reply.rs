@@ -29,17 +29,41 @@ impl Schemas {
             ("input", SchemaValue::string()),
             ("expected_output", SchemaValue::string()),
         ]);
-        let parameter = SchemaValue::object([
-            ("description", SchemaValue::string()),
-            ("value", SchemaValue::reference("value")),
-            ("format_example", SchemaValue::string()),
-            ("valid_range", SchemaValue::string()),
+        // D67 a: kinds, shapes and relation names are strings the host checks (the subset has
+        // no `enum`); a bound is a number or null, one shared definition (one union node).
+        let types = ["number", "null"].map(|t| SchemaValue::String(t.into()));
+        let bound_def =
+            SchemaValue::Object(vec![("type".into(), SchemaValue::Array(types.into()))]);
+        let bound = || SchemaValue::reference("bound");
+        let contract = [
+            ("kind", SchemaValue::string()),
+            ("shape", SchemaValue::string()),
+            ("min", bound()),
+            ("max", bound()),
+        ];
+        let parameter = SchemaValue::object(
+            [
+                ("description", SchemaValue::string()),
+                ("value", SchemaValue::reference("value")),
+                ("format_example", SchemaValue::string()),
+                ("valid_range", SchemaValue::string()),
+            ]
+            .into_iter()
+            .chain(contract.clone()),
+        );
+        let condition = SchemaValue::object([
+            ("name", SchemaValue::string()),
+            ("first", SchemaValue::number()),
+            ("second", SchemaValue::number()),
         ]);
         let parameters = SchemaValue::object([
             ("template", SchemaValue::string()),
             ("parameters", SchemaValue::array(parameter)),
+            ("answer", SchemaValue::object(contract)),
+            ("conditions", SchemaValue::array(condition)),
+            ("other_conditions", SchemaValue::boolean()),
         ])
-        .with_defs(value_defs());
+        .with_defs(value_defs().into_iter().chain([("bound", bound_def)]));
         let function = SchemaValue::object([
             ("id", SchemaValue::string()),
             ("description", SchemaValue::string()),

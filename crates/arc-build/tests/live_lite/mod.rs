@@ -65,8 +65,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use arc_build::{
-    BuildBudget, Builder, BuilderConfig, CandidateRun, Judge, ParameterSpec, Parameters, Phase,
-    PhaseError, Reference, RootError, display_safe,
+    BuildBudget, Builder, BuilderConfig, CandidateRun, Contracts, Judge, ParameterSpec, Parameters,
+    Phase, PhaseError, Reference, RootError, display_safe,
 };
 use arc_llm::wire::{Message, StopReason, SystemBlock};
 use arc_llm::{
@@ -234,17 +234,10 @@ pub(crate) fn judge_case() -> (CandidateRun, Reference) {
     (run, reference)
 }
 
-/// T's Phase 3 specs from Phase 3's actual parameters, as root validation Stage 2 builds them
-/// (description, format example, canonical range; §2.2.1, `validate_root`). `ParameterSpec` is
-/// non-exhaustive: it is read from its serialised form.
-pub(crate) fn specs_of(params: &Parameters) -> Result<Vec<ParameterSpec>, String> {
-    let specs: Vec<serde_json::Value> = (params.parameters.iter())
-        .map(|p| {
-            json!({"description": p.description, "format_example": p.format_example,
-                   "valid_range": arc_build::validate::canonical_range(&p.valid_range)})
-        })
-        .collect();
-    specs_from(specs)
+/// T's Phase 3 specs from Phase 3's actual parameters, with the one mapping root validation
+/// Stage 2 uses (`From<&Parameter>`, D67 a; §2.2.1, `validate_root`).
+pub(crate) fn specs_of(params: &Parameters) -> Vec<ParameterSpec> {
+    params.parameters.iter().map(ParameterSpec::from).collect()
 }
 
 /// Parameter specs from their serialised form; a value that is not one is an error (never an
@@ -345,6 +338,9 @@ pub(crate) enum Outcome {
         /// The first problem, display-safe.
         first: String,
     },
+    /// T's values break Phase 3's contracts (D67 a; chained runs only): a build fails the
+    /// round and never re-asks. The first violation, display-safe.
+    Contract(String),
     /// Stopped at `max_tokens`: its own outcome, never format drift.
     Truncated,
     /// An input (S's reply as B's transcript, say) over its cap; nothing was sent.
@@ -384,6 +380,12 @@ impl fmt::Display for Outcome {
                 f,
                 "invalid after {attempts} attempt(s), a build would re-ask: {first}"
             ),
+            Outcome::Contract(first) => {
+                write!(
+                    f,
+                    "breaks Phase 3's contracts, a build fails the round: {first}"
+                )
+            }
             Outcome::Truncated => f.write_str("truncated (max_tokens)"),
             Outcome::TooLarge { len, cap } => write!(f, "reply too large ({len} > {cap} bytes)"),
             Outcome::InputTooLarge { what, len, cap } => {
@@ -599,14 +601,14 @@ pub(crate) async fn execute(client: &Arc<LlmClient>, cap: MicroUsd, plan: &Plan)
             steps.push(Role::Judge, "verdict", Kind::Structured, start, outcome);
             let start = steps.mark();
             let specs = if plan.chained {
-                params.as_ref().map(specs_of)
+                params.as_ref().map(|(p, c)| Ok((specs_of(p), Some(c))))
             } else {
-                Some(Ok(specs()))
+                Some(Ok::<_, String>((specs(), None)))
             };
             let outcome = match specs {
                 None => Outcome::Skipped,
                 Some(Err(e)) => Outcome::Other(e),
-                Some(Ok(specs)) => extract(builder, &specs).await,
+                Some(Ok((specs, contracts))) => extract(builder, &specs, contracts).await,
             };
             steps.push(Role::Target, "extraction", Kind::Structured, start, outcome);
             if plan.calibration {
@@ -649,10 +651,24 @@ pub(crate) async fn execute(client: &Arc<LlmClient>, cap: MicroUsd, plan: &Plan)
     Executed { steps, log, guard }
 }
 
-/// T's extraction of `specs` from [`QUERY`] (`Builder::extract_parameters`, Stage 2's path).
-async fn extract(builder: &Builder, specs: &[ParameterSpec]) -> Outcome {
+/// T's extraction of `specs` from [`QUERY`] (`Builder::extract_parameters`, Stage 2's path),
+/// then, in a chained run, Stage 2's contract check on T's values (`check_outputs`, D67 a): a
+/// value that breaks Phase 3's contracts is an invalid outcome, as Stage 2 would fail the round.
+async fn extract(
+    builder: &Builder,
+    specs: &[ParameterSpec],
+    contracts: Option<&Contracts>,
+) -> Outcome {
     match builder.extract_parameters(QUERY, specs, 0).await {
-        Ok(Ok(_)) => Outcome::Pass,
+        Ok(Ok(mut values)) => {
+            let descriptions: Vec<&str> = specs.iter().map(|s| s.description.as_str()).collect();
+            let check = arc_build::validate::contract::check_outputs;
+            let broken = contracts.map(|c| check(c, &descriptions, &mut values));
+            match broken.as_deref() {
+                Some([first, ..]) => Outcome::Contract(display_safe(&first.message)),
+                _ => Outcome::Pass,
+            }
+        }
         Ok(Err(problems)) => Outcome::Invalid {
             attempts: 1 + FORMAT_RETRIES,
             first: problems
@@ -726,7 +742,7 @@ async fn analyze(
     steps: &mut Steps<'_>,
     b: &Builder,
     transcript: Option<&str>,
-) -> Option<Parameters> {
+) -> Option<(Parameters, Contracts)> {
     let names = PHASES;
     let push = |steps: &mut Steps<'_>, i: usize, start, r: Result<(), PhaseError>| {
         let outcome = r.map_or_else(|e| phase_outcome(&e), |()| Outcome::Pass);
@@ -754,7 +770,7 @@ async fn analyze(
         params = r.as_ref().ok().cloned();
         push(steps, 2, start, r.map(drop));
     }
-    if let (Some(iso), Some(dec), Some(params)) = (&iso, &dec, &params) {
+    if let (Some(iso), Some(dec), Some((params, _))) = (&iso, &dec, &params) {
         let start = steps.mark();
         let r = b.plan(transcript, iso, dec, params, &[]).await;
         push(steps, 3, start, r.map(drop));

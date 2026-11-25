@@ -10,7 +10,8 @@ use serde::de::{DeserializeOwned, DeserializeSeed, Deserializer, MapAccess, SeqA
 use serde_json::{Map, Number, Value, json};
 
 use crate::artifacts::{
-    Analysis, Decomposition, Isolation, Parameters, Plan, PlanReply, ToolDescription,
+    Analysis, Contracts, Decomposition, Isolation, Parameters, ParametersReply, Plan, PlanReply,
+    ToolDescription,
 };
 use crate::config::{BuilderConfig, ConfigError};
 use crate::cost::BuildBudget;
@@ -150,7 +151,7 @@ impl Builder {
     ) -> Result<Analysis, PhaseError> {
         let isolation = self.isolate(query, transcript).await?;
         let decomposition = self.decompose(query, transcript, &isolation).await?;
-        let parameters = self
+        let (parameters, contracts) = self
             .recognize_parameters(&isolation, &decomposition)
             .await?;
         let plan = self
@@ -160,6 +161,7 @@ impl Builder {
             isolation,
             decomposition,
             parameters,
+            contracts,
             plan,
         })
     }
@@ -181,7 +183,7 @@ impl Builder {
         }
         let check = |iso: Isolation| {
             let problems = validate::isolation(&iso, &self.config);
-            (iso, problems)
+            checked((iso, problems))
         };
         let schema = &self.schemas.isolation;
         self.run(phase, prompts::ISOLATION, schema, &data, check)
@@ -209,7 +211,7 @@ impl Builder {
         let data = json!({ "query": query, "transcript": transcript, "isolation": isolation });
         let check = |d: Decomposition| {
             let problems = validate::decomposition(&d, &self.config);
-            (d, problems)
+            checked((d, problems))
         };
         let (task, schema) = (prompts::decomposition(self.config.max_depth), &self.schemas);
         self.run(phase, &task, &schema.decomposition, &data, check)
@@ -217,8 +219,10 @@ impl Builder {
     }
 
     /// §2.2.1 Phase 3, parameter recognition: the template `q({{1}}, …, {{n}})` and its
-    /// parameters, from the isolated input and the decomposition. A blank `valid_range` comes
-    /// back as the empty string (D57 h).
+    /// parameters, from the isolated input and the decomposition, with their contracts (D67 a:
+    /// kinds, shapes, bounds, conditions and the answer's contract, checked by
+    /// [`validate::contracts`] and re-asked like D37's other problems). A blank `valid_range`
+    /// comes back as the empty string (D57 h).
     #[tracing::instrument(name = "recognize_parameters", level = "info", skip_all)]
     #[allow(
         tail_expr_drop_order,
@@ -228,7 +232,7 @@ impl Builder {
         &self,
         isolation: &Isolation,
         decomposition: &Decomposition,
-    ) -> Result<Parameters, PhaseError> {
+    ) -> Result<(Parameters, Contracts), PhaseError> {
         let phase = Phase::Parameters;
         let _timer = self.phase_timer(phase);
         let problems = validate::isolation(isolation, &self.config);
@@ -236,20 +240,37 @@ impl Builder {
         let problems = validate::decomposition(decomposition, &self.config);
         self.check_artifact(phase, "decomposition", decomposition, problems)?;
         let data = json!({ "input": isolation.input, "decomposition": decomposition });
-        let check = |mut p: Parameters| {
-            let mut problems = Vec::new();
+        let check = |reply: ParametersReply| {
+            let (mut p, contracts, mut problems) = validate::contract::split(reply);
+            let mut decoded = true;
             for (i, param) in p.parameters.iter_mut().enumerate() {
                 let what = format!("parameter {{{{{}}}}} value", i + 1);
                 match crate::reply::decode_value(param.value.take(), &what) {
                     Ok(value) => param.value = value,
-                    Err(problem) => problems.push(problem),
+                    Err(problem) => {
+                        problems.push(problem);
+                        decoded = false;
+                    }
                 }
             }
             problems.extend(validate::parameters_for(&p, &isolation.input, &self.config));
+            // A value that did not decode is not also checked against its contract.
+            if let Some(c) = contracts.as_ref().filter(|_| decoded) {
+                problems.extend(validate::contracts(c, &p, isolation));
+            }
             for param in &mut p.parameters {
                 param.valid_range = validate::canonical_range(&param.valid_range).to_owned();
             }
-            (p, problems)
+            match contracts {
+                Some(c) if problems.is_empty() => {
+                    // Integer seeds as JSON integers (D67 a, B4): Stage 1 runs on them.
+                    for (param, contract) in p.parameters.iter_mut().zip(&c.parameters) {
+                        validate::contract::canonicalize(contract, &mut param.value);
+                    }
+                    Ok((p, c))
+                }
+                _ => Err(problems),
+            }
         };
         let schema = &self.schemas.parameters;
         self.run(phase, prompts::PARAMETERS, schema, &data, check)
@@ -299,7 +320,7 @@ impl Builder {
         let check = |reply: PlanReply| {
             let plan = reply.at(granularity);
             let problems = validate::plan(&plan, parameters, &self.config);
-            (plan, problems)
+            checked((plan, problems))
         };
         self.run(phase, prompts::PLANNING, &self.schemas.plan, &data, check)
             .await
@@ -361,7 +382,7 @@ impl Builder {
         task: &str,
         schema: &JsonSchema,
         data: &Value,
-        check: impl Fn(R) -> (T, Vec<String>),
+        check: impl Fn(R) -> Result<T, Vec<String>>,
     ) -> Result<T, PhaseError> {
         let asker = Asker::new(
             &self.client,
@@ -371,7 +392,6 @@ impl Builder {
             phase,
         )
         .structured(schema);
-        let check = |reply| checked(check(reply));
         asker
             .ask(prompts::structured_system(task), data, check)
             .await
