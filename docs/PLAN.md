@@ -35,8 +35,8 @@ fixtures for $0. The M2 budget guard enforces it.
 | M3 | Cache execution host | D5 decided: wasm components in `wasmtime`; host primitives; run a hand-written cache end-to-end | done 2026-11-21 (handoff `docs/handoffs/M3-end.md`) |
 | M4 | Builder pipeline | B's 5 construction steps (§2.2.1) with the implement → run → judge (J) → fix loop (max-iteration and cost caps) and the static narration check; root-level validation Stage 1 (correctness) + Stage 2 (N extraction round-trips); entry-point registration of template + original input | done 2026-11-24 (slices `docs/slices/M4/README.md`; report `docs/milestones/M4.md`, page https://claude.ai/artifact/7BuWVz8MCXimujtNA3Wseb; review `docs/reviews/M4-triage.md`) |
 | M5 | Invocation + MVP | EmbeddingGemma v1 `candle` backend replacing the ONNX one (D33; weights download needs the user's OK); IS1–IS4, gated `serve()` with S fallback; **MVP e2e** (above) as an `e2e_mvp` test on replayed fixtures. Prerequisites: the **M4 cleanup slice** (triage groups 1–3 and D56, `docs/reviews/M4-triage.md`) and the container build environment (Q5, M4 entry conditions 2/5; with triage C4, C6 and D52 i(3)) before the first live B run. The post-M4 design review with the user comes before any live run | in-progress (M4 cleanup done: #134, #135, #143; 01 merged #145; 01b #148, 02a #150, 02c #155, 02b2 #161, 02b #159, 03a #151, 03b #152, 04 #158, 05a #160, 05b #163; first `live-lite` run PASS 2026-11-25 ($0.002); lead: 04b agent-run `live-lite` wrapper (D64, #165); next: Q6 spike (ask with the figure)) |
-| M6 | Evaluation | Per-sample → master cache merge (§3.4, needed for >1 seed); grown set; SAcc, CAcc, fidelity, Build×/Savings× report; then perturbations (G + 2-judge committees, unanimity) | todo |
-| M7 | Stretch | Compilation mode; T fine-tuning; Batch API for eval (50% off) | todo |
+| M6 | Evaluation | Per-sample → master cache merge (§3.4, needed for >1 seed); grown set; SAcc, CAcc, fidelity, Build×/Savings× report; then perturbations (G + 2-judge committees, unanimity). From the roadmap (proposal 2026-11-25, user 2026-11-25): **Batch API** for S baselines, T, G and J (moved from M7; not B's loop); **2 of the 5 seeds from a harder class** (MATH-500 or similar); per-entry thresholds plus a minimum margin to the runner-up; seed coverage scored by false hits as well as passes; a judge-independence ablation (same candidates through J on another model); `arc cache rm`; targets: false-hit rate < 1% on G variants, break-even < 50 reuses on the harder class; at the end, design builds without a golden answer (M7) | todo |
+| M7 | Stretch | Compilation mode; builds without a golden answer (one S solve is the reference, no person involved; an optional second S at build time, disagreement → not cached; M6 measures whether it's worth keeping; user 2026-11-25); a service agents can call (after the miss-log retention rule and no-golden builds); I1 regex fast path (reuses the answer check's re-render); learn from misses; optional off-the-shelf local T (no training or fine-tuning of an LLM, user 2026-11-25; other model types are fine), only if M6 shows T is a large share of a hit's cost. *T fine-tuning dropped; Batch API moved to M6.* | todo |
 
 **M5 spec decisions (user, 2026-11-24, from the M4 report's spec questions).** Binding inputs for
 the M5 slice specs; each lead records the one it implements as a D-row.
@@ -73,6 +73,15 @@ the M5 slice specs; each lead records the one it implements as a D-row.
   it (Haiku too, for `live-lite`). No agent loop in this slice.
 - **B as a multi-turn agent:** decided after the M5 live run, with its fresh-request cost and
   success as the baseline. Nothing of it is built before M6.
+- **Roadmap from the architecture review** (proposal `docs/proposals/2026-11-25-review-gaps-roadmap.md`,
+  accepted 2026-11-25). Into the **IS1–IS4 / `serve()` spec**, before it is frozen after Q6: item 2,
+  the serve-time answer check (types and ranges, re-rendered template matches the question, a
+  margin over the runner-up; any failure → S); item 5, model IDs and embedder profile in the
+  manifest (one version bump, with the Follow-up row); item 6, miss-log retention (local,
+  size-capped, raw text only by a setting). **Before the first live B build:** item 3, tries per
+  function and per-phase timings (via `tracing`, crate assessment) and a stop rule (start: median
+  tries > 3 or > 30% of functions failing after 5 tries → stop live builds). **MVP target:** 0 of the
+  near misses served (user 2026-11-25). "Correct" for no-golden caches means agreeing with S (user).
 - **Q6 spike timing:** after `live-lite` has checked the plumbing, and before the IS1–IS4 /
   `serve()` specs are frozen. The container, embedder and `live-lite` specs may be written now.
   The manager asks again with the exact figure before running it.
