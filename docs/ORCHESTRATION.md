@@ -51,7 +51,7 @@ the agents' judgement). A rule that keeps being broken with `[none]` is the next
 |---|---|---|---|
 | `fast` | fmt, clippy `-D warnings`, machete | every commit | pre-commit hook |
 | `test` | tests and doctests (fakes/replay, no network); `scripts/tests/*.test.sh` and hook tests against fakes, in a bounded parallel pool; about 5-7 min (tooling/03) | implementer done; every push (except `merge-pr --update`'s own push, Hooks) | `SubagentStop` hook (implementer, checks the pass stamp), pre-push hook |
-| `full` | e2e on replayed fixtures, `arc-cli` without the `gemma` feature (D63 h), cargo-deny, gitleaks full history, release build | every code PR, on its exact head, at merge | `scripts/merge-pr`, which runs it before merging |
+| `full` | e2e on replayed fixtures, `arc-cli` without the `gemma` feature (D63 h), cargo-deny (first refusing a local version other than the `cargo-deny@<x.y.z>` that `ci.yml` pins; tooling/04 A7), gitleaks full history, release build | every code PR, on its exact head, at merge | `scripts/merge-pr`, which runs it before merging |
 | `docs` | **not cumulative:** gitleaks full history only | PRs touching only `docs/**`, `**/*.md`, `.claude/agents/**` | `scripts/merge-pr`; `docs.yml` in CI |
 | `live` | e2e against the real API, budget-capped (`ARC_BUDGET_USD`, default $5) | only the user, by hand | `ARC_LIVE=1`, denied to agents |
 | `live lite` | **not cumulative:** one short call per role on Haiku 5.5, cap `min(ARC_BUDGET_USD, $0.25)`, per-call token and cost report (D62) | only the user, by hand | `ARC_LIVE=1`, denied to agents (the `scripts/gate live` deny covers it) |
@@ -109,13 +109,26 @@ to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; i
   Edit files that contain these strings with Write/Edit, not inline shell text.
 - **Pass stamp:** a passing `gate test` stamps the working tree's hash; the pre-push hook skips
   the gate when the pushed tree matches. Commit what you tested and push; don't re-run by hand.
-- **Pre-push** runs `gate test` through the slot queue like any other run (no time limit unless
-  `GATE_SLOT_WAIT` is set); the stamp skip is unchanged. **`merge-pr --update` skip** (tooling/03,
+- **Pre-push** (tooling/04 A2) is git's own hook, installed by `scripts/install-hooks` (run by
+  `scripts/bootstrap.sh`; re-run it after any `prek install` with other hook types): it hands
+  `scripts/pre-push-gate` every pushed ref (git's stdin), and no file pattern decides whether it
+  runs. prek installs only the pre-commit stage (a hook runner hands a hook only the first pushed
+  ref). Each pushed branch ref is judged by its net change, `git diff --name-only --no-renames
+  <base>...<new>` (base: the remote's old head when it is a local ancestor, else the local
+  `<remote>/main`; a git error, a missing `<remote>/main` or a push to a URL means "needs gate
+  test"): empty or docs-only (`docs/**`, `**/*.md`, `.claude/agents/**`) needs nothing; tags and
+  deletions need nothing. A ref that needs `gate test` passes on a matching pass stamp; else, when
+  the working tree (tracked and untracked, minus ignored) is that ref's tree, `gate test` runs once,
+  through the slot queue like any other run (no time limit unless `GATE_SLOT_WAIT` is set); else the
+  push is refused, naming every such ref: push it from a worktree where it is checked out. A
+  machine whose pre-push hook prek installed earlier runs the same script for the first pushed ref
+  only (the transitional `gate-test` entry of `.pre-commit-config.yaml`) until `scripts/install-hooks`
+  runs there. **`merge-pr --update` skip** (tooling/03,
   owner decision O1 (d)): for `merge-pr --update`'s own push of its update commit the hook runs
   `gate fast` instead of `gate test`, says so with the SHA and writes no stamp, only when all hold:
   a one-shot authorisation from that `merge-pr` run (`MERGE_PR_UPDATE_AUTH`, a file in a
   `merge-pr-auth.*` dir, owned, not a symlink) names exactly this SHA, previous remote head and
-  branch, and the `merge-pr` process it names is alive and an ancestor of the hook (only then is it
+  branch (read from the push's single ref line; a push of more than one ref is never its push), and the `merge-pr` process it names is alive and an ancestor of the hook (only then is it
   used up, so a leftover variable or file authorises nothing); and the pushed commit has exactly two
   parents, the remote branch head first and the remote's live `main` (`git ls-remote`, not the
   local `origin/main` ref) or an ancestor of it second, with the conflict-free merge of the two as
@@ -178,7 +191,13 @@ to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; i
   and the PR's review copies (`clean-targets --after-merge`; a failure there is only reported).
   `scripts/clean-targets [--dry-run] [--days 7] [--gate-pr-cap-gb 20]` deletes the `target/` of
   linked worktrees that are merged (gh: a merged PR whose head commit is exactly the worktree's
-  HEAD, which is in `origin/main`, whatever the local branch is called), gone (the branch tracked
+  HEAD, which is in `origin/main`, whatever the local branch is called), finished (tooling/04 A1,
+  reason `in origin/main`: HEAD contained in `origin/main`, ancestor or equal, and the worktree
+  clean: nothing modified, staged or untracked outside ignored files, no rebase, merge,
+  cherry-pick, revert or bisect in progress, not `git worktree lock`ed; any branch, PR or none;
+  needs the fresh fetch, not gh. Accepted cost: a worktree just created at `origin/main` whose
+  `target/` has been quiet for `CLEAN_RECENT_MIN` minutes matches too, and its `target/`, a cache,
+  may go before work starts), gone (the branch tracked
   its own name on `origin`, which is now deleted) or idle for `--days`; review copies (made by
   `review-copy`: `.review-head`, no `.git`, not a worktree) of merged or closed PRs or idle ones;
   dead `gate-pr` leftovers (marked by gate-pr's `.alive`); and empties the gate-pr target above
@@ -187,8 +206,8 @@ to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; i
   move. Anything in use is skipped with the reason: a cargo build lock held, a live gate's slot
   naming it, the gate-pr target lock or a live `gate-pr`'s `.alive` lock, a process with its cwd
   inside, a file written in the last `CLEAN_RECENT_MIN` (15) minutes. A deletion renames the dir
-  aside under its locks first, so a build that starts meanwhile gets a fresh dir. Merged/gone/closed
-  need a fresh `fetch --prune` and `gh`; without them those deletions are skipped and it exits 1.
+  aside under its locks first, so a build that starts meanwhile gets a fresh dir. Merged/finished/
+  gone/closed need a fresh `fetch --prune` (merged and closed also `gh`); without them those deletions are skipped and it exits 1.
   Never run it while a slice task is running (the in-use rule is a backstop, not a licence).
   `gate-pr` and review copies build without incremental data; dev builds carry line tables only
   (dependencies none). The featureless `cargo test -p arc-host --doc` step (D26) stays, so
