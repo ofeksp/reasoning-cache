@@ -1849,3 +1849,41 @@ fn a_loaded_profile_names_its_prefixes() {
         assert_ne!(o.profile().id(), p.id());
     }
 }
+
+/// Tests r2 m4: `RecordingEmbedder::gemma` records under the handle's own profile (purpose,
+/// prefixes): the marker, the vector and replay agree, and the other purpose's profile is
+/// refused.
+#[test]
+fn gemma_recorder_uses_the_handles_profile() {
+    use crate::{PROFILE_MARKER, RecordError, RecordedEmbedder, RecordingEmbedder};
+    let dir = tiny_dir();
+    let mut config = dir.config.clone();
+    config.query_prefix = "q: ".into();
+    config.document_prefix = "d: ".into();
+    let query = load_within_timeout(dir.path(), config).unwrap();
+    let doc = query.with_purpose(EmbedPurpose::Document);
+    assert_ne!(doc.profile().id(), query.profile().id());
+    let tmp = temp_dir();
+    let rec = RecordingEmbedder::gemma(&doc, tmp.path()).unwrap();
+    assert_eq!(rec.profile_id(), &doc.profile().id());
+    assert_eq!(rec.dim(), doc.dim());
+    let v = rec.embed(&["hello"]).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join(PROFILE_MARKER)).unwrap(),
+        format!("{}\n", doc.profile().id())
+    );
+    assert_eq!(v[0].as_slice(), doc.embed_one("hello").unwrap().as_slice());
+    let replay = RecordedEmbedder::open(tmp.path(), &doc.profile()).unwrap();
+    assert_eq!(
+        replay.embed(&["hello"]).unwrap()[0].as_slice(),
+        v[0].as_slice()
+    );
+    assert!(matches!(
+        RecordedEmbedder::open(tmp.path(), &query.profile()).map(drop),
+        Err(EmbedError::Record(RecordError::ProfileMismatch { .. }))
+    ));
+    assert!(matches!(
+        RecordingEmbedder::gemma(&query, tmp.path()).map(drop),
+        Err(EmbedError::Record(RecordError::ProfileMismatch { .. }))
+    ));
+}

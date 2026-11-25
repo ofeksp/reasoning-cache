@@ -20,8 +20,24 @@ fn classify(path: &Path, open_error: &std::io::Error) -> DirProblem {
     }
 }
 
+/// The error of a publish where no rename that never replaces exists.
+pub(super) fn unsupported() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "no rename that never replaces (renameat2 RENAME_NOREPLACE / renameatx_np RENAME_EXCL)",
+    )
+}
+
+/// Whether `name` is a record file's name: 64 lowercase hex digits and `.json`.
+pub(super) fn is_record_name(name: &str) -> bool {
+    name.strip_suffix(".json")
+        .is_some_and(crate::profile::is_sha256_hex)
+}
+
 #[cfg(unix)]
 pub(super) use unix::RecordDir;
+#[cfg(all(unix, test))]
+pub(super) use unix::TEMP_FLAGS;
 
 #[cfg(unix)]
 mod unix {
@@ -35,7 +51,7 @@ mod unix {
     use rustix::fs::{AtFlags, Mode, OFlags};
     use rustix::io::Errno;
 
-    use super::{DirProblem, ModelFileProblem, classify};
+    use super::{DirProblem, ModelFileProblem, classify, unsupported};
     use crate::capped::{open_regular_at, read_open};
 
     /// An open records directory (`O_DIRECTORY | O_NOFOLLOW`).
@@ -43,6 +59,16 @@ mod unix {
     pub(in crate::recorded) struct RecordDir {
         fd: OwnedFd,
     }
+
+    /// How a record's temporary file is opened: write-only, created new (`O_EXCL`, so an entry
+    /// planted at the name, a symlink included, is never written through), no symlink followed,
+    /// close-on-exec, no controlling terminal.
+    pub(in crate::recorded) const TEMP_FLAGS: OFlags = OFlags::WRONLY
+        .union(OFlags::CREATE)
+        .union(OFlags::EXCL)
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::CLOEXEC)
+        .union(OFlags::NOCTTY);
 
     /// Distinguishes this process's temporary files.
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -99,13 +125,20 @@ mod unix {
             result
         }
 
+        /// Whether the directory holds a record file (a `<64 hex>.json` name), read through the
+        /// handle; stops at the first one.
+        pub(in crate::recorded) fn has_records(&self) -> std::io::Result<bool> {
+            for entry in rustix::fs::Dir::read_from(&self.fd)? {
+                let entry = entry?;
+                if super::is_record_name(&entry.file_name().to_string_lossy()) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+
         fn create_temp(&self) -> std::io::Result<(String, File)> {
-            let flags = OFlags::WRONLY
-                | OFlags::CREATE
-                | OFlags::EXCL
-                | OFlags::NOFOLLOW
-                | OFlags::CLOEXEC
-                | OFlags::NOCTTY;
+            let flags = TEMP_FLAGS;
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.subsec_nanos());
@@ -123,9 +156,10 @@ mod unix {
             Err(last)
         }
 
-        /// Renames `tmp` to `name` inside the directory, failing on an existing `name`:
-        /// `renameat2(RENAME_NOREPLACE)` / `renameatx_np(RENAME_EXCL)` where the kernel and file
-        /// system support it, else a hard link (which never replaces) and unlinking `tmp`.
+        /// Renames `tmp` to `name` inside the directory, failing on an existing `name`, with
+        /// `renameat2(RENAME_NOREPLACE)` (Linux) / `renameatx_np(RENAME_EXCL)` (macOS). Where the
+        /// kernel or file system has no such rename, an `ErrorKind::Unsupported` error: there is
+        /// no fallback (a hard link would leave a record with two links in a crash).
         fn rename_no_replace(&self, tmp: &str, name: &str) -> std::io::Result<bool> {
             #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
             {
@@ -137,16 +171,16 @@ mod unix {
                     name,
                     RenameFlags::NOREPLACE,
                 ) {
-                    Ok(()) => return Ok(true),
-                    Err(Errno::EXIST) => return Ok(false),
-                    Err(Errno::NOSYS | Errno::INVAL | Errno::NOTSUP) => {}
-                    Err(e) => return Err(e.into()),
+                    Ok(()) => Ok(true),
+                    Err(Errno::EXIST) => Ok(false),
+                    Err(Errno::NOSYS | Errno::INVAL | Errno::NOTSUP) => Err(unsupported()),
+                    Err(e) => Err(e.into()),
                 }
             }
-            match rustix::fs::linkat(&self.fd, tmp, &self.fd, name, AtFlags::empty()) {
-                Ok(()) => Ok(true),
-                Err(Errno::EXIST) => Ok(false),
-                Err(e) => Err(e.into()),
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+            {
+                let _ = (tmp, name);
+                Err(unsupported())
             }
         }
 
@@ -164,7 +198,6 @@ pub(super) use portable::RecordDir;
 /// Non-Unix fallback: path-based, without the held handle (no supported target uses it).
 #[cfg(not(unix))]
 mod portable {
-    use std::io::Write;
     use std::path::{Path, PathBuf};
 
     use super::{DirProblem, ModelFileProblem, classify};
@@ -197,24 +230,22 @@ mod portable {
             }
         }
 
-        /// Not crash-atomic here: the file is created new (never replacing) and then written.
+        /// Recording is not supported here: no rename that never replaces.
         pub(in crate::recorded) fn publish(
             &self,
-            name: &str,
-            bytes: &[u8],
+            _name: &str,
+            _bytes: &[u8],
         ) -> std::io::Result<bool> {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(self.path.join(name))
-            {
-                Ok(mut f) => f
-                    .write_all(bytes)
-                    .and_then(|()| f.sync_all())
-                    .map(|()| true),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-                Err(e) => Err(e),
+            Err(super::unsupported())
+        }
+
+        pub(in crate::recorded) fn has_records(&self) -> std::io::Result<bool> {
+            for entry in std::fs::read_dir(&self.path)? {
+                if super::is_record_name(&entry?.file_name().to_string_lossy()) {
+                    return Ok(true);
+                }
             }
+            Ok(false)
         }
     }
 }

@@ -689,8 +689,13 @@ fn profile_mismatch_is_not_a_miss() {
             .embed(&["question"])
             .unwrap_err(),
     ));
-    let rec = RecordingEmbedder::with_profile(Scripted::new(256), &p256, &dir).unwrap();
-    both_ids(record_err(rec.embed(&["question"]).unwrap_err()));
+    // A recorder does not bind a directory of records without a marker at all.
+    let err = record_err(
+        RecordingEmbedder::with_profile(Scripted::new(256), &p256, &dir)
+            .map(drop)
+            .unwrap_err(),
+    );
+    assert!(matches!(err, RecordError::UnboundRecords { .. }), "{err:?}");
 
     let (_tmp2, empty) = records_dir();
     let err = record_err(
@@ -1096,14 +1101,9 @@ fn records_and_errors_hold_no_text() {
 fn recording_over_a_fifo_returns_promptly() {
     let (_tmp, dir) = records_dir();
     let p = profile(128);
+    let rec = RecordingEmbedder::with_profile(Scripted::new(128), &p, &dir).unwrap();
     mkfifo(&dir.join(record_file_name("piped")));
-    let d = dir.clone();
-    let err = promptly(move || {
-        RecordingEmbedder::with_profile(Scripted::new(128), &p, &d)
-            .unwrap()
-            .embed(&["piped"])
-            .unwrap_err()
-    });
+    let err = promptly(move || rec.embed(&["piped"]).unwrap_err());
     assert!(matches!(
         record_err(err),
         RecordError::File {
@@ -1145,4 +1145,162 @@ fn recording_checks_the_inner_dimension() {
             got: 256
         })
     ));
+}
+
+/// Tests r2 m2: recorders of different profiles racing to bind one empty directory: only the
+/// winning profile opens it (the marker re-check after losing the publish).
+#[test]
+fn racing_recorders_bind_one_profile() {
+    for _ in 0..20 {
+        let (_tmp, dir) = records_dir();
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let (dir, barrier) = (dir.clone(), Arc::clone(&barrier));
+                std::thread::spawn(move || {
+                    let dim = MATRYOSHKA_DIMS[i % 4];
+                    barrier.wait();
+                    RecordingEmbedder::with_profile(Scripted::new(dim), &profile(dim), &dir)
+                        .map(|_| dim)
+                })
+            })
+            .collect();
+        let mut opened: Vec<usize> = handles
+            .into_iter()
+            .filter_map(|h| h.join().unwrap().ok())
+            .collect();
+        opened.sort_unstable();
+        opened.dedup();
+        assert_eq!(
+            opened.len(),
+            1,
+            "profiles that opened one directory: {opened:?}"
+        );
+    }
+}
+
+/// Tests r2 m3: a replayer never writes: an unbound directory stays unbound, so a replay does
+/// not lock out a later recorder of another profile.
+#[test]
+fn replay_does_not_bind() {
+    let (_tmp, dir) = records_dir();
+    let replay = RecordedEmbedder::open(&dir, &profile(128)).unwrap();
+    assert!(replay.embed(&["x"]).is_err());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    assert!(RecordingEmbedder::with_profile(Scripted::new(256), &profile(256), &dir).is_ok());
+}
+
+/// Spec r2 m2: a recorder refuses to bind a directory that holds records but no marker; a
+/// replayer may still read it (each record checked); other files do not count as records.
+#[test]
+fn recorder_refuses_markerless_records() {
+    let (_tmp, dir) = records_dir();
+    let p = profile(128);
+    let recorded = RecordingEmbedder::with_profile(Scripted::new(128), &p, &dir)
+        .unwrap()
+        .embed(&["t"])
+        .unwrap();
+    std::fs::remove_file(dir.join(PROFILE_MARKER)).unwrap();
+    for q in [profile(128), profile(256)] {
+        let err = record_err(
+            RecordingEmbedder::with_profile(Scripted::new(q.dim), &q, &dir)
+                .map(drop)
+                .unwrap_err(),
+        );
+        assert!(matches!(err, RecordError::UnboundRecords { .. }), "{err:?}");
+    }
+    assert!(!dir.join(PROFILE_MARKER).exists());
+    let replayed = RecordedEmbedder::open(&dir, &p)
+        .unwrap()
+        .embed(&["t"])
+        .unwrap();
+    assert_eq!(bits(&replayed), bits(&recorded));
+    // Non-record names do not block binding.
+    let (_tmp2, other) = records_dir();
+    std::fs::write(other.join("notes.json"), b"{}").unwrap();
+    std::fs::write(other.join(format!("{}.txt", record_key("t"))), b"x").unwrap();
+    assert!(RecordingEmbedder::with_profile(Scripted::new(128), &p, &other).is_ok());
+}
+
+/// Tests r2 m5: the temporary file is opened with `O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY`,
+/// write-only; records end up mode 0600.
+#[cfg(unix)]
+#[test]
+fn temp_file_flags() {
+    use rustix::fs::OFlags;
+    use std::os::unix::fs::PermissionsExt;
+    for flag in [
+        OFlags::WRONLY,
+        OFlags::CREATE,
+        OFlags::EXCL,
+        OFlags::NOFOLLOW,
+        OFlags::CLOEXEC,
+        OFlags::NOCTTY,
+    ] {
+        assert!(dir::TEMP_FLAGS.contains(flag), "{flag:?}");
+    }
+    let (_tmp, d) = records_dir();
+    RecordingEmbedder::with_profile(Scripted::new(128), &profile(128), &d)
+        .unwrap()
+        .embed(&["t"])
+        .unwrap();
+    let mode = std::fs::metadata(d.join(record_file_name("t")))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+/// Tests r2 n2: a parse refusal names its category.
+#[test]
+fn parse_category_is_named() {
+    let (_tmp, dir) = records_dir();
+    let p = profile(128);
+    RecordingEmbedder::with_profile(Scripted::new(128), &p, &dir)
+        .unwrap()
+        .embed(&["t"])
+        .unwrap();
+    let path = dir.join(record_file_name("t"));
+    for (bytes, want) in [
+        (&br#"{"format":"#[..], "eof"),
+        (&br#"{"format" 1}"#[..], "syntax"),
+        (&br#"{"format":1}"#[..], "data"),
+    ] {
+        std::fs::write(&path, bytes).unwrap();
+        match record_err(
+            RecordedEmbedder::open(&dir, &p)
+                .unwrap()
+                .embed(&["t"])
+                .unwrap_err(),
+        ) {
+            RecordError::Invalid {
+                problem: RecordProblem::Parse { category, .. },
+                ..
+            } => assert_eq!(category, want),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// Tests r2 n3: a records directory that exists but cannot be opened (no permission) is
+/// `DirProblem::Io`, not missing and not "not a directory".
+#[cfg(unix)]
+#[test]
+fn unopenable_dir_is_io() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_tmp, dir) = records_dir();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let got = RecordedEmbedder::open(&dir, &profile(128)).map(drop);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Root ignores the mode; then there is nothing to check.
+    if !rustix::process::geteuid().is_root() {
+        let e = got.unwrap_err();
+        assert!(matches!(
+            record_err(e),
+            RecordError::Directory {
+                problem: DirProblem::Io(_),
+                ..
+            }
+        ));
+    }
 }

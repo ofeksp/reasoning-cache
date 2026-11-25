@@ -364,6 +364,34 @@ mod tests {
         assert_ne!(forged.canonical(), plain.canonical());
     }
 
+    /// Tests r2 n1: the public getters return the fields (the only way to read a profile
+    /// outside the crate).
+    #[test]
+    fn getters_return_the_fields() {
+        let mut p = EmbeddingProfile::pinned_gemma(256).unwrap();
+        p.query_prefix = "q".into();
+        p.document_prefix = "d".into();
+        p.purpose = EmbedPurpose::Document;
+        assert_eq!(p.model_id(), MODEL_ID);
+        assert_eq!(p.revision(), MODEL_REVISION);
+        assert_eq!(p.pins(), &pinned_sha256().unwrap());
+        assert_eq!(p.dim(), 256);
+        assert_eq!((p.query_prefix(), p.document_prefix()), ("q", "d"));
+        assert_eq!(p.purpose(), EmbedPurpose::Document);
+        assert_eq!(p.max_tokens(), PINNED_MAX_TOKENS);
+        assert_eq!(p.max_batch(), DEFAULT_MAX_BATCH);
+        assert_eq!(p.max_batch_tokens(), DEFAULT_MAX_BATCH_TOKENS);
+        assert_eq!(p.backend_version(), BACKEND_VERSION);
+        assert_eq!(
+            (
+                PINNED_MAX_TOKENS,
+                DEFAULT_MAX_BATCH,
+                DEFAULT_MAX_BATCH_TOKENS
+            ),
+            (2048, 256, 16_384)
+        );
+    }
+
     #[test]
     fn dim_must_be_matryoshka() {
         for dim in MATRYOSHKA_DIMS {

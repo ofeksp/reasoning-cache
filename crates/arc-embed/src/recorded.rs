@@ -63,8 +63,9 @@ const MARKER_MAX_BYTES: u64 = 128;
 /// Domain tag of a record key, so a record name is never the plain SHA-256 of some other text.
 const KEY_DOMAIN: &[u8] = b"arc-embedding-record-key/1\0";
 
-/// The key of `text`'s record: the lowercase hex SHA-256 of [`KEY_DOMAIN`], the text's byte
-/// length as a little-endian u64, and the text's exact bytes.
+/// The key of `text`'s record: the lowercase hex SHA-256 of the domain tag
+/// `b"arc-embedding-record-key/1\0"`, the text's byte length as a little-endian u64, and the
+/// text's exact bytes.
 pub fn record_key(text: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(KEY_DOMAIN);
@@ -249,6 +250,25 @@ pub enum RecordError {
         /// The cap.
         max: u64,
     },
+    /// The directory's file system has no rename that never replaces (`renameat2`
+    /// `RENAME_NOREPLACE` on Linux, `renameatx_np` `RENAME_EXCL` on macOS), so nothing can be
+    /// published safely; record on a local file system.
+    #[error(
+        "embeddings directory {dir:?}: the file system cannot publish without replacing (no RENAME_NOREPLACE); record on a local file system"
+    )]
+    UnsupportedFileSystem {
+        /// The directory, as given.
+        dir: String,
+    },
+    /// A recorder was given a directory with record files but no profile marker: their profile
+    /// is unknown, so it refuses to bind the directory. Record into an empty directory.
+    #[error(
+        "embeddings directory {dir:?} holds records but no {PROFILE_MARKER:?} marker; record into an empty directory"
+    )]
+    UnboundRecords {
+        /// The directory, as given.
+        dir: String,
+    },
     /// Writing a record or the marker failed.
     #[error("cannot write {file:?}: {message}")]
     Write {
@@ -308,14 +328,25 @@ impl Records {
             max_batch: profile.max_batch,
         };
         if records.read_marker()?.is_none() && bind {
+            // A recorder binds only an empty directory: records without a marker are of an
+            // unknown profile (a replayer may still read them, checking each record).
+            if records
+                .handle
+                .has_records()
+                .map_err(|e| RecordError::Directory {
+                    dir: records.shown.display().to_string(),
+                    problem: DirProblem::Io(e.to_string()),
+                })?
+            {
+                return Err(RecordError::UnboundRecords {
+                    dir: records.shown.display().to_string(),
+                });
+            }
             let line = format!("{}\n", records.profile);
             let published = records
                 .handle
                 .publish(PROFILE_MARKER, line.as_bytes())
-                .map_err(|e| RecordError::Write {
-                    file: records.file(PROFILE_MARKER),
-                    message: e.to_string(),
-                })?;
+                .map_err(|e| records.write_error(PROFILE_MARKER, &e))?;
             if !published {
                 // Written meanwhile by another recorder: it must be ours.
                 records.read_marker()?;
@@ -353,6 +384,21 @@ impl Records {
             });
         }
         Ok(Some(()))
+    }
+
+    /// [`RecordError::UnsupportedFileSystem`] or [`RecordError::Write`] for a failed publish of
+    /// `name`.
+    fn write_error(&self, name: &str, e: &std::io::Error) -> RecordError {
+        if e.kind() == std::io::ErrorKind::Unsupported {
+            RecordError::UnsupportedFileSystem {
+                dir: self.shown.display().to_string(),
+            }
+        } else {
+            RecordError::Write {
+                file: self.file(name),
+                message: e.to_string(),
+            }
+        }
     }
 
     /// `name` inside the directory, shown for a message.
@@ -500,21 +546,19 @@ impl Records {
                 max: RECORD_MAX_BYTES,
             });
         }
-        let failed = |message: String| RecordError::Write {
-            file: self.file(&name),
-            message,
-        };
         if self
             .handle
             .publish(&name, &bytes)
-            .map_err(|e| failed(e.to_string()))?
+            .map_err(|e| self.write_error(&name, &e))?
         {
             return Ok(vector);
         }
         // Recorded meanwhile (another thread or process): that record wins, as any existing
         // record does.
-        self.read(text)?
-            .ok_or_else(|| failed("the existing record disappeared".to_owned()))
+        self.read(text)?.ok_or_else(|| RecordError::Write {
+            file: self.file(&name),
+            message: "the existing record disappeared".to_owned(),
+        })
     }
 }
 
@@ -605,7 +649,11 @@ impl RecordingEmbedder {
     /// made them. The directory is opened once and bound to that profile (D63 e).
     ///
     /// # Errors
-    /// As [`RecordingEmbedder::with_profile`].
+    /// [`EmbedError::Record`]: [`RecordError::Directory`] if `dir` is missing, a symlink, not a
+    /// directory or cannot be opened; [`RecordError::ProfileMismatch`] if it is bound to another
+    /// profile; [`RecordError::UnboundRecords`] if it holds records but no marker;
+    /// [`RecordError::UnsupportedFileSystem`] if its file system cannot publish without
+    /// replacing; or a marker that cannot be read or written.
     #[cfg(feature = "gemma")]
     pub fn gemma(
         inner: &crate::GemmaEmbedder,
