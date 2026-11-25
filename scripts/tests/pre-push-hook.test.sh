@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# gate-weight: 15
+# gate-weight: 10
 # Tests for the pre-push hook as scripts/install-hooks installs it (slice tooling/04, A2): git's
 # own pre-push hook (scripts/git-hooks/pre-push) hands scripts/pre-push-gate every pushed ref, and
 # each pushed branch ref is decided from its net change (docs-only or empty: no gate test; else a

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# gate-weight: 15
+# gate-weight: 100
 # Tests for `scripts/merge-pr --update` and the pre-push hook's skip for its push (slice
 # tooling/03, D1-D9; owner decision O1 (d)). A throwaway origin, a stub gh that reads PR heads from
 # that origin, a stub gate-pr and gate (they record what they were asked to run), and git's

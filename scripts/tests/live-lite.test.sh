@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# gate-weight: 15
+# gate-weight: 28
 # Tests for scripts/live-lite (slice M5/04b, D64): key handling (A1), the allowlisted environment
 # and pinned home (A9), the clean-tree rule (A9), the run through `scripts/gate live lite` (A2),
 # the $10 monthly cap over marked runs (A4), the lock (A5), the lease check (A6) and the exit

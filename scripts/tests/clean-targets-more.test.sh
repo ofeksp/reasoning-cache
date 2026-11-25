@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# gate-weight: 25
+# gate-weight: 45
 # Tests for scripts/clean-targets, part 3 of 3 (tooling/04 A5): the caller's cwd (G14), lsof
 # failing, a symlinked TMPDIR (G3), a truncated gh list (G15), a waiting gate-pr run and the
 # gate-pr target cap (B3, B4), an upstream outside the fetch refspec (G10), and finished worktrees

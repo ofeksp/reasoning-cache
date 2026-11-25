@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# gate-weight: 8
+# gate-weight: 35
 # Tests for the post-merge cleanup in scripts/merge-pr (slice tooling/02, B1) and for "no
 # incremental data" in scripts/gate-pr and scripts/review-copy copies (B10). A throwaway origin
 # serves refs/pull/<n>/head, a stub gh reports heads and merges, and the PR heads carry a stub

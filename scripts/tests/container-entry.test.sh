@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# gate-weight: 20
 # Tests for container/entry.sh (M5/02 D3, A8, B7, B8, C3), run on the host under `sh` with a
 # fake cargo and temporary directories (fake /proc, /sys and cgroup files for the probe): the
 # source frame is read exactly (short frame, at and over the cap, malformed header, trailing

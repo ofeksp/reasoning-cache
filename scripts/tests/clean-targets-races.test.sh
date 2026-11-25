@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# gate-weight: 25
+# gate-weight: 15
 # Tests for scripts/clean-targets, part 2 of 3 (tooling/04 A5; slice tooling/02 G7, tooling/03 B7):
 # a deletion renames the target aside under its locks, so a cargo build that starts meanwhile
 # lands in a fresh dir or waits for the lock (real cargo); an interrupted test's deletion waiter

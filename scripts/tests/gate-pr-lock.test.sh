@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# gate-weight: 12
+# gate-weight: 80
 # Tests for the shared-target lock in scripts/gate-pr (slice tooling/01, A1-A3). A throwaway origin
 # serves refs/pull/<n>/head; a fake gh (below) reports the heads. PRs 8 and 9 carry a stub
 # scripts/gate driven by STUB_MODE; PR 7 carries the real scripts/gate with a stub cargo.
