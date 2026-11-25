@@ -91,12 +91,8 @@ Plan: `docs/slices/quality/README.md`; triage: `docs/reviews/quality-2026-11-tri
   includes the `clean-targets` gap and the crate assessment the user agreed to: tracing, proptest,
   schemars, sysinfo, insta). clap replaces lexopt in the IS1–IS4 + `serve()` slice (PLAN Follow-ups).
 - **Checkpoint 2026-11-25 (late), do these next, in order:**
-  1. **Code-tour artifact lead** (docs only, no D-number) was spawned by the previous manager session
-     for the user: `docs/overview/code-tour.html`, a visual tour (crate map, `arc build` flow, key
-     choices, testing, live-gate walkthrough, "where to find things"), companion to the architecture
-     review. If its PR is open: check that a reviewer-spec pass happened, merge it (`gate docs`) and
-     give the user the artifact URL. If no PR/branch exists, the lead died with the old session:
-     respawn it from this description.
+  1. ~~Code tour~~ done: #173 merged, https://claude.ai/artifact/Lhh1DyH3VfSRHctz2oFZoB (source
+     `docs/overview/code-tour.html`). Optional: republish the architecture review with a link to it.
   2. **Q6 spike slice:** spawn its lead (next D from `scripts/next-decision`). It builds a test like
      `e2e_live_lite` on Opus (S, B phases 1–4, J once on the seed problem), records replies as replay
      fixtures, and computes the **exact cost** from live-lite's token counts and Opus pricing. Ask
