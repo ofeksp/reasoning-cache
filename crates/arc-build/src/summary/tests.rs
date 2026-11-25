@@ -236,3 +236,43 @@ fn the_recorder_keeps_open_records_as_interrupted() {
     assert_eq!(s.save, None);
     assert_eq!(rec.early_stop(&StopRule::default()), None);
 }
+
+/// D66 "Function record": a function ended by a refused try (B's reply invalid, truncated or a
+/// model refusal) is `failed`; one ended by a transport, budget or judge error is `interrupted`.
+#[test]
+fn a_refused_try_fails_the_function_and_other_errors_interrupt_it() {
+    let builder = |source: PhaseError| -> Result<(), ImplementError> {
+        Err(ImplementError::Builder {
+            function: "f".into(),
+            source: Box::new(source),
+        })
+    };
+    let phase = Phase::Implementation;
+    let invalid = PhaseError::Invalid {
+        phase,
+        attempts: 3,
+        problems: vec![],
+    };
+    assert_eq!(FunctionOutcome::of(&builder(invalid)), Failed);
+    assert_eq!(
+        FunctionOutcome::of(&builder(PhaseError::Truncated { phase })),
+        Failed
+    );
+    let transport = PhaseError::Llm {
+        phase,
+        source: arc_llm::LlmError::Setup(arc_llm::SetupError::NoRuntime),
+    };
+    assert_eq!(FunctionOutcome::of(&builder(transport)), Interrupted);
+    let judge: Result<(), ImplementError> = Err(ImplementError::Judge {
+        function: "f".into(),
+        source: Box::new(PhaseError::Truncated { phase }),
+    });
+    assert_eq!(FunctionOutcome::of(&judge), Interrupted);
+    let exhausted: Result<(), ImplementError> = Err(ImplementError::Exhausted {
+        function: "f".into(),
+        iterations: 5,
+        feedback: vec![],
+    });
+    assert_eq!(FunctionOutcome::of(&exhausted), Failed);
+    assert_eq!(FunctionOutcome::of(&Ok::<(), ImplementError>(())), Accepted);
+}
