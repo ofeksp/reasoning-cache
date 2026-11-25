@@ -190,6 +190,16 @@ fn recorded(args: &BuildArgs) -> Result<Selected, String> {
 /// Whether a recording run reuses existing records (D63 f amended): only a replayed (free)
 /// build does; a live (paid) build's recorder is write-only, so nothing in the directory can
 /// steer it.
+#[cfg_attr(
+    not(all(
+        feature = "gemma",
+        not(all(target_arch = "aarch64", target_os = "linux"))
+    )),
+    allow(
+        dead_code,
+        reason = "only the real embedder records; its unit test runs in every build"
+    )
+)]
 pub(crate) fn recording_reuses_records(args: &BuildArgs) -> bool {
     args.replay.is_some()
 }
