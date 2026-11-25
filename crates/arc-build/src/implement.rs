@@ -64,6 +64,7 @@ use arc_host::{
 use arc_llm::Role;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tracing::Instrument as _;
 
 use crate::artifacts::{Analysis, PlannedFunction};
 use crate::cost::{BuildBudget, CostCapError, PrimitiveMeter};
@@ -72,6 +73,7 @@ use crate::judge::{CandidateRun, Judge, Reference, Verdict};
 use crate::library::{FunctionLibrary, LibraryEntry, ReuseHit};
 use crate::narration::{self, NarrationError};
 use crate::phases::{Asker, Builder, MAX_PROBLEMS, check_len};
+use crate::summary::{self, Recorder, TryOutcome};
 use crate::{BuilderConfig, prompts, validate};
 
 /// Builds one source file into a component without publishing it (`arc_host::build_component`'s
@@ -458,6 +460,57 @@ struct Checks<'a>(
     &'a BuildBudget,
 );
 
+/// One Phase 5 try (D66): recorded as entered and `interrupted` until its outcome is set; when
+/// dropped (its outcome known, or its future dropped) the outcome is recorded in the build
+/// summary and the per-try event is emitted (fields `try` and `outcome` only, D66 A9).
+struct Try<'a> {
+    builder: &'a Builder,
+    iteration: u32,
+    outcome: TryOutcome,
+}
+
+impl<'a> Try<'a> {
+    fn new(builder: &'a Builder, iteration: u32) -> Self {
+        builder.note(Recorder::try_started);
+        Self {
+            builder,
+            iteration,
+            outcome: TryOutcome::Interrupted,
+        }
+    }
+
+    /// `e` (B's reply failed), recording a `refused` try when it is B's own failure.
+    fn refused(&mut self, e: ImplementError) -> ImplementError {
+        if let ImplementError::Builder { source, .. } = &e
+            && summary::refused(source)
+        {
+            self.outcome = TryOutcome::Refused;
+        }
+        e
+    }
+
+    /// `e` (the candidate's run ended without a checked result), recording a `run` try for the
+    /// fixed payload over the entry limits (the `Exhausted` it maps to).
+    fn fixed_payload(&mut self, e: ImplementError) -> ImplementError {
+        if matches!(e, ImplementError::Exhausted { .. }) {
+            self.outcome = TryOutcome::Run;
+        }
+        e
+    }
+}
+
+impl Drop for Try<'_> {
+    fn drop(&mut self) {
+        let outcome = self.outcome;
+        self.builder.note(|r| r.try_ended(outcome));
+        tracing::info!(
+            "try" = self.iteration,
+            outcome = outcome.name(),
+            "try ended"
+        );
+    }
+}
+
 /// The function being implemented, with its place in the plan.
 struct Target<'a> {
     analysis: &'a Analysis,
@@ -535,14 +588,13 @@ impl Builder {
             let asker = Asker::new(client, cfg, budget, Role::Builder, Phase::Implementation)
                 .with_free_field(FREE_FIELD);
             let check = |r| target.check_reply(r, offered);
-            let reply = (asker
-                .ask(prompts::system(prompts::IMPLEMENT), &data, check)
-                .await)
-                .map_err(|e| phase_error(function(), e, false))?;
-            let checks = Checks(env, library.registry(), cfg, self.budget());
-            let outcome = (target.try_candidate(&reply, &checks))
+            let mut this = Try::new(self, iteration);
+            let reply = (asker.ask(prompts::system(prompts::IMPLEMENT), &data, check))
                 .await
-                .map_err(|e| run_error(function(), e, iteration))?;
+                .map_err(|e| this.refused(phase_error(function(), e, false)))?;
+            let checks = Checks(env, library.registry(), cfg, self.budget());
+            let outcome = (target.try_candidate(&reply, &checks).await)
+                .map_err(|e| this.fixed_payload(run_error(function(), e, iteration)))?;
             let found = match outcome {
                 Ok((built, run)) => {
                     let verdict = (judge.judge(&run, &reference).await)
@@ -558,7 +610,9 @@ impl Builder {
                                 library,
                                 &mut cleanup,
                             );
-                            return candidate.await.map_err(host);
+                            let candidate = candidate.await.map_err(host)?;
+                            this.outcome = TryOutcome::Accepted;
+                            return Ok(candidate);
                         }
                         Verdict::Fail { critiques, .. } => critiques
                             .into_iter()
@@ -568,6 +622,8 @@ impl Builder {
                 }
                 Err(found) => found,
             };
+            this.outcome =
+                (found.first()).map_or(TryOutcome::Run, |f| TryOutcome::of_stage(f.stage));
             problems = cap_feedback(found, cfg.max_feedback_bytes);
             last = Some(reply);
         }
@@ -842,7 +898,10 @@ impl Target<'_> {
         checks: &Checks<'_>,
     ) -> Result<Result<Accepted, Vec<Feedback>>, RunError> {
         let component = match &reply.choice {
-            Choice::Written(source) => match self.build(source, checks).await? {
+            Choice::Written(source) => match (self.build(source, checks))
+                .instrument(tracing::debug_span!("candidate_build"))
+                .await?
+            {
                 Ok(built) => built,
                 Err(found) => return Ok(Err(found)),
             },
@@ -856,7 +915,8 @@ impl Target<'_> {
         let (Inputs::Phase3(payload) | Inputs::Test(payload)) = reply.inputs.clone();
         let Checks(env, registry, ..) = *checks;
         let module = &component.module;
-        let run = run_function(self.function, module, payload, env, registry, self.root).await?;
+        let run = run_function(self.function, module, payload, env, registry, self.root);
+        let run = run.instrument(tracing::debug_span!("run")).await?;
         Ok(run.map(|run| (component, run)))
     }
 
@@ -937,6 +997,7 @@ impl Target<'_> {
         let compiled = blocking(move || {
             CacheModule::compile(exec.engine(), &bytes).map(|module| (module, bytes))
         })
+        .instrument(tracing::debug_span!("compile"))
         .await?;
         let (module, bytes) = match compiled {
             Ok(compiled) => compiled,

@@ -31,11 +31,13 @@ use std::path::PathBuf;
 use std::pin::Pin;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use backon::{ExponentialBuilder, Retryable as _};
 use secrecy::{ExposeSecret, SecretString};
+use tracing::Instrument as _;
 
 use crate::Role;
 use crate::budget::{BudgetError, BudgetGuard, RunReport};
@@ -43,8 +45,9 @@ use crate::call_log::{CallLog, CallRecord};
 use crate::config::{ConfigError, RoleConfigs, check_structured_models};
 use crate::fake::FakeTransport;
 use crate::http::{API_KEY_ENV, BASE_URL_ENV, HttpTransport, TIMEOUT_ENV};
-use crate::pricing::CallCost;
+use crate::pricing::{CallCost, MicroUsd};
 use crate::replay::{RecordError, RecordingTransport, ReplayTransport};
+use crate::trace::{self, Observed};
 use crate::transport::{RawReply, Transport, TransportError};
 use crate::wire::{self, MessagesRequest, MessagesResponse};
 
@@ -675,6 +678,13 @@ impl LlmClient {
         &self.roles
     }
 
+    /// Replaces a live client's API key in `s` (D50 d); a no-op on other clients.
+    pub(crate) fn scrub(&self, s: &mut String) {
+        if let Some(r) = &self.redactor {
+            r.text(s);
+        }
+    }
+
     /// Whether calls cost money.
     pub fn is_paid(&self) -> bool {
         matches!(self.mode, Mode::Paid { .. })
@@ -727,7 +737,13 @@ impl LlmClient {
         req: MessagesRequest,
     ) -> Result<MessagesResponse, LlmError> {
         let mut record = self.call_log.as_ref().map(|_| CallRecord::of(role, &req));
-        let out = self.complete_unredacted(role, req, record.as_mut()).await;
+        // D66: the span lives on the future (never an entered guard across an await).
+        let (span, started) = (trace::start(self, role, &req), Instant::now());
+        let mut observed = Observed::default();
+        let out = (self.complete_unredacted(role, req, record.as_mut(), &mut observed))
+            .instrument(span.clone())
+            .await;
+        trace::finish(&span, &out, &observed, started);
         if let (Some(log), Some(mut record)) = (&self.call_log, record) {
             if let Some(r) = &self.redactor {
                 record.scrub(&|s: &mut String| r.text(s));
@@ -749,6 +765,7 @@ impl LlmClient {
         role: Role,
         req: MessagesRequest,
         mut record: Option<&mut CallRecord>,
+        observed: &mut Observed,
     ) -> Result<MessagesResponse, LlmError> {
         if tokio::runtime::Handle::try_current().is_err() {
             return Err(SetupError::NoRuntime.into());
@@ -768,7 +785,8 @@ impl LlmClient {
             } => (transport, guard.clone()),
             Mode::Free(t) if t.is_paid() => return Err(SetupError::PaidWithoutGuard.into()),
             Mode::Free(t) => {
-                let raw = match self.send(Arc::clone(t), Arc::new(req)).await {
+                let attempts = Arc::clone(&observed.attempts);
+                let raw = match self.send(Arc::clone(t), Arc::new(req), attempts).await {
                     Ok(raw) => raw,
                     Err(Attempt::Failed(e)) => return Err(e.into()),
                     Err(Attempt::Stopped(reason)) => return Err(LlmError::RunStopped { reason }),
@@ -777,6 +795,7 @@ impl LlmClient {
                     observe(rec, &raw);
                 }
                 let resp = wire::decode_response(&raw)?;
+                observed.reply(&resp, MicroUsd::ZERO);
                 return refusal_check(resp, CallCost::default());
             }
         };
@@ -793,7 +812,8 @@ impl LlmClient {
         // Only unbilled outcomes are retried, so every attempt before the last one was
         // unbilled and the last outcome alone decides: an unbilled failure, or a stop seen
         // before an attempt, releases; anything else stays open at its estimate (D18).
-        let err = match self.send(Arc::clone(transport), req).await {
+        let attempts = Arc::clone(&observed.attempts);
+        let err = match self.send(Arc::clone(transport), req, attempts).await {
             Ok(raw) => {
                 if let Some(rec) = record.as_deref_mut() {
                     observe(rec, &raw);
@@ -818,6 +838,7 @@ impl LlmClient {
                     };
                 }
                 let (resp, cost) = settled?;
+                observed.reply(&resp, cost.total());
                 return refusal_check(resp, cost);
             }
             Err(Attempt::Failed(e)) if !e.is_definitely_unbilled() => return Err(e.into()),
@@ -829,11 +850,13 @@ impl LlmClient {
         Err(err)
     }
 
-    /// Send with retries. Before every attempt, a latched stop ends the loop.
+    /// Send with retries. Before every attempt, a latched stop ends the loop. Every attempt
+    /// that reaches the transport is counted in `attempts` (the `complete` span's retries).
     fn send(
         &self,
         transport: Arc<dyn Transport>,
         req: Arc<MessagesRequest>,
+        attempts: Arc<AtomicU32>,
     ) -> Owned<Result<RawReply, Attempt>> {
         let backoff = ExponentialBuilder::default()
             .with_min_delay(Duration::from_secs(1))
@@ -845,10 +868,12 @@ impl LlmClient {
         let attempt = move || {
             let (latch, transport, req) =
                 (Arc::clone(&latch), Arc::clone(&transport), Arc::clone(&req));
+            let attempts = Arc::clone(&attempts);
             async move {
                 if let Some(reason) = latch.get() {
                     return Err(Attempt::Stopped(reason));
                 }
+                attempts.fetch_add(1, AtomicOrdering::Relaxed);
                 transport.send(&req).await.map_err(Attempt::Failed)
             }
         };

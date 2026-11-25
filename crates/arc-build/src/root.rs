@@ -24,6 +24,7 @@ use arc_host::{CacheModule, ComponentDigest};
 use arc_llm::Role;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tracing::Instrument as _;
 
 use crate::artifacts::{Analysis, PlannedFunction};
 use crate::cost::CostCapError;
@@ -245,6 +246,7 @@ impl Builder {
     /// At most `N × (1 + max_format_retries)` T calls and `(1 + N) × judge_committee_size ×
     /// (1 + max_format_retries)` J calls, each metered by the build budget (D44 i); a Stage 2
     /// round whose run J already passed byte for byte makes no J call (D56).
+    #[tracing::instrument(name = "validate_root", level = "info", skip_all)]
     pub async fn validate_root(
         &self,
         analysis: &Analysis,
@@ -281,7 +283,9 @@ impl Builder {
                 extracted,
             }))
         };
-        if let Some(reason) = root.check(RootStage::Correctness, phase3).await? {
+        self.note(|r| r.root_stage(RootStage::Correctness));
+        let stage1 = root.check(RootStage::Correctness, phase3);
+        if let Some(reason) = stage1.instrument(tracing::info_span!("stage1")).await? {
             return failed(RootStage::Correctness, reason, None);
         }
         let specs: Vec<ParameterSpec> = (params.iter())
@@ -293,14 +297,21 @@ impl Builder {
             .collect();
         for round in 0..self.config().extraction_round_trips {
             let stage = RootStage::Extraction { round };
-            let extracted = match self.extract_parameters(query, &specs, round).await? {
-                Ok(values) => values,
-                Err(problems) => {
-                    return failed(stage, RootFailReason::ExtractionInvalid { problems }, None);
-                }
+            self.note(|r| r.root_stage(stage));
+            let round_trip = async {
+                let extracted = match self.extract_parameters(query, &specs, round).await? {
+                    Ok(values) => values,
+                    Err(problems) => {
+                        let reason = RootFailReason::ExtractionInvalid { problems };
+                        return Ok(Some((reason, None)));
+                    }
+                };
+                let failed = root.check(stage, extracted.clone()).await?;
+                Ok::<_, RootError>(failed.map(|reason| (reason, Some(extracted))))
             };
-            if let Some(reason) = root.check(stage, extracted.clone()).await? {
-                return failed(stage, reason, Some(extracted));
+            let round_trip = round_trip.instrument(tracing::info_span!("stage2", round));
+            if let Some((reason, extracted)) = round_trip.await? {
+                return failed(stage, reason, extracted);
             }
         }
         Ok(RootValidation::Passed(ValidatedRoot {

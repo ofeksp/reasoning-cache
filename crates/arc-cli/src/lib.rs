@@ -7,13 +7,14 @@
 //!   with every untrusted string escaped ([`arc_build::display_safe`]).
 //!
 //! `main.rs` only hands the arguments and the environment to [`run`]. Output never panics: a
-//! closed stdout or stderr (`arc | head`) is ignored, so the exit code stays 0, 1, 2 or 130.
+//! closed stdout or stderr (`arc | head`) is ignored, so the exit code stays 0, 1, 2, 3 or 130.
 
 mod args;
 mod build;
 mod embedder;
 mod env;
 mod input;
+mod trace;
 
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -39,7 +40,9 @@ pub(crate) fn note(text: &str) {
 
 /// Runs `arc` on `args` (without the program name) and the environment `env`, printing to
 /// stdout and stderr. Exit code 0 on success, 1 when a build or its setup failed (or an
-/// `ARC_*`/`ANTHROPIC_*` variable is not UTF-8), 2 on a usage error, 130 after SIGINT/SIGTERM.
+/// `ARC_*`/`ANTHROPIC_*` variable is not UTF-8, or `ARC_TRACE` is not a level), 2 on a usage
+/// error, 3 when the stop rule ended the build early or says stop for a saved cache (D66), 130
+/// after SIGINT/SIGTERM.
 /// A native compile past the compile watchdog's limits does not return: `arc-host` ends the
 /// process with SIGKILL (D60 c).
 pub fn run(args: Vec<OsString>, env: &Env) -> ExitCode {
@@ -77,8 +80,15 @@ pub fn run(args: Vec<OsString>, env: &Env) -> ExitCode {
         Command::Build(build_args) => {
             let result = env
                 .check()
+                .and_then(|()| trace::level(build_args.trace, &lookup))
                 .map_err(build::RunError::from)
-                .and_then(|()| build::run(&build_args, &lookup));
+                .and_then(|level| {
+                    // D66: a subscriber only when asked (`--trace` or `ARC_TRACE`).
+                    if let Some(level) = level {
+                        trace::install(level);
+                    }
+                    build::run(&build_args, &lookup)
+                });
             if let Err(e) = result {
                 note(&format!("arc build: {}", e.message));
                 return ExitCode::from(e.code);

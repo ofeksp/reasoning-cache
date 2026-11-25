@@ -15,6 +15,7 @@ pub mod pricing;
 pub mod replay;
 mod scan;
 pub mod schema;
+mod trace;
 pub mod transport;
 pub mod wire;
 

@@ -135,6 +135,7 @@ fn build_args(primitives: bool) -> BuildArgs {
         embedder: crate::args::EmbedderSource::Gemma,
         embedding_dim: EMBEDDING_DIM,
         record_embeddings: None,
+        trace: None,
     }
 }
 
@@ -143,7 +144,7 @@ fn build_args(primitives: bool) -> BuildArgs {
 async fn build_with(
     args: &BuildArgs,
     replies: &[String],
-) -> (Arc<FakeTransport>, String, Result<(), String>) {
+) -> (Arc<FakeTransport>, String, Result<(), RunError>) {
     let dir = private_tempdir();
     let store = dir.path().join("store");
     let fake = Arc::new(FakeTransport::new());
@@ -286,6 +287,10 @@ fn the_failure_printer_escapes_and_cuts() {
         spent: MicroUsd(1),
         reserved: MicroUsd::ZERO,
         usage: arc_build::PipelineUsage::default(),
+        summary: Box::new(BuildSummary::empty(
+            arc_build::StopRule::default(),
+            Duration::ZERO,
+        )),
     };
     let text = failure_text(&failure);
     assert!(text.contains(escaped), "{text}");
@@ -303,6 +308,10 @@ fn the_failure_printer_escapes_and_cuts() {
         spent: MicroUsd::ZERO,
         reserved: MicroUsd::ZERO,
         usage: arc_build::PipelineUsage::default(),
+        summary: Box::new(BuildSummary::empty(
+            arc_build::StopRule::default(),
+            Duration::ZERO,
+        )),
     };
     let text = failure_text(&failure);
     assert!(text.contains("--store"), "{text}");
@@ -325,6 +334,10 @@ fn the_failure_printer_shows_reserved_spend() {
         spent: MicroUsd(2_000_000),
         reserved,
         usage: arc_build::PipelineUsage::default(),
+        summary: Box::new(BuildSummary::empty(
+            arc_build::StopRule::default(),
+            Duration::ZERO,
+        )),
     };
     let text = failure_text(&failure(MicroUsd(30_000)));
     assert!(
@@ -407,6 +420,10 @@ fn a_locked_store_says_how_to_proceed() {
         spent: MicroUsd::ZERO,
         reserved: MicroUsd::ZERO,
         usage: arc_build::PipelineUsage::default(),
+        summary: Box::new(BuildSummary::empty(
+            arc_build::StopRule::default(),
+            Duration::ZERO,
+        )),
     };
     let text = failure_text(&failure);
     assert!(
@@ -541,7 +558,8 @@ async fn execute_ends_the_client_after_the_build() {
         .await
         .unwrap_err();
     assert!(
-        e.contains("\nalso: internal error: the model client is still in use"),
+        e.message
+            .contains("\nalso: internal error: the model client is still in use"),
         "{e}"
     );
     drop(held);
@@ -580,9 +598,13 @@ async fn a_stop_drops_the_build_and_returns_the_signal() {
     .unwrap_or_else(|_| panic!("the stop did not end the build"));
     assert_eq!(result, Err("SIGINT"));
     assert!(flag.load(Ordering::SeqCst), "not dropped");
-    let both = until_stopped(async { Ok(()) }, async { "SIGTERM" }).await;
+    let both = until_stopped(async { Ok::<(), String>(()) }, async { "SIGTERM" }).await;
     assert_eq!(both, Err("SIGTERM"));
-    let result = until_stopped(async { Err("own".to_owned()) }, std::future::pending()).await;
+    let result = until_stopped(
+        async { Err::<(), _>("own".to_owned()) },
+        std::future::pending(),
+    )
+    .await;
     assert_eq!(result, Ok(Err("own".to_owned())));
 }
 
@@ -812,4 +834,44 @@ fn every_embedder_setup_failure_says_nothing_was_sent() {
         assert!(!keyed.get());
         assert!(!dir.path().join("store").exists());
     }
+}
+
+/// D66 A8: the exit status, first match wins: an early stop is 3 even when the run could not
+/// be ended; any other failure is 1 whatever its verdict; a saved cache is 1 when ending the
+/// run or writing the outcome failed, 3 when its verdict is `stop`, else 0.
+#[test]
+fn the_exit_status_follows_the_verdict_in_order() {
+    for after_ok in [true, false] {
+        for stop in [true, false] {
+            assert_eq!(exit_code(Ended::EarlyStop, after_ok, stop), STOPPED);
+            assert_eq!(exit_code(Ended::Failed, after_ok, stop), 1);
+        }
+        assert_eq!(exit_code(Ended::Saved, false, after_ok), 1);
+    }
+    assert_eq!(exit_code(Ended::Saved, true, true), STOPPED);
+    assert_eq!(exit_code(Ended::Saved, true, false), 0);
+    assert_eq!(STOPPED, 3);
+}
+
+/// D66 A8: the summary is printed only after a build that reached a model call (an attempt
+/// started), with the stop advice when the verdict is `stop`.
+#[test]
+fn the_summary_is_printed_after_a_model_call_with_the_stop_advice() {
+    let empty = BuildSummary::empty(arc_build::StopRule::default(), Duration::ZERO);
+    assert_eq!(summary_text(&empty), None);
+    let mut ran = empty;
+    ran.attempts.push(arc_build::AttemptSummary::for_tests(1));
+    let text = summary_text(&ran).unwrap();
+    assert!(text.starts_with("build summary (D66):"), "{text}");
+    assert!(text.contains("stop rule: continue"), "{text}");
+    assert!(!text.contains(STOP_ADVICE), "{text}");
+    ran.verdict = arc_build::StopVerdict::Stop {
+        reasons: vec![arc_build::StopReason::MedianTries { median_halves: 7 }],
+    };
+    let text = summary_text(&ran).unwrap();
+    assert!(
+        text.contains("stop (median tries 3.5 is above the limit)"),
+        "{text}"
+    );
+    assert!(text.ends_with(STOP_ADVICE), "{text}");
 }

@@ -23,8 +23,8 @@ use std::sync::Arc;
 
 use arc_build::store::MANIFEST_FILE;
 use arc_build::{
-    BuildEnv, BuildError, BuildFailure, BuildOutcome, BuilderConfig, RootTexts, StoreKey,
-    build_cache, display_safe,
+    BuildEnv, BuildError, BuildFailure, BuildOutcome, BuildSummary, BuilderConfig, RootTexts,
+    StoreKey, build_cache, display_safe,
 };
 use arc_embed::Embedder;
 use arc_host::{
@@ -394,12 +394,74 @@ pub(crate) fn check_toolchain(function_build: &FunctionBuildConfig) -> Result<()
     })
 }
 
-/// Why `arc build` failed, and its exit code: 1 for a setup or build failure, 130 after an
-/// interrupt.
+/// Why `arc build` failed, and its exit code: 1 for a setup or build failure, 3 for the stop
+/// rule (D66), 130 after an interrupt.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RunError {
     pub(crate) message: String,
     pub(crate) code: u8,
+}
+
+impl RunError {
+    /// The same, with `note` appended to the message (same exit code).
+    fn noting(mut self, note: Option<String>) -> Self {
+        self.message.extend(note);
+        self
+    }
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// The exit code when the stop rule ended the build early, or says `stop` for a saved cache
+/// (D66 A8).
+pub(crate) const STOPPED: u8 = 3;
+
+/// Printed after the summary when the stop rule says `stop` (D66 A8, `docs/PLAN.md` roadmap
+/// item 3).
+pub(crate) const STOP_ADVICE: &str = "arc build: the stop rule says stop: run no further live \
+    builds until B's Phase 5 prompt (or the agentic-B proposal) has been revisited";
+
+/// How a build that ran ended, for [`exit_code`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ended {
+    /// The stop rule's early stop (D66 A6).
+    EarlyStop,
+    /// Any other failure.
+    Failed,
+    /// A saved cache.
+    Saved,
+}
+
+/// D66 A8's exit status of a build that ran (130 after a signal is the caller's, and wins),
+/// first match wins: 3 for an early stop; 1 for any other failure (whatever its verdict), and
+/// for a saved cache whose run could not be ended or whose outcome could not be written
+/// (`after_ok` false); 3 for a saved cache whose verdict is `stop`; else 0.
+pub(crate) fn exit_code(ended: Ended, after_ok: bool, stop: bool) -> u8 {
+    match ended {
+        Ended::EarlyStop => STOPPED,
+        Ended::Failed => 1,
+        Ended::Saved if !after_ok => 1,
+        Ended::Saved if stop => STOPPED,
+        Ended::Saved => 0,
+    }
+}
+
+/// The summary for stderr (D66 A8) after a build that reached a model call (an attempt
+/// started), with [`STOP_ADVICE`] when the verdict is `stop`; `None` for a build refused before.
+pub(crate) fn summary_text(summary: &BuildSummary) -> Option<String> {
+    if summary.attempts.is_empty() {
+        return None;
+    }
+    let mut text = summary.to_string();
+    if summary.verdict.is_stop() {
+        text.push('\n');
+        text.push_str(STOP_ADVICE);
+    }
+    Some(text)
 }
 
 impl From<String> for RunError {
@@ -561,7 +623,7 @@ pub(crate) fn run_with_key(
             }
             Ok(())
         }
-        Ok(Err(message)) => Err(RunError::from(message + &unconfirmed.unwrap_or_default())),
+        Ok(Err(e)) => Err(e.noting(unconfirmed)),
         Err(signal) => {
             let mut e = interrupted(signal, &store_dir, had_manifest);
             e.message.extend(unconfirmed);
@@ -674,10 +736,10 @@ pub(crate) async fn relay_signals(
 /// `build`, unless `stop` completes first (checked first): then the build future is dropped
 /// (the driver releases the store lock and removes the components it created, D46 e) and the
 /// signal's name is returned.
-pub(crate) async fn until_stopped(
-    build: impl Future<Output = Result<(), String>>,
+pub(crate) async fn until_stopped<T>(
+    build: impl Future<Output = T>,
     stop: impl Future<Output = &'static str>,
-) -> Result<Result<(), String>, &'static str> {
+) -> Result<T, &'static str> {
     tokio::select! {
         biased;
         signal = stop => Err(signal),
@@ -694,7 +756,8 @@ pub(crate) struct Built {
     pub(crate) function_build: FunctionBuildConfig,
 }
 
-/// Builds and prints: the outcome on `out`, or the failure as the error (D53 f). The client is
+/// Builds and prints: the outcome on `out`, or the failure as the error (D53 f), with the
+/// build's summary on stderr first (D66 A8) and the exit code of [`exit_code`]. The client is
 /// ended after the build, so a recording that could not be written is an error.
 pub(crate) async fn execute(
     args: &BuildArgs,
@@ -702,7 +765,7 @@ pub(crate) async fn execute(
     store_dir: &Path,
     built: Built,
     out: &mut dyn Write,
-) -> Result<(), String> {
+) -> Result<(), RunError> {
     let Built {
         client,
         embedder,
@@ -724,6 +787,13 @@ pub(crate) async fn execute(
     let result = build_cache(texts, store_dir, key, &env).await;
     drop(env);
     let finished = finish(client).await;
+    let summary = match &result {
+        Ok(outcome) => &outcome.summary,
+        Err(failure) => &failure.summary,
+    };
+    if let Some(text) = summary_text(summary) {
+        note(&text);
+    }
     match result {
         Ok(outcome) => {
             let written = match write_outcome(&outcome, out) {
@@ -733,16 +803,32 @@ pub(crate) async fn execute(
                 }
                 _ => Ok(()),
             };
-            finished
-                .and(written)
-                .map_err(|e| unfinished(Ok(&outcome.store_dir), &e))
+            let after = finished.and(written);
+            let stop = outcome.summary.verdict.is_stop();
+            let code = exit_code(Ended::Saved, after.is_ok(), stop);
+            let message = match after {
+                Err(e) => unfinished(Ok(&outcome.store_dir), &e),
+                Ok(()) if code == 0 => return Ok(()),
+                Ok(()) => format!(
+                    "the cache was saved in {}, but the stop rule says stop (D66)",
+                    safe_path(&outcome.store_dir)
+                ),
+            };
+            Err(RunError { message, code })
         }
         Err(failure) => {
+            let ended = match failure.error {
+                BuildError::StopRule(_) => Ended::EarlyStop,
+                _ => Ended::Failed,
+            };
+            let stop = failure.summary.verdict.is_stop();
+            let code = exit_code(ended, finished.is_ok(), stop);
             let text = failure_text(&failure);
-            Err(match finished {
+            let message = match finished {
                 Ok(()) => text,
                 Err(e) => unfinished(Err(&text), &e),
-            })
+            };
+            Err(RunError { message, code })
         }
     }
 }

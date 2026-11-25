@@ -384,6 +384,7 @@ mod tests {
             embedder: source,
             embedding_dim: 768,
             record_embeddings: None,
+            trace: None,
         }
     }
 

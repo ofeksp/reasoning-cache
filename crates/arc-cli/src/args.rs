@@ -14,6 +14,7 @@ usage:
   arc                 print the model role table
   arc build --query FILE --transcript FILE --golden FILE [--store DIR] [--replay DIR] [--primitives]
             [--embedder gemma|recorded] [--embedding-dim 768|512|256|128] [--record-embeddings DIR]
+            [--trace error|warn|info|debug|trace]
   arc build --help    explain the build options
   arc container-context DIR
                       write the container build image's context into DIR (a new directory)
@@ -32,7 +33,7 @@ arc build: build a reasoning cache from one solved example (paper §2.2.1)
 
 usage: arc build --query FILE --transcript FILE --golden FILE [--store DIR] [--replay DIR] [--primitives]
                  [--embedder gemma|recorded] [--embedding-dim 768|512|256|128]
-                 [--record-embeddings DIR]
+                 [--record-embeddings DIR] [--trace LEVEL]
 
   --query FILE       the user input (UTF-8, at most the builder's max_query_bytes)
   --transcript FILE  the source model's visible solution (at most max_transcript_bytes)
@@ -60,6 +61,11 @@ usage: arc build --query FILE --transcript FILE --golden FILE [--store DIR] [--r
                      <replay DIR>/embeddings/ replays. Records hold no text, but a record name
                      is an unsalted hash of its text and vectors can be partly inverted:
                      record only test inputs meant to be committed
+  --trace LEVEL      print the build's spans and events (phases, functions and their tries,
+                     model calls with tokens and cost, root validation, the save; each span's
+                     time when it closes) to stderr at LEVEL: error, warn, info, debug or
+                     trace. ARC_TRACE=LEVEL does the same; the flag wins. Off by default. Only
+                     ids, counts, durations and fixed names: never prompts, replies or keys
 
 Without --replay the build is paid: it needs ARC_LIVE=1, ANTHROPIC_API_KEY and ARC_BUDGET_USD
 (the budget guard), and the build's own cost cap applies on top. It compiles model-written Rust
@@ -74,7 +80,13 @@ anything is sent. A live build then first removes the exited build containers an
 was killed left behind (labelled, creator gone; an engine error is only a warning), D60 d. A
 --replay build compiles on the host as before and needs no container runtime.
 
-Exit status: 0 on success, 1 when the build or its setup failed, 2 on a usage error, 130 after
+After every build that reached a model call, a summary goes to stderr: each function's tries,
+the phase times and the stop rule's verdict (D66: stop when the median tries per function is
+above 3, or more than 30% of an attempt's planned functions failed or needed more than 5 tries).
+The second arm also ends a build early, as soon as it trips.
+
+Exit status: 0 on success, 1 when the build or its setup failed, 2 on a usage error, 3 when the
+stop rule ended the build early or says stop for a saved cache (it stays saved), 130 after
 Ctrl-C or SIGTERM. The host compiles each component natively under a watchdog (D60 c): if one
 compile runs longer than 600 s, or grows this process's resident memory by more than 4 GiB, the
 process is killed by SIGKILL (shell status 137) right after one line on stderr naming the limit;
@@ -125,6 +137,8 @@ pub(crate) struct BuildArgs {
     pub(crate) embedding_dim: usize,
     /// `--record-embeddings DIR` (only with `gemma`, D63 f).
     pub(crate) record_embeddings: Option<PathBuf>,
+    /// `--trace LEVEL` (D66); `ARC_TRACE` is read only when it is absent.
+    pub(crate) trace: Option<tracing::Level>,
 }
 
 /// Where `arc build`'s vectors come from (D63 a). The fake has no spelling.
@@ -151,6 +165,7 @@ enum Flag {
     Embedder,
     EmbeddingDim,
     RecordEmbeddings,
+    Trace,
 }
 
 impl Flag {
@@ -164,6 +179,7 @@ impl Flag {
             Self::Embedder => "--embedder",
             Self::EmbeddingDim => "--embedding-dim",
             Self::RecordEmbeddings => "--record-embeddings",
+            Self::Trace => "--trace",
         }
     }
 }
@@ -237,7 +253,7 @@ fn separated_value(p: &mut lexopt::Parser, flag: Flag) -> Result<OsString, Usage
 fn parse_build(p: &mut lexopt::Parser) -> Result<Command, UsageError> {
     let (mut query, mut transcript, mut golden, mut store, mut replay) =
         (None, None, None, None, None);
-    let (mut embedder, mut dim, mut record) = (None, None, None);
+    let (mut embedder, mut dim, mut record, mut trace) = (None, None, None, None);
     let mut primitives = false;
     while let Some(arg) = p.next().map_err(lex)? {
         let flag = match arg {
@@ -249,6 +265,7 @@ fn parse_build(p: &mut lexopt::Parser) -> Result<Command, UsageError> {
             Arg::Long("embedder") => Flag::Embedder,
             Arg::Long("embedding-dim") => Flag::EmbeddingDim,
             Arg::Long("record-embeddings") => Flag::RecordEmbeddings,
+            Arg::Long("trace") => Flag::Trace,
             Arg::Long("primitives") => {
                 if primitives {
                     return Err(usage("--primitives given more than once".to_owned()));
@@ -280,6 +297,7 @@ fn parse_build(p: &mut lexopt::Parser) -> Result<Command, UsageError> {
             Flag::Embedder => &mut embedder,
             Flag::EmbeddingDim => &mut dim,
             Flag::RecordEmbeddings => &mut record,
+            Flag::Trace => &mut trace,
         };
         if slot.replace(PathBuf::from(value)).is_some() {
             return Err(usage(format!("{} given more than once", flag.name())));
@@ -293,6 +311,7 @@ fn parse_build(p: &mut lexopt::Parser) -> Result<Command, UsageError> {
     let golden = required(golden, Flag::Golden)?;
     let embedder = embedder_source(embedder.as_deref(), replay.is_some())?;
     let embedding_dim = embedding_dim(dim.as_deref())?;
+    let trace = trace_level(trace.as_deref())?;
     if record.is_some() && embedder != EmbedderSource::Gemma {
         return Err(usage(
             "--record-embeddings records what the real model computes, so it needs --embedder \
@@ -310,7 +329,23 @@ fn parse_build(p: &mut lexopt::Parser) -> Result<Command, UsageError> {
         embedder,
         embedding_dim,
         record_embeddings: record,
+        trace,
     }))
+}
+
+/// `--trace`: one of the five lowercase level names (D66).
+fn trace_level(value: Option<&Path>) -> Result<Option<tracing::Level>, UsageError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let text = value.to_str().unwrap_or_default();
+    crate::trace::parse_level(text).map(Some).ok_or_else(|| {
+        usage(format!(
+            "--trace: unknown level {}; use {}",
+            display_safe(text),
+            crate::trace::LEVELS
+        ))
+    })
 }
 
 /// `--embedder`, or its default: `gemma` for a live build, `recorded` with `--replay` (D63 a).
@@ -386,6 +421,43 @@ mod tests {
         "g",
     ];
 
+    /// D66 A2: `--trace` takes one of the five lowercase levels; anything else, a repeat or a
+    /// missing value is a usage error (exit 2), echoed escaped.
+    #[test]
+    fn trace_takes_a_level() {
+        assert_eq!(build(&REQUIRED).trace, None);
+        for (text, level) in [
+            ("error", tracing::Level::ERROR),
+            ("warn", tracing::Level::WARN),
+            ("info", tracing::Level::INFO),
+            ("debug", tracing::Level::DEBUG),
+            ("trace", tracing::Level::TRACE),
+        ] {
+            let mut list = REQUIRED.to_vec();
+            list.extend(["--trace", text]);
+            assert_eq!(build(&list).trace, Some(level), "{text}");
+            let attached = format!("--trace={text}");
+            let mut list = REQUIRED.to_vec();
+            list.push(&attached);
+            assert_eq!(build(&list).trace, Some(level), "{text}");
+        }
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--trace", "loud\u{7}"]);
+        assert_eq!(
+            err(args(&list)),
+            "--trace: unknown level loud\\u{7}; use error, warn, info, debug or trace"
+        );
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--trace", "INFO"]);
+        assert!(err(args(&list)).starts_with("--trace: unknown level INFO"));
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--trace", "info", "--trace", "debug"]);
+        assert_eq!(err(args(&list)), "--trace given more than once");
+        let mut list = REQUIRED.to_vec();
+        list.push("--trace");
+        assert!(parse(args(&list)).is_err());
+    }
+
     #[test]
     fn no_arguments_print_the_roles() {
         assert_eq!(parse(Vec::new()).unwrap(), Command::Roles);
@@ -408,6 +480,7 @@ mod tests {
                 embedder: EmbedderSource::Recorded,
                 embedding_dim: EMBEDDING_DIM,
                 record_embeddings: None,
+                trace: None,
             }
         );
         let mut list = REQUIRED.to_vec();
@@ -582,6 +655,26 @@ mod tests {
         assert!(BUILD_HELP.contains(&secs), "{secs}");
         assert!(BUILD_HELP.contains(&gib), "{gib}");
         assert!(BUILD_HELP.contains("130 after\nCtrl-C"));
+    }
+
+    /// D66 A10: the usage and the build help name `--trace`, `ARC_TRACE`, the summary and exit
+    /// status 3.
+    #[test]
+    fn help_names_trace_and_the_stop_rule() {
+        assert!(
+            USAGE.contains("[--trace error|warn|info|debug|trace]"),
+            "{USAGE}"
+        );
+        let flat = BUILD_HELP.replace('\n', " ");
+        for needle in [
+            "--trace LEVEL",
+            "ARC_TRACE=LEVEL",
+            "the flag wins",
+            "a summary goes to stderr",
+            "3 when the stop rule ended the build early",
+        ] {
+            assert!(flat.contains(needle), "{needle}: {BUILD_HELP}");
+        }
     }
 
     /// M5/02b C2 (A7): neither the usage nor `arc build --help` says live builds are refused

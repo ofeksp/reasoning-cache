@@ -1026,6 +1026,9 @@ async fn exhausted_is_retried_blindly() {
     let mut c = cfg(1);
     c.max_function_iterations = 1;
     c.build_attempts = 2;
+    // One exhausted function of three trips the default share arm (D66 A6), which ends the
+    // build before the retry; off here, so the retry itself is tested.
+    c.stop_rule.failing_share_percent = 100;
     let rig = Rig::new(c.clone());
     let mut models = analysis_replies(&analysis());
     models.push(gated.clone());
@@ -1387,3 +1390,4 @@ async fn a_narration_only_difference_is_judged() {
 
 mod pure_tests;
 mod staging;
+mod summary;

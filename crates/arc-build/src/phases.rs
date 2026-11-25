@@ -16,6 +16,7 @@ use crate::config::{BuilderConfig, ConfigError};
 use crate::cost::BuildBudget;
 use crate::error::{Phase, PhaseError};
 use crate::reply::{Schemas, parse_reply, sole_text};
+use crate::summary::Recorder;
 use crate::{prompts, validate};
 
 /// Most problems listed in a re-ask or a [`PhaseError`]; the rest are counted in one line.
@@ -38,6 +39,9 @@ pub struct Builder {
     schemas: Arc<Schemas>,
     /// The 0-based build attempt from the second one on (D46 c), in Phase 1's data section.
     attempt: Option<u8>,
+    /// The build's summary (D66), when `build_cache` runs it: phase times, Phase 5 tries and
+    /// root-validation stages are recorded into it.
+    recorder: Option<Arc<Recorder>>,
 }
 
 impl Builder {
@@ -59,6 +63,7 @@ impl Builder {
             budget,
             schemas,
             attempt: None,
+            recorder: None,
         })
     }
 
@@ -85,6 +90,19 @@ impl Builder {
         let mut b = self.clone();
         b.attempt = (attempt > 0).then_some(attempt);
         b
+    }
+
+    /// This builder recording into `recorder` (D66).
+    pub(crate) fn with_recorder(mut self, recorder: Arc<Recorder>) -> Self {
+        self.recorder = Some(recorder);
+        self
+    }
+
+    /// Runs `f` on the build's summary recorder, if any (D66).
+    pub(crate) fn note(&self, f: impl FnOnce(&Recorder)) {
+        if let Some(r) = &self.recorder {
+            f(r);
+        }
     }
 
     /// The reply schema `phase` sends (D61 e), read-only: Phases 1–4 and T's extraction (any
@@ -143,6 +161,7 @@ impl Builder {
 
     /// §2.2.1 Phase 1, input–output isolation: B separates the user input and the final
     /// answer from S's visible solution `transcript` (D20).
+    #[tracing::instrument(name = "isolate", level = "info", skip_all)]
     pub async fn isolate(&self, query: &str, transcript: &str) -> Result<Isolation, PhaseError> {
         let phase = Phase::Isolation;
         self.check_texts(phase, query, transcript)?;
@@ -161,6 +180,7 @@ impl Builder {
 
     /// §2.2.1 Phase 2, decomposition: S's reasoning as a hierarchy of imperative operations
     /// with their basic inputs, given the Phase 1 isolation.
+    #[tracing::instrument(name = "decompose", level = "info", skip_all)]
     pub async fn decompose(
         &self,
         query: &str,
@@ -184,6 +204,7 @@ impl Builder {
     /// §2.2.1 Phase 3, parameter recognition: the template `q({{1}}, …, {{n}})` and its
     /// parameters, from the isolated input and the decomposition. A blank `valid_range` comes
     /// back as the empty string (D57 h).
+    #[tracing::instrument(name = "recognize_parameters", level = "info", skip_all)]
     pub async fn recognize_parameters(
         &self,
         isolation: &Isolation,
@@ -219,6 +240,7 @@ impl Builder {
     /// granularity (D8), from the transcript, the decomposition, the parameters and the
     /// source model's `tools`. The plan must not depend on the parameters' concrete values.
     /// `isolation` is only checked (Phase 3's rules need its input, D57 f), not sent.
+    #[tracing::instrument(name = "plan", level = "info", skip_all)]
     pub async fn plan(
         &self,
         transcript: &str,
@@ -325,9 +347,22 @@ impl Builder {
         )
         .structured(schema);
         let check = |reply| checked(check(reply));
+        self.note(|r| r.phase_started(phase));
+        let _ended = PhaseEnd(self.recorder.as_deref(), phase);
         asker
             .ask(prompts::structured_system(task), data, check)
             .await
+    }
+}
+
+/// Ends a phase's time in the build summary when dropped: returned or cancelled (D66).
+struct PhaseEnd<'a>(Option<&'a Recorder>, Phase);
+
+impl Drop for PhaseEnd<'_> {
+    fn drop(&mut self) {
+        if let Some(r) = self.0 {
+            r.phase_ended(self.1);
+        }
     }
 }
 
