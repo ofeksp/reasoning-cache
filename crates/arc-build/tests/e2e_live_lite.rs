@@ -1,8 +1,10 @@
 //! The `live-lite` check (D62, slice M5/04): one short real call per role on Haiku 5.5 under a
 //! hard $0.25 cap, and the per-call report ([`live_lite`] documents the plan and the format).
 //!
-//! **Costs money.** Only the user starts it, by hand, with `ARC_LIVE=1 scripts/gate live lite`
-//! (or as part of `scripts/gate live`); agents never do (CLAUDE.md). Without `ARC_LIVE=1`,
+//! **Costs money.** The user starts it by hand with `ARC_LIVE=1 scripts/gate live lite` (or as
+//! part of `scripts/gate live`); the manager only through `scripts/live-lite` (D64, its $10 per
+//! UTC month cap over runs whose ledger run id carries the live-lite mark, which this test sets);
+//! other agents never (CLAUDE.md). Without `ARC_LIVE=1`,
 //! `ANTHROPIC_API_KEY` or `ARC_BUDGET_USD` it refuses before any call (`live_from_env`). The
 //! key comes from the process environment; nothing here reads `.env`.
 //!
@@ -19,7 +21,7 @@ mod live_lite;
 use std::sync::Arc;
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "live: spends real money (cap $0.25); only the user runs it, via `ARC_LIVE=1 scripts/gate live lite`"]
+#[ignore = "live: spends real money (cap $0.25); run via `ARC_LIVE=1 scripts/gate live lite` (user) or `scripts/live-lite` (manager, D64)"]
 async fn live_lite() {
     let (client, cap) = live_lite::live_client(|k| std::env::var(k).ok())
         .unwrap_or_else(|e| panic!("live-lite setup refused: {e}"));

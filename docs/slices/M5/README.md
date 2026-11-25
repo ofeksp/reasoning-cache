@@ -15,6 +15,7 @@ numbers and splits are provisional until their leads write the specs.
 | 02c | [Compile watchdog](02c-compile-watchdog.md) around `CacheModule::compile` (deadline + RSS cap, fail closed, no `unsafe`; D55 e, manager decision 2026-11-24). Live builds stay refused until the last of 02b and 02c merges (A7) | `arc-host`, `arc-build` | 02 | security, rust, tests, spec |
 | 03 | Schema-enforced replies (`output_config.format`; amends D37; D61) | `arc-llm` (03a), then `arc-build` call sites (03b) | M4/15b | spec, rust, tests, security, codex |
 | 04 | `live-lite` gate (Haiku, about $0.25 per run, user-started only) | `arc-llm`, `scripts/` | schema-enforced replies | per its spec |
+| 04b | [The manager runs live-lite](04b-live-lite-agent.md) (`scripts/live-lite`, $10/month across runs; D64) | `scripts/`, `arc-llm`, `arc-build` tests | 04 | tests, rust, security, spec, codex |
 | 05 | Wire the real embedder into `arc` (follow-up of 01) | `arc-cli` | 01, M4/15b | per its spec |
 | — | Q6 live spike (manager, with the user's go and figure) | none | `live-lite` | n/a |
 | — | IS1–IS4 and gated `serve()` with S fallback (top-2 scores and margin logged) | `arc-build`/`arc-cli` | Q6 | per its spec |

@@ -15,7 +15,12 @@ reviewer. A session becomes the manager only through `/manager` (`.claude/skills
     `docs/**`, `**/*.md` or `.claude/agents/**` (saves Actions minutes)
   - `scripts/gate live`: real API, costs money. **Never run unless the user asked in this session.**
   - `scripts/gate live lite`: one short real call per role on Haiku, cap $0.25 (D62); not cumulative.
-    Only the user, by hand, with `ARC_LIVE=1`; agents never run it (the `gate live` deny covers it).
+    The user's by-hand path, with `ARC_LIVE=1`; agents never run it (the `gate live` deny covers it).
+  - `scripts/live-lite`: the manager may run it without asking (D64): the same live-lite run, cap
+    $0.25 per run and $10 per UTC month across live-lite runs; it reads only `ANTHROPIC_API_KEY` from
+    `.env` itself, so the key never reaches the agent's shell. Full `scripts/gate live` and any other
+    paid run (for example the Q6 spike) still need the user's explicit go in that session. Leads,
+    implementers and reviewers never run it.
 - Format: `cargo fmt --all` · Build: `cargo build --workspace --locked`
 
 A change is done only when `scripts/gate test` passes. Never bypass hooks (`--no-verify`).

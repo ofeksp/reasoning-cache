@@ -287,20 +287,13 @@ fn missing_run_cap_is_an_error() {
     ));
 }
 
-#[test]
-fn corrupt_ledger_fails_closed() {
+/// A valid one-line ledger and ledgers the guard refuses as corrupt (shared by the guard's and
+/// the live-lite read-out's fail-closed tests, D64).
+fn corrupt_ledger_texts() -> (String, Vec<String>) {
     let valid = format!(
         "{{\"v\":1,\"ts\":\"{NOV}\",\"kind\":\"reserve\",\"reservation_id\":\"r1\",\
          \"run_id\":\"x\",\"role\":\"S\",\"model\":\"{OPUS}\",\"estimate_micro_usd\":5}}\n"
     );
-    // The valid line alone is accepted.
-    {
-        let (_d, path) = ledger();
-        crate::test_util::create_private_dir_all(path.parent().unwrap()).unwrap();
-        crate::test_util::write_private(&path, &valid).unwrap();
-        let g = guard(config(&path, "run", u64::MAX, u64::MAX));
-        assert!(g.reserve(Role::Target, &req(Role::Target)).is_ok());
-    }
     let corrupt = [
         format!("{valid}not json\n"),
         format!("{valid}{{\"v\":1,\"ts\":\"{NOV}\""), // torn write
@@ -314,6 +307,20 @@ fn corrupt_ledger_fails_closed() {
             .replace("reserve", "settle")
             .replace("estimate", "cost"), // no reserve
     ];
+    (valid, corrupt.to_vec())
+}
+
+#[test]
+fn corrupt_ledger_fails_closed() {
+    let (valid, corrupt) = corrupt_ledger_texts();
+    // The valid line alone is accepted.
+    {
+        let (_d, path) = ledger();
+        crate::test_util::create_private_dir_all(path.parent().unwrap()).unwrap();
+        crate::test_util::write_private(&path, &valid).unwrap();
+        let g = guard(config(&path, "run", u64::MAX, u64::MAX));
+        assert!(g.reserve(Role::Target, &req(Role::Target)).is_ok());
+    }
     for text in corrupt {
         let (_d, path) = ledger();
         crate::test_util::create_private_dir_all(path.parent().unwrap()).unwrap();
@@ -1386,4 +1393,146 @@ fn ledger_notice_escapes_the_path() {
         String::from_utf8(out).unwrap(),
         "arc: created budget ledger /tmp/caf\u{e9}/ledger\n"
     );
+}
+
+/// The spend `reserve` sees for the current month over all runs (its `WouldExceed` report
+/// with a monthly cap of 0).
+fn guard_month_spend(path: &Path, now: &str) -> u64 {
+    let g = guard_at(config(path, "probe", u64::MAX, 0), now);
+    would_exceed(g.reserve(Role::Source, &req(Role::Source))).1
+}
+
+fn read_live_lite(path: &Path, wait: Duration, now: &str) -> Result<MicroUsd, BudgetError> {
+    month_spend(path, wait, ts(now), is_live_lite_run)
+}
+
+/// D64 (A4): the live-lite month read-out is the guard's own accounting restricted to marked
+/// run ids: settled at cost, open at estimate, released at 0, by the UTC month of each
+/// reservation (a later month counts, an earlier one does not); other runs do not count.
+#[test]
+fn live_lite_month_spend_matches_the_guard() {
+    let (_d, path) = ledger();
+    let e = est(Role::Source);
+    let lite = live_lite_run_id();
+    let at = |run: &str, now: &str| guard_at(config(&path, run, u64::MAX, u64::MAX), now);
+    let settle = |g: &BudgetGuard| {
+        g.reserve(Role::Source, &req(Role::Source))
+            .unwrap()
+            .settle(&small_usage(OPUS))
+            .unwrap()
+            .total()
+            .0
+    };
+    // Last month: a settled and an open live-lite call (neither counted).
+    let oct = at(&lite, "2026-10-31T23:59:59Z");
+    let _old = oct.reserve(Role::Source, &req(Role::Source)).unwrap();
+    settle(&oct);
+    // This month: settled, open and released live-lite calls.
+    let nov = at(&lite, NOV);
+    let settled = settle(&nov);
+    let _open = nov.reserve(Role::Source, &req(Role::Source)).unwrap();
+    nov.reserve(Role::Source, &req(Role::Source))
+        .unwrap()
+        .release()
+        .unwrap();
+    // Another run this month: settled and open (counted by the guard, not as live-lite).
+    let other = at("20261120T120000Z-1", NOV);
+    let other_settled = settle(&other);
+    let _other_open = other.reserve(Role::Source, &req(Role::Source)).unwrap();
+    // A later month's open live-lite reservation counts this month, as for the guard.
+    let dec = at(&lite, "2026-12-01T00:00:00Z");
+    let _future = dec.reserve(Role::Source, &req(Role::Source)).unwrap();
+
+    let wait = Duration::from_secs(5);
+    let all = month_spend(&path, wait, ts(NOV), |_| true).unwrap();
+    assert_eq!(
+        all.0,
+        guard_month_spend(&path, NOV),
+        "same accounting as reserve"
+    );
+    let marked = read_live_lite(&path, wait, NOV).unwrap();
+    assert!(settled > 0 && settled < e);
+    assert_eq!(marked.0, settled + e + e);
+    assert_eq!(all.0, marked.0 + other_settled + e);
+    // In December only December's reservation counts; in January nothing.
+    let dec_spend = read_live_lite(&path, wait, "2026-12-15T00:00:00Z").unwrap();
+    assert_eq!(dec_spend.0, e);
+    assert_eq!(
+        dec_spend.0,
+        guard_month_spend(&path, "2026-12-15T00:00:00Z")
+    );
+    let jan = read_live_lite(&path, wait, "2027-01-01T00:00:00Z").unwrap();
+    assert_eq!(jan, MicroUsd::ZERO);
+}
+
+/// D64 (A4): no ledger file (or directory) yet is $0, as for the guard; nothing is created.
+#[test]
+fn live_lite_month_spend_without_a_ledger_is_zero() {
+    let (_d, path) = ledger();
+    let spend = read_live_lite(&path, Duration::from_secs(5), NOV).unwrap();
+    assert_eq!(spend, MicroUsd::ZERO);
+    assert!(!path.parent().unwrap().exists(), "nothing created");
+}
+
+/// D64 (A4): the read-out refuses every ledger the guard refuses (corrupt lines, unsafe files,
+/// a lock not obtained in time) and leaves it untouched.
+#[test]
+fn live_lite_month_spend_refuses_what_the_guard_refuses() {
+    let wait = Duration::from_secs(5);
+    let (valid, corrupt) = corrupt_ledger_texts();
+    for text in std::iter::once(valid.clone()).chain(corrupt) {
+        let (_d, path) = ledger();
+        crate::test_util::create_private_dir_all(path.parent().unwrap()).unwrap();
+        crate::test_util::write_private(&path, &text).unwrap();
+        let guard_ok = guard(config(&path, "run", u64::MAX, u64::MAX))
+            .report()
+            .is_ok();
+        let r = read_live_lite(&path, wait, NOV);
+        assert_eq!(r.is_ok(), guard_ok, "{text}: {r:?}");
+        if !guard_ok {
+            assert!(matches!(r, Err(BudgetError::Ledger { .. })), "{r:?}");
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), text, "untouched");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, path) = ledger();
+        crate::test_util::create_private_dir_all(path.parent().unwrap()).unwrap();
+        crate::test_util::write_private(&path, &valid).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+        let r = read_live_lite(&path, wait, NOV);
+        assert!(matches!(r, Err(BudgetError::UnsafeLedger { .. })), "{r:?}");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = path.with_file_name("link.jsonl");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let r = read_live_lite(&link, wait, NOV);
+        assert!(matches!(r, Err(BudgetError::UnsafeLedger { .. })), "{r:?}");
+        // An exclusive holder (a writer mid-append) past the deadline.
+        let holder = fs::File::open(&path).unwrap();
+        holder.lock().unwrap();
+        let short = Duration::from_millis(50);
+        let r = read_live_lite(&path, short, NOV);
+        assert!(matches!(r, Err(BudgetError::LockTimeout { .. })), "{r:?}");
+        holder.unlock().unwrap();
+        assert!(read_live_lite(&path, short, NOV).is_ok());
+    }
+}
+
+/// D64 (A3): the live-lite run id carries the mark, is fixed per process and unique to it (the
+/// default run id behind it: timestamp and pid), and no default run id carries the mark.
+#[test]
+fn live_lite_run_id_is_marked_and_fixed_per_process() {
+    let id = live_lite_run_id();
+    assert!(id.starts_with(LIVE_LITE_RUN_MARK), "{id}");
+    assert!(is_live_lite_run(&id));
+    assert_eq!(live_lite_run_id(), id, "fixed per process");
+    assert!(id.ends_with(&format!("-{}", std::process::id())), "{id}");
+    let only_cap = |k: &str| (k == BUDGET_ENV).then(|| "1".to_owned());
+    let default = BudgetConfig::from_env(only_cap).unwrap().run_id;
+    assert!(!is_live_lite_run(&default), "{default}");
+    assert_eq!(id, format!("{LIVE_LITE_RUN_MARK}{default}"));
+    let fresh = run_id_once(&OnceLock::new(), || ts(NOV));
+    assert!(!is_live_lite_run(&fresh));
+    assert!(!is_live_lite_run("live-lit-x") && !is_live_lite_run("x-live-lite-"));
 }
