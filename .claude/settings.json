@@ -46,7 +46,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PROJECT_DIR}/scripts/context-budget --hook",
+            "command": "\"${CLAUDE_PROJECT_DIR}\"/scripts/context-budget --hook",
             "timeout": 5
           }
         ]

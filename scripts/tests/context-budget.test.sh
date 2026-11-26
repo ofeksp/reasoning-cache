@@ -232,6 +232,105 @@ with open(p, "w") as f:
     f.write(filler * ((tail - 50000 - len(late)) // len(filler))); f.write(late)
 PY
 hook "$(hook_json cut2)"; says "H5 tail starts mid-record: the later complete record is used" warn "258,000"
+# tailfx <kind> <path>: exact-boundary fixtures (round 2, F5/F12). The tail is the last $TAIL bytes.
+tailfx() {
+  python3 -I - "$1" "$2" "$TAIL" <<'PY'
+import json, os, sys
+kind, p, T = sys.argv[1], sys.argv[2], int(sys.argv[3])
+NL = "\n"
+os.makedirs(os.path.dirname(p), exist_ok=True)
+def user(c): return json.dumps({"type": "user", "message": {"content": c}}) + NL
+def asst(i, n): return json.dumps({"type": "assistant", "message": {"id": i, "usage": {"input_tokens": n}}}) + NL
+filler, empty = user("y" * 999), len(user(""))
+def pad_to(n):  # user records of exactly n bytes in total
+    k = n // len(filler); body = filler * k; extra = n - len(body)
+    if extra:
+        if extra < empty: body = filler * (k - 1); extra += len(filler)
+        body += user("y" * (extra - empty))
+    assert len(body) == n
+    return body
+if kind == "aligned":      # the tail starts exactly at the only usage record's first byte
+    rec = asst("r", 260000); data = "H" * 10 + NL + rec + pad_to(T - len(rec))
+    assert len(data) - T == 11
+elif kind == "junkhead":   # the cut leaves "JUNK" before a record that would parse on its own
+    rec = asst("i", 400000); data = "JUNK" + rec + pad_to(T - len(rec))
+    assert len(data) - T == 4
+elif kind == "justout":    # the only usage record ends 1 byte before the tail
+    rec = asst("o", 400000); data = rec + pad_to(T + 1)
+open(p, "w").write(data)
+PY
+}
+tailfx aligned "$(at aligned)"
+hook "$(hook_json aligned)"; says "H5 tail starting exactly at a line start keeps that complete record" warn "260,000"
+tailfx junkhead "$(at junkhead)"
+hook "$(hook_json junkhead)"; silent "H5 a cut first line is dropped even when its rest would parse"
+tailfx justout "$(at justout)"
+hook "$(hook_json justout)"; silent "H5 a record ending 1 byte before the tail is not read (exact bound)"
+# Bytes read: a 64 GiB sparse transcript (no disk used) with the real record in its last bytes.
+# Reading more than the stated tail (whole file, or any large look-behind) cannot finish in time.
+python3 -I - "$(at sparse)" <<'PY'
+import json, os, sys
+p = sys.argv[1]; os.makedirs(os.path.dirname(p), exist_ok=True)
+with open(p, "wb") as f:
+    f.seek(64 << 30)
+    f.write(b"\n" + json.dumps({"type": "assistant", "message": {"id": "s", "usage": {"input_tokens": 251234}}}).encode() + b"\n")
+PY
+t0=$(python3 -I -c 'import time; print(time.time())')
+hook "$(hook_json sparse)"
+t1=$(python3 -I -c 'import time; print(time.time())')
+says "H5 64 GiB sparse transcript: value from the tail" warn "251,234"
+python3 -I -c "import sys; sys.exit(0 if $t1 - $t0 < 2.5 else 1)" && ok "H5 64 GiB sparse transcript: done in under 2.5 s (reads only the tail)" || bad "H5 sparse too slow: $(python3 -I -c "print($t1 - $t0)") s"
+rm -f "$(at sparse)"  # the C2 search below gets its own sparse candidate, at one place
+
+# ---- H3/H1: large hook input (round 2, F4) ----
+# bigin <agent-id> <bytes> <routing first|last>: a valid PostToolUse JSON whose tool_response is
+# <bytes> long, with the routing fields before or after it.
+bigin() {
+  python3 -I - "$proj" "$@" <<'PY'
+import json, sys
+proj, aid, size, where = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+route = {"session_id": "S", "transcript_path": proj + "/S.jsonl", "agent_id": aid, "agent_type": "implementer"}
+bulk = {"hook_event_name": "PostToolUse", "tool_name": "Read", "tool_input": {"agent_id": "zz", "file_path": "/x"},
+        "tool_response": "r" * size}
+d = dict(route, **bulk) if where == "first" else dict(bulk, **route)
+sys.stdout.write(json.dumps(d))
+PY
+}
+# hookp: hook mode on the input in $tmp/in (big inputs skip the shell variable).
+hookp() { set +e; "$script" --hook <"$tmp/in" >"$tmp/out" 2>"$tmp/err"; rc=$?; set -e; }
+fx "$(at big1)" /w 260000
+bigin big1 $((1100 * 1024)) first >"$tmp/in"; hookp; says "H1 hook input over 1 MiB (routing first): warn line" warn "260,000"
+fx "$(at big2)" /w 260000
+bigin big2 $((1100 * 1024)) last >"$tmp/in"; hookp; says "H1 hook input over 1 MiB (routing after the bulk): warn line" warn "260,000"
+fx "$(at big3)" /w 310000
+bigin big3 $((40 * 1024 * 1024)) last >"$tmp/in"; hookp; says "H2 40 MiB hook input (routing after the bulk): hand-off line" handoff "310,000"
+fx "$(at big4)" /w 260000
+bigin big4 $((2 * 1024 * 1024)) first | tr -d '}' >"$tmp/in"; hookp; silent "H3 2 MiB hook input never closed (malformed): silent"
+fx "$(at big5)" /w 260000
+bigin big5 $((70 * 1024 * 1024)) first >"$tmp/in"
+t0=$(python3 -I -c 'import time; print(time.time())')
+hookp
+t1=$(python3 -I -c 'import time; print(time.time())')
+silent "H3 hook input over the 64 MiB input bound: silent, exit 0"
+python3 -I -c "import sys; sys.exit(0 if $t1 - $t0 < 2.5 else 1)" && ok "H3 70 MiB hook input: done in under 2.5 s" || bad "H3 70 MiB input too slow: $(python3 -I -c "print($t1 - $t0)") s"
+rm -f "$tmp/in"
+
+# ---- H3: a held state lock (round 2, F7) ----
+fx "$(at held)" /w 260000
+mkdir -p "$XDG_CACHE_HOME/reasoning-cache/context-budget"
+python3 -I -c '
+import fcntl, sys, time
+f = open(sys.argv[1], "a+"); fcntl.flock(f, fcntl.LOCK_EX); print("locked", flush=True); time.sleep(8)
+' "$XDG_CACHE_HOME/reasoning-cache/context-budget/held" >"$tmp/lockready" &
+lockpid=$!
+for _ in $(seq 100); do grep -q locked "$tmp/lockready" 2>/dev/null && break; python3 -I -c 'import time; time.sleep(0.05)'; done
+t0=$(python3 -I -c 'import time; print(time.time())')
+hook "$(hook_json held)"
+t1=$(python3 -I -c 'import time; print(time.time())')
+silent "H3 state lock held by another process: silent, exit 0"
+python3 -I -c "import sys; sys.exit(0 if $t1 - $t0 < 2 else 1)" && ok "H3 held lock: done in under 2 s" || bad "H3 held lock: waited $(python3 -I -c "print($t1 - $t0)") s"
+kill "$lockpid" 2>/dev/null || true; wait "$lockpid" 2>/dev/null || true
+hook "$(hook_json held)"; says "H1 after the lock is released, the warning still comes once" warn "260,000"
 
 # ---- H6: environment overrides ----
 "$script" --help >"$tmp/help" 2>&1 || true
@@ -259,6 +358,29 @@ done
 fx "$(at e3)" /w 251000
 set +e; hook_json e3 | ARC_CTX_WARN=junk "$script" --hook >"$tmp/out" 2>"$tmp/err"; rc=$?; set -e
 says "H6 malformed ARC_CTX_WARN: default 250k applies" warn "251,000"
+# A malformed step must fall back to 50000 where the step is used (round 2, F12).
+for bogus in 0 abc; do
+  id="e4-$bogus"
+  fx "$(at "$id")" /w 310000
+  set +e; hook_json "$id" | ARC_CTX_STEP="$bogus" "$script" --hook >"$tmp/out" 2>"$tmp/err"; rc=$?; set -e
+  says "H6 ARC_CTX_STEP=$bogus at 310k: default step, hand-off line" handoff "310,000"
+done
+# Small valid overrides make large levels; the state must read back what it wrote (round 2, F8).
+fx "$(at e5)" /w 1000000
+for call in first second; do
+  set +e; hook_json e5 | ARC_CTX_WARN=1 ARC_CTX_HANDOFF=2 ARC_CTX_STEP=1 "$script" --hook >"$tmp/out" 2>"$tmp/err"; rc=$?; set -e
+  if [[ "$call" == first ]]; then says "H2 WARN=1 HANDOFF=2 STEP=1 at 1,000,000: hand-off line" handoff "1,000,000"
+  else silent "H2 same overrides, same size, second call: silent (state level 1000000 read back)"; fi
+done
+# A resolvable agent id with path characters must not be followed (round 2, F12).
+mkdir -p "$proj/S/subagents/agent-x" "$XDG_CACHE_HOME/reasoning-cache/other"
+fx "$proj/S/other/agent-y.jsonl" /w 400000
+hook "$(printf '{"session_id":"S","transcript_path":"%s/S.jsonl","agent_id":"x/../../other/agent-y"}' "$proj")"
+silent "H3 resolvable agent id with path characters: silent"
+mkdir -p "$proj/T"
+fx "$proj/T/subagents/agent-z.jsonl" /w 400000
+hook "$(printf '{"session_id":"T/../T","transcript_path":"%s/S.jsonl","agent_id":"z"}' "$proj")"
+silent "H3 resolvable session id with path characters: silent"
 
 # ---- C1-C3: the CLI ----
 # cli <name> <want-exit> args...: output in $tmp/cout/$tmp/cerr.
@@ -279,6 +401,18 @@ has "C1 current = last turn" 'current=120000'
 has "C1 peak = largest turn" 'peak=180000'
 has "C1 turns = distinct message ids (6 assistant records, 3 turns)" 'turns=3'
 has "C1 names the agent type" 'type=lead'
+# Turns are distinct assistant message ids, counted apart from usage (round 2, F6): message A
+# with usage, messages B and C without usage, and a usage record with no id give 3 turns.
+c1b="$proj/sess1/subagents/agent-c1b.jsonl"
+printf '%s\n' '{"type":"user","message":{"content":"q"}}' \
+  '{"type":"assistant","message":{"id":"A","usage":{"input_tokens":5000}}}' \
+  '{"type":"assistant","message":{"id":"A","usage":{"input_tokens":5000}}}' \
+  '{"type":"assistant","message":{"id":"B","content":[{"type":"text","text":"no usage here"}]}}' \
+  '{"type":"assistant","message":{"id":"C","content":[{"type":"tool_use","name":"Bash"}]}}' \
+  '{"type":"assistant","message":{"usage":{"input_tokens":7000}}}' >"$c1b"
+cli "C1 mixed records" 0 c1b
+has "C1 turns = distinct assistant ids, with or without usage, id-less not counted" 'turns=3'
+has "C1 current/peak still from the usage records" 'current=7000 peak=7000'
 cli "C1 unknown agent id: error" 1 nosuchagent
 cli "C1 agent id with path characters: error" 1 '../x'
 # C3
@@ -314,11 +448,59 @@ touch -t 202601030000 "$c2a"
 mkdir -p "$tmp/nomatch-dir"
 (cd "$tmp/nomatch-dir" && set +e && "$script" >"$tmp/cout" 2>"$tmp/cerr"; echo $? >"$tmp/rc")
 [[ "$(cat "$tmp/rc")" == 0 ]] && grep -q 'agent=c2d' "$tmp/cout" && ok "C2 a directory inside only the enclosing worktree resolves to its agent" || bad "C2 enclosing: $(cat "$tmp/cout" "$tmp/cerr")"
-(cd / && set +e && "$script" >"$tmp/cout" 2>"$tmp/cerr"; echo $? >"$tmp/rc")
+python3 -I - "$proj/sess6/subagents/agent-sparse2.jsonl" <<'PY'
+import os, sys
+p = sys.argv[1]; os.makedirs(os.path.dirname(p), exist_ok=True)
+with open(p, "wb") as f:
+    f.seek(64 << 30); f.write(b"x")
+PY
+t0=$(python3 -I -c 'import time; print(time.time())')
+# (run with a 20 s kill, so a search that stalls fails this check instead of hanging the test)
+(cd / && set +e && python3 -I -c '
+import subprocess, sys
+try: sys.exit(subprocess.run(sys.argv[1:], timeout=20).returncode)
+except subprocess.TimeoutExpired: sys.exit(124)
+' "$script" >"$tmp/cout" 2>"$tmp/cerr"; echo $? >"$tmp/rc")
+t1=$(python3 -I -c 'import time; print(time.time())')
+# Every transcript is a candidate here, the 64 GiB sparse one (no newline in its head) included.
+python3 -I -c "import sys; sys.exit(0 if $t1 - $t0 < 5 else 1)" && ok "C2 a candidate transcript without newlines does not stall the search" || bad "C2 search took $(python3 -I -c "print($t1 - $t0)") s"
+rm -f "$proj/sess6/subagents/agent-sparse2.jsonl"
 [[ "$(cat "$tmp/rc")" != 0 && -s "$tmp/cerr" && ! -s "$tmp/cout" ]] && ok "C2 no match: error, exit != 0" || bad "C2 no match from /: rc $(cat "$tmp/rc") $(cat "$tmp/cout" "$tmp/cerr")"
 touch -t 202601030000 "$c2c" "$c2a"
 (cd "$wt" && set +e && "$script" >"$tmp/cout" 2>"$tmp/cerr"; echo $? >"$tmp/rc")
 if [[ "$(cat "$tmp/rc")" != 0 && -s "$tmp/cerr" && ! -s "$tmp/cout" ]] && grep -qi 'tie' "$tmp/cerr"; then ok "C2 tie for newest: error naming the tie"; else bad "C2 tie: rc $(cat "$tmp/rc") $(cat "$tmp/cout" "$tmp/cerr")"; fi
+# Round 2 (F11, F12). A reviewer runs in the lead's worktree: its meta has inheritedWorktreePath
+# and its first cwd is that worktree. It is newer than the lead, but it is not the worktree's agent.
+w3="$tmp/wt/lead-y"; mkdir -p "$w3"; w3r="$(cd "$w3" && pwd -P)"
+c3l="$proj/sess4/subagents/agent-c3lead.jsonl"; fx "$c3l" "$w3r" 210000
+printf '{"agentType":"lead","worktreePath":"%s"}' "$w3r" >"${c3l%.jsonl}.meta.json"
+c3r="$proj/sess4/subagents/agent-c3rev.jsonl"; fx "$c3r" "$w3r" 90000
+printf '{"agentType":"reviewer-tests","inheritedWorktreePath":"%s"}' "$w3r" >"${c3r%.jsonl}.meta.json"
+touch -t 202601040000 "$c3l"; touch -t 202601050000 "$c3r"
+(cd "$w3" && set +e && "$script" >"$tmp/cout" 2>"$tmp/cerr"; echo $? >"$tmp/rc")
+[[ "$(cat "$tmp/rc")" == 0 ]] && grep -q 'agent=c3lead' "$tmp/cout" && ok "C2 an agent with inheritedWorktreePath does not own the worktree" || bad "C2 inherited: $(cat "$tmp/cout" "$tmp/cerr")"
+# A sibling worktree whose name extends this one's is not an enclosing worktree.
+w4="$tmp/wt/lead-y2"; mkdir -p "$w4"
+(cd "$w4" && set +e && "$script" >"$tmp/cout" 2>"$tmp/cerr"; echo $? >"$tmp/rc")
+grep -q 'agent=c3lead' "$tmp/cout" && bad "C2 lead-y2 matched lead-y's transcript" || ok "C2 worktree lead-y2 does not match lead-y"
+# Sub-second mtimes in the same second are a tie.
+w5="$tmp/wt/tie2"; mkdir -p "$w5"; w5r="$(cd "$w5" && pwd -P)"
+for i in t1 t2; do
+  f="$proj/sess5/subagents/agent-$i.jsonl"; fx "$f" "$w5r" 1000
+  printf '{"agentType":"lead","worktreePath":"%s"}' "$w5r" >"${f%.jsonl}.meta.json"
+done
+python3 -I -c 'import os, sys; os.utime(sys.argv[1], (1700000000.2, 1700000000.2)); os.utime(sys.argv[2], (1700000000.7, 1700000000.7))' \
+  "$proj/sess5/subagents/agent-t1.jsonl" "$proj/sess5/subagents/agent-t2.jsonl"
+(cd "$w5" && set +e && "$script" >"$tmp/cout" 2>"$tmp/cerr"; echo $? >"$tmp/rc")
+if [[ "$(cat "$tmp/rc")" != 0 ]] && grep -qi 'tie' "$tmp/cerr"; then ok "C2 mtimes .2 and .7 in one second: tie"; else bad "C2 sub-second tie: rc $(cat "$tmp/rc") $(cat "$tmp/cout" "$tmp/cerr")"; fi
+
+# ---- H7: the configured command, run from a checkout path with a space (round 2, F2) ----
+co="$tmp/CPU ARC"; mkdir -p "$co/scripts"
+cp "$script" "$co/scripts/context-budget"
+cmd="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["hooks"]["PostToolUse"][0]["hooks"][0]["command"])' "$repo/.claude/settings.json")"
+fx "$(at spaced)" /w 250000
+set +e; hook_json spaced | CLAUDE_PROJECT_DIR="$co" bash -c "$cmd" >"$tmp/out" 2>"$tmp/err"; rc=$?; set -e
+says "H7 settings command from a checkout path with a space: warn line" warn "250,000"
 
 # ---- H7: settings ----
 python3 -I - "$repo/.claude/settings.json" <<'PY' && ok "H7 settings.json: valid, pre-existing entries unchanged, one PostToolUse entry" || bad "H7 settings.json"
@@ -342,7 +524,7 @@ if len(post) != 1 or len(post[0].get("hooks", [])) != 1: errs.append("want exact
 else:
     e = post[0]["hooks"][0]
     if post[0].get("matcher") not in ("*", "", None): errs.append("PostToolUse must match every tool")
-    if e.get("command") != "${CLAUDE_PROJECT_DIR}/scripts/context-budget --hook": errs.append("command: %r" % e.get("command"))
+    if e.get("command") != '"${CLAUDE_PROJECT_DIR}"/scripts/context-budget --hook': errs.append("command: %r" % e.get("command"))
     if not (isinstance(e.get("timeout"), int) and 0 < e["timeout"] <= 5): errs.append("timeout must be <= 5 s")
     if "ARC_CTX" in json.dumps(post): errs.append("the entry sets thresholds")
 if set(s) != {"permissions", "hooks"}: errs.append("top-level keys: %s" % sorted(s))

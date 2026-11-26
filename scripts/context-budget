@@ -25,9 +25,12 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 read -r -d '' PY <<'PY'
-import fcntl, glob, json, os, re, sys
+import fcntl, glob, json, os, re, sys, time
 
 TAIL = 2 * 1024 * 1024  # hook mode reads at most this many bytes from the end of the transcript
+INPUT_CAP = 64 * 1024 * 1024  # hook input kept in memory; a larger input is drained, then silent
+LOCK_WAIT = 0.5  # seconds hook mode waits for the per-agent state lock before giving up (silent)
+HEAD_CAP = 1024 * 1024  # CLI: bytes per line and lines read when looking for the first cwd
 DEFAULTS = {"ARC_CTX_WARN": 250000, "ARC_CTX_HANDOFF": 300000, "ARC_CTX_STEP": 50000}
 ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 POINTER = "(docs/ORCHESTRATION.md, Context budget)"
@@ -46,12 +49,16 @@ cache_creation_input_tokens of the turn's usage.
   --transcript <path>  read that transcript
   (no argument)        the subagent whose worktree is the current directory, or the closest
                        worktree enclosing it: the worktreePath of agent-<id>.meta.json, else the
-                       first record's cwd; the newest transcript (mtime) if several. No match, or
-                       two newest with the same mtime to the second, is an error.
+                       first record's cwd; an agent whose meta has only inheritedWorktreePath
+                       (a reviewer in its lead's worktree) does not own that worktree. The newest
+                       transcript (mtime) if several. No match, or two newest with the same mtime
+                       to the second, is an error (pass the agent id then).
 
-Hook mode reads at most the last 2 MiB of the agent's transcript (a partial first line is
-dropped), keeps per-agent state under ${XDG_CACHE_HOME:-~/.cache}/reasoning-cache/context-budget/,
-and is silent below the warn level, in the main session and on any problem. Levels (tokens,
+Hook mode reads at most the last 2 MiB of the agent's transcript, plus the one byte before it to
+tell whether its first line is complete (a cut first line is dropped), keeps per-agent state
+under ${XDG_CACHE_HOME:-~/.cache}/reasoning-cache/context-budget/ (waiting at most 0.5 s for its
+lock), and is silent below the warn level, in the main session, on hook input over 64 MiB and on
+any problem. Levels (tokens,
 positive integers; a malformed value falls back to the default):
   ARC_CTX_WARN     warn once at this size            (default 250000)
   ARC_CTX_HANDOFF  "hand off now" at this size       (default 300000)
@@ -87,15 +94,20 @@ def level_env(name):
 
 # ---------------------------------------------------------------- hook mode
 def last_in_tail(path):
+    """The context of the last usage record in the transcript's last TAIL bytes, or None.
+
+    Reads TAIL bytes plus the one byte before them: when that byte is not a newline the tail's
+    first line was cut, and it is dropped, not parsed."""
     with open(path, "rb") as f:
         f.seek(0, os.SEEK_END)
         size = f.tell()
         start = max(0, size - TAIL)
-        f.seek(start)
-        data = f.read(TAIL)
-    lines = data.split(b"\n")
-    if start > 0:
-        lines = lines[1:]  # the first line is (or may be) a partial record: dropped, not parsed
+        look = 1 if start > 0 else 0
+        f.seek(start - look)
+        data = f.read(TAIL + look)
+    lines = data[look:].split(b"\n")
+    if look and data[:1] != b"\n":
+        lines = lines[1:]
     for line in reversed(lines):
         if b'"usage"' not in line:
             continue
@@ -115,11 +127,46 @@ def level_of(n, warn, handoff, step):
     return 1 if n >= warn else 0
 
 
+def read_input():
+    """The hook input, or None when it is larger than INPUT_CAP (the rest is drained, so the
+    writer never sees a closed pipe)."""
+    buf, n = [], 0
+    stdin = sys.stdin.buffer
+    while True:
+        chunk = stdin.read(1024 * 1024)
+        if not chunk:
+            return b"".join(buf)
+        n += len(chunk)
+        if n > INPUT_CAP:
+            buf = None
+            while stdin.read(1024 * 1024):
+                pass
+            return None
+        buf.append(chunk)
+
+
+def lock(f):
+    """Takes the state lock, waiting at most LOCK_WAIT seconds; False when it is busy."""
+    end = time.monotonic() + LOCK_WAIT
+    while True:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.02)
+
+
 def hook():
+    raw = read_input()
+    if raw is None:
+        return
     try:
-        inp = json.loads(sys.stdin.read(1024 * 1024))
+        inp = json.loads(raw)
     except ValueError:
         return
+    del raw
     if not isinstance(inp, dict):
         return
     aid, sid, tp = inp.get("agent_id"), inp.get("session_id"), inp.get("transcript_path")
@@ -141,10 +188,11 @@ def hook():
     sdir = os.path.join(cache, "reasoning-cache", "context-budget")
     os.makedirs(sdir, exist_ok=True)
     with open(os.path.join(sdir, aid), "a+") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)  # parallel tool calls: one line per level
+        if not lock(f):  # parallel tool calls: one line per level; busy lock: silent
+            return
         f.seek(0)
-        old = f.read().strip()
-        done = int(old) if re.fullmatch(r"[0-9]{1,6}", old) else 0
+        old = f.read(64).strip()
+        done = int(old) if re.fullmatch(r"[0-9]{1,40}", old) else 0  # any level written below
         if lvl <= done:
             return
         f.seek(0)
@@ -184,10 +232,13 @@ def meta_of(path):
 
 
 def first_cwd(path):
+    """The cwd of the first record that has one, among the first 50 lines (each read up to
+    HEAD_CAP bytes, so a transcript without newlines cannot stall the search)."""
     try:
         with open(path, "rb") as f:
-            for i, line in enumerate(f):
-                if i >= 50:
+            for _ in range(50):
+                line = f.readline(HEAD_CAP)
+                if not line:
                     break
                 try:
                     r = json.loads(line)
@@ -208,18 +259,21 @@ def stats(path):
     current, peak, ids = None, 0, set()
     with f:
         for line in f:
-            if b'"usage"' not in line:
+            if b'"assistant"' not in line:
                 continue
             try:
                 r = json.loads(line)
             except ValueError:
                 continue
-            t = tokens(r)
-            if t is None:
+            if not isinstance(r, dict) or r.get("type") != "assistant":
                 continue
-            current, peak = t, max(peak, t)
-            mid = r["message"].get("id")
-            ids.add(mid if isinstance(mid, str) else "line-%d" % len(ids))
+            msg = r.get("message")
+            mid = msg.get("id") if isinstance(msg, dict) else None
+            if isinstance(mid, str):
+                ids.add(mid)  # a turn: one distinct assistant message id, usage or not
+            t = tokens(r)
+            if t is not None:
+                current, peak = t, max(peak, t)
     if current is None:
         raise Fail("no usage records in %s" % path)
     return current, peak, len(ids)
@@ -253,8 +307,11 @@ def by_worktree():
     here = real(os.getcwd())
     best, cands = -1, []
     for t in glob.glob(os.path.join(glob.escape(projects()), "*", "*", "subagents", "agent-*.jsonl")):
-        wt = meta_of(t).get("worktreePath")
+        meta = meta_of(t)
+        wt = meta.get("worktreePath")
         if not isinstance(wt, str) or not wt:
+            if meta.get("inheritedWorktreePath"):
+                continue  # runs in another agent's worktree (a reviewer in its lead's)
             wt = first_cwd(t)
         if not wt:
             continue
