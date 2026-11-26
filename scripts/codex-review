@@ -23,10 +23,12 @@
 #   CODEX_REVIEW_FRESH=1          ignore a saved report for the same inputs
 #   CODEX_REVIEW_TIMEOUT=<s>      wall-clock cap in seconds, default 1800, counted from the
 #                                 `codex login status` check: one cap for it and both attempts when
-#                                 the model fallback retries. Past it: exit 124. Known limits: a
-#                                 SIGKILL to this script (or its process group) leaves Codex running
-#                                 uncapped (TERM, INT and HUP stop it); a Codex descendant that moves
-#                                 to another process group survives the stop.
+#                                 the model fallback retries. Past it: exit 124, and no attempt
+#                                 starts after it. To cancel, send TERM (a background run may ignore
+#                                 INT; HUP works too). Known limits: a SIGKILL to this script (or its
+#                                 group) leaves Codex running uncapped; a Codex descendant that moves
+#                                 to another process group survives the stop; the git fetch and gh
+#                                 calls between the login check and Codex are not capped.
 #   Saved reports are keyed on a hash of every input: mode, label, path, PR number, SHA, model,
 #   effort and prompt version, plus the --since SHA when it is given.
 #
@@ -56,7 +58,7 @@ prompt_version=3
 paper_url="https://arxiv.org/html/2611.09891v1"
 paper_sha256="e1d8715e2e169ffd639d8e4f1b2933e6505c6413f0c7644d01175308bddaf453"
 
-usage() { sed -n '6,31p' "$0" >&2; exit 64; }
+usage() { sed -n '6,33p' "$0" >&2; exit 64; }
 die() { echo "codex-review: $*" >&2; exit 1; }
 mode="${1:-}"; shift || true
 cap="${CODEX_REVIEW_TIMEOUT:-1800}"; [[ "$cap" =~ ^[1-9][0-9]{0,5}$ ]] || usage
@@ -101,13 +103,17 @@ capped() { # log-file cmd...: run cmd under the cap, all output to log-file; 124
   return "$rc"
 }
 work="$(mktemp -d "${TMPDIR:-/tmp}/codex-review.XXXXXX")"
+out_dir="${XDG_CACHE_HOME:-$HOME/.cache}/reasoning-cache/codex-review"
+mkdir -p "$out_dir"; chmod 700 "$out_dir"
 SECONDS=0
 # Subscription login only: an API-key login would bill OpenAI API credits outside any guard.
 capped "$work/login" codex_env login status || true
-[[ -z "$timed_out" ]] || {
-  echo "codex-review: the Codex login check timed out after CODEX_REVIEW_TIMEOUT=${cap}s (stopped); not run" >&2
+if [[ -n "$timed_out" ]]; then # no report path yet: keep the log private under its own name
+  kept="$out_dir/login-$(date +%Y%m%dT%H%M%S)-$$.failed.log"
+  install -m 600 "$work/login" "$kept"
+  echo "codex-review: the Codex login check timed out after CODEX_REVIEW_TIMEOUT=${cap}s (stopped); not run; its log is not printed, read it at $kept" >&2
   exit 124
-}
+fi
 grep -qx 'Logged in using ChatGPT' "$work/login" ||
   die "Codex must be logged in with ChatGPT (codex login), not an API key or nothing; not run"
 repo="$(git rev-parse --show-toplevel)"
@@ -174,8 +180,6 @@ case "$mode" in
 esac
 
 model="${CODEX_REVIEW_MODEL:-gpt-6.2-astra}" effort="${CODEX_REVIEW_EFFORT:-high}"
-out_dir="${XDG_CACHE_HOME:-$HOME/.cache}/reasoning-cache/codex-review"
-mkdir -p "$out_dir"; chmod 700 "$out_dir"
 key="$(printf '%s\0' "$mode" "$label" "$path" "$n" "$sha" "$model" "$effort" "$prompt_version" \
   ${since:+"$since"} | shasum -a 256 | cut -c1-16)"
 report="$out_dir/$label-${sha:0:12}-$key.md"
@@ -328,6 +332,10 @@ esac
 
 run() { # model: one Codex attempt under the cap (capped, above); a time-out exits 124
   local rc=0
+  if ((SECONDS > cap)); then # the deadline passed (slow fetch, or a failed first attempt): no call
+    echo "codex-review: CODEX_REVIEW_TIMEOUT=${cap}s passed before Codex started ($1); not run" >&2
+    exit 124
+  fi
   capped "$work/log" codex_env exec --model "$1" --sandbox read-only --ephemeral --skip-git-repo-check \
     -c "model_reasoning_effort=\"$effort\"" \
     -c 'shell_environment_policy.inherit="core"' \

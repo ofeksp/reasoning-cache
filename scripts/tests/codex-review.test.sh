@@ -10,7 +10,13 @@ here="$(cd "$(dirname "$0")" && pwd)"
 root="$(mktemp -d)"; bin="$root/bin"; mkdir -p "$bin"
 export STUB_DIR="$root/stub" XDG_CACHE_HOME="$root/cache"; mkdir -p "$STUB_DIR"
 trap 'rm -rf "$root"' EXIT
-cp "$here/stub-gh" "$bin/gh"
+cp "$here/stub-gh" "$bin/gh-stub"
+# delay-pr (seconds): `gh pr view` sleeps first, to push a run past its cap before Codex starts.
+cat >"$bin/gh" <<'STUB'
+#!/usr/bin/env bash
+[[ "${1:-} ${2:-}" == "pr view" && -e "$STUB_DIR/delay-pr" ]] && sleep "$(cat "$STUB_DIR/delay-pr")"
+exec gh-stub "$@"
+STUB
 cat >"$bin/codex" <<'STUB'
 #!/usr/bin/env bash
 if [[ "${1:-} ${2:-}" == "login status" ]]; then
@@ -280,15 +286,19 @@ ok "S7: a hung Codex is stopped within 8 s at cap 1 (took ${el}s)" '[[ $el -lt 8
 ok "S7: the Codex process and its child are gone" 'gone "$cpid" && gone "$child"'
 ok "S7: the log is kept private"        'log="$(ls "$cache"/*.log 2>/dev/null | head -1)"; [[ -n "$log" && "$(ls -l "$log" | cut -c1-10)" == "-rw-------" ]]'
 
-reset; echo 5 >"$STUB_DIR/codex-slowfail-gpt-6.2-astra"; touch "$STUB_DIR/codex-sleep"
-t0=$SECONDS; CODEX_REVIEW_TIMEOUT=6 run pr 7; el=$((SECONDS - t0)); pids
-ok "S7: the fallback retry shares the cap (took ${el}s, < 10)" '[[ $got == 124 && $(calls codex-calls) == 2 && $el -lt 10 ]] && gone "$cpid" && gone "$child"'
+reset; echo 4 >"$STUB_DIR/codex-slowfail-gpt-6.2-astra"; touch "$STUB_DIR/codex-sleep"
+t0=$SECONDS; CODEX_REVIEW_TIMEOUT=7 run pr 7; el=$((SECONDS - t0)); pids
+ok "S7: the fallback retry shares the cap (took ${el}s, < 11)" '[[ $got == 124 && $(calls codex-calls) == 2 && $el -lt 11 ]] && gone "$cpid" && gone "$child"'
+
+reset; echo 3 >"$STUB_DIR/delay-pr"; CODEX_REVIEW_TIMEOUT=1 run pr 7 --comment
+ok "S7: a launch after the deadline -> 124, no model call" '[[ $got == 124 && $(calls codex-calls) == 0 && ! -e "$STUB_DIR/posted" ]] && grep -q "before Codex started" "$STUB_DIR/err"'
 
 reset; touch "$STUB_DIR/codex-stubborn"; t0=$SECONDS; CODEX_REVIEW_TIMEOUT=1 run pr 7; el=$((SECONDS - t0)); pids
-ok "S7: a TERM-ignoring Codex is killed (took ${el}s, < 12)" '[[ $got == 124 && $el -lt 12 ]] && gone "$cpid" && gone "$child"'
+ok "S7: a TERM-ignoring Codex is killed (took ${el}s, < 12)" '[[ $got == 124 && $el -lt 12 && -s "$STUB_DIR/codex-pid" && -s "$STUB_DIR/codex-child" && $(calls codex-calls) == 1 ]] && gone "$cpid" && gone "$child"'
 
 reset; touch "$STUB_DIR/login-sleep"; t0=$SECONDS; CODEX_REVIEW_TIMEOUT=1 run pr 7 --comment; el=$((SECONDS - t0)); pids
 ok "S7: a hung login check is capped too (took ${el}s, < 8)" '[[ $got == 124 && $el -lt 8 && $(calls codex-calls) == 0 && ! -e "$STUB_DIR/posted" ]] && gone "$cpid" && gone "$child" && grep -q "timed out" "$STUB_DIR/err"'
+ok "S7: the login time-out log is kept private, its path printed" 'log="$(ls "$cache"/login-*.failed.log 2>/dev/null | head -1)"; [[ -n "$log" && "$(ls -l "$log" | cut -c1-10)" == "-rw-------" ]] && grep -qF "$log" "$STUB_DIR/err"'
 
 # TERM to the script itself (a caller giving up) stops the Codex group too: no orphan.
 reset; touch "$STUB_DIR/codex-sleep"
