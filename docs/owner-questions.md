@@ -32,6 +32,7 @@ away. The manager owns this file. Leads add questions through the manager, not d
 | Q6 | Live spike when the credits arrive: run S and B's analysis phases 1–4 plus J once on the seed problem (no generated code is executed, so the Q5 container is not needed), about $2–5 under the budget guard, and record the replies as replay fixtures. Today every B/J prompt and parser is tested only against hand-written fakes. The manager asks again with the exact figure before running. | nothing blocks; de-risks M5 (real model output) | 2026-11-22 | timing decided 2026-11-24 (design review): after the `live-lite` slice and before the IS1–IS4/`serve()` specs are frozen; the manager still asks with the exact figure before running |
 
 | Q7 | Size the M6 evaluation and its cost (builds × seeds × reruns against $200/month), and decide whether to ask for a one-time budget raise (roadmap item 7). The manager brings the sizing with numbers after the MVP run. | M6 start | 2026-11-25 | open |
+| Q8 | FOL-Proof proposal (`docs/proposals/2026-11-26-fol-proof-lessons.md`, PR #195): which takeaways to build (1 concrete failing cases in B's feedback, 2 executed checks outrank J + measure J/check disagreements, 3 Abstain verdict). Manager's view: 1 and 2 worth one `arc-build` slice; 3 after 2's data. | nothing | 2026-11-26 | parked: user 2026-11-26 "keep this as ideas for now, and discuss them after we finish M6, with the rest of the ideas" |
 
 ## Decided provisionally (user to confirm)
 | # | Decision | Why | How to undo | Date |
