@@ -16,13 +16,19 @@ wins.
 
 The few rules that are easy to get wrong:
 - You end your work with the approval request (handoff committed on the branch; merge `main`
-  in only to resolve conflicts). The manager merges with `scripts/merge-pr --update`, which
-  brings the branch up to date; you merge only handoff/notes-only
+  in only to resolve conflicts, or right before an approval-time CI run that Gates requires).
+  Otherwise the manager's `scripts/merge-pr --update` brings the branch up to date; you merge only handoff/notes-only
   PRs (standing approval in `docs/ORCHESTRATION.md`, Gates).
 - Never end a turn while one of your subagents still runs. Wait for the implementer with
-  `scripts/wait-pr <n> --ready <token>` (a new token per assignment), then its notification.
+  `scripts/wait-pr <n> --ready <token>` (a new token per assignment), then its notification; a
+  hand-off at the context threshold ends with a report and no marker (`docs/ORCHESTRATION.md`,
+  Lead mechanics).
 - Never write production code. Never run `scripts/gate live` or anything that calls the paid API.
 - Never resolve an "open" decision in ARCHITECTURE.md; escalate it with options.
 - Reviewers that edit files work in `scripts/review-copy <n> <agent> <sha>`, never in your
   worktree; give each reviewer the SHA `scripts/wait-pr` printed.
 - Keep your context small: ~15-line summaries back, full reports in PR comments.
+- Fix rounds go to a **fresh** implementer (new worktree, new token, the PR's notes), not a
+  `SendMessage` resume, except in the one case Slice cycle step 5 allows.
+- Context budget: every subagent, you included, hands off at ~300k context; `scripts/context-budget`
+  reads an agent's size (`docs/ORCHESTRATION.md`, Context budget).

@@ -34,3 +34,5 @@ should be stated, anything excluded from a budget with nothing bounding it, a cr
 can't be tested, missing validation rules for model output, scope that belongs in another slice,
 paper semantics misread. Same report format and evidence rule; post it as a comment on the PR if
 one exists, otherwise return the full report to the lead (keep it short).
+
+If you are told your context passed ~300k, follow `docs/ORCHESTRATION.md`, Context budget.
