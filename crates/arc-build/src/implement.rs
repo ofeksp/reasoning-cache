@@ -168,6 +168,13 @@ impl HostEnv {
         self
     }
 
+    /// The same, with `meter` checked around every run and the build function kept (a
+    /// serve's dispatch: its per-serve [`crate::MeterScope`], D67 d).
+    pub(crate) fn with_meter(mut self, meter: Option<Arc<PrimitiveMeter>>) -> Self {
+        self.meter = meter;
+        self
+    }
+
     /// The same, with `context` for each dispatch's `Context`.
     #[must_use]
     pub fn with_context_config(mut self, context: ContextConfig) -> Self {
@@ -207,7 +214,7 @@ pub struct Feedback {
     pub message: String,
 }
 
-fn feedback(stage: Stage, message: impl Into<String>) -> Feedback {
+pub(crate) fn feedback(stage: Stage, message: impl Into<String>) -> Feedback {
     Feedback {
         stage,
         message: message.into(),
@@ -1030,6 +1037,35 @@ pub(crate) async fn run_function(
     registry: &Arc<FunctionRegistry>,
     fixed_payload: bool,
 ) -> Result<Result<CandidateRun, Vec<Feedback>>, RunError> {
+    match invoke_checked(function, module, payload, env, registry).await? {
+        Ok(run) => Ok(Ok(run)),
+        Err(RunFailure::Checks(found)) => Ok(Err(found)),
+        Err(RunFailure::Exec(e @ ExecError::EntryPayload { .. })) if fixed_payload => {
+            Err(RunError::FixedPayload(e))
+        }
+        Err(RunFailure::Exec(e)) => Ok(Err(vec![run_feedback(e)?])),
+    }
+}
+
+/// Why a run of [`invoke_checked`] has no checked result, before any classification: the
+/// dispatch's own error, or Phase 5's output checks (D39 c). Phase 5 turns both into feedback
+/// ([`run_function`]); a serve tells a guest's failure from a host fault (D67 d).
+#[derive(Debug)]
+pub(crate) enum RunFailure {
+    /// The dispatch failed.
+    Exec(ExecError),
+    /// The run finished but failed a check of what it wrote.
+    Checks(Vec<Feedback>),
+}
+
+/// [`run_function`]'s dispatch and checks, with the dispatch error unclassified.
+pub(crate) async fn invoke_checked(
+    function: &PlannedFunction,
+    module: &Arc<CacheModule>,
+    payload: Outputs,
+    env: &HostEnv,
+    registry: &Arc<FunctionRegistry>,
+) -> Result<Result<CandidateRun, RunFailure>, RunError> {
     let refused = || env.meter.as_ref().and_then(|m| m.take_refusal());
     // A refusal is scoped to the run that made it.
     refused();
@@ -1057,10 +1093,7 @@ pub(crate) async fn run_function(
     }
     let invocation = match invoked {
         Ok(invocation) => invocation,
-        Err(e @ ExecError::EntryPayload { .. }) if fixed_payload => {
-            return Err(RunError::FixedPayload(e));
-        }
-        Err(e) => return Ok(Err(vec![run_feedback(e)?])),
+        Err(e) => return Ok(Err(RunFailure::Exec(e))),
     };
 
     let mut found: Vec<Feedback> = function
@@ -1082,7 +1115,7 @@ pub(crate) async fn run_function(
         ));
     }
     if !found.is_empty() {
-        return Ok(Err(found));
+        return Ok(Err(RunFailure::Checks(found)));
     }
     Ok(Ok(CandidateRun {
         description: function.description.clone(),

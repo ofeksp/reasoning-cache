@@ -521,5 +521,75 @@ impl Drop for Ticket {
     }
 }
 
+/// A serve session's one [`CallMeter`] for the dispatched roots' primitive calls (§2.2.2
+/// IS3; D67 d, E6). The session's executor, whose engine compiled the loaded modules, is
+/// built once with its primitives; each serve meters them against its own cache-path budget
+/// by opening a [`MeterScope`] here. With no scope open every primitive call is refused and
+/// nothing is sent (the guest gets `llm("budget")`).
+#[derive(Debug, Default)]
+pub struct ServeMeter {
+    current: Mutex<Option<Arc<PrimitiveMeter>>>,
+}
+
+/// [`ServeMeter::scope`] while another serve's scope is open: one serve at a time.
+#[derive(Debug, thiserror::Error)]
+#[error("the serve meter is already metering another serve")]
+pub struct MeterBusy;
+
+/// One serve's metering of the session's primitives against its budget (the serve's
+/// cache-path share, D67 d). Dropping it closes the scope; the meter then refuses every call.
+#[derive(Debug)]
+pub struct MeterScope {
+    meter: Arc<ServeMeter>,
+    primitive: Arc<PrimitiveMeter>,
+}
+
+impl ServeMeter {
+    fn lock(&self) -> MutexGuard<'_, Option<Arc<PrimitiveMeter>>> {
+        self.current.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Meters primitive calls against `budget` until the scope is dropped; [`MeterBusy`] if a
+    /// scope is open.
+    pub fn scope(self: &Arc<Self>, budget: &Arc<BuildBudget>) -> Result<MeterScope, MeterBusy> {
+        let mut current = self.lock();
+        if current.is_some() {
+            return Err(MeterBusy);
+        }
+        let primitive = Arc::new(PrimitiveMeter::new(Arc::clone(budget)));
+        *current = Some(Arc::clone(&primitive));
+        Ok(MeterScope {
+            meter: Arc::clone(self),
+            primitive,
+        })
+    }
+}
+
+impl CallMeter for ServeMeter {
+    fn reserve(&self, request: &MessagesRequest) -> Option<Box<dyn MeterTicket>> {
+        let current = self.lock().clone();
+        current?.reserve(request)
+    }
+}
+
+impl MeterScope {
+    /// The scope's meter, whose refusal a dispatch takes after its run (D46 f).
+    pub(crate) fn primitive(&self) -> Arc<PrimitiveMeter> {
+        Arc::clone(&self.primitive)
+    }
+}
+
+impl Drop for MeterScope {
+    fn drop(&mut self) {
+        let mut current = self.meter.lock();
+        if current
+            .as_ref()
+            .is_some_and(|m| Arc::ptr_eq(m, &self.primitive))
+        {
+            *current = None;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

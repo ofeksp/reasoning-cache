@@ -20,16 +20,21 @@ use std::sync::Arc;
 
 use arc_core::{DescriptionRegistry, Outputs, RegistryError, Value};
 use arc_embed::Embedder;
-use arc_host::{CacheModule, ComponentDigest};
-use arc_llm::Role;
+#[cfg(any(test, feature = "test-support"))]
+use arc_host::HostConfig;
+use arc_host::{CacheModule, ComponentDigest, ExecError};
+use arc_llm::{JsonSchema, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::Instrument as _;
 
 use crate::artifacts::{Analysis, Contracts, Parameter, PlannedFunction};
-use crate::cost::CostCapError;
+use crate::cost::{CostCapError, MeterScope};
 use crate::error::{Phase, PhaseError};
-use crate::implement::{Feedback, HostEnv, HostFault, RunError, run_function};
+use crate::implement::{
+    Feedback, HostEnv, HostFault, RunError, RunFailure, Stage, feedback, invoke_checked,
+    run_function,
+};
 use crate::judge::{CandidateRun, Judge, Reference, Verdict};
 use crate::library::FunctionLibrary;
 use crate::phases::{Asker, Builder, check_len, checked};
@@ -112,6 +117,103 @@ impl EntryRecord {
             answer_output: answer_output.map(str::to_owned),
             tested,
         }
+    }
+
+    /// IS3 at serve (§2.2.2, Figure 1's `serve`; D67 d): runs this entry's root on `values`
+    /// (slot order, under the parameters' descriptions) exactly as Phase 5 and root
+    /// validation do (a fresh `Context`, `library`'s registry, `env`'s executor and limits,
+    /// Phase 5's output checks), its primitives metered by `scope` when one is given. Only
+    /// the signed component runs: the library's module and entry for [`Self::root`] must
+    /// both have [`Self::digest`], else nothing runs ([`EntryRun::Fault`]).
+    pub async fn dispatch(
+        &self,
+        library: &FunctionLibrary,
+        env: &HostEnv,
+        scope: Option<&MeterScope>,
+        values: &[Value],
+    ) -> EntryRun {
+        let (Some(module), Some(entry)) = (
+            library.registry().get_exact(&self.root),
+            library.entry(&self.root),
+        ) else {
+            return EntryRun::Fault("the entry's root is not in the loaded library".to_owned());
+        };
+        if module.digest() != self.digest || entry.digest != self.digest {
+            return EntryRun::Fault("the loaded root is not the signed component".to_owned());
+        }
+        if values.len() != self.parameters.len() {
+            return EntryRun::Fault("one value per parameter is required".to_owned());
+        }
+        let function = PlannedFunction {
+            id: "root".to_owned(),
+            description: self.root.clone(),
+            inputs: entry.inputs.clone(),
+            outputs: entry.outputs.clone(),
+            calls: Vec::new(),
+        };
+        let descriptions = self.parameters.iter().map(|p| p.description.clone());
+        let payload = descriptions.zip(values.iter().cloned()).collect();
+        let env = env.clone().with_meter(scope.map(MeterScope::primitive));
+        match invoke_checked(&function, module, payload, &env, library.registry()).await {
+            Ok(Ok(run)) => EntryRun::Ran(run),
+            Ok(Err(RunFailure::Checks(feedback))) => EntryRun::Failed(feedback),
+            Ok(Err(RunFailure::Exec(
+                e @ (ExecError::Guest(_) | ExecError::EntryPayload { .. }),
+            ))) => EntryRun::Failed(vec![feedback(Stage::Run, e.to_string())]),
+            Ok(Err(RunFailure::Exec(e))) | Err(RunError::FixedPayload(e)) => {
+                EntryRun::Fault(e.to_string())
+            }
+            Err(RunError::CostCap(e)) => EntryRun::CostCap(e),
+            Err(RunError::Host(e)) => EntryRun::Fault(e.to_string()),
+        }
+    }
+}
+
+/// How [`EntryRecord::dispatch`] ended (D67 d): `run-failed` is B's code failing (a guest
+/// error, an entry payload it cannot take, a failed Phase 5 check), `cache-fault` the host's
+/// or a trap (out of fuel, time or memory included), `cache-cap` a primitive call the serve's
+/// budget refused.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum EntryRun {
+    /// The run passed Phase 5's checks.
+    Ran(CandidateRun),
+    /// The guest failed, or its run failed a check.
+    Failed(Vec<Feedback>),
+    /// A host fault or a trap, or the loaded root is not the signed one; nothing to serve.
+    Fault(String),
+    /// The serve's budget refused a primitive call; nothing was sent.
+    CostCap(CostCapError),
+}
+
+impl FunctionLibrary {
+    /// Tests only: a library of already-compiled `(description, module, inputs, outputs)`
+    /// roots, no source, each pinned to its module's digest (feature `test-support`).
+    ///
+    /// # Errors
+    /// As [`HostConfig::function_registry`] and registration.
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(clippy::type_complexity, reason = "a test helper's plain tuple")]
+    pub fn for_tests(
+        embedder: Arc<dyn Embedder>,
+        config: &HostConfig,
+        functions: Vec<(String, Arc<CacheModule>, Vec<String>, Vec<String>)>,
+    ) -> Result<Self, RegistryError> {
+        let mut registry = config.function_registry(embedder)?;
+        let mut entries = Vec::new();
+        for (description, module, inputs, outputs) in functions {
+            let digest = module.digest();
+            registry.register(description.clone(), module)?;
+            let entry = crate::LibraryEntry {
+                source: String::new(),
+                inputs,
+                outputs,
+                component: PathBuf::new(),
+                digest,
+            };
+            entries.push((description, entry));
+        }
+        Ok(Self::from_parts(registry, entries))
     }
 }
 
@@ -511,6 +613,26 @@ impl Builder {
             Err(PhaseError::Invalid { problems, .. }) => Ok(Err(problems)),
             Err(e) => Err(model_error(e)),
         }
+    }
+
+    /// One structured `role` call with no re-ask, through the builder's client and budget
+    /// (a serve's equivalence call, §2.2.2 IS2–IS4 policy, D67 d): the reply must end its
+    /// turn with one text block that fits `schema` and at most `max_reply_bytes` (the
+    /// config's cap if smaller); the host's own checks on the value are the caller's.
+    pub async fn ask_once(
+        &self,
+        role: Role,
+        phase: Phase,
+        system: String,
+        data: &Value,
+        schema: &JsonSchema,
+        max_reply_bytes: usize,
+    ) -> Result<Value, PhaseError> {
+        let mut cfg = self.config().clone();
+        cfg.max_format_retries = 0;
+        cfg.max_reply_bytes = cfg.max_reply_bytes.min(max_reply_bytes);
+        let asker = Asker::new(self.client(), &cfg, self.budget(), role, phase).structured(schema);
+        asker.ask(system, data, |v: Value| Ok(v)).await
     }
 }
 
