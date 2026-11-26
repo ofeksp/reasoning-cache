@@ -236,12 +236,26 @@ needs the contract types of 08b and an `arc-build/src` export, so it waits too.
   `value-not-in-question` (T supplied a value the question does not hold). Text leaves must occur
   in the question as standalone case-insensitive tokens, also `value-not-in-question`; booleans
   are exempt. An idiom such as "one day" can cause a false miss; that errs towards S and is
-  logged (spec review M3).
+  logged (spec review M3). **Amended in 08d review:** a question numeral is matched by its exact
+  value (an integer value partners only a numeral that is exactly that integer; large or
+  exponent forms compare as D37 does); any numeric character of the question (any Unicode
+  digit, `½`-style fractions, digits glued to letters such as `2kg`) outside a recognised
+  numeral, and any number word outside the table (`thirty`…`ninety`, `hundred`, `thousand`,
+  `million`, …), is `unexplained-number`; a **text leaf** may hold no numeric character, no
+  number word of either list, and none of `,` `;` or a line break, else `value-type` (so T
+  cannot move part of the question, or a list boundary, into a text value). Lookalike letters
+  (`twо` with a Cyrillic о) are a recorded residual: T's equivalence call is the guard. Work
+  is linear in the question: text leaves are matched in one pass over it.
 - [ ] **D5** Render: the template with each slot replaced by its value (numbers in shortest JSON
-  form, text raw, booleans `true`/`false`, lists and table rows joined with `, `, a record as its
-  values in order), stopped as soon as it passes `max_query_bytes` (`render-too-large` → S; a
-  slot may repeat, so the rendering is not bounded by the template's size). The **fast accept** holds when the rendering equals the
-  question after trimming and collapsing whitespace runs to one space; nothing else is normalised.
+  form, text raw, booleans `true`/`false`; a list, table or record as its compact JSON, so
+  element and row boundaries stay visible to the equivalence call), stopped before it passes
+  `max_query_bytes` (`render-too-large` → S; checked while it grows, before each piece is
+  copied; a slot may repeat, so the rendering is not bounded by the template's size). A table
+  must be rectangular with the seed's (first tested tuple's) column count, else `value-type`.
+  The **fast accept** holds only when **every slot is a scalar** and the rendering equals the
+  question after trimming and collapsing whitespace runs to one space; nothing else is
+  normalised. An entry with a list, table or record slot always takes the equivalence call
+  (amended in 08d review: joined collections rendered identically for different extractions).
 - [ ] **D6** Coverage: `witnessed` when the value tuple equals one of the entry's tested tuples
   (numbers by value), else `extrapolated`. It is reported and logged, never a miss by itself.
 - [ ] **D7** A served answer is a type only the check path can construct (private fields, a
@@ -359,7 +373,9 @@ needs the contract types of 08b and an `arc-build/src` export, so it waits too.
 ## Bounds
 - Embedding the question: bounded by `max_query_bytes` and D59's `max_tokens`; tested by E2's input
   check test.
-- IS1 scoring of every key (no top-k): linear in keys, bounded by the manifest cap (D45 h, at most
+- IS1 scoring of every key (no top-k): one embedding of the question plus a cosine per key and a
+  sort, `O(k log k)` (amended in 08d review: the registry's search sorts; at the manifest cap's
+  ~86k keys this is negligible next to the embedding), bounded by the manifest cap (D45 h, at most
   about 86k keys); the log keeps every score up to 4,096 keys (F1 test).
 - Value accounting and render: linear in question and template bytes (both capped); no regex
   backtracking.
