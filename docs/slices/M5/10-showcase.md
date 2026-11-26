@@ -7,8 +7,8 @@
 (a paid run, recorded); prints model-written text from a signed store: yes (output escaping).
 **Reviewers:** 10a: tests, rust, codex, security. 10b: tests, rust, codex, security. 10c: spec,
 tests, codex, security.
-**Size:** 10a about 250 production lines (a store read path of about 80 lines, the `show`
-module about 150, a small `args.rs` addition), so a first build fits the ~300k context budget;
+**Size:** 10a about 300 production lines (a store read path of about 80 lines, a narration
+call-site listing of about 50, the `show` module about 150, a small `args.rs` addition), so a first build fits the ~300k context budget;
 10b about 350; 10c about 150 plus fixtures.
 
 **One-way door:** 10a no (a read-only view; no format change). 10b no. 10c no (fixtures only),
@@ -30,7 +30,7 @@ IS1–IS4 (10b's trace). The paper describes no inspection tool or demo; all of 
 ## Sub-slices
 | | What | Size | Files | When |
 |---|---|---|---|---|
-| 10a | `arc show --store DIR` | ~250 | `crates/arc-cli/src/{show,args,lib}.rs`, `crates/arc-cli/tests/*show*`, a read path in `crates/arc-build/src/store.rs` (manager's OK needed, see A2) | now |
+| 10a | `arc show --store DIR` | ~300 | `crates/arc-cli/src/{show,args,lib}.rs`, `crates/arc-cli/tests/*show*`, a call-site listing in `crates/arc-build/src/narration.rs`, a read path in `crates/arc-build/src/store.rs` (manager's OK needed, see A2), D69 (a) in `docs/ARCHITECTURE.md` | now |
 | 10b | `arc serve --trace LEVEL`, seed choice, demo script, report generation | ~350 | `crates/arc-cli/src/{serve,trace}.rs` (after 08g), serve spans in `crates/arc-serve`, `scripts/showcase`, `demo/showcase/*` | after 08g |
 | 10c | the recorded live run; `e2e_mvp` on its fixtures | ~150 + fixtures | `crates/arc-cli/tests/e2e_mvp.rs`, `crates/arc-cli/tests/fixtures/mvp/*` | after 10b and the user's go |
 
@@ -39,10 +39,13 @@ IS1–IS4 (10b's trace). The paper describes no inspection tool or demo; all of 
 ### Acceptance criteria
 - [ ] **A1** `arc show --store DIR` (and `arc show --help`) prints the cache in `DIR`: for each
   function, in registration order: its description, its signature (inputs and outputs, in
-  order), its component digest, its full source, and its narration call sites (the line number
-  and text of each source line that calls `narrate` as D38 c counts it; the implementer may use
-  the narration check's own parser or a documented textual rule, but a commented-out or
-  string-literal `narrate(` must not be listed as a call site if D38 c would not count it).
+  order), its component digest as the manifest records it (labelled so: `show` does not read
+  the component), its full source, and its narration call sites (the line number
+  and text of each source line holding a call site D38 c counts: reachable from `run`, not
+  `narrate("")`, `narrate` bound as D38 c requires). The listing comes from the narration
+  check's own parser (a new read-only function in `narration.rs` returning the counted sites
+  with their 1-based lines; `check`'s pass/fail rule unchanged), never from a textual match, so
+  the listed sites are exactly the ones the check counted.
   For each entry point, in registration order: its template and query keys, its root
   function, each parameter (slot, description, format example, valid range, and the contract:
   kind, shape, min, max), the conditions, `other_conditions`, the answer contract,
@@ -55,10 +58,17 @@ IS1–IS4 (10b's trace). The paper describes no inspection tool or demo; all of 
   "rebuild the cache"), the strict schema and the provenance checks. A manifest that
   `CacheStore::load` would refuse for its contents (duplicates, component names, digests, a
   source the gate or narration check refuses, an entry that fails the entry checks) is refused
-  by `show` too, with the same `StoreError` text, escaped. `show` never compiles, instantiates
+  by `show` too, with the same `StoreError` text, escaped. The checks use the configuration
+  `arc build` and `arc serve` use (`BuilderConfig::default()` and the default `SourceGate`, as
+  the CLI builds them; the CLI has no config override, so every CLI-built store was built
+  under it). The read path shares `load`'s check functions rather than copying them, and a test
+  shows that a manifest `load` refuses for its contents is refused by the read path with the
+  same error, and one it accepts is shown. `show` never compiles, instantiates
   or embeds anything and needs no embedder, toolchain, container or client; it does not read
   the component files. It does not require the caller's embedder identity: it prints the one
-  recorded. **Mechanism needs the manager's OK** (`store.rs` is 09a's file): the preferred form
+  recorded. The key is `StoreKey::user()`, which creates the user's key if none exists (as every
+  store user does, D45 c); a store then fails the MAC. `ARC_*`/`ANTHROPIC_*` environment checks
+  apply as for `arc build` (`Env::check`). **Mechanism needs the manager's OK** (`store.rs` is 09a's file): the preferred form
   is a read-only `CacheStore` method that shares `load`'s checks up to (not including) the
   component reads and compile, returning a read-only view; the fallback, if the manager refuses
   a store change, is `CacheStore::load` with the CLI's embedder setup (`--embedder`,
@@ -67,14 +77,17 @@ IS1–IS4 (10b's trace). The paper describes no inspection tool or demo; all of 
 - [ ] **A3** Every string that came from the store (descriptions, sources, keys, parameter
   texts, `valid_range`, format examples, tested values, model ids, the profile) is printed with
   D46 g's character rule (`arc_llm::escape`, as `display_safe` applies it): control and format
-  characters and the backslash escaped. Multi-line text (a source) keeps its line breaks: each
+  characters and the backslash escaped. Multi-line text (a source) keeps its line breaks: it is split
+  on `\n` only (so line numbers match A1's sites; a `\r` stays and is escaped), each
   line is escaped separately and printed on its own output line, with a fixed indent, so no
   model-written byte can start an output line that looks like a label. Fields are **not** cut at
   `display_safe`'s 256 bytes (the user wants to see everything); the bound is A6's. A JSON value
   (a tested tuple, a bound) is printed as compact JSON and escaped the same way.
 - [ ] **A4** Errors: a missing or unreadable store, a bad MAC, an unsupported version, a
   malformed manifest each exit 1 with one `arc show: …` line on stderr naming the problem
-  (paths and any echoed text escaped), and print nothing on stdout. Usage errors exit 2 like the
+  (paths and any echoed text escaped), and print nothing on stdout: every check (including the
+  narration site listing) runs before the first output line, so no failure can occur midway
+  through the output. Usage errors exit 2 like the
   other subcommands (`--store` missing, given twice, an unknown flag). A closed stdout is
   ignored as for `arc build`.
 - [ ] **A5** The `show` subcommand is added to the clap command and the top-level usage with a
@@ -86,7 +99,7 @@ IS1–IS4 (10b's trace). The paper describes no inspection tool or demo; all of 
 
 ### Bounds
 - Output size: no field is cut; the total is bounded by the manifest cap (D45 h, 16 MiB by
-  default) times the escape expansion (at most 10 bytes per input byte, `\u{10ffff}`), and each
+  default) times the escape expansion (at most 6 bytes per input byte: a 1-byte control as `\u{7f}`), and each
   source by the narration check's `max_narration_source_bytes` (a longer one is refused as at
   load). Output is written as it is produced (streamed or per function), not built as one string
   for the whole store; tested by a source at `max_narration_source_bytes` printing in full and
@@ -174,4 +187,12 @@ n/a (not a one-way door). 10a A2's two mechanisms are recorded above; the choice
 manager's because the preferred one touches `store.rs`.
 
 ## Spec review
-(to be filled after the `reviewer-spec` run)
+`reviewer-spec` on `docs/slices/M5/10-showcase.md` at `f8f4e3e4f182fc416ec1c0a700cccb1f5466d60e`:
+0 blockers, 2 major, 7 minor
+(https://github.com/ofeksp/reasoning-cache/pull/222#issuecomment-7203356161). Changed: narration
+sites come from the check's parser via a new `narration.rs` function (M1; Files and Size
+updated); the re-check configuration is the CLI's defaults and the read path shares `load`'s
+checks with a parity test (M2, minor 2); key creation by `StoreKey::user()` documented and
+accepted (minor 1); escape bound 6 (minor 3); all checks before the first output line (minor 4);
+split on `\n` only (minor 5); digest labelled as recorded (minor 6); D69/ARCHITECTURE in Files,
+`Env::check` applies (minor 7). No second round (Slice cycle step 2).
