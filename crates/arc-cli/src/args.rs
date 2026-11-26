@@ -1,12 +1,14 @@
-//! Argument parsing (D53 a). Arguments are taken as OS strings: a non-UTF-8 value is a usage
-//! error, never a panic. Argument text echoed in an error is escaped ([`display_safe`]).
+//! Argument parsing (D53 a, amended M5/08a: clap). Arguments are taken as OS strings: a
+//! non-UTF-8 value is a usage error, never a panic. clap's own messages are never shown: every
+//! clap error becomes our message, and argument text echoed in it is escaped ([`display_safe`]).
 
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use arc_build::display_safe;
 use arc_embed::{EMBEDDING_DIM, MATRYOSHKA_DIMS};
-use lexopt::Arg;
+use clap::error::{ContextKind, ContextValue, ErrorKind};
+use clap::{Arg, ArgAction, ArgMatches, Command as ClapCommand, value_parser};
 
 /// Top-level usage, printed after a usage error and by `arc --help`.
 pub(crate) const USAGE: &str = "\
@@ -154,34 +156,18 @@ pub(crate) enum EmbedderSource {
 #[error("{0}")]
 pub(crate) struct UsageError(String);
 
-#[derive(Debug, Clone, Copy)]
-enum Flag {
-    Query,
-    Transcript,
-    Golden,
-    Store,
-    Replay,
-    Embedder,
-    EmbeddingDim,
-    RecordEmbeddings,
-    Trace,
-}
-
-impl Flag {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Query => "--query",
-            Self::Transcript => "--transcript",
-            Self::Golden => "--golden",
-            Self::Store => "--store",
-            Self::Replay => "--replay",
-            Self::Embedder => "--embedder",
-            Self::EmbeddingDim => "--embedding-dim",
-            Self::RecordEmbeddings => "--record-embeddings",
-            Self::Trace => "--trace",
-        }
-    }
-}
+/// The value flags of `arc build`, in the order their values are checked.
+const BUILD_VALUE_FLAGS: [&str; 9] = [
+    "query",
+    "transcript",
+    "golden",
+    "store",
+    "replay",
+    "embedder",
+    "embedding-dim",
+    "record-embeddings",
+    "trace",
+];
 
 fn usage(message: String) -> UsageError {
     UsageError(message)
@@ -191,16 +177,139 @@ fn safe_os(text: &OsStr) -> String {
     display_safe(&text.to_string_lossy())
 }
 
-#[allow(clippy::needless_pass_by_value, reason = "the `map_err` callback")]
-fn lex(e: lexopt::Error) -> UsageError {
-    usage(display_safe(&e.to_string()))
+/// Our own `-h`/`--help` and no generated help, version or help subcommand: clap prints
+/// nothing (D53 a, amended M5/08a).
+fn base(name: &'static str) -> ClapCommand {
+    ClapCommand::new(name)
+        .disable_help_flag(true)
+        .disable_version_flag(true)
+        .disable_help_subcommand(true)
+        .arg(
+            Arg::new("help")
+                .short('h')
+                .long("help")
+                .action(ArgAction::Count),
+        )
 }
 
-fn unexpected(arg: &Arg<'_>) -> UsageError {
-    usage(match arg {
-        Arg::Long(name) => format!("unknown flag --{}", display_safe(name)),
-        Arg::Short(c) => format!("unknown flag -{}", display_safe(&c.to_string())),
-        Arg::Value(v) => format!("unexpected argument {}", safe_os(v)),
+/// A flag with one value, taken as an OS string. Every use is collected, so a repeat is our
+/// error, not clap's; any value that starts with `-` is taken (`-x`, `-`), and the separated
+/// ones that look like flags are refused before clap runs ([`check_separated_values`]).
+fn value_flag(name: &'static str) -> Arg {
+    Arg::new(name)
+        .long(name)
+        .action(ArgAction::Append)
+        .num_args(1)
+        .allow_hyphen_values(true)
+        .value_parser(value_parser!(OsString))
+}
+
+/// The parser: one clap command per subcommand. An unknown subcommand is collected (as OS
+/// strings) and refused by [`parse`] with its own message.
+fn command() -> ClapCommand {
+    let build = BUILD_VALUE_FLAGS.into_iter().fold(
+        base("build").arg(
+            Arg::new("primitives")
+                .long("primitives")
+                .action(ArgAction::Count),
+        ),
+        |cmd, name| cmd.arg(value_flag(name)),
+    );
+    let container_context =
+        base("container-context").arg(Arg::new("dir").value_parser(value_parser!(OsString)));
+    base("arc")
+        .no_binary_name(true)
+        .allow_external_subcommands(true)
+        .external_subcommand_value_parser(value_parser!(OsString))
+        .subcommand(build)
+        .subcommand(container_context)
+}
+
+/// A clap error as our message (D53 a, amended M5/08a): clap's own text is never shown, only
+/// the refused argument, escaped.
+#[allow(clippy::needless_pass_by_value, reason = "the `map_err` callback")]
+fn clap_error(e: clap::Error) -> UsageError {
+    let arg = match e.get(ContextKind::InvalidArg) {
+        Some(ContextValue::String(arg)) => Some(arg.as_str()),
+        _ => None,
+    };
+    usage(match (e.kind(), arg) {
+        (ErrorKind::UnknownArgument, Some(arg)) if arg.starts_with('-') => {
+            format!("unknown flag {}", display_safe(arg))
+        }
+        (ErrorKind::UnknownArgument, Some(arg)) => {
+            format!("unexpected argument {}", display_safe(arg))
+        }
+        // `--primitives=x`: clap names a counted flag `--primitives...`.
+        (ErrorKind::TooManyValues, Some(arg)) => format!(
+            "{} takes no value",
+            display_safe(arg.trim_end_matches("..."))
+        ),
+        (_, Some(arg)) => format!("{}: invalid use", display_safe(arg)),
+        (_, None) => "invalid arguments".to_owned(),
+    })
+}
+
+/// A separated value (`--store DIR`) that looks like a flag is refused: `--store --replay DIR`
+/// must not take `--replay` as the store and silently drop the replay (the paid client would be
+/// chosen). A value that starts with `--` is given attached: `--store=--replay`. clap cannot
+/// tell the two apart once parsed, so this runs on the raw arguments first, with the value
+/// flags taken from `cmd` and its subcommands; it stops at `--`. A value flag without a value is
+/// refused here too.
+fn check_separated_values(cmd: &ClapCommand, args: &[OsString]) -> Result<(), UsageError> {
+    let mut cmd = cmd;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if arg == "--" {
+            break;
+        }
+        if let Some(sub) = cmd.find_subcommand(arg) {
+            cmd = sub;
+            continue;
+        }
+        let Some(name) = arg.to_str().and_then(|a| a.strip_prefix("--")) else {
+            continue;
+        };
+        let takes_value = cmd
+            .get_arguments()
+            .any(|a| a.get_long() == Some(name) && a.get_action().takes_values());
+        if !takes_value {
+            continue;
+        }
+        let Some(value) = rest.next() else {
+            return Err(usage(format!("--{name}: missing value")));
+        };
+        let text = value.to_string_lossy();
+        if text.starts_with("--") || text == "-h" {
+            return Err(usage(format!(
+                "--{name}: the value {} looks like a flag; give --{name} a value, or write \
+                 --{name}=VALUE for a value that starts with --",
+                safe_os(value),
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// How often a counted flag was given.
+fn count(m: &ArgMatches, id: &str) -> u8 {
+    m.try_get_one::<u8>(id).ok().flatten().copied().unwrap_or(0)
+}
+
+/// The value of `--name`: given at most once, and UTF-8.
+fn single_value(m: &ArgMatches, name: &str) -> Result<Option<String>, UsageError> {
+    let mut values = m.try_get_raw(name).ok().flatten().into_iter().flatten();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(usage(format!("--{name} given more than once")));
+    }
+    value.to_str().map(|v| Some(v.to_owned())).ok_or_else(|| {
+        usage(format!(
+            "--{name}: the value is not valid UTF-8: {}",
+            safe_os(value)
+        ))
     })
 }
 
@@ -209,105 +318,66 @@ fn unexpected(arg: &Arg<'_>) -> UsageError {
 /// # Errors
 /// An unknown subcommand or flag, a missing or repeated flag, a missing or non-UTF-8 value.
 pub(crate) fn parse(args: Vec<OsString>) -> Result<Command, UsageError> {
-    let mut p = lexopt::Parser::from_args(args);
-    match p.next().map_err(lex)? {
+    if let Some(first) = args.first().filter(|a| a.to_str().is_none()) {
+        // A non-UTF-8 first argument: clap would refuse it as a subcommand name with its own
+        // error; a flag-like one goes to clap, which names it lossily.
+        if !first.as_encoded_bytes().starts_with(b"-") {
+            return Err(usage(format!("unknown subcommand {}", safe_os(first))));
+        }
+    }
+    let cmd = command();
+    check_separated_values(&cmd, &args)?;
+    let m = cmd.try_get_matches_from(args).map_err(clap_error)?;
+    if count(&m, "help") > 0 {
+        return Ok(Command::Help);
+    }
+    match m.subcommand() {
         None => Ok(Command::Roles),
-        Some(Arg::Long("help") | Arg::Short('h')) => Ok(Command::Help),
-        Some(Arg::Value(v)) if v == "build" => parse_build(&mut p),
-        Some(Arg::Value(v)) if v == "container-context" => {
-            let dir = match p.next().map_err(lex)? {
-                Some(Arg::Value(dir)) => dir
-                    .into_string()
-                    .map_err(|v| usage(format!("DIR is not valid UTF-8: {}", safe_os(&v))))?,
-                Some(other) => return Err(unexpected(&other)),
-                None => return Err(usage("missing container-context DIR".to_owned())),
-            };
-            match p.next().map_err(lex)? {
-                None => Ok(Command::ContainerContext(PathBuf::from(dir))),
-                Some(other) => Err(unexpected(&other)),
-            }
-        }
-        Some(Arg::Value(v)) => Err(usage(format!("unknown subcommand {}", safe_os(&v)))),
-        Some(arg) => Err(unexpected(&arg)),
+        Some(("build", m)) => parse_build(m),
+        Some(("container-context", m)) => match m.try_get_one::<OsString>("dir").ok().flatten() {
+            _ if count(m, "help") > 0 => Ok(Command::Help),
+            Some(dir) => dir
+                .to_str()
+                .map(|dir| Command::ContainerContext(PathBuf::from(dir)))
+                .ok_or_else(|| usage(format!("DIR is not valid UTF-8: {}", safe_os(dir)))),
+            None => Err(usage("missing container-context DIR".to_owned())),
+        },
+        Some((name, _)) => Err(usage(format!("unknown subcommand {}", display_safe(name)))),
     }
 }
 
-/// A separated value (`--store DIR`). One that looks like a flag is refused: `--store --replay
-/// DIR` must not take `--replay` as the store and silently drop the replay (the paid client
-/// would be chosen). A value that starts with `--` is given attached: `--store=--replay`.
-fn separated_value(p: &mut lexopt::Parser, flag: Flag) -> Result<OsString, UsageError> {
-    let value = p.value().map_err(lex)?;
-    let text = value.to_string_lossy();
-    if text.starts_with("--") || text == "-h" {
-        return Err(usage(format!(
-            "{name}: the value {} looks like a flag; give {name} a value, or write \
-             {name}=VALUE for a value that starts with --",
-            safe_os(&value),
-            name = flag.name(),
-        )));
+fn parse_build(m: &ArgMatches) -> Result<Command, UsageError> {
+    if count(m, "help") > 0 {
+        return Ok(Command::BuildHelp);
     }
-    Ok(value)
-}
-
-fn parse_build(p: &mut lexopt::Parser) -> Result<Command, UsageError> {
-    let (mut query, mut transcript, mut golden, mut store, mut replay) =
-        (None, None, None, None, None);
-    let (mut embedder, mut dim, mut record, mut trace) = (None, None, None, None);
-    let mut primitives = false;
-    while let Some(arg) = p.next().map_err(lex)? {
-        let flag = match arg {
-            Arg::Long("query") => Flag::Query,
-            Arg::Long("transcript") => Flag::Transcript,
-            Arg::Long("golden") => Flag::Golden,
-            Arg::Long("store") => Flag::Store,
-            Arg::Long("replay") => Flag::Replay,
-            Arg::Long("embedder") => Flag::Embedder,
-            Arg::Long("embedding-dim") => Flag::EmbeddingDim,
-            Arg::Long("record-embeddings") => Flag::RecordEmbeddings,
-            Arg::Long("trace") => Flag::Trace,
-            Arg::Long("primitives") => {
-                if primitives {
-                    return Err(usage("--primitives given more than once".to_owned()));
-                }
-                primitives = true;
-                continue;
-            }
-            Arg::Long("help") | Arg::Short('h') => return Ok(Command::BuildHelp),
-            other => return Err(unexpected(&other)),
-        };
-        let value = match p.optional_value() {
-            // `--store=--x`: an attached value is taken as is.
-            Some(value) => value,
-            None => separated_value(p, flag)?,
-        };
-        let value = value.into_string().map_err(|v| {
-            usage(format!(
-                "{}: the value is not valid UTF-8: {}",
-                flag.name(),
-                safe_os(&v)
-            ))
-        })?;
-        let slot = match flag {
-            Flag::Query => &mut query,
-            Flag::Transcript => &mut transcript,
-            Flag::Golden => &mut golden,
-            Flag::Store => &mut store,
-            Flag::Replay => &mut replay,
-            Flag::Embedder => &mut embedder,
-            Flag::EmbeddingDim => &mut dim,
-            Flag::RecordEmbeddings => &mut record,
-            Flag::Trace => &mut trace,
-        };
-        if slot.replace(PathBuf::from(value)).is_some() {
-            return Err(usage(format!("{} given more than once", flag.name())));
-        }
+    let mut values: [Option<String>; 9] = Default::default();
+    for (slot, name) in values.iter_mut().zip(BUILD_VALUE_FLAGS) {
+        *slot = single_value(m, name)?;
     }
-    let required = |value: Option<PathBuf>, flag: Flag| {
-        value.ok_or_else(|| usage(format!("missing {} FILE", flag.name())))
+    let [
+        query,
+        transcript,
+        golden,
+        store,
+        replay,
+        embedder,
+        dim,
+        record,
+        trace,
+    ] = values;
+    let primitives = match count(m, "primitives") {
+        0 => false,
+        1 => true,
+        _ => return Err(usage("--primitives given more than once".to_owned())),
     };
-    let query = required(query, Flag::Query)?;
-    let transcript = required(transcript, Flag::Transcript)?;
-    let golden = required(golden, Flag::Golden)?;
+    let required = |value: Option<String>, name: &str| {
+        value
+            .map(PathBuf::from)
+            .ok_or_else(|| usage(format!("missing --{name} FILE")))
+    };
+    let query = required(query, "query")?;
+    let transcript = required(transcript, "transcript")?;
+    let golden = required(golden, "golden")?;
     let embedder = embedder_source(embedder.as_deref(), replay.is_some())?;
     let embedding_dim = embedding_dim(dim.as_deref())?;
     let trace = trace_level(trace.as_deref())?;
@@ -322,22 +392,21 @@ fn parse_build(p: &mut lexopt::Parser) -> Result<Command, UsageError> {
         query,
         transcript,
         golden,
-        store,
-        replay,
+        store: store.map(PathBuf::from),
+        replay: replay.map(PathBuf::from),
         primitives,
         embedder,
         embedding_dim,
-        record_embeddings: record,
+        record_embeddings: record.map(PathBuf::from),
         trace,
     }))
 }
 
 /// `--trace`: one of the five lowercase level names (D66).
-fn trace_level(value: Option<&Path>) -> Result<Option<tracing::Level>, UsageError> {
-    let Some(value) = value else {
+fn trace_level(value: Option<&str>) -> Result<Option<tracing::Level>, UsageError> {
+    let Some(text) = value else {
         return Ok(None);
     };
-    let text = value.to_str().unwrap_or_default();
     crate::trace::parse_level(text).map(Some).ok_or_else(|| {
         usage(format!(
             "--trace: unknown level {}; use {}",
@@ -348,8 +417,8 @@ fn trace_level(value: Option<&Path>) -> Result<Option<tracing::Level>, UsageErro
 }
 
 /// `--embedder`, or its default: `gemma` for a live build, `recorded` with `--replay` (D63 a).
-fn embedder_source(value: Option<&Path>, replay: bool) -> Result<EmbedderSource, UsageError> {
-    let source = match value.map(|v| v.to_str().unwrap_or_default()) {
+fn embedder_source(value: Option<&str>, replay: bool) -> Result<EmbedderSource, UsageError> {
+    let source = match value {
         None if replay => EmbedderSource::Recorded,
         None | Some("gemma") => EmbedderSource::Gemma,
         Some("recorded") => EmbedderSource::Recorded,
@@ -371,11 +440,10 @@ fn embedder_source(value: Option<&Path>, replay: bool) -> Result<EmbedderSource,
 
 /// `--embedding-dim`: one of [`MATRYOSHKA_DIMS`] in plain decimal, default [`EMBEDDING_DIM`]
 /// (D63 c).
-fn embedding_dim(value: Option<&Path>) -> Result<usize, UsageError> {
-    let Some(value) = value else {
+fn embedding_dim(value: Option<&str>) -> Result<usize, UsageError> {
+    let Some(text) = value else {
         return Ok(EMBEDDING_DIM);
     };
-    let text = value.to_str().unwrap_or_default();
     MATRYOSHKA_DIMS
         .into_iter()
         .find(|d| d.to_string() == text)
@@ -763,5 +831,175 @@ mod tests {
         let mut list = REQUIRED.to_vec();
         list.push("--x\u{7}");
         assert_eq!(err(args(&list)), "unknown flag --x\\u{7}");
+    }
+
+    fn os(bytes: &[u8]) -> OsString {
+        OsString::from_vec(bytes.to_vec())
+    }
+
+    /// Phrases of clap's own error and help rendering; none may reach a message (M5/08a A2).
+    const CLAP_PHRASES: [&str; 9] = [
+        "error:",
+        "unexpected argument '",
+        "' found",
+        "For more information",
+        "Usage:",
+        "tip:",
+        "a value is required",
+        "cannot be used multiple times",
+        "invalid UTF-8",
+    ];
+
+    /// M5/08a A2: every parse error, whichever part of clap refuses it, is our escaped message,
+    /// never clap's text.
+    #[test]
+    fn a_clap_error_is_never_printed_raw() {
+        let with = |extra: &[&str]| {
+            let mut list = args(&REQUIRED);
+            list.extend(extra.iter().map(OsString::from));
+            list
+        };
+        let mut non_utf8_value = with(&["--store"]);
+        non_utf8_value.push(os(b"s\xff"));
+        let mut non_utf8_attached = args(&REQUIRED);
+        non_utf8_attached.push(os(b"--replay=r\xff"));
+        let cases: Vec<(Vec<OsString>, &str)> = vec![
+            (with(&["--bogus"]), "unknown flag --bogus"),
+            (with(&["--bogus=1"]), "unknown flag --bogus"),
+            (with(&["-x"]), "unknown flag -x"),
+            (args(&["--bogus"]), "unknown flag --bogus"),
+            (args(&["-x"]), "unknown flag -x"),
+            (args(&["build", "--query"]), "--query: missing value"),
+            (
+                with(&["--store", "a", "--store=b"]),
+                "--store given more than once",
+            ),
+            (with(&["--primitives=yes"]), "--primitives takes no value"),
+            (with(&["extra"]), "unexpected argument extra"),
+            (with(&["--", "extra"]), "unexpected argument extra"),
+            (
+                non_utf8_value,
+                "--store: the value is not valid UTF-8: s\u{fffd}",
+            ),
+            (non_utf8_attached, "--replay: the value is not valid UTF-8"),
+            (vec![os(b"bu\xff")], "unknown subcommand bu\u{fffd}"),
+            (vec![os(b"--\xff")], "unknown flag --\u{fffd}"),
+            (
+                args(&["container-context"]),
+                "missing container-context DIR",
+            ),
+            (
+                args(&["container-context", "a", "b"]),
+                "unexpected argument b",
+            ),
+            (args(&["container-context", "--x"]), "unknown flag --x"),
+            (
+                vec![OsString::from("container-context"), os(b"d\xff")],
+                "DIR is not valid UTF-8: d\u{fffd}",
+            ),
+            (args(&["--help=1"]), "--help takes no value"),
+        ];
+        for (list, expected) in cases {
+            let shown = format!("{list:?}");
+            let e = err(list);
+            assert!(e.starts_with(expected), "{shown}: {e}");
+            for phrase in CLAP_PHRASES {
+                assert!(!e.contains(phrase), "{shown}: {phrase}: {e}");
+            }
+        }
+    }
+
+    /// D53 a (M5/08a A2): every value flag, separated or attached, refuses a non-UTF-8 value
+    /// as a usage error naming the flag.
+    #[test]
+    fn every_value_flag_refuses_non_utf8() {
+        for flag in [
+            "--query",
+            "--transcript",
+            "--golden",
+            "--store",
+            "--replay",
+            "--embedder",
+            "--embedding-dim",
+            "--record-embeddings",
+            "--trace",
+        ] {
+            let mut list = args(&["build"]);
+            list.extend([OsString::from(flag), os(b"\xfe")]);
+            let e = err(list);
+            assert!(
+                e.starts_with(&format!("{flag}: the value is not valid UTF-8")),
+                "{e}"
+            );
+            let mut list = args(&["build"]);
+            list.push(os(&[flag.as_bytes(), b"=\xfe"].concat()));
+            let e = err(list);
+            assert!(
+                e.starts_with(&format!("{flag}: the value is not valid UTF-8")),
+                "{e}"
+            );
+        }
+    }
+
+    /// D53 a (M5/08a A2): every flag given twice is refused, whether each use is separated or
+    /// attached.
+    #[test]
+    fn every_flag_given_twice_is_refused() {
+        for flag in [
+            "--query",
+            "--transcript",
+            "--golden",
+            "--store",
+            "--replay",
+            "--embedder",
+            "--embedding-dim",
+            "--record-embeddings",
+            "--trace",
+        ] {
+            let attached = format!("{flag}=b");
+            let mut list = vec!["build"];
+            list.extend([flag, "a", &attached]);
+            assert_eq!(err(args(&list)), format!("{flag} given more than once"));
+        }
+    }
+
+    /// D53 a (M5/08a A2): only a separated value that starts with `--` or is `-h` is refused;
+    /// another value that starts with `-` is a plain value, and the check stops at `--`.
+    #[test]
+    fn only_double_dash_and_dash_h_values_are_refused() {
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--store", "-x", "--replay", "-"]);
+        let b = build(&list);
+        assert_eq!(b.store, Some("-x".into()));
+        assert_eq!(b.replay, Some("-".into()));
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--", "--store", "--x"]);
+        let e = err(args(&list));
+        assert!(
+            e.ends_with(" --store") && !e.contains("looks like a flag"),
+            "{e}"
+        );
+        // A refused value is escaped like every echoed argument.
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--store", "--\u{1b}"]);
+        assert!(err(args(&list)).starts_with("--store: the value --\\u{1b} looks like a flag"));
+    }
+
+    /// `-h`/`--help` win wherever they stand among valid flags; the required flags are not
+    /// asked for.
+    #[test]
+    fn help_wins_among_valid_flags() {
+        for list in [
+            &["build", "--query", "q", "-h"][..],
+            &["build", "--primitives", "--help"],
+            &["build", "-h", "--store", "s"],
+        ] {
+            assert_eq!(parse(args(list)).unwrap(), Command::BuildHelp, "{list:?}");
+        }
+        assert_eq!(parse(args(&["-h", "build"])).unwrap(), Command::Help);
+        assert_eq!(
+            parse(args(&["container-context", "d"])).unwrap(),
+            Command::ContainerContext("d".into())
+        );
     }
 }
