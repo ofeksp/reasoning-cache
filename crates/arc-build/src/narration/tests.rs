@@ -601,3 +601,39 @@ fn counted_sites_count_lines_on_newline_only() {
     let src = format!("{IMPORT}// a\r comment\r\npub fn run() {{\r\n narrate(\"a\");\r\n}}");
     assert_eq!(site_lines(&src), vec![4]);
 }
+
+/// A `branches_per_narration` of 0 (refused by `BuilderConfig::validate`, but reachable
+/// through the public API with a hand-made config) is a typed config error before any parse,
+/// never a division by zero (round-1 triage #5).
+#[test]
+fn zero_branches_per_narration_is_a_config_error_not_a_panic() {
+    let mut config = BuilderConfig::default();
+    config.branches_per_narration = 0;
+    let src = format!("{IMPORT}pub fn run() {{ if a {{ narrate(\"x\"); }} }}");
+    for result in [
+        counted_sites(&src, &config).map(|_| ()),
+        super::check(&src, &config).map(|_| ()),
+        // Before the parse thread: even an unparsable source gives the config error.
+        counted_sites("fn run(", &config).map(|_| ()),
+    ] {
+        assert!(
+            matches!(
+                result,
+                Err(NarrationError::Config(ConfigError::Zero {
+                    field: "branches_per_narration"
+                }))
+            ),
+            "{result:?}"
+        );
+    }
+}
+
+/// A site whose path is split over lines (`arc_guest` / `::narrate(..)`) is listed at the
+/// `narrate` token's line, the path's last segment (round-1 triage #10).
+#[test]
+fn counted_sites_place_a_split_path_at_its_narrate_token() {
+    let src = format!("{IMPORT}pub fn run() {{\n    arc_guest\n        ::narrate(\"x\");\n}}\n");
+    assert_eq!(site_lines(&src), vec![4]);
+    let src = format!("{IMPORT}pub fn run() {{\n    arc_guest::\n\n narrate(\"x\");\n}}\n");
+    assert_eq!(site_lines(&src), vec![5]);
+}

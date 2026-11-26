@@ -2329,6 +2329,10 @@ async fn inspect_shows_what_load_accepts_without_reading_components() {
             assert_eq!(json!(s.outputs), j["outputs"]);
             assert_eq!(s.component, j["component"]);
             assert_eq!(s.digest, j["digest"]);
+            // The sites the shared narration check counted (kept, not re-parsed; #12).
+            let sites = narration::counted_sites(&s.source, &f.config);
+            assert_eq!(s.narration_sites, sites.unwrap().unwrap());
+            assert_ne!(s.narration_sites, Vec::<usize>::new());
         }
         let names: Vec<String> = shown
             .functions

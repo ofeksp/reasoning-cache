@@ -30,7 +30,7 @@ use proc_macro2::TokenStream;
 use syn::visit::{self, Visit};
 use syn::{Expr, ExprCall, Ident, Item, ItemFn, Lit, UseTree};
 
-use crate::BuilderConfig;
+use crate::{BuilderConfig, ConfigError};
 
 /// A fault of the host, not of B's source: the check could not run.
 #[derive(Debug, thiserror::Error)]
@@ -41,6 +41,11 @@ pub enum NarrationError {
     /// The parsing thread panicked (a host bug).
     #[error("the narration check failed internally (a host bug)")]
     Internal,
+    /// The configuration cannot run the check: `branches_per_narration` is 0 (the rule
+    /// divides by it). [`BuilderConfig::validate`] refuses it too; this guards callers that
+    /// skip `validate`.
+    #[error("the narration check cannot run: {0}")]
+    Config(#[from] ConfigError),
 }
 
 /// What is wrong with the narration of `source`, one function's Rust file as B wrote it
@@ -62,11 +67,16 @@ pub fn check(source: &str, config: &BuilderConfig) -> Result<Vec<String>, Narrat
 /// **Blocks** as [`check`] does.
 ///
 /// # Errors
-/// [`NarrationError`] when the check could not run.
+/// [`NarrationError`] when the check could not run, [`NarrationError::Config`] (before any
+/// parse) when `config.branches_per_narration` is 0.
 pub fn counted_sites(
     source: &str,
     config: &BuilderConfig,
 ) -> Result<Result<Vec<usize>, Vec<String>>, NarrationError> {
+    if config.branches_per_narration == 0 {
+        let field = "branches_per_narration";
+        return Err(NarrationError::Config(ConfigError::Zero { field }));
+    }
     let cap = config.max_narration_source_bytes;
     if source.len() > cap {
         let len = source.len();

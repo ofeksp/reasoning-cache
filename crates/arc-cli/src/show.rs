@@ -9,11 +9,9 @@
 //! rule ([`escape_untrusted`]) and never cut; a source is split on `\n` only and each line is
 //! printed under a fixed prefix, so no stored byte can start an output line.
 
-use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 
-use arc_build::narration::counted_sites;
 use arc_build::store::{StoredCache, StoredEntry, StoredFunction};
 use arc_build::{BuilderConfig, CacheStore, Contract, Provenance, StoreKey};
 use arc_host::SourceGate;
@@ -110,26 +108,8 @@ pub(crate) fn run_with_key(
     let cache = CacheStore::new(dir, key)
         .inspect(&SourceGate::default(), &config)
         .map_err(|e| escape_untrusted(&e.to_string()))?;
-    // Once per distinct source: aliases share a source (D41 c), as `inspect` checks it once.
-    let mut by_source: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    let mut sites = Vec::with_capacity(cache.functions.len());
-    for f in &cache.functions {
-        if let Some(lines) = by_source.get(f.source.as_str()) {
-            sites.push(lines.clone());
-            continue;
-        }
-        let lines = counted_sites(&f.source, &config)
-            .map_err(|e| escape_untrusted(&e.to_string()))?
-            .map_err(|problems| {
-                // Not reached: `inspect` ran the same check on every source.
-                let what = escape_untrusted(&f.description);
-                let why = escape_untrusted(&problems.join("; "));
-                format!("\"{what}\": the narration check failed: {why}")
-            })?;
-        by_source.insert(&f.source, lines.clone());
-        sites.push(lines);
-    }
-    write_output(out, |out| print_cache(out, dir, &cache, &sites))
+    // The narration sites come with the cache: `inspect`'s own check counted them.
+    write_output(out, |out| print_cache(out, dir, &cache))
 }
 
 /// Runs `write` and flushes. A closed stdout (`BrokenPipe`, `arc show … | head`) is ignored,
@@ -153,14 +133,13 @@ fn print_cache(
     out: &mut (impl Write + ?Sized),
     dir: &Path,
     cache: &StoredCache,
-    sites: &[Vec<usize>],
 ) -> std::io::Result<()> {
     let dir = escape_untrusted(&dir.display().to_string());
     writeln!(out, "cache store: {dir}")?;
     writeln!(out, "functions: {}", cache.functions.len())?;
     writeln!(out, "entry points: {}", cache.entry_points.len())?;
-    for (k, (f, lines)) in cache.functions.iter().zip(sites).enumerate() {
-        print_function(out, k + 1, f, lines)?;
+    for (k, f) in cache.functions.iter().enumerate() {
+        print_function(out, k + 1, f)?;
     }
     for (k, e) in cache.entry_points.iter().enumerate() {
         print_entry(out, k + 1, e)?;
@@ -173,7 +152,6 @@ fn print_function(
     out: &mut (impl Write + ?Sized),
     k: usize,
     f: &StoredFunction,
-    sites: &[usize],
 ) -> std::io::Result<()> {
     let e = escape_untrusted;
     writeln!(out, "function {k}:")?;
@@ -194,7 +172,8 @@ fn print_function(
     for (i, line) in lines.iter().enumerate() {
         writeln!(out, "    {} | {}", i + 1, e(line))?;
     }
-    let mut site_lines = sites.to_vec();
+    // Ascending, so `dedup` lists a line holding two sites once.
+    let mut site_lines = f.narration_sites.clone();
     site_lines.dedup();
     writeln!(out, "  narration sites: {}", site_lines.len())?;
     for n in site_lines {

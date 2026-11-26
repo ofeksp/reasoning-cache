@@ -4,6 +4,8 @@
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -17,6 +19,22 @@ fn private_tempdir() -> tempfile::TempDir {
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()
         .unwrap()
+}
+
+/// Writes `bytes` to a new file at `path` with mode `0600` (as `CacheStore::save` writes the
+/// manifest; not umask-dependent).
+fn write_private(path: &Path, bytes: &[u8]) {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+    file.write_all(bytes).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 /// A private `HOME` for `arc`.
@@ -63,13 +81,19 @@ impl Sandbox {
             "entry_points": []
         });
         let body = serde_json::to_vec(&manifest).unwrap();
-        std::fs::write(dir.join(MANIFEST_FILE), self.key().sign_for_tests(&body)).unwrap();
+        write_private(&dir.join(MANIFEST_FILE), &self.key().sign_for_tests(&body));
         dir
     }
 
     fn arc(&self, args: &[&str]) -> Output {
+        self.arc_with(args, &[])
+    }
+
+    /// `arc args` with the extra environment variables `vars`.
+    fn arc_with(&self, args: &[&str], vars: &[(OsString, OsString)]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_arc"))
             .env_clear()
+            .envs(vars.iter().map(|(k, v)| (k, v)))
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", self.home.path())
             .env("XDG_STATE_HOME", self.home.path().join("state"))
@@ -124,7 +148,7 @@ fn a_refused_store_exits_1_with_one_line() {
     let store = s.store();
     let other = private_tempdir();
     let key = StoreKey::at(&other.path().join("k/store.key")).unwrap();
-    std::fs::write(store.join(MANIFEST_FILE), key.sign_for_tests(b"{}")).unwrap();
+    write_private(&store.join(MANIFEST_FILE), &key.sign_for_tests(b"{}"));
     let out = s.arc(&["show", "--store", path(&store)]);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(text(&out.stdout), "");
@@ -155,4 +179,29 @@ fn usage_errors_exit_2_and_help_exits_0() {
     assert!(text(&out.stdout).starts_with("arc show: print a saved reasoning cache"));
     let out = s.arc(&["--help"]);
     assert!(text(&out.stdout).contains("arc show --store DIR"));
+}
+
+/// A2: `arc show --store` runs `Env::check` first, as `arc build` does: an `ARC_*` variable
+/// that is not UTF-8 exits 1 with one line naming it (never its value) and nothing on stdout,
+/// although the store itself would show (round-1 triage #8). `--help` does not check it.
+#[test]
+fn show_refuses_a_non_utf8_arc_variable_before_reading_the_store() {
+    let s = Sandbox::new();
+    let store = s.store();
+    let bad = [(
+        OsString::from("ARC_SHOW_PROBE"),
+        OsString::from_vec(b"v\xff-secret".to_vec()),
+    )];
+    let out = s.arc_with(&["show", "--store", path(&store)], &bad);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(text(&out.stdout), "");
+    assert_eq!(
+        text(&out.stderr),
+        "arc show: environment variable(s) not valid UTF-8: ARC_SHOW_PROBE (fix or unset them)\n"
+    );
+    let out = s.arc_with(&["show", "--help"], &bad);
+    assert_eq!(out.status.code(), Some(0));
+    // Control: the same store shows without the variable.
+    let out = s.arc(&["show", "--store", path(&store)]);
+    assert_eq!(out.status.code(), Some(0));
 }

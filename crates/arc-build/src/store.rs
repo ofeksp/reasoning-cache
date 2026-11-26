@@ -796,7 +796,7 @@ impl CacheStore {
         // Every listed file is verified before the first one is compiled; peak memory is the
         // sum of the distinct listed components (D45 h).
         let mut verified = Vec::new();
-        for (name, digest) in &components {
+        for (name, CheckedComponent { digest, .. }) in &components {
             let bytes = read_file(&dir, name, max)?;
             if Sha256::digest(&bytes).as_slice() != digest.0 {
                 return Err(StoreError::DigestMismatch(name.clone()));
@@ -881,17 +881,25 @@ impl CacheStore {
         config: &BuilderConfig,
     ) -> Result<StoredCache, StoreError> {
         let (_dir, manifest) = self.read_manifest()?;
-        check_contents(&manifest, gate, config)?;
+        let components = check_contents(&manifest, gate, config)?;
         let functions = (manifest.functions.into_iter())
-            .map(|f| StoredFunction {
-                description: f.description,
-                source: f.source,
-                inputs: f.inputs,
-                outputs: f.outputs,
-                component: f.component,
-                digest: f.digest,
+            .map(|f| {
+                // Every function's component was checked (aliases share one, D41 c); a miss
+                // is `load`'s `module_of` error, never an empty listing.
+                let Some(checked) = components.get(&f.component) else {
+                    return Err(StoreError::DigestMismatch(f.component));
+                };
+                Ok(StoredFunction {
+                    narration_sites: checked.sites.clone(),
+                    description: f.description,
+                    source: f.source,
+                    inputs: f.inputs,
+                    outputs: f.outputs,
+                    component: f.component,
+                    digest: f.digest,
+                })
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
         let entry_points = (manifest.entry_points.into_iter())
             .map(|e| StoredEntry {
                 template: e.template,
@@ -971,6 +979,11 @@ pub struct StoredFunction {
     pub component: String,
     /// The component digest the manifest records (64 lower hex; the file was not read).
     pub digest: String,
+    /// The narration call sites the shared narration check counted in `source` (D38 c), as
+    /// [`crate::narration::counted_sites`] gives them: each site's 1-based line, ascending,
+    /// one per site (two sites on one line repeat it). Kept from the check `inspect` ran, so
+    /// the listing is exactly what was checked and the source is parsed once.
+    pub narration_sites: Vec<usize>,
 }
 
 /// One entry point as the manifest records it (§2.2.1 registration, D67 b).
@@ -1089,12 +1102,12 @@ fn entries_json(
 
 /// The content checks of a parsed manifest, shared by [`CacheStore::load`] and
 /// [`CacheStore::inspect`]: the provenance's, then [`check_functions`], then
-/// [`check_entries`]. Returns each component's pinned digest.
+/// [`check_entries`]. Returns each component's pinned digest and narration sites.
 fn check_contents(
     manifest: &Manifest,
     gate: &SourceGate,
     config: &BuilderConfig,
-) -> Result<BTreeMap<String, ComponentDigest>, StoreError> {
+) -> Result<BTreeMap<String, CheckedComponent>, StoreError> {
     let problems = manifest.provenance.problems();
     if !problems.is_empty() {
         return Err(StoreError::Provenance { problems });
@@ -1107,14 +1120,14 @@ fn check_contents(
 /// Checks the functions (L3 names, L5 sources, L6 schema): unique descriptions, component
 /// names exactly `sha256(source).wasm`, well-formed digests, one digest per component, every
 /// source through the gate and the narration check (once per source). Returns each
-/// component's pinned digest.
+/// component's pinned digest and the sites the narration check counted in its source.
 fn check_functions(
     functions: &[FunctionJson],
     gate: &SourceGate,
     config: &BuilderConfig,
-) -> Result<BTreeMap<String, ComponentDigest>, StoreError> {
+) -> Result<BTreeMap<String, CheckedComponent>, StoreError> {
     let mut descriptions = BTreeSet::new();
-    let mut components = BTreeMap::new();
+    let mut components: BTreeMap<String, CheckedComponent> = BTreeMap::new();
     for f in functions {
         let description = clip(&f.description);
         if !descriptions.insert(&f.description) {
@@ -1128,7 +1141,7 @@ fn check_functions(
             return Err(StoreError::BadDigest { description });
         };
         match components.get(&f.component) {
-            Some(pinned) if *pinned != digest => {
+            Some(pinned) if pinned.digest != digest => {
                 return Err(StoreError::ConflictingDigest(f.component.clone()));
             }
             Some(_) => continue,
@@ -1140,16 +1153,26 @@ fn check_functions(
                 errors,
             });
         }
-        let problems = narration::check(&f.source, config)?;
-        if !problems.is_empty() {
-            return Err(StoreError::NarrationFailed {
-                description,
-                problems,
-            });
-        }
-        components.insert(f.component.clone(), digest);
+        // `narration::check` is `counted_sites` with the sites dropped: same rule, same text.
+        let sites = match narration::counted_sites(&f.source, config)? {
+            Ok(sites) => sites,
+            Err(problems) => {
+                return Err(StoreError::NarrationFailed {
+                    description,
+                    problems,
+                });
+            }
+        };
+        components.insert(f.component.clone(), CheckedComponent { digest, sites });
     }
     Ok(components)
+}
+
+/// One distinct component as [`check_functions`] checked it: the digest the manifest pins
+/// and the narration sites counted in its source (`narration::counted_sites`).
+struct CheckedComponent {
+    digest: ComponentDigest,
+    sites: Vec<usize>,
 }
 
 /// Checks the entries (L6, D44 b): unique keys (a template equal to its query is a

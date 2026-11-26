@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 
+use arc_build::narration::counted_sites;
 use arc_build::store::MANIFEST_FILE;
 use arc_build::{Condition, Contracts, Kind, ParameterSpec, Relation, Shape};
 use arc_host::function_build::component_file_name;
@@ -108,6 +109,8 @@ fn manifest() -> Value {
         ]
     });
     // A second entry point (other keys, one tuple), so the entry order is pinned (Codex r1 6).
+    // Its keys sort before the first's, so the entries are registered in reverse lexical
+    // order and a sort by key would change the listing (round-1 triage #7).
     let mut second = m["entry_points"][0].clone();
     second["template"] = json!(TEMPLATE_2);
     second["query"] = json!(QUERY_2);
@@ -116,8 +119,8 @@ fn manifest() -> Value {
     m
 }
 
-const TEMPLATE_2: &str = "Maya picks {{1}} pears and {{2}} times as many plums. How many fruits?";
-const QUERY_2: &str = "Maya picks 10 pears and 2 times as many plums. How many fruits?";
+const TEMPLATE_2: &str = "Lena picks {{1}} pears and {{2}} times as many plums. How many fruits?";
+const QUERY_2: &str = "Lena picks 10 pears and 2 times as many plums. How many fruits?";
 
 /// A private store directory with a key in its own private directory.
 struct Store {
@@ -149,8 +152,20 @@ impl Store {
         self.write_raw(&self.key.sign_for_tests(&body));
     }
 
+    /// Writes the manifest file `0600`, as `CacheStore::save` does (not umask-dependent).
     fn write_raw(&self, bytes: &[u8]) {
-        std::fs::write(self.dir.join(MANIFEST_FILE), bytes).unwrap();
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let path = self.dir.join(MANIFEST_FILE);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        file.write_all(bytes).unwrap();
+        // `mode` applies only on creation: pin it on an existing file too.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
     /// `arc show` on `dir` with the store's key: the result and stdout.
@@ -340,9 +355,10 @@ fn a3_every_field_is_escaped_and_never_cut() {
         outputs: vec![NASTY.to_owned()],
         component: "c.wasm".to_owned(),
         digest: NASTY.to_owned(),
+        narration_sites: vec![2],
     };
     let mut out = Vec::new();
-    print_function(&mut out, 1, &f, &[2]).unwrap();
+    print_function(&mut out, 1, &f).unwrap();
     let out = String::from_utf8(out).unwrap();
     let nasty_line = "a\nb\u{85}c\u{202e}d\u{200b}e\\f\u{7f}g";
     let first = escape_untrusted(nasty_line.split('\n').next().unwrap());
@@ -562,6 +578,17 @@ fn a2_a_source_at_the_cap_prints_in_full_and_one_over_is_refused() {
         e.ends_with("the source gate rejected it (1 problems)"),
         "{e}"
     );
+    // That one problem is the size (round-1 triage #11), not some other gate rule.
+    let refused = CacheStore::new(&s.dir, s.key.clone())
+        .inspect(&SourceGate::default(), &BuilderConfig::default())
+        .unwrap_err();
+    let arc_build::StoreError::SourceRejected { errors, .. } = refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].construct, "source size");
+    let size = format!("the file is {} bytes; the limit is {cap}", over.len());
+    assert!(errors[0].reason.starts_with(&size), "{}", errors[0].reason);
 }
 
 /// A4: a closed stdout is ignored (no error, exit 0).
@@ -627,4 +654,67 @@ fn a6_the_help_names_every_label() {
         assert!(SHOW_HELP.contains(&generic), "{generic:?} not in the help");
     }
     assert!(SHOW_HELP.contains("per-function tests are not stored"));
+}
+
+/// The listing's lines from `function {k}:` up to the next column-0 line (exclusive).
+fn function_block(out: &str, k: usize) -> String {
+    let start = out.find(&format!("function {k}:\n")).unwrap();
+    let rest = &out[start..];
+    let end = rest
+        .match_indices('\n')
+        .map(|(i, _)| i + 1)
+        .find(|&i| i == rest.len() || !rest[i..].starts_with(' '))
+        .unwrap();
+    rest[..end].to_owned()
+}
+
+/// Two sites on one line list that line once (round-1 triage #9), and a site whose path is
+/// split over lines is listed at its `narrate` line (#10).
+#[test]
+fn a1_site_lines_are_deduplicated_and_a_split_path_is_at_its_narrate_line() {
+    let src = "use arc_guest::narrate;
+
+pub fn run() -> Result<(), String> {
+    narrate(\"a\")?; narrate(\"b\")?;
+    arc_guest
+        ::narrate(\"c\")?;
+    Ok(())
+}
+";
+    let config = BuilderConfig::default();
+    assert_eq!(counted_sites(src, &config).unwrap().unwrap(), vec![4, 4, 6]);
+    let s = Store::new();
+    let mut m = manifest();
+    m["functions"][1]["source"] = json!(src);
+    m["functions"][1]["component"] = json!(component_file_name(src));
+    s.write(&m);
+    let block = function_block(&s.shown(), 2);
+    let sites = block.split_once("  narration sites: ").unwrap().1;
+    assert_eq!(
+        sites,
+        "2\n    line 4 |     narrate(\"a\")?; narrate(\"b\")?;\n    \
+         line 6 |         ::narrate(\"c\")?;\n"
+    );
+}
+
+/// Two functions sharing one source (D41 c aliases, one component) are both listed in full,
+/// each with the shared source's sites (round-1 triage #11).
+#[test]
+fn a1_functions_sharing_a_source_list_the_same_sites() {
+    let s = Store::new();
+    let mut m = manifest();
+    let mut alias = m["functions"][1].clone();
+    alias["description"] = json!("an alias of the helper");
+    m["functions"].as_array_mut().unwrap().push(alias);
+    s.write(&m);
+    let out = s.shown();
+    assert!(out.contains("\nfunctions: 3\n"), "{out}");
+    let helper = function_block(&out, 2);
+    let alias = function_block(&out, 3);
+    assert!(alias.starts_with("function 3:\n  description: an alias of the helper\n"));
+    let body = |b: &str| b.split_once("  input 1: ").unwrap().1.to_owned();
+    assert_eq!(body(&alias), body(&helper));
+    assert!(alias.ends_with(
+        "  narration sites: 1\n    line 9 |     narrate(&format!(\"Adding: {}\", text.len()))?;\n"
+    ));
 }
