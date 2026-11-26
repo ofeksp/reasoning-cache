@@ -16,7 +16,7 @@ use arc_build::{Contract, EntryRecord, Shape};
 use arc_core::{Outputs, Value};
 
 use crate::Reason;
-use crate::account::{account, text_leaf_refused};
+use crate::account::{account, fold_wide, text_leaf_refused};
 use crate::render::{render, same_words};
 
 /// Most bytes of the answer value's JSON (E3).
@@ -59,7 +59,8 @@ pub struct ValueCheck {
 }
 
 /// A refusal: the reason, D4's counts when accounting ran, and per value its results (slot
-/// order; empty for a refusal after the values were checked).
+/// order; filled by every refusal of [`check`], empty only for the answer and acceptance
+/// refusals of [`Checked::answer`] and [`Answered::accept`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fallback {
     /// Why the question goes to S.
@@ -154,6 +155,23 @@ fn value_problem(contract: &Contract, value: &Value, seed: Option<&Value>) -> Op
     (any_text(value, text_leaf_refused) || ragged).then_some(Reason::ValueType)
 }
 
+/// Most characters of a text value that fast-accepts without a witness (D5 amended in round 2).
+const MAX_WORD_CHARS: usize = 32;
+
+/// Whether `s` is a single word (D5 amended in round 2): after folding full-width forms, at
+/// most [`MAX_WORD_CHARS`] characters, all Unicode letters except an inner `-` or `'`, each
+/// between two letters (`Jean-Luc`, `O'Brien`). A text slot can absorb any clause of the
+/// question, and then the rendering equals the question by construction; a single word
+/// cannot carry a clause.
+fn single_word(s: &str) -> bool {
+    let chars: Vec<char> = s.chars().take(MAX_WORD_CHARS + 1).map(fold_wide).collect();
+    let letter = |i: usize| chars.get(i).is_some_and(|c| c.is_alphabetic());
+    let inner = |i: usize| i > 0 && letter(i - 1) && letter(i + 1);
+    (1..=MAX_WORD_CHARS).contains(&chars.len())
+        && (chars.iter().enumerate())
+            .all(|(i, &c)| c.is_alphabetic() || (matches!(c, '-' | '\'') && inner(i)))
+}
+
 /// The checks after IS2 (D67 c), in order, each failure a [`Fallback`]: `outputs` (T's payload,
 /// keyed by parameter description) value by value through arc-build's contract check, D4's
 /// text rule and D5's table rule, then the entry's conditions (D3: `value-type`, `value-range`,
@@ -161,7 +179,8 @@ fn value_problem(contract: &Contract, value: &Value, seed: Option<&Value>) -> Op
 /// `other_conditions` serves only witnessed tuples (`unchecked-condition`); the render cap
 /// `max_query_bytes` (D5, `render-too-large`); value accounting (D4: `value-not-in-question`
 /// first, then `unexplained-number`). The fast accept is taken only when every slot is a
-/// scalar. T is never re-asked.
+/// scalar and every text value is a single word or witnessed at its slot (D5). T is never
+/// re-asked.
 pub fn check(
     entry: &Arc<EntryRecord>,
     question: &str,
@@ -220,7 +239,11 @@ pub fn check(
         .parameters
         .iter()
         .all(|c| c.shape == Shape::Scalar);
-    let fast_accept = scalars && same_words(&rendering.text, question);
+    let texts_plain = values.iter().enumerate().all(|(k, v)| match v {
+        Value::String(s) => single_word(s) || entry.tested.iter().any(|t| t.get(k) == Some(v)),
+        _ => true,
+    });
+    let fast_accept = scalars && texts_plain && same_words(&rendering.text, question);
     let rendered = rendering.text;
     Ok(Checked {
         entry: Arc::clone(entry),
@@ -253,7 +276,8 @@ impl Checked {
         &self.rendered
     }
 
-    /// Whether every slot is a scalar and the rendering equals the question up to whitespace
+    /// Whether every slot is a scalar, every text value is a single word or equal to that
+    /// slot's value in a tested tuple, and the rendering equals the question up to whitespace
     /// (D5): no equivalence call.
     pub fn fast_accept(&self) -> bool {
         self.fast_accept

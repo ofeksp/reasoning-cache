@@ -123,7 +123,8 @@ pub fn check(contracts: &Contracts, values: &[&Value]) -> Vec<Violation> {
 /// [`check`] on T's payload `outputs` (keyed by description), read in slot order by
 /// `descriptions` (a missing one is checked as `null`). When the values fit, every `integer`
 /// leaf is rewritten as a JSON integer ([`canonicalize`]), so the root is dispatched on `3`, not
-/// `3.0`. Stage 2 and serve call this one function.
+/// `3.0`. Stage 2 calls it; serve checks slot by slot with [`check_value`] (to report each
+/// value, D67 c), then [`check`] and [`canonicalize`].
 #[must_use]
 pub fn check_outputs(
     contracts: &Contracts,
