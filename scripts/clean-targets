@@ -18,6 +18,9 @@
 #     bisect in progress, not locked with `git worktree lock`; whatever its branch, PR or none),
 #     whose branch is gone (it tracks the branch of its own name on origin, which the pruned fetch
 #     no longer has), or that is idle (no commit and no file in the worktree written for N days);
+#     accepted cost of "finished": a worktree just created at origin/main whose target/ has been
+#     quiet for CLEAN_RECENT_MIN minutes matches too, and its target/ (a cache) may go before work
+#     starts;
 #   - review copies ($TMPDIR/review-<agent>-<pr> made by scripts/review-copy: a .review-head file,
 #     no .git, not a registered worktree) whose PR is merged or closed or that are idle for N days;
 #   - leftovers of dead scripts/gate-pr runs ($TMPDIR/gate-pr-<pr>.*, marked by gate-pr's .alive

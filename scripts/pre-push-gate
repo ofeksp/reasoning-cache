@@ -29,7 +29,7 @@
 # test` runs, once for all such refs, queued for a gate slot like any other run, and the push goes
 # through only if the working tree is still that tree when it passed (else refused: the gate may
 # have tested another tree); else the push is refused, naming every such ref: push it from a
-# worktree where it is checked out.
+# worktree where it is checked out. That `gate test` has no time limit unless GATE_SLOT_WAIT is set.
 #
 # merge-pr --update's own push (slice tooling/03, D6; owner decision O1 (d)): `gate fast` instead
 # of all of the above, says so with the SHA, and writes no stamp, because merge-pr runs `gate full`

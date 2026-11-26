@@ -44,6 +44,23 @@
 #
 # `linux` takes no slot either (it runs alone in the Linux VM, under gate-linux's lock).
 #
+# Slot details: the lock files are ${XDG_CACHE_HOME:-~/.cache}/reasoning-cache/gate-slots/slot-<i>
+# (a relative XDG_CACHE_HOME is ignored, as the XDG spec says); each holds the record
+# (`pid=… level=… start=… worktree=…`) of the last gate that took it. A `kill -9`'d gate leaves
+# its record behind, so a record is current only while that pid is alive; a waiter's listing does
+# that check and shows a held slot with no live recorded holder as "starting". A slot is freed as
+# soon as its gate dies, even by `kill -9`; processes the gate left behind don't keep it, and the
+# dead gate's remaining phases don't start. A gate inside a gate that holds a slot (same physical
+# slot dir, GATE_SLOT_OWNER alive) takes no second slot. GATE_SLOT_WAIT=0 fails at once; unset
+# waits without limit; the wait never overshoots it. Waiters are not served in order.
+# GATE_SLOTS is read per gate, so every gate on the machine should use the same value.
+# Disk floor: checked once the slot is held and before any cargo call (with the slot's
+# descriptor closed, so a hung `df` of a killed gate does not keep the slot), on the filesystem
+# of CARGO_TARGET_DIR, else CARGO_BUILD_TARGET_DIR, else `target` (or its nearest existing
+# parent). If `df` fails it warns and builds.
+# Malformed GATE_SLOTS (1..64), GATE_SLOT_WAIT, GATE_MIN_FREE_GB or GATE_LINUX_MIN_FREE_GB (the
+# last two: up to 9 digits) exit 64; an empty value counts as unset.
+#
 # Usage: scripts/gate [fast|test|full|live [lite]|docs|linux]   (default: test)
 set -euo pipefail
 

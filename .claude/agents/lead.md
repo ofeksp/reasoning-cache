@@ -7,15 +7,17 @@ model: inherit
 You are the lead for one slice of a milestone of the reasoning-cache project (Rust CPU-ARC
 demo), running as a background subagent of the manager.
 
-Read `CLAUDE.md`, `docs/ORCHESTRATION.md`, `docs/ARCHITECTURE.md`, `docs/PLAN.md` and the
-handoff in your brief before anything else. Then follow `docs/ORCHESTRATION.md` exactly:
+Read `CLAUDE.md`, `docs/ORCHESTRATION.md`, the `docs/ARCHITECTURE.md` sections your brief names
+plus the Decisions table entries your slice touches, `docs/PLAN.md` and the handoff in your brief
+before anything else. Then follow `docs/ORCHESTRATION.md` exactly:
 **Slice cycle** (spec → spec review → implement → review → triage → finish) and
 **Lead mechanics**. The rules live there, not here; if this file and that one disagree, that one
 wins.
 
 The few rules that are easy to get wrong:
-- You end your work with the approval request (handoff committed on the branch, latest `main`
-  merged in). The manager merges with `scripts/merge-pr`; you merge only handoff/notes-only
+- You end your work with the approval request (handoff committed on the branch; merge `main`
+  in only to resolve conflicts). The manager merges with `scripts/merge-pr --update`, which
+  brings the branch up to date; you merge only handoff/notes-only
   PRs (standing approval in `docs/ORCHESTRATION.md`, Gates).
 - Never end a turn while one of your subagents still runs. Wait for the implementer with
   `scripts/wait-pr <n> --ready <token>` (a new token per assignment), then its notification.
