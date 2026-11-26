@@ -7,12 +7,15 @@
 //! as one line, after
 //! - **the secret gate (F2):** every string and key is scanned for the markers
 //!   [`arc_llm::has_secret_marker`] refuses, Hugging Face `hf_` tokens, and an optional
-//!   caller scan ([`ServeLog::with_secret_scan`]); a hit in the raw part drops the raw part, a
-//!   hit elsewhere writes only the reserved keys; either way the line carries
-//!   `"secret_dropped": "raw" | "fields"`;
+//!   caller scan ([`ServeLog::with_secret_scan`]), over the concatenations of a
+//!   part's strings (so a key split across array elements is caught), in overlapping 64 KiB
+//!   windows (bounded memory; a secret up to 4 KiB long is always seen whole); a hit in the
+//!   non-raw part writes only the reserved keys, else a hit in the raw part drops the raw
+//!   part; either way the line carries `"secret_dropped": "fields" | "raw"`;
 //! - **the cut (F3):** a line over [`MAX_RECORD_BYTES`] (newline included) drops the raw part,
 //!   then shortens the longest other strings and arrays, the per-key scores
-//!   ([`SCORES_FIELD`]) last, never cutting bytes, and lists what it cut under `"cut"`.
+//!   ([`SCORES_FIELD`]) last, never cutting bytes, and lists what it cut under `"cut"`. Values
+//!   are measured with a counter that stops past one line and are never copied whole.
 //!
 //! The file (F3): `serve.jsonl` holds at most the cap (1 MiB) after every append; an append
 //! that would pass it first renames it to `serve.1.jsonl`. Writers take an exclusive `flock`
@@ -101,7 +104,7 @@ impl LogRecord {
 
     /// Sets a non-raw field, replacing one of the same name. The name must be 1 to
     /// [`MAX_NAME_BYTES`] bytes of `[a-z0-9_]` and not a reserved key or a mark (checked when
-    /// the record is appended).
+    /// the record is appended). A replaced value is dropped without recursion.
     pub fn insert(&mut self, key: impl Into<String>, value: Value) -> &mut Self {
         put(&mut self.fields, key.into(), value);
         self
@@ -116,8 +119,21 @@ impl LogRecord {
 
 fn put(fields: &mut Vec<(String, Value)>, key: String, value: Value) {
     match fields.iter_mut().find(|(k, _)| *k == key) {
-        Some(slot) => slot.1 = value,
+        Some(slot) => record::dispose(std::mem::replace(&mut slot.1, value)),
         None => fields.push((key, value)),
+    }
+}
+
+/// A record's values are dropped without recursion, so one refused for nesting too deep
+/// (which `serde_json::Value`'s own drop would recurse through) is safe to drop.
+impl Drop for LogRecord {
+    fn drop(&mut self) {
+        for (_, value) in self.fields.drain(..) {
+            record::dispose(value);
+        }
+        for (_, value) in self.raw.drain(..) {
+            record::dispose(value);
+        }
     }
 }
 

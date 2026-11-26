@@ -203,6 +203,10 @@ impl StoreKey {
     /// [`DIGEST_LABEL`] (itself HMAC-SHA256(store key, label)), as 64 lower-case hex digits.
     /// Neither the store key nor the derived key leaves this type, so the digest differs per
     /// store key and a guessed question cannot be confirmed offline (unlike a plain hash).
+    ///
+    /// The derivation uses the same primitive as a manifest's MAC (`sign`); the
+    /// two stay separate because a signed body is always a JSON document (it starts with `{`)
+    /// and [`DIGEST_LABEL`] does not, so no MAC ever written to disk is the derived key.
     pub fn question_digest(&self, question: &[u8]) -> String {
         let derived = self.mac(DIGEST_LABEL).finalize().into_bytes();
         let mut padded = hmac::digest::Key::<Hmac<Sha256>>::default();

@@ -11,6 +11,14 @@ use rustix::io::Errno;
 
 use super::{LIVE_FILE, LOCK_WAIT, LogError, LogProblem, MAX_RECORD_BYTES, ROTATED_FILE};
 
+#[cfg(test)]
+thread_local! {
+    /// A test's hook run right after this thread's append created the log's parent, before it
+    /// is opened (the swap race of `parent_replaced_after_mkdir_is_left_untouched`).
+    pub(super) static AFTER_PARENT_MKDIR: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// How long a writer sleeps between tries of a held lock.
 const LOCK_POLL: Duration = Duration::from_millis(5);
 
@@ -34,11 +42,16 @@ fn refuse(path: &Path, problem: LogProblem) -> LogError {
     }
 }
 
-/// Owner and mode: not this user's is `Foreign`, a `forbidden` write bit `Writable`, any other
-/// `forbidden` bit `Exposed`.
+/// Owner and mode as [`owner_mode_as`] for the effective user.
 fn owner_mode(uid: u32, mode: u32, forbidden: u32) -> Option<LogProblem> {
+    owner_mode_as(rustix::process::geteuid().as_raw(), uid, mode, forbidden)
+}
+
+/// Owner and mode for user `me`: not `me`'s is `Foreign`, a `forbidden` write bit `Writable`,
+/// any other `forbidden` bit `Exposed`.
+pub(super) fn owner_mode_as(me: u32, uid: u32, mode: u32, forbidden: u32) -> Option<LogProblem> {
     let bad = mode & forbidden;
-    if uid != rustix::process::geteuid().as_raw() {
+    if uid != me {
         Some(LogProblem::Foreign)
     } else if bad & 0o022 != 0 {
         Some(LogProblem::Writable)
@@ -76,8 +89,10 @@ fn open_log_dir(dir: &Path) -> Result<File, LogError> {
         parent
     };
     // Missing ancestors of the parent are made as `DirBuilder` makes them; the parent itself
-    // with an exclusive `mkdir`, so only a parent this call created is ever `chmod`ed (one
-    // made by someone else in between is checked, untouched).
+    // `0700` with an exclusive `mkdir`. It is never `chmod`ed: it is reopened by name, which
+    // may by then be another directory (swapped in by whoever can rename in the grandparent),
+    // so it is only checked on the opened handle, and one this call created must still have
+    // no group or world bits (the umask only removes bits), else it is not what was made.
     if let Some(grandparent) = parent.parent().filter(|g| !g.as_os_str().is_empty()) {
         (fs::DirBuilder::new().recursive(true).mode(0o700))
             .create(grandparent)
@@ -88,17 +103,19 @@ fn open_log_dir(dir: &Path) -> Result<File, LogError> {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
         Err(e) => return Err(io_at(parent)(e)),
     };
+    #[cfg(test)]
+    if let Some(hook) = AFTER_PARENT_MKDIR.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
     let parent_fd = match rustix::fs::open(parent, DIR_FLAGS, Mode::empty()) {
         Ok(fd) => File::from(fd),
         // macOS reports a symlink under `O_DIRECTORY | O_NOFOLLOW` as `ENOTDIR`.
         Err(Errno::LOOP | Errno::NOTDIR) => return Err(refuse(parent, dir_open_problem(parent))),
         Err(e) => return Err(errno_at(parent)(e)),
     };
-    if parent_created {
-        rustix::fs::fchmod(&parent_fd, Mode::from_raw_mode(0o700)).map_err(errno_at(parent))?;
-    }
     let meta = parent_fd.metadata().map_err(io_at(parent))?;
-    if let Some(problem) = owner_mode(meta.uid(), meta.mode(), 0o022) {
+    let forbidden = if parent_created { 0o077 } else { 0o022 };
+    if let Some(problem) = owner_mode(meta.uid(), meta.mode(), forbidden) {
         return Err(refuse(parent, problem));
     }
     let created = match rustix::fs::mkdirat(&parent_fd, name, Mode::from_raw_mode(0o700)) {
@@ -194,15 +211,24 @@ fn classify(dir: &File, name: &str, path: &Path, e: Errno) -> LogError {
     }
 }
 
-/// Checks the rotated file, if it exists, before a rotation replaces it: the live file's
-/// checks, without opening it.
-fn check_rotated(dir: &File, dir_path: &Path) -> Result<(), LogError> {
+/// Checks the rotated file, if it exists, without opening it: a regular file over `cap` is
+/// refused before every append (the log never makes one, and keeping it would pass the
+/// two-cap bound); with `replacing` (before a rotation replaces it), the live file's checks
+/// too.
+fn check_rotated(dir: &File, dir_path: &Path, cap: u64, replacing: bool) -> Result<(), LogError> {
     let path = dir_path.join(ROTATED_FILE);
     let st = match rustix::fs::statat(dir, ROTATED_FILE, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(st) => st,
         Err(Errno::NOENT) => return Ok(()),
         Err(e) => return Err(errno_at(&path)(e)),
     };
+    let regular = FileType::from_raw_mode(st.st_mode) == FileType::RegularFile;
+    if regular && u64::try_from(st.st_size).map_or(true, |size| size > cap) {
+        return Err(refuse(&path, LogProblem::Oversized));
+    }
+    if !replacing {
+        return Ok(());
+    }
     let problem = match FileType::from_raw_mode(st.st_mode) {
         FileType::Symlink => Some(LogProblem::Symlink),
         FileType::RegularFile => owner_mode(st.st_uid, raw_mode(st.st_mode), 0o077)
@@ -259,11 +285,12 @@ pub(super) fn append_line(dir: &Path, cap: u64, line: &[u8]) -> Result<bool, Log
     lock(&dir_fd, &dir)?;
     let path = dir.join(LIVE_FILE);
     let mut file = open_file(&dir_fd, &dir, LIVE_FILE)?;
+    check_rotated(&dir_fd, &dir, cap, false)?;
     let mut len = drop_torn_tail(&file, &path, cap)?;
     let line_len = line.len() as u64;
     let rotate = len > 0 && len.saturating_add(line_len) > cap;
     if rotate {
-        check_rotated(&dir_fd, &dir)?;
+        check_rotated(&dir_fd, &dir, cap, true)?;
         rustix::fs::renameat(&dir_fd, LIVE_FILE, &dir_fd, ROTATED_FILE).map_err(errno_at(&path))?;
         file = open_file(&dir_fd, &dir, LIVE_FILE)?;
         len = 0;

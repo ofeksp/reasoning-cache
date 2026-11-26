@@ -840,13 +840,34 @@ fn store_path_case_variant_on_macos() {
     assert!(refused_overlap(&upper.join("cache"), &dir));
 }
 
-/// On Linux, a case variant is a different directory.
-#[cfg(target_os = "linux")]
+/// Missing tails are compared with Unicode case folded on every platform (a case-folded
+/// Linux directory, APFS folding `ſ` as `s`), so a case variant is refused everywhere:
+/// stricter, never looser (08f1 review C5).
 #[test]
-fn store_path_case_variant_on_linux() {
-    let (_tmp, dir) = setup();
+fn store_path_case_variant_is_refused_everywhere() {
+    let (tmp, dir) = setup();
+    // Neither path exists yet: only the textual comparison applies.
+    let base = tmp.path().join("state");
+    assert!(refused_overlap(
+        &base.join("SERVE-LOG").join("cache"),
+        &base.join("serve-log")
+    ));
+    assert!(refused_overlap(
+        &base.join("\u{17f}erve-log"),
+        &base.join("serve-log")
+    ));
+    assert!(refused_overlap(
+        &base.join("serve-log"),
+        &base.join("\u{17f}erve-log")
+    ));
+    // The log exists; the store is a missing case variant beside it.
     fs::create_dir(&dir).unwrap();
-    check_store_path(&dir.parent().unwrap().join("SERVE-LOG"), &dir).unwrap();
+    assert!(refused_overlap(
+        &dir.parent().unwrap().join("SERVE-LOG"),
+        &dir
+    ));
+    // A different name is still accepted.
+    check_store_path(&base.join("serve-logs"), &base.join("serve-log")).unwrap();
 }
 
 // Codex r1 regressions.
@@ -937,8 +958,18 @@ fn deep_record_returns_error_without_aborting() {
     let mut r = record("fallback");
     r.insert_raw("values", deep);
     assert!(matches!(log.append(&r), Err(LogError::InvalidRecord(_))));
-    // `Value`'s own drop recurses; leak it so only the writer is under test.
-    std::mem::forget(r);
+    // The refused record is dropped as a caller drops it (its values iteratively, C7), and
+    // a deep value replaced by `insert` too.
+    drop(r);
+    let mut deep = json!(1);
+    for _ in 0..200_000 {
+        deep = Value::Array(vec![deep]);
+    }
+    let mut r = record("fallback");
+    r.insert("values", deep);
+    r.insert("values", json!(1));
+    log.append(&r).unwrap();
+    drop(r);
     let mut ok = json!(1);
     for _ in 0..31 {
         ok = Value::Array(vec![ok]);
@@ -990,4 +1021,537 @@ fn socket_or_directory_live_file_is_not_regular() {
         unsafe_problem(&e),
         Some((log.live_path(), LogProblem::NotRegular))
     );
+}
+
+// Review round 1 (08f1 r2).
+
+/// The last line of `path`, newline included.
+fn last_line(path: &Path) -> String {
+    let text = fs::read_to_string(path).unwrap();
+    text.split_inclusive('\n').next_back().unwrap().to_owned()
+}
+
+/// A credential split across strings (array elements, object values, a value and the next
+/// key) is still caught: each part is also scanned as the concatenation of its strings (C1).
+#[test]
+fn split_credential_in_raw_array_is_dropped() {
+    let (_tmp, dir) = setup();
+    let key = ["live", "redacted", "marker"].join("-");
+    let whole = key.clone();
+    let log = ServeLog::in_dir(&dir).with_secret_scan(move |s: &str| s.contains(&whole));
+    let (a, b) = key.split_at(7);
+    let raws = [
+        json!(["sk-an", "t-api03-AAAA"]),
+        json!({"one": "x-api", "two": "-key"}),
+        json!([a, b]),
+        json!([{"k": "hf_aaaaaaaaaa"}, "bbbbbbbbbbbbbbbbbbbb"]),
+    ];
+    for raw in raws {
+        let mut r = record("fallback");
+        r.insert("n", json!(1));
+        r.insert_raw("values", raw.clone());
+        assert_eq!(
+            log.append(&r).unwrap().secret_dropped,
+            Some(SecretDropped::Raw),
+            "{raw}"
+        );
+        let last = lines(&log.live_path()).pop().unwrap();
+        assert!(last.get("raw").is_none());
+        assert_eq!(last["secret_dropped"], json!("raw"));
+        assert_eq!(last["n"], json!(1));
+    }
+    // Split across two non-raw fields: only the reserved keys are written.
+    let mut r = record("fallback");
+    r.insert("first", json!("sk-a"));
+    r.insert("second", json!("nt-x"));
+    assert_eq!(
+        log.append(&r).unwrap().secret_dropped,
+        Some(SecretDropped::Fields)
+    );
+    // Splits and markers across a scan window's boundary are still seen.
+    let mut r = record("fallback");
+    r.insert_raw("values", json!(["q".repeat(200_000), "sk-", "ant-"]));
+    assert_eq!(
+        log.append(&r).unwrap().secret_dropped,
+        Some(SecretDropped::Raw)
+    );
+    for at in [65_530, 65_533, 65_536, 61_440, 200_000] {
+        let mut r = record("fallback");
+        let question = format!("{}sk-ant-{}", "q".repeat(at), "q".repeat(9));
+        r.insert_raw("question", json!(question));
+        assert_eq!(
+            log.append(&r).unwrap().secret_dropped,
+            Some(SecretDropped::Raw),
+            "{at}"
+        );
+    }
+    let text = fs::read_to_string(log.live_path()).unwrap();
+    assert!(!text.contains("sk-") && !text.contains(&key), "{text}");
+}
+
+/// Secrets in both parts: the fields are dropped (the stronger drop), and no secret reaches
+/// the file (T1).
+#[test]
+fn secret_in_both_parts_drops_fields() {
+    let (_tmp, dir) = setup();
+    let log = ServeLog::in_dir(&dir);
+    let mut r = LogRecord::at(1, "fallback", None);
+    r.insert("template", json!("sk-ant-in-cache-text"));
+    r.insert_raw("question", json!("x-api-key: 1"));
+    assert_eq!(
+        log.append(&r).unwrap().secret_dropped,
+        Some(SecretDropped::Fields)
+    );
+    let text = fs::read_to_string(log.live_path())
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(
+        !text.contains("sk-ant-") && !text.contains("x-api-key"),
+        "{text}"
+    );
+}
+
+/// A secret in a nested object key is caught, in either part.
+#[test]
+fn secret_in_nested_field_key_drops_fields() {
+    let (_tmp, dir) = setup();
+    let log = ServeLog::in_dir(&dir);
+    let mut r = LogRecord::at(1, "fallback", None);
+    r.insert("values", json!([{"ok": {"x-API-key": 1}}]));
+    assert_eq!(
+        log.append(&r).unwrap().secret_dropped,
+        Some(SecretDropped::Fields)
+    );
+    let mut r = LogRecord::at(1, "fallback", None);
+    r.insert("n", json!(1));
+    r.insert_raw("values", json!({"k": [{"sk-ant-x": null}]}));
+    assert_eq!(
+        log.append(&r).unwrap().secret_dropped,
+        Some(SecretDropped::Raw)
+    );
+}
+
+/// The `hf_` boundary: 19 alphanumerics after `hf_` are kept, 20 are a token, any case; a
+/// field name shaped like a token is caught too (T4).
+#[test]
+fn hf_token_boundary() {
+    let (_tmp, dir) = setup();
+    let log = ServeLog::in_dir(&dir);
+    let gate = |s: String| {
+        let mut r = LogRecord::at(1, "fallback", None);
+        r.insert_raw("question", json!(s));
+        log.append(&r).unwrap().secret_dropped
+    };
+    assert_eq!(gate(format!("x hf_{}", "a".repeat(19))), None);
+    assert_eq!(gate(format!("x hf_{}-", "a".repeat(19))), None);
+    assert_eq!(
+        gate(format!("x hf_{}", "a".repeat(20))),
+        Some(SecretDropped::Raw)
+    );
+    assert_eq!(
+        gate(format!("HF_{}", "Z9".repeat(10))),
+        Some(SecretDropped::Raw)
+    );
+    assert_eq!(
+        gate(format!("hf_hf_{}", "b".repeat(20))),
+        Some(SecretDropped::Raw)
+    );
+    let mut r = LogRecord::at(1, "fallback", None);
+    r.insert(format!("hf_{}", "a".repeat(24)), json!(1));
+    assert_eq!(
+        log.append(&r).unwrap().secret_dropped,
+        Some(SecretDropped::Fields)
+    );
+    let text = last_line(&log.live_path());
+    assert!(!text.contains("hf_aaaa"), "{text}");
+}
+
+/// The cut counts the `cut` list's own bytes before shortening: two equal fields, only the
+/// first is shortened, and the line is exactly 64 KiB (T2).
+#[test]
+fn cut_tie_takes_the_first() {
+    let (_tmp, dir) = setup();
+    let log = ServeLog::in_dir(&dir);
+    let mut r = LogRecord::at(1, "fallback", None);
+    r.insert("a", json!("a".repeat(40_000)));
+    r.insert("b", json!("b".repeat(40_000)));
+    assert_eq!(log.append(&r).unwrap().cut, ["a"]);
+    assert_eq!(last_line(&log.live_path()).len(), MAX_RECORD_BYTES);
+}
+
+/// After the raw part is dropped, a line over by less than the `cut` list's own bytes
+/// shortens one field to make room for the list, and the line still fits (T2).
+#[test]
+fn cut_list_room_after_raw() {
+    let (_tmp, dir) = setup();
+    let log = ServeLog::in_dir(&dir);
+    // `{"time":1,"outcome":"fallback"` (30) + `,"a":"…"` (7 + n) + `}\n` (2): with n = 65,490
+    // the line is 65,529 bytes, which fits without the 14 bytes of `,"cut":["raw"]`.
+    let mut r = LogRecord::at(1, "fallback", None);
+    r.insert("a", json!("a".repeat(65_490)));
+    r.insert_raw("question", json!("q"));
+    let w = log.append(&r).unwrap();
+    assert_eq!(w.cut, ["raw", "a"]);
+    assert_eq!(last_line(&log.live_path()).len(), MAX_RECORD_BYTES);
+}
+
+/// The secret mark counts toward the 64 KiB: a record that needs the cut and carries the mark
+/// still fits (T5).
+#[test]
+fn secret_mark_is_counted_in_the_cut() {
+    let (_tmp, dir) = setup();
+    let log = ServeLog::in_dir(&dir);
+    for pad in [65_400usize, 65_450, 65_480, 65_500, 65_520, 70_000] {
+        let mut r = LogRecord::at(1, "fallback", None);
+        r.insert("template", json!("t".repeat(pad)));
+        r.insert_raw("question", json!("sk-ant-x"));
+        let w = log.append(&r).unwrap();
+        assert_eq!(w.secret_dropped, Some(SecretDropped::Raw));
+        let len = last_line(&log.live_path()).len();
+        assert!(len <= MAX_RECORD_BYTES, "{pad}: {len}");
+    }
+}
+
+/// A shortened string keeps the longest prefix that fits: the line is exactly 64 KiB (within
+/// one byte for a two-byte character), and so for spaces (one byte each, T6).
+#[test]
+fn shortened_string_fills_the_line_exactly() {
+    let (_tmp, dir) = setup();
+    let log = ServeLog::in_dir(&dir);
+    for (big, slack) in [
+        ("t".repeat(70_000), 0),
+        (" ".repeat(70_000), 0),
+        ("é".repeat(40_000), 1),
+    ] {
+        let mut r = LogRecord::at(1, "fallback", None);
+        r.insert("template", json!(big));
+        log.append(&r).unwrap();
+        let len = last_line(&log.live_path()).len();
+        assert!(
+            len <= MAX_RECORD_BYTES && len >= MAX_RECORD_BYTES - slack,
+            "{len}"
+        );
+    }
+}
+
+/// An array is shortened to the longest prefix that fits (commas counted): the line ends
+/// within one element of 64 KiB, and an array of tiny elements is not emptied (T6).
+#[test]
+fn shortened_array_fills_the_line() {
+    let (_tmp, dir) = setup();
+    let log = ServeLog::in_dir(&dir);
+    let mut r = LogRecord::at(1, "fallback", None);
+    r.insert(SCORES_FIELD, json!(vec![1u8; 40_000]));
+    assert_eq!(log.append(&r).unwrap().cut, [SCORES_FIELD]);
+    let len = last_line(&log.live_path()).len();
+    assert!(
+        (MAX_RECORD_BYTES - 2..=MAX_RECORD_BYTES).contains(&len),
+        "{len}"
+    );
+}
+
+/// F3's order: every other string or array, short ones too, is cut before the scores (R2).
+#[test]
+fn short_fields_are_cut_before_scores() {
+    let (_tmp, dir) = setup();
+    let log = ServeLog::in_dir(&dir);
+    let mut r = LogRecord::at(1, "fallback", None);
+    r.insert("label", json!("s".repeat(60)));
+    r.insert(SCORES_FIELD, json!(vec![1u8; 40_000]));
+    let w = log.append(&r).unwrap();
+    assert_eq!(w.cut, ["label", SCORES_FIELD]);
+    let last = lines(&log.live_path()).pop().unwrap();
+    assert!(last.get("label").is_none());
+    assert_ne!(last[SCORES_FIELD].as_array().unwrap().len(), 0);
+}
+
+/// The raw part keeps its insertion order, like the non-raw fields (R3).
+#[test]
+fn raw_part_keeps_insertion_order() {
+    let (_tmp, dir) = setup();
+    let log = ServeLog::in_dir(&dir);
+    let mut r = LogRecord::at(1, "hit", None);
+    r.insert("zeta", json!(1));
+    r.insert("alpha", json!(2));
+    r.insert_raw("question", json!("q"));
+    r.insert_raw("answer_line", json!("a"));
+    log.append(&r).unwrap();
+    assert_eq!(
+        last_line(&log.live_path()),
+        "{\"time\":1,\"outcome\":\"hit\",\"zeta\":1,\"alpha\":2,\
+         \"raw\":{\"question\":\"q\",\"answer_line\":\"a\"}}\n"
+    );
+}
+
+/// The parent's mode is never changed through a name: a directory swapped in after the
+/// parent's `mkdir` is checked as found (here: group-readable, so not what this call
+/// created) and left untouched (C2).
+#[test]
+fn parent_replaced_after_mkdir_is_left_untouched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = tmp.path().join("reasoning-cache");
+    let dir = parent.join("serve-log");
+    let moved = tmp.path().join("moved");
+    let (p, m) = (parent.clone(), moved.clone());
+    super::file::AFTER_PARENT_MKDIR.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            fs::rename(&p, &m).unwrap();
+            fs::create_dir(&p).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o750)).unwrap();
+            fs::write(p.join("keep"), b"mine").unwrap();
+        }));
+    });
+    let e = ServeLog::in_dir(&dir).append(&record("hit")).unwrap_err();
+    assert_eq!(
+        unsafe_problem(&e),
+        Some((parent.clone(), LogProblem::Exposed))
+    );
+    assert_eq!(mode(&parent), 0o750);
+    let names: Vec<_> = fs::read_dir(&parent)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["keep"]);
+    assert!(moved.is_dir());
+}
+
+/// An oversized rotated file is refused under the lock before any append, both files
+/// unchanged, so the log never holds more than twice the cap (C8).
+#[test]
+fn oversized_rotated_file_refuses_small_append() {
+    let (_tmp, dir) = setup();
+    let log = ServeLog::in_dir(&dir);
+    log.append(&record("hit")).unwrap();
+    let live = fs::read(log.live_path()).unwrap();
+    let big = vec![b'\n'; 3 << 20];
+    fs::write(log.rotated_path(), &big).unwrap();
+    fs::set_permissions(log.rotated_path(), fs::Permissions::from_mode(0o600)).unwrap();
+    let e = log.append(&record("hit")).unwrap_err();
+    assert_eq!(
+        unsafe_problem(&e),
+        Some((log.rotated_path(), LogProblem::Oversized))
+    );
+    assert_eq!(fs::read(log.live_path()).unwrap(), live);
+    assert_eq!(fs::read(log.rotated_path()).unwrap().len(), big.len());
+}
+
+/// The owner decision: an entry owned by another user is `Foreign` whatever its mode (C9).
+#[test]
+fn foreign_owner_is_refused() {
+    use super::file::owner_mode_as;
+    let me = 1000;
+    let foreign = Some(LogProblem::Foreign);
+    assert_eq!(owner_mode_as(me, me + 1, 0o600, 0o077), foreign);
+    assert_eq!(owner_mode_as(me, 0, 0o700, 0o022), foreign);
+    assert_eq!(owner_mode_as(me, me, 0o600, 0o077), None);
+    assert_eq!(
+        owner_mode_as(me, me, 0o640, 0o077),
+        Some(LogProblem::Exposed)
+    );
+    assert_eq!(
+        owner_mode_as(me, me, 0o620, 0o077),
+        Some(LogProblem::Writable)
+    );
+    assert_eq!(owner_mode_as(me, me, 0o755, 0o022), None);
+}
+
+/// The rotated file's checks before a rotation replaces it: a symlink (target untouched),
+/// group-readable, group-writable and a directory are refused, the live file kept; a private
+/// regular rotated file is replaced (T3).
+#[test]
+fn rotated_symlink_exposed_or_dir_is_refused_before_rotating() {
+    let (tmp, dir) = setup();
+    let log = ServeLog::in_dir(&dir)
+        .with_cap(MAX_RECORD_BYTES as u64)
+        .unwrap();
+    let big = || {
+        let mut r = LogRecord::at(1, "fallback", None);
+        r.insert("pad", json!("p".repeat(40_000)));
+        r
+    };
+    log.append(&big()).unwrap();
+    let live_before = fs::read(log.live_path()).unwrap();
+    let target = tmp.path().join("target");
+    fs::write(&target, b"precious\n").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+
+    std::os::unix::fs::symlink(&target, log.rotated_path()).unwrap();
+    let e = log.append(&big()).unwrap_err();
+    assert_eq!(
+        unsafe_problem(&e),
+        Some((log.rotated_path(), LogProblem::Symlink))
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"precious\n");
+    assert_eq!(fs::read(log.live_path()).unwrap(), live_before);
+    fs::remove_file(log.rotated_path()).unwrap();
+
+    fs::write(log.rotated_path(), b"old\n").unwrap();
+    for (m, problem) in [(0o640, LogProblem::Exposed), (0o660, LogProblem::Writable)] {
+        fs::set_permissions(log.rotated_path(), fs::Permissions::from_mode(m)).unwrap();
+        let e = log.append(&big()).unwrap_err();
+        assert_eq!(unsafe_problem(&e), Some((log.rotated_path(), problem)));
+        assert_eq!(fs::read(log.live_path()).unwrap(), live_before);
+    }
+    fs::remove_file(log.rotated_path()).unwrap();
+
+    fs::create_dir(log.rotated_path()).unwrap();
+    let e = log.append(&big()).unwrap_err();
+    assert_eq!(
+        unsafe_problem(&e),
+        Some((log.rotated_path(), LogProblem::NotRegular))
+    );
+    assert_eq!(fs::read(log.live_path()).unwrap(), live_before);
+    fs::remove_dir(log.rotated_path()).unwrap();
+
+    fs::write(log.rotated_path(), b"old\n").unwrap();
+    fs::set_permissions(log.rotated_path(), fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(log.append(&big()).unwrap().rotated);
+    assert_eq!(fs::read(log.rotated_path()).unwrap(), live_before);
+}
+
+const UMASK_CHILD_ENV: &str = "ARC_SERVE_LOG_TEST_UMASK";
+
+/// Under a umask that strips owner bits, the created log directory and file still get
+/// `0700`/`0600` (the `fchmod` on what this call created; T9). A child process, as the umask
+/// is process-wide.
+#[test]
+fn created_modes_hold_under_a_hostile_umask() {
+    if std::env::var(UMASK_CHILD_ENV).is_err() {
+        let exe = std::env::current_exe().unwrap();
+        let status = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "log::tests::created_modes_hold_under_a_hostile_umask",
+            ])
+            .env(UMASK_CHILD_ENV, "1")
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let (_tmp, dir) = setup();
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o277));
+    let log = ServeLog::in_dir(&dir);
+    log.append(&record("hit")).unwrap();
+    assert_eq!(mode(&dir), 0o700);
+    assert_eq!(mode(&log.live_path()), 0o600);
+}
+
+/// An existing regular live file this user cannot open (mode 000) is an I/O error, not "not a
+/// regular file" (T7).
+#[test]
+fn unopenable_regular_live_file_is_io_not_not_regular() {
+    if rustix::process::geteuid().is_root() {
+        return; // root opens it anyway
+    }
+    let (_tmp, dir) = setup();
+    let log = ServeLog::in_dir(&dir);
+    log.append(&record("hit")).unwrap();
+    fs::set_permissions(log.live_path(), fs::Permissions::from_mode(0o000)).unwrap();
+    match log.append(&record("hit")).unwrap_err() {
+        LogError::Io { path, source } => {
+            assert_eq!(path, log.live_path());
+            assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A parent that cannot be created (its own parent is read-only) is the `mkdir` error, not a
+/// later "not found" (T7).
+#[test]
+fn uncreatable_parent_reports_the_mkdir_error() {
+    if rustix::process::geteuid().is_root() {
+        return; // root creates it anyway
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let ro = tmp.path().join("ro");
+    fs::create_dir(&ro).unwrap();
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o500)).unwrap();
+    let parent = ro.join("reasoning-cache");
+    let e = ServeLog::in_dir(parent.join("serve-log"))
+        .append(&record("hit"))
+        .unwrap_err();
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o700)).unwrap();
+    match e {
+        LogError::Io { path, source } => {
+            assert_eq!(path, parent);
+            assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// macOS firmlinks are a real second name that `canonicalize` keeps:
+/// `/System/Volumes/Data/private/var/...` is `/private/var/...`. The identity comparison,
+/// through `check_store_path`, catches a store equal to, inside or containing the log under
+/// that name.
+#[cfg(target_os = "macos")]
+#[test]
+fn firmlink_alias_is_refused_on_macos() {
+    let (_tmp, dir) = setup();
+    fs::create_dir(&dir).unwrap();
+    let canon = fs::canonicalize(&dir).unwrap();
+    let alias = PathBuf::from(format!("/System/Volumes/Data{}", canon.display()));
+    if fs::metadata(&alias).is_err() {
+        return; // no firmlinked data volume here
+    }
+    assert_ne!(fs::canonicalize(&alias).unwrap(), canon);
+    assert!(refused_overlap(&alias, &dir), "equal");
+    assert!(refused_overlap(&alias.join("cache"), &dir), "inside");
+    assert!(refused_overlap(alias.parent().unwrap(), &dir), "containing");
+    assert!(
+        refused_overlap(&canon.join("cache"), &alias),
+        "log by alias"
+    );
+}
+
+/// A log directory given relative to the current directory is resolved too.
+#[test]
+fn relative_log_dir_is_resolved() {
+    let cwd = std::env::current_dir().unwrap();
+    let rel = PathBuf::from("target-relative-serve-log-test");
+    assert!(refused_overlap(&cwd.join(&rel).join("c"), &rel));
+    check_store_path(&cwd.join("target-relative-other-store"), &rel).unwrap();
+}
+
+/// The spec's name (08f tests bullet): a hard link to another file at the live file's name is
+/// refused before any append, and the target's bytes are unchanged.
+#[test]
+fn hardlinked_log_is_refused_and_target_bytes_are_unchanged() {
+    let (tmp, dir) = setup();
+    let log = ServeLog::in_dir(&dir);
+    log.append(&record("hit")).unwrap();
+    fs::remove_file(log.live_path()).unwrap();
+    let target = tmp.path().join("store.key");
+    fs::write(&target, b"secret key bytes").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::hard_link(&target, log.live_path()).unwrap();
+    let e = log.append(&record("hit")).unwrap_err();
+    assert_eq!(
+        unsafe_problem(&e),
+        Some((log.live_path(), LogProblem::HardLinked))
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"secret key bytes");
+}
+
+/// The spec's name (08f tests bullet): a partial last line is not joined; after the next
+/// append every line is a complete JSON object and the complete records are kept.
+#[test]
+fn partial_append_then_reopen_preserves_complete_json_lines() {
+    let (_tmp, dir) = setup();
+    let log = ServeLog::in_dir(&dir);
+    log.append(&record("hit")).unwrap();
+    let mut f = fs::OpenOptions::new()
+        .append(true)
+        .open(log.live_path())
+        .unwrap();
+    f.write_all(b"{\"time\":2,\"outc").unwrap();
+    drop(f);
+    log.append(&record("fallback")).unwrap();
+    let all = lines(&log.live_path());
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0]["outcome"], json!("hit"));
+    assert_eq!(all[1]["outcome"], json!("fallback"));
 }

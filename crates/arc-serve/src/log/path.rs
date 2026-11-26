@@ -2,7 +2,6 @@
 //! M5/08g's, G5).
 
 use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path, PathBuf};
 
 /// Why a store path is refused next to the serve log.
@@ -39,8 +38,11 @@ pub enum StorePathError {
 /// it, or contains it (F4), so serving never writes a cache and a build never writes into the
 /// log. A path with a `..` component is refused (as D53 d); otherwise the existing part of each
 /// path is resolved (symlinks included, as D53 d) and its missing tail joined, relative paths
-/// from the current directory. On macOS the comparison ignores ASCII case (APFS is
-/// case-insensitive by default), so it can be stricter there, never looser.
+/// from the current directory. Compared textually with Unicode case folded on every platform
+/// (APFS is case-insensitive by default and folds more than ASCII, `ſ` as `s`; Linux has
+/// case-folded directories), so it can be stricter, never looser; and by device/inode along
+/// the existing parts. Call it with an existing `log_dir` (M5/08g creates it first, G5), so a
+/// missing log name is never compared only as text.
 ///
 /// # Errors
 /// As [`StorePathError`].
@@ -179,13 +181,15 @@ fn starts_with(path: &[&OsStr], prefix: &[&OsStr]) -> bool {
     prefix.len() <= path.len() && prefix.iter().zip(path).all(|(a, b)| same(a, b))
 }
 
-/// One component equal to another: byte for byte, ignoring ASCII case on macOS.
+/// One component equal to another: byte for byte, or after folding case (upper-case, then
+/// lower-case, so `ſ`, `S` and `s` meet); a name that is not UTF-8 folds its valid parts,
+/// which can only make more names equal (stricter).
 fn same(a: &OsStr, b: &OsStr) -> bool {
-    if cfg!(target_os = "macos") {
-        a.as_bytes().eq_ignore_ascii_case(b.as_bytes())
-    } else {
-        a == b
-    }
+    a == b || fold(a) == fold(b)
+}
+
+fn fold(name: &OsStr) -> String {
+    name.to_string_lossy().to_uppercase().to_lowercase()
 }
 
 #[cfg(test)]

@@ -41,6 +41,8 @@ hmac.workspace = true
 # The recording client's secret (the replay-miss test records S's fixture).
 secrecy.workspace = true
 sha2.workspace = true
+# The serve log's bounded-scratch test (`tests/log_alloc.rs`): a counting global allocator.
+stats_alloc.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
