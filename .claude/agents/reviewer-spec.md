@@ -25,8 +25,8 @@ commit in the lead's worktree. Keep scratch files in a subdirectory named after 
 
 Post the full report as one PR comment (`gh pr comment <n> --body-file -`; this and a `scripts/review-copy` copy
 are the only writes you may make). Return to the lead at most ~15 lines: counts by severity, one line per
-blocker/major (file:line, problem, proof level), and the comment URL. The headline severity must equal the
-worst finding.
+blocker/major (file:line, problem, proof level), and the comment URL; minors stay in the comment. The
+headline severity must equal the worst finding.
 
 **Spec review (before any code exists).** When the lead gives you only a spec, review the spec
 itself against `docs/ARCHITECTURE.md` and the paper: a mechanism prescribed where a behaviour
