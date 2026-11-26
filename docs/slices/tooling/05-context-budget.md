@@ -58,7 +58,7 @@ State the intended **behaviour**, not a mechanism.
       Reusing the round-1 worktree or sharing its `target/` is not done: the round-1 worktree
       may be auto-removed when its agent ends or its `target/` deleted by `clean-targets`
       (`in origin/main`, idle), and two worktrees sharing one target dir is outside the gate's
-      target-lock rules (ORCHESTRATION.md, gate-pr target lock: "Known gap"). The accepted costs
+      target lock's design (`scripts/gate-pr`, header comment: one target dir per worktree). The accepted costs
       are written down: a cold first build (minutes) and one more `target/` on disk until
       `clean-targets` frees it (the disk floor, `GATE_MIN_FREE_GB`, still guards the gate). (Manager's preference was reuse "if simple and safe"; this is the lead's
       reason it is not.)
@@ -97,6 +97,17 @@ State the intended **behaviour**, not a mechanism.
       (written as a manager task; the measuring itself is not in this slice).
 - [ ] R9 `.claude/agents/lead.md` names, in its "easy to get wrong" list, fresh implementers for
       fix rounds and the context budget, pointing at ORCHESTRATION.md.
+- [ ] R11 (manager, 2026-11-26, after #206) Slice cycle step 6 and `.claude/agents/lead.md` no
+      longer contradict Gates' CI rule (`ci.yml` at approval time "on a head that already includes
+      the latest `main`"): both say "merge `main` in only to resolve conflicts, or to bring the
+      branch up to date right before an approval-time CI run that Gates requires", or words to
+      that effect, with no other rule left saying the opposite.
+- [ ] R12 (manager, 2026-11-26; only once #207 is on `main`) Slice cycle step 3 names
+      `scripts/mark-ready` as the implementer's last act (instead of a hand-written `ready`
+      comment), and the scripts table in ORCHESTRATION.md lists `scripts/mark-ready` and
+      `scripts/propose-pr`. R4 and R5 follow #207's wording (`mark-ready`) where they mention the
+      `ready` comment. If #207 is not on `main` when an implementer starts, it skips R12 and says
+      so; the lead merges `main` and gives R12 to the next implementer round.
 
 ### Hook (`PostToolUse`, all tools; the script lives at `scripts/context-budget`)
 - [ ] H1 Inside a subagent, once its context reaches 250,000 tokens, the agent gets one line of
