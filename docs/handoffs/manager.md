@@ -339,6 +339,7 @@ The queue of record is `docs/owner-questions.md` (Q1–Q3 open); this list is a 
   the ~1.2 GB download still needs their OK.
 
 ## Decided by the user so far
+- **2026-11-26, showcase slice M5/10 after 08g:** the user wants a live-lite-style run where they see everything (generated code, every step, serves of reworded and new-number variants, the narration, a cache with several functions). Manager's plan (PLAN M5 row), user: "Yes, add it". The live build/record run needs the user's go with the exact figure.
 - **2026-11-26, subagent context goal:** about 300k or below per subagent (proposal `2026-11-26-subagent-context-budget`, accepted as tooling/05, lead running). Interim rule sent to running leads: fresh implementer per fix round.
 - **2026-11-26, paid recording for calibration and `e2e_mvp`:** the user: "same as live-lite - this run is so cheap that i have no problem that you'll run it yourself whenever you want". The manager may run that slice's real T/S recording without asking (never a lead or subagent); the slice spec sets a hard per-run cap through the budget guard (manager's proposal: $1 per run), and the run is reported to the user afterwards. Covers only that recording, not `gate live` or other paid runs.
 - **2026-11-26, 08a in parallel:** the user agreed to a second lead for 08a (clap, `arc-cli`) alongside 08d–08f (`arc-serve`); the M5/08 lead skips 08a and pulls main before 08g.
