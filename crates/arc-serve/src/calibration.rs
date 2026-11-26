@@ -14,7 +14,8 @@ pub const CALIBRATION_VERSION: u64 = 1;
 /// refuse a larger file), and [`Calibration::parse`] refuses more.
 pub const MAX_CALIBRATION_BYTES: usize = 64 * 1024;
 
-/// Why a calibration file was refused. Nothing here echoes a profile that is not 64 lower hex.
+/// Why a calibration file was refused. Nothing here echoes text from the file or the caller
+/// except a profile that is 64 lower hex.
 #[derive(Debug, thiserror::Error)]
 pub enum CalibrationError {
     /// The file is over [`MAX_CALIBRATION_BYTES`].
@@ -23,9 +24,18 @@ pub enum CalibrationError {
         /// Its length in bytes.
         len: usize,
     },
+    /// The top level is not a JSON object.
+    #[error("the calibration file is not a JSON object")]
+    NotAnObject,
     /// Not strict JSON of the expected shape (unknown, missing or duplicate fields included).
-    #[error("the calibration file is not valid: {0}")]
-    Parse(#[from] serde_json::Error),
+    /// Only the place is kept: serde's message can repeat the file's text (a field name).
+    #[error("the calibration file is not valid (line {line}, column {column})")]
+    Parse {
+        /// 1-based line of the error.
+        line: usize,
+        /// 1-based column of the error.
+        column: usize,
+    },
     /// `format` is not [`CALIBRATION_FORMAT`].
     #[error("the calibration file's format is not {CALIBRATION_FORMAT:?}")]
     Format,
@@ -35,24 +45,27 @@ pub enum CalibrationError {
     /// `profile` is not 64 lower hex (not echoed).
     #[error("the calibration file's profile is not 64 lower-case hex digits")]
     Profile,
+    /// The embedder profile given to [`Calibration::parse`] is not 64 lower hex (not echoed).
+    #[error("the embedder profile is not 64 lower-case hex digits")]
+    EmbedderProfile,
     /// The file was calibrated for another embedder profile.
     #[error("the calibration file is for embedder profile {file}, not this embedder's {embedder}")]
     ProfileMismatch {
         /// The file's profile (64 lower hex).
         file: String,
-        /// The embedder's profile.
+        /// The embedder's profile (64 lower hex).
         embedder: String,
     },
     /// `min_score` is outside [-1, 1].
     #[error("min_score {0} is outside [-1, 1]")]
     MinScore(f64),
-    /// `min_margin` is outside [0, 2).
+    /// `min_margin` is outside [0, 2) (as read, or once rounded to `f32`).
     #[error("min_margin {0} is outside [0, 2)")]
     MinMargin(f64),
 }
 
 /// IS1's calibrated threshold and margin for one embedder profile (D67 c, D1). Made only by
-/// [`Calibration::new`] or [`Calibration::parse`], so the values are always in range.
+/// [`Calibration::parse`] (and, in this crate, `new`), so the values are always in range.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Calibration {
     profile: String,
@@ -70,48 +83,65 @@ struct File {
     min_margin: f64,
 }
 
+fn is_profile(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 impl Calibration {
     /// Checked settings: `profile` 64 lower hex, `min_score` finite in [-1, 1], `min_margin`
-    /// finite in [0, 2).
-    ///
-    /// # Errors
-    /// [`CalibrationError::Profile`], [`CalibrationError::MinScore`] or
-    /// [`CalibrationError::MinMargin`].
-    pub fn new(profile: &str, min_score: f64, min_margin: f64) -> Result<Self, CalibrationError> {
-        let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
-        if profile.len() != 64 || !profile.bytes().all(hex) {
+    /// finite in [0, 2), both as stored (`f32`, like scores, D10).
+    pub(crate) fn new(
+        profile: &str,
+        min_score: f64,
+        min_margin: f64,
+    ) -> Result<Self, CalibrationError> {
+        if !is_profile(profile) {
             return Err(CalibrationError::Profile);
         }
         if !(-1.0..=1.0).contains(&min_score) {
             return Err(CalibrationError::MinScore(min_score));
         }
-        if !(0.0..2.0).contains(&min_margin) {
-            return Err(CalibrationError::MinMargin(min_margin));
-        }
         #[allow(
             clippy::cast_possible_truncation,
-            reason = "both are within [-2, 2]; scores are f32 (D10)"
+            reason = "rounding to f32 is the point; the margin is re-checked after it"
         )]
-        let (min_score, min_margin) = (min_score as f32, min_margin as f32);
+        let (score, margin) = (min_score as f32, min_margin as f32);
+        // `1.99999999` rounds to `2.0_f32`: check what is stored.
+        if !(0.0..2.0).contains(&min_margin) || margin >= 2.0 {
+            return Err(CalibrationError::MinMargin(min_margin));
+        }
         Ok(Self {
             profile: profile.to_owned(),
-            min_score,
-            min_margin,
+            min_score: score,
+            min_margin: margin,
         })
     }
 
     /// Reads a calibration file's bytes (strict JSON: `{"format": "arc-serve-calibration",
     /// "version": 1, "profile": "<64 hex>", "min_score": x, "min_margin": y}`, every field
-    /// required, no other) and binds it to `embedder_profile`.
+    /// required, no other) and binds it to `embedder_profile` (64 lower hex).
     ///
     /// # Errors
     /// Every [`CalibrationError`]: over [`MAX_CALIBRATION_BYTES`] before parsing, then the
-    /// shape, format, version, the ranges, and a profile other than `embedder_profile`.
+    /// embedder profile's form, the shape, format, version, the ranges, and a profile other
+    /// than `embedder_profile`.
     pub fn parse(bytes: &[u8], embedder_profile: &str) -> Result<Self, CalibrationError> {
         if bytes.len() > MAX_CALIBRATION_BYTES {
             return Err(CalibrationError::TooLarge { len: bytes.len() });
         }
-        let file: File = serde_json::from_slice(bytes)?;
+        if !is_profile(embedder_profile) {
+            return Err(CalibrationError::EmbedderProfile);
+        }
+        // serde reads a struct from an array too (fields by position).
+        if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+            return Err(CalibrationError::NotAnObject);
+        }
+        let file: File = serde_json::from_slice(bytes).map_err(|e| CalibrationError::Parse {
+            line: e.line(),
+            column: e.column(),
+        })?;
         if file.format != CALIBRATION_FORMAT {
             return Err(CalibrationError::Format);
         }

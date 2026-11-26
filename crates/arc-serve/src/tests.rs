@@ -5,6 +5,7 @@
 mod calibration;
 mod checks;
 mod is1;
+mod review;
 
 use std::sync::Arc;
 
@@ -117,7 +118,30 @@ fn outputs(values: &[Value]) -> Outputs {
 
 #[test]
 fn reason_codes_are_distinct_kebab_case() {
-    let codes: Vec<&str> = crate::Reason::ALL.iter().map(|r| r.code()).collect();
+    use crate::Reason as R;
+    let all = [
+        R::NoEntry,
+        R::BelowThreshold,
+        R::AmbiguousMatch,
+        R::ExtractionInvalid,
+        R::ExtractionError,
+        R::ValueType,
+        R::ValueRange,
+        R::Condition,
+        R::UncheckedCondition,
+        R::RenderTooLarge,
+        R::UnexplainedNumber,
+        R::ValueNotInQuestion,
+        R::RunFailed,
+        R::CacheFault,
+        R::AnswerMissing,
+        R::AnswerKind,
+        R::NotEquivalent,
+        R::EquivalenceUncertain,
+        R::CacheCap,
+    ];
+    let codes: Vec<&str> = all.iter().map(|r| r.code()).collect();
+    assert_eq!(codes.len(), 19, "the spec lists 19 codes");
     for code in &codes {
         assert!(
             code.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'),

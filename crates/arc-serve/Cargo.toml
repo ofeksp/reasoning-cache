@@ -16,6 +16,8 @@ arc-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+# One pass over the question for every text leaf (D4).
+aho-corasick.workspace = true
 
 [dev-dependencies]
 # `EntryRecord::for_tests`: hand-made entry records.

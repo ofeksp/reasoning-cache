@@ -12,60 +12,41 @@ use arc_core::{DescriptionRegistry, RegistryError, meets_threshold};
 
 use crate::{Calibration, Reason};
 
-/// One key's score: the entry it belongs to (an index into [`Scores::entries`]) and its cosine.
+/// A key's or an entry's score: the entry (an index into [`Scores::entries`]) and the cosine.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct KeyScore {
+pub struct Score {
     /// The entry's index.
     pub entry: usize,
-    /// The cosine between the question and this key.
+    /// The cosine between the question and the key (for an entry, its better key).
     pub score: f32,
 }
 
 /// Every key of a registry scored against one question, in registration order, with the
 /// entries they belong to (an entry = one record, two keys; grouped by template, which the
-/// registry keeps unique).
+/// registry keeps unique). Made only by [`score_keys`], so every key's entry index is valid.
 #[derive(Debug, Clone)]
 pub struct Scores {
-    /// Each key's score, in registration order.
-    pub keys: Vec<KeyScore>,
-    /// The entries, in order of their first key.
-    pub entries: Vec<Arc<EntryRecord>>,
-}
-
-/// One entry's score: the better of its keys.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct EntryScore {
-    /// The entry's index.
-    pub entry: usize,
-    /// Its score.
-    pub score: f32,
-}
-
-/// The margin of the best entry over the best other entry.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Margin {
-    /// At most one entry: there is no runner-up (user E3), reported as such.
-    NotApplicable,
-    /// The best score minus the runner-up's.
-    Lead(f32),
+    keys: Vec<Score>,
+    entries: Vec<Arc<EntryRecord>>,
 }
 
 /// IS1's decision and the numbers behind it.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Selection {
-    /// The matched entry's index, or why there is none.
-    pub outcome: Result<usize, Reason>,
+#[derive(Debug, Clone, PartialEq)]
+pub struct Selection<'a> {
+    /// The matched entry, or why there is none.
+    pub outcome: Result<&'a Arc<EntryRecord>, Reason>,
     /// The best entry (the earlier one on a tie), if any.
-    pub best: Option<EntryScore>,
+    pub best: Option<Score>,
     /// The best other entry, if any.
-    pub runner_up: Option<EntryScore>,
-    /// The best entry's lead over the runner-up.
-    pub margin: Margin,
+    pub runner_up: Option<Score>,
+    /// The best score minus the runner-up's; `None` with at most one entry: there is no
+    /// runner-up, so the margin is not applicable (user E3).
+    pub margin: Option<f32>,
 }
 
 /// Scores `question` against **every** key of `registry` (no threshold, no top-k), in
-/// registration order (D67 c, D2). Linear in keys; embeds the question once (none for an
-/// empty registry).
+/// registration order (D67 c, D2). One embedding of the question (none for an empty registry),
+/// a cosine per key and the registry's sort (`O(k log k)`, spec Bounds).
 ///
 /// # Errors
 /// [`RegistryError::Embed`] if embedding the question fails.
@@ -88,55 +69,71 @@ pub fn score_keys(
             entries.push(Arc::clone(record));
         }
         let score = by_key.get(description).copied().unwrap_or(f32::NAN);
-        keys.push(KeyScore { entry, score });
+        keys.push(Score { entry, score });
     }
     Ok(Scores { keys, entries })
 }
 
-/// IS1's decision on scored keys (D67 c, D2), pure: an entry's score is the better of its keys
-/// (two keys of one entry never compete); no entries → `no-entry`; the best below `min_score`
-/// by [`meets_threshold`] → `below-threshold`; another entry whose score is tied with the best,
-/// or within `min_margin` of it (`!meets_threshold(lead, min_margin)`) → `ambiguous-match`;
-/// else the best entry. A NaN score never matches.
-pub fn select(keys: &[KeyScore], calibration: &Calibration) -> Selection {
-    let mut entries: Vec<f32> = Vec::new();
-    for key in keys {
-        if entries.len() <= key.entry {
-            entries.resize(key.entry + 1, f32::NAN);
-        }
-        entries[key.entry] = entries[key.entry].max(key.score);
+impl Scores {
+    /// Each key's score, in registration order.
+    pub fn keys(&self) -> &[Score] {
+        &self.keys
     }
-    // The earlier entry keeps a tie; a NaN never displaces a number.
-    let better = |best: Option<EntryScore>, entry: usize, score: f32| match best {
-        Some(b) if !b.score.is_nan() && score.partial_cmp(&b.score) != Some(Ordering::Greater) => {
+
+    /// The entries, in order of their first key.
+    pub fn entries(&self) -> &[Arc<EntryRecord>] {
+        &self.entries
+    }
+
+    /// Hand-made scores for tests: `entries` must cover every key's index.
+    #[cfg(test)]
+    pub(crate) fn from_parts(keys: Vec<Score>, entries: Vec<Arc<EntryRecord>>) -> Self {
+        Self { keys, entries }
+    }
+
+    /// IS1's decision (D67 c, D2): an entry's score is the better of its keys (two keys of one
+    /// entry never compete); no entries → `no-entry`; the best below `min_score` by
+    /// [`meets_threshold`] → `below-threshold`; another entry tied with the best, or within
+    /// `min_margin` of it (`!meets_threshold(lead, min_margin)`) → `ambiguous-match`; else the
+    /// best entry. A NaN score never matches.
+    pub fn select(&self, calibration: &Calibration) -> Selection<'_> {
+        let mut by_entry = vec![f32::NAN; self.entries.len()];
+        for key in &self.keys {
+            if let Some(s) = by_entry.get_mut(key.entry) {
+                *s = s.max(key.score);
+            }
+        }
+        // The earlier entry keeps a tie; a NaN never displaces a number.
+        let better = |best: Option<Score>, entry: usize, score: f32| match best {
             Some(b)
+                if !b.score.is_nan() && score.partial_cmp(&b.score) != Some(Ordering::Greater) =>
+            {
+                Some(b)
+            }
+            _ => Some(Score { entry, score }),
+        };
+        let best = (by_entry.iter().enumerate()).fold(None, |b, (i, &s)| better(b, i, s));
+        let runner_up = (by_entry.iter().enumerate())
+            .filter(|&(i, _)| best.is_some_and(|b| b.entry != i))
+            .fold(None, |b, (i, &s)| better(b, i, s));
+        let margin = best.zip(runner_up).map(|(b, r)| b.score - r.score);
+        let outcome = match (best, margin) {
+            (None, _) => Err(Reason::NoEntry),
+            (Some(b), _) if !meets_threshold(b.score, calibration.min_score()) => {
+                Err(Reason::BelowThreshold)
+            }
+            (Some(_), Some(lead))
+                if lead <= 0.0 || !meets_threshold(lead, calibration.min_margin()) =>
+            {
+                Err(Reason::AmbiguousMatch)
+            }
+            (Some(b), _) => self.entries.get(b.entry).ok_or(Reason::NoEntry),
+        };
+        Selection {
+            outcome,
+            best,
+            runner_up,
+            margin,
         }
-        _ => Some(EntryScore { entry, score }),
-    };
-    let best = (entries.iter().enumerate()).fold(None, |b, (i, &s)| better(b, i, s));
-    let runner_up = (entries.iter().enumerate())
-        .filter(|&(i, _)| best.is_some_and(|b| b.entry != i))
-        .fold(None, |b, (i, &s)| better(b, i, s));
-    let margin = match (best, runner_up) {
-        (Some(b), Some(r)) => Margin::Lead(b.score - r.score),
-        _ => Margin::NotApplicable,
-    };
-    let outcome = match (best, margin) {
-        (None, _) => Err(Reason::NoEntry),
-        (Some(b), _) if !meets_threshold(b.score, calibration.min_score()) => {
-            Err(Reason::BelowThreshold)
-        }
-        (Some(_), Margin::Lead(lead))
-            if lead <= 0.0 || !meets_threshold(lead, calibration.min_margin()) =>
-        {
-            Err(Reason::AmbiguousMatch)
-        }
-        (Some(b), _) => Ok(b.entry),
-    };
-    Selection {
-        outcome,
-        best,
-        runner_up,
-        margin,
     }
 }

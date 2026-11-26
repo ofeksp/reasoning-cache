@@ -165,8 +165,10 @@ pub fn canonicalize(contract: &Contract, value: &mut Value) {
 }
 
 /// The first rule `value` breaks under `contract` (shape and sizes, record names, then each
-/// leaf's kind and bounds, in order), named by `what`; `None` when it fits.
-fn check_value(contract: &Contract, value: &Value, what: &str) -> Option<Violation> {
+/// leaf's kind and bounds, in order), named by `what`; `None` when it fits. Public for serve's
+/// per-value results and its answer check (D67 c).
+#[must_use]
+pub fn check_value(contract: &Contract, value: &Value, what: &str) -> Option<Violation> {
     let type_error = |m: String| Some(Violation::new(ViolationKind::Type, m));
     let sized = |at: &str, n: usize, of: &str| {
         (!(1..=MAX_ELEMENTS).contains(&n)).then(|| {

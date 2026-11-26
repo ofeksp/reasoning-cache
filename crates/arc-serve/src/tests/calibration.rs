@@ -81,7 +81,7 @@ fn format_and_version_are_checked() {
     let v2 = file(PROFILE, "0.8", "0.1").replace("\"version\": 1", "\"version\": 2");
     assert!(matches!(parse(&v2), Err(CalibrationError::Version(2))));
     let float = file(PROFILE, "0.8", "0.1").replace("\"version\": 1", "\"version\": 1.0");
-    assert!(matches!(parse(&float), Err(CalibrationError::Parse(_))));
+    assert!(matches!(parse(&float), Err(CalibrationError::Parse { .. })));
 }
 
 #[test]
@@ -104,7 +104,7 @@ fn the_json_is_strict() {
         string,
     ] {
         assert!(
-            matches!(parse(&bad), Err(CalibrationError::Parse(_))),
+            matches!(parse(&bad), Err(CalibrationError::Parse { .. })),
             "{bad}"
         );
     }

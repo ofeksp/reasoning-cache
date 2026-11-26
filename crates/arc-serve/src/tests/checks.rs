@@ -325,7 +325,7 @@ fn values_render_in_their_shortest_form() {
     .unwrap();
     assert_eq!(
         r.text,
-        "L 1, 2, 3 T a, 1, b, 2.5 R 0.25, 2 B false N 1e+300 {{6}} {x}} {{0}}"
+        r#"L [1,2,3] T [["a",1],["b",2.5]] R {"h":0.25,"w":2} B false N 1e+300 {{6}} {x}} {{0}}"#
     );
 }
 
@@ -333,13 +333,16 @@ fn values_render_in_their_shortest_form() {
 fn repeated_list_slot_stops_at_render_byte_cap() {
     let items: Vec<i64> = (100..164).collect();
     let template = "{{1}} ".repeat(10_000);
-    let r = render(&template, &[json!(items)], 1000);
-    assert_eq!(r.unwrap_err(), Reason::RenderTooLarge);
-    // Exactly at the cap renders; one byte more does not.
-    let ok = render("ab{{1}}", &[json!("cd")], 4).unwrap();
-    assert_eq!(ok.text, "abcd");
+    let list = [json!(items)];
     assert_eq!(
-        render("ab{{1}}", &[json!("cd")], 3).unwrap_err(),
+        render(&template, &list, 1000).unwrap_err(),
+        Reason::RenderTooLarge
+    );
+    // Exactly at the cap renders; one byte more does not.
+    let cd = [json!("cd")];
+    assert_eq!(render("ab{{1}}", &cd, 4).unwrap().text, "abcd");
+    assert_eq!(
+        render("ab{{1}}", &cd, 3).unwrap_err(),
         Reason::RenderTooLarge
     );
     assert_eq!(render("abcd", &[], 3).unwrap_err(), Reason::RenderTooLarge);
@@ -430,12 +433,11 @@ fn acceptance_needs_the_fast_accept_or_ts_same_verdict() {
             .answer(&root(json!(8)))
             .unwrap()
     };
-    assert!(answered().needs_equivalence());
-    assert!(answered().accept(Some(Equivalence::Same)).is_ok());
+    assert!(answered().accept(Some(Equivalence::SAME)).is_ok());
     let r = |v| answered().accept(v).unwrap_err().reason;
-    assert_eq!(r(Some(Equivalence::Different)), Reason::NotEquivalent);
+    assert_eq!(r(Some(Equivalence::DIFFERENT)), Reason::NotEquivalent);
     assert_eq!(
-        r(Some(Equivalence::Uncertain)),
+        r(Some(Equivalence::UNCERTAIN)),
         Reason::EquivalenceUncertain
     );
     assert_eq!(r(None), Reason::EquivalenceUncertain);
@@ -444,7 +446,7 @@ fn acceptance_needs_the_fast_accept_or_ts_same_verdict() {
         .unwrap()
         .answer(&root(json!(8)))
         .unwrap();
-    assert!(!fast.needs_equivalence());
+    assert!(fast.checked().fast_accept());
     assert!(fast.accept(None).is_ok());
 }
 
@@ -459,11 +461,14 @@ fn huge_numbers_are_compared_exactly_not_saturated() {
     // A whole float below 2^127 equals its integral numeral.
     let two_126 = "85070591730234615865843651857942052864";
     assert!(check(&e, &q(two_126), outputs(&[json!(2f64.powi(126))]), CAP).is_ok());
-    // 2^127 is not i128::MAX.
+    // A float leaf compares by value, as D37 does: i128::MAX is 2^127 as an f64; an integer
+    // leaf beyond 2^53 compares exactly.
+    let max = i128::MAX.to_string();
+    assert!(check(&e, &q(&max), outputs(&[json!(2f64.powi(127))]), CAP).is_ok());
     let r = check(
         &e,
-        &q(&i128::MAX.to_string()),
-        outputs(&[json!(2f64.powi(127))]),
+        &q("9007199254740993"),
+        outputs(&[json!(9_007_199_254_740_992_u64)]),
         CAP,
     );
     assert_eq!(reason(r), Reason::ValueNotInQuestion);
@@ -471,6 +476,7 @@ fn huge_numbers_are_compared_exactly_not_saturated() {
 
 #[test]
 fn an_empty_slot_marker_is_text() {
-    let r = render("a {{}} b {{1}}", &[json!(4)], CAP).unwrap();
+    let four = [json!(4)];
+    let r = render("a {{}} b {{1}}", &four, CAP).unwrap();
     assert_eq!(r.text, "a {{}} b 4");
 }

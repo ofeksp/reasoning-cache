@@ -174,6 +174,17 @@ pub fn parameters_for(p: &Parameters, input: &str, cfg: &BuilderConfig) -> Vec<S
     problems
 }
 
+/// The slot number of a well-formed slot body at the start of `after` (the text right after a
+/// `{{`): digits without a leading zero, then `}}` (D57 e), with the bytes it spans. The one
+/// slot scanner of Phase 3's checks and serve's render (D67 c).
+#[must_use]
+pub fn slot_number(after: &str) -> Option<(usize, usize)> {
+    let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+    let canonical = digits == 1 || (digits > 1 && !after.starts_with('0'));
+    let k = after[..digits].parse().ok().filter(|_| canonical)?;
+    after[digits..].starts_with("}}").then_some((k, digits + 2))
+}
+
 /// Whether `template` keeps a letter or digit (Unicode alphabetic or numeric, so non-Latin
 /// text counts) outside its well-formed slots (`{{`, digits without a leading zero, `}}`;
 /// D57 f).
@@ -184,12 +195,7 @@ fn literal_text_left(template: &str) -> bool {
             return true;
         }
         let after = &rest[at + 2..];
-        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
-        let canonical = digits == 1 || (digits > 1 && !after.starts_with('0'));
-        rest = match after[digits..].strip_prefix("}}") {
-            Some(tail) if canonical => tail,
-            _ => after,
-        };
+        rest = slot_number(after).map_or(after, |(_, len)| &after[len..]);
     }
     rest.chars().any(char::is_alphanumeric)
 }
@@ -292,35 +298,28 @@ fn template_slots(template: &str, n: usize, problems: &mut Capped) -> Vec<bool> 
         }
         let start = at + 2;
         let after = &template[start..];
-        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
-        let canonical = digits == 1 || !after.starts_with('0');
-        match after[..digits].parse::<usize>() {
-            Ok(k) if canonical && after[digits..].starts_with("}}") => {
-                if let Some(used) = k.checked_sub(1).and_then(|i| found.get_mut(i)) {
-                    *used = true;
-                } else {
-                    problems.push(|| {
-                        format!(
-                            "the template has slot {{{{{k}}}}}, outside 1..={n} ({n} parameters)"
-                        )
-                    });
-                }
-                from = start + digits + 2;
-            }
-            _ => {
+        if let Some((k, len)) = slot_number(after) {
+            if let Some(used) = k.checked_sub(1).and_then(|i| found.get_mut(i)) {
+                *used = true;
+            } else {
                 problems.push(|| {
-                    let shown: String = after.chars().take(12).collect();
-                    format!(
-                        "the template has a malformed slot at \"{{{{{shown}\"; write slots as \
-                         {{{{1}}}}..{{{{{n}}}}}"
-                    )
+                    format!("the template has slot {{{{{k}}}}}, outside 1..={n} ({n} parameters)")
                 });
-                // Skip this slot's own `}}`, if it closes before the next `{{`.
-                from = match next_brace(bytes, start) {
-                    Some((close, false)) => close + 2,
-                    _ => start,
-                };
             }
+            from = start + len;
+        } else {
+            problems.push(|| {
+                let shown: String = after.chars().take(12).collect();
+                format!(
+                    "the template has a malformed slot at \"{{{{{shown}\"; write slots as \
+                         {{{{1}}}}..{{{{{n}}}}}"
+                )
+            });
+            // Skip this slot's own `}}`, if it closes before the next `{{`.
+            from = match next_brace(bytes, start) {
+                Some((close, false)) => close + 2,
+                _ => start,
+            };
         }
     }
     found
@@ -595,6 +594,10 @@ pub struct Numeral {
     pub value: f64,
     /// The exact value when it is an integer that fits an `i128`.
     pub exact: Option<i128>,
+    /// Byte offsets of its digits (sign and currency symbol excluded) in the text.
+    pub start: usize,
+    /// End (exclusive) of its digits, exponent included.
+    pub end: usize,
 }
 
 /// The value of every numeral in `text` that is not part of a word: an optional `-` or `\u{2212}`
@@ -672,6 +675,8 @@ pub fn numerals(text: &str) -> Vec<Numeral> {
             out.push(Numeral {
                 value: if negative { -v } else { v },
                 exact: exact.map(|j| if negative { -j } else { j }),
+                start,
+                end: i,
             });
         }
     }
@@ -704,26 +709,32 @@ fn exact_integer(num: &str) -> Option<i128> {
     Some(value)
 }
 
-/// Whether `needle` occurs in `hay` as a standalone token: not inside a word, and not as the
-/// whole or fractional part of a longer decimal. Every occurrence is tried, overlapping ones
-/// included. Case-sensitive: callers lowercase both sides. Public for serve's text accounting
-/// (D67 c).
-#[must_use]
-pub fn contains_token(hay: &str, needle: &str) -> bool {
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+/// Whether `needle` occurs in `hay` as a standalone token ([`is_standalone`]). Every
+/// occurrence is tried, overlapping ones included.
+fn contains_token(hay: &str, needle: &str) -> bool {
     hay.char_indices()
         .filter(|(i, _)| hay[*i..].starts_with(needle))
-        .any(|(i, _)| {
-            let mut before = hay[..i].chars().rev();
-            let mut after = hay[i + needle.len()..].chars();
-            let (b1, b2) = (before.next(), before.next());
-            let (a1, a2) = (after.next(), after.next());
-            !(b1.is_some_and(word)
-                || a1.is_some_and(word)
-                || (b1 == Some('.') && digit(b2))
-                || (a1 == Some('.') && digit(a2)))
-        })
+        .any(|(i, _)| is_standalone(hay, i, i + needle.len()))
+}
+
+/// Whether `hay[start..end]` is a standalone token: not inside a word, and not the whole or
+/// fractional part of a longer decimal. Case-sensitive: callers lowercase both sides. Public
+/// for serve's text accounting (D67 c); `false` when the bounds are not char boundaries.
+#[must_use]
+pub fn is_standalone(hay: &str, start: usize, end: usize) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+    let (Some(head), Some(tail)) = (hay.get(..start), hay.get(end..)) else {
+        return false;
+    };
+    let mut before = head.chars().rev();
+    let mut after = tail.chars();
+    let (b1, b2) = (before.next(), before.next());
+    let (a1, a2) = (after.next(), after.next());
+    !(b1.is_some_and(word)
+        || a1.is_some_and(word)
+        || (b1 == Some('.') && digit(b2))
+        || (a1 == Some('.') && digit(a2)))
 }
 
 #[cfg(test)]

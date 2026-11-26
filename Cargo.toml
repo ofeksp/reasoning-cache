@@ -21,6 +21,9 @@ arc-core = { path = "crates/arc-core" }
 arc-embed = { path = "crates/arc-embed" }
 arc-host = { path = "crates/arc-host" }
 arc-llm = { path = "crates/arc-llm" }
+# Multi-pattern search: serve matches every text leaf against the question in one pass (D67 c,
+# linear in the question). Already in the tree via `regex`. No `perf-literal`.
+aho-corasick = { version = "1.1.5", default-features = false, features = ["std"] }
 # EmbeddingGemma v1 on the CPU (D33, D59): tensors and the few nn ops (RoPE, softmax) the
 # encoder needs. No default features: no CUDA, Metal, MKL or Accelerate. Safetensors are read
 # only from in-memory bytes (`candle_core::safetensors::load_buffer`), never mmap.

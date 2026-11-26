@@ -6,10 +6,11 @@
 //! that is this project's policy (D67), and every refusal here is a [`Reason`] that sends the
 //! question to S.
 //!
-//! - **IS1** ([`select`]): the question is scored against every entry key (the template and the
-//!   seed query of each entry, §2.2.1 registration), keys are grouped by entry, and the best
-//!   entry must meet the calibrated threshold and lead every other entry by the calibrated
-//!   margin ([`Calibration`], bound to one embedder profile; D1, D2).
+//! - **IS1** ([`score_keys`], [`Scores::select`]): the question is scored against every entry
+//!   key (the template and the seed query of each entry, §2.2.1 registration), keys are
+//!   grouped by entry, and the best entry must meet the calibrated threshold and lead every
+//!   other entry by the calibrated margin ([`Calibration`], bound to one embedder profile;
+//!   D1, D2).
 //! - **After IS2** ([`check`]): T's values must fit the entry's contracts (D3), the template
 //!   rendered with them must fit `max_query_bytes` (D5) and account for every number of the
 //!   question, and the reverse (D4); the tuple is labelled `witnessed` or `extrapolated` (D6).
@@ -34,9 +35,9 @@ pub use calibration::{
 };
 pub use check::{
     Accounting, Answered, Checked, Coverage, Equivalence, Fallback, MAX_ANSWER_BYTES, ServedAnswer,
-    check,
+    ValueCheck, check,
 };
-pub use select::{EntryScore, KeyScore, Margin, Scores, Selection, score_keys, select};
+pub use select::{Score, Scores, Selection, score_keys};
 
 use std::fmt;
 
@@ -86,29 +87,6 @@ pub enum Reason {
 }
 
 impl Reason {
-    /// Every reason, in pipeline order.
-    pub const ALL: [Self; 19] = [
-        Self::NoEntry,
-        Self::BelowThreshold,
-        Self::AmbiguousMatch,
-        Self::ExtractionInvalid,
-        Self::ExtractionError,
-        Self::ValueType,
-        Self::ValueRange,
-        Self::Condition,
-        Self::UncheckedCondition,
-        Self::RenderTooLarge,
-        Self::UnexplainedNumber,
-        Self::ValueNotInQuestion,
-        Self::RunFailed,
-        Self::CacheFault,
-        Self::AnswerMissing,
-        Self::AnswerKind,
-        Self::NotEquivalent,
-        Self::EquivalenceUncertain,
-        Self::CacheCap,
-    ];
-
     /// The kebab-case code (spec D67).
     pub fn code(self) -> &'static str {
         match self {

@@ -182,6 +182,7 @@ dependencies = [
 name = "arc-serve"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "arc-build",
  "arc-core",
  "arc-embed",
