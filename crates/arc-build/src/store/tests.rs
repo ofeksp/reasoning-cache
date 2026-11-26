@@ -70,6 +70,7 @@ impl Fixture {
             gate: Arc::new(SourceGate::default()),
             config: Arc::clone(&self.config),
             embedder: Arc::clone(&self.embedder),
+            embedder_identity: EmbedderIdentity::for_tests(256),
             entry_min_score: 0.5,
         }
     }
@@ -83,7 +84,8 @@ impl Fixture {
     }
 
     fn try_save(&self, library: &FunctionLibrary, entries: &EntryPoints) -> Result<(), StoreError> {
-        self.store().save(library, entries, &self.exec)
+        self.store()
+            .save(library, entries, &self.exec, &provenance(None))
     }
 
     fn manifest_path(&self) -> PathBuf {
@@ -593,23 +595,586 @@ async fn a_reloaded_cache_resaves_identically() {
     assert_eq!(fs::read(f.manifest_path()).unwrap(), saved);
 }
 
-/// M4/07b S3: a version-1 manifest (sorted lists, from before registration order was kept)
-/// is refused before any component is read or compiled.
+/// M4/07b S3, C2 (D67 b): a version-1 or version-2 manifest (no provenance, contracts or tested
+/// tuples) is refused before any component is read or compiled, saying to rebuild.
 #[tokio::test]
-async fn a_version_1_manifest_is_refused() {
+async fn a_version_1_or_2_manifest_is_refused() {
     let f = fixture().await;
     f.save();
-    assert_eq!(VERSION, 2);
-    f.edit(|m| m["version"] = json!(1));
+    assert_eq!(VERSION, 3);
     // A missing component would be an I/O error if the loader got that far.
     fs::remove_file(f.component(ADD_RS)).unwrap();
-    match f.load() {
-        Err(StoreError::UnsupportedVersion {
-            found: 1,
-            supported: 2,
-        }) => {}
-        other => panic!("expected UnsupportedVersion, got {other:?}"),
+    for old in [1, 2] {
+        f.edit(|m| m["version"] = json!(old));
+        match f.load() {
+            Err(
+                e @ StoreError::UnsupportedVersion {
+                    found,
+                    supported: 3,
+                },
+            ) if found == old => {
+                assert!(e.to_string().ends_with("rebuild the cache"), "{e}");
+            }
+            other => panic!("expected UnsupportedVersion, got {other:?}"),
+        }
     }
+}
+
+/// The provenance of the fixture's build: fake clients with the default roles, the fixture's
+/// test embedder identity, no primitives; S declared as `source`.
+fn provenance(source: Option<&str>) -> Provenance {
+    let client = Arc::new(LlmClient::fake(
+        RoleConfigs::defaults(),
+        FakeTransport::new(),
+    ));
+    let identity = EmbedderIdentity::for_tests(256);
+    Provenance::new(source, &client, &client, &identity, false).unwrap()
+}
+
+/// C0, C1 (D67 b): a v3 manifest records the provenance (each role's configured model and
+/// fallbacks, S as `unknown` when undeclared, never its default; the embedder; primitives) and
+/// each entry's contracts, answer output and tested tuples; it loads back to the same record
+/// and provenance, and re-saves byte-identically.
+#[tokio::test]
+async fn v3_round_trip_records_provenance_and_entry_fields() {
+    let f = fixture().await;
+    let mut roles = RoleConfigs::defaults();
+    roles.get_mut(Role::Judge).fallbacks = vec!["claude-sonnet-5-5".into()];
+    let (models, judge) = (
+        Arc::new(LlmClient::fake(
+            RoleConfigs::defaults(),
+            FakeTransport::new(),
+        )),
+        Arc::new(LlmClient::fake(roles, FakeTransport::new())),
+    );
+    let identity = EmbedderIdentity::for_tests(256);
+    let declared = Provenance::new(None, &models, &judge, &identity, true).unwrap();
+    f.store()
+        .save(&f.library, &f.entries, &f.exec, &declared)
+        .unwrap();
+    let saved = fs::read(f.manifest_path()).unwrap();
+    let m = f.manifest();
+    let keys: Vec<&String> = m.as_object().unwrap().keys().collect();
+    assert_eq!(keys.len(), 5);
+    let model = |id: &str, fallbacks: &[&str]| json!({"model": id, "fallbacks": fallbacks});
+    assert_eq!(
+        m["provenance"],
+        json!({
+            "models": {
+                "source": model("unknown", &[]),
+                "builder": model(Role::Builder.default_model(), &[]),
+                "judge": model(Role::Judge.default_model(), &["claude-sonnet-5-5"]),
+                "target": model(Role::Target.default_model(), &[]),
+            },
+            "embedder": {"profile": identity.profile(), "dim": 256},
+            "primitives": true,
+        })
+    );
+    assert_eq!(identity.profile().len(), 64);
+    assert!(!identity.profile().bytes().any(|b| b.is_ascii_uppercase()));
+    let e = &m["entry_points"][0];
+    let contracts = crate::test_support::seed_contracts();
+    assert_eq!(e["contracts"], serde_json::to_value(&contracts).unwrap());
+    assert_eq!(e["answer_output"], json!("total apples picked"));
+    assert_eq!(e["tested"], json!([[24, 0.5]]));
+
+    let loaded = f.load().unwrap();
+    assert_eq!(loaded.provenance, declared);
+    let other = provenance(None);
+    assert_ne!(
+        loaded.provenance, other,
+        "equality compares the recorded fields"
+    );
+    assert_eq!(
+        loaded.provenance.model(Role::Source),
+        Some(("unknown", &[][..]))
+    );
+    assert!(loaded.provenance.primitives());
+    assert!(
+        !provenance(None).primitives(),
+        "a build without primitives says so"
+    );
+    let record = loaded.entry_points.registry().get_exact(QUERY).unwrap();
+    assert_eq!(**record, good_record(&f));
+    assert_eq!(record.contracts, contracts);
+    let store = f.store();
+    (store.save(
+        &loaded.library,
+        &loaded.entry_points,
+        &f.exec,
+        &loaded.provenance,
+    ))
+    .unwrap();
+    assert_eq!(fs::read(f.manifest_path()).unwrap(), saved);
+}
+
+/// C2 (D67 b): a manifest of another embedder profile or dimension is refused with both
+/// identities (hex) before any component is read or compiled.
+#[tokio::test]
+async fn embedder_mismatch_is_refused_before_compile() {
+    let f = fixture().await;
+    f.save();
+    fs::remove_file(f.component(ADD_RS)).unwrap();
+    let ours = EmbedderIdentity::for_tests(256);
+    for other in [128, 512].map(EmbedderIdentity::for_tests) {
+        let mut env = f.load_env();
+        env.embedder_identity = other.clone();
+        env.embedder = Arc::new(FakeEmbedder::new(other.dim()).unwrap());
+        match f.store().load(&env) {
+            Err(e @ StoreError::EmbedderMismatch { .. }) => {
+                let text = e.to_string();
+                assert!(text.contains(ours.profile()), "{text}");
+                assert!(text.contains(other.profile()), "{text}");
+                assert!(text.contains(&format!("(dim {})", other.dim())), "{text}");
+            }
+            other => panic!("expected EmbedderMismatch, got {other:?}"),
+        }
+    }
+    // Same dimension, another profile (a real profile's id).
+    let mut env = f.load_env();
+    let real = EmbeddingProfile::pinned_gemma(256).unwrap();
+    env.embedder_identity = EmbedderIdentity::of(&real);
+    assert_eq!(env.embedder_identity.dim(), 256);
+    let err = f.store().load(&env).unwrap_err();
+    assert!(
+        matches!(err, StoreError::EmbedderMismatch { .. }),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains(real.id().as_str()), "{err}");
+    // The caller's identity is not its embedder's (C2 amended, r1): refused first.
+    let mut env = f.load_env();
+    env.embedder = Arc::new(FakeEmbedder::new(128).unwrap());
+    let err = f.store().load(&env).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::IdentityMismatch {
+                identity_dim: 256,
+                embedder_dim: 128
+            }
+        ),
+        "{err:?}"
+    );
+    // The manifest's own dimension changed under the same profile.
+    let saved = fs::read(f.manifest_path()).unwrap();
+    f.edit(|m| m["provenance"]["embedder"]["dim"] = json!(128));
+    let err = f.load().unwrap_err();
+    assert!(
+        matches!(err, StoreError::EmbedderMismatch { .. }),
+        "{err:?}"
+    );
+    // A profile that is not 64 lower hex is refused without being echoed (Codex m8, sec L2).
+    fs::write(f.manifest_path(), &saved).unwrap();
+    f.edit(|m| m["provenance"]["embedder"]["profile"] = json!("\u{1b}[2J FAKE\nline"));
+    let text = f.load().unwrap_err().to_string();
+    assert!(text.contains("not 64 lower hex"), "{text}");
+    assert!(!text.contains('\u{1b}') && !text.contains('\n') && !text.contains("FAKE"));
+}
+
+/// C2 (D67 b): each entry rule of a v3 manifest refuses the load (`EntryInvalid`, naming the
+/// rule): contracts B2 would refuse, one contract too few, tested tuples no build writes (none,
+/// more than `1 + max N`, of the wrong arity, breaking the contracts, a non-canonical integer
+/// leaf, a repeat by value, a seed breaking the `mixed` rule), and an answer output that is not
+/// the root's single planned output (another name, or null).
+#[tokio::test]
+async fn load_rechecks_entry_contracts_answer_and_tested() {
+    let f = fixture().await;
+    f.save();
+    let saved = fs::read(f.manifest_path()).unwrap();
+    type Edit = Box<dyn Fn(&mut Value)>;
+    let tested =
+        |t: Value| -> Edit { Box::new(move |m| m["entry_points"][0]["tested"] = t.clone()) };
+    let twelve: Vec<Value> = (0..12).map(|k| json!([k, 0.5])).collect();
+    let mixed = |m: &mut Value, t: Value| {
+        m["entry_points"][0]["contracts"]["parameters"][0] =
+            json!({"kind": "mixed", "shape": "list", "min": null, "max": null});
+        m["entry_points"][0]["tested"] = t;
+    };
+    let cases: Vec<(&str, &str, Edit)> = vec![
+        (
+            "min above max",
+            "parameter {{1}} min 5 is greater than its max 1",
+            Box::new(|m| {
+                let c = &mut m["entry_points"][0]["contracts"]["parameters"][0];
+                (c["min"], c["max"]) = (json!(5), json!(1));
+            }),
+        ),
+        (
+            "bounds on a text answer",
+            "the answer has min, but kind text has no bounds",
+            Box::new(|m| m["entry_points"][0]["contracts"]["answer"]["kind"] = json!("text")),
+        ),
+        (
+            "condition slot out of range",
+            "names slot {{3}}, outside 1..=2",
+            Box::new(|m| {
+                m["entry_points"][0]["contracts"]["conditions"] =
+                    json!([{"relation": "at_most", "first": 1, "second": 3}]);
+            }),
+        ),
+        (
+            "a contract missing",
+            "there are 1 contracts for 2 parameters",
+            Box::new(|m| {
+                let p = &mut m["entry_points"][0]["contracts"]["parameters"];
+                p.as_array_mut().unwrap().pop();
+                m["entry_points"][0]["tested"] = json!([[24]]);
+            }),
+        ),
+        (
+            "no tuples",
+            "there are 0 tested tuples, not 1 to 11",
+            tested(json!([])),
+        ),
+        (
+            "12 tuples",
+            "there are 12 tested tuples, not 1 to 11",
+            tested(json!(twelve)),
+        ),
+        (
+            "tuple arity",
+            "tested tuple 2 breaks the contracts: there are 1 values for 2 parameters",
+            tested(json!([[24, 0.5], [24]])),
+        ),
+        (
+            "tuple breaks a bound",
+            "tested tuple 2 breaks the contracts",
+            tested(json!([[24, 0.5], [-3, 0.5]])),
+        ),
+        (
+            "tuple breaks a kind",
+            "tested tuple 1 breaks the contracts",
+            tested(json!([[2.5, 0.5]])),
+        ),
+        (
+            "tuple breaks a condition",
+            "tested tuple 1 breaks the contracts: the values break condition 1",
+            Box::new(|m| {
+                m["entry_points"][0]["contracts"]["conditions"] =
+                    json!([{"relation": "at_most", "first": 1, "second": 2}]);
+            }),
+        ),
+        (
+            "non-canonical integer",
+            "tested tuple 1 has an integer leaf not written as a JSON integer",
+            tested(json!([[24.0, 0.5]])),
+        ),
+        (
+            "a repeat",
+            "tested tuple 2 repeats an earlier tuple",
+            tested(json!([[24, 0.5], [24, 0.5]])),
+        ),
+        (
+            "a repeat by value",
+            "tested tuple 3 repeats an earlier tuple",
+            tested(json!([[24, 0.5], [12, 2], [12, 2.0]])),
+        ),
+        (
+            "a homogeneous mixed seed",
+            "tested tuple 1 (the seed) breaks a seed rule",
+            Box::new(move |m| mixed(m, json!([[[1, 2], 0.5], [["a", 1], 0.5]]))),
+        ),
+        (
+            "another answer output",
+            "the answer output is not the root's single planned output",
+            Box::new(|m| m["entry_points"][0]["answer_output"] = json!("the sum")),
+        ),
+        (
+            "no answer output for a single output",
+            "the answer output is not the root's single planned output",
+            Box::new(|m| m["entry_points"][0]["answer_output"] = Value::Null),
+        ),
+    ];
+    for (case, needle, change) in cases {
+        fs::write(f.manifest_path(), &saved).unwrap();
+        f.edit(change);
+        match f.load() {
+            Err(StoreError::EntryInvalid { problems, .. }) => {
+                assert!(
+                    problems.iter().any(|p| p.contains(needle)),
+                    "{case}: {problems:?}"
+                );
+            }
+            other => panic!("{case}: expected EntryInvalid, got {other:?}"),
+        }
+    }
+    // The unedited manifest loads (each case above broke exactly one rule), and so does a
+    // mixed seed holding a number and a text with a homogeneous later extraction.
+    fs::write(f.manifest_path(), &saved).unwrap();
+    f.load().unwrap();
+    f.edit(|m| mixed(m, json!([[["a", 1], 0.5], [[1, 2], 0.5]])));
+    f.load().unwrap();
+    fs::write(f.manifest_path(), &saved).unwrap();
+    // 1 + max N distinct tuples load.
+    let eleven: Vec<Value> = (0..11).map(|k| json!([k, 0.5])).collect();
+    f.edit(|m| m["entry_points"][0]["tested"] = json!(eleven));
+    f.load().unwrap();
+    // With several planned outputs the answer output must be null.
+    fs::write(f.manifest_path(), &saved).unwrap();
+    f.edit(|m| {
+        let i = (m["functions"].as_array().unwrap().iter())
+            .position(|r| r["description"] == ROOT_DESC)
+            .unwrap();
+        m["functions"][i]["outputs"] = json!(["total apples picked", "item count"]);
+    });
+    assert!(matches!(f.load(), Err(StoreError::EntryInvalid { .. })));
+    f.edit(|m| m["entry_points"][0]["answer_output"] = Value::Null);
+    f.load().unwrap();
+}
+
+/// C2 (D45 b, D67 b): every v3 field must be present; an explicit null is read where allowed.
+/// A missing `min`, `max`, `answer_output`, `tested` or `provenance` is `Malformed`.
+#[tokio::test]
+async fn missing_v3_fields_are_refused() {
+    let f = fixture().await;
+    f.save();
+    let saved = fs::read(f.manifest_path()).unwrap();
+    let remove = |path: &[&str], key: &'static str| {
+        let path: Vec<String> = path.iter().map(|s| (*s).to_owned()).collect();
+        move |m: &mut Value| {
+            let mut at = m;
+            for p in &path {
+                at = match p.parse::<usize>() {
+                    Ok(i) => &mut at[i],
+                    Err(_) => &mut at[p.as_str()],
+                };
+            }
+            assert!(at.as_object_mut().unwrap().remove(key).is_some(), "{key}");
+        }
+    };
+    let contract = ["entry_points", "0", "contracts", "parameters", "0"];
+    let cases: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
+        ("min", Box::new(remove(&contract, "min"))),
+        ("max", Box::new(remove(&contract, "max"))),
+        (
+            "answer max",
+            Box::new(remove(&["entry_points", "0", "contracts", "answer"], "max")),
+        ),
+        (
+            "answer_output",
+            Box::new(remove(&["entry_points", "0"], "answer_output")),
+        ),
+        ("tested", Box::new(remove(&["entry_points", "0"], "tested"))),
+        ("provenance", Box::new(remove(&[], "provenance"))),
+        (
+            "fallbacks",
+            Box::new(remove(&["provenance", "models", "judge"], "fallbacks")),
+        ),
+    ];
+    for (case, change) in cases {
+        fs::write(f.manifest_path(), &saved).unwrap();
+        f.edit(change);
+        assert!(matches!(f.load(), Err(StoreError::Malformed(_))), "{case}");
+    }
+    // An explicit null bound loads (the seed's tuple still fits).
+    fs::write(f.manifest_path(), &saved).unwrap();
+    f.edit(|m| m["entry_points"][0]["contracts"]["parameters"][0]["min"] = Value::Null);
+    let loaded = f.load().unwrap();
+    let record = loaded.entry_points.registry().get_exact(QUERY).unwrap();
+    assert_eq!(record.contracts.parameters[0].min, None);
+}
+
+/// C1 (D67 b, Codex r1 B1): the whole serialised manifest passes the secret scan before it is
+/// written: a key-like text in a tested tuple, or in a loaded (signed) provenance being saved
+/// again, refuses the save and leaves the destination as it was.
+#[tokio::test]
+async fn save_refuses_secret_in_tested_or_reloaded_provenance() {
+    let key = ["sk", "ant", "api03", "SYNTHETIC"].join("-");
+    let f = fixture().await;
+    let mut record = good_record(&f);
+    record.tested.push(vec![json!(key), json!(0.5)]);
+    let template = record.template.clone();
+    let entries = forged(&f, &[(record, vec![template, QUERY.to_owned()])]);
+    let r = f.try_save(&f.library, &entries);
+    assert!(matches!(r, Err(StoreError::SecretDetected)), "{r:?}");
+    assert!(!f.manifest_path().exists(), "nothing written");
+
+    f.save();
+    f.edit(|m| m["provenance"]["models"]["source"]["model"] = json!(key.to_uppercase()));
+    let before = fs::read(f.manifest_path()).unwrap();
+    let loaded = f.load().unwrap();
+    let r = (f.store()).save(
+        &loaded.library,
+        &loaded.entry_points,
+        &f.exec,
+        &loaded.provenance,
+    );
+    assert!(matches!(r, Err(StoreError::SecretDetected)), "{r:?}");
+    assert_eq!(fs::read(f.manifest_path()).unwrap(), before, "unchanged");
+}
+
+/// C1 (reviewer-tests r1): B's and T's models and chains come from the models client, J's from
+/// the judge client; a declared S id is recorded as given, never S's default.
+#[test]
+fn roles_come_from_their_clients_and_a_declared_source_is_kept() {
+    let identity = EmbedderIdentity::for_tests(256);
+    let mut roles = RoleConfigs::defaults();
+    roles.get_mut(Role::Target).fallbacks = vec!["t-fallback".into()];
+    roles.get_mut(Role::Builder).fallbacks = vec!["b-fallback".into()];
+    roles.get_mut(Role::Judge).fallbacks = vec!["not-this-one".into()];
+    let models = Arc::new(LlmClient::fake(roles, FakeTransport::new()));
+    let judge = Arc::new(LlmClient::fake(
+        RoleConfigs::defaults(),
+        FakeTransport::new(),
+    ));
+    let p = Provenance::new(Some("claude-x-1"), &models, &judge, &identity, false).unwrap();
+    assert_eq!(
+        p.model(Role::Target).unwrap().1,
+        &["t-fallback".to_owned()][..]
+    );
+    assert_eq!(
+        p.model(Role::Builder).unwrap().1,
+        &["b-fallback".to_owned()][..]
+    );
+    assert_eq!(p.model(Role::Judge).unwrap().1, &[] as &[String]);
+    assert_eq!(p.model(Role::Source), Some(("claude-x-1", &[][..])));
+    assert_eq!(p.model(Role::Generator), None);
+}
+
+/// C1 (reviewer-tests r1): odd numbers in contracts and tuples (`-0.0`, `1e300`, 2^53 + 1,
+/// `1e-300`) survive load and re-save as a fixpoint.
+#[tokio::test]
+async fn odd_numbers_resave_identically() {
+    let f = fixture().await;
+    f.save();
+    f.edit(|m| {
+        let e = &mut m["entry_points"][0];
+        e["contracts"]["parameters"][1]["max"] = json!(1e300);
+        e["contracts"]["parameters"][1]["min"] = json!(-0.0);
+        e["contracts"]["parameters"][0]["max"] = json!(9_007_199_254_740_993_u64);
+        e["tested"] = json!([[24, 0.5], [7, 0.1], [9_007_199_254_740_992_u64, 1e-300]]);
+    });
+    let a = f.load().unwrap();
+    f.store()
+        .save(&a.library, &a.entry_points, &f.exec, &a.provenance)
+        .unwrap();
+    let first = fs::read(f.manifest_path()).unwrap();
+    let b = f.load().unwrap();
+    f.store()
+        .save(&b.library, &b.entry_points, &f.exec, &b.provenance)
+        .unwrap();
+    assert_eq!(fs::read(f.manifest_path()).unwrap(), first);
+}
+
+/// C1, C2 (D67 b): a model id outside `[A-Za-z0-9._:-]{1,64}` is refused when a provenance is
+/// made (a declared S id, a role's model or fallback) and when a manifest holding one loads.
+#[tokio::test]
+async fn model_ids_outside_the_pattern_are_refused() {
+    let identity = EmbedderIdentity::for_tests(256);
+    let fake = || {
+        Arc::new(LlmClient::fake(
+            RoleConfigs::defaults(),
+            FakeTransport::new(),
+        ))
+    };
+    let refused = |r: Result<Provenance, StoreError>| match r {
+        Err(StoreError::Provenance { problems }) => problems,
+        other => panic!("expected Provenance, got {other:?}"),
+    };
+    let mut roles = RoleConfigs::defaults();
+    roles.get_mut(Role::Builder).fallbacks = vec!["m".into(); MAX_FALLBACKS + 1];
+    let chain = Arc::new(LlmClient::fake(roles.clone(), FakeTransport::new()));
+    let problems = refused(Provenance::new(None, &chain, &fake(), &identity, false));
+    assert_eq!(
+        problems,
+        ["the builder fallback chain has 9 models, over the cap of 8"]
+    );
+    roles.get_mut(Role::Builder).fallbacks.pop();
+    let chain = Arc::new(LlmClient::fake(roles, FakeTransport::new()));
+    Provenance::new(None, &chain, &fake(), &identity, false).unwrap();
+    let long = "m".repeat(65);
+    for bad in [
+        "",
+        "claude opus",
+        "claude/opus",
+        "opus\n",
+        "ópus",
+        long.as_str(),
+    ] {
+        let problems = refused(Provenance::new(
+            Some(bad),
+            &fake(),
+            &fake(),
+            &identity,
+            false,
+        ));
+        assert_eq!(problems.len(), 1, "{bad:?}");
+        assert!(problems[0].contains("source"), "{problems:?}");
+        if !bad.is_empty() {
+            assert!(
+                !problems[0].contains(bad),
+                "the id is not echoed: {problems:?}"
+            );
+        }
+    }
+    let ok = "m".repeat(64);
+    for good in ["claude-opus-5-5", "a.b_c:d-1", ok.as_str()] {
+        Provenance::new(Some(good), &fake(), &fake(), &identity, false).unwrap();
+    }
+    let mut roles = RoleConfigs::defaults();
+    roles.get_mut(Role::Target).fallbacks = vec!["bad id".into()];
+    let target = Arc::new(LlmClient::fake(roles, FakeTransport::new()));
+    let problems = refused(Provenance::new(None, &target, &fake(), &identity, false));
+    assert!(problems[0].contains("target"), "{problems:?}");
+    let mut roles = RoleConfigs::defaults();
+    roles.get_mut(Role::Judge).model = "bad id".into();
+    let judge = Arc::new(LlmClient::fake(roles, FakeTransport::new()));
+    let problems = refused(Provenance::new(None, &fake(), &judge, &identity, false));
+    assert!(problems[0].contains("judge"), "{problems:?}");
+
+    let f = fixture().await;
+    f.save();
+    f.edit(|m| m["provenance"]["models"]["builder"]["fallbacks"] = json!(["x y"]));
+    assert!(matches!(f.load(), Err(StoreError::Provenance { .. })));
+}
+
+/// C1 (D67 b, spec review B7): a provenance that may hold a secret (a key-like declared S id or
+/// fallback, any case) is refused before anything is written; the manifest never holds it.
+#[tokio::test]
+async fn configured_test_key_absent_from_manifest() {
+    let key = "sk-ant-api03-SYNTHETICTESTKEY0123456789";
+    let identity = EmbedderIdentity::for_tests(256);
+    let fake = || {
+        Arc::new(LlmClient::fake(
+            RoleConfigs::defaults(),
+            FakeTransport::new(),
+        ))
+    };
+    let secret = |r: Result<Provenance, StoreError>| match r {
+        Err(StoreError::Provenance { problems }) => {
+            assert!(
+                problems.iter().any(|p| p.contains("secret")),
+                "{problems:?}"
+            );
+            assert!(!problems.iter().any(|p| p.contains(key)), "{problems:?}");
+        }
+        other => panic!("expected Provenance, got {other:?}"),
+    };
+    secret(Provenance::new(
+        Some(key),
+        &fake(),
+        &fake(),
+        &identity,
+        false,
+    ));
+    let upper = key.to_ascii_uppercase();
+    secret(Provenance::new(
+        Some(&upper),
+        &fake(),
+        &fake(),
+        &identity,
+        false,
+    ));
+    let mut roles = RoleConfigs::defaults();
+    roles.get_mut(Role::Builder).fallbacks = vec![key.into()];
+    let models = Arc::new(LlmClient::fake(roles, FakeTransport::new()));
+    secret(Provenance::new(None, &models, &fake(), &identity, false));
+    // A build with such an id is refused before any call or file (`driver::tests`); a saved
+    // manifest holds no key marker.
+    let f = fixture().await;
+    f.save();
+    let manifest = fs::read_to_string(f.manifest_path()).unwrap();
+    assert!(!manifest.to_ascii_lowercase().contains("sk-ant-"));
 }
 
 /// S2: a directory the store creates is exactly `0700` and the manifest exactly `0600` (both
@@ -622,7 +1187,9 @@ async fn files_are_private_under_permissive_umask() {
     let fresh = CacheStore::new(f.dir.path().join("fresh"), f.key.clone());
     let empty = EntryPoints::new(Arc::clone(&f.embedder), 0.5).unwrap();
     let none = FunctionLibrary::new(Arc::clone(&f.embedder), f.exec.config()).unwrap();
-    fresh.save(&none, &empty, &f.exec).unwrap();
+    fresh
+        .save(&none, &empty, &f.exec, &provenance(None))
+        .unwrap();
     assert_eq!(mode_of(fresh.dir()), 0o700);
     assert_eq!(mode_of(&fresh.dir().join(MANIFEST_FILE)), 0o600);
 
@@ -698,7 +1265,10 @@ async fn save_refuses_foreign_or_mismatched_component() {
     let mut host = HostConfig::default();
     host.max_component_bytes = 10;
     let small = Executor::new(&host).unwrap();
-    let err = f.store().save(&f.library, &f.entries, &small).unwrap_err();
+    let err = f
+        .store()
+        .save(&f.library, &f.entries, &small, &provenance(None))
+        .unwrap_err();
     assert!(
         matches!(err, StoreError::TooLarge { max: 10, .. }),
         "{err:?}"
@@ -823,7 +1393,7 @@ async fn save_checks_dir_and_cap() {
     std::os::unix::fs::symlink(f.dir.path(), &link).unwrap();
     for dir in [link.clone(), with_slash(&link)] {
         let store = CacheStore::new(&dir, f.key.clone());
-        let r = store.save(&f.library, &f.entries, &f.exec);
+        let r = store.save(&f.library, &f.entries, &f.exec, &provenance(None));
         let problem = FileProblem::Symlink;
         assert!(
             matches!(r, Err(StoreError::UnsafeDir { problem: p, .. }) if p == problem),
@@ -840,7 +1410,12 @@ async fn save_checks_dir_and_cap() {
     fs::set_permissions(f.dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     assert!(!f.manifest_path().exists());
 
-    let r = (f.store().with_max_manifest_bytes(10)).save(&f.library, &f.entries, &f.exec);
+    let r = (f.store().with_max_manifest_bytes(10)).save(
+        &f.library,
+        &f.entries,
+        &f.exec,
+        &provenance(None),
+    );
     assert!(
         matches!(r, Err(StoreError::TooLarge { max: 10, .. })),
         "{r:?}"
@@ -1149,15 +1724,15 @@ async fn manifest_cap_and_schema_refusals() {
     assert!(matches!(r, Err(StoreError::WrongFormat { ref found }) if found == "something-else"));
     reset();
     f.edit(|m| {
-        m["version"] = json!(3);
-        m["new_in_v3"] = json!(true);
+        m["version"] = json!(4);
+        m["new_in_v4"] = json!(true);
     });
     let r = f.load();
     assert!(matches!(
         r,
         Err(StoreError::UnsupportedVersion {
-            found: 3,
-            supported: 2
+            found: 4,
+            supported: 3
         })
     ));
 
@@ -1517,7 +2092,12 @@ async fn store_holding_the_key_directory_is_refused() {
     std::os::unix::fs::symlink(&root, &to_root).unwrap();
     for dir in [&key_dir, &root, &to_key, &to_root] {
         let before = (files_in(&key_dir), files_in(&root));
-        let r = CacheStore::new(dir, f.key.clone()).save(&f.library, &f.entries, &f.exec);
+        let r = CacheStore::new(dir, f.key.clone()).save(
+            &f.library,
+            &f.entries,
+            &f.exec,
+            &provenance(None),
+        );
         match &r {
             Err(e @ StoreError::HoldsKey { store, key_dir: k }) => {
                 assert_eq!((store, k), (dir, &key_dir));
@@ -1535,7 +2115,12 @@ async fn store_holding_the_key_directory_is_refused() {
     }
     // A `..` component is refused before anything is created (Codex 2, round 1).
     let dotted = key_dir.join("new").join("..");
-    let r = CacheStore::new(&dotted, f.key.clone()).save(&f.library, &f.entries, &f.exec);
+    let r = CacheStore::new(&dotted, f.key.clone()).save(
+        &f.library,
+        &f.entries,
+        &f.exec,
+        &provenance(None),
+    );
     assert!(
         matches!(r, Err(StoreError::ParentTraversal { .. })),
         "{r:?}"
@@ -1544,7 +2129,12 @@ async fn store_holding_the_key_directory_is_refused() {
     // The paths are shown display-safe.
     let odd = aliases.path().join("odd\u{1b}[2J");
     std::os::unix::fs::symlink(&key_dir, &odd).unwrap();
-    let r = CacheStore::new(&odd, f.key.clone()).save(&f.library, &f.entries, &f.exec);
+    let r = CacheStore::new(&odd, f.key.clone()).save(
+        &f.library,
+        &f.entries,
+        &f.exec,
+        &provenance(None),
+    );
     let shown = r.unwrap_err().to_string();
     assert!(
         !shown.contains('\u{1b}') && shown.contains("odd\\u{1b}[2J"),
@@ -1552,7 +2142,12 @@ async fn store_holding_the_key_directory_is_refused() {
     );
     // A sibling of the key directory (and the fixture's own store) is not refused for it.
     let sibling = root.join("sibling");
-    let r = CacheStore::new(&sibling, f.key.clone()).save(&f.library, &f.entries, &f.exec);
+    let r = CacheStore::new(&sibling, f.key.clone()).save(
+        &f.library,
+        &f.entries,
+        &f.exec,
+        &provenance(None),
+    );
     assert!(!matches!(r, Err(StoreError::HoldsKey { .. })), "{r:?}");
     f.save();
     f.load().unwrap();
@@ -1586,7 +2181,12 @@ async fn save_refuses_a_replaced_key_directory() {
     fs::create_dir(&key_dir).unwrap();
     fs::set_permissions(&key_dir, fs::Permissions::from_mode(0o700)).unwrap();
     for dir in [&moved, &root] {
-        let r = CacheStore::new(dir, f.key.clone()).save(&f.library, &f.entries, &f.exec);
+        let r = CacheStore::new(dir, f.key.clone()).save(
+            &f.library,
+            &f.entries,
+            &f.exec,
+            &provenance(None),
+        );
         assert!(
             matches!(r, Err(StoreError::HoldsKey { .. })),
             "{}: {r:?}",
@@ -1594,7 +2194,12 @@ async fn save_refuses_a_replaced_key_directory() {
         );
         assert!(!dir.join(MANIFEST_FILE).exists());
     }
-    let r = CacheStore::new(&key_dir, f.key.clone()).save(&f.library, &f.entries, &f.exec);
+    let r = CacheStore::new(&key_dir, f.key.clone()).save(
+        &f.library,
+        &f.entries,
+        &f.exec,
+        &provenance(None),
+    );
     assert!(!matches!(r, Err(StoreError::HoldsKey { .. })), "{r:?}");
     // The check on the directory as opened: a store opened after the path check refuses too.
     let opened = File::open(&moved).unwrap();
@@ -1652,7 +2257,12 @@ async fn save_refuses_a_key_directory_swapped_in_before_the_open() {
     let store = key_dir.parent().unwrap().join("fresh");
     let (from, to) = (key_dir.clone(), store.clone());
     BEFORE_OPEN.with(|h| *h.borrow_mut() = Some(Box::new(move || fs::rename(&from, &to).unwrap())));
-    let r = CacheStore::new(&store, f.key.clone()).save(&f.library, &f.entries, &f.exec);
+    let r = CacheStore::new(&store, f.key.clone()).save(
+        &f.library,
+        &f.entries,
+        &f.exec,
+        &provenance(None),
+    );
     BEFORE_OPEN.with(|h| *h.borrow_mut() = None);
     assert!(matches!(r, Err(StoreError::HoldsKey { .. })), "{r:?}");
     assert!(!store.join(MANIFEST_FILE).exists());

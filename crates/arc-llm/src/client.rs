@@ -685,6 +685,15 @@ impl LlmClient {
         }
     }
 
+    /// Whether `text` may hold a secret (D50; a cache manifest's provenance, M5/08c C1): the
+    /// markers a fixture never holds (`sk-ant-`, `x-api-key`, any case) on every client, and
+    /// a live client's own key, found by the recorder's bounded scan (escaped forms too).
+    pub fn may_contain_secret(&self, text: &str) -> bool {
+        crate::replay::has_secret_marker(text)
+            || (self.redactor.as_ref())
+                .is_some_and(|r| crate::scan::may_contain(text, r.0.expose_secret()))
+    }
+
     /// Whether calls cost money.
     pub fn is_paid(&self) -> bool {
         matches!(self.mode, Mode::Paid { .. })

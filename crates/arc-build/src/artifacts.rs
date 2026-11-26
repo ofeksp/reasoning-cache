@@ -104,9 +104,12 @@ pub struct Contract {
     pub kind: Kind,
     /// How the leaves are arranged.
     pub shape: Shape,
-    /// Inclusive lower bound of every leaf, if any.
+    /// Inclusive lower bound of every leaf, if any (a manifest must write it, null for none:
+    /// D45 b, D67 b).
+    #[serde(deserialize_with = "Option::deserialize")]
     pub min: Option<serde_json::Number>,
-    /// Inclusive upper bound of every leaf, if any.
+    /// Inclusive upper bound of every leaf, if any (required as `min`).
+    #[serde(deserialize_with = "Option::deserialize")]
     pub max: Option<serde_json::Number>,
 }
 

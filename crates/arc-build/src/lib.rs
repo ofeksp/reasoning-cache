@@ -95,7 +95,9 @@ pub use root::{
     EntryPointError, EntryPoints, EntryRecord, ParameterSpec, RootError, RootFailReason,
     RootFailure, RootStage, RootTexts, RootValidation, ValidatedRoot,
 };
-pub use store::{CacheStore, LoadEnv, LoadedCache, StoreError, StoreKey};
+pub use store::{
+    CacheStore, EmbedderIdentity, LoadEnv, LoadedCache, Provenance, StoreError, StoreKey,
+};
 pub use summary::{
     AttemptSummary, BuildSummary, FunctionOutcome, FunctionRecord, MedianTries, PhaseTimes,
     RootResult, RootSummary, StopReason, StopRule, StopVerdict, SummaryHandle, TryOutcome,

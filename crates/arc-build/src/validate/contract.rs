@@ -315,6 +315,30 @@ impl Num {
     }
 }
 
+/// Whether `a` and `b` are the same value: numbers compared exactly by value (`2` is `2.0`,
+/// D67 b), arrays and objects element by element, everything else as written.
+#[must_use]
+pub fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => cmp(num(x), num(y)) == Some(Ordering::Equal),
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same_value(x, y))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, v)| y.get(k).is_some_and(|w| same_value(v, w)))
+        }
+        _ => a == b,
+    }
+}
+
+/// Whether two value tuples are the same, slot by slot ([`same_value`]).
+#[must_use]
+pub fn same_tuple(a: &[Value], b: &[Value]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_value(x, y))
+}
+
 /// The exact order of two numbers (`None` only for a NaN, which no JSON number is).
 fn cmp(a: Num, b: Num) -> Option<Ordering> {
     match (a, b) {
@@ -533,7 +557,7 @@ pub fn contracts(c: &Contracts, p: &Parameters, isolation: &Isolation) -> Vec<St
         let fits = broken.is_empty();
         problems.extend(broken.into_iter().map(seed));
         if fits {
-            problems.extend(mixed_seed_problems(c, p));
+            problems.extend(mixed_seed_problems(c, &seeds));
         }
         if c.answer.kind.is_numeric() {
             problems.extend(expected_output_problem(
@@ -545,9 +569,10 @@ pub fn contracts(c: &Contracts, p: &Parameters, isolation: &Isolation) -> Vec<St
     problems
 }
 
-/// A `mixed` contract whose seed holds no number leaf or no text leaf (then one kind would do):
-/// a Phase 3 problem (B1 amended; security R2-N2).
-fn mixed_seed_problems(c: &Contracts, p: &Parameters) -> Vec<String> {
+/// A `mixed` contract whose seed (`seeds`, slot order) holds no number leaf or no text leaf (then
+/// one kind would do): a Phase 3 problem (B1 amended; security R2-N2), and the loader's rule for
+/// a saved entry's Stage 1 tuple (D67 b).
+pub(crate) fn mixed_seed_problems(c: &Contracts, seeds: &[&Value]) -> Vec<String> {
     fn leaves(v: &Value) -> Vec<&Value> {
         match v {
             Value::Array(items) => items.iter().flat_map(leaves).collect(),
@@ -555,10 +580,10 @@ fn mixed_seed_problems(c: &Contracts, p: &Parameters) -> Vec<String> {
             leaf => vec![leaf],
         }
     }
-    (c.parameters.iter().zip(&p.parameters).enumerate())
+    (c.parameters.iter().zip(seeds).enumerate())
         .filter(|(_, (contract, _))| contract.kind == Kind::Mixed)
-        .filter_map(|(i, (_, param))| {
-            let leaves = leaves(&param.value);
+        .filter_map(|(i, (_, seed))| {
+            let leaves = leaves(seed);
             let number = leaves.iter().any(|v| v.is_number());
             let text = leaves.iter().any(|v| v.is_string());
             (!(number && text)).then(|| {

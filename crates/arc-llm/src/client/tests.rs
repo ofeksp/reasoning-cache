@@ -2706,6 +2706,25 @@ async fn structured_model_error_redacts_key() {
     assert_eq!(kinds(&path), [""; 0], "nothing reserved");
 }
 
+/// M5/08c C1: the secret scan a cache manifest's provenance passes before it is written: the
+/// forbidden markers in any case on every client, and a live client's own key (D50).
+#[test]
+fn may_contain_secret_scans_markers_and_the_live_key() {
+    let fake = Arc::new(FakeTransport::new());
+    let free = LlmClient::fake(RoleConfigs::defaults(), Arc::clone(&fake));
+    assert!(!free.may_contain_secret(r#"{"model":"claude-opus-5-5"}"#));
+    assert!(free.may_contain_secret(r#"{"model":"SK-ANT-api03-x"}"#));
+    assert!(free.may_contain_secret("x-API-key"));
+    let key = ["live", "redacted", "marker"].join("-");
+    assert!(!free.may_contain_secret(&key), "a free client has no key");
+    let live = LlmClient {
+        redactor: Some(Arc::new(Redactor(SecretString::from(key.clone())))),
+        ..LlmClient::fake(RoleConfigs::defaults(), fake)
+    };
+    assert!(live.may_contain_secret(&format!(r#"{{"model":"{key}"}}"#)));
+    assert!(!live.may_contain_secret(r#"{"model":"claude-opus-5-5"}"#));
+}
+
 mod call_log;
 
 mod trace;

@@ -187,15 +187,22 @@ needs the contract types of 08b and an `arc-build/src` export, so it waits too.
   lower hex and `dim`) and `primitives` (whether dispatched functions had model primitives at
   build); each entry adds its contracts, conditions, `other_conditions`, answer contract, answer
   output (or null) and `tested`. A model id must match `[A-Za-z0-9._:-]{1,64}` (a declared S id
-  that does not is refused) and the whole provenance passes `arc-llm`'s secret scan before it is
-  written (a hit refuses the save; spec review). No
+  that does not is refused) and the **whole serialised manifest** passes `arc-llm`'s secret scan
+  before it is written (a hit refuses the save and writes nothing; spec review, widened in 08c
+  review: a T value in a tested tuple could carry a key). No
   timestamps, so equal caches still serialise byte-identically (D45 b, D52).
 - [ ] **C2** `load`, after the MAC and before re-embedding or compiling: refuses version 2 (and any
   other) with `UnsupportedVersion` (the CLI adds "rebuild the cache"); refuses a manifest whose
-  embedder profile or dimension differs from the caller's embedder (`EmbedderMismatch`, both ids
-  printed, both hex); refuses (as `EntryInvalid`) a contract, condition or answer contract that
-  B2 would refuse, a tested tuple of the wrong arity or that fails B4's check, an answer output
-  that is not the root's single planned output, and a model id outside C1's pattern.
+  embedder profile or dimension differs from the caller's embedder, or whose caller identity
+  does not match the caller's embedder (`EmbedderMismatch`, both ids printed, both hex; a profile
+  that is not 64 lower hex is refused without being echoed); refuses (as `EntryInvalid`) a
+  contract, condition or answer contract that B2 would refuse, tested tuples that no build
+  writes (none, more than `1 + max N`, duplicates by value, non-canonical integer leaves, the
+  wrong arity, failing B4's check, or a first (Stage 1) tuple breaking B2's seed-only rules such
+  as the `mixed` rule), an answer output that is not the root's single planned output; and (as
+  `Provenance`, which names the role, never the id) a model id outside C1's pattern. Every
+  manifest field must be present (an explicit `null` where allowed), as D45 b requires. Amended
+  in 08c review.
 - [ ] **C3** `BuildEnv` and `LoadEnv` carry the embedder's identity (`EmbeddingProfile` for the
   real and recorded embedders; a dimension-only test identity only under `test-support`), and
   `arc build` passes the one D63 already prints.

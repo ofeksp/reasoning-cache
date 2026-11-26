@@ -148,7 +148,137 @@ fn expected_record(env: &Env) -> EntryRecord {
         digest: module.digest(),
         template: root_analysis().parameters.template,
         parameters: vec![spec(MORNING, "3"), spec(FRACTION, "0.5")],
+        contracts: crate::test_support::seed_contracts(),
+        answer_output: Some(TOTAL.into()),
+        tested: vec![vec![json!(24), json!(0.5)]],
     }
+}
+
+/// C0 (D67 b): the tested tuples are the distinct value tuples, in slot order, of Stage 1 and
+/// each passing Stage 2 round: at most `1 + N`, integer leaves canonical (`30.0` is `30`).
+#[tokio::test]
+async fn tested_tuples_are_distinct_in_slot_order_and_capped() {
+    let env = env();
+    let (seed, thirty) = (phase3_reply(), extracted(30, 0.5));
+    let again = extracted(30.0, 0.5);
+    let o = validate(&[&seed, &thirty, &again], &[PASS; 4], cfg(3, 0), &env).await;
+    let tested = &passed(o.result).record().tested.clone();
+    let tuple = |m: Value, f: Value| vec![m, f];
+    assert_eq!(
+        tested,
+        &[tuple(json!(24), json!(0.5)), tuple(json!(30), json!(0.5))]
+    );
+    // Equal by value in a number slot too (Codex r1 B2): `2` and `2.0` are one tuple.
+    let (two, two_f) = (extracted(12, 2), extracted(12, 2.0));
+    assert!(two_f.contains("2.0"), "{two_f}");
+    let o = validate(&[&two, &two_f], &[PASS; 4], cfg(2, 0), &env).await;
+    let tested = &passed(o.result).record().tested.clone();
+    assert_eq!(
+        tested,
+        &[tuple(json!(24), json!(0.5)), tuple(json!(12), json!(2))]
+    );
+    // All distinct: 1 + N tuples, Stage 1's first, then the rounds in order.
+    let replies = [extracted(30, 0.5), extracted(40, 0.25), extracted(8, 2)];
+    let replies: Vec<&str> = replies.iter().map(String::as_str).collect();
+    let o = validate(&replies, &[PASS; 4], cfg(3, 0), &env).await;
+    let tested = passed(o.result).record().tested.clone();
+    let want = [
+        (24, json!(0.5)),
+        (30, json!(0.5)),
+        (40, json!(0.25)),
+        (8, json!(2)),
+    ];
+    let want: Vec<Vec<Value>> = want.into_iter().map(|(m, f)| tuple(json!(m), f)).collect();
+    assert_eq!(tested, want);
+}
+
+/// A root whose second planned output ("item count") holds the same number as the total.
+fn two_output_root() -> String {
+    let total = r#"store("total apples picked", &number_json(total))?;"#;
+    assert!(ENTRY_RS.contains(total));
+    let both = format!("store(\"item count\", &number_json(total))?;\n    {total}");
+    ENTRY_RS.replace(total, &both)
+}
+
+fn strs(v: &[String]) -> Vec<&str> {
+    v.iter().map(String::as_str).collect()
+}
+
+/// C0 (spec review B6): with several planned outputs the record has no answer output, even when
+/// one of them holds the golden label's number (a match by value could pick an output that
+/// only coincides with the answer).
+#[tokio::test]
+async fn incidental_golden_match_does_not_select_item_count() {
+    let source = two_output_root();
+    let mut case = Case::default();
+    let plan = &mut case.analysis.plan;
+    let root_id = plan.root.clone();
+    let root = plan.functions.iter_mut().find(|f| f.id == root_id).unwrap();
+    root.outputs = vec!["item count".into(), TOTAL.into()];
+    let functions = &case.analysis.plan.functions;
+    let io = |desc: &str| {
+        let f = functions.iter().find(|f| f.description == desc).unwrap();
+        (strs(&f.inputs), strs(&f.outputs))
+    };
+    let (m, a, r) = (io(MULTIPLY_DESC), io(ADD_DESC), io(ROOT_DESC));
+    let host = HostConfig::default();
+    let env = crate::test_support::env_full(
+        &host,
+        &host,
+        Arc::new(FakeEmbedder::new(256).unwrap()),
+        &[
+            (MULTIPLY_DESC, MULTIPLY_RS, &m.0, &m.1),
+            (ADD_DESC, ADD_RS, &a.0, &a.1),
+            (ROOT_DESC, &source, &r.0, &r.1),
+        ],
+    );
+    let case = Case {
+        golden: "36",
+        ..case
+    };
+    let o = validate_case(&case, &[&phase3_reply()], &[PASS], cfg(1, 0), &env).await;
+    let root = passed(o.result);
+    assert_eq!(
+        judged(&o.j[0])["outputs"],
+        json!({"item count": 36, TOTAL: 36})
+    );
+    assert_eq!(root.record().answer_output, None);
+}
+
+/// D67 b (Codex r1 M6): a plan whose root outputs differ from the library entry's is refused
+/// before any call or run, since the saved record would not load.
+#[tokio::test]
+async fn root_validation_refuses_library_output_mismatch() {
+    let source = two_output_root();
+    let case = Case::default();
+    let functions = &case.analysis.plan.functions;
+    let io = |desc: &str| {
+        let f = functions.iter().find(|f| f.description == desc).unwrap();
+        (strs(&f.inputs), strs(&f.outputs))
+    };
+    let (m, a, r) = (io(MULTIPLY_DESC), io(ADD_DESC), io(ROOT_DESC));
+    let both = ["item count", TOTAL];
+    let host = HostConfig::default();
+    let env = crate::test_support::env_full(
+        &host,
+        &host,
+        Arc::new(FakeEmbedder::new(256).unwrap()),
+        &[
+            (MULTIPLY_DESC, MULTIPLY_RS, &m.0, &m.1),
+            (ADD_DESC, ADD_RS, &a.0, &a.1),
+            (ROOT_DESC, &source, &r.0, &both),
+        ],
+    );
+    assert_eq!(r.1, [TOTAL], "the plan lists one output");
+    let o = validate_case(&case, &[&phase3_reply()], &[PASS], cfg(1, 0), &env).await;
+    match o.result {
+        Err(RootError::InvalidInput { problems }) => {
+            let want = "has other outputs in the library than in the plan";
+            assert!(problems.iter().any(|p| p.contains(want)), "{problems:?}");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert_eq!((o.t.len(), o.j.len()), (0, 0));
 }
 
 fn entry_points() -> EntryPoints {
@@ -1287,7 +1417,7 @@ async fn a_narration_only_difference_is_judged_in_stage2() {
         &[
             (MULTIPLY_DESC, MULTIPLY_RS, &[], &[]),
             (ADD_DESC, ADD_RS, &[], &[]),
-            (ROOT_DESC, &root, &[], &[]),
+            (ROOT_DESC, &root, &[], &[TOTAL]),
         ],
         said,
     );

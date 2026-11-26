@@ -31,9 +31,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arc_core::{DescriptionRegistry, RegistryError, Value};
-use arc_embed::{Embedder, OverCap, read_capped};
+use arc_embed::{Embedder, EmbeddingProfile, OverCap, read_capped};
 use arc_host::function_build::component_file_name;
 use arc_host::{CacheModule, ComponentDigest, Executor, HostError, SourceError, SourceGate};
+use arc_llm::{LlmClient, Role, RoleConfig};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
@@ -41,11 +42,13 @@ use sha2::{Digest as _, Sha256};
 
 pub use key::StoreKey;
 
-use crate::artifacts::{Parameter, Parameters};
+use crate::artifacts::{Contracts, Parameter, Parameters};
+use crate::config::MAX_EXTRACTION_ROUND_TRIPS;
 use crate::display::display_safe;
 use crate::library::{FunctionLibrary, LibraryEntry};
 use crate::narration::{self, NarrationError};
 use crate::root::{EntryPoints, EntryRecord, ParameterSpec};
+use crate::validate::contract::same_tuple;
 use crate::{BuilderConfig, prompts, validate};
 
 /// The manifest's file name in the store directory.
@@ -53,9 +56,13 @@ pub const MANIFEST_FILE: &str = "manifest.json";
 /// The manifest's `format` tag.
 pub const FORMAT: &str = "arc-cache-manifest";
 /// The manifest version this build writes and reads.
-/// 2 lists functions and entry points in registration order (D52); 1 sorted them and is
-/// refused.
-pub const VERSION: u64 = 2;
+/// 3 adds the provenance and each entry's contracts, answer output and tested tuples (D67 b);
+/// 2 (registration order, D52) and 1 (sorted) are refused: rebuild the cache.
+pub const VERSION: u64 = 3;
+/// The longest fallback chain (D17) a provenance records per role (D67 b).
+pub const MAX_FALLBACKS: usize = 8;
+/// The provenance's `source` model when the caller declared none (D67 b): never S's default.
+pub const UNKNOWN_SOURCE: &str = "unknown";
 /// The default manifest cap (the whole file, MAC line included), checked before reading.
 pub const DEFAULT_MAX_MANIFEST_BYTES: u64 = 16 << 20;
 /// Echoed manifest strings in errors are cut to this many characters.
@@ -70,8 +77,204 @@ const MAX_ECHO_CHARS: usize = 80;
 struct Manifest {
     format: String,
     version: u64,
+    provenance: ProvenanceJson,
     functions: Vec<FunctionJson>,
     entry_points: Vec<EntryJson>,
+}
+
+/// What a cache was built with (D67 b): no timestamps, so equal caches stay byte-identical.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProvenanceJson {
+    models: ModelsJson,
+    embedder: EmbedderJson,
+    /// Whether dispatched functions had model primitives at build (D46 f).
+    primitives: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelsJson {
+    source: ModelJson,
+    builder: ModelJson,
+    judge: ModelJson,
+    target: ModelJson,
+}
+
+/// A role's configured model id and its fallback chain (D17).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelJson {
+    model: String,
+    fallbacks: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmbedderJson {
+    /// The profile id, 64 lower hex (D63 d).
+    profile: String,
+    dim: usize,
+}
+
+/// The embedder whose vectors a cache holds (D63 d, D67 b): its profile id and dimension.
+/// Real and recorded embedders give their [`EmbeddingProfile`]'s ([`Self::of`]); a
+/// dimension-only identity exists only for tests (`for_tests`, feature `test-support`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbedderIdentity(EmbedderJson);
+
+impl EmbedderIdentity {
+    /// The identity of embeddings made under `profile`.
+    pub fn of(profile: &EmbeddingProfile) -> Self {
+        let profile_id = profile.id().to_string();
+        Self(EmbedderJson {
+            profile: profile_id,
+            dim: profile.dim(),
+        })
+    }
+
+    /// Tests only: a fixed identity for a fake embedder of dimension `dim` (the profile is the
+    /// SHA-256 of a test tag and `dim`, no real profile's).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_tests(dim: usize) -> Self {
+        let profile = hex::encode(Sha256::digest(format!("arc-build test embedder/{dim}")));
+        Self(EmbedderJson { profile, dim })
+    }
+
+    /// The profile id (64 lower hex).
+    pub fn profile(&self) -> &str {
+        &self.0.profile
+    }
+
+    /// The dimension.
+    pub fn dim(&self) -> usize {
+        self.0.dim
+    }
+}
+
+/// What a cache was built with (D67 b), written at the top of the manifest: each role's model
+/// id and fallback chain (`source` as the caller declared it, or [`UNKNOWN_SOURCE`]), the
+/// embedder and whether dispatched functions had model primitives. Only [`Self::new`] (checked)
+/// and the loader make one. Equal when the recorded fields are.
+#[derive(Debug, Clone)]
+pub struct Provenance {
+    json: ProvenanceJson,
+    /// The build's clients, whose secret scan ([`LlmClient::may_contain_secret`]) the whole
+    /// manifest passes at save (D67 b); none for a loaded provenance (markers only).
+    scanners: Vec<Arc<LlmClient>>,
+}
+
+impl PartialEq for Provenance {
+    fn eq(&self, other: &Self) -> bool {
+        self.json == other.json
+    }
+}
+
+impl Eq for Provenance {}
+
+impl Provenance {
+    /// The provenance of a build whose B and T are `models`' roles and J is `judge`'s, of S
+    /// declared as `source` (`None`: [`UNKNOWN_SOURCE`]). Refused ([`StoreError::Provenance`])
+    /// when a model id is not `[A-Za-z0-9._:-]{1,64}`, a fallback chain is longer than
+    /// [`MAX_FALLBACKS`], or the provenance may hold a secret by either client's scan
+    /// ([`LlmClient::may_contain_secret`]); [`CacheStore::save`] scans the whole manifest with
+    /// both clients again.
+    ///
+    /// # Errors
+    /// [`StoreError::Provenance`]; [`StoreError::Serialize`] if it cannot be serialised.
+    pub fn new(
+        source: Option<&str>,
+        models: &Arc<LlmClient>,
+        judge: &Arc<LlmClient>,
+        embedder: &EmbedderIdentity,
+        primitives: bool,
+    ) -> Result<Self, StoreError> {
+        let model = |client: &LlmClient, role| {
+            let c: &RoleConfig = client.roles().get(role);
+            let (model, fallbacks) = (c.model.clone(), c.fallbacks.clone());
+            ModelJson { model, fallbacks }
+        };
+        let source = source.unwrap_or(UNKNOWN_SOURCE).to_owned();
+        let json = ProvenanceJson {
+            models: ModelsJson {
+                source: ModelJson {
+                    model: source,
+                    fallbacks: Vec::new(),
+                },
+                builder: model(models, Role::Builder),
+                judge: model(judge, Role::Judge),
+                target: model(models, Role::Target),
+            },
+            embedder: embedder.0.clone(),
+            primitives,
+        };
+        let mut problems = json.problems();
+        let text = serde_json::to_string(&json).map_err(StoreError::Serialize)?;
+        if models.may_contain_secret(&text) || judge.may_contain_secret(&text) {
+            problems.push("it may hold a secret (an API key)".to_owned());
+        }
+        if problems.is_empty() {
+            let scanners = vec![Arc::clone(models), Arc::clone(judge)];
+            Ok(Self { json, scanners })
+        } else {
+            Err(StoreError::Provenance { problems })
+        }
+    }
+
+    /// `role`'s model id and fallback chain (S, B, J, T; `None` for G, which a build has not).
+    pub fn model(&self, role: Role) -> Option<(&str, &[String])> {
+        let m = &self.json.models;
+        let found = match role {
+            Role::Source => &m.source,
+            Role::Builder => &m.builder,
+            Role::Judge => &m.judge,
+            Role::Target => &m.target,
+            Role::Generator => return None,
+        };
+        Some((&found.model, &found.fallbacks))
+    }
+
+    /// Whether dispatched functions had model primitives at build.
+    pub fn primitives(&self) -> bool {
+        self.json.primitives
+    }
+
+    /// Whether `text` may hold a secret: [`arc_llm::has_secret_marker`] and each build
+    /// client's scan.
+    fn may_contain_secret(&self, text: &str) -> bool {
+        arc_llm::has_secret_marker(text) || self.scanners.iter().any(|c| c.may_contain_secret(text))
+    }
+}
+
+impl ProvenanceJson {
+    /// Every model id outside `[A-Za-z0-9._:-]{1,64}` and every fallback chain longer than
+    /// [`MAX_FALLBACKS`], by role (the id is not echoed: it may be anything).
+    fn problems(&self) -> Vec<String> {
+        let m = &self.models;
+        let roles = [
+            ("source", &m.source),
+            ("builder", &m.builder),
+            ("judge", &m.judge),
+            ("target", &m.target),
+        ];
+        let id_ok = |id: &String| {
+            (1..=64).contains(&id.len())
+                && (id.bytes()).all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+        };
+        let mut problems = Vec::new();
+        for (role, j) in roles {
+            if j.fallbacks.len() > MAX_FALLBACKS {
+                let n = j.fallbacks.len();
+                problems.push(format!(
+                    "the {role} fallback chain has {n} models, over the cap of {MAX_FALLBACKS}"
+                ));
+            } else if !std::iter::once(&j.model).chain(&j.fallbacks).all(id_ok) {
+                let p = format!("a {role} model id is not of the form [A-Za-z0-9._:-]{{1,64}}");
+                problems.push(p);
+            }
+        }
+        problems
+    }
 }
 
 /// What is read before the full, strict parse, so another version gets its own error.
@@ -107,6 +310,13 @@ struct EntryJson {
     component: String,
     digest: String,
     parameters: Vec<ParameterSpec>,
+    /// Phase 3's contracts, conditions, `other_conditions` and answer contract (D67 a, b).
+    contracts: Contracts,
+    /// The root's single planned output, or null (D67 b); required (an explicit null).
+    #[serde(deserialize_with = "Option::deserialize")]
+    answer_output: Option<String>,
+    /// The tested value tuples, in slot order (D67 b).
+    tested: Vec<Vec<Value>>,
 }
 
 /// What is wrong with a directory, the manifest, a component or the key file.
@@ -253,13 +463,47 @@ pub enum StoreError {
     },
     /// The manifest has a version this build does not read.
     #[error(
-        "cache store: manifest version {found} is not supported (this build reads {supported})"
+        "cache store: manifest version {found} is not supported (this build reads {supported}): \
+         rebuild the cache"
     )]
     UnsupportedVersion {
         /// The version found.
         found: u64,
         /// [`VERSION`].
         supported: u64,
+    },
+    /// The cache was built with another embedder than the caller's (D67 b): profile ids (hex)
+    /// and dimensions, the manifest's first; nothing was compiled or embedded.
+    #[error(
+        "cache store: the cache was built with embedder {found}, but this embedder is {expected}"
+    )]
+    EmbedderMismatch {
+        /// The manifest's (cut to 80 characters).
+        found: String,
+        /// The caller's.
+        expected: String,
+    },
+    /// The caller's `LoadEnv` pairs an embedder identity with an embedder of another
+    /// dimension (D67 b); refused before anything is read.
+    #[error(
+        "cache store: the embedder identity has dimension {identity_dim}, but the embedder \
+         {embedder_dim}"
+    )]
+    IdentityMismatch {
+        /// `LoadEnv::embedder_identity`'s dimension.
+        identity_dim: usize,
+        /// `LoadEnv::embedder`'s dimension.
+        embedder_dim: usize,
+    },
+    /// The serialised manifest may hold a secret (an API key, D67 b); nothing was written.
+    #[error("cache store: the manifest may hold a secret (an API key); nothing was written")]
+    SecretDetected,
+    /// The provenance has a model id outside `[A-Za-z0-9._:-]{1,64}` or (save) may hold a
+    /// secret (D67 b).
+    #[error("cache store: provenance: {}", problems.join("; "))]
+    Provenance {
+        /// What is wrong.
+        problems: Vec<String>,
     },
     /// A function description or an entry key is listed twice.
     #[error("cache store: the {what} {value:?} is listed twice")]
@@ -350,17 +594,21 @@ pub struct LoadEnv {
     pub config: Arc<BuilderConfig>,
     /// Re-embeds every description and entry key.
     pub embedder: Arc<dyn Embedder>,
+    /// `embedder`'s identity: a cache built under another is refused (D67 b).
+    pub embedder_identity: EmbedderIdentity,
     /// The entry points' IS1 threshold.
     pub entry_min_score: f32,
 }
 
-/// A loaded cache: a fresh library and entry points (D45 d).
+/// A loaded cache: a fresh library and entry points (D45 d) and what it was built with.
 #[derive(Debug)]
 pub struct LoadedCache {
     /// The functions, re-registered; aliases share one module.
     pub library: FunctionLibrary,
     /// The entry points, both keys of each record.
     pub entry_points: EntryPoints,
+    /// The manifest's provenance (D67 b); saving the cache again with it gives the same bytes.
+    pub provenance: Provenance,
 }
 
 /// A cache directory with its signed manifest (D45 a, c).
@@ -416,8 +664,9 @@ impl CacheStore {
     /// whose module was not compiled from the bytes its entry pins, whose bytes on disk (at most
     /// the executor's `max_component_bytes`) differ (every alias of a name is compared with
     /// them, M5/02b A4), or an entry whose component or digest differ
-    /// from its root's library entry, or whose keys are not its template and one query. Equal
-    /// caches give byte-identical manifests.
+    /// from its root's library entry, or whose keys are not its template and one query. The
+    /// manifest (version 3) starts with `provenance` (D67 b). Equal caches give byte-identical
+    /// manifests.
     ///
     /// # Blocking
     /// Reads and hashes every component: call it from async code with `spawn_blocking`.
@@ -426,6 +675,7 @@ impl CacheStore {
         library: &FunctionLibrary,
         entry_points: &EntryPoints,
         executor: &Executor,
+        provenance: &Provenance,
     ) -> Result<(), StoreError> {
         self.key.check_store_dir(&self.dir)?;
         #[cfg(test)]
@@ -473,11 +723,17 @@ impl CacheStore {
         let manifest = Manifest {
             format: FORMAT.to_owned(),
             version: VERSION,
+            provenance: provenance.json.clone(),
             functions,
             entry_points: entries_json(library, entry_points)?,
         };
         let mut body = serde_json::to_vec_pretty(&manifest).map_err(StoreError::Serialize)?;
         body.push(b'\n');
+        // D67 b: the whole manifest (a T text in a tested tuple, a re-saved provenance) passes
+        // the secret scan before anything is written.
+        if provenance.may_contain_secret(&String::from_utf8_lossy(&body)) {
+            return Err(StoreError::SecretDetected);
+        }
         let bytes = self.key.sign(&body);
         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         if size > self.max_manifest_bytes {
@@ -501,6 +757,14 @@ impl CacheStore {
     /// call it from async code with `spawn_blocking` (the store and `env` are owned and
     /// `Clone`).
     pub fn load(&self, env: &LoadEnv) -> Result<LoadedCache, StoreError> {
+        // D67 b: the caller's identity must be its embedder's (as the build checks).
+        let (identity_dim, embedder_dim) = (env.embedder_identity.dim(), env.embedder.dim());
+        if identity_dim != embedder_dim {
+            return Err(StoreError::IdentityMismatch {
+                identity_dim,
+                embedder_dim,
+            });
+        }
         let dir = open_dir(&self.dir, false)?;
         let bytes = read_file(&dir, MANIFEST_FILE, self.max_manifest_bytes)?;
         let body = self.key.verify(&bytes)?;
@@ -514,6 +778,23 @@ impl CacheStore {
             return Err(StoreError::UnsupportedVersion { found, supported });
         }
         let manifest: Manifest = serde_json::from_slice(body).map_err(StoreError::Malformed)?;
+        // D67 b: vectors of another embedder would match nothing; refused before any work.
+        let (found, expected) = (&manifest.provenance.embedder, &env.embedder_identity.0);
+        if found != expected {
+            // A profile that is not 64 lower hex is not echoed (it may hold anything).
+            let profile = if parse_digest(&found.profile).is_some() {
+                found.profile.as_str()
+            } else {
+                "that is not 64 lower hex"
+            };
+            let found = format!("profile {profile} (dim {})", found.dim);
+            let expected = format!("profile {} (dim {})", expected.profile, expected.dim);
+            return Err(StoreError::EmbedderMismatch { found, expected });
+        }
+        let problems = manifest.provenance.problems();
+        if !problems.is_empty() {
+            return Err(StoreError::Provenance { problems });
+        }
         let components = check_functions(&manifest.functions, env)?;
         check_entries(&manifest, &env.config)?;
 
@@ -568,6 +849,9 @@ impl CacheStore {
                 root: e.root,
                 template: e.template.clone(),
                 parameters: e.parameters,
+                contracts: e.contracts,
+                answer_output: e.answer_output,
+                tested: e.tested,
             });
             keys.register(e.template, Arc::clone(&record))?;
             keys.register(e.query, record)?;
@@ -575,6 +859,10 @@ impl CacheStore {
         Ok(LoadedCache {
             library: FunctionLibrary::from_parts(registry, entries),
             entry_points: EntryPoints::from_registry(keys),
+            provenance: Provenance {
+                json: manifest.provenance,
+                scanners: Vec::new(),
+            },
         })
     }
 }
@@ -662,6 +950,9 @@ fn entries_json(
             component: component_file_name(&root.source),
             digest: record.digest.to_string(),
             parameters: record.parameters.clone(),
+            contracts: record.contracts.clone(),
+            answer_output: record.answer_output.clone(),
+            tested: record.tested.clone(),
         });
     }
     if let Some((_, record)) = rest.first() {
@@ -733,16 +1024,17 @@ fn check_entries(manifest: &Manifest, cfg: &BuilderConfig) -> Result<(), StoreEr
             }
         }
         let template = clip(&e.template);
-        let problem = match functions.get(e.root.as_str()) {
-            None => Some(EntryProblem::UnknownRoot),
+        let root = match functions.get(e.root.as_str()) {
+            None => Err(EntryProblem::UnknownRoot),
             Some(r) if r.component != e.component || r.digest != e.digest => {
-                Some(EntryProblem::RootMismatch)
+                Err(EntryProblem::RootMismatch)
             }
-            Some(_) => None,
+            Some(r) => Ok(r),
         };
-        if let Some(problem) = problem {
-            return Err(StoreError::Entry { template, problem });
-        }
+        let root = root.map_err(|problem| StoreError::Entry {
+            template: template.clone(),
+            problem,
+        })?;
         let parameters = Parameters {
             template: e.template.clone(),
             parameters: (e.parameters.iter())
@@ -757,11 +1049,71 @@ fn check_entries(manifest: &Manifest, cfg: &BuilderConfig) -> Result<(), StoreEr
         let mut problems = validate::parameters(&parameters, cfg);
         let query = prompts::sent_text_problem("query", &e.query, cfg.max_query_bytes);
         problems.extend(query);
+        problems.extend(record_problems(e, &root.outputs));
         if !problems.is_empty() {
             return Err(StoreError::EntryInvalid { template, problems });
         }
     }
     Ok(())
+}
+
+/// D67 b's entry rules, on what a built root guarantees: the answer output is the root's
+/// planned output when it has exactly one, else null; one contract per parameter, passing
+/// [`Contracts::problems`]; then (only for valid contracts) the tested tuples: 1 to `1 +`
+/// [`MAX_EXTRACTION_ROUND_TRIPS`] of them, each passing the contract check (arity included)
+/// with canonical integer leaves, none equal by value to an earlier one, and the first (Stage
+/// 1's seed) passing Phase 3's seed-only `mixed` rule.
+fn record_problems(e: &EntryJson, root_outputs: &[String]) -> Vec<String> {
+    let (n, c) = (e.parameters.len(), &e.contracts);
+    let mut problems = Vec::new();
+    if c.parameters.len() != n {
+        let k = c.parameters.len();
+        problems.push(format!("there are {k} contracts for {n} parameters"));
+    }
+    problems.extend(c.problems());
+    let (count, max) = (e.tested.len(), 1 + usize::from(MAX_EXTRACTION_ROUND_TRIPS));
+    if count == 0 || count > max {
+        problems.push(format!("there are {count} tested tuples, not 1 to {max}"));
+    }
+    if problems.is_empty() {
+        problems.extend(tuple_problems(c, &e.tested));
+    }
+    let single = match root_outputs {
+        [only] => Some(only),
+        _ => None,
+    };
+    if e.answer_output.as_ref() != single {
+        problems.push("the answer output is not the root's single planned output".to_owned());
+    }
+    problems
+}
+
+/// The tested tuples' own rules ([`record_problems`]), the first broken rule per tuple.
+fn tuple_problems(c: &Contracts, tested: &[Vec<Value>]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (k, tuple) in tested.iter().enumerate() {
+        let values: Vec<&Value> = tuple.iter().collect();
+        let mut canonical = tuple.clone();
+        for (contract, value) in c.parameters.iter().zip(&mut canonical) {
+            validate::contract::canonicalize(contract, value);
+        }
+        let problem = if let Some(v) = validate::contract::check(c, &values).first() {
+            Some(format!("breaks the contracts: {v}"))
+        } else if canonical != *tuple {
+            Some("has an integer leaf not written as a JSON integer".to_owned())
+        } else if tested[..k].iter().any(|t| same_tuple(t, tuple)) {
+            Some("repeats an earlier tuple".to_owned())
+        } else if k == 0 {
+            (validate::contract::mixed_seed_problems(c, &values)
+                .into_iter()
+                .next())
+            .map(|p| format!("(the seed) breaks a seed rule: {p}"))
+        } else {
+            None
+        };
+        problems.extend(problem.map(|p| format!("tested tuple {} {p}", k + 1)));
+    }
+    problems
 }
 
 /// A digest given as exactly 64 lower-case hex digits.

@@ -80,6 +80,13 @@ pub enum RecordError {
 /// Substrings that never appear in a fixture (checked case-insensitively).
 const FORBIDDEN: [&str; 2] = ["sk-ant-", "x-api-key"];
 
+/// Whether `text` holds a marker a fixture never holds ([`FORBIDDEN`]: `sk-ant-`, `x-api-key`),
+/// in any case (D50; a cache manifest before it is written, D67 b).
+pub fn has_secret_marker(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    FORBIDDEN.iter().any(|f| lower.contains(f))
+}
+
 /// A request and its recorded responses. Version 2 is
 /// `{"v": 2, "request": …, "responses": [{"status": …, "body": …}, …]}` (at least one
 /// response; an error response may add `"retry_after_secs"`); version 1
@@ -614,8 +621,7 @@ impl<T: Transport> RecordingTransport<T> {
     }
 
     fn is_secret(&self, text: &str) -> bool {
-        let lower = text.to_ascii_lowercase();
-        FORBIDDEN.iter().any(|f| lower.contains(f))
+        has_secret_marker(text)
             || self
                 .secrets
                 .iter()

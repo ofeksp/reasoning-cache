@@ -1075,3 +1075,41 @@ fn exponents_and_large_integers_in_value_independence() {
         assert_eq!(found(value.clone(), desc), NONE, "{value} in {desc:?}");
     }
 }
+
+/// D67 b (Codex r1 B2): tuple equality by value: numbers exactly (`2` is `2.0`, 2^53 + 1 is not
+/// 2^53 as a float), arrays and objects element by element, other values as written.
+#[test]
+fn same_value_compares_numbers_by_value_recursively() {
+    use contract::{same_tuple, same_value};
+    let same = [
+        (json!(2), json!(2.0)),
+        (json!([1, [2, 3.0]]), json!([1.0, [2, 3]])),
+        (json!({"a": 1, "b": [2]}), json!({"b": [2.0], "a": 1.0})),
+        (json!("x"), json!("x")),
+        (json!(true), json!(true)),
+    ];
+    for (a, b) in &same {
+        assert!(same_value(a, b), "{a} = {b}");
+    }
+    let differ = [
+        (json!(2), json!(3)),
+        (
+            json!(9_007_199_254_740_993_u64),
+            json!(9_007_199_254_740_992.0),
+        ),
+        (json!([1, 2]), json!([1, 3])),
+        (json!([1, 2]), json!([1, 2, 3])),
+        (json!([1]), json!({"a": 1})),
+        (json!({"a": 1}), json!({"a": 2})),
+        (json!({"a": 1}), json!({"b": 1})),
+        (json!({"a": 1}), json!({"a": 1, "b": 2})),
+        (json!({"a": 1, "b": 2}), json!({"a": 1})),
+        (json!("x"), json!("y")),
+        (json!(1), json!("1")),
+    ];
+    for (a, b) in &differ {
+        assert!(!same_value(a, b), "{a} != {b}");
+    }
+    assert!(same_tuple(&[json!(12), json!(2)], &[json!(12), json!(2.0)]));
+    assert!(!same_tuple(&[json!(12)], &[json!(12), json!(2)]));
+}

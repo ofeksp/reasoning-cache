@@ -71,7 +71,8 @@ use crate::root::{
     RootValidation,
 };
 use crate::store::{
-    self, CacheStore, Dir, FileProblem, MANIFEST_FILE, StoreError, StoreKey, io_at,
+    self, CacheStore, Dir, EmbedderIdentity, FileProblem, MANIFEST_FILE, Provenance, StoreError,
+    StoreKey, io_at,
 };
 use crate::summary::{BuildSummary, FunctionOutcome, Recorder, RootResult, SummaryHandle};
 use crate::{BuilderConfig, ConfigError};
@@ -96,6 +97,12 @@ pub struct BuildEnv {
     pub context: ContextConfig,
     /// Embeds descriptions and entry keys (D10, D13).
     pub embedder: Arc<dyn Embedder>,
+    /// `embedder`'s identity, recorded in the manifest's provenance (D67 b); its dimension
+    /// must be the embedder's.
+    pub embedder_identity: EmbedderIdentity,
+    /// S's model id as the caller declares it, recorded in the provenance; `None` records
+    /// [`store::UNKNOWN_SOURCE`], never S's default (D67 b).
+    pub source_model: Option<String>,
     /// The entry points' IS1 threshold (§2.2.2, D8).
     pub entry_min_score: f32,
     /// B's and T's client (`Role::Builder`, `Role::Target`).
@@ -124,12 +131,14 @@ pub struct BuildEnv {
 }
 
 impl BuildEnv {
-    /// Defaults for everything but the clients, the embedder and the build config; IS1
-    /// threshold 0.5 (as `ContextConfig::load_min_score`, D8), no primitives client.
+    /// Defaults for everything but the clients, the embedder (and its identity) and the build
+    /// config; IS1 threshold 0.5 (as `ContextConfig::load_min_score`, D8), no primitives
+    /// client, no declared S model.
     pub fn new(
         models: Arc<LlmClient>,
         judge: Arc<LlmClient>,
         embedder: Arc<dyn Embedder>,
+        embedder_identity: EmbedderIdentity,
         function_build: FunctionBuildConfig,
     ) -> Self {
         Self {
@@ -139,6 +148,8 @@ impl BuildEnv {
             function_build,
             context: ContextConfig::default(),
             embedder,
+            embedder_identity,
+            source_model: None,
             entry_min_score: 0.5,
             models,
             judge,
@@ -383,6 +394,8 @@ struct Prepared {
     host: HostEnv,
     executor: Arc<Executor>,
     entry_points: EntryPoints,
+    /// What the manifest records the build was made with (D67 b), checked before any call.
+    provenance: Provenance,
 }
 
 /// The locked store directory (D46 d, e). Dropping it removes, through the locked directory's
@@ -606,6 +619,22 @@ fn check_inputs(texts: RootTexts<'_>, env: &BuildEnv) -> Result<(), BuildError> 
     cfg.validate().map_err(BuildError::Config)?;
     // As sent (escaped, D52 g), as every phase measures them.
     let mut problems = texts.problems(cfg);
+    // D67 b (security r2 L3): a text the manifest's secret scan would refuse at the save is
+    // refused here, before any paid call; named, never echoed.
+    let secret = |t: &str| {
+        arc_llm::has_secret_marker(t)
+            || env.models.may_contain_secret(t)
+            || env.judge.may_contain_secret(t)
+    };
+    for (what, text) in [
+        ("query", texts.query),
+        ("transcript", texts.transcript),
+        ("golden label", texts.golden),
+    ] {
+        if secret(text) {
+            problems.push(format!("the {what} may hold a secret (an API key)"));
+        }
+    }
     if let Err(e) = env.host.validate() {
         problems.push(e.to_string());
     }
@@ -740,6 +769,18 @@ fn prepare(env: &BuildEnv, recorder: Arc<Recorder>) -> Result<Prepared, BuildErr
     (builder.check_models())
         .and_then(|()| judge.check_models())
         .map_err(phase_error)?;
+    // D67 b: the embedder's identity and the provenance (model ids, secret scan), before any
+    // call or file.
+    let (dim, identity) = (env.embedder.dim(), &env.embedder_identity);
+    if identity.dim() != dim {
+        let want = identity.dim();
+        return Err(invalid(format!(
+            "the embedder identity has dimension {want}, the embedder {dim}"
+        )));
+    }
+    let (source, primitives) = (env.source_model.as_deref(), env.primitives.is_some());
+    let provenance = Provenance::new(source, &env.models, &env.judge, identity, primitives)
+        .map_err(|e| invalid(e.to_string()))?;
     Ok(Prepared {
         budget,
         recorder,
@@ -748,6 +789,7 @@ fn prepare(env: &BuildEnv, recorder: Arc<Recorder>) -> Result<Prepared, BuildErr
         host,
         executor,
         entry_points,
+        provenance,
     })
 }
 
@@ -852,12 +894,12 @@ async fn save(
     library: FunctionLibrary,
     entries: EntryPoints,
 ) -> Result<(FunctionLibrary, EntryPoints), BuildError> {
-    let executor = Arc::clone(&p.executor);
+    let (executor, provenance) = (Arc::clone(&p.executor), p.provenance.clone());
     #[cfg(test)]
     let after_save = env.after_save.clone();
     let saved = tokio::task::spawn_blocking(move || {
         let store = CacheStore::new(guard.dir.path.clone(), key);
-        let saved = store.save(&library, &entries, &executor);
+        let saved = store.save(&library, &entries, &executor, &provenance);
         #[cfg(test)]
         if let Some(barrier) = after_save {
             barrier.wait();

@@ -104,8 +104,14 @@ impl Rig {
             Arc::new(LlmClient::fake(RoleConfigs::defaults(), Arc::clone(fake)))
         };
         let embedder = Arc::new(FakeEmbedder::new(256).unwrap());
-        let mut env = BuildEnv::new(client(&models), client(&judge), embedder, build_config())
-            .with_build_fn(memo_build);
+        let mut env = BuildEnv::new(
+            client(&models),
+            client(&judge),
+            embedder,
+            EmbedderIdentity::for_tests(256),
+            build_config(),
+        )
+        .with_build_fn(memo_build);
         env.builder = cfg;
         env.primitives = Some((client(&prims), LlmPrimitivesConfig::default()));
         Self {
@@ -156,6 +162,7 @@ impl Rig {
             gate: Arc::new(SourceGate::default()),
             config: Arc::new(self.env.builder.clone()),
             embedder: Arc::clone(&self.env.embedder),
+            embedder_identity: self.env.embedder_identity.clone(),
             entry_min_score: 0.5,
         };
         CacheStore::new(self.store(), self.key())
@@ -255,12 +262,79 @@ async fn d1_builds_saves_and_reports_a_loadable_cache() {
     );
 }
 
+/// C1 (D67 b; reviewer-tests r1 m1): the saved provenance says what this build ran with:
+/// primitives on (the rig has a primitives client) or off, J's chain from the judge client, the
+/// declared S id.
+#[tokio::test(flavor = "multi_thread")]
+async fn build_records_primitives_judge_and_source() {
+    for with_primitives in [true, false] {
+        let mut rig = Rig::new(cfg(1));
+        let mut roles = RoleConfigs::defaults();
+        roles.get_mut(Role::Judge).fallbacks = vec!["claude-haiku-5-5".into()];
+        rig.env.judge = Arc::new(LlmClient::fake(roles, Arc::clone(&rig.judge)));
+        rig.env.source_model = Some("claude-src-1".into());
+        if !with_primitives {
+            rig.env.primitives = None;
+        }
+        let mut models = attempt_replies(&analysis(), ENTRY_RS);
+        models.push(extracted(24, 0.5));
+        rig.script(&models, &[PASS; 6]);
+        ok(rig.build().await);
+        let p = rig.load().provenance;
+        assert_eq!(p.primitives(), with_primitives);
+        let judge = p.model(Role::Judge).unwrap();
+        assert_eq!(judge.1, &["claude-haiku-5-5".to_owned()][..]);
+        assert_eq!(p.model(Role::Builder).unwrap().1, &[] as &[String]);
+        assert_eq!(p.model(Role::Source).unwrap().0, "claude-src-1");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn d2_caller_errors_are_refused_before_any_call() {
     type Setup = Box<dyn Fn(&mut BuildEnv) -> RootTexts<'static>>;
     // Each case breaks one thing of a setup that otherwise builds (scripted in full), and must
     // be refused for that reason, with nothing sent and no store directory created.
     let cases: Vec<(&str, &str, Setup)> = vec![
+        (
+            "declared S id outside the pattern (D67 b)",
+            "a source model id is not of the form [A-Za-z0-9._:-]{1,64}",
+            Box::new(|e| {
+                e.source_model = Some("claude opus".into());
+                seed_texts()
+            }),
+        ),
+        (
+            "key-like declared S id (D67 b)",
+            "provenance: it may hold a secret (an API key)",
+            Box::new(|e| {
+                e.source_model = Some("sk-ant-api03-SYNTHETICTESTKEY".into());
+                seed_texts()
+            }),
+        ),
+        (
+            "query naming the key header (D67 b, security r2 L3)",
+            "the query may hold a secret (an API key)",
+            Box::new(|_| RootTexts {
+                query: "Maya sends the X-API-Key header 24 times; how many headers?",
+                ..seed_texts()
+            }),
+        ),
+        (
+            "transcript with a key-like token (D67 b)",
+            "the transcript may hold a secret (an API key)",
+            Box::new(|_| RootTexts {
+                transcript: "First, sk-ant-SYNTHETIC; then 24 + 12 = 36.",
+                ..seed_texts()
+            }),
+        ),
+        (
+            "embedder identity of another dimension (D67 b)",
+            "the embedder identity has dimension 128, the embedder 256",
+            Box::new(|e| {
+                e.embedder_identity = EmbedderIdentity::for_tests(128);
+                seed_texts()
+            }),
+        ),
         (
             "blank query",
             "the query is empty",

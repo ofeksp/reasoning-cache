@@ -46,7 +46,7 @@ fn counted() -> (Env, Arc<Counting>, Case<'static>) {
         &[
             (MULTIPLY_DESC, MULTIPLY_RS, &[], &[]),
             (ADD_DESC, ADD_RS, &[], &[]),
-            (ROOT_DESC, &root, &[], &[]),
+            (ROOT_DESC, &root, &[], &[TOTAL]),
         ],
         Arc::clone(&count) as Arc<dyn arc_host::Primitives>,
     );

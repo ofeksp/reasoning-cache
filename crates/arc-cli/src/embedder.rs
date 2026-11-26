@@ -16,7 +16,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use arc_build::display_safe;
+use arc_build::{EmbedderIdentity, display_safe};
 use arc_embed::{
     EmbedError, Embedder, EmbeddingProfile, PROFILE_MARKER, RecordError, RecordedEmbedder,
 };
@@ -37,6 +37,8 @@ pub(crate) const EMBEDDINGS_DIR: &str = "embeddings";
 /// The embedder of a run and the stderr line that names it (D63 d).
 pub(crate) struct Selected {
     pub(crate) embedder: Arc<dyn Embedder>,
+    /// Its identity, recorded in the manifest (D67 b): the profile the line names.
+    pub(crate) identity: EmbedderIdentity,
     pub(crate) line: String,
 }
 
@@ -183,6 +185,7 @@ fn recorded(args: &BuildArgs) -> Result<Selected, String> {
     );
     Ok(Selected {
         embedder: Arc::new(embedder),
+        identity: EmbedderIdentity::of(&profile),
         line,
     })
 }
@@ -288,7 +291,12 @@ mod real {
             args.embedding_dim,
             elapsed.as_secs_f64()
         );
-        Ok(Selected { embedder, line })
+        let identity = arc_build::EmbedderIdentity::of(&profile);
+        Ok(Selected {
+            embedder,
+            identity,
+            line,
+        })
     }
 
     /// Creates the `--record-embeddings` directory (and its parents, `0700`) if nothing is at
