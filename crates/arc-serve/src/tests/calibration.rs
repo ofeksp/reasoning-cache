@@ -112,6 +112,7 @@ fn the_json_is_strict() {
 
 #[test]
 fn the_size_cap_is_checked_before_parsing() {
+    assert_eq!(MAX_CALIBRATION_BYTES, 65_536, "64 KiB (spec Bounds)");
     let good = file(PROFILE, "0.8", "0.1");
     let pad = MAX_CALIBRATION_BYTES - good.len();
     let at_cap = format!("{good}{}", " ".repeat(pad));

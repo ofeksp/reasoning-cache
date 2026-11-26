@@ -20,7 +20,8 @@ fn pieces(template: &str, n: usize) -> Vec<Piece<'_>> {
     while let Some(at) = rest.find("{{") {
         let after = &rest[at + 2..];
         let digits = after.bytes().take_while(u8::is_ascii_digit).count();
-        let slot = (digits > 0 && after[digits..].starts_with("}}"))
+        // An empty digit run fails the parse, so `{{}}` is text.
+        let slot = (after[digits..].starts_with("}}"))
             .then(|| after[..digits].parse::<usize>().ok())
             .flatten()
             .filter(|k| (1..=n).contains(k));

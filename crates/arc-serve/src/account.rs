@@ -53,9 +53,9 @@ impl Key {
     fn of_f64(x: f64) -> Self {
         #[allow(
             clippy::cast_possible_truncation,
-            reason = "x is whole and within ±2^126, where the cast is exact"
+            reason = "x is whole and within ±2^127 (exclusive), where the cast is exact"
         )]
-        if x.fract() == 0.0 && x.abs() < 2f64.powi(126) {
+        if x.fract() == 0.0 && x.abs() < 2f64.powi(127) {
             return Key::Exact(x as i128);
         }
         Key::Float(x.to_bits())

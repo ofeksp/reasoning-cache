@@ -447,3 +447,30 @@ fn acceptance_needs_the_fast_accept_or_ts_same_verdict() {
     assert!(!fast.needs_equivalence());
     assert!(fast.accept(None).is_ok());
 }
+
+#[test]
+fn huge_numbers_are_compared_exactly_not_saturated() {
+    let e = entry("A star weighs {{1}} kg.", vec![scalar(Kind::Number)]).build();
+    let q = |w: &str| format!("A star weighs {w} kg.");
+    // Beyond i128: two different values never meet.
+    assert!(check(&e, &q("1e200"), outputs(&[json!(1e200)]), CAP).is_ok());
+    let r = check(&e, &q("1e200"), outputs(&[json!(2e200)]), CAP);
+    assert_eq!(reason(r), Reason::ValueNotInQuestion);
+    // A whole float below 2^127 equals its integral numeral.
+    let two_126 = "85070591730234615865843651857942052864";
+    assert!(check(&e, &q(two_126), outputs(&[json!(2f64.powi(126))]), CAP).is_ok());
+    // 2^127 is not i128::MAX.
+    let r = check(
+        &e,
+        &q(&i128::MAX.to_string()),
+        outputs(&[json!(2f64.powi(127))]),
+        CAP,
+    );
+    assert_eq!(reason(r), Reason::ValueNotInQuestion);
+}
+
+#[test]
+fn an_empty_slot_marker_is_text() {
+    let r = render("a {{}} b {{1}}", &[json!(4)], CAP).unwrap();
+    assert_eq!(r.text, "a {{}} b 4");
+}
