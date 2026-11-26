@@ -174,15 +174,27 @@ pub fn parameters_for(p: &Parameters, input: &str, cfg: &BuilderConfig) -> Vec<S
     problems
 }
 
-/// The slot number of a well-formed slot body at the start of `after` (the text right after a
-/// `{{`): digits without a leading zero, then `}}` (D57 e), with the bytes it spans. The one
-/// slot scanner of Phase 3's checks and serve's render (D67 c).
+/// A well-formed slot body (D57 e) at the start of the text after a `{{`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotRef {
+    /// The slot number `k` of `{{k}}` (1-based).
+    pub number: usize,
+    /// The bytes the body spans after the `{{`: the digits and the closing `}}`.
+    pub len: usize,
+}
+
+/// The slot of a well-formed slot body at the start of `after` (the text right after a `{{`):
+/// digits without a leading zero, then `}}` (D57 e). The one slot scanner of Phase 3's checks
+/// and serve's render (D67 c).
 #[must_use]
-pub fn slot_number(after: &str) -> Option<(usize, usize)> {
+pub fn slot_number(after: &str) -> Option<SlotRef> {
     let digits = after.bytes().take_while(u8::is_ascii_digit).count();
     let canonical = digits == 1 || (digits > 1 && !after.starts_with('0'));
-    let k = after[..digits].parse().ok().filter(|_| canonical)?;
-    after[digits..].starts_with("}}").then_some((k, digits + 2))
+    let number = after[..digits].parse().ok().filter(|_| canonical)?;
+    (after[digits..].starts_with("}}")).then_some(SlotRef {
+        number,
+        len: digits + 2,
+    })
 }
 
 /// Whether `template` keeps a letter or digit (Unicode alphabetic or numeric, so non-Latin
@@ -195,7 +207,7 @@ fn literal_text_left(template: &str) -> bool {
             return true;
         }
         let after = &rest[at + 2..];
-        rest = slot_number(after).map_or(after, |(_, len)| &after[len..]);
+        rest = slot_number(after).map_or(after, |slot| &after[slot.len..]);
     }
     rest.chars().any(char::is_alphanumeric)
 }
@@ -298,7 +310,7 @@ fn template_slots(template: &str, n: usize, problems: &mut Capped) -> Vec<bool> 
         }
         let start = at + 2;
         let after = &template[start..];
-        if let Some((k, len)) = slot_number(after) {
+        if let Some(SlotRef { number: k, len }) = slot_number(after) {
             if let Some(used) = k.checked_sub(1).and_then(|i| found.get_mut(i)) {
                 *used = true;
             } else {

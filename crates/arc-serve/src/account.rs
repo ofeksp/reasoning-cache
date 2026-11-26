@@ -23,11 +23,13 @@ const NUMBER_WORDS: [(&str, Key); 4] = [
     ("dozen", Key::Exact(12)),
 ];
 
-/// Number words outside the table (D4 amended): quantities D4 cannot value, so each is kept as
-/// itself (partnered only by the same word in the template's text).
+/// Number words outside the table (D4 amended, again in round 2): quantities D4 cannot value,
+/// so each is kept as itself (partnered only by the same word in the template's text). Also
+/// out of the table: a number word of either list followed by `fold` (`tenfold`), and an
+/// upper-case Roman numeral of two letters or more (`XII`; see [`roman`]).
 const OTHER_NUMBER_WORDS: &str = "zero thirty forty fifty sixty seventy eighty ninety hundred \
     hundreds thousand thousands million millions billion billions trillion dozens thrice \
-    triple quarter quarters halves";
+    triple quarter quarters halves couple couples pair pairs score scores several";
 
 /// A number's value as a multiset key, compared as D37 compares (D4 amended): `Exact` for a
 /// JSON integer, a numeral that is exactly an integer a JSON integer can hold, and a whole
@@ -70,13 +72,24 @@ impl Key {
     }
 }
 
-/// What a word token (split at every character that is not alphanumeric or `_`) of text
-/// outside the numerals counts as: a table word's value, or itself when it holds a numeric
-/// character (`2kg`, `７`, `½`) or is a number word outside the table; else nothing.
-fn token_key(token: &str) -> Option<Key> {
-    if token.chars().any(char::is_numeric) {
-        return Some(Key::Unread(token.to_lowercase()));
+/// `c` with a full-width form (U+FF01..=U+FF5E) folded to its ASCII character (D5 amended in
+/// round 2: `ｔｗｏ` is `two`).
+pub(crate) fn fold_wide(c: char) -> char {
+    match c {
+        '\u{FF01}'..='\u{FF5E}' => char::from_u32(u32::from(c) - 0xFEE0).unwrap_or(c),
+        _ => c,
     }
+}
+
+/// Whether `token` is an upper-case Roman numeral of two letters or more (D4 amended in round
+/// 2). Lower case and single letters are left alone (`mild`, `civil`, `I`, `V`), so the false
+/// misses stay few; a two-letter capital word such as `CD` is a false miss towards S.
+fn roman(token: &str) -> bool {
+    token.len() >= 2 && token.bytes().all(|b| b"IVXLCDM".contains(&b))
+}
+
+/// A word of the table (its value) or of [`OTHER_NUMBER_WORDS`] (itself, lower-cased).
+fn listed(token: &str) -> Option<Key> {
     let is = |w: &&str| w.eq_ignore_ascii_case(token);
     if let Some(n) = ONE_TO_TWENTY.split_whitespace().position(|w| is(&w)) {
         return Some(Key::Exact(i128::try_from(n).ok()? + 1));
@@ -86,6 +99,31 @@ fn token_key(token: &str) -> Option<Key> {
     }
     (OTHER_NUMBER_WORDS.split_whitespace().any(|w| is(&w)))
         .then(|| Key::Unread(token.to_ascii_lowercase()))
+}
+
+/// The number word `token` (already folded) names: a [`listed`] word, a listed word followed
+/// by `fold` (`tenfold`), or a [`roman`] numeral; the last two are kept as themselves.
+fn word_key(token: &str) -> Option<Key> {
+    let folds = |at: usize| {
+        let (stem, tail) = (token.get(..at)?, token.get(at..)?);
+        Some(tail.eq_ignore_ascii_case("fold") && listed(stem).is_some())
+    };
+    let fold = token.len().checked_sub(4).and_then(folds) == Some(true);
+    listed(token)
+        .or_else(|| (fold || roman(token)).then(|| Key::Unread(token.to_ascii_lowercase())))
+}
+
+/// What a word token (split at every character that is not alphanumeric or `_`) of text
+/// outside the numerals counts as: itself when it holds a numeric character (`2kg`, `７`, `½`),
+/// else, after folding full-width letters, its number word's key ([`word_key`]); else nothing.
+fn token_key(token: &str) -> Option<Key> {
+    if token.chars().any(char::is_numeric) {
+        return Some(Key::Unread(token.to_lowercase()));
+    }
+    if token.is_ascii() {
+        return word_key(token);
+    }
+    word_key(&token.chars().map(fold_wide).collect::<String>())
 }
 
 fn tokens(text: &str) -> impl Iterator<Item = &str> {

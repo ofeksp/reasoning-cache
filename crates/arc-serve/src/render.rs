@@ -1,7 +1,7 @@
 //! D5: the template rendered with T's values, capped while it grows, and the fast accept
 //! (D67 c; user E2). §2.2.1 Phase 3 writes the template `q(•1…•n)` with `{{k}}` slots.
 
-use arc_build::validate::slot_number;
+use arc_build::validate::{SlotRef, slot_number};
 use serde_json::{Number, Value};
 
 use crate::Reason;
@@ -39,8 +39,8 @@ pub(crate) fn render<'a>(
     let (mut rest, mut from) = (template, 0);
     while let Some(i) = rest[from..].find("{{") {
         let at = from + i;
-        let slot = slot_number(&rest[at + 2..]).filter(|(k, _)| (1..=values.len()).contains(k));
-        let Some((k, len)) = slot else {
+        let slot = slot_number(&rest[at + 2..]).filter(|s| (1..=values.len()).contains(&s.number));
+        let Some(SlotRef { number: k, len }) = slot else {
             // A `{{` that starts no slot is text; look again from its second brace.
             from = at + 1;
             continue;
