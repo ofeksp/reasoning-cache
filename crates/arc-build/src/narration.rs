@@ -50,22 +50,43 @@ pub enum NarrationError {
 /// **Blocks**: parsing runs on a scoped thread with a large stack that this call joins; from
 /// async code call it through `spawn_blocking` (D25).
 pub fn check(source: &str, config: &BuilderConfig) -> Result<Vec<String>, NarrationError> {
+    Ok(counted_sites(source, config)?.err().unwrap_or_default())
+}
+
+/// The narration call sites [`check`] counts in `source` (the rule above: reachable from
+/// `run`, not `narrate("")`, `narrate` bound to the SDK), as the 1-based line of each site's
+/// `narrate` token (lines split on `\n` only), ascending, one per site; or, when `check` would
+/// refuse the source, its problems (the same list). `check` is this function, so a listing
+/// (`arc show`, M5/10a) is exactly what the check counted.
+///
+/// **Blocks** as [`check`] does.
+///
+/// # Errors
+/// [`NarrationError`] when the check could not run.
+pub fn counted_sites(
+    source: &str,
+    config: &BuilderConfig,
+) -> Result<Result<Vec<usize>, Vec<String>>, NarrationError> {
     let cap = config.max_narration_source_bytes;
     if source.len() > cap {
         let len = source.len();
-        return Ok(vec![format!(
+        return Ok(Err(vec![format!(
             "the source is {len} bytes, over the cap of {cap}"
-        )]);
+        )]));
     }
     match on_parse_thread(ParseThread::NarrationCheck, || check_here(source, config)) {
-        Ok(Ok(())) => Ok(Vec::new()),
-        Ok(Err(problem)) => Ok(vec![problem]),
+        Ok(Ok(mut lines)) => {
+            lines.sort_unstable();
+            Ok(Ok(lines))
+        }
+        Ok(Err(problem)) => Ok(Err(vec![problem])),
         Err(ParseThreadError::Spawn(e)) => Err(NarrationError::Spawn(e)),
         Err(ParseThreadError::Panicked) => Err(NarrationError::Internal),
     }
 }
 
-fn check_here(source: &str, config: &BuilderConfig) -> Result<(), String> {
+/// The counted sites' lines (unsorted), or the one problem.
+fn check_here(source: &str, config: &BuilderConfig) -> Result<Vec<usize>, String> {
     let parse_error =
         |line: usize, e: &dyn std::fmt::Display| format!("parse error at line {line}: {e}");
     let tokens =
@@ -98,7 +119,7 @@ fn check_here(source: &str, config: &BuilderConfig) -> Result<(), String> {
         sdk: !bound.arc_guest,
         bare_narrate: !bound.arc_guest && !bound.narrate && imports_narrate(&file.items),
         fns: &fns,
-        sites: 0,
+        sites: Vec::new(),
         decisions: 0,
         called: Vec::new(),
     };
@@ -114,7 +135,7 @@ fn check_here(source: &str, config: &BuilderConfig) -> Result<(), String> {
             }
         }
     }
-    let (sites, decisions) = (counter.sites, counter.decisions);
+    let (sites, decisions) = (counter.sites.len(), counter.decisions);
     let needed = 1 + decisions / config.branches_per_narration;
     if sites == 0 {
         Err(format!(
@@ -126,7 +147,7 @@ fn check_here(source: &str, config: &BuilderConfig) -> Result<(), String> {
             "{sites} narrate call(s) for {decisions} decision points; at least {needed} needed"
         ))
     } else {
-        Ok(())
+        Ok(counter.sites)
     }
 }
 
@@ -230,7 +251,8 @@ struct Counter<'a> {
     sdk: bool,
     bare_narrate: bool,
     fns: &'a BTreeMap<String, &'a ItemFn>,
-    sites: usize,
+    /// The 1-based line of each counted site's `narrate` token.
+    sites: Vec<usize>,
     decisions: usize,
     called: Vec<String>,
 }
@@ -259,7 +281,12 @@ impl<'ast> Visit<'ast> for Counter<'_> {
             let empty = matches!(call.args.first(), Some(Expr::Lit(l))
                 if matches!(&l.lit, Lit::Str(s) if s.value().is_empty()));
             if !(empty && call.args.len() == 1) {
-                self.sites += 1;
+                // `is_narrate` saw a path: its last segment is the `narrate` token.
+                if let Expr::Path(p) = &*call.func
+                    && let Some(last) = p.path.segments.last()
+                {
+                    self.sites.push(last.ident.span().start().line);
+                }
             }
         }
         visit::visit_expr_call(self, call);
