@@ -314,6 +314,9 @@ t1=$(python3 -I -c 'import time; print(time.time())')
 silent "H3 hook input over the 64 MiB input bound: silent, exit 0"
 python3 -I -c "import sys; sys.exit(0 if $t1 - $t0 < 2.5 else 1)" && ok "H3 70 MiB hook input: done in under 2.5 s" || bad "H3 70 MiB input too slow: $(python3 -I -c "print($t1 - $t0)") s"
 rm -f "$tmp/in"
+# An over-cap input on a pipe must be drained, so the writer never sees a closed pipe (round 2, n1).
+set +e; python3 -I -c 'import sys; sys.stdout.write("x" * (70 * 1024 * 1024))' | "$script" --hook >/dev/null 2>&1; st=("${PIPESTATUS[@]}"); set -e
+[[ "${st[0]}" == 0 ]] && ok "H3 70 MiB piped input fully drained (writer not broken)" || bad "H3 writer got a closed pipe: ${st[*]}"
 
 # ---- H3: a held state lock (round 2, F7) ----
 fx "$(at held)" /w 260000
@@ -373,7 +376,7 @@ for call in first second; do
   else silent "H2 same overrides, same size, second call: silent (state level 1000000 read back)"; fi
 done
 # A resolvable agent id with path characters must not be followed (round 2, F12).
-mkdir -p "$proj/S/subagents/agent-x" "$XDG_CACHE_HOME/reasoning-cache/other"
+mkdir -p "$proj/S/subagents/agent-x" "$XDG_CACHE_HOME/reasoning-cache/other" "$XDG_CACHE_HOME/reasoning-cache/context-budget/x"
 fx "$proj/S/other/agent-y.jsonl" /w 400000
 hook "$(printf '{"session_id":"S","transcript_path":"%s/S.jsonl","agent_id":"x/../../other/agent-y"}' "$proj")"
 silent "H3 resolvable agent id with path characters: silent"
