@@ -46,7 +46,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arc_core::ContextConfig;
+use arc_core::{ContextConfig, Value};
 use arc_embed::Embedder;
 use arc_host::{
     CallMeter, Executor, FunctionBuildConfig, HostConfig, LlmPrimitives, LlmPrimitivesConfig,
@@ -937,7 +937,8 @@ async fn run_attempt(
             registered.map_err(|e| BuildError::EntryPoints(Box::new(e)))?;
             Ok(Some((library, entries, dropped)))
         }
-        RootValidation::Failed(failure) if attempt >= env.builder.build_attempts => {
+        RootValidation::Failed(mut failure) if attempt >= env.builder.build_attempts => {
+            withhold_secrets(env, &mut failure);
             let failure = Box::new(failure);
             Err(BuildError::RootFailed {
                 failure,
@@ -1006,6 +1007,9 @@ fn analysis_secret(env: &BuildEnv, a: &Analysis) -> Option<String> {
             part(format!("{slot} seed value"), &param.value),
         ]);
     }
+    // The seed tuple as one piece too (Codex pre-ready 5): a client's scan joins its strings.
+    let seed: Vec<&Value> = a.parameters.parameters.iter().map(|p| &p.value).collect();
+    parts.push(part("the seed tuple".to_owned(), &seed));
     for f in &a.plan.functions {
         let id = &f.id;
         parts.extend([
@@ -1015,6 +1019,37 @@ fn analysis_secret(env: &BuildEnv, a: &Analysis) -> Option<String> {
         ]);
     }
     first_secret(env, parts)
+}
+
+/// What a failed root's error shows instead of a text that may hold a secret (D68 b).
+const WITHHELD: &str = "(withheld: it may hold a secret)";
+
+/// D68 b (Codex pre-ready 3): the last attempt's root failure carries T's values and texts
+/// quoting them (a contract violation, run feedback, a critique); any that may hold a secret
+/// is withheld from the error, and the extracted values are dropped if they may hold one.
+fn withhold_secrets(env: &BuildEnv, failure: &mut RootFailure) {
+    let scrub = |texts: &mut dyn Iterator<Item = &mut String>| {
+        for text in texts.filter(|t| may_hold_secret(env, t)) {
+            WITHHELD.clone_into(text);
+        }
+    };
+    match &mut failure.reason {
+        RootFailReason::ExtractionInvalid { problems } => scrub(&mut problems.iter_mut()),
+        RootFailReason::ContractBroken { violations } => {
+            scrub(&mut violations.iter_mut().map(|v| &mut v.message));
+        }
+        RootFailReason::RunFailed { feedback } => {
+            scrub(&mut feedback.iter_mut().map(|f| &mut f.message));
+        }
+        RootFailReason::JudgeFailed { critiques, .. } => scrub(&mut critiques.iter_mut()),
+    }
+    if failure
+        .extracted
+        .as_ref()
+        .is_some_and(|e| json_secret(env, e))
+    {
+        failure.extracted = None;
+    }
 }
 
 /// D68 b, after Phase 5: every library entry's source, description, inputs and outputs, named

@@ -1888,12 +1888,22 @@ async fn phase3_reasks_parameters_that_grow_past_the_cap_when_serialised() {
         .await
         .unwrap();
     assert_eq!(fake.calls(), 3);
-    // Had Phase 3 accepted the grown reply, Phase 4 would have refused it with no call.
+    // Had Phase 3 accepted the grown reply, Phase 4 would have refused it with no call; the
+    // re-ask named the size Phase 4 measures (Codex pre-ready 8).
     let (grown, _, _) = validate::contract::split(serde_json::from_str(&grown).unwrap());
     let err = b.plan(TRANSCRIPT, &iso(), &decomp(), &grown, &[]).await;
+    let Err(PhaseError::InputTooLarge {
+        what: "parameters",
+        len,
+        ..
+    }) = err
+    else {
+        panic!("{err:?}")
+    };
+    assert!(len > cap);
     assert!(
-        matches!(err, Err(PhaseError::InputTooLarge { what: "parameters", len, .. }) if len > cap),
-        "{err:?}"
+        problems[0].starts_with(&format!("the parameters are {len} bytes")),
+        "{problems:?}"
     );
     assert_eq!(fake.calls(), 3);
 }

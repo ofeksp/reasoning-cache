@@ -214,3 +214,24 @@ async fn a_secret_reaching_the_save_is_still_refused() {
     assert!(rig.wasm_files().is_empty(), "{:?}", rig.wasm_files());
     clean(&e.to_string());
 }
+
+/// A2 (fourth bullet; Codex pre-ready 3): in the last attempt, T's Stage 2 value holding a
+/// marker breaks a contract; the build fails with the root failure, but neither the violation
+/// text nor the extracted values reach the error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_stage2_value_holding_a_secret_is_withheld_from_the_error() {
+    let rig = Rig::new(cfg(1));
+    let mut models = attempt_replies(&analysis(), ENTRY_RS);
+    models.push(extracted(marker(), 0.5));
+    rig.script(&models, &[PASS; 4]);
+    let e = err(rig.build().await);
+    match &e.error {
+        BuildError::RootFailed { failure, .. } => {
+            assert!(failure.extracted.is_none(), "{failure:?}");
+            assert!(e.to_string().contains("withheld"), "{e}");
+        }
+        other => panic!("{other:?}"),
+    }
+    clean(&e.to_string());
+    clean(&format!("{e:?}"));
+}
