@@ -320,7 +320,8 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
 - **Active lead assignments** for `scripts/watch-leads` (label=pr:<n>|branch:<b>@<start epoch>):
   add one line per lead when spawning it, remove it at merge. Keep them in this
   paragraph (no blank line before them): `scripts/manager-status` reads them from here.
-  m5-08e2=pr:217@1795720989
+  m5-08f=pr:223@1795731000
+  m5-10=pr:222@1795731000
   m5-09a=pr:218@1795720989
   m5-09b=pr:219@1795720989
 
@@ -338,7 +339,13 @@ The queue of record is `docs/owner-questions.md` (Q1–Q3 open); this list is a 
 - **M5 embedding weights:** the user accepts the Gemma terms and puts a read token in `.env` (Q1);
   the ~1.2 GB download still needs their OK.
 
+## Pending manager notes (2026-11-26)
+- 08g lead must take Codex B4 (macOS calibration file ACLs) and M8 (S text without an answer line) from #223's spec review, plus G5 (store-path check call sites).
+- Codex B1 on 08d code CONFIRMED major (template + seed values not checked against the seed → wrong hit): fix sent to the cleanup lead (09a or 09c). B2 minor (whitespace runs in `same_words`) → Follow-up.
+- 08e2 #217 merged 2026-11-26 (twice blocked: disk floor, then flaky `container-entry.test.sh` under load ~25; sent to 09b).
+
 ## Decided by the user so far
+- **2026-11-26, showcase slice M5/10 after 08g:** the user wants a live-lite-style run where they see everything (generated code, every step, serves of reworded and new-number variants, the narration, a cache with several functions). Manager's plan (PLAN M5 row), user: "Yes, add it". The live build/record run needs the user's go with the exact figure.
 - **2026-11-26, subagent context goal:** about 300k or below per subagent (proposal `2026-11-26-subagent-context-budget`, accepted as tooling/05, lead running). Interim rule sent to running leads: fresh implementer per fix round.
 - **2026-11-26, paid recording for calibration and `e2e_mvp`:** the user: "same as live-lite - this run is so cheap that i have no problem that you'll run it yourself whenever you want". The manager may run that slice's real T/S recording without asking (never a lead or subagent); the slice spec sets a hard per-run cap through the budget guard (manager's proposal: $1 per run), and the run is reported to the user afterwards. Covers only that recording, not `gate live` or other paid runs.
 - **2026-11-26, 08a in parallel:** the user agreed to a second lead for 08a (clap, `arc-cli`) alongside 08d–08f (`arc-serve`); the M5/08 lead skips 08a and pulls main before 08g.
