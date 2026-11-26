@@ -331,6 +331,10 @@ approval and handoff; D67 (d) is written by 08e1 and completed by 08e2.
   (security, informational); `Phase::Equivalence` replaces the equivalence call's
   `Phase::Extraction { round: 0 }` label if `crates/arc-build/src/error.rs` is approved (PLAN
   follow-up).
+  And (manager, 2026-11-26, PLAN follow-up): whether `SourceAnswer.cost` can be zero when S's
+  reply names a model outside the price table, shown by a test and fixed if real (a served S
+  answer must carry its real cost, or the guard's, never zero for a paid call); the PR removes
+  that follow-up row from `docs/PLAN.md`.
 - [ ] **E1** A serve session is opened from a store directory, the user's store key and a serve
   environment (one client for T and S, the embedder and its identity, host and context limits,
   the calibration); opening loads the cache (C2), and refuses before any call a T model that
