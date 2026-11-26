@@ -605,3 +605,10 @@ the text above amended in one pass (no second round, per the cycle).
   M7 byte identity only under equal T config → stated (E2). M8 replay miss hidden by S → errors
   are not fallbacks (E2). M9 every score kept → compact array (F1). M10 log dir as a store →
   refused (F4). Minors: absent fields before the key (F1), booleans (D4, D5).
+- **08e split** (`reviewer-spec` on `dc7e5d9c4cb44be200599956b76201161102c755`,
+  https://github.com/ofeksp/reasoning-cache/pull/213#issuecomment-7195942791): 0 blockers, 1
+  major, 5 minors. Major (08e1's tests had no test infrastructure in its file list) → helpers
+  and existing guests named, `test_support` export allowed in 08e1. Minors → the split
+  paragraph's clarifications (equivalence errors, host-checked E4 limits, unpriced S, pipeline
+  caps, the guard-headroom residual, run-cap refusal in 08e2, E3 tests in the flow) and Bounds'
+  money line. Codex not run: the amendment changes no criterion.
