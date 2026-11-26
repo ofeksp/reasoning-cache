@@ -110,8 +110,9 @@ async fn a_secret_in_a_source_fails_the_build_when_no_attempt_remains() {
         }
         other => panic!("{other:?}"),
     }
-    // Phases 1–4 and three sources; J for the three functions; no T call, no Stage 1 J call.
-    assert_eq!(rig.requests(), (7, 3, 0));
+    // Phases 1–4 and `multiply`'s source, J for it: the scan right after it fails the attempt
+    // (R2); no other function, no T call, no Stage 1 J call.
+    assert_eq!(rig.requests(), (5, 1, 0));
     assert!(!rig.store().join(MANIFEST_FILE).exists());
     assert!(rig.wasm_files().is_empty(), "{:?}", rig.wasm_files());
     clean(&e.to_string());
@@ -126,10 +127,12 @@ async fn a_secret_in_a_source_fails_only_that_attempt() {
     let mut c = cfg(1);
     c.build_attempts = 2;
     let rig = Rig::new(c);
+    // The first attempt ends right after `multiply` (R2): Phases 1–4 and its source.
     let mut models = with_multiply(&analysis(), &secret_multiply());
+    models.truncate(5);
     models.extend(attempt_replies(&analysis(), ENTRY_RS));
     models.push(extracted(24, 0.5));
-    rig.script(&models, &[PASS; 8]);
+    rig.script(&models, &[PASS; 6]);
     let out = ok(rig.build().await);
     assert_eq!(out.attempts, 2);
     assert_eq!(out.secret_tuples_dropped, 0);
@@ -140,7 +143,7 @@ async fn a_secret_in_a_source_fails_only_that_attempt() {
     assert_eq!(rig.wasm_files(), listed);
     let manifest = fs::read(rig.store().join(MANIFEST_FILE)).unwrap();
     clean(&String::from_utf8_lossy(&manifest));
-    assert_eq!(data(&rig.models.requests()[7])["attempt"], json!(1));
+    assert_eq!(data(&rig.models.requests()[5])["attempt"], json!(1));
 }
 
 /// A2 (second bullet): B-written text of Phases 3–4 holding a marker (the template, a
@@ -234,4 +237,276 @@ async fn a_failed_stage2_value_holding_a_secret_is_withheld_from_the_error() {
     }
     clean(&e.to_string());
     clean(&format!("{e:?}"));
+}
+
+// ---- fix round 1 (09a r2) ----
+
+/// A key no marker matches, built at run time (no source line holds it): the API key a test
+/// client is given ([`LlmClient::with_test_key`]), so only that client's scan finds it.
+fn test_key(which: &str) -> String {
+    ["key", which, "SYNTHETIC", "4242"].concat()
+}
+
+/// A fake client over `fake` whose scan also finds `key` (as a live client finds its own).
+fn keyed(fake: &Arc<FakeTransport>, key: &str) -> Arc<LlmClient> {
+    let client = LlmClient::fake(RoleConfigs::defaults(), Arc::clone(fake));
+    Arc::new(client.with_test_key(key))
+}
+
+/// `text` holds neither the marker nor `key`.
+#[track_caller]
+fn clean_of(text: &str, key: &str) {
+    clean(text);
+    assert!(!text.contains(key), "{text}");
+}
+
+/// T4: every B-written analysis field the manifest carries that the first table test leaves
+/// out (`format_example`, a parameter's description, a function's inputs and outputs) fails
+/// the attempt after Phase 4, named by slot or Phase 4 id, before any Phase 5 call.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_in_any_other_analysis_field_is_named_before_phase_5() {
+    type Edit = Box<dyn Fn(&mut Analysis)>;
+    let cases: Vec<(&str, Edit)> = vec![
+        (
+            "parameter {{1}} format_example",
+            Box::new(|a| a.parameters.parameters[0].format_example = format!("3 {}", marker())),
+        ),
+        (
+            "parameter {{1}} description",
+            Box::new(|a| {
+                // The description is also an input name of the plan and the decomposition.
+                let old = a.parameters.parameters[0].description.clone();
+                let new = format!("apples {}", marker());
+                a.parameters.parameters[0].description.clone_from(&new);
+                let plan = a.plan.functions.iter_mut().map(|f| &mut f.inputs);
+                let ops = a.decomposition.operations.iter_mut().map(|o| &mut o.inputs);
+                for i in plan.chain(ops).flatten().filter(|i| **i == old) {
+                    i.clone_from(&new);
+                }
+            }),
+        ),
+        (
+            "function `multiply` inputs",
+            Box::new(|a| a.plan.functions[1].inputs[0] = format!("quantity {}", marker())),
+        ),
+        (
+            "function `multiply` outputs",
+            Box::new(|a| a.plan.functions[1].outputs[0] = format!("the product {}", marker())),
+        ),
+    ];
+    for (needle, edit) in cases {
+        let rig = Rig::new(cfg(1));
+        let mut a = analysis();
+        edit(&mut a);
+        rig.script(&analysis_replies(&a), &[]);
+        let e = err(rig.build().await);
+        let BuildError::Secret {
+            artifact,
+            attempts: 1,
+        } = &e.error
+        else {
+            panic!("{needle}: {e:?}")
+        };
+        assert!(artifact.contains(needle), "{needle}: {artifact}");
+        assert_eq!(rig.requests(), (4, 0, 0), "{needle}");
+        clean(&e.to_string());
+        clean(&format!("{e:?}"));
+    }
+}
+
+/// T4: a secret in the analysis on an attempt that is not the last fails only that attempt:
+/// the next one (blind, from Phase 1) saves a clean cache.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_in_analysis_text_fails_only_that_attempt() {
+    let mut c = cfg(1);
+    c.build_attempts = 2;
+    let rig = Rig::new(c);
+    let mut a = analysis();
+    a.parameters.parameters[0].format_example = format!("3 {}", marker());
+    let mut models = analysis_replies(&a);
+    models.extend(attempt_replies(&analysis(), ENTRY_RS));
+    models.push(extracted(24, 0.5));
+    rig.script(&models, &[PASS; 4]);
+    let out = ok(rig.build().await);
+    assert_eq!(out.attempts, 2);
+    assert_eq!(data(&rig.models.requests()[4])["attempt"], json!(1));
+    let manifest = fs::read(rig.store().join(MANIFEST_FILE)).unwrap();
+    clean(&String::from_utf8_lossy(&manifest));
+}
+
+/// T2: a build that drops no tuple says nothing about dropping, in its outcome or its log.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clean_build_reports_and_logs_no_drop() {
+    let rig = Rig::new(cfg(1));
+    let mut models = attempt_replies(&analysis(), ENTRY_RS);
+    models.push(extracted(24, 0.5));
+    rig.script(&models, &[PASS; 4]);
+    let (out, logs) = Box::pin(traced(rig.build())).await;
+    let out = ok(out);
+    assert_eq!(out.secret_tuples_dropped, 0);
+    assert!(!out.to_string().contains("dropped"), "{out}");
+    let logs = logs.text();
+    assert!(!logs.contains("dropped"), "{logs}");
+}
+
+/// T1: in the last attempt, J's critique quoting a marker fails Stage 2; the build fails with
+/// the root failure, and the critique is withheld from its `Display` and `Debug`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_judge_critique_holding_a_secret_is_withheld_from_the_error() {
+    let rig = Rig::new(cfg(1));
+    let models = attempt_replies(&analysis(), ENTRY_RS);
+    let critique = fail(&[format!("the answer leaks {}", marker()).as_str()]);
+    rig.script(&models, &[PASS, PASS, PASS, critique.as_str()]);
+    let e = err(rig.build().await);
+    assert!(matches!(&e.error, BuildError::RootFailed { .. }), "{e:?}");
+    assert!(e.to_string().contains("withheld"), "{e}");
+    clean(&e.to_string());
+    clean(&format!("{e:?}"));
+}
+
+/// The error a failed root becomes, once [`withhold_secrets`] ran on it with `env`'s clients.
+fn withheld(env: &BuildEnv, reason: RootFailReason) -> BuildError {
+    let mut failure = RootFailure {
+        stage: RootStage::Extraction { round: 0 },
+        reason,
+        extracted: None,
+    };
+    withhold_secrets(env, &mut failure);
+    BuildError::RootFailed {
+        failure: Box::new(failure),
+        attempts: 1,
+    }
+}
+
+/// T1: each failure reason's texts (T's problems, the guest's run feedback, J's critiques) are
+/// scrubbed one by one: one holding a marker is withheld from the error's `Display` and
+/// `Debug`, a clean one next to it stays readable.
+#[test]
+fn every_root_failure_reason_withholds_a_secret_text() {
+    let rig = Rig::new(cfg(1));
+    let (secret, benign) = (
+        format!("value {}", marker()),
+        "value 7 is too big".to_owned(),
+    );
+    let texts = || vec![secret.clone(), benign.clone()];
+    let feedback = |message: String| Feedback {
+        stage: crate::implement::Stage::Run,
+        message,
+    };
+    let reasons = [
+        RootFailReason::ExtractionInvalid { problems: texts() },
+        RootFailReason::RunFailed {
+            feedback: texts().into_iter().map(feedback).collect(),
+        },
+        RootFailReason::JudgeFailed {
+            member: 0,
+            critiques: texts(),
+        },
+    ];
+    for reason in reasons {
+        let e = withheld(&rig.env, reason);
+        let (shown, debug) = (e.to_string(), format!("{e:?}"));
+        assert!(shown.contains("withheld"), "{shown}");
+        assert!(shown.contains(&benign), "{shown}");
+        clean(&shown);
+        clean(&debug);
+    }
+}
+
+/// Codex 9: each diagnostic is scanned as the JSON string it is, so a benign violation with a
+/// backslash stays readable under a client whose scan knows a key (raw prose with a backslash
+/// is not valid JSON, which that scan treats as a possible key); one quoting the key is
+/// withheld.
+#[test]
+fn a_benign_diagnostic_with_a_backslash_stays_readable() {
+    use crate::validate::contract::{Violation, ViolationKind};
+    let mut rig = Rig::new(cfg(1));
+    let key = test_key("models");
+    rig.env.models = keyed(&rig.models, &key);
+    let violation = |message: String| Violation {
+        kind: ViolationKind::Type,
+        message,
+    };
+    let benign = r#"parameter {{1}}: "a\b" is not an integer"#.to_owned();
+    let leaked = format!("parameter {{{{2}}}}: {key} is not an integer");
+    let e = withheld(
+        &rig.env,
+        RootFailReason::ContractBroken {
+            violations: vec![violation(benign.clone()), violation(leaked)],
+        },
+    );
+    let BuildError::RootFailed { failure, .. } = &e else {
+        panic!("{e:?}")
+    };
+    let RootFailReason::ContractBroken { violations } = &failure.reason else {
+        panic!("{failure:?}")
+    };
+    assert_eq!(violations[0].message, benign);
+    assert_eq!(violations[1].message, WITHHELD);
+    clean_of(&e.to_string(), &key);
+    clean_of(&format!("{e:?}"), &key);
+}
+
+/// Which of a rig's three clients (B and T's, J's, the primitives') knows the test key.
+#[derive(Debug, Clone, Copy)]
+enum Keyed {
+    Models,
+    Judge,
+    Primitives,
+}
+
+/// A rig (two extraction rounds) whose `which` client alone knows `key`.
+fn rig_keyed(which: Keyed, key: &str) -> Rig {
+    let mut rig = Rig::new(cfg(2));
+    match which {
+        Keyed::Models => rig.env.models = keyed(&rig.models, key),
+        Keyed::Judge => rig.env.judge = keyed(&rig.judge, key),
+        Keyed::Primitives => {
+            let p = LlmPrimitivesConfig::default();
+            rig.env.primitives = Some((keyed(&rig.prims, key), p));
+        }
+    }
+    rig
+}
+
+/// T's two Stage 2 replies for [`analysis_with_picker`]: the first picker is `key`.
+fn picker_replies(key: &str) -> Vec<String> {
+    let mut models = attempt_replies(&analysis_with_picker(), ENTRY_RS);
+    models.push(json!({"values": [24, 0.5, key]}).to_string());
+    models.push(json!({"values": [24, 0.5, "Ann"]}).to_string());
+    models
+}
+
+/// Codex 5: a Stage 2 tuple holding a key only one configured client knows (B and T's, J's,
+/// or a separate primitives client's) is dropped before the save, and the saved manifest does
+/// not hold it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tuple_holding_any_clients_key_is_dropped() {
+    for which in [Keyed::Models, Keyed::Judge, Keyed::Primitives] {
+        let key = test_key("client");
+        let rig = rig_keyed(which, &key);
+        rig.script(&picker_replies(&key), &[PASS; 6]);
+        let out = ok(rig.build().await);
+        assert_eq!(out.secret_tuples_dropped, 1, "{which:?}");
+        let manifest = fs::read(rig.store().join(MANIFEST_FILE)).unwrap();
+        clean_of(&String::from_utf8_lossy(&manifest), &key);
+    }
+}
+
+/// Codex 5: the save's backstop scans with every configured client too: with the pre-save
+/// scan skipped, a manifest holding a key only the primitives client knows is refused and
+/// nothing is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_save_refuses_the_primitives_clients_key() {
+    let key = test_key("prims");
+    let mut rig = rig_keyed(Keyed::Primitives, &key);
+    rig.env.skip_secret_scan = true;
+    rig.script(&picker_replies(&key), &[PASS; 6]);
+    let e = err(rig.build().await);
+    assert!(
+        matches!(&e.error, BuildError::Store(s) if matches!(**s, StoreError::SecretDetected)),
+        "{e:?}"
+    );
+    assert!(!rig.store().join(MANIFEST_FILE).exists());
+    clean_of(&e.to_string(), &key);
 }

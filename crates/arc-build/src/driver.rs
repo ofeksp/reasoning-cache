@@ -807,8 +807,12 @@ fn prepare(env: &BuildEnv, recorder: Arc<Recorder>) -> Result<Prepared, BuildErr
         )));
     }
     let (source, primitives) = (env.source_model.as_deref(), env.primitives.is_some());
-    let provenance = Provenance::new(source, &env.models, &env.judge, identity, primitives)
+    let mut provenance = Provenance::new(source, &env.models, &env.judge, identity, primitives)
         .map_err(|e| invalid(e.to_string()))?;
+    // The save scans with every configured client (Codex 5), the primitives' too.
+    if let Some((client, _)) = &env.primitives {
+        provenance = provenance.also_scanned_by(client);
+    }
     Ok(Prepared {
         budget,
         recorder,
@@ -853,8 +857,8 @@ async fn run(
 /// One attempt: Phases 1–4, Phase 5 for every planned function (each in its span, fields
 /// `attempt` and `function`), root validation. `Ok(None)` starts the next attempt. D68 b: the
 /// B-written text the manifest would carry is scanned after Phase 4 (the analysis, which the
-/// entry record is made of) and after Phase 5 (the library); a hit fails the attempt like a
-/// failed root validation. T's Stage 2 tuples that may hold a secret are dropped and counted.
+/// entry record is made of), after each function's Phase 5 (its library entry) and once more
+/// over the whole library; a hit fails the attempt like a failed root validation. T's Stage 2 tuples that may hold a secret are dropped and counted.
 async fn run_attempt(
     texts: RootTexts<'_>,
     env: &BuildEnv,
@@ -898,6 +902,11 @@ async fn run_attempt(
         let implemented = implemented.instrument(span).await;
         p.recorder.function_ended(FunctionOutcome::of(&implemented));
         match implemented {
+            Ok(_) if scan_secrets => {
+                if let Some(artifact) = function_secret(env, &analysis.plan, id, &library) {
+                    return secret_found(artifact);
+                }
+            }
             Ok(_) => {}
             // B failed on feedback it was given: a fresh plan may decompose differently.
             // Blind, as a root failure: nothing of it reaches the next attempt (D52 h).
@@ -961,12 +970,14 @@ fn skip_secret_scan(env: &BuildEnv) -> bool {
     false
 }
 
-/// Whether `text` may hold a secret by the save's own check (D67 b): the markers
-/// ([`arc_llm::has_secret_marker`]) and either build client's scan.
+/// Whether `text` may hold a secret by the save's own check (D67 b, D68 b): the markers
+/// ([`arc_llm::has_secret_marker`]) and every configured client's scan (B and T's, J's and
+/// the primitives' when they have their own client).
 fn may_hold_secret(env: &BuildEnv, text: &str) -> bool {
     arc_llm::has_secret_marker(text)
         || env.models.may_contain_secret(text)
         || env.judge.may_contain_secret(text)
+        || (env.primitives.as_ref()).is_some_and(|(c, _)| c.may_contain_secret(text))
 }
 
 /// [`may_hold_secret`] on `value` serialised as the manifest writes it (JSON strings escaped
@@ -1028,8 +1039,10 @@ const WITHHELD: &str = "(withheld: it may hold a secret)";
 /// quoting them (a contract violation, run feedback, a critique); any that may hold a secret
 /// is withheld from the error, and the extracted values are dropped if they may hold one.
 fn withhold_secrets(env: &BuildEnv, failure: &mut RootFailure) {
+    // Each text as the JSON string it is (Codex 9): raw prose with a backslash is not valid
+    // JSON, which a live client's scan counts as a possible key.
     let scrub = |texts: &mut dyn Iterator<Item = &mut String>| {
-        for text in texts.filter(|t| may_hold_secret(env, t)) {
+        for text in texts.filter(|t| json_secret(env, t.as_str())) {
             WITHHELD.clone_into(text);
         }
     };
@@ -1053,7 +1066,8 @@ fn withhold_secrets(env: &BuildEnv, failure: &mut RootFailure) {
 }
 
 /// D68 b, after Phase 5: every library entry's source, description, inputs and outputs, named
-/// by its Phase 4 id (the plan's function with that description).
+/// by its Phase 4 id (the plan's function with that description). The catch-all after the
+/// per-function scan ([`function_secret`]).
 fn library_secret(env: &BuildEnv, plan: &Plan, library: &FunctionLibrary) -> Option<String> {
     let mut parts = Vec::new();
     for (description, entry) in library.entries() {
@@ -1062,14 +1076,39 @@ fn library_secret(env: &BuildEnv, plan: &Plan, library: &FunctionLibrary) -> Opt
             || "a registered function".to_owned(),
             |f| format!("function `{}`", f.id),
         );
-        parts.extend([
-            part(format!("{id} source"), &entry.source),
-            part(format!("{id} description"), description),
-            part(format!("{id} inputs"), &entry.inputs),
-            part(format!("{id} outputs"), &entry.outputs),
-        ]);
+        parts.extend(entry_parts(&id, description, entry));
     }
     first_secret(env, parts)
+}
+
+/// D68 b (09a R2): the library entry of the planned function `id`, right after Phase 5
+/// returned for it, so a hit fails the attempt before the next function is implemented (and
+/// before its source goes back to B as a reuse candidate). `None` when `id` has no entry.
+fn function_secret(
+    env: &BuildEnv,
+    plan: &Plan,
+    id: &str,
+    library: &FunctionLibrary,
+) -> Option<String> {
+    let f = plan.functions.iter().find(|f| f.id == id)?;
+    let entry = library.entry(&f.description)?;
+    let name = format!("function `{id}`");
+    first_secret(env, entry_parts(&name, &f.description, entry).into())
+}
+
+/// A library entry's named parts for [`first_secret`]: its source, description, inputs and
+/// outputs, under `id` (a host-written name).
+fn entry_parts(
+    id: &str,
+    description: &str,
+    entry: &crate::library::LibraryEntry,
+) -> [(String, Option<String>); 4] {
+    [
+        part(format!("{id} source"), &entry.source),
+        part(format!("{id} description"), description),
+        part(format!("{id} inputs"), &entry.inputs),
+        part(format!("{id} outputs"), &entry.outputs),
+    ]
 }
 
 /// Saves the manifest in a blocking task (D45 e), which owns the store guard: the sweep and

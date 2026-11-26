@@ -221,6 +221,15 @@ impl Provenance {
         }
     }
 
+    /// This provenance, whose save scan ([`CacheStore::save`]) also consults `client`'s
+    /// ([`LlmClient::may_contain_secret`]): a build's separate primitives client (D68 b,
+    /// 09a Codex 5), whose key no other client knows. Its model ids are not recorded.
+    #[must_use]
+    pub fn also_scanned_by(mut self, client: &Arc<LlmClient>) -> Self {
+        self.scanners.push(Arc::clone(client));
+        self
+    }
+
     /// `role`'s model id and fallback chain (S, B, J, T; `None` for G, which a build has not).
     pub fn model(&self, role: Role) -> Option<(&str, &[String])> {
         let m = &self.json.models;

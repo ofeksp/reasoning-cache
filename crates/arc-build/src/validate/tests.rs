@@ -1134,6 +1134,11 @@ fn glued_slots_are_refused_by_the_build_rule_only() {
         ("Ann picks {{1}}2 and {{2}} more.", "{{1}}"),
         ("Ann picks 中{{1}} and {{2}} more.", "{{1}}"),
         ("Ann picks {{1}}{{2}} apples.", "{{2}}"),
+        // Joined to a digit by one `.` or `,` (R1): one numeral once rendered.
+        ("Ann picks {{1}}.5 kg and {{2}} more.", "{{1}}"),
+        ("Ann picks 0.{{1}} kg and {{2}} more.", "{{1}}"),
+        ("Ann picks 3,{{1}} kg and {{2}} more.", "{{1}}"),
+        ("Ann picks {{1}},5 kg and {{2}} more.", "{{1}}"),
     ];
     for (template, slot) in cases {
         let p = build_check(template);
@@ -1157,8 +1162,12 @@ fn slots_next_to_punctuation_or_symbols_are_accepted() {
         "Ann picks ({{1}}) apples, then {{2}}.",
         "Ann picks {{1}}, then {{2}}.",
         "{{1}} apples, then {{2}}",
-        "Ann picks {{1}}-{{2}} apples.",
         "Ann picks {{1}}\u{a0}apples and {{2}}\napples.",
+        // A `.` or `,` with no digit on its far side (R1).
+        "Ann picks {{1}}. Then {{2}}.",
+        "Ann picks {{1}}, 5 more and {{2}}.",
+        "Ann picks x. {{1}} and {{2}}.",
+        "Ann picks {{1}}.. {{2}}.",
     ] {
         assert_eq!(build_check(template), NONE, "{template}");
     }

@@ -169,9 +169,9 @@ fn parameters_with(p: &Parameters, cfg: &BuilderConfig, glued: bool) -> Vec<Stri
 /// removed is refused when the isolated `input` (Phase 1) has more than one sentence
 /// (a sentence end followed by more text; the heuristic is D57 f's); and the glued-slot rule
 /// (D68 c): a well-formed slot directly preceded or followed by a word character (Unicode
-/// alphanumeric or `_`, what serve's value accounting keeps inside one token,
-/// [`is_standalone`]) or directly following another slot is a template problem naming the
-/// slot, capped with the others (D57 e). Phase 3, Phases 4 and 5 and root validation apply it.
+/// alphanumeric or `_`) or joined to a digit by one `.` or `,` ([`glued_to_text`]), or
+/// directly following another slot, is a template problem naming the slot, capped with the
+/// others (D57 e). Phase 3, Phases 4 and 5 and root validation apply it.
 pub fn parameters_for(p: &Parameters, input: &str, cfg: &BuilderConfig) -> Vec<String> {
     let mut problems = parameters_with(p, cfg, true);
     if !literal_text_left(&p.template) && several_sentences(input) {
@@ -300,15 +300,33 @@ fn next_brace(bytes: &[u8], from: usize) -> Option<(usize, bool)> {
     Some((from + i, at[i] == b'{'))
 }
 
+/// Whether the slot `template[at..end]` is glued to the text around it (D68 c, 09a A3): directly
+/// preceded or followed by a word character (Unicode alphanumeric or `_`), or joined to an
+/// ASCII digit by a single `.` or `,` (`{{1}}.5`, `0.{{1}}`, `3,{{1}}`). Either way a rendered
+/// value would read as part of a longer word or number. Serve's value accounting
+/// ([`is_standalone`]) keeps a word character or a `.`-joined digit inside one token, so such
+/// a slot never serves; the `,` case is the spec's addition (a thousands separator or a
+/// decimal comma). `at` and `end` sit on the ASCII braces.
+fn glued_to_text(template: &str, at: usize, end: usize) -> bool {
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let joins = |sep: Option<char>, digit: Option<char>| {
+        matches!(sep, Some('.' | ',')) && digit.is_some_and(|c| c.is_ascii_digit())
+    };
+    let mut before = template[..at].chars().rev();
+    let mut after = template[end..].chars();
+    let (b1, b2) = (before.next(), before.next());
+    let (a1, a2) = (after.next(), after.next());
+    word(b1) || word(a1) || joins(b1, b2) || joins(a1, a2)
+}
+
 /// Which of the slots `1..=n` `template` uses (entry `k - 1` for `{{k}}`, so a repeated slot
 /// costs O(1)); malformed, stray and out-of-range ones go to `problems`, stray `}}` once
 /// however many there are. One pass, linear in the template
 /// (D57 e): each step resumes after the brace pair it handled, and a malformed slot's
 /// look-ahead for its own `}}` stops at the next pair, which the next step starts from. With
-/// `glued`, a well-formed slot glued to a word character or to the slot before it is one
-/// problem (D68 c); the neighbour checks look at one character on each side.
+/// `glued`, a well-formed slot glued to its text ([`glued_to_text`]) or to the slot before it
+/// is one problem (D68 c); the neighbour checks look at two characters on each side.
 fn template_slots(template: &str, n: usize, glued: bool, problems: &mut Capped) -> Vec<bool> {
-    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
     let bytes = template.as_bytes();
     let mut found = vec![false; n];
     let mut stray = false;
@@ -336,8 +354,6 @@ fn template_slots(template: &str, n: usize, glued: bool, problems: &mut Capped) 
             }
             let end = start + len;
             if glued {
-                let before = template[..at].chars().next_back();
-                let after = template[end..].chars().next();
                 match last {
                     Some((prev_end, j)) if prev_end == at => problems.push(|| {
                         format!(
@@ -345,10 +361,11 @@ fn template_slots(template: &str, n: usize, glued: bool, problems: &mut Capped) 
                              space or punctuation between two slots"
                         )
                     }),
-                    _ if word(before) || word(after) => problems.push(|| {
+                    _ if glued_to_text(template, at, end) => problems.push(|| {
                         format!(
-                            "slot {{{{{k}}}}} is glued to a letter, digit or \"_\" next to it: \
-                             put a space or punctuation between a slot and a word"
+                            "slot {{{{{k}}}}} is glued to a letter, digit or \"_\" next to it, \
+                             or to a digit through one \".\" or \",\": put a space between a \
+                             slot and a word or number"
                         )
                     }),
                     _ => {}

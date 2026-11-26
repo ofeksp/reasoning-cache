@@ -1927,6 +1927,29 @@ async fn phase3_accepts_exponent_numbers_that_fit_once_serialised() {
     assert_eq!(fake.calls(), 2);
 }
 
+/// 09a A1 (T3): parameters whose host serialisation is exactly `max_reply_bytes` pass Phase 4
+/// (its check refuses only over the cap), so Phase 3 accepts them with no re-ask: the
+/// boundary of the new check is the same as Phase 4's.
+#[tokio::test]
+async fn phase3_accepts_parameters_exactly_at_the_cap_once_serialised() {
+    let raw = exponent_reply(40, 100_000).trim_end().to_owned();
+    let (p, _, problems) = validate::contract::split(serde_json::from_str(&raw).unwrap());
+    assert!(problems.is_empty(), "{problems:?}");
+    let cap = serde_json::to_string(&p).unwrap().len();
+    assert!(raw.len() < cap, "{} {cap}", raw.len());
+    let mut c = retries(0);
+    c.max_reply_bytes = cap;
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[&raw, PLAN]);
+    let b = builder(&fake, c);
+    let got = b.recognize_parameters(&iso(), &decomp()).await.unwrap();
+    assert_eq!(serde_json::to_string(&got.0).unwrap().len(), cap);
+    b.plan(TRANSCRIPT, &iso(), &decomp(), &got.0, &[])
+        .await
+        .unwrap();
+    assert_eq!(fake.calls(), 2);
+}
+
 /// 09a A3: Phase 3 re-asks a template whose slot is glued to a word (naming the slot), and
 /// Phase 4 refuses such parameters as input before any call.
 #[tokio::test]
