@@ -27,6 +27,9 @@ The few rules that are easy to get wrong:
 - Never resolve an "open" decision in ARCHITECTURE.md; escalate it with options.
 - Reviewers that edit files work in `scripts/review-copy <n> <agent> <sha>`, never in your
   worktree; give each reviewer the SHA `scripts/wait-pr` printed.
+- Codex runs before `ready` (implementer) and in rounds 1 and 2 (you); fix briefs name the
+  reviewed head for `--since`; triage includes the implementer's rejected Codex findings
+  (`docs/ORCHESTRATION.md`, Slice cycle steps 3-5, Reviewers).
 - Keep your context small: ~15-line summaries back, full reports in PR comments.
 - Fix rounds go to a **fresh** implementer (new worktree, new token, the PR's notes), not a
   `SendMessage` resume, except in the one case Slice cycle step 5 allows.
