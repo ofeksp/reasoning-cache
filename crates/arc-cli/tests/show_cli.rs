@@ -199,6 +199,15 @@ fn show_refuses_a_non_utf8_arc_variable_before_reading_the_store() {
         text(&out.stderr),
         "arc show: environment variable(s) not valid UTF-8: ARC_SHOW_PROBE (fix or unset them)\n"
     );
+    // Before the store is read: with a missing store too, the environment error wins.
+    let missing = s.home.path().join("missing");
+    let out = s.arc_with(&["show", "--store", path(&missing)], &bad);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(text(&out.stdout), "");
+    assert_eq!(
+        text(&out.stderr),
+        "arc show: environment variable(s) not valid UTF-8: ARC_SHOW_PROBE (fix or unset them)\n"
+    );
     let out = s.arc_with(&["show", "--help"], &bad);
     assert_eq!(out.status.code(), Some(0));
     // Control: the same store shows without the variable.

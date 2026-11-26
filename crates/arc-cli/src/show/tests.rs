@@ -698,23 +698,28 @@ pub fn run() -> Result<(), String> {
 }
 
 /// Two functions sharing one source (D41 c aliases, one component) are both listed in full,
-/// each with the shared source's sites (round-1 triage #11).
+/// each with the shared source's sites (round-1 triage #11). The alias is of the root and
+/// comes after the helper, so taking the preceding function's sites (line 9) would show.
 #[test]
 fn a1_functions_sharing_a_source_list_the_same_sites() {
     let s = Store::new();
     let mut m = manifest();
-    let mut alias = m["functions"][1].clone();
-    alias["description"] = json!("an alias of the helper");
+    let mut alias = m["functions"][0].clone();
+    alias["description"] = json!("an alias of the root");
     m["functions"].as_array_mut().unwrap().push(alias);
     s.write(&m);
     let out = s.shown();
     assert!(out.contains("\nfunctions: 3\n"), "{out}");
-    let helper = function_block(&out, 2);
+    let root = function_block(&out, 1);
     let alias = function_block(&out, 3);
-    assert!(alias.starts_with("function 3:\n  description: an alias of the helper\n"));
+    assert!(alias.starts_with("function 3:\n  description: an alias of the root\n"));
     let body = |b: &str| b.split_once("  input 1: ").unwrap().1.to_owned();
-    assert_eq!(body(&alias), body(&helper));
-    assert!(alias.ends_with(
-        "  narration sites: 1\n    line 9 |     narrate(&format!(\"Adding: {}\", text.len()))?;\n"
-    ));
+    assert_eq!(body(&alias), body(&root));
+    let sites = alias.split_once("  narration sites: ").unwrap().1;
+    assert_eq!(
+        sites,
+        "2\n    line 20 |     narrate(&format!(\"In the afternoon she picks {afternoon} \
+         apples.\"))?;\n    line 22 |     narrate(&format!(\"In total she picks {total} \
+         apples.\"))?;\n"
+    );
 }
