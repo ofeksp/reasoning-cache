@@ -159,18 +159,38 @@ the headers of `scripts/gate` and `scripts/lib/gate-lib.sh`).
    and the PR head. The one other way an assignment ends is a hand-off report at the context
    threshold (Context budget), with no marker. Every later assignment (fix rounds, a hand-off)
    goes to a fresh implementer the same way, save the one resume step 5 allows.
+   **Codex before `ready`.** Once its `gate test` passed and its head is pushed, every
+   assignment runs `scripts/codex-review pr <n> --head <pushed-sha> --comment` once before
+   `mark-ready`, in the background, and waits for it (`CODEX_REVIEW_TIMEOUT` caps it, default
+   30 min); a fix round or any later assignment adds `--since <reviewed-head>`, the head the
+   latest review round reviewed, which every fix brief names. It fixes the findings it agrees
+   with (each fix passes `gate test` and is pushed) and does not run Codex again on that
+   assignment. The PR description's **"Codex before ready"** section gets one entry per token:
+   the reviewed SHA and the comment's link (or "not posted", why, and the local report path),
+   then every finding as *fixed* (the commit) or *rejected* (a concrete reason: code or test
+   evidence, or why it is out of scope); no findings is a valid entry. Codex never blocks
+   `ready`: exit 75 is written there as "Codex quota exhausted (exit 75)", a time-out (exit 124)
+   or any other failure with its exit code, and the implementer goes on to `mark-ready`. No
+   retries, save one run without `--since` when `--since` is refused (e.g. the reviewed head is
+   no longer an ancestor after a rebase). `[none]`
 4. **Review.** When `scripts/wait-pr <n> --ready <token>` prints the head, spawn the slice's
    reviewers at that SHA in parallel, in one message (matrix below): each brief carries the SHA
    wait-pr printed, and reviewers pass it to `scripts/review-copy <n> <agent> <sha>`, which refuses
-   a moved head. Run `scripts/codex-review pr <n> --head <sha> --comment` next to them. Don't wait
-   for CI.
+   a moved head. Run `scripts/codex-review pr <n> --head <sha> --comment` (full diff) next to
+   them. When the implementer already ran Codex on that head, the saved report is reused: the
+   independent read of that head is then the Claude reviewers' and the triage of the rejected
+   pre-`ready` findings (step 5). `[none]` Don't wait for CI.
 5. **Triage.** Every confirmed finding gets a disposition. Fix it in this slice if the diff
    introduced it, the spec's criteria cover it, or the diff newly reaches it; on money and sandbox
    slices fix every confirmed blocker and major. Otherwise propose a deferral in the PR (the
    finding, why it is out of scope, the slice or milestone that will touch that code); the
-   manager records accepted ones in `docs/PLAN.md`, Follow-ups. `[none]` Send fixes to a
+   manager records accepted ones in `docs/PLAN.md`, Follow-ups. `[none]` Triage covers the
+   implementer's pre-`ready` Codex findings (step 3): every *rejected* one is checked like any
+   other finding (confirm and fix, or dismiss with its reason in the PR) and listed in the triage
+   table with the source "Codex (pre-ready)"; *fixed* ones need only the review of their head.
+   `[none]` Send fixes to a
    **fresh** implementer (step 3: new worktree, new token; Context budget), briefed with the spec,
-   the PR number and head SHA, the triaged findings with dispositions, and the PR's "Notes for the
+   the PR number and the reviewed head SHA (its `--since`), the triaged findings with dispositions, and the PR's "Notes for the
    next implementer". Resume the previous implementer with `SendMessage` only if it stopped before
    its own `gate test` pass or `mark-ready` marker on that assignment and not because of the context
    budget (it was below ~250k, checked with `scripts/context-budget <id>`); one that handed off at
@@ -231,7 +251,10 @@ out of scope: it compacts, and its ~40% rule (Manager, Checkpoints) stays.
   makes a local commit on its worktree branch (the pre-commit `gate fast` passes; never
   `--no-verify`, never a push of a failing tree). It ends with a handoff report: PR, pushed head
   or local commit SHA, its worktree path, what is left. That report, not `scripts/mark-ready`,
-  ends the assignment: no marker for unfinished work.
+  ends the assignment: no marker for unfinished work. A Codex run in flight (Slice cycle, step 3)
+  is never left behind: the implementer waits for it and records it in the PR's "Codex before
+  ready" section before its report; a successor in the same round reads that section (not the
+  report) and runs Codex only if no entry records a run for that round.
   When the `SubagentStop` hook blocks that first stop (no pass stamp), it stops again at once
   without running the gate; the second stop is let through (Hooks). Worktrees share one object
   store, so the lead checks the SHA resolves (`git cat-file -e <sha>`) and spawns a fresh
@@ -351,7 +374,7 @@ agent file, `.claude/agents/reviewer-*.md`.
 | `reviewer-tests` | tests that pass when the code is wrong; starts from `scripts/mutants <n>` survivors | every code slice | inherit |
 | `reviewer-rust` | API design, errors, ownership/async, perf traps, docs | every code slice | inherit |
 | `reviewer-security` | sandboxing of generated code, secrets, model-output injection, `unsafe` | slices touching the sandbox, generated code, network, secrets, money or `unsafe` | inherit |
-| Codex (`scripts/codex-review`) | a second vendor's read: bugs, paper drift, sandbox/money holes, with the paper text in spec, draft and milestone modes | round 1 of every code slice (`pr <n> --head <sha> --comment`, by the lead); spec review and a draft on one-way-door slices; every milestone end (code, then Attention) | `gpt-6.2-astra` (ChatGPT plan quota, not the API budget) |
+| Codex (`scripts/codex-review`) | a second vendor's read: bugs, paper drift, sandbox/money holes, with the paper text in spec, draft and milestone modes | before `ready` on every implementer assignment (step 3); every code slice's round 1 (`pr <n> --head <sha> --comment`, full diff) and round 2 (`--since`), by the lead; spec review and a draft on one-way-door slices; every milestone end (code, then Attention) | `gpt-6.2-astra` (ChatGPT plan quota, not the API budget) |
 
 - The lead records the classification (and so the reviewers) in the spec; the manager can add
   reviewers.
@@ -359,14 +382,22 @@ agent file, `.claude/agents/reviewer-*.md`.
   `.env` and posts nothing itself; the script secret-scans its report and posts only if the head
   did not move. Its findings are *cited* or *walked*: the lead triages them like a mutant
   survivor, confirming with code or a test, or dismissing with a reason in the PR. It never runs
-  in tests or gates, and it is not a round-2 reviewer. Exit 75 means the plan quota ran out: say
-  so in the PR and go on without it. If that keeps happening, the manager limits it to money,
-  sandbox, generated-code and secrets slices plus slices over ~300 production lines, and records
-  that in `manager.md`.
+  in tests or gates. It runs before `ready` (every implementer assignment, Slice cycle step 3)
+  and in rounds 1 and 2 (the lead). Exit 75 means the plan quota ran out: say so in the PR and go
+  on without it. If that keeps happening, the manager limits it to money, sandbox, generated-code
+  and secrets slices plus slices over ~300 production lines, the pre-`ready` runs first, and
+  records that in `manager.md`. `[none]`
+- **Re-measure Codex before `ready`.** After the next 5 code slices under step 3's pre-`ready`
+  run, the manager compares `ready` markers per code PR and round-2 majors with the 2026-11-26
+  baseline (median 3 markers; `docs/proposals/2026-11-26-codex-before-ready.md`) and notes the
+  result in `docs/orchestration-notes.md`. `[none]`
 - **Round 2** runs only the types that raised a blocker or major, plus `reviewer-tests` when tests
   changed (`MUTANTS_ONLY` = the files changed since round 1). Money and security slices keep the
   full round 2 of the types they ran. Resume round-1 reviewers with `SendMessage`, unless one is
   past ~250k context (`scripts/context-budget <id>`, Context budget): spawn a fresh one instead.
+  Next to them the lead runs `scripts/codex-review pr <n> --head <sha> --since <round-1 ready
+  head> --comment` on the round-2 head (once without `--since` if that is refused). The round-2
+  minors' cleanup push gets no lead Codex run. `[none]`
 
 ## Cost hygiene
 Agents run on the user's subscription, but limits apply. Leads and reviewers get the spec and the
