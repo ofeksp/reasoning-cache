@@ -1,6 +1,6 @@
 # Proposal: Keep subagent context under ~300k (fresh implementer per fix round)
 
-**Status:** proposed
+**Status:** accepted 2026-11-26 as slice tooling/05 (`docs/PLAN.md` M5 row); part 1 applied to running leads at once
 **Date:** 2026-11-26 **From:** discussion session "orchestration review since the /manager update"
 **Area:** `docs/ORCHESTRATION.md` (Slice cycle steps 3 and 5, Lead mechanics), `.claude/agents/implementer.md`,
 `.claude/agents/lead.md`, possibly a hook in `.claude/settings.json` + a script
