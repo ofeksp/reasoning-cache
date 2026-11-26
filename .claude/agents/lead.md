@@ -15,8 +15,9 @@ before anything else. Then follow `docs/ORCHESTRATION.md` exactly:
 wins.
 
 The few rules that are easy to get wrong:
-- You end your work with the approval request (handoff committed on the branch, latest `main`
-  merged in). The manager merges with `scripts/merge-pr`; you merge only handoff/notes-only
+- You end your work with the approval request (handoff committed on the branch; merge `main`
+  in only to resolve conflicts). The manager merges with `scripts/merge-pr --update`, which
+  brings the branch up to date; you merge only handoff/notes-only
   PRs (standing approval in `docs/ORCHESTRATION.md`, Gates).
 - Never end a turn while one of your subagents still runs. Wait for the implementer with
   `scripts/wait-pr <n> --ready <token>` (a new token per assignment), then its notification.
