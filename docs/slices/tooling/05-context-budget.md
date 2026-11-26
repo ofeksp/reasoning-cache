@@ -71,8 +71,9 @@ State the intended **behaviour**, not a mechanism.
       - implementer: finish the current small step, update the notes, and either push (when the
         tree passes `gate test`) or make a local commit on its worktree branch (passing the
         pre-commit `gate fast`; never `--no-verify`, never a push of a failing tree), then end with
-        a handoff report: PR, pushed head or local commit SHA, what is left. Worktrees share one
-        object store, so a successor in a new worktree can check that commit out by SHA. No
+        a handoff report: PR, pushed head or local commit SHA, its worktree path, what is left.
+        Worktrees share one object store, so a successor in a new worktree can check that commit
+        out by SHA; the lead checks the SHA resolves (`git cat-file -e <sha>`) before spawning. No
         `ready` comment for unfinished work. The `SubagentStop` gate hook blocks this first stop
         when the tree has no pass stamp; the implementer then stops again at once without running
         the gate (the second stop is let through, ORCHESTRATION.md, Hooks). `gate-hook.sh` is not
@@ -136,8 +137,9 @@ State the intended **behaviour**, not a mechanism.
       the transcript under `~/.claude/projects/<project>/*/subagents/`.
 - [ ] C2 Run from an agent's own worktree with no id, it finds the subagent transcript whose
       worktree is that one (the `worktreePath` of its `agent-<id>.meta.json`, else the first
-      record's `cwd`; the newest, if several) and prints the same, so a lead can
-      read its own peak for the handoff. No match or several equally new: a clear error, exit ≠ 0.
+      record's `cwd`; the newest by transcript mtime, if several) and prints the same, so a lead can
+      read its own peak for the handoff. No match, or a tie for newest (same mtime to the
+      second): a clear error, exit ≠ 0.
 - [ ] C3 Given a transcript path, it prints the same. Errors go to stderr with exit ≠ 0; no
       transcript text is printed.
 
@@ -160,6 +162,8 @@ with fixture transcripts and a temporary state dir, never the real `~/.claude`:
 - 300k: hand-off line; 320k silent; 350k line again (H2);
 - output contains no transcript text (a fixture with a secret-looking string in a message) (H4);
 - a > 50 MB transcript whose last usage is in the tail: correct value inside the time bound (H5);
+- a tail that starts mid-record (the partial first line is dropped, not parsed) and a tail with
+  no usage record at all (silent) (H5);
 - env overrides and a malformed override (H6);
 - C1–C3 on fixtures, including C2's no-match and the error paths;
 - `.claude/settings.json` is valid JSON and its pre-existing entries are unchanged (H7; a check
@@ -196,3 +200,23 @@ if the live check fails (major 3); minors: R3 reasons and disk cost, H2 state se
 usage in tail, H6 env names documented, C1 turn = distinct message id, C2 keys on
 `meta.json` `worktreePath`, R6 estimator, R10 spike in handoff. Not changed: the R5 local-commit
 path stays a rule (shared object store is standard git; the first real hand-off is its test).
+
+Dispositions per finding (lead, fold-in checked at a142d69, gaps closed in the next commit):
+- Major 1: fixed (R2 "not because of the context budget"; "never resumed" after an R5 hand-off).
+- Major 2: fixed (R5 implementer bullet: the blocked first stop, then a second stop without the
+  gate; `gate-hook.sh` unchanged, the reviewer's first option).
+- Major 3: (a) fixed (H1 names `hookSpecificOutput.additionalContext`, exit 0); (c) fixed (H7
+  fallback: C1 by the waiting parent, manager follow-up); which settings file applies: fixed (H7,
+  `${CLAUDE_PROJECT_DIR}`, the main checkout). (b) a pre-merge live observation: not done. A
+  subagent reads the main checkout's `.claude/settings.json`, which every live session on this
+  machine shares, so installing an unmerged hook there to test it would put unreviewed code into
+  other sessions; the post-merge check (H7) plus the fallback covers the risk, and the hook is
+  non-blocking (H3), so the worst case is no warning, today's state.
+- Minors 4 (R3 reasons, disk cost), 7 (turn = distinct `message.id`), 9 (H2 state semantics; env
+  names in `--help`, H6), 10 (R6 estimator, R10): fixed.
+- Minor 5: fixed (the handoff report names the worktree path; the lead checks the SHA resolves
+  before spawning).
+- Minor 6: fixed (H5: no usage in the tail is silent; tests for a partial first line and a
+  no-usage tail).
+- Minor 8: fixed (C2 keys on `meta.json` `worktreePath`; "newest" is transcript mtime, a tie is
+  the same mtime to the second).
