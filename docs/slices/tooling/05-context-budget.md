@@ -49,14 +49,18 @@ State the intended **behaviour**, not a mechanism.
       resume. The brief names: the spec, the PR number and head SHA, the triaged findings with
       dispositions, the "Notes for the next implementer" (R4), a new token. Resuming the
       previous implementer is allowed in exactly one case: it stopped before its own `gate test`
-      pass or its `ready` comment on that assignment. Reviewers' round 2 may still resume
+      pass or its `ready` comment on that assignment *and* not because of the context budget
+      (it was below ~250k when it stopped; the lead checks with C1). An implementer that handed off
+      under R5 is never resumed. Reviewers' round 2 may still resume
       (`Reviewers`), unless the reviewer is itself past ~250k. Step 3 and Lead mechanics say the
       same where they mention resuming, so no rule elsewhere contradicts step 5.
 - [ ] R3 The fresh implementer gets a new worktree (`isolation: "worktree"`), as in step 3.
       Reusing the round-1 worktree or sharing its `target/` is not done: the round-1 worktree
-      may be auto-removed or cleaned by `clean-targets`, and two worktrees sharing a target
-      dir is outside the gate's target-lock rules. The accepted cost (a cold first build) is
-      written down. (Manager's preference was reuse "if simple and safe"; this is the lead's
+      may be auto-removed when its agent ends or its `target/` deleted by `clean-targets`
+      (`in origin/main`, idle), and two worktrees sharing one target dir is outside the gate's
+      target-lock rules (ORCHESTRATION.md, gate-pr target lock: "Known gap"). The accepted costs
+      are written down: a cold first build (minutes) and one more `target/` on disk until
+      `clean-targets` frees it (the disk floor, `GATE_MIN_FREE_GB`, still guards the gate). (Manager's preference was reuse "if simple and safe"; this is the lead's
       reason it is not.)
 - [ ] R4 `.claude/agents/implementer.md` requires, before every `ready` comment, a short
       "Notes for the next implementer" section in the PR description: design choices and why,
@@ -69,7 +73,10 @@ State the intended **behaviour**, not a mechanism.
         pre-commit `gate fast`; never `--no-verify`, never a push of a failing tree), then end with
         a handoff report: PR, pushed head or local commit SHA, what is left. Worktrees share one
         object store, so a successor in a new worktree can check that commit out by SHA. No
-        `ready` comment for unfinished work.
+        `ready` comment for unfinished work. The `SubagentStop` gate hook blocks this first stop
+        when the tree has no pass stamp; the implementer then stops again at once without running
+        the gate (the second stop is let through, ORCHESTRATION.md, Hooks). `gate-hook.sh` is not
+        changed.
       - lead: write an interim handoff and ask the manager to be replaced (the existing Lead
         mechanics rule, now with a trigger), after its running subagents finished.
       - reviewer: post the report with what it has, say what it did not cover, and stop.
@@ -77,9 +84,13 @@ State the intended **behaviour**, not a mechanism.
 - [ ] R6 Slice sizing (spec-time rule in step 1; `docs/slices/TEMPLATE.md` is out of this slice's
       file scope, so step 1 says what the Size line must cover): a slice
       whose first build would not fit in ~300k is split before review (the M5 a/b/c splits are the
-      model); the spec's Size line says why it fits.
+      model); the spec's Size line says why it fits. Estimator, from the 2026-11-26 measurement: a
+      first build reached a median 295k after ~300 turns at about 400 production lines, so a slice
+      well over ~400 production lines, or touching many large files, is split.
 - [ ] R7 `docs/handoffs/TEMPLATE.md` has a field for peak context: each implementer assignment's
       peak (round 1, each fixer) and the lead's own, with how to get them (C1–C3).
+- [ ] R10 The spike's result (feasible, with the evidence in "Spike" above) is recorded in this
+      slice's handoff (the lead's job at Finish).
 - [ ] R8 The re-measurement rule: after two code slices under these rules, the manager re-measures
       subagent peaks from transcripts and notes the result in `docs/orchestration-notes.md`
       (written as a manager task; the measuring itself is not in this slice).
@@ -88,30 +99,44 @@ State the intended **behaviour**, not a mechanism.
 
 ### Hook (`PostToolUse`, all tools; the script lives at `scripts/context-budget`)
 - [ ] H1 Inside a subagent, once its context reaches 250,000 tokens, the agent gets one line of
-      added context (not a block, not a denial) naming its current size and the warn action
+      added context, delivered as the `PostToolUse` hook's JSON
+      `hookSpecificOutput.additionalContext` with exit 0 (the channel the model sees; plain stdout
+      is not; schema `PostToolUse: {hookEventName, additionalContext}` in the 2.1.330 bundle) and
+      never as a block or denial, naming its current size and the warn action
       ("finish the current step, write notes, prepare to hand off"; pointer to ORCHESTRATION.md,
       Context budget). Once per agent.
 - [ ] H2 At 300,000 it gets the hand-off line ("hand off now", same pointer), and again at most once
-      per further 50,000 of growth (so 350k, 400k, ...), never on every tool call.
+      per further 50,000 of growth (so 350k, 400k, ...), never on every tool call. "Once" is per
+      agent id (state kept outside the repo, e.g. under `${XDG_CACHE_HOME:-~/.cache}/reasoning-cache/`),
+      based on the highest level already announced, so a value that jumps past several levels
+      gives one line, for the highest.
 - [ ] H3 Below 250k, in the main session (no `agent_id`), and on any problem (no or malformed
       input, missing or unreadable transcript, no usage record, unwritable state) it prints
       nothing and exits 0. It never makes a tool call fail or block.
 - [ ] H4 It prints only numbers, the agent id/type and the fixed message, never transcript text.
 - [ ] H5 Cost per call is bounded: it reads at most a fixed tail of the transcript (≤ 2 MiB, or a
       bound the script states and tests) whatever the transcript size, and finishes well inside
-      its settings timeout (≤ 5 s) on a 50 MB transcript.
+      its settings timeout (≤ 5 s) on a 50 MB transcript. No usage record inside the tail is H3
+      (silent).
 - [ ] H6 Thresholds and step come from defaults (250000 / 300000 / 50000) overridable by
-      environment variables, malformed values falling back to the defaults; the settings entry
+      environment variables (names documented in the script's `--help` and ORCHESTRATION.md), malformed values falling back to the defaults; the settings entry
       sets none.
 - [ ] H7 `.claude/settings.json` gains exactly one hook entry for it; every existing permission,
       deny and hook is unchanged (`git diff` shows additions only). After merge the manager
-      confirms once that a subagent past 250k got the line, or runs C1 on one (handoff, Next).
+      confirms once that a subagent past 250k got the line (handoff, Next). Hook commands use
+      `${CLAUDE_PROJECT_DIR}` (as the two existing hooks do), which for worktree subagents is the
+      main checkout, so the hook goes live for sessions started after merge. If the live check
+      shows the line never reaches the agent, ORCHESTRATION.md's fallback applies: the lead runs
+      C1 on its implementer when it waits on it, and the manager on its leads; the manager then
+      opens a follow-up.
 
 ### CLI (same script)
-- [ ] C1 Given an agent id, it prints that agent's current and peak context (and turn count),
-      finding the transcript under `~/.claude/projects/<project>/*/subagents/`.
+- [ ] C1 Given an agent id, it prints that agent's current and peak context and its turn count
+      (distinct assistant `message.id`s; one API turn is written as several records), finding
+      the transcript under `~/.claude/projects/<project>/*/subagents/`.
 - [ ] C2 Run from an agent's own worktree with no id, it finds the subagent transcript whose
-      recorded `cwd` is that worktree (the newest, if several) and prints the same, so a lead can
+      worktree is that one (the `worktreePath` of its `agent-<id>.meta.json`, else the first
+      record's `cwd`; the newest, if several) and prints the same, so a lead can
       read its own peak for the handoff. No match or several equally new: a clear error, exit ≠ 0.
 - [ ] C3 Given a transcript path, it prints the same. Errors go to stderr with exit ≠ 0; no
       transcript text is printed.
@@ -161,4 +186,13 @@ proxy; `manager-status` reading transcripts) are not needed: the hook can see th
 transcript.
 
 ## Spec review
-<to fill: path, SHA, reviewer-spec outcome, what changed>
+`reviewer-spec` on `docs/slices/tooling/05-context-budget.md` at
+`7dbf22dd0ab763d98c0d192c0848e8a22e4b3ab4`: 0 blocker, 3 major, 7 minor
+(https://github.com/ofeksp/reasoning-cache/pull/204#issuecomment-7185935663). Changed: R2 no
+resume after a budget hand-off (major 1); R5 says what to do when the `SubagentStop` gate hook
+blocks a hand-off stop, `gate-hook.sh` unchanged (major 2); H1 names the `additionalContext`
+channel (checked in the 2.1.330 bundle), H7 cites `${CLAUDE_PROJECT_DIR}` and adds the fallback
+if the live check fails (major 3); minors: R3 reasons and disk cost, H2 state semantics, H5 no
+usage in tail, H6 env names documented, C1 turn = distinct message id, C2 keys on
+`meta.json` `worktreePath`, R6 estimator, R10 spike in handoff. Not changed: the R5 local-commit
+path stays a rule (shared object store is standard git; the first real hand-off is its test).
