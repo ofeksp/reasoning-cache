@@ -25,7 +25,7 @@ gives a child's context; fix rounds go to a FRESH implementer; CI 45809105623 gr
    - **08a PR #198** (head 17d59da): round 1 done (tests 1 major + 3 minor, rust 2 minor + 3 nits, Codex
      comment 7186089233 unread), state comment 7186234516. Next: triage, fresh implementer r2.
    Both branches predate #204/#206/#207: the leads merge main before their next round. Replace the
-   epochs in their assignment lines (Active lead assignments) when spawning, then start `watch-leads`.
+   epochs in their assignment lines (the lead-assignment list below) when spawning, then start `watch-leads`.
 2. **tooling/05 manager tasks:** H7 live check (first subagent past 250k should see the warning; if not,
    the spec's fallback applies) and R8 re-measurement after two code slices under the new rules
    (`docs/orchestration-notes.md`).
