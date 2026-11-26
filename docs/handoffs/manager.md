@@ -7,6 +7,26 @@ compaction checkpoints (`docs/ORCHESTRATION.md`, Manager).
 
 Last updated: 2026-11-25, M5: 04b merged; Q6 run PASS (#176, fixtures #178), tooling/04 merged (#175); M5/07 tracing merged (#180, D66); M5/08b merged (#186, D67 a); Q6 re-recorded (#190); M5/08c merged (#188); 08d PR #192 in round 1 (resumed after a machine crash 2026-11-26).
 
+## PAUSED 2026-11-26 (user went offline; next session starts fresh with /manager)
+All leads were told to pause: push, post their state on the PR, end. Resume each with a FRESH lead
+(the old agents are gone after the clear), briefed from the PR's last state comment.
+- **08d PR #192** (head 4738477 at pause): spec amended 9cea8af (D4 fast accept: text values).
+  Round 2: spec clean (2 doc minors), rust 3 nits, security MAJOR (single text value carries a
+  number-free clause and the fast accept serves the cached answer; plus minor: full-width / "a couple" /
+  "several" / XII number words) = second-round major on the same assumption as round 1, so the spec was
+  amended first. reviewer-tests round 2 stopped mid-mutants (1 equivalent survivor). Next: one fresh
+  implementer with all round-2 items. The old lead was at ~390k context: do not resume it.
+- **08a PR #198** (head 17d59da): round 1 done (tests 1 major + 3 minor, rust 2 minor + 3 nits,
+  Codex comment 7186089233 unread), state comment 7186234516. Next: triage, fresh implementer r2.
+  `scripts/wait-pr` missed the ready marker because of trailing text (whole-body match): tooling fix.
+- **tooling/05 PR #204** (branch head a142d69 at pause): state on the PR if its lead got to post it.
+- **Unreviewed, from a discussion session:** #206 (ORCHESTRATION.md simplification, head 90aa5a6,
+  not docs-only so gate full) and #207 (scripts/mark-ready, scripts/propose-pr, head e9ab93e). They
+  overlap tooling/05/06/07 files (ORCHESTRATION.md, implementer.md): decide the order first; the
+  author suggests #206 and #207 before tooling/06/07.
+- Line-40-style "Actions is blocked" notes in this file are stale: ci.yml runs since 11-24/25.
+- Queued: tooling/06 (Codex before ready), tooling/07 (agent-stats), after tooling/05.
+
 ## Start here (resumed manager, M4 slices done)
 Start with `/manager` (takes the manager lease, runs `scripts/manager-status`). Reread `CLAUDE.md`, `docs/ORCHESTRATION.md` (now with orchestration review 3, #100: `wait-pr`,
 `watch-leads`, Codex v3; and #104: gates share 2 machine-wide slots, `gate-pr`/`merge-pr` exit 75
@@ -294,8 +314,8 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
   add one line per lead when spawning it, remove it at merge. Keep them in this
   paragraph (no blank line before them): `scripts/manager-status` reads them from here.
   m5-08d=pr:192@1795656049
-  m5-08a=branch:m5/08a-clap@1795678548
-  t05=branch:tooling/05-context-budget@1795679159
+  m5-08a=pr:198@1795678548
+  t05=pr:204@1795679159
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user
