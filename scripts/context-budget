@@ -50,7 +50,8 @@ cache_creation_input_tokens of the turn's usage.
   (no argument)        the subagent whose worktree is the current directory, or the closest
                        worktree enclosing it: the worktreePath of agent-<id>.meta.json, else the
                        first record's cwd; an agent whose meta has only inheritedWorktreePath
-                       (a reviewer in its lead's worktree) does not own that worktree. The newest
+                       (a reviewer in its lead's worktree) does not own that worktree; one whose
+                       meta is over 16 MiB (not read further) is no candidate. The newest
                        transcript (mtime) if several. No match, or two newest with the same mtime
                        to the second, is an error (pass the agent id then).
 
@@ -68,8 +69,10 @@ cache_creation_input_tokens of the turn's usage.
                        is neither read nor counted). A transcript is listed only when it names
                        one of the checkouts: its meta's worktreePath or inheritedWorktreePath
                        (meta read up to 64 KiB, a larger one counts as absent), else the first
-                       cwd in its first 256 KiB (the project dir key is lossy: `a.b` and `a-b`
-                       share one). A transcript that cannot be read, has no usage record in its
+                       cwd in the transcript when it was read whole, else in its first 256 KiB
+                       (an extra head read, only for a transcript over 2 MiB without a meta
+                       worktree); compared by name, else by file identity (case-insensitive
+                       volumes). The project dir key is lossy: `a.b` and `a-b` share one. A transcript that cannot be read, has no usage record in its
                        tail, or has a complete tail line naming "usage" or "assistant" that is
                        not JSON is skipped; this mode always exits 0 once its arguments are valid.
 
@@ -262,18 +265,20 @@ def projects():
 
 
 META_CAP = 64 * 1024  # --recent: bytes of agent-<id>.meta.json read; a larger one is no metadata
+META_CAP_CLI = 16 * 1024 * 1024  # the other modes: a larger meta makes its transcript no candidate
 HEAD_RECENT = 256 * 1024  # --recent: bytes of a transcript's head searched for its first cwd
 
 
-def meta_of(path, cap=None):
-    """The agent's meta.json as a dict ({} when absent or unreadable). Opened without blocking,
-    regular files only. With <cap> (--recent only), a file over <cap> bytes counts as absent; the
-    other modes read it whole, as before, so a padded meta still names its worktree there."""
+def meta_of(path, cap=META_CAP_CLI):
+    """The agent's meta.json as a dict ({} when absent or unreadable), or None when it is over
+    <cap> bytes (never read further). Opened without blocking, regular files only. --recent passes
+    META_CAP and treats None as absent; the worktree lookup skips such a candidate instead, so a
+    padded meta is never mistaken for none (Codex r1 #4, r2 #2)."""
     try:
         with open_regular(path[: -len(".jsonl")] + ".meta.json") as f:
-            raw = f.read() if cap is None else f.read(cap + 1)
-        if cap is not None and len(raw) > cap:
-            return {}
+            raw = f.read(cap + 1)
+        if len(raw) > cap:
+            return None
         m = json.loads(raw)
         return m if isinstance(m, dict) else {}
     except (OSError, ValueError, RecursionError):
@@ -332,7 +337,7 @@ def report(path):
     current, peak, turns = stats(path)
     base = os.path.basename(path)
     aid = base[len("agent-"): -len(".jsonl")] if base.startswith("agent-") and base.endswith(".jsonl") else "?"
-    atype = meta_of(path).get("agentType")
+    atype = (meta_of(path) or {}).get("agentType")
     atype = atype if isinstance(atype, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", atype) else "?"
     print("agent=%s type=%s current=%d peak=%d turns=%d transcript=%s" % (aid, atype, current, peak, turns, path))
 
@@ -357,6 +362,8 @@ def by_worktree():
     best, cands = -1, []
     for t in glob.glob(os.path.join(glob.escape(projects()), "*", "*", "subagents", "agent-*.jsonl")):
         meta = meta_of(t)
+        if meta is None:
+            continue  # a meta over META_CAP_CLI: not read, so not known to own anything
         wt = meta.get("worktreePath")
         if not isinstance(wt, str) or not wt:
             if meta.get("inheritedWorktreePath"):
@@ -384,7 +391,7 @@ def by_worktree():
     return cands[0][1]
 
 
-def tail_stats(path):
+def tail_stats(path):  # -> (current, peak, whole, lines)
     """(current, peak, whole) of the usage records in the transcript's tail; current None when
     there is none, or when a complete line of the tail that names "usage" or "assistant" is not
     valid JSON (a malformed transcript is skipped, never reported with an older record's count:
@@ -400,19 +407,23 @@ def tail_stats(path):
             t = tokens(json.loads(line))
         except (ValueError, RecursionError):
             if i < last:
-                return None, 0, whole
+                return None, 0, whole, lines
             continue
         if t is not None:
             current, peak = t, max(peak, t)
-    return current, peak, whole
+    return current, peak, whole, lines
 
 
-def head_cwd(path):
-    """The cwd of the first record that has one, among the complete lines of the transcript's
-    first HEAD_RECENT bytes (regular files only, never blocking); None when there is none."""
-    with open_regular(path) as f:
-        data = f.read(HEAD_RECENT)
-    for line in data.split(b"\n"):
+def head_cwd(path, lines=None):
+    """The cwd of the first record that has one, among <lines> (a whole transcript already read)
+    or else the complete lines of the transcript's first HEAD_RECENT bytes (regular files only,
+    never blocking); None when there is none."""
+    if lines is None:
+        with open_regular(path) as f:
+            lines = f.read(HEAD_RECENT).split(b"\n")
+    for line in lines:
+        if b'"cwd"' not in line:
+            continue
         try:
             r = json.loads(line)
         except (ValueError, RecursionError):
@@ -422,10 +433,24 @@ def head_cwd(path):
     return None
 
 
-def within(p, roots):
-    """Whether path <p> (resolved) is one of <roots> or under one."""
+def within(p, roots, ids):
+    """Whether path <p> (resolved) is one of <roots> or under one: by name, else by file identity
+    (<ids>: the roots' (st_dev, st_ino)) of <p> or an ancestor, so a spelling that differs only in
+    case on a case-insensitive volume still matches (Codex r2 #4)."""
     p = real(p)
-    return any(p == r or r == "/" or p.startswith(r + "/") for r in roots)
+    if any(p == r or r == "/" or p.startswith(r + "/") for r in roots):
+        return True
+    while True:
+        try:
+            st = os.stat(p)
+            if (st.st_dev, st.st_ino) in ids:
+                return True
+        except OSError:
+            pass
+        up = os.path.dirname(p)
+        if up == p:
+            return False
+        p = up
 
 
 def recent(args):
@@ -444,6 +469,13 @@ def recent(args):
         if d not in dirs:
             dirs.append(d)
         roots.append(real(p))
+    ids = set()
+    for r in roots:
+        try:
+            st = os.stat(r)
+            ids.add((st.st_dev, st.st_ino))
+        except OSError:
+            pass
     newest, count = [], 0  # a min-heap of the newest <cap> (mtime, path)
     for d in dirs:
         for sess in scan(d):
@@ -475,15 +507,17 @@ def recent(args):
         try:
             base = os.path.basename(t)
             aid = base[len("agent-"): -len(".jsonl")]
-            meta = meta_of(t, META_CAP)
-            where = meta.get("worktreePath") or meta.get("inheritedWorktreePath")
-            if not isinstance(where, str) or not where:
-                where = head_cwd(t)
-            if not where or not within(where, roots):
-                continue  # another checkout's (a colliding project dir), or it cannot tell
-            current, peak, whole = tail_stats(t)
+            meta = meta_of(t, META_CAP) or {}
+            current, peak, whole, lines = tail_stats(t)
             if current is None:
                 continue
+            where = meta.get("worktreePath") or meta.get("inheritedWorktreePath")
+            if not isinstance(where, str) or not where:
+                # A transcript read whole is searched in those bytes; only a larger one gets a
+                # head read too (Codex r2 #3).
+                where = head_cwd(t, lines if whole else None)
+            if not where or not within(where, roots, ids):
+                continue  # another checkout's (a colliding project dir), or it cannot tell
             atype = meta.get("agentType")
             atype = atype if isinstance(atype, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", atype) else "?"
             line = "agent=%s type=%s current=%d" % (aid, atype, current)

@@ -489,6 +489,21 @@ perl -e 'printf "{\"agentType\":\"reviewer-tests\",\"inheritedWorktreePath\":\"%
 (cd "$w3" && set +e && "$script" >"$tmp/cout" 2>"$tmp/cerr"; echo $? >"$tmp/rc")
 [[ "$(cat "$tmp/rc")" == 0 ]] && grep -q 'agent=c3lead' "$tmp/cout" && ok "C2 a padded (> 64 KiB) inherited meta still does not own the worktree" || bad "C2 padded inherited: $(cat "$tmp/cout" "$tmp/cerr")"
 printf '{"agentType":"reviewer-tests","inheritedWorktreePath":"%s"}' "$w3r" >"${c3r%.jsonl}.meta.json"
+# Codex r2 #2: an unrelated agent's 64 GiB sparse meta is read only up to its 16 MiB cap (that
+# candidate is skipped), so the lookup still finds the lead, quickly (run with a 20 s kill).
+fx "$proj/sess7/subagents/agent-hugemeta.jsonl" "$tmp/elsewhere" 5
+python3 -I -c 'import sys
+with open(sys.argv[1], "wb") as f: f.seek(64 << 30); f.write(b"}")' "$proj/sess7/subagents/agent-hugemeta.meta.json"
+t0=$(python3 -I -c 'import time; print(time.time())')
+(cd "$w3" && set +e && python3 -I -c '
+import subprocess, sys
+try: sys.exit(subprocess.run(sys.argv[1:], timeout=20).returncode)
+except subprocess.TimeoutExpired: sys.exit(124)
+' "$script" >"$tmp/cout" 2>"$tmp/cerr"; echo $? >"$tmp/rc")
+t1=$(python3 -I -c 'import time; print(time.time())')
+[[ "$(cat "$tmp/rc")" == 0 ]] && grep -q 'agent=c3lead' "$tmp/cout" && python3 -I -c "import sys; sys.exit(0 if $t1 - $t0 < 5 else 1)" &&
+  ok "C2 a 64 GiB sparse meta of another agent is not read whole; the lookup still works" || bad "C2 huge meta: rc $(cat "$tmp/rc") $(cat "$tmp/cout" "$tmp/cerr")"
+rm -f "$proj/sess7/subagents/agent-hugemeta.meta.json" "$proj/sess7/subagents/agent-hugemeta.jsonl"
 # reviewer-tests r1 m9: --recent's usage errors exit 64.
 for a in "x 20" "30 0" "30" ""; do
   # shellcheck disable=SC2086 # split on purpose

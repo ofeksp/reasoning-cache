@@ -186,6 +186,17 @@ ast="$(transcript "$repo/e😀" S7 sss999 lead)"; usage_line 76000 >"$ast"
 fm="$(transcript "$repo/main" S1 ttt000 lead)"; { cwd_line "$repo/main"; usage_line 77700; } >"$fm"
 rm "${fm%.jsonl}.meta.json"; mkfifo "${fm%.jsonl}.meta.json"
 for f in "$mv" "$pt" "$fx1" "$fx2" "$fx3" "$own" "$nlt" "$ast" "$fm"; do ago "$f" 5; done
+# Codex r2 (10 minutes old, so with MAX=20 later the one left out is one of these). #3: no meta,
+# a 300 KiB first record naming its cwd, the whole file within 2 MiB. #6: a meta with only
+# inheritedWorktreePath, no cwd in the transcript. #4: a meta worktree spelled in another case
+# (on a case-insensitive volume; elsewhere the same spelling, so the count stays the same).
+hc="$(transcript "$repo/main" S1 uuu111 "" -)"
+{ jq -cn --arg c "$repo/main" --arg x "$(printf 'x%.0s' $(seq 1 300000))" '{type: "user", cwd: $c, message: {content: $x}}'; usage_line 78000; } >"$hc"
+inh="$(transcript "$repo/main" S1 www333 "" -)"; usage_line 79000 >"$inh"
+jq -cn --arg w "$repo/wt" '{agentType: "reviewer-tests", inheritedWorktreePath: $w}' >"${inh%.jsonl}.meta.json"
+if [[ -d "$repo/MAIN" ]]; then ci_wt="$repo/MAIN"; else ci_wt="$repo/main"; fi
+ci="$(transcript "$repo/main" S1 vvv222 lead "$ci_wt")"; usage_line 79500 >"$ci"
+for f in "$hc" "$inh" "$ci"; do ago "$f" 10; done
 # Codex r1 #5 / reviewer-tests m7: files named like transcripts whose id is malformed, newest of all.
 for n in '!' 'a;b' 'x y'; do usage_line 1 >"$P/$(enc "$repo/main")/S1/subagents/agent-$n.jsonl"; done
 ago "$a1" 1
@@ -203,6 +214,9 @@ has "B5: a checkout path with a newline (NUL-delimited worktree list)" "agent=rr
 has "B5: a checkout path above U+FFFF (two '-' for that character)" "agent=sss999 type=lead current=76000"
 hasnt "B5: a malformed id is never listed (!)" "agent=!"
 hasnt "B5: a malformed id is never listed (;)" "a;b"
+has "B5: a transcript read whole with a 300 KiB first record: cwd found in those bytes" "agent=uuu111 type=? current=78000 peak=78000"
+has "B5: a meta with only inheritedWorktreePath names its checkout" "agent=www333 type=reviewer-tests current=79000"
+has "B5: a meta worktree spelled in another case on a case-insensitive volume ($ci_wt)" "agent=vvv222 type=lead current=79500"
 has "B5: age in whole minutes" "agent=aaa111 type=implementer current=250000 peak=310000 age=1m"
 has "B5: age of a 5-minute-old transcript" "agent=bbb222 type=reviewer-tests current=50000 peak=50000 age=5m"
 has "B5: a non-ASCII checkout's transcript (one '-' per character)" "agent=iii999 type=lead current=42000"
@@ -248,7 +262,7 @@ runin "$repo/main"
 has "B5: a meta type outside the allowed set prints as ?" "agent=lll222 type=? current=1000"
 hasnt "B5: the raw meta type never reaches the output" "evil"
 MANAGER_STATUS_SUBAGENT_MAX=1 runin "$repo/main"
-has "B5: more= counts exactly the recent regular transcripts with a valid id not read" "   17 more active transcript(s) not read"
+has "B5: more= counts exactly the recent regular transcripts with a valid id not read" "   20 more active transcript(s) not read"
 MANAGER_STATUS_SUBAGENT_MIN=x runin "$repo/main"
 has "B5: a malformed MIN falls back to 30" "agent=bbb222"
 MANAGER_STATUS_SUBAGENT_MAX=0 runin "$repo/main"

@@ -117,10 +117,12 @@ check() {
   before="$(snap)"
   set +e
   # By path, supervised: run-in-group execs the file itself (mode 644 or a bad shebang fails here
-  # as in a normal run) and fails it for any process left in its group at its own exit.
+  # as in a normal run) and fails it for any process left in its group at its own exit. Its grace
+  # (1 s) is shorter than the pool's (scripts/lib/script-pool.sh, 2 s), so on a cancelled gate
+  # this supervisor sends KILL to a TERM-resistant test before the pool's supervisor kills it.
   GIT_DIR="$s/.git" GIT_WORK_TREE="$s" CARGO_TARGET_DIR="$ct" CARGO_BUILD_TARGET_DIR="$ct" \
     CARGO_BUILD_BUILD_DIR="$ct" GATE_SCRIPT_FAILED_DIR="$cf" env "${hostile[@]}" \
-    perl "$here/../lib/run-in-group" "$$" 2 "$f" >"$t/$name.out" 2>&1
+    perl "$here/../lib/run-in-group" "$$" 1 "$f" >"$t/$name.out" 2>&1
   rc=$?
   set -e
   after="$(snap)"
@@ -143,8 +145,11 @@ check() {
 
 if [[ "$mode" != --case ]]; then
   for f in "$t/leak-hook.test.sh" "$t/leak-worktree.test.sh"; do
+    # Caught means the sentinel change was seen: a launch failure is a harness failure (Codex r2).
     if check "$f" >"$t/why" 2>&1; then
       echo "FAIL control: $(basename "$f") was not caught"; fail=1
+    elif ! grep -q "^$(basename "$f") changed the sentinel repo" "$t/why"; then
+      echo "FAIL control: $(basename "$f") failed without changing the sentinel: $(head -1 "$t/why")"; fail=1
     else
       echo "ok   control: $(basename "$f") is caught ($(head -1 "$t/why"))"
     fi
