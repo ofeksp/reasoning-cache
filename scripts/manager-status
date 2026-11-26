@@ -23,9 +23,11 @@
 # Code project dirs ${CLAUDE_CONFIG_DIR:-~/.claude}/projects/<path> for the path of each checkout
 # of it (`git worktree list`: the main checkout and every linked worktree; every non-alphanumeric
 # character of the path becomes `-`, as Claude Code names them), and the
-# <session>/subagents/agent-<id>.jsonl files in them. Numbers and ids only, never transcript text;
-# an unreadable, malformed or too large transcript is skipped and never fails the command; "none"
-# when there is none or no such dir. A malformed MIN or MAX falls back to its default.
+# <session>/subagents/agent-<id>.jsonl files in them whose metadata (meta worktree, else first
+# cwd) names one of those checkouts. Numbers and ids only, never transcript text; an unreadable,
+# malformed or too large transcript is skipped and never fails the command; "none" when there is
+# none or no such dir; a `check:` line when context-budget itself fails. A malformed MIN or MAX
+# falls back to its default.
 #
 # Exit codes: 0 printed (with or without `check:` lines); 1 gh could not list PRs; 64 usage.
 # Test knobs: MANAGER_STATUS_HANDOFF (handoff file), MANAGER_STATUS_PROPOSALS (proposals dir),
@@ -131,14 +133,18 @@ sub_min="${MANAGER_STATUS_SUBAGENT_MIN:-30}" sub_max="${MANAGER_STATUS_SUBAGENT_
 sub_min=$((10#$sub_min)) sub_max=$((10#$sub_max))
 echo "-- subagents (transcripts written in the last $sub_min min; at most $sub_max read, newest first)"
 checkouts=()
-while IFS= read -r p; do
-  [[ -n "$p" ]] && checkouts+=("$p")
-done < <(git -C "$root" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' || true)
-sub_out=""
+# NUL-delimited, so a checkout path with a newline stays whole (Codex r1 #7).
+while IFS= read -r -d '' field; do
+  [[ "$field" == "worktree "?* ]] && checkouts+=("${field#worktree }")
+done < <(git -C "$root" worktree list --porcelain -z 2>/dev/null || true)
+sub_out="" any=""
 if ((${#checkouts[@]})); then
-  sub_out="$("$here/context-budget" --recent "$sub_min" "$sub_max" "${checkouts[@]}" 2>/dev/null || true)"
+  # A failure is said, never shown as "none" (reviewer-rust r1 m3). Its stderr is context-budget's
+  # own message or a Python error line, never transcript text (--recent prints none).
+  if ! sub_out="$("$here/context-budget" --recent "$sub_min" "$sub_max" "${checkouts[@]}" 2>&1)"; then
+    echo "check: context-budget --recent failed: $(tail -n 1 <<<"$sub_out")"; sub_out="" any=1
+  fi
 fi
-any=""
 while IFS= read -r l; do
   case "$l" in
     agent=*) echo "   $l"; any=1 ;;

@@ -27,7 +27,9 @@
 # `set -...` line and comments) is the env reset, `. "$(dirname "$0")/<..>/lib/env-reset.sh" &&
 # gate_env_reset || exit 1`: it clears every variable the hostile environment sets (the controls
 # below check that), so the test then runs in the environment a normal run gives it. A test
-# without it fails its case.
+# without it fails its case. Each test runs by its path (so its execute bit and shebang count, as
+# in a normal run) under scripts/lib/run-in-group, which judges leftover processes at the test's
+# own exit, before this case's post-test snapshot (M5/09b fix round 1: R1, Codex 2).
 # gate-jobs: split
 # gate-jobs: covers
 # gate-weight: 5
@@ -93,6 +95,7 @@ cat >"$t/leak-worktree.test.sh" <<EOF
 #!/usr/bin/env bash
 git worktree add -q --detach "$t/leak-wt" HEAD
 EOF
+chmod +x "$t/leak-hook.test.sh" "$t/leak-worktree.test.sh"
 
 # What else an enclosing gate, gate-pr, merge-pr or hook may export (tooling/03 r4; tooling/04 A3:
 # the whole set of #113 comment 7103998762 and more, each with a value that changes what a test
@@ -113,8 +116,11 @@ check() {
   mk_sentinel
   before="$(snap)"
   set +e
+  # By path, supervised: run-in-group execs the file itself (mode 644 or a bad shebang fails here
+  # as in a normal run) and fails it for any process left in its group at its own exit.
   GIT_DIR="$s/.git" GIT_WORK_TREE="$s" CARGO_TARGET_DIR="$ct" CARGO_BUILD_TARGET_DIR="$ct" \
-    CARGO_BUILD_BUILD_DIR="$ct" GATE_SCRIPT_FAILED_DIR="$cf" env "${hostile[@]}" bash "$f" >"$t/$name.out" 2>&1
+    CARGO_BUILD_BUILD_DIR="$ct" GATE_SCRIPT_FAILED_DIR="$cf" env "${hostile[@]}" \
+    perl "$here/../lib/run-in-group" "$$" 2 "$f" >"$t/$name.out" 2>&1
   rc=$?
   set -e
   after="$(snap)"
@@ -162,6 +168,14 @@ if [[ "$mode" != --case ]]; then
     grep -q "^test-gate-linux exited" "$t/why" && echo "ok   with an empty env-reset.sh a test stops, sentinel untouched" ||
       { echo "FAIL with an empty env-reset.sh: $(head -1 "$t/why")"; fail=1; }
   fi
+fi
+# Every variable of the hostile array is one gate_env_reset clears (reviewer-tests r1 m1), so a
+# test that resets first sees what a normal run gives it.
+if [[ "$mode" != --case ]]; then
+  left="$( (export "${hostile[@]}"; . "$here/../lib/env-reset.sh" && gate_env_reset
+    for v in "${hostile[@]}"; do n="${v%%=*}"; [[ -z "${!n+x}" ]] || printf '%s ' "$n"; done) 2>&1)"
+  [[ -z "$left" ]] && echo "ok   the reset clears every variable of the hostile array" ||
+    { echo "FAIL the hostile run sets variables the reset keeps: $left"; fail=1; }
 fi
 [[ "$mode" == --controls ]] && exit "$fail"
 if [[ "$mode" == --case ]]; then list="$2"; else list="$(cases)"; fi

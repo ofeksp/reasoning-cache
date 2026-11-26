@@ -483,6 +483,18 @@ printf '{"agentType":"reviewer-tests","inheritedWorktreePath":"%s"}' "$w3r" >"${
 touch -t 202601040000 "$c3l"; touch -t 202601050000 "$c3r"
 (cd "$w3" && set +e && "$script" >"$tmp/cout" 2>"$tmp/cerr"; echo $? >"$tmp/rc")
 [[ "$(cat "$tmp/rc")" == 0 ]] && grep -q 'agent=c3lead' "$tmp/cout" && ok "C2 an agent with inheritedWorktreePath does not own the worktree" || bad "C2 inherited: $(cat "$tmp/cout" "$tmp/cerr")"
+# M5/09b fix round 1 (Codex r1 #4): --recent's 64 KiB meta cap is its own; here a reviewer meta
+# padded past it still says inheritedWorktreePath, so the lead stays the worktree's agent.
+perl -e 'printf "{\"agentType\":\"reviewer-tests\",\"inheritedWorktreePath\":\"%s\",\"pad\":\"%s\"}", $ARGV[0], "x" x 70000' "$w3r" >"${c3r%.jsonl}.meta.json"
+(cd "$w3" && set +e && "$script" >"$tmp/cout" 2>"$tmp/cerr"; echo $? >"$tmp/rc")
+[[ "$(cat "$tmp/rc")" == 0 ]] && grep -q 'agent=c3lead' "$tmp/cout" && ok "C2 a padded (> 64 KiB) inherited meta still does not own the worktree" || bad "C2 padded inherited: $(cat "$tmp/cout" "$tmp/cerr")"
+printf '{"agentType":"reviewer-tests","inheritedWorktreePath":"%s"}' "$w3r" >"${c3r%.jsonl}.meta.json"
+# reviewer-tests r1 m9: --recent's usage errors exit 64.
+for a in "x 20" "30 0" "30" ""; do
+  # shellcheck disable=SC2086 # split on purpose
+  (set +e; "$script" --recent $a >/dev/null 2>"$tmp/cerr"; echo $? >"$tmp/rc")
+  [[ "$(cat "$tmp/rc")" == 64 ]] && grep -q "usage: --recent" "$tmp/cerr" && ok "--recent '$a' is a usage error (64)" || bad "--recent '$a': rc $(cat "$tmp/rc")"
+done
 # A sibling worktree whose name extends this one's is not an enclosing worktree.
 w4="$tmp/wt/lead-y2"; mkdir -p "$w4"
 (cd "$w4" && set +e && "$script" >"$tmp/cout" 2>"$tmp/cerr"; echo $? >"$tmp/rc")

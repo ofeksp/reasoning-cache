@@ -280,11 +280,61 @@ gate "$r" "$t/a14g.out" GATE_SCRIPT_JOBS=4
   ok "B1: a test without the env reset first fails its isolation case, named (it could depend on the hostile variables)" ||
   bad "B1: needsgitdir (exit $rc)" "$t/a14g.out" "$r/target/gate-script-tests/"*tests_needsgitdir.test.sh.out
 rm "$r/scripts/tests/needsgitdir.test.sh"; commit "$r"
-fake "$r" sneaky.test.sh '[[ -n "${GIT_DIR:-}" ]] && printf x >>"$GIT_DIR/config"; exit 0'
+# reviewer-tests r1 M1: the reset must be the first command, not just present: a test that reads a
+# hostile variable before it would pass only under the hostile environment.
+fake "$r" latereset.test.sh 'exit 0' 'set -euo pipefail
+[[ "${GATE_MIN_FREE_GB:-}" == 99999 ]] || exit 1
+. "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset || exit 1'
+commit "$r"
+gate "$r" "$t/a14l.out" GATE_SCRIPT_JOBS=4
+[[ $rc != 0 ]] && grep -q "latereset.test.sh does not reset the environment first" "$r/target/gate-script-tests/"*tests_latereset.test.sh.out &&
+  ok "B1: a test that reads a hostile variable before its env reset fails its isolation case" ||
+  bad "B1: latereset (exit $rc)" "$t/a14l.out" "$r/target/gate-script-tests/"*tests_latereset.test.sh.out
+rm "$r/scripts/tests/latereset.test.sh"; commit "$r"
+# A fixture's own isolation case dir: where its stdout (the case's <name>.out) is.
+case_dir='o="$(readlink "/proc/$$/fd/1" 2>/dev/null || lsof -a -p $$ -d 1 -Fn 2>/dev/null | sed -n "s/^n//p")"; d="$(dirname "$o")"'
+# Codex 8 (r1): with the reset first, a write into the sentinel still fails, for that reason. The
+# test finds its own case's sentinel next to its output file.
+fake "$r" sneaky.test.sh "$case_dir"'
+printf x >>"$d/sentinel/.git/config"; exit 0' "$reset_hdr"
 commit "$r"
 gate "$r" "$t/a14b.out" GATE_SCRIPT_JOBS=4
 [[ $rc != 0 ]] && strip "$t/a14b.out" | grep -q "FAILED: .*git-env-isolation.test.sh --case .*sneaky.test.sh" &&
-  ok "A14: a test that writes through GIT_DIR fails its own A14 job, named" || bad "A14: sneaky (exit $rc)" "$t/a14b.out"
+  grep -q "sneaky.test.sh changed the sentinel repo" "$r/target/gate-script-tests/"*tests_sneaky.test.sh.out &&
+  ok "A14: a test that writes into the sentinel repo fails its own A14 job, named, for that reason" ||
+  bad "A14: sneaky (exit $rc)" "$t/a14b.out" "$r/target/gate-script-tests/"*tests_sneaky.test.sh.out
+rm "$r/scripts/tests/sneaky.test.sh"; commit "$r"
+# R1 / Codex 1 (r1): the isolation case is the test's only run, so it runs the file by its path: a
+# passing test committed without its execute bit fails the gate, as its documented command would.
+fake "$r" noexec.test.sh 'exit 0' "$reset_hdr"
+chmod 644 "$r/scripts/tests/noexec.test.sh"; commit "$r"
+gate "$r" "$t/a14x.out" GATE_SCRIPT_JOBS=4
+[[ $rc != 0 ]] && strip "$t/a14x.out" | grep -q "FAILED: .*git-env-isolation.test.sh --case .*noexec.test.sh" &&
+  grep -q "cannot run .*noexec.test.sh" "$r/target/gate-script-tests/"*tests_noexec.test.sh.out &&
+  ok "B1: a test without its execute bit fails its isolation case (run by path)" ||
+  bad "B1: noexec (exit $rc)" "$t/a14x.out" "$r/target/gate-script-tests/"*tests_noexec.test.sh.out
+rm "$r/scripts/tests/noexec.test.sh"; commit "$r"
+# Codex 2 (r1): a child left by a covered test is judged at the test's own exit, not after the
+# case's post-test snapshot: a git wrapper makes that snapshot wait 2 s, past the child's 1 s.
+mkdir -p "$t/slowgit"
+cat >"$t/slowgit/git" <<EOF
+#!/bin/sh
+# git -C <case dir>/sentinel ...: the first call after the test made its marker waits 2 s.
+if [ "\$1" = -C ] && [ -e "\${2%/sentinel}/lingers.done" ]; then rm -f "\${2%/sentinel}/lingers.done"; : >"\$MARKS/slowsnap"; sleep 2; fi
+exec "$(command -v git)" "\$@"
+EOF
+chmod +x "$t/slowgit/git"
+fake "$r" lingers.test.sh "$case_dir"'
+(exec sleep 1) >/dev/null 2>&1 </dev/null &
+: >"$d/lingers.done"; exit 0' "$reset_hdr"
+commit "$r"
+gate "$r" "$t/a14s.out" GATE_SCRIPT_JOBS=4 PATH="$t/slowgit:$PATH"
+[[ $rc != 0 ]] && strip "$t/a14s.out" | grep -q "FAILED: .*git-env-isolation.test.sh --case .*lingers.test.sh" &&
+  grep -q "left processes behind" "$r/target/gate-script-tests/"*tests_lingers.test.sh.out &&
+  [[ -e "$MARKS/slowsnap" ]] &&
+  ok "B7: a covered test's one-second child fails its case even when the post-test snapshot is slow" ||
+  bad "B7: lingers (exit $rc; snapshot delayed: $([[ -e "$MARKS/slowsnap" ]] && echo yes || echo no))" "$t/a14s.out" "$r/target/gate-script-tests/"*tests_lingers.test.sh.out
+rm "$r/scripts/tests/lingers.test.sh"; commit "$r"
 
 # --- B7: a test that leaves a process behind fails, naming it; nothing of it is left ------------
 r="$(mkrepo leak)"

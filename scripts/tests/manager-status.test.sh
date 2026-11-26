@@ -113,18 +113,31 @@ repo="$(cd "$(mktemp -d)" && pwd -P)"
 g init -q "$repo/main"; g -C "$repo/main" commit -q --allow-empty -m base
 g -C "$repo/main" worktree add -q -b side "$repo/wt"
 g -C "$repo/main" worktree add -q -b uni "$repo/café"
-# One '-' per character (UTF-16 code unit), as Claude Code names project dirs.
-enc() { printf '%s' "$1" | python3 -c 'import re, sys; print(re.sub(r"[^A-Za-z0-9]", "-", sys.stdin.read()), end="")'; }
+# Fix round 1: a checkout named like another path's project dir (Codex r1 #3: `arc.dev` and
+# `arc-dev` share one), a checkout path with a newline (Codex r1 #7), one above U+FFFF (m8).
+g -C "$repo/main" worktree add -q -b dotted "$repo/arc.dev"
+nlwt="$repo/new
+line"
+g -C "$repo/main" worktree add -q -b nl "$nlwt"
+g -C "$repo/main" worktree add -q -b astral "$repo/e😀"
+# One '-' per character (UTF-16 code unit: two for one above U+FFFF), as Claude Code names
+# project dirs.
+enc() { printf '%s' "$1" | python3 -c 'import re, sys
+print(re.sub(r"[^A-Za-z0-9]", lambda m: "-" * (2 if ord(m.group()) > 0xFFFF else 1), sys.stdin.read()), end="")'; }
 export CLAUDE_CONFIG_DIR="$repo/claude"
 P="$CLAUDE_CONFIG_DIR/projects"
 # usage_line <tokens>: an assistant record with a usage of <tokens> (input + cache read + creation).
 usage_line() { printf '{"type":"assistant","message":{"id":"m%s","usage":{"input_tokens":%s,"cache_read_input_tokens":%s,"cache_creation_input_tokens":0},"content":"SECRET-TRANSCRIPT-TEXT"}}\n' "$1" "$(($1 / 2))" "$(($1 - $1 / 2))"; }
-# transcript <project dir> <session> <id> [type]: an empty transcript (and meta when a type is given).
+# transcript <checkout> <session> <id> [type] [worktree]: an empty transcript in <checkout>'s
+# project dir, and its meta: the type when given, worktreePath <worktree> (default <checkout>;
+# "-": no meta file).
 transcript() {
-  local d="$P/$1/$2/subagents"; mkdir -p "$d"; : >"$d/agent-$3.jsonl"
-  [[ -z "${4:-}" ]] || printf '{"agentType":"%s","worktreePath":"/x"}\n' "$4" >"$d/agent-$3.meta.json"
+  local d="$P/$(enc "$1")/$2/subagents" w="${5:-$1}"; mkdir -p "$d"; : >"$d/agent-$3.jsonl"
+  [[ "$w" == - ]] || jq -cn --arg t "${4:-}" --arg w "$w" 'if $t == "" then {} else {agentType: $t} end + {worktreePath: $w}' >"$d/agent-$3.meta.json"
   printf '%s\n' "$d/agent-$3.jsonl"
 }
+# cwd_line <path>: a first record naming its cwd, as Claude Code writes one.
+cwd_line() { jq -cn --arg c "$1" '{type: "user", cwd: $c, message: {content: "SECRET-TRANSCRIPT-TEXT"}}'; }
 filler() { perl -e 'my $l = "{\"type\":\"user\",\"message\":{\"content\":\"" . ("x" x 1000) . "\"}}\n"; print $l x $ARGV[0]' "$1"; }
 old() { touch -t "$(date -v-2H '+%Y%m%d%H%M.%S' 2>/dev/null || date -d '-2 hours' '+%Y%m%d%H%M.%S')" "$1"; }
 ago() { touch -t "$(date -v-"$2"M '+%Y%m%d%H%M.%S' 2>/dev/null || date -d "-$2 minutes" '+%Y%m%d%H%M.%S')" "$1"; }
@@ -140,23 +153,58 @@ runin "$repo/main"
 
 # Active (main checkout's project and the worktree's), stale, another repository's, unreadable,
 # malformed, usage only before the byte bound, big with its last usage inside it.
-a1="$(transcript "$(enc "$repo/main")" S1 aaa111 implementer)"; { usage_line 120000; usage_line 310000; usage_line 250000; } >"$a1"
-a2="$(transcript "$(enc "$repo/wt")" S2 bbb222 reviewer-tests)"; usage_line 50000 >"$a2"
-st="$(transcript "$(enc "$repo/main")" S1 ccc333 lead)"; usage_line 99000 >"$st"; old "$st"
-ot="$(transcript "$(enc "$repo/other")" S3 ddd444 lead)"; usage_line 77000 >"$ot"
-ur="$(transcript "$(enc "$repo/main")" S1 eee555 lead)"; usage_line 66000 >"$ur"; chmod 000 "$ur"
-mf="$(transcript "$(enc "$repo/main")" S1 fff666)"; printf '{"type":"assistant","message":{"usage":\nnot json at all\n' >"$mf"
-early="$(transcript "$(enc "$repo/main")" S1 ggg777 lead)"; { usage_line 88000; filler 2200; } >"$early"
-big="$(transcript "$(enc "$repo/main")" S1 hhh888 lead)"; { usage_line 400000; filler 2200; usage_line 260000; } >"$big"
+a1="$(transcript "$repo/main" S1 aaa111 implementer)"; { usage_line 120000; usage_line 310000; usage_line 250000; } >"$a1"
+a2="$(transcript "$repo/wt" S2 bbb222 reviewer-tests)"; usage_line 50000 >"$a2"
+st="$(transcript "$repo/main" S1 ccc333 lead)"; usage_line 99000 >"$st"; old "$st"
+ot="$(transcript "$repo/other" S3 ddd444 lead)"; usage_line 77000 >"$ot"
+ur="$(transcript "$repo/main" S1 eee555 lead)"; usage_line 66000 >"$ur"; chmod 000 "$ur"
+mf="$(transcript "$repo/main" S1 fff666)"; printf '{"type":"assistant","message":{"usage":\nnot json at all\n' >"$mf"
+early="$(transcript "$repo/main" S1 ggg777 lead)"; { usage_line 88000; filler 2200; } >"$early"
+big="$(transcript "$repo/main" S1 hhh888 lead)"; { usage_line 400000; filler 2200; usage_line 260000; } >"$big"
 for f in "$a1" "$a2" "$st" "$ot" "$ur" "$mf" "$early" "$big"; do [[ "$f" == "$st" ]] || ago "$f" 5; done; old "$st"
 # Codex r1 (09b): a non-ASCII checkout name, a FIFO named like a transcript, an oversized meta.
-uc="$(transcript "$(enc "$repo/café")" S4 iii999 lead)"; usage_line 42000 >"$uc"
+uc="$(transcript "$repo/café" S4 iii999 lead)"; usage_line 42000 >"$uc"
 fifo="$P/$(enc "$repo/main")/S1/subagents/agent-jjj000.jsonl"; mkfifo "$fifo"
-om="$(transcript "$(enc "$repo/main")" S1 kkk111)"; usage_line 43000 >"$om"
+om="$(transcript "$repo/main" S1 kkk111)"; { cwd_line "$repo/main"; usage_line 43000; } >"$om"
 perl -e 'print "{\"agentType\":\"lead\",\"pad\":\"" . ("x" x 70000) . "\"}"' >"${om%.jsonl}.meta.json"
 for f in "$uc" "$om"; do ago "$f" 5; done
+# Fix round 1. Codex r1 #6: a valid usage record, then a complete malformed one (skipped); a
+# record still being written after a valid one (that one counts).
+mv="$(transcript "$repo/main" S1 mmm333 lead)"; { usage_line 70000; printf '{"type":"assistant","message":{"id":"x","usage":\n'; } >"$mv"
+pt="$(transcript "$repo/main" S1 mmm444 lead)"; { usage_line 71000; printf '{"type":"assistant","message":{"usage":'; } >"$pt"
+# Codex r1 #3: transcripts in the project dir of checkout arc.dev, which arc-dev shares: one whose
+# meta names arc-dev, one with no meta whose first cwd is arc-dev, one with neither (cannot
+# tell), and one with no meta whose first cwd is inside arc.dev (this repository's).
+fx1="$(transcript "$repo/arc.dev" S5 nnn444 lead "$repo/arc-dev")"; usage_line 72000 >"$fx1"
+fx2="$(transcript "$repo/arc.dev" S5 ooo555 "" -)"; { cwd_line "$repo/arc-dev"; usage_line 73000; } >"$fx2"
+fx3="$(transcript "$repo/arc.dev" S5 qqq777 "" -)"; usage_line 73500 >"$fx3"
+own="$(transcript "$repo/arc.dev" S5 ppp666 "" -)"; { cwd_line "$repo/arc.dev/sub"; usage_line 74000; } >"$own"
+# Codex r1 #7: a checkout path with a newline; reviewer-tests m8: one above U+FFFF.
+nlt="$(transcript "$nlwt" S6 rrr888 lead)"; usage_line 75000 >"$nlt"
+ast="$(transcript "$repo/e😀" S7 sss999 lead)"; usage_line 76000 >"$ast"
+# reviewer-rust r1 m2: a FIFO meta file never blocks (its transcript names its cwd itself).
+fm="$(transcript "$repo/main" S1 ttt000 lead)"; { cwd_line "$repo/main"; usage_line 77700; } >"$fm"
+rm "${fm%.jsonl}.meta.json"; mkfifo "${fm%.jsonl}.meta.json"
+for f in "$mv" "$pt" "$fx1" "$fx2" "$fx3" "$own" "$nlt" "$ast" "$fm"; do ago "$f" 5; done
+# Codex r1 #5 / reviewer-tests m7: files named like transcripts whose id is malformed, newest of all.
+for n in '!' 'a;b' 'x y'; do usage_line 1 >"$P/$(enc "$repo/main")/S1/subagents/agent-$n.jsonl"; done
 ago "$a1" 1
-runin "$repo/wt"
+# Under a 20 s alarm: a FIFO opened the blocking way would hang here (then this fails, exit 142).
+set +e; out="$(cd "$repo/wt" && perl -e 'alarm shift; exec @ARGV' 20 "$script" 2>&1)"; got=$?; set -e
+rm -f "${fm%.jsonl}.meta.json"
+has "B5: a FIFO meta file is not read and never blocks (type ?)" "agent=ttt000 type=? current=77700"
+hasnt "B5: a complete malformed record after a valid one: the transcript is skipped" "mmm333"
+has "B5: a record still being written after a valid one: the valid one counts" "agent=mmm444 type=lead current=71000"
+hasnt "B5: a colliding project dir: a transcript whose meta names the other checkout is not listed" "nnn444"
+hasnt "B5: a colliding project dir: a transcript whose first cwd is the other checkout is not listed" "ooo555"
+hasnt "B5: a transcript that names no checkout at all is not listed" "qqq777"
+has "B5: a transcript with no meta, first cwd inside a checkout, is listed" "agent=ppp666 type=? current=74000"
+has "B5: a checkout path with a newline (NUL-delimited worktree list)" "agent=rrr888 type=lead current=75000"
+has "B5: a checkout path above U+FFFF (two '-' for that character)" "agent=sss999 type=lead current=76000"
+hasnt "B5: a malformed id is never listed (!)" "agent=!"
+hasnt "B5: a malformed id is never listed (;)" "a;b"
+has "B5: age in whole minutes" "agent=aaa111 type=implementer current=250000 peak=310000 age=1m"
+has "B5: age of a 5-minute-old transcript" "agent=bbb222 type=reviewer-tests current=50000 peak=50000 age=5m"
 has "B5: a non-ASCII checkout's transcript (one '-' per character)" "agent=iii999 type=lead current=42000"
 hasnt "B5: a FIFO named like a transcript is skipped, never blocks" "jjj000"
 has "B5: an oversized meta file is not read (type ?)" "agent=kkk111 type=? current=43000"
@@ -183,6 +231,7 @@ hasnt "B5: window 3 min drops a 5-minute-old one" "agent=bbb222"
 ARC_CTX_RECENT_TRACE="$repo/trace" MANAGER_STATUS_SUBAGENT_MAX=1 runin "$repo/main"
 [[ "$(sub | grep -c 'agent=')" == 1 ]] && has "B5: at most MAX transcripts read, newest first" "agent=aaa111" &&
   has "B5: the rest are counted, not read" "more active transcript(s) not read" || { echo "FAIL B5: max 1:"; sub; fail=1; }
+# (The newer files with a malformed id take no slot: Codex r1 #5.)
 [[ "$(cat "$repo/trace")" == "agent-aaa111.jsonl" ]] && echo "ok   B5: with MAX=1 only the newest transcript is opened" ||
   { echo "FAIL B5: transcripts read with MAX=1: $(tr '\n' ' ' <"$repo/trace")"; fail=1; }
 # A bad bound value falls back to the default.
@@ -192,4 +241,22 @@ chmod 600 "$ur"
 # The help states the window, the count bound and the byte bound.
 runin "$repo/main" --help
 has "B5: help: window" "default 30" ; has "B5: help: count bound" "default 20"; has "B5: help: byte bound" "2 MiB"
+# reviewer-tests r1 m3-m5: meta type validation, exact "more" count, MIN and MAX=0 fallbacks.
+ev="$(transcript "$repo/main" S1 lll222)"; usage_line 1000 >"$ev"
+jq -cn --arg w "$repo/main" '{agentType: "evil type\u001b[2J", worktreePath: $w}' >"${ev%.jsonl}.meta.json"; ago "$ev" 5
+runin "$repo/main"
+has "B5: a meta type outside the allowed set prints as ?" "agent=lll222 type=? current=1000"
+hasnt "B5: the raw meta type never reaches the output" "evil"
+MANAGER_STATUS_SUBAGENT_MAX=1 runin "$repo/main"
+has "B5: more= counts exactly the recent regular transcripts with a valid id not read" "   17 more active transcript(s) not read"
+MANAGER_STATUS_SUBAGENT_MIN=x runin "$repo/main"
+has "B5: a malformed MIN falls back to 30" "agent=bbb222"
+MANAGER_STATUS_SUBAGENT_MAX=0 runin "$repo/main"
+has "B5: MAX=0 falls back to 20" "agent=bbb222"
+# reviewer-rust r1 m3: a context-budget failure is a check: line, never "none".
+mkdir -p "$repo/nopy"; printf '#!/bin/sh\necho "boom-py" >&2; exit 1\n' >"$repo/nopy/python3"; chmod +x "$repo/nopy/python3"
+PATH="$repo/nopy:$PATH" runin "$repo/main"
+has "B5: a context-budget failure is reported as a check: line" "check: context-budget --recent failed: boom-py"
+[[ "$(sub)" != *"   none"* && "$got" == 0 ]] && echo "ok   B5: a context-budget failure is not shown as none, and exit stays 0" ||
+  { echo "FAIL B5: failure shown as none or exit $got:"; sub; fail=1; }
 exit "$fail"
