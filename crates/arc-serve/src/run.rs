@@ -45,10 +45,12 @@ pub async fn dispatch(
     let run = entry.dispatch(library, env, meter, builder.budget(), checked.values());
     let run = match classify(run.await?) {
         Ok(run) => run,
-        Err(reason) => return Ok(Err(reason.into())),
+        Err(fallback) => return Ok(Err(fallback)),
     };
     let Value::Object(outputs) = &run.outputs else {
-        return Ok(Err(Reason::CacheFault.into()));
+        return Ok(Err(Fallback::cache_fault(
+            &"the root's outputs are not an object",
+        )));
     };
     Ok(checked
         .answer(outputs)
@@ -56,12 +58,14 @@ pub async fn dispatch(
 }
 
 /// E2's IS3 classification: a guest error or a failed Phase 5 check is `run-failed`, a trap,
-/// limit or host fault `cache-fault`, a refused primitive `cache-cap`.
-pub(crate) fn classify(run: EntryRun) -> Result<CandidateRun, Reason> {
+/// limit or host fault `cache-fault` (its cause kept in [`Fallback::detail`] for the serve's
+/// log), a refused primitive `cache-cap`.
+pub(crate) fn classify(run: EntryRun) -> Result<CandidateRun, Fallback> {
     match run {
         EntryRun::Ran(run) => Ok(run),
-        EntryRun::Failed(_) => Err(Reason::RunFailed),
-        EntryRun::CostCap(_) => Err(Reason::CacheCap),
-        _ => Err(Reason::CacheFault),
+        EntryRun::Failed(_) => Err(Reason::RunFailed.into()),
+        EntryRun::CostCap(_) => Err(Reason::CacheCap.into()),
+        EntryRun::Fault(fault) => Err(Fallback::cache_fault(&fault)),
+        _ => Err(Fallback::cache_fault(&"an unknown run outcome")),
     }
 }

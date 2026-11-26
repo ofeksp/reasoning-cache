@@ -17,6 +17,7 @@ use arc_core::{Outputs, Value};
 
 use crate::Reason;
 use crate::account::{account, text_leaf_refused};
+use crate::error::escaped;
 use crate::render::{render, same_words};
 
 /// Most bytes of the answer value's JSON (E3).
@@ -69,6 +70,22 @@ pub struct Fallback {
     pub accounting: Option<Accounting>,
     /// Per value, what passed.
     pub values: Vec<ValueCheck>,
+    /// For `cache-fault`, the cause for the serve's log (08f): the host fault's text, escaped
+    /// and at most [`MAX_FAULT_DETAIL`] bytes. `None` for every other reason.
+    pub detail: Option<String>,
+}
+
+/// Most bytes of [`Fallback::detail`].
+pub const MAX_FAULT_DETAIL: usize = 1024;
+
+impl Fallback {
+    /// `cache-fault` with its cause `fault` kept, escaped and bounded, as [`Fallback::detail`].
+    pub(crate) fn cache_fault(fault: &dyn std::fmt::Display) -> Self {
+        Self {
+            detail: Some(escaped(&fault.to_string(), MAX_FAULT_DETAIL)),
+            ..Reason::CacheFault.into()
+        }
+    }
 }
 
 impl From<Reason> for Fallback {
@@ -77,6 +94,7 @@ impl From<Reason> for Fallback {
             reason,
             accounting: None,
             values: Vec::new(),
+            detail: None,
         }
     }
 }
@@ -192,6 +210,7 @@ pub fn check(
     let refuse = |reason, accounting, d4: Option<&[bool]>| Fallback {
         reason,
         accounting,
+        detail: None,
         values: (problems.iter().enumerate())
             .map(|(k, p)| ValueCheck {
                 d3: p.is_none(),

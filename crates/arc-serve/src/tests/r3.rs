@@ -8,7 +8,7 @@ use arc_llm::{FakeTransport, LlmClient, MicroUsd, Role, RoleConfigs};
 use serde_json::json;
 
 use super::calls::{QUESTION, ask_s, reply_blocks, roomy, s_reply};
-use crate::{MAX_SOURCE_TEXT, MaxServeCost, ServeBudget, ServeError, SourceCall, SourceProblem};
+use crate::{MAX_SOURCE_TEXT, MaxServeCost, ServeBudget, ServeError, SourceProblem};
 
 #[test]
 fn r3_serve_cap_above_the_monthly_ceiling_is_invalid() {
@@ -130,8 +130,7 @@ fn r3_an_unpriced_s_model_is_never_echoed() {
     let mut roles = RoleConfigs::defaults();
     roles.get_mut(Role::Source).model = MARKER.to_owned();
     let client = Arc::new(LlmClient::fake(roles, Arc::clone(&fake)));
-    let source = SourceCall::new(&client, QUESTION).unwrap();
-    let e = ServeBudget::new(roomy(), source, &client, &BuilderConfig::default()).unwrap_err();
+    let e = ServeBudget::new(roomy(), QUESTION, &client, &BuilderConfig::default()).unwrap_err();
     assert!(matches!(e, ServeError::Unpriced { .. }), "{e:?}");
     let mut shown = vec![e.to_string(), format!("{e:?}")];
     let mut cause = std::error::Error::source(&e);

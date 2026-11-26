@@ -270,10 +270,37 @@ impl FunctionLibrary {
         config: &HostConfig,
         functions: Vec<(String, Arc<CacheModule>, Vec<String>, Vec<String>)>,
     ) -> Result<Self, RegistryError> {
+        let functions = (functions.into_iter())
+            .map(|(d, m, i, o)| {
+                let digest = m.digest();
+                (d, m, i, o, digest)
+            })
+            .collect();
+        Self::for_tests_with_entry_digests(embedder, config, functions)
+    }
+
+    /// Tests only: as [`Self::for_tests`], but each library entry carries the given digest
+    /// instead of its module's, so the module and the entry can disagree (feature
+    /// `test-support`).
+    ///
+    /// # Errors
+    /// As [`Self::for_tests`].
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(clippy::type_complexity, reason = "a test helper's plain tuple")]
+    pub fn for_tests_with_entry_digests(
+        embedder: Arc<dyn Embedder>,
+        config: &HostConfig,
+        functions: Vec<(
+            String,
+            Arc<CacheModule>,
+            Vec<String>,
+            Vec<String>,
+            ComponentDigest,
+        )>,
+    ) -> Result<Self, RegistryError> {
         let mut registry = config.function_registry(embedder)?;
         let mut entries = Vec::new();
-        for (description, module, inputs, outputs) in functions {
-            let digest = module.digest();
+        for (description, module, inputs, outputs, digest) in functions {
             registry.register(description.clone(), module)?;
             let entry = crate::LibraryEntry {
                 source: String::new(),

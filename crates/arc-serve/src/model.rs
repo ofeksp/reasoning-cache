@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::Reason;
 use crate::check::{Answered, Checked, Equivalence, Fallback, ServedAnswer};
-use crate::error::{BoxError, Call, ServeError, SourceProblem};
+use crate::error::{BoxError, Call, MAX_STOP_REASON, ServeError, SourceProblem, escaped};
 use crate::money::{ServeBudget, unpriced_problem};
 
 /// T's equivalence reply cap (E4; a host check after the schema, D61 f).
@@ -201,10 +201,11 @@ fn model(call: Call, e: impl Into<BoxError>) -> ServeError {
 }
 
 /// S's call for one question (E5): S's role config, the production system prompt, the
-/// question as the only user turn, no schema. Built before anything is sent, so the serve
-/// can price its worst case first (E6).
+/// question as the only user turn, no schema. Built by [`ServeBudget::new`] from the client
+/// the budget sends it with, before anything is sent, so the serve can price its worst case
+/// first (E6).
 #[derive(Debug)]
-pub struct SourceCall {
+pub(crate) struct SourceCall {
     request: MessagesRequest,
 }
 
@@ -227,7 +228,7 @@ impl SourceCall {
     ///
     /// # Errors
     /// [`ServeError::Model`] if the role config cannot build a request.
-    pub fn new(client: &LlmClient, question: &str) -> Result<Self, ServeError> {
+    pub(crate) fn new(client: &LlmClient, question: &str) -> Result<Self, ServeError> {
         let role = client.roles().get(Role::Source);
         let system = vec![SystemBlock::text(SOURCE_SYSTEM)];
         let request = (role.request(system, vec![Message::user(question)]))
@@ -236,7 +237,7 @@ impl SourceCall {
     }
 
     /// The request as it will be sent.
-    pub fn request(&self) -> &MessagesRequest {
+    pub(crate) fn request(&self) -> &MessagesRequest {
         &self.request
     }
 
@@ -266,7 +267,7 @@ impl SourceCall {
             StopReason::EndTurn => None,
             StopReason::MaxTokens => Some(SourceProblem::Truncated),
             other => Some(SourceProblem::NotEndTurn {
-                stop: String::from(other.clone()),
+                stop: escaped(&String::from(other.clone()), MAX_STOP_REASON),
             }),
         };
         if let Some(problem) = problem {
@@ -309,14 +310,15 @@ fn visible_text(content: &[ContentBlock]) -> Result<String, ServeError> {
     Ok(text)
 }
 
-/// The `X` of the answer line of `text` (Validation rules for S; lead ruling r3): the last
-/// line that reads `The answer is X` (optional trailing `.`, `X` non-empty). If that `X` is
+/// The `X` of the answer line of `text` (Validation rules for S; lead rulings r3 and r4): the
+/// last line that reads `The answer is X` (optional trailing `.`). If that `X` is empty or
 /// over 256 bytes there is no answer line: an earlier line is never used instead.
 pub fn answer_line(text: &str) -> Option<&str> {
-    let x = text.lines().rev().find_map(|line| {
-        let rest = line.trim().strip_prefix("The answer is ")?;
-        let x = rest.strip_suffix('.').unwrap_or(rest).trim();
-        (!x.is_empty()).then_some(x)
+    let rest = text.lines().rev().find_map(|line| {
+        let rest = line.trim().strip_prefix("The answer is")?;
+        (rest.is_empty() || rest == "." || rest.starts_with(char::is_whitespace)).then_some(rest)
     })?;
-    (x.len() <= MAX_ANSWER_LINE).then_some(x)
+    let rest = rest.trim();
+    let x = rest.strip_suffix('.').unwrap_or(rest).trim();
+    (!x.is_empty() && x.len() <= MAX_ANSWER_LINE).then_some(x)
 }

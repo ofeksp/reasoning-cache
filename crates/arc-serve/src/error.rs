@@ -7,6 +7,24 @@ use std::fmt;
 use arc_build::{BuildBudgetError, ConfigError, DispatchError};
 use arc_llm::MicroUsd;
 
+/// Most bytes of an escaped stop reason in [`SourceProblem::NotEndTurn`].
+pub const MAX_STOP_REASON: usize = 64;
+
+/// `text` with every control, format or non-printing character escaped (`char::escape_debug`),
+/// cut before the first character whose escape would pass `cap` bytes (never inside an
+/// escape): outside text made safe for an error message or a log line.
+pub(crate) fn escaped(text: &str, cap: usize) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        let e = c.escape_debug();
+        if out.len().saturating_add(e.len()) > cap {
+            break;
+        }
+        out.extend(e);
+    }
+    out
+}
+
 /// Any error a model call returned, boxed.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -45,7 +63,8 @@ pub enum SourceProblem {
     /// The reply stopped for another reason than the end of its turn.
     #[error("the reply stopped with {stop}, not end_turn")]
     NotEndTurn {
-        /// The stop reason.
+        /// The stop reason's API name, escaped and at most [`MAX_STOP_REASON`] bytes (it is
+        /// the API's text: no control character reaches a terminal or a log).
         stop: String,
     },
     /// No visible text.

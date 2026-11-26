@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use super::calls::{free_client, paid_client, roomy, s_reply};
 use super::{contract, spec};
-use crate::{MaxServeCost, Reason, ServeBudget, ServeError, SourceCall, check, dispatch};
+use crate::{MaxServeCost, Reason, ServeBudget, ServeError, check, dispatch};
 
 const CAP: usize = 32 * 1024;
 
@@ -63,11 +63,23 @@ fn loaded(
     outputs: &[&str],
     exec: Arc<Executor>,
 ) -> Loaded {
+    loaded_with(package, root, inputs, outputs, exec, None)
+}
+
+/// As [`loaded`], the library entry carrying `entry_digest` (default: the module's).
+fn loaded_with(
+    package: &str,
+    root: &str,
+    inputs: &[&str],
+    outputs: &[&str],
+    exec: Arc<Executor>,
+    entry_digest: Option<ComponentDigest>,
+) -> Loaded {
     let host = HostConfig::default();
     let module = Arc::new(CacheModule::compile(exec.engine(), &guest(package)).unwrap());
     let embedder: Arc<dyn Embedder> = Arc::new(FakeEmbedder::new(64).unwrap());
     let strings = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect();
-    let library = FunctionLibrary::for_tests(
+    let library = FunctionLibrary::for_tests_with_entry_digests(
         Arc::clone(&embedder),
         &host,
         vec![(
@@ -75,6 +87,7 @@ fn loaded(
             Arc::clone(&module),
             strings(inputs),
             strings(outputs),
+            entry_digest.unwrap_or_else(|| module.digest()),
         )],
     )
     .unwrap();
@@ -143,8 +156,7 @@ fn primitives(client: &Arc<LlmClient>) -> LlmPrimitives {
 
 /// The serve budget of the question "Run the script." under `cap`.
 fn budget(client: &Arc<LlmClient>, cap: MaxServeCost) -> ServeBudget {
-    let source = SourceCall::new(client, "Run the script.").unwrap();
-    ServeBudget::new(cap, source, client, &BuilderConfig::default()).unwrap()
+    ServeBudget::new(cap, "Run the script.", client, &BuilderConfig::default()).unwrap()
 }
 
 /// T's reply `text` to a primitive call.
@@ -353,12 +365,8 @@ async fn primitives_exhausting_the_cache_share_are_cache_cap_and_s_is_still_paid
         .executor(&HostConfig::default(), Some(primitives(&client)))
         .unwrap();
     let (cache, entry) = script_cache(exec);
-    let source = SourceCall::new(&client, "Run the script.").unwrap();
     // One micro-dollar left for the cache path: no `lm` call fits.
-    let worst = arc_llm::PriceTable::bundled()
-        .unwrap()
-        .max_cost(source.request())
-        .unwrap();
+    let worst = super::calls::worst(&client, "Run the script.");
     let budget = budget(&client, MaxServeCost::new(MicroUsd(worst.0 + 1)).unwrap());
     let script = json!([{"lm": "say hi"}]);
     let r = run_script(&cache, &entry, &meter, &budget, script).await;
@@ -375,7 +383,10 @@ async fn primitives_exhausting_the_cache_share_are_cache_cap_and_s_is_still_paid
 async fn without_a_serve_in_progress_the_session_meter_refuses_every_primitive() {
     let fake = Arc::new(FakeTransport::new());
     let client = free_client(&fake);
-    let request = SourceCall::new(&client, "hi").unwrap().request().clone();
+    let request = crate::model::SourceCall::new(&client, "hi")
+        .unwrap()
+        .request()
+        .clone();
     let meter = ServeMeter::default();
     assert!(meter.reserve(&request).is_none());
 }
@@ -423,11 +434,7 @@ async fn unmetered_executor_cannot_spend_cache_share() {
     let foreign = other.executor(&HostConfig::default(), Some(primitives(&client)));
     for exec in [Arc::new(plain.unwrap()), foreign.unwrap()] {
         let (cache, entry) = script_cache(exec);
-        let source = SourceCall::new(&client, "Run the script.").unwrap();
-        let worst = arc_llm::PriceTable::bundled()
-            .unwrap()
-            .max_cost(source.request())
-            .unwrap();
+        let worst = super::calls::worst(&client, "Run the script.");
         let budget = budget(&client, MaxServeCost::new(MicroUsd(worst.0 + 1)).unwrap());
         fake.push_raw(t_text("hi"));
         let script = json!([{"lm": "say hi"}]);
@@ -474,31 +481,98 @@ async fn primitive_client_failure_ends_serve() {
     );
 }
 
+/// A one-worker runtime for primitives whose only worker the test holds: a primitive call
+/// spawned on it waits until [`Gate::open`], so a guest is held inside its call by a channel,
+/// not by a delay (r4, tests n7).
+struct Gate {
+    rt: Option<tokio::runtime::Runtime>,
+    release: Option<std::sync::mpsc::Sender<()>>,
+}
+
+impl Gate {
+    fn new() -> Self {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started, running) = std::sync::mpsc::channel();
+        rt.spawn(async move {
+            started.send(()).unwrap();
+            // Blocks the only worker until the sender is dropped.
+            let _ = held.recv();
+        });
+        running.recv().unwrap();
+        Self {
+            rt: Some(rt),
+            release: Some(release),
+        }
+    }
+
+    fn handle(&self) -> tokio::runtime::Handle {
+        self.rt.as_ref().unwrap().handle().clone()
+    }
+
+    /// Tasks spawned on the runtime besides the gate's own (held until [`Gate::open`]).
+    fn waiting(&self) -> usize {
+        let alive = self.rt.as_ref().unwrap().metrics().num_alive_tasks();
+        alive.saturating_sub(1)
+    }
+
+    fn open(&mut self) {
+        self.release.take();
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.release.take();
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+/// Waits (polling, no fixed delay) until `cond` holds; fails after a minute.
+async fn until(what: &str, cond: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !cond() {
+        assert!(std::time::Instant::now() < deadline, "never: {what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelled_dispatch_cannot_charge_next_serve() {
-    // r3, item 5: serve A's dispatch future is dropped while its guest is inside a slow
-    // primitive call; its guest keeps running and makes a second call. Serve B, started
-    // meanwhile, must not be metered (it gets `MeterBusy`) and is never charged.
-    let fake = Arc::new(FakeTransport::new().with_delay(Duration::from_millis(400)));
+    // r3, item 5: serve A's dispatch future is dropped while its guest is inside a primitive
+    // call; its guest keeps running and makes a second call. Serve B, started meanwhile, must
+    // not be metered (it gets `MeterBusy`) and is never charged. r4 (tests n7): A's guest is
+    // held in its first call by a gate, so the order is fixed, not timed.
+    let fake = Arc::new(FakeTransport::new());
     let client = free_client(&fake);
+    let mut gate = Gate::new();
+    let held = LlmPrimitives::new(
+        Arc::clone(&client),
+        gate.handle(),
+        LlmPrimitivesConfig::default(),
+    )
+    .unwrap();
     let meter = Arc::new(ServeMeter::default());
-    let exec = meter
-        .executor(&HostConfig::default(), Some(primitives(&client)))
-        .unwrap();
+    let exec = meter.executor(&HostConfig::default(), Some(held)).unwrap();
     let (cache, entry) = script_cache(exec);
     for _ in 0..3 {
         fake.push_raw(t_text("hi"));
     }
     let budget_a = budget(&client, roomy());
     let script_a = json!([{"lm": "first"}, {"lm": "second"}]);
-    let a = run_script(&cache, &entry, &meter, &budget_a, script_a);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), a)
-            .await
-            .is_err(),
-        "A's dispatch is still waiting on its first call"
-    );
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut a = Box::pin(run_script(&cache, &entry, &meter, &budget_a, script_a));
+    tokio::select! {
+        r = &mut a => panic!("A ended while its first call was held: {r:?}"),
+        () = until("A's guest is inside its first call", || gate.waiting() == 1) => {}
+    }
+    drop(a);
+    assert_eq!(fake.calls(), 0, "A's first call is still held");
     let budget_b = budget(&client, roomy());
     let script_b = json!([{"lm": "third"}]);
     let b = run_script(&cache, &entry, &meter, &budget_b, script_b).await;
@@ -506,21 +580,125 @@ async fn cancelled_dispatch_cannot_charge_next_serve() {
         matches!(b, Err(ServeError::Dispatch(DispatchError::MeterBusy(_)))),
         "B must not be metered while A's guest runs: {b:?}"
     );
-    // Once A's guest has finished, the meter is free again; B was charged nothing.
-    let mut freed = false;
-    for _ in 0..50 {
+    // Let A's guest finish; then the meter is free again and B was charged nothing.
+    gate.open();
+    until("A's guest made both calls", || fake.calls() == 2).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
         let r = run_script(&cache, &entry, &meter, &budget_b, json!([])).await;
         if !matches!(r, Err(ServeError::Dispatch(DispatchError::MeterBusy(_)))) {
-            freed = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let now = std::time::Instant::now();
+        assert!(
+            now < deadline,
+            "the lease is released when A's guest run ends"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert!(freed, "the lease is released when A's guest run ends");
     assert_eq!(budget_b.cache_spent(), MicroUsd::ZERO, "B paid nothing");
     assert!(
         budget_a.cache_spent() > MicroUsd::ZERO,
         "A paid for its calls"
     );
     assert_eq!(fake.calls(), 2, "only A's two calls were sent");
+}
+
+// ---- r4 cleanup (lead triage, round 2) ----
+
+/// `package` dispatched as a one-parameter root on "Double 21.": the fallback, if any.
+async fn fallback_of(package: &str) -> Option<crate::Fallback> {
+    let root = "double a number";
+    let (meter, exec) = session();
+    let cache = loaded(package, root, &["the number"], &["x"], exec);
+    let entry = record(root, cache.module.digest(), "the number", "x", whole());
+    let values = [("the number".to_owned(), json!(21))].into_iter().collect();
+    let checked = check(&entry, "Double 21.", values, CAP).unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let budget = budget(&free_client(&fake), roomy());
+    let r = dispatch(checked, &cache.library, &cache.env, &meter, &budget);
+    r.await.unwrap().err()
+}
+
+#[tokio::test]
+async fn r4_a_cache_fault_keeps_its_cause_for_the_log() {
+    // Item 1 (rust m2): the host fault's text reaches the fallback, escaped and bounded.
+    for package in ["panic", "spin", "grow"] {
+        let f = fallback_of(package).await.unwrap();
+        assert_eq!(f.reason, Reason::CacheFault, "{package}");
+        let detail = f.detail.unwrap_or_default();
+        assert!(!detail.is_empty(), "{package}: the cause is kept");
+        assert!(detail.len() <= crate::MAX_FAULT_DETAIL, "{package}");
+        assert!(
+            !detail.chars().any(char::is_control),
+            "{package}: {detail:?}"
+        );
+    }
+    // Other reasons carry no detail.
+    let f = fallback_of("guest-err").await.unwrap();
+    assert_eq!((f.reason, f.detail), (Reason::RunFailed, None));
+}
+
+#[tokio::test]
+async fn r4_only_one_digest_differing_is_not_signed() {
+    // Item 5 (tests n5): the module and the library entry are each checked on their own.
+    // The library entry carries `other`; the record is signed with the module's digest (only
+    // the entry differs) or with `other` (only the module differs).
+    let root = "double a number";
+    let other = ComponentDigest([7; 32]);
+    for only_entry_differs in [true, false] {
+        let (meter, exec) = session();
+        let cache = loaded_with("double", root, &["n"], &["m"], exec, Some(other));
+        let signed = if only_entry_differs {
+            cache.module.digest()
+        } else {
+            other
+        };
+        let entry = record(root, signed, "n", "m", whole());
+        let fake = Arc::new(FakeTransport::new());
+        let budget = budget(&free_client(&fake), roomy());
+        let r = run_script(&cache, &entry, &meter, &budget, json!(21)).await;
+        assert!(
+            matches!(r, Err(ServeError::Dispatch(DispatchError::NotSigned))),
+            "only the entry differs: {only_entry_differs}: {r:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rt2_a_timed_out_primitive_ends_the_serve() {
+    // Item 3 (tests n1): a primitive the guest swallows after a timeout (its ticket dropped
+    // unsettled) still ends the serve.
+    let fake = Arc::new(FakeTransport::new().with_delay(Duration::from_millis(800)));
+    let client = free_client(&fake);
+    let mut cfg = LlmPrimitivesConfig::default();
+    cfg.call_timeout = Duration::from_millis(100);
+    let handle = tokio::runtime::Handle::current();
+    let llm = LlmPrimitives::new(Arc::clone(&client), handle, cfg).unwrap();
+    let meter = Arc::new(ServeMeter::default());
+    let exec = meter.executor(&HostConfig::default(), Some(llm)).unwrap();
+    let (cache, entry) = script_cache(exec);
+    let budget = budget(&client, roomy());
+    fake.push_raw(t_text("hi"));
+    let r = run_script(&cache, &entry, &meter, &budget, json!([{"lm": "say hi"}])).await;
+    assert!(
+        matches!(r, Err(ServeError::Dispatch(DispatchError::PrimitiveCall))),
+        "{r:?}"
+    );
+}
+
+#[tokio::test]
+async fn rt2_a_second_executor_on_the_meter_keeps_the_first_metered() {
+    // Item 3 (tests n2): building a second executor does not evict the first, live one.
+    let meter = Arc::new(ServeMeter::default());
+    let first = meter.executor(&HostConfig::default(), None).unwrap();
+    let _second = meter.executor(&HostConfig::default(), None).unwrap();
+    let (cache, entry) = script_cache(first);
+    let fake = Arc::new(FakeTransport::new());
+    let budget = budget(&free_client(&fake), roomy());
+    let r = run_script(&cache, &entry, &meter, &budget, json!([])).await;
+    assert!(
+        !matches!(r, Err(ServeError::Dispatch(DispatchError::Unmetered))),
+        "{r:?}"
+    );
 }

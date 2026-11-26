@@ -22,9 +22,7 @@ use serde_json::{Value, json};
 use super::{contract, entry, outputs};
 use crate::check::Equivalence;
 use crate::model::judge;
-use crate::{
-    Call, MaxServeCost, Reason, ServeBudget, ServeError, SourceCall, SourceProblem, check, extract,
-};
+use crate::{Call, MaxServeCost, Reason, ServeBudget, ServeError, SourceProblem, check, extract};
 
 const CAP: usize = 32 * 1024;
 pub(super) const QUESTION: &str = "Tom has 7 apples and buys 4 more. How many apples does he have?";
@@ -102,7 +100,7 @@ pub(super) fn roomy() -> MaxServeCost {
 
 /// S's worst case for `question` under `client`'s S config, at the guard's prices.
 pub(super) fn worst(client: &LlmClient, question: &str) -> MicroUsd {
-    let call = SourceCall::new(client, question).unwrap();
+    let call = crate::model::SourceCall::new(client, question).unwrap();
     PriceTable::bundled()
         .unwrap()
         .max_cost(call.request())
@@ -114,8 +112,7 @@ pub(super) fn budget_for(
     cap: MaxServeCost,
     question: &str,
 ) -> ServeBudget {
-    let source = SourceCall::new(client, question).unwrap();
-    ServeBudget::new(cap, source, client, &BuilderConfig::default()).unwrap()
+    ServeBudget::new(cap, question, client, &BuilderConfig::default()).unwrap()
 }
 
 fn t_request_text(req: &MessagesRequest) -> String {
@@ -147,10 +144,9 @@ fn max_serve_cost_defaults_to_fifty_cents_and_must_be_positive_and_finite() {
 fn the_default_cap_covers_s_worst_case_for_a_short_question() {
     let fake = Arc::new(FakeTransport::new());
     let client = free_client(&fake);
-    let source = SourceCall::new(&client, QUESTION).unwrap();
     let budget = ServeBudget::new(
         MaxServeCost::default(),
-        source,
+        QUESTION,
         &client,
         &BuilderConfig::default(),
     )
@@ -168,8 +164,7 @@ fn s_worst_case_above_the_cap_is_refused_before_any_call() {
     let client = free_client(&fake);
     let w = worst(&client, QUESTION);
     let cap = MaxServeCost::new(MicroUsd(w.0 - 1)).unwrap();
-    let source = SourceCall::new(&client, QUESTION).unwrap();
-    match ServeBudget::new(cap, source, &client, &BuilderConfig::default()) {
+    match ServeBudget::new(cap, QUESTION, &client, &BuilderConfig::default()) {
         Err(ServeError::CapTooSmall { worst, cap }) => {
             assert_eq!((worst, cap), (w, MicroUsd(w.0 - 1)));
         }
@@ -177,8 +172,7 @@ fn s_worst_case_above_the_cap_is_refused_before_any_call() {
     }
     // Exactly the worst case fits, with nothing left for the cache path.
     let exact = MaxServeCost::new(w).unwrap();
-    let source = SourceCall::new(&client, QUESTION).unwrap();
-    let budget = ServeBudget::new(exact, source, &client, &BuilderConfig::default()).unwrap();
+    let budget = ServeBudget::new(exact, QUESTION, &client, &BuilderConfig::default()).unwrap();
     assert_eq!(budget.cache_share(), MicroUsd::ZERO);
     assert_eq!(fake.calls(), 0);
 }
@@ -189,8 +183,7 @@ fn an_unpriced_s_model_is_refused_before_any_call() {
     let mut roles = RoleConfigs::defaults();
     roles.get_mut(Role::Source).model = "claude-unknown-9".to_owned();
     let client = Arc::new(LlmClient::fake(roles, Arc::clone(&fake)));
-    let source = SourceCall::new(&client, QUESTION).unwrap();
-    let r = ServeBudget::new(roomy(), source, &client, &BuilderConfig::default());
+    let r = ServeBudget::new(roomy(), QUESTION, &client, &BuilderConfig::default());
     assert!(matches!(r, Err(ServeError::Unpriced { .. })), "{r:?}");
     assert_eq!(fake.calls(), 0);
 }
@@ -262,9 +255,8 @@ async fn a_guard_refusal_of_s_is_a_budget_error() {
     let fake = Arc::new(FakeTransport::new());
     // The guard's run cap is below S's worst case: the guard refuses S, nothing is sent.
     let client = paid_client(&fake, &dir, 1_000);
-    let source = SourceCall::new(&client, QUESTION).unwrap();
     // The per-serve cap admits S's worst case; the guard's run cap does not.
-    let budget = ServeBudget::new(roomy(), source, &client, &BuilderConfig::default()).unwrap();
+    let budget = ServeBudget::new(roomy(), QUESTION, &client, &BuilderConfig::default()).unwrap();
     fake.push_raw(s_reply("4 + 7 = 11. The answer is 11.", "end_turn"));
     match budget.send_source().await {
         Err(ServeError::Budget {

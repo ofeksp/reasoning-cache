@@ -20,8 +20,8 @@
 //!   [`ServedAnswer`] (D7).
 //!
 //! The model calls and the dispatch around that core (D67 d, part 1) are [`extract`] (IS2 at
-//! round 0), [`dispatch`] (IS3, then E3's output check), [`equivalence`] (E4), [`SourceCall`]
-//! (S, E5) and the per-serve cap [`ServeBudget`] (E6); `serve()` wires them (08e2).
+//! round 0), [`dispatch`] (IS3, then E3's output check), [`equivalence`] (E4), S's call
+//! (E5, sent by [`ServeBudget::send_source`]) and the per-serve cap [`ServeBudget`] (E6); `serve()` wires them (08e2).
 
 mod account;
 pub mod calibration;
@@ -40,11 +40,11 @@ pub use calibration::{
     CALIBRATION_FORMAT, CALIBRATION_VERSION, Calibration, CalibrationError, MAX_CALIBRATION_BYTES,
 };
 pub use check::{
-    Accounting, Answered, Checked, Coverage, Fallback, MAX_ANSWER_BYTES, ServedAnswer, ValueCheck,
-    check,
+    Accounting, Answered, Checked, Coverage, Fallback, MAX_ANSWER_BYTES, MAX_FAULT_DETAIL,
+    ServedAnswer, ValueCheck, check,
 };
-pub use error::{BoxError, Call, ServeError, SourceProblem};
-pub use model::{MAX_SOURCE_TEXT, SourceAnswer, SourceCall, answer_line, equivalence, extract};
+pub use error::{BoxError, Call, MAX_STOP_REASON, ServeError, SourceProblem};
+pub use model::{MAX_SOURCE_TEXT, SourceAnswer, answer_line, equivalence, extract};
 pub use money::{MaxServeCost, ServeBudget};
 pub use run::{Dispatched, dispatch};
 pub use select::{Score, Scores, Selection, score_keys};

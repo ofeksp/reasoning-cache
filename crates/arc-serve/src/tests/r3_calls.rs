@@ -13,7 +13,7 @@ use super::calls::{
 };
 use super::outputs;
 use crate::model::judge;
-use crate::{Call, MaxServeCost, Reason, ServeBudget, ServeError, SourceCall, check, equivalence};
+use crate::{Call, MaxServeCost, Reason, ServeBudget, ServeError, check, equivalence};
 
 const CAP: usize = 32 * 1024;
 const VALUES: &str = r#"{"values": [7, 4]}"#;
@@ -42,8 +42,7 @@ async fn build_pipeline_caps_allow_both_serve_calls() {
     cfg.caps.max_prompt_bytes = 1;
     cfg.caps.max_response_bytes = 1;
     cfg.validate().unwrap();
-    let source = SourceCall::new(&client, REWORDED).unwrap();
-    let budget = ServeBudget::new(roomy(), source, &client, &cfg).unwrap();
+    let budget = ServeBudget::new(roomy(), REWORDED, &client, &cfg).unwrap();
     fake.push_raw(t_reply(VALUES, "end_turn"));
     let values = crate::extract(&budget, &apples(), REWORDED).await.unwrap();
     let checked = check(&apples(), REWORDED, values.unwrap(), CAP).unwrap();
@@ -107,14 +106,13 @@ async fn equivalence_cannot_authorize_another_question() {
 #[tokio::test]
 async fn cap_too_small_prevents_source_send() {
     // Item 8: the budget owns the priced S call; a refused budget leaves nothing to send, and
-    // `SourceCall::send` is not public (a compile_fail doctest on `ServeBudget`).
+    // S's call is not public (a compile_fail doctest on `ServeBudget`).
     let dir = tempfile::tempdir().unwrap();
     let fake = Arc::new(FakeTransport::new());
     let client = paid_client(&fake, &dir, 100_000_000);
     let w = worst(&client, QUESTION);
-    let source = SourceCall::new(&client, QUESTION).unwrap();
     let cap = MaxServeCost::new(MicroUsd(w.0 - 1)).unwrap();
-    let r = ServeBudget::new(cap, source, &client, &BuilderConfig::default());
+    let r = ServeBudget::new(cap, QUESTION, &client, &BuilderConfig::default());
     assert!(matches!(r, Err(ServeError::CapTooSmall { .. })), "{r:?}");
     assert_eq!(fake.calls(), 0);
 }
@@ -127,8 +125,7 @@ async fn a_blank_or_oversized_question_is_an_input_error_with_nothing_sent() {
     let mut cfg = BuilderConfig::default();
     cfg.max_query_bytes = 16;
     for question in [QUESTION, "  "] {
-        let source = SourceCall::new(&client, QUESTION).unwrap();
-        let budget = ServeBudget::new(roomy(), source, &client, &cfg).unwrap();
+        let budget = ServeBudget::new(roomy(), QUESTION, &client, &cfg).unwrap();
         let r = crate::extract(&budget, &apples(), question).await;
         assert!(matches!(r, Err(ServeError::Input { .. })), "{r:?}");
     }

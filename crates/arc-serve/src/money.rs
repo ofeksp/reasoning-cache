@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use arc_build::{BuildBudget, Builder, BuilderConfig};
 use arc_llm::budget::MONTHLY_CEILING;
+use arc_llm::wire::MessagesRequest;
 use arc_llm::{LlmClient, MicroUsd, PriceTable, PricingError};
 
 use crate::error::{Call, ServeError};
@@ -91,14 +92,13 @@ const SERVE_TARGET_CALLS: u32 = 2;
 /// dispatched root's primitives share. A refusal there is `cache-cap`; S can still be paid.
 /// S's share is not reserved in the guard (accepted residual, spec 08e).
 ///
-/// The budget owns the priced S call: [`ServeBudget::send_source`] is the only way to send
-/// it, and it consumes the budget, so S is sent at most once and only after the cap admitted
-/// its worst case. A [`SourceCall`] cannot be sent on its own:
+/// The budget owns the priced S call, built from the same client it is sent with:
+/// [`ServeBudget::send_source`] is the only way to send it, and it consumes the budget, so S
+/// is sent at most once, only after the cap admitted its worst case, and through the client it
+/// was priced for. S's call is not public, so it cannot be built or sent on its own:
 ///
-/// ```compile_fail,E0624
-/// async fn f(call: arc_serve::SourceCall, client: &arc_llm::LlmClient) {
-///     let _ = call.send(client).await;
-/// }
+/// ```compile_fail,E0603
+/// let _ = arc_serve::model::SourceCall::new;
 /// ```
 #[derive(Debug)]
 pub struct ServeBudget {
@@ -112,7 +112,8 @@ pub struct ServeBudget {
 }
 
 impl ServeBudget {
-    /// The budget of the serve whose S call is `source`, under the cap `cap`, its cache path
+    /// The budget of the serve of `question`, whose S call is built here from `client`'s S
+    /// config and sent through `client` (the M2 guard), under the cap `cap`, its cache path
     /// asking with `config` (the build's T role config, so IS2's request is Stage 2's) with no
     /// re-ask and the share as its cost cap.
     ///
@@ -124,13 +125,15 @@ impl ServeBudget {
     /// (`max_query_bytes`, an input error).
     ///
     /// # Errors
-    /// [`ServeError::Unpriced`] or [`ServeError::CapTooSmall`] before any call; a config error.
+    /// [`ServeError::Unpriced`] or [`ServeError::CapTooSmall`] before any call; a config error,
+    /// or [`ServeError::Model`] if S's role config cannot build a request.
     pub fn new(
         cap: MaxServeCost,
-        source: SourceCall,
+        question: &str,
         client: &Arc<LlmClient>,
         config: &BuilderConfig,
     ) -> Result<Self, ServeError> {
+        let source = SourceCall::new(client, question)?;
         let unpriced = |e: PricingError| ServeError::Unpriced {
             call: Call::Source,
             problem: unpriced_problem(&e),
@@ -165,6 +168,11 @@ impl ServeBudget {
             source_worst: worst,
             builder,
         })
+    }
+
+    /// S's request as it will be sent (for the log and tests).
+    pub fn source_request(&self) -> &MessagesRequest {
+        self.source.request()
     }
 
     /// S's worst case, kept aside.
