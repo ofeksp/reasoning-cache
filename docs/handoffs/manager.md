@@ -5,7 +5,7 @@ in flight and not yet captured by `PLAN.md`, `ARCHITECTURE.md` or the milestone 
 manager can be compacted or respawned without losing state. Update it once per milestone and at
 compaction checkpoints (`docs/ORCHESTRATION.md`, Manager).
 
-Last updated: 2026-11-25, M5: 04b merged; Q6 run PASS (#176, fixtures #178), tooling/04 merged (#175); M5/07 tracing merged (#180, D66); M5/08b merged (#186, D67 a); Q6 re-recorded (#190); 08c PR #188 in review.
+Last updated: 2026-11-25, M5: 04b merged; Q6 run PASS (#176, fixtures #178), tooling/04 merged (#175); M5/07 tracing merged (#180, D66); M5/08b merged (#186, D67 a); Q6 re-recorded (#190); M5/08c merged (#188); lead starting 08d.
 
 ## Start here (resumed manager, M4 slices done)
 Start with `/manager` (takes the manager lease, runs `scripts/manager-status`). Reread `CLAUDE.md`, `docs/ORCHESTRATION.md` (now with orchestration review 3, #100: `wait-pr`,
@@ -136,6 +136,14 @@ Plan: `docs/slices/quality/README.md`; triage: `docs/reviews/quality-2026-11-tri
   its PR opens. Q6 re-recorded by the user 2026-11-26 (run q6-spike-20261125T220259Z-55107): PASS,
   $0.066, n-check ok, B's Phase 3 states the cross-parameter rule as integral_product({{2}},{{3}})
   (E1 works); fixtures merged #190. 08c PR #188 open (round 2).
+  **M5/08c merged (#188 at 62207c6, D67 b):** entry record, manifest v3 (provenance, embedder
+  profile, tested tuples), load refusals, pre-call secret scan of query/transcript/golden. CI caught
+  an e2e bug `gate test` misses (test paired a 256-d identity with the 768-d embedder; r4 fixed the
+  test): leads now have implementers run the replayed e2e before `ready` when arc-cli/store change.
+  Acknowledged outside the file list: `arc_llm::has_secret_marker`, `LlmClient::may_contain_secret`.
+  Deferral accepted (per-root failure on a save-time secret hit, PLAN Follow-ups). 08d go sent;
+  its inputs (tuple equality, LoadEnv identity, loaded provenance has no scanners: attach clients
+  before any re-save) are in `docs/handoffs/M5-08c-manifest-v3.md`. Add its assignment line when its PR opens.
   live-lite on 4687bd5: PASS (month total $0.0045 of $10).
   **M5/08 spec merged (#181, D67; `docs/slices/M5/08-invocation-serve.md`):** sub-slices 08a–08g,
   each its own PR. The lead is idle until #180 (tracing) merges: then message it to start 08b
@@ -283,7 +291,6 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
 - **Active lead assignments** for `scripts/watch-leads` (label=pr:<n>|branch:<b>@<start epoch>):
   add one line per lead when spawning it, remove it at merge. Keep them in this
   paragraph (no blank line before them): `scripts/manager-status` reads them from here.
-  m5-08c=pr:188@1795641824
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user
