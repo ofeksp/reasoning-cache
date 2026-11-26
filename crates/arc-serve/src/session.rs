@@ -120,7 +120,8 @@ impl ServeSession {
     /// manifest's `target`. A different S is allowed ([`Self::source_differs`]). Model
     /// primitives are on only when the manifest says the cache was built with them, on the
     /// session's client with [`LlmPrimitivesConfig::default`] (T's role, as at build); such a
-    /// cache is loaded twice (its executor needs the manifest first).
+    /// cache is loaded twice (its executor needs the manifest first); the first load's
+    /// library is dropped before the second, so peak memory is one load.
     ///
     /// # Errors
     /// Every [`OpenError`].
@@ -133,18 +134,28 @@ impl ServeSession {
         let handle = runtime()?;
         let meter = Arc::new(ServeMeter::default());
         let mut exec = meter.executor(&env.host, None)?;
-        let mut loaded = load(&handle, &store, &env, &exec).await?;
-        check_target(&env.client, &loaded.provenance)?;
-        if loaded.provenance.primitives() {
+        let first = load(&handle, &store, &env, &exec).await?;
+        check_target(&env.client, &first.provenance)?;
+        let loaded = if first.provenance.primitives() {
+            // Keep only the manifest: the first library and registries go before the
+            // second load, so peak memory stays one load (D45 h).
+            let LoadedCache {
+                library,
+                entry_points,
+                provenance: declared,
+            } = first;
+            drop((library, entry_points));
             let config = LlmPrimitivesConfig::default();
             let llm = LlmPrimitives::new(Arc::clone(&env.client), handle.clone(), config)?;
             exec = meter.executor(&env.host, Some(llm))?;
             let again = load(&handle, &store, &env, &exec).await?;
-            if again.provenance != loaded.provenance {
+            if again.provenance != declared {
                 return Err(OpenError::Changed);
             }
-            loaded = again;
-        }
+            again
+        } else {
+            first
+        };
         let LoadedCache {
             library,
             entry_points,
