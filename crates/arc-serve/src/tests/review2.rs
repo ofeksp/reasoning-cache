@@ -203,3 +203,133 @@ fn a_full_width_number_word_partners_its_value() {
     assert_eq!(c.accounting().number_words, 1);
     assert!(!c.fast_accept());
 }
+
+#[test]
+fn the_four_security_names_never_fast_accept() {
+    // R2-F1 as reported: each name, read off the question, must not fast-accept (either the
+    // equivalence call or a `value-type` refusal).
+    for name in [
+        "Tom (whose apples are then all stolen)",
+        "Tom (who already ate the ones he bought)",
+        "Tom (who first buys a couple of crates)",
+        "Tom (who then buys ｔｗｅｎｔｙ more)",
+    ] {
+        assert_ne!(fast(name, seed()), Ok(true), "{name}");
+    }
+}
+
+#[test]
+fn a_witnessed_clause_still_fast_accepts() {
+    // The case the spec allows: a multi-word value a tested tuple already holds at this slot
+    // was seen by the build, so it fast-accepts.
+    let name = "Tom (whose apples are then all stolen)";
+    let witnessed = vec![vec![json!(name), json!(2), json!(1)]];
+    assert_eq!(fast(name, witnessed), Ok(true));
+}
+
+#[test]
+fn quantity_spellings_in_a_text_leaf_are_value_type() {
+    for name in [
+        "ｔｗｏ",
+        "ｔｗｅｎｔｙ",
+        "couple",
+        "pair",
+        "score",
+        "several",
+        "tenfold",
+        "XII",
+        "Tom XII",
+    ] {
+        assert_eq!(fast(name, seed()), Err(Reason::ValueType), "{name}");
+    }
+}
+
+#[test]
+fn upper_case_words_made_of_roman_letters_are_read_as_numerals() {
+    // D5 amended: Roman numerals of two letters or more. The rule reads any upper-case token
+    // of I V X L C D M letters, so `MIX`, `DID`, `CIVIL` are refused like `XII`: a bounded
+    // false miss towards S. The single letter `I` (the pronoun) and lower or mixed case
+    // (`mix`, `Did`, `civil`) stay plain words.
+    let n = scalar(Kind::Integer);
+    let e = entry(
+        "Tom has {{1}} apples and buys {{2}} more. How many apples does he have?",
+        vec![n.clone(), n],
+    )
+    .tested(vec![vec![json!(5), json!(3)]])
+    .build();
+    let q =
+        |w: &str| format!("Tom has 5 apples and buys 3 more {w}. How many apples does he have?");
+    for word in ["MIX", "DID", "CIVIL"] {
+        let r = check(&e, &q(word), outputs(&[json!(5), json!(3)]), CAP);
+        assert_eq!(
+            r.map(|_| ()).unwrap_err().reason,
+            Reason::UnexplainedNumber,
+            "{word}"
+        );
+        assert_eq!(fast(word, seed()), Err(Reason::ValueType), "{word}");
+    }
+    for word in ["I", "mix", "Did", "civil"] {
+        let r = check(&e, &q(word), outputs(&[json!(5), json!(3)]), CAP);
+        assert!(r.is_ok(), "{word}");
+    }
+    assert_eq!(fast("Did", seed()), Ok(true));
+}
+
+// ---- tests reviewer r2 MINOR 1: adjacent text slots trade words ----
+
+#[test]
+fn adjacent_text_slots_that_trade_words_take_the_equivalence_call() {
+    let (text, int) = (scalar(Kind::Text), scalar(Kind::Integer));
+    let e = entry(
+        "{{1}} and {{2}} share {{3}} apples equally. How many apples does each get?",
+        vec![text.clone(), text.clone(), int.clone()],
+    )
+    .tested(vec![vec![json!("Ann"), json!("Eve"), json!(4)]])
+    .build();
+    let q = "Tom and Jerry and Bob share 6 apples equally. How many apples does each get?";
+    for (first, second) in [("Tom and Jerry", "Bob"), ("Tom", "Jerry and Bob")] {
+        let c = check(
+            &e,
+            q,
+            outputs(&[json!(first), json!(second), json!(6)]),
+            CAP,
+        )
+        .unwrap();
+        assert!(!c.fast_accept(), "{first} / {second}");
+    }
+
+    let e = entry(
+        "{{1}} {{2}} owns {{3}} cars.",
+        vec![text.clone(), text, int],
+    )
+    .tested(vec![vec![json!("Ann"), json!("Lee"), json!(1)]])
+    .build();
+    let q = "Mary Ann Lee owns 2 cars.";
+    for (first, second) in [("Mary Ann", "Lee"), ("Mary", "Ann Lee")] {
+        let c = check(
+            &e,
+            q,
+            outputs(&[json!(first), json!(second), json!(2)]),
+            CAP,
+        )
+        .unwrap();
+        assert!(!c.fast_accept(), "{first} / {second}");
+    }
+}
+
+// ---- tests reviewer r2 MINOR 2: a slot glued to a unit ----
+
+#[test]
+fn a_slot_glued_to_a_unit_misses_safely() {
+    // Lead's disposition: a safe miss towards S, pinned here; refusing such a template in
+    // Phase 3 is deferred. The question's `5kg` is one unread token, the rendering's 5 a leaf,
+    // so even the seed question never reaches the fast accept.
+    let e = entry("A bag holds {{1}}kg of rice.", vec![scalar(Kind::Integer)])
+        .tested(vec![vec![json!(5)]])
+        .build();
+    let r = check(&e, "A bag holds 5kg of rice.", outputs(&[json!(5)]), CAP);
+    assert_eq!(
+        r.map(|c| c.fast_accept()).unwrap_err().reason,
+        Reason::ValueNotInQuestion
+    );
+}

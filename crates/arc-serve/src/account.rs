@@ -35,6 +35,9 @@ const OTHER_NUMBER_WORDS: &str = "zero thirty forty fifty sixty seventy eighty n
 /// JSON integer, a numeral that is exactly an integer a JSON integer can hold, and a whole
 /// float leaf in that range; else the `f64` bits; `Unread` for a token D4 cannot value (a
 /// numeric character outside a numeral, a number word outside the table), lower-cased.
+/// Numerals beyond the JSON integer range compare by their rounded `f64`, so
+/// `18446744073709551617` partners the float leaf `18446744073709551616.0` (no leaf can hold
+/// that value exactly).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Key {
     Exact(i128),
