@@ -281,6 +281,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "seed-half"
+version = "0.1.0"
+dependencies = [
+ "arc-guest",
+]
+
+[[package]]
 name = "self-recurse"
 version = "0.1.0"
 dependencies = [

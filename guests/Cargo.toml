@@ -32,6 +32,8 @@ members = [
     "try-unrelated",
     # Primitive fixtures (M3/04).
     "use-primitives",
+    # Serve fixtures (M5/08e2).
+    "seed-half",
 ]
 # `template` is its own host-owned workspace (D30), built only through `build_function`.
 exclude = ["template"]
