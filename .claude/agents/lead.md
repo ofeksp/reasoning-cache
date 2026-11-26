@@ -20,7 +20,9 @@ The few rules that are easy to get wrong:
   Otherwise the manager's `scripts/merge-pr --update` brings the branch up to date; you merge only handoff/notes-only
   PRs (standing approval in `docs/ORCHESTRATION.md`, Gates).
 - Never end a turn while one of your subagents still runs. Wait for the implementer with
-  `scripts/wait-pr <n> --ready <token>` (a new token per assignment), then its notification.
+  `scripts/wait-pr <n> --ready <token>` (a new token per assignment), then its notification; a
+  hand-off at the context threshold ends with a report and no marker (`docs/ORCHESTRATION.md`,
+  Lead mechanics).
 - Never write production code. Never run `scripts/gate live` or anything that calls the paid API.
 - Never resolve an "open" decision in ARCHITECTURE.md; escalate it with options.
 - Reviewers that edit files work in `scripts/review-copy <n> <agent> <sha>`, never in your

@@ -56,6 +56,8 @@ the agents' judgement). A rule that keeps being broken with `[none]` is the next
 | `live` | e2e against the real API, budget-capped (`ARC_BUDGET_USD`, default $5) | only the user, by hand | `ARC_LIVE=1`, denied to agents |
 | `live lite` | **not cumulative:** one short call per role on Haiku 5.5, cap `min(ARC_BUDGET_USD, $0.25)`, per-call token and cost report (D62) | the user by hand; the manager only through `scripts/live-lite` (Principle 5) | `ARC_LIVE=1`, denied to agents (the `scripts/gate live` deny covers it) |
 | `scripts/live-lite` | the `live lite` run for the manager (D64): key read from `.env` by the wrapper only, allowlisted environment, clean tree on `origin/main`, the Principle 5 caps (from the budget ledger), one run at a time | the manager, when it wants the check | `[script]` caps, lock, lease check, tree and key rules; `[none]` no subagent runs it |
+| `scripts/mark-ready` | posts the implementer's marker `ready <full-sha> <token>` on the PR, only when the tree is clean, a `gate test` pass stamp matches it and the PR head is HEAD; never runs the gate or pushes | the implementer's last act on a finished assignment (Slice cycle, step 3) | `[script]` stamp, clean tree, PR head and token checks |
+| `scripts/propose-pr` | hands one `docs/proposals/` file to the manager as a docs-only PR from a throwaway worktree, merged through `merge-pr` (`gate docs`) | a discussion session's `/propose` | `[script]` file, branch and merge checks |
 
 **Merging.** PRs merge only through `scripts/merge-pr`; settings deny a direct `gh pr merge`
 `[script]`. `scripts/merge-pr <n> <full-sha>` checks that the head is still that SHA, runs
@@ -152,8 +154,11 @@ the headers of `scripts/gate` and `scripts/lib/gate-lib.sh`).
    worktree holds the slice branch). Tests first; the
    `SubagentStop` hook blocks the first stop that lacks a passing `gate test` stamp for the working
    tree; a second stop is let through, so the hard guarantee is the pre-push hook and `merge-pr`
-   `[hook]`. Its last act is the PR comment `ready <full-sha> <token>`. Every later assignment
-   (fix rounds, a hand-off) goes to a fresh implementer the same way (step 5).
+   `[hook]`. Its last act on a finished assignment is `scripts/mark-ready <n> <token>`, which
+   posts the marker `ready <full-sha> <token>` only after checking the pass stamp, the clean tree
+   and the PR head. The one other way an assignment ends is a hand-off report at the context
+   threshold (Context budget), with no marker. Every later assignment (fix rounds, a hand-off)
+   goes to a fresh implementer the same way, save the one resume step 5 allows.
 4. **Review.** When `scripts/wait-pr <n> --ready <token>` prints the head, spawn the slice's
    reviewers at that SHA in parallel, in one message (matrix below): each brief carries the SHA
    wait-pr printed, and reviewers pass it to `scripts/review-copy <n> <agent> <sha>`, which refuses
@@ -167,7 +172,7 @@ the headers of `scripts/gate` and `scripts/lib/gate-lib.sh`).
    **fresh** implementer (step 3: new worktree, new token; Context budget), briefed with the spec,
    the PR number and head SHA, the triaged findings with dispositions, and the PR's "Notes for the
    next implementer". Resume the previous implementer with `SendMessage` only if it stopped before
-   its own `gate test` pass or `ready` comment on that assignment and not because of the context
+   its own `gate test` pass or `mark-ready` marker on that assignment and not because of the context
    budget (it was below ~250k, checked with `scripts/context-budget <id>`); one that handed off at
    the threshold is never resumed. `[none]` Round 2 is targeted (Reviewers). Round-2 minors go out as one cleanup push the lead checks
    itself. If round-2 majors land where round-1 majors were, stop fixing: write down the
@@ -192,7 +197,9 @@ the headers of `scripts/gate` and `scripts/lib/gate-lib.sh`).
 - Wait for an implementer (a fresh spawn, or a resume where step 5 allows one) with `scripts/wait-pr <n> --ready
   <token>` in the foreground: one call ≤ 170 s, exit 8 means call again (`--help` has the rest).
   The marker means its gate passed on that head; still wait for its completion notification
-  before ending your turn. A foreground command over 180 s is moved to the background.
+  before ending your turn. An implementer that hands off at the context threshold posts no
+  marker: when its completion notification arrives without one, read its report (Context budget,
+  Hand-off at the threshold) instead of calling `wait-pr` again. A foreground command over 180 s is moved to the background.
 - Keep your context small: implementers and reviewers return ~15-line summaries; full reports
   go to the PR description and PR comments. Have a subagent read large diffs or logs.
 - At ~300k context (Context budget), once your running subagents finished, write an interim
@@ -223,7 +230,8 @@ out of scope: it compacts, and its ~40% rule (Manager, Checkpoints) stays.
   "Notes for the next implementer", then either pushes (only a tree that passed `gate test`) or
   makes a local commit on its worktree branch (the pre-commit `gate fast` passes; never
   `--no-verify`, never a push of a failing tree). It ends with a handoff report: PR, pushed head
-  or local commit SHA, its worktree path, what is left. No `ready` comment for unfinished work.
+  or local commit SHA, its worktree path, what is left. That report, not `scripts/mark-ready`,
+  ends the assignment: no marker for unfinished work.
   When the `SubagentStop` hook blocks that first stop (no pass stamp), it stops again at once
   without running the gate; the second stop is let through (Hooks). Worktrees share one object
   store, so the lead checks the SHA resolves (`git cat-file -e <sha>`) and spawns a fresh
