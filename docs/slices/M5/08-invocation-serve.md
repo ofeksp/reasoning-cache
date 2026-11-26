@@ -307,10 +307,25 @@ approval and handoff; D67 (d) is written by 08e1 and completed by 08e2.
   question (`CapTooSmall`), and a cache-path budget holding the rest that T, the equivalence
   call and primitives share (a refusal there is `cache-cap`, a guard refusal an error). Tests:
   (2)'s request-byte equality; (5)'s verdict mapping on scripted replies; (8); (9)'s
-  classification; (10)'s cap and share cases on the parts; (11).
-- **08e2, the wiring:** E1 (the session), E2 (the order, cheapest first, and "not fallbacks"),
-  E7, and the serve tests (1)–(13) through `serve()` end to end, which re-cover 08e1's cases in
-  the flow. Each test asserts the outcome, the reason code and the calls per role; the log
+  classification; (10)'s cap and share cases on the parts; (11). 08e1's tests use scripted
+  `FakeTransport` replies, arc-serve's own test helpers and existing guests (`guest-err`,
+  `panic`, `echo`, `gsm8k`, ...); exporting a helper from `arc-build`'s `test_support.rs` under
+  its `test-support` feature is allowed here too (spec review major).
+  Clarified by the split's spec review (PR #213): E2's "not fallbacks" covers the equivalence
+  call (a transport error, replay miss or guard refusal of it is an error, like T's extraction);
+  E4's limits (8 differences, 256 bytes each, 4 KiB reply) are host checks after the schema
+  (D61 f), not schema keywords; a question whose S worst case cannot be priced (unknown model,
+  D43 b) is refused before any call, like `CapTooSmall`; the cache-path budget meters only the
+  serve's own calls (at most one extraction, one equivalence call, and the root's primitives
+  within D51's import budgets), so a pipeline cap it applies may not refuse below those counts.
+  **Residual, accepted (as E6 states):** T, the equivalence call and primitives spend guard
+  headroom before S, so a serve can end as a `budget` error after the cache path was paid; the
+  per-serve cap bounds that spend.
+- **08e2, the wiring:** E1 (the session, including the run-cap-below-serve-cap and
+  `ARC_RECORD` refusals at open), E2 (the order, cheapest first, and "not fallbacks"), E7, and
+  the serve tests (1)–(13) through `serve()` end to end, which re-cover 08e1's cases in the
+  flow, and E3's `answer-missing`/`answer-kind` (08d's `Checked::answer`, unit-tested there)
+  in the flow. Each test asserts the outcome, the reason code and the calls per role; the log
   record joins the assertions in 08f.
 - [ ] **E1** A serve session is opened from a store directory, the user's store key and a serve
   environment (one client for T and S, the embedder and its identity, host and context limits,
@@ -436,7 +451,7 @@ approval and handoff; D67 (d) is written by 08e1 and completed by 08e2.
   compare of their numerals (both capped; 08d round 2); no regex
   backtracking.
 - The guest run: D29 fuel, guest time, memory and D51 import budgets, unchanged.
-- Money: the per-serve cap (E6) and the M2 guard; S's share reserved first (test: a cache path
+- Money: the per-serve cap (E6) and the M2 guard; S's worst case kept aside first, inside the per-serve cap, not reserved in the guard (E6) (test: a cache path
   that exhausts its share still reaches S).
 - The log: 2 MiB total, 64 KiB per record (F3 test).
 - The rendering: `max_query_bytes`, checked while it grows (D5 test with a repeated list slot).
