@@ -261,7 +261,9 @@ fn clap_error(e: clap::Error) -> UsageError {
 ///   clap cannot tell the two apart once parsed. A value flag without a value is refused too.
 ///   The value flags are taken from the subcommand; the check stops at a `--` after it.
 /// - A `--` before the subcommand is refused: clap would take the subcommand after it as an
-///   unknown (external) one and drop its arguments.
+///   unknown (external) one and drop its arguments. A bare `-` there is refused for the same
+///   reason: clap would take it as an unknown subcommand with everything after it as its
+///   arguments (`arc - build …` would drop the build).
 /// - The first argument before the subcommand that is not a flag must name a subcommand: an
 ///   unknown one is refused here, named and escaped (clap names no non-UTF-8 one).
 fn check_raw(cmd: &ClapCommand, args: &[OsString]) -> Result<(), UsageError> {
@@ -274,6 +276,9 @@ fn check_raw(cmd: &ClapCommand, args: &[OsString]) -> Result<(), UsageError> {
                 return Err(usage("unexpected argument --".to_owned()));
             }
             break;
+        }
+        if top && arg == "-" {
+            return Err(usage("unexpected argument -".to_owned()));
         }
         if top && !arg.as_encoded_bytes().starts_with(b"-") {
             cmd = cmd
@@ -374,7 +379,9 @@ pub(crate) fn parse(args: Vec<OsString>) -> Result<Command, UsageError> {
             dir.map(Command::ContainerContext)
                 .ok_or_else(|| usage("missing container-context DIR".to_owned()))
         }
-        // Defensive: the raw check refuses every unknown subcommand.
+        // Not reached: the raw check refuses every unknown subcommand, a `--` and a bare `-`
+        // before the subcommand, the inputs clap would take as an external one. Kept as an
+        // error so a gap in the raw check is a usage error, never a silent success.
         Some((name, _)) => Err(usage(format!("unknown subcommand {}", display_safe(name)))),
     }
 }
@@ -1174,6 +1181,41 @@ mod tests {
         assert_eq!(
             parse(args(&["-h", "build", "--store", "s"])).unwrap(),
             Command::Help
+        );
+    }
+
+    /// m1 (r3): a top-level help before `container-context` is answered as help, never by
+    /// writing the build context into DIR.
+    #[test]
+    fn top_level_help_before_container_context_is_help() {
+        assert_eq!(
+            parse(args(&["-h", "container-context", "d"])).unwrap(),
+            Command::Help
+        );
+        assert_eq!(
+            parse(args(&["--help", "container-context"])).unwrap(),
+            Command::Help
+        );
+    }
+
+    /// m2 (r3): a bare `-` before the subcommand is refused by the raw check, before clap
+    /// could take it as an unknown subcommand and drop everything after it.
+    #[test]
+    fn a_top_level_bare_dash_is_refused() {
+        assert_eq!(err(args(&["-"])), "unexpected argument -");
+        assert_eq!(err(args(&["-h", "-"])), "unexpected argument -");
+        assert_eq!(
+            err(args(&[
+                "-",
+                "build",
+                "--query",
+                "q",
+                "--transcript",
+                "t",
+                "--golden",
+                "g"
+            ])),
+            "unexpected argument -"
         );
     }
 
