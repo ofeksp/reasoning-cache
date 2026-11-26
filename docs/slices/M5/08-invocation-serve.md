@@ -433,7 +433,10 @@ handoff; D67 (e) is written by 08f1 and completed by 08f2.
   the charge, and the per-serve cap's accounting stays at least as conservative as today, with a
   test of each). The serve result gains what the record needs and the reviewers of #217 found
   missing: an error result keeps IS1's numbers when IS1 ran, the per-key scores are kept to the
-  log, and a hit carries per-role cost, the model ids and the check results. `Fallback::detail`
+  log, and a hit carries per-role cost, the model ids and the check results. The per-key scores are written
+  rounded to 4 decimal places (lead, 08f1 review, rust m1: 4,096 full-precision `f32` scores
+  serialise to about 79 KB, over F3's 64 KiB record, while rounded they fit with room for the
+  rest of the record, so F1's "every score up to 4,096 keys" holds). `Fallback::detail`
   (a `cache-fault` cause, D67 d) can carry question values through the guest, so it is raw text
   (logged only with the setting); the non-raw record names the fault's class. 08f2 also gives
   08g a public way to build the record of an error outside `serve()` (outcome `error`, its
@@ -545,7 +548,9 @@ handoff; D67 (e) is written by 08f1 and completed by 08f2.
   variant, and a fallback for an unrelated question and both near-miss kinds.
 - [ ] **G5** (from the 08f split) `arc build` and `arc serve` call 08f1's store-path function on
   the resolved store path after the inputs are read and before the embedder, the client or any
-  write (D53 d's order), and refuse as a usage-level setup error (exit 1, nothing sent or
+  write (D53 d's order), after the serve log's directory exists (so the function compares the
+  real directory by identity, not only its missing name; 08f1 review, security m1: APFS folds
+  more than ASCII case), and refuse as a usage-level setup error (exit 1, nothing sent or
   written, and no log record: the log destination is the refused store, so the refusal goes to
   stderr only; Codex spec review M1); `arc serve` prints a log failure on stderr, escaped, and keeps its exit code (F4); an
   error after the question was read but before or at `open` (a store key that cannot be read, a
