@@ -218,8 +218,10 @@ needs the contract types of 08b and an `arc-build/src` export, so it waits too.
 - [ ] **D2** IS1 scores **every** key (no threshold filter), groups keys by entry (an entry's score
   is the better of its two keys), and decides: no entries → `no-entry`; best score below
   `min_score` (D49's `meets_threshold`) → `below-threshold`; another entry exists and the lead
-  over the best other entry is below `min_margin`, or equal to it at 0 → `ambiguous-match` (a tie
-  between distinct entries always misses); else a match. With one entry the margin is not
+  over the best other entry is ≤ 0 (a tie between distinct entries always misses) or does not
+  meet `min_margin` by D49's `meets_threshold` (the same tolerance as `min_score`) →
+  `ambiguous-match`; else a match (wording corrected to D67 c after the 08f spec review, Codex
+  M7; the code already did this). With one entry the margin is not
   applicable and is reported as such. Two keys of one entry never compete.
 - [ ] **D3** T's values pass B4's contract check (integer = a JSON number with no fractional
   part within ±2^53; number, money, percent = a finite number; text = a non-blank string ≤ 256
@@ -248,6 +250,11 @@ needs the contract types of 08b and an `arc-build/src` export, so it waits too.
   cannot move part of the question, or a list boundary, into a text value). Lookalike letters
   (`twо` with a Cyrillic о) are a recorded residual: T's equivalence call is the guard. Work
   is linear in the question: text leaves are matched in one pass over it.
+  **Literal tokens (wording corrected to D67 c after the 08f spec review, Codex M6; the code
+  already did this):** a numeric token or number word that the rule above calls unexplained
+  (`hundred`, the digits of `2nd`) is partnered by an identical literal token of the template,
+  occurrence by occurrence; only an **unpaired** occurrence is `unexplained-number`, so an
+  added quantity is still caught by the multiset count.
 - [ ] **D5** Render: the template with each slot replaced by its value (numbers in shortest JSON
   form, text raw, booleans `true`/`false`; a list, table or record as its compact JSON, so
   element and row boundaries stay visible to the equivalence call), stopped before it passes
