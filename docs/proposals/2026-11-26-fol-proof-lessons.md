@@ -1,6 +1,6 @@
 # Proposal: Lessons from FOL-Proof for B's feedback, J's weight and verdicts
 
-**Status:** proposed
+**Status:** needs-user (owner-questions Q8): parked until after M6, per the user 2026-11-26
 **Date:** 2026-11-26 **From:** discussion session "FOL-Proof paper review"
 **Area:** `arc-build` (Phase 5 loop D39/D41, judge D38, root validation D44), `docs/ARCHITECTURE.md`
 **Starts from:** discussion of Clark & Katz, *FOL-Proof: Verifying LLM Text-to-Logic
