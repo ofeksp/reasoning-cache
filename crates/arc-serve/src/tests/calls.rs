@@ -2,10 +2,16 @@
 //! (test 2's request bytes, test 9's classification), T's equivalence call (test 5's verdicts,
 //! E4's limits), S (E5, test 11) and the per-serve cap (E6, test 10's cap and share cases).
 
+#![allow(
+    clippy::needless_pass_by_value,
+    clippy::type_complexity,
+    reason = "test tables"
+)]
+
 use std::sync::Arc;
 use std::time::Duration;
 
-use arc_build::{Builder, BuildBudget, BuilderConfig, Kind, Shape};
+use arc_build::{BuildBudget, Builder, BuilderConfig, Kind, Shape};
 use arc_llm::transport::TransportError;
 use arc_llm::wire::{InputBlock, MessageRole, MessagesRequest};
 use arc_llm::{
@@ -35,12 +41,20 @@ fn reply_blocks(model: &str, content: Value, stop: &str) -> String {
 
 /// T's reply with one text block.
 fn t_reply(text: &str, stop: &str) -> String {
-    reply_blocks("claude-haiku-5-5", json!([{"type": "text", "text": text}]), stop)
+    reply_blocks(
+        "claude-haiku-5-5",
+        json!([{"type": "text", "text": text}]),
+        stop,
+    )
 }
 
 /// S's reply with one text block.
 fn s_reply(text: &str, stop: &str) -> String {
-    reply_blocks("claude-opus-5-5", json!([{"type": "text", "text": text}]), stop)
+    reply_blocks(
+        "claude-opus-5-5",
+        json!([{"type": "text", "text": text}]),
+        stop,
+    )
 }
 
 fn free_client(fake: &Arc<FakeTransport>) -> Arc<LlmClient> {
@@ -58,7 +72,11 @@ fn paid_client(fake: &Arc<FakeTransport>, dir: &tempfile::TempDir, run_cap: u64)
         lock_timeout: Duration::from_secs(5),
     };
     let guard = BudgetGuard::for_tests(config).unwrap();
-    Arc::new(LlmClient::fake_paid(RoleConfigs::defaults(), Arc::clone(fake), guard))
+    Arc::new(LlmClient::fake_paid(
+        RoleConfigs::defaults(),
+        Arc::clone(fake),
+        guard,
+    ))
 }
 
 fn apples() -> Arc<arc_build::EntryRecord> {
@@ -79,7 +97,10 @@ fn roomy() -> MaxServeCost {
 /// S's worst case for `question` under `client`'s S config, at the guard's prices.
 fn worst(client: &LlmClient, question: &str) -> MicroUsd {
     let call = SourceCall::new(client, question).unwrap();
-    PriceTable::bundled().unwrap().max_cost(call.request()).unwrap()
+    PriceTable::bundled()
+        .unwrap()
+        .max_cost(call.request())
+        .unwrap()
 }
 
 fn budget_for(client: &Arc<LlmClient>, cap: MaxServeCost, question: &str) -> ServeBudget {
@@ -96,10 +117,16 @@ fn t_request_text(req: &MessagesRequest) -> String {
 #[test]
 fn max_serve_cost_defaults_to_fifty_cents_and_must_be_positive_and_finite() {
     assert_eq!(MaxServeCost::default().get(), MicroUsd(500_000));
-    assert_eq!(MaxServeCost::from_usd(0.25).unwrap().get(), MicroUsd(250_000));
+    assert_eq!(
+        MaxServeCost::from_usd(0.25).unwrap().get(),
+        MicroUsd(250_000)
+    );
     for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e-9] {
         assert!(
-            matches!(MaxServeCost::from_usd(bad), Err(ServeError::InvalidCap { .. })),
+            matches!(
+                MaxServeCost::from_usd(bad),
+                Err(ServeError::InvalidCap { .. })
+            ),
             "{bad}"
         );
     }
@@ -178,18 +205,40 @@ async fn a_cache_share_below_t_worst_case_is_cache_cap_with_no_call() {
 async fn t_and_the_equivalence_call_share_the_cache_path_budget() {
     let fake = Arc::new(FakeTransport::new());
     let client = free_client(&fake);
-    // Room for exactly one T call at its worst case: the extraction's reservation.
-    let probe = budget_for(&client, roomy(), QUESTION);
+    // The share is exactly the extraction's reservation.
+    let probe = budget_for(&client, roomy(), REWORDED);
     fake.push_raw(t_reply(r#"{"values": [7, 4]}"#, "end_turn"));
-    extract(&probe, &apples(), QUESTION).await.unwrap().unwrap();
+    extract(&probe, &apples(), REWORDED).await.unwrap().unwrap();
     let one_call = PriceTable::bundled()
         .unwrap()
         .max_cost(&fake.last_request().unwrap())
         .unwrap();
     let cap = MaxServeCost::new(worst(&client, REWORDED).saturating_add(one_call)).unwrap();
+    // Alone, the equivalence call fits in that share.
+    let alone = budget_for(&client, cap, REWORDED);
+    fake.push_raw(t_reply(
+        r#"{"same_question": true, "differences": []}"#,
+        "end_turn",
+    ));
+    equivalence(&alone, &reworded(), REWORDED)
+        .await
+        .unwrap()
+        .unwrap();
+    // After an extraction that used T's whole output allowance, it does not.
     let budget = budget_for(&client, cap, REWORDED);
-    fake.push_raw(t_reply(r#"{"values": [7, 4]}"#, "end_turn"));
-    let values = extract(&budget, &apples(), REWORDED).await.unwrap().unwrap();
+    let max_tokens = RoleConfigs::defaults().get(Role::Target).max_tokens;
+    fake.push_raw(
+        json!({
+            "id": "msg_test", "type": "message", "role": "assistant", "model": "claude-haiku-5-5",
+            "content": [{"type": "text", "text": r#"{"values": [7, 4]}"#}], "stop_reason": "end_turn",
+            "usage": {"input_tokens": 100, "output_tokens": max_tokens},
+        })
+        .to_string(),
+    );
+    let values = extract(&budget, &apples(), REWORDED)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(budget.cache_spent() > MicroUsd::ZERO);
     let checked = check(&apples(), REWORDED, values, CAP).unwrap();
     assert!(!checked.fast_accept());
@@ -208,7 +257,9 @@ async fn a_guard_refusal_of_s_is_a_budget_error() {
     let source = SourceCall::new(&client, QUESTION).unwrap();
     fake.push_raw(s_reply("4 + 7 = 11. The answer is 11.", "end_turn"));
     match source.send(&client).await {
-        Err(ServeError::Budget { call: Call::Source, .. }) => {}
+        Err(ServeError::Budget {
+            call: Call::Source, ..
+        }) => {}
         other => panic!("expected a budget error, got {other:?}"),
     }
     assert_eq!(fake.calls(), 0);
@@ -222,7 +273,10 @@ async fn a_guard_refusal_of_t_is_a_budget_error_not_a_fallback() {
     let budget = budget_for(&client, roomy(), QUESTION);
     fake.push_raw(t_reply(r#"{"values": [7, 4]}"#, "end_turn"));
     match extract(&budget, &apples(), QUESTION).await {
-        Err(ServeError::Budget { call: Call::Extraction, .. }) => {}
+        Err(ServeError::Budget {
+            call: Call::Extraction,
+            ..
+        }) => {}
         other => panic!("expected a budget error, got {other:?}"),
     }
     assert_eq!(fake.calls(), 0);
@@ -282,9 +336,15 @@ async fn recorded_t_failures_fall_back_as_extraction_error() {
         ("truncated", t_reply(r#"{"values": [7"#, "max_tokens")),
         ("refused", refusal),
         ("not json", t_reply("seven and four", "end_turn")),
-        ("schema", t_reply(r#"{"values": [7, 4], "extra": 1}"#, "end_turn")),
+        (
+            "schema",
+            t_reply(r#"{"values": [7, 4], "extra": 1}"#, "end_turn"),
+        ),
         ("two text blocks", two_texts),
-        ("stop sequence", t_reply(r#"{"values": [7, 4]}"#, "stop_sequence")),
+        (
+            "stop sequence",
+            t_reply(r#"{"values": [7, 4]}"#, "stop_sequence"),
+        ),
     ] {
         let fake = Arc::new(FakeTransport::new());
         let client = free_client(&fake);
@@ -301,9 +361,15 @@ async fn a_t_transport_error_is_an_error_not_a_fallback() {
     let fake = Arc::new(FakeTransport::new());
     let client = free_client(&fake);
     let budget = budget_for(&client, roomy(), QUESTION);
-    fake.push_api_error(400, r#"{"type":"error","error":{"type":"invalid_request_error","message":"no"}}"#);
+    fake.push_api_error(
+        400,
+        r#"{"type":"error","error":{"type":"invalid_request_error","message":"no"}}"#,
+    );
     match extract(&budget, &apples(), QUESTION).await {
-        Err(ServeError::Model { call: Call::Extraction, .. }) => {}
+        Err(ServeError::Model {
+            call: Call::Extraction,
+            ..
+        }) => {}
         other => panic!("expected a model error, got {other:?}"),
     }
 }
@@ -314,7 +380,10 @@ async fn a_t_replay_miss_is_an_error_not_a_fallback() {
     let client = Arc::new(LlmClient::replay(RoleConfigs::defaults(), dir.path()));
     let budget = budget_for(&client, roomy(), QUESTION);
     match extract(&budget, &apples(), QUESTION).await {
-        Err(ServeError::Model { call: Call::Extraction, .. }) => {}
+        Err(ServeError::Model {
+            call: Call::Extraction,
+            ..
+        }) => {}
         other => panic!("expected a model error, got {other:?}"),
     }
 }
@@ -342,19 +411,33 @@ fn accepted(v: Result<crate::Equivalence, Reason>) -> Result<(), Reason> {
     let checked = reworded();
     let answered = checked.answer(&json!({"answer": 11}).as_object().unwrap().clone());
     let verdict = v?;
-    answered.unwrap().accept(Some(verdict)).map(drop).map_err(|f| f.reason)
+    answered
+        .unwrap()
+        .accept(Some(verdict))
+        .map(drop)
+        .map_err(|f| f.reason)
 }
 
 #[tokio::test]
 async fn only_same_with_no_differences_serves() {
-    let (v, fake) = verdict(t_reply(r#"{"same_question": true, "differences": []}"#, "end_turn")).await;
+    let (v, fake) = verdict(t_reply(
+        r#"{"same_question": true, "differences": []}"#,
+        "end_turn",
+    ))
+    .await;
     assert_eq!(accepted(v), Ok(()));
     // The request: T's role, the data section with each value beside its description.
     let req = fake.last_request().unwrap();
     assert_eq!(req.model, "claude-haiku-5-5");
     let text = t_request_text(&req);
     assert!(text.contains("untrusted-data"), "{text}");
-    for part in ["\\\"question\\\"", "\\\"template\\\"", "\\\"values\\\"", "\\\"rendered\\\"", "\\\"description\\\":\\\"p1\\\""] {
+    for part in [
+        "\\\"question\\\"",
+        "\\\"template\\\"",
+        "\\\"values\\\"",
+        "\\\"rendered\\\"",
+        "\\\"description\\\":\\\"p1\\\"",
+    ] {
         assert!(text.contains(part), "{part} in {text}");
     }
     assert!(req.output_config.is_some(), "a structured call");
@@ -366,21 +449,94 @@ async fn only_same_with_no_differences_serves() {
 async fn equivalence_verdicts_map_to_reasons() {
     let long = "x".repeat(257);
     let nine: Vec<String> = (0..9).map(|i| format!("d{i}")).collect();
-    let big = "y".repeat(250);
+    let big = "y".repeat(256);
     let many_big: Vec<&str> = std::iter::repeat_n(big.as_str(), 8).collect();
-    let refusal = reply_blocks("claude-haiku-5-5", json!([{"type": "text", "text": ""}]), "refusal");
+    let refusal = reply_blocks(
+        "claude-haiku-5-5",
+        json!([{"type": "text", "text": ""}]),
+        "refusal",
+    );
     let cases: Vec<(&str, String, Reason)> = vec![
-        ("different", t_reply(r#"{"same_question": false, "differences": ["asks for more"]}"#, "end_turn"), Reason::NotEquivalent),
-        ("different, no reasons", t_reply(r#"{"same_question": false, "differences": []}"#, "end_turn"), Reason::NotEquivalent),
-        ("same with differences", t_reply(r#"{"same_question": true, "differences": ["minor"]}"#, "end_turn"), Reason::EquivalenceUncertain),
-        ("nine differences", t_reply(&json!({"same_question": false, "differences": nine}).to_string(), "end_turn"), Reason::EquivalenceUncertain),
-        ("a long difference", t_reply(&json!({"same_question": false, "differences": [long]}).to_string(), "end_turn"), Reason::EquivalenceUncertain),
-        ("reply over 4 KiB", t_reply(&json!({"same_question": true, "differences": many_big}).to_string().replace(",", ",                          "), "end_turn"), Reason::EquivalenceUncertain),
-        ("truncated", t_reply(r#"{"same_question": tr"#, "max_tokens"), Reason::EquivalenceUncertain),
+        (
+            "different",
+            t_reply(
+                r#"{"same_question": false, "differences": ["asks for more"]}"#,
+                "end_turn",
+            ),
+            Reason::NotEquivalent,
+        ),
+        (
+            "different, no reasons",
+            t_reply(r#"{"same_question": false, "differences": []}"#, "end_turn"),
+            Reason::NotEquivalent,
+        ),
+        (
+            "eight differences at the limits",
+            t_reply(
+                &json!({"same_question": false, "differences": many_big}).to_string(),
+                "end_turn",
+            ),
+            Reason::NotEquivalent,
+        ),
+        (
+            "same with differences",
+            t_reply(
+                r#"{"same_question": true, "differences": ["minor"]}"#,
+                "end_turn",
+            ),
+            Reason::EquivalenceUncertain,
+        ),
+        (
+            "nine differences",
+            t_reply(
+                &json!({"same_question": false, "differences": nine}).to_string(),
+                "end_turn",
+            ),
+            Reason::EquivalenceUncertain,
+        ),
+        (
+            "a long difference",
+            t_reply(
+                &json!({"same_question": false, "differences": [long]}).to_string(),
+                "end_turn",
+            ),
+            Reason::EquivalenceUncertain,
+        ),
+        (
+            "reply over 4 KiB",
+            t_reply(
+                &format!(
+                    r#"{{"same_question": true,{} "differences": []}}"#,
+                    " ".repeat(4096)
+                ),
+                "end_turn",
+            ),
+            Reason::EquivalenceUncertain,
+        ),
+        (
+            "truncated",
+            t_reply(r#"{"same_question": tr"#, "max_tokens"),
+            Reason::EquivalenceUncertain,
+        ),
         ("refused", refusal, Reason::EquivalenceUncertain),
-        ("not json", t_reply("yes, the same", "end_turn"), Reason::EquivalenceUncertain),
-        ("missing field", t_reply(r#"{"same_question": true}"#, "end_turn"), Reason::EquivalenceUncertain),
-        ("wrong type", t_reply(r#"{"same_question": "true", "differences": []}"#, "end_turn"), Reason::EquivalenceUncertain),
+        (
+            "not json",
+            t_reply("yes, the same", "end_turn"),
+            Reason::EquivalenceUncertain,
+        ),
+        (
+            "missing field",
+            t_reply(r#"{"same_question": true}"#, "end_turn"),
+            Reason::EquivalenceUncertain,
+        ),
+        (
+            "wrong type",
+            t_reply(
+                r#"{"same_question": "true", "differences": []}"#,
+                "end_turn",
+            ),
+            Reason::EquivalenceUncertain,
+        ),
     ];
     for (what, reply, reason) in cases {
         let (v, fake) = verdict(reply).await;
@@ -394,9 +550,15 @@ async fn an_equivalence_transport_error_is_an_error_not_a_fallback() {
     let fake = Arc::new(FakeTransport::new());
     let client = free_client(&fake);
     let budget = budget_for(&client, roomy(), REWORDED);
-    fake.push_error(TransportError::Network { message: "down".to_owned(), sent: true });
+    fake.push_error(TransportError::Network {
+        message: "down".to_owned(),
+        sent: true,
+    });
     match equivalence(&budget, &reworded(), REWORDED).await {
-        Err(ServeError::Model { call: Call::Equivalence, .. }) => {}
+        Err(ServeError::Model {
+            call: Call::Equivalence,
+            ..
+        }) => {}
         other => panic!("expected a model error, got {other:?}"),
     }
 }
@@ -407,7 +569,10 @@ async fn ask_s(reply: String) -> (Result<crate::SourceAnswer, ServeError>, Arc<F
     let fake = Arc::new(FakeTransport::new());
     let client = free_client(&fake);
     fake.push_raw(reply);
-    let r = SourceCall::new(&client, QUESTION).unwrap().send(&client).await;
+    let r = SourceCall::new(&client, QUESTION)
+        .unwrap()
+        .send(&client)
+        .await;
     (r, fake)
 }
 
@@ -428,7 +593,10 @@ async fn s_answers_with_its_visible_text_and_last_answer_line() {
     // The request: S's config, the production system prompt, the question as the user turn.
     let req = fake.last_request().unwrap();
     assert_eq!(req.model, "claude-opus-5-5");
-    assert!(req.output_config.is_none_or(|c| c.format.is_none()), "no schema");
+    assert!(
+        req.output_config.is_none_or(|c| c.format.is_none()),
+        "no schema"
+    );
     let system = serde_json::to_string(&req.system).unwrap();
     assert!(system.contains("The answer is"), "{system}");
     assert_eq!(req.messages.len(), 1);
@@ -445,7 +613,10 @@ fn the_answer_line_rules() {
     assert_eq!(answer_line("The answer is 36."), Some("36"));
     assert_eq!(answer_line("The answer is 36"), Some("36"));
     assert_eq!(answer_line("x\nThe answer is $2.50.\n\n"), Some("$2.50"));
-    assert_eq!(answer_line("The answer is 1.\nno answer line after"), Some("1"));
+    assert_eq!(
+        answer_line("The answer is 1.\nno answer line after"),
+        Some("1")
+    );
     assert_eq!(answer_line("I think the answer is 4."), None);
     assert_eq!(answer_line("The answer is ."), None);
     assert_eq!(answer_line("no line"), None);
@@ -467,7 +638,11 @@ async fn an_s_answer_without_an_answer_line_is_still_served() {
 
 #[tokio::test]
 async fn s_failures_are_errors() {
-    let refusal = reply_blocks("claude-opus-5-5", json!([{"type": "text", "text": "no"}]), "refusal");
+    let refusal = reply_blocks(
+        "claude-opus-5-5",
+        json!([{"type": "text", "text": "no"}]),
+        "refusal",
+    );
     let big = "z".repeat(64 * 1024 + 1);
     let thinking_only = reply_blocks(
         "claude-opus-5-5",
@@ -475,12 +650,24 @@ async fn s_failures_are_errors() {
         "end_turn",
     );
     let cases: Vec<(&str, String, fn(&SourceProblem) -> bool)> = vec![
-        ("truncated", s_reply("7 + 4 =", "max_tokens"), |p| matches!(p, SourceProblem::Truncated)),
+        ("truncated", s_reply("7 + 4 =", "max_tokens"), |p| {
+            matches!(p, SourceProblem::Truncated)
+        }),
         ("refused", refusal, |p| matches!(p, SourceProblem::Refused)),
-        ("empty", s_reply(" \n ", "end_turn"), |p| matches!(p, SourceProblem::Empty)),
-        ("thinking only", thinking_only, |p| matches!(p, SourceProblem::Empty)),
-        ("oversized", s_reply(&big, "end_turn"), |p| matches!(p, SourceProblem::TooLarge { .. })),
-        ("stop sequence", s_reply("The answer is 11.", "stop_sequence"), |p| matches!(p, SourceProblem::NotEndTurn { .. })),
+        ("empty", s_reply(" \n ", "end_turn"), |p| {
+            matches!(p, SourceProblem::Empty)
+        }),
+        ("thinking only", thinking_only, |p| {
+            matches!(p, SourceProblem::Empty)
+        }),
+        ("oversized", s_reply(&big, "end_turn"), |p| {
+            matches!(p, SourceProblem::TooLarge { .. })
+        }),
+        (
+            "stop sequence",
+            s_reply("The answer is 11.", "stop_sequence"),
+            |p| matches!(p, SourceProblem::NotEndTurn { .. }),
+        ),
     ];
     for (what, reply, want) in cases {
         match ask_s(reply).await.0 {
@@ -491,7 +678,22 @@ async fn s_failures_are_errors() {
     // A transport error is a model error of S.
     let fake = Arc::new(FakeTransport::new());
     let client = free_client(&fake);
-    fake.push_error(TransportError::Network { message: "down".to_owned(), sent: true });
-    let r = SourceCall::new(&client, QUESTION).unwrap().send(&client).await;
-    assert!(matches!(r, Err(ServeError::Model { call: Call::Source, .. })), "{r:?}");
+    fake.push_error(TransportError::Network {
+        message: "down".to_owned(),
+        sent: true,
+    });
+    let r = SourceCall::new(&client, QUESTION)
+        .unwrap()
+        .send(&client)
+        .await;
+    assert!(
+        matches!(
+            r,
+            Err(ServeError::Model {
+                call: Call::Source,
+                ..
+            })
+        ),
+        "{r:?}"
+    );
 }

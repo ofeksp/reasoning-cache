@@ -19,12 +19,18 @@
 //!   values a tested tuple holds (the fast accept) or T judged them the same question. Only that path makes a
 //!   [`ServedAnswer`] (D7).
 //!
-//! No model is called here; `serve()` (D67 d) wires T, the dispatch and S around it.
+//! The model calls and the dispatch around that core (D67 d, part 1) are [`extract`] (IS2 at
+//! round 0), [`dispatch`] (IS3, then E3's output check), [`equivalence`] (E4), [`SourceCall`]
+//! (S, E5) and the per-serve cap [`ServeBudget`] (E6); `serve()` wires them (08e2).
 
 mod account;
 pub mod calibration;
 pub mod check;
+mod error;
+pub(crate) mod model;
+mod money;
 mod render;
+pub(crate) mod run;
 pub mod select;
 
 #[cfg(test)]
@@ -37,6 +43,10 @@ pub use check::{
     Accounting, Answered, Checked, Coverage, Equivalence, Fallback, MAX_ANSWER_BYTES, ServedAnswer,
     ValueCheck, check,
 };
+pub use error::{BoxError, Call, ServeError, SourceProblem};
+pub use model::{MAX_SOURCE_TEXT, SourceAnswer, SourceCall, answer_line, equivalence, extract};
+pub use money::{MaxServeCost, ServeBudget};
+pub use run::{Dispatched, dispatch};
 pub use select::{Score, Scores, Selection, score_keys};
 
 use std::fmt;

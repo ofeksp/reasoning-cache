@@ -68,7 +68,12 @@ fn loaded(
     let library = FunctionLibrary::for_tests(
         Arc::clone(&embedder),
         &host,
-        vec![(root.to_owned(), Arc::clone(&module), strings(inputs), strings(outputs))],
+        vec![(
+            root.to_owned(),
+            Arc::clone(&module),
+            strings(inputs),
+            strings(outputs),
+        )],
     )
     .unwrap();
     let env = HostEnv::new(
@@ -151,14 +156,26 @@ async fn serve_part(
 
 #[tokio::test]
 async fn a_loaded_entry_runs_its_signed_root_and_serves_the_checked_answer() {
-    let r = serve_part("double", &["the doubled number"], "the doubled number", whole(), None);
+    let r = serve_part(
+        "double",
+        &["the doubled number"],
+        "the doubled number",
+        whole(),
+        None,
+    );
     assert_eq!(r.await, Ok(json!(42)));
 }
 
 #[tokio::test]
 async fn an_answer_outside_the_answer_contract_is_answer_kind() {
     let small = contract(Kind::Integer, Shape::Scalar, Some(0), Some(10));
-    let r = serve_part("double", &["the doubled number"], "the doubled number", small, None);
+    let r = serve_part(
+        "double",
+        &["the doubled number"],
+        "the doubled number",
+        small,
+        None,
+    );
     assert_eq!(r.await, Err(Reason::AnswerKind));
 }
 
@@ -166,7 +183,13 @@ async fn an_answer_outside_the_answer_contract_is_answer_kind() {
 async fn an_unplanned_answer_output_is_answer_missing() {
     // The run passes Phase 5's checks (it stores every planned output), but the entry's
     // answer output is not among them.
-    let r = serve_part("double", &["the doubled number"], "the tripled number", whole(), None);
+    let r = serve_part(
+        "double",
+        &["the doubled number"],
+        "the tripled number",
+        whole(),
+        None,
+    );
     assert_eq!(r.await, Err(Reason::AnswerMissing));
 }
 
@@ -179,7 +202,13 @@ async fn a_guest_error_is_run_failed() {
 #[tokio::test]
 async fn a_failed_phase_5_check_is_run_failed() {
     // `echo` narrates and succeeds, but stores none of its planned outputs.
-    let r = serve_part("echo", &["the doubled number"], "the doubled number", whole(), None);
+    let r = serve_part(
+        "echo",
+        &["the doubled number"],
+        "the doubled number",
+        whole(),
+        None,
+    );
     assert_eq!(r.await, Err(Reason::RunFailed));
 }
 
@@ -192,7 +221,13 @@ async fn a_trap_is_cache_fault() {
 #[tokio::test]
 async fn a_library_root_other_than_the_signed_component_is_cache_fault() {
     // The guest would fail (`run-failed`) if it ran: the digest check comes first.
-    let r = serve_part("guest-err", &["x"], "x", whole(), Some(ComponentDigest([7; 32])));
+    let r = serve_part(
+        "guest-err",
+        &["x"],
+        "x",
+        whole(),
+        Some(ComponentDigest([7; 32])),
+    );
     assert_eq!(r.await, Err(Reason::CacheFault));
 }
 
@@ -206,7 +241,13 @@ async fn primitives_exhausting_the_cache_share_are_cache_cap_and_s_is_still_paid
         .unwrap()
         .with_meter(Arc::clone(&meter) as Arc<dyn arc_host::CallMeter>);
     let root = "run a script of primitive calls";
-    let cache = loaded("use-primitives", root, &["the script"], &["result 0"], Arc::new(llm));
+    let cache = loaded(
+        "use-primitives",
+        root,
+        &["the script"],
+        &["result 0"],
+        Arc::new(llm),
+    );
     let question = "Run the script.";
     let source = SourceCall::new(&client, question).unwrap();
     // One micro-dollar left for the cache path: no `lm` call fits.
@@ -217,7 +258,13 @@ async fn primitives_exhausting_the_cache_share_are_cache_cap_and_s_is_still_paid
     let cap = MaxServeCost::new(MicroUsd(worst.0 + 1)).unwrap();
     let budget = ServeBudget::new(cap, &source, &client, &BuilderConfig::default()).unwrap();
     let scope = budget.meter(&meter).unwrap();
-    let entry = record(root, cache.module.digest(), "the script", "result 0", whole());
+    let entry = record(
+        root,
+        cache.module.digest(),
+        "the script",
+        "result 0",
+        whole(),
+    );
     let script = json!([{"lm": "say hi"}]);
     let run = entry
         .dispatch(&cache.library, &cache.env, scope.as_ref(), &[script])
@@ -252,8 +299,20 @@ async fn without_a_serve_in_progress_the_session_meter_refuses_every_primitive()
         .unwrap()
         .with_meter(Arc::clone(&meter) as Arc<dyn arc_host::CallMeter>);
     let root = "run a script of primitive calls";
-    let cache = loaded("use-primitives", root, &["the script"], &["result 0"], Arc::new(llm));
-    let entry = record(root, cache.module.digest(), "the script", "result 0", whole());
+    let cache = loaded(
+        "use-primitives",
+        root,
+        &["the script"],
+        &["result 0"],
+        Arc::new(llm),
+    );
+    let entry = record(
+        root,
+        cache.module.digest(),
+        "the script",
+        "result 0",
+        whole(),
+    );
     let script = json!([{"lm": "say hi"}]);
     let run = entry
         .dispatch(&cache.library, &cache.env, None, &[script])

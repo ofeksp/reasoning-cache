@@ -13,6 +13,8 @@ repository.workspace = true
 arc-build.workspace = true
 # `meets_threshold` (D49), `Outputs`, the registry's error type.
 arc-core.workspace = true
+# T's extraction and equivalence calls and S (D67 d): the client, the guard's price table.
+arc-llm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -24,6 +26,12 @@ aho-corasick.workspace = true
 arc-build = { workspace = true, features = ["test-support"] }
 # A test embedder that maps exact texts to chosen unit vectors (exact IS1 scores).
 arc-embed.workspace = true
+# Guest fixtures for the dispatch tests; `LlmPrimitives` for the primitive-cap case.
+arc-host = { workspace = true, features = ["llm"] }
+# The paid fake client (`BudgetGuard::for_tests`) for the guard-refusal tests.
+arc-llm = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true

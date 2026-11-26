@@ -1,0 +1,116 @@
+//! Serve errors (D67 d): what ends a serve with no answer at all, as opposed to a
+//! [`crate::Reason`], which sends the question to S. A transport or API error, a replay miss or
+//! a guard refusal of T or S is never a fallback (E2: "not fallbacks").
+
+use std::fmt;
+
+use arc_build::{BuildBudgetError, ConfigError, MeterBusy};
+use arc_llm::{MicroUsd, PricingError};
+
+/// Any error a model call returned, boxed.
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Whose call failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Call {
+    /// T's extraction (IS2).
+    Extraction,
+    /// T's equivalence call (E4).
+    Equivalence,
+    /// S, the fallback (E5).
+    Source,
+}
+
+impl fmt::Display for Call {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Extraction => "T's extraction",
+            Self::Equivalence => "T's equivalence call",
+            Self::Source => "S",
+        })
+    }
+}
+
+/// Why S's reply is not served (E5, Validation rules for model output): an error, nothing
+/// served.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SourceProblem {
+    /// The reply stopped at `max_tokens`.
+    #[error("the reply was truncated at max_tokens")]
+    Truncated,
+    /// The model refused.
+    #[error("the model refused")]
+    Refused,
+    /// The reply stopped for another reason than the end of its turn.
+    #[error("the reply stopped with {stop}, not end_turn")]
+    NotEndTurn {
+        /// The stop reason.
+        stop: String,
+    },
+    /// No visible text.
+    #[error("the reply has no visible text")]
+    Empty,
+    /// The visible text is over the cap.
+    #[error("the reply's text is {len} bytes, over the cap of {cap}")]
+    TooLarge {
+        /// Its length in bytes.
+        len: usize,
+        /// The cap.
+        cap: usize,
+    },
+}
+
+/// A serve that ended with no answer (exit 1 in the CLI).
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ServeError {
+    /// `max_serve_cost` is not a positive, finite amount of at least one micro-dollar (E6).
+    #[error("max_serve_cost: {reason}")]
+    InvalidCap {
+        /// What is wrong.
+        reason: &'static str,
+    },
+    /// S's worst case for this question is over the per-serve cap: refused before any call
+    /// (E6).
+    #[error("S may cost up to {worst} for this question, over the per-serve cap of {cap}")]
+    CapTooSmall {
+        /// S's worst case.
+        worst: MicroUsd,
+        /// The cap.
+        cap: MicroUsd,
+    },
+    /// S's worst case cannot be priced (D43 b): refused before any call.
+    #[error("S's worst case cannot be priced: {0}")]
+    Unpriced(#[source] PricingError),
+    /// The cache path's budget could not be set up.
+    #[error("the cache path's budget: {0}")]
+    BudgetSetup(#[from] BuildBudgetError),
+    /// The cache path's builder config is invalid.
+    #[error("the cache path's config: {0}")]
+    Config(#[from] ConfigError),
+    /// The M2 guard refused a call (run cap or month spent): nothing was sent.
+    #[error("{call}: budget: {source}")]
+    Budget {
+        /// Whose call.
+        call: Call,
+        /// The guard's refusal.
+        #[source]
+        source: BoxError,
+    },
+    /// A transport or API error, a replay miss or another client error of a call.
+    #[error("{call}: {source}")]
+    Model {
+        /// Whose call.
+        call: Call,
+        /// The error.
+        #[source]
+        source: BoxError,
+    },
+    /// S answered, but its reply cannot be served.
+    #[error("S: {0}")]
+    Source(SourceProblem),
+    /// Another serve of the session is metering the primitives.
+    #[error(transparent)]
+    MeterBusy(#[from] MeterBusy),
+}

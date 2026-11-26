@@ -192,9 +192,13 @@ dependencies = [
  "arc-build",
  "arc-core",
  "arc-embed",
+ "arc-host",
+ "arc-llm",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

@@ -101,10 +101,6 @@ enum Verdict {
     Uncertain,
 }
 
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "08e builds verdicts from T's reply")
-)]
 impl Equivalence {
     pub(crate) const SAME: Self = Self(Verdict::Same);
     pub(crate) const DIFFERENT: Self = Self(Verdict::Different);
