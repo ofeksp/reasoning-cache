@@ -372,8 +372,9 @@ approval and handoff; D67 (d) is written by 08e1 and completed by 08e2.
 - [ ] **E6** Money: each serve has its own cap, `max_serve_cost` in the serve configuration,
   default $0.50 (manager, 2026-11-25: configurable), positive and finite (`arc serve
   --max-serve-cost USD`; a value above the guard's run cap is refused at open, so it can only
-  be raised within `ARC_BUDGET_USD`; was: a constant, no flag
-  raises it, as D53). Before any call the serve computes S's worst case for this question with
+  be raised within `ARC_BUDGET_USD`; at least one micro-dollar before rounding and at most the
+  guard's monthly ceiling, $200, else an invalid cap (lead, 08e1 review: a larger cap could
+  never be spent in a month); was: a constant, no flag raises it, as D53). Before any call the serve computes S's worst case for this question with
   the guard's price table and keeps it aside; if it exceeds the cap the serve is refused before
   any call (`CapTooSmall`). T's calls, the equivalence call and the dispatched root's model
   primitives (enabled only when the manifest says the cache was built with them; they run on
