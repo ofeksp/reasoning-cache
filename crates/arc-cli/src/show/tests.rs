@@ -700,20 +700,31 @@ pub fn run() -> Result<(), String> {
 /// Two functions sharing one source (D41 c aliases, one component) are both listed in full,
 /// each with the shared source's sites (round-1 triage #11). The alias is of the root and
 /// comes after the helper, so taking the preceding function's sites (line 9) would show.
+/// The alias has its own input and output descriptions, so printing the root's signature for
+/// it would show too (Codex round-2 minor 1).
 #[test]
 fn a1_functions_sharing_a_source_list_the_same_sites() {
     let s = Store::new();
     let mut m = manifest();
     let mut alias = m["functions"][0].clone();
     alias["description"] = json!("an alias of the root");
+    alias["inputs"] = json!(["apples in the alias morning", "the alias fraction"]);
+    alias["outputs"] = json!(["the alias total"]);
     m["functions"].as_array_mut().unwrap().push(alias);
     s.write(&m);
     let out = s.shown();
     assert!(out.contains("\nfunctions: 3\n"), "{out}");
     let root = function_block(&out, 1);
     let alias = function_block(&out, 3);
-    assert!(alias.starts_with("function 3:\n  description: an alias of the root\n"));
-    let body = |b: &str| b.split_once("  input 1: ").unwrap().1.to_owned();
+    assert!(
+        alias.starts_with(
+            "function 3:\n  description: an alias of the root\n  \
+             input 1: apples in the alias morning\n  input 2: the alias fraction\n  \
+             output 1: the alias total\n  component digest (recorded, not read): "
+        ),
+        "{alias}"
+    );
+    let body = |b: &str| b.split_once("  source: ").unwrap().1.to_owned();
     assert_eq!(body(&alias), body(&root));
     let sites = alias.split_once("  narration sites: ").unwrap().1;
     assert_eq!(
