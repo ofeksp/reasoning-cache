@@ -1039,11 +1039,13 @@ const WITHHELD: &str = "(withheld: it may hold a secret)";
 /// quoting them (a contract violation, run feedback, a critique); any that may hold a secret
 /// is withheld from the error, and the extracted values are dropped if they may hold one.
 fn withhold_secrets(env: &BuildEnv, failure: &mut RootFailure) {
-    // Each text as the JSON string it is, and as it stands with its backslashes left out
-    // (Codex 9, Codex r2 3): raw prose with a backslash is not valid JSON, which a live
-    // client's scan counts as a possible key, while a text that is itself a response body can
-    // hold a key only its scan of the raw text rebuilds (from the body's text blocks).
-    let hit = |t: &str| json_secret(env, t) || may_hold_secret(env, &t.replace('\\', ""));
+    // A text is withheld when either scan form flags it (09a r3, C1): as it stands (a text
+    // that is itself a response body can hold a key only that scan rebuilds, from the body's
+    // text blocks with their escapes decoded), or as the JSON string it is (a key written
+    // with escapes in plain prose). Fail safe: raw prose with a backslash is not valid JSON,
+    // which a live client's scan counts as a possible key, so a benign backslash diagnostic
+    // may be withheld too (Codex 9's case, an accepted residual recorded in D68 b).
+    let hit = |t: &str| may_hold_secret(env, t) || json_secret(env, t);
     let scrub = |texts: &mut dyn Iterator<Item = &mut String>| {
         for text in texts.filter(|t| hit(t)) {
             WITHHELD.clone_into(text);
@@ -1069,8 +1071,11 @@ fn withhold_secrets(env: &BuildEnv, failure: &mut RootFailure) {
 }
 
 /// D68 b, after Phase 5: every library entry's source, description, inputs and outputs, named
-/// by its Phase 4 id (the plan's function with that description). The catch-all after the
-/// per-function scan ([`function_secret`]).
+/// by its Phase 4 id (the plan's function with that description). The backstop after the
+/// per-function scan ([`function_secret`]): every entry Phase 5 registers is already scanned
+/// there as its function returns, so no test reaches a hit here. It stays on purpose, as
+/// defence in depth (09a r3, T-m3): an entry registered without that lookup finding it
+/// (`function_secret` returns `None`) is still scanned before the save.
 fn library_secret(env: &BuildEnv, plan: &Plan, library: &FunctionLibrary) -> Option<String> {
     let mut parts = Vec::new();
     for (description, entry) in library.entries() {

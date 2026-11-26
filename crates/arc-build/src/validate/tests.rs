@@ -1139,6 +1139,10 @@ fn glued_slots_are_refused_by_the_build_rule_only() {
         ("Ann picks 0.{{1}} kg and {{2}} more.", "{{1}}"),
         ("Ann picks 3,{{1}} kg and {{2}} more.", "{{1}}"),
         ("Ann picks {{1}},5 kg and {{2}} more.", "{{1}}"),
+        // Two slots joined by one `.` or `,` (09a r3, T-m1): one numeral once rendered
+        // (`$3.25`), named by the second slot.
+        ("Ann pays ${{1}}.{{2}} in total.", "{{2}}"),
+        ("Ann pays {{1}},{{2}} euros.", "{{2}}"),
     ];
     for (template, slot) in cases {
         let p = build_check(template);
@@ -1168,6 +1172,9 @@ fn slots_next_to_punctuation_or_symbols_are_accepted() {
         "Ann picks {{1}}, 5 more and {{2}}.",
         "Ann picks x. {{1}} and {{2}}.",
         "Ann picks {{1}}.. {{2}}.",
+        // Two slots joined by a hyphen or by `.`/`,` and a space stay two values (09a r3).
+        "Ann picks {{1}}-{{2}} apples.",
+        "Ann picks {{1}}, {{2}} apples.",
     ] {
         assert_eq!(build_check(template), NONE, "{template}");
     }

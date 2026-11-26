@@ -422,12 +422,13 @@ fn every_root_failure_reason_withholds_a_secret_text() {
     }
 }
 
-/// Codex 9: each diagnostic is scanned as the JSON string it is, so a benign violation with a
-/// backslash stays readable under a client whose scan knows a key (raw prose with a backslash
-/// is not valid JSON, which that scan treats as a possible key); one quoting the key is
-/// withheld.
+/// Codex 9, then 09a r3 (C1): a diagnostic is withheld when either scan form flags it (the
+/// text as it stands, or as the JSON string it is). One quoting the key is withheld; a benign
+/// one with a backslash is withheld too, since raw prose with a backslash is not valid JSON,
+/// which a live client's scan treats as a possible key (D68 b: an accepted residual, fail
+/// safe); a plain one stays readable.
 #[test]
-fn a_benign_diagnostic_with_a_backslash_stays_readable() {
+fn a_benign_diagnostic_with_a_backslash_is_withheld_fail_safe() {
     use crate::validate::contract::{Violation, ViolationKind};
     let mut rig = Rig::new(cfg(1));
     let key = test_key("models");
@@ -436,12 +437,17 @@ fn a_benign_diagnostic_with_a_backslash_stays_readable() {
         kind: ViolationKind::Type,
         message,
     };
-    let benign = r#"parameter {{1}}: "a\b" is not an integer"#.to_owned();
+    let backslash = r#"parameter {{1}}: "a\b" is not an integer"#.to_owned();
+    let plain = "parameter {{3}}: 7 is not an integer".to_owned();
     let leaked = format!("parameter {{{{2}}}}: {key} is not an integer");
     let e = withheld(
         &rig.env,
         RootFailReason::ContractBroken {
-            violations: vec![violation(benign.clone()), violation(leaked)],
+            violations: vec![
+                violation(backslash),
+                violation(leaked),
+                violation(plain.clone()),
+            ],
         },
     );
     let BuildError::RootFailed { failure, .. } = &e else {
@@ -450,8 +456,9 @@ fn a_benign_diagnostic_with_a_backslash_stays_readable() {
     let RootFailReason::ContractBroken { violations } = &failure.reason else {
         panic!("{failure:?}")
     };
-    assert_eq!(violations[0].message, benign);
+    assert_eq!(violations[0].message, WITHHELD);
     assert_eq!(violations[1].message, WITHHELD);
+    assert_eq!(violations[2].message, plain);
     clean_of(&e.to_string(), &key);
     clean_of(&format!("{e:?}"), &key);
 }
@@ -520,24 +527,40 @@ async fn the_save_refuses_the_primitives_clients_key() {
     clean_of(&e.to_string(), &key);
 }
 
-/// Codex r2 3: a diagnostic that is itself a response body, holding a key only by rebuilding
-/// its text blocks (each block one half), is withheld: each text is checked as the JSON string
-/// it is and also as it stands (backslashes left out, so prose with one stays readable).
+/// Codex r2 3 and 09a r3 (C1): a diagnostic that is itself a response body, holding a key
+/// only by rebuilding its text blocks (each block one half), is withheld, also when one half
+/// writes a character as a JSON `\uXXXX` escape (only the scan of the text as it stands
+/// rebuilds it), and so is the key with a literal backslash-`n` inserted (security r2 i1). A
+/// benign text with a backslash is withheld as well (the accepted residual, D68 b); a plain
+/// one stays readable.
 #[test]
 fn a_diagnostic_holding_a_key_split_across_text_blocks_is_withheld() {
     let mut rig = Rig::new(cfg(1));
     let key = test_key("blocks");
     rig.env.judge = keyed(&rig.judge, &key);
     let (a, b) = key.split_at(key.len() / 2);
-    let body = format!(
-        r#"{{"id":"msg_1","content":[{{"type":"text","text":"{a}"}},{{"type":"mystery","data":{{"text":"w"}}}},{{"type":"text","text":"{b}"}}],"usage":{{}}}}"#
-    );
-    let benign = r"the root returned \frac{1}{2}".to_owned();
+    let body = |a: &str, b: &str| {
+        format!(
+            r#"{{"id":"msg_1","content":[{{"type":"text","text":"{a}"}},{{"type":"mystery","data":{{"text":"w"}}}},{{"type":"text","text":"{b}"}}],"usage":{{}}}}"#
+        )
+    };
+    let mut chars = b.chars();
+    let first = chars.next().unwrap();
+    let escaped = format!("\\u{:04x}{}", u32::from(first), chars.as_str());
+    let (a1, a2) = a.split_at(2);
+    let inserted = format!(r"{a1}\n{a2}{b}");
+    let plain = "the root returned 1/2".to_owned();
     let e = withheld(
         &rig.env,
         RootFailReason::JudgeFailed {
             member: 0,
-            critiques: vec![body, benign.clone()],
+            critiques: vec![
+                body(a, b),
+                body(a, &escaped),
+                inserted,
+                r"the root returned \frac{1}{2}".to_owned(),
+                plain.clone(),
+            ],
         },
     );
     let BuildError::RootFailed { failure, .. } = &e else {
@@ -546,7 +569,9 @@ fn a_diagnostic_holding_a_key_split_across_text_blocks_is_withheld() {
     let RootFailReason::JudgeFailed { critiques, .. } = &failure.reason else {
         panic!("{failure:?}")
     };
-    assert_eq!(critiques, &[WITHHELD.to_owned(), benign]);
+    let w = WITHHELD.to_owned();
+    assert_eq!(critiques, &[w.clone(), w.clone(), w.clone(), w, plain]);
+    clean_of(&format!("{e:?}"), &key);
 }
 
 /// Codex r2 5: a provenance field holding a key only the separate primitives client knows (the

@@ -170,8 +170,9 @@ fn parameters_with(p: &Parameters, cfg: &BuilderConfig, glued: bool) -> Vec<Stri
 /// (a sentence end followed by more text; the heuristic is D57 f's); and the glued-slot rule
 /// (D68 c): a well-formed slot directly preceded or followed by a word character (Unicode
 /// alphanumeric or `_`) or joined to a digit by one `.` or `,` ([`glued_to_text`]), or
-/// directly following another slot, is a template problem naming the slot, capped with the
-/// others (D57 e). Phase 3, Phases 4 and 5 and root validation apply it.
+/// following another slot directly or through one `.` or `,` ([`joined_slots`]), is a
+/// template problem naming the slot, capped with the others (D57 e). Phase 3, Phases 4 and 5
+/// and root validation apply it.
 pub fn parameters_for(p: &Parameters, input: &str, cfg: &BuilderConfig) -> Vec<String> {
     let mut problems = parameters_with(p, cfg, true);
     if !literal_text_left(&p.template) && several_sentences(input) {
@@ -319,6 +320,13 @@ fn glued_to_text(template: &str, at: usize, end: usize) -> bool {
     word(b1) || word(a1) || joins(b1, b2) || joins(a1, a2)
 }
 
+/// Whether the text between a slot ending at `prev_end` and the next starting at `at` is one
+/// `.` or `,` (09a A3, `{{1}}.{{2}}`): the two values render as one numeral (`3.25`), which
+/// serve's value accounting never reads as two standalone values.
+fn joined_slots(template: &str, prev_end: usize, at: usize) -> bool {
+    matches!(template.get(prev_end..at), Some("." | ","))
+}
+
 /// Which of the slots `1..=n` `template` uses (entry `k - 1` for `{{k}}`, so a repeated slot
 /// costs O(1)); malformed, stray and out-of-range ones go to `problems`, stray `}}` once
 /// however many there are. One pass, linear in the template
@@ -355,12 +363,17 @@ fn template_slots(template: &str, n: usize, glued: bool, problems: &mut Capped) 
             let end = start + len;
             if glued {
                 match last {
-                    Some((prev_end, j)) if prev_end == at => problems.push(|| {
-                        format!(
-                            "slot {{{{{k}}}}} is glued to slot {{{{{j}}}}} before it: put a \
-                             space or punctuation between two slots"
-                        )
-                    }),
+                    Some((prev_end, j))
+                        if prev_end == at || joined_slots(template, prev_end, at) =>
+                    {
+                        problems.push(|| {
+                            format!(
+                                "slot {{{{{k}}}}} is glued to slot {{{{{j}}}}} before it, \
+                                 directly or through one \".\" or \",\": put a space or other \
+                                 punctuation between two slots"
+                            )
+                        });
+                    }
                     _ if glued_to_text(template, at, end) => problems.push(|| {
                         format!(
                             "slot {{{{{k}}}}} is glued to a letter, digit or \"_\" next to it, \
