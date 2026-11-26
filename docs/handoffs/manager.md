@@ -5,7 +5,7 @@ in flight and not yet captured by `PLAN.md`, `ARCHITECTURE.md` or the milestone 
 manager can be compacted or respawned without losing state. Update it once per milestone and at
 compaction checkpoints (`docs/ORCHESTRATION.md`, Manager).
 
-Last updated: 2026-11-25, M5: 04b merged; Q6 run PASS (#176, fixtures #178), tooling/04 merged (#175); M5/07 tracing merged (#180, D66); M5/08b merged (#186, D67 a); Q6 re-recorded (#190); M5/08c merged (#188); lead starting 08d.
+Last updated: 2026-11-25, M5: 04b merged; Q6 run PASS (#176, fixtures #178), tooling/04 merged (#175); M5/07 tracing merged (#180, D66); M5/08b merged (#186, D67 a); Q6 re-recorded (#190); M5/08c merged (#188); 08d PR #192 in round 1 (resumed after a machine crash 2026-11-26).
 
 ## Start here (resumed manager, M4 slices done)
 Start with `/manager` (takes the manager lease, runs `scripts/manager-status`). Reread `CLAUDE.md`, `docs/ORCHESTRATION.md` (now with orchestration review 3, #100: `wait-pr`,
@@ -144,6 +144,8 @@ Plan: `docs/slices/quality/README.md`; triage: `docs/reviews/quality-2026-11-tri
   Deferral accepted (per-root failure on a save-time secret hit, PLAN Follow-ups). 08d go sent;
   its inputs (tuple equality, LoadEnv identity, loaded provenance has no scanners: attach clients
   before any re-save) are in `docs/handoffs/M5-08c-manifest-v3.md`. Add its assignment line when its PR opens.
+  08d PR #192 opened 2026-11-26 01:20Z; machine crashed overnight after the spec and Codex round-1
+  reviews (Codex: 1 blocker, 7 majors). Lead resumed 08:5x to rerun tests/rust/security round 1.
   live-lite on 4687bd5: PASS (month total $0.0045 of $10).
   **M5/08 spec merged (#181, D67; `docs/slices/M5/08-invocation-serve.md`):** sub-slices 08a–08g,
   each its own PR. The lead is idle until #180 (tracing) merges: then message it to start 08b
@@ -291,6 +293,7 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
 - **Active lead assignments** for `scripts/watch-leads` (label=pr:<n>|branch:<b>@<start epoch>):
   add one line per lead when spawning it, remove it at merge. Keep them in this
   paragraph (no blank line before them): `scripts/manager-status` reads them from here.
+  m5-08d=pr:192@1795656049
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user
