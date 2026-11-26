@@ -256,6 +256,17 @@ needs the contract types of 08b and an `arc-build/src` export, so it waits too.
   question after trimming and collapsing whitespace runs to one space; nothing else is
   normalised. An entry with a list, table or record slot always takes the equivalence call
   (amended in 08d review: joined collections rendered identically for different extractions).
+  **Amended again in 08d round 2 (the assumption both fixes shared, now dropped: that a text
+  value which passes lexical checks is just a value, so an identical rendering proves the
+  extraction; a text slot can absorb any clause of the question, and then the rendering equals
+  the question by construction):** the fast accept also needs every **text** value to be a
+  single word (letters, with inner `-` or `'`, after folding full-width forms; at most 32
+  characters) or equal by value to that slot's value in one of the entry's tested tuples.
+  Otherwise the serve takes the equivalence call, which (E4) sees each value beside its
+  parameter description, so it can refuse a value that carries more than its description says.
+  Number words are matched after folding full-width letters, and the out-of-table list grows
+  (`couple`, `score`, `several`, `-fold` words, Roman numerals of two or more letters); what no
+  list catches is a recorded residual guarded by E4.
 - [ ] **D6** Coverage: `witnessed` when the value tuple equals one of the entry's tested tuples
   (numbers by value), else `extrapolated`. It is reported and logged, never a miss by itself.
 - [ ] **D7** A served answer is a type only the check path can construct (private fields, a
@@ -289,9 +300,14 @@ needs the contract types of 08b and an `arc-build/src` export, so it waits too.
   (B1: kind and bounds; numbers finite), its JSON ≤ 1 KiB; else `answer-missing` or
   `answer-kind`. The answer contract comes from B, not from the seed's value, so a seed answer
   that happens to be whole does not refuse a fractional answer the class allows.
-- [ ] **E4** Equivalence call (T, structured, untrusted-data section `{question, rendered}`): the
-  prompt asks whether both ask for the same unknown with the same quantities in the same
-  relations, so the same steps solve both. Only `{"same_question": true, "differences": []}`
+- [ ] **E4** Equivalence call (T, structured, untrusted-data section `{question, template,
+  values, rendered}`, where `values` lists each slot's parameter description and extracted
+  value): the prompt asks (1) whether each value is exactly the quantity or name its description
+  names and nothing more (no clause, condition or extra quantity of the question folded into
+  it), and (2) whether question and rendering ask for the same unknown with the same quantities
+  in the same relations, so the same steps solve both (amended in 08d round 2: when a value
+  absorbs part of the question the rendering equals the question, so (2) alone cannot see it).
+  Only `{"same_question": true, "differences": []}`
   passes; `false` → `not-equivalent`; `true` with differences, an invalid, truncated or refused
   reply → `equivalence-uncertain`. No re-ask.
 - [ ] **E5** S fallback: a production S system prompt (visible step-by-step working, D20, ending
