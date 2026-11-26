@@ -294,6 +294,7 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
   add one line per lead when spawning it, remove it at merge. Keep them in this
   paragraph (no blank line before them): `scripts/manager-status` reads them from here.
   m5-08d=pr:192@1795656049
+  m5-08a=branch:m5/08a-clap@1795678548
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user
@@ -310,6 +311,8 @@ The queue of record is `docs/owner-questions.md` (Q1–Q3 open); this list is a 
   the ~1.2 GB download still needs their OK.
 
 ## Decided by the user so far
+- **2026-11-26, paid recording for calibration and `e2e_mvp`:** the user: "same as live-lite - this run is so cheap that i have no problem that you'll run it yourself whenever you want". The manager may run that slice's real T/S recording without asking (never a lead or subagent); the slice spec sets a hard per-run cap through the budget guard (manager's proposal: $1 per run), and the run is reported to the user afterwards. Covers only that recording, not `gate live` or other paid runs.
+- **2026-11-26, 08a in parallel:** the user agreed to a second lead for 08a (clap, `arc-cli`) alongside 08d–08f (`arc-serve`); the M5/08 lead skips 08a and pulls main before 08g.
 D5 = wasm components in `wasmtime`; D33 = EmbeddingGemma v1 on `candle`; D17 = refusal fallbacks
 off ("keep fallbacks off"); merges gated on local `gate-pr` evidence plus one approval-time CI run
 (#73) plus manager approval, and while Actions is down local gates alone (no GitHub Pro); the repo
