@@ -4,14 +4,22 @@
 
 use std::sync::Arc;
 
-use arc_build::{BuildBudget, Builder, BuilderConfig, MeterScope, ServeMeter};
-use arc_llm::{LlmClient, MicroUsd, PriceTable};
+use arc_build::{BuildBudget, Builder, BuilderConfig};
+use arc_llm::budget::MONTHLY_CEILING;
+use arc_llm::{LlmClient, MicroUsd, PriceTable, PricingError};
 
-use crate::error::ServeError;
-use crate::model::SourceCall;
+use crate::error::{Call, ServeError};
+use crate::model::{SourceAnswer, SourceCall};
 
-/// `max_serve_cost`: what one serve may spend in all, S included (E6). Positive, finite and at
-/// least one micro-dollar; default $0.50 (manager, 2026-11-25: configurable).
+/// The refusal of a cap above [`MONTHLY_CEILING`].
+const OVER_CEILING: &str = "it must be at most the guard's monthly ceiling of $200";
+/// [`MONTHLY_CEILING`] in dollars.
+const CEILING_USD: f64 = 200.0;
+
+/// `max_serve_cost`: what one serve may spend in all, S included (E6). Positive, finite, at
+/// least one micro-dollar and at most the guard's monthly ceiling (lead ruling r3: a cap above
+/// it could never be spent in a month; D67 d); default $0.50 (manager, 2026-11-25:
+/// configurable).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MaxServeCost(MicroUsd);
 
@@ -26,26 +34,35 @@ impl MaxServeCost {
                 reason: "it must be positive",
             });
         }
+        if cap > MONTHLY_CEILING {
+            return Err(ServeError::InvalidCap {
+                reason: OVER_CEILING,
+            });
+        }
         Ok(Self(cap))
     }
 
-    /// `usd` dollars, rounded to the micro-dollar (`--max-serve-cost USD`).
+    /// `usd` dollars, rounded to the micro-dollar (`--max-serve-cost USD`). The bounds are
+    /// checked on `usd` itself, before rounding: `0.00000075` is refused even though it would
+    /// round to one micro-dollar.
     ///
     /// # Errors
-    /// [`ServeError::InvalidCap`] unless finite, positive and at least one micro-dollar.
+    /// [`ServeError::InvalidCap`] unless finite, at least one micro-dollar and at most the
+    /// guard's monthly ceiling.
     pub fn from_usd(usd: f64) -> Result<Self, ServeError> {
+        // NaN fails `is_finite`; negative amounts fail the lower bound.
+        if !usd.is_finite() || usd < 1e-6 {
+            return Err(ServeError::InvalidCap {
+                reason: "it must be a finite amount of at least one micro-dollar",
+            });
+        }
+        if usd > CEILING_USD {
+            return Err(ServeError::InvalidCap {
+                reason: OVER_CEILING,
+            });
+        }
         let micro = (usd * 1e6).round();
-        if !micro.is_finite() || micro > 1e15 {
-            return Err(ServeError::InvalidCap {
-                reason: "it must be a finite amount of at most $1,000,000,000",
-            });
-        }
-        if micro < 1.0 {
-            return Err(ServeError::InvalidCap {
-                reason: "it must be at least one micro-dollar",
-            });
-        }
-        // In 1..=1e15: exact as an integer, no truncation or sign loss.
+        // In 1..=2e8: exact as an integer, no truncation or sign loss.
         #[allow(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
@@ -66,12 +83,29 @@ impl Default for MaxServeCost {
     }
 }
 
+/// T calls one serve makes: one extraction and one equivalence call (E2, E4; no re-ask).
+const SERVE_TARGET_CALLS: u32 = 2;
+
 /// One serve's money (E6): S's worst case for its question, kept aside first, and the rest of
 /// the cap as the cache path's budget, which T's extraction, the equivalence call and the
 /// dispatched root's primitives share. A refusal there is `cache-cap`; S can still be paid.
 /// S's share is not reserved in the guard (accepted residual, spec 08e).
+///
+/// The budget owns the priced S call: [`ServeBudget::send_source`] is the only way to send
+/// it, and it consumes the budget, so S is sent at most once and only after the cap admitted
+/// its worst case. A [`SourceCall`] cannot be sent on its own:
+///
+/// ```compile_fail,E0624
+/// async fn f(call: arc_serve::SourceCall, client: &arc_llm::LlmClient) {
+///     let _ = call.send(client).await;
+/// }
+/// ```
 #[derive(Debug)]
 pub struct ServeBudget {
+    /// S's call, priced at `source_worst`.
+    source: SourceCall,
+    /// The serve's client: S goes through it (the M2 guard).
+    client: Arc<LlmClient>,
     source_worst: MicroUsd,
     /// The cache path's builder over the serve's client, `None` when nothing is left for it.
     builder: Option<Builder>,
@@ -80,21 +114,29 @@ pub struct ServeBudget {
 impl ServeBudget {
     /// The budget of the serve whose S call is `source`, under the cap `cap`, its cache path
     /// asking with `config` (the build's T role config, so IS2's request is Stage 2's) with no
-    /// re-ask and the share as its cost cap. Its pipeline caps stay `config`'s, which are
-    /// never below the serve's counts (one extraction, one equivalence call).
+    /// re-ask and the share as its cost cap.
+    ///
+    /// The cache path's pipeline caps are the serve's own, not `config`'s (spec 08e, Split:
+    /// a pipeline cap may not refuse below the serve's counts): exactly two T calls (one
+    /// extraction, one equivalence call), one B and one J
+    /// call and one candidate build (the serve makes none), and no request or response byte
+    /// cap (the share bounds what they cost). The question's own size is checked by IS2
+    /// (`max_query_bytes`, an input error).
     ///
     /// # Errors
     /// [`ServeError::Unpriced`] or [`ServeError::CapTooSmall`] before any call; a config error.
     pub fn new(
         cap: MaxServeCost,
-        source: &SourceCall,
+        source: SourceCall,
         client: &Arc<LlmClient>,
         config: &BuilderConfig,
     ) -> Result<Self, ServeError> {
-        let prices = PriceTable::bundled().map_err(ServeError::Unpriced)?;
-        let worst = prices
-            .max_cost(source.request())
-            .map_err(ServeError::Unpriced)?;
+        let unpriced = |e: PricingError| ServeError::Unpriced {
+            call: Call::Source,
+            problem: unpriced_problem(&e),
+        };
+        let prices = PriceTable::bundled().map_err(unpriced)?;
+        let worst = prices.max_cost(source.request()).map_err(unpriced)?;
         if worst > cap.get() {
             return Err(ServeError::CapTooSmall {
                 worst,
@@ -108,10 +150,18 @@ impl ServeBudget {
             let mut cfg = config.clone();
             cfg.max_build_cost = share;
             cfg.max_format_retries = 0;
+            cfg.caps.max_target_calls = SERVE_TARGET_CALLS;
+            cfg.caps.max_builder_calls = 1;
+            cfg.caps.max_judge_calls = 1;
+            cfg.caps.max_candidate_builds = 1;
+            cfg.caps.max_prompt_bytes = u64::MAX;
+            cfg.caps.max_response_bytes = u64::MAX;
             let budget = Arc::new(BuildBudget::new(&cfg)?);
             Some(Builder::new(Arc::clone(client), cfg, budget)?)
         };
         Ok(Self {
+            source,
+            client: Arc::clone(client),
             source_worst: worst,
             builder,
         })
@@ -136,18 +186,27 @@ impl ServeBudget {
             .map_or(MicroUsd::ZERO, |b| b.budget().spent())
     }
 
-    /// Meters the session's primitives against the cache path's share while the scope lives;
-    /// `None` when there is no share (every cache call is then `cache-cap` before dispatch).
+    /// Sends the priced S call through the serve's client (the M2 guard) and checks the reply
+    /// (E5, Validation rules). Consumes the budget: S is sent once.
     ///
     /// # Errors
-    /// [`ServeError::MeterBusy`] while another serve's scope is open.
-    pub fn meter(&self, meter: &Arc<ServeMeter>) -> Result<Option<MeterScope>, ServeError> {
-        let scope = self.builder.as_ref().map(|b| meter.scope(b.budget()));
-        Ok(scope.transpose()?)
+    /// [`ServeError::Source`] for a reply that cannot be served, [`ServeError::Budget`] for a
+    /// guard refusal, [`ServeError::Model`] for any other client error.
+    pub async fn send_source(self) -> Result<SourceAnswer, ServeError> {
+        self.source.send(&self.client).await
     }
 
     /// The cache path's builder, `None` when nothing is left for it.
     pub(crate) fn builder(&self) -> Option<&Builder> {
         self.builder.as_ref()
+    }
+}
+
+/// What [`ServeError::Unpriced`] says about `e`: never the model id, which is configuration
+/// text and could be a pasted credential.
+pub(crate) fn unpriced_problem(e: &PricingError) -> &'static str {
+    match e {
+        PricingError::UnknownModel(_) => "its model is not in the guard's price table",
+        _ => "the guard's price table cannot be loaded",
     }
 }

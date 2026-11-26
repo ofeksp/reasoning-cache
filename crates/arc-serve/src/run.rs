@@ -1,14 +1,18 @@
 //! IS3 at serve (§2.2.2, Figure 1's `serve`; D67 d, E2–E3): the matched entry's signed root
 //! runs on the checked values, then the output check of [`Checked::answer`].
 
-use arc_build::{CandidateRun, EntryRun, FunctionLibrary, HostEnv, MeterScope};
+use std::sync::Arc;
+
+use arc_build::{CandidateRun, EntryRun, FunctionLibrary, HostEnv, ServeMeter};
 use serde_json::Value;
 
 use crate::Reason;
 use crate::check::{Answered, Checked, Fallback};
+use crate::error::ServeError;
+use crate::money::ServeBudget;
 
 /// A root run that passed Phase 5's checks and the output check (E3): what the acceptance
-/// step ([`Answered::accept`]) decides on.
+/// step ([`crate::equivalence`]) decides on.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Dispatched {
@@ -18,29 +22,41 @@ pub struct Dispatched {
     pub run: CandidateRun,
 }
 
-/// Runs `checked`'s entry root in `library` with `env` (a fresh `Context`, D29/D31 limits),
-/// its primitives metered by `scope` (E6), then checks its outputs (E3). A fallback is
-/// `run-failed`, `cache-fault`, `cache-cap`, `answer-missing` or `answer-kind`.
+/// Runs `checked`'s entry root in `library` with `env` (a fresh `Context`, D29/D31 limits;
+/// its executor built by [`ServeMeter::executor`] on `meter`), its primitives metered against
+/// `budget`'s cache-path share for as long as the guest runs (E6), then checks its outputs
+/// (E3). `Ok(Err(fallback))` is `run-failed`, `cache-fault`, `cache-cap`, `answer-missing` or
+/// `answer-kind`; `cache-cap` with nothing run when the budget has no share.
 ///
 /// # Errors
-/// The [`Fallback`] that sends the question to S.
+/// [`ServeError::Dispatch`]: a wiring or caller error (nothing ran), or a primitive call that
+/// failed in the client (its guest's result is not used).
 pub async fn dispatch(
     checked: Checked,
     library: &FunctionLibrary,
     env: &HostEnv,
-    scope: Option<&MeterScope>,
-) -> Result<Dispatched, Fallback> {
-    let run = (checked.entry()).dispatch(library, env, scope, checked.values());
-    let run = classify(run.await)?;
-    let Value::Object(outputs) = &run.outputs else {
-        return Err(Reason::CacheFault.into());
+    meter: &Arc<ServeMeter>,
+    budget: &ServeBudget,
+) -> Result<Result<Dispatched, Fallback>, ServeError> {
+    let Some(builder) = budget.builder() else {
+        return Ok(Err(Reason::CacheCap.into()));
     };
-    let answered = checked.answer(outputs)?;
-    Ok(Dispatched { answered, run })
+    let entry = checked.entry();
+    let run = entry.dispatch(library, env, meter, builder.budget(), checked.values());
+    let run = match classify(run.await?) {
+        Ok(run) => run,
+        Err(reason) => return Ok(Err(reason.into())),
+    };
+    let Value::Object(outputs) = &run.outputs else {
+        return Ok(Err(Reason::CacheFault.into()));
+    };
+    Ok(checked
+        .answer(outputs)
+        .map(|answered| Dispatched { answered, run }))
 }
 
-/// E2's IS3 classification: a guest error or a failed Phase 5 check is `run-failed`, a host
-/// fault or trap `cache-fault`, a refused primitive `cache-cap`.
+/// E2's IS3 classification: a guest error or a failed Phase 5 check is `run-failed`, a trap,
+/// limit or host fault `cache-fault`, a refused primitive `cache-cap`.
 pub(crate) fn classify(run: EntryRun) -> Result<CandidateRun, Reason> {
     match run {
         EntryRun::Ran(run) => Ok(run),

@@ -4,8 +4,9 @@ use arc_build::{Kind, Relation, Shape};
 use serde_json::json;
 
 use super::{contract, entry, outputs, scalar};
+use crate::check::Equivalence;
 use crate::render::render;
-use crate::{Coverage, Equivalence, Fallback, MAX_ANSWER_BYTES, Reason, check};
+use crate::{Coverage, Fallback, MAX_ANSWER_BYTES, Reason, check};
 
 const CAP: usize = 32 * 1024;
 

@@ -29,7 +29,7 @@ use serde_json::json;
 use tracing::Instrument as _;
 
 use crate::artifacts::{Analysis, Contracts, Parameter, PlannedFunction};
-use crate::cost::{CostCapError, MeterScope};
+use crate::cost::{BuildBudget, CostCapError, MeterBusy, ServeMeter};
 use crate::error::{Phase, PhaseError};
 use crate::implement::{
     Feedback, HostEnv, HostFault, RunError, RunFailure, Stage, feedback, invoke_checked,
@@ -122,27 +122,44 @@ impl EntryRecord {
     /// IS3 at serve (§2.2.2, Figure 1's `serve`; D67 d): runs this entry's root on `values`
     /// (slot order, under the parameters' descriptions) exactly as Phase 5 and root
     /// validation do (a fresh `Context`, `library`'s registry, `env`'s executor and limits,
-    /// Phase 5's output checks), its primitives metered by `scope` when one is given. Only
-    /// the signed component runs: the library's module and entry for [`Self::root`] must
-    /// both have [`Self::digest`], else nothing runs ([`EntryRun::Fault`]).
+    /// Phase 5's output checks), its primitives metered by `meter` against `budget` (the
+    /// serve's cache-path share) for as long as the guest runs.
+    ///
+    /// Nothing runs, and the result is a [`DispatchError`], when the library's module or entry
+    /// for [`Self::root`] is missing or lacks [`Self::digest`] (only the signed component
+    /// runs), when the value count is wrong, when `env`'s executor was not built by
+    /// [`ServeMeter::executor`] on `meter` (its primitives could spend outside the share), or
+    /// while another serve's lease is alive. After the run, a primitive call that failed in
+    /// the client, or a host caller error (wrong engine, registry threshold, ...), is a
+    /// [`DispatchError`] too, whatever the guest made of it.
+    ///
+    /// # Errors
+    /// [`DispatchError`]: never a fallback.
     pub async fn dispatch(
         &self,
         library: &FunctionLibrary,
         env: &HostEnv,
-        scope: Option<&MeterScope>,
+        meter: &Arc<ServeMeter>,
+        budget: &Arc<BuildBudget>,
         values: &[Value],
-    ) -> EntryRun {
+    ) -> Result<EntryRun, DispatchError> {
         let (Some(module), Some(entry)) = (
             library.registry().get_exact(&self.root),
             library.entry(&self.root),
         ) else {
-            return EntryRun::Fault("the entry's root is not in the loaded library".to_owned());
+            return Err(DispatchError::NotLoaded);
         };
         if module.digest() != self.digest || entry.digest != self.digest {
-            return EntryRun::Fault("the loaded root is not the signed component".to_owned());
+            return Err(DispatchError::NotSigned);
         }
         if values.len() != self.parameters.len() {
-            return EntryRun::Fault("one value per parameter is required".to_owned());
+            return Err(DispatchError::ValueCount {
+                expected: self.parameters.len(),
+                got: values.len(),
+            });
+        }
+        if !meter.meters(env.executor()) {
+            return Err(DispatchError::Unmetered);
         }
         let function = PlannedFunction {
             id: "root".to_owned(),
@@ -153,26 +170,39 @@ impl EntryRecord {
         };
         let descriptions = self.parameters.iter().map(|p| p.description.clone());
         let payload = descriptions.zip(values.iter().cloned()).collect();
-        let env = env.clone().with_meter(scope.map(MeterScope::primitive));
-        match invoke_checked(&function, module, payload, &env, library.registry()).await {
+        let lease = meter.lease(budget)?;
+        let env = env.clone().with_lease(Arc::clone(&lease));
+        let run = invoke_checked(&function, module, payload, &env, library.registry()).await;
+        if lease.client_failed() {
+            return Err(DispatchError::PrimitiveCall);
+        }
+        Ok(match run {
             Ok(Ok(run)) => EntryRun::Ran(run),
             Ok(Err(RunFailure::Checks(feedback))) => EntryRun::Failed(feedback),
             Ok(Err(RunFailure::Exec(
                 e @ (ExecError::Guest(_) | ExecError::EntryPayload { .. }),
             ))) => EntryRun::Failed(vec![feedback(Stage::Run, e.to_string())]),
+            Ok(Err(RunFailure::Exec(
+                e @ (ExecError::OutOfFuel
+                | ExecError::Timeout
+                | ExecError::ResourceLimit(_)
+                | ExecError::Trap(_)
+                | ExecError::Instantiate(_)
+                | ExecError::Host(_)),
+            ))) => EntryRun::Fault(HostFault::Exec(e)),
             Ok(Err(RunFailure::Exec(e))) | Err(RunError::FixedPayload(e)) => {
-                EntryRun::Fault(e.to_string())
+                return Err(DispatchError::Host(e));
             }
             Err(RunError::CostCap(e)) => EntryRun::CostCap(e),
-            Err(RunError::Host(e)) => EntryRun::Fault(e.to_string()),
-        }
+            Err(RunError::Host(e)) => EntryRun::Fault(e),
+        })
     }
 }
 
 /// How [`EntryRecord::dispatch`] ended (D67 d): `run-failed` is B's code failing (a guest
-/// error, an entry payload it cannot take, a failed Phase 5 check), `cache-fault` the host's
-/// or a trap (out of fuel, time or memory included), `cache-cap` a primitive call the serve's
-/// budget refused.
+/// error, an entry payload it cannot take, a failed Phase 5 check), `cache-fault` a trap or
+/// limit (out of fuel, time or memory included) or a host fault, `cache-cap` a primitive call
+/// the serve's budget refused.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum EntryRun {
@@ -180,10 +210,51 @@ pub enum EntryRun {
     Ran(CandidateRun),
     /// The guest failed, or its run failed a check.
     Failed(Vec<Feedback>),
-    /// A host fault or a trap, or the loaded root is not the signed one; nothing to serve.
-    Fault(String),
+    /// A trap, an exhausted limit or a host fault during the run: nothing to serve. The cause
+    /// is kept for the serve's log.
+    Fault(HostFault),
     /// The serve's budget refused a primitive call; nothing was sent.
     CostCap(CostCapError),
+}
+
+/// Why [`EntryRecord::dispatch`] did not give a run to classify (D67 d): the caller's wiring
+/// or a client failure, an error that ends the serve, never a fallback to S (E2).
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum DispatchError {
+    /// The entry's root is not in the loaded library.
+    #[error("the entry's root is not in the loaded library")]
+    NotLoaded,
+    /// The loaded root (module or library entry) is not the signed component.
+    #[error("the loaded root is not the signed component")]
+    NotSigned,
+    /// Not one value per parameter.
+    #[error("the entry has {expected} parameters but {got} values were given")]
+    ValueCount {
+        /// The parameter count.
+        expected: usize,
+        /// The value count.
+        got: usize,
+    },
+    /// The executor was not built by [`ServeMeter::executor`] on the given meter: its
+    /// primitives could spend outside the serve's share. Nothing ran.
+    #[error("the executor's primitives are not metered by the serve meter")]
+    Unmetered,
+    /// Another serve's lease is alive (its dispatch, or a dropped dispatch's guest run).
+    #[error(transparent)]
+    MeterBusy(#[from] MeterBusy),
+    /// The host refused the dispatch as a caller error (wrong engine, registry threshold,
+    /// description too long, ...): nothing ran.
+    #[error("the host refused the dispatch: {0}")]
+    Host(#[source] ExecError),
+    /// A primitive call of the run failed in the client: a guard refusal, a replay miss, a
+    /// transport or API error, a timeout, or a model refusal (the meter cannot tell these
+    /// apart). The guest's result is not used.
+    #[error(
+        "a primitive call failed in the client (guard refusal, replay miss, transport error, \
+         timeout or refusal)"
+    )]
+    PrimitiveCall,
 }
 
 impl FunctionLibrary {

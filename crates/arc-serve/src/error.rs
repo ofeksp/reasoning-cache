@@ -4,8 +4,8 @@
 
 use std::fmt;
 
-use arc_build::{BuildBudgetError, ConfigError, MeterBusy};
-use arc_llm::{MicroUsd, PricingError};
+use arc_build::{BuildBudgetError, ConfigError, DispatchError};
+use arc_llm::MicroUsd;
 
 /// Any error a model call returned, boxed.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -80,9 +80,21 @@ pub enum ServeError {
         /// The cap.
         cap: MicroUsd,
     },
-    /// S's worst case cannot be priced (D43 b): refused before any call.
-    #[error("S's worst case cannot be priced: {0}")]
-    Unpriced(#[source] PricingError),
+    /// S's worst case cannot be priced (D43 b): refused before any call. Names the role,
+    /// never the model id (configuration text that could be a pasted credential).
+    #[error("{call}'s worst case cannot be priced: {problem}")]
+    Unpriced {
+        /// Whose call.
+        call: Call,
+        /// What is wrong, as fixed text.
+        problem: &'static str,
+    },
+    /// The question cannot be asked (blank, or over `max_query_bytes`): nothing was sent.
+    #[error("the question: {}", problems.join("; "))]
+    Input {
+        /// What is wrong.
+        problems: Vec<String>,
+    },
     /// The cache path's budget could not be set up.
     #[error("the cache path's budget: {0}")]
     BudgetSetup(#[from] BuildBudgetError),
@@ -110,7 +122,10 @@ pub enum ServeError {
     /// S answered, but its reply cannot be served.
     #[error("S: {0}")]
     Source(SourceProblem),
-    /// Another serve of the session is metering the primitives.
-    #[error(transparent)]
-    MeterBusy(#[from] MeterBusy),
+    /// The dispatch could not run as asked (wiring or caller error: the root is not loaded or
+    /// not the signed component, the executor is not metered by the session's meter, another
+    /// serve is metering, the host refused the call), or a primitive call failed in the
+    /// client (E2: a T failure is an error, and a primitive is T): never a fallback.
+    #[error("IS3: {0}")]
+    Dispatch(#[from] DispatchError),
 }

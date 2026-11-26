@@ -60,7 +60,7 @@ pub struct ValueCheck {
 
 /// A refusal: the reason, D4's counts when accounting ran, and per value its results (slot
 /// order; filled by every refusal of [`check`], empty only for the answer and acceptance
-/// refusals of [`Checked::answer`] and [`Answered::accept`]).
+/// refusals of [`Checked::answer`] and [`crate::equivalence`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fallback {
     /// Why the question goes to S.
@@ -81,15 +81,11 @@ impl From<Reason> for Fallback {
     }
 }
 
-/// T's equivalence verdict on the question and the rendering (E4). Only this crate makes one
-/// (08e, from T's parsed reply), so no caller can hand [`Answered::accept`] a verdict T did
-/// not give:
-///
-/// ```compile_fail,E0624
-/// let _ = arc_serve::Equivalence::SAME;
-/// ```
+/// T's equivalence verdict on the question and the rendering (E4). Crate-private: only
+/// [`crate::equivalence`] makes one, from T's parsed reply on an [`Answered`]'s own question,
+/// and applies it to that same [`Answered`] (r3, item 10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Equivalence(Verdict);
+pub(crate) struct Equivalence(Verdict);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Verdict {
@@ -111,6 +107,9 @@ impl Equivalence {
 #[derive(Debug, Clone)]
 pub struct Checked {
     entry: Arc<EntryRecord>,
+    /// The question the values were extracted from and checked against (D4): the one T's
+    /// equivalence call judges.
+    question: String,
     values: Vec<Value>,
     coverage: Coverage,
     rendered: String,
@@ -239,6 +238,7 @@ pub fn check(
     let rendered = rendering.text;
     Ok(Checked {
         entry: Arc::clone(entry),
+        question: question.to_owned(),
         values,
         coverage,
         rendered,
@@ -247,10 +247,34 @@ pub fn check(
     })
 }
 
+/// Tests only: `values` as checked for `entry` and `question` without D3–D5 or D4 (a
+/// dispatch test's raw guest input), extrapolated, no fast accept.
+#[cfg(test)]
+pub(crate) fn checked_for_tests(
+    entry: &Arc<EntryRecord>,
+    question: &str,
+    values: Vec<Value>,
+) -> Checked {
+    Checked {
+        entry: Arc::clone(entry),
+        question: question.to_owned(),
+        values,
+        coverage: Coverage::Extrapolated,
+        rendered: question.to_owned(),
+        fast_accept: false,
+        accounting: Accounting::default(),
+    }
+}
+
 impl Checked {
     /// The matched entry.
     pub fn entry(&self) -> &Arc<EntryRecord> {
         &self.entry
+    }
+
+    /// The question the values were checked against (D4), what T's equivalence call judges.
+    pub fn question(&self) -> &str {
+        &self.question
     }
 
     /// The checked values, in slot order (integer leaves canonical): what IS3 dispatches.
@@ -305,7 +329,14 @@ impl Checked {
 }
 
 /// A checked question whose root produced an answer that fits the answer contract; serving it
-/// needs the fast accept or T's `Same` verdict.
+/// needs the fast accept or T's `Same` verdict on its own question ([`crate::equivalence`],
+/// the only way to accept it outside this crate):
+///
+/// ```compile_fail,E0624
+/// fn f(a: arc_serve::Answered) {
+///     let _ = a.accept(None);
+/// }
+/// ```
 #[derive(Debug, Clone)]
 pub struct Answered {
     checked: Checked,
@@ -320,7 +351,7 @@ impl Answered {
 
     /// The acceptance (user E2): the fast accept, or else T's verdict `Same`; `Different` →
     /// `not-equivalent`, `Uncertain` or no verdict → `equivalence-uncertain`.
-    pub fn accept(self, verdict: Option<Equivalence>) -> Result<ServedAnswer, Fallback> {
+    pub(crate) fn accept(self, verdict: Option<Equivalence>) -> Result<ServedAnswer, Fallback> {
         match (self.checked.fast_accept, verdict.map(|v| v.0)) {
             (true, _) | (false, Some(Verdict::Same)) => Ok(ServedAnswer {
                 answer: self.answer,
@@ -332,7 +363,7 @@ impl Answered {
     }
 }
 
-/// An answer that passed every check (D7): only [`Answered::accept`] makes one.
+/// An answer that passed every check (D7): only the acceptance step ([`crate::equivalence`]) makes one.
 #[derive(Debug, Clone)]
 pub struct ServedAnswer {
     answer: Value,

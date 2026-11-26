@@ -67,7 +67,7 @@ use serde_json::json;
 use tracing::Instrument as _;
 
 use crate::artifacts::{Analysis, PlannedFunction};
-use crate::cost::{BuildBudget, CostCapError, PrimitiveMeter};
+use crate::cost::{BuildBudget, CostCapError, PrimitiveMeter, ServeLease};
 use crate::error::{Phase, PhaseError};
 use crate::judge::{CandidateRun, Judge, Reference, Verdict};
 use crate::library::{FunctionLibrary, LibraryEntry, ReuseHit};
@@ -99,6 +99,9 @@ pub struct HostEnv {
     narration_fn: NarrationFn,
     /// The build's primitive meter, when its executor has metered `LlmPrimitives` (D46 f).
     meter: Option<Arc<PrimitiveMeter>>,
+    /// A serve dispatch's lease (D67 d): moved into the blocking guest run, so it outlives a
+    /// dropped dispatch future until the run ends.
+    lease: Option<Arc<ServeLease>>,
     /// The components this environment published (A3): component name -> digest. Only these
     /// are reused; a file under a component name that is not here is never trusted.
     published: Arc<Mutex<BTreeMap<String, ComponentDigest>>>,
@@ -138,6 +141,7 @@ impl HostEnv {
             build_fn: build_component,
             narration_fn: narration::check,
             meter: None,
+            lease: None,
             published: Arc::default(),
             #[cfg(test)]
             hooks: PublishHooks::default(),
@@ -168,11 +172,17 @@ impl HostEnv {
         self
     }
 
-    /// The same, with `meter` checked around every run and the build function kept (a
-    /// serve's dispatch: its per-serve [`crate::MeterScope`], D67 d).
-    pub(crate) fn with_meter(mut self, meter: Option<Arc<PrimitiveMeter>>) -> Self {
-        self.meter = meter;
+    /// The same, metered by a serve's `lease` (D67 d): its meter is checked around every run
+    /// and the lease is held by the run itself; the build function is kept.
+    pub(crate) fn with_lease(mut self, lease: Arc<ServeLease>) -> Self {
+        self.meter = Some(lease.primitive());
+        self.lease = Some(lease);
         self
+    }
+
+    /// The executor that runs the candidates and roots.
+    pub(crate) fn executor(&self) -> &Arc<Executor> {
+        &self.executor
     }
 
     /// The same, with `context` for each dispatch's `Context`.
@@ -1077,15 +1087,13 @@ pub(crate) async fn invoke_checked(
     );
     let (dispatched, inputs) = (Arc::clone(module), payload.clone());
     let description = function.description.clone();
+    let lease = env.lease.clone();
     let invoked = blocking(move || {
         let mut ctx = Context::new(embedder, context)?;
-        Ok::<_, HostFault>(exec.invoke_named(
-            &mut ctx,
-            &registry,
-            &dispatched,
-            &inputs,
-            &description,
-        ))
+        let invoked = exec.invoke_named(&mut ctx, &registry, &dispatched, &inputs, &description);
+        // Held until the guest run ends, even if the awaiting future is dropped (D67 d).
+        drop(lease);
+        Ok::<_, HostFault>(invoked)
     })
     .await??;
     if let Some(e) = refused() {

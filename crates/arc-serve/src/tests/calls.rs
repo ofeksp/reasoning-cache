@@ -20,17 +20,19 @@ use arc_llm::{
 use serde_json::{Value, json};
 
 use super::{contract, entry, outputs};
+use crate::check::Equivalence;
+use crate::model::judge;
 use crate::{
-    Call, MaxServeCost, Reason, ServeBudget, ServeError, SourceCall, SourceProblem, check,
-    equivalence, extract,
+    Call, MaxServeCost, Reason, ServeBudget, ServeError, SourceCall, SourceProblem, check, extract,
 };
 
 const CAP: usize = 32 * 1024;
-const QUESTION: &str = "Tom has 7 apples and buys 4 more. How many apples does he have?";
-const REWORDED: &str = "If Tom starts with 7 apples and then buys 4, how many does he have?";
+pub(super) const QUESTION: &str = "Tom has 7 apples and buys 4 more. How many apples does he have?";
+pub(super) const REWORDED: &str =
+    "If Tom starts with 7 apples and then buys 4, how many does he have?";
 
 /// A reply of `model` with `content` blocks (JSON) and `stop`.
-fn reply_blocks(model: &str, content: Value, stop: &str) -> String {
+pub(super) fn reply_blocks(model: &str, content: Value, stop: &str) -> String {
     json!({
         "id": "msg_test", "type": "message", "role": "assistant", "model": model,
         "content": content, "stop_reason": stop,
@@ -40,7 +42,7 @@ fn reply_blocks(model: &str, content: Value, stop: &str) -> String {
 }
 
 /// T's reply with one text block.
-fn t_reply(text: &str, stop: &str) -> String {
+pub(super) fn t_reply(text: &str, stop: &str) -> String {
     reply_blocks(
         "claude-haiku-5-5",
         json!([{"type": "text", "text": text}]),
@@ -49,7 +51,7 @@ fn t_reply(text: &str, stop: &str) -> String {
 }
 
 /// S's reply with one text block.
-fn s_reply(text: &str, stop: &str) -> String {
+pub(super) fn s_reply(text: &str, stop: &str) -> String {
     reply_blocks(
         "claude-opus-5-5",
         json!([{"type": "text", "text": text}]),
@@ -57,12 +59,16 @@ fn s_reply(text: &str, stop: &str) -> String {
     )
 }
 
-fn free_client(fake: &Arc<FakeTransport>) -> Arc<LlmClient> {
+pub(super) fn free_client(fake: &Arc<FakeTransport>) -> Arc<LlmClient> {
     Arc::new(LlmClient::fake(RoleConfigs::defaults(), Arc::clone(fake)))
 }
 
 /// A paid client whose guard has `run_cap` micro-dollars, its ledger in `dir`.
-fn paid_client(fake: &Arc<FakeTransport>, dir: &tempfile::TempDir, run_cap: u64) -> Arc<LlmClient> {
+pub(super) fn paid_client(
+    fake: &Arc<FakeTransport>,
+    dir: &tempfile::TempDir,
+    run_cap: u64,
+) -> Arc<LlmClient> {
     let ledger_path = dir.path().join("ledger.jsonl");
     let config = BudgetConfig {
         run_cap: MicroUsd(run_cap),
@@ -79,7 +85,7 @@ fn paid_client(fake: &Arc<FakeTransport>, dir: &tempfile::TempDir, run_cap: u64)
     ))
 }
 
-fn apples() -> Arc<arc_build::EntryRecord> {
+pub(super) fn apples() -> Arc<arc_build::EntryRecord> {
     let n = contract(Kind::Integer, Shape::Scalar, Some(0), None);
     entry(
         "Tom has {{1}} apples and buys {{2}} more. How many apples does he have?",
@@ -90,12 +96,12 @@ fn apples() -> Arc<arc_build::EntryRecord> {
 }
 
 /// The cap used where the cap is not under test: far above S's worst case.
-fn roomy() -> MaxServeCost {
+pub(super) fn roomy() -> MaxServeCost {
     MaxServeCost::new(MicroUsd(5_000_000)).unwrap()
 }
 
 /// S's worst case for `question` under `client`'s S config, at the guard's prices.
-fn worst(client: &LlmClient, question: &str) -> MicroUsd {
+pub(super) fn worst(client: &LlmClient, question: &str) -> MicroUsd {
     let call = SourceCall::new(client, question).unwrap();
     PriceTable::bundled()
         .unwrap()
@@ -103,9 +109,13 @@ fn worst(client: &LlmClient, question: &str) -> MicroUsd {
         .unwrap()
 }
 
-fn budget_for(client: &Arc<LlmClient>, cap: MaxServeCost, question: &str) -> ServeBudget {
+pub(super) fn budget_for(
+    client: &Arc<LlmClient>,
+    cap: MaxServeCost,
+    question: &str,
+) -> ServeBudget {
     let source = SourceCall::new(client, question).unwrap();
-    ServeBudget::new(cap, &source, client, &BuilderConfig::default()).unwrap()
+    ServeBudget::new(cap, source, client, &BuilderConfig::default()).unwrap()
 }
 
 fn t_request_text(req: &MessagesRequest) -> String {
@@ -140,7 +150,7 @@ fn the_default_cap_covers_s_worst_case_for_a_short_question() {
     let source = SourceCall::new(&client, QUESTION).unwrap();
     let budget = ServeBudget::new(
         MaxServeCost::default(),
-        &source,
+        source,
         &client,
         &BuilderConfig::default(),
     )
@@ -159,7 +169,7 @@ fn s_worst_case_above_the_cap_is_refused_before_any_call() {
     let w = worst(&client, QUESTION);
     let cap = MaxServeCost::new(MicroUsd(w.0 - 1)).unwrap();
     let source = SourceCall::new(&client, QUESTION).unwrap();
-    match ServeBudget::new(cap, &source, &client, &BuilderConfig::default()) {
+    match ServeBudget::new(cap, source, &client, &BuilderConfig::default()) {
         Err(ServeError::CapTooSmall { worst, cap }) => {
             assert_eq!((worst, cap), (w, MicroUsd(w.0 - 1)));
         }
@@ -167,7 +177,8 @@ fn s_worst_case_above_the_cap_is_refused_before_any_call() {
     }
     // Exactly the worst case fits, with nothing left for the cache path.
     let exact = MaxServeCost::new(w).unwrap();
-    let budget = ServeBudget::new(exact, &source, &client, &BuilderConfig::default()).unwrap();
+    let source = SourceCall::new(&client, QUESTION).unwrap();
+    let budget = ServeBudget::new(exact, source, &client, &BuilderConfig::default()).unwrap();
     assert_eq!(budget.cache_share(), MicroUsd::ZERO);
     assert_eq!(fake.calls(), 0);
 }
@@ -179,8 +190,8 @@ fn an_unpriced_s_model_is_refused_before_any_call() {
     roles.get_mut(Role::Source).model = "claude-unknown-9".to_owned();
     let client = Arc::new(LlmClient::fake(roles, Arc::clone(&fake)));
     let source = SourceCall::new(&client, QUESTION).unwrap();
-    let r = ServeBudget::new(roomy(), &source, &client, &BuilderConfig::default());
-    assert!(matches!(r, Err(ServeError::Unpriced(_))), "{r:?}");
+    let r = ServeBudget::new(roomy(), source, &client, &BuilderConfig::default());
+    assert!(matches!(r, Err(ServeError::Unpriced { .. })), "{r:?}");
     assert_eq!(fake.calls(), 0);
 }
 
@@ -220,10 +231,7 @@ async fn t_and_the_equivalence_call_share_the_cache_path_budget() {
         r#"{"same_question": true, "differences": []}"#,
         "end_turn",
     ));
-    equivalence(&alone, &reworded(), REWORDED)
-        .await
-        .unwrap()
-        .unwrap();
+    judge(&alone, &reworded()).await.unwrap().unwrap();
     // After an extraction that used T's whole output allowance, it does not.
     let budget = budget_for(&client, cap, REWORDED);
     let max_tokens = RoleConfigs::defaults().get(Role::Target).max_tokens;
@@ -243,7 +251,7 @@ async fn t_and_the_equivalence_call_share_the_cache_path_budget() {
     let checked = check(&apples(), REWORDED, values, CAP).unwrap();
     assert!(!checked.fast_accept());
     let calls = fake.calls();
-    let r = equivalence(&budget, &checked, REWORDED).await.unwrap();
+    let r = judge(&budget, &checked).await.unwrap();
     assert_eq!(r.unwrap_err(), Reason::CacheCap);
     assert_eq!(fake.calls(), calls, "the equivalence call was not sent");
 }
@@ -255,8 +263,10 @@ async fn a_guard_refusal_of_s_is_a_budget_error() {
     // The guard's run cap is below S's worst case: the guard refuses S, nothing is sent.
     let client = paid_client(&fake, &dir, 1_000);
     let source = SourceCall::new(&client, QUESTION).unwrap();
+    // The per-serve cap admits S's worst case; the guard's run cap does not.
+    let budget = ServeBudget::new(roomy(), source, &client, &BuilderConfig::default()).unwrap();
     fake.push_raw(s_reply("4 + 7 = 11. The answer is 11.", "end_turn"));
-    match source.send(&client).await {
+    match budget.send_source().await {
         Err(ServeError::Budget {
             call: Call::Source, ..
         }) => {}
@@ -391,23 +401,23 @@ async fn a_t_replay_miss_is_an_error_not_a_fallback() {
 // ---- E4: the equivalence call ----
 
 /// A reworded question checked against [`apples`]: no fast accept, so T is asked.
-fn reworded() -> crate::Checked {
+pub(super) fn reworded() -> crate::Checked {
     let checked = check(&apples(), REWORDED, outputs(&[json!(7), json!(4)]), CAP).unwrap();
     assert!(!checked.fast_accept());
     checked
 }
 
-async fn verdict(reply: String) -> (Result<crate::Equivalence, Reason>, Arc<FakeTransport>) {
+async fn verdict(reply: String) -> (Result<Equivalence, Reason>, Arc<FakeTransport>) {
     let fake = Arc::new(FakeTransport::new());
     let client = free_client(&fake);
     let budget = budget_for(&client, roomy(), REWORDED);
     fake.push_raw(reply);
-    let r = equivalence(&budget, &reworded(), REWORDED).await.unwrap();
+    let r = judge(&budget, &reworded()).await.unwrap();
     (r, fake)
 }
 
 /// The acceptance of [`reworded`] under T's verdict.
-fn accepted(v: Result<crate::Equivalence, Reason>) -> Result<(), Reason> {
+fn accepted(v: Result<Equivalence, Reason>) -> Result<(), Reason> {
     let checked = reworded();
     let answered = checked.answer(&json!({"answer": 11}).as_object().unwrap().clone());
     let verdict = v?;
@@ -554,7 +564,7 @@ async fn an_equivalence_transport_error_is_an_error_not_a_fallback() {
         message: "down".to_owned(),
         sent: true,
     });
-    match equivalence(&budget, &reworded(), REWORDED).await {
+    match judge(&budget, &reworded()).await {
         Err(ServeError::Model {
             call: Call::Equivalence,
             ..
@@ -565,14 +575,13 @@ async fn an_equivalence_transport_error_is_an_error_not_a_fallback() {
 
 // ---- E5: S ----
 
-async fn ask_s(reply: String) -> (Result<crate::SourceAnswer, ServeError>, Arc<FakeTransport>) {
+pub(super) async fn ask_s(
+    reply: String,
+) -> (Result<crate::SourceAnswer, ServeError>, Arc<FakeTransport>) {
     let fake = Arc::new(FakeTransport::new());
     let client = free_client(&fake);
     fake.push_raw(reply);
-    let r = SourceCall::new(&client, QUESTION)
-        .unwrap()
-        .send(&client)
-        .await;
+    let r = budget_for(&client, roomy(), QUESTION).send_source().await;
     (r, fake)
 }
 
@@ -624,8 +633,9 @@ fn the_answer_line_rules() {
     assert_eq!(answer_line(&long), None);
     let fits = format!("The answer is {}.", "9".repeat(256));
     assert_eq!(answer_line(&fits).map(str::len), Some(256));
-    // An over-long last line does not hide an earlier one.
-    assert_eq!(answer_line(&format!("The answer is 5.\n{long}")), Some("5"));
+    // Lead ruling (r3, item 13): an over-long X on the last matching line means no answer
+    // line; an earlier draft is never used instead.
+    assert_eq!(answer_line(&format!("The answer is 5.\n{long}")), None);
 }
 
 #[tokio::test]
@@ -682,10 +692,7 @@ async fn s_failures_are_errors() {
         message: "down".to_owned(),
         sent: true,
     });
-    let r = SourceCall::new(&client, QUESTION)
-        .unwrap()
-        .send(&client)
-        .await;
+    let r = budget_for(&client, roomy(), QUESTION).send_source().await;
     assert!(
         matches!(
             r,
