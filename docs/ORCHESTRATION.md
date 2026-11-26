@@ -162,36 +162,41 @@ the headers of `scripts/gate` and `scripts/lib/gate-lib.sh`).
    **Codex before `ready`.** Once its `gate test` passed and its head is pushed, every
    assignment runs `scripts/codex-review pr <n> --head <pushed-sha> --comment` once before
    `mark-ready`, in the background, and waits for it (`CODEX_REVIEW_TIMEOUT` caps it, default
-   30 min); a fix round or any later assignment adds `--since <reviewed-head>`, the head the
-   latest review round reviewed, which every fix brief names. It fixes the findings it agrees
-   with (each fix passes `gate test` and is pushed) and does not run Codex again on that
-   assignment. The PR description's **"Codex before ready"** section gets one entry per token:
-   the reviewed SHA and the comment's link (or "not posted", why, and the local report path),
-   then every finding as *fixed* (the commit) or *rejected* (a concrete reason: code or test
-   evidence, or why it is out of scope); no findings is a valid entry. Codex never blocks
-   `ready`: exit 75 is written there as "Codex quota exhausted (exit 75)", a time-out (exit 124)
-   or any other failure with its exit code, and the implementer goes on to `mark-ready`. No
-   retries, save one run without `--since` when `--since` is refused (e.g. the reviewed head is
-   no longer an ancestor after a rebase). `[none]`
+   30 min). Rounds: round 1 is every assignment before the first review; fix round *k* is every
+   assignment after review round *k*. A fix-round assignment adds `--since <reviewed-head>`, the
+   head review round *k* reviewed, which every fix brief names; a round-1 assignment (a round-1
+   hand-off successor included) runs the full-diff form, and its brief names no `--since`. It
+   fixes the findings it agrees with (each fix passes `gate test` and is pushed) and does not run
+   Codex again on that assignment. The PR description's **"Codex before ready"** section gets one
+   entry per token, naming the token and the round: the reviewed SHA and the comment's link (or
+   "not posted", why, and the local report path), then every finding as *fixed* (the commit) or
+   *rejected* (a concrete reason: code or test evidence, or why it is out of scope); no findings
+   is a valid entry. Codex never blocks `ready`: exit 75 is written there as "Codex quota
+   exhausted (exit 75)", a time-out (exit 124) or any other failure with its exit code, and the
+   implementer goes on to `mark-ready`. No retries, save one run without `--since` when `--since`
+   is refused (e.g. the reviewed head is no longer an ancestor after a rebase, or `main`'s later
+   changes conflict with it). `[none]`
 4. **Review.** When `scripts/wait-pr <n> --ready <token>` prints the head, spawn the slice's
    reviewers at that SHA in parallel, in one message (matrix below): each brief carries the SHA
    wait-pr printed, and reviewers pass it to `scripts/review-copy <n> <agent> <sha>`, which refuses
    a moved head. Run `scripts/codex-review pr <n> --head <sha> --comment` (full diff) next to
-   them. When the implementer already ran Codex on that head, the saved report is reused: the
-   independent read of that head is then the Claude reviewers' and the triage of the rejected
-   pre-`ready` findings (step 5). `[none]` Don't wait for CI.
+   them. When the implementer already ran Codex on that head with the same focus (here and in
+   round 2, Reviewers), the saved report is reused: the independent read of that head is then
+   the Claude reviewers' and the triage of the rejected pre-`ready` findings (step 5). Exit 75,
+   124 or any other failure of the lead's run: say so in the PR with the exit code and go on
+   without it. `[none]` Don't wait for CI.
 5. **Triage.** Every confirmed finding gets a disposition. Fix it in this slice if the diff
    introduced it, the spec's criteria cover it, or the diff newly reaches it; on money and sandbox
    slices fix every confirmed blocker and major. Otherwise propose a deferral in the PR (the
    finding, why it is out of scope, the slice or milestone that will touch that code); the
    manager records accepted ones in `docs/PLAN.md`, Follow-ups. `[none]` Triage covers the
    implementer's pre-`ready` Codex findings (step 3): every *rejected* one is checked like any
-   other finding (confirm and fix, or dismiss with its reason in the PR) and listed in the triage
-   table with the source "Codex (pre-ready)"; *fixed* ones need only the review of their head.
-   `[none]` Send fixes to a
-   **fresh** implementer (step 3: new worktree, new token; Context budget), briefed with the spec,
-   the PR number and the reviewed head SHA (its `--since`), the triaged findings with dispositions, and the PR's "Notes for the
-   next implementer". Resume the previous implementer with `SendMessage` only if it stopped before
+   other finding (confirm and fix, or dismiss with its reason in the PR) and listed, with the
+   source "Codex (pre-ready)", in the lead's triage comment on the PR (its table of findings and
+   dispositions); *fixed* ones need only the review of their head. `[none]` Send fixes to a
+   **fresh** implementer (step 3: new worktree, new token; Context budget), briefed with the
+   spec, the PR number and the reviewed head SHA (its `--since`), the triaged findings with
+   dispositions, and the PR's "Notes for the next implementer". Resume the previous implementer with `SendMessage` only if it stopped before
    its own `gate test` pass or `mark-ready` marker on that assignment and not because of the context
    budget (it was below ~250k, checked with `scripts/context-budget <id>`); one that handed off at
    the threshold is never resumed. `[none]` Round 2 is targeted (Reviewers). Round-2 minors go out as one cleanup push the lead checks
@@ -253,8 +258,9 @@ out of scope: it compacts, and its ~40% rule (Manager, Checkpoints) stays.
   or local commit SHA, its worktree path, what is left. That report, not `scripts/mark-ready`,
   ends the assignment: no marker for unfinished work. A Codex run in flight (Slice cycle, step 3)
   is never left behind: the implementer waits for it and records it in the PR's "Codex before
-  ready" section before its report; a successor in the same round reads that section (not the
-  report) and runs Codex only if no entry records a run for that round.
+  ready" section before its report; a successor in the same round (round 1 or fix round *k*, as
+  step 3 defines them) reads that section (not the report) and runs Codex only if no entry
+  names a run for that round. `[none]`
   When the `SubagentStop` hook blocks that first stop (no pass stamp), it stops again at once
   without running the gate; the second stop is let through (Hooks). Worktrees share one object
   store, so the lead checks the SHA resolves (`git cat-file -e <sha>`) and spawns a fresh
@@ -384,7 +390,8 @@ agent file, `.claude/agents/reviewer-*.md`.
   survivor, confirming with code or a test, or dismissing with a reason in the PR. It never runs
   in tests or gates. It runs before `ready` (every implementer assignment, Slice cycle step 3)
   and in rounds 1 and 2 (the lead). Exit 75 means the plan quota ran out: say so in the PR and go
-  on without it. If that keeps happening, the manager limits it to money, sandbox, generated-code
+  on without it; a time-out (exit 124) or any other failure likewise, with its exit code. If quota
+  exhaustion keeps happening, the manager limits it to money, sandbox, generated-code
   and secrets slices plus slices over ~300 production lines, the pre-`ready` runs first, and
   records that in `manager.md`. `[none]`
 - **Re-measure Codex before `ready`.** After the next 5 code slices under step 3's pre-`ready`
@@ -396,8 +403,10 @@ agent file, `.claude/agents/reviewer-*.md`.
   full round 2 of the types they ran. Resume round-1 reviewers with `SendMessage`, unless one is
   past ~250k context (`scripts/context-budget <id>`, Context budget): spawn a fresh one instead.
   Next to them the lead runs `scripts/codex-review pr <n> --head <sha> --since <round-1 ready
-  head> --comment` on the round-2 head (once without `--since` if that is refused). The round-2
-  minors' cleanup push gets no lead Codex run. `[none]`
+  head> --comment` on the round-2 head (once without `--since` if that is refused). If the fix
+  implementer already ran that focus on that head, the saved report is reused and the
+  independent read is the reviewers' and the triage, as in step 4. The round-2 minors' cleanup
+  push gets no lead Codex run. `[none]`
 
 ## Cost hygiene
 Agents run on the user's subscription, but limits apply. Leads and reviewers get the spec and the

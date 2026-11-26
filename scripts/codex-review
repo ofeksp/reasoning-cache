@@ -10,7 +10,8 @@
 #        the head did not move during the review (and not twice for one head and focus).
 #        --since <full sha>: focus on this PR's own changes after that earlier reviewed head
 #        (changes merged in from origin/main left out), the full PR diff kept for context; refused
-#        (exit 1) unless it is an ancestor of the head and differs from it.
+#        (exit 1) unless it is a commit, an ancestor of the head and not the head, and unless
+#        origin/main's changes merge cleanly into it (a conflict there: run without --since).
 #   scripts/codex-review spec <path> [<ref>]       review a committed spec or design doc (default HEAD)
 #   scripts/codex-review draft <brief> [<ref>]     an independent design draft for a D4 slice brief
 #   scripts/codex-review milestone <M#> [<ref>]    whole-milestone review of the code (default origin/main)
@@ -20,8 +21,12 @@
 #                                 default model is unavailable)
 #   CODEX_REVIEW_EFFORT=<level>   reasoning effort, default high
 #   CODEX_REVIEW_FRESH=1          ignore a saved report for the same inputs
-#   CODEX_REVIEW_TIMEOUT=<s>      wall-clock cap on the Codex run in seconds, default 1800; one cap
-#                                 for both attempts when the model fallback retries. Past it: exit 124
+#   CODEX_REVIEW_TIMEOUT=<s>      wall-clock cap in seconds, default 1800, counted from the
+#                                 `codex login status` check: one cap for it and both attempts when
+#                                 the model fallback retries. Past it: exit 124. Known limits: a
+#                                 SIGKILL to this script (or its process group) leaves Codex running
+#                                 uncapped (TERM, INT and HUP stop it); a Codex descendant that moves
+#                                 to another process group survives the stop.
 #   Saved reports are keyed on a hash of every input: mode, label, path, PR number, SHA, model,
 #   effort and prompt version, plus the --since SHA when it is given.
 #
@@ -51,16 +56,59 @@ prompt_version=3
 paper_url="https://arxiv.org/html/2611.09891v1"
 paper_sha256="e1d8715e2e169ffd639d8e4f1b2933e6505c6413f0c7644d01175308bddaf453"
 
-usage() { sed -n '6,26p' "$0" >&2; exit 64; }
+usage() { sed -n '6,31p' "$0" >&2; exit 64; }
 die() { echo "codex-review: $*" >&2; exit 1; }
 mode="${1:-}"; shift || true
 cap="${CODEX_REVIEW_TIMEOUT:-1800}"; [[ "$cap" =~ ^[1-9][0-9]{0,5}$ ]] || usage
 command -v codex >/dev/null 2>&1 || { echo "missing tool: codex (Codex CLI)" >&2; exit 127; }
 command -v gitleaks >/dev/null 2>&1 || { echo "missing tool: gitleaks" >&2; exit 127; }
 codex_env() { env -u OPENAI_API_KEY -u CODEX_API_KEY codex "$@"; }
+
+# The wall-clock cap (S7) on every Codex process this script starts. Each starts in its own
+# process group (job control on for that one spawn, so its group id is its PID); past the cap
+# that group, and only it, gets TERM, then KILL after 5 s. macOS has no timeout(1), so the script
+# polls. SECONDS counts from the login check, so the check, the review and the model-fallback
+# retry share one cap. The EXIT trap (also run on TERM, INT and HUP) stops a group still running.
+work="" repo="" codex_pid="" timed_out=""
+stop_codex() {
+  local i
+  kill -TERM -- "-$codex_pid" 2>/dev/null || true
+  for ((i = 0; i < 50; i++)); do kill -0 -- "-$codex_pid" 2>/dev/null || break; sleep 0.1; done
+  kill -KILL -- "-$codex_pid" 2>/dev/null || true
+  wait "$codex_pid" 2>/dev/null || true
+  codex_pid=""
+}
+cleanup() {
+  [[ -n "$codex_pid" ]] && stop_codex
+  [[ -n "$work" ]] || return 0
+  [[ -z "$repo" ]] || git -C "$repo" worktree remove --force "$work/tree" >/dev/null 2>&1 || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM; trap 'exit 130' INT; trap 'exit 129' HUP
+capped() { # log-file cmd...: run cmd under the cap, all output to log-file; 124 = timed out
+  local log="$1" rc=0; shift
+  set -m
+  "$@" </dev/null >"$log" 2>&1 &
+  codex_pid=$!
+  set +m
+  while kill -0 "$codex_pid" 2>/dev/null; do
+    if ((SECONDS > cap)); then stop_codex; timed_out=1; return 124; fi
+    sleep 0.1
+  done
+  wait "$codex_pid" 2>/dev/null || rc=$?
+  codex_pid=""
+  return "$rc"
+}
+work="$(mktemp -d "${TMPDIR:-/tmp}/codex-review.XXXXXX")"
+SECONDS=0
 # Subscription login only: an API-key login would bill OpenAI API credits outside any guard.
-login="$(codex_env login status 2>&1 </dev/null || true)"
-grep -qx 'Logged in using ChatGPT' <<<"$login" ||
+capped "$work/login" codex_env login status || true
+[[ -z "$timed_out" ]] || {
+  echo "codex-review: the Codex login check timed out after CODEX_REVIEW_TIMEOUT=${cap}s (stopped); not run" >&2
+  exit 124
+}
+grep -qx 'Logged in using ChatGPT' "$work/login" ||
   die "Codex must be logged in with ChatGPT (codex login), not an API key or nothing; not run"
 repo="$(git rev-parse --show-toplevel)"
 git -C "$repo" fetch --quiet origin main
@@ -89,11 +137,27 @@ case "$mode" in
     [[ -z "$expect_head" || "$sha" == "$expect_head" ]] || die "PR #$n head is $sha, not $expect_head: not run"
     git -C "$repo" fetch --quiet origin "pull/$n/head"
     [[ "$(git -C "$repo" rev-parse FETCH_HEAD)" == "$sha" ]] || die "fetched head differs from PR #$n head $sha; retry"
+    base="$(git -C "$repo" merge-base origin/main "$sha")"
     if [[ -n "$since" ]]; then
-      git -C "$repo" cat-file -e "$since^{commit}" 2>/dev/null || die "--since $since: no such commit; not run"
+      [[ "$(git -C "$repo" cat-file -t "$since" 2>/dev/null)" == commit ]] ||
+        die "--since $since: no such commit (a tag or other object is refused); not run"
       [[ "$since" != "$sha" ]] || die "--since $since is the head itself; not run"
       git -C "$repo" merge-base --is-ancestor "$since" "$sha" ||
         die "--since $since is not an ancestor of the head $sha (rebased?); not run"
+      # The focus is this PR's own changes after $since. If origin/main was merged in after it,
+      # diff against $since with that main merged in (a tree git builds, never checked out), so
+      # main's changes stay out of the focus while merge resolutions stay in. If that merge
+      # conflicts there is no such tree (a conflicted one puts main's changes in the focus):
+      # refuse, and the caller runs once without --since (docs/ORCHESTRATION.md, step 3).
+      from="$since"
+      if ! git -C "$repo" merge-base --is-ancestor "$base" "$since"; then
+        mt=0; from="$(git -C "$repo" merge-tree --write-tree "$since" "$base" 2>/dev/null)" || mt=$?
+        ((mt != 1)) ||
+          die "--since $since: origin/main's later changes conflict with it, so the focus cannot leave them out; run without --since"
+        from="${from%%$'\n'*}"
+        [[ "$mt" == 0 && "$from" =~ ^[0-9a-f]{40}$ ]] ||
+          die "could not build the --since focus (git merge-tree exit $mt); not run"
+      fi
     fi
     label="pr-$n" ;;
   spec|draft)
@@ -145,13 +209,6 @@ if [[ -s "$report" && "${CODEX_REVIEW_FRESH:-}" != 1 ]]; then
   finish "$report" ""
 fi
 
-work="$(mktemp -d "${TMPDIR:-/tmp}/codex-review-$label.XXXXXX")"
-codex_pid=""
-cleanup() {
-  [[ -n "$codex_pid" ]] && stop_codex
-  git -C "$repo" worktree remove --force "$work/tree" >/dev/null 2>&1 || true; rm -rf "$work"
-}
-trap cleanup EXIT
 git -C "$repo" worktree add --quiet --detach "$work/tree" "$sha"
 [[ ! -e "$work/tree/.env" ]] || die "refusing: .env present in the review tree"
 
@@ -211,7 +268,6 @@ evidence, and a suggested fix. Start with a one-line summary of counts by severi
 
 case "$mode" in
   pr)
-    base="$(git -C "$repo" merge-base origin/main "$sha")"
     prompt="$context
 
 $review_rules
@@ -221,14 +277,6 @@ Scope: pull request #$n, the diff $base..$sha (run: git diff $base $sha). Its sl
 docs/slices/**/*.md file the diff adds or changes; check every acceptance criterion against the code
 and tests, then hunt for bugs in the changed code and its callers."
     if [[ -n "$since" ]]; then
-      # The focus is this PR's own changes after $since. If origin/main was merged in after it,
-      # diff against $since with that main merged in (a tree git builds, never checked out), so
-      # main's changes stay out of the focus while merge resolutions stay in.
-      from="$since"
-      if ! git -C "$repo" merge-base --is-ancestor "$base" "$since"; then
-        from="$(git -C "$repo" merge-tree --write-tree "$since" "$base" | head -n 1)" || true
-        [[ "$from" =~ ^[0-9a-f]{40}$ ]] || die "could not build the --since focus; not run"
-      fi
       prompt="$prompt
 Focus (run: git diff $from $sha): these are fixes made after an earlier review of commit
 $since. The focus is this PR's own changes since then; changes merged in from main are not in it.
@@ -278,36 +326,14 @@ skipped or only claimed. For each: the report line it concerns, what is wrong or
 evidence. Zero items is a valid answer. No code review. Markdown." ;;
 esac
 
-# The wall-clock cap (S7): Codex starts in its own process group (job control on for that one
-# spawn, so its group id is its PID); past the cap that group, and only it, gets TERM, then KILL
-# after 5 s. macOS has no timeout(1), so the script polls. SECONDS counts from the first attempt:
-# the model-fallback retry shares the cap.
-stop_codex() {
-  local i
-  kill -TERM -- "-$codex_pid" 2>/dev/null || true
-  for ((i = 0; i < 50; i++)); do kill -0 -- "-$codex_pid" 2>/dev/null || break; sleep 0.1; done
-  kill -KILL -- "-$codex_pid" 2>/dev/null || true
-  wait "$codex_pid" 2>/dev/null || true
-  codex_pid=""
-}
-run() {
+run() { # model: one Codex attempt under the cap (capped, above); a time-out exits 124
   local rc=0
-  set -m
-  codex_env exec --model "$1" --sandbox read-only --ephemeral --skip-git-repo-check \
+  capped "$work/log" codex_env exec --model "$1" --sandbox read-only --ephemeral --skip-git-repo-check \
     -c "model_reasoning_effort=\"$effort\"" \
     -c 'shell_environment_policy.inherit="core"' \
-    --cd "$work/tree" --output-last-message "$work/body.md" "$prompt" </dev/null >"$work/log" 2>&1 &
-  codex_pid=$!
-  set +m
-  while kill -0 "$codex_pid" 2>/dev/null; do
-    if ((SECONDS > cap)); then
-      stop_codex
-      failed "Codex timed out after CODEX_REVIEW_TIMEOUT=${cap}s (stopped, nothing saved or posted)" 124
-    fi
-    sleep 0.1
-  done
-  wait "$codex_pid" 2>/dev/null || rc=$?
-  codex_pid=""
+    --cd "$work/tree" --output-last-message "$work/body.md" "$prompt" || rc=$?
+  [[ -z "$timed_out" ]] ||
+    failed "Codex timed out after CODEX_REVIEW_TIMEOUT=${cap}s (stopped, nothing saved or posted)" 124
   return "$rc"
 }
 # Classify from the terminal error only: the transcript before it holds repository text and tool
@@ -322,7 +348,6 @@ failed() { # why [exit code, default 1]: keep the log private, never print it
   exit "${2:-1}"
 }
 echo "codex-review: $label at $sha${focus} with $model (this takes a while; cap ${cap}s)" >&2
-SECONDS=0
 if ! run "$model"; then
   quota_hit && { echo "codex-review: Codex quota exhausted; not retried" >&2; exit 75; }
   if [[ -z "${CODEX_REVIEW_MODEL:-}" ]] && model_missing; then

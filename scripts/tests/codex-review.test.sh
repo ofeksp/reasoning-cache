@@ -14,6 +14,9 @@ cp "$here/stub-gh" "$bin/gh"
 cat >"$bin/codex" <<'STUB'
 #!/usr/bin/env bash
 if [[ "${1:-} ${2:-}" == "login status" ]]; then
+  if [[ -e "$STUB_DIR/login-sleep" ]]; then # a hung login check
+    sleep 60 & echo "$!" >"$STUB_DIR/codex-child"; echo "$$" >"$STUB_DIR/codex-pid"; wait; exit 0
+  fi
   if [[ -e "$STUB_DIR/login-status" ]]; then cat "$STUB_DIR/login-status"; else echo "Logged in using ChatGPT"; fi
   exit 0
 fi
@@ -21,6 +24,12 @@ model="" out=""
 printf '%s' "${!#}" >"$STUB_DIR/prompt"
 while (($#)); do case "$1" in --model) model="$2"; shift 2 ;; --output-last-message) out="$2"; shift 2 ;; *) shift ;; esac; done
 echo "$model" >>"$STUB_DIR/codex-calls"
+if [[ -e "$STUB_DIR/codex-slowfail-$model" ]]; then # unavailable, but only after N seconds
+  sleep "$(cat "$STUB_DIR/codex-slowfail-$model")"; echo "Error: model $model not found"; exit 1
+fi
+if [[ -e "$STUB_DIR/codex-stubborn" ]]; then # ignores TERM, and so does its child
+  trap '' TERM; sleep 60 & echo "$!" >"$STUB_DIR/codex-child"; echo "$$" >"$STUB_DIR/codex-pid"; wait; exit 0
+fi
 if [[ -e "$STUB_DIR/codex-sleep" ]]; then # a hung run: it and a child outlive any short cap
   sleep 60 & echo "$!" >"$STUB_DIR/codex-child"; echo "$$" >"$STUB_DIR/codex-pid"; wait; exit 0
 fi
@@ -231,11 +240,62 @@ ok "S5: full-diff comment stops a second full-diff post" '[[ $got == 0 && ! -e "
 run pr 8 --since "$since" --comment
 ok "S5: a full-diff comment does not stop a focused post" '[[ $got == 0 && -s "$STUB_DIR/posted" ]]'
 
-reset; touch "$STUB_DIR/codex-sleep"; CODEX_REVIEW_TIMEOUT=1 run pr 7 --comment
-cpid="$(cat "$STUB_DIR/codex-pid" 2>/dev/null || echo 999999999)"; child="$(cat "$STUB_DIR/codex-child" 2>/dev/null || echo 999999999)"
+# S1: an annotated tag object naming the head is not a commit, so it is refused.
+git tag -a -m t tag8 "$h8"; tag8="$(git rev-parse tag8)"
+reset8; run pr 8 --since "$tag8"
+ok "S1: --since an annotated tag -> refused" '[[ $tag8 != "$h8" && $got == 1 && $(calls codex-calls) == 0 ]]'
+
+# S5: "already posted" reads a comment's first line only, not a mention of the head in its body.
+reset; run pr 7
+jq -n --arg h "## Codex review (gpt-6.2-astra, pr): pr-7 at \`$other\`" --arg s "$pr_sha" \
+  '[{body: ($h + "\n\ncompare with " + $s)}]' >"$STUB_DIR/comments.json"
+run pr 7 --comment
+ok "S5: a body mention of the head is not already posted" '[[ $got == 0 && -s "$STUB_DIR/posted" ]]'
+
+# S2: PR 10's reviewed head and a later origin/main commit change conf.txt differently; the PR
+# merges main, resolving the conflict, then fixes fix10.txt. Merging the reviewed head with the
+# new base conflicts, so there is no clean "main merged in" tree: --since is refused (exit 1,
+# Codex not started) and the R3/R5 single run without --since applies.
+git checkout -q -b pr10 "$(git rev-parse origin/main)"; echo a >conf.txt; git add conf.txt
+git commit -qm since10; s10="$(git rev-parse HEAD)"
+git checkout -q -b main10 origin/main; echo b >conf.txt; echo o >other.txt; git add -A
+git commit -qm main10; git push -q origin HEAD:main 2>/dev/null
+git checkout -q pr10; git merge -q --no-edit main10 >/dev/null 2>&1 || true
+echo r >conf.txt; git add conf.txt; git commit -qm resolve; echo f >fix10.txt; git add fix10.txt
+git commit -qm fix10; h10="$(git rev-parse HEAD)"; git push -q origin HEAD:refs/pull/10/head 2>/dev/null
+git fetch -q origin main
+reset; jq -n --arg h "$h10" '{headRefOid: $h, state: "OPEN"}' >"$STUB_DIR/pr-10.json"
+run pr 10 --since "$s10"
+ok "S2: a conflicting main merge -> --since refused" '[[ $got == 1 && $(calls codex-calls) == 0 ]] && grep -q "conflict" "$STUB_DIR/err"'
+run pr 10
+ok "S2: the same PR without --since runs" '[[ $got == 0 && $(calls codex-calls) == 1 ]]'
+
+# S7: the cap. Elapsed times are measured around the whole script; each bound is far below what
+# an uncapped run or a per-attempt cap takes, and well above a working cap's time.
+gone() { ! kill -0 "$1" 2>/dev/null; }
+pids() { cpid="$(cat "$STUB_DIR/codex-pid" 2>/dev/null || echo 999999999)"; child="$(cat "$STUB_DIR/codex-child" 2>/dev/null || echo 999999999)"; }
+reset; touch "$STUB_DIR/codex-sleep"; t0=$SECONDS; CODEX_REVIEW_TIMEOUT=1 run pr 7 --comment; el=$((SECONDS - t0)); pids
 ok "S7: past the cap -> exit 124, nothing saved or posted" '[[ $got == 124 && ! -e "$STUB_DIR/posted" && -z "$(ls "$cache"/*.md 2>/dev/null)" ]] && grep -q "timed out" "$STUB_DIR/err"'
-ok "S7: the Codex process and its child are gone" '! kill -0 "$cpid" 2>/dev/null && ! kill -0 "$child" 2>/dev/null'
+ok "S7: a hung Codex is stopped within 8 s at cap 1 (took ${el}s)" '[[ $el -lt 8 ]]'
+ok "S7: the Codex process and its child are gone" 'gone "$cpid" && gone "$child"'
 ok "S7: the log is kept private"        'log="$(ls "$cache"/*.log 2>/dev/null | head -1)"; [[ -n "$log" && "$(ls -l "$log" | cut -c1-10)" == "-rw-------" ]]'
+
+reset; echo 5 >"$STUB_DIR/codex-slowfail-gpt-6.2-astra"; touch "$STUB_DIR/codex-sleep"
+t0=$SECONDS; CODEX_REVIEW_TIMEOUT=6 run pr 7; el=$((SECONDS - t0)); pids
+ok "S7: the fallback retry shares the cap (took ${el}s, < 10)" '[[ $got == 124 && $(calls codex-calls) == 2 && $el -lt 10 ]] && gone "$cpid" && gone "$child"'
+
+reset; touch "$STUB_DIR/codex-stubborn"; t0=$SECONDS; CODEX_REVIEW_TIMEOUT=1 run pr 7; el=$((SECONDS - t0)); pids
+ok "S7: a TERM-ignoring Codex is killed (took ${el}s, < 12)" '[[ $got == 124 && $el -lt 12 ]] && gone "$cpid" && gone "$child"'
+
+reset; touch "$STUB_DIR/login-sleep"; t0=$SECONDS; CODEX_REVIEW_TIMEOUT=1 run pr 7 --comment; el=$((SECONDS - t0)); pids
+ok "S7: a hung login check is capped too (took ${el}s, < 8)" '[[ $got == 124 && $el -lt 8 && $(calls codex-calls) == 0 && ! -e "$STUB_DIR/posted" ]] && gone "$cpid" && gone "$child" && grep -q "timed out" "$STUB_DIR/err"'
+
+# TERM to the script itself (a caller giving up) stops the Codex group too: no orphan.
+reset; touch "$STUB_DIR/codex-sleep"
+CODEX_REVIEW_TIMEOUT=100 scripts/codex-review pr 7 >/dev/null 2>"$STUB_DIR/err" & spid=$!
+for ((i = 0; i < 100; i++)); do [[ -s "$STUB_DIR/codex-child" ]] && break; sleep 0.1; done
+kill -TERM "$spid"; wait "$spid" 2>/dev/null || true; pids
+ok "S7: TERM to the script leaves no Codex orphan" '[[ -s "$STUB_DIR/codex-child" ]] && gone "$cpid" && gone "$child"'
 for bad in 0 abc 1.5 -3 " 5"; do
   reset; CODEX_REVIEW_TIMEOUT="$bad" run pr 7
   ok "S7: CODEX_REVIEW_TIMEOUT='$bad' -> usage" '[[ $got == 64 && $(calls codex-calls) == 0 ]]'
