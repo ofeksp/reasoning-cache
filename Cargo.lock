@@ -179,6 +179,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "arc-serve"
+version = "0.1.0"
+dependencies = [
+ "arc-build",
+ "arc-core",
+ "arc-embed",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "assert-json-diff"
 version = "2.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

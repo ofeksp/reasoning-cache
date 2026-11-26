@@ -1,0 +1,27 @@
+[package]
+name = "arc-serve"
+description = "Invocation (paper §2.2.2 IS1–IS4): the checks that decide whether a cache answer is served (D67)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The entry record, its contracts, the shared contract check and D37's numeral matcher.
+arc-build.workspace = true
+# `meets_threshold` (D49), `Outputs`, the registry's error type.
+arc-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# `EntryRecord::for_tests`: hand-made entry records.
+arc-build = { workspace = true, features = ["test-support"] }
+# A test embedder that maps exact texts to chosen unit vectors (exact IS1 scores).
+arc-embed.workspace = true
+
+[lints]
+workspace = true

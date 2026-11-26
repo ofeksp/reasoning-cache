@@ -587,19 +587,24 @@ fn value_problems(id: &str, description: &str, params: &Parameters) -> Vec<Strin
     problems
 }
 
-/// One numeral of a description: its value, and its exact value when that is an integer
+/// One numeral of a text: its value, and its exact value when that is an integer
 /// (`1000`, `1,000`, `1000.0`, `1e3`, `9007199254740993e0`), computed from its digits.
-struct Numeral {
-    value: f64,
-    exact: Option<i128>,
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Numeral {
+    /// The value (the nearest `f64`).
+    pub value: f64,
+    /// The exact value when it is an integer that fits an `i128`.
+    pub exact: Option<i128>,
 }
 
 /// The value of every numeral in `text` that is not part of a word: an optional `-` or `\u{2212}`
 /// (not after a letter or digit), right before the digits or before one currency symbol
 /// (`-$5` is -5; D67 a), digits with optional thousands groups (`,` + exactly three
 /// digits), an optional `.` + digits, an optional exponent (`e` or `E`, an optional sign,
-/// digits; D57 o). A leading `.5` reads as 0.5.
-fn numerals(text: &str) -> Vec<Numeral> {
+/// digits; D57 o). A leading `.5` reads as 0.5. The D37 numeral matcher, public for serve's
+/// value accounting (D67 c).
+#[must_use]
+pub fn numerals(text: &str) -> Vec<Numeral> {
     let b = text.as_bytes();
     let word = |c: char| c.is_alphanumeric() || c == '_';
     let digit_at = |i: usize| b.get(i).is_some_and(u8::is_ascii_digit);
@@ -701,8 +706,10 @@ fn exact_integer(num: &str) -> Option<i128> {
 
 /// Whether `needle` occurs in `hay` as a standalone token: not inside a word, and not as the
 /// whole or fractional part of a longer decimal. Every occurrence is tried, overlapping ones
-/// included.
-fn contains_token(hay: &str, needle: &str) -> bool {
+/// included. Case-sensitive: callers lowercase both sides. Public for serve's text accounting
+/// (D67 c).
+#[must_use]
+pub fn contains_token(hay: &str, needle: &str) -> bool {
     let word = |c: char| c.is_alphanumeric() || c == '_';
     let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
     hay.char_indices()
