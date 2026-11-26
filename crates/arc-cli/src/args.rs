@@ -156,7 +156,8 @@ pub(crate) enum EmbedderSource {
 #[error("{0}")]
 pub(crate) struct UsageError(String);
 
-/// The value flags of `arc build`, in the order their values are checked.
+/// The value flags of `arc build`, only to register them: [`parse_build`] reads each value by
+/// name.
 const BUILD_VALUE_FLAGS: [&str; 9] = [
     "query",
     "transcript",
@@ -194,7 +195,7 @@ fn base(name: &'static str) -> ClapCommand {
 
 /// A flag with one value, taken as an OS string. Every use is collected, so a repeat is our
 /// error, not clap's; any value that starts with `-` is taken (`-x`, `-`), and the separated
-/// ones that look like flags are refused before clap runs ([`check_separated_values`]).
+/// ones that look like flags are refused before clap runs ([`check_raw`]).
 fn value_flag(name: &'static str) -> Arg {
     Arg::new(name)
         .long(name)
@@ -226,7 +227,7 @@ fn command() -> ClapCommand {
 }
 
 /// A clap error as our message (D53 a, amended M5/08a): clap's own text is never shown, only
-/// the refused argument, escaped.
+/// the refused argument, escaped, in one of our fixed forms.
 #[allow(clippy::needless_pass_by_value, reason = "the `map_err` callback")]
 fn clap_error(e: clap::Error) -> UsageError {
     let arg = match e.get(ContextKind::InvalidArg) {
@@ -234,7 +235,8 @@ fn clap_error(e: clap::Error) -> UsageError {
         _ => None,
     };
     usage(match (e.kind(), arg) {
-        (ErrorKind::UnknownArgument, Some(arg)) if arg.starts_with('-') => {
+        // A flag needs more than the `-`: a bare `-` is an argument.
+        (ErrorKind::UnknownArgument, Some(arg)) if arg.starts_with('-') && arg != "-" => {
             format!("unknown flag {}", display_safe(arg))
         }
         (ErrorKind::UnknownArgument, Some(arg)) => {
@@ -245,26 +247,38 @@ fn clap_error(e: clap::Error) -> UsageError {
             "{} takes no value",
             display_safe(arg.trim_end_matches("..."))
         ),
-        (_, Some(arg)) => format!("{}: invalid use", display_safe(arg)),
-        (_, None) => "invalid arguments".to_owned(),
+        // Defensive: no input reaches another kind with this command definition (the raw
+        // check answers missing values and non-UTF-8 subcommands), and clap names the argument
+        // in its rendered form (`--store <store>`), which is never shown.
+        _ => "invalid arguments".to_owned(),
     })
 }
 
-/// A separated value (`--store DIR`) that looks like a flag is refused: `--store --replay DIR`
-/// must not take `--replay` as the store and silently drop the replay (the paid client would be
-/// chosen). A value that starts with `--` is given attached: `--store=--replay`. clap cannot
-/// tell the two apart once parsed, so this runs on the raw arguments first, with the value
-/// flags taken from `cmd` and its subcommands; it stops at `--`. A value flag without a value is
-/// refused here too.
-fn check_separated_values(cmd: &ClapCommand, args: &[OsString]) -> Result<(), UsageError> {
+/// The raw arguments, checked before clap (D53 a, amended M5/08a):
+/// - A separated value (`--store DIR`) that looks like a flag is refused: `--store --replay
+///   DIR` must not take `--replay` as the store and silently drop the replay (the paid client
+///   would be chosen). A value that starts with `--` is given attached: `--store=--replay`.
+///   clap cannot tell the two apart once parsed. A value flag without a value is refused too.
+///   The value flags are taken from the subcommand; the check stops at a `--` after it.
+/// - A `--` before the subcommand is refused: clap would take the subcommand after it as an
+///   unknown (external) one and drop its arguments.
+/// - The first argument before the subcommand that is not a flag must name a subcommand: an
+///   unknown one is refused here, named and escaped (clap names no non-UTF-8 one).
+fn check_raw(cmd: &ClapCommand, args: &[OsString]) -> Result<(), UsageError> {
     let mut cmd = cmd;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
+        let top = cmd.has_subcommands();
         if arg == "--" {
+            if top {
+                return Err(usage("unexpected argument --".to_owned()));
+            }
             break;
         }
-        if let Some(sub) = cmd.find_subcommand(arg) {
-            cmd = sub;
+        if top && !arg.as_encoded_bytes().starts_with(b"-") {
+            cmd = cmd
+                .find_subcommand(arg)
+                .ok_or_else(|| usage(format!("unknown subcommand {}", safe_os(arg))))?;
             continue;
         }
         let Some(name) = arg.to_str().and_then(|a| a.strip_prefix("--")) else {
@@ -291,14 +305,27 @@ fn check_separated_values(cmd: &ClapCommand, args: &[OsString]) -> Result<(), Us
     Ok(())
 }
 
+/// An id the matches do not hold: a parser bug, an error and never "absent".
+#[allow(clippy::needless_pass_by_value, reason = "the `map_err` callback")]
+fn lookup_error(_: clap::parser::MatchesError) -> UsageError {
+    usage("invalid arguments".to_owned())
+}
+
 /// How often a counted flag was given.
-fn count(m: &ArgMatches, id: &str) -> u8 {
-    m.try_get_one::<u8>(id).ok().flatten().copied().unwrap_or(0)
+fn count(m: &ArgMatches, id: &str) -> Result<u8, UsageError> {
+    Ok(m.try_get_one::<u8>(id)
+        .map_err(lookup_error)?
+        .copied()
+        .unwrap_or(0))
 }
 
 /// The value of `--name`: given at most once, and UTF-8.
 fn single_value(m: &ArgMatches, name: &str) -> Result<Option<String>, UsageError> {
-    let mut values = m.try_get_raw(name).ok().flatten().into_iter().flatten();
+    let mut values = m
+        .try_get_raw(name)
+        .map_err(lookup_error)?
+        .into_iter()
+        .flatten();
     let Some(value) = values.next() else {
         return Ok(None);
     };
@@ -315,61 +342,82 @@ fn single_value(m: &ArgMatches, name: &str) -> Result<Option<String>, UsageError
 
 /// Parses `arc`'s arguments (without the program name).
 ///
+/// A usage error always wins over help: `-h`/`--help` are answered only for an otherwise
+/// valid command line (every value is checked; only the required flags and DIR are not asked
+/// for).
+///
 /// # Errors
-/// An unknown subcommand or flag, a missing or repeated flag, a missing or non-UTF-8 value.
+/// An unknown subcommand or flag, a missing or repeated flag, a missing or non-UTF-8 value, a
+/// `--` before the subcommand.
 pub(crate) fn parse(args: Vec<OsString>) -> Result<Command, UsageError> {
-    if let Some(first) = args.first().filter(|a| a.to_str().is_none()) {
-        // A non-UTF-8 first argument: clap would refuse it as a subcommand name with its own
-        // error; a flag-like one goes to clap, which names it lossily.
-        if !first.as_encoded_bytes().starts_with(b"-") {
-            return Err(usage(format!("unknown subcommand {}", safe_os(first))));
-        }
-    }
     let cmd = command();
-    check_separated_values(&cmd, &args)?;
+    check_raw(&cmd, &args)?;
     let m = cmd.try_get_matches_from(args).map_err(clap_error)?;
-    if count(&m, "help") > 0 {
-        return Ok(Command::Help);
-    }
+    let help = count(&m, "help")? > 0;
     match m.subcommand() {
+        None if help => Ok(Command::Help),
         None => Ok(Command::Roles),
-        Some(("build", m)) => parse_build(m),
-        Some(("container-context", m)) => match m.try_get_one::<OsString>("dir").ok().flatten() {
-            _ if count(m, "help") > 0 => Ok(Command::Help),
-            Some(dir) => dir
-                .to_str()
-                .map(|dir| Command::ContainerContext(PathBuf::from(dir)))
-                .ok_or_else(|| usage(format!("DIR is not valid UTF-8: {}", safe_os(dir)))),
-            None => Err(usage("missing container-context DIR".to_owned())),
-        },
+        Some(("build", m)) => parse_build(m, help),
+        Some(("container-context", m)) => {
+            let dir = m
+                .try_get_one::<OsString>("dir")
+                .map_err(lookup_error)?
+                .map(|dir| {
+                    dir.to_str()
+                        .map(PathBuf::from)
+                        .ok_or_else(|| usage(format!("DIR is not valid UTF-8: {}", safe_os(dir))))
+                })
+                .transpose()?;
+            if help || count(m, "help")? > 0 {
+                return Ok(Command::Help);
+            }
+            dir.map(Command::ContainerContext)
+                .ok_or_else(|| usage("missing container-context DIR".to_owned()))
+        }
+        // Defensive: the raw check refuses every unknown subcommand.
         Some((name, _)) => Err(usage(format!("unknown subcommand {}", display_safe(name)))),
     }
 }
 
-fn parse_build(m: &ArgMatches) -> Result<Command, UsageError> {
-    if count(m, "help") > 0 {
-        return Ok(Command::BuildHelp);
-    }
-    let mut values: [Option<String>; 9] = Default::default();
-    for (slot, name) in values.iter_mut().zip(BUILD_VALUE_FLAGS) {
-        *slot = single_value(m, name)?;
-    }
-    let [
-        query,
-        transcript,
-        golden,
-        store,
-        replay,
-        embedder,
-        dim,
-        record,
-        trace,
-    ] = values;
-    let primitives = match count(m, "primitives") {
+/// `arc build …`; `top_help`: `arc -h build …`, answered with the usage.
+fn parse_build(m: &ArgMatches, top_help: bool) -> Result<Command, UsageError> {
+    let help = count(m, "help")? > 0;
+    let query = single_value(m, "query")?;
+    let transcript = single_value(m, "transcript")?;
+    let golden = single_value(m, "golden")?;
+    let store = single_value(m, "store")?;
+    let replay = single_value(m, "replay")?;
+    let embedder = single_value(m, "embedder")?;
+    let dim = single_value(m, "embedding-dim")?;
+    let record = single_value(m, "record-embeddings")?;
+    let trace = single_value(m, "trace")?;
+    let primitives = match count(m, "primitives")? {
         0 => false,
         1 => true,
         _ => return Err(usage("--primitives given more than once".to_owned())),
     };
+    let options = || {
+        let embedder = embedder_source(embedder.as_deref(), replay.is_some())?;
+        let embedding_dim = embedding_dim(dim.as_deref())?;
+        let trace = trace_level(trace.as_deref())?;
+        if record.is_some() && embedder != EmbedderSource::Gemma {
+            return Err(usage(
+                "--record-embeddings records what the real model computes, so it needs \
+                 --embedder gemma (with --replay the default is recorded)"
+                    .to_owned(),
+            ));
+        }
+        Ok((embedder, embedding_dim, trace))
+    };
+    if top_help || help {
+        // A usage error wins over help: every value is checked as for a build.
+        options()?;
+        return Ok(if top_help {
+            Command::Help
+        } else {
+            Command::BuildHelp
+        });
+    }
     let required = |value: Option<String>, name: &str| {
         value
             .map(PathBuf::from)
@@ -378,16 +426,7 @@ fn parse_build(m: &ArgMatches) -> Result<Command, UsageError> {
     let query = required(query, "query")?;
     let transcript = required(transcript, "transcript")?;
     let golden = required(golden, "golden")?;
-    let embedder = embedder_source(embedder.as_deref(), replay.is_some())?;
-    let embedding_dim = embedding_dim(dim.as_deref())?;
-    let trace = trace_level(trace.as_deref())?;
-    if record.is_some() && embedder != EmbedderSource::Gemma {
-        return Err(usage(
-            "--record-embeddings records what the real model computes, so it needs --embedder \
-             gemma (with --replay the default is recorded)"
-                .to_owned(),
-        ));
-    }
+    let (embedder, embedding_dim, trace) = options()?;
     Ok(Command::Build(BuildArgs {
         query,
         transcript,
@@ -898,6 +937,14 @@ mod tests {
                 "DIR is not valid UTF-8: d\u{fffd}",
             ),
             (args(&["--help=1"]), "--help takes no value"),
+            // T-M1 (r2): a non-UTF-8 subcommand after a flag or `--` (clap: `InvalidUtf8`
+            // with no argument named).
+            (vec![os(b"-h"), os(b"\xff")], "unknown subcommand \u{fffd}"),
+            (vec![os(b"--"), os(b"\xff")], "unexpected argument --"),
+            (
+                vec![os(b"--help"), os(b"bu\xffild")],
+                "unknown subcommand bu\u{fffd}ild",
+            ),
         ];
         for (list, expected) in cases {
             let shown = format!("{list:?}");
@@ -1001,5 +1048,164 @@ mod tests {
             parse(args(&["container-context", "d"])).unwrap(),
             Command::ContainerContext("d".into())
         );
+    }
+
+    /// T-M1 (r2): the clap paths with no argument named give our exact message, naming it.
+    #[test]
+    fn a_non_utf8_subcommand_after_a_flag_is_named() {
+        assert_eq!(
+            err(vec![os(b"-h"), os(b"\xff")]),
+            "unknown subcommand \u{fffd}"
+        );
+        assert_eq!(
+            err(vec![os(b"--help"), os(b"bu\xffild")]),
+            "unknown subcommand bu\u{fffd}ild"
+        );
+        assert_eq!(err(vec![os(b"--"), os(b"\xff")]), "unexpected argument --");
+    }
+
+    /// T-m1 (r2): `-h`/`--help` after `container-context`, with or without DIR, is help.
+    #[test]
+    fn container_context_help() {
+        assert_eq!(
+            parse(args(&["container-context", "-h"])).unwrap(),
+            Command::Help
+        );
+        assert_eq!(
+            parse(args(&["container-context", "d", "--help"])).unwrap(),
+            Command::Help
+        );
+    }
+
+    /// T-m2 (r2): a `--` before the subcommand is refused; it would make clap take the
+    /// subcommand as an unknown (external) one and drop its arguments.
+    #[test]
+    fn a_double_dash_before_the_subcommand_is_refused() {
+        for list in [
+            &[
+                "--",
+                "build",
+                "--query",
+                "q",
+                "--transcript",
+                "t",
+                "--golden",
+                "g",
+            ][..],
+            &["--", "build", "--help"],
+            &["--", "container-context", "d"],
+            &["--"],
+            &["-h", "--", "build"],
+        ] {
+            assert_eq!(err(args(list)), "unexpected argument --", "{list:?}");
+        }
+        // After the subcommand, `--` is unchanged.
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--", "extra"]);
+        assert_eq!(err(args(&list)), "unexpected argument extra");
+    }
+
+    /// T-m3 (r2): a usage error always wins over help; help is answered only for an
+    /// otherwise valid command line (missing required flags aside).
+    #[test]
+    fn a_usage_error_wins_over_help() {
+        for (list, expected) in [
+            (
+                &["build", "--query", "a", "--query", "b", "--help"][..],
+                "--query given more than once",
+            ),
+            (&["build", "--help", "--query"], "--query: missing value"),
+            (&["build", "--help", "--bogus"], "unknown flag --bogus"),
+            (&["build", "--help", "extra"], "unexpected argument extra"),
+            (&["--help", "--bogus"], "unknown flag --bogus"),
+            (
+                &["build", "-h", "--primitives", "--primitives"],
+                "--primitives given more than once",
+            ),
+            (
+                &["build", "-h", "--embedder", "fake"],
+                "--embedder: unknown source fake; use gemma or recorded",
+            ),
+            (
+                &["build", "-h", "--embedder", "recorded"],
+                "--embedder recorded replays <replay DIR>/embeddings/, so it needs --replay DIR",
+            ),
+            (
+                &["build", "-h", "--embedding-dim", "7"],
+                "--embedding-dim: 7 is not one of 768, 512, 256, 128",
+            ),
+            (
+                &["build", "-h", "--trace", "loud"],
+                "--trace: unknown level loud; use error, warn, info, debug or trace",
+            ),
+            (
+                &["-h", "build", "--store", "a", "--store", "b"],
+                "--store given more than once",
+            ),
+            (&["-h", "frobnicate"], "unknown subcommand frobnicate"),
+            (
+                &["container-context", "a", "b", "-h"],
+                "unexpected argument b",
+            ),
+        ] {
+            assert_eq!(err(args(list)), expected, "{list:?}");
+        }
+        let mut list = args(&["build", "--help", "--store"]);
+        list.push(os(b"s\xff"));
+        assert_eq!(
+            err(list),
+            "--store: the value is not valid UTF-8: s\u{fffd}"
+        );
+        let list = vec![os(b"container-context"), os(b"d\xff"), os(b"-h")];
+        assert_eq!(err(list), "DIR is not valid UTF-8: d\u{fffd}");
+        // Valid values and a missing required flag still give help.
+        assert_eq!(
+            parse(args(&[
+                "build",
+                "-h",
+                "--replay",
+                "r",
+                "--embedder",
+                "recorded"
+            ]))
+            .unwrap(),
+            Command::BuildHelp
+        );
+        assert_eq!(
+            parse(args(&["-h", "build", "--store", "s"])).unwrap(),
+            Command::Help
+        );
+    }
+
+    /// T-N1 (r2): a bare `-` is an argument, not a flag.
+    #[test]
+    fn a_bare_dash_is_an_unexpected_argument() {
+        let mut list = REQUIRED.to_vec();
+        list.push("-");
+        assert_eq!(err(args(&list)), "unexpected argument -");
+    }
+
+    /// T-N3 (r2): a clap error is shown only through our own fixed texts; the fallback arms
+    /// never render clap's form of the argument.
+    #[test]
+    fn the_fallback_message_is_fixed() {
+        let e = ClapCommand::new("x")
+            .arg(Arg::new("store").long("store").num_args(1))
+            .no_binary_name(true)
+            .try_get_matches_from(["--store"])
+            .unwrap_err();
+        assert!(e.get(ContextKind::InvalidArg).is_some());
+        assert_eq!(clap_error(e).to_string(), "invalid arguments");
+    }
+
+    /// R-1 (r2): looking up an id the matches do not hold is an error, never "absent".
+    #[test]
+    fn a_lookup_of_an_unknown_id_is_an_error() {
+        let m = ClapCommand::new("x")
+            .no_binary_name(true)
+            .try_get_matches_from(Vec::<OsString>::new())
+            .unwrap();
+        assert!(count(&m, "nope").is_err());
+        assert!(single_value(&m, "nope").is_err());
     }
 }

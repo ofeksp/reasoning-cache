@@ -771,6 +771,24 @@ fn help_prints_the_usage() {
     }
 }
 
+/// M5/08a A2 (Codex C-3, r2): a usage error from clap reaches stderr only as our escaped
+/// message and the usage, nothing else: exit 2, empty stdout, exact stderr. A raw clap print
+/// (to either stream) fails it.
+#[test]
+fn a_clap_error_reaches_stderr_only_as_our_message() {
+    let sandbox = Sandbox::new();
+    let help = run(sandbox.arc().arg("--help"));
+    assert_eq!(help.status.code(), Some(0));
+    let usage = text(&help.stdout);
+    let output = sandbox.build(&[os("--x\u{7}")]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty(), "{}", text(&output.stdout));
+    assert_eq!(
+        text(&output.stderr),
+        format!("arc: unknown flag --x\\u{{7}}\n{usage}\n")
+    );
+}
+
 /// `--store --replay DIR` must not take `--replay` as the store and fall through to the paid
 /// client: a separated value that looks like a flag is a usage error, before any client.
 #[test]
