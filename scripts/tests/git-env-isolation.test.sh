@@ -15,11 +15,16 @@
 # is known to see those writes.
 # Run: scripts/tests/git-env-isolation.test.sh   (a few minutes: it runs every other test in turn)
 #   --controls       only the two control cases
-#   --case <test>    only the check of <test>
+#   --case <test>    only the check of <test>; prints the test's own output, then the verdict
 #   --gate-jobs      list the cases as scripts/gate runs them (slice tooling/03, B6), each its own
 #                    job in the gate's script-test pool (scripts/lib/script-pool.sh): the
 #                    controls, then "<test><TAB>--case<TAB><test>" for each test checked here
+# `gate-jobs: covers` (M5/09b B1): in the gate, a test's case here is its only run. The pool does
+# not run a test checked here a second time without the hostile environment, so every script test
+# still runs under it, at half the phase's former work. A test the gate's pool finds that is not
+# listed here (.claude/hooks/*.test.sh) runs on its own as before.
 # gate-jobs: split
+# gate-jobs: covers
 # gate-weight: 5
 set -euo pipefail
 unset $(git rev-parse --local-env-vars)
@@ -148,7 +153,14 @@ fi
 [[ "$mode" == --controls ]] && exit "$fail"
 if [[ "$mode" == --case ]]; then list="$2"; else list="$(cases)"; fi
 while IFS= read -r f; do
-  if check "$f" >"$t/why" 2>&1; then
+  rc=0; check "$f" >"$t/why" 2>&1 || rc=$?
+  if [[ "$mode" == --case ]]; then
+    # The gate's only run of this test (gate-jobs: covers): its job output holds the test's own.
+    echo "--- output of $(basename "$f") (run with the hostile environment):"
+    cat "$t/$(basename "$f").out" 2>/dev/null || true
+    echo "--- end of output"
+  fi
+  if ((rc == 0)); then
     echo "ok   $(basename "$f") passes and leaves the GIT_DIR sentinel and the caller's target untouched"
   else
     echo "FAIL $(sed 's/^ *//' "$t/why" | head -1)"; sed -n '2,$p' "$t/why"; fail=1

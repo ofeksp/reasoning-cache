@@ -220,6 +220,26 @@ strip "$t/split.out" >"$t/split.txt"
   bad "B6: split jobs (exit $rc)" "$MARKS/split" "$t/split.txt"
 [[ "$(grep -c "^start a.test.sh" "$MARKS/order")" == 1 ]] && ok "B6: the split test's cases do not replace the normal runs" ||
   bad "B6: a.test.sh normal run" "$MARKS/order"
+# M5/09b B1: a split test that also says `# gate-jobs: covers` replaces the normal run of each
+# test it lists a job for (that job runs it); a test it does not list still runs on its own.
+r="$(mkrepo covers)"
+rm -f "$MARKS/order" "$MARKS/split"
+fake "$r" a.test.sh 'exit 0'
+fake "$r" b.test.sh 'exit 0'
+fake "$r" outer.test.sh '
+if [[ "${1:-}" == --gate-jobs ]]; then
+  printf "%s\t--controls\n" "$0"
+  printf "%s\t--case\t%s\n" "$(dirname "$0")/a.test.sh" "$(dirname "$0")/a.test.sh"
+  exit 0
+fi
+echo "job $*" >>"$MARKS/split"' '# gate-jobs: split
+# gate-jobs: covers'
+commit "$r"
+gate "$r" "$t/covers.out" GATE_SCRIPT_JOBS=4
+[[ $rc == 0 ]] && grep -q "^job --case .*/a.test.sh$" "$MARKS/split" && ! grep -q "^start a.test.sh" "$MARKS/order" &&
+  [[ "$(grep -c "^start b.test.sh" "$MARKS/order")" == 1 ]] &&
+  ok "B1: a covering split test's case replaces the covered test's normal run; an unlisted test runs once on its own" ||
+  bad "B1: covers (exit $rc)" "$MARKS/order" "$MARKS/split" "$t/covers.out"
 # The real git-env-isolation in the pool: its control cases are caught, and a leaky test is too.
 r="$(mkrepo a14)"
 cp "$here/git-env-isolation.test.sh" "$r/scripts/tests/"
@@ -231,6 +251,20 @@ gate "$r" "$t/a14.out" GATE_SCRIPT_JOBS=4
   grep -q "ok   control: leak-worktree.test.sh is caught" "$r/target/gate-script-tests/"*controls*.out &&
   ok "A14: git-env-isolation's two control cases are caught when run through the pool" ||
   bad "A14: controls (exit $rc)" "$t/a14.out" "$r/target/gate-script-tests/"*controls*.out
+# M5/09b B1: each script test runs once, inside its isolation case (under the sentinel GIT_DIR),
+# and that job's output holds the test's own output.
+[[ "$(grep -c "^start clean.test.sh" "$MARKS/order")" == 1 ]] && grep -q "^GIT_DIR=/.*/sentinel/\.git$" "$MARKS/clean.test.sh.env" &&
+  grep -q "^ok   clean.test.sh passes" "$r/target/gate-script-tests/"*tests_clean.test.sh.out &&
+  ok "B1: a new script test runs once, in its isolation case under the hostile environment" ||
+  bad "B1: clean.test.sh runs $(grep -c "^start clean.test.sh" "$MARKS/order") times" "$MARKS/clean.test.sh.env" "$t/a14.out"
+fake "$r" noisy.test.sh 'echo "noisy-own-output"; echo "FAIL noisy-check"; exit 1'
+commit "$r"
+gate "$r" "$t/a14n.out" GATE_SCRIPT_JOBS=4
+[[ $rc != 0 ]] && strip "$t/a14n.out" | grep -q "FAILED: .*git-env-isolation.test.sh --case .*noisy.test.sh" &&
+  grep -q "noisy-own-output" "$r/target/gate-script-tests/"*tests_noisy.test.sh.out &&
+  ok "B1: a failing test fails its isolation job, and the job's output holds the test's whole output" ||
+  bad "B1: noisy (exit $rc)" "$t/a14n.out" "$r/target/gate-script-tests/"*tests_noisy.test.sh.out
+rm "$r/scripts/tests/noisy.test.sh"; commit "$r"
 fake "$r" sneaky.test.sh '[[ -n "${GIT_DIR:-}" ]] && printf x >>"$GIT_DIR/config"; exit 0'
 commit "$r"
 gate "$r" "$t/a14b.out" GATE_SCRIPT_JOBS=4
