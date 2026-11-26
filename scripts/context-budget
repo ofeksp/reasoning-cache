@@ -1,0 +1,372 @@
+#!/usr/bin/env bash
+# Subagent context budget (slice tooling/05; rules: docs/ORCHESTRATION.md, Context budget).
+#
+# Hook mode (`--hook`, PostToolUse for every tool in .claude/settings.json): inside a subagent it
+# tells the agent its own context size once it reaches the warn level (default 250,000 tokens),
+# and again at the hand-off level (300,000) and every further step (50,000) of growth, at most
+# once per level per agent id. Output only as hookSpecificOutput.additionalContext JSON, always
+# exit 0, never a block. In the main session, below the warn level and on any problem it prints
+# nothing. It prints numbers, the agent id/type and a fixed message, never transcript text.
+#
+# CLI mode prints an agent's current and peak context and its turn count; see --help.
+#
+# Context = input_tokens + cache_read_input_tokens + cache_creation_input_tokens of an assistant
+# record's message.usage (the transcript at
+# <dirname(transcript_path)>/<session_id>/subagents/agent-<agent_id>.jsonl).
+# Only bash and python3 (standard library), so CI's Linux runner runs it too.
+set -uo pipefail
+
+hook=0
+[[ "${1:-}" == "--hook" ]] && hook=1
+if ! command -v python3 >/dev/null 2>&1; then
+  ((hook)) && exit 0
+  echo "context-budget: python3 not found" >&2
+  exit 1
+fi
+
+read -r -d '' PY <<'PY'
+import fcntl, glob, json, os, re, sys, time
+
+TAIL = 2 * 1024 * 1024  # hook mode reads at most this many bytes from the end of the transcript
+INPUT_CAP = 64 * 1024 * 1024  # hook input kept in memory; a larger input is drained, then silent
+LOCK_WAIT = 0.5  # seconds hook mode waits for the per-agent state lock before giving up (silent)
+HEAD_CAP = 1024 * 1024  # CLI: bytes per line and lines read when looking for the first cwd
+DEFAULTS = {"ARC_CTX_WARN": 250000, "ARC_CTX_HANDOFF": 300000, "ARC_CTX_STEP": 50000}
+ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+POINTER = "(docs/ORCHESTRATION.md, Context budget)"
+
+HELP = """usage: scripts/context-budget [<agent-id> | --transcript <path>]
+       scripts/context-budget --hook          (PostToolUse hook; reads the hook JSON on stdin)
+
+Prints one line for a subagent:
+  agent=<id> type=<type> current=<tokens> peak=<tokens> turns=<n> transcript=<path>
+current is the context of the last API turn, peak the largest, turns the number of distinct
+assistant message ids. Context = input_tokens + cache_read_input_tokens +
+cache_creation_input_tokens of the turn's usage.
+
+  <agent-id>           find agent-<id>.jsonl under $CLAUDE_CONFIG_DIR/projects/*/*/subagents/
+                       (CLAUDE_CONFIG_DIR defaults to ~/.claude)
+  --transcript <path>  read that transcript
+  (no argument)        the subagent whose worktree is the current directory, or the closest
+                       worktree enclosing it: the worktreePath of agent-<id>.meta.json, else the
+                       first record's cwd; an agent whose meta has only inheritedWorktreePath
+                       (a reviewer in its lead's worktree) does not own that worktree. The newest
+                       transcript (mtime) if several. No match, or two newest with the same mtime
+                       to the second, is an error (pass the agent id then).
+
+Hook mode reads at most the last 2 MiB of the agent's transcript, plus the one byte before it to
+tell whether its first line is complete (a cut first line is dropped), keeps per-agent state
+under ${XDG_CACHE_HOME:-~/.cache}/reasoning-cache/context-budget/ (waiting at most 0.5 s for its
+lock), and is silent below the warn level, in the main session, on hook input over 64 MiB and on
+any problem. Levels (tokens,
+positive integers; a malformed value falls back to the default):
+  ARC_CTX_WARN     warn once at this size            (default 250000)
+  ARC_CTX_HANDOFF  "hand off now" at this size       (default 300000)
+  ARC_CTX_STEP     repeat "hand off now" every this much further growth (default 50000)
+Errors go to stderr with a non-zero exit. No transcript text is ever printed.
+"""
+
+
+def tokens(rec):
+    """The context of an assistant record, or None when it carries no usage."""
+    if not isinstance(rec, dict) or rec.get("type") != "assistant":
+        return None
+    msg = rec.get("message")
+    if not isinstance(msg, dict):
+        return None
+    u = msg.get("usage")
+    if not isinstance(u, dict):
+        return None
+    total, seen = 0, False
+    for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
+        v = u.get(k)
+        if isinstance(v, bool) or not isinstance(v, int):
+            continue
+        total += v
+        seen = True
+    return total if seen else None
+
+
+def level_env(name):
+    v = os.environ.get(name, "")
+    return int(v) if re.fullmatch(r"[0-9]{1,12}", v) and int(v) > 0 else DEFAULTS[name]
+
+
+# ---------------------------------------------------------------- hook mode
+def last_in_tail(path):
+    """The context of the last usage record in the transcript's last TAIL bytes, or None.
+
+    Reads TAIL bytes plus the one byte before them: when that byte is not a newline the tail's
+    first line was cut, and it is dropped, not parsed."""
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        start = max(0, size - TAIL)
+        look = 1 if start > 0 else 0
+        f.seek(start - look)
+        data = f.read(TAIL + look)
+    lines = data[look:].split(b"\n")
+    if look and data[:1] != b"\n":
+        lines = lines[1:]
+    for line in reversed(lines):
+        if b'"usage"' not in line:
+            continue
+        try:
+            t = tokens(json.loads(line))
+        except ValueError:
+            continue
+        if t is not None:
+            return t
+    return None
+
+
+def level_of(n, warn, handoff, step):
+    """0 below warn, 1 for warn, 2 at handoff, 3 at handoff+step, ..."""
+    if n >= handoff:
+        return 2 + (n - handoff) // step
+    return 1 if n >= warn else 0
+
+
+def read_input():
+    """The hook input, or None when it is larger than INPUT_CAP (the rest is drained, so the
+    writer never sees a closed pipe)."""
+    buf, n = [], 0
+    stdin = sys.stdin.buffer
+    while True:
+        chunk = stdin.read(1024 * 1024)
+        if not chunk:
+            return b"".join(buf)
+        n += len(chunk)
+        if n > INPUT_CAP:
+            buf = None
+            while stdin.read(1024 * 1024):
+                pass
+            return None
+        buf.append(chunk)
+
+
+def lock(f):
+    """Takes the state lock, waiting at most LOCK_WAIT seconds; False when it is busy."""
+    end = time.monotonic() + LOCK_WAIT
+    while True:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.02)
+
+
+def hook():
+    raw = read_input()
+    if raw is None:
+        return
+    try:
+        inp = json.loads(raw)
+    except ValueError:
+        return
+    del raw
+    if not isinstance(inp, dict):
+        return
+    aid, sid, tp = inp.get("agent_id"), inp.get("session_id"), inp.get("transcript_path")
+    if not (isinstance(aid, str) and isinstance(sid, str) and isinstance(tp, str)):
+        return  # no agent_id: the main session
+    if not (ID.fullmatch(aid) and ID.fullmatch(sid)):
+        return
+    atype = inp.get("agent_type")
+    atype = atype if isinstance(atype, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", atype) else "subagent"
+    path = os.path.join(os.path.dirname(tp), sid, "subagents", "agent-%s.jsonl" % aid)
+    n = last_in_tail(path)
+    if n is None:
+        return
+    warn, handoff, step = (level_env(k) for k in ("ARC_CTX_WARN", "ARC_CTX_HANDOFF", "ARC_CTX_STEP"))
+    lvl = level_of(n, warn, handoff, step)
+    if lvl == 0:
+        return
+    cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    sdir = os.path.join(cache, "reasoning-cache", "context-budget")
+    os.makedirs(sdir, exist_ok=True)
+    with open(os.path.join(sdir, aid), "a+") as f:
+        if not lock(f):  # parallel tool calls: one line per level; busy lock: silent
+            return
+        f.seek(0)
+        old = f.read(64).strip()
+        done = int(old) if re.fullmatch(r"[0-9]{1,40}", old) else 0  # any level written below
+        if lvl <= done:
+            return
+        f.seek(0)
+        f.truncate()
+        f.write("%d\n" % lvl)
+        f.flush()
+        os.fsync(f.fileno())
+    who = "this agent (%s %s)" % (atype, aid)
+    if lvl == 1:
+        msg = ("Context budget: %s is at %s tokens of context, past the %s warning level. "
+               "Finish the current step, write notes, prepare to hand off %s."
+               % (who, format(n, ","), format(warn, ","), POINTER))
+    else:
+        msg = ("Context budget: %s is at %s tokens of context, past the %s hand-off level. "
+               "Hand off now %s." % (who, format(n, ","), format(handoff, ","), POINTER))
+    out = {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": msg}}
+    sys.stdout.write(json.dumps(out) + "\n")
+
+
+# ---------------------------------------------------------------- CLI mode
+class Fail(Exception):
+    pass
+
+
+def projects():
+    base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
+    return os.path.join(base, "projects")
+
+
+def meta_of(path):
+    try:
+        with open(path[: -len(".jsonl")] + ".meta.json") as f:
+            m = json.load(f)
+        return m if isinstance(m, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def first_cwd(path):
+    """The cwd of the first record that has one, among the first 50 lines (each read up to
+    HEAD_CAP bytes, so a transcript without newlines cannot stall the search)."""
+    try:
+        with open(path, "rb") as f:
+            for _ in range(50):
+                line = f.readline(HEAD_CAP)
+                if not line:
+                    break
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(r, dict) and isinstance(r.get("cwd"), str):
+                    return r["cwd"]
+    except OSError:
+        pass
+    return None
+
+
+def stats(path):
+    try:
+        f = open(path, "rb")
+    except OSError as e:
+        raise Fail("cannot read transcript %s: %s" % (path, e.strerror))
+    current, peak, ids = None, 0, set()
+    with f:
+        for line in f:
+            if b'"assistant"' not in line:
+                continue
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(r, dict) or r.get("type") != "assistant":
+                continue
+            msg = r.get("message")
+            mid = msg.get("id") if isinstance(msg, dict) else None
+            if isinstance(mid, str):
+                ids.add(mid)  # a turn: one distinct assistant message id, usage or not
+            t = tokens(r)
+            if t is not None:
+                current, peak = t, max(peak, t)
+    if current is None:
+        raise Fail("no usage records in %s" % path)
+    return current, peak, len(ids)
+
+
+def report(path):
+    current, peak, turns = stats(path)
+    base = os.path.basename(path)
+    aid = base[len("agent-"): -len(".jsonl")] if base.startswith("agent-") and base.endswith(".jsonl") else "?"
+    atype = meta_of(path).get("agentType")
+    atype = atype if isinstance(atype, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", atype) else "?"
+    print("agent=%s type=%s current=%d peak=%d turns=%d transcript=%s" % (aid, atype, current, peak, turns, path))
+
+
+def by_id(aid):
+    if not ID.fullmatch(aid):
+        raise Fail("not an agent id: %r" % aid)
+    hits = glob.glob(os.path.join(glob.escape(projects()), "*", "*", "subagents", "agent-%s.jsonl" % aid))
+    if not hits:
+        raise Fail("no transcript for agent %s under %s" % (aid, projects()))
+    if len(hits) > 1:
+        raise Fail("several transcripts for agent %s: %s" % (aid, " ".join(sorted(hits))))
+    return hits[0]
+
+
+def real(p):
+    return os.path.realpath(p).rstrip("/") or "/"
+
+
+def by_worktree():
+    here = real(os.getcwd())
+    best, cands = -1, []
+    for t in glob.glob(os.path.join(glob.escape(projects()), "*", "*", "subagents", "agent-*.jsonl")):
+        meta = meta_of(t)
+        wt = meta.get("worktreePath")
+        if not isinstance(wt, str) or not wt:
+            if meta.get("inheritedWorktreePath"):
+                continue  # runs in another agent's worktree (a reviewer in its lead's)
+            wt = first_cwd(t)
+        if not wt:
+            continue
+        wt = real(wt)
+        if not (here == wt or here.startswith(wt + "/") or wt == "/"):
+            continue
+        try:
+            mtime = int(os.stat(t).st_mtime)
+        except OSError:
+            continue
+        if len(wt) > best:
+            best, cands = len(wt), []
+        if len(wt) == best:
+            cands.append((mtime, t))
+    if not cands:
+        raise Fail("no subagent transcript has its worktree at or around %s" % here)
+    cands.sort(reverse=True)
+    if len(cands) > 1 and cands[0][0] == cands[1][0]:
+        raise Fail("tie for newest transcript (same mtime to the second): %s %s; pass an agent id"
+                   % (cands[0][1], cands[1][1]))
+    return cands[0][1]
+
+
+def cli(args):
+    if args in (["-h"], ["--help"]):
+        sys.stdout.write(HELP)
+        return 0
+    try:
+        if not args:
+            report(by_worktree())
+        elif args[0] == "--transcript":
+            if len(args) != 2:
+                raise Fail("usage: --transcript <path>")
+            report(args[1])
+        elif len(args) == 1 and not args[0].startswith("-"):
+            report(by_id(args[0]))
+        else:
+            raise Fail("unknown arguments (see --help)")
+    except Fail as e:
+        sys.stderr.write("context-budget: %s\n" % e)
+        return 1
+    return 0
+
+
+if sys.argv[1:] == ["--hook"]:
+    try:
+        hook()
+    except BaseException:
+        pass  # H3: never fail or block a tool call
+    sys.exit(0)
+sys.exit(cli(sys.argv[1:]))
+PY
+
+if ((hook)); then
+  python3 -I -c "$PY" "$@" 2>/dev/null
+  exit 0
+fi
+exec python3 -I -c "$PY" "$@"

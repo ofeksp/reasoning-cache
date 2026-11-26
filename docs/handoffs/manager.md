@@ -5,7 +5,34 @@ in flight and not yet captured by `PLAN.md`, `ARCHITECTURE.md` or the milestone 
 manager can be compacted or respawned without losing state. Update it once per milestone and at
 compaction checkpoints (`docs/ORCHESTRATION.md`, Manager).
 
-Last updated: 2026-11-25, M5: 04b merged; Q6 run PASS (#176, fixtures #178), tooling/04 merged (#175); M5/07 tracing merged (#180, D66); M5/08b merged (#186, D67 a); Q6 re-recorded (#190); 08c PR #188 in review.
+Last updated: 2026-11-26 15:15, fresh leads spawned for 08d (#192) and 08a (#198) under the new rules (step 1 below in progress). Before that, orchestration round: #206 (rules simplified), #207 (mark-ready, propose-pr), #204 (tooling/05 context budget) merged; M5 leads still paused (08d #192, 08a #198).
+
+## RESTART POINT 2026-11-26 (after the orchestration round; next session starts fresh with /manager)
+The user's order (2026-11-26): orchestration work first, then restart the session, then M5.
+**Done in this session:** #206 merged (ORCHESTRATION.md simplified; manager call: no ci.yml, comment-only
+script changes), #207 merged (`scripts/mark-ready` = implementer's last act, `scripts/propose-pr` for
+`/propose`; r2 fixes by a fresh implementer), #204 merged at 2e8f386 (tooling/05: `scripts/context-budget`
+PostToolUse hook warns subagents at 250k / hand off at 300k; CLI `scripts/context-budget <agent-id>`
+gives a child's context; fix rounds go to a FRESH implementer; CI 45809105623 green). Main at 022ab62.
+**Next, in order:**
+1. **Resume M5 with fresh leads** under the new rules (no lead running now; the old agents are gone):
+   - **08d PR #192** (head 4738477): spec amended 9cea8af (D4 fast accept: text values). Round 2 items
+     for one fresh implementer: security MAJOR (single text value carries a number-free clause and the
+     fast accept serves the cached answer) + minors (full-width digits, "a couple", "several", XII number
+     words); spec 2 doc minors; rust 3 nits; reviewer-tests r2 MINOR (comment 7186208434: adjacent text
+     slots trade words; `{{1}}kg` glued slot never serves, round 1 left it without a disposition).
+     Old lead worktree `.claude/worktrees/agent-ab1bf8ea67f7d847c` (do not resume that lead).
+   - **08a PR #198** (head 17d59da): round 1 done (tests 1 major + 3 minor, rust 2 minor + 3 nits, Codex
+     comment 7186089233 unread), state comment 7186234516. Next: triage, fresh implementer r2.
+   Both branches predate #204/#206/#207: the leads merge main before their next round. Replace the
+   epochs in their assignment lines (the lead-assignment list below) when spawning, then start `watch-leads`.
+2. **tooling/05 manager tasks:** H7 live check (first subagent past 250k should see the warning; if not,
+   the spec's fallback applies) and R8 re-measurement after two code slices under the new rules
+   (`docs/orchestration-notes.md`).
+3. **Queued tooling:** tooling/06 (Codex before `ready` and in round 2), tooling/07 (`scripts/agent-stats`);
+   they touch the same rules files, so one at a time and not beside another rules-file change.
+- Old pause notes: tooling/05's first worktree `.claude/worktrees/agent-a157ed24e37ac49e4` is obsolete
+  (clean at a142d69); `scripts/wait-pr` trailing-text miss is moot now that `mark-ready` posts the exact line.
 
 ## Start here (resumed manager, M4 slices done)
 Start with `/manager` (takes the manager lease, runs `scripts/manager-status`). Reread `CLAUDE.md`, `docs/ORCHESTRATION.md` (now with orchestration review 3, #100: `wait-pr`,
@@ -136,6 +163,16 @@ Plan: `docs/slices/quality/README.md`; triage: `docs/reviews/quality-2026-11-tri
   its PR opens. Q6 re-recorded by the user 2026-11-26 (run q6-spike-20261125T220259Z-55107): PASS,
   $0.066, n-check ok, B's Phase 3 states the cross-parameter rule as integral_product({{2}},{{3}})
   (E1 works); fixtures merged #190. 08c PR #188 open (round 2).
+  **M5/08c merged (#188 at 62207c6, D67 b):** entry record, manifest v3 (provenance, embedder
+  profile, tested tuples), load refusals, pre-call secret scan of query/transcript/golden. CI caught
+  an e2e bug `gate test` misses (test paired a 256-d identity with the 768-d embedder; r4 fixed the
+  test): leads now have implementers run the replayed e2e before `ready` when arc-cli/store change.
+  Acknowledged outside the file list: `arc_llm::has_secret_marker`, `LlmClient::may_contain_secret`.
+  Deferral accepted (per-root failure on a save-time secret hit, PLAN Follow-ups). 08d go sent;
+  its inputs (tuple equality, LoadEnv identity, loaded provenance has no scanners: attach clients
+  before any re-save) are in `docs/handoffs/M5-08c-manifest-v3.md`. Add its assignment line when its PR opens.
+  08d PR #192 opened 2026-11-26 01:20Z; machine crashed overnight after the spec and Codex round-1
+  reviews (Codex: 1 blocker, 7 majors). Lead resumed 08:5x to rerun tests/rust/security round 1.
   live-lite on 4687bd5: PASS (month total $0.0045 of $10).
   **M5/08 spec merged (#181, D67; `docs/slices/M5/08-invocation-serve.md`):** sub-slices 08a–08g,
   each its own PR. The lead is idle until #180 (tracing) merges: then message it to start 08b
@@ -283,7 +320,8 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
 - **Active lead assignments** for `scripts/watch-leads` (label=pr:<n>|branch:<b>@<start epoch>):
   add one line per lead when spawning it, remove it at merge. Keep them in this
   paragraph (no blank line before them): `scripts/manager-status` reads them from here.
-  m5-08c=pr:188@1795641824
+  m5-08d=pr:192@1795698743
+  m5-08a=pr:198@1795698743
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user
@@ -300,6 +338,9 @@ The queue of record is `docs/owner-questions.md` (Q1–Q3 open); this list is a 
   the ~1.2 GB download still needs their OK.
 
 ## Decided by the user so far
+- **2026-11-26, subagent context goal:** about 300k or below per subagent (proposal `2026-11-26-subagent-context-budget`, accepted as tooling/05, lead running). Interim rule sent to running leads: fresh implementer per fix round.
+- **2026-11-26, paid recording for calibration and `e2e_mvp`:** the user: "same as live-lite - this run is so cheap that i have no problem that you'll run it yourself whenever you want". The manager may run that slice's real T/S recording without asking (never a lead or subagent); the slice spec sets a hard per-run cap through the budget guard (manager's proposal: $1 per run), and the run is reported to the user afterwards. Covers only that recording, not `gate live` or other paid runs.
+- **2026-11-26, 08a in parallel:** the user agreed to a second lead for 08a (clap, `arc-cli`) alongside 08d–08f (`arc-serve`); the M5/08 lead skips 08a and pulls main before 08g.
 D5 = wasm components in `wasmtime`; D33 = EmbeddingGemma v1 on `candle`; D17 = refusal fallbacks
 off ("keep fallbacks off"); merges gated on local `gate-pr` evidence plus one approval-time CI run
 (#73) plus manager approval, and while Actions is down local gates alone (no GitHub Pro); the repo

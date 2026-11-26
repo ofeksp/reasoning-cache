@@ -33,5 +33,7 @@ principle 4) · what's missing or weak · the test that demonstrates it.
 
 Post the full report as one PR comment (`gh pr comment <n> --body-file -`; this and a `scripts/review-copy` copy
 are the only writes you may make). Return to the lead at most ~15 lines: counts by severity, one line per
-blocker/major (file:line, problem, proof level), and the comment URL. The headline severity must equal the
-worst finding.
+blocker/major (file:line, problem, proof level), and the comment URL; minors stay in the comment. The
+headline severity must equal the worst finding.
+
+If you are told your context passed ~300k, follow `docs/ORCHESTRATION.md`, Context budget.

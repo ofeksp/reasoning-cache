@@ -5,22 +5,15 @@ designing anything, and `docs/ORCHESTRATION.md` if you were spawned as a lead, i
 reviewer. A session becomes the manager only through `/manager` (`.claude/skills/manager/`).
 
 ## Commands
-- Gates (single source of truth, see `docs/ORCHESTRATION.md#gates`):
-  - `scripts/gate fast`: fmt, clippy `-D warnings`, unused deps, Linux cross-clippy on macOS (needs `zig`)
-  - `scripts/gate test`: fast + tests + doctests. **Run before saying you're done.** A pass
-    stamps the tree, so the pre-push hook doesn't re-run it on the same tree.
-  - `scripts/gate full`: test + e2e (replayed) + cargo-deny + secret scan + release build
-    (`scripts/merge-pr` runs it on a PR's exact head before merging; CI runs it once per code PR, at approval)
-  - `scripts/gate docs`: secret scan only; CI runs it instead of `full` for PRs that touch only
-    `docs/**`, `**/*.md` or `.claude/agents/**` (saves Actions minutes)
-  - `scripts/gate live`: real API, costs money. **Never run unless the user asked in this session.**
-  - `scripts/gate live lite`: one short real call per role on Haiku, cap $0.25 (D62); not cumulative.
-    The user's by-hand path, with `ARC_LIVE=1`; agents never run it (the `gate live` deny covers it).
-  - `scripts/live-lite`: the manager may run it without asking (D64): the same live-lite run, cap
-    $0.25 per run and $10 per UTC month across live-lite runs; it reads only `ANTHROPIC_API_KEY` from
-    `.env` itself, so the key never reaches the agent's shell. Full `scripts/gate live` and any other
-    paid run (for example the Q6 spike) still need the user's explicit go in that session. Leads,
-    implementers and reviewers never run it.
+- Gates (`scripts/gate <level>`; what each level runs, when, and who runs it:
+  `docs/ORCHESTRATION.md#gates`):
+  - `fast`: fmt, clippy `-D warnings`, unused deps, Linux cross-clippy on macOS (needs `zig`)
+  - `test`: fast + tests + doctests, about 5-7 min. **Run before saying you're done.**
+  - `full`: test + e2e (replayed) + cargo-deny + secret scan + release build; `scripts/merge-pr` runs it
+  - `docs`: secret scan only, for PRs that touch only `docs/**`, `**/*.md` or `.claude/agents/**`
+  - `live`, `live lite`: real API, costs money. **Never run `scripts/gate live` or any other paid
+    run unless the user asked in this session.** The one exception: the manager, and only the
+    manager, may run `scripts/live-lite` (D64; caps in `docs/ORCHESTRATION.md`, Principle 5).
 - Format: `cargo fmt --all` · Build: `cargo build --workspace --locked`
 
 A change is done only when `scripts/gate test` passes. Never bypass hooks (`--no-verify`).
@@ -48,18 +41,14 @@ A change is done only when `scripts/gate test` passes. Never bypass hooks (`--no
   Where the paper leaves something unspecified, make it configurable and record the choice
   in `docs/ARCHITECTURE.md` under "Decisions".
 - Keep commits small and focused; Conventional Commit style (`feat:`, `fix:`, `chore:` …).
-- **Merges**: the manager session is responsible for the code and the PRs. A PR the manager
-  approves may be merged without asking the user. PRs merge only through
-  `scripts/merge-pr <n> <full-sha>`, which runs `gate full` (`docs` for a docs-only PR) on that
-  exact head in a clean worktree and merges only if it passes. Approve only when every confirmed
-  finding has a disposition (fixed, or a deferral recorded per `docs/ORCHESTRATION.md`, Slice
-  cycle step 5), every acceptance criterion mapped to code + test, and the approval-time CI run where
-  `docs/ORCHESTRATION.md#gates` requires one. Still escalate to the user: open decisions, API
-  spend, cross-milestone design changes. Standing approval: a PR that only touches
+- **Merges**: PRs merge only through `scripts/merge-pr <n> <full-sha>`, which gates that exact
+  head and merges only if it passes. The manager is responsible for the code and the PRs and
+  merges what it approves without asking the user; approval conditions and what still goes to the
+  user: `docs/ORCHESTRATION.md` (Gates, Manager). Standing approvals: a PR that only touches
   `docs/handoffs/` and/or appends to `docs/orchestration-notes.md` may be merged by its lead
-  through `scripts/merge-pr` without manager review; the lead tells the manager afterwards.
-  Likewise a PR that only adds or edits files in `docs/proposals/` may be merged by the session
-  that wrote it (`/propose`); merging records an idea and approves nothing.
+  without manager review (the lead tells the manager afterwards); a PR that only adds or edits
+  files in `docs/proposals/` may be merged by the session that wrote it (`/propose`); merging
+  records an idea and approves nothing.
 - **Project knowledge lives in the repo**, not in Claude's per-user memory. Put rules and
   decisions in this file, `docs/` or `.claude/agents/`, so every agent and session sees them.
 
