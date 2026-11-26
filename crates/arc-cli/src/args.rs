@@ -18,6 +18,9 @@ usage:
             [--embedder gemma|recorded] [--embedding-dim 768|512|256|128] [--record-embeddings DIR]
             [--trace error|warn|info|debug|trace]
   arc build --help    explain the build options
+  arc show --store DIR
+                      print the cache saved in DIR (functions, entry points, provenance)
+  arc show --help     explain the output format
   arc container-context DIR
                       write the container build image's context into DIR (a new directory)
                       and print its inputs label (used by scripts/container-image)
@@ -115,6 +118,17 @@ pub(crate) enum Command {
     Build(BuildArgs),
     /// `arc container-context DIR` (D60).
     ContainerContext(PathBuf),
+    /// `arc show …` (M5/10a, D69 a).
+    Show(ShowArgs),
+}
+
+/// `arc show --help`, or `arc show --store DIR`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ShowArgs {
+    /// `arc show --help`.
+    Help,
+    /// `arc show --store DIR`.
+    Store(PathBuf),
 }
 
 /// The arguments of `arc build` (D53 a).
@@ -224,6 +238,7 @@ fn command() -> ClapCommand {
         .external_subcommand_value_parser(value_parser!(OsString))
         .subcommand(build)
         .subcommand(container_context)
+        .subcommand(base("show").arg(value_flag("store")))
 }
 
 /// A clap error as our message (D53 a, amended M5/08a): clap's own text is never shown, only
@@ -378,6 +393,17 @@ pub(crate) fn parse(args: Vec<OsString>) -> Result<Command, UsageError> {
             }
             dir.map(Command::ContainerContext)
                 .ok_or_else(|| usage("missing container-context DIR".to_owned()))
+        }
+        Some(("show", m)) => {
+            let store = single_value(m, "store")?;
+            if help {
+                return Ok(Command::Help);
+            }
+            if count(m, "help")? > 0 {
+                return Ok(Command::Show(ShowArgs::Help));
+            }
+            let store = store.ok_or_else(|| usage("missing --store DIR".to_owned()))?;
+            Ok(Command::Show(ShowArgs::Store(PathBuf::from(store))))
         }
         // Not reached: the raw check refuses every unknown subcommand, a `--` and a bare `-`
         // before the subcommand, the inputs clap would take as an external one. Kept as an
@@ -1249,5 +1275,45 @@ mod tests {
             .unwrap();
         assert!(count(&m, "nope").is_err());
         assert!(single_value(&m, "nope").is_err());
+    }
+
+    /// M5/10a A4/A5: `arc show --store DIR`, its help, and its usage errors.
+    #[test]
+    fn show_takes_one_store_and_its_help() {
+        let show = |list: &[&str]| parse(args(list)).unwrap();
+        let store = Command::Show(ShowArgs::Store(PathBuf::from("dir")));
+        assert_eq!(show(&["show", "--store", "dir"]), store);
+        assert_eq!(show(&["show", "--store=dir"]), store);
+        assert_eq!(show(&["show", "--help"]), Command::Show(ShowArgs::Help));
+        assert_eq!(show(&["show", "-h"]), Command::Show(ShowArgs::Help));
+        assert_eq!(
+            show(&["show", "--store", "dir", "-h"]),
+            Command::Show(ShowArgs::Help)
+        );
+        assert_eq!(show(&["-h", "show", "--store", "dir"]), Command::Help);
+        assert_eq!(err(args(&["show"])), "missing --store DIR");
+        assert_eq!(
+            err(args(&["show", "--store", "a", "--store", "b"])),
+            "--store given more than once"
+        );
+        assert_eq!(err(args(&["show", "--store"])), "--store: missing value");
+        assert_eq!(
+            err(args(&["show", "--store", "d", "--replay", "x"])),
+            "unknown flag --replay"
+        );
+        assert_eq!(
+            err(args(&["show", "--store", "d", "x"])),
+            "unexpected argument x"
+        );
+        assert!(err(args(&["show", "--store", "--help"])).contains("looks like a flag"));
+        // A usage error wins over help.
+        assert_eq!(
+            err(args(&["show", "-h", "--store", "a", "--store", "b"])),
+            "--store given more than once"
+        );
+        let bad = OsString::from_vec(b"d\xff".to_vec());
+        let e = parse(vec!["show".into(), "--store".into(), bad]).unwrap_err();
+        assert!(e.to_string().contains("not valid UTF-8"), "{e}");
+        assert!(USAGE.contains("arc show --store DIR"));
     }
 }

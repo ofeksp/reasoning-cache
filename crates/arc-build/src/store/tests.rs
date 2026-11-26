@@ -2304,3 +2304,218 @@ async fn a4_save_compares_every_alias_with_the_bytes_on_disk() {
     // Control: the fixture's own aliases (same digest) save.
     f.save();
 }
+
+/// M5/10a: the read-only view of the fixture's store (D69 a).
+fn inspect(f: &Fixture) -> Result<StoredCache, StoreError> {
+    f.store().inspect(&SourceGate::default(), &f.config)
+}
+
+/// M5/10a A2: a store `load` accepts is shown with every manifest field, in order and
+/// unchanged, and the loaded provenance; a missing or tampered component does not stop it (no
+/// component is read), while `load` still refuses that store.
+#[tokio::test]
+async fn inspect_shows_what_load_accepts_without_reading_components() {
+    let f = fixture().await;
+    f.save();
+    let loaded = f.load().unwrap();
+    let m = f.manifest();
+    let check = |shown: &StoredCache| {
+        let functions = m["functions"].as_array().unwrap();
+        assert_eq!(shown.functions.len(), functions.len());
+        for (s, j) in shown.functions.iter().zip(functions) {
+            assert_eq!(s.description, j["description"]);
+            assert_eq!(s.source, j["source"]);
+            assert_eq!(json!(s.inputs), j["inputs"]);
+            assert_eq!(json!(s.outputs), j["outputs"]);
+            assert_eq!(s.component, j["component"]);
+            assert_eq!(s.digest, j["digest"]);
+            // The sites the shared narration check counted (kept, not re-parsed; #12).
+            let sites = narration::counted_sites(&s.source, &f.config);
+            assert_eq!(s.narration_sites, sites.unwrap().unwrap());
+            assert_ne!(s.narration_sites, Vec::<usize>::new());
+        }
+        let names: Vec<String> = shown
+            .functions
+            .iter()
+            .map(|s| s.description.clone())
+            .collect();
+        assert_eq!(names, listed(&loaded.library));
+        let entries = m["entry_points"].as_array().unwrap();
+        assert_eq!(shown.entry_points.len(), entries.len());
+        assert_ne!(entries.len(), 0);
+        for (s, j) in shown.entry_points.iter().zip(entries) {
+            assert_eq!(s.template, j["template"]);
+            assert_eq!(s.query, j["query"]);
+            assert_eq!(s.root, j["root"]);
+            assert_eq!(json!(s.parameters), j["parameters"]);
+            assert_eq!(serde_json::to_value(&s.contracts).unwrap(), j["contracts"]);
+            assert_eq!(json!(s.answer_output), j["answer_output"]);
+            assert_eq!(json!(s.tested), j["tested"]);
+        }
+        assert_eq!(shown.provenance, loaded.provenance);
+        assert_eq!(
+            shown.provenance.embedder(),
+            EmbedderIdentity::for_tests(256)
+        );
+    };
+    check(&inspect(&f).unwrap());
+    // A tampered component, then a missing one: shown (nothing read), refused by `load`.
+    fs::write(f.component(ADD_RS), b"not wasm").unwrap();
+    check(&inspect(&f).unwrap());
+    assert!(matches!(f.load(), Err(StoreError::DigestMismatch(_))));
+    fs::remove_file(f.component(ADD_RS)).unwrap();
+    check(&inspect(&f).unwrap());
+    assert!(matches!(f.load(), Err(StoreError::Io { .. })));
+}
+
+/// M5/10a A2: every refusal of the directory, the MAC, the header, the schema, the provenance
+/// and the contents that `load` makes (before any component read) is `inspect`'s too, with the
+/// same error text.
+#[tokio::test]
+async fn inspect_refuses_what_load_refuses_with_the_same_error() {
+    let f = fixture().await;
+    f.save();
+    let saved = fs::read(f.manifest_path()).unwrap();
+    let add = f.function_index(ADD_DESC);
+    let again = f.function_index(ADD_AGAIN);
+    let silent = "// SILENT-SOURCE\npub fn run() -> Result<(), String> {\n    Ok(())\n}\n";
+    let gated = format!("{ADD_RS}\nconst K: &str = include_str!(\"/etc/passwd\");\n");
+    type Change<'a> = Box<dyn Fn(&Fixture) + 'a>;
+    let edit =
+        |change: Box<dyn Fn(&mut Value)>| -> Change<'_> { Box::new(move |f| f.edit(&change)) };
+    let cases: Vec<(&str, Change<'_>)> = vec![
+        (
+            "a duplicate description",
+            edit(Box::new(move |m| {
+                m["functions"][again]["description"] = m["functions"][add]["description"].clone();
+            })),
+        ),
+        (
+            "a bad component name",
+            edit(Box::new(move |m| {
+                m["functions"][add]["component"] = json!("x.wasm");
+            })),
+        ),
+        (
+            "a bad digest",
+            edit(Box::new(move |m| {
+                m["functions"][add]["digest"] = json!("ABC");
+            })),
+        ),
+        (
+            "a conflicting digest",
+            edit(Box::new(move |m| {
+                m["functions"][again]["digest"] = json!("0".repeat(64));
+            })),
+        ),
+        ("a silent source", Box::new(|f| swap_source(f, silent))),
+        ("a gated source", Box::new(|f| swap_source(f, &gated))),
+        (
+            "an unknown root",
+            edit(Box::new(|m| m["entry_points"][0]["root"] = json!("nope"))),
+        ),
+        (
+            "no tested tuples",
+            edit(Box::new(|m| m["entry_points"][0]["tested"] = json!([]))),
+        ),
+        (
+            "a template without slots",
+            edit(Box::new(|m| {
+                m["entry_points"][0]["template"] = json!("no slots");
+            })),
+        ),
+        (
+            "a duplicate entry key",
+            edit(Box::new(|m| {
+                m["entry_points"][0]["query"] = m["entry_points"][0]["template"].clone();
+            })),
+        ),
+        (
+            "a bad model id",
+            edit(Box::new(|m| {
+                m["provenance"]["models"]["builder"]["model"] = json!("bad id!");
+            })),
+        ),
+        ("version 2", edit(Box::new(|m| m["version"] = json!(2)))),
+        (
+            "another format",
+            edit(Box::new(|m| m["format"] = json!("x"))),
+        ),
+        (
+            "an unknown field",
+            edit(Box::new(|m| m["extra"] = json!(1))),
+        ),
+        (
+            "a flipped byte",
+            Box::new(|f| {
+                let mut flipped = fs::read(f.manifest_path()).unwrap();
+                let at = flipped.len() - 2;
+                flipped[at] ^= 1;
+                fs::write(f.manifest_path(), flipped).unwrap();
+            }),
+        ),
+        (
+            "no MAC line",
+            Box::new(|f| {
+                let file = fs::read(f.manifest_path()).unwrap();
+                let body = f.key.verify(&file).unwrap().to_vec();
+                fs::write(f.manifest_path(), body).unwrap();
+            }),
+        ),
+        (
+            "a group-writable store",
+            Box::new(|f| {
+                fs::set_permissions(f.dir.path(), fs::Permissions::from_mode(0o770)).unwrap();
+            }),
+        ),
+        (
+            "a missing manifest",
+            Box::new(|f| fs::remove_file(f.manifest_path()).unwrap()),
+        ),
+    ];
+    for (name, change) in cases {
+        fs::set_permissions(f.dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(f.manifest_path(), &saved).unwrap();
+        inspect(&f).unwrap();
+        change(&f);
+        let load = f.load().unwrap_err().to_string();
+        let shown = inspect(&f).unwrap_err().to_string();
+        assert_eq!(shown, load, "{name}");
+    }
+    // A malformed embedder profile: `load` refuses it as another embedder's (not echoed),
+    // `inspect`, which prints the profile, as a provenance problem (Codex r1 1).
+    fs::set_permissions(f.dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(f.manifest_path(), &saved).unwrap();
+    f.edit(|m| m["provenance"]["embedder"]["profile"] = json!("invalid\u{1b}"));
+    let load = f.load().unwrap_err().to_string();
+    assert!(load.contains("that is not 64 lower hex"), "{load}");
+    let shown = inspect(&f).unwrap_err().to_string();
+    assert_eq!(
+        shown,
+        "cache store: provenance: the embedder profile is not 64 lower hex"
+    );
+    // A symlinked store directory, and a manifest over the cap.
+    let other = private_tempdir();
+    let link = other.path().join("link");
+    std::os::unix::fs::symlink(f.dir.path(), &link).unwrap();
+    fs::set_permissions(f.dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(f.manifest_path(), &saved).unwrap();
+    let linked = CacheStore::new(&link, f.key.clone());
+    let load = linked.load(&f.load_env()).unwrap_err().to_string();
+    let shown = (linked.inspect(&SourceGate::default(), &f.config))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(shown, load);
+    let size = u64::try_from(saved.len()).unwrap();
+    let capped = f.store().with_max_manifest_bytes(size - 1);
+    let load = capped.load(&f.load_env()).unwrap_err().to_string();
+    let shown = (capped.inspect(&SourceGate::default(), &f.config))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(shown, load);
+    assert!(shown.contains("over the cap"), "{shown}");
+    f.store()
+        .with_max_manifest_bytes(size)
+        .inspect(&SourceGate::default(), &f.config)
+        .unwrap();
+}

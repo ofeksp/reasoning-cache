@@ -239,6 +239,11 @@ impl Provenance {
         self.json.primitives
     }
 
+    /// The embedder the cache's vectors were made with (its profile id and dimension).
+    pub fn embedder(&self) -> EmbedderIdentity {
+        EmbedderIdentity(self.json.embedder.clone())
+    }
+
     /// Whether `text` may hold a secret: [`arc_llm::has_secret_marker`] and each build
     /// client's scan.
     fn may_contain_secret(&self, text: &str) -> bool {
@@ -248,7 +253,8 @@ impl Provenance {
 
 impl ProvenanceJson {
     /// Every model id outside `[A-Za-z0-9._:-]{1,64}` and every fallback chain longer than
-    /// [`MAX_FALLBACKS`], by role (the id is not echoed: it may be anything).
+    /// [`MAX_FALLBACKS`], by role (the id is not echoed: it may be anything), and an embedder
+    /// profile that is not 64 lower hex.
     fn problems(&self) -> Vec<String> {
         let m = &self.models;
         let roles = [
@@ -262,6 +268,11 @@ impl ProvenanceJson {
                 && (id.bytes()).all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
         };
         let mut problems = Vec::new();
+        // `load` refuses another profile before this check (its identity is always well
+        // formed); `inspect` prints the profile, so it must be one (M5/10a, Codex r1 1).
+        if parse_digest(&self.embedder.profile).is_none() {
+            problems.push("the embedder profile is not 64 lower hex".to_owned());
+        }
         for (role, j) in roles {
             if j.fallbacks.len() > MAX_FALLBACKS {
                 let n = j.fallbacks.len();
@@ -765,19 +776,7 @@ impl CacheStore {
                 embedder_dim,
             });
         }
-        let dir = open_dir(&self.dir, false)?;
-        let bytes = read_file(&dir, MANIFEST_FILE, self.max_manifest_bytes)?;
-        let body = self.key.verify(&bytes)?;
-        let header: Header = serde_json::from_slice(body).map_err(StoreError::Malformed)?;
-        if header.format != FORMAT {
-            let found = clip(&header.format);
-            return Err(StoreError::WrongFormat { found });
-        }
-        if header.version != VERSION {
-            let (found, supported) = (header.version, VERSION);
-            return Err(StoreError::UnsupportedVersion { found, supported });
-        }
-        let manifest: Manifest = serde_json::from_slice(body).map_err(StoreError::Malformed)?;
+        let (dir, manifest) = self.read_manifest()?;
         // D67 b: vectors of another embedder would match nothing; refused before any work.
         let (found, expected) = (&manifest.provenance.embedder, &env.embedder_identity.0);
         if found != expected {
@@ -791,18 +790,13 @@ impl CacheStore {
             let expected = format!("profile {} (dim {})", expected.profile, expected.dim);
             return Err(StoreError::EmbedderMismatch { found, expected });
         }
-        let problems = manifest.provenance.problems();
-        if !problems.is_empty() {
-            return Err(StoreError::Provenance { problems });
-        }
-        let components = check_functions(&manifest.functions, env)?;
-        check_entries(&manifest, &env.config)?;
+        let components = check_contents(&manifest, &env.gate, &env.config)?;
 
         let (engine, max) = (env.executor.engine(), max_component_bytes(&env.executor));
         // Every listed file is verified before the first one is compiled; peak memory is the
         // sum of the distinct listed components (D45 h).
         let mut verified = Vec::new();
-        for (name, digest) in &components {
+        for (name, CheckedComponent { digest, .. }) in &components {
             let bytes = read_file(&dir, name, max)?;
             if Sha256::digest(&bytes).as_slice() != digest.0 {
                 return Err(StoreError::DigestMismatch(name.clone()));
@@ -865,6 +859,151 @@ impl CacheStore {
             },
         })
     }
+
+    /// The cache's manifest, read and checked for printing (`arc show`, D69 a): exactly
+    /// [`Self::load`]'s steps up to its component reads, with the same errors (the directory,
+    /// the capped read, the MAC **before** any parse, format, version, schema, provenance, and
+    /// every function and entry through `gate`, the narration check and the entry checks under
+    /// `config`), then nothing else. Skipped, as they guard only running and matching: reading
+    /// the components (cap and digest), compiling them, the embedder-identity match (the
+    /// recorded one is returned) and re-embedding. A missing or altered component is therefore
+    /// not reported here; `load` still refuses it.
+    ///
+    /// # Blocking
+    /// Reads the manifest and runs the source checks synchronously: from async code call it
+    /// with `spawn_blocking`.
+    ///
+    /// # Errors
+    /// The [`StoreError`] `load` gives for the same store, before its component reads.
+    pub fn inspect(
+        &self,
+        gate: &SourceGate,
+        config: &BuilderConfig,
+    ) -> Result<StoredCache, StoreError> {
+        let (_dir, manifest) = self.read_manifest()?;
+        let components = check_contents(&manifest, gate, config)?;
+        let functions = (manifest.functions.into_iter())
+            .map(|f| {
+                // Every function's component was checked (aliases share one, D41 c); a miss
+                // is `load`'s `module_of` error, never an empty listing.
+                let Some(checked) = components.get(&f.component) else {
+                    return Err(StoreError::DigestMismatch(f.component));
+                };
+                Ok(StoredFunction {
+                    narration_sites: checked.sites.clone(),
+                    description: f.description,
+                    source: f.source,
+                    inputs: f.inputs,
+                    outputs: f.outputs,
+                    component: f.component,
+                    digest: f.digest,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let entry_points = (manifest.entry_points.into_iter())
+            .map(|e| StoredEntry {
+                template: e.template,
+                query: e.query,
+                root: e.root,
+                parameters: e.parameters,
+                contracts: e.contracts,
+                answer_output: e.answer_output,
+                tested: e.tested,
+            })
+            .collect();
+        Ok(StoredCache {
+            functions,
+            entry_points,
+            provenance: Provenance {
+                json: manifest.provenance,
+                scanners: Vec::new(),
+            },
+        })
+    }
+
+    /// The checked directory and the manifest: read once under the cap, its MAC verified with
+    /// this store's key before anything is parsed, then format, version and the strict schema.
+    fn read_manifest(&self) -> Result<(Dir, Manifest), StoreError> {
+        let dir = open_dir(&self.dir, false)?;
+        let bytes = read_file(&dir, MANIFEST_FILE, self.max_manifest_bytes)?;
+        let body = self.key.verify(&bytes)?;
+        let header: Header = serde_json::from_slice(body).map_err(StoreError::Malformed)?;
+        if header.format != FORMAT {
+            let found = clip(&header.format);
+            return Err(StoreError::WrongFormat { found });
+        }
+        if header.version != VERSION {
+            let (found, supported) = (header.version, VERSION);
+            return Err(StoreError::UnsupportedVersion { found, supported });
+        }
+        let manifest: Manifest = serde_json::from_slice(body).map_err(StoreError::Malformed)?;
+        Ok((dir, manifest))
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl StoreKey {
+    /// Tests only: `body` with this key's MAC line in front, as [`CacheStore::save`] writes a
+    /// manifest, so a test can write a hand-made store for the read path (M5/10a).
+    pub fn sign_for_tests(&self, body: &[u8]) -> Vec<u8> {
+        self.sign(body)
+    }
+}
+
+/// A cache's manifest as [`CacheStore::inspect`] read and checked it (D69 a): the functions
+/// in registration order, the entry points in registration order, the provenance. Nothing was
+/// compiled or embedded and no component was read: each `digest` is the one the manifest
+/// records.
+#[derive(Debug)]
+pub struct StoredCache {
+    /// The registered functions (§2.2.1 function registry), in registration order.
+    pub functions: Vec<StoredFunction>,
+    /// The entry points (§2.2.1 registration), in registration order.
+    pub entry_points: Vec<StoredEntry>,
+    /// What the cache was built with (D67 b).
+    pub provenance: Provenance,
+}
+
+/// One registered function as the manifest records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredFunction {
+    /// Its description (the registry key).
+    pub description: String,
+    /// Its Rust source.
+    pub source: String,
+    /// Its planned inputs, in order.
+    pub inputs: Vec<String>,
+    /// Its planned outputs, in order.
+    pub outputs: Vec<String>,
+    /// Its component's file name in the store (`<sha256 of source>.wasm`).
+    pub component: String,
+    /// The component digest the manifest records (64 lower hex; the file was not read).
+    pub digest: String,
+    /// The narration call sites the shared narration check counted in `source` (D38 c), as
+    /// [`crate::narration::counted_sites`] gives them: each site's 1-based line, ascending,
+    /// one per site (two sites on one line repeat it). Kept from the check `inspect` ran, so
+    /// the listing is exactly what was checked and the source is parsed once.
+    pub narration_sites: Vec<usize>,
+}
+
+/// One entry point as the manifest records it (§2.2.1 registration, D67 b).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredEntry {
+    /// The template, the first key.
+    pub template: String,
+    /// The raw query, the second key.
+    pub query: String,
+    /// The root function's description.
+    pub root: String,
+    /// The parameters, in slot order.
+    pub parameters: Vec<ParameterSpec>,
+    /// Phase 3's contracts, conditions, `other_conditions` and answer contract.
+    pub contracts: Contracts,
+    /// The root's single planned output, if it has exactly one.
+    pub answer_output: Option<String>,
+    /// The tested value tuples, in slot order (entry level only: v3 stores no per-function
+    /// tests).
+    pub tested: Vec<Vec<Value>>,
 }
 
 /// Opens `path` as a directory without following a symlink at its last component (trailing
@@ -961,16 +1100,34 @@ fn entries_json(
     Ok(out)
 }
 
+/// The content checks of a parsed manifest, shared by [`CacheStore::load`] and
+/// [`CacheStore::inspect`]: the provenance's, then [`check_functions`], then
+/// [`check_entries`]. Returns each component's pinned digest and narration sites.
+fn check_contents(
+    manifest: &Manifest,
+    gate: &SourceGate,
+    config: &BuilderConfig,
+) -> Result<BTreeMap<String, CheckedComponent>, StoreError> {
+    let problems = manifest.provenance.problems();
+    if !problems.is_empty() {
+        return Err(StoreError::Provenance { problems });
+    }
+    let components = check_functions(&manifest.functions, gate, config)?;
+    check_entries(manifest, config)?;
+    Ok(components)
+}
+
 /// Checks the functions (L3 names, L5 sources, L6 schema): unique descriptions, component
 /// names exactly `sha256(source).wasm`, well-formed digests, one digest per component, every
 /// source through the gate and the narration check (once per source). Returns each
-/// component's pinned digest.
+/// component's pinned digest and the sites the narration check counted in its source.
 fn check_functions(
     functions: &[FunctionJson],
-    env: &LoadEnv,
-) -> Result<BTreeMap<String, ComponentDigest>, StoreError> {
+    gate: &SourceGate,
+    config: &BuilderConfig,
+) -> Result<BTreeMap<String, CheckedComponent>, StoreError> {
     let mut descriptions = BTreeSet::new();
-    let mut components = BTreeMap::new();
+    let mut components: BTreeMap<String, CheckedComponent> = BTreeMap::new();
     for f in functions {
         let description = clip(&f.description);
         if !descriptions.insert(&f.description) {
@@ -984,28 +1141,38 @@ fn check_functions(
             return Err(StoreError::BadDigest { description });
         };
         match components.get(&f.component) {
-            Some(pinned) if *pinned != digest => {
+            Some(pinned) if pinned.digest != digest => {
                 return Err(StoreError::ConflictingDigest(f.component.clone()));
             }
             Some(_) => continue,
             None => {}
         }
-        if let Err(errors) = env.gate.check(&f.source) {
+        if let Err(errors) = gate.check(&f.source) {
             return Err(StoreError::SourceRejected {
                 description,
                 errors,
             });
         }
-        let problems = narration::check(&f.source, &env.config)?;
-        if !problems.is_empty() {
-            return Err(StoreError::NarrationFailed {
-                description,
-                problems,
-            });
-        }
-        components.insert(f.component.clone(), digest);
+        // `narration::check` is `counted_sites` with the sites dropped: same rule, same text.
+        let sites = match narration::counted_sites(&f.source, config)? {
+            Ok(sites) => sites,
+            Err(problems) => {
+                return Err(StoreError::NarrationFailed {
+                    description,
+                    problems,
+                });
+            }
+        };
+        components.insert(f.component.clone(), CheckedComponent { digest, sites });
     }
     Ok(components)
+}
+
+/// One distinct component as [`check_functions`] checked it: the digest the manifest pins
+/// and the narration sites counted in its source (`narration::counted_sites`).
+struct CheckedComponent {
+    digest: ComponentDigest,
+    sites: Vec<usize>,
 }
 
 /// Checks the entries (L6, D44 b): unique keys (a template equal to its query is a
