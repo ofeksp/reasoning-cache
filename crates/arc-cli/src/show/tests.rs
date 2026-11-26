@@ -724,7 +724,11 @@ fn a1_functions_sharing_a_source_list_the_same_sites() {
         ),
         "{alias}"
     );
-    let body = |b: &str| b.split_once("  source: ").unwrap().1.to_owned();
+    // From the digest on: the shared component's digest, source and sites.
+    let body = |b: &str| {
+        let i = b.find("  component digest (recorded, not read): ").unwrap();
+        b[i..].to_owned()
+    };
     assert_eq!(body(&alias), body(&root));
     let sites = alias.split_once("  narration sites: ").unwrap().1;
     assert_eq!(
