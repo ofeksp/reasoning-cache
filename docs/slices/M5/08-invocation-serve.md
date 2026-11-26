@@ -6,7 +6,7 @@
 every miss); sandbox, generated code, network, secrets, money: yes (serves model-written code on
 untrusted questions, spends, writes a local log)
 **Reviewers:** spec, tests, rust, security, codex on every code sub-slice (08a: tests, rust, codex)
-**Size:** about 2,250 production lines in seven sub-slices of 200–450 (table below)
+**Size:** about 2,250 production lines in eight sub-slices of 200–450 (table below; 08e split in two, 2026-11-26)
 **Decision:** D67 (one row, parts a–g, each added by the sub-slice that implements it)
 
 **One-way door:** yes: the on-disk manifest (v3), a trust boundary (model and question text
@@ -106,7 +106,8 @@ whatever its root.
 | 08b | Typed Phase 3 (E1: contracts, conditions, answer contract), the shared contract check, `From<&Parameter>`; the entry record is unchanged | ~350 | `crates/arc-build/src/{artifacts,phases,prompts,validate,root,lib}.rs`, `crates/arc-build/src/schema*` (Phase 3 schema), fixtures: `crates/arc-cli/tests/fixtures/build/*` regenerated free, `crates/arc-build/tests/fixtures/q6_spike/*` (E1) | after #180 (tracing) |
 | 08c | Entry record gains contract, answer, tested tuples; manifest v3 with them and provenance (models, embedder profile, primitives); load refusals | ~450 | `crates/arc-build/src/{root,store,driver,lib}.rs`, `crates/arc-cli/src/{build,embedder}.rs` (pass the profile and model ids), `docs/ARCHITECTURE.md` | one version bump, so the record and the format change together (spec review M1) |
 | 08d | `arc-serve` pure core: calibration file, IS1 selection, contract and range checks, value accounting, render and fast accept, coverage label, outcome types | ~400 | new `crates/arc-serve/{Cargo.toml,src/*}`, root `Cargo.toml` (member), `crates/arc-build/src/{validate,lib}.rs` (export the D37 numeral matcher) | no model calls |
-| 08e | `serve()` wiring: session, budgets, IS2, IS3/IS4 dispatch, equivalence call, S fallback | ~400 | `crates/arc-serve/src/*`, `crates/arc-build/src/{implement,cost,lib}.rs` (public dispatch of a loaded entry, metered single call) | |
+| 08e1 | The serve's model calls and dispatch, each on its own: serve extraction (round 0, no re-ask), dispatch of a loaded entry, the equivalence call, the S call, the per-serve budget | ~350 | `crates/arc-serve/{Cargo.toml,src/*}`, `crates/arc-build/src/{implement,cost,root,lib}.rs` (public dispatch of a loaded entry, round-0 extraction without re-ask, metered single call), `Cargo.lock` | split from 08e (below) |
+| 08e2 | `serve()` wiring: the session, the serve flow in E2's order, E7's result | ~300 | `crates/arc-serve/{Cargo.toml,src/*}`, `crates/arc-build/src/test_support.rs`, `guests/<new fixture>` if no existing guest fits a test | after 08e1 |
 | 08f | Serve log | ~200 | `crates/arc-serve/src/log*.rs` | |
 | 08a | clap replaces lexopt | ~200 | root `Cargo.toml`, `Cargo.lock`, `crates/arc-cli/{Cargo.toml,src/args.rs,src/lib.rs}`, `deny.toml` if needed | before 08g |
 | 08g | `arc serve`, `arc build --source-model`, e2e on replay, committed serve fixtures | ~250 | `crates/arc-cli/src/{serve,args,lib,build}.rs`, `crates/arc-cli/tests/{e2e_serve_cli.rs,fixtures/serve/*}`, `crates/arc-cli/tests/regenerate_embeddings.rs` | |
@@ -291,6 +292,26 @@ needs the contract types of 08b and an `arc-build/src` export, so it waits too.
   `compile_fail` doctest as `ValidatedRoot`'s), so no code path can serve an unchecked answer.
 
 ### 08e: `serve()` (D67 d)
+**Split (lead, 2026-11-26, Slice cycle step 1, context budget):** the criteria below are about
+650 production lines plus thirteen test groups that need built guest components, over the
+~400 lines a first build fits in ~300k context. 08e is two PRs, each with its own review,
+approval and handoff; D67 (d) is written by 08e1 and completed by 08e2.
+- **08e1, the parts on their own** (no session, no flow): IS2's serve extraction (E2: round 0,
+  no re-ask, request bytes equal to Stage 2's round 0; a recorded invalid, truncated, refused
+  or schema-failing reply told apart from a transport error, replay miss or guard refusal);
+  dispatch of a loaded entry (E2's IS3: the exact signed component by digest, fresh Context,
+  the loaded library's registry, D29/D31 limits, primitives per E6; `run-failed` told apart
+  from `cache-fault`); the output check reached through 08d's `Checked::answer` (E3); the
+  equivalence call (E4 and its Validation rules); the S call (E5 and its Validation rules);
+  E6's per-serve cap: the configuration value and its validation, S's worst case for a
+  question (`CapTooSmall`), and a cache-path budget holding the rest that T, the equivalence
+  call and primitives share (a refusal there is `cache-cap`, a guard refusal an error). Tests:
+  (2)'s request-byte equality; (5)'s verdict mapping on scripted replies; (8); (9)'s
+  classification; (10)'s cap and share cases on the parts; (11).
+- **08e2, the wiring:** E1 (the session), E2 (the order, cheapest first, and "not fallbacks"),
+  E7, and the serve tests (1)–(13) through `serve()` end to end, which re-cover 08e1's cases in
+  the flow. Each test asserts the outcome, the reason code and the calls per role; the log
+  record joins the assertions in 08f.
 - [ ] **E1** A serve session is opened from a store directory, the user's store key and a serve
   environment (one client for T and S, the embedder and its identity, host and context limits,
   the calibration); opening loads the cache (C2), and refuses before any call a T model that
