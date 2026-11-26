@@ -1,0 +1,250 @@
+//! The serve session (paper §2.2.2, Figure 1's `serve`; D67 d, E1): a built cache loaded once
+//! from its store, with the client, embedder, limits and calibration every serve of the session
+//! shares. The paper's `serve` runs on a cache already in memory; how it is opened, and what
+//! is refused at open, is this project's policy. Opening sends nothing.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use arc_build::{
+    BuilderConfig, CacheStore, EmbedderIdentity, EntryRecord, FunctionLibrary, HostEnv, LoadEnv,
+    LoadedCache, Provenance, ServeMeter, StoreError,
+};
+use arc_core::DescriptionRegistry;
+use arc_embed::Embedder;
+use arc_host::{
+    Executor, FunctionBuildConfig, HostConfig, HostError, LlmPrimitives, LlmPrimitivesConfig,
+    LlmPrimitivesError, SourceGate,
+};
+use arc_llm::client::RECORD_ENV;
+use arc_llm::{BudgetConfig, BudgetError, LlmClient, MicroUsd, Role};
+
+use crate::{Calibration, MaxServeCost};
+
+/// What a serve session runs with (E1): one client for T and S (every call through its M2
+/// guard), the embedder and its identity, the host's limits, the build's configuration (T's
+/// role config for IS2, `max_query_bytes`, the load checks), the calibration and the per-serve
+/// cap (E6).
+#[derive(Debug, Clone)]
+pub struct ServeEnv {
+    /// T's and S's client.
+    pub client: Arc<LlmClient>,
+    /// The embedder the cache's keys are re-embedded with (IS1).
+    pub embedder: Arc<dyn Embedder>,
+    /// `embedder`'s identity: a cache or a calibration of another is refused.
+    pub embedder_identity: EmbedderIdentity,
+    /// The guest limits (D29, D31).
+    pub host: HostConfig,
+    /// The build's configuration.
+    pub config: BuilderConfig,
+    /// IS1's threshold and margin (D1).
+    pub calibration: Calibration,
+    /// The per-serve cap (E6).
+    pub max_serve_cost: MaxServeCost,
+}
+
+/// Why a session cannot be opened. Nothing was sent.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum OpenError {
+    /// The calibration was made for another embedder profile (D1).
+    #[error("the calibration is for another embedder profile than the session's embedder")]
+    CalibrationProfile,
+    /// A live session with `ARC_RECORD` set: recording would keep raw questions outside the
+    /// serve log's retention (F2).
+    #[error("{RECORD_ENV} is set: a serve session never records its exchanges; unset it")]
+    Recording,
+    /// A live session whose guard run cap is below the per-serve cap (E6).
+    #[error(
+        "the guard's run cap ({run_cap}) is below the per-serve cap ({cap}): lower \
+         --max-serve-cost or raise ARC_BUDGET_USD"
+    )]
+    RunCapBelowServeCap {
+        /// `ARC_BUDGET_USD`.
+        run_cap: MicroUsd,
+        /// `max_serve_cost`.
+        cap: MicroUsd,
+    },
+    /// The guard's settings cannot be read.
+    #[error("the guard's settings: {0}")]
+    Guard(#[source] BudgetError),
+    /// T is not the model (or fallback chain) Stage 2 validated extraction with. The ids are
+    /// not printed (configuration text that could be a pasted credential).
+    #[error("T's model or fallback chain differs from the one the cache was built with")]
+    TargetMismatch,
+    /// The cache changed between the two loads of a cache built with primitives.
+    #[error("the cache changed while it was being opened")]
+    Changed,
+    /// The cache could not be loaded (C2).
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// The session's executor could not be built.
+    #[error("the session's executor: {0}")]
+    Host(#[from] HostError),
+    /// The session's model primitives could not be set up.
+    #[error("the session's model primitives: {0}")]
+    Primitives(#[from] LlmPrimitivesError),
+    /// No async runtime, or the load task stopped.
+    #[error("the session's runtime: {0}")]
+    Runtime(String),
+}
+
+/// An open serve session (E1): serve questions with [`ServeSession::serve`], one at a time.
+#[derive(Debug)]
+pub struct ServeSession {
+    pub(crate) client: Arc<LlmClient>,
+    pub(crate) config: BuilderConfig,
+    pub(crate) cap: MaxServeCost,
+    pub(crate) calibration: Calibration,
+    pub(crate) library: FunctionLibrary,
+    /// The entry points, both keys of each record (IS1 scores every one).
+    pub(crate) entries: Arc<DescriptionRegistry<Arc<EntryRecord>>>,
+    pub(crate) env: HostEnv,
+    pub(crate) meter: Arc<ServeMeter>,
+    source_differs: bool,
+}
+
+impl ServeSession {
+    /// Opens the cache in `store` (signed with the user's store key) for serving under `env`,
+    /// reading `ARC_RECORD` and `ARC_BUDGET_USD` through `lookup` (pass
+    /// `|k| std::env::var(k).ok()`). Refused, before any call: a calibration of another
+    /// profile; on a paid client `ARC_RECORD` set (other than `0`) or a guard run cap below the
+    /// per-serve cap; any load refusal (C2); a T model or fallback chain other than the
+    /// manifest's `target`. A different S is allowed ([`Self::source_differs`]). Model
+    /// primitives are on only when the manifest says the cache was built with them, on the
+    /// session's client with [`LlmPrimitivesConfig::default`] (T's role, as at build); such a
+    /// cache is loaded twice (its executor needs the manifest first).
+    ///
+    /// # Errors
+    /// Every [`OpenError`].
+    pub async fn open(
+        store: CacheStore,
+        env: ServeEnv,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, OpenError> {
+        preflight(&env, &lookup)?;
+        let meter = Arc::new(ServeMeter::default());
+        let mut exec = meter.executor(&env.host, None)?;
+        let mut loaded = load(&store, &env, &exec).await?;
+        check_target(&env.client, &loaded.provenance)?;
+        if loaded.provenance.primitives() {
+            let handle = tokio::runtime::Handle::try_current()
+                .map_err(|e| OpenError::Runtime(e.to_string()))?;
+            let config = LlmPrimitivesConfig::default();
+            let llm = LlmPrimitives::new(Arc::clone(&env.client), handle, config)?;
+            exec = meter.executor(&env.host, Some(llm))?;
+            let again = load(&store, &env, &exec).await?;
+            if again.provenance != loaded.provenance {
+                return Err(OpenError::Changed);
+            }
+            loaded = again;
+        }
+        let LoadedCache {
+            library,
+            entry_points,
+            provenance,
+        } = loaded;
+        let entries = Arc::clone(entry_points.registry());
+        let parts = (library, entries, &provenance);
+        Self::assemble(env, meter, exec, parts, store.dir())
+    }
+
+    /// The session over a loaded `library` and `entries` built with `provenance`, dispatching
+    /// on `exec` (built by [`ServeMeter::executor`] on `meter`, the engine that compiled
+    /// `library`). Refuses a T other than the manifest's.
+    pub(crate) fn assemble(
+        env: ServeEnv,
+        meter: Arc<ServeMeter>,
+        exec: Arc<Executor>,
+        (library, entries, provenance): Parts<'_>,
+        dir: &Path,
+    ) -> Result<Self, OpenError> {
+        check_target(&env.client, provenance)?;
+        let s = env.client.roles().get(Role::Source);
+        let source_differs = (provenance.model(Role::Source))
+            .is_none_or(|(model, fallbacks)| model != s.model || fallbacks != s.fallbacks);
+        let host_env = HostEnv::new(
+            exec,
+            Arc::clone(&env.embedder),
+            SourceGate::default(),
+            FunctionBuildConfig::new(dir),
+            dir.to_owned(),
+        );
+        Ok(Self {
+            client: env.client,
+            config: env.config,
+            cap: env.max_serve_cost,
+            calibration: env.calibration,
+            library,
+            entries,
+            env: host_env,
+            meter,
+            source_differs,
+        })
+    }
+
+    /// Whether S (model or fallback chain) is not the one the manifest records (an undeclared
+    /// S counts as different): allowed and reported (E1).
+    pub fn source_differs(&self) -> bool {
+        self.source_differs
+    }
+}
+
+/// What [`ServeSession::assemble`] serves: the library, the entry points and the provenance.
+pub(crate) type Parts<'a> = (
+    FunctionLibrary,
+    Arc<DescriptionRegistry<Arc<EntryRecord>>>,
+    &'a Provenance,
+);
+
+/// E1's refusals before the cache is read.
+fn preflight(env: &ServeEnv, lookup: &impl Fn(&str) -> Option<String>) -> Result<(), OpenError> {
+    if env.calibration.profile() != env.embedder_identity.profile() {
+        return Err(OpenError::CalibrationProfile);
+    }
+    if !env.client.is_paid() {
+        return Ok(());
+    }
+    let recording = lookup(RECORD_ENV).is_some_and(|v| !matches!(v.trim(), "" | "0"));
+    if recording {
+        return Err(OpenError::Recording);
+    }
+    let run_cap = BudgetConfig::from_env(lookup)
+        .map_err(OpenError::Guard)?
+        .run_cap;
+    let cap = env.max_serve_cost.get();
+    if run_cap < cap {
+        return Err(OpenError::RunCapBelowServeCap { run_cap, cap });
+    }
+    Ok(())
+}
+
+/// T's model and fallbacks must be the manifest's `target` (Stage 2 validated extraction with
+/// that T, §2.2.1 root validation).
+fn check_target(client: &LlmClient, provenance: &Provenance) -> Result<(), OpenError> {
+    let t = client.roles().get(Role::Target);
+    match provenance.model(Role::Target) {
+        Some((model, fallbacks)) if model == t.model && fallbacks == t.fallbacks => Ok(()),
+        _ => Err(OpenError::TargetMismatch),
+    }
+}
+
+/// Loads `store` with `exec`'s engine off the async threads.
+async fn load(
+    store: &CacheStore,
+    env: &ServeEnv,
+    exec: &Arc<Executor>,
+) -> Result<LoadedCache, OpenError> {
+    let load_env = LoadEnv {
+        executor: Arc::clone(exec),
+        gate: Arc::new(SourceGate::default()),
+        config: Arc::new(env.config.clone()),
+        embedder: Arc::clone(&env.embedder),
+        embedder_identity: env.embedder_identity.clone(),
+        entry_min_score: env.calibration.min_score(),
+    };
+    let store = store.clone();
+    let task = tokio::task::spawn_blocking(move || store.load(&load_env));
+    let loaded = task.await.map_err(|e| OpenError::Runtime(e.to_string()))?;
+    Ok(loaded?)
+}

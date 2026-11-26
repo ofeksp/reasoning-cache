@@ -21,17 +21,21 @@
 //!
 //! The model calls and the dispatch around that core (D67 d, part 1) are [`extract`] (IS2 at
 //! round 0), [`dispatch`] (IS3, then E3's output check), [`equivalence`] (E4), S's call
-//! (E5, sent by [`ServeBudget::send_source`]) and the per-serve cap [`ServeBudget`] (E6); `serve()` wires them (08e2).
+//! (E5, sent by [`ServeBudget::send_source`]) and the per-serve cap [`ServeBudget`] (E6).
+//! [`ServeSession::open`] loads a cache for serving (E1) and [`ServeSession::serve`] wires
+//! them in E2's order, cheapest first (D67 d, part 2).
 
 mod account;
 pub mod calibration;
 pub mod check;
 mod error;
+mod flow;
 pub(crate) mod model;
 mod money;
 mod render;
 pub(crate) mod run;
 pub mod select;
+mod session;
 
 #[cfg(test)]
 mod tests;
@@ -44,10 +48,12 @@ pub use check::{
     ServedAnswer, ValueCheck, check,
 };
 pub use error::{BoxError, Call, MAX_STOP_REASON, ServeError, SourceProblem};
+pub use flow::{Hit, Matching, Outcome, Served, SourceFallback};
 pub use model::{MAX_SOURCE_TEXT, SourceAnswer, answer_line, equivalence, extract};
 pub use money::{MaxServeCost, ServeBudget};
 pub use run::{Dispatched, dispatch};
 pub use select::{Score, Scores, Selection, score_keys};
+pub use session::{OpenError, ServeEnv, ServeSession};
 
 use std::fmt;
 

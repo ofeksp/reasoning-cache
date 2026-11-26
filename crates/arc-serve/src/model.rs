@@ -133,8 +133,7 @@ pub(crate) async fn judge(
         ("differences", SchemaValue::array(SchemaValue::string())),
     ]))
     .map_err(|e| model(Call::Equivalence, e))?;
-    // No equivalence phase in `arc-build`'s `Phase` yet (follow-up): it only labels errors.
-    let phase = Phase::Extraction { round: 0 };
+    let phase = Phase::Equivalence;
     let system = EQUIVALENCE_SYSTEM.to_owned();
     let reply = builder.ask_once(
         Role::Target,
@@ -248,7 +247,16 @@ impl SourceCall {
     /// # Errors
     /// [`ServeError::Source`] for a reply that cannot be served, [`ServeError::Budget`] for a
     /// guard refusal, [`ServeError::Model`] for any other client error.
-    pub(crate) async fn send(self, client: &LlmClient) -> Result<SourceAnswer, ServeError> {
+    ///
+    /// The answer's cost is the reply's usage at the guard's prices (a model outside the table
+    /// at its dearest rates, which a paid client's guard also flags and refuses); a reply
+    /// whose usage prices to zero carries `worst`, S's priced worst case, instead: a served S
+    /// answer never reports a paid call as free.
+    pub(crate) async fn send(
+        self,
+        client: &LlmClient,
+        worst: MicroUsd,
+    ) -> Result<SourceAnswer, ServeError> {
         let resp = match client.complete(Role::Source, self.request).await {
             Ok(resp) => resp,
             Err(LlmError::Refused { .. }) => {
@@ -278,9 +286,10 @@ impl SourceCall {
             call: Call::Source,
             problem: unpriced_problem(&e),
         })?;
+        let cost = prices.cost(&resp.usage, &resp.model).total();
         Ok(SourceAnswer {
             answer: answer_line(&text).map(str::to_owned),
-            cost: prices.cost(&resp.usage, &resp.model).total(),
+            cost: if cost == MicroUsd::ZERO { worst } else { cost },
             model: resp.model,
             text,
         })

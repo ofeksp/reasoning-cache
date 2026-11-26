@@ -15,21 +15,24 @@ arc-build.workspace = true
 arc-core.workspace = true
 # T's extraction and equivalence calls and S (D67 d): the client, the guard's price table.
 arc-llm.workspace = true
+# The serve session (E1): the embedder trait, the host's limits, gate and model primitives.
+arc-embed.workspace = true
+arc-host = { workspace = true, features = ["llm"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 # One pass over the question for every text leaf (D4).
 aho-corasick.workspace = true
+# Loading the cache and IS1's embedding off the async threads (`spawn_blocking`).
+tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
 # `EntryRecord::for_tests`: hand-made entry records.
 arc-build = { workspace = true, features = ["test-support"] }
-# A test embedder that maps exact texts to chosen unit vectors (exact IS1 scores).
-arc-embed.workspace = true
-# Guest fixtures for the dispatch tests; `LlmPrimitives` for the primitive-cap case.
-arc-host = { workspace = true, features = ["llm"] }
 # The paid fake client (`BudgetGuard::for_tests`) for the guard-refusal tests.
 arc-llm = { workspace = true, features = ["test-support"] }
+# The recording client's secret (the replay-miss test records S's fixture).
+secrecy.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 

@@ -147,4 +147,14 @@ pub enum ServeError {
     /// client (E2: a T failure is an error, and a primitive is T): never a fallback.
     #[error("IS3: {0}")]
     Dispatch(#[from] DispatchError),
+    /// The session's meter is still metering an earlier serve: its dispatch, or the guest run
+    /// of a cancelled serve, has not ended. Nothing ran; try again once it has.
+    #[error(
+        "IS3: an earlier serve's guest is still running (a cancelled serve's run ends on its \
+         own); nothing ran"
+    )]
+    Busy,
+    /// IS1 could not embed the question.
+    #[error("IS1: embedding the question: {0}")]
+    Embed(#[source] BoxError),
 }
