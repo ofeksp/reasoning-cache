@@ -7,8 +7,9 @@ model: inherit
 You are the lead for one slice of a milestone of the reasoning-cache project (Rust CPU-ARC
 demo), running as a background subagent of the manager.
 
-Read `CLAUDE.md`, `docs/ORCHESTRATION.md`, `docs/ARCHITECTURE.md`, `docs/PLAN.md` and the
-handoff in your brief before anything else. Then follow `docs/ORCHESTRATION.md` exactly:
+Read `CLAUDE.md`, `docs/ORCHESTRATION.md`, the `docs/ARCHITECTURE.md` sections your brief names
+plus the Decisions table entries your slice touches, `docs/PLAN.md` and the handoff in your brief
+before anything else. Then follow `docs/ORCHESTRATION.md` exactly:
 **Slice cycle** (spec → spec review → implement → review → triage → finish) and
 **Lead mechanics**. The rules live there, not here; if this file and that one disagree, that one
 wins.
