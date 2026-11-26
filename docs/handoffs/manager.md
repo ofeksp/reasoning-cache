@@ -19,7 +19,8 @@ All leads were told to pause: push, post their state on the PR, end. Resume each
 - **08a PR #198** (head 17d59da): round 1 done (tests 1 major + 3 minor, rust 2 minor + 3 nits,
   Codex comment 7186089233 unread), state comment 7186234516. Next: triage, fresh implementer r2.
   `scripts/wait-pr` missed the ready marker because of trailing text (whole-body match): tooling fix.
-- **tooling/05 PR #204** (branch head a142d69 at pause): state on the PR if its lead got to post it.
+- **tooling/05 PR #204** (branch head a142d69 at pause): the lead was stopped while filling the spec-review section; uncommitted work may be in `.claude/worktrees/agent-a157ed24e37ac49e4`. Check that worktree before re-briefing.
+- 08d reviewer-tests round 2 did report: MINOR (2 minor: adjacent text slots trade words; `{{1}}kg` glued slot never serves, round 1 left it without a disposition), comment 7186208434. Old lead's worktree: `.claude/worktrees/agent-ab1bf8ea67f7d847c`.
 - **Unreviewed, from a discussion session:** #206 (ORCHESTRATION.md simplification, head 90aa5a6,
   not docs-only so gate full) and #207 (scripts/mark-ready, scripts/propose-pr, head e9ab93e). They
   overlap tooling/05/06/07 files (ORCHESTRATION.md, implementer.md): decide the order first; the
