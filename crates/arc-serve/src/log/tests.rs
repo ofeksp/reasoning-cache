@@ -1283,12 +1283,13 @@ fn raw_part_keeps_insertion_order() {
     );
 }
 
-/// The parent's mode is never changed through a name: a directory swapped in after the
-/// parent's `mkdir` is checked as found (here: group-readable, so not what this call
-/// created) and left untouched (C2).
+/// Under a grandparent others can write, the parent's mode is never changed through a name:
+/// a directory swapped in after the parent's `mkdir` is checked as found (here:
+/// group-readable, so not what this call created) and left untouched (C2).
 #[test]
 fn parent_replaced_after_mkdir_is_left_untouched() {
     let tmp = tempfile::tempdir().unwrap();
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o770)).unwrap();
     let parent = tmp.path().join("reasoning-cache");
     let dir = parent.join("serve-log");
     let moved = tmp.path().join("moved");
@@ -1431,11 +1432,18 @@ fn created_modes_hold_under_a_hostile_umask() {
         return;
     }
     let (_tmp, dir) = setup();
+    let tmp = tempfile::tempdir().unwrap(); // made before the umask changes
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o277));
     let log = ServeLog::in_dir(&dir);
     log.append(&record("hit")).unwrap();
     assert_eq!(mode(&dir), 0o700);
     assert_eq!(mode(&log.live_path()), 0o600);
+    // A missing parent under a private grandparent is made `0700` too (Codex r2 #5).
+    let parent = tmp.path().join("reasoning-cache");
+    let log = ServeLog::in_dir(parent.join("serve-log"));
+    log.append(&record("hit")).unwrap();
+    assert_eq!(mode(&parent), 0o700);
+    assert_eq!(mode(log.dir()), 0o700);
 }
 
 /// An existing regular live file this user cannot open (mode 000) is an I/O error, not "not a
@@ -1554,4 +1562,60 @@ fn partial_append_then_reopen_preserves_complete_json_lines() {
     assert_eq!(all.len(), 2);
     assert_eq!(all[0]["outcome"], json!("hit"));
     assert_eq!(all[1]["outcome"], json!("fallback"));
+}
+
+// Codex before ready (r2).
+
+/// A caller scan that matches only a whole string still sees each string alone.
+#[test]
+fn caller_scan_sees_each_raw_value() {
+    let (_tmp, dir) = setup();
+    let log = ServeLog::in_dir(&dir).with_secret_scan(|s: &str| s == "private-token");
+    let mut r = record("fallback");
+    r.insert_raw("values", json!(["context", "private-token"]));
+    assert_eq!(
+        log.append(&r).unwrap().secret_dropped,
+        Some(SecretDropped::Raw)
+    );
+    assert!(
+        !fs::read_to_string(log.live_path())
+            .unwrap()
+            .contains("private-token")
+    );
+}
+
+/// A secret longer than the scan windows' overlap, across a window boundary, is caught in
+/// what the cut keeps (which fits one window).
+#[test]
+fn window_crossing_credential_is_absent_after_cut() {
+    let (_tmp, dir) = setup();
+    let token = "z".repeat(5_000);
+    let t = token.clone();
+    let log = ServeLog::in_dir(&dir).with_secret_scan(move |s: &str| s.contains(&t));
+    let mut r = record("fallback");
+    r.insert("a", json!("p".repeat(61_000)));
+    r.insert("b", json!(token));
+    assert_eq!(
+        log.append(&r).unwrap().secret_dropped,
+        Some(SecretDropped::Fields)
+    );
+    assert!(
+        !fs::read_to_string(log.live_path())
+            .unwrap()
+            .contains(&"z".repeat(5_000))
+    );
+}
+
+/// Fields longer than one line are cut in order of their real length.
+#[test]
+fn cut_orders_unequal_oversized_fields_by_actual_length() {
+    let (_tmp, dir) = setup();
+    let log = ServeLog::in_dir(&dir);
+    let mut r = record("fallback");
+    r.insert("a", json!("a".repeat(70_000)));
+    r.insert("b", json!("b".repeat(100_000)));
+    let w = log.append(&r).unwrap();
+    assert_eq!(w.cut[0], "b");
+    let last = lines(&log.live_path()).pop().unwrap();
+    assert!(last.get("a").is_some());
 }

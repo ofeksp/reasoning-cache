@@ -89,10 +89,12 @@ fn open_log_dir(dir: &Path) -> Result<File, LogError> {
         parent
     };
     // Missing ancestors of the parent are made as `DirBuilder` makes them; the parent itself
-    // `0700` with an exclusive `mkdir`. It is never `chmod`ed: it is reopened by name, which
-    // may by then be another directory (swapped in by whoever can rename in the grandparent),
-    // so it is only checked on the opened handle, and one this call created must still have
-    // no group or world bits (the umask only removes bits), else it is not what was made.
+    // `0700` with an exclusive `mkdir`. It is reopened by name, which may by then be another
+    // directory swapped in by whoever can rename in the grandparent. So a parent this call
+    // created is `chmod`ed `0700` (against a umask that strips owner bits) only when the
+    // grandparent is this user's and not group or world writable (only this user can swap
+    // it); otherwise it is only checked on the handle and must have no group or world bits
+    // (the umask only removes bits), else it is not what was made.
     if let Some(grandparent) = parent.parent().filter(|g| !g.as_os_str().is_empty()) {
         (fs::DirBuilder::new().recursive(true).mode(0o700))
             .create(grandparent)
@@ -113,8 +115,23 @@ fn open_log_dir(dir: &Path) -> Result<File, LogError> {
         Err(Errno::LOOP | Errno::NOTDIR) => return Err(refuse(parent, dir_open_problem(parent))),
         Err(e) => return Err(errno_at(parent)(e)),
     };
+    let trusted_grandparent = || {
+        let grandparent = match parent.parent() {
+            Some(g) if !g.as_os_str().is_empty() => g,
+            _ => Path::new("."),
+        };
+        fs::metadata(grandparent).is_ok_and(|m| owner_mode(m.uid(), m.mode(), 0o022).is_none())
+    };
+    let chmodded = parent_created && trusted_grandparent();
+    if chmodded {
+        rustix::fs::fchmod(&parent_fd, Mode::from_raw_mode(0o700)).map_err(errno_at(parent))?;
+    }
     let meta = parent_fd.metadata().map_err(io_at(parent))?;
-    let forbidden = if parent_created { 0o077 } else { 0o022 };
+    let forbidden = if parent_created && !chmodded {
+        0o077
+    } else {
+        0o022
+    };
     if let Some(problem) = owner_mode(meta.uid(), meta.mode(), forbidden) {
         return Err(refuse(parent, problem));
     }

@@ -28,11 +28,24 @@ fn oversized_raw_field_uses_bounded_scratch() {
         let allocated = region.change().bytes_allocated;
         assert_eq!(w.cut, ["raw"]);
         eprintln!("{mib} MiB raw field: allocated {allocated}");
-        // Two scan streams, each lower-casing its windows once (about 1.07x of the text).
+        // Three windowed scans (the string alone and two concatenations), each lower-casing
+        // its windows once (about 1.07x of the text each); serialising to measure was 6x more.
         assert!(
-            allocated < size * 5 / 2,
+            allocated < size * 4,
             "{mib} MiB raw field: allocated {allocated}"
         );
         drop(r);
     }
+    // Replacing a wide object disposes of it with scratch bounded by its depth, not its
+    // width (Codex r2 #4: `replacing_wide_object_uses_bounded_scratch`).
+    let wide: serde_json::Map<String, serde_json::Value> = (0..1_000_000)
+        .map(|i| (i.to_string(), serde_json::Value::Null))
+        .collect();
+    let mut r = LogRecord::at(1, "fallback", None);
+    r.insert("values", serde_json::Value::Object(wide));
+    let region = Region::new(GLOBAL);
+    r.insert("values", json!(1));
+    let allocated = region.change().bytes_allocated;
+    eprintln!("replacing a 1,000,000-member object: allocated {allocated}");
+    assert!(allocated < 64 * 1024, "allocated {allocated}");
 }

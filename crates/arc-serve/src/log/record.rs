@@ -87,13 +87,28 @@ fn too_deep(value: &Value) -> bool {
 
 /// Drops `value` without recursion (`Value`'s own drop recurses, so a deeply nested value a
 /// caller handed in could overflow the stack when its record is dropped or a field replaced).
+/// The scratch is one iterator per nesting level, however wide the value.
 pub(super) fn dispose(value: Value) {
-    let mut stack = vec![value];
-    while let Some(v) = stack.pop() {
-        match v {
-            Value::Array(items) => stack.extend(items),
-            Value::Object(map) => stack.extend(map.into_iter().map(|(_, v)| v)),
-            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    enum Level {
+        Array(std::vec::IntoIter<Value>),
+        Object(serde_json::map::IntoIter),
+    }
+    let open = |v: Value| match v {
+        Value::Array(items) => Some(Level::Array(items.into_iter())),
+        Value::Object(map) => Some(Level::Object(map.into_iter())),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => None,
+    };
+    let mut stack: Vec<Level> = open(value).into_iter().collect();
+    while let Some(level) = stack.last_mut() {
+        let next = match level {
+            Level::Array(items) => items.next(),
+            Level::Object(members) => members.next().map(|(_, v)| v),
+        };
+        match next {
+            Some(child) => stack.extend(open(child)),
+            None => {
+                stack.pop();
+            }
         }
     }
 }
@@ -180,32 +195,73 @@ impl<'s> Stream<'s> {
     }
 }
 
-/// Whether a part holds a secret: every string and key, within two concatenations
-/// (all keys and strings in order, and the string values alone in order), so a key split
-/// across array elements or object values is caught (as `arc-llm`'s recorder does).
-fn part_has_secret(fields: &[(String, Value)], secret: &dyn Fn(&str) -> bool) -> bool {
-    let mut all = Stream::new(secret);
-    let mut values = Stream::new(secret);
+/// Whether a part holds a secret: every string and key alone (one longer than a window in
+/// windows of its own), and within two concatenations (all keys and strings in order, and
+/// the string values alone in order), so a key split across array elements or object values
+/// is caught (as `arc-llm`'s recorder does).
+fn part_has_secret<'v>(
+    fields: impl IntoIterator<Item = (&'v str, &'v Value)>,
+    secret: &dyn Fn(&str) -> bool,
+) -> bool {
+    let mut scan = PartScan {
+        all: Stream::new(secret),
+        values: Stream::new(secret),
+        secret,
+        alone: false,
+    };
     for (k, v) in fields {
-        all.push(k);
-        walk(v, &mut all, &mut values);
+        scan.key(k);
+        scan.walk(v);
     }
-    all.finish() | values.finish()
+    let PartScan {
+        all, values, alone, ..
+    } = scan;
+    alone | all.finish() | values.finish()
 }
 
-/// Feeds `value`'s keys and strings to `all` and its strings to `values` (depth checked).
-fn walk(value: &Value, all: &mut Stream<'_>, values: &mut Stream<'_>) {
-    match value {
-        Value::String(s) => {
-            all.push(s);
-            values.push(s);
+/// The scans of one part (`part_has_secret`).
+struct PartScan<'s> {
+    all: Stream<'s>,
+    values: Stream<'s>,
+    secret: &'s dyn Fn(&str) -> bool,
+    /// Whether some string or key alone was a hit.
+    alone: bool,
+}
+
+impl PartScan<'_> {
+    fn one(&mut self, text: &str) {
+        if self.alone {
+            return;
         }
-        Value::Array(items) => items.iter().for_each(|v| walk(v, all, values)),
-        Value::Object(map) => map.iter().for_each(|(k, v)| {
-            all.push(k);
-            walk(v, all, values);
-        }),
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        self.alone = if text.len() <= SCAN_WINDOW {
+            (self.secret)(text)
+        } else {
+            let mut own = Stream::new(self.secret);
+            own.push(text);
+            own.finish()
+        };
+    }
+
+    fn key(&mut self, key: &str) {
+        self.one(key);
+        self.all.push(key);
+    }
+
+    /// Feeds `value`'s keys and strings (depth checked by `validate`).
+    fn walk(&mut self, value: &Value) {
+        match value {
+            Value::String(s) => {
+                self.one(s);
+                self.all.push(s);
+                self.values.push(s);
+            }
+            Value::Array(items) => items.iter().for_each(|v| self.walk(v)),
+            Value::Object(map) => map.iter().for_each(|(k, v)| {
+                self.key(k);
+                self.walk(v);
+            }),
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
     }
 }
 
@@ -227,6 +283,24 @@ impl std::io::Write for Counter {
     }
 }
 
+/// `value`'s exact serialized length, counted without storing it (the cut's order between
+/// fields longer than one line).
+fn exact_len(value: &Value) -> Result<usize, LogError> {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).map_err(|e| LogError::InvalidRecord(e.to_string()))?;
+    Ok(count.0)
+}
+
 /// `value`'s serialized length, or [`SIZE_LIMIT`] when it is longer than one line.
 fn json_len(value: &Value) -> Result<usize, LogError> {
     let mut counter = Counter(0);
@@ -243,15 +317,23 @@ struct Field<'a> {
     key: &'a str,
     value: Cow<'a, Value>,
     size: usize,
+    /// The exact length, for the cut's order (`size` is capped).
+    rank: usize,
 }
 
 impl<'a> Field<'a> {
     fn new(key: &'a str, value: &'a Value) -> Result<Self, LogError> {
         let size = json_len(value)?;
+        let rank = if size < SIZE_LIMIT {
+            size
+        } else {
+            exact_len(value)?
+        };
         Ok(Self {
             key,
             value: Cow::Borrowed(value),
             size,
+            rank,
         })
     }
 
@@ -317,12 +399,49 @@ pub(super) fn render(record: &LogRecord, secret: &dyn Fn(&str) -> bool) -> Resul
         prefix.push('"');
     }
     // The non-raw part first: a secret in both parts drops the fields (the stronger drop).
-    let (secret_dropped, fields, raw) = if part_has_secret(&record.fields, secret) {
-        (Some(SecretDropped::Fields), &[][..], &[][..])
-    } else if part_has_secret(&record.raw, secret) {
-        (Some(SecretDropped::Raw), &record.fields[..], &[][..])
+    let mut dropped = if part_has_secret(pairs(&record.fields), secret) {
+        Some(SecretDropped::Fields)
+    } else if part_has_secret(pairs(&record.raw), secret) {
+        Some(SecretDropped::Raw)
     } else {
-        (None, &record.fields[..], &record.raw[..])
+        None
+    };
+    loop {
+        let (line, kept) = cut_to_fit(record, &prefix, dropped, secret)?;
+        // What is kept fits one line, so one scan window: a secret the windows of the whole
+        // record missed (longer than their overlap, across a boundary) is seen whole here.
+        let escalate = match kept {
+            Kept::Fields if dropped != Some(SecretDropped::Fields) => Some(SecretDropped::Fields),
+            Kept::Raw if dropped.is_none() => Some(SecretDropped::Raw),
+            _ => None,
+        };
+        match escalate {
+            Some(more) => dropped = Some(more),
+            None => return Ok(line),
+        }
+    }
+}
+
+/// Which retained part, if any, held a secret after the cut.
+enum Kept {
+    Clean,
+    Fields,
+    Raw,
+}
+
+/// The line for `record` with the parts `dropped` left out, cut to fit (F3), and whether
+/// what it kept still holds a secret.
+fn cut_to_fit(
+    record: &LogRecord,
+    prefix: &str,
+    dropped: Option<SecretDropped>,
+    secret: &dyn Fn(&str) -> bool,
+) -> Result<(Line, Kept), LogError> {
+    let secret_dropped = dropped;
+    let (fields, raw) = match dropped {
+        Some(SecretDropped::Fields) => (&[][..], &[][..]),
+        Some(SecretDropped::Raw) => (&record.fields[..], &[][..]),
+        None => (&record.fields[..], &record.raw[..]),
     };
     let mut fields = (fields.iter())
         .map(|(k, v)| Field::new(k, v))
@@ -351,7 +470,7 @@ pub(super) fn render(record: &LogRecord, secret: &dyn Fn(&str) -> bool) -> Resul
         let pick = |want: &dyn Fn(&Field<'_>) -> bool| {
             (fields.iter().enumerate())
                 .filter(|(_, f)| want(f))
-                .max_by(|(i, a), (j, b)| a.size.cmp(&b.size).then(j.cmp(i)))
+                .max_by(|(i, a), (j, b)| a.rank.cmp(&b.rank).then(j.cmp(i)))
                 .map(|(i, _)| i)
         };
         let content = |f: &Field<'_>| {
@@ -377,12 +496,26 @@ pub(super) fn render(record: &LogRecord, secret: &dyn Fn(&str) -> bool) -> Resul
             cut.push(key);
         }
     }
-    let bytes = write_line(prefix, &fields, raw.as_ref(), mark.as_deref(), &cut)?;
-    Ok(Line {
+    let kept = if part_has_secret(fields.iter().map(|f| (f.key, f.value.as_ref())), secret) {
+        Kept::Fields
+    } else if (raw.as_ref()).is_some_and(|r| part_has_secret(pairs(r.fields), secret)) {
+        Kept::Raw
+    } else {
+        Kept::Clean
+    };
+    let bytes = write_line(
+        prefix.to_owned(),
+        &fields,
+        raw.as_ref(),
+        mark.as_deref(),
+        &cut,
+    )?;
+    let line = Line {
         bytes,
         secret_dropped,
         cut: cut.into_iter().map(str::to_owned).collect(),
-    })
+    };
+    Ok((line, kept))
 }
 
 /// The line itself: `prefix`, the fields, the raw part, the secret mark, the cut list, `}`
@@ -484,6 +617,7 @@ fn shorten(field: &mut Field<'_>, excess: usize) -> Result<bool, LogError> {
         _ => return Ok(false),
     };
     field.size = json_len(&shortened)?;
+    field.rank = field.size;
     field.value = Cow::Owned(shortened);
     Ok(true)
 }
@@ -495,4 +629,9 @@ fn escaped_len(c: char) -> usize {
         c if u32::from(c) < 0x20 => 6,
         c => c.len_utf8(),
     }
+}
+
+/// A part's fields as `(name, value)` pairs.
+fn pairs(part: &[(String, Value)]) -> impl Iterator<Item = (&str, &Value)> {
+    part.iter().map(|(k, v)| (k.as_str(), v))
 }
