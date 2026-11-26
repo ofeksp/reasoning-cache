@@ -6,7 +6,7 @@
 every miss); sandbox, generated code, network, secrets, money: yes (serves model-written code on
 untrusted questions, spends, writes a local log)
 **Reviewers:** spec, tests, rust, security, codex on every code sub-slice (08a: tests, rust, codex)
-**Size:** about 2,250 production lines in eight sub-slices of 200–450 (table below; 08e split in two, 2026-11-26)
+**Size:** about 2,450 production lines in nine sub-slices of 200–450 (table below; 08e split in two, 2026-11-26; 08f split in two, 2026-11-26)
 **Decision:** D67 (one row, parts a–g, each added by the sub-slice that implements it)
 
 **One-way door:** yes: the on-disk manifest (v3), a trust boundary (model and question text
@@ -108,7 +108,8 @@ whatever its root.
 | 08d | `arc-serve` pure core: calibration file, IS1 selection, contract and range checks, value accounting, render and fast accept, coverage label, outcome types | ~400 | new `crates/arc-serve/{Cargo.toml,src/*}`, root `Cargo.toml` (member), `crates/arc-build/src/{validate,lib}.rs` (export the D37 numeral matcher) | no model calls |
 | 08e1 | The serve's model calls and dispatch, each on its own: serve extraction (round 0, no re-ask), dispatch of a loaded entry, the equivalence call, the S call, the per-serve budget | ~350 | `crates/arc-serve/{Cargo.toml,src/*}`, `crates/arc-build/src/{implement,cost,root,lib}.rs` (public dispatch of a loaded entry, round-0 extraction without re-ask, metered single call), `Cargo.lock` | split from 08e (below) |
 | 08e2 | `serve()` wiring: the session, the serve flow in E2's order, E7's result | ~300 | `crates/arc-serve/{Cargo.toml,src/*}`, `crates/arc-build/src/test_support.rs`, `guests/<new fixture>` if no existing guest fits a test | after 08e1 |
-| 08f | Serve log | ~200 | `crates/arc-serve/src/log*.rs` | |
+| 08f1 | The serve log's store: the log directory, the append-only writer (rotation, record cap, modes, owner, links, locking), the secret-scan gate, the keyed digest, the store-path check | ~200 | `crates/arc-serve/src/{log*.rs,lib.rs}` (module and exports only), `crates/arc-serve/Cargo.toml` and `Cargo.lock` if a workspace dependency is added, `crates/arc-build/src/store/key.rs` (one domain-separated derived key; the store key itself never leaves `StoreKey`) | after 08e2 (#217); split from 08f (below) |
+| 08f2 | The serve log's record: what `serve()` returns and logs (F1's fields, errors included), the raw-text setting, the T-refusal cost | ~250 | `crates/arc-serve/src/{log*.rs,flow,session,lib,check,model,money,error}.rs` (hooks and the result reshape), `crates/arc-build/src/{cost,phases}.rs` (the settled-cost report; `phases.rs` only if `cost.rs` cannot carry it: PR #218, 09a, also edits it) | after 08f1 |
 | 08a | clap replaces lexopt | ~200 | root `Cargo.toml`, `Cargo.lock`, `crates/arc-cli/{Cargo.toml,src/args.rs,src/lib.rs}`, `deny.toml` if needed | before 08g |
 | 08g | `arc serve`, `arc build --source-model`, e2e on replay, committed serve fixtures | ~250 | `crates/arc-cli/src/{serve,args,lib,build}.rs`, `crates/arc-cli/tests/{e2e_serve_cli.rs,fixtures/serve/*}`, `crates/arc-cli/tests/regenerate_embeddings.rs` | |
 
@@ -388,6 +389,55 @@ approval and handoff; D67 (d) is written by 08e1 and completed by 08e2.
   and cost.
 
 ### 08f: serve log (D67 e)
+**Split (lead, 2026-11-26, Slice cycle step 1, context budget):** with 08e2's review additions
+(the result reshape the record needs, the T-refusal cost) 08f is about 450 production lines plus
+two-process and platform tests, over what a first build fits in ~300k context (08e1 and 08e2 each
+needed several implementers at ~350). 08f is two PRs, each with its own review, approval and
+handoff; D67 (e) is written by 08f1 and completed by 08f2.
+- **08f1, the store** (no change to `serve()`): F3 whole; F2's gate at write time (a record's
+  raw part is kept apart from the rest, and a secret-scan hit anywhere in the record drops the raw
+  part and marks the record; the scan covers the non-raw part too, and a hit there writes a
+  minimal record: time, outcome, reason and the mark); F1's log location (the state directory
+  as D18 and D45 resolve it, `dirs::state_dir()` else `data_dir()`, then
+  `reasoning-cache/serve-log/serve.jsonl`; no environment override; a constructor that takes a
+  directory, for tests and for 08g) and its keyed digest (HMAC-SHA256 under a key derived from
+  the user's store key with a fixed, versioned label, so the digest differs per store key and
+  neither the store key nor the manifest MAC can be computed from it); F4's store-path check as
+  a public `arc-serve` function (below) and a log failure as a typed error that the writer
+  returns, never a panic or a process exit. **Not in 08f1:** the record's fields (F1) and who
+  writes it.
+  F3 made precise for 08f1 (lead, within F3): after every append the live file is at most
+  1 MiB (an append that would pass the cap rotates first, under the writers' lock); a record is
+  measured as its whole line, newline included, and a record over 64 KiB is cut by dropping or
+  shortening fields (raw text first, then the longest strings and arrays), never by cutting
+  bytes, so every line in either file is one complete JSON object, and the cut record says so;
+  an existing directory or file that is a symlink, not a directory or regular file, not owned by
+  the effective user, or group or world accessible beyond F3's modes is refused as a log failure
+  and never repaired or followed; the log files are opened relative to the opened directory, so
+  a directory swapped after its check is not written through; two processes appending and
+  rotating at once lose no record and never split one (tested with two real processes and a
+  small test cap).
+- **08f2, the record:** F1's fields from every serve through `serve()` (hit, fallback and an
+  error after the question checks began), F2's setting (raw text off unless the caller enables
+  it), F4's "a log failure changes neither the answer nor the error": the session returns the
+  serve's result and, beside it, the log write's own result for the caller to report (08g prints
+  it on stderr), and 08e2's addition to F1 (the per-role cost is what the guard settled). The
+  serve result gains what the record needs and the reviewers of #217 found missing: an error
+  result keeps IS1's numbers when IS1 ran, the per-key scores are kept to the log, and a hit
+  carries per-role cost, the model ids and the check results. Each serve test (1)–(13) gains a
+  record assertion (outcome, reason, calls' per-role cost) through one shared helper; the field
+  tests are 08f2's own.
+- **Store-path check (F4), owner split (lead, 2026-11-26):** `arc-cli` is being changed by
+  other slices (09a `build.rs`, a parallel M5/10a `show.rs`, `args.rs`, `lib.rs`), so 08f1 adds
+  the check as a public function in `arc-serve` (given a store path and the log directory:
+  refused when the store, with symlinks of its existing parts resolved as D53 d resolves them,
+  is the log directory, is inside it, or contains it, so the log is never inside any store
+  either) and **08g** calls it from `arc build` and `arc serve` before anything is written or
+  sent, with `serve_log_directory_cannot_be_used_as_store` as its CLI test; 08f1 tests the
+  function itself (equal, inside, containing, through a symlinked ancestor, a missing tail,
+  and an unrelated sibling accepted).
+- **Records for errors before a session exists** (a store key that cannot be read, a refused
+  open) are 08g's, written through 08f1's writer with the absent fields F1 allows.
 - [ ] **F1** Every serve (hit, fallback, error after the question was read) appends one JSON line
   to `<state dir>/reasoning-cache/serve-log/serve.jsonl` (the D18/D45 base, no environment
   override; tests pass a directory): UTC time in seconds, outcome, reason code, question byte
@@ -520,7 +570,8 @@ Each serve test asserts the outcome, the reason code, the calls per role and the
   seed answer for every input is **served** on a new-numbers variant when its answer has the
   recorded kind: no check at serve recomputes the answer, and Stage 2 only ever ran the seed
   question. The test pins this behaviour and D67 records it as a residual (out of scope below).
-- 08f: rotation at the cap; modes; a symlinked log refused; raw text only with the setting; a
+- 08f (08f1: rotation, modes, links, concurrency, the secret gate, the digest, the store-path
+  function; 08f2: the rest): rotation at the cap; modes; a symlinked log refused; raw text only with the setting; a
   synthetic key in a question never reaches the log, raw or not; the digest differs per store
   key and is absent when the key was not read; all 66 scores of a 33-entry cache kept; concurrent
   appends from two processes stay whole lines; a store inside the log directory refused
@@ -530,8 +581,9 @@ Each serve test asserts the outcome, the reason code, the calls per role and the
   with a group-writable calibration refused before the client.
 
 ## Platform-specific tests
-- 08f log file checks (`O_NOFOLLOW`, owner, mode, locking): Linux and macOS; evidence: the
-  approval-time CI run (x86 Linux) or `scripts/gate-linux <sha> test`.
+- 08f1 log file checks (`O_NOFOLLOW`, owner, mode, locking): Linux and macOS; evidence: the
+  approval-time CI run (x86 Linux) or `scripts/gate-linux <sha> test` (Actions is over its
+  monthly cap on 2026-11-26, so `gate-linux` is the evidence while CI is off).
 
 ## Out of scope
 - The dev-set calibration (values of D1) and `e2e_mvp` with real T and S replies (next slice; the
