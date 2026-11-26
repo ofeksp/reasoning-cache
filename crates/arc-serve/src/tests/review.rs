@@ -359,3 +359,65 @@ fn a_bad_embedder_profile_is_refused_unechoed() {
     assert!(matches!(err, CalibrationError::EmbedderProfile), "{err}");
     assert!(!err.to_string().contains("bad"));
 }
+
+// ---- mutant kills for the new rules ----
+
+#[test]
+fn a_list_slot_never_fast_accepts_even_when_the_rendering_equals_the_question() {
+    let e = entry(
+        "Count {{1}}",
+        vec![contract(Kind::Text, Shape::List, None, None)],
+    )
+    .build();
+    let q = r#"Count ["a","b"]"#;
+    let c = check(&e, q, outputs(&[json!(["a", "b"])]), CAP).unwrap();
+    assert_eq!(c.rendered(), q);
+    assert!(!c.fast_accept());
+}
+
+#[test]
+fn a_ragged_table_is_refused_even_when_its_first_row_has_the_seed_width() {
+    let table = || contract(Kind::Number, Shape::Table, None, None);
+    let e = entry("Rows: {{1}}.", vec![table()])
+        .tested(vec![vec![json!([[1, 2]])]])
+        .build();
+    let r = check(
+        &e,
+        "Rows: 2, 3.5, 4.",
+        outputs(&[json!([[2, 3.5], [4]])]),
+        CAP,
+    );
+    assert_eq!(reason(r), Reason::ValueType);
+    // Without a seed table, only rectangularity is required.
+    let e = entry("Rows: {{1}}.", vec![table()]).build();
+    let r = check(
+        &e,
+        "Rows: 2, 3.5, 4.",
+        outputs(&[json!([[2, 3.5, 4]])]),
+        CAP,
+    );
+    assert!(r.is_ok());
+}
+
+#[test]
+fn number_words_are_counted_but_unread_digits_are_not() {
+    let count = |extra: &str| {
+        let q = format!("Tom has 5 apples and buys 3 more, {extra}. How many apples does he have?");
+        let f = check(&apples(), &q, outputs(&[json!(5), json!(3)]), CAP).unwrap_err();
+        f.accounting.unwrap().number_words
+    };
+    assert_eq!(count("then 4kg"), 0);
+    assert_eq!(count("then thirty"), 1);
+    assert_eq!(count("then Twelve"), 1);
+}
+
+#[test]
+fn one_to_twenty_partner_their_values() {
+    let e = entry("Tom has {{1}} apples.", vec![scalar(Kind::Integer)]).build();
+    for (word, n) in [("one", 1), ("seven", 7), ("Twelve", 12), ("twenty", 20)] {
+        let q = format!("Tom has {word} apples.");
+        assert!(check(&e, &q, outputs(&[json!(n)]), CAP).is_ok(), "{word}");
+        let r = check(&e, &q, outputs(&[json!(n + 1)]), CAP);
+        assert_eq!(reason(r), Reason::ValueNotInQuestion, "{word}");
+    }
+}

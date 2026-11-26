@@ -11,64 +11,23 @@ use serde_json::Number;
 use crate::check::Accounting;
 use crate::render::Rendering;
 
-/// The fixed number-word table (D4): standalone, case-insensitive.
-const NUMBER_WORDS: [(&str, Key); 24] = [
-    ("half", Key::Float(HALF)),
+/// The fixed number-word table (D4): standalone, case-insensitive; `one`..`twenty` are 1..=20.
+const ONE_TO_TWENTY: &str = "one two three four five six seven eight nine ten eleven twelve \
+    thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty";
+
+/// The rest of the table.
+const NUMBER_WORDS: [(&str, Key); 4] = [
+    ("half", Key::Float(0.5f64.to_bits())),
     ("twice", Key::Exact(2)),
     ("double", Key::Exact(2)),
     ("dozen", Key::Exact(12)),
-    ("one", Key::Exact(1)),
-    ("two", Key::Exact(2)),
-    ("three", Key::Exact(3)),
-    ("four", Key::Exact(4)),
-    ("five", Key::Exact(5)),
-    ("six", Key::Exact(6)),
-    ("seven", Key::Exact(7)),
-    ("eight", Key::Exact(8)),
-    ("nine", Key::Exact(9)),
-    ("ten", Key::Exact(10)),
-    ("eleven", Key::Exact(11)),
-    ("twelve", Key::Exact(12)),
-    ("thirteen", Key::Exact(13)),
-    ("fourteen", Key::Exact(14)),
-    ("fifteen", Key::Exact(15)),
-    ("sixteen", Key::Exact(16)),
-    ("seventeen", Key::Exact(17)),
-    ("eighteen", Key::Exact(18)),
-    ("nineteen", Key::Exact(19)),
-    ("twenty", Key::Exact(20)),
 ];
 
 /// Number words outside the table (D4 amended): quantities D4 cannot value, so each is kept as
 /// itself (partnered only by the same word in the template's text).
-const OTHER_NUMBER_WORDS: [&str; 23] = [
-    "zero",
-    "thirty",
-    "forty",
-    "fifty",
-    "sixty",
-    "seventy",
-    "eighty",
-    "ninety",
-    "hundred",
-    "hundreds",
-    "thousand",
-    "thousands",
-    "million",
-    "millions",
-    "billion",
-    "billions",
-    "trillion",
-    "dozens",
-    "thrice",
-    "triple",
-    "quarter",
-    "quarters",
-    "halves",
-];
-
-/// The bits of 0.5 (`half`).
-const HALF: u64 = 0.5f64.to_bits();
+const OTHER_NUMBER_WORDS: &str = "zero thirty forty fifty sixty seventy eighty ninety hundred \
+    hundreds thousand thousands million millions billion billions trillion dozens thrice \
+    triple quarter quarters halves";
 
 /// A number's value as a multiset key, compared as D37 compares (D4 amended): `Exact` for a
 /// JSON integer, a numeral that is exactly an integer a JSON integer can hold, and a whole
@@ -118,16 +77,15 @@ fn token_key(token: &str) -> Option<Key> {
     if token.chars().any(char::is_numeric) {
         return Some(Key::Unread(token.to_lowercase()));
     }
-    if let Some((_, key)) = NUMBER_WORDS
-        .iter()
-        .find(|(w, _)| w.eq_ignore_ascii_case(token))
-    {
+    let is = |w: &&str| w.eq_ignore_ascii_case(token);
+    if let Some(n) = ONE_TO_TWENTY.split_whitespace().position(|w| is(&w)) {
+        return Some(Key::Exact(i128::try_from(n).ok()? + 1));
+    }
+    if let Some((_, key)) = NUMBER_WORDS.iter().find(|(w, _)| is(w)) {
         return Some(key.clone());
     }
-    (OTHER_NUMBER_WORDS
-        .iter()
-        .any(|w| w.eq_ignore_ascii_case(token)))
-    .then(|| Key::Unread(token.to_ascii_lowercase()))
+    (OTHER_NUMBER_WORDS.split_whitespace().any(|w| is(&w)))
+        .then(|| Key::Unread(token.to_ascii_lowercase()))
 }
 
 fn tokens(text: &str) -> impl Iterator<Item = &str> {
@@ -135,11 +93,11 @@ fn tokens(text: &str) -> impl Iterator<Item = &str> {
 }
 
 /// Whether a text leaf could move part of the question, or a list boundary, into a value (D4
-/// amended, `value-type`): a numeric character, a number word of either list, `,`, `;` or a
-/// line break.
+/// amended, `value-type`): a numeric character, a number word of either list, `,` or `;`. Line
+/// breaks are refused before, by the contract check (control and format characters, U+2028
+/// and U+2029 included).
 pub(crate) fn text_leaf_refused(s: &str) -> bool {
-    s.contains([',', ';', '\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'])
-        || tokens(s).any(|t| token_key(t).is_some())
+    s.contains([',', ';']) || tokens(s).any(|t| token_key(t).is_some())
 }
 
 /// The numbers of `text` (a question or a literal piece of the template): D37's numerals, and
