@@ -268,6 +268,23 @@ needs the contract types of 08b and an `arc-build/src` export, so it waits too.
   (`couple`, `score`, `several`, `-fold` words, Roman numerals of two or more letters); what no
   list catches is a recorded residual guarded by E4. Record field names are exempt from the text-leaf rule: a record
   slot never fast-accepts, so E4 always sees them.
+  **Amended in 08d round 3 (the single-word path is dropped; same assumption, a lexical test
+  of a text value, failed a third time: hyphen chains such as `Tom-who-ate-them`, scripts
+  written without spaces, compatibility and lookalike letters, and two slots joined by `-` all
+  fast-accepted):** the fast accept needs the entry's **text values, taken together, to equal
+  the text values at the same slots of one tested tuple** (by value; one tuple for all text
+  slots, so two text slots cannot trade words across tuples). A text value no tested tuple holds
+  at that slot, however short, takes the equivalence call (cost: one T call for a new name).
+  Entries without text slots are unchanged. The number-word lists stay as amended in round 2;
+  their misses no longer reach a fast accept, since an unread token in the question can only
+  equal the rendering through the template's literal text or a witnessed (build-tested) value,
+  so they are a recorded residual guarded by E4: CJK numerals (`二十`), compatibility forms
+  other than full-width (`𝐭𝐰𝐨`, `ⓣⓦⓞ`), lookalike letters, lower-case Roman numerals, and
+  rarer quantity words (`triplet`, `quadruple`, `third`, `once`). Upper-case words that read as
+  Roman numerals (`CD`, `ID`, `DVD`, `MIX`, `CIVIL`) count as `unexplained-number`: a false
+  miss towards S, recorded. A slot glued to letters in the template (`{{1}}kg`) never serves
+  (`value-not-in-question`, a false miss towards S); Phase 3 refusing such a template is a
+  follow-up outside 08d.
 - [ ] **D6** Coverage: `witnessed` when the value tuple equals one of the entry's tested tuples
   (numbers by value), else `extrapolated`. It is reported and logged, never a miss by itself.
 - [ ] **D7** A served answer is a type only the check path can construct (private fields, a
