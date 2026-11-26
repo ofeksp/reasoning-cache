@@ -298,7 +298,10 @@ fn c1_a_replayed_build_prints_its_outcome_and_the_store_loads() {
     // provenance says `unknown`; it loaded under the printed recorded profile.
     let source = loaded.provenance.model(arc_llm::Role::Source);
     assert_eq!(source, Some(("unknown", &[][..])));
-    let other = EmbedderIdentity::of(&EmbeddingProfile::pinned_gemma(256).unwrap());
+    // Another profile of the same dimension as the 768-d recorded embedder (a 256-d identity
+    // would be the caller error `IdentityMismatch`, checked first).
+    let other = EmbedderIdentity::for_tests(EMBEDDING_DIM);
+    assert_ne!(other, recorded_identity());
     let refused = CacheStore::new(&store, StoreKey::at(&key_path).unwrap()).load(&LoadEnv {
         embedder_identity: other,
         ..load_env
