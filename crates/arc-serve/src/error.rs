@@ -10,14 +10,20 @@ use arc_llm::MicroUsd;
 /// Most bytes of an escaped stop reason in [`SourceProblem::NotEndTurn`].
 pub const MAX_STOP_REASON: usize = 64;
 
+/// What [`SourceProblem::NotEndTurn`] says instead of a stop reason that may hold a
+/// credential.
+pub const WITHHELD_STOP_REASON: &str = "a stop reason that may hold a credential (withheld)";
+
 /// `text` with every control, format or non-printing character escaped (`char::escape_debug`),
 /// cut before the first character whose escape would pass `cap` bytes (never inside an
-/// escape): outside text made safe for an error message or a log line.
+/// escape; the UTF-8 bytes of the whole escape are counted, not its characters): outside text
+/// made safe for an error message or a log line.
 pub(crate) fn escaped(text: &str, cap: usize) -> String {
     let mut out = String::new();
     for c in text.chars() {
         let e = c.escape_debug();
-        if out.len().saturating_add(e.len()) > cap {
+        let bytes: usize = e.clone().map(char::len_utf8).sum();
+        if out.len().saturating_add(bytes) > cap {
             break;
         }
         out.extend(e);
@@ -64,7 +70,8 @@ pub enum SourceProblem {
     #[error("the reply stopped with {stop}, not end_turn")]
     NotEndTurn {
         /// The stop reason's API name, escaped and at most [`MAX_STOP_REASON`] bytes (it is
-        /// the API's text: no control character reaches a terminal or a log).
+        /// the API's text: no control character reaches a terminal or a log), or
+        /// [`WITHHELD_STOP_REASON`] when the client's secret scan flags the full stop reason.
         stop: String,
     },
     /// No visible text.
@@ -147,4 +154,17 @@ pub enum ServeError {
     /// client (E2: a T failure is an error, and a primitive is T): never a fallback.
     #[error("IS3: {0}")]
     Dispatch(#[from] DispatchError),
+    /// The session's meter is still metering an earlier serve: its dispatch, or the guest run
+    /// of a cancelled serve, has not ended. Nothing ran; try again once it has.
+    #[error(
+        "IS3: an earlier serve's guest is still running (a cancelled serve's run ends on its \
+         own); nothing ran"
+    )]
+    Busy,
+    /// No async runtime, or a blocking task of the serve stopped (panicked or cancelled).
+    #[error("the serve's runtime: {0}")]
+    Runtime(#[source] BoxError),
+    /// IS1 could not embed the question.
+    #[error("IS1: embedding the question: {0}")]
+    Embed(#[source] BoxError),
 }

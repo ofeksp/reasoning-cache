@@ -31,7 +31,7 @@ fn workspace_root() -> PathBuf {
 /// The component bytes of the guest fixture `package` (`guests/`), built into arc-host's
 /// shared fixture target under its lock (`arc-host`'s `tests::fixture_lock`: the same file,
 /// so no reader sees a `.wasm` another process's cargo is writing).
-fn guest(package: &str) -> Vec<u8> {
+pub(super) fn guest(package: &str) -> Vec<u8> {
     let target = workspace_root().join("target/guests");
     let meta = target.join(".arc-fixture");
     std::fs::create_dir_all(&meta).unwrap();
