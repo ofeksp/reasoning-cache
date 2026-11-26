@@ -5,28 +5,34 @@ in flight and not yet captured by `PLAN.md`, `ARCHITECTURE.md` or the milestone 
 manager can be compacted or respawned without losing state. Update it once per milestone and at
 compaction checkpoints (`docs/ORCHESTRATION.md`, Manager).
 
-Last updated: 2026-11-25, M5: 04b merged; Q6 run PASS (#176, fixtures #178), tooling/04 merged (#175); M5/07 tracing merged (#180, D66); M5/08b merged (#186, D67 a); Q6 re-recorded (#190); M5/08c merged (#188); 08d PR #192 in round 1 (resumed after a machine crash 2026-11-26).
+Last updated: 2026-11-26, orchestration round: #206 (rules simplified), #207 (mark-ready, propose-pr), #204 (tooling/05 context budget) merged; M5 leads still paused (08d #192, 08a #198).
 
-## PAUSED 2026-11-26 (user went offline; next session starts fresh with /manager)
-All leads were told to pause: push, post their state on the PR, end. Resume each with a FRESH lead
-(the old agents are gone after the clear), briefed from the PR's last state comment.
-- **08d PR #192** (head 4738477 at pause): spec amended 9cea8af (D4 fast accept: text values).
-  Round 2: spec clean (2 doc minors), rust 3 nits, security MAJOR (single text value carries a
-  number-free clause and the fast accept serves the cached answer; plus minor: full-width / "a couple" /
-  "several" / XII number words) = second-round major on the same assumption as round 1, so the spec was
-  amended first. reviewer-tests round 2 stopped mid-mutants (1 equivalent survivor). Next: one fresh
-  implementer with all round-2 items. The old lead was at ~390k context: do not resume it.
-- **08a PR #198** (head 17d59da): round 1 done (tests 1 major + 3 minor, rust 2 minor + 3 nits,
-  Codex comment 7186089233 unread), state comment 7186234516. Next: triage, fresh implementer r2.
-  `scripts/wait-pr` missed the ready marker because of trailing text (whole-body match): tooling fix.
-- **tooling/05 PR #204** (branch head a142d69 at pause): the lead was stopped while filling the spec-review section; uncommitted work may be in `.claude/worktrees/agent-a157ed24e37ac49e4`. Check that worktree before re-briefing.
-- 08d reviewer-tests round 2 did report: MINOR (2 minor: adjacent text slots trade words; `{{1}}kg` glued slot never serves, round 1 left it without a disposition), comment 7186208434. Old lead's worktree: `.claude/worktrees/agent-ab1bf8ea67f7d847c`.
-- **Unreviewed, from a discussion session:** #206 (ORCHESTRATION.md simplification, head 90aa5a6,
-  not docs-only so gate full) and #207 (scripts/mark-ready, scripts/propose-pr, head e9ab93e). They
-  overlap tooling/05/06/07 files (ORCHESTRATION.md, implementer.md): decide the order first; the
-  author suggests #206 and #207 before tooling/06/07.
-- Line-40-style "Actions is blocked" notes in this file are stale: ci.yml runs since 11-24/25.
-- Queued: tooling/06 (Codex before ready), tooling/07 (agent-stats), after tooling/05.
+## RESTART POINT 2026-11-26 (after the orchestration round; next session starts fresh with /manager)
+The user's order (2026-11-26): orchestration work first, then restart the session, then M5.
+**Done in this session:** #206 merged (ORCHESTRATION.md simplified; manager call: no ci.yml, comment-only
+script changes), #207 merged (`scripts/mark-ready` = implementer's last act, `scripts/propose-pr` for
+`/propose`; r2 fixes by a fresh implementer), #204 merged at 2e8f386 (tooling/05: `scripts/context-budget`
+PostToolUse hook warns subagents at 250k / hand off at 300k; CLI `scripts/context-budget <agent-id>`
+gives a child's context; fix rounds go to a FRESH implementer; CI 45809105623 green). Main at 022ab62.
+**Next, in order:**
+1. **Resume M5 with fresh leads** under the new rules (no lead running now; the old agents are gone):
+   - **08d PR #192** (head 4738477): spec amended 9cea8af (D4 fast accept: text values). Round 2 items
+     for one fresh implementer: security MAJOR (single text value carries a number-free clause and the
+     fast accept serves the cached answer) + minors (full-width digits, "a couple", "several", XII number
+     words); spec 2 doc minors; rust 3 nits; reviewer-tests r2 MINOR (comment 7186208434: adjacent text
+     slots trade words; `{{1}}kg` glued slot never serves, round 1 left it without a disposition).
+     Old lead worktree `.claude/worktrees/agent-ab1bf8ea67f7d847c` (do not resume that lead).
+   - **08a PR #198** (head 17d59da): round 1 done (tests 1 major + 3 minor, rust 2 minor + 3 nits, Codex
+     comment 7186089233 unread), state comment 7186234516. Next: triage, fresh implementer r2.
+   Both branches predate #204/#206/#207: the leads merge main before their next round. Replace the
+   epochs in their assignment lines (Active lead assignments) when spawning, then start `watch-leads`.
+2. **tooling/05 manager tasks:** H7 live check (first subagent past 250k should see the warning; if not,
+   the spec's fallback applies) and R8 re-measurement after two code slices under the new rules
+   (`docs/orchestration-notes.md`).
+3. **Queued tooling:** tooling/06 (Codex before `ready` and in round 2), tooling/07 (`scripts/agent-stats`);
+   they touch the same rules files, so one at a time and not beside another rules-file change.
+- Old pause notes: tooling/05's first worktree `.claude/worktrees/agent-a157ed24e37ac49e4` is obsolete
+  (clean at a142d69); `scripts/wait-pr` trailing-text miss is moot now that `mark-ready` posts the exact line.
 
 ## Start here (resumed manager, M4 slices done)
 Start with `/manager` (takes the manager lease, runs `scripts/manager-status`). Reread `CLAUDE.md`, `docs/ORCHESTRATION.md` (now with orchestration review 3, #100: `wait-pr`,
@@ -316,7 +322,6 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
   paragraph (no blank line before them): `scripts/manager-status` reads them from here.
   m5-08d=pr:192@1795656049
   m5-08a=pr:198@1795678548
-  t05=pr:204@1795679159
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user
