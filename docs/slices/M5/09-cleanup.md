@@ -26,7 +26,8 @@ clap" (done by 08a, #198).
 - The `.claude/settings.json` part of the "tooling/05 follow-ups" row (unquoted hook commands, the
   `context-budget --hook` python start in the main session): the user's file. 09b reduces that
   row's text to those two items (it closes only the `manager-status` part).
-- The primitive-refusal and `SourceAnswer.cost` rows, proptest adoption.
+- The primitive-refusal and `SourceAnswer.cost` rows (they stay as they are; their target is the
+  manager's call), proptest adoption.
 
 ---
 
@@ -37,7 +38,7 @@ Phases 3–4 and the save); sandbox, generated code, network, secrets, money or 
 yes** (A2 changes how a secret found in built text is handled)
 **Reviewers:** tests, rust, security, codex
 **Size:** about 150–250 production lines in `phases.rs`, `validate.rs`, `driver.rs` (and
-`store.rs` if A2 needs a store-side hook); well under 400, three files the implementer reads in
+`store.rs` or `library.rs` if A2 needs a hook there; never `error.rs`, see A2); well under 400, three files the implementer reads in
 parts, so a first build fits ~300k.
 **One-way door:** no (no on-disk format change: the manifest v3 schema is unchanged)
 
@@ -54,8 +55,8 @@ this project's policy (D37, D57, D67 a/b), not the paper's.
 ### Acceptance criteria
 **A1 An artifact a phase accepts passes every later phase's input checks** (row "Phase 3 reply
 accepted at the byte cap can be refused by Phase 4").
-- [ ] An artifact that a Phase 1–4 call returns as accepted (isolation, decomposition, parameters,
-  plan) is never refused by a later phase's input check for size (`InputTooLarge`), whatever form
+- [ ] An artifact that a Phase 1–4 call returns as accepted (isolation, decomposition, parameters;
+  the plan feeds Phase 5, whose input checks count too) is never refused by a later phase's input check for size (`InputTooLarge`), whatever form
   B wrote its numbers in. In particular a Phase 3 parameters reply that is at most
   `max_reply_bytes` as B sent it but longer once the host serialises it (`1e3` becomes `1000.0`,
   `1E2` becomes `100.0`) either is re-asked in Phase 3 (a problem naming the size as the host sends
@@ -75,7 +76,10 @@ secret found by the manifest scan at save time fails the whole build"). Recorded
   description, the template, parameter descriptions, `valid_range`, `format_example`, Phase 3's
   contracts, the seed tuple) fails **that attempt**, like a failed root validation: the next
   attempt starts while `build_attempts` remain (D52 h), and only when none remain does the build
-  fail, with an error that names which artifact and never echoes it. It is found before the save
+  fail, with an error that names which artifact and never echoes it. That error is a variant of
+  `driver.rs`'s `BuildError` or an existing error reused (`crates/arc-build/src/error.rs` is owned
+  by 08e2 and stays untouched; if the implementer finds it unavoidable, it stops and tells the
+  lead). It is found before the save
   starts (the save is never where a build first learns of it).
 - [ ] The save's whole-manifest scan stays as the backstop: a manifest that still holds a secret
   is refused and nothing is written, as today (D67 b).
@@ -90,10 +94,11 @@ letters").
   problem counts toward the template's capped problems (D57 e).
 - [ ] Slots next to spaces, punctuation or symbols are accepted as today: `{{1}} kg`,
   `${{1}}`, `{{1}}%`, `({{1}})`, `{{1}}.`, `{{1}},`, a slot at the start or end of the template.
-- [ ] Where else Phase 3's template check runs (root validation's input check, the loader's
-  re-check of entries) the same rule applies; any existing fixture or replay recording that the
-  rule would now refuse is listed in the PR (none expected; if one exists, stop and tell the lead
-  before changing it).
+- [ ] Root validation's input check (which re-runs Phase 3's rules) applies the same rule. The
+  loader's re-check of saved entries does **not** gain it: a saved cache with such a template
+  still loads (it never serves; `arc-serve` pins that safe miss), so no existing cache is
+  invalidated. Any fixture or replay recording the rule would now refuse at build time is listed
+  in the PR (none expected; if one exists, stop and tell the lead before changing it).
 
 ### Bounds
 - A2's per-tuple scan: bounded by the tested-tuple cap (`1 + MAX_EXTRACTION_ROUND_TRIPS`) and the
@@ -113,7 +118,8 @@ letters").
 Mutation-confirmed (each fails with the guarded code reverted or broken; the PR shows how).
 - `phases::tests` (or `validate::tests`): a Phase 3 reply exactly at `max_reply_bytes` whose numbers
   are written `1e3` is either re-asked in Phase 3 or accepted and then passes `plan`'s input
-  check; the end-to-end case through `analyze` → `plan` with a scripted fake.
+  check, end to end with a scripted fake; the same for every other Phase 1–4 artifact that can
+  carry B-written JSON numbers (the PR lists which artifacts can and which cannot, and why).
 - `validate::tests`: glued slots refused (`{{1}}kg`, `x{{1}}`, `{{1}}_`, `{{1}}{{2}}`, a non-ASCII
   letter `{{1}}é`), accepted neighbours (the list in A3), and the problem counted in the cap.
 - `driver::tests`: a scripted build whose Stage 2 T reply carries a marker (`sk-ant-…`) saves the
@@ -151,45 +157,55 @@ and show live subagent context in `scripts/manager-status`.
 - [ ] The script-test phase of `scripts/gate test` takes at most 150 s on this machine. The PR
   states before and after per-phase times (the median of two runs each, on an otherwise idle
   machine or with the other gate slot's holder named), and what made the difference.
-- [ ] `git-env-isolation.test.sh` keeps its guarantee for every test it could catch today: each
-  script test that starts git, cargo or `scripts/gate`, or reads any variable the hostile
-  environment sets, is still run (or checked) under the hostile environment, and the two built-in
-  leaky controls are still caught. If some tests are no longer rerun, the selection is by a rule a
-  test checks (a new script test that starts git is selected without anyone editing a list), not a
-  hand-kept list.
+- [ ] `git-env-isolation.test.sh` keeps its guarantee, and the two built-in leaky controls are
+  still caught. Preferred: every script test is still rerun under the hostile environment, made
+  cheaper (for example a lighter mode of the heavy tests, or less repeated setup). If a test is no
+  longer rerun, the default stays "rerun": a test is skipped only when it is named in an exemption
+  list kept in the isolation test, each entry with a one-line reason, and a check (run by the
+  isolation test itself) fails when an exempted test's text mentions `git`, `cargo`, `gate`, a
+  path under `scripts/` other than its own fixtures, or any variable the hostile environment sets.
+  A new script test is therefore rerun unless someone exempts it and it passes that check.
 - [ ] If 150 s is not reachable without weakening the guarantee, the PR says so with the numbers
   and the row stays with them (a finding, not a failure of the slice).
 
 **B2 `audit.yml` uses the pinned cargo-deny** (row "`audit.yml`'s cargo-deny-action …", first part).
 - [ ] The daily advisories check runs the cargo-deny version that `ci.yml` pins
-  (`cargo-deny@<version>`), with one source of truth for that version (a check, as
-  `deny-pin.test.sh` does for `gate full`, fails when the two drift).
+  (`cargo-deny@<version>`), and a script test fails when `audit.yml`'s version and `ci.yml`'s pin
+  differ (as `deny-pin.test.sh` does for `gate full`).
 
 **B3 `clean-targets` lists freed worktrees as stale** (same row, second part).
-- [ ] A finished worktree (its PR merged or closed) whose `target/` `clean-targets` frees, or
-  already freed earlier, also appears in the stale-worktree list, with the same fields as the
-  others; nothing new is removed. A test covers both the freed-this-run and freed-earlier cases.
+- [ ] A worktree that is *finished* by `clean-targets`' existing rule (its HEAD is contained in
+  `origin/main` and its tree is clean; the rule that frees its `target/`) also appears in the
+  stale-worktree list, with the same fields as the other entries and a reason saying it is
+  finished (contained in `origin/main`), whether its `target/` is freed in this run or has no
+  `target/` left from an earlier run. Nothing new is removed, and a worktree listed for another
+  reason is listed once. A test covers the freed-this-run, freed-earlier and not-finished cases.
 
 **B4 `docs.yml` no longer runs on pull requests** (row "`docs.yml` used 618 Actions minutes").
 - [ ] `docs.yml` no longer triggers on `pull_request` (and, since `merge-pr` already runs `gate
   docs` before every docs-only merge, not on push to `main` either); it runs only by hand
-  (`workflow_dispatch`). The path list stays in sync with `scripts/pr-check` where it is still used.
+  (`workflow_dispatch`); its header comment says why.
 - [ ] `docs/ORCHESTRATION.md`, Gates, says so where it names `docs.yml` (the `docs` row's
   "Enforced by" and "Docs-only PRs run `docs.yml`"); nothing else in the rules changes.
 
 **B5 `scripts/manager-status` shows live subagent context** (row "tooling/05 follow-ups", its
 `manager-status` part only).
-- [ ] `scripts/manager-status` prints one line per subagent of this project that was active
-  recently (its transcript written within a window the help states, default 30 minutes): agent id,
-  type, current and peak context, as `scripts/context-budget` measures them; none when there are
-  none or the transcripts can't be found. It prints numbers and ids only, never transcript text,
-  and a problem reading a transcript never fails the command.
+- [ ] `scripts/manager-status` prints one line per subagent of this repository that was active
+  recently: a subagent transcript (`<session>/subagents/agent-<id>.jsonl`) under the Claude Code
+  projects directory of this repository's checkout (worktrees included), written within a window
+  the help states (default 30 minutes); a test knob points it at a fake directory. Each line: agent
+  id, type and current context (peak too if it is read within the same bound), measured as
+  `scripts/context-budget` measures them. None when there are none or the directory can't be
+  found. It prints numbers and ids only, never transcript text, and a problem reading a
+  transcript (unreadable, malformed, too large) skips that line and never fails the command
+  (`manager-status` runs under `set -euo pipefail`).
 - [ ] `scripts/tests/manager-status.test.sh` covers it with fake transcripts (active, stale, none,
   unreadable).
 
 ### Bounds
-- B5 reads transcripts as `scripts/context-budget` does (its tail cap); the number of transcripts
-  read is bounded by the recency window, and each read by that cap.
+- B5: each transcript read is bounded in bytes (a tail read, like `context-budget`'s hook mode, not
+  its whole-file CLI read), and at most a stated number of transcripts (newest first) is read per
+  run; both bounds are in the help and tested.
 
 ### Validation rules for model output
 n/a
@@ -213,4 +229,12 @@ n/a
 ---
 
 ## Spec review
-<to be filled after the reviewer-spec run>
+`reviewer-spec` on this file at 4c53c4f46cf1a6e7ba9d5c11b7a7dd48cf1144a9:
+https://github.com/ofeksp/reasoning-cache/pull/218#issuecomment-7199807597 (0 blockers, 3 major,
+6 minor, all *cited*). Changed: B5 bounds a tail read and a transcript count (the CLI read is
+whole-file) and defines "this repository" and the `set -e` rule; B3 uses `clean-targets`' own
+"finished" rule and names the reason text; B1 keeps "rerun" as the default with a checked
+exemption list instead of an undecidable "starts git" rule; A2's error stays out of `error.rs`
+(`library.rs` allowed); A1's tests cover every artifact that can carry numbers; A3 stays out of the
+loader (saved caches still load); B2 is a drift check; B4's vacuous sync line dropped; the
+deferred rows' targets are left to the manager. Not one-way-door: no Codex spec run.
