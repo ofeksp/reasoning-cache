@@ -5,7 +5,7 @@ in flight and not yet captured by `PLAN.md`, `ARCHITECTURE.md` or the milestone 
 manager can be compacted or respawned without losing state. Update it once per milestone and at
 compaction checkpoints (`docs/ORCHESTRATION.md`, Manager).
 
-Last updated: 2026-11-26, orchestration round: #206 (rules simplified), #207 (mark-ready, propose-pr), #204 (tooling/05 context budget) merged; M5 leads still paused (08d #192, 08a #198).
+Last updated: 2026-11-26 15:15, fresh leads spawned for 08d (#192) and 08a (#198) under the new rules (step 1 below in progress). Before that, orchestration round: #206 (rules simplified), #207 (mark-ready, propose-pr), #204 (tooling/05 context budget) merged; M5 leads still paused (08d #192, 08a #198).
 
 ## RESTART POINT 2026-11-26 (after the orchestration round; next session starts fresh with /manager)
 The user's order (2026-11-26): orchestration work first, then restart the session, then M5.
@@ -320,8 +320,8 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
 - **Active lead assignments** for `scripts/watch-leads` (label=pr:<n>|branch:<b>@<start epoch>):
   add one line per lead when spawning it, remove it at merge. Keep them in this
   paragraph (no blank line before them): `scripts/manager-status` reads them from here.
-  m5-08d=pr:192@1795656049
-  m5-08a=pr:198@1795678548
+  m5-08d=pr:192@1795698743
+  m5-08a=pr:198@1795698743
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user
