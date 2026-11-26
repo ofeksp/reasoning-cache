@@ -1,6 +1,7 @@
-//! Regressions from the round-2 review of PR #192 (the reviewer proofs of concept failed on 0de8f43): D5's fast
-//! accept needs single-word or witnessed text values; D4 folds full-width letters and knows
-//! more quantity words.
+//! Regressions from the round-2 review of PR #192 (the reviewer proofs of concept failed on
+//! 0de8f43): D5's fast accept needed single-word or witnessed text values (round 3 dropped the
+//! single-word path: see `review3`, whose rule the assertions here now follow); D4 folds
+//! full-width letters and knows more quantity words.
 
 use arc_build::Kind;
 use serde_json::{Value, json};
@@ -74,7 +75,9 @@ fn a_clause_with_a_quantity_word_is_refused_outright() {
 }
 
 #[test]
-fn single_words_fast_accept() {
+fn single_words_no_longer_fast_accept_without_a_witness() {
+    // Inverted in round 3 (D5 amended): the single-word path is gone, so a name the build
+    // never tested takes the equivalence call however short it is.
     for name in [
         "Tom",
         "Jean-Luc",
@@ -85,7 +88,7 @@ fn single_words_fast_accept() {
         "O＇Brien",
         &"a".repeat(32),
     ] {
-        assert_eq!(fast(name, seed()), Ok(true), "{name}");
+        assert_eq!(fast(name, seed()), Ok(false), "{name}");
     }
 }
 
@@ -272,7 +275,11 @@ fn upper_case_words_made_of_roman_letters_are_read_as_numerals() {
         let r = check(&e, &q(word), outputs(&[json!(5), json!(3)]), CAP);
         assert!(r.is_ok(), "{word}");
     }
-    assert_eq!(fast("Did", seed()), Ok(true));
+    assert_eq!(
+        fast("Did", seed()),
+        Ok(false),
+        "round 3: no single-word path"
+    );
 }
 
 // ---- tests reviewer r2 MINOR 1: adjacent text slots trade words ----

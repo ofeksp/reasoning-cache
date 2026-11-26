@@ -15,8 +15,8 @@
 //!   rendered with them must fit `max_query_bytes` (D5) and account for every number of the
 //!   question, and the reverse (D4); the tuple is labelled `witnessed` or `extrapolated` (D6).
 //! - **After IS3** ([`Checked::answer`], [`Answered::accept`]): the answer output must exist and
-//!   fit the entry's answer contract, and the question must equal the rendering (the fast
-//!   accept) or T must have judged them the same question. Only that path makes a
+//!   fit the entry's answer contract, and either the question equals the rendering with text
+//!   values a tested tuple holds (the fast accept) or T judged them the same question. Only that path makes a
 //!   [`ServedAnswer`] (D7).
 //!
 //! No model is called here; `serve()` (D67 d) wires T, the dispatch and S around it.

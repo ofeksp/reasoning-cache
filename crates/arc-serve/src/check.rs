@@ -16,7 +16,7 @@ use arc_build::{Contract, EntryRecord, Shape};
 use arc_core::{Outputs, Value};
 
 use crate::Reason;
-use crate::account::{account, fold_wide, text_leaf_refused};
+use crate::account::{account, text_leaf_refused};
 use crate::render::{render, same_words};
 
 /// Most bytes of the answer value's JSON (E3).
@@ -155,21 +155,19 @@ fn value_problem(contract: &Contract, value: &Value, seed: Option<&Value>) -> Op
     (any_text(value, text_leaf_refused) || ragged).then_some(Reason::ValueType)
 }
 
-/// Most characters of a text value that fast-accepts without a witness (D5 amended in round 2).
-const MAX_WORD_CHARS: usize = 32;
-
-/// Whether `s` is a single word (D5 amended in round 2): after folding full-width forms, at
-/// most [`MAX_WORD_CHARS`] characters, all Unicode letters except an inner `-` or `'`, each
-/// between two letters (`Jean-Luc`, `O'Brien`). A text slot can absorb any clause of the
-/// question, and then the rendering equals the question by construction; a single word
-/// cannot carry a clause.
-fn single_word(s: &str) -> bool {
-    let chars: Vec<char> = s.chars().take(MAX_WORD_CHARS + 1).map(fold_wide).collect();
-    let letter = |i: usize| chars.get(i).is_some_and(|c| c.is_alphabetic());
-    let inner = |i: usize| i > 0 && letter(i - 1) && letter(i + 1);
-    (1..=MAX_WORD_CHARS).contains(&chars.len())
-        && (chars.iter().enumerate())
-            .all(|(i, &c)| c.is_alphabetic() || (matches!(c, '-' | '\'') && inner(i)))
+/// Whether one tested tuple holds, at every slot where `values` holds text, the same text
+/// (by value; D5 amended in round 3). One tuple for all text slots, so two text slots cannot
+/// combine values witnessed by different tuples; with no text slot, true. No lexical test of
+/// a text value decides the fast accept: a text slot can absorb any clause of the question
+/// (`Tom-who-ate-them`, a clause in a script written without spaces, two slots joined by `-`),
+/// and then the rendering equals the question by construction. Only values the build ran the
+/// root on skip T's equivalence call; a new name costs one call.
+fn texts_witnessed(entry: &EntryRecord, values: &[Value]) -> bool {
+    let texts: Vec<(usize, &Value)> = (values.iter().enumerate())
+        .filter(|(_, v)| v.is_string())
+        .collect();
+    texts.is_empty()
+        || (entry.tested.iter()).any(|t| texts.iter().all(|&(k, v)| t.get(k) == Some(v)))
 }
 
 /// The checks after IS2 (D67 c), in order, each failure a [`Fallback`]: `outputs` (T's payload,
@@ -179,8 +177,9 @@ fn single_word(s: &str) -> bool {
 /// `other_conditions` serves only witnessed tuples (`unchecked-condition`); the render cap
 /// `max_query_bytes` (D5, `render-too-large`); value accounting (D4: `value-not-in-question`
 /// first, then `unexplained-number`). The fast accept is taken only when every slot is a
-/// scalar and every text value is a single word or witnessed at its slot (D5). T is never
-/// re-asked.
+/// scalar, the text values taken together equal the text values at the same slots of one
+/// tested tuple (no text slot: always), and the rendering equals the question up to whitespace
+/// (D5 amended in round 3). T is never re-asked.
 pub fn check(
     entry: &Arc<EntryRecord>,
     question: &str,
@@ -239,11 +238,8 @@ pub fn check(
         .parameters
         .iter()
         .all(|c| c.shape == Shape::Scalar);
-    let texts_plain = values.iter().enumerate().all(|(k, v)| match v {
-        Value::String(s) => single_word(s) || entry.tested.iter().any(|t| t.get(k) == Some(v)),
-        _ => true,
-    });
-    let fast_accept = scalars && texts_plain && same_words(&rendering.text, question);
+    let fast_accept =
+        scalars && texts_witnessed(entry, &values) && same_words(&rendering.text, question);
     let rendered = rendering.text;
     Ok(Checked {
         entry: Arc::clone(entry),
@@ -276,9 +272,9 @@ impl Checked {
         &self.rendered
     }
 
-    /// Whether every slot is a scalar, every text value is a single word or equal to that
-    /// slot's value in a tested tuple, and the rendering equals the question up to whitespace
-    /// (D5): no equivalence call.
+    /// Whether every slot is a scalar, the text values taken together are those of one tested
+    /// tuple at the same slots, and the rendering equals the question up to whitespace (D5
+    /// amended in round 3): no equivalence call.
     pub fn fast_accept(&self) -> bool {
         self.fast_accept
     }

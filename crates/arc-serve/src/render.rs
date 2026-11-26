@@ -130,7 +130,7 @@ fn shortest(n: &Number) -> String {
 
 /// The fast accept's comparison (D5): the rendering equals the question after trimming and
 /// collapsing whitespace runs to one space; nothing else is normalised. [`crate::check`] uses
-/// it only when every slot is a scalar.
+/// it only when every slot is a scalar and the text values are one tested tuple's.
 pub(crate) fn same_words(rendered: &str, question: &str) -> bool {
     rendered.split_whitespace().eq(question.split_whitespace())
 }
