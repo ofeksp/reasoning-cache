@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
 # gate-weight: 3
 # Tests for scripts/manager-status against a fake gh (scripts/tests/stub-gh), a fake handoff and a
-# fake next-decision. Run: scripts/tests/manager-status.test.sh
+# fake next-decision; live subagent context (M5/09b B5) against fake transcripts in a throwaway
+# repository. Run: scripts/tests/manager-status.test.sh
 set -euo pipefail
+. "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset || exit 1
 here="$(cd "$(dirname "$0")" && pwd)"
 script="$here/../manager-status"
 bin="$(mktemp -d)"; export STUB_DIR XDG_CACHE_HOME MANAGER_STATUS_HANDOFF MANAGER_STATUS_NEXT_DECISION MANAGER_STATUS_PROPOSALS
 STUB_DIR="$(mktemp -d)"; XDG_CACHE_HOME="$(mktemp -d)"
+# No real Claude Code transcripts: an empty config dir until the B5 cases fill one.
+export CLAUDE_CONFIG_DIR="$STUB_DIR/no-claude"
+unset MANAGER_STATUS_SUBAGENT_MIN MANAGER_STATUS_SUBAGENT_MAX
+repo=""
 MANAGER_STATUS_HANDOFF="$STUB_DIR/manager.md"; MANAGER_STATUS_NEXT_DECISION="$bin/next-decision"
 MANAGER_STATUS_PROPOSALS="$STUB_DIR/proposals"; mkdir -p "$MANAGER_STATUS_PROPOSALS"
 prop() { printf '# Proposal: x\n\n**Status:** %s\n' "$2" >"$MANAGER_STATUS_PROPOSALS/$1"; }
@@ -18,7 +24,7 @@ prop 2026-11-19-broken.md "maybe"
 prop TEMPLATE.md proposed
 sleeper=""
 cleanup() { [[ -z "$sleeper" ]] || { kill "$sleeper" 2>/dev/null; wait "$sleeper" 2>/dev/null; } || true
-  rm -rf "$bin" "$STUB_DIR" "$XDG_CACHE_HOME"; }
+  rm -rf "$bin" "$STUB_DIR" "$XDG_CACHE_HOME" ${repo:+"$repo"}; }
 trap cleanup EXIT
 cp "$here/stub-gh" "$bin/gh"
 printf '#!/usr/bin/env bash\necho "next free: D60"\n' >"$bin/next-decision"; chmod +x "$bin/next-decision"
@@ -98,4 +104,77 @@ run
 rm -f "$STUB_DIR/fail"
 run --track Nope
 [[ "$got" == 64 ]] && echo "ok   bad track -> usage" || { echo "FAIL bad track exit $got"; fail=1; }
+
+# --- M5/09b B5: live subagent context ------------------------------------------------------------
+# A throwaway repository with a linked worktree; fake transcripts under a fake CLAUDE_CONFIG_DIR,
+# in the project dirs Claude Code names after each checkout path (non-alphanumerics -> '-').
+g() { git -c user.name=t -c user.email=t@t.invalid -c init.defaultBranch=main "$@"; }
+repo="$(cd "$(mktemp -d)" && pwd -P)"
+g init -q "$repo/main"; g -C "$repo/main" commit -q --allow-empty -m base
+g -C "$repo/main" worktree add -q -b side "$repo/wt"
+enc() { printf '%s' "$1" | sed 's/[^A-Za-z0-9]/-/g'; }
+export CLAUDE_CONFIG_DIR="$repo/claude"
+P="$CLAUDE_CONFIG_DIR/projects"
+# usage_line <tokens>: an assistant record with a usage of <tokens> (input + cache read + creation).
+usage_line() { printf '{"type":"assistant","message":{"id":"m%s","usage":{"input_tokens":%s,"cache_read_input_tokens":%s,"cache_creation_input_tokens":0},"content":"SECRET-TRANSCRIPT-TEXT"}}\n' "$1" "$(($1 / 2))" "$(($1 - $1 / 2))"; }
+# transcript <project dir> <session> <id> [type]: an empty transcript (and meta when a type is given).
+transcript() {
+  local d="$P/$1/$2/subagents"; mkdir -p "$d"; : >"$d/agent-$3.jsonl"
+  [[ -z "${4:-}" ]] || printf '{"agentType":"%s","worktreePath":"/x"}\n' "$4" >"$d/agent-$3.meta.json"
+  printf '%s\n' "$d/agent-$3.jsonl"
+}
+filler() { perl -e 'my $l = "{\"type\":\"user\",\"message\":{\"content\":\"" . ("x" x 1000) . "\"}}\n"; print $l x $ARGV[0]' "$1"; }
+old() { touch -t "$(date -v-2H '+%Y%m%d%H%M.%S' 2>/dev/null || date -d '-2 hours' '+%Y%m%d%H%M.%S')" "$1"; }
+ago() { touch -t "$(date -v-"$2"M '+%Y%m%d%H%M.%S' 2>/dev/null || date -d "-$2 minutes" '+%Y%m%d%H%M.%S')" "$1"; }
+runin() { set +e; out="$(cd "$1" && shift && "$script" "$@" 2>&1)"; got=$?; set -e; }
+
+# None: no projects directory at all, then one without transcripts.
+runin "$repo/main"
+sub() { awk '/^-- subagents/ { f = 1; next } /^-- / { f = 0 } f' <<<"$out"; }
+[[ "$(sub)" == "   none" ]] && echo "ok   B5: no projects dir: 'none'" || { echo "FAIL B5: no projects dir:"; sub; fail=1; }
+mkdir -p "$P/$(enc "$repo/main")"
+runin "$repo/main"
+[[ "$(sub)" == "   none" ]] && echo "ok   B5: no transcripts: 'none'" || { echo "FAIL B5: no transcripts:"; sub; fail=1; }
+
+# Active (main checkout's project and the worktree's), stale, another repository's, unreadable,
+# malformed, usage only before the byte bound, big with its last usage inside it.
+a1="$(transcript "$(enc "$repo/main")" S1 aaa111 implementer)"; { usage_line 120000; usage_line 310000; usage_line 250000; } >"$a1"
+a2="$(transcript "$(enc "$repo/wt")" S2 bbb222 reviewer-tests)"; usage_line 50000 >"$a2"
+st="$(transcript "$(enc "$repo/main")" S1 ccc333 lead)"; usage_line 99000 >"$st"; old "$st"
+ot="$(transcript "$(enc "$repo/other")" S3 ddd444 lead)"; usage_line 77000 >"$ot"
+ur="$(transcript "$(enc "$repo/main")" S1 eee555 lead)"; usage_line 66000 >"$ur"; chmod 000 "$ur"
+mf="$(transcript "$(enc "$repo/main")" S1 fff666)"; printf '{"type":"assistant","message":{"usage":\nnot json at all\n' >"$mf"
+early="$(transcript "$(enc "$repo/main")" S1 ggg777 lead)"; { usage_line 88000; filler 2200; } >"$early"
+big="$(transcript "$(enc "$repo/main")" S1 hhh888 lead)"; { usage_line 400000; filler 2200; usage_line 260000; } >"$big"
+for f in "$a1" "$a2" "$st" "$ot" "$ur" "$mf" "$early" "$big"; do [[ "$f" == "$st" ]] || ago "$f" 5; done; old "$st"
+ago "$a1" 1
+runin "$repo/wt"
+[[ "$got" == 0 ]] && echo "ok   B5: exit 0 with unreadable and malformed transcripts" || { echo "FAIL B5: exit $got"; fail=1; }
+has "B5: an active transcript of the main checkout: id, type, current, peak" "agent=aaa111 type=implementer current=250000 peak=310000"
+has "B5: an active transcript of a linked worktree" "agent=bbb222 type=reviewer-tests current=50000 peak=50000"
+hasnt "B5: a stale transcript (2 h) is not listed" "ccc333"
+hasnt "B5: another repository's transcript is not listed" "ddd444"
+hasnt "B5: an unreadable transcript is skipped" "eee555"
+hasnt "B5: a malformed transcript is skipped" "fff666"
+hasnt "B5: a usage record only before the last 2 MiB is not read (bounded tail read)" "ggg777"
+has "B5: a transcript over 2 MiB: current from its tail, no peak (not read within the bound)" "agent=hhh888 type=lead current=260000 age="
+hasnt "B5: no peak for a transcript not read whole" "agent=hhh888 type=lead current=260000 peak"
+hasnt "B5: never transcript text" "SECRET-TRANSCRIPT-TEXT"
+[[ "$(sub | head -n 1)" == *"agent=aaa111 "* ]] && echo "ok   B5: newest first" || { echo "FAIL B5: order:"; sub; fail=1; }
+
+# The window and the count are bounds: MANAGER_STATUS_SUBAGENT_MIN=3 drops the 5-minute-old ones,
+# MANAGER_STATUS_SUBAGENT_MAX=1 reads only the newest and says how many more there are.
+MANAGER_STATUS_SUBAGENT_MIN=3 runin "$repo/main"
+has "B5: window 3 min keeps the 1-minute-old one" "agent=aaa111"
+hasnt "B5: window 3 min drops a 5-minute-old one" "agent=bbb222"
+MANAGER_STATUS_SUBAGENT_MAX=1 runin "$repo/main"
+[[ "$(sub | grep -c 'agent=')" == 1 ]] && has "B5: at most MAX transcripts read, newest first" "agent=aaa111" &&
+  has "B5: the rest are counted, not read" "more active transcript(s) not read" || { echo "FAIL B5: max 1:"; sub; fail=1; }
+# A bad bound value falls back to the default.
+MANAGER_STATUS_SUBAGENT_MAX=x runin "$repo/main"
+has "B5: a malformed bound falls back to its default" "agent=bbb222"
+chmod 600 "$ur"
+# The help states the window, the count bound and the byte bound.
+runin "$repo/main" --help
+has "B5: help: window" "default 30" ; has "B5: help: count bound" "default 20"; has "B5: help: byte bound" "2 MiB"
 exit "$fail"

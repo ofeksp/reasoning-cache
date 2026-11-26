@@ -54,6 +54,17 @@ cache_creation_input_tokens of the turn's usage.
                        transcript (mtime) if several. No match, or two newest with the same mtime
                        to the second, is an error (pass the agent id then).
 
+  --recent <minutes> <max> <project-dir>...
+                       (scripts/manager-status, M5/09b B5) one line per subagent transcript
+                       <project-dir>/<session>/subagents/agent-<id>.jsonl written in the last
+                       <minutes>, newest first, at most <max> of them read:
+                         agent=<id> type=<type> current=<tokens> [peak=<tokens>] age=<minutes>m
+                       each read as hook mode reads it (at most the last 2 MiB); peak only when
+                       the whole transcript was within those 2 MiB. Then "more=<n>" when <n>
+                       further recent transcripts were not read. A transcript that cannot be
+                       read, has no usage record in its tail or whose id is malformed is
+                       skipped; this mode always exits 0 once its arguments are valid.
+
 Hook mode reads at most the last 2 MiB of the agent's transcript, plus the one byte before it to
 tell whether its first line is complete (a cut first line is dropped), keeps per-agent state
 under ${XDG_CACHE_HOME:-~/.cache}/reasoning-cache/context-budget/ (waiting at most 0.5 s for its
@@ -93,8 +104,9 @@ def level_env(name):
 
 
 # ---------------------------------------------------------------- hook mode
-def last_in_tail(path):
-    """The context of the last usage record in the transcript's last TAIL bytes, or None.
+def read_tail(path):
+    """(lines, whole): the complete lines of the transcript's last TAIL bytes, and whether that
+    was the whole file.
 
     Reads TAIL bytes plus the one byte before them: when that byte is not a newline the tail's
     first line was cut, and it is dropped, not parsed."""
@@ -108,6 +120,12 @@ def last_in_tail(path):
     lines = data[look:].split(b"\n")
     if look and data[:1] != b"\n":
         lines = lines[1:]
+    return lines, start == 0
+
+
+def last_in_tail(path):
+    """The context of the last usage record in the transcript's last TAIL bytes, or None."""
+    lines, _ = read_tail(path)
     for line in reversed(lines):
         if b'"usage"' not in line:
             continue
@@ -335,10 +353,72 @@ def by_worktree():
     return cands[0][1]
 
 
+def tail_stats(path):
+    """(current, peak, whole) of the usage records in the transcript's tail; current None when
+    there is none."""
+    lines, whole = read_tail(path)
+    current, peak = None, 0
+    for line in lines:
+        if b'"usage"' not in line:
+            continue
+        try:
+            t = tokens(json.loads(line))
+        except (ValueError, RecursionError):
+            continue
+        if t is not None:
+            current, peak = t, max(peak, t)
+    return current, peak, whole
+
+
+def recent(args):
+    """--recent <minutes> <max> <project-dir>...: see HELP. Numbers and ids only."""
+    if len(args) < 2 or not all(re.fullmatch(r"[0-9]{1,6}", a) for a in args[:2]) or int(args[1]) < 1:
+        raise Fail("usage: --recent <minutes> <max> <project-dir>...")
+    minutes, cap, now = int(args[0]), int(args[1]), time.time()
+    found, seen = [], set()
+    for d in args[2:]:
+        for t in glob.glob(os.path.join(glob.escape(d), "*", "subagents", "agent-*.jsonl")):
+            try:
+                key, mtime = real(t), os.stat(t).st_mtime
+            except (OSError, ValueError):
+                continue
+            if key in seen or now - mtime > minutes * 60:
+                continue
+            seen.add(key)
+            found.append((mtime, t))
+    found.sort(reverse=True)
+    for mtime, t in found[:cap]:
+        try:
+            base = os.path.basename(t)
+            aid = base[len("agent-"): -len(".jsonl")]
+            if not ID.fullmatch(aid):
+                continue
+            current, peak, whole = tail_stats(t)
+            if current is None:
+                continue
+            atype = meta_of(t).get("agentType")
+            atype = atype if isinstance(atype, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", atype) else "?"
+            line = "agent=%s type=%s current=%d" % (aid, atype, current)
+            if whole:
+                line += " peak=%d" % peak
+            print(line + " age=%dm" % max(0, int((now - mtime) // 60)))
+        except Exception:  # one unreadable transcript never stops the others (B5)
+            continue
+    if len(found) > cap:
+        print("more=%d" % (len(found) - cap))
+    return 0
+
+
 def cli(args):
     if args in (["-h"], ["--help"]):
         sys.stdout.write(HELP)
         return 0
+    if args[:1] == ["--recent"]:
+        try:
+            return recent(args[1:])
+        except Fail as e:
+            sys.stderr.write("context-budget: %s\n" % e)
+            return 64
     try:
         if not args:
             report(by_worktree())
