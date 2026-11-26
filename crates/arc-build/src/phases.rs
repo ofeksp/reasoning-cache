@@ -267,6 +267,16 @@ impl Builder {
                     for (param, contract) in p.parameters.iter_mut().zip(&c.parameters) {
                         validate::contract::canonicalize(contract, &mut param.value);
                     }
+                    // 09a A1: Phase 4 measures the parameters as the host serialises them
+                    // (`1e3` is `1000.0`), so what is accepted here passes that check.
+                    let (len, cap) = (artifact_len(&p), self.config.max_reply_bytes);
+                    if len > cap {
+                        return Err(vec![format!(
+                            "the parameters are {len} bytes as the host sends them on (numbers \
+                             written out in full, e.g. 1e3 as 1000.0), over the cap of {cap} \
+                             bytes: shorten them or write numbers in plain form"
+                        )]);
+                    }
                     Ok((p, c))
                 }
                 _ => Err(problems),
@@ -359,9 +369,7 @@ impl Builder {
             let problems = summarize(problems.collect(), self.config.max_reply_bytes);
             return Err(PhaseError::InvalidInput { phase, problems });
         }
-        // The artifact types hold only strings, numbers, bools and JSON values, so
-        // serialising cannot fail; a failure would still be refused, as too large.
-        let len = serde_json::to_string(artifact).map_or(usize::MAX, |s| s.len());
+        let len = artifact_len(artifact);
         let cap = self.config.max_reply_bytes;
         if len > cap {
             return Err(PhaseError::InputTooLarge {
@@ -396,6 +404,14 @@ impl Builder {
             .ask(prompts::structured_system(task), data, check)
             .await
     }
+}
+
+/// The bytes an earlier artifact takes as the host serialises it, the measure of
+/// [`Builder::check_artifact`] (and of Phase 3's own check, 09a A1). The artifact types hold
+/// only strings, numbers, bools and JSON values, so serialising cannot fail; a failure would
+/// still be refused, as too large.
+fn artifact_len(artifact: &(impl Serialize + ?Sized)) -> usize {
+    serde_json::to_string(artifact).map_or(usize::MAX, |s| s.len())
 }
 
 /// `value` when `problems` is empty, else the problems ([`Asker::ask`]'s check).

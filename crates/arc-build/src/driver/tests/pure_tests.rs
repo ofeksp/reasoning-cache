@@ -59,8 +59,14 @@ fn e1_untrusted_text_is_escaped_and_cut_in_display() {
         spent: MicroUsd::ZERO,
         usage: PipelineUsage::default(),
         summary: BuildSummary::empty(crate::StopRule::default(), Duration::ZERO),
+        secret_tuples_dropped: 2,
     };
     check(&outcome.to_string());
+    assert!(
+        outcome
+            .to_string()
+            .contains("2 Stage 2 tested tuple(s) dropped")
+    );
 
     // No raw character anywhere in the `source()` chain, whatever the variant (06b's anyhow
     // `{:?}` walks it).
@@ -83,6 +89,10 @@ fn e1_untrusted_text_is_escaped_and_cut_in_display() {
             problems: nasty(),
         })),
         BuildError::Root(Box::new(RootError::InvalidInput { problems: nasty() })),
+        BuildError::Secret {
+            artifact: NASTY.to_owned(),
+            attempts: 1,
+        },
         BuildError::Store(Box::new(StoreError::Io {
             path,
             source: std::io::Error::other(NASTY),

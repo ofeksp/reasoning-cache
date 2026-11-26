@@ -1838,4 +1838,119 @@ async fn phase1_reasks_an_expected_output_over_the_judge_cap() {
     );
 }
 
+/// A Phase 3 reply (as B writes it, compact) whose two parameters are lists of `n` numbers
+/// written `1e15` (18 bytes once the host serialises them, `1000000000000000.0`), padded with
+/// JSON whitespace to exactly `len` bytes.
+fn exponent_reply(n: usize, len: usize) -> String {
+    let list = vec!["1e15"; n].join(",");
+    let param = |d: &str| {
+        format!(
+            r#"{{"description":"{d}","value":[{list}],"format_example":"3","valid_range":"","kind":"number","shape":"list","min":null,"max":null}}"#
+        )
+    };
+    let reply = format!(
+        r#"{{"template":"Ann picks {{{{1}}}} apples, then {{{{2}}}} apples.","parameters":[{},{}],"answer":{{"kind":"integer","shape":"scalar","min":0,"max":null}},"conditions":[],"other_conditions":false}}"#,
+        param("apples in the morning"),
+        param("apples in the afternoon")
+    );
+    assert!(reply.len() <= len, "{} > {len}", reply.len());
+    format!("{reply}{}", " ".repeat(len - reply.len()))
+}
+
+/// 09a A1: a Phase 3 reply at exactly `max_reply_bytes` as B sent it, but longer once the host
+/// serialises its numbers (`1e15` → `1000000000000000.0`), is re-asked in Phase 3 with both
+/// sizes and no reply text; the accepted parameters then pass Phase 4's input check.
+#[tokio::test]
+async fn phase3_reasks_parameters_that_grow_past_the_cap_when_serialised() {
+    let cap = 1500;
+    let mut c = retries(1);
+    c.max_reply_bytes = cap;
+    let grown = exponent_reply(60, cap);
+    assert_eq!(grown.len(), cap);
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[&grown, PARAMS, PLAN]);
+    let b = builder(&fake, c);
+    let got = b.recognize_parameters(&iso(), &decomp()).await.unwrap();
+    assert_eq!(got, typed());
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 2);
+    let problems = reask_problems(&texts(&reqs[1]).remove(2).1);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains(&format!("over the cap of {cap} bytes"))
+            && problems[0].contains("as the host sends them on")
+            && !problems[0].contains("1e15")
+            && !problems[0].contains("1000000000000000"),
+        "{problems:?}"
+    );
+    // What Phase 3 accepted, Phase 4 accepts as input (one call, no InputTooLarge).
+    b.plan(TRANSCRIPT, &iso(), &decomp(), &got.0, &[])
+        .await
+        .unwrap();
+    assert_eq!(fake.calls(), 3);
+    // Had Phase 3 accepted the grown reply, Phase 4 would have refused it with no call.
+    let (grown, _, _) = validate::contract::split(serde_json::from_str(&grown).unwrap());
+    let err = b.plan(TRANSCRIPT, &iso(), &decomp(), &grown, &[]).await;
+    assert!(
+        matches!(err, Err(PhaseError::InputTooLarge { what: "parameters", len, .. }) if len > cap),
+        "{err:?}"
+    );
+    assert_eq!(fake.calls(), 3);
+}
+
+/// 09a A1: the same numbers in a reply that stays within the cap once serialised are accepted
+/// with no re-ask, and Phase 4 accepts them; only a reply that grows past the cap is re-asked.
+#[tokio::test]
+async fn phase3_accepts_exponent_numbers_that_fit_once_serialised() {
+    let cap = 1500;
+    let mut c = retries(0);
+    c.max_reply_bytes = cap;
+    let fits = exponent_reply(20, cap);
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[&fits, PLAN]);
+    let b = builder(&fake, c);
+    let got = b.recognize_parameters(&iso(), &decomp()).await.unwrap();
+    assert_eq!(got.0.parameters[0].value, json!(vec![1e15; 20]));
+    b.plan(TRANSCRIPT, &iso(), &decomp(), &got.0, &[])
+        .await
+        .unwrap();
+    assert_eq!(fake.calls(), 2);
+}
+
+/// 09a A3: Phase 3 re-asks a template whose slot is glued to a word (naming the slot), and
+/// Phase 4 refuses such parameters as input before any call.
+#[tokio::test]
+async fn phase3_reasks_a_glued_slot_and_phase4_refuses_it() {
+    let mut glued: Value = serde_json::from_str(PARAMS).unwrap();
+    glued["template"] = json!("Ann picks {{1}}kg, then {{2}} apples.");
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[&glued.to_string(), PARAMS]);
+    let got = builder(&fake, retries(1))
+        .recognize_parameters(&iso(), &decomp())
+        .await;
+    assert_eq!(got.unwrap(), typed());
+    let problems = reask_problems(&texts(&fake.requests()[1]).remove(2).1);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("{{1}}") && problems[0].contains("glued"),
+        "{problems:?}"
+    );
+    let mut p = params();
+    p.template = "Ann picks {{1}} apples, then {{2}}kg.".into();
+    let fake = Arc::new(FakeTransport::new());
+    let err = builder(&fake, retries(0))
+        .plan(TRANSCRIPT, &iso(), &decomp(), &p, &[])
+        .await
+        .unwrap_err();
+    let PhaseError::InvalidInput { problems, .. } = err else {
+        panic!("expected InvalidInput, got {err:?}")
+    };
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].starts_with("parameters: slot {{2}}"),
+        "{problems:?}"
+    );
+    assert_eq!(fake.calls(), 0);
+}
+
 mod typed;

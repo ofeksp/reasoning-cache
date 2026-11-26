@@ -57,6 +57,7 @@ use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
 use tracing::Instrument as _;
 
+use crate::artifacts::{Analysis, Plan};
 use crate::cost::{
     BuildBudget, Cap, CapExceeded, CostCapError, PipelineUsage, PrimitiveMeter, SpendSnapshot, ms,
 };
@@ -128,6 +129,10 @@ pub struct BuildEnv {
     /// can make a primitive call through it after `build_cache` returned.
     #[cfg(test)]
     host_out: Option<HostOut>,
+    /// Tests only: skips D68's pre-save secret scan, so a test can show the save's own scan
+    /// still refuses a manifest that holds a secret.
+    #[cfg(test)]
+    skip_secret_scan: bool,
 }
 
 impl BuildEnv {
@@ -162,6 +167,8 @@ impl BuildEnv {
             hooks: crate::implement::PublishHooks::default(),
             #[cfg(test)]
             host_out: None,
+            #[cfg(test)]
+            skip_secret_scan: false,
         }
     }
 
@@ -196,6 +203,9 @@ pub struct BuildOutcome {
     /// What the build did: tries per function, wall times and the stop rule's verdict (D66).
     /// A `stop` verdict never changes what was saved.
     pub summary: BuildSummary,
+    /// Stage 2 tested tuples left out of the saved entry because they may hold a secret
+    /// (D68 b): a count, never the values.
+    pub secret_tuples_dropped: usize,
 }
 
 impl fmt::Display for BuildOutcome {
@@ -213,7 +223,15 @@ impl fmt::Display for BuildOutcome {
             self.usage,
             list(&self.entry_keys),
             list(&self.functions)
-        )
+        )?;
+        if self.secret_tuples_dropped > 0 {
+            let n = self.secret_tuples_dropped;
+            write!(
+                f,
+                "; {n} Stage 2 tested tuple(s) dropped: they may hold a secret"
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -292,6 +310,19 @@ pub enum BuildError {
     RootFailed {
         /// The last attempt's failure.
         failure: Box<RootFailure>,
+        /// Attempts made.
+        attempts: u8,
+    },
+    /// Text B wrote that the manifest would carry may hold a secret (an API key), in the last
+    /// attempt (D68 b): named, never echoed; found before the save, so nothing was saved.
+    #[error(
+        "build: {} may hold a secret (an API key) in attempt {attempts}, the last; nothing was \
+         saved",
+        display_safe(artifact)
+    )]
+    Secret {
+        /// What holds it: the artifact kind, with the function id or slot where one applies.
+        artifact: String,
         /// Attempts made.
         attempts: u8,
     },
@@ -517,15 +548,15 @@ async fn build(
     let mut attempts = 0;
     let built = within_wall_time(start, env, &p, run(texts, env, &p, &mut attempts)).await;
     // The deadline ends here: a started save always finishes (D46 e, D52 e).
-    let saved = match built {
-        Ok((library, entries)) => {
+    let (saved, secret_tuples_dropped) = match built {
+        Ok((library, entries, dropped)) => {
             p.recorder.save_started();
             let saving = save(env, &p, guard, key, library, entries);
             let saved = saving.instrument(tracing::info_span!("save")).await;
             p.recorder.save_ended();
-            saved
+            (saved, dropped)
         }
-        Err(e) => Err(e),
+        Err(e) => (Err(e), 0),
     };
     // The build is over: close the budget, then read spent and reserved as one snapshot, so a
     // primitive call still settling is counted once, in one of the two (D57 j).
@@ -548,6 +579,7 @@ async fn build(
         spent,
         usage,
         summary,
+        secret_tuples_dropped,
     })
 }
 
@@ -621,11 +653,7 @@ fn check_inputs(texts: RootTexts<'_>, env: &BuildEnv) -> Result<(), BuildError> 
     let mut problems = texts.problems(cfg);
     // D67 b (security r2 L3): a text the manifest's secret scan would refuse at the save is
     // refused here, before any paid call; named, never echoed.
-    let secret = |t: &str| {
-        arc_llm::has_secret_marker(t)
-            || env.models.may_contain_secret(t)
-            || env.judge.may_contain_secret(t)
-    };
+    let secret = |t: &str| may_hold_secret(env, t);
     for (what, text) in [
         ("query", texts.query),
         ("transcript", texts.transcript),
@@ -793,15 +821,19 @@ fn prepare(env: &BuildEnv, recorder: Arc<Recorder>) -> Result<Prepared, BuildErr
     })
 }
 
+/// What a passing attempt hands to the save: the library, the entry points and how many Stage 2
+/// tuples were dropped (D68 b).
+type Built = (FunctionLibrary, EntryPoints, usize);
+
 /// The attempts (D46 c, D52 h): the whole pipeline until the root passes, an error other than
-/// a `RootFailure` or an `Exhausted` function, or `build_attempts` of those. Each attempt has its
-/// span (field `attempt`, 1-based).
+/// a `RootFailure`, an `Exhausted` function or a secret in B-written text (D68 b), or
+/// `build_attempts` of those. Each attempt has its span (field `attempt`, 1-based).
 async fn run(
     texts: RootTexts<'_>,
     env: &BuildEnv,
     p: &Prepared,
     attempts: &mut u8,
-) -> Result<(FunctionLibrary, EntryPoints), BuildError> {
+) -> Result<Built, BuildError> {
     loop {
         let builder = p.builder.for_attempt(*attempts);
         *attempts += 1;
@@ -819,16 +851,38 @@ async fn run(
 }
 
 /// One attempt: Phases 1–4, Phase 5 for every planned function (each in its span, fields
-/// `attempt` and `function`), root validation. `Ok(None)` starts the next attempt.
+/// `attempt` and `function`), root validation. `Ok(None)` starts the next attempt. D68 b: the
+/// B-written text the manifest would carry is scanned after Phase 4 (the analysis, which the
+/// entry record is made of) and after Phase 5 (the library); a hit fails the attempt like a
+/// failed root validation. T's Stage 2 tuples that may hold a secret are dropped and counted.
 async fn run_attempt(
     texts: RootTexts<'_>,
     env: &BuildEnv,
     p: &Prepared,
     builder: &Builder,
     attempt: u8,
-) -> Result<Option<(FunctionLibrary, EntryPoints)>, BuildError> {
+) -> Result<Option<Built>, BuildError> {
+    let scan_secrets = !skip_secret_scan(env);
+    let secret_found = |artifact: String| {
+        // Host-written names only (a slot number or a Phase 4 id), never the text (D66 A9).
+        tracing::warn!(
+            artifact = %artifact,
+            "built text may hold a secret (an API key); the attempt fails"
+        );
+        if attempt < env.builder.build_attempts {
+            Ok(None)
+        } else {
+            Err(BuildError::Secret {
+                artifact,
+                attempts: attempt,
+            })
+        }
+    };
     let analysis =
         (builder.analyze(texts.query, texts.transcript, &[]).await).map_err(phase_error)?;
+    if let Some(artifact) = analysis_secret(env, &analysis).filter(|_| scan_secrets) {
+        return secret_found(artifact);
+    }
     let mut library = FunctionLibrary::new(Arc::clone(&env.embedder), &env.host).map_err(|e| {
         BuildError::InvalidInput {
             problems: vec![e.to_string()],
@@ -853,6 +907,9 @@ async fn run_attempt(
             Err(e) => return Err(implement_error(e)),
         }
     }
+    if let Some(artifact) = library_secret(env, &analysis.plan, &library).filter(|_| scan_secrets) {
+        return secret_found(artifact);
+    }
     p.recorder.root_started();
     let validated = builder.validate_root(&analysis, texts, &p.host, &p.judge, &library);
     let validated = validated.await;
@@ -862,11 +919,23 @@ async fn run_attempt(
         Err(_) => RootResult::Ended,
     });
     match validated.map_err(root_error)? {
-        RootValidation::Passed(root) => {
+        RootValidation::Passed(mut root) => {
+            let mut dropped = 0;
+            // The rest of the entry is the analysis's text, scanned after Phase 4.
+            if scan_secrets {
+                dropped = root.drop_tested(|tuple| json_secret(env, tuple));
+            }
+            if dropped > 0 {
+                tracing::warn!(
+                    dropped,
+                    "dropped {dropped} Stage 2 tested tuple(s) that may hold a secret (an API \
+                     key); the entry keeps the others"
+                );
+            }
             let mut entries = p.entry_points.clone();
             let registered = entries.register(&root).await;
             registered.map_err(|e| BuildError::EntryPoints(Box::new(e)))?;
-            Ok(Some((library, entries)))
+            Ok(Some((library, entries, dropped)))
         }
         RootValidation::Failed(failure) if attempt >= env.builder.build_attempts => {
             let failure = Box::new(failure);
@@ -877,6 +946,95 @@ async fn run_attempt(
         }
         RootValidation::Failed(_) => Ok(None),
     }
+}
+
+/// Whether D68's pre-save scan runs (always, outside tests).
+#[cfg_attr(
+    not(test),
+    expect(unused_variables, reason = "only tests skip the scan")
+)]
+fn skip_secret_scan(env: &BuildEnv) -> bool {
+    #[cfg(test)]
+    return env.skip_secret_scan;
+    #[cfg(not(test))]
+    false
+}
+
+/// Whether `text` may hold a secret by the save's own check (D67 b): the markers
+/// ([`arc_llm::has_secret_marker`]) and either build client's scan.
+fn may_hold_secret(env: &BuildEnv, text: &str) -> bool {
+    arc_llm::has_secret_marker(text)
+        || env.models.may_contain_secret(text)
+        || env.judge.may_contain_secret(text)
+}
+
+/// [`may_hold_secret`] on `value` serialised as the manifest writes it (JSON strings escaped
+/// alike). Plain data, so serialising cannot fail; a failure counts as a secret (fail closed).
+fn json_secret(env: &BuildEnv, value: &(impl serde::Serialize + ?Sized)) -> bool {
+    serde_json::to_string(value).map_or(true, |text| may_hold_secret(env, &text))
+}
+
+/// The name of the first of `parts` (a name and its JSON text, `None` if it did not serialise)
+/// that may hold a secret (D68 b).
+fn first_secret(env: &BuildEnv, parts: Vec<(String, Option<String>)>) -> Option<String> {
+    let hit = |text: &Option<String>| text.as_deref().is_none_or(|t| may_hold_secret(env, t));
+    parts
+        .into_iter()
+        .find(|(_, t)| hit(t))
+        .map(|(name, _)| name)
+}
+
+/// A named part for [`first_secret`]: `value` as the manifest serialises it.
+fn part(name: String, value: &(impl serde::Serialize + ?Sized)) -> (String, Option<String>) {
+    (name, serde_json::to_string(value).ok())
+}
+
+/// D68 b, after Phase 4: the template, each parameter's description, notes and seed value,
+/// Phase 3's contracts, and each planned function's description, inputs and outputs (the
+/// library and the entry carry them). Named by slot or Phase 4 id (`[a-z][a-z0-9_]*`, D37).
+fn analysis_secret(env: &BuildEnv, a: &Analysis) -> Option<String> {
+    let mut parts = vec![
+        part("the template".to_owned(), &a.parameters.template),
+        part("Phase 3's contracts".to_owned(), &a.contracts),
+    ];
+    for (i, param) in a.parameters.parameters.iter().enumerate() {
+        let slot = format!("parameter {{{{{}}}}}", i + 1);
+        parts.extend([
+            part(format!("{slot} description"), &param.description),
+            part(format!("{slot} format_example"), &param.format_example),
+            part(format!("{slot} valid_range"), &param.valid_range),
+            part(format!("{slot} seed value"), &param.value),
+        ]);
+    }
+    for f in &a.plan.functions {
+        let id = &f.id;
+        parts.extend([
+            part(format!("function `{id}` description"), &f.description),
+            part(format!("function `{id}` inputs"), &f.inputs),
+            part(format!("function `{id}` outputs"), &f.outputs),
+        ]);
+    }
+    first_secret(env, parts)
+}
+
+/// D68 b, after Phase 5: every library entry's source, description, inputs and outputs, named
+/// by its Phase 4 id (the plan's function with that description).
+fn library_secret(env: &BuildEnv, plan: &Plan, library: &FunctionLibrary) -> Option<String> {
+    let mut parts = Vec::new();
+    for (description, entry) in library.entries() {
+        let planned = plan.functions.iter().find(|f| f.description == description);
+        let id = planned.map_or_else(
+            || "a registered function".to_owned(),
+            |f| format!("function `{}`", f.id),
+        );
+        parts.extend([
+            part(format!("{id} source"), &entry.source),
+            part(format!("{id} description"), description),
+            part(format!("{id} inputs"), &entry.inputs),
+            part(format!("{id} outputs"), &entry.outputs),
+        ]);
+    }
+    first_secret(env, parts)
 }
 
 /// Saves the manifest in a blocking task (D45 e), which owns the store guard: the sweep and

@@ -17,7 +17,7 @@ use FunctionOutcome::{Accepted, Failed, Interrupted};
 
 /// Everything a scoped `fmt` subscriber writes.
 #[derive(Clone, Default)]
-struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+pub(super) struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl std::io::Write for Captured {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -30,7 +30,7 @@ impl std::io::Write for Captured {
 }
 
 impl Captured {
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
     }
 
@@ -55,7 +55,7 @@ impl Captured {
 }
 
 /// Runs `build` under a scoped subscriber at `trace` writing to the returned capture.
-async fn traced<T>(build: impl Future<Output = T>) -> (T, Captured) {
+pub(super) async fn traced<T>(build: impl Future<Output = T>) -> (T, Captured) {
     // With a single registered dispatcher, tracing computes a callsite's interest from the
     // registering thread's default (often none, in another test) and caches it; a second,
     // never-default dispatcher kept alive makes it ask every live one (tests in one process).
