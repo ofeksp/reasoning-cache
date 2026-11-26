@@ -1,0 +1,164 @@
+# Slice 05: subagent context budget (tooling)
+
+**Branch:** `tooling/05-context-budget` **Depends on:** none (accepted proposal
+`docs/proposals/2026-11-26-subagent-context-budget.md`, `docs/PLAN.md` M5 row)
+**Classification:** tooling (one hook script with a CLI mode, one added hook entry in
+`.claude/settings.json`, rules docs); paper semantics or money: no; sandbox, generated code,
+network, secrets, money or `unsafe`: no. The hook reads agent transcripts, which may contain
+anything the agent saw, but prints only numbers; it adds a hook and weakens nothing.
+**Reviewers:** tests, codex, spec (the rules text against the proposal and the manager's
+decisions; no Rust, so no `reviewer-rust`)
+**Size:** about 150 lines of shell/Python (script ~110, settings ~10), plus a script test and docs.
+
+**One-way door:** no (rules and a non-blocking hook; all reversible)
+
+## Goal
+Keep every subagent (implementer, lead, reviewer) at about 300k context or below (the user's goal,
+2026-11-26): fix rounds go to a fresh implementer that starts from written notes, agents are told
+their own context size at ~250k and ~300k, and slices are sized for the budget at spec time.
+
+## Paper reference
+n/a (orchestration tooling).
+
+## Spike (done by the lead before this spec; evidence goes into the handoff)
+Question: can a hook running inside a subagent see that subagent's own usage?
+**Answer: yes.** Evidence, Claude Code 2.1.330 (the binary the desktop app runs here):
+- *cited*: the common hook-input builder (minified `Ym` in the bundled CLI) returns
+  `{session_id, transcript_path, cwd, ..., agent_id: ctx.agentId, agent_type}` and is spread into
+  the `PreToolUse`, `PostToolUse` and `PostToolUseFailure` inputs; `SubagentStop` adds
+  `agent_transcript_path`. `transcript_path` is the *main* session's transcript; `agent_id` is set
+  only inside a subagent.
+- *ran*: the subagent transcript is `<dirname(transcript_path)>/<session_id>/subagents/agent-<agent_id>.jsonl`
+  (this lead's own: `.../507c19d7-.../subagents/agent-a157ed24e37ac49e4.jsonl`), and its last
+  assistant record's `message.usage` gives the context as
+  `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` (87,522 at turn 21 of
+  this lead), the measure the proposal used.
+- Not yet observed: the hook firing live inside a subagent. Settings hooks are read from the main
+  checkout's `.claude/settings.json`, so that check comes after merge (Acceptance criterion H7).
+
+## Acceptance criteria
+State the intended **behaviour**, not a mechanism.
+
+### Rules (docs)
+- [ ] R1 `docs/ORCHESTRATION.md` has a "Context budget" rule: every subagent (implementer, lead,
+      reviewer) stays at about 300k context or below; warn at ~250k, hand off at ~300k; leads use
+      the same numbers; how an agent learns its size (the hook, H1–H6) and how a parent learns a
+      child's (the CLI, C1–C3). It says what "context" means (the sum above) and that the
+      manager is out of scope (it compacts; its ~40% rule stays).
+- [ ] R2 Slice cycle step 5 sends fix rounds to a **fresh** implementer, not a `SendMessage`
+      resume. The brief names: the spec, the PR number and head SHA, the triaged findings with
+      dispositions, the "Notes for the next implementer" (R4), a new token. Resuming the
+      previous implementer is allowed in exactly one case: it stopped before its own `gate test`
+      pass or its `ready` comment on that assignment. Reviewers' round 2 may still resume
+      (`Reviewers`), unless the reviewer is itself past ~250k. Step 3 and Lead mechanics say the
+      same where they mention resuming, so no rule elsewhere contradicts step 5.
+- [ ] R3 The fresh implementer gets a new worktree (`isolation: "worktree"`), as in step 3.
+      Reusing the round-1 worktree or sharing its `target/` is not done: the round-1 worktree
+      may be auto-removed or cleaned by `clean-targets`, and two worktrees sharing a target
+      dir is outside the gate's target-lock rules. The accepted cost (a cold first build) is
+      written down. (Manager's preference was reuse "if simple and safe"; this is the lead's
+      reason it is not.)
+- [ ] R4 `.claude/agents/implementer.md` requires, before every `ready` comment, a short
+      "Notes for the next implementer" section in the PR description: design choices and why,
+      traps met, where the main pieces live, what to check first if a finding lands. A fix-round
+      implementer updates it rather than appending a second one.
+- [ ] R5 Handing off at the threshold, per role, in `docs/ORCHESTRATION.md` (agent files point
+      there; no rule text copied):
+      - implementer: finish the current small step, update the notes, and either push (when the
+        tree passes `gate test`) or make a local commit on its worktree branch (passing the
+        pre-commit `gate fast`; never `--no-verify`, never a push of a failing tree), then end with
+        a handoff report: PR, pushed head or local commit SHA, what is left. Worktrees share one
+        object store, so a successor in a new worktree can check that commit out by SHA. No
+        `ready` comment for unfinished work.
+      - lead: write an interim handoff and ask the manager to be replaced (the existing Lead
+        mechanics rule, now with a trigger), after its running subagents finished.
+      - reviewer: post the report with what it has, say what it did not cover, and stop.
+      The lead then spawns a fresh implementer from the handoff report and the notes.
+- [ ] R6 Slice sizing (spec-time rule in step 1; `docs/slices/TEMPLATE.md` is out of this slice's
+      file scope, so step 1 says what the Size line must cover): a slice
+      whose first build would not fit in ~300k is split before review (the M5 a/b/c splits are the
+      model); the spec's Size line says why it fits.
+- [ ] R7 `docs/handoffs/TEMPLATE.md` has a field for peak context: each implementer assignment's
+      peak (round 1, each fixer) and the lead's own, with how to get them (C1–C3).
+- [ ] R8 The re-measurement rule: after two code slices under these rules, the manager re-measures
+      subagent peaks from transcripts and notes the result in `docs/orchestration-notes.md`
+      (written as a manager task; the measuring itself is not in this slice).
+- [ ] R9 `.claude/agents/lead.md` names, in its "easy to get wrong" list, fresh implementers for
+      fix rounds and the context budget, pointing at ORCHESTRATION.md.
+
+### Hook (`PostToolUse`, all tools; the script lives at `scripts/context-budget`)
+- [ ] H1 Inside a subagent, once its context reaches 250,000 tokens, the agent gets one line of
+      added context (not a block, not a denial) naming its current size and the warn action
+      ("finish the current step, write notes, prepare to hand off"; pointer to ORCHESTRATION.md,
+      Context budget). Once per agent.
+- [ ] H2 At 300,000 it gets the hand-off line ("hand off now", same pointer), and again at most once
+      per further 50,000 of growth (so 350k, 400k, ...), never on every tool call.
+- [ ] H3 Below 250k, in the main session (no `agent_id`), and on any problem (no or malformed
+      input, missing or unreadable transcript, no usage record, unwritable state) it prints
+      nothing and exits 0. It never makes a tool call fail or block.
+- [ ] H4 It prints only numbers, the agent id/type and the fixed message, never transcript text.
+- [ ] H5 Cost per call is bounded: it reads at most a fixed tail of the transcript (≤ 2 MiB, or a
+      bound the script states and tests) whatever the transcript size, and finishes well inside
+      its settings timeout (≤ 5 s) on a 50 MB transcript.
+- [ ] H6 Thresholds and step come from defaults (250000 / 300000 / 50000) overridable by
+      environment variables, malformed values falling back to the defaults; the settings entry
+      sets none.
+- [ ] H7 `.claude/settings.json` gains exactly one hook entry for it; every existing permission,
+      deny and hook is unchanged (`git diff` shows additions only). After merge the manager
+      confirms once that a subagent past 250k got the line, or runs C1 on one (handoff, Next).
+
+### CLI (same script)
+- [ ] C1 Given an agent id, it prints that agent's current and peak context (and turn count),
+      finding the transcript under `~/.claude/projects/<project>/*/subagents/`.
+- [ ] C2 Run from an agent's own worktree with no id, it finds the subagent transcript whose
+      recorded `cwd` is that worktree (the newest, if several) and prints the same, so a lead can
+      read its own peak for the handoff. No match or several equally new: a clear error, exit ≠ 0.
+- [ ] C3 Given a transcript path, it prints the same. Errors go to stderr with exit ≠ 0; no
+      transcript text is printed.
+
+## Bounds
+- Transcript size: bounded by the tail limit of H5 in hook mode, tested on a large fixture. The
+  CLI's peak needs the whole file and is a by-hand command, not on a hot path: unbounded by
+  design, run only by leads and the manager.
+- Hook run time: bounded by the settings `timeout` (≤ 5 s) and by H5.
+
+## Validation rules for model output
+n/a (it parses Claude Code's own hook input and transcripts, not model output). Malformed input is
+H3: silent, exit 0.
+
+## Tests to add first
+A script test `scripts/tests/context-budget.test.sh` (picked up by `gate test`'s script pool),
+with fixture transcripts and a temporary state dir, never the real `~/.claude`:
+- below 250k, main session (no `agent_id`), malformed JSON, missing transcript, a transcript with
+  no usage record: silent, exit 0 (H3);
+- crossing 250k: one warn line, then silent on the next call at 260k (H1);
+- 300k: hand-off line; 320k silent; 350k line again (H2);
+- output contains no transcript text (a fixture with a secret-looking string in a message) (H4);
+- a > 50 MB transcript whose last usage is in the tail: correct value inside the time bound (H5);
+- env overrides and a malformed override (H6);
+- C1–C3 on fixtures, including C2's no-match and the error paths;
+- `.claude/settings.json` is valid JSON and its pre-existing entries are unchanged (H7; a check
+  against the `main` version of the file, or a fixed list).
+Mutation-confirmed: the PR shows each threshold test failing against a hand-made mutant (wrong
+threshold, missing once-only state, reading the head instead of the tail).
+
+## Platform-specific tests
+None beyond the script running under the `gate test` script pool on macOS; it must use only tools
+the scripts already use (bash, python3 or POSIX tools; no new dependency) so CI's Linux runner
+runs it too.
+
+## Out of scope
+- The manager's own context (it compacts; the ~40% rule stays as is).
+- `scripts/manager-status` or `watch-leads` reporting live agents' context (a possible
+  follow-up; the CLI makes it a small change later).
+- Changing compaction settings, model choice or tool-output volume.
+- The re-measurement itself (R8 only writes the rule).
+- Any Rust crate, `arc-serve`, `arc-cli` (parallel leads M5/08 and 08a).
+
+## Alternatives considered
+n/a (not a one-way door). Fallbacks the manager allowed if the spike had failed (a turn-count
+proxy; `manager-status` reading transcripts) are not needed: the hook can see the agent's own
+transcript.
+
+## Spec review
+<to fill: path, SHA, reviewer-spec outcome, what changed>
