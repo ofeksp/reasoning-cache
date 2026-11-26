@@ -5,7 +5,8 @@
 # fail-pr (only `gh pr view` exits 1), prs.json (`gh pr list` array; missing = []),
 # move-head-on-comments (holds a SHA: after serving the comments, pr.json's head becomes it, to
 # simulate a push between two calls), delay-repo (seconds `gh repo view` sleeps),
-# calls (each call's arguments are appended here).
+# fail-comment (only `gh pr comment` exits 1), calls (each call's arguments are appended here);
+# `gh pr comment` appends its body (--body-file or --body) to posted.
 set -euo pipefail
 d="${STUB_DIR:?}"
 printf '%s\n' "$*" >>"$d/calls"
@@ -24,9 +25,16 @@ case "${args[0]} ${args[1]:-}" in
     f="$d/prs.json"; [[ -e "$f" ]] || { echo '[]' >"$d/prs.json"; }
     jq -r "$jqf" "$f" ;;
   "pr comment")
-    f=""; for ((i = 0; i < ${#args[@]}; i++)); do [[ "${args[$i]}" == --body-file ]] && f="${args[$((i + 1))]}"; done
-    [[ -n "$f" ]] || { echo "stub-gh: pr comment needs --body-file" >&2; exit 1; }
-    cat "$f" >>"$d/posted"; echo "https://example.invalid/comment" ;;
+    [[ -e "$d/fail-comment" ]] && { echo "stub-gh: pr comment failing" >&2; exit 1; }
+    f="" b="" hasb=""
+    for ((i = 0; i < ${#args[@]}; i++)); do
+      [[ "${args[$i]}" == --body-file ]] && f="${args[$((i + 1))]}"
+      [[ "${args[$i]}" == --body ]] && { b="${args[$((i + 1))]}"; hasb=1; }
+    done
+    if [[ -n "$f" ]]; then cat "$f" >>"$d/posted"
+    elif [[ -n "$hasb" ]]; then printf '%s\n' "$b" >>"$d/posted"
+    else echo "stub-gh: pr comment needs --body-file or --body" >&2; exit 1; fi
+    echo "https://example.invalid/comment" ;;
   "api "*)
     path="${args[1]}"
     case "$path" in

@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Post the implementer's ready marker on PR <n>, only after checking what the marker claims
+# (docs/ORCHESTRATION.md, Slice cycle step 3; `.claude/agents/implementer.md`, "Your last action").
+# The lead waits for the marker with `scripts/wait-pr <n> --ready <token>` and starts the reviewers
+# on that SHA.
+#
+# Usage: scripts/mark-ready <n> <token>     run in the implementer's worktree, after pushing
+#   <token>  the assignment token from the latest brief or resume message: r1, r2, ...
+#
+# Refuses (posts nothing) unless all of these hold, checked in this order:
+#   - <n> is a number and <token> matches ^r[0-9]+$;
+#   - the working tree is clean (no modified, staged or untracked non-ignored file), so HEAD's
+#     tree is the working tree;
+#   - a pass stamp of `scripts/gate test` matches the working tree and that tree is HEAD's
+#     (gate_stamp_matches in scripts/lib/gate-lib.sh, the rule the pre-push hook uses);
+#   - PR <n> is open;
+#   - PR <n>'s head (`gh pr view <n> --json headRefOid`) is `git rev-parse HEAD`.
+# Then it posts exactly `ready <full-sha> <token>` as a PR comment (the body scripts/wait-pr
+# --ready matches) and prints the SHA. It never runs the gate and never pushes.
+#
+# Exit codes: 0 posted (stdout: the SHA), 2 working tree not clean, 3 no passing `gate test`
+# stamp for this tree (run scripts/gate test), 4 PR head is not HEAD (push first, or HEAD is
+# stale), 5 PR is not open, 6 gh failed (reading the PR or posting the comment), 64 usage.
+# A marker is a coordination signal, not evidence: only scripts/merge-pr's gate run counts.
+set -euo pipefail
+
+usage() { sed -n '7,8p' "$0" >&2; exit 64; }
+(($# == 2)) || usage
+n="$1" token="$2"
+[[ "$n" =~ ^[0-9]+$ ]] || { echo "mark-ready: PR number must be numeric: $n" >&2; usage; }
+[[ "$token" =~ ^r[0-9]+$ ]] || { echo "mark-ready: token must look like r1, r2, ...: '$token'" >&2; usage; }
+
+cd "$(git rev-parse --show-toplevel)"
+# shellcheck source=lib/gate-lib.sh
+. scripts/lib/gate-lib.sh
+
+dirty="$(git status --porcelain --untracked-files=all)"
+if [[ -n "$dirty" ]]; then
+  {
+    echo "mark-ready: the working tree is not clean; commit (and push) or remove these first:"
+    printf '%s\n' "$dirty" | head -n 20 | sed 's/^/  /'
+  } >&2
+  exit 2
+fi
+
+head="$(git rev-parse HEAD)"
+if ! gate_stamp_matches "$(git rev-parse 'HEAD^{tree}')"; then
+  echo "mark-ready: no passing 'scripts/gate test' stamp for this tree ($(gate_stamp_file)); run scripts/gate test first" >&2
+  exit 3
+fi
+
+pr="$(gh pr view "$n" --json state,headRefOid --jq '.state + " " + .headRefOid')" ||
+  { echo "mark-ready: gh could not read PR #$n" >&2; exit 6; }
+pr_state="${pr%% *}" pr_head="${pr#* }"
+[[ "$pr_state" == OPEN ]] || { echo "mark-ready: PR #$n is $pr_state, not open: nothing posted" >&2; exit 5; }
+if [[ "$pr_head" != "$head" ]]; then
+  echo "mark-ready: PR #$n head is $pr_head, not HEAD $head: push HEAD first (nothing posted)" >&2
+  exit 4
+fi
+
+gh pr comment "$n" --body "ready $head $token" >/dev/null ||
+  { echo "mark-ready: gh could not post the marker on PR #$n" >&2; exit 6; }
+echo "mark-ready: posted 'ready $head $token' on PR #$n" >&2
+echo "$head"
