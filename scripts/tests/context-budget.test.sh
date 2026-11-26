@@ -507,10 +507,13 @@ except subprocess.TimeoutExpired: sys.exit(124)
   ok "C2 a 64 GiB sparse meta of another agent is not read whole; the lookup still works" || bad "C2 huge meta: rc $(cat "$tmp/rc") $(cat "$tmp/cout" "$tmp/cerr")"
 rm -f "$proj/sess7/subagents/agent-hugemeta.meta.json" "$proj/sess7/subagents/agent-hugemeta.jsonl"
 # reviewer-tests r2: the CLI's own meta cap is 16 MiB, not --recent's 64 KiB: a lead whose meta is
-# padded past 64 KiB is still the worktree's agent.
+# padded past 64 KiB is still the worktree's agent. (M5/09b r3, Codex r3 #4: for this case the
+# lead's first cwd is elsewhere, so only its padded meta's worktreePath can make it the agent.)
+mv "$c3l" "$tmp/c3l.keep"; fx "$c3l" "$tmp/elsewhere" 210000; touch -t 202601040000 "$c3l"
 perl -e 'printf "{\"agentType\":\"lead\",\"worktreePath\":\"%s\",\"pad\":\"%s\"}", $ARGV[0], "x" x 70000' "$w3r" >"${c3l%.jsonl}.meta.json"
 (cd "$w3" && set +e && "$script" >"$tmp/cout" 2>"$tmp/cerr"; echo $? >"$tmp/rc")
 [[ "$(cat "$tmp/rc")" == 0 ]] && grep -q 'agent=c3lead' "$tmp/cout" && ok "reviewer: a lead meta over 64 KiB still owns its worktree (CLI)" || bad "reviewer: padded lead meta: rc $(cat "$tmp/rc") $(cat "$tmp/cout" "$tmp/cerr")"
+mv "$tmp/c3l.keep" "$c3l"
 printf '{"agentType":"lead","worktreePath":"%s"}' "$w3r" >"${c3l%.jsonl}.meta.json"
 # reviewer-tests r2: a meta over 16 MiB makes its transcript no candidate, even when its first cwd
 # is this worktree and it is the newest.

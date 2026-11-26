@@ -21,7 +21,7 @@
 # measured as scripts/context-budget measures them (its `--recent` mode). Bytes read per
 # transcript: its last 2 MiB (context-budget's hook-mode bound) plus the one byte before them;
 # for a transcript over 2 MiB whose meta names no worktree, also its first 256 KiB (to find its
-# first cwd); and its meta file, up to 64 KiB (a larger one counts as absent). A meta worktree
+# first cwd); and its meta file, up to 64 KiB plus one byte (a larger one counts as absent). A meta worktree
 # or cwd over 4096 characters names no checkout and is not resolved. "This repository": the Claude
 # Code project dirs ${CLAUDE_CONFIG_DIR:-~/.claude}/projects/<path> for the path of each checkout
 # of it (`git worktree list`: the main checkout and every linked worktree; every non-alphanumeric

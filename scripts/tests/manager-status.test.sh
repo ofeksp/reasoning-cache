@@ -281,11 +281,16 @@ bh="$(transcript "$repo/main" S1 bhd222 "" -)"; cwd_line "$repo/main" >"$bh"; fi
 ma="$(transcript "$repo/main" S1 mal333 lead)"; usage_line 82000 >"$ma"; printf '{"type":"assistant","message":{"content":"x"\n' >>"$ma"; ago "$ma" 5
 # M5/09b r3 (Codex r2 #2): no meta and a first cwd of 500,000 components under a missing dir
 # (about 1 MB, the transcript read whole): refused before it is resolved, so it neither stalls
-# the report (20 s alarm, exit 142) nor is listed, and the others still are. MAX=100: every
-# transcript above is read.
+# the report nor is listed, and the others still are. MAX=100: every transcript above is read.
+# The 20 s limit KILLs the report's whole process group (exit 142), context-budget included
+# (Codex r3 #3: an alarm on the shell alone would leave a stalled lookup running).
 lc="$(transcript "$repo/main" S1 lcw444 "" -)"
 { jq -cn '{type: "user", cwd: ("/nonexistent-r3" + ("/a" * 500000)), message: {content: "x"}}'; usage_line 83000; } >"$lc"; ago "$lc" 5
-set +e; out="$(cd "$repo/main" && MANAGER_STATUS_SUBAGENT_MAX=100 perl -e 'alarm shift; exec @ARGV' 20 "$script" 2>&1)"; got=$?; set -e
+set +e; out="$(cd "$repo/main" && MANAGER_STATUS_SUBAGENT_MAX=100 perl -e '
+  my $t = shift; my $p = fork; defined $p or exit 70;
+  if (!$p) { setpgrp(0, 0); exec @ARGV or exit 127 }
+  $SIG{ALRM} = sub { kill "KILL", -$p; waitpid($p, 0); exit 142 }; alarm $t;
+  waitpid($p, 0); exit($? & 127 ? 128 + ($? & 127) : $? >> 8)' 20 "$script" 2>&1)"; got=$?; set -e
 [[ "$got" == 0 ]] && echo "ok   B5: a cwd with 500,000 components does not stall the report" || { echo "FAIL B5: long cwd: exit $got"; fail=1; }
 hasnt "B5: a transcript whose cwd is longer than the path limit is not listed" "lcw444"
 has "B5: with a too-long cwd present, the other transcripts are still listed" "agent=aaa111 type=implementer"
@@ -296,5 +301,5 @@ hasnt "reviewer: a complete malformed assistant line after a valid record: skipp
 # (tested just above) and the meta cap.
 runin "$repo/main" --help
 has "B5: help: the conditional head read" "first 256 KiB"
-has "B5: help: the meta read bound" "64 KiB"
+has "B5: help: the meta read bound" "64 KiB plus one byte"
 exit "$fail"

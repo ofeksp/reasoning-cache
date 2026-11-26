@@ -377,14 +377,21 @@ if awk -v b="$barrier" '{ print } $0 == "setpgid($pid, $pid);" { print b; n++ } 
   rm -f "$MARKS/rig.barrier" "$MARKS/rig.release" "$MARKS/rig-child.pid"
   perl "$t/rig-barrier" 0 1 bash -c 'echo $$ >"$MARKS/rig-child.tmp" && mv "$MARKS/rig-child.tmp" "$MARKS/rig-child.pid" && exec sleep 30' >"$t/rig.out" 2>&1 &
   rig=$!; pids+=("$rig")
-  waitfile "$MARKS/rig.barrier" && waitfile "$MARKS/rig-child.pid" || bad "B7: barrier copy never reached its window" "$t/rig.out"
-  rigchild="$(cat "$MARKS/rig-child.pid" 2>/dev/null || echo 0)"; pids+=("$rigchild")
-  kill -TERM "$rig" || true; sleep 0.3; touch "$MARKS/rig.release"
-  set +e; wait "$rig"; rc=$?; set -e
-  sleep 0.2
-  [[ $rc == 143 && "$rigchild" != 0 ]] && ! running "$rigchild" && grep -q "got SIGTERM" "$t/rig.out" &&
-    ok "B7: a TERM between the child's setpgid and the handlers still stops the child's group" ||
-    bad "B7: early TERM (exit $rc, child $rigchild running: $(running "$rigchild" && echo yes || echo no))" "$t/rig.out"
+  rigchild=""
+  if waitfile "$MARKS/rig.barrier" && waitfile "$MARKS/rig-child.pid"; then rigchild="$(cat "$MARKS/rig-child.pid")"; fi
+  # Only a positive pid goes to the cleanup's kill -9 (0 would signal this test's own group).
+  if [[ "$rigchild" =~ ^[1-9][0-9]*$ ]]; then
+    pids+=("$rigchild")
+    kill -TERM "$rig" || true; sleep 0.3; touch "$MARKS/rig.release"
+    set +e; wait "$rig"; rc=$?; set -e
+    sleep 0.2
+    [[ $rc == 143 ]] && ! running "$rigchild" && grep -q "got SIGTERM" "$t/rig.out" &&
+      ok "B7: a TERM between the child's setpgid and the handlers still stops the child's group" ||
+      bad "B7: early TERM (exit $rc, child $rigchild running: $(running "$rigchild" && echo yes || echo no))" "$t/rig.out"
+  else
+    touch "$MARKS/rig.release"
+    bad "B7: barrier copy never reached its window (child pid '$rigchild')" "$t/rig.out"
+  fi
 else
   bad "B7: run-in-group has no single 'setpgid(\$pid, \$pid);' line for the barrier copy"
 fi
