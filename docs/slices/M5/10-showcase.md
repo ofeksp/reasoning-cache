@@ -68,12 +68,17 @@ IS1–IS4 (10b's trace). The paper describes no inspection tool or demo; all of 
   the component files. It does not require the caller's embedder identity: it prints the one
   recorded. The key is `StoreKey::user()`, which creates the user's key if none exists (as every
   store user does, D45 c); a store then fails the MAC. `ARC_*`/`ANTHROPIC_*` environment checks
-  apply as for `arc build` (`Env::check`). **Mechanism needs the manager's OK** (`store.rs` is 09a's file): the preferred form
-  is a read-only `CacheStore` method that shares `load`'s checks up to (not including) the
-  component reads and compile, returning a read-only view; the fallback, if the manager refuses
-  a store change, is `CacheStore::load` with the CLI's embedder setup (`--embedder`,
-  `--replay` as in `arc build`), which compiles every component and needs the matching
-  embedder.
+  apply as for `arc build` (`Env::check`).
+  **Mechanism (manager, 2026-11-26: approved):** a read-only `CacheStore` method in
+  `store.rs`, additive, that shares `load`'s checks up to (not including) the component reads
+  and compile and returns a read-only view. **Skipped, and why that is safe for printing:**
+  reading the component files, their size cap and SHA-256 digest check, compiling them, the
+  embedder-identity match and re-embedding. Those checks protect *running* a component and
+  *matching* against the keys; `show` does neither. Everything it prints comes from the
+  manifest body, whose integrity the MAC already proves (D45 c) and whose contents pass the same
+  schema, provenance, source and entry checks as at load. A component missing or tampered with
+  on disk is therefore not reported by `show` (it labels the digest as the recorded one, A1);
+  `load` still refuses it before any serve.
 - [ ] **A3** Every string that came from the store (descriptions, sources, keys, parameter
   texts, `valid_range`, format examples, tested values, model ids, the profile) is printed with
   D46 g's character rule (`arc_llm::escape`, as `display_safe` applies it): control and format
@@ -132,12 +137,9 @@ None (directory and mode checks are `load`'s, already tested on both platforms).
 
 ### Out of scope (10a)
 - Per-function tests: the manifest (v3) does not store Phase 5's `test_inputs` or J's cases,
-  only each entry's tested tuples. Showing per-function tests needs a manifest change
-  (a one-way door, `store.rs`), escalated to the manager as an open question with options:
-  (1) entry-level tests only for the showcase; (2) a manifest v4 slice that stores each
-  accepted function's test inputs and outputs (rebuild every cache); (3) `arc build` prints the
-  accepted test cases to stdout at build time (no format change; visible only in the build's
-  output, which 10b's demo script captures into the report).
+  only each entry's tested tuples. Manager's decision (2026-11-26, option 3 of three; manifest
+  v4 stays out): 10a shows the entry-level tested tuples only and `arc show --help` says so;
+  `arc build` emitting each accepted function's test cases is 10b (B5).
 - Running anything (that is `arc serve`, 08g/10b).
 
 ## 10b: `arc serve --trace`, seed, demo script, report
@@ -159,6 +161,10 @@ base). Intended scope, to be refined then:
   committed variants: the same question, new numbers, reworded, both, a near miss and an
   unrelated question, with `--trace info`. It writes a transcript of every command and its
   output.
+- **B5** `arc build` emits each accepted function's test cases (inputs and the outputs J
+  accepted), escaped (manager, 2026-11-26, option 3). D66 keeps model content out of tracing
+  fields, so 10b's spec decides the channel: labelled stdout lines behind a flag or level, or a
+  D66 amendment escalated with options; the demo script captures them into the report.
 - **B4** A report generator (in the script) that turns that transcript into one self-contained
   HTML page (code blocks, every model-written string HTML-escaped as well as A3-escaped). The
   manager publishes it.
