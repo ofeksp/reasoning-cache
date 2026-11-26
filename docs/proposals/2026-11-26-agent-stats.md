@@ -1,6 +1,6 @@
 # Proposal: `scripts/agent-stats`, measuring the orchestration
 
-**Status:** proposed
+**Status:** accepted 2026-11-26 as slice tooling/07 (`docs/PLAN.md` M5 row), queued until tooling/05 merges (shared rules files)
 **Date:** 2026-11-26 **From:** discussion session "orchestration review since the /manager update"
 **Area:** new `scripts/agent-stats` (+ its test), `docs/ORCHESTRATION.md` (Manager, milestone end),
 maybe `scripts/manager-status`
