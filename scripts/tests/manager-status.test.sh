@@ -112,7 +112,9 @@ g() { git -c user.name=t -c user.email=t@t.invalid -c init.defaultBranch=main "$
 repo="$(cd "$(mktemp -d)" && pwd -P)"
 g init -q "$repo/main"; g -C "$repo/main" commit -q --allow-empty -m base
 g -C "$repo/main" worktree add -q -b side "$repo/wt"
-enc() { printf '%s' "$1" | sed 's/[^A-Za-z0-9]/-/g'; }
+g -C "$repo/main" worktree add -q -b uni "$repo/café"
+# One '-' per character (UTF-16 code unit), as Claude Code names project dirs.
+enc() { printf '%s' "$1" | python3 -c 'import re, sys; print(re.sub(r"[^A-Za-z0-9]", "-", sys.stdin.read()), end="")'; }
 export CLAUDE_CONFIG_DIR="$repo/claude"
 P="$CLAUDE_CONFIG_DIR/projects"
 # usage_line <tokens>: an assistant record with a usage of <tokens> (input + cache read + creation).
@@ -147,14 +149,24 @@ mf="$(transcript "$(enc "$repo/main")" S1 fff666)"; printf '{"type":"assistant",
 early="$(transcript "$(enc "$repo/main")" S1 ggg777 lead)"; { usage_line 88000; filler 2200; } >"$early"
 big="$(transcript "$(enc "$repo/main")" S1 hhh888 lead)"; { usage_line 400000; filler 2200; usage_line 260000; } >"$big"
 for f in "$a1" "$a2" "$st" "$ot" "$ur" "$mf" "$early" "$big"; do [[ "$f" == "$st" ]] || ago "$f" 5; done; old "$st"
+# Codex r1 (09b): a non-ASCII checkout name, a FIFO named like a transcript, an oversized meta.
+uc="$(transcript "$(enc "$repo/café")" S4 iii999 lead)"; usage_line 42000 >"$uc"
+fifo="$P/$(enc "$repo/main")/S1/subagents/agent-jjj000.jsonl"; mkfifo "$fifo"
+om="$(transcript "$(enc "$repo/main")" S1 kkk111)"; usage_line 43000 >"$om"
+perl -e 'print "{\"agentType\":\"lead\",\"pad\":\"" . ("x" x 70000) . "\"}"' >"${om%.jsonl}.meta.json"
+for f in "$uc" "$om"; do ago "$f" 5; done
 ago "$a1" 1
 runin "$repo/wt"
+has "B5: a non-ASCII checkout's transcript (one '-' per character)" "agent=iii999 type=lead current=42000"
+hasnt "B5: a FIFO named like a transcript is skipped, never blocks" "jjj000"
+has "B5: an oversized meta file is not read (type ?)" "agent=kkk111 type=? current=43000"
 [[ "$got" == 0 ]] && echo "ok   B5: exit 0 with unreadable and malformed transcripts" || { echo "FAIL B5: exit $got"; fail=1; }
 has "B5: an active transcript of the main checkout: id, type, current, peak" "agent=aaa111 type=implementer current=250000 peak=310000"
 has "B5: an active transcript of a linked worktree" "agent=bbb222 type=reviewer-tests current=50000 peak=50000"
 hasnt "B5: a stale transcript (2 h) is not listed" "ccc333"
 hasnt "B5: another repository's transcript is not listed" "ddd444"
-hasnt "B5: an unreadable transcript is skipped" "eee555"
+if cat "$ur" >/dev/null 2>&1; then echo "ok   B5: unreadable case skipped (mode 000 is readable here, e.g. as root)"
+else hasnt "B5: an unreadable transcript is skipped" "eee555"; fi
 hasnt "B5: a malformed transcript is skipped" "fff666"
 hasnt "B5: a usage record only before the last 2 MiB is not read (bounded tail read)" "ggg777"
 has "B5: a transcript over 2 MiB: current from its tail, no peak (not read within the bound)" "agent=hhh888 type=lead current=260000 age="
@@ -167,9 +179,12 @@ hasnt "B5: never transcript text" "SECRET-TRANSCRIPT-TEXT"
 MANAGER_STATUS_SUBAGENT_MIN=3 runin "$repo/main"
 has "B5: window 3 min keeps the 1-minute-old one" "agent=aaa111"
 hasnt "B5: window 3 min drops a 5-minute-old one" "agent=bbb222"
-MANAGER_STATUS_SUBAGENT_MAX=1 runin "$repo/main"
+: >"$repo/trace"
+ARC_CTX_RECENT_TRACE="$repo/trace" MANAGER_STATUS_SUBAGENT_MAX=1 runin "$repo/main"
 [[ "$(sub | grep -c 'agent=')" == 1 ]] && has "B5: at most MAX transcripts read, newest first" "agent=aaa111" &&
   has "B5: the rest are counted, not read" "more active transcript(s) not read" || { echo "FAIL B5: max 1:"; sub; fail=1; }
+[[ "$(cat "$repo/trace")" == "agent-aaa111.jsonl" ]] && echo "ok   B5: with MAX=1 only the newest transcript is opened" ||
+  { echo "FAIL B5: transcripts read with MAX=1: $(tr '\n' ' ' <"$repo/trace")"; fail=1; }
 # A bad bound value falls back to the default.
 MANAGER_STATUS_SUBAGENT_MAX=x runin "$repo/main"
 has "B5: a malformed bound falls back to its default" "agent=bbb222"

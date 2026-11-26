@@ -130,16 +130,13 @@ sub_min="${MANAGER_STATUS_SUBAGENT_MIN:-30}" sub_max="${MANAGER_STATUS_SUBAGENT_
 [[ "$sub_max" =~ ^[0-9]{1,4}$ ]] && ((10#$sub_max >= 1)) || sub_max=20
 sub_min=$((10#$sub_min)) sub_max=$((10#$sub_max))
 echo "-- subagents (transcripts written in the last $sub_min min; at most $sub_max read, newest first)"
-projects="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects"
-sub_dirs=()
+checkouts=()
 while IFS= read -r p; do
-  [[ -n "$p" ]] || continue
-  d="$projects/$(printf '%s' "$p" | LC_ALL=C sed 's/[^A-Za-z0-9]/-/g')"
-  [[ -d "$d" ]] && sub_dirs+=("$d")
+  [[ -n "$p" ]] && checkouts+=("$p")
 done < <(git -C "$root" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' || true)
 sub_out=""
-if ((${#sub_dirs[@]})); then
-  sub_out="$("$here/context-budget" --recent "$sub_min" "$sub_max" "${sub_dirs[@]}" 2>/dev/null || true)"
+if ((${#checkouts[@]})); then
+  sub_out="$("$here/context-budget" --recent "$sub_min" "$sub_max" "${checkouts[@]}" 2>/dev/null || true)"
 fi
 any=""
 while IFS= read -r l; do

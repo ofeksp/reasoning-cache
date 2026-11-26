@@ -243,21 +243,26 @@ gate "$r" "$t/covers.out" GATE_SCRIPT_JOBS=4
 # The real git-env-isolation in the pool: its control cases are caught, and a leaky test is too.
 r="$(mkrepo a14)"
 cp "$here/git-env-isolation.test.sh" "$r/scripts/tests/"
-printf '#!/usr/bin/env bash\nexit 0\n' >"$r/scripts/test-gate-linux"; chmod +x "$r/scripts/test-gate-linux"
-fake "$r" clean.test.sh 'exit 0'
+printf '#!/usr/bin/env bash\n. "$(dirname "$0")/lib/env-reset.sh" && gate_env_reset || exit 1\nexit 0\n' >"$r/scripts/test-gate-linux"
+chmod +x "$r/scripts/test-gate-linux"
+# The env reset first: git-env-isolation requires it of every case (M5/09b B1).
+reset_hdr='set -euo pipefail
+. "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset || exit 1'
+fake "$r" clean.test.sh 'exit 0' "$reset_hdr"
 commit "$r"
 gate "$r" "$t/a14.out" GATE_SCRIPT_JOBS=4
 [[ $rc == 0 ]] && grep -q "ok   control: leak-hook.test.sh is caught" "$r/target/gate-script-tests/"*controls*.out &&
   grep -q "ok   control: leak-worktree.test.sh is caught" "$r/target/gate-script-tests/"*controls*.out &&
   ok "A14: git-env-isolation's two control cases are caught when run through the pool" ||
   bad "A14: controls (exit $rc)" "$t/a14.out" "$r/target/gate-script-tests/"*controls*.out
-# M5/09b B1: each script test runs once, inside its isolation case (under the sentinel GIT_DIR),
-# and that job's output holds the test's own output.
-[[ "$(grep -c "^start clean.test.sh" "$MARKS/order")" == 1 ]] && grep -q "^GIT_DIR=/.*/sentinel/\.git$" "$MARKS/clean.test.sh.env" &&
+# M5/09b B1: each script test runs once, inside its isolation case (under the hostile
+# environment), and that job's output holds the test's own output.
+[[ "$(grep -c "^start clean.test.sh" "$MARKS/order")" == 1 ]] &&
+  grep -q "^--- output of clean.test.sh (run with the hostile environment)" "$r/target/gate-script-tests/"*tests_clean.test.sh.out &&
   grep -q "^ok   clean.test.sh passes" "$r/target/gate-script-tests/"*tests_clean.test.sh.out &&
   ok "B1: a new script test runs once, in its isolation case under the hostile environment" ||
   bad "B1: clean.test.sh runs $(grep -c "^start clean.test.sh" "$MARKS/order") times" "$MARKS/clean.test.sh.env" "$t/a14.out"
-fake "$r" noisy.test.sh 'echo "noisy-own-output"; echo "FAIL noisy-check"; exit 1'
+fake "$r" noisy.test.sh 'echo "noisy-own-output"; echo "FAIL noisy-check"; exit 1' "$reset_hdr"
 commit "$r"
 gate "$r" "$t/a14n.out" GATE_SCRIPT_JOBS=4
 [[ $rc != 0 ]] && strip "$t/a14n.out" | grep -q "FAILED: .*git-env-isolation.test.sh --case .*noisy.test.sh" &&
@@ -265,6 +270,16 @@ gate "$r" "$t/a14n.out" GATE_SCRIPT_JOBS=4
   ok "B1: a failing test fails its isolation job, and the job's output holds the test's whole output" ||
   bad "B1: noisy (exit $rc)" "$t/a14n.out" "$r/target/gate-script-tests/"*tests_noisy.test.sh.out
 rm "$r/scripts/tests/noisy.test.sh"; commit "$r"
+# Codex r1 (09b): a test that would pass only with the hostile GIT_DIR set cannot hide behind the
+# single hostile run: it does not reset first, so its case fails, naming why.
+fake "$r" needsgitdir.test.sh '[[ -n "${GIT_DIR:-}" ]]'
+commit "$r"
+gate "$r" "$t/a14g.out" GATE_SCRIPT_JOBS=4
+[[ $rc != 0 ]] && strip "$t/a14g.out" | grep -q "FAILED: .*git-env-isolation.test.sh --case .*needsgitdir.test.sh" &&
+  grep -q "needsgitdir.test.sh does not reset the environment first" "$r/target/gate-script-tests/"*tests_needsgitdir.test.sh.out &&
+  ok "B1: a test without the env reset first fails its isolation case, named (it could depend on the hostile variables)" ||
+  bad "B1: needsgitdir (exit $rc)" "$t/a14g.out" "$r/target/gate-script-tests/"*tests_needsgitdir.test.sh.out
+rm "$r/scripts/tests/needsgitdir.test.sh"; commit "$r"
 fake "$r" sneaky.test.sh '[[ -n "${GIT_DIR:-}" ]] && printf x >>"$GIT_DIR/config"; exit 0'
 commit "$r"
 gate "$r" "$t/a14b.out" GATE_SCRIPT_JOBS=4

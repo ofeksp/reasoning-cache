@@ -22,13 +22,26 @@
 # `gate-jobs: covers` (M5/09b B1): in the gate, a test's case here is its only run. The pool does
 # not run a test checked here a second time without the hostile environment, so every script test
 # still runs under it, at half the phase's former work. A test the gate's pool finds that is not
-# listed here (.claude/hooks/*.test.sh) runs on its own as before.
+# listed here (.claude/hooks/*.test.sh) runs on its own as before. So that this one hostile run
+# stands for a normal run too, each case first checks that the test's first command (after its
+# `set -...` line and comments) is the env reset, `. "$(dirname "$0")/<..>/lib/env-reset.sh" &&
+# gate_env_reset || exit 1`: it clears every variable the hostile environment sets (the controls
+# below check that), so the test then runs in the environment a normal run gives it. A test
+# without it fails its case.
 # gate-jobs: split
 # gate-jobs: covers
 # gate-weight: 5
 set -euo pipefail
 unset $(git rev-parse --local-env-vars)
 here="$(cd "$(dirname "$0")" && pwd)"
+reset_line='. "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset || exit 1'
+# resets_first <file>: its first line that is not the shebang, a comment, blank or `set -...` is
+# the env reset (from scripts/tests/ or scripts/).
+resets_first() {
+  local first
+  first="$(grep -vE '^[[:space:]]*(#|$)|^set -[a-z]+( pipefail)?[[:space:]]*$' "$1" | head -n 1)"
+  [[ "$first" == "$reset_line" || "$first" == '. "$(dirname "$0")/lib/env-reset.sh" && gate_env_reset || exit 1' ]]
+}
 # The tests this checks: every other scripts/tests/*.test.sh, and scripts/test-gate-linux.
 cases() {
   local f
@@ -153,7 +166,13 @@ fi
 [[ "$mode" == --controls ]] && exit "$fail"
 if [[ "$mode" == --case ]]; then list="$2"; else list="$(cases)"; fi
 while IFS= read -r f; do
-  rc=0; check "$f" >"$t/why" 2>&1 || rc=$?
+  rc=0
+  if ! resets_first "$f"; then
+    rc=1
+    echo "$(basename "$f") does not reset the environment first: its first command after \`set -...\` must be: $reset_line" >"$t/why"
+  else
+    check "$f" >"$t/why" 2>&1 || rc=$?
+  fi
   if [[ "$mode" == --case ]]; then
     # The gate's only run of this test (gate-jobs: covers): its job output holds the test's own.
     echo "--- output of $(basename "$f") (run with the hostile environment):"

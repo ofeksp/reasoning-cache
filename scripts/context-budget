@@ -25,7 +25,7 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 read -r -d '' PY <<'PY'
-import fcntl, glob, json, os, re, sys, time
+import fcntl, glob, heapq, json, os, re, stat, sys, time
 
 TAIL = 2 * 1024 * 1024  # hook mode reads at most this many bytes from the end of the transcript
 INPUT_CAP = 64 * 1024 * 1024  # hook input kept in memory; a larger input is drained, then silent
@@ -54,10 +54,13 @@ cache_creation_input_tokens of the turn's usage.
                        transcript (mtime) if several. No match, or two newest with the same mtime
                        to the second, is an error (pass the agent id then).
 
-  --recent <minutes> <max> <project-dir>...
+  --recent <minutes> <max> <checkout-path>...
                        (scripts/manager-status, M5/09b B5) one line per subagent transcript
-                       <project-dir>/<session>/subagents/agent-<id>.jsonl written in the last
-                       <minutes>, newest first, at most <max> of them read:
+                       $CLAUDE_CONFIG_DIR/projects/<key>/<session>/subagents/agent-<id>.jsonl
+                       (<key>: the checkout path with each character other than an ASCII letter
+                       or digit replaced by '-', as Claude Code names its project dirs; regular
+                       files only) written in the last <minutes>, newest first, at most <max> of
+                       them read (ARC_CTX_RECENT_TRACE=<file>, a test knob, logs each one read):
                          agent=<id> type=<type> current=<tokens> [peak=<tokens>] age=<minutes>m
                        each read as hook mode reads it (at most the last 2 MiB); peak only when
                        the whole transcript was within those 2 MiB. Then "more=<n>" when <n>
@@ -104,13 +107,26 @@ def level_env(name):
 
 
 # ---------------------------------------------------------------- hook mode
-def read_tail(path):
+def open_regular(path):
+    """The file opened for reading, without blocking (a FIFO with no writer would block a plain
+    open); OSError unless it is a regular file."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular file: %s" % path)
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def read_tail(path, regular_only=False):
     """(lines, whole): the complete lines of the transcript's last TAIL bytes, and whether that
-    was the whole file.
+    was the whole file. regular_only: refuse anything but a regular file, never blocking.
 
     Reads TAIL bytes plus the one byte before them: when that byte is not a newline the tail's
     first line was cut, and it is dropped, not parsed."""
-    with open(path, "rb") as f:
+    with (open_regular(path) if regular_only else open(path, "rb")) as f:
         f.seek(0, os.SEEK_END)
         size = f.tell()
         start = max(0, size - TAIL)
@@ -240,12 +256,18 @@ def projects():
     return os.path.join(base, "projects")
 
 
+META_CAP = 64 * 1024  # bytes of agent-<id>.meta.json read; a larger one counts as no metadata
+
+
 def meta_of(path):
     try:
-        with open(path[: -len(".jsonl")] + ".meta.json") as f:
-            m = json.load(f)
+        with open_regular(path[: -len(".jsonl")] + ".meta.json") as f:
+            raw = f.read(META_CAP + 1)
+        if len(raw) > META_CAP:
+            return {}
+        m = json.loads(raw)
         return m if isinstance(m, dict) else {}
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
 
 
@@ -356,7 +378,7 @@ def by_worktree():
 def tail_stats(path):
     """(current, peak, whole) of the usage records in the transcript's tail; current None when
     there is none."""
-    lines, whole = read_tail(path)
+    lines, whole = read_tail(path, regular_only=True)
     current, peak = None, 0
     for line in lines:
         if b'"usage"' not in line:
@@ -371,23 +393,43 @@ def tail_stats(path):
 
 
 def recent(args):
-    """--recent <minutes> <max> <project-dir>...: see HELP. Numbers and ids only."""
+    """--recent <minutes> <max> <checkout-path>...: see HELP. Numbers and ids only. Discovery
+    streams the directories and keeps only the newest <max> candidates (Codex r1, 09b)."""
     if len(args) < 2 or not all(re.fullmatch(r"[0-9]{1,6}", a) for a in args[:2]) or int(args[1]) < 1:
-        raise Fail("usage: --recent <minutes> <max> <project-dir>...")
+        raise Fail("usage: --recent <minutes> <max> <checkout-path>...")
     minutes, cap, now = int(args[0]), int(args[1]), time.time()
-    found, seen = [], set()
-    for d in args[2:]:
-        for t in glob.glob(os.path.join(glob.escape(d), "*", "subagents", "agent-*.jsonl")):
+    trace = os.environ.get("ARC_CTX_RECENT_TRACE")  # test knob: each transcript read is logged
+    dirs = []
+    for p in args[2:]:
+        d = os.path.join(projects(), project_key(p))
+        if d not in dirs:
+            dirs.append(d)
+    newest, count = [], 0  # a min-heap of the newest <cap> (mtime, path)
+    for d in dirs:
+        for sess in scan(d):
+            for e in scan(os.path.join(sess, "subagents")):
+                name = os.path.basename(e)
+                if not (name.startswith("agent-") and name.endswith(".jsonl")):
+                    continue
+                try:
+                    st = os.stat(e)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode) or now - st.st_mtime > minutes * 60:
+                    continue
+                count += 1
+                item = (st.st_mtime, e)
+                if len(newest) < cap:
+                    heapq.heappush(newest, item)
+                elif item > newest[0]:
+                    heapq.heapreplace(newest, item)
+    for mtime, t in sorted(newest, reverse=True):
+        if trace:
             try:
-                key, mtime = real(t), os.stat(t).st_mtime
-            except (OSError, ValueError):
-                continue
-            if key in seen or now - mtime > minutes * 60:
-                continue
-            seen.add(key)
-            found.append((mtime, t))
-    found.sort(reverse=True)
-    for mtime, t in found[:cap]:
+                with open(trace, "a") as f:
+                    f.write(os.path.basename(t) + "\n")
+            except OSError:
+                pass
         try:
             base = os.path.basename(t)
             aid = base[len("agent-"): -len(".jsonl")]
@@ -404,9 +446,25 @@ def recent(args):
             print(line + " age=%dm" % max(0, int((now - mtime) // 60)))
         except Exception:  # one unreadable transcript never stops the others (B5)
             continue
-    if len(found) > cap:
-        print("more=%d" % (len(found) - cap))
+    if count > cap:
+        print("more=%d" % (count - cap))
     return 0
+
+
+def project_key(path):
+    """The Claude Code project dir name of a checkout path: each character that is not an ASCII
+    letter or digit becomes '-', one per UTF-16 code unit (as Claude Code's JavaScript does)."""
+    return "".join(c if re.fullmatch(r"[A-Za-z0-9]", c) else "-" * (2 if ord(c) > 0xFFFF else 1) for c in path)
+
+
+def scan(d):
+    """The entries of directory <d>, streamed; nothing when it cannot be read."""
+    try:
+        with os.scandir(d) as it:
+            for e in it:
+                yield e.path
+    except OSError:
+        return
 
 
 def cli(args):

@@ -7,6 +7,7 @@
 # Run: scripts/tests/context-budget.test.sh
 # gate-weight: 8
 set -euo pipefail
+. "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset || exit 1
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 script="${CONTEXT_BUDGET_SCRIPT:-$here/../context-budget}"

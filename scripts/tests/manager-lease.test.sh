@@ -3,6 +3,7 @@
 # Tests for scripts/manager-lease. Fake sessions are background `sleep`s standing in for
 # CLAUDE_PID. Run: scripts/tests/manager-lease.test.sh
 set -euo pipefail
+. "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset || exit 1
 here="$(cd "$(dirname "$0")" && pwd)"
 script="$here/../manager-lease"
 export XDG_CACHE_HOME; XDG_CACHE_HOME="$(mktemp -d)"

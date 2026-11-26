@@ -29,10 +29,10 @@ pins_agree() {
 # "INLINE:<value>" when `on:` carries a value on its own line (flow or scalar form).
 triggers() {
   awk '
-    /^on:/ { v = $0; sub(/^on:[[:space:]]*/, "", v); sub(/[[:space:]]*#.*$/, "", v)
+    /^["\047]?on["\047]?:/ { v = $0; sub(/^["\047]?on["\047]?:[[:space:]]*/, "", v); sub(/[[:space:]]*#.*$/, "", v)
              if (v != "") { print "INLINE:" v; exit } on = 1; next }
     on && /^[^[:space:]#]/ { exit }
-    on && /^  [A-Za-z_-]+:/ { k = $0; sub(/^  /, "", k); sub(/:.*/, "", k); print k }
+    on && /^  ["\047]?[A-Za-z_-]+["\047]?[[:space:]]*:/ { k = $0; sub(/^  /, "", k); sub(/[[:space:]]*:.*/, "", k); gsub(/["\047]/, "", k); print k }
   ' "$1"
 }
 
@@ -63,7 +63,10 @@ pins_agree "$wf/ci.yml" "$t/audit-nopin.yml" >/dev/null && bad "B2: an audit.yml
 # The trigger reader itself: the forms it must not miss.
 printf 'name: x\non:\n  push:\n    branches: [main]\n  pull_request:\n  workflow_dispatch:\njobs: {}\n' >"$t/a.yml"
 printf 'name: x\non: [push, workflow_dispatch]\n' >"$t/b.yml"
+printf 'name: x\n"on":\n  "push":\n  '"'"'pull_request'"'"' :\n  workflow_dispatch:\n' >"$t/c.yml"
 [[ "$(triggers "$t/a.yml" | tr '\n' ' ')" == "push pull_request workflow_dispatch " &&
-  "$(triggers "$t/b.yml")" == "INLINE:[push, workflow_dispatch]" ]] &&
-  ok "B4: the trigger check sees block and flow forms" || bad "B4: trigger reader: $(triggers "$t/a.yml" | tr '\n' ' ') / $(triggers "$t/b.yml")"
+  "$(triggers "$t/b.yml")" == "INLINE:[push, workflow_dispatch]" &&
+  "$(triggers "$t/c.yml" | tr '\n' ' ')" == "push pull_request workflow_dispatch " ]] &&
+  ok "B4: the trigger check sees block, flow and quoted-key forms" ||
+  bad "B4: trigger reader: $(triggers "$t/a.yml" | tr '\n' ' ') / $(triggers "$t/b.yml") / $(triggers "$t/c.yml" | tr '\n' ' ')"
 exit "$fail"
