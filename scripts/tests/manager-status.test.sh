@@ -191,7 +191,7 @@ for f in "$mv" "$pt" "$fx1" "$fx2" "$fx3" "$own" "$nlt" "$ast" "$fm"; do ago "$f
 # inheritedWorktreePath, no cwd in the transcript. #4: a meta worktree spelled in another case
 # (on a case-insensitive volume; elsewhere the same spelling, so the count stays the same).
 hc="$(transcript "$repo/main" S1 uuu111 "" -)"
-{ jq -cn --arg c "$repo/main" --arg x "$(printf 'x%.0s' $(seq 1 300000))" '{type: "user", cwd: $c, message: {content: $x}}'; usage_line 78000; } >"$hc"
+{ jq -cn --arg c "$repo/main" '{type: "user", cwd: $c, message: {content: ("x" * 300000)}}'; usage_line 78000; } >"$hc"
 inh="$(transcript "$repo/main" S1 www333 "" -)"; usage_line 79000 >"$inh"
 jq -cn --arg w "$repo/wt" '{agentType: "reviewer-tests", inheritedWorktreePath: $w}' >"${inh%.jsonl}.meta.json"
 if [[ -d "$repo/MAIN" ]]; then ci_wt="$repo/MAIN"; else ci_wt="$repo/main"; fi
@@ -273,4 +273,28 @@ PATH="$repo/nopy:$PATH" runin "$repo/main"
 has "B5: a context-budget failure is reported as a check: line" "check: context-budget --recent failed: boom-py"
 [[ "$(sub)" != *"   none"* && "$got" == 0 ]] && echo "ok   B5: a context-budget failure is not shown as none, and exit stays 0" ||
   { echo "FAIL B5: failure shown as none or exit $got:"; sub; fail=1; }
+# reviewer-tests r2: a meta worktree that only shares a name prefix with a checkout is not it.
+pf="$(transcript "$repo/main" S1 pfx111 lead "$repo/main2")"; usage_line 80000 >"$pf"; ago "$pf" 5
+# reviewer-tests r2: a transcript over 2 MiB with no meta: its first cwd is in the head read.
+bh="$(transcript "$repo/main" S1 bhd222 "" -)"; cwd_line "$repo/main" >"$bh"; filler 2200 >>"$bh"; usage_line 81000 >>"$bh"; ago "$bh" 5
+# reviewer-tests r2: a complete malformed "assistant" line (no "usage" in it) after a valid record.
+ma="$(transcript "$repo/main" S1 mal333 lead)"; usage_line 82000 >"$ma"; printf '{"type":"assistant","message":{"content":"x"\n' >>"$ma"; ago "$ma" 5
+# M5/09b r3 (Codex r2 #2): no meta and a first cwd of 500,000 components under a missing dir
+# (about 1 MB, the transcript read whole): refused before it is resolved, so it neither stalls
+# the report (20 s alarm, exit 142) nor is listed, and the others still are. MAX=100: every
+# transcript above is read.
+lc="$(transcript "$repo/main" S1 lcw444 "" -)"
+{ jq -cn '{type: "user", cwd: ("/nonexistent-r3" + ("/a" * 500000)), message: {content: "x"}}'; usage_line 83000; } >"$lc"; ago "$lc" 5
+set +e; out="$(cd "$repo/main" && MANAGER_STATUS_SUBAGENT_MAX=100 perl -e 'alarm shift; exec @ARGV' 20 "$script" 2>&1)"; got=$?; set -e
+[[ "$got" == 0 ]] && echo "ok   B5: a cwd with 500,000 components does not stall the report" || { echo "FAIL B5: long cwd: exit $got"; fail=1; }
+hasnt "B5: a transcript whose cwd is longer than the path limit is not listed" "lcw444"
+has "B5: with a too-long cwd present, the other transcripts are still listed" "agent=aaa111 type=implementer"
+hasnt "reviewer: a meta worktree with only a name prefix in common is not this repository's" "pfx111"
+has "reviewer: a transcript over 2 MiB without meta: first cwd from the head read" "agent=bhd222 type=? current=81000 age="
+hasnt "reviewer: a complete malformed assistant line after a valid record: skipped" "mal333"
+# M5/09b r3 (Codex r2 #4): the help states every read: the tail, the conditional head read
+# (tested just above) and the meta cap.
+runin "$repo/main" --help
+has "B5: help: the conditional head read" "first 256 KiB"
+has "B5: help: the meta read bound" "64 KiB"
 exit "$fail"

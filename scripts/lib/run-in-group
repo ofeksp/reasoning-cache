@@ -14,18 +14,26 @@
 # must end by themselves (the stubs in the script tests check their directory and a deadline).
 use strict;
 use warnings;
-use POSIX qw(:sys_wait_h setpgid);
+use POSIX qw(:sys_wait_h :signal_h setpgid);
 use Time::HiRes qw(sleep time);
 
 @ARGV >= 3 or do { print STDERR "usage: run-in-group <owner-pid> <grace-seconds> <command> [args...]\n"; exit 64 };
 my ($owner, $grace, @cmd) = @ARGV;
 $owner =~ /^\d+$/ && $grace =~ /^\d+(\.\d+)?$/ or do { print STDERR "run-in-group: bad owner pid or grace\n"; exit 64 };
 
+# TERM, INT and HUP stay blocked from before the fork until the handlers below are installed, so
+# a cancel in between is held, then handled (the child's group stopped), never the default exit
+# that would leave the child's group running outside the caller's (Codex r2 #3, M5/09b). The
+# child restores the old mask before it execs.
+my $cancel = POSIX::SigSet->new(SIGTERM, SIGINT, SIGHUP);
+my $oldmask = POSIX::SigSet->new;
+sigprocmask(SIG_BLOCK, $cancel, $oldmask) or do { print STDERR "run-in-group: sigprocmask: $!\n"; exit 70 };
 my $pid = fork();
 defined $pid or do { print STDERR "run-in-group: fork: $!\n"; exit 70 };
 if ($pid == 0) {
   # The parent may have made this process its group's leader already (then macOS may refuse).
   setpgid(0, 0) or getpgrp() == $$ or do { print STDERR "run-in-group: setpgid: $!\n"; POSIX::_exit(70) };
+  sigprocmask(SIG_SETMASK, $oldmask) or do { print STDERR "run-in-group: sigprocmask: $!\n"; POSIX::_exit(70) };
   exec { $cmd[0] } @cmd or do { print STDERR "run-in-group: cannot run $cmd[0]: $!\n"; POSIX::_exit(127) };
 }
 # Also from the parent, so the group exists before any signal below targets it (the child may
@@ -72,6 +80,8 @@ sub stop_and_exit {
   exit 143;
 }
 $SIG{$_} = sub { stop_and_exit("got SIG$_[0]") } for qw(TERM INT HUP);
+# A cancel held while blocked is delivered here, to the handler just installed.
+sigprocmask(SIG_SETMASK, $oldmask) or stop_and_exit("sigprocmask: $!");
 
 my $status;
 my $next_owner_check = 0;

@@ -369,6 +369,25 @@ rc=$?; set -e
 sleep 0.2
 [[ $rc != 0 ]] && grep -q "cannot read the process table" "$t/badps.out" && ! running "$(cat "$MARKS/badps-child.pid")" &&
   ok "B7: when ps fails, the test fails and its group is stopped anyway" || bad "B7: failing ps (exit $rc)" "$t/badps.out"
+# M5/09b r3 (Codex r2 #3): a TERM that reaches run-in-group after its child is in its own group
+# but before the handlers are installed still stops that group. A copy with a barrier right after
+# the parent's setpgid holds the supervisor in that window while the TERM arrives.
+barrier='{ my $m; open($m, ">", "$ENV{MARKS}/rig.barrier") and close $m; my $i = 0; sleep 0.05 while !-e "$ENV{MARKS}/rig.release" && $i++ < 200; }'
+if awk -v b="$barrier" '{ print } $0 == "setpgid($pid, $pid);" { print b; n++ } END { exit n != 1 }' "$here/../lib/run-in-group" >"$t/rig-barrier"; then
+  rm -f "$MARKS/rig.barrier" "$MARKS/rig.release" "$MARKS/rig-child.pid"
+  perl "$t/rig-barrier" 0 1 bash -c 'echo $$ >"$MARKS/rig-child.tmp" && mv "$MARKS/rig-child.tmp" "$MARKS/rig-child.pid" && exec sleep 30' >"$t/rig.out" 2>&1 &
+  rig=$!; pids+=("$rig")
+  waitfile "$MARKS/rig.barrier" && waitfile "$MARKS/rig-child.pid" || bad "B7: barrier copy never reached its window" "$t/rig.out"
+  rigchild="$(cat "$MARKS/rig-child.pid" 2>/dev/null || echo 0)"; pids+=("$rigchild")
+  kill -TERM "$rig" || true; sleep 0.3; touch "$MARKS/rig.release"
+  set +e; wait "$rig"; rc=$?; set -e
+  sleep 0.2
+  [[ $rc == 143 && "$rigchild" != 0 ]] && ! running "$rigchild" && grep -q "got SIGTERM" "$t/rig.out" &&
+    ok "B7: a TERM between the child's setpgid and the handlers still stops the child's group" ||
+    bad "B7: early TERM (exit $rc, child $rigchild running: $(running "$rigchild" && echo yes || echo no))" "$t/rig.out"
+else
+  bad "B7: run-in-group has no single 'setpgid(\$pid, \$pid);' line for the barrier copy"
+fi
 
 # --- B6: the slot holder (an enclosing gate / gate-pr) dies mid-phase: no new script test ------
 r="$(mkrepo slotholder)"

@@ -72,7 +72,7 @@ cache_creation_input_tokens of the turn's usage.
                        cwd in the transcript when it was read whole, else in its first 256 KiB
                        (an extra head read, only for a transcript over 2 MiB without a meta
                        worktree); compared by name, else by file identity (case-insensitive
-                       volumes). The project dir key is lossy: `a.b` and `a-b` share one. A transcript that cannot be read, has no usage record in its
+                       volumes; a path over 4096 characters names none, unresolved). The project dir key is lossy: `a.b` and `a-b` share one. A transcript that cannot be read, has no usage record in its
                        tail, or has a complete tail line naming "usage" or "assistant" that is
                        not JSON is skipped; this mode always exits 0 once its arguments are valid.
 
@@ -267,6 +267,7 @@ def projects():
 META_CAP = 64 * 1024  # --recent: bytes of agent-<id>.meta.json read; a larger one is no metadata
 META_CAP_CLI = 16 * 1024 * 1024  # the other modes: a larger meta makes its transcript no candidate
 HEAD_RECENT = 256 * 1024  # --recent: bytes of a transcript's head searched for its first cwd
+PATH_LIMIT = 4096  # --recent: a meta worktree or cwd longer than this (characters) names nothing
 
 
 def meta_of(path, cap=META_CAP_CLI):
@@ -436,7 +437,11 @@ def head_cwd(path, lines=None):
 def within(p, roots, ids):
     """Whether path <p> (resolved) is one of <roots> or under one: by name, else by file identity
     (<ids>: the roots' (st_dev, st_ino)) of <p> or an ancestor, so a spelling that differs only in
-    case on a case-insensitive volume still matches (Codex r2 #4)."""
+    case on a case-insensitive volume still matches (Codex r2 #4). A <p> longer than PATH_LIMIT
+    names nothing and is refused before it is resolved: resolving it and walking its ancestors
+    costs work quadratic in its length (M5/09b r3, Codex r2 #2)."""
+    if len(p) > PATH_LIMIT:
+        return False
     p = real(p)
     if any(p == r or r == "/" or p.startswith(r + "/") for r in roots):
         return True
