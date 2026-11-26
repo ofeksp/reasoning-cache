@@ -326,7 +326,11 @@ approval and handoff; D67 (d) is written by 08e1 and completed by 08e2.
   the serve tests (1)–(13) through `serve()` end to end, which re-cover 08e1's cases in the
   flow, and E3's `answer-missing`/`answer-kind` (08d's `Checked::answer`, unit-tested there)
   in the flow. Each test asserts the outcome, the reason code and the calls per role; the log
-  record joins the assertions in 08f.
+  record joins the assertions in 08f. Also in 08e2, from 08e1's review: a cancelled serve's
+  `MeterBusy` is reported as its own error, and S's stop reason stays escaped in error text
+  (security, informational); `Phase::Equivalence` replaces the equivalence call's
+  `Phase::Extraction { round: 0 }` label if `crates/arc-build/src/error.rs` is approved (PLAN
+  follow-up).
 - [ ] **E1** A serve session is opened from a store directory, the user's store key and a serve
   environment (one client for T and S, the embedder and its identity, host and context limits,
   the calibration); opening loads the cache (C2), and refuses before any call a T model that
