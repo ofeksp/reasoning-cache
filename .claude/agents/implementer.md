@@ -27,6 +27,8 @@ worktree/branch to use, the slice PR number and an assignment token (`r1`, `r2`,
   a second one.
 - Context budget: when the hook says you passed ~250k or ~300k context, follow
   `docs/ORCHESTRATION.md`, Context budget.
+- Before `mark-ready`, run Codex once on your pushed head and fill the PR's "Codex before ready"
+  section (`docs/ORCHESTRATION.md`, Slice cycle step 3); exit 75 or any failure does not block `ready`.
 - **Your last action** on every finished assignment: once `scripts/gate test` passed on the exact tree you
   pushed, run `scripts/mark-ready <n> <token>` with the token from your latest brief or resume
   message. It checks the pass stamp, the clean tree and the PR head, then posts the marker
