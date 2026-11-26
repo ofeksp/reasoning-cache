@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run `scripts/gate <level>` on Linux for one exact commit, in a Lima VM. This is the Linux
-# evidence for slices with Linux-only code while GitHub Actions is down (docs/ORCHESTRATION.md,
-# Gates). The VM is aarch64 while CI is x86_64: an arch-specific difference can still slip
+# evidence for slices with Linux-only code before (or, when Actions is unavailable, instead of)
+# the CI run (docs/ORCHESTRATION.md, Gates). The VM is aarch64 while CI is x86_64: an arch-specific difference can still slip
 # through.
 #
 # Usage: scripts/gate-linux [<ref>] [linux|fast|test|full]   (defaults: HEAD, linux; `live` is

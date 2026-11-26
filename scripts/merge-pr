@@ -3,6 +3,10 @@
 # exactly <sha> (the approved head), runs `scripts/gate-pr <n> full` on it (`docs` for a docs-only
 # PR) in a clean worktree, and merges with --match-head-commit only if that gate passed. Then it
 # updates the local checkout. Running it is the manager's approval; it decides nothing by itself.
+# Settings deny a direct `gh pr merge` (there is no branch protection). It refuses a code PR whose
+# head doesn't contain the latest origin/main, before and after the gate run, so the gated tree is
+# the tree that lands. A gate exit 75 (no free slot within GATE_SLOT_WAIT) is passed through
+# without merging: it says nothing about the head.
 #
 # Usage: scripts/merge-pr [--update] <n> <full-40-char-head-sha>
 #   --update  (slice tooling/03, D1-D5; owner decision O1 (d)) first bring the head up to date:
