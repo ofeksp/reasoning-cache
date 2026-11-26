@@ -3,8 +3,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod calibration;
+mod calls;
 mod checks;
+mod dispatch;
 mod is1;
+mod r3;
+mod r3_calls;
+mod r4;
 mod review;
 mod review2;
 mod review3;

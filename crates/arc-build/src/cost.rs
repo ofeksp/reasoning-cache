@@ -15,10 +15,11 @@
 //! of the build is refused.
 
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use arc_host::{CallMeter, MeterTicket};
+use arc_host::{CallMeter, Executor, HostConfig, HostError, LlmPrimitives, MeterTicket};
 use arc_llm::wire::{MessagesRequest, MessagesResponse};
 use arc_llm::{MicroUsd, PriceTable, PricingError, Role, json_len};
 
@@ -518,6 +519,147 @@ impl MeterTicket for Ticket {
 impl Drop for Ticket {
     fn drop(&mut self) {
         self.budget.release(self.estimate, self.actual);
+    }
+}
+
+/// A serve session's one [`CallMeter`] for the dispatched roots' primitive calls (§2.2.2
+/// IS3; D67 d, E6). The session's executor, whose engine compiled the loaded modules, is
+/// built here ([`ServeMeter::executor`]) so its primitives are always metered by this meter;
+/// [`crate::EntryRecord::dispatch`] refuses an executor this meter did not build. Each
+/// dispatch meters the primitives against its serve's cache-path budget through a lease that
+/// lives as long as the guest run, not the awaiting future: a dispatch whose future was
+/// dropped keeps the lease until its blocking run ends, so the next serve cannot open one
+/// (`MeterBusy`) and is never charged for the dropped run's calls. With no lease open every
+/// primitive call is refused and nothing is sent (the guest gets `llm("budget")`).
+#[derive(Debug, Default)]
+pub struct ServeMeter {
+    /// The open lease, if any: alive while its dispatch or its guest run holds it.
+    current: Mutex<Weak<ServeLease>>,
+    /// The executors built by [`ServeMeter::executor`].
+    executors: Mutex<Vec<Weak<Executor>>>,
+}
+
+/// A dispatch's metering while another serve's is still open (its dispatch or its guest run):
+/// one serve at a time.
+#[derive(Debug, thiserror::Error)]
+#[error("the serve meter is already metering another serve")]
+pub struct MeterBusy;
+
+/// One dispatch's metering of the session's primitives against its serve's budget (the
+/// cache-path share, D67 d). Held by the dispatch and moved into its blocking guest run; the
+/// meter is free again once every holder dropped it (and every ticket of its calls).
+#[derive(Debug)]
+pub(crate) struct ServeLease {
+    primitive: Arc<PrimitiveMeter>,
+    /// A sent primitive call failed in the client (settled with no reply, or dropped unsettled).
+    failed: AtomicBool,
+}
+
+impl ServeLease {
+    /// The lease's meter, whose refusal a dispatch takes after its run (D46 f).
+    pub(crate) fn primitive(&self) -> Arc<PrimitiveMeter> {
+        Arc::clone(&self.primitive)
+    }
+
+    /// Whether a primitive call it reserved failed in the client: a guard refusal, a replay
+    /// miss, a transport or API error, a timeout, or a model refusal (the client reports all
+    /// of them to the meter as "no reply"; E2: a T failure is an error, and a primitive is T).
+    pub(crate) fn client_failed(&self) -> bool {
+        self.failed.load(Ordering::SeqCst)
+    }
+}
+
+impl ServeMeter {
+    fn current(&self) -> MutexGuard<'_, Weak<ServeLease>> {
+        self.current.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn executors(&self) -> MutexGuard<'_, Vec<Weak<Executor>>> {
+        self.executors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The session's executor (`config`'s limits), its primitives `primitives` metered by this
+    /// meter (any meter they had is replaced), or no primitives at all.
+    ///
+    /// # Errors
+    /// As [`Executor::with_primitives`].
+    pub fn executor(
+        self: &Arc<Self>,
+        config: &HostConfig,
+        primitives: Option<LlmPrimitives>,
+    ) -> Result<Arc<Executor>, HostError> {
+        let exec = match primitives {
+            Some(llm) => {
+                let llm = llm.with_meter(Arc::clone(self) as Arc<dyn CallMeter>);
+                Executor::with_primitives(config, Arc::new(llm))?
+            }
+            None => Executor::new(config)?,
+        };
+        let exec = Arc::new(exec);
+        let mut executors = self.executors();
+        executors.retain(|e| e.strong_count() > 0);
+        executors.push(Arc::downgrade(&exec));
+        Ok(exec)
+    }
+
+    /// Whether `exec` was built by [`ServeMeter::executor`] on this meter.
+    pub(crate) fn meters(&self, exec: &Arc<Executor>) -> bool {
+        (self.executors().iter()).any(|e| std::ptr::eq(e.as_ptr(), Arc::as_ptr(exec)))
+    }
+
+    /// Meters primitive calls against `budget` until the lease and every clone of it are
+    /// dropped; [`MeterBusy`] while another lease is alive.
+    pub(crate) fn lease(&self, budget: &Arc<BuildBudget>) -> Result<Arc<ServeLease>, MeterBusy> {
+        let mut current = self.current();
+        if current.strong_count() > 0 {
+            return Err(MeterBusy);
+        }
+        let lease = Arc::new(ServeLease {
+            primitive: Arc::new(PrimitiveMeter::new(Arc::clone(budget))),
+            failed: AtomicBool::new(false),
+        });
+        *current = Arc::downgrade(&lease);
+        Ok(lease)
+    }
+}
+
+impl CallMeter for ServeMeter {
+    fn reserve(&self, request: &MessagesRequest) -> Option<Box<dyn MeterTicket>> {
+        let lease = self.current().upgrade()?;
+        let inner = lease.primitive.reserve(request)?;
+        Some(Box::new(ServeTicket {
+            inner: Some(inner),
+            lease,
+        }))
+    }
+}
+
+/// One primitive call reserved through a [`ServeLease`]: it records a client failure on the
+/// lease, and keeps the lease (the meter busy) while the call is in flight.
+struct ServeTicket {
+    inner: Option<Box<dyn MeterTicket>>,
+    lease: Arc<ServeLease>,
+}
+
+impl MeterTicket for ServeTicket {
+    fn settle(mut self: Box<Self>, reply: Option<&MessagesResponse>) {
+        if reply.is_none() {
+            self.lease.failed.store(true, Ordering::SeqCst);
+        }
+        if let Some(inner) = self.inner.take() {
+            inner.settle(reply);
+        }
+    }
+}
+
+impl Drop for ServeTicket {
+    fn drop(&mut self) {
+        // Dropped unsettled: a timed-out or aborted call (the inner ticket keeps its estimate).
+        if self.inner.is_some() {
+            self.lease.failed.store(true, Ordering::SeqCst);
+        }
     }
 }
 

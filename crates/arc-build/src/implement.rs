@@ -67,7 +67,7 @@ use serde_json::json;
 use tracing::Instrument as _;
 
 use crate::artifacts::{Analysis, PlannedFunction};
-use crate::cost::{BuildBudget, CostCapError, PrimitiveMeter};
+use crate::cost::{BuildBudget, CostCapError, PrimitiveMeter, ServeLease};
 use crate::error::{Phase, PhaseError};
 use crate::judge::{CandidateRun, Judge, Reference, Verdict};
 use crate::library::{FunctionLibrary, LibraryEntry, ReuseHit};
@@ -99,6 +99,9 @@ pub struct HostEnv {
     narration_fn: NarrationFn,
     /// The build's primitive meter, when its executor has metered `LlmPrimitives` (D46 f).
     meter: Option<Arc<PrimitiveMeter>>,
+    /// A serve dispatch's lease (D67 d): moved into the blocking guest run, so it outlives a
+    /// dropped dispatch future until the run ends.
+    lease: Option<Arc<ServeLease>>,
     /// The components this environment published (A3): component name -> digest. Only these
     /// are reused; a file under a component name that is not here is never trusted.
     published: Arc<Mutex<BTreeMap<String, ComponentDigest>>>,
@@ -138,6 +141,7 @@ impl HostEnv {
             build_fn: build_component,
             narration_fn: narration::check,
             meter: None,
+            lease: None,
             published: Arc::default(),
             #[cfg(test)]
             hooks: PublishHooks::default(),
@@ -166,6 +170,19 @@ impl HostEnv {
         self.meter = meter;
         self.build_fn = build_fn;
         self
+    }
+
+    /// The same, metered by a serve's `lease` (D67 d): its meter is checked around every run
+    /// and the lease is held by the run itself; the build function is kept.
+    pub(crate) fn with_lease(mut self, lease: Arc<ServeLease>) -> Self {
+        self.meter = Some(lease.primitive());
+        self.lease = Some(lease);
+        self
+    }
+
+    /// The executor that runs the candidates and roots.
+    pub(crate) fn executor(&self) -> &Arc<Executor> {
+        &self.executor
     }
 
     /// The same, with `context` for each dispatch's `Context`.
@@ -207,7 +224,7 @@ pub struct Feedback {
     pub message: String,
 }
 
-fn feedback(stage: Stage, message: impl Into<String>) -> Feedback {
+pub(crate) fn feedback(stage: Stage, message: impl Into<String>) -> Feedback {
     Feedback {
         stage,
         message: message.into(),
@@ -1030,6 +1047,35 @@ pub(crate) async fn run_function(
     registry: &Arc<FunctionRegistry>,
     fixed_payload: bool,
 ) -> Result<Result<CandidateRun, Vec<Feedback>>, RunError> {
+    match invoke_checked(function, module, payload, env, registry).await? {
+        Ok(run) => Ok(Ok(run)),
+        Err(RunFailure::Checks(found)) => Ok(Err(found)),
+        Err(RunFailure::Exec(e @ ExecError::EntryPayload { .. })) if fixed_payload => {
+            Err(RunError::FixedPayload(e))
+        }
+        Err(RunFailure::Exec(e)) => Ok(Err(vec![run_feedback(e)?])),
+    }
+}
+
+/// Why a run of [`invoke_checked`] has no checked result, before any classification: the
+/// dispatch's own error, or Phase 5's output checks (D39 c). Phase 5 turns both into feedback
+/// ([`run_function`]); a serve tells a guest's failure from a host fault (D67 d).
+#[derive(Debug)]
+pub(crate) enum RunFailure {
+    /// The dispatch failed.
+    Exec(ExecError),
+    /// The run finished but failed a check of what it wrote.
+    Checks(Vec<Feedback>),
+}
+
+/// [`run_function`]'s dispatch and checks, with the dispatch error unclassified.
+pub(crate) async fn invoke_checked(
+    function: &PlannedFunction,
+    module: &Arc<CacheModule>,
+    payload: Outputs,
+    env: &HostEnv,
+    registry: &Arc<FunctionRegistry>,
+) -> Result<Result<CandidateRun, RunFailure>, RunError> {
     let refused = || env.meter.as_ref().and_then(|m| m.take_refusal());
     // A refusal is scoped to the run that made it.
     refused();
@@ -1041,15 +1087,13 @@ pub(crate) async fn run_function(
     );
     let (dispatched, inputs) = (Arc::clone(module), payload.clone());
     let description = function.description.clone();
+    let lease = env.lease.clone();
     let invoked = blocking(move || {
         let mut ctx = Context::new(embedder, context)?;
-        Ok::<_, HostFault>(exec.invoke_named(
-            &mut ctx,
-            &registry,
-            &dispatched,
-            &inputs,
-            &description,
-        ))
+        let invoked = exec.invoke_named(&mut ctx, &registry, &dispatched, &inputs, &description);
+        // Held until the guest run ends, even if the awaiting future is dropped (D67 d).
+        drop(lease);
+        Ok::<_, HostFault>(invoked)
     })
     .await??;
     if let Some(e) = refused() {
@@ -1057,10 +1101,7 @@ pub(crate) async fn run_function(
     }
     let invocation = match invoked {
         Ok(invocation) => invocation,
-        Err(e @ ExecError::EntryPayload { .. }) if fixed_payload => {
-            return Err(RunError::FixedPayload(e));
-        }
-        Err(e) => return Ok(Err(vec![run_feedback(e)?])),
+        Err(e) => return Ok(Err(RunFailure::Exec(e))),
     };
 
     let mut found: Vec<Feedback> = function
@@ -1082,7 +1123,7 @@ pub(crate) async fn run_function(
         ));
     }
     if !found.is_empty() {
-        return Ok(Err(found));
+        return Ok(Err(RunFailure::Checks(found)));
     }
     Ok(Ok(CandidateRun {
         description: function.description.clone(),

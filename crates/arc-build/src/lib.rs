@@ -81,7 +81,8 @@ pub use artifacts::{
 };
 pub use config::{BuilderConfig, ConfigError, Granularity, PipelineCaps};
 pub use cost::{
-    BuildBudget, BuildBudgetError, Cap, CapExceeded, CostCapError, PipelineUsage, SpendSnapshot,
+    BuildBudget, BuildBudgetError, Cap, CapExceeded, CostCapError, MeterBusy, PipelineUsage,
+    ServeMeter, SpendSnapshot,
 };
 pub use display::{CUT_MARKER, MAX_DISPLAY_BYTES, display_safe};
 pub use driver::{BuildEnv, BuildError, BuildFailure, BuildOutcome, LOCK_FILE, build_cache};
@@ -92,8 +93,8 @@ pub use library::{FunctionLibrary, LibraryEntry};
 pub use narration::NarrationError;
 pub use phases::{Builder, MAX_PROBLEMS};
 pub use root::{
-    EntryPointError, EntryPoints, EntryRecord, ParameterSpec, RootError, RootFailReason,
-    RootFailure, RootStage, RootTexts, RootValidation, ValidatedRoot,
+    DispatchError, EntryPointError, EntryPoints, EntryRecord, EntryRun, ParameterSpec, RootError,
+    RootFailReason, RootFailure, RootStage, RootTexts, RootValidation, ValidatedRoot,
 };
 pub use store::{
     CacheStore, EmbedderIdentity, LoadEnv, LoadedCache, Provenance, StoreError, StoreKey,
