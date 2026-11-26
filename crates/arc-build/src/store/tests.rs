@@ -2478,6 +2478,18 @@ async fn inspect_refuses_what_load_refuses_with_the_same_error() {
         let shown = inspect(&f).unwrap_err().to_string();
         assert_eq!(shown, load, "{name}");
     }
+    // A malformed embedder profile: `load` refuses it as another embedder's (not echoed),
+    // `inspect`, which prints the profile, as a provenance problem (Codex r1 1).
+    fs::set_permissions(f.dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(f.manifest_path(), &saved).unwrap();
+    f.edit(|m| m["provenance"]["embedder"]["profile"] = json!("invalid\u{1b}"));
+    let load = f.load().unwrap_err().to_string();
+    assert!(load.contains("that is not 64 lower hex"), "{load}");
+    let shown = inspect(&f).unwrap_err().to_string();
+    assert_eq!(
+        shown,
+        "cache store: provenance: the embedder profile is not 64 lower hex"
+    );
     // A symlinked store directory, and a manifest over the cap.
     let other = private_tempdir();
     let link = other.path().join("link");

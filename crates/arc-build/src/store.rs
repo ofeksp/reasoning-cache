@@ -253,7 +253,8 @@ impl Provenance {
 
 impl ProvenanceJson {
     /// Every model id outside `[A-Za-z0-9._:-]{1,64}` and every fallback chain longer than
-    /// [`MAX_FALLBACKS`], by role (the id is not echoed: it may be anything).
+    /// [`MAX_FALLBACKS`], by role (the id is not echoed: it may be anything), and an embedder
+    /// profile that is not 64 lower hex.
     fn problems(&self) -> Vec<String> {
         let m = &self.models;
         let roles = [
@@ -267,6 +268,11 @@ impl ProvenanceJson {
                 && (id.bytes()).all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
         };
         let mut problems = Vec::new();
+        // `load` refuses another profile before this check (its identity is always well
+        // formed); `inspect` prints the profile, so it must be one (M5/10a, Codex r1 1).
+        if parse_digest(&self.embedder.profile).is_none() {
+            problems.push("the embedder profile is not 64 lower hex".to_owned());
+        }
         for (role, j) in roles {
             if j.fallbacks.len() > MAX_FALLBACKS {
                 let n = j.fallbacks.len();

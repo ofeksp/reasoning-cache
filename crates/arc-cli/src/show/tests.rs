@@ -49,7 +49,7 @@ const PROFILE: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba987
 /// A valid v3 manifest: the root (`ROOT_RS`), the helper (`HELPER_RS`, description [`ODD`])
 /// and one entry point.
 fn manifest() -> Value {
-    json!({
+    let mut m = json!({
         "format": "arc-cache-manifest",
         "version": 3,
         "provenance": {
@@ -75,7 +75,7 @@ fn manifest() -> Value {
                 "description": ODD,
                 "source": HELPER_RS,
                 "inputs": ["first number", "second number"],
-                "outputs": ["the sum"],
+                "outputs": ["the sum", "the carry"],
                 "component": component_file_name(HELPER_RS),
                 "digest": DIGEST_B
             }
@@ -106,8 +106,18 @@ fn manifest() -> Value {
                 "tested": [[24, 0.5], [30, 2]]
             }
         ]
-    })
+    });
+    // A second entry point (other keys, one tuple), so the entry order is pinned (Codex r1 6).
+    let mut second = m["entry_points"][0].clone();
+    second["template"] = json!(TEMPLATE_2);
+    second["query"] = json!(QUERY_2);
+    second["tested"] = json!([[10, 2]]);
+    m["entry_points"].as_array_mut().unwrap().push(second);
+    m
 }
+
+const TEMPLATE_2: &str = "Maya picks {{1}} pears and {{2}} times as many plums. How many fruits?";
+const QUERY_2: &str = "Maya picks 10 pears and 2 times as many plums. How many fruits?";
 
 /// A private store directory with a key in its own private directory.
 struct Store {
@@ -191,7 +201,7 @@ fn a1_show_prints_every_item_in_order() {
     let dir = escape_untrusted(&s.dir.display().to_string());
     let expected = [
         format!("cache store: {dir}\n"),
-        "functions: 2\nentry points: 1\n".to_owned(),
+        "functions: 2\nentry points: 2\n".to_owned(),
         "function 1:\n".to_owned(),
         format!("  description: {ROOT}\n"),
         format!("  input 1: {MORNING}\n  input 2: {FRACTION}\n"),
@@ -211,7 +221,7 @@ fn a1_show_prints_every_item_in_order() {
         "  description: sum the two\\u{a}numbers\\u{85}\\u{202e}reversed\\u{200b} a\\\\b\n"
             .to_owned(),
         "  input 1: first number\n  input 2: second number\n".to_owned(),
-        "  output 1: the sum\n".to_owned(),
+        "  output 1: the sum\n  output 2: the carry\n".to_owned(),
         format!("  component digest (recorded, not read): {DIGEST_B}\n"),
         "  source: 12 lines\n".to_owned(),
         "    1 | use arc_guest::{narrate, store};\n".to_owned(),
@@ -250,6 +260,27 @@ fn a1_show_prints_every_item_in_order() {
         "  tests: 2\n".to_owned(),
         "    test 1: [24,0.5]\n".to_owned(),
         "    test 2: [30,2]\n".to_owned(),
+        "entry point 2:\n".to_owned(),
+        format!("  template: {TEMPLATE_2}\n"),
+        format!("  query: {QUERY_2}\n"),
+        format!("  root function: {ROOT}\n"),
+        "  parameter 1:\n".to_owned(),
+        format!("    description: {MORNING}\n"),
+        "    format example: 24\n".to_owned(),
+        "    valid range: a non-negative whole number\n".to_owned(),
+        "    contract: kind integer, shape scalar, min 0, max none\n".to_owned(),
+        "  parameter 2:\n".to_owned(),
+        format!("    description: {FRACTION}\n"),
+        "    format example: 0.5\n".to_owned(),
+        "    valid range: a non-negative number\n".to_owned(),
+        "    contract: kind number, shape scalar, min 0, max 10\n".to_owned(),
+        "  conditions: 1\n".to_owned(),
+        "    condition 1: at_most({{2}}, {{1}})\n".to_owned(),
+        "  other conditions: yes\n".to_owned(),
+        "  answer contract: kind number, shape scalar, min 0, max none\n".to_owned(),
+        "  answer output: total apples picked\n".to_owned(),
+        "  tests: 1\n".to_owned(),
+        "    test 1: [10,2]\n".to_owned(),
         "provenance:\n".to_owned(),
         "  source model: unknown\n  source fallbacks: none\n".to_owned(),
         "  builder model: claude-opus-4-1\n".to_owned(),
@@ -535,6 +566,10 @@ fn a2_a_source_at_the_cap_prints_in_full_and_one_over_is_refused() {
 
 /// A4: a closed stdout is ignored (no error, exit 0).
 #[test]
+#[allow(
+    clippy::items_after_statements,
+    reason = "the writers sit next to their use"
+)]
 fn a4_a_closed_stdout_is_ignored() {
     struct Closed;
     impl Write for Closed {
@@ -548,8 +583,24 @@ fn a4_a_closed_stdout_is_ignored() {
     let s = Store::new();
     s.write(&manifest());
     let key = s.key.clone();
-    let r = run_with_key(&s.dir, &move || Ok(key.clone()), &mut Closed);
+    let k = key.clone();
+    let r = run_with_key(&s.dir, &move || Ok(k.clone()), &mut Closed);
     assert_eq!(r, Ok(()));
+    // Any other write error (a full disk) is an error: a partial listing never exits 0.
+    struct Full;
+    impl Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("no space left"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let r = run_with_key(&s.dir, &move || Ok(key.clone()), &mut Full);
+    assert_eq!(
+        r,
+        Err("writing the listing failed: no space left".to_owned())
+    );
 }
 
 /// A6: the help documents every label of the listing.

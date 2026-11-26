@@ -9,6 +9,7 @@
 //! rule ([`escape_untrusted`]) and never cut; a source is split on `\n` only and each line is
 //! printed under a fixed prefix, so no stored byte can start an output line.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 
@@ -78,8 +79,8 @@ Every text from the store is printed whole, with control and format characters (
 zero-width, line breaks) and the backslash escaped as \\u{..} and \\\\. A BOUND is a JSON number
 or `none`; a JSON value is compact JSON, escaped the same way.
 
-Exit status: 0 on success (also when stdout is closed), 1 when the store cannot be read or is
-refused, 2 on a usage error.
+Exit status: 0 on success (also when the reader closes stdout early), 1 when the store cannot
+be read or is refused or the listing cannot be written (a full disk), 2 on a usage error.
 ";
 
 /// Runs `arc show` with the user's store key: the help, or the cache in the store printed to
@@ -87,10 +88,7 @@ refused, 2 on a usage error.
 pub(crate) fn run(args: &ShowArgs) -> Result<(), String> {
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     match args {
-        ShowArgs::Help => {
-            write_ignoring_closed(&mut out, |out| out.write_all(SHOW_HELP.as_bytes()));
-            Ok(())
-        }
+        ShowArgs::Help => write_output(&mut out, |out| out.write_all(SHOW_HELP.as_bytes())),
         ShowArgs::Store(dir) => run_with_key(dir, &user_key, &mut out),
     }
 }
@@ -112,29 +110,42 @@ pub(crate) fn run_with_key(
     let cache = CacheStore::new(dir, key)
         .inspect(&SourceGate::default(), &config)
         .map_err(|e| escape_untrusted(&e.to_string()))?;
+    // Once per distinct source: aliases share a source (D41 c), as `inspect` checks it once.
+    let mut by_source: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let mut sites = Vec::with_capacity(cache.functions.len());
     for f in &cache.functions {
+        if let Some(lines) = by_source.get(f.source.as_str()) {
+            sites.push(lines.clone());
+            continue;
+        }
         let lines = counted_sites(&f.source, &config)
             .map_err(|e| escape_untrusted(&e.to_string()))?
             .map_err(|problems| {
                 // Not reached: `inspect` ran the same check on every source.
                 let what = escape_untrusted(&f.description);
                 let why = escape_untrusted(&problems.join("; "));
-                format!("{what:?}: the narration check failed: {why}")
+                format!("\"{what}\": the narration check failed: {why}")
             })?;
+        by_source.insert(&f.source, lines.clone());
         sites.push(lines);
     }
-    write_ignoring_closed(out, |out| print_cache(out, dir, &cache, &sites));
-    Ok(())
+    write_output(out, |out| print_cache(out, dir, &cache, &sites))
 }
 
-/// Runs `write` and flushes; a write error (a closed stdout) is ignored, as `arc build` does:
-/// there is nobody left to tell.
-fn write_ignoring_closed<W: Write + ?Sized>(
+/// Runs `write` and flushes. A closed stdout (`BrokenPipe`, `arc show … | head`) is ignored,
+/// as `arc build` does: there is nobody left to tell. Any other write error (a full disk) is
+/// an error, so a partial listing never exits 0.
+fn write_output<W: Write + ?Sized>(
     out: &mut W,
     write: impl FnOnce(&mut W) -> std::io::Result<()>,
-) {
-    let _ = write(out).and_then(|()| out.flush());
+) -> Result<(), String> {
+    match write(out).and_then(|()| out.flush()) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(format!(
+            "writing the listing failed: {}",
+            escape_untrusted(&e.to_string())
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// The whole listing (A1, A6), written line by line.
