@@ -174,6 +174,7 @@ fn env(client: &Arc<LlmClient>, cap: MaxServeCost) -> ServeEnv {
         embedder: Arc::new(FakeEmbedder::new(64).unwrap()),
         embedder_identity: identity(),
         host: HostConfig::default(),
+        context: arc_core::ContextConfig::default(),
         config: BuilderConfig::default(),
         calibration: calibration(),
         max_serve_cost: cap,
@@ -747,6 +748,19 @@ async fn live_session_refuses_recording_and_a_run_cap_below_the_serve_cap() {
         Err(OpenError::CalibrationProfile)
     ));
     assert_eq!(fake.calls(), 0);
+}
+
+#[test]
+fn open_without_tokio_returns_runtime_error() {
+    let fake = Arc::new(FakeTransport::new());
+    let e = env(&free_client(&fake), roomy());
+    let mut fut = std::pin::pin!(open_missing(e, &[]));
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    match fut.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(Err(OpenError::Runtime(_))) => {}
+        other => panic!("expected a runtime error, got {other:?}"),
+    }
 }
 
 // ---- (13): the residual ----

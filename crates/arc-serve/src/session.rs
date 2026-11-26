@@ -10,7 +10,7 @@ use arc_build::{
     BuilderConfig, CacheStore, EmbedderIdentity, EntryRecord, FunctionLibrary, HostEnv, LoadEnv,
     LoadedCache, Provenance, ServeMeter, StoreError,
 };
-use arc_core::DescriptionRegistry;
+use arc_core::{ContextConfig, DescriptionRegistry};
 use arc_embed::Embedder;
 use arc_host::{
     Executor, FunctionBuildConfig, HostConfig, HostError, LlmPrimitives, LlmPrimitivesConfig,
@@ -35,6 +35,8 @@ pub struct ServeEnv {
     pub embedder_identity: EmbedderIdentity,
     /// The guest limits (D29, D31).
     pub host: HostConfig,
+    /// The dispatched root's `Context` limits (as at build, e.g. `load_min_score`).
+    pub context: ContextConfig,
     /// The build's configuration.
     pub config: BuilderConfig,
     /// IS1's threshold and margin (D1).
@@ -123,17 +125,16 @@ impl ServeSession {
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, OpenError> {
         preflight(&env, &lookup)?;
+        let handle = runtime()?;
         let meter = Arc::new(ServeMeter::default());
         let mut exec = meter.executor(&env.host, None)?;
-        let mut loaded = load(&store, &env, &exec).await?;
+        let mut loaded = load(&handle, &store, &env, &exec).await?;
         check_target(&env.client, &loaded.provenance)?;
         if loaded.provenance.primitives() {
-            let handle = tokio::runtime::Handle::try_current()
-                .map_err(|e| OpenError::Runtime(e.to_string()))?;
             let config = LlmPrimitivesConfig::default();
-            let llm = LlmPrimitives::new(Arc::clone(&env.client), handle, config)?;
+            let llm = LlmPrimitives::new(Arc::clone(&env.client), handle.clone(), config)?;
             exec = meter.executor(&env.host, Some(llm))?;
-            let again = load(&store, &env, &exec).await?;
+            let again = load(&handle, &store, &env, &exec).await?;
             if again.provenance != loaded.provenance {
                 return Err(OpenError::Changed);
             }
@@ -169,7 +170,8 @@ impl ServeSession {
             SourceGate::default(),
             FunctionBuildConfig::new(dir),
             dir.to_owned(),
-        );
+        )
+        .with_context_config(env.context);
         Ok(Self {
             client: env.client,
             config: env.config,
@@ -229,8 +231,14 @@ fn check_target(client: &LlmClient, provenance: &Provenance) -> Result<(), OpenE
     }
 }
 
+/// The current Tokio runtime (an error, not a panic, outside one).
+fn runtime() -> Result<tokio::runtime::Handle, OpenError> {
+    tokio::runtime::Handle::try_current().map_err(|e| OpenError::Runtime(e.to_string()))
+}
+
 /// Loads `store` with `exec`'s engine off the async threads.
 async fn load(
+    handle: &tokio::runtime::Handle,
     store: &CacheStore,
     env: &ServeEnv,
     exec: &Arc<Executor>,
@@ -244,7 +252,7 @@ async fn load(
         entry_min_score: env.calibration.min_score(),
     };
     let store = store.clone();
-    let task = tokio::task::spawn_blocking(move || store.load(&load_env));
+    let task = handle.spawn_blocking(move || store.load(&load_env));
     let loaded = task.await.map_err(|e| OpenError::Runtime(e.to_string()))?;
     Ok(loaded?)
 }
