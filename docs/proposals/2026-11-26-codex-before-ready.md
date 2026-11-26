@@ -1,6 +1,6 @@
 # Proposal: Run Codex before `ready` and in round 2
 
-**Status:** accepted 2026-11-26 as slice tooling/06 (`docs/PLAN.md` M5 row), queued until tooling/05 merges (shared rules files)
+**Status:** done 2026-11-26 (tooling/06, PR #214)
 **Date:** 2026-11-26 **From:** discussion session "orchestration review since the /manager update"
 **Area:** `docs/ORCHESTRATION.md` (Slice cycle steps 3–5, Reviewers table and the "Codex is
 evidence" bullet), `.claude/agents/implementer.md`, `.claude/agents/lead.md`

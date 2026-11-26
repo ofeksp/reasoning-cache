@@ -5,7 +5,7 @@ in flight and not yet captured by `PLAN.md`, `ARCHITECTURE.md` or the milestone 
 manager can be compacted or respawned without losing state. Update it once per milestone and at
 compaction checkpoints (`docs/ORCHESTRATION.md`, Manager).
 
-Last updated: 2026-11-26, 08a #198 and 08d #192 merged (main aef9d7f); next 08e + tooling/06 leads, then the M5 cleanup slice (PLAN M5 row). Before that, orchestration round: #206 (rules simplified), #207 (mark-ready, propose-pr), #204 (tooling/05 context budget) merged; M5 leads still paused (08d #192, 08a #198).
+Last updated: 2026-11-26 late, 08a #198, 08d #192, tooling/06 #214, 08e1 #213 merged. Next: 08e2 (same lead as 08e1 if its context allows) + M5 cleanup slice in parallel. Actions over cap (3,357/1,500 min): CI off, local gates only; user told. Codex now 2-4 runs per slice (user told); re-measure after 5 code slices (ORCHESTRATION Reviewers). H7 seen working: leads report peaks; implementer r1 of 08e1 handed off at 265k.
 
 ## RESTART POINT 2026-11-26 (after the orchestration round; next session starts fresh with /manager)
 The user's order (2026-11-26): orchestration work first, then restart the session, then M5.
@@ -320,8 +320,6 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
 - **Active lead assignments** for `scripts/watch-leads` (label=pr:<n>|branch:<b>@<start epoch>):
   add one line per lead when spawning it, remove it at merge. Keep them in this
   paragraph (no blank line before them): `scripts/manager-status` reads them from here.
-  m5-08e1=pr:213@1795705852
-  tooling-06=pr:214@1795705852
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user
