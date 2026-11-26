@@ -266,7 +266,8 @@ needs the contract types of 08b and an `arc-build/src` export, so it waits too.
   parameter description, so it can refuse a value that carries more than its description says.
   Number words are matched after folding full-width letters, and the out-of-table list grows
   (`couple`, `score`, `several`, `-fold` words, Roman numerals of two or more letters); what no
-  list catches is a recorded residual guarded by E4.
+  list catches is a recorded residual guarded by E4. Record field names are exempt from the text-leaf rule: a record
+  slot never fast-accepts, so E4 always sees them.
 - [ ] **D6** Coverage: `witnessed` when the value tuple equals one of the entry's tested tuples
   (numbers by value), else `extrapolated`. It is reported and logged, never a miss by itself.
 - [ ] **D7** A served answer is a type only the check path can construct (private fields, a
@@ -393,7 +394,8 @@ needs the contract types of 08b and an `arc-build/src` export, so it waits too.
   sort, `O(k log k)` (amended in 08d review: the registry's search sorts; at the manifest cap's
   ~86k keys this is negligible next to the embedding), bounded by the manifest cap (D45 h, at most
   about 86k keys); the log keeps every score up to 4,096 keys (F1 test).
-- Value accounting and render: linear in question and template bytes (both capped); no regex
+- Value accounting and render: linear in question and template bytes up to an `O(n log n)` multiset
+  compare of their numerals (both capped; 08d round 2); no regex
   backtracking.
 - The guest run: D29 fuel, guest time, memory and D51 import budgets, unchanged.
 - Money: the per-serve cap (E6) and the M2 guard; S's share reserved first (test: a cache path
