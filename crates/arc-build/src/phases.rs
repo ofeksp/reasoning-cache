@@ -122,7 +122,10 @@ impl Builder {
             Phase::Parameters => Some(&s.parameters),
             Phase::Planning => Some(&s.plan),
             Phase::Extraction { .. } => Some(&s.extraction),
-            Phase::Judge { .. } | Phase::Implementation | Phase::Primitive { .. } => None,
+            Phase::Judge { .. }
+            | Phase::Implementation
+            | Phase::Equivalence
+            | Phase::Primitive { .. } => None,
         }
     }
 

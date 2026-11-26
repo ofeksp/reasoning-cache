@@ -334,7 +334,15 @@ approval and handoff; D67 (d) is written by 08e1 and completed by 08e2.
   the serve tests (1)–(13) through `serve()` end to end, which re-cover 08e1's cases in the
   flow, and E3's `answer-missing`/`answer-kind` (08d's `Checked::answer`, unit-tested there)
   in the flow. Each test asserts the outcome, the reason code and the calls per role; the log
-  record joins the assertions in 08f.
+  record joins the assertions in 08f. Also in 08e2, from 08e1's review: a cancelled serve's
+  `MeterBusy` is reported as its own error, and S's stop reason stays escaped in error text
+  (security, informational); `Phase::Equivalence` replaces the equivalence call's
+  `Phase::Extraction { round: 0 }` label if `crates/arc-build/src/error.rs` is approved (PLAN
+  follow-up).
+  And (manager, 2026-11-26, PLAN follow-up): whether `SourceAnswer.cost` can be zero when S's
+  reply names a model outside the price table, shown by a test and fixed if real (a served S
+  answer must carry its real cost, or the guard's, never zero for a paid call); the PR removes
+  that follow-up row from `docs/PLAN.md`.
 - [ ] **E1** A serve session is opened from a store directory, the user's store key and a serve
   environment (one client for T and S, the embedder and its identity, host and context limits,
   the calibration); opening loads the cache (C2), and refuses before any call a T model that
@@ -464,6 +472,11 @@ handoff; D67 (e) is written by 08f1 and completed by 08f2.
   counts, fast accept used, equivalence verdict, coverage, answer-kind result, T/S model ids,
   per-role cost, and per-step milliseconds. Fields that need what was not obtained (the digest
   before the store key was read, IS1 numbers before IS1 ran) are absent, never substituted.
+  **Added in 08e2 review:** the per-role cost is what the guard settled. Today a refused T call
+  (extraction or equivalence) is reported at T's full estimate, because the build budget charges
+  the estimate on any error. The log, and `Served.cost`, must carry the guard's settled charge,
+  while the cap accounting stays conservative (deferred from #217, Codex B2; needs
+  `arc-build` `phases.rs`/`cost.rs`).
 - [ ] **F2** Raw text (the question, the values, the equivalence differences, S's answer line,
   a `cache-fault` cause) is written only when the caller enables it (`arc serve
   --log-raw-question`). Every record, raw or not, passes `arc-llm`'s secret scan, and a scan of
@@ -516,7 +529,11 @@ handoff; D67 (e) is written by 08f1 and completed by 08f2.
   which questions reach paid calls); embedder set up as D63; live = `live_from_env` behind
   `ARC_LIVE=1`, key and `ARC_BUDGET_USD`; replay = the replay client (free, a miss is an error).
   Order: parse, environment, inputs, embedder, client (live gate), store key, open, serve; every
-  refusal before the client sends nothing.
+  refusal before the client sends nothing. **Added in 08e2 review (owner: 08g's lead):** the
+  session's `ARC_RECORD` and run-cap refusals (E1) read the environment lookup, not the client,
+  so 08g builds the client and calls `open` from the same environment. Better still, it adds
+  `LlmClient::is_recording()` and `run_cap()` in `arc-llm` and has `open` check the client
+  itself (deferred from #217, Codex B1, security m1).
 - [ ] **G2** Output: first stdout line `outcome hit` or `outcome fallback reason=<code>`, then
   labelled lines (entry, scores, values, answer, coverage, the named results (at most 64, each
   cut at 1 KiB), narration capped at 64 lines / 16 KiB, cost); every untrusted string escaped (`display_safe`). Exit 0 when an answer was served (hit or
@@ -606,8 +623,10 @@ Each serve test asserts the outcome, the reason code, the calls per role and the
   trap `cache-fault`; (9) recorded T failures → S; a missing T fixture with a present S fixture
   → error, exit 1 (`missing_t_fixture_with_present_s_fixture_exits_one`); (10) primitives
   exhaust the cache share → `cache-cap`, S still paid; S's worst case above the cap → refused,
-  no call; the guard's run headroom equal to S's estimate with T already settled → `budget`
-  error, nothing served (`fallback_with_run_headroom_equal_to_source_estimate`); (11) S
+  no call; the guard's run headroom one micro-dollar below S's estimate with T already settled
+  → `budget` error, nothing served, while headroom equal to the estimate admits S (the guard
+  refuses only `spent + estimate > cap`; amended in 08e2 review)
+  (`fallback_with_run_headroom_equal_to_source_estimate`); (11) S
   truncated, refused, empty, oversized → error; (12) T model mismatch refused at open, no call; a
   live session with `ARC_RECORD` set or a run cap below the serve cap refused at open; (13) a root that returns the
   seed answer for every input is **served** on a new-numbers variant when its answer has the
@@ -718,6 +737,9 @@ the text above amended in one pass (no second round, per the cycle).
   paragraph's clarifications (equivalence errors, host-checked E4 limits, unpriced S, pipeline
   caps, the guard-headroom residual, run-cap refusal in 08e2, E3 tests in the flow) and Bounds'
   money line. Codex not run: the amendment changes no criterion.
+- **08e2** (round 1 at `36767d7`, round 2 at `60a8176`, PR #217): no second spec review for the
+  small 08e2 additions (manager). Review amendments: test (10)'s headroom text (above), and the
+  F1 and G1 additions owning the two deferrals.
 - **08f split** (PR #223; `reviewer-spec` and Codex `spec` on `f1d2b5f94d5a3fb8f17c20408609bc4d24cf398f`,
   no second round): `reviewer-spec`
   (https://github.com/ofeksp/reasoning-cache/pull/223#issuecomment-7203378174): 0 blockers,
