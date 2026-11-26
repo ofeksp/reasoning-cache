@@ -412,9 +412,8 @@ handoff; D67 (e) is written by 08f1 and completed by 08f2.
   fields a record has (F1) and who writes it.
 - **08f2, the record:** F1's fields from every serve through `serve()` (hit, fallback and an
   error after the question checks began), F2's setting (raw text off unless the caller enables
-  it), F4's "a log failure changes neither the answer nor the error": the session returns the
-  serve's result and, beside it, the log write's own result for the caller to report (08g prints
-  it), and 08e2's addition to F1 (the per-role cost is what the guard settled; a call whose cost
+  it), F4's "a log failure changes neither the answer nor the error" (a caller can observe a log
+  failure and still receives the original answer or serve error; 08g prints the failure), and 08e2's addition to F1 (the per-role cost is what the guard settled; a call whose cost
   the guard settled at its estimate is reported at the estimate, so the report is never under
   the charge, and the per-serve cap's accounting stays at least as conservative as today, with a
   test of each). The serve result gains what the record needs and the reviewers of #217 found
@@ -423,7 +422,12 @@ handoff; D67 (e) is written by 08f1 and completed by 08f2.
   (a `cache-fault` cause, D67 d) can carry question values through the guest, so it is raw text
   (logged only with the setting); the non-raw record names the fault's class. 08f2 also gives
   08g a public way to build the record of an error outside `serve()` (outcome `error`, its
-  reason code, the question's byte length, the digest when the store key was read). Each serve
+  reason code, the question's byte length, the digest when the store key was read). A question
+  refused for its size (blank or over `max_query_bytes`) is logged with its byte length and
+  reason only: no digest and no raw text, so a library caller's oversized string is not hashed,
+  copied or scanned (Codex spec review M3). A session that logs refuses at open a store that the
+  store-path function refuses for its log directory, so the library cannot log into a store
+  either (Codex M1). Each serve
   test (1)–(13) gains a record assertion (outcome, reason, per-role cost) through one shared
   helper; the field tests and the secret gate through a whole serve are 08f2's own. **Split
   point if it overruns:** the settled-cost report (`arc-build` `cost.rs`/`phases.rs` and its
@@ -455,8 +459,9 @@ handoff; D67 (e) is written by 08f1 and completed by 08f2.
   before the store key was read, IS1 numbers before IS1 ran) are absent, never substituted.
 - [ ] **F2** Raw text (the question, the values, the equivalence differences, S's answer line,
   a `cache-fault` cause) is written only when the caller enables it (`arc serve
-  --log-raw-question`). Every record, raw or not, passes `arc-llm`'s secret scan before it is
-  written: a hit in the raw part drops the raw part; a hit in the non-raw part (cache text, model
+  --log-raw-question`). Every record, raw or not, passes `arc-llm`'s secret scan, and a scan of
+  the other credential formats this project uses (Hugging Face `hf_` tokens; Codex spec review
+  B3), before it is written: a hit in the raw part drops the raw part; a hit in the non-raw part (cache text, model
   ids) writes only `time`, `outcome`, `reason` and the mark; either way the record says so (a
   pasted key in a question is never persisted; spec review; the non-raw case amended in the 08f
   split).
@@ -470,12 +475,19 @@ handoff; D67 (e) is written by 08f1 and completed by 08f2.
   `0700` (a missing `reasoning-cache` parent `0700` too, as D45) and must be owned by the
   effective user with no group or world bits; the parent passes D45's directory check (owner,
   not group or world writable). Files are `0600`, regular, owned by the user, no group or world
-  bits, opened relative to the opened directory without following links, so a directory swapped
-  after its check is not written through. Anything else is refused as a log failure that names
+  bits, with exactly one link (a hard link to another file is refused before any append or
+  rotation, so an alias of, say, the store key is never written; Codex B5), opened relative to
+  the opened directory without following links, so a directory swapped after its check is not
+  written through. Anything else is refused as a log failure that names
   the path (so the user can remove it), never repaired or followed. Concurrent writers (two
   processes, tested with real processes and a small test cap) never interleave, split or lose a
   record, nor lose a rotation; whatever coordinates them survives a rotation (it is not a file
   that rotation renames), and any extra file it uses has the files' checks and holds no data.
+  Waiting for another writer is bounded (at most 2 s), then the append is a log failure, so a
+  stuck writer never holds back a served answer (Codex M2). A last line without its newline (an
+  append that failed or was interrupted) is never extended: the next append under the lock first
+  restores the file to its last complete line, so every complete record stays readable (Codex
+  M4).
 - [ ] **F4** A log failure is reported on stderr and changes neither the answer nor the exit code;
   the log is outside every store, so serving never writes a cache: a store path equal to,
   inside, or containing the serve-log directory is refused by `arc build` and `arc serve`
@@ -510,7 +522,8 @@ handoff; D67 (e) is written by 08f1 and completed by 08f2.
 - [ ] **G5** (from the 08f split) `arc build` and `arc serve` call 08f1's store-path function on
   the resolved store path after the inputs are read and before the embedder, the client or any
   write (D53 d's order), and refuse as a usage-level setup error (exit 1, nothing sent or
-  written); `arc serve` prints a log failure on stderr, escaped, and keeps its exit code (F4); an
+  written, and no log record: the log destination is the refused store, so the refusal goes to
+  stderr only; Codex spec review M1); `arc serve` prints a log failure on stderr, escaped, and keeps its exit code (F4); an
   error after the question was read but before or at `open` (a store key that cannot be read, a
   refused open) is logged through 08f2's error record, with the digest when the key was read.
 
@@ -600,10 +613,17 @@ Each serve test asserts the outcome, the reason code, the calls per role and the
   appends from two processes stay whole lines; a store inside the log directory refused
   (the function in 08f1; `serve_log_directory_cannot_be_used_as_store` through the CLI is
   08g's, G5). The secret gate: 08f1 on the writer, 08f2 through a whole serve.
+  From the 08f spec review (08f1): a hard-linked log file refused with its target unchanged
+  (`hardlinked_log_is_refused_and_target_bytes_are_unchanged`); a lock held past the wait bound
+  is a log failure; a partial last line is not joined (`partial_append_then_reopen_preserves_complete_json_lines`);
+  a synthetic `hf_` token in raw text dropped. 08f2: an oversized question logged without a
+  digest (`oversized_question_is_rejected_without_hashing_or_scanning_its_body`); the log error
+  beside an answer.
 - 08a: every existing `args.rs` test unchanged on clap; a clap error never printed raw.
 - 08g: `e2e_serve_cli` (G4) and the usage errors (missing `--calibration`, exit 2); a live serve
   with a group-writable calibration refused before the client.
-  G5: `serve_log_directory_cannot_be_used_as_store` (both commands); a log failure (an
+  G5: `serve_log_directory_cannot_be_used_as_store` (both commands; the refused store, existing
+  log files included, unchanged byte for byte); a log failure (an
   unwritable log directory) leaves the answer and exit 0; a refused open leaves one error record.
 
 ## Platform-specific tests
@@ -691,3 +711,19 @@ the text above amended in one pass (no second round, per the cycle).
   paragraph's clarifications (equivalence errors, host-checked E4 limits, unpriced S, pipeline
   caps, the guard-headroom residual, run-cap refusal in 08e2, E3 tests in the flow) and Bounds'
   money line. Codex not run: the amendment changes no criterion.
+- **08f split** (PR #223; `reviewer-spec` and Codex `spec` on `f1d2b5f94d5a3fb8f17c20408609bc4d24cf398f`,
+  no second round): `reviewer-spec`
+  (https://github.com/ofeksp/reasoning-cache/pull/223#issuecomment-7203378174): 0 blockers,
+  3 majors, 10 minors, all taken: 08g's duties became G5 and its tests (M1), 08f2 gives 08g an
+  error-record constructor (M2), F2 and F3 rewritten to match the split (M3); the writer's input
+  shape and marks, cut order, test cap, lock survival, directory checks, the digest kept inside
+  `StoreKey`, `..` and case on macOS, the `Fallback::detail` cause as raw text, test ownership,
+  08g's `Cargo.toml` (minors). Codex `spec` (whole spec, report in the PR): 5 blockers, 8 majors,
+  1 minor. Taken for 08f: B3 (`hf_` tokens scanned), B5 (hard links refused), M1 (no record into
+  a refused store; sessions refuse an overlapping store), M2 (bounded lock wait), M3 (oversized
+  questions logged without digest), M4 (partial last line), minor (observable F4 contract). M5
+  (test 10's boundary) was already fixed by #217. Outside 08f, forwarded to the manager
+  unconfirmed: B1 (a template whose wording differs from the seed's operator can authorise a
+  witnessed hit), B2 (whitespace folding in D5's fast accept), M6 (D4 vs D67 c literal-quantity
+  pairing), M7 (D49 tolerance on the margin) for the 08d code; B4 (calibration ACLs on macOS)
+  and M8 (S text without an answer line in G2) for 08g.
