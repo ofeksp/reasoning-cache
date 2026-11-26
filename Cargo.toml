@@ -29,6 +29,10 @@ aho-corasick = { version = "1.1.5", default-features = false, features = ["std"]
 # only from in-memory bytes (`candle_core::safetensors::load_buffer`), never mmap.
 candle-core = { version = "=0.11.1", default-features = false }
 candle-nn = { version = "=0.11.1", default-features = false }
+# Argument parser of `arc` (M5/08a, D53 a amended): `try_*` parsing only, its error text is
+# never printed. No default features: no color, help, usage or suggestions; `error-context`
+# only so a refused argument can be named in our own escaped message.
+clap = { version = "4.6.10", default-features = false, features = ["std", "error-context"] }
 # Safe `getuid` / `geteuid`, `O_NOFOLLOW` and `O_NONBLOCK`: budget ledger ownership checks and the
 # model-file opens of `arc-embed` (Unix only).
 rustix = { version = "1.1", default-features = false, features = ["fs", "param", "process", "std"] }
@@ -44,9 +48,6 @@ indexmap = "2.14.2"
 # Unicode general category (Cf check on B-written descriptions, D37). Already in the tree via
 # `url` -> `idna`; data compiled in, no network.
 icu_properties = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
-# Argument lexer of `arc` (M4/06b): arguments as OS strings, and no messages of its own that
-# would echo argument text unescaped. MIT, no dependencies.
-lexopt = "0.3.2"
 jiff = { version = "0.2.43", default-features = false, features = ["serde", "std"] }
 pollster = "1.0.3"
 # Token pass of the D30 source gate; `span-locations` gives line/column for `SourceError`.
