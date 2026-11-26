@@ -242,15 +242,15 @@ async fn a_failed_stage2_value_holding_a_secret_is_withheld_from_the_error() {
 // ---- fix round 1 (09a r2) ----
 
 /// A key no marker matches, built at run time (no source line holds it): the API key a test
-/// client is given ([`LlmClient::with_test_key`]), so only that client's scan finds it.
+/// client is given ([`LlmClient::fake_with_test_key`]), so only that client's scan finds it.
 fn test_key(which: &str) -> String {
     ["key", which, "SYNTHETIC", "4242"].concat()
 }
 
 /// A fake client over `fake` whose scan also finds `key` (as a live client finds its own).
 fn keyed(fake: &Arc<FakeTransport>, key: &str) -> Arc<LlmClient> {
-    let client = LlmClient::fake(RoleConfigs::defaults(), Arc::clone(fake));
-    Arc::new(client.with_test_key(key))
+    let roles = RoleConfigs::defaults();
+    Arc::new(LlmClient::fake_with_test_key(roles, Arc::clone(fake), key))
 }
 
 /// `text` holds neither the marker nor `key`.
@@ -349,16 +349,25 @@ async fn a_clean_build_reports_and_logs_no_drop() {
     assert!(!logs.contains("dropped"), "{logs}");
 }
 
-/// T1: in the last attempt, J's critique quoting a marker fails Stage 2; the build fails with
-/// the root failure, and the critique is withheld from its `Display` and `Debug`.
+/// T1: in the last attempt, J's critique quoting a marker fails Stage 2 (Stage 1 passed; T's
+/// values differ from the seed's, so J judges a fresh run); the build fails with the root
+/// failure, and the critique is withheld from its `Display` and `Debug`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_judge_critique_holding_a_secret_is_withheld_from_the_error() {
     let rig = Rig::new(cfg(1));
-    let models = attempt_replies(&analysis(), ENTRY_RS);
+    let mut models = attempt_replies(&analysis(), ENTRY_RS);
+    models.push(extracted(30, 0.5));
     let critique = fail(&[format!("the answer leaks {}", marker()).as_str()]);
-    rig.script(&models, &[PASS, PASS, PASS, critique.as_str()]);
+    rig.script(&models, &[PASS, PASS, PASS, PASS, critique.as_str()]);
     let e = err(rig.build().await);
-    assert!(matches!(&e.error, BuildError::RootFailed { .. }), "{e:?}");
+    let BuildError::RootFailed { failure, .. } = &e.error else {
+        panic!("{e:?}")
+    };
+    assert_eq!(failure.stage, RootStage::Extraction { round: 0 }, "{e:?}");
+    let RootFailReason::JudgeFailed { critiques, .. } = &failure.reason else {
+        panic!("{e:?}")
+    };
+    assert_eq!(critiques, &[WITHHELD.to_owned()]);
     assert!(e.to_string().contains("withheld"), "{e}");
     clean(&e.to_string());
     clean(&format!("{e:?}"));
@@ -508,5 +517,47 @@ async fn the_save_refuses_the_primitives_clients_key() {
         "{e:?}"
     );
     assert!(!rig.store().join(MANIFEST_FILE).exists());
+    clean_of(&e.to_string(), &key);
+}
+
+/// Codex r2 3: a diagnostic that is itself a response body, holding a key only by rebuilding
+/// its text blocks (each block one half), is withheld: each text is checked as the JSON string
+/// it is and also as it stands (backslashes left out, so prose with one stays readable).
+#[test]
+fn a_diagnostic_holding_a_key_split_across_text_blocks_is_withheld() {
+    let mut rig = Rig::new(cfg(1));
+    let key = test_key("blocks");
+    rig.env.judge = keyed(&rig.judge, &key);
+    let (a, b) = key.split_at(key.len() / 2);
+    let body = format!(
+        r#"{{"id":"msg_1","content":[{{"type":"text","text":"{a}"}},{{"type":"mystery","data":{{"text":"w"}}}},{{"type":"text","text":"{b}"}}],"usage":{{}}}}"#
+    );
+    let benign = r"the root returned \frac{1}{2}".to_owned();
+    let e = withheld(
+        &rig.env,
+        RootFailReason::JudgeFailed {
+            member: 0,
+            critiques: vec![body, benign.clone()],
+        },
+    );
+    let BuildError::RootFailed { failure, .. } = &e else {
+        panic!("{e:?}")
+    };
+    let RootFailReason::JudgeFailed { critiques, .. } = &failure.reason else {
+        panic!("{failure:?}")
+    };
+    assert_eq!(critiques, &[WITHHELD.to_owned(), benign]);
+}
+
+/// Codex r2 5: a provenance field holding a key only the separate primitives client knows (the
+/// declared source model) is refused before any call, as one either build client knows is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provenance_holding_the_primitives_clients_key_is_refused_before_any_call() {
+    let key = test_key("source");
+    let mut rig = rig_keyed(Keyed::Primitives, &key);
+    rig.env.source_model = Some(key.clone());
+    let e = err(rig.build().await);
+    assert!(matches!(&e.error, BuildError::InvalidInput { .. }), "{e:?}");
+    assert_eq!(rig.requests(), (0, 0, 0));
     clean_of(&e.to_string(), &key);
 }

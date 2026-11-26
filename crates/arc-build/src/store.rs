@@ -223,11 +223,21 @@ impl Provenance {
 
     /// This provenance, whose save scan ([`CacheStore::save`]) also consults `client`'s
     /// ([`LlmClient::may_contain_secret`]): a build's separate primitives client (D68 b,
-    /// 09a Codex 5), whose key no other client knows. Its model ids are not recorded.
-    #[must_use]
-    pub fn also_scanned_by(mut self, client: &Arc<LlmClient>) -> Self {
+    /// 09a Codex 5), whose key no other client knows. Its model ids are not recorded; the
+    /// recorded fields are checked against its scan now, as [`Self::new`] checks them against
+    /// the build clients'.
+    ///
+    /// # Errors
+    /// [`StoreError::Provenance`] when the provenance may hold a secret by `client`'s scan;
+    /// [`StoreError::Serialize`] if it cannot be serialised.
+    pub fn also_scanned_by(mut self, client: &Arc<LlmClient>) -> Result<Self, StoreError> {
+        let text = serde_json::to_string(&self.json).map_err(StoreError::Serialize)?;
+        if client.may_contain_secret(&text) {
+            let problems = vec!["it may hold a secret (an API key)".to_owned()];
+            return Err(StoreError::Provenance { problems });
+        }
         self.scanners.push(Arc::clone(client));
-        self
+        Ok(self)
     }
 
     /// `role`'s model id and fallback chain (S, B, J, T; `None` for G, which a build has not).

@@ -811,7 +811,7 @@ fn prepare(env: &BuildEnv, recorder: Arc<Recorder>) -> Result<Prepared, BuildErr
         .map_err(|e| invalid(e.to_string()))?;
     // The save scans with every configured client (Codex 5), the primitives' too.
     if let Some((client, _)) = &env.primitives {
-        provenance = provenance.also_scanned_by(client);
+        provenance = (provenance.also_scanned_by(client)).map_err(|e| invalid(e.to_string()))?;
     }
     Ok(Prepared {
         budget,
@@ -1039,10 +1039,13 @@ const WITHHELD: &str = "(withheld: it may hold a secret)";
 /// quoting them (a contract violation, run feedback, a critique); any that may hold a secret
 /// is withheld from the error, and the extracted values are dropped if they may hold one.
 fn withhold_secrets(env: &BuildEnv, failure: &mut RootFailure) {
-    // Each text as the JSON string it is (Codex 9): raw prose with a backslash is not valid
-    // JSON, which a live client's scan counts as a possible key.
+    // Each text as the JSON string it is, and as it stands with its backslashes left out
+    // (Codex 9, Codex r2 3): raw prose with a backslash is not valid JSON, which a live
+    // client's scan counts as a possible key, while a text that is itself a response body can
+    // hold a key only its scan of the raw text rebuilds (from the body's text blocks).
+    let hit = |t: &str| json_secret(env, t) || may_hold_secret(env, &t.replace('\\', ""));
     let scrub = |texts: &mut dyn Iterator<Item = &mut String>| {
-        for text in texts.filter(|t| json_secret(env, t.as_str())) {
+        for text in texts.filter(|t| hit(t)) {
             WITHHELD.clone_into(text);
         }
     };
