@@ -530,7 +530,8 @@ async fn the_save_refuses_the_primitives_clients_key() {
 /// Codex r2 3 and 09a r3 (C1): a diagnostic that is itself a response body, holding a key
 /// only by rebuilding its text blocks (each block one half), is withheld, also when one half
 /// writes a character as a JSON `\uXXXX` escape (only the scan of the text as it stands
-/// rebuilds it), and so is the key with a literal backslash-`n` inserted (security r2 i1). A
+/// rebuilds it), and so is the key with a literal backslash-`n` inserted (security r2 i1),
+/// and a valid JSON text whose decoded string keeps a backslash inside a marker (Codex r3 2). A
 /// benign text with a backslash is withheld as well (the accepted residual, D68 b); a plain
 /// one stays readable.
 #[test]
@@ -549,6 +550,10 @@ fn a_diagnostic_holding_a_key_split_across_text_blocks_is_withheld() {
     let escaped = format!("\\u{:04x}{}", u32::from(first), chars.as_str());
     let (a1, a2) = a.split_at(2);
     let inserted = format!(r"{a1}\n{a2}{b}");
+    // Valid JSON whose decoded text keeps a backslash inside a marker (Codex r3 2): only the
+    // backslash-free scan finds it.
+    let m = marker();
+    let in_json = format!(r#"{{"note":"{}\\{}"}}"#, &m[..2], &m[2..]);
     let plain = "the root returned 1/2".to_owned();
     let e = withheld(
         &rig.env,
@@ -558,6 +563,7 @@ fn a_diagnostic_holding_a_key_split_across_text_blocks_is_withheld() {
                 body(a, b),
                 body(a, &escaped),
                 inserted,
+                in_json,
                 r"the root returned \frac{1}{2}".to_owned(),
                 plain.clone(),
             ],
@@ -570,8 +576,12 @@ fn a_diagnostic_holding_a_key_split_across_text_blocks_is_withheld() {
         panic!("{failure:?}")
     };
     let w = WITHHELD.to_owned();
-    assert_eq!(critiques, &[w.clone(), w.clone(), w.clone(), w, plain]);
+    assert_eq!(
+        critiques,
+        &[w.clone(), w.clone(), w.clone(), w.clone(), w, plain]
+    );
     clean_of(&format!("{e:?}"), &key);
+    clean(&format!("{e:?}"));
 }
 
 /// Codex r2 5: a provenance field holding a key only the separate primitives client knows (the

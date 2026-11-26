@@ -1039,13 +1039,18 @@ const WITHHELD: &str = "(withheld: it may hold a secret)";
 /// quoting them (a contract violation, run feedback, a critique); any that may hold a secret
 /// is withheld from the error, and the extracted values are dropped if they may hold one.
 fn withhold_secrets(env: &BuildEnv, failure: &mut RootFailure) {
-    // A text is withheld when either scan form flags it (09a r3, C1): as it stands (a text
-    // that is itself a response body can hold a key only that scan rebuilds, from the body's
-    // text blocks with their escapes decoded), or as the JSON string it is (a key written
-    // with escapes in plain prose). Fail safe: raw prose with a backslash is not valid JSON,
-    // which a live client's scan counts as a possible key, so a benign backslash diagnostic
-    // may be withheld too (Codex 9's case, an accepted residual recorded in D68 b).
-    let hit = |t: &str| may_hold_secret(env, t) || json_secret(env, t);
+    // A text is withheld when any scan form flags it (09a r3, C1): as it stands (a text that
+    // is itself a response body can hold a key only that scan rebuilds, from the body's text
+    // blocks with their escapes decoded), as the JSON string it is (a key written with escapes
+    // in plain prose), or with its backslashes left out (valid JSON whose decoded text keeps a
+    // backslash inside a key, Codex r3 2). Fail safe: raw prose with a backslash is not valid
+    // JSON, which a live client's scan counts as a possible key, so a benign backslash
+    // diagnostic may be withheld too (Codex 9's case, an accepted residual recorded in D68 b).
+    let hit = |t: &str| {
+        may_hold_secret(env, t)
+            || json_secret(env, t)
+            || (t.contains('\\') && may_hold_secret(env, &t.replace('\\', "")))
+    };
     let scrub = |texts: &mut dyn Iterator<Item = &mut String>| {
         for text in texts.filter(|t| hit(t)) {
             WITHHELD.clone_into(text);
