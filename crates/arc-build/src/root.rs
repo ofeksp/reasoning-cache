@@ -91,6 +91,30 @@ pub struct EntryRecord {
     pub tested: Vec<Vec<Value>>,
 }
 
+impl EntryRecord {
+    /// Tests only: a record with these serve-relevant fields, no component (an empty path, a
+    /// zero digest), for other crates' tests (feature `test-support`; D67 c).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_tests(
+        template: &str,
+        parameters: Vec<ParameterSpec>,
+        contracts: Contracts,
+        answer_output: Option<&str>,
+        tested: Vec<Vec<Value>>,
+    ) -> Self {
+        Self {
+            root: "root".to_owned(),
+            component: PathBuf::new(),
+            digest: ComponentDigest([0; 32]),
+            template: template.to_owned(),
+            parameters,
+            contracts,
+            answer_output: answer_output.map(str::to_owned),
+            tested,
+        }
+    }
+}
+
 /// A root that passed Stage 1 and every Stage 2 round (D44 a). Only
 /// [`Builder::validate_root`] makes one, so [`EntryPoints::register`] cannot be given a root,
 /// template or query that were not validated together:

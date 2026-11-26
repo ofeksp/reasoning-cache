@@ -123,7 +123,8 @@ pub fn check(contracts: &Contracts, values: &[&Value]) -> Vec<Violation> {
 /// [`check`] on T's payload `outputs` (keyed by description), read in slot order by
 /// `descriptions` (a missing one is checked as `null`). When the values fit, every `integer`
 /// leaf is rewritten as a JSON integer ([`canonicalize`]), so the root is dispatched on `3`, not
-/// `3.0`. Stage 2 and serve call this one function.
+/// `3.0`. Stage 2 calls it; serve checks slot by slot with [`check_value`] (to report each
+/// value, D67 c), then [`check`] and [`canonicalize`].
 #[must_use]
 pub fn check_outputs(
     contracts: &Contracts,
@@ -165,8 +166,10 @@ pub fn canonicalize(contract: &Contract, value: &mut Value) {
 }
 
 /// The first rule `value` breaks under `contract` (shape and sizes, record names, then each
-/// leaf's kind and bounds, in order), named by `what`; `None` when it fits.
-fn check_value(contract: &Contract, value: &Value, what: &str) -> Option<Violation> {
+/// leaf's kind and bounds, in order), named by `what`; `None` when it fits. Public for serve's
+/// per-value results and its answer check (D67 c).
+#[must_use]
+pub fn check_value(contract: &Contract, value: &Value, what: &str) -> Option<Violation> {
     let type_error = |m: String| Some(Violation::new(ViolationKind::Type, m));
     let sized = |at: &str, n: usize, of: &str| {
         (!(1..=MAX_ELEMENTS).contains(&n)).then(|| {

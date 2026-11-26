@@ -1,0 +1,210 @@
+//! Regressions from the round-3 reviews of PR #192 (security R3-F1, tests m1, m2, n1 at
+//! 9b87208): D5 amended in round 3, the fast accept needs the entry's text values, taken
+//! together, to equal the text values at the same slots of one tested tuple. No lexical rule
+//! on a text value remains.
+
+use arc_build::Kind;
+use serde_json::{Value, json};
+
+use super::{entry, outputs, scalar};
+use crate::{Reason, check};
+
+const CAP: usize = 32 * 1024;
+
+const TEMPLATE: &str =
+    "{{1}} has {{2}} apples and buys {{3}} more. How many apples does {{1}} have?";
+
+fn named(tested: Vec<Vec<Value>>) -> std::sync::Arc<arc_build::EntryRecord> {
+    let n = scalar(Kind::Integer);
+    entry(TEMPLATE, vec![scalar(Kind::Text), n.clone(), n])
+        .tested(tested)
+        .build()
+}
+
+fn root() -> arc_core::Outputs {
+    std::iter::once(("answer".to_owned(), json!(8))).collect()
+}
+
+fn question(name: &str, had: u32, bought: u32) -> String {
+    format!("{name} has {had} apples and buys {bought} more. How many apples does {name} have?")
+}
+
+fn seed() -> Vec<Vec<Value>> {
+    vec![vec![json!("Eve"), json!(2), json!(1)]]
+}
+
+/// Checks `name` on the seed-only entry: it must pass every check, not fast-accept, and
+/// serve only through T's `Same` (no verdict is `equivalence-uncertain`).
+fn takes_the_equivalence_call(name: &str) {
+    let e = named(seed());
+    let values = outputs(&[json!(name), json!(5), json!(3)]);
+    let checked = check(&e, &question(name, 5, 3), values, CAP).unwrap();
+    assert!(!checked.fast_accept(), "{name}");
+    let answered = checked.answer(&root()).unwrap();
+    assert_eq!(
+        answered.accept(None).unwrap_err().reason,
+        Reason::EquivalenceUncertain,
+        "{name}"
+    );
+}
+
+// ---- security R3-F1: hyphen chains, scripts without spaces, compatibility letters ----
+
+#[test]
+fn security_round_3_names_take_the_equivalence_call() {
+    for name in [
+        "Tom-who-ate-them",
+        "Tom-whose-apples-were-all-stolen",
+        "Tom-who-then-loses-all-of-them",
+        "Tom's-sisters-who-share-them",
+        "汤姆的苹果后来全被偷了",
+        "トムは後で全部食べた",
+        "Tom-then-buys-𝐭𝐰𝐞𝐧𝐭𝐲-more",
+        "Tom-then-buys-ⓣⓦⓔⓝⓣⓨ-more",
+        "Tom-then-buys-ᴛᴡᴇɴᴛʏ-more",
+        "Tom-then-buys-tw\u{0435}nty-more",
+    ] {
+        takes_the_equivalence_call(name);
+    }
+}
+
+#[test]
+fn a_new_plain_name_takes_the_equivalence_call() {
+    // The intended cost of the round-3 rule: one T call for a name the build never tested.
+    for name in ["Ann", "Tom", "Jean-Luc", "O'Brien"] {
+        takes_the_equivalence_call(name);
+    }
+}
+
+// ---- positives ----
+
+#[test]
+fn the_seed_question_fast_accepts() {
+    let e = named(seed());
+    let values = outputs(&[json!("Eve"), json!(2), json!(1)]);
+    let c = check(&e, &question("Eve", 2, 1), values, CAP).unwrap();
+    assert!(c.fast_accept());
+    assert!(c.answer(&root()).unwrap().accept(None).is_ok());
+}
+
+#[test]
+fn witnessed_text_values_with_new_numbers_fast_accept() {
+    // Eve was tested with (2, 1); serving her with (5, 3) is extrapolated but fast-accepts.
+    let e = named(seed());
+    let values = outputs(&[json!("Eve"), json!(5), json!(3)]);
+    assert!(
+        check(&e, &question("Eve", 5, 3), values, CAP)
+            .unwrap()
+            .fast_accept()
+    );
+    // Any tested tuple may witness, not only the seed.
+    let name = "Tom-who-ate-them";
+    let e = named(vec![
+        vec![json!("Eve"), json!(2), json!(1)],
+        vec![json!(name), json!(4), json!(4)],
+    ]);
+    let values = outputs(&[json!(name), json!(5), json!(3)]);
+    assert!(
+        check(&e, &question(name, 5, 3), values, CAP)
+            .unwrap()
+            .fast_accept()
+    );
+}
+
+#[test]
+fn entries_without_text_slots_are_unchanged() {
+    let n = scalar(Kind::Integer);
+    let e = entry(
+        "Tom has {{1}} apples and buys {{2}} more. How many apples does he have?",
+        vec![n.clone(), n],
+    )
+    .tested(vec![vec![json!(2), json!(1)]])
+    .build();
+    let q = "Tom has 5 apples and buys 3 more. How many apples does he have?";
+    let c = check(&e, q, outputs(&[json!(5), json!(3)]), CAP).unwrap();
+    assert!(c.fast_accept());
+}
+
+// ---- tests m1: two text slots joined by `-` ----
+
+#[test]
+fn hyphen_joined_text_slots_take_the_equivalence_call_either_split() {
+    let (text, int) = (scalar(Kind::Text), scalar(Kind::Integer));
+    let e = entry(
+        "{{1}}-{{2}} owns {{3}} cars.",
+        vec![text.clone(), text, int],
+    )
+    .tested(vec![vec![json!("Ann"), json!("Lee"), json!(1)]])
+    .build();
+    let q = "Jean-Luc-Picard owns 2 cars.";
+    for (first, second) in [("Jean-Luc", "Picard"), ("Jean", "Luc-Picard")] {
+        let values = outputs(&[json!(first), json!(second), json!(2)]);
+        let c = check(&e, q, values, CAP).unwrap();
+        assert!(!c.fast_accept(), "{first} / {second}");
+    }
+    // The tested pair itself, with a new number, still fast-accepts.
+    let values = outputs(&[json!("Ann"), json!("Lee"), json!(2)]);
+    let c = check(&e, "Ann-Lee owns 2 cars.", values, CAP).unwrap();
+    assert!(c.fast_accept());
+}
+
+// ---- tests n1: the text values must come from one tuple ----
+
+#[test]
+fn text_slots_witnessed_by_different_tuples_take_the_equivalence_call() {
+    let (text, int) = (scalar(Kind::Text), scalar(Kind::Integer));
+    let e = entry(
+        "{{1}} and {{2}} share {{3}} apples equally. How many apples does each get?",
+        vec![text.clone(), text, int],
+    )
+    .tested(vec![
+        vec![json!("Tom and Jerry"), json!("Eve"), json!(4)],
+        vec![json!("Ann"), json!("Jerry and Bob"), json!(4)],
+    ])
+    .build();
+    let q = |a: &str, b: &str| {
+        format!("{a} and {b} share 6 apples equally. How many apples does each get?")
+    };
+    // One tuple witnesses both text values: fast accept.
+    for (first, second) in [("Tom and Jerry", "Eve"), ("Ann", "Jerry and Bob")] {
+        let values = outputs(&[json!(first), json!(second), json!(6)]);
+        let c = check(&e, &q(first, second), values, CAP).unwrap();
+        assert!(c.fast_accept(), "{first} / {second}");
+    }
+    // Each value witnessed at its slot, but by different tuples: the equivalence call.
+    let (first, second) = ("Tom and Jerry", "Jerry and Bob");
+    let values = outputs(&[json!(first), json!(second), json!(6)]);
+    let c = check(&e, &q(first, second), values, CAP).unwrap();
+    assert!(!c.fast_accept());
+    // The cross-tuple splits of tests n1: neither fast-accepts.
+    let question = q("Tom and Jerry", "Bob");
+    for (first, second) in [("Tom and Jerry", "Bob"), ("Tom", "Jerry and Bob")] {
+        let values = outputs(&[json!(first), json!(second), json!(6)]);
+        let c = check(&e, &question, values, CAP).unwrap();
+        assert!(!c.fast_accept(), "{first} / {second}");
+    }
+}
+
+// ---- the witness is the tuple's values at the same slots, compared by value ----
+
+#[test]
+fn a_tuple_witness_is_by_value_and_by_slot() {
+    let (text, int) = (scalar(Kind::Text), scalar(Kind::Integer));
+    let e = entry(
+        "{{1}} gives {{2}} {{3}} apples. How many apples does {{2}} have?",
+        vec![text.clone(), text, int],
+    )
+    .tested(vec![vec![json!("Ann"), json!("Bob"), json!(1)]])
+    .build();
+    // The tested values swapped between the slots are no witness.
+    let q = "Bob gives Ann 3 apples. How many apples does Ann have?";
+    let values = outputs(&[json!("Bob"), json!("Ann"), json!(3)]);
+    assert!(!check(&e, q, values, CAP).unwrap().fast_accept());
+    // Case differs: no witness.
+    let q = "ann gives Bob 3 apples. How many apples does Bob have?";
+    let values = outputs(&[json!("ann"), json!("Bob"), json!(3)]);
+    assert!(!check(&e, q, values, CAP).unwrap().fast_accept());
+    let q = "Ann gives Bob 3 apples. How many apples does Bob have?";
+    let values = outputs(&[json!("Ann"), json!("Bob"), json!(3)]);
+    assert!(check(&e, q, values, CAP).unwrap().fast_accept());
+}
