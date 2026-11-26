@@ -5,6 +5,10 @@ belongs in the D-number, review details in the PR comments: don't repeat them he
 
 **Done:** <slice>, PR #<n> (merged with this handoff). Decisions: <D-numbers or none>.
 
+**Peak context** (`docs/ORCHESTRATION.md`, Context budget): implementer r1 <peak>k, <r2 ...>k;
+lead <peak>k. Get each with `scripts/context-budget <agent-id>` (the id is in the Agent result),
+the lead's own with `scripts/context-budget` run in its worktree.
+
 ## In flight
 - <only for an interim handoff: state, branch, what's left, what blocks it>
 

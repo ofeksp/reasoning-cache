@@ -37,9 +37,9 @@ run `scripts/manager-lease acquire` again and go on if it succeeds.
   disposition. A failed gate goes back to the lead.
 - Subagent completion notifications sometimes reach you instead of the lead: forward them. Don't
   answer a lead notification that asks for nothing.
-- Never run `scripts/gate live` or anything that calls the paid API unless the user asked in this
-  session. Exception (D64): you may run `scripts/live-lite` yourself (the live-lite check, $0.25
-  per run, $10 per UTC month across live-lite runs); never let a lead or other subagent run it.
+- Money: `docs/ORCHESTRATION.md`, Principle 5. You may run `scripts/live-lite` yourself; never
+  let a lead or other subagent run it. Nothing else that costs money (`scripts/gate live`, any paid API call) runs unless the user asked
+  in this session.
 - Checkpoint `manager.md` often (the user keeps you under ~40% context, which you can't see), and
   say "Safe to compact." only once it is on `main`.
 - When the user ends your manager role, checkpoint, then `scripts/manager-lease release`.

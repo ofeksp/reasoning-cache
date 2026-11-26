@@ -14,6 +14,10 @@
 #                             is gone; a waiter prints the holder. Lock order: this target lock,
 #                             then the gate's slot (scripts/lib/gate-lib.sh).
 #   GATE_PR_NO_COMMENT=1      print the result but don't post it
+# The PR comment carries the gate's per-phase times. A `[build] target-dir` in a cargo config is
+# not read (the repo has none), and the caller's CARGO_BUILD_BUILD_DIR is ignored too. When the
+# gate finds no free slot within GATE_SLOT_WAIT (exit 75), gate-pr posts nothing and exits 75
+# ("not run, busy, rerun"): that says nothing about the head.
 # A failed script test's whole output is kept in <dir>.failed/ next to the log (GATE_SCRIPT_FAILED_DIR,
 # tooling/03), since <dir> itself is removed at the end.
 # The gate runs with GATE_NO_STAMP=1 (a throwaway worktree has no use for a pass stamp) and
