@@ -12,20 +12,34 @@
 #
 # Steps: check <file> (name, exists, not README.md/TEMPLATE.md, has a title); `git fetch origin`;
 # refuse if <file> already exists on origin/main (changing a proposal is out of scope) or branch
-# proposal/<slug> exists locally or on origin; `git worktree add -b proposal/<slug>` from
-# origin/main in a new `mktemp -d` dir; copy the file in; commit only it as
-# `docs(proposal): <title>` (+ trailers); `git push -u origin proposal/<slug>`; `gh pr create`
-# (title = the commit subject; body = the first paragraph under `## Problem` or `## Proposal`, at
-# most 3 lines, and `File: <file>`); then `scripts/merge-pr <n> <full-sha>` run inside the
-# worktree (standing approval for proposal-only PRs in CLAUDE.md; merge-pr runs gate docs). On
-# success it removes the worktree and the local branch and prints the PR URL. On a failure after
-# the worktree exists it keeps the worktree and prints its path and the failed step.
+# proposal/<yyyy-mm-dd>-<slug> (the file's basename, date included, so a slug can be reused on
+# another day: origin keeps merged proposal branches) exists locally or on origin;
+# `git worktree add -b <branch>` from origin/main (never the caller's HEAD) in a new `mktemp -d`
+# dir; copy the file in; commit only it as `docs(proposal): <title>` (+ trailers);
+# `git push -u origin <branch>`; `gh pr create` (title = the commit subject; body = the first
+# paragraph under `## Problem` or `## Proposal`, at most 3 lines, and `File: <file>`); then
+# `scripts/merge-pr <n> <full-sha>` run inside the worktree (standing approval for proposal-only
+# PRs in CLAUDE.md; merge-pr runs gate docs). If merge-pr exits non-zero, `gh pr view` tells
+# whether the PR got merged anyway (exit 7) or not (exit 6). On success it removes the worktree
+# and the local branch and prints the PR URL. On a failure after the worktree exists it keeps the
+# worktree and prints its path and the failed step.
 #
-# Exit codes: 0 merged, 2 bad <file> (name, missing, README/TEMPLATE, no title), 3 already exists
-# (the file on origin/main, or the branch locally or on origin), 4 a git step failed (fetch,
-# worktree, commit, push), 5 `gh pr create` failed, 6 merge-pr refused or failed, 64 usage.
+# Exit codes:
+#   0   merged; worktree and local branch removed
+#   2   bad <file>: name, missing, outside the repository, README/TEMPLATE, no title
+#   3   already exists: the file on origin/main, or the branch locally or on origin
+#   4   a git or file step failed: fetch, ls-remote, worktree add, mkdir/cp into the worktree,
+#       add, commit, push (nothing merged; worktree kept if it was created)
+#   5   `gh pr create` failed or printed no PR URL (PR may not exist; worktree kept)
+#   6   merge-pr refused or failed and the PR is not merged, or gh could not read its state
+#       (the message says which; worktree kept)
+#   7   the PR is MERGED, but merge-pr reported an error (exit status non-zero); worktree kept
+#   8   the PR is merged, but cleanup failed: the worktree or the local branch could not be
+#       removed (the message names what is left)
+#   64  usage
 # Test-only: PROPOSE_PR_MERGE_PR overrides the merge-pr command (default: scripts/merge-pr of the
-# worktree, i.e. origin/main's). Never set it outside scripts/tests/propose-pr.test.sh.
+# worktree, i.e. origin/main's), and only when PROPOSE_PR_TEST=1 is also set; otherwise it is
+# ignored. Only scripts/tests/propose-pr.test.sh sets them.
 set -euo pipefail
 
 usage() { sed -n '7,11p' "$0" >&2; exit 64; }
@@ -58,7 +72,7 @@ case "$base" in README.md | TEMPLATE.md) die 2 "$rel is not a proposal (README.m
 [[ "$rel" =~ ^docs/proposals/[0-9]{4}-[0-9]{2}-[0-9]{2}-([a-z0-9][a-z0-9-]*)\.md$ ]] ||
   die 2 "$rel is not docs/proposals/<yyyy-mm-dd>-<slug>.md (slug: lowercase letters, digits, -)"
 slug="${BASH_REMATCH[1]}"
-branch="proposal/$slug"
+branch="proposal/${base%.md}"
 title="$(sed -n 's/^# Proposal: *\(.*[^ ]\) *$/\1/p' "$abs" | head -n 1)"
 [[ -n "$title" ]] || die 2 "$rel has no '# Proposal: <title>' heading"
 subject="docs(proposal): $title"
@@ -106,8 +120,8 @@ fail() { exit "$1"; } # the EXIT trap reports the step and keeps the worktree
 git worktree add --quiet -b "$branch" "$wt" origin/main || fail 4
 made=1
 step="copy and commit $rel"
-mkdir -p "$wt/$(dirname "$rel")"
-cp "$abs" "$wt/$rel"
+mkdir -p "$wt/$(dirname "$rel")" || fail 4
+cp "$abs" "$wt/$rel" || fail 4
 msg="$tmp/msg"
 {
   printf '%s\n' "$subject"
@@ -131,15 +145,31 @@ n="${url##*/pull/}"
 echo "propose-pr: opened $url (head $sha)"
 
 step="scripts/merge-pr $n $sha"
-merge="${PROPOSE_PR_MERGE_PR:-scripts/merge-pr}"
-(cd "$wt" && "$merge" "$n" "$sha") || fail 6
+merge=scripts/merge-pr
+[[ "${PROPOSE_PR_TEST:-}" == 1 && -n "${PROPOSE_PR_MERGE_PR:-}" ]] && merge="$PROPOSE_PR_MERGE_PR"
+mrc=0; (cd "$wt" && "$merge" "$n" "$sha") || mrc=$?
+if ((mrc != 0)); then
+  state="$(cd "$wt" && gh pr view "$n" --json state --jq .state)" || state=""
+  case "$state" in
+    MERGED)
+      step="scripts/merge-pr $n $sha: PR #$n is merged, but merge-pr reported an error (exit $mrc)"
+      echo "propose-pr: PR #$n ($url) is merged, but merge-pr reported an error (exit $mrc)" >&2
+      fail 7 ;;
+    "") step="scripts/merge-pr $n $sha (exit $mrc; gh could not read PR #$n's state: check whether it merged)"; fail 6 ;;
+    *) step="scripts/merge-pr $n $sha (exit $mrc; PR #$n is $state)"; fail 6 ;;
+  esac
+fi
 
-step="cleanup"
-if git worktree remove "$wt"; then
-  rm -rf "$tmp"
-  git branch -q -D "$branch" || echo "propose-pr: warning: could not delete the local branch $branch" >&2
-else
-  echo "propose-pr: warning: the PR is merged, but the worktree $wt could not be removed (nor the local branch $branch)" >&2
+# Merged: from here on a failure is exit 8, reported here rather than by the EXIT trap.
+trap - EXIT
+if ! git worktree remove "$wt"; then
+  echo "propose-pr: PR #$n ($url) is merged, but cleanup failed: the worktree $wt could not be removed (nor the local branch $branch); remove them with: git worktree remove --force '$wt' && git branch -D '$branch'" >&2
+  exit 8
+fi
+rm -rf "$tmp"
+if ! git branch -q -D "$branch"; then
+  echo "propose-pr: PR #$n ($url) is merged, but cleanup failed: the local branch $branch could not be deleted" >&2
+  exit 8
 fi
 echo "propose-pr: merged PR #$n ($url) at $sha; worktree and local branch removed"
 echo "$url"

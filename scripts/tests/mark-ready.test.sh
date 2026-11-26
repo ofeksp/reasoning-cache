@@ -152,4 +152,13 @@ check "happy path again (r13)" 0 "$head2" 7 r13
 after="$(git -C "$repo" for-each-ref; cat "$repo/target/gate-stamp/test")"
 [[ "$before" == "$after" ]] && echo "ok   refs and stamp unchanged (no push, no gate run)" ||
   { echo "FAIL refs or stamp changed"; fail=1; }
+# A skip-worktree file hides a modification from `git status`: the working tree is not HEAD's tree,
+# and a stamp written for it must not let mark-ready post.
+reset_stub; pr OPEN "$head2"
+git -C "$repo" update-index --skip-worktree file
+echo hidden >"$repo/file"
+stamp
+check "skip-worktree change: stamp is for another tree than HEAD's" 3 "" 7 r1
+nothing_posted "skip-worktree change"
+git -C "$repo" update-index --no-skip-worktree file; git -C "$repo" checkout -q -- file
 exit "$fail"
