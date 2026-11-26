@@ -31,8 +31,12 @@ tokio = { workspace = true, features = ["rt"] }
 arc-build = { workspace = true, features = ["test-support"] }
 # The paid fake client (`BudgetGuard::for_tests`) for the guard-refusal tests.
 arc-llm = { workspace = true, features = ["test-support"] }
+# Signing a test store's manifest as the store key's owner (the open tests, 08e2 r2).
+hex.workspace = true
+hmac.workspace = true
 # The recording client's secret (the replay-miss test records S's fixture).
 secrecy.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 

@@ -12,7 +12,9 @@ use serde_json::{Value, json};
 
 use crate::Reason;
 use crate::check::{Answered, Checked, Equivalence, Fallback, ServedAnswer};
-use crate::error::{BoxError, Call, MAX_STOP_REASON, ServeError, SourceProblem, escaped};
+use crate::error::{
+    BoxError, Call, MAX_STOP_REASON, ServeError, SourceProblem, WITHHELD_STOP_REASON, escaped,
+};
 use crate::money::{ServeBudget, unpriced_problem};
 
 /// T's equivalence reply cap (E4; a host check after the schema, D61 f).
@@ -274,9 +276,17 @@ impl SourceCall {
         let problem = match &resp.stop_reason {
             StopReason::EndTurn => None,
             StopReason::MaxTokens => Some(SourceProblem::Truncated),
-            other => Some(SourceProblem::NotEndTurn {
-                stop: escaped(&String::from(other.clone()), MAX_STOP_REASON),
-            }),
+            other => {
+                // The whole stop reason is scanned before it is cut: a credential cut in half
+                // by the cap would pass a scan of what is left.
+                let full = String::from(other.clone());
+                let stop = if client.may_contain_secret(&full) {
+                    WITHHELD_STOP_REASON.to_owned()
+                } else {
+                    escaped(&full, MAX_STOP_REASON)
+                };
+                Some(SourceProblem::NotEndTurn { stop })
+            }
         };
         if let Some(problem) = problem {
             return Err(ServeError::Source(problem));

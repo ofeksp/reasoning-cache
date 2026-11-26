@@ -47,7 +47,7 @@ pub use check::{
     Accounting, Answered, Checked, Coverage, Fallback, MAX_ANSWER_BYTES, MAX_FAULT_DETAIL,
     ServedAnswer, ValueCheck, check,
 };
-pub use error::{BoxError, Call, MAX_STOP_REASON, ServeError, SourceProblem};
+pub use error::{BoxError, Call, MAX_STOP_REASON, ServeError, SourceProblem, WITHHELD_STOP_REASON};
 pub use flow::{Hit, Matching, Outcome, Served, SourceFallback};
 pub use model::{MAX_SOURCE_TEXT, SourceAnswer, answer_line, equivalence, extract};
 pub use money::{MaxServeCost, ServeBudget};

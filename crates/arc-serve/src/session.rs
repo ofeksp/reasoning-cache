@@ -10,7 +10,7 @@ use arc_build::{
     BuilderConfig, CacheStore, EmbedderIdentity, EntryRecord, FunctionLibrary, HostEnv, LoadEnv,
     LoadedCache, Provenance, ServeMeter, StoreError,
 };
-use arc_core::{ContextConfig, DescriptionRegistry};
+use arc_core::{ContextConfig, ContextError, DescriptionRegistry};
 use arc_embed::Embedder;
 use arc_host::{
     Executor, FunctionBuildConfig, HostConfig, HostError, LlmPrimitives, LlmPrimitivesConfig,
@@ -19,6 +19,7 @@ use arc_host::{
 use arc_llm::client::RECORD_ENV;
 use arc_llm::{BudgetConfig, BudgetError, LlmClient, MicroUsd, Role};
 
+use crate::error::BoxError;
 use crate::{Calibration, MaxServeCost};
 
 /// What a serve session runs with (E1): one client for T and S (every call through its M2
@@ -67,6 +68,10 @@ pub enum OpenError {
         /// `max_serve_cost`.
         cap: MicroUsd,
     },
+    /// The dispatched root's `Context` limits are invalid (checked as the build does, before
+    /// any call: a bad limit would turn every match into a host fault and a paid fallback).
+    #[error("the session's context limits: {0}")]
+    Context(#[source] ContextError),
     /// The guard's settings cannot be read.
     #[error("the guard's settings: {0}")]
     Guard(#[source] BudgetError),
@@ -88,7 +93,7 @@ pub enum OpenError {
     Primitives(#[from] LlmPrimitivesError),
     /// No async runtime, or the load task stopped.
     #[error("the session's runtime: {0}")]
-    Runtime(String),
+    Runtime(#[source] BoxError),
 }
 
 /// An open serve session (E1): serve questions with [`ServeSession::serve`], one at a time.
@@ -110,8 +115,8 @@ impl ServeSession {
     /// Opens the cache in `store` (signed with the user's store key) for serving under `env`,
     /// reading `ARC_RECORD` and `ARC_BUDGET_USD` through `lookup` (pass
     /// `|k| std::env::var(k).ok()`). Refused, before any call: a calibration of another
-    /// profile; on a paid client `ARC_RECORD` set (other than `0`) or a guard run cap below the
-    /// per-serve cap; any load refusal (C2); a T model or fallback chain other than the
+    /// profile; invalid `Context` limits; on a paid client `ARC_RECORD` set (other than `0`)
+    /// or a guard run cap below the per-serve cap; any load refusal (C2); a T model or fallback chain other than the
     /// manifest's `target`. A different S is allowed ([`Self::source_differs`]). Model
     /// primitives are on only when the manifest says the cache was built with them, on the
     /// session's client with [`LlmPrimitivesConfig::default`] (T's role, as at build); such a
@@ -168,7 +173,8 @@ impl ServeSession {
             exec,
             Arc::clone(&env.embedder),
             SourceGate::default(),
-            FunctionBuildConfig::new(dir),
+            // A serve builds nothing: no host toolchain is resolved (no `rustc -vV` at open).
+            FunctionBuildConfig::for_container(dir),
             dir.to_owned(),
         )
         .with_context_config(env.context);
@@ -204,6 +210,7 @@ fn preflight(env: &ServeEnv, lookup: &impl Fn(&str) -> Option<String>) -> Result
     if env.calibration.profile() != env.embedder_identity.profile() {
         return Err(OpenError::CalibrationProfile);
     }
+    env.context.validate().map_err(OpenError::Context)?;
     if !env.client.is_paid() {
         return Ok(());
     }
@@ -233,7 +240,7 @@ fn check_target(client: &LlmClient, provenance: &Provenance) -> Result<(), OpenE
 
 /// The current Tokio runtime (an error, not a panic, outside one).
 fn runtime() -> Result<tokio::runtime::Handle, OpenError> {
-    tokio::runtime::Handle::try_current().map_err(|e| OpenError::Runtime(e.to_string()))
+    tokio::runtime::Handle::try_current().map_err(|e| OpenError::Runtime(Box::new(e)))
 }
 
 /// Loads `store` with `exec`'s engine off the async threads.
@@ -253,6 +260,6 @@ async fn load(
     };
     let store = store.clone();
     let task = handle.spawn_blocking(move || store.load(&load_env));
-    let loaded = task.await.map_err(|e| OpenError::Runtime(e.to_string()))?;
+    let loaded = task.await.map_err(|e| OpenError::Runtime(Box::new(e)))?;
     Ok(loaded?)
 }

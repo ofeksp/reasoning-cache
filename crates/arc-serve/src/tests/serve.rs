@@ -30,6 +30,8 @@ use super::calls::{
 use super::dispatch::guest;
 use super::{contract, spec};
 use crate::flow::busy;
+
+mod opened;
 use crate::{
     Calibration, Call, Coverage, Hit, MaxServeCost, OpenError, Outcome, Reason, ServeEnv,
     ServeError, ServeSession, Served, SourceFallback, SourceProblem,
@@ -72,7 +74,7 @@ struct Fixture {
     package: &'static str,
     root: &'static str,
     inputs: &'static [&'static str],
-    outputs: &'static [&'static str],
+    outputs: Vec<&'static str>,
     record: EntryRecord,
 }
 
@@ -113,7 +115,7 @@ fn apples_with(answer: arc_build::Contract, output: &str) -> Fixture {
         package: "sum",
         root: "add two numbers",
         inputs: &["the first number", "the second number"],
-        outputs: &["the sum of the numbers"],
+        outputs: vec!["the sum of the numbers"],
         record: record(
             APPLES,
             &["the first number", "the second number"],
@@ -134,7 +136,7 @@ fn one_number(package: &'static str) -> Fixture {
         package,
         root: "double a number",
         inputs: &["the number"],
-        outputs: &["x"],
+        outputs: vec!["x"],
         record: record(
             "Double {{1}}.",
             &["the number"],
@@ -146,14 +148,15 @@ fn one_number(package: &'static str) -> Fixture {
 }
 
 /// The `seed-half` root as "A pen costs {{1}} dollars. What is half the price?" (seed 8),
-/// answering with `output` under `answer`.
-fn pen(answer: arc_build::Contract, output: &str) -> Fixture {
+/// answering with `output` (its one planned output, as the loader requires of an answer
+/// output, D67 b) under `answer`.
+fn pen(answer: arc_build::Contract, output: &'static str) -> Fixture {
     let price = contract(Kind::Number, Shape::Scalar, Some(0), None);
     Fixture {
         package: "seed-half",
         root: "halve a price",
         inputs: &["the number"],
-        outputs: &["the half", "the seed half"],
+        outputs: vec![output],
         record: record(
             "A pen costs {{1}} dollars. What is half the price?",
             &["the number"],
@@ -203,7 +206,7 @@ fn session_built_by(
             f.root.to_owned(),
             Arc::clone(&module),
             strings(f.inputs),
-            strings(f.outputs),
+            strings(&f.outputs),
             module.digest(),
         )],
     )
@@ -278,6 +281,23 @@ fn source(served: &Served) -> &SourceFallback {
 async fn fallback_reason(f: Fixture, question: &str, t: &[String]) -> (Reason, (usize, usize)) {
     let fake = Arc::new(FakeTransport::new());
     let s = session(f, &free_client(&fake));
+    fallback_on(&s, &fake, question, t).await
+}
+
+/// [`fallback_reason`] on `f`'s signed store, opened with [`ServeSession::open`].
+async fn opened_fallback(f: Fixture, question: &str, t: &[String]) -> (Reason, (usize, usize)) {
+    let fake = Arc::new(FakeTransport::new());
+    let (_store, s) = opened::opened(f, &free_client(&fake)).await;
+    fallback_on(&s, &fake, question, t).await
+}
+
+/// Serves `question` on `s` with T's `t` replies then S's answer.
+async fn fallback_on(
+    s: &ServeSession,
+    fake: &FakeTransport,
+    question: &str,
+    t: &[String],
+) -> (Reason, (usize, usize)) {
     for reply in t {
         fake.push_raw(reply.clone());
     }
@@ -285,7 +305,7 @@ async fn fallback_reason(f: Fixture, question: &str, t: &[String]) -> (Reason, (
     let served = s.serve(question).await.unwrap();
     let fallback = source(&served);
     assert_eq!(fallback.source.answer.as_deref(), Some("11"));
-    (fallback.fallback.reason, roles(&fake))
+    (fallback.fallback.reason, roles(fake))
 }
 
 // ---- (1), (2): hits ----
@@ -441,21 +461,28 @@ async fn fractional_apple_count_falls_back_even_if_guest_rounds() {
     assert_eq!(got, (Reason::Condition, (1, 1)));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn answer_outside_its_contract_or_missing_falls_back_after_the_run() {
+    // Both on signed stores the loader accepts (D67 b), opened with `ServeSession::open`.
     let small = contract(Kind::Integer, Shape::Scalar, Some(0), Some(10));
     let t = [extraction(json!([7, 4]))];
-    let got = fallback_reason(apples_with(small, "the sum of the numbers"), REWORDED, &t).await;
+    let got = opened_fallback(apples_with(small, "the sum of the numbers"), REWORDED, &t).await;
     assert_eq!(got, (Reason::AnswerKind, (1, 1)));
-    let got = fallback_reason(apples_with(whole(), "the total"), REWORDED, &t).await;
+    // A root with two planned outputs has no answer output (D67 b): `answer-missing`.
+    let number = contract(Kind::Number, Shape::Scalar, Some(0), None);
+    let mut f = pen(number, "the half");
+    f.outputs = vec!["the half", "the seed half"];
+    f.record.answer_output = None;
+    let q = "A pen costs 7 dollars. What is half the price?";
+    let got = opened_fallback(f, q, &[extraction(json!([7]))]).await;
     assert_eq!(got, (Reason::AnswerMissing, (1, 1)));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn integral_seed_price_allows_fractional_variant() {
     let fake = Arc::new(FakeTransport::new());
     let number = contract(Kind::Number, Shape::Scalar, Some(0), None);
-    let s = session(pen(number, "the half"), &free_client(&fake));
+    let (_store, s) = opened::opened(pen(number, "the half"), &free_client(&fake)).await;
     fake.push_raw(extraction(json!([7])));
     let served = s
         .serve("A pen costs 7 dollars. What is half the price?")
@@ -584,7 +611,7 @@ fn price(model: &str, input: u64, output: u64) -> MicroUsd {
 
 /// Spends `spent` in the run with an unrelated question (S only), then serves REWORDED with
 /// an invalid extraction (T settled) under a guard run cap of `spent + t + s_worst + slack`.
-async fn serve_with_run_headroom(slack: i64) -> (Result<Served, ServeError>, usize) {
+async fn serve_with_run_headroom(slack: i64) -> (Result<Served, ServeError>, (usize, usize)) {
     let fake = Arc::new(FakeTransport::new());
     let dir = tempfile::tempdir().unwrap();
     let probe = free_client(&fake);
@@ -603,9 +630,8 @@ async fn serve_with_run_headroom(slack: i64) -> (Result<Served, ServeError>, usi
     assert_eq!(first.cost, spent);
     fake.push_raw(priced_reply(T_MODEL, r#"{"values": [7]}"#, 100, 50));
     fake.push_raw(s_reply("The answer is 11.", "end_turn"));
-    let before = fake.calls();
     let r = s.serve(REWORDED).await;
-    (r, fake.calls() - before)
+    (r, roles(&fake))
 }
 
 #[tokio::test]
@@ -615,7 +641,8 @@ async fn fallback_with_run_headroom_equal_to_source_estimate() {
     let (r, calls) = serve_with_run_headroom(0).await;
     let served = r.unwrap();
     assert_eq!(source(&served).fallback.reason, Reason::ExtractionInvalid);
-    assert_eq!(calls, 2);
+    // The first serve's S, then T and S.
+    assert_eq!(calls, (1, 2));
     // One micro-dollar less: the guard refuses S, a `budget` error, nothing served; S's
     // fixture is never sent.
     let (r, calls) = serve_with_run_headroom(-1).await;
@@ -629,7 +656,7 @@ async fn fallback_with_run_headroom_equal_to_source_estimate() {
         ),
         "{r:?}"
     );
-    assert_eq!(calls, 1);
+    assert_eq!(calls, (1, 1));
 }
 
 // ---- (11): S failures ----
@@ -674,6 +701,7 @@ async fn s_stop_reason_stays_escaped_in_the_error() {
     let text = e.to_string();
     assert!(!text.contains('\u{1b}') && !text.contains('\n'), "{text:?}");
     assert!(text.contains(r"pause\u{1b}[31m\nturn"), "{text}");
+    assert_eq!(roles(&fake), (0, 1));
 }
 
 // ---- (12): E1, refusals at open ----
@@ -765,13 +793,13 @@ fn open_without_tokio_returns_runtime_error() {
 
 // ---- (13): the residual ----
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_root_right_only_on_its_seed_is_served_on_a_new_numbers_variant() {
     // Nothing at serve recomputes the answer, and Stage 2 only ran the seed question: a root
     // that returns the seed's answer (4) for every input is served when the answer has the
     // recorded kind (D67 residual, out of scope).
     let fake = Arc::new(FakeTransport::new());
-    let s = session(pen(whole(), "the seed half"), &free_client(&fake));
+    let (_store, s) = opened::opened(pen(whole(), "the seed half"), &free_client(&fake)).await;
     fake.push_raw(extraction(json!([10])));
     let served = s
         .serve("A pen costs 10 dollars. What is half the price?")
@@ -829,12 +857,15 @@ async fn source_cost_is_never_zero_for_an_unpriced_model_or_zero_usage() {
     ));
     let served = s.serve(UNRELATED).await.unwrap();
     let cost = source(&served).source.cost;
-    assert!(cost >= price(S_MODEL, 100, 50), "{cost}");
+    // The dearest rates are Opus 5.5's: 100 x $4 + 50 x $20 per million tokens.
+    assert_eq!(cost, MicroUsd(1_400));
+    assert_eq!((served.cost, roles(&fake)), (cost, (0, 1)));
     // A reply whose usage prices to zero: S's worst case, never zero.
     fake.push_raw(priced_reply(S_MODEL, "The answer is Paris.", 0, 0));
     let served = s.serve(UNRELATED).await.unwrap();
     assert_eq!(source(&served).source.cost, worst(&client, UNRELATED));
     assert_eq!(served.cost, worst(&client, UNRELATED));
+    assert_eq!(roles(&fake), (0, 2));
     // On a paid client the guard flags the unknown model: an error, nothing served.
     let dir = tempfile::tempdir().unwrap();
     let paid = paid_client(&fake, &dir, 5_000_000);
@@ -856,4 +887,8 @@ async fn source_cost_is_never_zero_for_an_unpriced_model_or_zero_usage() {
         ),
         "{r:?}"
     );
+    // Sent, then flagged: the unknown model is in the reply.
+    assert_eq!(roles(&fake), (0, 3));
 }
+
+mod r2;

@@ -149,11 +149,11 @@ impl ServeSession {
     ) -> Result<Result<Hit, Fallback>, ServeError> {
         let (entries, q) = (Arc::clone(&self.entries), question.to_owned());
         let handle =
-            tokio::runtime::Handle::try_current().map_err(|e| ServeError::Embed(Box::new(e)))?;
+            tokio::runtime::Handle::try_current().map_err(|e| ServeError::Runtime(Box::new(e)))?;
         let scores = handle
             .spawn_blocking(move || score_keys(&entries, &q))
             .await
-            .map_err(|e| ServeError::Embed(Box::new(e)))?
+            .map_err(|e| ServeError::Runtime(Box::new(e)))?
             .map_err(|e| ServeError::Embed(Box::new(e)))?;
         let selection = scores.select(&self.calibration);
         *matching = Some(Matching {
