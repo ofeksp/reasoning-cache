@@ -1,0 +1,257 @@
+//! The log's files (F3): the checked directory and files, the writers' lock, the torn-line
+//! repair and the rotation.
+
+use std::fs::{self, File};
+use std::os::unix::fs::{DirBuilderExt as _, FileExt as _, MetadataExt as _};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags};
+use rustix::io::Errno;
+
+use super::{LIVE_FILE, LOCK_WAIT, LogError, LogProblem, ROTATED_FILE};
+
+/// How long a writer sleeps between tries of a held lock.
+const LOCK_POLL: Duration = Duration::from_millis(5);
+/// How much of the file one backward step reads looking for the last newline.
+const SCAN_CHUNK: u64 = 64 * 1024;
+
+fn io_at(path: &Path) -> impl FnOnce(std::io::Error) -> LogError + use<> {
+    let path = path.to_owned();
+    move |source| LogError::Io { path, source }
+}
+
+fn errno_at(path: &Path) -> impl FnOnce(Errno) -> LogError + use<> {
+    let path = path.to_owned();
+    move |e| LogError::Io {
+        path,
+        source: e.into(),
+    }
+}
+
+fn refuse(path: &Path, problem: LogProblem) -> LogError {
+    LogError::Unsafe {
+        path: path.to_owned(),
+        problem,
+    }
+}
+
+/// Owner and mode: not this user's is `Foreign`, a `forbidden` write bit `Writable`, any other
+/// `forbidden` bit `Exposed`.
+fn owner_mode(uid: u32, mode: u32, forbidden: u32) -> Option<LogProblem> {
+    let bad = mode & forbidden;
+    if uid != rustix::process::geteuid().as_raw() {
+        Some(LogProblem::Foreign)
+    } else if bad & 0o022 != 0 {
+        Some(LogProblem::Writable)
+    } else {
+        (bad != 0).then_some(LogProblem::Exposed)
+    }
+}
+
+/// Why opening `name` (in `at`, or `path` itself) as a directory without following failed.
+fn dir_open_problem(path: &Path) -> LogProblem {
+    if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+        LogProblem::Symlink
+    } else {
+        LogProblem::NotDirectory
+    }
+}
+
+const DIR_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+/// Opens the log directory `dir` for writing records (F3): its parent is created `0700` if
+/// missing and must be this user's, not group or world writable, and not a symlink (D45);
+/// `dir` is created `0700` in the opened parent if missing and must be this user's with no
+/// group or world bits, opened relative to the parent without following a link.
+fn open_log_dir(dir: &Path) -> Result<File, LogError> {
+    let dir: PathBuf = dir.components().collect();
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return Err(io_at(&dir)(std::io::ErrorKind::InvalidInput.into()));
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let parent_existed = parent.symlink_metadata().is_ok();
+    if !parent_existed {
+        (fs::DirBuilder::new().recursive(true).mode(0o700))
+            .create(parent)
+            .map_err(io_at(parent))?;
+    }
+    let parent_fd = match rustix::fs::open(parent, DIR_FLAGS, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        // macOS reports a symlink under `O_DIRECTORY | O_NOFOLLOW` as `ENOTDIR`.
+        Err(Errno::LOOP | Errno::NOTDIR) => return Err(refuse(parent, dir_open_problem(parent))),
+        Err(e) => return Err(errno_at(parent)(e)),
+    };
+    if !parent_existed {
+        rustix::fs::fchmod(&parent_fd, Mode::from_raw_mode(0o700)).map_err(errno_at(parent))?;
+    }
+    let meta = parent_fd.metadata().map_err(io_at(parent))?;
+    if let Some(problem) = owner_mode(meta.uid(), meta.mode(), 0o022) {
+        return Err(refuse(parent, problem));
+    }
+    let created = match rustix::fs::mkdirat(&parent_fd, name, Mode::from_raw_mode(0o700)) {
+        Ok(()) => true,
+        Err(Errno::EXIST) => false,
+        Err(e) => return Err(errno_at(&dir)(e)),
+    };
+    let fd = match rustix::fs::openat(&parent_fd, name, DIR_FLAGS, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::LOOP | Errno::NOTDIR) => return Err(refuse(&dir, dir_open_problem(&dir))),
+        Err(e) => return Err(errno_at(&dir)(e)),
+    };
+    if created {
+        rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o700)).map_err(errno_at(&dir))?;
+    }
+    let meta = fd.metadata().map_err(io_at(&dir))?;
+    if !meta.is_dir() {
+        return Err(refuse(&dir, LogProblem::NotDirectory));
+    }
+    if let Some(problem) = owner_mode(meta.uid(), meta.mode(), 0o077) {
+        return Err(refuse(&dir, problem));
+    }
+    Ok(fd)
+}
+
+/// Takes the writers' exclusive lock on the opened log directory (which rotation never
+/// renames, and which holds no data), trying for at most [`LOCK_WAIT`]. Released when `dir`
+/// is closed.
+fn lock(dir: &File, path: &Path) -> Result<(), LogError> {
+    let start = Instant::now();
+    loop {
+        match rustix::fs::flock(dir, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(()),
+            Err(Errno::WOULDBLOCK | Errno::INTR) => {
+                let waited = start.elapsed();
+                if waited >= LOCK_WAIT {
+                    let path = path.to_owned();
+                    return Err(LogError::Busy { path, waited });
+                }
+                std::thread::sleep(LOCK_POLL.min(LOCK_WAIT.saturating_sub(waited)));
+            }
+            Err(e) => return Err(errno_at(path)(e)),
+        }
+    }
+}
+
+const FILE_FLAGS: OFlags = OFlags::RDWR
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::NONBLOCK)
+    .union(OFlags::CLOEXEC);
+
+/// Opens `name` in the opened log directory for reading and writing, creating it `0600` if
+/// missing (and `create`), without following a link, and checks it on the handle: a regular
+/// file of this user, no group or world bits, exactly one link.
+fn open_file(dir: &File, dir_path: &Path, name: &str) -> Result<File, LogError> {
+    let path = dir_path.join(name);
+    let mode = Mode::from_raw_mode(0o600);
+    let (fd, created) =
+        match rustix::fs::openat(dir, name, FILE_FLAGS | OFlags::CREATE | OFlags::EXCL, mode) {
+            Ok(fd) => (fd, true),
+            Err(Errno::EXIST) => match rustix::fs::openat(dir, name, FILE_FLAGS, Mode::empty()) {
+                Ok(fd) => (fd, false),
+                Err(Errno::LOOP) => return Err(refuse(&path, LogProblem::Symlink)),
+                Err(Errno::ISDIR) => return Err(refuse(&path, LogProblem::NotRegular)),
+                Err(e) => return Err(errno_at(&path)(e)),
+            },
+            Err(e) => return Err(errno_at(&path)(e)),
+        };
+    let file = File::from(fd);
+    if created {
+        rustix::fs::fchmod(&file, mode).map_err(errno_at(&path))?;
+    }
+    let meta = file.metadata().map_err(io_at(&path))?;
+    if !meta.is_file() {
+        return Err(refuse(&path, LogProblem::NotRegular));
+    }
+    if let Some(problem) = owner_mode(meta.uid(), meta.mode(), 0o077) {
+        return Err(refuse(&path, problem));
+    }
+    if meta.nlink() != 1 {
+        return Err(refuse(&path, LogProblem::HardLinked));
+    }
+    Ok(file)
+}
+
+/// Checks the rotated file, if it exists, before a rotation replaces it: the live file's
+/// checks, without opening it.
+fn check_rotated(dir: &File, dir_path: &Path) -> Result<(), LogError> {
+    let path = dir_path.join(ROTATED_FILE);
+    let st = match rustix::fs::statat(dir, ROTATED_FILE, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(errno_at(&path)(e)),
+    };
+    let problem = match FileType::from_raw_mode(st.st_mode) {
+        FileType::Symlink => Some(LogProblem::Symlink),
+        FileType::RegularFile => owner_mode(st.st_uid, raw_mode(st.st_mode), 0o077)
+            .or_else(|| (st.st_nlink != 1).then_some(LogProblem::HardLinked)),
+        _ => Some(LogProblem::NotRegular),
+    };
+    problem.map_or(Ok(()), |p| Err(refuse(&path, p)))
+}
+
+/// A `stat` mode as `u32` (`u16` on macOS, `u32` on Linux).
+#[allow(
+    clippy::useless_conversion,
+    reason = "a no-op on Linux, a widening on macOS"
+)]
+fn raw_mode(mode: rustix::fs::RawMode) -> u32 {
+    u32::from(mode)
+}
+
+/// Cuts a torn last line (no newline at the end) back to the last complete line, returning
+/// the file's length after.
+fn drop_torn_tail(file: &File, path: &Path) -> Result<u64, LogError> {
+    let len = file.metadata().map_err(io_at(path))?.len();
+    let mut last = [0u8; 1];
+    if len == 0 {
+        return Ok(0);
+    }
+    file.read_exact_at(&mut last, len - 1)
+        .map_err(io_at(path))?;
+    if last[0] == b'\n' {
+        return Ok(len);
+    }
+    let mut end = len;
+    let mut keep = 0;
+    while end > 0 {
+        let start = end.saturating_sub(SCAN_CHUNK);
+        let mut buf = vec![0u8; usize::try_from(end - start).unwrap_or(0)];
+        file.read_exact_at(&mut buf, start).map_err(io_at(path))?;
+        if let Some(i) = buf.iter().rposition(|&b| b == b'\n') {
+            keep = start + i as u64 + 1;
+            break;
+        }
+        end = start;
+    }
+    file.set_len(keep).map_err(io_at(path))?;
+    Ok(keep)
+}
+
+/// Appends `line` (one complete line, at most the cap) to the live file in `dir` under the
+/// writers' lock, rotating first when it would pass `cap`. Returns whether it rotated.
+pub(super) fn append_line(dir: &Path, cap: u64, line: &[u8]) -> Result<bool, LogError> {
+    let dir_fd = open_log_dir(dir)?;
+    let dir: PathBuf = dir.components().collect();
+    lock(&dir_fd, &dir)?;
+    let path = dir.join(LIVE_FILE);
+    let mut file = open_file(&dir_fd, &dir, LIVE_FILE)?;
+    let mut len = drop_torn_tail(&file, &path)?;
+    let line_len = line.len() as u64;
+    let rotate = len > 0 && len.saturating_add(line_len) > cap;
+    if rotate {
+        check_rotated(&dir_fd, &dir)?;
+        rustix::fs::renameat(&dir_fd, LIVE_FILE, &dir_fd, ROTATED_FILE).map_err(errno_at(&path))?;
+        file = open_file(&dir_fd, &dir, LIVE_FILE)?;
+        len = 0;
+    }
+    file.write_all_at(line, len).map_err(io_at(&path))?;
+    Ok(rotate)
+}

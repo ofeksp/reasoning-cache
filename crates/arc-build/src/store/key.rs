@@ -23,6 +23,9 @@ type Id = (rustix::fs::Dev, u64);
 const KEY_FILE: &str = "store.key";
 /// The manifest's first line: this label, the lower-case hex MAC of the rest, a newline.
 const MAC_LABEL: &[u8] = b"arc-cache-hmac-sha256 ";
+/// The label the serve log's digest key is derived with (D67 e); a new version of the digest
+/// gets a new label.
+const DIGEST_LABEL: &[u8] = b"arc-serve-log-question-digest v1";
 
 /// This user's 32-byte manifest key (D45 c), with the directory it was read from. It never
 /// leaves the process except in its own file; `Debug` does not print it.
@@ -195,6 +198,22 @@ impl StoreKey {
         mac
     }
 
+    /// The serve log's keyed digest of a question (D67 e, M5/08f1): HMAC-SHA256 of `question`
+    /// under a key derived from this store key with the fixed, versioned label
+    /// [`DIGEST_LABEL`] (itself HMAC-SHA256(store key, label)), as 64 lower-case hex digits.
+    /// Neither the store key nor the derived key leaves this type, so the digest differs per
+    /// store key and a guessed question cannot be confirmed offline (unlike a plain hash).
+    pub fn question_digest(&self, question: &[u8]) -> String {
+        let derived = self.mac(DIGEST_LABEL).finalize().into_bytes();
+        let mut padded = hmac::digest::Key::<Hmac<Sha256>>::default();
+        for (slot, byte) in padded.iter_mut().zip(derived) {
+            *slot = byte;
+        }
+        let mut mac = <Hmac<Sha256>>::new(&padded);
+        mac.update(question);
+        hex::encode(mac.finalize().into_bytes())
+    }
+
     /// `body` with its MAC line in front.
     pub(super) fn sign(&self, body: &[u8]) -> Vec<u8> {
         let tag = hex::encode(self.mac(body).finalize().into_bytes());
@@ -256,5 +275,43 @@ mod tests {
         let expected = format!("arc-cache-hmac-sha256 {tag}\nbody\n");
         assert_eq!(signed, expected.as_bytes());
         assert_eq!(key.verify(&signed).unwrap(), b"body\n");
+    }
+
+    fn key_of(bytes: [u8; 32]) -> StoreKey {
+        StoreKey {
+            key: bytes,
+            dir: std::path::PathBuf::new(),
+            handle: std::sync::Arc::new(std::fs::File::open("/").unwrap()),
+        }
+    }
+
+    /// The serve log's digest (D67 e) is HMAC-SHA256 of the question under
+    /// HMAC-SHA256(store key, the versioned label), in lower-case hex.
+    #[test]
+    fn question_digest_is_hmac_under_a_derived_key() {
+        let key = key_of(*b"0123456789abcdef0123456789abcdef");
+        let mut derive = <Hmac<Sha256>>::new_from_slice(&key.key).unwrap();
+        derive.update(b"arc-serve-log-question-digest v1");
+        let derived = derive.finalize().into_bytes();
+        let mut reference = <Hmac<Sha256>>::new_from_slice(&derived).unwrap();
+        reference.update("What is 2 + 2?".as_bytes());
+        let expected = hex::encode(reference.finalize().into_bytes());
+        assert_eq!(key.question_digest(b"What is 2 + 2?"), expected);
+        assert_eq!(expected.len(), 64);
+        // Not the plain HMAC under the store key itself.
+        let mut plain = <Hmac<Sha256>>::new_from_slice(&key.key).unwrap();
+        plain.update("What is 2 + 2?".as_bytes());
+        assert_ne!(expected, hex::encode(plain.finalize().into_bytes()));
+    }
+
+    /// The digest differs per store key and per question, and is stable for both.
+    #[test]
+    fn question_digest_differs_per_key_and_question() {
+        let a = key_of([1; 32]);
+        let b = key_of([2; 32]);
+        assert_eq!(a.question_digest(b"q"), a.question_digest(b"q"));
+        assert_ne!(a.question_digest(b"q"), b.question_digest(b"q"));
+        assert_ne!(a.question_digest(b"q"), a.question_digest(b"q2"));
+        assert_ne!(a.question_digest(b""), b.question_digest(b""));
     }
 }

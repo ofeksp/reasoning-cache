@@ -194,6 +194,8 @@ dependencies = [
  "arc-embed",
  "arc-host",
  "arc-llm",
+ "dirs",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

@@ -15,6 +15,10 @@ arc-build.workspace = true
 arc-core.workspace = true
 # T's extraction and equivalence calls and S (D67 d): the client, the guard's price table.
 arc-llm.workspace = true
+# The serve log's location (D18, D45 base: the state directory).
+dirs.workspace = true
+# The serve log's file checks, `openat`, `flock` and rotation (D67 e, F3).
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
