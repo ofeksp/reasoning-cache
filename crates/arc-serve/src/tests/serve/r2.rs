@@ -170,22 +170,26 @@ async fn a_serve_while_a_cancelled_serves_guest_runs_is_busy() {
 #[tokio::test]
 async fn a_guard_refusal_of_t_is_an_error_not_s() {
     let fake = Arc::new(FakeTransport::new());
-    let dir = tempfile::tempdir().unwrap();
+    let dir = opened::private_tempdir();
     let paid = paid_client(&fake, &dir, 1);
     let s = session(apples(), &paid);
     fake.push_raw(extraction(json!([7, 4])));
     fake.push_raw(s_reply("The answer is 11.", "end_turn"));
     let r = s.serve(REWORDED).await;
-    assert!(
-        matches!(
-            r,
-            Err(ServeError::Budget {
-                call: Call::Extraction,
-                ..
-            })
+    // The run cap refused it (not, say, an unusable ledger directory).
+    let over_cap = match &r {
+        Err(ServeError::Budget {
+            call: Call::Extraction,
+            source,
+        }) => matches!(
+            source.downcast_ref::<arc_llm::LlmError>(),
+            Some(arc_llm::LlmError::Budget(
+                arc_llm::BudgetError::WouldExceed { .. }
+            ))
         ),
-        "{r:?}"
-    );
+        _ => false,
+    };
+    assert!(over_cap, "{r:?}");
     assert_eq!(fake.calls(), 0);
 }
 

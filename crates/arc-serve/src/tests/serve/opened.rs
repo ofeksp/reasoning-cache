@@ -140,12 +140,20 @@ impl Signed {
     }
 }
 
+/// A temporary directory only its owner can use (0700), whatever the umask: the store key
+/// and the guard's ledger refuse a group- or world-writable directory.
+pub(super) fn private_tempdir() -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    builder.permissions(fs::Permissions::from_mode(0o700));
+    builder.tempdir().unwrap()
+}
+
 /// `f`'s cache as a signed store built (per its manifest) by `built`.
 pub(super) fn signed(f: Fixture, e: &ServeEnv, built: &Provenance) -> Signed {
-    let keys = tempfile::tempdir().unwrap();
+    let keys = private_tempdir();
     let key_path = keys.path().join("store.key");
     let store_key = StoreKey::at(&key_path).unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let store = CacheStore::new(dir.path().join("cache"), store_key);
     let exec = Executor::new(&e.host).unwrap();
     let library = FunctionLibrary::new(Arc::clone(&e.embedder), &e.host).unwrap();
@@ -234,6 +242,20 @@ async fn a_signed_store_opens_and_serves_with_primitives_off_and_on() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cache_built_without_primitives_serves_with_none() {
+    // `lm-once`'s `lm` is unsupported: the root fails (`run-failed`), nothing is sent for it.
+    let fake = Arc::new(FakeTransport::new());
+    let client = free_client(&fake);
+    let (_store, s) = open_with(lm_once(), opened_env(&client, roomy()), false).await;
+    let s = s.unwrap();
+    fake.push_raw(extraction(json!([30])));
+    fake.push_raw(s_reply("The answer is hi.", "end_turn"));
+    let served = s.serve("Ask the model about 30.").await.unwrap();
+    assert_eq!(source(&served).fallback.reason, Reason::RunFailed);
+    assert_eq!(roles(&fake), (1, 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cache_changed_between_the_two_loads_is_refused() {
     // The manifest is replaced (validly signed, another S) while the first load embeds:
     // a cache built with primitives is loaded twice, and the second load sees the change.
@@ -274,10 +296,9 @@ async fn a_store_built_with_another_t_is_refused_after_the_load() {
 
 // ---- (10): a primitive exhausts the cache share ----
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_primitive_over_the_cache_share_is_cache_cap_after_the_extraction() {
-    let q = "Ask the model about 30.";
-    let fixture = || Fixture {
+/// The `lm-once` root as "Ask the model about {{1}}." (seed 21), answering with the model's text.
+fn lm_once() -> Fixture {
+    Fixture {
         package: "lm-once",
         root: "ask the model about a number",
         inputs: &["the number"],
@@ -292,12 +313,17 @@ async fn a_primitive_over_the_cache_share_is_cache_cap_after_the_extraction() {
             ),
             vec![json!(21)],
         ),
-    };
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_primitive_over_the_cache_share_is_cache_cap_after_the_extraction() {
+    let q = "Ask the model about 30.";
     let fake = Arc::new(FakeTransport::new());
     let client = free_client(&fake);
     // On a roomy cap the primitive is sent and the root answers; the probe also gives the
     // extraction's reservation.
-    let (_probe_store, probe) = open_with(fixture(), opened_env(&client, roomy()), true).await;
+    let (_probe_store, probe) = open_with(lm_once(), opened_env(&client, roomy()), true).await;
     let probe = probe.unwrap();
     fake.push_raw(extraction(json!([30])));
     fake.push_raw(t_text("hi"));
@@ -309,11 +335,13 @@ async fn a_primitive_over_the_cache_share_is_cache_cap_after_the_extraction() {
         .unwrap()
         .max_cost(&fake.requests()[0])
         .unwrap();
-    // The share is exactly the extraction's reservation (its priced worst case, at the
-    // dearer tier); the extraction settles one micro-dollar under it (100 input tokens and
-    // output at $0.50 per million), leaving less than any primitive's worst case.
+    // The share is exactly the extraction's reservation (priced at the dearer tier); the
+    // extraction settles one micro-dollar under it (100 input tokens keep the cheaper tier, the
+    // rest is output at $0.50 per million), leaving less than any primitive's worst case. The
+    // output count is over T's `max_tokens`: no reply within it can settle that close to a
+    // reservation priced at the dearer tier (Codex r2 finding 3, rejected in the PR).
     let cap = MaxServeCost::new(worst(&client, q).saturating_add(one_call)).unwrap();
-    let (_store, s) = open_with(fixture(), opened_env(&client, cap), true).await;
+    let (_store, s) = open_with(lm_once(), opened_env(&client, cap), true).await;
     let s = s.unwrap();
     let output = (one_call.0 - price(T_MODEL, 100, 0).0 - 1) * 2;
     let t_cost = price(T_MODEL, 100, output);
@@ -330,10 +358,8 @@ async fn a_primitive_over_the_cache_share_is_cache_cap_after_the_extraction() {
         "one extraction, no primitive, one S"
     );
     let sent = &fake.requests()[before..];
-    assert_eq!(
-        (sent[0].model.as_str(), sent[1].model.as_str()),
-        (T_MODEL, S_MODEL)
-    );
+    let models = (sent[0].model.as_str(), sent[1].model.as_str());
+    assert_eq!(models, (T_MODEL, S_MODEL));
     let want = t_cost.saturating_add(price(S_MODEL, 100, 50));
     assert_eq!(served.cost, want);
 }
