@@ -47,8 +47,13 @@ pub enum StorePathError {
 pub fn check_store_path(store: &Path, log_dir: &Path) -> Result<(), StorePathError> {
     let resolved_store = resolve(store)?;
     let resolved_log = resolve(log_dir)?;
-    let (s, l) = (components(&resolved_store), components(&resolved_log));
-    if starts_with(&s, &l) || starts_with(&l, &s) {
+    let (s, l) = (resolved_store.joined(), resolved_log.joined());
+    let (s, l) = (components(&s), components(&l));
+    let overlaps = starts_with(&s, &l)
+        || starts_with(&l, &s)
+        || within(&resolved_store, &resolved_log)?
+        || within(&resolved_log, &resolved_store)?;
+    if overlaps {
         return Err(StorePathError::Overlaps {
             store: store.to_owned(),
             log_dir: log_dir.to_owned(),
@@ -57,8 +62,66 @@ pub fn check_store_path(store: &Path, log_dir: &Path) -> Result<(), StorePathErr
     Ok(())
 }
 
-/// `path` made absolute, its longest existing prefix canonicalized and the rest joined.
-fn resolve(path: &Path) -> Result<PathBuf, StorePathError> {
+/// A path as its longest existing prefix (canonical) and the missing components after it.
+struct Resolved {
+    existing: PathBuf,
+    tail: Vec<std::ffi::OsString>,
+}
+
+impl Resolved {
+    fn joined(&self) -> PathBuf {
+        let mut path = self.existing.clone();
+        path.extend(&self.tail);
+        path
+    }
+}
+
+/// A directory's identity: device and inode.
+fn identity(path: &Path) -> Result<(u64, u64), StorePathError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::metadata(path).map_err(|source| StorePathError::Unresolved {
+        path: path.to_owned(),
+        source,
+    })?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// Whether `inner` is `outer` or below it by identity (device and inode), so a second name
+/// for the same directory (a bind mount, a hard-linked mount point) cannot get around the
+/// textual comparison: some ancestor-or-self of `inner`'s existing part is `outer`'s existing
+/// part, and, when `outer` has a missing tail, that ancestor is `inner`'s existing part itself
+/// and `inner`'s tail starts with `outer`'s.
+fn within(inner: &Resolved, outer: &Resolved) -> Result<bool, StorePathError> {
+    let target = identity(&outer.existing)?;
+    for (depth, ancestor) in inner.existing.ancestors().enumerate() {
+        if identity(ancestor)? != target {
+            continue;
+        }
+        if outer.tail.is_empty() {
+            return Ok(true);
+        }
+        if depth == 0 {
+            let t: Vec<&OsStr> = inner
+                .tail
+                .iter()
+                .map(std::ffi::OsString::as_os_str)
+                .collect();
+            let o: Vec<&OsStr> = outer
+                .tail
+                .iter()
+                .map(std::ffi::OsString::as_os_str)
+                .collect();
+            if starts_with(&t, &o) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// `path` made absolute and normalized (no trailing separator or `.`), its longest existing
+/// prefix canonicalized; the rest is the missing tail.
+fn resolve(path: &Path) -> Result<Resolved, StorePathError> {
     if path.components().any(|c| c == Component::ParentDir) {
         let path = path.to_owned();
         return Err(StorePathError::ParentTraversal { path });
@@ -72,13 +135,19 @@ fn resolve(path: &Path) -> Result<PathBuf, StorePathError> {
         })?;
         cwd.join(path)
     };
+    // Components drop a trailing separator and `.`, so `alias/` is probed as `alias` (a
+    // dangling link stays visible to `symlink_metadata`).
+    let absolute: PathBuf = absolute.components().collect();
     let mut existing = absolute.as_path();
-    let mut tail: Vec<&OsStr> = Vec::new();
+    let mut tail = Vec::new();
     loop {
         match std::fs::canonicalize(existing) {
-            Ok(mut found) => {
-                found.extend(tail.iter().rev());
-                return Ok(found);
+            Ok(found) => {
+                tail.reverse();
+                return Ok(Resolved {
+                    existing: found,
+                    tail,
+                });
             }
             // Missing: go up, unless something is there (a dangling link) that we cannot see
             // through.
@@ -90,7 +159,7 @@ fn resolve(path: &Path) -> Result<PathBuf, StorePathError> {
                     let path = existing.to_owned();
                     return Err(StorePathError::Unresolved { path, source: e });
                 };
-                tail.push(name);
+                tail.push(name.to_owned());
                 existing = parent;
             }
             Err(source) => {
@@ -116,5 +185,42 @@ fn same(a: &OsStr, b: &OsStr) -> bool {
         a.as_bytes().eq_ignore_ascii_case(b.as_bytes())
     } else {
         a == b
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{Resolved, within};
+
+    fn resolved(existing: PathBuf, tail: &[&str]) -> Resolved {
+        let tail = tail.iter().map(Into::into).collect();
+        Resolved { existing, tail }
+    }
+
+    /// The identity comparison catches a second name for the log directory that the textual
+    /// comparison cannot (a bind mount; simulated with an unresolved symlink as the existing
+    /// part), for the alias itself and a missing child under it.
+    #[test]
+    fn identity_catches_an_alias() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("serve-log");
+        std::fs::create_dir(&log).unwrap();
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&log, &alias).unwrap();
+        let log_r = resolved(log.clone(), &[]);
+        assert!(within(&resolved(alias.clone(), &[]), &log_r).unwrap());
+        assert!(within(&resolved(alias.clone(), &["child", "x"]), &log_r).unwrap());
+        assert!(within(&log_r, &resolved(alias, &[])).unwrap());
+        // A missing log directory: compared by the parent's identity and the tails.
+        let missing = resolved(tmp.path().to_owned(), &["nope"]);
+        assert!(within(&resolved(tmp.path().to_owned(), &["nope", "c"]), &missing).unwrap());
+        assert!(!within(&resolved(tmp.path().to_owned(), &["other"]), &missing).unwrap());
+        assert!(!within(&resolved(log.clone(), &[]), &missing).unwrap());
+        // An unrelated directory is not within.
+        let other = tmp.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        assert!(!within(&resolved(other, &[]), &log_r).unwrap());
     }
 }

@@ -9,12 +9,10 @@ use std::time::{Duration, Instant};
 use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
 
-use super::{LIVE_FILE, LOCK_WAIT, LogError, LogProblem, ROTATED_FILE};
+use super::{LIVE_FILE, LOCK_WAIT, LogError, LogProblem, MAX_RECORD_BYTES, ROTATED_FILE};
 
 /// How long a writer sleeps between tries of a held lock.
 const LOCK_POLL: Duration = Duration::from_millis(5);
-/// How much of the file one backward step reads looking for the last newline.
-const SCAN_CHUNK: u64 = 64 * 1024;
 
 fn io_at(path: &Path) -> impl FnOnce(std::io::Error) -> LogError + use<> {
     let path = path.to_owned();
@@ -77,19 +75,26 @@ fn open_log_dir(dir: &Path) -> Result<File, LogError> {
     } else {
         parent
     };
-    let parent_existed = parent.symlink_metadata().is_ok();
-    if !parent_existed {
+    // Missing ancestors of the parent are made as `DirBuilder` makes them; the parent itself
+    // with an exclusive `mkdir`, so only a parent this call created is ever `chmod`ed (one
+    // made by someone else in between is checked, untouched).
+    if let Some(grandparent) = parent.parent().filter(|g| !g.as_os_str().is_empty()) {
         (fs::DirBuilder::new().recursive(true).mode(0o700))
-            .create(parent)
-            .map_err(io_at(parent))?;
+            .create(grandparent)
+            .map_err(io_at(grandparent))?;
     }
+    let parent_created = match fs::DirBuilder::new().mode(0o700).create(parent) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(e) => return Err(io_at(parent)(e)),
+    };
     let parent_fd = match rustix::fs::open(parent, DIR_FLAGS, Mode::empty()) {
         Ok(fd) => File::from(fd),
         // macOS reports a symlink under `O_DIRECTORY | O_NOFOLLOW` as `ENOTDIR`.
         Err(Errno::LOOP | Errno::NOTDIR) => return Err(refuse(parent, dir_open_problem(parent))),
         Err(e) => return Err(errno_at(parent)(e)),
     };
-    if !parent_existed {
+    if parent_created {
         rustix::fs::fchmod(&parent_fd, Mode::from_raw_mode(0o700)).map_err(errno_at(parent))?;
     }
     let meta = parent_fd.metadata().map_err(io_at(parent))?;
@@ -157,8 +162,7 @@ fn open_file(dir: &File, dir_path: &Path, name: &str) -> Result<File, LogError> 
             Err(Errno::EXIST) => match rustix::fs::openat(dir, name, FILE_FLAGS, Mode::empty()) {
                 Ok(fd) => (fd, false),
                 Err(Errno::LOOP) => return Err(refuse(&path, LogProblem::Symlink)),
-                Err(Errno::ISDIR) => return Err(refuse(&path, LogProblem::NotRegular)),
-                Err(e) => return Err(errno_at(&path)(e)),
+                Err(e) => return Err(classify(dir, name, &path, e)),
             },
             Err(e) => return Err(errno_at(&path)(e)),
         };
@@ -177,6 +181,17 @@ fn open_file(dir: &File, dir_path: &Path, name: &str) -> Result<File, LogError> 
         return Err(refuse(&path, LogProblem::HardLinked));
     }
     Ok(file)
+}
+
+/// An existing entry that would not open as a file (a directory, a socket) is `NotRegular`;
+/// anything else keeps its I/O error.
+fn classify(dir: &File, name: &str, path: &Path, e: Errno) -> LogError {
+    match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile => {
+            refuse(path, LogProblem::NotRegular)
+        }
+        _ => errno_at(path)(e),
+    }
 }
 
 /// Checks the rotated file, if it exists, before a rotation replaces it: the live file's
@@ -207,9 +222,14 @@ fn raw_mode(mode: rustix::fs::RawMode) -> u32 {
 }
 
 /// Cuts a torn last line (no newline at the end) back to the last complete line, returning
-/// the file's length after.
-fn drop_torn_tail(file: &File, path: &Path) -> Result<u64, LogError> {
+/// the file's length after. A file over `cap` is refused (the log never makes one), and so is
+/// a torn tail longer than one record (the log never writes one): the scan reads at most
+/// [`MAX_RECORD_BYTES`] bytes.
+fn drop_torn_tail(file: &File, path: &Path, cap: u64) -> Result<u64, LogError> {
     let len = file.metadata().map_err(io_at(path))?.len();
+    if len > cap {
+        return Err(refuse(path, LogProblem::Oversized));
+    }
     let mut last = [0u8; 1];
     if len == 0 {
         return Ok(0);
@@ -219,18 +239,14 @@ fn drop_torn_tail(file: &File, path: &Path) -> Result<u64, LogError> {
     if last[0] == b'\n' {
         return Ok(len);
     }
-    let mut end = len;
-    let mut keep = 0;
-    while end > 0 {
-        let start = end.saturating_sub(SCAN_CHUNK);
-        let mut buf = vec![0u8; usize::try_from(end - start).unwrap_or(0)];
-        file.read_exact_at(&mut buf, start).map_err(io_at(path))?;
-        if let Some(i) = buf.iter().rposition(|&b| b == b'\n') {
-            keep = start + i as u64 + 1;
-            break;
-        }
-        end = start;
-    }
+    let start = len.saturating_sub(MAX_RECORD_BYTES as u64);
+    let mut buf = vec![0u8; usize::try_from(len - start).unwrap_or(0)];
+    file.read_exact_at(&mut buf, start).map_err(io_at(path))?;
+    let keep = match buf.iter().rposition(|&b| b == b'\n') {
+        Some(i) => start + i as u64 + 1,
+        None if start == 0 => 0,
+        None => return Err(refuse(path, LogProblem::Oversized)),
+    };
     file.set_len(keep).map_err(io_at(path))?;
     Ok(keep)
 }
@@ -243,7 +259,7 @@ pub(super) fn append_line(dir: &Path, cap: u64, line: &[u8]) -> Result<bool, Log
     lock(&dir_fd, &dir)?;
     let path = dir.join(LIVE_FILE);
     let mut file = open_file(&dir_fd, &dir, LIVE_FILE)?;
-    let mut len = drop_torn_tail(&file, &path)?;
+    let mut len = drop_torn_tail(&file, &path, cap)?;
     let line_len = line.len() as u64;
     let rotate = len > 0 && len.saturating_add(line_len) > cap;
     if rotate {

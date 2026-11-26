@@ -12,6 +12,8 @@ const RESERVED: [&str; 6] = ["time", "outcome", "reason", "raw", "secret_dropped
 const SHORT_BYTES: usize = 64;
 /// Fewest characters after `hf_` for a Hugging Face token (theirs have 34).
 const HF_MIN_TAIL: usize = 20;
+/// Deepest nesting of arrays and objects in a value.
+const MAX_DEPTH: usize = 32;
 
 /// A rendered line, newline included, at most [`MAX_RECORD_BYTES`].
 pub(super) struct Line {
@@ -21,9 +23,11 @@ pub(super) struct Line {
 }
 
 /// The writer's input rules (module docs of `log`): kebab-case codes, `[a-z0-9_]` names, no
-/// reserved key among the non-raw fields, at most [`MAX_FIELDS`] in each part.
+/// reserved key among the non-raw fields, at most [`MAX_FIELDS`] in each part, values nested
+/// at most [`MAX_DEPTH`] deep. Errors never echo a code, a name or a value (one could hold a
+/// secret, and the error is printed on stderr).
 pub(super) fn validate(record: &LogRecord) -> Result<(), LogError> {
-    let invalid = |what: String| Err(LogError::InvalidRecord(what));
+    let invalid = |what: &str| Err(LogError::InvalidRecord(what.to_owned()));
     let code_ok = |c: &str| {
         (1..=MAX_NAME_BYTES).contains(&c.len())
             && c.bytes()
@@ -35,26 +39,44 @@ pub(super) fn validate(record: &LogRecord) -> Result<(), LogError> {
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
     };
     if !code_ok(&record.outcome) {
-        return invalid(format!(
-            "outcome {:?} is not a kebab-case code",
-            record.outcome
-        ));
+        return invalid("the outcome is not a kebab-case code of 1-64 bytes");
     }
-    if let Some(reason) = record.reason.as_deref().filter(|r| !code_ok(r)) {
-        return invalid(format!("reason {reason:?} is not a kebab-case code"));
+    if record.reason.as_deref().is_some_and(|r| !code_ok(r)) {
+        return invalid("the reason is not a kebab-case code of 1-64 bytes");
     }
-    for (part, fields) in [("field", &record.fields), ("raw field", &record.raw)] {
+    for fields in [&record.fields, &record.raw] {
         if fields.len() > MAX_FIELDS {
-            return invalid(format!("more than {MAX_FIELDS} {part}s"));
+            return invalid("more than 256 fields in one part");
         }
-        if let Some((k, _)) = fields.iter().find(|(k, _)| !name_ok(k)) {
-            return invalid(format!("{part} name {k:?} is not 1-64 bytes of [a-z0-9_]"));
+        if fields.iter().any(|(k, _)| !name_ok(k)) {
+            return invalid("a field name is not 1-64 bytes of [a-z0-9_]");
+        }
+        if fields.iter().any(|(_, v)| too_deep(v)) {
+            return invalid("a value is nested more than 32 deep");
         }
     }
-    if let Some((k, _)) = (record.fields.iter()).find(|(k, _)| RESERVED.contains(&k.as_str())) {
-        return invalid(format!("field name {k:?} is reserved"));
+    if (record.fields.iter()).any(|(k, _)| RESERVED.contains(&k.as_str())) {
+        return invalid("a non-raw field uses a reserved name");
     }
     Ok(())
+}
+
+/// Whether `value` nests arrays or objects more than [`MAX_DEPTH`] deep, checked without
+/// recursion (so the later recursive walks and serialization stay within the stack).
+fn too_deep(value: &Value) -> bool {
+    let mut stack = vec![(value, 0usize)];
+    while let Some((v, depth)) = stack.pop() {
+        let children: Box<dyn Iterator<Item = &Value>> = match v {
+            Value::Array(items) => Box::new(items.iter()),
+            Value::Object(map) => Box::new(map.values()),
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => continue,
+        };
+        if depth >= MAX_DEPTH {
+            return true;
+        }
+        stack.extend(children.map(|c| (c, depth + 1)));
+    }
+    false
 }
 
 /// Whether `text` may hold a secret (F2): `arc-llm`'s markers, a Hugging Face token, or the
@@ -118,6 +140,12 @@ fn json_len(value: &Value) -> Result<usize, LogError> {
 
 /// The record as one line after the secret gate (F2) and the cut (F3). `validate` ran.
 pub(super) fn render(record: &LogRecord, secret: &dyn Fn(&str) -> bool) -> Result<Line, LogError> {
+    // The codes are written as they are, before any gate: one that may hold a secret (only a
+    // caller's scan can match a kebab-case code) refuses the record.
+    if secret(&record.outcome) || record.reason.as_deref().is_some_and(secret) {
+        let what = "the outcome or reason may hold a secret".to_owned();
+        return Err(LogError::InvalidRecord(what));
+    }
     let mut prefix = format!(
         "{{\"time\":{},\"outcome\":\"{}\"",
         record.time, record.outcome
@@ -191,16 +219,36 @@ pub(super) fn render(record: &LogRecord, secret: &dyn Fn(&str) -> bool) -> Resul
             cut.push(victim);
         }
     }
-    let mut out = prefix;
-    for f in fields.iter().chain(raw.as_ref()) {
+    let bytes = write_line(
+        prefix,
+        fields.iter().chain(raw.as_ref()),
+        mark.as_deref(),
+        &cut,
+    )?;
+    Ok(Line {
+        bytes,
+        secret_dropped,
+        cut,
+    })
+}
+
+/// The line itself: `prefix`, the fields, the secret mark, the cut list, `}` and a newline,
+/// measured once more against [`MAX_RECORD_BYTES`].
+fn write_line<'a>(
+    mut out: String,
+    fields: impl Iterator<Item = &'a Field>,
+    mark: Option<&str>,
+    cut: &[String],
+) -> Result<Vec<u8>, LogError> {
+    for f in fields {
         out.push_str(",\"");
         out.push_str(&f.key);
         out.push_str("\":");
-        out.push_str(
-            &serde_json::to_string(&f.value).map_err(|e| LogError::InvalidRecord(e.to_string()))?,
-        );
+        let value =
+            serde_json::to_string(&f.value).map_err(|e| LogError::InvalidRecord(e.to_string()))?;
+        out.push_str(&value);
     }
-    if let Some(mark) = &mark {
+    if let Some(mark) = mark {
         out.push_str(mark);
     }
     if !cut.is_empty() {
@@ -211,11 +259,7 @@ pub(super) fn render(record: &LogRecord, secret: &dyn Fn(&str) -> bool) -> Resul
     if out.len() > MAX_RECORD_BYTES {
         return Err(LogError::InvalidRecord("cannot fit in one line".to_owned()));
     }
-    Ok(Line {
-        bytes: out.into_bytes(),
-        secret_dropped,
-        cut,
-    })
+    Ok(out.into_bytes())
 }
 
 /// Shortens `field` by at least `excess` serialized bytes, if it is a string or an array
@@ -223,9 +267,16 @@ pub(super) fn render(record: &LogRecord, secret: &dyn Fn(&str) -> bool) -> Resul
 fn shorten(field: &mut Field, excess: usize) -> Result<bool, LogError> {
     match &mut field.value {
         Value::String(s) => {
-            let mut keep = s.len().saturating_sub(excess);
-            while keep > 0 && !s.is_char_boundary(keep) {
-                keep -= 1;
+            // The longest prefix whose escaped form (quotes included) fits the new size.
+            let budget = field.size.saturating_sub(excess).saturating_sub(2);
+            let mut used = 0;
+            let mut keep = 0;
+            for (i, c) in s.char_indices() {
+                used += escaped_len(c);
+                if used > budget {
+                    break;
+                }
+                keep = i + c.len_utf8();
             }
             if keep == 0 {
                 return Ok(false);
@@ -248,4 +299,13 @@ fn shorten(field: &mut Field, excess: usize) -> Result<bool, LogError> {
     }
     field.size = json_len(&field.value)?;
     Ok(true)
+}
+
+/// Bytes `c` takes inside a JSON string as `serde_json` writes it.
+fn escaped_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        c if u32::from(c) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
 }

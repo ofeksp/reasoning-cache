@@ -177,6 +177,10 @@ pub enum LogProblem {
     /// A file with more than one link (a hard link to another file).
     #[error("has more than one link")]
     HardLinked,
+    /// A live file over the cap, or a torn last line longer than one record: not a file this
+    /// log wrote.
+    #[error("larger than the log writes")]
+    Oversized,
 }
 
 /// A serve-log failure. It never changes a serve's answer or error (F4, M5/08f2); the CLI

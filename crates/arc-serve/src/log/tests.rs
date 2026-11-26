@@ -798,6 +798,27 @@ fn store_path_dangling_link_is_refused() {
         matches!(got, Err(StorePathError::Unresolved { .. })),
         "{got:?}"
     );
+    // A trailing separator or `.` does not hide it (Codex r1 #5).
+    let alias = tmp.path().join("alias");
+    std::os::unix::fs::symlink(&dir, &alias).unwrap();
+    for store in [
+        PathBuf::from(format!("{}/", alias.display())),
+        alias.join("."),
+        alias.clone(),
+    ] {
+        let got = check_store_path(&store, &dir);
+        assert!(
+            matches!(got, Err(StorePathError::Unresolved { .. })),
+            "{store:?}: {got:?}"
+        );
+    }
+    // Once the log directory exists, the same names overlap it.
+    fs::create_dir(&dir).unwrap();
+    assert!(refused_overlap(
+        Path::new(&format!("{}/", alias.display())),
+        &dir
+    ));
+    assert!(refused_overlap(&alias.join("."), &dir));
 }
 
 /// On macOS the comparison ignores ASCII case (APFS is case-insensitive by default), so a
@@ -826,4 +847,147 @@ fn store_path_case_variant_on_linux() {
     let (_tmp, dir) = setup();
     fs::create_dir(&dir).unwrap();
     check_store_path(&dir.parent().unwrap().join("SERVE-LOG"), &dir).unwrap();
+}
+
+// Codex r1 regressions.
+
+/// An outcome or reason that a scan flags refuses the record, and no refusal echoes a code, a
+/// name or a value (the error goes to stderr).
+#[test]
+fn reserved_metadata_never_exposes_a_secret() {
+    let (_tmp, dir) = setup();
+    let log = ServeLog::in_dir(&dir).with_secret_scan(|s: &str| s.contains("synthetic-key"));
+    let secretish = [
+        LogRecord::at(1, "hit", Some("synthetic-key")),
+        LogRecord::at(1, "synthetic-key", None),
+        LogRecord::at(1, "hit", Some("sk-ant-api")),
+        LogRecord::at(1, "SK_ANT_PASTED", None),
+    ];
+    for r in &secretish {
+        let e = log.append(r).unwrap_err();
+        assert!(matches!(e, LogError::InvalidRecord(_)), "{e}");
+        let shown = e.to_string().to_ascii_lowercase();
+        assert!(
+            !shown.contains("synthetic") && !shown.contains("sk"),
+            "{shown}"
+        );
+    }
+    let mut r = record("fallback");
+    r.insert("sk_ant_name_TOO_UPPER", json!(1));
+    let shown = log.append(&r).unwrap_err().to_string();
+    assert!(!shown.to_ascii_lowercase().contains("sk_ant"), "{shown}");
+    assert!(!log.live_path().exists());
+}
+
+/// A live file over the cap is refused before any scan or rotation, complete or torn, and so
+/// is a torn tail longer than one record.
+#[test]
+fn oversized_live_file_is_refused_before_scan_or_rotation() {
+    let (_tmp, dir) = setup();
+    let cap = MAX_RECORD_BYTES as u64;
+    let log = ServeLog::in_dir(&dir).with_cap(cap).unwrap();
+    log.append(&record("hit")).unwrap();
+    for tail in ["\n", ""] {
+        let body = format!("{}{tail}", "x".repeat(MAX_RECORD_BYTES + 10));
+        fs::write(log.live_path(), &body).unwrap();
+        let e = log.append(&record("hit")).unwrap_err();
+        assert_eq!(
+            unsafe_problem(&e),
+            Some((log.live_path(), LogProblem::Oversized))
+        );
+        assert_eq!(fs::read_to_string(log.live_path()).unwrap(), body);
+        assert!(!log.rotated_path().exists());
+    }
+    // Within the default cap, but the torn tail is longer than any record the log writes.
+    let log = ServeLog::in_dir(&dir);
+    let body = format!("{{}}\n{}", "x".repeat(MAX_RECORD_BYTES + 10));
+    fs::write(log.live_path(), &body).unwrap();
+    let e = log.append(&record("hit")).unwrap_err();
+    assert_eq!(
+        unsafe_problem(&e),
+        Some((log.live_path(), LogProblem::Oversized))
+    );
+    assert_eq!(fs::read_to_string(log.live_path()).unwrap(), body);
+}
+
+/// A value nested deeper than the limit is refused without recursing into it (a child
+/// process, so a stack overflow would fail the test rather than abort the suite).
+#[test]
+fn deep_record_returns_error_without_aborting() {
+    if std::env::var(DEEP_CHILD_ENV).is_err() {
+        let exe = std::env::current_exe().unwrap();
+        let status = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "log::tests::deep_record_returns_error_without_aborting",
+            ])
+            .env(DEEP_CHILD_ENV, "1")
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let (_tmp, dir) = setup();
+    let log = ServeLog::in_dir(&dir);
+    let mut deep = json!(1);
+    for _ in 0..200_000 {
+        deep = Value::Array(vec![deep]);
+    }
+    let mut r = record("fallback");
+    r.insert_raw("values", deep);
+    assert!(matches!(log.append(&r), Err(LogError::InvalidRecord(_))));
+    // `Value`'s own drop recurses; leak it so only the writer is under test.
+    std::mem::forget(r);
+    let mut ok = json!(1);
+    for _ in 0..31 {
+        ok = Value::Array(vec![ok]);
+    }
+    let mut r = record("fallback");
+    r.insert("values", ok);
+    log.append(&r).unwrap();
+}
+
+const DEEP_CHILD_ENV: &str = "ARC_SERVE_LOG_TEST_DEEP";
+
+/// A string of escaped characters keeps the longest prefix that fits, not nothing.
+#[test]
+fn cut_preserves_fitting_prefix_of_escaped_string() {
+    let (_tmp, dir) = setup();
+    let log = ServeLog::in_dir(&dir);
+    let mut r = record("fallback");
+    r.insert("template", json!("\u{1}".repeat(20_000))); // ~120,000 bytes escaped
+    let w = log.append(&r).unwrap();
+    assert_eq!(w.cut, ["template"]);
+    let last = lines(&log.live_path()).pop().unwrap();
+    let kept = last["template"].as_str().unwrap();
+    assert!(kept.len() > 10_000, "{}", kept.len());
+    let len = *line_len(&log.live_path()).last().unwrap();
+    assert!(
+        len <= MAX_RECORD_BYTES && len > MAX_RECORD_BYTES - 16,
+        "{len}"
+    );
+}
+
+/// An existing entry that cannot be opened as a file (a socket, a directory) is refused as
+/// not a regular file, not as an I/O error.
+#[test]
+fn socket_or_directory_live_file_is_not_regular() {
+    let (_tmp, dir) = setup();
+    let log = ServeLog::in_dir(&dir);
+    log.append(&record("hit")).unwrap();
+    fs::remove_file(log.live_path()).unwrap();
+    fs::create_dir(log.live_path()).unwrap();
+    let e = log.append(&record("hit")).unwrap_err();
+    assert_eq!(
+        unsafe_problem(&e),
+        Some((log.live_path(), LogProblem::NotRegular))
+    );
+    fs::remove_dir(log.live_path()).unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(log.live_path()).unwrap();
+    let e = log.append(&record("hit")).unwrap_err();
+    assert_eq!(
+        unsafe_problem(&e),
+        Some((log.live_path(), LogProblem::NotRegular))
+    );
 }
