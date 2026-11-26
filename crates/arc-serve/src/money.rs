@@ -201,7 +201,7 @@ impl ServeBudget {
     /// [`ServeError::Source`] for a reply that cannot be served, [`ServeError::Budget`] for a
     /// guard refusal, [`ServeError::Model`] for any other client error.
     pub async fn send_source(self) -> Result<SourceAnswer, ServeError> {
-        self.source.send(&self.client).await
+        self.source.send(&self.client, self.source_worst).await
     }
 
     /// The cache path's builder, `None` when nothing is left for it.

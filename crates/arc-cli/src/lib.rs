@@ -5,6 +5,7 @@
 //!   three input files, on the free replay client (`--replay DIR`) or, only through the live
 //!   gating of the M2 budget guard, on the paid client, and prints the outcome or the failure
 //!   with every untrusted string escaped ([`arc_build::display_safe`]).
+//! - `arc show --store DIR` prints a saved cache without running it (M5/10a, D69 a).
 //!
 //! `main.rs` only hands the arguments and the environment to [`run`]. Output never panics: a
 //! closed stdout or stderr (`arc | head`) is ignored, so the exit code stays 0, 1, 2, 3 or 130.
@@ -14,6 +15,7 @@ mod build;
 mod embedder;
 mod env;
 mod input;
+mod show;
 mod trace;
 
 use std::ffi::OsString;
@@ -89,6 +91,16 @@ pub fn run(args: Vec<OsString>, env: &Env) -> ExitCode {
             if let Err(e) = result {
                 note(&format!("arc build: {}", e.message));
                 return ExitCode::from(e.code);
+            }
+        }
+        Command::Show(show_args) => {
+            let checked = match show_args {
+                args::ShowArgs::Help => Ok(()),
+                args::ShowArgs::Store(_) => env.check(),
+            };
+            if let Err(e) = checked.and_then(|()| show::run(&show_args)) {
+                note(&format!("arc show: {e}"));
+                return ExitCode::from(1);
             }
         }
     }

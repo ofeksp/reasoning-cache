@@ -32,6 +32,10 @@ pub enum Phase {
         /// The round trip.
         round: u8,
     },
+    /// Serving a built cache (§2.2.2, Figure 1's `serve`; D67 d, E4): T's equivalence call,
+    /// which judges whether the question and the template rendered with its values ask the
+    /// same thing. One call per serve, no re-ask.
+    Equivalence,
     /// A model call a dispatched function made through `Primitives` (`lm`, `extract`, the model
     /// half of `smart-convert`; §2.1) during a build (D46 f): in a Phase 5 run (`stage: None`)
     /// or in a root-validation run.
@@ -54,6 +58,7 @@ impl fmt::Display for Phase {
             Phase::Extraction { round } => {
                 return write!(f, "root validation, T extraction (round {round})");
             }
+            Phase::Equivalence => "serve, T's equivalence call",
             Phase::Primitive { stage: None } => "phase 5 (implementation), a primitive call",
             Phase::Primitive {
                 stage: Some(RootStage::Correctness),
