@@ -58,7 +58,9 @@ IS1–IS4 (10b's trace). The paper describes no inspection tool or demo; all of 
   "rebuild the cache"), the strict schema and the provenance checks. A manifest that
   `CacheStore::load` would refuse for its contents (duplicates, component names, digests, a
   source the gate or narration check refuses, an entry that fails the entry checks) is refused
-  by `show` too, with the same `StoreError` text, escaped. The checks use the configuration
+  by `show` too, with the same `StoreError` text, escaped (where `load` refuses the same bytes
+  earlier for a check `show` skips, such as the embedder identity, `show` gives the shared
+  check's error). The checks use the configuration
   `arc build` and `arc serve` use (`BuilderConfig::default()` and the default `SourceGate`, as
   the CLI builds them; the CLI has no config override, so every CLI-built store was built
   under it). The read path shares `load`'s check functions rather than copying them, and a test
@@ -103,8 +105,10 @@ IS1–IS4 (10b's trace). The paper describes no inspection tool or demo; all of 
   generator to read.
 
 ### Bounds
-- Output size: no field is cut; the total is bounded by the manifest cap (D45 h, 16 MiB by
-  default) times the escape expansion (at most 6 bytes per input byte: a 1-byte control as `\u{7f}`), and each
+- Output size: no field is cut; the total is linear in the manifest cap (D45 h, 16 MiB by
+  default): the escape expansion (at most 6 bytes per input byte) plus the fixed line prefixes
+  (line numbers, indent) and the second printing of narration site lines; D69 (a) states the
+  exact bound (under about 52 times the cap; corrected in round-1 review, Codex), and each
   source by the narration check's `max_narration_source_bytes` (a longer one is refused as at
   load). Output is written as it is produced (streamed or per function), not built as one string
   for the whole store; tested by a source at `max_narration_source_bytes` printing in full and
