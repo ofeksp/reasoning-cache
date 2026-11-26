@@ -94,6 +94,8 @@ to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; i
   (`--no-verify`, `-n` on commit, `core.hooksPath`, `SKIP=`, `commit-tree`, `.git/hooks`, ...).
   The check is textual: a commit message mentioning them is refused too (use `git commit -F`).
   Edit files that contain these strings with Write/Edit, not inline shell text. `[hook]`
+- `PostToolUse` (every tool): `scripts/context-budget --hook` tells a subagent its context size
+  at the Context budget levels; it never blocks. `[hook]`
 - **Pass stamp and pre-push.** A passing `gate test` stamps the working tree; commit what you
   tested and push, don't re-run it by hand. The pre-push hook (git's own, installed by
   `scripts/install-hooks`, which `scripts/bootstrap.sh` runs; re-run it after any `prek install`)
@@ -134,7 +136,11 @@ the headers of `scripts/gate` and `scripts/lib/gate-lib.sh`).
    two independent drafts from it, `scripts/codex-review draft <brief> <sha>` and one Claude agent;
    pick a base, fold in the rest, and record the alternatives in the spec. Drafts are input: the
    lead owns the landed text, and an "open" decision still goes to the owner with options. (Trial
-   on the first such slice; keep or drop it in `docs/orchestration-notes.md`.) Commit the spec on
+   on the first such slice; keep or drop it in `docs/orchestration-notes.md`.) **Size for the
+   context budget:** a slice whose first build would not fit in ~300k context (Context budget) is
+   split before review, as M5 was into a/b/c. A first build reached a median 295k after ~300
+   turns at about 400 production lines (2026-11-26), so a slice well over ~400 production lines,
+   or one touching many large files, is split; the spec's Size line says why it fits. Commit the spec on
    the slice branch and open the slice PR, so spec comments and markers have a home.
 2. **Spec review.** One `reviewer-spec` run on the committed spec alone (no code yet), against
    `docs/ARCHITECTURE.md` and the paper: a prescribed mechanism, an unbounded exclusion, a
@@ -146,7 +152,8 @@ the headers of `scripts/gate` and `scripts/lib/gate-lib.sh`).
    worktree holds the slice branch). Tests first; the
    `SubagentStop` hook blocks the first stop that lacks a passing `gate test` stamp for the working
    tree; a second stop is let through, so the hard guarantee is the pre-push hook and `merge-pr`
-   `[hook]`. Its last act is the PR comment `ready <full-sha> <token>`.
+   `[hook]`. Its last act is the PR comment `ready <full-sha> <token>`. Every later assignment
+   (fix rounds, a hand-off) goes to a fresh implementer the same way (step 5).
 4. **Review.** When `scripts/wait-pr <n> --ready <token>` prints the head, spawn the slice's
    reviewers at that SHA in parallel, in one message (matrix below): each brief carries the SHA
    wait-pr printed, and reviewers pass it to `scripts/review-copy <n> <agent> <sha>`, which refuses
@@ -156,15 +163,21 @@ the headers of `scripts/gate` and `scripts/lib/gate-lib.sh`).
    introduced it, the spec's criteria cover it, or the diff newly reaches it; on money and sandbox
    slices fix every confirmed blocker and major. Otherwise propose a deferral in the PR (the
    finding, why it is out of scope, the slice or milestone that will touch that code); the
-   manager records accepted ones in `docs/PLAN.md`, Follow-ups. `[none]` Send fixes to the
-   implementer (resume it with `SendMessage` and a new token, saying whether it must pull first).
-   Round 2 is targeted (Reviewers). Round-2 minors go out as one cleanup push the lead checks
+   manager records accepted ones in `docs/PLAN.md`, Follow-ups. `[none]` Send fixes to a
+   **fresh** implementer (step 3: new worktree, new token; Context budget), briefed with the spec,
+   the PR number and head SHA, the triaged findings with dispositions, and the PR's "Notes for the
+   next implementer". Resume the previous implementer with `SendMessage` only if it stopped before
+   its own `gate test` pass or `ready` comment on that assignment and not because of the context
+   budget (it was below ~250k, checked with `scripts/context-budget <id>`); one that handed off at
+   the threshold is never resumed. `[none]` Round 2 is targeted (Reviewers). Round-2 minors go out as one cleanup push the lead checks
    itself. If round-2 majors land where round-1 majors were, stop fixing: write down the
    assumption both fixes shared and check it against the spec, then amend the spec (within the
    lead's authority) or escalate.
-6. **Finish.** Commit the slice handoff (`docs/handoffs/TEMPLATE.md`) on the branch, merge `main`
-   in only to resolve conflicts (and after a `merge-pr --update` conflict refusal; bringing a branch
-   up to date is `merge-pr --update`'s job, and its update commit needs no handoff change), start the approval-time CI run if required (Gates), and end the turn with
+6. **Finish.** Commit the slice handoff (`docs/handoffs/TEMPLATE.md`) on the branch. Merge `main`
+   in only to resolve conflicts (including after a `merge-pr --update` conflict refusal), or to
+   bring the branch up to date right before an approval-time CI run that Gates requires;
+   otherwise bringing a branch up to date is `merge-pr --update`'s job, and its update commit
+   needs no handoff change. Start that CI run if required (Gates), and end the turn with
    the approval request: PR link, full head SHA, criteria → code + test mapping, review outcome,
    CI run if any. The lead is then done: the manager merges, and resumes the lead only if the
    merge gate fails or changes are needed. If the head changes after that, the lead updates the
@@ -176,18 +189,60 @@ the headers of `scripts/gate` and `scripts/lib/gate-lib.sh`).
   (An app-session lead replies to the `from` attribute of the manager's latest message instead.)
 - Don't wait idle for an answer if other slice work can proceed. Implementers and reviewers
   spawn nothing.
-- Wait for an implementer (spawn or `SendMessage` resume) with `scripts/wait-pr <n> --ready
+- Wait for an implementer (a fresh spawn, or a resume where step 5 allows one) with `scripts/wait-pr <n> --ready
   <token>` in the foreground: one call ≤ 170 s, exit 8 means call again (`--help` has the rest).
   The marker means its gate passed on that head; still wait for its completion notification
   before ending your turn. A foreground command over 180 s is moved to the background.
 - Keep your context small: implementers and reviewers return ~15-line summaries; full reports
   go to the PR description and PR comments. Have a subagent read large diffs or logs.
-- If context grows large mid-slice, write an interim handoff and ask to be replaced.
+- At ~300k context (Context budget), once your running subagents finished, write an interim
+  handoff and ask to be replaced.
 - New decision numbers come from the brief or `scripts/next-decision`. Never resolve an "open"
   decision in ARCHITECTURE.md; escalate it with options.
 - Never write production code. Questions for the user go through the manager.
 - Add to `docs/orchestration-notes.md` only when something should change (what happened, the
   suggested change), in the slice PR.
+
+## Context budget
+Every subagent (implementer, lead, reviewer) stays at about **300k context or below**: it
+prepares at ~250k and hands off at ~300k. *Context* is the last API turn's `input_tokens +
+cache_read_input_tokens + cache_creation_input_tokens` in the agent's transcript. The manager is
+out of scope: it compacts, and its ~40% rule (Manager, Checkpoints) stays.
+- **How an agent learns its size.** A `PostToolUse` hook, `scripts/context-budget --hook`, adds
+  one line to the agent's context at 250,000 ("finish the current step, write notes, prepare to
+  hand off"), at 300,000 ("hand off now") and again every further 50,000, once per level per
+  agent. It never blocks, and it is silent in the main session. The levels can be changed with
+  `ARC_CTX_WARN`, `ARC_CTX_HANDOFF` and `ARC_CTX_STEP` (`--help`); the settings entry sets
+  none. `[hook]`
+- **How a parent learns a child's size.** `scripts/context-budget <agent-id>` (the id is in the
+  Agent result) prints `current`, `peak` and `turns`; `--transcript <path>` reads one file, and
+  with no argument it reads the subagent whose worktree is the current directory (a lead's own
+  peak). The handoff records each implementer assignment's peak and the lead's own
+  (`docs/handoffs/TEMPLATE.md`). `[script]`
+- **Hand-off at the threshold.** An implementer finishes its current small step, updates the PR's
+  "Notes for the next implementer", then either pushes (only a tree that passed `gate test`) or
+  makes a local commit on its worktree branch (the pre-commit `gate fast` passes; never
+  `--no-verify`, never a push of a failing tree). It ends with a handoff report: PR, pushed head
+  or local commit SHA, its worktree path, what is left. No `ready` comment for unfinished work.
+  When the `SubagentStop` hook blocks that first stop (no pass stamp), it stops again at once
+  without running the gate; the second stop is let through (Hooks). Worktrees share one object
+  store, so the lead checks the SHA resolves (`git cat-file -e <sha>`) and spawns a fresh
+  implementer (Slice cycle, step 5) from the handoff report and the notes. A lead, after its
+  running subagents finished, writes an interim handoff and asks the manager to be replaced
+  (Lead mechanics). A reviewer posts its report with what it has, says what it did not cover,
+  and stops. `[none]`
+- **A fresh worktree per implementer.** A fix-round implementer gets its own worktree, like
+  round 1: the round-1 worktree may be gone (removed when its agent ended, or its `target/`
+  freed by `scripts/clean-targets` once `origin/main` contains it and it is idle), and two
+  worktrees sharing one target dir is outside the gate's target lock (one target dir per worktree,
+  `scripts/gate-pr` header). Accepted costs: a cold first build (minutes) and one more `target/`
+  on disk until `clean-targets` frees it; the disk floor (`GATE_MIN_FREE_GB`) still guards the
+  gate.
+- **If the hook line never reaches agents** (to be confirmed once after this rule's merge), the
+  lead runs `scripts/context-budget <id>` on its implementer when it waits on it, the manager on
+  its leads, and the manager opens a follow-up.
+- **Re-measure.** After two code slices under these rules, the manager re-measures subagent peaks
+  from their transcripts and notes the result in `docs/orchestration-notes.md`. `[none]`
 
 ## Manager
 - **One manager per track; one track today (`main`).** A session becomes the manager with
@@ -302,7 +357,8 @@ agent file, `.claude/agents/reviewer-*.md`.
   that in `manager.md`.
 - **Round 2** runs only the types that raised a blocker or major, plus `reviewer-tests` when tests
   changed (`MUTANTS_ONLY` = the files changed since round 1). Money and security slices keep the
-  full round 2 of the types they ran. Resume round-1 reviewers with `SendMessage`.
+  full round 2 of the types they ran. Resume round-1 reviewers with `SendMessage`, unless one is
+  past ~250k context (`scripts/context-budget <id>`, Context budget): spawn a fresh one instead.
 
 ## Cost hygiene
 Agents run on the user's subscription, but limits apply. Leads and reviewers get the spec and the

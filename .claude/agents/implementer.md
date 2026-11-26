@@ -21,6 +21,12 @@ worktree/branch to use, the slice PR number and an assignment token (`r1`, `r2`,
 - No live API calls in tests. Use the fakes / record-replay. Never write secrets to files.
 - PR description (`gh pr edit <n> --body-file -`): a table mapping each acceptance criterion
   to the code + test that satisfies it, plus follow-ups.
+- Before every `ready` comment, the PR description has a short **"Notes for the next
+  implementer"** section: design choices and why, traps met, where the main pieces live, what to
+  check first if a finding lands. A fix-round implementer updates that section rather than adding
+  a second one.
+- Context budget: when the hook says you passed ~250k or ~300k context, follow
+  `docs/ORCHESTRATION.md`, Context budget.
 - **Your last action** on every assignment: once `scripts/gate test` passed on the exact tree you
   pushed and the PR head equals that commit (`gh pr view <n> --json headRefOid`), post
   `gh pr comment <n> --body "ready <full-sha> <token>"` with the token from your latest brief or
