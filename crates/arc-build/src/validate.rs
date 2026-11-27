@@ -219,11 +219,29 @@ fn parameters_checked(
 }
 
 /// The seed match alone (D68 d): the glued-sign problems and the mismatch problem of
-/// [`parameters_seeded`], capped (D57 e). Phase 3 runs it last, on a reply with no other
-/// problem; an empty list means the template gives back `query`.
+/// [`parameters_seeded`], capped (D57 e); an empty list means the template gives back `query`.
+/// A template holding a secret marker ([`arc_llm::has_secret_marker`]) is not quoted.
 pub fn seed_match(p: &Parameters, query: &str) -> Vec<String> {
+    seed_match_scanned(p, query, &arc_llm::has_secret_marker)
+}
+
+/// [`seed_match`], where the template's excerpts are withheld when `secret` flags the
+/// template (D68 b: a text that may hold a secret is never echoed into a problem or an
+/// error). Phase 3 runs it last, on a reply with no other problem, with B's client's scan.
+pub fn seed_match_scanned(
+    p: &Parameters,
+    query: &str,
+    secret: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
     let mut problems = Capped::default();
-    seed::check(&p.template, &p.parameters, query, &mut problems);
+    let quote_template = !secret(&p.template);
+    seed::check(
+        &p.template,
+        &p.parameters,
+        query,
+        quote_template,
+        &mut problems,
+    );
     problems.finish()
 }
 

@@ -638,11 +638,17 @@ impl Builder {
         let cfg = self.config();
         let (input, params) = (&analysis.isolation.input, &analysis.parameters);
         let mut problems = validate::isolation(&analysis.isolation, cfg);
-        problems.extend(validate::parameters_seeded(params, input, texts.query, cfg));
+        // The seed match (D68 d) reads the query only once it is within its cap.
+        let text_problems = texts.problems(cfg);
+        problems.extend(if text_problems.is_empty() {
+            validate::parameters_seeded(params, input, texts.query, cfg)
+        } else {
+            validate::parameters_for(params, input, cfg)
+        });
         let contracts = validate::contracts(&analysis.contracts, params, &analysis.isolation);
         problems.extend(contracts);
         problems.extend(validate::plan(&analysis.plan, params, cfg));
-        problems.extend(texts.problems(cfg));
+        problems.extend(text_problems);
         if let Err(e) = judge.check_reference(reference) {
             problems.push(e.to_string());
         }

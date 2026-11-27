@@ -2067,4 +2067,53 @@ async fn phase3_matches_the_template_against_the_raw_query_not_the_input() {
     assert!(matches!(err, Err(PhaseError::Invalid { .. })), "{err:?}");
 }
 
+/// Codex r2 3: the raw query is checked against its cap before Phase 3's call, though it is
+/// not sent (the seed match reads it).
+#[tokio::test]
+async fn phase3_refuses_an_oversized_raw_query_before_the_call() {
+    let query = "What is the sum of 5 and 3?";
+    let iso = Isolation {
+        input: query.into(),
+        expected_output: "8".into(),
+    };
+    let mut cfg = retries(0);
+    cfg.max_query_bytes = query.len();
+    let fake = Arc::new(FakeTransport::new());
+    let b = builder(&fake, cfg);
+    let long = format!("{query}{}", " ".repeat(20));
+    let err = b.recognize_parameters(&long, &iso, &decomp()).await;
+    assert!(
+        matches!(err, Err(PhaseError::InputTooLarge { what: "query", .. })),
+        "{err:?}"
+    );
+    assert_eq!(fake.calls(), 0);
+}
+
+/// Codex r2 4: an integer seed is matched as it is kept (canonicalised to a JSON integer), so
+/// a numeral equal to it only as an `f64` is re-asked here, not refused later by root
+/// validation's exact re-check.
+#[tokio::test]
+async fn phase3_matches_the_canonical_integer_seed() {
+    let query = "Add 1.0000000000000001 to 2.";
+    let iso = Isolation {
+        input: query.into(),
+        expected_output: "3".into(),
+    };
+    let reply = typed_reply(json!({"template": "Add {{1}} to {{2}}.", "parameters": [
+        {"description": "the first number", "value": 1.0, "format_example": "1",
+         "valid_range": "", "kind": "integer", "shape": "scalar", "min": null, "max": null},
+        {"description": "the second number", "value": 2, "format_example": "2",
+         "valid_range": "", "kind": "integer", "shape": "scalar", "min": null, "max": null}]}));
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[&reply]);
+    let err = builder(&fake, retries(0))
+        .recognize_parameters(query, &iso, &decomp())
+        .await;
+    assert!(
+        matches!(&err, Err(PhaseError::Invalid { problems, .. })
+            if problems.iter().any(|p| p.contains("does not give back the query"))),
+        "{err:?}"
+    );
+}
+
 mod typed;

@@ -245,6 +245,8 @@ impl Builder {
         self.check_artifact(phase, "isolation", isolation, problems)?;
         let problems = validate::decomposition(decomposition, &self.config);
         self.check_artifact(phase, "decomposition", decomposition, problems)?;
+        // The raw query is not sent, but the seed match reads it (D68 d): within its cap.
+        check_len(phase, "query", query, self.config.max_query_bytes)?;
         let data = json!({ "input": isolation.input, "decomposition": decomposition });
         let check = |reply: ParametersReply| {
             let (mut p, contracts, mut problems) = validate::contract::split(reply);
@@ -266,8 +268,17 @@ impl Builder {
             }
             // D68 d, last: only an otherwise valid reply is matched against the query, so a
             // re-ask carries one kind of problem at a time.
+            // The values are matched as they are kept: integer seeds canonicalised first
+            // (D67 a, B4), so root validation's re-check sees the same values.
             if problems.is_empty() {
-                problems = validate::seed_match(&p, query);
+                if let Some(c) = contracts.as_ref() {
+                    for (param, contract) in p.parameters.iter_mut().zip(&c.parameters) {
+                        validate::contract::canonicalize(contract, &mut param.value);
+                    }
+                }
+                // A template that may hold a secret is not quoted back (D68 b, d).
+                let secret = |t: &str| self.client.may_contain_secret(t);
+                problems = validate::seed_match_scanned(&p, query, &secret);
             }
             for param in &mut p.parameters {
                 param.valid_range = validate::canonical_range(&param.valid_range).to_owned();

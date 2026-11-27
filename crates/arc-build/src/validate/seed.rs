@@ -29,7 +29,13 @@ enum Piece {
 /// Pushes the seed-match problems of `template` with `params`' values over `query` into
 /// `problems`: one per number slot after a literal sign (a glued sign), and one if the template
 /// does not give back the query, with up to [`MAX_POINTS`] failure points.
-pub(super) fn check(template: &str, params: &[Parameter], query: &str, problems: &mut Capped) {
+pub(super) fn check(
+    template: &str,
+    params: &[Parameter],
+    query: &str,
+    quote_template: bool,
+    problems: &mut Capped,
+) {
     let values: Vec<&Value> = params.iter().map(|p| &p.value).collect();
     let t = template.trim();
     let pieces = pieces(t, values.len());
@@ -48,7 +54,7 @@ pub(super) fn check(template: &str, params: &[Parameter], query: &str, problems:
             });
         }
     }
-    if let Some(problem) = mismatch(t, &pieces, &values, query) {
+    if let Some(problem) = mismatch(t, &pieces, &values, query, quote_template) {
         problems.push(|| problem);
     }
 }
@@ -98,32 +104,44 @@ struct Failure {
 
 /// The seed-match problem, if the template `t` (trimmed, cut into `pieces`) filled with
 /// `values` does not give back `query`. One pass over both texts: a failure resumes at the
-/// first occurrence of the template's next non-empty literal piece later in the query.
-fn mismatch(t: &str, pieces: &[Piece], values: &[&Value], query: &str) -> Option<String> {
+/// first occurrence of the template's next non-empty literal piece at or after the failure
+/// point, so the reported points only move forward. `quote_template: false` withholds the
+/// template's excerpts (it may hold a secret, D68 b).
+fn mismatch(
+    t: &str,
+    pieces: &[Piece],
+    values: &[&Value],
+    query: &str,
+    quote_template: bool,
+) -> Option<String> {
     let lead = query.len() - query.trim_start().len();
     let q = query.trim();
     let numerals = numerals(q);
-    let (mut pos, mut i) = (0, 0);
+    let mut at = Cursor::default();
     let mut points = Vec::new();
     let mut more = false;
-    while let Some(failure) = walk(t, pieces, values, q, &numerals, &mut pos, &mut i) {
+    while let Some(failure) = walk(t, pieces, values, q, &numerals, &mut at) {
         if points.len() == MAX_POINTS {
             more = true;
             break;
         }
-        points.push(describe(&failure, lead, q, t));
-        // Resume at the next non-empty literal piece's first occurrence from here.
-        let next = pieces.get(i + 1..).and_then(|rest| {
+        points.push(describe(&failure, lead, q, t, quote_template));
+        // Resume at the next non-empty literal piece's first occurrence from the failure
+        // point (never before it, so an earlier copy of that piece is not re-matched).
+        let next = pieces.get(at.piece + 1..).and_then(|rest| {
             rest.iter().enumerate().find_map(|(j, p)| match *p {
-                Piece::Text { start, end } if end > start => Some((i + 1 + j, &t[start..end])),
+                Piece::Text { start, end } if end > start => {
+                    Some((at.piece + 1 + j, &t[start..end]))
+                }
                 _ => None,
             })
         });
         let Some((j, text)) = next else { break };
-        let Some(off) = q[pos..].find(text) else {
+        let from = failure.query_at;
+        let Some(off) = q[from..].find(text) else {
             break;
         };
-        (pos, i) = (pos + off, j);
+        (at.pos, at.piece) = (from + off, j);
     }
     if points.is_empty() {
         return None;
@@ -143,24 +161,34 @@ fn mismatch(t: &str, pieces: &[Piece], values: &[&Value], query: &str) -> Option
     ))
 }
 
-/// Walks `pieces` from piece `*i` and query offset `*pos` until a piece fails (its failure) or
-/// both texts end (`None`). On a failure `*i` and `*pos` are the failing piece and where it
-/// started in the query.
+/// Where the walk stands. Every field only moves forward, so the walk is one pass over the
+/// template, the query and its numerals (spec Bounds).
+#[derive(Default)]
+struct Cursor {
+    /// Offset in the (trimmed) query.
+    pos: usize,
+    /// Index into the template's pieces.
+    piece: usize,
+    /// Index of the first numeral whose text does not start before `pos`.
+    numeral: usize,
+}
+
+/// Walks `pieces` from `at` until a piece fails (its failure) or both texts end (`None`). On
+/// a failure `at.piece` and `at.pos` are the failing piece and where it started in the query.
 fn walk(
     t: &str,
     pieces: &[Piece],
     values: &[&Value],
     q: &str,
     numerals: &[Numeral],
-    pos: &mut usize,
-    i: &mut usize,
+    at: &mut Cursor,
 ) -> Option<Failure> {
     loop {
-        let rest = &q[*pos..];
-        match pieces.get(*i) {
+        let rest = &q[at.pos..];
+        match pieces.get(at.piece) {
             None => {
                 return (!rest.is_empty()).then_some(Failure {
-                    query_at: *pos,
+                    query_at: at.pos,
                     template_at: t.len(),
                     slot: None,
                 });
@@ -170,39 +198,42 @@ fn walk(
                 if !rest.starts_with(text) {
                     let same = common_prefix(text, rest);
                     return Some(Failure {
-                        query_at: *pos + same,
+                        query_at: at.pos + same,
                         template_at: start + same,
                         slot: None,
                     });
                 }
-                *pos += text.len();
+                at.pos += text.len();
             }
             Some(&Piece::Slot { k, start }) => {
                 let end = match values[k - 1] {
                     // The numeral whose text (sign included) starts here, if it has the value.
-                    Value::Number(n) => numerals
-                        .binary_search_by_key(pos, |m| m.from)
-                        .ok()
-                        .map(|at| &numerals[at])
-                        .filter(|m| numeral_is(m, n))
-                        .map(|m| m.end),
+                    Value::Number(n) => {
+                        while numerals.get(at.numeral).is_some_and(|m| m.from < at.pos) {
+                            at.numeral += 1;
+                        }
+                        numerals
+                            .get(at.numeral)
+                            .filter(|m| m.from == at.pos && numeral_is(m, n))
+                            .map(|m| m.end)
+                    }
                     // A rendering longer than the rest of the query cannot match.
                     value => render_value(value, rest.len())
                         .ok()
                         .filter(|text| rest.starts_with(text.as_str()))
-                        .map(|text| *pos + text.len()),
+                        .map(|text| at.pos + text.len()),
                 };
                 let Some(end) = end else {
                     return Some(Failure {
-                        query_at: *pos,
+                        query_at: at.pos,
                         template_at: start,
                         slot: Some(k),
                     });
                 };
-                *pos = end;
+                at.pos = end;
             }
         }
-        *i += 1;
+        at.piece += 1;
     }
 }
 
@@ -216,13 +247,18 @@ fn common_prefix(a: &str, b: &str) -> usize {
 
 /// One failure point: its byte offset in the raw query, its slot, and capped excerpts of both
 /// texts from there.
-fn describe(f: &Failure, lead: usize, q: &str, t: &str) -> String {
+/// `quote_template: false` withholds the template's excerpt (D68 b).
+fn describe(f: &Failure, lead: usize, q: &str, t: &str, quote_template: bool) -> String {
     let slot = f.slot.map_or_default(|k| format!(" (slot {{{{{k}}}}})"));
+    let template = if quote_template {
+        excerpt(&t[f.template_at..])
+    } else {
+        "text not quoted here (it may hold a secret)".to_owned()
+    };
     format!(
-        "at query byte {}{slot}, the query has {} where the template has {}",
+        "at query byte {}{slot}, the query has {} where the template has {template}",
         lead + f.query_at,
         excerpt(&q[f.query_at..]),
-        excerpt(&t[f.template_at..])
     )
 }
 

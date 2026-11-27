@@ -202,6 +202,8 @@ async fn a_secret_in_analysis_text_fails_the_attempt_before_phase_5() {
                     if problems.iter().any(|p| p.contains("does not give back the query"))),
                 "{needle}: {p:?}"
             );
+            // Codex r2 1: nor do its structured problems, which the re-asks carry.
+            clean(&format!("{p:?}"));
             clean(&e.to_string());
             continue;
         }

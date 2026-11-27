@@ -208,6 +208,51 @@ fn at_most_three_failure_points_then_a_note() {
     assert!(!p.contains("more"), "{p}");
 }
 
+/// Codex r2 8: after a failure the walk resumes from the failure point, never at an earlier
+/// copy of the next literal, so a slot that matches is not reported.
+#[test]
+fn recovery_never_moves_back_before_the_failure() {
+    let p = refused(
+        "A x then Y {{1}} x {{2}}",
+        &[json!(1), json!(2)],
+        "A x then Z 1 x 2",
+    );
+    assert_eq!(p.matches("byte ").count(), 1, "{p}");
+    assert!(p.contains("byte 9") && !p.contains("(slot"), "{p}");
+}
+
+/// Codex r2 1 (D68 b): a template that may hold a secret is not quoted back; the query
+/// excerpt (scanned at input, D67 b) still is.
+#[test]
+fn a_template_holding_a_secret_marker_is_not_quoted() {
+    let marker = ["sk", "ant", "api03", "SYNTHETIC"].join("-");
+    let template = format!("Ann has {{{{1}}}} apples. {marker}");
+    let p = refused(&template, &[json!(3)], "Ann has 3 apples. How many?");
+    assert!(!p.contains(&marker) && !p.contains("sk-ant"), "{p}");
+    assert!(
+        p.contains("not quoted") && p.contains(r#""How many?""#),
+        "{p}"
+    );
+    // A scan the caller supplies (a live client's) withholds it too.
+    let params = Parameters {
+        template: "Ann has {{1}} apples. KEY".into(),
+        parameters: vec![Parameter {
+            description: "n".into(),
+            value: json!(3),
+            format_example: "3".into(),
+            valid_range: String::new(),
+        }],
+    };
+    let q = "Ann has 3 apples. How many?";
+    let quoted = seed_match_scanned(&params, q, &|_| false).join(" ");
+    assert!(quoted.contains("KEY"), "{quoted}");
+    let withheld = seed_match_scanned(&params, q, &|t| t.contains("KEY")).join(" ");
+    assert!(
+        !withheld.contains("KEY") && withheld.contains("not quoted"),
+        "{withheld}"
+    );
+}
+
 #[test]
 fn a_failing_slot_is_named() {
     let p = refused("Ann has {{1}} apples.", &[json!(4)], "Ann has 3 apples.");
