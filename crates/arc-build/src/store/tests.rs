@@ -30,8 +30,8 @@ use crate::test_support::{
     phase3_reply, private_tempdir, script,
 };
 
-const QUERY: &str = "STORE-QUERY Maya picks 24 apples in the morning and 0.5 times as many in \
-                     the afternoon. How many apples does she pick?";
+/// The seed query the fixture's template gives back (D68 d).
+const QUERY: &str = crate::test_support::QUERY;
 const GOLDEN: &str = "36";
 
 /// The shared, never-replaced component of `source` (built once per build key).

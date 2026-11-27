@@ -11,7 +11,7 @@ async fn phase3_reask(edit: impl FnOnce(&mut Value)) -> Vec<String> {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[&bad.to_string(), PARAMS]);
     let got = builder(&fake, retries(1))
-        .recognize_parameters(&iso(), &decomp())
+        .recognize_parameters(QUERY, &iso(), &decomp())
         .await;
     assert_eq!(got.unwrap(), typed());
     let reqs = fake.requests();
@@ -36,7 +36,7 @@ async fn phase3_accepts_integer_kind_and_rejects_unknown_kind() {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[PARAMS]);
     let (_, c) = builder(&fake, retries(0))
-        .recognize_parameters(&iso(), &decomp())
+        .recognize_parameters(QUERY, &iso(), &decomp())
         .await
         .unwrap();
     assert_eq!(c.parameters[0].kind, Kind::Integer);
@@ -78,9 +78,10 @@ async fn phase3_table_parameter_survives_typed_contract() {
     reply["parameters"][0]["value"] = json!([[1, 2], [3, 4]]);
     reply["parameters"][0]["shape"] = json!("table");
     let fake = Arc::new(FakeTransport::new());
-    script(&fake, &[&reply.to_string()]);
+    let reply = reply.to_string();
+    script(&fake, &[&reply]);
     let (p, c) = builder(&fake, retries(0))
-        .recognize_parameters(&iso(), &decomp())
+        .recognize_parameters(&seed_of(&reply), &iso(), &decomp())
         .await
         .unwrap();
     assert_eq!(p.parameters[0].value, json!([[1, 2], [3, 4]]));
@@ -232,7 +233,7 @@ async fn phase3_reasks_a_condition_the_seed_breaks() {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[&reply.to_string()]);
     let (_, c) = builder(&fake, retries(0))
-        .recognize_parameters(&iso(), &decomp())
+        .recognize_parameters(QUERY, &iso(), &decomp())
         .await
         .unwrap();
     let at_most = Condition {
@@ -246,7 +247,7 @@ async fn phase3_reasks_a_condition_the_seed_breaks() {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[&reply.to_string()]);
     let (_, c) = builder(&fake, retries(0))
-        .recognize_parameters(&iso(), &decomp())
+        .recognize_parameters(QUERY, &iso(), &decomp())
         .await
         .unwrap();
     assert_eq!(c.conditions, [at_most]);
@@ -265,7 +266,7 @@ async fn phase3_reasks_an_answer_contract_the_expected_output_breaks() {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[PARAMS, PARAMS]);
     let err = builder(&fake, retries(1))
-        .recognize_parameters(&half, &decomp())
+        .recognize_parameters(QUERY, &half, &decomp())
         .await
         .unwrap_err();
     invalid(
@@ -279,7 +280,7 @@ async fn phase3_reasks_an_answer_contract_the_expected_output_breaks() {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[&number.to_string()]);
     let (_, c) = builder(&fake, retries(0))
-        .recognize_parameters(&half, &decomp())
+        .recognize_parameters(QUERY, &half, &decomp())
         .await
         .unwrap();
     assert_eq!(c.answer.kind, Kind::Number);
@@ -291,7 +292,7 @@ async fn phase3_prompt_states_kinds_and_conventions() {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[PARAMS]);
     builder(&fake, retries(0))
-        .recognize_parameters(&iso(), &decomp())
+        .recognize_parameters(QUERY, &iso(), &decomp())
         .await
         .unwrap();
     let system = system_text(&fake.requests()[0]);

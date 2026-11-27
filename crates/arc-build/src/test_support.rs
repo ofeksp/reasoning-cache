@@ -549,7 +549,10 @@ pub(crate) fn analysis() -> Analysis {
             }],
         },
         parameters: Parameters {
-            template: "TEMPLATE-SENTINEL Maya picks {{1}} apples, then {{2}} times as many.".into(),
+            // [`QUERY`] with its values replaced by their slots (D68 d: it gives the query back).
+            template: "QUERY-SENTINEL Maya picks {{1}} apples in the morning and {{2}} times as many in the \
+                       afternoon. How many apples does she pick?"
+                .into(),
             parameters: vec![param(MORNING, json!(24)), param(FRACTION, json!(0.5))],
         },
         contracts: seed_contracts(),
@@ -663,6 +666,17 @@ pub(crate) fn extracted(morning: impl serde::Serialize, fraction: impl serde::Se
 /// T's extraction reply with the seed problem's (Phase 3) values.
 pub(crate) fn phase3_reply() -> String {
     extracted(24, 0.5)
+}
+
+/// The raw query that `a`'s template gives back with its seed values (D68 d): the query of a
+/// test whose analysis changes the seed values.
+pub(crate) fn seed_query(a: &Analysis) -> String {
+    let values: Vec<Value> = (a.parameters.parameters.iter())
+        .map(|p| p.value.clone())
+        .collect();
+    crate::render::render(&a.parameters.template, &values, usize::MAX)
+        .unwrap()
+        .text
 }
 
 /// The seed problem's texts.

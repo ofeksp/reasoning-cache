@@ -374,7 +374,7 @@ async fn no_model_or_input_text_reaches_the_trace_or_the_summary() {
     let mut sentinels = vec![
         "QUERY-SENTINEL",
         "GOLDEN-SENTINEL",
-        "TEMPLATE-SENTINEL",
+        "picks {{1}} apples",
         "THINKING-SENTINEL",
         "CRITIQUE-SENTINEL",
         "narrate(",
@@ -476,7 +476,7 @@ async fn a_phase_refused_before_its_call_still_has_its_time() {
 /// in all.
 #[tokio::test(flavor = "multi_thread")]
 async fn primitive_calls_trace_under_their_run() {
-    let rig = Rig::new(cfg(1));
+    let rig = Rig::new(cfg(1)).seeded(&analysis_with(26));
     let root = root_lm_rs();
     let a = analysis_with(26);
     let mut models = attempt_replies(&a, &root);

@@ -24,6 +24,7 @@ use crate::phases::{MAX_PROBLEMS, more_line};
 use crate::{judge, prompts};
 
 pub mod contract;
+mod seed;
 
 pub use contract::contracts;
 
@@ -174,6 +175,36 @@ fn parameters_with(p: &Parameters, cfg: &BuilderConfig, glued: bool) -> Vec<Stri
 /// template problem naming the slot, capped with the others (D57 e). Phase 3, Phases 4 and 5
 /// and root validation apply it.
 pub fn parameters_for(p: &Parameters, input: &str, cfg: &BuilderConfig) -> Vec<String> {
+    parameters_checked(p, input, None, cfg)
+}
+
+/// Phase 3 on the seed (D68 d): [`parameters_for`], plus the seed match: the template filled
+/// with its own values must give back `query`, the raw query the entry is registered under,
+/// every value written exactly as serve renders it. The problem is a template problem, capped
+/// like the others (D57 e), checked only once the template has no other problem; its template
+/// excerpts are withheld when `secret` flags the template (D68 b). Phase 3 and root
+/// validation's input check apply it, both with B's client's scan; Phases 4 and 5 (which run
+/// only after Phase 3 accepted the template) and the loader's [`parameters`] do not.
+pub fn parameters_seeded(
+    p: &Parameters,
+    input: &str,
+    query: &str,
+    cfg: &BuilderConfig,
+    secret: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    parameters_checked(p, input, Some((query, secret)), cfg)
+}
+
+/// A secret scan over a text (D68 b).
+type Scan<'a> = &'a dyn Fn(&str) -> bool;
+
+/// [`parameters_for`], with the seed match when `seeded` gives the query and the scan.
+fn parameters_checked(
+    p: &Parameters,
+    input: &str,
+    seeded: Option<(&str, Scan<'_>)>,
+    cfg: &BuilderConfig,
+) -> Vec<String> {
     let mut problems = parameters_with(p, cfg, true);
     if !literal_text_left(&p.template) && several_sentences(input) {
         problems.push(
@@ -183,7 +214,45 @@ pub fn parameters_for(p: &Parameters, input: &str, cfg: &BuilderConfig) -> Vec<S
                 .to_owned(),
         );
     }
+    // Only a template with no other problem is matched: a missing or malformed slot never
+    // gives the query back, and one problem at a time keeps the re-ask readable.
+    if let Some((query, secret)) = seeded.filter(|_| problems.is_empty()) {
+        problems = seed_match(p, query, cfg.max_query_bytes, secret);
+    }
     problems
+}
+
+/// The seed match alone (D68 d): the mismatch problem of [`parameters_seeded`], if any, capped
+/// (D57 e); an empty list means the template, rendered as serve renders it under
+/// `max_query_bytes`, gives back `query` (D68 e's comparison). The template's excerpts are
+/// withheld when `secret` flags the template (D68 b: a text that may hold a secret is never
+/// echoed into a problem or an error).
+pub(crate) fn seed_match(
+    p: &Parameters,
+    query: &str,
+    max_query_bytes: usize,
+    secret: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut problems = Capped::default();
+    let quote_template = !secret(&p.template);
+    seed::check(
+        &p.template,
+        &p.parameters,
+        query,
+        max_query_bytes,
+        quote_template,
+        &mut problems,
+    );
+    problems.finish()
+}
+
+/// Whether `scan` flags `text` in any of D68 b's forms: as it stands, as a JSON string (a key
+/// written with escapes in plain prose), or, when it holds a backslash, with its backslashes
+/// left out (a key with a backslash inside). A JSON encoding failure counts as a hit.
+pub(crate) fn flagged_in_any_form(scan: &dyn Fn(&str) -> bool, text: &str) -> bool {
+    scan(text)
+        || serde_json::to_string(text).map_or(true, |json| scan(&json))
+        || (text.contains('\\') && scan(&text.replace('\\', "")))
 }
 
 /// A well-formed slot body (D57 e) at the start of the text after a `{{`.
@@ -816,5 +885,7 @@ pub fn is_standalone(hay: &str, start: usize, end: usize) -> bool {
         || (a1 == Some('.') && digit(a2)))
 }
 
+#[cfg(test)]
+mod seed_tests;
 #[cfg(test)]
 mod tests;

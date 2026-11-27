@@ -3,10 +3,10 @@
 //! together, to equal the text values at the same slots of one tested tuple. No lexical rule
 //! on a text value remains.
 
-use arc_build::Kind;
+use arc_build::{Kind, Shape};
 use serde_json::{Value, json};
 
-use super::{entry, outputs, scalar};
+use super::{contract, entry, outputs, scalar};
 use crate::{Reason, check};
 
 const CAP: usize = 32 * 1024;
@@ -207,4 +207,89 @@ fn a_tuple_witness_is_by_value_and_by_slot() {
     let q = "Ann gives Bob 3 apples. How many apples does Bob have?";
     let values = outputs(&[json!("Ann"), json!("Bob"), json!(3)]);
     assert!(check(&e, q, values, CAP).unwrap().fast_accept());
+}
+
+// ---- M5/09c C2 (#223 Codex B2; D68 e) ----
+
+/// The fast accept compares exactly, apart from leading and trailing whitespace: a question
+/// whose whitespace run inside a quoted text differs (`"A B"` for the template's `"A  B"`) is
+/// not fast-accepted, so it takes the equivalence call; the exact question and one with extra
+/// whitespace at its ends are fast-accepted.
+#[test]
+fn quoted_whitespace_change_cannot_fast_accept() {
+    let e = entry(
+        "Is \"A  B\" the label of box {{1}}?",
+        vec![scalar(Kind::Integer)],
+    )
+    .tested(vec![vec![json!(3)]])
+    .build();
+    let fast = |q: &str| {
+        check(&e, q, outputs(&[json!(3)]), CAP)
+            .unwrap()
+            .fast_accept()
+    };
+    assert!(!fast("Is \"A B\" the label of box 3?"));
+    assert!(!fast("Is \"A\nB\" the label of box 3?"));
+    assert!(!fast("Is \"A \u{a0}B\" the label of box 3?"));
+    assert!(fast("Is \"A  B\" the label of box 3?"));
+    assert!(fast(" \n Is \"A  B\" the label of box 3?\t "));
+}
+
+// ---- M5/09c C1, round-1 triage (lead Codex #3, security M1; D68 d) ----
+
+/// The entry `arc-build`'s `stage2_operator_cannot_witness_a_different_question` saves, field
+/// for field as its build half asserts (`WITNESS_TEMPLATE` there): the picker's text value is
+/// slot 3, after the two numbers, and the answer is a non-negative number.
+const WITNESS_TEMPLATE: &str = "QUERY-SENTINEL {{3}} picks {{1}} apples in the morning and {{2}} \
+                                times as many in the afternoon. How many apples does she pick?";
+
+fn witness_entry(tested: Vec<Vec<Value>>) -> std::sync::Arc<arc_build::EntryRecord> {
+    let non_negative = |kind| contract(kind, Shape::Scalar, Some(0), None);
+    entry(
+        WITNESS_TEMPLATE,
+        vec![
+            non_negative(Kind::Integer),
+            non_negative(Kind::Number),
+            scalar(Kind::Text),
+        ],
+    )
+    .answer(non_negative(Kind::Number), Some("total apples picked"))
+    .tested(tested)
+    .build()
+}
+
+/// Serve's half of `arc-build`'s `stage2_operator_cannot_witness_a_different_question`, on the
+/// entry that build saves (09c r2 G4, lead Codex r2 #2): a Stage 2 tuple holding a text the
+/// seed question never says (`Ann` for the seed's `Maya`, at slot 3) made that text a witness,
+/// so the `Ann` question was fast-accepted with an answer the root never computed for it. The
+/// build now keeps only tuples that render the seed question back (the seed's own here), and
+/// the same question, extracted in its real slot order, takes the equivalence call.
+#[test]
+fn stage2_operator_cannot_witness_a_different_question() {
+    let q = "QUERY-SENTINEL Ann picks 24 apples in the morning and 0.5 times as many in the \
+             afternoon. How many apples does she pick?";
+    let values = || outputs(&[json!(24), json!(0.5), json!("Ann")]);
+    let seed = || vec![vec![json!(24), json!(0.5), json!("Maya")]];
+    let answer: arc_core::Outputs =
+        std::iter::once(("total apples picked".to_owned(), json!(36))).collect();
+    // Before 09c's witness rule: the seed tuple and T's wrong extraction.
+    let mut before = seed();
+    before.push(vec![json!(24), json!(0.5), json!("Ann")]);
+    assert!(
+        check(&witness_entry(before), q, values(), CAP)
+            .unwrap()
+            .fast_accept()
+    );
+    // What the build writes now: the seed's tuple alone.
+    let checked = check(&witness_entry(seed()), q, values(), CAP).unwrap();
+    assert!(!checked.fast_accept());
+    assert_eq!(
+        checked
+            .answer(&answer)
+            .unwrap()
+            .accept(None)
+            .unwrap_err()
+            .reason,
+        Reason::EquivalenceUncertain
+    );
 }

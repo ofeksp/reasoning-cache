@@ -67,6 +67,7 @@ pub mod library;
 pub mod narration;
 mod phases;
 pub mod prompts;
+pub mod render;
 mod reply;
 pub mod root;
 pub mod store;
