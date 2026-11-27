@@ -59,6 +59,7 @@ check("B5c correct: 680 against S 680.0 (decimal compare)", v("alpha","02")["ver
 check("B5c rounding: 437.4999 against S 437.5", v("alpha","03")["verdict"] == "rounding")
 check("B5c wrong: 181.5 against S 190", v("alpha","04")["verdict"] == "wrong")
 check("B5c S: a fallback", v("alpha","05")["verdict"] == "S" and v("alpha","07")["verdict"] == "S")
+check("B5c S: a fallback shows its answer as the S answer", v("alpha","05")["s_answer"] == "437.5")
 check("B5c unparsed: S answered $587.50", v("alpha","06")["verdict"] == "unparsed")
 check("B5c unknown: S said none for the seed (reused by the same variant)", v("beta","01")["verdict"] == "unknown")
 check("B5c unknown: the variant solve failed", v("beta","02")["verdict"] == "unknown")
@@ -119,6 +120,12 @@ check("B5 summary.md names the rates with their denominators", "8 / 9" in md and
 '
 
 # --- two sweeps merged; a seed finished in both is refused -----------------------------------------
+if rep report --out "$t/r4" "$t/fx/d" >"$t/r4.out" 2>&1; then ok "report on sweep d"; else
+  fail "report on sweep d:"; sed 's/^/     /' "$t/r4.out"; fi
+asserts "$t/r4" '
+check("B5c verdicts compare the raw answers: equal for 120 characters, then different, is unparsed", v("theta","02")["verdict"] == "unparsed")
+'
+if [[ "$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import sweep_report as r; print(r.verdict("1", "0." + "0" * 39 + "1"))' "$root/scripts/lib")" == wrong ]]; then ok "B5c rounding at any precision: 1 against 0.(39 zeros)1 is wrong, no crash"; else fail "B5c rounding at any precision"; fi
 if rep report --out "$t/r2" "$t/fx/a" "$t/fx/b" >"$t/r2.out" 2>&1; then ok "report merges sweeps a and b"; else
   fail "report on a and b:"; sed 's/^/     /' "$t/r2.out"; fi
 asserts "$t/r2" '

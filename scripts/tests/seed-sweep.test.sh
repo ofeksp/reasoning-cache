@@ -40,7 +40,8 @@ else ledger="$t/home/.local/state/reasoning-cache/ledger.jsonl"; fi
 # code), <key>.out / <key>.err (stdout / stderr instead of the default), <key>.ledger (ledger
 # lines instead of reserve+settle at $0.001000; RUNID replaced by ARC_RUN_ID; written first),
 # <key>.hold (write
-# held.pid and held.pgid, then wait for ctl/release, at most 30 s). Each call: log/NNN/{argv,env}.
+# held.pid and held.pgid, then wait for ctl/release, at most 30 s), <key>.badid (a build spoils its
+# saved run id). Each call: log/NNN/{argv,env}.
 cat >"$t/bin/arc" <<EOF
 #!/bin/bash
 T="$t" LEDGER="$ledger"
@@ -65,6 +66,9 @@ case "$sub" in
      [ "$sub" = serve ] && step="serve-$(basename "$(arg --question "$@")" | cut -c1-2)" ;;
 esac
 key="$seed.$step"; echo "$key" >"$d/key"
+if [ -e "$T/ctl/$key.badid" ]; then # spoil this build step's saved run id
+  for f in "$(dirname "$(arg --store "$@")")"/steps/*-build/run_id; do echo 'bad id!' >"$f"; done
+fi
 if [ -n "${ARC_RUN_ID:-}" ]; then
   mkdir -p "$(dirname "$LEDGER")"
   if [ -f "$T/ctl/$key.ledger" ]; then sed "s/RUNID/$ARC_RUN_ID/g" "$T/ctl/$key.ledger"
@@ -169,6 +173,13 @@ reset; live --budget 50 "${seeds[@]}" "$repo/demo/seeds/bad-seed"
 check "B4b a bad seed (caps.env) is exit 2 before any step, --out not created" \
   test "$rc" = 2 -a ! -e "$sw" -a ! -e "$t/log" -a -n "$(grep bad-seed "$t/out")"
 git -C "$repo" rm -rqf demo/seeds/bad-seed && commit unbad
+cp -R "$repo/demo/seeds/$A" "$repo/demo/seeds/zero-cap"
+perl -pi -e 's/^SERVE_CAP_USD=.*/SERVE_CAP_USD=0/' "$repo/demo/seeds/zero-cap/caps.env"
+commit zero
+reset; live --budget 50 "${seeds[@]}" "$repo/demo/seeds/zero-cap"
+check "B4b a seed with a zero cap (refused by arc) is exit 2 before any step" \
+  test "$rc" = 2 -a ! -e "$sw" -a ! -e "$t/log" -a -n "$(grep zero-cap "$t/out")"
+git -C "$repo" rm -rqf demo/seeds/zero-cap && commit unzero
 printf ' ' >>"$repo/demo/seeds/$B/dev.tsv"
 reset; live --budget 50 "${seeds[@]}"
 check "B4b live: a modified seed file is exit 2 before any step" test "$rc" = 2 -a ! -e "$sw" -a ! -e "$t/log"
@@ -247,6 +258,10 @@ reset; echo 1 >"$t/ctl/$A.build.rc"; { echo "$monthly"; d66 accepted failed; } >
 stops "a build whose root failed but that names a monthly-cap refusal" build
 reset; echo 1 >"$t/ctl/$A.build.rc"; d66 failed ended >"$t/ctl/$A.build.err"
 stops "a build with root validation ended (a transport error), a function failed" build
+reset; echo 1 >"$t/ctl/$A.build.rc"; { d66 accepted failed; echo "arc build: root validation failed"; echo "also: the recording is incomplete: x"; } >"$t/ctl/$A.build.err"
+stops "a build whose root failed and whose recording is incomplete" build
+reset; echo 143 >"$t/ctl/$A.show.rc"
+stops "a show ended by a signal" show
 reset; echo 1 >"$t/ctl/$A.build.rc"; echo "Error: transport" >"$t/ctl/$A.build.err"
 stops "a build with no summary" build
 reset; echo 1 >"$t/ctl/$A.build.rc"; d66 accepted passed >"$t/ctl/$A.build.err"
@@ -291,6 +306,7 @@ budget_stop() {
 }
 reset; big settled; live --budget 18.5 "${seeds[@]}"
 budget_stop "a settled \$9.60 leaves less than \$9.00"
+check "B5d a seed that never ran counts its seven variants as excluded" grep -q '"not run": 7' "$sw/summary.json"
 check "B4e the spend in sweep.json is the ledger's" test "$(js 'doc["spend"]["usd"]')" = 9.614000
 reset; big open; live --budget 18.5 "${seeds[@]}"
 budget_stop "an open reservation counts at its estimate"
@@ -303,6 +319,10 @@ reset; printf '%s\n' 'not json' >"$t/ctl/$A.serve-07.ledger"
 live --budget 17.99 "${seeds[@]}"
 budget_stop "an unreadable ledger counts seed $A at its worst case"
 check "B4e the summary record says the ledger was unreadable" grep -q 'worst case (ledger unreadable' "$sw/sweep.json"
+check "B4e the summary carries the runner's worst-case spend" grep -q 'worst case (ledger unreadable' "$sw/summary.md"
+reset; : >"$t/ctl/$A.build.badid"
+live --budget 17.99 "${seeds[@]}"
+budget_stop "a spoiled run id counts seed $A at its worst case"
 reset; printf '%s' '{"v":1,"ts":"t","kind":"reserve"' >"$t/ctl/$A.vsolve-05.ledger" # the last ledger write of seed A
 live --budget 17.99 "${seeds[@]}"
 check "B4e a trailing partial ledger line is ignored: $B runs" test "$(st $B)" = "done|"
@@ -336,6 +356,7 @@ for sig in INT TERM; do
   check "B4g SIG$sig: record and summary written, the showcase's run lock released, the sweep's lock gone" \
     test -n "$(summary && echo y)" -a ! -e "$sw/$A/run/lock"
   check "B4g SIG$sig: the open reservation counts at its estimate" test "$(js 'doc["spend"]["usd"]')" = 9.601000
+  check "B4g SIG$sig: the summary carries that spend" grep -q '9.601000' "$sw/summary.json"
   touch "$t/ctl/release"
 done
 

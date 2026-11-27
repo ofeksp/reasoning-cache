@@ -154,6 +154,8 @@ def build_result(stderr, status):
             return None  # an unparsable summary
     if attempts == 0 or totals != 1 or not failed:
         return None
+    if re.search(r"^also: ", stderr, re.M):  # build.rs: "{failure}\nalso: {error}" (recording, run end)
+        return None
     return "the build's own checks failed (a function or the root validation; D66 summary)"
 
 
@@ -164,11 +166,9 @@ def classify(run_dir, rc):
         rec = Record(run_dir, strict=False)
         for step in rec.steps:
             kind = step[3:]
-            if kind == "show":
-                continue
             st = rec.text(f"steps/{step}/status", 64).strip()
             status = int(st) if re.fullmatch(r"[0-9]{1,3}", st) else None
-            if status == 0:
+            if status == 0:  # a failed show stops too: the showcase exits non-zero after it
                 continue
             err = rec.text(f"steps/{step}/stderr", STREAM)
             if MONTHLY_CAP_RE.search(err):
@@ -193,7 +193,8 @@ class Sweep:
     def __init__(self, a):
         self.a, self.out = a, a["out"]
         self.mode, self.budget = ("live" if a["live"] else "replay"), a["budget"]
-        self.entries = [{"name": n, "state": "not run", "reason": None} for n, _ in a["seeds"]]
+        self.entries = [{"name": n, "state": "not run", "reason": None, "variants": a["counts"].get(n)}
+                        for n, _ in a["seeds"]]
         self.stop, self.spent = None, {"usd": "0.000000", "source": "replay (free)", "open": 0}
         self.tag = f"sw-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.getpid()}"
         self.head = git("rev-parse", "HEAD") or "unknown"
@@ -215,12 +216,16 @@ class Sweep:
             dirs = [os.path.join(base, "run", "steps", s) for s in listdir(os.path.join(base, "run", "steps"))]
             dirs += [os.path.join(base, s) for s in listdir(base) if s.startswith("solve-")]
             for d in dirs:
+                f = os.path.join(d, "run_id")
+                if not os.path.lexists(f):
+                    continue  # a replay step, or one that never started
                 try:
-                    rid = small(os.path.join(d, "run_id"), 256).decode("utf-8", "replace").strip()
-                except Refused:
-                    continue
-                if RUN_ID_RE.fullmatch(rid):
-                    ids.add(rid)
+                    rid = small(f, 256).decode("utf-8", "replace").strip()
+                except Refused as e:
+                    raise Unreadable(f"a run id of the sweep cannot be read: {e}")
+                if not RUN_ID_RE.fullmatch(rid):
+                    raise Unreadable(f"a run id of the sweep is malformed: {f}")
+                ids.add(rid)
         return ids
 
     def spent_usd(self, ran):
@@ -334,7 +339,7 @@ def listdir(path):
 
 def parse(argv):
     a = {"live": False, "replay": None, "out": None, "budget": None, "arc": os.path.join(REPO, "target", "release", "arc"),
-         "seeds": []}
+         "seeds": [], "counts": {}}
     dirs, it = [], iter(argv)
     for x in it:
         if x == "--live":
@@ -402,9 +407,12 @@ def precheck(a):
         if r.returncode != 0:
             raise Usage(f"seed {name} fails the showcase's check: {(r.stderr or r.stdout).strip()}")
         try:
-            w = worst_case(d)[0]
+            w, _, caps = worst_case(d)
         except Refused as e:
             raise Usage(f"seed {name}: {e}")
+        if any(Decimal(caps[k]) < MICRO for k in ("BUILD_CAP_USD", "SOLVE_CAP_USD", "SERVE_CAP_USD")):
+            raise Usage(f"seed {name}: every cap in caps.env must be at least $0.000001")
+        a["counts"][name] = int(caps["SERVE_COUNT"])
         total += w
         print(f"seed-sweep: {name}: worst case ${w}")
     print(f"seed-sweep: {len(a['seeds'])} seeds, worst case ${total}, budget "
@@ -456,6 +464,10 @@ def main(argv):
         name = signal.Signals(e.args[0]).name
         if current is not None:
             current.update(state="stopped", reason=f"interrupted ({name})")
+            try:  # every process of the seed is gone (stop_group); a SIGKILLed showcase left its lock
+                os.rmdir(os.path.join(a["out"], current["name"], "run", "lock"))
+            except OSError:
+                pass
         sw.stop, code = {"reason": f"interrupted ({name})", "exit": 128 + e.args[0]}, 128 + e.args[0]
     finally:
         signal.signal(signal.SIGINT, signal.SIG_IGN)  # the record and summary are written whatever comes now

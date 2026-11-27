@@ -24,7 +24,7 @@ import pwd
 import re
 import stat
 import sys
-from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
+from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 
 sys.dont_write_bytecode = True  # no __pycache__ next to the scripts
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -355,6 +355,7 @@ class Seed:
         self.solve = {"status": None, "answer": None}
         self.cost = {"solve": None, "build": None, "serves": None, "variant_solves": None, "total": None,
                      "open": 0, "partial": False}
+        self.planned = entry.get("variants") if type(entry.get("variants")) is int else None
         if self.state == "not run":
             return
         try:
@@ -362,7 +363,7 @@ class Seed:
             self.rec = Record(os.path.join(sweep_dir, name, "run"))
             self.subs = [(self.rec.path, "<run>"), (os.path.realpath(self.rec.path), "<run>")] + list(subs)
             self.read()
-        except (Refused, ValueError, KeyError, IndexError, OSError) as e:
+        except (Refused, ValueError, KeyError, IndexError, OSError, AttributeError, TypeError) as e:
             self.unknown = clean(str(e) or type(e).__name__, self.subs)
 
     def text(self, rel, cap=STREAM):
@@ -402,6 +403,7 @@ class Seed:
 
     def read(self):
         rec = self.rec
+        self.solve_raw = None
         solve = self.step_of("solve")
         if solve:
             self.solve["status"] = self.status(solve)
@@ -409,6 +411,7 @@ class Seed:
             if self.solve["status"] == 0 and out is not None:
                 a = answer_of(out)[1]
                 self.solve["answer"] = None if a == "none" else clean(a, self.subs)
+                self.solve_raw = None if a == "none" else a
             self.cost["solve"] = self.micro(f"run/steps/{solve}")
         build = self.step_of("build")
         if build:
@@ -448,7 +451,8 @@ class Seed:
         saved = [clean(l[len("function: "):], self.subs) for l in stdout.split("\n") if l.startswith("function: ")]
         self.build = {"status": status, "result": result, "attempts": attempts, "functions": functions,
                       "roots": roots, "saved": saved}
-        self.cost["build"] = self.micro(f"run/steps/{step}", stdout)
+        spent = next((ln for ln in stdout.split("\n") if re.fullmatch(r"spent: \$[0-9]+\.[0-9]{6} \(.*\)", ln)), "")
+        self.cost["build"] = self.micro(f"run/steps/{step}", spent)
 
     def read_calibration(self, step):
         out, err = self.text(f"steps/{step}/stdout") or "", self.text(f"steps/{step}/stderr") or ""
@@ -492,6 +496,7 @@ class Seed:
         b = re.search(r"^scores best=(\S+) ", out or "", re.M)
         v["best"] = score(b.group(1)) if b else None
         v["answer"] = None if answer == "none" else clean(answer, self.subs)
+        raw = None if answer == "none" else answer
         c = self.micro(f"run/steps/{step}", re.search(r"^cost total=\S+", out or "", re.M) and
                        re.search(r"^cost total=\S+", out or "", re.M).group(0))
         v["cost"] = usd(c)
@@ -499,27 +504,28 @@ class Seed:
         if v["outcome"] == "error":
             return v
         if v["outcome"].startswith("fallback"):
-            v["verdict"] = "S"
+            v["verdict"], v["s_answer"] = "S", v["answer"]  # B5c: a fallback's answer is S's
             return v
         try:
             same = self.rec.read(f"inputs/{row['file']}", 32768)[0] == query
         except Refused:
             same = False
         if same:
-            s_answer = self.solve["answer"]
+            s_answer, s_raw = self.solve["answer"], self.solve_raw
         else:
             st = self.read_text(f"solve-{vid}/status", 64)
             so = self.read_text(f"solve-{vid}/stdout", STREAM)
-            s_answer = None
+            s_answer = s_raw = None
             if st is not None and st.strip() == "0" and so is not None:
                 a = answer_of(so)[1]
                 s_answer = None if a == "none" else clean(a, self.subs)
+                s_raw = None if a == "none" else a
             if st is not None:
                 sc = self.micro(f"solve-{vid}")
                 v["solve_cost"] = usd(sc)
                 vsolves.append(sc)
         v["s_answer"] = s_answer
-        v["verdict"] = verdict(v["answer"], s_answer)
+        v["verdict"] = verdict(raw, s_raw)
         return v
 
 
@@ -532,9 +538,14 @@ def verdict(answer, s_answer):
         return "correct"
     if answer is None or not (NUM_RE.match(answer) and NUM_RE.match(s_answer)):
         return "unparsed"
-    exp = Decimal(s_answer).as_tuple().exponent
-    if Decimal(answer).quantize(Decimal(1).scaleb(exp), rounding=ROUND_HALF_UP) == Decimal(s_answer):
-        return "rounding"
+    try:
+        with localcontext() as ctx:
+            ctx.prec = 2 * (len(answer) + len(s_answer)) + 10
+            exp = Decimal(s_answer).as_tuple().exponent
+            if Decimal(answer).quantize(Decimal(1).scaleb(exp), rounding=ROUND_HALF_UP) == Decimal(s_answer):
+                return "rounding"
+    except InvalidOperation:
+        return "unparsed"
     return "wrong"
 
 
@@ -582,8 +593,9 @@ def totals(seeds):
         if s.state != "done" or s.unknown is not None:
             key = "unknown" if s.unknown is not None else s.state
             t["excluded"]["seeds"][key] = t["excluded"]["seeds"].get(key, 0) + 1
-            if s.variants and s.unknown is None:
-                t["excluded"]["variants"][key] = t["excluded"]["variants"].get(key, 0) + len(s.variants)
+            k = len(s.variants) if s.variants else (s.planned if s.state == "not run" else 0)
+            if k and s.unknown is None:
+                t["excluded"]["variants"][key] = t["excluded"]["variants"].get(key, 0) + k
             continue
         for label in ("pass", "miss"):
             for x in s.calibration[label] if s.calibration else []:
@@ -655,7 +667,8 @@ def write_md(sweeps_meta, seeds, t, sc):
     L = ["# Seed sweep summary", "", "Sweeps:", ""]
     for i, m in enumerate(sweeps_meta):
         L.append(f"- {i}: {md(m['path'])}: mode {md(m['mode'])}, head {md(m['head'])}, dirty {md(m['dirty'])}, "
-                 f"budget {md(m['budget'])}, stop {md(m['stop'])}; costs: {md(m['cost_source'])}")
+                 f"budget {md(m['budget'])}, stop {md(m['stop'])}; costs: {md(m['cost_source'])}; "
+                 f"the runner's spend: {md(m.get('runner_spend'))}")
     c = t["cost"]
     ex = t["excluded"]
     L += ["", "## Totals", "",
@@ -715,7 +728,7 @@ def write_md(sweeps_meta, seeds, t, sc):
             L += ["", "| id | kind | outcome | best | answer | S's answer | verdict | serve cost | solve cost |",
                   "|---|---|---|---|---|---|---|---|---|"]
             for v in s.variants:
-                L.append(f"| {v['id']} | {md(v['kind'])} | {md(v['outcome'])} | {md(v['best'])} | {md(v['answer'])} | "
+                L.append(f"| {md(v['id'])} | {md(v['kind'])} | {md(v['outcome'])} | {md(v['best'])} | {md(v['answer'])} | "
                          f"{md(v['s_answer'])} | {md(v['verdict'])} | {money(v['cost'])} | {money(v['solve_cost'])} |")
         L.append("")
     return "\n".join(L)
@@ -748,7 +761,8 @@ def cmd_report(args):
         ledgers.append(ledger)
         meta.append({"path": clean(tree.path, base), "mode": doc["mode"], "head": clean(str(doc.get("head")), base),
                      "dirty": doc.get("dirty") is True, "budget": clean(str(doc.get("budget")), base),
-                     "stop": clean(json.dumps(doc.get("stop")), base), "cost_source": source})
+                     "stop": clean(json.dumps(doc.get("stop")), base), "cost_source": source,
+                     "runner_spend": clean(json.dumps(doc.get("spend")), base)})
     seeds = [Seed(sweeps[i][0], sweeps[i][0].path, name, entry, ledgers[i], base) for name, i, entry in chosen]
     t, sc = totals(seeds)
     os.makedirs(out, mode=0o700, exist_ok=True)

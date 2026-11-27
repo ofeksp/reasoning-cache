@@ -154,7 +154,7 @@ make_run(a, "delta", "live", "Q delta 3 4", [(None, 0, "v", None)] * 7,
              "arc calibrate: the scores do not separate the labels: the lowest pass score 0.41 (of 6 "
              "pass) and the highest miss score 0.52 (of 4 miss); the lowest pass must be above the "
              "highest miss; nothing was written\n")))
-make_run(a, "eps", "live", "Q eps 5", [(hit("1", "1"), 0, None, None)], run_json="{not json")
+make_run(a, "eps", "live", "Q eps 5", [(hit("1", "1"), 0, None, None)], run_json="[]")
 sweep_json(a, "live", [("alpha", "done", None), ("beta", "done", None),
                        ("gamma", "build failed", f"refused by the run cap (see {HOME}/runs/x | `y`)"),
                        ("delta", "calibration refused", None), ("eps", "done", None), ("zeta", "not run", None)])
@@ -169,13 +169,23 @@ make_run(b, "zeta", "replay", "Ana has 5 pens. How many?", [
     (fallback("not-equivalent", "0.7", "9", "$0.000500"), 0, "v06", None),
     (fallback("below-threshold", "0.2", "1", "$0.000500"), 0, "v07", None),
 ], solve=dict(stdout="answer 5\n", run_id="sw-zeta-solve"),
-   build=dict(stdout=OUTCOME.format("$0.140000"), stderr=D66_SMALL, run_id="sw-zeta-build"),
+   build=dict(stdout="function: charge $1.000000\n" + OUTCOME.format("$0.140000"), stderr=D66_SMALL,
+              run_id="sw-zeta-build"),
    calibrate=dict(stdout="pass 0.75 a\nmiss 0.25 b\nmin_score 0.5\n"))
 sweep_json(b, "replay", [("alpha", "stopped", None), ("zeta", "done", None)], budget=None)
 
 c = os.path.join(OUT, "c")
 make_run(c, "alpha", "live", "Maya again 1", [(hit("1", "1"), 0, None, None)])
 sweep_json(c, "live", [("alpha", "done", None)])
+
+d = os.path.join(OUT, "d")  # verdicts on raw answers: equal for 120 characters, then different
+make_run(d, "theta", "replay", "Lee has 2 cats and 3 dogs. How many pets?", [
+    (hit("2", "1", "$0.000500"), 0, None, None),
+    (hit(json.dumps("t" * 130 + "a"), "0.9", "$0.000500"), 0, "v02", (0, "answer " + "t" * 130 + "b\n")),
+], solve=dict(stdout="answer 2\n", run_id="sw-theta-solve"),
+   build=dict(stdout=OUTCOME.format("$0.140000"), stderr=D66_SMALL, run_id="sw-theta-build"),
+   calibrate=dict(stdout="pass 0.75 a\nmiss 0.25 b\nmin_score 0.5\n"))
+sweep_json(d, "replay", [("theta", "done", None)], budget=None)
 
 # --- the ledger ------------------------------------------------------------------------------
 lines, n = [], 0
