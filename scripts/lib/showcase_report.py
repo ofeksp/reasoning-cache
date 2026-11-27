@@ -95,7 +95,8 @@ class Record:
                 m = STEP_RE.match(n)
                 st = os.stat(n, dir_fd=dfd, follow_symlinks=False)
                 if not m or m.group(1) in ("solve", "build") or not stat.S_ISDIR(st.st_mode):
-                    raise Refused(f"steps/{n} is unlisted and is not an interrupted calibrate, show or serve step")
+                    # a fixed message: the name is untrusted (newlines, terminal controls)
+                    raise Refused("steps/ holds an unlisted entry that is not an interrupted calibrate, show or serve step")
             return names
         finally:
             os.close(dfd)

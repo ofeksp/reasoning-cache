@@ -146,9 +146,17 @@ else
 fi
 
 # --- the run directory ------------------------------------------------------------------------
+lock_run() { # one script per run directory: RUN_DIR/pid names the script that owns it
+  local p=""
+  [[ ! -f "$run/pid" ]] || p="$(head -c 16 "$run/pid")"
+  [[ "$p" =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null &&
+    die 2 "$run is in use by process $p (another scripts/showcase); if that is not so, remove $run/pid"
+  echo $$ >"$run/pid.$$" && mv -f "$run/pid.$$" "$run/pid" || die 1 "cannot write $run/pid"
+}
 if [[ -n "$serves_only" ]]; then
   run="$(abspath "$serves_only")"
   [[ -d "$run/store" && -f "$run/run.json" ]] || die 2 "--serves-only: $run has no saved store"
+  lock_run # before anything is read or moved: a running step's directory is not "interrupted"
   listed="$(py steps "$run")" || exit 1
   steps=()
   for s in $listed; do steps+=("$s"); done # names match the step pattern: no spaces
@@ -163,6 +171,7 @@ else
   [[ -e "$out" || -L "$out" ]] && die 2 "--out exists: $out"
   mkdir -p "$(dirname "$out")" && mkdir "$out" && run="$(cd "$out" && pwd -P)"
   mkdir "$run/steps" "$run/home"
+  lock_run
   mkdir -p "$run/inputs/variants" # the snapshot: the named inputs only, never the whole folder
   for f in caps.env query.txt golden.txt variants.tsv dev.tsv; do
     small_file "$src/$f" 65536 || die 2 "demo/showcase/$f: not a regular file of at most 64 KiB"
@@ -307,6 +316,9 @@ else
   for f in "$run"/fixtures/calibrate "$run"/fixtures/serve-*; do # recordings need fresh namespaces
     [[ ! -e "$f" ]] || { mkdir -p "$run/superseded/$k/fixtures" && mv "$f" "$run/superseded/$k/fixtures/"; }
   done
+  case " ${steps[*]-} " in *-show\ *) ;; *) # an interrupted show: the page needs the cache (free)
+    run_step show -- "$arc" show --store "$run/store" || true ;;
+  esac
 fi
 
 if [[ "$mode" == live ]]; then

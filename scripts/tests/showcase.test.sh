@@ -78,6 +78,7 @@ cp "$here/showcase/transcript.txt" "$t/transcript.txt"
 
 # The stub arc. ctl files: rc-<sub> / rc-serve-NN (exit code), <sub>.out / serve-NN.out (stdout),
 # serve-NN.err (stderr), kill-<sub> / kill-serve-NN (the stub kills its parent, the script),
+# hold-<sub> / hold-serve-NN (touches $t/held, then waits for ctl/release),
 # no-calibrate (calibrate --help fails), record-fixtures (serve --help
 # lists it). Each call: $t/log/NNN/{argv,env}.
 cat >"$t/bin/arc" <<EOF
@@ -103,6 +104,9 @@ sub="${1:-}"
 key="$sub"
 [ "$sub" = serve ] && key="serve-$(basename "$(arg --question "$@")" | cut -c1-2)"
 [ -e "$T/ctl/kill-$key" ] && kill -9 "$PPID" # an interrupted run: the script dies mid-step
+if [ -e "$T/ctl/hold-$key" ]; then # a step still running: wait (at most 60 s) for ctl/release
+  : >"$T/held"; i=0; while [ ! -e "$T/ctl/release" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done
+fi
 case "$sub" in
   solve) out="$(arg --out "$@")"; cp "$T/transcript.txt" "$out"; echo "answer 437.5" ;;
   build) mkdir -p "$(arg --store "$@")"; echo "build: saved"; echo "trace: info span" >&2 ;;
@@ -313,28 +317,27 @@ sc "${live_env[@]}" -- --live --out "$t/runs/l"
 check "live refused while arc calibrate --help fails (exit 2, nothing paid)" test "$rc" = 2 -a -z "$(paid_calls)" -a ! -e "$t/runs/l"
 
 # --- live preflight: exit 1, nothing paid ------------------------------------------------------
-preflight_fails() {
-  local what="$1"; shift
+preflight_fails() { # what, the diagnostic it must print, then sc's arguments
+  local what="$1" diag="$2"; shift 2
   sc "$@"
-  check "live preflight refuses: $what (exit 1, nothing paid)" test "$rc" = 1 -a -z "$(paid_calls)"
+  check "live preflight refuses: $what (exit 1, nothing paid, says so)" bash -c \
+    '[[ $1 == 1 && -z $2 ]] && grep -qF -- "$3" "$4"' _ "$rc" "$(paid_calls)" "$diag" "$t/out"
 }
-reset
-preflight_fails "no Gemma weights" ARC_SHOWCASE_LIVE=1 ARC_LIVE=1 "ANTHROPIC_API_KEY=$keysent" \
+rf() { reset; touch "$t/ctl/record-fixtures"; } # every preflight check but the one under test passes
+rf
+preflight_fails "no Gemma weights" "Gemma weights missing" ARC_SHOWCASE_LIVE=1 ARC_LIVE=1 "ANTHROPIC_API_KEY=$keysent" \
   "ARC_GEMMA_DIR=$t/nogemma" "ARC_CONTAINER_RUNTIME=$t/bin/runtime" -- --live --out "$t/runs/p1"
-reset
-touch "$t/ctl/no-image"
-preflight_fails "no build image" "${live_env[@]}" -- --live --out "$t/runs/p2"
-reset
-echo sha256:11 >"$t/ctl/image-label"
-preflight_fails "a stale build image (inputs label differs)" "${live_env[@]}" -- --live --out "$t/runs/p2b"
-reset
-touch "$t/ctl/arc-broken"
-preflight_fails "arc does not run" "${live_env[@]}" -- --live --out "$t/runs/p3"
-reset
-mkdir -p "$t/gw" && chmod 777 "$t/gw"
-preflight_fails "a group or world writable RUN_DIR parent" "${live_env[@]}" -- --live --out "$t/gw/run"
+rf; touch "$t/ctl/no-image"
+preflight_fails "no build image" "build image is missing or stale" "${live_env[@]}" -- --live --out "$t/runs/p2"
+rf; echo sha256:11 >"$t/ctl/image-label"
+preflight_fails "a stale build image (inputs label differs)" "build image is missing or stale" "${live_env[@]}" -- --live --out "$t/runs/p2b"
+rf; touch "$t/ctl/arc-broken"
+preflight_fails "arc does not run" "does not run" "${live_env[@]}" -- --live --out "$t/runs/p3"
+rf; mkdir -p "$t/gw" && chmod 777 "$t/gw"
+preflight_fails "a group or world writable RUN_DIR parent" "group or world writable" "${live_env[@]}" -- --live --out "$t/gw/run"
 reset # the committed caps.env: SERVE_RECORD=fixtures (Q1 a)
-preflight_fails "the default SERVE_RECORD=fixtures while arc serve --help lacks --record-fixtures" "${live_env[@]}" -- --live --out "$t/runs/p4"
+preflight_fails "the default SERVE_RECORD=fixtures while arc serve --help lacks --record-fixtures" \
+  "needs \`arc serve --record-fixtures\`" "${live_env[@]}" -- --live --out "$t/runs/p4"
 
 # --- live runs (stub): caps, recording, HOME, stop rule ----------------------------------------
 reset
@@ -611,7 +614,8 @@ set_cap SERVE_RECORD fixtures
 reset; touch "$t/ctl/record-fixtures"
 sc "${live_env[@]}" -- --live --out "$t/runs/xcapsf"
 check "R1 SERVE_RECORD=fixtures serves get caps.env's SERVE_CAP_USD (0.2)" bash -c '
-  [[ $1 == 0 ]] && grep -qx "ARC_BUDGET_USD=0.2" "$2/env" && grep -qx 0.2 "$2/argv"' _ "$rc" "$(call_of serve 3)"
+  [[ $1 == 0 ]] && grep -qx "ARC_BUDGET_USD=0.2" "$2/env" &&
+  [[ "$(awk "p{print;exit} \$0==\"--max-serve-cost\"{p=1}" "$2/argv")" == 0.2 ]]' _ "$rc" "$(call_of serve 3)"
 # R2: the stop rule with SERVE_RECORD=fixtures
 reset; touch "$t/ctl/record-fixtures"; echo 3 >"$t/ctl/rc-serve-02"
 sc "${live_env[@]}" -- --live --out "$t/runs/xstopf"
@@ -687,6 +691,34 @@ mkdir -p "$t/runs/kb/store" # as if the build had saved before it was killed
 reset
 sc -- --replay "$t/fx" --serves-only "$t/runs/kb"
 check "--serves-only refuses a run whose build was interrupted (exit 2, nothing run)" test "$rc" = 2 -a ! -e "$t/log" -a ! -e "$t/runs/kb/superseded"
+# Codex r2 #3: an interrupted show is re-run (free), so the page keeps the cache
+reset; touch "$t/ctl/kill-show"
+{ sc -- --replay "$t/fx" --out "$t/runs/ks"; } 2>/dev/null
+reset
+sc -- --replay "$t/fx" --serves-only "$t/runs/ks"
+check "--serves-only after an interrupted show: show again (no build), then calibrate and the serves; the page has the cache" bash -c '
+  [[ $1 == 0 ]] && [[ "$2" == "show $(printf "serve %.0s" 1 2 3 4 5 6 7)" ]] && [[ -f "$3/steps/03-show/status" ]] &&
+  grep -q "\"04-calibrate\"" "$3/run.json" && grep -q "functions: 1" "$3/report.html"' _ "$rc" "$(calls | tr '\n' ' ')" "$t/runs/ks"
+# Codex r2 #1: an unlisted name is never printed (newline, terminal control)
+rm -rf "$t/runs/kn"; cp -R "$t/runs/r2" "$t/runs/kn"; mkdir "$t/runs/kn/steps/09-x"$'\n\e[31m'"FORGED"
+reset
+sc -- --replay "$t/fx" --serves-only "$t/runs/kn"
+check "--serves-only refuses a hostile unlisted name without printing it (exit 2, no control byte)" bash -c '
+  [[ $1 == 2 ]] && ! grep -q FORGED "$2" && ! LC_ALL=C grep -qF "$4" "$2" && [[ ! -e "$3/superseded/2" ]]' _ "$rc" "$t/out" "$t/runs/kn" "$(printf '\033')"
+# Codex r2 #2: a step that is still running is not "interrupted"; RUN_DIR/pid owns the run
+reset; touch "$t/ctl/hold-serve-03"; rm -f "$t/held"
+env -i PATH="$PATH" HOME="$t/home" TMPDIR="$t/tmp" "$repo/scripts/showcase" --arc "$t/bin/arc" \
+  --replay "$t/fx" --out "$t/runs/kh" >"$t/kh.out" 2>&1 &
+kh=$! # this test's own child
+i=0; while [[ ! -e "$t/held" && $i -lt 300 ]]; do sleep 0.1; i=$((i + 1)); done
+n0="$(cat "$t/log/n")"
+sc -- --replay "$t/fx" --serves-only "$t/runs/kh"
+rc2="$rc" n1="$(cat "$t/log/n")" moved="$([[ -e "$t/runs/kh/superseded" ]] && echo yes || echo no)"
+touch "$t/ctl/release"
+rc=0; wait "$kh" || rc=$?
+check "--serves-only refuses a run whose serve is still running (exit 2, nothing moved or started); the first run completes" bash -c '
+  [[ $1 == 2 && $2 == "$3" && $4 == no && $5 == 0 ]] && grep -q "in use by process" "$6" &&
+  grep -q "\"11-serve-07\"" "$7/run.json"' _ "$rc2" "$n0" "$n1" "$moved" "$rc" "$t/out" "$t/runs/kh"
 
 # --- B3t: the sentinel and the key never reach an artifact ---------------------------------------
 check "no test artifact holds the unrelated sentinel or the key" bash -c \
