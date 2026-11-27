@@ -1,6 +1,6 @@
 # Slice 11: Phase 5 prompt fixes from the first live builds (M5)
 
-**Branch:** `M5/11-phase5-prompt` **Depends on:** none (main at 9d16a93)
+**Branch:** `m5/11-phase5-prompt` **Depends on:** none (main at 9d16a93)
 **Classification:** code; paper semantics or money: yes (B's prompt for §2.2.1 Phase 5; what B's
 requests pay for prompt caching); sandbox, generated code, network, secrets, money or `unsafe`:
 no (the prompt shapes generated code, but no gate, host limit or budget rule changes)
