@@ -1,0 +1,17 @@
+# Assignment tokens, shared by mark-ready.test.sh and wait-pr.test.sh (slice tooling/07, T1):
+# both scripts accept exactly ^r[0-9]+[a-z]?$. One line per case: accept|refuse, a tab, the token
+# ((empty) = the empty token).
+accept	r1
+accept	r12
+accept	r1a
+accept	r2z
+refuse	r
+refuse	1
+refuse	r1A
+refuse	r1ab
+refuse	ra
+refuse	r1-a
+refuse	x1
+refuse	(empty)
+refuse	R1
+refuse	r1x2
