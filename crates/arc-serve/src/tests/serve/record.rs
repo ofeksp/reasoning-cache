@@ -5,6 +5,8 @@
 
 use super::opened::{self, private_tempdir};
 use super::*;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::PathBuf;
 
 use crate::StorePathError;
 use crate::flow::{Matching, Trace};
@@ -866,24 +868,24 @@ async fn a_relative_store_is_bound_absolute_at_open() {
     let mut e = opened::opened_env(&client, roomy());
     let signed = signed_on(&client, &e);
     let root = private_tempdir();
-    let rel = Path::new("target-08f2-store");
-    std::fs::create_dir(root.path().join(rel)).unwrap();
+    // Private (the loader refuses a group-writable store under umask 002) and uniquely
+    // named, so no file in the process's working directory can share its name.
+    let mut builder = tempfile::Builder::new();
+    builder.permissions(std::fs::Permissions::from_mode(0o700));
+    let child = builder.prefix("store-").tempdir_in(root.path()).unwrap();
+    let rel = PathBuf::from(child.path().file_name().unwrap());
     for file in std::fs::read_dir(signed.store.dir()).unwrap() {
         let file = file.unwrap();
-        let to = root.path().join(rel).join(file.file_name());
-        std::fs::copy(file.path(), to).unwrap();
+        std::fs::copy(file.path(), child.path().join(file.file_name())).unwrap();
     }
-    assert!(
-        !rel.exists(),
-        "no such store under the process's working directory"
-    );
-    let store = CacheStore::new(rel, signed.store.key().clone());
+    assert!(!rel.exists(), "no such store under the working directory");
+    let store = CacheStore::new(&rel, signed.store.key().clone());
     let tmp = logging(&mut e);
     let cwd = root.path().to_owned();
     let s = ServeSession::open_in(store, e, |_| None, move || Ok(cwd))
         .await
         .unwrap();
-    assert_eq!(s.store_dir, root.path().join(rel));
+    assert_eq!(s.store_dir, child.path());
     drop(tmp);
 }
 
