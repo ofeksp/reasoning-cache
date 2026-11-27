@@ -68,11 +68,7 @@ pub(crate) fn run_with(
         )));
     }
     // A transcript that could not be written would waste a paid S call (Codex r1 5).
-    let parent = match args.out.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    if !std::fs::metadata(parent).is_ok_and(|m| m.is_dir()) {
+    if !std::fs::metadata(out_parent(&args.out)).is_ok_and(|m| m.is_dir()) {
         return Err(RunError::from(format!(
             "--out {}: its parent is not an existing directory; nothing was sent",
             safe_path(&args.out)
@@ -118,6 +114,15 @@ pub(crate) fn run_with(
             )))
         }
         _ => Ok(()),
+    }
+}
+
+/// The directory `--out` is created in: its parent, or the current directory for a bare file
+/// name (whose `Path::parent()` is `""`, which no `metadata` call accepts).
+fn out_parent(out: &Path) -> &Path {
+    match out.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
     }
 }
 

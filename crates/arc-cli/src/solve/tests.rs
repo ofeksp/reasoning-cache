@@ -269,3 +269,15 @@ fn solve_refuses_an_out_without_a_parent_directory_before_any_client() {
         }
     }
 }
+
+/// Tests r2 minor: a bare relative `--out t.txt` has `Path::parent()` `""`, which `metadata`
+/// rejects, so it must resolve to the current directory and pass the parent check; a nested
+/// relative path keeps its own parent.
+#[test]
+fn solve_out_parent_of_a_bare_file_name_is_the_current_directory() {
+    assert_eq!(Path::new("t.txt").parent(), Some(Path::new("")));
+    assert_eq!(out_parent(Path::new("t.txt")), Path::new("."));
+    assert!(std::fs::metadata(out_parent(Path::new("t.txt"))).is_ok_and(|m| m.is_dir()));
+    assert_eq!(out_parent(Path::new("d/t.txt")), Path::new("d"));
+    assert_eq!(out_parent(Path::new("/t.txt")), Path::new("/"));
+}
