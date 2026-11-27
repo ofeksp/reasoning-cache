@@ -1,0 +1,1 @@
+Grace pays a monthly phone bill made of a base fee of 15 dollars, 0.05 dollars per text and 0.12 dollars per minute of calls. Last month she sent 340 texts and talked for 275 minutes. How much did her calls cost, in dollars?

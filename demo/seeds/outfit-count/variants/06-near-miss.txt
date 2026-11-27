@@ -1,0 +1,1 @@
+Lena packs 4 shirts, 3 hats and 5 scarves for a trip, plus 2 jackets. An outfit is a shirt, a hat and a scarf, worn with or without a jacket. How many different outfits can she make without a jacket?

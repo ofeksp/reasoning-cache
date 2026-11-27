@@ -1,0 +1,1 @@
+A tank holds 640 litres of water and a pump removes 32 litres per minute. How many minutes does it take to empty the tank?
