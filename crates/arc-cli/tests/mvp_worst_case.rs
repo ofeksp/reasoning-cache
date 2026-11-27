@@ -32,8 +32,8 @@ const KEYS: [&str; 7] = [
 ];
 
 /// `caps.env` by the script's rule: blank and `#` lines skipped, every other line
-/// `KEY=VALUE` with `KEY` in `[A-Z_]+` and `VALUE` in `[a-z0-9.]+`, known keys only, each
-/// once, all seven present. Never sourced.
+/// `KEY=VALUE` with `KEY` in `[A-Z_]+` and `VALUE` in `[a-z0-9.]+`, known keys only with the
+/// values `read_caps` accepts for each, each once, all seven present. Never sourced.
 fn read_caps(text: &str) -> BTreeMap<String, String> {
     let mut caps = BTreeMap::new();
     for line in text.lines() {
@@ -55,6 +55,19 @@ fn read_caps(text: &str) -> BTreeMap<String, String> {
             "caps.env: bad value in {line}"
         );
         assert!(KEYS.contains(&key), "caps.env: unknown key {key}");
+        let allowed = match key {
+            "BUILD_CAP_USD" | "SERVE_CAP_USD" | "SOLVE_CAP_USD" => {
+                std::panic::catch_unwind(|| dollars(value)).is_ok()
+            }
+            "SERVE_COUNT" => (1..=12).map(|n| n.to_string()).any(|n| n == value),
+            "SOLVE_STEP" => ["solve", "transcript"].contains(&value),
+            "JUDGE_COMMITTEE" => ["1", "2"].contains(&value),
+            _ => ["fixtures", "off", "skip"].contains(&value),
+        };
+        assert!(
+            allowed,
+            "caps.env: {key} has a value the script refuses: {value}"
+        );
         assert!(
             caps.insert(key.to_owned(), value.to_owned()).is_none(),
             "caps.env: {key} given twice"
@@ -146,8 +159,7 @@ fn showcase_caps_bound_the_worst_case() {
     let caps = read_caps(&std::fs::read_to_string(repo().join("demo/showcase/caps.env")).unwrap());
     let prices = PriceTable::load(repo().join("config/prices.toml")).unwrap();
     let structured = prices.structured_output_tokens();
-    let opus_out = u64::from(RoleConfig::default_for(Role::Judge).max_tokens.get());
-    let t_out = u64::from(RoleConfig::default_for(Role::Target).max_tokens.get());
+    let max_tokens = |role| u64::from(RoleConfig::default_for(role).max_tokens.get());
 
     // (call, role, structured, request bytes, the table's figure in micro-USD, rounded)
     let rows = [
@@ -239,11 +251,13 @@ fn showcase_caps_bound_the_worst_case() {
     // every T call at T's, all request bytes at Opus's prompt rate, plus each call's
     // structured allowance at its model's rate.
     let caps = PipelineCaps::default();
-    let opus_calls = u64::from(caps.max_builder_calls) + u64::from(caps.max_judge_calls);
-    let t_calls = u64::from(caps.max_target_calls);
     let tenths = caps.max_prompt_bytes * OPUS.0
-        + opus_calls * (opus_out * OPUS.1 + structured * OPUS.0)
-        + t_calls * (t_out * HAIKU.1 + structured * HAIKU.0);
+        + u64::from(caps.max_builder_calls)
+            * (max_tokens(Role::Builder) * OPUS.1 + structured * OPUS.0)
+        + u64::from(caps.max_judge_calls)
+            * (max_tokens(Role::Judge) * OPUS.1 + structured * OPUS.0)
+        + u64::from(caps.max_target_calls)
+            * (max_tokens(Role::Target) * HAIKU.1 + structured * HAIKU.0);
     let uncapped = (tenths * 11).div_ceil(100);
     println!(
         "build, uncapped (PipelineCaps::default()): {}",
@@ -265,6 +279,12 @@ fn caps_rule_refuses_unknown_and_repeated_keys() {
         format!("{ok}SERVE_COUNT=7\n"),
         ok.replace("SERVE_RECORD=fixtures\n", ""),
         ok.replace("=8", "=$(x)"),
+        ok.replace("JUDGE_COMMITTEE=2", "JUDGE_COMMITTEE=3"),
+        ok.replace("SERVE_COUNT=7", "SERVE_COUNT=07"),
+        ok.replace("SERVE_COUNT=7", "SERVE_COUNT=13"),
+        ok.replace("=0.5\nSOLVE", "=0.5000000\nSOLVE"),
+        ok.replace("SOLVE_STEP=solve", "SOLVE_STEP=other"),
+        ok.replace("SERVE_RECORD=fixtures", "SERVE_RECORD=on"),
     ] {
         assert!(
             std::panic::catch_unwind(|| read_caps(&bad)).is_err(),

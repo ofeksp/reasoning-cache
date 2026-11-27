@@ -12,6 +12,7 @@
 
 use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -128,24 +129,29 @@ fn clean(program: &Path, home: &Path, tmp: &Path) -> Command {
     cmd
 }
 
+/// Runs `cmd` in a new process group of its own, so a time-out kills the script and the step it
+/// is running (only that group, which this test created).
 fn run(cmd: &mut Command) -> Output {
     let child = cmd
+        .process_group(0)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let pid = child.id();
+    let group = child.id();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || tx.send(child.wait_with_output()));
     if let Ok(output) = rx.recv_timeout(TIMEOUT) {
         output.unwrap()
     } else {
-        // Only the PID this test started.
         Command::new("kill")
-            .arg("-9")
-            .arg(pid.to_string())
+            .arg("-KILL")
+            .arg("--")
+            .arg(format!("-{group}"))
             .status()
             .ok();
+        // Reap the script (its pipes close once the whole group is gone).
+        rx.recv_timeout(Duration::from_secs(10)).ok();
         panic!("the showcase did not finish within {TIMEOUT:?}");
     }
 }
@@ -269,6 +275,18 @@ fn recorded_showcase_replays_and_passes_the_mvp() {
         assert_eq!(step(&run_dir, name, "status"), "0\n", "{name}");
         assert_eq!(step(&recorded, name, "status"), "0\n", "{name} (recorded)");
     }
+
+    // S's solve: its stdout and the transcript it wrote equal the recording.
+    assert_eq!(
+        step(&run_dir, "01-solve", "stdout"),
+        step(&recorded, "01-solve", "stdout"),
+        "01-solve: stdout"
+    );
+    assert_eq!(
+        read(&run_dir.join("transcript.txt")),
+        read(&recorded.join("transcript.txt")),
+        "the solve's transcript"
+    );
 
     // The build: its functions equal the recorded ones, and there are at least three (C2).
     let functions = |stdout: &str| -> Vec<String> {
