@@ -12,6 +12,8 @@ use super::{
 
 /// Keys the writer owns: the record's reserved keys and its marks.
 const RESERVED: [&str; 6] = ["time", "outcome", "reason", "raw", "secret_dropped", "cut"];
+/// The value a scanned name without a value is paired with (`render`, `cut_to_fit`).
+static NO_VALUE: Value = Value::Null;
 /// Fewest characters after `hf_` for a Hugging Face token (theirs have 34).
 const HF_MIN_TAIL: usize = 20;
 /// Deepest nesting of arrays and objects in a value.
@@ -436,15 +438,20 @@ pub(super) fn render(
     }
     let raw: &[(String, Value)] = if bounds.raw { &[] } else { &record.raw };
     let mut fields = Vec::with_capacity(record.fields.len());
+    // What the scan sees of the non-raw part: the retained fields, and the names of those
+    // dropped whole (written in `cut`), with no value.
+    let mut scanned = Vec::with_capacity(record.fields.len());
     for ((k, v), &over) in record.fields.iter().zip(&bounds.fields) {
         if over {
             oversized.push(k);
+            scanned.push((k.as_str(), &NO_VALUE));
         } else {
             fields.push((k.as_str(), v));
+            scanned.push((k.as_str(), v));
         }
     }
     // The non-raw part first: a secret in both parts drops the fields (the stronger drop).
-    let mut dropped = if part_has_secret(fields.iter().copied(), secret, false) {
+    let mut dropped = if part_has_secret(scanned, secret, false) {
         Some(SecretDropped::Fields)
     } else if part_has_secret(pairs(raw), secret, false) {
         Some(SecretDropped::Raw)
@@ -557,11 +564,10 @@ fn cut_to_fit<'a>(
             cut.push(key);
         }
     }
-    let kept = if part_has_secret(
-        fields.iter().map(|f| (f.key, f.value.as_ref())),
-        secret,
-        true,
-    ) {
+    // The kept fields and every name the `cut` list writes (`raw` included, harmlessly).
+    let written = (fields.iter().map(|f| (f.key, f.value.as_ref())))
+        .chain(cut.iter().map(|&name| (name, &NO_VALUE)));
+    let kept = if part_has_secret(written, secret, true) {
         Kept::Fields
     } else if (raw.as_ref()).is_some_and(|r| part_has_secret(pairs(r.fields), secret, true)) {
         Kept::Raw

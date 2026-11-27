@@ -106,6 +106,22 @@ fn open_dir_at(at: &File, name: &OsStr, path: &Path) -> Result<(File, bool), Log
         Ok(fd) => Ok((File::from(fd), created)),
         // macOS reports a symlink under `O_DIRECTORY | O_NOFOLLOW` as `ENOTDIR`.
         Err(Errno::LOOP | Errno::NOTDIR) => Err(refuse(path, dir_open_problem(at, name))),
+        // A umask without owner read: the directory just made cannot be opened. Its mode,
+        // read without following, names the cause (Codex r3 #4).
+        Err(Errno::ACCESS) if created => {
+            match rustix::fs::statat(at, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st)
+                    if FileType::from_raw_mode(st.st_mode) == FileType::Directory
+                        && raw_mode(st.st_mode) & 0o700 != 0o700 =>
+                {
+                    Err(refuse(
+                        path,
+                        LogProblem::Restricted(raw_mode(st.st_mode) & 0o7777),
+                    ))
+                }
+                _ => Err(errno_at(path)(Errno::ACCESS)),
+            }
+        }
         Err(e) => Err(errno_at(path)(e)),
     }
 }
@@ -137,13 +153,15 @@ fn open_ancestor(path: &Path) -> Result<File, LogError> {
     Ok(fd)
 }
 
-/// Opens the log directory `dir` for writing records (F3). The grandparent is opened first
-/// (created as `open_ancestor` creates); the parent is made `0700` in it if missing and
-/// opened relative to it without following a link, and must be this user's and not group or
-/// world writable (D45); `dir` likewise in the opened parent, and must be this user's with no
-/// group or world bits. A parent or `dir` this call created must have exactly what it was
-/// created with (`0700`): more is not what was made, less is a umask that removed owner bits
-/// (`LogProblem::Restricted`). No mode is ever changed.
+/// Opens the log directory `dir` for writing records (F3). An existing parent is opened as
+/// named without following its last component; a missing one is made `0700` in the opened
+/// grandparent (opened, or created, as `open_ancestor` does) and opened relative to it
+/// without following a link. The parent must be this user's and not group or world writable
+/// (D45); `dir` is made and opened likewise in the opened parent, and must be this user's
+/// with no group or world bits. A parent or `dir` this call created must have no group or
+/// world bits (more is not what was made) and all its owner bits (less is a umask that
+/// removed some: `LogProblem::Restricted`); special bits, such as a setgid Linux inherits
+/// from the parent, are not checked, as for an existing directory. No mode is ever changed.
 fn open_log_dir(dir: &Path) -> Result<File, LogError> {
     let dir: PathBuf = dir.components().collect();
     let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
@@ -154,8 +172,26 @@ fn open_log_dir(dir: &Path) -> Result<File, LogError> {
     } else {
         parent
     };
-    let (parent_fd, parent_created) = match (parent.parent(), parent.file_name()) {
-        (Some(grandparent), Some(parent_name)) => {
+    // An existing parent is opened as named (its last component not followed), so ancestors
+    // the user may only search (no read) still work (Codex r3 #5); a missing one is made and
+    // opened relative to the opened grandparent.
+    let existing = match rustix::fs::open(parent, DIR_FLAGS, Mode::empty()) {
+        Ok(fd) => Some(File::from(fd)),
+        Err(Errno::NOENT) => None,
+        Err(Errno::LOOP | Errno::NOTDIR) => {
+            let symlink = parent.symlink_metadata().is_ok_and(|m| m.is_symlink());
+            let problem = if symlink {
+                LogProblem::Symlink
+            } else {
+                LogProblem::NotDirectory
+            };
+            return Err(refuse(parent, problem));
+        }
+        Err(e) => return Err(errno_at(parent)(e)),
+    };
+    let (parent_fd, parent_created) = match (existing, parent.parent(), parent.file_name()) {
+        (Some(fd), _, _) => (fd, false),
+        (None, Some(grandparent), Some(parent_name)) => {
             let grandparent = if grandparent.as_os_str().is_empty() {
                 Path::new(".")
             } else {
@@ -163,8 +199,8 @@ fn open_log_dir(dir: &Path) -> Result<File, LogError> {
             };
             open_dir_at(&open_ancestor(grandparent)?, parent_name, parent)?
         }
-        // `/`, `.` or a path ending in `..`: an existing directory, opened as named.
-        _ => (open_ancestor(parent)?, false),
+        // `/`, `.` or a path ending in `..` that does not exist.
+        (None, _, _) => return Err(errno_at(parent)(Errno::NOENT)),
     };
     let meta = parent_fd.metadata().map_err(io_at(parent))?;
     let forbidden = if parent_created { 0o077 } else { 0o022 };

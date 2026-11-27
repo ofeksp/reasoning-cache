@@ -1182,6 +1182,19 @@ fn hf_token_boundary() {
     );
     let text = last_line(&log.live_path());
     assert!(!text.contains("hf_aaaa"), "{text}");
+    // The name of a field dropped whole for its size is written in `cut`, so it is scanned
+    // too (Codex r3 #1).
+    let mut r = LogRecord::at(1, "fallback", None);
+    r.insert(
+        format!("hf_{}", "a".repeat(34)),
+        json!("x".repeat(MAX_STRING_BYTES + 1)),
+    );
+    assert_eq!(
+        log.append(&r).unwrap().secret_dropped,
+        Some(SecretDropped::Fields)
+    );
+    let text = last_line(&log.live_path());
+    assert!(!text.contains("hf_aaaa"), "{text}");
 }
 
 /// The cut counts the `cut` list's own bytes before shortening: two equal fields, only the
@@ -1471,7 +1484,7 @@ const UMASK_CHILD_ENV: &str = "ARC_SERVE_LOG_TEST_UMASK";
 fn created_modes_hold_under_a_hostile_umask() {
     let Ok(mask) = std::env::var(UMASK_CHILD_ENV) else {
         let exe = std::env::current_exe().unwrap();
-        for mask in ["022", "002", "277"] {
+        for mask in ["022", "002", "277", "477"] {
             let status = std::process::Command::new(&exe)
                 .args([
                     "--exact",
@@ -1485,6 +1498,7 @@ fn created_modes_hold_under_a_hostile_umask() {
         }
         return;
     };
+    let bits = u32::from_str_radix(&mask, 8).unwrap();
     let mask = rustix::fs::RawMode::from_str_radix(&mask, 8).unwrap();
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(mask));
     let private = |p: &Path, m: u32| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
@@ -1515,14 +1529,35 @@ fn created_modes_hold_under_a_hostile_umask() {
         );
         assert_eq!(mode(path), created, "never chmodded: {}", path.display());
     };
-    refused(&state, 0o500);
+    // 0277 leaves `0500`/`0400`; 0477 leaves `0300`/`0200`, a directory this user cannot
+    // open (Codex r3 #4: still `Restricted`, from its mode read without following).
+    let made_dir = 0o700 & !bits;
+    let made_file = 0o600 & !bits;
+    refused(&state, made_dir);
     private(&state, 0o700); // the user's repair, as the error asks
-    refused(&parent, 0o500);
-    assert!(fs::read_dir(&parent).unwrap().next().is_none());
+    refused(&parent, made_dir);
     private(&parent, 0o700);
-    refused(&dir, 0o500);
+    assert!(fs::read_dir(&parent).unwrap().next().is_none());
+    refused(&dir, made_dir);
     private(&dir, 0o700);
-    refused(&log.live_path(), 0o400);
+    refused(&log.live_path(), made_file);
+}
+
+/// A state directory this user may search but not read still reaches an existing parent:
+/// the parent is opened as named, not through a read handle on its ancestors (Codex r3 #5).
+#[test]
+fn append_through_search_only_state_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("state");
+    let parent = state.join("reasoning-cache");
+    fs::create_dir_all(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o300)).unwrap();
+    let log = ServeLog::in_dir(parent.join("serve-log"));
+    let result = log.append(&record("hit"));
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    result.unwrap();
+    assert_eq!(lines(&log.live_path()).len(), 1);
 }
 
 /// An existing regular live file this user cannot open (mode 000) is an I/O error, not "not a
@@ -1687,6 +1722,24 @@ fn secret_made_by_the_cut_is_caught() {
     r.insert("a", json!(format!("{}hf_ab{tail}", "q".repeat(100))));
     r.insert("b", json!("c".repeat(20)));
     assert_eq!(log.append(&r).unwrap().secret_dropped, None);
+}
+
+/// What the cut keeps is scanned with all its strings joined, not only neighbours: a caller
+/// token split into four strings, every three-string join of which is clean, is caught
+/// (Codex r3 #6).
+#[test]
+fn four_way_split_is_caught_in_what_is_kept() {
+    let (_tmp, dir) = setup();
+    let log = ServeLog::in_dir(&dir).with_secret_scan(|s: &str| s.contains("wxyz-private"));
+    let mut r = LogRecord::at(1, "fallback", None);
+    r.insert("n", json!(1));
+    r.insert_raw("values", json!(["wx", "yz", "-priv", "ate"]));
+    assert_eq!(
+        log.append(&r).unwrap().secret_dropped,
+        Some(SecretDropped::Raw)
+    );
+    let text = last_line(&log.live_path());
+    assert!(!text.contains("-priv"), "{text}");
 }
 
 /// Bounded input: a string or key over [`MAX_STRING_BYTES`], or an array or object over
