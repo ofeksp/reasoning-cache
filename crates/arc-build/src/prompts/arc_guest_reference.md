@@ -73,7 +73,7 @@ pub fn run() -> Result<(), String> {
         .value;
     narrate(&format!("{count} tickets at {price} each"))?;
     let outputs = call(
-        "multiply two numbers",
+        "the product of two numbers",
         &json!({"first factor": price, "second factor": count}),
     )?;
     // `get` returns Result<Option<String>, HostError>: convert the error, handle the

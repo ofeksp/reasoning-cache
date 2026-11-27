@@ -6,7 +6,7 @@ use arc_llm::wire::CacheTtl;
 use super::*;
 use crate::test_support::{cache_breakpoints, reference_example};
 
-const TIMES_DESC: &str = "multiply two numbers";
+const TIMES_DESC: &str = "the product of two numbers";
 
 /// The callee the reference's example calls: the product of its two factors, as an integer.
 const TIMES_RS: &str = r#"use arc_guest::{load, narrate, store};
