@@ -453,8 +453,10 @@ fn calibrate_accepts_a_dev_file_near_64_kib() {
     let mut rows = vec![("miss", String::from("q:0.1 m"))];
     rows.extend(std::iter::repeat_n(
         ("pass", String::from("q:0.9 ") + &long),
-        59,
+        58,
     ));
+    // The last row decides the threshold, so a read that drops the tail is caught (Codex r3 3).
+    rows.push(("pass", String::from("q:0.5 ") + &long));
     let refs: Vec<(&str, &str)> = rows.iter().map(|(l, q)| (*l, q.as_str())).collect();
     let text = dev(&refs);
     assert!(text.len() > 50 * 1024, "{}", text.len());
@@ -462,7 +464,16 @@ fn calibrate_accepts_a_dev_file_near_64_kib() {
     let files = Files::new(&text);
     let run = files.run(&store, &identity());
     run.result.unwrap();
-    assert!(files.out().exists());
+    let lines: Vec<&str> = run.out.lines().collect();
+    assert_eq!(lines.len(), 60 + 3, "{}", run.out);
+    assert!(lines[59].starts_with("pass 0.5"), "{}", lines[59]);
+    let bytes = std::fs::read(files.out()).unwrap();
+    let parsed = Calibration::parse(&bytes, identity().profile()).unwrap();
+    assert!(
+        (parsed.min_score() - 0.3).abs() < 1e-4,
+        "{}",
+        parsed.min_score()
+    );
 }
 
 /// B6 (tests r1 m3): the committed showcase dev set fits the read cap and parses whole with

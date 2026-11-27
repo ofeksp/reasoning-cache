@@ -39,6 +39,9 @@ fn live_cap_refuses_before_any_call() {
     let err = String::from_utf8_lossy(&res.stderr);
     assert_eq!(res.status.code(), Some(1), "{err}");
     assert!(err.contains("nothing was sent"), "{err}");
-    assert!(err.contains("cap"), "{err}");
+    // E6's refusal against B8's $0.50, not the question reader's (Codex r3 1).
+    assert!(err.contains("S may cost up to"), "{err}");
+    assert!(err.contains("over the per-serve cap of $0.5"), "{err}");
+    assert!(!err.contains("--question"), "{err}");
     assert!(!out.exists());
 }
