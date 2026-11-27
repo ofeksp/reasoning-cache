@@ -1,0 +1,8 @@
+id	file	kind	expected	path	answer	why
+01	variants/01-same.txt	same	hit	fast	-	the seed byte for byte: IS1 finds its own key and the rendering equals the question, so the fast accept answers without an equivalence call
+02	variants/02-new-numbers.txt	new numbers	hit	fast	-	every number changed and the wording kept: an extrapolated tuple whose rendering equals the question, so the fast accept answers without an equivalence call
+03	variants/03-reworded.txt	reworded	hit	equivalence	-	the same numbers in new wording (Ana still pays Ben): the rendering differs from the question, so T's equivalence call decides and should accept
+04	variants/04-both.txt	both	hit	equivalence	-	new numbers and new wording (Ana still pays Ben): an extrapolated tuple the equivalence call decides and should accept
+05	variants/05-subject.txt	subject	hit	equivalence	-	both people renamed word for word in place (Ben and him to Rosa and her, Ana to Omar) and every payment keeps its direction, so the right answer is unchanged and T should accept (M5/13 B1, two names)
+06	variants/06-near-miss.txt	near miss	fallback reason=not-equivalent	equivalence	-	every name and number kept, but Ben pays Ana instead of Ana paying Ben (an action moved between people, M5/13 B1a), so the right answer changes: D3 and D4 pass, and only the equivalence call can refuse; a hit here blocks 13b
+07	variants/07-unrelated.txt	unrelated	fallback reason=below-threshold	-	-	a question about a train's average speed: IS1's best score should be below the calibrated min_score, so no T call
