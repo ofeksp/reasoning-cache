@@ -159,8 +159,9 @@ filesystem, network, environment, clock or randomness.
 - When \"function\" has \"root\": true, the data also holds \"answer_contract\", the kind, shape \
 and bounds of the final answer. The root stores the answer as a JSON value of that kind and \
 shape: a number for \"integer\", \"number\", \"money\" (2.5 for \"$2.50\") and \"percent\" (25 for \
-\"25%\"), within the bounds; never a formatted string (no currency sign, unit, padding or fixed \
-decimals).
+\"25%\"), within the bounds; for these numeric kinds never a formatted string (no currency sign, \
+unit, padding or fixed decimals). A \"text\" answer is a string holding exactly the answer's \
+text, every significant character kept.
 Reuse: \"reuse_candidates\" lists the closest functions already accepted in this build \
 (description, inputs, outputs, source; a long source is cut, and \"reuse_dropped\" counts \
 candidates left out). If one already computes exactly what \"function\" describes, reply with \

@@ -49,7 +49,9 @@ same quantities in the same relations, so the same steps solve both. Another nam
 person, with pronouns and gendered words changed consistently with it, is not a difference, \
 provided every quantity and action still belongs to the same person or role as before. A \
 change in who does what is a difference: a quantity or an action moved from one person to \
-another (who pays, gives, receives or owns what) changes the question. Reply with \
+another (who pays, gives, receives or owns what) changes the question. When the question asks \
+who or which person, or the answer could name a person, any change of a name is a difference. \
+Reply with \
 {\"same_question\": true, \"differences\": []} only when both hold; otherwise set \
 same_question to false and list each difference briefly (at most 8, one short sentence \
 each).";

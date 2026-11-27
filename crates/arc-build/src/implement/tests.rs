@@ -451,29 +451,48 @@ async fn root_runs_with_parameters() {
 /// has no contract (serve returns only the root's output).
 #[tokio::test]
 async fn root_data_carries_the_answer_contract_and_a_helpers_does_not() {
-    const B5: &str = "never a formatted string (no currency sign, unit, padding or fixed \
-                      decimals)";
+    const B5: &str = "for these numeric kinds never a formatted string (no currency sign, \
+                      unit, padding or fixed decimals)";
+    // Codex r1 major: the rule is scoped to numeric kinds; a text answer keeps its characters.
+    const B5_TEXT: &str = "A \"text\" answer is a string holding exactly the answer's text, \
+                           every significant character kept";
     let host = HostConfig::default();
     let env = env_with(
         &host,
         &host,
         &[(MULTIPLY_DESC, MULTIPLY_RS), (ADD_DESC, ADD_RS)],
     );
-    let reply = json!({"source": ENTRY_RS}).to_string();
-    let (r, reqs) = implement("total", &[&reply], cfg(5, 2), &env).await;
-    r.unwrap();
+    // An answer contract no parameter shares (integer, 0 to 40; the seed answer is 36), so a
+    // parameter's contract sent in its place fails the test (Codex r1 minor).
+    let mut a = analysis();
+    a.contracts.answer = Contract {
+        kind: crate::artifacts::Kind::Integer,
+        shape: crate::artifacts::Shape::Scalar,
+        min: Some(0.into()),
+        max: Some(40.into()),
+    };
+    assert!(!a.contracts.parameters.contains(&a.contracts.answer));
+    let (b_fake, j_fake) = (
+        Arc::new(FakeTransport::new()),
+        Arc::new(FakeTransport::new()),
+    );
+    script(&b_fake, &[&json!({"source": ENTRY_RS}).to_string()]);
+    script(&j_fake, &[PASS]);
+    let b = builder_with(&b_fake, RoleConfigs::defaults(), cfg(5, 2));
+    let j = judge_with(&b, &j_fake, cfg(5, 2));
+    b.implement(&a, TRANSCRIPT, "total", &env, &j, &mut env.library())
+        .await
+        .unwrap();
+    let reqs = b_fake.requests();
     let d = data(&reqs[0]);
     assert_eq!(d["function"]["root"], json!(true));
     assert_eq!(
         d["answer_contract"],
-        json!({"kind": "number", "shape": "scalar", "min": 0, "max": null})
-    );
-    assert_eq!(
-        d["answer_contract"],
-        serde_json::to_value(&analysis().contracts.answer).unwrap()
+        json!({"kind": "integer", "shape": "scalar", "min": 0, "max": 40})
     );
     let system = system_text(&reqs[0]);
     assert!(system.contains(B5), "{B5} not in: {system}");
+    assert!(system.contains(B5_TEXT), "{B5_TEXT} not in: {system}");
     assert!(
         system.contains("\"answer_contract\""),
         "the prompt names the field: {system}"
