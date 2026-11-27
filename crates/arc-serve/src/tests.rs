@@ -118,6 +118,16 @@ impl EntryBuilder {
 }
 
 /// T's payload: `p1`, `p2`, ... in order.
+/// A temporary directory only its owner can use (0700), whatever the process umask: the
+/// store key (D45) and the guard's ledger (D18) refuse a group- or world-writable directory,
+/// and `tempfile::tempdir()` follows the umask (group-writable under Ubuntu's 002).
+fn private_tempdir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut builder = tempfile::Builder::new();
+    builder.permissions(std::fs::Permissions::from_mode(0o700));
+    builder.tempdir().unwrap()
+}
+
 fn outputs(values: &[Value]) -> Outputs {
     (values.iter().enumerate())
         .map(|(i, v)| (format!("p{}", i + 1), v.clone()))

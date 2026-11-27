@@ -168,3 +168,59 @@ pub enum ServeError {
     #[error("IS1: embedding the question: {0}")]
     Embed(#[source] BoxError),
 }
+
+impl Call {
+    /// The call's kebab-case code in the serve log (D67 e).
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Extraction => "extraction",
+            Self::Equivalence => "equivalence",
+            Self::Source => "source",
+        }
+    }
+}
+
+impl SourceProblem {
+    /// The problem's kebab-case code in the serve log (D67 e): never the stop reason's text.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Truncated => "truncated",
+            Self::Refused => "refused",
+            Self::NotEndTurn { .. } => "not-end-turn",
+            Self::Empty => "empty",
+            Self::TooLarge { .. } => "too-large",
+        }
+    }
+}
+
+impl ServeError {
+    /// The error's kebab-case code: the serve log's `reason` for outcome `error` (D67 e, F1).
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidCap { .. } => "invalid-cap",
+            Self::CapTooSmall { .. } => "cap-too-small",
+            Self::Unpriced { .. } => "unpriced",
+            Self::Input { .. } => "input",
+            Self::BudgetSetup(_) => "budget-setup",
+            Self::Config(_) => "config",
+            Self::Budget { .. } => "budget",
+            Self::Model { .. } => "model",
+            Self::Source(_) => "source",
+            Self::Dispatch(_) => "dispatch",
+            Self::Busy => "busy",
+            Self::Runtime(_) => "runtime",
+            Self::Embed(_) => "embed",
+        }
+    }
+
+    /// Whose call failed, for the errors that name one.
+    pub fn call(&self) -> Option<Call> {
+        match self {
+            Self::Unpriced { call, .. } | Self::Budget { call, .. } | Self::Model { call, .. } => {
+                Some(*call)
+            }
+            Self::Source(_) => Some(Call::Source),
+            _ => None,
+        }
+    }
+}

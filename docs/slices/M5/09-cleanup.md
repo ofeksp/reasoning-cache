@@ -1,12 +1,14 @@
 # Slice 09: M5 cleanup (M5)
 
 Due because `docs/PLAN.md`, Follow-ups, is far past six rows (`docs/ORCHESTRATION.md`, Manager).
-Two sub-slices in different areas, each its own PR, so each first build fits the context budget:
+Three sub-slices, each its own PR, so each first build fits the context budget (09c was added
+after 09a, from #223's Codex spec review B1/B2, manager 2026-11-26):
 
 | Sub-slice | Branch | Area | Size |
 |---|---|---|---|
 | 09a | `m5/09a-build-cleanup` | `arc-build` (phases, validate, driver) | about 150–250 production lines |
 | 09b | `m5/09b-tooling-cleanup` | `scripts/`, `.github/workflows/`, `docs/ORCHESTRATION.md` | about 100–250 script lines |
+| 09c | `m5/09c-seed-render` | `arc-build` (`validate`, a moved renderer), `arc-serve` (`render`, `check`) | about 200–300 production lines |
 
 **Depends on:** none (09a and 09b are independent; 08e2 runs in parallel in other files)
 **Decision:** D68 (09a, criterion A2), a new row rather than an edit of D67's row, which 08e2 edits
@@ -227,6 +229,206 @@ in Actions, so its check is static).
 ### Alternatives considered
 n/a
 
+
+---
+
+## 09c: Phase 3 seed render (and the fast accept's whitespace)
+
+**Branch:** `m5/09c-seed-render` · **Depends on:** 09a (#218, merged: D68, `validate::parameters_for`)
+**Classification:** code; paper semantics: **yes** (§2.2.1 Phase 3: the template is the input with
+each parameter value replaced by its slot); sandbox, generated code, network, secrets, money or
+`unsafe`: no secrets or money, but a wrong-answer path (a cache hit with the wrong answer), so a
+security read
+**Reviewers:** spec, tests, rust, security, codex
+**Size:** about 200–300 production lines (less after the amendment: the tolerance code goes): the renderer and `same_words` move from
+`crates/arc-serve/src/render.rs` (about 140 lines, mostly moved, not new) into `arc-build`; the
+seed match (C1, about 100–150 new lines: a per-slot render entry point, the walk, a value
+comparison shared with `value_problems` rather than copied, the failure points and excerpts) in `validate.rs` or next to the moved renderer; the raw
+query threaded into Phase 3's check (`phases.rs`) and root validation's (`root.rs`); and
+`arc-serve` switched to the moved code (`render.rs`, `check.rs`, `account.rs`). Few files, read in parts; a first build fits ~300k. Test fakes whose templates do
+not render back to their inputs need edits too (test code, not counted).
+**One-way door:** no (no on-disk, WIT or manifest change; the manifest v3 schema is unchanged)
+**Decision:** D68 d (seed render) and D68 e (fast-accept whitespace), new parts of 09's row
+
+### Goal
+Close Codex finding #223 B1 (major, confirmed): Phase 3 never checks that its template, filled
+with its own seed values, gives back the seed question. A template that says "difference" for a
+"sum" seed passes Phase 3, root validation (which runs on the seed values) and the save, and serve
+then fast-accepts the "difference" question with a witnessed tuple and returns the sum. Also close
+#223 B2 (minor): the fast accept's comparison folds whitespace runs inside the question, so a
+question whose meaning depends on its whitespace (`"A  B"` vs `"A B"`) is fast-accepted.
+
+The PR deletes from `docs/PLAN.md`, Follow-ups, the row "`same_words` ignores internal whitespace
+runs" (closed by C2) and no other row; it adds the C1 residual's row (C1).
+
+### Paper reference
+§2.2.1 Phase 3 (parameter recognition: the template `q(•1…•n)` is the input with the values
+replaced by slots) and registration (the template and the original input both resolve to the
+entry). The fast accept and its comparison are this project's (D67 c), not the paper's.
+
+### Out of scope (other work owns these files)
+This list replaces the slice-wide one above for 09c (08e2 has merged; `arc-serve` is in scope
+except for these files).
+- `crates/arc-serve/src/log.rs`, `crates/arc-serve/src/log/**`, `crates/arc-serve/tests/log_alloc.rs`
+  (08f1, PR #223). Prefer leaving `crates/arc-serve/src/lib.rs` and `crates/arc-serve/Cargo.toml`
+  untouched too (#223 edits both); if one must change, the PR says why.
+- The loader's re-check of saved entries does **not** gain the seed-render rule (as D68 c's glued
+  rule): a cache saved before this PR still loads. No cache outside tests exists before M6; the
+  PR's handoff says a cache built before 09c should be rebuilt.
+- Serve's fast accept stays an exact comparison (C2); it does **not** gain C1's numeral
+  tolerance (a question written `$2.50` is not fast-accepted against a rendering `$2.5`; it goes
+  to the E4 call as today).
+- Phase 3's request (prompt and data) is unchanged: replay fixtures are keyed by request bytes,
+  so adding the raw query to it would need a paid re-recording. The raw query reaches B only in
+  C1's re-ask problem.
+
+### Acceptance criteria
+**C1 Phase 3 refuses a template that does not give back the seed query** (#223 B1). D68 d.
+
+*The seed match.* The template **matches** the seed query (the raw query as the caller gave it,
+which the entry is registered under, §2.2.1 registration; not Phase 1's `input`, which B writes
+and nothing compares with the query) when, walking the template from the start:
+1. each literal piece (the text between slots) equals the query text at that point exactly,
+   whitespace included, apart from whitespace at the very start and end of both texts (removed as
+   `str::trim` does; the same whitespace rule as C2);
+2. every slot (number, text, boolean, list, table, record) stands for exactly the text the
+   serve renderer writes for its value (a number in shortest JSON form, text raw, a list as
+   compact JSON, ...).
+So the template matches exactly when its rendering with the seed values equals the query under
+C2's comparison; the walk exists to report failure points. A template whose literal words, slot
+order, slot positions or values differ from the query never matches.
+
+*Amended after round-1 Codex (#2, blocker, walked), 2026-11-27:* the numeral tolerance of the
+second draft (a number slot could sit on any numeral of equal value, `2.50` for 2.5) is dropped,
+and the glued-sign rule that existed only for it goes too. A number's spelling can carry meaning
+its value loses: with a seed "How many decimal places does 2.50 have?" (answer 2) and the value
+2.5, the question "How many decimal places does 2.5 have?" renders exactly, is witnessed by the
+seed tuple, and is fast-accepted with 2 where the answer is 1. The manager's condition for the
+tolerance (2026-11-27: keep the residual if it reopens B1) applies.
+
+- [ ] Phase 3 refuses a template that does not match the seed query: a template problem,
+  re-asked like D37's other template problems and counted toward the template's capped problems
+  (D57 e). The raw query reaches Phase 3's check through the code path the implementer chooses
+  (`Phases::analyze` has it; `recognize_parameters` or `parameters_for` may gain a parameter;
+  a public signature change is fine and the PR lists it).
+- [ ] Root validation's input check (which re-runs Phase 3's rules on what reaches it, and
+  already holds the query) refuses it too, failing that attempt like its other input problems.
+  Phases 4 and 5 need not apply it (they run only after Phase 3 accepted the template).
+  `validate::parameters` (the loader's re-check) does not apply it.
+- [ ] The problem says that the template filled with its values does not give back the query,
+  and where: up to 3 failure points (after a failure the walk resumes at the first occurrence of
+  the template's next literal piece later in the query, and the problem says when there are
+  more), each with its byte offset in the query, the slot number when it fails at a slot, and an
+  excerpt of the query from that point and of the
+  template's text from that point, each at most 64 bytes (cut on a char boundary) and written as
+  a JSON string so whitespace differences show (`"A  B"` vs `"A B"`). It never quotes more than
+  that of either text (a text of 64 bytes or less may appear whole; *amended in round-1 triage*:
+  the bound is the rule), and the whole problem stays within the smallest supported
+  `max_reply_bytes` as sent on (the excerpts are budgeted by their escaped size). A template that
+  B's client scan flags has its excerpt withheld; such a template is re-asked in Phase 3, not
+  failed as an attempt (D68 b's attempt path is for text that reaches the save). This is how B learns of a difference between Phase 1's `input` and the query, which its
+  Phase 3 request does not show.
+- [ ] A template that matches is accepted as today: no new re-ask, the same request bytes
+  downstream. Every recorded replay fixture (`crates/*/tests/fixtures/**`) still replays
+  unchanged; the implementer walks every recorded Phase 3 reply's template against its query
+  **before** coding the rule and lists them in the PR (the `arc-cli` Maya fixtures, values 24 and
+  0.5, are known to match); if one would now be refused, the implementer stops and tells the lead
+  (a re-recording costs money and is the user's call). Hand-written scripted fakes whose template
+  does not match their query are fixed in the test code, and the PR lists them.
+- [ ] Residual, documented in D68 d and the PR, and proposed as a Follow-up row: a seed whose
+  value is written differently from the renderer's form cannot match. That covers a number not
+  in shortest JSON form (`$2.50`, `1,000`, `5.0`, `1e3`), a list written as prose (`3, 4 and 5`
+  for `[3,4,5]`), a number written as a word (`three`), and a text value B normalised.
+  Such a seed is re-asked, and its build can fail. So can a Phase 1 `input` that B rewrote in many
+  places (more failure points than Phase 3's re-asks can show). This PR adds one line to the M5/10 spec
+  (`docs/slices/M5/10-showcase.md`): the showcase seed writes its numbers in shortest form
+  (`2.5`, not `2.50`; `1000`, not `1,000`) and has scalar values only.
+
+- [ ] *Added in round-1 triage (lead Codex #3, security M1):* a Stage 2 tuple joins the entry's
+  `tested` list (the fast accept's witnesses) only when the template rendered with it also gives
+  back the seed query under C2's comparison. A tuple that passed its round but does not is still
+  a passed round, but never a witness. So a text value T extracted wrongly (`difference` from a
+  `sum` seed), with a root that ignores it, can never witness the `difference` question. Test:
+  `stage2_operator_cannot_witness_a_different_question`, from build to serve.
+
+**C2 The fast accept no longer folds internal whitespace** (#223 B2). D68 e, amending D67 c.
+- [ ] Serve's fast accept holds only when the rendering equals the question exactly, after
+  removing leading and trailing whitespace from both (`str::trim`). A question that differs from
+  the rendering only inside it (a whitespace run of another length or kind, a line break for a
+  space) is not fast-accepted. It takes the path any non-matching rendering takes today, so its
+  cost is one E4 equivalence call instead of none (D67 c/d); it never gets a hit from the fast
+  accept.
+- [ ] A question equal to the rendering, or equal apart from leading/trailing whitespace, is
+  fast-accepted as today.
+- [ ] D67 c's text about the comparison points to D68 e (one short phrase; if #223 has changed
+  that row meanwhile, the lead resolves the conflict).
+
+**C3 One renderer.** `arc-serve` uses the renderer and the fast-accept comparison moved into
+`arc-build`; its own copies are gone (a thin `pub(crate) use` or adapter in
+`crates/arc-serve/src/render.rs` is fine). The moved renderer reports an over-cap rendering with
+its own error type, and `arc-serve` maps it to its unchanged `RenderTooLarge` refusal. Serve's
+rendering is byte-for-byte what it is today for every input `arc-serve`'s existing render tests
+cover (they keep passing, moved or kept). C1's seed match uses the same renderer for every slot.
+
+### Bounds
+- C1's walk is one pass over the template and the query (linear in both); any rendering it builds
+  is capped at `max_query_bytes` (the cap serve renders under) and, since a match can never be
+  longer than the query, may stop as soon as it passes the query's length. The problem's
+  excerpts are capped (C1). No new limit and no new loop over model output.
+
+### Validation rules for model output
+- C1, on Phase 3's `template` with its `parameters[*].value`: the template must match the raw
+  seed query (the seed match above). If not, a re-ask problem gives up to 3 failure points (offset, slot, capped JSON-escaped
+  excerpts), capped with the template's other problems. Phase 3 applies it,
+  and root validation's input check fails the attempt.
+
+### Tests to add first
+Mutation-confirmed (each fails with the guarded code reverted or broken; the PR shows how).
+- `validate::tests` (or a Phase 3 test with a scripted fake): seed "What is the sum of 5 and 3?",
+  template "What is the difference between {{1}} and {{2}}?" with values `[5, 3]` is re-asked
+  with the C1 problem; the correct template is accepted; swapped values (`[3, 5]` for
+  "{{1}} minus {{2}}" over "5 minus 3") are refused; a whitespace-only difference in a literal is
+  refused; "-5" with `{{1}}` and -5, and with `-{{1}}` and 5, match; "costs $2.50" with `${{1}}`
+  and 2.5, "1,000 people" with 1000 and "5.0" with 5 do not (the residual; Codex #2's
+  decimal-places case is a test); a text value, a repeated slot and a list written as compact
+  JSON match; a list written as prose does not (the residual); an over-cap or longer-than-query
+  rendering is a problem, not a panic; the problem never holds the whole query (a long query),
+  its excerpts respect the cap on a multi-byte character, and they show a whitespace
+  difference.
+- Root validation: a template that reaches the input check without Phase 3 (built directly into
+  an `Analysis` given to root validation, as `root.rs`'s and `driver`'s tests already do for
+  other input problems) fails the attempt there.
+- The comparison target is the raw query: an isolation whose `input` B rewrote ("sum" →
+  "difference"), with a template matching that rewritten input, is refused.
+- `changed_operator_in_registered_template_cannot_authorize_witnessed_hit` (#223's name): built
+  through the scripted build fakes, the wrong template never reaches the saved cache, so the
+  "difference" question never gets the sum as a witnessed fast-accepted hit.
+- `quoted_whitespace_change_cannot_fast_accept` in `arc-serve`'s tests (#223's name): a template
+  holding `"A  B"`, a witnessed tuple, the question with one space: `fast_accept` is false; the
+  exact question and one with extra leading/trailing whitespace are fast-accepted.
+- The recorded fixtures (the Q6 spike and `arc-cli` build fixtures) still pass unchanged (these
+  tests run already).
+
+### Platform-specific tests
+none
+
+### Alternatives considered
+- **A numeral tolerance** (the second draft, at the manager's request 2026-11-27: a number slot
+  may sit on any numeral of equal value): accepts prices and populations written `$2.50` or
+  `1,000`, but reopens B1 where the spelling carries meaning (round-1 Codex #2, above). Dropped.
+  A safe variant would record that the seed tuple needed a spelling change and refuse it as a
+  fast-accept witness. That variant needs the entry record (an on-disk change), and the E4 call
+  would still accept the case, so it is not done here.
+- **Tolerance for lists and number words too:** would remove most of the residual, but needs a
+  matcher for prose lists ("3, 4 and 5") and the number-word table at build time. Not now; the
+  residual's Follow-up row keeps it open.
+- **Passing the raw query in Phase 3's request:** B would see it from the first ask, but every
+  recorded Phase 3 request would change (a paid re-recording). The re-ask problem carries the
+  difference instead.
+- **Re-checking saved caches at load** (or disabling the fast accept for an entry whose seed does
+  not match): would protect caches built before 09c, but the record does not keep the raw query
+  next to the template, and no such cache exists outside tests. Not done.
+
 ---
 
 ## Spec review
@@ -239,3 +441,18 @@ exemption list instead of an undecidable "starts git" rule; A2's error stays out
 (`library.rs` allowed); A1's tests cover every artifact that can carry numbers; A3 stays out of the
 loader (saved caches still load); B2 is a drift check; B4's vacuous sync line dropped; the
 deferred rows' targets are left to the manager. Not one-way-door: no Codex spec run.
+
+### Spec review (09c)
+`reviewer-spec` on the 09c section at cf3a21fde9d237264ef4d8441b296fe92b667608:
+https://github.com/ofeksp/reasoning-cache/pull/225#issuecomment-7206585936 (0 blockers, 3 major,
+4 minor). Changed: the raw query's path into Phase 3 and root validation is stated (M1); Phase 3's
+request stays as it is (replay fixtures), and the re-ask problem carries JSON-escaped excerpts of
+the query instead (M2); the residual covers lists, number words and B-normalised text, and the
+alternatives were weighed again (M3); minors: `str::trim`, the E4 cost, bounds, walking the
+fixtures first, the root-validation test path. Then the manager asked for a numeral tolerance
+(2026-11-27). A targeted follow-up by the same reviewer at
+994d04da9e263cb8e18466893c96eeadab75b58f
+(https://github.com/ofeksp/reasoning-cache/pull/225#issuecomment-7206627048: 0 blockers, 1 major,
+2 minor) found that it keeps B1 closed except for an unstated sign rule. Fixed with the glued-sign
+rule and the slot's span starting at the sign; the size is raised; up to 3 failure points per
+re-ask. Not a one-way door: no Codex spec run.

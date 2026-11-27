@@ -52,6 +52,8 @@ fn counted() -> (Env, Arc<Counting>, Case<'static>) {
     );
     let mut case = Case::default();
     case.analysis.parameters.parameters[0].value = json!(26);
+    // The query this seed gives back (D68 d), leaked so the case can be returned.
+    case.query = Box::leak(seed_query(&case.analysis).into_boxed_str());
     (env, count, case)
 }
 
@@ -149,6 +151,8 @@ async fn stage2_fails_a_round_whose_values_break_a_condition() {
         };
         case.analysis.contracts.conditions = vec![condition];
         case.analysis.parameters.parameters[1].value = json!(2);
+        let query = seed_query(&case.analysis);
+        case.query = &query;
         let o = validate_case(&case, &[&t], &[PASS], cfg(1, 0), &env).await;
         let f = failed(o.result);
         let v = broken(&f, 0);

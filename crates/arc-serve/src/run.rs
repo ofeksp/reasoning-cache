@@ -3,11 +3,12 @@
 
 use std::sync::Arc;
 
-use arc_build::{CandidateRun, EntryRun, FunctionLibrary, HostEnv, ServeMeter};
+use arc_build::{CandidateRun, EntryRun, FunctionLibrary, HostEnv, HostFault, ServeMeter};
+use arc_host::ExecError;
 use serde_json::Value;
 
 use crate::Reason;
-use crate::check::{Answered, Checked, Fallback};
+use crate::check::{Answered, Checked, Fallback, FaultClass};
 use crate::error::ServeError;
 use crate::money::ServeBudget;
 
@@ -49,6 +50,7 @@ pub async fn dispatch(
     };
     let Value::Object(outputs) = &run.outputs else {
         return Ok(Err(Fallback::cache_fault(
+            FaultClass::Outputs,
             &"the root's outputs are not an object",
         )));
     };
@@ -65,7 +67,31 @@ pub(crate) fn classify(run: EntryRun) -> Result<CandidateRun, Fallback> {
         EntryRun::Ran(run) => Ok(run),
         EntryRun::Failed(_) => Err(Reason::RunFailed.into()),
         EntryRun::CostCap(_) => Err(Reason::CacheCap.into()),
-        EntryRun::Fault(fault) => Err(Fallback::cache_fault(&fault)),
-        _ => Err(Fallback::cache_fault(&"an unknown run outcome")),
+        EntryRun::Fault(fault) => Err(Fallback::cache_fault(fault_class(&fault), &fault)),
+        _ => Err(Fallback::cache_fault(
+            FaultClass::Host,
+            &"an unknown run outcome",
+        )),
+    }
+}
+
+/// A host fault's class for the non-raw serve record (M5/08f2): fixed text, never the
+/// fault's message (which can carry question values through the guest).
+pub(crate) fn fault_class(fault: &HostFault) -> FaultClass {
+    match fault {
+        HostFault::Exec(e) => match e {
+            ExecError::OutOfFuel => FaultClass::Fuel,
+            ExecError::Timeout => FaultClass::Time,
+            ExecError::ResourceLimit(_) => FaultClass::ResourceLimit,
+            ExecError::Trap(_) => FaultClass::Trap,
+            ExecError::Instantiate(_) => FaultClass::Instantiate,
+            _ => FaultClass::Exec,
+        },
+        HostFault::Build(_) => FaultClass::Build,
+        HostFault::Registry(_) => FaultClass::Registry,
+        HostFault::Narration(_) => FaultClass::Narration,
+        HostFault::Context(_) => FaultClass::Context,
+        HostFault::Task(_) => FaultClass::Task,
+        _ => FaultClass::Host,
     }
 }

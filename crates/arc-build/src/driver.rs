@@ -940,6 +940,14 @@ async fn run_attempt(
         RootValidation::Passed(mut root) => {
             let mut dropped = 0;
             // The rest of the entry is the analysis's text, scanned after Phase 4.
+            //
+            // Defence in depth (D68 b), untested through a build since 09c's witness rule
+            // (D68 d): a kept Stage 2 tuple renders the seed query back, so it can differ from
+            // the scanned seed values only where one rendering has two splits: whitespace at
+            // the edge of a text value at the rendering's edge, or two text slots whose values
+            // split the same text differently (`{{1}}-{{2}}` over `AB`, `CD-EF` and `AB-CD`,
+            // `EF`). The drop fires only when a client's key matches such a tuple and not the
+            // seed's values.
             if scan_secrets {
                 dropped = root.drop_tested(|tuple| json_secret(env, tuple));
             }

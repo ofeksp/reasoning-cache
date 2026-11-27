@@ -18,7 +18,7 @@ use arc_core::{Outputs, Value};
 use crate::Reason;
 use crate::account::{account, text_leaf_refused};
 use crate::error::escaped;
-use crate::render::{render, same_words};
+use crate::render::{render, same_text};
 
 /// Most bytes of the answer value's JSON (E3).
 pub const MAX_ANSWER_BYTES: usize = 1024;
@@ -71,18 +71,84 @@ pub struct Fallback {
     /// Per value, what passed.
     pub values: Vec<ValueCheck>,
     /// For `cache-fault`, the cause for the serve's log (08f): the host fault's text, escaped
-    /// and at most [`MAX_FAULT_DETAIL`] bytes. `None` for every other reason.
+    /// and at most [`MAX_FAULT_DETAIL`] bytes. `None` for every other reason. It can carry
+    /// question values through the guest, so the log writes it only as raw text (F2).
     pub detail: Option<String>,
+    /// For `cache-fault`, the fault's class (`trap`, `fuel`, `time`, ...): fixed text the
+    /// non-raw record names instead of [`Fallback::detail`] (M5/08f2). `None` otherwise.
+    pub fault: Option<FaultClass>,
+    /// For `not-equivalent` and `equivalence-uncertain`, the differences T listed (E4; at
+    /// most a 4 KiB reply): raw text, logged only with the setting (F2).
+    pub differences: Vec<String>,
+    /// D6's label, when [`check`] settled it before refusing (the conditions, the render cap
+    /// or value accounting refused); `None` otherwise (M5/08f2, the serve record).
+    pub coverage: Option<Coverage>,
+}
+
+/// A `cache-fault`'s class (M5/08f2): what the non-raw serve record names instead of the
+/// fault's text, which can carry question values through the guest (F2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FaultClass {
+    /// The guest trapped.
+    Trap,
+    /// Out of fuel.
+    Fuel,
+    /// The guest time budget ran out.
+    Time,
+    /// A memory or table limit.
+    ResourceLimit,
+    /// Instantiation failed.
+    Instantiate,
+    /// Another dispatch failure.
+    Exec,
+    /// A build or load failure.
+    Build,
+    /// The registry (embedding) failed.
+    Registry,
+    /// The narration check could not run.
+    Narration,
+    /// The dispatch `Context` could not be made.
+    Context,
+    /// A blocking host task failed.
+    Task,
+    /// The root's outputs are not an object.
+    Outputs,
+    /// Any other host fault.
+    Host,
+}
+
+impl FaultClass {
+    /// The class's kebab-case code.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Trap => "trap",
+            Self::Fuel => "fuel",
+            Self::Time => "time",
+            Self::ResourceLimit => "resource-limit",
+            Self::Instantiate => "instantiate",
+            Self::Exec => "exec",
+            Self::Build => "build",
+            Self::Registry => "registry",
+            Self::Narration => "narration",
+            Self::Context => "context",
+            Self::Task => "task",
+            Self::Outputs => "outputs",
+            Self::Host => "host",
+        }
+    }
 }
 
 /// Most bytes of [`Fallback::detail`].
 pub const MAX_FAULT_DETAIL: usize = 1024;
 
 impl Fallback {
-    /// `cache-fault` with its cause `fault` kept, escaped and bounded, as [`Fallback::detail`].
-    pub(crate) fn cache_fault(fault: &dyn std::fmt::Display) -> Self {
+    /// `cache-fault` of class `class` with its cause `fault` kept, escaped and bounded, as
+    /// [`Fallback::detail`].
+    pub(crate) fn cache_fault(class: FaultClass, fault: &dyn std::fmt::Display) -> Self {
         Self {
             detail: Some(escaped(&fault.to_string(), MAX_FAULT_DETAIL)),
+            fault: Some(class),
             ..Reason::CacheFault.into()
         }
     }
@@ -95,6 +161,9 @@ impl From<Reason> for Fallback {
             accounting: None,
             values: Vec::new(),
             detail: None,
+            fault: None,
+            differences: Vec::new(),
+            coverage: None,
         }
     }
 }
@@ -191,8 +260,8 @@ fn texts_witnessed(entry: &EntryRecord, values: &[Value]) -> bool {
 /// `max_query_bytes` (D5, `render-too-large`); value accounting (D4: `value-not-in-question`
 /// first, then `unexplained-number`). The fast accept is taken only when every slot is a
 /// scalar, the text values taken together equal the text values at the same slots of one
-/// tested tuple (no text slot: always), and the rendering equals the question up to whitespace
-/// (D5 amended in round 3). T is never re-asked.
+/// tested tuple (no text slot: always), and the rendering equals the question exactly apart from
+/// leading and trailing whitespace (D5 amended in round 3; D68 e). T is never re-asked.
 pub fn check(
     entry: &Arc<EntryRecord>,
     question: &str,
@@ -211,6 +280,9 @@ pub fn check(
         reason,
         accounting,
         detail: None,
+        fault: None,
+        differences: Vec::new(),
+        coverage: None,
         values: (problems.iter().enumerate())
             .map(|(k, p)| ValueCheck {
                 d3: p.is_none(),
@@ -234,6 +306,11 @@ pub fn check(
     } else {
         Coverage::Extrapolated
     };
+    // Every refusal from here on keeps the label it was settled with.
+    let refuse = |reason, accounting, d4: Option<&[bool]>| Fallback {
+        coverage: Some(coverage),
+        ..refuse(reason, accounting, d4)
+    };
     if contracts.other_conditions && coverage == Coverage::Extrapolated {
         return Err(refuse(Reason::UncheckedCondition, None, None));
     }
@@ -253,7 +330,7 @@ pub fn check(
         .iter()
         .all(|c| c.shape == Shape::Scalar);
     let fast_accept =
-        scalars && texts_witnessed(entry, &values) && same_words(&rendering.text, question);
+        scalars && texts_witnessed(entry, &values) && same_text(&rendering.text, question);
     let rendered = rendering.text;
     Ok(Checked {
         entry: Arc::clone(entry),
@@ -312,8 +389,8 @@ impl Checked {
     }
 
     /// Whether every slot is a scalar, the text values taken together are those of one tested
-    /// tuple at the same slots, and the rendering equals the question up to whitespace (D5
-    /// amended in round 3): no equivalence call.
+    /// tuple at the same slots, and the rendering equals the question exactly apart from leading
+    /// and trailing whitespace (D5 amended in round 3; D68 e): no equivalence call.
     pub fn fast_accept(&self) -> bool {
         self.fast_accept
     }

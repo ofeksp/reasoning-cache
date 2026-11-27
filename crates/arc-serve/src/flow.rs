@@ -5,15 +5,19 @@
 //! or S is never a fallback).
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use arc_build::{DispatchError, EntryRecord};
-use arc_llm::MicroUsd;
+use arc_llm::{MicroUsd, Role};
 use serde_json::Value;
 
-use crate::check::{Coverage, Fallback, check};
+use crate::Reason;
+use crate::check::{Accounting, Coverage, Fallback, ValueCheck, check};
 use crate::error::ServeError;
+use crate::log::{LogError, Written};
 use crate::model::{SourceAnswer, equivalence, extract};
 use crate::money::ServeBudget;
+use crate::record::{Context, serve_record};
 use crate::run::{Dispatched, dispatch};
 use crate::select::{Score, score_keys};
 use crate::session::ServeSession;
@@ -49,6 +53,10 @@ pub struct Hit {
     pub narration: Vec<String>,
     /// Whether the values are a tested tuple (D6).
     pub coverage: Coverage,
+    /// D4's counts (all partnered on a hit).
+    pub accounting: Accounting,
+    /// Whether D5's fast accept served it (no equivalence call; else T's verdict was same).
+    pub fast_accept: bool,
 }
 
 /// S's answer after the cache path refused (E5).
@@ -79,8 +87,158 @@ pub struct Served {
     pub outcome: Outcome,
     /// IS1's numbers, when IS1 ran.
     pub matching: Option<Matching>,
-    /// What the serve cost at the guard's prices: the cache path's settled calls, plus S's.
+    /// What the serve cost: what the M2 guard settled for the cache path's calls, plus S's
+    /// (M5/08f2, the 08e2 addition to F1).
     pub cost: MicroUsd,
+    /// The same per role.
+    pub role_cost: RoleCost,
+    /// T's model (the client's T role).
+    pub t_model: String,
+}
+
+/// One serve's cost per role (F1): what the M2 guard settled for each role's calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoleCost {
+    /// T's calls: the extraction, the equivalence call and the root's primitives.
+    pub target: MicroUsd,
+    /// S's call, when S was asked.
+    pub source: Option<MicroUsd>,
+}
+
+/// What one serve learned on its way, kept whatever its result (an error keeps IS1's numbers
+/// when IS1 ran): the serve record's source (F1). A field is `None` (or empty) when its step
+/// did not run.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct Trace {
+    /// The question was refused for its size (blank or over `max_query_bytes`).
+    pub size_refused: bool,
+    /// IS1's numbers.
+    pub matching: Option<Matching>,
+    /// Every key's score, in registration order (IS1).
+    pub scores: Vec<f32>,
+    /// The matched entry's root description and template.
+    pub root: Option<String>,
+    /// See [`Trace::root`].
+    pub template: Option<String>,
+    /// T's extracted values in slot order (raw text).
+    pub values: Option<Value>,
+    /// Per value, D3 and D4.
+    pub value_checks: Vec<ValueCheck>,
+    /// D4's counts.
+    pub accounting: Option<Accounting>,
+    /// Whether D5's fast accept applied.
+    pub fast_accept: Option<bool>,
+    /// T's equivalence verdict.
+    pub equivalence: Option<EquivalenceVerdict>,
+    /// D6's label.
+    pub coverage: Option<Coverage>,
+    /// E3's answer check.
+    pub answer_check: Option<AnswerCheck>,
+    /// Why the cache did not serve (also when S then failed).
+    pub fallback: Option<Fallback>,
+    /// The per-role cost, once the serve's budget was set up.
+    pub cost: Option<RoleCost>,
+    /// S's model, when S answered.
+    pub s_model: Option<String>,
+    /// S's answer line (raw text).
+    pub s_answer: Option<String>,
+    /// Milliseconds per step (`is1`, `is2`, `checks`, `is3`, `equivalence`, `source`,
+    /// `total`).
+    pub ms: Vec<(&'static str, u64)>,
+}
+
+/// T's equivalence verdict in the serve record (F1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EquivalenceVerdict {
+    /// Same question (a hit, unless a later step refused).
+    Same,
+    /// A different question (`not-equivalent`).
+    Different,
+    /// T could not tell (`equivalence-uncertain`).
+    Uncertain,
+}
+
+impl EquivalenceVerdict {
+    /// The verdict's code in the serve record.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Same => "same",
+            Self::Different => "different",
+            Self::Uncertain => "uncertain",
+        }
+    }
+}
+
+/// E3's answer check in the serve record (F1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AnswerCheck {
+    /// The answer output is there and within the answer contract.
+    Ok,
+    /// No answer output (`answer-missing`).
+    AnswerMissing,
+    /// The answer is outside its contract (`answer-kind`).
+    AnswerKind,
+}
+
+impl AnswerCheck {
+    /// The check's code in the serve record.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::AnswerMissing => "answer-missing",
+            Self::AnswerKind => "answer-kind",
+        }
+    }
+}
+
+/// E2's size checks on a question (the one rule for [`ServeSession::serve`] and
+/// [`crate::error_record`]'s digest): at most `cap` bytes, checked first on the raw input,
+/// then non-blank. The problem, or `None` when the question may be asked (and hashed).
+pub(crate) fn size_problem(question: &str, cap: usize) -> Option<String> {
+    if question.len() > cap {
+        Some(format!(
+            "the question is {} bytes, over {cap}",
+            question.len()
+        ))
+    } else if question.trim().is_empty() {
+        Some("the question is empty".to_owned())
+    } else {
+        None
+    }
+}
+
+/// What the serve log did with one serve's record (F4): never part of the serve's result.
+#[derive(Debug)]
+pub enum Logged {
+    /// The session does not log.
+    Off,
+    /// Written, with the writer's marks.
+    Written(Written),
+    /// Not written; the answer or error stands (08g prints this).
+    Failed(LogError),
+}
+
+/// One serve as [`ServeSession::serve`] returns it: the serve's own result, unchanged by the
+/// log, beside what it learned and the log's outcome (F4: a log failure changes neither the
+/// answer nor the error).
+#[derive(Debug)]
+#[must_use]
+#[non_exhaustive]
+pub struct Serving {
+    /// The answer, or why there is none.
+    pub result: Result<Served, ServeError>,
+    /// What the serve learned (the record's fields).
+    pub trace: Trace,
+    /// The log's outcome.
+    pub log: Logged,
+}
+
+/// Milliseconds since `t`.
+fn ms(t: Instant) -> u64 {
+    u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 impl ServeSession {
@@ -88,99 +246,235 @@ impl ServeSession {
     /// at most `max_query_bytes`: an input error, nothing sent); the per-serve cap (S's worst
     /// case kept aside, E6: refused before any call when over the cap); IS1; IS2 at round 0;
     /// D3, D5's size limit and D4 ([`check`]); IS3 and the output check ([`dispatch`]); D5's
-    /// fast accept or T's equivalence call ([`equivalence`]); then a hit. Any [`crate::Reason`]
-    /// on the way sends the question to S (sent at most once, within the cap).
+    /// fast accept or T's equivalence call ([`equivalence`]); then a hit. Any [`Reason`]
+    /// on the way sends the question to S (sent at most once, within the cap). A session that
+    /// logs then appends the serve's record (F1), whatever the result.
     ///
-    /// # Errors
-    /// Every [`ServeError`]: nothing is served. A transport or API error, a replay miss or a
-    /// guard refusal of T or S is an error, never a fallback (E2), and so is a dispatch that
-    /// cannot run ([`ServeError::Busy`] while another serve's guest still runs).
-    pub async fn serve(&self, question: &str) -> Result<Served, ServeError> {
-        self.check_question(question)?;
+    /// [`Serving::result`] holds every [`ServeError`]: nothing is served. A transport or API
+    /// error, a replay miss or a guard refusal of T or S is an error, never a fallback (E2),
+    /// and so is a dispatch that cannot run ([`ServeError::Busy`] while another serve's guest
+    /// still runs). [`Serving::log`] is the log's outcome, apart from it.
+    pub async fn serve(&self, question: &str) -> Serving {
+        let start = Instant::now();
+        let mut trace = Trace::default();
+        let result = self.serve_traced(question, &mut trace).await;
+        trace.ms.push(("total", ms(start)));
+        let log = self.write_log(question, &trace, &result).await;
+        Serving { result, trace, log }
+    }
+
+    fn t_model(&self) -> String {
+        self.client.roles().get(Role::Target).model.clone()
+    }
+
+    async fn serve_traced(&self, question: &str, trace: &mut Trace) -> Result<Served, ServeError> {
+        if let Err(e) = self.check_question(question) {
+            trace.size_refused = true;
+            return Err(e);
+        }
         let budget = ServeBudget::new(self.cap, question, &self.client, &self.config)?;
-        let mut matching = None;
-        let fallback = match self.cache_path(question, &budget, &mut matching).await? {
+        let cache = self.cache_path(question, &budget, trace).await;
+        let target = budget.cache_settled();
+        trace.cost = Some(RoleCost {
+            target,
+            source: None,
+        });
+        let fallback = match cache? {
             Ok(hit) => {
-                let cost = budget.cache_spent();
-                let outcome = Outcome::Hit(Box::new(hit));
                 return Ok(Served {
-                    outcome,
-                    matching,
-                    cost,
+                    outcome: Outcome::Hit(Box::new(hit)),
+                    matching: trace.matching,
+                    cost: target,
+                    role_cost: RoleCost {
+                        target,
+                        source: None,
+                    },
+                    t_model: self.t_model(),
                 });
             }
             Err(fallback) => fallback,
         };
-        let cache_cost = budget.cache_spent();
-        let source = budget.send_source().await?;
-        let cost = cache_cost.saturating_add(source.cost);
+        trace.fallback = Some(fallback.clone());
+        let t = Instant::now();
+        let settled = budget.send_source_settled().await;
+        trace.ms.push(("source", ms(t)));
+        let role_cost = RoleCost {
+            target,
+            source: Some(settled.cost),
+        };
+        trace.cost = Some(role_cost);
+        trace.s_model = settled.model;
+        let source = settled.result?;
+        trace.s_answer.clone_from(&source.answer);
+        // The total is the per-role report's sum, so `Served.cost` and the record agree
+        // (both per D67 d: a reply that prices to zero at S's worst case; 08f2 r3).
+        let cost = target.saturating_add(settled.cost);
         let outcome = Outcome::Source(Box::new(SourceFallback { fallback, source }));
         Ok(Served {
             outcome,
-            matching,
+            matching: trace.matching,
             cost,
+            role_cost,
+            t_model: self.t_model(),
         })
     }
 
-    /// E2's question checks: non-blank and at most `max_query_bytes` bytes.
-    fn check_question(&self, question: &str) -> Result<(), ServeError> {
-        let cap = self.config.max_query_bytes;
-        let problems: Vec<String> = [
-            (question.trim().is_empty()).then(|| "the question is empty".to_owned()),
-            (question.len() > cap)
-                .then(|| format!("the question is {} bytes, over {cap}", question.len())),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        if problems.is_empty() {
-            Ok(())
-        } else {
-            Err(ServeError::Input { problems })
+    /// Appends the serve's record when the session logs (off the async threads: the append
+    /// may wait for another writer's lock, at most [`crate::log::LOCK_WAIT`]).
+    async fn write_log(
+        &self,
+        question: &str,
+        trace: &Trace,
+        result: &Result<Served, ServeError>,
+    ) -> Logged {
+        let Some(setting) = &self.log else {
+            return Logged::Off;
+        };
+        let t_model = self.t_model();
+        let cx = Context {
+            key: self.key.as_ref(),
+            profile: &self.profile,
+            min_score: self.calibration.min_score(),
+            min_margin: self.calibration.min_margin(),
+            t_model: &t_model,
+            raw: setting.raw,
+        };
+        let record = serve_record(&cx, question, trace, result);
+        let log = setting.log.clone();
+        let written = match tokio::runtime::Handle::try_current() {
+            Ok(handle) => match handle.spawn_blocking(move || log.append(&record)).await {
+                Ok(written) => written,
+                Err(e) => Err(LogError::Io {
+                    path: setting.log.dir().to_owned(),
+                    source: std::io::Error::other(e),
+                }),
+            },
+            Err(_) => log.append(&record),
+        };
+        match written {
+            Ok(w) => Logged::Written(w),
+            Err(e) => Logged::Failed(e),
         }
     }
 
-    /// IS1 to the acceptance step: a hit, or the first reason to send the question to S.
+    /// E2's question checks: at most `max_query_bytes` bytes, then non-blank. The size check
+    /// comes first, on the raw input, so an oversized question is refused for its size alone
+    /// and nothing over the cap is trimmed or scanned.
+    fn check_question(&self, question: &str) -> Result<(), ServeError> {
+        match size_problem(question, self.config.max_query_bytes) {
+            None => Ok(()),
+            Some(problem) => Err(ServeError::Input {
+                problems: vec![problem],
+            }),
+        }
+    }
+
+    /// IS1 to the acceptance step: a hit, or the first reason to send the question to S;
+    /// what each step learned goes into `trace`.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "E2's steps in order, each noting its trace"
+    )]
     async fn cache_path(
         &self,
         question: &str,
         budget: &ServeBudget,
-        matching: &mut Option<Matching>,
+        trace: &mut Trace,
     ) -> Result<Result<Hit, Fallback>, ServeError> {
+        let t = Instant::now();
         let (entries, q) = (Arc::clone(&self.entries), question.to_owned());
         let handle =
             tokio::runtime::Handle::try_current().map_err(|e| ServeError::Runtime(Box::new(e)))?;
-        let scores = handle
+        let embedded = (handle
             .spawn_blocking(move || score_keys(&entries, &q))
-            .await
-            .map_err(|e| ServeError::Runtime(Box::new(e)))?
-            .map_err(|e| ServeError::Embed(Box::new(e)))?;
+            .await)
+            .map_err(|e| ServeError::Runtime(Box::new(e)))
+            .and_then(|r| r.map_err(|e| ServeError::Embed(Box::new(e))));
+        let scores = match embedded {
+            Ok(scores) => scores,
+            Err(e) => {
+                trace.ms.push(("is1", ms(t)));
+                return Err(e);
+            }
+        };
         let selection = scores.select(&self.calibration);
-        *matching = Some(Matching {
+        trace.scores = scores.keys().iter().map(|k| k.score).collect();
+        trace.matching = Some(Matching {
             best: selection.best,
             runner_up: selection.runner_up,
             margin: selection.margin,
         });
+        trace.ms.push(("is1", ms(t)));
         let entry: Arc<EntryRecord> = match selection.outcome {
             Ok(entry) => Arc::clone(entry),
             Err(reason) => return Ok(Err(reason.into())),
         };
-        let values = match extract(budget, &entry, question).await? {
+        trace.root = Some(entry.root.clone());
+        trace.template = Some(entry.template.clone());
+        let t = Instant::now();
+        let extracted = extract(budget, &entry, question).await;
+        trace.ms.push(("is2", ms(t)));
+        let values = match extracted? {
             Ok(values) => values,
             Err(reason) => return Ok(Err(reason.into())),
         };
-        let checked = match check(&entry, question, values, self.config.max_query_bytes) {
+        let raw = (entry.parameters.iter())
+            .map(|p| values.get(&p.description).cloned().unwrap_or(Value::Null));
+        trace.values = Some(Value::Array(raw.collect()));
+        let t = Instant::now();
+        let checked = check(&entry, question, values, self.config.max_query_bytes);
+        trace.ms.push(("checks", ms(t)));
+        let checked = match checked {
             Ok(checked) => checked,
-            Err(fallback) => return Ok(Err(fallback)),
+            Err(fallback) => {
+                trace.value_checks.clone_from(&fallback.values);
+                trace.accounting = fallback.accounting;
+                trace.coverage = fallback.coverage;
+                return Ok(Err(fallback));
+            }
         };
-        let run = dispatch(checked, &self.library, &self.env, &self.meter, budget);
-        let Dispatched { answered, run } = match run.await.map_err(busy)? {
+        let passed = ValueCheck {
+            d3: true,
+            d4: Some(true),
+        };
+        trace.value_checks = vec![passed; checked.values().len()];
+        trace.accounting = Some(checked.accounting());
+        trace.coverage = Some(checked.coverage());
+        let t = Instant::now();
+        let run = dispatch(checked, &self.library, &self.env, &self.meter, budget).await;
+        trace.ms.push(("is3", ms(t)));
+        let Dispatched { answered, run } = match run.map_err(busy)? {
             Ok(dispatched) => dispatched,
-            Err(fallback) => return Ok(Err(fallback)),
+            Err(fallback) => {
+                trace.answer_check = match fallback.reason {
+                    Reason::AnswerMissing => Some(AnswerCheck::AnswerMissing),
+                    Reason::AnswerKind => Some(AnswerCheck::AnswerKind),
+                    _ => None,
+                };
+                return Ok(Err(fallback));
+            }
         };
-        let served = match equivalence(budget, answered).await? {
-            Ok(served) => served,
-            Err(fallback) => return Ok(Err(fallback)),
+        trace.answer_check = Some(AnswerCheck::Ok);
+        let fast_accept = answered.checked().fast_accept();
+        trace.fast_accept = Some(fast_accept);
+        let t = Instant::now();
+        let served = equivalence(budget, answered).await;
+        if !fast_accept {
+            trace.ms.push(("equivalence", ms(t)));
+        }
+        let served = match served? {
+            Ok(served) => {
+                trace.equivalence = (!fast_accept).then_some(EquivalenceVerdict::Same);
+                served
+            }
+            Err(fallback) => {
+                trace.equivalence = match fallback.reason {
+                    Reason::NotEquivalent => Some(EquivalenceVerdict::Different),
+                    Reason::EquivalenceUncertain => Some(EquivalenceVerdict::Uncertain),
+                    _ => None,
+                };
+                return Ok(Err(fallback));
+            }
         };
         let checked = served.checked();
         Ok(Ok(Hit {
@@ -192,6 +486,8 @@ impl ServeSession {
             answer: served.answer().clone(),
             narration: run.narration,
             coverage: checked.coverage(),
+            accounting: checked.accounting(),
+            fast_accept,
         }))
     }
 }

@@ -842,9 +842,9 @@ impl CallMeter for Recorder {
 }
 
 impl MeterTicket for Ticket {
-    fn settle(mut self: Box<Self>, reply: Option<&arc_llm::wire::MessagesResponse>) {
+    fn settle(mut self: Box<Self>, outcome: &Result<arc_llm::wire::MessagesResponse, LlmError>) {
         self.settled = true;
-        let entry = reply.map_or("settle none".to_owned(), |r| {
+        let entry = outcome.as_ref().ok().map_or("settle none".to_owned(), |r| {
             format!("settle {}", r.usage.tokens.output_tokens)
         });
         self.log.lock().unwrap().push(entry);

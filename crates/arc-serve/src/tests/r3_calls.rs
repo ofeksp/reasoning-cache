@@ -107,7 +107,7 @@ async fn equivalence_cannot_authorize_another_question() {
 async fn cap_too_small_prevents_source_send() {
     // Item 8: the budget owns the priced S call; a refused budget leaves nothing to send, and
     // S's call is not public (a compile_fail doctest on `ServeBudget`).
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::tests::private_tempdir();
     let fake = Arc::new(FakeTransport::new());
     let client = paid_client(&fake, &dir, 100_000_000);
     let w = worst(&client, QUESTION);
@@ -135,7 +135,7 @@ async fn a_blank_or_oversized_question_is_an_input_error_with_nothing_sent() {
 #[tokio::test]
 async fn an_equivalence_replay_miss_or_guard_refusal_is_an_error() {
     // Tests m8: E2's "not fallbacks" for the equivalence call.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::tests::private_tempdir();
     let replay = Arc::new(LlmClient::replay(RoleConfigs::defaults(), dir.path()));
     let budget = budget_for(&replay, roomy(), REWORDED);
     let r = judge(&budget, &reworded()).await;

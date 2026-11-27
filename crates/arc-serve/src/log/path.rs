@@ -8,6 +8,13 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum StorePathError {
+    /// The path is empty: it names no directory (resolved, it would be the working
+    /// directory; 08f2 r4, C2).
+    #[error("the {which} path is empty")]
+    Empty {
+        /// `store` or `log directory`.
+        which: &'static str,
+    },
     /// The path has a `..` component (as D53 d).
     #[error("{path:?} has a `..` component")]
     ParentTraversal {
