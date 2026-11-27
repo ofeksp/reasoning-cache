@@ -7,6 +7,7 @@ pub fn store(description: &str, value: &Value) -> Result<(), Error>
 pub fn narrate(text: &str) -> Result<(), Error>
 pub fn call(description: &str, payload: &Value) -> Result<Outputs, Error>
 
+#[non_exhaustive]
 pub struct Entry {
     pub description: String,
     pub value: Value,
@@ -29,6 +30,7 @@ pub enum HostError {
     // six variants, each holding a message `String`
 }
 
+#[non_exhaustive]
 pub enum Error {
     Host(HostError),
     Json(serde_json::Error),
@@ -49,6 +51,8 @@ impl From<Error> for String
 - Every `String` an `Outputs` method returns (the `get` and `to_json` results and
   `Loaded.value`) is JSON text, not a `Value`: parse it with
   `serde_json::from_str::<Value>(&text).map_err(Error::from)?`.
+- `Entry` and `Error` are `#[non_exhaustive]`: read an `Entry`'s fields as `entry.value` (a
+  struct pattern needs `..`), and a `match` on an `Error` needs a `_` arm.
 - `get` and `load` return `Ok(None)` when no output matches: handle it, e.g. with
   `.ok_or("message")?`, after converting the error.
 

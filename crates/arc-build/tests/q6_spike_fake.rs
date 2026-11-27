@@ -984,7 +984,7 @@ async fn a8_report_lines() {
         line(report, "prompt-cache B "),
         "prompt-cache B cache_write=8010 cache_read=0 reasks=0"
     );
-    assert!(line(report, "prompt-cache note: ").contains("only on a re-ask"));
+    assert!(line(report, "prompt-cache note: ").contains("request no caching (D70 c)"));
     assert_eq!(
         line(report, "outcome S solve: "),
         "outcome S solve: pass tries=1"

@@ -183,7 +183,9 @@ count the decision points of `run` and the free functions it calls, directly or 
 (closures count with the function that contains them; methods and functions `run` never reaches \
 do not count): each `if` (an `else if` is one more), each `while`, `while let`, `for` and \
 `loop`, and each `match` arm after the first. Count the narrate call sites in the same \
-functions: calls of `narrate(..)` imported from arc_guest, or of `arc_guest::narrate(..)`; each \
+functions: calls of `arc_guest::narrate(..)`, or of a bare `narrate(..)` imported by name at the \
+top of the file (`use arc_guest::narrate;` or `use arc_guest::{{.., narrate}};`; not through \
+`use arc_guest::*`, and not when the file defines or binds another `narrate` anywhere); each \
 call site counts once, even inside a loop, and `narrate(\"\")` does not count. The file passes \
 when sites >= 1 + decision_points / {n}, the division rounded down: for example, \
 6 decision points need at least {example} narrate call sites."

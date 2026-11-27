@@ -34,7 +34,8 @@ fn signature(line: &str) -> String {
 }
 
 /// The members of the block `line` opens (`… {` at column 0), up to its closing `}` at column
-/// 0: non-empty lines that are no comment or attribute, `pub ` and the trailing `,` dropped.
+/// 0: non-empty lines that are no comment or attribute, trimmed, the trailing `,` dropped
+/// (a field's `pub ` kept: its visibility is part of what the reference promises).
 /// Also the block's `// ` comment when the block holds nothing else (the reference's
 /// `HostError`).
 fn members<'a>(lines: &mut impl Iterator<Item = &'a str>) -> (Vec<String>, Option<String>) {
@@ -52,20 +53,29 @@ fn members<'a>(lines: &mut impl Iterator<Item = &'a str>) -> (Vec<String>, Optio
         if t.is_empty() || t.starts_with("//") || t.starts_with("#[") {
             continue;
         }
-        let t = t.strip_prefix("pub ").unwrap_or(t);
-        members.push(signature(t).trim_end_matches(',').to_owned());
+        members.push(t.trim_end_matches(',').to_owned());
     }
     panic!("a block is not closed")
 }
 
 /// The public API items of rustfmt-formatted Rust `text` that the reference states, one
 /// normalized string each, in order: every `pub fn` at column 0 (its signature), every
-/// `pub struct` and `pub enum` (with its fields or variants), every `impl From<A> for B` and
-/// every `impl Outputs` block (with its method signatures). Anything else is skipped.
+/// `pub struct` and `pub enum` (with its fields or variants, and `#[non_exhaustive]` when the
+/// attribute stands on it, as it changes which guest code compiles), every `impl From<A> for B`
+/// and every `impl Outputs` block (with its method signatures). Anything else is skipped.
 fn rust_items(text: &str) -> Vec<String> {
     let mut items = Vec::new();
     let mut lines = text.lines();
+    let mut non_exhaustive = false;
     while let Some(line) = lines.next() {
+        if line.starts_with("#[") {
+            non_exhaustive |= line == "#[non_exhaustive]";
+            continue;
+        }
+        if line.starts_with("///") {
+            continue;
+        }
+        let attr = std::mem::take(&mut non_exhaustive).then_some("#[non_exhaustive] ");
         if line.starts_with("pub fn ") || line.starts_with("impl From<") {
             items.push(signature(line));
         } else if let Some(rest) = line
@@ -79,13 +89,15 @@ fn rust_items(text: &str) -> Vec<String> {
             };
             let name = rest.trim_end_matches('{').trim();
             let (body, note) = members(&mut lines);
-            let mut item = format!("{kind} {name} {{ {} }}", body.join(", "));
+            let attr = attr.unwrap_or_default();
+            let mut item = format!("{attr}{kind} {name} {{ {} }}", body.join(", "));
             if let Some(note) = note {
                 item = format!("{item} // {note}");
             }
             items.push(item);
         } else if line == "impl Outputs {" {
-            let body = members(&mut lines).0.join("; ");
+            let body: Vec<String> = members(&mut lines).0.iter().map(|m| signature(m)).collect();
+            let body = body.join("; ");
             items.push(format!("impl Outputs {{ {body} }}"));
         }
     }
@@ -211,7 +223,12 @@ fn wit_items(wit: &str) -> Vec<String> {
         .into_iter()
         .map(|f| {
             let (n, t) = f.split_once(':').unwrap();
-            format!("{}: {}", n.trim().replace('-', "_"), rust_type(t, false))
+            // wit-bindgen makes a record's fields public.
+            format!(
+                "pub {}: {}",
+                n.trim().replace('-', "_"),
+                rust_type(t, false)
+            )
         })
         .collect();
     let cases: Vec<String> = split_top(&wit_block(wit, "variant host-error {"))
@@ -257,7 +274,8 @@ fn api_reference_matches_guest_sdk() {
     for item in [
         "fn load(query: &str) -> Result<Option<Entry>, Error>",
         "fn call(description: &str, payload: &Value) -> Result<Outputs, Error>",
-        "struct Entry { description: String, value: Value, score: f32 }",
+        "#[non_exhaustive] struct Entry { pub description: String, pub value: Value, pub score: f32 }",
+        "#[non_exhaustive] enum Error { Host(HostError), Json(serde_json::Error) }",
         "impl From<Error> for String",
     ] {
         assert!(want.iter().any(|w| w == item), "{item} not in {want:#?}");
@@ -322,6 +340,7 @@ fn narration_rule_states_configured_ratio() {
         "`narrate(\"\")` does not count",
         "`else if`",
         "each `match` arm after the first",
+        "not through `use arc_guest::*`",
     ] {
         assert!(system.contains(needle), "{needle} not in: {system}");
     }
