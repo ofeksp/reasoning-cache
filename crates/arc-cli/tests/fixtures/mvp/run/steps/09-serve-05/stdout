@@ -1,0 +1,25 @@
+outcome fallback reason=unexplained-number
+scores best=0.9945283 (entry 0) runner-up=none margin=n/a
+answer 387.5
+text Step 1: Daily revenue from lemonade
+text 45 cups × $1.50 = $67.50
+text 
+text Step 2: Daily revenue from cookies
+text 20 cookies × $2.50 = $50.00
+text 
+text Step 3: Total daily revenue
+text $67.50 + $50.00 = $117.50
+text 
+text Step 4: Daily costs
+text Supplies cost $30 and the permit costs $10, so the total is $40.
+text 
+text I am reading the problem as saying the permit is paid each day, since it is listed with the daily figures. If the permit were a one-time charge, the answer would be $40 higher, at $427.50.
+text 
+text Step 5: Daily profit
+text $117.50 − $40 = $77.50
+text 
+text Step 6: Profit over 5 days
+text 5 × $77.50 = $387.50
+text 
+text The answer is 387.5.
+cost total=$0.008185 target=$0.000153 source=$0.008032
