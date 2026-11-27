@@ -131,6 +131,14 @@ fn text_repeated_and_list_slots_render_exactly() {
         &[json!([3, 4, 5])],
         "Sum 3, 4 and 5 please",
     );
+    // A rendering of the right length but other text is compared, not skipped over.
+    refused("{{1}} picks apples.", &[json!("Bob")], "Ann picks apples.");
+    refused(
+        "Sum {{1}} please",
+        &[json!([3, 4, 6])],
+        "Sum [3,4,5] please",
+    );
+    refused("Is it {{1}}?", &[json!(false)], "Is it true?");
 }
 
 #[test]
