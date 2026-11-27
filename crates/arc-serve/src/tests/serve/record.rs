@@ -5,7 +5,12 @@
 
 use super::opened::{self, private_tempdir};
 use super::*;
-use crate::record::{error_record, scores_fields};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::PathBuf;
+
+use crate::flow::{Matching, Trace};
+use crate::record::{Context, error_record, scores_fields, serve_record};
+use crate::select::Score;
 
 /// A synthetic Anthropic-shaped key (never a real one).
 const SYNTHETIC_KEY: &str = "sk-ant-api03-not-a-real-key-0123456789abcdef";
@@ -541,4 +546,320 @@ async fn a_relative_log_directory_is_bound_absolute_at_open() {
 fn scores_keep_registration_order() {
     let fields = scores_fields(&[0.2, 0.9, 0.1, 0.5]);
     assert_eq!(fields, vec![("scores", json!([0.2, 0.9, 0.1, 0.5]))]);
+}
+
+// ---- 08f2 r3, fix round 1 ----
+
+/// Every record in `log`.
+fn read_all(log: &ServeLog) -> Vec<Value> {
+    std::fs::read_to_string(log.live_path())
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// A session's contribution to a crafted record: no key, min score 0.8, min margin 0.1.
+fn context() -> Context<'static> {
+    Context {
+        key: None,
+        profile: "p",
+        min_score: 0.8,
+        min_margin: 0.1,
+        t_model: T_MODEL,
+        raw: false,
+    }
+}
+
+/// `trace`'s record (an error result) as the writer stores it and a reader parses it back.
+fn written(trace: &Trace) -> Value {
+    let rec = serve_record(&context(), "q?", trace, &Err(ServeError::Busy));
+    let tmp = private_tempdir();
+    let log = ServeLog::in_dir(tmp.path().join("serve-log"));
+    log.append(&rec).unwrap();
+    read_all(&log).pop().unwrap()
+}
+
+/// A10 (tests M1): an error after IS1 keeps IS1's numbers in the record (08f2: "an error
+/// result keeps IS1's numbers when IS1 ran").
+#[tokio::test]
+async fn an_error_after_is1_keeps_is1_numbers_in_the_record() {
+    let (r, _calls, rec) = serve_with_run_headroom(-1).await;
+    assert!(r.is_err());
+    assert_eq!(rec["outcome"], json!("error"), "{rec}");
+    assert_eq!(rec["scores"], json!([1.0, 1.0]), "{rec}");
+    assert_eq!(rec["best"], json!({"entry": 0, "score": 1.0}), "{rec}");
+    assert_eq!(rec["root"], json!("add two numbers"), "{rec}");
+}
+
+/// A8, A11 (Codex M7, tests m5): the runner-up and the margin are written when present, each
+/// with its own value; the three decision numbers keep full precision, only the per-key
+/// scores are rounded to 4 places.
+#[test]
+fn runner_up_and_margin_are_written_when_present() {
+    let trace = Trace {
+        matching: Some(Matching {
+            best: Some(Score {
+                entry: 2,
+                score: 0.912_34,
+            }),
+            runner_up: Some(Score {
+                entry: 0,
+                score: 0.701_11,
+            }),
+            margin: Some(0.211_23),
+        }),
+        scores: vec![0.701_11, 0.5, 0.912_34],
+        ..Trace::default()
+    };
+    let rec = written(&trace);
+    assert_eq!(rec["best"], json!({"entry": 2, "score": 0.91234}), "{rec}");
+    assert_eq!(
+        rec["runner_up"],
+        json!({"entry": 0, "score": 0.70111}),
+        "{rec}"
+    );
+    assert_eq!(rec["margin"], json!(0.21123), "{rec}");
+    assert_eq!(rec["scores"], json!([0.7011, 0.5, 0.9123]), "{rec}");
+}
+
+/// A8 (Codex M7): a best score just under the threshold (beyond the tolerance), which IS1
+/// refuses, is logged under the logged threshold: the record explains the refusal.
+#[test]
+fn below_threshold_record_preserves_decision_score() {
+    let best = 0.799_96_f32;
+    assert!(!arc_core::meets_threshold(best, 0.8), "IS1 refuses it");
+    let trace = Trace {
+        matching: Some(Matching {
+            best: Some(Score {
+                entry: 0,
+                score: best,
+            }),
+            runner_up: Some(Score {
+                entry: 1,
+                score: 0.699_96,
+            }),
+            margin: Some(0.099_996),
+        }),
+        scores: vec![best, 0.699_96],
+        ..Trace::default()
+    };
+    let rec = written(&trace);
+    let logged = rec["best"]["score"].as_f64().unwrap();
+    let min_score = rec["calibration"]["min_score"].as_f64().unwrap();
+    assert!(logged < min_score, "{rec}");
+    let margin = rec["margin"].as_f64().unwrap();
+    let min_margin = rec["calibration"]["min_margin"].as_f64().unwrap();
+    assert!(margin < min_margin, "{rec}");
+}
+
+/// A11 (tests m6): `error_record` digests a question of exactly `max_query_bytes`, never a
+/// blank one.
+#[test]
+fn an_error_record_digests_at_the_cap_and_not_a_blank_question() {
+    let keys = private_tempdir();
+    let key = StoreKey::at(&keys.path().join("store.key")).unwrap();
+    let tmp = private_tempdir();
+    let log = ServeLog::in_dir(tmp.path().join("serve-log"));
+    let at_cap = "x".repeat(64);
+    log.append(&error_record("store", &at_cap, Some(&key), 64))
+        .unwrap();
+    log.append(&error_record("store", "  \n ", Some(&key), 64))
+        .unwrap();
+    let recs = read_all(&log);
+    assert_eq!(
+        recs[0]["question_digest"],
+        json!(key.question_digest(at_cap.as_bytes())),
+        "{}",
+        recs[0]
+    );
+    assert!(recs[1].get("question_digest").is_none(), "{}", recs[1]);
+}
+
+/// A11 (tests m5): T's verdict `uncertain` is logged as such (not `different`).
+#[tokio::test]
+async fn an_uncertain_verdict_is_logged_uncertain() {
+    let fake = Arc::new(FakeTransport::new());
+    let s = session(apples(), &free_client(&fake));
+    let q = "Tom has 7 apples and buys 4 more. How many apples did he buy?";
+    let t = [extraction(json!([7, 4])), verdict(true, &["x"])];
+    fallback_on(&s, &fake, q, &t).await;
+    let rec = s.record();
+    assert_eq!(rec["reason"], json!("equivalence-uncertain"), "{rec}");
+    assert_eq!(rec["equivalence"], json!("uncertain"), "{rec}");
+    assert_eq!(rec["fast_accept"], json!(false), "{rec}");
+}
+
+/// A11 (tests m5): a value that failed D3 has no `d4` (D4 never ran on it): absent, never
+/// substituted.
+#[tokio::test]
+async fn a_d3_failure_has_no_d4_field() {
+    let fake = Arc::new(FakeTransport::new());
+    let s = session(apples(), &free_client(&fake));
+    fallback_on(&s, &fake, REWORDED, &[extraction(json!([-7, 4]))]).await;
+    let rec = s.record();
+    let first = &rec["values"][0];
+    assert_eq!(first["d3"], json!(false), "{rec}");
+    assert!(first.get("d4").is_none(), "{rec}");
+}
+
+/// A5 (Codex B4): per value the record logs the kind of the value T extracted (F1), so a
+/// value-type refusal shows what came back: text in an integer slot.
+#[tokio::test]
+async fn a_value_type_fallback_logs_the_extracted_values_kind() {
+    let fake = Arc::new(FakeTransport::new());
+    let s = session(apples(), &free_client(&fake));
+    let got = fallback_on(&s, &fake, REWORDED, &[extraction(json!(["seven", 4]))]).await;
+    assert_eq!(got.0, Reason::ValueType);
+    let rec = s.record();
+    assert_eq!(rec["values"][0]["kind"], json!("text"), "{rec}");
+    assert_eq!(rec["values"][0]["d3"], json!(false), "{rec}");
+    // A number with a fractional part is a number; booleans, lists and records have theirs.
+    for (value, kind) in [
+        (json!(4), json!("integer")),
+        (json!(4.0), json!("integer")),
+        (json!(2.5), json!("number")),
+        (json!(true), json!("boolean")),
+        (json!([1, 2]), json!("integer")),
+        (json!([1, 2.5]), json!("number")),
+        (json!({"a": "x", "b": 2}), json!("mixed")),
+    ] {
+        let got = crate::record::observed_kind(&value).map(|k| serde_json::to_value(k).unwrap());
+        assert_eq!(got, Some(kind), "{value}");
+    }
+    for absent in [json!(null), json!([]), json!([1, null])] {
+        assert_eq!(crate::record::observed_kind(&absent), None, "{absent}");
+    }
+}
+
+/// A11 (tests m5): a fast accept times no equivalence step and logs no verdict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fast_accept_has_no_equivalence_time() {
+    let fake = Arc::new(FakeTransport::new());
+    let number = contract(Kind::Number, Shape::Scalar, Some(0), None);
+    let (_store, s) = opened::opened(pen(number, "the half"), &free_client(&fake)).await;
+    fake.push_raw(extraction(json!([7])));
+    s.serve("A pen costs 7 dollars. What is half the price?")
+        .await
+        .unwrap();
+    let rec = s.record();
+    assert_eq!(rec["fast_accept"], json!(true), "{rec}");
+    assert!(rec["ms"].get("equivalence").is_none(), "{rec}");
+    assert!(rec.get("equivalence").is_none(), "{rec}");
+}
+
+/// A11 (tests m7): each exec fault's class, not only the trap's.
+#[test]
+fn each_exec_fault_has_its_class() {
+    use arc_build::HostFault;
+    use arc_host::ExecError;
+
+    use crate::check::FaultClass;
+    use crate::run::fault_class;
+    let class = |e: ExecError| fault_class(&HostFault::Exec(e));
+    assert_eq!(class(ExecError::OutOfFuel), FaultClass::Fuel);
+    assert_eq!(class(ExecError::Timeout), FaultClass::Time);
+    assert_eq!(
+        class(ExecError::ResourceLimit("memory")),
+        FaultClass::ResourceLimit
+    );
+    assert_eq!(class(ExecError::Trap(String::new())), FaultClass::Trap);
+    assert_eq!(
+        class(ExecError::Instantiate(String::new())),
+        FaultClass::Instantiate
+    );
+    assert_eq!(class(ExecError::Guest(String::new())), FaultClass::Exec);
+}
+
+/// A key text `key <k>` scores `(10 + 37k mod 66) / 100` against any other text (in 0.10 to
+/// 0.75, never monotonic in `k`); any other text is the first axis.
+#[derive(Debug)]
+struct Graded;
+
+/// The score [`Graded`] gives key `k`.
+fn graded(k: usize) -> f64 {
+    let hundredths = 10 + (k * 37) % 66;
+    f64::from(u32::try_from(hundredths).unwrap()) / 100.0
+}
+
+impl Embedder for Graded {
+    fn dim(&self) -> usize {
+        3
+    }
+
+    fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
+        (texts.iter())
+            .map(|t| {
+                let v = match t.strip_prefix("key ") {
+                    Some(k) => {
+                        #[allow(clippy::cast_possible_truncation, reason = "test scores")]
+                        let s = graded(k.parse().unwrap()) as f32;
+                        vec![s, (1.0 - s * s).sqrt(), 0.0]
+                    }
+                    None => vec![1.0, 0.0, 0.0],
+                };
+                Embedding::from_unit(v)
+            })
+            .collect()
+    }
+}
+
+/// A9 (Codex M8, spec m2): a 33-entry cache (66 keys) served once: the JSONL line holds all
+/// 66 scores, in registration order, at 4 places, through the whole serve and the writer.
+#[tokio::test]
+async fn a_33_entry_serve_logs_all_66_scores_in_registration_order() {
+    let fake = Arc::new(FakeTransport::new());
+    let client = free_client(&fake);
+    let built = provenance(&client, Some(S_MODEL));
+    let keys = |record: Arc<EntryRecord>, _seed: String| {
+        let mut entries = DescriptionRegistry::new(Arc::new(Graded), 0.5).unwrap();
+        for j in 0..33 {
+            let entry = Arc::new((*record).clone());
+            entries
+                .register(format!("key {}", 2 * j), Arc::clone(&entry))
+                .unwrap();
+            entries
+                .register(format!("key {}", 2 * j + 1), entry)
+                .unwrap();
+        }
+        entries
+    };
+    let s = build_session_keyed(apples(), env(&client, roomy()), &built, true, keys).unwrap();
+    fake.push_raw(s_reply("The answer is Paris.", "end_turn"));
+    s.serve(UNRELATED).await.unwrap();
+    let rec = record_of(&s, "fallback", Some("below-threshold"));
+    let want: Vec<Value> = (0..66).map(|k| json!(graded(k))).collect();
+    assert_eq!(rec["scores"], Value::Array(want), "{rec}");
+    assert!(rec.get("truncated").is_none(), "{rec}");
+}
+
+/// A4 (Codex B2): a relative store is bound to its absolute path at open, beside the log, so
+/// the store checked against the log is the one loaded and served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relative_store_is_bound_absolute_at_open() {
+    let fake = Arc::new(FakeTransport::new());
+    let client = free_client(&fake);
+    let e = opened::opened_env(&client, roomy());
+    let built = Provenance::new(Some(S_MODEL), &client, &client, &identity(), false).unwrap();
+    let signed = opened::signed(apples(), &e, &built);
+    // A copy of the store in a private directory under the working directory, named
+    // relative to it (a store path with `..` is refused outright).
+    let mut builder = tempfile::Builder::new();
+    builder.permissions(std::fs::Permissions::from_mode(0o700));
+    let here = builder
+        .prefix("target-08f2-store-")
+        .tempdir_in(".")
+        .unwrap();
+    let rel = PathBuf::from(here.path().file_name().unwrap());
+    for file in std::fs::read_dir(signed.store.dir()).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), rel.join(file.file_name())).unwrap();
+    }
+    let store = CacheStore::new(&rel, signed.store.key().clone());
+    let mut e = e;
+    let tmp = logging(&mut e);
+    let s = ServeSession::open(store, e, |_| None).await.unwrap();
+    assert!(s.store_dir.is_absolute(), "{:?}", s.store_dir);
+    assert_eq!(s.store_dir, std::env::current_dir().unwrap().join(&rel));
+    drop(tmp);
 }

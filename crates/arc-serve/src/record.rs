@@ -4,10 +4,10 @@
 //! text goes only in the raw part, written only with the setting (F2); the writer
 //! ([`crate::ServeLog::append`]) scans, cuts and stores it.
 
-use arc_build::StoreKey;
+use arc_build::{Kind, StoreKey};
 use serde_json::{Map, Value, json};
 
-use crate::flow::{Served, Trace};
+use crate::flow::{Served, Trace, size_problem};
 use crate::log::{LogRecord, MAX_MEMBERS, SCORES_FIELD};
 use crate::{Coverage, Outcome, ServeError};
 
@@ -24,7 +24,9 @@ fn round4(x: f32) -> Value {
     }
 }
 
-/// `x` as its shortest decimal (`0.8`, not `0.800000011920929`).
+/// `x` as its shortest decimal that reads back as the same `f32` (`0.8`, not
+/// `0.800000011920929`): the calibration and IS1's decision numbers (best, runner-up,
+/// margin), so the record never shows a refused score meeting the logged threshold (08f2 r3).
 fn short(x: f32) -> Value {
     x.to_string()
         .parse::<f64>()
@@ -60,15 +62,18 @@ pub(crate) fn scores_fields(scores: &[f32]) -> Vec<(&'static str, Value)> {
 /// [`crate::OpenError::code`]), the question's byte length, and its keyed digest when `key`
 /// (the store key) was read and the question is within the question checks (non-blank, at
 /// most `max_query_bytes`): an oversized string is never hashed (Codex spec review M3).
+///
+/// `reason` is a fixed code (`&'static str`), never formatted error text: the record's
+/// non-raw part holds no free text (08f2 r3).
 pub fn error_record(
-    reason: &str,
+    reason: &'static str,
     question: &str,
     key: Option<&StoreKey>,
     max_query_bytes: usize,
 ) -> LogRecord {
     let mut record = LogRecord::new("error", Some(reason));
     record.insert("question_bytes", json!(question.len()));
-    let askable = question.len() <= max_query_bytes && !question.trim().is_empty();
+    let askable = size_problem(question, max_query_bytes).is_none();
     if let Some(key) = key.filter(|_| askable) {
         record.insert(
             "question_digest",
@@ -76,6 +81,46 @@ pub fn error_record(
         );
     }
     record
+}
+
+/// The kind of a value T extracted, as F1 logs it per value (08f2 r3: the value's kind, not
+/// its slot's; the slot's kind is in the entry): `integer` for a number with no fractional
+/// part within ±2^53, else `number`; `text`; `boolean`; a list, table or record by its
+/// leaves: their one kind, `number` for integers beside other numbers, else `mixed`. `None`
+/// (the field is absent) for `null`, an empty container or one with a `null` leaf. Money and
+/// percent leaves are plain numbers in JSON: `number` or `integer`.
+pub(crate) fn observed_kind(value: &Value) -> Option<Kind> {
+    match value {
+        Value::Null => None,
+        Value::Bool(_) => Some(Kind::Boolean),
+        Value::String(_) => Some(Kind::Text),
+        Value::Number(n) => {
+            let whole = n
+                .as_f64()
+                .is_some_and(|f| f.fract() == 0.0 && f.abs() <= MAX_SAFE_INTEGER);
+            Some(if whole { Kind::Integer } else { Kind::Number })
+        }
+        Value::Array(items) => leaves_kind(items.iter()),
+        Value::Object(fields) => leaves_kind(fields.values()),
+    }
+}
+
+/// 2^53: the largest integer an `integer` value may be (D67 a).
+const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_992.0;
+
+/// The one kind of `leaves` ([`observed_kind`]).
+fn leaves_kind<'a>(leaves: impl Iterator<Item = &'a Value>) -> Option<Kind> {
+    let mut kind = None;
+    for leaf in leaves {
+        let k = observed_kind(leaf)?;
+        kind = Some(match (kind, k) {
+            (None, k) => k,
+            (Some(a), b) if a == b => a,
+            (Some(Kind::Integer | Kind::Number), Kind::Integer | Kind::Number) => Kind::Number,
+            _ => Kind::Mixed,
+        });
+    }
+    kind
 }
 
 /// What the session contributes to a record.
@@ -140,7 +185,8 @@ pub(crate) fn serve_record(
         for (name, value) in scores_fields(&trace.scores) {
             r.insert(name, value);
         }
-        let score = |s: crate::Score| json!({"entry": s.entry, "score": round4(s.score)});
+        // Only the per-key scores are rounded; the decision numbers keep full precision.
+        let score = |s: crate::Score| json!({"entry": s.entry, "score": short(s.score)});
         if let Some(best) = m.best {
             r.insert("best", score(best));
         }
@@ -148,7 +194,7 @@ pub(crate) fn serve_record(
             r.insert("runner_up", score(runner_up));
         }
         if let Some(margin) = m.margin {
-            r.insert("margin", round4(margin));
+            r.insert("margin", short(margin));
         }
     }
     if let (Some(root), Some(template)) = (&trace.root, &trace.template) {
@@ -158,7 +204,8 @@ pub(crate) fn serve_record(
     if !trace.value_checks.is_empty() {
         let values = (trace.value_checks.iter().enumerate()).map(|(k, c)| {
             let mut v = Map::new();
-            if let Some(kind) = trace.kinds.get(k) {
+            let value = (trace.values.as_ref()).and_then(|values| values.get(k));
+            if let Some(kind) = value.and_then(observed_kind) {
                 v.insert(
                     "kind".into(),
                     serde_json::to_value(kind).unwrap_or(Value::Null),
@@ -180,7 +227,7 @@ pub(crate) fn serve_record(
         r.insert("fast_accept", json!(fast));
     }
     if let Some(verdict) = trace.equivalence {
-        r.insert("equivalence", json!(verdict));
+        r.insert("equivalence", json!(verdict.code()));
     }
     if let Some(coverage) = trace.coverage {
         let label = match coverage {
@@ -190,7 +237,7 @@ pub(crate) fn serve_record(
         r.insert("coverage", json!(label));
     }
     if let Some(check) = trace.answer_check {
-        r.insert("answer_check", json!(check));
+        r.insert("answer_check", json!(check.code()));
     }
     if let Some(fault) = trace.fallback.as_ref().and_then(|f| f.fault) {
         r.insert("fault", json!(fault.code()));

@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use arc_build::{DispatchError, EntryRecord, Kind};
+use arc_build::{DispatchError, EntryRecord};
 use arc_llm::{MicroUsd, Role};
 use serde_json::Value;
 
@@ -121,8 +121,6 @@ pub struct Trace {
     pub root: Option<String>,
     /// See [`Trace::root`].
     pub template: Option<String>,
-    /// The matched entry's parameter kinds, in slot order.
-    pub kinds: Vec<Kind>,
     /// T's extracted values in slot order (raw text).
     pub values: Option<Value>,
     /// Per value, D3 and D4.
@@ -131,12 +129,12 @@ pub struct Trace {
     pub accounting: Option<Accounting>,
     /// Whether D5's fast accept applied.
     pub fast_accept: Option<bool>,
-    /// T's equivalence verdict: `same`, `different` or `uncertain`.
-    pub equivalence: Option<&'static str>,
+    /// T's equivalence verdict.
+    pub equivalence: Option<EquivalenceVerdict>,
     /// D6's label.
     pub coverage: Option<Coverage>,
-    /// E3's answer check: `ok`, `answer-missing` or `answer-kind`.
-    pub answer_check: Option<&'static str>,
+    /// E3's answer check.
+    pub answer_check: Option<AnswerCheck>,
     /// Why the cache did not serve (also when S then failed).
     pub fallback: Option<Fallback>,
     /// The per-role cost, once the serve's budget was set up.
@@ -148,6 +146,68 @@ pub struct Trace {
     /// Milliseconds per step (`is1`, `is2`, `checks`, `is3`, `equivalence`, `source`,
     /// `total`).
     pub ms: Vec<(&'static str, u64)>,
+}
+
+/// T's equivalence verdict in the serve record (F1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EquivalenceVerdict {
+    /// Same question (a hit, unless a later step refused).
+    Same,
+    /// A different question (`not-equivalent`).
+    Different,
+    /// T could not tell (`equivalence-uncertain`).
+    Uncertain,
+}
+
+impl EquivalenceVerdict {
+    /// The verdict's code in the serve record.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Same => "same",
+            Self::Different => "different",
+            Self::Uncertain => "uncertain",
+        }
+    }
+}
+
+/// E3's answer check in the serve record (F1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AnswerCheck {
+    /// The answer output is there and within the answer contract.
+    Ok,
+    /// No answer output (`answer-missing`).
+    AnswerMissing,
+    /// The answer is outside its contract (`answer-kind`).
+    AnswerKind,
+}
+
+impl AnswerCheck {
+    /// The check's code in the serve record.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::AnswerMissing => "answer-missing",
+            Self::AnswerKind => "answer-kind",
+        }
+    }
+}
+
+/// E2's size checks on a question (the one rule for [`ServeSession::serve`] and
+/// [`crate::error_record`]'s digest): at most `cap` bytes, checked first on the raw input,
+/// then non-blank. The problem, or `None` when the question may be asked (and hashed).
+pub(crate) fn size_problem(question: &str, cap: usize) -> Option<String> {
+    if question.len() > cap {
+        Some(format!(
+            "the question is {} bytes, over {cap}",
+            question.len()
+        ))
+    } else if question.trim().is_empty() {
+        Some("the question is empty".to_owned())
+    } else {
+        None
+    }
 }
 
 /// What the serve log did with one serve's record (F4): never part of the serve's result.
@@ -246,7 +306,9 @@ impl ServeSession {
         trace.s_model = settled.model;
         let source = settled.result?;
         trace.s_answer.clone_from(&source.answer);
-        let cost = target.saturating_add(source.cost);
+        // The total is the per-role report's sum, so `Served.cost` and the record agree
+        // (both per D67 d: a reply that prices to zero at S's worst case; 08f2 r3).
+        let cost = target.saturating_add(settled.cost);
         let outcome = Outcome::Source(Box::new(SourceFallback { fallback, source }));
         Ok(Served {
             outcome,
@@ -299,17 +361,12 @@ impl ServeSession {
     /// comes first, on the raw input, so an oversized question is refused for its size alone
     /// and nothing over the cap is trimmed or scanned.
     fn check_question(&self, question: &str) -> Result<(), ServeError> {
-        let cap = self.config.max_query_bytes;
-        let problem = if question.len() > cap {
-            format!("the question is {} bytes, over {cap}", question.len())
-        } else if question.trim().is_empty() {
-            "the question is empty".to_owned()
-        } else {
-            return Ok(());
-        };
-        Err(ServeError::Input {
-            problems: vec![problem],
-        })
+        match size_problem(question, self.config.max_query_bytes) {
+            None => Ok(()),
+            Some(problem) => Err(ServeError::Input {
+                problems: vec![problem],
+            }),
+        }
     }
 
     /// IS1 to the acceptance step: a hit, or the first reason to send the question to S;
@@ -354,7 +411,6 @@ impl ServeSession {
         };
         trace.root = Some(entry.root.clone());
         trace.template = Some(entry.template.clone());
-        trace.kinds = entry.contracts.parameters.iter().map(|c| c.kind).collect();
         let t = Instant::now();
         let extracted = extract(budget, &entry, question).await;
         trace.ms.push(("is2", ms(t)));
@@ -391,13 +447,14 @@ impl ServeSession {
             Ok(dispatched) => dispatched,
             Err(fallback) => {
                 trace.answer_check = match fallback.reason {
-                    Reason::AnswerMissing | Reason::AnswerKind => Some(fallback.reason.code()),
+                    Reason::AnswerMissing => Some(AnswerCheck::AnswerMissing),
+                    Reason::AnswerKind => Some(AnswerCheck::AnswerKind),
                     _ => None,
                 };
                 return Ok(Err(fallback));
             }
         };
-        trace.answer_check = Some("ok");
+        trace.answer_check = Some(AnswerCheck::Ok);
         let fast_accept = answered.checked().fast_accept();
         trace.fast_accept = Some(fast_accept);
         let t = Instant::now();
@@ -407,13 +464,13 @@ impl ServeSession {
         }
         let served = match served? {
             Ok(served) => {
-                trace.equivalence = (!fast_accept).then_some("same");
+                trace.equivalence = (!fast_accept).then_some(EquivalenceVerdict::Same);
                 served
             }
             Err(fallback) => {
                 trace.equivalence = match fallback.reason {
-                    Reason::NotEquivalent => Some("different"),
-                    Reason::EquivalenceUncertain => Some("uncertain"),
+                    Reason::NotEquivalent => Some(EquivalenceVerdict::Different),
+                    Reason::EquivalenceUncertain => Some(EquivalenceVerdict::Uncertain),
                     _ => None,
                 };
                 return Ok(Err(fallback));

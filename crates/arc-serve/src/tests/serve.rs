@@ -290,9 +290,28 @@ fn session_built_by(
 /// `env` has none).
 fn build_session(
     f: Fixture,
+    env: ServeEnv,
+    built_with: &Provenance,
+    log: bool,
+) -> Result<TestSession, OpenError> {
+    let keys = |record: Arc<EntryRecord>, seed: String| {
+        let mut entries = DescriptionRegistry::new(Arc::new(TopicEmbedder), 0.5).unwrap();
+        let template = record.template.clone();
+        entries.register(&template, Arc::clone(&record)).unwrap();
+        entries.register(&seed, record).unwrap();
+        entries
+    };
+    build_session_keyed(f, env, built_with, log, keys)
+}
+
+/// [`build_session`] with the entry points `keys` makes from the fixture's record and its
+/// seed query.
+fn build_session_keyed(
+    f: Fixture,
     mut env: ServeEnv,
     built_with: &Provenance,
     log: bool,
+    keys: impl FnOnce(Arc<EntryRecord>, String) -> DescriptionRegistry<Arc<EntryRecord>>,
 ) -> Result<TestSession, OpenError> {
     let tmp = if log { logging(&mut env) } else { None };
     let log = env.log.as_ref().map(|l| l.log.clone());
@@ -316,11 +335,7 @@ fn build_session(
     record.root = f.root.to_owned();
     record.digest = module.digest();
     let seed = seed_query(&record);
-    let record = Arc::new(record);
-    let mut entries = DescriptionRegistry::new(Arc::new(TopicEmbedder), 0.5).unwrap();
-    let template = record.template.clone();
-    entries.register(&template, Arc::clone(&record)).unwrap();
-    entries.register(&seed, record).unwrap();
+    let entries = keys(Arc::new(record), seed);
     let parts = (library, Arc::new(entries), built_with);
     let s = ServeSession::assemble(env, meter, exec, parts, Path::new("/"))?;
     Ok(TestSession { s, keep: tmp, log })
@@ -869,6 +884,8 @@ async fn s_truncated_refused_empty_or_oversized_is_an_error() {
         );
         assert_eq!(rec["fallback_reason"], json!("below-threshold"), "{want:?}");
         assert_eq!(rec["s_model"], json!(S_MODEL), "{want:?}: {rec}");
+        assert_eq!(rec["source_problem"], json!(want.code()), "{want:?}: {rec}");
+        assert_eq!(rec["call"], json!("source"), "{want:?}: {rec}");
     }
 }
 
@@ -882,6 +899,12 @@ async fn s_stop_reason_stays_escaped_in_the_error() {
     assert!(!text.contains('\u{1b}') && !text.contains('\n'), "{text:?}");
     assert!(text.contains(r"pause\u{1b}[31m\nturn"), "{text}");
     assert_eq!(roles(&fake), (0, 1));
+    // The record names the problem by its code; the stop reason's text never reaches it.
+    let rec = record_of(&s, "error", Some("source"));
+    assert_eq!(rec["source_problem"], json!("not-end-turn"), "{rec}");
+    assert_eq!(rec["call"], json!("source"), "{rec}");
+    assert_eq!(rec["fallback_reason"], json!("below-threshold"), "{rec}");
+    assert!(!rec.to_string().contains("pause"), "{rec}");
 }
 
 // ---- (12): E1, refusals at open ----
@@ -1045,8 +1068,20 @@ async fn source_cost_is_never_zero_for_an_unpriced_model_or_zero_usage() {
     // A reply whose usage prices to zero: S's worst case, never zero.
     fake.push_raw(priced_reply(S_MODEL, "The answer is Paris.", 0, 0));
     let served = s.serve(UNRELATED).await.unwrap();
-    assert_eq!(source(&served).source.cost, worst(&client, UNRELATED));
-    assert_eq!(served.cost, worst(&client, UNRELATED));
+    let w = worst(&client, UNRELATED);
+    assert_eq!(source(&served).source.cost, w);
+    assert_eq!(served.cost, w);
+    // 08f2 r3 (A6): the per-role report and the record say the same (D67 d), and the total
+    // is the sum of the roles.
+    assert_eq!(served.role_cost.source, Some(w));
+    assert_eq!(served.cost, served.role_cost.target.saturating_add(w));
+    assert_record(
+        &s,
+        "fallback",
+        Some("below-threshold"),
+        Some(MicroUsd::ZERO),
+        Some(w),
+    );
     assert_eq!(roles(&fake), (0, 2));
     // On a paid client the guard flags the unknown model: an error, nothing served.
     let dir = tempfile::tempdir().unwrap();

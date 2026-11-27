@@ -4,6 +4,8 @@
 //! is refused at open, is this project's policy. Opening sends nothing.
 
 use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use arc_build::{
@@ -134,6 +136,9 @@ pub struct ServeSession {
     pub(crate) key: Option<StoreKey>,
     /// The embedder's profile (F1).
     pub(crate) profile: String,
+    /// The store directory the cache was loaded from (absolute when the session logs).
+    #[cfg(test)]
+    pub(crate) store_dir: PathBuf,
 }
 
 impl ServeSession {
@@ -151,21 +156,25 @@ impl ServeSession {
     /// # Errors
     /// Every [`OpenError`].
     pub async fn open(
-        store: CacheStore,
+        mut store: CacheStore,
         mut env: ServeEnv,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, OpenError> {
         if let Some(setting) = env.log.as_mut() {
-            // Bound to its absolute path first, so the directory checked is the one written
-            // even if the working directory changes later (Codex r1b).
-            let dir = setting.log.dir();
-            let absolute = std::path::absolute(dir).map_err(|source| {
-                OpenError::LogStore(StorePathError::Unresolved {
-                    path: dir.to_owned(),
-                    source,
+            // The log and the store are bound to their absolute paths first, against the same
+            // working directory, so the directories checked are the ones written and loaded
+            // even if the working directory changes later (Codex r1b; 08f2 r3, A4).
+            let absolute = |dir: &Path| {
+                std::path::absolute(dir).map_err(|source| {
+                    OpenError::LogStore(StorePathError::Unresolved {
+                        path: dir.to_owned(),
+                        source,
+                    })
                 })
-            })?;
-            setting.log = setting.log.clone().at(absolute);
+            };
+            setting.log = setting.log.clone().at(absolute(setting.log.dir())?);
+            let dir = absolute(store.dir())?;
+            store = store.at(dir);
             check_store_path(store.dir(), setting.log.dir()).map_err(OpenError::LogStore)?;
         }
         preflight(&env, &lookup)?;
@@ -240,6 +249,8 @@ impl ServeSession {
         Ok(Self {
             log,
             key: None,
+            #[cfg(test)]
+            store_dir: dir.to_owned(),
             profile: env.embedder_identity.profile().to_owned(),
             client: env.client,
             config: env.config,

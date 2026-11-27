@@ -686,6 +686,15 @@ impl CacheStore {
         &self.dir
     }
 
+    /// The same store (key and manifest cap) at `dir`: the serve session binds a relative
+    /// store directory to its absolute path once, so the directory it checks is the one it
+    /// loads (M5/08f2 r3).
+    #[must_use]
+    pub fn at(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.dir = dir.into();
+        self
+    }
+
     /// The store key the manifest is signed with (opaque: its bytes never leave
     /// [`StoreKey`]; the serve log keys its question digest with it, D67 e).
     pub fn key(&self) -> &StoreKey {

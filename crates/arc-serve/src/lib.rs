@@ -50,7 +50,10 @@ pub use check::{
     MAX_FAULT_DETAIL, ServedAnswer, ValueCheck, check,
 };
 pub use error::{BoxError, Call, MAX_STOP_REASON, ServeError, SourceProblem, WITHHELD_STOP_REASON};
-pub use flow::{Hit, Logged, Matching, Outcome, RoleCost, Served, Serving, SourceFallback, Trace};
+pub use flow::{
+    AnswerCheck, EquivalenceVerdict, Hit, Logged, Matching, Outcome, RoleCost, Served, Serving,
+    SourceFallback, Trace,
+};
 pub use log::{
     LogError, LogProblem, LogRecord, SecretDropped, ServeLog, StorePathError, Written,
     check_store_path,
