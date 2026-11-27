@@ -1,6 +1,6 @@
 # Proposal: Give B a coding-agent harness for Phase 5 and root repair
 
-**Status:** proposed
+**Status:** parked 2026-11-27 until after the M5 live run, to be decided with the agentic-roles proposal
 **Date:** 2026-11-27 **From:** discussion session "reasoning cache creation as a coding agent"
 **Area:** `arc-build` (Phase 5 loop, root validation, `build_cache` retries), `arc-host`
 (diagnostics, a cheap check step), `arc-llm` only through the agentic-roles proposal

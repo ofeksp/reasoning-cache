@@ -1,6 +1,6 @@
 # Proposal: Freeze hardening until the MVP passes on real output; drop any guardrail that blocks
 
-**Status:** proposed
+**Status:** accepted 2026-11-27 (user confirmed "As written" to the manager); see `docs/handoffs/manager.md` Decided by the user
 **Date:** 2026-11-27 **From:** discussion session "understanding the project (owner view)"
 **Area:** priorities for the rest of M5 and the `docs/PLAN.md` Follow-ups table; any crate whose
 guardrail turns out to block the 10c live run **Starts from:** discussion
