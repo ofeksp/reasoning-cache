@@ -148,3 +148,8 @@ and any cheap deterministic CPU model allowed).
   baseline**: a rule-based quantity parser, slot assignment by type and range, and abstention to
   S. A trained CPU slot scorer comes only if that baseline's coverage is too low.
 - **Hooks already in M5** (user, 2026-11-24): see `docs/PLAN.md`, M5 spec decisions.
+
+## I5. Dedicated extraction model for T's IS2 extraction (2026-11-27)
+Parked (proposal `docs/proposals/2026-11-27-extraction-model-for-t.md`, #257, from a discussion session). Nothing to build now.
+- **Trigger:** Cloudflare releases Clairic's open weights (with a license, size and context limit). Then one offline evaluation slice against the M5/12 sweep queries (`demo/seeds/`), compared with T's extraction after M5/13.
+- **Reserved for the user:** adding a second model provider or a local extraction model at all, and any weights download (as for D33).
