@@ -1,0 +1,16 @@
+outcome fallback reason=below-threshold
+scores best=0.5115612 (entry 0) runner-up=none margin=n/a
+answer 90 km/h
+text To find the average speed, divide the total distance by the total time.
+text 
+text Step 1: Write the formula.
+text Average speed = total distance ÷ total time
+text 
+text Step 2: Substitute the values.
+text Average speed = 180 km ÷ 2 h
+text 
+text Step 3: Calculate.
+text 180 ÷ 2 = 90, so the average speed is 90 km/h.
+text 
+text The answer is 90 km/h.
+cost total=$0.003040 target=$0.000000 source=$0.003040

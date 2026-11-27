@@ -1,0 +1,21 @@
+{
+ "format": "arc-showcase-run",
+ "version": 1,
+ "mode": "live",
+ "head": "a7054e5d4806bd2affd4c2bc23ab1c90e5b81d5c",
+ "dirty": true,
+ "replay": null,
+ "steps": [
+  "01-solve",
+  "02-build",
+  "03-show",
+  "04-calibrate",
+  "05-serve-01",
+  "06-serve-02",
+  "07-serve-03",
+  "08-serve-04",
+  "09-serve-05",
+  "10-serve-06",
+  "11-serve-07"
+ ]
+}

@@ -1,0 +1,18 @@
+The stand makes **$437.50** in profit over the 5 days.
+
+**Step 1: Daily revenue from lemonade**
+45 cups × $1.50 = $67.50
+
+**Step 2: Daily revenue from cookies**
+20 cookies × $2.50 = $50.00
+
+**Step 3: Total daily revenue**
+$67.50 + $50.00 = $117.50
+
+**Step 4: Daily profit**
+Subtract the $30 supply cost: $117.50 − $30.00 = $87.50
+
+**Step 5: Profit over 5 days**
+$87.50 × 5 = $437.50
+
+The answer is 437.5.

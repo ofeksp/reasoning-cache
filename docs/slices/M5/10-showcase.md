@@ -38,7 +38,7 @@ IS1–IS4 (10b's trace). The paper describes no inspection tool or demo; all of 
 | 10a | `arc show --store DIR` | ~300 | `crates/arc-cli/src/{show,args,lib}.rs`, `crates/arc-cli/tests/*show*`, a call-site listing in `crates/arc-build/src/narration.rs`, a read path in `crates/arc-build/src/store.rs` (manager's OK needed, see A2), D69 (a) in `docs/ARCHITECTURE.md` | now |
 | 10b1 | seed and variants, `scripts/showcase`, run record, report generator | ~250 (shell + Python) | `demo/showcase/*`, `scripts/showcase`, `scripts/lib/showcase_report.py`, `scripts/tests/showcase.test.sh` | now (no Rust file; independent of 08g) |
 | 10b2 | `arc serve --trace LEVEL`, `arc build --print-tests` and `--judge-committee`, `arc calibrate`, `arc solve`, B7 if Q1 = (a) | ~480 (split into two assignments, "10b2 detail") | `crates/arc-cli/src/{serve,build,args,lib,calibrate,solve,trace}.rs`, `crates/arc-cli/tests/*`, serve spans in `crates/arc-serve/src/flow.rs`, a read-only key-scoring entry for an inspected store in `crates/arc-serve/src/select.rs` (B6), the recording setting in `crates/arc-serve/src/session.rs` (B7), `scripts/showcase` and its test for B3' (after #236; manager 2026-11-27) (with `tracing` added to `crates/arc-serve/Cargo.toml` from `[workspace.dependencies]`, D66's features), test cases on `BuildOutcome` in `crates/arc-build`, D69 (b) | after 08g #227 |
-| 10c | the recorded live run; `e2e_mvp` on its fixtures; the worst-case test | ~150 + fixtures | `crates/arc-cli/tests/e2e_mvp.rs`, `crates/arc-cli/tests/fixtures/mvp/*`, D69 (c) | after 10b1, 10b2, Q1 and the user's go |
+| 10c | the recorded live run; `e2e_mvp` on its fixtures; the worst-case test | ~250 test lines + fixtures (10c detail) | `crates/arc-cli/tests/e2e_mvp.rs`, `crates/arc-cli/tests/fixtures/mvp/*`, D69 (c) | after 10b1, 10b2, Q1 and the user's go |
 
 ## 10a: `arc show`
 
@@ -753,8 +753,106 @@ S's solve and for each serve; the user's approval is for **$12.00**.
 - **Q3 (confirm).** S solves the seed live (B8, PLAN's MVP "S solves it"), adding $0.50 to
   the hard worst case; the lead-written transcript is kept only for the script's tests.
 
+### 10c detail (lead, 2026-11-27)
+**The recording.** The manager ran C1 on `main` at `a7054e5` (2026-11-27, the user's $12.00
+approval): `scripts/showcase --live`, exit 0, $0.34 for the build (4 functions, each accepted on
+its first try, root validation on attempt 1); all 7 serves gave the expected outcome, reason and
+path. `run.json` says `dirty: true` (the cause is not recorded; the replay below reproduces
+every recorded output from a clean `a7054e5`, so the recording matches the code at that head).
+The summary flagged one mismatch: variant 07, S answered `90 km/h` against `90`. Under B3's
+rule (decimal compare when both sides parse, else byte for byte) that is a mismatch; 10c keeps
+the rule and proposes a Follow-up (a unit-suffix rule belongs to whoever next edits
+`scripts/lib/showcase_report.py`, today M5/12 #251). The MVP pass asks only that 07 falls back
+(PLAN), which it does.
+
+**Already checked by the lead** (free, at `a7054e5`, a debug `arc` without `gemma`):
+`scripts/showcase --arc target/debug/arc` with the default `--replay` on the committed fixtures
+exits 0; the solve and all 7 serve stdouts equal the recording byte for byte; `arc show`'s stdout
+equals it except the exempt lines (C2); `arc calibrate --replay <mvp>/calibrate` on the replayed
+store writes a file byte-equal to the committed `calibration.json`. No fixture is missing, so
+scope item "make replay work" needs no script change; 10c adds the test that keeps it working.
+
+**C2a Fixtures (committed by the lead in the spec commit).** `crates/arc-cli/tests/fixtures/mvp/`:
+`solve/`, `build/`, `calibrate/`, `serve-01/` … `serve-07/` exactly as the live run recorded them
+(LLM fixtures and `embeddings/`), `calibration.json`, and `run/`: the run record's `run.json`,
+`transcript.txt` and each step's `steps/NN-<name>/stdout` and `status`. Not committed: `argv`,
+`stderr` and `ms` (local paths and timings; the replay produces its own) and the store (signed
+with the manager's key; the test rebuilds it). The one absolute path in the committed stdouts
+(the live `RUN_DIR`, in three lines: build `store:`, show `cache store:`, calibrate
+`calibration:`) is rewritten to `<run>`; nothing else is edited. Before committing, every file
+was scanned for key-shaped text (`sk-ant`, `sk-…`, `hf_…`, `AKIA…`, `ghp_`, `Authorization`,
+`x-api-key`, `Bearer`, `api_key`, `ANTHROPIC_API_KEY`, `secret`, `password`, `token=`, private
+key headers): no match; gitleaks scanned the commit. `.pre-commit-config.yaml` excludes
+`crates/arc-cli/tests/fixtures/mvp/` from `trailing-whitespace`, since `arc show` and `arc serve`
+print lines that end in spaces and C2 compares them byte for byte.
+
+**C2b `e2e_mvp`** (`crates/arc-cli/tests/e2e_mvp.rs`, so it runs in `gate full`'s replayed e2e):
+- [ ] Runs `scripts/showcase` itself in replay mode with **no `--replay` flag** (the default
+  directory is these fixtures), `--arc` the test's own `arc` binary and `--out` a new directory
+  in a private (0700) temp dir; the environment has no `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`,
+  `ARC_LIVE`, `ARC_SHOWCASE_LIVE`, `ARC_RECORD`, `ARC_FIXTURES_DIR`, `ARC_BUDGET_USD` or
+  `ARC_SHOWCASE_BUILD_CAP`, and `HOME` is a private temp dir. The script exits 0 and its
+  `run.json` lists the 11 steps in order. Nothing is sent: the replay client has no key.
+- [ ] **Recording equality** (from that run's record against `fixtures/mvp/run/`): the build
+  exits 0 and its `function:` lines equal the recorded ones (there are 4; the test also asserts
+  **≥ 3**, the criterion); `arc show`'s stdout equals the recorded one line for line except the
+  `cache store:` line and the `component digest (recorded, not read):` lines (C2); each serve's
+  first line and `answer` line equal the recorded step's; `arc calibrate --store <run>/store
+  --dev <run>/inputs/dev.tsv --out <new file> --replay fixtures/mvp/calibrate` exits 0 and writes
+  a file byte-equal to `fixtures/mvp/calibration.json` (the script's replay mode only copies it).
+- [ ] **The MVP pass, not the recording** (Codex B11): a table that is the test's own constant,
+  not read from `variants.tsv` or the record, so a re-recording that breaks the pass fails even
+  if its record is committed with it: 01 `outcome hit`, answer 437.5; 02 hit, 680; 03 hit,
+  437.5; 04 hit, 181.5 (answers compared as decimals); 05 `outcome fallback
+  reason=unexplained-number`; 06 `outcome fallback reason=not-equivalent`; 07 `outcome fallback
+  reason=below-threshold`, where 05 may instead be `reason=value-not-in-question` (B2's table
+  allows both; PLAN asks only that near misses fall back, but the reason shows which gate
+  refused). The path from the test's own replay stderr (stderr is not committed) of each serve's
+  `--trace info`: an
+  `equivalence` span for 03, 04 and 06, none for 01, 02, 05 and 07 (B3''s token, the same rule
+  as `showcase_report.py`'s `path_of`). Fallback answers are not part of the pass (S's text).
+- [ ] The test fails when a serve fixture is removed or a recorded answer is changed (the tests
+  reviewer checks this by mutation; no extra test file needed).
+
+**C3 `mvp_worst_case`** (`crates/arc-cli/tests/mvp_worst_case.rs`, not an `e2e*` binary, so it
+runs in every `gate test`): reads `demo/showcase/caps.env` with the script's key rule (known
+keys only, no shell), prices the four representative requests with `Pricing::max_cost` on the
+committed `config/prices.toml` and the default roles (`RoleConfig::default_for`), prints the
+C3 table with each exact maximum in micro-USD, and fails unless:
+- [ ] each per-call maximum rounds to the table's figure (Opus 6 KiB $0.442, Opus 64 KiB $0.965,
+  S 1 KiB $0.361, T 3 KiB $0.0135; the exact arithmetic values are $0.442112, $0.9647616,
+  $0.3610112, $0.0135168 when the counted prompt is exactly the stated bytes, plus 4,096 for a
+  structured call); the requests are built so their counted size is the stated one;
+- [ ] `BUILD_CAP_USD` ≤ D43's default `max_build_cost` (`arc-build`'s `BuilderConfig`
+  default) and `SERVE_CAP_USD` ≤ E6's default per-serve cap (`arc-cli`'s
+  `DEFAULT_MAX_SERVE_COST_USD` is crate-private, so read it from `arc serve --help`'s printed
+  default or expose nothing new and parse that line); neither value is restated in the test, and `SOLVE_CAP_USD` ≤ `arc
+  solve`'s maximum;
+- [ ] the printed hard bound `SOLVE_CAP_USD + BUILD_CAP_USD + SERVE_COUNT × SERVE_CAP_USD` is
+  $12.00 for the committed `caps.env`;
+- [ ] the uncapped build sum from `PipelineCaps::default()` (C3's formula) is printed and is
+  above the hard bound (the call caps do not bound the money; the cost caps do).
+
+**C1 and C4 status.** C1 is done (the manager's run above). C4 is the manager's: the live run
+wrote `report.html` in its `RUN_DIR` (68 KiB, B4's generator), which the manager publishes; 10c
+adds no report code. `e2e_mvp` checks only that its replay run writes `report.html` (exit 0
+covers it). Q1 is answered (a), so C2's (b)/(c) branch does not apply.
+
+**D69 (c)** (one paragraph appended to the D69 row): the recording's layout and what is
+committed (C2a, paths rewritten, no store, no argv/stderr); `e2e_mvp` drives `scripts/showcase`
+and asserts the MVP pass from its own table (C2b); the summary's answer rule unchanged (the
+`90 km/h` mismatch is a Follow-up); `mvp_worst_case` and the $12.00 bound from `caps.env`.
+
+**Size:** about 250 test lines and no production code (`e2e_mvp.rs` ~170, `mvp_worst_case.rs`
+~80), plus fixtures already committed: fits one implementer assignment well under the budget.
+**Bounds:** the test reads each recorded stdout with a 1 MiB cap; the script run is the
+showcase's own (~35 s on a debug build). **Platform:** macOS and Linux alike (the script needs
+`bash`, `python3` and `perl`, which `gate test` already needs).
+
 ### Out of scope (10c)
 - A second seed or the grown set (M6).
+- Changing the summary's answer rule (Follow-up above), `scripts/showcase` itself (M5/12 #251
+  edits it), or any production code.
 
 ## Alternatives considered
 n/a (not a one-way door). 10a A2's two mechanisms are recorded above; the choice is the
@@ -824,3 +922,11 @@ minors: calibrate's recording covers keys and dev questions only, recording scop
 `round` on `extract`, B8's $0.50 cap is its own rule and its input read, the trace-token test
 for the path comparison, the D66/D69 amendments and a blocking-task span test, B5's scan site,
 cut rule and withheld test, the table's files and size. No second round (Slice cycle step 2).
+
+**10c detail** (PR #252): `reviewer-spec` on the 10c sections at `1637ff0`: 0 blockers, 1 major,
+5 minor (https://github.com/ofeksp/reasoning-cache/pull/252#issuecomment-7223659709); C3
+arithmetic and the fixtures' path rewrite confirmed. Taken: C4's owner stated (major); 05 may
+fall back as `value-not-in-question`, the path read from the replay's own stderr, the caps'
+sources named, the size row updated, C1/Q1 status (minors). Dismissed: the stale C1-C4 wording
+is kept as the record of what was approved (the status note says what happened); `dirty: true`
+is stated, its cause not recorded. No second round (Slice cycle step 2).
