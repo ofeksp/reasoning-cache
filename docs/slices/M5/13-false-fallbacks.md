@@ -54,12 +54,14 @@ the causes the data shows, without any change that can create a wrong hit.
    (`scripts/lib/sweep_report.py` `verdict` via `showcase_report.same_answer`).
 
 ## Split
-- **13a, host-side only (no prompt change, no recorded fixture changes):** causes 1, 2 (the
+- **13a, host-side only (no prompt change; no real recording changes; a scripted fixture A3
+  affects is regenerated with its free generator):** causes 1, 2 (the
   build-time guarantee), 5 (test-average) and 6. Expected: about 10 hits recovered (fuel-trip 5,
   lake-cycle 4-5, test-average 1) and 3 hits reclassified from `unparsed` to `correct`.
-- **13b, prompt changes:** causes 3, 4, 5 (soup-lentils), plus the up-front statements matching
-  13a's checks (so B passes them at the first try). Expected: about 13 more (7 names/pronouns, 4
-  unchecked-condition, 2 soup-lentils). It changes B's Phase 3-5 requests and T's equivalence
+- **13b, prompt changes:** causes 3, 5 (soup-lentils), plus the up-front statements matching
+  13a's checks (so B passes them at the first try; until 13b, a root that formats its answer
+  costs one failing try). Expected: about 9 more (7 names/pronouns, 2 soup-lentils). Cause 4 is
+  held for the manager's decision (B2 below). It changes B's Phase 3-5 requests and T's equivalence
   request, so the real recordings `crates/arc-cli/tests/fixtures/mvp/` (the showcase run that
   `e2e_mvp` replays) and `crates/arc-build/tests/fixtures/q6_spike/` go stale: 13b needs the
   manager's paid re-record before merge (13b Fixtures).
@@ -75,8 +77,8 @@ leaves the root's output form, the answer check and T's prompt unspecified; the 
 
 ## Acceptance criteria: 13a
 - [ ] **A1 (cause 1).** In Phase 5, a root candidate whose run on the seed values produces an
-  answer (its single output) that fails Phase 3's answer contract (kind, shape, bounds: the rule
-  serve applies, `check_value`) is not accepted and is not sent to J; B's next try for that
+  answer (its single output) that fails the rule serve applies to an answer (`check_value`
+  against Phase 3's answer contract: kind, shape, bounds; and the `MAX_ANSWER_BYTES` size cap) is not accepted and is not sent to J; B's next try for that
   function gets feedback naming the contract and the offending value (bounded and escaped like
   other build feedback). The try counts against the function's existing try budget and cost cap
   (no new budget). A candidate whose answer fits is handled exactly as today.
@@ -87,11 +89,10 @@ leaves the root's output form, the answer check and T's prompt unspecified; the 
   the final answer; B is re-asked as for any other plan problem. A plan with one root output is
   unaffected. The cache loader still accepts `answer_output: null` in an existing manifest (no
   format change).
-- [ ] **A4 (cause 5, test-average).** In serve's D4 accounting, the singular and the plural of an
-  unvalued number word (`score`/`scores`, `pair`/`pairs`, `couple`/`couples`,
-  `quarter`/`quarters`, `hundred`/`hundreds`, `thousand`/`thousands`, `million`/`millions`,
-  `billion`/`billions`) partner each other; every other word partners only itself, as today, and
-  valued words (`dozen` = 12, `half`) and their plurals keep today's rule. Such a pair still
+- [ ] **A4 (cause 5, test-average).** In serve's D4 accounting, the unvalued number words `score`
+  and `scores` partner each other; every other word partners only itself, as today (spec
+  review: other plurals such as `hundred`/`hundreds` name different quantities, and the data
+  shows only this pair), and valued words (`dozen` = 12, `half`) keep today's rule. Such a pair still
   differs in text, so it never reaches the fast accept: T's equivalence call still decides.
 - [ ] **A5 (cause 6).** The sweep report compares a hit's answer with S's after removing at most
   one trailing `%` and at most one leading currency symbol (`$`, `€`, `£`, `¥`, also after a
@@ -107,7 +108,16 @@ leaves the root's output form, the answer check and T's prompt unspecified; the 
   and gendered words changed consistently with it, is not a difference, provided every quantity
   still belongs to the same person or role; and that a change in who does what (quantities or
   actions moved between people) is a difference. Nothing else in the prompt's two checks changes.
-- [ ] **B2 (cause 4).** Phase 3's prompt states that a restriction excluding only a bound itself
+  The sweep's seed set gains at least one near-miss variant that differs from its seed only by
+  moving quantities or actions between two named people (spec review: the sweep has no negative
+  case for the guard); a hit on it in the manager's live sweep blocks 13b.
+- [ ] **B2 (cause 4): held, not in 13b unless the manager decides otherwise.** Spec review
+  (major, walked): admitting the bound as an untested value can serve a finite wrong answer at
+  0 (a default branch, a `max`), which Stage 2 never tests, so it loosens the parameter check.
+  Options for the manager: (i) keep today's rule (4 false fallbacks stay); (ii) the prompt text
+  below with that residual recorded as an accepted loosening; (iii) the prompt text plus a serve
+  rule that an untested tuple with a value at a contract bound falls back (a new reason code, so
+  a serve-record change: its own slice). The prompt text for (ii)/(iii): Phase 3's prompt states that a restriction excluding only a bound itself
   ("positive", "more than 0", "non-zero" for a quantity that cannot be negative) is written as
   that inclusive bound (`min 0`) in the contract and kept in `valid_range`, and does not by itself
   set `other_conditions`; every other restriction keeps today's rule.
@@ -132,21 +142,22 @@ leaves the root's output form, the answer check and T's prompt unspecified; the 
 - **A1, A2:** only refuse candidates or entries; a refused root cannot serve. J still judges every
   accepted candidate. The serve's answer check is unchanged, so no answer is served that is not
   served today.
-- **A3:** only refuses plans; an entry with a null answer output already never served. B's
-  single output must then also pass A1, so it cannot be an intermediate that merely fits.
-- **A4:** affects only `unexplained`/`not_in_question` counts for those word pairs; the pair never
-  reaches the fast accept (text differs), so T's equivalence check still decides every such
-  serve, as it does for any reworded question. Residual: "two pairs" against a template's "a
-  pair" still has the numeral `2` unexplained.
+- **A3:** only refuses plans; an entry with a null answer output already never served. The single
+  output is still judged against the golden by J (Phase 5) and root validation's Stage 1, which
+  is what keeps an intermediate value from being cached as the answer; A1 only adds the kind.
+- **A4:** affects only `unexplained`/`not_in_question` counts for `score`/`scores`; the pair never
+  reaches the fast accept (text differs, `check.rs` `same_text`), so T's equivalence check still
+  decides every such serve, as it does for any reworded question. Residual: "a score of" (20)
+  against "scores of" (many) is then left to T alone; such wording is rare in word problems,
+  while "score" as a test score is common.
 - **A5:** report-only; no serve effect. Residual: a served `54` meaning "54 kg" against S's `54%`
   would read `correct`; the served answer's kind is in the entry's contract if a reader checks.
 - **B1:** the guard keeps role changes a difference. None of the 15 near misses differs by a name
   or pronoun. Residual: T is a model; a two-person role swap stated only through pronouns relies
   on T applying the guard. The sweep's near-miss and two-person seeds (painting-rooms) check it.
-- **B2:** the only newly admitted untested value is the bound itself (e.g. 0). A root that divides
-  by it produces a non-finite number or traps; either fails closed (the implementer adds or cites
-  a test that a non-finite root answer is never served). A finite result at the bound is the
-  formula's value for that degenerate question. Residual: S may call such a question ill-posed.
+- **B2 (held):** the only newly admitted untested value is the bound itself (e.g. 0). A root that
+  divides by it produces a non-finite number or traps, which fail closed; but a finite result at
+  the bound (a default branch, a `max`) is untested and can be wrong. Hence the hold.
 - **B3:** D4 still refuses any value T computes instead of copying; a new parameter adds the same
   generic risk as every parameter (a root hard-coding a value instead of loading it), which Stage
   2 with J checks today and M6's build-time variant check will tighten.
@@ -160,6 +171,7 @@ leaves the root's output form, the answer check and T's prompt unspecified; the 
 - A1/A2: B's root answer must pass `check_value` against the answer contract (existing rule,
   newly applied at build time); a failure is feedback (A1) or a root-validation refusal (A2).
 - A3: B's plan reply: the root lists exactly one output; otherwise a plan problem (re-ask).
+- A4 changes no parsing; it is a serve accounting rule on the user's question and the template.
 - B1-B5: prompt text only; reply schemas unchanged.
 
 ## Tests to add first (mutation-confirmed: each fails before the fix)
@@ -172,7 +184,7 @@ leaves the root's output form, the answer check and T's prompt unspecified; the 
   against a template without `score` is still unexplained (A4).
 - 13a scripts: `scripts/tests/sweep-report.test.sh` cases for A5's examples.
 - 13b: request-content tests that T's equivalence request carries B1's rule and its role guard,
-  Phase 3's carries B2 and B3, Phase 4's B4, and the root's Phase 5 request the answer contract
+  Phase 3's carries B3 (and B2 if the manager picks it), Phase 4's B4, and the root's Phase 5 request the answer contract
   and B5's rule (a non-root function's request does not carry the contract). The behaviour is
   checked by the manager's live sweep, not by tests (no live calls in tests).
 
@@ -190,4 +202,9 @@ none
 n/a (not a one-way door). Options weighed per cause are in the PR description.
 
 ## Spec review
-(filled in after review)
+`reviewer-spec` on this file at `7fc0d6f8dd2015083d2583b7ae1e48c4c5927c6f` (PR #256, comment
+7228362004): 0 blockers, 3 majors, 4 minors. Changed: A4 limited to `score`/`scores` (major);
+B2 held for the manager with options (major); B1 gains a role-swap near-miss variant that blocks
+13b on a hit (major); A1/A2 name `MAX_ANSWER_BYTES`; the Split says scripted fixtures A3 affects
+are regenerated; A3's wrong-hit sentence credits J and Stage 1, not A1; the Split notes the
+failing try 13a costs until 13b's prompt statement.
