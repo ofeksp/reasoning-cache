@@ -457,6 +457,16 @@ handoff; D67 (e) is written by 08f1 and completed by 08f2.
   helper; the field tests and the secret gate through a whole serve are 08f2's own. **Split
   point if it overruns:** the settled-cost report (`arc-build` `cost.rs`/`phases.rs` and its
   report in the result) moves to its own PR, decided when 08f2's implementer is briefed.
+  **08f2 brief (lead, 2026-11-27):** the settled-cost report stays in 08f2 and is built last
+  (`cost.rs`/`phases.rs` are free since 09a merged); if the first implementer hands off at the
+  context threshold before it, the lead moves it to its own PR then. *Where a log failure
+  goes:* the log's result is returned beside the serve's result, never inside `Served` or
+  `ServeError` (both keep their `Clone`/`PartialEq` derives; `LogError` has neither): a serve
+  that logs gives the caller the serve's own `Result<Served, ServeError>`, unchanged by the
+  log, together with the log's outcome (written, with its marks, or the `LogError`), so F4's
+  "a log failure changes neither the answer nor the error" holds by construction and 08g can
+  print the failure. Names are the implementer's. 08f2 does not touch
+  `crates/arc-serve/src/render.rs` (09c, PR #225).
 - **Store-path check (F4), owner split (lead, 2026-11-26):** `arc-cli` is being changed by
   other slices (09a `build.rs`, a parallel M5/10a `show.rs`, `args.rs`, `lib.rs`), so 08f1 adds
   the check as a public function in `arc-serve` and **08g** calls it (G5). The function, given a
