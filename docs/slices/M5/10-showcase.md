@@ -403,8 +403,7 @@ because IS1 should select the entry for them; the later gates are what refuse su
   - `SOLVE_STEP=solve|transcript` (Q3). `solve`: `arc solve` is the first step, in both modes
     (replay from `DIR/solve`), and `--transcript FILE` stays a replay-only override (B3).
     `transcript`: no `arc solve` step in either mode; `--transcript FILE` is required, also in
-    live mode, and the printed hard bound drops `SOLVE_CAP_USD`. Default `solve` (the spec's
-    current text).
+    live mode, and the printed hard bound drops `SOLVE_CAP_USD`. Default `solve`.
   - `JUDGE_COMMITTEE=1|2` (Q2). The build gets `--judge-committee N` when N is 2 and no such
     flag when it is 1 (today's CLI default, so the argv is the current one). Default `2`.
   - `SERVE_RECORD=fixtures|off|skip` (Q1 a/b/c), live mode only (replay never records).
@@ -413,7 +412,12 @@ because IS1 should select the entry for them; the later gates are what refuse su
     refuses (exit 1, nothing sent) unless `arc serve --help` lists `--record-fixtures`. `off`
     (b): serves run live with no recording variable or flag. `skip` (c): no live serve runs
     (calibration still does; the summary says the serves were skipped), and the printed hard
-    bound drops `SERVE_COUNT × SERVE_CAP_USD`. Default `off` (E1 as it stands).
+    bound drops `SERVE_COUNT × SERVE_CAP_USD`. Default `fixtures`.
+  **Answered (user, 2026-11-27):** Q1 (a), the opt-in serve recording flag (B7, 10b2); Q2
+  `--judge-committee 2` for the showcase build only (CLI default stays 1); Q3 S solves the seed
+  live. The defaults above are these answers; the switches stay so a later change needs no
+  script edit. The hard worst case of $12.00 is approved by the user; the run still waits for
+  10b1 and 10b2 to merge, and the manager tells the user before it starts.
   Live mode prints the hard bound for the switches in force before the first paid step.
   10b1 wires B3' flags (`--trace info` on serves, `--print-tests` and the committee on the
   build, `arc solve`, `arc calibrate` live) into the argv now, tested against the stub; 10b2
