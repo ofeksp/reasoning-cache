@@ -86,7 +86,7 @@ toml = { version = "1.2", default-features = false, features = ["parse", "serde"
 # Wasm component runtime for cache functions (D25). No `wasmtime-wasi`: the guest gets no
 # WASI implementation, only traps (D28). Pinned exactly: the import allowlist and the
 # disabled-proposal list in `arc-host` are checked against this version.
-wasmtime = { version = "=50.0.3", default-features = false, features = ["runtime", "cranelift", "component-model", "std"] }
+wasmtime = { version = "=51.0.0", default-features = false, features = ["runtime", "cranelift", "component-model", "std"] }
 # The parser `wasmtime` 50.0.3 itself uses (same version, no new crate): `arc-host` counts a
 # component's core instantiations with it, which `wasmtime` does not expose (D29).
 wasmparser = { version = "=0.261.0", default-features = false, features = ["std", "component-model", "validate", "features", "simd"] }
