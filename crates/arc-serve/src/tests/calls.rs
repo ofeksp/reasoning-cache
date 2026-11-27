@@ -447,6 +447,40 @@ async fn only_same_with_no_differences_serves() {
     assert_eq!(req.messages[0].role, MessageRole::User);
 }
 
+/// M5/13 B1 (D72 b): T's equivalence request tells T that a renamed person (pronouns and
+/// gendered words following the name) is no difference while every quantity keeps its person
+/// or role, and keeps the guard: who does what (quantities or actions moved between people) is
+/// a difference. Both rules sit in the system prompt, outside the data section.
+#[tokio::test]
+async fn the_equivalence_request_carries_the_name_rule_and_its_role_guard() {
+    let (_, fake) = verdict(t_reply(
+        r#"{"same_question": true, "differences": []}"#,
+        "end_turn",
+    ))
+    .await;
+    let req = fake.last_request().unwrap();
+    let system = serde_json::to_string(&req.system).unwrap();
+    for needle in [
+        // The name rule.
+        "Another name for a person, with pronouns and gendered words changed consistently \
+         with it, is not a difference",
+        "provided every quantity and action still belongs to the same person or role",
+        // The role guard.
+        "A change in who does what is a difference",
+        "a quantity or an action moved from one person to another",
+        // The two checks are still there.
+        "Each value is exactly the quantity or name its description names",
+        "ask for the same unknown",
+    ] {
+        assert!(system.contains(needle), "{needle} not in: {system}");
+    }
+    let user = serde_json::to_string(&req.messages).unwrap();
+    assert!(
+        !user.contains("who does what"),
+        "the rule is not data: {user}"
+    );
+}
+
 #[tokio::test]
 async fn equivalence_verdicts_map_to_reasons() {
     let long = "x".repeat(257);

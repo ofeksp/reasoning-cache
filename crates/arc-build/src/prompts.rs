@@ -68,13 +68,16 @@ Fields:
   - \"reusable\" (boolean: true if it is a sub-computation worth reusing on its own),
   - \"children\" (array of operation objects: its sub-operations, may be empty).";
 
-/// Phase 3 task, with the parameter contracts of D67 a (kind, shape, bounds, conditions, the
-/// answer's contract).
+/// Phase 3 task (§2.2.1 Phase 3), with the parameter contracts of D67 a (kind, shape, bounds,
+/// conditions, the answer's contract). M5/13 B3 (D72 b): a rate's or price's reference amount
+/// is a parameter.
 pub const PARAMETERS: &str = "\
 Phase 3, parameter recognition. Find the values in the input that a similar problem would \
 change, and write the input as a template. A parameter is such a value: a number, a quantity, \
 a name, a short phrase, or a list of such values; never the whole problem, a whole sentence of \
-its narrative or several sentences. Fields:
+its narrative or several sentences. The reference amount of a rate or price (the 100 in \
+\"per 100 grams\", the 3 in \"every 3 hours\") is a parameter like any other value a similar \
+problem could change: give it its own slot. Fields:
 - \"template\" (string): the input with the k-th parameter's value replaced by {{k}}, \
 numbered from 1. Every slot {{1}}..{{n}} must appear; use no other double braces.
 - \"parameters\" (array, in slot order: element k-1 fills {{k}}). Each has:
@@ -108,7 +111,8 @@ values in this input must meet them. A percent slot counts as its value / 100 (3
 parameter or between several, that the kinds, bounds and listed conditions cannot express \
 (e.g. \"a multiple of 5\").";
 
-/// Phase 4 task.
+/// Phase 4 task (§2.2.1 Phase 4). M5/13 B4 (D72 b) states 13a's plan check up front: the root
+/// stores exactly one output, the final answer.
 pub const PLANNING: &str = "\
 Phase 4, planning. Plan the functions that implement the computation, at the granularity given \
 in the data: \"fine\" is about one function per leaf operation, \"medium\" groups related \
@@ -122,10 +126,13 @@ the values it stores) and \"calls\" (array of strings: ids of the functions it c
 - \"order\" (array of strings): every id exactly once, bottom-up: each function after all the \
 functions it calls, ending with the root.
 - \"root\" (string): the id of the entry function; no function calls it, and every function \
-is reachable from it.";
+is reachable from it. The root stores exactly one output, the final answer: its \"outputs\" \
+lists that one value and nothing else.";
 
 /// Phase 5 task: B writes, or reuses, one planned function as one Rust file (§2.2.1 Phase 5,
-/// D39, D41; the contract is `docs/caches/README.md`).
+/// D39, D41; the contract is `docs/caches/README.md`). M5/13 B5 (D72 b): the root stores its
+/// answer as a JSON value of the answer contract's kind, which its data carries (13a's A1
+/// check, stated up front).
 pub const IMPLEMENT: &str = "\
 Phase 5, implementation. Write the function described in \"function\" of the data as one Rust \
 source file. The data also holds the functions it may call (\"callees\"), S's solution \
@@ -149,6 +156,11 @@ writeln, matches, assert family, panic, unreachable, json, concat, stringify. No
 extern, no macro definitions, no inner attributes, no include or env macros. There is no \
 filesystem, network, environment, clock or randomness.
 - Emit integral results as JSON integers.
+- When \"function\" has \"root\": true, the data also holds \"answer_contract\", the kind, shape \
+and bounds of the final answer. The root stores the answer as a JSON value of that kind and \
+shape: a number for \"integer\", \"number\", \"money\" (2.5 for \"$2.50\") and \"percent\" (25 for \
+\"25%\"), within the bounds; never a formatted string (no currency sign, unit, padding or fixed \
+decimals).
 Reuse: \"reuse_candidates\" lists the closest functions already accepted in this build \
 (description, inputs, outputs, source; a long source is cut, and \"reuse_dropped\" counts \
 candidates left out). If one already computes exactly what \"function\" describes, reply with \

@@ -445,6 +445,47 @@ async fn root_runs_with_parameters() {
     assert_eq!(d["parameters"][0]["description"], json!(MORNING));
 }
 
+/// M5/13 B5 (D72 b): the root's Phase 5 data carries Phase 3's answer contract (kind, shape,
+/// bounds) as `answer_contract`, inside the data section, and the system prompt says the root
+/// stores the answer as a JSON value of that kind, never a formatted string. A helper's data
+/// has no contract (serve returns only the root's output).
+#[tokio::test]
+async fn root_data_carries_the_answer_contract_and_a_helpers_does_not() {
+    const B5: &str = "never a formatted string (no currency sign, unit, padding or fixed \
+                      decimals)";
+    let host = HostConfig::default();
+    let env = env_with(
+        &host,
+        &host,
+        &[(MULTIPLY_DESC, MULTIPLY_RS), (ADD_DESC, ADD_RS)],
+    );
+    let reply = json!({"source": ENTRY_RS}).to_string();
+    let (r, reqs) = implement("total", &[&reply], cfg(5, 2), &env).await;
+    r.unwrap();
+    let d = data(&reqs[0]);
+    assert_eq!(d["function"]["root"], json!(true));
+    assert_eq!(
+        d["answer_contract"],
+        json!({"kind": "number", "shape": "scalar", "min": 0, "max": null})
+    );
+    assert_eq!(
+        d["answer_contract"],
+        serde_json::to_value(&analysis().contracts.answer).unwrap()
+    );
+    let system = system_text(&reqs[0]);
+    assert!(system.contains(B5), "{B5} not in: {system}");
+    assert!(
+        system.contains("\"answer_contract\""),
+        "the prompt names the field: {system}"
+    );
+
+    let (r, reqs) = implement("add", &[&add_reply()], cfg(5, 0), &self::env()).await;
+    r.unwrap();
+    let d = data(&reqs[0]);
+    assert_eq!(d["function"]["root"], json!(false));
+    assert!(d.get("answer_contract").is_none(), "{d}");
+}
+
 /// M5/13 A1 (D72 a, the sweep's fuel-trip): a root candidate whose answer on the seed values
 /// breaks the answer contract (here the string `"36.00"` for a `number` answer) is not sent to
 /// J; B's next try gets feedback naming the contract and the value, and a candidate storing
@@ -2608,6 +2649,39 @@ async fn the_build_cap_is_checked_before_each_build() {
         },
         other => panic!("expected the build cap, got {other:?}"),
     }
+}
+
+/// M5/13 B6 (#256 tests N1): exactly `MAX_LISTED_OUTPUTS` (4) extra outputs are all listed,
+/// with no "and 0 more"; a fifth is counted ("and 1 more") and not listed.
+#[test]
+fn other_outputs_feedback_lists_exactly_four_without_a_count() {
+    assert_eq!(MAX_LISTED_OUTPUTS, 4);
+    let mut function = analysis().plan.functions[0].clone();
+    function.outputs = vec!["the answer".into()];
+    let run = |n: usize| {
+        let mut m = serde_json::Map::new();
+        m.insert("the answer".into(), json!(1));
+        for i in 0..n {
+            m.insert(format!("extra {i}"), json!(i));
+        }
+        CandidateRun {
+            description: function.description.clone(),
+            inputs: json!({}),
+            outputs: Value::Object(m),
+            narration: vec![],
+        }
+    };
+    let four = other_outputs_feedback(&function, &run(4)).unwrap().message;
+    for i in 0..4 {
+        assert!(four.contains(&format!("extra {i}")), "{four}");
+    }
+    assert!(!four.contains("more"), "{four}");
+    let five = other_outputs_feedback(&function, &run(5)).unwrap().message;
+    for i in 0..4 {
+        assert!(five.contains(&format!("extra {i}")), "{five}");
+    }
+    assert!(five.contains("and 1 more"), "{five}");
+    assert!(!five.contains("extra 4"), "{five}");
 }
 
 mod prompt_cache;
