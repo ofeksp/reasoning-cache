@@ -131,7 +131,10 @@ paper's Build× and Savings× framing). The sweep observes them; it changes none
 - [ ] **B3a** When `DIR` has no `golden.txt`, the run's golden is S's answer to the seed: the
   solve step's answer line, written to the run's `inputs/golden.txt` before the build, which
   gets it as `--golden`. A seed without `golden.txt` and with `SOLVE_STEP=transcript` is
-  refused (exit 2). S answering `none` (no answer line) stops the run before the build
+  refused (exit 2). An answer line that is not lossless (it contains a backslash, i.e. `arc
+  solve` escaped it, or it ends with `arc solve`'s cut marker) is never passed on altered: the
+  run stops before the build, its record names the reason, and the sweep records the seed as
+  `golden refused` and goes on (manager, 2026-11-27, round-2 triage). S answering `none` (no answer line) stops the run before the build
   (exit 1, recorded as today's golden mismatch is). With `golden.txt` present, today's check
   (S's answer must equal it) is unchanged.
 - [ ] **B3b** A variant whose `answer` is `-` is compared on outcome and path only in the
@@ -152,7 +155,8 @@ paper's Build× and Savings× framing). The sweep observes them; it changes none
   `demo/seeds/` in name order. `--out` must not exist. `--live` needs `--budget` (a dollar
   amount above 0 and at most 200) and the showcase's live environment (`ARC_SHOWCASE_LIVE=1`,
   `ARC_LIVE=1`, `ANTHROPIC_API_KEY`) and refuses the showcase's refused variables; replay is
-  free and the default. One sweep per `SWEEP_DIR` (an atomic lock, as the showcase's).
+  free and the default mode (no paid step without `--live`); until recorded seed fixtures are
+  committed it needs an explicit `--replay DIR` and refuses without one (round-1 triage row 15). One sweep per `SWEEP_DIR` (an atomic lock, as the showcase's).
 - [ ] **B4b Before anything paid**, every seed passes `scripts/showcase --check` in the sweep's
   mode, seed names are unique, and the sum of every seed's worst case (B6) is printed with the
   budget; a failure exits 2 with nothing run.
@@ -172,7 +176,7 @@ paper's Build× and Savings× framing). The sweep observes them; it changes none
   2. **failed paid step:** a solve (the seed's or a variant's) fails, a serve exits non-zero,
      any step is refused by the monthly cap, any step ends by a signal, or a build or
      calibrate failure is not one of the two results below (exit 1).
-  Two failures are **results, not stops**; the seed is recorded with the reason, its serves
+  Three failures are **results, not stops** (the third, `golden refused`, is B3a's; no build ran); the seed is recorded with the reason, its serves
   are not run, and the sweep goes on:
   - `build failed`: the build exited 1 and either its stderr names a refusal by the **run** cap
     (the guard's would-exceed error for the run cap, i.e. the seed's `BUILD_CAP_USD`; the exact
@@ -202,7 +206,7 @@ paper's Build× and Savings× framing). The sweep observes them; it changes none
   case, the summary says so, and the budget rule uses that figure. Replay mode reads no ledger
   (its steps run under a private `HOME` and are free): spend is 0.
 - [ ] **B4f Record.** `SWEEP_DIR/sweep.json` (format `arc-seed-sweep`, version 1): mode, head,
-  dirty, budget, seeds in order with each one's state (`done`, `build failed`, `calibration refused`, `stopped`, `not
+  dirty, budget, seeds in order with each one's state (`done`, `build failed`, `calibration refused`, `golden refused`, `stopped`, `not
   run`), the stop reason if any; rewritten after every seed and every variant solve (as the
   showcase's `run.json`), so a killed sweep leaves a readable record. Exit 0 every seed ran
   (failed builds and mismatches included), 1 a failed paid step, 2 usage or a refused input, 4
@@ -235,7 +239,7 @@ paper's Build× and Savings× framing). The sweep observes them; it changes none
   its solve failed or said `none`); on a fallback, `S` (the answer is S's by construction).
 - [ ] **B5d Totals,** with numerator and denominator for every rate:
   - **served** variants are those with a serve outcome (hit or fallback); `error` variants and
-    the variants of seeds that were `build failed`, `calibration refused`, `stopped` or `not
+    the variants of seeds that were `build failed`, `calibration refused`, `golden refused`, `stopped` or `not
     run` are excluded from every rate and counted beside it;
   - **hit rate:** hits / served variants of the match class (`same`, `new numbers`,
     `reworded`, `both`, `subject`), also per kind (the `subject` row is the "she/he" figure);
