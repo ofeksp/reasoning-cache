@@ -144,6 +144,13 @@ impl Builder {
         &self.client
     }
 
+    /// Whether the seed match must withhold Phase 3's `template` from its problem (D68 b, d):
+    /// B's client's scan (the markers and its live key) on any of D68 b's forms. Phase 3 and
+    /// root validation's input check use this one scan.
+    pub(crate) fn template_secret(&self, template: &str) -> bool {
+        validate::flagged_in_any_form(&|t| self.client.may_contain_secret(t), template)
+    }
+
     /// All four phases in order (§2.2.1 Phases 1–4). `tools` are the source model's tool
     /// descriptions (empty in the demo).
     pub async fn analyze(
@@ -155,7 +162,7 @@ impl Builder {
         let isolation = self.isolate(query, transcript).await?;
         let decomposition = self.decompose(query, transcript, &isolation).await?;
         let (parameters, contracts) = self
-            .recognize_parameters(&isolation, &decomposition)
+            .recognize_parameters(query, &isolation, &decomposition)
             .await?;
         let plan = self
             .plan(transcript, &isolation, &decomposition, &parameters, tools)
@@ -225,7 +232,9 @@ impl Builder {
     /// parameters, from the isolated input and the decomposition, with their contracts (D67 a:
     /// kinds, shapes, bounds, conditions and the answer's contract, checked by
     /// [`validate::contracts`] and re-asked like D37's other problems). A blank `valid_range`
-    /// comes back as the empty string (D57 h).
+    /// comes back as the empty string (D57 h). `query` is the raw query the entry is
+    /// registered under: the template filled with its values must give it back (D68 d,
+    /// [`validate::parameters_seeded`]); it is not sent, so the request is unchanged.
     #[tracing::instrument(name = "recognize_parameters", level = "info", skip_all)]
     #[allow(
         tail_expr_drop_order,
@@ -233,6 +242,7 @@ impl Builder {
     )]
     pub async fn recognize_parameters(
         &self,
+        query: &str,
         isolation: &Isolation,
         decomposition: &Decomposition,
     ) -> Result<(Parameters, Contracts), PhaseError> {
@@ -242,6 +252,8 @@ impl Builder {
         self.check_artifact(phase, "isolation", isolation, problems)?;
         let problems = validate::decomposition(decomposition, &self.config);
         self.check_artifact(phase, "decomposition", decomposition, problems)?;
+        // The raw query is not sent, but the seed match reads it (D68 d): within its cap.
+        check_len(phase, "query", query, self.config.max_query_bytes)?;
         let data = json!({ "input": isolation.input, "decomposition": decomposition });
         let check = |reply: ParametersReply| {
             let (mut p, contracts, mut problems) = validate::contract::split(reply);
@@ -260,6 +272,16 @@ impl Builder {
             // A value that did not decode is not also checked against its contract.
             if let Some(c) = contracts.as_ref().filter(|_| decoded) {
                 problems.extend(validate::contracts(c, &p, isolation));
+            }
+            // D68 d, last: only an otherwise valid reply is matched against the query, so a
+            // re-ask carries one kind of problem at a time. Integer seeds are canonicalised
+            // only below; the renderer already writes a whole float within ±2^53 as the
+            // integer canonicalisation gives (`1.0` → `1`), so root validation's re-check
+            // renders the same text.
+            if problems.is_empty() {
+                // A template that may hold a secret is not quoted back (D68 b, d).
+                let secret = |t: &str| self.template_secret(t);
+                problems = validate::seed_match(&p, query, self.config.max_query_bytes, &secret);
             }
             for param in &mut p.parameters {
                 param.valid_range = validate::canonical_range(&param.valid_range).to_owned();
@@ -648,6 +670,13 @@ const LIST_FRAME_BYTES: usize = r#"{"problems":[]}"#.len();
 /// Room kept for the "… and N more problems" element: at most 42 bytes of text (a 20-digit
 /// count), its two quotes and a comma.
 const MORE_LINE_BYTES: usize = 48;
+
+/// The most bytes as sent ([`prompts::sent_text_len`]) a problem may take for [`summarize`]
+/// to keep it, first in the list, at the smallest `max_reply_bytes` (D57 d): the room after the
+/// list frame and the count line, less its own two quotes and comma ([`sent_item_len`]). The
+/// seed-match problem is budgeted to it (D68 d).
+pub(crate) const LONE_PROBLEM_BYTES: usize =
+    crate::config::MIN_REPLY_BYTES - LIST_FRAME_BYTES - MORE_LINE_BYTES - 3;
 
 /// Bytes `p` takes as an element of the re-ask's list as sent: its escaped JSON string
 /// ([`prompts::sent_text_len`]), its two quotes and one comma.

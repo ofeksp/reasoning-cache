@@ -1,5 +1,5 @@
 //! 09a A2 (D68): a secret in built text fails only what holds it. A Stage 2 tuple that may hold
-//! a secret is dropped and counted; a secret in B-written text fails that attempt (the next one
+//! a secret is dropped and counted (since 09c such a tuple is not a witness at all, D68 d); a secret in B-written text fails that attempt (the next one
 //! starts while attempts remain), found before the save; the save's whole-manifest scan stays
 //! the backstop. No secret text reaches an error, a log line or the outcome.
 
@@ -25,7 +25,9 @@ const PICKER: &str = "name of the person picking";
 fn analysis_with_picker() -> Analysis {
     let mut a = analysis();
     a.parameters.template =
-        "TEMPLATE-SENTINEL {{3}} picks {{1}} apples, then {{2}} times as many.".into();
+        "QUERY-SENTINEL {{3}} picks {{1}} apples in the morning and {{2}} times as many in the \
+         afternoon. How many apples does she pick?"
+            .into();
     a.parameters.parameters.push(Parameter {
         description: PICKER.into(),
         value: json!("Maya"),
@@ -56,11 +58,13 @@ fn secret_multiply() -> String {
     format!("// build note: {}\n{MULTIPLY_RS}", marker())
 }
 
-/// A2 (first bullet): T's Stage 2 tuple holding a marker is dropped before the save; the rest of
-/// the cache (the seed tuple, the other tuple) is saved, the outcome counts one drop, and the
-/// warning names neither the value nor the marker.
+/// A2 (first bullet), with 09c's Stage 2 witness rule (D68 d): T's Stage 2 tuples (one
+/// holding a marker, one naming another picker) pass their rounds, since the root ignores the
+/// picker, but neither renders the seed query back, so neither is kept as a tested tuple. The
+/// marker never reaches the saved manifest, a log line or the outcome, and nothing is left for
+/// D68 b's drop to count.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stage2_tuple_holding_a_secret_is_dropped_and_counted() {
+async fn a_stage2_tuple_holding_a_secret_never_reaches_the_save() {
     let rig = Rig::new(cfg(2));
     let a = analysis_with_picker();
     let mut models = attempt_replies(&a, ENTRY_RS);
@@ -69,27 +73,106 @@ async fn a_stage2_tuple_holding_a_secret_is_dropped_and_counted() {
     rig.script(&models, &[PASS; 6]);
     let (out, logs) = Box::pin(traced(rig.build())).await;
     let out = ok(out);
-    assert_eq!(out.secret_tuples_dropped, 1);
+    assert_eq!(out.secret_tuples_dropped, 0);
+    assert_eq!(rig.requests().0, models.len());
+    let record = rig.load();
+    let record = record.entry_points.registry().get_exact(QUERY).unwrap();
+    assert_eq!(
+        record.tested,
+        vec![vec![json!(24), json!(0.5), json!("Maya")]]
+    );
+    let manifest = fs::read(rig.store().join(MANIFEST_FILE)).unwrap();
+    clean(&String::from_utf8_lossy(&manifest));
+    let logs = logs.text();
+    clean(&logs);
+    clean(&out.to_string());
+    clean(&format!("{:?}", out.summary));
+}
+
+/// 09c C1 (round-1 triage; lead Codex #3, security M1): T extracts a text value the seed query
+/// never says (`Ann` for the seed's `Maya`), and the root, which ignores it, passes the round.
+/// The tuple is a passed round but never a witness: the saved entry's tested tuples are the
+/// seed's alone, so serve's fast accept (which needs a tested tuple holding the question's
+/// text values, `arc-serve`'s half of this test) can never take the `Ann` question on the
+/// strength of this build.
+#[tokio::test(flavor = "multi_thread")]
+async fn stage2_operator_cannot_witness_a_different_question() {
+    // A tuple that renders the seed query back is still a witness (r4 Codex 3): the picker
+    // slot opens the template, so T's `" QUERY-SENTINEL Maya"` (a leading space, trimmed with
+    // the rendering) gives back the query and is kept after the seed's tuple.
+    let rig = Rig::new(cfg(1));
+    let mut a = analysis_with_picker();
+    a.parameters.template = a
+        .parameters
+        .template
+        .replace("QUERY-SENTINEL {{3}}", "{{3}}");
+    a.parameters.parameters[2].value = json!("QUERY-SENTINEL Maya");
+    let mut models = attempt_replies(&a, ENTRY_RS);
+    models.push(json!({"values": [24, 0.5, " QUERY-SENTINEL Maya"]}).to_string());
+    rig.script(&models, &[PASS; 6]);
+    ok(rig.build().await);
     let record = rig.load();
     let record = record.entry_points.registry().get_exact(QUERY).unwrap();
     assert_eq!(
         record.tested,
         vec![
-            vec![json!(24), json!(0.5), json!("Maya")],
-            vec![json!(24), json!(0.5), json!("Ann")],
+            vec![json!(24), json!(0.5), json!("QUERY-SENTINEL Maya")],
+            vec![json!(24), json!(0.5), json!(" QUERY-SENTINEL Maya")],
         ]
     );
-    let manifest = fs::read(rig.store().join(MANIFEST_FILE)).unwrap();
-    clean(&String::from_utf8_lossy(&manifest));
-    let logs = logs.text();
-    assert!(
-        logs.contains("WARN") && logs.contains("dropped 1 Stage 2 tested tuple"),
-        "{logs}"
-    );
-    clean(&logs);
-    clean(&out.to_string());
-    clean(&format!("{:?}", out.summary));
+    stage2_wrong_text_is_not_a_witness().await;
 }
+
+/// The negative half of [`stage2_operator_cannot_witness_a_different_question`].
+async fn stage2_wrong_text_is_not_a_witness() {
+    let rig = Rig::new(cfg(2));
+    let a = analysis_with_picker();
+    let mut models = attempt_replies(&a, ENTRY_RS);
+    models.push(json!({"values": [24, 0.5, "Ann"]}).to_string());
+    // The same values as the seed: a duplicate, not a second witness.
+    models.push(json!({"values": [24, 0.5, "Maya"]}).to_string());
+    rig.script(&models, &[PASS; 6]);
+    ok(rig.build().await);
+    assert_eq!(rig.requests().0, models.len());
+    let record = rig.load();
+    let record = record.entry_points.registry().get_exact(QUERY).unwrap();
+    assert_eq!(
+        record.tested,
+        vec![vec![json!(24), json!(0.5), json!("Maya")]]
+    );
+    // The serve-relevant shape `arc-serve`'s half (`witness_entry` there) rebuilds field for
+    // field (09c r2 G4): the template, the text value at slot 3 after the two numbers, and the
+    // answer contract and output.
+    assert_eq!(record.template, WITNESS_TEMPLATE);
+    let non_negative = |kind| Contract {
+        kind,
+        shape: Shape::Scalar,
+        min: Some(0.into()),
+        max: None,
+    };
+    let text = Contract {
+        kind: Kind::Text,
+        shape: Shape::Scalar,
+        min: None,
+        max: None,
+    };
+    assert_eq!(
+        record.contracts.parameters,
+        vec![
+            non_negative(Kind::Integer),
+            non_negative(Kind::Number),
+            text
+        ]
+    );
+    assert_eq!(record.contracts.answer, non_negative(Kind::Number));
+    assert!(record.contracts.conditions.is_empty() && !record.contracts.other_conditions);
+    assert_eq!(record.answer_output.as_deref(), Some("total apples picked"));
+}
+
+/// The template of [`analysis_with_picker`], as `arc-serve`'s half of
+/// [`stage2_operator_cannot_witness_a_different_question`] states it.
+const WITNESS_TEMPLATE: &str = "QUERY-SENTINEL {{3}} picks {{1}} apples in the morning and {{2}} \
+                                times as many in the afternoon. How many apples does she pick?";
 
 /// A2 (second bullet): a function source holding a marker fails that attempt; with one attempt
 /// the build fails before the save (no manifest, components swept, no root validation), with
@@ -178,9 +261,33 @@ async fn a_secret_in_analysis_text_fails_the_attempt_before_phase_5() {
         ),
     ];
     for (needle, edit) in cases {
-        let rig = Rig::new(cfg(1));
+        let c = cfg(1);
+        let tries = usize::try_from(c.max_format_retries).unwrap() + 1;
+        let rig = Rig::new(c);
         let mut a = analysis();
         edit(&mut a);
+        // 09c (D68 d): a template or seed value holding text the query lacks no longer gives
+        // the query back, so Phase 3 refuses it before the secret scan; its refusal still
+        // never shows the marker.
+        if matches!(needle, "template" | "parameter {{3}} seed value") {
+            let replies = analysis_replies(&a);
+            let mut models = replies[..2].to_vec();
+            models.extend(std::iter::repeat_n(replies[2].clone(), tries));
+            rig.script(&models, &[]);
+            let e = err(rig.build().await);
+            let BuildError::Phase(p) = &e.error else {
+                panic!("{needle}: {e:?}")
+            };
+            assert!(
+                matches!(&**p, PhaseError::Invalid { problems, .. }
+                    if problems.iter().any(|p| p.contains("does not give back the query"))),
+                "{needle}: {p:?}"
+            );
+            // Codex r2 1: nor do its structured problems, which the re-asks carry.
+            clean(&format!("{p:?}"));
+            clean(&e.to_string());
+            continue;
+        }
         rig.script(&analysis_replies(&a), &[]);
         let e = err(rig.build().await);
         match &e.error {
@@ -493,17 +600,17 @@ fn picker_replies(key: &str) -> Vec<String> {
     models
 }
 
-/// Codex 5: a Stage 2 tuple holding a key only one configured client knows (B and T's, J's,
-/// or a separate primitives client's) is dropped before the save, and the saved manifest does
-/// not hold it.
+/// Codex 5, with 09c's Stage 2 witness rule (D68 d): a Stage 2 tuple holding a key only one
+/// configured client knows (B and T's, J's, or a separate primitives client's) is never kept
+/// (it does not render the seed query back), and the saved manifest does not hold it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_tuple_holding_any_clients_key_is_dropped() {
+async fn a_tuple_holding_any_clients_key_never_reaches_the_save() {
     for which in [Keyed::Models, Keyed::Judge, Keyed::Primitives] {
         let key = test_key("client");
         let rig = rig_keyed(which, &key);
         rig.script(&picker_replies(&key), &[PASS; 6]);
         let out = ok(rig.build().await);
-        assert_eq!(out.secret_tuples_dropped, 1, "{which:?}");
+        assert_eq!(out.secret_tuples_dropped, 0, "{which:?}");
         let manifest = fs::read(rig.store().join(MANIFEST_FILE)).unwrap();
         clean_of(&String::from_utf8_lossy(&manifest), &key);
     }
@@ -517,7 +624,13 @@ async fn the_save_refuses_the_primitives_clients_key() {
     let key = test_key("prims");
     let mut rig = rig_keyed(Keyed::Primitives, &key);
     rig.env.skip_secret_scan = true;
-    rig.script(&picker_replies(&key), &[PASS; 6]);
+    // A Stage 2 tuple no longer reaches the manifest (D68 d), so the key sits in a function
+    // source, which the skipped pre-save scan would have caught.
+    let source = format!("// build note: {key}\n{MULTIPLY_RS}");
+    let mut models = with_multiply(&analysis_with_picker(), &source);
+    models.push(json!({"values": [24, 0.5, "Maya"]}).to_string());
+    models.push(json!({"values": [24, 0.5, "Maya"]}).to_string());
+    rig.script(&models, &[PASS; 6]);
     let e = err(rig.build().await);
     assert!(
         matches!(&e.error, BuildError::Store(s) if matches!(**s, StoreError::SecretDetected)),

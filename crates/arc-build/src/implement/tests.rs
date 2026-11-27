@@ -258,7 +258,7 @@ async fn request_uses_builder_role_and_data_section() {
     let section = data_section(user);
     for s in [
         "TRANSCRIPT-SENTINEL",
-        "TEMPLATE-SENTINEL",
+        "picks {{1}} apples in the morning",
         "MODAL-SOURCE-SENTINEL",
         "GUEST-ERR-SENTINEL",
         ADD_DESC,

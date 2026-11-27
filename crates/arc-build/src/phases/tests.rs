@@ -24,7 +24,7 @@ const DECOMP: &str = r#"{"operations": [{"id": "o1",
   "description": "DECOMP-SENTINEL add the morning and afternoon apples",
   "inputs": ["apples in the morning", "apples in the afternoon"],
   "children": [], "reusable": true}]}"#;
-const PARAMS: &str = r#"{"template": "TEMPLATE-SENTINEL Ann picks {{1}} apples, then {{2}} apples.",
+const PARAMS: &str = r#"{"template": "QUERY-SENTINEL: Ann picks {{1}} apples, then {{2}} apples. How many in all?",
   "parameters": [
     {"description": "apples in the morning", "value": 3, "format_example": "3",
      "valid_range": "a non-negative integer",
@@ -66,6 +66,15 @@ fn typed() -> (Parameters, Contracts) {
 }
 fn params() -> Parameters {
     typed().0
+}
+/// The raw query that Phase 3 reply `reply`'s template gives back with its values (D68 d): the
+/// query of a Phase 3 test that is not about the seed match.
+fn seed_of(reply: &str) -> String {
+    let (p, _, _) = validate::contract::split(serde_json::from_str(reply).unwrap());
+    let values: Vec<Value> = p.parameters.iter().map(|p| p.value.clone()).collect();
+    crate::render::render(&p.template, &values, usize::MAX)
+        .unwrap()
+        .text
 }
 
 /// D37's parser (Phase 5 keeps it, D61 g) on `reply` as an `R`: its problem as the
@@ -140,7 +149,10 @@ async fn parameters_parse_valid_reply() {
         let fake = Arc::new(FakeTransport::new());
         script(&fake, &[&reply]);
         let b = builder(&fake, retries(0));
-        let got = b.recognize_parameters(&iso(), &decomp()).await.unwrap();
+        let got = b
+            .recognize_parameters(QUERY, &iso(), &decomp())
+            .await
+            .unwrap();
         assert_eq!(got.0.parameters[0].value, json!(3));
         assert_eq!(got, typed());
     }
@@ -251,7 +263,9 @@ async fn later_phases_receive_earlier_artifacts() {
         name: "TOOL-SENTINEL".into(),
         description: "looks things up".into(),
     }];
-    b.recognize_parameters(&iso(), &decomp()).await.unwrap();
+    b.recognize_parameters(QUERY, &iso(), &decomp())
+        .await
+        .unwrap();
     b.plan(TRANSCRIPT, &iso(), &decomp(), &params(), &tools)
         .await
         .unwrap();
@@ -270,7 +284,7 @@ async fn later_phases_receive_earlier_artifacts() {
     for needle in [
         "TRANSCRIPT-SENTINEL",
         "DECOMP-SENTINEL",
-        "TEMPLATE-SENTINEL",
+        "picks {{1}} apples",
         "apples in the morning",
         "TOOL-SENTINEL",
         "\"coarse\"",
@@ -572,7 +586,10 @@ async fn invalid_earlier_artifact_makes_no_call() {
     script(&fake, &[PARAMS, PLAN]);
     let b = builder(&fake, retries(0));
     let empty = Decomposition { operations: vec![] };
-    let err = b.recognize_parameters(&iso(), &empty).await.unwrap_err();
+    let err = b
+        .recognize_parameters(QUERY, &iso(), &empty)
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("no operations"), "{err}");
     let mut bad_params = params();
     bad_params.template = "no slots".into();
@@ -592,7 +609,10 @@ async fn invalid_earlier_artifact_makes_no_call() {
     );
     let mut big = iso();
     big.input = "x".repeat(BuilderConfig::default().max_reply_bytes + 1);
-    let err = b.recognize_parameters(&big, &decomp()).await.unwrap_err();
+    let err = b
+        .recognize_parameters(QUERY, &big, &decomp())
+        .await
+        .unwrap_err();
     assert!(matches!(err, PhaseError::InputTooLarge { .. }), "{err:?}");
     assert_eq!(fake.calls(), 0);
 }
@@ -714,7 +734,7 @@ async fn positional_arrays_are_invalid() {
         .replacen(r#""shape": "scalar""#, r#""shape": "table""#, 1);
     script(&fake, &[&table]);
     let got = builder(&fake, retries(0))
-        .recognize_parameters(&iso(), &decomp())
+        .recognize_parameters(&seed_of(&table), &iso(), &decomp())
         .await
         .unwrap();
     assert_eq!(got.0.parameters[0].value, json!([[1, 2], [3, 4]]));
@@ -822,7 +842,7 @@ async fn earlier_artifacts_are_checked_in_every_phase() {
         "{err:?}"
     );
     let err = b
-        .recognize_parameters(&bad_iso, &decomp())
+        .recognize_parameters(QUERY, &bad_iso, &decomp())
         .await
         .unwrap_err();
     assert!(
@@ -1650,7 +1670,7 @@ async fn phase3_reask_preserves_omitted_template_count() {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[&reply, &reply]);
     let err = builder(&fake, retries(1))
-        .recognize_parameters(&iso(), &decomp())
+        .recognize_parameters(QUERY, &iso(), &decomp())
         .await
         .unwrap_err();
     let PhaseError::Invalid { problems, .. } = err else {
@@ -1710,7 +1730,7 @@ async fn phase3_reasks_when_the_only_slot_is_the_whole_problem() {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[&whole, PARAMS]);
     let got = builder(&fake, retries(1))
-        .recognize_parameters(&iso(), &decomp())
+        .recognize_parameters(QUERY, &iso(), &decomp())
         .await;
     assert_eq!(got.unwrap(), typed());
     let reqs = fake.requests();
@@ -1739,7 +1759,7 @@ async fn phase3_reasks_when_the_only_slot_is_the_whole_problem() {
         expected_output: "7".into(),
     };
     let got = builder(&fake, retries(0))
-        .recognize_parameters(&one, &decomp())
+        .recognize_parameters(&iso().input, &one, &decomp())
         .await;
     assert_eq!(got.unwrap().0.template, "{{1}}");
 }
@@ -1789,7 +1809,7 @@ async fn phase3_reasks_too_many_parameters() {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[PARAMS, &one]);
     let got = builder(&fake, c)
-        .recognize_parameters(&iso(), &decomp())
+        .recognize_parameters(&seed_of(&one), &iso(), &decomp())
         .await;
     assert_eq!(got.unwrap().0.parameters.len(), 1);
     let problems = reask_problems(&texts(&fake.requests()[1]).remove(2).1);
@@ -1806,7 +1826,7 @@ async fn phase3_canonicalises_a_blank_valid_range() {
         let fake = Arc::new(FakeTransport::new());
         script(&fake, &[&reply.to_string()]);
         let got = builder(&fake, retries(0))
-            .recognize_parameters(&iso(), &decomp())
+            .recognize_parameters(QUERY, &iso(), &decomp())
             .await
             .unwrap();
         assert_eq!(got.0.parameters[1].valid_range, "");
@@ -1862,16 +1882,26 @@ fn exponent_reply(n: usize, len: usize) -> String {
 /// sizes and no reply text; the accepted parameters then pass Phase 4's input check.
 #[tokio::test]
 async fn phase3_reasks_parameters_that_grow_past_the_cap_when_serialised() {
-    let cap = 1500;
+    // The cap is the corrected reply's length (below), so only the `1e15` reply grows past it.
+    let cap = (exponent_reply(64, 1 << 16).replace("1e15", "1000000000000000"))
+        .trim_end()
+        .len();
     let mut c = retries(1);
     c.max_reply_bytes = cap;
-    let grown = exponent_reply(60, cap);
+    let grown = exponent_reply(64, cap);
     assert_eq!(grown.len(), cap);
+    // The fix B sends: the same template and values (so the same seed query, D68 d), each
+    // number written as the integer, unpadded; it stays within the cap once serialised.
+    let fixed = grown.replace("1e15", "1000000000000000");
+    let fixed = fixed.trim_end();
+    assert_eq!(seed_of(fixed), seed_of(&grown));
     let fake = Arc::new(FakeTransport::new());
-    script(&fake, &[&grown, PARAMS, PLAN]);
+    script(&fake, &[&grown, fixed, PLAN]);
     let b = builder(&fake, c);
-    let got = b.recognize_parameters(&iso(), &decomp()).await.unwrap();
-    assert_eq!(got, typed());
+    let got = b
+        .recognize_parameters(&seed_of(&grown), &iso(), &decomp())
+        .await
+        .unwrap();
     let reqs = fake.requests();
     assert_eq!(reqs.len(), 2);
     let problems = reask_problems(&texts(&reqs[1]).remove(2).1);
@@ -1883,7 +1913,7 @@ async fn phase3_reasks_parameters_that_grow_past_the_cap_when_serialised() {
             && !problems[0].contains("1000000000000000"),
         "{problems:?}"
     );
-    // What Phase 3 accepted, Phase 4 accepts as input (one call, no InputTooLarge).
+    // Parameters within the cap pass Phase 4's input check (one call, no InputTooLarge).
     b.plan(TRANSCRIPT, &iso(), &decomp(), &got.0, &[])
         .await
         .unwrap();
@@ -1919,7 +1949,10 @@ async fn phase3_accepts_exponent_numbers_that_fit_once_serialised() {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[&fits, PLAN]);
     let b = builder(&fake, c);
-    let got = b.recognize_parameters(&iso(), &decomp()).await.unwrap();
+    let got = (b
+        .recognize_parameters(&seed_of(&fits), &iso(), &decomp())
+        .await)
+        .unwrap();
     assert_eq!(got.0.parameters[0].value, json!(vec![1e15; 20]));
     b.plan(TRANSCRIPT, &iso(), &decomp(), &got.0, &[])
         .await
@@ -1942,7 +1975,10 @@ async fn phase3_accepts_parameters_exactly_at_the_cap_once_serialised() {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[&raw, PLAN]);
     let b = builder(&fake, c);
-    let got = b.recognize_parameters(&iso(), &decomp()).await.unwrap();
+    let got = (b
+        .recognize_parameters(&seed_of(&raw), &iso(), &decomp())
+        .await)
+        .unwrap();
     assert_eq!(serde_json::to_string(&got.0).unwrap().len(), cap);
     b.plan(TRANSCRIPT, &iso(), &decomp(), &got.0, &[])
         .await
@@ -1959,7 +1995,7 @@ async fn phase3_reasks_a_glued_slot_and_phase4_refuses_it() {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[&glued.to_string(), PARAMS]);
     let got = builder(&fake, retries(1))
-        .recognize_parameters(&iso(), &decomp())
+        .recognize_parameters(QUERY, &iso(), &decomp())
         .await;
     assert_eq!(got.unwrap(), typed());
     let problems = reask_problems(&texts(&fake.requests()[1]).remove(2).1);
@@ -1986,4 +2022,254 @@ async fn phase3_reasks_a_glued_slot_and_phase4_refuses_it() {
     assert_eq!(fake.calls(), 0);
 }
 
+// ---- M5/09c C1: the seed match (D68 d) ----
+
+/// The comparison target is the raw query, not Phase 1's `input`: an isolation whose input B
+/// rewrote ("sum" to "difference"), with a template matching that rewritten input, is
+/// re-asked with the seed-match problem (the request is unchanged: it sends only the input);
+/// the template that gives back the query is then accepted.
+#[tokio::test]
+async fn phase3_matches_the_template_against_the_raw_query_not_the_input() {
+    let query = "What is the sum of 5 and 3?";
+    let rewritten = Isolation {
+        input: "What is the difference between 5 and 3?".into(),
+        expected_output: "8".into(),
+    };
+    let reply = |template: &str| {
+        typed_reply(json!({"template": template, "parameters": [
+            {"description": "the first number", "value": 5, "format_example": "5",
+             "valid_range": ""},
+            {"description": "the second number", "value": 3, "format_example": "3",
+             "valid_range": ""}]}))
+    };
+    let wrong = reply("What is the difference between {{1}} and {{2}}?");
+    let right = reply("What is the sum of {{1}} and {{2}}?");
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[&wrong, &right]);
+    let got = builder(&fake, retries(1))
+        .recognize_parameters(query, &rewritten, &decomp())
+        .await
+        .unwrap();
+    assert_eq!(got.0.template, "What is the sum of {{1}} and {{2}}?");
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 2);
+    let first = data_section(&texts(&reqs[0]).remove(0).1).to_owned();
+    assert!(!first.contains("sum of"), "the query is not sent: {first}");
+    let problems = reask_problems(&texts(&reqs[1]).remove(2).1);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("does not give back the query")
+            && problems[0].contains("at query byte 12")
+            && problems[0].contains(r#""sum of 5 and 3?""#),
+        "{problems:?}"
+    );
+    // With no re-ask left, the build's Phase 3 fails on it.
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[&wrong]);
+    let err = builder(&fake, retries(0))
+        .recognize_parameters(query, &rewritten, &decomp())
+        .await;
+    assert!(matches!(err, Err(PhaseError::Invalid { .. })), "{err:?}");
+}
+
+/// Codex r2 3: the raw query is checked against its cap before Phase 3's call, though it is
+/// not sent (the seed match reads it).
+#[tokio::test]
+async fn phase3_refuses_an_oversized_raw_query_before_the_call() {
+    let query = "What is the sum of 5 and 3?";
+    let iso = Isolation {
+        input: query.into(),
+        expected_output: "8".into(),
+    };
+    let mut cfg = retries(0);
+    cfg.max_query_bytes = query.len();
+    let fake = Arc::new(FakeTransport::new());
+    let b = builder(&fake, cfg);
+    let long = format!("{query}{}", " ".repeat(20));
+    let err = b.recognize_parameters(&long, &iso, &decomp()).await;
+    assert!(
+        matches!(err, Err(PhaseError::InputTooLarge { what: "query", .. })),
+        "{err:?}"
+    );
+    assert_eq!(fake.calls(), 0);
+}
+
+/// Codex r2 4: Phase 3 and root validation's re-check (on the canonical integer, D67 a) agree:
+/// B's `1.0` renders `1` (the renderer writes a whole float as an integer), gives back
+/// "Add 1", and is kept as the integer 1.
+#[tokio::test]
+async fn phase3_matches_the_canonical_integer_seed() {
+    let query = "Add 1 to 2.";
+    let iso = Isolation {
+        input: query.into(),
+        expected_output: "3".into(),
+    };
+    let reply = typed_reply(json!({"template": "Add {{1}} to {{2}}.", "parameters": [
+        {"description": "the first number", "value": 1.0, "format_example": "1",
+         "valid_range": "", "kind": "integer", "shape": "scalar", "min": null, "max": null},
+        {"description": "the second number", "value": 2, "format_example": "2",
+         "valid_range": "", "kind": "integer", "shape": "scalar", "min": null, "max": null}]}));
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[&reply]);
+    let got = builder(&fake, retries(0))
+        .recognize_parameters(query, &iso, &decomp())
+        .await
+        .unwrap();
+    assert_eq!(got.0.parameters[0].value, json!(1));
+}
+
 mod typed;
+
+/// Reviewer tests m1 (09c r1): Phase 3 renders under the configured `max_query_bytes`, as serve
+/// and root validation do: a template whose own edge whitespace pushes the rendering over the
+/// cap is re-asked at Phase 3 rather than accepted and refused only at root validation.
+#[tokio::test]
+async fn phase3_seed_match_renders_under_the_query_cap() {
+    let query = "Add 1 to 2.";
+    let iso = Isolation {
+        input: query.into(),
+        expected_output: "3".into(),
+    };
+    let reply = typed_reply(
+        json!({"template": "    Add {{1}} to {{2}}.", "parameters": [
+        {"description": "the first number", "value": 1, "format_example": "1", "valid_range": ""},
+        {"description": "the second number", "value": 2, "format_example": "2", "valid_range": ""}]}),
+    );
+    let mut cfg = retries(0);
+    cfg.max_query_bytes = query.len();
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[&reply]);
+    let err = (builder(&fake, cfg))
+        .recognize_parameters(query, &iso, &decomp())
+        .await;
+    assert!(
+        matches!(&err, Err(PhaseError::Invalid { problems, .. })
+            if problems.iter().any(|p| p.contains("cap of 11 bytes"))),
+        "{err:?}"
+    );
+}
+
+/// Codex r1 M5 (09c; spec C1 as amended in round-1 triage): at the smallest supported
+/// `max_reply_bytes`, an escape-heavy mismatch (64 `<` in the query and the template, six bytes
+/// each as sent) still reaches B whole in the re-ask, with its offset, not replaced by a count.
+#[tokio::test]
+async fn seed_mismatch_keeps_its_offset_at_minimum_reply_cap() {
+    let noise = "<".repeat(64);
+    let query = format!("{noise} Add 1 to 2.");
+    let iso = Isolation {
+        input: query.clone(),
+        expected_output: "3".into(),
+    };
+    let template = format!("X{} Add {{{{1}}}} to {{{{2}}}}.", "<".repeat(63));
+    let reply = typed_reply(json!({"template": template, "parameters": [
+        {"description": "the first number", "value": 1, "format_example": "1", "valid_range": ""},
+        {"description": "the second number", "value": 2, "format_example": "2", "valid_range": ""}]}));
+    let mut cfg = retries(1);
+    cfg.max_reply_bytes = crate::config::MIN_REPLY_BYTES;
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[&reply, &reply]);
+    let err = (builder(&fake, cfg))
+        .recognize_parameters(&query, &iso, &decomp())
+        .await;
+    assert!(matches!(err, Err(PhaseError::Invalid { .. })), "{err:?}");
+    let reask = reask_problems(&texts(&fake.requests()[1]).remove(2).1);
+    assert_eq!(reask.len(), 1, "{reask:?}");
+    assert!(
+        reask[0].contains("does not give back the query") && reask[0].contains("at query byte 0,"),
+        "{reask:?}"
+    );
+}
+
+/// 09c r2 G1 (reviewer-tests r2-m1): Phase 3's re-ask quotes the template's excerpt when B's
+/// client does not flag it (D68 b withholds only a flagged template), so B sees both sides of
+/// the difference.
+#[tokio::test]
+async fn phase3_reask_quotes_an_unflagged_template() {
+    let query = "What is the sum of 5 and 3?";
+    let iso = Isolation {
+        input: query.into(),
+        expected_output: "8".into(),
+    };
+    let reply = |template: &str| {
+        typed_reply(json!({"template": template, "parameters": [
+            {"description": "the first number", "value": 5, "format_example": "5", "valid_range": ""},
+            {"description": "the second number", "value": 3, "format_example": "3", "valid_range": ""}]}))
+    };
+    let wrong = reply("What is the difference between {{1}} and {{2}}?");
+    let right = reply("What is the sum of {{1}} and {{2}}?");
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[&wrong, &right]);
+    builder(&fake, retries(1))
+        .recognize_parameters(query, &iso, &decomp())
+        .await
+        .unwrap();
+    let reqs = fake.requests();
+    let problems = reask_problems(&texts(&reqs[1]).remove(2).1);
+    assert!(
+        problems[0].contains("the template has \"difference between")
+            && !problems[0].contains("not quoted"),
+        "{problems:?}"
+    );
+}
+
+/// 09c r2 G2 (reviewer-tests r2-m2): D68 b's backslash form. A template holding a marker split
+/// by a backslash (`sk\-ant-...`) is flagged once its backslashes are left out, so Phase 3's
+/// seed-match problem withholds it.
+#[tokio::test]
+async fn phase3_withholds_a_backslash_split_marker() {
+    let query = "What is the sum of 5 and 3?";
+    let iso = Isolation {
+        input: query.into(),
+        expected_output: "8".into(),
+    };
+    let marker = ["sk\\", "ant", "api03", "SYNTHETIC"].join("-");
+    let template = format!("What is the difference between {{{{1}}}} and {{{{2}}}}? {marker}");
+    let reply = typed_reply(json!({"template": template, "parameters": [
+        {"description": "the first number", "value": 5, "format_example": "5", "valid_range": ""},
+        {"description": "the second number", "value": 3, "format_example": "3", "valid_range": ""}]}));
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[&reply]);
+    let err = builder(&fake, retries(0))
+        .recognize_parameters(query, &iso, &decomp())
+        .await;
+    let Err(PhaseError::Invalid { problems, .. }) = &err else {
+        panic!("{err:?}")
+    };
+    let all = problems.join(" ");
+    assert!(
+        all.contains("not quoted") && !all.contains("api03"),
+        "{all:?}"
+    );
+}
+
+/// 09c r2 G7 (reviewer-tests n2): a backslash alone does not withhold the template (D68 b
+/// withholds only a template B's client flags in one of its forms), so B still sees both
+/// sides of the difference.
+#[tokio::test]
+async fn phase3_reask_quotes_a_template_with_an_innocent_backslash() {
+    let query = r"What is the sum of 5 and 3 in A\B?";
+    let iso = Isolation {
+        input: query.into(),
+        expected_output: "8".into(),
+    };
+    let reply = |template: &str| {
+        typed_reply(json!({"template": template, "parameters": [
+            {"description": "the first number", "value": 5, "format_example": "5", "valid_range": ""},
+            {"description": "the second number", "value": 3, "format_example": "3", "valid_range": ""}]}))
+    };
+    let wrong = reply(r"What is the difference between {{1}} and {{2}} in A\B?");
+    let right = reply(r"What is the sum of {{1}} and {{2}} in A\B?");
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[&wrong, &right]);
+    builder(&fake, retries(1))
+        .recognize_parameters(query, &iso, &decomp())
+        .await
+        .unwrap();
+    let reqs = fake.requests();
+    let problems = reask_problems(&texts(&reqs[1]).remove(2).1);
+    assert!(
+        problems[0].contains("the template has \"difference between")
+            && !problems[0].contains("not quoted"),
+        "{problems:?}"
+    );
+}

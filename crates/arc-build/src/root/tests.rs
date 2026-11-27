@@ -16,7 +16,7 @@ use crate::test_support::{
     ADD_DESC, ADD_RS, ENTRY_RS, Env, FRACTION, FailOn, GOLDEN, MORNING, MULTIPLY_DESC, MULTIPLY_RS,
     PASS, QUERY, ROOT_DESC, TRANSCRIPT, analysis, body, budget, builder_with, cost_of, data,
     env_with, estimate, extracted, fail, judge_with, phase3_reply, reask_problems, script,
-    seed_texts, system_text, texts,
+    seed_query, seed_texts, system_text, texts,
 };
 
 const TOTAL: &str = "total apples picked";
@@ -73,6 +73,18 @@ impl Case<'_> {
             golden: self.golden,
         }
     }
+}
+
+/// The default case with `query`, which extends [`QUERY`]: the template gets the same tail, so
+/// it still gives the query back (D68 d).
+fn tail_case(query: &str) -> Case<'_> {
+    let tail = query.strip_prefix(QUERY).unwrap();
+    let mut case = Case {
+        query,
+        ..Case::default()
+    };
+    case.analysis.parameters.template.push_str(tail);
+    case
 }
 
 impl Default for Case<'_> {
@@ -154,42 +166,61 @@ fn expected_record(env: &Env) -> EntryRecord {
     }
 }
 
-/// C0 (D67 b): the tested tuples are the distinct value tuples, in slot order, of Stage 1 and
-/// each passing Stage 2 round: at most `1 + N`, integer leaves canonical (`30.0` is `30`).
+/// C0 (D67 b), with 09c's Stage 2 witness rule (D68 d, round-1 triage F1): the tested tuples
+/// are the distinct value tuples, in slot order, of Stage 1 and each passing Stage 2 round
+/// whose values render the seed query back. A round that passes with other values (`30` for
+/// the seed's `24`) is still a passed round, but its tuple is never a fast-accept witness; a
+/// tuple equal to the seed by value (`24.0`) is the seed's.
 #[tokio::test]
-async fn tested_tuples_are_distinct_in_slot_order_and_capped() {
+async fn tested_tuples_are_the_seed_and_the_tuples_that_render_it_back() {
     let env = env();
-    let (seed, thirty) = (phase3_reply(), extracted(30, 0.5));
-    let again = extracted(30.0, 0.5);
-    let o = validate(&[&seed, &thirty, &again], &[PASS; 4], cfg(3, 0), &env).await;
+    let seed = vec![json!(24), json!(0.5)];
+    let (thirty, again) = (extracted(30, 0.5), extracted(24.0, 0.5));
+    assert!(again.contains("24.0"), "{again}");
+    let o = validate(
+        &[&phase3_reply(), &thirty, &again],
+        &[PASS; 4],
+        cfg(3, 0),
+        &env,
+    )
+    .await;
+    // Every round ran (T once per round).
+    assert_eq!(o.t.len(), 3);
     let tested = &passed(o.result).record().tested.clone();
-    let tuple = |m: Value, f: Value| vec![m, f];
-    assert_eq!(
-        tested,
-        &[tuple(json!(24), json!(0.5)), tuple(json!(30), json!(0.5))]
-    );
-    // Equal by value in a number slot too (Codex r1 B2): `2` and `2.0` are one tuple.
-    let (two, two_f) = (extracted(12, 2), extracted(12, 2.0));
-    assert!(two_f.contains("2.0"), "{two_f}");
-    let o = validate(&[&two, &two_f], &[PASS; 4], cfg(2, 0), &env).await;
-    let tested = &passed(o.result).record().tested.clone();
-    assert_eq!(
-        tested,
-        &[tuple(json!(24), json!(0.5)), tuple(json!(12), json!(2))]
-    );
-    // All distinct: 1 + N tuples, Stage 1's first, then the rounds in order.
+    assert_eq!(tested, std::slice::from_ref(&seed));
+    // All rounds with other values: the seed alone.
     let replies = [extracted(30, 0.5), extracted(40, 0.25), extracted(8, 2)];
     let replies: Vec<&str> = replies.iter().map(String::as_str).collect();
     let o = validate(&replies, &[PASS; 4], cfg(3, 0), &env).await;
-    let tested = passed(o.result).record().tested.clone();
-    let want = [
-        (24, json!(0.5)),
-        (30, json!(0.5)),
-        (40, json!(0.25)),
-        (8, json!(2)),
+    assert_eq!(passed(o.result).record().tested, vec![seed]);
+}
+
+/// D68 b's drop of a Stage 2 tuple that may hold a secret, on the validated root itself: since
+/// 09c's witness rule (D68 d) a build keeps a Stage 2 tuple only when it renders the seed query
+/// back, so the drop is shown here. The seed tuple is never dropped; the rest keep their order.
+#[tokio::test]
+async fn drop_tested_keeps_the_seed_and_the_order_of_the_rest() {
+    let o = validate_case(
+        &Case::default(),
+        &[&phase3_reply()],
+        &[PASS, PASS],
+        cfg(1, 0),
+        &env(),
+    )
+    .await;
+    let mut root = passed(o.result);
+    root.record.tested = vec![
+        vec![json!("secret")],
+        vec![json!("a")],
+        vec![json!("secret")],
+        vec![json!("b")],
     ];
-    let want: Vec<Vec<Value>> = want.into_iter().map(|(m, f)| tuple(json!(m), f)).collect();
-    assert_eq!(tested, want);
+    let dropped = root.drop_tested(|t| t[0] == json!("secret"));
+    assert_eq!(dropped, 1);
+    assert_eq!(
+        root.record().tested,
+        vec![vec![json!("secret")], vec![json!("a")], vec![json!("b")]]
+    );
 }
 
 /// A root whose second planned output ("item count") holds the same number as the total.
@@ -318,7 +349,7 @@ async fn passes_and_registers_both_keys() {
     assert_eq!(**by_template, expected_record(&env));
     // By similarity, at or above `min_score`.
     let near_query = QUERY.replace("QUERY-SENTINEL ", "");
-    let near_template = template.replace("TEMPLATE-SENTINEL ", "");
+    let near_template = template.replace("QUERY-SENTINEL ", "");
     for (near, key) in [
         (near_query.as_str(), QUERY),
         (near_template.as_str(), template.as_str()),
@@ -375,6 +406,8 @@ async fn stage1_fail_makes_no_t_call() {
     // A text contract, so the caller checks (D67 a) let the guest see it.
     let text = &mut case.analysis.contracts.parameters[0];
     (text.kind, text.min) = (crate::artifacts::Kind::Text, None);
+    let query = seed_query(&case.analysis);
+    case.query = &query;
     let o = validate_case(&case, &[&phase3_reply()], &[PASS], cfg(3, 2), &env).await;
     let f = failed(o.result);
     assert_eq!(f.stage, RootStage::Correctness);
@@ -488,7 +521,7 @@ async fn t_request_carries_only_specs_and_round() {
         // The schema names `value` (its `$defs`); the messages must not carry Phase 3's values.
         let sent = serde_json::to_string(&req.messages).unwrap() + &system;
         for absent in [
-            "TEMPLATE-SENTINEL",
+            "picks {{1}} apples",
             "TRANSCRIPT-SENTINEL",
             "GOLDEN-SENTINEL",
             "\"value\"",
@@ -549,7 +582,7 @@ async fn first_failing_round_stops_stage2() {
     ));
     let values = json!({MORNING: 14, FRACTION: 0.5});
     assert_eq!(f.extracted.map(Value::Object), Some(values));
-    assert_eq!((o.t.len(), o.j.len()), (3, 4));
+    assert_eq!(o.t.len(), 3);
 }
 
 #[tokio::test]
@@ -810,19 +843,13 @@ async fn registration_all_or_nothing() {
         }
     };
     let root = validated(Case::default()).await;
-    let mut other_template = root_analysis();
-    other_template.parameters.template = "Another {{1}} and {{2}}.".into();
-    let same_query = validated(Case {
-        analysis: other_template,
-        ..Case::default()
-    })
-    .await;
+    // Since D68 d one validation gives a template and the query it gives back, so the
+    // conflicting records are the validated one with another template or another query.
+    let mut same_query = root.clone();
+    same_query.record.template = "Another {{1}} and {{2}}.".into();
     let other_query = "Somebody picks 7 apples and 2 times as many. How many?";
-    let same_template = validated(Case {
-        query: other_query,
-        ..Case::default()
-    })
-    .await;
+    let mut same_template = root.clone();
+    same_template.query = other_query.into();
     let template = expected_record(&env).template;
 
     // The query is taken: the template (registered first on the copy) is not kept either.
@@ -857,6 +884,78 @@ async fn registration_all_or_nothing() {
     assert_eq!(reg.len(), 2);
     assert!(reg.get_exact(QUERY).is_none());
     assert_eq!(reg.get_exact(other_query).unwrap().template, template);
+}
+
+/// 09c C1 (D68 d): a template that does not give back the query (here "loses" for the seed's
+/// "picks") reaches the input check without Phase 3 and fails the attempt there, before any
+/// call.
+#[tokio::test]
+async fn a_template_that_does_not_give_back_the_query_is_caller_error() {
+    let mut case = Case::default();
+    let template = &mut case.analysis.parameters.template;
+    *template = template.replace("picks", "loses");
+    let o = validate_case(&case, &[&phase3_reply()], &[PASS, PASS], cfg(1, 0), &env()).await;
+    match o.result {
+        Err(RootError::InvalidInput { problems }) => {
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert!(
+                problems[0].contains("does not give back the query"),
+                "{problems:?}"
+            );
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert_eq!((o.t.len(), o.j.len()), (0, 0));
+}
+
+/// Codex r1 M2 (09c): as in Phase 3, the seed match runs only on seeds that fit their
+/// contracts, so a seed of the wrong shape (a list for a scalar) is refused by its contract
+/// before it is rendered, and the input check carries that one problem.
+#[tokio::test]
+async fn a_seed_of_the_wrong_shape_is_refused_before_the_seed_match() {
+    let mut case = Case::default();
+    case.analysis.parameters.parameters[0].value = json!([24, 24, 24]);
+    let o = validate_case(&case, &[&phase3_reply()], &[PASS, PASS], cfg(1, 0), &env()).await;
+    let Err(RootError::InvalidInput { problems }) = o.result else {
+        panic!("expected InvalidInput, got {:?}", o.result)
+    };
+    assert!(!problems.is_empty(), "{problems:?}");
+    assert!(
+        problems
+            .iter()
+            .all(|p| !p.contains("does not give back the query")),
+        "{problems:?}"
+    );
+    assert_eq!((o.t.len(), o.j.len()), (0, 0));
+}
+
+/// rust m2, security N1 (09c): root validation's seed match withholds the template with
+/// Phase 3's scan, B's client's (here a client that knows a test key, as a live client knows
+/// its own), not the markers alone.
+#[tokio::test]
+async fn the_seed_match_withholds_a_template_bs_client_flags() {
+    // Built at run time, as `secrets.rs` builds its test keys, so no source line holds it.
+    let key = &["key", "root", "SYNTHETIC", "4242"].concat();
+    let (t_fake, j_fake) = (
+        Arc::new(FakeTransport::new()),
+        Arc::new(FakeTransport::new()),
+    );
+    let c = cfg(1, 0);
+    let roles = RoleConfigs::defaults();
+    let client = LlmClient::fake_with_test_key(roles, Arc::clone(&t_fake), key);
+    let b = Builder::new(Arc::new(client), c.clone(), budget(&c)).unwrap();
+    let j = judge_with(&b, &j_fake, c);
+    let mut case = Case::default();
+    let template = &mut case.analysis.parameters.template;
+    *template = template.replace("picks", &format!("picks {key}"));
+    let library = env().library();
+    let result = (b.validate_root(&case.analysis, case.texts(), &env(), &j, &library)).await;
+    let Err(RootError::InvalidInput { problems }) = result else {
+        panic!("expected InvalidInput, got {result:?}")
+    };
+    let all = problems.join(" ");
+    assert!(all.contains("does not give back the query"), "{all}");
+    assert!(all.contains("not quoted") && !all.contains(key), "{all}");
 }
 
 #[tokio::test]
@@ -990,11 +1089,11 @@ async fn text_caps_are_inclusive_and_in_bytes() {
         at_cap(golden_cap),
         wide(golden_cap),
     );
+    // The accepted query at the cap extends the seed query; the template gets the same tail
+    // (D68 d).
+    let q_at = format!("{QUERY}{}", &q_at[QUERY.len()..]);
     let accepted = [
-        Case {
-            query: &q_at,
-            ..Case::default()
-        },
+        tail_case(&q_at),
         Case {
             golden: &g_at,
             ..Case::default()
@@ -1093,7 +1192,11 @@ async fn escaped_texts_at_the_cap() {
         golden,
         ..Case::default()
     };
-    let at_cap = case(&q, &t, &g);
+    let at_cap = Case {
+        transcript: &t,
+        golden: &g,
+        ..tail_case(&q)
+    };
     let o = validate_case(&at_cap, &[&phase3_reply()], &[PASS, PASS], c.clone(), &env).await;
     passed(o.result);
     let (q1, t1, g1) = (format!("{q}x"), format!("{t}x"), format!("{g}x"));
@@ -1423,6 +1526,8 @@ async fn a_narration_only_difference_is_judged_in_stage2() {
     );
     let mut case = Case::default();
     case.analysis.parameters.parameters[0].value = json!(26);
+    let query = seed_query(&case.analysis);
+    case.query = &query;
     let t = extracted(26, 0.5);
     let o = validate_case(&case, &[&t], &[PASS, &fail(&["no"])], cfg(1, 0), &env).await;
     let f = failed(o.result);

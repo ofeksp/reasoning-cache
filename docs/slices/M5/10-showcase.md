@@ -160,6 +160,9 @@ base). Intended scope, to be refined then:
   criterion "the build summary shows ≥ 3 functions" can only be checked on a real build (10c);
   if the recorded build has fewer, 10c reports it and the seed is changed (another paid run, so
   again the user's go).
+  The seed writes every number in shortest form (`2.5`, not `2.50`; `1000`, not `1,000`) and has
+  scalar values only: Phase 3 refuses a template whose rendering with the seed values does not
+  give back the query exactly (D68 d, M5/09c).
 - **B3** `scripts/showcase [--replay DIR]`: build (replay by default; never live from the
   script unless the user runs it with the 10c command), `arc show`, then `arc serve` on six
   committed variants: the same question, new numbers, reworded, both, a near miss and an

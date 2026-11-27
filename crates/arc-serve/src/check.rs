@@ -18,7 +18,7 @@ use arc_core::{Outputs, Value};
 use crate::Reason;
 use crate::account::{account, text_leaf_refused};
 use crate::error::escaped;
-use crate::render::{render, same_words};
+use crate::render::{render, same_text};
 
 /// Most bytes of the answer value's JSON (E3).
 pub const MAX_ANSWER_BYTES: usize = 1024;
@@ -191,8 +191,8 @@ fn texts_witnessed(entry: &EntryRecord, values: &[Value]) -> bool {
 /// `max_query_bytes` (D5, `render-too-large`); value accounting (D4: `value-not-in-question`
 /// first, then `unexplained-number`). The fast accept is taken only when every slot is a
 /// scalar, the text values taken together equal the text values at the same slots of one
-/// tested tuple (no text slot: always), and the rendering equals the question up to whitespace
-/// (D5 amended in round 3). T is never re-asked.
+/// tested tuple (no text slot: always), and the rendering equals the question exactly apart from
+/// leading and trailing whitespace (D5 amended in round 3; D68 e). T is never re-asked.
 pub fn check(
     entry: &Arc<EntryRecord>,
     question: &str,
@@ -253,7 +253,7 @@ pub fn check(
         .iter()
         .all(|c| c.shape == Shape::Scalar);
     let fast_accept =
-        scalars && texts_witnessed(entry, &values) && same_words(&rendering.text, question);
+        scalars && texts_witnessed(entry, &values) && same_text(&rendering.text, question);
     let rendered = rendering.text;
     Ok(Checked {
         entry: Arc::clone(entry),
@@ -312,8 +312,8 @@ impl Checked {
     }
 
     /// Whether every slot is a scalar, the text values taken together are those of one tested
-    /// tuple at the same slots, and the rendering equals the question up to whitespace (D5
-    /// amended in round 3): no equivalence call.
+    /// tuple at the same slots, and the rendering equals the question exactly apart from leading
+    /// and trailing whitespace (D5 amended in round 3; D68 e): no equivalence call.
     pub fn fast_accept(&self) -> bool {
         self.fast_accept
     }
