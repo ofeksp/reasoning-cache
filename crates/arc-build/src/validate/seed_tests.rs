@@ -448,7 +448,15 @@ fn three_escape_heavy_failure_points_stay_within_the_lone_problem_bound() {
         let v: Vec<Value> = (1..=4).map(|i| json!(i)).collect();
         let p = refused(&template, &v, &q);
         assert_eq!(p.matches("byte ").count(), 3, "{p}");
-        assert!(p.contains("the template has"), "{p}");
+        // All six excerpts quoted, each from its failure point (none withheld).
+        assert!(!p.contains("not quoted"), "{p}");
+        for (t, q) in [("A", "a"), ("C", "c"), ("E", "e")] {
+            assert!(
+                p.contains(&format!("the query has \"{q}"))
+                    && p.contains(&format!("the template has \"{t}")),
+                "{unit:?}: {p}"
+            );
+        }
         let sent = prompts::sent_text_len(&p);
         assert!(
             sent <= crate::phases::LONE_PROBLEM_BYTES,
@@ -465,7 +473,8 @@ fn a_slot_after_a_stray_brace() {
     let five = [json!(5)];
     let r = crate::render::render("Pay {{{1}}} now", &five, 64).unwrap();
     assert_eq!(r.text, "Pay {5} now");
-    let problems = seeded("Pay {{{1}}} now", &five, "Pay {5} now");
+    // A query the rendering does not give back: a seed match run anyway would add a mismatch.
+    let problems = seeded("Pay {{{1}}} now", &five, "Pay {6} now");
     assert!(
         problems.iter().any(|p| p.contains("malformed slot"))
             && !problems.iter().any(|p| p.contains(MISMATCH)),
