@@ -26,12 +26,7 @@ pub struct Loaded {
 }
 
 pub enum HostError {
-    NotFound(String),
-    InvalidJson(String),
-    Limit(String),
-    CalleeFailed(String),
-    Unsupported(String),
-    Llm(String),
+    // six variants, each holding a message `String`
 }
 
 pub enum Error {

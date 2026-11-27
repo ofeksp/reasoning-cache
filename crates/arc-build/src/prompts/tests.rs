@@ -35,13 +35,20 @@ fn signature(line: &str) -> String {
 
 /// The members of the block `line` opens (`… {` at column 0), up to its closing `}` at column
 /// 0: non-empty lines that are no comment or attribute, `pub ` and the trailing `,` dropped.
-fn members<'a>(lines: &mut impl Iterator<Item = &'a str>) -> Vec<String> {
-    let mut members = Vec::new();
+/// Also the block's `// ` comment when the block holds nothing else (the reference's
+/// `HostError`).
+fn members<'a>(lines: &mut impl Iterator<Item = &'a str>) -> (Vec<String>, Option<String>) {
+    let (mut members, mut note) = (Vec::new(), None);
     for line in lines.by_ref() {
         if line == "}" {
-            return members;
+            let note = note.filter(|_| members.is_empty());
+            return (members, note);
         }
         let t = line.trim();
+        if let Some(comment) = t.strip_prefix("// ") {
+            note = Some(comment.to_owned());
+            continue;
+        }
         if t.is_empty() || t.starts_with("//") || t.starts_with("#[") {
             continue;
         }
@@ -71,10 +78,14 @@ fn rust_items(text: &str) -> Vec<String> {
                 "enum"
             };
             let name = rest.trim_end_matches('{').trim();
-            let body = members(&mut lines).join(", ");
-            items.push(format!("{kind} {name} {{ {body} }}"));
+            let (body, note) = members(&mut lines);
+            let mut item = format!("{kind} {name} {{ {} }}", body.join(", "));
+            if let Some(note) = note {
+                item = format!("{item} // {note}");
+            }
+            items.push(item);
         } else if line == "impl Outputs {" {
-            let body = members(&mut lines).join("; ");
+            let body = members(&mut lines).0.join("; ");
             items.push(format!("impl Outputs {{ {body} }}"));
         }
     }
@@ -211,10 +222,21 @@ fn wit_items(wit: &str) -> Vec<String> {
             format!("{}({})", camel(n.trim()), rust_type(t, false))
         })
         .collect();
+    // The reference names no variant (a variant name in the prompt reads like an instruction,
+    // and other tests keep some of those words out of every request); it states their count
+    // and payload, checked here.
+    let words = [
+        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+    ];
+    let count = words[cases.len() - 1];
+    assert!(
+        cases.iter().all(|c| c.ends_with("(String)")),
+        "a host-error case without a string: {cases:?}"
+    );
     vec![
         format!("impl Outputs {{ {} }}", methods.join("; ")),
         format!("struct Loaded {{ {} }}", fields.join(", ")),
-        format!("enum HostError {{ {} }}", cases.join(", ")),
+        format!("enum HostError {{  }} // {count} variants, each holding a message `String`"),
     ]
 }
 
