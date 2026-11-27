@@ -69,9 +69,11 @@ files point there with at most a one-line pointer, and every new rule carries it
 - [ ] A3 `scripts/agent-stats --compare <from>..<to> <from>..<to>` prints the totals of both ranges
       side by side with the difference, for "before/after a change".
 - [ ] A4 **Per agent** (one row per subagent transcript): agent id, role (the meta file's agent
-      type; `unknown` if none), PR (the PR number its own tool calls name most often in
-      `scripts/mark-ready`, `scripts/wait-pr`, `scripts/review-copy`, `scripts/codex-review pr` or
-      `gh pr <verb> <n>` commands; `-` if none), peak and final context (same definition as
+      type when it is a built-in type or a `.claude/agents/<name>.md` of the checkout, else
+      `other`, for A9; `unknown` if none; amended in round 1), PR (the PR number its own tool calls
+      name most often in `scripts/mark-ready`, `scripts/wait-pr`, `scripts/review-copy`,
+      `scripts/codex-review pr` or `gh pr <verb> <n>` invocations, including ones inside `$(...)`,
+      an assignment or quotes, as in `head="$(scripts/wait-pr 301 --ready r1)"`; `-` if none), peak and final context (same definition as
       `scripts/context-budget`: `input_tokens + cache_read_input_tokens +
       cache_creation_input_tokens` of an assistant turn), turns (distinct assistant message ids),
       wall time (first to last record timestamp), and the context at each `scripts/mark-ready` call
@@ -79,7 +81,8 @@ files point there with at most a one-line pointer, and every new rule carries it
       Ties in the PR count go to the lowest PR number; a `gh pr create` without a number counts for
       nothing.
 - [ ] A5 **Per PR** (from `gh`): number of `ready` markers (comments whose whole body is
-      `ready <40-hex sha> <token>`); for each marker, the minutes from the marker to the first report
+      `ready <40-hex sha> <token>` with a token matching the token pattern; any other `ready ...`
+      comment is not a marker); for each marker, the minutes from the marker to the first report
       of each review source posted after it and before the next marker; minutes from the last marker
       to the merge; the merge gate's duration in seconds, from the `total <s>s` of the phase-times
       block in the `**gate-pr:**` comment that says PASSED on the merged head (`gh pr view`'s
@@ -88,11 +91,13 @@ files point there with at most a one-line pointer, and every new rule carries it
       a line starting with `codex review` → `codex`; `lead triage` → `triage`; `gate-pr:` → `gate`;
       otherwise a line containing `reviewer-<type>` or `<type>-reviewer` (`<type>` one of `spec`,
       `tests`, `rust`, `security`) → `<type>`; otherwise a line starting with an optional
-      `round-<n>` word and then `spec review`, `test review`/`tests review`, `rust review` or
-      `security review` → that type. These cover the real forms on PRs 200-226
+      `round-<n>` word, then the type word (`spec`, `test`/`tests`, `rust`, `security`), at most
+      one more word, and `review` → that type. These cover the real forms on PRs 200-226
       (`## reviewer-rust · PR #226 ...`, `## Spec review of <sha> (reviewer-spec)`,
       `**Spec review, round 1, PR #225 ...**`, `## Rust review (reviewer-rust), PR #217`,
-      `## Round-1 Rust review`, `## Security review, PR #226 ...`). Other comments are ignored.
+      `## Round-1 Rust review`, `## Rust quality review` (#213), `## Security review, PR #226
+      ...`). Other comments are ignored. A Markdown fenced code block in a triage comment is
+      literal text: a table inside it is not a triage table (A6).
 - [ ] A6 **Per finding source** (from the PRs' `## Lead triage` comments): for each source,
       findings raised, findings raised by that source alone (only-source), and dispositions. A
       triage table is a Markdown table whose header row is exactly `| # | Source | Finding |
@@ -107,9 +112,14 @@ files point there with at most a one-line pointer, and every new rule carries it
       else `other` ("fixed" → `fix`, "dismissed"/"rejected" → `dismiss`, "deferred"/"deferral" →
       `defer`).
 - [ ] A7 **Totals per role** for the range: number of agents, median, p75 and max peak context,
-      median turns and wall time; and over the range's PRs: median `ready` markers, median and p75
-      last-marker-to-merge minutes, median gate duration, median minutes from marker to report per
-      source. A statistic with no data prints `-`, never 0.
+      median turns and wall time; and over the range's **code PRs**: median `ready` markers, median
+      and p75 last-marker-to-merge minutes, median gate duration, median minutes from marker to
+      report per source. A code PR is one whose PASSED merge-head gate comment names level `full`
+      (`[gate:full]`), or, with no such comment, one with at least one marker; the other PRs
+      (docs, handoffs, proposals: no markers, a seconds-long `gate docs`) are left out of the PR
+      totals and their count is printed (amended in round 1: on real data they made the median
+      0 markers and a 1 s gate). The per-PR section still lists every PR. A statistic with no data
+      prints `-`, never 0.
 - [ ] A8 **Format drift fails clearly.** An assistant record that has `message.usage` but lacks one
       of the three token fields, a `user` or `assistant` record without a parseable timestamp
       (other record types, e.g. `api-request-blob`, need none and are otherwise ignored; "first
@@ -160,7 +170,10 @@ files point there with at most a one-line pointer, and every new rule carries it
       `<report>.failed.log`, one name per input set, so a second failed run with the same inputs
       overwrites the first. Each failed or timed-out run keeps its log under a name unique to that
       run (as the login-check log already is: timestamp and PID), and prints that path. Old logs
-      are not cleaned by this slice (one small file per failed run; a follow-up if it matters).
+      are not cleaned by this slice (one small file per failed run; a follow-up if it matters). A
+      quota exit (75) keeps no log, as before this slice (amended in round 1: keeping it would
+      persist more tool output that can hold secrets); a time-out after a failed first attempt
+      keeps that attempt's log like any failure.
 - [ ] C2 Two `scripts/codex-review` runs with the same inputs at the same time never leave a
       half-written or interleaved saved report: a report appears complete or not at all.
 
