@@ -272,7 +272,12 @@ impl Sandbox {
     /// Builds the seed cache into `<files>/store` with `arc build --replay` on the committed
     /// build fixtures and returns the store.
     pub(crate) fn build_store(&self) -> PathBuf {
-        let store = self.file("store");
+        self.build_store_with(&[], "store")
+    }
+
+    /// [`Self::build_store`] into `<files>/<name>` with `extra` appended to the build.
+    pub(crate) fn build_store_with(&self, extra: &[&str], name: &str) -> PathBuf {
+        let store = self.file(name);
         let mut cmd = self.arc();
         cmd.arg("build");
         for name in ["query", "transcript", "golden"] {
@@ -281,7 +286,8 @@ impl Sandbox {
         cmd.arg("--replay")
             .arg(build_fixtures())
             .arg("--store")
-            .arg(&store);
+            .arg(&store)
+            .args(extra);
         let out = run(&mut cmd);
         assert!(
             out.status.success(),

@@ -219,12 +219,18 @@ fn assert_refused_before_client(f: &Fixture, args: &ServeArgs, needle: &str) {
     assert!(!f.path("state").exists());
 }
 
+/// The hint a trust refusal carries (and no other calibration error).
+const TRUST_HINT: &str =
+    "(a live serve trusts the calibration only when nobody else could have written it)";
+
 #[test]
 fn live_group_writable_calibration_refused_before_client() {
     let f = Fixture::new();
     for mode in [0o620, 0o602, 0o666] {
         std::fs::set_permissions(f.calibration(), std::fs::Permissions::from_mode(mode)).unwrap();
         assert_refused_before_client(&f, &f.args(false), "group or world writable");
+        // 08g review T-m6: the trust hint is shown on a trust refusal.
+        assert_refused_before_client(&f, &f.args(false), TRUST_HINT);
     }
     // The same file is read on a replay serve (free), which then reaches the open.
     let (result, _) = serve(&f, &f.args(true), None);
@@ -239,6 +245,27 @@ fn live_group_writable_calibration_refused_before_client() {
     std::fs::set_permissions(f.calibration(), std::fs::Permissions::from_mode(0o600)).unwrap();
     let (result, read) = serve(&f, &f.args(false), None);
     assert_reached_live_gate(result, &read);
+}
+
+/// 08g review T-m3: a live serve given the calibration as a bare file name
+/// (`--calibration calibration.json`, the working directory its directory) passes the trust
+/// read (the parent of a bare name is the working directory, not the empty path) and reaches
+/// the live gate. nextest runs each test in its own process, so changing the working
+/// directory touches no other test.
+#[test]
+fn live_bare_relative_calibration_name_is_trusted() {
+    let f = Fixture::new();
+    std::env::set_current_dir(f.path("cal")).unwrap();
+    let mut args = f.args(false);
+    args.calibration = PathBuf::from("calibration.json");
+    let (result, read) = serve(&f, &args, None);
+    assert_reached_live_gate(result, &read);
+    // The same bare name in a group-writable working directory is refused.
+    std::fs::set_permissions(f.path("cal"), std::fs::Permissions::from_mode(0o770)).unwrap();
+    let (result, _) = serve(&f, &args, None);
+    let e = result.unwrap_err();
+    assert!(e.message.contains(TRUST_HINT), "{}", e.message);
+    std::fs::set_permissions(f.path("cal"), std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[test]
@@ -283,6 +310,10 @@ fn oversized_calibration_and_missing_replay_directory_are_refused() {
     )
     .unwrap();
     assert_refused_before_client(&f, &f.args(false), "larger than its cap of 65536");
+    // A size error is not a trust refusal: no trust hint (08g review T-m6).
+    let (result, _) = serve(&f, &f.args(false), None);
+    let e = result.unwrap_err();
+    assert!(!e.message.contains(TRUST_HINT), "{}", e.message);
     std::fs::write(f.calibration(), b"{}").unwrap();
     let mut args = f.args(true);
     args.replay = Some(f.path("no-such-replay"));

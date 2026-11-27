@@ -56,13 +56,19 @@ fn may_contain_within(text: &str, secret: &str, limit: usize) -> bool {
 /// cut-off body included, as [`may_contain`]); and `true` when that scan stops at its work or
 /// depth bound. Unlike [`may_contain`], a text is not refused merely because it is not JSON and
 /// holds a backslash: prose such as LaTeX (`\frac{1}{2}`) is read, not refused. A text that
-/// starts like a JSON object (`{` after whitespace, as a response body does) but does not parse
-/// and holds a backslash keeps [`may_contain`]'s verdict: the scan's reconstruction of a cut-off
-/// member cannot follow an escaped quote inside it (08g Codex r1a 3), so such a text is refused.
+/// starts like a JSON object with a member (`{` then `"`, whitespace allowed around the `{`, as
+/// a response body does) but does not parse and holds a backslash keeps [`may_contain`]'s
+/// verdict: the scan's reconstruction of a cut-off member cannot follow an escaped quote inside
+/// it (08g Codex r1a 3), so such a text is refused. Brace-led LaTeX (`{\frac{1}{2}}`,
+/// `{\bf Step 1} …`) has no `"` after its `{` and is read as prose (08g review S-m1/R-m1).
 pub(crate) fn prose_may_contain(text: &str, found: &dyn Fn(&str) -> bool) -> bool {
     let mut scan = Scan::new(scan_limit(text.len()));
     let failed = scan.body(text).is_err();
-    let cut_body = text.trim_start().starts_with('{') && text.contains('\\');
+    let cut_body = text
+        .trim_start()
+        .strip_prefix('{')
+        .is_some_and(|rest| rest.trim_start().starts_with('"'))
+        && text.contains('\\');
     (failed && (scan.incomplete || cut_body))
         || found(text)
         || found(&unescape(text))

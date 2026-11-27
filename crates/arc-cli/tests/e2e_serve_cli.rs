@@ -149,6 +149,19 @@ fn g4_replayed_serves_hit_and_fall_back_as_scripted() {
             case.name
         );
         assert_eq!(field(stdout, "coverage"), Some(coverage), "{stdout}");
+        // The seed guest's named result and narration reach stdout (08g Codex r4 C8).
+        assert_eq!(
+            field(stdout, "result"),
+            Some(format!("total apples picked = {answer}.0").as_str()),
+            "{}: {stdout}",
+            case.name
+        );
+        let narration = format!("narration In total she picks {answer} apples.");
+        assert!(
+            lines.contains(&narration.as_str()),
+            "{}: {stdout}",
+            case.name
+        );
         let (total, target, source) = costs(stdout);
         assert_eq!(source, None, "{}: S was not asked", case.name);
         assert_eq!(target, t_calls * one_t, "{}: T calls", case.name);
@@ -231,6 +244,28 @@ fn g4_replayed_serves_hit_and_fall_back_as_scripted() {
         Value::Bool(true),
         "{}",
         records[1]
+    );
+}
+
+/// G2 (08g review T-m1): the "source differs" note is on stderr when the manifest declares no
+/// S model (a store built without `--source-model`), and not when it declares the serve's own
+/// S (`claude-opus-5-5`, the S default).
+#[test]
+fn source_differs_note_only_when_the_manifest_does_not_declare_s() {
+    let sandbox = Sandbox::new();
+    let store = sandbox.build_store();
+    let out = sandbox.serve(&store, REWORDED.name, &[]);
+    assert_served(&out, REWORDED.name);
+    let note = "arc serve: note: the source model (or its fallback chain) differs from the one \
+                the cache's manifest declares (or the manifest declares none)";
+    assert!(text(&out.stderr).contains(note), "{}", text(&out.stderr));
+    let declared = sandbox.build_store_with(&["--source-model", "claude-opus-5-5"], "declared");
+    let out = sandbox.serve(&declared, REWORDED.name, &[]);
+    assert_served(&out, REWORDED.name);
+    assert!(
+        !text(&out.stderr).contains("differs"),
+        "{}",
+        text(&out.stderr)
     );
 }
 

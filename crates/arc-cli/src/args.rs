@@ -79,8 +79,9 @@ usage: arc build --query FILE --transcript FILE --golden FILE [--store DIR] [--r
                      ids, counts, durations and fixed names: never prompts, replies or keys
   --source-model ID  the model that wrote --transcript (S), recorded in the cache's
                      provenance as given (default: unknown); [A-Za-z0-9._:-], 1 to 64
-                     characters, and never anything shaped like an API key or token (a
-                     refused value is not shown)
+                     characters; refused when it holds an Anthropic key marker (sk-ant-,
+                     x-api-key) or a Hugging Face token (hf_ then 20 or more letters or
+                     digits); a refused value is not shown
 
 Without --replay the build is paid: it needs ARC_LIVE=1, ANTHROPIC_API_KEY and ARC_BUDGET_USD
 (the budget guard), and the build's own cost cap applies on top. It compiles model-written Rust
@@ -400,6 +401,9 @@ fn clap_error(e: clap::Error) -> UsageError {
 ///   arguments (`arc - build …` would drop the build).
 /// - The first argument before the subcommand that is not a flag must name a subcommand: an
 ///   unknown one is refused here, named and escaped (clap names no non-UTF-8 one).
+/// - A flag before the subcommand that `arc` itself does not take (only `-h`/`--help`) is
+///   refused here, naming the flag alone: skipped, its separated value would be taken as the
+///   subcommand and named (`arc --source-model TOKEN build` echoed TOKEN, 08g Codex r4 C1).
 fn check_raw(cmd: &ClapCommand, args: &[OsString]) -> Result<(), UsageError> {
     let mut cmd = cmd;
     let mut rest = args.iter();
@@ -419,6 +423,9 @@ fn check_raw(cmd: &ClapCommand, args: &[OsString]) -> Result<(), UsageError> {
                 .find_subcommand(arg)
                 .ok_or_else(|| usage(format!("unknown subcommand {}", safe_os(arg))))?;
             continue;
+        }
+        if top {
+            unknown_top_flag(cmd, arg)?;
         }
         let Some(name) = arg.to_str().and_then(|a| a.strip_prefix("--")) else {
             continue;
@@ -442,6 +449,31 @@ fn check_raw(cmd: &ClapCommand, args: &[OsString]) -> Result<(), UsageError> {
         }
     }
     Ok(())
+}
+
+/// `arg` (a flag before the subcommand) refused unless `cmd` takes it: a long flag by its
+/// name (before any `=`), a short cluster by each of its letters. Only the flag is named,
+/// escaped (as clap would): never an attached value.
+fn unknown_top_flag(cmd: &ClapCommand, arg: &OsStr) -> Result<(), UsageError> {
+    let text = arg.to_string_lossy();
+    if let Some(long) = text.strip_prefix("--") {
+        let name = long.split_once('=').map_or(long, |(name, _)| name);
+        if cmd.get_arguments().any(|a| a.get_long() == Some(name)) {
+            return Ok(());
+        }
+        return Err(usage(format!("unknown flag --{}", display_safe(name))));
+    }
+    let shorts = text.strip_prefix('-').unwrap_or_default();
+    match shorts
+        .chars()
+        .find(|c| !cmd.get_arguments().any(|a| a.get_short() == Some(*c)))
+    {
+        Some(c) => Err(usage(format!(
+            "unknown flag -{}",
+            display_safe(c.encode_utf8(&mut [0; 4]))
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// An id the matches do not hold: a parser bug, an error and never "absent".
@@ -1763,9 +1795,27 @@ mod tests {
         let mut list = REQUIRED.to_vec();
         list.extend(["--source-model", "hf_model-7b"]);
         assert_eq!(build(&list).source_model.as_deref(), Some("hf_model-7b"));
+        // The `hf_` boundary, after a prefix (08g review T-m5): 19 letters or digits pass,
+        // 20 are a token.
+        let short = format!("model-hf_{}", "a".repeat(HF_MIN_TAIL - 1));
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--source-model", &short]);
+        assert_eq!(build(&list).source_model.as_deref(), Some(short.as_str()));
+        let token = format!("model-hf_{}", "a".repeat(HF_MIN_TAIL));
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--source-model", &token]);
+        let e = err(args(&list));
+        assert!(e.contains("may hold a credential"), "{e}");
+        assert!(!e.contains(&token), "{e}");
         // Not echoed as another flag's missing value (08g Codex r1a 2), nor in another
-        // subcommand where the flag is unknown.
+        // subcommand where the flag is unknown, nor before the subcommand, attached or
+        // separated (08g Codex r4 C1: the value was taken as the subcommand and named).
         for list in [
+            vec!["--source-model", "SYNTHETIC_SENTINEL", "build"],
+            vec!["--source-model", "SYNTHETIC_SENTINEL"],
+            vec!["--store", "SYNTHETIC_SENTINEL", "serve"],
+            vec!["-s", "SYNTHETIC_SENTINEL", "build"],
+            vec!["--help", "--source-model", "SYNTHETIC_SENTINEL", "build"],
             vec!["build", "--query", "--source-model=SYNTHETIC_SENTINEL"],
             vec!["build", "--store", "--source-model", "SYNTHETIC_SENTINEL"],
             vec!["serve", "--source-model=SYNTHETIC_SENTINEL"],

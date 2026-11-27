@@ -127,6 +127,19 @@ async fn latex_inputs_pass_live_input_scan() {
                 panic!("{which:?} {}: {e}", SLOTS[slot]);
             }
         }
+        // Brace-led LaTeX (a `{` first, then a backslash, not a `"`): not a cut-off body, so
+        // read as prose (08g review S-m1/R-m1).
+        for text in [
+            r"{\frac{1}{2}}",
+            r" {\bf Step 1} x = \sqrt{2}",
+            "{\n  \\bf Step 1} so \\frac{1}{2}",
+        ] {
+            for (slot, what) in SLOTS.into_iter().enumerate() {
+                if let Err(e) = check_inputs(with_slot(slot, text), &rig.env) {
+                    panic!("{which:?} {what} {text:?}: {e}");
+                }
+            }
+        }
     }
 }
 

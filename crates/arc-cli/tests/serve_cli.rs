@@ -201,6 +201,19 @@ fn invalid_source_model_leaves_fresh_state_directory_untouched() {
         assert!(!err.contains(bad), "{bad} echoed: {err}");
         assert!(s.snapshot().is_empty(), "{bad}: {:?}", s.snapshot());
     }
+    // Before the subcommand, separated (08g Codex r4 C1): the value is not taken as the
+    // subcommand and named.
+    let s = Sandbox::new();
+    let out = run(s
+        .arc()
+        .args(["--source-model", "SYNTHETIC_SENTINEL", "build"]));
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        !stderr(&out).contains("SYNTHETIC_SENTINEL"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(s.snapshot().is_empty());
 }
 
 /// G1: missing flags and `--embedder recorded` without `--replay` are usage errors (exit 2),
