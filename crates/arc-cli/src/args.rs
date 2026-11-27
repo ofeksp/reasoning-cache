@@ -1796,12 +1796,12 @@ mod tests {
         list.extend(["--source-model", "hf_model-7b"]);
         assert_eq!(build(&list).source_model.as_deref(), Some("hf_model-7b"));
         // The `hf_` boundary, after a prefix (08g review T-m5): 19 letters or digits pass,
-        // 20 are a token.
-        let short = format!("model-hf_{}", "a".repeat(HF_MIN_TAIL - 1));
+        // 20 are a token (literal lengths: the help text documents 20; r5 Codex 3).
+        let short = format!("model-hf_{}", "a".repeat(19));
         let mut list = REQUIRED.to_vec();
         list.extend(["--source-model", &short]);
         assert_eq!(build(&list).source_model.as_deref(), Some(short.as_str()));
-        let token = format!("model-hf_{}", "a".repeat(HF_MIN_TAIL));
+        let token = format!("model-hf_{}", "a".repeat(20));
         let mut list = REQUIRED.to_vec();
         list.extend(["--source-model", &token]);
         let e = err(args(&list));

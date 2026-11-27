@@ -248,8 +248,8 @@ fn g4_replayed_serves_hit_and_fall_back_as_scripted() {
 }
 
 /// G2 (08g review T-m1): the "source differs" note is on stderr when the manifest declares no
-/// S model (a store built without `--source-model`), and not when it declares the serve's own
-/// S (`claude-opus-5-5`, the S default).
+/// S model (a store built without `--source-model`) or another one, and not when it declares
+/// the serve's own S (`claude-opus-5-5`, the S default).
 #[test]
 fn source_differs_note_only_when_the_manifest_does_not_declare_s() {
     let sandbox = Sandbox::new();
@@ -267,6 +267,11 @@ fn source_differs_note_only_when_the_manifest_does_not_declare_s() {
         "{}",
         text(&out.stderr)
     );
+    // A declared S other than the serve's: the note again (r5 Codex 4).
+    let other = sandbox.build_store_with(&["--source-model", "claude-other-1"], "other");
+    let out = sandbox.serve(&other, REWORDED.name, &[]);
+    assert_served(&out, REWORDED.name);
+    assert!(text(&out.stderr).contains(note), "{}", text(&out.stderr));
 }
 
 /// G5 (F2): the record's raw part (here the question) is written only with

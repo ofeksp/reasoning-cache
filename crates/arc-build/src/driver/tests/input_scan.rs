@@ -63,6 +63,12 @@ fn split_body(key: &str) -> String {
     )
 }
 
+/// [`split_body`] as the contents of a JSON string (escaped, without the outer quotes).
+fn escaped_split_body(key: &str) -> String {
+    let quoted = serde_json::to_string(&split_body(key)).unwrap();
+    quoted[1..quoted.len() - 1].to_owned()
+}
+
 /// 08g Codex r1a 3: [`split_body`] cut off inside its second text block, after an escaped
 /// quote, so the scan's reconstruction of the unfinished member loses the second half.
 fn cut_split_body(key: &str) -> String {
@@ -175,6 +181,9 @@ async fn test_key_in_prose_input_still_refused() {
                 format!(r#"{{"note": "{}"}}"#, first_escaped(secret)),
             ),
             ("split across text blocks", split_body(secret)),
+            // r5 Codex 1: the split body copied out of a JSON string field, its quotes still
+            // escaped (`{\"id\":…`).
+            ("split, JSON-escaped", escaped_split_body(secret)),
             (
                 "split, cut off after an escaped quote",
                 cut_split_body(secret),

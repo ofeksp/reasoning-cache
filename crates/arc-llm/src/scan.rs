@@ -61,7 +61,20 @@ fn may_contain_within(text: &str, secret: &str, limit: usize) -> bool {
 /// verdict: the scan's reconstruction of a cut-off member cannot follow an escaped quote inside
 /// it (08g Codex r1a 3), so such a text is refused. Brace-led LaTeX (`{\frac{1}{2}}`,
 /// `{\bf Step 1} …`) has no `"` after its `{` and is read as prose (08g review S-m1/R-m1).
+/// The unescaped form, when it differs, gets the same whole verdict (the body scan included),
+/// so a response body copied out of a JSON string with its quotes still escaped (`{\"id\":…`)
+/// is scanned as the body it decodes to (08g r5 Codex 1).
 pub(crate) fn prose_may_contain(text: &str, found: &dyn Fn(&str) -> bool) -> bool {
+    if prose_verdict(text, found) {
+        return true;
+    }
+    let decoded = unescape(text);
+    decoded != text && prose_verdict(&decoded, found)
+}
+
+/// [`prose_may_contain`] on `text` as it stands: `found` on it and on every string the
+/// bounded response-body scan finds, or the scan stopped at its bound, or a cut-off body.
+fn prose_verdict(text: &str, found: &dyn Fn(&str) -> bool) -> bool {
     let mut scan = Scan::new(scan_limit(text.len()));
     let failed = scan.body(text).is_err();
     let cut_body = text
@@ -69,10 +82,7 @@ pub(crate) fn prose_may_contain(text: &str, found: &dyn Fn(&str) -> bool) -> boo
         .strip_prefix('{')
         .is_some_and(|rest| rest.trim_start().starts_with('"'))
         && text.contains('\\');
-    (failed && (scan.incomplete || cut_body))
-        || found(text)
-        || found(&unescape(text))
-        || scan.texts().any(found)
+    (failed && (scan.incomplete || cut_body)) || found(text) || scan.texts().any(found)
 }
 
 /// The scan work bound for a fixture of `len` bytes (D50 b).
