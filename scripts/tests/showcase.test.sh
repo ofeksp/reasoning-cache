@@ -81,7 +81,8 @@ cp "$here/showcase/transcript.txt" "$t/transcript.txt"
 # hold-<sub> / hold-serve-NN (once: writes a line to $t/held.fifo, then waits for a line on
 # $t/release.fifo; see hold_open),
 # no-calibrate (calibrate --help fails), record-fixtures (serve --help
-# lists it). Each call: $t/log/NNN/{argv,env}.
+# lists it), help.hook (a one-shot script run by `calibrate --help`: the live refusals, after the
+# checks of DIR and before the snapshot). Each call: $t/log/NNN/{argv,env}.
 cat >"$t/bin/arc" <<EOF
 #!/bin/bash
 T="$t"
@@ -91,7 +92,7 @@ mkdir -p "$T/log"
 n=$(( $(cat "$T/log/n" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$T/log/n"
 d="$T/log/$(printf %03d "$n")"; mkdir "$d"
 printf '%s\n' "$@" >"$d/argv"
-for v in ARC_BUDGET_USD ARC_RECORD ARC_FIXTURES_DIR HOME RUSTUP_HOME CARGO_HOME; do
+for v in ARC_BUDGET_USD ARC_RECORD ARC_FIXTURES_DIR HOME RUSTUP_HOME CARGO_HOME ARC_RUN_ID; do
   if [ -n "${!v+x}" ]; then echo "$v=${!v}"; else echo "$v unset"; fi
 done >"$d/env"
 if [ -n "${ANTHROPIC_API_KEY+x}" ]; then echo "key set"; else echo "key unset"; fi >>"$d/env"
@@ -99,6 +100,7 @@ arg() { local want="$1"; shift; while [ $# -gt 0 ]; do [ "$1" = "$want" ] && { e
 sub="${1:-}"
 [ "${2:-}" = --help ] || [ "$sub" = --help ] && {
   [ "$sub" = calibrate ] && [ -e "$T/ctl/no-calibrate" ] && exit 2
+  [ "$sub" = calibrate ] && mv "$T/ctl/help.hook" "$T/ctl/help.hook.ran" 2>/dev/null && bash "$T/ctl/help.hook.ran"
   [ "$sub" = serve ] && [ -e "$T/ctl/record-fixtures" ] && echo "  --record-fixtures"
   [ "$sub" = --help ] && [ -e "$T/ctl/arc-broken" ] && exit 1
   exit 0; }
@@ -239,6 +241,8 @@ want = ["01-solve", "02-build", "03-show", "04-calibrate"] + [f"{i + 5:02d}-serv
 assert j["format"] == "arc-showcase-run" and j["version"] == 1 and j["mode"] == "replay", j
 assert re.fullmatch(r"[0-9a-f]{40}", j["head"]) and j["dirty"] is False and j["replay"].endswith("/fx"), j
 assert j["steps"] == want, j["steps"]
+assert j["demo_dir"] == "demo/showcase", j  # M5/12 B2d
+assert list(j) == ["format", "version", "mode", "head", "dirty", "replay", "demo_dir", "steps"], list(j)
 assert sorted(os.listdir(f"{r}/steps")) == want
 for s in want:
     assert sorted(os.listdir(f"{r}/steps/{s}")) == ["argv", "ms", "status", "stderr", "stdout"], s
@@ -299,7 +303,12 @@ sc -- --replay "$t/fx" --out "$t/runs/r4" --transcript "$t/transcript.txt"
 check "--transcript (replay): no solve step, the file is the build's transcript, no source model" bash -c '
   [[ $1 == 0 ]] && ! grep -qx solve <<<"$2" && cmp -s "$3/transcript.txt" "$4" && cmp -s "$3/inputs/transcript.txt" "$4" &&
   ! grep -qx -- --source-model "$5/argv"' _ "$rc" "$(calls)" "$t/runs/r4" "$t/transcript.txt" "$(call_of build)"
-set_cap() { sed -i.bak "s/^$1=.*/$1=$2/" "$repo/demo/showcase/caps.env" && rm "$repo/demo/showcase/caps.env.bak"; }
+# commits the change: live mode refuses an input that differs from HEAD (M5/12 B2b)
+set_cap() {
+  sed -i.bak "s/^$1=.*/$1=$2/" "$repo/demo/showcase/caps.env" && rm "$repo/demo/showcase/caps.env.bak"
+  git -C "$repo" diff --quiet -- demo/showcase/caps.env ||
+    git -C "$repo" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qm caps -- demo/showcase/caps.env
+}
 set_cap SOLVE_STEP transcript
 reset
 sc -- --replay "$t/fx" --out "$t/runs/r5"
@@ -453,6 +462,13 @@ for step in solve build serve-02; do
   check "live stop rule: a failing $step ends the run (exit 1, no later paid step)" \
     test "$rc" = 1 -a "$(paid_calls | tr '\n' ' ')" = "$want "
 done
+reset; touch "$t/ctl/record-fixtures"; echo 143 >"$t/ctl/rc-show"
+sc "${live_env[@]}" -- --live --out "$t/runs/stop-show"
+check "a show ended by a signal (143) ends the live run: exit 1, no calibrate or serve (fix r2 row 5)" \
+  test "$rc" = 1 -a "$(paid_calls | tr '\n' ' ')" = "solve build " -a -n "$(calls | grep -x show)"
+reset; touch "$t/ctl/record-fixtures"
+sc "${live_env[@]}" show_rc=143 -- --live --out "$t/runs/show-env"
+check "an inherited show_rc does not end a run whose show passed (Codex r2 M7)" test "$rc" = 0 -a -n "$(calls | grep -x calibrate)"
 reset
 echo 1 >"$t/ctl/rc-build"
 sc -- --replay "$t/fx" --out "$t/runs/fb"
@@ -499,7 +515,7 @@ check "--serves-only refuses a replay run in live mode (exit 2, nothing paid, th
   [[ $1 == 2 && -z $2 ]] && grep -q "is a replay run; resume it in that mode" "$3" && [[ ! -e "$4/lock" ]]' \
   _ "$rc" "$(paid_calls)" "$t/out" "$t/runs/r2"
 # security M1: live --serves-only takes caps and variants from demo/showcase, never the snapshot
-for f in caps.env variants.tsv dev.tsv variants/03-reworded.txt; do
+for f in caps.env variants.tsv dev.tsv variants/03-reworded.txt query.txt golden.txt; do # fix r2 row 2: query, golden
   rm -rf "$t/runs/lfx"; cp -R "$t/runs/lf" "$t/runs/lfx"
   if [[ $f == caps.env ]]; then
     sed -i.bak 's/^SERVE_CAP_USD=.*/SERVE_CAP_USD=500/' "$t/runs/lfx/inputs/caps.env" && rm "$t/runs/lfx/inputs/caps.env.bak"
@@ -759,6 +775,14 @@ sc -- --replay "$t/fx" --serves-only "$t/runs/ks"
 check "--serves-only after an interrupted show: show again (no build), then calibrate and the serves; the page has the cache" bash -c '
   [[ $1 == 0 ]] && [[ "$2" == "show $(printf "serve %.0s" 1 2 3 4 5 6 7)" ]] && [[ -f "$3/steps/03-show/status" ]] &&
   grep -q "\"04-calibrate\"" "$3/run.json" && grep -q "functions: 1" "$3/report.html"' _ "$rc" "$(calls | tr '\n' ' ')" "$t/runs/ks"
+# fix r3 row 5 (reviewer-tests M1): a show ended by a signal on resume ends the run before the paid steps
+reset; touch "$t/ctl/kill-show"
+{ sc -- --replay "$t/fx" --out "$t/runs/ks2"; } 2>/dev/null
+rmdir "$t/runs/ks2/lock" 2>/dev/null || true
+reset; echo 143 >"$t/ctl/rc-show"
+sc -- --replay "$t/fx" --serves-only "$t/runs/ks2"
+check "--serves-only: a show ended by a signal (143) on resume ends the run (exit 1, no calibrate or serve; fix r3 row 5)" \
+  test "$rc" = 1 -a "$(calls | tr '\n' ' ')" = "show "
 # Codex r2 #1: an unlisted name is never printed (newline, terminal control)
 rm -rf "$t/runs/kn"; cp -R "$t/runs/r2" "$t/runs/kn"; mkdir "$t/runs/kn/steps/09-x"$'\n\e[31m'"FORGED"
 reset
@@ -827,6 +851,246 @@ reset
 sc -- --replay "$t/fx" --serves-only "$t/runs/kz"
 check "R11 --serves-only refuses an unlisted '12-serve-07<LF>' directory (exit 2, nothing moved)" \
   test "$rc" = 2 -a ! -e "$t/log" -a ! -e "$t/runs/kz/superseded/2"
+
+# --- M5/12 B2, B3: --demo-dir, --check, demo_dir, S's answer as the golden, per-step run ids ------
+commit_all() { git -C "$repo" add -A && git -C "$repo" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qm "$1"; }
+set_alt_cap() {
+  sed -i.bak "s/^$1=.*/$1=$2/" "$repo/demo/alt/caps.env" && rm "$repo/demo/alt/caps.env.bak"
+  git -C "$repo" diff --quiet -- demo/alt/caps.env || commit_all "alt caps"
+}
+# demo/alt: another seed, no golden.txt, every answer `-`, a different query and variant 03
+rm -rf "$repo/demo/alt"; cp -R "$repo/demo/showcase" "$repo/demo/alt"; rm "$repo/demo/alt/golden.txt"
+printf 'Alt seed: 7 crates of 11 pears. How many?' >"$repo/demo/alt/query.txt"
+cp "$repo/demo/alt/query.txt" "$repo/demo/alt/variants/01-same.txt"
+printf 'Alt reworded: 7 crates, 11 pears each.' >"$repo/demo/alt/variants/03-reworded.txt"
+awk -F'\t' 'BEGIN { OFS = "\t" } NR > 1 { $6 = "-" } { print }' "$repo/demo/showcase/variants.tsv" >"$repo/demo/alt/variants.tsv"
+commit_all alt
+set_cap SERVE_RECORD fixtures; set_alt_cap SERVE_RECORD fixtures
+reset
+sc -- --replay "$t/fx" --demo-dir demo/alt --out "$t/runs/alt1"
+run="$t/runs/alt1"
+check "B2a --demo-dir: the snapshot is DIR's files (query, variants), not demo/showcase's" bash -c '
+  [[ $1 == 0 ]] && cmp -s "$2/inputs/query.txt" "$3/demo/alt/query.txt" &&
+  cmp -s "$2/inputs/variants/03-reworded.txt" "$3/demo/alt/variants/03-reworded.txt" &&
+  cmp -s "$2/inputs/variants.tsv" "$3/demo/alt/variants.tsv" && ! cmp -s "$2/inputs/query.txt" "$3/demo/showcase/query.txt"' \
+  _ "$rc" "$run" "$repo"
+check "B2d run.json records demo_dir (relative to the repository)" python3 -I -c '
+import json, sys; j = json.load(open(sys.argv[1])); assert j["demo_dir"] == "demo/alt", j' "$run/run.json"
+check "B3a no golden.txt: S's answer is written to inputs/golden.txt and the build gets it as --golden" bash -c '
+  [[ "$(cat "$1/inputs/golden.txt")" == 437.5 ]] && [[ "$(awk "p{print;exit} \$0==\"--golden\"{p=1}" "$2/argv")" == "$1/inputs/golden.txt" ]]' \
+  _ "$run" "$(call_of build)"
+check "B3b answer - is compared on outcome and path only: no mismatch, the line says the sweep checks it" bash -c '
+  ! grep -q mismatch "$1" && [[ $(grep -c "^variant .*(answer checked by the sweep)$" "$1") == 7 ]] &&
+  grep -qx "variant 02 new numbers: expected hit, got hit, answer 680.0 (answer checked by the sweep)" "$1"' _ "$t/out"
+printf '%s\n' "$eq_trace" >"$t/ctl/serve-01.err"
+sc -- --replay "$t/fx" --demo-dir demo/alt --out "$t/runs/alt1p"
+check "B3b answer -: a path mismatch is still flagged" grep -qx \
+  "variant 01 same: expected hit, got hit, answer 437.5 (answer checked by the sweep) mismatch (expected path fast, got path equivalence)" "$t/out"
+reset; echo "answer none" >"$t/ctl/solve.out"
+sc -- --replay "$t/fx" --demo-dir demo/alt --out "$t/runs/alt2"
+check "B3a no golden.txt and S answers none: the run stops before the build (exit 1)" bash -c '
+  [[ $1 == 1 ]] && [[ "$(tr "\n" " " <<<"$2")" == "solve " ]] && [[ ! -e "$3/inputs/golden.txt" ]] && [[ -f "$3/report.html" ]]' \
+  _ "$rc" "$(calls)" "$t/runs/alt2"
+reset; printf 'answer $\\\\boxed{36}$\n' >"$t/ctl/solve.out" # arc solve escaped S's `\`: the line holds `\\`
+sc -- --replay "$t/fx" --demo-dir demo/alt --out "$t/runs/alt2e"
+check "B3a no golden.txt and an escaped answer (a backslash): the run stops before the build (fix r2 row 7)" bash -c '
+  [[ $1 == 1 ]] && [[ "$(tr "\n" " " <<<"$2")" == "solve " ]] && [[ ! -e "$3/inputs/golden.txt" ]] && grep -q "holds a backslash" "$4"' \
+  _ "$rc" "$(calls)" "$t/runs/alt2e" "$t/out"
+golden_refused() { python3 -I -c 'import json, sys; sys.exit(json.load(open(sys.argv[1])).get("golden_refused") != sys.argv[2])' "$1/run.json" "$2"; }
+check "B3a an escaped answer: run.json records golden_refused backslash (fix r3 row 2)" golden_refused "$t/runs/alt2e" backslash
+reset; printf 'answer %s\xe2\x80\xa6[cut]\n' "$(head -c 1020 /dev/zero | tr '\0' 7)" >"$t/ctl/solve.out" # arc solve cut it at 1024 bytes
+sc -- --replay "$t/fx" --demo-dir demo/alt --out "$t/runs/alt2cut"
+check "B3a no golden.txt and a cut answer (arc's cut marker): the run stops before the build, no altered golden (fix r3 row 2)" bash -c '
+  [[ $1 == 1 ]] && [[ "$(tr "\n" " " <<<"$2")" == "solve " ]] && [[ ! -e "$3/inputs/golden.txt" ]] && grep -q "cut marker" "$4"' \
+  _ "$rc" "$(calls)" "$t/runs/alt2cut" "$t/out"
+check "B3a a cut answer: run.json records golden_refused cut (fix r3 row 2)" golden_refused "$t/runs/alt2cut" cut
+reset; echo "answer none" >"$t/ctl/solve.out"
+sc -- --replay "$t/fx" --demo-dir demo/alt --out "$t/runs/alt2n"
+check "B3a S answers none: no golden_refused in run.json (a stop, not a result)" python3 -I -c '
+import json, sys; sys.exit("golden_refused" in json.load(open(sys.argv[1])))' "$t/runs/alt2n/run.json"
+reset; printf 'S thinks\n' >"$t/ctl/solve.out"
+sc -- --replay "$t/fx" --demo-dir demo/alt --out "$t/runs/alt2b"
+check "B3a no golden.txt and no answer line: the run stops before the build (exit 1)" test "$rc" = 1 -a "$(calls | tr '\n' ' ')" = "solve "
+set_alt_cap SOLVE_STEP transcript
+reset
+sc -- --replay "$t/fx" --demo-dir demo/alt --out "$t/runs/alt3" --transcript "$t/transcript.txt"
+check "B3a no golden.txt and SOLVE_STEP=transcript is refused (exit 2, nothing run or created)" \
+  test "$rc" = 2 -a ! -e "$t/log" -a ! -e "$t/runs/alt3"
+set_alt_cap SOLVE_STEP solve
+sc -- --replay "$t/fx" --demo-dir demo/alt --out "$t/runs/alt3b" --transcript "$t/transcript.txt"
+check "B3a no golden.txt and --transcript (no solve step) is refused (exit 2, nothing run)" test "$rc" = 2 -a ! -e "$t/log"
+reset
+sc -- --replay "$t/fx" --demo-dir "$t/nodir" --out "$t/runs/alt4"
+check "B2a a --demo-dir that is not a directory is exit 2" test "$rc" = 2 -a ! -e "$t/log" -a ! -e "$t/runs/alt4"
+rm -rf "$t/outside"; cp -R "$repo/demo/alt" "$t/outside"
+sc -- --replay "$t/fx" --demo-dir "$t/outside" --out "$t/runs/alt5"
+check "B2b replay accepts a DIR outside the repository (recorded by its absolute path)" bash -c '
+  [[ $1 == 0 ]] && python3 -I -c "import json, sys; assert json.load(open(sys.argv[1]))[\"demo_dir\"] == sys.argv[2]" "$2/run.json" "$3"' \
+  _ "$rc" "$t/runs/alt5" "$t/outside"
+# B2c --check: the input checks only, nothing created, the stub never called
+reset
+before="$(find "$t" -path "$t/log" -prune -o -print | sort)"
+sc -- --check --demo-dir demo/alt
+check "B2c --check on a good DIR: exit 0, nothing run or created" bash -c '[[ $1 == 0 && ! -e "$2/log" ]] &&
+  [[ "$(find "$2" -path "$2/log" -prune -o -print | grep -vx "$2/out" | sort)" == "$(grep -vx "$2/out" <<<"$3")" ]]' _ "$rc" "$t" "$before"
+sc -- --check
+check "B2c --check on the default demo/showcase: exit 0" test "$rc" = 0 -a ! -e "$t/log"
+sc -- --check --live --demo-dir demo/alt
+check "B2c --check --live on a committed DIR, no live environment: exit 0 (no key needed)" test "$rc" = 0 -a ! -e "$t/log"
+printf '08\tvariants/07-unrelated.txt\textra\thit\t-\t-\tx\n' >>"$repo/demo/alt/variants.tsv"
+sc -- --check --demo-dir demo/alt
+check "B2c --check refuses a bad variants.tsv (exit 2)" test "$rc" = 2 -a ! -e "$t/log"
+git -C "$repo" checkout -q -- demo
+sc -- --check --demo-dir demo/alt --out "$t/runs/x"
+check "B2c --check takes no --out" test "$rc" = 2 -a ! -e "$t/runs/x"
+# B2b live refusals for DIR: untracked, modified, staged, outside the repository
+live_refused() { # what; files must be in their bad state; args after --
+  local what="$1"; shift
+  reset; touch "$t/ctl/record-fixtures"
+  sc "${live_env[@]}" -- --live "$@" --out "$t/runs/lr"
+  check "B2b live refuses $what (exit 2, nothing run, nothing created)" test "$rc" = 2 -a ! -e "$t/log" -a ! -e "$t/runs/lr"
+  sc -- --check --live "$@"
+  check "B2c --check --live refuses $what too (exit 2)" test "$rc" = 2 -a ! -e "$t/log"
+}
+printf 'x' >"$repo/demo/alt/variants/99-untracked.txt"
+live_refused "an untracked file under DIR" --demo-dir demo/alt
+rm "$repo/demo/alt/variants/99-untracked.txt"
+printf ' ' >>"$repo/demo/alt/query.txt"
+live_refused "a modified input (query.txt)" --demo-dir demo/alt
+git -C "$repo" add demo/alt/query.txt
+live_refused "a staged input (query.txt)" --demo-dir demo/alt
+git -C "$repo" reset -q -- demo; git -C "$repo" checkout -q -- demo
+printf ' ' >>"$repo/demo/showcase/dev.tsv"
+live_refused "a modified input of the default demo/showcase (dev.tsv)"
+git -C "$repo" checkout -q -- demo
+live_refused "a DIR outside the repository" --demo-dir "$t/outside"
+mkdir -p "$repo/demo/ignored"; cp -R "$repo/demo/alt/." "$repo/demo/ignored/"; echo "demo/ignored/" >"$repo/.git/info/exclude"
+live_refused "a DIR whose files are not tracked (ignored by git)" --demo-dir demo/ignored
+rm -rf "$repo/demo/ignored"; : >"$repo/.git/info/exclude"
+mv "$repo/demo/alt/query.txt" "$t/query.keep"; mkfifo "$repo/demo/alt/query.txt"
+reset; sc -- --check --live --demo-dir demo/alt & fpid=$!
+i=0; while kill -0 "$fpid" 2>/dev/null && ((i < 100)); do sleep 0.1; i=$((i + 1)); done
+if kill -0 "$fpid" 2>/dev/null; then kill "$fpid"; : >"$repo/demo/alt/query.txt"; fail "B2b --check --live hangs on a FIFO query.txt (Codex r2 M5)"
+else wait "$fpid" || true; check "B2b --check --live refuses a FIFO query.txt promptly (Codex r2 M5)" grep -q 'not a regular file' "$t/out"; fi
+rm "$repo/demo/alt/query.txt"; mv "$t/query.keep" "$repo/demo/alt/query.txt"
+for flag in skip-worktree assume-unchanged; do # fix r2 row 1: git status cannot see these changes
+  git -C "$repo" update-index "--$flag" demo/alt/caps.env
+  sed -i.bak 's/^BUILD_CAP_USD=.*/BUILD_CAP_USD=10/' "$repo/demo/alt/caps.env" && rm "$repo/demo/alt/caps.env.bak"
+  [[ -z "$(git -C "$repo" status --porcelain -- demo/alt)" ]] || fail "the $flag setup is not hidden from git status"
+  live_refused "a $flag caps.env whose bytes differ from HEAD" --demo-dir demo/alt
+  git -C "$repo" update-index "--no-$flag" demo/alt/caps.env; git -C "$repo" checkout -q -- demo
+done
+# B2b absolute ceilings, live (one over is refused; exactly at the ceiling passes --check --live)
+for c in BUILD_CAP_USD=10.000001:8 SOLVE_CAP_USD=0.500001:0.5 SERVE_CAP_USD=0.500001:0.5; do
+  kv="${c%%:*}"
+  set_alt_cap "${kv%%=*}" "${kv#*=}"
+  live_refused "the ceiling: $kv" --demo-dir demo/alt
+  set_alt_cap "${kv%%=*}" "${c#*:}"
+done
+for c in BUILD_CAP_USD=10 SOLVE_CAP_USD=0.5 SERVE_CAP_USD=0.5; do
+  set_alt_cap "${c%%=*}" "${c#*=}"
+  reset; sc -- --check --live --demo-dir demo/alt
+  check "B2b exactly at the ceiling $c passes --check --live" test "$rc" = 0
+done
+set_alt_cap BUILD_CAP_USD 8
+# fix r3 row 1 (security MJ1): live judges the run's own snapshot (after the copy, before any paid
+# step), not only DIR read earlier; help.hook changes DIR between the two
+snap_refused() { # WHAT GREP: after the hook is set, a live run of demo/alt
+  sc "${live_env[@]}" -- --live --demo-dir demo/alt --out "$t/runs/r3snap"
+  check "B2b live (fix r3 row 1): $1: refused (exit 2), no paid step" \
+    test "$rc" = 2 -a -z "$(paid_calls)" -a -n "$(grep -F -- "$2" "$t/out")" -a ! -e "$t/ctl/help.hook"
+  rm -rf "$t/runs/r3snap"
+}
+alt_commit="git -C '$repo' -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qam window"
+reset; touch "$t/ctl/record-fixtures"; printf '%s\n' "printf ' ' >>'$repo/demo/alt/query.txt'" >"$t/ctl/help.hook"
+snap_refused "query.txt changed after DIR's checks, before the snapshot" "inputs/query.txt differs"
+git -C "$repo" checkout -q -- demo
+reset; touch "$t/ctl/record-fixtures"; printf '%s\n' "perl -pi -e 's/^SERVE_CAP_USD=.*/SERVE_CAP_USD=0.4/' '$repo/demo/alt/caps.env'" >"$t/ctl/help.hook"
+snap_refused "caps.env changed (within the ceilings) after DIR's checks" "inputs/caps.env differs"
+git -C "$repo" checkout -q -- demo
+reset; touch "$t/ctl/record-fixtures"; printf '%s\n' "perl -pi -e 's/^BUILD_CAP_USD=.*/BUILD_CAP_USD=11/' '$repo/demo/alt/caps.env' && $alt_commit" >"$t/ctl/help.hook"
+snap_refused "BUILD_CAP_USD raised over its ceiling and committed after DIR's checks" "over the ceilings"
+git -C "$repo" reset -q --hard HEAD~1
+reset; touch "$t/ctl/record-fixtures"; printf '%s\n' "perl -pi -e 's/^SOLVE_CAP_USD=.*/SOLVE_CAP_USD=0.6/' '$repo/demo/alt/caps.env' && $alt_commit" >"$t/ctl/help.hook"
+snap_refused "SOLVE_CAP_USD raised over its ceiling and committed after DIR's checks" "over the ceilings"
+git -C "$repo" reset -q --hard HEAD~1
+reset; touch "$t/ctl/record-fixtures"; printf '%s\n' "true" >"$t/ctl/help.hook"
+sc "${live_env[@]}" -- --live --demo-dir demo/alt --out "$t/runs/snapok"
+check "B2b live (fix r3 row 1) control: the hook ran, DIR unchanged: every step runs" \
+  test "$rc" = 0 -a -n "$(paid_calls | grep -x build)" -a ! -e "$t/ctl/help.hook"
+# B3c per-step ARC_RUN_ID (live): distinct, saved in the step dir, never the inherited one
+reset; touch "$t/ctl/record-fixtures"
+sc "${live_env[@]}" ARC_RUN_ID=inherited-run-1 -- --live --demo-dir demo/alt --out "$t/runs/rid"
+check "B3c live: every step has its own ARC_RUN_ID, saved in its step dir, never the inherited one" python3 -I - "$t" "$t/runs/rid" "$rc" <<'EOF'
+import os, re, sys
+t, run, rc = sys.argv[1:]
+assert rc == "0", rc
+seen = {}
+for d in sorted(os.listdir(f"{t}/log")):
+    if not d.isdigit(): continue
+    argv = open(f"{t}/log/{d}/argv").read().split("\n")
+    if "--help" in argv or argv[0] == "container-context": continue
+    env = dict(l.split("=", 1) for l in open(f"{t}/log/{d}/env").read().split("\n") if "=" in l)
+    rid = env.get("ARC_RUN_ID")
+    assert rid and rid != "inherited-run-1" and not rid.startswith("live-lite-") and re.fullmatch(r"[A-Za-z0-9._-]{1,128}", rid), (argv[0], rid)
+    seen[rid] = argv[0]
+steps = sorted(os.listdir(f"{run}/steps"))
+ids = {open(f"{run}/steps/{s}/run_id").read().strip() for s in steps}
+assert len(seen) == len(steps) == len(ids) and set(seen) == ids, (seen, ids)
+EOF
+first_ids="$(cat "$t/runs/rid"/steps/*/run_id | sort)"
+reset; touch "$t/ctl/record-fixtures"
+sc "${live_env[@]}" ARC_RUN_ID=inherited-run-1 -- --live --serves-only "$t/runs/rid"
+check "B3c a live resume gives new ids (unique per run)" bash -c '
+  [[ $1 == 0 ]] && [[ -z "$(comm -12 <(printf "%s\n" "$2") <(cat "$3"/steps/*-serve-*/run_id | sort))" ]]' _ "$rc" "$first_ids" "$t/runs/rid"
+reset; touch "$t/ctl/record-fixtures"
+sc "${live_env[@]}" ARC_SHOWCASE_RUN_ID=sw-20261127-01- -- --live --demo-dir demo/alt --out "$t/runs/ridp"
+check "B3c ARC_SHOWCASE_RUN_ID is the prefix of every step's id" bash -c '
+  [[ $1 == 0 ]] && for f in "$2"/steps/*/run_id; do [[ "$(cat "$f")" == sw-20261127-01-?* ]] || exit 1; done' _ "$rc" "$t/runs/ridp"
+for p in "a b" "live-lite-x" "x/y" "$(printf 'p%.0s' {1..65})" ""; do
+  reset
+  sc "ARC_SHOWCASE_RUN_ID=$p" -- --replay "$t/fx" --demo-dir demo/alt --out "$t/runs/ridbad"
+  check "B3c ARC_SHOWCASE_RUN_ID='${p:0:12}' is refused (exit 2, nothing run)" test "$rc" = 2 -a ! -e "$t/log" -a ! -e "$t/runs/ridbad"
+done
+reset
+sc ARC_RUN_ID=inherited-run-1 -- --replay "$t/fx" --demo-dir demo/alt --out "$t/runs/ridr"
+check "B3c replay: an inherited ARC_RUN_ID never reaches a step" bash -c '
+  [[ $1 == 0 ]] && ! grep -q "ARC_RUN_ID=" "$2"/log/*/env' _ "$rc" "$t"
+reset; touch "$t/ctl/record-fixtures" "$t/ctl/kill-build"
+{ sc "${live_env[@]}" -- --live --demo-dir demo/alt --out "$t/runs/ridk"; } 2>/dev/null
+check "B3c the id is saved before the step starts (a killed build's dir has it)" bash -c '
+  [[ -s "$1/steps/02-build/run_id" ]] && grep -qx "ARC_RUN_ID=$(cat "$1/steps/02-build/run_id")" "$2/env"' _ "$t/runs/ridk" "$(call_of build)"
+# B2d resume: --demo-dir must name the recorded DIR; a record without the field is demo/showcase
+reset
+sc -- --replay "$t/fx" --serves-only "$t/runs/alt1" --demo-dir demo/showcase
+check "B2d --serves-only refuses a --demo-dir other than the run's (exit 2, nothing run or moved)" \
+  test "$rc" = 2 -a ! -e "$t/log" -a ! -e "$t/runs/alt1/superseded"
+sc -- --replay "$t/fx" --serves-only "$t/runs/alt1" --demo-dir demo/alt
+check "B2d --serves-only with the run's own --demo-dir resumes" test "$rc" = 0
+rm -rf "$t/runs/old"; cp -R "$t/runs/r2" "$t/runs/old"
+python3 -I -c 'import json,sys; p=sys.argv[1]; j=json.load(open(p)); del j["demo_dir"]; json.dump(j, open(p,"w"))' "$t/runs/old/run.json"
+reset
+sc -- --replay "$t/fx" --serves-only "$t/runs/old" --demo-dir demo/alt
+check "B2d a record without demo_dir (10b1) resumes as demo/showcase: demo/alt refused" test "$rc" = 2 -a ! -e "$t/log"
+sc -- --replay "$t/fx" --serves-only "$t/runs/old" --demo-dir demo/showcase
+check "B2d a record without demo_dir resumes with --demo-dir demo/showcase" test "$rc" = 0
+reset; touch "$t/ctl/record-fixtures"
+sc "${live_env[@]}" -- --live --serves-only "$t/runs/ridp"
+check "B2d live resume of a demo/alt run compares with demo/alt (exit 0)" test "$rc" = 0
+for f in query.txt golden.txt; do # fix r2 row 2: the query, and S's golden against the run's solve
+  rm -rf "$t/runs/ridq"; cp -R "$t/runs/ridp" "$t/runs/ridq"; chmod 700 "$t/runs/ridq"
+  printf 'x' >>"$t/runs/ridq/inputs/$f"
+  reset; touch "$t/ctl/record-fixtures"
+  sc "${live_env[@]}" -- --live --serves-only "$t/runs/ridq"
+  check "B2d live resume refuses a snapshot $f that is not the committed one or S's answer (exit 2, nothing run)" \
+    test "$rc" = 2 -a ! -e "$t/log" -a ! -e "$t/runs/ridq/superseded/2"
+done
+printf ' ' >>"$repo/demo/alt/variants/03-reworded.txt"; commit_all "alt edited"
+reset; touch "$t/ctl/record-fixtures"
+sc "${live_env[@]}" -- --live --serves-only "$t/runs/ridp"
+check "B2d live resume refuses when the recorded DIR's committed file differs from the snapshot (exit 2)" \
+  test "$rc" = 2 -a ! -e "$t/log"
+set_cap SERVE_RECORD off
 
 # --- B3t: the sentinel and the key never reach an artifact ---------------------------------------
 check "no test artifact holds the unrelated sentinel or the key" bash -c \

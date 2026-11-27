@@ -1,0 +1,1 @@
+Lena's suitcase holds 7 scarves, 6 hats, 8 shirts and 1 jacket. She wears a shirt, a hat and a scarf, adding the jacket only if she wants. How many outfits can she put together?

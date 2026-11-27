@@ -1,0 +1,1 @@
+In a queue at the bakery, Rosa counts 9 people in front of her and 14 people behind her. Then 5 more people join the back of the queue. How many people are in the queue now, Rosa included?

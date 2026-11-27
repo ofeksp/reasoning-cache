@@ -1,10 +1,37 @@
 #!/usr/bin/env bash
 # The showcase run (M5/10b1 B3, B3q, B3r; D69 b): solve the seed, build its cache, show it,
-# calibrate, serve every variant of demo/showcase/variants.tsv and write the report page.
+# calibrate, serve every variant of DIR/variants.tsv and write the report page.
 #
-# usage: scripts/showcase [--replay DIR | --live] [--out RUN_DIR] [--arc PATH] [--transcript FILE]
-#        scripts/showcase [--replay DIR | --live] [--arc PATH] --serves-only RUN_DIR
+# usage: scripts/showcase [--replay DIR | --live] [--demo-dir DIR] [--out RUN_DIR] [--arc PATH]
+#                         [--transcript FILE]
+#        scripts/showcase [--replay DIR | --live] [--demo-dir DIR] [--arc PATH] --serves-only RUN_DIR
+#        scripts/showcase --check [--demo-dir DIR] [--live]
 #        scripts/showcase report RUN_DIR [OUT.html]
+#
+#   --demo-dir DIR    the seed's inputs (M5/12 B2): caps.env, query.txt, variants.tsv, dev.tsv,
+#                     the files variants.tsv lists and, optionally, golden.txt (default
+#                     demo/showcase). Without golden.txt the golden is S's answer to the seed,
+#                     written to RUN_DIR/inputs/golden.txt before the build (B3a). Live: DIR is
+#                     inside the repository, every input tracked, nothing modified, staged or
+#                     untracked under DIR, and caps.env within the absolute ceilings
+#                     BUILD_CAP_USD <= 10, SOLVE_CAP_USD <= 0.5, SERVE_CAP_USD <= 0.5,
+#                     SERVE_COUNT <= 12; the same checks run again on the run's own snapshot
+#                     (RUN_DIR/inputs) before any paid step, and the run uses only that snapshot.
+#                     run.json records DIR (`demo_dir`); --serves-only uses the recorded DIR and
+#                     refuses another. An S answer line that is not lossless (a backslash: arc
+#                     solve escaped it; or arc solve's cut marker at its end) is never the golden:
+#                     the run stops before the build and run.json records `golden_refused`
+#   --check           only the input checks (caps, variants, the golden rule; with --live also
+#                     DIR's git state and the ceilings): exit 0 or 2, nothing created, no arc
+#                     command run, no secret read (B2c)
+#   ARC_SHOWCASE_ADMITTED_USD  live: the worst case a caller (scripts/seed-sweep) admitted for
+#                     this seed (B6a: solve, build, every serve and the variant solves, a dollar
+#                     amount); the run refuses (exit 2) before any paid step when its snapshot's
+#                     worst case is above it (M5/12 fix r3, row 1)
+#   ARC_SHOWCASE_RUN_ID  live: the prefix of each step's own ARC_RUN_ID (B3c; default
+#                     `showcase-`; 1 to 64 of A-Z a-z 0-9 . _ -, not `live-lite-...`). The id is
+#                     saved as RUN_DIR/steps/<step>/run_id before the step starts; an inherited
+#                     ARC_RUN_ID never reaches a step
 #
 #   --replay DIR      free, the default: each step replays from DIR/<step> (default
 #                     crates/arc-cli/tests/fixtures/mvp); calibration copies DIR/calibration.json
@@ -18,7 +45,7 @@
 #   --serves-only DIR re-run calibration and the serves on DIR's saved store; the run's
 #                     earlier calibrate/serve steps (and any calibrate/show/serve step left
 #                     unlisted by an interrupted run) move to DIR/superseded/<n>/. Live: the
-#                     caps and variants are demo/showcase's, and DIR/inputs must match them
+#                     caps and variants are the recorded --demo-dir's, and DIR/inputs must match
 #
 # One scripts/showcase per run directory: RUN_DIR/lock is an atomic `mkdir`, taken right after
 # a new RUN_DIR is created, or (--serves-only) once DIR's owner and mode are checked, and
@@ -26,7 +53,7 @@
 # with SIGKILL (or a crash of the machine) leaves it behind: if no scripts/showcase is running,
 # remove RUN_DIR/lock (`rmdir`), then resume.
 #
-# Caps and switches come from demo/showcase/caps.env (data, never sourced); live mode sets
+# Caps and switches come from DIR/caps.env (data, never sourced); live mode sets
 # ARC_BUDGET_USD per step from it (the build: ARC_SHOWCASE_BUILD_CAP, at most BUILD_CAP_USD).
 # The live preflight uses arc's own knobs: ARC_GEMMA_DIR (else models/embeddinggemma-300m)
 # and ARC_CONTAINER_RUNTIME (else docker or podman on PATH), with the image named by
@@ -47,15 +74,16 @@ if [[ "${1:-}" == report ]]; then
   exit
 fi
 
-mode=replay replay="" out="" arc="$repo/target/release/arc" transcript="" serves_only=""
+mode=replay replay="" out="" arc="$repo/target/release/arc" transcript="" serves_only="" demo_dir="" check=0
 while (($#)); do
   case "$1" in
     --live) mode=live; shift ;;
-    --replay|--out|--arc|--transcript|--serves-only)
+    --check) check=1; shift ;;
+    --replay|--out|--arc|--transcript|--serves-only|--demo-dir)
       (($# >= 2)) || die 2 "$1 needs a value"
       case "$1" in
         --replay) replay="$2" ;; --out) out="$2" ;; --arc) arc="$2" ;;
-        --transcript) transcript="$2" ;; --serves-only) serves_only="$2" ;;
+        --transcript) transcript="$2" ;; --serves-only) serves_only="$2" ;; --demo-dir) demo_dir="$2" ;;
       esac
       shift 2 ;;
     *) die 2 "unknown argument: $1 (see the header of scripts/showcase)" ;;
@@ -65,6 +93,12 @@ abspath() { case "$1" in /*) echo "$1" ;; *) echo "$repo/$1" ;; esac; }
 [[ "$mode" == live && -n "$replay" ]] && die 2 "--live and --replay exclude each other"
 [[ -n "$serves_only" && -n "$out" ]] && die 2 "--serves-only names the run; --out is not used"
 [[ -n "$serves_only" && -n "$transcript" ]] && die 2 "--serves-only takes no --transcript"
+((check)) && [[ -n "$out$serves_only$transcript" ]] && die 2 "--check takes no --out, --serves-only or --transcript"
+# B3c: each live step's ARC_RUN_ID is this prefix, this run's tag and the step's name
+run_prefix="${ARC_SHOWCASE_RUN_ID-showcase-}"
+[[ "$run_prefix" =~ ^[A-Za-z0-9._-]{1,64}$ && "$run_prefix" != live-lite-* ]] ||
+  die 2 "ARC_SHOWCASE_RUN_ID must be 1 to 64 of A-Z a-z 0-9 . _ - and not start with live-lite-"
+run_tag="$(date -u +%Y%m%dT%H%M%SZ)-$$-$RANDOM$RANDOM"
 
 # --- caps.env and variants.tsv: strict data checks (B3q, C3) -----------------------------------
 read_caps() { # $1: caps.env; sets the seven values or exits 2
@@ -110,26 +144,94 @@ check_variants() { # $1: inputs dir; sets variants ("id<TAB>file" per validated 
 small_file() { # PATH MAX: a regular file (no symlink) of at most MAX bytes
   [[ -f "$1" && ! -L "$1" ]] && (($(wc -c <"$1") <= $2))
 }
-src="$repo/demo/showcase" # live: always the committed caps and variants, also on resume
-[[ -n "$serves_only" && "$mode" == replay ]] && src="$(abspath "$serves_only")/inputs"
+ceilings() { # B2b: the caps read last within the absolute ceilings, or exit 2
+  awk -v b="$BUILD_CAP_USD" -v s="$SOLVE_CAP_USD" -v v="$SERVE_CAP_USD" 'BEGIN { exit !(b <= 10 && s <= 0.5 && v <= 0.5) }' ||
+    die 2 "live mode: $1 is over the ceilings BUILD_CAP_USD <= 10, SOLVE_CAP_USD <= 0.5, SERVE_CAP_USD <= 0.5"
+}
+set_build_cap() { # the build's ARC_BUDGET_USD: ARC_SHOWCASE_BUILD_CAP, at most the caps read last
+  build_cap="${ARC_SHOWCASE_BUILD_CAP-$BUILD_CAP_USD}" # set but empty is refused, not defaulted
+  [[ "$build_cap" =~ ^[0-9]+(\.[0-9]{1,6})?$ ]] &&
+    awk -v a="$build_cap" -v b="$BUILD_CAP_USD" 'BEGIN { exit !(a > 0 && a <= b) }' ||
+    die 2 "ARC_SHOWCASE_BUILD_CAP must be a dollar amount above 0 and at most $BUILD_CAP_USD"
+}
+# --- the demo directory (B2): every read of the inputs goes through $src ---------------------
+rel_of() { # a resolved directory: its path relative to the repository, else the absolute path
+  case "$1" in "$repo"/?*) echo "${1#"$repo"/}" ;; *) echo "$1" ;; esac
+}
+given=""
+if [[ -n "$demo_dir" ]]; then
+  [[ -d "$demo_dir" ]] || die 2 "--demo-dir: not a directory: $demo_dir"
+  given="$(rel_of "$(cd "$(abspath "$demo_dir")" && pwd -P)")"
+fi
+if [[ -n "$serves_only" ]]; then # B2d: the run's recorded DIR, read before anything else of the run
+  run="$(abspath "$serves_only")"
+  [[ -d "$run/store" && -f "$run/run.json" ]] || die 2 "--serves-only: $run has no saved store"
+  py owned "$run" || exit 1 # owner and mode first: the lock is made only inside a run dir of ours
+  old="$(py meta "$run")" || exit 1 # mode head dirty demo_dir of the run being resumed
+  demo_rel="${old##* }"
+  [[ -z "$given" || "$given" == "$demo_rel" ]] ||
+    die 2 "--serves-only: $run was run with --demo-dir $demo_rel, not $given"
+else
+  demo_rel="${given:-demo/showcase}"
+fi
+[[ "$demo_rel" =~ ^[A-Za-z0-9._/-]+$ ]] || die 2 "--demo-dir: the path may hold only A-Z a-z 0-9 . _ / -"
+case "$demo_rel" in /*) src="$demo_rel" ;; *) src="$repo/$demo_rel" ;; esac
+[[ -n "$serves_only" && "$mode" == replay ]] && src="$run/inputs" # live: the committed DIR, also on resume
 read_caps "$src/caps.env"
 check_variants "$src"
-if [[ -n "$serves_only" && "$mode" == live ]]; then # the run's snapshot must be what is committed
-  for f in caps.env variants.tsv dev.tsv "${variants[@]#*$'\t'}"; do
-    small_file "$(abspath "$serves_only")/inputs/$f" 65536 && cmp -s "$src/$f" "$(abspath "$serves_only")/inputs/$f" ||
-      die 2 "--serves-only: the run's inputs/$f differs from demo/showcase/$f (live resume uses the committed caps and variants)"
+has_golden=0
+[[ -e "$src/golden.txt" || -L "$src/golden.txt" ]] && has_golden=1
+if [[ "$mode" == live ]]; then # B2b, before any arc command: DIR committed, caps within the ceilings
+  case "$src" in "$repo"/?*) ;; *) die 2 "live mode needs a --demo-dir inside the repository: $demo_rel" ;; esac
+  files=(caps.env query.txt variants.tsv dev.tsv "${variants[@]#*$'\t'}")
+  ((has_golden == 0)) || files+=(golden.txt)
+  for f in "${files[@]}"; do
+    git -C "$repo" ls-files --error-unmatch -- "$demo_rel/$f" >/dev/null 2>&1 ||
+      die 2 "live mode: $demo_rel/$f is not tracked by git"
+    # The bytes against the HEAD blob, not the index or git status: a skip-worktree or
+    # assume-unchanged file passes both while it holds an uncommitted cap (M5/12 fix r2, row 1).
+    small_file "$src/$f" 65536 || die 2 "live mode: $demo_rel/$f: not a regular file of at most 64 KiB"
+    git -C "$repo" cat-file blob "HEAD:${src#"$repo"/}/$f" 2>/dev/null | cmp -s - "$src/$f" ||
+      die 2 "live mode: $demo_rel/$f differs from its committed bytes at HEAD (commit it first)"
   done
+  changed="$(git -C "$repo" status --porcelain --untracked-files=all -- "$demo_rel")" || die 2 "live mode: git status failed"
+  [[ -z "$changed" ]] || die 2 "live mode: $demo_rel has modified, staged or untracked files (commit them first)"
+  ceilings "$demo_rel/caps.env"
+  admitted="${ARC_SHOWCASE_ADMITTED_USD-}"
+  [[ -z "${ARC_SHOWCASE_ADMITTED_USD+x}" || "$admitted" =~ ^[0-9]+(\.[0-9]{1,6})?$ ]] ||
+    die 2 "ARC_SHOWCASE_ADMITTED_USD must be a dollar amount"
 fi
-build_cap="${ARC_SHOWCASE_BUILD_CAP-$BUILD_CAP_USD}" # set but empty is refused, not defaulted
-[[ "$build_cap" =~ ^[0-9]+(\.[0-9]{1,6})?$ ]] &&
-  awk -v a="$build_cap" -v b="$BUILD_CAP_USD" 'BEGIN { exit !(a > 0 && a <= b) }' ||
-  die 2 "ARC_SHOWCASE_BUILD_CAP must be a dollar amount above 0 and at most $BUILD_CAP_USD"
+if [[ -n "$serves_only" && "$mode" == live ]]; then # the run's snapshot must be what is committed
+  for f in "${files[@]}"; do # every committed input, query.txt and a committed golden.txt included
+    small_file "$run/inputs/$f" 65536 && cmp -s "$src/$f" "$run/inputs/$f" ||
+      die 2 "--serves-only: the run's inputs/$f differs from $demo_rel/$f (live resume uses the committed inputs)"
+  done
+  if ((has_golden == 0)); then # S's answer is the golden: it must be the run's own solve step's
+    s_step="$(py steps "$run" | grep -E '^[0-9]{2}-solve$' | head -n 1)" || s_step=""
+    [[ -n "$s_step" ]] && small_file "$run/inputs/golden.txt" 65536 && py s-golden-check "$run" "$s_step" ||
+      die 2 "--serves-only: the run's inputs/golden.txt is not its solve step's answer"
+  fi
+fi
+set_build_cap
 solve=1
 [[ "$SOLVE_STEP" == transcript || -n "$transcript" || -n "$serves_only" ]] && solve=0
 [[ "$SOLVE_STEP" == transcript && -z "$transcript" && -z "$serves_only" ]] &&
   die 2 "caps.env says SOLVE_STEP=transcript: --transcript FILE is required"
 [[ -z "$transcript" ]] || small_file "$transcript" 131072 ||
   die 2 "--transcript: not a regular file of at most 128 KiB: $transcript"
+[[ -n "$serves_only" ]] || ((has_golden || solve)) ||
+  die 2 "$demo_rel has no golden.txt: the golden is S's answer, so SOLVE_STEP=transcript and --transcript are refused"
+if ((check)); then # B2c: the inputs' sizes too; nothing is created and no arc command runs
+  for f in caps.env query.txt variants.tsv dev.tsv; do
+    small_file "$src/$f" 65536 || die 2 "$demo_rel/$f: not a regular file of at most 64 KiB"
+  done
+  ((has_golden == 0)) || small_file "$src/golden.txt" 65536 || die 2 "$demo_rel/golden.txt: not a regular file of at most 64 KiB"
+  for v in "${variants[@]}"; do
+    small_file "$src/${v#*$'\t'}" 32768 || die 2 "$demo_rel/${v#*$'\t'}: not a regular file of at most 32 KiB"
+  done
+  echo "showcase: check passed: $demo_rel ($mode)"
+  exit 0
+fi
 
 # --- live refusals (exit 2, nothing run) ------------------------------------------------------
 if [[ "$mode" == live ]]; then
@@ -154,6 +256,8 @@ fi
 # --- the run directory ------------------------------------------------------------------------
 lock="" # set once this process holds RUN_DIR/lock; the EXIT trap removes only that one
 trap '[[ -z "$lock" ]] || rmdir "$lock" 2>/dev/null || true' EXIT
+trap 'exit 130' INT # run after the running step ends; the EXIT trap then releases the lock (M5/12 B4g)
+trap 'exit 143' TERM
 lock_run() { # one script per run directory. mkdir is atomic and fails on any existing name,
   # a symlink included (never followed), so two scripts cannot both pass
   if ! mkdir "$run/lock" 2>/dev/null; then
@@ -162,10 +266,7 @@ lock_run() { # one script per run directory. mkdir is atomic and fails on any ex
   fi
   lock="$run/lock"
 }
-if [[ -n "$serves_only" ]]; then
-  run="$(abspath "$serves_only")"
-  [[ -d "$run/store" && -f "$run/run.json" ]] || die 2 "--serves-only: $run has no saved store"
-  py owned "$run" || exit 1 # owner and mode first: the lock is made only inside a run dir of ours
+if [[ -n "$serves_only" ]]; then # $run, its owner check and $old: above (B2d)
   lock_run # before anything is read or moved: a running step's directory is not "interrupted"
   listed="$(py steps "$run")" || exit 1
   steps=()
@@ -174,7 +275,6 @@ if [[ -n "$serves_only" ]]; then
   # An unlisted calibrate, show or serve moves aside with the superseded steps below; any other
   # (an interrupted solve or build) is refused: there is no complete build to serve from.
   interrupted="$(py unlisted "$run")" || die 2 "--serves-only: $run has an unlisted step that is not calibrate, show or serve"
-  old="$(py meta "$run")" || exit 1 # mode head dirty of the run being resumed
   [[ "${old%% *}" == "$mode" ]] || die 2 "--serves-only: $run is a ${old%% *} run; resume it in that mode"
 else
   out="$(abspath "${out:-runs/showcase-$(date -u +%Y%m%dT%H%M%SZ)}")"
@@ -184,25 +284,49 @@ else
   mkdir "$run/steps" "$run/home"
   mkdir -p "$run/inputs/variants" # the snapshot: the named inputs only, never the whole folder
   for f in caps.env query.txt golden.txt variants.tsv dev.tsv; do
-    small_file "$src/$f" 65536 || die 2 "demo/showcase/$f: not a regular file of at most 64 KiB"
+    [[ $f != golden.txt ]] || ((has_golden)) || continue # B3a: S's answer, after the solve
+    small_file "$src/$f" 65536 || die 2 "$demo_rel/$f: not a regular file of at most 64 KiB"
     cp "$src/$f" "$run/inputs/$f"
   done
   for v in "${variants[@]}"; do
-    small_file "$src/${v#*$'\t'}" 32768 || die 2 "demo/showcase/${v#*$'\t'}: not a regular file of at most 32 KiB"
+    small_file "$src/${v#*$'\t'}" 32768 || die 2 "$demo_rel/${v#*$'\t'}: not a regular file of at most 32 KiB"
     cp "$src/${v#*$'\t'}" "$run/inputs/${v#*$'\t'}"
   done
   read_caps "$run/inputs/caps.env" && check_variants "$run/inputs" # the run uses the snapshot
   steps=()
 fi
 in="$run/inputs"
+if [[ "$mode" == live ]]; then # M5/12 fix r3, row 1: what the run uses is what is committed
+  # The checks above read DIR; DIR can change before (or while) it is copied. The run reads only
+  # its snapshot from here on, so the snapshot is checked: every input's bytes against HEAD, the
+  # ceilings, the build cap, and the worst case a caller admitted. Nothing paid has run yet.
+  read_caps "$in/caps.env"
+  check_variants "$in"
+  files=(caps.env query.txt variants.tsv dev.tsv "${variants[@]#*$'\t'}")
+  ((has_golden == 0)) || files+=(golden.txt)
+  for f in "${files[@]}"; do
+    small_file "$in/$f" 65536 || die 2 "live mode: the run's inputs/$f is not a regular file of at most 64 KiB"
+    git -C "$repo" cat-file blob "HEAD:${src#"$repo"/}/$f" 2>/dev/null | cmp -s - "$in/$f" ||
+      die 2 "live mode: the run's inputs/$f differs from $demo_rel/$f at HEAD (DIR changed while the run started)"
+  done
+  ceilings "the run's inputs/caps.env"
+  set_build_cap
+  if [[ -n "${ARC_SHOWCASE_ADMITTED_USD+x}" ]]; then # B6a over the snapshot, as the caller computed it
+    worst="$(python3 -I "$repo/scripts/lib/sweep_report.py" worst "$in")" ||
+      die 2 "live mode: cannot compute the worst case of the run's inputs"
+    awk -v w="$worst" -v a="$admitted" 'BEGIN { exit !(w <= a) }' ||
+      die 2 "live mode: the run's inputs have a worst case of \$$worst, above the \$$admitted admitted for this seed"
+  fi
+fi
 if [[ -n "$serves_only" ]]; then # the record keeps the build's provenance
-  read -r _ head dirty <<<"$old"
+  read -r _ head dirty _ <<<"$old"
 else
   head="$(git -C "$repo" rev-parse HEAD 2>/dev/null || echo unknown)"
   dirty=false
   [[ -n "$(git -C "$repo" status --porcelain 2>/dev/null)" ]] && dirty=true
 fi
-record() { py record "$run" "$mode" "$head" "$dirty" "${replay:--}" ${steps[@]+"${steps[@]}"}; }
+golden_refused=- # B3a: why S's answer could not be the golden (run.json `golden_refused`), else -
+record() { py record "$run" "$mode" "$head" "$dirty" "${replay:--}" "$demo_rel" "$golden_refused" ${steps[@]+"${steps[@]}"}; }
 
 # --- live preflight (exit 1, nothing sent) ----------------------------------------------------
 preflight() { # no preflight command sees the key
@@ -223,7 +347,8 @@ preflight() { # no preflight command sees the key
   have="$(env -u ANTHROPIC_API_KEY "$rt" image inspect --format '{{index .Config.Labels "org.reasoning-cache.inputs"}}' \
     "$img" 2>/dev/null)" || have=""
   [[ "$have" == "$label" ]] || die 1 "preflight: the build image is missing or stale (scripts/container-image)"
-  for f in query.txt golden.txt dev.tsv variants.tsv; do [[ -r "$in/$f" ]] || die 1 "preflight: cannot read $f"; done
+  for f in query.txt dev.tsv variants.tsv; do [[ -r "$in/$f" ]] || die 1 "preflight: cannot read $f"; done
+  [[ -n "$serves_only" ]] || ((has_golden == 0)) || [[ -r "$in/golden.txt" ]] || die 1 "preflight: cannot read golden.txt"
   perl -e '@s = stat shift; exit(@s && $s[4] == $< && !($s[2] & 022) ? 0 : 1)' "$(dirname "$run")" ||
     die 1 "preflight: $(dirname "$run") is not yours or is group or world writable"
   if [[ "$SERVE_RECORD" == fixtures ]]; then
@@ -246,12 +371,16 @@ rustup_home="${RUSTUP_HOME:-${HOME:-}/.rustup}" cargo_home="${CARGO_HOME:-${HOME
 failed=0
 # run_step NAME [VAR=VALUE...] -- COMMAND...: one step directory; returns the command's status.
 run_step() {
-  local name="$1" dir t0 rc=0 envs=() unset=(-u ARC_BUDGET_USD -u ARC_RECORD -u ARC_FIXTURES_DIR)
+  local name="$1" dir t0 rc=0 envs=() unset=(-u ARC_BUDGET_USD -u ARC_RECORD -u ARC_FIXTURES_DIR -u ARC_RUN_ID)
   shift
   while [[ "$1" != -- ]]; do envs+=("$1"); shift; done
   shift
   dir="$run/steps/$(printf '%02d' $((${#steps[@]} + 1)))-$name"
   mkdir "$dir" && printf '%s\n' "$@" >"$dir/argv" || die 1 "cannot write the step record $dir"
+  if [[ "$mode" == live ]]; then # B3c: the step's own ledger id, saved before it starts
+    envs+=("ARC_RUN_ID=$run_prefix$run_tag-${dir##*/}")
+    echo "$run_prefix$run_tag-${dir##*/}" >"$dir/run_id" || die 1 "cannot write the step record $dir"
+  fi
   if [[ "$mode" == replay ]]; then
     envs+=("HOME=$run/home" "XDG_STATE_HOME=$run/home/.local/state" "XDG_DATA_HOME=$run/home/.local/share"
       "RUSTUP_HOME=$rustup_home" "CARGO_HOME=$cargo_home")
@@ -295,7 +424,21 @@ if [[ -z "$serves_only" ]]; then
     fi
     cp "$run/transcript.txt" "$in/transcript.txt" 2>/dev/null || : >"$in/transcript.txt"
     ((rc == 0)) || finish 1
-    py golden "$run" "${steps[0]}" || { echo "showcase: S's answer is missing or differs from golden.txt" >&2; finish 1; }
+    if ((has_golden)); then
+      py golden "$run" "${steps[0]}" || { echo "showcase: S's answer is missing or differs from golden.txt" >&2; finish 1; }
+    else # B3a: S's answer is the golden
+      grc=0
+      py s-golden "$run" "${steps[0]}" || grc=$?
+      case "$grc" in
+        0) ;;
+        3 | 4) # not lossless: never passed on altered; a seed result for the sweep, read from run.json
+          golden_refused="$( ((grc == 3)) && echo backslash || echo cut)"
+          record || die 1 "cannot write $run/run.json"
+          echo "showcase: S's answer line is not lossless ($golden_refused), so it cannot be the golden: the run stops before the build" >&2
+          finish 1 ;;
+        *) echo "showcase: S gave no answer, and $demo_rel has no golden.txt" >&2; finish 1 ;;
+      esac
+    fi
     source_model=(--source-model claude-opus-5-5) # S's default model; live refuses ARC_MODEL_*
   else
     cp "$transcript" "$run/transcript.txt" && cp "$run/transcript.txt" "$in/transcript.txt"
@@ -311,7 +454,9 @@ if [[ -z "$serves_only" ]]; then
   else
     run_step build -- "${build[@]}" --replay "$replay/build" || finish 1
   fi
-  run_step show -- "$arc" show --store "$run/store" || true
+  show_rc=0
+  run_step show -- "$arc" show --store "$run/store" || show_rc=$?
+  ((${show_rc:-0} < 128)) || finish 1 # a show ended by a signal stops the run: no paid step after it
 else
   mkdir -p "$run/superseded"
   k=$(($(find "$run/superseded" -mindepth 1 -maxdepth 1 | wc -l) + 1))
@@ -327,7 +472,9 @@ else
     [[ ! -e "$f" ]] || { mkdir -p "$run/superseded/$k/fixtures" && mv "$f" "$run/superseded/$k/fixtures/"; }
   done
   case " ${steps[*]-} " in *-show\ *) ;; *) # an interrupted show: the page needs the cache (free)
-    run_step show -- "$arc" show --store "$run/store" || true ;;
+    show_rc=0
+    run_step show -- "$arc" show --store "$run/store" || show_rc=$?
+    ((${show_rc:-0} < 128)) || finish 1 ;;
   esac
 fi
 

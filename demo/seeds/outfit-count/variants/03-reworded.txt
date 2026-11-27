@@ -1,0 +1,1 @@
+For a trip, Lena brings 4 shirts, 3 hats, 5 scarves and 2 jackets. Each outfit uses a shirt, a hat and a scarf, and she may add a jacket or go without. How many different outfits are possible for her?

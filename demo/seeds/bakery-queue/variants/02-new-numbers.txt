@@ -1,0 +1,1 @@
+In a queue at the bakery, Sam counts 12 people in front of him and 7 people behind him. Then 3 more people join the back of the queue. How many people are in the queue now, Sam included?

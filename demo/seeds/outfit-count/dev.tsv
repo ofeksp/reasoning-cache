@@ -1,0 +1,11 @@
+label	question
+pass	Lena packs 5 shirts, 2 hats and 6 scarves for a trip, plus 3 jackets. An outfit is a shirt, a hat and a scarf, worn with or without a jacket. How many different outfits can she make?
+pass	A traveller has 7 shirts, 4 hats, 3 scarves and 1 jacket. An outfit is a shirt, a hat and a scarf, with the jacket optional. How many outfits are there?
+pass	How many different outfits can Lena choose from 3 shirts, 5 hats, 4 scarves and 6 jackets if each outfit has a shirt, a hat, a scarf and either a jacket or no jacket?
+pass	Lena has 8 shirts, 2 hats, 5 scarves and 4 jackets in her bag. Each outfit combines a shirt, a hat and a scarf, plus a jacket if she likes. Count the possible outfits.
+pass	Jonas packs 6 shirts, 4 hats, 2 scarves and 3 jackets. He builds an outfit from a shirt, a hat and a scarf, with or without a jacket. How many outfits can he build?
+pass	For her holiday Lena takes 9 shirts, 3 hats, 2 scarves and 5 jackets. Wearing a shirt, a hat and a scarf, and a jacket or none, how many outfits can she wear?
+miss	A train travels 270 kilometres in 3 hours. What is its average speed in kilometres per hour?
+miss	A printer prints 16 pages per minute. How many pages does it print in 45 minutes?
+miss	A water bottle holds 750 millilitres. How many millilitres do 6 bottles hold?
+miss	A plane flies at 850 kilometres per hour for 4 hours. How far does it fly in kilometres?

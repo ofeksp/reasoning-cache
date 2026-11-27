@@ -1,0 +1,1 @@
+A car park has 9 levels with 64 spaces on each level. How many spaces does it have?

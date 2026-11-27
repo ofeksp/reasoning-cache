@@ -1,0 +1,1 @@
+Sam stands in a bakery queue with 9 people ahead of him and 14 people after him, and 5 newcomers then line up at the end. Counting Sam, how many people are now in the queue?

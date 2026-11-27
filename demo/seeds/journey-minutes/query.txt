@@ -1,0 +1,1 @@
+A commuter's journey is a train ride of 2.5 hours, a wait of 45 minutes at the station, and a flight of 3.75 hours. How many minutes does his whole journey take?
