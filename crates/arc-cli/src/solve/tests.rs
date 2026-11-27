@@ -1,0 +1,178 @@
+//! `arc solve` (B8): a replayed S reply written `0600` with its escaped `answer` line, an
+//! existing `--out` refused, and S's checks (E5: `end_turn`, at most 64 KiB) refusing with no
+//! file. Replies are the committed serve fixtures or written here at S's request key.
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+
+use arc_llm::replay::request_key;
+use arc_serve::MAX_SOURCE_TEXT;
+
+use super::*;
+
+/// The committed serve fixtures (08g): they hold S's reply to [`UNRELATED`].
+fn serve_fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/serve")
+}
+
+/// The serve fixtures' S question (`tests/support/serve.rs`'s `UNRELATED`).
+const UNRELATED: &str = "What is the capital of France?";
+
+/// A private directory with the question file; `--out` and a replay directory go in it.
+struct Files {
+    dir: tempfile::TempDir,
+}
+
+impl Files {
+    fn new(question: &str) -> Self {
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        std::fs::write(dir.path().join("question"), question).unwrap();
+        std::fs::create_dir(dir.path().join("replay")).unwrap();
+        Self { dir }
+    }
+
+    fn out(&self) -> PathBuf {
+        self.dir.path().join("transcript.txt")
+    }
+
+    fn replay(&self) -> PathBuf {
+        self.dir.path().join("replay")
+    }
+
+    /// Writes S's reply to this question into [`Self::replay`] at its request key: `text`,
+    /// with `stop_reason`.
+    fn script(&self, text: &str, stop_reason: &str) {
+        let question = std::fs::read_to_string(self.dir.path().join("question")).unwrap();
+        let client = crate::build::client(Some(&self.replay()), &|_| None).unwrap();
+        let cap = MaxServeCost::from_usd(MAX_SOLVE_COST_USD).unwrap();
+        let budget = ServeBudget::new(cap, &question, &client, &BuilderConfig::default()).unwrap();
+        let request = budget.source_request();
+        let body = serde_json::json!({
+            "id": "msg_test", "type": "message", "role": "assistant",
+            "model": request.model,
+            "content": [{"type": "text", "text": text}], "stop_reason": stop_reason,
+            "usage": {"input_tokens": 1000, "output_tokens": 500},
+        })
+        .to_string();
+        let fixture = serde_json::json!({
+            "v": 2,
+            "request": request,
+            "responses": [{"status": 200, "body": body}],
+        });
+        let key = request_key(request).unwrap();
+        let path = self.replay().join(format!("{key}.json"));
+        std::fs::write(path, serde_json::to_vec_pretty(&fixture).unwrap()).unwrap();
+    }
+
+    /// `arc solve --replay DIR`: the result and stdout.
+    fn solve(&self, replay: &Path) -> (Result<(), RunError>, String) {
+        let args = SolveArgs {
+            question: self.dir.path().join("question"),
+            out: self.out(),
+            replay: Some(replay.to_path_buf()),
+            max_cost: MaxServeCost::from_usd(MAX_SOLVE_COST_USD).unwrap(),
+        };
+        let mut out = Vec::new();
+        let result = run_with(&args, &|_| None, &mut out);
+        (result, String::from_utf8(out).unwrap())
+    }
+}
+
+#[test]
+fn solve_replayed_reply_is_written_0600_with_its_answer_line() {
+    let files = Files::new(UNRELATED);
+    let (result, stdout) = files.solve(&serve_fixtures());
+    result.unwrap();
+    assert_eq!(stdout, "answer Paris\n");
+    assert_eq!(
+        std::fs::read_to_string(files.out()).unwrap(),
+        "France's capital and largest city is Paris.\nThe answer is Paris."
+    );
+    let mode = std::fs::metadata(files.out()).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn solve_answer_line_is_escaped_and_none_without_one() {
+    let files = Files::new("odd question");
+    files.script("Working.\nThe answer is a\\b\u{202e}c\u{7f}.", "end_turn");
+    let (result, stdout) = files.solve(&files.replay());
+    result.unwrap();
+    assert_eq!(stdout, "answer a\\\\b\\u{202e}c\\u{7f}\n");
+    // S's text is written as S wrote it (the file is not a terminal).
+    assert!(
+        std::fs::read_to_string(files.out())
+            .unwrap()
+            .ends_with("c\u{7f}.")
+    );
+
+    let files = Files::new("no answer line");
+    files.script("I cannot tell.", "end_turn");
+    let (result, stdout) = files.solve(&files.replay());
+    result.unwrap();
+    assert_eq!(stdout, "answer none\n");
+    assert_eq!(
+        std::fs::read_to_string(files.out()).unwrap(),
+        "I cannot tell."
+    );
+}
+
+#[test]
+fn solve_never_overwrites_out() {
+    let files = Files::new(UNRELATED);
+    std::fs::write(files.out(), "keep").unwrap();
+    let (result, stdout) = files.solve(&serve_fixtures());
+    let e = result.unwrap_err();
+    assert_eq!(e.code, 1);
+    assert!(e.message.contains("already exists"), "{}", e.message);
+    assert!(e.message.contains("nothing was sent"), "{}", e.message);
+    assert_eq!(stdout, "");
+    assert_eq!(std::fs::read_to_string(files.out()).unwrap(), "keep");
+}
+
+#[test]
+fn solve_refuses_a_reply_failing_s_checks_and_writes_nothing() {
+    let over = format!(
+        "{}\nThe answer is 1.",
+        "x".repeat(MAX_SOURCE_TEXT + 1 - "\nThe answer is 1.".len())
+    );
+    assert_eq!(over.len(), MAX_SOURCE_TEXT + 1);
+    let at_cap = &over[1..];
+    for (text, stop, refused) in [
+        (over.as_str(), "end_turn", true),
+        ("The answer is 1.", "max_tokens", true),
+        (at_cap, "end_turn", false),
+    ] {
+        let files = Files::new("checked question");
+        files.script(text, stop);
+        let (result, stdout) = files.solve(&files.replay());
+        if refused {
+            let e = result.unwrap_err();
+            assert_eq!(e.code, 1);
+            assert!(e.message.starts_with("the source model: "), "{}", e.message);
+            assert_eq!(stdout, "");
+            assert!(!files.out().exists(), "{stop}: nothing is written");
+        } else {
+            result.unwrap();
+            assert_eq!(stdout, "answer 1\n");
+            assert_eq!(std::fs::read(files.out()).unwrap().len(), MAX_SOURCE_TEXT);
+        }
+    }
+}
+
+#[test]
+fn solve_refuses_a_blank_or_oversized_question_before_any_client() {
+    let config = BuilderConfig::default();
+    for question in ["  \n".to_owned(), "q".repeat(config.max_query_bytes + 1)] {
+        let files = Files::new(&question);
+        // No replay directory: a refusal after the question check would name it instead.
+        let (result, _) = files.solve(&files.dir.path().join("missing"));
+        let e = result.unwrap_err();
+        assert!(e.message.starts_with("--question "), "{}", e.message);
+        assert!(e.message.ends_with("nothing was sent"), "{}", e.message);
+        assert!(!files.out().exists());
+    }
+}

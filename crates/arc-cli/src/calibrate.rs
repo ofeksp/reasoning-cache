@@ -296,3 +296,6 @@ pub(crate) fn parse_dev(text: &str, max_query_bytes: usize) -> Result<Vec<Row>, 
     }
     Ok(rows)
 }
+
+#[cfg(test)]
+mod tests;

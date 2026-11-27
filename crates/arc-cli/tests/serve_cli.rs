@@ -507,3 +507,47 @@ fn an_unresolvable_log_directory_is_not_a_refusal_but_an_unresolvable_store_is()
         assert!(!err.contains(NOT_YET), "{err}");
     }
 }
+
+/// B8 through the binary: `arc solve --replay` on the committed serve fixtures' S reply (the
+/// `unrelated` question) exits 0 with one `answer` line and the transcript written `0600`; the
+/// same `--out` again is refused (exit 1, one `arc solve:` line, the file kept); `--max-cost`
+/// over $0.50 is a usage error (exit 2). Replay: no network, no key.
+#[test]
+fn solve_replayed_through_the_binary() {
+    let s = Sandbox::new();
+    std::fs::write(s.file("unrelated"), "What is the capital of France?").unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/serve");
+    let solve = |extra: &[&str]| {
+        let mut cmd = s.arc();
+        cmd.arg("solve")
+            .arg("--question")
+            .arg(s.file("unrelated"))
+            .arg("--out")
+            .arg(s.file("transcript.txt"))
+            .arg("--replay")
+            .arg(&fixtures)
+            .args(extra);
+        run(&mut cmd)
+    };
+    let out = solve(&[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "answer Paris\n");
+    let transcript = s.file("transcript.txt");
+    let text = std::fs::read_to_string(&transcript).unwrap();
+    assert!(text.ends_with("The answer is Paris."), "{text}");
+    let mode = std::fs::metadata(&transcript).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    let out = solve(&[]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.starts_with("arc solve: --out "), "{err}");
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert_eq!(out.stdout, b"");
+    assert_eq!(std::fs::read_to_string(&transcript).unwrap(), text);
+
+    std::fs::remove_file(&transcript).unwrap();
+    let out = solve(&["--max-cost", "0.51"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(!transcript.exists());
+}

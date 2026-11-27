@@ -14,6 +14,7 @@
 #[path = "support/serve.rs"]
 mod serve_support;
 
+use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::process::Output;
 
@@ -354,4 +355,63 @@ fn dangling_log_directory_keeps_replayed_answer_and_exit_zero() {
         std::fs::symlink_metadata(&nowhere).is_err(),
         "nothing created"
     );
+}
+
+/// B6 (score parity): `arc calibrate --replay` on the committed serve fixtures scores each G4
+/// question exactly as `arc serve --replay` does: every printed score is the token on serve's
+/// `scores best=` for the same question on the same recorded vectors. The unrelated question
+/// is the one `miss`, so the labels separate and the file is written (`0600`) and its threshold
+/// lies between the unrelated question's score and the others'.
+#[test]
+fn calibrate_scores_equal_serves_best() {
+    let sandbox = Sandbox::new();
+    let store = sandbox.build_store();
+    let mut dev = String::from("label\tquestion\n");
+    for case in CASES {
+        let label = if case.name == UNRELATED.name {
+            "miss"
+        } else {
+            "pass"
+        };
+        writeln!(dev, "{label}\t{}", case.question).unwrap();
+    }
+    std::fs::write(sandbox.file("dev.tsv"), dev).unwrap();
+    let out_file = sandbox.file("calibration.json");
+    let mut cmd = sandbox.arc();
+    cmd.arg("calibrate")
+        .arg("--store")
+        .arg(&store)
+        .arg("--dev")
+        .arg(sandbox.file("dev.tsv"))
+        .arg("--out")
+        .arg(&out_file)
+        .arg("--replay")
+        .arg(serve_support::serve_fixtures());
+    let out = serve_support::run(&mut cmd);
+    let stdout = assert_served(&out, "calibrate");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), CASES.len() + 3, "{stdout}");
+    for (case, line) in CASES.iter().zip(&lines) {
+        let printed = line.split(' ').nth(1).unwrap();
+        let served = sandbox.serve(&store, case.name, &[]);
+        let served = assert_served(&served, case.name);
+        let best = field(&served, "scores")
+            .unwrap()
+            .strip_prefix("best=")
+            .unwrap();
+        assert_eq!(printed, best.split(' ').next().unwrap(), "{}", case.name);
+        assert!(line.ends_with(case.question), "{line}");
+    }
+    let threshold: f32 = field(&stdout, "min_score").unwrap().parse().unwrap();
+    for (case, line) in CASES.iter().zip(&lines) {
+        let printed: f32 = line.split(' ').nth(1).unwrap().parse().unwrap();
+        assert_eq!(
+            printed >= threshold,
+            case.name != UNRELATED.name,
+            "{}: {printed} vs {threshold}",
+            case.name
+        );
+    }
+    let mode = std::fs::metadata(&out_file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
 }

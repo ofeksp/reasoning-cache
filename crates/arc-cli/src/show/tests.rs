@@ -49,7 +49,7 @@ const PROFILE: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba987
 
 /// A valid v3 manifest: the root (`ROOT_RS`), the helper (`HELPER_RS`, description [`ODD`])
 /// and one entry point.
-fn manifest() -> Value {
+pub(crate) fn manifest() -> Value {
     let mut m = json!({
         "format": "arc-cache-manifest",
         "version": 3,
@@ -123,14 +123,14 @@ const TEMPLATE_2: &str = "Lena picks {{1}} pears and {{2}} times as many plums. 
 const QUERY_2: &str = "Lena picks 10 pears and 2 times as many plums. How many fruits?";
 
 /// A private store directory with a key in its own private directory.
-struct Store {
+pub(crate) struct Store {
     _root: tempfile::TempDir,
-    dir: PathBuf,
-    key: StoreKey,
+    pub(crate) dir: PathBuf,
+    pub(crate) key: StoreKey,
 }
 
 impl Store {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let root = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()
@@ -147,7 +147,7 @@ impl Store {
     }
 
     /// Writes `manifest`, signed with the store's key.
-    fn write(&self, manifest: &Value) {
+    pub(crate) fn write(&self, manifest: &Value) {
         let body = serde_json::to_vec_pretty(manifest).unwrap();
         self.write_raw(&self.key.sign_for_tests(&body));
     }

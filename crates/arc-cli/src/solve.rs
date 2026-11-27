@@ -111,3 +111,6 @@ pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
             let _ = std::fs::remove_file(path);
         })
 }
+
+#[cfg(test)]
+mod tests;
