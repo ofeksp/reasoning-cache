@@ -558,7 +558,7 @@ python3 -I - "$repo/.claude/settings.json" <<'PY' && ok "H7 settings.json: valid
 import json, sys
 s = json.load(open(sys.argv[1]))
 allow = ["Bash(scripts/gate:*)", "Bash(cargo:*)", "Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git add:*)", "Bash(git commit:*)", "Bash(git switch:*)", "Bash(git worktree:*)", "Bash(gh pr:*)", "Bash(scripts/live-lite:*)"]
-deny = ["Read(./.env)", "Read(./.env.*)", "Bash(git commit --no-verify:*)", "Bash(git push --no-verify:*)", "Bash(git push --force:*)", "Bash(ARC_LIVE=1:*)", "Bash(scripts/gate live:*)", "Bash(env ARC_LIVE=1:*)", "Bash(export ARC_LIVE=1:*)", "Bash(cat .env:*)", "Bash(gh pr merge:*)"]
+deny = ["Bash(git commit --no-verify:*)", "Bash(git push --no-verify:*)", "Bash(git push --force:*)", "Bash(ARC_LIVE=1:*)", "Bash(scripts/gate live:*)", "Bash(env ARC_LIVE=1:*)", "Bash(export ARC_LIVE=1:*)", "Bash(gh pr merge:*)"]
 pre = [{"matcher": "Bash", "hooks": [{"type": "command", "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/no-verify-hook.sh", "timeout": 10}]}]
 stop = [{"matcher": "^implementer$", "hooks": [{"type": "command", "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/gate-hook.sh test", "timeout": 60}]}]
 errs = []

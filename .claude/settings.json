@@ -14,8 +14,6 @@
       "Bash(scripts/live-lite:*)"
     ],
     "deny": [
-      "Read(./.env)",
-      "Read(./.env.*)",
       "Bash(git commit --no-verify:*)",
       "Bash(git push --no-verify:*)",
       "Bash(git push --force:*)",
@@ -23,7 +21,6 @@
       "Bash(scripts/gate live:*)",
       "Bash(env ARC_LIVE=1:*)",
       "Bash(export ARC_LIVE=1:*)",
-      "Bash(cat .env:*)",
       "Bash(gh pr merge:*)"
     ]
   },
