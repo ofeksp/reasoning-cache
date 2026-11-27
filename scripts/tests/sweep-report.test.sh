@@ -65,7 +65,9 @@ check("B5c unknown: the variant solve failed", v("beta","02")["verdict"] == "unk
 check("B5c unknown: no variant solve at all", v("beta","04")["verdict"] == "unknown")
 check("B5c correct: a variant solve on the subject variant", v("beta","05")["verdict"] == "correct")
 check("B5c error: a serve that exited 1", v("beta","03")["outcome"] == "error" and v("beta","03")["verdict"] is None)
-check("B5c outcomes: hit and fallback with the reason", v("alpha","01")["outcome"] == "hit" and v("alpha","05")["outcome"] == "fallback not-equivalent")
+check("B5c outcomes: hit fast and fallback with the reason", v("alpha","01")["outcome"] == "hit fast" and v("alpha","05")["outcome"] == "fallback not-equivalent")
+check("B5c path: an equivalence span close line in the serve stderr is hit equivalence (10b2 path_of)", v("alpha","03")["outcome"] == "hit equivalence" and v("alpha","02")["outcome"] == "hit fast")
+check("B5c path: an equivalence span in a fallback leaves it a fallback", v("alpha","07")["outcome"] == "fallback below-threshold")
 check("B5c IS1 best score", v("alpha","04")["best"] == "0.88")
 tot = s["totals"]
 check("B5d served count", tot["served"] == 13)

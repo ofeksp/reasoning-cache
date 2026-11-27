@@ -5,7 +5,7 @@
 # (B1d), the seven variants (B1e), the dev set (B1f), the caps (B1g), the README rows and the
 # end-of-file-fixer exclusion. The checker runs on the committed seeds, then on throwaway copies
 # with one defect each, which it must refuse (so a check that stopped checking fails here).
-# `scripts/showcase --check` over every seed (B1h's other half) is added with B2c (r1a).
+# Then `scripts/showcase --check --demo-dir demo/seeds/<name>` over every seed (B1h's other half, B2c).
 # Run: scripts/tests/seeds.test.sh
 set -euo pipefail
 . "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset || exit 1
@@ -249,6 +249,21 @@ refuses "the end-of-file-fixer without demo/seeds/" "does not exclude demo/seeds
   'perl -i -pe "s#demo/seeds/\|##" "$t/pc.yaml"'
 refuses "too few seeds" "seeds; B1a wants 12 to 15" eval \
   'for d in "$c"/*/; do [[ "$d" == "$s/" ]] || rm -rf "$d"; done'
+
+# --- B1h's other half: every committed seed passes scripts/showcase's input check (B2c) -------
+n=0
+for d in "$root"/demo/seeds/*/; do
+  name="$(basename "$d")" n=$((n + 1))
+  if env -i PATH="/usr/bin:/bin:$(dirname "$(command -v python3)")" HOME="$t" "$root/scripts/showcase" --check \
+    --demo-dir "demo/seeds/$name" >"$t/check.out" 2>&1; then ok "showcase --check passes demo/seeds/$name"; else
+    fail "showcase --check refuses demo/seeds/$name: $(cat "$t/check.out")"; fi
+done
+((n >= 12)) || fail "the --check loop saw $n seeds"
+# the loop is binding: a seed with a bad variants.tsv is refused by the same check
+cp -R "$root/demo/seeds/$name" "$t/badseed" && printf '08\tvariants/01-same.txt\textra\thit\tfast\t-\tx\n' >>"$t/badseed/variants.tsv"
+if env -i PATH="/usr/bin:/bin:$(dirname "$(command -v python3)")" HOME="$t" "$root/scripts/showcase" --check \
+  --demo-dir "$t/badseed" >"$t/check.out" 2>&1; then fail "showcase --check accepts an eighth variant row"; else
+  ok "showcase --check refuses an eighth variant row (SERVE_COUNT=7)"; fi
 
 echo "seeds tests: $fails failed"
 ((fails == 0))

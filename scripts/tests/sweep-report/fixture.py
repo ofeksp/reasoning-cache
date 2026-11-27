@@ -127,6 +127,11 @@ make_run(a, "alpha", "live", "Maya sells 45 cups at 1.5 dollars. How much?", [
 ], solve=dict(stdout="Step 1\nanswer 437.5\n", run_id="sw-alpha-solve"),
    build=dict(stdout=OUTCOME.format("$0.150000"), stderr="trace\n" + D66, run_id="sw-alpha-build"),
    calibrate=dict(stdout="pass 0.91 q1\npass 0.85 q2\nmiss 0.3 q3\nmiss 0.42 q4\nmin_score 0.635\nmin_margin 0\ncalibration: /x\n"))
+# 10b2's path: an `equivalence` span closed in serve-03 (a hit) and serve-07 (a fallback)
+EQ = ("2026-11-27T00:00:00.000001Z  INFO serve:equivalence{verdict=same ms=1}: arc_serve::flow: close "
+      "time.busy=1.00ms time.idle=1.00\u00b5s\n")
+for st in ("07-serve-03", "11-serve-07"):
+    w(os.path.join(a, "alpha", "run", "steps", st, "stderr"), EQ)
 make_run(a, "beta", "live", "Tom has 3 bags of 4 apples. How many?", [
     (hit("12", "1"), 0, None, None),
     (hit("15", "0.9"), 0, "v02", (1, "")),

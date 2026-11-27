@@ -28,7 +28,7 @@ from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
 
 sys.dont_write_bytecode = True  # no __pycache__ next to the scripts
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from showcase_report import NUM_RE, Record, Refused, answer_of, open_owned, same_answer, write_new  # noqa: E402
+from showcase_report import NUM_RE, Record, Refused, answer_of, open_owned, path_of, same_answer, write_new  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SEED_NAME_RE = re.compile(r"[a-z0-9-]{1,64}")
@@ -339,9 +339,8 @@ def num(d):
 
 
 def hit_label(stderr, outcome):
-    """B5c's hit outcome. r1a: `hit fast` / `hit equivalence` from showcase_report's path_of
-    (10b2) goes here, and only here."""
-    return "hit"
+    """B5c's hit outcome: `hit fast` / `hit equivalence` by showcase_report's path_of (10b2)."""
+    return "hit " + path_of(stderr, outcome)
 
 
 class Seed:
