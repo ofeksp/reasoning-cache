@@ -66,7 +66,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::Instrument as _;
 
-use crate::artifacts::{Analysis, PlannedFunction};
+use crate::artifacts::{Analysis, Contract, PlannedFunction};
 use crate::cost::{BuildBudget, CostCapError, PrimitiveMeter, ServeLease};
 use crate::error::{Phase, PhaseError};
 use crate::judge::{CandidateRun, Judge, Reference, Verdict};
@@ -615,6 +615,16 @@ impl Builder {
             let checks = Checks(env, library.registry(), cfg, self.budget());
             let outcome = (target.try_candidate(&reply, &checks).await)
                 .map_err(|e| this.fixed_payload(run_error(function(), e, iteration)))?;
+            // A1 (D72 a): a root whose answer serve would refuse is fed back, never judged.
+            let contract = &target.analysis.contracts.answer;
+            let outcome = outcome.and_then(|(built, run)| {
+                let problem =
+                    (target.root).then(|| answer_feedback(target.function, contract, &run));
+                match problem.flatten() {
+                    Some(problem) => Err(vec![problem]),
+                    None => Ok((built, run)),
+                }
+            });
             let found = match outcome {
                 Ok((built, run)) => {
                     let verdict = (judge.judge(&run, &reference).await)
@@ -1058,6 +1068,44 @@ pub(crate) async fn run_function(
         }
         Err(RunFailure::Exec(e)) => Ok(Err(vec![run_feedback(e)?])),
     }
+}
+
+/// The root's answer on the seed values (§2.2.1 Phase 5 and root validation's Stage 1; M5/13
+/// A1/A2, D72 a): its single planned output in `run`, checked with serve's answer rule
+/// ([`validate::contract::check_answer`]: size cap, kind, shape, bounds) against Phase 3's
+/// answer `contract`. `None` when it fits; else one [`Stage::Outputs`] entry naming the
+/// output, the contract, the rule and the value (quoted, cut and escaped by
+/// [`validate::quote`]). A root that does not list exactly one output (refused by
+/// [`validate::plan`] before) fails closed.
+pub(crate) fn answer_feedback(
+    function: &PlannedFunction,
+    contract: &Contract,
+    run: &CandidateRun,
+) -> Option<Feedback> {
+    let [output] = function.outputs.as_slice() else {
+        let n = function.outputs.len();
+        let m = format!(
+            "the root lists {n} outputs: the root stores exactly one output, the final answer"
+        );
+        return Some(feedback(Stage::Outputs, m));
+    };
+    let answer = run.outputs.get(output).unwrap_or(&Value::Null);
+    let violation = validate::contract::check_answer(contract, answer)?;
+    let bound = |b: &Option<serde_json::Number>| {
+        b.as_ref()
+            .map_or("none".into(), serde_json::Number::to_string)
+    };
+    let m = format!(
+        "the root's answer (its output {}) is {}, outside the answer contract (kind {}, shape \
+         {}, min {}, max {}): {violation}",
+        validate::quote(output),
+        validate::quote(&answer.to_string()),
+        contract.kind.name(),
+        contract.shape.name(),
+        bound(&contract.min),
+        bound(&contract.max),
+    );
+    Some(feedback(Stage::Outputs, m))
 }
 
 /// Why a run of [`invoke_checked`] has no checked result, before any classification: the

@@ -28,12 +28,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::Instrument as _;
 
-use crate::artifacts::{Analysis, Contracts, Parameter, PlannedFunction};
+use crate::artifacts::{Analysis, Contract, Contracts, Parameter, PlannedFunction};
 use crate::cost::{BuildBudget, CostCapError, MeterBusy, ServeMeter};
 use crate::error::{Phase, PhaseError};
 use crate::implement::{
-    Feedback, HostEnv, HostFault, RunError, RunFailure, Stage, feedback, invoke_checked,
-    run_function,
+    Feedback, HostEnv, HostFault, RunError, RunFailure, Stage, answer_feedback, feedback,
+    invoke_checked, run_function,
 };
 use crate::judge::{CandidateRun, Judge, Reference, Verdict};
 use crate::library::FunctionLibrary;
@@ -422,7 +422,8 @@ pub enum RootFailReason {
         /// What they break.
         violations: Vec<Violation>,
     },
-    /// The root's run failed a check (D39 c): the feedback entries.
+    /// The root's run failed a check (D39 c), or in Stage 1 its answer broke the answer
+    /// contract (M5/13 A2, D72 a): the feedback entries.
     RunFailed {
         /// What went wrong (guest text: untrusted).
         feedback: Vec<Feedback>,
@@ -578,7 +579,7 @@ impl Builder {
             }))
         };
         self.note(|r| r.root_stage(RootStage::Correctness));
-        let stage1 = root.check(RootStage::Correctness, phase3);
+        let stage1 = root.check(RootStage::Correctness, phase3, Some(&contracts.answer));
         if let Some(reason) = stage1.instrument(tracing::info_span!("stage1")).await? {
             return failed(RootStage::Correctness, reason, None);
         }
@@ -605,7 +606,7 @@ impl Builder {
                 let tuple: Vec<Value> = (descriptions.iter())
                     .map(|d| extracted.get(*d).cloned().unwrap_or(Value::Null))
                     .collect();
-                let failed = root.check(stage, extracted.clone()).await?;
+                let failed = root.check(stage, extracted.clone(), None).await?;
                 Ok::<_, RootError>(match failed {
                     Some(reason) => Err((reason, Some(extracted))),
                     None => Ok(tuple),
@@ -776,11 +777,14 @@ impl Root<'_> {
     /// Runs the root on `payload` with Phase 5's dispatch and checks (D44 c), then has J
     /// judge it: the failure reason, or `None` when both pass. A run whose evidence is byte
     /// for byte one J already passed in this validation passes with no J call and no
-    /// reservation (D56); only passes are kept.
+    /// reservation (D56); only passes are kept. With `answer` (Stage 1 only: the seed values),
+    /// the root's answer must also pass serve's answer rule against that contract before J
+    /// (M5/13 A2, D72 a): a failure is [`RootFailReason::RunFailed`] naming the rule.
     async fn check(
         &mut self,
         stage: RootStage,
         payload: Outputs,
+        answer: Option<&Contract>,
     ) -> Result<Option<RootFailReason>, RootError> {
         let registry = self.library.registry();
         let run = run_function(
@@ -806,6 +810,10 @@ impl Root<'_> {
             Ok(run) => run,
             Err(feedback) => return Ok(Some(RootFailReason::RunFailed { feedback })),
         };
+        if let Some(problem) = answer.and_then(|c| answer_feedback(self.function, c, &run)) {
+            let feedback = vec![problem];
+            return Ok(Some(RootFailReason::RunFailed { feedback }));
+        }
         let evidence = evidence(&run);
         if evidence.as_ref().is_some_and(|e| self.passed.contains(e)) {
             return Ok(None);

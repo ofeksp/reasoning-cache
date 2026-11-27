@@ -551,6 +551,40 @@ fn function_io_count_capped() {
     plan_problem(&p, &["\"mul\"", "17 outputs", "cap of 16"]);
 }
 
+/// M5/13 A3 (D72 a): the root stores exactly one output, the final answer; zero or two are a
+/// plan problem (B is re-asked). A helper may list several.
+#[test]
+fn plan_root_lists_exactly_one_output() {
+    let mut p = good_plan();
+    p.functions[2].outputs = vec!["the product".into(), "the remainder".into()];
+    assert_eq!(
+        plan(&p, &p2(), &cfg()),
+        NONE,
+        "a helper may list two outputs"
+    );
+    let mut p = good_plan();
+    p.functions[0].outputs = vec!["total hours".into(), "whole hours and minutes".into()];
+    plan_problem(
+        &p,
+        &[
+            "the root \"root\"",
+            "2 outputs",
+            "exactly one output, the final answer",
+        ],
+    );
+    let problems = plan(&p, &p2(), &cfg());
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    p.functions[0].outputs = vec![];
+    plan_problem(
+        &p,
+        &[
+            "the root \"root\"",
+            "0 outputs",
+            "exactly one output, the final answer",
+        ],
+    );
+}
+
 #[test]
 fn plan_rejects_duplicate_ids() {
     let mut p = good_plan();

@@ -235,9 +235,10 @@ fn strs(v: &[String]) -> Vec<&str> {
     v.iter().map(String::as_str).collect()
 }
 
-/// C0 (spec review B6): with several planned outputs the record has no answer output, even when
+/// C0 (spec review B6): with several planned outputs no output is picked by value, even when
 /// one of them holds the golden label's number (a match by value could pick an output that
-/// only coincides with the answer).
+/// only coincides with the answer). Since M5/13 A3 (D72 a) such a plan is refused before any
+/// call or run: the root stores exactly one output.
 #[tokio::test]
 async fn incidental_golden_match_does_not_select_item_count() {
     let source = two_output_root();
@@ -268,12 +269,14 @@ async fn incidental_golden_match_does_not_select_item_count() {
         ..case
     };
     let o = validate_case(&case, &[&phase3_reply()], &[PASS], cfg(1, 0), &env).await;
-    let root = passed(o.result);
-    assert_eq!(
-        judged(&o.j[0])["outputs"],
-        json!({"item count": 36, TOTAL: 36})
-    );
-    assert_eq!(root.record().answer_output, None);
+    match o.result {
+        Err(RootError::InvalidInput { problems }) => {
+            let want = "lists 2 outputs: the root stores exactly one output, the final answer";
+            assert!(problems.iter().any(|p| p.contains(want)), "{problems:?}");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert_eq!((o.t.len(), o.j.len()), (0, 0));
 }
 
 /// D67 b (Codex r1 M6): a plan whose root outputs differ from the library entry's is refused
@@ -378,6 +381,43 @@ async fn stage1_uses_phase3_values_and_golden() {
     assert_eq!(reference["transcript"], json!(TRANSCRIPT));
     // Stage 2 judges against the same reference.
     assert_eq!(&data(&o.j[1])["reference"], reference);
+}
+
+/// M5/13 A2 (D72 a): Stage 1 refuses a root whose answer on the seed values breaks the answer
+/// contract (kind or bounds), before J and T, with feedback naming the rule; no entry.
+#[tokio::test]
+async fn stage1_refuses_an_answer_outside_the_answer_contract() {
+    let env = env();
+    // The root answers 36. A text contract has no bounds; the bounded one fits Phase 1's
+    // expected output (Phase 3's own check) but not the root's answer.
+    for (kind, min, max, needle) in [
+        (crate::artifacts::Kind::Text, None, None, "not of kind text"),
+        (
+            crate::artifacts::Kind::Number,
+            Some(0),
+            Some(10),
+            "above the maximum 10",
+        ),
+    ] {
+        let mut case = Case::default();
+        case.analysis.isolation.expected_output = "9".into();
+        let answer = &mut case.analysis.contracts.answer;
+        (answer.kind, answer.min, answer.max) = (kind, min.map(Into::into), max.map(Into::into));
+        let o = validate_case(&case, &[&phase3_reply()], &[PASS], cfg(3, 2), &env).await;
+        let f = failed(o.result);
+        assert_eq!((f.stage, f.extracted), (RootStage::Correctness, None));
+        match f.reason {
+            RootFailReason::RunFailed { feedback } => {
+                assert_eq!(feedback.len(), 1, "{feedback:?}");
+                assert_eq!(feedback[0].stage, Stage::Outputs);
+                let m = &feedback[0].message;
+                assert!(m.contains("answer contract") && m.contains(needle), "{m}");
+                assert!(m.contains(TOTAL), "{m}");
+            }
+            other => panic!("expected a refused answer, got {other:?}"),
+        }
+        assert_eq!((o.t.len(), o.j.len()), (0, 0), "{needle}");
+    }
 }
 
 #[tokio::test]

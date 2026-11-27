@@ -43,6 +43,10 @@ pub const MAX_CONDITIONS: usize = 16;
 /// `i128`.
 pub const MAX_DIGITS: usize = 18;
 
+/// Most bytes of the answer value's JSON (E3): serve's answer check and, since M5/13 (D72 a),
+/// the build's check of the root's answer on the seed values ([`check_answer`]).
+pub const MAX_ANSWER_BYTES: usize = 1024;
+
 /// Which rule a value broke (D67 a): serve reports them as `value-type`, `value-range` and
 /// `condition`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -144,6 +148,22 @@ pub fn check_outputs(
         }
     }
     violations
+}
+
+/// The rule a served answer must pass (E3, D67 c): its JSON at most [`MAX_ANSWER_BYTES`], then
+/// [`check_value`] against the answer contract (kind, shape, bounds), named "the answer";
+/// `None` when it fits. Serve applies it to every root run it would serve; the build applies
+/// it to the root's answer on the seed values in Phase 5 and root validation's Stage 1
+/// (§2.2.1 Phase 5, M5/13 A1/A2, D72 a), so no entry is saved whose seed answer serve would
+/// refuse.
+#[must_use]
+pub fn check_answer(contract: &Contract, answer: &Value) -> Option<Violation> {
+    let len = answer.to_string().len();
+    if len > MAX_ANSWER_BYTES {
+        let m = format!("the answer is {len} bytes as JSON, over {MAX_ANSWER_BYTES}");
+        return Some(Violation::new(ViolationKind::Type, m));
+    }
+    check_value(contract, answer, "the answer")
 }
 
 /// Rewrites every `integer` leaf of `value` (one that passed [`check`] under `contract`) as a

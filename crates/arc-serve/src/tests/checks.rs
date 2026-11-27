@@ -181,6 +181,52 @@ fn half_is_a_number_word() {
     );
 }
 
+/// M5/13 A4 (the sweep's test-average): the unvalued words `score` and `scores` partner each
+/// other, so "average score" reworded as "mean of his scores" accounts; the texts differ, so
+/// it never reaches the fast accept (T decides). `scores` with no `score` in the template is
+/// still unexplained, and other plurals still partner only themselves.
+#[test]
+fn score_and_scores_partner_each_other() {
+    let e = entry(
+        "Tom got {{1}} and {{2}} points on two tests. What is his average score?",
+        vec![scalar(Kind::Integer), scalar(Kind::Integer)],
+    )
+    .build();
+    let q = "Tom got 80 and 90 points on two tests. What is the mean of his scores?";
+    let checked = check(&e, q, outputs(&[json!(80), json!(90)]), CAP).unwrap();
+    let counts = checked.accounting();
+    assert_eq!((counts.unexplained, counts.not_in_question), (0, 0));
+    assert!(
+        !checked.fast_accept(),
+        "the texts differ: T's equivalence call decides"
+    );
+
+    let plain = entry(
+        "Tom got {{1}} and {{2}} points on two tests. What is his average?",
+        vec![scalar(Kind::Integer), scalar(Kind::Integer)],
+    )
+    .build();
+    let f = check(&plain, q, outputs(&[json!(80), json!(90)]), CAP).unwrap_err();
+    assert_eq!(f.reason, Reason::UnexplainedNumber);
+    assert_eq!(f.accounting.unwrap().unexplained, 1);
+
+    // Only this pair: `hundred` and `hundreds` (or `pair` and `pairs`) still differ.
+    for (one, many) in [
+        ("hundred", "hundreds"),
+        ("pair", "pairs"),
+        ("dozen", "dozens"),
+    ] {
+        let e = entry(
+            &format!("Tom has {{{{1}}}} apples and a {one} pears."),
+            vec![scalar(Kind::Integer)],
+        )
+        .build();
+        let q = format!("Tom has 5 apples and {many} of pears.");
+        let f = check(&e, &q, outputs(&[json!(5)]), CAP).unwrap_err();
+        assert_eq!(f.reason, Reason::ValueNotInQuestion, "{one}/{many}");
+    }
+}
+
 #[test]
 fn a_hallucinated_value_is_not_in_question() {
     let q = "Tom has 5 apples and buys 3 more. How many apples does he have?";
