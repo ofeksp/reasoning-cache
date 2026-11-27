@@ -425,14 +425,21 @@ ok "A7: a PR is a code PR by its [gate:full] merge gate, else by its markers" \
 stub; ARC_STATS_PROJECTS="$t/subst" run --pr 406
 ok "A7: a PASSED full gate without a phase-times line still makes a code PR (level from its first line)" \
   'has "pr=406 markers=0 last_marker_to_merge_min=- gate_s=- triage_rows_skipped=0 code=yes"'
-# R6: a PASSED gate posted after the merge (same head, another level) is not the merge gate.
-{ cm 2026-11-24T10:00:00Z "$(GATE full PASSED "$A" 600.0s)"; cm 2026-11-24T11:00:00Z "$(GATE docs PASSED "$A" 1.0s)"; } |
+# R6: the merge gate is the last same-head PASSED comment posted at or before mergedAt (one at
+# exactly mergedAt counts); an earlier pass and one posted after the merge do not.
+{ cm 2026-11-24T09:00:00Z "$(GATE docs PASSED "$A" 500.0s)"; cm 2026-11-24T10:30:00Z "$(GATE full PASSED "$A" 600.0s)"
+  cm 2026-11-24T11:00:00Z "$(GATE docs PASSED "$A" 1.0s)"; } |
   jq -s --arg h "$A" '{number: 407, state: "MERGED", mergedAt: "2026-11-24T10:30:00Z", headRefOid: $h, comments: .}' >"$t/pr-407.json"
 # R10: no level in the first line: the level comes from the [gate:<level>] line.
 { printf '**gate-pr:** **PASSED** on head `%s`\n\n```\n[gate:full] phase times, slowest first (total 600.0s):\n```' "$A" | jq -Rs --arg t 2026-11-24T10:00:00Z '{createdAt: $t, body: .}'; } |
   jq -s --arg h "$A" '{number: 408, state: "MERGED", mergedAt: "2026-11-24T10:30:00Z", headRefOid: $h, comments: .}' >"$t/pr-408.json"
+# The same with [gate:docs] and a marker: the level is read, not assumed full, and wins over the marker.
+{ cm 2026-11-24T09:00:00Z "ready $A r1"
+  printf '**gate-pr:** **PASSED** on head `%s`\n\n```\n[gate:docs] phase times, slowest first (total 1.0s):\n```' "$A" | jq -Rs --arg t 2026-11-24T10:00:00Z '{createdAt: $t, body: .}'; } |
+  jq -s --arg h "$A" '{number: 410, state: "MERGED", mergedAt: "2026-11-24T10:30:00Z", headRefOid: $h, comments: .}' >"$t/pr-410.json"
 # R8: fences close only on the same character, a run at least as long, with no info string; a
-# fence ends a table. Each example table inside a fence would add a spec or codex row.
+# fence ends a table; a longer run closes (the E3 fence closes with four). Each example table
+# inside a fence would add a spec or codex row, and a fence left open would hide A2.
 F3='```'; F4='````'; T3='~~~'
 TRIAGE409="## Lead triage, round 1
 $HDR
@@ -455,7 +462,7 @@ $F3
 ${F3}bash
 $HDR
 | E3 | spec e3 | an info string does not close | fix |
-$F3
+$F4
 
 $HDR
 | A2 | security m2 | before a fence | defer |
@@ -464,11 +471,11 @@ x
 $F3
 | A3 | codex c1 | after the fence, no header | fix |"
 cm 2026-11-24T10:00:00Z "$TRIAGE409" | jq -s --arg h "$A" '{number: 409, state: "MERGED", mergedAt: "2026-11-24T10:30:00Z", headRefOid: $h, comments: .}' >"$t/pr-409.json"
-stub; ARC_STATS_PROJECTS="$t/subst" run --pr 407 --pr 408
-ok "A7: a PASSED gate posted after mergedAt does not replace the merge gate (R6)" \
+stub; ARC_STATS_PROJECTS="$t/subst" run --pr 407 --pr 408 --pr 410
+ok "A7: the merge gate is the last PASSED one posted at or before mergedAt (R6)" \
   'has "pr=407 markers=0 last_marker_to_merge_min=- gate_s=600.0 triage_rows_skipped=0 code=yes"'
 ok "A7: level from the [gate:full] line when the first line names none (R10)" \
-  'has "pr=408 markers=0 last_marker_to_merge_min=- gate_s=600.0 triage_rows_skipped=0 code=yes"'
+  'has "pr=408 markers=0 last_marker_to_merge_min=- gate_s=600.0 triage_rows_skipped=0 code=yes" && has "pr=410 markers=1 last_marker_to_merge_min=90.0 gate_s=1.0 triage_rows_skipped=0 code=no"'
 stub; ARC_STATS_PROJECTS="$t/subst" run --pr 409
 ok "A6: fences close only on the same character, at least as long, no info string; a fence ends a table (R8)" \
   '[[ $got == 0 ]] && has "source=security raised=2 only=2 fix=1 dismiss=0 defer=1 other=0" && ! grep -q "^source=\(spec\|codex\) " <<<"$out"'
