@@ -1086,24 +1086,50 @@ pub(crate) async fn run_function(
     }
 }
 
-/// The root's answer on the seed values (§2.2.1 Phase 5 and root validation's Stage 1; M5/13
-/// A1/A2, D72 a): its single planned output in `run`, checked with serve's answer rule
-/// ([`validate::contract::check_answer`]: size cap, kind, shape, bounds) against Phase 3's
-/// answer `contract`. `None` when it fits; else one [`Stage::Outputs`] entry naming the
-/// output, the contract, the rule and the value (quoted, cut and escaped by
-/// [`validate::quote`]). A root that does not list exactly one output (refused by
-/// [`validate::plan`] before) fails closed.
+/// One refusal of a root run (D72 a) in two parts: the host's own `text` (rule, contract,
+/// counts) and the quoted, B-controlled `excerpts` (output names, the value), so a combined
+/// message keeps every host text ahead of every excerpt and the feedback cap (D39 f) cuts only
+/// excerpts (Codex pre-ready #4, r2 Codex #2).
+struct Refusal {
+    text: String,
+    excerpts: String,
+}
+
+impl Refusal {
+    #[cfg(test)]
+    fn feedback(self) -> Feedback {
+        feedback(Stage::Outputs, format!("{}; {}", self.text, self.excerpts))
+    }
+}
+
+/// [`answer_refusal`] as one feedback entry (tests).
+#[cfg(test)]
 pub(crate) fn answer_feedback(
     function: &PlannedFunction,
     contract: &Contract,
     run: &CandidateRun,
 ) -> Option<Feedback> {
+    answer_refusal(function, contract, run).map(Refusal::feedback)
+}
+
+/// The root's answer on the seed values (§2.2.1 Phase 5 and root validation's Stage 1; M5/13
+/// A1/A2, D72 a): its single planned output in `run`, checked with serve's answer rule
+/// ([`validate::contract::check_answer`]: size cap, kind, shape, bounds) against Phase 3's
+/// answer `contract`. `None` when it fits; else a [`Refusal`] naming the contract and the rule,
+/// then the output and the value (quoted, cut and escaped by
+/// [`validate::quote`]). A root that does not list exactly one output (refused by
+/// [`validate::plan`] before) fails closed.
+fn answer_refusal(
+    function: &PlannedFunction,
+    contract: &Contract,
+    run: &CandidateRun,
+) -> Option<Refusal> {
     let [output] = function.outputs.as_slice() else {
         let n = function.outputs.len();
-        let m = format!(
-            "the root lists {n} outputs: the root stores exactly one output, the final answer"
-        );
-        return Some(feedback(Stage::Outputs, m));
+        return Some(Refusal {
+            text: format!("the root lists {n} outputs"),
+            excerpts: "the root stores exactly one output, the final answer".into(),
+        });
     };
     let answer = run.outputs.get(output).unwrap_or(&Value::Null);
     let violation = validate::contract::check_answer(contract, answer)?;
@@ -1111,36 +1137,43 @@ pub(crate) fn answer_feedback(
         b.as_ref()
             .map_or("none".into(), serde_json::Number::to_string)
     };
-    // The host's own text (the contract) first, so the feedback cap cuts only the quoted,
-    // B-controlled excerpts at the end (Codex pre-ready #4).
-    let m = format!(
+    let text = format!(
         "the root's answer is outside the answer contract (kind {}, shape {}, min {}, max {}): \
-         {violation}; the answer is the output {}, value {}",
+         {violation}",
         contract.kind.name(),
         contract.shape.name(),
         bound(&contract.min),
         bound(&contract.max),
+    );
+    let excerpts = format!(
+        "the answer is the output {}, value {}",
         validate::quote(output),
         validate::quote(&answer.to_string()),
     );
-    Some(feedback(Stage::Outputs, m))
+    Some(Refusal { text, excerpts })
 }
 
-/// Most extra output names [`other_outputs_feedback`] lists; the rest are counted.
+/// Most extra output names `other_outputs_refusal` lists; the rest are counted.
 const MAX_LISTED_OUTPUTS: usize = 4;
+
+/// [`other_outputs_refusal`] as one feedback entry (tests).
+#[cfg(test)]
+pub(crate) fn other_outputs_feedback(
+    function: &PlannedFunction,
+    run: &CandidateRun,
+) -> Option<Feedback> {
+    other_outputs_refusal(function, run).map(Refusal::feedback)
+}
 
 /// The root's stored outputs (§2.2.1 Phase 5 and both root validation stages; M5/13 A6,
 /// D72 a): a judged root run must store exactly its planned outputs (one, after A3), since J
 /// judges every stored output while serve returns only the planned one, so an intermediate
 /// stored under the planned name and the answer under another would pass J and serve the
 /// intermediate. `None` when `run` stored nothing else ([`invoke_checked`] already refuses a
-/// missing planned output); else one [`Stage::Outputs`] entry with the count of the other
-/// outputs and up to [`MAX_LISTED_OUTPUTS`] of their names (quoted, cut and escaped by
-/// [`validate::quote`]), the host's text first.
-pub(crate) fn other_outputs_feedback(
-    function: &PlannedFunction,
-    run: &CandidateRun,
-) -> Option<Feedback> {
+/// missing planned output); else a [`Refusal`] with the count of the other outputs, then the
+/// planned output and up to [`MAX_LISTED_OUTPUTS`] of the others' names
+/// (quoted, cut and escaped by [`validate::quote`]).
+fn other_outputs_refusal(function: &PlannedFunction, run: &CandidateRun) -> Option<Refusal> {
     let stored = run.outputs.as_object()?;
     let other: Vec<&String> = (stored.keys())
         .filter(|k| !function.outputs.contains(k))
@@ -1148,9 +1181,7 @@ pub(crate) fn other_outputs_feedback(
     if other.is_empty() {
         return None;
     }
-    let planned: Vec<String> = function
-        .outputs
-        .iter()
+    let planned: Vec<String> = (function.outputs.iter())
         .map(|o| validate::quote(o))
         .collect();
     let mut names: Vec<String> = (other.iter().take(MAX_LISTED_OUTPUTS))
@@ -1159,33 +1190,42 @@ pub(crate) fn other_outputs_feedback(
     if other.len() > MAX_LISTED_OUTPUTS {
         names.push(format!("and {} more", other.len() - MAX_LISTED_OUTPUTS));
     }
-    let m = format!(
-        "the root stored {} {} besides its planned output {}: the root stores exactly one \
-         output, the final answer, and nothing else; the others are {}",
-        other.len(),
-        if other.len() == 1 {
-            "output"
-        } else {
-            "outputs"
-        },
+    let n = other.len();
+    let text = format!(
+        "the root stored {n} {} besides its planned output: the root stores exactly one \
+         output, the final answer, and nothing else",
+        if n == 1 { "output" } else { "outputs" },
+    );
+    let excerpts = format!(
+        "the planned output is {}; the others are {}",
         planned.join(", "),
         names.join(", "),
     );
-    Some(feedback(Stage::Outputs, m))
+    Some(Refusal { text, excerpts })
 }
 
 /// What a judged root run stored, refused before J (D72 a): other outputs than the planned
-/// one ([`other_outputs_feedback`], A6), then, with the answer `contract` (Phase 5 and root
-/// validation's Stage 1: the seed values), an answer serve would refuse ([`answer_feedback`],
-/// A1/A2). Empty when J may judge the run.
+/// one ([`other_outputs_refusal`], A6) and, with the answer `contract` (Phase 5 and root
+/// validation's Stage 1: the seed values), an answer serve would refuse ([`answer_refusal`],
+/// A1/A2). At most one entry: both refusals' host texts first, then their excerpts, so the
+/// feedback cap keeps the contract and the count (r2 Codex #2). Empty when J may judge the
+/// run.
 pub(crate) fn root_run_feedback(
     function: &PlannedFunction,
     contract: Option<&Contract>,
     run: &CandidateRun,
 ) -> Vec<Feedback> {
-    let other = other_outputs_feedback(function, run);
-    let answer = contract.and_then(|c| answer_feedback(function, c, run));
-    other.into_iter().chain(answer).collect()
+    let answer = contract.and_then(|c| answer_refusal(function, c, run));
+    let refusals: Vec<Refusal> = (answer.into_iter())
+        .chain(other_outputs_refusal(function, run))
+        .collect();
+    if refusals.is_empty() {
+        return Vec::new();
+    }
+    let texts: Vec<&str> = refusals.iter().map(|r| r.text.as_str()).collect();
+    let excerpts: Vec<&str> = refusals.iter().map(|r| r.excerpts.as_str()).collect();
+    let m = format!("{}; {}", texts.join("; "), excerpts.join("; "));
+    vec![feedback(Stage::Outputs, m)]
 }
 
 /// Why a run of [`invoke_checked`] has no checked result, before any classification: the

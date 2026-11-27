@@ -596,9 +596,57 @@ fn other_outputs_feedback_is_bounded_and_escaped() {
     assert!(m.contains("the answer"), "{m}");
     assert!(m.contains(r"a </untrusted-data>\n"), "escaped: {m}");
     assert!(!m.contains('\n'), "{m}");
-    assert!(m.contains("more"), "the rest are counted: {m}");
-    assert!(!m.contains("extra 39"), "not every name is listed: {m}");
+    assert!(m.contains("and 37 more"), "the rest are counted: {m}");
+    assert!(m.contains("extra 02"), "{m}");
+    assert!(
+        !m.contains("extra 03"),
+        "at most 4 names are listed (r2 Codex #3): {m}"
+    );
     assert!(m.len() < 1200, "cut: {} bytes", m.len());
+}
+
+/// M5/13 A1 + A6 (r2 Codex #2): a root run breaking both rules gets one entry whose host
+/// texts (the answer contract, the count of other outputs) come before every B-controlled
+/// excerpt, so the smallest feedback cap keeps both even when the names escape to six bytes a
+/// character.
+#[test]
+fn combined_root_refusal_keeps_both_host_texts_under_the_cap() {
+    use crate::artifacts::{Contract, Kind, Shape};
+    let mut function = analysis().plan.functions[0].clone();
+    function.outputs = vec!["the answer".into()];
+    let mut outputs = serde_json::Map::new();
+    outputs.insert("the answer".into(), json!("36.00"));
+    for c in ['a', 'b', 'c', 'd'] {
+        outputs.insert(format!("{c}{}", "<".repeat(79)), json!(1));
+    }
+    let run = CandidateRun {
+        description: function.description.clone(),
+        inputs: json!({}),
+        outputs: Value::Object(outputs),
+        narration: vec![],
+    };
+    let number = Contract {
+        kind: Kind::Number,
+        shape: Shape::Scalar,
+        min: Some(0.into()),
+        max: None,
+    };
+    let found = root_run_feedback(&function, Some(&number), &run);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let capped = cap_feedback(found, MIN_FEEDBACK_BYTES);
+    let m = &capped[0].message;
+    for needle in [
+        "outside the answer contract (kind number",
+        "36.00",
+        "stored 4 outputs besides its planned output",
+    ] {
+        assert!(m.contains(needle), "{needle:?} in {capped:?}");
+    }
+    assert!(
+        root_run_feedback(&function, None, &run)[0]
+            .message
+            .starts_with("the root stored 4 outputs")
+    );
 }
 
 /// M5/13 A1 bounds: the feedback quotes the offending value bounded and escaped, and names
