@@ -1,0 +1,388 @@
+//! The recorded live showcase run, replayed (M5/10c C2b, D69 c): `scripts/showcase` in its
+//! default replay mode on the committed `tests/fixtures/mvp` (the manager's live run at
+//! `a7054e5`), with this test's own `arc`, a new run directory in a private temp dir and an
+//! environment without a key, `ARC_LIVE`, budget or recording variables: nothing is sent. It
+//! checks the replay against the recorded run (`fixtures/mvp/run/`), `arc calibrate` on the
+//! recorded vectors against the committed `calibration.json`, and the MVP pass as PLAN
+//! defines it, from this file's own table rather than the recording (Codex B11). Test
+//! binaries named `e2e*` run in `scripts/gate full`.
+
+// A test binary: its helpers may unwrap and panic.
+#![allow(clippy::unwrap_used, clippy::panic, clippy::too_many_lines)]
+
+use std::io::Read as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
+
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mvp")
+}
+
+/// The run's steps, in order (B3r).
+const STEPS: [&str; 11] = [
+    "01-solve",
+    "02-build",
+    "03-show",
+    "04-calibrate",
+    "05-serve-01",
+    "06-serve-02",
+    "07-serve-03",
+    "08-serve-04",
+    "09-serve-05",
+    "10-serve-06",
+    "11-serve-07",
+];
+
+/// The MVP pass (PLAN M5, spec C2b), this test's own constant: (variant, the first stdout
+/// lines allowed, the hit's answer, whether an `equivalence` span closes). 05 may be refused
+/// by either number gate (B2's table allows both).
+const PASS: [(&str, &[&str], Option<&str>, bool); 7] = [
+    ("01", &["outcome hit"], Some("437.5"), false),
+    ("02", &["outcome hit"], Some("680"), false),
+    ("03", &["outcome hit"], Some("437.5"), true),
+    ("04", &["outcome hit"], Some("181.5"), true),
+    (
+        "05",
+        &[
+            "outcome fallback reason=unexplained-number",
+            "outcome fallback reason=value-not-in-question",
+        ],
+        None,
+        false,
+    ),
+    (
+        "06",
+        &["outcome fallback reason=not-equivalent"],
+        None,
+        true,
+    ),
+    (
+        "07",
+        &["outcome fallback reason=below-threshold"],
+        None,
+        false,
+    ),
+];
+
+/// Most bytes read from one recorded or replayed file (spec C2b, Bounds).
+const READ_CAP: u64 = 1 << 20;
+
+/// Kills a showcase run that does not finish (it compiles the cache's guests on a debug `arc`).
+const TIMEOUT: Duration = Duration::from_secs(600);
+
+fn read(path: &Path) -> String {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        .take(READ_CAP + 1)
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert!(
+        bytes.len() as u64 <= READ_CAP,
+        "{} is over 1 MiB",
+        path.display()
+    );
+    String::from_utf8(bytes).unwrap()
+}
+
+/// A temp directory only its owner can use, whatever the umask.
+fn private_tempdir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
+/// `name` from the real environment, else `$HOME/<default>` (as `scripts/showcase` resolves
+/// `RUSTUP_HOME` and `CARGO_HOME`): the replayed build compiles its guests with them.
+fn real_var(name: &str, default: &str) -> PathBuf {
+    std::env::var_os(name)
+        .filter(|v| !v.is_empty())
+        .map_or_else(
+            || PathBuf::from(std::env::var_os("HOME").unwrap()).join(default),
+            PathBuf::from,
+        )
+}
+
+/// `program` with only `PATH`, `home` (and its XDG dirs, as the script sets them for its replay
+/// steps), a private `TMPDIR` and the real `CARGO_HOME` and `RUSTUP_HOME`: no key,
+/// `ANTHROPIC_BASE_URL`, `ARC_LIVE`, `ARC_SHOWCASE_LIVE`, `ARC_RECORD`, `ARC_FIXTURES_DIR`,
+/// `ARC_BUDGET_USD` or `ARC_SHOWCASE_BUILD_CAP`.
+fn clean(program: &Path, home: &Path, tmp: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", home)
+        .env("XDG_STATE_HOME", home.join(".local/state"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("TMPDIR", tmp)
+        .env("CARGO_HOME", real_var("CARGO_HOME", ".cargo"))
+        .env("RUSTUP_HOME", real_var("RUSTUP_HOME", ".rustup"))
+        .stdin(Stdio::null());
+    cmd
+}
+
+fn run(cmd: &mut Command) -> Output {
+    let child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(child.wait_with_output()));
+    if let Ok(output) = rx.recv_timeout(TIMEOUT) {
+        output.unwrap()
+    } else {
+        // Only the PID this test started.
+        Command::new("kill")
+            .arg("-9")
+            .arg(pid.to_string())
+            .status()
+            .ok();
+        panic!("the showcase did not finish within {TIMEOUT:?}");
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// C2's exempt `arc show` lines: the store path and the recorded component digests (a host
+/// compile of the same source is not guaranteed byte-reproducible).
+fn exempt(line: &str) -> Option<&'static str> {
+    if line.starts_with("cache store: ") {
+        Some("cache store")
+    } else if line
+        .trim_start()
+        .starts_with("component digest (recorded, not read): ")
+    {
+        Some("component digest")
+    } else {
+        None
+    }
+}
+
+/// The `answer` line's value: on a hit, the JSON after the last ` = `.
+fn answer_of(stdout: &str) -> &str {
+    let line = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("answer "))
+        .unwrap_or_else(|| panic!("no answer line: {stdout}"));
+    line.rsplit_once(" = ").map_or(line, |(_, v)| v)
+}
+
+/// A plain decimal (`-?[0-9]+(\.[0-9]+)?`) without trailing fractional zeros, so `680` and
+/// `680.0` compare equal; anything else as it is.
+fn decimal(value: &str) -> String {
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    let (whole, frac) = digits.split_once('.').unwrap_or((digits, ""));
+    let plain = !whole.is_empty()
+        && whole.bytes().all(|b| b.is_ascii_digit())
+        && (!digits.contains('.') || !frac.is_empty())
+        && frac.bytes().all(|b| b.is_ascii_digit());
+    if !plain {
+        return value.to_owned();
+    }
+    let frac = frac.trim_end_matches('0');
+    let sign = if value.starts_with('-') { "-" } else { "" };
+    if frac.is_empty() {
+        format!("{sign}{whole}")
+    } else {
+        format!("{sign}{whole}.{frac}")
+    }
+}
+
+/// The path `scripts/lib/showcase_report.py`'s own `path_of` reads from a `--trace info`
+/// stderr and an outcome (B3'): the script runs under `python3 -I -B` with the stderr on its
+/// stdin, so this test and the report's summary cannot drift apart.
+fn script_path_of(stderr: &str, outcome: &str) -> String {
+    use std::io::Write as _;
+    let script = repo().join("scripts/lib/showcase_report.py");
+    let program = "import importlib.util, sys\n\
+        spec = importlib.util.spec_from_file_location('showcase_report', sys.argv[1])\n\
+        mod = importlib.util.module_from_spec(spec)\n\
+        spec.loader.exec_module(mod)\n\
+        sys.stdout.write(mod.path_of(sys.stdin.read(), sys.argv[2]))\n";
+    let mut child = Command::new("python3")
+        .arg("-I")
+        .arg("-B")
+        .arg("-c")
+        .arg(program)
+        .arg(&script)
+        .arg(outcome)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stderr.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    text(&out.stdout)
+}
+
+#[test]
+fn recorded_showcase_replays_and_passes_the_mvp() {
+    let tmp = private_tempdir();
+    let home = tmp.path().join("home");
+    let scratch = tmp.path().join("tmp");
+    for dir in [&home, &scratch] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let run_dir = tmp.path().join("run");
+    let arc = Path::new(env!("CARGO_BIN_EXE_arc"));
+
+    // The script in its default mode: no --replay flag, so it replays tests/fixtures/mvp.
+    let out = run(clean(&repo().join("scripts/showcase"), &home, &scratch)
+        .arg("--arc")
+        .arg(arc)
+        .arg("--out")
+        .arg(&run_dir));
+    assert!(
+        out.status.success(),
+        "showcase exit {:?}\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        text(&out.stdout),
+        text(&out.stderr)
+    );
+    let record: serde_json::Value = serde_json::from_str(&read(&run_dir.join("run.json"))).unwrap();
+    assert_eq!(record["mode"], "replay", "{record}");
+    assert_eq!(record["steps"], serde_json::json!(STEPS), "{record}");
+    assert!(run_dir.join("report.html").is_file());
+
+    let step =
+        |root: &Path, name: &str, file: &str| read(&root.join("steps").join(name).join(file));
+    let recorded = fixtures().join("run");
+    for name in STEPS {
+        assert_eq!(step(&run_dir, name, "status"), "0\n", "{name}");
+        assert_eq!(step(&recorded, name, "status"), "0\n", "{name} (recorded)");
+    }
+
+    // The build: its functions equal the recorded ones, and there are at least three (C2).
+    let functions = |stdout: &str| -> Vec<String> {
+        stdout
+            .lines()
+            .filter(|l| l.starts_with("function: "))
+            .map(str::to_owned)
+            .collect()
+    };
+    let built = functions(&step(&run_dir, "02-build", "stdout"));
+    assert_eq!(built, functions(&step(&recorded, "02-build", "stdout")));
+    assert!(built.len() >= 3, "{built:?}");
+
+    // `arc show`: equal line for line, save the exempt lines (which must still line up).
+    let shown = step(&run_dir, "03-show", "stdout");
+    let shown_then = step(&recorded, "03-show", "stdout");
+    assert_eq!(
+        shown.split('\n').count(),
+        shown_then.split('\n').count(),
+        "arc show's line count"
+    );
+    for (i, (now, then)) in shown.split('\n').zip(shown_then.split('\n')).enumerate() {
+        match (exempt(now), exempt(then)) {
+            (Some(a), Some(b)) => assert_eq!(a, b, "arc show line {}", i + 1),
+            _ => assert_eq!(now, then, "arc show line {}", i + 1),
+        }
+    }
+
+    // Each serve's first line and answer line equal the recording.
+    for (variant, ..) in PASS {
+        let name = STEPS
+            .iter()
+            .find(|s| s.ends_with(&format!("-serve-{variant}")))
+            .unwrap();
+        let (now, then) = (
+            step(&run_dir, name, "stdout"),
+            step(&recorded, name, "stdout"),
+        );
+        assert_eq!(
+            now.lines().next(),
+            then.lines().next(),
+            "{name}: first line"
+        );
+        let answer_line = |s: &str| {
+            s.lines()
+                .find(|l| l.starts_with("answer "))
+                .map(str::to_owned)
+        };
+        assert_eq!(answer_line(&now), answer_line(&then), "{name}: answer line");
+        assert!(answer_line(&now).is_some(), "{name}: {now}");
+    }
+
+    // `arc calibrate` on the recorded vectors writes the committed calibration (the script's
+    // replay mode only copies it). The store's key is under the run's HOME.
+    let calibration = tmp.path().join("calibration.json");
+    let out = run(clean(arc, &run_dir.join("home"), &scratch)
+        .arg("calibrate")
+        .arg("--store")
+        .arg(run_dir.join("store"))
+        .arg("--dev")
+        .arg(run_dir.join("inputs/dev.tsv"))
+        .arg("--out")
+        .arg(&calibration)
+        .arg("--replay")
+        .arg(fixtures().join("calibrate")));
+    assert!(out.status.success(), "arc calibrate: {}", text(&out.stderr));
+    assert_eq!(
+        read(&calibration),
+        read(&fixtures().join("calibration.json")),
+        "the calibration differs from the committed one"
+    );
+
+    // The MVP pass from this file's table, on this replay's own output and stderr.
+    for (variant, first, answer, equivalence) in PASS {
+        let name = STEPS
+            .iter()
+            .find(|s| s.ends_with(&format!("-serve-{variant}")))
+            .unwrap();
+        let stdout = step(&run_dir, name, "stdout");
+        let line = stdout.lines().next().unwrap_or_default();
+        assert!(
+            first.contains(&line),
+            "{name}: {line:?}, expected one of {first:?}"
+        );
+        if let Some(expected) = answer {
+            assert_eq!(
+                decimal(answer_of(&stdout)),
+                decimal(expected),
+                "{name}: answer"
+            );
+        }
+        let outcome = if line == "outcome hit" {
+            "hit"
+        } else {
+            "fallback"
+        };
+        let path = script_path_of(&step(&run_dir, name, "stderr"), outcome);
+        let want = match (equivalence, outcome) {
+            (true, _) => "equivalence",
+            (false, "hit") => "fast",
+            (false, _) => "-",
+        };
+        assert_eq!(path, want, "{name}: path");
+    }
+}
+
+#[test]
+fn decimals_compare_without_trailing_zeros() {
+    assert_eq!(decimal("680.0"), decimal("680"));
+    assert_eq!(decimal("437.50"), "437.5");
+    assert_eq!(decimal("-1.0"), "-1");
+    assert_ne!(decimal("181.5"), decimal("181.05"));
+    assert_eq!(decimal("90 km/h"), "90 km/h");
+    assert_eq!(decimal("1."), "1.");
+    assert_eq!(answer_of("outcome hit\nanswer x = 437.5\n"), "437.5");
+    assert_eq!(answer_of("outcome fallback\nanswer 90 km/h\n"), "90 km/h");
+}
