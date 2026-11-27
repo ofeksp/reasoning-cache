@@ -654,8 +654,8 @@ here within the lead's authority; the criteria below stay binding.
   each of the three, before any call. D68 b's withholding scan of model output is unchanged.
   Files: `crates/arc-build/src/driver.rs` and its tests, and one small `arc-llm` function next
   to `may_contain_secret` (`client.rs`, `scan.rs`: the same scan without the backslash verdict,
-  which lives inside `scan::may_contain`) that scans caller prose this way (pending the
-  manager's go: outside arc-cli). D67 b's row records the amendment.
+  which lives inside `scan::may_contain`) that scans caller prose this way (approved by the
+  manager, 2026-11-27). D67 b's row records the amendment.
 - **Tests (in addition to the list under "Tests to add first").** arc-build:
   `latex_inputs_pass_live_input_scan`, `test_key_in_prose_input_still_refused` (plain, escaped
   `sk-ant-…` in prose (its `s` as the U+0073 JSON escape), inside a JSON-shaped transcript, and split across a response-shaped
@@ -944,5 +944,7 @@ the text above amended in one pass (no second round, per the cycle).
   M1 moot (second call dropped). Outside 08g: B1 (template vs seed operator) and B2 (whitespace
   in fast accept) are 08d code owned by 09c (PR #225); M4 (oversized-question order in
   `check_question`) is 08f2's; B4 (a library caller's client recording while its lookup says
-  not) is escalated to the manager: the CLI is safe by its one lookup, the library fix needs
-  `arc-llm` client accessors and `arc-serve` `session.rs`.
+  not) is a PLAN Follow-up (manager, 2026-11-27): the CLI is safe by its one lookup, the
+  library fix needs `arc-llm` client accessors and `arc-serve` `session.rs`. Manager, same day:
+  the input-scan fix's files approved (`driver.rs` `check_inputs` only, `arc-llm` `client.rs`,
+  `scan.rs`), in r1a with its own tests, including a key-shaped secret inside LaTeX prose.
