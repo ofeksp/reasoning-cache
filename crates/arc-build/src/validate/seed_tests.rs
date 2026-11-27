@@ -434,3 +434,25 @@ fn escape_heavy_excerpts_fit_the_smallest_reply_cap() {
     let p = refused("Ann has {{1}} apples.", &[json!(4)], "Ann has 3 apples.");
     assert!(p.contains(r#"the query has "3 apples.""#), "{p}");
 }
+
+/// 09c r2 G3 (reviewer-tests r2-m3): the budget invariant itself. Three failure points, each
+/// with escape-heavy text on both sides and the template quoted, so all six excerpts fill
+/// their share: the problem as sent still stays within `LONE_PROBLEM_BYTES`.
+#[test]
+fn three_escape_heavy_failure_points_stay_within_the_lone_problem_bound() {
+    for unit in ["<", "\\", "\"", "\u{1}", "日本"] {
+        let n = unit.repeat(200);
+        let template =
+            format!("{n}A{n} {{{{1}}}} b {{{{2}}}} {n}C{n} {{{{3}}}} d {{{{4}}}} {n}E{n}");
+        let q = format!("{n}a{n} 1 b 2 {n}c{n} 3 d 4 {n}e{n}");
+        let v: Vec<Value> = (1..=4).map(|i| json!(i)).collect();
+        let p = refused(&template, &v, &q);
+        assert_eq!(p.matches("byte ").count(), 3, "{p}");
+        assert!(p.contains("the template has"), "{p}");
+        let sent = prompts::sent_text_len(&p);
+        assert!(
+            sent <= crate::phases::LONE_PROBLEM_BYTES,
+            "{unit:?}: {sent}: {p}"
+        );
+    }
+}
