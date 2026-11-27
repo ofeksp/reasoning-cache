@@ -17,13 +17,22 @@ usage:
   arc                 print the model role table
   arc build --query FILE --transcript FILE --golden FILE [--store DIR] [--replay DIR] [--primitives]
             [--embedder gemma|recorded] [--embedding-dim 768|512|256|128] [--record-embeddings DIR]
-            [--trace error|warn|info|debug|trace] [--source-model ID]
+            [--trace error|warn|info|debug|trace] [--source-model ID] [--print-tests]
+            [--judge-committee 1|2]
   arc build --help    explain the build options
   arc serve --question FILE --store DIR --calibration FILE [--replay DIR]
             [--embedder gemma|recorded] [--embedding-dim 768|512|256|128] [--max-serve-cost USD]
-            [--log-raw-question]
+            [--log-raw-question] [--trace LEVEL] [--record-fixtures [--record-embeddings DIR]]
                       answer a question from a built cache, or from the source model
   arc serve --help    explain the serve options
+  arc calibrate --store DIR --dev FILE --out FILE [--replay DIR] [--embedder gemma|recorded]
+            [--embedding-dim 768|512|256|128] [--record-embeddings DIR]
+                      write the serve calibration of a one-entry cache from labelled questions
+  arc calibrate --help
+                      explain the calibration rule and the dev file
+  arc solve --question FILE --out FILE [--replay DIR] [--max-cost USD]
+                      ask the source model once, as serve's fallback does
+  arc solve --help    explain the solve options
   arc show --store DIR
                       print the cache saved in DIR (functions, entry points, provenance)
   arc show --help     explain the output format
@@ -45,6 +54,7 @@ arc build: build a reasoning cache from one solved example (paper §2.2.1)
 usage: arc build --query FILE --transcript FILE --golden FILE [--store DIR] [--replay DIR] [--primitives]
                  [--embedder gemma|recorded] [--embedding-dim 768|512|256|128]
                  [--record-embeddings DIR] [--trace LEVEL] [--source-model ID]
+                 [--print-tests] [--judge-committee N]
 
   --query FILE       the user input (UTF-8, at most the builder's max_query_bytes)
   --transcript FILE  the source model's visible solution (at most max_transcript_bytes)
@@ -82,6 +92,15 @@ usage: arc build --query FILE --transcript FILE --golden FILE [--store DIR] [--r
                      characters; refused when it holds an Anthropic key marker (sk-ant-,
                      x-api-key) or a Hugging Face token (hf_ then 20 or more letters or
                      digits); a refused value is not shown
+  --print-tests      after the outcome, print each accepted function's Phase 5 test cases
+                     on stdout: `function K: ID`, then per case `  test I input: JSON` and
+                     `  test I output: JSON` (what J accepted), each value escaped and cut at
+                     1 KiB, at most 32 cases per function; a case that may hold a secret (an
+                     API key) is printed as `  test I: withheld (secret marker)`. Only for a
+                     saved cache. These cases are not in the manifest
+  --judge-committee N
+                     how many judge members must each pass every check: 1 (default) or 2
+                     (D38; each member is a J call)
 
 Without --replay the build is paid: it needs ARC_LIVE=1, ANTHROPIC_API_KEY and ARC_BUDGET_USD
 (the budget guard), and the build's own cost cap applies on top. It compiles model-written Rust
@@ -122,7 +141,8 @@ arc serve: answer a question from a built cache, or from the source model (paper
 
 usage: arc serve --question FILE --store DIR --calibration FILE [--replay DIR]
                  [--embedder gemma|recorded] [--embedding-dim 768|512|256|128]
-                 [--max-serve-cost USD] [--log-raw-question]
+                 [--max-serve-cost USD] [--log-raw-question] [--trace LEVEL]
+                 [--record-fixtures [--record-embeddings DIR]]
 
   --question FILE     the question (UTF-8, at most the builder's max_query_bytes)
   --store DIR         the cache `arc build` saved (signed with this user's store key)
@@ -143,6 +163,20 @@ usage: arc serve --question FILE --store DIR --calibration FILE [--replay DIR]
                       values, T's equivalence differences, a cache fault's detail and the
                       source model's answer line (default: only a keyed digest of the
                       question, and none of the rest)
+  --trace LEVEL       print the serve's spans to stderr at LEVEL (error, warn, info, debug or
+                      trace): at info one per step (serve, match, extract, check, dispatch,
+                      equivalence, source) with its outcome and milliseconds, and the model
+                      calls with tokens and cost. ARC_TRACE=LEVEL does the same; the flag wins.
+                      Off by default. Only ids, counts, durations and fixed names: never the
+                      question, values, answer or replies (those are on stdout)
+  --record-fixtures   live only (not with --replay): record this serve's model calls into
+                      ARC_FIXTURES_DIR (with ARC_RECORD=1), raw question included, for the
+                      showcase's replay. Only for a question that is byte for byte one of the
+                      committed showcase variants (demo/showcase/variants/*.txt, built into
+                      arc); any other question is refused with nothing sent
+  --record-embeddings DIR
+                      with --record-fixtures and --embedder gemma only: also record every
+                      vector the serve embeds into DIR (as arc build's)
 
 Without --replay the serve is paid: it needs ARC_LIVE=1, ANTHROPIC_API_KEY and ARC_BUDGET_USD
 (the budget guard), and --max-serve-cost applies on top. Every check runs before anything is
@@ -151,6 +185,69 @@ sent. The store must not be, contain or lie inside the serve log's directory
 
 Exit status: 0 when an answer was served (from the cache or the source model), 1 for a setup,
 load or source-model error, 2 on a usage error, 130 after Ctrl-C or SIGTERM.
+";
+
+/// `arc calibrate --help` (M5/10b2 B6, D69 b).
+pub(crate) const CALIBRATE_HELP: &str = "\
+arc calibrate: write the serve calibration (IS1's threshold) of a one-entry cache (paper §2.2.2)
+
+usage: arc calibrate --store DIR --dev FILE --out FILE [--replay DIR]
+                     [--embedder gemma|recorded] [--embedding-dim 768|512|256|128]
+                     [--record-embeddings DIR]
+
+  --store DIR        the cache `arc build` saved, read as `arc show` reads it (nothing is
+                     compiled or run); it must have exactly one entry point, built with the
+                     embedder chosen here (profile and dimension)
+  --dev FILE         labelled questions (UTF-8, at most 64 KiB): a header line
+                     `label<TAB>question`, then 1 to 64 lines `pass<TAB>QUESTION` (serve should
+                     match the entry) or `miss<TAB>QUESTION` (it should not), at least one of
+                     each; a question is not blank, has no tab or CR and is at most the
+                     builder's max_query_bytes. An error names the line, never its text
+  --out FILE         the calibration file to write (created new, mode 0600, so a live serve
+                     trusts it); an existing file is refused, never overwritten
+  --replay DIR       free: read the recorded vectors in <replay DIR>/embeddings/
+  --embedder SOURCE  gemma (default without --replay) or recorded (default with --replay;
+                     only with --replay), as for arc build
+  --embedding-dim N  768 (default), 512, 256 or 128, as for arc build
+  --record-embeddings DIR
+                     with --embedder gemma: record every vector embedded (the entry's keys
+                     and the dev questions) into DIR, as for arc build
+
+Each question is scored against the entry's keys (its template and seed query) exactly as
+arc serve's IS1 scores it. min_score is the midpoint of the lowest pass score and the highest
+miss score, and min_margin is 0 (one entry has no runner-up). The threshold is then checked
+with serve's own rule against every question: every pass must meet it and no miss may.
+Output: one line per question, `LABEL SCORE QUESTION` (the question escaped), then
+`min_score X`, `min_margin 0` and `calibration: FILE`. No model is called and nothing is sent.
+
+Exit status: 0 when the file was written, 1 when it was refused (the scores do not separate
+the labels, a store or embedder refusal, a bad dev file; nothing is written), 2 on a usage
+error.
+";
+
+/// `arc solve --help` (M5/10b2 B8, D69 b).
+pub(crate) const SOLVE_HELP: &str = "\
+arc solve: ask the source model S once, as arc serve's fallback does (paper §2.2.2)
+
+usage: arc solve --question FILE --out FILE [--replay DIR] [--max-cost USD]
+
+  --question FILE  the question (UTF-8, not blank, at most the builder's max_query_bytes)
+  --out FILE       where S's visible text is written (created new, mode 0600); an existing
+                   file is refused, never overwritten
+  --replay DIR     free: answer the call from the fixtures in DIR; a missing fixture is an
+                   error, never a live call
+  --max-cost USD   the call's cap, as a decimal number of dollars (default and maximum 0.50);
+                   the request's worst case must fit under it before anything is sent (a
+                   replay is free and is not capped)
+
+The request and the checks are arc serve's fallback's: S's role config, its system prompt, the
+question as the only user turn; the reply must end with end_turn and its visible text be at
+most 64 KiB. stdout is one line: `answer X` (S's last `The answer is X` line, escaped) or
+`answer none`. Without --replay the call is paid: it needs ARC_LIVE=1, ANTHROPIC_API_KEY and
+ARC_BUDGET_USD (the budget guard), and --max-cost applies on top.
+
+Exit status: 0 when S replied within the checks and FILE was written, 1 on any refusal or
+error (nothing is written), 2 on a usage error.
 ";
 
 /// What to do.
@@ -172,7 +269,51 @@ pub(crate) enum Command {
     ServeHelp,
     /// `arc serve …` (M5/08g, D67 f).
     Serve(ServeArgs),
+    /// `arc calibrate --help`.
+    CalibrateHelp,
+    /// `arc calibrate …` (M5/10b2 B6).
+    Calibrate(CalibrateArgs),
+    /// `arc solve --help`.
+    SolveHelp,
+    /// `arc solve …` (M5/10b2 B8).
+    Solve(SolveArgs),
 }
+
+/// The arguments of `arc calibrate` (M5/10b2 B6; D53 a's flag rules).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CalibrateArgs {
+    /// `--store DIR`.
+    pub(crate) store: PathBuf,
+    /// `--dev FILE`.
+    pub(crate) dev: PathBuf,
+    /// `--out FILE`.
+    pub(crate) out: PathBuf,
+    /// `--replay DIR`: only where the recorded vectors are (no client exists).
+    pub(crate) replay: Option<PathBuf>,
+    /// `--embedder`, resolved as for `arc build` (D63 a).
+    pub(crate) embedder: EmbedderSource,
+    /// `--embedding-dim` (D63 c).
+    pub(crate) embedding_dim: usize,
+    /// `--record-embeddings DIR` (only with `gemma`, D63 f).
+    pub(crate) record_embeddings: Option<PathBuf>,
+}
+
+/// The arguments of `arc solve` (M5/10b2 B8; D53 a's flag rules).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SolveArgs {
+    /// `--question FILE`.
+    pub(crate) question: PathBuf,
+    /// `--out FILE`.
+    pub(crate) out: PathBuf,
+    /// `--replay DIR`; `None`: the paid client, behind the live gating.
+    pub(crate) replay: Option<PathBuf>,
+    /// `--max-cost USD`, default and maximum [`MAX_SOLVE_COST_USD`].
+    pub(crate) max_cost: MaxServeCost,
+}
+
+/// `arc solve`'s default and largest per-call cap in dollars (B8: a rule of its own, tighter
+/// than E6's maximum).
+pub(crate) const MAX_SOLVE_COST_USD: f64 = 0.50;
 
 /// The arguments of `arc serve` (M5/08g G1; D53 a's flag rules).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,6 +334,13 @@ pub(crate) struct ServeArgs {
     pub(crate) max_serve_cost: MaxServeCost,
     /// `--log-raw-question` (F2).
     pub(crate) log_raw_question: bool,
+    /// `--trace LEVEL` (M5/10b2 B1, D66); `ARC_TRACE` is read only when it is absent.
+    pub(crate) trace: Option<tracing::Level>,
+    /// `--record-fixtures` (M5/10b2 B7): lifts D67 d E1's `ARC_RECORD` refusal for this serve,
+    /// for a committed showcase question only; never with `--replay`.
+    pub(crate) record_fixtures: bool,
+    /// `--record-embeddings DIR` (M5/10b2 B7; only with `--record-fixtures` and `gemma`).
+    pub(crate) record_embeddings: Option<PathBuf>,
 }
 
 /// The default per-serve cap in dollars (E6; the manager, 2026-11-25).
@@ -233,6 +381,10 @@ pub(crate) struct BuildArgs {
     /// `--source-model ID` (M5/08g G3): S's model as declared, checked at parse time
     /// ([`source_model`]); `None`: the provenance says `unknown`.
     pub(crate) source_model: Option<String>,
+    /// `--print-tests` (M5/10b2 B5).
+    pub(crate) print_tests: bool,
+    /// `--judge-committee N` (M5/10b2 B9): J members per check, 1 (default) or 2 (D38).
+    pub(crate) judge_committee: u8,
 }
 
 /// Where `arc build`'s vectors come from (D63 a). The fake has no spelling.
@@ -251,7 +403,7 @@ pub(crate) struct UsageError(String);
 
 /// The value flags of `arc build`, only to register them: [`parse_build`] reads each value by
 /// name.
-const BUILD_VALUE_FLAGS: [&str; 10] = [
+const BUILD_VALUE_FLAGS: [&str; 11] = [
     "query",
     "transcript",
     "golden",
@@ -262,10 +414,11 @@ const BUILD_VALUE_FLAGS: [&str; 10] = [
     "record-embeddings",
     "trace",
     "source-model",
+    "judge-committee",
 ];
 
 /// The value flags of `arc serve` (M5/08g G1), registered like [`BUILD_VALUE_FLAGS`].
-const SERVE_VALUE_FLAGS: [&str; 7] = [
+const SERVE_VALUE_FLAGS: [&str; 9] = [
     "question",
     "store",
     "calibration",
@@ -273,7 +426,23 @@ const SERVE_VALUE_FLAGS: [&str; 7] = [
     "embedder",
     "embedding-dim",
     "max-serve-cost",
+    "trace",
+    "record-embeddings",
 ];
+
+/// The value flags of `arc calibrate` (M5/10b2 B6), registered like [`BUILD_VALUE_FLAGS`].
+const CALIBRATE_VALUE_FLAGS: [&str; 7] = [
+    "store",
+    "dev",
+    "out",
+    "replay",
+    "embedder",
+    "embedding-dim",
+    "record-embeddings",
+];
+
+/// The value flags of `arc solve` (M5/10b2 B8), registered like [`BUILD_VALUE_FLAGS`].
+const SOLVE_VALUE_FLAGS: [&str; 4] = ["question", "out", "replay", "max-cost"];
 
 /// Value flags whose value is never echoed in a message (M5/08g G3: a source model id may be
 /// a pasted credential).
@@ -333,23 +502,41 @@ fn value_flag(name: &'static str) -> Arg {
 /// strings) and refused by [`parse`] with its own message.
 fn command() -> ClapCommand {
     let build = BUILD_VALUE_FLAGS.into_iter().fold(
-        base("build").arg(
-            Arg::new("primitives")
-                .long("primitives")
-                .action(ArgAction::Count),
-        ),
+        base("build")
+            .arg(
+                Arg::new("primitives")
+                    .long("primitives")
+                    .action(ArgAction::Count),
+            )
+            .arg(
+                Arg::new("print-tests")
+                    .long("print-tests")
+                    .action(ArgAction::Count),
+            ),
         |cmd, name| cmd.arg(value_flag(name)),
     );
     let container_context =
         base("container-context").arg(Arg::new("dir").value_parser(value_parser!(OsString)));
     let serve = SERVE_VALUE_FLAGS.into_iter().fold(
-        base("serve").arg(
-            Arg::new("log-raw-question")
-                .long("log-raw-question")
-                .action(ArgAction::Count),
-        ),
+        base("serve")
+            .arg(
+                Arg::new("log-raw-question")
+                    .long("log-raw-question")
+                    .action(ArgAction::Count),
+            )
+            .arg(
+                Arg::new("record-fixtures")
+                    .long("record-fixtures")
+                    .action(ArgAction::Count),
+            ),
         |cmd, name| cmd.arg(value_flag(name)),
     );
+    let calibrate = CALIBRATE_VALUE_FLAGS
+        .into_iter()
+        .fold(base("calibrate"), |cmd, name| cmd.arg(value_flag(name)));
+    let solve = SOLVE_VALUE_FLAGS
+        .into_iter()
+        .fold(base("solve"), |cmd, name| cmd.arg(value_flag(name)));
     base("arc")
         .no_binary_name(true)
         .allow_external_subcommands(true)
@@ -358,6 +545,8 @@ fn command() -> ClapCommand {
         .subcommand(container_context)
         .subcommand(base("show").arg(value_flag("store")))
         .subcommand(serve)
+        .subcommand(calibrate)
+        .subcommand(solve)
 }
 
 /// A clap error as our message (D53 a, amended M5/08a): clap's own text is never shown, only
@@ -530,6 +719,8 @@ pub(crate) fn parse(args: Vec<OsString>) -> Result<Command, UsageError> {
         None => Ok(Command::Roles),
         Some(("build", m)) => parse_build(m, help),
         Some(("serve", m)) => parse_serve(m, help),
+        Some(("calibrate", m)) => parse_calibrate(m, help),
+        Some(("solve", m)) => parse_solve(m, help),
         Some(("container-context", m)) => {
             let dir = m
                 .try_get_one::<OsString>("dir")
@@ -577,16 +768,23 @@ fn parse_build(m: &ArgMatches, top_help: bool) -> Result<Command, UsageError> {
     let record = single_value(m, "record-embeddings")?;
     let trace = single_value(m, "trace")?;
     let source = single_value(m, "source-model")?;
+    let committee = single_value(m, "judge-committee")?;
     let primitives = match count(m, "primitives")? {
         0 => false,
         1 => true,
         _ => return Err(usage("--primitives given more than once".to_owned())),
+    };
+    let print_tests = match count(m, "print-tests")? {
+        0 => false,
+        1 => true,
+        _ => return Err(usage("--print-tests given more than once".to_owned())),
     };
     let options = || {
         let embedder = embedder_source(embedder.as_deref(), replay.is_some())?;
         let embedding_dim = embedding_dim(dim.as_deref())?;
         let trace = trace_level(trace.as_deref())?;
         source_model(source.as_deref())?;
+        judge_committee(committee.as_deref())?;
         if record.is_some() && embedder != EmbedderSource::Gemma {
             return Err(usage(
                 "--record-embeddings records what the real model computes, so it needs \
@@ -614,6 +812,7 @@ fn parse_build(m: &ArgMatches, top_help: bool) -> Result<Command, UsageError> {
     let transcript = required(transcript, "transcript")?;
     let golden = required(golden, "golden")?;
     let (embedder, embedding_dim, trace) = options()?;
+    let judge_committee = judge_committee(committee.as_deref())?;
     Ok(Command::Build(BuildArgs {
         query,
         transcript,
@@ -626,6 +825,8 @@ fn parse_build(m: &ArgMatches, top_help: bool) -> Result<Command, UsageError> {
         record_embeddings: record.map(PathBuf::from),
         trace,
         source_model: source,
+        print_tests,
+        judge_committee,
     }))
 }
 
@@ -640,14 +841,23 @@ fn parse_serve(m: &ArgMatches, top_help: bool) -> Result<Command, UsageError> {
     let embedder = single_value(m, "embedder")?;
     let dim = single_value(m, "embedding-dim")?;
     let cost = single_value(m, "max-serve-cost")?;
+    let trace = single_value(m, "trace")?;
     let log_raw_question = match count(m, "log-raw-question")? {
         0 => false,
         1 => true,
         _ => return Err(usage("--log-raw-question given more than once".to_owned())),
     };
+    let record_fixtures = match count(m, "record-fixtures")? {
+        0 => false,
+        1 => true,
+        _ => return Err(usage("--record-fixtures given more than once".to_owned())),
+    };
+    let record = single_value(m, "record-embeddings")?;
     let embedder = embedder_source(embedder.as_deref(), replay.is_some())?;
     let embedding_dim = embedding_dim(dim.as_deref())?;
     let max_serve_cost = max_serve_cost(cost.as_deref())?;
+    let trace = trace_level(trace.as_deref())?;
+    check_serve_recording(record_fixtures, record.is_some(), replay.is_some())?;
     if top_help {
         return Ok(Command::Help);
     }
@@ -668,23 +878,143 @@ fn parse_serve(m: &ArgMatches, top_help: bool) -> Result<Command, UsageError> {
         embedding_dim,
         max_serve_cost,
         log_raw_question,
+        trace,
+        record_fixtures,
+        record_embeddings: record.map(PathBuf::from),
     }))
 }
 
-/// `--max-serve-cost USD` (M5/08g; E6): a plain decimal number of dollars (digits, optionally
-/// a `.` and more digits: no sign, exponent, `inf` or `nan`) that [`MaxServeCost::from_usd`]
-/// accepts; default [`DEFAULT_MAX_SERVE_COST_USD`].
+/// M5/10b2 B7's flag rules: `--record-fixtures` records a live serve, so not with `--replay`;
+/// `--record-embeddings` only with it. That leaves gemma (D63 f): `--embedder recorded` needs
+/// `--replay`.
+fn check_serve_recording(
+    record_fixtures: bool,
+    record_embeddings: bool,
+    replay: bool,
+) -> Result<(), UsageError> {
+    if record_fixtures && replay {
+        return Err(usage(
+            "--record-fixtures records a live serve's model calls, so it cannot be used with \
+             --replay"
+                .to_owned(),
+        ));
+    }
+    if record_embeddings && !record_fixtures {
+        return Err(usage(
+            "--record-embeddings on arc serve is accepted only with --record-fixtures".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// `arc calibrate …` (M5/10b2 B6); `top_help`: `arc -h calibrate …`. As for `build`, every
+/// value is checked before help is answered.
+fn parse_calibrate(m: &ArgMatches, top_help: bool) -> Result<Command, UsageError> {
+    let help = count(m, "help")? > 0;
+    let store = single_value(m, "store")?;
+    let dev = single_value(m, "dev")?;
+    let out = single_value(m, "out")?;
+    let replay = single_value(m, "replay")?;
+    let embedder = single_value(m, "embedder")?;
+    let dim = single_value(m, "embedding-dim")?;
+    let record = single_value(m, "record-embeddings")?;
+    let embedder = embedder_source(embedder.as_deref(), replay.is_some())?;
+    let embedding_dim = embedding_dim(dim.as_deref())?;
+    if record.is_some() && embedder != EmbedderSource::Gemma {
+        return Err(usage(
+            "--record-embeddings records what the real model computes, so it needs \
+             --embedder gemma (with --replay the default is recorded)"
+                .to_owned(),
+        ));
+    }
+    if top_help {
+        return Ok(Command::Help);
+    }
+    if help {
+        return Ok(Command::CalibrateHelp);
+    }
+    let required = |value: Option<String>, flag: &str| {
+        value
+            .map(PathBuf::from)
+            .ok_or_else(|| usage(format!("missing {flag}")))
+    };
+    Ok(Command::Calibrate(CalibrateArgs {
+        store: required(store, "--store DIR")?,
+        dev: required(dev, "--dev FILE")?,
+        out: required(out, "--out FILE")?,
+        replay: replay.map(PathBuf::from),
+        embedder,
+        embedding_dim,
+        record_embeddings: record.map(PathBuf::from),
+    }))
+}
+
+/// `arc solve …` (M5/10b2 B8); `top_help`: `arc -h solve …`. As for `build`, every value is
+/// checked before help is answered.
+fn parse_solve(m: &ArgMatches, top_help: bool) -> Result<Command, UsageError> {
+    let help = count(m, "help")? > 0;
+    let question = single_value(m, "question")?;
+    let out = single_value(m, "out")?;
+    let replay = single_value(m, "replay")?;
+    let cost = single_value(m, "max-cost")?;
+    let max_cost = max_solve_cost(cost.as_deref())?;
+    if top_help {
+        return Ok(Command::Help);
+    }
+    if help {
+        return Ok(Command::SolveHelp);
+    }
+    let required = |value: Option<String>, flag: &str| {
+        value
+            .map(PathBuf::from)
+            .ok_or_else(|| usage(format!("missing {flag}")))
+    };
+    Ok(Command::Solve(SolveArgs {
+        question: required(question, "--question FILE")?,
+        out: required(out, "--out FILE")?,
+        replay: replay.map(PathBuf::from),
+        max_cost,
+    }))
+}
+
+/// `--max-serve-cost USD` (M5/08g; E6): a plain decimal number of dollars ([`dollars`]) that
+/// [`MaxServeCost::from_usd`] accepts; default [`DEFAULT_MAX_SERVE_COST_USD`].
 fn max_serve_cost(value: Option<&str>) -> Result<MaxServeCost, UsageError> {
-    let refused = |text: &str, e: &arc_serve::ServeError| {
+    cap("max-serve-cost", value, DEFAULT_MAX_SERVE_COST_USD, None)
+}
+
+/// `--max-cost USD` (M5/10b2 B8): parsed as `--max-serve-cost` is, default and maximum
+/// [`MAX_SOLVE_COST_USD`].
+fn max_solve_cost(value: Option<&str>) -> Result<MaxServeCost, UsageError> {
+    cap(
+        "max-cost",
+        value,
+        MAX_SOLVE_COST_USD,
+        Some((
+            MAX_SOLVE_COST_USD,
+            "it must be at most 0.50, arc solve's cap",
+        )),
+    )
+}
+
+/// A cap flag `--flag USD`: a plain decimal number of dollars (digits, optionally a `.` and
+/// more digits: no sign, exponent, `inf` or `nan`) that [`MaxServeCost::from_usd`] accepts and,
+/// with `most`, at most its amount; `default` when absent.
+fn cap(
+    flag: &str,
+    value: Option<&str>,
+    default: f64,
+    most: Option<(f64, &str)>,
+) -> Result<MaxServeCost, UsageError> {
+    let refused = |text: &str, why: &str| {
         usage(format!(
-            "--max-serve-cost: {} is refused: {}",
+            "--{flag}: {} is refused: {}",
             display_safe(text),
-            display_safe(&e.to_string())
+            display_safe(why)
         ))
     };
     let Some(text) = value else {
-        return MaxServeCost::from_usd(DEFAULT_MAX_SERVE_COST_USD)
-            .map_err(|e| refused("the default", &e));
+        return MaxServeCost::from_usd(default).map_err(|e| refused("the default", &e.to_string()));
     };
     let (whole, fraction) = text.split_once('.').unwrap_or((text, "0"));
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
@@ -693,11 +1023,16 @@ fn max_serve_cost(value: Option<&str>) -> Result<MaxServeCost, UsageError> {
         .flatten()
         .ok_or_else(|| {
             usage(format!(
-                "--max-serve-cost: {} is not a decimal number of dollars (such as 0.50)",
+                "--{flag}: {} is not a decimal number of dollars (such as 0.50)",
                 display_safe(text)
             ))
         })?;
-    MaxServeCost::from_usd(usd).map_err(|e| refused(text, &e))
+    if let Some((most, why)) = most
+        && usd > most
+    {
+        return Err(refused(text, why));
+    }
+    MaxServeCost::from_usd(usd).map_err(|e| refused(text, &e.to_string()))
 }
 
 /// Fewest characters after `hf_` that make a Hugging Face token (F2's format, as the serve
@@ -739,6 +1074,19 @@ fn source_model(value: Option<&str>) -> Result<(), UsageError> {
         ));
     }
     Ok(())
+}
+
+/// `--judge-committee N` (M5/10b2 B9): `1` (the default, so existing fixtures replay) or `2`,
+/// the J members that must each pass every check (D38's `judge_committee_size`).
+fn judge_committee(value: Option<&str>) -> Result<u8, UsageError> {
+    match value {
+        None | Some("1") => Ok(1),
+        Some("2") => Ok(2),
+        Some(other) => Err(usage(format!(
+            "--judge-committee: {} is not 1 or 2",
+            display_safe(other)
+        ))),
+    }
 }
 
 /// `--trace`: one of the five lowercase level names (D66).
@@ -888,6 +1236,8 @@ mod tests {
                 record_embeddings: None,
                 trace: None,
                 source_model: None,
+                print_tests: false,
+                judge_committee: 1,
             }
         );
         let mut list = REQUIRED.to_vec();
@@ -1683,6 +2033,137 @@ mod tests {
         assert!(parse(args(&list)).is_err());
     }
 
+    /// M5/10b2 B7: `--record-fixtures` (at most once, no value) is refused with `--replay`.
+    #[test]
+    fn serve_record_fixtures_flag_rules() {
+        let s = serve(&SERVE);
+        assert!(!s.record_fixtures);
+        assert_eq!(s.record_embeddings, None);
+        let mut list = SERVE.to_vec();
+        list.push("--record-fixtures");
+        assert!(serve(&list).record_fixtures);
+        let mut twice = list.clone();
+        twice.push("--record-fixtures");
+        assert_eq!(err(args(&twice)), "--record-fixtures given more than once");
+        let mut valued = SERVE.to_vec();
+        valued.push("--record-fixtures=yes");
+        assert_eq!(err(args(&valued)), "--record-fixtures takes no value");
+        let mut replay = list.clone();
+        replay.extend(["--replay", "r"]);
+        let e = err(args(&replay));
+        assert!(
+            e.contains("--record-fixtures") && e.contains("--replay"),
+            "{e}"
+        );
+        // Also when only help was asked for: the values are checked first.
+        replay.push("--help");
+        assert!(parse(args(&replay)).is_err());
+    }
+
+    /// M5/10b2 B7: `--record-embeddings DIR` (gemma only) is accepted only with
+    /// `--record-fixtures`.
+    #[test]
+    fn serve_record_embeddings_needs_flag() {
+        let mut list = SERVE.to_vec();
+        list.extend(["--record-embeddings", "e"]);
+        let e = err(args(&list));
+        assert!(e.contains("--record-fixtures"), "{e}");
+        list.push("--record-fixtures");
+        let s = serve(&list);
+        assert!(s.record_fixtures);
+        assert_eq!(s.record_embeddings, Some(PathBuf::from("e")));
+        // `recorded` needs `--replay`, which `--record-fixtures` refuses: gemma only.
+        let mut recorded = list.clone();
+        recorded.extend(["--embedder", "recorded"]);
+        assert!(parse(args(&recorded)).is_err());
+        recorded.extend(["--replay", "r"]);
+        assert!(parse(args(&recorded)).is_err());
+        let mut twice = list.clone();
+        twice.extend(["--record-embeddings", "f"]);
+        assert_eq!(
+            err(args(&twice)),
+            "--record-embeddings given more than once"
+        );
+        assert!(SERVE_HELP.contains("--record-fixtures"));
+        assert!(SERVE_HELP.contains("--record-embeddings DIR"));
+        assert!(USAGE.contains("[--record-fixtures [--record-embeddings DIR]]"));
+    }
+
+    /// M5/10b2 B1: serve's `--trace` is parsed as build's (same messages, checked before help).
+    #[test]
+    fn serve_trace_takes_a_level() {
+        assert_eq!(serve(&SERVE).trace, None);
+        for (text, level) in [
+            ("error", tracing::Level::ERROR),
+            ("info", tracing::Level::INFO),
+            ("trace", tracing::Level::TRACE),
+        ] {
+            let mut list = SERVE.to_vec();
+            list.extend(["--trace", text]);
+            assert_eq!(serve(&list).trace, Some(level), "{text}");
+        }
+        let mut list = SERVE.to_vec();
+        list.extend(["--trace", "loud\u{7}"]);
+        assert_eq!(
+            err(args(&list)),
+            "--trace: unknown level loud\\u{7}; use error, warn, info, debug or trace"
+        );
+        let mut list = SERVE.to_vec();
+        list.extend(["--trace", "info", "--trace=debug"]);
+        assert_eq!(err(args(&list)), "--trace given more than once");
+        let mut list = SERVE.to_vec();
+        list.push("--trace");
+        assert_eq!(err(args(&list)), "--trace: missing value");
+        assert!(parse(args(&["serve", "--trace", "INFO", "--help"])).is_err());
+        assert!(SERVE_HELP.contains("--trace LEVEL") && SERVE_HELP.contains("ARC_TRACE"));
+        assert!(USAGE.contains("[--log-raw-question] [--trace LEVEL]"));
+    }
+
+    /// M5/10b2 B5 and B9: `--print-tests` is a flag given at most once; `--judge-committee N`
+    /// is 1 (the default) or 2, given at most once; anything else is a usage error.
+    #[test]
+    fn build_print_tests_and_judge_committee() {
+        let b = build(&REQUIRED);
+        assert!(!b.print_tests);
+        assert_eq!(b.judge_committee, 1);
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--print-tests", "--judge-committee", "2"]);
+        let b = build(&list);
+        assert!(b.print_tests);
+        assert_eq!(b.judge_committee, 2);
+        let mut list = REQUIRED.to_vec();
+        list.push("--judge-committee=1");
+        assert_eq!(build(&list).judge_committee, 1);
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--print-tests", "--print-tests"]);
+        assert_eq!(err(args(&list)), "--print-tests given more than once");
+        let mut list = REQUIRED.to_vec();
+        list.push("--print-tests=yes");
+        assert_eq!(err(args(&list)), "--print-tests takes no value");
+        for bad in ["0", "3", "x", "", "01", "+1", "2\u{1b}"] {
+            let attached = format!("--judge-committee={bad}");
+            let mut list = REQUIRED.to_vec();
+            list.push(&attached);
+            let e = err(args(&list));
+            assert!(e.starts_with("--judge-committee: "), "{bad:?}: {e}");
+            assert!(e.contains("is not 1 or 2"), "{bad:?}: {e}");
+            assert!(!e.contains('\u{1b}'), "{e}");
+        }
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--judge-committee", "1", "--judge-committee", "2"]);
+        assert_eq!(err(args(&list)), "--judge-committee given more than once");
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--judge-committee", "3", "--help"]);
+        assert!(parse(args(&list)).is_err());
+        for needle in ["--print-tests", "--judge-committee N"] {
+            assert!(BUILD_HELP.contains(needle), "{needle}");
+            assert!(
+                USAGE.contains(needle.split(' ').next().unwrap()),
+                "{needle}"
+            );
+        }
+    }
+
     #[test]
     fn serve_help_names_its_flags_and_rules() {
         for needle in [
@@ -1838,5 +2319,164 @@ mod tests {
         let mut list = REQUIRED.to_vec();
         list.extend(["--source-model", "a b", "--help"]);
         assert!(parse(args(&list)).is_err());
+    }
+
+    const CALIBRATE: [&str; 7] = ["calibrate", "--store", "s", "--dev", "d", "--out", "o"];
+
+    /// M5/10b2 B6: `arc calibrate`'s flags, defaults and D53 a's rules (usage errors, exit 2).
+    #[test]
+    fn calibrate_usage_errors() {
+        let Command::Calibrate(c) = parse(args(&CALIBRATE)).unwrap() else {
+            panic!("not a calibrate");
+        };
+        assert_eq!(
+            (c.store, c.dev, c.out),
+            ("s".into(), "d".into(), "o".into())
+        );
+        assert_eq!((c.replay, c.embedder), (None, EmbedderSource::Gemma));
+        assert_eq!(
+            (c.embedding_dim, c.record_embeddings),
+            (EMBEDDING_DIM, None)
+        );
+        let mut list = CALIBRATE.to_vec();
+        list.extend(["--replay", "r", "--embedding-dim", "256"]);
+        let Command::Calibrate(c) = parse(args(&list)).unwrap() else {
+            panic!("not a calibrate");
+        };
+        assert_eq!(c.replay, Some(PathBuf::from("r")));
+        assert_eq!(
+            (c.embedder, c.embedding_dim),
+            (EmbedderSource::Recorded, 256)
+        );
+        let mut list = CALIBRATE.to_vec();
+        list.extend(["--record-embeddings", "e"]);
+        let Command::Calibrate(c) = parse(args(&list)).unwrap() else {
+            panic!("not a calibrate");
+        };
+        assert_eq!(c.record_embeddings, Some(PathBuf::from("e")));
+        for (i, flag) in [(1, "--store DIR"), (3, "--dev FILE"), (5, "--out FILE")] {
+            let mut list = CALIBRATE.to_vec();
+            list.drain(i..i + 2);
+            assert_eq!(err(args(&list)), format!("missing {flag}"));
+        }
+        let mut list = CALIBRATE.to_vec();
+        list.extend(["--replay", "r", "--record-embeddings", "e"]);
+        assert!(err(args(&list)).contains("--embedder gemma"));
+        let mut list = CALIBRATE.to_vec();
+        list.extend(["--embedder", "recorded"]);
+        assert!(err(args(&list)).contains("--replay"));
+        let mut list = CALIBRATE.to_vec();
+        list.extend(["--max-cost", "1"]);
+        assert_eq!(err(args(&list)), "unknown flag --max-cost");
+        for flag in CALIBRATE_VALUE_FLAGS.map(|f| format!("--{f}")) {
+            let attached = format!("{flag}=b");
+            let list = ["calibrate", flag.as_str(), "a", attached.as_str()];
+            assert_eq!(err(args(&list)), format!("{flag} given more than once"));
+            let mut list = args(&["calibrate"]);
+            list.extend([OsString::from(&flag), os(b"\xfe")]);
+            assert!(err(list).starts_with(&format!("{flag}: the value is not valid UTF-8")));
+        }
+        assert_eq!(
+            parse(args(&["calibrate", "--help"])).unwrap(),
+            Command::CalibrateHelp
+        );
+        assert_eq!(parse(args(&["-h", "calibrate"])).unwrap(), Command::Help);
+        // A usage error wins over help.
+        assert!(parse(args(&["calibrate", "--help", "--embedding-dim", "7"])).is_err());
+    }
+
+    const SOLVE: [&str; 5] = ["solve", "--question", "q", "--out", "o"];
+
+    fn solve(list: &[&str]) -> SolveArgs {
+        match parse(args(list)).unwrap() {
+            Command::Solve(s) => s,
+            other => panic!("not a solve: {other:?}"),
+        }
+    }
+
+    /// M5/10b2 B8: `arc solve`'s flags; `--max-cost` is parsed as `--max-serve-cost`, default
+    /// and maximum $0.50 (`0.51` exit 2).
+    #[test]
+    fn solve_usage_errors() {
+        let s = solve(&SOLVE);
+        assert_eq!((s.question, s.out), ("q".into(), "o".into()));
+        assert_eq!(s.replay, None);
+        assert_eq!(s.max_cost.get().0, 500_000);
+        let mut list = SOLVE.to_vec();
+        list.extend(["--replay", "r", "--max-cost", "0.25"]);
+        let s = solve(&list);
+        assert_eq!(s.replay, Some(PathBuf::from("r")));
+        assert_eq!(s.max_cost.get().0, 250_000);
+        let mut list = SOLVE.to_vec();
+        list.extend(["--max-cost=0.5"]);
+        assert_eq!(solve(&list).max_cost.get().0, 500_000);
+        for (value, want) in [
+            (
+                "0.51",
+                "--max-cost: 0.51 is refused: it must be at most 0.50, arc solve's cap",
+            ),
+            (
+                "1",
+                "--max-cost: 1 is refused: it must be at most 0.50, arc solve's cap",
+            ),
+            (
+                "0",
+                "--max-cost: 0 is refused: max_serve_cost: it must be a finite amount of at least one micro-dollar",
+            ),
+            (
+                "-1",
+                "--max-cost: -1 is not a decimal number of dollars (such as 0.50)",
+            ),
+            (
+                "1e-1",
+                "--max-cost: 1e-1 is not a decimal number of dollars (such as 0.50)",
+            ),
+            (
+                "nan",
+                "--max-cost: nan is not a decimal number of dollars (such as 0.50)",
+            ),
+        ] {
+            let mut list = SOLVE.to_vec();
+            let flag = format!("--max-cost={value}");
+            list.push(&flag);
+            assert_eq!(err(args(&list)), want, "{value}");
+        }
+        for (i, flag) in [(1, "--question FILE"), (3, "--out FILE")] {
+            let mut list = SOLVE.to_vec();
+            list.drain(i..i + 2);
+            assert_eq!(err(args(&list)), format!("missing {flag}"));
+        }
+        for flag in SOLVE_VALUE_FLAGS.map(|f| format!("--{f}")) {
+            let attached = format!("{flag}=b");
+            let list = ["solve", flag.as_str(), "a", attached.as_str()];
+            assert_eq!(err(args(&list)), format!("{flag} given more than once"));
+            let mut list = args(&["solve"]);
+            list.extend([OsString::from(&flag), os(b"\xfe")]);
+            assert!(err(list).starts_with(&format!("{flag}: the value is not valid UTF-8")));
+        }
+        let mut list = SOLVE.to_vec();
+        list.extend(["--embedder", "gemma"]);
+        assert_eq!(err(args(&list)), "unknown flag --embedder");
+        assert_eq!(parse(args(&["solve", "-h"])).unwrap(), Command::SolveHelp);
+        assert!(parse(args(&["solve", "-h", "--max-cost", "0.6"])).is_err());
+    }
+
+    /// The usage and both helps name the new subcommands' flags.
+    #[test]
+    fn calibrate_and_solve_help() {
+        for flag in [
+            "arc calibrate --store DIR --dev FILE --out FILE",
+            "arc solve --question FILE --out FILE",
+        ] {
+            assert!(USAGE.contains(flag), "{flag}");
+        }
+        for flag in CALIBRATE_VALUE_FLAGS {
+            assert!(CALIBRATE_HELP.contains(&format!("--{flag}")), "{flag}");
+        }
+        for flag in SOLVE_VALUE_FLAGS {
+            assert!(SOLVE_HELP.contains(&format!("--{flag}")), "{flag}");
+        }
+        assert!(CALIBRATE_HELP.contains("midpoint") && CALIBRATE_HELP.contains("0600"));
+        assert!(SOLVE_HELP.contains("ARC_LIVE=1") && SOLVE_HELP.contains("0600"));
     }
 }

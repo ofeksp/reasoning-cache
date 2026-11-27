@@ -29,6 +29,8 @@ thiserror.workspace = true
 aho-corasick.workspace = true
 # Loading the cache and IS1's embedding off the async threads (`spawn_blocking`).
 tokio = { workspace = true, features = ["rt"] }
+# One span per serve step (M5/10b2 B1, D66's features); the subscriber is `arc-cli`'s.
+tracing.workspace = true
 
 [dev-dependencies]
 # `EntryRecord::for_tests`: hand-made entry records.
@@ -45,6 +47,8 @@ sha2.workspace = true
 stats_alloc.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# A scoped capturing subscriber in the serve span tests (B1).
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

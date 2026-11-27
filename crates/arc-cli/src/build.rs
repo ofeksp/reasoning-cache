@@ -25,7 +25,7 @@ use std::sync::Arc;
 use arc_build::store::MANIFEST_FILE;
 use arc_build::{
     BuildEnv, BuildError, BuildFailure, BuildOutcome, BuildSummary, BuilderConfig,
-    EmbedderIdentity, RootTexts, StoreKey, SummaryHandle, build_cache, display_safe,
+    EmbedderIdentity, FunctionTests, RootTexts, StoreKey, SummaryHandle, build_cache, display_safe,
 };
 use arc_embed::Embedder;
 use arc_host::{
@@ -958,6 +958,8 @@ pub(crate) async fn execute(
         args.primitives,
     );
     env.summary = Some(summary);
+    // M5/10b2 B9: J members per check (D38), 1 unless `--judge-committee 2`.
+    env.builder.judge_committee_size = args.judge_committee;
     // G3 (M5/08g): S's model as `--source-model` declared it (checked at parse time), else
     // `unknown` in the provenance (D67 b).
     env.source_model.clone_from(&args.source_model);
@@ -969,6 +971,17 @@ pub(crate) async fn execute(
     };
     let result = build_cache(texts, store_dir, key, &env).await;
     drop(env);
+    // M5/10b2 B5: a saved cache's test lines, scanned with the build's client before it ends.
+    let test_lines = match &result {
+        Ok(outcome) if args.print_tests => {
+            let secret = |t: &str| arc_llm::has_secret_marker(t) || client.may_contain_secret(t);
+            let mut lines = Vec::new();
+            write_tests(outcome.tests(), &secret, &mut lines)
+                .map(|()| lines)
+                .ok()
+        }
+        _ => None,
+    };
     let finished = finish(client).await;
     let summary = match &result {
         Ok(outcome) => &outcome.summary,
@@ -979,7 +992,11 @@ pub(crate) async fn execute(
     }
     match result {
         Ok(outcome) => {
-            let written = match write_outcome(&outcome, out) {
+            let printed = write_outcome(&outcome, out).and_then(|()| match &test_lines {
+                Some(lines) => out.write_all(lines).and_then(|()| out.flush()),
+                None => Ok(()),
+            });
+            let written = match printed {
                 // The reader went away (`arc build … | head`): nothing left to tell it.
                 Err(e) if e.kind() != io::ErrorKind::BrokenPipe => {
                     Err(format!("writing the outcome failed: {}", safe(&e)))
@@ -1041,6 +1058,22 @@ pub(crate) fn unfinished(build: Result<&Path, &str>, error: &str) -> String {
     }
 }
 
+/// A run's result and how ending its client went (M5/10b2, rust r1 m1/m2): the run's error
+/// stands, followed by the ending's after `also:` when both failed (as [`unfinished`] reports a
+/// failed build); `after_ok` words an ending error after a run that succeeded.
+pub(crate) fn settle<T>(
+    result: Result<T, String>,
+    finished: Result<(), String>,
+    after_ok: impl FnOnce(&str) -> String,
+) -> Result<T, String> {
+    match (result, finished) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Ok(_), Err(e)) => Err(after_ok(&e)),
+        (Err(run), Ok(())) => Err(run),
+        (Err(run), Err(e)) => Err(unfinished(Err(&run), &e)),
+    }
+}
+
 fn write_outcome(o: &BuildOutcome, out: &mut dyn Write) -> io::Result<()> {
     write_outcome_lines(
         &o.store_dir,
@@ -1079,6 +1112,43 @@ pub(crate) fn write_outcome_lines(
             out,
             "stage 2 tuples dropped (they may hold a secret): {dropped}"
         )?;
+    }
+    out.flush()
+}
+
+/// Most test cases `--print-tests` prints per function (B5); a line then counts the rest.
+pub(crate) const MAX_TEST_CASES: usize = 32;
+
+/// Most escaped bytes of one printed test value (B5).
+pub(crate) const MAX_TEST_BYTES: usize = 1024;
+
+/// `--print-tests` (M5/10b2 B5): per function in `tests`' order `function K: ID`, then per case
+/// `  test I input: JSON` and `  test I output: JSON`, each value compact JSON escaped with D46
+/// g's rule and cut at [`MAX_TEST_BYTES`] ([`crate::serve::escaped_cut`]), at most
+/// [`MAX_TEST_CASES`] cases then a count line. A case for which `secret` holds, on the whole
+/// serialised case before any cut or escape (D68 b's scan: these cases never reach the
+/// manifest's save-time scan), is printed as `  test I: withheld (secret marker)`.
+pub(crate) fn write_tests(
+    tests: &[FunctionTests],
+    secret: &dyn Fn(&str) -> bool,
+    out: &mut dyn Write,
+) -> io::Result<()> {
+    let cut = |text: &str| crate::serve::escaped_cut(text, MAX_TEST_BYTES);
+    for (k, f) in tests.iter().enumerate() {
+        writeln!(out, "function {}: {}", k + 1, cut(&f.function))?;
+        for (i, case) in f.cases.iter().take(MAX_TEST_CASES).enumerate() {
+            let i = i + 1;
+            let whole = serde_json::json!([&case.input, &case.output]).to_string();
+            if secret(&whole) {
+                writeln!(out, "  test {i}: withheld (secret marker)")?;
+                continue;
+            }
+            writeln!(out, "  test {i} input: {}", cut(&case.input.to_string()))?;
+            writeln!(out, "  test {i} output: {}", cut(&case.output.to_string()))?;
+        }
+        if let Some(rest) = f.cases.len().checked_sub(MAX_TEST_CASES).filter(|n| *n > 0) {
+            writeln!(out, "  more tests not shown: {rest}")?;
+        }
     }
     out.flush()
 }

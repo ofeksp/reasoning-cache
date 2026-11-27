@@ -14,6 +14,7 @@
 #[path = "support/serve.rs"]
 mod serve_support;
 
+use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::process::Output;
 
@@ -274,6 +275,69 @@ fn source_differs_note_only_when_the_manifest_does_not_declare_s() {
     assert!(text(&out.stderr).contains(note), "{}", text(&out.stderr));
 }
 
+/// The path `scripts/lib/showcase_report.py`'s own `path_of` reads from a `--trace info`
+/// stderr and an outcome (M5/10b2 B3'): the script runs under `python3 -I -B` with the stderr on
+/// its stdin, so this test and the script cannot drift apart.
+fn script_path_of(stderr: &str, outcome: &str) -> String {
+    use std::io::Write as _;
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/lib/showcase_report.py");
+    let program = "import importlib.util, sys\n\
+        spec = importlib.util.spec_from_file_location('showcase_report', sys.argv[1])\n\
+        mod = importlib.util.module_from_spec(spec)\n\
+        spec.loader.exec_module(mod)\n\
+        sys.stdout.write(mod.path_of(sys.stdin.read(), sys.argv[2]))\n";
+    let mut child = std::process::Command::new("python3")
+        .arg("-I")
+        .arg("-B")
+        .arg("-c")
+        .arg(program)
+        .arg(&script)
+        .arg(outcome)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stderr.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    text(&out.stdout)
+}
+
+/// M5/10b2 B3': the token the showcase's path comparison reads, in a real
+/// `arc serve --replay --trace info` stderr: no `equivalence` span on a fast accept (the new
+/// numbers), one on an equivalence hit (the reworded question). Both close a `serve` span.
+#[test]
+fn trace_equivalence_token_for_the_showcase_path() {
+    let sandbox = Sandbox::new();
+    let store = sandbox.build_store();
+    for (case, equivalence) in [(NEW_NUMBERS, false), (REWORDED, true)] {
+        let out = sandbox.serve(&store, case.name, &["--trace", "info"]);
+        let stdout = assert_served(&out, case.name);
+        assert_eq!(stdout.lines().next(), Some("outcome hit"), "{stdout}");
+        let stderr = text(&out.stderr);
+        assert!(
+            stderr
+                .lines()
+                .any(|l| l.contains(" serve{") && l.contains(" close time.busy=")),
+            "{}: {stderr}",
+            case.name
+        );
+        assert_eq!(
+            script_path_of(&stderr, "hit"),
+            if equivalence { "equivalence" } else { "fast" },
+            "{}: {stderr}",
+            case.name
+        );
+    }
+}
+
 /// G5 (F2): the record's raw part (here the question) is written only with
 /// `--log-raw-question`; without it the question's text is nowhere in the log.
 #[test]
@@ -354,4 +418,98 @@ fn dangling_log_directory_keeps_replayed_answer_and_exit_zero() {
         std::fs::symlink_metadata(&nowhere).is_err(),
         "nothing created"
     );
+}
+
+/// B6 (score parity): `arc calibrate --replay` on the committed serve fixtures scores each G4
+/// question exactly as `arc serve --replay` does: every printed score is the token on serve's
+/// `scores best=` for the same question on the same recorded vectors. The unrelated question
+/// is the one `miss`, so the labels separate and the file is written (`0600`) and its threshold
+/// lies between the unrelated question's score and the others'.
+#[test]
+fn calibrate_scores_equal_serves_best() {
+    let sandbox = Sandbox::new();
+    let store = sandbox.build_store();
+    let mut dev = String::from("label\tquestion\n");
+    for case in CASES {
+        let label = if case.name == UNRELATED.name {
+            "miss"
+        } else {
+            "pass"
+        };
+        writeln!(dev, "{label}\t{}", case.question).unwrap();
+    }
+    std::fs::write(sandbox.file("dev.tsv"), dev).unwrap();
+    let out_file = sandbox.file("calibration.json");
+    let mut cmd = sandbox.arc();
+    cmd.arg("calibrate")
+        .arg("--store")
+        .arg(&store)
+        .arg("--dev")
+        .arg(sandbox.file("dev.tsv"))
+        .arg("--out")
+        .arg(&out_file)
+        .arg("--replay")
+        .arg(serve_support::serve_fixtures());
+    let out = serve_support::run(&mut cmd);
+    let stdout = assert_served(&out, "calibrate");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), CASES.len() + 3, "{stdout}");
+    for (case, line) in CASES.iter().zip(&lines) {
+        let printed = line.split(' ').nth(1).unwrap();
+        let served = sandbox.serve(&store, case.name, &[]);
+        let served = assert_served(&served, case.name);
+        let best = field(&served, "scores")
+            .unwrap()
+            .strip_prefix("best=")
+            .unwrap();
+        assert_eq!(printed, best.split(' ').next().unwrap(), "{}", case.name);
+        assert!(line.ends_with(case.question), "{line}");
+    }
+    let threshold: f32 = field(&stdout, "min_score").unwrap().parse().unwrap();
+    for (case, line) in CASES.iter().zip(&lines) {
+        let printed: f32 = line.split(' ').nth(1).unwrap().parse().unwrap();
+        assert_eq!(
+            printed >= threshold,
+            case.name != UNRELATED.name,
+            "{}: {printed} vs {threshold}",
+            case.name
+        );
+    }
+    let mode = std::fs::metadata(&out_file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+/// B1: `ARC_TRACE` alone turns serve's spans on, and the flag wins over it
+/// (`ARC_TRACE=info` with `--trace error` prints no info span).
+#[test]
+fn arc_trace_env_on_serve_and_the_flag_wins() {
+    let sandbox = Sandbox::new();
+    let store = sandbox.build_store();
+    let serve_with = |extra: &[&str]| {
+        let mut cmd = sandbox.arc();
+        cmd.env("ARC_TRACE", "info")
+            .arg("serve")
+            .arg("--question")
+            .arg(sandbox.file(NEW_NUMBERS.name))
+            .arg("--store")
+            .arg(&store)
+            .arg("--calibration")
+            .arg(serve_support::calibration())
+            .arg("--replay")
+            .arg(serve_support::serve_fixtures())
+            .args(extra);
+        serve_support::run(&mut cmd)
+    };
+    let out = serve_with(&[]);
+    assert_served(&out, "env");
+    let err = text(&out.stderr);
+    assert!(
+        err.lines()
+            .any(|l| l.contains(" serve{") && l.contains(" close time.busy=")),
+        "{err}"
+    );
+    let out = serve_with(&["--trace", "error"]);
+    assert_served(&out, "flag");
+    let err = text(&out.stderr);
+    assert!(!err.contains(" serve{"), "{err}");
 }

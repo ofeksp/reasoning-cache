@@ -279,6 +279,47 @@ async fn d1_builds_saves_and_reports_a_loadable_cache() {
     );
 }
 
+/// M5/10b2 B5: a saved build exposes each accepted function's Phase 5 case in registration
+/// order: the input it ran with (a helper's `test_inputs`, the root's Phase 3 values) and the
+/// outputs J accepted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_build_exposes_each_functions_phase5_case() {
+    let rig = Rig::new(cfg(2));
+    let mut models = attempt_replies(&analysis(), ENTRY_RS);
+    models.extend([extracted(24, 0.5), extracted(24, 0.5)]);
+    rig.script(&models, &[PASS; 6]);
+    let out = ok(rig.build().await);
+    let tests = out.tests();
+    let ids: Vec<&str> = tests.iter().map(|t| t.function.as_str()).collect();
+    assert_eq!(ids, ["multiply", "add", "total"]);
+    let described: Vec<&String> = tests.iter().map(|t| &t.description).collect();
+    assert_eq!(described, out.functions.iter().collect::<Vec<_>>());
+    let cases: Vec<(Value, Value)> = (tests.iter())
+        .map(|t| {
+            assert_eq!(t.cases.len(), 1, "{}", t.function);
+            (t.cases[0].input.clone(), t.cases[0].output.clone())
+        })
+        .collect();
+    assert_eq!(
+        cases[0].0,
+        json!({"quantity to multiply": 24, "fraction to multiply by": 0.5})
+    );
+    assert_eq!(cases[2].0[ROOT_INPUT_MORNING], json!(24));
+    // The outputs J accepted, values included (Codex r1 #7).
+    let outputs: Vec<&Value> = cases.iter().map(|(_, output)| output).collect();
+    assert_eq!(
+        outputs,
+        [
+            &json!({"the product": 12}),
+            &json!({"the sum": 7}),
+            &json!({"total apples picked": 36}),
+        ]
+    );
+}
+
+/// The root's first input (Phase 3's morning amount).
+const ROOT_INPUT_MORNING: &str = crate::test_support::MORNING;
+
 /// C1 (D67 b; reviewer-tests r1 m1): the saved provenance says what this build ran with:
 /// primitives on (the rig has a primitives client) or off, J's chain from the judge client, the
 /// declared S id.

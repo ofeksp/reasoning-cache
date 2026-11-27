@@ -150,6 +150,8 @@ fn build_args(primitives: bool) -> BuildArgs {
         record_embeddings: None,
         trace: None,
         source_model: None,
+        print_tests: false,
+        judge_committee: 1,
     }
 }
 
@@ -974,4 +976,177 @@ async fn rt_execute_exits_3_for_a_saved_cache_whose_verdict_is_stop() {
     assert_eq!(e.code, 3, "{e}");
     assert!(e.message.contains("the stop rule says stop"), "{e}");
     assert!(out.contains(&format!("function: {ROOT}")), "{out}");
+}
+
+/// M5/10b2 B5 (`build_print_tests_lines`): per function `function K: ID`, per case its input
+/// and output lines, each value compact JSON escaped (D46 g) and cut at 1 KiB on a character
+/// boundary with the cut marker, at most 32 cases then a count line; a case that may hold a
+/// secret is withheld whole, scanned before it is cut or escaped.
+#[test]
+fn build_print_tests_lines() {
+    use arc_build::{FunctionTests, TestCase};
+    let long = "é".repeat(2000);
+    let mut many: Vec<TestCase> = (0..33)
+        .map(|i| TestCase::new(json!({"n": i}), json!({"out": i})))
+        .collect();
+    many[1] = TestCase::new(json!({"key": "x".repeat(1100) + "SECRET-TAIL"}), json!({}));
+    let tests = [
+        FunctionTests::new(
+            "add".to_owned(),
+            "add two numbers".to_owned(),
+            vec![TestCase::new(
+                json!({"a": "line\nbreak\u{1b}[31m"}),
+                json!({"long": long}),
+            )],
+        ),
+        FunctionTests::new("many".to_owned(), "many cases".to_owned(), many),
+    ];
+    let secret = |t: &str| t.contains("SECRET-TAIL");
+    let mut out = Vec::new();
+    write_tests(&tests, &secret, &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], "function 1: add");
+    // serde_json's escapes, then D46 g's backslash escape.
+    assert_eq!(
+        lines[1],
+        r#"  test 1 input: {"a":"line\\nbreak\\u001b[31m"}"#
+    );
+    assert!(!text.contains('\u{1b}'), "{text:?}");
+    let output = lines[2].strip_prefix("  test 1 output: ").unwrap();
+    assert!(output.ends_with(arc_build::CUT_MARKER), "{output}");
+    let kept = output.strip_suffix(arc_build::CUT_MARKER).unwrap();
+    assert!(kept.len() <= 1024 && kept.len() > 1000, "{}", kept.len());
+    assert!(kept.starts_with(r#"{"long":"éé"#), "{kept}");
+    assert_eq!(lines[3], "function 2: many");
+    assert_eq!(lines[4], r#"  test 1 input: {"n":0}"#);
+    assert_eq!(lines[5], r#"  test 1 output: {"out":0}"#);
+    // The secret is past the cut: the whole case is scanned, so it is withheld anyway.
+    assert_eq!(lines[6], "  test 2: withheld (secret marker)");
+    assert!(!text.contains("xxxx"), "{text}");
+    assert_eq!(lines[7], r#"  test 3 input: {"n":2}"#);
+    let last = lines
+        .iter()
+        .rposition(|l| l.starts_with("  test 32 "))
+        .unwrap();
+    assert_eq!(lines[last], r#"  test 32 output: {"out":31}"#);
+    assert_eq!(lines[last + 1], "  more tests not shown: 1");
+    assert_eq!(lines.len(), last + 2);
+}
+
+/// The one-function script with every J verdict given twice (a committee of 2, D38).
+fn committee_script() -> Vec<String> {
+    let mut replies = Vec::new();
+    for r in script(ROOT_LM_RS, None) {
+        if r == PASS {
+            replies.push(PASS.to_owned());
+        }
+        replies.push(r);
+    }
+    replies
+}
+
+/// M5/10b2 B5: the test lines follow the outcome, only with `--print-tests` and only for a
+/// saved cache (also one the stop rule says stop for, exit 3); a failed build prints none.
+#[tokio::test(flavor = "multi_thread")]
+async fn print_tests_follow_the_outcome_of_a_saved_cache_only() {
+    let mut args = build_args(false);
+    args.print_tests = true;
+    let replies = script(ROOT_LM_RS, None);
+    let (_fake, out, result) = build_with(&args, &replies).await;
+    result.unwrap_or_else(|e| panic!("{e}"));
+    let lines: Vec<&str> = out.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| *l == "function 1: total")
+        .unwrap();
+    assert!(
+        lines[..at].iter().any(|l| l.starts_with("attempts: ")),
+        "{out}"
+    );
+    let input: Value =
+        serde_json::from_str(lines[at + 1].strip_prefix("  test 1 input: ").unwrap()).unwrap();
+    assert_eq!(input, json!({MORNING: 24, FRACTION: 0.5}));
+    let output: Value =
+        serde_json::from_str(lines[at + 2].strip_prefix("  test 1 output: ").unwrap()).unwrap();
+    // The value J accepted, not only its name (Codex r1 #7).
+    assert_eq!(output, json!({TOTAL: 36.0}));
+    assert_eq!(lines.len(), at + 3, "{out}");
+    // Without the flag: no test line.
+    let (_fake, out, result) = build_with(&build_args(false), &replies).await;
+    result.unwrap();
+    assert!(!out.contains("test 1"), "{out}");
+    // A failed build prints nothing on stdout.
+    let mut failing = replies[..4].to_vec();
+    failing.extend(["not json", "not json", "not json"].map(str::to_owned));
+    let (_fake, out, result) = build_with(&args, &failing).await;
+    assert_eq!(result.unwrap_err().code, 1);
+    assert!(out.is_empty(), "{out}");
+    // A saved cache whose verdict is stop (exit 3) still prints them.
+    let no = json!({"pass": false, "critiques": ["again"]}).to_string();
+    let mut stop = replies[..5].to_vec();
+    for _ in 0..3 {
+        stop.push(no.clone());
+        stop.push(replies[4].clone());
+    }
+    stop.extend(replies[5..].iter().cloned());
+    let (_fake, out, result) = build_with(&args, &stop).await;
+    assert_eq!(result.unwrap_err().code, 3);
+    assert!(out.contains("function 1: total\n  test 1 input: "), "{out}");
+}
+
+/// M5/10b2 B9 (`build_judge_committee`): `--judge-committee 2` reaches the build's
+/// `judge_committee_size`: every check asks two J members (the doubled script is consumed
+/// whole and the build saves), where a committee of 1 asks one.
+#[tokio::test(flavor = "multi_thread")]
+async fn build_judge_committee() {
+    let mut args = build_args(false);
+    args.judge_committee = 2;
+    let replies = committee_script();
+    let (fake, out, result) = build_with(&args, &replies).await;
+    result.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(fake.calls(), replies.len());
+    assert!(out.contains(&format!("function: {ROOT}")), "{out}");
+    let single = script(ROOT_LM_RS, None);
+    let (fake, _, result) = build_with(&build_args(false), &single).await;
+    result.unwrap();
+    assert_eq!(fake.calls(), single.len());
+    assert_eq!(replies.len(), single.len() + 2);
+}
+
+/// B5: exactly 32 cases print all 32 and no count line.
+#[test]
+fn print_tests_exactly_32_cases_has_no_count_line() {
+    use arc_build::{FunctionTests, TestCase};
+    let mut cases = Vec::new();
+    for i in 0..32 {
+        cases.push(TestCase::new(Value::from(i), Value::from(i)));
+    }
+    let tests = [FunctionTests::new("f".to_owned(), "f".to_owned(), cases)];
+    let never = |t: &str| t.is_empty() && t.len() > 1;
+    let mut out = Vec::new();
+    write_tests(&tests, &never, &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert_eq!(text.lines().count(), 1 + 2 * 32, "{text}");
+    assert!(!text.contains("more tests not shown"), "{text}");
+}
+
+/// M5/10b2 (rust r1 m1/m2): `settle` keeps the run's error and adds the ending's after
+/// `also:` when both failed; an ending error after a good run is worded by the caller.
+#[test]
+fn settle_reports_both_errors() {
+    let words = |e: &str| format!("after: {e}");
+    assert_eq!(settle(Ok::<_, String>(1), Ok(()), words), Ok(1));
+    assert_eq!(
+        settle(Ok::<u8, _>(1), Err("rec".to_owned()), words),
+        Err("after: rec".to_owned())
+    );
+    assert_eq!(
+        settle(Err::<u8, _>("run".to_owned()), Ok(()), words),
+        Err("run".to_owned())
+    );
+    assert_eq!(
+        settle(Err::<u8, _>("run".to_owned()), Err("rec".to_owned()), words),
+        Err("run\nalso: rec".to_owned())
+    );
 }

@@ -300,6 +300,70 @@ fn live_group_writable_calibration_refused_before_client() {
     assert!(stderr(&out).contains(NOT_YET), "{}", stderr(&out));
 }
 
+/// `base` then `extra`.
+fn joined<'a>(base: &[&'a str], extra: &[&'a str]) -> Vec<&'a str> {
+    [base, extra].concat()
+}
+
+/// M5/10b2 B1 (`serve_trace_flag_and_env`): `--trace` and `ARC_TRACE` on serve as on build. A
+/// bad level is a usage error (exit 2) and a bad `ARC_TRACE` an environment error naming only
+/// the variable (exit 1), both before anything is read or created; the flag wins over a bad
+/// variable, and a valid flag or variable lets the serve reach its next step.
+#[test]
+fn serve_trace_flag_and_env() {
+    let s = Sandbox::new();
+    let store = path_str(&s.file("store")).to_owned();
+    let replay = path_str(&s.file("replay")).to_owned();
+    let base = ["--store", store.as_str(), "--replay", replay.as_str()];
+    let with = |extra: &[&'static str]| joined(&base, extra);
+    for bad in ["loud", "INFO", ""] {
+        let out = s.serve(&with(&["--trace", bad]));
+        assert_eq!(out.status.code(), Some(2), "{bad:?}: {}", stderr(&out));
+        assert!(stderr(&out).contains("--trace"), "{}", stderr(&out));
+    }
+    let out = s.serve(&with(&["--trace", "info", "--trace", "debug"]));
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("--trace given more than once"));
+    let mut cmd = s.arc();
+    cmd.env("ARC_TRACE", "loud-SECRET")
+        .arg("serve")
+        .arg("--question")
+        .arg(s.file("question"))
+        .arg("--calibration")
+        .arg(s.file("calibration"))
+        .args(base);
+    let out = run(&mut cmd);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("ARC_TRACE") && !err.contains("SECRET"),
+        "{err}"
+    );
+    assert!(!err.contains(NOT_YET), "{err}");
+    assert!(s.snapshot().is_empty());
+    // The flag wins over the bad variable; a valid variable alone is accepted.
+    let mut cmd = s.arc();
+    cmd.env("ARC_TRACE", "loud")
+        .arg("serve")
+        .arg("--question")
+        .arg(s.file("question"))
+        .arg("--calibration")
+        .arg(s.file("calibration"))
+        .args(with(&["--trace", "info"]));
+    let out = run(&mut cmd);
+    assert!(stderr(&out).contains(NOT_YET), "{}", stderr(&out));
+    let mut cmd = s.arc();
+    cmd.env("ARC_TRACE", "debug")
+        .arg("serve")
+        .arg("--question")
+        .arg(s.file("question"))
+        .arg("--calibration")
+        .arg(s.file("calibration"))
+        .args(base);
+    let out = run(&mut cmd);
+    assert!(stderr(&out).contains(NOT_YET), "{}", stderr(&out));
+}
+
 /// The store paths G5 must refuse for a log directory at `log` (present or not) under
 /// `app` (`<state dir>/reasoning-cache`, present): equal, inside and containing, each as
 /// written, through a symlink to `app` and as a case variant.
@@ -442,4 +506,111 @@ fn an_unresolvable_log_directory_is_not_a_refusal_but_an_unresolvable_store_is()
         assert!(err.contains("cannot resolve"), "{err}");
         assert!(!err.contains(NOT_YET), "{err}");
     }
+}
+
+/// B8 through the binary: `arc solve --replay` on the committed serve fixtures' S reply (the
+/// `unrelated` question) exits 0 with one `answer` line and the transcript written `0600`; the
+/// same `--out` again is refused (exit 1, one `arc solve:` line, the file kept); `--max-cost`
+/// over $0.50 is a usage error (exit 2). Replay: no network, no key.
+#[test]
+fn solve_replayed_through_the_binary() {
+    let s = Sandbox::new();
+    std::fs::write(s.file("unrelated"), "What is the capital of France?").unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/serve");
+    let solve = |extra: &[&str]| {
+        let mut cmd = s.arc();
+        cmd.arg("solve")
+            .arg("--question")
+            .arg(s.file("unrelated"))
+            .arg("--out")
+            .arg(s.file("transcript.txt"))
+            .arg("--replay")
+            .arg(&fixtures)
+            .args(extra);
+        run(&mut cmd)
+    };
+    let out = solve(&[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "answer Paris\n");
+    let transcript = s.file("transcript.txt");
+    let text = std::fs::read_to_string(&transcript).unwrap();
+    assert!(text.ends_with("The answer is Paris."), "{text}");
+    let mode = std::fs::metadata(&transcript).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    let out = solve(&[]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.starts_with("arc solve: --out "), "{err}");
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert_eq!(out.stdout, b"");
+    assert_eq!(std::fs::read_to_string(&transcript).unwrap(), text);
+
+    std::fs::remove_file(&transcript).unwrap();
+    let out = solve(&["--max-cost", "0.51"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(!transcript.exists());
+}
+
+/// The committed showcase variant `01-same.txt` (B7's set holds every `variants/*.txt`).
+const DEMO_VARIANT: &[u8] = include_bytes!("../../../demo/showcase/variants/01-same.txt");
+
+/// B7's warning line (printed once when `--record-fixtures` is accepted).
+const RECORD_WARNING: &str = "arc serve: warning: --record-fixtures:";
+
+/// `arc serve --record-fixtures` with a paid, recording environment (a test key that is never
+/// used: every run here stops before the client), `extra` appended.
+fn serve_recording(s: &Sandbox, extra: &[&str]) -> Output {
+    let mut cmd = s.arc();
+    cmd.env("ARC_LIVE", "1")
+        .env("ANTHROPIC_API_KEY", "sk-ant-test-not-a-real-key")
+        .env("ARC_BUDGET_USD", "1")
+        .env("ARC_RECORD", "1")
+        .env("ARC_FIXTURES_DIR", s.file("fixtures"))
+        .arg("serve")
+        .arg("--question")
+        .arg(s.file("question"))
+        .arg("--calibration")
+        .arg(s.file("calibration"))
+        .arg("--store")
+        .arg(s.file("store"))
+        .arg("--record-fixtures")
+        .args(extra);
+    run(&mut cmd)
+}
+
+/// M5/10b2 B7 (`serve_record_fixtures_*`): refused with `--replay` (usage, exit 2); a question
+/// that is not a committed variant is refused (exit 1, nothing created, the question never
+/// echoed, no warning); a committed variant gets the warning once and goes on (here to the
+/// embedder, which has no weights: nothing is sent).
+#[test]
+fn serve_record_fixtures_through_the_binary() {
+    let s = Sandbox::new();
+    let replay = path_str(&s.file("replay")).to_owned();
+    let out = serve_recording(&s, &["--replay", &replay]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("--replay"), "{}", stderr(&out));
+    assert!(s.snapshot().is_empty());
+
+    let out = serve_recording(&s, &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("--record-fixtures records only the committed showcase questions"),
+        "{err}"
+    );
+    assert!(!err.contains("1/4 + 1/3"), "{err}");
+    assert!(!err.contains(RECORD_WARNING), "{err}");
+    assert_eq!(out.stdout, b"");
+    assert!(s.snapshot().is_empty());
+    assert!(!s.file("fixtures").exists() && !s.file("store").exists());
+
+    std::fs::write(s.file("question"), DEMO_VARIANT).unwrap();
+    let out = serve_recording(&s, &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert_eq!(err.matches(RECORD_WARNING).count(), 1, "{err}");
+    assert!(err.contains("raw question included"), "{err}");
+    assert!(err.contains("nothing was sent"), "{err}");
+    assert!(!s.file("fixtures").exists(), "{err}");
 }

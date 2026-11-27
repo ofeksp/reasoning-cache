@@ -206,6 +206,62 @@ pub struct BuildOutcome {
     /// Stage 2 tested tuples left out of the saved entry because they may hold a secret
     /// (D68 b): a count, never the values.
     pub secret_tuples_dropped: usize,
+    /// Each accepted function's Phase 5 test cases (M5/10b2 B5), read through
+    /// [`BuildOutcome::tests`].
+    tests: Vec<FunctionTests>,
+}
+
+impl BuildOutcome {
+    /// Each accepted function's Phase 5 test cases (§2.2.1 Phase 5; M5/10b2 B5), in the saved
+    /// registry's order (the order of [`BuildOutcome::functions`]). Read-only: the cases are not
+    /// in the manifest (v3 stores no per-function tests), so they are model-written text no
+    /// save-time scan has seen; a caller that prints them scans them first (D68 b).
+    pub fn tests(&self) -> &[FunctionTests] {
+        &self.tests
+    }
+}
+
+/// One accepted function's Phase 5 test cases (§2.2.1 Phase 5; M5/10b2 B5): what J judged for
+/// the accepted candidate. Today one case per function (Phase 5 runs each candidate once).
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct FunctionTests {
+    /// The planned function's id (Phase 4's, validated, D37).
+    pub function: String,
+    /// Its description (its registry key).
+    pub description: String,
+    /// Its cases, in the order they ran.
+    pub cases: Vec<TestCase>,
+}
+
+impl FunctionTests {
+    /// The cases of `function` (`description`).
+    pub fn new(function: String, description: String, cases: Vec<TestCase>) -> Self {
+        Self {
+            function,
+            description,
+            cases,
+        }
+    }
+}
+
+/// One Phase 5 test case: the input the function ran with (the root's Phase 3 values, a
+/// helper's `test_inputs`), by input description, and the outputs J accepted, by output
+/// description.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct TestCase {
+    /// The inputs, by description.
+    pub input: Value,
+    /// The outputs it stored, by description.
+    pub output: Value,
+}
+
+impl TestCase {
+    /// A case of `input` and `output`.
+    pub fn new(input: Value, output: Value) -> Self {
+        Self { input, output }
+    }
 }
 
 impl fmt::Display for BuildOutcome {
@@ -548,15 +604,15 @@ async fn build(
     let mut attempts = 0;
     let built = within_wall_time(start, env, &p, run(texts, env, &p, &mut attempts)).await;
     // The deadline ends here: a started save always finishes (D46 e, D52 e).
-    let (saved, secret_tuples_dropped) = match built {
-        Ok((library, entries, dropped)) => {
+    let (saved, secret_tuples_dropped, phase5) = match built {
+        Ok((library, entries, dropped, phase5)) => {
             p.recorder.save_started();
             let saving = save(env, &p, guard, key, library, entries);
             let saved = saving.instrument(tracing::info_span!("save")).await;
             p.recorder.save_ended();
-            (saved, dropped)
+            (saved, dropped, phase5)
         }
-        Err(e) => (Err(e), 0),
+        Err(e) => (Err(e), 0, Vec::new()),
     };
     // The build is over: close the budget, then read spent and reserved as one snapshot, so a
     // primitive call still settling is counted once, in one of the two (D57 j).
@@ -569,17 +625,22 @@ async fn build(
         Ok(saved) => saved,
         Err(e) => return Err(failure(e, attempts, (spent, reserved), usage, summary)),
     };
+    let functions: Vec<String> = library.entries().map(|(d, _)| d.to_owned()).collect();
+    // The saved registry's order (B5).
+    let mut phase5 = phase5;
+    phase5.sort_by_key(|t| functions.iter().position(|d| *d == t.description));
     Ok(BuildOutcome {
         store_dir,
         entry_keys: (entries.registry().iter())
             .map(|(k, _)| k.to_owned())
             .collect(),
-        functions: library.entries().map(|(d, _)| d.to_owned()).collect(),
+        functions,
         attempts,
         spent,
         usage,
         summary,
         secret_tuples_dropped,
+        tests: phase5,
     })
 }
 
@@ -834,9 +895,9 @@ fn prepare(env: &BuildEnv, recorder: Arc<Recorder>) -> Result<Prepared, BuildErr
     })
 }
 
-/// What a passing attempt hands to the save: the library, the entry points and how many Stage 2
-/// tuples were dropped (D68 b).
-type Built = (FunctionLibrary, EntryPoints, usize);
+/// What a passing attempt hands to the save: the library, the entry points, how many Stage 2
+/// tuples were dropped (D68 b) and each accepted function's Phase 5 cases (B5).
+type Built = (FunctionLibrary, EntryPoints, usize, Vec<FunctionTests>);
 
 /// The attempts (D46 c, D52 h): the whole pipeline until the root passes, an error other than
 /// a `RootFailure`, an `Exhausted` function or a secret in B-written text (D68 b), or
@@ -901,6 +962,7 @@ async fn run_attempt(
             problems: vec![e.to_string()],
         }
     })?;
+    let mut phase5 = Vec::with_capacity(analysis.plan.order.len());
     for id in &analysis.plan.order {
         let (transcript, host, judge) = (texts.transcript, &p.host, &p.judge);
         p.recorder.function_started(id);
@@ -910,6 +972,12 @@ async fn run_attempt(
         let implemented = builder.implement(&analysis, transcript, id, host, judge, &mut library);
         let implemented = implemented.instrument(span).await;
         p.recorder.function_ended(FunctionOutcome::of(&implemented));
+        if let Ok(candidate) = &implemented {
+            let run = &candidate.run;
+            let case = TestCase::new(run.inputs.clone(), run.outputs.clone());
+            let (function, description) = (candidate.function.clone(), run.description.clone());
+            phase5.push(FunctionTests::new(function, description, vec![case]));
+        }
         match implemented {
             Ok(_) if scan_secrets => {
                 if let Some(artifact) = function_secret(env, &analysis.plan, id, &library) {
@@ -961,7 +1029,7 @@ async fn run_attempt(
             let mut entries = p.entry_points.clone();
             let registered = entries.register(&root).await;
             registered.map_err(|e| BuildError::EntryPoints(Box::new(e)))?;
-            Ok(Some((library, entries, dropped)))
+            Ok(Some((library, entries, dropped, phase5)))
         }
         RootValidation::Failed(mut failure) if attempt >= env.builder.build_attempts => {
             withhold_secrets(env, &mut failure);

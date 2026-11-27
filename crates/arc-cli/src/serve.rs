@@ -20,11 +20,12 @@
 //! no record, nor does a usage, environment or input-file error. A log that cannot be written
 //! is printed on stderr and changes neither the answer nor the exit code (F3, F4).
 
+mod demo;
 mod output;
 
 use std::io::{self, Write};
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use arc_build::{BuilderConfig, CacheStore, StoreKey, display_safe};
 use arc_core::ContextConfig;
@@ -42,7 +43,8 @@ use crate::build::{
 use crate::embedder::{Choice, ServeSetup};
 use crate::input::{read_bounded, read_bounded_bytes, read_trusted_bytes};
 use crate::note;
-use output::{Report, serve_error_message, write_report};
+use output::{Report, write_report};
+pub(crate) use output::{escaped_cut, serve_error_message};
 
 /// What `arc serve` read before the store-path checks.
 #[derive(Debug)]
@@ -129,8 +131,9 @@ fn log_failure_line(e: &arc_serve::LogError) -> String {
 enum Ran {
     /// `open` refused.
     Refused(OpenError),
-    /// The serve ran (answered or not).
-    Served(Box<Serving>),
+    /// The serve ran (answered or not); with `--record-fixtures`, how ending the client's run
+    /// went (a fixture that could not be written fails the serve, B7).
+    Served(Box<Serving>, Result<(), String>),
 }
 
 /// [`run`] with its hooks injected, the answer written to `out`.
@@ -141,6 +144,10 @@ pub(crate) fn run_with(
     out: &mut dyn Write,
 ) -> Result<(), RunError> {
     let inputs = read_inputs(args)?;
+    if args.record_fixtures {
+        check_recording_env(lookup)?;
+        note(RECORD_FIXTURES_WARNING);
+    }
     check_store_path(&args.store)?;
     // G5: a proven overlap, a `..` or an unresolvable store refuses (no log record); a log
     // path that cannot be resolved means serving without a log (F3, F4; Codex spec M2).
@@ -179,9 +186,9 @@ pub(crate) fn run_with(
         source: args.embedder,
         replay: args.replay.as_deref(),
         dim: args.embedding_dim,
-        record: None,
+        record: args.record_embeddings.as_deref(),
     };
-    let selected = (hooks.embedder)(&choice, lookup);
+    let selected = (hooks.embedder)(&choice, &args.store, lookup);
     if let Some(name) = poll() {
         return Err(RunError {
             message: format!(
@@ -230,6 +237,7 @@ pub(crate) fn run_with(
             log,
             raw: args.log_raw_question,
         }),
+        record_fixtures: args.record_fixtures,
     };
     let first_signal = first_signal
         .into_inner()
@@ -263,24 +271,27 @@ fn open_serve_print(
         key,
         first_signal,
     } = opened;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| {
-            let message = format!("tokio runtime: {}; nothing was sent", safe_chain(&e));
-            errors.refuse("runtime", Some(&key), message)
-        })?;
+    // M5/10b2 B1 (D66): `--trace` / `ARC_TRACE` for this invocation only, on the calling
+    // thread and every thread of its runtime (workers and blocking tasks: IS1's scoring, a
+    // dispatch), as `arc build`'s.
+    let dispatch = crate::trace::dispatch(args.trace);
+    let runtime = crate::trace::runtime(dispatch.clone()).map_err(|e| {
+        let message = format!("tokio runtime: {}; nothing was sent", safe_chain(&e));
+        errors.refuse("runtime", Some(&key), message)
+    })?;
     let store = CacheStore::new(&args.store, key.clone());
-    let ran = runtime.block_on(async {
-        let stop = async move {
-            match first_signal.await {
-                Ok(signal) => signal,
-                // The signal thread is gone: nothing can stop the serve any more.
-                Err(_) => std::future::pending().await,
-            }
-        };
-        let serve = open_and_serve(store, env, lookup, errors.question);
-        until_stopped(Box::pin(serve), stop).await
+    let ran = crate::trace::scoped(dispatch.as_ref(), || {
+        runtime.block_on(async {
+            let stop = async move {
+                match first_signal.await {
+                    Ok(signal) => signal,
+                    // The signal thread is gone: nothing can stop the serve any more.
+                    Err(_) => std::future::pending().await,
+                }
+            };
+            let serve = open_and_serve(store, env, lookup, errors.question, args.record_fixtures);
+            until_stopped(Box::pin(serve), stop).await
+        })
     });
     // Waits for the serve's blocking tasks (a guest run ends under its own limits).
     drop(runtime);
@@ -301,17 +312,20 @@ fn open_serve_print(
                 e => errors.refuse(e.code(), Some(&key), message),
             })
         }
-        Ok(Ran::Served(serving)) => finish(*serving, out),
+        Ok(Ran::Served(serving, finished)) => finish(*serving, finished, out),
     }
 }
 
-/// Opens the session and serves the question once (E1, E2).
+/// Opens the session and serves the question once (E1, E2). With `record` (B7), the client's
+/// run is ended once the session is dropped, so a fixture that could not be written is an error.
 async fn open_and_serve(
     store: CacheStore,
     env: ServeEnv,
     lookup: &dyn Fn(&str) -> Option<String>,
     question: &str,
+    record: bool,
 ) -> Ran {
+    let client = record.then(|| Arc::clone(&env.client));
     let session = match ServeSession::open(store, env, |k: &str| lookup(k)).await {
         Ok(session) => session,
         Err(e) => return Ran::Refused(e),
@@ -322,18 +336,32 @@ async fn open_and_serve(
              cache's manifest declares (or the manifest declares none)",
         );
     }
-    Ran::Served(Box::new(session.serve(question).await))
+    let serving = session.serve(question).await;
+    drop(session);
+    let finished = match client {
+        Some(client) => crate::build::finish(client).await,
+        None => Ok(()),
+    };
+    Ran::Served(Box::new(serving), finished)
 }
 
 /// G2 and F4: the log's outcome on stderr (never the exit code's business), then the answer
-/// on `out` (exit 0) or the error (exit 1). The serve's trace is never printed (A16).
-fn finish(serving: Serving, out: &mut dyn Write) -> Result<(), RunError> {
+/// on `out` (exit 0) or the error (exit 1). The serve's [`arc_serve::Trace`] is never printed
+/// (A16); `--trace` prints only the content-free spans (B1).
+fn finish(
+    serving: Serving,
+    finished: Result<(), String>,
+    out: &mut dyn Write,
+) -> Result<(), RunError> {
+    // The log's note comes first, whatever the recording's end says (rust r1 m1).
     if let Logged::Failed(e) = &serving.log {
         note(&log_failure_line(e));
     }
-    let served = serving
-        .result
-        .map_err(|e| RunError::from(serve_error_message(&e)))?;
+    let served = crate::build::settle(
+        serving.result.map_err(|e| serve_error_message(&e)),
+        finished,
+        |e| format!("the answer is not printed: {e}"),
+    )?;
     match write_report(&Report::from(&served), out) {
         // The reader went away (`arc serve … | head`): nothing left to tell it.
         Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(RunError::from(format!(
@@ -344,6 +372,41 @@ fn finish(serving: Serving, out: &mut dyn Write) -> Result<(), RunError> {
     }
 }
 
+/// M5/10b2 B7 (D67 d E1's amendment): `--record-fixtures` records only a committed showcase
+/// question, byte for byte ([`demo::DEMO_QUESTIONS`], compiled in). Any other question is
+/// refused right after the question is read, before anything else is read or sent, and never
+/// echoed.
+fn check_record_fixtures(question: &str) -> Result<(), String> {
+    if demo::is_demo_question(question.as_bytes()) {
+        return Ok(());
+    }
+    Err(
+        "--record-fixtures records only the committed showcase questions \
+         (demo/showcase/variants/*.txt, built into arc), byte for byte; this question is not \
+         one of them; nothing was sent"
+            .to_owned(),
+    )
+}
+
+/// B7: `--record-fixtures` is for recording, so it needs `ARC_RECORD=1` (Codex r2a 5: without
+/// it the serve would run paid and record nothing).
+fn check_recording_env(lookup: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
+    if lookup(arc_llm::client::RECORD_ENV)
+        .as_deref()
+        .map(str::trim)
+        == Some("1")
+    {
+        return Ok(());
+    }
+    Err("--record-fixtures needs ARC_RECORD=1 (and ARC_FIXTURES_DIR); nothing was sent".to_owned())
+}
+
+/// B7's stderr warning, printed once when `--record-fixtures` is accepted.
+const RECORD_FIXTURES_WARNING: &str = "arc serve: warning: --record-fixtures: this serve records \
+     its model calls, raw question included, into ARC_FIXTURES_DIR (and with \
+     --record-embeddings its vectors); the serve log's raw part still follows \
+     --log-raw-question alone";
+
 /// Reads the question and the calibration (D53 a: bounded, regular files) and checks that
 /// `--replay` names a directory. A live serve reads the calibration through
 /// [`read_trusted_bytes`] (G1 calibration trust; Codex spec M6, B5); a replay serve, free,
@@ -351,6 +414,9 @@ fn finish(serving: Serving, out: &mut dyn Write) -> Result<(), RunError> {
 fn read_inputs(args: &ServeArgs) -> Result<ServeInputs, String> {
     let question = read_bounded(&args.question, BuilderConfig::default().max_query_bytes)
         .map_err(|e| format!("--question {}: {e}", safe_path(&args.question)))?;
+    if args.record_fixtures {
+        check_record_fixtures(&question)?;
+    }
     let cap = arc_serve::MAX_CALIBRATION_BYTES;
     let calibration = match &args.replay {
         Some(_) => read_bounded_bytes(&args.calibration, cap),
