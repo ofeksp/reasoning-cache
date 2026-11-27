@@ -18,6 +18,10 @@ arc-llm.workspace = true
 # The serve session (E1): the embedder trait, the host's limits, gate and model primitives.
 arc-embed.workspace = true
 arc-host = { workspace = true, features = ["llm"] }
+# The serve log's location (D18, D45 base: the state directory).
+dirs.workspace = true
+# The serve log's file checks, `openat`, `flock` and rotation (D67 e, F3).
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -37,6 +41,8 @@ hmac.workspace = true
 # The recording client's secret (the replay-miss test records S's fixture).
 secrecy.workspace = true
 sha2.workspace = true
+# The serve log's bounded-scratch test (`tests/log_alloc.rs`): a counting global allocator.
+stats_alloc.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 

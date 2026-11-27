@@ -6,7 +6,7 @@
 every miss); sandbox, generated code, network, secrets, money: yes (serves model-written code on
 untrusted questions, spends, writes a local log)
 **Reviewers:** spec, tests, rust, security, codex on every code sub-slice (08a: tests, rust, codex)
-**Size:** about 2,250 production lines in eight sub-slices of 200–450 (table below; 08e split in two, 2026-11-26)
+**Size:** about 2,450 production lines in nine sub-slices of 200–450 (table below; 08e split in two, 2026-11-26; 08f split in two, 2026-11-26)
 **Decision:** D67 (one row, parts a–g, each added by the sub-slice that implements it)
 
 **One-way door:** yes: the on-disk manifest (v3), a trust boundary (model and question text
@@ -108,9 +108,10 @@ whatever its root.
 | 08d | `arc-serve` pure core: calibration file, IS1 selection, contract and range checks, value accounting, render and fast accept, coverage label, outcome types | ~400 | new `crates/arc-serve/{Cargo.toml,src/*}`, root `Cargo.toml` (member), `crates/arc-build/src/{validate,lib}.rs` (export the D37 numeral matcher) | no model calls |
 | 08e1 | The serve's model calls and dispatch, each on its own: serve extraction (round 0, no re-ask), dispatch of a loaded entry, the equivalence call, the S call, the per-serve budget | ~350 | `crates/arc-serve/{Cargo.toml,src/*}`, `crates/arc-build/src/{implement,cost,root,lib}.rs` (public dispatch of a loaded entry, round-0 extraction without re-ask, metered single call), `Cargo.lock` | split from 08e (below) |
 | 08e2 | `serve()` wiring: the session, the serve flow in E2's order, E7's result | ~300 | `crates/arc-serve/{Cargo.toml,src/*}`, `crates/arc-build/src/test_support.rs`, `guests/<new fixture>` if no existing guest fits a test | after 08e1 |
-| 08f | Serve log | ~200 | `crates/arc-serve/src/log*.rs` | |
+| 08f1 | The serve log's store: the log directory, the append-only writer (rotation, record cap, modes, owner, links, locking), the secret-scan gate, the keyed digest, the store-path check | ~200 | `crates/arc-serve/src/{log*.rs,lib.rs}` (module and exports only), `crates/arc-serve/Cargo.toml` and `Cargo.lock` if a workspace dependency is added, `crates/arc-build/src/store/key.rs` (one derive-only `StoreKey` method for the keyed digest, approved by the manager 2026-11-26; no key bytes exposed) | after 08e2 (#217); split from 08f (below) |
+| 08f2 | The serve log's record: what `serve()` returns and logs (F1's fields, errors included), the raw-text setting, the T-refusal cost | ~250 | `crates/arc-serve/src/{log*.rs,flow,session,lib,check,model,money,error}.rs` (hooks and the result reshape), `crates/arc-build/src/cost.rs` (the settled-cost report; manager, 2026-11-26: `phases.rs` only if `cost.rs` cannot carry it and only after PR #218, 09a, merges) | after 08f1 |
 | 08a | clap replaces lexopt | ~200 | root `Cargo.toml`, `Cargo.lock`, `crates/arc-cli/{Cargo.toml,src/args.rs,src/lib.rs}`, `deny.toml` if needed | before 08g |
-| 08g | `arc serve`, `arc build --source-model`, e2e on replay, committed serve fixtures | ~250 | `crates/arc-cli/src/{serve,args,lib,build}.rs`, `crates/arc-cli/tests/{e2e_serve_cli.rs,fixtures/serve/*}`, `crates/arc-cli/tests/regenerate_embeddings.rs` | |
+| 08g | `arc serve`, `arc build --source-model`, e2e on replay, committed serve fixtures, the store-path and log calls (G5) | ~280 | `crates/arc-cli/{Cargo.toml,src/{serve,args,lib,build}.rs}`, `crates/arc-cli/tests/{e2e_serve_cli.rs,fixtures/serve/*}`, `crates/arc-cli/tests/regenerate_embeddings.rs` | |
 
 This spec lands alone in PR #181 (docs only). Each sub-slice is then its own PR with its own
 approval request and handoff; D67's row grows by the part each one implements. The file list was
@@ -217,8 +218,10 @@ needs the contract types of 08b and an `arc-build/src` export, so it waits too.
 - [ ] **D2** IS1 scores **every** key (no threshold filter), groups keys by entry (an entry's score
   is the better of its two keys), and decides: no entries → `no-entry`; best score below
   `min_score` (D49's `meets_threshold`) → `below-threshold`; another entry exists and the lead
-  over the best other entry is below `min_margin`, or equal to it at 0 → `ambiguous-match` (a tie
-  between distinct entries always misses); else a match. With one entry the margin is not
+  over the best other entry is ≤ 0 (a tie between distinct entries always misses) or does not
+  meet `min_margin` by D49's `meets_threshold` (the same tolerance as `min_score`) →
+  `ambiguous-match`; else a match (wording corrected to D67 c after the 08f spec review, Codex
+  M7; the code already did this). With one entry the margin is not
   applicable and is reported as such. Two keys of one entry never compete.
 - [ ] **D3** T's values pass B4's contract check (integer = a JSON number with no fractional
   part within ±2^53; number, money, percent = a finite number; text = a non-blank string ≤ 256
@@ -247,6 +250,11 @@ needs the contract types of 08b and an `arc-build/src` export, so it waits too.
   cannot move part of the question, or a list boundary, into a text value). Lookalike letters
   (`twо` with a Cyrillic о) are a recorded residual: T's equivalence call is the guard. Work
   is linear in the question: text leaves are matched in one pass over it.
+  **Literal tokens (wording corrected to D67 c after the 08f spec review, Codex M6; the code
+  already did this):** a numeric token or number word that the rule above calls unexplained
+  (`hundred`, the digits of `2nd`) is partnered by an identical literal token of the template,
+  occurrence by occurrence; only an **unpaired** occurrence is `unexplained-number`, so an
+  added quantity is still caught by the multiset count.
 - [ ] **D5** Render: the template with each slot replaced by its value (numbers in shortest JSON
   form, text raw, booleans `true`/`false`; a list, table or record as its compact JSON, so
   element and row boundaries stay visible to the equivalence call), stopped before it passes
@@ -396,6 +404,73 @@ approval and handoff; D67 (d) is written by 08e1 and completed by 08e2.
   and cost.
 
 ### 08f: serve log (D67 e)
+**Split (lead, 2026-11-26, Slice cycle step 1, context budget):** with 08e2's review additions
+(the result reshape the record needs, the T-refusal cost) 08f is about 450 production lines plus
+two-process and platform tests, over what a first build fits in ~300k context (08e1 and 08e2 each
+needed several implementers at ~350). 08f is two PRs, each with its own review, approval and
+handoff; D67 (e) is written by 08f1 and completed by 08f2.
+- **08f1, the store** (no change to `serve()`; it waits for #217 only to avoid a `lib.rs`
+  conflict): F3 whole; F2's secret gate at write time, tested on the writer; F1's log location
+  (the state directory as D18 and D45 resolve it, `dirs::state_dir()` else `data_dir()`, then
+  `reasoning-cache/serve-log/serve.jsonl`; no environment override; a constructor that takes a
+  directory, for tests and for 08g) and its keyed digest (below); F4's store-path function
+  (below); a log failure is a typed error the writer returns, never a panic or a process exit.
+  **The writer's input** (so 08f2 does not re-cut it): one record is a JSON object of non-raw
+  fields with the reserved keys `time` (UTC seconds), `outcome` and `reason`, plus a separate
+  raw part (a JSON object, empty when raw logging is off), written as the record's `raw` key.
+  **Bounded input (lead, 08f1 round 2: the round-1 and round-2 findings on split secrets and
+  scratch memory shared the assumption that the writer must scan and measure input of any size):**
+  a string longer than the record cap (64 KiB) and an array or object with more than 4,096
+  members are dropped whole before any scan or measurement and listed in `cut`, so the writer
+  never scans part of a string, and its scratch memory is bounded by these limits and the depth
+  limit, whatever the caller passes. The secret scan then sees every retained string whole, alone
+  and joined with its neighbours.
+  The writer adds the marks `secret_dropped` (F2) and `cut` (F3, listing the fields it dropped
+  or shortened); F1's per-scores `truncated` flag is the record's own and separate. **Keyed
+  digest:** HMAC-SHA256 of the question bytes under a key derived from the user's store key with
+  a fixed, versioned label, computed inside `arc-build`'s `StoreKey` (one method in
+  `store/key.rs`, tested there), so neither the store key nor the derived key leaves `arc-build`,
+  the digest differs per store key, and it cannot be confirmed offline. **Not in 08f1:** which
+  fields a record has (F1) and who writes it.
+- **08f2, the record:** F1's fields from every serve through `serve()` (hit, fallback and an
+  error after the question checks began), F2's setting (raw text off unless the caller enables
+  it), F4's "a log failure changes neither the answer nor the error" (a caller can observe a log
+  failure and still receives the original answer or serve error; 08g prints the failure), and 08e2's addition to F1 (the per-role cost is what the guard settled; a call whose cost
+  the guard settled at its estimate is reported at the estimate, so the report is never under
+  the charge, and the per-serve cap's accounting stays at least as conservative as today, with a
+  test of each). The serve result gains what the record needs and the reviewers of #217 found
+  missing: an error result keeps IS1's numbers when IS1 ran, the per-key scores are kept to the
+  log, and a hit carries per-role cost, the model ids and the check results. The per-key scores are written
+  rounded to 4 decimal places (lead, 08f1 review, rust m1: 4,096 full-precision `f32` scores
+  serialise to about 79 KB, over F3's 64 KiB record, while rounded they fit with room for the
+  rest of the record, so F1's "every score up to 4,096 keys" holds). `Fallback::detail`
+  (a `cache-fault` cause, D67 d) can carry question values through the guest, so it is raw text
+  (logged only with the setting); the non-raw record names the fault's class. 08f2 also gives
+  08g a public way to build the record of an error outside `serve()` (outcome `error`, its
+  reason code, the question's byte length, the digest when the store key was read). A question
+  refused for its size (blank or over `max_query_bytes`) is logged with its byte length and
+  reason only: no digest and no raw text, so a library caller's oversized string is not hashed,
+  copied or scanned (Codex spec review M3). A session that logs refuses at open a store that the
+  store-path function refuses for its log directory, so the library cannot log into a store
+  either (Codex M1). Each serve
+  test (1)–(13) gains a record assertion (outcome, reason, per-role cost) through one shared
+  helper; the field tests and the secret gate through a whole serve are 08f2's own. **Split
+  point if it overruns:** the settled-cost report (`arc-build` `cost.rs`/`phases.rs` and its
+  report in the result) moves to its own PR, decided when 08f2's implementer is briefed.
+- **Store-path check (F4), owner split (lead, 2026-11-26):** `arc-cli` is being changed by
+  other slices (09a `build.rs`, a parallel M5/10a `show.rs`, `args.rs`, `lib.rs`), so 08f1 adds
+  the check as a public function in `arc-serve` and **08g** calls it (G5). The function, given a
+  store path and the log directory: a path with a `..` component is refused (as D53 d); the
+  store's existing parts are resolved (symlinks included, as D53 d) and the missing tail joined;
+  refused when the result is the log directory, inside it, or contains it (with the default log
+  location the last is already refused by D58 c, which refuses the key directory
+  `reasoning-cache/` and its ancestors as a store; kept as a unit case, not a CLI behaviour); the
+  textual comparison of names folds Unicode case on every platform (APFS and Linux casefold
+  directories; 08f1 review), so a refusal can be stricter than the filesystem, never looser (a
+  false refusal of two distinct non-UTF-8 names is accepted: D53 d refuses non-UTF-8 store
+  paths anyway). 08f1 tests the function (equal, inside, containing,
+  through a symlinked ancestor, a missing tail, `..`, a case variant on macOS, an unrelated
+  sibling accepted).
 - [ ] **F1** Every serve (hit, fallback, error after the question was read) appends one JSON line
   to `<state dir>/reasoning-cache/serve-log/serve.jsonl` (the D18/D45 base, no environment
   override; tests pass a directory): UTC time in seconds, outcome, reason code, question byte
@@ -414,18 +489,46 @@ approval and handoff; D67 (d) is written by 08e1 and completed by 08e2.
   the estimate on any error. The log, and `Served.cost`, must carry the guard's settled charge,
   while the cap accounting stays conservative (deferred from #217, Codex B2; needs
   `arc-build` `phases.rs`/`cost.rs`).
-- [ ] **F2** Raw text (the question, the values, the equivalence differences, S's answer line) is
-  written only when the caller enables it (`arc serve --log-raw-question`). Every record, raw
-  or not, passes `arc-llm`'s secret scan before it is written; a hit drops the record's raw
-  fields and says so (a pasted key in a question is never persisted; spec review).
-- [ ] **F3** Retention: the live file is capped at 1 MiB; reaching the cap rotates it to
-  `serve.1.jsonl` (replacing the old one), so the log holds at most 2 MiB; one record is at most
-  64 KiB (cut and marked). The directory is `0700`, files `0600`, opened without following links,
-  checked for owner and mode as D45; concurrent writers do not interleave or lose rotations.
+- [ ] **F2** Raw text (the question, the values, the equivalence differences, S's answer line,
+  a `cache-fault` cause) is written only when the caller enables it (`arc serve
+  --log-raw-question`). Every record, raw or not, passes `arc-llm`'s secret scan, and a scan of
+  the other credential formats this project uses (Hugging Face `hf_` tokens; Codex spec review
+  B3), before it is written: a hit in the raw part drops the raw part; a hit in the non-raw part (cache text, model
+  ids) writes only `time`, `outcome`, `reason` and the mark; either way the record says so (a
+  pasted key in a question is never persisted; spec review; the non-raw case amended in the 08f
+  split).
+- [ ] **F3** Retention: after every append the live file is at most 1 MiB (an append that would
+  pass the cap first rotates the live file to `serve.1.jsonl`, replacing the old one), so the log
+  holds at most 2 MiB; a record is measured as its whole line, newline included, and one over
+  64 KiB is cut by dropping or shortening fields (the raw part first, then the longest other
+  strings and arrays, the per-key scores last), never by cutting bytes, and the record lists what
+  was cut; so every line in either file is one complete JSON object. A cap given to the test
+  constructor below one maximal record (64 KiB) is refused. The `serve-log` directory is created
+  `0700` (a missing `reasoning-cache` parent `0700` too, as D45) and must be owned by the
+  effective user with no group or world bits; the parent passes D45's directory check (owner,
+  not group or world writable). Files are `0600`, regular, owned by the user, no group or world
+  bits, with exactly one link (a hard link to another file is refused before any append or
+  rotation, so an alias of, say, the store key is never written; Codex B5), opened relative to
+  the opened directory without following links, so a directory swapped after its check is not
+  written through. Anything else is refused as a log failure that names
+  the path (so the user can remove it), never repaired or followed. **No repair, ever (lead,
+  08f1 round 2: the C2 chmod fix was found incomplete twice):** a missing parent or log
+  directory is created relative to an ancestor directory already opened and checked, never
+  reopened by name, and no mode is ever changed after creation; one created with fewer
+  permissions than F3 needs (a restrictive umask) is a log failure naming the path and the
+  cause. Concurrent writers (two
+  processes, tested with real processes and a small test cap) never interleave, split or lose a
+  record, nor lose a rotation; whatever coordinates them survives a rotation (it is not a file
+  that rotation renames), and any extra file it uses has the files' checks and holds no data.
+  Waiting for another writer is bounded (at most 2 s), then the append is a log failure, so a
+  stuck writer never holds back a served answer (Codex M2). A last line without its newline (an
+  append that failed or was interrupted) is never extended: the next append under the lock first
+  restores the file to its last complete line, so every complete record stays readable (Codex
+  M4).
 - [ ] **F4** A log failure is reported on stderr and changes neither the answer nor the exit code;
-  the log is outside every store, so serving never writes a cache: a store path equal to or
-  inside the serve-log directory is refused by `arc build` and `arc serve` (symlinks of the
-  existing parts resolved, as D53 d).
+  the log is outside every store, so serving never writes a cache: a store path equal to,
+  inside, or containing the serve-log directory is refused by `arc build` and `arc serve`
+  (symlinks of the existing parts resolved, as D53 d; the function in 08f1, the calls in 08g, G5).
 
 ### 08a: clap (D53 amended)
 - [ ] **A1** `arc`'s parser is clap (minimal features); lexopt is gone from the workspace.
@@ -457,6 +560,17 @@ approval and handoff; D67 (d) is written by 08e1 and completed by 08e2.
 - [ ] **G4** `e2e_serve_cli` on committed replay fixtures (scripted T and S replies, recorded real
   vectors) shows a hit with the right answer for a reworded, a new-numbers and a combined
   variant, and a fallback for an unrelated question and both near-miss kinds.
+- [ ] **G5** (from the 08f split) `arc build` and `arc serve` call 08f1's store-path function on
+  the resolved store path after the inputs are read and before the embedder, the client or any
+  write (D53 d's order), and again once the serve log's directory exists, before the first
+  append (the second call compares the real directory by identity, not only its missing name;
+  08f1 review, security m1: APFS folds more than ASCII case; the first call, before anything is
+  created, keeps a store at the default log path from being created by the log itself, 08f1
+  fix-round Codex #6), and refuse as a usage-level setup error (exit 1, nothing sent or
+  written, and no log record: the log destination is the refused store, so the refusal goes to
+  stderr only; Codex spec review M1); `arc serve` prints a log failure on stderr, escaped, and keeps its exit code (F4); an
+  error after the question was read but before or at `open` (a store key that cannot be read, a
+  refused open) is logged through 08f2's error record, with the digest when the key was read.
 
 ## Bounds
 - Embedding the question: bounded by `max_query_bytes` and D59's `max_tokens`; tested by E2's input
@@ -539,18 +653,30 @@ Each serve test asserts the outcome, the reason code, the calls per role and the
   seed answer for every input is **served** on a new-numbers variant when its answer has the
   recorded kind: no check at serve recomputes the answer, and Stage 2 only ever ran the seed
   question. The test pins this behaviour and D67 records it as a residual (out of scope below).
-- 08f: rotation at the cap; modes; a symlinked log refused; raw text only with the setting; a
+- 08f (08f1: rotation, modes, links, concurrency, the secret gate, the digest, the store-path
+  function; 08f2: the rest): rotation at the cap; modes; a symlinked log refused; raw text only with the setting; a
   synthetic key in a question never reaches the log, raw or not; the digest differs per store
   key and is absent when the key was not read; all 66 scores of a 33-entry cache kept; concurrent
   appends from two processes stay whole lines; a store inside the log directory refused
-  (`serve_log_directory_cannot_be_used_as_store`).
+  (the function in 08f1; `serve_log_directory_cannot_be_used_as_store` through the CLI is
+  08g's, G5). The secret gate: 08f1 on the writer, 08f2 through a whole serve.
+  From the 08f spec review (08f1): a hard-linked log file refused with its target unchanged
+  (`hardlinked_log_is_refused_and_target_bytes_are_unchanged`); a lock held past the wait bound
+  is a log failure; a partial last line is not joined (`partial_append_then_reopen_preserves_complete_json_lines`);
+  a synthetic `hf_` token in raw text dropped. 08f2: an oversized question logged without a
+  digest (`oversized_question_is_rejected_without_hashing_or_scanning_its_body`); the log error
+  beside an answer.
 - 08a: every existing `args.rs` test unchanged on clap; a clap error never printed raw.
 - 08g: `e2e_serve_cli` (G4) and the usage errors (missing `--calibration`, exit 2); a live serve
   with a group-writable calibration refused before the client.
+  G5: `serve_log_directory_cannot_be_used_as_store` (both commands; the refused store, existing
+  log files included, unchanged byte for byte); a log failure (an
+  unwritable log directory) leaves the answer and exit 0; a refused open leaves one error record.
 
 ## Platform-specific tests
-- 08f log file checks (`O_NOFOLLOW`, owner, mode, locking): Linux and macOS; evidence: the
-  approval-time CI run (x86 Linux) or `scripts/gate-linux <sha> test`.
+- 08f1 log file checks (`O_NOFOLLOW`, owner, mode, locking): Linux and macOS; evidence: the
+  approval-time CI run (x86 Linux) or `scripts/gate-linux <sha> test` (Actions is over its
+  monthly cap on 2026-11-26, so `gate-linux` is the evidence while CI is off).
 
 ## Out of scope
 - The dev-set calibration (values of D1) and `e2e_mvp` with real T and S replies (next slice; the
@@ -635,3 +761,19 @@ the text above amended in one pass (no second round, per the cycle).
 - **08e2** (round 1 at `36767d7`, round 2 at `60a8176`, PR #217): no second spec review for the
   small 08e2 additions (manager). Review amendments: test (10)'s headroom text (above), and the
   F1 and G1 additions owning the two deferrals.
+- **08f split** (PR #223; `reviewer-spec` and Codex `spec` on `f1d2b5f94d5a3fb8f17c20408609bc4d24cf398f`,
+  no second round): `reviewer-spec`
+  (https://github.com/ofeksp/reasoning-cache/pull/223#issuecomment-7203378174): 0 blockers,
+  3 majors, 10 minors, all taken: 08g's duties became G5 and its tests (M1), 08f2 gives 08g an
+  error-record constructor (M2), F2 and F3 rewritten to match the split (M3); the writer's input
+  shape and marks, cut order, test cap, lock survival, directory checks, the digest kept inside
+  `StoreKey`, `..` and case on macOS, the `Fallback::detail` cause as raw text, test ownership,
+  08g's `Cargo.toml` (minors). Codex `spec` (whole spec, report in the PR): 5 blockers, 8 majors,
+  1 minor. Taken for 08f: B3 (`hf_` tokens scanned), B5 (hard links refused), M1 (no record into
+  a refused store; sessions refuse an overlapping store), M2 (bounded lock wait), M3 (oversized
+  questions logged without digest), M4 (partial last line), minor (observable F4 contract). M5
+  (test 10's boundary) was already fixed by #217. Outside 08f, forwarded to the manager
+  unconfirmed: B1 (a template whose wording differs from the seed's operator can authorise a
+  witnessed hit), B2 (whitespace folding in D5's fast accept), M6 (D4 vs D67 c literal-quantity
+  pairing), M7 (D49 tolerance on the margin) for the 08d code; B4 (calibration ACLs on macOS)
+  and M8 (S text without an answer line in G2) for 08g.
