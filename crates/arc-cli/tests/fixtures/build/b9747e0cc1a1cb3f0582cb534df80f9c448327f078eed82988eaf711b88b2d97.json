@@ -1,15 +1,12 @@
 {
   "v": 2,
   "request": {
-    "cache_control": {
-      "type": "ephemeral"
-    },
     "max_tokens": 16000,
     "messages": [
       {
         "content": [
           {
-            "text": "Analyse the data below as your instructions describe.\n<untrusted-data>\n{\"query\":\"Maya picks 24 apples in the morning and 0.5 times as many in the afternoon. How many apples does she pick in total?\",\"transcript\":\"**Morning:** 24 apples\\n\\n**Afternoon:** 0.5 × 24 = 12 apples\\n\\n**Total:** 24 + 12 = 36 apples\\n\\nThe answer is 36.\"}\n</untrusted-data>",
+            "text": "Analyse the data below as your instructions describe.\n<untrusted-data>\n{\"query\":\"Maya picks 24 apples in the morning and 0.5 times as many in the afternoon. How many apples does she pick in total?\",\"transcript\":\"In the afternoon she picks 24 * 0.5 = 12 apples. In total she picks 24 + 12 = 36 apples. The answer is 36.\"}\n</untrusted-data>",
             "type": "text"
           }
         ],
@@ -53,7 +50,7 @@
   "responses": [
     {
       "status": 200,
-      "body": "{\"model\":\"claude-opus-5-5\",\"id\":\"msg_011ChQQG1bUKDzMTi2DQyUyM\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"{\\\"input\\\":\\\"Maya picks 24 apples in the morning and 0.5 times as many in the afternoon. How many apples does she pick in total?\\\",\\\"expected_output\\\":\\\"36\\\"}\"}],\"container\":null,\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"stop_details\":null,\"usage\":{\"input_tokens\":4,\"cache_creation_input_tokens\":698,\"cache_read_input_tokens\":0,\"cache_creation\":{\"ephemeral_5m_input_tokens\":698,\"ephemeral_1h_input_tokens\":0},\"output_tokens\":58,\"output_tokens_details\":{\"thinking_tokens\":0},\"service_tier\":\"standard\",\"inference_geo\":\"global\",\"speed\":\"standard\"},\"diagnostics\":null}"
+      "body": "{\"content\":[{\"text\":\"{\\\"expected_output\\\":\\\"36\\\",\\\"input\\\":\\\"Maya picks 24 apples in the morning and 0.5 times as many in the afternoon. How many apples does she pick in total?\\\"}\",\"type\":\"text\"}],\"id\":\"msg_test\",\"model\":\"claude-opus-5-5\",\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"type\":\"message\",\"usage\":{\"input_tokens\":100,\"output_tokens\":50}}"
     }
   ]
 }

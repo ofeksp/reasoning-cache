@@ -16,14 +16,27 @@ is `guests/gsm8k/` (entry `entry.rs`, helpers `multiply.rs` and `add.rs`), run e
   versions. Nothing else can be added (`--offline --locked`).
 
 ## SDK calls (`arc_guest`, §2.1)
+`Value` is `serde_json::Value` (re-exported as `arc_guest::Value`). B's Phase 5 prompt carries the
+same signatures, checked against the SDK and the WIT by a test (D70 a,
+`crates/arc-build/src/prompts/arc_guest_reference.md`).
+
 | Call | What it does |
 |---|---|
-| `load(query) -> Result<Option<Entry>, Error>` | best match by meaning in the context, own payload layer first (D12); `Entry { description, value, score }` |
-| `store(description, &value)` | writes an output of this function (its written set, D27) |
-| `narrate(text)` | appends a line to the narration trace returned with the outputs (§2.2.2 IS4) |
-| `call(description, &payload) -> Result<Outputs, Error>` | §2.1 `do`: finds a function by meaning, runs it with `payload` (a JSON object) as its inputs, returns its outputs |
-| `Outputs::load(query)` / `get(description)` / `to_json()` | read a callee's outputs (by meaning, exactly, or all as one object) |
+| `load(query: &str) -> Result<Option<Entry>, Error>` | best match by meaning in the context, own payload layer first (D12); `Entry { description: String, value: Value, score: f32 }` |
+| `store(description: &str, value: &Value) -> Result<(), Error>` | writes an output of this function (its written set, D27) |
+| `narrate(text: &str) -> Result<(), Error>` | appends a line to the narration trace returned with the outputs (§2.2.2 IS4) |
+| `call(description: &str, payload: &Value) -> Result<Outputs, Error>` | §2.1 `do`: finds a function by meaning, runs it with `payload` (a JSON object) as its inputs, returns its outputs |
+| `Outputs::load(&self, query: &str) -> Result<Option<Loaded>, HostError>` | a callee's output by meaning; `Loaded { description: String, value: String, score: f32 }`, `value` JSON text |
+| `Outputs::get(&self, description: &str) -> Result<Option<String>, HostError>` | a callee's output under exactly `description`, as JSON text |
+| `Outputs::to_json(&self) -> Result<String, HostError>` | all of a callee's outputs as one JSON object, as text |
 | `arc_guest::host::{lm, extract, convert, smart_convert, invoke_tool}` | the model- and tool-backed primitives (D26), behind the host's budget |
+
+Errors: the helpers (`load`, `store`, `narrate`, `call`) return `arc_guest::Error`
+(`Host(HostError)` or `Json(serde_json::Error)`), and `impl From<Error> for String` lets `run`
+apply `?` to them. The `Outputs` methods return a bare `HostError`, which has no `From` into
+`String`: write `.map_err(arc_guest::Error::from)?`, then parse the JSON text with
+`serde_json::from_str`. `HostError` is `NotFound`, `InvalidJson`, `Limit`, `CalleeFailed`,
+`Unsupported` or `Llm`, each with a `String`.
 
 Inputs are found by meaning, not by exact key: describe what a value **is**
 (`"apples picked in the morning"`), and store outputs under descriptions a caller would
@@ -60,10 +73,11 @@ other function. The root is run with the problem's parameters (Phase 3), so it s
 in the seed problem's solution: exactly one entry per planned input description, no more.
 
 The builder (`arc_build::Builder::implement`) then gates and builds the file, runs the static
-narration check (at least one `narrate` call, more for branches and loops), runs the function in a
+narration check (D38 c: at least `1 + decision_points / branches_per_narration` `narrate` call
+sites, the rule B's prompt states with the configured value, D70 b), runs the function in a
 fresh context with that payload, and checks that it stored every planned output under exactly its
 description and narrated at least one line itself (a callee's narration does not count). Every
-`SourceError`, a failed build's capped log, a rejected import, narration problems, a guest `Err`,
+`SourceError`, a failed build's capped log (without cargo's status lines, D70 d), a rejected import, narration problems, a guest `Err`,
 trap or exhausted limit, and missing outputs go back to B as `{stage, message}` feedback (capped),
 together with its previous file, and B writes a corrected one, at most
 `max_function_iterations` times. Limits (fuel, guest time, memory, sizes) are D29; their calibrated

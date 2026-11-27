@@ -1,9 +1,6 @@
 {
   "v": 2,
   "request": {
-    "cache_control": {
-      "type": "ephemeral"
-    },
     "max_tokens": 16000,
     "messages": [
       {

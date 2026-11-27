@@ -780,3 +780,48 @@ pub(crate) fn root_lm_rs() -> String {
          narrate(&format!(\"lm said {said:?}\"))?;\n    }\n\n    let product = call(",
     )
 }
+
+// ---- prompt caching and the SDK reference (M5/11) ----
+
+/// Every `cache_control` of `req` as serialized, as (JSON pointer, value), in document order:
+/// the top-level one at `/cache_control`, a system block's at `/system/<i>/cache_control`, a
+/// message block's at `/messages/<i>/content/<j>/cache_control`.
+pub(crate) fn cache_breakpoints(req: &MessagesRequest) -> Vec<(String, Value)> {
+    fn walk(v: &Value, path: &str, out: &mut Vec<(String, Value)>) {
+        match v {
+            Value::Object(map) => {
+                for (k, x) in map {
+                    let here = format!("{path}/{k}");
+                    if k == "cache_control" {
+                        out.push((here, x.clone()));
+                    } else {
+                        walk(x, &here, out);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for (i, x) in items.iter().enumerate() {
+                    walk(x, &format!("{path}/{i}"), out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(&serde_json::to_value(req).unwrap(), "", &mut out);
+    out
+}
+
+/// The worked example of [`prompts::ARC_GUEST_REFERENCE`]: the text of its second `rust`
+/// code block, exactly as B reads it.
+pub(crate) fn reference_example() -> &'static str {
+    let text = prompts::ARC_GUEST_REFERENCE;
+    let blocks: Vec<&str> = text.split("```rust\n").skip(1).collect();
+    assert_eq!(
+        blocks.len(),
+        2,
+        "the reference has an API block and an example"
+    );
+    let example = blocks[1];
+    &example[..example.find("```").unwrap()]
+}

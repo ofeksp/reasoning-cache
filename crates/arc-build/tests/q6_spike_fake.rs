@@ -510,7 +510,19 @@ async fn a3_hostile_environment_changes_no_request() {
         assert_eq!(req.fallbacks, None);
         let effort = req.output_config.as_ref().map(|o| o.effort);
         assert_eq!(effort, Some(want.effort), "{}", c.role);
-        assert_eq!(req.cache_control.is_some(), c.role == Role::Builder);
+        // M5/11 (D70 c): no request asks for top-level caching; only B's Phase 5 (its one
+        // unstructured call) puts a breakpoint on its system prompt, with B's TTL.
+        assert_eq!(req.cache_control, None, "{}", c.role);
+        let breakpoints: Vec<_> = (req.system.iter().flatten())
+            .map(|b| b.cache_control)
+            .collect();
+        let phase5 = c.role == Role::Builder && req.format().is_none();
+        let want = if phase5 {
+            vec![want.cache_ttl.map(Into::into)]
+        } else {
+            vec![None]
+        };
+        assert_eq!(breakpoints, want, "{}", c.role);
     }
     let dir = Path::new("/tmp/q6-own-dir");
     let l = q6_spike::lookup(env(&pairs), dir);

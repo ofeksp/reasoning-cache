@@ -72,7 +72,7 @@ use crate::error::{Phase, PhaseError};
 use crate::judge::{CandidateRun, Judge, Reference, Verdict};
 use crate::library::{FunctionLibrary, LibraryEntry, ReuseHit};
 use crate::narration::{self, NarrationError};
-use crate::phases::{Asker, Builder, MAX_PROBLEMS, check_len};
+use crate::phases::{Asker, Builder, Caching, MAX_PROBLEMS, check_len};
 use crate::summary::{self, Recorder, TryOutcome};
 use crate::{BuilderConfig, prompts, validate};
 
@@ -596,6 +596,8 @@ impl Builder {
         let offered = &hits[..shown.len()];
         let mut last: Option<Checked<'_>> = None;
         let mut problems = Vec::new();
+        // The same bytes for every function and try of this build (D70 c).
+        let system = prompts::implement_system(cfg.branches_per_narration);
         for iteration in 1..=cfg.max_function_iterations {
             let previous = last
                 .as_ref()
@@ -603,10 +605,11 @@ impl Builder {
             let data = target.data(previous.as_ref(), &problems, (&shown, dropped));
             let (client, budget) = (self.client(), self.budget());
             let asker = Asker::new(client, cfg, budget, Role::Builder, Phase::Implementation)
-                .with_free_field(FREE_FIELD);
+                .with_free_field(FREE_FIELD)
+                .caching(Caching::System);
             let check = |r| target.check_reply(r, offered);
             let mut this = Try::new(self, iteration);
-            let reply = (asker.ask(prompts::system(prompts::IMPLEMENT), &data, check))
+            let reply = (asker.ask(system.clone(), &data, check))
                 .await
                 .map_err(|e| this.refused(phase_error(function(), e, false)))?;
             let checks = Checks(env, library.registry(), cfg, self.budget());
@@ -1444,7 +1447,9 @@ fn host_feedback(e: HostError) -> Result<Vec<Feedback>, HostFault> {
             .collect(),
         HostError::GuestBuild(_)
         | HostError::BuildTimeout { .. }
-        | HostError::BuildOutputTooLarge { .. } => vec![feedback(Stage::Build, e.to_string())],
+        | HostError::BuildOutputTooLarge { .. } => {
+            vec![feedback(Stage::Build, without_cargo_status(&e.to_string()))]
+        }
         HostError::ForbiddenImport { .. }
         | HostError::ComponentTooLarge { .. }
         | HostError::FunctionTooLarge { .. } => vec![feedback(Stage::Component, e.to_string())],
@@ -1454,6 +1459,40 @@ fn host_feedback(e: HostError) -> Result<Vec<Feedback>, HostFault> {
         }
         e => return Err(e.into()),
     })
+}
+
+/// The first words of cargo's status lines (D70 d): a closed list, so every other line, every
+/// diagnostic line included, is kept.
+const CARGO_STATUS: &[&str] = &[
+    "Compiling",
+    "Checking",
+    "Downloading",
+    "Downloaded",
+    "Updating",
+    "Locking",
+    "Adding",
+    "Blocking",
+    "Fresh",
+    "Finished",
+];
+
+/// `message` without cargo's status lines (D70 d): a line that, after leading whitespace and
+/// an optional leading `…` (the mark the guest build puts before its log tail), starts with a
+/// [`CARGO_STATUS`] word and a space. Every other line is kept, in order. Never longer than
+/// `message`.
+pub(crate) fn without_cargo_status(message: &str) -> String {
+    let is_status = |line: &str| {
+        let t = line.trim_start();
+        let t = t.strip_prefix('…').unwrap_or(t).trim_start();
+        CARGO_STATUS
+            .iter()
+            .any(|w| t.strip_prefix(w).is_some_and(|rest| rest.starts_with(' ')))
+    };
+    message
+        .split('\n')
+        .filter(|line| !is_status(line))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A dispatch error B's code caused, as feedback (D39 d); any other is a host fault. An entry

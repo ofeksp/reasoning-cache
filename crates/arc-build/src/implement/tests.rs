@@ -2296,5 +2296,6 @@ async fn the_build_cap_is_checked_before_each_build() {
     }
 }
 
+mod prompt_cache;
 mod pure_tests;
 mod staging;

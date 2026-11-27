@@ -136,14 +136,14 @@ The file must follow this contract:
 - One file only, no modules, no Cargo.toml. It defines `pub fn run() -> Result<(), String>`; \
 return Err(message) on failure.
 - Use only the arc_guest SDK, serde and serde_json. arc_guest::load(description) finds an input \
-by meaning (Ok(Some(entry)) with entry.value a serde_json::Value); arc_guest::store(description, \
-&value) writes an output; arc_guest::narrate(text) adds a line to the explanation trace; \
-arc_guest::call(description, &payload) runs a callee with a JSON object of its inputs and \
-returns its Outputs (outputs.get(description) or outputs.load(query)).
+by meaning; arc_guest::store(description, &value) writes an output; arc_guest::narrate(text) adds \
+a line to the explanation trace; arc_guest::call(description, &payload) runs a callee with a \
+JSON object of its inputs and returns its Outputs. The exact signatures and types are in the \
+SDK reference at the end; follow them exactly.
 - Load each input by its description, store every output under exactly its description, call \
 callees by their descriptions with their input descriptions as payload keys.
-- Narrate every step with the values used and produced: at least one narrate call, more for \
-branches and loops.
+- Narrate every step with the values used and produced, as many narrate call sites as the \
+narration rule below requires.
 - Use BTreeMap and BTreeSet, never HashMap or HashSet. Only these macros: format, vec, write, \
 writeln, matches, assert family, panic, unreachable, json, concat, stringify. No unsafe, no \
 extern, no macro definitions, no inner attributes, no include or env macros. There is no \
@@ -162,6 +162,41 @@ Fields:
 - \"test_inputs\" (object): only when \"function\" has \"root\": false. Exactly one entry per \
 input description of the function, mapping it to the value that input takes in S's solution \
 for this problem. The root function is run with the parameters instead: omit the field.";
+
+/// The `arc_guest` reference at the end of Phase 5's system prompt (D70 a): the helpers, `Entry`,
+/// the `Outputs` methods, `Loaded`, `Error`, `HostError` and which errors `?` converts into
+/// `run`'s `String`, as exact Rust signatures, then a worked root-style function. Committed
+/// text: `tests::api_reference_matches_guest_sdk` compares every signature it states with
+/// `guests/arc-guest/src/lib.rs` and `wit/arc-cache.wit`, and
+/// `implement::tests::prompt_cache::reference_example_builds_narrates_and_runs` builds and runs
+/// the example. The model- and tool-backed `host::` primitives are not offered.
+pub const ARC_GUEST_REFERENCE: &str = include_str!("prompts/arc_guest_reference.md");
+
+/// The narration rule `narration::check` enforces (D38 c), stated for B with the configured
+/// `branches_per_narration` (D70 b). Integer division, as the check computes it.
+pub fn narration_rule(branches_per_narration: usize) -> String {
+    let n = branches_per_narration;
+    let example = 1 + 6 / n.max(1);
+    format!(
+        "Narration rule (checked before the function runs; a file that fails it is not run): \
+count the decision points of `run` and the free functions it calls, directly or indirectly \
+(closures count with the function that contains them; methods and functions `run` never reaches \
+do not count): each `if` (an `else if` is one more), each `while`, `while let`, `for` and \
+`loop`, and each `match` arm after the first. Count the narrate call sites in the same \
+functions: calls of `narrate(..)` imported from arc_guest, or of `arc_guest::narrate(..)`; each \
+call site counts once, even inside a loop, and `narrate(\"\")` does not count. The file passes \
+when sites >= 1 + decision_points / {n}, the division rounded down: for example, \
+6 decision points need at least {example} narrate call sites."
+    )
+}
+
+/// Phase 5's system prompt for a build whose narration check uses `branches_per_narration`:
+/// the preamble, the task, the narration rule and the SDK reference. The same bytes for every
+/// function and try of a build (D70 c), so its cache breakpoint is read back.
+pub fn implement_system(branches_per_narration: usize) -> String {
+    let rule = narration_rule(branches_per_narration);
+    system(&format!("{IMPLEMENT}\n{rule}\n\n{ARC_GUEST_REFERENCE}"))
+}
 
 /// The judge J's system prompt (§2.2.1 Phase 5, D38). No preamble shared with B: J is not
 /// the builder.
@@ -306,3 +341,6 @@ pub fn reask(problems: &[String]) -> String {
     let json = escape(&json!({ "problems": problems }).to_string());
     format!("{REASK}\n{DATA_OPEN}\n{json}\n{DATA_CLOSE}")
 }
+
+#[cfg(test)]
+mod tests;

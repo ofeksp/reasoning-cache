@@ -452,9 +452,9 @@ fn padded(req: &MessagesRequest, pad: usize) -> MessagesRequest {
 
 /// The worst-case cost of `req` (A5 b): every prompt token billed (bytes and the injected
 /// format prompt; no thinking is ever echoed, as nothing is re-asked), as 5-minute cache writes
-/// when the request caches (B) and as input otherwise, and a reply at its full `max_tokens`,
-/// priced with `PriceTable::cost` at the tier the prompt falls in, with the US-only inference
-/// multiplier `server_default_bound` covers (Codex M2).
+/// when the request has any cache breakpoint (B's Phase 5) and as input otherwise, and a reply
+/// at its full `max_tokens`, priced with `PriceTable::cost` at the tier the prompt falls in,
+/// with the US-only inference multiplier `server_default_bound` covers (Codex M2).
 fn worst_cost(prices: &PriceTable, req: &MessagesRequest) -> MicroUsd {
     let m = u64::from(req.max_tokens.get());
     let format = if req.format().is_some() {
@@ -463,7 +463,9 @@ fn worst_cost(prices: &PriceTable, req: &MessagesRequest) -> MicroUsd {
         0
     };
     let prompt = json_len(req).unwrap() + format;
-    let cached = req.cache_control.is_some();
+    // Any breakpoint (B's Phase 5 system prompt, D70 c) bills the whole prompt as a write here.
+    let cached = req.cache_control.is_some()
+        || (req.system.iter().flatten()).any(|b| b.cache_control.is_some());
     let mut extra = serde_json::Map::new();
     extra.insert("inference_geo".into(), json!("us"));
     let usage = Usage {
