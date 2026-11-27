@@ -31,7 +31,7 @@ const OTHER_NUMBER_WORDS: &str = "zero thirty forty fifty sixty seventy eighty n
     hundreds thousand thousands million millions billion billions trillion dozens thrice \
     triple quarter quarters halves couple couples pair pairs score scores several";
 
-/// Spellings of one word of [`OTHER_NUMBER_WORDS`] that partner each other (M5/13 A4, D72 a):
+/// Spellings of one word of [`OTHER_NUMBER_WORDS`] that partner each other in IS3's accounting (§2.2.2 IS3; M5/13 A4, D72 a):
 /// the second is kept as the first. Only `scores`/`score` ("average score" against "mean of
 /// his scores" in the M5/12 sweep's test-average); every other word partners only itself
 /// (`hundred` and `hundreds` name different quantities). The texts still differ, so such a
