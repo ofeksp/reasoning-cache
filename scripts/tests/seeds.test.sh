@@ -36,7 +36,7 @@ KINDS = {  # kind -> (expected, path), B1e
     "unrelated": ("fallback reason=below-threshold", "-"),
 }
 CAPS = {"BUILD_CAP_USD": "2", "SERVE_CAP_USD": "0.5", "SOLVE_CAP_USD": "0.5", "SERVE_COUNT": "7",
-        "SOLVE_STEP": "solve", "JUDGE_COMMITTEE": "2", "SERVE_RECORD": "fixtures"}
+        "SOLVE_STEP": "solve", "JUDGE_COMMITTEE": "2", "SERVE_RECORD": "off"}
 NUMERAL = re.compile(r"[0-9]+(?:\.[0-9]+)?")
 SHORTEST = re.compile(r"(0|[1-9][0-9]*)(\.[0-9]*[1-9])?")
 NUMBER_WORDS = re.compile(
