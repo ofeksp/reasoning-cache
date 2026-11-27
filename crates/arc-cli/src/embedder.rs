@@ -393,6 +393,7 @@ mod tests {
             embedding_dim: 768,
             record_embeddings: None,
             trace: None,
+            source_model: None,
         }
     }
 

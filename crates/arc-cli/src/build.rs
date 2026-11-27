@@ -774,6 +774,9 @@ pub(crate) async fn execute(
         args.primitives,
     );
     env.summary = Some(summary);
+    // G3 (M5/08g): S's model as `--source-model` declared it (checked at parse time), else
+    // `unknown` in the provenance (D67 b).
+    env.source_model.clone_from(&args.source_model);
     note(&format!("building into {}", safe_path(store_dir)));
     let texts = RootTexts {
         query: &inputs.query,

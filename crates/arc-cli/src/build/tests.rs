@@ -149,6 +149,7 @@ fn build_args(primitives: bool) -> BuildArgs {
         embedding_dim: EMBEDDING_DIM,
         record_embeddings: None,
         trace: None,
+        source_model: None,
     }
 }
 

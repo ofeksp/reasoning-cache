@@ -23,6 +23,8 @@ arc-embed.workspace = true
 # `FunctionBuildConfig` and `LlmPrimitivesConfig` for the build environment.
 arc-host = { workspace = true, features = ["llm"] }
 arc-llm.workspace = true
+# `arc serve` (M5/08g, D67 f), and the serve log's store-path check in `arc build` (G5).
+arc-serve.workspace = true
 # The argument parser (D53 a, amended M5/08a).
 clap.workspace = true
 # The default store directory: the state dir `StoreKey::user` and the D18 ledger use.

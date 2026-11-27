@@ -94,6 +94,7 @@ dependencies = [
  "arc-embed",
  "arc-host",
  "arc-llm",
+ "arc-serve",
  "clap",
  "dirs",
  "hex",

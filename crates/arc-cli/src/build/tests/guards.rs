@@ -43,6 +43,7 @@ fn live_args(dir: &Path) -> BuildArgs {
         embedding_dim: EMBEDDING_DIM,
         record_embeddings: None,
         trace: None,
+        source_model: None,
     }
 }
 
