@@ -152,10 +152,20 @@ impl ServeSession {
     /// Every [`OpenError`].
     pub async fn open(
         store: CacheStore,
-        env: ServeEnv,
+        mut env: ServeEnv,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, OpenError> {
-        if let Some(setting) = &env.log {
+        if let Some(setting) = env.log.as_mut() {
+            // Bound to its absolute path first, so the directory checked is the one written
+            // even if the working directory changes later (Codex r1b).
+            let dir = setting.log.dir();
+            let absolute = std::path::absolute(dir).map_err(|source| {
+                OpenError::LogStore(StorePathError::Unresolved {
+                    path: dir.to_owned(),
+                    source,
+                })
+            })?;
+            setting.log = setting.log.clone().at(absolute);
             check_store_path(store.dir(), setting.log.dir()).map_err(OpenError::LogStore)?;
         }
         preflight(&env, &lookup)?;

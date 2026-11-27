@@ -80,6 +80,9 @@ pub struct Fallback {
     /// For `not-equivalent` and `equivalence-uncertain`, the differences T listed (E4; at
     /// most a 4 KiB reply): raw text, logged only with the setting (F2).
     pub differences: Vec<String>,
+    /// D6's label, when [`check`] settled it before refusing (the conditions, the render cap
+    /// or value accounting refused); `None` otherwise (M5/08f2, the serve record).
+    pub coverage: Option<Coverage>,
 }
 
 /// A `cache-fault`'s class (M5/08f2): what the non-raw serve record names instead of the
@@ -160,6 +163,7 @@ impl From<Reason> for Fallback {
             detail: None,
             fault: None,
             differences: Vec::new(),
+            coverage: None,
         }
     }
 }
@@ -278,6 +282,7 @@ pub fn check(
         detail: None,
         fault: None,
         differences: Vec::new(),
+        coverage: None,
         values: (problems.iter().enumerate())
             .map(|(k, p)| ValueCheck {
                 d3: p.is_none(),
@@ -300,6 +305,11 @@ pub fn check(
         Coverage::Witnessed
     } else {
         Coverage::Extrapolated
+    };
+    // Every refusal from here on keeps the label it was settled with.
+    let refuse = |reason, accounting, d4: Option<&[bool]>| Fallback {
+        coverage: Some(coverage),
+        ..refuse(reason, accounting, d4)
     };
     if contracts.other_conditions && coverage == Coverage::Extrapolated {
         return Err(refuse(Reason::UncheckedCondition, None, None));

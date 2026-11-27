@@ -217,8 +217,8 @@ impl ServeBudget {
     }
 
     /// [`Self::send_source`], and what the M2 guard settled for S's call whatever its
-    /// outcome (the serve record's S cost, M5/08f2).
-    pub(crate) async fn send_source_settled(self) -> (Result<SourceAnswer, ServeError>, MicroUsd) {
+    /// outcome (the serve record's S cost, M5/08f2), with the model that answered.
+    pub(crate) async fn send_source_settled(self) -> SourceSettled {
         self.source
             .send_settled(&self.client, self.source_worst)
             .await
@@ -228,6 +228,16 @@ impl ServeBudget {
     pub(crate) fn builder(&self) -> Option<&Builder> {
         self.builder.as_ref()
     }
+}
+
+/// S's call as the serve record sees it (M5/08f2): its result, what the M2 guard settled for
+/// it, and the model that answered whenever a reply came back (a reply then refused by S's
+/// checks, or a refusal, included).
+#[derive(Debug)]
+pub(crate) struct SourceSettled {
+    pub(crate) result: Result<SourceAnswer, ServeError>,
+    pub(crate) cost: MicroUsd,
+    pub(crate) model: Option<String>,
 }
 
 /// What [`ServeError::Unpriced`] says about `e`: never the model id, which is configuration

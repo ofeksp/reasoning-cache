@@ -17,7 +17,7 @@ use crate::check::{Answered, Checked, Equivalence, Fallback, ServedAnswer};
 use crate::error::{
     BoxError, Call, MAX_STOP_REASON, ServeError, SourceProblem, WITHHELD_STOP_REASON, escaped,
 };
-use crate::money::{ServeBudget, unpriced_problem};
+use crate::money::{ServeBudget, SourceSettled, unpriced_problem};
 
 /// T's equivalence reply cap (E4; a host check after the schema, D61 f).
 const MAX_EQUIVALENCE_REPLY: usize = 4 * 1024;
@@ -277,17 +277,14 @@ impl SourceCall {
         client: &LlmClient,
         worst: MicroUsd,
     ) -> Result<SourceAnswer, ServeError> {
-        self.send_settled(client, worst).await.0
+        self.send_settled(client, worst).await.result
     }
 
     /// [`Self::send`], and what the M2 guard settled for S's call whatever its outcome
     /// ([`arc_build::guard_settled`]; a reply that prices to zero at `worst`, as its answer's
-    /// cost): the serve record's S cost (M5/08f2, the 08e2 addition to F1).
-    pub(crate) async fn send_settled(
-        self,
-        client: &LlmClient,
-        worst: MicroUsd,
-    ) -> (Result<SourceAnswer, ServeError>, MicroUsd) {
+    /// cost): the serve record's S cost (M5/08f2, the 08e2 addition to F1), and the model
+    /// that answered, whatever S's checks then make of the reply.
+    pub(crate) async fn send_settled(self, client: &LlmClient, worst: MicroUsd) -> SourceSettled {
         let prices = match PriceTable::bundled() {
             Ok(prices) => prices,
             Err(e) => {
@@ -296,15 +293,28 @@ impl SourceCall {
                     call: Call::Source,
                     problem,
                 };
-                return (Err(e), MicroUsd::ZERO);
+                return SourceSettled {
+                    result: Err(e),
+                    cost: MicroUsd::ZERO,
+                    model: None,
+                };
             }
         };
         let outcome = client.complete(Role::Source, self.request).await;
-        let settled = match guard_settled(&outcome, &prices, worst) {
+        let cost = match guard_settled(&outcome, &prices, worst) {
             cost if cost == MicroUsd::ZERO && outcome.is_ok() => worst,
             cost => cost,
         };
-        (Self::checked(client, outcome, &prices, worst), settled)
+        let model = match &outcome {
+            Ok(resp) => Some(resp.model.clone()),
+            Err(LlmError::Refused { served_model, .. }) => Some(served_model.clone()),
+            Err(_) => None,
+        };
+        SourceSettled {
+            result: Self::checked(client, outcome, &prices, worst),
+            cost,
+            model,
+        }
     }
 
     /// S's reply checks (Validation rules) on the call's `outcome`.

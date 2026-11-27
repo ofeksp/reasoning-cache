@@ -43,7 +43,8 @@ const S_MODEL: &str = "claude-opus-5-5";
 const UNRELATED: &str = "What is the capital of France?";
 
 /// IS1's test embedder: a text about a "capital" is orthogonal to every key, any other text
-/// is the same direction as every key (score 1): exact IS1 scores.
+/// is the same direction as every key (score 1): exact IS1 scores. A text with `zero-norm`
+/// fails to embed.
 #[derive(Debug)]
 struct TopicEmbedder;
 
@@ -55,6 +56,9 @@ impl Embedder for TopicEmbedder {
     fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
         (texts.iter())
             .map(|t| {
+                if t.contains("zero-norm") {
+                    return Err(EmbedError::ZeroNorm);
+                }
                 let v = if t.contains("capital") {
                     [0.0, 1.0, 0.0]
                 } else {
@@ -599,8 +603,14 @@ async fn answer_outside_its_contract_or_missing_falls_back_after_the_run() {
     f.outputs = vec!["the half", "the seed half"];
     f.record.answer_output = None;
     let q = "A pen costs 7 dollars. What is half the price?";
-    let got = opened_fallback(f, q, &[extraction(json!([7]))]).await;
+    let fake = Arc::new(FakeTransport::new());
+    let (_store, s) = opened::opened(f, &free_client(&fake)).await;
+    let got = fallback_on(&s, &fake, q, &[extraction(json!([7]))]).await;
     assert_eq!(got, (Reason::AnswerMissing, (1, 1)));
+    // The acceptance step never ran: no fast accept claimed (Codex r1b #3).
+    let rec = s.record();
+    assert_eq!(rec["answer_check"], json!("answer-missing"), "{rec}");
+    assert!(rec.get("fast_accept").is_none(), "{rec}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -858,6 +868,7 @@ async fn s_truncated_refused_empty_or_oversized_is_an_error() {
             Some(s_cost),
         );
         assert_eq!(rec["fallback_reason"], json!("below-threshold"), "{want:?}");
+        assert_eq!(rec["s_model"], json!(S_MODEL), "{want:?}: {rec}");
     }
 }
 

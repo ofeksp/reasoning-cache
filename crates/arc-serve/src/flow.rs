@@ -236,15 +236,15 @@ impl ServeSession {
         };
         trace.fallback = Some(fallback.clone());
         let t = Instant::now();
-        let (source, s_cost) = budget.send_source_settled().await;
+        let settled = budget.send_source_settled().await;
         trace.ms.push(("source", ms(t)));
         let role_cost = RoleCost {
             target,
-            source: Some(s_cost),
+            source: Some(settled.cost),
         };
         trace.cost = Some(role_cost);
-        let source = source?;
-        trace.s_model = Some(source.model.clone());
+        trace.s_model = settled.model;
+        let source = settled.result?;
         trace.s_answer.clone_from(&source.answer);
         let cost = target.saturating_add(source.cost);
         let outcome = Outcome::Source(Box::new(SourceFallback { fallback, source }));
@@ -328,11 +328,18 @@ impl ServeSession {
         let (entries, q) = (Arc::clone(&self.entries), question.to_owned());
         let handle =
             tokio::runtime::Handle::try_current().map_err(|e| ServeError::Runtime(Box::new(e)))?;
-        let scores = handle
+        let embedded = (handle
             .spawn_blocking(move || score_keys(&entries, &q))
-            .await
-            .map_err(|e| ServeError::Runtime(Box::new(e)))?
-            .map_err(|e| ServeError::Embed(Box::new(e)))?;
+            .await)
+            .map_err(|e| ServeError::Runtime(Box::new(e)))
+            .and_then(|r| r.map_err(|e| ServeError::Embed(Box::new(e))));
+        let scores = match embedded {
+            Ok(scores) => scores,
+            Err(e) => {
+                trace.ms.push(("is1", ms(t)));
+                return Err(e);
+            }
+        };
         let selection = scores.select(&self.calibration);
         trace.scores = scores.keys().iter().map(|k| k.score).collect();
         trace.matching = Some(Matching {
@@ -366,6 +373,7 @@ impl ServeSession {
             Err(fallback) => {
                 trace.value_checks.clone_from(&fallback.values);
                 trace.accounting = fallback.accounting;
+                trace.coverage = fallback.coverage;
                 return Ok(Err(fallback));
             }
         };
@@ -376,7 +384,6 @@ impl ServeSession {
         trace.value_checks = vec![passed; checked.values().len()];
         trace.accounting = Some(checked.accounting());
         trace.coverage = Some(checked.coverage());
-        trace.fast_accept = Some(checked.fast_accept());
         let t = Instant::now();
         let run = dispatch(checked, &self.library, &self.env, &self.meter, budget).await;
         trace.ms.push(("is3", ms(t)));
@@ -392,6 +399,7 @@ impl ServeSession {
         };
         trace.answer_check = Some("ok");
         let fast_accept = answered.checked().fast_accept();
+        trace.fast_accept = Some(fast_accept);
         let t = Instant::now();
         let served = equivalence(budget, answered).await;
         if !fast_accept {

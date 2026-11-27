@@ -849,3 +849,45 @@ fn a_settlement_above_the_estimate_raises_the_charge() {
         .settle_outcome(&flagged);
     assert_eq!((b.reported(), b.spent()), (over, over));
 }
+
+/// Codex r1b #4: a 2xx reply the client could not decode but whose usage the guard settled
+/// above the estimate (or flagged) is reported at that settled cost, not under it at the
+/// estimate; a decoded-usage settlement without an error stays at the estimate (never under).
+#[test]
+fn an_undecodable_reply_settled_above_the_estimate_reports_the_settlement() {
+    let req = request();
+    let prices = PriceTable::bundled().unwrap();
+    let est = prices.max_cost(&req).unwrap();
+    let over = MicroUsd(est.0 + 7);
+    let undecodable = |settle_error: Option<BudgetError>| {
+        Err(LlmError::Budget(BudgetError::Undecodable {
+            source: TransportError::Network {
+                message: "bad stop_reason".to_owned(),
+                sent: true,
+            },
+            settled: true,
+            settle_error: settle_error.map(Box::new),
+        }))
+    };
+    let exceeded = BudgetError::EstimateExceeded {
+        estimate: est,
+        cost: over,
+    };
+    let flagged = BudgetError::Flagged {
+        unknown_models: Vec::new(),
+        nonstandard: Vec::new(),
+        cost: over,
+    };
+    for (outcome, report) in [
+        (undecodable(Some(exceeded)), over),
+        (undecodable(Some(flagged)), over),
+        (undecodable(None), est),
+    ] {
+        assert_eq!(guard_settled(&outcome, &prices, est), report, "{outcome:?}");
+        let b = budget(10_000_000);
+        b.reserve(Role::Builder, &req)
+            .unwrap()
+            .settle_outcome(&outcome);
+        assert_eq!((b.reported(), b.spent()), (report, report), "{outcome:?}");
+    }
+}

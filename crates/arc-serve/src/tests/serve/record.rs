@@ -149,8 +149,10 @@ async fn a_check_refusal_logs_each_values_d3_and_d4_and_the_counts() {
     ]);
     assert_eq!(rec["values"], values);
     assert_eq!(rec["unexplained"], json!(1));
+    // Coverage was settled before accounting refused (Codex r1b #8): `[9, 4]` is untested.
+    assert_eq!(rec["coverage"], json!("extrapolated"), "{rec}");
     // The steps that did not run have no field (absent, never substituted).
-    for absent in ["fast_accept", "equivalence", "coverage", "answer_check"] {
+    for absent in ["fast_accept", "equivalence", "answer_check"] {
         assert!(rec.get(absent).is_none(), "{absent}: {rec}");
     }
     assert!(rec["ms"].get("is3").is_none(), "{rec}");
@@ -470,4 +472,73 @@ async fn a_raw_question_with_a_backslash_loses_its_raw_part_today() {
     let rec = record_of(&s, "fallback", Some("below-threshold"));
     assert!(rec.get("secret_dropped").is_none(), "{rec}");
     assert_eq!(rec["raw"]["question"], json!(UNRELATED), "{rec}");
+}
+
+/// Codex r1b #1: a scan the caller gave the log survives the session adding the client's own:
+/// either one drops the raw part.
+#[tokio::test]
+async fn a_callers_own_scan_survives_the_clients() {
+    const CALLER: &str = "zq-callers-token-0123456789abcdefXYZ";
+    let own = "zq-own-credential-0123456789abcdefXYZ";
+    let fake = Arc::new(FakeTransport::new());
+    let client = LlmClient::fake_with_test_key(RoleConfigs::defaults(), Arc::clone(&fake), own);
+    let client = Arc::new(client);
+    let mut e = env(&client, roomy());
+    let tmp = logging(&mut e);
+    let l = e.log.as_mut().unwrap();
+    l.raw = true;
+    l.log = l.log.clone().with_secret_scan(|s| s.contains(CALLER));
+    let mut s = session_built_by(apples(), e, &provenance(&client, Some(S_MODEL))).unwrap();
+    s.keep = tmp;
+    for (secret, word) in [(CALLER, "callers-token"), (own, "own-credential")] {
+        fake.push_raw(s_reply("The answer is Paris.", "end_turn"));
+        s.serve(&format!("What is the capital of {secret}?"))
+            .await
+            .unwrap();
+        let rec = record_of(&s, "fallback", Some("below-threshold"));
+        assert_eq!(rec["secret_dropped"], json!("raw"), "{word}: {rec}");
+        assert!(!rec.to_string().contains(word), "{rec}");
+    }
+}
+
+/// Codex r1b #10: an embedding failure keeps IS1's time; IS1's numbers stay absent.
+#[tokio::test]
+async fn an_embedding_failure_records_is1_time() {
+    let fake = Arc::new(FakeTransport::new());
+    let s = raw_session(apples(), &fake, false);
+    let r = s.serve("a zero-norm question").await;
+    assert!(matches!(r, Err(ServeError::Embed(_))), "{r:?}");
+    let rec = record_of(&s, "error", Some("embed"));
+    assert!(rec["ms"].get("is1").is_some(), "{rec}");
+    for absent in ["scores", "best", "margin"] {
+        assert!(rec.get(absent).is_none(), "{absent}: {rec}");
+    }
+    assert_eq!(fake.calls(), 0);
+}
+
+/// Codex r1b #7: the session binds its log to the directory's absolute path at open, so a
+/// later change of the working directory cannot move the log after the store check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relative_log_directory_is_bound_absolute_at_open() {
+    let fake = Arc::new(FakeTransport::new());
+    let client = free_client(&fake);
+    let mut e = opened::opened_env(&client, roomy());
+    let rel = Path::new("target-08f2-relative-serve-log");
+    e.log = Some(LogSetting {
+        log: ServeLog::in_dir(rel),
+        raw: false,
+    });
+    let (_signed, s) = opened::open_with(apples(), e, false).await;
+    let s = s.unwrap();
+    let dir = s.s.log.as_ref().unwrap().log.dir().to_owned();
+    assert!(dir.is_absolute(), "{dir:?}");
+    assert_eq!(dir, std::env::current_dir().unwrap().join(rel));
+    assert!(!dir.exists(), "opening writes nothing");
+}
+
+/// Codex r1b #11: the scores keep registration order (not sorted) up to 4,096 keys.
+#[test]
+fn scores_keep_registration_order() {
+    let fields = scores_fields(&[0.2, 0.9, 0.1, 0.5]);
+    assert_eq!(fields, vec![("scores", json!([0.2, 0.9, 0.1, 0.5]))]);
 }

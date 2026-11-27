@@ -442,7 +442,8 @@ impl BuildBudget {
 /// (M5/08f2, the 08e2 addition to F1), as the client's `complete` settles it: a reply at its
 /// usage at `prices` (the guard's, D16); a refusal at the cost it carries (the guard's
 /// settlement; zero on a free client, which is never charged); a reply the guard settled over
-/// its estimate or flagged at that charge; nothing for a call the guard refused before
+/// its estimate or flagged at that charge (a reply that did not decode included, when its
+/// usage was settled that way); nothing for a call the guard refused before
 /// reserving it, a stopped run, or a transport error that was certainly not billed (the
 /// guard releases its reservation); the estimate for anything else (a possibly billed
 /// failure stays charged at its estimate), so the report is never under the charge.
@@ -457,6 +458,15 @@ pub fn guard_settled(
         Err(LlmError::Budget(
             BudgetError::EstimateExceeded { cost, .. } | BudgetError::Flagged { cost, .. },
         )) => *cost,
+        // A 2xx reply that did not decode, settled from its usage above the estimate or
+        // flagged at that charge: the guard recorded `cost`.
+        Err(LlmError::Budget(BudgetError::Undecodable {
+            settle_error: Some(e),
+            ..
+        })) => match **e {
+            BudgetError::EstimateExceeded { cost, .. } | BudgetError::Flagged { cost, .. } => cost,
+            _ => estimate,
+        },
         Err(
             LlmError::Budget(
                 BudgetError::WouldExceed { .. }
