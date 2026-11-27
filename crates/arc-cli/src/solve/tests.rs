@@ -9,6 +9,7 @@ use arc_llm::replay::request_key;
 use arc_serve::MAX_SOURCE_TEXT;
 
 use super::*;
+use crate::args::MAX_SOLVE_COST_USD;
 
 /// The committed serve fixtures (08g): they hold S's reply to [`UNRELATED`].
 fn serve_fixtures() -> PathBuf {
@@ -47,7 +48,7 @@ impl Files {
     fn script(&self, text: &str, stop_reason: &str) {
         let question = std::fs::read_to_string(self.dir.path().join("question")).unwrap();
         let client = crate::build::client(Some(&self.replay()), &|_| None).unwrap();
-        let cap = MaxServeCost::from_usd(MAX_SOLVE_COST_USD).unwrap();
+        let cap = MaxServeCost::from_usd(REPLAY_CAP_USD).unwrap();
         let budget = ServeBudget::new(cap, &question, &client, &BuilderConfig::default()).unwrap();
         let request = budget.source_request();
         let body = serde_json::json!({
@@ -69,15 +70,39 @@ impl Files {
 
     /// `arc solve --replay DIR`: the result and stdout.
     fn solve(&self, replay: &Path) -> (Result<(), RunError>, String) {
+        let mut out = Vec::new();
+        let result = self.solve_to(replay, &mut out);
+        (result, String::from_utf8(out).unwrap())
+    }
+
+    /// [`Self::solve`] writing stdout to `out`.
+    fn solve_to(&self, replay: &Path, out: &mut dyn Write) -> Result<(), RunError> {
         let args = SolveArgs {
             question: self.dir.path().join("question"),
             out: self.out(),
             replay: Some(replay.to_path_buf()),
             max_cost: MaxServeCost::from_usd(MAX_SOLVE_COST_USD).unwrap(),
         };
-        let mut out = Vec::new();
-        let result = run_with(&args, &|_| None, &mut out);
-        (result, String::from_utf8(out).unwrap())
+        run_with(&args, &|_| None, out)
+    }
+}
+
+/// A stdout whose writes fail (not a closed pipe) after `ok` successful ones.
+pub(crate) struct FailingOut {
+    pub(crate) ok: usize,
+}
+
+impl Write for FailingOut {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.ok == 0 {
+            return Err(io::Error::other("stdout failed"));
+        }
+        self.ok -= 1;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -175,4 +200,39 @@ fn solve_refuses_a_blank_or_oversized_question_before_any_client() {
         assert!(e.message.ends_with("nothing was sent"), "{}", e.message);
         assert!(!files.out().exists());
     }
+}
+
+#[test]
+fn solve_replays_a_question_whose_live_estimate_is_over_the_cap() {
+    let question = "q".repeat(BuilderConfig::default().max_query_bytes);
+    let files = Files::new(&question);
+    // Live, the worst case of this question is over B8's $0.50: refused before any call.
+    let client = crate::build::client(Some(&files.replay()), &|_| None).unwrap();
+    let live = MaxServeCost::from_usd(MAX_SOLVE_COST_USD).unwrap();
+    assert!(ServeBudget::new(live, &question, &client, &BuilderConfig::default()).is_err());
+    drop(client);
+    // A replay is free: the cap's money does not apply.
+    files.script("The answer is 7.", "end_turn");
+    let (result, stdout) = files.solve(&files.replay());
+    result.unwrap();
+    assert_eq!(stdout, "answer 7\n");
+}
+
+#[test]
+fn solve_stdout_error_leaves_no_transcript() {
+    let files = Files::new(UNRELATED);
+    let e = files
+        .solve_to(&serve_fixtures(), &mut FailingOut { ok: 0 })
+        .unwrap_err();
+    assert_eq!(e.code, 1);
+    assert!(
+        e.message.contains("writing the answer failed"),
+        "{}",
+        e.message
+    );
+    assert!(!files.out().exists(), "nothing is left behind");
+    // A retry is not refused by `--out`.
+    let (result, stdout) = files.solve(&serve_fixtures());
+    result.unwrap();
+    assert_eq!(stdout, "answer Paris\n");
 }

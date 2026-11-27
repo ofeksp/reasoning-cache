@@ -7,7 +7,7 @@
 //! worst case under the cap (E6's check, with B8's own cap of at most $0.50) and sends it once
 //! through the client, so a paid call goes through the M2 guard; its reply checks are E5's
 //! (`end_turn`, visible text at most 64 KiB, not blank, the answer line rule). A replay is free
-//! and not capped (the largest cap is used). Nothing is written unless S's reply passed.
+//! and not capped by B8's $0.50 (E6's largest cap is used). Nothing is written unless S's reply passed.
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -15,13 +15,16 @@ use std::path::Path;
 use arc_build::BuilderConfig;
 use arc_serve::{MaxServeCost, ServeBudget};
 
-use crate::args::{MAX_SOLVE_COST_USD, SolveArgs};
+use crate::args::SolveArgs;
 use crate::build::{RunError, safe_chain, safe_path};
 use crate::input::read_bounded;
 use crate::serve::{escaped_cut, serve_error_message};
 
 /// Most escaped bytes of the `answer` line's `X` (G2's line cap).
 const MAX_ANSWER_LINE: usize = 1024;
+/// The cap of a replay: E6's largest (`--max-serve-cost`'s maximum). A replay costs nothing,
+/// so B8's $0.50 does not apply to it (spec: replay ignores the cap's money).
+const REPLAY_CAP_USD: f64 = 200.0;
 
 /// `arc solve`, printing the answer line on stdout.
 pub(crate) fn run(
@@ -68,7 +71,7 @@ pub(crate) fn run_with(
         .map_err(|e| format!("{e}; nothing was sent"))?;
     // A replay costs nothing: the cap guards money only.
     let cap = match &args.replay {
-        Some(_) => MaxServeCost::from_usd(MAX_SOLVE_COST_USD),
+        Some(_) => MaxServeCost::from_usd(REPLAY_CAP_USD),
         None => Ok(args.max_cost),
     }
     .map_err(|e| serve_error_message(&e))?;
@@ -78,9 +81,12 @@ pub(crate) fn run_with(
         .enable_all()
         .build()
         .map_err(|e| format!("tokio runtime: {}; nothing was sent", safe_chain(&e)))?;
-    let answer = runtime
-        .block_on(budget.send_source())
-        .map_err(|e| format!("the source model: {}", serve_error_message(&e)))?;
+    let answer = runtime.block_on(budget.send_source());
+    // The run ends before anything is written, so a recording that could not be saved is an
+    // error (as `arc build`), not a transcript that cannot be replayed.
+    let finished = runtime.block_on(crate::build::finish(client));
+    let answer = answer.map_err(|e| format!("the source model: {}", serve_error_message(&e)))?;
+    finished.map_err(|e| format!("{e}; nothing was written"))?;
     write_new(&args.out, answer.text.as_bytes())
         .map_err(|e| format!("--out {}: {}", safe_path(&args.out), safe_chain(&e)))?;
     let line = match &answer.answer {
@@ -88,10 +94,14 @@ pub(crate) fn run_with(
         None => "answer none\n".to_owned(),
     };
     match out.write_all(line.as_bytes()).and_then(|()| out.flush()) {
-        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(RunError::from(format!(
-            "writing the answer failed: {}",
-            safe_chain(&e)
-        ))),
+        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => {
+            // Exit 1 leaves nothing behind (B8), so a retry is not refused by `--out`.
+            let _ = std::fs::remove_file(&args.out);
+            Err(RunError::from(format!(
+                "writing the answer failed: {}; nothing was written",
+                safe_chain(&e)
+            )))
+        }
         _ => Ok(()),
     }
 }
@@ -113,4 +123,4 @@ pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

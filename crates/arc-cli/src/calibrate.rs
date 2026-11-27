@@ -165,7 +165,10 @@ pub(crate) fn run_with(
         calibration.min_score,
         safe_path(&args.out)
     );
-    write_out(out, &done)
+    // Exit 1 leaves no file behind (B6), so a retry is not refused by `--out`.
+    write_out(out, &done).inspect_err(|_| {
+        let _ = std::fs::remove_file(&args.out);
+    })
 }
 
 /// Each question's `LABEL SCORE QUESTION` line, in file order (the score as `arc serve`'s

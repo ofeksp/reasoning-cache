@@ -101,6 +101,22 @@ impl Files {
 
     /// `arc calibrate` on `store` with a [`ScoreEmbedder`] whose identity is `id`.
     fn run(&self, store: &Store, id: &EmbedderIdentity) -> Run {
+        let mut out = Vec::new();
+        let (result, calls) = self.run_to(store, id, &mut out);
+        Run {
+            result,
+            out: String::from_utf8(out).unwrap(),
+            calls,
+        }
+    }
+
+    /// [`Self::run`] writing stdout to `out`: the result and the embed call count.
+    fn run_to(
+        &self,
+        store: &Store,
+        id: &EmbedderIdentity,
+        out: &mut dyn Write,
+    ) -> (Result<(), RunError>, usize) {
         let calls = Arc::new(AtomicUsize::new(0));
         let embedder = ScoreEmbedder {
             calls: Arc::clone(&calls),
@@ -120,13 +136,8 @@ impl Files {
             key: &key,
             embedder: &setup,
         };
-        let mut out = Vec::new();
-        let result = run_with(&self.args(&store.dir), &|_| None, &hooks, &mut out);
-        Run {
-            result,
-            out: String::from_utf8(out).unwrap(),
-            calls: calls.load(Ordering::SeqCst),
-        }
+        let result = run_with(&self.args(&store.dir), &|_| None, &hooks, out);
+        (result, calls.load(Ordering::SeqCst))
     }
 }
 
@@ -413,4 +424,23 @@ fn calibrate_refuses_a_bad_dev_file_before_the_store() {
     let e = files.run(&store(1), &identity()).result.unwrap_err();
     assert!(e.message.starts_with("--dev "), "{}", e.message);
     assert!(!files.out().exists());
+}
+
+#[test]
+fn calibrate_stdout_error_leaves_no_file() {
+    let store = store(1);
+    let files = Files::new(&dev(&[("pass", "q:0.9 a"), ("miss", "q:0.1 b")]));
+    // The score lines are written; the final lines fail after the file was created.
+    let mut out = crate::solve::tests::FailingOut { ok: 1 };
+    let (result, _) = files.run_to(&store, &identity(), &mut out);
+    let e = result.unwrap_err();
+    assert_eq!(e.code, 1);
+    assert!(
+        e.message.contains("writing the scores failed"),
+        "{}",
+        e.message
+    );
+    assert!(!files.out().exists(), "nothing is left behind");
+    files.run(&store, &identity()).result.unwrap();
+    assert!(files.out().exists());
 }
