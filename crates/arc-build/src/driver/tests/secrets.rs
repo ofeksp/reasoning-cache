@@ -140,7 +140,39 @@ async fn stage2_wrong_text_is_not_a_witness() {
         record.tested,
         vec![vec![json!(24), json!(0.5), json!("Maya")]]
     );
+    // The serve-relevant shape `arc-serve`'s half (`witness_entry` there) rebuilds field for
+    // field (09c r2 G4): the template, the text value at slot 3 after the two numbers, and the
+    // answer contract and output.
+    assert_eq!(record.template, WITNESS_TEMPLATE);
+    let non_negative = |kind| Contract {
+        kind,
+        shape: Shape::Scalar,
+        min: Some(0.into()),
+        max: None,
+    };
+    let text = Contract {
+        kind: Kind::Text,
+        shape: Shape::Scalar,
+        min: None,
+        max: None,
+    };
+    assert_eq!(
+        record.contracts.parameters,
+        vec![
+            non_negative(Kind::Integer),
+            non_negative(Kind::Number),
+            text
+        ]
+    );
+    assert_eq!(record.contracts.answer, non_negative(Kind::Number));
+    assert!(record.contracts.conditions.is_empty() && !record.contracts.other_conditions);
+    assert_eq!(record.answer_output.as_deref(), Some("total apples picked"));
 }
+
+/// The template of [`analysis_with_picker`], as `arc-serve`'s half of
+/// [`stage2_operator_cannot_witness_a_different_question`] states it.
+const WITNESS_TEMPLATE: &str = "QUERY-SENTINEL {{3}} picks {{1}} apples in the morning and {{2}} \
+                                times as many in the afternoon. How many apples does she pick?";
 
 /// A2 (second bullet): a function source holding a marker fails that attempt; with one attempt
 /// the build fails before the save (no manifest, components swept, no root validation), with
