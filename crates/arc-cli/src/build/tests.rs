@@ -454,11 +454,17 @@ fn the_success_printer_escapes_and_cuts() {
         &[format!("f{evil}")],
         2,
         MicroUsd(18_200),
+        0,
         &mut out,
     )
     .unwrap();
     let out = String::from_utf8(out).unwrap();
     let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines.len(),
+        7,
+        "no drop line when nothing was dropped: {out}"
+    );
     assert_eq!(lines[0], "cache built (paper §2.2.1)");
     assert_eq!(lines[1], format!("store: /s/{escaped}"));
     assert_eq!(lines[2], format!("entry key: k{escaped}"));
@@ -474,6 +480,21 @@ fn the_success_printer_escapes_and_cuts() {
     assert!(
         !out.chars()
             .any(|c| (c.is_control() && c != '\n') || c == '\u{2028}')
+    );
+}
+
+/// D68 b (09a R3): Stage 2 tuples dropped because they may hold a secret are counted on the
+/// last line, a number and no text; nothing is printed when none were.
+#[test]
+fn the_success_printer_counts_dropped_tuples() {
+    let mut out = Vec::new();
+    let path = PathBuf::from("/s");
+    write_outcome_lines(&path, &[], &[], 1, MicroUsd(0), 2, &mut out).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(
+        out.lines().last(),
+        Some("stage 2 tuples dropped (they may hold a secret): 2"),
+        "{out}"
     );
 }
 

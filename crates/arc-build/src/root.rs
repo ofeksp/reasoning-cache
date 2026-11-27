@@ -340,6 +340,20 @@ impl ValidatedRoot {
     pub fn query(&self) -> &str {
         &self.query
     }
+
+    /// Drops the Stage 2 tested tuples (every one after the Stage 1 seed tuple) that `secret`
+    /// flags, keeping the order of the rest (D68 b); returns how many were dropped.
+    pub(crate) fn drop_tested(&mut self, mut secret: impl FnMut(&[Value]) -> bool) -> usize {
+        let tested = &mut self.record.tested;
+        let before = tested.len();
+        let mut index = 0_usize;
+        tested.retain(|tuple| {
+            let keep = index == 0 || !secret(tuple);
+            index += 1;
+            keep
+        });
+        before - tested.len()
+    }
 }
 
 /// The texts one root validation is checked against (D44 a), by name so they cannot be
