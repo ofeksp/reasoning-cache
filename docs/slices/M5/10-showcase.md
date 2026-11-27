@@ -12,7 +12,8 @@ escapes model-written text; no Rust, so no rust reviewer). 10b2: tests, rust, co
 **Size:** 10a about 300 production lines (a store read path of about 80 lines, a narration
 call-site listing of about 50, the `show` module about 150, a small `args.rs` addition), so a first build fits the ~300k context budget;
 10b1 about 250 lines of shell and Python (no Rust build in its test), 10b2 about 350 production
-lines (B1 ~120, B5 ~90, B6 ~140), each one implementer context; 10c about 150 plus fixtures.
+lines (B1 ~110, B5 ~90, B6 ~140, B8 ~60, B9 ~20; B7 ~40 if chosen), split into two
+implementer assignments when its own spec is detailed after 08g; 10c about 150 plus fixtures.
 
 **One-way door:** 10a no (a read-only view; no format change). 10b no (the run record is a
 local file read only by its own generator; the calibration file is D67 c's, unchanged). 10c no (fixtures only),
@@ -36,7 +37,7 @@ IS1–IS4 (10b's trace). The paper describes no inspection tool or demo; all of 
 |---|---|---|---|---|
 | 10a | `arc show --store DIR` | ~300 | `crates/arc-cli/src/{show,args,lib}.rs`, `crates/arc-cli/tests/*show*`, a call-site listing in `crates/arc-build/src/narration.rs`, a read path in `crates/arc-build/src/store.rs` (manager's OK needed, see A2), D69 (a) in `docs/ARCHITECTURE.md` | now |
 | 10b1 | seed and variants, `scripts/showcase`, run record, report generator | ~250 (shell + Python) | `demo/showcase/*`, `scripts/showcase`, `scripts/lib/showcase_report.py`, `scripts/tests/showcase.test.sh` | now (no Rust file; independent of 08g) |
-| 10b2 | `arc serve --trace LEVEL`, `arc build --print-tests`, `arc calibrate` | ~350 | `crates/arc-cli/src/{serve,build,args,lib,calibrate,trace}.rs`, `crates/arc-cli/tests/*`, serve spans in `crates/arc-serve/src/flow.rs`, test cases on `BuildOutcome` in `crates/arc-build`, D69 (b) | after 08g #227 |
+| 10b2 | `arc serve --trace LEVEL`, `arc build --print-tests` and `--judge-committee`, `arc calibrate`, `arc solve`, B7 if Q1 = (a) | ~420 (split into two assignments) | `crates/arc-cli/src/{serve,build,args,lib,calibrate,trace}.rs`, `crates/arc-cli/tests/*`, serve spans in `crates/arc-serve/src/flow.rs` (with `tracing` added to `crates/arc-serve/Cargo.toml` from `[workspace.dependencies]`, D66's features), test cases on `BuildOutcome` in `crates/arc-build`, D69 (b) | after 08g #227 |
 | 10c | the recorded live run; `e2e_mvp` on its fixtures; the worst-case test | ~150 + fixtures | `crates/arc-cli/tests/e2e_mvp.rs`, `crates/arc-cli/tests/fixtures/mvp/*`, D69 (c) | after 10b1, 10b2, Q1 and the user's go |
 
 ## 10a: `arc show`
@@ -160,26 +161,30 @@ their script tests) and **10b2** (after 08g #227 merges: `arc serve --trace`, `a
 interfaces below; where one is 08g's or 10b2's it is cited, with what to re-check.
 
 ### The seed and the variants (B2)
-Files under `demo/showcase/`: `query.txt`, `transcript.txt`, `golden.txt`, `variants.tsv`,
+Files under `demo/showcase/`: `query.txt`, `golden.txt`, `caps.env`, `variants.tsv`,
 `dev.tsv`, one `variants/NN-<name>.txt` per variant (the exact question bytes `arc serve`
 reads, no trailing newline, so the "same" variant is byte-equal to `query.txt`).
 
 **Seed** (`query.txt`):
 
-> A lemonade stand is open for 6 days. Each day it sells 45 cups of lemonade at 1.5 dollars per
-> cup and 20 cookies at 2 dollars per cookie, and it spends 30 dollars on supplies. How much
+> A lemonade stand is open for 5 days. Each day it sells 45 cups of lemonade at 1.5 dollars per
+> cup and 20 cookies at 2.5 dollars per cookie, and it spends 30 dollars on supplies. How much
 > profit, in dollars, does the stand make over the whole period?
 
-**Golden** (`golden.txt`): `465`. **Transcript** (`transcript.txt`, S's visible solution in
-D20's form, written by the lead and committed; see Alternatives):
+**Golden** (`golden.txt`): `437.5`. **Transcript:** S solves the seed (PLAN's MVP target: "S
+solves it, B builds the cache"; D20: S's visible written solution) with `arc solve` (B8) as the
+run's first step; its reply is the build's `--transcript`, and the build declares
+`--source-model` (08g G3) as S's configured model. The run stops before the paid build when
+S's answer line is missing or differs from `golden.txt` (compared as decimals). A solution of
+the expected shape, for the script's tests only (`scripts/tests/showcase/transcript.txt`):
 
 ```
 Lemonade sales per day: 45 cups × 1.5 dollars = 67.5 dollars.
-Cookie sales per day: 20 cookies × 2 dollars = 40 dollars.
-Revenue per day: 67.5 + 40 = 107.5 dollars.
-Profit per day: 107.5 − 30 = 77.5 dollars.
-Profit over 6 days: 77.5 × 6 = 465 dollars.
-The answer is 465.
+Cookie sales per day: 20 cookies × 2.5 dollars = 50 dollars.
+Revenue per day: 67.5 + 50 = 117.5 dollars.
+Profit per day: 117.5 − 30 = 87.5 dollars.
+Profit over 5 days: 87.5 × 5 = 437.5 dollars.
+The answer is 437.5.
 ```
 
 Why this seed:
@@ -191,12 +196,17 @@ Why this seed:
   seed needs another paid run (the user's go again).
 - **D68 d numerals.** Every number is in shortest form (`1.5`, not `1.50`; no thousands
   separator), so the template rendered with the seed values gives the query back byte for
-  byte. Six distinct numbers (6, 45, 1.5, 20, 2, 30), none repeated, so no number has to be
+  byte. Six distinct numbers (5, 45, 1.5, 20, 2.5, 30), none repeated, so no number has to be
   both a slot and literal text.
 - **Scalar values only, no text slot.** No name, no list, no percent sign and no currency
   symbol glued to a number: every expected parameter is a numeric scalar (`integer` or
   `money`), so the fast accept is reachable (D67 c: every slot scalar, no unwitnessed text)
   and no glued-slot rule (D68 c) applies.
+- **Non-whole prices and answer.** Both prices (`1.5`, `2.5`) and the answer (`437.5`) are
+  not whole, so Phase 3 has no seed evidence for typing a price or the answer `integer`;
+  otherwise variant 04's `1.25` and `181.5` would fall back as `value-type` or `answer-kind`
+  (spec review minor 8). Counts (days, cups, cookies) are whole in every variant, so an
+  `integer` count is consistent with all of them.
 - **No cross-parameter restriction.** Only products, sums and one difference, all valid for
   any non-negative inputs; nothing like "given away ≤ baked" or "divides evenly", which
   Phase 3's closed condition list cannot express and would set `other_conditions`, sending
@@ -206,32 +216,45 @@ Why this seed:
 - **No number words** (`twice`, `half`, `dozen`), so D4's accounting sees exactly the six
   numerals.
 
-**Variants** (`variants.tsv`, columns `id`, `file`, `kind`, `expected`, `answer`, `why`; the
+**Variants** (`variants.tsv`, columns `id`, `file`, `kind`, `expected`, `path`, `answer`, `why`; the
 `expected` codes are what `scripts/showcase` compares with `arc serve`'s first line, G2):
 
-| id | kind | question (changes from the seed) | expected | answer | why |
-|---|---|---|---|---|---|
-| 01 | same | the seed, byte for byte | `hit` fast accept | 465 | IS1 best is the seed's own query key; T recovers the seed values, a witnessed tuple; the rendering equals the question, so no equivalence call (D67 c fast accept) |
-| 02 | new numbers | "…open for 4 days … sells 60 cups … at 2.5 dollars per cup and 15 cookies at 3 dollars per cookie, and it spends 25 dollars on supplies…" (same wording) | `hit` fast accept | 680 | extrapolated tuple, every slot scalar, rendering equals the question: fast accept without a call; coverage `extrapolated`. Becomes `fallback reason=unchecked-condition` if Phase 3 set `other_conditions` (then 10c records and explains it) |
-| 03 | reworded | "Over 6 days, a lemonade stand sells 45 cups of lemonade per day for 1.5 dollars each and 20 cookies per day for 2 dollars each. Supplies cost it 30 dollars a day. What is its total profit in dollars?" | `hit` via equivalence | 465 | same values (witnessed), rendering differs from the question, so T's equivalence call (E4) decides; expected `same` |
-| 04 | both | "For 3 days, a lemonade stand sells 50 cups per day at 1.25 dollars a cup and 12 cookies per day at 1.5 dollars a cookie. It pays 20 dollars a day for supplies. What total profit in dollars does it make?" | `hit` via equivalence | 181.5 | new values (extrapolated) and new wording; the equivalence call decides; the answer is not whole, so a `money` answer contract is exercised |
-| 05 | near miss, extra quantity | the seed with "…spends 30 dollars on supplies and 10 dollars on a permit." | `fallback reason=unexplained-number` | 405 (S) | IS1 still selects the entry; T fills the six slots, and the question's `10` is explained by no slot or literal (D4), so the cache refuses before any equivalence call. If T folds 30 + 10 into one value, the reason is `value-not-in-question` instead (also S, also before the equivalence call) |
-| 06 | near miss, changed unknown | the seed with the last sentence "How much revenue, in dollars, does the stand make over the whole period, before paying for supplies?" | `fallback reason=not-equivalent` | 645 (S) | numbers and values identical, so D3/D4 pass and the rendering differs; the equivalence call must see that revenue is not profit. A `hit` with 465 here is a false hit the report shows as such |
-| 07 | unrelated | "A train travels 180 kilometres in 2 hours. What is its average speed in kilometres per hour?" | `fallback reason=below-threshold` | 90 (S) | IS1 best below the calibrated `min_score`: no T call at all |
+| id | kind | question (changes from the seed) | expected | path | answer | why |
+|---|---|---|---|---|---|---|
+| 01 | same | the seed, byte for byte | `hit` | `fast` | 437.5 | IS1 best is the seed's own query key; T recovers the seed values, a witnessed tuple; the rendering equals the question, so no equivalence call (D67 c fast accept) |
+| 02 | new numbers | "…open for 4 days … sells 60 cups … at 2.5 dollars per cup and 15 cookies at 3 dollars per cookie, and it spends 25 dollars on supplies…" (same wording) | `hit` | `fast` | 680 | extrapolated tuple, every slot scalar, rendering equals the question: fast accept without a call; coverage `extrapolated`. Becomes `fallback reason=unchecked-condition` if Phase 3 set `other_conditions` (then 10c records and explains it) |
+| 03 | reworded | "Over 5 days, a lemonade stand sells 45 cups of lemonade per day for 1.5 dollars each and 20 cookies per day for 2.5 dollars each. Supplies cost it 30 dollars a day. What is its total profit in dollars?" | `hit` | `equivalence` | 437.5 | same values (witnessed), rendering differs from the question, so T's equivalence call (E4) decides; expected `same` |
+| 04 | both | "For 3 days, a lemonade stand sells 50 cups per day at 1.25 dollars a cup and 12 cookies per day at 1.5 dollars a cookie. It pays 20 dollars a day for supplies. What total profit in dollars does it make?" | `hit` | `equivalence` | 181.5 | new values (extrapolated) and new wording; the equivalence call decides; the answer is not whole, so a `money` answer contract is exercised |
+| 05 | near miss, extra quantity | the seed with "…spends 30 dollars on supplies and 10 dollars on a permit." (inside the "Each day" sentence, so per day) | `fallback reason=unexplained-number` | `-` | 387.5 (S) | IS1 still selects the entry; T fills the six slots, and the question's `10` is explained by no slot or literal (D4), so the cache refuses before any equivalence call. If T folds 30 + 10 into one value, the reason is `value-not-in-question` instead (also S, also before the equivalence call) |
+| 06 | near miss, changed unknown | the seed with the last sentence "How much revenue, in dollars, does the stand make over the whole period, before paying for supplies?" | `fallback reason=not-equivalent` | `equivalence` | 587.5 (S) | numbers and values identical, so D3/D4 pass and the rendering differs; the equivalence call must see that revenue is not profit. A `hit` with 437.5 here is a false hit the report shows as such |
+| 07 | unrelated | "A train travels 180 kilometres in 2 hours. What is its average speed in kilometres per hour?" | `fallback reason=below-threshold` | `-` | 90 (S) | IS1 best below the calibrated `min_score`: no T call at all |
 
 Two near misses instead of one (7 serves, not 6): PLAN's MVP pass asks for 1–2, and these two
 show the two different gates (D4's deterministic accounting, and T's equivalence judgement).
 No variant expects a refusal (exit 1); one is a failed run, reported as such. Variant answers
 are checked by hand: 02: (60 × 2.5 + 15 × 3 − 25) × 4 = 680; 04: (50 × 1.25 + 12 × 1.5 − 20) × 3
-= 181.5; 05: (67.5 + 40 − 30 − 10) × 6 = 405; 06: (67.5 + 40) × 6 = 645.
+= 181.5; 05: (67.5 + 50 − 30 − 10) × 5 = 387.5; 06: (67.5 + 50) × 5 = 587.5.
 
 **Calibration dev set** (`dev.tsv`, columns `label`, `question`; label `pass` = must clear IS1,
-`miss` = must not): the seven variants (01–06 `pass`, the near misses included because IS1
-should select the entry and the later gates refuse them; 07 `miss`) plus two `pass`
-paraphrases with new numbers and two `miss` questions ("A rectangle is 12 metres long and 7
-metres wide. What is its area in square metres?", "Tom reads 25 pages a day. How many days
-does he need to finish a 300-page book?"): 11 questions, PLAN's "~10" (M5 spec decisions,
-IS1 threshold).
+`miss` = must not). It shares no question with the variants, so the variants' IS1 outcomes
+are evidence the threshold was not fitted to (Codex spec review M6); PLAN's "~10" (M5 spec
+decisions, IS1 threshold):
+
+| label | question |
+|---|---|
+| pass | A lemonade stand runs for 7 days and sells 30 cups a day at 2 dollars a cup and 10 cookies a day at 1.5 dollars a cookie, paying 15 dollars a day for supplies. What is the total profit in dollars? |
+| pass | How many dollars of profit does a lemonade stand make in 2 days if it sells 80 cups daily at 1.25 dollars per cup and 25 cookies daily at 2 dollars per cookie, with daily supplies of 40 dollars? |
+| pass | A lemonade stand is open for 10 days. Each day it sells 35 cups of lemonade at 1.75 dollars per cup and 16 cookies at 2.25 dollars per cookie, and it spends 22 dollars on supplies. How much profit, in dollars, does the stand make over the whole period? |
+| pass | Each day for 8 days, a stand sells 40 cups of lemonade for 1.5 dollars apiece and 18 cookies for 2 dollars apiece, and buys 28 dollars of supplies. Find its total profit in dollars. |
+| pass | A lemonade stand is open for 5 days. Each day it sells 45 cups of lemonade at 1.5 dollars per cup and 20 cookies at 2.5 dollars per cookie, and it spends 30 dollars on supplies. How many cups of lemonade does it sell over the whole period? |
+| pass | A lemonade stand is open for 6 days. Each day it sells 50 cups of lemonade at 2 dollars per cup and 10 cookies at 3 dollars per cookie, and it spends 20 dollars on supplies and 5 dollars on ice. How much profit, in dollars, does the stand make over the whole period? |
+| miss | A rectangle is 12 metres long and 7 metres wide. What is its area in square metres? |
+| miss | Tom reads 25 pages a day. How many days does he need to finish a 300-page book? |
+| miss | A car uses 6 litres of fuel per 100 kilometres. How many litres does it use for 350 kilometres? |
+| miss | A garden has 4 rows with 9 tulips in each row. How many tulips are in the garden? |
+
+The two near-miss-like `pass` rows (a changed unknown, an extra quantity) are labelled `pass`
+because IS1 should select the entry for them; the later gates are what refuse such questions.
 
 ### 10b1 acceptance criteria (now)
 - [ ] **B2** `demo/showcase/` holds the files above, byte-exact; `variants.tsv` and `dev.tsv`
@@ -239,37 +262,84 @@ IS1 threshold).
   builder's `max_query_bytes`), has no trailing newline and no CR. A script test checks the
   seed against D68 d's rules that can be checked without a build: every numeral of
   `query.txt` (`[0-9]+(\.[0-9]+)?`) is in shortest form (no leading zero except `0.x`, no
-  trailing fractional zero, no separator), no numeral repeats, and variant 01 is byte-equal
-  to `query.txt`.
+  trailing fractional zero, no separator), no numeral repeats, variant 01 is byte-equal
+  to `query.txt`, `variants.tsv` has exactly `SERVE_COUNT` rows with unique ids, and no
+  `dev.tsv` question equals a variant.
 - [ ] **B3** `scripts/showcase [--replay DIR | --live] [--out RUN_DIR] [--arc PATH]`
-  runs, in order: `arc build` (query, transcript, golden from `demo/showcase/`, a new store
-  under `RUN_DIR/store`, `--trace info`), `arc show --store RUN_DIR/store`, the calibration
-  step (below), then `arc serve` once per row of `variants.tsv` (`--question`, `--store`,
-  `--calibration`, and `--trace info` once 10b2 adds it), and finally the report (B4).
+  runs, in order: `arc solve` (B8; the seed, writing `RUN_DIR/transcript.txt`), `arc build`
+  (the query and golden from the run's input snapshot, that transcript, `--source-model`, a
+  new store under `RUN_DIR/store`, `--trace info`), `arc show --store RUN_DIR/store`, the
+  calibration step (below), then `arc serve` once per row of `variants.tsv` (`--question`,
+  `--store`, `--calibration`, and `--trace info` once 10b2 adds it), and finally the report
+  (B4). Arguments are per subcommand: `--replay`/`--embedder` go to `solve`, `build`,
+  `calibrate` and `serve` only; `arc show` takes `--store` alone in both modes (D69 a).
+  Until 10b2 lands, 10b1's replay runs use a test transcript in place of `arc solve` (the
+  script's `--transcript FILE` option, replay only).
+  - **Input snapshot.** At the start the script copies `demo/showcase/` into
+    `RUN_DIR/inputs/` and every step and the report read the snapshot, so a later edit of a
+    variant never changes what a recorded run appears to have asked (Codex M10).
   - **Replay is the default.** `--replay DIR` defaults to `crates/arc-cli/tests/fixtures/mvp`
-    (10c); a missing directory is an error naming it, exit 2. Every `arc` call gets
-    `--replay DIR` and, for the embedder, `recorded` (the default with `--replay`, D63). The
+    (10c); a missing directory is an error naming it, exit 2. Each step replays from its
+    own namespace of it (`DIR/solve`, `DIR/build`, `DIR/serve-NN`; embeddings
+    `DIR/<step>/embeddings`), as live mode recorded them (below), with the `recorded`
+    embedder (the default with `--replay`, D63). The
     calibration step in replay mode copies `DIR/calibration.json` (10c commits it).
-  - **Live only through the 10c command.** `--live` is refused (exit 2, nothing run) unless
+  - **Live only through the 10c command.** Until 10b2 lands, `--live` is always refused
+    (the script checks `arc calibrate --help` exits 0; without a calibration step a live run
+    could not serve). Live mode uses the user's own store key and writes the user's serve log
+    (raw part off: no `--log-raw-question`), as any `arc serve` does. `--live` is refused (exit 2, nothing run) unless
     `ARC_SHOWCASE_LIVE=1`, `ARC_LIVE=1` and `ANTHROPIC_API_KEY` are set, and `--out` names a
     directory that does not exist yet. The script never reads `.env` and never prints the
     environment. In live mode it sets the caps itself, per step: the build gets
     `ARC_BUDGET_USD=$ARC_SHOWCASE_BUILD_CAP` (default `8`), each serve
     `ARC_BUDGET_USD=0.5` and `--max-serve-cost 0.5` (08g G1), so the run's worst case is the
     C3 figure whatever `ARC_BUDGET_USD` the caller exported; a cap given above the C3 figure's
-    build cap is refused. Live recording (`ARC_RECORD=1`, `ARC_FIXTURES_DIR`,
-    `--record-embeddings`) targets `RUN_DIR/fixtures`, which 10c copies into the committed
-    fixture directory. **Pending Q1** (below): whether the serves can record.
+    build cap is refused. Before anything runs, live mode also refuses (exit 2) when
+    `ANTHROPIC_BASE_URL`, any `ARC_MODEL_*`, `ARC_EFFORT_*` or `ARC_MAX_TOKENS_*`, or
+    `ARC_RECORD`/`ARC_FIXTURES_DIR` is set in the caller's environment: the key must only go to
+    the production endpoint, and the C3 figure assumes the default roles (Codex B1; the Q6
+    procedure masks the same). It refuses unless `variants.tsv` has exactly `SERVE_COUNT`
+    (`caps.env`, 7) rows with unique ids, so the serves' aggregate cap is the approved one
+    (Codex B3). Each step records into its own fresh namespace, `RUN_DIR/fixtures/<step>/`
+    (`ARC_RECORD=1`, `ARC_FIXTURES_DIR` there, and `--record-embeddings
+    RUN_DIR/fixtures/<step>/embeddings`), never a directory another step wrote: the seed
+    serve's round-0 T request equals the build's Stage 2 request (D67 d), and a shared
+    directory would let one overwrite the other (Codex B9); calibration embeds afresh with
+    Gemma and never reads the build's vectors (Codex B10). **Stop rule:** in live mode the
+    first paid step (`solve`, `build`, a serve) that exits non-zero ends the run, so a guard
+    stop (flagged settlement, budget refusal) in one process is never followed by another
+    paid process (Codex B2); `--serves-only` resumes after the user has looked. The serves record only under B7 (Q1 option a); without B7 the script
+    sets no recording variable on a serve (E1 would refuse every live serve that had one).
   - **Home.** Replay mode runs every `arc` call with `HOME=RUN_DIR/home` (and
     `XDG_STATE_HOME`, `XDG_DATA_HOME` under it), so the store key and serve log are private
-    to the run and the user's state is untouched. Live mode keeps the caller's `HOME`: the
+    to the run and the user's state is untouched; `RUSTUP_HOME` and `CARGO_HOME` are first
+    resolved from the original environment (default `$HOME/.rustup`, `$HOME/.cargo`) and
+    exported, so the replay build still finds the pinned toolchain and the locked crates.
+    Live mode keeps the caller's `HOME`: the
     budget ledger (D18) and its monthly cap live there and must count the run.
+  - **Modes and preflight (live).** `RUN_DIR` and every directory under it are created
+    `0700` (`umask 077` for the whole script), `calibration.json` `0600`, so 08g's live
+    calibration trust checks (G1: owner, no group/world write on the file or its parent, no
+    symlink) pass. Before the paid build, a free preflight checks everything a later step
+    needs and refuses (exit 1, nothing sent) on the first failure: the `arc` binary runs
+    (`arc --help`), the Gemma weights load (`arc calibrate` dry form is 10b2's; until then the
+    weight files exist), the container runtime and image are present, every input file is
+    readable, `RUN_DIR`'s parent is the user's and not group or world writable.
+    **`--serves-only RUN_DIR`** (live or replay) re-runs calibration and the serves on an
+    existing run's store, appending steps to its record, so a serve-side failure after a
+    paid build never needs a second paid build; it refuses a `RUN_DIR` with no saved store.
   - **Steps don't stop the run** except: a build that exits non-zero ends the run after
     writing its record (nothing to show or serve), and a refused calibration (no separating
     threshold, 10b2) ends it before any serve, so no paid serve runs on a bad threshold.
   - **Summary.** After the serves it prints one line per variant: `variant 01 same: expected
-    hit, got hit (fast accept) answer 465`, and `mismatch` where the first stdout line or the
-    answer differs from `variants.tsv`. Exit 0 when every step ran (mismatches included:
+    hit, got hit, answer 437.5`, and `mismatch` where the outcome (08g G2's first line: `hit`,
+    or `fallback` with its reason code) or the answer differs from `variants.tsv`. The answer
+    is read from G2's `answer` line in both forms (a hit's output name and value, a
+    fallback's `answer <X>` or `answer none`) and compared as a decimal number when both
+    sides parse as one (`680` equals `680.0`), else byte for byte. The path (fast accept or
+    equivalence call) is not on G2's stdout; once 10b2 lands, the summary adds it from the
+    trace (an `equivalence` span present or absent, B1), and `variants.tsv`'s `path` column
+    (`fast`, `equivalence`, `-`) is compared then; 10b1 compares outcome and answer only. Exit 0 when every step ran (mismatches included:
     they are findings, not script failures), 1 when a step could not run or the build failed,
     2 usage.
 - [ ] **B3r** **Run record (D69 b's format).** `RUN_DIR/run.json` and one directory per step,
@@ -278,7 +348,8 @@ IS1 threshold).
   repository paths and fixed flags, never secrets), `stdout`, `stderr`, `status` (the exit
   code, or `signal N`) and `ms`. `run.json`: `{"format": "arc-showcase-run", "version": 1,
   "mode": "replay"|"live", "head": "<git sha>", "dirty": bool, "replay": "<dir>"|null,
-  "steps": ["01-build", ...]}`. Streams are stored as `arc` wrote them (already escaped by
+  "steps": ["01-solve", ...]}`, at most 64 KiB and 16 steps (the report refuses more).
+  Streams are stored as `arc` wrote them (already escaped by
   `arc`: G2, D69 a, D66); the record adds nothing model-written of its own.
 - [ ] **B4** `scripts/showcase report RUN_DIR [OUT.html]` (also the last step of a run;
   default `RUN_DIR/report.html`) writes one self-contained HTML file: no script, no external
@@ -291,23 +362,40 @@ IS1 threshold).
   a mismatch banner when the summary flagged one. Every byte taken from the run record (and
   from `demo/showcase/`) is decoded as UTF-8 with invalid sequences replaced by U+FFFD and
   HTML-escaped (`&`, `<`, `>`, `"`, `'`), on top of `arc`'s own escaping; nothing from the
-  record is ever placed in an attribute, a tag name, CSS or a URL. Each stream is cut at 4 MiB
-  with a visible "cut: N more bytes" line, so the page is bounded by about 4 MiB × the number
-  of streams (40 for 7 variants) plus fixed markup.
+  record is ever placed in an attribute, a tag name, CSS or a URL. Before escaping, the
+  absolute `RUN_DIR` prefix becomes `<run>`, the repository root `<repo>` and `$HOME` `~`, so
+  the published page carries no local paths (the run record keeps them; it is not
+  published). Each stream is cut so that its HTML-escaped form is at most 1 MiB, with a
+  visible "cut: N more bytes" line, so the page is at most 20 streams (stdout and stderr of
+  10 steps) × 1 MiB plus `demo/showcase/` (a few KiB, escaped) plus fixed markup.
+- [ ] **B4r** The report reads only `RUN_DIR/run.json`, `RUN_DIR/inputs/` and the step
+  directories `run.json` lists whose names match `^[0-9]{2}-(solve|build|show|calibrate|serve-[0-9]{2})$`,
+  each file opened without following a symlink and required to be a
+  regular file; `RUN_DIR` must be owned by the user and not group or world writable. Anything
+  else is refused (exit 1) before any output is written, so a redirected stream can never copy
+  another file into the page (Codex B6).
 - [ ] **B4i** The report generator is a Python 3 standard-library script
   (`scripts/lib/showcase_report.py`, run as `python3 -I`), with no third-party package and no
   network; `scripts/showcase` checks `python3` exists before the first step (exit 2 if not).
 - [ ] **B3t** `scripts/tests/showcase.test.sh` (runs in `gate test`, no Rust build: it puts a
-  stub `arc` on `--arc PATH` that records its argv and environment and prints canned output):
+  stub `arc` on `--arc PATH` that records its argv and prints canned output; it records only
+  a fixed list of environment values (`ARC_BUDGET_USD`, `ARC_RECORD`, `ARC_FIXTURES_DIR`,
+  `HOME`, `RUSTUP_HOME`, `CARGO_HOME`) and only whether `ANTHROPIC_API_KEY` is set, never its
+  value; the test runs under `env -i` with synthetic values, and a sentinel in an unrelated
+  variable is checked absent from every test artifact (Codex B5)):
   step order and arguments; replay default and the missing-directory error; `--live` refused
   without each of the three variables and with an existing `--out` (nothing run, the stub
   never called); live mode passes the per-step caps and recording variables and keeps `HOME`,
-  replay mode sets the private `HOME`; a failed build stops the run after its record; the
+  replay mode sets the private `HOME` and keeps the toolchain homes; each refused live
+  environment variable and an eighth variant refuse before the stub runs; a failing paid step
+  stops a live run; `arc show` gets no `--replay`; a failed build stops the run after its record; the
   summary's `mismatch` lines; the run record's files; and the report: a stub output holding
   `<script>`, `"><img src=x onerror=…>`, `&amp;`, a NUL, invalid UTF-8 and a 5 MiB stream comes
   out escaped, cut and with no `<script`, `<img` or `src=` outside the fixed markup (checked
   by parsing the page with `html.parser` and listing every tag and attribute: only the
-  generator's own fixed set appears).
+  generator's own fixed set appears); an all-`&` stream stays within B4's escaped bound; a
+  symlinked stream and an unlisted step directory are refused; editing `demo/showcase/` after
+  a run does not change its report.
 
 ### 10b2 acceptance criteria (after 08g #227 merges)
 Built on 08g's `arc serve` (08 spec, "08g spec" block, G1 and G2): flags, the order, and the
@@ -315,16 +403,17 @@ stdout lines `outcome …`, `entry`, `scores`, `values`, `answer`, `coverage`, `
 `narration`, `cost`, `text`. **Re-check when 08g merges:** the flag names (`--question`,
 `--store`, `--calibration`, `--replay`, `--embedder`, `--max-serve-cost`), the first-line
 format and `answer` line that B3's summary parses, the `cost` line, and that `serve.rs` still
-prints no trace (08g A16); update B3 and its test if any changed.
+prints no trace (08g's `finish`: "the serve's trace is never printed"); update B3 and its test if any changed.
 - [ ] **B1** `arc serve --trace LEVEL` (and `ARC_TRACE`, the flag wins; D66's subscriber and
   level parsing, shared with `arc build`'s `trace.rs`, not copied) prints to stderr, at
   `info`, one span per serve step with its outcome and `ms`: `serve` (whole), `match` (IS1:
-  `keys`, `entries`, `best`, `runner_up`, `margin` or absent, the decision code), `extract`
+  `keys`, `entries`, the decision code; the scores stay on G2's `scores` line, since D66
+  allows no measured values other than counts and durations in fields), `extract`
   (IS2: outcome code), `check` (D3/D4/D6: outcome code, `coverage`, `fast_accept`),
   `dispatch` (IS3: outcome code, `fault` class), `equivalence` (E4: `same`/`different`/
   `uncertain`, or absent when the fast accept skipped it), `source` (E5: outcome code); the
   model calls' existing `complete` spans (D66) nest inside. A step that did not run has no
-  span. Fields follow D66's rule (ids, counts, scores, durations, fixed names; never the
+  span. Fields follow D66's rule (ids, counts, durations, booleans, fixed names; never the
   question, values, answer, narration or replies); the content the user wants to see stays in
   G2's stdout lines. Spans live in `arc-serve`'s flow (`flow.rs`); no field is added to `Trace`
   or the log record.
@@ -333,7 +422,12 @@ prints no trace (08g A16); update B3 and its test if any changed.
   order, `function K: <id>`, then per case `  test I input: <compact JSON>` and `  test I
   output: <compact JSON>` (the outputs J accepted), each value escaped with D46 g's rule
   (`escape_untrusted`, as `arc show` does) and cut at 1 KiB escaped, at most 32 cases per
-  function then a count line. Channel: labelled stdout lines behind the flag (not a D66
+  function then a count line. Each case is first scanned as D68 b scans built text
+  (`arc_llm::has_secret_marker` or any configured client's `may_contain_secret`, on the
+  whole serialised case before it is cut or escaped); a flagged case prints `  test I:
+  withheld (secret marker)` and nothing of its values, since these cases never reach the
+  manifest and its save-time scan, but do reach the run record, committed fixtures and the
+  published report. Channel: labelled stdout lines behind the flag (not a D66
   amendment: tracing fields stay content-free). `arc-build` exposes the cases on
   `BuildOutcome` (read-only; no manifest change, so v3 stays and `arc show` still shows only
   the entry-level tuples).
@@ -342,24 +436,58 @@ prints no trace (08g A16); update B3 and its test if any changed.
   `CacheStore::inspect` (D69 a; no component read), refuses a store with more than one entry
   point (per-entry thresholds are M6), embeds the entry's keys and each dev question with the
   configured embedder exactly as `arc serve` does, and scores each question as IS1 does
-  (`score_keys`): a test shows the score equals the `best` `arc serve --trace` reports for the
+  (`score_keys`): a test shows the score equals the `best` on `arc serve`'s `scores` line (G2) for the
   same question on the same recorded vectors. Rule: `min_score` = the midpoint of the lowest
   `pass` score and the highest `miss` score; `min_margin` = 0 (one entry: IS1's margin is not
-  applicable, E3 a). Refused (exit 1, no file) when the lowest `pass` score is not above the
-  highest `miss` score, naming the two labels' counts and both scores, never a question. It
+  applicable, E3 a). Before writing, the threshold is checked with IS1's own decision rule
+  (`meets_threshold`, its tolerance included) against every dev question: every `pass` must
+  meet it and no `miss` may; otherwise, and when the lowest `pass` score is not above the
+  highest `miss` score, it is refused (exit 1, no file), naming the two labels' counts and
+  both scores, never a question (Codex M4). Also refused before embedding: a store with no
+  entry point or more than one, and a store whose recorded embedder identity (profile and
+  dimension, D67 b) differs from the configured embedder's, since serve would refuse that
+  pair (Codex M5). It
   prints every question's label and score (the question escaped) and writes the strict D67 c
   calibration JSON (`format`, `version` 1, the embedder `profile`, `min_score`,
   `min_margin`), which `Calibration::parse` accepts. Free: no client is built, nothing is
-  sent; with `--record-embeddings DIR` every vector it embeds is recorded (D63's format), which
+  sent. `--out` must not exist (created new, `0600`, so a live serve's calibration trust
+  check passes; an existing file is refused, never overwritten). `--dev` is read as D53 a
+  reads inputs: UTF-8, at most 64 KiB, a header `label<TAB>question`, then 1–64 rows, each
+  label `pass` or `miss` with at least one of each, each question non-blank, at most
+  `max_query_bytes`, with no tab or CR; an error names the line number, never the text.
+  With `--record-embeddings DIR` every vector it embeds is recorded (D63's format), which
   covers the serve questions, since every variant is in `dev.tsv`.
-- [ ] **B3'** `scripts/showcase` adds `--trace info` to serves, `--print-tests` to the build,
-  and in live mode runs `arc calibrate --embedder gemma --record-embeddings RUN_DIR/fixtures/
-  embeddings` between `show` and the first serve, writing `RUN_DIR/calibration.json`.
+- [ ] **B7 (only if the manager picks Q1 option a)** `arc serve --record-fixtures` lets a
+  live serve record its model calls (`ARC_RECORD=1` with `ARC_FIXTURES_DIR`) and every vector
+  it embeds (the question and any description a root's `load`/`do` embeds for a new value,
+  Codex M3), amending D67 d E1: without the flag E1's refusal is unchanged; with it, the flag is
+  printed on stderr as a warning that raw questions are written to the fixture directory, and
+  the serve log's raw part stays governed by `--log-raw-question` alone. Files: `arc-serve`'s
+  `open` check and `arc-cli` `serve.rs`/`args.rs`; D67 d's row records the amendment. If Q1 is
+  (b) or (c), B7 is dropped and C2 takes its (b)/(c) form.
+- [ ] **B8** `arc solve --question FILE --out FILE [--replay DIR] [--max-cost USD]`: one S
+  call, the same request and checks as serve's S fallback (D67 d E5: S's role config, the
+  production system prompt, the question as the only user turn, `end_turn` required,
+  visible text at most 64 KiB, the answer line rule), under a per-call cap (default and maximum
+  $0.50, E6's rules) and the guard; `--out` created new (`0600`), holding S's visible text;
+  stdout one `answer <X>` or `answer none` line, escaped. Live needs `ARC_LIVE=1`, the key and
+  `ARC_BUDGET_USD` as `arc build`; replay is free. It is the only new paid path and goes
+  through the guard like every other (CLAUDE.md, Budget).
+- [ ] **B9** `arc build --judge-committee N` (1 or 2, default 1 so existing fixtures replay)
+  sets `judge_committee_size` (D38); the showcase passes 2, the M5 spec decision ("two J
+  members per check, both must pass"; Codex M8).
+- [ ] **B3'** `scripts/showcase` adds `--trace info` to serves, `--print-tests` and
+  `--judge-committee 2` to the build, `arc solve` as the first step, and runs `arc calibrate`
+  (live: `--embedder gemma --record-embeddings RUN_DIR/fixtures/calibrate/embeddings`) between
+  `show` and the first serve, writing `RUN_DIR/calibration.json`; once 10b2's trace exists, the
+  summary compares the `path` column (Codex M11).
 
 ### Bounds
 - Run record: per step, the streams `arc` bounds itself (G2's caps for serve; `arc show`'s
   linear bound, D69 a; the build's summary and trace); the script adds nothing unbounded.
-- Report: 4 MiB per stream (B4).
+- Report: 1 MiB of escaped HTML per stream, 20 streams (B4).
+- `arc build --print-tests`: at most `max_functions` (32) functions × 32 cases × 2 lines
+  of at most 1 KiB escaped plus labels, about 2.2 MiB.
 - `arc calibrate`: the dev file at most 64 KiB and 64 questions, each at most
   `max_query_bytes`.
 
@@ -398,7 +526,8 @@ None.
   build), `cargo build --release -p arc-cli --features gemma --locked` before the key is set,
   the container image present (`scripts/container-image`), the Gemma weights present
   (`scripts/fetch-model.sh`), `ANTHROPIC_API_KEY` taken from `.env` only as a shell
-  assignment (never an argument), `ARC_LIVE=1 ARC_SHOWCASE_LIVE=1`, and `scripts/showcase
+  assignment (never an argument), `ANTHROPIC_BASE_URL` and the role overrides unset (the
+  script refuses them anyway, B3), `ARC_LIVE=1 ARC_SHOWCASE_LIVE=1`, and `scripts/showcase
   --live --out <new dir>`. Run with no agent sessions active (the key sits in the process
   environment, as for live-lite). **Neither the lead nor any subagent runs it** (D64 covers
   `scripts/live-lite` only).
@@ -406,16 +535,29 @@ None.
   committed under `crates/arc-cli/tests/fixtures/mvp/`, and `e2e_mvp` (in `gate full`'s
   replayed e2e) replays it with `scripts/showcase --replay` semantics: the build succeeds with
   a summary of **≥ 3 functions**; `arc show`'s output equals the recorded one byte for byte
-  (the store is rebuilt and signed with the test's own key; the `cache store` path line is
-  the only line allowed to differ); `arc calibrate` on the recorded vectors writes a file equal to the committed one;
-  each variant's first line and answer equal the recording. The expected table above is the
-  prediction; where the recording differs (say variant 02 as `unchecked-condition`, or 06 a
-  false hit), the PR explains each difference and the assertion follows the recording.
-- [ ] **C3** The worst case below is printed by a test (`mvp_worst_case_is_the_cap_sum`):
-  it recomputes the per-call maxima from `config/prices.toml` and `RoleConfig::default_for`,
-  the uncapped call-cap sum, and asserts the hard bound equals the build cap plus seven serve
-  caps, with the build cap and serve cap read from what `scripts/showcase --live` passes (its
-  test, B3t, pins them).
+  (the store is rebuilt and signed with the test's own key; the `cache store` path line and
+  the `component digest (recorded, not read)` lines may differ, since a host compile of the
+  same source is not guaranteed byte-reproducible; every other line is equal); `arc calibrate` on the recorded vectors writes a file equal to the committed one;
+  each variant's first line and answer equal the recording (Q1 option a). Under option (b)
+  or (c), the serves replay scripted T and S replies as 08g's G4 does, the assertions cover
+  the gates' outcomes on those scripts, and the live verdicts exist only in C4's report.
+  `e2e_mvp` asserts the MVP pass as PLAN defines it, not whatever was recorded: the hits
+  (01-04) are hits with the table's answers, the near misses (05, 06) and the unrelated
+  question (07) fall back. A recording that breaks it (variant 06 a false hit with 437.5, a
+  wrong answer, 02 refused as `unchecked-condition`) is not committed as passing: 10c
+  reports it to the manager with the run's report and options (another seed, a prompt or
+  threshold change, accepting a documented exception), each needing the user's go for a new
+  paid run (Codex B11).
+- [ ] **C3** The caps live in one file, `demo/showcase/caps.env` (`BUILD_CAP_USD=8`,
+  `SERVE_CAP_USD=0.5`, `SOLVE_CAP_USD=0.5`, `SERVE_COUNT=7`), read by `scripts/showcase` (B3t checks the values it passes come from
+  it) and by a test (`mvp_worst_case`) that prices representative requests with the code's own
+  `Pricing::max_cost` (a 6 KiB and a 64 KiB structured Opus request, a 1 KiB S request, a 3 KiB
+  T request) and the uncapped call-cap sum from `PipelineCaps::default()`, prints the table
+  below, and fails if the per-call maxima differ from the table or if the build cap exceeds
+  D43's `max_build_cost` or the serve cap exceeds E6's default; the printed hard bound is
+  `SOLVE_CAP_USD + BUILD_CAP_USD + SERVE_COUNT × SERVE_CAP_USD`. `ARC_SHOWCASE_BUILD_CAP` (an override, default from
+  `caps.env`) must match `^[0-9]+(\.[0-9]{1,6})?$`, be above 0 and at most `BUILD_CAP_USD`,
+  else exit 2.
 - [ ] **C4** The report page from the live run's record (B4), which the manager publishes.
 
 ### Worst-case and expected cost (C3)
@@ -445,22 +587,28 @@ money; the cost caps do:
 - the build: the guard refuses any call with spent + its maximum > `ARC_BUDGET_USD`, and D43's
   build budget does the same at `max_build_cost` ($10 default); the script sets
   `ARC_BUDGET_USD=8` for the build, so the build spends **≤ $8.00**;
+- S's solve (B8): one S call under a $0.50 cap; its arithmetic maximum is the S row, $0.361;
 - each serve: E6's per-serve cap `--max-serve-cost 0.5` (with the run cap equal, E1), covering
   T's two calls and S, so **≤ $0.50** per serve; the arithmetic worst case is lower:
   2 × $0.0135 + $0.361 = $0.388 (a near miss that reaches S after both T calls).
 
-**Hard worst case: $8.00 + 7 × $0.50 = $11.50** (7 × $0.388 = $2.72 by arithmetic, so $10.72
-is the most the serves can reach under these prices). One documented exception, as in the Q6
-spike: a reply billed with a non-standard modifier the request never asks for (fast mode, an
-unknown service tier) is priced at up to 2× and flagged, and the guard stops the run after that
-one call; it is not expected and bounded by one call's maximum.
+**Hard worst case: $0.50 + $8.00 + 7 × $0.50 = $12.00**, from the caps alone (the request
+sizes above are examples, not bounds, so the approval figure uses no per-call arithmetic; with
+requests of those sizes the serves would reach about 7 × $0.388 = $2.72). **Exception, outside
+the figure:** a reply the API bills with a modifier the request never asks for (fast mode, an
+unknown service tier) is priced at its usage times the reported modifiers (their product, e.g.
+1.1 × 2.0; an unknown value at `fallback_multiplier`, at least 2) and flagged; the guard stops
+that process after the one call and the script's stop rule ends the run (B3), so the overshoot
+is that one call's excess over its reservation. It needs the API to apply a mode we never
+request, as in the Q6 spike.
 
-**Expected:** about **$1.00** (likely $0.50–3.00). Build: Phases 1–4 about $0.08 (Q6 recorded
+**Expected:** about **$1.10** (likely $0.50–3.00). Build: Phases 1–4 about $0.08 (Q6 recorded
 $0.06 for four B phases on a simpler question); Phase 5 about $0.09 per try (a candidate of 2–3
 k output tokens and a J verdict) × 4–5 functions × 1.5–2 tries ≈ $0.55–0.90; root validation
 about $0.02. Serves: T calls about $0.0002 each; S for the three fallbacks (05, 06, 07) about
-$0.02–0.05 each. **Cap to set:** `ARC_BUDGET_USD=8` for the build (the script sets it), $0.50
-per serve; the user's approval is for **$11.50**.
+$0.02–0.05 each; S's solve about $0.02; the second judge (B9) about $0.05–0.10. **Caps to
+set** (`caps.env`, the script sets them per step): `ARC_BUDGET_USD=8` for the build, $0.50 for
+S's solve and for each serve; the user's approval is for **$12.00**.
 
 ### Open questions for the manager (before 10c)
 - **Q1 (blocks recording the serves).** D67 d's E1 refuses `ARC_RECORD` on a paid client (raw
@@ -473,12 +621,11 @@ per serve; the user's approval is for **$11.50**.
   verdicts exist only in the live run's report; **(c)** as (b), but no serve is run live at
   all. Recommendation: (a): the questions are committed demo text, so the retention concern
   does not apply, and the user asked to see the real equivalence calls and S answers replayed.
-- **Q2.** The M5 spec decisions say J committees of two (`judge_committee_size = 2`); `arc
-  build` uses `BuilderConfig::default()`, committee 1. The showcase follows the CLI (1)
-  unless the manager decides otherwise; 2 adds about $0.10 typical and changes no cap.
-- **Q3.** The transcript is written by the lead (see Alternatives); S is not called during the
-  build. The provenance then records `source` as `unknown` (no `--source-model`), and serve
-  reports `source differs` on stderr (E1).
+- **Q2 (confirm).** The M5 spec decision is J committees of two; `arc build` uses committee 1.
+  The spec now passes 2 for the showcase (B9, default unchanged so existing fixtures replay).
+  Changing the CLI default instead re-records every build fixture.
+- **Q3 (confirm).** S solves the seed live (B8, PLAN's MVP "S solves it"), adding $0.50 to
+  the hard worst case; the lead-written transcript is kept only for the script's tests.
 
 ### Out of scope (10c)
 - A second seed or the grown set (M6).
@@ -488,11 +635,10 @@ n/a (not a one-way door). 10a A2's two mechanisms are recorded above; the choice
 manager's because the preferred one touches `store.rs`.
 
 10b/10c (not one-way doors; recorded for the manager):
-- **The transcript.** Chosen: written by the lead in D20's form and committed (free, reviewed,
-  deterministic). Rejected for now: one live S call before the build, which needs a CLI path
-  `arc` does not have (`arc build` takes `--transcript FILE`; S runs only as serve's fallback)
-  and adds up to $0.36 to the worst case. If the manager prefers S's own transcript, 10b2 adds
-  the path and C3 adds one S call.
+- **The transcript.** Chosen (after Codex spec review M7): S solves the seed with `arc solve`
+  (B8), as PLAN's MVP target says, for at most $0.50 more. Rejected: a lead-written transcript
+  (free and deterministic, but not S's solution, D20) and a library-only S call inside the
+  script's test harness (hides a paid step).
 - **Calibration.** Chosen: an `arc calibrate` subcommand (B6), reusable beyond the demo and the
   PLAN's "calibrated on a dev set with the real embedder". Rejected: an ignored test binary as
   a tool (as `regenerate_embeddings.rs`), which hides a user step inside `cargo nextest`, and a
@@ -515,3 +661,31 @@ checks with a parity test (M2, minor 2); key creation by `StoreKey::user()` docu
 accepted (minor 1); escape bound 6 (minor 3); all checks before the first output line (minor 4);
 split on `\n` only (minor 5); digest labelled as recorded (minor 6); D69/ARCHITECTURE in Files,
 `Env::check` applies (minor 7). No second round (Slice cycle step 2).
+
+**10b/10c** (PR #235): `reviewer-spec` on `docs/slices/M5/10-showcase.md` at
+`3d00fef898724a4a34ccd6a504e76ac4b52e6d30`: 0 blockers, 5 major, 14 minor
+(https://github.com/ofeksp/reasoning-cache/pull/235#issuecomment-7212373618); cost arithmetic
+confirmed. All taken: Q1 gets a criterion (B7) and C2 a form per option (M1); run directory
+modes, a free preflight and `--serves-only` (M2); the path compared only once 10b2's trace
+exists, answers compared as decimals (M3, minor 2); no scores in span fields (M4); a secret scan
+before `--print-tests` prints (M5); minors: the 08g citation, report bound on escaped bytes and
+20 streams, `--out`/`--dev` rules, the print-tests bound, dev questions written out, variant 05
+per day, non-whole seed prices and answer (seed now 5 days, 2.5 dollars per cookie, answer
+437.5), in-sample calibration, digest lines exempt in C2, C3's caps in `caps.env` with a
+validated override, local paths rewritten in the report, live gated until 10b2.
+Codex `spec` at the same commit (report
+`~/.cache/reasoning-cache/codex-review/spec-10-showcase-3d00fef89872-5e61c1af6047c9f9.md`): 11
+blockers, 11 majors, 1 minor. Taken: endpoint and role overrides refused in live mode (B1); a
+stop rule across processes and the exception restated outside the figure (B2); exactly
+`SERVE_COUNT` variants (B3); print-tests secret scan (B4, as reviewer M5); the stub records no
+environment beyond a fixed list (B5); report read rules (B6); per-subcommand arguments, `show`
+without `--replay` (B7); toolchain homes kept under the private `HOME` (B8); one fixture
+namespace per step (B9); calibration embeds afresh (B10); `e2e_mvp` asserts the MVP pass, not
+the recording (B11); approval figure from caps only (M1); digest lines exempt (M2); serve
+recording covers guest embeddings (M3); threshold checked with IS1's own rule (M4); empty store,
+missing class and embedder mismatch refused (M5); an out-of-sample dev set (M6); S solves the
+seed (`arc solve`, B8; M7); the two-judge committee via `--judge-committee 2` (B9; M8); report
+bounds (M9); input snapshot (M10); path column (M11). Dismissed: minor 1 (Python as the
+generator is an implementation note; `python3` is already a dev prerequisite of `scripts/`).
+No second round (Slice cycle step 2). Hard worst case after review: **$12.00** (was $11.50:
+S's solve added).
