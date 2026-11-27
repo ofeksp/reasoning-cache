@@ -3,7 +3,7 @@
 **Done:** 10b1, PR #236 (merged with this handoff). Decisions: none new (B3q in the spec records
 the user's Q1-Q3 answers as `caps.env` switches).
 
-**Peak context:** implementer r1 263k, r2 217k, r3 160k; lead about 175k.
+**Peak context:** implementer r1 263k, r2 217k, r3 160k; lead about 195k.
 
 ## Next
 1. 10b2 (after 08g #227): re-check the flag names `scripts/showcase` already passes against the
