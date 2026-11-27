@@ -134,11 +134,16 @@ async fn latex_inputs_pass_live_input_scan() {
             }
         }
         // Brace-led LaTeX (a `{` first, then a backslash, not a `"`): not a cut-off body, so
-        // read as prose (08g review S-m1/R-m1).
+        // read as prose (08g review S-m1/R-m1). A valid JSON text holding LaTeX (an escaped
+        // backslash) parses, so its decoded form (`{"work":"\sqrt{2}"}`, no longer JSON) is
+        // scanned for the key but not refused as a cut-off body (08g Codex round 2, C2-2).
         for text in [
             r"{\frac{1}{2}}",
             r" {\bf Step 1} x = \sqrt{2}",
             "{\n  \\bf Step 1} so \\frac{1}{2}",
+            r#"{"work":"\\sqrt{2}"}"#,
+            r#" { "work": "\\frac{1}{2} = 0.5", "answer": "$\\boxed{36}$" }"#,
+            r#"[{"role":"assistant","text":"\\begin{align} x &= 1 \\end{align}"}]"#,
         ] {
             for (slot, what) in SLOTS.into_iter().enumerate() {
                 if let Err(e) = check_inputs(with_slot(slot, text), &rig.env) {
