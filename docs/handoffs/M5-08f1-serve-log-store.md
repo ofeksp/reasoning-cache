@@ -11,12 +11,12 @@ the background); lead ~255k.
 ## In flight
 - PR #223, branch `m5/08f1-serve-log-store`, head `ce06516` (spec-only commit on top of the r2
   code `726297c`). Reviews done: round 1 (all five) and round 2 (spec, rust, security, Codex;
-  tests r2 may still be posting: agent `ab7c772cf07aa6588`, which also runs the Linux VM
-  evidence on `726297c`).
+  tests r2 done). The r3 work list is the PR comment "Lead triage, round 2", including the
+  tests-r2 rows (a umask-002 test failure, two boundary tests).
 - **Left:** one more fresh implementer (token `r3`, `--since db83ed2c5b7f8eb50ccc421902fbd76f06b232e4`)
   for the round-2 triage (PR comment "Lead triage, round 2"): the two spec amendments at
   `ce06516` (bounded writer input; no mode repair, creation relative to an opened checked
-  ancestor), test K5, docs K6/K7/K10/K11, plus any tests-r2 findings. Reviews are at the
+  ancestor), test K5, docs K6/K7/K10/K11, Reviews are at the
   two-round limit: the lead checks r3 itself (diff + tests), then the Linux evidence on the
   final head, the criteria mapping and this handoff, then the approval request.
 - Linux evidence: `scripts/gate-linux <sha> test` fails on aarch64 (known gemm-f16 Follow-up);
