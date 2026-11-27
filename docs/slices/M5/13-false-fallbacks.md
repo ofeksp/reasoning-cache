@@ -89,6 +89,13 @@ leaves the root's output form, the answer check and T's prompt unspecified; the 
   the final answer; B is re-asked as for any other plan problem. A plan with one root output is
   unaffected. The cache loader still accepts `answer_output: null` in an existing manifest (no
   format change).
+- [ ] **A6 (with A3; review round 1: security major, Codex blocker 1).** Every root run that J
+  judges (Phase 5, root validation Stage 1 and each Stage 2 round) must store exactly its planned
+  output and nothing else; a run that stores any other output is refused like a failed run
+  (Phase 5: feedback to B naming the extra outputs; Stage 1: root validation refuses; Stage 2: the
+  round fails) and is not sent to J. J's request is unchanged. Without it, J judges every stored
+  output while serve returns only the planned one, so a root storing an intermediate under the
+  planned name and the answer under another passes J and serves the intermediate.
 - [ ] **A4 (cause 5, test-average).** In serve's D4 accounting, the unvalued number words `score`
   and `scores` partner each other; every other word partners only itself, as today (spec
   review: other plurals such as `hundred`/`hundreds` name different quantities, and the data
@@ -142,9 +149,12 @@ leaves the root's output form, the answer check and T's prompt unspecified; the 
 - **A1, A2:** only refuse candidates or entries; a refused root cannot serve. J still judges every
   accepted candidate. The serve's answer check is unchanged, so no answer is served that is not
   served today.
-- **A3:** only refuses plans; an entry with a null answer output already never served. The single
-  output is still judged against the golden by J (Phase 5) and root validation's Stage 1, which
-  is what keeps an intermediate value from being cached as the answer; A1 only adds the kind.
+- **A3:** only refuses plans; an entry with a null answer output already never served. With A6,
+  the planned output is the only value J sees from any judged root run, so J's verdict is on the
+  value serve returns; that, not A1 (kind only), keeps an intermediate from being cached as the
+  answer. Without A6, A3 would turn never-serving two-output plans into one-output plans whose
+  extra stored values could mislead J (review round 1).
+- **A6:** only refuses runs; J's request and serve are unchanged.
 - **A4:** affects only `unexplained`/`not_in_question` counts for `score`/`scores`; the pair never
   reaches the fast accept (text differs, `check.rs` `same_text`), so T's equivalence check still
   decides every such serve, as it does for any reworded question. Residual: "a score of" (20)
