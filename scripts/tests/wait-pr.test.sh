@@ -46,4 +46,18 @@ setup OPEN "$B" "$(c "ready $B r2")";          check "both hold"             0 "
 setup MERGED "$A" '[]';                        check "merged"                3 ""   7 --head-not "$B"
 setup OPEN "$A" '[]'; touch "$STUB_DIR/fail";  check "gh down"               4 ""   7 --head-not "$B"
 setup OPEN "$A" '[]';                          check "no condition"          64 ""  7
+# The shared token table (T1): the same file mark-ready.test.sh reads.
+while IFS=$'\t' read -r verdict tok; do
+  [[ "$verdict" == accept || "$verdict" == refuse ]] || continue
+  [[ "$tok" == "(empty)" ]] && tok=""
+  setup OPEN "$A" "$(c "ready $A $tok")"
+  if [[ "$verdict" == accept ]]; then check "token '$tok' accepted" 0 "$A" 7 --ready "$tok"
+  else
+    check "token '$tok' refused" 64 "" 7 --ready "$tok"
+    [[ ! -e "$STUB_DIR/calls" ]] && grep -qxF "wait-pr: token must match ^r[0-9]+[a-z]?\$ (r1, r2, r1a): '$tok'" "$STUB_DIR/err" &&
+      echo "ok   token '$tok': no gh call, the refusal line names the pattern" ||
+      { echo "FAIL token '$tok': gh called or pattern not named"; sed 's/^/     /' "$STUB_DIR/err"; fail=1; }
+  fi
+done <"$here/tokens.txt"
+[[ "$(grep -c $'^refuse\t' "$here/tokens.txt")" -ge 8 ]] && echo "ok   token table read" || { echo "FAIL token table missing or short"; fail=1; }
 exit "$fail"

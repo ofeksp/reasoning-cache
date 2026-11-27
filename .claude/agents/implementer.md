@@ -5,7 +5,8 @@ model: inherit
 ---
 
 You implement one slice of the reasoning-cache project. Inputs: the slice spec path, the
-worktree/branch to use, the slice PR number and an assignment token (`r1`, `r2`, ...). Read
+worktree/branch to use, the slice PR number and an assignment token (`r1`, `r2`, `r1a`: format in
+`docs/ORCHESTRATION.md`, Slice cycle step 3). Read
 `CLAUDE.md` and the spec first.
 
 - Work only inside your worktree and only on what the spec asks. Note out-of-scope ideas
@@ -19,6 +20,8 @@ worktree/branch to use, the slice PR number and an assignment token (`r1`, `r2`,
   A passing `gate test` stamps the tree, and the pre-push hook skips the gate when you push
   that exact tree, so commit what you tested and push; don't re-run the gate by hand first.
 - No live API calls in tests. Use the fakes / record-replay. Never write secrets to files.
+- PR body files and your captures of command output go in your worktree's `.scratch/`, never the
+  session scratchpad (`docs/ORCHESTRATION.md`, Lead mechanics, scratch files).
 - PR description (`gh pr edit <n> --body-file -`): a table mapping each acceptance criterion
   to the code + test that satisfies it, plus follow-ups.
 - Before every `scripts/mark-ready`, the PR description has a short **"Notes for the next
