@@ -119,9 +119,10 @@ fn g4_replayed_serves_hit_and_fall_back_as_scripted() {
         stdouts.insert(case.name, stdout);
     }
 
-    // One T call (the new-numbers extraction, fast accept) prices every T call.
+    // One T call (the new-numbers extraction, fast accept): 100 input and 50 output tokens of
+    // T's default model (Haiku) at the bundled prices, $0.10 and $0.50 per MTok (Codex r4 M5).
     let (_, one_t, none) = costs(&stdouts[NEW_NUMBERS.name]);
-    assert!(one_t > 0 && none.is_none(), "{}", stdouts[NEW_NUMBERS.name]);
+    assert_eq!((one_t, none), (35, None), "{}", stdouts[NEW_NUMBERS.name]);
     for (case, answer, values, coverage, t_calls) in [
         (REWORDED, "36", "[24,0.5]", "witnessed", 2),
         (NEW_NUMBERS, "45", "[30,0.5]", "extrapolated", 1),
@@ -154,11 +155,12 @@ fn g4_replayed_serves_hit_and_fall_back_as_scripted() {
         assert_eq!(total, target, "{stdout}");
     }
 
-    // S's calls: the unrelated question asks S alone, which prices S's call.
+    // S's calls: the unrelated question asks S alone: 1000 input and 500 output tokens of S's
+    // default model (Opus) at the bundled prices, $4 and $20 per MTok.
     let (_, unrelated_t, one_s) = costs(&stdouts[UNRELATED.name]);
     assert_eq!(unrelated_t, 0, "below-threshold: no T call");
     let one_s = one_s.unwrap();
-    assert!(one_s > 0);
+    assert_eq!(one_s, 14_000);
     for (case, reason, answer, t_calls, last_text) in [
         (
             UNRELATED,

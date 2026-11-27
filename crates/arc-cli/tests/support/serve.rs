@@ -54,12 +54,21 @@ impl Reply {
         }
     }
 
+    /// The model that answers it: T's and S's default roles (`claude-haiku-5-5`,
+    /// `claude-opus-5-5`), which price the call (Codex r4 M5).
+    pub(crate) fn model(self) -> &'static str {
+        match self {
+            Self::Extract(_) | Self::Equivalence(_) => "claude-haiku-5-5",
+            Self::Source(_) => "claude-opus-5-5",
+        }
+    }
+
     /// The raw Messages API body the fixture replays.
     pub(crate) fn body(self) -> String {
         let (input, output) = self.usage();
         serde_json::json!({
             "id": "msg_test", "type": "message", "role": "assistant",
-            "model": "claude-opus-5-5",
+            "model": self.model(),
             "content": [{"type": "text", "text": self.text()}], "stop_reason": "end_turn",
             "usage": {"input_tokens": input, "output_tokens": output},
         })

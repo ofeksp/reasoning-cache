@@ -145,6 +145,12 @@ impl Sandbox {
                 .unwrap();
             std::fs::write(self.log_dir().join("serve.jsonl"), b"{\"v\":1}\n").unwrap();
             std::fs::write(self.log_dir().join("serve.1.jsonl"), b"{\"v\":0}\n").unwrap();
+            // Explicit modes, whatever the umask: a test relies on the writer refusing a log
+            // file other users can read (Codex r4 minor 2).
+            for name in ["serve.jsonl", "serve.1.jsonl"] {
+                let file = self.log_dir().join(name);
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
         }
     }
 }

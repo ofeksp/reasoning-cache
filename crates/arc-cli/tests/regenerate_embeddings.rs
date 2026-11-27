@@ -1,11 +1,13 @@
 //! M5/05 B9 (D63 e, f): regenerating the committed embedding records of `arc build`'s replay
 //! fixtures (`tests/fixtures/build/embeddings/`) with the real weights. Not an `e2e*` binary, so
 //! no gate level selects its ignored test (`gate live` runs the ignored tests of `e2e*` binaries
-//! only); it is run by hand:
+//! only); it is run by hand (filtered: the binary's other ignored tests write the serve
+//! fixtures, M5/08g G4, see them below):
 //!
 //! ```text
 //! ARC_GEMMA_DIR=<repo>/models/embeddinggemma-300m \
-//!   cargo test --release -p arc-cli --test regenerate_embeddings -- --ignored --nocapture
+//!   cargo test --release -p arc-cli --test regenerate_embeddings -- --ignored --nocapture \
+//!   b9_regenerate_with_real_weights
 //! ```
 //!
 //! It runs the complete offline command (the three input files, a fresh store, `--replay

@@ -121,6 +121,10 @@ enum Wiring {
     SignalAtEmbedder,
     /// The first signal arrives once the key was read: the serve future is then dropped.
     SignalAtServe,
+    /// The first signal arrives during the key step, which then fails (Codex r4 M3).
+    SignalAtFailedKey,
+    /// The signal handlers cannot be installed (Codex r4 M4).
+    NoSignals,
 }
 
 /// Runs the serve with a lookup that records every variable it is asked for; the result,
@@ -138,6 +142,9 @@ fn serve_wired(
     };
     let sender = Mutex::new(None);
     let signals = || {
+        if wiring == Wiring::NoSignals {
+            return Err(io::Error::other("no handlers (test)"));
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         if wiring == Wiring::SignalAtEmbedder {
             tx.send("SIGTERM").unwrap();
@@ -148,13 +155,15 @@ fn serve_wired(
     };
     let key_path = f.path("keys").join("store.key");
     let key = || {
-        if wiring == Wiring::SignalAtServe
+        if matches!(wiring, Wiring::SignalAtServe | Wiring::SignalAtFailedKey)
             && let Some(tx) = sender.lock().unwrap().take()
         {
             tx.send("SIGINT").unwrap();
         }
         match wiring {
-            Wiring::NoKey => Err("store key: cannot read it (test)".to_owned()),
+            Wiring::NoKey | Wiring::SignalAtFailedKey => {
+                Err("store key: cannot read it (test)".to_owned())
+            }
             _ => StoreKey::at(&key_path).map_err(|e| e.to_string()),
         }
     };
@@ -426,4 +435,53 @@ fn interrupted_serve_exits_130() {
         e.message
     );
     assert!(f.records().is_empty(), "{:?}", f.records());
+}
+
+/// Codex r4 M3: a first signal that arrives during a setup step that then fails (here the
+/// store key) still ends the run with 130, after the step's error record.
+#[test]
+fn a_signal_during_a_failing_setup_step_exits_130() {
+    let f = Fixture::new();
+    let (result, _, out) = serve_wired(
+        &f,
+        &f.args(true),
+        Some(&f.log_dir()),
+        Wiring::SignalAtFailedKey,
+    );
+    let e = result.unwrap_err();
+    assert_eq!(e.code, INTERRUPTED, "{}", e.message);
+    assert!(
+        e.message.starts_with("interrupted (SIGINT)"),
+        "{}",
+        e.message
+    );
+    assert!(out.is_empty(), "{out}");
+    let records = f.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["reason"], "store-key");
+}
+
+/// Codex r4 M4: signal handlers that cannot be installed are an error after the question was
+/// read and the store-path checks passed: exit 1 and one `signals` error record (no digest).
+#[test]
+fn signal_setup_failure_logs_one_error_record() {
+    let f = Fixture::new();
+    let (result, read, out) = serve_wired(&f, &f.args(true), Some(&f.log_dir()), Wiring::NoSignals);
+    let e = result.unwrap_err();
+    assert_eq!(e.code, 1, "{}", e.message);
+    assert!(
+        e.message.contains("signal handlers: no handlers (test)"),
+        "{}",
+        e.message
+    );
+    assert!(out.is_empty(), "{out}");
+    assert!(
+        read.is_empty(),
+        "nothing read before the embedder: {read:?}"
+    );
+    let records = f.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["outcome"], "error");
+    assert_eq!(records[0]["reason"], "signals");
+    assert!(records[0].get("question_digest").is_none(), "{records:?}");
 }

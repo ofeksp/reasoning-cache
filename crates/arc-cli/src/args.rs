@@ -138,8 +138,10 @@ usage: arc serve --question FILE --store DIR --calibration FILE [--replay DIR]
   --max-serve-cost USD
                       what one serve may spend in all, the source model included, as a
                       decimal number of dollars (default 0.50; at most 200)
-  --log-raw-question  also keep the question's text in the serve log (default: only a keyed
-                      digest of it)
+  --log-raw-question  also keep raw text in the serve log: the question, T's extracted
+                      values, T's equivalence differences, a cache fault's detail and the
+                      source model's answer line (default: only a keyed digest of the
+                      question, and none of the rest)
 
 Without --replay the serve is paid: it needs ARC_LIVE=1, ANTHROPIC_API_KEY and ARC_BUDGET_USD
 (the budget guard), and --max-serve-cost applies on top. Every check runs before anything is

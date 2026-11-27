@@ -103,7 +103,7 @@
   "responses": [
     {
       "status": 200,
-      "body": "{\"content\":[{\"text\":\"{\\\"values\\\":[30,0.5]}\",\"type\":\"text\"}],\"id\":\"msg_test\",\"model\":\"claude-opus-5-5\",\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"type\":\"message\",\"usage\":{\"input_tokens\":100,\"output_tokens\":50}}"
+      "body": "{\"content\":[{\"text\":\"{\\\"values\\\":[30,0.5]}\",\"type\":\"text\"}],\"id\":\"msg_test\",\"model\":\"claude-haiku-5-5\",\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"type\":\"message\",\"usage\":{\"input_tokens\":100,\"output_tokens\":50}}"
     }
   ]
 }

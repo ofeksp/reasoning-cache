@@ -14,8 +14,8 @@
 //! G2: the answer goes to stdout ([`output`]); an error to stderr, exit 1; 130 after SIGINT or
 //! SIGTERM (D53's handlers; the serve future is dropped). G5's logging: the session logs every
 //! serve (F1; raw text only with `--log-raw-question`); an error after the store-path checks
-//! and before the serve (the embedder, the calibration's profile, the client, the store key, a
-//! refused open) is one `arc_serve::error_record`, with the question's digest only once the
+//! and before the serve (the signal handlers, the embedder, the calibration's profile, the
+//! client, the store key, the runtime, a refused open) is one `arc_serve::error_record`, with the question's digest only once the
 //! store key was read. A store-path refusal (D53 d, G5, D58 c, `open`'s overlap check) writes
 //! no record, nor does a usage, environment or input-file error. A log that cannot be written
 //! is printed on stderr and changes neither the answer nor the exit code (F3, F4).
@@ -156,11 +156,23 @@ pub(crate) fn run_with(
         log: log.clone(),
         question: &inputs.question,
     };
-    let first_signal =
-        Mutex::new((hooks.signals)().map_err(|e| format!("signal handlers: {}", safe_chain(&e)))?);
+    let signals = (hooks.signals)().map_err(|e| {
+        let message = format!("signal handlers: {}; nothing was sent", safe_chain(&e));
+        errors.refuse("signals", None, message)
+    })?;
+    let first_signal = Mutex::new(signals);
     let poll = || {
         let mut rx = first_signal.lock().unwrap_or_else(PoisonError::into_inner);
         rx.try_recv().ok()
+    };
+    // A first signal that arrived during a later setup step wins over that step's error
+    // (exit 130, D53), once the error's record is written.
+    let or_interrupted = |e: RunError| match poll() {
+        Some(name) => RunError {
+            message: format!("interrupted ({name}) during the setup; nothing was sent"),
+            code: INTERRUPTED,
+        },
+        None => e,
     };
     // D63: the embedder first, so missing or tampered weights stop the serve with nothing sent.
     let choice = Choice {
@@ -194,12 +206,17 @@ pub(crate) fn run_with(
             } else {
                 RunError::from(message)
             }
-        })?;
+        })
+        .map_err(or_interrupted)?;
     let client = crate::build::client(args.replay.as_deref(), lookup)
-        .map_err(|e| errors.refuse("client", None, format!("{e}; nothing was sent")))?;
+        .map_err(|e| errors.refuse("client", None, format!("{e}; nothing was sent")))
+        .map_err(or_interrupted)?;
     let key = (hooks.key)()
-        .map_err(|e| errors.refuse("store-key", None, format!("{e}; nothing was sent")))?;
-    check_store_holds_no_key(&args.store, &key)?;
+        .map_err(|e| errors.refuse("store-key", None, format!("{e}; nothing was sent")))
+        .map_err(or_interrupted)?;
+    check_store_holds_no_key(&args.store, &key)
+        .map_err(RunError::from)
+        .map_err(or_interrupted)?;
     let env = ServeEnv {
         client,
         embedder: selected.embedder,
@@ -249,7 +266,10 @@ fn open_serve_print(
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .map_err(|e| format!("tokio runtime: {}; nothing was sent", safe_chain(&e)))?;
+        .map_err(|e| {
+            let message = format!("tokio runtime: {}; nothing was sent", safe_chain(&e));
+            errors.refuse("runtime", Some(&key), message)
+        })?;
     let store = CacheStore::new(&args.store, key.clone());
     let ran = runtime.block_on(async {
         let stop = async move {
