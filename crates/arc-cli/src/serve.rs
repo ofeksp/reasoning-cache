@@ -42,8 +42,8 @@ use crate::build::{
 use crate::embedder::{Choice, ServeSetup};
 use crate::input::{read_bounded, read_bounded_bytes, read_trusted_bytes};
 use crate::note;
-pub(crate) use output::escaped_cut;
-use output::{Report, serve_error_message, write_report};
+use output::{Report, write_report};
+pub(crate) use output::{escaped_cut, serve_error_message};
 
 /// What `arc serve` read before the store-path checks.
 #[derive(Debug)]

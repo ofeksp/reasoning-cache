@@ -12,11 +12,13 @@
 
 mod args;
 mod build;
+mod calibrate;
 mod embedder;
 mod env;
 mod input;
 mod serve;
 mod show;
+mod solve;
 mod trace;
 
 use std::ffi::OsString;
@@ -25,7 +27,7 @@ use std::process::ExitCode;
 
 use arc_build::display_safe;
 
-use crate::args::{BUILD_HELP, Command, SERVE_HELP, USAGE, parse};
+use crate::args::{BUILD_HELP, CALIBRATE_HELP, Command, SERVE_HELP, SOLVE_HELP, USAGE, parse};
 pub use crate::build::build_env;
 pub use crate::env::Env;
 
@@ -107,6 +109,24 @@ pub fn run(args: Vec<OsString>, env: &Env) -> ExitCode {
                 });
             if let Err(e) = result {
                 note(&format!("arc serve: {}", e.message));
+                return ExitCode::from(e.code);
+            }
+        }
+        Command::CalibrateHelp => say(CALIBRATE_HELP),
+        Command::Calibrate(calibrate_args) => {
+            let result = (env.check().map_err(build::RunError::from))
+                .and_then(|()| calibrate::run(&calibrate_args, &lookup));
+            if let Err(e) = result {
+                note(&format!("arc calibrate: {}", e.message));
+                return ExitCode::from(e.code);
+            }
+        }
+        Command::SolveHelp => say(SOLVE_HELP),
+        Command::Solve(solve_args) => {
+            let result = (env.check().map_err(build::RunError::from))
+                .and_then(|()| solve::run(&solve_args, &lookup));
+            if let Err(e) = result {
+                note(&format!("arc solve: {}", e.message));
                 return ExitCode::from(e.code);
             }
         }

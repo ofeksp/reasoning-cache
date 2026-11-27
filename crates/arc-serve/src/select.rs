@@ -8,7 +8,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arc_build::EntryRecord;
+use arc_build::store::StoredEntry;
 use arc_core::{DescriptionRegistry, RegistryError, meets_threshold};
+use arc_embed::Embedder;
 
 use crate::{Calibration, Reason};
 
@@ -57,21 +59,115 @@ pub fn score_keys(
     registry: &DescriptionRegistry<Arc<EntryRecord>>,
     question: &str,
 ) -> Result<Scores, RegistryError> {
+    let (keys, entries) = grouped(registry, question, |r| r.template.as_str())?;
+    let entries = entries.into_iter().map(Arc::clone).collect();
+    Ok(Scores { keys, entries })
+}
+
+/// [`score_keys`]'s scoring, shared with [`InspectedKeys`]: every key of `registry` scored
+/// against `question` (one embedding, no threshold), in registration order, each key's entry
+/// the index of the first key whose item has the same `template`; and the items of those
+/// first keys, in order.
+fn grouped<'r, T>(
+    registry: &'r DescriptionRegistry<T>,
+    question: &str,
+    template: impl Fn(&T) -> &str,
+) -> Result<(Vec<Score>, Vec<&'r T>), RegistryError> {
     let found = registry.search(question, registry.len())?;
     let by_key: HashMap<&str, f32> = found.iter().map(|r| (r.description, r.score)).collect();
-    let mut entries: Vec<Arc<EntryRecord>> = Vec::new();
+    let mut entries: Vec<&T> = Vec::new();
     let mut index: HashMap<&str, usize> = HashMap::new();
     let mut keys = Vec::with_capacity(registry.len());
     for (description, record) in registry.iter() {
         let next = entries.len();
-        let entry = *index.entry(record.template.as_str()).or_insert(next);
+        let entry = *index.entry(template(record)).or_insert(next);
         if entry == next {
-            entries.push(Arc::clone(record));
+            entries.push(record);
         }
         let score = by_key.get(description).copied().unwrap_or(f32::NAN);
         keys.push(Score { entry, score });
     }
-    Ok(Scores { keys, entries })
+    Ok((keys, entries))
+}
+
+/// IS1's best and runner-up entries over `keys` of `entries` entries (D67 c, D2): an entry's
+/// score is the better of its keys (two keys of one entry never compete); the earlier entry
+/// keeps a tie; a NaN never displaces a number. Shared by [`Scores::select`] and
+/// [`InspectedKeys::best`].
+fn ranked(keys: &[Score], entries: usize) -> (Option<Score>, Option<Score>) {
+    let mut by_entry = vec![f32::NAN; entries];
+    for key in keys {
+        if let Some(s) = by_entry.get_mut(key.entry) {
+            *s = s.max(key.score);
+        }
+    }
+    let better = |best: Option<Score>, entry: usize, score: f32| match best {
+        Some(b) if !b.score.is_nan() && score.partial_cmp(&b.score) != Some(Ordering::Greater) => {
+            Some(b)
+        }
+        _ => Some(Score { entry, score }),
+    };
+    let best = (by_entry.iter().enumerate()).fold(None, |b, (i, &s)| better(b, i, s));
+    let runner_up = (by_entry.iter().enumerate())
+        .filter(|&(i, _)| best.is_some_and(|b| b.entry != i))
+        .fold(None, |b, (i, &s)| better(b, i, s));
+    (best, runner_up)
+}
+
+/// IS1's scoring of a store read by [`arc_build::CacheStore::inspect`] (M5/10b2 B6, `arc
+/// calibrate`; D69 b): the entries' keys (each entry's template, then its seed query, the
+/// order `CacheStore::load` registers them in) embedded once, and a question scored against
+/// them by the code [`score_keys`] runs, so [`Self::best`] is the `best` that
+/// [`Scores::select`] gives on the same vectors. Read-only: nothing is loaded, compiled or run.
+#[derive(Debug)]
+pub struct InspectedKeys {
+    /// Each key with its entry's template (the grouping [`score_keys`] uses).
+    registry: DescriptionRegistry<String>,
+    entries: usize,
+}
+
+impl InspectedKeys {
+    /// Embeds `entries`' keys with `embedder`, as `CacheStore::load` registers them.
+    ///
+    /// # Errors
+    /// [`RegistryError::Embed`] if embedding a key fails, [`RegistryError::Duplicate`] for a
+    /// key given twice (the loader refuses that store too).
+    ///
+    /// # Blocking
+    /// Calls the synchronous embedder.
+    pub fn new(
+        embedder: Arc<dyn Embedder>,
+        entries: &[StoredEntry],
+    ) -> Result<Self, RegistryError> {
+        // `search` ignores the registry's threshold; any valid value will do.
+        let mut registry = DescriptionRegistry::new(embedder, 0.0)?;
+        for e in entries {
+            registry.register(e.template.clone(), e.template.clone())?;
+            registry.register(e.query.clone(), e.template.clone())?;
+        }
+        Ok(Self {
+            registry,
+            entries: entries.len(),
+        })
+    }
+
+    /// The number of entries.
+    pub fn entries(&self) -> usize {
+        self.entries
+    }
+
+    /// The best entry for `question` (its index and score, the better of its keys), as
+    /// [`Selection::best`]; `None` without entries.
+    ///
+    /// # Errors
+    /// [`RegistryError::Embed`] if embedding the question fails.
+    ///
+    /// # Blocking
+    /// Calls the synchronous embedder.
+    pub fn best(&self, question: &str) -> Result<Option<Score>, RegistryError> {
+        let (keys, entries) = grouped(&self.registry, question, String::as_str)?;
+        Ok(ranked(&keys, entries.len()).0)
+    }
 }
 
 impl Scores {
@@ -97,25 +193,7 @@ impl Scores {
     /// `min_margin` of it (`!meets_threshold(lead, min_margin)`) → `ambiguous-match`; else the
     /// best entry. A NaN score never matches.
     pub fn select(&self, calibration: &Calibration) -> Selection<'_> {
-        let mut by_entry = vec![f32::NAN; self.entries.len()];
-        for key in &self.keys {
-            if let Some(s) = by_entry.get_mut(key.entry) {
-                *s = s.max(key.score);
-            }
-        }
-        // The earlier entry keeps a tie; a NaN never displaces a number.
-        let better = |best: Option<Score>, entry: usize, score: f32| match best {
-            Some(b)
-                if !b.score.is_nan() && score.partial_cmp(&b.score) != Some(Ordering::Greater) =>
-            {
-                Some(b)
-            }
-            _ => Some(Score { entry, score }),
-        };
-        let best = (by_entry.iter().enumerate()).fold(None, |b, (i, &s)| better(b, i, s));
-        let runner_up = (by_entry.iter().enumerate())
-            .filter(|&(i, _)| best.is_some_and(|b| b.entry != i))
-            .fold(None, |b, (i, &s)| better(b, i, s));
+        let (best, runner_up) = ranked(&self.keys, self.entries.len());
         let margin = best.zip(runner_up).map(|(b, r)| b.score - r.score);
         let outcome = match (best, margin) {
             (None, _) => Err(Reason::NoEntry),

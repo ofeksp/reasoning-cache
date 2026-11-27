@@ -52,7 +52,7 @@ pub(crate) struct Choice<'a> {
     pub(crate) replay: Option<&'a Path>,
     /// `--embedding-dim`.
     pub(crate) dim: usize,
-    /// `--record-embeddings DIR` (`arc build` only).
+    /// `--record-embeddings DIR` (`arc build` and `arc calibrate`).
     pub(crate) record: Option<&'a Path>,
 }
 
@@ -99,6 +99,20 @@ pub(crate) fn setup_serve(
         None,
         lookup,
     )
+}
+
+/// Sets up `arc calibrate`'s embedder (M5/10b2 B6): [`setup_calibrate`]; tests inject one.
+pub(crate) type CalibrateSetup<'a> =
+    &'a dyn Fn(&Choice<'_>, &Path, &dyn Fn(&str) -> Option<String>) -> Result<Selected, String>;
+
+/// The embedder of `arc calibrate` on the store `store_dir` (D63 as for `arc build`, recording
+/// included: `--record-embeddings` is checked against the weights and the store as a build's).
+pub(crate) fn setup_calibrate(
+    choice: &Choice<'_>,
+    store_dir: &Path,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Selected, String> {
+    select(choice, Some(store_dir), lookup)
 }
 
 /// [`setup`]'s rule; `store_dir` is checked against `--record-embeddings` when recording.
