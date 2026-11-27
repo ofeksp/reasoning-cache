@@ -187,13 +187,13 @@ ok "A4: reviewer row" 'has "agent=arev1 role=reviewer-rust pr=301 peak=1000 fina
 ok "A4: no meta -> unknown, no PR -> -" 'has "agent=anometa role=unknown pr=- peak=500 final=500 turns=1 wall_min=0.5 mark_ready=-"'
 ok "dates: agents just outside --since/--until left out" '! grep -q "aold\|anew" <<<"$out"'
 ok "A5: PR summary (markers, last marker to merge, gate on the merged head)" \
-  'has "pr=301 markers=3 last_marker_to_merge_min=120.0 gate_s=701.7 triage_rows_skipped=1"'
+  'has "pr=301 markers=3 last_marker_to_merge_min=120.0 gate_s=701.7 triage_rows_skipped=1 code=yes"'
 ok "A5: marker 1 (later reports, reports after the next marker not counted)" \
   'has "pr=301 marker=1 token=r1 codex=20.0 triage=30.0 gate=- spec=10.0 tests=- rust=5.0 security=-"'
 ok "A5: marker 2 (<type>-reviewer, security review, failed gate on old head is still a gate report)" \
   'has "pr=301 marker=2 token=r2 codex=- triage=- gate=15.0 spec=- tests=9.0 rust=6.0 security=3.0"'
 ok "A5: marker 3 (round-<n> and test review forms)" 'has "pr=301 marker=3 token=r3 codex=- triage=- gate=90.0 spec=- tests=30.0 rust=20.0 security=-"'
-ok "A5: second PR (same-second report counts as 0.0; gate total only from the phase-times header)" 'has "pr=302 markers=1 last_marker_to_merge_min=180.0 gate_s=- triage_rows_skipped=0" && has "pr=302 marker=1 token=r1 codex=10.0 triage=- gate=120.0 spec=- tests=- rust=0.0 security=-"'
+ok "A5: second PR (same-second report counts as 0.0; gate total only from the phase-times header)" 'has "pr=302 markers=1 last_marker_to_merge_min=180.0 gate_s=- triage_rows_skipped=0 code=yes" && has "pr=302 marker=1 token=r1 codex=10.0 triage=- gate=120.0 spec=- tests=- rust=0.0 security=-"'
 ok "dates: PRs merged just outside the range left out" '! grep -q "pr=300\|pr=303" <<<"$out"'
 ok "A6: rust (de-duplicated, only-source, fix and defer)" 'has "source=rust raised=2 only=1 fix=1 dismiss=0 defer=1 other=0"'
 ok "A6: security (a row without outer pipes still counts)" 'has "source=security raised=2 only=1 fix=1 dismiss=0 defer=1 other=0"'
@@ -207,7 +207,7 @@ ok "A8: skipped triage rows reported on stderr" 'grep -qx "agent-stats: PR #301:
 ok "A7: implementer totals (median, p75, max)" \
   'has "role=implementer agents=2 peak_median=25652.5 peak_p75=38328.8 peak_max=51005 turns_median=3 wall_min_median=50.0"'
 ok "A7: all-roles totals" 'has "role=all agents=4 peak_median=750 peak_p75=13501.2 peak_max=51005 turns_median=1.5 wall_min_median=17.5"'
-ok "A7: PR totals" 'has "prs=2 markers_median=2 last_marker_to_merge_min_median=150.0 last_marker_to_merge_min_p75=165.0 gate_s_median=701.7"'
+ok "A7: PR totals" 'has "prs=2 other_prs=0 markers_median=2 last_marker_to_merge_min_median=150.0 last_marker_to_merge_min_p75=165.0 gate_s_median=701.7"'
 ok "A7: marker-to-report medians per source" \
   'has "marker_to_report_min_median codex=15.0 triage=30.0 gate=90.0 spec=10.0 tests=19.5 rust=5.5 security=3.0"'
 ok "A10: gh called only for reads (pr list, pr view)" '! grep -qv "^pr list \|^pr view " "$STUB_DIR/calls"'
@@ -224,18 +224,18 @@ ok "--until defaults to today: exit 0, aold out, anew in only from 2026-11-28" \
 # ---------------------------------------------------------------- --pr mode
 stub; run --pr 301 --pr 999
 ok "A2: --pr: the PRs' agents only, unmerged PR included" \
-  '[[ $got == 0 ]] && grep -q "^agent=aimpl1 " <<<"$out" && grep -q "^agent=arev1 " <<<"$out" && ! grep -q "aimpl2\|anometa" <<<"$out" && has "pr=999 markers=0 last_marker_to_merge_min=- gate_s=- triage_rows_skipped=0"'
+  '[[ $got == 0 ]] && grep -q "^agent=aimpl1 " <<<"$out" && grep -q "^agent=arev1 " <<<"$out" && ! grep -q "aimpl2\|anometa" <<<"$out" && has "pr=999 markers=0 last_marker_to_merge_min=- gate_s=- triage_rows_skipped=0 code=no"'
 ok "A2: --pr makes no gh pr list call" '! grep -q "^pr list" "$STUB_DIR/calls"'
 
 # ---------------------------------------------------------------- empty range
 stub; run --since 2030-01-01 --until 2030-01-02
 ok "A7: no data prints -, never 0" \
-  '[[ $got == 0 ]] && has "role=all agents=0 peak_median=- peak_p75=- peak_max=- turns_median=- wall_min_median=-" && has "prs=0 markers_median=- last_marker_to_merge_min_median=- last_marker_to_merge_min_p75=- gate_s_median=-"'
+  '[[ $got == 0 ]] && has "role=all agents=0 peak_median=- peak_p75=- peak_max=- turns_median=- wall_min_median=-" && has "prs=0 other_prs=0 markers_median=- last_marker_to_merge_min_median=- last_marker_to_merge_min_p75=- gate_s_median=-"'
 
 # ---------------------------------------------------------------- --compare
 stub; run --compare 2026-11-20..2026-11-22 2026-11-23..2026-11-27
 ok "A3: compare: exit 0, side by side with difference" \
-  '[[ $got == 0 ]] && has "role.implementer.agents a=2 b=0 diff=-2" && has "role.all.peak_max a=51005 b=500 diff=-50505" && has "pr.markers_median a=- b=2 diff=-" && has "role.unknown.agents a=0 b=1 diff=1"'
+  '[[ $got == 0 ]] && has "role.implementer.agents a=2 b=0 diff=-2" && has "role.all.peak_max a=51005 b=500 diff=-50505" && has "pr.markers_median a=- b=2 diff=-" && has "pr.other_prs a=0 b=0 diff=0" && has "role.unknown.agents a=0 b=1 diff=1"'
 
 # ---------------------------------------------------------------- shell text, roles, record order
 cat >"$t/quote.py" <<'PY'
@@ -261,6 +261,164 @@ ok "dates: an agent belongs to its first record's day; wall time to its last rec
 stub; run --pr "$CANARY"
 ok "A9: a bad argument is not echoed" '[[ $got == 64 ]] && ! grep -qF "$CANARY" <<<"$err"'
 
+# ---------------------------------------------------------------- command substitutions (A4)
+# Each form decides the result alone: PR 301 ties PR 302's two votes (lowest wins) only with both
+# substitutions counted, and each excluded text would add a mark-ready call.
+cat >"$t/subst.py" <<'PY'
+T("s", "asubst", [
+    user("2026-11-26T00:00:00Z"),
+    asst("2026-11-26T00:01:00Z", "x1", (3, 0, 0),
+         'head="$(scripts/wait-pr 301 --ready r1)"',
+         'n="`scripts/mark-ready 301 r9`"; echo "$n"',
+         "gh pr view 302; gh pr view 302 --json body",
+         "echo '$(scripts/mark-ready 217 r1)' # $(scripts/mark-ready 219 r1)",
+         "echo \"$(cat <<'EOF'\nscripts/mark-ready 218 r1 (see $(scripts/mark-ready 218 r2))\nEOF\n)\""),
+], meta="implementer")
+PY
+gen "$t/subst" "$t/subst.py"
+stub; ARC_STATS_PROJECTS="$t/subst" run --since 2026-11-20 --until 2026-11-27
+ok "A4: invocations inside \$(...), backticks and assignments count; single quotes, comments and heredocs do not" \
+  'has "agent=asubst role=implementer pr=301 peak=3 final=3 turns=1 wall_min=1.0 mark_ready=r9@3"'
+
+# ---------------------------------------------------------------- tokens, records, timestamps
+# The mark-ready token rule reads the same table as mark-ready.test.sh and wait-pr.test.sh.
+python3 -I - "$here/tokens.txt" >"$t/tok.py" <<'PY'
+import sys
+calls, want = [], []
+for line in open(sys.argv[1]):
+    v, _, tok = line.rstrip("\n").partition("\t")
+    if v not in ("accept", "refuse") or tok == "(empty)":
+        continue
+    calls.append("scripts/mark-ready 401 %s" % tok)
+    want.append(tok if v == "accept" else "?")
+print("T('s', 'atok', [user('2026-11-21T00:00:00Z'), asst('2026-11-21T00:01:00Z', 'm', (5, 0, 0), *%r)])" % (calls,))
+print("WANT = %r" % ",".join(w + "@5" for w in want))
+PY
+want_tok="$(python3 -I -c 'import sys; exec(open(sys.argv[1]).read().split("\n")[1]); print(WANT)' "$t/tok.py")"
+cat >>"$t/tok.py" <<'PY'
+T("s", "afirst", [{"type": "system", "timestamp": "2026-11-19T00:00:00Z"}, user("2026-11-21T00:30:00Z"),
+                  asst("2026-11-21T00:40:00Z", "m", (1, 0, 0)), {"type": "system", "timestamp": "2026-11-21T09:00:00Z"}])
+T("s", "aoffset", [user("2026-11-21T01:00:00+02:00"), asst("2026-11-21T01:05:00+02:00", "m", (1, 0, 0))])
+T("s", "anlast", [user("2026-11-21T02:00:00Z"), asst("2026-11-21T02:03:00Z", "m", (2, 0, 0))], raw_tail="{broken\n")
+PY
+gen "$t/tok" "$t/tok.py"
+stub; ARC_STATS_PROJECTS="$t/tok" run --since 2026-11-21 --until 2026-11-21
+ok "A4: every token of tokens.txt: accepted ones print, refused ones (r1ab, r1A, ...) print ?" \
+  '[[ -n "$want_tok" ]] && grep -q "?@5" <<<"$want_tok" && has "agent=atok role=unknown pr=401 peak=5 final=5 turns=1 wall_min=1.0 mark_ready=$want_tok"'
+ok "A8: first record and wall time use user/assistant records only (system records ignored)" \
+  'has "agent=afirst role=unknown pr=- peak=1 final=1 turns=1 wall_min=10.0 mark_ready=-"'
+ok "dates: an offset timestamp is converted to UTC for the range" '! grep -q "agent=aoffset" <<<"$out"'
+ok "A8: a non-JSON last line ending in a newline only warns" \
+  '[[ $got == 0 ]] && has "agent=anlast role=unknown pr=- peak=2 final=2 turns=1 wall_min=3.0 mark_ready=-" && grep -q "warning: incomplete last line skipped in .*agent-anlast.jsonl" <<<"$err"'
+stub; ARC_STATS_PROJECTS="$t/tok" run --since 2026-11-20 --until 2026-11-20
+ok "dates: the offset agent belongs to its UTC day" 'grep -q "^agent=aoffset .* wall_min=5.0 " <<<"$out"'
+
+# ---------------------------------------------------------------- markers, sources, triage, gate, code PRs
+GATE() { printf '**gate-pr:** `scripts/gate %s` **%s** on head `%s`\n\n```\n[gate:%s] phase times, slowest first (total %s):\n```%s' "$1" "$2" "$3" "$1" "$4" "${5:-}"; }
+HDR='| # | Source | Finding | Disposition |
+|---|---|---|---|'
+TRIAGE401="## Lead triage, round 1
+$HDR
+| A1 | rust m1 | five | cells $CANARY | fix |
+| A2 | security m1 | ok | defer |
+
+later prose
+| x | spec m9 | not the table | fix |
+| # | Source | Finding | Disposition | Ref |
+|---|---|---|---|---|
+| B1 | codex b1 | other header | fix | x |
+|#|Source|Finding|Disposition|
+|---|---|---|---|
+| B2 | codex b2 | spaced header | fix |
+
+Example (literal):
+\`\`\`markdown
+$HDR
+| E1 | rust m7 | example | fix |
+\`\`\`
+~~~
+$HDR
+| E2 | spec m8 | example | fix |
+~~~"
+{
+  cm 2026-11-23T08:00:00Z "ready $A r1"
+  cm 2026-11-23T08:01:00Z "ready $A draft"
+  cm 2026-11-23T08:01:00Z "ready $A $FAKEKEY"
+  cm 2026-11-23T08:01:00Z "ready $A r1 please"
+  cm 2026-11-23T08:01:00Z "ready abc r2"
+  cm 2026-11-23T08:01:00Z "ready ${A}a r2"
+  cm 2026-11-23T08:01:00Z "ready $A r1ab"
+  cm 2026-11-23T08:02:00Z "Some notes first
+## reviewer-rust, PR #401"
+  cm 2026-11-23T08:02:00Z "Re: the codex review above"
+  cm 2026-11-23T08:02:00Z "I will post the lead triage later"
+  cm 2026-11-23T08:02:00Z "Notes on the rust review"
+  cm 2026-11-23T08:02:00Z "See gate-pr: below"
+  cm 2026-11-23T08:02:00Z "## The spec review is late"
+  cm 2026-11-23T08:02:00Z "## Rust very long quality review"
+  cm 2026-11-23T08:07:00Z "**Spec review, round 1, PR #401 x**"
+  cm 2026-11-23T09:00:00Z "ready $B r2"
+  cm 2026-11-23T09:04:00Z "## Rust quality review: PR #401"
+  cm 2026-11-23T09:05:00Z "## Spec review of $B (reviewer-spec)"
+  cm 2026-11-23T10:00:00Z "ready $B r3"
+  cm 2026-11-23T10:03:00Z "## Round-1 Rust review"
+  cm 2026-11-23T10:06:00Z "Spec review"
+  cm 2026-11-23T11:00:00Z "ready $B r4"
+  cm 2026-11-23T11:02:00Z "## Rust review (reviewer-rust), PR #401"
+  cm 2026-11-23T11:08:00Z "## Security review, PR #401"
+  cm 2026-11-23T11:09:00Z "## tests-reviewer round 2"
+  cm 2026-11-23T12:00:00Z "ready $B r5"
+  cm 2026-11-23T12:01:00Z "## reviewer-rust · PR #401"
+  cm 2026-11-23T12:03:00Z "## Test review round 3"
+  cm 2026-11-23T12:03:30Z "## reviewer-tests, PR #401
+$HDR
+| T1 | tests m1 | in a reviewer report | fix |"
+  cm 2026-11-23T12:04:00Z "## Codex review (gpt-6.2-astra, pr): pr-401"
+  cm 2026-11-23T12:05:00Z "$TRIAGE401"
+  cm 2026-11-23T12:06:00Z "$(GATE full FAILED "$B" 50.0s '
+  tests PASSED before the failure')"
+} | jq -s --arg h "$B" '{number: 401, state: "MERGED", mergedAt: "2026-11-23T13:00:00Z", headRefOid: $h, comments: .}' >"$t/pr-401.json"
+cm 2026-11-24T10:00:00Z "$(GATE full PASSED "$A" 77.0s)" | jq -s --arg h "$A" '{number: 402, state: "OPEN", mergedAt: null, headRefOid: $h, comments: .}' >"$t/pr-402.json"
+cm 2026-11-24T10:00:00Z "$(GATE docs PASSED "$A" 1.0s)" | jq -s --arg h "$A" '{number: 403, state: "MERGED", mergedAt: "2026-11-24T10:01:00Z", headRefOid: $h, comments: .}' >"$t/pr-403.json"
+{ cm 2026-11-24T09:00:00Z "ready $A r1"; cm 2026-11-24T10:00:00Z "$(GATE docs PASSED "$A" 2.0s)"; } |
+  jq -s --arg h "$A" '{number: 404, state: "MERGED", mergedAt: "2026-11-24T10:01:00Z", headRefOid: $h, comments: .}' >"$t/pr-404.json"
+cm 2026-11-24T10:00:00Z "$(GATE full PASSED "$A" 600.0s)" | jq -s --arg h "$A" '{number: 405, state: "MERGED", mergedAt: "2026-11-24T10:30:00Z", headRefOid: $h, comments: .}' >"$t/pr-405.json"
+stub; ARC_STATS_PROJECTS="$t/subst" run --pr 401 --pr 402 --pr 403 --pr 404 --pr 405
+ok "A5: markers: whole body, exactly 40 hex, a token matching the pattern; a key-shaped token is no marker" \
+  '[[ $got == 0 ]] && has "pr=401 markers=5 last_marker_to_merge_min=60.0 gate_s=- triage_rows_skipped=1 code=yes"'
+ok "A5: first line only, starts-with rules; the bold **Spec review, ...** form alone in its window" \
+  'has "pr=401 marker=1 token=r1 codex=- triage=- gate=- spec=7.0 tests=- rust=- security=-"'
+ok "A5: <type> <word> review (Rust quality review) and <sha> (reviewer-spec) forms alone" \
+  'has "pr=401 marker=2 token=r2 codex=- triage=- gate=- spec=5.0 tests=- rust=4.0 security=-"'
+ok "A5: round-<n> form and a plain Spec review line alone" \
+  'has "pr=401 marker=3 token=r3 codex=- triage=- gate=- spec=6.0 tests=- rust=3.0 security=-"'
+ok "A5: (reviewer-rust), Security review and <type>-reviewer forms alone" \
+  'has "pr=401 marker=4 token=r4 codex=- triage=- gate=- spec=- tests=9.0 rust=2.0 security=8.0"'
+ok "A5: reviewer-<type>, Test review, codex, triage and gate forms" \
+  'has "pr=401 marker=5 token=r5 codex=4.0 triage=5.0 gate=6.0 spec=- tests=3.0 rust=1.0 security=-"'
+ok "A6: Lead-triage comments only, exact header, the table ends at a non-row, 5 cells skipped, fenced tables ignored" \
+  'has "source=security raised=1 only=1 fix=0 dismiss=0 defer=1 other=0" && ! grep -q "^source=\(tests\|spec\|codex\|rust\|other\) " <<<"$out" && has "skipped_rows pr=401 count=1"'
+ok "A5: gate_s only for a merged PR, and only from a first line that says PASSED" \
+  'has "pr=402 markers=0 last_marker_to_merge_min=- gate_s=- triage_rows_skipped=0 code=no"'
+ok "A7: a PR is a code PR by its [gate:full] merge gate, else by its markers" \
+  'has "pr=403 markers=0 last_marker_to_merge_min=- gate_s=1.0 triage_rows_skipped=0 code=no" && has "pr=404 markers=1 last_marker_to_merge_min=61.0 gate_s=2.0 triage_rows_skipped=0 code=no" && has "pr=405 markers=0 last_marker_to_merge_min=- gate_s=600.0 triage_rows_skipped=0 code=yes"'
+ok "A7: PR totals over the code PRs only, the others counted" \
+  'has "prs=2 other_prs=3 markers_median=2.5 last_marker_to_merge_min_median=60.0 last_marker_to_merge_min_p75=60.0 gate_s_median=600.0"'
+
+# ---------------------------------------------------------------- closed stdout (| head)
+python3 -I - "$t/many" <<'PY'
+import json, os, sys
+d = os.path.join(sys.argv[1], "s", "subagents"); os.makedirs(d)
+for i in range(3000):
+    with open(os.path.join(d, "agent-a%04d.jsonl" % i), "w") as f:
+        f.write(json.dumps({"type": "user", "timestamp": "2026-11-21T00:00:00Z"}) + "\n")
+PY
+stub; echo '[]' >"$STUB_DIR/prs.json"
+set +e; first="$(cd "$t/cwd" && ARC_STATS_PROJECTS="$t/many" "$script" --since 2026-11-21 --until 2026-11-21 2>"$t/err" | head -1)"; set -e
+out="$first"; err="$(cat "$t/err")"; printf '%s\n%s\n' "$out" "$err" >>"$t/all-output"
+ok "a closed stdout (| head) ends quietly" '[[ "$first" == "== per agent ==" && -z "$err" ]]'
+rm -rf "$t/many"
+
 # ---------------------------------------------------------------- A12
 stub; jq -n '[range(1000) | {number: (.+1), mergedAt: "2026-11-21T00:00:00Z"}]' >"$STUB_DIR/prs.json"
 run --since 2026-11-20 --until 2026-11-27
@@ -269,6 +427,9 @@ ok "A12: a list that reaches the limit fails clearly, no table" '[[ $got != 0 ]]
 # ---------------------------------------------------------------- gh failures
 stub; touch "$STUB_DIR/fail-pr"; run --pr 301
 ok "A8: gh pr view failure names the PR, no table" '[[ $got != 0 ]] && no_table && grep -q "PR #301" <<<"$err"'
+stub; printf 'HTTP 404: no comment "%s %s"\n' "$CANARY" "$FAKEKEY" >"$STUB_DIR/fail-pr"; run --pr 301
+ok "A9: gh's own stderr is never printed; the error names the PR, gh's exit status and GH_REPO" \
+  '[[ $got == 1 ]] && no_table && grep -q "PR #301" <<<"$err" && grep -q "exit 1" <<<"$err" && grep -q GH_REPO <<<"$err" && ! grep -qF "$CANARY" <<<"$err" && ! grep -q "HTTP 404" <<<"$err"'
 stub; touch "$STUB_DIR/fail"; run --since 2026-11-20 --until 2026-11-27
 ok "A8: gh pr list failure exits non-zero, no table" '[[ $got != 0 ]] && no_table'
 
@@ -281,6 +442,13 @@ bad usage 'T("s", "ab1", [user("2026-11-21T00:00:00Z"), {"type": "assistant", "t
 run --since 2026-11-20 --until 2026-11-27
 ok "A8: usage missing cache_read_input_tokens: file, line, field; no table" \
   '[[ $got != 0 ]] && no_table && grep -qF "$t/bad/s/subagents/agent-ab1.jsonl" <<<"$err" && grep -q "line 2" <<<"$err" && grep -q cache_read_input_tokens <<<"$err"'
+bad nocc 'T("s", "ab1c", [user("2026-11-21T00:00:00Z"), {"type": "assistant", "timestamp": "2026-11-21T00:01:00Z", "message": {"id": "x", "usage": {"input_tokens": 1, "cache_read_input_tokens": 2}}}])'
+run --since 2026-11-20 --until 2026-11-27
+ok "A8: usage missing cache_creation_input_tokens names that field (no traceback)" \
+  '[[ $got == 1 ]] && no_table && grep -q "agent-ab1c.jsonl: line 2: usage lacks field cache_creation_input_tokens" <<<"$err" && ! grep -q Traceback <<<"$err"'
+bad nullusage 'T("s", "ab1n", [user("2026-11-21T00:00:00Z"), {"type": "assistant", "timestamp": "2026-11-21T00:01:00Z", "message": {"id": "x", "usage": None}}])'
+run --since 2026-11-20 --until 2026-11-27
+ok "A8: usage: null is not an object" '[[ $got == 1 ]] && no_table && grep -q "agent-ab1n.jsonl: line 2: field usage is not an object" <<<"$err"'
 bad nonjson 'T("s", "ab2", [user("2026-11-21T00:00:00Z"), "{not json " + C, asst("2026-11-21T00:01:00Z", "x", (1, 2, 3))])'
 run --since 2026-11-20 --until 2026-11-27
 ok "A8: non-JSON middle line: file and line; no table" \
@@ -326,11 +494,24 @@ gen "$cfg/projects/$key" "$t/loc.py"
 sed -i.bak 's/akey/awt1/' "$t/loc.py"; gen "$cfg/projects/$key--claude-worktrees-agent-x" "$t/loc.py"
 sed -i.bak 's/awt1/aother/' "$t/loc.py"; gen "$cfg/projects/$key-other" "$t/loc.py"
 sed -i.bak 's/aother/aelse/' "$t/loc.py"; gen "$cfg/projects/-elsewhere" "$t/loc.py"
+# The script's own checkout decides the key, not the current directory: a copy of the script in
+# $repo finds $repo's transcripts from anywhere, and gh runs in that checkout; the real script run
+# from inside $repo does not.
 unset ARC_STATS_PROJECTS
+mkdir -p "$repo/scripts" "$t/ghcwd"; cp "$script" "$repo/scripts/agent-stats"
+printf '#!/usr/bin/env bash\npwd -P >>"$STUB_DIR/gh-cwd"\nexec "%s" "$@"\n' "$t/bin/gh" >"$t/ghcwd/gh"; chmod +x "$t/ghcwd/gh"
+stub; set +e; out="$(cd "$t/cwd" && PATH="$t/ghcwd:$PATH" CLAUDE_CONFIG_DIR="$cfg" "$repo/scripts/agent-stats" --since 2026-11-20 --until 2026-11-27 2>"$t/err")"; got=$?; set -e; err="$(cat "$t/err")"
+printf '%s\n%s\n' "$out" "$err" >>"$t/all-output"
+ok "location: main key and its worktree keys only, from the script's checkout (not the cwd)" \
+  '[[ $got == 0 ]] && grep -q "^agent=akey " <<<"$out" && grep -q "^agent=awt1 " <<<"$out" && ! grep -q "aother\|aelse" <<<"$out"'
+ok "location: gh runs in the script's checkout" '[[ -s "$STUB_DIR/gh-cwd" ]] && ! grep -qvxF "$(cd "$repo" && pwd -P)" "$STUB_DIR/gh-cwd"'
 stub; set +e; out="$(cd "$repo" && CLAUDE_CONFIG_DIR="$cfg" "$script" --since 2026-11-20 --until 2026-11-27 2>"$t/err")"; got=$?; set -e; err="$(cat "$t/err")"
 printf '%s\n%s\n' "$out" "$err" >>"$t/all-output"
-ok "location: main key and its worktree keys only" \
-  '[[ $got == 0 ]] && grep -q "^agent=akey " <<<"$out" && grep -q "^agent=awt1 " <<<"$out" && ! grep -q "aother\|aelse" <<<"$out"'
+ok "location: the cwd's checkout is not used" '[[ $got == 0 ]] && ! grep -q "akey\|awt1" <<<"$out"'
+mkdir -p "$t/nogit/scripts"; cp "$script" "$t/nogit/scripts/agent-stats"
+stub; set +e; out="$(cd "$repo" && CLAUDE_CONFIG_DIR="$cfg" "$t/nogit/scripts/agent-stats" --since 2026-11-20 --until 2026-11-27 2>"$t/err")"; got=$?; set -e; err="$(cat "$t/err")"
+printf '%s\n%s\n' "$out" "$err" >>"$t/all-output"
+ok "location: a script outside a git checkout says so and names ARC_STATS_PROJECTS" '[[ $got == 1 ]] && no_table && grep -q "not in a git checkout" <<<"$err" && grep -q ARC_STATS_PROJECTS <<<"$err"'
 stub; set +e; out="$(mkdir -p "$repo/sub" && cd "$repo/sub" && CLAUDE_CONFIG_DIR="$cfg" ARC_STATS_PROJECTS="$cfg/projects/-elsewhere:$cfg/projects/$key-other" "$script" --since 2026-11-20 --until 2026-11-27 2>"$t/err")"; got=$?; set -e; err="$(cat "$t/err")"
 printf '%s\n%s\n' "$out" "$err" >>"$t/all-output"
 ok "location: ARC_STATS_PROJECTS replaces the set" \

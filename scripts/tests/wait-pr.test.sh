@@ -54,7 +54,8 @@ while IFS=$'\t' read -r verdict tok; do
   if [[ "$verdict" == accept ]]; then check "token '$tok' accepted" 0 "$A" 7 --ready "$tok"
   else
     check "token '$tok' refused" 64 "" 7 --ready "$tok"
-    [[ ! -e "$STUB_DIR/calls" ]] && grep -qF 'r[0-9]+[a-z]?' "$STUB_DIR/err" && echo "ok   token '$tok': no gh call, pattern named" ||
+    [[ ! -e "$STUB_DIR/calls" ]] && grep -qxF "wait-pr: token must match ^r[0-9]+[a-z]?\$ (r1, r2, r1a): '$tok'" "$STUB_DIR/err" &&
+      echo "ok   token '$tok': no gh call, the refusal line names the pattern" ||
       { echo "FAIL token '$tok': gh called or pattern not named"; sed 's/^/     /' "$STUB_DIR/err"; fail=1; }
   fi
 done <"$here/tokens.txt"

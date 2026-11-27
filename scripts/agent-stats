@@ -12,7 +12,10 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 read -r -d '' PY <<'PY'
-import datetime as dt, glob, json, os, re, shlex, stat, subprocess, sys
+import datetime as dt, glob, json, os, re, shlex, signal, stat, subprocess, sys
+
+# A reader that closes the pipe early (`| head`) ends the program quietly, as other Unix tools.
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 
 LINE_CAP = 16 * 1024 * 1024  # a transcript line longer than this is an error (spec Bounds)
 META_CAP = 64 * 1024  # bytes of agent-<id>.meta.json read; a larger one counts as absent
@@ -33,8 +36,12 @@ LABELS = ("spec", "tests", "rust", "security", "codex", "codex-pre-ready", "othe
 DISPS = ("fix", "dismiss", "defer", "other")
 TRIAGE_HEADER = "| # | Source | Finding | Disposition |"
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
-GATE_TOTAL = re.compile(r"^\[gate:[a-z]+\] phase times[^\n]*\(total ([0-9]+(?:\.[0-9]+)?)s\)", re.M)
-MARKER = re.compile(r"ready [0-9a-f]{40} (\S+)")
+GATE_TOTAL = re.compile(r"^\[gate:([a-z]+)\] phase times[^\n]*\(total ([0-9]+(?:\.[0-9]+)?)s\)", re.M)
+# A marker is a whole comment body `ready <40-hex sha> <token>` with a valid token (A5): any
+# other `ready ...` comment is not a marker, so no other token text is ever kept or printed.
+MARKER = re.compile(r"ready [0-9a-f]{40} (r[0-9]+[a-z]?)")
+FENCE = re.compile(r"(`{3,}|~{3,})")
+MAX_NEST = 8  # command substitutions read this deep inside each other
 
 HELP = """usage: scripts/agent-stats --since <YYYY-MM-DD> [--until <YYYY-MM-DD>]
        scripts/agent-stats --pr <n> [--pr <m> ...]
@@ -60,49 +67,60 @@ Sections (key=value lines; "-" = no data, never 0):
         scripts/wait-pr <n>, scripts/review-copy <n>, scripts/codex-review pr <n> or
         gh pr <verb> <n> (ties: the lowest number; gh pr create without a number counts nothing).
         Commands are split into shell words: text inside a quoted word, a # comment or a heredoc
-        body is not a command.
+        body is not a command; a command substitution $(...) or `...` (also inside double quotes
+        or an assignment, as in head="$(scripts/wait-pr 301 --ready r1)") is read as a command.
     context = input_tokens + cache_read_input_tokens + cache_creation_input_tokens of an
         assistant record's message.usage (as scripts/context-budget); peak = largest, final =
         last. turns = distinct assistant message ids. wall_min = first to last user/assistant
-        record timestamp (in file order), minutes.
+        record timestamp (in file order), minutes. Turns count changes of message id between
+        assistant records (one message's records are consecutive), so no id is kept.
     mark_ready: <token>@<context> for each scripts/mark-ready <n> <token> call, the context of the
         assistant turn that made it; a token outside the pattern prints as "?".
-  per PR            pr markers last_marker_to_merge_min gate_s triage_rows_skipped, then one line
+  per PR            pr markers last_marker_to_merge_min gate_s triage_rows_skipped code, then one line
                     per marker: minutes from it to the first report of each source posted after
                     it and before the next marker.
-    marker: a comment whose whole body is `ready <40-hex sha> <token>`.
+    marker: a comment whose whole body is `ready <40-hex sha> <token>`, the token matching
+        ^r[0-9]+[a-z]?$; any other `ready ...` comment is not a marker.
     gate_s: the `total <s>s` of the "[gate:<level>] phase times" line in the `**gate-pr:**`
-        comment that says PASSED on the merged PR's headRefOid. A comment belongs to the marker
+        comment whose first line says PASSED on the merged PR's headRefOid (merged PRs only).
+    code: yes when that comment's level is full ([gate:full]), no for another level; with no
+        such comment, yes when the PR has a marker. A comment belongs to the marker
         window it follows in comment order (a report in the marker's second counts as 0.0).
     A comment's source is read from its first line, after stripping leading #, * and spaces,
     case-insensitively: starts with "codex review" -> codex; "lead triage" -> triage;
     "gate-pr:" -> gate; else contains reviewer-<type> or <type>-reviewer -> <type>; else starts
-    with an optional round-<n> word, then "<type> review" ("test review" -> tests); <type> is
-    spec, tests, rust or security. Other comments are ignored.
+    with an optional round-<n> word, then the type, at most one more word and "review"
+    ("test review" -> tests, "Rust quality review" -> rust); <type> is spec, tests, rust or
+    security. Other comments are ignored.
   per finding source  source raised only fix dismiss defer other, from the PRs' "Lead triage"
                     comments: tables whose header row is exactly
                     | # | Source | Finding | Disposition |
-                    (data rows may omit the outer pipes; a line without | ends the table).
+                    (data rows may omit the outer pipes; a line without | ends the table; a
+                    table inside a fenced code block, ``` or ~~~, is literal text and not read).
     The Source cell is split on commas outside parentheses; each part: starts with
     "codex (pre-ready)" -> codex-pre-ready, else its first word if spec, tests, rust, security or
     codex, else other. Labels are de-duplicated per row; only = the row has one label. The
     disposition is the first word of its cell without * and _: fix*, dismiss*/reject*, defer*,
     else other. A row with other than 4 cells is skipped and counted (skipped_rows, stderr).
   totals per role   per role and for all: agents, median/p75/max peak, median turns and wall_min;
-                    over the PRs: median markers, median and p75 last_marker_to_merge_min, median
-                    gate_s, median marker-to-report minutes per source. Median and p75 interpolate
+                    over the code PRs (code=yes; the count of the others is other_prs): median
+                    markers, median and p75 last_marker_to_merge_min, median gate_s, median
+                    marker-to-report minutes per source. Median and p75 interpolate
                     linearly between the sorted values (p75 at position 0.75 * (n - 1)).
 
 Transcripts: $CLAUDE_CONFIG_DIR/projects/<dir>/*/subagents/agent-<id>.jsonl (CLAUDE_CONFIG_DIR
-defaults to ~/.claude), for every <dir> equal to the main checkout's key (its path with every
+defaults to ~/.claude), for every <dir> equal to the main checkout's key (the main checkout of
+the git checkout this script lives in, whatever the current directory; its path with every
 character other than an ASCII letter or digit replaced by '-', as Claude Code names project
 dirs) or starting with that key followed by "--claude-worktrees-". ARC_STATS_PROJECTS, a
 colon-separated list of project directories, replaces that set.
 Transcripts are streamed line by line. Format drift exits non-zero before any table, naming the
 transcript, line and field: a usage record missing one of the three token fields, a user or
 assistant record without a parseable timestamp, a line that is not JSON or is over 16 MiB. A
-transcript's last line that is not JSON (still being written) is skipped with a warning. A gh
-failure exits non-zero naming the PR. Exit codes: 0 done, 1 error, 64 usage.
+transcript's last line that is not JSON (still being written) is skipped with a warning. gh runs
+in the script's checkout (GH_REPO=<owner>/<repo> overrides the repository); a gh failure exits
+non-zero naming the PR and gh's exit status, never gh's own message. Exit codes: 0 done, 1 error,
+64 usage (a closed stdout ends the program quietly by SIGPIPE).
 """
 
 
@@ -120,15 +138,20 @@ def project_key(path):
     return "".join(c if re.fullmatch(r"[A-Za-z0-9]", c) else "-" * (2 if ord(c) > 0xFFFF else 1) for c in path)
 
 
+CHECKOUT = None  # the directory this script's checkout is in (argv[1] of the wrapper)
+
+
 def project_dirs():
     env = os.environ.get("ARC_STATS_PROJECTS")
     if env:
         return [d for d in env.split(":") if d]
     try:
-        common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        common = subprocess.run(["git", "-C", CHECKOUT, "rev-parse", "--path-format=absolute",
+                                 "--git-common-dir"],
                                 capture_output=True, text=True, check=True).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
-        raise Fail("not in a git checkout (or set ARC_STATS_PROJECTS)")
+        raise Fail("the script is not in a git checkout: run the checkout's own scripts/agent-stats, "
+                   "or set ARC_STATS_PROJECTS (and GH_REPO)")
     key = project_key(os.path.dirname(os.path.realpath(common)))
     base = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude"), "projects")
     try:
@@ -185,12 +208,73 @@ def strip_heredocs(cmd):
     return "\n".join(out)
 
 
+def subst_end(s, i):
+    """The index of the `)` that closes the command substitution whose body starts at s[i], or
+    len(s) when it is unterminated (quotes inside it are skipped)."""
+    depth, sq, dq = 1, False, False
+    while i < len(s):
+        c = s[i]
+        if sq:
+            sq = c != "'"
+        elif c == "\\":
+            i += 1
+        elif c == "'" and not dq:
+            sq = True
+        elif c == '"':
+            dq = not dq
+        elif not dq and c == "(":
+            depth += 1
+        elif not dq and c == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return i
+
+
+def split_subst(s):
+    """(outer, bodies): the command with each command substitution, $(...) or `...` outside
+    single quotes and # comments, replaced by a space, and the substitutions' bodies."""
+    out, bodies, i, sq, dq = [], [], 0, False, False
+    while i < len(s):
+        c = s[i]
+        if sq:
+            sq = c != "'"
+        elif c == "\\":
+            out.append(s[i: i + 2])
+            i += 2
+            continue
+        elif c == "'" and not dq:
+            sq = True
+        elif c == '"':
+            dq = not dq
+        elif c == "#" and not dq and (i == 0 or s[i - 1] in " \t\n;&|("):
+            j = s.find("\n", i)
+            j = len(s) if j < 0 else j
+            out.append(s[i:j])
+            i = j
+            continue
+        elif s.startswith("$(", i) or c == "`":
+            if c == "`":
+                j = s.find("`", i + 1)
+                j = len(s) if j < 0 else j
+                bodies.append(s[i + 1: j])
+            else:
+                j = subst_end(s, i + 2)
+                bodies.append(s[i + 2: j])
+            out.append(" ")
+            i = j + 1
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out), bodies
+
+
 def words(cmd):
-    """The command's shell words (quotes removed, # comments and heredoc bodies dropped); [] when
-    it does not parse."""
+    """The shell words of a command without its substitutions (quotes removed, # comments
+    dropped); [] when it does not parse."""
     try:
-        lex = shlex.shlex(strip_heredocs(cmd), posix=True, punctuation_chars=True)
-        return list(lex)
+        return list(shlex.shlex(cmd, posix=True, punctuation_chars=True))
     except ValueError:
         return []
 
@@ -199,9 +283,11 @@ def script(w, name):
     return w == "scripts/" + name or w.endswith("/scripts/" + name)
 
 
-def calls(cmd):
-    """(PR numbers named, mark-ready tokens) of one Bash command (A4)."""
-    ws, prs, marks = words(cmd), [], []
+def calls(cmd, depth=0):
+    """(PR numbers named, mark-ready tokens) of one Bash command (A4): its own words, then the
+    commands in its substitutions. Heredoc bodies are dropped first: they are literal text."""
+    outer, bodies = split_subst(strip_heredocs(cmd))
+    ws, prs, marks = words(outer), [], []
     for i, w in enumerate(ws):
         a = ws[i + 1: i + 4] + ["", "", ""]
         if script(w, "mark-ready") and NUM.fullmatch(a[0]) and a[1]:
@@ -213,6 +299,10 @@ def calls(cmd):
             prs.append(int(a[1]))
         elif w == "gh" and a[0] == "pr" and re.fullmatch(r"[a-z][a-z-]*", a[1]) and NUM.fullmatch(a[2]):
             prs.append(int(a[2]))
+    for b in bodies if depth < MAX_NEST else []:
+        p, m = calls(b, depth + 1)
+        prs += p
+        marks += m
     return prs, marks
 
 
@@ -250,13 +340,14 @@ def agent(path, warnings):
     base = os.path.basename(path)
     aid = base[len("agent-"): -len(".jsonl")]
     a = {"id": aid if ID.fullmatch(aid) else "?", "role": role_of(path), "path": path, "first": None,
-         "last": None, "peak": None, "final": None, "ids": set(), "prs": {}, "marks": []}
+         "last": None, "peak": None, "final": None, "turns": 0, "prs": {}, "marks": []}
+    prev_id = None  # the last assistant message id: turns count its changes (no id set is kept)
     try:
         for n, raw, last in lines_of(path):
             try:
                 r = json.loads(raw)
             except (ValueError, RecursionError):
-                if last and not raw.endswith(b"\n"):
+                if last:
                     warnings.append(path)
                     continue
                 raise Fail("%s: line %d: not JSON" % (path, n))
@@ -271,11 +362,12 @@ def agent(path, warnings):
             if r["type"] != "assistant":
                 continue
             msg = r.get("message") if isinstance(r.get("message"), dict) else {}
-            if isinstance(msg.get("id"), str):
-                a["ids"].add(msg["id"])
+            if isinstance(msg.get("id"), str) and msg["id"] != prev_id:
+                a["turns"] += 1
+                prev_id = msg["id"]
             ctx = None
             u = msg.get("usage")
-            if u is not None and not isinstance(u, dict):
+            if "usage" in msg and not isinstance(u, dict):
                 raise Fail("%s: line %d: field usage is not an object" % (path, n))
             if u is not None:
                 for k in FIELDS:
@@ -300,8 +392,7 @@ def agent(path, warnings):
     except OSError as e:
         raise Fail("cannot read transcript %s: %s" % (path, e.strerror))
     a["pr"] = min(a["prs"], key=lambda p: (-a["prs"][p], p)) if a["prs"] else None
-    a["turns"] = len(a["ids"])
-    del a["ids"], a["prs"]  # only counters are kept per agent (Bounds)
+    del a["prs"]  # only counters are kept per agent (Bounds)
     return a
 
 
@@ -319,11 +410,13 @@ def load_agents():
 # ---------------------------------------------------------------- GitHub
 def gh(args, what):
     try:
-        r = subprocess.run(["gh"] + args, capture_output=True, text=True)
+        r = subprocess.run(["gh"] + args, capture_output=True, text=True,
+                           cwd=CHECKOUT if CHECKOUT and os.path.isdir(CHECKOUT) else None)
     except OSError:
         raise Fail("gh not found (%s)" % what)
-    if r.returncode != 0:
-        raise Fail("gh failed (%s)" % what)  # gh's own message is not printed: it can echo text
+    if r.returncode != 0:  # gh's own message is not printed: it can echo comment text (A9)
+        raise Fail("gh failed (%s; exit %d); gh runs in the script's checkout, set "
+                   "GH_REPO=<owner>/<repo> if it cannot tell the repository" % (what, r.returncode))
     try:
         return json.loads(r.stdout)
     except ValueError:
@@ -358,7 +451,7 @@ def source(body):
     m = re.search(r"reviewer-(spec|tests|rust|security)\b|\b(spec|tests|rust|security)-reviewer", s)
     if m:
         return m.group(1) or m.group(2)
-    m = re.match(r"(?:round-[0-9]+\s+)?(spec|tests?|rust|security) review", s)
+    m = re.match(r"(?:round-[0-9]+\s+)?(spec|tests?|rust|security)(?:\s+[a-z]+)?\s+review", s)
     if m:
         return "tests" if m.group(1) == "test" else m.group(1)
     return None
@@ -413,8 +506,17 @@ def disposition(cell):
 
 def triage_rows(body):
     """(rows, skipped): the [labels, disposition] of each data row of the body's triage tables."""
-    rows, skipped, on = [], 0, False
+    rows, skipped, on, fence = [], 0, False, None
     for line in body.split("\n"):
+        f = FENCE.match(line.strip())
+        if fence is not None:  # inside a fenced code block: literal text until its closing fence
+            if f and f.group(1)[0] == fence[0] and len(f.group(1)) >= len(fence) \
+                    and not line.strip()[len(f.group(1)):].strip():
+                fence = None
+            continue
+        if f:
+            fence, on = f.group(1), False
+            continue
         if line.strip() == TRIAGE_HEADER:
             on = True
             continue
@@ -450,7 +552,7 @@ def pr_stats(n):
     for i, (t, b) in enumerate(comments):
         m = MARKER.fullmatch(b.strip())
         if m:
-            markers.append((t, m.group(1) if TOKEN.fullmatch(m.group(1)) else "?", i))
+            markers.append((t, m.group(1), i))
     per_marker = []
     for k, (t, tok, i) in enumerate(markers):
         end = markers[k + 1][2] if k + 1 < len(markers) else len(comments)
@@ -460,7 +562,7 @@ def pr_stats(n):
             if s and s not in first:
                 first[s] = (ct - t).total_seconds() / 60
         per_marker.append((tok, first))
-    gate = None
+    gate = level = None
     rows, skipped = [], 0
     for ct, b in comments:
         s = source(b)
@@ -468,7 +570,7 @@ def pr_stats(n):
             fl = b.split("\n", 1)[0]
             m = GATE_TOTAL.search(b)
             if "PASSED" in fl and head in fl and m:
-                gate = float(m.group(1))
+                level, gate = m.group(1), float(m.group(2))
         elif s == "triage":
             r, k = triage_rows(b)
             rows += r
@@ -477,7 +579,8 @@ def pr_stats(n):
         sys.stderr.write("agent-stats: PR #%d: %d triage table row(s) skipped (wrong number of cells)\n" % (n, skipped))
     return {"n": n, "markers": per_marker,
             "to_merge": (merged - markers[-1][0]).total_seconds() / 60 if merged and markers else None,
-            "gate": gate, "rows": rows, "skipped": skipped}
+            "gate": gate, "rows": rows, "skipped": skipped,
+            "code": level == "full" if level else bool(markers)}
 
 
 # ---------------------------------------------------------------- statistics and output
@@ -517,6 +620,9 @@ def totals(agents, prs):
                 ("role.%s.peak_max" % role, max([p for p in pk if p is not None], default=None), "n"),
                 ("role.%s.turns_median" % role, q([a["turns"] for a in g], .5), "n"),
                 ("role.%s.wall_min_median" % role, q([wall(a) for a in g], .5), "m")]
+    code = [p for p in prs if p["code"]]  # PR totals: code PRs only (A7)
+    out.append(("pr.other_prs", len(prs) - len(code), "n"))
+    prs = code
     tm = [p["to_merge"] for p in prs]
     out += [("pr.prs", len(prs), "n"), ("pr.markers_median", q([len(p["markers"]) for p in prs], .5), "n"),
             ("pr.last_marker_to_merge_min_median", q(tm, .5), "m"),
@@ -542,8 +648,9 @@ def print_report(agents, prs):
             a["turns"], mins(wall(a)), marks))
     print("== per PR ==")
     for p in prs:
-        print("pr=%d markers=%d last_marker_to_merge_min=%s gate_s=%s triage_rows_skipped=%d" % (
-            p["n"], len(p["markers"]), mins(p["to_merge"]), mins(p["gate"]), p["skipped"]))
+        print("pr=%d markers=%d last_marker_to_merge_min=%s gate_s=%s triage_rows_skipped=%d code=%s" % (
+            p["n"], len(p["markers"]), mins(p["to_merge"]), mins(p["gate"]), p["skipped"],
+            "yes" if p["code"] else "no"))
         for i, (tok, first) in enumerate(p["markers"], 1):
             print("pr=%d marker=%d token=%s %s" % (p["n"], i, tok, " ".join("%s=%s" % (s, mins(first.get(s))) for s in SOURCES)))
     print("== per finding source ==")
@@ -566,7 +673,7 @@ def print_report(agents, prs):
     for role in sorted({a["role"] for a in agents}) + ["all"]:
         print("role=%s %s" % (role, " ".join("%s=%s" % (s, fmt(*t["role.%s.%s" % (role, s)])) for s in (
             "agents", "peak_median", "peak_p75", "peak_max", "turns_median", "wall_min_median"))))
-    print("prs=%s %s" % (fmt(*t["pr.prs"]), " ".join("%s=%s" % (s, fmt(*t["pr." + s])) for s in (
+    print("prs=%s other_prs=%s %s" % (fmt(*t["pr.prs"]), fmt(*t["pr.other_prs"]), " ".join("%s=%s" % (s, fmt(*t["pr." + s])) for s in (
         "markers_median", "last_marker_to_merge_min_median", "last_marker_to_merge_min_p75", "gate_s_median"))))
     print("marker_to_report_min_median %s" % " ".join(
         "%s=%s" % (s, fmt(*t["pr.marker_to_report_min_median." + s])) for s in SOURCES))
@@ -644,9 +751,11 @@ def parse(args):
 
 
 def main(argv):
-    agents_dir, args = argv[0], argv[1:]
+    global CHECKOUT
+    CHECKOUT, args = argv[0], argv[1:]
     try:
-        ROLES.update(n[: -len(".md")] for n in os.listdir(agents_dir) if n.endswith(".md"))
+        ROLES.update(n[: -len(".md")] for n in os.listdir(os.path.join(CHECKOUT, ".claude", "agents"))
+                     if n.endswith(".md"))
     except OSError:
         pass
     if args in (["-h"], ["--help"]):
@@ -679,5 +788,6 @@ def main(argv):
 sys.exit(main(sys.argv[1:]))
 PY
 
-# The checkout this script lives in names its own agent types (.claude/agents/*.md), for roles.
-exec python3 -I -c "$PY" "$(cd "$(dirname "$0")/.." && pwd)/.claude/agents" "$@"
+# The checkout this script lives in (not the current directory) gives the transcript key, the
+# repository gh reads and the agent types (.claude/agents/*.md) printed as roles.
+exec python3 -I -c "$PY" "$(cd "$(dirname "$0")/.." && pwd)" "$@"

@@ -118,7 +118,9 @@ ok "no login refused"                  '[[ $got == 1 && $(calls codex-calls) == 
 
 reset; echo "Error: usage limit reached, try later" >"$STUB_DIR/codex-fail-gpt-6.2-astra"; run pr 7
 ok "quota -> exit 75, no fallback"     '[[ $got == 75 && $(calls codex-calls) == 1 ]]'
-ok "C1: a quota failure keeps its private log too, path printed, contents not" 'log="$(ls "$cache"/*.log 2>/dev/null | head -1)"; [[ -n "$log" && "$(ls -l "$log" | cut -c1-10)" == "-rw-------" ]] && grep -qF "$log" "$STUB_DIR/err" && grep -q quota "$STUB_DIR/err" && ! grep -q "usage limit" "$STUB_DIR/err"'
+ok "C1: a quota exit keeps no log (tool output can hold secrets), says quota" '[[ -z "$(ls -A "$cache" 2>/dev/null)" ]] && grep -q quota "$STUB_DIR/err" && ! grep -q "usage limit" "$STUB_DIR/err" && ! grep -q "\.log" "$STUB_DIR/err"'
+reset; echo "Error: model gpt-6.2-astra not found" >"$STUB_DIR/codex-fail-gpt-6.2-astra"; echo "Error: usage limit reached" >"$STUB_DIR/codex-fail-gpt-6-astra"; run pr 7
+ok "C1: a quota exit on the fallback attempt keeps no log either" '[[ $got == 75 && $(calls codex-calls) == 2 && -z "$(ls -A "$cache" 2>/dev/null)" ]]'
 
 reset; echo "Error: model gpt-6.2-astra not found" >"$STUB_DIR/codex-fail-gpt-6.2-astra"; run pr 7
 ok "model unavailable -> fallback"     '[[ $got == 0 && $(calls codex-calls) == 2 ]] && tail -1 "$STUB_DIR/codex-calls" | grep -qx gpt-6-astra'
@@ -135,6 +137,26 @@ echo "Error: second run crashed" >"$STUB_DIR/codex-fail-gpt-6.2-astra"; run pr 7
 logs=("$cache"/*.log)
 ok "C1: two failed runs, same inputs -> two private logs" '[[ ${#logs[@]} == 2 ]] && grep -l "first run" "${logs[@]}" >/dev/null && grep -l "second run" "${logs[@]}" >/dev/null && [[ "$(ls -l "${logs[0]}" | cut -c1-10)" == "-rw-------" && "$(ls -l "${logs[1]}" | cut -c1-10)" == "-rw-------" ]]'
 ok "C1: each run prints its own log path" 'p1="$(grep -oE "$cache/[^ ]+\.log" <<<"$err1")"; p2="$(grep -oE "$cache/[^ ]+\.log" <<<"$err2")"; [[ -n "$p1" && -n "$p2" && "$p1" != "$p2" ]] && grep -q "first run" "$p1" && grep -q "second run" "$p2"'
+
+# C1: two failed runs in the same second (a frozen date): the PID alone keeps the logs apart.
+printf '#!/bin/sh\necho 20261127T000000\n' >"$bin/date"; chmod +x "$bin/date"
+reset; echo "Error: first run crashed" >"$STUB_DIR/codex-fail-gpt-6.2-astra"; run pr 7
+echo "Error: second run crashed" >"$STUB_DIR/codex-fail-gpt-6.2-astra"; run pr 7
+logs=("$cache"/*.log); rm -f "$bin/date"
+ok "C1: two failed runs in the same second keep two logs" '[[ ${#logs[@]} == 2 ]] && grep -l "first run" "${logs[@]}" >/dev/null && grep -l "second run" "${logs[@]}" >/dev/null'
+
+# C1: the deadline passes after a failed first attempt (model unavailable), before the fallback
+# starts: that attempt's log is kept like any failure. A stand-in tail slows the error
+# classification (it reads the log's last lines) past the 2 s cap.
+cat >"$bin/tail" <<'STUB'
+#!/usr/bin/env bash
+[[ -e "$STUB_DIR/tail-sleep" ]] && sleep 1.5
+exec /usr/bin/tail "$@"
+STUB
+chmod +x "$bin/tail"
+reset; echo "Error: model gpt-6.2-astra not found" >"$STUB_DIR/codex-fail-gpt-6.2-astra"; touch "$STUB_DIR/tail-sleep"
+CODEX_REVIEW_TIMEOUT=2 run pr 7; rm -f "$bin/tail"
+ok "C1: a time-out before the fallback keeps the first attempt's log, path printed" 'log="$(ls "$cache"/*.failed.log 2>/dev/null | head -1)"; [[ $got == 124 && $(calls codex-calls) == 1 && -n "$log" && "$(ls -l "$log" | cut -c1-10)" == "-rw-------" ]] && grep -q "not found" "$log" && grep -qF "$log" "$STUB_DIR/err" && ! grep -q "not found" "$STUB_DIR/err"'
 
 # C2: while a report is being written, its saved path holds nothing; then the whole report. A run
 # stopped part-way leaves neither a report nor a partial file. A stand-in cat pauses part-way

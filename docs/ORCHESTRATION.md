@@ -387,7 +387,8 @@ After the milestone's last slice merges:
    then `scripts/clean-targets` when no slice task is running (never during one). Decide on the
    stale worktrees it lists (remove them by hand with `git worktree remove`). **Stats:** run
    `scripts/agent-stats --since <the milestone's first day>` and put a short summary (peaks per
-   role, `ready` markers per PR, last-marker-to-merge minutes, findings per source) into
+   role, `ready` markers per PR, last-marker-to-merge minutes, findings per source; its PR totals
+   cover code PRs only, the docs and handoff PRs are counted as `other_prs`) into
    `docs/orchestration-notes.md`. The manager also runs it after an orchestration change lands,
    as `scripts/agent-stats --compare <before> <after>` with disjoint ranges (both ends inclusive):
    `<before>` ends the day before the change's merge date and `<after>` starts on it, and notes

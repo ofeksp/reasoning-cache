@@ -164,7 +164,8 @@ while IFS=$'\t' read -r verdict tok; do
   else
     check "token '$tok' refused" 64 "" 7 "$tok"
     no_gh "token '$tok' refused"
-    grep -qF 'r[0-9]+[a-z]?' "$t/err" && echo "ok   token '$tok': the refusal names the pattern" ||
+    grep -qxF "mark-ready: token must match ^r[0-9]+[a-z]?\$ (r1, r2, r1a): '$tok'" "$t/err" &&
+      echo "ok   token '$tok': the refusal line names the pattern" ||
       { echo "FAIL token '$tok': pattern not named"; sed 's/^/     /' "$t/err"; fail=1; }
   fi
 done <"$here/tokens.txt"
