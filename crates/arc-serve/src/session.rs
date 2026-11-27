@@ -164,13 +164,25 @@ impl ServeSession {
             // The log and the store are bound to their absolute paths first, against the same
             // working directory, so the directories checked are the ones written and loaded
             // even if the working directory changes later (Codex r1b; 08f2 r3, A4).
-            let absolute = |dir: &Path| {
-                std::path::absolute(dir).map_err(|source| {
-                    OpenError::LogStore(StorePathError::Unresolved {
-                        path: dir.to_owned(),
-                        source,
-                    })
+            let unresolved = |dir: &Path, source| {
+                OpenError::LogStore(StorePathError::Unresolved {
+                    path: dir.to_owned(),
+                    source,
                 })
+            };
+            // The working directory is read once, for both (Codex r3 #3).
+            let relative = setting.log.dir().is_relative() || store.dir().is_relative();
+            let cwd = if relative {
+                Some(std::env::current_dir().map_err(|e| unresolved(store.dir(), e))?)
+            } else {
+                None
+            };
+            let absolute = |dir: &Path| {
+                let joined = match &cwd {
+                    Some(cwd) if dir.is_relative() => cwd.join(dir),
+                    _ => dir.to_owned(),
+                };
+                std::path::absolute(&joined).map_err(|e| unresolved(dir, e))
             };
             setting.log = setting.log.clone().at(absolute(setting.log.dir())?);
             let dir = absolute(store.dir())?;

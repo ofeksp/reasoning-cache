@@ -486,7 +486,14 @@ async fn primitive_client_failure_ends_serve() {
 /// a primitive the guard refused before transport is reported at nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_primitive_is_reported_at_what_the_guard_settled() {
-    let dir = tempfile::tempdir().unwrap();
+    // The ledger refuses a group-writable directory (umask 002): private directories.
+    let private = || {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut builder = tempfile::Builder::new();
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+        builder.tempdir().unwrap()
+    };
+    let dir = private();
     let fake = Arc::new(FakeTransport::new());
     let ledger_path = dir.path().join("ledger.jsonl");
     let guard = arc_llm::BudgetGuard::for_tests(arc_llm::BudgetConfig {
@@ -530,7 +537,7 @@ async fn a_primitive_is_reported_at_what_the_guard_settled() {
     );
 
     // Refused by the guard before transport (a run cap below the estimate): nothing.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private();
     let refusing = paid_client(&fake, &dir, 1_000);
     let meter = Arc::new(ServeMeter::default());
     let exec = meter

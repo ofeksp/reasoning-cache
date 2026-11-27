@@ -95,9 +95,13 @@ pub(crate) fn observed_kind(value: &Value) -> Option<Kind> {
         Value::Bool(_) => Some(Kind::Boolean),
         Value::String(_) => Some(Kind::Text),
         Value::Number(n) => {
-            let whole = n
-                .as_f64()
-                .is_some_and(|f| f.fract() == 0.0 && f.abs() <= MAX_SAFE_INTEGER);
+            // Exact for JSON integers (an `f64` would round 2^53 + 1 down to 2^53).
+            let whole = match (n.as_i64(), n.as_u64(), n.as_f64()) {
+                (Some(i), _, _) => i.unsigned_abs() <= MAX_SAFE_INTEGER,
+                (None, Some(u), _) => u <= MAX_SAFE_INTEGER,
+                (None, None, Some(f)) => f.fract() == 0.0 && f.abs() <= SAFE_F64,
+                (None, None, None) => false,
+            };
             Some(if whole { Kind::Integer } else { Kind::Number })
         }
         Value::Array(items) => leaves_kind(items.iter()),
@@ -105,8 +109,11 @@ pub(crate) fn observed_kind(value: &Value) -> Option<Kind> {
     }
 }
 
-/// 2^53: the largest integer an `integer` value may be (D67 a).
-const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_992.0;
+/// 2^53: the largest magnitude an `integer` value may have (D67 a).
+const MAX_SAFE_INTEGER: u64 = 1 << 53;
+
+/// [`MAX_SAFE_INTEGER`] as an `f64` (exact).
+const SAFE_F64: f64 = 9_007_199_254_740_992.0;
 
 /// The one kind of `leaves` ([`observed_kind`]).
 fn leaves_kind<'a>(leaves: impl Iterator<Item = &'a Value>) -> Option<Kind> {

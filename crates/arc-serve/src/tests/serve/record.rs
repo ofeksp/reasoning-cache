@@ -723,6 +723,11 @@ async fn a_value_type_fallback_logs_the_extracted_values_kind() {
         (json!([1, 2]), json!("integer")),
         (json!([1, 2.5]), json!("number")),
         (json!({"a": "x", "b": 2}), json!("mixed")),
+        (json!(9_007_199_254_740_992_i64), json!("integer")),
+        (json!(-9_007_199_254_740_992_i64), json!("integer")),
+        (json!(9_007_199_254_740_993_i64), json!("number")),
+        (json!(-9_007_199_254_740_993_i64), json!("number")),
+        (json!(9_007_199_254_740_993_u64), json!("number")),
     ] {
         let got = crate::record::observed_kind(&value).map(|k| serde_json::to_value(k).unwrap());
         assert_eq!(got, Some(kind), "{value}");
@@ -814,7 +819,10 @@ async fn a_33_entry_serve_logs_all_66_scores_in_registration_order() {
     let keys = |record: Arc<EntryRecord>, _seed: String| {
         let mut entries = DescriptionRegistry::new(Arc::new(Graded), 0.5).unwrap();
         for j in 0..33 {
-            let entry = Arc::new((*record).clone());
+            // Each pair its own entry: IS1 groups keys by template.
+            let mut entry = (*record).clone();
+            entry.template = format!("template {j}");
+            let entry = Arc::new(entry);
             entries
                 .register(format!("key {}", 2 * j), Arc::clone(&entry))
                 .unwrap();
@@ -831,6 +839,14 @@ async fn a_33_entry_serve_logs_all_66_scores_in_registration_order() {
     let want: Vec<Value> = (0..66).map(|k| json!(graded(k))).collect();
     assert_eq!(rec["scores"], Value::Array(want), "{rec}");
     assert!(rec.get("truncated").is_none(), "{rec}");
+    // 33 entries: the best is key 41's (entry 20, 0.75), the runner-up key 16's (entry 8,
+    // 0.74).
+    assert_eq!(rec["best"]["entry"], json!(20), "{rec}");
+    assert_eq!(rec["runner_up"]["entry"], json!(8), "{rec}");
+    let near = |v: &Value, x: f64| (v.as_f64().unwrap() - x).abs() < 1e-6;
+    assert!(near(&rec["best"]["score"], 0.75), "{rec}");
+    assert!(near(&rec["runner_up"]["score"], 0.74), "{rec}");
+    assert!(near(&rec["margin"], 0.01), "{rec}");
 }
 
 /// A4 (Codex B2): a relative store is bound to its absolute path at open, beside the log, so
