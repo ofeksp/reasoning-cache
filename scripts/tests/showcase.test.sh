@@ -78,7 +78,8 @@ cp "$here/showcase/transcript.txt" "$t/transcript.txt"
 
 # The stub arc. ctl files: rc-<sub> / rc-serve-NN (exit code), <sub>.out / serve-NN.out (stdout),
 # serve-NN.err (stderr), kill-<sub> / kill-serve-NN (the stub kills its parent, the script),
-# hold-<sub> / hold-serve-NN (touches $t/held, then waits for ctl/release),
+# hold-<sub> / hold-serve-NN (once: writes a line to $t/held.fifo, then waits for a line on
+# $t/release.fifo; see hold_open),
 # no-calibrate (calibrate --help fails), record-fixtures (serve --help
 # lists it). Each call: $t/log/NNN/{argv,env}.
 cat >"$t/bin/arc" <<EOF
@@ -104,8 +105,10 @@ sub="${1:-}"
 key="$sub"
 [ "$sub" = serve ] && key="serve-$(basename "$(arg --question "$@")" | cut -c1-2)"
 [ -e "$T/ctl/kill-$key" ] && kill -9 "$PPID" # an interrupted run: the script dies mid-step
-if [ -e "$T/ctl/hold-$key" ]; then # a step still running: wait (at most 60 s) for ctl/release
-  : >"$T/held"; i=0; while [ ! -e "$T/ctl/release" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done
+# a step still running: block until the test releases it. One-shot (the mv is atomic): a second
+# script that wrongly gets this far runs on and fails the test instead of hanging it.
+if mv "$T/ctl/hold-$key" "$T/ctl/held-$key" 2>/dev/null; then
+  echo held >"$T/held.fifo"; read -r _ <"$T/release.fifo"
 fi
 case "$sub" in
   solve) out="$(arg --out "$@")"; cp "$T/transcript.txt" "$out"; echo "answer 437.5" ;;
@@ -167,6 +170,15 @@ call_of() { # the log dir of the Nth call whose argv has line $1 first (N = $2, 
 has_arg() { grep -qxF -- "$2" "$1/argv"; }
 arg_after() { awk -v k="$2" 'p { print; exit } $0 == k { p = 1 }' "$1/argv"; }
 envv() { grep -x -- "$2" "$1/env" >/dev/null; }
+# A held step without polling: fd 3 and 4 hold both FIFOs open read-write (so neither side's
+# open blocks); hold_wait reads the stub's "held" line (at most 20 s), hold_release sends a line.
+hold_open() {
+  rm -f "$t/held.fifo" "$t/release.fifo"; mkfifo "$t/held.fifo" "$t/release.fifo"
+  exec 3<>"$t/held.fifo" 4<>"$t/release.fifo"
+}
+hold_wait() { local l; read -t 20 -r l <&3 || true; }
+hold_release() { echo go >&4; }
+hold_close() { exec 3>&- 4>&-; rm -f "$t/held.fifo" "$t/release.fifo"; }
 
 # --- replay: default directory and its error ---------------------------------------------------
 reset
@@ -190,6 +202,7 @@ reset
 sc RUSTUP_HOME=/opt/rustup "ANTHROPIC_API_KEY=$keysent" ARC_BUDGET_USD=100 ARC_RECORD=1 -- --replay "$t/fx" --out "$t/runs/r2"
 run="$t/runs/r2"
 check "replay run exits 0" test "$rc" = 0
+check "lock: RUN_DIR/lock is gone after a normal finish" test ! -e "$run/lock" -a ! -L "$run/lock"
 check "step order: solve, build, show, serves" test "$(calls | tr '\n' ' ')" = \
   "solve build show serve serve serve serve serve serve serve "
 s="$(call_of solve)" b="$(call_of build)" sh="$(call_of show)" s1="$(call_of serve 1)" s7="$(call_of serve 7)"
@@ -411,6 +424,7 @@ check "a failed build stops the run after its record (no show, no serve; report 
   [[ $1 == 1 ]] && [[ "$(tr "\n" " " <<<"$2")" == "solve build " ]] && [[ -f "$3/steps/02-build/status" ]] &&
   [[ "$(cat "$3/steps/02-build/status")" == 1 ]] && [[ -f "$3/report.html" ]] &&
   grep -q "\"02-build\"" "$3/run.json"' _ "$rc" "$(calls)" "$t/runs/fb"
+check "lock: RUN_DIR/lock is gone after a failed step" test ! -e "$t/runs/fb/lock" -a ! -L "$t/runs/fb/lock"
 reset
 echo "answer 436" >"$t/ctl/solve.out"
 sc -- --replay "$t/fx" --out "$t/runs/fg"
@@ -442,10 +456,12 @@ assert len(os.listdir(f"{r}/superseded/1")) == 9 and os.path.isfile(f"{r}/supers
 EOF
 sc -- --replay "$t/fx" --serves-only "$t/runs/fg"
 check "--serves-only refuses a run with no saved store" test "$rc" = 2
+set_cap SERVE_RECORD fixtures # r2 and lf ran with the committed caps.env: the snapshot matches
 reset
 sc "${live_env[@]}" -- --live --serves-only "$t/runs/r2"
-check "--serves-only refuses a replay run in live mode (exit 2, nothing paid)" test "$rc" = 2 -a -z "$(paid_calls)"
-set_cap SERVE_RECORD fixtures # lf ran with the committed caps.env
+check "--serves-only refuses a replay run in live mode (exit 2, nothing paid, the mode diagnostic; lock released)" bash -c '
+  [[ $1 == 2 && -z $2 ]] && grep -q "is a replay run; resume it in that mode" "$3" && [[ ! -e "$4/lock" ]]' \
+  _ "$rc" "$(paid_calls)" "$t/out" "$t/runs/r2"
 # security M1: live --serves-only takes caps and variants from demo/showcase, never the snapshot
 for f in caps.env variants.tsv dev.tsv variants/03-reworded.txt; do
   rm -rf "$t/runs/lfx"; cp -R "$t/runs/lf" "$t/runs/lfx"
@@ -676,6 +692,12 @@ check "a run killed during serve-03 leaves 07-serve-03 unlisted" bash -c '
 report_refused "the interrupted run (B4r: an unlisted step directory)" "$t/runs/ki"
 reset
 sc -- --replay "$t/fx" --serves-only "$t/runs/ki"
+check "lock: a killed run leaves RUN_DIR/lock; resume is refused (exit 2, the remedy named, nothing run or moved)" bash -c '
+  [[ $1 == 2 && -d "$2/lock" ]] && grep -qF "if no scripts/showcase is running, remove $2/lock" "$3" &&
+  [[ ! -e "$4" && ! -e "$2/superseded" ]]' _ "$rc" "$t/runs/ki" "$t/out" "$t/log"
+rmdir "$t/runs/ki/lock" 2>/dev/null || true # the documented remedy
+reset
+sc -- --replay "$t/fx" --serves-only "$t/runs/ki"
 check "--serves-only resumes it: no build, every serve again, the unlisted dir in superseded/1, report written" python3 -I - "$t/runs/ki" "$rc" "$(calls | tr '\n' ' ')" <<'EOF'
 import json, os, sys
 r, rc, calls = sys.argv[1:]
@@ -688,12 +710,14 @@ EOF
 reset; touch "$t/ctl/kill-build"
 { sc -- --replay "$t/fx" --out "$t/runs/kb"; } 2>/dev/null
 mkdir -p "$t/runs/kb/store" # as if the build had saved before it was killed
+rmdir "$t/runs/kb/lock" 2>/dev/null || true
 reset
 sc -- --replay "$t/fx" --serves-only "$t/runs/kb"
 check "--serves-only refuses a run whose build was interrupted (exit 2, nothing run)" test "$rc" = 2 -a ! -e "$t/log" -a ! -e "$t/runs/kb/superseded"
 # Codex r2 #3: an interrupted show is re-run (free), so the page keeps the cache
 reset; touch "$t/ctl/kill-show"
 { sc -- --replay "$t/fx" --out "$t/runs/ks"; } 2>/dev/null
+rmdir "$t/runs/ks/lock" 2>/dev/null || true
 reset
 sc -- --replay "$t/fx" --serves-only "$t/runs/ks"
 check "--serves-only after an interrupted show: show again (no build), then calibrate and the serves; the page has the cache" bash -c '
@@ -705,20 +729,68 @@ reset
 sc -- --replay "$t/fx" --serves-only "$t/runs/kn"
 check "--serves-only refuses a hostile unlisted name without printing it (exit 2, no control byte)" bash -c '
   [[ $1 == 2 ]] && ! grep -q FORGED "$2" && ! LC_ALL=C grep -qF "$4" "$2" && [[ ! -e "$3/superseded/2" ]]' _ "$rc" "$t/out" "$t/runs/kn" "$(printf '\033')"
-# Codex r2 #2: a step that is still running is not "interrupted"; RUN_DIR/pid owns the run
-reset; touch "$t/ctl/hold-serve-03"; rm -f "$t/held"
+# Codex r2 #2 / round-2 triage rows 1-2: RUN_DIR/lock (an atomic mkdir) owns the run
+# A new run whose serve is still running: a resume is refused, nothing moved or started.
+reset; touch "$t/ctl/hold-serve-03"; hold_open
 env -i PATH="$PATH" HOME="$t/home" TMPDIR="$t/tmp" "$repo/scripts/showcase" --arc "$t/bin/arc" \
   --replay "$t/fx" --out "$t/runs/kh" >"$t/kh.out" 2>&1 &
 kh=$! # this test's own child
-i=0; while [[ ! -e "$t/held" && $i -lt 300 ]]; do sleep 0.1; i=$((i + 1)); done
+hold_wait
 n0="$(cat "$t/log/n")"
 sc -- --replay "$t/fx" --serves-only "$t/runs/kh"
 rc2="$rc" n1="$(cat "$t/log/n")" moved="$([[ -e "$t/runs/kh/superseded" ]] && echo yes || echo no)"
-touch "$t/ctl/release"
+hold_release
 rc=0; wait "$kh" || rc=$?
-check "--serves-only refuses a run whose serve is still running (exit 2, nothing moved or started); the first run completes" bash -c '
-  [[ $1 == 2 && $2 == "$3" && $4 == no && $5 == 0 ]] && grep -q "in use by process" "$6" &&
-  grep -q "\"11-serve-07\"" "$7/run.json"' _ "$rc2" "$n0" "$n1" "$moved" "$rc" "$t/out" "$t/runs/kh"
+hold_close
+check "lock: --serves-only refuses a run whose serve is still running (exit 2, nothing moved or started); the first run completes" bash -c '
+  [[ $1 == 2 && $2 == "$3" && $4 == no && $5 == 0 ]] && grep -q "remove $7/lock" "$6" &&
+  grep -q "\"11-serve-07\"" "$7/run.json" && [[ ! -e "$7/lock" ]]' _ "$rc2" "$n0" "$n1" "$moved" "$rc" "$t/out" "$t/runs/kh"
+# Two resumes of one run at once: exactly one runs (one set of serves), the other exits 2.
+rm -rf "$t/runs/kc"; cp -R "$t/runs/r2" "$t/runs/kc"
+reset; touch "$t/ctl/hold-serve-03"; hold_open
+env -i PATH="$PATH" HOME="$t/home" TMPDIR="$t/tmp" "$repo/scripts/showcase" --arc "$t/bin/arc" \
+  --replay "$t/fx" --serves-only "$t/runs/kc" >"$t/kc.out" 2>&1 &
+kc=$!
+hold_wait
+sc -- --replay "$t/fx" --serves-only "$t/runs/kc"
+rc2="$rc"
+hold_release
+rc=0; wait "$kc" || rc=$?
+hold_close
+check "lock: two concurrent resumes, exactly one runs (the other exit 2; one set of serves, one superseded/)" bash -c '
+  [[ $1 == 2 && $2 == 0 && $3 == "$(printf "serve %.0s" 1 2 3 4 5 6 7)" ]] && grep -q "remove $5/lock" "$4" &&
+  [[ -d "$5/superseded/2" && ! -e "$5/superseded/3" && ! -e "$5/lock" ]]' _ "$rc2" "$rc" "$(calls | tr '\n' ' ')" "$t/out" "$t/runs/kc"
+# A symlink planted at the lock name is refused; neither it nor its target is touched.
+rm -rf "$t/runs/kl"; cp -R "$t/runs/r2" "$t/runs/kl"; mkdir "$t/victim"; echo keep-me >"$t/victim/file"
+ln -s "$t/victim" "$t/runs/kl/lock"
+reset
+sc -- --replay "$t/fx" --serves-only "$t/runs/kl"
+check "lock: a symlink at RUN_DIR/lock is refused (exit 2, nothing run or moved); the link and its target stay" bash -c '
+  [[ $1 == 2 && ! -e "$2" && ! -e "$3/superseded/2" && -L "$3/lock" ]] &&
+  [[ "$(ls -A "$4")" == file && "$(cat "$4/file")" == keep-me ]]' _ "$rc" "$t/log" "$t/runs/kl" "$t/victim"
+# The lock is taken only after the owner and mode check: a group-writable run with a stale lock
+# is refused by that check (exit 1), not by the lock (exit 2).
+rm -rf "$t/runs/kg"; cp -R "$t/runs/r2" "$t/runs/kg"; mkdir "$t/runs/kg/lock"; chmod g+w "$t/runs/kg"
+reset
+sc -- --replay "$t/fx" --serves-only "$t/runs/kg"
+check "lock: taken after the run directory's owner/mode check (group-writable: exit 1, not the lock's 2)" bash -c '
+  [[ $1 == 1 && ! -e "$2" ]] && grep -q "not yours or is group or world writable" "$3" && [[ -d "$4/lock" ]]' \
+  _ "$rc" "$t/log" "$t/out" "$t/runs/kg"
+chmod g-w "$t/runs/kg"
+
+# --- reviewer-tests round 2 additions ---------------------------------------------------------
+# R10: an unlisted steps/ entry with a step name but not a directory is refused (Record.interrupted S_ISDIR)
+rm -rf "$t/runs/kf"; cp -R "$t/runs/r2" "$t/runs/kf"; : >"$t/runs/kf/steps/12-serve-07"
+reset
+sc -- --replay "$t/fx" --serves-only "$t/runs/kf"
+check "R10 --serves-only refuses an unlisted regular file named like a serve step (exit 2, nothing moved)" \
+  test "$rc" = 2 -a ! -e "$t/log" -a ! -e "$t/runs/kf/superseded/2"
+# R11: a step-like name with a trailing newline is refused before anything moves (STEP_RE \Z)
+rm -rf "$t/runs/kz"; cp -R "$t/runs/r2" "$t/runs/kz"; mkdir "$t/runs/kz/steps/12-serve-07"$'\n'
+reset
+sc -- --replay "$t/fx" --serves-only "$t/runs/kz"
+check "R11 --serves-only refuses an unlisted '12-serve-07<LF>' directory (exit 2, nothing moved)" \
+  test "$rc" = 2 -a ! -e "$t/log" -a ! -e "$t/runs/kz/superseded/2"
 
 # --- B3t: the sentinel and the key never reach an artifact ---------------------------------------
 check "no test artifact holds the unrelated sentinel or the key" bash -c \

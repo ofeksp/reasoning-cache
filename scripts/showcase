@@ -20,6 +20,12 @@
 #                     unlisted by an interrupted run) move to DIR/superseded/<n>/. Live: the
 #                     caps and variants are demo/showcase's, and DIR/inputs must match them
 #
+# One scripts/showcase per run directory: RUN_DIR/lock is an atomic `mkdir`, taken right after
+# a new RUN_DIR is created, or (--serves-only) once DIR's owner and mode are checked, and
+# removed when the script exits. A run or resume that finds it refuses (exit 2). A run killed
+# with SIGKILL (or a crash of the machine) leaves it behind: if no scripts/showcase is running,
+# remove RUN_DIR/lock (`rmdir`), then resume.
+#
 # Caps and switches come from demo/showcase/caps.env (data, never sourced); live mode sets
 # ARC_BUDGET_USD per step from it (the build: ARC_SHOWCASE_BUILD_CAP, at most BUILD_CAP_USD).
 # The live preflight uses arc's own knobs: ARC_GEMMA_DIR (else models/embeddinggemma-300m)
@@ -146,16 +152,20 @@ else
 fi
 
 # --- the run directory ------------------------------------------------------------------------
-lock_run() { # one script per run directory: RUN_DIR/pid names the script that owns it
-  local p=""
-  [[ ! -f "$run/pid" ]] || p="$(head -c 16 "$run/pid")"
-  [[ "$p" =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null &&
-    die 2 "$run is in use by process $p (another scripts/showcase); if that is not so, remove $run/pid"
-  echo $$ >"$run/pid.$$" && mv -f "$run/pid.$$" "$run/pid" || die 1 "cannot write $run/pid"
+lock="" # set once this process holds RUN_DIR/lock; the EXIT trap removes only that one
+trap '[[ -z "$lock" ]] || rmdir "$lock" 2>/dev/null || true' EXIT
+lock_run() { # one script per run directory. mkdir is atomic and fails on any existing name,
+  # a symlink included (never followed), so two scripts cannot both pass
+  if ! mkdir "$run/lock" 2>/dev/null; then
+    [[ -e "$run/lock" || -L "$run/lock" ]] || die 1 "cannot create $run/lock"
+    die 2 "$run/lock exists: another scripts/showcase uses this run, or one was killed; if no scripts/showcase is running, remove $run/lock"
+  fi
+  lock="$run/lock"
 }
 if [[ -n "$serves_only" ]]; then
   run="$(abspath "$serves_only")"
   [[ -d "$run/store" && -f "$run/run.json" ]] || die 2 "--serves-only: $run has no saved store"
+  py owned "$run" || exit 1 # owner and mode first: the lock is made only inside a run dir of ours
   lock_run # before anything is read or moved: a running step's directory is not "interrupted"
   listed="$(py steps "$run")" || exit 1
   steps=()
@@ -170,8 +180,8 @@ else
   out="$(abspath "${out:-runs/showcase-$(date -u +%Y%m%dT%H%M%SZ)}")"
   [[ -e "$out" || -L "$out" ]] && die 2 "--out exists: $out"
   mkdir -p "$(dirname "$out")" && mkdir "$out" && run="$(cd "$out" && pwd -P)"
+  lock_run # a fresh directory of ours (umask 077)
   mkdir "$run/steps" "$run/home"
-  lock_run
   mkdir -p "$run/inputs/variants" # the snapshot: the named inputs only, never the whole folder
   for f in caps.env query.txt golden.txt variants.tsv dev.tsv; do
     small_file "$src/$f" 65536 || die 2 "demo/showcase/$f: not a regular file of at most 64 KiB"

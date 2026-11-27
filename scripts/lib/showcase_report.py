@@ -3,6 +3,8 @@ run as `python3 -I`; no network. Commands (all called by scripts/showcase):
 
   record RUN_DIR MODE HEAD DIRTY REPLAY STEP...  write RUN_DIR/run.json (REPLAY "-" is null)
   steps RUN_DIR                                  print the listed steps, one per line
+  owned RUN_DIR                                  exit 0 if RUN_DIR (not a symlink) is the user's
+                                                 and not group or world writable; reads nothing in it
   meta RUN_DIR                                   print "mode head dirty" (for --serves-only)
   unlisted RUN_DIR                               print the interrupted calibrate/show/serve step
                                                  dirs run.json does not list; exit 1 on any other
@@ -42,19 +44,27 @@ class Refused(Exception):
     pass
 
 
+def open_owned(path):
+    """A descriptor of the directory `path` (not followed if a symlink), refused unless it is
+    the user's and not group or world writable."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as e:
+        raise Refused(f"cannot open the run directory: {e.strerror}")
+    st = os.fstat(fd)
+    if st.st_uid != os.getuid() or st.st_mode & 0o022:
+        os.close(fd)
+        raise Refused("the run directory is not yours or is group or world writable")
+    return fd
+
+
 class Record:
     """Read-only, checked view of RUN_DIR (B4r)."""
 
     def __init__(self, run_dir, strict=True):
         """`strict` (every reader but resume): nothing unlisted under steps/ (B4r)."""
         self.path = os.path.abspath(run_dir)
-        try:
-            self.fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        except OSError as e:
-            raise Refused(f"cannot open the run directory: {e.strerror}")
-        st = os.fstat(self.fd)
-        if st.st_uid != os.getuid() or st.st_mode & 0o022:
-            raise Refused("the run directory is not yours or is group or world writable")
+        self.fd = open_owned(self.path)
         raw, _ = self.read("run.json", RUN_JSON_CAP + 1)
         if len(raw) > RUN_JSON_CAP:
             raise Refused("run.json is larger than 64 KiB")
@@ -361,7 +371,7 @@ def write_new(path, data):
 
 def main(argv):
     if len(argv) < 2:
-        print("usage: showcase_report.py record|steps|meta|unlisted|golden|summary|report RUN_DIR ...", file=sys.stderr)
+        print("usage: showcase_report.py record|owned|steps|meta|unlisted|golden|summary|report RUN_DIR ...", file=sys.stderr)
         return 2
     cmd, run_dir, rest = argv[0], argv[1], argv[2:]
     if cmd == "record":
@@ -369,6 +379,9 @@ def main(argv):
         doc = {"format": "arc-showcase-run", "version": 1, "mode": mode, "head": head,
                "dirty": dirty == "true", "replay": None if replay == "-" else replay, "steps": steps}
         write_new(os.path.join(run_dir, "run.json"), (json.dumps(doc, indent=1) + "\n").encode())
+        return 0
+    if cmd == "owned":  # before RUN_DIR/lock is taken: nothing in the directory is read
+        os.close(open_owned(os.path.abspath(run_dir)))
         return 0
     rec = Record(run_dir, strict=cmd not in ("steps", "meta", "unlisted"))  # the resume readers
     if cmd == "steps":
