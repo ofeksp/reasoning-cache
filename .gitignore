@@ -20,6 +20,8 @@
 # Agent tooling: local-only state
 .claude/settings.local.json
 /.worktrees/
+# Agents' own PR body files and command captures (docs/ORCHESTRATION.md, Lead mechanics)
+/.scratch/
 
 # Editors / OS
 .idea/

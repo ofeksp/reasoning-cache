@@ -31,6 +31,10 @@ The few rules that are easy to get wrong:
   reviewed head for `--since`; triage includes the implementer's rejected Codex findings
   (`docs/ORCHESTRATION.md`, Slice cycle steps 3-5, Reviewers).
 - Keep your context small: ~15-line summaries back, full reports in PR comments.
+- PR body files and command captures go in your worktree's `.scratch/`, never the session
+  scratchpad (`docs/ORCHESTRATION.md`, Lead mechanics, scratch files).
+- The triage table's columns and disposition words are fixed (`docs/ORCHESTRATION.md`, Slice
+  cycle step 5).
 - Fix rounds go to a **fresh** implementer (new worktree, new token, the PR's notes), not a
   `SendMessage` resume, except in the one case Slice cycle step 5 allows.
 - Context budget: every subagent, you included, hands off at ~300k context; `scripts/context-budget`

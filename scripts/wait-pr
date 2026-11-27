@@ -5,8 +5,9 @@
 # Usage: scripts/wait-pr <n> [--ready <token>] [--head-not <sha>] [--timeout <s>] [--interval <s>]
 #   --ready <token>   wait for a PR comment whose whole body is `ready <full-sha> <token>` with
 #                     <full-sha> equal to the PR's current head. The implementer posts it after its
-#                     gate passed on that pushed tree; the token names the assignment (r1, r2, ...)
-#                     so a marker from an earlier round never matches.
+#                     gate passed on that pushed tree; the token names the assignment and must
+#                     match ^r[0-9]+[a-z]?$ (r1, r2, r1a; as scripts/mark-ready), so a marker from
+#                     an earlier assignment never matches.
 #   --head-not <sha>  wait until the PR head is no longer <sha> (a push happened).
 #   Both given: both must hold. At least one is required.
 #   --timeout <s>     give up after <s> seconds (default 170, under the 180 s foreground limit)
@@ -22,12 +23,14 @@
 # only scripts/merge-pr's gate run counts for approval.
 set -euo pipefail
 
-usage() { sed -n '5,19p' "$0" >&2; exit 64; }
+usage() { sed -n '5,20p' "$0" >&2; exit 64; }
 n="${1:-}"; [[ "$n" =~ ^[0-9]+$ ]] || usage; shift
 token="" head_not="" timeout=170 interval=15
 while (($#)); do
   case "$1" in
-    --ready) token="${2:-}"; [[ "$token" =~ ^[A-Za-z0-9._-]+$ ]] || usage; shift 2 ;;
+    --ready) token="${2:-}"
+      [[ "$token" =~ ^r[0-9]+[a-z]?$ ]] || { echo "wait-pr: token must match ^r[0-9]+[a-z]?\$ (r1, r2, r1a): '$token'" >&2; usage; }
+      shift 2 ;;
     --head-not) head_not="${2:-}"; [[ "$head_not" =~ ^[0-9a-f]{40}$ ]] || usage; shift 2 ;;
     --timeout) timeout="${2:-}"; [[ "$timeout" =~ ^[0-9]+$ ]] || usage; shift 2 ;;
     --interval) interval="${2:-}"; [[ "$interval" =~ ^[0-9]+$ ]] || usage; shift 2 ;;

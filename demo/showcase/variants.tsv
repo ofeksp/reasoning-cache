@@ -1,0 +1,8 @@
+id	file	kind	expected	path	answer	why
+01	variants/01-same.txt	same	hit	fast	437.5	IS1 best is the seed's own query key; T recovers the seed values, a witnessed tuple; the rendering equals the question, so no equivalence call (D67 c fast accept)
+02	variants/02-new-numbers.txt	new numbers	hit	fast	680	extrapolated tuple, every slot scalar, rendering equals the question: fast accept without a call; coverage extrapolated. Becomes fallback reason=unchecked-condition if Phase 3 set other_conditions (then 10c records and explains it)
+03	variants/03-reworded.txt	reworded	hit	equivalence	437.5	same values (witnessed), rendering differs from the question, so T's equivalence call (E4) decides; expected same
+04	variants/04-both.txt	both	hit	equivalence	181.5	new values (extrapolated) and new wording; the equivalence call decides; the answer is not whole, so a money answer contract is exercised
+05	variants/05-near-miss-extra.txt	near miss, extra quantity	fallback reason=unexplained-number	-	387.5	IS1 still selects the entry; T fills the six slots, and the question's 10 is explained by no slot or literal (D4), so the cache refuses before any equivalence call. If T folds 30 + 10 into one value, the reason is value-not-in-question instead (also S, also before the equivalence call)
+06	variants/06-near-miss-unknown.txt	near miss, changed unknown	fallback reason=not-equivalent	equivalence	587.5	numbers and values identical, so D3/D4 pass and the rendering differs; the equivalence call must see that revenue is not profit. A hit with 437.5 here is a false hit the report shows as such
+07	variants/07-unrelated.txt	unrelated	fallback reason=below-threshold	-	90	IS1 best below the calibrated min_score: no T call at all
