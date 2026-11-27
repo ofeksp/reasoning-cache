@@ -196,7 +196,7 @@ paper's Build× and Savings× framing). The sweep observes them; it changes none
   case, the summary says so, and the budget rule uses that figure. Replay mode reads no ledger
   (its steps run under a private `HOME` and are free): spend is 0.
 - [ ] **B4f Record.** `SWEEP_DIR/sweep.json` (format `arc-seed-sweep`, version 1): mode, head,
-  dirty, budget, seeds in order with each one's state (`done`, `build failed`, `stopped`, `not
+  dirty, budget, seeds in order with each one's state (`done`, `build failed`, `calibration refused`, `stopped`, `not
   run`), the stop reason if any; rewritten after every seed and every variant solve (as the
   showcase's `run.json`), so a killed sweep leaves a readable record. Exit 0 every seed ran
   (failed builds and mismatches included), 1 a failed paid step, 2 usage or a refused input, 4
