@@ -4,6 +4,10 @@ run as `python3 -I`; no network. Commands (all called by scripts/showcase):
   record RUN_DIR MODE HEAD DIRTY REPLAY STEP...  write RUN_DIR/run.json (REPLAY "-" is null)
   steps RUN_DIR                                  print the listed steps, one per line
   meta RUN_DIR                                   print "mode head dirty" (for --serves-only)
+  unlisted RUN_DIR                               print the interrupted calibrate/show/serve step
+                                                 dirs run.json does not list; exit 1 on any other
+                                                 (steps, meta and unlisted allow unlisted dirs:
+                                                 resume moves them aside; every other reader refuses)
   golden RUN_DIR STEP                            exit 0 if STEP's answer line equals the golden
   summary RUN_DIR                                one line per serve step (B3's summary)
   report RUN_DIR [OUT.html]                      the self-contained page (default report.html)
@@ -24,9 +28,9 @@ import stat
 import sys
 from decimal import Decimal
 
-STEP_RE = re.compile(r"^[0-9]{2}-(solve|build|show|calibrate|serve-[0-9]{2})$")
+STEP_RE = re.compile(r"^[0-9]{2}-(solve|build|show|calibrate|serve-[0-9]{2})\Z")
 NUM_RE = re.compile(r"^-?[0-9]+(\.[0-9]+)?$")
-VARIANT_FILE_RE = re.compile(r"^variants/[0-9]{2}-[a-z0-9-]+\.txt$")
+VARIANT_FILE_RE = re.compile(r"^variants/[0-9]{2}-[a-z0-9-]+\.txt\Z")
 STREAM_CAP = 1 << 20  # escaped bytes per stream (B4)
 READ_CAP = 4 << 20  # raw bytes read per stream; anything past it is counted, not read
 RUN_JSON_CAP = 64 << 10
@@ -41,7 +45,8 @@ class Refused(Exception):
 class Record:
     """Read-only, checked view of RUN_DIR (B4r)."""
 
-    def __init__(self, run_dir):
+    def __init__(self, run_dir, strict=True):
+        """`strict` (every reader but resume): nothing unlisted under steps/ (B4r)."""
         self.path = os.path.abspath(run_dir)
         try:
             self.fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -68,11 +73,30 @@ class Record:
         if len(set(steps)) != len(steps):
             raise Refused("run.json lists a step twice")
         self.run, self.steps = run, steps
+        if strict and self.unlisted():
+            raise Refused("steps/ holds an entry run.json does not list")
+
+    def unlisted(self):
+        """The entries of steps/ that run.json does not list, sorted."""
         dfd = self.open_dir("steps")
         try:
-            for name in os.listdir(dfd):
-                if name not in steps:
-                    raise Refused("steps/ holds an entry run.json does not list")
+            return sorted(n for n in os.listdir(dfd) if n not in self.steps)
+        finally:
+            os.close(dfd)
+
+    def interrupted(self):
+        """The unlisted entries of steps/ that resume may move aside: real directories of a
+        calibrate, show or serve step (a step killed before run.json listed it). Anything
+        else unlisted is refused."""
+        dfd = self.open_dir("steps")
+        try:
+            names = self.unlisted()
+            for n in names:
+                m = STEP_RE.match(n)
+                st = os.stat(n, dir_fd=dfd, follow_symlinks=False)
+                if not m or m.group(1) in ("solve", "build") or not stat.S_ISDIR(st.st_mode):
+                    raise Refused(f"steps/{n} is unlisted and is not an interrupted calibrate, show or serve step")
+            return names
         finally:
             os.close(dfd)
 
@@ -128,6 +152,8 @@ class Record:
         for line in lines[1:]:
             if line:
                 row = dict(zip(head, line.split("\t")))
+                if not VARIANT_FILE_RE.match(row.get("file", "")):
+                    raise Refused("inputs/variants.tsv has a row whose file is not variants/NN-name.txt")
                 rows[row.get("id", "")] = row
         return rows
 
@@ -312,9 +338,8 @@ def build_page(rec):
         vid = step[-2:]
         row = rows.get(vid, {})
         p.h(2, f"Variant {vid}: {row.get('kind', '?')}")
-        f = row.get("file", "")
-        if VARIANT_FILE_RE.match(f):
-            p.stream("question", f"inputs/{f}")
+        if row:  # rec.variants() checked the file column
+            p.stream("question", f"inputs/{row['file']}")
         p.add(f"<p>expected: {p.esc(row.get('expected', '?'))}, answer {p.esc(row.get('answer', '?'))}</p>\n")
         line, ok = flagged[step]
         p.add(f"<p class=\"{'ok' if ok else 'banner'}\">{p.esc(line)}</p>\n")
@@ -335,7 +360,7 @@ def write_new(path, data):
 
 def main(argv):
     if len(argv) < 2:
-        print("usage: showcase_report.py record|steps|golden|summary|report RUN_DIR ...", file=sys.stderr)
+        print("usage: showcase_report.py record|steps|meta|unlisted|golden|summary|report RUN_DIR ...", file=sys.stderr)
         return 2
     cmd, run_dir, rest = argv[0], argv[1], argv[2:]
     if cmd == "record":
@@ -344,9 +369,11 @@ def main(argv):
                "dirty": dirty == "true", "replay": None if replay == "-" else replay, "steps": steps}
         write_new(os.path.join(run_dir, "run.json"), (json.dumps(doc, indent=1) + "\n").encode())
         return 0
-    rec = Record(run_dir)
+    rec = Record(run_dir, strict=cmd not in ("steps", "meta", "unlisted"))  # the resume readers
     if cmd == "steps":
         print("\n".join(rec.steps))
+    elif cmd == "unlisted":
+        print("\n".join(rec.interrupted()))
     elif cmd == "meta":
         run = rec.run
         mode, head = str(run.get("mode")), str(run.get("head"))

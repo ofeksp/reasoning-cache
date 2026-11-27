@@ -30,7 +30,7 @@ q = rd("query.txt")
 assert rd("golden.txt") == b"437.5"
 caps = dict(l.split("=", 1) for l in rd("caps.env").decode().splitlines() if l and not l.startswith("#"))
 assert caps == {"BUILD_CAP_USD": "8", "SERVE_CAP_USD": "0.5", "SOLVE_CAP_USD": "0.5", "SERVE_COUNT": "7",
-                "SOLVE_STEP": "solve", "JUDGE_COMMITTEE": "2", "SERVE_RECORD": "off"}, caps
+                "SOLVE_STEP": "solve", "JUDGE_COMMITTEE": "2", "SERVE_RECORD": "fixtures"}, caps
 nums = re.findall(rb"[0-9]+(?:\.[0-9]+)?", q)
 assert nums == [b"5", b"45", b"1.5", b"20", b"2.5", b"30"], nums
 for n in nums:
@@ -77,7 +77,8 @@ echo '{"format":"test"}' >"$t/fx/calibration.json"
 cp "$here/showcase/transcript.txt" "$t/transcript.txt"
 
 # The stub arc. ctl files: rc-<sub> / rc-serve-NN (exit code), <sub>.out / serve-NN.out (stdout),
-# serve-NN.err (stderr), no-calibrate (calibrate --help fails), record-fixtures (serve --help
+# serve-NN.err (stderr), kill-<sub> / kill-serve-NN (the stub kills its parent, the script),
+# no-calibrate (calibrate --help fails), record-fixtures (serve --help
 # lists it). Each call: $t/log/NNN/{argv,env}.
 cat >"$t/bin/arc" <<EOF
 #!/bin/bash
@@ -100,6 +101,8 @@ sub="${1:-}"
   [ "$sub" = --help ] && [ -e "$T/ctl/arc-broken" ] && exit 1
   exit 0; }
 key="$sub"
+[ "$sub" = serve ] && key="serve-$(basename "$(arg --question "$@")" | cut -c1-2)"
+[ -e "$T/ctl/kill-$key" ] && kill -9 "$PPID" # an interrupted run: the script dies mid-step
 case "$sub" in
   solve) out="$(arg --out "$@")"; cp "$T/transcript.txt" "$out"; echo "answer 437.5" ;;
   build) mkdir -p "$(arg --store "$@")"; echo "build: saved"; echo "trace: info span" >&2 ;;
@@ -199,7 +202,8 @@ check "replay: private HOME, toolchain homes kept, no key, no caps, no recording
     grep -qx "CARGO_HOME='"$t"'/home/.cargo" "$d/env" && grep -qx "key unset" "$d/env" &&
     grep -qx "ARC_BUDGET_USD unset" "$d/env" && grep -qx "ARC_RECORD unset" "$d/env" || exit 1; done' _ "$s" "$b" "$sh" "$s1"
 check "replay calibration copies DIR/calibration.json (0600)" bash -c \
-  'cmp -s "$1/calibration.json" "$2/calibration.json" && [[ "$(stat -f %Lp "$1/calibration.json" 2>/dev/null || stat -c %a "$1/calibration.json")" == 600 ]]' _ "$run" "$t/fx"
+  'cmp -s "$1/calibration.json" "$2/calibration.json" &&
+   python3 -I -c "import os, stat, sys; sys.exit(stat.S_IMODE(os.stat(sys.argv[1]).st_mode) != 0o600)" "$1/calibration.json"' _ "$run" "$t/fx"
 check "run record: run.json and one directory per step with argv, stdout, stderr, status, ms" python3 -I - "$run" <<'EOF'
 import json, os, re, sys
 r = sys.argv[1]
@@ -252,7 +256,7 @@ check "SOLVE_STEP=transcript: no solve step in replay" test "$rc" = 0 -a "$(call
 reset
 sc "${live_env[@]}" -- --live --out "$t/runs/r5l"
 check "SOLVE_STEP=transcript: --transcript required in live mode too" test "$rc" = 2 -a -z "$(paid_calls)"
-reset
+reset; touch "$t/ctl/record-fixtures"
 sc "${live_env[@]}" -- --live --out "$t/runs/r5m" --transcript "$t/transcript.txt"
 check "SOLVE_STEP=transcript live: no solve, the hard bound drops SOLVE_CAP_USD (\$11.50)" bash -c '
   [[ $1 == 0 ]] && [[ "$(head -n 1 <<<"$2")" == build ]] && grep -q "hard bound \$11.50" "$3"' _ "$rc" "$(paid_calls)" "$t/out"
@@ -329,9 +333,8 @@ preflight_fails "arc does not run" "${live_env[@]}" -- --live --out "$t/runs/p3"
 reset
 mkdir -p "$t/gw" && chmod 777 "$t/gw"
 preflight_fails "a group or world writable RUN_DIR parent" "${live_env[@]}" -- --live --out "$t/gw/run"
-set_cap SERVE_RECORD fixtures
-reset
-preflight_fails "SERVE_RECORD=fixtures without arc serve --record-fixtures" "${live_env[@]}" -- --live --out "$t/runs/p4"
+reset # the committed caps.env: SERVE_RECORD=fixtures (Q1 a)
+preflight_fails "the default SERVE_RECORD=fixtures while arc serve --help lacks --record-fixtures" "${live_env[@]}" -- --live --out "$t/runs/p4"
 
 # --- live runs (stub): caps, recording, HOME, stop rule ----------------------------------------
 reset
@@ -380,6 +383,14 @@ rm -f "$t/rtkey"
 sc "${live_env[@]}" ARC_SHOWCASE_BUILD_CAP=5.254 -- --live --out "$t/runs/lc"
 check "ARC_SHOWCASE_BUILD_CAP=5.254 is the build's ARC_BUDGET_USD; the bound rounds up (\$9.26)" bash -c '
   [[ $1 == 0 ]] && grep -qx "ARC_BUDGET_USD=5.254" "$2/env" && grep -q "hard bound \$9.26" "$3"' _ "$rc" "$(call_of build)" "$t/out"
+# Codex B1: tracing goes off at entry, whatever the caller turned on (bash -x, SHELLOPTS, BASH_XTRACEFD)
+reset; touch "$t/ctl/record-fixtures"
+rc=0
+env -i PATH="$PATH" HOME="$t/home" TMPDIR="$t/tmp" SHOWCASE_UNRELATED="$sentinel" "${live_env[@]}" \
+  SHELLOPTS=xtrace BASH_XTRACEFD=1 bash -x "$repo/scripts/showcase" --arc "$t/bin/arc" --live --out "$t/runs/xt" \
+  >"$t/xt.stdout" 2>"$t/xt.stderr" || rc=$?
+check "bash -x scripts/showcase (SHELLOPTS=xtrace, BASH_XTRACEFD=1): tracing off at entry, key in neither stream" bash -c '
+  [[ $1 == 0 ]] && grep -q "set +x" "$2" "$3" && ! grep -qF "$4" "$2" "$3" && grep -q "hard bound" "$2"' _ "$rc" "$t/xt.stdout" "$t/xt.stderr" "$keysent"
 for step in solve build serve-02; do
   reset
   echo 3 >"$t/ctl/rc-$step"
@@ -405,6 +416,14 @@ reset
 rm "$t/fx/calibration.json"
 sc -- --replay "$t/fx" --out "$t/runs/fc"
 check "a failed calibration ends the run before any serve" test "$rc" = 1 -a -z "$(calls | grep serve || true)"
+reset # Codex M2: the check's message is never used as a path
+printf '{"planted":1}' >"$t/fx/calibration.json: not a regular file of at most 64 KiB"
+sc -- --replay "$t/fx" --out "$t/runs/fm"
+check "a failed replay calibration check is a failed step (exit 1, nothing copied, no serve)" bash -c '
+  [[ $1 == 1 ]] && [[ ! -e "$2/calibration.json" ]] && ! grep -q serve <<<"$3" &&
+  [[ "$(cat "$2/steps/04-calibrate/status")" == 1 ]] && grep -q "not a regular file" "$2/steps/04-calibrate/stderr" &&
+  grep -q "\"04-calibrate\"" "$2/run.json" && [[ -f "$2/report.html" ]]' _ "$rc" "$t/runs/fm" "$(calls)"
+rm "$t/fx/calibration.json: not a regular file of at most 64 KiB"
 echo '{"format":"test"}' >"$t/fx/calibration.json"
 
 # --- --serves-only ------------------------------------------------------------------------------
@@ -423,6 +442,31 @@ check "--serves-only refuses a run with no saved store" test "$rc" = 2
 reset
 sc "${live_env[@]}" -- --live --serves-only "$t/runs/r2"
 check "--serves-only refuses a replay run in live mode (exit 2, nothing paid)" test "$rc" = 2 -a -z "$(paid_calls)"
+set_cap SERVE_RECORD fixtures # lf ran with the committed caps.env
+# security M1: live --serves-only takes caps and variants from demo/showcase, never the snapshot
+for f in caps.env variants.tsv dev.tsv variants/03-reworded.txt; do
+  rm -rf "$t/runs/lfx"; cp -R "$t/runs/lf" "$t/runs/lfx"
+  if [[ $f == caps.env ]]; then
+    sed -i.bak 's/^SERVE_CAP_USD=.*/SERVE_CAP_USD=500/' "$t/runs/lfx/inputs/caps.env" && rm "$t/runs/lfx/inputs/caps.env.bak"
+  else
+    printf 'x' >>"$t/runs/lfx/inputs/$f"
+  fi
+  reset; touch "$t/ctl/record-fixtures"
+  sc "${live_env[@]}" -- --live --serves-only "$t/runs/lfx"
+  check "live --serves-only refuses a snapshot whose $f differs from demo/showcase (exit 2, nothing run)" \
+    test "$rc" = 2 -a ! -e "$t/log" -a ! -e "$t/runs/lfx/superseded"
+done
+rm -rf "$t/runs/lfx"; cp -R "$t/runs/lf" "$t/runs/lfx"; rm "$t/runs/lfx/inputs/dev.tsv"
+ln -s "$repo/demo/showcase/dev.tsv" "$t/runs/lfx/inputs/dev.tsv"
+reset; touch "$t/ctl/record-fixtures"
+sc "${live_env[@]}" -- --live --serves-only "$t/runs/lfx"
+check "live --serves-only refuses a symlinked snapshot file (exit 2, nothing run)" test "$rc" = 2 -a ! -e "$t/log"
+rm -rf "$t/runs/lfx"; cp -R "$t/runs/r2" "$t/runs/rx"
+sed -i.bak 's/^SERVE_COUNT=.*/SERVE_COUNT=6/' "$t/runs/rx/inputs/caps.env" && rm "$t/runs/rx/inputs/caps.env.bak"
+reset
+sc -- --replay "$t/fx" --serves-only "$t/runs/rx"
+check "replay --serves-only still reads the run's snapshot (its edited SERVE_COUNT is checked)" test "$rc" = 2 -a ! -e "$t/log"
+rm -rf "$t/runs/rx"
 reset
 touch "$t/ctl/record-fixtures"
 sc "${live_env[@]}" -- --live --serves-only "$t/runs/lf"
@@ -431,6 +475,7 @@ check "live --serves-only: old recordings move aside, calibration records into a
   [[ -d "$2/fixtures/calibrate/embeddings" ]] &&
   [[ "$(python3 -I -c "import json,sys; print(json.load(open(sys.argv[1]))[\"mode\"])" "$2/run.json")" == live ]]' _ "$rc" "$t/runs/lf"
 check "preflight commands never see the key (runtime saw it unset)" bash -c '[[ -s "$1" ]] && ! grep -q "key set" "$1"' _ "$t/rtkey"
+set_cap SERVE_RECORD off
 
 # --- the snapshot and the variant list ---------------------------------------------------------
 reset
@@ -549,6 +594,99 @@ fresh; python3 -I -c 'import json,sys; p=sys.argv[1]; j=json.load(open(p)); j["s
 report_refused "more than 16 steps" "$t/runs/rr"
 fresh; rm "$t/runs/rr/steps/05-serve-01/stderr"; mkfifo "$t/runs/rr/steps/05-serve-01/stderr"
 report_refused "a stream that is not a regular file" "$t/runs/rr"
+
+# --- reviewer-tests additions ------------------------------------------------------------------
+# R1: every per-step cap comes from caps.env (distinct values, so a swapped or hard-coded cap fails)
+set_cap SERVE_RECORD off; set_cap SOLVE_CAP_USD 0.3; set_cap SERVE_CAP_USD 0.2; set_cap BUILD_CAP_USD 6
+reset
+sc "${live_env[@]}" -- --live --out "$t/runs/xcaps"
+s="$(call_of solve)" b="$(call_of build)" v1="$(call_of serve 1)" v7="$(call_of serve 7)"
+check "R1 caps.env values reach each step (solve 0.3, build 6, serves 0.2) and the bound is \$7.70" bash -c '
+  [[ $1 == 0 ]] && grep -qx "ARC_BUDGET_USD=0.3" "$2/env" && [[ "$(awk "p{print;exit} \$0==\"--max-cost\"{p=1}" "$2/argv")" == 0.3 ]] &&
+  grep -qx "ARC_BUDGET_USD=6" "$3/env" &&
+  for d in "$4" "$5"; do grep -qx "ARC_BUDGET_USD=0.2" "$d/env" && [[ "$(awk "p{print;exit} \$0==\"--max-serve-cost\"{p=1}" "$d/argv")" == 0.2 ]] || exit 1; done &&
+  grep -q "hard bound \$7.70" "$6"' _ "$rc" "$s" "$b" "$v1" "$v7" "$t/out"
+refuse "R1 ARC_SHOWCASE_BUILD_CAP=7 above caps.env BUILD_CAP_USD=6" "${live_env[@]}" ARC_SHOWCASE_BUILD_CAP=7 -- --live --out "$t/runs/xl"
+set_cap SERVE_RECORD fixtures
+reset; touch "$t/ctl/record-fixtures"
+sc "${live_env[@]}" -- --live --out "$t/runs/xcapsf"
+check "R1 SERVE_RECORD=fixtures serves get caps.env's SERVE_CAP_USD (0.2)" bash -c '
+  [[ $1 == 0 ]] && grep -qx "ARC_BUDGET_USD=0.2" "$2/env" && grep -qx 0.2 "$2/argv"' _ "$rc" "$(call_of serve 3)"
+# R2: the stop rule with SERVE_RECORD=fixtures
+reset; touch "$t/ctl/record-fixtures"; echo 3 >"$t/ctl/rc-serve-02"
+sc "${live_env[@]}" -- --live --out "$t/runs/xstopf"
+check "R2 live stop rule (SERVE_RECORD=fixtures): a failing serve-02 ends the run" \
+  test "$rc" = 1 -a "$(paid_calls | tr '\n' ' ')" = "solve build calibrate serve serve "
+set_cap SERVE_RECORD off
+set_cap SOLVE_CAP_USD 0.5; set_cap SERVE_CAP_USD 0.5; set_cap BUILD_CAP_USD 8
+# R3: a failed live calibration ends the run before any paid serve
+reset; echo 1 >"$t/ctl/rc-calibrate"
+sc "${live_env[@]}" -- --live --out "$t/runs/xcal"
+check "R3 live: a failed calibrate ends the run before any serve" \
+  test "$rc" = 1 -a "$(paid_calls | tr '\n' ' ')" = "solve build calibrate "
+# R4: fewer rows than SERVE_COUNT refused
+cp "$repo/demo/showcase/variants.tsv" "$t/variants.keep"
+head -n 7 "$t/variants.keep" >"$repo/demo/showcase/variants.tsv"
+refuse "R4 six variants while SERVE_COUNT=7" "${live_env[@]}" -- --live --out "$t/runs/xl"
+cp "$t/variants.keep" "$repo/demo/showcase/variants.tsv"
+# R5: the summary flags an outcome mismatch whose answer still matches
+reset
+printf 'outcome fallback reason=value-not-in-question\nanswer 387.5\n' >"$t/ctl/serve-05.out"
+sc -- --replay "$t/fx" --out "$t/runs/xsum"
+check "R5 summary flags a wrong reason code with the right answer" grep -qx \
+  "variant 05 near miss, extra quantity: expected fallback reason=unexplained-number, got fallback reason=value-not-in-question, answer 387.5 mismatch (expected answer 387.5)" "$t/out"
+# R6: report escapes the apostrophe too
+reset
+printf "functions: 1\nit's <b>\n" >"$t/ctl/show.out"
+sc -- --replay "$t/fx" --out "$t/runs/xapos"
+check "R6 report escapes ' as &#x27;" bash -c '[[ $1 == 0 ]] && grep -qF "it&#x27;s &lt;b&gt;" "$2" && ! grep -qF "it'"'"'s" "$2"' _ "$rc" "$t/runs/xapos/report.html"
+# R7: the record's step list rules, on real directories (so a refusal is not just a missing file)
+fresh; mv "$t/runs/rr/steps/05-serve-01" "$t/runs/rr/steps/05-a-serve-01"
+python3 -I -c 'import json,sys; p=sys.argv[1]; j=json.load(open(p)); j["steps"][4] = "05-a-serve-01"; json.dump(j, open(p,"w"))' "$t/runs/rr/run.json"
+report_refused "R7 an existing step directory whose name is outside the pattern" "$t/runs/rr"
+fresh
+for i in 12 13 14 15 16 17; do cp -R "$t/runs/rr/steps/05-serve-01" "$t/runs/rr/steps/$i-serve-$i"; done
+python3 -I -c 'import json,sys; p=sys.argv[1]; j=json.load(open(p)); j["steps"] += ["%02d-serve-%02d" % (i, i) for i in range(12, 18)]; json.dump(j, open(p,"w"))' "$t/runs/rr/run.json"
+report_refused "R7 17 existing step directories" "$t/runs/rr"
+fresh; python3 -I -c 'import json,sys; p=sys.argv[1]; j=json.load(open(p)); j["steps"].append("05-serve-01"); json.dump(j, open(p,"w"))' "$t/runs/rr/run.json"
+report_refused "R7 a step listed twice" "$t/runs/rr"
+# R8: a tampered variants.tsv cannot pull a file from outside inputs/ into the page
+echo "outside-secret-5521" >"$t/runs/secret.txt"
+fresh; python3 -I - "$t/runs/rr/inputs/variants.tsv" <<'PY'
+import sys; p = sys.argv[1]; L = open(p).read().split("\n"); f = L[1].split("\t"); f[1] = "../../secret.txt"; L[1] = "\t".join(f); open(p, "w").write("\n".join(L))
+PY
+report_refused "R8 a variants.tsv row whose file is outside inputs/variants/ (B4r: the row is refused)" "$t/runs/rr"
+check "R8 the file outside inputs/ never reaches a page" bash -c '! grep -q outside-secret-5521 "$1"/*.html "$2" 2>/dev/null' _ "$t/runs/rr" "$t/r.html"
+# R9: a hit whose answer is a JSON string compares by its value
+reset
+printf 'outcome hit\nanswer profit = "437.5"\n' >"$t/ctl/serve-01.out"
+sc -- --replay "$t/fx" --out "$t/runs/xjs"
+check "R9 hit answer as a JSON string is unquoted before the compare" grep -qx "variant 01 same: expected hit, got hit, answer 437.5" "$t/out"
+
+# --- Codex M3: an interrupted step does not force a second build -----------------------------------
+reset; touch "$t/ctl/kill-serve-03"
+{ sc -- --replay "$t/fx" --out "$t/runs/ki"; } 2>/dev/null # quiet the shell's "Killed" note
+check "a run killed during serve-03 leaves 07-serve-03 unlisted" bash -c '
+  [[ $1 != 0 ]] && [[ -d "$2/steps/07-serve-03" ]] && ! grep -q "07-serve-03" "$2/run.json" &&
+  grep -q "06-serve-02" "$2/run.json"' _ "$rc" "$t/runs/ki"
+report_refused "the interrupted run (B4r: an unlisted step directory)" "$t/runs/ki"
+reset
+sc -- --replay "$t/fx" --serves-only "$t/runs/ki"
+check "--serves-only resumes it: no build, every serve again, the unlisted dir in superseded/1, report written" python3 -I - "$t/runs/ki" "$rc" "$(calls | tr '\n' ' ')" <<'EOF'
+import json, os, sys
+r, rc, calls = sys.argv[1:]
+assert rc == "0" and calls == "serve " * 7, (rc, calls)
+j = json.load(open(f"{r}/run.json"))
+assert j["steps"] == ["01-solve", "02-build", "03-show", "04-calibrate"] + [f"{i + 5:02d}-serve-{i + 1:02d}" for i in range(7)], j
+assert sorted(os.listdir(f"{r}/superseded/1")) == ["04-calibrate", "05-serve-01", "06-serve-02", "07-serve-03", "calibration.json"]
+assert os.path.isfile(f"{r}/report.html")
+EOF
+reset; touch "$t/ctl/kill-build"
+{ sc -- --replay "$t/fx" --out "$t/runs/kb"; } 2>/dev/null
+mkdir -p "$t/runs/kb/store" # as if the build had saved before it was killed
+reset
+sc -- --replay "$t/fx" --serves-only "$t/runs/kb"
+check "--serves-only refuses a run whose build was interrupted (exit 2, nothing run)" test "$rc" = 2 -a ! -e "$t/log" -a ! -e "$t/runs/kb/superseded"
 
 # --- B3t: the sentinel and the key never reach an artifact ---------------------------------------
 check "no test artifact holds the unrelated sentinel or the key" bash -c \
