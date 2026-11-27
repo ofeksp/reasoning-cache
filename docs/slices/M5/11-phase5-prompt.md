@@ -61,9 +61,12 @@ rule), D39 (Phase 5 loop and feedback), D26 (guest SDK, JSON text across the bou
   reference says how to convert it). The model- and tool-backed `host::` primitives stay out of
   it (the prompt does not offer them today; unchanged).
 - [ ] **A2 The reference cannot drift.** A test fails when any signature or type the reference
-  states differs from `guests/arc-guest/src/lib.rs` or the `outputs` resource in
-  `wit/arc-cache.wit` (either the reference is produced from those sources, or a test compares
-  them); a hand-made mutant of one signature in either place shows it.
+  states differs from `guests/arc-guest/src/lib.rs` or the `outputs` resource and `loaded`
+  record in `wit/arc-cache.wit`. The reference is committed text, and the test reads the
+  signatures from both sources (owning the WIT-to-Rust type mapping for `outputs`, `loaded` and
+  `host-error`) and compares, so a hand-made mutant of one signature in either source, with the
+  reference unchanged, fails it (spec review: a reference generated at build time would change
+  with the mutant and prove nothing).
 - [ ] **A3 A worked example.** The reference includes one short, complete root-style function
   that calls a callee, reads one output with `get` (handling both the missing output and a host
   error), parses it, narrates and stores a result. A test builds that exact text as a candidate
@@ -71,24 +74,32 @@ rule), D39 (Phase 5 loop and feedback), D26 (guest SDK, JSON text across the bou
   under the default config, and runs it under the host with a callee, getting the stored value.
 - [ ] **A4 Narration rule stated exactly.** The Phase 5 prompt states the narration rule D38 c
   enforces, with the configured `branches_per_narration` value (what a decision point is, that
-  each call site counts once, the formula). A test fails if the stated number differs from the
+  each call site counts once, that only `run` and the functions it reaches count, that
+  `narrate("")` does not count, the formula). A test fails if the stated number differs from the
   config the build uses. The prompt for a given config is the same bytes for every function and
   try (A5 depends on it).
 - [ ] **A5 Cache layout.** For every B Phase 5 request of a build: the system prompt (preamble,
   task, reference) is byte-identical across tries and functions, and is the only content with a
   cache breakpoint; the data message and re-ask turns carry none, and the request asks for no
-  automatic (top-level) caching. B's Phase 1-4 requests ask for no caching at all. Tests on the
-  serialized requests (fake or recording transport) show both. J, T and S requests are
-  unchanged.
-- [ ] **A6 Measured on the recorded usage.** The PR states, from the three live runs' logged
+  automatic (top-level) caching. The breakpoint's TTL is B's configured `cache_ttl` (default 5
+  minutes); with `cache_ttl` unset, no B request carries any breakpoint. B's Phase 1-4 requests
+  ask for no caching at all. Tests on the serialized requests (fake or recording transport) show
+  all three. J, T and S requests are unchanged. `crates/arc-llm/src/client.rs`'s module doc on
+  caching (line 10) goes stale; it is a #245 file, so the lead fixes it after #245 merges or
+  records a follow-up, and the implementer leaves it alone.
+- [ ] **A6 Estimated from the recorded usage.** The PR states, from the three live runs' logged
   usage, the expected per-build change in B's input cost under A5 (writes before and after,
   reads after, at the `arc-llm` pricing table's Opus 5.5 rates), and states the system prompt's
-  size in tokens as counted offline or estimated with the method named (no paid call).
+  size in tokens as counted offline or estimated with the method named (no paid call). It is an
+  estimate: the reads are confirmed only by the manager's live comparison after the merge.
 - [ ] **A7 Build feedback without progress lines.** A `{stage: "build"}` feedback message drops
-  cargo's progress lines (`Compiling`, `Checking`, `Downloaded`, `Finished`, and the like) and
-  keeps every diagnostic line (`error`, `warning`, `-->`, the source excerpt, `= note`/`help`)
-  in order; it stays within the existing feedback cap. Tested on a captured cargo output of the
-  live runs' shape.
+  cargo's status lines: a line that, after leading whitespace and an optional leading `…` (the
+  truncation mark the guest build puts before a log tail), starts with one of `Compiling`,
+  `Checking`, `Downloading`, `Downloaded`, `Updating`, `Locking`, `Adding`, `Blocking`, `Fresh`
+  or `Finished` followed by a space (closed list). Every other line (`error`, `warning`, `-->`,
+  the source excerpt, `= note`/`help`) is kept, in order; the message stays within the existing
+  feedback cap. Tested on a captured cargo output of the live runs' shape, including one whose
+  first line is a `…`-prefixed status line.
 - [ ] **A8 Docs.** `docs/caches/README.md`'s SDK table matches the reference (exact types of
   `call`'s result and the `Outputs` methods). One new decision row **D70** in
   `docs/ARCHITECTURE.md`: the reference and its source of truth, the stated narration rule, the
@@ -96,7 +107,12 @@ rule), D39 (Phase 5 loop and feedback), D26 (guest SDK, JSON text across the bou
 - [ ] **A9 Fixtures.** Every committed replay fixture whose recorded request changes is either
   regenerated (scripted fixtures, with the documented free commands) or, for real recordings,
   deleted so its test skips, as 08b did (D65 pattern). The PR and handoff list each affected
-  fixture set and give the manager the exact re-record commands and caps.
+  fixture set and give the manager the exact re-record commands and caps. Known from the spec
+  review: removing B's top-level `cache_control` changes every B request, so the scripted
+  `crates/arc-cli/tests/fixtures/build` set and the real `crates/arc-build/tests/fixtures/q6_spike`
+  recording are both affected. Regenerating the `arc-cli` set must not edit the #245 files
+  (`crates/arc-cli/tests/e2e_build_cli.rs` and the other `arc-cli` sources); if it needs to, the
+  implementer stops and tells the lead.
 
 ## Bounds
 - The reference adds to every Phase 5 request: bounded by being a fixed text (A2's test keeps it
@@ -136,4 +152,10 @@ request reads); a 1-hour TTL (a build's Phase 5 calls are seconds apart, so 5 mi
 at the lower write price).
 
 ## Spec review
-Pending.
+`reviewer-spec` on `docs/slices/M5/11-phase5-prompt.md` at
+97f4407ef690c4544aa83159198e35db0a6f5b40: 0 blockers, 1 major, 6 minors
+(https://github.com/ofeksp/reasoning-cache/pull/246#issuecomment-7216199927); Evidence section
+confirmed against the code. Changed: A2 now requires committed reference text compared with
+both sources (major); A5 names the breakpoint's TTL source and the stale `client.rs` doc; A7's
+status-line list is closed and covers the `…` mark; A4 adds reachability and `narrate("")`; A6
+is an estimate; A9 names both affected fixture sets. No Codex spec review (not a one-way door).
