@@ -43,11 +43,14 @@
 # gate. Before any model call it requires `codex login status` to report a ChatGPT login and
 # refuses an API-key login (the owner decided: no OpenAI API credits); OPENAI_API_KEY and
 # CODEX_API_KEY are removed from Codex's environment. On a Codex failure the log is not printed
-# (it can hold secrets a tool printed): it is copied, mode 600, next to the reports and its path
-# is printed. Quota exhaustion is read from the log's last 5 lines only. In PR mode a fresh or
-# saved report is posted only if the PR head is still the reviewed SHA. Past CODEX_REVIEW_TIMEOUT
-# the script stops the Codex process it started, children included, through that process's own
-# process group (never by name or pattern), and saves and posts nothing.
+# (it can hold secrets a tool printed): it is copied, mode 600, next to the reports under a name
+# unique to that run (timestamp and PID) and its path is printed; a quota exit (75) keeps no log,
+# and a time-out after a failed first attempt keeps that attempt's log. Quota exhaustion is read
+# from the log's last 5 lines only. In PR mode a fresh or saved report is posted only if the PR head is
+# still the reviewed SHA. A report is written to a temporary file beside it and renamed into
+# place, so it is complete or absent. Past CODEX_REVIEW_TIMEOUT the script stops the Codex process
+# it started, children included, through that process's own process group (never by name or
+# pattern), and saves and posts nothing.
 # Exit codes: 0 done, 1 failed or refused, 2 PR head moved (report kept, not posted),
 # 75 Codex quota exhausted (say so in the PR and continue without Codex), 124 Codex timed out
 # (CODEX_REVIEW_TIMEOUT; log kept private as for a failure), 64 usage.
@@ -71,7 +74,7 @@ codex_env() { env -u OPENAI_API_KEY -u CODEX_API_KEY codex "$@"; }
 # that group, and only it, gets TERM, then KILL after 5 s. macOS has no timeout(1), so the script
 # polls. SECONDS counts from the login check, so the check, the review and the model-fallback
 # retry share one cap. The EXIT trap (also run on TERM, INT and HUP) stops a group still running.
-work="" repo="" codex_pid="" timed_out=""
+work="" repo="" codex_pid="" timed_out="" partial=""
 stop_codex() {
   local i
   kill -TERM -- "-$codex_pid" 2>/dev/null || true
@@ -82,6 +85,7 @@ stop_codex() {
 }
 cleanup() {
   [[ -n "$codex_pid" ]] && stop_codex
+  [[ -z "$partial" ]] || rm -f "$partial"
   [[ -n "$work" ]] || return 0
   [[ -z "$repo" ]] || git -C "$repo" worktree remove --force "$work/tree" >/dev/null 2>&1 || true
   rm -rf "$work"
@@ -333,6 +337,9 @@ esac
 run() { # model: one Codex attempt under the cap (capped, above); a time-out exits 124
   local rc=0
   if ((SECONDS > cap)); then # the deadline passed (slow fetch, or a failed first attempt): no call
+    # A failed first attempt's log is kept like any failure's (C1); a quota exit never gets here.
+    [[ ! -e "$work/log.1" ]] ||
+      failed "CODEX_REVIEW_TIMEOUT=${cap}s passed before the retry with $1 started (not run)" 124
     echo "codex-review: CODEX_REVIEW_TIMEOUT=${cap}s passed before Codex started ($1); not run" >&2
     exit 124
   fi
@@ -350,16 +357,24 @@ log_end() { tail -n 5 "$work/log"; }
 quota_hit() { log_end | grep -qiE 'usage limit|quota|rate.?limit|too many requests|(^|[^0-9])429([^0-9]|$)'; }
 model_missing() { log_end | grep -qiE 'model.{0,40}(not found|not available|not supported|does not exist|unknown)|(unknown|unsupported|invalid) model'; }
 failed() { # why [exit code, default 1]: keep the log private, never print it
-  local kept="${report%.md}.failed.log"
-  install -m 600 "$work/log" "$kept"
+  # One log per failed run (timestamp and PID, as the login-check log), never another run's (C1):
+  # the first attempt's log (log.1, when a fallback ran or was due) and then the retry's.
+  local kept="${report%.md}-$(date +%Y%m%dT%H%M%S)-$$.failed.log"
+  {
+    [[ ! -e "$work/log.1" ]] || { cat "$work/log.1"; echo "codex-review: --- the retry with $model ---"; }
+    [[ ! -e "$work/log" ]] || cat "$work/log"
+  } >"$work/kept.log"
+  install -m 600 "$work/kept.log" "$kept"
   echo "codex-review: $1; the Codex log is not printed (it can hold secrets); read it at $kept" >&2
   exit "${2:-1}"
 }
 echo "codex-review: $label at $sha${focus} with $model (this takes a while; cap ${cap}s)" >&2
 if ! run "$model"; then
+  # A quota exit keeps no log: it only adds tool output (which can hold secrets) to the cache.
   quota_hit && { echo "codex-review: Codex quota exhausted; not retried" >&2; exit 75; }
   if [[ -z "${CODEX_REVIEW_MODEL:-}" ]] && model_missing; then
     model=gpt-6-astra
+    mv "$work/log" "$work/log.1" # kept for a failure of the retry, which writes its own log
     echo "codex-review: gpt-6.2-astra unavailable, retrying with $model" >&2
     if ! run "$model"; then
       quota_hit && { echo "codex-review: Codex quota exhausted" >&2; exit 75; }
@@ -374,11 +389,15 @@ fi
 gitleaks stdin --ignore-gitleaks-allow --no-banner --redact --log-level error <"$work/body.md" >/dev/null 2>&1 ||
   die "the report contains something that looks like a secret: not saved, not posted"
 
+# Written beside the report, then renamed over it: a report appears complete or not at all, even
+# with two runs of the same inputs at once (C2). A run stopped part-way removes its partial file.
+partial="$(mktemp "$out_dir/.partial.XXXXXX")"
 {
   echo "## Codex review ($model, $mode): $label at \`$sha\`$focus"
   echo
   echo "_Cross-vendor reviewer (scripts/codex-review, prompt v$prompt_version). Candidate findings: confirm before acting._"
   echo
   cat "$work/body.md"
-} >"$report"
+} >"$partial"
+mv -f "$partial" "$report"; partial=""
 finish "$report" 1

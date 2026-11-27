@@ -240,3 +240,11 @@ the orchestration. Sources for that review:
   the lead had to resume it each time. The `SubagentStop` hook lets the second stop through.
   Suggested change: the implementer brief (or agent file) says to wait for the gate in the
   foreground with a bounded loop on the stamp, not to end the turn while it runs.
+
+- **(tooling/07 lead, 2026-11-27) The disk floor stops implementers mid-slice.** The r3 implementer's
+  `gate test` refused at 29 GB free (floor 30) and it stopped without a marker, because
+  `clean-targets` is forbidden while slices run. The lead freed the `target/` of its own two finished
+  implementer worktrees by hand (idle, `lsof` empty; 11 GB) and resumed it. Suggested change: let a
+  lead free the `target/` of its own finished implementer worktrees (or give `clean-targets` a
+  `--worktree <path>` mode for exactly that), and have the manager run `clean-targets` when
+  `scripts/manager-status` shows free space near the floor.

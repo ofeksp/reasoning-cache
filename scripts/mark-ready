@@ -5,10 +5,10 @@
 # on that SHA.
 #
 # Usage: scripts/mark-ready <n> <token>     run in the implementer's worktree, after pushing
-#   <token>  the assignment token from the latest brief or resume message: r1, r2, ...
+#   <token>  the assignment token from the latest brief or resume message: ^r[0-9]+[a-z]?$ (r1, r2, r1a)
 #
 # Refuses (posts nothing) unless all of these hold, checked in this order:
-#   - <n> is a number and <token> matches ^r[0-9]+$;
+#   - <n> is a number and <token> matches ^r[0-9]+[a-z]?$ (as scripts/wait-pr --ready);
 #   - the working tree is clean (no modified, staged or untracked non-ignored file), so HEAD's
 #     tree is the working tree;
 #   - a pass stamp of `scripts/gate test` matches the working tree and that tree is HEAD's
@@ -28,7 +28,7 @@ usage() { sed -n '7,8p' "$0" >&2; exit 64; }
 (($# == 2)) || usage
 n="$1" token="$2"
 [[ "$n" =~ ^[0-9]+$ ]] || { echo "mark-ready: PR number must be numeric: $n" >&2; usage; }
-[[ "$token" =~ ^r[0-9]+$ ]] || { echo "mark-ready: token must look like r1, r2, ...: '$token'" >&2; usage; }
+[[ "$token" =~ ^r[0-9]+[a-z]?$ ]] || { echo "mark-ready: token must match ^r[0-9]+[a-z]?\$ (r1, r2, r1a): '$token'" >&2; usage; }
 
 cd "$(git rev-parse --show-toplevel)"
 # shellcheck source=lib/gate-lib.sh

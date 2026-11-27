@@ -55,7 +55,7 @@ head1="$(git -C "$repo" rev-parse HEAD)"
 other=$(printf 'b%.0s' {1..40})
 
 # --- usage -----------------------------------------------------------------------------------------
-for args in "" "7" "7 r1 extra" "x r1" "7 R1" "7 r" "7 r1x" "7 ready" "7 1"; do
+for args in "" "7" "7 r1 extra" "x r1" "7 R1" "7 r" "7 r1xy" "7 ready" "7 1"; do
   reset_stub; stamp; pr OPEN "$head1"
   # shellcheck disable=SC2086 # split on purpose
   check "usage: '$args'" 64 "" $args
@@ -152,6 +152,25 @@ check "happy path again (r13)" 0 "$head2" 7 r13
 after="$(git -C "$repo" for-each-ref; cat "$repo/target/gate-stamp/test")"
 [[ "$before" == "$after" ]] && echo "ok   refs and stamp unchanged (no push, no gate run)" ||
   { echo "FAIL refs or stamp changed"; fail=1; }
+# --- the shared token table (T1): the same file wait-pr.test.sh reads -----------------------------
+while IFS=$'\t' read -r verdict tok; do
+  [[ "$verdict" == accept || "$verdict" == refuse ]] || continue
+  [[ "$tok" == "(empty)" ]] && tok=""
+  reset_stub; pr OPEN "$head2"
+  if [[ "$verdict" == accept ]]; then
+    check "token '$tok' accepted" 0 "$head2" 7 "$tok"
+    [[ "$(cat "$STUB_DIR/posted")" == "ready $head2 $tok" ]] && echo "ok   token '$tok': marker posted" ||
+      { echo "FAIL token '$tok': posted '$(cat "$STUB_DIR/posted" 2>&1)'"; fail=1; }
+  else
+    check "token '$tok' refused" 64 "" 7 "$tok"
+    no_gh "token '$tok' refused"
+    grep -qxF "mark-ready: token must match ^r[0-9]+[a-z]?\$ (r1, r2, r1a): '$tok'" "$t/err" &&
+      echo "ok   token '$tok': the refusal line names the pattern" ||
+      { echo "FAIL token '$tok': pattern not named"; sed 's/^/     /' "$t/err"; fail=1; }
+  fi
+done <"$here/tokens.txt"
+[[ "$(grep -c $'^accept\t' "$here/tokens.txt")" -ge 4 && "$(grep -c $'^refuse\t' "$here/tokens.txt")" -ge 8 ]] &&
+  echo "ok   token table read" || { echo "FAIL token table missing or short"; fail=1; }
 # A skip-worktree file hides a modification from `git status`: the working tree is not HEAD's tree,
 # and a stamp written for it must not let mark-ready post.
 reset_stub; pr OPEN "$head2"

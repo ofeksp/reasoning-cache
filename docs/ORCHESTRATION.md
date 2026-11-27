@@ -152,7 +152,9 @@ the headers of `scripts/gate` and `scripts/lib/gate-lib.sh`).
    evidence; no second round. The spec records the path, SHA and both outcomes.
 3. **Implement.** Spawn `implementer` in the foreground with worktree isolation, on its own branch,
    with the PR number and an assignment token (`r1`); it pushes `HEAD:<slice-branch>` (the lead's
-   worktree holds the slice branch). Tests first; the
+   worktree holds the slice branch). A token is `r<round>` with an optional letter for a further
+   assignment in the same round (a hand-off successor: `r1a`); `scripts/mark-ready` and
+   `scripts/wait-pr --ready` accept exactly `^r[0-9]+[a-z]?$` `[script]`. Tests first; the
    `SubagentStop` hook blocks the first stop that lacks a passing `gate test` stamp for the working
    tree; a second stop is let through, so the hard guarantee is the pre-push hook and `merge-pr`
    `[hook]`. Its last act on a finished assignment is `scripts/mark-ready <n> <token>`, which
@@ -163,7 +165,8 @@ the headers of `scripts/gate` and `scripts/lib/gate-lib.sh`).
    **Codex before `ready`.** Once its `gate test` passed and its head is pushed, every
    assignment runs `scripts/codex-review pr <n> --head <pushed-sha> --comment` once before
    `mark-ready`, in the background, and waits for it (`CODEX_REVIEW_TIMEOUT` caps it, default
-   30 min). Rounds: round 1 is every assignment before the first review; fix round *k* is every
+   30 min), capturing its stdout and stderr in its own worktree's `/.scratch/` (Lead mechanics,
+   scratch files). Rounds: round 1 is every assignment before the first review; fix round *k* is every
    assignment after review round *k*. A fix-round assignment adds `--since <reviewed-head>`, the
    head review round *k* reviewed, which every fix brief names; a round-1 assignment (a round-1
    hand-off successor included) runs the full-diff form, and its brief names no `--since`. It
@@ -194,7 +197,12 @@ the headers of `scripts/gate` and `scripts/lib/gate-lib.sh`).
    implementer's pre-`ready` Codex findings (step 3): every *rejected* one is checked like any
    other finding (confirm and fix, or dismiss with its reason in the PR) and listed, with the
    source "Codex (pre-ready)", in the lead's triage comment on the PR (its table of findings and
-   dispositions); *fixed* ones need only the review of their head. `[none]` Send fixes to a
+   dispositions); *fixed* ones need only the review of their head. `[none]` The triage comment
+   starts with `## Lead triage` and its table has exactly the header row
+   `| # | Source | Finding | Disposition |`; each Source cell names the sources as
+   `<type> <id>`, comma-separated (`rust m1, Codex B4, Codex (pre-ready) #2`), and each
+   Disposition cell starts with `fix`, `dismiss` or `defer` (`scripts/agent-stats` counts
+   findings by source from these tables; other rows are skipped). `[none]` Send fixes to a
    **fresh** implementer (step 3: new worktree, new token; Context budget), briefed with the
    spec, the PR number and the reviewed head SHA (its `--since`), the triaged findings with
    dispositions, and the PR's "Notes for the next implementer". Resume the previous implementer with `SendMessage` only if it stopped before
@@ -228,6 +236,14 @@ the headers of `scripts/gate` and `scripts/lib/gate-lib.sh`).
   Hand-off at the threshold) instead of calling `wait-pr` again. A foreground command over 180 s is moved to the background.
 - Keep your context small: implementers and reviewers return ~15-line summaries; full reports
   go to the PR description and PR comments. Have a subagent read large diffs or logs.
+- **Scratch files.** PR body files, an agent's own captures of command output (e.g. a background
+  `scripts/codex-review` run's stdout and stderr) and any other file an agent writes to post or
+  reread later live in its own worktree's `/.scratch/` directory (gitignored, so `mark-ready`'s
+  clean-tree check ignores it, and removed with the worktree), under a name carrying the PR number
+  and the token or SHA: `.scratch/pr-231-body-r2.md`, `.scratch/codex-231-r2-<sha12>.out`. Never
+  in the session scratchpad, which other agents share (PR #217's body was overwritten there).
+  `scripts/codex-review`'s own reports and private failure logs stay where it keeps them (its
+  cache dir, mode 600): read them at the printed path, and do not copy failure logs. `[none]`
 - At ~300k context (Context budget), once your running subagents finished, write an interim
   handoff and ask to be replaced.
 - New decision numbers come from the brief or `scripts/next-decision`. Never resolve an "open"
@@ -280,7 +296,8 @@ out of scope: it compacts, and its ~40% rule (Manager, Checkpoints) stays.
   lead runs `scripts/context-budget <id>` on its implementer when it waits on it, the manager on
   its leads, and the manager opens a follow-up.
 - **Re-measure.** After two code slices under these rules, the manager re-measures subagent peaks
-  from their transcripts and notes the result in `docs/orchestration-notes.md`. `[none]`
+  from their transcripts with `scripts/agent-stats` (`--pr` for those slices, or `--compare`
+  around the rule's merge date, Milestone end step 4) and notes the result in `docs/orchestration-notes.md`. `[none]`
 
 ## Manager
 - **One manager per track; one track today (`main`).** A session becomes the manager with
@@ -368,7 +385,14 @@ After the milestone's last slice merges:
    be consulted first. Answers (in chat or as comments on the page) go into the repo.
 4. Checkpoint (`manager.md`, `scripts/ci-usage`), and free disk: `scripts/clean-targets --dry-run`,
    then `scripts/clean-targets` when no slice task is running (never during one). Decide on the
-   stale worktrees it lists (remove them by hand with `git worktree remove`).
+   stale worktrees it lists (remove them by hand with `git worktree remove`). **Stats:** run
+   `scripts/agent-stats --since <the milestone's first day>` and put a short summary (peaks per
+   role, `ready` markers per PR, last-marker-to-merge minutes, findings per source; its PR totals
+   cover code PRs only, the docs and handoff PRs are counted as `other_prs`) into
+   `docs/orchestration-notes.md`. The manager also runs it after an orchestration change lands,
+   as `scripts/agent-stats --compare <before> <after>` with disjoint ranges (both ends inclusive):
+   `<before>` ends the day before the change's merge date and `<after>` starts on it, and notes
+   the comparison there. `[none]`
 
 ## Reviewers
 Fresh context, spec + diff only (not the implementer's reasoning). How a reviewer works, reports
@@ -397,8 +421,10 @@ agent file, `.claude/agents/reviewer-*.md`.
   records that in `manager.md`. `[none]`
 - **Re-measure Codex before `ready`.** After the next 5 code slices under step 3's pre-`ready`
   run, the manager compares `ready` markers per code PR and round-2 majors with the 2026-11-26
-  baseline (median 3 markers; `docs/proposals/2026-11-26-codex-before-ready.md`) and notes the
-  result in `docs/orchestration-notes.md`. `[none]`
+  baseline (median 3 markers; `docs/proposals/2026-11-26-codex-before-ready.md`), the markers
+  measured with `scripts/agent-stats` (`--pr` for those slices; it does not see severities or
+  rounds, so round-2 majors are counted from the review comments), and notes the result in
+  `docs/orchestration-notes.md`. `[none]`
 - **Round 2** runs only the types that raised a blocker or major, plus `reviewer-tests` when tests
   changed (`MUTANTS_ONLY` = the files changed since round 1). Money and security slices keep the
   full round 2 of the types they ran. Resume round-1 reviewers with `SendMessage`, unless one is
