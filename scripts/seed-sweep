@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# The seed sweep (M5/12 B4-B6, D71): the showcase flow over many seeds under a budget, S's
+# answer to every hit, one record and one summary. The runner is scripts/lib/seed_sweep.py.
+#
+# usage: scripts/seed-sweep [--replay DIR | --live] --out SWEEP_DIR [--budget USD] [--arc PATH]
+#                           [SEED_DIR...]
+#        scripts/seed-sweep report --out DIR SWEEP_DIR...
+#        scripts/seed-sweep cost [SEED_DIR...]
+#
+#   SEED_DIR...   the seeds, in the order given (default: every directory under demo/seeds/, by
+#                 name; at most 32, names unique). Before any step every seed passes
+#                 `scripts/showcase --check` in the sweep's mode and the worst cases are printed
+#   --replay DIR  free, the default: seed <name> replays from DIR/<name> (scripts/showcase
+#                 --replay) and its variant solves from DIR/<name>/solve-<id> (default
+#                 crates/arc-cli/tests/fixtures/seed-sweep). Reads no ledger: spend is 0
+#   --live        paid; needs --budget (above 0, at most 200), ARC_SHOWCASE_LIVE=1, ARC_LIVE=1,
+#                 ANTHROPIC_API_KEY and none of the showcase's refused variables
+#   --out DIR     a new directory: DIR/sweep.json (rewritten after every seed and variant solve),
+#                 DIR/<name>/run (the showcase run, its output in DIR/<name>/showcase.log),
+#                 DIR/<name>/solve-<id> (S's answer to a hit), DIR/summary.md and
+#                 DIR/summary.json at the end
+#   --budget USD  live: before each seed, its worst case (`cost`) must fit in USD minus what the
+#                 sweep has spent (the budget guard's ledger, by the sweep's run ids; if the ledger
+#                 cannot be read, every seed run so far at its worst case)
+#   report        the summary over one or more sweeps (scripts/lib/sweep_report.py)
+#   cost          each seed's worst case and the total, free, no key needed
+#
+# Stop rules (B4d): a seed whose build failed its own checks, was refused by its own run cap or
+# ended with the D66 stop verdict (exit 3) is `build failed`, and one whose dev scores do not
+# separate is `calibration refused`; the sweep goes on. Any other failed step (a solve, a
+# serve, a monthly-cap refusal, a transport error, an interrupted build, a missing or unparsable
+# build summary) stops the sweep. SIGINT or SIGTERM stops it after ending every process it
+# started (their process groups only); the seed in flight is `stopped`.
+# Exit: 0 every seed ran, 1 a failed paid step, 2 usage or a refused input, 4 the budget rule,
+# 128+N after signal N.
+set +x
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd -P)"
+command -v python3 >/dev/null 2>&1 || { echo "seed-sweep: python3 is required" >&2; exit 2; }
+case "${1:-}" in
+  report | cost) exec python3 -I "$here/lib/sweep_report.py" "$@" ;;
+esac
+exec python3 -I "$here/lib/seed_sweep.py" "$@"
