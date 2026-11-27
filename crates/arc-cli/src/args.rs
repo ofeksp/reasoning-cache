@@ -277,9 +277,14 @@ const SERVE_VALUE_FLAGS: [&str; 7] = [
 const HIDDEN_VALUE_FLAGS: [&str; 1] = ["source-model"];
 
 /// `value` as a message may show it: escaped, or `(not shown)` for a [`HIDDEN_VALUE_FLAGS`]
-/// flag.
+/// flag, and for a value that is itself such a flag, its value perhaps attached (`--query
+/// --source-model=ID` names `--source-model=ID` as `--query`'s value; 08g Codex r1a 2).
 fn shown(name: &str, value: &OsStr) -> String {
-    if HIDDEN_VALUE_FLAGS.contains(&name) {
+    let bytes = value.as_encoded_bytes();
+    let hidden_flag = HIDDEN_VALUE_FLAGS
+        .iter()
+        .any(|h| bytes.starts_with(format!("--{h}").as_bytes()));
+    if HIDDEN_VALUE_FLAGS.contains(&name) || hidden_flag {
         "(not shown)".to_owned()
     } else {
         safe_os(value)
@@ -1756,6 +1761,18 @@ mod tests {
         let mut list = REQUIRED.to_vec();
         list.extend(["--source-model", "hf_model-7b"]);
         assert_eq!(build(&list).source_model.as_deref(), Some("hf_model-7b"));
+        // Not echoed as another flag's missing value (08g Codex r1a 2), nor in another
+        // subcommand where the flag is unknown.
+        for list in [
+            vec!["build", "--query", "--source-model=SYNTHETIC_SENTINEL"],
+            vec!["build", "--store", "--source-model", "SYNTHETIC_SENTINEL"],
+            vec!["serve", "--source-model=SYNTHETIC_SENTINEL"],
+            vec!["show", "--source-model=SYNTHETIC_SENTINEL"],
+            vec!["--source-model=SYNTHETIC_SENTINEL"],
+        ] {
+            let e = err(args(&list));
+            assert!(!e.contains("SYNTHETIC_SENTINEL"), "{list:?}: {e}");
+        }
         // Not echoed when it looks like a flag or is not UTF-8 either.
         let mut list = REQUIRED.to_vec();
         list.extend(["--source-model", "--sk-ant-secret"]);

@@ -63,6 +63,15 @@ fn split_body(key: &str) -> String {
     )
 }
 
+/// 08g Codex r1a 3: [`split_body`] cut off inside its second text block, after an escaped
+/// quote, so the scan's reconstruction of the unfinished member loses the second half.
+fn cut_split_body(key: &str) -> String {
+    let (a, b) = key.split_at(key.len() / 2);
+    format!(
+        r#"{{"id":"msg_1","content":[{{"type":"text","text":"{a}"}},{{"type":"text","text":"{b} said \"so"#
+    )
+}
+
 /// LaTeX texts: every one holds backslashes and none is JSON.
 const LATEX_QUERY: &str = r"Maya picks $24$ apples in the morning and $\frac{1}{2}$ times as many \
 in the afternoon. How many apples does she pick in total?";
@@ -153,6 +162,10 @@ async fn test_key_in_prose_input_still_refused() {
                 format!(r#"{{"note": "{}"}}"#, first_escaped(secret)),
             ),
             ("split across text blocks", split_body(secret)),
+            (
+                "split, cut off after an escaped quote",
+                cut_split_body(secret),
+            ),
         ]
     };
     // The key through each keyed client, and the marker through a build with no key at all.

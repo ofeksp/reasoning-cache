@@ -111,6 +111,49 @@ fn normalized(path: &Path) -> Option<PathBuf> {
         .map(|p| p.components().collect())
 }
 
+/// Whether `part` is an ancestor-or-self of `base` (normalized).
+fn is_part_of(base: &Path, part: &Path) -> bool {
+    normalized(base).is_some_and(|b| b.starts_with(part))
+}
+
+/// The most dangling links followed by [`dangling_log_overlap`].
+const MAX_LINK_HOPS: usize = 8;
+
+/// 08g Codex r1a 5: when the log path cannot be resolved because `link`, a part of it, is a
+/// dangling symlink, the directory the log would be is the link's target joined with the rest
+/// of the log path; if that target is (or is around) the still-missing store, creating the
+/// store would make the log and the store one directory. Follows up to [`MAX_LINK_HOPS`]
+/// dangling links textually (a relative target from the link's directory, `..` popped
+/// lexically: only ever used to refuse more) and returns the overlapping log path, if any.
+fn dangling_log_overlap(store: &Path, log_dir: &Path, link: &Path) -> Option<PathBuf> {
+    let (mut log, mut link) = (normalized(log_dir)?, link.to_owned());
+    for _ in 0..MAX_LINK_HOPS {
+        let target = std::fs::read_link(&link).ok()?;
+        let rest = log.strip_prefix(&link).ok()?;
+        let joined = link.parent()?.join(target).join(rest);
+        let mut next = PathBuf::new();
+        for c in joined.components() {
+            match c {
+                Component::ParentDir => {
+                    next.pop();
+                }
+                Component::CurDir => {}
+                c => next.push(c),
+            }
+        }
+        match arc_serve::check_store_path(store, &next) {
+            Err(arc_serve::StorePathError::Overlaps { .. }) => return Some(next),
+            Err(arc_serve::StorePathError::Unresolved { path, .. })
+                if is_part_of(&next, &path) && !is_part_of(store, &path) =>
+            {
+                (log, link) = (next, path);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// G5 (M5/08g, D67 e and f): the store must not be the serve log's directory `log_dir`, lie
 /// inside it or contain it (`arc_serve::check_store_path`, called right after D53 d's
 /// [`check_store_path`]). `Ok(None)`: no overlap, or no log directory. `Ok(Some(note))`: a
@@ -146,8 +189,15 @@ pub(crate) fn check_store_vs_serve_log(
             "the path has a `..` component, which is not allowed".to_owned(),
         )),
         Err(StorePathError::Unresolved { path, source }) => {
-            let under = |base: &Path| normalized(base).is_some_and(|b| b.starts_with(&path));
-            if under(log_dir) && !under(store) {
+            if is_part_of(log_dir, &path) && !is_part_of(store, &path) {
+                if let Some(target) = dangling_log_overlap(store, log_dir, &path) {
+                    return Err(refusal(format!(
+                        "the serve log directory {} leads through a dangling link to {}, which the store \
+                         would create or overlap",
+                        safe_path(log_dir),
+                        safe_path(&target)
+                    )));
+                }
                 Ok(Some(format!(
                     "the serve log directory {} cannot be resolved ({}: {}), so it was not \
                      compared with the store",

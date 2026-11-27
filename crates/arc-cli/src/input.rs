@@ -32,8 +32,9 @@ pub(crate) enum InputError {
     /// It is not UTF-8.
     #[error("it is not valid UTF-8")]
     NotUtf8,
-    /// The path names no file (it ends in `..` or is a root).
-    #[error("the path names no file")]
+    /// The path names no file: it ends in `/`, `.` or `..`, or is a root (a trailing `/` asks
+    /// for a directory, so the trusted read must not drop it; 08g Codex r1a 7).
+    #[error("the path names no file (it ends in `/`, `.` or `..`)")]
     NoFileName,
     /// Live calibration trust (M5/08g G1): its last component is a symlink.
     #[error("it is a symlink; a live serve opens it without following one (name the file itself)")]
@@ -101,6 +102,17 @@ fn kind(file_type: std::fs::FileType) -> &'static str {
     }
 }
 
+/// The calibration's parent directory handle ([`read_trusted_bytes`]). Linux: `O_PATH`, so a
+/// search-only parent (`0100`), through which the owner can open a known file, is accepted
+/// (08g Codex r1a 6); `fstat` and `openat` work on it. Elsewhere (macOS has no `O_SEARCH` in
+/// rustix) `O_RDONLY`, which needs the directory's read bit: a search-only parent is refused.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const DIR_FLAGS: OFlags = OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const DIR_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::CLOEXEC);
+
 /// `O_NONBLOCK`: opening a FIFO without a writer returns at once (and is then refused);
 /// `O_NOCTTY`: a terminal never becomes the controlling one.
 const READ_FLAGS: OFlags = OFlags::RDONLY
@@ -153,13 +165,18 @@ fn read_open(file: File, cap: usize) -> Result<Vec<u8>, InputError> {
 /// [`InputError`]: as [`read_bounded_bytes`], a symlink, an untrusted directory or file.
 pub(crate) fn read_trusted_bytes(path: &Path, cap: usize) -> Result<Vec<u8>, InputError> {
     use std::os::unix::fs::MetadataExt as _;
+    // `Path::file_name` drops a trailing `/` or `/.`, which would turn `file/` (refused by
+    // the plain read: not a directory) into `file`.
+    let raw = path.as_os_str().as_encoded_bytes();
+    if raw.ends_with(b"/") || raw.ends_with(b"/.") || raw == b"." {
+        return Err(InputError::NoFileName);
+    }
     let name = path.file_name().ok_or(InputError::NoFileName)?;
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    let dir = rustix::fs::open(parent, dir_flags, Mode::empty())
+    let dir = rustix::fs::open(parent, DIR_FLAGS, Mode::empty())
         .map_err(|e| InputError::Open(e.into()))?;
     let euid = rustix::process::geteuid().as_raw();
     let dir_meta = File::from(dir.try_clone().map_err(InputError::Read)?)
@@ -387,5 +404,41 @@ mod trust_tests {
             read_trusted_bytes(&target, 1),
             Err(InputError::TooLarge { cap: 1 })
         ));
+    }
+
+    /// 08g Codex r1a 7: `file/` names a directory; the trusted read must not drop the `/`
+    /// and open the file, as the plain read does not.
+    #[test]
+    fn calibration_with_trailing_slash_is_refused_in_both_modes() {
+        let dir = private_dir();
+        let target = file(dir.path(), 0o600);
+        for suffix in ["/", "/."] {
+            let mut raw = target.clone().into_os_string();
+            raw.push(suffix);
+            let path = std::path::PathBuf::from(raw);
+            let e = read_trusted_bytes(&path, 64).unwrap_err();
+            assert!(matches!(e, InputError::NoFileName), "{suffix}: {e:?}");
+            assert!(read_bounded_bytes(&path, 64).is_err(), "{suffix}");
+        }
+        assert!(matches!(
+            read_trusted_bytes(Path::new("."), 64),
+            Err(InputError::NoFileName)
+        ));
+    }
+
+    /// 08g Codex r1a 6 (Linux, `O_PATH`): a known file in a search-only parent the user owns
+    /// is read, its checks unchanged.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn trusted_calibration_in_search_only_parent() {
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let dir = private_dir();
+        let target = file(dir.path(), 0o600);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o100)).unwrap();
+        let read = read_trusted_bytes(&target, 64);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(read.unwrap(), b"{}");
     }
 }

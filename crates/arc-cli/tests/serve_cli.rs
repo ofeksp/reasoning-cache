@@ -141,8 +141,8 @@ impl Sandbox {
             std::fs::create_dir(self.log_dir()).unwrap();
             std::fs::set_permissions(self.log_dir(), std::fs::Permissions::from_mode(0o700))
                 .unwrap();
-            std::fs::write(self.log_dir().join("serve.log"), b"{\"v\":1}\n").unwrap();
-            std::fs::write(self.log_dir().join("serve.log.1"), b"{\"v\":0}\n").unwrap();
+            std::fs::write(self.log_dir().join("serve.jsonl"), b"{\"v\":1}\n").unwrap();
+            std::fs::write(self.log_dir().join("serve.1.jsonl"), b"{\"v\":0}\n").unwrap();
         }
     }
 }
@@ -362,6 +362,34 @@ fn an_unresolvable_log_directory_is_not_a_refusal_but_an_unresolvable_store_is()
     assert!(err.contains("note: the serve log directory"), "{err}");
     assert!(err.contains("embed"), "{err}");
     assert!(!s.file("store").exists());
+    // 08g Codex r1a 5: a dangling log link whose target is the missing store (or lies inside
+    // it, through a relative target and a second dangling link) is refused: creating the
+    // store would make it the log directory.
+    std::fs::remove_file(s.log_dir()).unwrap();
+    std::os::unix::fs::symlink(s.file("store"), s.log_dir()).unwrap();
+    let hop = s.file("hop");
+    let relative_hop = s.app_dir().join("hop");
+    std::os::unix::fs::symlink(s.file("store").join("log"), &hop).unwrap();
+    for (link_target, label) in [(None, "direct"), (Some(&hop), "two hops, relative")] {
+        if let Some(target) = link_target {
+            std::fs::remove_file(s.log_dir()).unwrap();
+            std::os::unix::fs::symlink(target, &relative_hop).unwrap();
+            std::os::unix::fs::symlink("hop", s.log_dir()).unwrap();
+        }
+        for (command, out) in [
+            ("build", s.build(&["--store", &store])),
+            ("serve", s.serve(&["--store", &store, "--replay", &replay])),
+        ] {
+            let err = stderr(&out);
+            assert_eq!(out.status.code(), Some(1), "{label}, {command}: {err}");
+            assert!(
+                err.contains("leads through a dangling link"),
+                "{label}: {err}"
+            );
+            assert!(!s.file("store").exists(), "{label}, {command}");
+        }
+    }
+    std::fs::remove_file(&relative_hop).unwrap();
     // A dangling symlink as the store: refused by both.
     std::fs::remove_file(s.log_dir()).unwrap();
     let dangling = s.file("dangling-store");

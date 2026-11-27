@@ -55,11 +55,18 @@ fn may_contain_within(text: &str, secret: &str, limit: usize) -> bool {
 /// every string the response-body scan decodes, concatenates or rebuilds (a JSON-shaped or
 /// cut-off body included, as [`may_contain`]); and `true` when that scan stops at its work or
 /// depth bound. Unlike [`may_contain`], a text is not refused merely because it is not JSON and
-/// holds a backslash: prose such as LaTeX (`\frac{1}{2}`) is read, not refused.
+/// holds a backslash: prose such as LaTeX (`\frac{1}{2}`) is read, not refused. A text that
+/// starts like a JSON object (`{` after whitespace, as a response body does) but does not parse
+/// and holds a backslash keeps [`may_contain`]'s verdict: the scan's reconstruction of a cut-off
+/// member cannot follow an escaped quote inside it (08g Codex r1a 3), so such a text is refused.
 pub(crate) fn prose_may_contain(text: &str, found: &dyn Fn(&str) -> bool) -> bool {
     let mut scan = Scan::new(scan_limit(text.len()));
     let failed = scan.body(text).is_err();
-    (failed && scan.incomplete) || found(text) || found(&unescape(text)) || scan.texts().any(found)
+    let cut_body = text.trim_start().starts_with('{') && text.contains('\\');
+    (failed && (scan.incomplete || cut_body))
+        || found(text)
+        || found(&unescape(text))
+        || scan.texts().any(found)
 }
 
 /// The scan work bound for a fixture of `len` bytes (D50 b).
