@@ -6,9 +6,9 @@ after 09a, from #223's Codex spec review B1/B2, manager 2026-11-26):
 
 | Sub-slice | Branch | Area | Size |
 |---|---|---|---|
-| 09a | `m5/09a-build-cleanup` | `arc-build` (phases, validate, driver) | about 150–250 production lines |
+| 09a | `m5/09a-build-cleanup` | `arc-build` (phases, validate, driver) | about 200–300 production lines |
 | 09b | `m5/09b-tooling-cleanup` | `scripts/`, `.github/workflows/`, `docs/ORCHESTRATION.md` | about 100–250 script lines |
-| 09c | `m5/09c-seed-render` | `arc-build` (`validate`, a moved renderer), `arc-serve` (`render`, `check`) | about 150–250 production lines |
+| 09c | `m5/09c-seed-render` | `arc-build` (`validate`, a moved renderer), `arc-serve` (`render`, `check`) | about 200–300 production lines |
 
 **Depends on:** none (09a and 09b are independent; 08e2 runs in parallel in other files)
 **Decision:** D68 (09a, criterion A2), a new row rather than an edit of D67's row, which 08e2 edits
@@ -39,7 +39,7 @@ clap" (done by 08a, #198).
 Phases 3–4 and the save); sandbox, generated code, network, secrets, money or `unsafe`: **secrets
 yes** (A2 changes how a secret found in built text is handled)
 **Reviewers:** tests, rust, security, codex
-**Size:** about 150–250 production lines in `phases.rs`, `validate.rs`, `driver.rs` (and
+**Size:** about 200–300 production lines in `phases.rs`, `validate.rs`, `driver.rs` (and
 `store.rs` or `library.rs` if A2 needs a hook there; never `error.rs`, see A2); well under 400, three files the implementer reads in
 parts, so a first build fits ~300k.
 **One-way door:** no (no on-disk format change: the manifest v3 schema is unchanged)
@@ -240,9 +240,10 @@ each parameter value replaced by its slot); sandbox, generated code, network, se
 `unsafe`: no secrets or money, but a wrong-answer path (a cache hit with the wrong answer), so a
 security read
 **Reviewers:** spec, tests, rust, security, codex
-**Size:** about 150–250 production lines: the renderer and `same_words` move from
+**Size:** about 200–300 production lines: the renderer and `same_words` move from
 `crates/arc-serve/src/render.rs` (about 140 lines, mostly moved, not new) into `arc-build`; the
-seed match (C1, about 60–100 new lines) in `validate.rs` or next to the moved renderer; the raw
+seed match (C1, about 100–150 new lines: a per-slot render entry point, the walk, a value
+comparison shared with `value_problems` rather than copied, the failure points and excerpts) in `validate.rs` or next to the moved renderer; the raw
 query threaded into Phase 3's check (`phases.rs`) and root validation's (`root.rs`); and
 `arc-serve` switched to the moved code (`render.rs`, `check.rs`, `account.rs`). Few files, read in parts; a first build fits ~300k. Test fakes whose templates do
 not render back to their inputs need edits too (test code, not counted).
@@ -292,8 +293,13 @@ and nothing compares with the query) when, walking the template from the start:
    `str::trim` does; the same whitespace rule as C2);
 2. a slot whose value is a **JSON number** stands for exactly one numeral of the query at that
    point, as `validate::numerals` (the D37 numeral matcher serve's value accounting uses) reads
-   it, sign included, and that numeral has the slot's value as D57 o compares values (an integer
-   exactly, `1000` = `1,000` = `1000.0` = `1e3`; a float by value, `2.5` = `2.50`);
+   it over the whole query, and that numeral has the slot's value as D57 o compares values (an
+   integer exactly, `1000` = `1,000` = `1000.0` = `1e3`; a float by value, `2.5` = `2.50`). The
+   slot's text in the query starts at the numeral's sign when it has one (`-5`, and `-$5` with the
+   `$` inside it), else at its first digit (a currency symbol with no sign before it is literal
+   text: `${{1}}` over `$2.50`). A template whose literal text ends in `-` or `−` (U+2212),
+   optionally followed by one currency symbol, directly before a number slot is refused as a
+   glued sign (as D68 c refuses glued slots), so a sign is never both literal and value;
 3. a slot with any other value (text, boolean, list, table, record) stands for exactly the text
    the serve renderer writes for that value (text raw, a list as compact JSON, ...).
 So a template whose literal words, slot order or slot positions differ from the query never
@@ -309,8 +315,10 @@ matches; only the spelling of a number under a number slot may differ.
   Phases 4 and 5 need not apply it (they run only after Phase 3 accepted the template).
   `validate::parameters` (the loader's re-check) does not apply it.
 - [ ] The problem says that the template filled with its values does not give back the query,
-  and where: the byte offset in the query of the first point where the walk fails, the slot
-  number when it fails at a slot, and an excerpt of the query from that point and of the
+  and where: up to 3 failure points (after a failure the walk resumes at the first occurrence of
+  the template's next literal piece later in the query, and the problem says when there are
+  more), each with its byte offset in the query, the slot number when it fails at a slot, and an
+  excerpt of the query from that point and of the
   template's text from that point, each at most 64 bytes (cut on a char boundary) and written as
   a JSON string so whitespace differences show (`"A  B"` vs `"A B"`). It never quotes either text
   whole. This is how B learns of a difference between Phase 1's `input` and the query, which its
@@ -326,7 +334,8 @@ matches; only the spelling of a number under a number slot may differ.
   value under a non-number slot is written differently from the renderer's form cannot match. That
   covers a list written as prose (`3, 4 and 5` for `[3,4,5]`), a number written as a word
   (`three`) or with a unit glued on that `numerals` does not read, and a text value B normalised.
-  Such a seed is re-asked, and its build can fail. The M5/10 lead is told to pick a showcase seed
+  Such a seed is re-asked, and its build can fail. So can a Phase 1 `input` that B rewrote in many
+  places (more failure points than Phase 3's re-asks can show). The M5/10 lead is told to pick a showcase seed
   with scalar numerals only.
 
 **C2 The fast accept no longer folds internal whitespace** (#223 B2). D68 e, amending D67 c.
@@ -357,8 +366,9 @@ slots.
 
 ### Validation rules for model output
 - C1, on Phase 3's `template` with its `parameters[*].value`: the template must match the raw
-  seed query (the seed match above). If not, a re-ask problem gives the offset, the slot and
-  capped JSON-escaped excerpts, capped with the template's other problems. Phase 3 applies it,
+  seed query (the seed match above), and no number slot may follow a literal sign (glued sign).
+  If not, a re-ask problem gives up to 3 failure points (offset, slot, capped JSON-escaped
+  excerpts), capped with the template's other problems. Phase 3 applies it,
   and root validation's input check fails the attempt.
 
 ### Tests to add first
@@ -367,7 +377,8 @@ Mutation-confirmed (each fails with the guarded code reverted or broken; the PR 
   template "What is the difference between {{1}} and {{2}}?" with values `[5, 3]` is re-asked
   with the C1 problem; the correct template is accepted; swapped values (`[3, 5]` for
   "{{1}} minus {{2}}" over "5 minus 3") are refused; a whitespace-only difference in a literal is
-  refused; "costs $2.50" with `${{1}}` and 2.5, "1,000 people" with 1000, "5.0" with 5, "-5" with
+  refused; `-{{1}}` with -5 and with 5 over "-5" are both refused (glued sign), and `{{1}}` with
+  -5 over "-5" matches; "costs $2.50" with `${{1}}` and 2.5, "1,000 people" with 1000, "5.0" with 5, "-5" with
   -5 match; "2.51" with 2.5 does not; a text value, a repeated slot and a list written as compact
   JSON match; a list written as prose does not (the residual); an over-cap or longer-than-query
   rendering is a problem, not a panic; the problem never holds the whole query (a long query),
@@ -418,3 +429,18 @@ exemption list instead of an undecidable "starts git" rule; A2's error stays out
 (`library.rs` allowed); A1's tests cover every artifact that can carry numbers; A3 stays out of the
 loader (saved caches still load); B2 is a drift check; B4's vacuous sync line dropped; the
 deferred rows' targets are left to the manager. Not one-way-door: no Codex spec run.
+
+### Spec review (09c)
+`reviewer-spec` on the 09c section at cf3a21fde9d237264ef4d8441b296fe92b667608:
+https://github.com/ofeksp/reasoning-cache/pull/225#issuecomment-7206585936 (0 blockers, 3 major,
+4 minor). Changed: the raw query's path into Phase 3 and root validation is stated (M1); Phase 3's
+request stays as it is (replay fixtures), and the re-ask problem carries JSON-escaped excerpts of
+the query instead (M2); the residual covers lists, number words and B-normalised text, and the
+alternatives were weighed again (M3); minors: `str::trim`, the E4 cost, bounds, walking the
+fixtures first, the root-validation test path. Then the manager asked for a numeral tolerance
+(2026-11-27). A targeted follow-up by the same reviewer at
+994d04da9e263cb8e18466893c96eeadab75b58f
+(https://github.com/ofeksp/reasoning-cache/pull/225#issuecomment-7206627048: 0 blockers, 1 major,
+2 minor) found that it keeps B1 closed except for an unstated sign rule. Fixed with the glued-sign
+rule and the slot's span starting at the sign; the size is raised; up to 3 failure points per
+re-ask. Not a one-way door: no Codex spec run.
