@@ -240,7 +240,7 @@ each parameter value replaced by its slot); sandbox, generated code, network, se
 `unsafe`: no secrets or money, but a wrong-answer path (a cache hit with the wrong answer), so a
 security read
 **Reviewers:** spec, tests, rust, security, codex
-**Size:** about 200–300 production lines: the renderer and `same_words` move from
+**Size:** about 200–300 production lines (less after the amendment: the tolerance code goes): the renderer and `same_words` move from
 `crates/arc-serve/src/render.rs` (about 140 lines, mostly moved, not new) into `arc-build`; the
 seed match (C1, about 100–150 new lines: a per-slot render entry point, the walk, a value
 comparison shared with `value_problems` rather than copied, the failure points and excerpts) in `validate.rs` or next to the moved renderer; the raw
@@ -291,19 +291,20 @@ and nothing compares with the query) when, walking the template from the start:
 1. each literal piece (the text between slots) equals the query text at that point exactly,
    whitespace included, apart from whitespace at the very start and end of both texts (removed as
    `str::trim` does; the same whitespace rule as C2);
-2. a slot whose value is a **JSON number** stands for exactly one numeral of the query at that
-   point, as `validate::numerals` (the D37 numeral matcher serve's value accounting uses) reads
-   it over the whole query, and that numeral has the slot's value as D57 o compares values (an
-   integer exactly, `1000` = `1,000` = `1000.0` = `1e3`; a float by value, `2.5` = `2.50`). The
-   slot's text in the query starts at the numeral's sign when it has one (`-5`, and `-$5` with the
-   `$` inside it), else at its first digit (a currency symbol with no sign before it is literal
-   text: `${{1}}` over `$2.50`). A template whose literal text ends in `-` or `−` (U+2212),
-   optionally followed by one currency symbol, directly before a number slot is refused as a
-   glued sign (as D68 c refuses glued slots), so a sign is never both literal and value;
-3. a slot with any other value (text, boolean, list, table, record) stands for exactly the text
-   the serve renderer writes for that value (text raw, a list as compact JSON, ...).
-So a template whose literal words, slot order or slot positions differ from the query never
-matches; only the spelling of a number under a number slot may differ.
+2. every slot (number, text, boolean, list, table, record) stands for exactly the text the
+   serve renderer writes for its value (a number in shortest JSON form, text raw, a list as
+   compact JSON, ...).
+So the template matches exactly when its rendering with the seed values equals the query under
+C2's comparison; the walk exists to report failure points. A template whose literal words, slot
+order, slot positions or values differ from the query never matches.
+
+*Amended after round-1 Codex (#2, blocker, walked), 2026-11-27:* the numeral tolerance of the
+second draft (a number slot could sit on any numeral of equal value, `2.50` for 2.5) is dropped,
+and the glued-sign rule that existed only for it goes too. A number's spelling can carry meaning
+its value loses: with a seed "How many decimal places does 2.50 have?" (answer 2) and the value
+2.5, the question "How many decimal places does 2.5 have?" renders exactly, is witnessed by the
+seed tuple, and is fast-accepted with 2 where the answer is 1. The manager's condition for the
+tolerance (2026-11-27: keep the residual if it reopens B1) applies.
 
 - [ ] Phase 3 refuses a template that does not match the seed query: a template problem,
   re-asked like D37's other template problems and counted toward the template's capped problems
@@ -331,12 +332,13 @@ matches; only the spelling of a number under a number slot may differ.
   (a re-recording costs money and is the user's call). Hand-written scripted fakes whose template
   does not match their query are fixed in the test code, and the PR lists them.
 - [ ] Residual, documented in D68 d and the PR, and proposed as a Follow-up row: a seed whose
-  value under a non-number slot is written differently from the renderer's form cannot match. That
-  covers a list written as prose (`3, 4 and 5` for `[3,4,5]`), a number written as a word
-  (`three`) or with a unit glued on that `numerals` does not read, and a text value B normalised.
+  value is written differently from the renderer's form cannot match. That covers a number not
+  in shortest JSON form (`$2.50`, `1,000`, `5.0`, `1e3`), a list written as prose (`3, 4 and 5`
+  for `[3,4,5]`), a number written as a word (`three`), and a text value B normalised.
   Such a seed is re-asked, and its build can fail. So can a Phase 1 `input` that B rewrote in many
-  places (more failure points than Phase 3's re-asks can show). The M5/10 lead is told to pick a showcase seed
-  with scalar numerals only.
+  places (more failure points than Phase 3's re-asks can show). This PR adds one line to the M5/10 spec
+  (`docs/slices/M5/10-showcase.md`): the showcase seed writes its numbers in shortest form
+  (`2.5`, not `2.50`; `1000`, not `1,000`) and has scalar values only.
 
 **C2 The fast accept no longer folds internal whitespace** (#223 B2). D68 e, amending D67 c.
 - [ ] Serve's fast accept holds only when the rendering equals the question exactly, after
@@ -355,8 +357,7 @@ matches; only the spelling of a number under a number slot may differ.
 `crates/arc-serve/src/render.rs` is fine). The moved renderer reports an over-cap rendering with
 its own error type, and `arc-serve` maps it to its unchanged `RenderTooLarge` refusal. Serve's
 rendering is byte-for-byte what it is today for every input `arc-serve`'s existing render tests
-cover (they keep passing, moved or kept). C1's seed match uses the same renderer for non-number
-slots.
+cover (they keep passing, moved or kept). C1's seed match uses the same renderer for every slot.
 
 ### Bounds
 - C1's walk is one pass over the template and the query (linear in both); any rendering it builds
@@ -366,8 +367,7 @@ slots.
 
 ### Validation rules for model output
 - C1, on Phase 3's `template` with its `parameters[*].value`: the template must match the raw
-  seed query (the seed match above), and no number slot may follow a literal sign (glued sign).
-  If not, a re-ask problem gives up to 3 failure points (offset, slot, capped JSON-escaped
+  seed query (the seed match above). If not, a re-ask problem gives up to 3 failure points (offset, slot, capped JSON-escaped
   excerpts), capped with the template's other problems. Phase 3 applies it,
   and root validation's input check fails the attempt.
 
@@ -377,9 +377,9 @@ Mutation-confirmed (each fails with the guarded code reverted or broken; the PR 
   template "What is the difference between {{1}} and {{2}}?" with values `[5, 3]` is re-asked
   with the C1 problem; the correct template is accepted; swapped values (`[3, 5]` for
   "{{1}} minus {{2}}" over "5 minus 3") are refused; a whitespace-only difference in a literal is
-  refused; `-{{1}}` with -5 and with 5 over "-5" are both refused (glued sign), and `{{1}}` with
-  -5 over "-5" matches; "costs $2.50" with `${{1}}` and 2.5, "1,000 people" with 1000, "5.0" with 5, "-5" with
-  -5 match; "2.51" with 2.5 does not; a text value, a repeated slot and a list written as compact
+  refused; "-5" with `{{1}}` and -5, and with `-{{1}}` and 5, match; "costs $2.50" with `${{1}}`
+  and 2.5, "1,000 people" with 1000 and "5.0" with 5 do not (the residual; Codex #2's
+  decimal-places case is a test); a text value, a repeated slot and a list written as compact
   JSON match; a list written as prose does not (the residual); an over-cap or longer-than-query
   rendering is a problem, not a panic; the problem never holds the whole query (a long query),
   its excerpts respect the cap on a multi-byte character, and they show a whitespace
@@ -402,11 +402,12 @@ Mutation-confirmed (each fails with the guarded code reverted or broken; the PR 
 none
 
 ### Alternatives considered
-- **Exact render equality for every slot** (the first draft): one comparison for build and
-  serve, but it refuses every seed that writes a number in another form than shortest JSON
-  (`$2.50`, `1,000`, `5.0`: prices, populations). The manager asked for the numeral tolerance
-  (2026-11-27). It stays safe for B1: literal pieces and slot positions are compared exactly, and
-  a number slot must sit on one numeral of equal value.
+- **A numeral tolerance** (the second draft, at the manager's request 2026-11-27: a number slot
+  may sit on any numeral of equal value): accepts prices and populations written `$2.50` or
+  `1,000`, but reopens B1 where the spelling carries meaning (round-1 Codex #2, above). Dropped.
+  A safe variant would record that the seed tuple needed a spelling change and refuse it as a
+  fast-accept witness. That variant needs the entry record (an on-disk change), and the E4 call
+  would still accept the case, so it is not done here.
 - **Tolerance for lists and number words too:** would remove most of the residual, but needs a
   matcher for prose lists ("3, 4 and 5") and the number-word table at build time. Not now; the
   residual's Follow-up row keeps it open.
