@@ -16,7 +16,7 @@ use arc_build::BuilderConfig;
 use arc_serve::{MaxServeCost, ServeBudget};
 
 use crate::args::SolveArgs;
-use crate::build::{RunError, safe_chain, safe_path};
+use crate::build::{RunError, safe_chain, safe_path, settle};
 use crate::input::read_bounded;
 use crate::serve::{escaped_cut, serve_error_message};
 
@@ -67,6 +67,17 @@ pub(crate) fn run_with(
             safe_path(&args.out)
         )));
     }
+    // A transcript that could not be written would waste a paid S call (Codex r1 5).
+    let parent = match args.out.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if !std::fs::metadata(parent).is_ok_and(|m| m.is_dir()) {
+        return Err(RunError::from(format!(
+            "--out {}: its parent is not an existing directory; nothing was sent",
+            safe_path(&args.out)
+        )));
+    }
     let client = crate::build::client(args.replay.as_deref(), lookup)
         .map_err(|e| format!("{e}; nothing was sent"))?;
     // A replay costs nothing: the cap guards money only.
@@ -85,8 +96,12 @@ pub(crate) fn run_with(
     // The run ends before anything is written, so a recording that could not be saved is an
     // error (as `arc build`), not a transcript that cannot be replayed.
     let finished = runtime.block_on(crate::build::finish(client));
-    let answer = answer.map_err(|e| format!("the source model: {}", serve_error_message(&e)))?;
-    finished.map_err(|e| format!("{e}; nothing was written"))?;
+    // Both are reported when both failed (rust r1 m2).
+    let answer = settle(
+        answer.map_err(|e| format!("the source model: {}", serve_error_message(&e))),
+        finished,
+        |e| format!("{e}; nothing was written"),
+    )?;
     write_new(&args.out, answer.text.as_bytes())
         .map_err(|e| format!("--out {}: {}", safe_path(&args.out), safe_chain(&e)))?;
     let line = match &answer.answer {

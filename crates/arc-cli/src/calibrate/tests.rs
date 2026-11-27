@@ -444,3 +444,38 @@ fn calibrate_stdout_error_leaves_no_file() {
     files.run(&store, &identity()).result.unwrap();
     assert!(files.out().exists());
 }
+
+/// B6 Bounds: a dev file just under 64 KiB is read whole and calibrated.
+#[test]
+fn calibrate_accepts_a_dev_file_near_64_kib() {
+    let store = store(1);
+    let long = "a".repeat(1000);
+    let mut rows = vec![("miss", String::from("q:0.1 m"))];
+    rows.extend(std::iter::repeat_n(
+        ("pass", String::from("q:0.9 ") + &long),
+        59,
+    ));
+    let refs: Vec<(&str, &str)> = rows.iter().map(|(l, q)| (*l, q.as_str())).collect();
+    let text = dev(&refs);
+    assert!(text.len() > 50 * 1024, "{}", text.len());
+    assert!(text.len() <= MAX_DEV_BYTES, "{}", text.len());
+    let files = Files::new(&text);
+    let run = files.run(&store, &identity());
+    run.result.unwrap();
+    assert!(files.out().exists());
+}
+
+/// B6 (tests r1 m3): the committed showcase dev set fits the read cap and parses whole with
+/// the default question cap: 6 pass and 4 miss rows, lines 2 to 11.
+#[test]
+fn committed_showcase_dev_set_parses() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let path = root.parent().unwrap().parent().unwrap();
+    let text = std::fs::read_to_string(path.join("demo/showcase/dev.tsv")).unwrap();
+    assert!(text.len() <= MAX_DEV_BYTES, "{}", text.len());
+    let rows = parse_dev(&text, BuilderConfig::default().max_query_bytes).unwrap();
+    let count = |l: Label| rows.iter().filter(|r| r.label == l).count();
+    assert_eq!((count(Label::Pass), count(Label::Miss)), (6, 4), "{rows:?}");
+    let lines: Vec<usize> = rows.iter().map(|r| r.line).collect();
+    assert_eq!(lines, (2..=11).collect::<Vec<_>>());
+}

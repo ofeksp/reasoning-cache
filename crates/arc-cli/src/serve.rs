@@ -312,10 +312,7 @@ fn open_serve_print(
                 e => errors.refuse(e.code(), Some(&key), message),
             })
         }
-        Ok(Ran::Served(serving, finished)) => {
-            finished.map_err(|e| format!("the answer is not printed: {e}"))?;
-            finish(*serving, out)
-        }
+        Ok(Ran::Served(serving, finished)) => finish(*serving, finished, out),
     }
 }
 
@@ -351,13 +348,20 @@ async fn open_and_serve(
 /// G2 and F4: the log's outcome on stderr (never the exit code's business), then the answer
 /// on `out` (exit 0) or the error (exit 1). The serve's [`arc_serve::Trace`] is never printed
 /// (A16); `--trace` prints only the content-free spans (B1).
-fn finish(serving: Serving, out: &mut dyn Write) -> Result<(), RunError> {
+fn finish(
+    serving: Serving,
+    finished: Result<(), String>,
+    out: &mut dyn Write,
+) -> Result<(), RunError> {
+    // The log's note comes first, whatever the recording's end says (rust r1 m1).
     if let Logged::Failed(e) = &serving.log {
         note(&log_failure_line(e));
     }
-    let served = serving
-        .result
-        .map_err(|e| RunError::from(serve_error_message(&e)))?;
+    let served = crate::build::settle(
+        serving.result.map_err(|e| serve_error_message(&e)),
+        finished,
+        |e| format!("the answer is not printed: {e}"),
+    )?;
     match write_report(&Report::from(&served), out) {
         // The reader went away (`arc serve … | head`): nothing left to tell it.
         Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(RunError::from(format!(

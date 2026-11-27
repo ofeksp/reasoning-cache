@@ -236,3 +236,36 @@ fn solve_stdout_error_leaves_no_transcript() {
     result.unwrap();
     assert_eq!(stdout, "answer Paris\n");
 }
+
+/// Codex r1 5 (money): an `--out` whose parent is not an existing directory (missing, or a
+/// file) is refused before the client is built, so S is never asked: on the replay arm the
+/// error says nothing was sent, and on the live arm (no `ARC_LIVE`) it is this refusal, not
+/// the client's.
+#[test]
+fn solve_refuses_an_out_without_a_parent_directory_before_any_client() {
+    let files = Files::new(UNRELATED);
+    std::fs::write(files.dir.path().join("file"), "x").unwrap();
+    for parent in ["missing", "file"] {
+        let out_path = files.dir.path().join(parent).join("t.txt");
+        for replay in [Some(serve_fixtures()), None] {
+            let args = SolveArgs {
+                question: files.dir.path().join("question"),
+                out: out_path.clone(),
+                replay: replay.clone(),
+                max_cost: MaxServeCost::from_usd(MAX_SOLVE_COST_USD).unwrap(),
+            };
+            let mut out = Vec::new();
+            let e = run_with(&args, &|_| None, &mut out).unwrap_err();
+            assert_eq!(e.code, 1);
+            assert!(e.message.starts_with("--out "), "{}", e.message);
+            assert!(
+                e.message.contains("not an existing directory"),
+                "{}",
+                e.message
+            );
+            assert!(e.message.ends_with("nothing was sent"), "{}", e.message);
+            assert_eq!(out, b"");
+            assert!(!out_path.exists());
+        }
+    }
+}

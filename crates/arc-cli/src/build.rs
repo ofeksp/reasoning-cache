@@ -1058,6 +1058,22 @@ pub(crate) fn unfinished(build: Result<&Path, &str>, error: &str) -> String {
     }
 }
 
+/// A run's result and how ending its client went (M5/10b2, rust r1 m1/m2): the run's error
+/// stands, followed by the ending's after `also:` when both failed (as [`unfinished`] reports a
+/// failed build); `after_ok` words an ending error after a run that succeeded.
+pub(crate) fn settle<T>(
+    result: Result<T, String>,
+    finished: Result<(), String>,
+    after_ok: impl FnOnce(&str) -> String,
+) -> Result<T, String> {
+    match (result, finished) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Ok(_), Err(e)) => Err(after_ok(&e)),
+        (Err(run), Ok(())) => Err(run),
+        (Err(run), Err(e)) => Err(unfinished(Err(&run), &e)),
+    }
+}
+
 fn write_outcome(o: &BuildOutcome, out: &mut dyn Write) -> io::Result<()> {
     write_outcome_lines(
         &o.store_dir,

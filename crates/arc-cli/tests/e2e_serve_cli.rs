@@ -275,35 +275,39 @@ fn source_differs_note_only_when_the_manifest_does_not_declare_s() {
     assert!(text(&out.stderr).contains(note), "{}", text(&out.stderr));
 }
 
-/// G5 (F2): the record's raw part (here the question) is written only with
-/// `--log-raw-question`; without it the question's text is nowhere in the log.
-/// Whether an `equivalence` span closed in a `--trace info` stderr, matched as
-/// `scripts/lib/showcase_report.py`'s `path_of` matches it (M5/10b2 B3'): the closing span is
-/// `equivalence` (after the start, a space or `:`, with or without `{fields}`) right before
-/// `: <target>: close time.busy=`.
-fn equivalence_span_closed(stderr: &str) -> bool {
-    stderr.lines().any(|l| {
-        let Some((head, _)) = l.split_once(": close time.busy=") else {
-            return false;
-        };
-        let Some((path, target)) = head.rsplit_once(": ") else {
-            return false;
-        };
-        let target_ok = target.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-            && target
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '_' || c == ':');
-        let Some(span) = path.rfind("equivalence") else {
-            return false;
-        };
-        let rest = &path[span + "equivalence".len()..];
-        let fields = rest
-            .strip_prefix('{')
-            .and_then(|r| r.strip_suffix('}'))
-            .is_some_and(|inner| !inner.contains(['{', '}']));
-        let before = path[..span].chars().next_back();
-        target_ok && matches!(before, None | Some(' ' | '\t' | ':')) && (rest.is_empty() || fields)
-    })
+/// The path `scripts/lib/showcase_report.py`'s own `path_of` reads from a `--trace info`
+/// stderr and an outcome (M5/10b2 B3'): the script runs under `python3 -I -B` with the stderr on
+/// its stdin, so this test and the script cannot drift apart.
+fn script_path_of(stderr: &str, outcome: &str) -> String {
+    use std::io::Write as _;
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/lib/showcase_report.py");
+    let program = "import importlib.util, sys\n\
+        spec = importlib.util.spec_from_file_location('showcase_report', sys.argv[1])\n\
+        mod = importlib.util.module_from_spec(spec)\n\
+        spec.loader.exec_module(mod)\n\
+        sys.stdout.write(mod.path_of(sys.stdin.read(), sys.argv[2]))\n";
+    let mut child = std::process::Command::new("python3")
+        .arg("-I")
+        .arg("-B")
+        .arg("-c")
+        .arg(program)
+        .arg(&script)
+        .arg(outcome)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stderr.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    text(&out.stdout)
 }
 
 /// M5/10b2 B3': the token the showcase's path comparison reads, in a real
@@ -326,14 +330,16 @@ fn trace_equivalence_token_for_the_showcase_path() {
             case.name
         );
         assert_eq!(
-            equivalence_span_closed(&stderr),
-            equivalence,
+            script_path_of(&stderr, "hit"),
+            if equivalence { "equivalence" } else { "fast" },
             "{}: {stderr}",
             case.name
         );
     }
 }
 
+/// G5 (F2): the record's raw part (here the question) is written only with
+/// `--log-raw-question`; without it the question's text is nowhere in the log.
 #[test]
 fn log_raw_question_only_with_flag() {
     let sandbox = Sandbox::new();
@@ -471,4 +477,39 @@ fn calibrate_scores_equal_serves_best() {
     }
     let mode = std::fs::metadata(&out_file).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
+}
+
+/// B1: `ARC_TRACE` alone turns serve's spans on, and the flag wins over it
+/// (`ARC_TRACE=info` with `--trace error` prints no info span).
+#[test]
+fn arc_trace_env_on_serve_and_the_flag_wins() {
+    let sandbox = Sandbox::new();
+    let store = sandbox.build_store();
+    let serve_with = |extra: &[&str]| {
+        let mut cmd = sandbox.arc();
+        cmd.env("ARC_TRACE", "info")
+            .arg("serve")
+            .arg("--question")
+            .arg(sandbox.file(NEW_NUMBERS.name))
+            .arg("--store")
+            .arg(&store)
+            .arg("--calibration")
+            .arg(serve_support::calibration())
+            .arg("--replay")
+            .arg(serve_support::serve_fixtures())
+            .args(extra);
+        serve_support::run(&mut cmd)
+    };
+    let out = serve_with(&[]);
+    assert_served(&out, "env");
+    let err = text(&out.stderr);
+    assert!(
+        err.lines()
+            .any(|l| l.contains(" serve{") && l.contains(" close time.busy=")),
+        "{err}"
+    );
+    let out = serve_with(&["--trace", "error"]);
+    assert_served(&out, "flag");
+    let err = text(&out.stderr);
+    assert!(!err.contains(" serve{"), "{err}");
 }

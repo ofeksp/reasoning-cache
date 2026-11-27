@@ -1113,3 +1113,40 @@ async fn build_judge_committee() {
     assert_eq!(fake.calls(), single.len());
     assert_eq!(replies.len(), single.len() + 2);
 }
+
+/// B5: exactly 32 cases print all 32 and no count line.
+#[test]
+fn print_tests_exactly_32_cases_has_no_count_line() {
+    use arc_build::{FunctionTests, TestCase};
+    let mut cases = Vec::new();
+    for i in 0..32 {
+        cases.push(TestCase::new(Value::from(i), Value::from(i)));
+    }
+    let tests = [FunctionTests::new("f".to_owned(), "f".to_owned(), cases)];
+    let never = |t: &str| t.is_empty() && t.len() > 1;
+    let mut out = Vec::new();
+    write_tests(&tests, &never, &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert_eq!(text.lines().count(), 1 + 2 * 32, "{text}");
+    assert!(!text.contains("more tests not shown"), "{text}");
+}
+
+/// M5/10b2 (rust r1 m1/m2): `settle` keeps the run's error and adds the ending's after
+/// `also:` when both failed; an ending error after a good run is worded by the caller.
+#[test]
+fn settle_reports_both_errors() {
+    let words = |e: &str| format!("after: {e}");
+    assert_eq!(settle(Ok::<_, String>(1), Ok(()), words), Ok(1));
+    assert_eq!(
+        settle(Ok::<u8, _>(1), Err("rec".to_owned()), words),
+        Err("after: rec".to_owned())
+    );
+    assert_eq!(
+        settle(Err::<u8, _>("run".to_owned()), Ok(()), words),
+        Err("run".to_owned())
+    );
+    assert_eq!(
+        settle(Err::<u8, _>("run".to_owned()), Err("rec".to_owned()), words),
+        Err("run\nalso: rec".to_owned())
+    );
+}

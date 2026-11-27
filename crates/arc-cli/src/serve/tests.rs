@@ -681,3 +681,49 @@ fn serve_record_fixtures_needs_arc_record() {
         assert!(!f.path("keys").exists());
     }
 }
+
+/// the serve's record-embeddings directory reaches the embedder setup as
+/// `Choice::record`, with the store directory (B7: every vector the serve embeds is recorded).
+#[test]
+fn serve_record_embeddings_reaches_the_embedder_setup() {
+    let f = Fixture::new();
+    let vars = recording_vars(&f);
+    std::fs::write(f.path("question.txt"), demo::DEMO_QUESTIONS[0].1).unwrap();
+    let dir = f.path("emb");
+    let check = |rec: bool| {
+        let mut args = f.args(false);
+        args.record_fixtures = true;
+        args.record_embeddings = rec.then(|| dir.clone());
+        let seen: RefCell<Option<(Option<PathBuf>, PathBuf)>> = RefCell::new(None);
+        let hook = |c: &Choice, store: &Path, _: &dyn Fn(&str) -> Option<String>| {
+            seen.replace(Some((c.record.map(Path::to_path_buf), store.to_path_buf())));
+            Err::<Selected, String>("stop here".to_owned())
+        };
+        let lookup = |k: &str| {
+            vars.iter()
+                .find(|(name, _)| *name == k)
+                .map(|(_, v)| v.clone())
+        };
+        let senders = RefCell::new(Vec::new());
+        let signals = || {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            senders.borrow_mut().push(tx);
+            Ok(rx)
+        };
+        let key_path = f.path("keys").join("store.key");
+        let key = || StoreKey::at(&key_path).map_err(|e| e.to_string());
+        let hooks = Hooks {
+            serve_log: None,
+            key: &key,
+            signals: &signals,
+            embedder: &hook,
+        };
+        let mut out = Vec::new();
+        let _ = run_with(&args, &lookup, &hooks, &mut out);
+        let (record, store) = seen.into_inner().expect("the embedder setup ran");
+        assert_eq!(record, rec.then(|| dir.clone()), "rec={rec}");
+        assert_eq!(store, args.store);
+    };
+    check(true);
+    check(false);
+}

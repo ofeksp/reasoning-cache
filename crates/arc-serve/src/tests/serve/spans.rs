@@ -246,3 +246,46 @@ async fn an_error_is_the_serve_spans_outcome() {
     step(&text, "serve", &["outcome=error"]);
     step(&text, "source", &["outcome=source"]);
 }
+
+/// B1: a not-equivalent and an uncertain verdict each name their verdict
+/// on the equivalence span (different, uncertain), with the reason as its outcome.
+#[tokio::test(flavor = "multi_thread")]
+async fn equivalence_span_names_different_and_uncertain() {
+    let q = "Tom has 7 apples and buys 4 more. How many apples did he buy?";
+    let cases = [
+        (
+            verdict(false, &["asks for the apples bought"]),
+            "verdict=different",
+            "outcome=not-equivalent",
+        ),
+        (
+            verdict(true, &["asks for the apples bought"]),
+            "verdict=uncertain",
+            "outcome=equivalence-uncertain",
+        ),
+    ];
+    for (reply, want, outcome) in cases {
+        let fake = Arc::new(FakeTransport::new());
+        let s = session(apples(), &free_client(&fake));
+        fake.push_raw(extraction(json!([7, 4])));
+        fake.push_raw(reply);
+        fake.push_raw(s_reply("Working.\nThe answer is 4.", "end_turn"));
+        let (served, text) = traced(s.serve(q)).await;
+        assert!(served.is_ok(), "{text}");
+        step(&text, "equivalence", &[want, outcome]);
+        step(&text, "serve", &["outcome=fallback"]);
+    }
+}
+
+/// B1: a trapping guest names its fault class on the dispatch span.
+#[tokio::test(flavor = "multi_thread")]
+async fn dispatch_span_names_the_fault_class() {
+    let fake = Arc::new(FakeTransport::new());
+    let s = session(one_number("panic"), &free_client(&fake));
+    fake.push_raw(extraction(json!([21])));
+    fake.push_raw(s_reply("Working.\nThe answer is 42.", "end_turn"));
+    let (served, text) = traced(s.serve("Double 21.")).await;
+    assert_eq!(source(&served.unwrap()).fallback.reason, Reason::CacheFault);
+    step(&text, "dispatch", &["outcome=cache-fault", "fault=trap"]);
+    absent(&text, "equivalence");
+}
