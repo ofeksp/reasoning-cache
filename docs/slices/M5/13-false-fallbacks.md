@@ -104,7 +104,8 @@ leaves the root's output form, the answer check and T's prompt unspecified; the 
 - [ ] **A5 (cause 6).** The sweep report compares a hit's answer with S's after removing at most
   one trailing `%` and at most one leading currency symbol (`$`, `€`, `£`, `¥`, also after a
   leading `-`) from each side, then trimming; `54` vs `54%` and `12.5` vs `$12.50` are `correct`,
-  `0.54` vs `54%` is `wrong`. Unit words are not stripped (`54` vs `54 kg` stays `unparsed`), the
+  `0.54` vs `54%` is `wrong`; two finite numbers whose stripped spellings are equal are `correct`
+  even outside the plain-decimal grammar (`1e-8` vs `1e-8%`, review round 1). Unit words are not stripped (`54` vs `54 kg` stays `unparsed`), the
   existing unparsed case (garbage vs `$587.50`) stays unparsed, and `showcase_report.same_answer`
   (the showcase's golden check) is unchanged.
 - [ ] **D72 (a)** in `docs/ARCHITECTURE.md` records A1-A4 (A5 is report-only) with the wrong-hit
