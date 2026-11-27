@@ -338,7 +338,7 @@ run() { # model: one Codex attempt under the cap (capped, above); a time-out exi
   local rc=0
   if ((SECONDS > cap)); then # the deadline passed (slow fetch, or a failed first attempt): no call
     # A failed first attempt's log is kept like any failure's (C1); a quota exit never gets here.
-    [[ ! -e "$work/log" ]] ||
+    [[ ! -e "$work/log.1" ]] ||
       failed "CODEX_REVIEW_TIMEOUT=${cap}s passed before the retry with $1 started (not run)" 124
     echo "codex-review: CODEX_REVIEW_TIMEOUT=${cap}s passed before Codex started ($1); not run" >&2
     exit 124
@@ -357,9 +357,14 @@ log_end() { tail -n 5 "$work/log"; }
 quota_hit() { log_end | grep -qiE 'usage limit|quota|rate.?limit|too many requests|(^|[^0-9])429([^0-9]|$)'; }
 model_missing() { log_end | grep -qiE 'model.{0,40}(not found|not available|not supported|does not exist|unknown)|(unknown|unsupported|invalid) model'; }
 failed() { # why [exit code, default 1]: keep the log private, never print it
-  # One log per failed run (timestamp and PID, as the login-check log), never another run's (C1).
+  # One log per failed run (timestamp and PID, as the login-check log), never another run's (C1):
+  # the first attempt's log (log.1, when a fallback ran or was due) and then the retry's.
   local kept="${report%.md}-$(date +%Y%m%dT%H%M%S)-$$.failed.log"
-  install -m 600 "$work/log" "$kept"
+  {
+    [[ ! -e "$work/log.1" ]] || { cat "$work/log.1"; echo "codex-review: --- the retry with $model ---"; }
+    [[ ! -e "$work/log" ]] || cat "$work/log"
+  } >"$work/kept.log"
+  install -m 600 "$work/kept.log" "$kept"
   echo "codex-review: $1; the Codex log is not printed (it can hold secrets); read it at $kept" >&2
   exit "${2:-1}"
 }
@@ -369,6 +374,7 @@ if ! run "$model"; then
   quota_hit && { echo "codex-review: Codex quota exhausted; not retried" >&2; exit 75; }
   if [[ -z "${CODEX_REVIEW_MODEL:-}" ]] && model_missing; then
     model=gpt-6-astra
+    mv "$work/log" "$work/log.1" # kept for a failure of the retry, which writes its own log
     echo "codex-review: gpt-6.2-astra unavailable, retrying with $model" >&2
     if ! run "$model"; then
       quota_hit && { echo "codex-review: Codex quota exhausted" >&2; exit 75; }

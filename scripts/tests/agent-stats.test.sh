@@ -274,11 +274,20 @@ T("s", "asubst", [
          "echo '$(scripts/mark-ready 217 r1)' # $(scripts/mark-ready 219 r1)",
          "echo \"$(cat <<'EOF'\nscripts/mark-ready 218 r1 (see $(scripts/mark-ready 218 r2))\nEOF\n)\""),
 ], meta="implementer")
+T("s2", "asubst2", [user("2026-11-26T00:00:00Z"),
+                    asst("2026-11-26T00:01:00Z", "y1", (5, 0, 0), "scripts/mark-ready 301 $(cat .scratch/token)")])
+T("s2", "asubst3", [user("2026-11-26T00:00:00Z"),
+                    asst("2026-11-26T00:01:00Z", "z1", (6, 0, 0),
+                         "head=$(cat <<'EOF' >.scratch/x\nscripts/mark-ready 218 r1\nEOF\nscripts/wait-pr 301 --ready r1\n)")])
 PY
 gen "$t/subst" "$t/subst.py"
 stub; ARC_STATS_PROJECTS="$t/subst" run --since 2026-11-20 --until 2026-11-27
 ok "A4: invocations inside \$(...), backticks and assignments count; single quotes, comments and heredocs do not" \
   'has "agent=asubst role=implementer pr=301 peak=3 final=3 turns=1 wall_min=1.0 mark_ready=r9@3"'
+ok "A4: an unresolved substitution as the token keeps the call: its PR counts, the token prints ?" \
+  'has "agent=asubst2 role=unknown pr=301 peak=5 final=5 turns=1 wall_min=1.0 mark_ready=?@5"'
+ok "A4: a heredoc inside a substitution is stripped once: the command after its delimiter counts" \
+  'has "agent=asubst3 role=unknown pr=301 peak=6 final=6 turns=1 wall_min=1.0 mark_ready=-"'
 
 # ---------------------------------------------------------------- tokens, records, timestamps
 # The mark-ready token rule reads the same table as mark-ready.test.sh and wait-pr.test.sh.
@@ -318,6 +327,7 @@ GATE() { printf '**gate-pr:** `scripts/gate %s` **%s** on head `%s`\n\n```\n[gat
 HDR='| # | Source | Finding | Disposition |
 |---|---|---|---|'
 TRIAGE401="## Lead triage, round 1
+\`\`\`cargo test\`\`\`
 $HDR
 | A1 | rust m1 | five | cells $CANARY | fix |
 | A2 | security m1 | ok | defer |
@@ -356,6 +366,7 @@ $HDR
   cm 2026-11-23T08:02:00Z "See gate-pr: below"
   cm 2026-11-23T08:02:00Z "## The spec review is late"
   cm 2026-11-23T08:02:00Z "## Rust very long quality review"
+  cm 2026-11-23T08:02:00Z "Rust needs reviewers"
   cm 2026-11-23T08:07:00Z "**Spec review, round 1, PR #401 x**"
   cm 2026-11-23T09:00:00Z "ready $B r2"
   cm 2026-11-23T09:04:00Z "## Rust quality review: PR #401"
@@ -402,6 +413,12 @@ ok "A5: gate_s only for a merged PR, and only from a first line that says PASSED
   'has "pr=402 markers=0 last_marker_to_merge_min=- gate_s=- triage_rows_skipped=0 code=no"'
 ok "A7: a PR is a code PR by its [gate:full] merge gate, else by its markers" \
   'has "pr=403 markers=0 last_marker_to_merge_min=- gate_s=1.0 triage_rows_skipped=0 code=no" && has "pr=404 markers=1 last_marker_to_merge_min=61.0 gate_s=2.0 triage_rows_skipped=0 code=no" && has "pr=405 markers=0 last_marker_to_merge_min=- gate_s=600.0 triage_rows_skipped=0 code=yes"'
+{ printf '**gate-pr:** `scripts/gate full` **PASSED** on head `%s`\n\nPhase times: (none recorded)' "$A" | jq -Rs --arg t 2026-11-24T10:00:00Z '{createdAt: $t, body: .}'; } |
+  jq -s --arg h "$A" '{number: 406, state: "MERGED", mergedAt: "2026-11-24T10:30:00Z", headRefOid: $h, comments: .}' >"$t/pr-406.json"
+stub; ARC_STATS_PROJECTS="$t/subst" run --pr 406
+ok "A7: a PASSED full gate without a phase-times line still makes a code PR (level from its first line)" \
+  'has "pr=406 markers=0 last_marker_to_merge_min=- gate_s=- triage_rows_skipped=0 code=yes"'
+stub; ARC_STATS_PROJECTS="$t/subst" run --pr 401 --pr 402 --pr 403 --pr 404 --pr 405
 ok "A7: PR totals over the code PRs only, the others counted" \
   'has "prs=2 other_prs=3 markers_median=2.5 last_marker_to_merge_min_median=60.0 last_marker_to_merge_min_p75=60.0 gate_s_median=600.0"'
 

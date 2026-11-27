@@ -40,7 +40,11 @@ GATE_TOTAL = re.compile(r"^\[gate:([a-z]+)\] phase times[^\n]*\(total ([0-9]+(?:
 # A marker is a whole comment body `ready <40-hex sha> <token>` with a valid token (A5): any
 # other `ready ...` comment is not a marker, so no other token text is ever kept or printed.
 MARKER = re.compile(r"ready [0-9a-f]{40} (r[0-9]+[a-z]?)")
-FENCE = re.compile(r"(`{3,}|~{3,})")
+# A fenced code block opener or closer: a whole line (CommonMark: a backtick fence's info string
+# has no backtick, so ```x``` on its own line is an inline code span, not a fence).
+FENCE = re.compile(r"(`{3,})[^`]*|(~{3,}).*")
+GATE_LEVEL = re.compile(r"scripts/gate ([a-z]+)")
+SUBST = "_subst_"  # stands for a command substitution's output: an opaque word (A4)
 MAX_NEST = 8  # command substitutions read this deep inside each other
 
 HELP = """usage: scripts/agent-stats --since <YYYY-MM-DD> [--until <YYYY-MM-DD>]
@@ -68,7 +72,8 @@ Sections (key=value lines; "-" = no data, never 0):
         gh pr <verb> <n> (ties: the lowest number; gh pr create without a number counts nothing).
         Commands are split into shell words: text inside a quoted word, a # comment or a heredoc
         body is not a command; a command substitution $(...) or `...` (also inside double quotes
-        or an assignment, as in head="$(scripts/wait-pr 301 --ready r1)") is read as a command.
+        or an assignment, as in head="$(scripts/wait-pr 301 --ready r1)") is read as a command,
+        and stands as one opaque word in the command around it (a token "?").
     context = input_tokens + cache_read_input_tokens + cache_creation_input_tokens of an
         assistant record's message.usage (as scripts/context-budget); peak = largest, final =
         last. turns = distinct assistant message ids. wall_min = first to last user/assistant
@@ -83,14 +88,16 @@ Sections (key=value lines; "-" = no data, never 0):
         ^r[0-9]+[a-z]?$; any other `ready ...` comment is not a marker.
     gate_s: the `total <s>s` of the "[gate:<level>] phase times" line in the `**gate-pr:**`
         comment whose first line says PASSED on the merged PR's headRefOid (merged PRs only).
-    code: yes when that comment's level is full ([gate:full]), no for another level; with no
+    code: yes when that comment's level (`scripts/gate <level>` in its first line, else its
+        [gate:<level>] line) is full, no for another level; with no
         such comment, yes when the PR has a marker. A comment belongs to the marker
         window it follows in comment order (a report in the marker's second counts as 0.0).
     A comment's source is read from its first line, after stripping leading #, * and spaces,
     case-insensitively: starts with "codex review" -> codex; "lead triage" -> triage;
     "gate-pr:" -> gate; else contains reviewer-<type> or <type>-reviewer -> <type>; else starts
     with an optional round-<n> word, then the type, at most one more word and "review"
-    ("test review" -> tests, "Rust quality review" -> rust); <type> is spec, tests, rust or
+    as a whole word ("test review" -> tests, "Rust quality review" -> rust, not "Rust needs
+    reviewers"); <type> is spec, tests, rust or
     security. Other comments are ignored.
   per finding source  source raised only fix dismiss defer other, from the PRs' "Lead triage"
                     comments: tables whose header row is exactly
@@ -234,7 +241,8 @@ def subst_end(s, i):
 
 def split_subst(s):
     """(outer, bodies): the command with each command substitution, $(...) or `...` outside
-    single quotes and # comments, replaced by a space, and the substitutions' bodies."""
+    single quotes and # comments, replaced by the opaque word SUBST, and the substitutions'
+    bodies."""
     out, bodies, i, sq, dq = [], [], 0, False, False
     while i < len(s):
         c = s[i]
@@ -262,7 +270,7 @@ def split_subst(s):
             else:
                 j = subst_end(s, i + 2)
                 bodies.append(s[i + 2: j])
-            out.append(" ")
+            out.append(SUBST)
             i = j + 1
             continue
         out.append(c)
@@ -285,8 +293,9 @@ def script(w, name):
 
 def calls(cmd, depth=0):
     """(PR numbers named, mark-ready tokens) of one Bash command (A4): its own words, then the
-    commands in its substitutions. Heredoc bodies are dropped first: they are literal text."""
-    outer, bodies = split_subst(strip_heredocs(cmd))
+    commands in its substitutions. Heredoc bodies are dropped first, once, from the whole
+    command: they are literal text (a substitution body keeps only a stripped heredoc's opener)."""
+    outer, bodies = split_subst(strip_heredocs(cmd) if depth == 0 else cmd)
     ws, prs, marks = words(outer), [], []
     for i, w in enumerate(ws):
         a = ws[i + 1: i + 4] + ["", "", ""]
@@ -451,7 +460,7 @@ def source(body):
     m = re.search(r"reviewer-(spec|tests|rust|security)\b|\b(spec|tests|rust|security)-reviewer", s)
     if m:
         return m.group(1) or m.group(2)
-    m = re.match(r"(?:round-[0-9]+\s+)?(spec|tests?|rust|security)(?:\s+[a-z]+)?\s+review", s)
+    m = re.match(r"(?:round-[0-9]+\s+)?(spec|tests?|rust|security)(?:\s+[a-z]+)?\s+review\b", s)
     if m:
         return "tests" if m.group(1) == "test" else m.group(1)
     return None
@@ -508,14 +517,14 @@ def triage_rows(body):
     """(rows, skipped): the [labels, disposition] of each data row of the body's triage tables."""
     rows, skipped, on, fence = [], 0, False, None
     for line in body.split("\n"):
-        f = FENCE.match(line.strip())
+        f = FENCE.fullmatch(line.strip())
+        run = f and (f.group(1) or f.group(2))
         if fence is not None:  # inside a fenced code block: literal text until its closing fence
-            if f and f.group(1)[0] == fence[0] and len(f.group(1)) >= len(fence) \
-                    and not line.strip()[len(f.group(1)):].strip():
+            if run and run[0] == fence[0] and len(run) >= len(fence) and line.strip() == run:
                 fence = None
             continue
-        if f:
-            fence, on = f.group(1), False
+        if run:
+            fence, on = run, False
             continue
         if line.strip() == TRIAGE_HEADER:
             on = True
@@ -569,8 +578,10 @@ def pr_stats(n):
         if s == "gate" and merged and head:
             fl = b.split("\n", 1)[0]
             m = GATE_TOTAL.search(b)
-            if "PASSED" in fl and head in fl and m:
-                level, gate = m.group(1), float(m.group(2))
+            if "PASSED" in fl and head in fl:
+                lv = GATE_LEVEL.search(fl)
+                level = lv.group(1) if lv else m.group(1) if m else None
+                gate = float(m.group(2)) if m else None
         elif s == "triage":
             r, k = triage_rows(b)
             rows += r

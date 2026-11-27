@@ -346,6 +346,7 @@ ok "S7: the log is kept private"        'log="$(ls "$cache"/*.log 2>/dev/null | 
 reset; echo 4 >"$STUB_DIR/codex-slowfail-gpt-6.2-astra"; touch "$STUB_DIR/codex-sleep"
 t0=$SECONDS; CODEX_REVIEW_TIMEOUT=7 run pr 7; el=$((SECONDS - t0)); pids
 ok "S7: the fallback retry shares the cap (took ${el}s, < 11)" '[[ $got == 124 && $(calls codex-calls) == 2 && $el -lt 11 ]] && gone "$cpid" && gone "$child"'
+ok "C1: a fallback that times out keeps the first attempt's diagnostic too, path printed" 'log="$(ls "$cache"/*.failed.log 2>/dev/null | head -1)"; [[ -n "$log" && "$(ls -l "$log" | cut -c1-10)" == "-rw-------" ]] && grep -q "model gpt-6.2-astra not found" "$log" && grep -qF "$log" "$STUB_DIR/err"'
 
 reset; echo 3 >"$STUB_DIR/delay-pr"; CODEX_REVIEW_TIMEOUT=1 run pr 7 --comment
 ok "S7: a launch after the deadline -> 124, no model call" '[[ $got == 124 && $(calls codex-calls) == 0 && ! -e "$STUB_DIR/posted" ]] && grep -q "before Codex started" "$STUB_DIR/err"'
