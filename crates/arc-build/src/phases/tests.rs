@@ -2179,3 +2179,65 @@ async fn seed_mismatch_keeps_its_offset_at_minimum_reply_cap() {
         "{reask:?}"
     );
 }
+
+/// 09c r2 G1 (reviewer-tests r2-m1): Phase 3's re-ask quotes the template's excerpt when B's
+/// client does not flag it (D68 b withholds only a flagged template), so B sees both sides of
+/// the difference.
+#[tokio::test]
+async fn phase3_reask_quotes_an_unflagged_template() {
+    let query = "What is the sum of 5 and 3?";
+    let iso = Isolation {
+        input: query.into(),
+        expected_output: "8".into(),
+    };
+    let reply = |template: &str| {
+        typed_reply(json!({"template": template, "parameters": [
+            {"description": "the first number", "value": 5, "format_example": "5", "valid_range": ""},
+            {"description": "the second number", "value": 3, "format_example": "3", "valid_range": ""}]}))
+    };
+    let wrong = reply("What is the difference between {{1}} and {{2}}?");
+    let right = reply("What is the sum of {{1}} and {{2}}?");
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[&wrong, &right]);
+    builder(&fake, retries(1))
+        .recognize_parameters(query, &iso, &decomp())
+        .await
+        .unwrap();
+    let reqs = fake.requests();
+    let problems = reask_problems(&texts(&reqs[1]).remove(2).1);
+    assert!(
+        problems[0].contains("the template has \"difference between")
+            && !problems[0].contains("not quoted"),
+        "{problems:?}"
+    );
+}
+
+/// 09c r2 G2 (reviewer-tests r2-m2): D68 b's backslash form. A template holding a marker split
+/// by a backslash (`sk\-ant-...`) is flagged once its backslashes are left out, so Phase 3's
+/// seed-match problem withholds it.
+#[tokio::test]
+async fn phase3_withholds_a_backslash_split_marker() {
+    let query = "What is the sum of 5 and 3?";
+    let iso = Isolation {
+        input: query.into(),
+        expected_output: "8".into(),
+    };
+    let marker = ["sk\\", "ant", "api03", "SYNTHETIC"].join("-");
+    let template = format!("What is the difference between {{{{1}}}} and {{{{2}}}}? {marker}");
+    let reply = typed_reply(json!({"template": template, "parameters": [
+        {"description": "the first number", "value": 5, "format_example": "5", "valid_range": ""},
+        {"description": "the second number", "value": 3, "format_example": "3", "valid_range": ""}]}));
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[&reply]);
+    let err = builder(&fake, retries(0))
+        .recognize_parameters(query, &iso, &decomp())
+        .await;
+    let Err(PhaseError::Invalid { problems, .. }) = &err else {
+        panic!("{err:?}")
+    };
+    let all = problems.join(" ");
+    assert!(
+        all.contains("not quoted") && !all.contains("api03"),
+        "{all:?}"
+    );
+}
