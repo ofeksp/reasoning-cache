@@ -891,3 +891,108 @@ fn an_undecodable_reply_settled_above_the_estimate_reports_the_settlement() {
         assert_eq!((b.reported(), b.spent()), (report, report), "{outcome:?}");
     }
 }
+
+/// 08f2 r3 (A11, tests m2): the arms the guard settles at nothing (an API error, an
+/// unboundable request, `max_tokens` above the allowance) report zero.
+#[test]
+fn guard_settled_unbilled_arms_are_zero() {
+    let req = request();
+    let prices = PriceTable::bundled().unwrap();
+    let est = prices.max_cost(&req).unwrap();
+    let api = Err(LlmError::Transport(TransportError::Api {
+        status: 400,
+        error_type: String::new(),
+        message: String::new(),
+        request_id: None,
+        retry_after: None,
+    }));
+    let unboundable = Err(LlmError::Budget(BudgetError::Unboundable {
+        message: 0,
+        block_type: None,
+    }));
+    let allowance = Err(LlmError::Budget(BudgetError::MaxTokensAboveAllowance {
+        max_tokens: 1,
+        allowance: 0,
+    }));
+    for outcome in [api, unboundable, allowance] {
+        let got = guard_settled(&outcome, &prices, est);
+        assert_eq!(got, MicroUsd::ZERO, "{outcome:?}");
+    }
+}
+
+/// 08f2 r3 (A11, tests m2): a reply that did not decode whose settlement failed otherwise (a
+/// ledger write) is reported at the estimate, never under it.
+#[test]
+fn an_undecodable_reply_with_another_settle_error_is_the_estimate() {
+    let req = request();
+    let prices = PriceTable::bundled().unwrap();
+    let est = prices.max_cost(&req).unwrap();
+    let io = Err(LlmError::Budget(BudgetError::Undecodable {
+        source: TransportError::Network {
+            message: String::new(),
+            sent: true,
+        },
+        settled: false,
+        settle_error: Some(Box::new(BudgetError::Io {
+            path: std::path::PathBuf::new(),
+            source: std::io::Error::other(String::new()),
+        })),
+    }));
+    assert_eq!(guard_settled(&io, &prices, est), est);
+}
+
+/// 08f2 r3 (A1; rust m1, security m1, tests m1): `RunStopped` also comes back when the
+/// guard's task failed after a billed settle, so it is reported at the estimate (never under
+/// the charge), and the cap charges the estimate.
+#[test]
+fn a_stopped_run_is_reported_at_the_estimate() {
+    let req = request();
+    let prices = PriceTable::bundled().unwrap();
+    let est = prices.max_cost(&req).unwrap();
+    let stopped = Err(LlmError::RunStopped {
+        reason: Arc::new(std::io::Error::other(String::new())),
+    });
+    assert_eq!(guard_settled(&stopped, &prices, est), est);
+    let b = budget(10_000_000);
+    b.reserve(Role::Builder, &req)
+        .unwrap()
+        .settle_outcome(&stopped);
+    assert_eq!((b.reported(), b.spent()), (est, est));
+}
+
+/// 08f2 r3 (A2, Codex B1): a primitive's ticket settles on the client's outcome: a reply the
+/// guard settled above the estimate is reported (and charged) at that settlement, a guard
+/// refusal before transport at nothing (charged at the estimate, as before), a reply at its
+/// cost.
+#[test]
+fn a_primitive_ticket_reports_what_the_guard_settled() {
+    use arc_host::CallMeter as _;
+    let req = request();
+    let prices = PriceTable::bundled().unwrap();
+    let est = prices.max_cost(&req).unwrap();
+    let over = MicroUsd(est.0 + 7);
+    let reply: MessagesResponse = serde_json::from_str(&body("hi", "end_turn")).unwrap();
+    let actual = prices.cost(&reply.usage, &reply.model).total();
+    let exceeded = Err(LlmError::Budget(BudgetError::EstimateExceeded {
+        estimate: est,
+        cost: over,
+    }));
+    let refused = Err(LlmError::Budget(BudgetError::WouldExceed {
+        cap: arc_llm::budget::Cap::Run,
+        spent: MicroUsd::ZERO,
+        estimate: est,
+        limit: MicroUsd::ZERO,
+    }));
+    let cases: [(Result<MessagesResponse, LlmError>, MicroUsd, MicroUsd); 3] = [
+        (exceeded, over, over),
+        (refused, MicroUsd::ZERO, est),
+        (Ok(reply), actual, actual),
+    ];
+    for (outcome, report, charge) in cases {
+        let meter = PrimitiveMeter::new(budget(10_000_000));
+        meter.reserve(&req).unwrap().settle(&outcome);
+        let b = &meter.budget;
+        assert_eq!((b.reported(), b.spent()), (report, charge), "{outcome:?}");
+        assert_eq!(b.reserved(), MicroUsd::ZERO);
+    }
+}

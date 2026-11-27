@@ -444,9 +444,11 @@ impl BuildBudget {
 /// settlement; zero on a free client, which is never charged); a reply the guard settled over
 /// its estimate or flagged at that charge (a reply that did not decode included, when its
 /// usage was settled that way); nothing for a call the guard refused before
-/// reserving it, a stopped run, or a transport error that was certainly not billed (the
-/// guard releases its reservation); the estimate for anything else (a possibly billed
-/// failure stays charged at its estimate), so the report is never under the charge.
+/// reserving it, or a transport error that was certainly not billed (the guard releases its
+/// reservation); the estimate for anything else (a possibly billed failure stays charged at
+/// its estimate), so the report is never under the charge. A stopped run is reported at the
+/// estimate too: `RunStopped` also comes back when the guard's task failed after it settled a
+/// billed reply, and the error does not tell that from a stop before sending (08f2 r3).
 pub fn guard_settled(
     outcome: &Result<MessagesResponse, LlmError>,
     prices: &PriceTable,
@@ -473,7 +475,6 @@ pub fn guard_settled(
                 | BudgetError::Unboundable { .. }
                 | BudgetError::MaxTokensAboveAllowance { .. },
             )
-            | LlmError::RunStopped { .. }
             | LlmError::Transport(
                 TransportError::Api { .. } | TransportError::Network { sent: false, .. },
             ),
@@ -572,6 +573,7 @@ impl CallMeter for PrimitiveMeter {
                 budget: Arc::clone(&self.budget),
                 estimate,
                 actual: None,
+                report: None,
             })),
             Err(e) => {
                 self.lock_refusal().get_or_insert(e);
@@ -582,23 +584,30 @@ impl CallMeter for PrimitiveMeter {
 }
 
 /// One primitive call's reservation: [`Reservation`] for a call that outlives the borrow (it
-/// runs in a spawned task). Dropped unsettled, it charges its estimate (D43 c).
+/// runs in a spawned task). Dropped unsettled, it charges and reports its estimate (D43 c).
 struct Ticket {
     budget: Arc<BuildBudget>,
     estimate: MicroUsd,
     actual: Option<MicroUsd>,
+    /// What the guard settled ([`guard_settled`]); `None` reports the estimate.
+    report: Option<MicroUsd>,
 }
 
 impl MeterTicket for Ticket {
-    fn settle(mut self: Box<Self>, reply: Option<&MessagesResponse>) {
-        self.actual = self.budget.actual(reply);
+    /// As [`Reservation::settle_outcome`] (M5/08f2 r3, A2): the report is what the guard
+    /// settled for the client's `outcome`, the charge today's (the reply's cost, else the
+    /// estimate) raised to the report.
+    fn settle(mut self: Box<Self>, outcome: &Result<MessagesResponse, LlmError>) {
+        let report = guard_settled(outcome, &self.budget.prices, self.estimate);
+        let charge = self.budget.actual(outcome.as_ref().ok());
+        self.actual = Some(charge.unwrap_or(self.estimate).max(report));
+        self.report = Some(report);
     }
 }
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        // A primitive's settlement carries no client error: reported as charged.
-        (self.budget).release(self.estimate, self.actual, self.actual);
+        (self.budget).release(self.estimate, self.actual, self.report);
     }
 }
 
@@ -642,8 +651,9 @@ impl ServeLease {
     }
 
     /// Whether a primitive call it reserved failed in the client: a guard refusal, a replay
-    /// miss, a transport or API error, a timeout, or a model refusal (the client reports all
-    /// of them to the meter as "no reply"; E2: a T failure is an error, and a primitive is T).
+    /// miss, a transport or API error, a timeout, or a model refusal (the client's error
+    /// reaches the meter, or the call never settled; E2: a T failure is an error, and a
+    /// primitive is T).
     pub(crate) fn client_failed(&self) -> bool {
         self.failed.load(Ordering::SeqCst)
     }
@@ -724,12 +734,12 @@ struct ServeTicket {
 }
 
 impl MeterTicket for ServeTicket {
-    fn settle(mut self: Box<Self>, reply: Option<&MessagesResponse>) {
-        if reply.is_none() {
+    fn settle(mut self: Box<Self>, outcome: &Result<MessagesResponse, LlmError>) {
+        if outcome.is_err() {
             self.lease.failed.store(true, Ordering::SeqCst);
         }
         if let Some(inner) = self.inner.take() {
-            inner.settle(reply);
+            inner.settle(outcome);
         }
     }
 }

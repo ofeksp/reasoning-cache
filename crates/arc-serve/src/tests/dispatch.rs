@@ -481,6 +481,74 @@ async fn primitive_client_failure_ends_serve() {
     );
 }
 
+/// 08f2 r3 (A2, Codex B1): a primitive reply the guard settled above the primitive's estimate
+/// is reported at that settlement (what the ledger charged T), not under it at the estimate;
+/// a primitive the guard refused before transport is reported at nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_primitive_is_reported_at_what_the_guard_settled() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let ledger_path = dir.path().join("ledger.jsonl");
+    let guard = arc_llm::BudgetGuard::for_tests(arc_llm::BudgetConfig {
+        run_cap: MicroUsd(100_000_000),
+        monthly_cap: MicroUsd(100_000_000),
+        run_id: format!("arc-serve-test:{}", ledger_path.display()),
+        ledger_path,
+        lock_timeout: Duration::from_secs(5),
+    })
+    .unwrap();
+    let client = Arc::new(LlmClient::fake_paid(
+        RoleConfigs::defaults(),
+        Arc::clone(&fake),
+        guard.clone(),
+    ));
+    let meter = Arc::new(ServeMeter::default());
+    let exec = meter
+        .executor(&HostConfig::default(), Some(primitives(&client)))
+        .unwrap();
+    let (cache, entry) = script_cache(exec);
+    let first = budget(&client, roomy());
+    // Far more output than the primitive's `max_tokens`: the guard settles over its estimate.
+    let huge = json!({
+        "id": "m", "type": "message", "role": "assistant", "model": "claude-haiku-5-5",
+        "content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn",
+        "usage": {"input_tokens": 10, "output_tokens": 200_000},
+    });
+    fake.push_raw(huge.to_string());
+    let script = json!([{"lm": "say hi"}]);
+    let r = run_script(&cache, &entry, &meter, &first, script).await;
+    assert!(
+        matches!(r, Err(ServeError::Dispatch(DispatchError::PrimitiveCall))),
+        "{r:?}"
+    );
+    let charged = guard.report().unwrap().role(arc_llm::Role::Target).cost;
+    assert!(charged > MicroUsd::ZERO);
+    assert_eq!(first.cache_settled(), charged, "never under the charge");
+    assert!(
+        first.cache_spent() >= charged,
+        "the cap at least as conservative"
+    );
+
+    // Refused by the guard before transport (a run cap below the estimate): nothing.
+    let dir = tempfile::tempdir().unwrap();
+    let refusing = paid_client(&fake, &dir, 1_000);
+    let meter = Arc::new(ServeMeter::default());
+    let exec = meter
+        .executor(&HostConfig::default(), Some(primitives(&refusing)))
+        .unwrap();
+    let (cache, entry) = script_cache(exec);
+    let budget = budget(&refusing, roomy());
+    let script = json!([{"lm": "say hi"}]);
+    let sent = fake.calls();
+    let r = run_script(&cache, &entry, &meter, &budget, script).await;
+    assert!(
+        matches!(r, Err(ServeError::Dispatch(DispatchError::PrimitiveCall))),
+        "{r:?}"
+    );
+    assert_eq!(fake.calls(), sent, "refused before transport");
+    assert_eq!(budget.cache_settled(), MicroUsd::ZERO);
+}
+
 /// A one-worker runtime for primitives whose only worker the test holds: a primitive call
 /// spawned on it waits until [`Gate::open`], so a guest is held inside its call by a channel,
 /// not by a delay (r4, tests n7).
