@@ -25,7 +25,7 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 read -r -d '' PY <<'PY'
-import fcntl, glob, json, os, re, sys, time
+import fcntl, glob, heapq, json, os, re, stat, sys, time
 
 TAIL = 2 * 1024 * 1024  # hook mode reads at most this many bytes from the end of the transcript
 INPUT_CAP = 64 * 1024 * 1024  # hook input kept in memory; a larger input is drained, then silent
@@ -50,9 +50,31 @@ cache_creation_input_tokens of the turn's usage.
   (no argument)        the subagent whose worktree is the current directory, or the closest
                        worktree enclosing it: the worktreePath of agent-<id>.meta.json, else the
                        first record's cwd; an agent whose meta has only inheritedWorktreePath
-                       (a reviewer in its lead's worktree) does not own that worktree. The newest
+                       (a reviewer in its lead's worktree) does not own that worktree; one whose
+                       meta is over 16 MiB (not read further) is no candidate. The newest
                        transcript (mtime) if several. No match, or two newest with the same mtime
                        to the second, is an error (pass the agent id then).
+
+  --recent <minutes> <max> <checkout-path>...
+                       (scripts/manager-status, M5/09b B5) one line per subagent transcript
+                       $CLAUDE_CONFIG_DIR/projects/<key>/<session>/subagents/agent-<id>.jsonl
+                       (<key>: the checkout path with each character other than an ASCII letter
+                       or digit replaced by '-', as Claude Code names its project dirs; regular
+                       files only) written in the last <minutes>, newest first, at most <max> of
+                       them read (ARC_CTX_RECENT_TRACE=<file>, a test knob, logs each one read):
+                         agent=<id> type=<type> current=<tokens> [peak=<tokens>] age=<minutes>m
+                       each read as hook mode reads it (at most the last 2 MiB); peak only when
+                       the whole transcript was within those 2 MiB. Then "more=<n>" when <n>
+                       further recent transcripts were not read (a file whose id is malformed
+                       is neither read nor counted). A transcript is listed only when it names
+                       one of the checkouts: its meta's worktreePath or inheritedWorktreePath
+                       (meta read up to 64 KiB, a larger one counts as absent), else the first
+                       cwd in the transcript when it was read whole, else in its first 256 KiB
+                       (an extra head read, only for a transcript over 2 MiB without a meta
+                       worktree); compared by name, else by file identity (case-insensitive
+                       volumes; a path over 4096 characters names none, unresolved). The project dir key is lossy: `a.b` and `a-b` share one. A transcript that cannot be read, has no usage record in its
+                       tail, or has a complete tail line naming "usage" or "assistant" that is
+                       not JSON is skipped; this mode always exits 0 once its arguments are valid.
 
 Hook mode reads at most the last 2 MiB of the agent's transcript, plus the one byte before it to
 tell whether its first line is complete (a cut first line is dropped), keeps per-agent state
@@ -93,12 +115,26 @@ def level_env(name):
 
 
 # ---------------------------------------------------------------- hook mode
-def last_in_tail(path):
-    """The context of the last usage record in the transcript's last TAIL bytes, or None.
+def open_regular(path):
+    """The file opened for reading, without blocking (a FIFO with no writer would block a plain
+    open); OSError unless it is a regular file."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular file: %s" % path)
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def read_tail(path, regular_only=False):
+    """(lines, whole): the complete lines of the transcript's last TAIL bytes, and whether that
+    was the whole file. regular_only: refuse anything but a regular file, never blocking.
 
     Reads TAIL bytes plus the one byte before them: when that byte is not a newline the tail's
     first line was cut, and it is dropped, not parsed."""
-    with open(path, "rb") as f:
+    with (open_regular(path) if regular_only else open(path, "rb")) as f:
         f.seek(0, os.SEEK_END)
         size = f.tell()
         start = max(0, size - TAIL)
@@ -108,6 +144,12 @@ def last_in_tail(path):
     lines = data[look:].split(b"\n")
     if look and data[:1] != b"\n":
         lines = lines[1:]
+    return lines, start == 0
+
+
+def last_in_tail(path):
+    """The context of the last usage record in the transcript's last TAIL bytes, or None."""
+    lines, _ = read_tail(path)
     for line in reversed(lines):
         if b'"usage"' not in line:
             continue
@@ -222,12 +264,25 @@ def projects():
     return os.path.join(base, "projects")
 
 
-def meta_of(path):
+META_CAP = 64 * 1024  # --recent: bytes of agent-<id>.meta.json read; a larger one is no metadata
+META_CAP_CLI = 16 * 1024 * 1024  # the other modes: a larger meta makes its transcript no candidate
+HEAD_RECENT = 256 * 1024  # --recent: bytes of a transcript's head searched for its first cwd
+PATH_LIMIT = 4096  # --recent: a meta worktree or cwd longer than this (characters) names nothing
+
+
+def meta_of(path, cap=META_CAP_CLI):
+    """The agent's meta.json as a dict ({} when absent or unreadable), or None when it is over
+    <cap> bytes (never read further). Opened without blocking, regular files only. --recent passes
+    META_CAP and treats None as absent; the worktree lookup skips such a candidate instead, so a
+    padded meta is never mistaken for none (Codex r1 #4, r2 #2)."""
     try:
-        with open(path[: -len(".jsonl")] + ".meta.json") as f:
-            m = json.load(f)
+        with open_regular(path[: -len(".jsonl")] + ".meta.json") as f:
+            raw = f.read(cap + 1)
+        if len(raw) > cap:
+            return None
+        m = json.loads(raw)
         return m if isinstance(m, dict) else {}
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
 
 
@@ -283,7 +338,7 @@ def report(path):
     current, peak, turns = stats(path)
     base = os.path.basename(path)
     aid = base[len("agent-"): -len(".jsonl")] if base.startswith("agent-") and base.endswith(".jsonl") else "?"
-    atype = meta_of(path).get("agentType")
+    atype = (meta_of(path) or {}).get("agentType")
     atype = atype if isinstance(atype, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", atype) else "?"
     print("agent=%s type=%s current=%d peak=%d turns=%d transcript=%s" % (aid, atype, current, peak, turns, path))
 
@@ -308,6 +363,8 @@ def by_worktree():
     best, cands = -1, []
     for t in glob.glob(os.path.join(glob.escape(projects()), "*", "*", "subagents", "agent-*.jsonl")):
         meta = meta_of(t)
+        if meta is None:
+            continue  # a meta over META_CAP_CLI: not read, so not known to own anything
         wt = meta.get("worktreePath")
         if not isinstance(wt, str) or not wt:
             if meta.get("inheritedWorktreePath"):
@@ -335,10 +392,176 @@ def by_worktree():
     return cands[0][1]
 
 
+def tail_stats(path):  # -> (current, peak, whole, lines)
+    """(current, peak, whole) of the usage records in the transcript's tail; current None when
+    there is none, or when a complete line of the tail that names "usage" or "assistant" is not
+    valid JSON (a malformed transcript is skipped, never reported with an older record's count:
+    Codex r1 #6, 09b). The part after the last newline is still being written: parsed when it
+    is valid, ignored when not."""
+    lines, whole = read_tail(path, regular_only=True)
+    current, peak = None, 0
+    last = len(lines) - 1
+    for i, line in enumerate(lines):
+        if b'"usage"' not in line and b'"assistant"' not in line:
+            continue
+        try:
+            t = tokens(json.loads(line))
+        except (ValueError, RecursionError):
+            if i < last:
+                return None, 0, whole, lines
+            continue
+        if t is not None:
+            current, peak = t, max(peak, t)
+    return current, peak, whole, lines
+
+
+def head_cwd(path, lines=None):
+    """The cwd of the first record that has one, among <lines> (a whole transcript already read)
+    or else the complete lines of the transcript's first HEAD_RECENT bytes (regular files only,
+    never blocking); None when there is none."""
+    if lines is None:
+        with open_regular(path) as f:
+            lines = f.read(HEAD_RECENT).split(b"\n")
+    for line in lines:
+        if b'"cwd"' not in line:
+            continue
+        try:
+            r = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(r, dict) and isinstance(r.get("cwd"), str) and r["cwd"]:
+            return r["cwd"]
+    return None
+
+
+def within(p, roots, ids):
+    """Whether path <p> (resolved) is one of <roots> or under one: by name, else by file identity
+    (<ids>: the roots' (st_dev, st_ino)) of <p> or an ancestor, so a spelling that differs only in
+    case on a case-insensitive volume still matches (Codex r2 #4). A <p> longer than PATH_LIMIT
+    names nothing and is refused before it is resolved: resolving it and walking its ancestors
+    costs work quadratic in its length (M5/09b r3, Codex r2 #2)."""
+    if len(p) > PATH_LIMIT:
+        return False
+    p = real(p)
+    if any(p == r or r == "/" or p.startswith(r + "/") for r in roots):
+        return True
+    while True:
+        try:
+            st = os.stat(p)
+            if (st.st_dev, st.st_ino) in ids:
+                return True
+        except OSError:
+            pass
+        up = os.path.dirname(p)
+        if up == p:
+            return False
+        p = up
+
+
+def recent(args):
+    """--recent <minutes> <max> <checkout-path>...: see HELP. Numbers and ids only. Discovery
+    streams the directories and keeps only the newest <max> candidates with a valid id (Codex r1,
+    09b); each one read must name one of the checkouts (its meta's worktree, else its first cwd):
+    Claude Code's project dir key is lossy (`a.b` and `a-b` share one), so the dir alone does not
+    prove a transcript is this repository's (Codex r1 #3)."""
+    if len(args) < 2 or not all(re.fullmatch(r"[0-9]{1,6}", a) for a in args[:2]) or int(args[1]) < 1:
+        raise Fail("usage: --recent <minutes> <max> <checkout-path>...")
+    minutes, cap, now = int(args[0]), int(args[1]), time.time()
+    trace = os.environ.get("ARC_CTX_RECENT_TRACE")  # test knob: each transcript read is logged
+    dirs, roots = [], []
+    for p in args[2:]:
+        d = os.path.join(projects(), project_key(p))
+        if d not in dirs:
+            dirs.append(d)
+        roots.append(real(p))
+    ids = set()
+    for r in roots:
+        try:
+            st = os.stat(r)
+            ids.add((st.st_dev, st.st_ino))
+        except OSError:
+            pass
+    newest, count = [], 0  # a min-heap of the newest <cap> (mtime, path)
+    for d in dirs:
+        for sess in scan(d):
+            for e in scan(os.path.join(sess, "subagents")):
+                name = os.path.basename(e)
+                if not (name.startswith("agent-") and name.endswith(".jsonl")):
+                    continue
+                if not ID.fullmatch(name[len("agent-"): -len(".jsonl")]):
+                    continue  # never takes a slot (Codex r1 #5)
+                try:
+                    st = os.stat(e)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode) or now - st.st_mtime > minutes * 60:
+                    continue
+                count += 1
+                item = (st.st_mtime, e)
+                if len(newest) < cap:
+                    heapq.heappush(newest, item)
+                elif item > newest[0]:
+                    heapq.heapreplace(newest, item)
+    for mtime, t in sorted(newest, reverse=True):
+        if trace:
+            try:
+                with open(trace, "a") as f:
+                    f.write(os.path.basename(t) + "\n")
+            except OSError:
+                pass
+        try:
+            base = os.path.basename(t)
+            aid = base[len("agent-"): -len(".jsonl")]
+            meta = meta_of(t, META_CAP) or {}
+            current, peak, whole, lines = tail_stats(t)
+            if current is None:
+                continue
+            where = meta.get("worktreePath") or meta.get("inheritedWorktreePath")
+            if not isinstance(where, str) or not where:
+                # A transcript read whole is searched in those bytes; only a larger one gets a
+                # head read too (Codex r2 #3).
+                where = head_cwd(t, lines if whole else None)
+            if not where or not within(where, roots, ids):
+                continue  # another checkout's (a colliding project dir), or it cannot tell
+            atype = meta.get("agentType")
+            atype = atype if isinstance(atype, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", atype) else "?"
+            line = "agent=%s type=%s current=%d" % (aid, atype, current)
+            if whole:
+                line += " peak=%d" % peak
+            print(line + " age=%dm" % max(0, int((now - mtime) // 60)))
+        except Exception:  # one unreadable transcript never stops the others (B5)
+            continue
+    if count > cap:
+        print("more=%d" % (count - cap))
+    return 0
+
+
+def project_key(path):
+    """The Claude Code project dir name of a checkout path: each character that is not an ASCII
+    letter or digit becomes '-', one per UTF-16 code unit (as Claude Code's JavaScript does)."""
+    return "".join(c if re.fullmatch(r"[A-Za-z0-9]", c) else "-" * (2 if ord(c) > 0xFFFF else 1) for c in path)
+
+
+def scan(d):
+    """The entries of directory <d>, streamed; nothing when it cannot be read."""
+    try:
+        with os.scandir(d) as it:
+            for e in it:
+                yield e.path
+    except OSError:
+        return
+
+
 def cli(args):
     if args in (["-h"], ["--help"]):
         sys.stdout.write(HELP)
         return 0
+    if args[:1] == ["--recent"]:
+        try:
+            return recent(args[1:])
+        except Fail as e:
+            sys.stderr.write("context-budget: %s\n" % e)
+            return 64
     try:
         if not args:
             report(by_worktree())

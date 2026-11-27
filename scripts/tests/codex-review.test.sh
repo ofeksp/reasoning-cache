@@ -3,6 +3,7 @@
 # Tests for scripts/codex-review with fake gh, codex and curl, in a throwaway git repo. Nothing
 # reaches the network or a model. Run: scripts/tests/codex-review.test.sh
 set -euo pipefail
+. "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset || exit 1
 # A git hook (pre-push) exports GIT_DIR and friends; unset them so the throwaway repos below
 # never act on the real repository (its config, index or remote).
 unset $(git rev-parse --local-env-vars)

@@ -1,17 +1,12 @@
 name: Docs
 
-# Docs-only changes run only the secret scan: `scripts/gate docs`. Code PRs get one `ci.yml` run
-# (`gate full`), started by hand at approval time (see ci.yml). Keep this path list identical to
-# the docs-only check in `scripts/pr-check`.
+# The secret scan for docs-only changes (`scripts/gate docs`), run only by hand:
+#   gh workflow run docs.yml --ref <branch>
+# No pull_request or push trigger (M5/09b B4): `scripts/merge-pr` already runs `gate docs`
+# locally on the exact head of every docs-only PR before merging it, and the automatic runs spent
+# 618 Actions minutes in a month (docs/ORCHESTRATION.md, Gates: Actions minutes are scarce).
+# Code PRs get one `ci.yml` run (`gate full`), started by hand at approval time (see ci.yml).
 on:
-  push:
-    branches: [main]
-    paths: &docs-paths
-      - "docs/**"
-      - "**/*.md"
-      - ".claude/agents/**"
-  pull_request:
-    paths: *docs-paths
   workflow_dispatch:
 
 concurrency:

@@ -1,6 +1,9 @@
 name: Security audit
 
 # New RustSec advisories land without any code change, so check daily too.
+# Runs the cargo-deny version ci.yml pins (`cargo-deny@<version>` in its `tool:` list), installed
+# the same way, so the daily check and `gate full` agree (the cargo-deny GitHub action used before
+# brought its own version). scripts/tests/workflows.test.sh fails when the two pins differ.
 on:
   schedule:
     - cron: "17 4 * * *"
@@ -14,6 +17,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2.1.3
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
-          command: check advisories
+          tool: cargo-deny@0.22.0
+      - name: cargo deny check advisories
+        run: cargo deny --locked check advisories

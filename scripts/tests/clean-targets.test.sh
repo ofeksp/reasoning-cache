@@ -393,6 +393,10 @@ grep -A2 -F "$wts/idle" "$t/stale.out" | grep -qi "uncommitted changes: yes" && 
   ok "B5: a stale worktree with uncommitted changes is listed with that flag and still exists" || bad "B5: idle listing" "$t/stale.out"
 grep -A2 -F "$wts/merged" "$t/stale.out" | grep -qi "merged" && grep -A2 -F "$wts/merged" "$t/stale.out" | grep -qi "last activity" &&
   ok "B5: a merged worktree is listed with its branch state and last activity" || bad "B5: merged listing" "$t/stale.out"
+# M5/09b B3 (reviewer-tests r1 m2): merged comes before finished. This worktree is both (its PR's
+# merge commit contains its HEAD), and it keeps the merged reason and PR number.
+grep -A2 -xF "  $wts/merged" "$t/stale.out" | grep -qF ": merged (PR #1 at its HEAD);" &&
+  ok "09b B3: a merged worktree that is also finished keeps the merged reason" || bad "09b B3: merged vs finished order" "$t/stale.out"
 grep -A2 -F "$wts/gone" "$t/stale.out" | grep -qi "gone" && ok "B5: a gone worktree is listed" || bad "B5: gone listing" "$t/stale.out"
 grep -A2 -F "$wts/idle" "$t/stale.out" | grep -qi "unpushed commits: 1" && ! grep -qF "$wts/open" "$t/stale.out" && ! grep -qF "$wts/fresh" "$t/stale.out" &&
   ok "B5: listing shows unpushed state; active worktrees are not listed" || bad "B5: listing" "$t/stale.out"
