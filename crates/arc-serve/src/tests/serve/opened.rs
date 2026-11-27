@@ -140,13 +140,7 @@ impl Signed {
     }
 }
 
-/// A temporary directory only its owner can use (0700), whatever the umask: the store key
-/// and the guard's ledger refuse a group- or world-writable directory.
-pub(super) fn private_tempdir() -> tempfile::TempDir {
-    let mut builder = tempfile::Builder::new();
-    builder.permissions(fs::Permissions::from_mode(0o700));
-    builder.tempdir().unwrap()
-}
+pub(super) use crate::tests::private_tempdir;
 
 /// `f`'s cache as a signed store built (per its manifest) by `built`.
 pub(super) fn signed(f: Fixture, e: &ServeEnv, built: &Provenance) -> Signed {
@@ -200,17 +194,20 @@ pub(super) fn signed(f: Fixture, e: &ServeEnv, built: &Provenance) -> Signed {
 /// `env`: the store (kept alive) and the session.
 pub(super) async fn open_with(
     f: Fixture,
-    e: ServeEnv,
+    mut e: ServeEnv,
     primitives: bool,
-) -> (Signed, Result<ServeSession, OpenError>) {
+) -> (Signed, Result<TestSession, OpenError>) {
     let built = Provenance::new(Some(S_MODEL), &e.client, &e.client, &identity(), primitives);
     let signed = signed(f, &e, &built.unwrap());
+    let tmp = logging(&mut e);
+    let log = e.log.as_ref().map(|l| l.log.clone());
     let r = ServeSession::open(signed.store.clone(), e, |_| None).await;
+    let r = r.map(|s| TestSession { s, keep: tmp, log });
     (signed, r)
 }
 
 /// `f`'s signed cache (no primitives), opened on [`opened_env`] with `client` and a roomy cap.
-pub(super) async fn opened(f: Fixture, client: &Arc<LlmClient>) -> (Signed, ServeSession) {
+pub(super) async fn opened(f: Fixture, client: &Arc<LlmClient>) -> (Signed, TestSession) {
     let (signed, s) = open_with(f, opened_env(client, roomy()), false).await;
     (signed, s.unwrap())
 }

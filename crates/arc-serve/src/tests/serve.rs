@@ -32,9 +32,10 @@ use super::{contract, spec};
 use crate::flow::busy;
 
 mod opened;
+mod record;
 use crate::{
-    Calibration, Call, Coverage, Hit, MaxServeCost, OpenError, Outcome, Reason, ServeEnv,
-    ServeError, ServeSession, Served, SourceFallback, SourceProblem,
+    Calibration, Call, Coverage, Hit, LogSetting, Logged, MaxServeCost, OpenError, Outcome, Reason,
+    ServeEnv, ServeError, ServeLog, ServeSession, Served, SourceFallback, SourceProblem,
 };
 
 const T_MODEL: &str = "claude-haiku-5-5";
@@ -42,7 +43,8 @@ const S_MODEL: &str = "claude-opus-5-5";
 const UNRELATED: &str = "What is the capital of France?";
 
 /// IS1's test embedder: a text about a "capital" is orthogonal to every key, any other text
-/// is the same direction as every key (score 1): exact IS1 scores.
+/// is the same direction as every key (score 1): exact IS1 scores. A text with `zero-norm`
+/// fails to embed.
 #[derive(Debug)]
 struct TopicEmbedder;
 
@@ -54,6 +56,9 @@ impl Embedder for TopicEmbedder {
     fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
         (texts.iter())
             .map(|t| {
+                if t.contains("zero-norm") {
+                    return Err(EmbedError::ZeroNorm);
+                }
                 let v = if t.contains("capital") {
                     [0.0, 1.0, 0.0]
                 } else {
@@ -181,7 +186,90 @@ fn env(client: &Arc<LlmClient>, cap: MaxServeCost) -> ServeEnv {
         config: BuilderConfig::default(),
         calibration: calibration(),
         max_serve_cost: cap,
+        log: None,
     }
+}
+
+#[derive(Debug)]
+/// A test session: the session and the private directory its serve log is in (08f2: every
+/// serve test's session logs, so each test can assert its record).
+pub(super) struct TestSession {
+    s: ServeSession,
+    keep: Option<tempfile::TempDir>,
+    log: Option<ServeLog>,
+}
+
+impl std::ops::Deref for TestSession {
+    type Target = ServeSession;
+
+    fn deref(&self) -> &ServeSession {
+        &self.s
+    }
+}
+
+impl TestSession {
+    /// Serves `question`: the serve's own result; its record must have been written (when the
+    /// session logs).
+    async fn serve(&self, question: &str) -> Result<Served, ServeError> {
+        let serving = self.s.serve(question).await;
+        match (&serving.log, &self.log) {
+            (Logged::Written(_), Some(_)) | (Logged::Off, None) => {}
+            (other, _) => panic!("the serve log: {other:?}"),
+        }
+        serving.result
+    }
+
+    /// Every record in the live log file, in order.
+    pub(super) fn records(&self) -> Vec<Value> {
+        let log = self.log.as_ref().expect("a logging session");
+        let text = std::fs::read_to_string(log.live_path()).unwrap_or_default();
+        text.lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    /// The last record.
+    pub(super) fn record(&self) -> Value {
+        self.records().pop().expect("a record")
+    }
+}
+
+/// Gives `env` a serve log in a new private temporary directory, unless it has one: the
+/// directory to keep alive.
+pub(super) fn logging(env: &mut ServeEnv) -> Option<tempfile::TempDir> {
+    if env.log.is_some() {
+        return None;
+    }
+    let dir = opened::private_tempdir();
+    let log = ServeLog::in_dir(dir.path().join("serve-log"));
+    env.log = Some(LogSetting { log, raw: false });
+    Some(dir)
+}
+
+/// The last record of `s`, checked for its outcome and reason (the one shared record helper
+/// of the serve tests, 08f2).
+#[track_caller]
+pub(super) fn record_of(s: &TestSession, outcome: &str, reason: Option<&str>) -> Value {
+    let rec = s.record();
+    assert_eq!(rec["outcome"], json!(outcome), "{rec}");
+    assert_eq!(rec.get("reason").and_then(Value::as_str), reason, "{rec}");
+    rec
+}
+
+/// [`record_of`] and its per-role cost: T's (the cache path's calls) and S's, each absent
+/// (`None`) when that role's cost was not obtained.
+#[track_caller]
+pub(super) fn assert_record(
+    s: &TestSession,
+    outcome: &str,
+    reason: Option<&str>,
+    target: Option<MicroUsd>,
+    source: Option<MicroUsd>,
+) -> Value {
+    let rec = record_of(s, outcome, reason);
+    let cost = |role: &str| rec["cost"].get(role).map(|v| MicroUsd(v.as_u64().unwrap()));
+    assert_eq!((cost("target"), cost("source")), (target, source), "{rec}");
+    rec
 }
 
 /// The provenance of a build whose B, J and T are `models`' roles, S declared as `source`.
@@ -194,7 +282,39 @@ fn session_built_by(
     f: Fixture,
     env: ServeEnv,
     built_with: &Provenance,
-) -> Result<ServeSession, OpenError> {
+) -> Result<TestSession, OpenError> {
+    build_session(f, env, built_with, true)
+}
+
+/// [`session_built_by`], given a serve log in a temporary directory only when `log` (and
+/// `env` has none).
+fn build_session(
+    f: Fixture,
+    env: ServeEnv,
+    built_with: &Provenance,
+    log: bool,
+) -> Result<TestSession, OpenError> {
+    let keys = |record: Arc<EntryRecord>, seed: String| {
+        let mut entries = DescriptionRegistry::new(Arc::new(TopicEmbedder), 0.5).unwrap();
+        let template = record.template.clone();
+        entries.register(&template, Arc::clone(&record)).unwrap();
+        entries.register(&seed, record).unwrap();
+        entries
+    };
+    build_session_keyed(f, env, built_with, log, keys)
+}
+
+/// [`build_session`] with the entry points `keys` makes from the fixture's record and its
+/// seed query.
+fn build_session_keyed(
+    f: Fixture,
+    mut env: ServeEnv,
+    built_with: &Provenance,
+    log: bool,
+    keys: impl FnOnce(Arc<EntryRecord>, String) -> DescriptionRegistry<Arc<EntryRecord>>,
+) -> Result<TestSession, OpenError> {
+    let tmp = if log { logging(&mut env) } else { None };
+    let log = env.log.as_ref().map(|l| l.log.clone());
     let meter = Arc::new(ServeMeter::default());
     let exec = meter.executor(&env.host, None).unwrap();
     let module = Arc::new(CacheModule::compile(exec.engine(), &guest(f.package)).unwrap());
@@ -215,21 +335,18 @@ fn session_built_by(
     record.root = f.root.to_owned();
     record.digest = module.digest();
     let seed = seed_query(&record);
-    let record = Arc::new(record);
-    let mut entries = DescriptionRegistry::new(Arc::new(TopicEmbedder), 0.5).unwrap();
-    let template = record.template.clone();
-    entries.register(&template, Arc::clone(&record)).unwrap();
-    entries.register(&seed, record).unwrap();
+    let entries = keys(Arc::new(record), seed);
     let parts = (library, Arc::new(entries), built_with);
-    ServeSession::assemble(env, meter, exec, parts, Path::new("/"))
+    let s = ServeSession::assemble(env, meter, exec, parts, Path::new("/"))?;
+    Ok(TestSession { s, keep: tmp, log })
 }
 
-fn session_with(f: Fixture, client: &Arc<LlmClient>, cap: MaxServeCost) -> ServeSession {
+fn session_with(f: Fixture, client: &Arc<LlmClient>, cap: MaxServeCost) -> TestSession {
     let built = provenance(client, Some(S_MODEL));
     session_built_by(f, env(client, cap), &built).unwrap()
 }
 
-fn session(f: Fixture, client: &Arc<LlmClient>) -> ServeSession {
+fn session(f: Fixture, client: &Arc<LlmClient>) -> TestSession {
     session_with(f, client, roomy())
 }
 
@@ -293,7 +410,7 @@ async fn opened_fallback(f: Fixture, question: &str, t: &[String]) -> (Reason, (
 
 /// Serves `question` on `s` with T's `t` replies then S's answer.
 async fn fallback_on(
-    s: &ServeSession,
+    s: &TestSession,
     fake: &FakeTransport,
     question: &str,
     t: &[String],
@@ -305,7 +422,17 @@ async fn fallback_on(
     let served = s.serve(question).await.unwrap();
     let fallback = source(&served);
     assert_eq!(fallback.source.answer.as_deref(), Some("11"));
-    (fallback.fallback.reason, roles(fake))
+    let reason = fallback.fallback.reason;
+    let target = served.role_cost.target;
+    assert_record(
+        s,
+        "fallback",
+        Some(reason.code()),
+        Some(target),
+        Some(fallback.source.cost),
+    );
+    assert_eq!(target.saturating_add(fallback.source.cost), served.cost);
+    (reason, roles(fake))
 }
 
 // ---- (1), (2): hits ----
@@ -339,6 +466,12 @@ async fn reworded_question_is_a_hit_with_two_t_calls_and_no_s() {
         serde_json::from_value(json!({"input_tokens": 100, "output_tokens": 50})).unwrap();
     let one = PriceTable::bundled().unwrap().cost(&usage, T_MODEL).total();
     assert_eq!(served.cost, one.saturating_add(one));
+    let rec = assert_record(&s, "hit", None, Some(served.cost), None);
+    assert_eq!(served.role_cost.target, served.cost);
+    assert_eq!(
+        (rec["fast_accept"].clone(), rec["equivalence"].clone()),
+        (json!(false), json!("same"))
+    );
 }
 
 #[tokio::test]
@@ -365,6 +498,9 @@ async fn seed_question_is_a_fast_accept_with_stage2_round0_bytes() {
     assert_eq!(roles(&fake), (2, 0));
     let served_req = serde_json::to_string(&fake.last_request().unwrap()).unwrap();
     assert_eq!(served_req, built);
+    let rec = assert_record(&s, "hit", None, Some(served.cost), None);
+    assert_eq!(rec["fast_accept"], json!(true));
+    assert_eq!(rec["coverage"], json!("witnessed"));
 }
 
 // ---- (3): unrelated ----
@@ -389,6 +525,14 @@ async fn unrelated_question_goes_to_s_below_threshold_with_no_t_call() {
     assert!(best.score.abs() < 1e-6);
     assert_eq!(served.cost, fallback.source.cost);
     assert!(served.cost > MicroUsd::ZERO);
+    let reason = Some("below-threshold");
+    assert_record(
+        &s,
+        "fallback",
+        reason,
+        Some(MicroUsd::ZERO),
+        Some(served.cost),
+    );
 }
 
 // ---- (4)–(7): the CPU checks ----
@@ -474,8 +618,14 @@ async fn answer_outside_its_contract_or_missing_falls_back_after_the_run() {
     f.outputs = vec!["the half", "the seed half"];
     f.record.answer_output = None;
     let q = "A pen costs 7 dollars. What is half the price?";
-    let got = opened_fallback(f, q, &[extraction(json!([7]))]).await;
+    let fake = Arc::new(FakeTransport::new());
+    let (_store, s) = opened::opened(f, &free_client(&fake)).await;
+    let got = fallback_on(&s, &fake, q, &[extraction(json!([7]))]).await;
     assert_eq!(got, (Reason::AnswerMissing, (1, 1)));
+    // The acceptance step never ran: no fast accept claimed (Codex r1b #3).
+    let rec = s.record();
+    assert_eq!(rec["answer_check"], json!("answer-missing"), "{rec}");
+    assert!(rec.get("fast_accept").is_none(), "{rec}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -488,8 +638,10 @@ async fn integral_seed_price_allows_fractional_variant() {
         .serve("A pen costs 7 dollars. What is half the price?")
         .await;
     // The seed's answer (4) is whole, the contract (from B) allows a fraction.
-    assert_eq!(hit(&served.unwrap()).answer, json!(3.5));
+    let served = served.unwrap();
+    assert_eq!(hit(&served).answer, json!(3.5));
     assert_eq!(roles(&fake), (1, 0));
+    assert_record(&s, "hit", None, Some(served.cost), None);
 }
 
 // ---- (8): IS3 ----
@@ -524,8 +676,8 @@ async fn recorded_t_failures_go_to_s() {
 
 #[tokio::test]
 async fn missing_t_fixture_with_present_s_fixture_exits_one() {
-    let fixtures = tempfile::tempdir().unwrap();
-    let ledger = tempfile::tempdir().unwrap();
+    let fixtures = crate::tests::private_tempdir();
+    let ledger = crate::tests::private_tempdir();
     // Record S's exchange for the question (and nothing else).
     let fake = Arc::new(FakeTransport::new());
     fake.push_raw(s_reply("The answer is 11.", "end_turn"));
@@ -565,6 +717,10 @@ async fn missing_t_fixture_with_present_s_fixture_exits_one() {
         ),
         other => panic!("expected T's replay miss, got {other:?}"),
     }
+    let rec = record_of(&s, "error", Some("model"));
+    assert_eq!(rec["call"], json!("extraction"));
+    assert!(rec["cost"]["target"].as_u64().is_some(), "{rec}");
+    assert!(rec["cost"].get("source").is_none(), "{rec}");
 }
 
 // ---- (10): money ----
@@ -580,6 +736,14 @@ async fn exhausted_cache_share_is_cache_cap_and_s_is_still_paid() {
     let served = s.serve(REWORDED).await.unwrap();
     assert_eq!(source(&served).fallback.reason, Reason::CacheCap);
     assert_eq!(roles(&fake), (0, 1));
+    let reason = Some("cache-cap");
+    assert_record(
+        &s,
+        "fallback",
+        reason,
+        Some(MicroUsd::ZERO),
+        Some(served.cost),
+    );
 }
 
 #[tokio::test]
@@ -591,6 +755,8 @@ async fn s_worst_case_above_the_cap_is_refused_before_any_call() {
     let r = s.serve(REWORDED).await;
     assert!(matches!(r, Err(ServeError::CapTooSmall { .. })), "{r:?}");
     assert_eq!(fake.calls(), 0);
+    // Nothing was priced into a call: no per-role cost.
+    assert_record(&s, "error", Some("cap-too-small"), None, None);
 }
 
 /// A reply of `model` with `text`, `input` and `output` tokens.
@@ -611,9 +777,11 @@ fn price(model: &str, input: u64, output: u64) -> MicroUsd {
 
 /// Spends `spent` in the run with an unrelated question (S only), then serves REWORDED with
 /// an invalid extraction (T settled) under a guard run cap of `spent + t + s_worst + slack`.
-async fn serve_with_run_headroom(slack: i64) -> (Result<Served, ServeError>, (usize, usize)) {
+async fn serve_with_run_headroom(
+    slack: i64,
+) -> (Result<Served, ServeError>, (usize, usize), Value) {
     let fake = Arc::new(FakeTransport::new());
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::tests::private_tempdir();
     let probe = free_client(&fake);
     let spent = price(S_MODEL, 10, 16_000);
     let t = price(T_MODEL, 100, 50);
@@ -631,21 +799,25 @@ async fn serve_with_run_headroom(slack: i64) -> (Result<Served, ServeError>, (us
     fake.push_raw(priced_reply(T_MODEL, r#"{"values": [7]}"#, 100, 50));
     fake.push_raw(s_reply("The answer is 11.", "end_turn"));
     let r = s.serve(REWORDED).await;
-    (r, roles(&fake))
+    (r, roles(&fake), s.record())
 }
 
 #[tokio::test]
 async fn fallback_with_run_headroom_equal_to_source_estimate() {
     // The guard's run headroom, with T settled, is exactly S's worst case: the guard admits
     // S (it refuses only `spent + estimate > cap`), and S answers.
-    let (r, calls) = serve_with_run_headroom(0).await;
+    let (r, calls, rec) = serve_with_run_headroom(0).await;
     let served = r.unwrap();
     assert_eq!(source(&served).fallback.reason, Reason::ExtractionInvalid);
     // The first serve's S, then T and S.
     assert_eq!(calls, (1, 2));
+    let t = price(T_MODEL, 100, 50);
+    assert_eq!(rec["outcome"], json!("fallback"), "{rec}");
+    let cost = json!({"target": t.0, "source": source(&served).source.cost.0});
+    assert_eq!(rec["cost"], cost);
     // One micro-dollar less: the guard refuses S, a `budget` error, nothing served; S's
     // fixture is never sent.
-    let (r, calls) = serve_with_run_headroom(-1).await;
+    let (r, calls, rec) = serve_with_run_headroom(-1).await;
     assert!(
         matches!(
             r,
@@ -657,6 +829,14 @@ async fn fallback_with_run_headroom_equal_to_source_estimate() {
         "{r:?}"
     );
     assert_eq!(calls, (1, 1));
+    // The guard refused S before sending it: it settled nothing for S (08e2 addition to F1).
+    assert_eq!(
+        (rec["outcome"].as_str(), rec["reason"].as_str()),
+        (Some("error"), Some("budget"))
+    );
+    assert_eq!(rec["call"], json!("source"));
+    assert_eq!(rec["fallback_reason"], json!("extraction-invalid"));
+    assert_eq!(rec["cost"], json!({"target": t.0, "source": 0}));
 }
 
 // ---- (11): S failures ----
@@ -685,10 +865,27 @@ async fn s_truncated_refused_empty_or_oversized_is_an_error() {
         let s = session(apples(), &free_client(&fake));
         fake.push_raw(reply);
         match s.serve(UNRELATED).await {
-            Err(ServeError::Source(got)) => assert_eq!(got, want),
+            Err(ServeError::Source(ref got)) => assert_eq!(got, &want),
             other => panic!("expected {want:?}, got {other:?}"),
         }
         assert_eq!(roles(&fake), (0, 1));
+        // A reply S sent is reported at its usage; a free client's refusal carries no charge.
+        let s_cost = if want == SourceProblem::Refused {
+            MicroUsd::ZERO
+        } else {
+            price(S_MODEL, 100, 50)
+        };
+        let rec = assert_record(
+            &s,
+            "error",
+            Some("source"),
+            Some(MicroUsd::ZERO),
+            Some(s_cost),
+        );
+        assert_eq!(rec["fallback_reason"], json!("below-threshold"), "{want:?}");
+        assert_eq!(rec["s_model"], json!(S_MODEL), "{want:?}: {rec}");
+        assert_eq!(rec["source_problem"], json!(want.code()), "{want:?}: {rec}");
+        assert_eq!(rec["call"], json!("source"), "{want:?}: {rec}");
     }
 }
 
@@ -702,6 +899,12 @@ async fn s_stop_reason_stays_escaped_in_the_error() {
     assert!(!text.contains('\u{1b}') && !text.contains('\n'), "{text:?}");
     assert!(text.contains(r"pause\u{1b}[31m\nturn"), "{text}");
     assert_eq!(roles(&fake), (0, 1));
+    // The record names the problem by its code; the stop reason's text never reaches it.
+    let rec = record_of(&s, "error", Some("source"));
+    assert_eq!(rec["source_problem"], json!("not-end-turn"), "{rec}");
+    assert_eq!(rec["call"], json!("source"), "{rec}");
+    assert_eq!(rec["fallback_reason"], json!("below-threshold"), "{rec}");
+    assert!(!rec.to_string().contains("pause"), "{rec}");
 }
 
 // ---- (12): E1, refusals at open ----
@@ -731,7 +934,7 @@ async fn t_model_mismatch_is_refused_at_open_and_s_may_differ() {
 
 /// Opens a missing store under `env` with `vars` as the environment.
 async fn open_missing(env: ServeEnv, vars: &[(&str, &str)]) -> Result<ServeSession, OpenError> {
-    let keys = tempfile::tempdir().unwrap();
+    let keys = crate::tests::private_tempdir();
     let key = StoreKey::at(&keys.path().join("store.key")).unwrap();
     let store = CacheStore::new(keys.path().join("no-such-store"), key);
     let vars: BTreeMap<String, String> = (vars.iter())
@@ -743,7 +946,7 @@ async fn open_missing(env: ServeEnv, vars: &[(&str, &str)]) -> Result<ServeSessi
 #[tokio::test]
 async fn live_session_refuses_recording_and_a_run_cap_below_the_serve_cap() {
     let fake = Arc::new(FakeTransport::new());
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::tests::private_tempdir();
     let paid = paid_client(&fake, &dir, 5_000_000);
     let cap = MaxServeCost::from_usd(0.5).unwrap();
     let r = open_missing(
@@ -813,6 +1016,8 @@ async fn a_root_right_only_on_its_seed_is_served_on_a_new_numbers_variant() {
     );
     assert_eq!(hit.coverage, Coverage::Extrapolated);
     assert_eq!(roles(&fake), (1, 0));
+    let rec = assert_record(&s, "hit", None, Some(price(T_MODEL, 100, 50)), None);
+    assert_eq!(rec["answer_check"], json!("ok"));
 }
 
 // ---- E2: the question checks; 08e1 review: MeterBusy; SourceAnswer.cost ----
@@ -863,11 +1068,23 @@ async fn source_cost_is_never_zero_for_an_unpriced_model_or_zero_usage() {
     // A reply whose usage prices to zero: S's worst case, never zero.
     fake.push_raw(priced_reply(S_MODEL, "The answer is Paris.", 0, 0));
     let served = s.serve(UNRELATED).await.unwrap();
-    assert_eq!(source(&served).source.cost, worst(&client, UNRELATED));
-    assert_eq!(served.cost, worst(&client, UNRELATED));
+    let w = worst(&client, UNRELATED);
+    assert_eq!(source(&served).source.cost, w);
+    assert_eq!(served.cost, w);
+    // 08f2 r3 (A6): the per-role report and the record say the same (D67 d), and the total
+    // is the sum of the roles.
+    assert_eq!(served.role_cost.source, Some(w));
+    assert_eq!(served.cost, served.role_cost.target.saturating_add(w));
+    assert_record(
+        &s,
+        "fallback",
+        Some("below-threshold"),
+        Some(MicroUsd::ZERO),
+        Some(w),
+    );
     assert_eq!(roles(&fake), (0, 2));
     // On a paid client the guard flags the unknown model: an error, nothing served.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::tests::private_tempdir();
     let paid = paid_client(&fake, &dir, 5_000_000);
     let s = session(apples(), &paid);
     fake.push_raw(priced_reply(

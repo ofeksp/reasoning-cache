@@ -71,18 +71,84 @@ pub struct Fallback {
     /// Per value, what passed.
     pub values: Vec<ValueCheck>,
     /// For `cache-fault`, the cause for the serve's log (08f): the host fault's text, escaped
-    /// and at most [`MAX_FAULT_DETAIL`] bytes. `None` for every other reason.
+    /// and at most [`MAX_FAULT_DETAIL`] bytes. `None` for every other reason. It can carry
+    /// question values through the guest, so the log writes it only as raw text (F2).
     pub detail: Option<String>,
+    /// For `cache-fault`, the fault's class (`trap`, `fuel`, `time`, ...): fixed text the
+    /// non-raw record names instead of [`Fallback::detail`] (M5/08f2). `None` otherwise.
+    pub fault: Option<FaultClass>,
+    /// For `not-equivalent` and `equivalence-uncertain`, the differences T listed (E4; at
+    /// most a 4 KiB reply): raw text, logged only with the setting (F2).
+    pub differences: Vec<String>,
+    /// D6's label, when [`check`] settled it before refusing (the conditions, the render cap
+    /// or value accounting refused); `None` otherwise (M5/08f2, the serve record).
+    pub coverage: Option<Coverage>,
+}
+
+/// A `cache-fault`'s class (M5/08f2): what the non-raw serve record names instead of the
+/// fault's text, which can carry question values through the guest (F2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FaultClass {
+    /// The guest trapped.
+    Trap,
+    /// Out of fuel.
+    Fuel,
+    /// The guest time budget ran out.
+    Time,
+    /// A memory or table limit.
+    ResourceLimit,
+    /// Instantiation failed.
+    Instantiate,
+    /// Another dispatch failure.
+    Exec,
+    /// A build or load failure.
+    Build,
+    /// The registry (embedding) failed.
+    Registry,
+    /// The narration check could not run.
+    Narration,
+    /// The dispatch `Context` could not be made.
+    Context,
+    /// A blocking host task failed.
+    Task,
+    /// The root's outputs are not an object.
+    Outputs,
+    /// Any other host fault.
+    Host,
+}
+
+impl FaultClass {
+    /// The class's kebab-case code.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Trap => "trap",
+            Self::Fuel => "fuel",
+            Self::Time => "time",
+            Self::ResourceLimit => "resource-limit",
+            Self::Instantiate => "instantiate",
+            Self::Exec => "exec",
+            Self::Build => "build",
+            Self::Registry => "registry",
+            Self::Narration => "narration",
+            Self::Context => "context",
+            Self::Task => "task",
+            Self::Outputs => "outputs",
+            Self::Host => "host",
+        }
+    }
 }
 
 /// Most bytes of [`Fallback::detail`].
 pub const MAX_FAULT_DETAIL: usize = 1024;
 
 impl Fallback {
-    /// `cache-fault` with its cause `fault` kept, escaped and bounded, as [`Fallback::detail`].
-    pub(crate) fn cache_fault(fault: &dyn std::fmt::Display) -> Self {
+    /// `cache-fault` of class `class` with its cause `fault` kept, escaped and bounded, as
+    /// [`Fallback::detail`].
+    pub(crate) fn cache_fault(class: FaultClass, fault: &dyn std::fmt::Display) -> Self {
         Self {
             detail: Some(escaped(&fault.to_string(), MAX_FAULT_DETAIL)),
+            fault: Some(class),
             ..Reason::CacheFault.into()
         }
     }
@@ -95,6 +161,9 @@ impl From<Reason> for Fallback {
             accounting: None,
             values: Vec::new(),
             detail: None,
+            fault: None,
+            differences: Vec::new(),
+            coverage: None,
         }
     }
 }
@@ -211,6 +280,9 @@ pub fn check(
         reason,
         accounting,
         detail: None,
+        fault: None,
+        differences: Vec::new(),
+        coverage: None,
         values: (problems.iter().enumerate())
             .map(|(k, p)| ValueCheck {
                 d3: p.is_none(),
@@ -233,6 +305,11 @@ pub fn check(
         Coverage::Witnessed
     } else {
         Coverage::Extrapolated
+    };
+    // Every refusal from here on keeps the label it was settled with.
+    let refuse = |reason, accounting, d4: Option<&[bool]>| Fallback {
+        coverage: Some(coverage),
+        ..refuse(reason, accounting, d4)
     };
     if contracts.other_conditions && coverage == Coverage::Extrapolated {
         return Err(refuse(Reason::UncheckedCondition, None, None));

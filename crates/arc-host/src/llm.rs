@@ -90,8 +90,9 @@ pub trait CallMeter: Send + Sync + fmt::Debug {
 /// One reserved call of a [`CallMeter`]. Dropped without [`MeterTicket::settle`] (a timed-out,
 /// aborted or never-run call), the meter keeps its reservation's estimate.
 pub trait MeterTicket: Send {
-    /// The call finished: the reply, or `None` when the client returned an error.
-    fn settle(self: Box<Self>, reply: Option<&MessagesResponse>);
+    /// The call finished with the client's `outcome`: the reply, or the client's error (which
+    /// can carry what the M2 guard settled, e.g. a reply settled above its estimate; M5/08f2).
+    fn settle(self: Box<Self>, outcome: &Result<MessagesResponse, LlmError>);
 }
 
 /// Which role answers a primitive, and its output token cap.
@@ -289,7 +290,7 @@ impl LlmPrimitives {
             let outcome = tokio::time::timeout(timeout, client.complete(role, request)).await;
             // A timeout drops the ticket unsettled: the meter keeps the estimate.
             if let (Some(ticket), Ok(result)) = (ticket, &outcome) {
-                ticket.settle(result.as_ref().ok());
+                ticket.settle(result);
             }
             // The caller may have given up already; nothing to do then.
             let _ = tx.send(outcome);

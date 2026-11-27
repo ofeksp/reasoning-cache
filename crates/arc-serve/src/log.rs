@@ -328,10 +328,21 @@ impl ServeLog {
 
     /// The same log with an extra secret scan applied to every string and key, after the
     /// built-in ones (M5/08f2 passes a live client's own key scan,
-    /// `LlmClient::may_contain_secret`).
+    /// `LlmClient::may_contain_secret`). A scan given earlier still applies: a string either
+    /// one flags is a secret.
     #[must_use]
     pub fn with_secret_scan(mut self, scan: impl Fn(&str) -> bool + Send + Sync + 'static) -> Self {
-        self.scan = Some(Arc::new(scan));
+        self.scan = Some(match self.scan.take() {
+            Some(earlier) => Arc::new(move |s: &str| earlier(s) || scan(s)),
+            None => Arc::new(scan),
+        });
+        self
+    }
+
+    /// The same log at `dir` (M5/08f2: the session binds a relative directory to its
+    /// absolute path at open).
+    pub(crate) fn at(mut self, dir: PathBuf) -> Self {
+        self.dir = dir;
         self
     }
 
