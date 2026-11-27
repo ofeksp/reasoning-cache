@@ -651,15 +651,24 @@ fn check_inputs(texts: RootTexts<'_>, env: &BuildEnv) -> Result<(), BuildError> 
     cfg.validate().map_err(BuildError::Config)?;
     // As sent (escaped, D52 g), as every phase measures them.
     let mut problems = texts.problems(cfg);
-    // D67 b (security r2 L3): a text the manifest's secret scan would refuse at the save is
-    // refused here, before any paid call; named, never echoed.
-    let secret = |t: &str| may_hold_secret(env, t);
-    for (what, text) in [
-        ("query", texts.query),
-        ("transcript", texts.transcript),
-        ("golden label", texts.golden),
+    // D67 b (security r2 L3; amended by M5/08g): a text that may hold a secret is refused here,
+    // before any paid call; named, never echoed. Each text is scanned as prose (the markers and
+    // a live client's own key, literal, JSON-unescaped or wherever the response-body scan finds
+    // them), so LaTeX's backslashes alone do not refuse it; the save's whole-manifest scan
+    // stays the backstop. A text over its cap (as `problems` measures it) is not scanned.
+    let secret = |t: &str| {
+        arc_llm::has_secret_marker(t)
+            || env.models.may_contain_secret_in_prose(t)
+            || env.judge.may_contain_secret_in_prose(t)
+            || (env.primitives.as_ref()).is_some_and(|(c, _)| c.may_contain_secret_in_prose(t))
+    };
+    let golden_cap = cfg.max_text_bytes.min(cfg.max_query_bytes);
+    for (what, text, cap) in [
+        ("query", texts.query, cfg.max_query_bytes),
+        ("transcript", texts.transcript, cfg.max_transcript_bytes),
+        ("golden label", texts.golden, golden_cap),
     ] {
-        if secret(text) {
+        if crate::prompts::over_cap(text, cap).is_none() && secret(text) {
             problems.push(format!("the {what} may hold a secret (an API key)"));
         }
     }

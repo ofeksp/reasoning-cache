@@ -49,6 +49,19 @@ fn may_contain_within(text: &str, secret: &str, limit: usize) -> bool {
         || scan.texts().chain([text]).any(|s| s.contains(secret))
 }
 
+/// Whether caller prose `text` (a build's query, transcript or golden label) may hold what
+/// `found` finds (D67 b, amended by M5/08g): `found` on the text as it stands, on its leniently
+/// unescaped form ([`unescape`], so a key written with a JSON escape in prose is decoded), and on
+/// every string the response-body scan decodes, concatenates or rebuilds (a JSON-shaped or
+/// cut-off body included, as [`may_contain`]); and `true` when that scan stops at its work or
+/// depth bound. Unlike [`may_contain`], a text is not refused merely because it is not JSON and
+/// holds a backslash: prose such as LaTeX (`\frac{1}{2}`) is read, not refused.
+pub(crate) fn prose_may_contain(text: &str, found: &dyn Fn(&str) -> bool) -> bool {
+    let mut scan = Scan::new(scan_limit(text.len()));
+    let failed = scan.body(text).is_err();
+    (failed && scan.incomplete) || found(text) || found(&unescape(text)) || scan.texts().any(found)
+}
+
 /// The scan work bound for a fixture of `len` bytes (D50 b).
 pub(crate) fn scan_limit(len: usize) -> usize {
     len.saturating_mul(SCAN_WORK_PER_BYTE)
