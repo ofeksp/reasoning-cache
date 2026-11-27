@@ -555,11 +555,44 @@ class Seed:
         return v
 
 
+CURRENCY = "$€£¥"
+
+
+def bare(answer):
+    """M5/13 A5: `answer` without at most one trailing `%` and at most one leading currency
+    symbol (also after a leading `-`), then trimmed: `54%` is `54`, `-$5` is `-5`. Unit words are
+    kept (`54 kg` stays as it is). Report-only: the showcase's golden check
+    (`showcase_report.same_answer`) does not use it."""
+    if answer.endswith("%"):
+        answer = answer[:-1]
+    sign = "-" if answer.startswith("-") else ""
+    rest = answer[len(sign):]
+    if rest[:1] and rest[0] in CURRENCY:
+        answer = sign + rest[1:]
+    return answer.strip()
+
+
+def finite(text):
+    """`text` is a finite number in any spelling `Decimal` reads (`1e-8`, `12.50`); not `nan`."""
+    try:
+        return Decimal(text).is_finite()
+    except InvalidOperation:
+        return False
+
+
 def verdict(answer, s_answer):
     """B5c on a hit: correct, rounding, wrong, unparsed or unknown (S's answer missing). Rounding
-    is ROUND_HALF_UP to S's number of decimal places."""
+    is ROUND_HALF_UP to S's number of decimal places. Each side is stripped by `bare` on its own
+    (M5/13 A5), so `$5` against `€5` and `5%` against `$5` are correct. Equal bare forms that are
+    finite numbers in any spelling (`1e-8` against `1e-8%`) are correct; otherwise both sides
+    are compared through `bare` only when both bare forms are plain decimals, else as given (the
+    bare symbols `$` against `€`, or `$a` against `€a`, are unparsed)."""
     if s_answer is None:
         return "unknown"
+    if answer is not None and bare(answer) == bare(s_answer) and finite(bare(answer)):
+        return "correct"
+    if answer is not None and NUM_RE.match(bare(answer)) and NUM_RE.match(bare(s_answer)):
+        answer, s_answer = bare(answer), bare(s_answer)
     if answer is not None and same_answer(answer, s_answer):
         return "correct"
     if answer is None or not (NUM_RE.match(answer) and NUM_RE.match(s_answer)):

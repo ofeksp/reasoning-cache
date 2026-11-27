@@ -20,8 +20,9 @@ use crate::account::{account, text_leaf_refused};
 use crate::error::escaped;
 use crate::render::{render, same_text};
 
-/// Most bytes of the answer value's JSON (E3).
-pub const MAX_ANSWER_BYTES: usize = 1024;
+/// Most bytes of the answer value's JSON (E3); the build checks the root's seed answer with the
+/// same rule ([`contract::check_answer`], D72 a).
+pub use arc_build::validate::contract::MAX_ANSWER_BYTES;
 
 /// Whether the value tuple was tested at build (D6). Reported and logged; never a miss by
 /// itself, except on an entry with `other_conditions` (D3).
@@ -403,16 +404,15 @@ impl Checked {
     /// The answer check on the root's outputs (E3's answer part): the entry's single answer
     /// output must be among `outputs` (`answer-missing`), its JSON at most
     /// [`MAX_ANSWER_BYTES`] and its value within the entry's answer contract, kind and bounds
-    /// (`answer-kind`). An `integer` answer is kept canonical (`8.0` → `8`).
+    /// (`answer-kind`: [`contract::check_answer`], the rule the build also applies to the
+    /// root's seed answer, D72 a). An `integer` answer is kept canonical (`8.0` → `8`).
     pub fn answer(self, outputs: &Outputs) -> Result<Answered, Fallback> {
         let found = (self.entry.answer_output.as_deref()).and_then(|name| outputs.get(name));
         let Some(answer) = found else {
             return Err(Reason::AnswerMissing.into());
         };
         let answer_contract = &self.entry.contracts.answer;
-        if answer.to_string().len() > MAX_ANSWER_BYTES
-            || contract::check_value(answer_contract, answer, "the answer").is_some()
-        {
+        if contract::check_answer(answer_contract, answer).is_some() {
             return Err(Reason::AnswerKind.into());
         }
         let mut answer = answer.clone();

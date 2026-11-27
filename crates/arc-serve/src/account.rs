@@ -31,6 +31,14 @@ const OTHER_NUMBER_WORDS: &str = "zero thirty forty fifty sixty seventy eighty n
     hundreds thousand thousands million millions billion billions trillion dozens thrice \
     triple quarter quarters halves couple couples pair pairs score scores several";
 
+/// Spellings of one word of [`OTHER_NUMBER_WORDS`] that partner each other in D4's accounting
+/// (§2.2.2 IS3; M5/13 A4, D72 a): the second is kept as the first. Only `scores`/`score`
+/// ("average score" against "mean of his scores" in the M5/12 sweep's test-average); every
+/// other word partners only itself
+/// (`hundred` and `hundreds` name different quantities). The texts still differ, so such a
+/// question never reaches the fast accept and T's equivalence check (§2.2.2 IS4) decides.
+const PARTNERED_WORDS: [(&str, &str); 1] = [("score", "scores")];
+
 /// A number's value as a multiset key, compared as D37 compares (D4 amended): `Exact` for a
 /// JSON integer, a numeral that is exactly an integer a JSON integer can hold, and a whole
 /// float leaf in that range; else the `f64` bits; `Unread` for a token D4 cannot value (a
@@ -100,8 +108,14 @@ fn listed(token: &str) -> Option<Key> {
     if let Some((_, key)) = NUMBER_WORDS.iter().find(|(w, _)| is(w)) {
         return Some(key.clone());
     }
-    (OTHER_NUMBER_WORDS.split_whitespace().any(|w| is(&w)))
-        .then(|| Key::Unread(token.to_ascii_lowercase()))
+    if !OTHER_NUMBER_WORDS.split_whitespace().any(|w| is(&w)) {
+        return None;
+    }
+    let word = (PARTNERED_WORDS.iter().find(|(_, other)| is(other))).map_or_else(
+        || token.to_ascii_lowercase(),
+        |(kept, _)| (*kept).to_owned(),
+    );
+    Some(Key::Unread(word))
 }
 
 /// The number word `token` (already folded) names: a [`listed`] word, a listed word followed

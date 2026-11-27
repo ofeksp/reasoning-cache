@@ -163,6 +163,18 @@ asserts "$t/r4" '
 check("B5c verdicts compare the raw answers: equal for 120 characters, then different, is unparsed", v("theta","02")["verdict"] == "unparsed")
 '
 if [[ "$(python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import sweep_report as r; print(r.verdict("1", "0." + "0" * 39 + "1"))' "$root/scripts/lib")" == wrong ]]; then ok "B5c rounding at any precision: 1 against 0.(39 zeros)1 is wrong, no crash"; else fail "B5c rounding at any precision"; fi
+# M5/13 A5: one trailing % and one leading currency symbol (also after a leading -) are removed
+# from each side before the compare; unit words are not; showcase_report.same_answer is unchanged
+a5="$(python3 -I -B -c '
+import sys; sys.path.insert(0, sys.argv[1]); import sweep_report as r, showcase_report as s
+cases = [("54", "54%"), ("12.5", "$12.50"), ("0.54", "54%"), ("54", "54 kg"), ("-5", "-$5"), ("€3", "3"),
+         ("£3.0", "¥3"), ("54%", "54"), ("54", "54%%"), ("5", "$$5"), ("garbage", "$587.50"), ("12.49", "$12.5"), ("$", "€"), ("$a", "€a"),
+         ("$5", "€5"), ("1e-8", "1e-8%"), ("$1E3", "1E3"), ("1e-8", "2e-8%"), ("nan", "nan%")]
+print(" ".join(r.verdict(a, b) for a, b in cases), s.same_answer("54", "54%"), s.same_answer("12.5", "$12.50"))
+' "$root/scripts/lib")"
+want="correct correct wrong unparsed correct correct correct correct unparsed unparsed unparsed rounding unparsed unparsed correct correct correct unparsed unparsed False False"
+if [[ "$a5" == "$want" ]]; then ok "A5 % and a leading currency symbol are removed before the compare; unit words and doubled signs are not"
+else fail "A5 verdicts: got '$a5', want '$want'"; fi
 if rep report --out "$t/r2" "$t/fx/a" "$t/fx/b" >"$t/r2.out" 2>&1; then ok "report merges sweeps a and b"; else
   fail "report on a and b:"; sed 's/^/     /' "$t/r2.out"; fi
 asserts "$t/r2" '

@@ -514,6 +514,9 @@ fn every_root_failure_reason_withholds_a_secret_text() {
         RootFailReason::RunFailed {
             feedback: texts().into_iter().map(feedback).collect(),
         },
+        RootFailReason::OutputsRefused {
+            feedback: texts().into_iter().map(feedback).collect(),
+        },
         RootFailReason::JudgeFailed {
             member: 0,
             critiques: texts(),

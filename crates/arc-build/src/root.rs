@@ -28,12 +28,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::Instrument as _;
 
-use crate::artifacts::{Analysis, Contracts, Parameter, PlannedFunction};
+use crate::artifacts::{Analysis, Contract, Contracts, Parameter, PlannedFunction};
 use crate::cost::{BuildBudget, CostCapError, MeterBusy, ServeMeter};
 use crate::error::{Phase, PhaseError};
 use crate::implement::{
     Feedback, HostEnv, HostFault, RunError, RunFailure, Stage, feedback, invoke_checked,
-    run_function,
+    root_run_feedback, run_function,
 };
 use crate::judge::{CandidateRun, Judge, Reference, Verdict};
 use crate::library::FunctionLibrary;
@@ -427,6 +427,13 @@ pub enum RootFailReason {
         /// What went wrong (guest text: untrusted).
         feedback: Vec<Feedback>,
     },
+    /// The root's run finished and passed D39 c's checks, but what it stored is refused
+    /// before J (D72 a): it stored outputs other than its one planned output (M5/13 A6; any
+    /// stage), or in Stage 1 its answer broke the answer contract (M5/13 A2).
+    OutputsRefused {
+        /// Why (guest-named outputs and values, quoted: untrusted).
+        feedback: Vec<Feedback>,
+    },
     /// J failed the run.
     JudgeFailed {
         /// The failing member.
@@ -578,7 +585,7 @@ impl Builder {
             }))
         };
         self.note(|r| r.root_stage(RootStage::Correctness));
-        let stage1 = root.check(RootStage::Correctness, phase3);
+        let stage1 = root.check(RootStage::Correctness, phase3, Some(&contracts.answer));
         if let Some(reason) = stage1.instrument(tracing::info_span!("stage1")).await? {
             return failed(RootStage::Correctness, reason, None);
         }
@@ -605,7 +612,7 @@ impl Builder {
                 let tuple: Vec<Value> = (descriptions.iter())
                     .map(|d| extracted.get(*d).cloned().unwrap_or(Value::Null))
                     .collect();
-                let failed = root.check(stage, extracted.clone()).await?;
+                let failed = root.check(stage, extracted.clone(), None).await?;
                 Ok::<_, RootError>(match failed {
                     Some(reason) => Err((reason, Some(extracted))),
                     None => Ok(tuple),
@@ -776,11 +783,15 @@ impl Root<'_> {
     /// Runs the root on `payload` with Phase 5's dispatch and checks (D44 c), then has J
     /// judge it: the failure reason, or `None` when both pass. A run whose evidence is byte
     /// for byte one J already passed in this validation passes with no J call and no
-    /// reservation (D56); only passes are kept.
+    /// reservation (D56); only passes are kept. Before J (and that reuse), the run must have
+    /// stored only its planned output (M5/13 A6, every stage) and, with `answer` (Stage 1 only:
+    /// the seed values), an answer that passes serve's answer rule against that contract
+    /// (M5/13 A2): a failure is [`RootFailReason::OutputsRefused`] (D72 a).
     async fn check(
         &mut self,
         stage: RootStage,
         payload: Outputs,
+        answer: Option<&Contract>,
     ) -> Result<Option<RootFailReason>, RootError> {
         let registry = self.library.registry();
         let run = run_function(
@@ -806,6 +817,10 @@ impl Root<'_> {
             Ok(run) => run,
             Err(feedback) => return Ok(Some(RootFailReason::RunFailed { feedback })),
         };
+        let feedback = root_run_feedback(self.function, answer, &run);
+        if !feedback.is_empty() {
+            return Ok(Some(RootFailReason::OutputsRefused { feedback }));
+        }
         let evidence = evidence(&run);
         if evidence.as_ref().is_some_and(|e| self.passed.contains(e)) {
             return Ok(None);

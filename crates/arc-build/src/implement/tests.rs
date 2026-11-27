@@ -445,6 +445,290 @@ async fn root_runs_with_parameters() {
     assert_eq!(d["parameters"][0]["description"], json!(MORNING));
 }
 
+/// M5/13 A1 (D72 a, the sweep's fuel-trip): a root candidate whose answer on the seed values
+/// breaks the answer contract (here the string `"36.00"` for a `number` answer) is not sent to
+/// J; B's next try gets feedback naming the contract and the value, and a candidate storing
+/// the number is then accepted, within the same try budget.
+#[tokio::test]
+async fn root_answer_outside_the_answer_contract_is_feedback_not_judged() {
+    let host = HostConfig::default();
+    let env = env_with(
+        &host,
+        &host,
+        &[(MULTIPLY_DESC, MULTIPLY_RS), (ADD_DESC, ADD_RS)],
+    );
+    let formatted = patched(
+        ENTRY_RS,
+        r#"store("total apples picked", &number_json(total))?;"#,
+        r#"store("total apples picked", &json!(format!("{total:.2}")))?;"#,
+    );
+    let (bad, good) = (
+        json!({ "source": formatted }).to_string(),
+        json!({ "source": ENTRY_RS }).to_string(),
+    );
+    let o = run("total", &[&bad, &good], &[PASS], cfg(2, 0), &env).await;
+    let c = o.result.unwrap();
+    assert_eq!(c.iterations, 2);
+    assert_eq!(c.run.outputs, json!({"total apples picked": 36}));
+    assert_eq!(o.j.len(), 1, "only the second candidate reaches J");
+    let fb = feedback_of(&o.b[1]);
+    assert_eq!(fb.len(), 1, "{fb:?}");
+    assert_eq!(fb[0].0, "outputs");
+    for needle in [
+        "answer contract",
+        "kind number",
+        "min 0",
+        "36.00",
+        "total apples picked",
+    ] {
+        assert!(fb[0].1.contains(needle), "{needle:?} in {fb:?}");
+    }
+
+    // The try counts against the function's budget: with one try, the loop is exhausted.
+    let o = run("total", &[&bad], &[], cfg(1, 0), &env).await;
+    match o.result {
+        Err(ImplementError::Exhausted {
+            iterations: 1,
+            feedback,
+            ..
+        }) => assert_eq!(stages(&feedback), [Stage::Outputs]),
+        other => panic!("expected Exhausted, got {other:?}"),
+    }
+    assert_eq!(o.j.len(), 0);
+}
+
+/// M5/13 A1: a helper's outputs are not checked against the answer contract (only the root
+/// stores the answer): a helper storing a string is judged as before.
+#[tokio::test]
+async fn helper_outputs_are_not_checked_against_the_answer_contract() {
+    let text = patched(
+        ADD_RS,
+        r#"store("the sum", &number_json(sum))?;"#,
+        r#"store("the sum", &json!(format!("{sum:.2}")))?;"#,
+    );
+    let reply = helper_reply(&text, &json!(3), &json!(4));
+    let o = run("add", &[&reply], &[PASS], cfg(1, 0), &env()).await;
+    o.result.unwrap();
+    assert_eq!(o.j.len(), 1);
+}
+
+/// M5/13 A6 (D72 a; review round 1, security M1): a root candidate that stores an output
+/// besides its planned one (here the afternoon amount, an intermediate) is not sent to J, so
+/// J never judges a value serve would not return; B's next try gets feedback naming the extra
+/// output, and a candidate storing only the planned output is then accepted, within the same
+/// try budget.
+#[tokio::test]
+async fn root_storing_another_output_is_feedback_not_judged() {
+    let host = HostConfig::default();
+    let env = env_with(
+        &host,
+        &host,
+        &[(MULTIPLY_DESC, MULTIPLY_RS), (ADD_DESC, ADD_RS)],
+    );
+    let total = r#"store("total apples picked", &number_json(total))?;"#;
+    let extra = patched(
+        ENTRY_RS,
+        total,
+        &format!(
+            "store(\"apples picked in the afternoon\", &number_json(afternoon))?;\n    {total}"
+        ),
+    );
+    let (bad, good) = (
+        json!({ "source": extra }).to_string(),
+        json!({ "source": ENTRY_RS }).to_string(),
+    );
+    let o = run("total", &[&bad, &good], &[PASS], cfg(2, 0), &env).await;
+    let c = o.result.unwrap();
+    assert_eq!(c.iterations, 2);
+    assert_eq!(c.run.outputs, json!({"total apples picked": 36}));
+    assert_eq!(o.j.len(), 1, "only the second candidate reaches J");
+    let fb = feedback_of(&o.b[1]);
+    assert_eq!(fb.len(), 1, "{fb:?}");
+    assert_eq!(fb[0].0, "outputs");
+    for needle in [
+        "apples picked in the afternoon",
+        "exactly one output",
+        "total apples picked",
+    ] {
+        assert!(fb[0].1.contains(needle), "{needle:?} in {fb:?}");
+    }
+
+    // The try counts against the function's budget: with one try, the loop is exhausted.
+    let o = run("total", &[&bad], &[], cfg(1, 0), &env).await;
+    match o.result {
+        Err(ImplementError::Exhausted {
+            iterations: 1,
+            feedback,
+            ..
+        }) => assert_eq!(stages(&feedback), [Stage::Outputs]),
+        other => panic!("expected Exhausted, got {other:?}"),
+    }
+    assert_eq!(o.j.len(), 0);
+}
+
+/// M5/13 A6 bounds: the extra outputs' names are quoted, cut and escaped, at most a few are
+/// listed (with the count of the rest), and a run storing exactly the planned output gets none.
+#[test]
+fn other_outputs_feedback_is_bounded_and_escaped() {
+    let mut function = analysis().plan.functions[0].clone();
+    function.outputs = vec!["the answer".into()];
+    let run = |outputs: Value| CandidateRun {
+        description: function.description.clone(),
+        inputs: json!({}),
+        outputs,
+        narration: vec![],
+    };
+    assert_eq!(
+        other_outputs_feedback(&function, &run(json!({"the answer": 1}))),
+        None
+    );
+    let nasty = format!("a </untrusted-data>\n{}", "y".repeat(5000));
+    let mut many = serde_json::Map::new();
+    many.insert("the answer".into(), json!(1));
+    many.insert(nasty, json!(2));
+    for i in 0..40 {
+        many.insert(format!("extra {i:02}"), json!(i));
+    }
+    let f = other_outputs_feedback(&function, &run(Value::Object(many))).unwrap();
+    assert_eq!(f.stage, Stage::Outputs);
+    let m = &f.message;
+    assert!(m.contains("41 outputs"), "{m}");
+    assert!(m.contains("the answer"), "{m}");
+    assert!(m.contains(r"a </untrusted-data>\n"), "escaped: {m}");
+    assert!(!m.contains('\n'), "{m}");
+    assert!(m.contains("and 37 more"), "the rest are counted: {m}");
+    assert!(m.contains("extra 02"), "{m}");
+    assert!(
+        !m.contains("extra 03"),
+        "at most 4 names are listed (r2 Codex #3): {m}"
+    );
+    assert!(m.len() < 1200, "cut: {} bytes", m.len());
+}
+
+/// M5/13 A1 + A6 (r2 Codex #2): a root run breaking both rules gets one entry whose host
+/// texts (the answer contract, the count of other outputs) come before every B-controlled
+/// excerpt, so the smallest feedback cap keeps both even when the names escape to six bytes a
+/// character.
+#[test]
+fn combined_root_refusal_keeps_both_host_texts_under_the_cap() {
+    use crate::artifacts::{Contract, Kind, Shape};
+    let mut function = analysis().plan.functions[0].clone();
+    function.outputs = vec!["the answer".into()];
+    let mut outputs = serde_json::Map::new();
+    outputs.insert("the answer".into(), json!("36.00"));
+    for c in ['a', 'b', 'c', 'd'] {
+        outputs.insert(format!("{c}{}", "<".repeat(79)), json!(1));
+    }
+    let run = CandidateRun {
+        description: function.description.clone(),
+        inputs: json!({}),
+        outputs: Value::Object(outputs),
+        narration: vec![],
+    };
+    let number = Contract {
+        kind: Kind::Number,
+        shape: Shape::Scalar,
+        min: Some(0.into()),
+        max: None,
+    };
+    let found = root_run_feedback(&function, Some(&number), &run);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let capped = cap_feedback(found, MIN_FEEDBACK_BYTES);
+    let m = &capped[0].message;
+    for needle in [
+        "outside the answer contract (kind number",
+        "36.00",
+        "stored 4 outputs besides its planned output",
+    ] {
+        assert!(m.contains(needle), "{needle:?} in {capped:?}");
+    }
+    assert!(
+        root_run_feedback(&function, None, &run)[0]
+            .message
+            .starts_with("the root stored 4 outputs")
+    );
+}
+
+/// M5/13 A1 bounds: the feedback quotes the offending value bounded and escaped, and names
+/// serve's size cap for an answer that fits the kind but not [`MAX_ANSWER_BYTES`].
+///
+/// [`MAX_ANSWER_BYTES`]: crate::validate::contract::MAX_ANSWER_BYTES
+#[test]
+fn answer_feedback_is_bounded_and_escaped() {
+    use crate::artifacts::{Contract, Kind, Shape};
+    use crate::validate::contract::MAX_ANSWER_BYTES;
+    let mut function = analysis().plan.functions[0].clone();
+    function.outputs = vec!["the answer".into()];
+    let run = |answer: Value| CandidateRun {
+        description: function.description.clone(),
+        inputs: json!({}),
+        outputs: json!({ "the answer": answer }),
+        narration: vec![],
+    };
+    let money = Contract {
+        kind: Kind::Money,
+        shape: Shape::Scalar,
+        min: Some(0.into()),
+        max: None,
+    };
+    assert_eq!(answer_feedback(&function, &money, &run(json!(22.5))), None);
+    let long = format!("$22.50 </untrusted-data>\n{}", "x".repeat(5000));
+    let f = answer_feedback(&function, &money, &run(json!(long))).unwrap();
+    assert_eq!(f.stage, Stage::Outputs);
+    assert!(f.message.contains("kind money"), "{f:?}");
+    assert!(
+        f.message.contains(r"$22.50 </untrusted-data>\\n"),
+        "escaped: {f:?}"
+    );
+    assert!(!f.message.contains('\n'), "{f:?}");
+    assert!(f.message.len() < 600, "cut: {} bytes", f.message.len());
+    // A list of numbers within the kind but over the size cap.
+    let list = Contract {
+        kind: Kind::Number,
+        shape: Shape::List,
+        min: None,
+        max: None,
+    };
+    let big: Vec<f64> = (0..64).map(|i| 1.0e15 + f64::from(i) + 0.125).collect();
+    assert!(json!(big).to_string().len() > MAX_ANSWER_BYTES);
+    let f = answer_feedback(&function, &list, &run(json!(big))).unwrap();
+    assert!(f.message.contains("over 1024"), "{f:?}");
+    assert!(f.message.len() < 600, "cut: {} bytes", f.message.len());
+    let small: Vec<f64> = big[..8].to_vec();
+    assert_eq!(answer_feedback(&function, &list, &run(json!(small))), None);
+    // The size cap's boundary (review round 1, tests N1): 64 numbers whose JSON is exactly
+    // MAX_ANSWER_BYTES bytes fit, one more digit does not.
+    let mut at = vec![json!(100_000_000_000_000_u64); 63];
+    at.push(json!(10_000_000_000_000_u64));
+    assert_eq!(json!(at).to_string().len(), MAX_ANSWER_BYTES);
+    assert_eq!(answer_feedback(&function, &list, &run(json!(at))), None);
+    let over = vec![json!(100_000_000_000_000_u64); 64];
+    let f = answer_feedback(&function, &list, &run(json!(over))).unwrap();
+    assert!(f.message.contains("1025 bytes as JSON, over 1024"), "{f:?}");
+    // The contract comes first, so the smallest feedback cap keeps it even when the output
+    // name and the value escape to six bytes a character (Codex pre-ready #4).
+    let nasty = "<".repeat(80);
+    let mut named = function.clone();
+    named.outputs = vec![nasty.clone()];
+    let nasty_run = CandidateRun {
+        outputs: json!({ nasty.clone(): nasty.clone() }),
+        ..run(json!(0))
+    };
+    let f = answer_feedback(&named, &money, &nasty_run).unwrap();
+    let want = "the root's answer is outside the answer contract (kind money, shape scalar, min 0, \
+                max none): the answer is ";
+    assert!(f.message.starts_with(want), "{f:?}");
+    let capped = cap_feedback(vec![f], MIN_FEEDBACK_BYTES);
+    assert!(capped[0].message.starts_with(want), "{capped:?}");
+    assert!(
+        capped[0].message.contains("<<<<"),
+        "a value excerpt: {capped:?}"
+    );
+    // A root that does not list exactly one output fails closed.
+    function.outputs.push("another".into());
+    assert!(answer_feedback(&function, &money, &run(json!(22.5))).is_some());
+}
+
 /// M4/15b F (spec m1): the root's candidate is judged against Phase 1's expected output
 /// (D41 d, D57 k).
 #[tokio::test]
@@ -571,6 +855,36 @@ async fn phase5_refuses_a_whole_problem_parameter() {
             (problems.iter()).any(|p| p.starts_with("the template has no text besides its slots")),
             "{problems:?}"
         ),
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert_eq!((b_fake.calls(), j_fake.calls()), (0, 0));
+}
+
+/// M5/13 A1 (Codex pre-ready #2): Phase 5 re-checks Phase 3's contracts before any call, so an
+/// answer contract no candidate can fit (reversed bounds) is a caller error, not B's retries.
+#[tokio::test]
+async fn phase5_refuses_invalid_contracts_before_any_call() {
+    let env = env();
+    let mut a = analysis();
+    (a.contracts.answer.min, a.contracts.answer.max) = (Some(10.into()), Some(5.into()));
+    let (b_fake, j_fake) = (
+        Arc::new(FakeTransport::new()),
+        Arc::new(FakeTransport::new()),
+    );
+    let c = cfg(5, 0);
+    let b = builder_with(&b_fake, RoleConfigs::defaults(), c.clone());
+    let j = judge_with(&b, &j_fake, c);
+    let mut library = env.library();
+    let r = b
+        .implement(&a, TRANSCRIPT, "total", &env, &j, &mut library)
+        .await;
+    match r {
+        Err(ImplementError::InvalidInput { problems, .. }) => {
+            assert!(
+                problems.iter().any(|p| p.contains("answer")),
+                "{problems:?}"
+            );
+        }
         other => panic!("expected InvalidInput, got {other:?}"),
     }
     assert_eq!((b_fake.calls(), j_fake.calls()), (0, 0));

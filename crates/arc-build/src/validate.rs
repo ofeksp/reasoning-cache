@@ -478,7 +478,8 @@ fn template_slots(template: &str, n: usize, glued: bool, problems: &mut Capped) 
 /// `max_function_io` of each per function (D39); every
 /// callee known and listed once; no call cycle (a self-call is one); the root is a function,
 /// called by none, and reaches every function; `order` lists every id exactly once, each
-/// callee before its callers, and ends with the root; no description contains a parameter's
+/// callee before its callers, and ends with the root; the root lists exactly one output, the
+/// final answer (M5/13 A3, D72 a); no description contains a parameter's
 /// concrete value (§2.2.1 Phase 4: the plan must not depend on the specific values).
 ///
 /// Values are checked when scalar. A number matches any numeral in the description with the
@@ -562,6 +563,7 @@ pub fn plan(plan: &Plan, params: &Parameters, cfg: &BuilderConfig) -> Vec<String
     match index.get(plan.root.as_str()) {
         None => problems.push(format!("the root {root} is not a function of the plan")),
         Some(&r) => {
+            problems.extend(root_outputs_problem(&root, fns[r].outputs.len()));
             for (i, callees) in edges.iter().enumerate() {
                 if callees.contains(&r) {
                     let caller = quote(&fns[i].id);
@@ -585,6 +587,18 @@ pub fn plan(plan: &Plan, params: &Parameters, cfg: &BuilderConfig) -> Vec<String
     }
     check_order(plan, &index, &mut problems);
     problems
+}
+
+/// The root (`root`, quoted) must list exactly one output, the final answer (§2.2.1 Phase 4;
+/// M5/13 A3, D72 a): an entry with `n != 1` outputs has no answer output and could never serve
+/// (D67 b).
+fn root_outputs_problem(root: &str, n: usize) -> Option<String> {
+    (n != 1).then(|| {
+        format!(
+            "the root {root} lists {n} outputs: the root stores exactly one output, the final \
+             answer"
+        )
+    })
 }
 
 /// One problem per back edge found by a depth-first search (iterative: no recursion on
