@@ -452,10 +452,10 @@ async fn unmetered_executor_cannot_spend_cache_share() {
 async fn primitive_client_failure_ends_serve() {
     // r3, item 7: a guard refusal or a missing T fixture of a primitive call is an error that
     // ends the serve, whatever the guest made of it; S is never asked.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::tests::private_tempdir();
     let fake = Arc::new(FakeTransport::new());
     let refusing = paid_client(&fake, &dir, 1_000);
-    let replay_dir = tempfile::tempdir().unwrap();
+    let replay_dir = crate::tests::private_tempdir();
     let replay = Arc::new(LlmClient::replay(
         RoleConfigs::defaults(),
         replay_dir.path(),
@@ -486,14 +486,7 @@ async fn primitive_client_failure_ends_serve() {
 /// a primitive the guard refused before transport is reported at nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_primitive_is_reported_at_what_the_guard_settled() {
-    // The ledger refuses a group-writable directory (umask 002): private directories.
-    let private = || {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mut builder = tempfile::Builder::new();
-        builder.permissions(std::fs::Permissions::from_mode(0o700));
-        builder.tempdir().unwrap()
-    };
-    let dir = private();
+    let dir = crate::tests::private_tempdir();
     let fake = Arc::new(FakeTransport::new());
     let ledger_path = dir.path().join("ledger.jsonl");
     let guard = arc_llm::BudgetGuard::for_tests(arc_llm::BudgetConfig {
@@ -537,7 +530,7 @@ async fn a_primitive_is_reported_at_what_the_guard_settled() {
     );
 
     // Refused by the guard before transport (a run cap below the estimate): nothing.
-    let dir = private();
+    let dir = crate::tests::private_tempdir();
     let refusing = paid_client(&fake, &dir, 1_000);
     let meter = Arc::new(ServeMeter::default());
     let exec = meter

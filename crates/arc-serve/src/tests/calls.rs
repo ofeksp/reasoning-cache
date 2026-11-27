@@ -251,7 +251,7 @@ async fn t_and_the_equivalence_call_share_the_cache_path_budget() {
 
 #[tokio::test]
 async fn a_guard_refusal_of_s_is_a_budget_error() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::tests::private_tempdir();
     let fake = Arc::new(FakeTransport::new());
     // The guard's run cap is below S's worst case: the guard refuses S, nothing is sent.
     let client = paid_client(&fake, &dir, 1_000);
@@ -269,7 +269,7 @@ async fn a_guard_refusal_of_s_is_a_budget_error() {
 
 #[tokio::test]
 async fn a_guard_refusal_of_t_is_a_budget_error_not_a_fallback() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::tests::private_tempdir();
     let fake = Arc::new(FakeTransport::new());
     let client = paid_client(&fake, &dir, 1_000);
     let budget = budget_for(&client, roomy(), QUESTION);
@@ -378,7 +378,7 @@ async fn a_t_transport_error_is_an_error_not_a_fallback() {
 
 #[tokio::test]
 async fn a_t_replay_miss_is_an_error_not_a_fallback() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::tests::private_tempdir();
     let client = Arc::new(LlmClient::replay(RoleConfigs::defaults(), dir.path()));
     let budget = budget_for(&client, roomy(), QUESTION);
     match extract(&budget, &apples(), QUESTION).await {

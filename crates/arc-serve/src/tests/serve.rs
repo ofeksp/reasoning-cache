@@ -676,8 +676,8 @@ async fn recorded_t_failures_go_to_s() {
 
 #[tokio::test]
 async fn missing_t_fixture_with_present_s_fixture_exits_one() {
-    let fixtures = tempfile::tempdir().unwrap();
-    let ledger = tempfile::tempdir().unwrap();
+    let fixtures = crate::tests::private_tempdir();
+    let ledger = crate::tests::private_tempdir();
     // Record S's exchange for the question (and nothing else).
     let fake = Arc::new(FakeTransport::new());
     fake.push_raw(s_reply("The answer is 11.", "end_turn"));
@@ -781,7 +781,7 @@ async fn serve_with_run_headroom(
     slack: i64,
 ) -> (Result<Served, ServeError>, (usize, usize), Value) {
     let fake = Arc::new(FakeTransport::new());
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::tests::private_tempdir();
     let probe = free_client(&fake);
     let spent = price(S_MODEL, 10, 16_000);
     let t = price(T_MODEL, 100, 50);
@@ -934,7 +934,7 @@ async fn t_model_mismatch_is_refused_at_open_and_s_may_differ() {
 
 /// Opens a missing store under `env` with `vars` as the environment.
 async fn open_missing(env: ServeEnv, vars: &[(&str, &str)]) -> Result<ServeSession, OpenError> {
-    let keys = tempfile::tempdir().unwrap();
+    let keys = crate::tests::private_tempdir();
     let key = StoreKey::at(&keys.path().join("store.key")).unwrap();
     let store = CacheStore::new(keys.path().join("no-such-store"), key);
     let vars: BTreeMap<String, String> = (vars.iter())
@@ -946,7 +946,7 @@ async fn open_missing(env: ServeEnv, vars: &[(&str, &str)]) -> Result<ServeSessi
 #[tokio::test]
 async fn live_session_refuses_recording_and_a_run_cap_below_the_serve_cap() {
     let fake = Arc::new(FakeTransport::new());
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::tests::private_tempdir();
     let paid = paid_client(&fake, &dir, 5_000_000);
     let cap = MaxServeCost::from_usd(0.5).unwrap();
     let r = open_missing(
@@ -1084,7 +1084,7 @@ async fn source_cost_is_never_zero_for_an_unpriced_model_or_zero_usage() {
     );
     assert_eq!(roles(&fake), (0, 2));
     // On a paid client the guard flags the unknown model: an error, nothing served.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::tests::private_tempdir();
     let paid = paid_client(&fake, &dir, 5_000_000);
     let s = session(apples(), &paid);
     fake.push_raw(priced_reply(
