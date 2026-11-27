@@ -396,6 +396,30 @@ because IS1 should select the entry for them; the later gates are what refuse su
   generator's own fixed set appears); an all-`&` stream stays within B4's escaped bound; a
   symlinked stream and an unlisted step directory are refused; editing `demo/showcase/` after
   a run does not change its report.
+- [ ] **B3q** **Switches for the open questions** (lead, 2026-11-27; Q1–Q3 are still with the
+  user, so 10b1 hard-codes no answer). `caps.env` holds, after the four caps, three switches
+  that `scripts/showcase` reads and validates like the caps (an unknown value is exit 2,
+  nothing run), and B3t covers each value:
+  - `SOLVE_STEP=solve|transcript` (Q3). `solve`: `arc solve` is the first step, in both modes
+    (replay from `DIR/solve`), and `--transcript FILE` stays a replay-only override (B3).
+    `transcript`: no `arc solve` step in either mode; `--transcript FILE` is required, also in
+    live mode, and the printed hard bound drops `SOLVE_CAP_USD`. Default `solve` (the spec's
+    current text).
+  - `JUDGE_COMMITTEE=1|2` (Q2). The build gets `--judge-committee N` when N is 2 and no such
+    flag when it is 1 (today's CLI default, so the argv is the current one). Default `2`.
+  - `SERVE_RECORD=fixtures|off|skip` (Q1 a/b/c), live mode only (replay never records).
+    `fixtures` (a): each serve gets B7's `--record-fixtures` with `ARC_RECORD=1`,
+    `ARC_FIXTURES_DIR` and `--record-embeddings` in its own namespace, and the live preflight
+    refuses (exit 1, nothing sent) unless `arc serve --help` lists `--record-fixtures`. `off`
+    (b): serves run live with no recording variable or flag. `skip` (c): no live serve runs
+    (calibration still does; the summary says the serves were skipped), and the printed hard
+    bound drops `SERVE_COUNT × SERVE_CAP_USD`. Default `off` (E1 as it stands).
+  Live mode prints the hard bound for the switches in force before the first paid step.
+  10b1 wires B3' flags (`--trace info` on serves, `--print-tests` and the committee on the
+  build, `arc solve`, `arc calibrate` live) into the argv now, tested against the stub; 10b2
+  re-checks them against the real CLI (its "Re-check when 08g merges" list) and adds only the
+  path comparison. The `answer` line parsed by the summary is 08g's at `fa1eb4a`
+  (`answer <output> = <json>` on a hit, `answer <X>` / `answer none` on a fallback).
 
 ### 10b2 acceptance criteria (after 08g #227 merges)
 Built on 08g's `arc serve` (08 spec, "08g spec" block, G1 and G2): flags, the order, and the
