@@ -25,7 +25,9 @@ const PICKER: &str = "name of the person picking";
 fn analysis_with_picker() -> Analysis {
     let mut a = analysis();
     a.parameters.template =
-        "TEMPLATE-SENTINEL {{3}} picks {{1}} apples, then {{2}} times as many.".into();
+        "QUERY-SENTINEL {{3}} picks {{1}} apples in the morning and {{2}} times as many in the \
+         afternoon. How many apples does she pick?"
+            .into();
     a.parameters.parameters.push(Parameter {
         description: PICKER.into(),
         value: json!("Maya"),
@@ -178,9 +180,31 @@ async fn a_secret_in_analysis_text_fails_the_attempt_before_phase_5() {
         ),
     ];
     for (needle, edit) in cases {
-        let rig = Rig::new(cfg(1));
+        let c = cfg(1);
+        let tries = usize::try_from(c.max_format_retries).unwrap() + 1;
+        let rig = Rig::new(c);
         let mut a = analysis();
         edit(&mut a);
+        // 09c (D68 d): a template or seed value holding text the query lacks no longer gives
+        // the query back, so Phase 3 refuses it before the secret scan; its refusal still
+        // never shows the marker.
+        if matches!(needle, "template" | "parameter {{3}} seed value") {
+            let replies = analysis_replies(&a);
+            let mut models = replies[..2].to_vec();
+            models.extend(std::iter::repeat_n(replies[2].clone(), tries));
+            rig.script(&models, &[]);
+            let e = err(rig.build().await);
+            let BuildError::Phase(p) = &e.error else {
+                panic!("{needle}: {e:?}")
+            };
+            assert!(
+                matches!(&**p, PhaseError::Invalid { problems, .. }
+                    if problems.iter().any(|p| p.contains("does not give back the query"))),
+                "{needle}: {p:?}"
+            );
+            clean(&e.to_string());
+            continue;
+        }
         rig.script(&analysis_replies(&a), &[]);
         let e = err(rig.build().await);
         match &e.error {

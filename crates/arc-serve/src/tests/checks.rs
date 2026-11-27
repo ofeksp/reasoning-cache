@@ -294,9 +294,13 @@ fn every_slot_occurrence_counts() {
 
 #[test]
 fn the_seed_question_is_a_fast_accept_and_a_rewording_is_not() {
-    let spaced = "  Tom has 5 apples\tand buys 3   more.\nHow many apples does he have?  ";
-    let c = check(&apples(), spaced, outputs(&[json!(5), json!(3)]), CAP).unwrap();
+    // D68 e: only whitespace at the ends is ignored; an inner run of another kind is not.
+    let spaced = format!("  {SEED}\n ");
+    let c = check(&apples(), &spaced, outputs(&[json!(5), json!(3)]), CAP).unwrap();
     assert!(c.fast_accept());
+    let inner = "Tom has 5 apples\tand buys 3   more.\nHow many apples does he have?";
+    let i = check(&apples(), inner, outputs(&[json!(5), json!(3)]), CAP).unwrap();
+    assert!(!i.fast_accept());
     assert_eq!(c.rendered(), SEED);
     let reworded = "Tom owns 5 apples and gets 3 more. How many apples now?";
     let c = check(&apples(), reworded, outputs(&[json!(5), json!(3)]), CAP).unwrap();

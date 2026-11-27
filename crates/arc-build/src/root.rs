@@ -638,7 +638,7 @@ impl Builder {
         let cfg = self.config();
         let (input, params) = (&analysis.isolation.input, &analysis.parameters);
         let mut problems = validate::isolation(&analysis.isolation, cfg);
-        problems.extend(validate::parameters_for(params, input, cfg));
+        problems.extend(validate::parameters_seeded(params, input, texts.query, cfg));
         let contracts = validate::contracts(&analysis.contracts, params, &analysis.isolation);
         problems.extend(contracts);
         problems.extend(validate::plan(&analysis.plan, params, cfg));

@@ -208,3 +208,29 @@ fn a_tuple_witness_is_by_value_and_by_slot() {
     let values = outputs(&[json!("Ann"), json!("Bob"), json!(3)]);
     assert!(check(&e, q, values, CAP).unwrap().fast_accept());
 }
+
+// ---- M5/09c C2 (#223 Codex B2; D68 e) ----
+
+/// The fast accept compares exactly, apart from leading and trailing whitespace: a question
+/// whose whitespace run inside a quoted text differs (`"A B"` for the template's `"A  B"`) is
+/// not fast-accepted, so it takes the equivalence call; the exact question and one with extra
+/// whitespace at its ends are fast-accepted.
+#[test]
+fn quoted_whitespace_change_cannot_fast_accept() {
+    let e = entry(
+        "Is \"A  B\" the label of box {{1}}?",
+        vec![scalar(Kind::Integer)],
+    )
+    .tested(vec![vec![json!(3)]])
+    .build();
+    let fast = |q: &str| {
+        check(&e, q, outputs(&[json!(3)]), CAP)
+            .unwrap()
+            .fast_accept()
+    };
+    assert!(!fast("Is \"A B\" the label of box 3?"));
+    assert!(!fast("Is \"A\nB\" the label of box 3?"));
+    assert!(!fast("Is \"A \u{a0}B\" the label of box 3?"));
+    assert!(fast("Is \"A  B\" the label of box 3?"));
+    assert!(fast(" \n Is \"A  B\" the label of box 3?\t "));
+}

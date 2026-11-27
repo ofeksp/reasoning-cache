@@ -1,0 +1,230 @@
+// `BuilderConfig` is `#[non_exhaustive]`; tests set fields on defaults.
+#![allow(clippy::field_reassign_with_default)]
+
+//! 09c C1: the seed match (D68 d), through the build's seeded Phase 3 rule
+//! ([`parameters_seeded`]).
+
+use serde_json::{Value, json};
+
+use super::*;
+use crate::artifacts::Parameter;
+
+/// The seeded Phase 3 rule for `template` with `values` over `query` (the input is the query,
+/// one sentence, so the slots-only rule never fires).
+fn seeded(template: &str, values: &[Value], query: &str) -> Vec<String> {
+    let parameters = (values.iter().enumerate())
+        .map(|(i, v)| Parameter {
+            description: format!("value {}", i + 1),
+            value: v.clone(),
+            format_example: "3".into(),
+            valid_range: String::new(),
+        })
+        .collect();
+    let p = Parameters {
+        template: template.into(),
+        parameters,
+    };
+    parameters_seeded(&p, query, query, &BuilderConfig::default())
+}
+
+const MISMATCH: &str = "does not give back the query";
+
+#[track_caller]
+fn matches(template: &str, values: &[Value], query: &str) {
+    assert_eq!(seeded(template, values, query), Vec::<String>::new());
+}
+
+/// The one seed-match problem.
+#[track_caller]
+fn refused(template: &str, values: &[Value], query: &str) -> String {
+    let problems = seeded(template, values, query);
+    let found: Vec<&String> = problems.iter().filter(|p| p.contains(MISMATCH)).collect();
+    assert_eq!(found.len(), 1, "{template:?} over {query:?}: {problems:?}");
+    found[0].clone()
+}
+
+#[test]
+fn a_changed_operator_is_refused_and_the_right_template_accepted() {
+    let q = "What is the sum of 5 and 3?";
+    let v = [json!(5), json!(3)];
+    let p = refused("What is the difference between {{1}} and {{2}}?", &v, q);
+    assert!(p.contains("byte 12"), "{p}");
+    matches("What is the sum of {{1}} and {{2}}?", &v, q);
+}
+
+#[test]
+fn swapped_values_are_refused() {
+    refused("{{1}} minus {{2}}", &[json!(3), json!(5)], "5 minus 3");
+    matches("{{1}} minus {{2}}", &[json!(5), json!(3)], "5 minus 3");
+}
+
+#[test]
+fn a_whitespace_difference_in_a_literal_is_refused() {
+    let p = refused("Ann has {{1}}  apples.", &[json!(3)], "Ann has 3 apples.");
+    // The excerpts are JSON strings, so the difference shows.
+    assert!(p.contains("byte 10"), "{p}");
+    assert!(p.contains(r#"the query has "apples.""#), "{p}");
+    assert!(p.contains(r#"the template has " apples.""#), "{p}");
+    refused("Ann\nhas {{1}} apples.", &[json!(3)], "Ann has 3 apples.");
+    // Leading and trailing whitespace of both texts does not count.
+    matches(
+        " Ann has {{1}} apples.\n",
+        &[json!(3)],
+        "\tAnn has 3 apples. ",
+    );
+}
+
+#[test]
+fn a_literal_sign_before_a_number_slot_is_refused_as_glued() {
+    for (template, value) in [
+        ("Take -{{1}} now.", json!(-5)),
+        ("Take -{{1}} now.", json!(5)),
+        ("Take -${{1}} now.", json!(-5)),
+        ("Take \u{2212}{{1}} now.", json!(5)),
+    ] {
+        let problems = seeded(template, &[value], "Take -5 now.");
+        assert!(
+            problems.iter().any(|p| p.contains("sign")),
+            "{template}: {problems:?}"
+        );
+    }
+    matches("Take {{1}} now.", &[json!(-5)], "Take -5 now.");
+    matches("Take {{1}} now.", &[json!(-5)], "Take -$5 now.");
+    refused("Take {{1}} now.", &[json!(5)], "Take -5 now.");
+    // A sign before a text slot is literal text.
+    matches("Go -{{1}} now.", &[json!("x")], "Go -x now.");
+}
+
+#[test]
+fn a_number_slot_takes_any_spelling_of_its_value() {
+    matches("It costs ${{1}}.", &[json!(2.5)], "It costs $2.50.");
+    matches("{{1}} people", &[json!(1000)], "1,000 people");
+    matches("{{1}} people", &[json!(1000)], "1e3 people");
+    matches("Add {{1}} now", &[json!(5)], "Add 5.0 now");
+    matches("Add {{1}} now", &[json!(-5)], "Add -5 now");
+    refused("Add {{1}} now", &[json!(2.5)], "Add 2.51 now");
+    // The slot stands for the whole numeral: a longer one does not match its prefix.
+    refused("{{1}} items", &[json!(1)], "1,500 items");
+    refused("Add {{1}} now", &[json!(5)], "Add 5kg now");
+}
+
+#[test]
+fn text_repeated_and_list_slots_render_exactly() {
+    matches(
+        "{{1}} has {{2}} apples; {{1}} eats one.",
+        &[json!("Ann  Lee"), json!(3)],
+        "Ann  Lee has 3 apples; Ann  Lee eats one.",
+    );
+    refused(
+        "{{1}} has {{2}} apples.",
+        &[json!("Ann Lee"), json!(3)],
+        "Ann  Lee has 3 apples.",
+    );
+    matches(
+        "Sum {{1}} please",
+        &[json!([3, 4, 5])],
+        "Sum [3,4,5] please",
+    );
+    // The residual (D68 d): a list written as prose cannot match.
+    refused(
+        "Sum {{1}} please",
+        &[json!([3, 4, 5])],
+        "Sum 3, 4 and 5 please",
+    );
+}
+
+#[test]
+fn extra_or_missing_query_text_is_refused() {
+    refused(
+        "Ann has {{1}} apples.",
+        &[json!(3)],
+        "Ann has 3 apples. How many?",
+    );
+    refused(
+        "Ann has {{1}} apples. How many?",
+        &[json!(3)],
+        "Ann has 3 apples.",
+    );
+}
+
+#[test]
+fn a_rendering_longer_than_the_query_is_a_problem_not_a_panic() {
+    let long = "x".repeat(10_000);
+    refused("Say {{1}}", &[json!(long)], "Say x");
+    let mut cfg = BuilderConfig::default();
+    cfg.max_query_bytes = 16;
+    let p = Parameters {
+        template: "Say {{1}}".into(),
+        parameters: vec![Parameter {
+            description: "word".into(),
+            value: json!("y".repeat(100)),
+            format_example: "y".into(),
+            valid_range: String::new(),
+        }],
+    };
+    let problems = parameters_seeded(&p, "Say y", "Say y", &cfg);
+    assert!(
+        problems.iter().any(|p| p.contains(MISMATCH)),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn the_problem_quotes_capped_excerpts_never_the_whole_query() {
+    let tail = "é".repeat(200);
+    let q = format!("Ann has 3 pears and {tail}");
+    let p = refused(
+        "Ann has {{1}} apples and {{2}}",
+        &[json!(3), json!(tail)],
+        &q,
+    );
+    assert!(!p.contains(&q) && !p.contains(&tail), "{p}");
+    for excerpt in p.split('"').skip(1).step_by(2) {
+        assert!(excerpt.len() <= 64, "{excerpt:?} in {p}");
+    }
+    assert!(p.contains("pears and éé"), "{p}");
+}
+
+#[test]
+fn at_most_three_failure_points_then_a_note() {
+    // After a failure the walk resumes at the next literal piece's first occurrence.
+    let q = "a 1 b 2 c 3 d 4 e 5 f 6 g";
+    let v: Vec<Value> = (1..=6).map(|i| json!(i)).collect();
+    let p = refused("A {{1}} b {{2}} C {{3}} d {{4}} E {{5}} f {{6}} G", &v, q);
+    assert_eq!(p.matches("byte ").count(), 3, "{p}");
+    assert!(p.contains("more"), "{p}");
+    let q = "a 1 b 2 c 3 d 4 e 5 f";
+    let p = refused("A {{1}} b {{2}} C {{3}} d {{4}} e {{5}} f", &v[..5], q);
+    assert_eq!(p.matches("byte ").count(), 2, "{p}");
+    assert!(p.contains("byte 0") && p.contains("byte 8"), "{p}");
+    assert!(!p.contains("more"), "{p}");
+}
+
+#[test]
+fn a_failing_slot_is_named() {
+    let p = refused("Ann has {{1}} apples.", &[json!(4)], "Ann has 3 apples.");
+    assert!(p.contains("byte 8") && p.contains("slot {{1}}"), "{p}");
+}
+
+#[test]
+fn the_unseeded_rules_do_not_apply_it() {
+    let p = Parameters {
+        template: "What is the difference of {{1}}?".into(),
+        parameters: vec![Parameter {
+            description: "n".into(),
+            value: json!(5),
+            format_example: "5".into(),
+            valid_range: String::new(),
+        }],
+    };
+    let cfg = BuilderConfig::default();
+    assert_eq!(parameters(&p, &cfg), Vec::<String>::new());
+    assert_eq!(
+        parameters_for(&p, "What is the sum of 5?", &cfg),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        parameters_seeded(&p, "What is the sum of 5?", "What is the sum of 5?", &cfg).len(),
+        1
+    );
+}

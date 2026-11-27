@@ -766,7 +766,7 @@ async fn analyze(
     let mut params = None;
     if let (Some(iso), Some(dec)) = (&iso, &dec) {
         let start = steps.mark();
-        let r = b.recognize_parameters(iso, dec).await;
+        let r = b.recognize_parameters(QUERY, iso, dec).await;
         params = r.as_ref().ok().cloned();
         push(steps, 2, start, r.map(drop));
     }

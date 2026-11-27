@@ -29,7 +29,7 @@ use crate::store::LoadEnv;
 use crate::test_support::{
     ADD_RS, ENTRY_RS, GOLDEN, MULTIPLY_RS, PASS, QUERY, ROOT_DESC, TRANSCRIPT, analysis,
     build_config, cost_of, data, extracted, fail, helper_reply, memo_build, parameters_reply,
-    patched, private_tempdir, root_lm_rs, script, seed_texts,
+    patched, private_tempdir, root_lm_rs, script, seed_query, seed_texts,
 };
 
 const HAIKU: &str = "claude-haiku-5-5";
@@ -91,6 +91,8 @@ struct Rig {
     prims: Arc<FakeTransport>,
     env: BuildEnv,
     dir: tempfile::TempDir,
+    /// The seed query ([`QUERY`] unless [`Rig::seeded`] changed it).
+    query: String,
 }
 
 impl Rig {
@@ -120,6 +122,21 @@ impl Rig {
             prims,
             env,
             dir: private_tempdir(),
+            query: QUERY.to_owned(),
+        }
+    }
+
+    /// Builds with the query `a`'s template gives back with its seed values (D68 d).
+    fn seeded(mut self, a: &Analysis) -> Self {
+        self.query = seed_query(a);
+        self
+    }
+
+    /// The seed problem's texts with this rig's query.
+    fn texts(&self) -> RootTexts<'_> {
+        RootTexts {
+            query: &self.query,
+            ..seed_texts()
         }
     }
 
@@ -138,7 +155,7 @@ impl Rig {
     }
 
     async fn build(&self) -> Result<BuildOutcome, BuildFailure> {
-        build_cache(seed_texts(), &self.store(), self.key(), &self.env).await
+        build_cache(self.texts(), &self.store(), self.key(), &self.env).await
     }
 
     fn requests(&self) -> (usize, usize, usize) {
@@ -603,7 +620,7 @@ async fn d6_sweep_keeps_listed_components_and_planted_ones_are_refused() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn m1_m2_m4_primitive_calls_in_phase_5_and_root_runs_are_charged() {
-    let rig = Rig::new(cfg(1));
+    let rig = Rig::new(cfg(1)).seeded(&analysis_with(26));
     let root = root_lm_rs();
     let a = analysis_with(26);
     let mut models = attempt_replies(&a, &root);
@@ -632,7 +649,7 @@ async fn m3_a_refused_primitive_ends_the_build_naming_the_function_or_stage() {
         rig.env.primitives = Some((client, p));
     };
     // Phase 5: the root's run (morning 26) is refused.
-    let mut rig = Rig::new(cfg(1));
+    let mut rig = Rig::new(cfg(1)).seeded(&analysis_with(26));
     refusing(&mut rig);
     let root = root_lm_rs();
     let mut models = attempt_replies(&analysis_with(26), &root);
@@ -738,6 +755,46 @@ async fn d4_exhausted_attempts_report_the_last_failure() {
     assert!(rig.wasm_files().is_empty());
 }
 
+/// 09c C1 (#223 Codex B1; D68 d): built through the scripted build fakes, a Phase 3 template
+/// that says something else than the seed query ("loses" for "picks") is re-asked until Phase
+/// 3 fails, so it never reaches the saved cache: a "loses" question can never get the "picks"
+/// answer as a witnessed, fast-accepted hit. The same build with the template that gives back
+/// the query saves (d1).
+#[tokio::test(flavor = "multi_thread")]
+async fn changed_operator_in_registered_template_cannot_authorize_witnessed_hit() {
+    let c = cfg(1);
+    let tries = usize::try_from(c.max_format_retries).unwrap() + 1;
+    let rig = Rig::new(c);
+    let mut wrong = analysis();
+    let template = &mut wrong.parameters.template;
+    *template = template.replace("picks", "loses");
+    let replies = analysis_replies(&wrong);
+    let mut models = replies[..2].to_vec();
+    models.extend(std::iter::repeat_n(replies[2].clone(), tries));
+    rig.script(&models, &[]);
+    let e = err(rig.build().await);
+    let BuildError::Phase(phase) = &e.error else {
+        panic!("expected a Phase 3 failure, got {e:?}")
+    };
+    let PhaseError::Invalid {
+        phase: Phase::Parameters,
+        problems,
+        ..
+    } = &**phase
+    else {
+        panic!("expected Phase 3 invalid, got {phase:?}")
+    };
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("does not give back the query")),
+        "{problems:?}"
+    );
+    assert_eq!(rig.requests(), (2 + tries, 0, 0));
+    assert!(!rig.store().join(MANIFEST_FILE).exists());
+    assert!(rig.wasm_files().is_empty());
+}
+
 /// The lm call of `root_lm_rs`, made to fail the run with the host's error (`?`).
 fn root_lm_propagating() -> String {
     let root = patched(
@@ -764,7 +821,7 @@ fn refusing_primitives(rig: &mut Rig) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn m3_a_refusal_the_guest_propagates_is_still_the_cost_cap_error() {
-    let mut rig = Rig::new(cfg(1));
+    let mut rig = Rig::new(cfg(1)).seeded(&analysis_with(26));
     refusing_primitives(&mut rig);
     let mut models = attempt_replies(&analysis_with(26), &root_lm_propagating());
     // What B would be asked for next if the refusal became feedback.
@@ -787,7 +844,7 @@ async fn m3_a_refusal_the_guest_propagates_is_still_the_cost_cap_error() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn d6_a_dropped_future_sweeps_built_components_and_unlocks() {
-    let rig = Rig::new(cfg(1));
+    let rig = Rig::new(cfg(1)).seeded(&analysis_with(26));
     // The root's Phase 5 `lm` call hangs, after multiply and add were accepted.
     let slow = Arc::new(FakeTransport::new().with_delay(Duration::from_secs(120)));
     slow.push_raw(haiku_reply("late"));
@@ -799,7 +856,7 @@ async fn d6_a_dropped_future_sweeps_built_components_and_unlocks() {
         &[PASS, PASS],
     );
     let store = rig.store();
-    let mut pending = Box::pin(build_cache(seed_texts(), &store, rig.key(), &env));
+    let mut pending = Box::pin(build_cache(rig.texts(), &store, rig.key(), &env));
     let deadline = Instant::now() + Duration::from_secs(150);
     while slow.calls() == 0 {
         assert!(Instant::now() < deadline, "the primitive was never called");
@@ -924,7 +981,7 @@ fn reply_bytes(text: &str) -> u64 {
 fn usage_rig(caps: PipelineCaps) -> (Rig, Vec<String>) {
     let mut c = cfg(2);
     c.caps = caps;
-    let rig = Rig::new(c);
+    let rig = Rig::new(c).seeded(&analysis_with(26));
     let mut models = attempt_replies(&analysis_with(26), &root_lm_rs());
     models.extend([extracted(27, 0.5), extracted(28, 0.5)]);
     rig.script(&models, &[PASS; 6]);
@@ -1356,7 +1413,7 @@ async fn timeout_reports_reserved_in_flight_spend() {
         let wall = Duration::from_secs(secs);
         let mut c = cfg(1);
         c.caps.max_wall_time = wall;
-        let mut rig = Rig::new(c);
+        let mut rig = Rig::new(c).seeded(&analysis_with(26));
         let slow = Arc::new(FakeTransport::new().with_delay(wall + Duration::from_secs(1)));
         slow.push_raw(haiku_reply("late"));
         let client = Arc::new(LlmClient::fake(RoleConfigs::defaults(), Arc::clone(&slow)));
@@ -1426,7 +1483,7 @@ async fn a_call_past_the_deadline_is_refused_before_the_timer_fires() {
 /// fail fails the round.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_narration_only_difference_is_judged() {
-    let rig = Rig::new(cfg(1));
+    let rig = Rig::new(cfg(1)).seeded(&analysis_with(26));
     let mut models = attempt_replies(&analysis_with(26), &root_lm_rs());
     models.push(extracted(26, 0.5));
     let critique = fail(&["NARRATION-CRITIQUE"]);

@@ -23,6 +23,8 @@ use crate::test_support::{
 const QUERY: &str = "QUERY-SENTINEL: Ann picks 3 apples, then 4 apples. How many in all?";
 const TRANSCRIPT: &str = "TRANSCRIPT-SENTINEL: 3 + 4 = 7. The answer is 7.";
 
+/// The raw query [`PARAMS`]'s template gives back with its values (D68 d).
+const SEED: &str = "Ann picks 3 apples, then 4 apples.";
 const ISO: &str = r#"{"input": "Ann picks 3 apples, then 4 apples. How many in all?",
   "expected_output": "7"}"#;
 const DECOMP: &str = r#"{"operations": [{"id": "o1", "description": "add the apples",
@@ -92,7 +94,7 @@ async fn phases_send_their_schema_and_a_bare_object_prompt() {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[ISO, DECOMP, PARAMS, PLAN]);
     let b = builder(&fake, cfg(0));
-    b.analyze(QUERY, TRANSCRIPT, &[]).await.unwrap();
+    b.analyze(SEED, TRANSCRIPT, &[]).await.unwrap();
     let reqs = fake.requests();
     assert_eq!(reqs.len(), 4);
     let schemas = b.schemas();
@@ -252,7 +254,10 @@ impl Run {
             crate::validate::contract::split(serde_json::from_str(PARAMS).unwrap());
         match self {
             Run::Isolation => b.isolate(QUERY, TRANSCRIPT).await.map(drop),
-            Run::Parameters => b.recognize_parameters(&iso(), &decomp()).await.map(drop),
+            Run::Parameters => b
+                .recognize_parameters(SEED, &iso(), &decomp())
+                .await
+                .map(drop),
             Run::Planning => (b.plan(TRANSCRIPT, &iso(), &decomp(), &params, &[]).await).map(drop),
         }
     }
@@ -584,7 +589,7 @@ async fn phase2_at_byte_cap_reaches_phase3() {
     script(&fake, &[&at_cap, PARAMS]);
     let b = builder(&fake, c);
     let d = b.decompose(QUERY, TRANSCRIPT, &iso()).await.unwrap();
-    b.recognize_parameters(&iso(), &d).await.unwrap();
+    b.recognize_parameters(SEED, &iso(), &d).await.unwrap();
     assert_eq!(fake.calls(), 2, "Phase 3's request was sent");
 }
 
@@ -676,7 +681,7 @@ async fn semantic_problem_is_reasked_with_the_same_schema() {
     let no_slot = PARAMS.replacen("{{2}}", "four", 1);
     script(&fake, &[&no_slot, PARAMS]);
     let got = builder(&fake, cfg(1))
-        .recognize_parameters(&iso(), &decomp())
+        .recognize_parameters(SEED, &iso(), &decomp())
         .await;
     assert_eq!(got.unwrap().0.parameters.len(), 2);
     let problems = reask_problems(&texts(&fake.requests()[1])[2].1);
@@ -699,8 +704,10 @@ async fn record_values_round_trip_from_phase3() {
     let reply = as_record(record);
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[&reply]);
+    // The query this record seed gives back (D68 d): the record renders as compact JSON.
+    let query = r#"Ann picks {"adults":2,"children":1} apples, then 4 apples."#;
     let got = builder(&fake, cfg(0))
-        .recognize_parameters(&iso(), &decomp())
+        .recognize_parameters(query, &iso(), &decomp())
         .await
         .unwrap();
     assert_eq!(
@@ -715,7 +722,7 @@ async fn record_values_round_trip_from_phase3() {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[&reply, PARAMS]);
     builder(&fake, cfg(1))
-        .recognize_parameters(&iso(), &decomp())
+        .recognize_parameters(SEED, &iso(), &decomp())
         .await
         .unwrap();
     let problems = reask_problems(&texts(&fake.requests()[1])[2].1);
@@ -733,7 +740,7 @@ async fn a_null_value_passes_the_schema_and_is_reasked() {
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[&reply, PARAMS]);
     let got = builder(&fake, cfg(1))
-        .recognize_parameters(&iso(), &decomp())
+        .recognize_parameters(SEED, &iso(), &decomp())
         .await
         .unwrap();
     assert_eq!(got.0.parameters[0].value, json!(3));

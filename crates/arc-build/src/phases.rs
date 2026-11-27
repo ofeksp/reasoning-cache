@@ -155,7 +155,7 @@ impl Builder {
         let isolation = self.isolate(query, transcript).await?;
         let decomposition = self.decompose(query, transcript, &isolation).await?;
         let (parameters, contracts) = self
-            .recognize_parameters(&isolation, &decomposition)
+            .recognize_parameters(query, &isolation, &decomposition)
             .await?;
         let plan = self
             .plan(transcript, &isolation, &decomposition, &parameters, tools)
@@ -225,7 +225,9 @@ impl Builder {
     /// parameters, from the isolated input and the decomposition, with their contracts (D67 a:
     /// kinds, shapes, bounds, conditions and the answer's contract, checked by
     /// [`validate::contracts`] and re-asked like D37's other problems). A blank `valid_range`
-    /// comes back as the empty string (D57 h).
+    /// comes back as the empty string (D57 h). `query` is the raw query the entry is
+    /// registered under: the template filled with its values must give it back (D68 d,
+    /// [`validate::seed_match`]); it is not sent, so the request is unchanged.
     #[tracing::instrument(name = "recognize_parameters", level = "info", skip_all)]
     #[allow(
         tail_expr_drop_order,
@@ -233,6 +235,7 @@ impl Builder {
     )]
     pub async fn recognize_parameters(
         &self,
+        query: &str,
         isolation: &Isolation,
         decomposition: &Decomposition,
     ) -> Result<(Parameters, Contracts), PhaseError> {
@@ -260,6 +263,11 @@ impl Builder {
             // A value that did not decode is not also checked against its contract.
             if let Some(c) = contracts.as_ref().filter(|_| decoded) {
                 problems.extend(validate::contracts(c, &p, isolation));
+            }
+            // D68 d, last: only an otherwise valid reply is matched against the query, so a
+            // re-ask carries one kind of problem at a time.
+            if problems.is_empty() {
+                problems = validate::seed_match(&p, query);
             }
             for param in &mut p.parameters {
                 param.valid_range = validate::canonical_range(&param.valid_range).to_owned();
