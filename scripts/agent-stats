@@ -87,7 +87,8 @@ Sections (key=value lines; "-" = no data, never 0):
     marker: a comment whose whole body is `ready <40-hex sha> <token>`, the token matching
         ^r[0-9]+[a-z]?$; any other `ready ...` comment is not a marker.
     gate_s: the `total <s>s` of the "[gate:<level>] phase times" line in the `**gate-pr:**`
-        comment whose first line says PASSED on the merged PR's headRefOid (merged PRs only).
+        comment whose first line says PASSED on the merged PR's headRefOid, the last one posted
+        at or before mergedAt (merged PRs only).
     code: yes when that comment's level (`scripts/gate <level>` in its first line, else its
         [gate:<level>] line) is full, no for another level; with no
         such comment, yes when the PR has a marker. A comment belongs to the marker
@@ -575,7 +576,7 @@ def pr_stats(n):
     rows, skipped = [], 0
     for ct, b in comments:
         s = source(b)
-        if s == "gate" and merged and head:
+        if s == "gate" and merged and head and ct <= merged:
             fl = b.split("\n", 1)[0]
             m = GATE_TOTAL.search(b)
             if "PASSED" in fl and head in fl:
@@ -801,4 +802,5 @@ PY
 
 # The checkout this script lives in (not the current directory) gives the transcript key, the
 # repository gh reads and the agent types (.claude/agents/*.md) printed as roles.
-exec python3 -I -c "$PY" "$(cd "$(dirname "$0")/.." && pwd)" "$@"
+# CDPATH is cleared: with it set, cd to a relative path prints the directory into the argument.
+exec python3 -I -c "$PY" "$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)" "$@"

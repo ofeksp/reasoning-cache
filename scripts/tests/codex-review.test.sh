@@ -21,6 +21,7 @@ STUB
 cat >"$bin/codex" <<'STUB'
 #!/usr/bin/env bash
 if [[ "${1:-} ${2:-}" == "login status" ]]; then
+  /bin/date +%s >"$STUB_DIR/login-at"
   if [[ -e "$STUB_DIR/login-sleep" ]]; then # a hung login check
     sleep 60 & echo "$!" >"$STUB_DIR/codex-child"; echo "$$" >"$STUB_DIR/codex-pid"; wait; exit 0
   fi
@@ -146,16 +147,22 @@ logs=("$cache"/*.log); rm -f "$bin/date"
 ok "C1: two failed runs in the same second keep two logs" '[[ ${#logs[@]} == 2 ]] && grep -l "first run" "${logs[@]}" >/dev/null && grep -l "second run" "${logs[@]}" >/dev/null'
 
 # C1: the deadline passes after a failed first attempt (model unavailable), before the fallback
-# starts: that attempt's log is kept like any failure. A stand-in tail slows the error
-# classification (it reads the log's last lines) past the 2 s cap.
+# starts: that attempt's log is kept like any failure. A stand-in tail (the error classification
+# reads the log's last lines) waits until 2 s past the cap, counted from the login check (the
+# script's SECONDS starts just before it), so the deadline has surely passed when the retry is
+# due; no fixed sleep races the cap. The only timing left: setup and the first attempt (a stub
+# that fails at once) must take under the 8 s cap.
 cat >"$bin/tail" <<'STUB'
 #!/usr/bin/env bash
-[[ -e "$STUB_DIR/tail-sleep" ]] && sleep 1.5
+if [[ -e "$STUB_DIR/tail-wait" && -e "$STUB_DIR/login-at" ]]; then
+  until=$(($(cat "$STUB_DIR/login-at") + $(cat "$STUB_DIR/tail-wait") + 2))
+  for ((i = 0; i < 300 && $(/bin/date +%s) < until; i++)); do sleep 0.1; done
+fi
 exec /usr/bin/tail "$@"
 STUB
 chmod +x "$bin/tail"
-reset; echo "Error: model gpt-6.2-astra not found" >"$STUB_DIR/codex-fail-gpt-6.2-astra"; touch "$STUB_DIR/tail-sleep"
-CODEX_REVIEW_TIMEOUT=2 run pr 7; rm -f "$bin/tail"
+reset; echo "Error: model gpt-6.2-astra not found" >"$STUB_DIR/codex-fail-gpt-6.2-astra"; echo 8 >"$STUB_DIR/tail-wait"
+CODEX_REVIEW_TIMEOUT=8 run pr 7; rm -f "$bin/tail"
 ok "C1: a time-out before the fallback keeps the first attempt's log, path printed" 'log="$(ls "$cache"/*.failed.log 2>/dev/null | head -1)"; [[ $got == 124 && $(calls codex-calls) == 1 && -n "$log" && "$(ls -l "$log" | cut -c1-10)" == "-rw-------" ]] && grep -q "not found" "$log" && grep -qF "$log" "$STUB_DIR/err" && ! grep -q "not found" "$STUB_DIR/err"'
 
 # C2: while a report is being written, its saved path holds nothing; then the whole report. A run

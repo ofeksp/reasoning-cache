@@ -279,6 +279,10 @@ T("s2", "asubst2", [user("2026-11-26T00:00:00Z"),
 T("s2", "asubst3", [user("2026-11-26T00:00:00Z"),
                     asst("2026-11-26T00:01:00Z", "z1", (6, 0, 0),
                          "head=$(cat <<'EOF' >.scratch/x\nscripts/mark-ready 218 r1\nEOF\nscripts/wait-pr 301 --ready r1\n)")])
+T("s3", "asubst4", [user("2026-11-26T00:00:00Z"),
+                    asst("2026-11-26T00:01:00Z", "w1", (7, 0, 0),
+                         'out="$(echo ")" && scripts/mark-ready 501 r3)"',
+                         'y="$( (cd /w && scripts/wait-pr 501) ; scripts/mark-ready 501 r4 )"')])
 PY
 gen "$t/subst" "$t/subst.py"
 stub; ARC_STATS_PROJECTS="$t/subst" run --since 2026-11-20 --until 2026-11-27
@@ -288,6 +292,9 @@ ok "A4: an unresolved substitution as the token keeps the call: its PR counts, t
   'has "agent=asubst2 role=unknown pr=301 peak=5 final=5 turns=1 wall_min=1.0 mark_ready=?@5"'
 ok "A4: a heredoc inside a substitution is stripped once: the command after its delimiter counts" \
   'has "agent=asubst3 role=unknown pr=301 peak=6 final=6 turns=1 wall_min=1.0 mark_ready=-"'
+
+ok "A4: a ) inside double quotes, and a ( ) group, inside \$(...) do not end it (R9)" \
+  'has "agent=asubst4 role=unknown pr=501 peak=7 final=7 turns=1 wall_min=1.0 mark_ready=r3@7,r4@7"'
 
 # ---------------------------------------------------------------- tokens, records, timestamps
 # The mark-ready token rule reads the same table as mark-ready.test.sh and wait-pr.test.sh.
@@ -418,6 +425,53 @@ ok "A7: a PR is a code PR by its [gate:full] merge gate, else by its markers" \
 stub; ARC_STATS_PROJECTS="$t/subst" run --pr 406
 ok "A7: a PASSED full gate without a phase-times line still makes a code PR (level from its first line)" \
   'has "pr=406 markers=0 last_marker_to_merge_min=- gate_s=- triage_rows_skipped=0 code=yes"'
+# R6: a PASSED gate posted after the merge (same head, another level) is not the merge gate.
+{ cm 2026-11-24T10:00:00Z "$(GATE full PASSED "$A" 600.0s)"; cm 2026-11-24T11:00:00Z "$(GATE docs PASSED "$A" 1.0s)"; } |
+  jq -s --arg h "$A" '{number: 407, state: "MERGED", mergedAt: "2026-11-24T10:30:00Z", headRefOid: $h, comments: .}' >"$t/pr-407.json"
+# R10: no level in the first line: the level comes from the [gate:<level>] line.
+{ printf '**gate-pr:** **PASSED** on head `%s`\n\n```\n[gate:full] phase times, slowest first (total 600.0s):\n```' "$A" | jq -Rs --arg t 2026-11-24T10:00:00Z '{createdAt: $t, body: .}'; } |
+  jq -s --arg h "$A" '{number: 408, state: "MERGED", mergedAt: "2026-11-24T10:30:00Z", headRefOid: $h, comments: .}' >"$t/pr-408.json"
+# R8: fences close only on the same character, a run at least as long, with no info string; a
+# fence ends a table. Each example table inside a fence would add a spec or codex row.
+F3='```'; F4='````'; T3='~~~'
+TRIAGE409="## Lead triage, round 1
+$HDR
+| A1 | security m1 | real row | fix |
+
+A tilde fence holding a backtick line:
+$T3
+$F3
+$HDR
+| E1 | spec e1 | inside a tilde fence | fix |
+$T3
+
+$F4
+$F3
+$HDR
+| E2 | spec e2 | inside a four-backtick fence | fix |
+$F4
+
+$F3
+${F3}bash
+$HDR
+| E3 | spec e3 | an info string does not close | fix |
+$F3
+
+$HDR
+| A2 | security m2 | before a fence | defer |
+$F3
+x
+$F3
+| A3 | codex c1 | after the fence, no header | fix |"
+cm 2026-11-24T10:00:00Z "$TRIAGE409" | jq -s --arg h "$A" '{number: 409, state: "MERGED", mergedAt: "2026-11-24T10:30:00Z", headRefOid: $h, comments: .}' >"$t/pr-409.json"
+stub; ARC_STATS_PROJECTS="$t/subst" run --pr 407 --pr 408
+ok "A7: a PASSED gate posted after mergedAt does not replace the merge gate (R6)" \
+  'has "pr=407 markers=0 last_marker_to_merge_min=- gate_s=600.0 triage_rows_skipped=0 code=yes"'
+ok "A7: level from the [gate:full] line when the first line names none (R10)" \
+  'has "pr=408 markers=0 last_marker_to_merge_min=- gate_s=600.0 triage_rows_skipped=0 code=yes"'
+stub; ARC_STATS_PROJECTS="$t/subst" run --pr 409
+ok "A6: fences close only on the same character, at least as long, no info string; a fence ends a table (R8)" \
+  '[[ $got == 0 ]] && has "source=security raised=2 only=2 fix=1 dismiss=0 defer=1 other=0" && ! grep -q "^source=\(spec\|codex\) " <<<"$out"'
 stub; ARC_STATS_PROJECTS="$t/subst" run --pr 401 --pr 402 --pr 403 --pr 404 --pr 405
 ok "A7: PR totals over the code PRs only, the others counted" \
   'has "prs=2 other_prs=3 markers_median=2.5 last_marker_to_merge_min_median=60.0 last_marker_to_merge_min_p75=60.0 gate_s_median=600.0"'
@@ -522,7 +576,15 @@ printf '%s\n%s\n' "$out" "$err" >>"$t/all-output"
 ok "location: main key and its worktree keys only, from the script's checkout (not the cwd)" \
   '[[ $got == 0 ]] && grep -q "^agent=akey " <<<"$out" && grep -q "^agent=awt1 " <<<"$out" && ! grep -q "aother\|aelse" <<<"$out"'
 ok "location: gh runs in the script's checkout" '[[ -s "$STUB_DIR/gh-cwd" ]] && ! grep -qvxF "$(cd "$repo" && pwd -P)" "$STUB_DIR/gh-cwd"'
-stub; set +e; out="$(cd "$repo" && CLAUDE_CONFIG_DIR="$cfg" "$script" --since 2026-11-20 --until 2026-11-27 2>"$t/err")"; got=$?; set -e; err="$(cat "$t/err")"
+# R7: with CDPATH=. a cd to a relative path prints the directory; the lookup must not take it.
+stub; set +e; out="$(cd "$repo" && CDPATH=. CLAUDE_CONFIG_DIR="$cfg" scripts/agent-stats --since 2026-11-20 --until 2026-11-27 2>"$t/err")"; got=$?; set -e; err="$(cat "$t/err")"
+printf '%s\n%s\n' "$out" "$err" >>"$t/all-output"
+ok "location: CDPATH=. does not break the checkout lookup (R7)" '[[ $got == 0 ]] && grep -q "^agent=akey " <<<"$out"'
+# A copy in a second git checkout (not the script under test, which may sit in a review copy
+# with no .git), run from inside $repo: $repo's transcripts are not read (R11).
+other="$t/other.repo"; git -c init.defaultBranch=main init -q "$other"
+mkdir -p "$other/scripts"; cp "$script" "$other/scripts/agent-stats"
+stub; set +e; out="$(cd "$repo" && CLAUDE_CONFIG_DIR="$cfg" "$other/scripts/agent-stats" --since 2026-11-20 --until 2026-11-27 2>"$t/err")"; got=$?; set -e; err="$(cat "$t/err")"
 printf '%s\n%s\n' "$out" "$err" >>"$t/all-output"
 ok "location: the cwd's checkout is not used" '[[ $got == 0 ]] && ! grep -q "akey\|awt1" <<<"$out"'
 mkdir -p "$t/nogit/scripts"; cp "$script" "$t/nogit/scripts/agent-stats"
