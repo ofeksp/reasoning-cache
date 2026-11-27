@@ -16,6 +16,9 @@ repos:
     rev: v6.0.0
     hooks:
       - id: trailing-whitespace
+        # The recorded showcase run byte for byte (`arc show` and `arc serve` stdout end lines
+        # with spaces; M5/10c C2 compares them).
+        exclude: ^crates/arc-cli/tests/fixtures/mvp/
       - id: end-of-file-fixer
         # Replay fixtures exactly as the recorder writes them (no final newline), and the pinned
         # EmbeddingGemma configs byte for byte (their SHA-256 is pinned; M5/01), and the showcase

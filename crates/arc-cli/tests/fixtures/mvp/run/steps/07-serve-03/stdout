@@ -1,0 +1,31 @@
+outcome hit
+entry Compute the total profit over the whole period by multiplying the daily profit by the number of days the stand is open
+template A lemonade stand is open for {{1}} days. Each day it sells {{2}} cups of lemonade at {{3}} dollars per cup and {{4}} cookies at {{5}} dollars per cookie, and it spends {{6}} dollars on supplies. How much profit, in dollars, does the stand make over the whole period?
+scores best=0.98548377 (entry 0) runner-up=none margin=n/a
+values [5,45,1.5,20,2.5,30]
+answer total profit over the whole period in dollars = 437.5
+coverage witnessed
+result total profit over the whole period in dollars = 437.5
+narration Inputs: open 5 days; each day 45 cups of lemonade at $1.5, 20 cookies at $2.5, supply cost $30
+narration Inputs: 45 cups of lemonade at $1.5 each, 20 cookies at $2.5 each, daily supply cost $30
+narration Inputs: 45 cups of lemonade at $1.5 each, 20 cookies at $2.5 each
+narration Computing daily lemonade revenue from quantity 45 and price $1.5
+narration Quantity sold per day: 45; price per unit: $1.5
+narration Daily revenue = 45 × $1.5 = $67.5
+narration Storing daily revenue from the item: 67.5 dollars
+narration Daily lemonade revenue = 45 × $1.5 = $67.5
+narration Computing daily cookie revenue from quantity 20 and price $2.5
+narration Quantity sold per day: 20; price per unit: $2.5
+narration Daily revenue = 20 × $2.5 = $50
+narration The revenue 50 is a whole number, stored as an integer
+narration Storing daily revenue from the item: 50 dollars
+narration Daily cookie revenue = 20 × $2.5 = $50
+narration Total daily revenue = $67.5 + $50 = $117.5
+narration Storing total daily revenue: 117.5 dollars
+narration Total daily revenue from the callee: $117.5
+narration Daily profit = $117.5 - $30 = $87.5
+narration Storing daily profit: 87.5 dollars
+narration Daily profit from the callee: $87.5
+narration Total profit = $87.5 × 5 days = $437.5
+narration Storing total profit over the whole period: 437.5 dollars
+cost total=$0.000252 target=$0.000252

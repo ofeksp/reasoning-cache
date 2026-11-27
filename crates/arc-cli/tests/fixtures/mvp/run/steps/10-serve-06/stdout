@@ -1,0 +1,19 @@
+outcome fallback reason=not-equivalent
+scores best=0.9834864 (entry 0) runner-up=none margin=n/a
+answer 587.5
+text Revenue counts sales only, so the 30 dollars per day spent on supplies is not subtracted.
+text 
+text **Step 1: Daily revenue from lemonade**
+text 45 cups × 1.5 dollars = 67.5 dollars
+text 
+text **Step 2: Daily revenue from cookies**
+text 20 cookies × 2.5 dollars = 50 dollars
+text 
+text **Step 3: Total daily revenue**
+text 67.5 + 50 = 117.5 dollars
+text 
+text **Step 4: Revenue over 5 days**
+text 117.5 × 5 = 587.5 dollars
+text 
+text The answer is 587.5.
+cost total=$0.005827 target=$0.000343 source=$0.005484

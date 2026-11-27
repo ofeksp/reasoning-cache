@@ -1,0 +1,37 @@
+{
+  "v": 2,
+  "request": {
+    "max_tokens": 16000,
+    "messages": [
+      {
+        "content": [
+          {
+            "text": "A lemonade stand is open for 5 days. Each day it sells 45 cups of lemonade at 1.5 dollars per cup and 20 cookies at 2.5 dollars per cookie, and it spends 30 dollars on supplies. How much revenue, in dollars, does the stand make over the whole period, before paying for supplies?",
+            "type": "text"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "model": "claude-opus-5-5",
+    "output_config": {
+      "effort": "high"
+    },
+    "system": [
+      {
+        "text": "Solve the user's problem. Show your working step by step in plain text, then end with one final line of the form \"The answer is X.\", where X is the final answer alone.",
+        "type": "text"
+      }
+    ],
+    "thinking": {
+      "display": "omitted",
+      "type": "adaptive"
+    }
+  },
+  "responses": [
+    {
+      "status": 200,
+      "body": "{\"model\":\"claude-opus-5-5\",\"id\":\"msg_011ChTfwHEQUuaJTx4H3USLA\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"CAQSlQUKEAgUGAI4AUIIdGhpbmtpbmcSDK9xdQuoX1a+GfZfPxoMdHykA7t7U8XKD9VgIjDB1WHQPnHA/a1QY7nHtT+0/PFxlFVdzt5Ky9ouxrdkuXKZID4eMZl21AT//wSLlT0qsgSK/eHe6cWfTL2gMMroxiFDiUjSXngFQmjC2YkkEmppdcJupRbBaxw4hJ0mI7mLGLPbUhO2989JY7nFf3cpKZdD7J1DwM7wF1Xzke9t0w1frZu5CX/DoC5KsiJnSjga8TLkV2dt0R8WO+rC/peW01xrnuoa+4VfTe7knn2o4uICDNi5SyDRQLXuo/HaahUlx89GzPFtob3E+WqA1g9Mc+G+m753GGn5aqGPWYMM9DMrIzRrpxIDMSqfk0AbXz03a2/9XuqMuH6jNAG5q56BpQUjvi+Xbn0ECET7j5DuRv7gZHO1S96Rw25oyAzxtQNaT2/nOn9q+tIa05kKgnMobqWHt1p2msS1l/Op0jgngdehWfzNWf+7VIa5/ffdVQVz74pNOY45wpfwnkjmfpAFtV/HTQ+C9TMVfE6zRI/QAkHIqOQ6vQ3HNNJa1hk/qpMwAzd9YwtHIJenZClzER+/ltQ1P2YzsRzPwsVGYH3/r+zdAyMkXW1sH1UPHpPmJ+ZEtRAM/iI1lL7jR6wWqjAF9ZxnOvmApededtO1IHKmBKB9FGRLzOfyi9628AaakrFL5sBQIH25rv/7zpdtXX4XDajBwYPQJN9bL1CmSYmRANSmhXTLqfBKtkry5xna6N7/NTdsnxaLCAbYqWYZSCpAbWiHEFExt3J8avLs1HqNeXNvoBolt/bs39KGF0P4QJGrdCNqV84uHLFAvlqsLiz0xvtRQy6sbw5UirDofajk/+yiVAoXGAE=\"},{\"type\":\"text\",\"text\":\"Revenue counts sales only, so the 30 dollars per day spent on supplies is not subtracted.\\n\\n**Step 1: Daily revenue from lemonade**\\n45 cups × 1.5 dollars = 67.5 dollars\\n\\n**Step 2: Daily revenue from cookies**\\n20 cookies × 2.5 dollars = 50 dollars\\n\\n**Step 3: Total daily revenue**\\n67.5 + 50 = 117.5 dollars\\n\\n**Step 4: Revenue over 5 days**\\n117.5 × 5 = 587.5 dollars\\n\\nThe answer is 587.5.\"}],\"container\":null,\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"stop_details\":null,\"usage\":{\"input_tokens\":166,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"cache_creation\":{\"ephemeral_5m_input_tokens\":0,\"ephemeral_1h_input_tokens\":0},\"output_tokens\":241,\"output_tokens_details\":{\"thinking_tokens\":46},\"service_tier\":\"standard\",\"inference_geo\":\"global\",\"speed\":\"standard\"},\"diagnostics\":null}"
+    }
+  ]
+}
