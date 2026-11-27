@@ -38,7 +38,7 @@ IS1–IS4 (10b's trace). The paper describes no inspection tool or demo; all of 
 | 10a | `arc show --store DIR` | ~300 | `crates/arc-cli/src/{show,args,lib}.rs`, `crates/arc-cli/tests/*show*`, a call-site listing in `crates/arc-build/src/narration.rs`, a read path in `crates/arc-build/src/store.rs` (manager's OK needed, see A2), D69 (a) in `docs/ARCHITECTURE.md` | now |
 | 10b1 | seed and variants, `scripts/showcase`, run record, report generator | ~250 (shell + Python) | `demo/showcase/*`, `scripts/showcase`, `scripts/lib/showcase_report.py`, `scripts/tests/showcase.test.sh` | now (no Rust file; independent of 08g) |
 | 10b2 | `arc serve --trace LEVEL`, `arc build --print-tests` and `--judge-committee`, `arc calibrate`, `arc solve`, B7 if Q1 = (a) | ~480 (split into two assignments, "10b2 detail") | `crates/arc-cli/src/{serve,build,args,lib,calibrate,solve,trace}.rs`, `crates/arc-cli/tests/*`, serve spans in `crates/arc-serve/src/flow.rs`, a read-only key-scoring entry for an inspected store in `crates/arc-serve/src/select.rs` (B6), the recording setting in `crates/arc-serve/src/session.rs` (B7), `scripts/showcase` and its test for B3' (after #236; manager 2026-11-27) (with `tracing` added to `crates/arc-serve/Cargo.toml` from `[workspace.dependencies]`, D66's features), test cases on `BuildOutcome` in `crates/arc-build`, D69 (b) | after 08g #227 |
-| 10c | the recorded live run; `e2e_mvp` on its fixtures; the worst-case test | ~150 + fixtures | `crates/arc-cli/tests/e2e_mvp.rs`, `crates/arc-cli/tests/fixtures/mvp/*`, D69 (c) | after 10b1, 10b2, Q1 and the user's go |
+| 10c | the recorded live run; `e2e_mvp` on its fixtures; the worst-case test | ~250 test lines + fixtures (10c detail) | `crates/arc-cli/tests/e2e_mvp.rs`, `crates/arc-cli/tests/fixtures/mvp/*`, D69 (c) | after 10b1, 10b2, Q1 and the user's go |
 
 ## 10a: `arc show`
 
@@ -805,7 +805,10 @@ print lines that end in spaces and C2 compares them byte for byte.
   if its record is committed with it: 01 `outcome hit`, answer 437.5; 02 hit, 680; 03 hit,
   437.5; 04 hit, 181.5 (answers compared as decimals); 05 `outcome fallback
   reason=unexplained-number`; 06 `outcome fallback reason=not-equivalent`; 07 `outcome fallback
-  reason=below-threshold`. The path from each serve's own `--trace info` stderr: an
+  reason=below-threshold`, where 05 may instead be `reason=value-not-in-question` (B2's table
+  allows both; PLAN asks only that near misses fall back, but the reason shows which gate
+  refused). The path from the test's own replay stderr (stderr is not committed) of each serve's
+  `--trace info`: an
   `equivalence` span for 03, 04 and 06, none for 01, 02, 05 and 07 (B3''s token, the same rule
   as `showcase_report.py`'s `path_of`). Fallback answers are not part of the pass (S's text).
 - [ ] The test fails when a serve fixture is removed or a recorded answer is changed (the tests
@@ -820,13 +823,20 @@ C3 table with each exact maximum in micro-USD, and fails unless:
   S 1 KiB $0.361, T 3 KiB $0.0135; the exact arithmetic values are $0.442112, $0.9647616,
   $0.3610112, $0.0135168 when the counted prompt is exactly the stated bytes, plus 4,096 for a
   structured call); the requests are built so their counted size is the stated one;
-- [ ] `BUILD_CAP_USD` ≤ D43's default `max_build_cost` and `SERVE_CAP_USD` ≤ E6's default
-  per-serve cap (read from the code's defaults, not restated), and `SOLVE_CAP_USD` ≤ `arc
+- [ ] `BUILD_CAP_USD` ≤ D43's default `max_build_cost` (`arc-build`'s `BuilderConfig`
+  default) and `SERVE_CAP_USD` ≤ E6's default per-serve cap (`arc-cli`'s
+  `DEFAULT_MAX_SERVE_COST_USD` is crate-private, so read it from `arc serve --help`'s printed
+  default or expose nothing new and parse that line); neither value is restated in the test, and `SOLVE_CAP_USD` ≤ `arc
   solve`'s maximum;
 - [ ] the printed hard bound `SOLVE_CAP_USD + BUILD_CAP_USD + SERVE_COUNT × SERVE_CAP_USD` is
   $12.00 for the committed `caps.env`;
 - [ ] the uncapped build sum from `PipelineCaps::default()` (C3's formula) is printed and is
   above the hard bound (the call caps do not bound the money; the cost caps do).
+
+**C1 and C4 status.** C1 is done (the manager's run above). C4 is the manager's: the live run
+wrote `report.html` in its `RUN_DIR` (68 KiB, B4's generator), which the manager publishes; 10c
+adds no report code. `e2e_mvp` checks only that its replay run writes `report.html` (exit 0
+covers it). Q1 is answered (a), so C2's (b)/(c) branch does not apply.
 
 **D69 (c)** (one paragraph appended to the D69 row): the recording's layout and what is
 committed (C2a, paths rewritten, no store, no argv/stderr); `e2e_mvp` drives `scripts/showcase`
