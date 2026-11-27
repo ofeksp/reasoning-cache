@@ -48,7 +48,7 @@ indexmap = "2.14.2"
 # Unicode general category (Cf check on B-written descriptions, D37). Already in the tree via
 # `url` -> `idna`; data compiled in, no network.
 icu_properties = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
-jiff = { version = "0.2.43", default-features = false, features = ["serde", "std"] }
+jiff = { version = "1.0.2", default-features = false, features = ["serde", "std"] }
 pollster = "1.0.3"
 # Token pass of the D30 source gate; `span-locations` gives line/column for `SourceError`.
 proc-macro2 = { version = "1.0.107", default-features = false, features = ["span-locations"] }
