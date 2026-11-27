@@ -539,7 +539,8 @@ fn worst_case(
 /// requests, printed for the manager to quote. With no re-asks (A7 as amended) every call of
 /// the plan is one request, and B's carried artifacts are padded to the reply cap at their
 /// largest as sent (every byte a six-byte escape), so this is a bound on the plan. It also
-/// shows why the reply cap is 4 KiB: at 6 KiB the condition fails.
+/// shows the reply cap's margin: at 8 KiB the condition fails (6 KiB did too while B's Phases
+/// 1-4 were billed as cache writes, before D70 c).
 #[tokio::test(flavor = "multi_thread")]
 async fn worst_case_fits_the_cap() {
     let r = fake_run(&BASE, &happy(|_| usage(100, 20))).await;
@@ -563,10 +564,10 @@ async fn worst_case_fits_the_cap() {
         spend + largest <= live_lite::LIVE_LITE_CAP,
         "worst-case spend {spend} + largest reservation {largest}"
     );
-    let (spend6, largest6, _, _) = worst_case(&r.run.steps, &reqs, 6 * 1024);
+    let (spend8, largest8, _, _) = worst_case(&r.run.steps, &reqs, 8 * 1024);
     assert!(
-        spend6 + largest6 > live_lite::LIVE_LITE_CAP,
-        "a 6 KiB cap would fit too: {spend6} + {largest6}"
+        spend8 + largest8 > live_lite::LIVE_LITE_CAP,
+        "an 8 KiB cap would fit too: {spend8} + {largest8}"
     );
 }
 
