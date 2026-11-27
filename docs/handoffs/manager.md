@@ -5,7 +5,7 @@ in flight and not yet captured by `PLAN.md`, `ARCHITECTURE.md` or the milestone 
 manager can be compacted or respawned without losing state. Update it once per milestone and at
 compaction checkpoints (`docs/ORCHESTRATION.md`, Manager).
 
-Last updated: 2026-11-27, 08e2 #217, M5/10a #222 (arc show), 09a #218 merged (main a35cf03). In flight: 08f1 #223 (lead a72d8f8c, then 08f2); cleanup lead 2 (aec4f8ec): finish 09b #219 (merge main, gate, push), then 09c (B1 seed-render check in Phase 3, moves arc-serve renderer + same_words into arc-build; not arc-serve/src/log*), add its label m5-09c when the PR exists. Next: 08g when 08f merges (G1-G5 + Codex B4, M8 + assign the D67 b LaTeX Follow-up row, must fix before 10c); then 10b. 09b timing (156.5 s under load) to re-measure with free slots. Tooling idea: per-agent scratchpad for Codex logs / PR bodies (shared scratchpad caused #217 body overwrite and Codex log clobbering). Actions over cap: CI off, local gates only.
+Last updated: 2026-11-27, merged since the last checkpoint: 09b #219, 09c #225 (B1 closed), 08f1 #223, 08f2 #226 (main d26b621). In flight: 08g #227 (replacement lead from the 08g/08f1/08f2/09c handoffs; r1a done incl. the LaTeX scan fix; r1b next). Next: M5/10b after 08g, then 10c (bring the user the exact worst-case cost; seed uses shortest-form numerals and scalar values, D68 d). Process notes: mark-ready accepts only tokens `r<digits>` (two leads briefed `r1a`; wait-pr accepts more) — tooling fix; shared scratchpad clobbered PR bodies (#217) and Codex logs — keep them in each agent's worktree; a 09c implementer ran clean-targets mid-slice (freed 146 GB; rule says never while slice tasks run). Actions over cap: CI off, local gates only.
 
 ## RESTART POINT 2026-11-26 (after the orchestration round; next session starts fresh with /manager)
 The user's order (2026-11-26): orchestration work first, then restart the session, then M5.
@@ -320,8 +320,7 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
 - **Active lead assignments** for `scripts/watch-leads` (label=pr:<n>|branch:<b>@<start epoch>):
   add one line per lead when spawning it, remove it at merge. Keep them in this
   paragraph (no blank line before them): `scripts/manager-status` reads them from here.
-  m5-08f=pr:223@1795731000
-  m5-09b=pr:219@1795739147
+  m5-08g=pr:227@1795761399
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user
