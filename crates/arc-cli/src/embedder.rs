@@ -42,10 +42,39 @@ pub(crate) struct Selected {
     pub(crate) line: String,
 }
 
+/// The flags that select an embedder (D63 a): `arc build`'s, and `arc serve`'s (M5/08g G1,
+/// which records nothing).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Choice<'a> {
+    /// `--embedder`, resolved.
+    pub(crate) source: EmbedderSource,
+    /// `--replay DIR`.
+    pub(crate) replay: Option<&'a Path>,
+    /// `--embedding-dim`.
+    pub(crate) dim: usize,
+    /// `--record-embeddings DIR` (`arc build` only).
+    pub(crate) record: Option<&'a Path>,
+}
+
+impl<'a> From<&'a BuildArgs> for Choice<'a> {
+    fn from(args: &'a BuildArgs) -> Self {
+        Self {
+            source: args.embedder,
+            replay: args.replay.as_deref(),
+            dim: args.embedding_dim,
+            record: args.record_embeddings.as_deref(),
+        }
+    }
+}
+
 /// Sets up the run's embedder for a build into the store directory: [`setup`] in `arc build`;
 /// tests inject one (a fake that loads, a slow loader).
 pub(crate) type Setup<'a> =
     &'a dyn Fn(&BuildArgs, &Path, &dyn Fn(&str) -> Option<String>) -> Result<Selected, String>;
+
+/// Sets up `arc serve`'s embedder (M5/08g G1, D63): [`setup_serve`]; tests inject one.
+pub(crate) type ServeSetup<'a> =
+    &'a dyn Fn(&Choice<'_>, &dyn Fn(&str) -> Option<String>) -> Result<Selected, String>;
 
 /// The embedder `args` select (D63 a, g) for a build into `store_dir`. Errors are escaped
 /// messages; the caller adds that nothing was sent and exits 1.
@@ -54,14 +83,38 @@ pub(crate) fn setup(
     store_dir: &Path,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Selected, String> {
-    match args.embedder {
-        EmbedderSource::Recorded => recorded(args),
+    select(&Choice::from(args), Some(store_dir), lookup)
+}
+
+/// The embedder of `arc serve` (D63 as for `arc build`, without recording).
+pub(crate) fn setup_serve(
+    choice: &Choice<'_>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Selected, String> {
+    select(
+        &Choice {
+            record: None,
+            ..*choice
+        },
+        None,
+        lookup,
+    )
+}
+
+/// [`setup`]'s rule; `store_dir` is checked against `--record-embeddings` when recording.
+fn select(
+    choice: &Choice<'_>,
+    store_dir: Option<&Path>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Selected, String> {
+    match choice.source {
+        EmbedderSource::Recorded => recorded(choice),
         EmbedderSource::Gemma => {
             let (dir, shown) = gemma_dir(lookup)?;
-            if let Some(records) = &args.record_embeddings {
+            if let (Some(records), Some(store_dir)) = (choice.record, store_dir) {
                 check_records_location(records, &dir, store_dir)?;
             }
-            real::gemma(args, &dir, &shown)
+            real::gemma(choice, &dir, &shown)
         }
     }
 }
@@ -162,12 +215,11 @@ pub(crate) fn embed_error(e: &EmbedError) -> String {
 }
 
 /// `--embedder recorded`: `<replay DIR>/embeddings/` under the pinned profile of the dimension.
-fn recorded(args: &BuildArgs) -> Result<Selected, String> {
+fn recorded(args: &Choice<'_>) -> Result<Selected, String> {
     let replay = args
         .replay
-        .as_deref()
         .ok_or("--embedder recorded needs --replay DIR")?;
-    let profile = EmbeddingProfile::pinned_gemma(args.embedding_dim)
+    let profile = EmbeddingProfile::pinned_gemma(args.dim)
         .map_err(|e| format!("embedding profile: {}", safe_chain(&e)))?;
     let dir = replay.join(EMBEDDINGS_DIR);
     let embedder = RecordedEmbedder::open(&dir, &profile).map_err(|e| {
@@ -181,7 +233,7 @@ fn recorded(args: &BuildArgs) -> Result<Selected, String> {
         "embedder: recorded vectors from {} (profile {}, dim {})",
         safe_path(&dir),
         profile.id().short(),
-        args.embedding_dim
+        args.dim
     );
     Ok(Selected {
         embedder: Arc::new(embedder),
@@ -203,7 +255,7 @@ fn recorded(args: &BuildArgs) -> Result<Selected, String> {
         reason = "only the real embedder records; its unit test runs in every build"
     )
 )]
-pub(crate) fn recording_reuses_records(args: &BuildArgs) -> bool {
+pub(crate) fn recording_reuses_records(args: &Choice<'_>) -> bool {
     args.replay.is_some()
 }
 
@@ -239,16 +291,15 @@ mod real {
     use arc_build::display_safe;
     use arc_embed::{Embedder, GemmaConfig, GemmaEmbedder, MODEL_ID, RecordingEmbedder};
 
-    use super::{DEFAULT_GEMMA_DIR, GEMMA_DIR_ENV, Selected};
-    use crate::args::BuildArgs;
+    use super::{Choice, DEFAULT_GEMMA_DIR, GEMMA_DIR_ENV, Selected};
     use crate::build::{safe_chain, safe_path};
 
     /// `--embedder gemma`: loads the pinned weights from `dir` (shown as `shown`), then wraps
     /// them in a recorder with `--record-embeddings`.
-    pub(super) fn gemma(args: &BuildArgs, dir: &Path, shown: &str) -> Result<Selected, String> {
+    pub(super) fn gemma(args: &Choice<'_>, dir: &Path, shown: &str) -> Result<Selected, String> {
         // Only the compiled-in pins (D63 b): never `with_checksum_file` or `with_sha256`.
         let config = GemmaConfig::pinned()
-            .and_then(|c| c.with_dim(args.embedding_dim))
+            .and_then(|c| c.with_dim(args.dim))
             .map_err(|e| format!("embedder config: {}", safe_chain(&e)))?;
         let start = std::time::Instant::now();
         let model = GemmaEmbedder::from_dir(dir, config).map_err(|e| {
@@ -262,7 +313,7 @@ mod real {
         })?;
         let elapsed = start.elapsed();
         let profile = model.profile();
-        let (embedder, recording): (Arc<dyn Embedder>, String) = match &args.record_embeddings {
+        let (embedder, recording): (Arc<dyn Embedder>, String) = match args.record {
             None => (Arc::new(model), String::new()),
             Some(records) => {
                 create_records_dir(records)?;
@@ -288,7 +339,7 @@ mod real {
             "embedder: gemma {MODEL_ID} (profile {}, dim {}) from {shown}, loaded in {:.2} \
              s{recording}",
             profile.id().short(),
-            args.embedding_dim,
+            args.dim,
             elapsed.as_secs_f64()
         );
         let identity = arc_build::EmbedderIdentity::of(&profile);
@@ -355,11 +406,10 @@ mod real {
 mod real {
     use std::path::Path;
 
-    use super::Selected;
-    use crate::args::BuildArgs;
+    use super::{Choice, Selected};
 
     /// `--embedder gemma` is refused, naming the feature (and, on aarch64 Linux, why).
-    pub(super) fn gemma(_args: &BuildArgs, _dir: &Path, _shown: &str) -> Result<Selected, String> {
+    pub(super) fn gemma(_args: &Choice<'_>, _dir: &Path, _shown: &str) -> Result<Selected, String> {
         let why = if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
             "on aarch64 Linux the real embedder is left out even with the `gemma` feature, \
              because candle's gemm-f16 does not compile there"
@@ -393,6 +443,7 @@ mod tests {
             embedding_dim: 768,
             record_embeddings: None,
             trace: None,
+            source_model: None,
         }
     }
 
@@ -538,9 +589,9 @@ mod tests {
     #[test]
     fn only_a_replayed_recording_reuses_records() {
         let mut a = args(EmbedderSource::Gemma, None);
-        assert!(!recording_reuses_records(&a));
+        assert!(!recording_reuses_records(&Choice::from(&a)));
         a.replay = Some("r".into());
-        assert!(recording_reuses_records(&a));
+        assert!(recording_reuses_records(&Choice::from(&a)));
     }
 
     /// Rust r1 minor, tests m1: each record error is printed from its own fields, every path

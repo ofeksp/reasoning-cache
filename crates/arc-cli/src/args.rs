@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use arc_build::display_safe;
 use arc_embed::{EMBEDDING_DIM, MATRYOSHKA_DIMS};
+use arc_serve::MaxServeCost;
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{Arg, ArgAction, ArgMatches, Command as ClapCommand, value_parser};
 
@@ -16,8 +17,13 @@ usage:
   arc                 print the model role table
   arc build --query FILE --transcript FILE --golden FILE [--store DIR] [--replay DIR] [--primitives]
             [--embedder gemma|recorded] [--embedding-dim 768|512|256|128] [--record-embeddings DIR]
-            [--trace error|warn|info|debug|trace]
+            [--trace error|warn|info|debug|trace] [--source-model ID]
   arc build --help    explain the build options
+  arc serve --question FILE --store DIR --calibration FILE [--replay DIR]
+            [--embedder gemma|recorded] [--embedding-dim 768|512|256|128] [--max-serve-cost USD]
+            [--log-raw-question]
+                      answer a question from a built cache, or from the source model
+  arc serve --help    explain the serve options
   arc show --store DIR
                       print the cache saved in DIR (functions, entry points, provenance)
   arc show --help     explain the output format
@@ -38,7 +44,7 @@ arc build: build a reasoning cache from one solved example (paper §2.2.1)
 
 usage: arc build --query FILE --transcript FILE --golden FILE [--store DIR] [--replay DIR] [--primitives]
                  [--embedder gemma|recorded] [--embedding-dim 768|512|256|128]
-                 [--record-embeddings DIR] [--trace LEVEL]
+                 [--record-embeddings DIR] [--trace LEVEL] [--source-model ID]
 
   --query FILE       the user input (UTF-8, at most the builder's max_query_bytes)
   --transcript FILE  the source model's visible solution (at most max_transcript_bytes)
@@ -71,6 +77,11 @@ usage: arc build --query FILE --transcript FILE --golden FILE [--store DIR] [--r
                      time when it closes) to stderr at LEVEL: error, warn, info, debug or
                      trace. ARC_TRACE=LEVEL does the same; the flag wins. Off by default. Only
                      ids, counts, durations and fixed names: never prompts, replies or keys
+  --source-model ID  the model that wrote --transcript (S), recorded in the cache's
+                     provenance as given (default: unknown); [A-Za-z0-9._:-], 1 to 64
+                     characters; refused when it holds an Anthropic key marker (sk-ant-,
+                     x-api-key) or a Hugging Face token (hf_ then 20 or more letters or
+                     digits); a refused value is not shown
 
 Without --replay the build is paid: it needs ARC_LIVE=1, ANTHROPIC_API_KEY and ARC_BUDGET_USD
 (the budget guard), and the build's own cost cap applies on top. It compiles model-written Rust
@@ -105,6 +116,43 @@ description when the cache is loaded. The similarity thresholds (do/load and ent
 are not yet calibrated for the real embedder (D8).
 ";
 
+/// `arc serve --help` (D67 f, M5/08g G1).
+pub(crate) const SERVE_HELP: &str = "\
+arc serve: answer a question from a built cache, or from the source model (paper §2.2.2)
+
+usage: arc serve --question FILE --store DIR --calibration FILE [--replay DIR]
+                 [--embedder gemma|recorded] [--embedding-dim 768|512|256|128]
+                 [--max-serve-cost USD] [--log-raw-question]
+
+  --question FILE     the question (UTF-8, at most the builder's max_query_bytes)
+  --store DIR         the cache `arc build` saved (signed with this user's store key)
+  --calibration FILE  the similarity threshold and margin for the embedder's profile
+                      (at most 64 KiB). On a live serve the file must be owned by you and
+                      not group or world writable, must not be a symlink, and its directory
+                      must be owned by you or root and not group or world writable (unless
+                      sticky): its values decide which questions reach paid calls
+  --replay DIR        free: answer every model call from the fixtures in DIR; a missing
+                      fixture is an error, never a live call
+  --embedder SOURCE   gemma (default without --replay) or recorded (default with --replay;
+                      only with --replay), as for arc build
+  --embedding-dim N   768 (default), 512, 256 or 128, as for arc build
+  --max-serve-cost USD
+                      what one serve may spend in all, the source model included, as a
+                      decimal number of dollars (default 0.50; at most 200)
+  --log-raw-question  also keep raw text in the serve log: the question, T's extracted
+                      values, T's equivalence differences, a cache fault's detail and the
+                      source model's answer line (default: only a keyed digest of the
+                      question, and none of the rest)
+
+Without --replay the serve is paid: it needs ARC_LIVE=1, ANTHROPIC_API_KEY and ARC_BUDGET_USD
+(the budget guard), and --max-serve-cost applies on top. Every check runs before anything is
+sent. The store must not be, contain or lie inside the serve log's directory
+(<state dir>/reasoning-cache/serve-log).
+
+Exit status: 0 when an answer was served (from the cache or the source model), 1 for a setup,
+load or source-model error, 2 on a usage error, 130 after Ctrl-C or SIGTERM.
+";
+
 /// What to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -120,7 +168,35 @@ pub(crate) enum Command {
     ContainerContext(PathBuf),
     /// `arc show …` (M5/10a, D69 a).
     Show(ShowArgs),
+    /// `arc serve --help`.
+    ServeHelp,
+    /// `arc serve …` (M5/08g, D67 f).
+    Serve(ServeArgs),
 }
+
+/// The arguments of `arc serve` (M5/08g G1; D53 a's flag rules).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ServeArgs {
+    /// `--question FILE`.
+    pub(crate) question: PathBuf,
+    /// `--store DIR`.
+    pub(crate) store: PathBuf,
+    /// `--calibration FILE`.
+    pub(crate) calibration: PathBuf,
+    /// `--replay DIR`; `None`: the paid client, behind the live gating.
+    pub(crate) replay: Option<PathBuf>,
+    /// `--embedder`, resolved as for `arc build` (D63 a).
+    pub(crate) embedder: EmbedderSource,
+    /// `--embedding-dim` (D63 c).
+    pub(crate) embedding_dim: usize,
+    /// `--max-serve-cost USD`, default [`DEFAULT_MAX_SERVE_COST_USD`] (E6).
+    pub(crate) max_serve_cost: MaxServeCost,
+    /// `--log-raw-question` (F2).
+    pub(crate) log_raw_question: bool,
+}
+
+/// The default per-serve cap in dollars (E6; the manager, 2026-11-25).
+pub(crate) const DEFAULT_MAX_SERVE_COST_USD: f64 = 0.50;
 
 /// `arc show --help`, or `arc show --store DIR`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,6 +230,9 @@ pub(crate) struct BuildArgs {
     pub(crate) record_embeddings: Option<PathBuf>,
     /// `--trace LEVEL` (D66); `ARC_TRACE` is read only when it is absent.
     pub(crate) trace: Option<tracing::Level>,
+    /// `--source-model ID` (M5/08g G3): S's model as declared, checked at parse time
+    /// ([`source_model`]); `None`: the provenance says `unknown`.
+    pub(crate) source_model: Option<String>,
 }
 
 /// Where `arc build`'s vectors come from (D63 a). The fake has no spelling.
@@ -172,7 +251,7 @@ pub(crate) struct UsageError(String);
 
 /// The value flags of `arc build`, only to register them: [`parse_build`] reads each value by
 /// name.
-const BUILD_VALUE_FLAGS: [&str; 9] = [
+const BUILD_VALUE_FLAGS: [&str; 10] = [
     "query",
     "transcript",
     "golden",
@@ -182,7 +261,38 @@ const BUILD_VALUE_FLAGS: [&str; 9] = [
     "embedding-dim",
     "record-embeddings",
     "trace",
+    "source-model",
 ];
+
+/// The value flags of `arc serve` (M5/08g G1), registered like [`BUILD_VALUE_FLAGS`].
+const SERVE_VALUE_FLAGS: [&str; 7] = [
+    "question",
+    "store",
+    "calibration",
+    "replay",
+    "embedder",
+    "embedding-dim",
+    "max-serve-cost",
+];
+
+/// Value flags whose value is never echoed in a message (M5/08g G3: a source model id may be
+/// a pasted credential).
+const HIDDEN_VALUE_FLAGS: [&str; 1] = ["source-model"];
+
+/// `value` as a message may show it: escaped, or `(not shown)` for a [`HIDDEN_VALUE_FLAGS`]
+/// flag, and for a value that is itself such a flag, its value perhaps attached (`--query
+/// --source-model=ID` names `--source-model=ID` as `--query`'s value; 08g Codex r1a 2).
+fn shown(name: &str, value: &OsStr) -> String {
+    let bytes = value.as_encoded_bytes();
+    let hidden_flag = HIDDEN_VALUE_FLAGS
+        .iter()
+        .any(|h| bytes.starts_with(format!("--{h}").as_bytes()));
+    if HIDDEN_VALUE_FLAGS.contains(&name) || hidden_flag {
+        "(not shown)".to_owned()
+    } else {
+        safe_os(value)
+    }
+}
 
 fn usage(message: String) -> UsageError {
     UsageError(message)
@@ -232,6 +342,14 @@ fn command() -> ClapCommand {
     );
     let container_context =
         base("container-context").arg(Arg::new("dir").value_parser(value_parser!(OsString)));
+    let serve = SERVE_VALUE_FLAGS.into_iter().fold(
+        base("serve").arg(
+            Arg::new("log-raw-question")
+                .long("log-raw-question")
+                .action(ArgAction::Count),
+        ),
+        |cmd, name| cmd.arg(value_flag(name)),
+    );
     base("arc")
         .no_binary_name(true)
         .allow_external_subcommands(true)
@@ -239,6 +357,7 @@ fn command() -> ClapCommand {
         .subcommand(build)
         .subcommand(container_context)
         .subcommand(base("show").arg(value_flag("store")))
+        .subcommand(serve)
 }
 
 /// A clap error as our message (D53 a, amended M5/08a): clap's own text is never shown, only
@@ -257,7 +376,8 @@ fn clap_error(e: clap::Error) -> UsageError {
         (ErrorKind::UnknownArgument, Some(arg)) => {
             format!("unexpected argument {}", display_safe(arg))
         }
-        // `--primitives=x`: clap names a counted flag `--primitives...`.
+        // `--primitives=x` (or `--log-raw-question=x`): clap names a counted flag
+        // `--primitives...`.
         (ErrorKind::TooManyValues, Some(arg)) => format!(
             "{} takes no value",
             display_safe(arg.trim_end_matches("..."))
@@ -281,6 +401,9 @@ fn clap_error(e: clap::Error) -> UsageError {
 ///   arguments (`arc - build …` would drop the build).
 /// - The first argument before the subcommand that is not a flag must name a subcommand: an
 ///   unknown one is refused here, named and escaped (clap names no non-UTF-8 one).
+/// - A flag before the subcommand that `arc` itself does not take (only `-h`/`--help`) is
+///   refused here, naming the flag alone: skipped, its separated value would be taken as the
+///   subcommand and named (`arc --source-model TOKEN build` echoed TOKEN, 08g Codex r4 C1).
 fn check_raw(cmd: &ClapCommand, args: &[OsString]) -> Result<(), UsageError> {
     let mut cmd = cmd;
     let mut rest = args.iter();
@@ -301,6 +424,9 @@ fn check_raw(cmd: &ClapCommand, args: &[OsString]) -> Result<(), UsageError> {
                 .ok_or_else(|| usage(format!("unknown subcommand {}", safe_os(arg))))?;
             continue;
         }
+        if top {
+            unknown_top_flag(cmd, arg)?;
+        }
         let Some(name) = arg.to_str().and_then(|a| a.strip_prefix("--")) else {
             continue;
         };
@@ -318,11 +444,36 @@ fn check_raw(cmd: &ClapCommand, args: &[OsString]) -> Result<(), UsageError> {
             return Err(usage(format!(
                 "--{name}: the value {} looks like a flag; give --{name} a value, or write \
                  --{name}=VALUE for a value that starts with --",
-                safe_os(value),
+                shown(name, value),
             )));
         }
     }
     Ok(())
+}
+
+/// `arg` (a flag before the subcommand) refused unless `cmd` takes it: a long flag by its
+/// name (before any `=`), a short cluster by each of its letters. Only the flag is named,
+/// escaped (as clap would): never an attached value.
+fn unknown_top_flag(cmd: &ClapCommand, arg: &OsStr) -> Result<(), UsageError> {
+    let text = arg.to_string_lossy();
+    if let Some(long) = text.strip_prefix("--") {
+        let name = long.split_once('=').map_or(long, |(name, _)| name);
+        if cmd.get_arguments().any(|a| a.get_long() == Some(name)) {
+            return Ok(());
+        }
+        return Err(usage(format!("unknown flag --{}", display_safe(name))));
+    }
+    let shorts = text.strip_prefix('-').unwrap_or_default();
+    match shorts
+        .chars()
+        .find(|c| !cmd.get_arguments().any(|a| a.get_short() == Some(*c)))
+    {
+        Some(c) => Err(usage(format!(
+            "unknown flag -{}",
+            display_safe(c.encode_utf8(&mut [0; 4]))
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// An id the matches do not hold: a parser bug, an error and never "absent".
@@ -355,7 +506,7 @@ fn single_value(m: &ArgMatches, name: &str) -> Result<Option<String>, UsageError
     value.to_str().map(|v| Some(v.to_owned())).ok_or_else(|| {
         usage(format!(
             "--{name}: the value is not valid UTF-8: {}",
-            safe_os(value)
+            shown(name, value)
         ))
     })
 }
@@ -378,6 +529,7 @@ pub(crate) fn parse(args: Vec<OsString>) -> Result<Command, UsageError> {
         None if help => Ok(Command::Help),
         None => Ok(Command::Roles),
         Some(("build", m)) => parse_build(m, help),
+        Some(("serve", m)) => parse_serve(m, help),
         Some(("container-context", m)) => {
             let dir = m
                 .try_get_one::<OsString>("dir")
@@ -424,6 +576,7 @@ fn parse_build(m: &ArgMatches, top_help: bool) -> Result<Command, UsageError> {
     let dim = single_value(m, "embedding-dim")?;
     let record = single_value(m, "record-embeddings")?;
     let trace = single_value(m, "trace")?;
+    let source = single_value(m, "source-model")?;
     let primitives = match count(m, "primitives")? {
         0 => false,
         1 => true,
@@ -433,6 +586,7 @@ fn parse_build(m: &ArgMatches, top_help: bool) -> Result<Command, UsageError> {
         let embedder = embedder_source(embedder.as_deref(), replay.is_some())?;
         let embedding_dim = embedding_dim(dim.as_deref())?;
         let trace = trace_level(trace.as_deref())?;
+        source_model(source.as_deref())?;
         if record.is_some() && embedder != EmbedderSource::Gemma {
             return Err(usage(
                 "--record-embeddings records what the real model computes, so it needs \
@@ -471,7 +625,120 @@ fn parse_build(m: &ArgMatches, top_help: bool) -> Result<Command, UsageError> {
         embedding_dim,
         record_embeddings: record.map(PathBuf::from),
         trace,
+        source_model: source,
     }))
+}
+
+/// `arc serve …` (M5/08g G1); `top_help`: `arc -h serve …`, answered with the usage. As for
+/// `build`, every value is checked before help is answered.
+fn parse_serve(m: &ArgMatches, top_help: bool) -> Result<Command, UsageError> {
+    let help = count(m, "help")? > 0;
+    let question = single_value(m, "question")?;
+    let store = single_value(m, "store")?;
+    let calibration = single_value(m, "calibration")?;
+    let replay = single_value(m, "replay")?;
+    let embedder = single_value(m, "embedder")?;
+    let dim = single_value(m, "embedding-dim")?;
+    let cost = single_value(m, "max-serve-cost")?;
+    let log_raw_question = match count(m, "log-raw-question")? {
+        0 => false,
+        1 => true,
+        _ => return Err(usage("--log-raw-question given more than once".to_owned())),
+    };
+    let embedder = embedder_source(embedder.as_deref(), replay.is_some())?;
+    let embedding_dim = embedding_dim(dim.as_deref())?;
+    let max_serve_cost = max_serve_cost(cost.as_deref())?;
+    if top_help {
+        return Ok(Command::Help);
+    }
+    if help {
+        return Ok(Command::ServeHelp);
+    }
+    let required = |value: Option<String>, flag: &str| {
+        value
+            .map(PathBuf::from)
+            .ok_or_else(|| usage(format!("missing {flag}")))
+    };
+    Ok(Command::Serve(ServeArgs {
+        question: required(question, "--question FILE")?,
+        store: required(store, "--store DIR")?,
+        calibration: required(calibration, "--calibration FILE")?,
+        replay: replay.map(PathBuf::from),
+        embedder,
+        embedding_dim,
+        max_serve_cost,
+        log_raw_question,
+    }))
+}
+
+/// `--max-serve-cost USD` (M5/08g; E6): a plain decimal number of dollars (digits, optionally
+/// a `.` and more digits: no sign, exponent, `inf` or `nan`) that [`MaxServeCost::from_usd`]
+/// accepts; default [`DEFAULT_MAX_SERVE_COST_USD`].
+fn max_serve_cost(value: Option<&str>) -> Result<MaxServeCost, UsageError> {
+    let refused = |text: &str, e: &arc_serve::ServeError| {
+        usage(format!(
+            "--max-serve-cost: {} is refused: {}",
+            display_safe(text),
+            display_safe(&e.to_string())
+        ))
+    };
+    let Some(text) = value else {
+        return MaxServeCost::from_usd(DEFAULT_MAX_SERVE_COST_USD)
+            .map_err(|e| refused("the default", &e));
+    };
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, "0"));
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let usd = (digits(whole) && digits(fraction))
+        .then(|| text.parse::<f64>().ok())
+        .flatten()
+        .ok_or_else(|| {
+            usage(format!(
+                "--max-serve-cost: {} is not a decimal number of dollars (such as 0.50)",
+                display_safe(text)
+            ))
+        })?;
+    MaxServeCost::from_usd(usd).map_err(|e| refused(text, &e))
+}
+
+/// Fewest characters after `hf_` that make a Hugging Face token (F2's format, as the serve
+/// log's scan: theirs have 34).
+const HF_MIN_TAIL: usize = 20;
+
+/// `--source-model ID` (M5/08g G3): D67 b's id pattern `[A-Za-z0-9._:-]{1,64}`, and nothing
+/// that may hold a credential (`arc-llm`'s markers, or `hf_` followed by at least
+/// [`HF_MIN_TAIL`] letters or digits, F2's formats). The value is never echoed. The driver's
+/// own provenance check stays for library callers.
+fn source_model(value: Option<&str>) -> Result<(), UsageError> {
+    let Some(id) = value else {
+        return Ok(());
+    };
+    let pattern = (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b));
+    if !pattern {
+        return Err(usage(
+            "--source-model: the value (not shown) is not a model id of the form \
+             [A-Za-z0-9._:-]{1,64}"
+                .to_owned(),
+        ));
+    }
+    let bytes = id.as_bytes();
+    let hf_token = (0..bytes.len()).any(|i| {
+        bytes
+            .get(i..i + 3)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"hf_"))
+            && (bytes.get(i + 3..i + 3 + HF_MIN_TAIL))
+                .is_some_and(|t| t.iter().all(u8::is_ascii_alphanumeric))
+    });
+    if arc_llm::has_secret_marker(id) || hf_token {
+        return Err(usage(
+            "--source-model: the value (not shown) may hold a credential (an API key or \
+             token); pass the model's id"
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// `--trace`: one of the five lowercase level names (D66).
@@ -620,6 +887,7 @@ mod tests {
                 embedding_dim: EMBEDDING_DIM,
                 record_embeddings: None,
                 trace: None,
+                source_model: None,
             }
         );
         let mut list = REQUIRED.to_vec();
@@ -1003,6 +1271,7 @@ mod tests {
             "--embedding-dim",
             "--record-embeddings",
             "--trace",
+            "--source-model",
         ] {
             let mut list = args(&["build"]);
             list.extend([OsString::from(flag), os(b"\xfe")]);
@@ -1035,6 +1304,7 @@ mod tests {
             "--embedding-dim",
             "--record-embeddings",
             "--trace",
+            "--source-model",
         ] {
             let attached = format!("{flag}=b");
             let mut list = vec!["build"];
@@ -1315,5 +1585,258 @@ mod tests {
         let e = parse(vec!["show".into(), "--store".into(), bad]).unwrap_err();
         assert!(e.to_string().contains("not valid UTF-8"), "{e}");
         assert!(USAGE.contains("arc show --store DIR"));
+    }
+
+    const SERVE: [&str; 7] = [
+        "serve",
+        "--question",
+        "q",
+        "--store",
+        "s",
+        "--calibration",
+        "c",
+    ];
+
+    fn serve(list: &[&str]) -> ServeArgs {
+        match parse(args(list)).unwrap() {
+            Command::Serve(s) => s,
+            other => panic!("not a serve: {other:?}"),
+        }
+    }
+
+    /// M5/08g G1: the serve's flags, defaults and D53 a's rules (usage errors, exit 2).
+    #[test]
+    fn serve_usage_errors() {
+        let s = serve(&SERVE);
+        assert_eq!(s.question, PathBuf::from("q"));
+        assert_eq!(s.store, PathBuf::from("s"));
+        assert_eq!(s.calibration, PathBuf::from("c"));
+        assert_eq!(s.replay, None);
+        assert_eq!(s.embedder, EmbedderSource::Gemma);
+        assert_eq!(s.embedding_dim, EMBEDDING_DIM);
+        assert_eq!(s.max_serve_cost.get().0, 500_000);
+        assert!(!s.log_raw_question);
+        let mut list = SERVE.to_vec();
+        list.extend(["--replay", "r", "--embedding-dim=256", "--log-raw-question"]);
+        let s = serve(&list);
+        assert_eq!(s.replay, Some(PathBuf::from("r")));
+        assert_eq!(s.embedder, EmbedderSource::Recorded);
+        assert_eq!(s.embedding_dim, 256);
+        assert!(s.log_raw_question);
+        // Each required flag is required.
+        for (i, flag) in [
+            (1, "--question FILE"),
+            (3, "--store DIR"),
+            (5, "--calibration FILE"),
+        ] {
+            let mut list = SERVE.to_vec();
+            list.drain(i..i + 2);
+            assert_eq!(err(args(&list)), format!("missing {flag}"));
+        }
+        // `--embedder recorded` needs `--replay` (as for build).
+        let mut list = SERVE.to_vec();
+        list.extend(["--embedder", "recorded"]);
+        let e = err(args(&list));
+        assert!(e.contains("--replay"), "{e}");
+        // Repeats, attached or separated, and non-UTF-8 values.
+        for flag in [
+            "--question",
+            "--store",
+            "--calibration",
+            "--replay",
+            "--embedder",
+            "--embedding-dim",
+            "--max-serve-cost",
+        ] {
+            let attached = format!("{flag}=b");
+            let mut list = vec!["serve"];
+            list.extend([flag, "a", &attached]);
+            assert_eq!(err(args(&list)), format!("{flag} given more than once"));
+            let mut list = args(&["serve"]);
+            list.extend([OsString::from(flag), os(b"\xfe")]);
+            let e = err(list);
+            assert!(
+                e.starts_with(&format!("{flag}: the value is not valid UTF-8")),
+                "{e}"
+            );
+        }
+        let mut list = SERVE.to_vec();
+        list.extend(["--log-raw-question", "--log-raw-question"]);
+        assert_eq!(err(args(&list)), "--log-raw-question given more than once");
+        let mut list = SERVE.to_vec();
+        list.push("--log-raw-question=yes");
+        assert_eq!(err(args(&list)), "--log-raw-question takes no value");
+        // A separated value that looks like a flag, and a build-only flag.
+        let list = ["serve", "--question", "--store", "s", "--calibration", "c"];
+        assert!(err(args(&list)).contains("looks like a flag"));
+        let mut list = SERVE.to_vec();
+        list.extend(["--source-model", "m"]);
+        assert_eq!(err(args(&list)), "unknown flag --source-model");
+        // Help, after the values are checked.
+        assert_eq!(
+            parse(args(&["serve", "--help"])).unwrap(),
+            Command::ServeHelp
+        );
+        assert_eq!(parse(args(&["-h", "serve"])).unwrap(), Command::Help);
+        let mut list = SERVE.to_vec();
+        list.extend(["--embedding-dim", "7", "--help"]);
+        assert!(parse(args(&list)).is_err());
+    }
+
+    #[test]
+    fn serve_help_names_its_flags_and_rules() {
+        for needle in [
+            "--question FILE",
+            "--store DIR",
+            "--calibration FILE",
+            "--replay DIR",
+            "--max-serve-cost USD",
+            "--log-raw-question",
+            "default 0.50",
+            "must not be a symlink",
+            "ARC_LIVE=1",
+            "serve log",
+            "130",
+        ] {
+            assert!(SERVE_HELP.contains(needle), "{needle}");
+        }
+        assert!(USAGE.contains("arc serve --question FILE --store DIR --calibration FILE"));
+        assert!(BUILD_HELP.contains("--source-model ID"));
+    }
+
+    /// M5/08g G1, E6: `--max-serve-cost USD` is a plain decimal number that
+    /// `MaxServeCost::from_usd` accepts; anything else is a usage error.
+    #[test]
+    fn max_serve_cost_usage_errors() {
+        for (text, micro) in [
+            ("0.5", 500_000),
+            ("1", 1_000_000),
+            ("200", 200_000_000),
+            ("0.000001", 1),
+            ("12.25", 12_250_000),
+        ] {
+            let mut list = SERVE.to_vec();
+            list.extend(["--max-serve-cost", text]);
+            assert_eq!(serve(&list).max_serve_cost.get().0, micro, "{text}");
+        }
+        for text in [
+            "abc", "-1", "+1", "1e-3", "1E2", "inf", "nan", ".5", "5.", "", " 1", "1 ", "0x10",
+            "1.2.3", "1,5",
+        ] {
+            let attached = format!("--max-serve-cost={text}");
+            let mut list = SERVE.to_vec();
+            list.push(&attached);
+            let e = err(args(&list));
+            assert!(
+                e.starts_with("--max-serve-cost:") && e.contains("not a decimal number"),
+                "{text:?}: {e}"
+            );
+        }
+        for text in ["0", "0.0", "0.0000001", "200.000001", "1000"] {
+            let mut list = SERVE.to_vec();
+            list.extend(["--max-serve-cost", text]);
+            let e = err(args(&list));
+            assert!(
+                e.starts_with(&format!("--max-serve-cost: {text} is refused:")),
+                "{text}: {e}"
+            );
+        }
+        let mut list = SERVE.to_vec();
+        list.extend(["--max-serve-cost", "1", "--max-serve-cost", "2"]);
+        assert_eq!(err(args(&list)), "--max-serve-cost given more than once");
+        let mut list = SERVE.to_vec();
+        list.extend(["--max-serve-cost", "1\u{1b}[31m"]);
+        assert!(!err(args(&list)).contains('\u{1b}'));
+    }
+
+    /// M5/08g G3: `--source-model` is D67 b's id pattern and never credential-shaped; a
+    /// refused value is never echoed, whatever the reason.
+    #[test]
+    fn source_model_is_checked_and_never_echoed() {
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--source-model", "claude-opus-4-1:2025.08_x"]);
+        assert_eq!(
+            build(&list).source_model.as_deref(),
+            Some("claude-opus-4-1:2025.08_x")
+        );
+        assert_eq!(build(&REQUIRED).source_model, None);
+        let long = "m".repeat(65);
+        let at_cap = "m".repeat(64);
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--source-model", &at_cap]);
+        assert_eq!(build(&list).source_model.as_deref(), Some(at_cap.as_str()));
+        let hf = format!("hf_{}", "a1B2".repeat(5));
+        let hf_long = format!("model-HF_{}", "x".repeat(34));
+        for bad in [
+            "a b",
+            "",
+            long.as_str(),
+            "m\u{7}",
+            "mod\u{e8}le",
+            "x/y",
+            "sk-ant-api03-abc",
+            "x-api-key",
+            hf.as_str(),
+            hf_long.as_str(),
+        ] {
+            let attached = format!("--source-model={bad}");
+            let mut list = REQUIRED.to_vec();
+            list.push(&attached);
+            let e = err(args(&list));
+            assert!(
+                e.starts_with("--source-model: the value (not shown)"),
+                "{bad:?}: {e}"
+            );
+            if !bad.is_empty() {
+                assert!(!e.contains(bad), "{bad:?} echoed: {e}");
+            }
+        }
+        // Short `hf_` names are not tokens.
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--source-model", "hf_model-7b"]);
+        assert_eq!(build(&list).source_model.as_deref(), Some("hf_model-7b"));
+        // The `hf_` boundary, after a prefix (08g review T-m5): 19 letters or digits pass,
+        // 20 are a token (literal lengths: the help text documents 20; r5 Codex 3).
+        let short = format!("model-hf_{}", "a".repeat(19));
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--source-model", &short]);
+        assert_eq!(build(&list).source_model.as_deref(), Some(short.as_str()));
+        let token = format!("model-hf_{}", "a".repeat(20));
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--source-model", &token]);
+        let e = err(args(&list));
+        assert!(e.contains("may hold a credential"), "{e}");
+        assert!(!e.contains(&token), "{e}");
+        // Not echoed as another flag's missing value (08g Codex r1a 2), nor in another
+        // subcommand where the flag is unknown, nor before the subcommand, attached or
+        // separated (08g Codex r4 C1: the value was taken as the subcommand and named).
+        for list in [
+            vec!["--source-model", "SYNTHETIC_SENTINEL", "build"],
+            vec!["--source-model", "SYNTHETIC_SENTINEL"],
+            vec!["--store", "SYNTHETIC_SENTINEL", "serve"],
+            vec!["-s", "SYNTHETIC_SENTINEL", "build"],
+            vec!["--help", "--source-model", "SYNTHETIC_SENTINEL", "build"],
+            vec!["build", "--query", "--source-model=SYNTHETIC_SENTINEL"],
+            vec!["build", "--store", "--source-model", "SYNTHETIC_SENTINEL"],
+            vec!["serve", "--source-model=SYNTHETIC_SENTINEL"],
+            vec!["show", "--source-model=SYNTHETIC_SENTINEL"],
+            vec!["--source-model=SYNTHETIC_SENTINEL"],
+        ] {
+            let e = err(args(&list));
+            assert!(!e.contains("SYNTHETIC_SENTINEL"), "{list:?}: {e}");
+        }
+        // Not echoed when it looks like a flag or is not UTF-8 either.
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--source-model", "--sk-ant-secret"]);
+        let e = err(args(&list));
+        assert!(!e.contains("sk-ant-secret"), "{e}");
+        let mut list = args(&REQUIRED);
+        list.extend([OsString::from("--source-model"), os(b"sk-ant-\xfe")]);
+        let e = err(list);
+        assert!(!e.contains("sk-ant"), "{e}");
+        // Checked before help is answered.
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--source-model", "a b", "--help"]);
+        assert!(parse(args(&list)).is_err());
     }
 }

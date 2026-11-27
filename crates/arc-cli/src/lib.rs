@@ -15,6 +15,7 @@ mod build;
 mod embedder;
 mod env;
 mod input;
+mod serve;
 mod show;
 mod trace;
 
@@ -24,7 +25,7 @@ use std::process::ExitCode;
 
 use arc_build::display_safe;
 
-use crate::args::{BUILD_HELP, Command, USAGE, parse};
+use crate::args::{BUILD_HELP, Command, SERVE_HELP, USAGE, parse};
 pub use crate::build::build_env;
 pub use crate::env::Env;
 
@@ -90,6 +91,17 @@ pub fn run(args: Vec<OsString>, env: &Env) -> ExitCode {
                 });
             if let Err(e) = result {
                 note(&format!("arc build: {}", e.message));
+                return ExitCode::from(e.code);
+            }
+        }
+        Command::ServeHelp => say(SERVE_HELP),
+        Command::Serve(serve_args) => {
+            let result = env
+                .check()
+                .map_err(build::RunError::from)
+                .and_then(|()| serve::run(&serve_args, &lookup));
+            if let Err(e) = result {
+                note(&format!("arc serve: {}", e.message));
                 return ExitCode::from(e.code);
             }
         }

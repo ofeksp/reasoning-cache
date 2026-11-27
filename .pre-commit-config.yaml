@@ -18,8 +18,9 @@ repos:
       - id: trailing-whitespace
       - id: end-of-file-fixer
         # Replay fixtures exactly as the recorder writes them (no final newline), and the pinned
-        # EmbeddingGemma configs byte for byte (their SHA-256 is pinned; M5/01).
-        exclude: ^(crates/arc-cli/tests/fixtures/|crates/arc-build/tests/fixtures/|crates/arc-embed/tests/fixtures/embeddinggemma/config/)
+        # EmbeddingGemma configs byte for byte (their SHA-256 is pinned; M5/01), and the showcase
+        # questions as arc serve reads them (no trailing newline; M5/10b1 B2).
+        exclude: ^(demo/showcase/|crates/arc-cli/tests/fixtures/|crates/arc-build/tests/fixtures/|crates/arc-embed/tests/fixtures/embeddinggemma/config/)
       - id: mixed-line-ending
         args: [--fix=lf]
       - id: check-merge-conflict

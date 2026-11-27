@@ -1,0 +1,6 @@
+Lemonade sales per day: 45 cups × 1.5 dollars = 67.5 dollars.
+Cookie sales per day: 20 cookies × 2.5 dollars = 50 dollars.
+Revenue per day: 67.5 + 50 = 117.5 dollars.
+Profit per day: 117.5 − 30 = 87.5 dollars.
+Profit over 5 days: 87.5 × 5 = 437.5 dollars.
+The answer is 437.5.

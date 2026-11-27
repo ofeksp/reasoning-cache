@@ -711,6 +711,20 @@ impl LlmClient {
                 .is_some_and(|r| crate::scan::may_contain(text, r.0.expose_secret()))
     }
 
+    /// Whether caller prose `text` may hold a secret (D67 b, amended by M5/08g: a build's
+    /// query, transcript and golden label): the markers (`sk-ant-`, `x-api-key`, any case) on
+    /// every client and a live client's own key, each found in the text as it stands, in its
+    /// leniently JSON-unescaped form, or in any string the recorder's bounded scan decodes or
+    /// rebuilds from it; and `true` when that scan stops at its work or depth bound. Unlike
+    /// [`Self::may_contain_secret`] (made for response bodies), prose that is not JSON and
+    /// holds a backslash (LaTeX) is not refused for that alone.
+    pub fn may_contain_secret_in_prose(&self, text: &str) -> bool {
+        let key = self.redactor.as_ref().map(|r| r.0.expose_secret());
+        let found =
+            |s: &str| crate::replay::has_secret_marker(s) || key.is_some_and(|k| s.contains(k));
+        crate::scan::prose_may_contain(text, &found)
+    }
+
     /// Whether calls cost money.
     pub fn is_paid(&self) -> bool {
         matches!(self.mode, Mode::Paid { .. })

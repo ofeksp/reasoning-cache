@@ -49,6 +49,63 @@ fn may_contain_within(text: &str, secret: &str, limit: usize) -> bool {
         || scan.texts().chain([text]).any(|s| s.contains(secret))
 }
 
+/// Whether caller prose `text` (a build's query, transcript or golden label) may hold what
+/// `found` finds (D67 b, amended by M5/08g): `found` on the text as it stands, on its leniently
+/// unescaped form ([`unescape`], so a key written with a JSON escape in prose is decoded), and on
+/// every string the response-body scan decodes, concatenates or rebuilds (a JSON-shaped or
+/// cut-off body included, as [`may_contain`]); and `true` when that scan stops at its work or
+/// depth bound. Unlike [`may_contain`], a text is not refused merely because it is not JSON and
+/// holds a backslash: prose such as LaTeX (`\frac{1}{2}`) is read, not refused. A text that
+/// starts like a JSON object with a member (`{` then `"`, whitespace allowed around the `{`, as
+/// a response body does) but does not parse and holds a backslash keeps [`may_contain`]'s
+/// verdict: the scan's reconstruction of a cut-off member cannot follow an escaped quote inside
+/// it (08g Codex r1a 3), so such a text is refused. Brace-led LaTeX (`{\frac{1}{2}}`,
+/// `{\bf Step 1} …`) has no `"` after its `{` and is read as prose (08g review S-m1/R-m1).
+/// The unescaped form, when it differs, gets the same whole verdict (the body scan included),
+/// so a response body copied out of a JSON string with its quotes still escaped (`{\"id\":…`)
+/// is scanned as the body it decodes to (08g r5 Codex 1). The cut-off-body verdict applies to
+/// the unescaped form only when `text` itself does not parse as JSON: a valid JSON text holding
+/// LaTeX (`{"work":"\\sqrt{2}"}`) decodes to a text that no longer parses, and is read, not
+/// refused (08g Codex round 2, C2-2); its decoded form is still scanned with `found`.
+pub(crate) fn prose_may_contain(text: &str, found: &dyn Fn(&str) -> bool) -> bool {
+    let (verdict, parsed) = prose_verdict(text, found, true);
+    if verdict {
+        return true;
+    }
+    let decoded = unescape(text);
+    decoded != text && prose_verdict(&decoded, found, !parsed).0
+}
+
+/// [`prose_may_contain`] on `text` as it stands: `found` on it and on every string the
+/// bounded response-body scan finds, or the scan stopped at its bound, or (when `cut_check`)
+/// a cut-off body: `text` itself, or any string the scan decodes from it (a cut-off body held
+/// in a string of a valid JSON text, 08g r6 Codex 1). Also returns whether `text` parsed (the
+/// scan did not fail).
+fn prose_verdict(text: &str, found: &dyn Fn(&str) -> bool, cut_check: bool) -> (bool, bool) {
+    let mut scan = Scan::new(scan_limit(text.len()));
+    let failed = scan.body(text).is_err();
+    let cut_body = cut_check && cut_shaped(text);
+    let cut_view = cut_check
+        && scan
+            .texts()
+            .any(|s| cut_shaped(s) && serde_json::from_str::<de::IgnoredAny>(s).is_err());
+    let verdict = (failed && (scan.incomplete || cut_body))
+        || cut_view
+        || found(text)
+        || scan.texts().any(found);
+    (verdict, !failed)
+}
+
+/// Whether `s` starts like a response body with a member (`{` then `"`, whitespace allowed
+/// around the `{`) and holds a backslash: if it does not parse, the scan's reconstruction of
+/// a cut-off member may have stopped at an escaped quote (08g Codex r1a 3).
+fn cut_shaped(s: &str) -> bool {
+    s.trim_start()
+        .strip_prefix('{')
+        .is_some_and(|rest| rest.trim_start().starts_with('"'))
+        && s.contains('\\')
+}
+
 /// The scan work bound for a fixture of `len` bytes (D50 b).
 pub(crate) fn scan_limit(len: usize) -> usize {
     len.saturating_mul(SCAN_WORK_PER_BYTE)

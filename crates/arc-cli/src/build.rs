@@ -1,4 +1,5 @@
-//! `arc build` (D53): input files, the store path check, the embedder (D63 g: before anything
+//! `arc build` (D53): input files, the store path checks (D53 d, then G5: not at, in or around
+//! the serve log, M5/08g), the embedder (D63 g: before anything
 //! that can start a container or send), for a live build the container build
 //! environment (D60, replacing D58 b's opt-in) and the sweep of containers a killed `arc` left
 //! (D60 d; M5/02's A10 refusal was lifted by M5/02b), the client (the live gate refuses here),
@@ -92,6 +93,133 @@ pub(crate) fn check_store_path(store: &Path) -> Result<(), String> {
         check_path_text(&canonical, " (resolved)")?;
     }
     Ok(())
+}
+
+/// The serve log's directory (D67 e), `ServeLog::user`'s; `None` when there is no state or
+/// data directory (then there is no log to protect).
+pub(crate) fn user_serve_log_dir() -> Option<PathBuf> {
+    arc_serve::ServeLog::user()
+        .ok()
+        .map(|log| log.dir().to_owned())
+}
+
+/// `path` made absolute against the working directory, `.` and trailing separators dropped
+/// (as `arc_serve::check_store_path` normalizes before resolving).
+fn normalized(path: &Path) -> Option<PathBuf> {
+    std::path::absolute(path)
+        .ok()
+        .map(|p| p.components().collect())
+}
+
+/// Whether `part` is an ancestor-or-self of `base` (normalized).
+fn is_part_of(base: &Path, part: &Path) -> bool {
+    normalized(base).is_some_and(|b| b.starts_with(part))
+}
+
+/// The most dangling links followed by [`dangling_log_overlap`].
+const MAX_LINK_HOPS: usize = 8;
+
+/// 08g Codex r1a 5: when the log path cannot be resolved because `link`, a part of it, is a
+/// dangling symlink, the directory the log would be is the link's target joined with the rest
+/// of the log path; if that target is (or is around) the still-missing store, creating the
+/// store would make the log and the store one directory. Follows up to [`MAX_LINK_HOPS`]
+/// dangling links textually (a relative target from the link's directory, `..` popped
+/// lexically: only ever used to refuse more) and returns the overlapping log path, if any.
+fn dangling_log_overlap(store: &Path, log_dir: &Path, link: &Path) -> Option<PathBuf> {
+    let (mut log, mut link) = (normalized(log_dir)?, link.to_owned());
+    for _ in 0..MAX_LINK_HOPS {
+        let target = std::fs::read_link(&link).ok()?;
+        let rest = log.strip_prefix(&link).ok()?;
+        let joined = link.parent()?.join(target).join(rest);
+        let mut next = PathBuf::new();
+        for c in joined.components() {
+            match c {
+                Component::ParentDir => {
+                    next.pop();
+                }
+                Component::CurDir => {}
+                c => next.push(c),
+            }
+        }
+        match arc_serve::check_store_path(store, &next) {
+            Err(arc_serve::StorePathError::Overlaps { .. }) => return Some(next),
+            Err(arc_serve::StorePathError::Unresolved { path, .. })
+                if is_part_of(&next, &path) && !is_part_of(store, &path) =>
+            {
+                (log, link) = (next, path);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// G5 (M5/08g, D67 e and f): the store must not be the serve log's directory `log_dir`, lie
+/// inside it or contain it (`arc_serve::check_store_path`, called right after D53 d's
+/// [`check_store_path`]). `Ok(None)`: no overlap, or no log directory. `Ok(Some(note))`: a
+/// part of the **log** path exists but cannot be resolved (a dangling symlink at the log
+/// directory, say): a log failure, not a refusal (Codex spec M2); `arc serve` serves without a
+/// log and `arc build`, which writes none, proceeds. `Err`: a proven overlap, a `..`, or a
+/// store path that cannot be resolved; both paths escaped, never the error's `Debug`.
+///
+/// The function resolves the store before the log, so an unresolvable part that is an
+/// ancestor-or-self of the log path and not of the store path is the log's.
+pub(crate) fn check_store_vs_serve_log(
+    store: &Path,
+    log_dir: Option<&Path>,
+) -> Result<Option<String>, String> {
+    use arc_serve::StorePathError;
+    let Some(log_dir) = log_dir else {
+        return Ok(None);
+    };
+    let refusal = |why: String| {
+        format!(
+            "store directory {}: {why}; pass another --store DIR",
+            safe_path(store)
+        )
+    };
+    match arc_serve::check_store_path(store, log_dir) {
+        Ok(()) => Ok(None),
+        Err(StorePathError::Overlaps { .. }) => Err(refusal(format!(
+            "it is, lies inside or contains the serve log directory {}, and a store must stay \
+             outside it",
+            safe_path(log_dir)
+        ))),
+        Err(StorePathError::ParentTraversal { .. }) => Err(refusal(
+            "the path has a `..` component, which is not allowed".to_owned(),
+        )),
+        Err(StorePathError::Unresolved { path, source }) => {
+            if is_part_of(log_dir, &path) && !is_part_of(store, &path) {
+                if let Some(target) = dangling_log_overlap(store, log_dir, &path) {
+                    return Err(refusal(format!(
+                        "the serve log directory {} leads through a dangling link to {}, which the store \
+                         would create or overlap",
+                        safe_path(log_dir),
+                        safe_path(&target)
+                    )));
+                }
+                Ok(Some(format!(
+                    "the serve log directory {} cannot be resolved ({}: {}), so it was not \
+                     compared with the store",
+                    safe_path(log_dir),
+                    safe_path(&path),
+                    safe(&source)
+                )))
+            } else {
+                Err(refusal(format!(
+                    "cannot resolve {} to compare it with the serve log directory {}: {}",
+                    safe_path(&path),
+                    safe_path(log_dir),
+                    safe(&source)
+                )))
+            }
+        }
+        Err(e) => Err(refusal(format!(
+            "cannot compare it with the serve log directory {}: {}",
+            safe_path(log_dir),
+            safe(&e)
+        ))),
+    }
 }
 
 /// The store must not be the per-user signing key's directory or an ancestor of it (D58 c):
@@ -484,6 +612,7 @@ pub(crate) fn run(
     run_with_key(
         args,
         lookup,
+        user_serve_log_dir().as_deref(),
         &user_key,
         &check,
         &watch_signals,
@@ -491,23 +620,14 @@ pub(crate) fn run(
     )
 }
 
-/// The per-user store key (`StoreKey::user`).
-fn user_key() -> Result<StoreKey, String> {
-    StoreKey::user().map_err(|e| format!("store key: {}", safe(&e)))
-}
-
-/// [`run`] with the key step, the container check, the signal source and the embedder setup
-/// injected (tests use a key in a temp directory, never the user's, a fake engine, a scripted
-/// first signal and an embedder that loads without weights).
-pub(crate) fn run_with_key(
+/// The store directory (`--store`, else D53 d's default), checked by D53 d's rule and then
+/// G5's (M5/08g): never a store at, in or around the serve log `serve_log`. A build writes no
+/// log, so a log path that cannot be resolved is only noted.
+fn checked_store_dir(
     args: &BuildArgs,
-    lookup: &dyn Fn(&str) -> Option<String>,
-    key: &dyn Fn() -> Result<StoreKey, String>,
-    containers: ContainerCheck<'_>,
-    signals: Signals<'_>,
-    embedder: embedder::Setup<'_>,
-) -> Result<(), RunError> {
-    let inputs = Inputs::read(args)?;
+    inputs: &Inputs,
+    serve_log: Option<&Path>,
+) -> Result<PathBuf, String> {
     let store_dir = match &args.store {
         Some(dir) => dir.clone(),
         None => default_store_dir(
@@ -517,6 +637,32 @@ pub(crate) fn run_with_key(
         ),
     };
     check_store_path(&store_dir)?;
+    if let Some(log_note) = check_store_vs_serve_log(&store_dir, serve_log)? {
+        note(&format!("note: {log_note}"));
+    }
+    Ok(store_dir)
+}
+
+/// The per-user store key (`StoreKey::user`).
+fn user_key() -> Result<StoreKey, String> {
+    StoreKey::user().map_err(|e| format!("store key: {}", safe(&e)))
+}
+
+/// [`run`] with the serve log's directory (G5; `None`: no log to protect), the key step, the
+/// container check, the signal source and the embedder setup injected (tests use a key in a
+/// temp directory, never the user's, a fake engine, a scripted first signal and an embedder
+/// that loads without weights).
+pub(crate) fn run_with_key(
+    args: &BuildArgs,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    serve_log: Option<&Path>,
+    key: &dyn Fn() -> Result<StoreKey, String>,
+    containers: ContainerCheck<'_>,
+    signals: Signals<'_>,
+    embedder: embedder::Setup<'_>,
+) -> Result<(), RunError> {
+    let inputs = Inputs::read(args)?;
+    let store_dir = checked_store_dir(args, &inputs, serve_log)?;
     // Installed before the container checks, so a Ctrl-C during the probe removes it (C4).
     let first_signal =
         std::sync::Mutex::new(signals().map_err(|e| format!("signal handlers: {}", safe(&e)))?);
@@ -644,6 +790,36 @@ pub(crate) fn interrupted(signal: &str, store_dir: &Path, had_manifest: bool) ->
 /// skipping the remaining cleanup (like `kill`: the store's lock file and swept components may
 /// be left behind).
 pub(crate) fn watch_signals() -> io::Result<tokio::sync::oneshot::Receiver<&'static str>> {
+    watch_signals_with(BUILD_SIGNALS)
+}
+
+/// What the signal thread prints: the line on the first signal, and the line on a second one
+/// (given its name) before exiting.
+#[derive(Clone, Copy)]
+pub(crate) struct SignalText {
+    pub(crate) stopping: &'static str,
+    pub(crate) again: fn(&str) -> String,
+}
+
+/// `arc build`'s signal lines.
+pub(crate) const BUILD_SIGNALS: SignalText = SignalText {
+    stopping: STOPPING,
+    again: build_again,
+};
+
+fn build_again(second: &str) -> String {
+    format!(
+        "arc build: {second} again: exiting now without cleanup; the store's lock file and new \
+         components may be left behind (a later build into that store is refused until its \
+         .wasm files are removed), and a running guest build may keep going in the background, \
+         bounded by its CPU limit"
+    )
+}
+
+/// [`watch_signals`] printing `text` (M5/08g: `arc serve` has its own lines).
+pub(crate) fn watch_signals_with(
+    text: SignalText,
+) -> io::Result<tokio::sync::oneshot::Receiver<&'static str>> {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<io::Result<()>>();
     let (first_tx, first_rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
@@ -686,7 +862,8 @@ pub(crate) fn watch_signals() -> io::Result<tokio::sync::oneshot::Receiver<&'sta
                     }
                 };
                 let exit = |code| std::process::exit(code);
-                tokio::join!(forward, relay_signals(names_rx, first_tx, note, exit));
+                let relay = relay_signals_with(text, names_rx, first_tx, note, exit);
+                tokio::join!(forward, relay);
             });
         })?;
     ready_rx
@@ -698,7 +875,19 @@ pub(crate) fn watch_signals() -> io::Result<tokio::sync::oneshot::Receiver<&'sta
 /// What [`watch_signals`] does with the signal names in `names`: the first prints [`STOPPING`]
 /// at once (`say`) and is handed to `first`; a second prints that `arc` exits without cleanup
 /// and calls `exit` with [`INTERRUPTED`] (in `arc build`, `std::process::exit`).
+#[cfg(test)]
 pub(crate) async fn relay_signals(
+    names: tokio::sync::mpsc::Receiver<&'static str>,
+    first: tokio::sync::oneshot::Sender<&'static str>,
+    say: impl Fn(&str),
+    exit: impl FnOnce(i32),
+) {
+    relay_signals_with(BUILD_SIGNALS, names, first, say, exit).await;
+}
+
+/// [`relay_signals`] printing `text`.
+pub(crate) async fn relay_signals_with(
+    text: SignalText,
     mut names: tokio::sync::mpsc::Receiver<&'static str>,
     first: tokio::sync::oneshot::Sender<&'static str>,
     say: impl Fn(&str),
@@ -707,17 +896,12 @@ pub(crate) async fn relay_signals(
     let Some(name) = names.recv().await else {
         return;
     };
-    say(STOPPING);
+    say(text.stopping);
     let _ = first.send(name);
     let Some(second) = names.recv().await else {
         return;
     };
-    say(&format!(
-        "arc build: {second} again: exiting now without cleanup; the store's lock file and new \
-         components may be left behind (a later build into that store is refused until its \
-         .wasm files are removed), and a running guest build may keep going in the background, \
-         bounded by its CPU limit"
-    ));
+    say(&(text.again)(second));
     exit(i32::from(INTERRUPTED));
 }
 
@@ -774,6 +958,9 @@ pub(crate) async fn execute(
         args.primitives,
     );
     env.summary = Some(summary);
+    // G3 (M5/08g): S's model as `--source-model` declared it (checked at parse time), else
+    // `unknown` in the provenance (D67 b).
+    env.source_model.clone_from(&args.source_model);
     note(&format!("building into {}", safe_path(store_dir)));
     let texts = RootTexts {
         query: &inputs.query,
