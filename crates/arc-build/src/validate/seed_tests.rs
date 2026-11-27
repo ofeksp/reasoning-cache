@@ -74,38 +74,50 @@ fn a_whitespace_difference_in_a_literal_is_refused() {
     );
 }
 
+/// D68 d (amended after round-1 Codex #2): a sign is the value's (`{{1}}` with -5) or literal
+/// text (`-{{1}}` with 5); either renders the query exactly.
 #[test]
-fn a_literal_sign_before_a_number_slot_is_refused_as_glued() {
-    for (template, value) in [
-        ("Take -{{1}} now.", json!(-5)),
-        ("Take -{{1}} now.", json!(5)),
-        ("Take -${{1}} now.", json!(-5)),
-        ("Take \u{2212}{{1}} now.", json!(5)),
-    ] {
-        let problems = seeded(template, &[value], "Take -5 now.");
-        assert!(
-            problems.iter().any(|p| p.contains("sign")),
-            "{template}: {problems:?}"
-        );
-    }
+fn a_sign_is_the_values_or_literal_text() {
     matches("Take {{1}} now.", &[json!(-5)], "Take -5 now.");
-    matches("Take {{1}} now.", &[json!(-5)], "Take -$5 now.");
+    matches("Take -{{1}} now.", &[json!(5)], "Take -5 now.");
     refused("Take {{1}} now.", &[json!(5)], "Take -5 now.");
-    // A sign before a text slot is literal text.
+    refused("Take -{{1}} now.", &[json!(-5)], "Take -5 now.");
+    refused("Take {{1}} now.", &[json!(-5)], "Take -$5 now.");
     matches("Go -{{1}} now.", &[json!("x")], "Go -x now.");
 }
 
+/// D68 d's residual: a number slot stands for its value's shortest JSON form only, so a seed
+/// that writes the number another way cannot match.
 #[test]
-fn a_number_slot_takes_any_spelling_of_its_value() {
-    matches("It costs ${{1}}.", &[json!(2.5)], "It costs $2.50.");
-    matches("{{1}} people", &[json!(1000)], "1,000 people");
-    matches("{{1}} people", &[json!(1000)], "1e3 people");
-    matches("Add {{1}} now", &[json!(5)], "Add 5.0 now");
-    matches("Add {{1}} now", &[json!(-5)], "Add -5 now");
+fn a_number_slot_stands_for_its_shortest_form_only() {
+    matches("It costs ${{1}}.", &[json!(2.5)], "It costs $2.5.");
+    refused("It costs ${{1}}.", &[json!(2.5)], "It costs $2.50.");
+    refused("{{1}} people", &[json!(1000)], "1,000 people");
+    refused("{{1}} people", &[json!(1000)], "1e3 people");
+    refused("Add {{1}} now", &[json!(5)], "Add 5.0 now");
     refused("Add {{1}} now", &[json!(2.5)], "Add 2.51 now");
     // The slot stands for the whole numeral: a longer one does not match its prefix.
     refused("{{1}} items", &[json!(1)], "1,500 items");
     refused("Add {{1}} now", &[json!(5)], "Add 5kg now");
+}
+
+/// Round-1 Codex #2 (blocker): a number's spelling can carry meaning its value loses. With
+/// the value 2.5 this seed's template would serve "How many decimal places does 2.5 have?"
+/// with the seed's answer (2), so it is refused.
+#[test]
+fn a_seed_whose_number_spelling_differs_is_refused() {
+    let p = refused(
+        "How many decimal places does {{1}} have?",
+        &[json!(2.5)],
+        "How many decimal places does 2.50 have?",
+    );
+    // "2.5" renders and matches; the query goes on with "0".
+    assert!(p.contains(r#"byte 32, the query has "0 have?""#), "{p}");
+    matches(
+        "How many decimal places does {{1}} have?",
+        &[json!(2.5)],
+        "How many decimal places does 2.5 have?",
+    );
 }
 
 #[test]

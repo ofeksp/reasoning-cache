@@ -2089,12 +2089,12 @@ async fn phase3_refuses_an_oversized_raw_query_before_the_call() {
     assert_eq!(fake.calls(), 0);
 }
 
-/// Codex r2 4: an integer seed is matched as it is kept (canonicalised to a JSON integer), so
-/// a numeral equal to it only as an `f64` is re-asked here, not refused later by root
-/// validation's exact re-check.
+/// Codex r2 4: Phase 3 and root validation's re-check (on the canonical integer, D67 a) agree:
+/// B's `1.0` renders `1` (the renderer writes a whole float as an integer), gives back
+/// "Add 1", and is kept as the integer 1.
 #[tokio::test]
 async fn phase3_matches_the_canonical_integer_seed() {
-    let query = "Add 1.0000000000000001 to 2.";
+    let query = "Add 1 to 2.";
     let iso = Isolation {
         input: query.into(),
         expected_output: "3".into(),
@@ -2106,14 +2106,11 @@ async fn phase3_matches_the_canonical_integer_seed() {
          "valid_range": "", "kind": "integer", "shape": "scalar", "min": null, "max": null}]}));
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[&reply]);
-    let err = builder(&fake, retries(0))
+    let got = builder(&fake, retries(0))
         .recognize_parameters(query, &iso, &decomp())
-        .await;
-    assert!(
-        matches!(&err, Err(PhaseError::Invalid { problems, .. })
-            if problems.iter().any(|p| p.contains("does not give back the query"))),
-        "{err:?}"
-    );
+        .await
+        .unwrap();
+    assert_eq!(got.0.parameters[0].value, json!(1));
 }
 
 mod typed;

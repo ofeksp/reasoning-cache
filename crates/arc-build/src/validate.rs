@@ -179,12 +179,11 @@ pub fn parameters_for(p: &Parameters, input: &str, cfg: &BuilderConfig) -> Vec<S
 }
 
 /// Phase 3 on the seed (D68 d): [`parameters_for`], plus the seed match: the template filled
-/// with its own values must give back `query`, the raw query the entry is registered under.
-/// A number slot may not follow a literal sign (a glued sign). These problems are template
-/// problems, capped like the others (D57 e), and are checked only once the template has no
-/// other problem. Phase 3 and root validation's input check apply it;
-/// Phases 4 and 5 (which run only after Phase 3 accepted the template) and the loader's
-/// [`parameters`] do not.
+/// with its own values must give back `query`, the raw query the entry is registered under,
+/// every value written exactly as serve renders it. The problem is a template problem, capped
+/// like the others (D57 e), checked only once the template has no other problem. Phase 3 and
+/// root validation's input check apply it; Phases 4 and 5 (which run only after Phase 3
+/// accepted the template) and the loader's [`parameters`] do not.
 pub fn parameters_seeded(
     p: &Parameters,
     input: &str,
@@ -218,8 +217,8 @@ fn parameters_checked(
     problems
 }
 
-/// The seed match alone (D68 d): the glued-sign problems and the mismatch problem of
-/// [`parameters_seeded`], capped (D57 e); an empty list means the template gives back `query`.
+/// The seed match alone (D68 d): the mismatch problem of [`parameters_seeded`], if any, capped
+/// (D57 e); an empty list means the template gives back `query`.
 /// A template holding a secret marker ([`arc_llm::has_secret_marker`]) is not quoted.
 pub fn seed_match(p: &Parameters, query: &str) -> Vec<String> {
     seed_match_scanned(p, query, &arc_llm::has_secret_marker)
@@ -694,10 +693,18 @@ fn value_problems(id: &str, description: &str, params: &Parameters) -> Vec<Strin
     let mut problems = Vec::new();
     for p in &params.parameters {
         let found = match &p.value {
-            Value::Number(n) => numerals
-                .iter()
-                .any(|numeral| numeral_is(numeral, n))
-                .then(|| n.to_string()),
+            Value::Number(n) => {
+                let exact = (n.as_i64().map(i128::from)).or_else(|| n.as_u64().map(i128::from));
+                let value = n.as_f64();
+                // An integer matches exactly the numerals with an integral value, however
+                // written (`1000`, `1000.0`, `1e3`; 2^53 + 1 is not 2^53); a float by value
+                // (D57 o).
+                let hit = numerals.iter().any(|numeral| match exact {
+                    Some(i) => numeral.exact == Some(i),
+                    None => value == Some(numeral.value),
+                });
+                hit.then(|| n.to_string())
+            }
             Value::String(s) => {
                 let s = s.trim().to_lowercase();
                 (!s.is_empty() && contains_token(&lower, &s)).then_some(s)
@@ -716,21 +723,6 @@ fn value_problems(id: &str, description: &str, params: &Parameters) -> Vec<Strin
     problems
 }
 
-/// Whether `numeral` has the value `n` (D57 o): an integer exactly, among the numerals with an
-/// integral value however written (`1000`, `1,000`, `1000.0`, `1e3`; 2^53 + 1 is not 2^53); a
-/// float by value (`2.5` is `2.50`).
-pub(crate) fn numeral_is(numeral: &Numeral, n: &serde_json::Number) -> bool {
-    match (n.as_i64().map(i128::from)).or_else(|| n.as_u64().map(i128::from)) {
-        Some(i) => numeral.exact == Some(i),
-        None => n.as_f64() == Some(numeral.value),
-    }
-}
-
-/// Whether `c` is a currency symbol (Unicode category Sc).
-pub(crate) fn is_currency(c: char) -> bool {
-    CodePointMapData::<GeneralCategory>::new().get(c) == GeneralCategory::CurrencySymbol
-}
-
 /// One numeral of a text: its value, and its exact value when that is an integer
 /// (`1000`, `1,000`, `1000.0`, `1e3`, `9007199254740993e0`), computed from its digits.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -739,9 +731,6 @@ pub struct Numeral {
     pub value: f64,
     /// The exact value when it is an integer that fits an `i128`.
     pub exact: Option<i128>,
-    /// Where its text starts: its sign when it has one (`-5`, `-$5`), else [`Self::start`]
-    /// (D68 d: a number slot's text in the seed query).
-    pub from: usize,
     /// Byte offsets of its digits (sign and currency symbol excluded) in the text.
     pub start: usize,
     /// End (exclusive) of its digits, exponent included.
@@ -811,16 +800,18 @@ pub fn numerals(text: &str) -> Vec<Numeral> {
         }
         // A sign right before the digits, or before one currency symbol (`-$5`); `-` or the
         // Unicode minus, not after a word.
-        let mut back = text[..start].char_indices().rev().peekable();
-        back.next_if(|&(_, c)| is_currency(c));
-        let sign = back.next().filter(|&(_, c)| matches!(c, '-' | '\u{2212}'));
-        let negative = sign.is_some() && !back.next().is_some_and(|(_, c)| word(c));
+        let mut back = text[..start].chars().rev().peekable();
+        let currency = |c: &char| {
+            CodePointMapData::<GeneralCategory>::new().get(*c) == GeneralCategory::CurrencySymbol
+        };
+        back.next_if(currency);
+        let negative =
+            matches!(back.next(), Some('-' | '\u{2212}')) && !back.next().is_some_and(word);
         let exact = exact_integer(&num);
         if let Ok(v) = num.parse::<f64>() {
             out.push(Numeral {
                 value: if negative { -v } else { v },
                 exact: exact.map(|j| if negative { -j } else { j }),
-                from: sign.filter(|_| negative).map_or(start, |(at, _)| at),
                 start,
                 end: i,
             });

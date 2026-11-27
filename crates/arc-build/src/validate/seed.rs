@@ -2,14 +2,17 @@
 //! each parameter value replaced by its slot, and registration resolves both the template and
 //! the original query to the entry. So the template filled with its own seed values must give
 //! back the raw query: its literal pieces exactly (whitespace included, apart from the two
-//! texts' own leading and trailing whitespace), a number slot on one numeral of equal value
-//! however written (D57 o), any other slot on exactly the text [`render_value`] writes.
+//! texts' own leading and trailing whitespace) and every slot, numbers included, exactly as the
+//! text [`render_value`] (serve's renderer) writes for its value. So the template matches
+//! exactly when its rendering equals the query under the fast accept's comparison (D68 e).
+//! No numeral tolerance: a number's spelling can carry meaning its value loses (`2.50` has two
+//! decimal places, 2.5 one), so a seed that writes a number otherwise cannot match (D68 d).
 
 use crate::artifacts::Parameter;
 use crate::render::render_value;
 use arc_core::Value;
 
-use super::{Capped, Numeral, SlotRef, is_currency, numeral_is, numerals, slot_number};
+use super::{Capped, SlotRef, slot_number};
 
 /// At most this many failure points per problem; a note says when there are more.
 const MAX_POINTS: usize = 3;
@@ -27,8 +30,8 @@ enum Piece {
 }
 
 /// Pushes the seed-match problems of `template` with `params`' values over `query` into
-/// `problems`: one per number slot after a literal sign (a glued sign), and one if the template
-/// does not give back the query, with up to [`MAX_POINTS`] failure points.
+/// `problems`: one if the template does not give back the query, with up to [`MAX_POINTS`]
+/// failure points.
 pub(super) fn check(
     template: &str,
     params: &[Parameter],
@@ -39,31 +42,9 @@ pub(super) fn check(
     let values: Vec<&Value> = params.iter().map(|p| &p.value).collect();
     let t = template.trim();
     let pieces = pieces(t, values.len());
-    for (i, piece) in pieces.iter().enumerate() {
-        if let (Piece::Slot { k, .. }, Some(Piece::Text { start, end })) =
-            (*piece, i.checked_sub(1).and_then(|j| pieces.get(j)))
-            && matches!(values[k - 1], Value::Number(_))
-            && ends_in_sign(&t[*start..*end])
-        {
-            problems.push(|| {
-                format!(
-                    "slot {{{{{k}}}}} holds a number but follows a literal sign (\"-\" or \
-                     \"\u{2212}\", maybe before a currency symbol): leave the sign to the \
-                     value, so a negative value is a negative number"
-                )
-            });
-        }
-    }
     if let Some(problem) = mismatch(t, &pieces, &values, query, quote_template) {
         problems.push(|| problem);
     }
-}
-
-/// Whether `literal` ends in `-` or `\u{2212}`, optionally followed by one currency symbol.
-fn ends_in_sign(literal: &str) -> bool {
-    let mut back = literal.chars().rev().peekable();
-    back.next_if(|&c| is_currency(c));
-    matches!(back.next(), Some('-' | '\u{2212}'))
 }
 
 /// `t`'s literal pieces and its slots `1..=n` (any other `{{` is text, as [`render_value`]'s
@@ -116,11 +97,10 @@ fn mismatch(
 ) -> Option<String> {
     let lead = query.len() - query.trim_start().len();
     let q = query.trim();
-    let numerals = numerals(q);
     let mut at = Cursor::default();
     let mut points = Vec::new();
     let mut more = false;
-    while let Some(failure) = walk(t, pieces, values, q, &numerals, &mut at) {
+    while let Some(failure) = walk(t, pieces, values, q, &mut at) {
         if points.len() == MAX_POINTS {
             more = true;
             break;
@@ -155,34 +135,26 @@ fn mismatch(
         "the template filled with its parameter values does not give back the query (the \
          user's question exactly as asked, which may differ from the input you were given): \
          {}{more}. Write the template as that query with each value replaced by its slot, \
-         keeping every other character, whitespace included; only a number under a number \
-         slot may be written differently (2.50 for 2.5, 1,000 for 1000)",
+         keeping every other character, whitespace included. Each value must appear in the \
+         query exactly as it renders: text as is, a list as compact JSON, a number in its \
+         shortest form (2.5, not 2.50; 1000, not 1,000)",
         points.join("; ")
     ))
 }
 
 /// Where the walk stands. Every field only moves forward, so the walk is one pass over the
-/// template, the query and its numerals (spec Bounds).
+/// template and the query (spec Bounds).
 #[derive(Default)]
 struct Cursor {
     /// Offset in the (trimmed) query.
     pos: usize,
     /// Index into the template's pieces.
     piece: usize,
-    /// Index of the first numeral whose text does not start before `pos`.
-    numeral: usize,
 }
 
 /// Walks `pieces` from `at` until a piece fails (its failure) or both texts end (`None`). On
 /// a failure `at.piece` and `at.pos` are the failing piece and where it started in the query.
-fn walk(
-    t: &str,
-    pieces: &[Piece],
-    values: &[&Value],
-    q: &str,
-    numerals: &[Numeral],
-    at: &mut Cursor,
-) -> Option<Failure> {
+fn walk(t: &str, pieces: &[Piece], values: &[&Value], q: &str, at: &mut Cursor) -> Option<Failure> {
     loop {
         let rest = &q[at.pos..];
         match pieces.get(at.piece) {
@@ -206,23 +178,11 @@ fn walk(
                 at.pos += text.len();
             }
             Some(&Piece::Slot { k, start }) => {
-                let end = match values[k - 1] {
-                    // The numeral whose text (sign included) starts here, if it has the value.
-                    Value::Number(n) => {
-                        while numerals.get(at.numeral).is_some_and(|m| m.from < at.pos) {
-                            at.numeral += 1;
-                        }
-                        numerals
-                            .get(at.numeral)
-                            .filter(|m| m.from == at.pos && numeral_is(m, n))
-                            .map(|m| m.end)
-                    }
-                    // A rendering longer than the rest of the query cannot match.
-                    value => render_value(value, rest.len())
-                        .ok()
-                        .filter(|text| rest.starts_with(text.as_str()))
-                        .map(|text| at.pos + text.len()),
-                };
+                // A rendering longer than the rest of the query cannot match.
+                let end = render_value(values[k - 1], rest.len())
+                    .ok()
+                    .filter(|text| rest.starts_with(text.as_str()))
+                    .map(|text| at.pos + text.len());
                 let Some(end) = end else {
                     return Some(Failure {
                         query_at: at.pos,

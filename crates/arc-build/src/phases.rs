@@ -267,15 +267,11 @@ impl Builder {
                 problems.extend(validate::contracts(c, &p, isolation));
             }
             // D68 d, last: only an otherwise valid reply is matched against the query, so a
-            // re-ask carries one kind of problem at a time.
-            // The values are matched as they are kept: integer seeds canonicalised first
-            // (D67 a, B4), so root validation's re-check sees the same values.
+            // re-ask carries one kind of problem at a time. Integer seeds are canonicalised
+            // only below; the renderer already writes a whole float within ±2^53 as the
+            // integer canonicalisation gives (`1.0` → `1`), so root validation's re-check
+            // renders the same text.
             if problems.is_empty() {
-                if let Some(c) = contracts.as_ref() {
-                    for (param, contract) in p.parameters.iter_mut().zip(&c.parameters) {
-                        validate::contract::canonicalize(contract, &mut param.value);
-                    }
-                }
                 // A template that may hold a secret is not quoted back (D68 b, d).
                 let secret = |t: &str| self.client.may_contain_secret(t);
                 problems = validate::seed_match_scanned(&p, query, &secret);
