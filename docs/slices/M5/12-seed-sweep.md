@@ -183,8 +183,8 @@ paper's Build× and Savings× framing). The sweep observes them; it changes none
     keeps the lowest `pass` and highest `miss` scores that line names. Any other calibrate
     failure is a stop. (Calibrate is free, local embedding; a failure other than this one
     means the machinery is broken.)
-  (Interpretation of the manager's "stop on the first failed paid step", for the manager to
-  confirm: a seed whose build fails on its own judgements or its own cap, or whose dev scores
+  (Reading of the manager's "stop on the first failed paid step", confirmed by the manager on
+  2026-11-27: a seed whose build fails on its own judgements or its own cap, or whose dev scores
   do not separate, is data the sweep exists to collect; an error of the machinery or a money
   refusal above the seed's cap is not.)
 - [ ] **B4e Spend.** What the sweep has spent is read from the budget guard's ledger (the
@@ -364,4 +364,4 @@ variants instead of assuming one; M4 B4g states the no-surviving-`arc` behaviour
 in-flight seed's class; M5 an `unparsed` verdict; m1 r1/r1a split of B1h and the path; m2 the
 C3 exception restated; m3 B3c's reasons corrected; m4 combinatorics and puzzle defined; m5
 file count; m6 report merging, rate denominators, partial ledger line, replay reads no ledger.
-B4d's interpretation goes to the manager for confirmation before r1a.
+B4d's reading confirmed by the manager (2026-11-27): failed builds (own checks or own cap) and refused calibrations are results; monthly cap, transport, cancel or interrupt, and failed solves or serves stop the sweep; both paths tested.
