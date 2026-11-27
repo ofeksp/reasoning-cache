@@ -409,3 +409,65 @@ async fn a_refused_extraction_is_reported_at_the_guards_settlement() {
         Some(price(S_MODEL, 100, 50)),
     );
 }
+
+/// The size check comes first, on the raw input (manager, from 08g's Codex spec review): an
+/// oversized all-whitespace question is refused for its size alone, not its blankness, so
+/// nothing is trimmed or scanned before the length is known.
+#[tokio::test]
+async fn an_oversized_blank_question_is_refused_for_its_size_alone() {
+    let fake = Arc::new(FakeTransport::new());
+    let client = free_client(&fake);
+    let mut e = env(&client, roomy());
+    e.config.max_query_bytes = 64;
+    let s = session_built_by(apples(), e, &provenance(&client, Some(S_MODEL))).unwrap();
+    let q = " \n\t".repeat(30);
+    match s.serve(&q).await {
+        Err(ServeError::Input { problems }) => {
+            assert_eq!(
+                problems,
+                [format!("the question is {} bytes, over 64", q.len())]
+            );
+        }
+        r => panic!("{r:?}"),
+    }
+    // Within the cap, blank is still refused for its blankness.
+    match s.serve("  \n ").await {
+        Err(ServeError::Input { problems }) => {
+            assert_eq!(problems, ["the question is empty"]);
+        }
+        r => panic!("{r:?}"),
+    }
+    assert_eq!(fake.calls(), 0);
+}
+
+/// Pins today's behaviour (manager, 08f2 r1b point b): with raw logging on, a question with a
+/// backslash (LaTeX) loses its raw part to the client's `may_contain_secret`, which treats
+/// non-JSON text with a backslash as a possible secret. 08g adds an arc-llm scan without that
+/// verdict; 08f2 switches to it after 08g merges (PR follow-up), and this test then flips.
+#[tokio::test]
+async fn a_raw_question_with_a_backslash_loses_its_raw_part_today() {
+    // A client with its own key, as a live one has (the backslash verdict is in that scan).
+    let fake = Arc::new(FakeTransport::new());
+    let own = "zq-own-credential-0123456789abcdefXYZ";
+    let client = LlmClient::fake_with_test_key(RoleConfigs::defaults(), Arc::clone(&fake), own);
+    let client = Arc::new(client);
+    let mut e = env(&client, roomy());
+    let tmp = logging(&mut e);
+    e.log.as_mut().unwrap().raw = true;
+    let mut s = session_built_by(apples(), e, &provenance(&client, Some(S_MODEL))).unwrap();
+    s.keep = tmp;
+    fake.push_raw(s_reply("The answer is Paris.", "end_turn"));
+    s.serve(r"What is the capital of France, \frac{1}{2}?")
+        .await
+        .unwrap();
+    let rec = record_of(&s, "fallback", Some("below-threshold"));
+    assert_eq!(rec["secret_dropped"], json!("raw"), "{rec}");
+    assert!(rec.get("raw").is_none(), "{rec}");
+    assert!(!rec.to_string().contains("frac"), "{rec}");
+    // The same client keeps the raw part of a question without a backslash.
+    fake.push_raw(s_reply("The answer is Paris.", "end_turn"));
+    s.serve(UNRELATED).await.unwrap();
+    let rec = record_of(&s, "fallback", Some("below-threshold"));
+    assert!(rec.get("secret_dropped").is_none(), "{rec}");
+    assert_eq!(rec["raw"]["question"], json!(UNRELATED), "{rec}");
+}

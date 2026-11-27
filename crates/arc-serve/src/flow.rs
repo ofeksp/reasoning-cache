@@ -295,22 +295,21 @@ impl ServeSession {
         }
     }
 
-    /// E2's question checks: non-blank and at most `max_query_bytes` bytes.
+    /// E2's question checks: at most `max_query_bytes` bytes, then non-blank. The size check
+    /// comes first, on the raw input, so an oversized question is refused for its size alone
+    /// and nothing over the cap is trimmed or scanned.
     fn check_question(&self, question: &str) -> Result<(), ServeError> {
         let cap = self.config.max_query_bytes;
-        let problems: Vec<String> = [
-            (question.trim().is_empty()).then(|| "the question is empty".to_owned()),
-            (question.len() > cap)
-                .then(|| format!("the question is {} bytes, over {cap}", question.len())),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        if problems.is_empty() {
-            Ok(())
+        let problem = if question.len() > cap {
+            format!("the question is {} bytes, over {cap}", question.len())
+        } else if question.trim().is_empty() {
+            "the question is empty".to_owned()
         } else {
-            Err(ServeError::Input { problems })
-        }
+            return Ok(());
+        };
+        Err(ServeError::Input {
+            problems: vec![problem],
+        })
     }
 
     /// IS1 to the acceptance step: a hit, or the first reason to send the question to S;

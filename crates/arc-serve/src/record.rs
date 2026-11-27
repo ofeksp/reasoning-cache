@@ -68,7 +68,7 @@ pub fn error_record(
 ) -> LogRecord {
     let mut record = LogRecord::new("error", Some(reason));
     record.insert("question_bytes", json!(question.len()));
-    let askable = !question.trim().is_empty() && question.len() <= max_query_bytes;
+    let askable = question.len() <= max_query_bytes && !question.trim().is_empty();
     if let Some(key) = key.filter(|_| askable) {
         record.insert(
             "question_digest",
