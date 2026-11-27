@@ -418,6 +418,13 @@ handoff; D67 (e) is written by 08f1 and completed by 08f2.
   **The writer's input** (so 08f2 does not re-cut it): one record is a JSON object of non-raw
   fields with the reserved keys `time` (UTC seconds), `outcome` and `reason`, plus a separate
   raw part (a JSON object, empty when raw logging is off), written as the record's `raw` key.
+  **Bounded input (lead, 08f1 round 2: the round-1 and round-2 findings on split secrets and
+  scratch memory shared the assumption that the writer must scan and measure input of any size):**
+  a string longer than the record cap (64 KiB) and an array or object with more than 4,096
+  members are dropped whole before any scan or measurement and listed in `cut`, so the writer
+  never scans part of a string, and its scratch memory is bounded by these limits and the depth
+  limit, whatever the caller passes. The secret scan then sees every retained string whole, alone
+  and joined with its neighbours.
   The writer adds the marks `secret_dropped` (F2) and `cut` (F3, listing the fields it dropped
   or shortened); F1's per-scores `truncated` flag is the record's own and separate. **Keyed
   digest:** HMAC-SHA256 of the question bytes under a key derived from the user's store key with
@@ -457,9 +464,11 @@ handoff; D67 (e) is written by 08f1 and completed by 08f2.
   store's existing parts are resolved (symlinks included, as D53 d) and the missing tail joined;
   refused when the result is the log directory, inside it, or contains it (with the default log
   location the last is already refused by D58 c, which refuses the key directory
-  `reasoning-cache/` and its ancestors as a store; kept as a unit case, not a CLI behaviour); on
-  macOS the comparison ignores ASCII case (APFS is case-insensitive by default), so a refusal
-  can be stricter there, never looser. 08f1 tests the function (equal, inside, containing,
+  `reasoning-cache/` and its ancestors as a store; kept as a unit case, not a CLI behaviour); the
+  textual comparison of names folds Unicode case on every platform (APFS and Linux casefold
+  directories; 08f1 review), so a refusal can be stricter than the filesystem, never looser (a
+  false refusal of two distinct non-UTF-8 names is accepted: D53 d refuses non-UTF-8 store
+  paths anyway). 08f1 tests the function (equal, inside, containing,
   through a symlinked ancestor, a missing tail, `..`, a case variant on macOS, an unrelated
   sibling accepted).
 - [ ] **F1** Every serve (hit, fallback, error after the question was read) appends one JSON line
@@ -502,7 +511,12 @@ handoff; D67 (e) is written by 08f1 and completed by 08f2.
   rotation, so an alias of, say, the store key is never written; Codex B5), opened relative to
   the opened directory without following links, so a directory swapped after its check is not
   written through. Anything else is refused as a log failure that names
-  the path (so the user can remove it), never repaired or followed. Concurrent writers (two
+  the path (so the user can remove it), never repaired or followed. **No repair, ever (lead,
+  08f1 round 2: the C2 chmod fix was found incomplete twice):** a missing parent or log
+  directory is created relative to an ancestor directory already opened and checked, never
+  reopened by name, and no mode is ever changed after creation; one created with fewer
+  permissions than F3 needs (a restrictive umask) is a log failure naming the path and the
+  cause. Concurrent writers (two
   processes, tested with real processes and a small test cap) never interleave, split or lose a
   record, nor lose a rotation; whatever coordinates them survives a rotation (it is not a file
   that rotation renames), and any extra file it uses has the files' checks and holds no data.
