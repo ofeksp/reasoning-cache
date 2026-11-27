@@ -174,14 +174,17 @@ fn run_with(cmd: &mut Command, input: Option<Vec<u8>>, timeout: Duration) -> Out
             .ok();
     };
     // The group outlives the direct child when a step ignores SIGTERM with its streams
-    // redirected, so the grace runs on the group, not on the child's exit, and SIGKILL then
-    // goes to whatever members are left (none: ESRCH, ignored).
+    // redirected, so the grace runs on the group, not on the child's exit. SIGKILL then goes
+    // only to a group that still has members: once it is gone and its leader reaped, its id
+    // may be reused by an unrelated group, which must never be signalled.
     signal("TERM");
     let deadline = std::time::Instant::now() + GRACE;
     while std::time::Instant::now() < deadline && group_alive(group) {
         std::thread::sleep(Duration::from_millis(100));
     }
-    signal("KILL");
+    if group_alive(group) {
+        signal("KILL");
+    }
     // Reap the child (its pipes close once the whole group is gone).
     rx.recv_timeout(Duration::from_secs(10)).ok();
     panic!("{cmd:?} did not finish within {timeout:?}");
@@ -213,6 +216,21 @@ fn pid_gone(pid: &str) -> bool {
             return false;
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The pid in `file`, polling up to 5 s for it to appear (it is written by a process the
+/// test spawned, renamed into place so it is never read half-written).
+fn read_pid(file: &Path) -> Option<String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(pid) = std::fs::read_to_string(file) {
+            return Some(pid.trim().to_owned());
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -517,17 +535,22 @@ fn time_out_stops_the_group_and_the_helper_sees_stdin() {
     assert!(started.elapsed() < GRACE, "{:?}", started.elapsed());
     // A group that ignores SIGTERM (inherited by its `sleep`s) gets SIGKILL after the grace;
     // so does a TERM-ignoring step with its streams redirected (it holds no captured pipe)
-    // once its parent shell has exited on SIGTERM. Each leaves a PID that must be gone.
+    // once its parent shell has exited on SIGTERM. Each leaves a PID that must be gone. The
+    // TERM-ignoring process writes its pid file (atomically) only once it ignores SIGTERM, and
+    // the time-out covers that setup comfortably even under load; one stopped before that
+    // writes no pid file, so the case fails loudly rather than passing without testing SIGKILL.
     let dir = private_tempdir();
+    let setup = Duration::from_secs(3);
     for (case, script) in [
         (
             "trapping group",
-            "trap '' TERM; sleep 60 & echo $! > \"$1\"; sleep 60; wait",
+            "trap '' TERM; sleep 60 & echo $! > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; \
+             sleep 60; wait",
         ),
         (
             "redirected step",
-            "(trap '' TERM; exec sleep 60) </dev/null >/dev/null 2>&1 & echo $! > \"$1\"; \
-             sleep 60",
+            "sh -c 'trap \"\" TERM; echo $$ > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; exec sleep 60' \
+             sh \"$1\" </dev/null >/dev/null 2>&1 & sleep 60",
         ),
     ] {
         let pidfile = dir.path().join("pid");
@@ -536,14 +559,17 @@ fn time_out_stops_the_group_and_the_helper_sees_stdin() {
             run_with(
                 Command::new("sh").args(["-c", script, "sh"]).arg(&pidfile),
                 None,
-                Duration::from_millis(500),
+                setup,
             )
         });
         assert!(stopped.is_err(), "{case}");
         let took = started.elapsed();
-        assert!(took >= GRACE && took < GRACE * 3, "{case}: {took:?}");
-        let pid = std::fs::read_to_string(&pidfile).unwrap();
-        assert!(pid_gone(pid.trim()), "{case}: pid {pid} survived");
+        assert!(
+            took >= setup + GRACE && took < GRACE * 3,
+            "{case}: {took:?}"
+        );
+        let pid = read_pid(&pidfile).unwrap_or_else(|| panic!("{case}: no pid file"));
+        assert!(pid_gone(&pid), "{case}: pid {pid} survived");
         std::fs::remove_file(&pidfile).unwrap();
     }
 }
