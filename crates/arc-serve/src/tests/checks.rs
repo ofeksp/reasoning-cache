@@ -201,6 +201,16 @@ fn score_and_scores_partner_each_other() {
         "the texts differ: T's equivalence call decides"
     );
 
+    // Codex pre-ready #7: with every other word kept, the exact rendering fast-accepts and the
+    // one-word change `score` -> `scores` still accounts but no longer fast-accepts.
+    let exact = "Tom got 80 and 90 points on two tests. What is his average score?";
+    let rendered = check(&e, exact, outputs(&[json!(80), json!(90)]), CAP).unwrap();
+    assert!(rendered.fast_accept());
+    let one_word = "Tom got 80 and 90 points on two tests. What is his average scores?";
+    let changed = check(&e, one_word, outputs(&[json!(80), json!(90)]), CAP).unwrap();
+    assert_eq!(changed.accounting().not_in_question, 0);
+    assert!(!changed.fast_accept());
+
     let plain = entry(
         "Tom got {{1}} and {{2}} points on two tests. What is his average?",
         vec![scalar(Kind::Integer), scalar(Kind::Integer)],

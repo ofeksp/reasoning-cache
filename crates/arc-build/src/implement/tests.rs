@@ -559,6 +559,25 @@ fn answer_feedback_is_bounded_and_escaped() {
     assert!(f.message.len() < 600, "cut: {} bytes", f.message.len());
     let small: Vec<f64> = big[..8].to_vec();
     assert_eq!(answer_feedback(&function, &list, &run(json!(small))), None);
+    // The contract comes first, so the smallest feedback cap keeps it even when the output
+    // name and the value escape to six bytes a character (Codex pre-ready #4).
+    let nasty = "<".repeat(80);
+    let mut named = function.clone();
+    named.outputs = vec![nasty.clone()];
+    let nasty_run = CandidateRun {
+        outputs: json!({ nasty.clone(): nasty.clone() }),
+        ..run(json!(0))
+    };
+    let f = answer_feedback(&named, &money, &nasty_run).unwrap();
+    let want = "the root's answer is outside the answer contract (kind money, shape scalar, min 0, \
+                max none): the answer is ";
+    assert!(f.message.starts_with(want), "{f:?}");
+    let capped = cap_feedback(vec![f], MIN_FEEDBACK_BYTES);
+    assert!(capped[0].message.starts_with(want), "{capped:?}");
+    assert!(
+        capped[0].message.contains("<<<<"),
+        "a value excerpt: {capped:?}"
+    );
     // A root that does not list exactly one output fails closed.
     function.outputs.push("another".into());
     assert!(answer_feedback(&function, &money, &run(json!(22.5))).is_some());
@@ -690,6 +709,36 @@ async fn phase5_refuses_a_whole_problem_parameter() {
             (problems.iter()).any(|p| p.starts_with("the template has no text besides its slots")),
             "{problems:?}"
         ),
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert_eq!((b_fake.calls(), j_fake.calls()), (0, 0));
+}
+
+/// M5/13 A1 (Codex pre-ready #2): Phase 5 re-checks Phase 3's contracts before any call, so an
+/// answer contract no candidate can fit (reversed bounds) is a caller error, not B's retries.
+#[tokio::test]
+async fn phase5_refuses_invalid_contracts_before_any_call() {
+    let env = env();
+    let mut a = analysis();
+    (a.contracts.answer.min, a.contracts.answer.max) = (Some(10.into()), Some(5.into()));
+    let (b_fake, j_fake) = (
+        Arc::new(FakeTransport::new()),
+        Arc::new(FakeTransport::new()),
+    );
+    let c = cfg(5, 0);
+    let b = builder_with(&b_fake, RoleConfigs::defaults(), c.clone());
+    let j = judge_with(&b, &j_fake, c);
+    let mut library = env.library();
+    let r = b
+        .implement(&a, TRANSCRIPT, "total", &env, &j, &mut library)
+        .await;
+    match r {
+        Err(ImplementError::InvalidInput { problems, .. }) => {
+            assert!(
+                problems.iter().any(|p| p.contains("answer")),
+                "{problems:?}"
+            );
+        }
         other => panic!("expected InvalidInput, got {other:?}"),
     }
     assert_eq!((b_fake.calls(), j_fake.calls()), (0, 0));

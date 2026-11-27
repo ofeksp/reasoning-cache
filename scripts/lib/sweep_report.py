@@ -574,11 +574,12 @@ def bare(answer):
 
 def verdict(answer, s_answer):
     """B5c on a hit: correct, rounding, wrong, unparsed or unknown (S's answer missing). Rounding
-    is ROUND_HALF_UP to S's number of decimal places. Both sides are compared through `bare`."""
+    is ROUND_HALF_UP to S's number of decimal places. Both sides are compared through `bare` only
+    when both bare forms are plain decimals, else as given (`$` against `€` is not correct)."""
     if s_answer is None:
         return "unknown"
-    s_answer = bare(s_answer)
-    answer = None if answer is None else bare(answer)
+    if answer is not None and NUM_RE.match(bare(answer)) and NUM_RE.match(bare(s_answer)):
+        answer, s_answer = bare(answer), bare(s_answer)
     if answer is not None and same_answer(answer, s_answer):
         return "correct"
     if answer is None or not (NUM_RE.match(answer) and NUM_RE.match(s_answer)):

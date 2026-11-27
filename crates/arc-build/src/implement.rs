@@ -676,6 +676,10 @@ impl Builder {
         let (input, params) = (&analysis.isolation.input, &analysis.parameters);
         problems.extend(validate::parameters_for(params, input, cfg));
         problems.extend(validate::plan(&analysis.plan, params, cfg));
+        // The root's answer is checked against Phase 3's answer contract (A1, D72 a): a
+        // contract no candidate can fit is a caller error, before any B call.
+        let isolation = &analysis.isolation;
+        problems.extend(validate::contracts(&analysis.contracts, params, isolation));
         if let Err(e) = check_len(
             Phase::Implementation,
             "transcript",
@@ -1095,15 +1099,17 @@ pub(crate) fn answer_feedback(
         b.as_ref()
             .map_or("none".into(), serde_json::Number::to_string)
     };
+    // The host's own text (the contract) first, so the feedback cap cuts only the quoted,
+    // B-controlled excerpts at the end (Codex pre-ready #4).
     let m = format!(
-        "the root's answer (its output {}) is {}, outside the answer contract (kind {}, shape \
-         {}, min {}, max {}): {violation}",
-        validate::quote(output),
-        validate::quote(&answer.to_string()),
+        "the root's answer is outside the answer contract (kind {}, shape {}, min {}, max {}): \
+         {violation}; the answer is the output {}, value {}",
         contract.kind.name(),
         contract.shape.name(),
         bound(&contract.min),
         bound(&contract.max),
+        validate::quote(output),
+        validate::quote(&answer.to_string()),
     );
     Some(feedback(Stage::Outputs, m))
 }
