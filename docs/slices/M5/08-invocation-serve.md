@@ -111,7 +111,7 @@ whatever its root.
 | 08f1 | The serve log's store: the log directory, the append-only writer (rotation, record cap, modes, owner, links, locking), the secret-scan gate, the keyed digest, the store-path check | ~200 | `crates/arc-serve/src/{log*.rs,lib.rs}` (module and exports only), `crates/arc-serve/Cargo.toml` and `Cargo.lock` if a workspace dependency is added, `crates/arc-build/src/store/key.rs` (one derive-only `StoreKey` method for the keyed digest, approved by the manager 2026-11-26; no key bytes exposed) | after 08e2 (#217); split from 08f (below) |
 | 08f2 | The serve log's record: what `serve()` returns and logs (F1's fields, errors included), the raw-text setting, the T-refusal cost | ~250 | `crates/arc-serve/src/{log*.rs,flow,session,lib,check,model,money,error}.rs` (hooks and the result reshape), `crates/arc-build/src/cost.rs` (the settled-cost report; manager, 2026-11-26: `phases.rs` only if `cost.rs` cannot carry it and only after PR #218, 09a, merges) | after 08f1 |
 | 08a | clap replaces lexopt | ~200 | root `Cargo.toml`, `Cargo.lock`, `crates/arc-cli/{Cargo.toml,src/args.rs,src/lib.rs}`, `deny.toml` if needed | before 08g |
-| 08g | `arc serve`, `arc build --source-model`, e2e on replay, committed serve fixtures, the store-path and log calls (G5) | ~280 | `crates/arc-cli/{Cargo.toml,src/{serve,args,lib,build}.rs}`, `crates/arc-cli/tests/{e2e_serve_cli.rs,fixtures/serve/*}`, `crates/arc-cli/tests/regenerate_embeddings.rs` | |
+| 08g | `arc serve`, `arc build --source-model`, e2e on replay, committed serve fixtures, the store-path and log calls (G5), the input-scan fix | ~380 | `crates/arc-cli/{Cargo.toml,src/{serve,args,lib,build}.rs}`, `crates/arc-cli/tests/{e2e_serve_cli.rs,fixtures/serve/*}`, `crates/arc-cli/tests/regenerate_embeddings.rs`, `crates/arc-build/src/driver.rs` (input-scan fix, pending the manager) | after 08f2 (r1b) |
 
 This spec lands alone in PR #181 (docs only). Each sub-slice is then its own PR with its own
 approval request and handoff; D67's row grows by the part each one implements. The file list was
@@ -538,6 +538,99 @@ handoff; D67 (e) is written by 08f1 and completed by 08f2.
   message; exit codes unchanged. Every existing `args.rs` test passes unchanged.
 
 ### 08g: the CLI (D67 f)
+**08g spec (lead, 2026-11-27; branch `m5/08g-serve-cli`).** What G1–G5 leave open, settled
+here within the lead's authority; the criteria below stay binding.
+- **Size and assignments.** About 380 production lines: `serve.rs` (~230: arguments, inputs,
+  calibration trust, the order, output), `args.rs` (~60), `build.rs` (~25: `--source-model`, the
+  G5 call), `lib.rs` (~10), the input-scan fix (~15, below). Two implementer assignments in round
+  1, because most of the serve depends on 08f2 (PR #226): **r1a** (independent of 08f2) G3, the
+  input-scan fix, `arc build`'s G5 call, and `arc serve`'s argument parsing, input files and
+  calibration trust up to the store-path check; **r1b** (after 08f2 merges) the rest of G1, G2,
+  G4, G5's serve side. Review starts on r1b's `ready` head. Each fits one ~300k context.
+- **Depends on 08f2** for: the serve that logs and returns the log's outcome beside the serve's
+  own `Result<Served, ServeError>` (08f2 brief), the error-record constructor for errors before
+  or at `open`, the result's per-role cost and model ids (G2's cost line), and the session's
+  open-time refusal of a store overlapping the log directory.
+- **G1 order (serve).** Parse; environment (D53's non-UTF-8 rule); read the question and the
+  calibration (D53 a; the calibration parsed with D1's rules against the selected embedder's
+  profile, so a profile mismatch is refused before the client); G5's first store-path check;
+  embedder (D63: `gemma` the default live, `recorded` the default with `--replay`, `recorded`
+  without `--replay` a usage error, as for `build`); client (live gate; replay =
+  `LlmClient::replay`, free, a miss an error); store key; `open`; serve. The client and `open`
+  read one environment lookup (the environment `arc` received), so the `ARC_RECORD` and run cap
+  that `open` checks are the ones the client was built from; `LlmClient::is_recording()` and
+  `run_cap()` are not added to `arc-llm` (the same-lookup rule is enough for the CLI; a library
+  caller passes its own lookup, as `open` documents).
+- **G1 calibration trust (live only).** The calibration file's owner and mode are read on the
+  handle it was read from (no second open by name), so the bytes checked are the bytes used:
+  owner = the effective user, no group or world write bit, else refused before the client,
+  naming the file and the cause (exit 1). A replay serve skips the check (free). **Codex B4
+  (macOS named ACLs) is not covered:** reading an ACL needs FFI or a new crate (PLAN Follow-up
+  "macOS extended ACLs"); the calibration file joins that row (key directory, ledger, serve log,
+  calibration file) and D67 (f) records the residual. The guard still caps what an altered
+  threshold can spend.
+- **G2 output.** stdout, one labelled line per item; every model, guest, cache and path string
+  escaped (`display_safe`, or an escaping writer with its character rules), never `Debug`:
+  first `outcome hit` or `outcome fallback reason=<code>`; then `entry` (root, template),
+  `scores` (IS1's best, runner-up and margin, or `margin n/a`), `values`, `answer` (output name
+  and value), `coverage witnessed|extrapolated`, `result <name> <value>` (at most 64, each cut at
+  1 KiB escaped, then a line counting the rest), `narration` lines (at most 64 lines / 16 KiB,
+  then a count line), `cost` (total and per role, as 08f2's result reports it), and on a
+  fallback S's lines below. A "source differs" note goes to stderr when the session reports it.
+  **Codex M8 (S text without an answer line):** a fallback prints `answer <X>` when S's reply had
+  an answer line; otherwise `answer none` and S's visible text as `text` lines: each source line
+  escaped and split into chunks of at most 1 KiB escaped (nothing dropped inside the window), the
+  **last** 64 printed lines / 16 KiB kept, after a first line counting the omitted ones, so the
+  concluding text is always printed (`fallback_without_answer_line_prints_concluding_text`).
+  With an answer line the text is not printed.
+- **G2 errors and exit codes.** A serve, open, load or S error: stderr `arc serve: <escaped
+  message with its causes>`, exit 1; `ServeError::Busy` has its own message. The first SIGINT or
+  SIGTERM drops the serve future and prints `interrupted (<signal>)` on stderr, exit 130 (D53's
+  handlers); an interrupted serve may leave no log record (accepted: the record is written at
+  the serve's end, and F3 keeps the log free of partial lines).
+- **G3.** `arc build --source-model ID` sets the build's declared S model (`BuildEnv`'s
+  `source_model`); the provenance records it as given, `unknown` without the flag. An ID outside
+  D67 b's pattern is refused by the driver's provenance check, which runs before any call or
+  file (exit 1, nothing sent). The flag follows D53 a (separated value checked, repeat refused).
+- **G5.** Both commands call `arc_serve::check_store_path(store, log_dir)`, `log_dir` the
+  directory of `ServeLog::user()`, right after D53 d's own store-path check (before the embedder,
+  the client, the key or any write); a refusal is exit 1 on stderr with both paths escaped,
+  nothing created, sent or logged. `arc build` creates no log, so that call is its only one
+  (when the log directory already exists the function already compares by identity). `arc
+  serve`'s second call comes after the log directory exists and before the first record is
+  written (**needs a hook in arc-serve, escalated to the manager:** 08f1's writer creates the
+  directory inside `append`); a refusal there is the same exit-1 error with no record. Tests use
+  a private `HOME` (and `XDG_STATE_HOME`, `XDG_DATA_HOME`), never the user's; F1 allows no
+  environment override, so a test's log is `<private state dir>/reasoning-cache/serve-log`.
+- **Input-scan fix (PLAN Follow-up "Must fix before the M5/10c live run", assigned to 08g by the
+  manager, 2026-11-27).** The build's input check (D67 b, `arc-build` `driver.rs`
+  `check_inputs`) passes the raw query, transcript and golden label to a live client's
+  response-body scan, which counts any non-JSON text with a backslash as a possible key, so
+  `\frac{1}{2}` is refused before any call. Behaviour: each caller text is scanned as the
+  manifest will hold it (its JSON string form, the form the save's scan later sees) and the
+  markers on the raw text; a LaTeX query, transcript and golden label pass a live-scanned client
+  (`fake_with_test_key`); the test key in plain prose in any of the three, and the markers, are
+  still refused. D68 b's withholding scan of model output is unchanged. Files:
+  `crates/arc-build/src/driver.rs` and its tests (pending the manager's go: outside arc-cli).
+  D67 b's row records the amendment.
+- **Tests (in addition to the list under "Tests to add first").** arc-build:
+  `latex_inputs_pass_live_input_scan`, `test_key_in_prose_input_still_refused`. arc-cli:
+  `build_source_model_is_recorded` (and `unknown` without it), `serve_usage_errors` (missing
+  `--calibration`/`--question`/`--store`, `--embedder recorded` without `--replay`: exit 2),
+  `live_group_writable_calibration_refused_before_client` and a foreign-owner case where the
+  platform allows it, `calibration_profile_mismatch_refused_before_client`,
+  `fallback_without_answer_line_prints_concluding_text`, an output-caps test (65 results, a
+  narration over 64 lines, a result over 1 KiB, control characters in model, guest and cache
+  text escaped), `serve_error_after_question_logs_one_error_record` (an unreadable store key,
+  a refused open), `log_failure_keeps_answer_and_exit_zero`, and both commands'
+  `serve_log_directory_cannot_be_used_as_store`.
+- **Fixtures (G4).** `e2e_serve_cli` builds the cache at test time with `arc build --replay` on
+  the committed build fixtures under a private `HOME` (the store is signed with that run's key,
+  so no store is committed), then runs `arc serve --replay crates/arc-cli/tests/fixtures/serve`
+  with scripted T and S replies (written by a test-side writer as the build fixtures were, no
+  paid call), recorded real vectors for each serve question (regenerated free with the local
+  Gemma weights, `regenerate_embeddings.rs` extended to the serve questions) and a committed
+  calibration file. Scripted T replies show the flow, not Haiku's judgement (E2's residual).
 - [ ] **G1** `arc serve --question FILE --store DIR --calibration FILE [--replay DIR]
   [--embedder gemma|recorded] [--embedding-dim N] [--max-serve-cost USD] [--log-raw-question]`:
   files read as D53 a
