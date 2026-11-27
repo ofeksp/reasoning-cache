@@ -626,6 +626,23 @@ impl LlmClient {
         Ok(Self::new(roles, mode))
     }
 
+    /// [`Self::fake`] for other crates' tests (feature `test-support`; M5/09a) that treats `key`
+    /// as its own API key in [`Self::may_contain_secret`] and its redaction (D50 d), as a live
+    /// client does with its real key, so a test can show a check consults this client's scan.
+    /// A constructor over a [`FakeTransport`] only (never a method on an existing client, which
+    /// could replace a live client's redaction of its real key): nothing is sent with `key`.
+    #[cfg(feature = "test-support")]
+    pub fn fake_with_test_key(
+        roles: RoleConfigs,
+        fake: impl Into<Arc<FakeTransport>>,
+        key: &str,
+    ) -> Self {
+        Self {
+            redactor: Some(Arc::new(Redactor(SecretString::from(key.to_owned())))),
+            ..Self::fake(roles, fake)
+        }
+    }
+
     /// Retries after the first attempt (default [`DEFAULT_MAX_RETRIES`]).
     #[must_use]
     pub fn with_max_retries(mut self, max_retries: usize) -> Self {

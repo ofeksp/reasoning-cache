@@ -1113,3 +1113,88 @@ fn same_value_compares_numbers_by_value_recursively() {
     assert!(same_tuple(&[json!(12), json!(2)], &[json!(12), json!(2.0)]));
     assert!(!same_tuple(&[json!(12)], &[json!(12), json!(2)]));
 }
+
+// ---- 09a A3: a slot glued to a word or another slot ----
+
+/// The build's Phase 3 rule ([`parameters_for`]) for `template` over two parameters, with a
+/// one-sentence input (so the slots-only rule never fires).
+fn build_check(template: &str) -> Vec<String> {
+    parameters_for(&params(template, two()), "How many apples?", &cfg())
+}
+
+/// 09a A3: a slot directly before or after a word character (Unicode alphanumeric or `_`) or
+/// another slot is one problem naming the slot; the loader's rule ([`parameters`]) is unchanged.
+#[test]
+fn glued_slots_are_refused_by_the_build_rule_only() {
+    let cases: &[(&str, &str)] = &[
+        ("Ann picks {{1}}kg and {{2}} more.", "{{1}}"),
+        ("Ann picks x{{1}} and {{2}} more.", "{{1}}"),
+        ("Ann picks {{1}}_ and {{2}} more.", "{{1}}"),
+        ("Ann picks {{1}} and {{2}}é more.", "{{2}}"),
+        ("Ann picks {{1}}2 and {{2}} more.", "{{1}}"),
+        ("Ann picks 中{{1}} and {{2}} more.", "{{1}}"),
+        ("Ann picks {{1}}{{2}} apples.", "{{2}}"),
+        // Joined to a digit by one `.` or `,` (R1): one numeral once rendered.
+        ("Ann picks {{1}}.5 kg and {{2}} more.", "{{1}}"),
+        ("Ann picks 0.{{1}} kg and {{2}} more.", "{{1}}"),
+        ("Ann picks 3,{{1}} kg and {{2}} more.", "{{1}}"),
+        ("Ann picks {{1}},5 kg and {{2}} more.", "{{1}}"),
+        // Two slots joined by one `.` or `,` (09a r3, T-m1): one numeral once rendered
+        // (`$3.25`), named by the second slot.
+        ("Ann pays ${{1}}.{{2}} in total.", "{{2}}"),
+        ("Ann pays {{1}},{{2}} euros.", "{{2}}"),
+    ];
+    for (template, slot) in cases {
+        let p = build_check(template);
+        assert_eq!(p.len(), 1, "{template}: {p:?}");
+        assert!(
+            p[0].contains(slot) && p[0].contains("glued"),
+            "{template}: {p:?}"
+        );
+        assert_eq!(check_params(&params(template, two())), NONE, "{template}");
+    }
+    // A slot glued on both sides is still one problem.
+    assert_eq!(build_check("a{{1}}b {{2}}.").len(), 1);
+}
+
+/// 09a A3: slots next to spaces, punctuation or symbols, or at either end, are accepted.
+#[test]
+fn slots_next_to_punctuation_or_symbols_are_accepted() {
+    for template in [
+        "Ann picks {{1}} kg, then {{2}} kg.",
+        "Ann pays ${{1}}, then {{2}}% more.",
+        "Ann picks ({{1}}) apples, then {{2}}.",
+        "Ann picks {{1}}, then {{2}}.",
+        "{{1}} apples, then {{2}}",
+        "Ann picks {{1}}\u{a0}apples and {{2}}\napples.",
+        // A `.` or `,` with no digit on its far side (R1).
+        "Ann picks {{1}}. Then {{2}}.",
+        "Ann picks {{1}}, 5 more and {{2}}.",
+        "Ann picks x. {{1}} and {{2}}.",
+        "Ann picks {{1}}.. {{2}}.",
+        // Two slots joined by a hyphen or by `.`/`,` and a space stay two values (09a r3).
+        "Ann picks {{1}}-{{2}} apples.",
+        "Ann picks {{1}}, {{2}} apples.",
+    ] {
+        assert_eq!(build_check(template), NONE, "{template}");
+    }
+    // A stray `}}` right after a slot is its own problem, not a glued one.
+    let p = build_check("Ann picks {{1}}}} apples and {{2}}.");
+    one_problem(&p, &["stray"]);
+}
+
+/// 09a A3: glued-slot problems count toward the template's capped problems (D57 e): with 25
+/// glued occurrences, 20 are kept and one line counts the rest exactly.
+#[test]
+fn glued_slot_problems_count_in_the_template_cap() {
+    let template = format!("{} {{{{2}}}}.", "x{{1}} ".repeat(25));
+    let p = build_check(&template);
+    assert_eq!(p.len(), MAX_PROBLEMS + 1, "{p:?}");
+    assert!(p[..MAX_PROBLEMS].iter().all(|m| m.contains("glued")));
+    assert_eq!(p[MAX_PROBLEMS], "… and 5 more problems");
+    // Shared with the other template problems: 19 malformed slots and two glued ones.
+    let mixed = format!("{} x{{{{1}}}} x{{{{2}}}}", "{{x}} ".repeat(19));
+    let p = build_check(&mixed);
+    assert_eq!(p.len(), MAX_PROBLEMS + 1, "{p:?}");
+    assert_eq!(p[MAX_PROBLEMS], "… and 1 more problems");
+}

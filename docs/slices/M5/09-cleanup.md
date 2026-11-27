@@ -89,7 +89,7 @@ secret found by the manifest scan at save time fails the whole build"). Recorded
 letters").
 - [ ] A Phase 3 template in which a slot `{{k}}` (as `validate::slot_number` reads it) is directly
   preceded or followed by a word character (Unicode alphanumeric or `_`, the characters
-  `arc-serve`'s value accounting keeps inside one token), or by another slot (`{{1}}{{2}}`), gets a
+  `arc-serve`'s value accounting keeps inside one token), or by another slot, directly or joined by a single `.` or `,` (`{{1}}{{2}}`, `{{1}}.{{2}}`, `{{1}},{{2}}`: one numeral once rendered), or joined to a digit by a single `.` or `,` (`{{1}}.5`, `0.{{1}}`, `3,{{1}}`), gets a
   Phase 3 problem naming the slot and is re-asked like D37's other template problems; the
   problem counts toward the template's capped problems (D57 e).
 - [ ] Slots next to spaces, punctuation or symbols are accepted as today: `{{1}} kg`,
@@ -120,8 +120,9 @@ Mutation-confirmed (each fails with the guarded code reverted or broken; the PR 
   are written `1e3` is either re-asked in Phase 3 or accepted and then passes `plan`'s input
   check, end to end with a scripted fake; the same for every other Phase 1–4 artifact that can
   carry B-written JSON numbers (the PR lists which artifacts can and which cannot, and why).
-- `validate::tests`: glued slots refused (`{{1}}kg`, `x{{1}}`, `{{1}}_`, `{{1}}{{2}}`, a non-ASCII
-  letter `{{1}}é`), accepted neighbours (the list in A3), and the problem counted in the cap.
+- `validate::tests`: glued slots refused (`{{1}}kg`, `x{{1}}`, `{{1}}_`, `{{1}}{{2}}`, `{{1}}.{{2}}`, `{{1}},{{2}}`,
+  `{{1}}.5`, `0.{{1}}`, a non-ASCII letter `{{1}}é`), accepted neighbours (the list in A3, plus
+  `{{1}}-{{2}}`), and the problem counted in the cap.
 - `driver::tests`: a scripted build whose Stage 2 T reply carries a marker (`sk-ant-…`) saves the
   cache without that tuple and reports one drop; a build whose function source carries a marker
   fails that attempt and succeeds on the next (scripted second attempt), and with
