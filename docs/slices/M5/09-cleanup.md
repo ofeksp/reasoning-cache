@@ -6,7 +6,7 @@ after 09a, from #223's Codex spec review B1/B2, manager 2026-11-26):
 
 | Sub-slice | Branch | Area | Size |
 |---|---|---|---|
-| 09a | `m5/09a-build-cleanup` | `arc-build` (phases, validate, driver) | about 200–300 production lines |
+| 09a | `m5/09a-build-cleanup` | `arc-build` (phases, validate, driver) | about 150–250 production lines |
 | 09b | `m5/09b-tooling-cleanup` | `scripts/`, `.github/workflows/`, `docs/ORCHESTRATION.md` | about 100–250 script lines |
 | 09c | `m5/09c-seed-render` | `arc-build` (`validate`, a moved renderer), `arc-serve` (`render`, `check`) | about 200–300 production lines |
 
@@ -39,7 +39,7 @@ clap" (done by 08a, #198).
 Phases 3–4 and the save); sandbox, generated code, network, secrets, money or `unsafe`: **secrets
 yes** (A2 changes how a secret found in built text is handled)
 **Reviewers:** tests, rust, security, codex
-**Size:** about 200–300 production lines in `phases.rs`, `validate.rs`, `driver.rs` (and
+**Size:** about 150–250 production lines in `phases.rs`, `validate.rs`, `driver.rs` (and
 `store.rs` or `library.rs` if A2 needs a hook there; never `error.rs`, see A2); well under 400, three files the implementer reads in
 parts, so a first build fits ~300k.
 **One-way door:** no (no on-disk format change: the manifest v3 schema is unchanged)
