@@ -1,12 +1,14 @@
 # Slice 09: M5 cleanup (M5)
 
 Due because `docs/PLAN.md`, Follow-ups, is far past six rows (`docs/ORCHESTRATION.md`, Manager).
-Two sub-slices in different areas, each its own PR, so each first build fits the context budget:
+Three sub-slices, each its own PR, so each first build fits the context budget (09c was added
+after 09a, from #223's Codex spec review B1/B2, manager 2026-11-26):
 
 | Sub-slice | Branch | Area | Size |
 |---|---|---|---|
 | 09a | `m5/09a-build-cleanup` | `arc-build` (phases, validate, driver) | about 150–250 production lines |
 | 09b | `m5/09b-tooling-cleanup` | `scripts/`, `.github/workflows/`, `docs/ORCHESTRATION.md` | about 100–250 script lines |
+| 09c | `m5/09c-seed-render` | `arc-build` (`validate`, a moved renderer), `arc-serve` (`render`, `check`) | about 120–220 production lines |
 
 **Depends on:** none (09a and 09b are independent; 08e2 runs in parallel in other files)
 **Decision:** D68 (09a, criterion A2), a new row rather than an edit of D67's row, which 08e2 edits
@@ -226,6 +228,142 @@ in Actions, so its check is static).
 
 ### Alternatives considered
 n/a
+
+
+---
+
+## 09c: Phase 3 seed render (and the fast accept's whitespace)
+
+**Branch:** `m5/09c-seed-render` · **Depends on:** 09a (#218, merged: D68, `validate::parameters_for`)
+**Classification:** code; paper semantics: **yes** (§2.2.1 Phase 3: the template is the input with
+each parameter value replaced by its slot); sandbox, generated code, network, secrets, money or
+`unsafe`: no secrets or money, but a wrong-answer path (a cache hit with the wrong answer), so a
+security read
+**Reviewers:** spec, tests, rust, security, codex
+**Size:** about 120–220 production lines: the renderer and `same_words` move from
+`crates/arc-serve/src/render.rs` (about 140 lines, mostly moved, not new) into `arc-build`, one new
+Phase 3 rule in `validate.rs`, and `arc-serve` switched to the moved code (`render.rs`, `check.rs`,
+`account.rs`). Few files, read in parts; a first build fits ~300k. Test fakes whose templates do
+not render back to their inputs need edits too (test code, not counted).
+**One-way door:** no (no on-disk, WIT or manifest change; the manifest v3 schema is unchanged)
+**Decision:** D68 d (seed render) and D68 e (fast-accept whitespace), new parts of 09's row
+
+### Goal
+Close Codex finding #223 B1 (major, confirmed): Phase 3 never checks that its template, filled
+with its own seed values, gives back the seed question. A template that says "difference" for a
+"sum" seed passes Phase 3, root validation (which runs on the seed values) and the save, and serve
+then fast-accepts the "difference" question with a witnessed tuple and returns the sum. Also close
+#223 B2 (minor): the fast accept's comparison folds whitespace runs inside the question, so a
+question whose meaning depends on its whitespace (`"A  B"` vs `"A B"`) is fast-accepted.
+
+The PR deletes from `docs/PLAN.md`, Follow-ups, the row "`same_words` ignores internal whitespace
+runs" (closed by C2) and no other row; it adds the C1 residual's row (C1).
+
+### Paper reference
+§2.2.1 Phase 3 (parameter recognition: the template `q(•1…•n)` is the input with the values
+replaced by slots) and registration (the template and the original input both resolve to the
+entry). The fast accept and its comparison are this project's (D67 c), not the paper's.
+
+### Out of scope (other work owns these files)
+This list replaces the slice-wide one above for 09c (08e2 has merged; `arc-serve` is in scope
+except for these files).
+- `crates/arc-serve/src/log.rs`, `crates/arc-serve/src/log/**`, `crates/arc-serve/tests/log_alloc.rs`
+  (08f1, PR #223). Prefer leaving `crates/arc-serve/src/lib.rs` and `crates/arc-serve/Cargo.toml`
+  untouched too (#223 edits both); if one must change, the PR says why.
+- The loader's re-check of saved entries does **not** gain the seed-render rule (as D68 c's glued
+  rule): a cache saved before this PR still loads. No cache outside tests exists before M6; the
+  PR's handoff says a cache built before 09c should be rebuilt.
+- Numerals the renderer does not write back in the seed's spelling (see C1's residual) are not
+  made to pass by a tolerance in this slice.
+
+### Acceptance criteria
+**C1 Phase 3 refuses a template that does not render back to the seed** (#223 B1). D68 d.
+- [ ] A template that, rendered with its parameters' values by the **same renderer serve uses**
+  (one implementation, in `arc-build`), does not equal the **seed query as the caller gave it**
+  (the raw query the entry is registered under, §2.2.1 registration; not Phase 1's `input`, which
+  B writes and nothing compares with the query) under the **same comparison serve's fast accept
+  uses** (C2) is refused: in Phase 3 it is a template problem, re-asked like D37's other template
+  problems and counted toward the template's capped problems (D57 e); in root validation's input
+  check (which re-runs Phase 3's rules on what reaches it) it fails that attempt like the other
+  input problems. Whether Phases 4 and 5 also apply it is the implementer's choice (they never
+  see a template Phase 3 refused). `validate::parameters` (the loader's re-check) does not apply it.
+- [ ] The problem says that the filled-in template differs from the input and where they first
+  differ, with at most a short excerpt of each side (a cap stated in the doc comment, at most
+  64 bytes each, cut on a char boundary); it never quotes either text whole.
+- [ ] A rendering over the cap serve renders under (`max_query_bytes`) is a problem, not an error
+  or a panic, and is never built past the cap.
+- [ ] A template that renders back exactly is accepted as today: no new re-ask, the same request
+  bytes downstream. Every recorded replay fixture (`crates/*/tests/fixtures/**`) still replays
+  unchanged; if one would now be refused, the implementer stops and tells the lead (a re-recording
+  costs money and is the user's call). Hand-written scripted fakes whose template does not render
+  back to their input are fixed in the test code, and the PR lists them.
+- [ ] Residual, documented in D68 d and the PR: an input that writes a number in a form the
+  renderer does not write back (`2.50`, `5.0`, `1,000`, `1e3`; the renderer writes shortest JSON)
+  cannot pass with that value as a JSON number, so such a seed is re-asked and its build can
+  fail. The PR proposes a Follow-up row for it (and the lead tells the M5/10 lead to pick a showcase
+  seed whose numbers are in shortest form).
+
+**C2 The fast accept no longer folds internal whitespace** (#223 B2). D68 e, amending D67 c.
+- [ ] Serve's fast accept holds only when the rendering equals the question exactly, apart from
+  leading and trailing whitespace. A question that differs from the rendering only inside (a
+  whitespace run of another length or kind, a line break for a space) is not fast-accepted: it
+  takes the path any non-matching rendering takes today (the E4 equivalence call or a miss, as
+  D67 c/d say), never a hit by the fast accept.
+- [ ] A question equal to the rendering, or equal apart from leading/trailing whitespace, is
+  fast-accepted as today.
+- [ ] D67 c's text about the comparison points to D68 e (one short phrase; if #223 has changed
+  that row meanwhile, the lead resolves the conflict).
+
+**C3 One renderer.** `arc-serve` uses the moved renderer and comparison; its own copies are gone
+(a thin `pub(crate) use` or adapter in `crates/arc-serve/src/render.rs` is fine). Serve's
+rendering is byte-for-byte what it is today for every input `arc-serve`'s existing render tests
+cover (they keep passing, moved or kept), and its `RenderTooLarge` refusal is unchanged.
+
+### Bounds
+- The seed render is capped at `max_query_bytes` while it grows (as serve's); one pass over the
+  template; the comparison is linear in the two texts. The problem's excerpts are capped (C1). No
+  new limit, no new loop over model output.
+
+### Validation rules for model output
+- C1 on Phase 3's `template` with its `parameters[*].value`: rendered with the values, it must
+  equal the raw seed query under C2's comparison; else a re-ask problem naming the first
+  difference (capped excerpts), capped with the template's other problems. Applied wherever
+  `parameters_for` runs (Phases 3–5, root validation's input check).
+
+### Tests to add first
+Mutation-confirmed (each fails with the guarded code reverted or broken; the PR shows how).
+- `validate::tests` (or a Phase 3 test with a scripted fake): seed "What is the sum of 5 and 3?",
+  template "What is the difference between {{1}} and {{2}}?" with values `[5, 3]` is re-asked
+  with the C1 problem; the correct template is accepted; a swapped value order (`[3, 5]` for
+  "{{1}} minus {{2}}" over "5 minus 3") is refused; a whitespace-only difference is refused; a
+  text value, a list value and a repeated slot render back and pass; an over-cap rendering is a
+  problem; the problem never holds the whole input (a long input) and its excerpts respect the cap
+  on a multi-byte character.
+- A test that the rule runs in root validation's input check (a template that reaches it without
+  Phase 3, by an existing test-only path, fails the attempt there).
+- A test that the comparison target is the raw query: an isolation whose `input` B rewrote ("sum"
+  → "difference") together with a template matching that rewritten input is refused.
+- `changed_operator_in_registered_template_cannot_authorize_witnessed_hit` (#223's name): built
+  through the scripted build fakes, the wrong template never reaches the saved cache, so the
+  "difference" question never gets the sum as a witnessed fast-accepted hit.
+- `quoted_whitespace_change_cannot_fast_accept` in `arc-serve`'s tests (#223's name): a template
+  holding `"A  B"`, a witnessed tuple, the question with one space: `fast_accept` is false; the
+  exact question and one with extra leading/trailing whitespace are fast-accepted.
+- The recorded fixtures' templates (the Q6 spike and `arc-cli` build fixtures: "Maya picks {{1}}
+  apples … {{2}} times …" with 24 and 0.5) pass the rule (these tests run already; they must stay
+  green unchanged).
+
+### Platform-specific tests
+none
+
+### Alternatives considered
+- **A numeral tolerance in the seed check** (a slot's seed text may be any decimal spelling of
+  its value): fewer false rejections (C1's residual), but the check then has to split the seed into
+  literal pieces and slot spans itself, a second matcher next to the renderer. Not now; the
+  residual's Follow-up row keeps it open.
+- **Re-checking saved caches at load** (or disabling the fast accept for an entry whose seed does
+  not render back): would protect caches built before 09c, but the record does not keep the raw
+  input next to the template, and no such cache exists outside tests. Not done.
 
 ---
 
