@@ -95,7 +95,10 @@ paper's Build× and Savings× framing). The sweep observes them; it changes none
   evidence the threshold was not fitted to).
 - [ ] **B1g Caps** (`caps.env`, the seven showcase keys): `BUILD_CAP_USD=2`,
   `SERVE_CAP_USD=0.5`, `SOLVE_CAP_USD=0.5`, `SERVE_COUNT=7`, `SOLVE_STEP=solve`,
-  `JUDGE_COMMITTEE=2`, `SERVE_RECORD=fixtures`. The build cap is 5× the dearest live build so
+  `JUDGE_COMMITTEE=2`, `SERVE_RECORD=off` (amended in r1a: `arc serve --record-fixtures` records
+  only the committed `demo/showcase` variants compiled into `crates/arc-cli/src/serve/demo.rs`,
+  D69 b, so `fixtures` would refuse every seed serve after the paid build; the sweep reads the
+  serves' stdout, and widening the recorder is a Rust change out of scope). The build cap is 5× the dearest live build so
   far ($0.40 before M5/11; $0.14-0.16 after) and keeps a full sweep's worst case under the
   approval (B6).
 - [ ] **B1h Checked by a test.** A script test runs every seed through `scripts/showcase`'s
@@ -177,9 +180,12 @@ paper's Build× and Savings× framing). The sweep observes them; it changes none
     parses, no function record is `interrupted`, no attempt's root validation `ended`, and at
     least one function `failed` or one attempt's root validation `failed`. A missing or
     unparsable summary, an `interrupted` function or an `ended` root validation without a
-    named run-cap refusal (a monthly cap, a transport error, cancellation) is a stop.
+    named run-cap refusal (a monthly cap, a transport error, cancellation) is a stop. A build
+    that exits 3 (D66's stop verdict at build end, cache saved) is also `build failed`, reason
+    the stop rule: the showcase stops the seed there, so its serves are not run (lead, r1a).
   - `calibration refused`: `arc calibrate` refused because the scores do not separate the
-    labels (that exit and its stderr line, `crates/arc-cli/src/calibrate.rs`); the summary
+    labels (that exit and either of its non-separating stderr lines, the label scores or the
+    threshold checked by serve's rule, `crates/arc-cli/src/calibrate.rs`); the summary
     keeps the lowest `pass` and highest `miss` scores that line names. Any other calibrate
     failure is a stop. (Calibrate is free, local embedding; a failure other than this one
     means the machinery is broken.)
