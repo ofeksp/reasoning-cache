@@ -97,6 +97,8 @@ TRIAGE="## Lead triage, round 1 (reviewed head \`$A\`)
 | A5 | spec m1 | broken row |
 | A6 | tests m1 (ran, by hand, twice) | v | Fixed in abc |
 | A7 | spec m2 | u | open question |
+A8 | security m2 | x | defer
+| A9 | spec m3 | y | fix |
 
 more text $CANARY"
 GATE_OLD_FAIL="**gate-pr:** \`scripts/gate full\` **FAILED** on head \`$OLD\`
@@ -108,6 +110,17 @@ GATE_OLD_PASS="**gate-pr:** \`scripts/gate full\` **PASSED** on head \`$OLD\`
 GATE_HEAD_FAIL="**gate-pr:** \`scripts/gate full\` **FAILED** on head \`$H\`
 
 [gate:full] phase times, slowest first (total 5.0s):"
+GATE_NO_PHASES="**gate-pr:** \`scripts/gate full\` **PASSED** on head \`$A\`
+
+Phase times:
+
+\`\`\`
+(none recorded)
+\`\`\`
+
+<details><summary>Last 25 lines of the log</summary>
+step total 9s of something
+</details>"
 GATE_PASS="**gate-pr:** \`scripts/gate full\` **PASSED** on head \`$H\`
 
 - Duration: about 12 min
@@ -142,8 +155,11 @@ cm() { jq -n --arg t "$1" --arg b "$2" '{createdAt: $t, body: $b}'; }
 } | jq -s --arg h "$H" '{number: 301, state: "MERGED", mergedAt: "2026-11-23T12:00:00Z", headRefOid: $h, comments: .}' >"$t/pr-301.json"
 {
   cm 2026-11-27T20:00:00Z "ready $A r1"
+  cm 2026-11-27T20:00:00Z "## reviewer-rust, PR #302, posted the same second"
   cm 2026-11-27T20:10:00Z "### codex review again"
+  cm 2026-11-27T22:00:00Z "$GATE_NO_PHASES"
 } | jq -s --arg h "$A" '{number: 302, state: "MERGED", mergedAt: "2026-11-27T23:00:00Z", headRefOid: $h, comments: .}' >"$t/pr-302.json"
+for n in 300 303; do jq -n --argjson n $n '{number: $n, state: "MERGED", mergedAt: "2026-11-19T23:59:00Z", headRefOid: "", comments: []}' >"$t/pr-$n.json"; done
 jq -n '{number: 999, state: "OPEN", mergedAt: null, headRefOid: "'"$A"'", comments: []}' >"$t/pr-999.json"
 jq -n '[{number: 300, mergedAt: "2026-11-19T23:59:00Z"}, {number: 301, mergedAt: "2026-11-23T12:00:00Z"},
         {number: 302, mergedAt: "2026-11-27T23:00:00Z"}, {number: 303, mergedAt: "2026-11-28T00:00:00Z"}]' >"$t/prs.json"
@@ -177,31 +193,33 @@ ok "A5: marker 1 (later reports, reports after the next marker not counted)" \
 ok "A5: marker 2 (<type>-reviewer, security review, failed gate on old head is still a gate report)" \
   'has "pr=301 marker=2 token=r2 codex=- triage=- gate=15.0 spec=- tests=9.0 rust=6.0 security=3.0"'
 ok "A5: marker 3 (round-<n> and test review forms)" 'has "pr=301 marker=3 token=r3 codex=- triage=- gate=90.0 spec=- tests=30.0 rust=20.0 security=-"'
-ok "A5: second PR" 'has "pr=302 markers=1 last_marker_to_merge_min=180.0 gate_s=- triage_rows_skipped=0" && has "pr=302 marker=1 token=r1 codex=10.0 triage=- gate=- spec=- tests=- rust=- security=-"'
+ok "A5: second PR (same-second report counts as 0.0; gate total only from the phase-times header)" 'has "pr=302 markers=1 last_marker_to_merge_min=180.0 gate_s=- triage_rows_skipped=0" && has "pr=302 marker=1 token=r1 codex=10.0 triage=- gate=120.0 spec=- tests=- rust=0.0 security=-"'
 ok "dates: PRs merged just outside the range left out" '! grep -q "pr=300\|pr=303" <<<"$out"'
 ok "A6: rust (de-duplicated, only-source, fix and defer)" 'has "source=rust raised=2 only=1 fix=1 dismiss=0 defer=1 other=0"'
-ok "A6: security" 'has "source=security raised=1 only=0 fix=1 dismiss=0 defer=0 other=0"'
+ok "A6: security (a row without outer pipes still counts)" 'has "source=security raised=2 only=1 fix=1 dismiss=0 defer=1 other=0"'
 ok "A6: codex and codex-pre-ready split from one cell" \
   'has "source=codex raised=1 only=0 fix=0 dismiss=1 defer=0 other=0" && has "source=codex-pre-ready raised=1 only=0 fix=0 dismiss=1 defer=0 other=0"'
 ok "A6: unknown source -> other; rejected -> dismiss" 'has "source=other raised=1 only=1 fix=0 dismiss=1 defer=0 other=0"'
 ok "A6: commas inside parentheses do not split; Fixed -> fix" 'has "source=tests raised=1 only=1 fix=1 dismiss=0 defer=0 other=0"'
 ok "A6: malformed row skipped (spec counts only the good row; unknown disposition -> other)" \
-  'has "source=spec raised=1 only=1 fix=0 dismiss=0 defer=0 other=1" && has "skipped_rows pr=301 count=1"'
+  'has "source=spec raised=2 only=2 fix=1 dismiss=0 defer=0 other=1" && has "skipped_rows pr=301 count=1"'
 ok "A8: skipped triage rows reported on stderr" 'grep -qx "agent-stats: PR #301: 1 triage table row(s) skipped (wrong number of cells)" <<<"$err"'
 ok "A7: implementer totals (median, p75, max)" \
   'has "role=implementer agents=2 peak_median=25652.5 peak_p75=38328.8 peak_max=51005 turns_median=3 wall_min_median=50.0"'
 ok "A7: all-roles totals" 'has "role=all agents=4 peak_median=750 peak_p75=13501.2 peak_max=51005 turns_median=1.5 wall_min_median=17.5"'
 ok "A7: PR totals" 'has "prs=2 markers_median=2 last_marker_to_merge_min_median=150.0 last_marker_to_merge_min_p75=165.0 gate_s_median=701.7"'
 ok "A7: marker-to-report medians per source" \
-  'has "marker_to_report_min_median codex=15.0 triage=30.0 gate=52.5 spec=10.0 tests=19.5 rust=6.0 security=3.0"'
+  'has "marker_to_report_min_median codex=15.0 triage=30.0 gate=90.0 spec=10.0 tests=19.5 rust=5.5 security=3.0"'
 ok "A10: gh called only for reads (pr list, pr view)" '! grep -qv "^pr list \|^pr view " "$STUB_DIR/calls"'
 ok "A12: gh pr list has an explicit limit of at least 1000" 'grep -q "^pr list .*--limit 1000" "$STUB_DIR/calls"'
 ok "A10: fixture directory unchanged" '[[ "$(cd "$t" && find projects -type f -exec shasum {} + | sort)" == "$before" ]]'
 
-# --until defaults to today (UTC): every fixture date is in the past, so anew (2026-11-28) shows up
-# only when today is later; aold never does.
+# --until defaults to today (UTC): anew (2026-11-28) shows up only once today is that late; aold
+# never does. Every PR the list returns has a fixture, so this holds on any date.
 stub; run --since 2026-11-20
-ok "--until defaults to today: exit 0, aold still out" '[[ $got == 0 ]] && ! grep -q aold <<<"$out" && has "== totals per role =="'
+today="$(date -u +%Y-%m-%d)"
+ok "--until defaults to today: exit 0, aold out, anew in only from 2026-11-28" \
+  '[[ $got == 0 ]] && ! grep -q aold <<<"$out" && has "== totals per role ==" && if [[ "$today" > 2026-11-27 ]]; then grep -q "^agent=anew " <<<"$out"; else ! grep -q anew <<<"$out"; fi'
 
 # ---------------------------------------------------------------- --pr mode
 stub; run --pr 301 --pr 999
@@ -218,6 +236,30 @@ ok "A7: no data prints -, never 0" \
 stub; run --compare 2026-11-20..2026-11-22 2026-11-23..2026-11-27
 ok "A3: compare: exit 0, side by side with difference" \
   '[[ $got == 0 ]] && has "role.implementer.agents a=2 b=0 diff=-2" && has "role.all.peak_max a=51005 b=500 diff=-50505" && has "pr.markers_median a=- b=2 diff=-" && has "role.unknown.agents a=0 b=1 diff=1"'
+
+# ---------------------------------------------------------------- shell text, roles, record order
+cat >"$t/quote.py" <<'PY'
+T("s", "aquote", [
+    user("2026-11-26T00:00:00Z"),
+    asst("2026-11-26T00:01:00Z", "x1", (7, 0, 0), "gh pr view 301 --json body",
+         "echo 'scripts/mark-ready 217 r1' # scripts/mark-ready 219 r1",
+         "cat <<'EOF' >.scratch/b.md\nscripts/mark-ready 218 r1\ngh pr view 218\nEOF\ngh pr view 301",
+         "cd /w && scripts/mark-ready 301 'r1'"),
+], meta="implementer")
+T("s", "akeyrole", [user("2026-11-26T00:00:00Z"), asst("2026-11-26T00:01:00Z", "y1", (1, 0, 0))], meta=K)
+T("s", "aorder", [user("2026-11-23T00:01:00Z"), asst("2026-11-22T23:59:00Z", "z1", (1, 0, 0)),
+                  asst("2026-11-23T00:11:00Z", "z2", (1, 0, 0))], meta="lead")
+PY
+gen "$t/quote" "$t/quote.py"
+stub; ARC_STATS_PROJECTS="$t/quote" run --since 2026-11-20 --until 2026-11-27
+ok "A4: quoted text, comments and heredoc bodies are not calls; a quoted token is" \
+  'has "agent=aquote role=implementer pr=301 peak=7 final=7 turns=1 wall_min=1.0 mark_ready=r1@7"'
+ok "A9: an agent type that is not a known role prints as other" 'grep -q "^agent=akeyrole role=other " <<<"$out" && ! grep -qF "$FAKEKEY" <<<"$out"'
+stub; ARC_STATS_PROJECTS="$t/quote" run --since 2026-11-23 --until 2026-11-23
+ok "dates: an agent belongs to its first record's day; wall time to its last record" \
+  'has "agent=aorder role=lead pr=- peak=1 final=1 turns=2 wall_min=10.0 mark_ready=-"'
+stub; run --pr "$CANARY"
+ok "A9: a bad argument is not echoed" '[[ $got == 64 ]] && ! grep -qF "$CANARY" <<<"$err"'
 
 # ---------------------------------------------------------------- A12
 stub; jq -n '[range(1000) | {number: (.+1), mergedAt: "2026-11-21T00:00:00Z"}]' >"$STUB_DIR/prs.json"
@@ -257,6 +299,19 @@ ok "A8: truncated last line only warns; timestamp-less blob does not fail" \
 bad long 'T("s", "ab6", [user("2026-11-21T00:00:00Z"), {"type": "user", "timestamp": "2026-11-21T00:00:01Z", "pad": "x" * (16 * 1024 * 1024 + 10)}, asst("2026-11-21T00:01:00Z", "x", (1, 2, 3))])'
 run --since 2026-11-20 --until 2026-11-27
 ok "A8: a line over 16 MiB is an error, not read further" '[[ $got != 0 ]] && no_table && grep -q "line 2" <<<"$err" && grep -q "16 MiB" <<<"$err"'
+bad emptyusage 'T("s", "ab7", [user("2026-11-21T00:00:00Z"), {"type": "assistant", "timestamp": "2026-11-21T00:01:00Z", "message": {"id": "x", "usage": []}}])'
+run --since 2026-11-20 --until 2026-11-27
+ok "A8: usage that is not an object fails" '[[ $got != 0 ]] && no_table && grep -q "line 2" <<<"$err" && grep -q usage <<<"$err"'
+bad blank 'T("s", "ab8", [user("2026-11-21T00:00:00Z"), "   ", asst("2026-11-21T00:01:00Z", "x", (1, 2, 3))])'
+run --since 2026-11-20 --until 2026-11-27
+ok "A8: a blank middle line is not JSON" '[[ $got != 0 ]] && no_table && grep -q "line 2" <<<"$err"'
+bad fifo 'T("s", "ab9", [user("2026-11-21T00:00:00Z")])'
+mkfifo "$t/bad/s/subagents/agent-afifo.jsonl" "$t/bad/s/subagents/agent-ab9.meta.json"
+(cd "$t/cwd" && exec "$script" --since 2026-11-20 --until 2026-11-27 >"$t/fifo.out" 2>"$t/fifo.err") & fpid=$!
+for ((i = 0; i < 100; i++)); do kill -0 "$fpid" 2>/dev/null || break; sleep 0.1; done
+if kill -0 "$fpid" 2>/dev/null; then kill -KILL "$fpid" 2>/dev/null; wait "$fpid" 2>/dev/null || true; out=""; err="hung"; got=999
+else set +e; wait "$fpid"; got=$?; set -e; out="$(cat "$t/fifo.out")"; err="$(cat "$t/fifo.err")"; fi
+ok "A8: a FIFO transcript or meta never hangs; the FIFO transcript is named" '[[ $got == 1 ]] && no_table && grep -qF "agent-afifo.jsonl" <<<"$err" && grep -q "regular file" <<<"$err"'
 rm -rf "$t/bad"
 
 # ---------------------------------------------------------------- transcript location by key

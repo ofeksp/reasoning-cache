@@ -118,6 +118,7 @@ ok "no login refused"                  '[[ $got == 1 && $(calls codex-calls) == 
 
 reset; echo "Error: usage limit reached, try later" >"$STUB_DIR/codex-fail-gpt-6.2-astra"; run pr 7
 ok "quota -> exit 75, no fallback"     '[[ $got == 75 && $(calls codex-calls) == 1 ]]'
+ok "C1: a quota failure keeps its private log too, path printed, contents not" 'log="$(ls "$cache"/*.log 2>/dev/null | head -1)"; [[ -n "$log" && "$(ls -l "$log" | cut -c1-10)" == "-rw-------" ]] && grep -qF "$log" "$STUB_DIR/err" && grep -q quota "$STUB_DIR/err" && ! grep -q "usage limit" "$STUB_DIR/err"'
 
 reset; echo "Error: model gpt-6.2-astra not found" >"$STUB_DIR/codex-fail-gpt-6.2-astra"; run pr 7
 ok "model unavailable -> fallback"     '[[ $got == 0 && $(calls codex-calls) == 2 ]] && tail -1 "$STUB_DIR/codex-calls" | grep -qx gpt-6-astra'

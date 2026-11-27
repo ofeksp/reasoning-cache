@@ -361,12 +361,12 @@ failed() { # why [exit code, default 1]: keep the log private, never print it
 }
 echo "codex-review: $label at $sha${focus} with $model (this takes a while; cap ${cap}s)" >&2
 if ! run "$model"; then
-  quota_hit && { echo "codex-review: Codex quota exhausted; not retried" >&2; exit 75; }
+  quota_hit && failed "Codex quota exhausted; not retried" 75
   if [[ -z "${CODEX_REVIEW_MODEL:-}" ]] && model_missing; then
     model=gpt-6-astra
     echo "codex-review: gpt-6.2-astra unavailable, retrying with $model" >&2
     if ! run "$model"; then
-      quota_hit && { echo "codex-review: Codex quota exhausted" >&2; exit 75; }
+      quota_hit && failed "Codex quota exhausted" 75
       failed "Codex FAILED"
     fi
   else

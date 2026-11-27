@@ -297,7 +297,7 @@ out of scope: it compacts, and its ~40% rule (Manager, Checkpoints) stays.
   its leads, and the manager opens a follow-up.
 - **Re-measure.** After two code slices under these rules, the manager re-measures subagent peaks
   from their transcripts with `scripts/agent-stats` (`--pr` for those slices, or `--compare`
-  around the rule's merge date) and notes the result in `docs/orchestration-notes.md`. `[none]`
+  around the rule's merge date, Milestone end step 4) and notes the result in `docs/orchestration-notes.md`. `[none]`
 
 ## Manager
 - **One manager per track; one track today (`main`).** A session becomes the manager with
@@ -389,8 +389,9 @@ After the milestone's last slice merges:
    `scripts/agent-stats --since <the milestone's first day>` and put a short summary (peaks per
    role, `ready` markers per PR, last-marker-to-merge minutes, findings per source) into
    `docs/orchestration-notes.md`. The manager also runs it after an orchestration change lands,
-   as `scripts/agent-stats --compare <before> <after>` with ranges ending and starting at the
-   change's merge date, and notes the comparison there. `[none]`
+   as `scripts/agent-stats --compare <before> <after>` with disjoint ranges (both ends inclusive):
+   `<before>` ends the day before the change's merge date and `<after>` starts on it, and notes
+   the comparison there. `[none]`
 
 ## Reviewers
 Fresh context, spec + diff only (not the implementer's reasoning). How a reviewer works, reports
@@ -419,9 +420,10 @@ agent file, `.claude/agents/reviewer-*.md`.
   records that in `manager.md`. `[none]`
 - **Re-measure Codex before `ready`.** After the next 5 code slices under step 3's pre-`ready`
   run, the manager compares `ready` markers per code PR and round-2 majors with the 2026-11-26
-  baseline (median 3 markers; `docs/proposals/2026-11-26-codex-before-ready.md`), measured with
-  `scripts/agent-stats` (`--pr` for those slices, or `--compare` around the rule's merge date),
-  and notes the result in `docs/orchestration-notes.md`. `[none]`
+  baseline (median 3 markers; `docs/proposals/2026-11-26-codex-before-ready.md`), the markers
+  measured with `scripts/agent-stats` (`--pr` for those slices; it does not see severities or
+  rounds, so round-2 majors are counted from the review comments), and notes the result in
+  `docs/orchestration-notes.md`. `[none]`
 - **Round 2** runs only the types that raised a blocker or major, plus `reviewer-tests` when tests
   changed (`MUTANTS_ONLY` = the files changed since round 1). Money and security slices keep the
   full round 2 of the types they ran. Resume round-1 reviewers with `SendMessage`, unless one is
