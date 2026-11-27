@@ -84,7 +84,8 @@ pub struct RoleConfig {
     /// Whether thinking text is returned summarized or omitted (§3.4, D9).
     pub thinking_display: ThinkingDisplay,
     /// Top-level automatic caching TTL; `None` sends no top-level `cache_control`.
-    /// Default: 5 minutes for B, `None` for the rest.
+    /// Default: 5 minutes for B, `None` for the rest. `arc-build` drops B's top-level setting
+    /// and uses this TTL for the one breakpoint on B's Phase 5 system prompt (D70 c).
     pub cache_ttl: Option<CacheTtl>,
     /// Server-side refusal fallback models, empty by default (D17).
     pub fallbacks: Vec<String>,
@@ -104,7 +105,7 @@ impl RoleConfig {
             // Panic-free const construction: MIN (1) + (n - 1).
             max_tokens: NonZeroU32::MIN.saturating_add(max_tokens - 1),
             thinking_display: ThinkingDisplay::Omitted,
-            // B re-reads S's long transcript across calls, so it caches (spec 04).
+            // B caches (spec 04); `arc-build` places B's breakpoint itself (D70 c).
             cache_ttl: (role == Role::Builder).then_some(CacheTtl::FiveMinutes),
             fallbacks: Vec::new(),
         }

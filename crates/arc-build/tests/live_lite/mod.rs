@@ -86,8 +86,9 @@ pub(crate) const EFFORT: &str = "low";
 pub(crate) const CALIBRATION_MAX_TOKENS: u32 = 256;
 /// `max_reply_bytes` of the run's builder config (A6, D62 b): a structured reply, and so each
 /// artifact a later phase carries, is at most this long, which bounds A5 (b)'s worst case. 4 KiB:
-/// with a carried artifact at its largest as sent (six bytes per byte), 6 KiB and 8 KiB break
-/// A5 (b), and 5 KiB leaves B Phase 4 just under Haiku's 100k-token tier.
+/// with a carried artifact at its largest as sent (six bytes per byte), 8 KiB breaks A5 (b) (6 KiB
+/// did too before D70 c stopped caching B's Phases 1-4), and 5 KiB leaves B Phase 4 just under
+/// Haiku's 100k-token tier.
 pub(crate) const REPLY_BYTES: usize = 4 * 1024;
 /// `max_format_retries` of the run (A7 as amended, D62): no re-asks.
 pub(crate) const FORMAT_RETRIES: u32 = 0;

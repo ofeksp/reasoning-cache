@@ -6,7 +6,7 @@
       {
         "content": [
           {
-            "text": "Analyse the data below as your instructions describe.\n<untrusted-data>\n{\"parameters\":[{\"description\":\"name of the person picking apples\",\"format_example\":\"Maya\",\"valid_range\":\"any first name\"},{\"description\":\"apples picked in the morning\",\"format_example\":\"24\",\"valid_range\":\"a non-negative whole number of apples\"},{\"description\":\"multiplier giving afternoon apples relative to morning apples\",\"format_example\":\"0.5\",\"valid_range\":\"a non-negative number such that the morning count times it is a whole number\"}],\"query\":\"Maya picks 24 apples in the morning and 0.5 times as many in the afternoon. How many apples does she pick in total?\",\"round\":0}\n</untrusted-data>",
+            "text": "Analyse the data below as your instructions describe.\n<untrusted-data>\n{\"parameters\":[{\"description\":\"name of the person picking apples\",\"format_example\":\"Maya\",\"valid_range\":\"any person's name\"},{\"description\":\"apples picked in the morning\",\"format_example\":\"24\",\"valid_range\":\"a non-negative whole number of apples\"},{\"description\":\"multiplier for afternoon apples relative to morning apples\",\"format_example\":\"0.5\",\"valid_range\":\"a non-negative number such that the morning count times it is a whole number\"}],\"query\":\"Maya picks 24 apples in the morning and 0.5 times as many in the afternoon. How many apples does she pick in total?\",\"round\":0}\n</untrusted-data>",
             "type": "text"
           }
         ],
@@ -103,7 +103,7 @@
   "responses": [
     {
       "status": 200,
-      "body": "{\"model\":\"claude-haiku-5-5\",\"id\":\"msg_011ChQQHMqA89ijynfLY7ftQ\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"{\\\"values\\\":[\\\"Maya\\\",24,0.5]}\"}],\"container\":null,\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"stop_details\":null,\"usage\":{\"input_tokens\":1214,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"cache_creation\":{\"ephemeral_5m_input_tokens\":0,\"ephemeral_1h_input_tokens\":0},\"output_tokens\":18,\"output_tokens_details\":{\"thinking_tokens\":0},\"service_tier\":\"standard\",\"inference_geo\":\"global\",\"speed\":\"standard\"},\"diagnostics\":null}"
+      "body": "{\"model\":\"claude-haiku-5-5\",\"id\":\"msg_011ChTWd7k74TGJkZXdXAGBh\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"{\\\"values\\\":[\\\"Maya\\\",24,0.5]}\"}],\"container\":null,\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"stop_details\":null,\"usage\":{\"input_tokens\":1214,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"cache_creation\":{\"ephemeral_5m_input_tokens\":0,\"ephemeral_1h_input_tokens\":0},\"output_tokens\":18,\"output_tokens_details\":{\"thinking_tokens\":0},\"service_tier\":\"standard\",\"inference_geo\":\"global\",\"speed\":\"standard\"},\"diagnostics\":null}"
     }
   ]
 }

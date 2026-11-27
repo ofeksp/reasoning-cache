@@ -11,8 +11,8 @@ use serde_json::json;
 use super::*;
 use crate::config::Granularity;
 use crate::test_support::{
-    MIXED, body, budget, builder_with, data_section, fenced, paid_client, private_tempdir,
-    reask_problems, script, system_text, texts, typed_reply,
+    MIXED, body, budget, builder_with, cache_breakpoints, data_section, fenced, paid_client,
+    private_tempdir, reask_problems, script, system_text, texts, typed_reply,
 };
 
 const QUERY: &str = "QUERY-SENTINEL: Ann picks 3 apples, then 4 apples. How many in all?";
@@ -2272,4 +2272,31 @@ async fn phase3_reask_quotes_a_template_with_an_innocent_backslash() {
             && !problems[0].contains("not quoted"),
         "{problems:?}"
     );
+}
+
+/// M5/11 A5 (D70 c): B's Phase 1-4 requests, re-asks included, ask for no caching at all
+/// (no top-level `cache_control`, no breakpoint on any block), whatever B's `cache_ttl`.
+#[tokio::test]
+async fn analysis_requests_ask_for_no_cache() {
+    let bad = r#"{"input": "Ann picks apples", "expected_output": " "}"#;
+    for ttl in [
+        Some(arc_llm::wire::CacheTtl::FiveMinutes),
+        Some(arc_llm::wire::CacheTtl::OneHour),
+        None,
+    ] {
+        let mut roles = RoleConfigs::defaults();
+        roles.get_mut(Role::Builder).cache_ttl = ttl;
+        let fake = Arc::new(FakeTransport::new());
+        script(&fake, &[bad, ISO, DECOMP, PARAMS, PLAN]);
+        builder_with(&fake, roles, retries(1))
+            .analyze(QUERY, TRANSCRIPT, &[])
+            .await
+            .unwrap();
+        let reqs = fake.requests();
+        assert_eq!(reqs.len(), 5);
+        assert_eq!(texts(&reqs[1]).len(), 3, "the second request is a re-ask");
+        for req in &reqs {
+            assert_eq!(cache_breakpoints(req), vec![], "{ttl:?}");
+        }
+    }
 }

@@ -844,3 +844,127 @@ async fn host_fault_stops_without_feedback() {
         "{r:?}"
     );
 }
+
+// ---- M5/11 A7: build feedback without cargo's status lines ----
+
+/// The head of a failed guest build's log in the live runs' shape (2026-11-27): the guest
+/// build's `…` mark glued to the first status line, other status lines, a dependency warning
+/// between them, a lock wait, then the diagnostics (the E0277 block as captured).
+const STATUS_HEAD: &str = "\
+…   Compiling serde_core v1.0.229
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+    Updating crates.io index
+  Downloaded itoa v1.0.19
+ Downloading crates ...
+     Locking 3 packages to latest compatible versions
+      Adding zmij v1.0.23
+   Compiling wit-bindgen v0.63.0
+    Checking memchr v2.8.3
+       Fresh unicode-ident v1.0.27
+";
+
+const DEP_WARNING: &str = "\
+warning: unused variable: `x`
+  --> src/lib.rs:3:9
+   |
+ 3 |     let x = 1;
+   |         ^ help: if this is intentional, prefix it with an underscore: `_x`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+";
+
+const STATUS_MIDDLE: &str = "\
+    Blocking waiting for file lock on build directory
+   Compiling arc-guest v0.1.0 (/scratch/work/guests/arc-guest)
+   Compiling cache-fn v0.1.0 (/scratch/work/guests/template)
+";
+
+const DIAGNOSTICS: &str = "\
+error[E0277]: `?` couldn't convert the error to `std::string::String`
+  --> src/generated.rs:46:40
+   |
+30 | pub fn run() -> Result<(), String> {
+   |                 ------------------ expected `std::string::String` because of this
+...
+46 |     let raw1 = out1.get(afternoon_desc)?.ok_or_else(|| format!(\"Compiling {}\", afternoon_desc))?;
+   |                     -------------------^ the trait `From<HostError>` is not implemented for `std::string::String`
+   |                     |
+   |                     this can't be annotated with `?` because it has type `Result<_, HostError>`
+   |
+   = note: the question mark operation (`?`) implicitly performs a conversion on the error value using the `From` trait
+   = help: `std::string::String` implements trait `From<T>`:
+             From<&str>
+             From<arc_guest::Error>
+Compiling: a line that only starts with a status word, no space after it, is kept
+error: could not compile `cache-fn` (lib) due to 1 previous error
+";
+
+/// A7 (D70 d): a `{stage: "build"}` message drops every cargo status line (the `…`-prefixed
+/// first one too) and keeps every other line, in order; the feedback cap applies afterwards.
+#[test]
+fn build_feedback_drops_progress_lines() {
+    let head = "cargo build -p cache-fn (container): exit status: 101";
+    let log = format!("{head}\n{STATUS_HEAD}{DEP_WARNING}{STATUS_MIDDLE}{DIAGNOSTICS}");
+    let found = host_feedback(HostError::GuestBuild(log)).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].stage, Stage::Build);
+    let want = format!("guest build failed: {head}\n{DEP_WARNING}{DIAGNOSTICS}");
+    assert_eq!(found[0].message, want);
+    // The cap (D39 f) applies to this message afterwards as to any other; its own tests above
+    // cover it (tests review nit 2: a cap check here could not fail).
+    // The timeout build error goes through the same filter (no status line in its text).
+    let timeout = HostError::BuildTimeout {
+        after: Duration::from_secs(1),
+        group_killed: true,
+    };
+    let text = timeout.to_string();
+    assert_eq!(host_feedback(timeout).unwrap()[0].message, text);
+}
+
+/// A7: the closed list of status words, each only as a line's first word followed by a space,
+/// after leading whitespace and an optional `…`.
+#[test]
+fn cargo_status_lines_are_a_closed_list() {
+    for word in [
+        "Compiling",
+        "Checking",
+        "Downloading",
+        "Downloaded",
+        "Updating",
+        "Locking",
+        "Adding",
+        "Blocking",
+        "Fresh",
+        "Finished",
+    ] {
+        for line in [
+            format!("{word} x"),
+            format!("  {word} x"),
+            format!("…{word} x"),
+            format!(" … {word} x"),
+        ] {
+            let text = format!("a\n{line}\nb");
+            assert_eq!(without_cargo_status(&text), "a\nb", "{line:?}");
+        }
+        for kept in [
+            word.to_owned(),
+            format!("{word}: x"),
+            format!("x {word} y"),
+            format!("…x{word} y"),
+            format!("……{word} y"),
+        ] {
+            let text = format!("a\n{kept}\nb");
+            assert_eq!(without_cargo_status(&text), text, "{kept:?}");
+        }
+    }
+    for kept in [
+        "Running x",
+        "Compiled x",
+        "Built x",
+        "Packaging x",
+        "Removed x",
+    ] {
+        assert_eq!(without_cargo_status(kept), kept);
+    }
+}
