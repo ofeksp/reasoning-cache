@@ -660,7 +660,8 @@ here within the lead's authority; the criteria below stay binding.
   prose that holds a backslash. The one exception (08g Codex r1a 3, r5): a text that starts
   like a cut-off JSON object (`{` then `"` after whitespace, raw or once decoded) and does not
   parse keeps the backslash verdict, since the scan cannot rebuild a cut-off member across an
-  escaped quote; a text that parses as JSON is never refused for a backslash. A text already over its size cap is refused for its size and
+  escaped quote; a text that parses as JSON is not refused for a backslash unless one of its
+  decoded strings is itself such a cut-off object (08g r6 Codex 1). A text already over its size cap is refused for its size and
   not encoded or scanned (Codex spec M3). So a LaTeX query,
   transcript and golden label pass a live-scanned client (`fake_with_test_key`), while the test
   key in plain prose, escaped in prose, or inside a JSON-shaped transcript is still refused in

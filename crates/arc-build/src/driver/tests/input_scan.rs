@@ -193,6 +193,11 @@ async fn test_key_in_prose_input_still_refused() {
                 "split, cut off after an escaped quote",
                 cut_split_body(secret),
             ),
+            // r6 Codex 1: the cut split body as a string inside a valid JSON transcript.
+            (
+                "split, cut off, inside a JSON string",
+                serde_json::json!({"diagnostic": cut_split_body(secret)}).to_string(),
+            ),
         ]
     };
     // The key through each keyed client, and the marker through a build with no key at all.

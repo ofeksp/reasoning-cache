@@ -78,19 +78,32 @@ pub(crate) fn prose_may_contain(text: &str, found: &dyn Fn(&str) -> bool) -> boo
 
 /// [`prose_may_contain`] on `text` as it stands: `found` on it and on every string the
 /// bounded response-body scan finds, or the scan stopped at its bound, or (when `cut_check`)
-/// a cut-off body. Also returns whether `text` parsed (the scan did not fail).
+/// a cut-off body: `text` itself, or any string the scan decodes from it (a cut-off body held
+/// in a string of a valid JSON text, 08g r6 Codex 1). Also returns whether `text` parsed (the
+/// scan did not fail).
 fn prose_verdict(text: &str, found: &dyn Fn(&str) -> bool, cut_check: bool) -> (bool, bool) {
     let mut scan = Scan::new(scan_limit(text.len()));
     let failed = scan.body(text).is_err();
-    let cut_body = cut_check
-        && text
-            .trim_start()
-            .strip_prefix('{')
-            .is_some_and(|rest| rest.trim_start().starts_with('"'))
-        && text.contains('\\');
-    let verdict =
-        (failed && (scan.incomplete || cut_body)) || found(text) || scan.texts().any(found);
+    let cut_body = cut_check && cut_shaped(text);
+    let cut_view = cut_check
+        && scan
+            .texts()
+            .any(|s| cut_shaped(s) && serde_json::from_str::<de::IgnoredAny>(s).is_err());
+    let verdict = (failed && (scan.incomplete || cut_body))
+        || cut_view
+        || found(text)
+        || scan.texts().any(found);
     (verdict, !failed)
+}
+
+/// Whether `s` starts like a response body with a member (`{` then `"`, whitespace allowed
+/// around the `{`) and holds a backslash: if it does not parse, the scan's reconstruction of
+/// a cut-off member may have stopped at an escaped quote (08g Codex r1a 3).
+fn cut_shaped(s: &str) -> bool {
+    s.trim_start()
+        .strip_prefix('{')
+        .is_some_and(|rest| rest.trim_start().starts_with('"'))
+        && s.contains('\\')
 }
 
 /// The scan work bound for a fixture of `len` bytes (D50 b).
