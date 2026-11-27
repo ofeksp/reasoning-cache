@@ -551,3 +551,66 @@ fn solve_replayed_through_the_binary() {
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
     assert!(!transcript.exists());
 }
+
+/// The committed showcase variant `01-same.txt` (B7's set holds every `variants/*.txt`).
+const DEMO_VARIANT: &[u8] = include_bytes!("../../../demo/showcase/variants/01-same.txt");
+
+/// B7's warning line (printed once when `--record-fixtures` is accepted).
+const RECORD_WARNING: &str = "arc serve: warning: --record-fixtures:";
+
+/// `arc serve --record-fixtures` with a paid, recording environment (a test key that is never
+/// used: every run here stops before the client), `extra` appended.
+fn serve_recording(s: &Sandbox, extra: &[&str]) -> Output {
+    let mut cmd = s.arc();
+    cmd.env("ARC_LIVE", "1")
+        .env("ANTHROPIC_API_KEY", "sk-ant-test-not-a-real-key")
+        .env("ARC_BUDGET_USD", "1")
+        .env("ARC_RECORD", "1")
+        .env("ARC_FIXTURES_DIR", s.file("fixtures"))
+        .arg("serve")
+        .arg("--question")
+        .arg(s.file("question"))
+        .arg("--calibration")
+        .arg(s.file("calibration"))
+        .arg("--store")
+        .arg(s.file("store"))
+        .arg("--record-fixtures")
+        .args(extra);
+    run(&mut cmd)
+}
+
+/// M5/10b2 B7 (`serve_record_fixtures_*`): refused with `--replay` (usage, exit 2); a question
+/// that is not a committed variant is refused (exit 1, nothing created, the question never
+/// echoed, no warning); a committed variant gets the warning once and goes on (here to the
+/// embedder, which has no weights: nothing is sent).
+#[test]
+fn serve_record_fixtures_through_the_binary() {
+    let s = Sandbox::new();
+    let replay = path_str(&s.file("replay")).to_owned();
+    let out = serve_recording(&s, &["--replay", &replay]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("--replay"), "{}", stderr(&out));
+    assert!(s.snapshot().is_empty());
+
+    let out = serve_recording(&s, &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("--record-fixtures records only the committed showcase questions"),
+        "{err}"
+    );
+    assert!(!err.contains("1/4 + 1/3"), "{err}");
+    assert!(!err.contains(RECORD_WARNING), "{err}");
+    assert_eq!(out.stdout, b"");
+    assert!(s.snapshot().is_empty());
+    assert!(!s.file("fixtures").exists() && !s.file("store").exists());
+
+    std::fs::write(s.file("question"), DEMO_VARIANT).unwrap();
+    let out = serve_recording(&s, &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert_eq!(err.matches(RECORD_WARNING).count(), 1, "{err}");
+    assert!(err.contains("raw question included"), "{err}");
+    assert!(err.contains("nothing was sent"), "{err}");
+    assert!(!s.file("fixtures").exists(), "{err}");
+}

@@ -22,7 +22,7 @@ usage:
   arc build --help    explain the build options
   arc serve --question FILE --store DIR --calibration FILE [--replay DIR]
             [--embedder gemma|recorded] [--embedding-dim 768|512|256|128] [--max-serve-cost USD]
-            [--log-raw-question] [--trace LEVEL]
+            [--log-raw-question] [--trace LEVEL] [--record-fixtures [--record-embeddings DIR]]
                       answer a question from a built cache, or from the source model
   arc serve --help    explain the serve options
   arc calibrate --store DIR --dev FILE --out FILE [--replay DIR] [--embedder gemma|recorded]
@@ -142,6 +142,7 @@ arc serve: answer a question from a built cache, or from the source model (paper
 usage: arc serve --question FILE --store DIR --calibration FILE [--replay DIR]
                  [--embedder gemma|recorded] [--embedding-dim 768|512|256|128]
                  [--max-serve-cost USD] [--log-raw-question] [--trace LEVEL]
+                 [--record-fixtures [--record-embeddings DIR]]
 
   --question FILE     the question (UTF-8, at most the builder's max_query_bytes)
   --store DIR         the cache `arc build` saved (signed with this user's store key)
@@ -168,6 +169,14 @@ usage: arc serve --question FILE --store DIR --calibration FILE [--replay DIR]
                       calls with tokens and cost. ARC_TRACE=LEVEL does the same; the flag wins.
                       Off by default. Only ids, counts, durations and fixed names: never the
                       question, values, answer or replies (those are on stdout)
+  --record-fixtures   live only (not with --replay): record this serve's model calls into
+                      ARC_FIXTURES_DIR (with ARC_RECORD=1), raw question included, for the
+                      showcase's replay. Only for a question that is byte for byte one of the
+                      committed showcase variants (demo/showcase/variants/*.txt, built into
+                      arc); any other question is refused with nothing sent
+  --record-embeddings DIR
+                      with --record-fixtures and --embedder gemma only: also record every
+                      vector the serve embeds into DIR (as arc build's)
 
 Without --replay the serve is paid: it needs ARC_LIVE=1, ANTHROPIC_API_KEY and ARC_BUDGET_USD
 (the budget guard), and --max-serve-cost applies on top. Every check runs before anything is
@@ -327,6 +336,11 @@ pub(crate) struct ServeArgs {
     pub(crate) log_raw_question: bool,
     /// `--trace LEVEL` (M5/10b2 B1, D66); `ARC_TRACE` is read only when it is absent.
     pub(crate) trace: Option<tracing::Level>,
+    /// `--record-fixtures` (M5/10b2 B7): lifts D67 d E1's `ARC_RECORD` refusal for this serve,
+    /// for a committed showcase question only; never with `--replay`.
+    pub(crate) record_fixtures: bool,
+    /// `--record-embeddings DIR` (M5/10b2 B7; only with `--record-fixtures` and `gemma`).
+    pub(crate) record_embeddings: Option<PathBuf>,
 }
 
 /// The default per-serve cap in dollars (E6; the manager, 2026-11-25).
@@ -404,7 +418,7 @@ const BUILD_VALUE_FLAGS: [&str; 11] = [
 ];
 
 /// The value flags of `arc serve` (M5/08g G1), registered like [`BUILD_VALUE_FLAGS`].
-const SERVE_VALUE_FLAGS: [&str; 8] = [
+const SERVE_VALUE_FLAGS: [&str; 9] = [
     "question",
     "store",
     "calibration",
@@ -413,6 +427,7 @@ const SERVE_VALUE_FLAGS: [&str; 8] = [
     "embedding-dim",
     "max-serve-cost",
     "trace",
+    "record-embeddings",
 ];
 
 /// The value flags of `arc calibrate` (M5/10b2 B6), registered like [`BUILD_VALUE_FLAGS`].
@@ -503,11 +518,17 @@ fn command() -> ClapCommand {
     let container_context =
         base("container-context").arg(Arg::new("dir").value_parser(value_parser!(OsString)));
     let serve = SERVE_VALUE_FLAGS.into_iter().fold(
-        base("serve").arg(
-            Arg::new("log-raw-question")
-                .long("log-raw-question")
-                .action(ArgAction::Count),
-        ),
+        base("serve")
+            .arg(
+                Arg::new("log-raw-question")
+                    .long("log-raw-question")
+                    .action(ArgAction::Count),
+            )
+            .arg(
+                Arg::new("record-fixtures")
+                    .long("record-fixtures")
+                    .action(ArgAction::Count),
+            ),
         |cmd, name| cmd.arg(value_flag(name)),
     );
     let calibrate = CALIBRATE_VALUE_FLAGS
@@ -826,10 +847,17 @@ fn parse_serve(m: &ArgMatches, top_help: bool) -> Result<Command, UsageError> {
         1 => true,
         _ => return Err(usage("--log-raw-question given more than once".to_owned())),
     };
+    let record_fixtures = match count(m, "record-fixtures")? {
+        0 => false,
+        1 => true,
+        _ => return Err(usage("--record-fixtures given more than once".to_owned())),
+    };
+    let record = single_value(m, "record-embeddings")?;
     let embedder = embedder_source(embedder.as_deref(), replay.is_some())?;
     let embedding_dim = embedding_dim(dim.as_deref())?;
     let max_serve_cost = max_serve_cost(cost.as_deref())?;
     let trace = trace_level(trace.as_deref())?;
+    check_serve_recording(record_fixtures, record.is_some(), replay.is_some())?;
     if top_help {
         return Ok(Command::Help);
     }
@@ -851,7 +879,32 @@ fn parse_serve(m: &ArgMatches, top_help: bool) -> Result<Command, UsageError> {
         max_serve_cost,
         log_raw_question,
         trace,
+        record_fixtures,
+        record_embeddings: record.map(PathBuf::from),
     }))
+}
+
+/// M5/10b2 B7's flag rules: `--record-fixtures` records a live serve, so not with `--replay`;
+/// `--record-embeddings` only with it. That leaves gemma (D63 f): `--embedder recorded` needs
+/// `--replay`.
+fn check_serve_recording(
+    record_fixtures: bool,
+    record_embeddings: bool,
+    replay: bool,
+) -> Result<(), UsageError> {
+    if record_fixtures && replay {
+        return Err(usage(
+            "--record-fixtures records a live serve's model calls, so it cannot be used with \
+             --replay"
+                .to_owned(),
+        ));
+    }
+    if record_embeddings && !record_fixtures {
+        return Err(usage(
+            "--record-embeddings on arc serve is accepted only with --record-fixtures".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// `arc calibrate …` (M5/10b2 B6); `top_help`: `arc -h calibrate …`. As for `build`, every
@@ -1978,6 +2031,62 @@ mod tests {
         let mut list = SERVE.to_vec();
         list.extend(["--embedding-dim", "7", "--help"]);
         assert!(parse(args(&list)).is_err());
+    }
+
+    /// M5/10b2 B7: `--record-fixtures` (at most once, no value) is refused with `--replay`.
+    #[test]
+    fn serve_record_fixtures_flag_rules() {
+        let s = serve(&SERVE);
+        assert!(!s.record_fixtures);
+        assert_eq!(s.record_embeddings, None);
+        let mut list = SERVE.to_vec();
+        list.push("--record-fixtures");
+        assert!(serve(&list).record_fixtures);
+        let mut twice = list.clone();
+        twice.push("--record-fixtures");
+        assert_eq!(err(args(&twice)), "--record-fixtures given more than once");
+        let mut valued = SERVE.to_vec();
+        valued.push("--record-fixtures=yes");
+        assert_eq!(err(args(&valued)), "--record-fixtures takes no value");
+        let mut replay = list.clone();
+        replay.extend(["--replay", "r"]);
+        let e = err(args(&replay));
+        assert!(
+            e.contains("--record-fixtures") && e.contains("--replay"),
+            "{e}"
+        );
+        // Also when only help was asked for: the values are checked first.
+        replay.push("--help");
+        assert!(parse(args(&replay)).is_err());
+    }
+
+    /// M5/10b2 B7: `--record-embeddings DIR` (gemma only) is accepted only with
+    /// `--record-fixtures`.
+    #[test]
+    fn serve_record_embeddings_needs_flag() {
+        let mut list = SERVE.to_vec();
+        list.extend(["--record-embeddings", "e"]);
+        let e = err(args(&list));
+        assert!(e.contains("--record-fixtures"), "{e}");
+        list.push("--record-fixtures");
+        let s = serve(&list);
+        assert!(s.record_fixtures);
+        assert_eq!(s.record_embeddings, Some(PathBuf::from("e")));
+        // `recorded` needs `--replay`, which `--record-fixtures` refuses: gemma only.
+        let mut recorded = list.clone();
+        recorded.extend(["--embedder", "recorded"]);
+        assert!(parse(args(&recorded)).is_err());
+        recorded.extend(["--replay", "r"]);
+        assert!(parse(args(&recorded)).is_err());
+        let mut twice = list.clone();
+        twice.extend(["--record-embeddings", "f"]);
+        assert_eq!(
+            err(args(&twice)),
+            "--record-embeddings given more than once"
+        );
+        assert!(SERVE_HELP.contains("--record-fixtures"));
+        assert!(SERVE_HELP.contains("--record-embeddings DIR"));
+        assert!(USAGE.contains("[--record-fixtures [--record-embeddings DIR]]"));
     }
 
     /// M5/10b2 B1: serve's `--trace` is parsed as build's (same messages, checked before help).

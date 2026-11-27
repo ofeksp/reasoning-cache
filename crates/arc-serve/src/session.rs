@@ -47,6 +47,10 @@ pub struct ServeEnv {
     pub max_serve_cost: MaxServeCost,
     /// The serve log, when the session logs (D67 e): every serve appends one record.
     pub log: Option<LogSetting>,
+    /// Whether a paid session may run with `ARC_RECORD` set (M5/10b2 B7, D67 d's E1
+    /// amendment): `arc serve --record-fixtures` sets it, only for a question that is one of the
+    /// committed showcase variants. `false` keeps E1's refusal.
+    pub record_fixtures: bool,
 }
 
 /// How a session logs (D67 e, F1 and F2): where, and whether raw text (the question, the
@@ -144,8 +148,9 @@ impl ServeSession {
     /// reading `ARC_RECORD` and `ARC_BUDGET_USD` through `lookup` (pass
     /// `|k| std::env::var(k).ok()`). Refused, before any call: a calibration of another
     /// profile; invalid `Context` limits; on a paid client `ARC_RECORD` set (other than `0`)
-    /// or a guard run cap below the per-serve cap; any load refusal (C2); a T model or fallback chain other than the
-    /// manifest's `target`. A different S is allowed ([`Self::source_differs`]). Model
+    /// unless [`ServeEnv::record_fixtures`] allows it, or a guard run cap below the per-serve
+    /// cap; any load refusal (C2); a T model or fallback chain other than the manifest's
+    /// `target`. A different S is allowed ([`Self::source_differs`]). Model
     /// primitives are on only when the manifest says the cache was built with them, on the
     /// session's client with [`LlmPrimitivesConfig::default`] (T's role, as at build); such a
     /// cache is loaded twice (its executor needs the manifest first); the first load's
@@ -320,7 +325,7 @@ fn preflight(env: &ServeEnv, lookup: &impl Fn(&str) -> Option<String>) -> Result
         return Ok(());
     }
     let recording = lookup(RECORD_ENV).is_some_and(|v| !matches!(v.trim(), "" | "0"));
-    if recording {
+    if recording && !env.record_fixtures {
         return Err(OpenError::Recording);
     }
     let run_cap = BudgetConfig::from_env(lookup)

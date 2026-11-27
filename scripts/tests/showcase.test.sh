@@ -140,7 +140,17 @@ serve_outs() { # canned serve outputs that match variants.tsv (02 as 680.0: a de
   printf 'outcome fallback reason=unexplained-number\nanswer 387.5\n' >"$t/ctl/serve-05.out"
   printf 'outcome fallback reason=not-equivalent\nanswer 587.5\n' >"$t/ctl/serve-06.out"
   printf 'outcome fallback reason=below-threshold\nanswer 90\n' >"$t/ctl/serve-07.out"
+  # stub `--trace info` stderr (10b2 B3'): the path column of variants.tsv
+  local id
+  for id in 01 02 05 07; do printf '%s\n' "$fast_trace" >"$t/ctl/serve-$id.err"; done
+  for id in 03 04 06; do printf '%s\n' "$eq_trace" >"$t/ctl/serve-$id.err"; done
 }
+# Stub traces in D66's fmt form (the real token is pinned by arc-cli's e2e_serve_cli): a serve
+# without and with an `equivalence` span close line.
+fast_trace='2026-11-27T00:00:00.000001Z  INFO serve:check{outcome=ok fast_accept=true ms=0}: arc_serve::flow: close time.busy=10.0µs time.idle=1.00µs
+2026-11-27T00:00:00.000002Z  INFO serve{outcome=hit ms=3}: arc_serve::flow: close time.busy=3.00ms time.idle=1.00µs'
+eq_trace='2026-11-27T00:00:00.000001Z  INFO serve:equivalence{verdict=same ms=1}: arc_serve::flow: close time.busy=1.00ms time.idle=1.00µs
+2026-11-27T00:00:00.000002Z  INFO serve{outcome=hit ms=3}: arc_serve::flow: close time.busy=3.00ms time.idle=1.00µs'
 reset() { rm -rf "$t/log" "$t/ctl"; mkdir -p "$t/ctl" "$t/runs"; serve_outs; } # run dirs stay: each test names its own
 live_env=(ARC_SHOWCASE_LIVE=1 ARC_LIVE=1 "ANTHROPIC_API_KEY=$keysent" "ARC_GEMMA_DIR=$t/gemma"
   "ARC_CONTAINER_RUNTIME=$t/bin/runtime")
@@ -256,6 +266,31 @@ check "summary flags the outcome and the answer mismatches" bash -c '
   [[ $(grep -c "^variant .* mismatch" "$1") == 2 ]]' _ "$t/out"
 check "replay: a failed serve does not stop the run, exit 1 at the end" test "$rc" = 1 -a "$(calls | grep -c serve)" = 7
 check "the report shows a mismatch banner" grep -q 'class="banner">variant 05' "$t/runs/r3/report.html"
+
+# --- 10b2 B3': the path column from each serve's --trace info stderr ---------------------------
+reset
+printf '%s\n' "$eq_trace" >"$t/ctl/serve-01.err"   # expected fast, an equivalence span closed
+printf '%s\n' "$fast_trace" >"$t/ctl/serve-03.err" # expected equivalence, none closed
+printf '%s\n' "$eq_trace" >"$t/ctl/serve-07.err"   # expected -, a fallback after an equivalence span
+# expected fast: "equivalence" only outside a span name in a close line (an event line, a field
+# value, a longer name) is not the span
+printf '%s\n' "$fast_trace" \
+  '2026-11-27T00:00:00.000003Z  INFO serve:equivalence{verdict=same}: arc_serve::flow: equivalence called' \
+  '2026-11-27T00:00:00.000004Z  INFO serve{outcome=equivalence}: arc_serve::flow: close time.busy=1.00ms' \
+  '2026-11-27T00:00:00.000005Z  INFO serve:no_equivalence{ms=1}: arc_serve::flow: close time.busy=1.00ms' \
+  >"$t/ctl/serve-02.err"
+sc -- --replay "$t/fx" --out "$t/runs/rpath"
+check "B3' summary compares the path: fast, equivalence and - from stub traces" bash -c '
+  grep -qx "variant 01 same: expected hit, got hit, answer 437.5 mismatch (expected path fast, got path equivalence)" "$1" &&
+  grep -qx "variant 03 reworded: expected hit, got hit, answer 437.5 mismatch (expected path equivalence, got path fast)" "$1" &&
+  grep -qx "variant 07 unrelated: expected fallback reason=below-threshold, got fallback reason=below-threshold, answer 90 mismatch (expected path -, got path equivalence)" "$1" &&
+  grep -qx "variant 02 new numbers: expected hit, got hit, answer 680.0" "$1" &&
+  grep -qx "variant 06 near miss, changed unknown: expected fallback reason=not-equivalent, got fallback reason=not-equivalent, answer 587.5" "$1" &&
+  [[ $(grep -c "^variant .* mismatch" "$1") == 3 ]]' _ "$t/out"
+printf 'outcome hit\nanswer profit = 437\n' >"$t/ctl/serve-03.out"
+sc -- --replay "$t/fx" --out "$t/runs/rpath2"
+check "B3' an answer and a path mismatch on one line" grep -qx \
+  "variant 03 reworded: expected hit, got hit, answer 437 mismatch (expected answer 437.5; expected path equivalence, got path fast)" "$t/out"
 
 # --- --transcript and the switches -------------------------------------------------------------
 reset

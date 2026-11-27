@@ -277,6 +277,51 @@ fn source_differs_note_only_when_the_manifest_does_not_declare_s() {
 
 /// G5 (F2): the record's raw part (here the question) is written only with
 /// `--log-raw-question`; without it the question's text is nowhere in the log.
+/// Whether an `equivalence` span closed in a `--trace info` stderr, matched as
+/// `scripts/lib/showcase_report.py`'s `path_of` matches it (M5/10b2 B3'): a close line
+/// (` close time.busy=`) whose text holds the span name `equivalence` after the start, a space
+/// or `:`, followed by `{` (its fields) or `:`.
+fn equivalence_span_closed(stderr: &str) -> bool {
+    stderr
+        .lines()
+        .filter(|l| l.contains(" close time.busy="))
+        .any(|l| {
+            l.match_indices("equivalence").any(|(i, _)| {
+                let before = l[..i].chars().next_back();
+                let after = l[i + "equivalence".len()..].chars().next();
+                matches!(before, None | Some(' ' | '\t' | ':')) && matches!(after, Some('{' | ':'))
+            })
+        })
+}
+
+/// M5/10b2 B3': the token the showcase's path comparison reads, in a real
+/// `arc serve --replay --trace info` stderr: no `equivalence` span on a fast accept (the new
+/// numbers), one on an equivalence hit (the reworded question). Both close a `serve` span.
+#[test]
+fn trace_equivalence_token_for_the_showcase_path() {
+    let sandbox = Sandbox::new();
+    let store = sandbox.build_store();
+    for (case, equivalence) in [(NEW_NUMBERS, false), (REWORDED, true)] {
+        let out = sandbox.serve(&store, case.name, &["--trace", "info"]);
+        let stdout = assert_served(&out, case.name);
+        assert_eq!(stdout.lines().next(), Some("outcome hit"), "{stdout}");
+        let stderr = text(&out.stderr);
+        assert!(
+            stderr
+                .lines()
+                .any(|l| l.contains(" serve{") && l.contains(" close time.busy=")),
+            "{}: {stderr}",
+            case.name
+        );
+        assert_eq!(
+            equivalence_span_closed(&stderr),
+            equivalence,
+            "{}: {stderr}",
+            case.name
+        );
+    }
+}
+
 #[test]
 fn log_raw_question_only_with_flag() {
     let sandbox = Sandbox::new();

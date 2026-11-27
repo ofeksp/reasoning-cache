@@ -42,8 +42,8 @@ pub(crate) struct Selected {
     pub(crate) line: String,
 }
 
-/// The flags that select an embedder (D63 a): `arc build`'s, and `arc serve`'s (M5/08g G1,
-/// which records nothing).
+/// The flags that select an embedder (D63 a): `arc build`'s, `arc calibrate`'s and
+/// `arc serve`'s (M5/08g G1; it records only with `--record-fixtures`, M5/10b2 B7).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Choice<'a> {
     /// `--embedder`, resolved.
@@ -52,7 +52,8 @@ pub(crate) struct Choice<'a> {
     pub(crate) replay: Option<&'a Path>,
     /// `--embedding-dim`.
     pub(crate) dim: usize,
-    /// `--record-embeddings DIR` (`arc build` and `arc calibrate`).
+    /// `--record-embeddings DIR` (`arc build`, `arc calibrate`, and `arc serve` with
+    /// `--record-fixtures`).
     pub(crate) record: Option<&'a Path>,
 }
 
@@ -72,9 +73,10 @@ impl<'a> From<&'a BuildArgs> for Choice<'a> {
 pub(crate) type Setup<'a> =
     &'a dyn Fn(&BuildArgs, &Path, &dyn Fn(&str) -> Option<String>) -> Result<Selected, String>;
 
-/// Sets up `arc serve`'s embedder (M5/08g G1, D63): [`setup_serve`]; tests inject one.
+/// Sets up `arc serve`'s embedder for the store `store_dir` (M5/08g G1, D63): [`setup_serve`];
+/// tests inject one.
 pub(crate) type ServeSetup<'a> =
-    &'a dyn Fn(&Choice<'_>, &dyn Fn(&str) -> Option<String>) -> Result<Selected, String>;
+    &'a dyn Fn(&Choice<'_>, &Path, &dyn Fn(&str) -> Option<String>) -> Result<Selected, String>;
 
 /// The embedder `args` select (D63 a, g) for a build into `store_dir`. Errors are escaped
 /// messages; the caller adds that nothing was sent and exits 1.
@@ -86,19 +88,15 @@ pub(crate) fn setup(
     select(&Choice::from(args), Some(store_dir), lookup)
 }
 
-/// The embedder of `arc serve` (D63 as for `arc build`, without recording).
+/// The embedder of `arc serve` on the store `store_dir` (D63 as for `arc build`; recording
+/// only with `--record-embeddings`, which the parser accepts only with `--record-fixtures`,
+/// M5/10b2 B7, checked against the weights and the store as a build's).
 pub(crate) fn setup_serve(
     choice: &Choice<'_>,
+    store_dir: &Path,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Selected, String> {
-    select(
-        &Choice {
-            record: None,
-            ..*choice
-        },
-        None,
-        lookup,
-    )
+    select(choice, Some(store_dir), lookup)
 }
 
 /// Sets up `arc calibrate`'s embedder (M5/10b2 B6): [`setup_calibrate`]; tests inject one.

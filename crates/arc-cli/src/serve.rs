@@ -20,6 +20,7 @@
 //! no record, nor does a usage, environment or input-file error. A log that cannot be written
 //! is printed on stderr and changes neither the answer nor the exit code (F3, F4).
 
+mod demo;
 mod output;
 
 use std::io::{self, Write};
@@ -142,6 +143,9 @@ pub(crate) fn run_with(
     out: &mut dyn Write,
 ) -> Result<(), RunError> {
     let inputs = read_inputs(args)?;
+    if args.record_fixtures {
+        check_record_fixtures(&inputs.question)?;
+    }
     check_store_path(&args.store)?;
     // G5: a proven overlap, a `..` or an unresolvable store refuses (no log record); a log
     // path that cannot be resolved means serving without a log (F3, F4; Codex spec M2).
@@ -180,9 +184,9 @@ pub(crate) fn run_with(
         source: args.embedder,
         replay: args.replay.as_deref(),
         dim: args.embedding_dim,
-        record: None,
+        record: args.record_embeddings.as_deref(),
     };
-    let selected = (hooks.embedder)(&choice, lookup);
+    let selected = (hooks.embedder)(&choice, &args.store, lookup);
     if let Some(name) = poll() {
         return Err(RunError {
             message: format!(
@@ -231,6 +235,7 @@ pub(crate) fn run_with(
             log,
             raw: args.log_raw_question,
         }),
+        record_fixtures: args.record_fixtures,
     };
     let first_signal = first_signal
         .into_inner()
@@ -348,6 +353,29 @@ fn finish(serving: Serving, out: &mut dyn Write) -> Result<(), RunError> {
         _ => Ok(()),
     }
 }
+
+/// M5/10b2 B7 (D67 d E1's amendment): `--record-fixtures` records only a committed showcase
+/// question, byte for byte ([`demo::DEMO_QUESTIONS`], compiled in). Any other question is
+/// refused before anything else is read or sent, and never echoed; an accepted one gets the
+/// stderr warning, once.
+fn check_record_fixtures(question: &str) -> Result<(), RunError> {
+    if !demo::is_demo_question(question.as_bytes()) {
+        return Err(RunError::from(
+            "--record-fixtures records only the committed showcase questions \
+             (demo/showcase/variants/*.txt, built into arc), byte for byte; this question is \
+             not one of them; nothing was sent"
+                .to_owned(),
+        ));
+    }
+    note(RECORD_FIXTURES_WARNING);
+    Ok(())
+}
+
+/// B7's stderr warning, printed once when `--record-fixtures` is accepted.
+const RECORD_FIXTURES_WARNING: &str = "arc serve: warning: --record-fixtures: this serve records \
+     its model calls, raw question included, into ARC_FIXTURES_DIR (and with \
+     --record-embeddings its vectors); the serve log's raw part still follows \
+     --log-raw-question alone";
 
 /// Reads the question and the calibration (D53 a: bounded, regular files) and checks that
 /// `--replay` names a directory. A live serve reads the calibration through

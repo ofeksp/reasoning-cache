@@ -331,6 +331,7 @@ fn g4_write_serve_llm_fixtures() {
             calibration: calibration.clone(),
             max_serve_cost: arc_serve::MaxServeCost::default(),
             log: None,
+            record_fixtures: false,
         };
         let key = StoreKey::at(&sandbox.key_path()).unwrap();
         let serving = runtime.block_on(async {
